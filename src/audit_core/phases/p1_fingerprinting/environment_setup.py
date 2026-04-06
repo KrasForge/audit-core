@@ -1,0 +1,398 @@
+"""
+Phase 1.1 — Environment Setup
+
+Detects framework, builds, runs tests, collects coverage → environment.json
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+from audit_core.models import Coverage, Environment, Optimizer, TestResults
+from audit_core.runner import log, run, which
+
+PHASE = "1.1"
+
+
+def _log(msg: str) -> None:
+    log(PHASE, msg)
+
+
+# ── framework detection ────────────────────────────────────────────────────
+
+def detect_framework(repo: Path, scope_framework: str) -> str:
+    """
+    Detect whether the repo uses Foundry, Hardhat, or both.
+    Honour the hint from scope.json if present.
+    """
+    has_foundry = (repo / "foundry.toml").exists()
+    has_hardhat = any(
+        (repo / f"hardhat.config.{ext}").exists()
+        for ext in ("js", "ts", "cjs", "mjs")
+    )
+
+    if has_foundry and has_hardhat:
+        return "mixed"
+    if has_foundry:
+        return "foundry"
+    if has_hardhat:
+        return "hardhat"
+
+    if scope_framework:
+        return scope_framework
+
+    pkg = repo / "package.json"
+    if pkg.exists():
+        try:
+            data = json.loads(pkg.read_text())
+            all_deps = {
+                **data.get("dependencies", {}),
+                **data.get("devDependencies", {}),
+            }
+            if "hardhat" in all_deps:
+                return "hardhat"
+        except (json.JSONDecodeError, OSError):
+            pass
+
+    return "unknown"
+
+
+# ── Foundry helpers ─────────────────────────────────────────────────────────
+
+def _parse_foundry_config(repo: Path) -> dict:
+    r = run(["forge", "config", "--json"], cwd=repo)
+    if r.returncode != 0:
+        return {}
+    try:
+        return json.loads(r.stdout)
+    except json.JSONDecodeError:
+        return {}
+
+
+def _extract_foundry_compiler_settings(env: Environment, repo: Path) -> None:
+    cfg = _parse_foundry_config(repo)
+
+    solc = cfg.get("solc_version") or cfg.get("solc")
+    if solc:
+        env.compilerVersions = [solc]
+
+    profile = cfg.get("optimizer", cfg.get("optimizer_runs"))
+    if isinstance(profile, dict):
+        env.optimizer.enabled = profile.get("enabled", False)
+        env.optimizer.runs = profile.get("runs", 200)
+    elif isinstance(cfg.get("optimizer"), bool):
+        env.optimizer.enabled = cfg["optimizer"]
+        env.optimizer.runs = cfg.get("optimizer_runs", 200)
+    else:
+        env.optimizer.enabled = cfg.get("optimizer", False)
+        env.optimizer.runs = cfg.get("optimizer_runs", 200)
+
+    env.viaIR = cfg.get("via_ir", False)
+
+
+def _foundry_install(repo: Path) -> None:
+    _log("forge install")
+    run(["forge", "install", "--no-commit"], cwd=repo, timeout=300)
+
+
+def _foundry_build(env: Environment, repo: Path) -> None:
+    _log("forge build")
+    r = run(["forge", "build"], cwd=repo, timeout=300)
+    env.buildSuccess = r.returncode == 0
+
+    for line in (r.stderr or "").splitlines():
+        stripped = line.strip()
+        if stripped and "warning" in stripped.lower():
+            env.buildWarnings.append(stripped)
+
+    if not env.buildSuccess:
+        _log(f"build failed:\n{r.stderr}")
+
+
+def _foundry_test(env: Environment, repo: Path) -> None:
+    _log("forge test -vvv")
+    r = run(
+        ["forge", "test", "-vvv", "--no-match-test", "DOESNOTEXIST_PLACEHOLDER_xyz"],
+        cwd=repo,
+        timeout=600,
+    )
+
+    stdout = r.stdout or ""
+    stderr = r.stderr or ""
+    combined = stdout + "\n" + stderr
+
+    m = re.search(
+        r"(\d+)\s+passed.*?(\d+)\s+failed.*?(\d+)\s+skipped",
+        combined,
+        re.IGNORECASE,
+    )
+    if m:
+        env.testResults.passed = int(m.group(1))
+        env.testResults.failed = int(m.group(2))
+        env.testResults.skipped = int(m.group(3))
+    else:
+        passes = re.findall(r"(\d+) passed", combined)
+        fails = re.findall(r"(\d+) failed", combined)
+        skips = re.findall(r"(\d+) skipped", combined)
+        env.testResults.passed = sum(int(x) for x in passes)
+        env.testResults.failed = sum(int(x) for x in fails)
+        env.testResults.skipped = sum(int(x) for x in skips)
+
+    for m_fail in re.finditer(r"\[FAIL[^\]]*\]\s+(\S+)", combined):
+        env.testResults.brokenTests.append(m_fail.group(1))
+
+    for m_env in re.finditer(
+        r"env\s+var\s+[`'\"](\w+)[`'\"]", combined, re.IGNORECASE
+    ):
+        var = m_env.group(1)
+        if var not in env.testResults.missingEnvVars:
+            env.testResults.missingEnvVars.append(var)
+
+    for mock_signal in (
+        "MockOracle", "MockToken", "MockBridge", "MockPriceFeed", "mock",
+    ):
+        if mock_signal.lower() in combined.lower():
+            env.testResults.mocksCriticalDeps = True
+            break
+
+
+def _foundry_coverage(env: Environment, repo: Path) -> None:
+    _log("forge coverage")
+    r = run(["forge", "coverage"], cwd=repo, timeout=600)
+
+    for line in (r.stdout or "").splitlines():
+        if not line.startswith("|"):
+            continue
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) < 6:
+            continue
+        fname = parts[1]
+        if fname.startswith("-") or fname == "File" or not fname:
+            continue
+
+        try:
+            pct_lines = float(parts[2].replace("%", ""))
+            pct_branches = float(parts[4].replace("%", ""))
+        except (ValueError, IndexError):
+            continue
+
+        if pct_lines == 0.0:
+            env.coverage.zeroCoverage.append(fname)
+        elif pct_branches < 20.0:
+            env.coverage.lowBranchCoverage.append(fname)
+
+
+# ── Hardhat helpers ─────────────────────────────────────────────────────────
+
+def _detect_pkg_manager(repo: Path) -> str:
+    if (repo / "pnpm-lock.yaml").exists():
+        return "pnpm"
+    if (repo / "yarn.lock").exists():
+        return "yarn"
+    return "npm"
+
+
+def _hardhat_install(repo: Path) -> None:
+    mgr = _detect_pkg_manager(repo)
+    _log(f"{mgr} install")
+    run([mgr, "install"], cwd=repo, timeout=300)
+
+
+def _extract_hardhat_compiler_settings(env: Environment, repo: Path) -> None:
+    build_info = repo / "artifacts" / "build-info"
+    if build_info.is_dir():
+        for bi_file in sorted(build_info.glob("*.json"))[:3]:
+            try:
+                data = json.loads(bi_file.read_text())
+                input_cfg = data.get("input", {})
+                settings = input_cfg.get("settings", {})
+                opt = settings.get("optimizer", {})
+                env.optimizer.enabled = opt.get("enabled", False)
+                env.optimizer.runs = opt.get("runs", 200)
+                env.viaIR = settings.get("viaIR", False)
+
+                solc_ver = data.get("solcVersion") or data.get(
+                    "solcLongVersion", ""
+                )
+                if solc_ver and solc_ver not in env.compilerVersions:
+                    env.compilerVersions.append(solc_ver.split("+")[0])
+            except (json.JSONDecodeError, OSError):
+                continue
+
+    if not env.compilerVersions:
+        for ext in ("js", "ts", "cjs", "mjs"):
+            cfg_file = repo / f"hardhat.config.{ext}"
+            if cfg_file.exists():
+                try:
+                    text = cfg_file.read_text()
+                    for m in re.finditer(
+                        r"""version\s*:\s*["'](\d+\.\d+\.\d+)["']""", text
+                    ):
+                        ver = m.group(1)
+                        if ver not in env.compilerVersions:
+                            env.compilerVersions.append(ver)
+                except OSError:
+                    pass
+
+
+def _hardhat_build(env: Environment, repo: Path) -> None:
+    _log("npx hardhat compile")
+    r = run(["npx", "hardhat", "compile"], cwd=repo, timeout=300)
+    env.buildSuccess = r.returncode == 0
+
+    for line in (r.stderr or "").splitlines() + (r.stdout or "").splitlines():
+        stripped = line.strip()
+        if stripped and "warning" in stripped.lower():
+            env.buildWarnings.append(stripped)
+
+    if not env.buildSuccess:
+        _log(f"build failed:\n{r.stderr}")
+
+
+def _hardhat_test(env: Environment, repo: Path) -> None:
+    _log("npx hardhat test")
+    r = run(["npx", "hardhat", "test"], cwd=repo, timeout=600)
+
+    combined = (r.stdout or "") + "\n" + (r.stderr or "")
+
+    m_pass = re.search(r"(\d+)\s+passing", combined)
+    m_fail = re.search(r"(\d+)\s+failing", combined)
+    m_pend = re.search(r"(\d+)\s+pending", combined)
+
+    env.testResults.passed = int(m_pass.group(1)) if m_pass else 0
+    env.testResults.failed = int(m_fail.group(1)) if m_fail else 0
+    env.testResults.skipped = int(m_pend.group(1)) if m_pend else 0
+
+    for m_name in re.finditer(r"^\s+\d+\)\s+(.+)$", combined, re.MULTILINE):
+        env.testResults.brokenTests.append(m_name.group(1).strip())
+
+    for m_env in re.finditer(
+        r"(?:process\.env\.(\w+)|env\s+var\s+[`'\"](\w+)[`'\"])",
+        combined,
+        re.IGNORECASE,
+    ):
+        var = m_env.group(1) or m_env.group(2)
+        if var and var not in env.testResults.missingEnvVars:
+            env.testResults.missingEnvVars.append(var)
+
+    for mock_signal in (
+        "MockOracle", "MockToken", "MockBridge", "MockPriceFeed", "mock",
+    ):
+        if mock_signal.lower() in combined.lower():
+            env.testResults.mocksCriticalDeps = True
+            break
+
+
+def _hardhat_coverage(env: Environment, repo: Path) -> None:
+    _log("npx hardhat coverage")
+    r = run(["npx", "hardhat", "coverage"], cwd=repo, timeout=900)
+
+    combined = (r.stdout or "") + "\n" + (r.stderr or "")
+
+    for line in combined.splitlines():
+        if not line.startswith(" ") and "|" not in line:
+            continue
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) < 6:
+            continue
+
+        fname = parts[1] if parts[0] == "" else parts[0]
+        fname = fname.strip()
+        if not fname or fname.startswith("-") or fname == "File" or "%" in fname:
+            continue
+
+        try:
+            pct_stmts = float(parts[2] if parts[0] == "" else parts[1])
+            pct_branch = float(parts[3] if parts[0] == "" else parts[2])
+        except (ValueError, IndexError):
+            continue
+
+        if pct_stmts == 0.0:
+            env.coverage.zeroCoverage.append(fname)
+        elif pct_branch < 20.0:
+            env.coverage.lowBranchCoverage.append(fname)
+
+
+# ── orchestration ───────────────────────────────────────────────────────────
+
+def run_environment_setup(
+    repo: Path,
+    scope: dict,
+    provenance: dict,
+    *,
+    skip_tests: bool = False,
+    skip_coverage: bool = False,
+) -> Environment:
+    env = Environment()
+
+    scope_framework = scope.get("target", {}).get("framework", "")
+    env.framework = detect_framework(repo, scope_framework)
+    _log(f"detected framework: {env.framework}")
+
+    if env.framework == "unknown":
+        env.notes = (
+            "Could not detect build framework. "
+            "Populate scope.json target.framework."
+        )
+        return env
+
+    is_foundry = env.framework in ("foundry", "mixed")
+    is_hardhat = env.framework in ("hardhat", "mixed")
+
+    # prerequisite checks
+    if is_foundry and not which("forge"):
+        env.notes += (
+            "forge not found on PATH. "
+            "Install Foundry: curl -L https://foundry.paradigm.xyz | bash && foundryup\n"
+        )
+        is_foundry = False
+    if is_hardhat and not which("npx"):
+        env.notes += "npx not found on PATH. Install Node.js.\n"
+        is_hardhat = False
+
+    # install dependencies
+    if is_foundry:
+        _foundry_install(repo)
+    if is_hardhat:
+        _hardhat_install(repo)
+
+    # build
+    if is_foundry:
+        _foundry_build(env, repo)
+        _extract_foundry_compiler_settings(env, repo)
+    if is_hardhat:
+        _hardhat_build(env, repo)
+        _extract_hardhat_compiler_settings(env, repo)
+        if env.framework == "mixed" and not env.buildSuccess:
+            env.buildSuccess = False
+
+    # tests
+    if not skip_tests:
+        if is_foundry:
+            _foundry_test(env, repo)
+        if is_hardhat:
+            _hardhat_test(env, repo)
+
+    # coverage
+    if not skip_coverage:
+        if is_foundry:
+            _foundry_coverage(env, repo)
+        elif is_hardhat:
+            _hardhat_coverage(env, repo)
+
+    # submodule notes
+    submodules = provenance.get("submodules", [])
+    if submodules:
+        unpinned = [s["path"] for s in submodules if not s.get("verified")]
+        if unpinned:
+            env.notes += f"Unverified submodules: {', '.join(unpinned)}\n"
+
+    gitmodules = repo / ".gitmodules"
+    if gitmodules.exists() and not submodules:
+        env.notes += (
+            ".gitmodules present but provenance.json has no submodule entries.\n"
+        )
+
+    return env
