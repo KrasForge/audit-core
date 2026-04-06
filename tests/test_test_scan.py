@@ -1,0 +1,554 @@
+"""Tests for Phase 1.2.5 — Test Scan."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from audit_core.phases.p1_fingerprinting.test_scan import (
+    _CATEGORY_PATTERNS,
+    _FORK_USAGE,
+    _INVARIANT_TEST,
+    _MAKE_ADDR,
+    _REVERT_TEST,
+    _TEST_FUNC,
+    _TestFileScan,
+    _determine_untested,
+    _find_test_files,
+    _parse_forge_coverage,
+    _scan_test_file,
+    run_test_scan,
+)
+from audit_core.models import TestCoverage, TestScan
+
+
+# ── pattern matching tests ──────────────────────────────────────────────────
+
+
+class TestPatternMatching:
+    def test_test_func_basic(self):
+        assert _TEST_FUNC.findall("function testDeposit() public {") == [
+            "testDeposit"
+        ]
+
+    def test_test_func_multiple(self):
+        text = """
+        function testDeposit() public {}
+        function testWithdraw() public {}
+        function setUp() public {}
+        """
+        names = _TEST_FUNC.findall(text)
+        assert names == ["testDeposit", "testWithdraw"]
+
+    def test_test_func_no_match(self):
+        assert _TEST_FUNC.findall("function setUp() public {}") == []
+        assert _TEST_FUNC.findall("function deposit() external {}") == []
+
+    def test_revert_test_name(self):
+        assert _REVERT_TEST.search("function testWithdrawRevert()")
+        assert _REVERT_TEST.search("function testDepositFails()")
+
+    def test_revert_expect_revert(self):
+        assert _REVERT_TEST.search("vm.expectRevert();")
+        assert _REVERT_TEST.search("expectRevert(abi.encodeWithSignature(")
+
+    def test_revert_no_match(self):
+        assert not _REVERT_TEST.search("function testDeposit()")
+        assert not _REVERT_TEST.search("revert InsufficientBalance();")
+
+    def test_invariant_underscore(self):
+        assert _INVARIANT_TEST.search("invariant_totalSupply()")
+
+    def test_invariant_function(self):
+        assert _INVARIANT_TEST.search("function invariantBalance()")
+
+    def test_invariant_no_match(self):
+        assert not _INVARIANT_TEST.search("function testInvariant()")
+
+    def test_fork_create(self):
+        assert _FORK_USAGE.search("vm.createFork(rpcUrl)")
+        assert _FORK_USAGE.search("createFork(rpc)")
+
+    def test_fork_select(self):
+        assert _FORK_USAGE.search("vm.selectFork(forkId)")
+        assert _FORK_USAGE.search("createSelectFork(rpc)")
+
+    def test_fork_no_match(self):
+        assert not _FORK_USAGE.search("// fork the chain")
+
+    def test_make_addr(self):
+        assert _MAKE_ADDR.findall('makeAddr("alice")') == ["alice"]
+        assert _MAKE_ADDR.findall('makeAddr( "bob" )') == ["bob"]
+
+    def test_make_addr_multiple(self):
+        text = 'address a = makeAddr("alice"); address b = makeAddr("bob");'
+        assert _MAKE_ADDR.findall(text) == ["alice", "bob"]
+
+    def test_category_reentrancy(self):
+        assert _CATEGORY_PATTERNS["reentrancy"].search("testReentrancy()")
+        assert _CATEGORY_PATTERNS["reentrancy"].search("reentrant call")
+
+    def test_category_rounding(self):
+        assert _CATEGORY_PATTERNS["rounding"].search("testRoundingError")
+        assert _CATEGORY_PATTERNS["rounding"].search("precision loss")
+
+    def test_category_upgrade(self):
+        assert _CATEGORY_PATTERNS["upgrade"].search("testUpgrade")
+        assert _CATEGORY_PATTERNS["upgrade"].search("upgradeable proxy")
+
+    def test_category_access_control(self):
+        assert _CATEGORY_PATTERNS["access-control"].search("onlyOwner")
+        assert _CATEGORY_PATTERNS["access-control"].search("unauthorized")
+
+    def test_category_overflow(self):
+        assert _CATEGORY_PATTERNS["overflow"].search("overflow check")
+        assert _CATEGORY_PATTERNS["overflow"].search("underflow")
+
+    def test_category_flash_loan(self):
+        assert _CATEGORY_PATTERNS["flash-loan"].search("flashLoan attack")
+
+    def test_category_frontrun(self):
+        assert _CATEGORY_PATTERNS["frontrun"].search("sandwich attack")
+        assert _CATEGORY_PATTERNS["frontrun"].search("mev extraction")
+
+
+# ── per-file scan tests ────────────────────────────────────────────────────
+
+
+def test_scan_test_file_basic(tmp_path):
+    sol = tmp_path / "Test.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+
+contract VaultTest {
+    function testDeposit() public {
+        vault.deposit(100);
+    }
+    function testWithdrawRevert() public {
+        vm.expectRevert();
+        vault.withdraw(1000);
+    }
+    function setUp() public {}
+}
+"""
+    )
+    result = _scan_test_file(sol, "Test.sol")
+    assert len(result.test_names) == 2
+    assert "testDeposit" in result.test_names
+    assert "testWithdrawRevert" in result.test_names
+    assert result.revert_count == 2  # testWithdrawRevert + vm.expectRevert
+    assert result.invariant_count == 0
+
+
+def test_scan_test_file_invariant(tmp_path):
+    sol = tmp_path / "Invariant.sol"
+    sol.write_text(
+        """
+contract InvariantTest {
+    function invariant_totalSupply() public {
+        assert(token.totalSupply() <= MAX);
+    }
+    function invariant_balance() public {
+        assert(vault.balance() >= 0);
+    }
+}
+"""
+    )
+    result = _scan_test_file(sol, "Invariant.sol")
+    assert result.invariant_count == 2
+
+
+def test_scan_test_file_fork(tmp_path):
+    sol = tmp_path / "Fork.sol"
+    sol.write_text(
+        """
+contract ForkTest {
+    function setUp() public {
+        vm.createFork("mainnet");
+        vm.selectFork(forkId);
+    }
+    function testForkSwap() public {}
+}
+"""
+    )
+    result = _scan_test_file(sol, "Fork.sol")
+    assert result.fork_refs == 2
+
+
+def test_scan_test_file_actors(tmp_path):
+    sol = tmp_path / "ActorTest.sol"
+    sol.write_text(
+        """
+contract ActorTest {
+    address alice = makeAddr("alice");
+    address bob = makeAddr("bob");
+    function testPrank() public {
+        vm.startPrank(alice);
+        vault.deposit(100);
+    }
+}
+"""
+    )
+    result = _scan_test_file(sol, "ActorTest.sol")
+    assert "alice" in result.actor_labels
+    assert "bob" in result.actor_labels
+
+
+def test_scan_test_file_categories(tmp_path):
+    sol = tmp_path / "CategoryTest.sol"
+    sol.write_text(
+        """
+contract CategoryTest {
+    function testReentrancy() public {
+        // reentrancy attack
+    }
+    function testOverflow() public {
+        // overflow check
+    }
+}
+"""
+    )
+    result = _scan_test_file(sol, "CategoryTest.sol")
+    assert "reentrancy" in result.categories
+    assert "overflow" in result.categories
+
+
+def test_scan_test_file_empty(tmp_path):
+    sol = tmp_path / "Empty.sol"
+    sol.write_text("pragma solidity ^0.8.0;\ncontract Empty {}\n")
+    result = _scan_test_file(sol, "Empty.sol")
+    assert result.test_names == []
+    assert result.revert_count == 0
+
+
+def test_scan_test_file_dedup_actors(tmp_path):
+    sol = tmp_path / "Dedup.sol"
+    sol.write_text(
+        """
+    address a = makeAddr("alice");
+    address b = makeAddr("alice");
+    """
+    )
+    result = _scan_test_file(sol, "Dedup.sol")
+    assert result.actor_labels == ["alice"]
+
+
+# ── test file discovery ────────────────────────────────────────────────────
+
+
+def test_find_test_files_test_dir(tmp_path):
+    (tmp_path / "test").mkdir()
+    (tmp_path / "test" / "A.sol").touch()
+    (tmp_path / "test" / "B.sol").touch()
+    files = _find_test_files(tmp_path)
+    names = [f.name for f in files]
+    assert "A.sol" in names
+    assert "B.sol" in names
+
+
+def test_find_test_files_tests_dir(tmp_path):
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "X.sol").touch()
+    files = _find_test_files(tmp_path)
+    assert any(f.name == "X.sol" for f in files)
+
+
+def test_find_test_files_t_sol_in_src(tmp_path):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "Vault.t.sol").touch()
+    (tmp_path / "src" / "Vault.sol").touch()
+    files = _find_test_files(tmp_path)
+    names = [f.name for f in files]
+    assert "Vault.t.sol" in names
+    assert "Vault.sol" not in names
+
+
+def test_find_test_files_no_dirs(tmp_path):
+    files = _find_test_files(tmp_path)
+    assert files == []
+
+
+def test_find_test_files_nested(tmp_path):
+    (tmp_path / "test" / "unit").mkdir(parents=True)
+    (tmp_path / "test" / "unit" / "Deep.sol").touch()
+    files = _find_test_files(tmp_path)
+    assert any(f.name == "Deep.sol" for f in files)
+
+
+# ── coverage parsing tests ─────────────────────────────────────────────────
+
+
+def test_parse_forge_coverage_basic():
+    output = (
+        "| File                      | % Lines         | % Statements    "
+        "| % Branches    | % Funcs        |\n"
+        "|---------------------------|-----------------|------------------"
+        "|---------------|----------------|\n"
+        "| src/Vault.sol             | 80.00% (4/5)    | 75.00% (3/4)    "
+        "| 40.00% (1/2)  | 100.00% (2/2) |\n"
+    )
+    cov, zero_cov, low_branch = _parse_forge_coverage(output)
+    assert cov.linePercent == 80.0
+    assert cov.statementPercent == 75.0
+    assert cov.branchPercent == 40.0
+    assert cov.functionPercent == 100.0
+    assert zero_cov == []
+    assert "src/Vault.sol" in low_branch
+
+
+def test_parse_forge_coverage_zero():
+    output = (
+        "| src/Dead.sol              | 0.00% (0/5)     | 0.00% (0/4)     "
+        "| 0.00% (0/2)   | 0.00% (0/2)   |\n"
+    )
+    cov, zero_cov, low_branch = _parse_forge_coverage(output)
+    assert "src/Dead.sol" in zero_cov
+    assert "src/Dead.sol" in low_branch
+
+
+def test_parse_forge_coverage_multiple():
+    output = (
+        "| src/Vault.sol             | 80.00% (4/5)    | 80.00% (4/5)    "
+        "| 60.00% (3/5)  | 100.00% (2/2) |\n"
+        "| src/Strategy.sol          | 0.00% (0/3)     | 0.00% (0/3)     "
+        "| 0.00% (0/1)   | 0.00% (0/2)   |\n"
+    )
+    cov, zero_cov, low_branch = _parse_forge_coverage(output)
+    assert cov.linePercent == 40.0
+    assert "src/Strategy.sol" in zero_cov
+
+
+def test_parse_forge_coverage_empty():
+    cov, zero_cov, low_branch = _parse_forge_coverage("")
+    assert cov.linePercent == 0.0
+    assert cov.branchPercent == 0.0
+    assert zero_cov == []
+    assert low_branch == []
+
+
+# ── untested path detection ───────────────────────────────────────────────
+
+
+def test_determine_untested_from_coverage():
+    untested = _determine_untested(
+        ["src/Vault.sol", "src/Strategy.sol"],
+        ["src/Strategy.sol"],
+        [],
+    )
+    assert "src/Strategy.sol" in untested
+    assert len(untested) == 1
+
+
+def test_determine_untested_heuristic():
+    scans = [
+        _TestFileScan(
+            path="test/VaultTest.sol", test_names=["testDeposit", "testWithdraw"]
+        ),
+    ]
+    untested = _determine_untested(
+        ["src/Vault.sol", "src/Bridge.sol"],
+        [],
+        scans,
+    )
+    assert "src/Bridge.sol" in untested
+    assert "src/Vault.sol" not in untested
+
+
+def test_determine_untested_heuristic_by_test_name():
+    scans = [
+        _TestFileScan(path="test/Misc.sol", test_names=["testBridgeDeposit"]),
+    ]
+    untested = _determine_untested(
+        ["src/Bridge.sol", "src/Oracle.sol"],
+        [],
+        scans,
+    )
+    assert "src/Bridge.sol" not in untested  # matched via test name
+    assert "src/Oracle.sol" in untested
+
+
+def test_determine_untested_empty_scope():
+    untested = _determine_untested([], [], [])
+    assert untested == []
+
+
+def test_determine_untested_no_coverage_no_scope():
+    scans = [
+        _TestFileScan(path="test/A.sol", test_names=["testSomething"]),
+    ]
+    untested = _determine_untested([], [], scans)
+    assert untested == []
+
+
+# ── full orchestration tests ────────────────────────────────────────────────
+
+
+def test_run_test_scan_basic(tmp_path):
+    test_dir = tmp_path / "test"
+    test_dir.mkdir()
+    (test_dir / "VaultTest.sol").write_text(
+        """
+pragma solidity ^0.8.0;
+
+contract VaultTest {
+    function testDeposit() public {
+        vault.deposit(100);
+    }
+    function testWithdrawRevert() public {
+        vm.expectRevert();
+        vault.withdraw(1000);
+    }
+}
+"""
+    )
+
+    ts = run_test_scan(tmp_path, {}, {}, {}, skip_tools=True)
+    assert ts.testCount == 2
+    assert ts.revertTestCount >= 1
+    assert ts.adversarialTestsExist is True
+    assert ts.invariantTestCount == 0
+    assert ts.forkTestCount == 0
+
+
+def test_run_test_scan_invariant(tmp_path):
+    test_dir = tmp_path / "test"
+    test_dir.mkdir()
+    (test_dir / "Invariant.sol").write_text(
+        """
+contract InvariantTest {
+    function invariant_totalSupply() public {
+        assert(token.totalSupply() <= MAX);
+    }
+}
+"""
+    )
+
+    ts = run_test_scan(tmp_path, {}, {}, {}, skip_tools=True)
+    assert ts.invariantTestCount >= 1
+    assert ts.adversarialTestsExist is True
+
+
+def test_run_test_scan_fork(tmp_path):
+    test_dir = tmp_path / "test"
+    test_dir.mkdir()
+    (test_dir / "ForkTest.sol").write_text(
+        """
+contract ForkTest {
+    function setUp() public {
+        vm.createFork("mainnet");
+    }
+    function testSwap() public {}
+}
+"""
+    )
+
+    ts = run_test_scan(tmp_path, {}, {}, {}, skip_tools=True)
+    assert ts.forkTestCount >= 1
+
+
+def test_run_test_scan_actors(tmp_path):
+    test_dir = tmp_path / "test"
+    test_dir.mkdir()
+    (test_dir / "ActorTest.sol").write_text(
+        """
+contract ActorTest {
+    address alice = makeAddr("alice");
+    address bob = makeAddr("bob");
+    function testTransfer() public {
+        vm.startPrank(alice);
+    }
+}
+"""
+    )
+
+    ts = run_test_scan(tmp_path, {}, {}, {}, skip_tools=True)
+    assert "alice" in ts.testActors
+    assert "bob" in ts.testActors
+
+
+def test_run_test_scan_categories(tmp_path):
+    test_dir = tmp_path / "test"
+    test_dir.mkdir()
+    (test_dir / "Security.sol").write_text(
+        """
+contract SecurityTest {
+    function testReentrancy() public {}
+    function testOverflow() public {}
+    function testSandwich() public {}
+}
+"""
+    )
+
+    ts = run_test_scan(tmp_path, {}, {}, {}, skip_tools=True)
+    assert "reentrancy" in ts.categoriesTested
+    assert "overflow" in ts.categoriesTested
+    assert "frontrun" in ts.categoriesTested
+
+
+def test_run_test_scan_untested_heuristic(tmp_path):
+    test_dir = tmp_path / "test"
+    test_dir.mkdir()
+    (test_dir / "VaultTest.sol").write_text(
+        """
+contract VaultTest {
+    function testDeposit() public {}
+}
+"""
+    )
+
+    fingerprint = {"scope": {"contracts": ["src/Vault.sol", "src/Bridge.sol"]}}
+    ts = run_test_scan(tmp_path, {}, fingerprint, {}, skip_tools=True)
+    assert "src/Bridge.sol" in ts.untestedPaths
+    assert "src/Vault.sol" not in ts.untestedPaths
+
+
+def test_run_test_scan_empty(tmp_path):
+    ts = run_test_scan(tmp_path, {}, {}, {}, skip_tools=True)
+    assert ts.testCount == 0
+    assert ts.adversarialTestsExist is False
+    assert ts.revertTestCount == 0
+    assert ts.invariantTestCount == 0
+    assert ts.forkTestCount == 0
+    assert ts.testActors == []
+    assert ts.categoriesTested == []
+
+
+def test_run_test_scan_raw_output(tmp_path):
+    test_dir = tmp_path / "test"
+    test_dir.mkdir()
+    (test_dir / "Test.sol").write_text(
+        """
+contract Test {
+    function testDeposit() public {}
+    function testWithdrawRevert() public {
+        vm.expectRevert();
+    }
+}
+"""
+    )
+    out = tmp_path / "output"
+    run_test_scan(tmp_path, {}, {}, {}, output_dir=out, skip_tools=True)
+
+    raw_dir = out / "raw"
+    assert (raw_dir / "test-functions.txt").exists()
+    assert "testDeposit" in (raw_dir / "test-functions.txt").read_text()
+    assert (raw_dir / "revert-tests.txt").exists()
+
+
+def test_run_test_scan_multiple_dirs(tmp_path):
+    """Tests in both test/ and src/*.t.sol are discovered."""
+    test_dir = tmp_path / "test"
+    test_dir.mkdir()
+    (test_dir / "A.sol").write_text(
+        "contract A { function testA() public {} }"
+    )
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    (src_dir / "B.t.sol").write_text(
+        "contract B { function testB() public {} }"
+    )
+
+    ts = run_test_scan(tmp_path, {}, {}, {}, skip_tools=True)
+    assert ts.testCount == 2

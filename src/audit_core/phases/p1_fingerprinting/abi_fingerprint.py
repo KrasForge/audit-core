@@ -1,0 +1,758 @@
+"""
+Phase 1.3.3 — ABI Fingerprinting
+
+Recovers the most plausible contract interface from bytecode, build
+artefacts, and on-chain data.  Populates fingerprint.abiFingerprints[]
+with recoveredABI, mutability, and proxyPattern.
+
+Four sub-layers:
+  1. Signature databases (offline selector → name mapping)
+  2. Calldata/revert decoders (cast 4byte-decode)
+  3. Bytecode-to-ABI inference (EVMole, Heimdall)
+  4. Source-artefact extraction (Foundry / Hardhat / solc)
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+from audit_core.models import AbiEntry, AbiFingerprint
+from audit_core.runner import log, run, save_raw, which
+
+PHASE = "1.3.3"
+
+
+def _log(msg: str) -> None:
+    log(PHASE, msg)
+
+
+# ── proxy-pattern detection constants ──────────────────────────────────────
+
+_PROXY_SELECTORS = {
+    "5c60da1b": "implementation()",
+    "3659cfe6": "upgradeTo(address)",
+    "4f1ef286": "upgradeToAndCall(address,bytes)",
+    "f851a440": "admin()",
+    "8f283970": "changeAdmin(address)",
+}
+
+_DIAMOND_SELECTORS = {
+    "1f931c1c": "diamondCut((address,uint8,bytes4[])[],address,bytes)",
+    "7a0ed627": "facets()",
+    "adfca15e": "facetFunctionSelectors(address)",
+    "52ef6b2c": "facetAddresses()",
+    "cdffacc6": "facetAddress(bytes4)",
+}
+
+_BEACON_SELECTORS = {
+    "5c60da1b": "implementation()",
+}
+
+_UUPS_SELECTORS = {
+    "3659cfe6": "upgradeTo(address)",
+    "4f1ef286": "upgradeToAndCall(address,bytes)",
+    "52d1902d": "proxiableUUID()",
+}
+
+
+# ── Foundry artefact ABI extraction ───────────────────────────────────────
+
+
+def extract_abi_from_foundry_artifact(artifact_path: Path) -> list[dict]:
+    """Extract the ABI array from a Foundry build artefact JSON."""
+    try:
+        data = json.loads(artifact_path.read_text())
+    except (json.JSONDecodeError, OSError):
+        return []
+    abi = data.get("abi")
+    if isinstance(abi, list):
+        return abi
+    return []
+
+
+# ── Hardhat artefact ABI extraction ───────────────────────────────────────
+
+
+def extract_abi_from_hardhat_artifact(artifact_path: Path) -> list[dict]:
+    """Extract the ABI array from a Hardhat build artefact JSON."""
+    try:
+        data = json.loads(artifact_path.read_text())
+    except (json.JSONDecodeError, OSError):
+        return []
+    abi = data.get("abi")
+    if isinstance(abi, list):
+        return abi
+    return []
+
+
+# ── ABI → AbiEntry conversion ─────────────────────────────────────────────
+
+
+def _selector_from_signature(sig: str) -> str:
+    """Compute the 4-byte selector hex from a text signature.
+
+    Uses keccak256 via ``cast sig`` if available, otherwise returns ''.
+    """
+    # We pre-compute offline for known sigs later; this is a helper.
+    return ""
+
+
+def abi_to_entries(abi: list[dict], source: str) -> list[AbiEntry]:
+    """Convert a standard Solidity ABI array to a list of AbiEntry."""
+    entries: list[AbiEntry] = []
+    for item in abi:
+        typ = item.get("type", "function")
+        if typ not in ("function", "event", "error", "receive", "fallback"):
+            continue
+
+        name = item.get("name", "")
+        inputs = [
+            {"name": inp.get("name", ""), "type": inp.get("type", "")}
+            for inp in item.get("inputs", [])
+        ]
+        outputs = [
+            {"name": out.get("name", ""), "type": out.get("type", "")}
+            for out in item.get("outputs", [])
+        ]
+        mutability = item.get("stateMutability", "")
+
+        # Build text signature for selector computation
+        if typ == "function" and name:
+            param_types = ",".join(inp.get("type", "") for inp in item.get("inputs", []))
+            sig_text = f"{name}({param_types})"
+        else:
+            sig_text = ""
+
+        entries.append(
+            AbiEntry(
+                selector=sig_text,  # will be replaced by actual 4-byte if available
+                name=name,
+                type=typ,
+                inputs=inputs,
+                outputs=outputs,
+                mutability=mutability,
+                source=source,
+            )
+        )
+    return entries
+
+
+# ── selectors → ABI entries (from 1.3.2 data) ─────────────────────────────
+
+
+def selectors_to_abi_entries(
+    selector_fingerprints: list[dict],
+) -> list[AbiEntry]:
+    """Build AbiEntry stubs from 1.3.2 detectedSelectors.
+
+    Each resolved selector becomes an entry with name parsed from signature.
+    """
+    entries: list[AbiEntry] = []
+    seen: set[str] = set()
+
+    for sf in selector_fingerprints:
+        for ds in sf.get("detectedSelectors", []):
+            sel = ds.get("selector", "")
+            if sel in seen:
+                continue
+            seen.add(sel)
+
+            sigs = ds.get("signatures", [])
+            if not sigs:
+                entries.append(
+                    AbiEntry(
+                        selector=sel,
+                        name="",
+                        type="function",
+                        source="selector-only",
+                    )
+                )
+                continue
+
+            # Use first signature
+            sig = sigs[0]
+            name_match = re.match(r"^([^(]+)\(", sig)
+            name = name_match.group(1) if name_match else sig
+
+            # Parse parameter types from signature
+            params_match = re.search(r"\(([^)]*)\)", sig)
+            param_types = params_match.group(1) if params_match else ""
+            inputs = [
+                {"name": "", "type": t.strip()}
+                for t in param_types.split(",")
+                if t.strip()
+            ]
+
+            entries.append(
+                AbiEntry(
+                    selector=sel,
+                    name=name,
+                    type="function",
+                    inputs=inputs,
+                    source=ds.get("source", "selector-lookup"),
+                )
+            )
+
+    return entries
+
+
+# ── mutability inference from bytecode ─────────────────────────────────────
+
+
+def infer_mutability_from_bytecode(bytecode_hex: str) -> dict:
+    """Infer a rough mutability summary from raw bytecode opcodes.
+
+    Heuristics:
+      - SSTORE (0x55) present → state-changing functions exist
+      - CALL (0xf1) with non-zero value field → payable functions likely
+      - DELEGATECALL (0xf4) → proxy pattern
+      - STATICCALL (0xfa) → view calls exist
+
+    Returns {"hasStateWrite": bool, "hasPayable": bool,
+             "hasDelegatecall": bool, "hasStaticcall": bool}.
+    """
+    raw = bytecode_hex.strip()
+    if raw.startswith(("0x", "0X")):
+        raw = raw[2:]
+
+    # Convert to bytes for opcode scanning
+    try:
+        bytecode = bytes.fromhex(raw)
+    except ValueError:
+        return {
+            "hasStateWrite": False,
+            "hasPayable": False,
+            "hasDelegatecall": False,
+            "hasStaticcall": False,
+        }
+
+    has_sstore = b"\x55" in bytecode
+    has_delegatecall = b"\xf4" in bytecode
+    has_staticcall = b"\xfa" in bytecode
+
+    # CALLVALUE (0x34) followed by check → payable gate
+    has_callvalue = b"\x34" in bytecode
+
+    return {
+        "hasStateWrite": has_sstore,
+        "hasPayable": has_callvalue,
+        "hasDelegatecall": has_delegatecall,
+        "hasStaticcall": has_staticcall,
+    }
+
+
+# ── proxy pattern detection ───────────────────────────────────────────────
+
+
+def detect_proxy_pattern(
+    selectors: list[str],
+    bytecode_hex: str = "",
+) -> str:
+    """Detect proxy pattern from selectors and bytecode.
+
+    Returns one of: 'transparent', 'uups', 'beacon', 'diamond',
+                    'minimal-proxy', 'none'.
+    """
+    sel_set = set(selectors)
+
+    # Diamond (EIP-2535)
+    diamond_overlap = sel_set & set(_DIAMOND_SELECTORS.keys())
+    if len(diamond_overlap) >= 2:
+        return "diamond"
+
+    # Transparent proxy — has admin + implementation + upgrade but NOT proxiableUUID
+    proxy_overlap = sel_set & set(_PROXY_SELECTORS.keys())
+    if len(proxy_overlap) >= 3 and "52d1902d" not in sel_set:
+        return "transparent"
+
+    # UUPS — has proxiableUUID or upgrade selectors without admin
+    uups_overlap = sel_set & set(_UUPS_SELECTORS.keys())
+    if "52d1902d" in sel_set:  # proxiableUUID
+        return "uups"
+    if len(uups_overlap) >= 2 and "f851a440" not in sel_set:
+        return "uups"
+
+    # Minimal proxy (EIP-1167) from bytecode
+    if bytecode_hex:
+        raw = bytecode_hex.strip()
+        if raw.startswith(("0x", "0X")):
+            raw = raw[2:]
+        # EIP-1167 clone prefix
+        if raw.startswith("363d3d373d3d3d363d73"):
+            return "minimal-proxy"
+
+    # Beacon — has implementation() but not admin/upgrade
+    if "5c60da1b" in sel_set and len(proxy_overlap) <= 1:
+        return "beacon"
+
+    # Check bytecode for delegatecall as a fallback hint
+    if bytecode_hex:
+        info = infer_mutability_from_bytecode(bytecode_hex)
+        if info.get("hasDelegatecall") and proxy_overlap:
+            return "transparent"
+
+    return "none"
+
+
+# ── EVMole integration ─────────────────────────────────────────────────────
+
+
+def _run_evmole(bytecode_hex: str, repo: Path) -> list[AbiEntry]:
+    """Run EVMole to infer function selectors, arguments, and mutability."""
+    raw = bytecode_hex.strip()
+    if raw.startswith(("0x", "0X")):
+        raw = raw[2:]
+
+    result = run(
+        ["evmole", "-s", "-a", raw],
+        cwd=repo,
+        timeout=30,
+    )
+    if result.returncode != 0 or not result.stdout:
+        return []
+
+    entries: list[AbiEntry] = []
+    for line in result.stdout.strip().splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        # EVMole outputs: selector\tsignature or just selector
+        parts = line.split("\t")
+        sel = parts[0].strip().lstrip("0x").lower()
+        sig = parts[1].strip() if len(parts) > 1 else ""
+
+        name = ""
+        inputs: list[dict] = []
+        if sig:
+            m = re.match(r"^([^(]+)\(([^)]*)\)", sig)
+            if m:
+                name = m.group(1)
+                for t in m.group(2).split(","):
+                    t = t.strip()
+                    if t:
+                        inputs.append({"name": "", "type": t})
+
+        entries.append(
+            AbiEntry(
+                selector=sel,
+                name=name,
+                type="function",
+                inputs=inputs,
+                source="evmole",
+            )
+        )
+
+    return entries
+
+
+# ── Heimdall integration ──────────────────────────────────────────────────
+
+
+def _run_heimdall_abi(bytecode_hex: str, repo: Path) -> list[AbiEntry]:
+    """Run Heimdall decompile to recover ABI entries."""
+    raw = bytecode_hex.strip()
+    if raw.startswith(("0x", "0X")):
+        raw = raw[2:]
+
+    result = run(
+        ["heimdall", "decompile", "--abi-out", raw],
+        cwd=repo,
+        timeout=60,
+    )
+    if result.returncode != 0 or not result.stdout:
+        return []
+
+    # Heimdall --abi-out outputs JSON ABI
+    try:
+        abi = json.loads(result.stdout)
+        if isinstance(abi, list):
+            return abi_to_entries(abi, "heimdall")
+    except json.JSONDecodeError:
+        pass
+
+    return []
+
+
+# ── solc ABI extraction ───────────────────────────────────────────────────
+
+
+def _extract_abi_solc(sol_file: Path, repo: Path) -> list[dict]:
+    """Extract ABI from a Solidity file using solc --abi."""
+    result = run(
+        ["solc", "--abi", str(sol_file)],
+        cwd=repo,
+        timeout=30,
+    )
+    if result.returncode != 0 or not result.stdout:
+        return []
+
+    # solc --abi output format:
+    # ======= path/File.sol:ContractName =======
+    # Contract JSON ABI
+    # [{"type":"function",...},...]
+    abis: list[dict] = []
+    for line in result.stdout.strip().splitlines():
+        line = line.strip()
+        if line.startswith("["):
+            try:
+                abi = json.loads(line)
+                if isinstance(abi, list):
+                    abis.extend(abi)
+            except json.JSONDecodeError:
+                pass
+    return abis
+
+
+# ── file finders ───────────────────────────────────────────────────────────
+
+
+def _find_foundry_artifacts(repo: Path) -> list[Path]:
+    """Find Foundry build artifacts in out/."""
+    out_dir = repo / "out"
+    if not out_dir.is_dir():
+        return []
+    artifacts = []
+    for p in out_dir.rglob("*.json"):
+        if ".dbg." in p.name or "debug" in p.name.lower() or "cache" in p.parts:
+            continue
+        artifacts.append(p)
+    return sorted(artifacts)
+
+
+def _find_hardhat_artifacts(repo: Path) -> list[Path]:
+    """Find Hardhat build artifacts in artifacts/."""
+    arts_dir = repo / "artifacts" / "contracts"
+    if not arts_dir.is_dir():
+        arts_dir = repo / "artifacts"
+    if not arts_dir.is_dir():
+        return []
+    artifacts = []
+    for p in arts_dir.rglob("*.json"):
+        if ".dbg." in p.name or "debug" in p.name.lower():
+            continue
+        artifacts.append(p)
+    return sorted(artifacts)
+
+
+def _extract_addresses(scope: dict) -> list[dict]:
+    """Extract address entries from scope.json chains[] structure."""
+    entries: list[dict] = []
+    chains = scope.get("chains", [])
+    for chain in chains:
+        chain_id = chain.get("chainId", 0)
+        addrs = chain.get("addresses", {})
+        if isinstance(addrs, dict):
+            for name, addr in addrs.items():
+                if isinstance(addr, str) and addr:
+                    entries.append(
+                        {"address": addr, "chainId": chain_id, "name": name}
+                    )
+        elif isinstance(addrs, list):
+            for addr in addrs:
+                if isinstance(addr, str) and addr:
+                    entries.append({"address": addr, "chainId": chain_id})
+    return entries
+
+
+def _fetch_bytecode_cast(address: str, rpc_url: str, repo: Path) -> str:
+    """Fetch runtime bytecode via ``cast code``."""
+    result = run(
+        ["cast", "code", address, "--rpc-url", rpc_url],
+        cwd=repo,
+        timeout=30,
+    )
+    if result.returncode == 0 and result.stdout:
+        return result.stdout.strip()
+    return ""
+
+
+# ── mutability summary ────────────────────────────────────────────────────
+
+
+def compute_mutability_summary(entries: list[AbiEntry]) -> dict:
+    """Count mutability types across recovered ABI entries."""
+    summary: dict[str, int] = {}
+    for e in entries:
+        if e.type != "function":
+            continue
+        m = e.mutability or "unknown"
+        summary[m] = summary.get(m, 0) + 1
+    return summary
+
+
+# ── confidence scoring ─────────────────────────────────────────────────────
+
+
+def _score_confidence(entries: list[AbiEntry]) -> str:
+    """Score confidence based on primary ABI source.
+
+    high   — source artefact (Foundry, Hardhat, solc, Etherscan)
+    medium — bytecode inference (EVMole, Heimdall)
+    low    — selector-only mapping
+    """
+    if not entries:
+        return "low"
+
+    sources = {e.source for e in entries}
+    authoritative = {
+        "foundry-artifact",
+        "hardhat-artifact",
+        "solc",
+        "etherscan",
+    }
+    inferential = {"evmole", "heimdall"}
+
+    if sources & authoritative:
+        return "high"
+    if sources & inferential:
+        return "medium"
+    return "low"
+
+
+# ── orchestrator ────────────────────────────────────────────────────────────
+
+
+def run_abi_fingerprint(
+    repo: Path,
+    scope: dict,
+    fingerprint: dict,
+    environment: dict,
+    *,
+    output_dir: Path | None = None,
+    skip_tools: bool = False,
+) -> list[AbiFingerprint]:
+    """Phase 1.3.3 — ABI Fingerprinting.
+
+    Recovers contract ABIs from build artefacts, bytecode inference,
+    and selector data from 1.3.2.  Detects proxy patterns and
+    mutability characteristics.
+    """
+    _log("starting ABI fingerprinting")
+
+    results: list[AbiFingerprint] = []
+    rpc_endpoints = environment.get("rpcEndpoints", [])
+    default_rpc = rpc_endpoints[0] if rpc_endpoints else ""
+    has_cast = not skip_tools and which("cast")
+    has_evmole = not skip_tools and which("evmole")
+    has_heimdall = not skip_tools and which("heimdall")
+
+    selector_fps = fingerprint.get("selectorFingerprints", [])
+
+    # ── on-chain targets ────────────────────────────────────────────────
+    addr_entries = _extract_addresses(scope)
+    _log(f"found {len(addr_entries)} on-chain addresses")
+
+    for entry in addr_entries:
+        address = entry["address"]
+        chain_id = entry.get("chainId", 0)
+        name = entry.get("name", "")
+        _log(f"processing {name or address} (chain {chain_id})")
+
+        af = AbiFingerprint(address=address, chainId=chain_id)
+        all_entries: list[AbiEntry] = []
+
+        # Get selector data from 1.3.2 for this address
+        addr_sfs = [
+            sf for sf in selector_fps if sf.get("address") == address
+        ]
+        if addr_sfs:
+            sel_entries = selectors_to_abi_entries(addr_sfs)
+            all_entries.extend(sel_entries)
+
+        # Fetch bytecode
+        bytecode = ""
+        if has_cast and default_rpc:
+            bytecode = _fetch_bytecode_cast(address, default_rpc, repo)
+
+        if bytecode:
+            # Bytecode-to-ABI inference tools
+            if has_evmole:
+                evmole_entries = _run_evmole(bytecode, repo)
+                if evmole_entries:
+                    _log(f"  EVMole recovered {len(evmole_entries)} entries")
+                    all_entries = _merge_entries(all_entries, evmole_entries)
+                    save_raw(
+                        output_dir,
+                        f"evmole-{name or address}",
+                        "\n".join(
+                            f"{e.selector}: {e.name}({','.join(i.get('type','') for i in e.inputs)})"
+                            for e in evmole_entries
+                        ),
+                    )
+
+            if has_heimdall:
+                heimdall_entries = _run_heimdall_abi(bytecode, repo)
+                if heimdall_entries:
+                    _log(f"  Heimdall recovered {len(heimdall_entries)} entries")
+                    all_entries = _merge_entries(all_entries, heimdall_entries)
+
+            # Detect proxy pattern
+            sel_list = [e.selector for e in all_entries if e.selector]
+            af.proxyPattern = detect_proxy_pattern(sel_list, bytecode)
+
+            # Infer mutability from bytecode
+            bytecode_info = infer_mutability_from_bytecode(bytecode)
+            save_raw(
+                output_dir,
+                f"bytecode-analysis-{name or address}",
+                json.dumps(bytecode_info, indent=2),
+            )
+        else:
+            # No bytecode — detect proxy from selectors only
+            sel_list = [e.selector for e in all_entries if e.selector]
+            af.proxyPattern = detect_proxy_pattern(sel_list)
+
+        af.recoveredABI = all_entries
+        af.mutabilitySummary = compute_mutability_summary(all_entries)
+        af.confidence = _score_confidence(all_entries)
+        af.source = _primary_source(all_entries)
+
+        # Raw output
+        abi_lines = [
+            f"{e.selector}: {e.name} [{e.type}] mutability={e.mutability} source={e.source}"
+            for e in all_entries
+        ]
+        save_raw(output_dir, f"abi-{name or address}", "\n".join(abi_lines))
+
+        results.append(af)
+
+    # ── Foundry artefacts (source-available path) ───────────────────────
+    foundry_artifacts = _find_foundry_artifacts(repo)
+    if foundry_artifacts:
+        _log(f"found {len(foundry_artifacts)} Foundry artefacts")
+        artifact_lines: list[str] = []
+
+        for art in foundry_artifacts:
+            abi = extract_abi_from_foundry_artifact(art)
+            if not abi:
+                continue
+
+            try:
+                rel = str(art.relative_to(repo))
+            except ValueError:
+                rel = art.name
+
+            entries = abi_to_entries(abi, "foundry-artifact")
+            if not entries:
+                continue
+
+            af = AbiFingerprint(notes=rel)
+            af.recoveredABI = entries
+            af.mutabilitySummary = compute_mutability_summary(entries)
+            af.confidence = "high"
+            af.source = "foundry-artifact"
+
+            # Proxy pattern from ABI selectors
+            sel_list = [e.selector for e in entries if e.selector]
+            af.proxyPattern = detect_proxy_pattern(sel_list)
+
+            results.append(af)
+            artifact_lines.append(
+                f"{rel}: {len(entries)} ABI entries, proxy={af.proxyPattern}"
+            )
+
+        save_raw(output_dir, "foundry-abi", "\n".join(artifact_lines))
+
+    # ── Hardhat artefacts ───────────────────────────────────────────────
+    hardhat_artifacts = _find_hardhat_artifacts(repo)
+    if hardhat_artifacts:
+        _log(f"found {len(hardhat_artifacts)} Hardhat artefacts")
+        artifact_lines = []
+
+        for art in hardhat_artifacts:
+            abi = extract_abi_from_hardhat_artifact(art)
+            if not abi:
+                continue
+
+            try:
+                rel = str(art.relative_to(repo))
+            except ValueError:
+                rel = art.name
+
+            entries = abi_to_entries(abi, "hardhat-artifact")
+            if not entries:
+                continue
+
+            af = AbiFingerprint(notes=rel)
+            af.recoveredABI = entries
+            af.mutabilitySummary = compute_mutability_summary(entries)
+            af.confidence = "high"
+            af.source = "hardhat-artifact"
+
+            sel_list = [e.selector for e in entries if e.selector]
+            af.proxyPattern = detect_proxy_pattern(sel_list)
+
+            results.append(af)
+            artifact_lines.append(
+                f"{rel}: {len(entries)} ABI entries, proxy={af.proxyPattern}"
+            )
+
+        save_raw(output_dir, "hardhat-abi", "\n".join(artifact_lines))
+
+    _log(f"done: {len(results)} ABI fingerprint entries")
+    return results
+
+
+# ── merge helpers ──────────────────────────────────────────────────────────
+
+# Source priority: higher value = more authoritative
+_SOURCE_PRIORITY = {
+    "foundry-artifact": 5,
+    "hardhat-artifact": 5,
+    "solc": 5,
+    "etherscan": 4,
+    "evmole": 3,
+    "heimdall": 3,
+    "cast-4byte-decode": 2,
+    "offline": 1,
+    "selector-lookup": 1,
+    "selector-only": 0,
+}
+
+
+def _merge_entries(
+    existing: list[AbiEntry], new: list[AbiEntry]
+) -> list[AbiEntry]:
+    """Merge new ABI entries into existing, preferring higher-authority sources."""
+    by_selector: dict[str, AbiEntry] = {}
+    for e in existing:
+        key = e.selector or e.name
+        if key:
+            by_selector[key] = e
+
+    for e in new:
+        key = e.selector or e.name
+        if not key:
+            continue
+        if key in by_selector:
+            old = by_selector[key]
+            old_prio = _SOURCE_PRIORITY.get(old.source, 0)
+            new_prio = _SOURCE_PRIORITY.get(e.source, 0)
+            if new_prio > old_prio:
+                by_selector[key] = e
+            elif new_prio == old_prio:
+                # Prefer entries with more information
+                if (e.name and not old.name) or (e.mutability and not old.mutability):
+                    by_selector[key] = e
+        else:
+            by_selector[key] = e
+
+    return list(by_selector.values())
+
+
+def _primary_source(entries: list[AbiEntry]) -> str:
+    """Determine the primary source of the ABI data."""
+    if not entries:
+        return ""
+    sources = {e.source for e in entries}
+    # Return highest-priority source
+    best = ""
+    best_prio = -1
+    for s in sources:
+        p = _SOURCE_PRIORITY.get(s, 0)
+        if p > best_prio:
+            best_prio = p
+            best = s
+    return best

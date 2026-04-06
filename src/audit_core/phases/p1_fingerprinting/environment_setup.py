@@ -11,7 +11,7 @@ import re
 from pathlib import Path
 
 from audit_core.models import Coverage, Environment, Optimizer, TestResults
-from audit_core.runner import log, run, which
+from audit_core.runner import log, run, save_raw, which
 
 PHASE = "1.1"
 
@@ -97,7 +97,7 @@ def _foundry_install(repo: Path) -> None:
     run(["forge", "install", "--no-commit"], cwd=repo, timeout=300)
 
 
-def _foundry_build(env: Environment, repo: Path) -> None:
+def _foundry_build(env: Environment, repo: Path) -> str:
     _log("forge build")
     r = run(["forge", "build"], cwd=repo, timeout=300)
     env.buildSuccess = r.returncode == 0
@@ -110,8 +110,10 @@ def _foundry_build(env: Environment, repo: Path) -> None:
     if not env.buildSuccess:
         _log(f"build failed:\n{r.stderr}")
 
+    return (r.stdout or "") + "\n" + (r.stderr or "")
 
-def _foundry_test(env: Environment, repo: Path) -> None:
+
+def _foundry_test(env: Environment, repo: Path) -> str:
     _log("forge test -vvv")
     r = run(
         ["forge", "test", "-vvv", "--no-match-test", "DOESNOTEXIST_PLACEHOLDER_xyz"],
@@ -157,8 +159,10 @@ def _foundry_test(env: Environment, repo: Path) -> None:
             env.testResults.mocksCriticalDeps = True
             break
 
+    return combined
 
-def _foundry_coverage(env: Environment, repo: Path) -> None:
+
+def _foundry_coverage(env: Environment, repo: Path) -> str:
     _log("forge coverage")
     r = run(["forge", "coverage"], cwd=repo, timeout=600)
 
@@ -182,6 +186,8 @@ def _foundry_coverage(env: Environment, repo: Path) -> None:
             env.coverage.zeroCoverage.append(fname)
         elif pct_branches < 20.0:
             env.coverage.lowBranchCoverage.append(fname)
+
+    return r.stdout or ""
 
 
 # ── Hardhat helpers ─────────────────────────────────────────────────────────
@@ -237,7 +243,7 @@ def _extract_hardhat_compiler_settings(env: Environment, repo: Path) -> None:
                     pass
 
 
-def _hardhat_build(env: Environment, repo: Path) -> None:
+def _hardhat_build(env: Environment, repo: Path) -> str:
     _log("npx hardhat compile")
     r = run(["npx", "hardhat", "compile"], cwd=repo, timeout=300)
     env.buildSuccess = r.returncode == 0
@@ -250,8 +256,10 @@ def _hardhat_build(env: Environment, repo: Path) -> None:
     if not env.buildSuccess:
         _log(f"build failed:\n{r.stderr}")
 
+    return (r.stdout or "") + "\n" + (r.stderr or "")
 
-def _hardhat_test(env: Environment, repo: Path) -> None:
+
+def _hardhat_test(env: Environment, repo: Path) -> str:
     _log("npx hardhat test")
     r = run(["npx", "hardhat", "test"], cwd=repo, timeout=600)
 
@@ -284,8 +292,10 @@ def _hardhat_test(env: Environment, repo: Path) -> None:
             env.testResults.mocksCriticalDeps = True
             break
 
+    return combined
 
-def _hardhat_coverage(env: Environment, repo: Path) -> None:
+
+def _hardhat_coverage(env: Environment, repo: Path) -> str:
     _log("npx hardhat coverage")
     r = run(["npx", "hardhat", "coverage"], cwd=repo, timeout=900)
 
@@ -314,6 +324,8 @@ def _hardhat_coverage(env: Environment, repo: Path) -> None:
         elif pct_branch < 20.0:
             env.coverage.lowBranchCoverage.append(fname)
 
+    return combined
+
 
 # ── orchestration ───────────────────────────────────────────────────────────
 
@@ -322,6 +334,7 @@ def run_environment_setup(
     scope: dict,
     provenance: dict,
     *,
+    output_dir: Path | None = None,
     skip_tests: bool = False,
     skip_coverage: bool = False,
 ) -> Environment:
@@ -360,10 +373,10 @@ def run_environment_setup(
 
     # build
     if is_foundry:
-        _foundry_build(env, repo)
+        save_raw(output_dir, "forge-build", _foundry_build(env, repo))
         _extract_foundry_compiler_settings(env, repo)
     if is_hardhat:
-        _hardhat_build(env, repo)
+        save_raw(output_dir, "hardhat-compile", _hardhat_build(env, repo))
         _extract_hardhat_compiler_settings(env, repo)
         if env.framework == "mixed" and not env.buildSuccess:
             env.buildSuccess = False
@@ -371,16 +384,16 @@ def run_environment_setup(
     # tests
     if not skip_tests:
         if is_foundry:
-            _foundry_test(env, repo)
+            save_raw(output_dir, "forge-test", _foundry_test(env, repo))
         if is_hardhat:
-            _hardhat_test(env, repo)
+            save_raw(output_dir, "hardhat-test", _hardhat_test(env, repo))
 
     # coverage
     if not skip_coverage:
         if is_foundry:
-            _foundry_coverage(env, repo)
+            save_raw(output_dir, "forge-coverage", _foundry_coverage(env, repo))
         elif is_hardhat:
-            _hardhat_coverage(env, repo)
+            save_raw(output_dir, "hardhat-coverage", _hardhat_coverage(env, repo))
 
     # submodule notes
     submodules = provenance.get("submodules", [])

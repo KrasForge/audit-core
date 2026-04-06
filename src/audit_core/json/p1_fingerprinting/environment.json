@@ -1,0 +1,22 @@
+{
+  "framework": "",
+  "compilerVersions": [],
+  "optimizer": { "enabled": false, "runs": 0 },
+  "viaIR": false,
+  "buildSuccess": false,
+  "buildWarnings": [],
+  "testResults": {
+    "passed": 0,
+    "failed": 0,
+    "skipped": 0,
+    "brokenTests": [],
+    "missingEnvVars": [],
+    "mocksCriticalDeps": false
+  },
+  "coverage": {
+    "zeroCoverage": [],
+    "lowBranchCoverage": [],
+    "untestedPaths": []
+  },
+  "notes": ""
+}

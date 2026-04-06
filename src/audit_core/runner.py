@@ -7,6 +7,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+RAW_DIR_NAME = "raw"
+
 
 def run(
     cmd: list[str],
@@ -24,6 +26,15 @@ def run(
         timeout=timeout,
         env=merged_env,
     )
+
+
+def save_raw(output_dir: Path | None, name: str, content: str | None) -> None:
+    """Persist raw tool output to <output_dir>/raw/<name>.txt."""
+    if output_dir is None or not content:
+        return
+    raw_dir = output_dir / RAW_DIR_NAME
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    (raw_dir / f"{name}.txt").write_text(content)
 
 
 def which(name: str) -> bool:

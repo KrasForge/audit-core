@@ -1,0 +1,21 @@
+{
+  "findings": [
+    {
+      "id": "",
+      "lane": "",
+      "status": "",
+      "severity": "",
+      "title": "",
+      "file": "",
+      "line": 0,
+      "description": "",
+      "riskCluster": "",
+      "attackObjective": 0,
+      "hypothesis": "",
+      "needsPoc": false,
+      "needsFuzz": false,
+      "needsFormal": false
+    }
+  ],
+  "notes": ""
+}

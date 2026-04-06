@@ -1,0 +1,15 @@
+{
+  "actors": [
+    {
+      "name": "",
+      "trustLevel": "",
+      "powers": [],
+      "instant": false,
+      "timelocked": false,
+      "timelockDelay": "",
+      "type": ""
+    }
+  ],
+  "trustBoundaries": [],
+  "authModel": ""
+}

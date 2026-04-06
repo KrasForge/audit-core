@@ -1,0 +1,35 @@
+{
+  "confirmedLeads": [
+    {
+      "detector": "",
+      "file": "",
+      "line": 0,
+      "matchesRiskCluster": "",
+      "reason": ""
+    }
+  ],
+  "suspicious": [
+    {
+      "detector": "",
+      "file": "",
+      "line": 0,
+      "reason": ""
+    }
+  ],
+  "dismissed": [
+    {
+      "detector": "",
+      "file": "",
+      "line": 0,
+      "dismissalReason": ""
+    }
+  ],
+  "extraReviewTargets": [
+    {
+      "file": "",
+      "function": "",
+      "reason": ""
+    }
+  ],
+  "notes": ""
+}

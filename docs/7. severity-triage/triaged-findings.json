@@ -1,0 +1,39 @@
+{
+  "findings": [
+    {
+      "id": "",
+      "title": "",
+      "severity": "critical | high | medium | low | informational",
+      "confidence": "high | medium | low",
+      "impactCategory": "theft | insolvency | permanent-freeze | temporary-freeze | dilution | unfair-redemption | governance-capture | replay | oracle-abuse | dos | misconfiguration | trust-violation | info-leak",
+      "access": "permissionless | privileged",
+      "privilegedRole": "",
+      "conditions": "",
+      "scope": "protocol-wide | multi-user | single-user",
+      "duration": "permanent | temporary",
+      "recoveryPath": "",
+      "assumptions": [],
+      "chainedWith": [],
+      "condition": "",
+      "timingConstraint": "",
+      "designVsImpl": "",
+      "platformNotes": "",
+      "rootCause": "",
+      "impact": "",
+      "poc": {
+        "file": "",
+        "command": "",
+        "expectedOutput": ""
+      },
+      "economics": {
+        "profitable": true,
+        "capitalRequired": "",
+        "repeatable": false,
+        "scalesWithTVL": false,
+        "notes": ""
+      },
+      "sourcePhase": "",
+      "sourceId": ""
+    }
+  ]
+}

@@ -1,0 +1,445 @@
+"""Tests for Phase 1.2.4 — Dependency Scan."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from audit_core.phases.p1_fingerprinting.dependency_scan import (
+    _DEP_DEFS,
+    _OZ_IMPORT_PATTERN,
+    _build_dependencies,
+    _collect_oz_imports,
+    _FileScanResult,
+    _scan_file,
+    run_dependency_scan,
+)
+from audit_core.models import Dependency
+
+
+# ── pattern matching tests ──────────────────────────────────────────────────
+
+
+class TestPatternMatching:
+    def _find_def(self, name: str):
+        return next(d for d in _DEP_DEFS if d.name == name)
+
+    def test_chainlink_patterns(self):
+        dep = self._find_def("Chainlink")
+        assert dep.pattern.search("AggregatorV3Interface feed;")
+        assert dep.pattern.search("latestRoundData()")
+        assert dep.type == "oracle"
+
+    def test_pyth_patterns(self):
+        dep = self._find_def("Pyth")
+        assert dep.pattern.search("IPyth pyth;")
+        assert dep.pattern.search("getPriceNoOlderThan(id, age)")
+
+    def test_uniswap_v2_patterns(self):
+        dep = self._find_def("Uniswap V2")
+        assert dep.pattern.search("IUniswapV2Router router;")
+        assert dep.pattern.search("getAmountsOut(amountIn, path)")
+        assert dep.type == "dex"
+
+    def test_uniswap_v3_patterns(self):
+        dep = self._find_def("Uniswap V3")
+        assert dep.pattern.search("ISwapRouter router;")
+        assert dep.pattern.search("exactInput(params)")
+        assert dep.pattern.search("IUniswapV3Pool pool;")
+
+    def test_balancer_patterns(self):
+        dep = self._find_def("Balancer")
+        assert dep.pattern.search("IBalancerVault vault;")
+
+    def test_curve_patterns(self):
+        dep = self._find_def("Curve")
+        assert dep.pattern.search("ICurvePool pool;")
+        assert dep.pattern.search("pool.get_dy(i, j, dx)")
+
+    def test_aave_patterns(self):
+        dep = self._find_def("Aave")
+        assert dep.pattern.search("IPool pool;")
+        assert dep.pattern.search("ILendingPool pool;")
+        assert dep.type == "lending"
+
+    def test_compound_patterns(self):
+        dep = self._find_def("Compound")
+        assert dep.pattern.search("CToken cToken;")
+        assert dep.pattern.search("CErc20 market;")
+
+    def test_layerzero_patterns(self):
+        dep = self._find_def("LayerZero")
+        assert dep.pattern.search("lzReceive(origin, guid, message)")
+        assert dep.pattern.search("ILayerZeroEndpoint endpoint;")
+        assert dep.type == "bridge"
+
+    def test_ccip_patterns(self):
+        dep = self._find_def("Chainlink CCIP")
+        assert dep.pattern.search("ccipReceive(message)")
+        assert dep.pattern.search("IRouterClient router;")
+
+    def test_wormhole_patterns(self):
+        dep = self._find_def("Wormhole")
+        assert dep.pattern.search("IWormhole wormhole;")
+        assert dep.pattern.search("parseAndVerifyVM(encodedVM)")
+
+    def test_erc4626_patterns(self):
+        dep = self._find_def("ERC-4626")
+        assert dep.pattern.search("contract Vault is ERC4626 {")
+        assert dep.pattern.search("convertToShares(assets)")
+        assert dep.type == "vault-standard"
+
+    def test_uups_proxy_patterns(self):
+        dep = self._find_def("Proxy (UUPS)")
+        assert dep.pattern.search("UUPSUpgradeable")
+        assert dep.pattern.search("_authorizeUpgrade(impl)")
+        assert dep.type == "proxy"
+
+    def test_transparent_proxy_patterns(self):
+        dep = self._find_def("Proxy (Transparent)")
+        assert dep.pattern.search("TransparentUpgradeableProxy")
+        assert dep.pattern.search("ProxyAdmin admin;")
+
+    def test_beacon_proxy_patterns(self):
+        dep = self._find_def("Proxy (Beacon)")
+        assert dep.pattern.search("BeaconProxy proxy;")
+        assert dep.pattern.search("UpgradeableBeacon beacon;")
+
+    def test_diamond_proxy_patterns(self):
+        dep = self._find_def("Proxy (Diamond/EIP-2535)")
+        assert dep.pattern.search("DiamondCut")
+        assert dep.pattern.search("IDiamondCut.FacetCut[]")
+
+    def test_eip712_permit_patterns(self):
+        dep = self._find_def("EIP-712 / Permit")
+        assert dep.pattern.search("ECDSA.recover(hash, sig)")
+        assert dep.pattern.search("ecrecover(hash, v, r, s)")
+        assert dep.pattern.search("DOMAIN_SEPARATOR")
+        assert dep.pattern.search("ERC20Permit")
+        assert dep.type == "signature"
+
+    def test_merkle_proof_patterns(self):
+        dep = self._find_def("MerkleProof")
+        assert dep.pattern.search("MerkleProof.verify(proof, root, leaf)")
+
+    def test_oz_access_control_pattern(self):
+        dep = self._find_def("OpenZeppelin AccessControl")
+        assert dep.pattern.search(
+            'import "@openzeppelin/contracts/access/AccessControl.sol";'
+        )
+        assert dep.type == "access-control"
+
+    def test_oz_reentrancy_guard_pattern(self):
+        dep = self._find_def("OpenZeppelin ReentrancyGuard")
+        assert dep.pattern.search(
+            'import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";'
+        )
+
+    def test_oz_import_pattern(self):
+        m = _OZ_IMPORT_PATTERN.search(
+            'import "@openzeppelin/contracts/token/ERC20/ERC20.sol";'
+        )
+        assert m and m.group(1) == "@openzeppelin/contracts/token/ERC20/ERC20.sol"
+
+
+# ── per-file scan tests ────────────────────────────────────────────────────
+
+
+def test_scan_file_vault_with_chainlink(tmp_path):
+    sol = tmp_path / "Vault.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+
+import "@openzeppelin/contracts/access/AccessControl.sol";
+import "@openzeppelin/contracts/token/ERC20/extensions/ERC4626.sol";
+
+contract Vault is ERC4626, AccessControl {
+    AggregatorV3Interface public priceFeed;
+
+    function getPrice() public view returns (uint256) {
+        (, int256 price,,,) = priceFeed.latestRoundData();
+        return uint256(price);
+    }
+
+    function deposit(uint256 assets) external {
+        uint256 shares = convertToShares(assets);
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "Vault.sol")
+    assert "Chainlink" in result.deps_found
+    assert "ERC-4626" in result.deps_found
+    assert "OpenZeppelin AccessControl" in result.deps_found
+    assert any("@openzeppelin" in imp for imp in result.oz_imports)
+
+
+def test_scan_file_bridge(tmp_path):
+    sol = tmp_path / "Bridge.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+
+import {ILayerZeroEndpoint} from "@layerzerolabs/contracts/interfaces/ILayerZeroEndpoint.sol";
+
+contract Bridge {
+    function lzReceive(uint16, bytes memory, uint64, bytes memory) external {
+    }
+
+    function _verify(bytes32[] memory proof, bytes32 root) internal {
+        MerkleProof.verify(proof, root, leaf);
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "Bridge.sol")
+    assert "LayerZero" in result.deps_found
+    assert "MerkleProof" in result.deps_found
+
+
+def test_scan_file_no_deps(tmp_path):
+    sol = tmp_path / "Simple.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+
+contract Simple {
+    uint256 public value;
+    function setValue(uint256 v) external { value = v; }
+}
+"""
+    )
+    result = _scan_file(sol, "Simple.sol")
+    assert result.deps_found == []
+    assert result.oz_imports == []
+
+
+# ── builder tests ───────────────────────────────────────────────────────────
+
+
+def test_build_dependencies_merges_files():
+    results = [
+        _FileScanResult(path="Vault.sol", deps_found=["Chainlink", "ERC-4626"]),
+        _FileScanResult(path="Strategy.sol", deps_found=["Chainlink", "Aave"]),
+    ]
+    deps = _build_dependencies(results, [])
+    names = [d.name for d in deps]
+    assert "Chainlink" in names
+    assert "ERC-4626" in names
+    assert "Aave" in names
+
+    chainlink = next(d for d in deps if d.name == "Chainlink")
+    assert "Vault.sol" in chainlink.files
+    assert "Strategy.sol" in chainlink.files
+    assert chainlink.type == "oracle"
+    assert len(chainlink.bugFamilies) > 0
+
+
+def test_build_dependencies_merges_scope_seed():
+    scope_deps = [
+        {
+            "name": "Custom Oracle",
+            "type": "oracle",
+            "bugFamilies": ["Custom staleness check"],
+        }
+    ]
+    results = [
+        _FileScanResult(path="Vault.sol", deps_found=["Chainlink"]),
+    ]
+    deps = _build_dependencies(results, scope_deps)
+    names = [d.name for d in deps]
+    assert "Custom Oracle" in names
+    assert "Chainlink" in names
+
+
+def test_collect_oz_imports():
+    results = [
+        _FileScanResult(
+            path="A.sol",
+            oz_imports=[
+                "@openzeppelin/contracts/token/ERC20/ERC20.sol",
+                "@openzeppelin/contracts/access/Ownable.sol",
+            ],
+        ),
+        _FileScanResult(
+            path="B.sol",
+            oz_imports=[
+                "@openzeppelin/contracts/token/ERC20/ERC20.sol",
+                "@openzeppelin/contracts/utils/ReentrancyGuard.sol",
+            ],
+        ),
+    ]
+    imports = _collect_oz_imports(results)
+    assert len(imports) == 3  # deduplicated
+    assert "@openzeppelin/contracts/token/ERC20/ERC20.sol" in imports
+
+
+# ── bug families test ───────────────────────────────────────────────────────
+
+
+def test_all_deps_have_bug_families():
+    """Every dependency definition must have at least one bug family."""
+    for dep in _DEP_DEFS:
+        assert len(dep.bugFamilies) > 0, f"{dep.name} has no bug families"
+
+
+def test_all_deps_have_type():
+    """Every dependency definition must have a type."""
+    for dep in _DEP_DEFS:
+        assert dep.type, f"{dep.name} has no type"
+
+
+# ── full orchestration tests ────────────────────────────────────────────────
+
+
+def test_run_dependency_scan_basic(tmp_path):
+    """End-to-end with a vault using Chainlink + ERC4626 + UUPS."""
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "Vault.sol").write_text(
+        """
+pragma solidity ^0.8.0;
+
+import "@openzeppelin/contracts/token/ERC20/extensions/ERC4626.sol";
+import "@openzeppelin/contracts/proxy/utils/UUPSUpgradeable.sol";
+
+contract Vault is ERC4626, UUPSUpgradeable {
+    AggregatorV3Interface public oracle;
+
+    function getPrice() internal view returns (uint256) {
+        (, int256 price,,,) = oracle.latestRoundData();
+        return uint256(price);
+    }
+
+    function _authorizeUpgrade(address impl) internal override {}
+
+    function deposit(uint256 assets) external {
+        uint256 shares = convertToShares(assets);
+    }
+}
+"""
+    )
+
+    deps = run_dependency_scan(
+        tmp_path,
+        scope={},
+        fingerprint={},
+        provenance={},
+        skip_tools=True,
+    )
+
+    names = [d.name for d in deps]
+    assert "Chainlink" in names
+    assert "ERC-4626" in names
+    assert "Proxy (UUPS)" in names
+
+    # Check bug families are populated
+    chainlink = next(d for d in deps if d.name == "Chainlink")
+    assert any("staleness" in b.lower() for b in chainlink.bugFamilies)
+
+    erc4626 = next(d for d in deps if d.name == "ERC-4626")
+    assert any("inflation" in b.lower() for b in erc4626.bugFamilies)
+
+
+def test_run_dependency_scan_defi_router(tmp_path):
+    """DEX router with Uniswap + permit."""
+    contracts = tmp_path / "contracts"
+    contracts.mkdir()
+    (contracts / "Router.sol").write_text(
+        """
+pragma solidity ^0.8.0;
+
+import {ISwapRouter} from "@uniswap/v3-periphery/contracts/interfaces/ISwapRouter.sol";
+
+contract Router {
+    ISwapRouter public router;
+
+    function swap(address tokenIn, uint256 amountIn) external {
+        router.exactInput(ISwapRouter.ExactInputParams({
+            tokenIn: tokenIn,
+            amountIn: amountIn
+        }));
+    }
+
+    function permitSwap(
+        address token,
+        uint256 amount,
+        uint256 deadline,
+        uint8 v, bytes32 r, bytes32 s
+    ) external {
+        IERC20Permit(token).permit(msg.sender, address(this), amount, deadline, v, r, s);
+    }
+}
+"""
+    )
+
+    deps = run_dependency_scan(
+        tmp_path,
+        scope={},
+        fingerprint={},
+        provenance={},
+        skip_tools=True,
+    )
+
+    names = [d.name for d in deps]
+    assert "Uniswap V3" in names
+    assert "EIP-712 / Permit" in names
+
+    uni = next(d for d in deps if d.name == "Uniswap V3")
+    assert any("sandwich" in b.lower() for b in uni.bugFamilies)
+
+
+def test_run_dependency_scan_empty_repo(tmp_path):
+    """Empty repo → no deps."""
+    deps = run_dependency_scan(
+        tmp_path,
+        scope={},
+        fingerprint={},
+        provenance={},
+        skip_tools=True,
+    )
+    assert deps == []
+
+
+def test_run_dependency_scan_scope_seed(tmp_path):
+    """Scope-seeded deps are included even without source matches."""
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "Vault.sol").write_text(
+        """
+pragma solidity ^0.8.0;
+contract Vault { uint256 public value; }
+"""
+    )
+
+    deps = run_dependency_scan(
+        tmp_path,
+        scope={
+            "dependencies": [
+                {"name": "CustomDEX", "type": "dex", "bugFamilies": ["Price oracle"]},
+            ]
+        },
+        fingerprint={},
+        provenance={},
+        skip_tools=True,
+    )
+
+    names = [d.name for d in deps]
+    assert "CustomDEX" in names
+
+
+def test_dependency_model_serialization():
+    dep = Dependency(
+        name="Chainlink",
+        type="oracle",
+        files=["Vault.sol"],
+        bugFamilies=["Staleness check missing"],
+    )
+    from dataclasses import asdict
+    d = asdict(dep)
+    assert d["name"] == "Chainlink"
+    assert d["type"] == "oracle"
+    assert d["files"] == ["Vault.sol"]
+    assert d["bugFamilies"] == ["Staleness check missing"]

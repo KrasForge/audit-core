@@ -1,0 +1,478 @@
+"""
+Phase 1.3.1 — Metadata & Compiler Fingerprinting
+
+Bytecode-only path: decode CBOR metadata footer, query Sourcify,
+parse local build artifacts → populates fingerprint.metadataFingerprints[]
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import struct
+from pathlib import Path
+
+from audit_core.models import CborMetadata, ContractMetadataFingerprint, Optimizer
+from audit_core.runner import log, run, save_raw, which
+
+PHASE = "1.3.1"
+
+
+def _log(msg: str) -> None:
+    log(PHASE, msg)
+
+
+# ── CBOR footer parsing ────────────────────────────────────────────────────
+
+
+def _strip_0x(hex_str: str) -> str:
+    s = hex_str.strip()
+    return s[2:] if s.startswith("0x") or s.startswith("0X") else s
+
+
+def decode_cbor_metadata(bytecode_hex: str) -> CborMetadata:
+    """Decode the CBOR metadata footer appended by solc.
+
+    The last 2 bytes encode the footer length.  We then do minimal
+    CBOR map parsing — enough for the fields solc actually emits
+    (solc, ipfs, bzzr1, experimental).  This avoids a third-party
+    CBOR dependency while covering the real-world encoding.
+    """
+    raw = _strip_0x(bytecode_hex)
+    if len(raw) < 4:
+        return CborMetadata()
+
+    try:
+        data = bytes.fromhex(raw)
+    except ValueError:
+        return CborMetadata()
+
+    if len(data) < 2:
+        return CborMetadata()
+
+    footer_len = struct.unpack(">H", data[-2:])[0]
+    if footer_len == 0 or footer_len + 2 > len(data):
+        return CborMetadata()
+
+    cbor_bytes = data[-(footer_len + 2) : -2]
+    return _parse_cbor_map(cbor_bytes)
+
+
+def _parse_cbor_map(data: bytes) -> CborMetadata:
+    """Minimal CBOR map parser for solc metadata footer.
+
+    Solc emits a small top-level map with text-string keys.
+    We parse just enough CBOR to extract the known fields.
+    """
+    result = CborMetadata()
+    if not data:
+        return result
+
+    pos = 0
+
+    def _read_uint(b: int, p: int) -> tuple[int, int]:
+        """Read a CBOR unsigned integer."""
+        additional = b & 0x1F
+        if additional < 24:
+            return additional, p
+        if additional == 24:
+            return data[p], p + 1
+        if additional == 25:
+            return struct.unpack(">H", data[p : p + 2])[0], p + 2
+        if additional == 26:
+            return struct.unpack(">I", data[p : p + 4])[0], p + 4
+        if additional == 27:
+            return struct.unpack(">Q", data[p : p + 8])[0], p + 8
+        return 0, p
+
+    try:
+        first = data[pos]
+        pos += 1
+        major = first >> 5
+        if major != 5:  # not a map
+            return result
+
+        n_items, pos = _read_uint(first, pos)
+
+        for _ in range(n_items):
+            # key — expect text string (major 3)
+            kb = data[pos]
+            pos += 1
+            k_major = kb >> 5
+            if k_major != 3:
+                break
+            k_len, pos = _read_uint(kb, pos)
+            key = data[pos : pos + k_len].decode("utf-8", errors="replace")
+            pos += k_len
+
+            # value
+            vb = data[pos]
+            pos += 1
+            v_major = vb >> 5
+
+            if key == "solc" and v_major == 2:  # byte string
+                v_len, pos = _read_uint(vb, pos)
+                ver_bytes = data[pos : pos + v_len]
+                pos += v_len
+                if v_len == 3:
+                    result.solcVersion = (
+                        f"{ver_bytes[0]}.{ver_bytes[1]}.{ver_bytes[2]}"
+                    )
+                else:
+                    result.solcVersion = ver_bytes.hex()
+            elif key == "ipfs" and v_major == 2:
+                v_len, pos = _read_uint(vb, pos)
+                result.ipfsHash = data[pos : pos + v_len].hex()
+                pos += v_len
+            elif key == "bzzr1" and v_major == 2:
+                v_len, pos = _read_uint(vb, pos)
+                result.bzzr1Hash = data[pos : pos + v_len].hex()
+                pos += v_len
+            elif key == "experimental" and v_major == 7:
+                # simple value: true (0xf5) / false (0xf4)
+                additional = vb & 0x1F
+                result.experimental = additional == 21  # true
+            else:
+                # skip unknown value (best effort)
+                if v_major in (2, 3):  # byte/text string
+                    v_len, pos = _read_uint(vb, pos)
+                    pos += v_len
+                elif v_major == 0:  # uint
+                    _, pos = _read_uint(vb, pos)
+                elif v_major == 7:  # simple
+                    pass  # already consumed the byte
+                else:
+                    break  # unknown major type, bail
+    except (IndexError, struct.error):
+        pass
+
+    return result
+
+
+# ── bytecode fetching ──────────────────────────────────────────────────────
+
+
+def _fetch_bytecode_cast(
+    address: str, rpc_url: str, repo: Path
+) -> str:
+    """Fetch runtime bytecode via ``cast code``."""
+    cmd = ["cast", "code", address, "--rpc-url", rpc_url]
+    result = run(cmd, cwd=repo, timeout=30)
+    if result.returncode == 0 and result.stdout:
+        return result.stdout.strip()
+    return ""
+
+
+# ── Sourcify lookup ────────────────────────────────────────────────────────
+
+
+def _query_sourcify(
+    address: str, chain_id: int, repo: Path
+) -> dict:
+    """Query Sourcify verification API via curl.
+
+    Returns parsed JSON on success, empty dict on failure.
+    """
+    url = (
+        f"https://sourcify.dev/server/check-by-addresses"
+        f"?addresses={address}&chainIds={chain_id}"
+    )
+    result = run(
+        ["curl", "-sf", url],
+        cwd=repo,
+        timeout=15,
+    )
+    if result.returncode != 0 or not result.stdout:
+        return {}
+    try:
+        data = json.loads(result.stdout)
+        if isinstance(data, list) and data:
+            return data[0]
+        return data if isinstance(data, dict) else {}
+    except (json.JSONDecodeError, IndexError):
+        return {}
+
+
+def _sourcify_match_status(sourcify_data: dict) -> str:
+    """Extract match status from Sourcify response."""
+    # Sourcify check-by-addresses returns: [{address, chainIds: [{chainId, status}]}]
+    chain_ids = sourcify_data.get("chainIds", [])
+    if not chain_ids:
+        status = sourcify_data.get("status", "")
+        return status if isinstance(status, str) else ""
+    for entry in chain_ids:
+        status = entry.get("status", "")
+        if status:
+            return status
+    return ""
+
+
+# ── local build artifact parsing ───────────────────────────────────────────
+
+
+def parse_foundry_artifact(artifact_path: Path) -> ContractMetadataFingerprint:
+    """Parse a Foundry ``out/`` artifact JSON for compiler metadata."""
+    fp = ContractMetadataFingerprint()
+    try:
+        data = json.loads(artifact_path.read_text())
+    except (json.JSONDecodeError, OSError):
+        return fp
+
+    # rawMetadata is a JSON string
+    raw_meta = data.get("rawMetadata") or data.get("metadata")
+    if isinstance(raw_meta, str):
+        try:
+            meta = json.loads(raw_meta)
+        except json.JSONDecodeError:
+            meta = {}
+    elif isinstance(raw_meta, dict):
+        meta = raw_meta
+    else:
+        meta = {}
+
+    if meta:
+        compiler = meta.get("compiler", {})
+        fp.compilerVersion = compiler.get("version", "")
+        fp.language = meta.get("language", "")
+
+        settings = meta.get("settings", {})
+        fp.evmVersion = settings.get("evmVersion", "")
+
+        opt = settings.get("optimizer", {})
+        fp.optimizer = Optimizer(
+            enabled=opt.get("enabled", False),
+            runs=opt.get("runs", 0),
+        )
+
+        meta_settings = settings.get("metadata", {})
+        bch = meta_settings.get("bytecodeHash", "")
+        if bch:
+            fp.metadataHashType = bch
+
+    return fp
+
+
+def parse_hardhat_build_info(build_info_path: Path) -> list[ContractMetadataFingerprint]:
+    """Parse a Hardhat ``artifacts/build-info/*.json`` for compiler metadata."""
+    results: list[ContractMetadataFingerprint] = []
+    try:
+        data = json.loads(build_info_path.read_text())
+    except (json.JSONDecodeError, OSError):
+        return results
+
+    solc_version = data.get("solcVersion", "")
+    inp = data.get("input", {})
+    settings = inp.get("settings", {})
+    evm_version = settings.get("evmVersion", "")
+    opt = settings.get("optimizer", {})
+    optimizer = Optimizer(
+        enabled=opt.get("enabled", False),
+        runs=opt.get("runs", 0),
+    )
+
+    # Create one fingerprint per contract in output
+    output = data.get("output", {})
+    contracts = output.get("contracts", {})
+    for source_file, file_contracts in contracts.items():
+        for contract_name in file_contracts:
+            fp = ContractMetadataFingerprint(
+                compilerVersion=solc_version,
+                evmVersion=evm_version,
+                optimizer=optimizer,
+                language="Solidity",
+                notes=f"{source_file}:{contract_name}",
+            )
+            results.append(fp)
+
+    # If no output contracts found, return a single entry with input settings
+    if not results:
+        fp = ContractMetadataFingerprint(
+            compilerVersion=solc_version,
+            evmVersion=evm_version,
+            optimizer=optimizer,
+            language="Solidity",
+        )
+        results.append(fp)
+
+    return results
+
+
+# ── local artifact discovery ───────────────────────────────────────────────
+
+
+def _find_foundry_artifacts(repo: Path) -> list[Path]:
+    """Find Foundry build artifacts in out/."""
+    out_dir = repo / "out"
+    if not out_dir.is_dir():
+        return []
+    artifacts = []
+    for p in out_dir.rglob("*.json"):
+        # Skip debug files and cache
+        if ".dbg." in p.name or "debug" in p.name.lower() or "cache" in p.parts:
+            continue
+        artifacts.append(p)
+    return sorted(artifacts)
+
+
+def _find_hardhat_build_info(repo: Path) -> list[Path]:
+    """Find Hardhat build-info files."""
+    bi_dir = repo / "artifacts" / "build-info"
+    if not bi_dir.is_dir():
+        return []
+    return sorted(bi_dir.glob("*.json"))
+
+
+# ── orchestrator ────────────────────────────────────────────────────────────
+
+
+def _extract_addresses(scope: dict) -> list[dict]:
+    """Extract address entries from scope.json chains[] structure.
+
+    Returns list of dicts: {address, chainId, name?}
+    """
+    entries: list[dict] = []
+    chains = scope.get("chains", [])
+    for chain in chains:
+        chain_id = chain.get("chainId", 0)
+        addrs = chain.get("addresses", {})
+        if isinstance(addrs, dict):
+            for name, addr in addrs.items():
+                if isinstance(addr, str) and addr:
+                    entries.append(
+                        {"address": addr, "chainId": chain_id, "name": name}
+                    )
+        elif isinstance(addrs, list):
+            for addr in addrs:
+                if isinstance(addr, str) and addr:
+                    entries.append({"address": addr, "chainId": chain_id})
+    return entries
+
+
+def run_metadata_fingerprint(
+    repo: Path,
+    scope: dict,
+    environment: dict,
+    *,
+    output_dir: Path | None = None,
+    skip_tools: bool = False,
+) -> list[ContractMetadataFingerprint]:
+    """Phase 1.3.1 — Metadata & Compiler Fingerprinting.
+
+    For bytecode-only targets: fetch bytecode, decode CBOR footer,
+    query Sourcify, and compare against local build artifacts.
+    """
+    _log("starting metadata & compiler fingerprinting")
+
+    results: list[ContractMetadataFingerprint] = []
+    rpc_endpoints = environment.get("rpcEndpoints", [])
+    default_rpc = rpc_endpoints[0] if rpc_endpoints else ""
+    has_cast = not skip_tools and which("cast")
+    has_curl = not skip_tools and which("curl")
+
+    # ── on-chain targets ────────────────────────────────────────────────
+    addr_entries = _extract_addresses(scope)
+    _log(f"found {len(addr_entries)} on-chain addresses")
+
+    for entry in addr_entries:
+        address = entry["address"]
+        chain_id = entry.get("chainId", 0)
+        name = entry.get("name", "")
+        _log(f"processing {name or address} (chain {chain_id})")
+
+        fp = ContractMetadataFingerprint(
+            address=address,
+            chainId=chain_id,
+        )
+
+        # Fetch bytecode
+        bytecode = ""
+        if has_cast and default_rpc:
+            bytecode = _fetch_bytecode_cast(address, default_rpc, repo)
+            save_raw(
+                output_dir,
+                f"bytecode-{name or address}",
+                bytecode,
+            )
+
+        # Decode CBOR metadata footer
+        if bytecode:
+            cbor = decode_cbor_metadata(bytecode)
+            fp.cbor = cbor
+            if cbor.solcVersion:
+                fp.compilerVersion = cbor.solcVersion
+                fp.language = "Solidity"
+            if cbor.ipfsHash:
+                fp.metadataHash = cbor.ipfsHash
+                fp.metadataHashType = "ipfs"
+            elif cbor.bzzr1Hash:
+                fp.metadataHash = cbor.bzzr1Hash
+                fp.metadataHashType = "bzzr1"
+
+            save_raw(
+                output_dir,
+                f"cbor-{name or address}",
+                (
+                    f"solcVersion: {cbor.solcVersion}\n"
+                    f"ipfsHash: {cbor.ipfsHash}\n"
+                    f"bzzr1Hash: {cbor.bzzr1Hash}\n"
+                    f"experimental: {cbor.experimental}\n"
+                ),
+            )
+
+        # Query Sourcify
+        if has_curl and chain_id:
+            sourcify = _query_sourcify(address, chain_id, repo)
+            match_status = _sourcify_match_status(sourcify)
+            fp.sourcifyMatch = match_status
+            save_raw(
+                output_dir,
+                f"sourcify-{name or address}",
+                json.dumps(sourcify, indent=2),
+            )
+            if match_status:
+                _log(f"  Sourcify: {match_status}")
+
+        results.append(fp)
+
+    # ── local build artifacts ───────────────────────────────────────────
+    foundry_artifacts = _find_foundry_artifacts(repo)
+    if foundry_artifacts:
+        _log(f"found {len(foundry_artifacts)} Foundry artifacts")
+        artifact_lines: list[str] = []
+        for art in foundry_artifacts:
+            art_fp = parse_foundry_artifact(art)
+            if art_fp.compilerVersion:
+                try:
+                    rel = str(art.relative_to(repo))
+                except ValueError:
+                    rel = art.name
+                art_fp.notes = rel
+                art_fp.buildArtifactMatch = True
+                results.append(art_fp)
+                artifact_lines.append(
+                    f"{rel}: solc {art_fp.compilerVersion}, "
+                    f"evm={art_fp.evmVersion}, "
+                    f"opt={'on' if art_fp.optimizer.enabled else 'off'}"
+                    f"({art_fp.optimizer.runs})"
+                )
+        save_raw(output_dir, "foundry-artifacts", "\n".join(artifact_lines))
+
+    hardhat_infos = _find_hardhat_build_info(repo)
+    if hardhat_infos:
+        _log(f"found {len(hardhat_infos)} Hardhat build-info files")
+        info_lines: list[str] = []
+        for bi in hardhat_infos:
+            bi_fps = parse_hardhat_build_info(bi)
+            for bi_fp in bi_fps:
+                bi_fp.buildArtifactMatch = True
+                results.append(bi_fp)
+                info_lines.append(
+                    f"{bi.name}: solc {bi_fp.compilerVersion}, "
+                    f"evm={bi_fp.evmVersion}, "
+                    f"opt={'on' if bi_fp.optimizer.enabled else 'off'}"
+                    f"({bi_fp.optimizer.runs})"
+                )
+        save_raw(output_dir, "hardhat-build-info", "\n".join(info_lines))
+
+    _log(f"done: {len(results)} fingerprint entries")
+    return results

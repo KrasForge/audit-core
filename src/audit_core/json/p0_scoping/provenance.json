@@ -1,0 +1,22 @@
+{
+  "commit": "",
+  "commitVerified": false,
+  "submodules": [
+    {
+      "path": "",
+      "pinnedTo": "",
+      "verified": false
+    }
+  ],
+  "vendoredDeps": [
+    {
+      "path": "",
+      "locallyModified": false,
+      "diffSummary": null
+    }
+  ],
+  "generatedFiles": [],
+  "buildReproducible": false,
+  "deployedBytecodeMatch": false,
+  "notes": ""
+}

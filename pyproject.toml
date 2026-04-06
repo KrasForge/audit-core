@@ -15,6 +15,7 @@ audit-core = "audit_core.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/audit_core"]
+artifacts = ["src/audit_core/json/**/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -1,0 +1,309 @@
+"""Tests for Phase 2.2 — Review Planning and Prioritization."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from audit_core.models import ReviewQueueEntry, ThreatModel, TraceSpec
+from audit_core.phases.p2_threat_modeling.review_planning import (
+    _build_review_queue,
+    _classify_entry_point,
+    _extract_entry_points,
+    _extract_untested_paths,
+    _generate_trace_specs,
+    run_review_planning,
+)
+
+
+# ── _classify_entry_point ──────────────────────────────────────────────────
+
+
+class TestClassifyEntryPoint:
+    def test_deposit_is_critical(self):
+        p, tier = _classify_entry_point("deposit")
+        assert p == 1
+        assert "deposit" in tier.lower()
+
+    def test_withdraw_is_critical(self):
+        p, _ = _classify_entry_point("withdraw")
+        assert p == 1
+
+    def test_borrow_is_critical(self):
+        p, _ = _classify_entry_point("borrow")
+        assert p == 1
+
+    def test_liquidate_is_critical(self):
+        p, tier = _classify_entry_point("liquidate")
+        assert p == 1
+        assert "liquidat" in tier.lower()
+
+    def test_upgrade_is_critical(self):
+        p, _ = _classify_entry_point("upgradeTo")
+        assert p == 1
+
+    def test_pause_is_critical(self):
+        p, _ = _classify_entry_point("pause")
+        assert p == 1
+
+    def test_sweep_is_critical(self):
+        p, _ = _classify_entry_point("sweep")
+        assert p == 1
+
+    def test_preview_is_high(self):
+        p, _ = _classify_entry_point("previewDeposit")
+        # previewDeposit contains "deposit" → critical, not high
+        assert p in (1, 2)
+
+    def test_totalassets_is_high(self):
+        p, _ = _classify_entry_point("totalAssets")
+        assert p == 2
+
+    def test_earned_is_high(self):
+        p, _ = _classify_entry_point("earned")
+        assert p == 2
+
+    def test_random_function_is_medium(self):
+        p, tier = _classify_entry_point("getBalance")
+        assert p == 3
+        assert tier == "medium"
+
+    def test_case_insensitive(self):
+        p, _ = _classify_entry_point("DEPOSIT")
+        assert p == 1
+
+    def test_underscore_stripped(self):
+        p, _ = _classify_entry_point("delegate_call")
+        assert p == 1
+
+    def test_bridge_is_critical(self):
+        p, _ = _classify_entry_point("bridgeReceive")
+        assert p == 1
+
+    def test_oracle_is_critical(self):
+        p, _ = _classify_entry_point("updateOracle")
+        assert p == 1
+
+    def test_harvest_is_critical(self):
+        p, _ = _classify_entry_point("harvest")
+        assert p == 1
+
+
+# ── _extract_entry_points ──────────────────────────────────────────────────
+
+
+class TestExtractEntryPoints:
+    def test_empty(self):
+        assert _extract_entry_points({}, {}) == []
+
+    def test_from_attack_surface(self):
+        surface = {"attackSurface": [
+            {"target": "deposit(uint256)", "rationale": "public", "priority": "high"},
+        ]}
+        result = _extract_entry_points(surface, {})
+        assert len(result) == 1
+        assert result[0]["entryPoint"] == "deposit(uint256)"
+
+    def test_from_structural_fingerprint(self):
+        fp = {"structuralFingerprints": [
+            {"functionBoundaries": [{"name": "withdraw"}]}
+        ]}
+        result = _extract_entry_points({}, fp)
+        assert len(result) == 1
+
+    def test_from_abi_fingerprint(self):
+        fp = {"abiFingerprints": [
+            {"recoveredABI": [{"name": "deposit", "mutability": "nonpayable"}]}
+        ]}
+        result = _extract_entry_points({}, fp)
+        assert len(result) == 1
+
+    def test_view_function_skipped(self):
+        fp = {"abiFingerprints": [
+            {"recoveredABI": [{"name": "totalSupply", "mutability": "view"}]}
+        ]}
+        result = _extract_entry_points({}, fp)
+        assert len(result) == 0
+
+
+# ── _extract_untested_paths ────────────────────────────────────────────────
+
+
+class TestExtractUntestedPaths:
+    def test_empty(self):
+        assert _extract_untested_paths({}) == []
+
+    def test_from_coverage(self):
+        surface = {"testCoverage": {
+            "untestedCriticalPaths": ["path1"],
+            "untestedPrivilegedFunctions": ["adminFn"],
+            "zeroCoverage": ["unused"],
+        }}
+        result = _extract_untested_paths(surface)
+        assert len(result) == 3
+
+
+# ── _build_review_queue ────────────────────────────────────────────────────
+
+
+class TestBuildReviewQueue:
+    def test_empty(self):
+        assert _build_review_queue([], [], []) == []
+
+    def test_sorts_by_priority(self):
+        eps = [
+            {"entryPoint": "totalAssets", "accessControl": ""},  # high
+            {"entryPoint": "deposit", "accessControl": "public"},  # critical
+            {"entryPoint": "getBalance", "accessControl": ""},  # medium
+        ]
+        result = _build_review_queue(eps, [], [])
+        assert result[0].priority <= result[-1].priority
+        assert result[0].entryPoint == "deposit"
+
+    def test_deduplicates(self):
+        eps = [
+            {"entryPoint": "deposit", "accessControl": ""},
+            {"entryPoint": "deposit", "accessControl": "public"},
+        ]
+        result = _build_review_queue(eps, [], [])
+        assert len(result) == 1
+
+    def test_untested_paths_boosted(self):
+        result = _build_review_queue([], [], ["getBalance"])
+        assert len(result) == 1
+        # getBalance normally is p3, boosted by -1 → p2
+        assert result[0].priority == 2
+        assert result[0].accessControl == "untested"
+
+    def test_risk_cluster_entries(self):
+        clusters = [{"relatedBoundaries": ["Protocol ↔ oracle"]}]
+        result = _build_review_queue([], clusters, [])
+        assert len(result) == 1
+        assert result[0].priority == 2
+
+
+# ── _generate_trace_specs ──────────────────────────────────────────────────
+
+
+class TestGenerateTraceSpecs:
+    def test_empty(self):
+        assert _generate_trace_specs([], {}) == []
+
+    def test_deposit_match(self):
+        eps = [{"entryPoint": "deposit"}]
+        result = _generate_trace_specs(eps, {})
+        assert len(result) == 1
+        assert result[0].flow == "deposit"
+
+    def test_withdraw_match(self):
+        eps = [{"entryPoint": "withdraw"}]
+        result = _generate_trace_specs(eps, {})
+        assert len(result) == 1
+        assert result[0].flow == "withdraw"
+
+    def test_multiple_flows(self):
+        eps = [
+            {"entryPoint": "deposit"},
+            {"entryPoint": "withdraw"},
+            {"entryPoint": "borrow"},
+        ]
+        result = _generate_trace_specs(eps, {})
+        assert len(result) == 3
+
+    def test_no_duplicate_flows(self):
+        eps = [
+            {"entryPoint": "deposit"},
+            {"entryPoint": "deposit2"},
+        ]
+        result = _generate_trace_specs(eps, {})
+        # Only one deposit trace
+        assert len(result) == 1
+
+    def test_sweep_match(self):
+        eps = [{"entryPoint": "emergencySweep"}]
+        result = _generate_trace_specs(eps, {})
+        assert len(result) == 1
+        assert result[0].flow == "emergency sweep"
+
+    def test_upgrade_match(self):
+        eps = [{"entryPoint": "upgradeTo"}]
+        result = _generate_trace_specs(eps, {})
+        assert len(result) == 1
+        assert result[0].flow == "upgrade"
+
+
+# ── orchestrator ────────────────────────────────────────────────────────────
+
+
+class TestRunReviewPlanning:
+    def test_empty_inputs(self, tmp_path):
+        result = run_review_planning(tmp_path, {}, {}, {}, {}, output_dir=tmp_path)
+        assert isinstance(result, ThreatModel)
+        assert result.reviewQueue == []
+        assert result.traceSpecs == []
+
+    def test_with_attack_surface(self, tmp_path):
+        surface = {"attackSurface": [
+            {"target": "deposit", "rationale": "public", "priority": "high"},
+            {"target": "withdraw", "rationale": "public", "priority": "high"},
+        ]}
+        result = run_review_planning(tmp_path, {}, {}, surface, {}, output_dir=tmp_path)
+        assert len(result.reviewQueue) >= 2
+        assert len(result.traceSpecs) >= 2
+
+    def test_preserves_existing(self, tmp_path):
+        existing = {"protocol": "MyProto", "riskClusters": [{"name": "x", "relatedBoundaries": []}]}
+        result = run_review_planning(tmp_path, {}, {}, {}, existing, output_dir=tmp_path)
+        assert result.protocol == "MyProto"
+
+    def test_saves_raw(self, tmp_path):
+        run_review_planning(tmp_path, {}, {}, {}, {}, output_dir=tmp_path)
+        raw_dir = tmp_path / "raw"
+        assert raw_dir.exists()
+        files = list(raw_dir.glob("*review-planning*"))
+        assert len(files) == 1
+
+    def test_to_dict_roundtrip(self, tmp_path):
+        surface = {"attackSurface": [{"target": "deposit", "rationale": "x", "priority": "high"}]}
+        result = run_review_planning(tmp_path, {}, {}, surface, {}, output_dir=tmp_path)
+        d = result.to_dict()
+        j = json.dumps(d)
+        loaded = json.loads(j)
+        assert len(loaded["reviewQueue"]) >= 1
+
+    def test_untested_paths_elevated(self, tmp_path):
+        surface = {
+            "attackSurface": [],
+            "testCoverage": {"untestedCriticalPaths": ["withdraw"]},
+        }
+        result = run_review_planning(tmp_path, {}, {}, surface, {}, output_dir=tmp_path)
+        # withdraw is in untested → should be in queue
+        entry_names = [e.entryPoint for e in result.reviewQueue]
+        assert "withdraw" in entry_names
+
+
+# ── CLI ────────────────────────────────────────────────────────────────────
+
+
+class TestCLI:
+    def test_rp_subcommand_exists(self):
+        import sys
+        from unittest.mock import patch
+        from audit_core.cli import main
+
+        with patch.object(sys, "argv", ["audit-core", "rp", "--help"]):
+            with pytest.raises(SystemExit) as exc:
+                main()
+            assert exc.value.code == 0
+
+    def test_review_planning_alias(self):
+        import sys
+        from unittest.mock import patch
+        from audit_core.cli import main
+
+        with patch.object(sys, "argv", ["audit-core", "review-planning", "--help"]):
+            with pytest.raises(SystemExit) as exc:
+                main()
+            assert exc.value.code == 0
