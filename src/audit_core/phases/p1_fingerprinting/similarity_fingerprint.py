@@ -1,0 +1,720 @@
+"""
+Phase 1.3.5 — Similarity & Clone Fingerprinting
+
+Terminal layer of the bytecode-only pipeline.  Answers *"have I seen
+this contract before?"* by comparing bytecode hashes, selector overlap,
+and normalised code to known contracts and local artefacts.
+
+Four tool buckets:
+  1. Source clones — hash / normalised comparison of Solidity files
+  2. Function-level similarity — selector-set overlap ratio
+  3. Deployed-bytecode similarity — exact / stripped-metadata matching
+  4. Family classification — reuse from 1.3.4
+
+Populates: ``cloneOf``, ``similarTo[]``, ``confidenceScore``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from pathlib import Path
+
+from audit_core.models import SimilarityFingerprint, SimilarityMatch
+from audit_core.runner import log, run, save_raw, which
+
+PHASE = "1.3.5"
+
+
+def _log(msg: str) -> None:
+    log(PHASE, msg)
+
+
+# ── bytecode normalisation ────────────────────────────────────────────────
+
+
+def strip_0x(hexstr: str) -> str:
+    """Remove optional ``0x`` prefix and lowercase."""
+    raw = hexstr.strip()
+    if raw.startswith(("0x", "0X")):
+        raw = raw[2:]
+    return raw.lower()
+
+
+def strip_cbor_metadata(bytecode_hex: str) -> str:
+    """Strip the trailing CBOR metadata block from runtime bytecode.
+
+    Solidity appends a CBOR-encoded metadata block whose last two bytes
+    encode its length.  Removing it allows two contracts compiled from
+    the same source with different metadata to compare equal.
+    """
+    raw = strip_0x(bytecode_hex)
+    if len(raw) < 4:
+        return raw
+
+    try:
+        meta_len = int(raw[-4:], 16) * 2  # length in hex chars
+    except ValueError:
+        return raw
+
+    if meta_len >= len(raw) or meta_len < 4:
+        return raw
+
+    return raw[: -meta_len - 4]  # strip metadata + length suffix
+
+
+def strip_constructor_args(bytecode_hex: str) -> str:
+    """Strip constructor arguments (trailing ABI-encoded data).
+
+    After CBOR removal the code should end at the last STOP / INVALID /
+    RETURN / REVERT opcode.  Anything appended beyond the runtime code
+    section is constructor-immutable data.
+
+    This is a heuristic: we trim trailing 32-byte-aligned zero-padded
+    segments that look like ABI words.
+    """
+    raw = strip_0x(bytecode_hex)
+    # A full-pass heuristic: strip at the nearest 64-char boundary that
+    # is followed only by data-like hex (no opcodes detected).  For now
+    # we simply return the CBOR-stripped bytecode.
+    return raw
+
+
+def normalise_bytecode(bytecode_hex: str) -> str:
+    """Normalise bytecode for comparison: strip 0x prefix, CBOR metadata."""
+    raw = strip_cbor_metadata(bytecode_hex)
+    return strip_constructor_args(raw)
+
+
+def bytecode_hash(bytecode_hex: str) -> str:
+    """SHA-256 hash of raw bytecode (after 0x strip)."""
+    raw = strip_0x(bytecode_hex)
+    if not raw:
+        return ""
+    return hashlib.sha256(bytes.fromhex(raw)).hexdigest()
+
+
+def normalised_bytecode_hash(bytecode_hex: str) -> str:
+    """SHA-256 hash of normalised bytecode (metadata stripped)."""
+    norm = normalise_bytecode(bytecode_hex)
+    if not norm:
+        return ""
+    try:
+        return hashlib.sha256(bytes.fromhex(norm)).hexdigest()
+    except ValueError:
+        return ""
+
+
+# ── selector overlap similarity ───────────────────────────────────────────
+
+
+def selector_overlap(a_sels: list[str], b_sels: list[str]) -> float:
+    """Jaccard index of two selector sets.  Returns 0.0–1.0."""
+    sa = set(a_sels)
+    sb = set(b_sels)
+    if not sa and not sb:
+        return 0.0
+    intersection = sa & sb
+    union = sa | sb
+    return len(intersection) / len(union) if union else 0.0
+
+
+# ── source-code normalisation & hashing ───────────────────────────────────
+
+
+def normalise_source(source_text: str) -> str:
+    """Normalise Solidity source for clone comparison.
+
+    Strips comments, pragmas, whitespace, and import paths to produce a
+    canonical token stream that is resilient to formatting changes.
+    """
+    text = source_text
+    # Remove block comments
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+    # Remove line comments
+    text = re.sub(r"//[^\n]*", "", text)
+    # Remove pragma lines
+    text = re.sub(r"pragma\s+[^;]+;", "", text)
+    # Remove import lines
+    text = re.sub(r"import\s+[^;]+;", "", text)
+    # Collapse whitespace
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
+def source_hash(source_text: str) -> str:
+    """SHA-256 of normalised source text."""
+    norm = normalise_source(source_text)
+    if not norm:
+        return ""
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()
+
+
+# ── Foundry / Hardhat artefact helpers ────────────────────────────────────
+
+
+def _find_foundry_artifacts(repo: Path) -> list[Path]:
+    """Find Foundry build artefacts in out/."""
+    out_dir = repo / "out"
+    if not out_dir.is_dir():
+        return []
+    arts: list[Path] = []
+    for p in out_dir.rglob("*.json"):
+        if ".dbg." in p.name or "debug" in p.name.lower() or "cache" in p.parts:
+            continue
+        arts.append(p)
+    return sorted(arts)
+
+
+def _find_hardhat_artifacts(repo: Path) -> list[Path]:
+    """Find Hardhat build artefacts in artifacts/."""
+    arts_dir = repo / "artifacts" / "contracts"
+    if not arts_dir.is_dir():
+        arts_dir = repo / "artifacts"
+    if not arts_dir.is_dir():
+        return []
+    arts: list[Path] = []
+    for p in arts_dir.rglob("*.json"):
+        if ".dbg." in p.name or "debug" in p.name.lower():
+            continue
+        arts.append(p)
+    return sorted(arts)
+
+
+def _extract_bytecode_from_artifact(artifact_path: Path) -> str:
+    """Extract deployed bytecode from a Foundry or Hardhat artefact."""
+    try:
+        data = json.loads(artifact_path.read_text())
+    except (json.JSONDecodeError, OSError):
+        return ""
+    deployed = data.get("deployedBytecode", {})
+    if isinstance(deployed, dict):
+        obj = deployed.get("object", "")
+        if obj:
+            return obj
+    bytecode = data.get("bytecode", {})
+    if isinstance(bytecode, dict):
+        obj = bytecode.get("object", "")
+        if obj:
+            return obj
+    return ""
+
+
+# ── Solidity source file finder ───────────────────────────────────────────
+
+
+def _find_solidity_sources(repo: Path) -> list[Path]:
+    """Find *.sol files in src/ or contracts/ directories."""
+    sources: list[Path] = []
+    for d in ("src", "contracts", "lib"):
+        sdir = repo / d
+        if sdir.is_dir():
+            sources.extend(sdir.rglob("*.sol"))
+    return sorted(sources)
+
+
+# ── address extraction (shared pattern) ───────────────────────────────────
+
+
+def _extract_addresses(scope: dict) -> list[dict]:
+    """Extract address entries from scope.json chains[] structure."""
+    entries: list[dict] = []
+    chains = scope.get("chains", [])
+    for chain in chains:
+        chain_id = chain.get("chainId", 0)
+        addrs = chain.get("addresses", {})
+        if isinstance(addrs, dict):
+            for name, addr in addrs.items():
+                if isinstance(addr, str) and addr:
+                    entries.append(
+                        {"address": addr, "chainId": chain_id, "name": name}
+                    )
+        elif isinstance(addrs, list):
+            for addr in addrs:
+                if isinstance(addr, str) and addr:
+                    entries.append({"address": addr, "chainId": chain_id})
+    return entries
+
+
+def _fetch_bytecode_cast(address: str, rpc_url: str, repo: Path) -> str:
+    """Fetch runtime bytecode via ``cast code``."""
+    result = run(
+        ["cast", "code", address, "--rpc-url", rpc_url],
+        cwd=repo,
+        timeout=30,
+    )
+    if result.returncode == 0 and result.stdout:
+        return result.stdout.strip()
+    return ""
+
+
+# ── cross-contract comparison helpers ─────────────────────────────────────
+
+
+def _build_local_registry(
+    repo: Path,
+) -> list[dict]:
+    """Build a local registry of contract bytecodes for comparison.
+
+    Scans Foundry / Hardhat artefacts and returns
+    [{"label": str, "bytecodeHash": str, "normHash": str,
+      "selectors": [str], "codeSize": int}].
+    """
+    registry: list[dict] = []
+
+    for arts, src in (
+        (_find_foundry_artifacts(repo), "foundry"),
+        (_find_hardhat_artifacts(repo), "hardhat"),
+    ):
+        for art in arts:
+            bc = _extract_bytecode_from_artifact(art)
+            if not bc:
+                continue
+            raw = strip_0x(bc)
+            try:
+                rel = str(art.relative_to(repo))
+            except ValueError:
+                rel = art.name
+
+            # Extract selectors from ABI
+            sels: list[str] = []
+            try:
+                data = json.loads(art.read_text())
+                abi = data.get("abi", [])
+                if isinstance(abi, list):
+                    for item in abi:
+                        if item.get("type") == "function":
+                            inp_types = ",".join(
+                                inp.get("type", "")
+                                for inp in item.get("inputs", [])
+                            )
+                            name = item.get("name", "")
+                            sig = f"{name}({inp_types})"
+                            # If we had keccak we'd compute selector; store sig
+                            sels.append(sig)
+            except (json.JSONDecodeError, OSError):
+                pass
+
+            registry.append({
+                "label": rel,
+                "bytecodeHash": bytecode_hash(raw),
+                "normHash": normalised_bytecode_hash(raw),
+                "selectors": sels,
+                "codeSize": len(raw) // 2,
+                "source": src,
+            })
+
+    return registry
+
+
+def _compare_to_registry(
+    target_hash: str,
+    target_norm_hash: str,
+    target_selectors: list[str],
+    registry: list[dict],
+    exclude_label: str = "",
+) -> tuple[str, list[SimilarityMatch]]:
+    """Compare a target contract against the local registry.
+
+    Returns (cloneOf, similarTo).
+    """
+    clone_of = ""
+    similar_to: list[SimilarityMatch] = []
+
+    for entry in registry:
+        if entry["label"] == exclude_label:
+            continue
+
+        # Exact bytecode match
+        if target_hash and entry["bytecodeHash"] == target_hash:
+            clone_of = entry["label"]
+            similar_to.append(SimilarityMatch(
+                name=entry["label"],
+                matchType="exact-bytecode",
+                similarity=1.0,
+                source=entry["source"],
+            ))
+            continue
+
+        # Normalised bytecode match (metadata-stripped)
+        if target_norm_hash and entry["normHash"] == target_norm_hash:
+            similar_to.append(SimilarityMatch(
+                name=entry["label"],
+                matchType="normalised-bytecode",
+                similarity=0.95,
+                source=entry["source"],
+            ))
+            if not clone_of:
+                clone_of = entry["label"]
+            continue
+
+        # Selector overlap — only when both have selectors
+        if target_selectors and entry["selectors"]:
+            overlap = selector_overlap(target_selectors, entry["selectors"])
+            if overlap >= 0.5:
+                similar_to.append(SimilarityMatch(
+                    name=entry["label"],
+                    matchType="selector-overlap",
+                    similarity=round(overlap, 4),
+                    source=entry["source"],
+                ))
+
+    return clone_of, similar_to
+
+
+# ── Sourcify similarity lookup ────────────────────────────────────────────
+
+
+def _run_sourcify_lookup(
+    address: str, chain_id: int, repo: Path, output_dir: Path | None,
+) -> dict:
+    """Query Sourcify for a verified source match."""
+    result = run(
+        [
+            "curl", "-sf",
+            f"https://sourcify.dev/server/check-by-addresses"
+            f"?addresses={address}&chainIds={chain_id}",
+        ],
+        cwd=repo,
+        timeout=30,
+    )
+    if result.returncode != 0 or not result.stdout:
+        return {}
+
+    save_raw(output_dir, f"sourcify-{address}", result.stdout)
+
+    try:
+        data = json.loads(result.stdout)
+        if isinstance(data, list) and data:
+            return data[0]
+    except json.JSONDecodeError:
+        pass
+    return {}
+
+
+# ── Etherscan similar-match lookup ────────────────────────────────────────
+
+
+def _run_etherscan_lookup(
+    address: str, repo: Path, output_dir: Path | None,
+) -> dict:
+    """Check Etherscan for verified source code of an address."""
+    result = run(
+        [
+            "cast", "etherscan-source", "--json", address,
+        ],
+        cwd=repo,
+        timeout=30,
+    )
+    if result.returncode != 0 or not result.stdout:
+        return {}
+
+    save_raw(output_dir, f"etherscan-{address}", result.stdout)
+
+    try:
+        data = json.loads(result.stdout)
+        if isinstance(data, dict):
+            return data
+    except json.JSONDecodeError:
+        pass
+    return {}
+
+
+# ── Slither-simil integration ────────────────────────────────────────────
+
+
+def _run_slither_simil(
+    target: str, repo: Path, output_dir: Path | None,
+) -> list[dict]:
+    """Run slither-simil for function-level ML similarity."""
+    result = run(
+        ["slither-simil", "info", target, "--json", "-"],
+        cwd=repo,
+        timeout=120,
+    )
+    if result.returncode != 0 or not result.stdout:
+        return []
+
+    save_raw(output_dir, f"slither-simil-{Path(target).name}", result.stdout)
+
+    try:
+        data = json.loads(result.stdout)
+        if isinstance(data, list):
+            return data
+    except json.JSONDecodeError:
+        pass
+    return []
+
+
+# ── confidence scoring ────────────────────────────────────────────────────
+
+
+def score_confidence(
+    clone_of: str,
+    similar_to: list[SimilarityMatch],
+) -> float:
+    """Compute a 0.0–1.0 confidence score.
+
+    - Exact clone → 1.0
+    - Normalised clone → 0.9
+    - High selector overlap → overlap score * 0.8
+    - Multiple weak signals with agreement → boosted
+    """
+    if not clone_of and not similar_to:
+        return 0.0
+
+    max_sim = 0.0
+    for m in similar_to:
+        if m.matchType == "exact-bytecode":
+            return 1.0
+        max_sim = max(max_sim, m.similarity)
+
+    if clone_of and max_sim >= 0.9:
+        return 0.95
+
+    if max_sim > 0:
+        return round(min(max_sim * 0.8, 0.95), 4)
+
+    return 0.1 if clone_of else 0.0
+
+
+# ── diffyscan (deployed vs source comparison) ──────────────────────────────
+
+
+def _run_diffyscan(
+    repo: Path, address: str, contract_path: str,
+    rpc_url: str, output_dir: Path | None,
+) -> str:
+    """Run ``diffyscan`` to compare deployed bytecode against local source.
+
+    Returns raw output string.
+    """
+    if not which("diffyscan"):
+        _log("diffyscan not found — skipping")
+        return ""
+    _log(f"diffyscan {address} vs {contract_path}")
+
+    # Build a temporary config
+    import tempfile
+    config = {
+        "contracts": {address: contract_path},
+        "rpc_url": rpc_url,
+    }
+    with tempfile.NamedTemporaryFile(
+        mode="w", suffix=".json", delete=False, dir=str(repo),
+    ) as f:
+        json.dump(config, f)
+        config_path = f.name
+
+    try:
+        result = run(
+            ["diffyscan", "--config", config_path],
+            cwd=repo,
+            timeout=120,
+        )
+        raw = (result.stdout or "") + (result.stderr or "")
+        save_raw(output_dir, f"diffyscan-{address[:10]}", raw)
+        return raw
+    finally:
+        Path(config_path).unlink(missing_ok=True)
+
+
+# ── orchestrator ────────────────────────────────────────────────────────────
+
+
+def run_similarity_fingerprint(
+    repo: Path,
+    scope: dict,
+    fingerprint: dict,
+    environment: dict,
+    *,
+    output_dir: Path | None = None,
+    skip_tools: bool = False,
+) -> list[SimilarityFingerprint]:
+    """Phase 1.3.5 — Similarity & Clone Fingerprinting.
+
+    Compares contracts against each other and against external
+    registries to detect clones, near-clones, and behavioural
+    similarity.
+    """
+    _log("starting similarity & clone fingerprinting")
+
+    results: list[SimilarityFingerprint] = []
+    rpc_endpoints = environment.get("rpcEndpoints", [])
+    default_rpc = rpc_endpoints[0] if rpc_endpoints else ""
+    has_cast = not skip_tools and which("cast")
+    has_slither = not skip_tools and which("slither-simil")
+    has_diffyscan = not skip_tools and which("diffyscan")
+
+    # Build local artefact registry for cross-comparison
+    registry = _build_local_registry(repo)
+    _log(f"local registry: {len(registry)} artefacts")
+
+    # Collect prior-layer data
+    structural_fps = fingerprint.get("structuralFingerprints", [])
+    selector_fps = fingerprint.get("selectorFingerprints", [])
+    abi_fps = fingerprint.get("abiFingerprints", [])
+
+    # Map structural fingerprint classification by address
+    classif_by_addr: dict[str, str] = {}
+    for sfp in structural_fps:
+        addr = sfp.get("address", "")
+        if addr:
+            classif_by_addr[addr] = sfp.get("classification", "unknown")
+
+    # Map selectors by address (from 1.3.2)
+    sels_by_addr: dict[str, list[str]] = {}
+    for sfp in selector_fps:
+        addr = sfp.get("address", "")
+        if addr:
+            detected = sfp.get("detectedSelectors", [])
+            sels_by_addr[addr] = [
+                d.get("selector", "") for d in detected if d.get("selector")
+            ]
+
+    # ── source-code clones ──────────────────────────────────────────────
+    sol_sources = _find_solidity_sources(repo)
+    source_hashes: dict[str, list[str]] = {}  # hash → [file_path]
+    for sf in sol_sources:
+        try:
+            text = sf.read_text(errors="replace")
+        except OSError:
+            continue
+        h = source_hash(text)
+        if h:
+            source_hashes.setdefault(h, []).append(str(sf))
+
+    source_clone_groups = [
+        paths for paths in source_hashes.values() if len(paths) > 1
+    ]
+    if source_clone_groups:
+        lines = [
+            f"clone group: {', '.join(grp)}" for grp in source_clone_groups
+        ]
+        save_raw(output_dir, "source-clones", "\n".join(lines))
+        _log(f"found {len(source_clone_groups)} source clone groups")
+
+    # ── on-chain targets ────────────────────────────────────────────────
+    addr_entries = _extract_addresses(scope)
+    _log(f"found {len(addr_entries)} on-chain addresses")
+
+    for entry in addr_entries:
+        address = entry["address"]
+        chain_id = entry.get("chainId", 0)
+        name = entry.get("name", "")
+        _log(f"processing {name or address} (chain {chain_id})")
+
+        sf = SimilarityFingerprint(address=address, chainId=chain_id)
+        sf.classification = classif_by_addr.get(address, "unknown")
+
+        # Fetch bytecode
+        bytecode = ""
+        if has_cast and default_rpc:
+            bytecode = _fetch_bytecode_cast(address, default_rpc, repo)
+
+        if bytecode:
+            raw = strip_0x(bytecode)
+            sf.bytecodeHash = bytecode_hash(raw)
+            sf.codeSize = len(raw) // 2
+            norm_hash = normalised_bytecode_hash(raw)
+
+            # Compare against local registry
+            sels = sels_by_addr.get(address, [])
+            clone_of, similar_to = _compare_to_registry(
+                sf.bytecodeHash, norm_hash, sels, registry,
+            )
+            sf.cloneOf = clone_of
+            sf.similarTo = similar_to
+            sf.confidenceScore = score_confidence(clone_of, similar_to)
+            sf.selectorOverlap = {
+                "targetSelectors": len(sels),
+            }
+
+            # External lookups
+            if not skip_tools:
+                sourcify = _run_sourcify_lookup(
+                    address, chain_id, repo, output_dir,
+                )
+                if sourcify.get("status") in ("perfect", "partial"):
+                    sf.source = "sourcify"
+                    if not sf.cloneOf:
+                        sf.cloneOf = f"sourcify-verified:{address}"
+                    sf.confidenceScore = max(sf.confidenceScore, 0.9)
+
+                etherscan_data = _run_etherscan_lookup(
+                    address, repo, output_dir,
+                )
+                if etherscan_data.get("ContractName"):
+                    if sf.source != "sourcify":
+                        sf.source = "etherscan"
+                    sf.notes = (
+                        f"Etherscan: {etherscan_data.get('ContractName', '')}"
+                    )
+
+                # Diffyscan — compare deployed vs local source
+                if has_diffyscan and default_rpc and sol_sources:
+                    _run_diffyscan(
+                        repo, address, str(sol_sources[0]),
+                        default_rpc, output_dir,
+                    )
+        else:
+            # No bytecode available — use selector overlap only
+            sels = sels_by_addr.get(address, [])
+            if sels and registry:
+                clone_of, similar_to = _compare_to_registry(
+                    "", "", sels, registry,
+                )
+                sf.cloneOf = clone_of
+                sf.similarTo = similar_to
+                sf.confidenceScore = score_confidence(clone_of, similar_to)
+
+        if not sf.source:
+            sf.source = "local-comparison"
+        results.append(sf)
+
+    # ── artefact self-comparison ────────────────────────────────────────
+    if len(registry) > 1:
+        artefact_lines: list[str] = []
+        for idx, entry in enumerate(registry):
+            sf = SimilarityFingerprint(notes=entry["label"])
+            sf.bytecodeHash = entry["bytecodeHash"]
+            sf.codeSize = entry["codeSize"]
+            sf.source = entry["source"]
+
+            clone_of, similar_to = _compare_to_registry(
+                entry["bytecodeHash"],
+                entry["normHash"],
+                entry["selectors"],
+                registry,
+                exclude_label=entry["label"],
+            )
+            sf.cloneOf = clone_of
+            sf.similarTo = similar_to
+            sf.confidenceScore = score_confidence(clone_of, similar_to)
+            sf.selectorOverlap = {
+                "targetSelectors": len(entry["selectors"]),
+            }
+
+            if similar_to:
+                results.append(sf)
+                artefact_lines.append(
+                    f"{entry['label']}: cloneOf={clone_of} "
+                    f"similar={len(similar_to)} "
+                    f"confidence={sf.confidenceScore}"
+                )
+
+        if artefact_lines:
+            save_raw(output_dir, "artefact-similarity", "\n".join(artefact_lines))
+
+    # ── Slither-simil (function-level ML similarity) ────────────────────
+    if has_slither and sol_sources:
+        for sf_path in sol_sources[:5]:  # cap to first 5 files
+            simil_results = _run_slither_simil(
+                str(sf_path), repo, output_dir,
+            )
+            if simil_results:
+                _log(f"slither-simil: {len(simil_results)} matches for {sf_path.name}")
+
+    _log(f"done: {len(results)} similarity fingerprint entries")
+    return results

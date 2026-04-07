@@ -1,0 +1,48 @@
+{
+  "engagement": {
+    "client": "",
+    "type": "",
+    "platform": "",
+    "startDate": "",
+    "endDate": ""
+  },
+  "target": {
+    "repository": "",
+    "commit": "",
+    "branch": "",
+    "framework": ""
+  },
+  "inScope": [],
+  "outOfScope": [],
+  "chains": [
+    {
+      "name": "",
+      "chainId": 0,
+      "addresses": {}
+    }
+  ],
+  "actors": [
+    {
+      "name": "",
+      "trustLevel": "",
+      "powers": []
+    }
+  ],
+  "dependencies": [
+    {
+      "name": "",
+      "version": "",
+      "type": ""
+    }
+  ],
+  "upgradeModel": "",
+  "severityRubric": "",
+  "previousAudits": [
+    {
+      "auditor": "",
+      "date": "",
+      "url": ""
+    }
+  ],
+  "assumptions": []
+}

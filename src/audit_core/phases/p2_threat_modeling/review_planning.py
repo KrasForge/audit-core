@@ -1,0 +1,452 @@
+"""
+Phase 2.2 — Review Planning and Prioritization
+
+Builds the review queue and trace specs from risk clusters, attack
+surface, actors, and fingerprint data.  Functions and flows are ranked
+by audit value rather than file order.
+
+→ populates ``threat-model.json  reviewQueue[]``, ``traceSpecs[]``
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+from audit_core.models import ReviewQueueEntry, ThreatModel, TraceSpec
+from audit_core.runner import log, run, save_raw, which
+
+PHASE = "2.2"
+
+
+def _log(msg: str) -> None:
+    log(PHASE, msg)
+
+
+# ── priority tier classification ───────────────────────────────────────────
+
+# keyword → (priority, tier-label)
+_CRITICAL_KEYWORDS: list[tuple[str, str]] = [
+    ("deposit", "deposit/mint"),
+    ("mint", "deposit/mint"),
+    ("withdraw", "withdraw/redeem/claim"),
+    ("redeem", "withdraw/redeem/claim"),
+    ("claim", "withdraw/redeem/claim"),
+    ("borrow", "borrow/repay/liquidate"),
+    ("repay", "borrow/repay/liquidate"),
+    ("liquidat", "borrow/repay/liquidate"),
+    ("bridge", "bridge receive/finalize"),
+    ("finalize", "bridge receive/finalize"),
+    ("retry", "bridge receive/finalize"),
+    ("oracle", "oracle-dependent mutation"),
+    ("getprice", "oracle-dependent mutation"),
+    ("updateprice", "oracle-dependent mutation"),
+    ("fee", "fee minting/share issuance"),
+    ("issueshare", "fee minting/share issuance"),
+    ("upgrade", "upgrade auth/initializer"),
+    ("initialize", "upgrade auth/initializer"),
+    ("rescue", "rescue/sweep/emergency"),
+    ("sweep", "rescue/sweep/emergency"),
+    ("emergency", "rescue/sweep/emergency"),
+    ("pause", "rescue/sweep/emergency"),
+    ("delegatecall", "arbitrary external calls"),
+    ("rebalance", "rebalancer/strategy"),
+    ("harvest", "rebalancer/strategy"),
+    ("settle", "settlement queue processing"),
+    ("processqueue", "settlement queue processing"),
+]
+
+_HIGH_KEYWORDS: list[tuple[str, str]] = [
+    ("converttoshares", "preview math"),
+    ("converttoassets", "preview math"),
+    ("previewdeposit", "preview math"),
+    ("previewmint", "preview math"),
+    ("previewwithdraw", "preview math"),
+    ("previewredeem", "preview math"),
+    ("totalassets", "valuation function"),
+    ("totaldebt", "valuation function"),
+    ("getprice", "valuation function"),
+    ("rewardpertoken", "reward accrual"),
+    ("earned", "reward accrual"),
+    ("compound", "reward accrual"),
+    ("pause", "pause/unpause"),
+    ("unpause", "pause/unpause"),
+    ("schedule", "governance scheduling"),
+    ("execute", "governance execution"),
+    ("propose", "governance scheduling"),
+]
+
+
+def _classify_entry_point(name: str) -> tuple[int, str]:
+    """Return (priority, tier) for a function name.  Lower = higher priority."""
+    name_lower = name.lower().replace("_", "")
+    for kw, tier in _CRITICAL_KEYWORDS:
+        if kw in name_lower:
+            return 1, tier
+    for kw, tier in _HIGH_KEYWORDS:
+        if kw in name_lower:
+            return 2, tier
+    return 3, "medium"
+
+
+# ── entry-point extraction from attack-surface / fingerprint ───────────────
+
+def _extract_entry_points(
+    attack_surface: dict,
+    fingerprint: dict,
+) -> list[dict]:
+    """Pull function-level entry points from existing JSON artefacts."""
+    entries: list[dict] = []
+
+    # From attack-surface.attackSurface[]
+    for item in attack_surface.get("attackSurface", []):
+        target = item.get("target", "")
+        if target:
+            entries.append({
+                "entryPoint": target,
+                "rationale": item.get("rationale", ""),
+                "accessControl": item.get("priority", ""),
+            })
+
+    # From fingerprint structural data
+    for sf in fingerprint.get("structuralFingerprints", []):
+        for fb in sf.get("functionBoundaries", []):
+            name = fb.get("name", fb.get("selector", ""))
+            if name:
+                entries.append({
+                    "entryPoint": name,
+                    "rationale": "structural fingerprint",
+                    "accessControl": "",
+                })
+
+    # From ABI fingerprints
+    for af in fingerprint.get("abiFingerprints", []):
+        for abi_entry in af.get("recoveredABI", []):
+            name = abi_entry.get("name", "")
+            mutability = abi_entry.get("mutability", "")
+            if name and mutability not in ("view", "pure"):
+                entries.append({
+                    "entryPoint": name,
+                    "rationale": f"ABI entry ({mutability})",
+                    "accessControl": "",
+                })
+
+    return entries
+
+
+def _extract_untested_paths(attack_surface: dict) -> list[str]:
+    """Get critical untested paths from test coverage analysis."""
+    coverage = attack_surface.get("testCoverage", {})
+    paths: list[str] = []
+    paths.extend(coverage.get("untestedCriticalPaths", []))
+    paths.extend(coverage.get("untestedPrivilegedFunctions", []))
+    paths.extend(coverage.get("zeroCoverage", []))
+    return paths
+
+
+# ── review-queue building ──────────────────────────────────────────────────
+
+def _build_review_queue(
+    entry_points: list[dict],
+    risk_clusters: list[dict],
+    untested_paths: list[str],
+) -> list[ReviewQueueEntry]:
+    """Build and sort the review queue by priority tier."""
+    seen: set[str] = set()
+    queue: list[ReviewQueueEntry] = []
+
+    # Entry points from attack surface
+    for ep in entry_points:
+        name = ep["entryPoint"]
+        if name in seen:
+            continue
+        seen.add(name)
+
+        priority, tier = _classify_entry_point(name)
+        queue.append(ReviewQueueEntry(
+            priority=priority,
+            entryPoint=name,
+            accessControl=ep.get("accessControl", ""),
+        ))
+
+    # Untested paths get elevated priority
+    for path in untested_paths:
+        if path in seen:
+            continue
+        seen.add(path)
+
+        priority, tier = _classify_entry_point(path)
+        # Boost untested critical paths
+        priority = max(1, priority - 1) if priority > 1 else 1
+        queue.append(ReviewQueueEntry(
+            priority=priority,
+            entryPoint=path,
+            accessControl="untested",
+        ))
+
+    # Risk-cluster related entries
+    for rc in risk_clusters:
+        for boundary in rc.get("relatedBoundaries", []):
+            if boundary and boundary not in seen:
+                seen.add(boundary)
+                queue.append(ReviewQueueEntry(
+                    priority=2,
+                    entryPoint=boundary,
+                    accessControl="risk-cluster",
+                ))
+
+    queue.sort(key=lambda e: e.priority)
+    return queue
+
+
+# ── solidity-metrics complexity boosting ───────────────────────────────────
+
+def _run_solidity_metrics(
+    repo: Path,
+    output_dir: Path,
+) -> dict[str, int]:
+    """Run ``solidity-code-metrics`` and return per-contract complexity scores.
+
+    Returns a dict mapping contract/file name to complexity score.
+    Higher score = higher audit priority.
+    """
+    if not which("solidity-code-metrics"):
+        _log("solidity-code-metrics not found, skipping complexity boosting")
+        return {}
+
+    source_dirs = ("src", "contracts", "solidity", "protocol")
+    source_root = repo
+    for d in source_dirs:
+        candidate = repo / d
+        if candidate.is_dir() and any(candidate.rglob("*.sol")):
+            source_root = candidate
+            break
+
+    sol_files = list(source_root.rglob("*.sol"))
+    if not sol_files:
+        return {}
+
+    result = run(
+        ["solidity-code-metrics"] + [str(f) for f in sol_files[:50]] + ["--json"],
+        cwd=repo,
+        timeout=120,
+    )
+    save_raw(output_dir, "solidity-metrics", result.stdout + result.stderr)
+
+    complexity: dict[str, int] = {}
+    if result.stdout.strip():
+        try:
+            import json
+            data = json.loads(result.stdout)
+            # Parse metrics JSON — structure varies by version
+            if isinstance(data, dict):
+                for contract_name, metrics in data.items():
+                    if isinstance(metrics, dict):
+                        score = metrics.get("complexity", metrics.get("cyclomaticComplexity", 0))
+                        if isinstance(score, (int, float)):
+                            complexity[contract_name] = int(score)
+            elif isinstance(data, list):
+                for item in data:
+                    name = item.get("name", item.get("contract", ""))
+                    score = item.get("complexity", item.get("cyclomaticComplexity", 0))
+                    if name and isinstance(score, (int, float)):
+                        complexity[name] = int(score)
+        except (json.JSONDecodeError, KeyError, TypeError):
+            _log("failed to parse solidity-code-metrics JSON output")
+
+    _log(f"solidity-metrics: {len(complexity)} contracts with complexity data")
+    return complexity
+
+
+def _boost_by_complexity(
+    queue: list[ReviewQueueEntry],
+    complexity: dict[str, int],
+) -> list[ReviewQueueEntry]:
+    """Boost review queue priorities based on complexity scores."""
+    if not complexity:
+        return queue
+
+    # Determine high-complexity threshold (top 25%)
+    scores = sorted(complexity.values(), reverse=True)
+    threshold = scores[len(scores) // 4] if scores else 0
+
+    for entry in queue:
+        ep_lower = entry.entryPoint.lower()
+        for contract_name, score in complexity.items():
+            if contract_name.lower() in ep_lower or ep_lower in contract_name.lower():
+                if score >= threshold and entry.priority > 1:
+                    entry.priority = max(1, entry.priority - 1)
+                break
+
+    queue.sort(key=lambda e: e.priority)
+    return queue
+
+
+# ── trace-spec generation ──────────────────────────────────────────────────
+
+_FLOW_TEMPLATES: dict[str, dict] = {
+    "deposit": {
+        "flow": "deposit",
+        "auth": "permissionless",
+        "calls": ["token.transferFrom()", "_mint()"],
+        "stateChanges": ["totalSupply += shares", "balanceOf[receiver] += shares"],
+        "risks": ["rounding on share calculation", "fee-on-transfer token", "reentrancy via callback"],
+    },
+    "withdraw": {
+        "flow": "withdraw",
+        "auth": "owner or approved",
+        "calls": ["_burn()", "token.transfer()"],
+        "stateChanges": ["totalSupply -= shares", "balanceOf[owner] -= shares"],
+        "risks": ["rounding direction", "withdrawal blocked", "insufficient liquidity"],
+    },
+    "redeem": {
+        "flow": "redeem",
+        "auth": "owner or approved",
+        "calls": ["_burn()", "token.transfer()"],
+        "stateChanges": ["totalSupply -= shares", "balanceOf[owner] -= shares"],
+        "risks": ["share price manipulation", "rounding direction"],
+    },
+    "borrow": {
+        "flow": "borrow",
+        "auth": "collateralised caller",
+        "calls": ["_accrueInterest()", "token.transfer()"],
+        "stateChanges": ["totalBorrow += amount", "userBorrow[user] += amount"],
+        "risks": ["interest not accrued before borrow", "undercollateralised borrow"],
+    },
+    "repay": {
+        "flow": "repay",
+        "auth": "permissionless",
+        "calls": ["_accrueInterest()", "token.transferFrom()"],
+        "stateChanges": ["totalBorrow -= amount", "userBorrow[user] -= amount"],
+        "risks": ["repay more than owed", "dust debt remaining"],
+    },
+    "liquidate": {
+        "flow": "liquidation",
+        "auth": "permissionless (when unhealthy)",
+        "calls": ["_accrueInterest()", "_checkHealth()", "token.transfer()"],
+        "stateChanges": ["borrower debt reduced", "liquidator receives collateral + bonus"],
+        "risks": ["healthy position liquidated", "unbounded liquidation bonus", "bad debt socialisation"],
+    },
+    "claim": {
+        "flow": "reward claim",
+        "auth": "reward recipient",
+        "calls": ["_updateRewards()", "token.transfer()"],
+        "stateChanges": ["rewardIndex updated", "userRewards[user] = 0"],
+        "risks": ["double claim", "claim before accrual", "reward index overflow"],
+    },
+    "upgrade": {
+        "flow": "upgrade",
+        "auth": "admin / governance",
+        "calls": ["proxy.upgradeTo()", "initializer()"],
+        "stateChanges": ["implementation address changed"],
+        "risks": ["storage collision", "re-initialisation", "zero address implementation"],
+    },
+    "sweep": {
+        "flow": "emergency sweep",
+        "auth": "admin / owner",
+        "calls": ["token.transfer()"],
+        "stateChanges": ["contract balance reduced"],
+        "risks": ["sweep steals user funds", "sweep of wrong token"],
+    },
+}
+
+
+def _generate_trace_specs(
+    entry_points: list[dict],
+    actors: dict,
+) -> list[TraceSpec]:
+    """Generate trace specs from entry points using templates."""
+    specs: list[TraceSpec] = []
+    seen_flows: set[str] = set()
+
+    for ep in entry_points:
+        name = ep["entryPoint"]
+        name_lower = name.lower().replace("_", "")
+
+        for flow_key, template in _FLOW_TEMPLATES.items():
+            if flow_key in name_lower and flow_key not in seen_flows:
+                seen_flows.add(flow_key)
+                specs.append(TraceSpec(
+                    flow=template["flow"],
+                    entry=name,
+                    auth=template["auth"],
+                    calls=list(template["calls"]),
+                    stateChanges=list(template["stateChanges"]),
+                    risks=list(template["risks"]),
+                ))
+
+    return specs
+
+
+# ── orchestrator ────────────────────────────────────────────────────────────
+
+def run_review_planning(
+    repo: Path,
+    fingerprint: dict,
+    actors: dict,
+    attack_surface: dict,
+    existing_tm: dict,
+    *,
+    output_dir: Path | None = None,
+    skip_tools: bool = False,
+) -> ThreatModel:
+    """Phase 2.2 — review planning and prioritization.
+
+    Returns a :class:`ThreatModel` with ``reviewQueue`` and
+    ``traceSpecs`` populated.  Other fields preserved from *existing_tm*.
+    """
+    _log("starting review planning and prioritization")
+
+    entry_points = _extract_entry_points(attack_surface, fingerprint)
+    untested = _extract_untested_paths(attack_surface)
+    risk_clusters = existing_tm.get("riskClusters", [])
+
+    _log(f"entry points: {len(entry_points)}, untested paths: {len(untested)}")
+
+    review_queue = _build_review_queue(entry_points, risk_clusters, untested)
+    trace_specs = _generate_trace_specs(entry_points, actors)
+
+    # Complexity-driven prioritisation
+    if not skip_tools:
+        tool_dir = output_dir / "review-tools" if output_dir else repo / "review-tools"
+        tool_dir.mkdir(parents=True, exist_ok=True)
+        complexity = _run_solidity_metrics(repo, tool_dir)
+        review_queue = _boost_by_complexity(review_queue, complexity)
+
+    _log(f"review queue: {len(review_queue)} entries, traces: {len(trace_specs)}")
+
+    result = ThreatModel(
+        reviewQueue=review_queue,
+        traceSpecs=trace_specs,
+    )
+
+    if existing_tm:
+        for key in ("protocol", "date", "auditor", "trustBoundaries",
+                     "environmentAssumptions", "riskClusters", "topBugClasses",
+                     "flowSpecs", "specDriftFindings", "privilegeMatrix",
+                     "hypotheses", "notes"):
+            val = existing_tm.get(key)
+            if val is not None:
+                setattr(result, key, val)
+
+    lines = [
+        "=== Phase 2.2 — Review Planning and Prioritization ===",
+        "",
+        f"Total entry points: {len(entry_points)}",
+        f"Untested paths: {len(untested)}",
+        f"Review queue: {len(review_queue)}",
+        f"Trace specs: {len(trace_specs)}",
+        "",
+        "--- Review Queue (top 20) ---",
+    ]
+    for rq in review_queue[:20]:
+        lines.append(f"  P{rq.priority}: {rq.entryPoint} [{rq.accessControl}]")
+    lines.append("")
+    lines.append("--- Trace Specs ---")
+    for ts in trace_specs:
+        lines.append(f"  {ts.flow} @ {ts.entry} (auth: {ts.auth})")
+        lines.append(f"    risks: {', '.join(ts.risks[:3])}")
+    save_raw(output_dir, "review-planning", "\n".join(lines))
+
+    _log("done")
+    return result

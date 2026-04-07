@@ -1,0 +1,43 @@
+{
+  "fixes": [
+    {
+      "findingId": "",
+      "commitHash": "",
+      "status": "verified | incomplete | new-issue-introduced | not-fixed",
+      "rootCauseAddressed": true,
+      "pocResult": "now-reverts | still-passes | n/a",
+      "regressionResult": "all-pass | new-failures",
+      "storageLayoutSafe": true,
+      "notes": ""
+    }
+  ],
+  "deployment": {
+    "bytecodeMatch": true,
+    "commitMatch": true,
+    "proxyWiring": "",
+    "initializerCalled": true,
+    "parametersCorrect": true,
+    "verificationLinks": []
+  },
+  "operationalReadiness": {
+    "keyManagement": "",
+    "multisigDistribution": "",
+    "emergencyProcedures": "",
+    "monitoring": [],
+    "notes": ""
+  },
+  "knowledgeCaptured": {
+    "bugPatterns": [],
+    "scannerRules": [],
+    "invariantTemplates": [],
+    "flowTemplates": [],
+    "adversarialMocks": [],
+    "postEngagementReview": ""
+  },
+  "scannerHealth": {
+    "totalRules": 0,
+    "newRulesAdded": 0,
+    "hitRate": "",
+    "falsePositiveRate": ""
+  }
+}

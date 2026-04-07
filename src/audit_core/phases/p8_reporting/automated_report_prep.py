@@ -1,0 +1,390 @@
+"""
+Phase 8A — Automated Report Prep
+
+Fully automated, unattended pre-computation:
+  8A.1 — Report Skeleton Generation   (meta block from upstream data)
+  8A.2 — Finding ID Assignment         (H-01, M-01, L-01 by severity)
+  8A.3 — Finding Template Pre-Fill     (map finding fields to report template)
+  8A.4 — Platform Template Selection   (rule-based template choice)
+  8A.5 — Submission Order Pre-Sort     (severity + confidence ordering, duplicate flags)
+
+→ writes ``report-prep.json``
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from datetime import date
+from pathlib import Path
+
+from audit_core.models import (
+    FindingIdMapping,
+    PreFilledFinding,
+    ReportMeta,
+    ReportPrep,
+)
+from audit_core.runner import log, save_raw
+
+PHASE = "8A"
+
+
+def _log(msg: str) -> None:
+    log(PHASE, msg)
+
+
+# ── 8A.1  Report Skeleton Generation ────────────────────────────────────
+
+
+def generate_report_skeleton(
+    scope: dict,
+    fingerprint: dict,
+    test_results: dict,
+) -> ReportMeta:
+    """8A.1 — Build the report meta block from upstream JSON data."""
+    target = scope.get("target") or {}
+
+    # Commit hash
+    commit_hash = (
+        scope.get("commitHash")
+        or scope.get("commit")
+        or (target.get("commitHash") if isinstance(target, dict) else "")
+        or ""
+    )
+
+    # Platform
+    platform = (scope.get("platform") or "").strip()
+
+    # Scope descriptor
+    scope_desc = ""
+    if isinstance(target, dict):
+        scope_desc = (
+            target.get("name")
+            or target.get("description")
+            or target.get("repo")
+            or ""
+        )
+    if isinstance(target, str):
+        scope_desc = target
+
+    # Tools used — collect from test results proven properties
+    tools: list[str] = []
+    seen_tools: set[str] = set()
+    for prop in test_results.get("provenProperties") or []:
+        if isinstance(prop, dict):
+            tool = (prop.get("tool") or prop.get("name") or "").strip()
+            if tool and tool.lower() not in seen_tools:
+                tools.append(tool)
+                seen_tools.add(tool.lower())
+    # Also check top-level tools list
+    for t in test_results.get("tools") or test_results.get("toolsUsed") or []:
+        if isinstance(t, str) and t.strip() and t.strip().lower() not in seen_tools:
+            tools.append(t.strip())
+            seen_tools.add(t.strip().lower())
+
+    # Methodology
+    methodology = ""
+    fp_method = fingerprint.get("methodology") or fingerprint.get("approach") or ""
+    if isinstance(fp_method, str):
+        methodology = fp_method.strip()
+    elif isinstance(fp_method, list):
+        methodology = "; ".join(str(m) for m in fp_method if m)
+
+    meta = ReportMeta(
+        commitHash=commit_hash,
+        platform=platform,
+        scope=scope_desc,
+        auditor="",
+        date=date.today().isoformat(),
+        toolsUsed=tools,
+        methodology=methodology,
+    )
+
+    _log("generated report skeleton")
+    return meta
+
+
+# ── 8A.2  Finding ID Assignment ─────────────────────────────────────────
+
+_SEVERITY_ORDER = ["Critical", "High", "Medium", "Low", "Informational"]
+
+_SEVERITY_PREFIX: dict[str, str] = {
+    "Critical": "C",
+    "High": "H",
+    "Medium": "M",
+    "Low": "L",
+    "Informational": "I",
+}
+
+
+def assign_finding_ids(
+    triaged_findings: list[dict],
+) -> list[FindingIdMapping]:
+    """8A.2 — Auto-assign platform-style IDs grouped by severity."""
+    # Group by severity
+    groups: dict[str, list[dict]] = {s: [] for s in _SEVERITY_ORDER}
+
+    for f in triaged_findings:
+        sev = (f.get("severity") or f.get("typicalSeverity") or "").strip()
+        # Normalise to title case
+        sev_norm = sev.capitalize() if sev else ""
+        # Match against known severities
+        matched = False
+        for known in _SEVERITY_ORDER:
+            if sev_norm.lower() == known.lower():
+                groups[known].append(f)
+                matched = True
+                break
+        if not matched:
+            # Unknown severity → put in Informational
+            groups["Informational"].append(f)
+
+    # Sort within each group: confidence desc, then title asc
+    def _sort_key(f: dict) -> tuple[int, str]:
+        conf = (f.get("confidence") or f.get("autoConfidence") or "").lower()
+        conf_rank = {"high": 0, "medium": 1, "low": 2}.get(conf, 3)
+        title = (f.get("title") or "").lower()
+        return (conf_rank, title)
+
+    mappings: list[FindingIdMapping] = []
+
+    for sev in _SEVERITY_ORDER:
+        items = groups[sev]
+        items.sort(key=_sort_key)
+        prefix = _SEVERITY_PREFIX[sev]
+        for idx, f in enumerate(items, start=1):
+            fid = f.get("findingId") or f.get("id") or f.get("candidateId") or ""
+            assigned = f"{prefix}-{idx:02d}"
+            mappings.append(FindingIdMapping(
+                findingId=fid,
+                assignedId=assigned,
+                severity=sev,
+                title=f.get("title", ""),
+            ))
+
+    _log(f"assigned {len(mappings)} finding IDs")
+    return mappings
+
+
+# ── 8A.3  Finding Template Pre-Fill ─────────────────────────────────────
+
+
+def prefill_finding_templates(
+    triaged_findings: list[dict],
+    id_mappings: list[FindingIdMapping],
+) -> list[PreFilledFinding]:
+    """8A.3 — Pre-populate report template fields from triaged findings."""
+    # Build id → assigned mapping
+    id_to_assigned: dict[str, FindingIdMapping] = {}
+    for m in id_mappings:
+        if m.findingId:
+            id_to_assigned[m.findingId] = m
+
+    results: list[PreFilledFinding] = []
+
+    for f in triaged_findings:
+        fid = f.get("findingId") or f.get("id") or f.get("candidateId") or ""
+        mapping = id_to_assigned.get(fid)
+        assigned_id = mapping.assignedId if mapping else ""
+        sev = mapping.severity if mapping else (f.get("severity") or "")
+
+        confidence = (
+            f.get("confidence")
+            or f.get("autoConfidence")
+            or (f.get("confidenceScore") or {}).get("autoConfidence", "")
+        )
+
+        results.append(PreFilledFinding(
+            assignedId=assigned_id,
+            title=f.get("title", ""),
+            severity=sev,
+            confidence=confidence,
+            affectedCode=f.get("affectedCode", ""),
+            rootCause=f.get("rootCause", ""),
+            attackScenario=f.get("attackScenario") or f.get("preconditions") or "",
+            impact=f.get("impact", ""),
+            poc=f.get("poc", ""),
+            recommendation=f.get("recommendation", ""),
+        ))
+
+    _log(f"pre-filled {len(results)} finding templates")
+    return results
+
+
+# ── 8A.4  Platform Template Selection ───────────────────────────────────
+
+_PLATFORM_TEMPLATES: dict[str, str] = {
+    "code4rena": "markdown-c4",
+    "c4": "markdown-c4",
+    "cantina": "markdown-c4",
+    "sherlock": "markdown-sherlock",
+    "immunefi": "impact-first-immunefi",
+    "private": "pdf-private",
+}
+
+_DEFAULT_TEMPLATE = "markdown-generic"
+
+
+def select_platform_template(scope: dict) -> str:
+    """8A.4 — Select report format template based on platform."""
+    platform = (scope.get("platform") or "").lower().strip()
+    template = _PLATFORM_TEMPLATES.get(platform, "")
+    if not template:
+        template = _DEFAULT_TEMPLATE
+    _log(f"selected template '{template}' for platform '{platform or 'unknown'}'")
+    return template
+
+
+# ── 8A.5  Submission Order Pre-Sort ─────────────────────────────────────
+
+_SEVERITY_RANK: dict[str, int] = {
+    "Critical": 0,
+    "High": 1,
+    "Medium": 2,
+    "Low": 3,
+    "Informational": 4,
+}
+
+_LOW_VALUE_PATTERNS = frozenset({
+    "zero-address", "zero address", "address(0)",
+    "missing event", "event emission",
+    "floating pragma",
+    "unused variable", "unused import",
+    "magic number",
+})
+
+
+def _title_similarity(a: str, b: str) -> float:
+    """Simple word-overlap similarity between two titles."""
+    words_a = set(re.split(r"\W+", a.lower())) - {"", "the", "a", "an", "in", "of", "to", "for", "is"}
+    words_b = set(re.split(r"\W+", b.lower())) - {"", "the", "a", "an", "in", "of", "to", "for", "is"}
+    if not words_a or not words_b:
+        return 0.0
+    overlap = words_a & words_b
+    return len(overlap) / min(len(words_a), len(words_b))
+
+
+def presort_submissions(
+    id_mappings: list[FindingIdMapping],
+    triaged_findings: list[dict],
+) -> list[str]:
+    """8A.5 — Pre-sort submission order and flag duplicates / low-value."""
+    # Build lookup
+    finding_map: dict[str, dict] = {}
+    for f in triaged_findings:
+        fid = f.get("findingId") or f.get("id") or f.get("candidateId") or ""
+        if fid:
+            finding_map[fid] = f
+
+    # Sort mappings by severity rank then confidence
+    def _sort_key(m: FindingIdMapping) -> tuple[int, int, str]:
+        sev_rank = _SEVERITY_RANK.get(m.severity, 5)
+        f = finding_map.get(m.findingId, {})
+        conf = (f.get("confidence") or f.get("autoConfidence") or "").lower()
+        conf_rank = {"high": 0, "medium": 1, "low": 2}.get(conf, 3)
+        return (sev_rank, conf_rank, m.title.lower())
+
+    sorted_mappings = sorted(id_mappings, key=_sort_key)
+    order: list[str] = []
+
+    for m in sorted_mappings:
+        entry = m.assignedId
+        flags: list[str] = []
+
+        # Check for low-value patterns
+        title_lower = m.title.lower()
+        f = finding_map.get(m.findingId, {})
+        root_lower = (f.get("rootCause") or "").lower()
+        combined = f"{title_lower} {root_lower}"
+        for pattern in _LOW_VALUE_PATTERNS:
+            if pattern in combined:
+                flags.append("low-value-pattern")
+                break
+
+        # Check for potential self-duplicates (title similarity)
+        for other in sorted_mappings:
+            if other.assignedId == m.assignedId:
+                continue
+            if _title_similarity(m.title, other.title) >= 0.7:
+                flags.append(f"possible-duplicate:{other.assignedId}")
+                break
+
+        if flags:
+            entry += f" [{'; '.join(flags)}]"
+
+        order.append(entry)
+
+    _log(f"pre-sorted {len(order)} submissions")
+    return order
+
+
+# ── Orchestrator ─────────────────────────────────────────────────────────
+
+
+def run_automated_report_prep(
+    repo: Path,
+    triaged_findings: dict,
+    scope: dict,
+    fingerprint: dict,
+    threat_model: dict,
+    test_results: dict,
+    validated_findings: dict,
+    *,
+    output_dir: Path | None = None,
+) -> ReportPrep:
+    """Phase 8A orchestrator — run all automated report prep modules."""
+    _log("starting automated report prep")
+
+    # Extract triaged findings list
+    findings: list[dict] = []
+    for f in triaged_findings.get("findings") or []:
+        if isinstance(f, dict):
+            findings.append(f)
+
+    # Also check for discarded findings as informational candidates
+    for d in validated_findings.get("discarded") or []:
+        if isinstance(d, dict):
+            did = d.get("id") or d.get("findingId") or d.get("candidateId") or ""
+            if did and not any(
+                (f.get("findingId") or f.get("id")) == did for f in findings
+            ):
+                # Treat discarded as Informational
+                d.setdefault("severity", "Informational")
+                findings.append(d)
+
+    # 8A.1
+    _log("── 8A.1 Report Skeleton Generation ──")
+    meta = generate_report_skeleton(scope, fingerprint, test_results)
+
+    # 8A.2
+    _log("── 8A.2 Finding ID Assignment ──")
+    id_mappings = assign_finding_ids(findings)
+
+    # 8A.3
+    _log("── 8A.3 Finding Template Pre-Fill ──")
+    pre_filled = prefill_finding_templates(findings, id_mappings)
+
+    # 8A.4
+    _log("── 8A.4 Platform Template Selection ──")
+    platform_template = select_platform_template(scope)
+
+    # 8A.5
+    _log("── 8A.5 Submission Order Pre-Sort ──")
+    submission_order = presort_submissions(id_mappings, findings)
+
+    result = ReportPrep(
+        meta=meta,
+        findingIds=id_mappings,
+        preFilled=pre_filled,
+        platformTemplate=platform_template,
+        submissionPreSort=submission_order,
+    )
+
+    if output_dir:
+        save_raw(
+            output_dir, "report-prep-summary",
+            json.dumps(result.to_dict(), indent=2),
+        )
+
+    _log("automated report prep complete")
+    return result

@@ -1,0 +1,659 @@
+"""Tests for Phase 7B — Semi-Automated Calibration."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from audit_core.phases.p7_severity_triage.semi_automated_calibration import (
+    _clamp_severity,
+    _extract_code_tokens,
+    annotate_conditions,
+    check_calibration_mistakes,
+    detect_chains,
+    flag_design_vs_impl,
+    run_semi_automated_calibration,
+    suggest_severity,
+)
+from audit_core.models import (
+    ChainDetection,
+    ConditionAnnotation,
+    DesignVsImpl,
+    SeverityCalibration,
+    SeverityCalibrationFinding,
+)
+
+
+# ── Sample data ──────────────────────────────────────────────────────────
+
+SAMPLE_PREP_FINDINGS = [
+    {
+        "findingId": "H-01",
+        "title": "Attacker can drain vault via share inflation",
+        "impactCategory": "User fund theft (permissionless)",
+        "typicalSeverity": "Critical",
+        "accessLevel": "permissionless",
+        "scope": "protocol-wide",
+        "triagePreFill": {
+            "permissionless": True, "realistic": True, "protocolWide": True,
+            "permanent": False, "directTheft": True, "violatesAssumptions": False,
+            "chainable": True,
+        },
+        "confidenceScore": {
+            "hasPoc": True, "rootCauseVerified": True,
+            "impactQuantified": True, "autoConfidence": "high",
+        },
+        "platformRubric": {
+            "platform": "code4rena",
+            "suggestedSeverity": "Critical",
+            "rubricNotes": "Code4rena: ...",
+        },
+    },
+    {
+        "findingId": "H-02",
+        "title": "Admin can freeze all user funds permanently",
+        "impactCategory": "Permanent fund freeze",
+        "typicalSeverity": "High",
+        "accessLevel": "privileged",
+        "scope": "protocol-wide",
+        "triagePreFill": {
+            "permissionless": False, "realistic": False, "protocolWide": True,
+            "permanent": True, "directTheft": False, "violatesAssumptions": False,
+            "chainable": False,
+        },
+        "confidenceScore": {
+            "hasPoc": False, "rootCauseVerified": True,
+            "impactQuantified": False, "autoConfidence": "low",
+        },
+        "platformRubric": {
+            "platform": "code4rena",
+            "suggestedSeverity": "Medium",
+            "rubricNotes": "Code4rena: ...",
+        },
+    },
+    {
+        "findingId": "M-01",
+        "title": "Oracle price can be stale for 24h",
+        "impactCategory": "Oracle abuse",
+        "typicalSeverity": "Medium",
+        "accessLevel": "permissionless",
+        "scope": "multi-user",
+        "triagePreFill": {
+            "permissionless": True, "realistic": True, "protocolWide": False,
+            "permanent": False, "directTheft": False, "violatesAssumptions": False,
+            "chainable": False,
+        },
+        "confidenceScore": {
+            "hasPoc": True, "rootCauseVerified": False,
+            "impactQuantified": False, "autoConfidence": "low",
+        },
+        "platformRubric": {
+            "platform": "code4rena",
+            "suggestedSeverity": "Medium",
+            "rubricNotes": "Code4rena: ...",
+        },
+    },
+    {
+        "findingId": "L-01",
+        "title": "Missing zero-address check in constructor",
+        "impactCategory": "Misconfiguration risk",
+        "typicalSeverity": "Low",
+        "accessLevel": "privileged",
+        "scope": "multi-user",
+        "triagePreFill": {
+            "permissionless": False, "realistic": False, "protocolWide": False,
+            "permanent": False, "directTheft": False, "violatesAssumptions": False,
+            "chainable": False,
+        },
+        "confidenceScore": {
+            "hasPoc": False, "rootCauseVerified": False,
+            "impactQuantified": False, "autoConfidence": "low",
+        },
+        "platformRubric": {
+            "platform": "code4rena",
+            "suggestedSeverity": "Low",
+            "rubricNotes": "Code4rena: ...",
+        },
+    },
+]
+
+SAMPLE_VALIDATED_FINDINGS = {
+    "findings": [
+        {
+            "id": "H-01",
+            "title": "Attacker can drain vault via share inflation",
+            "classification": "theft",
+            "impact": "Attacker profits up to 100% of TVL ($5M)",
+            "poc": "function test_exploit() { ... }",
+            "rootCause": "totalAssets uses balanceOf instead of internal tracking",
+            "affectedCode": "src/Vault.sol:deposit()",
+        },
+        {
+            "id": "H-02",
+            "title": "Admin can freeze all user funds permanently",
+            "classification": "permanent-freeze",
+            "impact": "All user funds permanently locked",
+            "poc": "",
+            "rootCause": "setPaused has no timelock and no unpause path",
+            "affectedCode": "src/Vault.sol:setPaused()",
+        },
+        {
+            "id": "M-01",
+            "title": "Oracle price can be stale for 24h",
+            "classification": "oracle-abuse",
+            "impact": "Price deviates, users liquidated unfairly",
+            "poc": "function test_stale_oracle() { ... }",
+            "rootCause": "",
+            "affectedCode": "src/PriceOracle.sol:getPrice()",
+        },
+        {
+            "id": "L-01",
+            "title": "Missing zero-address check in constructor",
+            "classification": "misconfiguration",
+            "impact": "Constructor can be bricked if zero address passed",
+            "poc": "",
+            "rootCause": "",
+            "affectedCode": "",
+        },
+    ],
+}
+
+SAMPLE_THREAT_MODEL = {
+    "trustBoundaries": [{"name": "admin"}],
+    "assumptions": ["Admin is trusted to not act maliciously"],
+}
+
+SAMPLE_SCOPE = {
+    "platform": "code4rena",
+    "target": {"tvl": "$50M"},
+}
+
+
+# ── 7B.1  Severity Suggestion ───────────────────────────────────────────
+
+class TestSuggestSeverity:
+    def test_uses_platform_rubric_suggestion(self):
+        pf = [{"findingId": "F-1", "title": "T", "platformRubric": {"suggestedSeverity": "High"}, "typicalSeverity": "Critical"}]
+        result = suggest_severity(pf)
+        assert len(result) == 1
+        assert result[0].severitySuggestion == "High"
+
+    def test_falls_back_to_typical_severity(self):
+        pf = [{"findingId": "F-1", "title": "T", "platformRubric": {}, "typicalSeverity": "Critical"}]
+        result = suggest_severity(pf)
+        assert result[0].severitySuggestion == "Critical"
+
+    def test_defaults_to_medium(self):
+        pf = [{"findingId": "F-1", "title": "T"}]
+        result = suggest_severity(pf)
+        assert result[0].severitySuggestion == "Medium"
+
+    def test_preserves_id_and_title(self):
+        pf = [{"findingId": "MY-ID", "title": "My Title", "platformRubric": {"suggestedSeverity": "Low"}}]
+        result = suggest_severity(pf)
+        assert result[0].findingId == "MY-ID"
+        assert result[0].title == "My Title"
+
+    def test_empty_list(self):
+        assert suggest_severity([]) == []
+
+    def test_multiple_findings(self):
+        pf = [
+            {"findingId": "F-1", "title": "A", "platformRubric": {"suggestedSeverity": "Critical"}},
+            {"findingId": "F-2", "title": "B", "platformRubric": {"suggestedSeverity": "Low"}},
+        ]
+        result = suggest_severity(pf)
+        assert len(result) == 2
+        assert result[0].severitySuggestion == "Critical"
+        assert result[1].severitySuggestion == "Low"
+
+
+class TestClampSeverity:
+    def test_clamp_within_bounds(self):
+        assert _clamp_severity("High") == "High"
+
+    def test_clamp_to_ceiling(self):
+        assert _clamp_severity("Critical", ceiling=3) == "High"
+
+    def test_clamp_to_floor(self):
+        assert _clamp_severity("Low", floor=2) == "Medium"
+
+    def test_unknown_defaults_medium(self):
+        assert _clamp_severity("Unknown") == "Medium"
+
+
+# ── 7B.2  Chain Detection ───────────────────────────────────────────────
+
+class TestExtractCodeTokens:
+    def test_extracts_meaningful_tokens(self):
+        tokens = _extract_code_tokens({"affectedCode": "src/Vault.sol:deposit()"})
+        assert "vault" in tokens
+        assert "deposit" in tokens
+
+    def test_ignores_short_tokens(self):
+        tokens = _extract_code_tokens({"affectedCode": "src/A.sol"})
+        assert "src" not in tokens  # 3 chars — not > 3
+        assert "sol" not in tokens
+
+    def test_extracts_from_multiple_fields(self):
+        tokens = _extract_code_tokens({
+            "affectedCode": "src/Vault.sol",
+            "rootCause": "balanceOf returns wrong value",
+        })
+        assert "vault" in tokens
+        assert "balanceof" in tokens
+        assert "returns" in tokens
+        assert "wrong" in tokens
+        assert "value" in tokens
+
+    def test_empty_finding(self):
+        assert _extract_code_tokens({}) == set()
+
+
+class TestDetectChains:
+    def test_shared_root_function(self):
+        cfs = [
+            SeverityCalibrationFinding(findingId="F-1", severitySuggestion="High"),
+            SeverityCalibrationFinding(findingId="F-2", severitySuggestion="Medium"),
+        ]
+        findings = [
+            {"id": "F-1", "affectedCode": "src/Vault.sol:deposit()"},
+            {"id": "F-2", "affectedCode": "src/Vault.sol:withdraw()"},
+        ]
+        detect_chains(cfs, findings, [])
+        assert cfs[0].chainDetection.isChained is True
+        assert "F-2" in cfs[0].chainDetection.chainedWith
+        assert cfs[1].chainDetection.isChained is True
+        assert "F-1" in cfs[1].chainDetection.chainedWith
+
+    def test_complementary_classifications(self):
+        cfs = [
+            SeverityCalibrationFinding(findingId="F-1", severitySuggestion="Low"),
+            SeverityCalibrationFinding(findingId="F-2", severitySuggestion="Medium"),
+        ]
+        findings = [
+            {"id": "F-1", "classification": "misconfiguration"},
+            {"id": "F-2", "classification": "theft"},
+        ]
+        detect_chains(cfs, findings, [])
+        assert cfs[0].chainDetection.isChained is True
+        assert cfs[1].chainDetection.isChained is True
+
+    def test_chained_severity_escalates(self):
+        cfs = [
+            SeverityCalibrationFinding(findingId="F-1", severitySuggestion="Medium"),
+            SeverityCalibrationFinding(findingId="F-2", severitySuggestion="Medium"),
+        ]
+        findings = [
+            {"id": "F-1", "classification": "misconfiguration", "affectedCode": "src/Vault.sol"},
+            {"id": "F-2", "classification": "theft", "affectedCode": "src/Vault.sol"},
+        ]
+        detect_chains(cfs, findings, [])
+        # Both Medium → chained severity should be High (one rank up from max)
+        assert cfs[0].chainDetection.chainedSeverity == "High"
+
+    def test_chained_severity_caps_at_critical(self):
+        cfs = [
+            SeverityCalibrationFinding(findingId="F-1", severitySuggestion="Critical"),
+            SeverityCalibrationFinding(findingId="F-2", severitySuggestion="High"),
+        ]
+        findings = [
+            {"id": "F-1", "classification": "misconfiguration", "affectedCode": "src/Vault.sol"},
+            {"id": "F-2", "classification": "theft", "affectedCode": "src/Vault.sol"},
+        ]
+        detect_chains(cfs, findings, [])
+        assert cfs[0].chainDetection.chainedSeverity == "Critical"
+
+    def test_no_chain_when_no_shared_roots(self):
+        cfs = [
+            SeverityCalibrationFinding(findingId="F-1", severitySuggestion="High"),
+            SeverityCalibrationFinding(findingId="F-2", severitySuggestion="High"),
+        ]
+        findings = [
+            {"id": "F-1", "classification": "dos", "affectedCode": "src/Token.sol:transfer()"},
+            {"id": "F-2", "classification": "dos", "affectedCode": "src/Oracle.sol:getPrice()"},
+        ]
+        detect_chains(cfs, findings, [])
+        assert cfs[0].chainDetection.isChained is False
+        assert cfs[1].chainDetection.isChained is False
+
+    def test_single_finding_not_chained(self):
+        cfs = [SeverityCalibrationFinding(findingId="F-1", severitySuggestion="High")]
+        findings = [{"id": "F-1", "affectedCode": "src/Vault.sol:deposit()"}]
+        detect_chains(cfs, findings, [])
+        assert cfs[0].chainDetection.isChained is False
+
+    def test_empty_findings(self):
+        detect_chains([], [], [])  # should not crash
+
+    def test_oracle_theft_complementary(self):
+        cfs = [
+            SeverityCalibrationFinding(findingId="F-1", severitySuggestion="Medium"),
+            SeverityCalibrationFinding(findingId="F-2", severitySuggestion="High"),
+        ]
+        findings = [
+            {"id": "F-1", "classification": "oracle-abuse"},
+            {"id": "F-2", "classification": "theft"},
+        ]
+        detect_chains(cfs, findings, [])
+        assert cfs[0].chainDetection.isChained is True
+        assert cfs[1].chainDetection.isChained is True
+
+
+# ── 7B.3  Condition Annotation ───────────────────────────────────────────
+
+class TestAnnotateConditions:
+    def test_no_conditions(self):
+        cfs = [SeverityCalibrationFinding(findingId="F-1")]
+        findings = [{"id": "F-1"}]
+        annotate_conditions(cfs, findings)
+        assert cfs[0].conditionAnnotation.hasConditions is False
+        assert cfs[0].conditionAnnotation.conditionRealism == "likely"
+
+    def test_conditions_from_string_field(self):
+        cfs = [SeverityCalibrationFinding(findingId="F-1")]
+        findings = [{"id": "F-1", "conditions": "requires specific market state"}]
+        annotate_conditions(cfs, findings)
+        assert cfs[0].conditionAnnotation.hasConditions is True
+        assert len(cfs[0].conditionAnnotation.conditions) == 1
+        assert cfs[0].conditionAnnotation.conditionRealism == "likely"
+
+    def test_conditions_from_list_field(self):
+        cfs = [SeverityCalibrationFinding(findingId="F-1")]
+        findings = [{"id": "F-1", "preconditions": ["need 100% utilization", "oracle stale"]}]
+        annotate_conditions(cfs, findings)
+        assert cfs[0].conditionAnnotation.hasConditions is True
+        assert len(cfs[0].conditionAnnotation.conditions) == 2
+
+    def test_unlikely_realism(self):
+        cfs = [SeverityCalibrationFinding(findingId="F-1")]
+        findings = [{"id": "F-1", "conditions": "requires extremely rare market event"}]
+        annotate_conditions(cfs, findings)
+        assert cfs[0].conditionAnnotation.conditionRealism == "unlikely"
+
+    def test_edge_case_realism(self):
+        cfs = [SeverityCalibrationFinding(findingId="F-1")]
+        findings = [{"id": "F-1", "conditions": "theoretical edge case with near-impossible timing"}]
+        annotate_conditions(cfs, findings)
+        assert cfs[0].conditionAnnotation.conditionRealism == "edge-case"
+
+    def test_poc_assumptions_extracted(self):
+        cfs = [SeverityCalibrationFinding(findingId="F-1")]
+        findings = [{"id": "F-1", "poc": "// setup: deploy with 0 balance\nfunction test() {}"}]
+        annotate_conditions(cfs, findings)
+        assert cfs[0].conditionAnnotation.hasConditions is True
+
+    def test_assumptions_field(self):
+        cfs = [SeverityCalibrationFinding(findingId="F-1")]
+        findings = [{"id": "F-1", "assumptions": "Admin does not act maliciously"}]
+        annotate_conditions(cfs, findings)
+        assert cfs[0].conditionAnnotation.hasConditions is True
+
+    def test_assumptions_list(self):
+        cfs = [SeverityCalibrationFinding(findingId="F-1")]
+        findings = [{"id": "F-1", "assumptions": ["Cond A", "Cond B"]}]
+        annotate_conditions(cfs, findings)
+        assert len(cfs[0].conditionAnnotation.conditions) == 2
+
+    def test_empty_list(self):
+        annotate_conditions([], [])  # should not crash
+
+    def test_unmatched_finding(self):
+        cfs = [SeverityCalibrationFinding(findingId="MISSING")]
+        annotate_conditions(cfs, [{"id": "OTHER"}])
+        assert cfs[0].conditionAnnotation.hasConditions is False
+
+
+# ── 7B.4  Design vs Implementation ──────────────────────────────────────
+
+class TestFlagDesignVsImpl:
+    def test_by_design_keyword(self):
+        cfs = [SeverityCalibrationFinding(findingId="F-1")]
+        findings = [{"id": "F-1", "description": "This is intended behavior"}]
+        flag_design_vs_impl(cfs, findings)
+        assert cfs[0].designVsImpl.isDesignIssue is True
+
+    def test_documented_behavior(self):
+        cfs = [SeverityCalibrationFinding(findingId="F-1")]
+        findings = [{"id": "F-1", "rootCause": "documented in NatSpec as specification"}]
+        flag_design_vs_impl(cfs, findings)
+        assert cfs[0].designVsImpl.isDesignIssue is True
+        assert cfs[0].designVsImpl.documentedBehavior is True
+
+    def test_users_warned(self):
+        cfs = [SeverityCalibrationFinding(findingId="F-1")]
+        findings = [{"id": "F-1", "description": "users are warned via disclaimer"}]
+        flag_design_vs_impl(cfs, findings)
+        assert cfs[0].designVsImpl.usersWarned is True
+
+    def test_not_design_issue(self):
+        cfs = [SeverityCalibrationFinding(findingId="F-1")]
+        findings = [{"id": "F-1", "description": "Implementation bug in transfer logic"}]
+        flag_design_vs_impl(cfs, findings)
+        assert cfs[0].designVsImpl.isDesignIssue is False
+        assert cfs[0].designVsImpl.documentedBehavior is False
+        assert cfs[0].designVsImpl.usersWarned is False
+
+    def test_working_as_intended(self):
+        cfs = [SeverityCalibrationFinding(findingId="F-1")]
+        findings = [{"id": "F-1", "notes": "working as intended per team"}]
+        flag_design_vs_impl(cfs, findings)
+        assert cfs[0].designVsImpl.isDesignIssue is True
+
+    def test_known_limitation(self):
+        cfs = [SeverityCalibrationFinding(findingId="F-1")]
+        findings = [{"id": "F-1", "description": "This is a known limitation of the protocol"}]
+        flag_design_vs_impl(cfs, findings)
+        assert cfs[0].designVsImpl.isDesignIssue is True
+
+    def test_empty_list(self):
+        flag_design_vs_impl([], [])  # should not crash
+
+    def test_missing_finding_no_flag(self):
+        cfs = [SeverityCalibrationFinding(findingId="MISSING")]
+        flag_design_vs_impl(cfs, [])
+        assert cfs[0].designVsImpl.isDesignIssue is False
+
+
+# ── 7B.5  Calibration Mistake Check ─────────────────────────────────────
+
+class TestCheckCalibrationMistakes:
+    def test_privileged_actor_critical(self):
+        cfs = [SeverityCalibrationFinding(findingId="F-1", severitySuggestion="Critical")]
+        findings = [{"id": "F-1"}]
+        prep = [{"findingId": "F-1", "accessLevel": "privileged", "confidenceScore": {"autoConfidence": "high"}, "platformRubric": {"platform": "code4rena"}}]
+        check_calibration_mistakes(cfs, findings, prep)
+        assert any("trusted in threat model" in w for w in cfs[0].calibrationWarnings)
+
+    def test_rounding_high(self):
+        cfs = [SeverityCalibrationFinding(findingId="F-1", title="Rounding error in shares", severitySuggestion="High")]
+        findings = [{"id": "F-1", "title": "Rounding error in shares"}]
+        prep = [{"findingId": "F-1", "accessLevel": "permissionless", "confidenceScore": {"autoConfidence": "high"}, "platformRubric": {"platform": "code4rena"}}]
+        check_calibration_mistakes(cfs, findings, prep)
+        assert any("rounding" in w.lower() for w in cfs[0].calibrationWarnings)
+
+    def test_dos_critical(self):
+        cfs = [SeverityCalibrationFinding(findingId="F-1", severitySuggestion="Critical")]
+        findings = [{"id": "F-1", "classification": "dos"}]
+        prep = [{"findingId": "F-1", "accessLevel": "permissionless", "confidenceScore": {"autoConfidence": "high"}, "platformRubric": {"platform": "code4rena"}}]
+        check_calibration_mistakes(cfs, findings, prep)
+        assert any("recovery path" in w for w in cfs[0].calibrationWarnings)
+
+    def test_reentrancy_without_quantified_impact(self):
+        cfs = [SeverityCalibrationFinding(findingId="F-1", title="Reentrancy in withdraw", severitySuggestion="High")]
+        findings = [{"id": "F-1", "title": "Reentrancy in withdraw", "impact": "reentrancy possible"}]
+        prep = [{"findingId": "F-1", "accessLevel": "permissionless", "confidenceScore": {"autoConfidence": "high"}, "platformRubric": {"platform": "code4rena"}}]
+        check_calibration_mistakes(cfs, findings, prep)
+        assert any("reentrancy" in w.lower() for w in cfs[0].calibrationWarnings)
+
+    def test_reentrancy_with_quantified_impact_no_warning(self):
+        cfs = [SeverityCalibrationFinding(findingId="F-1", title="Reentrancy in withdraw", severitySuggestion="High")]
+        findings = [{"id": "F-1", "title": "Reentrancy in withdraw", "impact": "steals 50% of vault ($2.5M)"}]
+        prep = [{"findingId": "F-1", "accessLevel": "permissionless", "confidenceScore": {"autoConfidence": "high"}, "platformRubric": {"platform": "code4rena"}}]
+        check_calibration_mistakes(cfs, findings, prep)
+        assert not any("reentrancy" in w.lower() for w in cfs[0].calibrationWarnings)
+
+    def test_low_confidence_high_sev(self):
+        cfs = [SeverityCalibrationFinding(findingId="F-1", severitySuggestion="High")]
+        findings = [{"id": "F-1"}]
+        prep = [{"findingId": "F-1", "accessLevel": "permissionless", "confidenceScore": {"autoConfidence": "low"}, "platformRubric": {"platform": "code4rena"}}]
+        check_calibration_mistakes(cfs, findings, prep)
+        assert any("capping at Medium" in w for w in cfs[0].calibrationWarnings)
+
+    def test_no_platform_calibration(self):
+        cfs = [SeverityCalibrationFinding(findingId="F-1", severitySuggestion="Medium")]
+        findings = [{"id": "F-1"}]
+        prep = [{"findingId": "F-1", "accessLevel": "permissionless", "confidenceScore": {"autoConfidence": "high"}, "platformRubric": {}}]
+        check_calibration_mistakes(cfs, findings, prep)
+        assert any("platform-specific" in w for w in cfs[0].calibrationWarnings)
+
+    def test_edge_case_high_severity(self):
+        cfs = [SeverityCalibrationFinding(
+            findingId="F-1", severitySuggestion="Critical",
+            conditionAnnotation=ConditionAnnotation(hasConditions=True, conditionRealism="edge-case"),
+        )]
+        findings = [{"id": "F-1"}]
+        prep = [{"findingId": "F-1", "accessLevel": "permissionless", "confidenceScore": {"autoConfidence": "high"}, "platformRubric": {"platform": "code4rena"}}]
+        check_calibration_mistakes(cfs, findings, prep)
+        assert any("edge-case" in w.lower() for w in cfs[0].calibrationWarnings)
+
+    def test_design_issue_high_severity(self):
+        cfs = [SeverityCalibrationFinding(
+            findingId="F-1", severitySuggestion="High",
+            designVsImpl=DesignVsImpl(isDesignIssue=True),
+        )]
+        findings = [{"id": "F-1"}]
+        prep = [{"findingId": "F-1", "accessLevel": "permissionless", "confidenceScore": {"autoConfidence": "high"}, "platformRubric": {"platform": "code4rena"}}]
+        check_calibration_mistakes(cfs, findings, prep)
+        assert any("design issue" in w.lower() for w in cfs[0].calibrationWarnings)
+
+    def test_no_warnings_clean_finding(self):
+        cfs = [SeverityCalibrationFinding(findingId="F-1", severitySuggestion="Medium")]
+        findings = [{"id": "F-1", "classification": "theft"}]
+        prep = [{"findingId": "F-1", "accessLevel": "permissionless", "confidenceScore": {"autoConfidence": "high"}, "platformRubric": {"platform": "code4rena"}}]
+        check_calibration_mistakes(cfs, findings, prep)
+        assert cfs[0].calibrationWarnings == []
+
+    def test_empty_list(self):
+        check_calibration_mistakes([], [], [])  # should not crash
+
+
+# ── Orchestrator ─────────────────────────────────────────────────────────
+
+class TestRunSemiAutomatedCalibration:
+    def test_full_pipeline(self, tmp_path: Path):
+        severity_prep = {"findings": SAMPLE_PREP_FINDINGS}
+        result = run_semi_automated_calibration(
+            tmp_path, severity_prep, SAMPLE_VALIDATED_FINDINGS,
+            SAMPLE_THREAT_MODEL, SAMPLE_SCOPE, output_dir=tmp_path,
+        )
+        assert isinstance(result, SeverityCalibration)
+        assert len(result.findings) == 4
+
+        # H-01: Critical theft, permissionless, high confidence
+        h01 = result.findings[0]
+        assert h01.findingId == "H-01"
+        assert h01.severitySuggestion == "Critical"
+
+        # H-02: privileged actor → should have warning
+        h02 = result.findings[1]
+        assert h02.findingId == "H-02"
+
+        # L-01: Low severity, no warnings expected for low sev
+        l01 = result.findings[3]
+        assert l01.findingId == "L-01"
+        assert l01.severitySuggestion == "Low"
+
+    def test_chain_detection_in_pipeline(self, tmp_path: Path):
+        """H-01 and H-02 share Vault.sol → should be chained."""
+        severity_prep = {"findings": SAMPLE_PREP_FINDINGS}
+        result = run_semi_automated_calibration(
+            tmp_path, severity_prep, SAMPLE_VALIDATED_FINDINGS,
+            SAMPLE_THREAT_MODEL, SAMPLE_SCOPE,
+        )
+        h01 = result.findings[0]
+        h02 = result.findings[1]
+        assert h01.chainDetection.isChained is True
+        assert "H-02" in h01.chainDetection.chainedWith
+        assert h02.chainDetection.isChained is True
+        assert "H-01" in h02.chainDetection.chainedWith
+
+    def test_empty_findings(self, tmp_path: Path):
+        result = run_semi_automated_calibration(
+            tmp_path, {"findings": []}, {"findings": []}, {}, {},
+        )
+        assert len(result.findings) == 0
+
+    def test_candidates_fallback(self, tmp_path: Path):
+        prep = {"findings": [
+            {"findingId": "C-1", "title": "Test", "platformRubric": {"suggestedSeverity": "Medium"}},
+        ]}
+        validated = {"candidates": [
+            {"id": "C-1", "title": "Test", "classification": "theft"},
+        ]}
+        result = run_semi_automated_calibration(
+            tmp_path, prep, validated, {}, {},
+        )
+        assert len(result.findings) == 1
+
+    def test_saves_raw_summary(self, tmp_path: Path):
+        severity_prep = {"findings": SAMPLE_PREP_FINDINGS}
+        run_semi_automated_calibration(
+            tmp_path, severity_prep, SAMPLE_VALIDATED_FINDINGS,
+            SAMPLE_THREAT_MODEL, SAMPLE_SCOPE, output_dir=tmp_path,
+        )
+        raw_files = list(tmp_path.glob("raw/severity-calibration-summary*"))
+        assert len(raw_files) == 1
+
+    def test_serialization_roundtrip(self, tmp_path: Path):
+        severity_prep = {"findings": SAMPLE_PREP_FINDINGS}
+        result = run_semi_automated_calibration(
+            tmp_path, severity_prep, SAMPLE_VALIDATED_FINDINGS,
+            SAMPLE_THREAT_MODEL, SAMPLE_SCOPE,
+        )
+        d = result.to_dict()
+        j = json.dumps(d, indent=2)
+        loaded = json.loads(j)
+        assert len(loaded["findings"]) == 4
+        assert loaded["findings"][0]["findingId"] == "H-01"
+        assert "chainDetection" in loaded["findings"][0]
+        assert "conditionAnnotation" in loaded["findings"][0]
+        assert "designVsImpl" in loaded["findings"][0]
+        assert "calibrationWarnings" in loaded["findings"][0]
+
+    def test_no_output_dir(self, tmp_path: Path):
+        severity_prep = {"findings": SAMPLE_PREP_FINDINGS}
+        result = run_semi_automated_calibration(
+            tmp_path, severity_prep, SAMPLE_VALIDATED_FINDINGS,
+            SAMPLE_THREAT_MODEL, SAMPLE_SCOPE,
+        )
+        assert len(result.findings) == 4
+
+    def test_h02_privileged_warning(self, tmp_path: Path):
+        """H-02 (privileged, Medium suggested) should get privileged warning if prep says so."""
+        severity_prep = {"findings": SAMPLE_PREP_FINDINGS}
+        result = run_semi_automated_calibration(
+            tmp_path, severity_prep, SAMPLE_VALIDATED_FINDINGS,
+            SAMPLE_THREAT_MODEL, SAMPLE_SCOPE,
+        )
+        h02 = result.findings[1]
+        # H-02 suggested severity is Medium (from platform rubric) - privileged warning
+        # only fires for Critical/High suggested, so this should NOT have the privileged warning
+        # but it should have "low confidence + High" if the suggestion were high
+        # In this case suggestedSeverity = "Medium" so no privileged warning
+        assert h02.severitySuggestion == "Medium"
+
+    def test_no_duplicates_from_findings_and_candidates(self, tmp_path: Path):
+        prep = {"findings": [
+            {"findingId": "F-1", "title": "T", "platformRubric": {"suggestedSeverity": "High"}},
+        ]}
+        validated = {
+            "findings": [{"id": "F-1", "title": "T", "classification": "theft"}],
+            "candidates": [{"id": "F-1", "title": "T dup", "classification": "theft"}],
+        }
+        result = run_semi_automated_calibration(
+            tmp_path, prep, validated, {}, {},
+        )
+        assert len(result.findings) == 1

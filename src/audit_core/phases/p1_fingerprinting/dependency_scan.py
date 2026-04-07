@@ -1,0 +1,542 @@
+"""
+Phase 1.2.4 — Pass 4: Dependency Scan
+
+Identifies external dependencies (oracles, DEXes, bridges, lending,
+proxy patterns, permit/EIP-712, OpenZeppelin modules) and maps each
+to its known bug families → populates fingerprint.dependencies[]
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from audit_core.models import Dependency
+from audit_core.runner import log, save_raw, which
+
+PHASE = "1.2.4"
+
+
+def _log(msg: str) -> None:
+    log(PHASE, msg)
+
+
+# ── dependency definitions ──────────────────────────────────────────────────
+# Each entry: (dependency name, type, regex pattern, bug families)
+
+@dataclass
+class _DepDef:
+    name: str
+    type: str
+    pattern: re.Pattern
+    bugFamilies: list[str]
+
+
+_DEP_DEFS: list[_DepDef] = [
+    # ── Oracles ──────────────────────────────────────────────────────────
+    _DepDef(
+        name="Chainlink",
+        type="oracle",
+        pattern=re.compile(
+            r"\b(Chainlink|AggregatorV[23]Interface|AggregatorV3|latestRoundData"
+            r"|getRoundData|AggregatorInterface)\b"
+        ),
+        bugFamilies=[
+            "Staleness check missing",
+            "Round completeness (answeredInRound < roundId)",
+            "L2 sequencer uptime feed",
+            "Decimal mismatch between feeds",
+            "Price = 0 / negative price not handled",
+        ],
+    ),
+    _DepDef(
+        name="Pyth",
+        type="oracle",
+        pattern=re.compile(
+            r"\b(IPyth|PythStructs|getPrice|getPriceUnsafe|getEmaPrice"
+            r"|PythOracle|getPriceNoOlderThan)\b"
+        ),
+        bugFamilies=[
+            "Stale price (confidence interval)",
+            "Price feed ID mismatch",
+            "Update fee not paid",
+            "Expo (exponent) handling",
+        ],
+    ),
+    _DepDef(
+        name="Redstone",
+        type="oracle",
+        pattern=re.compile(r"\b(RedstoneConsumerBase|getOracleNumericValueFromTxMsg)\b"),
+        bugFamilies=[
+            "Calldata manipulation",
+            "Timestamp validation",
+            "Signer set management",
+        ],
+    ),
+    # ── DEX / AMM ────────────────────────────────────────────────────────
+    _DepDef(
+        name="Uniswap V2",
+        type="dex",
+        pattern=re.compile(
+            r"\b(IUniswapV2Router|IUniswapV2Pair|IUniswapV2Factory"
+            r"|UniswapV2Library|getAmountsOut|getAmountOut"
+            r"|swapExactTokensForTokens)\b"
+        ),
+        bugFamilies=[
+            "Spot-price manipulation via reserves",
+            "Sandwich attacks",
+            "Fee-on-transfer token handling",
+            "Deadline not enforced",
+        ],
+    ),
+    _DepDef(
+        name="Uniswap V3",
+        type="dex",
+        pattern=re.compile(
+            r"\b(IUniswapV3Pool|ISwapRouter|INonfungiblePositionManager"
+            r"|IQuoterV2|exactInput|exactOutput|UniswapV3"
+            r"|TickMath|SqrtPriceMath)\b"
+        ),
+        bugFamilies=[
+            "Sandwich attacks",
+            "TWAP manipulation (low liquidity)",
+            "Tick range miscalculation",
+            "Fee tier mismatch",
+            "Slippage protection missing",
+        ],
+    ),
+    _DepDef(
+        name="Balancer",
+        type="dex",
+        pattern=re.compile(
+            r"\b(IBalancerVault|IBalancerPool|BalancerFlashLoan"
+            r"|joinPool|exitPool|IVault)\b"
+        ),
+        bugFamilies=[
+            "Read-only reentrancy (rate manipulation)",
+            "Flash loan price manipulation",
+            "Pool join/exit rounding",
+        ],
+    ),
+    _DepDef(
+        name="Curve",
+        type="dex",
+        pattern=re.compile(
+            r"\b(ICurve|ICurvePool|CurvePool|get_dy|exchange"
+            r"|remove_liquidity_one_coin|StableSwap)\b"
+        ),
+        bugFamilies=[
+            "Read-only reentrancy (Vyper)",
+            "Virtual price manipulation",
+            "Imbalanced pool attacks",
+        ],
+    ),
+    # ── Lending ──────────────────────────────────────────────────────────
+    _DepDef(
+        name="Aave",
+        type="lending",
+        pattern=re.compile(
+            r"\b(IAave|IPool|ILendingPool|IPoolAddressesProvider"
+            r"|aToken|DataTypes|FlashLoanSimpleReceiverBase)\b"
+        ),
+        bugFamilies=[
+            "Interest rate model assumptions",
+            "Liquidation threshold changes",
+            "Flash loan availability",
+            "eMode configuration",
+        ],
+    ),
+    _DepDef(
+        name="Compound",
+        type="lending",
+        pattern=re.compile(
+            r"\b(CToken|CErc20|CEther|Comptroller|ICompound"
+            r"|borrowRatePerBlock|supplyRatePerBlock|CometMainInterface)\b"
+        ),
+        bugFamilies=[
+            "Exchange rate manipulation",
+            "Interest accrual timing",
+            "Comptroller state mismatch",
+            "cToken rounding",
+        ],
+    ),
+    _DepDef(
+        name="Morpho",
+        type="lending",
+        pattern=re.compile(r"\b(IMorpho|MorphoBlue|IMorphoCallbacks|Id\b.*market)\b"),
+        bugFamilies=[
+            "Market parameter manipulation",
+            "Interest rate model assumptions",
+            "Oracle selection",
+        ],
+    ),
+    # ── Bridge / Messaging ───────────────────────────────────────────────
+    _DepDef(
+        name="LayerZero",
+        type="bridge",
+        pattern=re.compile(
+            r"\b(LayerZero|ILayerZeroEndpoint|lzReceive|lzSend"
+            r"|ILayerZeroReceiver|trustedRemote|LzApp|OApp)\b"
+        ),
+        bugFamilies=[
+            "Message replay",
+            "trustedRemote misconfiguration",
+            "Gas limit manipulation",
+            "Cross-chain state sync failure",
+            "Blocked message queue",
+        ],
+    ),
+    _DepDef(
+        name="Chainlink CCIP",
+        type="bridge",
+        pattern=re.compile(
+            r"\b(CCIP|ccipReceive|ccipSend|IRouterClient"
+            r"|CCIPReceiver|Client\.EVM2AnyMessage)\b"
+        ),
+        bugFamilies=[
+            "Message replay",
+            "Router address spoofing",
+            "Token pool mismatch",
+            "Gas limit insufficient",
+        ],
+    ),
+    _DepDef(
+        name="Hyperlane",
+        type="bridge",
+        pattern=re.compile(r"\b(IMailbox|IInterchainSecurityModule|Hyperlane|handle\b.*origin)\b"),
+        bugFamilies=[
+            "ISM misconfiguration",
+            "Origin chain spoofing",
+            "Message replay",
+        ],
+    ),
+    _DepDef(
+        name="Wormhole",
+        type="bridge",
+        pattern=re.compile(r"\b(IWormhole|parseAndVerifyVM|wormholeRelayer|Wormhole)\b"),
+        bugFamilies=[
+            "VAA replay",
+            "Guardian set validation",
+            "Chain ID mismatch",
+        ],
+    ),
+    # ── ERC-4626 Vault ───────────────────────────────────────────────────
+    _DepDef(
+        name="ERC-4626",
+        type="vault-standard",
+        pattern=re.compile(
+            r"\b(ERC4626|IERC4626|convertToShares|convertToAssets"
+            r"|previewDeposit|previewMint|previewWithdraw|previewRedeem"
+            r"|maxDeposit|maxMint|maxWithdraw|maxRedeem)\b"
+        ),
+        bugFamilies=[
+            "Share inflation (first depositor attack)",
+            "Rounding direction (deposit up, withdraw down)",
+            "Preview vs execution divergence",
+            "Empty vault edge case",
+        ],
+    ),
+    # ── Proxy / Upgradeable ──────────────────────────────────────────────
+    _DepDef(
+        name="Proxy (UUPS)",
+        type="proxy",
+        pattern=re.compile(
+            r"\b(UUPSUpgradeable|_authorizeUpgrade|proxiableUUID)\b"
+        ),
+        bugFamilies=[
+            "Storage collision (ERC-1967 slots)",
+            "Initializer re-entrancy / double init",
+            "Implementation not locked (self-destruct)",
+            "upgradeToAndCall authorization bypass",
+        ],
+    ),
+    _DepDef(
+        name="Proxy (Transparent)",
+        type="proxy",
+        pattern=re.compile(
+            r"\b(TransparentUpgradeableProxy|ProxyAdmin|ERC1967Proxy)\b"
+        ),
+        bugFamilies=[
+            "Storage collision",
+            "Admin vs user function selector clash",
+            "Initializer safety",
+        ],
+    ),
+    _DepDef(
+        name="Proxy (Beacon)",
+        type="proxy",
+        pattern=re.compile(r"\b(BeaconProxy|UpgradeableBeacon|IBeacon)\b"),
+        bugFamilies=[
+            "Beacon owner hijack",
+            "Storage collision across implementations",
+            "Initializer safety",
+        ],
+    ),
+    _DepDef(
+        name="Proxy (Diamond/EIP-2535)",
+        type="proxy",
+        pattern=re.compile(
+            r"\b(DiamondCut|IDiamondCut|DiamondLoupe|LibDiamond"
+            r"|FacetCut|diamondCut)\b"
+        ),
+        bugFamilies=[
+            "Storage collision between facets",
+            "Function selector clashing",
+            "Facet initialization ordering",
+            "diamondCut authorization",
+        ],
+    ),
+    # ── Signature / Permit ───────────────────────────────────────────────
+    _DepDef(
+        name="EIP-712 / Permit",
+        type="signature",
+        pattern=re.compile(
+            r"\b(EIP712|permit|ECDSA\.recover|ecrecover|SignatureChecker"
+            r"|DOMAIN_SEPARATOR|nonces|_useNonce|ERC20Permit)\b"
+        ),
+        bugFamilies=[
+            "Signature replay (cross-chain / cross-contract)",
+            "Domain separator not chain-aware",
+            "Nonce management (front-run permit + transferFrom)",
+            "Signature malleability (s-value)",
+            "ecrecover returns address(0)",
+        ],
+    ),
+    _DepDef(
+        name="MerkleProof",
+        type="signature",
+        pattern=re.compile(r"\b(MerkleProof|merkleRoot|verify|multiProofVerify)\b"),
+        bugFamilies=[
+            "Leaf vs internal node collision (second preimage)",
+            "Multi-claim (no leaf uniqueness enforced)",
+            "Root update without invalidating old proofs",
+        ],
+    ),
+    # ── OpenZeppelin modules ─────────────────────────────────────────────
+    _DepDef(
+        name="OpenZeppelin AccessControl",
+        type="access-control",
+        pattern=re.compile(
+            r"import\s+.*@openzeppelin.*AccessControl|import\s+.*openzeppelin.*AccessControl"
+        ),
+        bugFamilies=[
+            "DEFAULT_ADMIN_ROLE not properly managed",
+            "Role admin misconfiguration",
+            "Missing role checks on critical functions",
+        ],
+    ),
+    _DepDef(
+        name="OpenZeppelin ReentrancyGuard",
+        type="security",
+        pattern=re.compile(
+            r"import\s+.*@openzeppelin.*ReentrancyGuard|import\s+.*openzeppelin.*ReentrancyGuard"
+        ),
+        bugFamilies=[
+            "Cross-contract reentrancy (guard only protects same contract)",
+            "Read-only reentrancy not covered",
+        ],
+    ),
+    _DepDef(
+        name="OpenZeppelin Pausable",
+        type="security",
+        pattern=re.compile(
+            r"import\s+.*@openzeppelin.*Pausable|import\s+.*openzeppelin.*Pausable"
+        ),
+        bugFamilies=[
+            "Pause/unpause authorization",
+            "Functions missing whenNotPaused modifier",
+        ],
+    ),
+]
+
+
+# ── OpenZeppelin import scanner ─────────────────────────────────────────────
+
+_OZ_IMPORT_PATTERN = re.compile(
+    r"""import\s+.*["'](@openzeppelin/[^"']+|openzeppelin-[^"']+)["']""",
+    re.MULTILINE,
+)
+
+
+# ── per-file scan ───────────────────────────────────────────────────────────
+
+@dataclass
+class _FileScanResult:
+    path: str = ""
+    deps_found: list[str] = field(default_factory=list)  # dep names
+    oz_imports: list[str] = field(default_factory=list)
+
+
+def _scan_file(path: Path, rel: str) -> _FileScanResult:
+    """Scan a single Solidity file for dependency patterns."""
+    result = _FileScanResult(path=rel)
+    try:
+        text = path.read_text(errors="replace")
+    except OSError:
+        return result
+
+    for dep_def in _DEP_DEFS:
+        if dep_def.pattern.search(text):
+            if dep_def.name not in result.deps_found:
+                result.deps_found.append(dep_def.name)
+
+    for m in _OZ_IMPORT_PATTERN.finditer(text):
+        imp = m.group(1)
+        if imp not in result.oz_imports:
+            result.oz_imports.append(imp)
+
+    return result
+
+
+# ── source file collection ──────────────────────────────────────────────────
+
+_SOURCE_DIRS = ("src", "contracts", "solidity", "protocol")
+
+
+def _find_source_root(repo: Path) -> Path:
+    for d in _SOURCE_DIRS:
+        candidate = repo / d
+        if candidate.is_dir() and any(candidate.rglob("*.sol")):
+            return candidate
+    return repo
+
+
+def _collect_source_files(repo: Path) -> list[Path]:
+    """Collect source .sol files, excluding tests and deps."""
+    all_sol = list(repo.rglob("*.sol"))
+    dep_dirs = [repo / d for d in ("lib", "node_modules") if (repo / d).is_dir()]
+    test_dirs = [repo / d for d in ("test", "tests") if (repo / d).is_dir()]
+
+    source_files = []
+    for f in all_sol:
+        parts = f.relative_to(repo).parts
+        if any(f.is_relative_to(d) for d in dep_dirs):
+            continue
+        if any(f.is_relative_to(d) for d in test_dirs):
+            continue
+        if any(p in ("test", "tests", "mock", "mocks") for p in parts):
+            continue
+        if f.name.endswith(".t.sol") or f.name.startswith("Test"):
+            continue
+        if "script" in parts or "scripts" in parts:
+            continue
+        source_files.append(f)
+    return source_files
+
+
+# ── build dependencies list ─────────────────────────────────────────────────
+
+def _build_dependencies(
+    scan_results: list[_FileScanResult],
+    scope_deps: list[dict],
+) -> list[Dependency]:
+    """Assemble dependency list from scan results, merging files per dep."""
+    dep_map: dict[str, Dependency] = {}
+
+    # Seed from scope.json dependencies
+    for sd in scope_deps:
+        name = sd.get("name", "")
+        if name:
+            dep_map[name] = Dependency(
+                name=name,
+                type=sd.get("type", ""),
+                bugFamilies=list(sd.get("bugFamilies", [])),
+            )
+
+    # Build from scan results
+    for res in scan_results:
+        for dep_name in res.deps_found:
+            if dep_name not in dep_map:
+                # Find the definition
+                dep_def = next((d for d in _DEP_DEFS if d.name == dep_name), None)
+                if dep_def:
+                    dep_map[dep_name] = Dependency(
+                        name=dep_name,
+                        type=dep_def.type,
+                        bugFamilies=list(dep_def.bugFamilies),
+                    )
+            if dep_name in dep_map:
+                if res.path not in dep_map[dep_name].files:
+                    dep_map[dep_name].files.append(res.path)
+
+    return sorted(dep_map.values(), key=lambda d: d.name)
+
+
+def _collect_oz_imports(scan_results: list[_FileScanResult]) -> list[str]:
+    """Collect all unique OpenZeppelin imports across files."""
+    imports: list[str] = []
+    for res in scan_results:
+        for imp in res.oz_imports:
+            if imp not in imports:
+                imports.append(imp)
+    return sorted(imports)
+
+
+# ── orchestration ───────────────────────────────────────────────────────────
+
+def run_dependency_scan(
+    repo: Path,
+    scope: dict,
+    fingerprint: dict,
+    provenance: dict,
+    *,
+    output_dir: Path | None = None,
+    skip_tools: bool = False,
+) -> list[Dependency]:
+    """
+    Execute Pass 4 Dependency Scan and return list of Dependencies.
+    """
+    source_root = _find_source_root(repo)
+    _log(f"source root: {source_root.relative_to(repo)}")
+
+    # Collect and filter source files
+    source_files = _collect_source_files(repo)
+    in_scope: list[str] = scope.get("inScope", [])
+    out_scope: list[str] = scope.get("outOfScope", [])
+    if in_scope:
+        source_files = [
+            f for f in source_files
+            if any(s in str(f.relative_to(repo)) for s in in_scope)
+        ]
+    if out_scope:
+        source_files = [
+            f for f in source_files
+            if not any(s in str(f.relative_to(repo)) for s in out_scope)
+        ]
+
+    _log(f"scanning {len(source_files)} source files")
+
+    # Scan all files
+    scan_results = [_scan_file(f, str(f.relative_to(repo))) for f in source_files]
+
+    # Build dependencies
+    scope_deps = scope.get("dependencies", [])
+    deps = _build_dependencies(scan_results, scope_deps)
+
+    # Collect OZ imports for raw output
+    oz_imports = _collect_oz_imports(scan_results)
+
+    _log(f"dependencies found: {[d.name for d in deps]}")
+    _log(f"total bug families activated: {sum(len(d.bugFamilies) for d in deps)}")
+    if oz_imports:
+        _log(f"OpenZeppelin imports: {len(oz_imports)}")
+
+    # Save OZ import listing as raw output
+    if oz_imports:
+        save_raw(output_dir, "openzeppelin-imports", "\n".join(oz_imports))
+
+    # Check vendored deps from provenance.json
+    vendored = provenance.get("vendoredDeps", [])
+    if vendored:
+        _log(f"vendored deps (audit scope): {[v.get('name', '') for v in vendored]}")
+        save_raw(
+            output_dir,
+            "vendored-deps",
+            "\n".join(
+                f"{v.get('name', '?')}: {v.get('path', '?')} — {v.get('reason', '')}"
+                for v in vendored
+            ),
+        )
+
+    return deps

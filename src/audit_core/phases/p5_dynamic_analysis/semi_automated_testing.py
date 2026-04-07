@@ -1,0 +1,883 @@
+"""
+Phase 5B — Semi-Automated Testing
+
+Tool-assisted test preparation with auditor triage:
+  5B.1 — Invariant Handler Scaffolding  (fuzz-utils / slither-prop / chimera)
+  5B.2 — Fuzzing Campaign Orchestration  (echidna / medusa / foundry)
+  5B.3 — Adversarial Mock Generation    (fee-on-transfer / rebasing / stale-oracle …)
+  5B.4 — Invariant Triage               (classify candidates → test-worthy / dup / n/a)
+  5B.5 — Result Aggregation             (collect 5C test outputs)
+
+→ writes ``test-workspace.json``
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import textwrap
+from pathlib import Path
+
+from audit_core.models import (
+    AdversarialMock,
+    FuzzCampaign,
+    HandlerScaffold,
+    TestWorkspace,
+    TriagedInvariant,
+)
+from audit_core.runner import log, run, save_raw, which
+
+PHASE = "5B"
+
+
+def _log(msg: str) -> None:
+    log(PHASE, msg)
+
+
+# ── 5B.1  Invariant Handler Scaffolding ─────────────────────────────────
+
+_HANDLER_TEMPLATE = textwrap.dedent("""\
+    // SPDX-License-Identifier: MIT
+    // Auto-generated handler scaffold for {contract}
+    pragma solidity ^0.8.0;
+
+    import "forge-std/Test.sol";
+
+    contract Handler_{safe_name} is Test {{
+        // ── Target ──
+        // {contract}
+
+        // ── Ghost Variables ──
+        uint256 public ghost_sumDeposits;
+        uint256 public ghost_sumWithdrawals;
+
+    {handlers}
+    {invariant_checks}
+    }}
+""")
+
+_HANDLER_FN_TEMPLATE = textwrap.dedent("""\
+        function handler_{fn_name}({params}) external {{
+            // TODO: tune bound() ranges to realistic values
+            // {fn_sig}
+        }}
+""")
+
+_INVARIANT_CHECK_TEMPLATE = textwrap.dedent("""\
+        function invariant_{inv_name}() public view {{
+            // {inv_description}
+            // TODO: implement assertion
+        }}
+""")
+
+
+def _extract_functions_from_abi(abi: list[dict]) -> list[dict]:
+    """Extract external/public function entries from an ABI."""
+    funcs = []
+    for entry in abi:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("type", "function") != "function":
+            continue
+        mutability = entry.get("mutability", "") or entry.get("stateMutability", "")
+        if mutability in ("pure", "view"):
+            continue
+        funcs.append(entry)
+    return funcs
+
+
+def _build_fn_sig(fn: dict) -> str:
+    """Build a human-readable function signature from ABI entry."""
+    name = fn.get("name", "unknown")
+    inputs = fn.get("inputs") or []
+    params = ", ".join(
+        f"{inp.get('type', '?')} {inp.get('name', '')}" for inp in inputs
+    )
+    return f"{name}({params})"
+
+
+def _safe_ident(name: str) -> str:
+    """Sanitise a string to a Solidity identifier."""
+    return re.sub(r"[^a-zA-Z0-9_]", "_", name)
+
+
+def generate_handler_scaffold(
+    contract_name: str,
+    abi: list[dict],
+    invariant_ids: list[dict],
+) -> str:
+    """Generate a Solidity handler scaffold for a single contract."""
+    funcs = _extract_functions_from_abi(abi)
+    handler_blocks = []
+    fn_names = []
+    for fn in funcs:
+        fn_name = _safe_ident(fn.get("name", "unknown"))
+        fn_sig = _build_fn_sig(fn)
+        inputs = fn.get("inputs") or []
+        params = ", ".join(
+            f"{inp.get('type', 'uint256')} {_safe_ident(inp.get('name', '') or f'arg{i}')}"
+            for i, inp in enumerate(inputs)
+        )
+        handler_blocks.append(
+            _HANDLER_FN_TEMPLATE.format(fn_name=fn_name, fn_sig=fn_sig, params=params)
+        )
+        fn_names.append(fn_name)
+
+    inv_blocks = []
+    for inv in invariant_ids:
+        inv_id = _safe_ident(inv.get("id", "") or inv.get("description", "")[:30])
+        desc = inv.get("description", "")
+        inv_blocks.append(
+            _INVARIANT_CHECK_TEMPLATE.format(inv_name=inv_id, inv_description=desc)
+        )
+
+    safe_name = _safe_ident(contract_name)
+    return _HANDLER_TEMPLATE.format(
+        contract=contract_name,
+        safe_name=safe_name,
+        handlers="\n".join(handler_blocks),
+        invariant_checks="\n".join(inv_blocks),
+    )
+
+
+def _collect_invariants_for_contract(
+    contract_name: str,
+    invariants_json: dict,
+) -> list[dict]:
+    """Collect invariants from invariants.json relevant to any contract."""
+    all_invs: list[dict] = []
+    for category in ("accounting", "authorization", "lifecycle", "economic"):
+        for inv in invariants_json.get(category) or []:
+            if isinstance(inv, dict):
+                all_invs.append(inv)
+    return all_invs
+
+
+def run_handler_scaffolding(
+    repo: Path,
+    fingerprint: dict,
+    invariants_json: dict,
+    *,
+    output_dir: Path | None = None,
+    skip_tools: bool = False,
+) -> list[HandlerScaffold]:
+    """5B.1 — Generate handler scaffolds from ABI + invariants."""
+    scaffolds: list[HandlerScaffold] = []
+
+    top_risk = fingerprint.get("topRiskContracts") or []
+
+    # Also try using abiFingerprints if no topRiskContracts
+    if not top_risk:
+        for abi_fp in fingerprint.get("abiFingerprints") or []:
+            if isinstance(abi_fp, dict) and abi_fp.get("recoveredABI"):
+                top_risk.append(abi_fp)
+
+    for contract in top_risk:
+        if not isinstance(contract, dict):
+            continue
+        name = contract.get("name", "") or contract.get("address", "") or "Unknown"
+        abi = contract.get("abi") or contract.get("recoveredABI") or []
+        fn_sigs = [_build_fn_sig(fn) for fn in _extract_functions_from_abi(abi)]
+
+        invs = _collect_invariants_for_contract(name, invariants_json)
+        inv_descs = [inv.get("description", "") or inv.get("id", "") for inv in invs]
+
+        scaffold_code = generate_handler_scaffold(name, abi, invs)
+        safe_name = _safe_ident(name)
+        filename = f"Handler_{safe_name}.t.sol"
+
+        if output_dir:
+            scaffold_dir = output_dir / "handlers"
+            scaffold_dir.mkdir(parents=True, exist_ok=True)
+            scaffold_path = scaffold_dir / filename
+            scaffold_path.write_text(scaffold_code)
+            _log(f"wrote handler scaffold: {filename}")
+            path_str = str(scaffold_path)
+        else:
+            path_str = filename
+
+        scaffolds.append(
+            HandlerScaffold(
+                contract=name,
+                functions=fn_sigs,
+                invariants=inv_descs,
+                scaffoldPath=path_str,
+                status="generated",
+            )
+        )
+
+    # Try external tools if available
+    if not skip_tools:
+        if which("fuzz-utils"):
+            _log("running fuzz-utils for additional harness generation")
+            result = run(["fuzz-utils", "--help"], cwd=repo, timeout=30)
+            save_raw(output_dir, "fuzz-utils-check", result.stdout or "")
+
+        if which("slither-prop"):
+            _log("slither-prop available for property stub generation")
+
+    _log(f"generated {len(scaffolds)} handler scaffolds")
+    return scaffolds
+
+
+# ── 5B.2  Fuzzing Campaign Orchestration ────────────────────────────────
+
+_DEFAULT_ECHIDNA_CONFIG = {
+    "testMode": "property",
+    "testLimit": 50000,
+    "seqLen": 100,
+    "deployer": "0x10000",
+    "sender": ["0x20000", "0x30000"],
+    "shrinkLimit": 5000,
+}
+
+_DEFAULT_MEDUSA_CONFIG = {
+    "fuzzing": {
+        "testLimit": 50000,
+        "callSequenceLength": 100,
+        "corpusDirectory": "medusa-corpus",
+    }
+}
+
+
+def _infer_campaign_config(fingerprint: dict) -> dict:
+    """Infer fuzzing campaign configuration from fingerprint data."""
+    config: dict = {}
+    composition = fingerprint.get("compositionModel", "")
+    async_boundaries = fingerprint.get("asyncBoundaries") or []
+
+    if composition == "multi-contract":
+        config["allContracts"] = True
+
+    if async_boundaries:
+        config["seqLen"] = 200
+        config["testLimit"] = 100000
+        config["timeAdvancement"] = True
+    else:
+        config["seqLen"] = 100
+        config["testLimit"] = 50000
+
+    return config
+
+
+def configure_fuzz_campaigns(
+    repo: Path,
+    fingerprint: dict,
+    handler_scaffolds: list[HandlerScaffold],
+    *,
+    output_dir: Path | None = None,
+    skip_tools: bool = False,
+) -> list[FuzzCampaign]:
+    """5B.2 — Configure fuzzing campaigns based on protocol characteristics."""
+    campaigns: list[FuzzCampaign] = []
+    inferred = _infer_campaign_config(fingerprint)
+    targets = [s.contract for s in handler_scaffolds]
+
+    # Echidna campaign
+    if not skip_tools and which("echidna"):
+        echidna_cfg = {**_DEFAULT_ECHIDNA_CONFIG, **inferred}
+        if output_dir:
+            cfg_path = output_dir / "echidna.yaml"
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            # Write as simple key-value (YAML-compatible)
+            lines = [f"{k}: {json.dumps(v)}" for k, v in echidna_cfg.items()]
+            cfg_path.write_text("\n".join(lines) + "\n")
+            _log(f"wrote echidna config: {cfg_path.name}")
+
+        campaigns.append(
+            FuzzCampaign(
+                tool="echidna",
+                config=echidna_cfg,
+                targets=targets,
+                status="configured",
+                resultsPath="",
+            )
+        )
+
+    # Medusa campaign
+    if not skip_tools and which("medusa"):
+        medusa_cfg = {**_DEFAULT_MEDUSA_CONFIG}
+        medusa_cfg["fuzzing"]["callSequenceLength"] = inferred.get("seqLen", 100)
+        medusa_cfg["fuzzing"]["testLimit"] = inferred.get("testLimit", 50000)
+
+        if output_dir:
+            cfg_path = output_dir / "medusa.json"
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            cfg_path.write_text(json.dumps(medusa_cfg, indent=2) + "\n")
+            _log(f"wrote medusa config: {cfg_path.name}")
+
+        campaigns.append(
+            FuzzCampaign(
+                tool="medusa",
+                config=medusa_cfg,
+                targets=targets,
+                status="configured",
+                resultsPath="",
+            )
+        )
+
+    # Foundry invariant campaign (always available if forge is present)
+    if not skip_tools and which("forge"):
+        fuzz_runs = inferred.get("testLimit", 50000) // 50  # scale down
+        foundry_cfg = {
+            "fuzzRuns": max(fuzz_runs, 256),
+            "depth": inferred.get("seqLen", 100),
+        }
+        campaigns.append(
+            FuzzCampaign(
+                tool="foundry",
+                config=foundry_cfg,
+                targets=targets,
+                status="configured",
+                resultsPath="",
+            )
+        )
+
+    # If no tools found, create a placeholder campaign for documentation
+    if not campaigns:
+        campaigns.append(
+            FuzzCampaign(
+                tool="foundry",
+                config=inferred,
+                targets=targets,
+                status="configured",
+                resultsPath="",
+            )
+        )
+        _log("no fuzz tools on PATH; created placeholder campaign config")
+
+    _log(f"configured {len(campaigns)} fuzz campaigns")
+    return campaigns
+
+
+# ── 5B.3  Adversarial Mock Generation ───────────────────────────────────
+
+_MOCK_TEMPLATES: dict[str, str] = {
+    "fee-on-transfer": textwrap.dedent("""\
+        // SPDX-License-Identifier: MIT
+        pragma solidity ^0.8.0;
+
+        import "forge-std/Test.sol";
+
+        /// @notice ERC-20 that takes a fee on every transfer
+        contract FeeOnTransferToken {{
+            string public name = "FeeOnTransfer";
+            string public symbol = "FOT";
+            uint8 public decimals = 18;
+            uint256 public totalSupply;
+            uint256 public fee = 100; // 1% in basis points
+
+            mapping(address => uint256) public balanceOf;
+            mapping(address => mapping(address => uint256)) public allowance;
+
+            constructor(uint256 _supply) {{
+                totalSupply = _supply;
+                balanceOf[msg.sender] = _supply;
+            }}
+
+            function transfer(address to, uint256 amount) external returns (bool) {{
+                uint256 feeAmt = amount * fee / 10000;
+                balanceOf[msg.sender] -= amount;
+                balanceOf[to] += amount - feeAmt;
+                return true;
+            }}
+
+            function transferFrom(address from, address to, uint256 amount) external returns (bool) {{
+                allowance[from][msg.sender] -= amount;
+                uint256 feeAmt = amount * fee / 10000;
+                balanceOf[from] -= amount;
+                balanceOf[to] += amount - feeAmt;
+                return true;
+            }}
+
+            function approve(address spender, uint256 amount) external returns (bool) {{
+                allowance[msg.sender][spender] = amount;
+                return true;
+            }}
+        }}
+    """),
+
+    "rebasing": textwrap.dedent("""\
+        // SPDX-License-Identifier: MIT
+        pragma solidity ^0.8.0;
+
+        /// @notice ERC-20 that rebases balances (e.g. stETH-style)
+        contract RebasingToken {{
+            string public name = "Rebasing";
+            string public symbol = "REB";
+            uint8 public decimals = 18;
+            uint256 public totalShares;
+            uint256 public totalPooledEther;
+
+            mapping(address => uint256) public shares;
+            mapping(address => mapping(address => uint256)) public allowance;
+
+            function balanceOf(address account) external view returns (uint256) {{
+                if (totalShares == 0) return 0;
+                return shares[account] * totalPooledEther / totalShares;
+            }}
+
+            function transfer(address to, uint256 amount) external returns (bool) {{
+                uint256 sharesToTransfer = amount * totalShares / totalPooledEther;
+                shares[msg.sender] -= sharesToTransfer;
+                shares[to] += sharesToTransfer;
+                return true;
+            }}
+
+            function rebase(uint256 newTotalPooled) external {{
+                totalPooledEther = newTotalPooled;
+            }}
+
+            function approve(address spender, uint256 amount) external returns (bool) {{
+                allowance[msg.sender][spender] = amount;
+                return true;
+            }}
+        }}
+    """),
+
+    "callback": textwrap.dedent("""\
+        // SPDX-License-Identifier: MIT
+        pragma solidity ^0.8.0;
+
+        /// @notice ERC-777-style token that calls hooks on transfer
+        contract CallbackToken {{
+            string public name = "Callback";
+            string public symbol = "CBK";
+            uint8 public decimals = 18;
+            uint256 public totalSupply;
+
+            mapping(address => uint256) public balanceOf;
+            mapping(address => mapping(address => uint256)) public allowance;
+
+            constructor(uint256 _supply) {{
+                totalSupply = _supply;
+                balanceOf[msg.sender] = _supply;
+            }}
+
+            function transfer(address to, uint256 amount) external returns (bool) {{
+                balanceOf[msg.sender] -= amount;
+                // Re-entrancy vector: call before state update
+                (bool ok,) = to.call(abi.encodeWithSignature("tokensReceived(address,uint256)", msg.sender, amount));
+                balanceOf[to] += amount;
+                return true;
+            }}
+
+            function approve(address spender, uint256 amount) external returns (bool) {{
+                allowance[msg.sender][spender] = amount;
+                return true;
+            }}
+        }}
+    """),
+
+    "weird-decimals": textwrap.dedent("""\
+        // SPDX-License-Identifier: MIT
+        pragma solidity ^0.8.0;
+
+        /// @notice ERC-20 with non-standard decimals
+        contract WeirdDecimalToken {{
+            string public name = "WeirdDecimal";
+            string public symbol = "WRD";
+            uint8 public decimals;
+            uint256 public totalSupply;
+
+            mapping(address => uint256) public balanceOf;
+            mapping(address => mapping(address => uint256)) public allowance;
+
+            constructor(uint8 _decimals, uint256 _supply) {{
+                decimals = _decimals;
+                totalSupply = _supply;
+                balanceOf[msg.sender] = _supply;
+            }}
+
+            function transfer(address to, uint256 amount) external returns (bool) {{
+                balanceOf[msg.sender] -= amount;
+                balanceOf[to] += amount;
+                return true;
+            }}
+
+            function approve(address spender, uint256 amount) external returns (bool) {{
+                allowance[msg.sender][spender] = amount;
+                return true;
+            }}
+        }}
+    """),
+
+    "stale-oracle": textwrap.dedent("""\
+        // SPDX-License-Identifier: MIT
+        pragma solidity ^0.8.0;
+
+        /// @notice Chainlink-style oracle that can return stale data
+        contract StaleOracle {{
+            int256 public price;
+            uint256 public updatedAt;
+            uint8 public decimals_ = 8;
+            uint80 public roundId = 1;
+
+            function setPrice(int256 _price) external {{
+                price = _price;
+                updatedAt = block.timestamp;
+                roundId++;
+            }}
+
+            function stalePrice(int256 _price, uint256 _staleness) external {{
+                price = _price;
+                updatedAt = block.timestamp - _staleness;
+                roundId++;
+            }}
+
+            function latestRoundData() external view returns (
+                uint80, int256, uint256, uint256, uint80
+            ) {{
+                return (roundId, price, updatedAt, updatedAt, roundId);
+            }}
+
+            function decimals() external view returns (uint8) {{
+                return decimals_;
+            }}
+        }}
+    """),
+
+    "reverting-recipient": textwrap.dedent("""\
+        // SPDX-License-Identifier: MIT
+        pragma solidity ^0.8.0;
+
+        /// @notice Contract that reverts on ETH receive
+        contract RevertingRecipient {{
+            bool public shouldRevert = true;
+
+            function setShouldRevert(bool _val) external {{
+                shouldRevert = _val;
+            }}
+
+            receive() external payable {{
+                if (shouldRevert) revert("RevertingRecipient: rejected");
+            }}
+
+            fallback() external payable {{
+                if (shouldRevert) revert("RevertingRecipient: rejected");
+            }}
+        }}
+    """),
+}
+
+# Map fingerprint signals to relevant mock types
+_MOCK_TRIGGERS: list[tuple[str, list[str]]] = [
+    # (mock_type, [fingerprint_dependency_types_or_keywords])
+    ("fee-on-transfer", ["ERC-20", "ERC20", "token", "erc20"]),
+    ("rebasing", ["ERC-20", "ERC20", "token", "erc20"]),
+    ("callback", ["ERC-20", "ERC20", "token", "erc20", "ERC-777", "ERC777"]),
+    ("weird-decimals", ["ERC-20", "ERC20", "token", "erc20"]),
+    ("stale-oracle", ["oracle", "chainlink", "price-feed", "pricefeed"]),
+    ("reverting-recipient", ["transfer", "ETH", "native"]),
+]
+
+
+def _detect_relevant_mocks(fingerprint: dict) -> list[str]:
+    """Determine which adversarial mocks are relevant based on fingerprint."""
+    relevant: list[str] = []
+
+    # Collect dependency types/names
+    dep_signals: set[str] = set()
+    for dep in fingerprint.get("dependencies") or []:
+        if isinstance(dep, dict):
+            dep_signals.add(dep.get("type", "").lower())
+            dep_signals.add(dep.get("name", "").lower())
+
+    # Check ERCs
+    for erc in fingerprint.get("ercsDetected") or []:
+        dep_signals.add(erc.lower())
+
+    # Check token surface from value flow if embedded
+    token_surface = fingerprint.get("tokenSurface") or {}
+    if token_surface.get("erc20s"):
+        dep_signals.add("erc20")
+    if token_surface.get("feeOnTransfer"):
+        dep_signals.add("erc20")
+    if token_surface.get("nativeEth"):
+        dep_signals.add("native")
+
+    for mock_type, keywords in _MOCK_TRIGGERS:
+        for kw in keywords:
+            if kw.lower() in dep_signals:
+                if mock_type not in relevant:
+                    relevant.append(mock_type)
+                break
+
+    return relevant
+
+
+def generate_adversarial_mocks(
+    repo: Path,
+    fingerprint: dict,
+    *,
+    output_dir: Path | None = None,
+) -> list[AdversarialMock]:
+    """5B.3 — Generate adversarial mock contracts based on fingerprint."""
+    mocks: list[AdversarialMock] = []
+    relevant = _detect_relevant_mocks(fingerprint)
+
+    for mock_type in relevant:
+        template = _MOCK_TEMPLATES.get(mock_type, "")
+        if not template:
+            continue
+
+        safe_type = _safe_ident(mock_type)
+        filename = f"Mock_{safe_type}.sol"
+
+        if output_dir:
+            mock_dir = output_dir / "mocks"
+            mock_dir.mkdir(parents=True, exist_ok=True)
+            mock_path = mock_dir / filename
+            mock_path.write_text(template)
+            _log(f"wrote adversarial mock: {filename}")
+            path_str = str(mock_path)
+        else:
+            path_str = filename
+
+        # Determine which protocol contracts this mock wires to
+        wired_to: list[str] = []
+        for dep in fingerprint.get("dependencies") or []:
+            if isinstance(dep, dict):
+                files = dep.get("files") or []
+                wired_to.extend(files[:3])  # limit per dep
+
+        mocks.append(
+            AdversarialMock(
+                type=mock_type,
+                mockPath=path_str,
+                wiredTo=wired_to,
+                status="generated",
+            )
+        )
+
+    _log(f"generated {len(mocks)} adversarial mocks")
+    return mocks
+
+
+# ── 5B.4  Invariant Triage ──────────────────────────────────────────────
+
+
+def _assign_testing_lane(inv: dict) -> str:
+    """Assign a 5C testing lane based on invariant characteristics."""
+    category = (inv.get("category") or "").lower()
+    confidence = (inv.get("confidence") or "").lower()
+
+    # Accounting and solvency → foundry invariant tests
+    if category in ("accounting", "solvency", "safety"):
+        return "5C.3"
+
+    # Complex state properties → deep fuzzing
+    if category in ("lifecycle", "state-machine", "temporal"):
+        return "5C.5"
+
+    # High-confidence mathematical properties → formal verification
+    if confidence == "high" and category in ("bound", "mathematical", "range"):
+        return "5C.7"
+
+    # Default to foundry invariant tests
+    return "5C.3"
+
+
+def triage_invariants(
+    test_prep: dict,
+    invariants_json: dict,
+    threat_model: dict,
+) -> list[TriagedInvariant]:
+    """5B.4 — Classify all candidate invariants for testing."""
+    triaged: list[TriagedInvariant] = []
+    seen_properties: set[str] = set()
+
+    # 5A discovered invariants
+    for inv in test_prep.get("discoveredInvariants") or []:
+        if not isinstance(inv, dict):
+            continue
+        prop = inv.get("property", "")
+        if not prop:
+            continue
+        norm = prop.strip().lower()
+        if norm in seen_properties:
+            triaged.append(
+                TriagedInvariant(
+                    property=prop,
+                    source="5A-discovered",
+                    verdict="duplicate",
+                    assignedTo="",
+                )
+            )
+            continue
+        seen_properties.add(norm)
+        triaged.append(
+            TriagedInvariant(
+                property=prop,
+                source="5A-discovered",
+                verdict="test-worthy",
+                assignedTo=_assign_testing_lane(inv),
+            )
+        )
+
+    # invariants.json entries
+    for category in ("accounting", "authorization", "lifecycle", "economic"):
+        for inv in invariants_json.get(category) or []:
+            if not isinstance(inv, dict):
+                continue
+            desc = inv.get("description", "") or inv.get("id", "")
+            if not desc:
+                continue
+            norm = desc.strip().lower()
+            if norm in seen_properties:
+                triaged.append(
+                    TriagedInvariant(
+                        property=desc,
+                        source="manual",
+                        verdict="duplicate",
+                        assignedTo="",
+                    )
+                )
+                continue
+            seen_properties.add(norm)
+            triaged.append(
+                TriagedInvariant(
+                    property=desc,
+                    source="manual",
+                    verdict="test-worthy",
+                    assignedTo=_assign_testing_lane(
+                        {"category": category, "confidence": "high"}
+                    ),
+                )
+            )
+
+    # Threat model hypotheses
+    for hyp in threat_model.get("hypotheses") or []:
+        if not isinstance(hyp, dict):
+            continue
+        prop = hyp.get("hypothesis", "")
+        if not prop:
+            continue
+        norm = prop.strip().lower()
+        if norm in seen_properties:
+            continue
+        seen_properties.add(norm)
+        triaged.append(
+            TriagedInvariant(
+                property=prop,
+                source="phase4",
+                verdict="test-worthy",
+                assignedTo="5C.5",  # hypotheses → deep fuzzing
+            )
+        )
+
+    _log(
+        f"triaged {len(triaged)} invariants: "
+        f"{sum(1 for t in triaged if t.verdict == 'test-worthy')} test-worthy, "
+        f"{sum(1 for t in triaged if t.verdict == 'duplicate')} duplicate"
+    )
+    return triaged
+
+
+# ── 5B.5  Result Aggregation ────────────────────────────────────────────
+
+
+def aggregate_results(
+    output_dir: Path | None,
+    test_prep: dict,
+) -> dict:
+    """5B.5 — Aggregate test results from all 5C test runs."""
+    agg: dict = {
+        "totalCampaigns": 0,
+        "totalViolations": 0,
+        "coverageDelta": {},
+        "testedInvariants": 0,
+        "untestedInvariants": 0,
+    }
+
+    if not output_dir:
+        return agg
+
+    # Scan for test result files
+    results_dir = output_dir
+    result_files = list(results_dir.glob("**/test-results*.json"))
+
+    for rf in result_files:
+        try:
+            data = json.loads(rf.read_text())
+        except (json.JSONDecodeError, OSError):
+            continue
+
+        agg["totalCampaigns"] += 1
+        agg["totalViolations"] += len(data.get("violations") or [])
+
+    # Count existing suite coverage vs new coverage
+    existing = test_prep.get("existingSuiteResults") or {}
+    agg["existingSuitePassed"] = existing.get("passed", 0)
+    agg["existingSuiteFailed"] = existing.get("failed", 0)
+
+    _log(
+        f"aggregated {agg['totalCampaigns']} campaigns, "
+        f"{agg['totalViolations']} violations"
+    )
+    return agg
+
+
+# ── Orchestrator ─────────────────────────────────────────────────────────
+
+
+def run_semi_automated_testing(
+    repo: Path,
+    fingerprint: dict,
+    test_prep: dict,
+    invariants_json: dict,
+    threat_model: dict,
+    *,
+    output_dir: Path | None = None,
+    skip_tools: bool = False,
+) -> TestWorkspace:
+    """Phase 5B orchestrator — run all semi-automated testing modules."""
+    _log("starting semi-automated testing")
+
+    # 5B.1
+    _log("── 5B.1 Invariant Handler Scaffolding ──")
+    handler_scaffolds = run_handler_scaffolding(
+        repo, fingerprint, invariants_json,
+        output_dir=output_dir,
+        skip_tools=skip_tools,
+    )
+
+    # 5B.2
+    _log("── 5B.2 Fuzzing Campaign Orchestration ──")
+    fuzz_campaigns = configure_fuzz_campaigns(
+        repo, fingerprint, handler_scaffolds,
+        output_dir=output_dir,
+        skip_tools=skip_tools,
+    )
+
+    # 5B.3
+    _log("── 5B.3 Adversarial Mock Generation ──")
+    adversarial_mocks = generate_adversarial_mocks(
+        repo, fingerprint,
+        output_dir=output_dir,
+    )
+
+    # 5B.4
+    _log("── 5B.4 Invariant Triage ──")
+    triaged = triage_invariants(test_prep, invariants_json, threat_model)
+
+    # 5B.5
+    _log("── 5B.5 Result Aggregation ──")
+    aggregated = aggregate_results(output_dir, test_prep)
+
+    workspace = TestWorkspace(
+        handlerScaffolds=handler_scaffolds,
+        fuzzCampaigns=fuzz_campaigns,
+        adversarialMocks=adversarial_mocks,
+        triagedInvariants=triaged,
+        aggregatedResults=aggregated,
+    )
+
+    if output_dir:
+        save_raw(
+            output_dir, "test-workspace-summary",
+            json.dumps(workspace.to_dict(), indent=2),
+        )
+
+    _log("semi-automated testing complete")
+    return workspace

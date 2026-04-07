@@ -1,0 +1,24 @@
+{
+  "protocol": "",
+  "category": "",
+  "chains": [],
+  "scope": {
+    "contracts": [],
+    "nsloc": 0,
+    "sourceContracts": 0,
+    "dependencyContracts": 0,
+    "testContracts": 0
+  },
+  "compiler": {
+    "versions": [],
+    "optimizer": { "enabled": false, "runs": 0 },
+    "viaIR": false
+  },
+  "upgradeModel": "",
+  "ercsDetected": [],
+  "assemblyUsed": false,
+  "compositionModel": "",
+  "unusualPatterns": [],
+  "specialistModule": "",
+  "notes": ""
+}

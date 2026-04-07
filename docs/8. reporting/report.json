@@ -1,0 +1,33 @@
+{
+  "meta": {
+    "commitHash": "",
+    "platform": "",
+    "scope": "",
+    "auditor": "",
+    "date": "",
+    "toolsUsed": [],
+    "methodology": ""
+  },
+  "executiveSummary": "",
+  "systemOverview": "",
+  "findings": [
+    {
+      "id": "H-01 | M-01 | ...",
+      "title": "",
+      "severity": "critical | high | medium | low | informational",
+      "confidence": "high | medium | low",
+      "affectedCode": "",
+      "rootCause": "",
+      "attackScenario": "",
+      "impact": "",
+      "poc": "",
+      "recommendation": "",
+      "platformNotes": "",
+      "disputeStatus": "none | disputed | resolved",
+      "disputeNotes": ""
+    }
+  ],
+  "informationals": [],
+  "submissionOrder": [],
+  "platformFormat": ""
+}

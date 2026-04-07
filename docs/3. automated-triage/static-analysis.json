@@ -1,0 +1,21 @@
+{
+  "runs": [
+    {
+      "tool": "",
+      "command": "",
+      "pathFilters": [],
+      "findings": [
+        {
+          "detector": "",
+          "severity": "",
+          "file": "",
+          "line": 0,
+          "description": "",
+          "confidence": ""
+        }
+      ]
+    }
+  ],
+  "customRuleSets": [],
+  "notes": ""
+}

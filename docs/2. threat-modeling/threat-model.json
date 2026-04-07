@@ -1,0 +1,97 @@
+{
+  "protocol": "",
+  "date": "",
+  "auditor": "",
+  "trustBoundaries": [
+    {
+      "name": "",
+      "crossingData": "",
+      "validation": "",
+      "assumptions": [],
+      "riskLevel": ""
+    }
+  ],
+  "environmentAssumptions": [
+    {
+      "assumption": "",
+      "enforcedInCode": false,
+      "enforcementLocation": "",
+      "breakageConsequence": ""
+    }
+  ],
+  "riskClusters": [
+    {
+      "name": "",
+      "description": "",
+      "risks": [],
+      "relatedBoundaries": []
+    }
+  ],
+  "topBugClasses": [
+    {
+      "bugClass": "",
+      "rationale": ""
+    }
+  ],
+  "reviewQueue": [
+    {
+      "priority": 1,
+      "entryPoint": "",
+      "callChain": [],
+      "stateVarsReadWritten": [],
+      "externalCalls": [],
+      "accessControl": "",
+      "crossFunctionDeps": []
+    }
+  ],
+  "traceSpecs": [
+    {
+      "flow": "",
+      "entry": "",
+      "auth": "",
+      "calls": [],
+      "stateChanges": [],
+      "externalCalls": [],
+      "risks": []
+    }
+  ],
+  "flowSpecs": [
+    {
+      "flow": "",
+      "preconditions": [],
+      "stateTransitions": [],
+      "postconditions": [],
+      "events": [],
+      "assetMovements": [],
+      "actorPermissions": [],
+      "edgeCases": []
+    }
+  ],
+  "specDriftFindings": [
+    {
+      "layer": "",
+      "expected": "",
+      "actual": "",
+      "severity": ""
+    }
+  ],
+  "privilegeMatrix": [
+    {
+      "actor": "",
+      "function": "",
+      "instant": false,
+      "timelocked": false,
+      "canSteal": false,
+      "canFreeze": false,
+      "canBrick": false
+    }
+  ],
+  "hypotheses": [
+    {
+      "hypothesis": "",
+      "riskCluster": "",
+      "testStrategy": ""
+    }
+  ],
+  "notes": ""
+}

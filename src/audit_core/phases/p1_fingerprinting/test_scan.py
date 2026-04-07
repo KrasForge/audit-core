@@ -1,0 +1,385 @@
+"""
+Phase 1.2.5 — Pass 5: Test Scan
+
+Scans test files to understand what invariants are tested,
+what edge cases are missing, and whether adversarial scenarios exist.
+→ populates fingerprint.testScan
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from audit_core.models import TestCoverage, TestScan
+from audit_core.phases.p1_fingerprinting.forge_coverage import (
+    parse_lcov_to_records,
+    records_to_test_coverage,
+)
+from audit_core.runner import log, run, save_raw, which
+
+PHASE = "1.2.5"
+
+
+def _log(msg: str) -> None:
+    log(PHASE, msg)
+
+
+# ── regex patterns ──────────────────────────────────────────────────────────
+
+_TEST_FUNC = re.compile(r"\bfunction\s+(test\w+)")
+_REVERT_TEST = re.compile(
+    r"\b(test\w*Revert\w*|test\w*Fail\w*|expectRevert|vm\.expectRevert)\b"
+)
+_INVARIANT_TEST = re.compile(r"\b(invariant_\w+|function\s+invariant\w+)\b")
+_FORK_USAGE = re.compile(
+    r"\b(createFork|selectFork|vm\.createFork|vm\.selectFork|createSelectFork)\b"
+)
+_MAKE_ADDR = re.compile(r'makeAddr\(\s*"([^"]+)"\s*\)')
+
+_CATEGORY_PATTERNS: dict[str, re.Pattern] = {
+    "reentrancy": re.compile(r"(reentrancy|reentrant|reentr)", re.IGNORECASE),
+    "replay": re.compile(r"replay", re.IGNORECASE),
+    "rounding": re.compile(r"(rounding|precision|dust)", re.IGNORECASE),
+    "upgrade": re.compile(r"(upgrade|upgradeability|upgradeable)", re.IGNORECASE),
+    "access-control": re.compile(
+        r"(onlyOwner|unauthorized|accessControl|onlyRole)", re.IGNORECASE
+    ),
+    "overflow": re.compile(r"(overflow|underflow)", re.IGNORECASE),
+    "flash-loan": re.compile(r"(flashloan|flashLoan|flash_loan)", re.IGNORECASE),
+    "frontrun": re.compile(r"(frontrun|sandwich|mev)", re.IGNORECASE),
+}
+
+
+# ── per-file scan ──────────────────────────────────────────────────────────
+
+
+@dataclass
+class _TestFileScan:
+    path: str
+    test_names: list[str] = field(default_factory=list)
+    revert_count: int = 0
+    invariant_count: int = 0
+    fork_refs: int = 0
+    actor_labels: list[str] = field(default_factory=list)
+    categories: list[str] = field(default_factory=list)
+
+
+def _scan_test_file(fpath: Path, rel: str) -> _TestFileScan:
+    """Extract test metadata from a single Solidity test file."""
+    try:
+        content = fpath.read_text(errors="replace")
+    except OSError:
+        return _TestFileScan(path=rel)
+
+    test_names = _TEST_FUNC.findall(content)
+    revert_count = len(_REVERT_TEST.findall(content))
+    invariant_count = len(_INVARIANT_TEST.findall(content))
+    fork_refs = len(_FORK_USAGE.findall(content))
+    actor_labels = list(dict.fromkeys(_MAKE_ADDR.findall(content)))
+
+    categories: list[str] = []
+    for cat, pat in _CATEGORY_PATTERNS.items():
+        if pat.search(content):
+            categories.append(cat)
+
+    return _TestFileScan(
+        path=rel,
+        test_names=test_names,
+        revert_count=revert_count,
+        invariant_count=invariant_count,
+        fork_refs=fork_refs,
+        actor_labels=actor_labels,
+        categories=categories,
+    )
+
+
+# ── test file discovery ────────────────────────────────────────────────────
+
+
+def _find_test_files(repo: Path) -> list[Path]:
+    """Collect Solidity test files from common test directories."""
+    files: list[Path] = []
+    for name in ("test", "tests", "t", "spec"):
+        d = repo / name
+        if d.is_dir():
+            files.extend(d.rglob("*.sol"))
+    # Also pick up *.t.sol files in src/ and contracts/ (Foundry convention)
+    for name in ("src", "contracts"):
+        d = repo / name
+        if d.is_dir():
+            files.extend(d.rglob("*.t.sol"))
+    return sorted(set(files))
+
+
+# ── coverage parsing ───────────────────────────────────────────────────────
+
+_COV_LINE = re.compile(
+    r"\|\s*(\S+\.sol)\s*\|"
+    r"\s*([\d.]+)%\s*\([^)]*\)\s*\|"
+    r"\s*([\d.]+)%\s*\([^)]*\)\s*\|"
+    r"\s*([\d.]+)%\s*\([^)]*\)\s*\|"
+    r"\s*([\d.]+)%\s*\([^)]*\)\s*\|"
+)
+
+
+def _parse_forge_coverage(
+    output: str,
+) -> tuple[TestCoverage, list[str], list[str]]:
+    """Parse ``forge coverage`` table → (TestCoverage, zeroCov, lowBranch)."""
+    cov = TestCoverage()
+    zero_cov: list[str] = []
+    low_branch: list[str] = []
+
+    lines_pcts: list[float] = []
+    stmts_pcts: list[float] = []
+    branch_pcts: list[float] = []
+    func_pcts: list[float] = []
+
+    for m in _COV_LINE.finditer(output):
+        fname = m.group(1)
+        l_pct = float(m.group(2))
+        s_pct = float(m.group(3))
+        b_pct = float(m.group(4))
+        f_pct = float(m.group(5))
+
+        lines_pcts.append(l_pct)
+        stmts_pcts.append(s_pct)
+        branch_pcts.append(b_pct)
+        func_pcts.append(f_pct)
+
+        if l_pct == 0.0 and f_pct == 0.0:
+            zero_cov.append(fname)
+        if b_pct < 50.0:
+            low_branch.append(fname)
+
+    if lines_pcts:
+        cov.linePercent = round(
+            sum(lines_pcts) / len(lines_pcts), 2
+        )
+        cov.statementPercent = round(
+            sum(stmts_pcts) / len(stmts_pcts), 2
+        )
+        cov.branchPercent = round(
+            sum(branch_pcts) / len(branch_pcts), 2
+        )
+        cov.functionPercent = round(
+            sum(func_pcts) / len(func_pcts), 2
+        )
+
+    cov.zeroCoverage = zero_cov
+    cov.lowBranchCoverage = low_branch
+    return cov, zero_cov, low_branch
+
+
+# ── bulloak .tree analysis ─────────────────────────────────────────────────
+
+def _find_tree_files(repo: Path) -> list[Path]:
+    """Find .tree files used by bulloak BTT specs."""
+    files: list[Path] = []
+    for name in ("test", "tests", "t", "spec"):
+        d = repo / name
+        if d.is_dir():
+            files.extend(d.rglob("*.tree"))
+    return sorted(set(files))
+
+
+def _run_bulloak_check(
+    repo: Path, tree_files: list[Path], output_dir: Path | None,
+) -> list[str]:
+    """Run ``bulloak check`` and return list of missing branches."""
+    if not which("bulloak"):
+        _log("bulloak not found — skipping")
+        return []
+
+    missing: list[str] = []
+    lines: list[str] = []
+    for tf in tree_files:
+        result = run(["bulloak", "check", str(tf)], cwd=repo, timeout=60)
+        raw = (result.stdout or "") + (result.stderr or "")
+        lines.append(f"--- {tf.relative_to(repo)} ---")
+        lines.append(raw)
+        if result.returncode != 0 and raw.strip():
+            for line in raw.splitlines():
+                stripped = line.strip()
+                if stripped and not stripped.startswith("---"):
+                    missing.append(stripped)
+
+    save_raw(output_dir, "bulloak-check", "\n".join(lines))
+    _log(f"bulloak: {len(tree_files)} tree files, {len(missing)} missing branches")
+    return missing
+
+
+# ── untested path detection ───────────────────────────────────────────────
+
+
+def _determine_untested(
+    scope_contracts: list[str],
+    zero_coverage: list[str],
+    scans: list[_TestFileScan],
+) -> list[str]:
+    """Return scope contracts with zero coverage or no test file referencing them."""
+    # If forge coverage data exists, use it as authoritative source
+    if zero_coverage:
+        return sorted(set(zero_coverage))
+
+    # Heuristic fallback: check whether any test file/name references each contract
+    if not scope_contracts:
+        return []
+
+    test_tokens: set[str] = set()
+    for scan in scans:
+        for tn in scan.test_names:
+            test_tokens.add(tn.lower())
+        test_tokens.add(scan.path.lower())
+
+    untested: list[str] = []
+    for contract in scope_contracts:
+        stem = Path(contract).stem.lower()
+        if not any(stem in tok for tok in test_tokens):
+            untested.append(contract)
+    return sorted(set(untested))
+
+
+# ── orchestrator ────────────────────────────────────────────────────────────
+
+
+def run_test_scan(
+    repo: Path,
+    scope: dict,
+    fingerprint: dict,
+    environment: dict,
+    *,
+    output_dir: Path | None = None,
+    skip_tools: bool = False,
+) -> TestScan:
+    """Phase 1.2.5 — scan test files and coverage → TestScan."""
+    _log("starting test scan")
+
+    # ── discover test files ─────────────────────────────────────────────
+    test_files = _find_test_files(repo)
+    _log(f"found {len(test_files)} test files")
+
+    # ── per-file scan ───────────────────────────────────────────────────
+    scans: list[_TestFileScan] = []
+    for fpath in test_files:
+        try:
+            rel = str(fpath.relative_to(repo))
+        except ValueError:
+            rel = fpath.name
+        scans.append(_scan_test_file(fpath, rel))
+
+    # ── aggregate ───────────────────────────────────────────────────────
+    total_tests = sum(len(s.test_names) for s in scans)
+    total_reverts = sum(s.revert_count for s in scans)
+    total_invariants = sum(s.invariant_count for s in scans)
+    total_forks = sum(s.fork_refs for s in scans)
+
+    all_actors: list[str] = []
+    for s in scans:
+        all_actors.extend(s.actor_labels)
+    unique_actors = sorted(set(all_actors))
+
+    all_categories: list[str] = []
+    for s in scans:
+        all_categories.extend(s.categories)
+    unique_categories = sorted(set(all_categories))
+
+    adversarial = total_reverts > 0 or total_invariants > 0
+
+    # ── raw output ──────────────────────────────────────────────────────
+    test_func_lines = [
+        f"{s.path}: {name}" for s in scans for name in s.test_names
+    ]
+    save_raw(output_dir, "test-functions", "\n".join(test_func_lines))
+
+    revert_lines = [
+        f"{s.path}: {s.revert_count} revert patterns"
+        for s in scans
+        if s.revert_count > 0
+    ]
+    save_raw(output_dir, "revert-tests", "\n".join(revert_lines))
+
+    invariant_lines = [
+        f"{s.path}: {s.invariant_count} invariant patterns"
+        for s in scans
+        if s.invariant_count > 0
+    ]
+    save_raw(output_dir, "invariant-tests", "\n".join(invariant_lines))
+
+    actor_lines = [
+        f"{s.path}: {', '.join(s.actor_labels)}"
+        for s in scans
+        if s.actor_labels
+    ]
+    save_raw(output_dir, "test-actors", "\n".join(actor_lines))
+
+    # ── forge coverage ──────────────────────────────────────────────────
+    cov = TestCoverage()
+    zero_cov: list[str] = []
+    if not skip_tools and which("forge"):
+        # Primary: LCOV structured output
+        _log("running forge coverage --report lcov")
+        result = run(
+            ["forge", "coverage", "--report", "lcov"], cwd=repo, timeout=600,
+        )
+        lcov_path = repo / "lcov.info"
+        if result.returncode == 0 and lcov_path.exists():
+            lcov_raw = lcov_path.read_text(errors="replace")
+            save_raw(output_dir, "forge-coverage-lcov", lcov_raw)
+            records = parse_lcov_to_records(lcov_raw)
+            if records:
+                cov, zero_cov, _ = records_to_test_coverage(records)
+                _log(
+                    f"coverage (lcov): lines={cov.linePercent}% "
+                    f"branches={cov.branchPercent}%"
+                )
+
+        # Fallback: summary table (regex-based)
+        if not zero_cov and cov.linePercent == 0.0:
+            _log("running forge coverage (summary fallback)")
+            result = run(["forge", "coverage"], cwd=repo, timeout=600)
+            raw = (result.stdout or "") + (result.stderr or "")
+            save_raw(output_dir, "forge-coverage", raw)
+            if result.returncode == 0 and result.stdout:
+                cov, zero_cov, _ = _parse_forge_coverage(result.stdout)
+                _log(
+                    f"coverage: lines={cov.linePercent}% "
+                    f"branches={cov.branchPercent}%"
+                )
+    else:
+        _log("skipping forge coverage")
+
+    # ── bulloak .tree check ─────────────────────────────────────────────
+    tree_files = _find_tree_files(repo)
+    bulloak_missing: list[str] = []
+    if tree_files and not skip_tools:
+        bulloak_missing = _run_bulloak_check(repo, tree_files, output_dir)
+    elif tree_files:
+        _log(f"found {len(tree_files)} .tree files (skipping bulloak check)")
+
+    # ── untested paths ──────────────────────────────────────────────────
+    scope_contracts = fingerprint.get("scope", {}).get("contracts", [])
+    untested = _determine_untested(scope_contracts, zero_cov, scans)
+
+    # ── build result ────────────────────────────────────────────────────
+    ts = TestScan(
+        testCount=total_tests,
+        revertTestCount=total_reverts,
+        invariantTestCount=total_invariants,
+        forkTestCount=total_forks,
+        testActors=unique_actors,
+        categoriesTested=unique_categories,
+        adversarialTestsExist=adversarial,
+        testCoverage=cov,
+        untestedPaths=untested,
+        bulloakTreeFiles=len(tree_files),
+        bulloakMissingBranches=bulloak_missing,
+    )
+
+    _log(
+        f"done: {total_tests} tests, {total_reverts} revert, "
+        f"{total_invariants} invariant, adversarial={adversarial}"
+    )
+    return ts

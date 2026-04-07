@@ -1,0 +1,806 @@
+"""Tests for Phase 3 new tools added in this session."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+from unittest.mock import patch, MagicMock
+
+import pytest
+
+# ── helpers ────────────────────────────────────────────────────────────────
+
+
+def _completed(stdout="", stderr="", rc=0):
+    return subprocess.CompletedProcess([], rc, stdout=stdout, stderr=stderr)
+
+
+# ============================================================================
+# 3.1.1 — Standard Static Analyzers: 4naly3er, c4udit, pyrometer, slitherin
+# ============================================================================
+
+SSA = "audit_core.phases.p3_automated_triage.standard_static_analyzers"
+
+from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+    _parse_4naly3er_md,
+    _parse_c4udit_text,
+    _parse_pyrometer_text,
+    run_4naly3er,
+    run_c4udit,
+    run_pyrometer,
+    run_slitherin,
+    SLITHERIN_DETECTORS,
+    TOOL_NAMES,
+)
+
+
+# ── 4naly3er parser ───────────────────────────────────────────────────────
+
+
+ANALYSER_SAMPLE = """\
+# Report
+
+## [L-01] Unsafe ERC20 operation
+
+- Found in `src/Vault.sol`:42
+
+## [M-01] Centralization risk
+
+- Found in `src/Token.sol`:10
+
+## [NC-01] Missing NatSpec
+
+- Found in `src/Utils.sol`:5
+
+## [GAS-01] Use calldata instead of memory
+
+- Found in `src/Router.sol`:20
+"""
+
+
+class TestParse4naly3er:
+    def test_parse_all_severities(self):
+        findings = _parse_4naly3er_md(ANALYSER_SAMPLE)
+        assert len(findings) == 4
+
+    def test_low_severity(self):
+        findings = _parse_4naly3er_md(ANALYSER_SAMPLE)
+        low = [f for f in findings if "L-" in f.detector]
+        assert len(low) == 1
+        assert low[0].severity == "Low"
+
+    def test_medium_severity(self):
+        findings = _parse_4naly3er_md(ANALYSER_SAMPLE)
+        med = [f for f in findings if "M-" in f.detector]
+        assert len(med) == 1
+        assert med[0].severity == "Medium"
+
+    def test_nc_and_gas_are_informational(self):
+        findings = _parse_4naly3er_md(ANALYSER_SAMPLE)
+        info = [f for f in findings if f.severity == "Informational"]
+        assert len(info) == 2
+
+    def test_file_extraction(self):
+        findings = _parse_4naly3er_md(ANALYSER_SAMPLE)
+        files = {f.file for f in findings}
+        assert "src/Vault.sol" in files
+
+    def test_empty_input(self):
+        assert _parse_4naly3er_md("") == []
+
+    def test_no_findings(self):
+        assert _parse_4naly3er_md("# Report\nNo issues found.") == []
+
+    def test_line_extraction(self):
+        findings = _parse_4naly3er_md(ANALYSER_SAMPLE)
+        vault = [f for f in findings if f.file == "src/Vault.sol"]
+        assert vault[0].line == 42
+
+
+class TestRun4naly3er:
+    def test_run(self, tmp_path: Path):
+        with patch(f"{SSA}.which", return_value=True), \
+             patch(f"{SSA}.run", return_value=_completed(stdout=ANALYSER_SAMPLE)):
+            result = run_4naly3er(tmp_path, output_dir=tmp_path)
+        assert result.tool == "4naly3er"
+        assert len(result.findings) == 4
+
+
+# ── c4udit parser ─────────────────────────────────────────────────────────
+
+C4UDIT_SAMPLE = """\
+[LOW] src/Vault.sol:42 Unsafe ERC20 operation
+[NC] src/Token.sol:10 Missing events
+[GAS] src/Router.sol:20 Use calldata
+"""
+
+
+class TestParseC4udit:
+    def test_parse_all(self):
+        findings = _parse_c4udit_text(C4UDIT_SAMPLE)
+        assert len(findings) == 3
+
+    def test_low_severity(self):
+        findings = _parse_c4udit_text(C4UDIT_SAMPLE)
+        low = [f for f in findings if f.severity == "Low"]
+        assert len(low) == 1
+        assert low[0].file == "src/Vault.sol"
+        assert low[0].line == 42
+
+    def test_nc_is_informational(self):
+        findings = _parse_c4udit_text(C4UDIT_SAMPLE)
+        info = [f for f in findings if f.severity == "Informational"]
+        assert len(info) == 2
+
+    def test_detector_prefix(self):
+        findings = _parse_c4udit_text(C4UDIT_SAMPLE)
+        assert all(f.detector.startswith("c4udit-") for f in findings)
+
+    def test_empty(self):
+        assert _parse_c4udit_text("") == []
+
+
+class TestRunC4udit:
+    def test_run(self, tmp_path: Path):
+        with patch(f"{SSA}.which", return_value=True), \
+             patch(f"{SSA}.run", return_value=_completed(stdout=C4UDIT_SAMPLE)):
+            result = run_c4udit(tmp_path, output_dir=tmp_path)
+        assert result.tool == "c4udit"
+        assert len(result.findings) == 3
+
+
+# ── pyrometer parser ───────────────────────────────────────────────────────
+
+PYRO_SAMPLE = """\
+warn: src/Vault.sol:42 value may overflow uint128 range
+error: src/Pool.sol:10 division by zero possible
+info: src/Utils.sol:5 constant range detected
+"""
+
+
+class TestParsePyrometer:
+    def test_parse_all(self):
+        findings = _parse_pyrometer_text(PYRO_SAMPLE)
+        assert len(findings) == 3
+
+    def test_severity_mapping(self):
+        findings = _parse_pyrometer_text(PYRO_SAMPLE)
+        sevs = {f.file: f.severity for f in findings}
+        assert sevs["src/Vault.sol"] == "Medium"
+        assert sevs["src/Pool.sol"] == "High"
+        assert sevs["src/Utils.sol"] == "Low"
+
+    def test_empty(self):
+        assert _parse_pyrometer_text("") == []
+
+    def test_line_extraction(self):
+        findings = _parse_pyrometer_text(PYRO_SAMPLE)
+        vault = [f for f in findings if f.file == "src/Vault.sol"]
+        assert vault[0].line == 42
+
+
+class TestRunPyrometer:
+    def test_run(self, tmp_path: Path):
+        with patch(f"{SSA}.which", return_value=True), \
+             patch(f"{SSA}.run", return_value=_completed(stdout=PYRO_SAMPLE)):
+            result = run_pyrometer(tmp_path, ["src/Vault.sol"], output_dir=tmp_path)
+        assert result.tool == "pyrometer"
+        assert len(result.findings) == 3
+
+    def test_empty_files(self, tmp_path: Path):
+        result = run_pyrometer(tmp_path, [], output_dir=tmp_path)
+        assert result.findings == []
+
+
+# ── slitherin ──────────────────────────────────────────────────────────────
+
+
+class TestSlitherin:
+    def test_detectors_defined(self):
+        assert len(SLITHERIN_DETECTORS) >= 6
+
+    def test_run(self, tmp_path: Path):
+        slither_out = json.dumps({
+            "results": {"detectors": [
+                {"check": "pess-reentrancy-via-modifier", "impact": "High",
+                 "confidence": "Medium", "description": "d", "elements": []}
+            ]}
+        })
+        with patch(f"{SSA}.run", return_value=_completed(stdout=slither_out)):
+            result = run_slitherin(tmp_path, [], output_dir=tmp_path)
+        assert result.tool == "slitherin"
+        assert len(result.findings) == 1
+        assert result.findings[0].detector == "pess-reentrancy-via-modifier"
+
+
+class TestToolNames:
+    def test_new_tools_in_tool_names(self):
+        assert "4naly3er" in TOOL_NAMES
+        assert "c4udit" in TOOL_NAMES
+        assert "pyrometer" in TOOL_NAMES
+        assert "slitherin" in TOOL_NAMES
+
+
+# ============================================================================
+# 3.1.2 — Custom Pattern Matching: CodeQL + SARIF parser
+# ============================================================================
+
+CPM = "audit_core.phases.p3_automated_triage.custom_pattern_matching"
+
+from audit_core.phases.p3_automated_triage.custom_pattern_matching import (
+    parse_sarif,
+    run_codeql,
+    _SARIF_LEVEL_MAP,
+)
+
+
+SARIF_SAMPLE = json.dumps({
+    "runs": [{
+        "tool": {"driver": {"name": "codeql"}},
+        "results": [
+            {
+                "ruleId": "sol/reentrancy",
+                "level": "error",
+                "message": {"text": "Reentrancy vulnerability"},
+                "locations": [{
+                    "physicalLocation": {
+                        "artifactLocation": {"uri": "src/Vault.sol"},
+                        "region": {"startLine": 42},
+                    }
+                }],
+            },
+            {
+                "ruleId": "sol/unused-variable",
+                "level": "note",
+                "message": {"text": "Unused variable"},
+                "locations": [{
+                    "physicalLocation": {
+                        "artifactLocation": {"uri": "src/Utils.sol"},
+                        "region": {"startLine": 10},
+                    }
+                }],
+            },
+        ],
+    }]
+})
+
+
+class TestParseSarif:
+    def test_parse_findings(self):
+        findings = parse_sarif(SARIF_SAMPLE)
+        assert len(findings) == 2
+
+    def test_severity_mapping(self):
+        findings = parse_sarif(SARIF_SAMPLE)
+        sevs = {f.detector: f.severity for f in findings}
+        assert sevs["sol/reentrancy"] == "High"
+        assert sevs["sol/unused-variable"] == "Low"
+
+    def test_file_and_line(self):
+        findings = parse_sarif(SARIF_SAMPLE)
+        vault = [f for f in findings if f.file == "src/Vault.sol"]
+        assert vault[0].line == 42
+
+    def test_empty_input(self):
+        assert parse_sarif("") == []
+
+    def test_invalid_json(self):
+        assert parse_sarif("{invalid") == []
+
+    def test_no_runs(self):
+        assert parse_sarif(json.dumps({"runs": []})) == []
+
+    def test_all_levels(self):
+        for level, expected_sev in _SARIF_LEVEL_MAP.items():
+            sarif = json.dumps({"runs": [{"tool": {"driver": {"name": "t"}}, "results": [
+                {"ruleId": "r", "level": level, "message": {"text": "m"},
+                 "locations": [{"physicalLocation": {
+                     "artifactLocation": {"uri": "f.sol"},
+                     "region": {"startLine": 1}}}]}
+            ]}]})
+            findings = parse_sarif(sarif)
+            assert findings[0].severity == expected_sev
+
+
+class TestRunCodeql:
+    def test_success(self, tmp_path: Path):
+        sarif_path = tmp_path / "codeql-results.sarif"
+        sarif_path.write_text(SARIF_SAMPLE)
+
+        call_count = [0]
+
+        def fake_run(cmd, **kwargs):
+            call_count[0] += 1
+            return _completed(stdout="", rc=0)
+
+        with patch(f"{CPM}.which", return_value=True), \
+             patch(f"{CPM}.run", side_effect=fake_run):
+            result = run_codeql(tmp_path, output_dir=tmp_path)
+
+        assert result.tool == "codeql"
+        assert len(result.findings) == 2
+        assert call_count[0] == 2  # create + analyze
+
+    def test_create_fails(self, tmp_path: Path):
+        with patch(f"{CPM}.which", return_value=True), \
+             patch(f"{CPM}.run", return_value=_completed(rc=1)):
+            result = run_codeql(tmp_path, output_dir=tmp_path)
+        assert result.findings == []
+
+
+# ============================================================================
+# 3.1.3 — Bytecode/EVM Analysis: evm-cfg-builder, ethersolve
+# ============================================================================
+
+BEA = "audit_core.phases.p3_automated_triage.bytecode_evm_analysis"
+
+from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
+    _parse_evm_cfg_output,
+    _parse_ethersolve_output,
+    run_evm_cfg_builder,
+    run_ethersolve,
+    TOOL_NAMES as BEA_TOOL_NAMES,
+)
+
+
+class TestParseEvmCfgBuilder:
+    def test_unreachable_block(self):
+        raw = "Block 0x00: PUSH1\nUnreachable block at 0xFF\nBlock 0x01: STOP"
+        findings = _parse_evm_cfg_output(raw, "Vault")
+        assert len(findings) == 1
+        assert findings[0].detector == "unreachable-code"
+        assert findings[0].severity == "Low"
+
+    def test_no_unreachable(self):
+        assert _parse_evm_cfg_output("Block 0x00: PUSH1\nBlock 0x01: STOP", "Vault") == []
+
+    def test_multiple_unreachable(self):
+        raw = "Unreachable basic block\nsome text\nunreachable code here"
+        findings = _parse_evm_cfg_output(raw, "Contract")
+        assert len(findings) == 2
+
+    def test_empty(self):
+        assert _parse_evm_cfg_output("", "label") == []
+
+
+class TestRunEvmCfgBuilder:
+    def test_run(self, tmp_path: Path):
+        targets = [{"label": "Vault", "bytecode": "0x6060"}]
+        with patch(f"{BEA}.run", return_value=_completed(stdout="Unreachable block detected")):
+            result = run_evm_cfg_builder(targets, tmp_path, output_dir=tmp_path)
+        assert result.tool == "evm-cfg-builder"
+        assert len(result.findings) == 1
+
+    def test_empty_targets(self, tmp_path: Path):
+        result = run_evm_cfg_builder([], tmp_path, output_dir=tmp_path)
+        assert result.findings == []
+
+
+class TestParseEthersolve:
+    def test_unresolved_jump(self):
+        raw = "Block 0x00\nUnresolved jump at 0x10\nBlock 0x01"
+        findings = _parse_ethersolve_output(raw, "Contract")
+        assert len(findings) == 1
+        assert findings[0].detector == "unresolved-jump"
+        assert findings[0].severity == "Medium"
+
+    def test_no_issues(self):
+        assert _parse_ethersolve_output("Block 0x00: resolved\n", "C") == []
+
+    def test_empty(self):
+        assert _parse_ethersolve_output("", "label") == []
+
+
+class TestRunEthersolve:
+    def test_run(self, tmp_path: Path):
+        targets = [{"label": "Pool", "bytecode": "0x6060"}]
+        with patch(f"{BEA}.run", return_value=_completed(stdout="Unresolved jump found")):
+            result = run_ethersolve(targets, tmp_path, output_dir=tmp_path)
+        assert result.tool == "ethersolve"
+        assert len(result.findings) == 1
+
+    def test_empty_bytecode(self, tmp_path: Path):
+        targets = [{"label": "Empty", "bytecode": ""}]
+        with patch(f"{BEA}.run") as m:
+            result = run_ethersolve(targets, tmp_path, output_dir=tmp_path)
+        m.assert_not_called()
+        assert result.findings == []
+
+
+class TestBEAToolNames:
+    def test_new_tools(self):
+        assert "evm-cfg-builder" in BEA_TOOL_NAMES
+        assert "ethersolve" in BEA_TOOL_NAMES
+
+
+# ============================================================================
+# 3.2.1 — Triage Workflow: DASP-10 + SARIF ingest
+# ============================================================================
+
+TW = "audit_core.phases.p3_automated_triage.triage_workflow"
+
+from audit_core.phases.p3_automated_triage.triage_workflow import (
+    classify_dasp10,
+    _DASP_10,
+    ingest_sarif_runs,
+)
+
+
+class TestClassifyDasp10:
+    def test_reentrancy(self):
+        assert classify_dasp10("reentrancy-eth") == "DASP-1: Reentrancy"
+
+    def test_access_control(self):
+        assert classify_dasp10("missing-auth") == "DASP-2: Access Control"
+
+    def test_arithmetic(self):
+        assert classify_dasp10("integer-overflow") == "DASP-3: Arithmetic"
+
+    def test_unchecked(self):
+        assert classify_dasp10("unused-return") == "DASP-4: Unchecked Returns"
+
+    def test_dos(self):
+        assert classify_dasp10("unbounded-loop") == "DASP-5: Denial of Service"
+
+    def test_randomness(self):
+        assert classify_dasp10("weak-prng") == "DASP-6: Bad Randomness"
+
+    def test_front_running(self):
+        assert classify_dasp10("front-running") == "DASP-7: Front-Running"
+
+    def test_timestamp(self):
+        assert classify_dasp10("block.timestamp") == "DASP-8: Time Manipulation"
+
+    def test_short_address(self):
+        assert classify_dasp10("short-address") == "DASP-9: Short Addresses"
+
+    def test_unknown(self):
+        assert classify_dasp10("some-random-detector") == "DASP-10: Unknown"
+
+    def test_empty(self):
+        assert classify_dasp10("") == "DASP-10: Unknown"
+
+    def test_case_insensitive(self):
+        assert classify_dasp10("REENTRANCY-ETH") == "DASP-1: Reentrancy"
+
+    def test_all_categories_covered(self):
+        assert len(_DASP_10) == 9  # 1-9, 10 is catch-all
+
+
+class TestIngestSarifRuns:
+    def test_empty(self):
+        assert ingest_sarif_runs({}) == []
+
+    def test_no_sarif_files(self):
+        assert ingest_sarif_runs({"runs": []}) == []
+
+    def test_with_sarif(self):
+        sa = {"sarifFiles": [SARIF_SAMPLE]}
+        results = ingest_sarif_runs(sa)
+        assert len(results) == 2
+        assert results[0]["tool"] == "sarif-import"
+
+    def test_multiple_sarif(self):
+        sa = {"sarifFiles": [SARIF_SAMPLE, SARIF_SAMPLE]}
+        results = ingest_sarif_runs(sa)
+        assert len(results) == 4
+
+
+# ============================================================================
+# 3.2.2 — Cross-Referencing: Slither printers
+# ============================================================================
+
+XREF = "audit_core.phases.p3_automated_triage.cross_referencing"
+
+from audit_core.phases.p3_automated_triage.cross_referencing import (
+    run_slither_printers,
+    run_cross_referencing,
+)
+
+
+_RUNNER = "audit_core.runner"
+
+
+class TestRunSlitherPrinters:
+    def test_no_slither(self, tmp_path: Path):
+        with patch(f"{_RUNNER}.which", return_value=False):
+            result = run_slither_printers(tmp_path)
+        assert result == {"unguarded_writes": [], "high_complexity": []}
+
+    def test_with_slither(self, tmp_path: Path):
+        va_output = json.dumps({
+            "results": {"printers": [{"elements": [
+                {"name": "withdraw (no auth)", "source_mapping": {"filename_relative": "src/V.sol"}},
+            ]}]}
+        })
+        hs_output = json.dumps({"results": {"printers": []}})
+
+        call_count = [0]
+
+        def fake_run(cmd, **kwargs):
+            nonlocal call_count
+            call_count[0] += 1
+            if "vars-and-auth" in cmd:
+                return _completed(stdout=va_output)
+            return _completed(stdout=hs_output)
+
+        with patch(f"{_RUNNER}.which", return_value=True), \
+             patch(f"{_RUNNER}.run", side_effect=fake_run):
+            result = run_slither_printers(tmp_path, output_dir=tmp_path)
+
+        assert len(result["unguarded_writes"]) == 1
+        assert result["unguarded_writes"][0]["file"] == "src/V.sol"
+
+    def test_invalid_json(self, tmp_path: Path):
+        with patch(f"{_RUNNER}.which", return_value=True), \
+             patch(f"{_RUNNER}.run", return_value=_completed(stdout="not json")):
+            result = run_slither_printers(tmp_path, output_dir=tmp_path)
+        assert result["unguarded_writes"] == []
+
+
+class TestCrossRefWithPrinters:
+    def test_unguarded_promotes(self, tmp_path: Path):
+        triage = {
+            "confirmedLeads": [],
+            "suspicious": [
+                {"detector": "reentrancy", "file": "src/V.sol", "line": 10, "reason": "sus"},
+            ],
+            "dismissed": [],
+            "extraReviewTargets": [],
+            "notes": "",
+        }
+
+        def fake_printers(repo, **kwargs):
+            return {
+                "unguarded_writes": [{"function": "withdraw", "file": "src/V.sol"}],
+                "high_complexity": [],
+            }
+
+        with patch(f"{XREF}.run_slither_printers", side_effect=fake_printers):
+            result = run_cross_referencing(
+                triage, {}, {}, {},
+                repo=tmp_path,
+                output_dir=tmp_path,
+            )
+
+        assert len(result.confirmedLeads) == 1
+        assert "unguarded" in result.confirmedLeads[0].reason
+
+    def test_skip_tools(self, tmp_path: Path):
+        triage = {
+            "confirmedLeads": [],
+            "suspicious": [],
+            "dismissed": [],
+            "extraReviewTargets": [],
+            "notes": "",
+        }
+        with patch(f"{XREF}.run_slither_printers") as mock_printers:
+            run_cross_referencing(
+                triage, {}, {}, {},
+                repo=tmp_path,
+                output_dir=tmp_path,
+                skip_tools=True,
+            )
+        mock_printers.assert_not_called()
+
+
+# ============================================================================
+# 3.3 — Coverage Analysis: LCOV, Gambit, Forge gas snapshot
+# ============================================================================
+
+COV = "audit_core.phases.p3_automated_triage.coverage_analysis"
+
+from audit_core.phases.p3_automated_triage.coverage_analysis import (
+    parse_lcov,
+    classify_zero_coverage_functions,
+    _parse_gambit_json,
+    compute_mutation_score,
+    _parse_forge_snapshot,
+    identify_gas_outliers,
+    run_gambit,
+    run_forge_snapshot,
+)
+
+
+LCOV_SAMPLE = """\
+SF:src/Vault.sol
+FN:10,deposit
+FN:20,withdraw
+FNDA:5,deposit
+FNDA:0,withdraw
+end_of_record
+SF:src/Utils.sol
+FN:1,helper
+FNDA:3,helper
+end_of_record
+"""
+
+
+class TestParseLcov:
+    def test_parse_records(self):
+        records = parse_lcov(LCOV_SAMPLE)
+        assert len(records) == 3
+
+    def test_zero_hits(self):
+        records = parse_lcov(LCOV_SAMPLE)
+        zero = [r for r in records if r["hits"] == 0]
+        assert len(zero) == 1
+        assert zero[0]["function"] == "withdraw"
+        assert zero[0]["file"] == "src/Vault.sol"
+        assert zero[0]["line"] == 20
+
+    def test_nonzero_hits(self):
+        records = parse_lcov(LCOV_SAMPLE)
+        nonzero = [r for r in records if r["hits"] > 0]
+        assert len(nonzero) == 2
+
+    def test_empty(self):
+        assert parse_lcov("") == []
+
+    def test_no_functions(self):
+        lcov = "SF:src/A.sol\nend_of_record\n"
+        assert parse_lcov(lcov) == []
+
+
+class TestClassifyZeroCoverageFunctions:
+    def test_classify(self):
+        records = parse_lcov(LCOV_SAMPLE)
+        zero = classify_zero_coverage_functions(records)
+        assert len(zero) == 1
+        assert zero[0]["function"] == "withdraw"
+
+    def test_all_covered(self):
+        records = [{"file": "a.sol", "function": "f", "line": 1, "hits": 1}]
+        assert classify_zero_coverage_functions(records) == []
+
+    def test_empty(self):
+        assert classify_zero_coverage_functions([]) == []
+
+
+GAMBIT_SAMPLE = json.dumps({
+    "mutants": [
+        {"file": "src/Vault.sol", "line": 10, "name": "ArithOp", "killed": True},
+        {"file": "src/Vault.sol", "line": 20, "name": "CondNeg", "killed": False},
+        {"file": "src/Pool.sol", "line": 5, "name": "StmtDel", "killed": False},
+        {"file": "src/Pool.sol", "line": 15, "name": "ArithOp", "killed": True},
+    ]
+})
+
+
+class TestParseGambit:
+    def test_parse(self):
+        mutants = _parse_gambit_json(GAMBIT_SAMPLE)
+        assert len(mutants) == 4
+
+    def test_fields(self):
+        mutants = _parse_gambit_json(GAMBIT_SAMPLE)
+        assert mutants[0]["file"] == "src/Vault.sol"
+        assert mutants[0]["killed"] is True
+
+    def test_empty(self):
+        assert _parse_gambit_json("") == []
+
+    def test_invalid(self):
+        assert _parse_gambit_json("{bad") == []
+
+    def test_list_format(self):
+        raw = json.dumps([{"file": "a.sol", "line": 1, "name": "X", "killed": True}])
+        mutants = _parse_gambit_json(raw)
+        assert len(mutants) == 1
+
+
+class TestComputeMutationScore:
+    def test_score(self):
+        mutants = _parse_gambit_json(GAMBIT_SAMPLE)
+        score = compute_mutation_score(mutants)
+        assert score["overallScore"] == 50.0
+        assert len(score["files"]) == 2
+
+    def test_per_file_score(self):
+        mutants = _parse_gambit_json(GAMBIT_SAMPLE)
+        score = compute_mutation_score(mutants)
+        vault = [f for f in score["files"] if f["file"] == "src/Vault.sol"][0]
+        assert vault["score"] == 50.0
+        assert vault["total"] == 2
+        assert vault["killed"] == 1
+
+    def test_empty(self):
+        score = compute_mutation_score([])
+        assert score["overallScore"] == 0.0
+        assert score["files"] == []
+
+    def test_all_killed(self):
+        mutants = [{"file": "a.sol", "line": 1, "type": "X", "killed": True}]
+        score = compute_mutation_score(mutants)
+        assert score["overallScore"] == 100.0
+
+
+class TestRunGambit:
+    def test_run(self, tmp_path: Path):
+        with patch(f"{COV}.run", return_value=_completed(stdout=GAMBIT_SAMPLE)):
+            result = run_gambit(tmp_path, ["src/Vault.sol"], output_dir=tmp_path)
+        assert result["overallScore"] == 50.0
+        assert len(result["files"]) == 2
+
+    def test_empty_files(self, tmp_path: Path):
+        result = run_gambit(tmp_path, [], output_dir=tmp_path)
+        assert result["overallScore"] == 0.0
+
+
+SNAPSHOT_JSON = json.dumps({
+    "test_deposit()": 50000,
+    "test_withdraw()": 150000,
+    "test_swap()": 300000,
+    "test_transfer()": 25000,
+})
+
+SNAPSHOT_TEXT = """\
+test_deposit() (gas: 50000)
+test_withdraw() (gas: 150000)
+test_swap() (gas: 300000)
+test_transfer() (gas: 25000)
+"""
+
+
+class TestParseForgeSnapshot:
+    def test_parse_json(self):
+        records = _parse_forge_snapshot(SNAPSHOT_JSON)
+        assert len(records) == 4
+
+    def test_parse_text(self):
+        records = _parse_forge_snapshot(SNAPSHOT_TEXT)
+        assert len(records) == 4
+
+    def test_gas_values_json(self):
+        records = _parse_forge_snapshot(SNAPSHOT_JSON)
+        by_name = {r["test"]: r["gas"] for r in records}
+        assert by_name["test_swap()"] == 300000
+
+    def test_gas_values_text(self):
+        records = _parse_forge_snapshot(SNAPSHOT_TEXT)
+        by_name = {r["test"]: r["gas"] for r in records}
+        assert by_name["test_swap()"] == 300000
+
+    def test_empty(self):
+        assert _parse_forge_snapshot("") == []
+
+
+class TestIdentifyGasOutliers:
+    def test_outliers(self):
+        snapshots = [
+            {"test": "a", "gas": 100},
+            {"test": "b", "gas": 200},
+            {"test": "c", "gas": 300},
+            {"test": "d", "gas": 400},
+            {"test": "e", "gas": 500},
+            {"test": "f", "gas": 600},
+            {"test": "g", "gas": 700},
+            {"test": "h", "gas": 800},
+            {"test": "i", "gas": 900},
+            {"test": "j", "gas": 10000},
+        ]
+        outliers = identify_gas_outliers(snapshots, percentile=90)
+        assert len(outliers) >= 1
+        assert any(o["test"] == "j" for o in outliers)
+
+    def test_empty(self):
+        assert identify_gas_outliers([]) == []
+
+    def test_single(self):
+        outliers = identify_gas_outliers([{"test": "a", "gas": 100}])
+        assert len(outliers) == 1
+
+
+class TestRunForgeSnapshot:
+    def test_run(self, tmp_path: Path):
+        with patch(f"{COV}.run", return_value=_completed(stdout=SNAPSHOT_JSON)):
+            result = run_forge_snapshot(tmp_path, output_dir=tmp_path)
+        assert result["totalTests"] == 4
+        assert len(result["outliers"]) >= 1
+
+    def test_empty_output(self, tmp_path: Path):
+        with patch(f"{COV}.run", return_value=_completed(stdout="")):
+            result = run_forge_snapshot(tmp_path, output_dir=tmp_path)
+        assert result["totalTests"] == 0
+        assert result["outliers"] == []

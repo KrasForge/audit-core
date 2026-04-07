@@ -1,0 +1,409 @@
+"""Tests for Phase 5A — Automated Test Prep."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from audit_core.phases.p5_dynamic_analysis.automated_test_prep import (
+    _detect_framework,
+    _extract_erc4626_targets,
+    _extract_vendored_diffs,
+    generate_erc4626_scaffold,
+    parse_ape_test_json,
+    parse_forge_test_json,
+    parse_hardhat_test_json,
+    parse_invcon_plus_output,
+    parse_invsol_output,
+    parse_trace2inv_output,
+    run_automated_test_prep,
+    run_differential_scaffold_generation,
+    run_existing_test_suite,
+    run_invariant_discovery,
+)
+
+
+def _completed(stdout="", stderr="", rc=0):
+    return subprocess.CompletedProcess([], rc, stdout=stdout, stderr=stderr)
+
+
+# ── framework detection ──────────────────────────────────────────────────
+
+class TestDetectFramework:
+    def test_from_scope(self, tmp_path):
+        scope = {"target": {"framework": "foundry"}}
+        assert _detect_framework(tmp_path, scope) == "foundry"
+
+    def test_foundry_toml(self, tmp_path):
+        (tmp_path / "foundry.toml").touch()
+        assert _detect_framework(tmp_path, {}) == "foundry"
+
+    def test_hardhat_ts(self, tmp_path):
+        (tmp_path / "hardhat.config.ts").touch()
+        assert _detect_framework(tmp_path, {}) == "hardhat"
+
+    def test_hardhat_js(self, tmp_path):
+        (tmp_path / "hardhat.config.js").touch()
+        assert _detect_framework(tmp_path, {}) == "hardhat"
+
+    def test_ape(self, tmp_path):
+        (tmp_path / "ape-config.yaml").touch()
+        assert _detect_framework(tmp_path, {}) == "ape"
+
+    def test_none(self, tmp_path):
+        assert _detect_framework(tmp_path, {}) == ""
+
+    def test_scope_overrides_filesystem(self, tmp_path):
+        (tmp_path / "foundry.toml").touch()
+        scope = {"target": {"framework": "hardhat"}}
+        assert _detect_framework(tmp_path, scope) == "hardhat"
+
+
+# ── forge test parser ────────────────────────────────────────────────────
+
+FORGE_TEST_SAMPLE = json.dumps({
+    "src/Vault.sol": {
+        "VaultTest": {
+            "test_results": [
+                {"test": "test_deposit", "status": "Success"},
+                {"test": "test_withdraw", "status": "Success"},
+                {"test": "test_overflow", "status": "Failure"},
+                {"test": "test_skip", "status": "Skipped"},
+            ]
+        }
+    }
+})
+
+
+class TestParseForgeTest:
+    def test_parse_sample(self):
+        r = parse_forge_test_json(FORGE_TEST_SAMPLE)
+        assert r.framework == "foundry"
+        assert r.totalTests == 4
+        assert r.passed == 2
+        assert r.failed == 1
+        assert r.skipped == 1
+
+    def test_failed_names(self):
+        r = parse_forge_test_json(FORGE_TEST_SAMPLE)
+        assert "test_overflow" in r.failedTests
+
+    def test_empty(self):
+        r = parse_forge_test_json("")
+        assert r.framework == "foundry"
+        assert r.totalTests == 0
+
+    def test_invalid_json(self):
+        r = parse_forge_test_json("not json")
+        assert r.totalTests == 0
+
+    def test_multiple_suites(self):
+        data = {
+            "src/A.sol": {
+                "ATest": {
+                    "test_results": [
+                        {"test": "t1", "status": "Success"},
+                    ]
+                }
+            },
+            "src/B.sol": {
+                "BTest": {
+                    "test_results": [
+                        {"test": "t2", "status": "Failure"},
+                    ]
+                }
+            },
+        }
+        r = parse_forge_test_json(json.dumps(data))
+        assert r.totalTests == 2
+        assert r.passed == 1
+        assert r.failed == 1
+
+
+# ── hardhat test parser ──────────────────────────────────────────────────
+
+HH_TEST_SAMPLE = json.dumps({
+    "stats": {"tests": 10, "passes": 8, "failures": 1, "pending": 1},
+    "failures": [{"fullTitle": "Vault should not overflow"}],
+})
+
+
+class TestParseHardhatTest:
+    def test_parse_sample(self):
+        r = parse_hardhat_test_json(HH_TEST_SAMPLE)
+        assert r.framework == "hardhat"
+        assert r.totalTests == 10
+        assert r.passed == 8
+        assert r.failed == 1
+        assert r.skipped == 1
+
+    def test_failed_names(self):
+        r = parse_hardhat_test_json(HH_TEST_SAMPLE)
+        assert "Vault should not overflow" in r.failedTests
+
+    def test_empty(self):
+        r = parse_hardhat_test_json("")
+        assert r.totalTests == 0
+
+    def test_invalid_json(self):
+        r = parse_hardhat_test_json("{nope")
+        assert r.totalTests == 0
+
+
+# ── ape test parser ──────────────────────────────────────────────────────
+
+APE_SAMPLE = """\
+=========================== test session starts ============================
+collected 5 items
+tests/test_vault.py .....
+========================== 4 passed, 1 failed, 0 skipped ====================
+FAILED tests/test_vault.py::test_edge_case
+"""
+
+
+class TestParseApeTest:
+    def test_parse_sample(self):
+        r = parse_ape_test_json(APE_SAMPLE)
+        assert r.framework == "ape"
+        assert r.passed == 4
+        assert r.failed == 1
+        assert r.skipped == 0
+        assert r.totalTests == 5
+
+    def test_failed_names(self):
+        r = parse_ape_test_json(APE_SAMPLE)
+        assert any("test_edge_case" in f for f in r.failedTests)
+
+    def test_empty(self):
+        r = parse_ape_test_json("")
+        assert r.totalTests == 0
+
+
+# ── invariant parsers ────────────────────────────────────────────────────
+
+TRACE2INV_SAMPLE = json.dumps([
+    {"property": "balance >= 0", "confidence": "high", "category": "safety"},
+    {"invariant": "totalSupply <= cap", "confidence": "medium", "category": ""},
+])
+
+INVCON_SAMPLE = json.dumps({
+    "invariants": [
+        {"property": "x > 0", "verified": True, "category": "bound"},
+        {"property": "y < 100", "verified": False, "category": "range"},
+    ]
+})
+
+INVSOL_SAMPLE = json.dumps([
+    {"property": "owner != address(0)", "confidence": "low", "category": "access"},
+])
+
+
+class TestParseTrace2inv:
+    def test_parse_list(self):
+        result = parse_trace2inv_output(TRACE2INV_SAMPLE)
+        assert len(result) == 2
+        assert result[0].source == "trace2inv"
+        assert result[0].property == "balance >= 0"
+        assert result[0].confidence == "high"
+
+    def test_invariant_key(self):
+        result = parse_trace2inv_output(TRACE2INV_SAMPLE)
+        assert result[1].property == "totalSupply <= cap"
+
+    def test_empty(self):
+        assert parse_trace2inv_output("") == []
+
+    def test_invalid_json(self):
+        assert parse_trace2inv_output("{bad") == []
+
+
+class TestParseInvconPlus:
+    def test_parse_dict_wrapper(self):
+        result = parse_invcon_plus_output(INVCON_SAMPLE)
+        assert len(result) == 2
+        assert result[0].source == "invcon-plus"
+        assert result[0].confidence == "high"  # verified=True
+        assert result[1].confidence == "medium"
+
+    def test_empty(self):
+        assert parse_invcon_plus_output("") == []
+
+
+class TestParseInvsol:
+    def test_parse_list(self):
+        result = parse_invsol_output(INVSOL_SAMPLE)
+        assert len(result) == 1
+        assert result[0].source == "invsol"
+        assert result[0].confidence == "low"
+
+    def test_empty(self):
+        assert parse_invsol_output("") == []
+
+
+# ── ERC-4626 extraction ─────────────────────────────────────────────────
+
+class TestExtractErc4626:
+    def test_top_level(self):
+        fp = {"ercsDetected": ["ERC-4626"], "category": "Vault"}
+        assert _extract_erc4626_targets(fp) == ["Vault"]
+
+    def test_per_contract(self):
+        fp = {
+            "ercsDetected": [],
+            "topRiskContracts": [
+                {"name": "MyVault", "ercsDetected": ["ERC4626"]},
+                {"name": "Oracle", "ercsDetected": ["ERC-20"]},
+            ],
+        }
+        assert _extract_erc4626_targets(fp) == ["MyVault"]
+
+    def test_none(self):
+        assert _extract_erc4626_targets({}) == []
+
+    def test_no_duplicates(self):
+        fp = {
+            "ercsDetected": ["ERC-4626"],
+            "category": "MyVault",
+            "topRiskContracts": [
+                {"name": "MyVault", "ercsDetected": ["ERC-4626"]},
+            ],
+        }
+        targets = _extract_erc4626_targets(fp)
+        assert targets.count("MyVault") == 1
+
+
+# ── vendored diffs extraction ───────────────────────────────────────────
+
+class TestExtractVendoredDiffs:
+    def test_modified(self):
+        prov = {"vendoredDeps": [
+            {"name": "openzeppelin", "modified": True},
+            {"name": "solmate", "modified": False},
+        ]}
+        result = _extract_vendored_diffs(prov)
+        assert len(result) == 1
+        assert result[0]["name"] == "openzeppelin"
+
+    def test_empty(self):
+        assert _extract_vendored_diffs({}) == []
+
+
+# ── scaffold generation ─────────────────────────────────────────────────
+
+class TestGenerateErc4626Scaffold:
+    def test_contains_test_functions(self):
+        code = generate_erc4626_scaffold("Vault")
+        assert "test_diff_previewDeposit" in code
+        assert "test_diff_previewMint" in code
+        assert "test_diff_previewRedeem" in code
+        assert "test_diff_previewWithdraw" in code
+
+    def test_target_name_in_contract(self):
+        code = generate_erc4626_scaffold("MyVault")
+        assert "DiffPreviewVsExecution_MyVault" in code
+
+    def test_sanitises_name(self):
+        code = generate_erc4626_scaffold("My-Vault.v2")
+        assert "DiffPreviewVsExecution_My_Vault_v2" in code
+
+
+class TestRunDifferentialScaffolds:
+    def test_erc4626(self, tmp_path):
+        fp = {"ercsDetected": ["ERC-4626"], "category": "Vault"}
+        scaffolds = run_differential_scaffold_generation(
+            tmp_path, fp, {}, output_dir=tmp_path,
+        )
+        assert len(scaffolds) == 1
+        assert scaffolds[0].target == "Vault"
+        assert (tmp_path / "scaffolds").is_dir()
+
+    def test_vendored(self, tmp_path):
+        prov = {"vendoredDeps": [
+            {"name": "oz", "modified": True, "originalPath": "a", "modifiedPath": "b"},
+        ]}
+        scaffolds = run_differential_scaffold_generation(
+            tmp_path, {}, prov, output_dir=tmp_path,
+        )
+        assert len(scaffolds) == 1
+        assert scaffolds[0].target == "oz"
+
+    def test_empty(self, tmp_path):
+        scaffolds = run_differential_scaffold_generation(
+            tmp_path, {}, {}, output_dir=tmp_path,
+        )
+        assert scaffolds == []
+
+
+# ── run_existing_test_suite ──────────────────────────────────────────────
+
+class TestRunExistingTestSuite:
+    def test_skip_tools(self, tmp_path):
+        (tmp_path / "foundry.toml").touch()
+        r = run_existing_test_suite(tmp_path, {}, skip_tools=True)
+        assert r.totalTests == 0
+        assert r.framework == "foundry"
+
+    def test_no_framework(self, tmp_path):
+        r = run_existing_test_suite(tmp_path, {})
+        assert r.framework == ""
+
+    @patch("audit_core.phases.p5_dynamic_analysis.automated_test_prep.which")
+    @patch("audit_core.phases.p5_dynamic_analysis.automated_test_prep.run")
+    def test_forge(self, mock_run, mock_which, tmp_path):
+        mock_which.return_value = True
+        mock_run.return_value = _completed(stdout=FORGE_TEST_SAMPLE)
+        (tmp_path / "foundry.toml").touch()
+        r = run_existing_test_suite(tmp_path, {}, output_dir=tmp_path)
+        assert r.framework == "foundry"
+        assert r.totalTests == 4
+
+
+# ── run_invariant_discovery ──────────────────────────────────────────────
+
+class TestRunInvariantDiscovery:
+    def test_skip_tools(self, tmp_path):
+        r = run_invariant_discovery(tmp_path, {}, {}, skip_tools=True)
+        assert r == []
+
+    @patch("audit_core.phases.p5_dynamic_analysis.automated_test_prep.which")
+    @patch("audit_core.phases.p5_dynamic_analysis.automated_test_prep.run")
+    def test_invsol(self, mock_run, mock_which, tmp_path):
+        (tmp_path / "src").mkdir()
+        mock_which.side_effect = lambda n: n == "invsol"
+        mock_run.return_value = _completed(stdout=INVSOL_SAMPLE)
+        scope = {"target": {"srcDir": "src"}}
+        r = run_invariant_discovery(tmp_path, {}, scope, output_dir=tmp_path)
+        assert len(r) == 1
+        assert r[0].source == "invsol"
+
+
+# ── orchestrator ─────────────────────────────────────────────────────────
+
+class TestRunAutomatedTestPrep:
+    def test_skip_tools(self, tmp_path):
+        result = run_automated_test_prep(
+            tmp_path, {}, {}, {}, output_dir=tmp_path, skip_tools=True,
+        )
+        assert result.existingSuiteResults.totalTests == 0
+        assert result.discoveredInvariants == []
+        assert result.differentialScaffolds == []
+
+    def test_to_dict(self, tmp_path):
+        result = run_automated_test_prep(
+            tmp_path, {}, {}, {}, output_dir=tmp_path, skip_tools=True,
+        )
+        d = result.to_dict()
+        assert "existingSuiteResults" in d
+        assert "discoveredInvariants" in d
+        assert "differentialScaffolds" in d
+
+    def test_erc4626_scaffolds(self, tmp_path):
+        fp = {"ercsDetected": ["ERC-4626"], "category": "Vault"}
+        result = run_automated_test_prep(
+            tmp_path, {}, fp, {}, output_dir=tmp_path, skip_tools=True,
+        )
+        assert len(result.differentialScaffolds) == 1

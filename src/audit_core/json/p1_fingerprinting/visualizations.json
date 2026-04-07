@@ -1,0 +1,51 @@
+{
+  "callGraphs": [
+    {
+      "tool": "",
+      "scope": "",
+      "format": "",
+      "path": ""
+    }
+  ],
+  "inheritanceGraphs": [
+    {
+      "tool": "",
+      "scope": "",
+      "format": "",
+      "path": ""
+    }
+  ],
+  "storageMaps": [
+    {
+      "tool": "",
+      "contract": "",
+      "format": "",
+      "path": "",
+      "upgradeBaseline": false
+    }
+  ],
+  "cfgs": [
+    {
+      "tool": "",
+      "contract": "",
+      "format": "",
+      "path": ""
+    }
+  ],
+  "sequenceDiagrams": [
+    {
+      "tool": "",
+      "flow": "",
+      "format": "",
+      "path": ""
+    }
+  ],
+  "decompilations": [
+    {
+      "tool": "",
+      "address": "",
+      "path": ""
+    }
+  ],
+  "notes": ""
+}

@@ -1,0 +1,33 @@
+{
+  "testRuns": [
+    {
+      "method": "unit | fork | invariant-fuzz | stateful-fuzz | differential | formal | adversarial",
+      "tool": "",
+      "target": "",
+      "property": "",
+      "result": "pass | fail | timeout | error",
+      "counterexample": "",
+      "duration": "",
+      "coverage": "",
+      "notes": ""
+    }
+  ],
+  "violations": [
+    {
+      "property": "",
+      "method": "",
+      "tool": "",
+      "counterexample": "",
+      "severity": "",
+      "findingId": ""
+    }
+  ],
+  "provenProperties": [
+    {
+      "property": "",
+      "tool": "",
+      "scope": ""
+    }
+  ],
+  "notes": ""
+}

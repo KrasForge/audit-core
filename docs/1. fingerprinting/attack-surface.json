@@ -1,0 +1,61 @@
+{
+  "dependencies": [
+    {
+      "name": "",
+      "version": "",
+      "type": "",
+      "activatedBugFamilies": []
+    }
+  ],
+  "asyncBoundaries": [],
+  "lifecycle": {
+    "states": [],
+    "transitions": [],
+    "skipRisks": []
+  },
+  "timingDeps": {
+    "timestampUsage": [],
+    "blockNumberUsage": [],
+    "deadlines": [],
+    "durations": [],
+    "relativeVsAbsolute": ""
+  },
+  "invariants": [],
+  "errorHandling": {
+    "revertCascading": "",
+    "silentFailures": [],
+    "partialExecution": "",
+    "defaultValues": [],
+    "fallbackBehavior": ""
+  },
+  "encodingRisks": {
+    "abiEncode": false,
+    "abiEncodePacked": false,
+    "customSerialization": false,
+    "bridgePayloads": false,
+    "multicallData": false,
+    "signatureEncoding": ""
+  },
+  "attackSurface": {
+    "externalEntryPoints": [],
+    "valueMoverFunctions": [],
+    "highComplexityPaths": [],
+    "crossBoundaryPaths": [],
+    "crossAsyncPaths": [],
+    "precisionSensitivePaths": [],
+    "externalDataTrustPaths": [],
+    "ranked": []
+  },
+  "testCoverage": {
+    "zeroCoverage": [],
+    "lowBranchCoverage": [],
+    "untestedCriticalPaths": [],
+    "untestedPrivilegedFunctions": [],
+    "adversarialTestsExist": false
+  },
+  "topRiskContracts": [
+    { "contract": "", "reason": "" }
+  ],
+  "topHypothesis": "",
+  "leastLikelyBugs": []
+}

@@ -1,0 +1,492 @@
+"""
+Phase 7B — Semi-Automated Calibration
+
+Tool-assisted severity calibration with auditor triage:
+  7B.1 — Severity Suggestion        (combine 7A signals into suggestion)
+  7B.2 — Chain Detection            (shared roots, sequential deps, complementary classes)
+  7B.3 — Condition Annotation       (extract conditions, assess realism)
+  7B.4 — Design vs Implementation   (flag design-level issues)
+  7B.5 — Calibration Mistake Check  (guardrail warnings)
+
+→ writes ``severity-calibration.json``
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+from audit_core.models import (
+    ChainDetection,
+    ConditionAnnotation,
+    DesignVsImpl,
+    SeverityCalibration,
+    SeverityCalibrationFinding,
+)
+from audit_core.runner import log, save_raw
+
+PHASE = "7B"
+
+
+def _log(msg: str) -> None:
+    log(PHASE, msg)
+
+
+# ── 7B.1  Severity Suggestion ───────────────────────────────────────────
+
+_SEVERITY_RANK: dict[str, int] = {
+    "Critical": 4,
+    "High": 3,
+    "Medium": 2,
+    "Low": 1,
+    "Informational": 0,
+}
+
+_RANK_TO_SEVERITY: dict[int, str] = {v: k for k, v in _SEVERITY_RANK.items()}
+
+
+def _clamp_severity(sev: str, *, floor: int = 0, ceiling: int = 4) -> str:
+    """Clamp a severity string to within rank bounds."""
+    rank = _SEVERITY_RANK.get(sev, 2)
+    rank = max(floor, min(ceiling, rank))
+    return _RANK_TO_SEVERITY.get(rank, sev)
+
+
+def suggest_severity(
+    prep_findings: list[dict],
+) -> list[SeverityCalibrationFinding]:
+    """7B.1 — Generate severity suggestions from 7A prep data."""
+    results: list[SeverityCalibrationFinding] = []
+
+    for pf in prep_findings:
+        finding_id = pf.get("findingId", "")
+        title = pf.get("title", "")
+
+        # Start from platform rubric suggestion, fallback to typical severity
+        rubric = pf.get("platformRubric") or {}
+        suggested = rubric.get("suggestedSeverity") or pf.get("typicalSeverity", "")
+
+        # If no suggestion at all, default to Medium
+        if not suggested:
+            suggested = "Medium"
+
+        results.append(SeverityCalibrationFinding(
+            findingId=finding_id,
+            title=title,
+            severitySuggestion=suggested,
+        ))
+
+    _log(f"generated severity suggestions for {len(results)} findings")
+    return results
+
+
+# ── 7B.2  Chain Detection ───────────────────────────────────────────────
+
+_COMPLEMENTARY_PAIRS: list[tuple[frozenset[str], str]] = [
+    (frozenset({"misconfiguration", "theft"}), "Config enables theft → escalate"),
+    (frozenset({"oracle-abuse", "theft"}), "Oracle abuse enables theft → escalate"),
+    (frozenset({"oracle-abuse", "insolvency"}), "Oracle abuse causes insolvency → escalate"),
+    (frozenset({"dos", "permanent-freeze"}), "DoS escalates to permanent freeze → escalate"),
+    (frozenset({"trust-violation", "theft"}), "Trust violation enables theft → escalate"),
+    (frozenset({"replay", "theft"}), "Replay enables theft → escalate"),
+]
+
+
+def _extract_code_tokens(finding: dict) -> set[str]:
+    """Extract meaningful code reference tokens from a finding."""
+    tokens: set[str] = set()
+    for key in ("affectedCode", "affectedFunction", "rootCause"):
+        text = (finding.get(key) or "").lower()
+        for tok in re.split(r"[^a-zA-Z0-9_]+", text):
+            if len(tok) > 3:
+                tokens.add(tok)
+    return tokens
+
+
+def detect_chains(
+    calibration_findings: list[SeverityCalibrationFinding],
+    findings: list[dict],
+    prep_findings: list[dict],
+) -> None:
+    """7B.2 — Detect exploit chains among findings. Mutates in-place."""
+    # Build lookup maps
+    finding_map: dict[str, dict] = {}
+    for f in findings:
+        fid = f.get("id") or f.get("candidateId") or ""
+        if fid:
+            finding_map[fid] = f
+
+    prep_map: dict[str, dict] = {}
+    for pf in prep_findings:
+        fid = pf.get("findingId", "")
+        if fid:
+            prep_map[fid] = pf
+
+    # Extract code tokens per finding
+    code_tokens: dict[str, set[str]] = {}
+    for fid, f in finding_map.items():
+        code_tokens[fid] = _extract_code_tokens(f)
+
+    # Extract classifications
+    classifications: dict[str, str] = {}
+    for f in findings:
+        fid = f.get("id") or f.get("candidateId") or ""
+        cls = (f.get("classification") or f.get("suggestedClassification") or "").lower().strip()
+        if fid:
+            classifications[fid] = cls
+
+    # Detect chains for each finding
+    for cf in calibration_findings:
+        my_tokens = code_tokens.get(cf.findingId, set())
+        my_cls = classifications.get(cf.findingId, "")
+        chained_with: list[str] = []
+
+        for other_cf in calibration_findings:
+            if other_cf.findingId == cf.findingId:
+                continue
+            other_tokens = code_tokens.get(other_cf.findingId, set())
+            other_cls = classifications.get(other_cf.findingId, "")
+
+            # Signal 1: Shared root function / contract
+            shared_roots = bool(my_tokens and other_tokens and (my_tokens & other_tokens))
+
+            # Signal 2: Complementary classifications
+            complementary = False
+            pair = frozenset({my_cls, other_cls})
+            for comp_pair, _note in _COMPLEMENTARY_PAIRS:
+                if pair == comp_pair:
+                    complementary = True
+                    break
+
+            if shared_roots or complementary:
+                if other_cf.findingId not in chained_with:
+                    chained_with.append(other_cf.findingId)
+
+        if chained_with:
+            # Chained severity: take the highest individual severity and raise one level
+            sev_ranks = [_SEVERITY_RANK.get(cf.severitySuggestion, 2)]
+            for cid in chained_with:
+                # Look up the calibration finding for the chain partner
+                for other_cf in calibration_findings:
+                    if other_cf.findingId == cid:
+                        sev_ranks.append(_SEVERITY_RANK.get(other_cf.severitySuggestion, 2))
+                        break
+            max_rank = max(sev_ranks)
+            chained_rank = min(max_rank + 1, 4)
+            chained_sev = _RANK_TO_SEVERITY.get(chained_rank, "Critical")
+
+            cf.chainDetection = ChainDetection(
+                isChained=True,
+                chainedWith=chained_with,
+                chainedSeverity=chained_sev,
+            )
+
+    chained_count = sum(1 for cf in calibration_findings if cf.chainDetection.isChained)
+    _log(f"chain detection: {chained_count}/{len(calibration_findings)} chained")
+
+
+# ── 7B.3  Condition Annotation ───────────────────────────────────────────
+
+_CONDITION_KEYS = ("conditions", "preconditions", "prerequisites", "requirements")
+
+_UNLIKELY_KEYWORDS = frozenset({
+    "extreme", "rare", "unusual", "unlikely",
+    "impossible", "theoretical", "never",
+})
+
+_EDGE_CASE_KEYWORDS = frozenset({
+    "edge", "corner", "theoretical", "impossible",
+    "near-zero", "near-impossible", "extreme parameters",
+})
+
+
+def annotate_conditions(
+    calibration_findings: list[SeverityCalibrationFinding],
+    findings: list[dict],
+) -> None:
+    """7B.3 — Extract conditions and assess realism. Mutates in-place."""
+    finding_map: dict[str, dict] = {}
+    for f in findings:
+        fid = f.get("id") or f.get("candidateId") or ""
+        if fid:
+            finding_map[fid] = f
+
+    for cf in calibration_findings:
+        orig = finding_map.get(cf.findingId, {})
+        conditions: list[str] = []
+
+        # Extract from condition-related fields
+        for key in _CONDITION_KEYS:
+            val = orig.get(key) or ""
+            if isinstance(val, list):
+                for item in val:
+                    s = str(item).strip()
+                    if s:
+                        conditions.append(s)
+            elif isinstance(val, str) and val.strip():
+                conditions.append(val.strip())
+
+        # Extract from PoC setup assumptions
+        poc = (orig.get("poc") or "").strip()
+        if poc:
+            # Look for "assumes" or "setup:" patterns
+            for line in poc.split("\n"):
+                line_lower = line.strip().lower()
+                if any(kw in line_lower for kw in ("assume", "setup:", "given:", "when:")):
+                    conditions.append(line.strip())
+
+        # Extract from explicit assumptions field
+        assumptions = orig.get("assumptions") or ""
+        if isinstance(assumptions, list):
+            for a in assumptions:
+                s = str(a).strip()
+                if s:
+                    conditions.append(s)
+        elif isinstance(assumptions, str) and assumptions.strip():
+            conditions.append(assumptions.strip())
+
+        if not conditions:
+            cf.conditionAnnotation = ConditionAnnotation(
+                hasConditions=False,
+                conditions=[],
+                conditionRealism="likely",
+            )
+            continue
+
+        # Assess realism
+        all_conditions_lower = " ".join(c.lower() for c in conditions)
+
+        if any(kw in all_conditions_lower for kw in _EDGE_CASE_KEYWORDS):
+            realism = "edge-case"
+        elif any(kw in all_conditions_lower for kw in _UNLIKELY_KEYWORDS):
+            realism = "unlikely"
+        else:
+            realism = "likely"
+
+        cf.conditionAnnotation = ConditionAnnotation(
+            hasConditions=True,
+            conditions=conditions,
+            conditionRealism=realism,
+        )
+
+    annotated = sum(1 for cf in calibration_findings if cf.conditionAnnotation.hasConditions)
+    _log(f"condition annotation: {annotated}/{len(calibration_findings)} have conditions")
+
+
+# ── 7B.4  Design vs Implementation ──────────────────────────────────────
+
+_DESIGN_KEYWORDS = frozenset({
+    "intended", "documented", "by design", "as designed",
+    "expected behavior", "expected behaviour", "working as intended",
+    "known limitation", "known issue", "design decision",
+    "design choice", "specification",
+})
+
+_USER_WARNING_KEYWORDS = frozenset({
+    "warning", "warned", "disclaimer", "notice",
+    "documented risk", "acknowledged", "accepted risk",
+})
+
+
+def flag_design_vs_impl(
+    calibration_findings: list[SeverityCalibrationFinding],
+    findings: list[dict],
+) -> None:
+    """7B.4 — Flag design-level issues vs implementation bugs. Mutates in-place."""
+    finding_map: dict[str, dict] = {}
+    for f in findings:
+        fid = f.get("id") or f.get("candidateId") or ""
+        if fid:
+            finding_map[fid] = f
+
+    for cf in calibration_findings:
+        orig = finding_map.get(cf.findingId, {})
+
+        # Gather all text fields to search
+        search_text = " ".join([
+            orig.get("title", ""),
+            orig.get("description", ""),
+            orig.get("rootCause", ""),
+            orig.get("impact", ""),
+            orig.get("notes", ""),
+        ]).lower()
+
+        is_design = any(kw in search_text for kw in _DESIGN_KEYWORDS)
+        documented = any(
+            kw in search_text
+            for kw in ("documented", "natspec", "specification", "readme")
+        )
+        users_warned = any(kw in search_text for kw in _USER_WARNING_KEYWORDS)
+
+        cf.designVsImpl = DesignVsImpl(
+            isDesignIssue=is_design,
+            documentedBehavior=documented,
+            usersWarned=users_warned,
+        )
+
+    design_count = sum(1 for cf in calibration_findings if cf.designVsImpl.isDesignIssue)
+    _log(f"design vs impl: {design_count}/{len(calibration_findings)} flagged as design issues")
+
+
+# ── 7B.5  Calibration Mistake Check ─────────────────────────────────────
+
+_MISTAKE_CHECKS: list[tuple[str, ...]] = [
+    # (condition_field, condition_value, severity_condition, warning_text)
+    # Format: (check_type, ...)  with check_type determining the logic
+]
+
+
+def check_calibration_mistakes(
+    calibration_findings: list[SeverityCalibrationFinding],
+    findings: list[dict],
+    prep_findings: list[dict],
+) -> None:
+    """7B.5 — Flag potential calibration mistakes. Mutates in-place."""
+    finding_map: dict[str, dict] = {}
+    for f in findings:
+        fid = f.get("id") or f.get("candidateId") or ""
+        if fid:
+            finding_map[fid] = f
+
+    prep_map: dict[str, dict] = {}
+    for pf in prep_findings:
+        fid = pf.get("findingId", "")
+        if fid:
+            prep_map[fid] = pf
+
+    for cf in calibration_findings:
+        orig = finding_map.get(cf.findingId, {})
+        prep = prep_map.get(cf.findingId, {})
+        warnings: list[str] = []
+        sev = cf.severitySuggestion
+        title_lower = (orig.get("title") or cf.title or "").lower()
+        cls = (orig.get("classification") or
+               orig.get("suggestedClassification") or "").lower().strip()
+        access = prep.get("accessLevel", "")
+        confidence = (prep.get("confidenceScore") or {}).get("autoConfidence", "")
+
+        # Privileged actor + Critical severity
+        if access == "privileged" and sev in ("Critical", "High"):
+            warnings.append(
+                "Check if actor is trusted in threat model — may be Informational"
+            )
+
+        # "Rounding" in title + High/Critical
+        if "rounding" in title_lower and sev in ("Critical", "High"):
+            warnings.append(
+                "Quantify rounding impact — may be Low if sub-dust"
+            )
+
+        # "DoS" + Critical
+        if cls == "dos" and sev == "Critical":
+            warnings.append(
+                "Check recovery path and attacker cost — likely Medium"
+            )
+
+        # "Reentrancy" + High without quantified impact
+        if "reentrancy" in title_lower and sev in ("Critical", "High"):
+            impact_text = orig.get("impact") or ""
+            has_numbers = bool(re.search(r"\d+|%", impact_text))
+            if not has_numbers:
+                warnings.append(
+                    "Reentrancy without quantified value extraction — verify severity"
+                )
+
+        # Low confidence + High/Critical severity
+        if confidence == "low" and sev in ("Critical", "High"):
+            warnings.append(
+                "Consider capping at Medium until PoC is written"
+            )
+
+        # No platform calibration
+        platform = (prep.get("platformRubric") or {}).get("platform", "")
+        if not platform:
+            warnings.append(
+                "Verify severity against platform-specific definitions"
+            )
+
+        # Edge-case conditions + High/Critical
+        if (cf.conditionAnnotation.conditionRealism == "edge-case"
+                and sev in ("Critical", "High")):
+            warnings.append(
+                "Edge-case conditions — consider downgrading severity"
+            )
+
+        # Design issue flagged but severity still High/Critical
+        if cf.designVsImpl.isDesignIssue and sev in ("Critical", "High"):
+            warnings.append(
+                "Design issue flagged — if documented and users warned, may be Informational"
+            )
+
+        cf.calibrationWarnings = warnings
+
+    warned_count = sum(1 for cf in calibration_findings if cf.calibrationWarnings)
+    _log(f"calibration checks: {warned_count}/{len(calibration_findings)} have warnings")
+
+
+# ── Orchestrator ─────────────────────────────────────────────────────────
+
+
+def run_semi_automated_calibration(
+    repo: Path,
+    severity_prep: dict,
+    validated_findings: dict,
+    threat_model: dict,
+    scope: dict,
+    *,
+    output_dir: Path | None = None,
+) -> SeverityCalibration:
+    """Phase 7B orchestrator — run all semi-automated calibration modules."""
+    _log("starting semi-automated calibration")
+
+    # Extract prep findings from severity-prep.json
+    prep_findings: list[dict] = severity_prep.get("findings") or []
+
+    # Extract raw findings from validated-findings.json
+    findings: list[dict] = []
+    for f in validated_findings.get("findings") or []:
+        if isinstance(f, dict):
+            findings.append(f)
+    for c in validated_findings.get("candidates") or []:
+        if isinstance(c, dict):
+            cid = c.get("id") or c.get("candidateId") or ""
+            if cid and not any(
+                (f.get("id") or f.get("candidateId")) == cid for f in findings
+            ):
+                findings.append(c)
+
+    # 7B.1
+    _log("── 7B.1 Severity Suggestion ──")
+    calibration_findings = suggest_severity(prep_findings)
+
+    if not calibration_findings:
+        _log("no findings to calibrate")
+        return SeverityCalibration()
+
+    # 7B.2
+    _log("── 7B.2 Chain Detection ──")
+    detect_chains(calibration_findings, findings, prep_findings)
+
+    # 7B.3
+    _log("── 7B.3 Condition Annotation ──")
+    annotate_conditions(calibration_findings, findings)
+
+    # 7B.4
+    _log("── 7B.4 Design vs Implementation ──")
+    flag_design_vs_impl(calibration_findings, findings)
+
+    # 7B.5
+    _log("── 7B.5 Calibration Mistake Check ──")
+    check_calibration_mistakes(calibration_findings, findings, prep_findings)
+
+    result = SeverityCalibration(findings=calibration_findings)
+
+    if output_dir:
+        save_raw(
+            output_dir, "severity-calibration-summary",
+            json.dumps(result.to_dict(), indent=2),
+        )
+
+    _log("semi-automated calibration complete")
+    return result
