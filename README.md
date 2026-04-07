@@ -1,2 +1,211 @@
 # audit-core
+
 An end-to-end Web3 security framework: from automated EVM triage and threat modeling to deep stateful fuzzing.
+
+## Overview
+
+`audit-core` is a CLI-driven pipeline that automates the repetitive phases of a smart contract security audit. It progresses through 10 phases — scoping, fingerprinting, threat modeling, static analysis triage, manual review support, dynamic analysis, exploit development, severity triage, reporting, and remediation — each producing structured JSON artefacts that feed into the next.
+
+The framework wraps and orchestrates industry tools (Slither, Aderyn, Mythril, Semgrep, Foundry, Echidna, Medusa, Heimdall, sol2uml, Surya, and others) behind a single CLI, normalizing their output into a unified data model.
+
+## Requirements
+
+- Python ≥ 3.11
+- External tools are optional — subcommands degrade gracefully or accept `--skip-tools` when a binary is missing
+
+## Installation
+
+```bash
+pip install -e .
+```
+
+## Quick Start
+
+```bash
+# 1. Scaffold the audit output directory with blank JSON templates
+audit-core init ./audit-output
+
+# 2. Build, run tests, collect coverage
+audit-core environment-setup ./target-repo
+
+# 3. Surface scan — line counts, ERC detection, protocol category
+audit-core surface-scan ./target-repo
+
+# 4. Continue through the pipeline…
+audit-core control-plane-scan ./target-repo
+audit-core value-flow-scan ./target-repo
+audit-core trust-boundaries ./target-repo
+audit-core standard-static-analyzers ./target-repo
+audit-core triage-workflow ./target-repo
+```
+
+Each command reads prior artefacts from `<repo>/audit-output/` by default and writes its output JSON there. Override with `--output-dir`.
+
+## Pipeline
+
+```
+Phase 0  Scoping               → scope.json, provenance.json, target-profile.json
+Phase 1  Fingerprinting        → environment.json, fingerprint.json, actors.json,
+                                  value-flow.json, attack-surface.json, recon.json,
+                                  visualizations.json
+Phase 2  Threat Modeling        → threat-model.json, invariants.json
+Phase 3  Automated Triage       → static-analysis.json, triage.json,
+                                  coverage-analysis.json, visualizations.json
+Phase 4  Manual Review          → (human-driven, templates provided)
+Phase 5  Dynamic Analysis       → test-prep.json, test-workspace.json
+Phase 6  Exploit Development    → exploit-prep.json, exploit-validation.json
+Phase 7  Severity Triage        → severity-prep.json, severity-calibration.json
+Phase 8  Reporting              → report-prep.json
+Phase 9  Remediation            → (templates provided)
+```
+
+See [docs/pipeline.md](docs/pipeline.md) for the full data-flow diagram and per-phase internal pipelines.
+
+## CLI Reference
+
+Every subcommand accepts `--output-dir` and most accept `--skip-tools`.
+
+| Command | Alias | Phase | Output |
+|---|---|---|---|
+| `init` | | — | Scaffold `audit-output/` with blank JSON templates |
+| `environment-setup` | `env` | 1.1 | `environment.json` |
+| `surface-scan` | `ss` | 1.2.1 | `fingerprint.json` |
+| `control-plane-scan` | `cp` | 1.2.2 | `actors.json` |
+| `value-flow-scan` | `vf` | 1.2.3 | `value-flow.json` |
+| `dependency-scan` | `ds` | 1.2.4 | `fingerprint.json` (dependencies) |
+| `test-scan` | `ts` | 1.2.5 | `fingerprint.json` (testScan) |
+| `metadata-fingerprint` | `mf` | 1.3.1 | `fingerprint.json` (metadataFingerprints) |
+| `selector-fingerprint` | `sf` | 1.3.2 | `fingerprint.json` (selectorFingerprints) |
+| `abi-fingerprint` | `af` | 1.3.3 | `fingerprint.json` (abiFingerprints) |
+| `structural-fingerprint` | `rf` | 1.3.4 | `fingerprint.json` (structuralFingerprints) |
+| `similarity-fingerprint` | `cf` | 1.3.5 | `fingerprint.json` (similarityFingerprints) |
+| `fingerprinting-questions` | `fq` | 1.4 | `attack-surface.json` |
+| `forge-coverage` | `fc` | 1.5.1 | `attack-surface.json` (testCoverage) |
+| `hardhat-coverage` | `hc` | 1.5.2 | `attack-surface.json` (testCoverage) |
+| `doc-recon` | `recon` | 1.6 | `recon.json` |
+| `source-level-viz` | `slv` | 1.7.1 | `visualizations.json` |
+| `storage-layout-viz` | `stv` | 1.7.2 | `visualizations.json` |
+| `bytecode-arch-viz` | `bav` | 1.7.3 | `visualizations.json` |
+| `trust-boundaries` | `tb` | 2.1.1 | `threat-model.json` |
+| `boundary-analysis` | `ba` | 2.1.2 | `threat-model.json` |
+| `environment-audit` | `ea` | 2.1.3 | `threat-model.json` |
+| `threat-tooling` | `tt` | 2.1.4 | `threat-model.json` |
+| `review-planning` | `rp` | 2.2 | `threat-model.json` |
+| `spec-reconstruction` | `sr` | 2.3 | `threat-model.json` + `invariants.json` |
+| `threat-outputs` | `to` | 2.4 | `threat-model.json` |
+| `standard-static-analyzers` | `ssa` | 3.1.1 | `static-analysis.json` |
+| `custom-pattern-matching` | `cpm` | 3.1.2 | `static-analysis.json` |
+| `bytecode-evm-analysis` | `bea` | 3.1.3 | `static-analysis.json` |
+| `viz-arch-extraction` | `vae` | 3.1.4 | `visualizations.json` |
+| `coverage-analysis` | `cov` | 3.3 | `coverage-analysis.json` |
+| `triage-workflow` | `tw` | 3.2.1 | `triage.json` |
+| `cross-referencing` | `xref` | 3.2.2 | `triage.json` |
+| `fp-classification` | `fpc` | 3.2.3 | `triage.json` |
+| `triage-output` | `tout` | 3.2.4 | `triage.json` |
+| `test-prep` | `tp` | 5A | `test-prep.json` |
+| `test-workspace` | `twk` | 5B | `test-workspace.json` |
+| `exploit-prep` | `ep` | 6A | `exploit-prep.json` |
+| `exploit-validation` | `ev` | 6B | `exploit-validation.json` |
+| `severity-prep` | `sp` | 7A | `severity-prep.json` |
+| `severity-calibration` | `sc` | 7B | `severity-calibration.json` |
+| `report-prep` | `rep` | 8A | `report-prep.json` |
+
+## Output Directory Structure
+
+```
+audit-output/
+├── p0_scoping/
+│   ├── scope.json
+│   ├── provenance.json
+│   └── target-profile.json
+├── p1_fingerprinting/
+│   ├── environment.json
+│   ├── fingerprint.json
+│   ├── actors.json
+│   ├── value-flow.json
+│   ├── attack-surface.json
+│   ├── recon.json
+│   ├── visualizations.json
+│   └── raw/               ← raw tool output
+├── p2_threat_modeling/
+│   ├── threat-model.json
+│   └── invariants.json
+├── p3_automated_triage/
+│   ├── static-analysis.json
+│   ├── triage.json
+│   ├── coverage-analysis.json
+│   └── visualizations.json
+├── p4_manual_review/
+├── p5_dynamic_analysis/
+│   ├── test-prep.json
+│   └── test-workspace.json
+├── p6_exploit_development/
+│   ├── exploit-prep.json
+│   └── exploit-validation.json
+├── p7_severity_triage/
+│   ├── severity-prep.json
+│   └── severity-calibration.json
+├── p8_reporting/
+│   └── report-prep.json
+└── p9_remediation/
+```
+
+## Data Model
+
+Most JSON artefacts are backed by typed Python dataclasses in [`src/audit_core/models.py`](src/audit_core/models.py). Key top-level models:
+
+| Model | Artefact | Description |
+|---|---|---|
+| `Environment` | `environment.json` | Compiler, build, test results, coverage |
+| `Fingerprint` | `fingerprint.json` | Protocol category, scope, ERCs, dependencies, test scan, bytecode fingerprints |
+| `Actors` | `actors.json` | Privileged roles, trust boundaries, auth model |
+| `ValueFlow` | `value-flow.json` | Token surface, custody, fees, MEV exposure, rounding |
+| `AttackSurface` | `attack-surface.json` | Async boundaries, lifecycle, timing, invariants, coverage |
+| `Recon` | `recon.json` | Previous audits, related exploits, spec drift, git history |
+| `Visualizations` | `visualizations.json` | Call graphs, inheritance, storage maps, CFGs |
+| `ThreatModel` | `threat-model.json` | Trust boundaries, risk clusters, review queue, hypotheses |
+| `Invariants` | `invariants.json` | Accounting, authorization, lifecycle, economic invariants |
+| `StaticAnalysis` | `static-analysis.json` | Tool runs and normalized findings |
+| `Triage` | `triage.json` | Confirmed leads, suspicious items, dismissed items |
+| `TestPrep` | `test-prep.json` | Existing suite results, discovered invariants, differential scaffolds |
+| `TestWorkspace` | `test-workspace.json` | Handler scaffolds, fuzz campaigns, adversarial mocks |
+| `ExploitPrep` | `exploit-prep.json` | Exploit candidates with economics templates |
+| `ExploitValidation` | `exploit-validation.json` | Red team checklists, compilation, incentive screens |
+| `SeverityPrep` | `severity-prep.json` | Impact pre-fill, confidence scoring, platform rubrics |
+| `SeverityCalibration` | `severity-calibration.json` | Chain detection, condition annotation, design vs impl |
+| `ReportPrep` | `report-prep.json` | Finding IDs, pre-filled write-ups, platform template |
+
+## External Tools
+
+The framework orchestrates these tools when available (all optional):
+
+- **Static analysis**: Slither, Aderyn, Wake, Solhint, Mythril, Semgrep
+- **AI-assisted static analysis**: GPTScan, Olympix
+- **Bytecode**: Heimdall, Panoramix, Ethpector, EVMole, evm-cfg-builder, Ethersolve
+- **Visualization**: sol2uml, Surya, Solgraph, Ethersplay
+- **Dynamic**: Foundry (forge), Echidna, Medusa, fuzz-utils
+- **Formal verification**: Certora, Scribble
+- **Metrics**: tokei, cloc, solidity-code-metrics
+- **AI/LLM**: Ollama, OpenAI, Anthropic (via `llm.py` adapter — local-first, optional)
+- **MCP servers**: mcp-etherscan, mcp-github, mcp-fetch, mcp-evm, mcp-brave-search, mcp-alchemy, mcp-dune
+- **Other**: Bulloak, git-cliff, erc20-verifier, Trace2Inv, Auditbase
+
+## Testing
+
+```bash
+pytest
+```
+
+## Documentation
+
+Detailed methodology and per-phase workflow documentation is in [`docs/`](docs/):
+
+- [Pipeline overview](docs/pipeline.md) — full data-flow diagram
+- [Complete audit workflow](docs/smart-contract-audit-workflow.md) — end-to-end methodology
+- [AI tools](docs/ai-tools.md) — LLM integration points per phase
+- [MCP servers](docs/mcp-servers.md) — recommended MCP servers for data fetching
+- [MCP pipeline](docs/mcp-pipeline.md) — plan to expose audit-core as an MCP server
+
+## License
+
+[MIT](LICENSE) — Copyright (c) 2026 KrasForge
