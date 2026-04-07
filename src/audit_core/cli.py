@@ -33,6 +33,68 @@ def _cmd_init(args: argparse.Namespace) -> None:
     print(out)
 
 
+def _cmd_scope_recon(args: argparse.Namespace) -> None:
+    from audit_core.phases.p0_scoping.scope_recon import run_scope_recon
+
+    repo = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+
+    output_dir = args.output_dir
+    if output_dir is None:
+        output_dir = repo / DEFAULT_OUTPUT_DIR
+    output_dir = output_dir.resolve()
+
+    scope = run_scope_recon(
+        repo,
+        output_dir=output_dir / "p0_scoping",
+        skip_tools=args.skip_tools,
+    )
+
+    out_path = output_dir / "p0_scoping" / "scope.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(scope.to_dict(), indent=2) + "\n")
+    print(json.dumps(scope.to_dict(), indent=2))
+
+
+def _cmd_provenance_check(args: argparse.Namespace) -> None:
+    from audit_core.phases.p0_scoping.provenance_check import (
+        run_provenance_check,
+    )
+
+    repo = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+
+    output_dir = args.output_dir
+    if output_dir is None:
+        output_dir = repo / DEFAULT_OUTPUT_DIR
+    output_dir = output_dir.resolve()
+
+    # Load scope.json for expected commit hash and framework
+    scope: dict = {}
+    scope_path = args.scope or output_dir / "p0_scoping" / "scope.json"
+    if not scope_path.exists():
+        scope_path = repo / "scope.json"
+    if scope_path.exists():
+        try:
+            scope = json.loads(scope_path.read_text())
+        except (json.JSONDecodeError, OSError) as exc:
+            print(f"warning: failed to read scope.json: {exc}", file=sys.stderr)
+
+    prov = run_provenance_check(
+        repo,
+        scope,
+        output_dir=output_dir / "p0_scoping",
+        skip_tools=args.skip_tools,
+    )
+
+    out_path = output_dir / "p0_scoping" / "provenance.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(prov.to_dict(), indent=2) + "\n")
+    print(json.dumps(prov.to_dict(), indent=2))
+
+
 def _cmd_environment_setup(args: argparse.Namespace) -> None:
     from audit_core.phases.p1_fingerprinting.environment_setup import (
         run_environment_setup,
@@ -1887,6 +1949,41 @@ def main() -> None:
         "--force", action="store_true", help="Overwrite existing files"
     )
     p_init.set_defaults(func=_cmd_init)
+
+    # ── 0.1 scope-recon ─────────────────────────────────────────────────
+    p_sr0 = sub.add_parser(
+        "scope-recon",
+        aliases=["s0"],
+        help="Phase 0.1 — auto-populate scope.json from repo → scope.json",
+    )
+    p_sr0.add_argument("repo", type=Path, help="Path to the target repository")
+    p_sr0.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_sr0.add_argument(
+        "--skip-tools", action="store_true",
+        help="Skip external tools",
+    )
+    p_sr0.set_defaults(func=_cmd_scope_recon)
+
+    # ── 0.2 provenance-check ────────────────────────────────────────────
+    p_pc = sub.add_parser(
+        "provenance-check",
+        aliases=["pc"],
+        help="Phase 0.2 — verify commit, submodules, build → provenance.json",
+    )
+    p_pc.add_argument("repo", type=Path, help="Path to the target repository")
+    p_pc.add_argument("--scope", type=Path, default=None)
+    p_pc.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_pc.add_argument(
+        "--skip-tools", action="store_true",
+        help="Skip build verification",
+    )
+    p_pc.set_defaults(func=_cmd_provenance_check)
 
     # ── 1.1 environment-setup ───────────────────────────────────────────
     p_env = sub.add_parser(

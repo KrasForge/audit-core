@@ -25,13 +25,19 @@ pip install -e .
 # 1. Scaffold the audit output directory with blank JSON templates
 audit-core init ./audit-output
 
-# 2. Build, run tests, collect coverage
+# 2. Auto-populate scope.json from repo metadata
+audit-core scope-recon ./target-repo
+
+# 3. Verify commit, submodules, build reproducibility
+audit-core provenance-check ./target-repo
+
+# 4. Build, run tests, collect coverage
 audit-core environment-setup ./target-repo
 
-# 3. Surface scan — line counts, ERC detection, protocol category
+# 5. Surface scan — line counts, ERC detection, protocol category
 audit-core surface-scan ./target-repo
 
-# 4. Continue through the pipeline…
+# 6. Continue through the pipeline…
 audit-core control-plane-scan ./target-repo
 audit-core value-flow-scan ./target-repo
 audit-core trust-boundaries ./target-repo
@@ -68,6 +74,8 @@ Every subcommand accepts `--output-dir` and most accept `--skip-tools`.
 | Command | Alias | Phase | Output |
 |---|---|---|---|
 | `init` | | — | Scaffold `audit-output/` with blank JSON templates |
+| `scope-recon` | `s0` | 0.1 | `scope.json` |
+| `provenance-check` | `pc` | 0.2 | `provenance.json` |
 | `environment-setup` | `env` | 1.1 | `environment.json` |
 | `surface-scan` | `ss` | 1.2.1 | `fingerprint.json` |
 | `control-plane-scan` | `cp` | 1.2.2 | `actors.json` |
@@ -156,6 +164,9 @@ Most JSON artefacts are backed by typed Python dataclasses in [`src/audit_core/m
 
 | Model | Artefact | Description |
 |---|---|---|
+| `ScopeArtefact` | `scope.json` | Engagement metadata, target repo, in-scope files, actors, dependencies |
+| `Provenance` | `provenance.json` | Commit verification, submodules, vendored deps, build reproducibility |
+| `TargetProfile` | `target-profile.json` | Protocol type, priority objectives, selection criteria |
 | `Environment` | `environment.json` | Compiler, build, test results, coverage |
 | `Fingerprint` | `fingerprint.json` | Protocol category, scope, ERCs, dependencies, test scan, bytecode fingerprints |
 | `Actors` | `actors.json` | Privileged roles, trust boundaries, auth model |
@@ -180,7 +191,7 @@ Most JSON artefacts are backed by typed Python dataclasses in [`src/audit_core/m
 The framework orchestrates these tools when available (all optional):
 
 - **Static analysis**: Slither, Aderyn, Wake, Solhint, Mythril, Semgrep
-- **AI-assisted static analysis**: GPTScan, Olympix
+- **AI-assisted static analysis**: Olympix
 - **Bytecode**: Heimdall, Panoramix, Ethpector, EVMole, evm-cfg-builder, Ethersolve
 - **Visualization**: sol2uml, Surya, Solgraph, Ethersplay
 - **Dynamic**: Foundry (forge), Echidna, Medusa, fuzz-utils

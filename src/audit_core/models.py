@@ -5,6 +5,129 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 
 
+# ── Phase 0 — scope.json ───────────────────────────────────────────────────
+
+
+@dataclass
+class EngagementMeta:
+    client: str = ""
+    type: str = ""
+    platform: str = ""
+    startDate: str = ""
+    endDate: str = ""
+
+
+@dataclass
+class TargetRepo:
+    repository: str = ""
+    commit: str = ""
+    branch: str = ""
+    framework: str = ""
+
+
+@dataclass
+class ChainEntry:
+    name: str = ""
+    chainId: int = 0
+    addresses: dict = field(default_factory=dict)
+
+
+@dataclass
+class ScopeActor:
+    name: str = ""
+    trustLevel: str = ""
+    powers: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ScopeDependency:
+    name: str = ""
+    version: str = ""
+    type: str = ""
+
+
+@dataclass
+class PreviousAuditEntry:
+    auditor: str = ""
+    date: str = ""
+    url: str = ""
+
+
+@dataclass
+class ScopeArtefact:
+    engagement: EngagementMeta = field(default_factory=EngagementMeta)
+    target: TargetRepo = field(default_factory=TargetRepo)
+    inScope: list[str] = field(default_factory=list)
+    outOfScope: list[str] = field(default_factory=list)
+    chains: list[ChainEntry] = field(default_factory=list)
+    actors: list[ScopeActor] = field(default_factory=list)
+    dependencies: list[ScopeDependency] = field(default_factory=list)
+    upgradeModel: str = ""
+    severityRubric: str = ""
+    previousAudits: list[PreviousAuditEntry] = field(default_factory=list)
+    assumptions: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Phase 0 — provenance.json ──────────────────────────────────────────────
+
+
+@dataclass
+class SubmoduleEntry:
+    path: str = ""
+    pinnedTo: str = ""
+    verified: bool = False
+
+
+@dataclass
+class VendoredDep:
+    path: str = ""
+    locallyModified: bool = False
+    diffSummary: str | None = None
+
+
+@dataclass
+class Provenance:
+    commit: str = ""
+    commitVerified: bool = False
+    submodules: list[SubmoduleEntry] = field(default_factory=list)
+    vendoredDeps: list[VendoredDep] = field(default_factory=list)
+    generatedFiles: list[str] = field(default_factory=list)
+    buildReproducible: bool = False
+    deployedBytecodeMatch: bool = False
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Phase 0 — target-profile.json ──────────────────────────────────────────
+
+
+@dataclass
+class SelectionCriteria:
+    zkOrMathHeavy: bool = False
+    prizePool: int = 0
+    durationDays: int = 0
+    previousAuditsAvailable: bool = False
+    forkedFromKnown: str = ""
+    scannerAlignment: str = ""
+
+
+@dataclass
+class TargetProfile:
+    protocolType: str = ""
+    priorityObjectives: list[str] = field(default_factory=list)
+    selection: SelectionCriteria = field(default_factory=SelectionCriteria)
+    competitiveEdge: list[str] = field(default_factory=list)
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
 # ── environment.json ────────────────────────────────────────────────────────
 
 @dataclass
