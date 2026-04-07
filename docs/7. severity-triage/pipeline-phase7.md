@@ -5,46 +5,86 @@ graph TD
     subgraph "Phase Inputs"
         vf["validated-findings.json"]
         tr["test-results.json"]
+        tm["threat-model.json"]
+        scope["scope.json"]
     end
 
-    subgraph "7.1 Impact Categories"
-        S7_1["7.1 Impact Categories"]
-        S7_1_ic["Fund loss · Protocol insolvency<br/>Griefing · Governance capture<br/>Oracle manipulation · Data corruption"]
+    %% ───────────────────────────────────────
+    %% 7A — Automated Severity Prep (unattended)
+    %% ───────────────────────────────────────
+    subgraph "7A — Automated Severity Prep"
+        A1["7A.1 Impact Categorisation"]
+        A2["7A.2 Triage Pre-Fill"]
+        A3["7A.3 Confidence Auto-Score"]
+        A4["7A.4 Platform Rubric Lookup"]
     end
 
-    subgraph "7.2 Triage Questions"
-        S7_2["7.2 Triage Questions"]
-        S7_2_q["Precondition matrix<br/>Attacker capability required<br/>Window of opportunity"]
+    vf --> A1
+    tr --> A1
+    vf --> A2
+    tm --> A2
+    vf --> A3
+    scope --> A4
+
+    A1 --> sp["severity-prep.json"]
+    A2 --> sp
+    A3 --> sp
+    A4 --> sp
+
+    %% ───────────────────────────────────────
+    %% 7B — Semi-Automated Calibration (auditor + tools)
+    %% ───────────────────────────────────────
+    subgraph "7B — Semi-Automated Calibration"
+        B1["7B.1 Severity Suggestion"]
+        B2["7B.2 Chain Detection"]
+        B3["7B.3 Condition Annotation"]
+        B4["7B.4 Design vs Implementation Flag"]
+        B5["7B.5 Calibration Mistake Check"]
     end
 
-    subgraph "7.3 Platform Calibration"
-        S7_3["7.3 Platform Severity Calibration"]
-        S7_3_pc["Map to platform rubric<br/>(Code4rena, Sherlock, Immunefi)"]
+    sp --> B1
+    vf --> B2
+    vf --> B3
+    vf --> B4
+    sp --> B5
+
+    B1 --> sc["severity-calibration.json"]
+    B2 --> sc
+    B3 --> sc
+    B4 --> sc
+    B5 --> sc
+
+    %% ───────────────────────────────────────
+    %% 7C — Manual Severity Judgment (auditor)
+    %% ───────────────────────────────────────
+    subgraph "7C — Manual Severity Judgment"
+        direction TB
+        subgraph "Core Judgment"
+            C1["7C.1 Final Severity Judgment"]
+            C2["7C.2 Assumption Validation"]
+        end
+        subgraph "Special Cases"
+            C3["7C.3 Chain Severity Assignment"]
+            C4["7C.4 Platform Overrides"]
+            C5["7C.5 Edge-Case Re-Grading"]
+        end
     end
 
-    subgraph "7.4 Edge Cases"
-        S7_4["7.4 Edge-Case Severity"]
-        S7_4_ec["Borderline findings<br/>Reclassification arguments"]
-    end
+    sc --> C1
+    sc --> C2
+    sc --> C3
+    sc --> C4
+    sc --> C5
 
-    subgraph "7.5 Final Triage Output"
-        S7_5["7.5 Final Triage Output"]
-        tf["triaged-findings.json"]
-        S7_5 --> tf
-    end
+    %% Phase inputs routed directly to lanes that need them
+    tm --> C2
+    scope --> C4
 
-    %% Input routing
-    vf --> S7_1
-    tr --> S7_1
-
-    %% Sequential flow
-    S7_1 --> S7_2 --> S7_3 --> S7_4 --> S7_5
-
-    %% Each step enriches the finding record
-    S7_1 -.->|impactCategory| S7_5
-    S7_2 -.->|likelihood, preconditions| S7_5
-    S7_3 -.->|platformSeverity| S7_5
-    S7_4 -.->|adjustments| S7_5
+    %% 7C outputs
+    C1 --> tf["triaged-findings.json"]
+    C3 --> tf
+    C4 --> tf
+    C5 --> tf
 
     subgraph "Downstream Consumers"
         out_tf["triaged-findings.json → 8.1, 9.1"]

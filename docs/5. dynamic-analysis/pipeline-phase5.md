@@ -1,4 +1,4 @@
-# Phase 5 — Dynamic Analysis Internal Pipeline
+# Phase 5 — Dynamic Analysis Pipeline
 
 ```mermaid
 graph TD
@@ -14,110 +14,132 @@ graph TD
         ui["untested-invariants.json"]
     end
 
-    subgraph "5.1 Unit & Integration Testing"
-        S5_1["5.1 Unit & Integration Testing"]
-        S5_1_1["5.1.1 PoC Templates"]
-        S5_1_2["5.1.2 Fork Testing Setup"]
-        S5_1_3["5.1.3 Coverage Analysis"]
-        S5_1_4["5.1.4 Property Assertions"]
-        S5_1_5["5.1.5 Mutation Testing"]
-        S5_1 --> S5_1_1 & S5_1_2 & S5_1_3 & S5_1_4 & S5_1_5
+    %% ───────────────────────────────────────
+    %% 5A — Automated Test Prep (unattended)
+    %% ───────────────────────────────────────
+    subgraph "5A — Automated Test Prep"
+        A1["5A.1 Existing Test Suite Execution"]
+        A2["5A.2 Automated Invariant Discovery"]
+        A3["5A.3 Differential Test Scaffold Generation"]
     end
 
-    subgraph "5.2 Fork Testing"
-        S5_2["5.2 Fork Testing"]
+    scope --> A1
+    fp --> A1
+    fp --> A2
+    tm --> A2
+    ui --> A2
+    fp --> A3
+    prov --> A3
+
+    A1 --> tp["test-prep.json"]
+    A2 --> tp
+    A3 --> tp
+
+    %% ───────────────────────────────────────
+    %% 5B — Semi-Automated Testing (auditor + tools)
+    %% ───────────────────────────────────────
+    subgraph "5B — Semi-Automated Testing"
+        B1["5B.1 Invariant Handler Scaffolding"]
+        B2["5B.2 Fuzzing Campaign Orchestration"]
+        B3["5B.3 Adversarial Mock Generation"]
+        B4["5B.4 Invariant Triage"]
+        B5["5B.5 Result Aggregation"]
     end
 
-    subgraph "5.3 Foundry Invariant Testing"
-        S5_3["5.3 Foundry Invariant Testing"]
+    tp --> B1
+    fp --> B1
+    inv --> B1
+    tp --> B2
+    tm --> B2
+    findings --> B2
+    tp --> B3
+    fp --> B3
+    tm --> B3
+    tp --> B4
+    tm --> B4
+
+    B1 --> tw["test-workspace.json"]
+    B2 --> tw
+    B3 --> tw
+    B4 --> tw
+
+    %% ───────────────────────────────────────
+    %% 5C — Manual Dynamic Analysis (auditor)
+    %% ───────────────────────────────────────
+    subgraph "5C — Manual Dynamic Analysis"
+        direction TB
+        subgraph "Core Testing Lanes"
+            C1["5C.1 Targeted Unit & Integration Tests"]
+            C2["5C.2 Fork Testing"]
+            C3["5C.3 Foundry Invariant Testing"]
+            C4["5C.4 Manual Invariant Discovery"]
+        end
+        subgraph "Deep Testing Lanes"
+            C5["5C.5 Deep Stateful Fuzzing"]
+            C6["5C.6 Differential Testing"]
+            C7["5C.7 Formal Verification"]
+        end
+        subgraph "Adversarial & Workflow"
+            C8["5C.8 Adversarial Harnesses"]
+            C9["5C.9 Invariant-Driven Workflow"]
+        end
     end
 
-    subgraph "5.4 Invariant Discovery"
-        S5_4["5.4 Invariant Discovery"]
-    end
+    tw --> C1
+    tw --> C2
+    tw --> C3
+    tw --> C4
+    tw --> C5
+    tw --> C6
+    tw --> C7
+    tw --> C8
 
-    subgraph "5.5 Deep Stateful Fuzzing"
-        S5_5["5.5 Deep Stateful Fuzzing<br/>(Echidna, Medusa, Ityfuzz)"]
-    end
+    %% Phase inputs routed directly to lanes that need them
+    findings --> C1
+    tm --> C1
+    ec --> C2
+    tm --> C2
+    ss --> C3
+    findings --> C3
+    tm --> C4
+    ss --> C5
+    findings --> C5
+    findings --> C7
+    tm --> C7
+    ec --> C8
+    tm --> C8
 
-    subgraph "5.6 Differential / Preview-vs-Execution"
-        S5_6["5.6 Differential Testing"]
-    end
+    %% All lanes feed 5C.9 aggregation
+    C1 --> C9
+    C2 --> C9
+    C3 --> C9
+    C4 --> C9
+    C5 --> C9
+    C6 --> C9
+    C7 --> C9
+    C8 --> C9
 
-    subgraph "5.7 Formal Verification"
-        S5_7["5.7 Formal Verification<br/>(Certora, Halmos, Kontrol)"]
-    end
-
-    subgraph "5.8 Adversarial Harnesses"
-        S5_8["5.8 Adversarial Harnesses"]
-    end
-
-    subgraph "5.9 Aggregation"
-        S5_9["5.9 Invariant-Driven Workflow<br/>(aggregation)"]
-        tr["test-results.json"]
-        S5_9 --> tr
-    end
-
-    %% Input routing
-    scope --> S5_1
-    fp --> S5_1
-    tm --> S5_1
-    findings --> S5_1
-
-    scope --> S5_2
-    fp --> S5_2
-    tm --> S5_2
-    ec --> S5_2
-
-    tm --> S5_3
-    fp --> S5_3
-    findings --> S5_3
-    ss --> S5_3
-
-    tm --> S5_4
-    fp --> S5_4
-    ui --> S5_4
-
-    tm --> S5_5
-    fp --> S5_5
-    findings --> S5_5
-    ss --> S5_5
-
-    fp --> S5_6
-    inv --> S5_6
-    prov --> S5_6
-    findings --> S5_6
-
-    tm --> S5_7
-    fp --> S5_7
-    findings --> S5_7
-
-    fp --> S5_8
-    tm --> S5_8
-    ec --> S5_8
-
-    %% All subphases feed 5.9
-    S5_1 --> S5_9
-    S5_2 --> S5_9
-    S5_3 --> S5_9
-    S5_4 --> S5_9
-    S5_5 --> S5_9
-    S5_6 --> S5_9
-    S5_7 --> S5_9
-    S5_8 --> S5_9
-
-    %% 5.9 also updates upstream files
-    S5_9 -.->|violations promote to| findings
-    S5_9 -.->|discovered invariants update| ui
+    %% 5C.9 feeds back to 5B.5
+    C9 --> B5
 
     subgraph "Phase 5 Outputs"
-        out_tr["test-results.json → 6.1, 7.1, 8.1"]
-        out_fb["findings.json updated<br/>(violations from tests)"]
+        tr["test-results.json"]
+        out_f["findings.json (updated)"]
+        out_ui["untested-invariants.json (updated)"]
     end
 
-    tr --> out_tr
+    B5 --> tr
+    B5 --> out_f
+    B5 --> out_ui
 
-    %% Feedback loop
+    subgraph "Downstream Consumers"
+        d_tr["test-results.json → 6.1, 7.1, 8.1"]
+        d_f["findings.json → 6.x (PoC seeds)"]
+    end
+
+    tr --> d_tr
+    out_f --> d_f
+
     feedback["Feedback → Phase 4<br/>(test violations needing<br/>manual confirmation)"]
-    S5_9 -.-> feedback
+    B5 -.-> feedback
 ```

@@ -1,4 +1,4 @@
-# Phase 4 — Manual Review Internal Pipeline
+# Phase 4 — Review Pipeline
 
 ```mermaid
 graph TD
@@ -16,117 +16,152 @@ graph TD
         tp["target-profile.json"]
     end
 
-    subgraph "Manual Review Lanes"
-        S4_1["4.1 Value-Flow Tracing"]
-        S4_2["4.2 Accounting Review"]
-        S4_3["4.3 Authorization Review"]
-        S4_4["4.4 External Dependency Review"]
-        S4_5["4.5 Economic / Game-Theoretic"]
-        S4_6["4.6 Lifecycle & State Review"]
-        S4_7["4.7 Upgradeability Review"]
-        S4_8["4.8 Async Composition Analysis"]
-        S4_9["4.9 Differential Review"]
-        S4_10["4.10 Attack-Driven Analysis"]
-        S4_11["4.11 Off-Chain Operator Review"]
-        S4_12["4.12 MEV / Sequencing / Ordering"]
-        S4_13["4.13 Gas / DoS / Scalability"]
-        S4_14["4.14 Coverage-Gap Review"]
+    %% ───────────────────────────────────────
+    %% 4A — Automated Review Prep (unattended)
+    %% ───────────────────────────────────────
+    subgraph "4A — Automated Review Prep"
+        A1["4A.1 Transfer Site Mapping"]
+        A2["4A.2 Auth Surface Extraction"]
+        A3["4A.3 Dependency CVE Scan"]
+        A4["4A.4 Upgradeability Safety Check"]
+        A5["4A.5 Gas/DoS Pattern Scan"]
     end
 
-    %% Input routing to lanes
-    vf --> S4_1
-    tm --> S4_1
-    inv --> S4_1
-    tri --> S4_1
+    fp --> A1
+    vf --> A1
+    fp --> A2
+    act --> A2
+    as --> A3
+    fp --> A3
+    fp --> A4
+    scope --> A4
+    fp --> A5
 
-    vf --> S4_2
-    fp --> S4_2
-    tm --> S4_2
-    inv --> S4_2
-    tri --> S4_2
+    A1 --> rp["review-prep.json"]
+    A2 --> rp
+    A3 --> rp
+    A4 --> rp
+    A5 --> rp
 
-    act --> S4_3
-    fp --> S4_3
-    tm --> S4_3
-    inv --> S4_3
-    tri --> S4_3
+    %% ───────────────────────────────────────
+    %% 4B — Semi-Automated Analysis (auditor + tools)
+    %% ───────────────────────────────────────
+    subgraph "4B — Semi-Automated Analysis"
+        B1["4B.1 Accounting Equation Extraction"]
+        B2["4B.2 Differential Review Prep"]
+        B3["4B.3 MEV Surface Detection"]
+        B4["4B.4 Coverage-Gap Aggregation"]
+        B5["4B.5 Fuzz Scaffold Generation"]
+        B6["4B.6 Attack Checklist Generation"]
+        B7["4B.7 Off-Chain Actor Mapping"]
+    end
 
-    as --> S4_4
-    fp --> S4_4
-    tm --> S4_4
-    tri --> S4_4
+    rp --> B1
+    vf --> B1
+    inv --> B1
+    rp --> B2
+    prov --> B2
+    tp --> B2
+    rp --> B3
+    tm --> B3
+    tri --> B4
+    tm --> B4
+    as --> B4
+    rp --> B5
+    inv --> B5
+    rp --> B6
+    tm --> B6
+    tp --> B6
+    rp --> B7
+    act --> B7
 
-    fp --> S4_5
-    as --> S4_5
-    vf --> S4_5
-    tm --> S4_5
-    inv --> S4_5
-    recon --> S4_5
+    B1 --> rw["review-workspace.json"]
+    B2 --> rw
+    B3 --> rw
+    B4 --> rw
+    B5 --> rw
+    B6 --> rw
+    B7 --> rw
 
-    fp --> S4_6
-    tm --> S4_6
-    inv --> S4_6
+    %% ───────────────────────────────────────
+    %% 4C — Manual Code Review (auditor)
+    %% ───────────────────────────────────────
+    subgraph "4C — Manual Code Review"
+        direction TB
+        subgraph "Primary Lanes"
+            C1["4C.1 Value-Flow Tracing"]
+            C2["4C.2 Accounting Review"]
+            C3["4C.3 Authorization Review"]
+            C4["4C.4 External Dependency Review"]
+        end
+        subgraph "Structural Lanes"
+            C5["4C.5 Economic / Game-Theoretic"]
+            C6["4C.6 Lifecycle & State Review"]
+            C7["4C.7 Upgradeability Review"]
+            C8["4C.8 Async Composition"]
+        end
+        subgraph "Cross-Cutting Lanes"
+            C9["4C.9 Differential Review"]
+            C10["4C.10 Attack-Driven Analysis"]
+            C11["4C.11 Off-Chain Operator Review"]
+            C12["4C.12 MEV / Sequencing"]
+            C13["4C.13 Gas / DoS / Scalability"]
+            C14["4C.14 Coverage-Gap Review"]
+        end
+    end
 
-    fp --> S4_7
-    act --> S4_7
-    tm --> S4_7
-    inv --> S4_7
-    scope --> S4_7
+    rw --> C1
+    rw --> C2
+    rw --> C3
+    rw --> C4
+    rw --> C5
+    rw --> C6
+    rw --> C7
+    rw --> C8
+    rw --> C9
+    rw --> C10
+    rw --> C11
+    rw --> C12
+    rw --> C13
+    rw --> C14
 
-    as --> S4_8
-    fp --> S4_8
-    tm --> S4_8
-
-    as --> S4_9
-    fp --> S4_9
-    prov --> S4_9
-    tp --> S4_9
-
-    fp --> S4_10
-    as --> S4_10
-    tp --> S4_10
-    tm --> S4_10
-
-    act --> S4_11
-    tm --> S4_11
-
-    fp --> S4_12
-    tm --> S4_12
-
-    fp --> S4_13
-    tm --> S4_13
-
-    as --> S4_14
-    tm --> S4_14
-    tri --> S4_14
+    %% Phase inputs routed directly to lanes that need them
+    vf --> C1
+    tm --> C1
+    vf --> C2
+    tm --> C5
+    recon --> C5
+    tm --> C6
+    tm --> C8
+    as --> C8
+    fp --> C12
+    fp --> C13
 
     subgraph "Phase 4 Outputs"
-        findings["findings.json<br/>(all lanes append)"]
+        findings["findings.json"]
         ss["suspicious-sites.json"]
         ec["exploit-candidates.json"]
         ui["untested-invariants.json"]
     end
 
-    %% All lanes → findings.json
-    S4_1 --> findings
-    S4_2 --> findings
-    S4_3 --> findings
-    S4_4 --> findings
-    S4_5 --> findings
-    S4_6 --> findings
-    S4_7 --> findings
-    S4_8 --> findings
-    S4_9 --> findings
-    S4_10 --> findings
-    S4_11 --> findings
-    S4_12 --> findings
-    S4_13 --> findings
-    S4_14 --> findings
+    C1 --> findings
+    C2 --> findings
+    C3 --> findings
+    C4 --> findings
+    C5 --> findings
+    C6 --> findings
+    C7 --> findings
+    C8 --> findings
+    C9 --> findings
+    C10 --> findings
+    C11 --> findings
+    C12 --> findings
+    C13 --> findings
+    C14 --> findings
 
-    %% 4.14 produces supplementary outputs
-    S4_14 --> ss
-    S4_14 --> ec
-    S4_14 --> ui
+    C14 --> ss
+    C14 --> ec
+    C14 --> ui
 
     subgraph "Downstream Consumers"
         out_f["findings.json → 5.x, 6.1"]
@@ -140,7 +175,6 @@ graph TD
     ec --> out_ec
     ui --> out_ui
 
-    %% Feedback loop from Phase 5
     feedback["Phase 5 test violations<br/>feed back into findings.json"]
     feedback -.->|feedback loop| findings
 ```
