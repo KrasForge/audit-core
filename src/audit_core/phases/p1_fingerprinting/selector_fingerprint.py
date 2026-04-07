@@ -169,6 +169,49 @@ def _resolve_selector_4byte_directory(
         return []
 
 
+def _resolve_selector_openchain(
+    selector: str, repo: Path,
+) -> list[str]:
+    """Resolve a selector via openchain.xyz API."""
+    url = (
+        f"https://api.openchain.xyz/signature-database/v1/lookup"
+        f"?function=0x{selector}"
+    )
+    result = run(["curl", "-sf", url], cwd=repo, timeout=10)
+    if result.returncode != 0 or not result.stdout:
+        return []
+    try:
+        data = json.loads(result.stdout)
+        fn_results = data.get("result", {}).get("function", {}).get(
+            f"0x{selector}", []
+        )
+        if isinstance(fn_results, list):
+            return [r.get("name", "") for r in fn_results if r.get("name")]
+        return []
+    except (json.JSONDecodeError, KeyError, TypeError):
+        return []
+
+
+def _resolve_selector_etherface(
+    selector: str, repo: Path,
+) -> list[str]:
+    """Resolve a selector via etherface API."""
+    url = (
+        f"https://api.etherface.io/v1/signatures/hash/function/"
+        f"{selector}/1"
+    )
+    result = run(["curl", "-sf", url], cwd=repo, timeout=10)
+    if result.returncode != 0 or not result.stdout:
+        return []
+    try:
+        data = json.loads(result.stdout)
+        if isinstance(data, list):
+            return [r.get("text", "") for r in data if r.get("text")]
+        return []
+    except (json.JSONDecodeError, KeyError, TypeError):
+        return []
+
+
 def resolve_selectors_offline(
     selectors: list[str],
 ) -> dict[str, list[str]]:
@@ -352,6 +395,12 @@ def run_selector_fingerprint(
 
                 if not sigs and has_curl:
                     sigs = _resolve_selector_4byte_directory(sel, repo)
+
+                if not sigs and has_curl:
+                    sigs = _resolve_selector_openchain(sel, repo)
+
+                if not sigs and has_curl:
+                    sigs = _resolve_selector_etherface(sel, repo)
 
                 source = "offline"
                 if sel not in offline:

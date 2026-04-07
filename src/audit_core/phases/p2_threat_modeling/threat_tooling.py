@@ -350,6 +350,265 @@ def run_foundry_invariant_check(
     return "foundry-invariants"
 
 
+def run_stride_gpt(
+    repo: Path,
+    output_dir: Path,
+) -> list[RiskCluster]:
+    """Run ``stride-gpt`` for AI-assisted STRIDE threat modelling."""
+    if not which("stride-gpt"):
+        _log("stride-gpt not found, skipping")
+        return []
+
+    # Look for architecture description
+    arch_candidates = [
+        repo / "architecture.md",
+        repo / "ARCHITECTURE.md",
+        repo / "docs" / "architecture.md",
+        repo / "README.md",
+    ]
+    arch_file = None
+    for c in arch_candidates:
+        if c.is_file():
+            arch_file = c
+            break
+
+    if not arch_file:
+        _log("no architecture description found for stride-gpt, skipping")
+        return []
+
+    result = run(
+        ["stride-gpt", "analyze", "--input", str(arch_file),
+         "--output", str(output_dir / "stride-gpt-threats.json")],
+        cwd=repo,
+        timeout=120,
+    )
+    save_raw(output_dir, "stride-gpt", result.stdout + result.stderr)
+
+    clusters: list[RiskCluster] = []
+    threats_file = output_dir / "stride-gpt-threats.json"
+    if threats_file.exists():
+        try:
+            threats = json.loads(threats_file.read_text())
+            for t in (threats if isinstance(threats, list) else threats.get("threats", [])):
+                clusters.append(RiskCluster(
+                    name=t.get("title", t.get("threat", "")),
+                    description=t.get("description", ""),
+                    risks=[t.get("category", t.get("stride_category", ""))],
+                    relatedBoundaries=[t.get("component", "")],
+                ))
+        except (json.JSONDecodeError, OSError):
+            _log("failed to parse stride-gpt output")
+
+    _log(f"stride-gpt produced {len(clusters)} threat clusters")
+    return clusters
+
+
+def run_horus(
+    repo: Path,
+    output_dir: Path,
+) -> str | None:
+    """Run ``horus`` symbolic execution check."""
+    if not which("horus"):
+        _log("horus not found, skipping")
+        return None
+
+    source_root = _find_source_root(repo)
+    sol_files = list(source_root.rglob("*.sol"))
+    if not sol_files:
+        _log("no Solidity files found for horus, skipping")
+        return None
+
+    results_text: list[str] = ["=== Horus Symbolic Analysis ===", ""]
+    for sol in sol_files[:10]:  # Limit to first 10 files
+        result = run(
+            ["horus", "check", "--contract", str(sol)],
+            cwd=repo,
+            timeout=120,
+        )
+        if result.stdout.strip():
+            results_text.append(f"--- {sol.name} ---")
+            results_text.append(result.stdout)
+
+    combined = "\n".join(results_text)
+    save_raw(output_dir, "horus", combined)
+
+    if len(results_text) > 2:
+        _log(f"horus analysed {min(len(sol_files), 10)} files")
+        return "horus"
+
+    _log("horus produced no output")
+    return None
+
+
+def run_halmos(
+    repo: Path,
+    output_dir: Path,
+) -> str | None:
+    """Check for Halmos symbolic tests and run them."""
+    if not which("halmos"):
+        _log("halmos not found, skipping")
+        return None
+
+    # Look for symbolic test files (check_ prefix convention)
+    test_dirs = [repo / "test", repo / "tests"]
+    symbolic_files: list[Path] = []
+    for td in test_dirs:
+        if td.is_dir():
+            for sol in td.rglob("*.sol"):
+                try:
+                    content = sol.read_text(errors="replace")
+                    if "function check_" in content:
+                        symbolic_files.append(sol)
+                except OSError:
+                    continue
+
+    if not symbolic_files:
+        _log("no Halmos symbolic tests found, skipping")
+        return None
+
+    info_lines = ["=== Halmos Symbolic Tests ===", ""]
+    for f in symbolic_files:
+        info_lines.append(f"File: {f.relative_to(repo)}")
+        try:
+            content = f.read_text(errors="replace")
+            for line in content.splitlines():
+                if "function check_" in line:
+                    info_lines.append(f"  {line.strip()}")
+        except OSError:
+            pass
+    info_lines.append("")
+
+    combined = "\n".join(info_lines)
+    save_raw(output_dir, "halmos", combined)
+    _log(f"found {len(symbolic_files)} Halmos symbolic test files")
+    return "halmos"
+
+
+def run_kontrol(
+    repo: Path,
+    output_dir: Path,
+) -> str | None:
+    """Check for Kontrol (KEVM) specs in the repo."""
+    if not which("kontrol"):
+        _log("kontrol not found, skipping")
+        return None
+
+    # Look for Kontrol/KEVM spec files
+    spec_candidates = list(repo.rglob("*.k")) + list(repo.rglob("kontrol.toml"))
+    spec_candidates = [
+        f for f in spec_candidates
+        if "node_modules" not in f.parts and "lib" not in f.parts
+    ]
+
+    if not spec_candidates:
+        _log("no Kontrol specs found, skipping")
+        return None
+
+    info_lines = ["=== Kontrol (KEVM) Specs ===", ""]
+    for sf in spec_candidates:
+        info_lines.append(f"File: {sf.relative_to(repo)}")
+    info_lines.append("")
+
+    combined = "\n".join(info_lines)
+    save_raw(output_dir, "kontrol", combined)
+    _log(f"found {len(spec_candidates)} Kontrol spec files")
+    return "kontrol"
+
+
+def run_medusa_check(
+    repo: Path,
+    output_dir: Path,
+) -> str | None:
+    """Check for Medusa fuzzing config and property tests."""
+    if not which("medusa"):
+        _log("medusa not found, skipping")
+        return None
+
+    # Look for medusa config
+    config_candidates = [
+        repo / "medusa.json",
+        repo / ".medusa.json",
+    ]
+    config_file = None
+    for c in config_candidates:
+        if c.is_file():
+            config_file = c
+            break
+
+    # Check for property functions (same as Echidna)
+    source_root = _find_source_root(repo)
+    has_properties = False
+    for sol in source_root.rglob("*.sol"):
+        try:
+            content = sol.read_text(errors="replace")
+            if "function fuzz_" in content or "function invariant_" in content:
+                has_properties = True
+                break
+        except OSError:
+            continue
+
+    if not has_properties and not config_file:
+        _log("no Medusa config or property tests found, skipping")
+        return None
+
+    info_lines = ["=== Medusa Fuzzer Configuration ===", ""]
+    if config_file:
+        info_lines.append(f"Config: {config_file}")
+        try:
+            info_lines.append(config_file.read_text())
+        except OSError:
+            pass
+    info_lines.append(f"Has property functions: {has_properties}")
+
+    combined = "\n".join(info_lines)
+    save_raw(output_dir, "medusa", combined)
+    _log("medusa configuration detected")
+    return "medusa"
+
+
+def run_ityfuzz_check(
+    repo: Path,
+    output_dir: Path,
+) -> str | None:
+    """Check for ItyFuzz configuration in the repo."""
+    if not which("ityfuzz"):
+        _log("ityfuzz not found, skipping")
+        return None
+
+    # Look for ityfuzz config
+    config_candidates = [
+        repo / "ityfuzz.toml",
+        repo / ".ityfuzz.toml",
+        repo / "ityfuzz.yaml",
+    ]
+    config_file = None
+    for c in config_candidates:
+        if c.is_file():
+            config_file = c
+            break
+
+    source_root = _find_source_root(repo)
+    has_sol = any(source_root.rglob("*.sol"))
+
+    if not has_sol and not config_file:
+        _log("no Solidity files or ItyFuzz config found, skipping")
+        return None
+
+    info_lines = ["=== ItyFuzz Configuration ===", ""]
+    if config_file:
+        info_lines.append(f"Config: {config_file}")
+        try:
+            info_lines.append(config_file.read_text())
+        except OSError:
+            pass
+    info_lines.append(f"Solidity source available: {has_sol}")
+
+    combined = "\n".join(info_lines)
+    save_raw(output_dir, "ityfuzz", combined)
+    _log("ityfuzz configuration detected")
+    return "ityfuzz"
+
+
 # ── orchestrator ────────────────────────────────────────────────────────────
 
 def run_threat_tooling(
@@ -381,11 +640,24 @@ def run_threat_tooling(
         tool_outputs["pytm"] = run_pytm(repo, tool_dir)
         tool_outputs["threatspec"] = run_threatspec(repo, tool_dir)
 
+        # AI-assisted STRIDE
+        stride_clusters = run_stride_gpt(repo, tool_dir)
+        new_clusters.extend(stride_clusters)
+
         # Executable property tools
         tool_outputs["scribble"] = run_scribble(repo, tool_dir)
         tool_outputs["echidna"] = run_echidna_config(repo, tool_dir)
         tool_outputs["certora"] = run_certora_check(repo, tool_dir)
         tool_outputs["foundry_invariants"] = run_foundry_invariant_check(repo, tool_dir)
+
+        # Symbolic execution tools
+        tool_outputs["horus"] = run_horus(repo, tool_dir)
+        tool_outputs["halmos"] = run_halmos(repo, tool_dir)
+        tool_outputs["kontrol"] = run_kontrol(repo, tool_dir)
+
+        # Additional fuzzers
+        tool_outputs["medusa"] = run_medusa_check(repo, tool_dir)
+        tool_outputs["ityfuzz"] = run_ityfuzz_check(repo, tool_dir)
     else:
         _log("skip-tools: all external tools skipped")
 

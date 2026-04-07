@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
+from unittest.mock import patch as mock_patch
 
 import pytest
 
@@ -15,9 +17,13 @@ from audit_core.models import (
     ThreatModel,
 )
 from audit_core.phases.p2_threat_modeling.spec_reconstruction import (
+    _check_bulloak_spec_coverage,
+    _check_scribble_spec_coverage,
     _detect_spec_drift,
     _extract_invariants,
     _match_flow_specs,
+    _run_bulloak_check,
+    _run_scribble_docgen,
     run_spec_reconstruction,
 )
 
@@ -278,6 +284,163 @@ class TestRunSpecReconstruction:
         assert isinstance(d["authorization"], list)
         assert isinstance(d["lifecycle"], list)
         assert isinstance(d["economic"], list)
+
+
+MOD = "audit_core.phases.p2_threat_modeling.spec_reconstruction"
+
+
+# ── _run_scribble_docgen ──────────────────────────────────────────────────
+
+
+class TestRunScribbleDocgen:
+    @mock_patch(f"{MOD}.which", return_value=None)
+    def test_not_installed(self, mock_which, tmp_path):
+        result = _run_scribble_docgen(tmp_path, tmp_path)
+        assert result == []
+
+    @mock_patch(f"{MOD}.which", return_value="/usr/bin/scribble")
+    def test_no_annotations(self, mock_which, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Vault.sol").write_text("contract Vault {}")
+        result = _run_scribble_docgen(tmp_path, tmp_path)
+        assert result == []
+
+    @mock_patch(f"{MOD}.run")
+    @mock_patch(f"{MOD}.which", return_value="/usr/bin/scribble")
+    def test_with_annotations(self, mock_which, mock_run, tmp_path):
+        mock_run.return_value = subprocess.CompletedProcess([], 0, stdout="{}", stderr="")
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Vault.sol").write_text("/// #invariant totalSupply > 0\ncontract Vault {}")
+        result = _run_scribble_docgen(tmp_path, tmp_path)
+        assert len(result) >= 1
+        assert any("#invariant" in r for r in result)
+
+
+# ── _check_scribble_spec_coverage ─────────────────────────────────────────
+
+
+class TestCheckScribbleSpecCoverage:
+    def test_empty(self):
+        assert _check_scribble_spec_coverage([], []) == []
+
+    def test_no_flow_specs(self):
+        assert _check_scribble_spec_coverage(["Vault.sol: #invariant x"], []) == []
+
+    def test_matching_annotations(self):
+        annotations = ["Vault.sol: #invariant deposit > 0"]
+        specs = [FlowSpec(flow="deposit")]
+        result = _check_scribble_spec_coverage(annotations, specs)
+        assert len(result) == 0  # deposit is in annotations
+
+    def test_missing_annotations(self):
+        annotations = ["Vault.sol: #invariant something"]
+        specs = [FlowSpec(flow="deposit"), FlowSpec(flow="withdraw")]
+        result = _check_scribble_spec_coverage(annotations, specs)
+        # Both deposit and withdraw missing from annotations
+        assert len(result) >= 1
+        assert all(f.layer == "scribble annotations vs flow specs" for f in result)
+
+    def test_severity_is_low(self):
+        specs = [FlowSpec(flow="deposit")]
+        result = _check_scribble_spec_coverage([], specs)
+        assert all(f.severity == "low" for f in result)
+
+
+# ── _run_bulloak_check ────────────────────────────────────────────────────
+
+
+class TestRunBulloakCheck:
+    @mock_patch(f"{MOD}.which", return_value=None)
+    def test_not_installed(self, mock_which, tmp_path):
+        result = _run_bulloak_check(tmp_path, tmp_path)
+        assert result == []
+
+    @mock_patch(f"{MOD}.which", return_value="/usr/bin/bulloak")
+    def test_no_tree_files(self, mock_which, tmp_path):
+        result = _run_bulloak_check(tmp_path, tmp_path)
+        assert result == []
+
+    @mock_patch(f"{MOD}.run")
+    @mock_patch(f"{MOD}.which", return_value="/usr/bin/bulloak")
+    def test_with_tree_files(self, mock_which, mock_run, tmp_path):
+        mock_run.return_value = subprocess.CompletedProcess(
+            [], 0,
+            stdout="missing: test_deposit_reverts_when_paused",
+            stderr="",
+        )
+        test_dir = tmp_path / "test"
+        test_dir.mkdir()
+        (test_dir / "deposit.tree").write_text("├── when paused\n│   └── it should revert")
+        result = _run_bulloak_check(tmp_path, tmp_path)
+        assert len(result) >= 1
+
+    @mock_patch(f"{MOD}.run")
+    @mock_patch(f"{MOD}.which", return_value="/usr/bin/bulloak")
+    def test_no_missing_branches(self, mock_which, mock_run, tmp_path):
+        mock_run.return_value = subprocess.CompletedProcess([], 0, stdout="all good", stderr="")
+        test_dir = tmp_path / "test"
+        test_dir.mkdir()
+        (test_dir / "deposit.tree").write_text("├── ok")
+        result = _run_bulloak_check(tmp_path, tmp_path)
+        assert result == []
+
+    @mock_patch(f"{MOD}.which", return_value="/usr/bin/bulloak")
+    def test_node_modules_excluded(self, mock_which, tmp_path):
+        nm = tmp_path / "node_modules" / "dep"
+        nm.mkdir(parents=True)
+        (nm / "test.tree").write_text("├── branch")
+        result = _run_bulloak_check(tmp_path, tmp_path)
+        assert result == []
+
+
+# ── _check_bulloak_spec_coverage ──────────────────────────────────────────
+
+
+class TestCheckBulloakSpecCoverage:
+    def test_empty(self):
+        assert _check_bulloak_spec_coverage([], []) == []
+
+    def test_with_missing_branches(self):
+        missing = ["missing: test_deposit_reverts", "missing: test_withdraw"]
+        specs = [FlowSpec(flow="deposit")]
+        result = _check_bulloak_spec_coverage(missing, specs)
+        assert len(result) == 2
+        assert all(f.severity == "medium" for f in result)
+        assert all("missing" in f.actual.lower() for f in result)
+
+
+# ── orchestrator with skip_tools ──────────────────────────────────────────
+
+
+class TestSpecReconstructionNewFeatures:
+    def test_skip_tools(self, tmp_path):
+        tm, inv = run_spec_reconstruction(
+            tmp_path, {}, {}, {}, {}, {},
+            output_dir=tmp_path, skip_tools=True,
+        )
+        assert isinstance(tm, ThreatModel)
+        assert isinstance(inv, Invariants)
+
+    @mock_patch(f"{MOD}._run_bulloak_check", return_value=[])
+    @mock_patch(f"{MOD}._run_scribble_docgen", return_value=[])
+    def test_tools_called_when_not_skipped(self, mock_scribble, mock_bulloak, tmp_path):
+        run_spec_reconstruction(
+            tmp_path, {}, {}, {}, {}, {},
+            output_dir=tmp_path, skip_tools=False,
+        )
+        mock_scribble.assert_called_once()
+        mock_bulloak.assert_called_once()
+
+    @mock_patch(f"{MOD}._run_bulloak_check", return_value=["missing: test_x"])
+    @mock_patch(f"{MOD}._run_scribble_docgen", return_value=[])
+    def test_bulloak_findings_added(self, mock_scribble, mock_bulloak, tmp_path):
+        tm, _ = run_spec_reconstruction(
+            tmp_path, {}, {}, {}, {}, {},
+            output_dir=tmp_path, skip_tools=False,
+        )
+        assert any("bulloak" in f.layer.lower() for f in tm.specDriftFindings)
 
 
 # ── CLI ────────────────────────────────────────────────────────────────────

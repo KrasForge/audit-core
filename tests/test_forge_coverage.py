@@ -14,6 +14,8 @@ from audit_core.phases.p1_fingerprinting.forge_coverage import (
     find_untested_critical_paths,
     find_untested_privileged_functions,
     parse_forge_coverage,
+    parse_lcov_to_records,
+    records_to_test_coverage,
     run_forge_coverage,
 )
 
@@ -397,6 +399,184 @@ class TestModelSerialization:
         assert d["lowBranchCoverage"][0]["contract"] == "B.sol"
         assert d["lowBranchCoverage"][0]["statement"] == 80.0
         assert d["adversarialTestsExist"] is True
+
+
+# ── LCOV parser tests ───────────────────────────────────────────────────────
+
+
+SAMPLE_LCOV = """\
+TN:
+SF:src/Vault.sol
+FN:10,deposit
+FN:20,withdraw
+FNDA:5,deposit
+FNDA:0,withdraw
+FNF:2
+FNH:1
+DA:10,5
+DA:11,5
+DA:12,5
+DA:13,5
+DA:14,5
+DA:15,5
+DA:20,0
+LF:7
+LH:6
+BRF:4
+BRH:2
+end_of_record
+TN:
+SF:src/Token.sol
+FN:5,transfer
+FN:15,approve
+FNDA:10,transfer
+FNDA:8,approve
+FNF:2
+FNH:2
+DA:5,10
+DA:6,10
+DA:15,8
+DA:16,8
+LF:4
+LH:4
+BRF:2
+BRH:2
+end_of_record
+TN:
+SF:src/Strategy.sol
+FN:10,execute
+FNDA:0,execute
+FNF:1
+FNH:0
+DA:10,0
+DA:11,0
+DA:12,0
+LF:3
+LH:0
+BRF:2
+BRH:0
+end_of_record
+"""
+
+
+class TestParseLcovToRecords:
+    def test_basic_parse(self):
+        records = parse_lcov_to_records(SAMPLE_LCOV)
+        assert len(records) == 3
+
+    def test_file_names(self):
+        records = parse_lcov_to_records(SAMPLE_LCOV)
+        files = [r["file"] for r in records]
+        assert "src/Vault.sol" in files
+        assert "src/Token.sol" in files
+        assert "src/Strategy.sol" in files
+
+    def test_vault_percentages(self):
+        records = parse_lcov_to_records(SAMPLE_LCOV)
+        vault = next(r for r in records if r["file"] == "src/Vault.sol")
+        # LH=6, LF=7 → 85.71%
+        assert vault["line"] == 85.71
+        assert vault["statement"] == 85.71  # same as line for LCOV
+        # BRH=2, BRF=4 → 50.0%
+        assert vault["branch"] == 50.0
+        # FNH=1, FNF=2 → 50.0%
+        assert vault["function"] == 50.0
+
+    def test_full_coverage(self):
+        records = parse_lcov_to_records(SAMPLE_LCOV)
+        token = next(r for r in records if r["file"] == "src/Token.sol")
+        assert token["line"] == 100.0
+        assert token["branch"] == 100.0
+        assert token["function"] == 100.0
+
+    def test_zero_coverage(self):
+        records = parse_lcov_to_records(SAMPLE_LCOV)
+        strategy = next(r for r in records if r["file"] == "src/Strategy.sol")
+        assert strategy["line"] == 0.0
+        assert strategy["branch"] == 0.0
+        assert strategy["function"] == 0.0
+
+    def test_empty_input(self):
+        assert parse_lcov_to_records("") == []
+
+    def test_no_end_of_record(self):
+        assert parse_lcov_to_records("some random text") == []
+
+    def test_single_file(self):
+        lcov = "TN:\nSF:src/A.sol\nLF:10\nLH:8\nFNF:2\nFNH:2\nBRF:4\nBRH:3\nend_of_record\n"
+        records = parse_lcov_to_records(lcov)
+        assert len(records) == 1
+        assert records[0]["file"] == "src/A.sol"
+        assert records[0]["line"] == 80.0
+        assert records[0]["function"] == 100.0
+        assert records[0]["branch"] == 75.0
+
+    def test_missing_branch_records(self):
+        lcov = "TN:\nSF:src/A.sol\nLF:10\nLH:10\nFNF:1\nFNH:1\nend_of_record\n"
+        records = parse_lcov_to_records(lcov)
+        assert len(records) == 1
+        assert records[0]["branch"] == 0.0  # no BRF/BRH → 0%
+        assert records[0]["line"] == 100.0
+
+    def test_zero_lf(self):
+        """File with no instrumentable lines."""
+        lcov = "TN:\nSF:src/Empty.sol\nLF:0\nLH:0\nFNF:0\nFNH:0\nBRF:0\nBRH:0\nend_of_record\n"
+        records = parse_lcov_to_records(lcov)
+        assert len(records) == 1
+        assert records[0]["line"] == 0.0
+        assert records[0]["function"] == 0.0
+
+    def test_classifiers_work_on_lcov_records(self):
+        """LCOV records work with existing classify_* functions."""
+        records = parse_lcov_to_records(SAMPLE_LCOV)
+        zero = classify_zero_coverage(records)
+        assert "src/Strategy.sol" in zero
+        assert "src/Vault.sol" not in zero
+
+        low = classify_low_branch(records)
+        contracts = [e.contract for e in low]
+        # Strategy has 0% (goes to zero, not low_branch)
+        assert "src/Strategy.sol" not in contracts
+        # Vault has exactly 50% (threshold is <50, so not included)
+        assert "src/Vault.sol" not in contracts
+
+
+# ── records_to_test_coverage tests ──────────────────────────────────────────
+
+
+class TestRecordsToTestCoverage:
+    def test_basic_conversion(self):
+        records = parse_lcov_to_records(SAMPLE_LCOV)
+        cov, zero_cov, low_branch = records_to_test_coverage(records)
+        assert cov.linePercent > 0
+        assert "src/Strategy.sol" in zero_cov
+        assert "src/Strategy.sol" in low_branch
+
+    def test_empty_records(self):
+        cov, zero_cov, low_branch = records_to_test_coverage([])
+        assert cov.linePercent == 0.0
+        assert zero_cov == []
+        assert low_branch == []
+
+    def test_single_full_coverage(self):
+        records = [{"file": "A.sol", "line": 100.0, "statement": 100.0,
+                     "branch": 100.0, "function": 100.0}]
+        cov, zero_cov, low_branch = records_to_test_coverage(records)
+        assert cov.linePercent == 100.0
+        assert zero_cov == []
+        assert low_branch == []
+
+    def test_averages_across_files(self):
+        records = [
+            {"file": "A.sol", "line": 80.0, "statement": 80.0,
+             "branch": 60.0, "function": 100.0},
+            {"file": "B.sol", "line": 40.0, "statement": 40.0,
+             "branch": 20.0, "function": 50.0},
+        ]
+        cov, _, _ = records_to_test_coverage(records)
+        assert cov.linePercent == 60.0
+        assert cov.branchPercent == 40.0
+        assert cov.functionPercent == 75.0
 
     def test_attack_surface_includes_coverage(self):
         from audit_core.models import AttackSurface

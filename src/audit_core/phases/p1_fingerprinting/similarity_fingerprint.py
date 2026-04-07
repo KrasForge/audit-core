@@ -479,6 +479,47 @@ def score_confidence(
     return 0.1 if clone_of else 0.0
 
 
+# ── diffyscan (deployed vs source comparison) ──────────────────────────────
+
+
+def _run_diffyscan(
+    repo: Path, address: str, contract_path: str,
+    rpc_url: str, output_dir: Path | None,
+) -> str:
+    """Run ``diffyscan`` to compare deployed bytecode against local source.
+
+    Returns raw output string.
+    """
+    if not which("diffyscan"):
+        _log("diffyscan not found — skipping")
+        return ""
+    _log(f"diffyscan {address} vs {contract_path}")
+
+    # Build a temporary config
+    import tempfile
+    config = {
+        "contracts": {address: contract_path},
+        "rpc_url": rpc_url,
+    }
+    with tempfile.NamedTemporaryFile(
+        mode="w", suffix=".json", delete=False, dir=str(repo),
+    ) as f:
+        json.dump(config, f)
+        config_path = f.name
+
+    try:
+        result = run(
+            ["diffyscan", "--config", config_path],
+            cwd=repo,
+            timeout=120,
+        )
+        raw = (result.stdout or "") + (result.stderr or "")
+        save_raw(output_dir, f"diffyscan-{address[:10]}", raw)
+        return raw
+    finally:
+        Path(config_path).unlink(missing_ok=True)
+
+
 # ── orchestrator ────────────────────────────────────────────────────────────
 
 
@@ -504,6 +545,7 @@ def run_similarity_fingerprint(
     default_rpc = rpc_endpoints[0] if rpc_endpoints else ""
     has_cast = not skip_tools and which("cast")
     has_slither = not skip_tools and which("slither-simil")
+    has_diffyscan = not skip_tools and which("diffyscan")
 
     # Build local artefact registry for cross-comparison
     registry = _build_local_registry(repo)
@@ -608,6 +650,13 @@ def run_similarity_fingerprint(
                         sf.source = "etherscan"
                     sf.notes = (
                         f"Etherscan: {etherscan_data.get('ContractName', '')}"
+                    )
+
+                # Diffyscan — compare deployed vs local source
+                if has_diffyscan and default_rpc and sol_sources:
+                    _run_diffyscan(
+                        repo, address, str(sol_sources[0]),
+                        default_rpc, output_dir,
                     )
         else:
             # No bytecode available — use selector overlap only

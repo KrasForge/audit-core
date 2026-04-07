@@ -12,13 +12,161 @@ from __future__ import annotations
 from pathlib import Path
 
 from audit_core.models import EnvironmentAssumption, ThreatModel
-from audit_core.runner import log, save_raw
+from audit_core.runner import log, save_raw, which
 
 PHASE = "2.1.3"
 
 
 def _log(msg: str) -> None:
     log(PHASE, msg)
+
+
+# ── weird-erc20 token behaviour checklist ─────────────────────────────────
+
+_WEIRD_ERC20_BEHAVIOURS: list[tuple[str, str, str]] = [
+    # (behaviour, assumption, breakage consequence)
+    (
+        "fee-on-transfer",
+        "ERC-20 tokens do not charge fee on transfer",
+        "Accounting mismatch — actual received ≠ amount sent",
+    ),
+    (
+        "rebasing",
+        "ERC-20 token balances do not change between transactions",
+        "Phantom gains or losses in protocol accounting",
+    ),
+    (
+        "multiple-entry-points",
+        "Each ERC-20 token has a single contract address",
+        "Same token reachable via different addresses causes double-counting",
+    ),
+    (
+        "missing-return-values",
+        "ERC-20 transfer() and approve() return bool",
+        "Unchecked return value causes silent transfer failure",
+    ),
+    (
+        "upgradeable",
+        "ERC-20 token behaviour is immutable",
+        "Token upgrade changes transfer semantics post-deployment",
+    ),
+    (
+        "pausable",
+        "ERC-20 transfers cannot be paused by token admin",
+        "Paused token blocks protocol withdrawals",
+    ),
+    (
+        "blocklist",
+        "ERC-20 transfers are not subject to address blocklisting",
+        "Blocklisted address cannot withdraw deposited funds",
+    ),
+    (
+        "flash-mintable",
+        "ERC-20 totalSupply does not spike within a transaction",
+        "Flash-minted supply manipulates share price or governance votes",
+    ),
+    (
+        "low-decimals",
+        "ERC-20 token uses 18 or standard decimals",
+        "Low-decimal (0-6) token causes rounding issues and precision loss",
+    ),
+    (
+        "high-decimals",
+        "ERC-20 token decimals do not exceed 18",
+        "High-decimal (24-36+) token causes overflow in multiplication",
+    ),
+    (
+        "revert-on-zero",
+        "ERC-20 transfer(0) does not revert",
+        "Zero-amount transfer reverts blocking batch operations",
+    ),
+    (
+        "revert-on-large-approval",
+        "ERC-20 approve(type(uint256).max) does not revert",
+        "Max approval pattern fails breaking infinite-approval workflows",
+    ),
+]
+
+
+def _assumptions_from_weird_erc20(fingerprint: dict) -> list[EnvironmentAssumption]:
+    """Generate assumptions from weird-erc20 checklist when tokens are detected."""
+    results: list[EnvironmentAssumption] = []
+
+    ercs = fingerprint.get("ercsDetected", [])
+    erc_lower = [e.lower() for e in ercs]
+    has_erc20 = any("20" in e for e in erc_lower)
+
+    if not has_erc20:
+        return results
+
+    for behaviour, assumption, consequence in _WEIRD_ERC20_BEHAVIOURS:
+        results.append(EnvironmentAssumption(
+            assumption=assumption,
+            enforcedInCode=False,
+            breakageConsequence=consequence,
+        ))
+
+    return results
+
+
+def _run_erc20_verifier(
+    repo: Path,
+    output_dir: Path,
+    fingerprint: dict,
+) -> list[EnvironmentAssumption]:
+    """Run ``erc20-verifier`` if available and tokens detected."""
+    results: list[EnvironmentAssumption] = []
+
+    ercs = fingerprint.get("ercsDetected", [])
+    erc_lower = [e.lower() for e in ercs]
+    has_erc20 = any("20" in e for e in erc_lower)
+
+    if not has_erc20:
+        return results
+
+    if not which("erc20-verifier"):
+        _log("erc20-verifier not found, adding default conformance assumptions")
+        results.append(EnvironmentAssumption(
+            assumption="External ERC-20 tokens conform to the ERC-20 standard",
+            enforcedInCode=False,
+            breakageConsequence="Non-conformant token breaks transfer/approval logic",
+        ))
+        return results
+
+    from audit_core.runner import run as _run  # noqa: avoid shadowing
+
+    source_root = _find_source_root(repo)
+    sol_files = list(source_root.rglob("*.sol"))
+    token_files = [f for f in sol_files if any(
+        kw in f.name.lower() for kw in ("token", "erc20")
+    )]
+
+    if not token_files:
+        return results
+
+    for tf in token_files[:5]:
+        result = _run(
+            ["erc20-verifier", "--contract", str(tf)],
+            cwd=repo,
+            timeout=60,
+        )
+        save_raw(output_dir, f"erc20-verifier-{tf.stem}", result.stdout + result.stderr)
+        if "non-conformant" in result.stdout.lower() or "fail" in result.stdout.lower():
+            results.append(EnvironmentAssumption(
+                assumption=f"Token {tf.name} may not fully conform to ERC-20",
+                enforcedInCode=False,
+                breakageConsequence="Non-conformant token behaviour causes transfer/approval failures",
+            ))
+
+    return results
+
+
+def _find_source_root(repo: Path) -> Path:
+    for d in ("src", "contracts", "solidity", "protocol"):
+        candidate = repo / d
+        if candidate.is_dir() and any(candidate.rglob("*.sol")):
+            return candidate
+    return repo
 
 
 # ── assumption-extraction heuristics ───────────────────────────────────────
@@ -261,6 +409,7 @@ def run_environment_audit(
     existing_tm: dict,
     *,
     output_dir: Path | None = None,
+    skip_tools: bool = False,
 ) -> ThreatModel:
     """Phase 2.1.3 — environment and assumption audit.
 
@@ -275,6 +424,16 @@ def run_environment_audit(
     assumptions.extend(_assumptions_from_value_flow(value_flow))
     assumptions.extend(_assumptions_from_actors(actors))
     assumptions.extend(_assumptions_from_scope(scope))
+
+    # Weird-ERC20 checklist
+    assumptions.extend(_assumptions_from_weird_erc20(fingerprint))
+
+    # ERC-20 verifier tool
+    if not skip_tools:
+        tool_dir = output_dir / "env-tools" if output_dir else repo / "env-tools"
+        tool_dir.mkdir(parents=True, exist_ok=True)
+        assumptions.extend(_run_erc20_verifier(repo, tool_dir, fingerprint))
+
     assumptions = _dedup_assumptions(assumptions)
 
     _log(f"identified {len(assumptions)} environment assumptions")

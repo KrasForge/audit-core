@@ -623,6 +623,49 @@ def _score_confidence(source: str, has_boundaries: bool) -> str:
     return "low"
 
 
+# ── pyrometer (abstract interpretation) ────────────────────────────────────
+
+
+def _run_pyrometer(
+    repo: Path, target: str, output_dir: Path | None,
+) -> str:
+    """Run ``pyrometer analyze`` against a Solidity file and save output."""
+    if not which("pyrometer"):
+        _log("pyrometer not found — skipping")
+        return ""
+    _log(f"pyrometer analyze {target}")
+    result = run(
+        ["pyrometer", "analyze", target],
+        cwd=repo,
+        timeout=120,
+    )
+    raw = (result.stdout or "") + (result.stderr or "")
+    label = Path(target).stem
+    save_raw(output_dir, f"pyrometer-{label}", raw)
+    return raw
+
+
+# ── erever (lightweight disassembler) ──────────────────────────────────────
+
+
+def _run_erever(
+    bytecode_hex: str, repo: Path, output_dir: Path | None, label: str,
+) -> str:
+    """Run ``erever disasm`` on bytecode and save output."""
+    if not which("erever"):
+        _log("erever not found — skipping")
+        return ""
+    _log(f"erever disasm {label}")
+    result = run(
+        ["erever", "disasm", "--bytecode", bytecode_hex],
+        cwd=repo,
+        timeout=60,
+    )
+    raw = (result.stdout or "") + (result.stderr or "")
+    save_raw(output_dir, f"erever-{label}", raw)
+    return raw
+
+
 # ── orchestrator ────────────────────────────────────────────────────────────
 
 
@@ -648,6 +691,8 @@ def run_structural_fingerprint(
     has_cast = not skip_tools and which("cast")
     has_heimdall = not skip_tools and which("heimdall")
     has_ethpector = not skip_tools and which("ethpector")
+    has_erever = not skip_tools and which("erever")
+    has_pyrometer = not skip_tools and which("pyrometer")
 
     # Get recovered ABI from 1.3.3 for function labelling
     abi_fps = fingerprint.get("abiFingerprints", [])
@@ -693,6 +738,9 @@ def run_structural_fingerprint(
                 )
                 if decompiled:
                     source = "heimdall"
+
+            if has_erever:
+                _run_erever(bytecode, repo, output_dir, name or address)
 
             if has_ethpector:
                 epdata = _run_ethpector(bytecode, repo, output_dir)
@@ -757,6 +805,21 @@ def run_structural_fingerprint(
             )
 
         save_raw(output_dir, "foundry-structural", "\n".join(artifact_lines))
+
+    # ── pyrometer (source-level range analysis) ─────────────────────────
+    if has_pyrometer:
+        source_dirs = ["src", "contracts", "solidity"]
+        for d in source_dirs:
+            src_dir = repo / d
+            if src_dir.is_dir():
+                sol_files = list(src_dir.rglob("*.sol"))
+                for sol_file in sol_files[:20]:  # cap to avoid long runs
+                    try:
+                        rel_path = str(sol_file.relative_to(repo))
+                    except ValueError:
+                        continue
+                    _run_pyrometer(repo, rel_path, output_dir)
+                break
 
     _log(f"done: {len(results)} structural fingerprint entries")
     return results

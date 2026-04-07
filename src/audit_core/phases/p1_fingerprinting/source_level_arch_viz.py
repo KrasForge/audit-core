@@ -299,6 +299,59 @@ def run_sol2seq(
     return entries
 
 
+# ── forge flatten ──────────────────────────────────────────────────────────
+
+
+def run_forge_flatten(
+    repo: Path,
+    source_root: Path,
+    output_dir: Path,
+    scope_contracts: list[str] | None = None,
+) -> list[VisualizationEntry]:
+    """Flatten Solidity files via ``forge flatten``."""
+    if not which("forge"):
+        _log("forge not found, skipping flatten")
+        return []
+
+    # Use scope contracts if provided, otherwise all .sol in source_root
+    if scope_contracts:
+        sol_files = [repo / c for c in scope_contracts if c.endswith(".sol")]
+    else:
+        sol_files = list(source_root.rglob("*.sol"))
+
+    if not sol_files:
+        return []
+
+    entries: list[VisualizationEntry] = []
+    flat_dir = output_dir / "flattened"
+    flat_dir.mkdir(parents=True, exist_ok=True)
+
+    for sol in sol_files:
+        if not sol.exists():
+            continue
+        out_file = flat_dir / f"{sol.stem}.flat.sol"
+        result = run(
+            ["forge", "flatten", str(sol), "--output", str(out_file)],
+            cwd=repo,
+            timeout=60,
+        )
+        if result.returncode == 0 and out_file.exists():
+            try:
+                sol_rel = str(sol.relative_to(repo))
+            except ValueError:
+                sol_rel = sol.name
+            entries.append(VisualizationEntry(
+                tool="forge-flatten",
+                scope=sol_rel,
+                format="sol",
+                path=str(out_file.relative_to(output_dir)),
+            ))
+
+    save_raw(output_dir, "forge-flatten", f"flattened {len(entries)} files")
+    _log(f"forge flatten: {len(entries)} files flattened")
+    return entries
+
+
 # ── orchestrator ────────────────────────────────────────────────────────────
 
 def run_source_level_arch_viz(
@@ -357,13 +410,19 @@ def run_source_level_arch_viz(
         # ── sequence diagrams ──
         seq_entries = run_sol2seq(repo, source_root, viz_dir)
         sequence_diagrams.extend(seq_entries)
+
+        # ── flattened files ──
+        contracts = _scope_contracts(scope)
+        flatten_entries = run_forge_flatten(repo, source_root, viz_dir, contracts or None)
     else:
         _log("skip-tools: all external tools skipped")
+        flatten_entries = []
 
     result = Visualizations(
         callGraphs=call_graphs,
         inheritanceGraphs=inheritance_graphs,
         sequenceDiagrams=sequence_diagrams,
+        flattenedFiles=flatten_entries,
     )
 
     # Preserve existing fields
@@ -379,6 +438,7 @@ def run_source_level_arch_viz(
         f"Call graphs generated: {len(call_graphs)}",
         f"Inheritance graphs generated: {len(inheritance_graphs)}",
         f"Sequence diagrams generated: {len(sequence_diagrams)}",
+        f"Flattened files: {len(flatten_entries)}",
         "",
     ]
     for label, items in [

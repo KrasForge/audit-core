@@ -13,6 +13,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from audit_core.models import TestCoverage, TestScan
+from audit_core.phases.p1_fingerprinting.forge_coverage import (
+    parse_lcov_to_records,
+    records_to_test_coverage,
+)
 from audit_core.runner import log, run, save_raw, which
 
 PHASE = "1.2.5"
@@ -169,6 +173,44 @@ def _parse_forge_coverage(
     return cov, zero_cov, low_branch
 
 
+# ── bulloak .tree analysis ─────────────────────────────────────────────────
+
+def _find_tree_files(repo: Path) -> list[Path]:
+    """Find .tree files used by bulloak BTT specs."""
+    files: list[Path] = []
+    for name in ("test", "tests", "t", "spec"):
+        d = repo / name
+        if d.is_dir():
+            files.extend(d.rglob("*.tree"))
+    return sorted(set(files))
+
+
+def _run_bulloak_check(
+    repo: Path, tree_files: list[Path], output_dir: Path | None,
+) -> list[str]:
+    """Run ``bulloak check`` and return list of missing branches."""
+    if not which("bulloak"):
+        _log("bulloak not found — skipping")
+        return []
+
+    missing: list[str] = []
+    lines: list[str] = []
+    for tf in tree_files:
+        result = run(["bulloak", "check", str(tf)], cwd=repo, timeout=60)
+        raw = (result.stdout or "") + (result.stderr or "")
+        lines.append(f"--- {tf.relative_to(repo)} ---")
+        lines.append(raw)
+        if result.returncode != 0 and raw.strip():
+            for line in raw.splitlines():
+                stripped = line.strip()
+                if stripped and not stripped.startswith("---"):
+                    missing.append(stripped)
+
+    save_raw(output_dir, "bulloak-check", "\n".join(lines))
+    _log(f"bulloak: {len(tree_files)} tree files, {len(missing)} missing branches")
+    return missing
+
+
 # ── untested path detection ───────────────────────────────────────────────
 
 
@@ -277,18 +319,45 @@ def run_test_scan(
     cov = TestCoverage()
     zero_cov: list[str] = []
     if not skip_tools and which("forge"):
-        _log("running forge coverage")
-        result = run(["forge", "coverage"], cwd=repo, timeout=600)
-        raw = (result.stdout or "") + (result.stderr or "")
-        save_raw(output_dir, "forge-coverage", raw)
-        if result.returncode == 0 and result.stdout:
-            cov, zero_cov, _ = _parse_forge_coverage(result.stdout)
-            _log(
-                f"coverage: lines={cov.linePercent}% "
-                f"branches={cov.branchPercent}%"
-            )
+        # Primary: LCOV structured output
+        _log("running forge coverage --report lcov")
+        result = run(
+            ["forge", "coverage", "--report", "lcov"], cwd=repo, timeout=600,
+        )
+        lcov_path = repo / "lcov.info"
+        if result.returncode == 0 and lcov_path.exists():
+            lcov_raw = lcov_path.read_text(errors="replace")
+            save_raw(output_dir, "forge-coverage-lcov", lcov_raw)
+            records = parse_lcov_to_records(lcov_raw)
+            if records:
+                cov, zero_cov, _ = records_to_test_coverage(records)
+                _log(
+                    f"coverage (lcov): lines={cov.linePercent}% "
+                    f"branches={cov.branchPercent}%"
+                )
+
+        # Fallback: summary table (regex-based)
+        if not zero_cov and cov.linePercent == 0.0:
+            _log("running forge coverage (summary fallback)")
+            result = run(["forge", "coverage"], cwd=repo, timeout=600)
+            raw = (result.stdout or "") + (result.stderr or "")
+            save_raw(output_dir, "forge-coverage", raw)
+            if result.returncode == 0 and result.stdout:
+                cov, zero_cov, _ = _parse_forge_coverage(result.stdout)
+                _log(
+                    f"coverage: lines={cov.linePercent}% "
+                    f"branches={cov.branchPercent}%"
+                )
     else:
         _log("skipping forge coverage")
+
+    # ── bulloak .tree check ─────────────────────────────────────────────
+    tree_files = _find_tree_files(repo)
+    bulloak_missing: list[str] = []
+    if tree_files and not skip_tools:
+        bulloak_missing = _run_bulloak_check(repo, tree_files, output_dir)
+    elif tree_files:
+        _log(f"found {len(tree_files)} .tree files (skipping bulloak check)")
 
     # ── untested paths ──────────────────────────────────────────────────
     scope_contracts = fingerprint.get("scope", {}).get("contracts", [])
@@ -305,6 +374,8 @@ def run_test_scan(
         adversarialTestsExist=adversarial,
         testCoverage=cov,
         untestedPaths=untested,
+        bulloakTreeFiles=len(tree_files),
+        bulloakMissingBranches=bulloak_missing,
     )
 
     _log(

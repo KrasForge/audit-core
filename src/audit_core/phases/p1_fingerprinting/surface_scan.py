@@ -271,6 +271,34 @@ def _run_forge_doc(repo: Path, output_dir: Path) -> str | None:
     return None
 
 
+# ── solidity-metrics ──────────────────────────────────────────────────────
+
+
+def _run_solidity_metrics(source_root: Path, output_dir: Path) -> dict | None:
+    """Run ``solidity-metrics`` and return parsed JSON, or None."""
+    if not which("solidity-metrics"):
+        _log("solidity-metrics not found — skipping")
+        return None
+    _log("solidity-metrics")
+    sol_files = list(source_root.rglob("*.sol"))
+    if not sol_files:
+        return None
+    r = run(
+        ["solidity-metrics"] + [str(f) for f in sol_files] + ["--json"],
+        cwd=source_root,
+        timeout=120,
+    )
+    if r.returncode != 0 or not r.stdout:
+        return None
+    try:
+        data = json.loads(r.stdout)
+        save_raw(output_dir, "solidity-metrics", json.dumps(data, indent=2))
+        return data
+    except json.JSONDecodeError:
+        save_raw(output_dir, "solidity-metrics", r.stdout)
+        return None
+
+
 # ── content scanning ────────────────────────────────────────────────────────
 
 def _scan_source_content(source_files: list[Path]) -> tuple[
@@ -441,5 +469,6 @@ def run_surface_scan(
 
         _run_sol2uml(source_root, output_dir)
         _run_forge_doc(repo, output_dir)
+        _run_solidity_metrics(source_root, output_dir)
 
     return fp

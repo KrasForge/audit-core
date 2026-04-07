@@ -15,8 +15,14 @@ from audit_core.phases.p2_threat_modeling.threat_tooling import (
     run_certora_check,
     run_echidna_config,
     run_foundry_invariant_check,
+    run_halmos,
+    run_horus,
+    run_ityfuzz_check,
+    run_kontrol,
+    run_medusa_check,
     run_pytm,
     run_scribble,
+    run_stride_gpt,
     run_threat_tooling,
     run_threatspec,
     run_threagile,
@@ -291,6 +297,230 @@ class TestRunThreatTooling:
         j = json.dumps(d)
         loaded = json.loads(j)
         assert "riskClusters" in loaded
+
+
+# ── run_stride_gpt ─────────────────────────────────────────────────────────
+
+
+class TestRunStrideGpt:
+    @patch(f"{MOD}.which", return_value=None)
+    def test_not_installed(self, mock_which, tmp_path):
+        result = run_stride_gpt(tmp_path, tmp_path)
+        assert result == []
+
+    @patch(f"{MOD}.which", return_value="/usr/bin/stride-gpt")
+    def test_no_architecture_file(self, mock_which, tmp_path):
+        result = run_stride_gpt(tmp_path, tmp_path)
+        assert result == []
+
+    @patch(f"{MOD}.run", return_value=_ok())
+    @patch(f"{MOD}.which", return_value="/usr/bin/stride-gpt")
+    def test_with_architecture_no_output(self, mock_which, mock_run, tmp_path):
+        (tmp_path / "architecture.md").write_text("# Architecture")
+        result = run_stride_gpt(tmp_path, tmp_path)
+        assert result == []
+        mock_run.assert_called_once()
+
+    @patch(f"{MOD}.run", return_value=_ok())
+    @patch(f"{MOD}.which", return_value="/usr/bin/stride-gpt")
+    def test_with_threats_output(self, mock_which, mock_run, tmp_path):
+        (tmp_path / "architecture.md").write_text("# Architecture")
+        threats = [{"title": "Spoofing", "description": "User impersonation",
+                    "category": "Spoofing", "component": "auth"}]
+        (tmp_path / "stride-gpt-threats.json").write_text(json.dumps(threats))
+        result = run_stride_gpt(tmp_path, tmp_path)
+        assert len(result) == 1
+        assert result[0].name == "Spoofing"
+
+    @patch(f"{MOD}.run", return_value=_ok())
+    @patch(f"{MOD}.which", return_value="/usr/bin/stride-gpt")
+    def test_readme_fallback(self, mock_which, mock_run, tmp_path):
+        (tmp_path / "README.md").write_text("# Protocol docs")
+        run_stride_gpt(tmp_path, tmp_path)
+        mock_run.assert_called_once()
+
+
+# ── run_horus ──────────────────────────────────────────────────────────────
+
+
+class TestRunHorus:
+    @patch(f"{MOD}.which", return_value=None)
+    def test_not_installed(self, mock_which, tmp_path):
+        assert run_horus(tmp_path, tmp_path) is None
+
+    @patch(f"{MOD}.which", return_value="/usr/bin/horus")
+    def test_no_sol_files(self, mock_which, tmp_path):
+        assert run_horus(tmp_path, tmp_path) is None
+
+    @patch(f"{MOD}.run", return_value=_ok("Violation found"))
+    @patch(f"{MOD}.which", return_value="/usr/bin/horus")
+    def test_with_sol_files(self, mock_which, mock_run, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Vault.sol").write_text("contract Vault {}")
+        result = run_horus(tmp_path, tmp_path)
+        assert result == "horus"
+
+    @patch(f"{MOD}.run", return_value=_ok(""))
+    @patch(f"{MOD}.which", return_value="/usr/bin/horus")
+    def test_no_output(self, mock_which, mock_run, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Vault.sol").write_text("contract Vault {}")
+        assert run_horus(tmp_path, tmp_path) is None
+
+
+# ── run_halmos ─────────────────────────────────────────────────────────────
+
+
+class TestRunHalmos:
+    @patch(f"{MOD}.which", return_value=None)
+    def test_not_installed(self, mock_which, tmp_path):
+        assert run_halmos(tmp_path, tmp_path) is None
+
+    @patch(f"{MOD}.which", return_value="/usr/bin/halmos")
+    def test_no_symbolic_tests(self, mock_which, tmp_path):
+        test_dir = tmp_path / "test"
+        test_dir.mkdir()
+        (test_dir / "Test.sol").write_text("function test_x() public {}")
+        assert run_halmos(tmp_path, tmp_path) is None
+
+    @patch(f"{MOD}.which", return_value="/usr/bin/halmos")
+    def test_with_symbolic_tests(self, mock_which, tmp_path):
+        test_dir = tmp_path / "test"
+        test_dir.mkdir()
+        (test_dir / "Symbolic.sol").write_text("function check_solvency(uint256 x) public {}")
+        result = run_halmos(tmp_path, tmp_path)
+        assert result == "halmos"
+
+    @patch(f"{MOD}.which", return_value="/usr/bin/halmos")
+    def test_extracts_function_names(self, mock_which, tmp_path):
+        test_dir = tmp_path / "test"
+        test_dir.mkdir()
+        (test_dir / "S.sol").write_text("function check_a() public {}\nfunction check_b() public {}")
+        result = run_halmos(tmp_path, tmp_path)
+        assert result == "halmos"
+
+
+# ── run_kontrol ────────────────────────────────────────────────────────────
+
+
+class TestRunKontrol:
+    @patch(f"{MOD}.which", return_value=None)
+    def test_not_installed(self, mock_which, tmp_path):
+        assert run_kontrol(tmp_path, tmp_path) is None
+
+    @patch(f"{MOD}.which", return_value="/usr/bin/kontrol")
+    def test_no_specs(self, mock_which, tmp_path):
+        assert run_kontrol(tmp_path, tmp_path) is None
+
+    @patch(f"{MOD}.which", return_value="/usr/bin/kontrol")
+    def test_with_k_files(self, mock_which, tmp_path):
+        spec_dir = tmp_path / "specs"
+        spec_dir.mkdir()
+        (spec_dir / "vault.k").write_text("module VAULT-SPEC")
+        result = run_kontrol(tmp_path, tmp_path)
+        assert result == "kontrol"
+
+    @patch(f"{MOD}.which", return_value="/usr/bin/kontrol")
+    def test_with_kontrol_toml(self, mock_which, tmp_path):
+        (tmp_path / "kontrol.toml").write_text("[kontrol]\n")
+        result = run_kontrol(tmp_path, tmp_path)
+        assert result == "kontrol"
+
+    @patch(f"{MOD}.which", return_value="/usr/bin/kontrol")
+    def test_node_modules_excluded(self, mock_which, tmp_path):
+        nm = tmp_path / "node_modules" / "dep"
+        nm.mkdir(parents=True)
+        (nm / "x.k").write_text("module X")
+        assert run_kontrol(tmp_path, tmp_path) is None
+
+
+# ── run_medusa_check ───────────────────────────────────────────────────────
+
+
+class TestRunMedusaCheck:
+    @patch(f"{MOD}.which", return_value=None)
+    def test_not_installed(self, mock_which, tmp_path):
+        assert run_medusa_check(tmp_path, tmp_path) is None
+
+    @patch(f"{MOD}.which", return_value="/usr/bin/medusa")
+    def test_no_config_or_properties(self, mock_which, tmp_path):
+        assert run_medusa_check(tmp_path, tmp_path) is None
+
+    @patch(f"{MOD}.which", return_value="/usr/bin/medusa")
+    def test_with_config_file(self, mock_which, tmp_path):
+        (tmp_path / "medusa.json").write_text('{"testLimit": 50000}')
+        result = run_medusa_check(tmp_path, tmp_path)
+        assert result == "medusa"
+
+    @patch(f"{MOD}.which", return_value="/usr/bin/medusa")
+    def test_with_fuzz_functions(self, mock_which, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Fuzz.sol").write_text("function fuzz_test() public {}")
+        result = run_medusa_check(tmp_path, tmp_path)
+        assert result == "medusa"
+
+    @patch(f"{MOD}.which", return_value="/usr/bin/medusa")
+    def test_with_invariant_functions(self, mock_which, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Inv.sol").write_text("function invariant_x() public {}")
+        result = run_medusa_check(tmp_path, tmp_path)
+        assert result == "medusa"
+
+
+# ── run_ityfuzz_check ──────────────────────────────────────────────────────
+
+
+class TestRunItyfuzzCheck:
+    @patch(f"{MOD}.which", return_value=None)
+    def test_not_installed(self, mock_which, tmp_path):
+        assert run_ityfuzz_check(tmp_path, tmp_path) is None
+
+    @patch(f"{MOD}.which", return_value="/usr/bin/ityfuzz")
+    def test_no_sol_files_or_config(self, mock_which, tmp_path):
+        assert run_ityfuzz_check(tmp_path, tmp_path) is None
+
+    @patch(f"{MOD}.which", return_value="/usr/bin/ityfuzz")
+    def test_with_config(self, mock_which, tmp_path):
+        (tmp_path / "ityfuzz.toml").write_text("[ityfuzz]\n")
+        result = run_ityfuzz_check(tmp_path, tmp_path)
+        assert result == "ityfuzz"
+
+    @patch(f"{MOD}.which", return_value="/usr/bin/ityfuzz")
+    def test_with_sol_source(self, mock_which, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Vault.sol").write_text("contract Vault {}")
+        result = run_ityfuzz_check(tmp_path, tmp_path)
+        assert result == "ityfuzz"
+
+
+# ── orchestrator with new tools ────────────────────────────────────────────
+
+
+class TestRunThreatToolingNewTools:
+    @patch(f"{MOD}.run_ityfuzz_check", return_value=None)
+    @patch(f"{MOD}.run_medusa_check", return_value=None)
+    @patch(f"{MOD}.run_kontrol", return_value=None)
+    @patch(f"{MOD}.run_halmos", return_value="halmos")
+    @patch(f"{MOD}.run_horus", return_value=None)
+    @patch(f"{MOD}.run_foundry_invariant_check", return_value=None)
+    @patch(f"{MOD}.run_certora_check", return_value=None)
+    @patch(f"{MOD}.run_echidna_config", return_value=None)
+    @patch(f"{MOD}.run_scribble", return_value=None)
+    @patch(f"{MOD}.run_threatspec", return_value=None)
+    @patch(f"{MOD}.run_pytm", return_value=None)
+    @patch(f"{MOD}.run_stride_gpt", return_value=[])
+    @patch(f"{MOD}.run_threagile", return_value=[])
+    def test_new_tools_called(self, *mocks, tmp_path=None):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            result = run_threat_tooling(tmp, {}, {}, output_dir=tmp, skip_tools=False)
+            assert isinstance(result, ThreatModel)
 
 
 # ── CLI ────────────────────────────────────────────────────────────────────

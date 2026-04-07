@@ -172,15 +172,16 @@ def run_hardhat_coverage(
             save_raw(output_dir, "hardhat-coverage-stderr", result.stderr)
 
         if result.returncode == 0:
-            records = parse_hardhat_coverage(result.stdout)
-            _log(f"parsed {len(records)} contract coverage records from terminal")
+            # Primary: JSON coverage report
+            json_path = repo / "coverage" / "coverage-final.json"
+            if json_path.exists():
+                records = parse_hardhat_coverage_json(json_path)
+                _log(f"parsed {len(records)} records from coverage-final.json")
 
-            # If terminal parsing yields nothing, try JSON report
+            # Fallback: terminal table (regex-based)
             if not records:
-                json_path = repo / "coverage" / "coverage-final.json"
-                if json_path.exists():
-                    records = parse_hardhat_coverage_json(json_path)
-                    _log(f"parsed {len(records)} records from coverage-final.json")
+                records = parse_hardhat_coverage(result.stdout)
+                _log(f"parsed {len(records)} contract coverage records from terminal (fallback)")
 
             # Save lcov.info if generated
             lcov_path = repo / "coverage" / "lcov.info"

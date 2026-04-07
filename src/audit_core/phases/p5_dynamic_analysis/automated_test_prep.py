@@ -1,0 +1,529 @@
+"""
+Phase 5A — Automated Test Prep
+
+Runs three unattended modules:
+  5A.1 — Existing Test Suite Execution  (forge test / npx hardhat test / ape test)
+  5A.2 — Automated Invariant Discovery  (trace2inv / invcon-plus / invsol)
+  5A.3 — Differential Test Scaffold Gen (ERC-4626 preview-vs-execution stubs)
+
+→ writes ``test-prep.json``
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import textwrap
+from pathlib import Path
+
+from audit_core.models import (
+    DifferentialScaffold,
+    DiscoveredInvariant,
+    ExistingSuiteResults,
+    TestPrep,
+)
+from audit_core.runner import log, run, save_raw, which
+
+PHASE = "5A"
+
+
+def _log(msg: str) -> None:
+    log(PHASE, msg)
+
+
+# ── 5A.1  Existing Test Suite Execution ──────────────────────────────────
+
+
+def _detect_framework(repo: Path, scope: dict) -> str:
+    """Detect the test framework from scope.json or filesystem heuristics."""
+    framework = (scope.get("target") or {}).get("framework", "").lower()
+    if framework:
+        return framework
+
+    if (repo / "foundry.toml").exists():
+        return "foundry"
+    if (repo / "hardhat.config.ts").exists() or (repo / "hardhat.config.js").exists():
+        return "hardhat"
+    if (repo / "ape-config.yaml").exists():
+        return "ape"
+    return ""
+
+
+def parse_forge_test_json(raw: str) -> ExistingSuiteResults:
+    """Parse ``forge test --json`` output into *ExistingSuiteResults*."""
+    results = ExistingSuiteResults(framework="foundry")
+    if not raw or not raw.strip():
+        return results
+
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return results
+
+    for _file, suites in data.items():
+        if not isinstance(suites, dict):
+            continue
+        for _suite_name, suite in suites.items():
+            if not isinstance(suite, dict):
+                continue
+            test_results = suite.get("test_results") or {}
+            if isinstance(test_results, dict):
+                test_results = list(test_results.values())
+            if isinstance(test_results, list):
+                for t in test_results:
+                    if not isinstance(t, dict):
+                        continue
+                    results.totalTests += 1
+                    status = t.get("status", "")
+                    if status == "Success":
+                        results.passed += 1
+                    elif status == "Failure":
+                        results.failed += 1
+                        name = t.get("test", "") or t.get("name", "")
+                        if name:
+                            results.failedTests.append(name)
+                    elif status == "Skipped":
+                        results.skipped += 1
+
+    return results
+
+
+def parse_hardhat_test_json(raw: str) -> ExistingSuiteResults:
+    """Parse Hardhat mocha JSON reporter output."""
+    results = ExistingSuiteResults(framework="hardhat")
+    if not raw or not raw.strip():
+        return results
+
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return results
+
+    stats = data.get("stats") or {}
+    results.totalTests = stats.get("tests", 0)
+    results.passed = stats.get("passes", 0)
+    results.failed = stats.get("failures", 0)
+    results.skipped = stats.get("pending", 0)
+
+    for failure in data.get("failures") or []:
+        title = failure.get("fullTitle", "") or failure.get("title", "")
+        if title:
+            results.failedTests.append(title)
+
+    return results
+
+
+def parse_ape_test_json(raw: str) -> ExistingSuiteResults:
+    """Parse ``ape test`` output (line-based, not JSON)."""
+    results = ExistingSuiteResults(framework="ape")
+    if not raw or not raw.strip():
+        return results
+
+    # ape test outputs pytest-style summary: "X passed, Y failed, Z skipped"
+    m = re.search(
+        r"(\d+)\s+passed(?:.*?(\d+)\s+failed)?(?:.*?(\d+)\s+skipped)?", raw
+    )
+    if m:
+        results.passed = int(m.group(1))
+        results.failed = int(m.group(2)) if m.group(2) else 0
+        results.skipped = int(m.group(3)) if m.group(3) else 0
+        results.totalTests = results.passed + results.failed + results.skipped
+
+    # Collect FAILED lines
+    for line in raw.splitlines():
+        if line.strip().startswith("FAILED"):
+            results.failedTests.append(line.strip())
+
+    return results
+
+
+def run_existing_test_suite(
+    repo: Path,
+    scope: dict,
+    *,
+    output_dir: Path | None = None,
+    skip_tools: bool = False,
+) -> ExistingSuiteResults:
+    """5A.1 — Run the project's own test suite, return structured results."""
+    framework = _detect_framework(repo, scope)
+    _log(f"detected framework: {framework or '(none)'}")
+
+    if skip_tools or not framework:
+        return ExistingSuiteResults(framework=framework)
+
+    if framework == "foundry" and which("forge"):
+        cmd = ["forge", "test", "--json"]
+        _log(f"running: {' '.join(cmd)}")
+        result = run(cmd, cwd=repo)
+        combined = (result.stdout or "") + "\n" + (result.stderr or "")
+        save_raw(output_dir, "forge-test", combined)
+        return parse_forge_test_json(result.stdout or "")
+
+    if framework == "hardhat" and which("npx"):
+        cmd = ["npx", "hardhat", "test", "--reporter", "json"]
+        _log(f"running: {' '.join(cmd)}")
+        result = run(cmd, cwd=repo)
+        combined = (result.stdout or "") + "\n" + (result.stderr or "")
+        save_raw(output_dir, "hardhat-test", combined)
+        return parse_hardhat_test_json(result.stdout or "")
+
+    if framework == "ape" and which("ape"):
+        cmd = ["ape", "test", "-q"]
+        _log(f"running: {' '.join(cmd)}")
+        result = run(cmd, cwd=repo)
+        combined = (result.stdout or "") + "\n" + (result.stderr or "")
+        save_raw(output_dir, "ape-test", combined)
+        return parse_ape_test_json(combined)
+
+    _log(f"framework {framework} detected but tool not on PATH")
+    return ExistingSuiteResults(framework=framework)
+
+
+# ── 5A.2  Automated Invariant Discovery ─────────────────────────────────
+
+
+def parse_trace2inv_output(raw: str) -> list[DiscoveredInvariant]:
+    """Parse trace2inv JSON output into discovered invariants."""
+    if not raw or not raw.strip():
+        return []
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return []
+
+    items = data if isinstance(data, list) else data.get("invariants", [])
+    result = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        result.append(
+            DiscoveredInvariant(
+                source="trace2inv",
+                property=item.get("property", "") or item.get("invariant", ""),
+                confidence=item.get("confidence", "medium"),
+                category=item.get("category", ""),
+            )
+        )
+    return result
+
+
+def parse_invcon_plus_output(raw: str) -> list[DiscoveredInvariant]:
+    """Parse invcon-plus JSON output into discovered invariants."""
+    if not raw or not raw.strip():
+        return []
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return []
+
+    items = data if isinstance(data, list) else data.get("invariants", [])
+    result = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        verified = item.get("verified", False)
+        result.append(
+            DiscoveredInvariant(
+                source="invcon-plus",
+                property=item.get("property", "") or item.get("invariant", ""),
+                confidence="high" if verified else "medium",
+                category=item.get("category", ""),
+            )
+        )
+    return result
+
+
+def parse_invsol_output(raw: str) -> list[DiscoveredInvariant]:
+    """Parse invsol JSON output into discovered invariants."""
+    if not raw or not raw.strip():
+        return []
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return []
+
+    items = data if isinstance(data, list) else data.get("invariants", [])
+    result = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        result.append(
+            DiscoveredInvariant(
+                source="invsol",
+                property=item.get("property", "") or item.get("invariant", ""),
+                confidence=item.get("confidence", "low"),
+                category=item.get("category", ""),
+            )
+        )
+    return result
+
+
+def run_invariant_discovery(
+    repo: Path,
+    fingerprint: dict,
+    scope: dict,
+    *,
+    output_dir: Path | None = None,
+    skip_tools: bool = False,
+) -> list[DiscoveredInvariant]:
+    """5A.2 — Run invariant-discovery tools, return candidate invariants."""
+    all_invariants: list[DiscoveredInvariant] = []
+
+    if skip_tools:
+        return all_invariants
+
+    # Determine if post-deployment (address available) or pre-deployment
+    target = scope.get("target") or {}
+    address = target.get("address", "")
+    rpc_url = target.get("rpcUrl", "")
+    src_dir = target.get("srcDir", "") or "src"
+
+    # Post-deployment tools (need address + RPC)
+    if address and rpc_url:
+        if which("trace2inv"):
+            cmd = ["trace2inv", "--contract", address, "--rpc", rpc_url, "--json"]
+            _log(f"running: trace2inv for {address}")
+            result = run(cmd, cwd=repo, timeout=300)
+            save_raw(output_dir, "trace2inv", result.stdout or "")
+            all_invariants.extend(parse_trace2inv_output(result.stdout or ""))
+            _log(f"trace2inv: {len(all_invariants)} invariants")
+
+        if which("invcon-plus"):
+            cmd = ["invcon-plus", "--contract", address, "--json"]
+            _log(f"running: invcon-plus for {address}")
+            result = run(cmd, cwd=repo, timeout=300)
+            save_raw(output_dir, "invcon-plus", result.stdout or "")
+            invs = parse_invcon_plus_output(result.stdout or "")
+            all_invariants.extend(invs)
+            _log(f"invcon-plus: {len(invs)} invariants")
+
+    # Pre-deployment tools (source only)
+    if which("invsol"):
+        src_path = repo / src_dir
+        if src_path.is_dir():
+            cmd = ["invsol", "--src", str(src_path), "--json"]
+            _log(f"running: invsol on {src_dir}")
+            result = run(cmd, cwd=repo, timeout=300)
+            save_raw(output_dir, "invsol", result.stdout or "")
+            invs = parse_invsol_output(result.stdout or "")
+            all_invariants.extend(invs)
+            _log(f"invsol: {len(invs)} invariants")
+
+    return all_invariants
+
+
+# ── 5A.3  Differential Test Scaffold Generation ─────────────────────────
+
+_ERC4626_SCAFFOLD = textwrap.dedent("""\
+    // SPDX-License-Identifier: MIT
+    // Auto-generated: ERC-4626 preview vs execution differential tests
+    pragma solidity ^0.8.0;
+
+    import "forge-std/Test.sol";
+
+    interface IERC4626 {{
+        function deposit(uint256 assets, address receiver) external returns (uint256 shares);
+        function mint(uint256 shares, address receiver) external returns (uint256 shares_out);
+        function withdraw(uint256 assets, address receiver, address owner) external returns (uint256 shares);
+        function redeem(uint256 shares, address receiver, address owner) external returns (uint256 assets);
+        function previewDeposit(uint256 assets) external view returns (uint256);
+        function previewMint(uint256 shares) external view returns (uint256);
+        function previewWithdraw(uint256 assets) external view returns (uint256);
+        function previewRedeem(uint256 shares) external view returns (uint256);
+        function balanceOf(address account) external view returns (uint256);
+    }}
+
+    interface IERC20 {{
+        function balanceOf(address account) external view returns (uint256);
+        function approve(address spender, uint256 amount) external returns (bool);
+    }}
+
+    contract DiffPreviewVsExecution_{target_name} is Test {{
+        IERC4626 vault = IERC4626({vault_address});
+        IERC20 token = IERC20({token_address});
+
+        function test_diff_previewDeposit(uint256 assets) public {{
+            assets = bound(assets, 1, token.balanceOf(address(this)));
+            uint256 preview = vault.previewDeposit(assets);
+            token.approve(address(vault), assets);
+            uint256 actual = vault.deposit(assets, address(this));
+            assertEq(preview, actual, "previewDeposit divergence");
+        }}
+
+        function test_diff_previewMint(uint256 shares) public {{
+            shares = bound(shares, 1, 1e24);
+            uint256 preview = vault.previewMint(shares);
+            token.approve(address(vault), preview);
+            // previewMint returns assets needed, mint returns shares minted
+            vault.mint(shares, address(this));
+            // If we get here without revert, previewMint was sufficient
+        }}
+
+        function test_diff_previewRedeem(uint256 shares) public {{
+            shares = bound(shares, 1, vault.balanceOf(address(this)));
+            uint256 preview = vault.previewRedeem(shares);
+            uint256 actual = vault.redeem(shares, address(this), address(this));
+            assertEq(preview, actual, "previewRedeem divergence");
+        }}
+
+        function test_diff_previewWithdraw(uint256 assets) public {{
+            assets = bound(assets, 1, 1e24);
+            uint256 preview = vault.previewWithdraw(assets);
+            // previewWithdraw returns shares needed
+            uint256 actual = vault.withdraw(assets, address(this), address(this));
+            assertEq(preview, actual, "previewWithdraw divergence");
+        }}
+    }}
+""")
+
+
+def _extract_erc4626_targets(fingerprint: dict) -> list[str]:
+    """Extract contract names that implement ERC-4626 from fingerprint data."""
+    ercs = fingerprint.get("ercsDetected") or []
+    targets: list[str] = []
+
+    # Check at top level
+    if "ERC-4626" in ercs or "ERC4626" in ercs:
+        category = fingerprint.get("category", "")
+        targets.append(category or "Vault")
+
+    # Check per-contract
+    for contract in fingerprint.get("topRiskContracts") or []:
+        if isinstance(contract, dict):
+            name = contract.get("name", "")
+            contract_ercs = contract.get("ercsDetected") or []
+            if ("ERC-4626" in contract_ercs or "ERC4626" in contract_ercs) and name:
+                if name not in targets:
+                    targets.append(name)
+
+    return targets
+
+
+def _extract_vendored_diffs(provenance: dict) -> list[dict]:
+    """Extract vendored deps that differ from reference."""
+    diffs: list[dict] = []
+    for dep in provenance.get("vendoredDeps") or []:
+        if not isinstance(dep, dict):
+            continue
+        if dep.get("modified", False) or dep.get("diffAvailable", False):
+            diffs.append(dep)
+    return diffs
+
+
+def generate_erc4626_scaffold(
+    target_name: str,
+    vault_address: str = "address(0)",
+    token_address: str = "address(0)",
+) -> str:
+    """Generate a Solidity differential test scaffold for an ERC-4626 vault."""
+    safe_name = re.sub(r"[^a-zA-Z0-9_]", "_", target_name)
+    return _ERC4626_SCAFFOLD.format(
+        target_name=safe_name,
+        vault_address=vault_address,
+        token_address=token_address,
+    )
+
+
+def run_differential_scaffold_generation(
+    repo: Path,
+    fingerprint: dict,
+    provenance: dict,
+    *,
+    output_dir: Path | None = None,
+) -> list[DifferentialScaffold]:
+    """5A.3 — Generate differential test scaffolds from fingerprint/provenance."""
+    scaffolds: list[DifferentialScaffold] = []
+
+    # ERC-4626 preview-vs-execution scaffolds
+    erc4626_targets = _extract_erc4626_targets(fingerprint)
+    for target_name in erc4626_targets:
+        scaffold_code = generate_erc4626_scaffold(target_name)
+        scaffold_filename = f"DiffPreviewVsExecution_{re.sub(r'[^a-zA-Z0-9_]', '_', target_name)}.t.sol"
+
+        if output_dir:
+            scaffold_dir = output_dir / "scaffolds"
+            scaffold_dir.mkdir(parents=True, exist_ok=True)
+            scaffold_path = scaffold_dir / scaffold_filename
+            scaffold_path.write_text(scaffold_code)
+            _log(f"wrote ERC-4626 scaffold: {scaffold_filename}")
+        else:
+            scaffold_path = Path(scaffold_filename)
+
+        scaffolds.append(
+            DifferentialScaffold(
+                target=target_name,
+                previewFn="previewDeposit/previewMint/previewRedeem/previewWithdraw",
+                executionFn="deposit/mint/redeem/withdraw",
+                scaffoldPath=str(scaffold_path),
+            )
+        )
+
+    # Vendored dep diff targets
+    vendored = _extract_vendored_diffs(provenance)
+    for dep in vendored:
+        name = dep.get("name", "") or dep.get("package", "")
+        original = dep.get("originalPath", "")
+        modified = dep.get("modifiedPath", "")
+        scaffolds.append(
+            DifferentialScaffold(
+                target=name,
+                previewFn=original,
+                executionFn=modified,
+                scaffoldPath="",
+            )
+        )
+        _log(f"vendored diff target: {name}")
+
+    return scaffolds
+
+
+# ── Orchestrator ─────────────────────────────────────────────────────────
+
+
+def run_automated_test_prep(
+    repo: Path,
+    scope: dict,
+    fingerprint: dict,
+    provenance: dict,
+    *,
+    output_dir: Path | None = None,
+    skip_tools: bool = False,
+) -> TestPrep:
+    """Phase 5A orchestrator — run all automated test prep modules."""
+    _log("starting automated test prep")
+
+    # 5A.1
+    _log("── 5A.1 Existing Test Suite Execution ──")
+    suite_results = run_existing_test_suite(
+        repo, scope, output_dir=output_dir, skip_tools=skip_tools
+    )
+    _log(
+        f"suite: {suite_results.passed} passed, {suite_results.failed} failed, "
+        f"{suite_results.skipped} skipped"
+    )
+
+    # 5A.2
+    _log("── 5A.2 Automated Invariant Discovery ──")
+    invariants = run_invariant_discovery(
+        repo, fingerprint, scope, output_dir=output_dir, skip_tools=skip_tools
+    )
+    _log(f"discovered {len(invariants)} candidate invariants")
+
+    # 5A.3
+    _log("── 5A.3 Differential Test Scaffold Generation ──")
+    scaffolds = run_differential_scaffold_generation(
+        repo, fingerprint, provenance, output_dir=output_dir
+    )
+    _log(f"generated {len(scaffolds)} differential scaffolds")
+
+    prep = TestPrep(
+        existingSuiteResults=suite_results,
+        discoveredInvariants=invariants,
+        differentialScaffolds=scaffolds,
+    )
+
+    if output_dir:
+        save_raw(output_dir, "test-prep-summary", json.dumps(prep.to_dict(), indent=2))
+
+    _log("automated test prep complete")
+    return prep

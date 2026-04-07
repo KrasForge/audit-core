@@ -1,0 +1,535 @@
+"""Tests for Phase 3.1.2 — Custom Pattern Matching."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from dataclasses import asdict
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from audit_core.models import (
+    StaticAnalysis,
+    StaticAnalysisFinding,
+    StaticAnalysisRun,
+)
+from audit_core.phases.p3_automated_triage.custom_pattern_matching import (
+    CATEGORY_TRIGGERS,
+    DEFAULT_SEMGREP_RULES_DIR,
+    _collect_tokens,
+    _parse_semgrep_json,
+    _parse_slither_json,
+    run_custom_pattern_matching,
+    run_semgrep_category,
+    run_slither_custom_detector,
+    select_rule_categories,
+)
+
+
+# ── helpers ────────────────────────────────────────────────────────────────
+
+def _completed(stdout="", stderr="", rc=0):
+    return subprocess.CompletedProcess([], rc, stdout=stdout, stderr=stderr)
+
+
+def _write(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
+
+
+# ── token collection ──────────────────────────────────────────────────────
+
+class TestCollectTokens:
+    def test_empty_inputs(self):
+        tokens = _collect_tokens({}, {}, {})
+        assert tokens == set()
+
+    def test_fingerprint_category(self):
+        tokens = _collect_tokens({"category": "Lending"}, {}, {})
+        assert "lending" in tokens
+
+    def test_fingerprint_ercs(self):
+        tokens = _collect_tokens({"ercsDetected": ["ERC4626", "ERC20"]}, {}, {})
+        assert "erc4626" in tokens
+        assert "erc20" in tokens
+
+    def test_fingerprint_upgrade_model(self):
+        tokens = _collect_tokens({"upgradeModel": "UUPS"}, {}, {})
+        assert "uups" in tokens
+
+    def test_attack_surface_dep_type(self):
+        as_ = {"dependencies": [{"type": "chainlink"}]}
+        tokens = _collect_tokens({}, as_, {})
+        assert "chainlink" in tokens
+
+    def test_attack_surface_bug_families(self):
+        as_ = {"dependencies": [{"type": "oracle", "bugFamilies": ["stale-price"]}]}
+        tokens = _collect_tokens({}, as_, {})
+        assert "stale-price" in tokens
+        assert "oracle" in tokens
+
+    def test_attack_surface_activated_bug_families(self):
+        as_ = {"dependencies": [{"type": "x", "activatedBugFamilies": ["oracle-manipulation"]}]}
+        tokens = _collect_tokens({}, as_, {})
+        assert "oracle-manipulation" in tokens
+
+    def test_threat_model_bug_classes_dict(self):
+        tm = {"topBugClasses": [{"bugClass": "Rounding"}]}
+        tokens = _collect_tokens({}, {}, tm)
+        assert "rounding" in tokens
+
+    def test_threat_model_bug_classes_string(self):
+        tm = {"topBugClasses": ["signature-replay"]}
+        tokens = _collect_tokens({}, {}, tm)
+        assert "signature-replay" in tokens
+
+    def test_combined_inputs(self):
+        fp = {"category": "vault", "ercsDetected": ["ERC4626"]}
+        as_ = {"dependencies": [{"type": "chainlink", "bugFamilies": ["oracle-manipulation"]}]}
+        tm = {"topBugClasses": [{"bugClass": "precision-loss"}]}
+        tokens = _collect_tokens(fp, as_, tm)
+        assert "vault" in tokens
+        assert "erc4626" in tokens
+        assert "chainlink" in tokens
+        assert "oracle-manipulation" in tokens
+        assert "precision-loss" in tokens
+
+    def test_non_string_ercs_skipped(self):
+        tokens = _collect_tokens({"ercsDetected": [123, None]}, {}, {})
+        assert tokens == set()
+
+    def test_empty_category_ignored(self):
+        tokens = _collect_tokens({"category": ""}, {}, {})
+        assert tokens == set()
+
+    def test_bug_class_with_name_key(self):
+        tm = {"topBugClasses": [{"name": "inflation-attack"}]}
+        tokens = _collect_tokens({}, {}, tm)
+        assert "inflation-attack" in tokens
+
+
+# ── category selection ────────────────────────────────────────────────────
+
+class TestSelectRuleCategories:
+    def test_empty_inputs_no_activation(self):
+        result = select_rule_categories({}, {}, {})
+        assert result == []
+
+    def test_oracle_activated_by_category(self):
+        result = select_rule_categories({"category": "lending"}, {}, {})
+        cats = [r["category"] for r in result]
+        assert "oracle" in cats
+        assert "defi-math" in cats
+
+    def test_oracle_activated_by_dependency(self):
+        as_ = {"dependencies": [{"type": "chainlink"}]}
+        result = select_rule_categories({}, as_, {})
+        cats = [r["category"] for r in result]
+        assert "oracle" in cats
+
+    def test_erc4626_activated_by_fingerprint(self):
+        result = select_rule_categories({"category": "vault"}, {}, {})
+        cats = [r["category"] for r in result]
+        assert "erc4626" in cats
+
+    def test_bridge_activated(self):
+        as_ = {"dependencies": [{"type": "layerzero"}]}
+        result = select_rule_categories({}, as_, {})
+        cats = [r["category"] for r in result]
+        assert "bridge" in cats
+        assert "cross-chain" in cats
+
+    def test_signature_activated(self):
+        fp = {"ercsDetected": ["EIP2612"]}
+        result = select_rule_categories(fp, {}, {})
+        cats = [r["category"] for r in result]
+        assert "signature" in cats
+
+    def test_zk_activated(self):
+        fp = {"category": "zk"}
+        result = select_rule_categories(fp, {}, {})
+        cats = [r["category"] for r in result]
+        assert "zk" in cats
+
+    def test_access_control_activated(self):
+        tm = {"topBugClasses": ["uninitialized-proxy"]}
+        result = select_rule_categories({}, {}, tm)
+        cats = [r["category"] for r in result]
+        assert "access-control" in cats
+
+    def test_token_activated(self):
+        fp = {"ercsDetected": ["ERC20"]}
+        result = select_rule_categories(fp, {}, {})
+        cats = [r["category"] for r in result]
+        assert "token" in cats
+
+    def test_evm_edge_activated(self):
+        fp = {"upgradeModel": "proxy"}
+        result = select_rule_categories(fp, {}, {})
+        cats = [r["category"] for r in result]
+        assert "evm-edge" in cats
+
+    def test_defi_math_activated(self):
+        tm = {"topBugClasses": [{"bugClass": "rounding"}]}
+        result = select_rule_categories({}, {}, tm)
+        cats = [r["category"] for r in result]
+        assert "defi-math" in cats
+
+    def test_reason_contains_matched_tokens(self):
+        result = select_rule_categories({"category": "vault"}, {}, {})
+        erc4626 = [r for r in result if r["category"] == "erc4626"][0]
+        assert "vault" in erc4626["reason"]
+
+    def test_multiple_categories_from_single_token(self):
+        # "bridge" triggers both bridge and cross-chain
+        as_ = {"dependencies": [{"type": "bridge"}]}
+        result = select_rule_categories({}, as_, {})
+        cats = [r["category"] for r in result]
+        assert "bridge" in cats
+        assert "cross-chain" in cats
+
+    def test_results_sorted_by_category(self):
+        fp = {"category": "vault", "ercsDetected": ["ERC20"]}
+        as_ = {"dependencies": [{"type": "chainlink"}]}
+        result = select_rule_categories(fp, as_, {})
+        cats = [r["category"] for r in result]
+        assert cats == sorted(cats)
+
+
+# ── semgrep parser ─────────────────────────────────────────────────────────
+
+class TestParseSemgrepJson:
+    def test_empty_string(self):
+        assert _parse_semgrep_json("") == []
+
+    def test_invalid_json(self):
+        assert _parse_semgrep_json("not json") == []
+
+    def test_valid_results(self):
+        data = {
+            "results": [
+                {
+                    "check_id": "oracle-staleness",
+                    "path": "src/Oracle.sol",
+                    "start": {"line": 10},
+                    "extra": {"severity": "WARNING", "message": "Stale oracle check"},
+                },
+            ],
+        }
+        findings = _parse_semgrep_json(json.dumps(data))
+        assert len(findings) == 1
+        assert findings[0].detector == "oracle-staleness"
+        assert findings[0].file == "src/Oracle.sol"
+        assert findings[0].line == 10
+        assert findings[0].severity == "WARNING"
+
+    def test_empty_results(self):
+        assert _parse_semgrep_json(json.dumps({"results": []})) == []
+
+    def test_missing_fields(self):
+        data = {"results": [{"check_id": "test"}]}
+        findings = _parse_semgrep_json(json.dumps(data))
+        assert len(findings) == 1
+        assert findings[0].detector == "test"
+        assert findings[0].line == 0
+
+    def test_description_truncated(self):
+        data = {
+            "results": [
+                {
+                    "check_id": "x",
+                    "path": "a.sol",
+                    "start": {"line": 1},
+                    "extra": {"severity": "ERROR", "message": "A" * 600},
+                },
+            ],
+        }
+        findings = _parse_semgrep_json(json.dumps(data))
+        assert len(findings[0].description) <= 500
+
+
+# ── slither parser ─────────────────────────────────────────────────────────
+
+class TestParseSlitherJson:
+    def test_empty_string(self):
+        assert _parse_slither_json("") == []
+
+    def test_invalid_json(self):
+        assert _parse_slither_json("not json") == []
+
+    def test_dict_format(self):
+        data = {
+            "results": {
+                "detectors": [
+                    {
+                        "check": "custom-reentrancy",
+                        "impact": "High",
+                        "confidence": "Medium",
+                        "description": "Custom reentrancy",
+                        "elements": [
+                            {"source_mapping": {"filename_relative": "src/V.sol", "lines": [42]}},
+                        ],
+                    },
+                ],
+            },
+        }
+        findings = _parse_slither_json(json.dumps(data))
+        assert len(findings) == 1
+        assert findings[0].detector == "custom-reentrancy"
+        assert findings[0].file == "src/V.sol"
+        assert findings[0].line == 42
+
+    def test_list_format(self):
+        data = [{"check": "my-det", "impact": "Low", "description": "x", "elements": []}]
+        findings = _parse_slither_json(json.dumps(data))
+        assert len(findings) == 1
+        assert findings[0].detector == "my-det"
+
+    def test_no_elements(self):
+        data = {"results": {"detectors": [{"check": "a", "impact": "", "description": "", "elements": []}]}}
+        findings = _parse_slither_json(json.dumps(data))
+        assert findings[0].file == ""
+        assert findings[0].line == 0
+
+    def test_none_input(self):
+        assert _parse_slither_json(None) == []
+
+
+# ── run_semgrep_category ──────────────────────────────────────────────────
+
+class TestRunSemgrepCategory:
+    @patch("audit_core.phases.p3_automated_triage.custom_pattern_matching.run")
+    def test_run_returns_run_entry(self, mock_run, tmp_path):
+        semgrep_out = json.dumps({
+            "results": [
+                {
+                    "check_id": "oracle-staleness",
+                    "path": "src/O.sol",
+                    "start": {"line": 5},
+                    "extra": {"severity": "WARNING", "message": "stale"},
+                },
+            ],
+        })
+        mock_run.return_value = _completed(stdout=semgrep_out)
+        rules_dir = tmp_path / "rules"
+
+        result = run_semgrep_category(tmp_path, "oracle", rules_dir)
+        assert result.tool == "semgrep-custom/oracle"
+        assert len(result.findings) == 1
+
+    @patch("audit_core.phases.p3_automated_triage.custom_pattern_matching.run")
+    def test_empty_output(self, mock_run, tmp_path):
+        mock_run.return_value = _completed(stdout="")
+        result = run_semgrep_category(tmp_path, "zk", tmp_path)
+        assert result.findings == []
+
+    @patch("audit_core.phases.p3_automated_triage.custom_pattern_matching.run")
+    def test_saves_raw(self, mock_run, tmp_path):
+        mock_run.return_value = _completed(stdout="{}", stderr="info")
+        out = tmp_path / "out"
+        result = run_semgrep_category(tmp_path, "bridge", tmp_path, output_dir=out)
+        raw_file = out / "raw" / "semgrep-custom-bridge.txt"
+        assert raw_file.exists()
+
+
+# ── run_slither_custom_detector ───────────────────────────────────────────
+
+class TestRunSlitherCustomDetector:
+    @patch("audit_core.phases.p3_automated_triage.custom_pattern_matching.run")
+    def test_run_returns_run_entry(self, mock_run, tmp_path):
+        slither_out = json.dumps({
+            "results": {
+                "detectors": [
+                    {
+                        "check": "my-det",
+                        "impact": "Medium",
+                        "confidence": "High",
+                        "description": "Custom issue",
+                        "elements": [
+                            {"source_mapping": {"filename_relative": "src/A.sol", "lines": [10]}},
+                        ],
+                    },
+                ],
+            },
+        })
+        mock_run.return_value = _completed(stdout=slither_out)
+
+        result = run_slither_custom_detector(tmp_path, "my-det")
+        assert result.tool == "slither-custom/my-det"
+        assert len(result.findings) == 1
+        assert result.findings[0].detector == "my-det"
+
+    @patch("audit_core.phases.p3_automated_triage.custom_pattern_matching.run")
+    def test_empty_output(self, mock_run, tmp_path):
+        mock_run.return_value = _completed(stdout="")
+        result = run_slither_custom_detector(tmp_path, "det")
+        assert result.findings == []
+
+    @patch("audit_core.phases.p3_automated_triage.custom_pattern_matching.run")
+    def test_saves_raw(self, mock_run, tmp_path):
+        mock_run.return_value = _completed(stdout="{}", stderr="warn")
+        out = tmp_path / "out"
+        run_slither_custom_detector(tmp_path, "my-det", output_dir=out)
+        raw_file = out / "raw" / "slither-custom-my-det.txt"
+        assert raw_file.exists()
+
+
+# ── orchestrator ───────────────────────────────────────────────────────────
+
+class TestRunCustomPatternMatching:
+    def test_skip_tools(self, tmp_path):
+        fp = {"category": "vault", "ercsDetected": ["ERC4626"]}
+        result = run_custom_pattern_matching(
+            tmp_path, fp, {}, {},
+            skip_tools=True,
+        )
+        assert isinstance(result, StaticAnalysis)
+        assert result.runs == []
+        assert "erc4626" in result.customRuleSets
+        assert "erc4626" in result.notes
+
+    def test_empty_inputs_skip_tools(self, tmp_path):
+        result = run_custom_pattern_matching(
+            tmp_path, {}, {}, {},
+            skip_tools=True,
+        )
+        assert result.customRuleSets == []
+        assert "no custom categories activated" in result.notes
+
+    @patch("audit_core.phases.p3_automated_triage.custom_pattern_matching.which")
+    def test_no_semgrep_skips(self, mock_which, tmp_path):
+        mock_which.return_value = False
+        fp = {"category": "lending"}
+        result = run_custom_pattern_matching(tmp_path, fp, {}, {})
+        assert result.runs == []
+        assert len(result.customRuleSets) > 0
+
+    @patch("audit_core.phases.p3_automated_triage.custom_pattern_matching.run")
+    @patch("audit_core.phases.p3_automated_triage.custom_pattern_matching.which")
+    def test_semgrep_runs_for_existing_dirs(self, mock_which, mock_run, tmp_path):
+        mock_which.return_value = True
+        mock_run.return_value = _completed(stdout=json.dumps({"results": []}))
+
+        # Create rules dir for oracle
+        rules_dir = tmp_path / "rules"
+        (rules_dir / "solidity" / "oracle").mkdir(parents=True)
+
+        fp = {"category": "lending"}
+        result = run_custom_pattern_matching(
+            tmp_path, fp, {}, {},
+            semgrep_rules_dir=str(rules_dir),
+        )
+        # Should have run semgrep for oracle at least
+        tools = [r.tool for r in result.runs]
+        assert any("semgrep-custom/" in t for t in tools)
+
+    @patch("audit_core.phases.p3_automated_triage.custom_pattern_matching.run")
+    @patch("audit_core.phases.p3_automated_triage.custom_pattern_matching.which")
+    def test_custom_slither_detectors(self, mock_which, mock_run, tmp_path):
+        mock_which.return_value = True
+        mock_run.return_value = _completed(stdout=json.dumps({"results": {"detectors": []}}))
+
+        result = run_custom_pattern_matching(
+            tmp_path, {}, {}, {},
+            custom_slither_detectors=["my-det-1", "my-det-2"],
+        )
+        tools = [r.tool for r in result.runs]
+        assert "slither-custom/my-det-1" in tools
+        assert "slither-custom/my-det-2" in tools
+
+    @patch("audit_core.phases.p3_automated_triage.custom_pattern_matching.which")
+    def test_slither_not_found_for_detectors(self, mock_which, tmp_path):
+        mock_which.return_value = False
+        result = run_custom_pattern_matching(
+            tmp_path, {}, {}, {},
+            custom_slither_detectors=["det"],
+        )
+        assert result.runs == []
+
+    @patch("audit_core.phases.p3_automated_triage.custom_pattern_matching.run")
+    @patch("audit_core.phases.p3_automated_triage.custom_pattern_matching.which")
+    def test_missing_rules_dir_skips(self, mock_which, mock_run, tmp_path):
+        mock_which.return_value = True
+        fp = {"category": "lending"}
+        # Rules dir does not exist — no semgrep runs
+        result = run_custom_pattern_matching(
+            tmp_path, fp, {}, {},
+            semgrep_rules_dir=str(tmp_path / "nonexistent"),
+        )
+        # No runs because the rules dirs don't exist
+        semgrep_runs = [r for r in result.runs if "semgrep" in r.tool]
+        assert semgrep_runs == []
+
+    def test_to_dict_valid_json(self, tmp_path):
+        result = run_custom_pattern_matching(
+            tmp_path, {"category": "vault"}, {}, {},
+            skip_tools=True,
+        )
+        d = result.to_dict()
+        assert json.loads(json.dumps(d)) == d
+
+    @patch("audit_core.phases.p3_automated_triage.custom_pattern_matching.run")
+    @patch("audit_core.phases.p3_automated_triage.custom_pattern_matching.which")
+    def test_saves_summary_raw(self, mock_which, mock_run, tmp_path):
+        mock_which.return_value = False
+        out = tmp_path / "out"
+        run_custom_pattern_matching(
+            tmp_path, {"category": "lending"}, {}, {},
+            output_dir=out,
+        )
+        summary = out / "raw" / "phase-3.1.2-summary.txt"
+        assert summary.exists()
+        text = summary.read_text()
+        assert "Custom Pattern Matching" in text
+
+    @patch("audit_core.phases.p3_automated_triage.custom_pattern_matching.run")
+    @patch("audit_core.phases.p3_automated_triage.custom_pattern_matching.which")
+    def test_multiple_categories(self, mock_which, mock_run, tmp_path):
+        mock_which.return_value = True
+        mock_run.return_value = _completed(stdout=json.dumps({"results": []}))
+
+        rules_dir = tmp_path / "rules"
+        (rules_dir / "solidity" / "oracle").mkdir(parents=True)
+        (rules_dir / "solidity" / "defi-math").mkdir(parents=True)
+
+        fp = {"category": "lending"}
+        result = run_custom_pattern_matching(
+            tmp_path, fp, {}, {},
+            semgrep_rules_dir=str(rules_dir),
+        )
+        tools = [r.tool for r in result.runs]
+        assert "semgrep-custom/oracle" in tools
+        assert "semgrep-custom/defi-math" in tools
+
+
+# ── CATEGORY_TRIGGERS structure ───────────────────────────────────────────
+
+class TestCategoryTriggers:
+    def test_all_categories_exist(self):
+        expected = {
+            "oracle", "erc4626", "bridge", "signature", "zk",
+            "defi-math", "evm-edge", "token", "access-control", "cross-chain",
+        }
+        assert set(CATEGORY_TRIGGERS.keys()) == expected
+
+    def test_all_values_are_sets_of_strings(self):
+        for cat, triggers in CATEGORY_TRIGGERS.items():
+            assert isinstance(triggers, set), f"{cat} value is not a set"
+            for t in triggers:
+                assert isinstance(t, str), f"{cat} has non-string trigger: {t}"
+
+    def test_triggers_are_lowercase(self):
+        for cat, triggers in CATEGORY_TRIGGERS.items():
+            for t in triggers:
+                assert t == t.lower(), f"{cat}: trigger {t!r} is not lowercase"
+
+    def test_oracle_has_chainlink(self):
+        assert "chainlink" in CATEGORY_TRIGGERS["oracle"]
+
+    def test_bridge_has_layerzero(self):
+        assert "layerzero" in CATEGORY_TRIGGERS["bridge"]
+
+    def test_zk_has_circom(self):
+        assert "circom" in CATEGORY_TRIGGERS["zk"]

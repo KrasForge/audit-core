@@ -1,0 +1,739 @@
+"""Tests for Phase 7A — Automated Severity Prep."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from audit_core.phases.p7_severity_triage.automated_severity_prep import (
+    _detect_chainable,
+    _infer_access_level,
+    _infer_scope,
+    _map_platform_severity,
+    categorise_impact,
+    lookup_platform_rubric,
+    prefill_triage,
+    run_automated_severity_prep,
+    score_confidence,
+)
+from audit_core.models import (
+    ConfidenceScore,
+    PlatformRubric,
+    SeverityPrep,
+    SeverityPrepFinding,
+    TriagePreFill,
+)
+
+
+# ── Sample data ──────────────────────────────────────────────────────────
+
+SAMPLE_VALIDATED_FINDINGS = {
+    "findings": [
+        {
+            "id": "H-01",
+            "title": "Attacker can drain vault via share inflation",
+            "classification": "theft",
+            "impact": "Attacker profits up to 100% of TVL ($5M)",
+            "poc": "function test_exploit() { ... }",
+            "rootCause": "totalAssets uses balanceOf instead of internal tracking",
+            "affectedCode": "src/Vault.sol:deposit()",
+            "requiredActor": "attacker",
+        },
+        {
+            "id": "H-02",
+            "title": "Admin can freeze all user funds permanently",
+            "classification": "permanent-freeze",
+            "impact": "All user funds permanently locked",
+            "poc": "",
+            "rootCause": "setPaused has no timelock and no unpause path",
+            "affectedCode": "src/Vault.sol:setPaused()",
+            "requiredActor": "admin",
+            "actorTrustLevel": "trusted",
+            "privilegeFlag": "trusted",
+        },
+        {
+            "id": "M-01",
+            "title": "Oracle price can be stale for 24h",
+            "classification": "oracle-abuse",
+            "impact": "Price deviates, users liquidated unfairly",
+            "poc": "function test_stale_oracle() { ... }",
+            "rootCause": "",
+            "affectedCode": "src/PriceOracle.sol:getPrice()",
+        },
+        {
+            "id": "L-01",
+            "title": "Missing zero-address check in constructor",
+            "classification": "misconfiguration",
+            "impact": "Constructor can be bricked if zero address passed",
+            "poc": "",
+            "rootCause": "",
+            "affectedCode": "",
+        },
+        {
+            "id": "M-02",
+            "title": "Trust model violated by unrestricted setFee",
+            "classification": "trust-violation",
+            "impact": "Users not warned about fee changes",
+            "poc": "",
+            "rootCause": "No access control on setFee",
+            "affectedCode": "",
+        },
+    ]
+}
+
+SAMPLE_TEST_RESULTS = {
+    "violations": [
+        {
+            "property": "invariant_no_drain",
+            "findingId": "V-001",
+        },
+    ]
+}
+
+SAMPLE_SCOPE = {
+    "platform": "code4rena",
+    "target": {
+        "tvl": "$50M",
+    },
+    "chains": [
+        {"name": "ethereum", "gasPrice": "30 gwei"},
+    ],
+}
+
+SAMPLE_THREAT_MODEL = {
+    "trustBoundaries": [
+        {"name": "admin"},
+    ],
+    "assumptions": [
+        "Admin is trusted to not act maliciously",
+    ],
+}
+
+
+# ── 7A.1  Impact Categorisation ─────────────────────────────────────────
+
+class TestCategoriseImpact:
+    def test_theft_mapping(self):
+        findings = [{"id": "F-1", "title": "Drain vault", "classification": "theft"}]
+        result = categorise_impact(findings)
+        assert len(result) == 1
+        assert result[0].impactCategory == "User fund theft (permissionless)"
+        assert result[0].typicalSeverity == "Critical"
+
+    def test_privileged_theft_downgrade(self):
+        findings = [{
+            "id": "F-1", "title": "Admin steals", "classification": "theft",
+            "privilegeFlag": "trusted", "actorTrustLevel": "trusted",
+        }]
+        result = categorise_impact(findings)
+        assert result[0].impactCategory == "User fund theft (privileged)"
+        assert result[0].typicalSeverity == "Medium"
+
+    def test_insolvency_mapping(self):
+        findings = [{"id": "F-1", "title": "Bad debt", "classification": "insolvency"}]
+        result = categorise_impact(findings)
+        assert result[0].impactCategory == "Insolvency / bad debt"
+        assert result[0].typicalSeverity == "High"
+
+    def test_permanent_freeze_mapping(self):
+        findings = [{"id": "F-1", "title": "Funds locked", "classification": "permanent-freeze"}]
+        result = categorise_impact(findings)
+        assert result[0].impactCategory == "Permanent fund freeze"
+        assert result[0].typicalSeverity == "High"
+
+    def test_temporary_freeze_mapping(self):
+        findings = [{"id": "F-1", "title": "Pause", "classification": "temporary-freeze"}]
+        result = categorise_impact(findings)
+        assert result[0].impactCategory == "Temporary fund freeze"
+        assert result[0].typicalSeverity == "Medium"
+
+    def test_dilution_mapping(self):
+        findings = [{"id": "F-1", "title": "Shares diluted", "classification": "dilution"}]
+        result = categorise_impact(findings)
+        assert result[0].impactCategory == "Dilution / unfair redemption"
+        assert result[0].typicalSeverity == "Medium"
+
+    def test_oracle_abuse_mapping(self):
+        findings = [{"id": "F-1", "title": "Stale oracle", "classification": "oracle-abuse"}]
+        result = categorise_impact(findings)
+        assert result[0].impactCategory == "Oracle abuse"
+        assert result[0].typicalSeverity == "Medium"
+
+    def test_dos_mapping(self):
+        findings = [{"id": "F-1", "title": "DoS", "classification": "dos"}]
+        result = categorise_impact(findings)
+        assert result[0].impactCategory == "Loss of liveness (DoS)"
+        assert result[0].typicalSeverity == "Medium"
+
+    def test_governance_capture_mapping(self):
+        findings = [{"id": "F-1", "title": "Vote manipulation", "classification": "governance-capture"}]
+        result = categorise_impact(findings)
+        assert result[0].impactCategory == "Governance capture"
+        assert result[0].typicalSeverity == "High"
+
+    def test_replay_mapping(self):
+        findings = [{"id": "F-1", "title": "Double spend", "classification": "replay"}]
+        result = categorise_impact(findings)
+        assert result[0].impactCategory == "Replay / double-spend"
+        assert result[0].typicalSeverity == "High"
+
+    def test_misconfiguration_mapping(self):
+        findings = [{"id": "F-1", "title": "Bad param", "classification": "misconfiguration"}]
+        result = categorise_impact(findings)
+        assert result[0].impactCategory == "Misconfiguration risk"
+        assert result[0].typicalSeverity == "Low"
+
+    def test_trust_violation_mapping(self):
+        findings = [{"id": "F-1", "title": "Trust broken", "classification": "trust-violation"}]
+        result = categorise_impact(findings)
+        assert result[0].impactCategory == "Trust model violation"
+        assert result[0].typicalSeverity == "Medium"
+
+    def test_information_leak_mapping(self):
+        findings = [{"id": "F-1", "title": "Data exposed", "classification": "information-leak"}]
+        result = categorise_impact(findings)
+        assert result[0].impactCategory == "Information leakage"
+        assert result[0].typicalSeverity == "Low"
+
+    def test_unknown_classification(self):
+        findings = [{"id": "F-1", "title": "Something", "classification": "unknown-thing"}]
+        result = categorise_impact(findings)
+        assert result[0].impactCategory == ""
+        assert result[0].typicalSeverity == ""
+
+    def test_empty_classification(self):
+        findings = [{"id": "F-1", "title": "No class", "classification": ""}]
+        result = categorise_impact(findings)
+        assert result[0].impactCategory == ""
+
+    def test_suggested_classification_fallback(self):
+        findings = [{"id": "F-1", "title": "Drain", "suggestedClassification": "theft"}]
+        result = categorise_impact(findings)
+        assert result[0].impactCategory == "User fund theft (permissionless)"
+
+    def test_empty_findings_list(self):
+        result = categorise_impact([])
+        assert result == []
+
+    def test_preserves_finding_id_and_title(self):
+        findings = [{"id": "MY-ID", "title": "My Title", "classification": "theft"}]
+        result = categorise_impact(findings)
+        assert result[0].findingId == "MY-ID"
+        assert result[0].title == "My Title"
+
+    def test_candidate_id_fallback(self):
+        findings = [{"candidateId": "CAND-001", "title": "Test", "classification": "dos"}]
+        result = categorise_impact(findings)
+        assert result[0].findingId == "CAND-001"
+
+    def test_multiple_findings(self):
+        findings = [
+            {"id": "F-1", "title": "A", "classification": "theft"},
+            {"id": "F-2", "title": "B", "classification": "dos"},
+            {"id": "F-3", "title": "C", "classification": "misconfiguration"},
+        ]
+        result = categorise_impact(findings)
+        assert len(result) == 3
+        assert result[0].typicalSeverity == "Critical"
+        assert result[1].typicalSeverity == "Medium"
+        assert result[2].typicalSeverity == "Low"
+
+
+# ── Access level inference ───────────────────────────────────────────────
+
+class TestInferAccessLevel:
+    def test_privileged_flag(self):
+        assert _infer_access_level({"privilegeFlag": "trusted"}) == "privileged"
+
+    def test_untrusted_flag(self):
+        assert _infer_access_level({"privilegeFlag": "untrusted"}) == "permissionless"
+
+    def test_trusted_actor_level(self):
+        assert _infer_access_level({"actorTrustLevel": "trusted"}) == "privileged"
+
+    def test_restricted_trusted(self):
+        assert _infer_access_level({"actorTrustLevel": "restricted-trusted"}) == "privileged"
+
+    def test_admin_actor(self):
+        assert _infer_access_level({"requiredActor": "admin"}) == "privileged"
+
+    def test_attacker_actor(self):
+        assert _infer_access_level({"requiredActor": "attacker"}) == "permissionless"
+
+    def test_conditional_preconditions(self):
+        assert _infer_access_level({"conditions": "requires specific market state"}) == "conditional"
+
+    def test_conditional_list(self):
+        assert _infer_access_level({"preconditions": ["requires oracle failure"]}) == "conditional"
+
+    def test_empty_defaults_permissionless(self):
+        assert _infer_access_level({}) == "permissionless"
+
+
+# ── Scope inference ──────────────────────────────────────────────────────
+
+class TestInferScope:
+    def test_theft_protocol_wide(self):
+        assert _infer_scope("theft", {}) == "protocol-wide"
+
+    def test_insolvency_protocol_wide(self):
+        assert _infer_scope("insolvency", {}) == "protocol-wide"
+
+    def test_dos_multi_user(self):
+        assert _infer_scope("dos", {}) == "multi-user"
+
+    def test_impact_single_user(self):
+        assert _infer_scope("dos", {"impact": "single user affected"}) == "single-user"
+
+    def test_impact_protocol_wide_keyword(self):
+        assert _infer_scope("dos", {"impact": "all users lose funds"}) == "protocol-wide"
+
+    def test_misconfiguration_multi_user(self):
+        assert _infer_scope("misconfiguration", {}) == "multi-user"
+
+
+# ── 7A.2  Triage Pre-Fill ───────────────────────────────────────────────
+
+class TestPrefillTriage:
+    def _make_spf(self, finding_id="F-1", access="permissionless", scope="protocol-wide"):
+        return SeverityPrepFinding(
+            findingId=finding_id, accessLevel=access, scope=scope,
+        )
+
+    def test_permissionless(self):
+        spf = self._make_spf(access="permissionless")
+        prefill_triage([spf], [{"id": "F-1", "classification": "theft"}])
+        assert spf.triagePreFill.permissionless is True
+
+    def test_privileged_not_permissionless(self):
+        spf = self._make_spf(access="privileged")
+        prefill_triage([spf], [{"id": "F-1", "classification": "theft"}])
+        assert spf.triagePreFill.permissionless is False
+
+    def test_realistic_with_poc(self):
+        spf = self._make_spf()
+        prefill_triage([spf], [{"id": "F-1", "classification": "theft", "poc": "test code"}])
+        assert spf.triagePreFill.realistic is True
+
+    def test_not_realistic_without_poc(self):
+        spf = self._make_spf()
+        prefill_triage([spf], [{"id": "F-1", "classification": "theft", "poc": ""}])
+        assert spf.triagePreFill.realistic is False
+
+    def test_protocol_wide_theft(self):
+        spf = self._make_spf()
+        prefill_triage([spf], [{"id": "F-1", "classification": "theft"}])
+        assert spf.triagePreFill.protocolWide is True
+
+    def test_not_protocol_wide_dos(self):
+        spf = self._make_spf(scope="multi-user")
+        prefill_triage([spf], [{"id": "F-1", "classification": "dos"}])
+        assert spf.triagePreFill.protocolWide is False
+
+    def test_permanent_freeze(self):
+        spf = self._make_spf()
+        prefill_triage([spf], [{"id": "F-1", "classification": "permanent-freeze"}])
+        assert spf.triagePreFill.permanent is True
+
+    def test_not_permanent_dos(self):
+        spf = self._make_spf()
+        prefill_triage([spf], [{"id": "F-1", "classification": "dos"}])
+        assert spf.triagePreFill.permanent is False
+
+    def test_direct_theft(self):
+        spf = self._make_spf()
+        prefill_triage([spf], [{"id": "F-1", "classification": "theft"}])
+        assert spf.triagePreFill.directTheft is True
+
+    def test_not_direct_theft_dos(self):
+        spf = self._make_spf()
+        prefill_triage([spf], [{"id": "F-1", "classification": "dos"}])
+        assert spf.triagePreFill.directTheft is False
+
+    def test_violates_assumptions(self):
+        spf = self._make_spf()
+        prefill_triage([spf], [{"id": "F-1", "classification": "trust-violation"}])
+        assert spf.triagePreFill.violatesAssumptions is True
+
+    def test_not_violates_assumptions_theft(self):
+        spf = self._make_spf()
+        prefill_triage([spf], [{"id": "F-1", "classification": "theft"}])
+        assert spf.triagePreFill.violatesAssumptions is False
+
+    def test_empty_findings(self):
+        prefill_triage([], [])  # should not crash
+
+    def test_unmatched_id_defaults(self):
+        spf = self._make_spf(finding_id="MISSING")
+        prefill_triage([spf], [{"id": "OTHER", "classification": "theft"}])
+        assert spf.triagePreFill.permissionless is True  # from access level
+        assert spf.triagePreFill.realistic is False  # no orig data
+
+
+# ── Chainable detection ──────────────────────────────────────────────────
+
+class TestDetectChainable:
+    def test_shared_code_refs(self):
+        spf1 = SeverityPrepFinding(findingId="F-1")
+        spf2 = SeverityPrepFinding(findingId="F-2")
+        findings = [
+            {"id": "F-1", "affectedCode": "src/Vault.sol:deposit()"},
+            {"id": "F-2", "affectedCode": "src/Vault.sol:withdraw()"},
+        ]
+        _detect_chainable([spf1, spf2], findings)
+        assert spf1.triagePreFill.chainable is True
+        assert spf2.triagePreFill.chainable is True
+
+    def test_no_shared_refs(self):
+        spf1 = SeverityPrepFinding(findingId="F-1")
+        spf2 = SeverityPrepFinding(findingId="F-2")
+        findings = [
+            {"id": "F-1", "affectedCode": "src/Vault.sol:deposit()"},
+            {"id": "F-2", "affectedCode": "src/Token.sol:transfer()"},
+        ]
+        _detect_chainable([spf1, spf2], findings)
+        assert spf1.triagePreFill.chainable is False
+        assert spf2.triagePreFill.chainable is False
+
+    def test_no_affected_code(self):
+        spf1 = SeverityPrepFinding(findingId="F-1")
+        findings = [{"id": "F-1"}]
+        _detect_chainable([spf1], findings)
+        assert spf1.triagePreFill.chainable is False
+
+    def test_single_finding_not_chainable(self):
+        spf1 = SeverityPrepFinding(findingId="F-1")
+        findings = [{"id": "F-1", "affectedCode": "src/Vault.sol:deposit()"}]
+        _detect_chainable([spf1], findings)
+        assert spf1.triagePreFill.chainable is False
+
+    def test_short_tokens_ignored(self):
+        """Tokens of 3 chars or less should not trigger chainability."""
+        spf1 = SeverityPrepFinding(findingId="F-1")
+        spf2 = SeverityPrepFinding(findingId="F-2")
+        findings = [
+            {"id": "F-1", "affectedCode": "src/A.sol"},
+            {"id": "F-2", "affectedCode": "lib/A.sol"},
+        ]
+        _detect_chainable([spf1, spf2], findings)
+        # "src" and "sol" are 3 chars → ignored, "A" is 1 char → ignored
+        assert spf1.triagePreFill.chainable is False
+
+
+# ── 7A.3  Confidence Auto-Score ─────────────────────────────────────────
+
+class TestScoreConfidence:
+    def test_all_signals_high(self):
+        spf = SeverityPrepFinding(findingId="F-1")
+        findings = [{
+            "id": "F-1", "poc": "code", "rootCause": "bug", "impact": "steals 100%",
+        }]
+        score_confidence([spf], findings)
+        assert spf.confidenceScore.hasPoc is True
+        assert spf.confidenceScore.rootCauseVerified is True
+        assert spf.confidenceScore.impactQuantified is True
+        assert spf.confidenceScore.autoConfidence == "high"
+
+    def test_two_signals_medium(self):
+        spf = SeverityPrepFinding(findingId="F-1")
+        findings = [{
+            "id": "F-1", "poc": "code", "rootCause": "bug", "impact": "some impact",
+        }]
+        score_confidence([spf], findings)
+        assert spf.confidenceScore.hasPoc is True
+        assert spf.confidenceScore.rootCauseVerified is True
+        assert spf.confidenceScore.impactQuantified is False
+        assert spf.confidenceScore.autoConfidence == "medium"
+
+    def test_one_signal_low(self):
+        spf = SeverityPrepFinding(findingId="F-1")
+        findings = [{
+            "id": "F-1", "poc": "", "rootCause": "bug", "impact": "unclear",
+        }]
+        score_confidence([spf], findings)
+        assert spf.confidenceScore.autoConfidence == "low"
+
+    def test_zero_signals_low(self):
+        spf = SeverityPrepFinding(findingId="F-1")
+        findings = [{"id": "F-1", "poc": "", "rootCause": "", "impact": ""}]
+        score_confidence([spf], findings)
+        assert spf.confidenceScore.autoConfidence == "low"
+
+    def test_impact_with_percent(self):
+        spf = SeverityPrepFinding(findingId="F-1")
+        findings = [{"id": "F-1", "poc": "", "rootCause": "", "impact": "50% of funds"}]
+        score_confidence([spf], findings)
+        assert spf.confidenceScore.impactQuantified is True
+
+    def test_impact_with_number(self):
+        spf = SeverityPrepFinding(findingId="F-1")
+        findings = [{"id": "F-1", "poc": "", "rootCause": "", "impact": "steals 1000 tokens"}]
+        score_confidence([spf], findings)
+        assert spf.confidenceScore.impactQuantified is True
+
+    def test_missing_finding_defaults_low(self):
+        spf = SeverityPrepFinding(findingId="MISSING")
+        score_confidence([spf], [])
+        assert spf.confidenceScore.autoConfidence == "low"
+
+    def test_empty_list(self):
+        score_confidence([], [])  # should not crash
+
+
+# ── 7A.4  Platform Rubric Lookup ────────────────────────────────────────
+
+class TestLookupPlatformRubric:
+    def test_code4rena_platform(self):
+        spf = SeverityPrepFinding(
+            findingId="F-1", typicalSeverity="Critical",
+            accessLevel="permissionless", scope="protocol-wide",
+            confidenceScore=ConfidenceScore(autoConfidence="high"),
+        )
+        lookup_platform_rubric([spf], {"platform": "code4rena"})
+        assert spf.platformRubric.platform == "code4rena"
+        assert spf.platformRubric.suggestedSeverity == "Critical"
+        assert "Code4rena" in spf.platformRubric.rubricNotes
+
+    def test_sherlock_platform(self):
+        spf = SeverityPrepFinding(
+            findingId="F-1", typicalSeverity="Critical",
+            accessLevel="permissionless", scope="protocol-wide",
+            confidenceScore=ConfidenceScore(autoConfidence="high"),
+        )
+        lookup_platform_rubric([spf], {"platform": "sherlock"})
+        assert spf.platformRubric.platform == "sherlock"
+        assert "Sherlock" in spf.platformRubric.rubricNotes
+
+    def test_immunefi_platform(self):
+        spf = SeverityPrepFinding(
+            findingId="F-1", typicalSeverity="High",
+            accessLevel="permissionless", scope="multi-user",
+            confidenceScore=ConfidenceScore(autoConfidence="high"),
+        )
+        lookup_platform_rubric([spf], {"platform": "immunefi"})
+        assert spf.platformRubric.platform == "immunefi"
+        assert "Immunefi" in spf.platformRubric.rubricNotes
+
+    def test_private_platform(self):
+        spf = SeverityPrepFinding(
+            findingId="F-1", typicalSeverity="Medium",
+            accessLevel="permissionless", scope="multi-user",
+            confidenceScore=ConfidenceScore(autoConfidence="high"),
+        )
+        lookup_platform_rubric([spf], {"platform": "private"})
+        assert spf.platformRubric.platform == "private"
+
+    def test_c4_alias(self):
+        spf = SeverityPrepFinding(
+            findingId="F-1", typicalSeverity="High",
+            accessLevel="permissionless", scope="protocol-wide",
+            confidenceScore=ConfidenceScore(autoConfidence="high"),
+        )
+        lookup_platform_rubric([spf], {"platform": "c4"})
+        assert spf.platformRubric.platform == "code4rena"
+
+    def test_cantina_alias(self):
+        spf = SeverityPrepFinding(
+            findingId="F-1", typicalSeverity="High",
+            accessLevel="permissionless", scope="protocol-wide",
+            confidenceScore=ConfidenceScore(autoConfidence="high"),
+        )
+        lookup_platform_rubric([spf], {"platform": "cantina"})
+        assert spf.platformRubric.platform == "code4rena"
+
+    def test_unknown_platform(self):
+        spf = SeverityPrepFinding(
+            findingId="F-1", typicalSeverity="High",
+            accessLevel="permissionless", scope="protocol-wide",
+            confidenceScore=ConfidenceScore(autoConfidence="high"),
+        )
+        lookup_platform_rubric([spf], {"platform": "unknown-platform"})
+        assert spf.platformRubric.platform == "unknown-platform"
+        assert spf.platformRubric.rubricNotes == ""
+
+    def test_empty_platform(self):
+        spf = SeverityPrepFinding(
+            findingId="F-1", typicalSeverity="High",
+            accessLevel="permissionless", scope="protocol-wide",
+            confidenceScore=ConfidenceScore(autoConfidence="high"),
+        )
+        lookup_platform_rubric([spf], {})
+        assert spf.platformRubric.platform == ""
+
+    def test_empty_findings(self):
+        lookup_platform_rubric([], {"platform": "code4rena"})  # should not crash
+
+
+# ── Platform severity mapping ────────────────────────────────────────────
+
+class TestMapPlatformSeverity:
+    def test_low_confidence_caps_at_medium(self):
+        assert _map_platform_severity("Critical", "permissionless", "protocol-wide", "low", "code4rena") == "Medium"
+
+    def test_low_confidence_caps_high_too(self):
+        assert _map_platform_severity("High", "permissionless", "protocol-wide", "low", "code4rena") == "Medium"
+
+    def test_privileged_access_downgrades(self):
+        assert _map_platform_severity("Critical", "privileged", "protocol-wide", "high", "code4rena") == "Medium"
+
+    def test_single_user_downgrades_critical(self):
+        assert _map_platform_severity("Critical", "permissionless", "single-user", "high", "code4rena") == "High"
+
+    def test_sherlock_low_confidence_medium_goes_low(self):
+        assert _map_platform_severity("Medium", "permissionless", "multi-user", "low", "sherlock") == "Low"
+
+    def test_no_downgrade_high_confidence(self):
+        assert _map_platform_severity("Critical", "permissionless", "protocol-wide", "high", "code4rena") == "Critical"
+
+    def test_medium_stays_medium(self):
+        assert _map_platform_severity("Medium", "permissionless", "multi-user", "high", "code4rena") == "Medium"
+
+    def test_low_stays_low(self):
+        assert _map_platform_severity("Low", "permissionless", "multi-user", "high", "code4rena") == "Low"
+
+
+# ── Orchestrator ─────────────────────────────────────────────────────────
+
+class TestRunAutomatedSeverityPrep:
+    def test_full_pipeline(self, tmp_path: Path):
+        result = run_automated_severity_prep(
+            tmp_path,
+            SAMPLE_VALIDATED_FINDINGS,
+            SAMPLE_TEST_RESULTS,
+            SAMPLE_SCOPE,
+            SAMPLE_THREAT_MODEL,
+            output_dir=tmp_path,
+        )
+        assert isinstance(result, SeverityPrep)
+        assert len(result.findings) == 5
+
+        # Check H-01 (theft, permissionless, high confidence)
+        h01 = result.findings[0]
+        assert h01.findingId == "H-01"
+        assert h01.impactCategory == "User fund theft (permissionless)"
+        assert h01.typicalSeverity == "Critical"
+        assert h01.accessLevel == "permissionless"
+        assert h01.triagePreFill.directTheft is True
+        assert h01.triagePreFill.permissionless is True
+        assert h01.triagePreFill.realistic is True
+        assert h01.confidenceScore.autoConfidence == "high"
+        assert h01.platformRubric.platform == "code4rena"
+        assert h01.platformRubric.suggestedSeverity == "Critical"
+
+        # Check H-02 (permanent-freeze, privileged)
+        h02 = result.findings[1]
+        assert h02.findingId == "H-02"
+        assert h02.accessLevel == "privileged"
+        assert h02.triagePreFill.permanent is True
+        assert h02.triagePreFill.permissionless is False
+
+        # Check M-01 (oracle-abuse)
+        m01 = result.findings[2]
+        assert m01.findingId == "M-01"
+        assert m01.impactCategory == "Oracle abuse"
+
+        # Check L-01 (misconfiguration, low confidence)
+        l01 = result.findings[3]
+        assert l01.findingId == "L-01"
+        assert l01.typicalSeverity == "Low"
+        assert l01.confidenceScore.autoConfidence == "low"
+
+    def test_empty_findings(self, tmp_path: Path):
+        result = run_automated_severity_prep(
+            tmp_path, {"findings": []}, {}, {}, {},
+        )
+        assert len(result.findings) == 0
+
+    def test_candidates_fallback(self, tmp_path: Path):
+        """Findings under 'candidates' key should also be processed."""
+        data = {
+            "candidates": [
+                {
+                    "id": "CAND-001",
+                    "title": "Test candidate",
+                    "classification": "theft",
+                    "poc": "test",
+                    "rootCause": "bug",
+                    "impact": "steals 100%",
+                },
+            ]
+        }
+        result = run_automated_severity_prep(
+            tmp_path, data, {}, {"platform": "sherlock"}, {},
+        )
+        assert len(result.findings) == 1
+        assert result.findings[0].findingId == "CAND-001"
+
+    def test_no_duplicate_from_candidates_and_findings(self, tmp_path: Path):
+        """Same ID in both findings and candidates should not duplicate."""
+        data = {
+            "findings": [
+                {"id": "F-1", "title": "A", "classification": "theft"},
+            ],
+            "candidates": [
+                {"id": "F-1", "title": "A duplicate", "classification": "theft"},
+            ],
+        }
+        result = run_automated_severity_prep(
+            tmp_path, data, {}, {}, {},
+        )
+        assert len(result.findings) == 1
+
+    def test_saves_raw_summary(self, tmp_path: Path):
+        run_automated_severity_prep(
+            tmp_path,
+            SAMPLE_VALIDATED_FINDINGS,
+            SAMPLE_TEST_RESULTS,
+            SAMPLE_SCOPE,
+            SAMPLE_THREAT_MODEL,
+            output_dir=tmp_path,
+        )
+        raw_files = list(tmp_path.glob("raw/severity-prep-summary*"))
+        assert len(raw_files) == 1
+
+    def test_serialization_roundtrip(self, tmp_path: Path):
+        result = run_automated_severity_prep(
+            tmp_path,
+            SAMPLE_VALIDATED_FINDINGS,
+            SAMPLE_TEST_RESULTS,
+            SAMPLE_SCOPE,
+            SAMPLE_THREAT_MODEL,
+        )
+        d = result.to_dict()
+        j = json.dumps(d, indent=2)
+        loaded = json.loads(j)
+        assert len(loaded["findings"]) == 5
+        assert loaded["findings"][0]["findingId"] == "H-01"
+        assert loaded["findings"][0]["triagePreFill"]["directTheft"] is True
+        assert loaded["findings"][0]["confidenceScore"]["autoConfidence"] == "high"
+        assert loaded["findings"][0]["platformRubric"]["platform"] == "code4rena"
+
+    def test_no_output_dir(self, tmp_path: Path):
+        """Should work without output_dir (no raw save)."""
+        result = run_automated_severity_prep(
+            tmp_path,
+            SAMPLE_VALIDATED_FINDINGS,
+            SAMPLE_TEST_RESULTS,
+            SAMPLE_SCOPE,
+            SAMPLE_THREAT_MODEL,
+        )
+        assert len(result.findings) == 5
+
+    def test_non_dict_findings_skipped(self, tmp_path: Path):
+        data = {"findings": ["not a dict", 42, None, {"id": "F-1", "title": "ok", "classification": "theft"}]}
+        result = run_automated_severity_prep(tmp_path, data, {}, {}, {})
+        assert len(result.findings) == 1
+
+    def test_chainable_detection_in_pipeline(self, tmp_path: Path):
+        """Two findings sharing Vault.sol should be flagged as chainable."""
+        data = {
+            "findings": [
+                {"id": "F-1", "title": "A", "classification": "theft", "affectedCode": "src/Vault.sol:deposit()"},
+                {"id": "F-2", "title": "B", "classification": "dos", "affectedCode": "src/Vault.sol:withdraw()"},
+            ],
+        }
+        result = run_automated_severity_prep(tmp_path, data, {}, {}, {})
+        assert result.findings[0].triagePreFill.chainable is True
+        assert result.findings[1].triagePreFill.chainable is True

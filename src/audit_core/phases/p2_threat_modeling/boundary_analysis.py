@@ -21,6 +21,60 @@ def _log(msg: str) -> None:
     log(PHASE, msg)
 
 
+# ── DeFiHackLabs exploit category mapping ─────────────────────────────────
+
+_DEFIHACKLABS_CATEGORIES: list[tuple[list[str], str, str]] = [
+    # (boundary keywords, exploit category, evidence note)
+    (["oracle", "price"], "price-manipulation", "DeFiHackLabs: flash-loan oracle manipulation PoCs"),
+    (["reentr", "callback", "777", "1363"], "reentrancy", "DeFiHackLabs: read-only and cross-function reentrancy PoCs"),
+    (["proxy", "upgrade", "implementation"], "uninitialized-proxy", "DeFiHackLabs: uninitialized proxy and storage collision PoCs"),
+    (["accounting", "deposit", "withdraw", "vault"], "donation-attack", "DeFiHackLabs: first-depositor and donation/inflation attack PoCs"),
+    (["governance", "timelock", "vote"], "governance-attack", "DeFiHackLabs: governance manipulation PoCs"),
+    (["signature", "permit", "nonce"], "signature-replay", "DeFiHackLabs: signature replay and permit abuse PoCs"),
+    (["bridge", "cross-chain", "message"], "bridge-exploit", "DeFiHackLabs: cross-chain message replay PoCs"),
+    (["liquidat"], "liquidation-exploit", "DeFiHackLabs: liquidation manipulation and bad-debt PoCs"),
+    (["dex", "swap", "router"], "sandwich-attack", "DeFiHackLabs: sandwich and MEV extraction PoCs"),
+    (["emergency", "rescue", "sweep"], "privilege-escalation", "DeFiHackLabs: emergency function misuse PoCs"),
+]
+
+
+def _match_defihacklabs(boundary_name: str) -> list[tuple[str, str]]:
+    """Return (exploit_category, evidence_note) for matching DeFiHackLabs patterns."""
+    matches: list[tuple[str, str]] = []
+    name_lower = boundary_name.lower()
+    for keywords, category, note in _DEFIHACKLABS_CATEGORIES:
+        if any(kw in name_lower for kw in keywords):
+            matches.append((category, note))
+    return matches
+
+
+# ── SWC Registry weakness classification ──────────────────────────────────
+
+_SWC_MAPPING: dict[str, tuple[str, str]] = {
+    # bug_class → (SWC ID, SWC title)
+    "reentrancy": ("SWC-107", "Reentrancy"),
+    "access-control-bypass": ("SWC-100", "Function Default Visibility"),
+    "emergency-misuse": ("SWC-106", "Unprotected SELFDESTRUCT Instruction"),
+    "composability": ("SWC-112", "Delegatecall to Untrusted Callee"),
+    "liveness": ("SWC-113", "DoS with Failed Call"),
+    "mev-extraction": ("SWC-114", "Transaction Order Dependence"),
+    "temporal-manipulation": ("SWC-116", "Block values as a proxy for time"),
+    "price-manipulation": ("SWC-120", "Weak Sources of Randomness from Chain Attributes"),
+    "upgrade-safety": ("SWC-124", "Write to Arbitrary Storage Location"),
+    "accounting": ("SWC-101", "Integer Overflow and Underflow"),
+    "signature-replay": ("SWC-117", "Signature Malleability"),
+    "token-behaviour": ("SWC-130", "Token Standard Non-Compliance"),
+    "liquidation-manipulation": ("SWC-105", "Unprotected Ether Withdrawal"),
+    "governance-attack": ("SWC-115", "Authorization through tx.origin"),
+    "external-dependency": ("SWC-110", "Assert Violation"),
+}
+
+
+def _classify_swc(bug_class: str) -> tuple[str, str] | None:
+    """Return (SWC ID, SWC title) for a given bug class."""
+    return _SWC_MAPPING.get(bug_class)
+
+
 # ── risk-detection heuristics ──────────────────────────────────────────────
 
 _BOUNDARY_RISK_PATTERNS: list[tuple[list[str], str, str, str]] = [
@@ -226,13 +280,27 @@ def run_boundary_analysis(
         b_name = boundary.get("name", "") if isinstance(boundary, dict) else str(boundary)
         matches = _match_boundary_to_patterns(b_name)
         for cluster_name, desc, bug_class in matches:
+            # SWC classification
+            swc = _classify_swc(bug_class)
+            swc_note = f" [{swc[0]}: {swc[1]}]" if swc else ""
+
             clusters.append(RiskCluster(
                 name=f"{b_name} — {cluster_name}",
-                description=desc,
+                description=f"{desc}{swc_note}",
                 risks=[cluster_name],
                 relatedBoundaries=[b_name],
             ))
             bug_class_counts[bug_class] = bug_class_counts.get(bug_class, 0) + 1
+
+        # DeFiHackLabs exploit matching
+        exploit_matches = _match_defihacklabs(b_name)
+        for exploit_cat, evidence in exploit_matches:
+            clusters.append(RiskCluster(
+                name=f"{b_name} — known exploit pattern: {exploit_cat}",
+                description=evidence,
+                risks=[exploit_cat],
+                relatedBoundaries=[b_name],
+            ))
 
     # Value-flow and attack-surface derived clusters
     clusters.extend(_clusters_from_value_flow(value_flow))
@@ -241,14 +309,16 @@ def run_boundary_analysis(
     # Promote bug classes that appear across ≥ 2 boundaries
     top_bug_classes: list[BugClass] = []
     for bc, count in sorted(bug_class_counts.items(), key=lambda x: -x[1]):
+        swc = _classify_swc(bc)
+        swc_note = f" [{swc[0]}]" if swc else ""
         if count >= 2:
             top_bug_classes.append(BugClass(
-                bugClass=bc,
+                bugClass=f"{bc}{swc_note}",
                 rationale=f"Appears across {count} trust boundaries",
             ))
         else:
             top_bug_classes.append(BugClass(
-                bugClass=bc,
+                bugClass=f"{bc}{swc_note}",
                 rationale="Identified from boundary analysis",
             ))
 

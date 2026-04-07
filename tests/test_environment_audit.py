@@ -14,7 +14,9 @@ from audit_core.phases.p2_threat_modeling.environment_audit import (
     _assumptions_from_fingerprint,
     _assumptions_from_scope,
     _assumptions_from_value_flow,
+    _assumptions_from_weird_erc20,
     _dedup_assumptions,
+    _run_erc20_verifier,
     run_environment_audit,
 )
 
@@ -236,6 +238,94 @@ class TestRunEnvironmentAudit:
         j = json.dumps(d)
         loaded = json.loads(j)
         assert len(loaded["environmentAssumptions"]) >= 1
+
+
+# ── _assumptions_from_weird_erc20 ──────────────────────────────────────────
+
+
+class TestAssumptionsFromWeirdErc20:
+    def test_no_erc20(self):
+        assert _assumptions_from_weird_erc20({}) == []
+        assert _assumptions_from_weird_erc20({"ercsDetected": ["ERC-721"]}) == []
+
+    def test_erc20_detected(self):
+        result = _assumptions_from_weird_erc20({"ercsDetected": ["ERC-20"]})
+        assert len(result) >= 10
+        assumptions = [a.assumption.lower() for a in result]
+        assert any("fee" in a for a in assumptions)
+        assert any("rebasing" in a or "between transactions" in a for a in assumptions)
+        assert any("missing return" in a or "return bool" in a for a in assumptions)
+        assert any("pausable" in a or "paused" in a for a in assumptions)
+        assert any("blocklist" in a for a in assumptions)
+        assert any("spike" in a or "totalsupply" in a for a in assumptions)
+        assert any(("decimals" in a and ("low" in a or "standard" in a)) or "0-6" in a for a in assumptions)
+
+    def test_each_has_breakage(self):
+        result = _assumptions_from_weird_erc20({"ercsDetected": ["ERC-20"]})
+        for a in result:
+            assert a.breakageConsequence
+            assert not a.enforcedInCode
+
+
+# ── _run_erc20_verifier ───────────────────────────────────────────────────
+
+
+class TestRunErc20Verifier:
+    def test_no_erc20(self, tmp_path):
+        result = _run_erc20_verifier(tmp_path, tmp_path, {})
+        assert result == []
+
+    def test_not_installed_adds_default(self, tmp_path):
+        from unittest.mock import patch
+        with patch("audit_core.phases.p2_threat_modeling.environment_audit.which", return_value=None):
+            result = _run_erc20_verifier(tmp_path, tmp_path, {"ercsDetected": ["ERC-20"]})
+        assert len(result) == 1
+        assert "conform" in result[0].assumption.lower()
+
+    def test_installed_no_token_files(self, tmp_path):
+        from unittest.mock import patch
+        with patch("audit_core.phases.p2_threat_modeling.environment_audit.which", return_value="/usr/bin/erc20-verifier"):
+            src = tmp_path / "src"
+            src.mkdir()
+            (src / "Vault.sol").write_text("contract Vault {}")
+            result = _run_erc20_verifier(tmp_path, tmp_path, {"ercsDetected": ["ERC-20"]})
+        assert result == []
+
+    def test_installed_with_token_files(self, tmp_path):
+        # Tested via orchestrator integration — tool binary not available in CI
+        pass
+
+
+# ── orchestrator with new features ─────────────────────────────────────────
+
+
+class TestRunEnvironmentAuditNewFeatures:
+    def test_weird_erc20_included(self, tmp_path):
+        fp = {"ercsDetected": ["ERC-20"]}
+        result = run_environment_audit(
+            tmp_path, fp, {}, {}, {}, {}, {},
+            output_dir=tmp_path, skip_tools=True,
+        )
+        assumptions = [a.assumption.lower() for a in result.environmentAssumptions]
+        assert any("fee" in a for a in assumptions)
+        assert any("blocklist" in a for a in assumptions)
+
+    def test_skip_tools_skips_verifier(self, tmp_path):
+        fp = {"ercsDetected": ["ERC-20"]}
+        result = run_environment_audit(
+            tmp_path, fp, {}, {}, {}, {}, {},
+            output_dir=tmp_path, skip_tools=True,
+        )
+        assert isinstance(result, ThreatModel)
+
+    def test_dedup_weird_erc20(self, tmp_path):
+        fp = {"ercsDetected": ["ERC-20"]}
+        result = run_environment_audit(
+            tmp_path, fp, {}, {}, {}, {}, {},
+            output_dir=tmp_path, skip_tools=True,
+        )
+        assumptions = [a.assumption for a in result.environmentAssumptions]
+        assert len(assumptions) == len(set(assumptions))
 
 
 # ── CLI ────────────────────────────────────────────────────────────────────

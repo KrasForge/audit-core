@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from audit_core.models import CoverageAnalysis, CoverageBranchEntry
+from audit_core.models import CoverageAnalysis, CoverageBranchEntry, TestCoverage
 from audit_core.runner import log, run, save_raw, which
 
 PHASE = "1.5.1"
@@ -54,6 +54,107 @@ def parse_forge_coverage(output: str) -> list[dict]:
             "function": float(m.group(5)),
         })
     return records
+
+
+# ── LCOV-based coverage parsing ─────────────────────────────────────────────
+
+_LCOV_SF = re.compile(r"^SF:(.+)$", re.MULTILINE)
+
+
+def _extract_lcov_int(block: str, pattern: str) -> int:
+    """Extract an integer from an LCOV summary record (e.g. LF:42)."""
+    m = re.search(pattern, block, re.MULTILINE)
+    return int(m.group(1)) if m else 0
+
+
+def parse_lcov_to_records(raw: str) -> list[dict]:
+    """Parse LCOV tracefile into per-file coverage records.
+
+    Returns list of ``{"file", "line", "statement", "branch", "function"}``
+    with percentage values, matching the format of ``parse_forge_coverage``.
+    """
+    records: list[dict] = []
+    blocks = raw.split("end_of_record")
+
+    for block in blocks:
+        sf_match = _LCOV_SF.search(block)
+        if not sf_match:
+            continue
+        source_file = sf_match.group(1).strip()
+
+        # Line coverage from LF (found) / LH (hit)
+        lf = _extract_lcov_int(block, r"^LF:(\d+)$")
+        lh = _extract_lcov_int(block, r"^LH:(\d+)$")
+
+        # Function coverage from FNF / FNH
+        fnf = _extract_lcov_int(block, r"^FNF:(\d+)$")
+        fnh = _extract_lcov_int(block, r"^FNH:(\d+)$")
+
+        # Branch coverage from BRF / BRH
+        brf = _extract_lcov_int(block, r"^BRF:(\d+)$")
+        brh = _extract_lcov_int(block, r"^BRH:(\d+)$")
+
+        line_pct = round(lh / lf * 100, 2) if lf else 0.0
+        func_pct = round(fnh / fnf * 100, 2) if fnf else 0.0
+        branch_pct = round(brh / brf * 100, 2) if brf else 0.0
+        # Statement ≈ line for LCOV (no separate statement counter)
+        stmt_pct = line_pct
+
+        records.append({
+            "file": source_file,
+            "line": line_pct,
+            "statement": stmt_pct,
+            "branch": branch_pct,
+            "function": func_pct,
+        })
+
+    return records
+
+
+def records_to_test_coverage(
+    records: list[dict],
+) -> tuple[TestCoverage, list[str], list[str]]:
+    """Convert per-file coverage records to a TestCoverage dataclass.
+
+    Returns ``(TestCoverage, zeroCoverage, lowBranchCoverage)`` matching
+    the shape expected by ``test_scan.py``.
+    """
+    cov = TestCoverage()
+    zero_cov: list[str] = []
+    low_branch: list[str] = []
+
+    if not records:
+        return cov, zero_cov, low_branch
+
+    lines_pcts: list[float] = []
+    stmts_pcts: list[float] = []
+    branch_pcts: list[float] = []
+    func_pcts: list[float] = []
+
+    for r in records:
+        l_pct = r["line"]
+        s_pct = r["statement"]
+        b_pct = r["branch"]
+        f_pct = r["function"]
+
+        lines_pcts.append(l_pct)
+        stmts_pcts.append(s_pct)
+        branch_pcts.append(b_pct)
+        func_pcts.append(f_pct)
+
+        if l_pct == 0.0 and f_pct == 0.0:
+            zero_cov.append(r["file"])
+        if b_pct < 50.0:
+            low_branch.append(r["file"])
+
+    cov.linePercent = round(sum(lines_pcts) / len(lines_pcts), 2)
+    cov.statementPercent = round(sum(stmts_pcts) / len(stmts_pcts), 2)
+    cov.branchPercent = round(sum(branch_pcts) / len(branch_pcts), 2)
+    cov.functionPercent = round(sum(func_pcts) / len(func_pcts), 2)
+    cov.zeroCoverage = zero_cov
+    cov.lowBranchCoverage = low_branch
+
+    return cov, zero_cov, low_branch
 
 
 # ── coverage classification ────────────────────────────────────────────────
@@ -204,36 +305,36 @@ def run_forge_coverage(
     records: list[dict] = []
 
     if not skip_tools and which("forge"):
-        _log("running forge coverage --report summary")
-        result = run(
-            ["forge", "coverage", "--report", "summary"],
+        # Primary: LCOV structured output
+        _log("running forge coverage --report lcov")
+        lcov_result = run(
+            ["forge", "coverage", "--report", "lcov"],
             cwd=repo,
             timeout=600,
         )
-        save_raw(output_dir, "forge-coverage-summary", result.stdout)
-        if result.stderr:
-            save_raw(output_dir, "forge-coverage-summary-stderr", result.stderr)
+        lcov_path = repo / "lcov.info"
+        if lcov_result.returncode == 0 and lcov_path.exists():
+            lcov_content = lcov_path.read_text(errors="replace")
+            save_raw(output_dir, "forge-coverage-lcov", lcov_content)
+            records = parse_lcov_to_records(lcov_content)
+            _log(f"parsed {len(records)} contract coverage records from lcov")
 
-        if result.returncode == 0:
-            records = parse_forge_coverage(result.stdout)
-            _log(f"parsed {len(records)} contract coverage records")
-        else:
-            _log(f"forge coverage failed (exit {result.returncode})")
-
-        # Also run LCOV report for detailed data (if summary succeeded)
-        if result.returncode == 0:
-            _log("running forge coverage --report lcov")
-            lcov_result = run(
-                ["forge", "coverage", "--report", "lcov"],
+        # Fallback: summary table (regex-based)
+        if not records:
+            _log("running forge coverage --report summary (fallback)")
+            result = run(
+                ["forge", "coverage", "--report", "summary"],
                 cwd=repo,
                 timeout=600,
             )
-            if lcov_result.returncode == 0 and (repo / "lcov.info").exists():
-                lcov_content = (repo / "lcov.info").read_text(errors="replace")
-                save_raw(output_dir, "forge-coverage-lcov", lcov_content)
-                _log("saved lcov.info")
+            save_raw(output_dir, "forge-coverage-summary", result.stdout)
+            if result.stderr:
+                save_raw(output_dir, "forge-coverage-summary-stderr", result.stderr)
+            if result.returncode == 0:
+                records = parse_forge_coverage(result.stdout)
+                _log(f"parsed {len(records)} records from summary (fallback)")
             else:
-                _log("lcov report not generated")
+                _log(f"forge coverage failed (exit {result.returncode})")
     elif skip_tools:
         _log("skipping forge (--skip-tools)")
     else:

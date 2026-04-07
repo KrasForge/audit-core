@@ -9,9 +9,11 @@ import pytest
 
 from audit_core.models import BugClass, RiskCluster, ThreatModel
 from audit_core.phases.p2_threat_modeling.boundary_analysis import (
+    _classify_swc,
     _clusters_from_attack_surface,
     _clusters_from_value_flow,
     _match_boundary_to_patterns,
+    _match_defihacklabs,
     run_boundary_analysis,
 )
 
@@ -189,6 +191,128 @@ class TestRunBoundaryAnalysis:
         j = json.dumps(d)
         loaded = json.loads(j)
         assert "riskClusters" in loaded
+
+
+# ── _match_defihacklabs ───────────────────────────────────────────────────
+
+
+class TestMatchDefihacklabs:
+    def test_oracle_boundary(self):
+        matches = _match_defihacklabs("Protocol ↔ oracle feed")
+        assert any("price-manipulation" in m[0] for m in matches)
+
+    def test_reentrancy_boundary(self):
+        matches = _match_defihacklabs("Token callback reentrancy")
+        assert any("reentrancy" in m[0] for m in matches)
+
+    def test_proxy_boundary(self):
+        matches = _match_defihacklabs("Proxy ↔ implementation upgrade")
+        assert any("uninitialized-proxy" in m[0] for m in matches)
+
+    def test_vault_boundary(self):
+        matches = _match_defihacklabs("User ↔ vault deposit accounting")
+        assert any("donation-attack" in m[0] for m in matches)
+
+    def test_governance_boundary(self):
+        matches = _match_defihacklabs("Governance vote timelock")
+        assert any("governance-attack" in m[0] for m in matches)
+
+    def test_signature_boundary(self):
+        matches = _match_defihacklabs("Permit signature nonce")
+        assert any("signature-replay" in m[0] for m in matches)
+
+    def test_bridge_boundary(self):
+        matches = _match_defihacklabs("Cross-chain bridge message")
+        assert any("bridge-exploit" in m[0] for m in matches)
+
+    def test_liquidation_boundary(self):
+        matches = _match_defihacklabs("Liquidation threshold")
+        assert any("liquidation-exploit" in m[0] for m in matches)
+
+    def test_dex_boundary(self):
+        matches = _match_defihacklabs("DEX swap router")
+        assert any("sandwich-attack" in m[0] for m in matches)
+
+    def test_emergency_boundary(self):
+        matches = _match_defihacklabs("Emergency rescue sweep")
+        assert any("privilege-escalation" in m[0] for m in matches)
+
+    def test_no_match(self):
+        assert _match_defihacklabs("unrelated boundary") == []
+
+    def test_evidence_notes_present(self):
+        matches = _match_defihacklabs("oracle price feed")
+        for _, note in matches:
+            assert "DeFiHackLabs" in note
+
+
+# ── _classify_swc ─────────────────────────────────────────────────────────
+
+
+class TestClassifySwc:
+    def test_reentrancy(self):
+        result = _classify_swc("reentrancy")
+        assert result is not None
+        assert result[0] == "SWC-107"
+
+    def test_access_control(self):
+        result = _classify_swc("access-control-bypass")
+        assert result is not None
+        assert "SWC-100" in result[0]
+
+    def test_upgrade_safety(self):
+        result = _classify_swc("upgrade-safety")
+        assert result is not None
+        assert "SWC-124" in result[0]
+
+    def test_unknown_returns_none(self):
+        assert _classify_swc("unknown-bug-class") is None
+
+    def test_all_mapped_classes(self):
+        known = [
+            "reentrancy", "access-control-bypass", "composability",
+            "liveness", "mev-extraction", "temporal-manipulation",
+            "price-manipulation", "upgrade-safety", "accounting",
+            "signature-replay", "token-behaviour",
+        ]
+        for bc in known:
+            result = _classify_swc(bc)
+            assert result is not None, f"Missing SWC for {bc}"
+
+
+# ── boundary analysis with DeFiHackLabs + SWC ─────────────────────────────
+
+
+class TestBoundaryAnalysisNewFeatures:
+    def test_swc_in_cluster_description(self, tmp_path):
+        existing_tm = {"trustBoundaries": [{"name": "Protocol ↔ oracle feed"}]}
+        result = run_boundary_analysis(
+            tmp_path, existing_tm, {}, {}, {}, existing_tm,
+            output_dir=tmp_path,
+        )
+        descs = [c.description for c in result.riskClusters]
+        assert any("SWC" in d for d in descs)
+
+    def test_defihacklabs_clusters_added(self, tmp_path):
+        existing_tm = {"trustBoundaries": [{"name": "Token callback reentrancy"}]}
+        result = run_boundary_analysis(
+            tmp_path, existing_tm, {}, {}, {}, existing_tm,
+            output_dir=tmp_path,
+        )
+        names = [c.name for c in result.riskClusters]
+        assert any("known exploit pattern" in n for n in names)
+
+    def test_swc_in_bug_class(self, tmp_path):
+        existing_tm = {"trustBoundaries": [
+            {"name": "oracle feed 1"},
+            {"name": "oracle feed 2"},
+        ]}
+        result = run_boundary_analysis(
+            tmp_path, existing_tm, {}, {}, {}, existing_tm,
+            output_dir=tmp_path,
+        )
+        bug_classes = [bc.bugClass for bc in result.topBugClasses]
+        assert any("SWC" in bc for bc in bug_classes)
 
 
 # ── CLI ────────────────────────────────────────────────────────────────────

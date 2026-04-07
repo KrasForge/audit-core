@@ -14,7 +14,7 @@ import re
 from pathlib import Path
 
 from audit_core.models import ReviewQueueEntry, ThreatModel, TraceSpec
-from audit_core.runner import log, save_raw
+from audit_core.runner import log, run, save_raw, which
 
 PHASE = "2.2"
 
@@ -199,6 +199,89 @@ def _build_review_queue(
     return queue
 
 
+# ── solidity-metrics complexity boosting ───────────────────────────────────
+
+def _run_solidity_metrics(
+    repo: Path,
+    output_dir: Path,
+) -> dict[str, int]:
+    """Run ``solidity-code-metrics`` and return per-contract complexity scores.
+
+    Returns a dict mapping contract/file name to complexity score.
+    Higher score = higher audit priority.
+    """
+    if not which("solidity-code-metrics"):
+        _log("solidity-code-metrics not found, skipping complexity boosting")
+        return {}
+
+    source_dirs = ("src", "contracts", "solidity", "protocol")
+    source_root = repo
+    for d in source_dirs:
+        candidate = repo / d
+        if candidate.is_dir() and any(candidate.rglob("*.sol")):
+            source_root = candidate
+            break
+
+    sol_files = list(source_root.rglob("*.sol"))
+    if not sol_files:
+        return {}
+
+    result = run(
+        ["solidity-code-metrics"] + [str(f) for f in sol_files[:50]] + ["--json"],
+        cwd=repo,
+        timeout=120,
+    )
+    save_raw(output_dir, "solidity-metrics", result.stdout + result.stderr)
+
+    complexity: dict[str, int] = {}
+    if result.stdout.strip():
+        try:
+            import json
+            data = json.loads(result.stdout)
+            # Parse metrics JSON — structure varies by version
+            if isinstance(data, dict):
+                for contract_name, metrics in data.items():
+                    if isinstance(metrics, dict):
+                        score = metrics.get("complexity", metrics.get("cyclomaticComplexity", 0))
+                        if isinstance(score, (int, float)):
+                            complexity[contract_name] = int(score)
+            elif isinstance(data, list):
+                for item in data:
+                    name = item.get("name", item.get("contract", ""))
+                    score = item.get("complexity", item.get("cyclomaticComplexity", 0))
+                    if name and isinstance(score, (int, float)):
+                        complexity[name] = int(score)
+        except (json.JSONDecodeError, KeyError, TypeError):
+            _log("failed to parse solidity-code-metrics JSON output")
+
+    _log(f"solidity-metrics: {len(complexity)} contracts with complexity data")
+    return complexity
+
+
+def _boost_by_complexity(
+    queue: list[ReviewQueueEntry],
+    complexity: dict[str, int],
+) -> list[ReviewQueueEntry]:
+    """Boost review queue priorities based on complexity scores."""
+    if not complexity:
+        return queue
+
+    # Determine high-complexity threshold (top 25%)
+    scores = sorted(complexity.values(), reverse=True)
+    threshold = scores[len(scores) // 4] if scores else 0
+
+    for entry in queue:
+        ep_lower = entry.entryPoint.lower()
+        for contract_name, score in complexity.items():
+            if contract_name.lower() in ep_lower or ep_lower in contract_name.lower():
+                if score >= threshold and entry.priority > 1:
+                    entry.priority = max(1, entry.priority - 1)
+                break
+
+    queue.sort(key=lambda e: e.priority)
+    return queue
+
+
 # ── trace-spec generation ──────────────────────────────────────────────────
 
 _FLOW_TEMPLATES: dict[str, dict] = {
@@ -305,6 +388,7 @@ def run_review_planning(
     existing_tm: dict,
     *,
     output_dir: Path | None = None,
+    skip_tools: bool = False,
 ) -> ThreatModel:
     """Phase 2.2 — review planning and prioritization.
 
@@ -321,6 +405,13 @@ def run_review_planning(
 
     review_queue = _build_review_queue(entry_points, risk_clusters, untested)
     trace_specs = _generate_trace_specs(entry_points, actors)
+
+    # Complexity-driven prioritisation
+    if not skip_tools:
+        tool_dir = output_dir / "review-tools" if output_dir else repo / "review-tools"
+        tool_dir.mkdir(parents=True, exist_ok=True)
+        complexity = _run_solidity_metrics(repo, tool_dir)
+        review_queue = _boost_by_complexity(review_queue, complexity)
 
     _log(f"review queue: {len(review_queue)} entries, traces: {len(trace_specs)}")
 

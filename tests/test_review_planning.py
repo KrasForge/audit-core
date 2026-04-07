@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
 from audit_core.models import ReviewQueueEntry, ThreatModel, TraceSpec
 from audit_core.phases.p2_threat_modeling.review_planning import (
+    _boost_by_complexity,
     _build_review_queue,
     _classify_entry_point,
     _extract_entry_points,
     _extract_untested_paths,
     _generate_trace_specs,
+    _run_solidity_metrics,
     run_review_planning,
 )
 
@@ -282,6 +286,120 @@ class TestRunReviewPlanning:
         # withdraw is in untested → should be in queue
         entry_names = [e.entryPoint for e in result.reviewQueue]
         assert "withdraw" in entry_names
+
+
+# ── _run_solidity_metrics ──────────────────────────────────────────────────
+
+MOD = "audit_core.phases.p2_threat_modeling.review_planning"
+
+
+class TestRunSolidityMetrics:
+    @patch(f"{MOD}.which", return_value=None)
+    def test_not_installed(self, mock_which, tmp_path):
+        result = _run_solidity_metrics(tmp_path, tmp_path)
+        assert result == {}
+
+    @patch(f"{MOD}.which", return_value="/usr/bin/solidity-code-metrics")
+    def test_no_sol_files(self, mock_which, tmp_path):
+        result = _run_solidity_metrics(tmp_path, tmp_path)
+        assert result == {}
+
+    @patch(f"{MOD}.run")
+    @patch(f"{MOD}.which", return_value="/usr/bin/solidity-code-metrics")
+    def test_with_dict_output(self, mock_which, mock_run, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Vault.sol").write_text("contract Vault {}")
+        mock_run.return_value = subprocess.CompletedProcess(
+            [], 0,
+            stdout=json.dumps({"Vault": {"complexity": 15}}),
+            stderr="",
+        )
+        result = _run_solidity_metrics(tmp_path, tmp_path)
+        assert result == {"Vault": 15}
+
+    @patch(f"{MOD}.run")
+    @patch(f"{MOD}.which", return_value="/usr/bin/solidity-code-metrics")
+    def test_with_list_output(self, mock_which, mock_run, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Token.sol").write_text("contract Token {}")
+        mock_run.return_value = subprocess.CompletedProcess(
+            [], 0,
+            stdout=json.dumps([{"name": "Token", "complexity": 8}]),
+            stderr="",
+        )
+        result = _run_solidity_metrics(tmp_path, tmp_path)
+        assert result == {"Token": 8}
+
+    @patch(f"{MOD}.run")
+    @patch(f"{MOD}.which", return_value="/usr/bin/solidity-code-metrics")
+    def test_invalid_json(self, mock_which, mock_run, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "X.sol").write_text("contract X {}")
+        mock_run.return_value = subprocess.CompletedProcess([], 0, stdout="not json", stderr="")
+        result = _run_solidity_metrics(tmp_path, tmp_path)
+        assert result == {}
+
+
+# ── _boost_by_complexity ──────────────────────────────────────────────────
+
+
+class TestBoostByComplexity:
+    def test_empty_complexity(self):
+        queue = [ReviewQueueEntry(priority=3, entryPoint="deposit")]
+        result = _boost_by_complexity(queue, {})
+        assert result[0].priority == 3
+
+    def test_high_complexity_boosts(self):
+        queue = [
+            ReviewQueueEntry(priority=3, entryPoint="Vault.deposit"),
+            ReviewQueueEntry(priority=3, entryPoint="Token.transfer"),
+        ]
+        complexity = {"Vault": 20, "Token": 2}
+        result = _boost_by_complexity(queue, complexity)
+        vault_entry = [e for e in result if "Vault" in e.entryPoint][0]
+        assert vault_entry.priority < 3
+
+    def test_already_priority_1_not_boosted(self):
+        queue = [ReviewQueueEntry(priority=1, entryPoint="Vault")]
+        complexity = {"Vault": 50}
+        result = _boost_by_complexity(queue, complexity)
+        assert result[0].priority == 1
+
+    def test_sorted_after_boost(self):
+        queue = [
+            ReviewQueueEntry(priority=3, entryPoint="LowComplex"),
+            ReviewQueueEntry(priority=3, entryPoint="HighComplex"),
+        ]
+        complexity = {"HighComplex": 30, "LowComplex": 1}
+        result = _boost_by_complexity(queue, complexity)
+        assert result[0].priority <= result[-1].priority
+
+
+# ── orchestrator with skip_tools ──────────────────────────────────────────
+
+
+class TestRunReviewPlanningNewFeatures:
+    def test_skip_tools(self, tmp_path):
+        result = run_review_planning(
+            tmp_path, {}, {}, {}, {},
+            output_dir=tmp_path, skip_tools=True,
+        )
+        assert isinstance(result, ThreatModel)
+
+    @patch(f"{MOD}._run_solidity_metrics", return_value={"Vault": 20})
+    def test_complexity_integration(self, mock_metrics, tmp_path):
+        surface = {
+            "attackSurface": [{"target": "Vault.deposit"}],
+            "testCoverage": {},
+        }
+        result = run_review_planning(
+            tmp_path, {}, {}, surface, {},
+            output_dir=tmp_path, skip_tools=False,
+        )
+        assert isinstance(result, ThreatModel)
 
 
 # ── CLI ────────────────────────────────────────────────────────────────────

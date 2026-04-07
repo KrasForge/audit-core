@@ -19,13 +19,143 @@ from audit_core.models import (
     SpecDriftFinding,
     ThreatModel,
 )
-from audit_core.runner import log, save_raw
+from audit_core.runner import log, run, save_raw, which
 
 PHASE = "2.3"
 
 
 def _log(msg: str) -> None:
     log(PHASE, msg)
+
+
+# ── scribble docgen — spec coverage check ──────────────────────────────────
+
+def _run_scribble_docgen(
+    repo: Path,
+    output_dir: Path,
+) -> list[str]:
+    """Extract Scribble annotations from source and return annotated flows."""
+    if not which("scribble"):
+        _log("scribble not found for docgen, skipping")
+        return []
+
+    source_dirs = ("src", "contracts", "solidity", "protocol")
+    source_root = repo
+    for d in source_dirs:
+        candidate = repo / d
+        if candidate.is_dir() and any(candidate.rglob("*.sol")):
+            source_root = candidate
+            break
+
+    annotated_flows: list[str] = []
+    for sol in source_root.rglob("*.sol"):
+        try:
+            content = sol.read_text(errors="replace")
+            for line in content.splitlines():
+                stripped = line.strip()
+                if any(tag in stripped for tag in (
+                    "#invariant", "#if_succeeds", "#if_updated",
+                )):
+                    annotated_flows.append(f"{sol.name}: {stripped}")
+        except OSError:
+            continue
+
+    if annotated_flows:
+        result = run(
+            ["scribble", "--output-mode", "json"] + [str(f) for f in list(source_root.rglob("*.sol"))[:20]],
+            cwd=repo,
+            timeout=60,
+        )
+        save_raw(output_dir, "scribble-docgen", result.stdout + result.stderr)
+        _log(f"scribble docgen found {len(annotated_flows)} annotations")
+    else:
+        _log("no scribble annotations found for docgen")
+
+    return annotated_flows
+
+
+def _check_scribble_spec_coverage(
+    annotated_flows: list[str],
+    flow_specs: list[FlowSpec],
+) -> list[SpecDriftFinding]:
+    """Check if flow specs have matching Scribble annotations."""
+    findings: list[SpecDriftFinding] = []
+
+    if not flow_specs:
+        return findings
+
+    annotations_lower = " ".join(a.lower() for a in annotated_flows)
+
+    for fs in flow_specs:
+        flow_lower = fs.flow.lower().replace("_", "")
+        # Check if there's any annotation mentioning this flow
+        if flow_lower not in annotations_lower:
+            findings.append(SpecDriftFinding(
+                layer="scribble annotations vs flow specs",
+                expected=f"Scribble annotation for flow '{fs.flow}'",
+                actual="No matching Scribble annotation found",
+                severity="low",
+            ))
+
+    return findings
+
+
+# ── bulloak BTT — spec completeness check ──────────────────────────────────
+
+def _run_bulloak_check(
+    repo: Path,
+    output_dir: Path,
+) -> list[str]:
+    """Run ``bulloak check`` against .tree files and return missing branches."""
+    if not which("bulloak"):
+        _log("bulloak not found for BTT check, skipping")
+        return []
+
+    # Find .tree files
+    tree_files = list(repo.rglob("*.tree"))
+    tree_files = [
+        f for f in tree_files
+        if "node_modules" not in f.parts and "lib" not in f.parts
+    ]
+
+    if not tree_files:
+        _log("no .tree files found for bulloak check")
+        return []
+
+    missing_branches: list[str] = []
+    result = run(
+        ["bulloak", "check"] + [str(f) for f in tree_files],
+        cwd=repo,
+        timeout=60,
+    )
+    save_raw(output_dir, "bulloak-check", result.stdout + result.stderr)
+
+    # Parse output for missing branches
+    for line in (result.stdout + result.stderr).splitlines():
+        stripped = line.strip()
+        if stripped and ("missing" in stripped.lower() or "not found" in stripped.lower()):
+            missing_branches.append(stripped)
+
+    _log(f"bulloak check: {len(tree_files)} trees, {len(missing_branches)} missing branches")
+    return missing_branches
+
+
+def _check_bulloak_spec_coverage(
+    missing_branches: list[str],
+    flow_specs: list[FlowSpec],
+) -> list[SpecDriftFinding]:
+    """Cross-reference bulloak missing branches with flow specs."""
+    findings: list[SpecDriftFinding] = []
+
+    for branch in missing_branches:
+        findings.append(SpecDriftFinding(
+            layer="bulloak BTT vs test implementation",
+            expected="Test branch implemented",
+            actual=f"Missing: {branch}",
+            severity="medium",
+        ))
+
+    return findings
 
 
 # ── flow-spec generation ───────────────────────────────────────────────────
@@ -404,6 +534,7 @@ def run_spec_reconstruction(
     existing_tm: dict,
     *,
     output_dir: Path | None = None,
+    skip_tools: bool = False,
 ) -> tuple[ThreatModel, Invariants]:
     """Phase 2.3 — spec reconstruction.
 
@@ -430,6 +561,17 @@ def run_spec_reconstruction(
     flow_specs = _match_flow_specs(ep_names, category)
     drift_findings = _detect_spec_drift(existing_tm, fingerprint, actors, value_flow)
     invariants = _extract_invariants(fingerprint, value_flow, actors, existing_tm)
+
+    # Scribble docgen and Bulloak BTT spec-coverage checks
+    if not skip_tools:
+        tool_dir = output_dir / "spec-tools" if output_dir else repo / "spec-tools"
+        tool_dir.mkdir(parents=True, exist_ok=True)
+
+        annotated_flows = _run_scribble_docgen(repo, tool_dir)
+        drift_findings.extend(_check_scribble_spec_coverage(annotated_flows, flow_specs))
+
+        missing_branches = _run_bulloak_check(repo, tool_dir)
+        drift_findings.extend(_check_bulloak_spec_coverage(missing_branches, flow_specs))
 
     _log(f"flow specs: {len(flow_specs)}, drift findings: {len(drift_findings)}")
     _log(f"invariants: accounting={len(invariants.accounting)}, "

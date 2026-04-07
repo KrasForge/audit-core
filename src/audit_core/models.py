@@ -242,6 +242,8 @@ class TestScan:
     adversarialTestsExist: bool = False
     testCoverage: TestCoverage = field(default_factory=TestCoverage)
     untestedPaths: list[str] = field(default_factory=list)
+    bulloakTreeFiles: int = 0
+    bulloakMissingBranches: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -477,6 +479,7 @@ class Visualizations:
     callGraphs: list[VisualizationEntry] = field(default_factory=list)
     inheritanceGraphs: list[VisualizationEntry] = field(default_factory=list)
     sequenceDiagrams: list[VisualizationEntry] = field(default_factory=list)
+    flattenedFiles: list[VisualizationEntry] = field(default_factory=list)
     storageMaps: list[StorageMapEntry] = field(default_factory=list)
     cfgs: list[CfgEntry] = field(default_factory=list)
     decompilations: list[DecompilationEntry] = field(default_factory=list)
@@ -616,6 +619,462 @@ class Invariants:
     authorization: list[InvariantEntry] = field(default_factory=list)
     lifecycle: list[InvariantEntry] = field(default_factory=list)
     economic: list[InvariantEntry] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── static-analysis.json ──────────────────────────────────────────────────
+
+@dataclass
+class StaticAnalysisFinding:
+    detector: str = ""
+    severity: str = ""
+    file: str = ""
+    line: int = 0
+    description: str = ""
+    confidence: str = ""
+
+
+@dataclass
+class StaticAnalysisRun:
+    tool: str = ""
+    command: str = ""
+    pathFilters: list[str] = field(default_factory=list)
+    findings: list[StaticAnalysisFinding] = field(default_factory=list)
+
+
+@dataclass
+class StaticAnalysis:
+    runs: list[StaticAnalysisRun] = field(default_factory=list)
+    customRuleSets: list[str] = field(default_factory=list)
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── recon.json ─────────────────────────────────────────────────────────────
+
+@dataclass
+class PreviousAudit:
+    auditor: str = ""
+    date: str = ""
+    url: str = ""
+    keyFindings: list[str] = field(default_factory=list)
+    outOfScopeThenNowInScope: list[str] = field(default_factory=list)
+    missedCategories: list[str] = field(default_factory=list)
+
+
+@dataclass
+class RelatedExploit:
+    protocol: str = ""
+    date: str = ""
+    category: str = ""
+    relevance: str = ""
+    url: str = ""
+
+
+@dataclass
+class SpecDriftSources:
+    readme: str = ""
+    whitepaper: str = ""
+    frontend: str = ""
+    testAssumptions: str = ""
+    deployedConfig: str = ""
+    mismatches: list[str] = field(default_factory=list)
+
+
+@dataclass
+class GitHistory:
+    recentChanges: list[str] = field(default_factory=list)
+    contributorCount: int = 0
+    todoFixmeHack: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Recon:
+    previousAudits: list[PreviousAudit] = field(default_factory=list)
+    relatedExploits: list[RelatedExploit] = field(default_factory=list)
+    specDriftSources: SpecDriftSources = field(default_factory=SpecDriftSources)
+    gitHistory: GitHistory = field(default_factory=GitHistory)
+    activeBountyProgram: bool = False
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── triage.json ───────────────────────────────────────────────────────────
+
+@dataclass
+class ConfirmedLead:
+    detector: str = ""
+    file: str = ""
+    line: int = 0
+    matchesRiskCluster: str = ""
+    reason: str = ""
+
+
+@dataclass
+class SuspiciousItem:
+    detector: str = ""
+    file: str = ""
+    line: int = 0
+    reason: str = ""
+
+
+@dataclass
+class DismissedItem:
+    detector: str = ""
+    file: str = ""
+    line: int = 0
+    dismissalReason: str = ""
+
+
+@dataclass
+class ExtraReviewTarget:
+    file: str = ""
+    function: str = ""
+    reason: str = ""
+
+
+@dataclass
+class Triage:
+    confirmedLeads: list[ConfirmedLead] = field(default_factory=list)
+    suspicious: list[SuspiciousItem] = field(default_factory=list)
+    dismissed: list[DismissedItem] = field(default_factory=list)
+    extraReviewTargets: list[ExtraReviewTarget] = field(default_factory=list)
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Phase 5A — Automated Test Prep ───────────────────────────────────────
+
+
+@dataclass
+class ExistingSuiteResults:
+    framework: str = ""
+    totalTests: int = 0
+    passed: int = 0
+    failed: int = 0
+    skipped: int = 0
+    coverage: dict = field(default_factory=dict)
+    failedTests: list[str] = field(default_factory=list)
+    gasReport: dict = field(default_factory=dict)
+
+
+@dataclass
+class DiscoveredInvariant:
+    source: str = ""
+    property: str = ""
+    confidence: str = ""
+    category: str = ""
+
+
+@dataclass
+class DifferentialScaffold:
+    target: str = ""
+    previewFn: str = ""
+    executionFn: str = ""
+    scaffoldPath: str = ""
+
+
+@dataclass
+class TestPrep:
+    existingSuiteResults: ExistingSuiteResults = field(
+        default_factory=ExistingSuiteResults
+    )
+    discoveredInvariants: list[DiscoveredInvariant] = field(default_factory=list)
+    differentialScaffolds: list[DifferentialScaffold] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Phase 5B — Semi-Automated Testing ────────────────────────────────────
+
+
+@dataclass
+class HandlerScaffold:
+    contract: str = ""
+    functions: list[str] = field(default_factory=list)
+    invariants: list[str] = field(default_factory=list)
+    scaffoldPath: str = ""
+    status: str = "generated"
+
+
+@dataclass
+class FuzzCampaign:
+    tool: str = ""
+    config: dict = field(default_factory=dict)
+    targets: list[str] = field(default_factory=list)
+    status: str = "configured"
+    resultsPath: str = ""
+
+
+@dataclass
+class AdversarialMock:
+    type: str = ""
+    mockPath: str = ""
+    wiredTo: list[str] = field(default_factory=list)
+    status: str = "generated"
+
+
+@dataclass
+class TriagedInvariant:
+    property: str = ""
+    source: str = ""
+    verdict: str = "test-worthy"
+    assignedTo: str = ""
+
+
+@dataclass
+class TestWorkspace:
+    handlerScaffolds: list[HandlerScaffold] = field(default_factory=list)
+    fuzzCampaigns: list[FuzzCampaign] = field(default_factory=list)
+    adversarialMocks: list[AdversarialMock] = field(default_factory=list)
+    triagedInvariants: list[TriagedInvariant] = field(default_factory=list)
+    aggregatedResults: dict = field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Phase 6A — Automated Exploit Prep ────────────────────────────────────
+
+
+@dataclass
+class EconomicsTemplate:
+    chainGasPrice: str = ""
+    flashLoanAvailable: bool = False
+    tvlContext: str = ""
+    notes: str = ""
+
+
+@dataclass
+class ExploitCandidate:
+    id: str = ""
+    title: str = ""
+    sourcePhase: str = ""
+    sourceId: str = ""
+    requiredActor: str = ""
+    actorTrustLevel: str = ""
+    privilegeFlag: str = "unknown"
+    suggestedClassification: str = ""
+    pocScaffoldPath: str = ""
+    economicsTemplate: EconomicsTemplate = field(default_factory=EconomicsTemplate)
+
+
+@dataclass
+class PrivilegePreScreen:
+    trustedActorCandidates: int = 0
+    untrustedActorCandidates: int = 0
+    unknownActorCandidates: int = 0
+
+
+@dataclass
+class ExploitPrep:
+    candidates: list[ExploitCandidate] = field(default_factory=list)
+    privilegePreScreen: PrivilegePreScreen = field(default_factory=PrivilegePreScreen)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Phase 6B — Semi-Automated Validation ─────────────────────────────────
+
+
+@dataclass
+class RedTeamCheck:
+    question: str = ""
+    category: str = ""
+    relevant: bool = True
+
+
+@dataclass
+class RedTeamChecklist:
+    candidateId: str = ""
+    checks: list[RedTeamCheck] = field(default_factory=list)
+
+
+@dataclass
+class CompilationResult:
+    candidateId: str = ""
+    scaffoldPath: str = ""
+    compiled: bool = False
+    errors: str = ""
+
+
+@dataclass
+class IncentiveScreen:
+    candidateId: str = ""
+    profitable: str = ""
+    capitalRequired: str = ""
+    repeatable: str = ""
+    scalesWithTvl: str = ""
+    notes: str = ""
+
+
+@dataclass
+class ValidatedCandidate:
+    candidateId: str = ""
+    title: str = ""
+    verdict: str = ""
+    confidenceSignals: int = 0
+    classificationValidated: bool = False
+    notes: str = ""
+
+
+@dataclass
+class ExploitValidation:
+    redTeamChecklists: list[RedTeamChecklist] = field(default_factory=list)
+    compilationResults: list[CompilationResult] = field(default_factory=list)
+    incentiveScreens: list[IncentiveScreen] = field(default_factory=list)
+    validatedCandidates: list[ValidatedCandidate] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Phase 7A — Automated Severity Prep ───────────────────────────────────
+
+
+@dataclass
+class TriagePreFill:
+    permissionless: bool = False
+    realistic: bool = False
+    protocolWide: bool = False
+    permanent: bool = False
+    directTheft: bool = False
+    violatesAssumptions: bool = False
+    chainable: bool = False
+
+
+@dataclass
+class ConfidenceScore:
+    hasPoc: bool = False
+    rootCauseVerified: bool = False
+    impactQuantified: bool = False
+    autoConfidence: str = ""
+
+
+@dataclass
+class PlatformRubric:
+    platform: str = ""
+    suggestedSeverity: str = ""
+    rubricNotes: str = ""
+
+
+@dataclass
+class SeverityPrepFinding:
+    findingId: str = ""
+    title: str = ""
+    impactCategory: str = ""
+    typicalSeverity: str = ""
+    accessLevel: str = ""
+    scope: str = ""
+    triagePreFill: TriagePreFill = field(default_factory=TriagePreFill)
+    confidenceScore: ConfidenceScore = field(default_factory=ConfidenceScore)
+    platformRubric: PlatformRubric = field(default_factory=PlatformRubric)
+
+
+@dataclass
+class SeverityPrep:
+    findings: list[SeverityPrepFinding] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Phase 7B — Semi-Automated Calibration ────────────────────────────────
+
+
+@dataclass
+class ChainDetection:
+    isChained: bool = False
+    chainedWith: list[str] = field(default_factory=list)
+    chainedSeverity: str = ""
+
+
+@dataclass
+class ConditionAnnotation:
+    hasConditions: bool = False
+    conditions: list[str] = field(default_factory=list)
+    conditionRealism: str = ""
+
+
+@dataclass
+class DesignVsImpl:
+    isDesignIssue: bool = False
+    documentedBehavior: bool = False
+    usersWarned: bool = False
+
+
+@dataclass
+class SeverityCalibrationFinding:
+    findingId: str = ""
+    title: str = ""
+    severitySuggestion: str = ""
+    chainDetection: ChainDetection = field(default_factory=ChainDetection)
+    conditionAnnotation: ConditionAnnotation = field(default_factory=ConditionAnnotation)
+    designVsImpl: DesignVsImpl = field(default_factory=DesignVsImpl)
+    calibrationWarnings: list[str] = field(default_factory=list)
+
+
+@dataclass
+class SeverityCalibration:
+    findings: list[SeverityCalibrationFinding] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Phase 8A — Automated Report Prep ─────────────────────────────────────
+
+
+@dataclass
+class ReportMeta:
+    commitHash: str = ""
+    platform: str = ""
+    scope: str = ""
+    auditor: str = ""
+    date: str = ""
+    toolsUsed: list[str] = field(default_factory=list)
+    methodology: str = ""
+
+
+@dataclass
+class FindingIdMapping:
+    findingId: str = ""
+    assignedId: str = ""
+    severity: str = ""
+    title: str = ""
+
+
+@dataclass
+class PreFilledFinding:
+    assignedId: str = ""
+    title: str = ""
+    severity: str = ""
+    confidence: str = ""
+    affectedCode: str = ""
+    rootCause: str = ""
+    attackScenario: str = ""
+    impact: str = ""
+    poc: str = ""
+    recommendation: str = ""
+
+
+@dataclass
+class ReportPrep:
+    meta: ReportMeta = field(default_factory=ReportMeta)
+    findingIds: list[FindingIdMapping] = field(default_factory=list)
+    preFilled: list[PreFilledFinding] = field(default_factory=list)
+    platformTemplate: str = ""
+    submissionPreSort: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)
