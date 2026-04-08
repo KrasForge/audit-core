@@ -56,14 +56,20 @@ def test_all_tools_registered() -> None:
         "scope_recon", "provenance_check",
         "environment_setup", "surface_scan", "control_plane_scan",
         "value_flow_scan", "dependency_scan", "test_scan", "doc_recon",
+        "metadata_fingerprint", "selector_fingerprint", "abi_fingerprint",
+        "structural_fingerprint", "similarity_fingerprint",
+        "fingerprinting_questions",
+        "forge_coverage", "hardhat_coverage",
+        "source_level_arch_viz", "storage_layout_viz", "bytecode_arch_viz",
         "trust_boundaries", "threat_tooling", "spec_reconstruction",
         "review_planning",
+        "boundary_analysis", "environment_audit", "threat_outputs",
         "standard_static_analyzers", "triage_workflow", "coverage_analysis",
         "review_prep", "review_workspace",
-        "test_prep", "test_workspace",
-        "exploit_prep", "exploit_validation",
-        "severity_prep", "severity_calibration",
-        "report_prep",
+        "test_prep", "test_workspace", "test_results",
+        "exploit_prep", "exploit_validation", "validated_findings",
+        "severity_prep", "severity_calibration", "severity_triage",
+        "report_prep", "report_validation", "report_write",
         "remediation_check",
     ]
     for name in expected:
@@ -82,12 +88,18 @@ def test_artifact_map_completeness() -> None:
     assert "review-prep.json" in _ARTIFACT_MAP
     assert "review-workspace.json" in _ARTIFACT_MAP
     assert "findings.json" in _ARTIFACT_MAP
+    assert "suspicious-sites.json" in _ARTIFACT_MAP
+    assert "exploit-candidates.json" in _ARTIFACT_MAP
+    assert "untested-invariants.json" in _ARTIFACT_MAP
     assert "test-results.json" in _ARTIFACT_MAP
     assert "visualizations.json" in _ARTIFACT_MAP
+    assert "p3-visualizations.json" in _ARTIFACT_MAP
     assert "target-profile.json" in _ARTIFACT_MAP
     assert "remediation.json" in _ARTIFACT_MAP
     assert "report-prep.json" in _ARTIFACT_MAP
-    assert len(_ARTIFACT_MAP) == 33
+    assert "report-validation.json" in _ARTIFACT_MAP
+    assert "report.json" in _ARTIFACT_MAP
+    assert len(_ARTIFACT_MAP) == 35
 
 
 def test_read_artifact_unknown() -> None:
@@ -352,6 +364,32 @@ def test_severity_prep_tool(tmp_path: Path) -> None:
     assert isinstance(data, dict)
 
 
+def test_severity_calibration_tool(tmp_path: Path) -> None:
+    loop = asyncio.new_event_loop()
+    result = loop.run_until_complete(
+        mcp.call_tool("severity_calibration", {
+            "repo": str(tmp_path),
+        }),
+    )
+    loop.close()
+    data = json.loads(result[0].text)
+    assert isinstance(data, dict)
+    assert "findings" in data
+
+
+def test_severity_triage_tool(tmp_path: Path) -> None:
+    loop = asyncio.new_event_loop()
+    result = loop.run_until_complete(
+        mcp.call_tool("severity_triage", {
+            "repo": str(tmp_path),
+        }),
+    )
+    loop.close()
+    data = json.loads(result[0].text)
+    assert isinstance(data, dict)
+    assert "findings" in data
+
+
 def test_report_prep_tool(tmp_path: Path) -> None:
     loop = asyncio.new_event_loop()
     result = loop.run_until_complete(
@@ -362,3 +400,30 @@ def test_report_prep_tool(tmp_path: Path) -> None:
     loop.close()
     data = json.loads(result[0].text)
     assert isinstance(data, dict)
+
+
+def test_report_validation_tool(tmp_path: Path) -> None:
+    loop = asyncio.new_event_loop()
+    result = loop.run_until_complete(
+        mcp.call_tool("report_validation", {
+            "repo": str(tmp_path),
+        }),
+    )
+    loop.close()
+    data = json.loads(result[0].text)
+    assert isinstance(data, dict)
+    assert "hardeningFlags" in data
+    assert "disputePrep" in data
+
+
+def test_report_write_tool(tmp_path: Path) -> None:
+    loop = asyncio.new_event_loop()
+    result = loop.run_until_complete(
+        mcp.call_tool("report_write", {
+            "repo": str(tmp_path),
+        }),
+    )
+    loop.close()
+    data = json.loads(result[0].text)
+    assert isinstance(data, dict)
+    assert "findings" in data

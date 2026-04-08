@@ -657,3 +657,43 @@ class TestRunSemiAutomatedCalibration:
             tmp_path, prep, validated, {}, {},
         )
         assert len(result.findings) == 1
+
+
+# ── CLI integration ──────────────────────────────────────────────────────
+
+class TestCLIIntegration:
+    def test_cmd_severity_calibration(self, tmp_path: Path):
+        import argparse
+        from audit_core.cli import _cmd_severity_calibration
+
+        out = tmp_path / "audit-output"
+        p0 = out / "p0_scoping"
+        p2 = out / "p2_threat_modeling"
+        p6 = out / "p6_exploit_development"
+        p7 = out / "p7_severity_triage"
+        for d in (p0, p2, p6, p7):
+            d.mkdir(parents=True)
+
+        (p0 / "scope.json").write_text(json.dumps(SAMPLE_SCOPE))
+        (p2 / "threat-model.json").write_text(json.dumps(SAMPLE_THREAT_MODEL))
+        (p6 / "validated-findings.json").write_text(json.dumps(SAMPLE_VALIDATED_FINDINGS))
+        (p7 / "severity-prep.json").write_text(
+            json.dumps({"findings": SAMPLE_PREP_FINDINGS})
+        )
+
+        args = argparse.Namespace(
+            repo=tmp_path,
+            severity_prep=None,
+            validated_findings=None,
+            scope=None,
+            threat_model=None,
+            output_dir=out,
+        )
+        _cmd_severity_calibration(args)
+
+        result_path = p7 / "severity-calibration.json"
+        assert result_path.exists()
+        data = json.loads(result_path.read_text())
+        assert len(data["findings"]) == 4
+        assert data["findings"][0]["findingId"] == "H-01"
+        assert "chainDetection" in data["findings"][0]

@@ -57,11 +57,16 @@ Phase 1  Fingerprinting        → environment.json, fingerprint.json, actors.js
 Phase 2  Threat Modeling        → threat-model.json, invariants.json
 Phase 3  Automated Triage       → static-analysis.json, triage.json,
                                   coverage-analysis.json, visualizations.json
-Phase 4  Manual Review          → review-prep.json (4A auto) + human review
-Phase 5  Dynamic Analysis       → test-prep.json, test-workspace.json
-Phase 6  Exploit Development    → exploit-prep.json, exploit-validation.json
-Phase 7  Severity Triage        → severity-prep.json, severity-calibration.json
-Phase 8  Reporting              → report-prep.json
+Phase 4  Manual Review          → review-prep.json, review-workspace.json,
+                                  findings.json, suspicious-sites.json,
+                                  exploit-candidates.json, untested-invariants.json
+Phase 5  Dynamic Analysis       → test-prep.json, test-workspace.json,
+                                  test-results.json
+Phase 6  Exploit Development    → exploit-prep.json, exploit-validation.json,
+                                  validated-findings.json
+Phase 7  Severity Triage        → severity-prep.json, severity-calibration.json, triaged-findings.json
+Phase 8  Reporting              → report-prep.json, report-validation.json,
+                                  report.json
 Phase 9  Remediation            → remediation.json
 ```
 
@@ -111,13 +116,19 @@ Every subcommand accepts `--output-dir` and most accept `--skip-tools`.
 | `fp-classification` | `fpc` | 3.2.3 | `triage.json` |
 | `triage-output` | `tout` | 3.2.4 | `triage.json` |
 | `review-prep` | `rwp` | 4A | `review-prep.json` |
+| `review-workspace` | `rws` | 4B | `review-workspace.json` |
 | `test-prep` | `tp` | 5A | `test-prep.json` |
 | `test-workspace` | `twk` | 5B | `test-workspace.json` |
+| `test-results` | `tr` | 5C | `test-results.json` |
 | `exploit-prep` | `ep` | 6A | `exploit-prep.json` |
 | `exploit-validation` | `ev` | 6B | `exploit-validation.json` |
+| `validated-findings` | `vfi` | 6C | `validated-findings.json` |
 | `severity-prep` | `sp` | 7A | `severity-prep.json` |
 | `severity-calibration` | `sc` | 7B | `severity-calibration.json` |
+| `severity-triage` | `st` | 7C | `triaged-findings.json` |
 | `report-prep` | `rep` | 8A | `report-prep.json` |
+| `report-validation` | `rv` | 8B | `report-validation.json` |
+| `report-write` | `rw` | 8C | `report.json` |
 | `remediation-check` | `rc` | 9A | `remediation.json` |
 
 ## Output Directory Structure
@@ -146,18 +157,28 @@ audit-output/
 │   ├── coverage-analysis.json
 │   └── visualizations.json
 ├── p4_manual_review/
-│   └── review-prep.json
+│   ├── review-prep.json
+│   ├── review-workspace.json
+│   ├── findings.json
+│   ├── suspicious-sites.json
+│   ├── exploit-candidates.json
+│   └── untested-invariants.json
 ├── p5_dynamic_analysis/
 │   ├── test-prep.json
-│   └── test-workspace.json
+│   ├── test-workspace.json
+│   └── test-results.json
 ├── p6_exploit_development/
 │   ├── exploit-prep.json
-│   └── exploit-validation.json
+│   ├── exploit-validation.json
+│   └── validated-findings.json
 ├── p7_severity_triage/
 │   ├── severity-prep.json
-│   └── severity-calibration.json
+│   ├── severity-calibration.json
+│   └── triaged-findings.json
 ├── p8_reporting/
-│   └── report-prep.json
+│   ├── report-prep.json
+│   ├── report-validation.json
+│   └── report.json
 └── p9_remediation/
     └── remediation.json
 ```
@@ -183,13 +204,19 @@ Most JSON artefacts are backed by typed Python dataclasses in [`src/audit_core/m
 | `StaticAnalysis` | `static-analysis.json` | Tool runs and normalized findings |
 | `Triage` | `triage.json` | Confirmed leads, suspicious items, dismissed items — with DASP-10 categories, confidence scores, per-detector hit rates, and root-cause correlation groups |
 | `ReviewPrep` | `review-prep.json` | Transfer sites, auth surface, CVE scan, upgrade checks, gas patterns |
+| `ReviewWorkspace` | `review-workspace.json` | Accounting equations, diff targets, MEV surfaces, coverage gaps, fuzz scaffolds, attack checklist, off-chain actors |
 | `TestPrep` | `test-prep.json` | Existing suite results, discovered invariants, differential scaffolds |
 | `TestWorkspace` | `test-workspace.json` | Handler scaffolds, fuzz campaigns, adversarial mocks |
+| `DynamicAnalysisResults` | `test-results.json` | Aggregated test/fuzz results, violations, gas reports |
 | `ExploitPrep` | `exploit-prep.json` | Exploit candidates with economics templates |
 | `ExploitValidation` | `exploit-validation.json` | Red team checklists, compilation, incentive screens |
+| `ValidatedFindings` | `validated-findings.json` | Proven findings and discarded candidates with PoCs and economics |
 | `SeverityPrep` | `severity-prep.json` | Impact pre-fill, confidence scoring, platform rubrics |
 | `SeverityCalibration` | `severity-calibration.json` | Chain detection, condition annotation, design vs impl |
+| `TriagedFindings` | `triaged-findings.json` | Final severity judgment, chained findings, platform overrides |
 | `ReportPrep` | `report-prep.json` | Finding IDs, pre-filled write-ups, platform template |
+| `ReportValidation` | `report-validation.json` | Hardening flags, completeness, packaging, compliance, disputes |
+| `Report` | `report.json` | Executive summary, polished findings, platform format, disputes |
 | `Remediation` | `remediation.json` | Fixes, deployment, operational readiness, knowledge capture, scanner health |
 
 ## External Tools
@@ -213,7 +240,7 @@ The automated triage sub-pipeline (3.2.1 → 3.2.4) enriches raw scanner finding
 
 - **DASP-10 classification** — every finding is tagged with a vulnerability category (e.g. `DASP-1: Reentrancy`)
 - **Root-cause correlation** — findings sharing the same file and DASP category are grouped under a `correlationGroup` to collapse related reports
-- **Confidence scoring** — cross-referencing computes a 0.0–1.0 score per finding based on how many independent evidence dimensions (risk cluster, hypothesis, invariant, attack tree, privilege matrix, recon exploit, etc.) corroborate it
+- **Confidence scoring** — cross-referencing computes a 0.0–1.0 weighted score per finding; strong evidence (attack tree match 0.25, hypothesis 0.20, invariant 0.20) contributes more than weak signals (zero-coverage 0.03), and dismiss reasons reduce the score (−0.15)
 - **Per-detector hit rates** — `triage-stats.json` includes precision metrics per detector (confirmed / total), surfacing which scanners produce the most signal
 
 All four dimensions are preserved through the full pipeline: classification → cross-referencing → FP dismissal → final output.

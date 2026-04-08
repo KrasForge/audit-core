@@ -1,5 +1,5 @@
 """
-Phase 3.3 — Coverage Analysis
+Phase 3.3 -- Coverage Analysis
 
 Runs coverage tools (``forge coverage`` / ``npx hardhat coverage``),
 interprets results as blind-spot detection, and prioritises
@@ -16,7 +16,6 @@ import re
 from dataclasses import asdict
 from pathlib import Path
 
-from audit_core.models import CoverageAnalysis, CoverageBranchEntry
 from audit_core.phases.p1_fingerprinting.forge_coverage import (
     parse_lcov_to_records,
 )
@@ -199,7 +198,7 @@ def _matches_sensitive_pattern(filename: str) -> bool:
 def identify_happy_path_only(records: list[dict]) -> list[dict]:
     """Find contracts with high statement coverage but low branch coverage.
 
-    These are "happy-path-only" tested — statement > 80% but branch < 40%.
+    These are "happy-path-only" tested -- statement > 80% but branch < 40%.
     Returns ``{"file", "statement", "branch"}`` dicts.
     """
     results: list[dict] = []
@@ -437,7 +436,7 @@ def run_coverage_analysis(
     output_dir: Path | None = None,
     skip_tools: bool = False,
 ) -> dict:
-    """Phase 3.3 — run coverage tools and analyse results.
+    """Phase 3.3 -- run coverage tools and analyse results.
 
     Returns a dict suitable for writing as ``coverage-analysis.json``.
     """
@@ -570,14 +569,14 @@ def run_coverage_analysis(
         if gambit_files:
             mutation_score = run_gambit(repo, sorted(gambit_files), output_dir=output_dir)
     elif not skip_tools:
-        _log("gambit not found — skipping mutation testing")
+        _log("gambit not found -- skipping mutation testing")
 
     # ── Forge gas snapshot ──────────────────────────────────────────────
     gas_snapshot: dict = {}
     if not skip_tools and which("forge"):
         gas_snapshot = run_forge_snapshot(repo, output_dir=output_dir)
     elif not skip_tools:
-        _log("forge not found — skipping gas snapshot")
+        _log("forge not found -- skipping gas snapshot")
 
     # Prioritise
     review_targets = prioritise_review_targets(zero_cov, low_branch, attack_surface)
@@ -609,7 +608,7 @@ def run_coverage_analysis(
 
     # Save summary
     summary_lines = [
-        "=== Phase 3.3 — Coverage Analysis ===",
+        "=== Phase 3.3 -- Coverage Analysis ===",
         "",
         f"Tool: {tool_used or '(none)'}",
         f"Contracts scanned: {len(records)}",

@@ -6,22 +6,24 @@
   "confirmedLeads": [
     {
       "detector": "",
-      "severity": "",
-      "dasp10Category": "",
       "file": "",
       "line": 0,
       "matchesRiskCluster": "",
-      "reason": ""
+      "reason": "",
+      "confidence": 0.0,
+      "category": "",
+      "correlationGroup": ""
     }
   ],
   "suspicious": [
     {
       "detector": "",
-      "severity": "",
-      "dasp10Category": "",
       "file": "",
       "line": 0,
-      "reason": ""
+      "reason": "",
+      "confidence": 0.0,
+      "category": "",
+      "correlationGroup": ""
     }
   ],
   "dismissed": [

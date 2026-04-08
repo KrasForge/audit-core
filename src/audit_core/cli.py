@@ -104,33 +104,20 @@ def _cmd_environment_setup(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
 
-    # Resolve output dir — look for existing audit-output, else use <repo>/audit-output
     output_dir = args.output_dir
     if output_dir is None:
         output_dir = repo / DEFAULT_OUTPUT_DIR
     output_dir = output_dir.resolve()
 
-    scope: dict = {}
-    scope_path = args.scope or output_dir / "p0_scoping" / "scope.json"
-    if not scope_path.exists():
-        scope_path = repo / "scope.json"
-    if scope_path.exists():
-        try:
-            scope = json.loads(scope_path.read_text())
-        except (json.JSONDecodeError, OSError) as exc:
-            print(f"warning: failed to read scope.json: {exc}", file=sys.stderr)
+    p0_dir = output_dir / "p0_scoping"
 
-    provenance: dict = {}
-    prov_path = args.provenance or output_dir / "p0_scoping" / "provenance.json"
-    if not prov_path.exists():
-        prov_path = repo / "provenance.json"
-    if prov_path.exists():
-        try:
-            provenance = json.loads(prov_path.read_text())
-        except (json.JSONDecodeError, OSError) as exc:
-            print(
-                f"warning: failed to read provenance.json: {exc}", file=sys.stderr
-            )
+    scope = _load_json(
+        args.scope, p0_dir / "scope.json", repo / "scope.json", "scope.json",
+    )
+    provenance = _load_json(
+        args.provenance, p0_dir / "provenance.json",
+        repo / "provenance.json", "provenance.json",
+    )
 
     env = run_environment_setup(
         repo,
@@ -159,28 +146,16 @@ def _cmd_surface_scan(args: argparse.Namespace) -> None:
         output_dir = repo / DEFAULT_OUTPUT_DIR
     output_dir = output_dir.resolve()
 
-    # Load scope.json
-    scope: dict = {}
-    scope_path = args.scope or output_dir / "p0_scoping" / "scope.json"
-    if not scope_path.exists():
-        scope_path = repo / "scope.json"
-    if scope_path.exists():
-        try:
-            scope = json.loads(scope_path.read_text())
-        except (json.JSONDecodeError, OSError) as exc:
-            print(f"warning: failed to read scope.json: {exc}", file=sys.stderr)
+    p0_dir = output_dir / "p0_scoping"
+    p1_dir = output_dir / "p1_fingerprinting"
 
-    # Load environment.json
-    environment: dict = {}
-    env_path = args.environment or output_dir / "p1_fingerprinting" / "environment.json"
-    if env_path.exists():
-        try:
-            environment = json.loads(env_path.read_text())
-        except (json.JSONDecodeError, OSError) as exc:
-            print(
-                f"warning: failed to read environment.json: {exc}",
-                file=sys.stderr,
-            )
+    scope = _load_json(
+        args.scope, p0_dir / "scope.json", repo / "scope.json", "scope.json",
+    )
+    environment = _load_json(
+        args.environment, p1_dir / "environment.json",
+        None, "environment.json",
+    )
 
     fp = run_surface_scan(
         repo,
@@ -1440,12 +1415,16 @@ def _cmd_cross_referencing(args: argparse.Namespace) -> None:
     recon = _load_json(
         args.recon, fp_dir / "recon.json", None, "recon.json",
     )
+    invariants = _load_json(
+        args.invariants, tm_dir / "invariants.json", None, "invariants.json",
+    )
 
     result = run_cross_referencing(
         triage, threat_model, attack_surface, fingerprint,
         repo=repo,
         custom_rules=custom_rules,
         recon=recon,
+        invariants=invariants,
         output_dir=triage_dir,
         skip_tools=args.skip_tools,
     )
@@ -1595,9 +1574,24 @@ def _cmd_custom_pattern_matching(args: argparse.Namespace) -> None:
         custom_slither_detectors=detectors or None,
     )
 
+    # Merge into existing static-analysis.json if present
     sa_path = triage_dir / "static-analysis.json"
     sa_path.parent.mkdir(parents=True, exist_ok=True)
-    sa_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
+    existing: dict = {}
+    if sa_path.is_file():
+        try:
+            existing = json.loads(sa_path.read_text())
+        except (json.JSONDecodeError, OSError):
+            pass
+    merged_runs = existing.get("runs", []) + result.to_dict()["runs"]
+    merged_rule_sets = existing.get("customRuleSets", []) + result.to_dict().get("customRuleSets", [])
+    merged = existing.copy()
+    merged["runs"] = merged_runs
+    merged["customRuleSets"] = merged_rule_sets
+    if result.notes:
+        prev_notes = merged.get("notes", "")
+        merged["notes"] = f"{prev_notes}; {result.notes}".strip("; ") if prev_notes else result.notes
+    sa_path.write_text(json.dumps(merged, indent=2) + "\n")
     print(json.dumps(result.to_dict(), indent=2))
 
 
@@ -1738,6 +1732,47 @@ def _cmd_test_workspace(args: argparse.Namespace) -> None:
     print(json.dumps(result.to_dict(), indent=2))
 
 
+def _cmd_test_results(args: argparse.Namespace) -> None:
+    from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (
+        run_manual_dynamic_analysis,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p4_dir = output_dir / "p4_manual_review"
+    p5_dir = output_dir / "p5_dynamic_analysis"
+
+    test_workspace = _load_json(
+        args.test_workspace, p5_dir / "test-workspace.json", None, "test-workspace.json",
+    )
+    findings = _load_json(
+        args.findings, p4_dir / "findings.json", None, "findings.json",
+    )
+    untested = _load_json(
+        args.untested_invariants, p4_dir / "untested-invariants.json",
+        None, "untested-invariants.json",
+    )
+
+    scan_dirs: list[Path] = []
+    if args.scan_dir:
+        scan_dirs.extend(p.resolve() for p in args.scan_dir)
+
+    result = run_manual_dynamic_analysis(
+        repo, test_workspace,
+        findings=findings or None,
+        untested_invariants=untested or None,
+        output_dir=p5_dir,
+        scan_dirs=scan_dirs or None,
+    )
+
+    tr_path = p5_dir / "test-results.json"
+    tr_path.parent.mkdir(parents=True, exist_ok=True)
+    tr_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
+    print(json.dumps(result.to_dict(), indent=2))
+
+
 def _cmd_exploit_prep(args: argparse.Namespace) -> None:
     from audit_core.phases.p6_exploit_development.automated_exploit_prep import (
         run_automated_exploit_prep,
@@ -1817,6 +1852,36 @@ def _cmd_exploit_validation(args: argparse.Namespace) -> None:
     ev_path = p6_dir / "exploit-validation.json"
     ev_path.parent.mkdir(parents=True, exist_ok=True)
     ev_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
+    print(json.dumps(result.to_dict(), indent=2))
+
+
+def _cmd_validated_findings(args: argparse.Namespace) -> None:
+    from audit_core.phases.p6_exploit_development.manual_exploit_development import (
+        run_manual_exploit_development,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p6_dir = output_dir / "p6_exploit_development"
+
+    exploit_prep = _load_json(
+        args.exploit_prep, p6_dir / "exploit-prep.json", None, "exploit-prep.json",
+    )
+    exploit_validation = _load_json(
+        args.exploit_validation, p6_dir / "exploit-validation.json",
+        None, "exploit-validation.json",
+    )
+
+    result = run_manual_exploit_development(
+        repo, exploit_prep, exploit_validation,
+        output_dir=p6_dir,
+    )
+
+    vf_path = p6_dir / "validated-findings.json"
+    vf_path.parent.mkdir(parents=True, exist_ok=True)
+    vf_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
     print(json.dumps(result.to_dict(), indent=2))
 
 
@@ -1900,6 +1965,51 @@ def _cmd_severity_calibration(args: argparse.Namespace) -> None:
     print(json.dumps(result.to_dict(), indent=2))
 
 
+def _cmd_severity_triage(args: argparse.Namespace) -> None:
+    from audit_core.phases.p7_severity_triage.manual_severity_judgment import (
+        run_manual_severity_judgment,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p0_dir = output_dir / "p0_scoping"
+    p2_dir = output_dir / "p2_threat_modeling"
+    p6_dir = output_dir / "p6_exploit_development"
+    p7_dir = output_dir / "p7_severity_triage"
+
+    severity_prep = _load_json(
+        args.severity_prep, p7_dir / "severity-prep.json",
+        None, "severity-prep.json",
+    )
+    severity_calibration = _load_json(
+        args.severity_calibration, p7_dir / "severity-calibration.json",
+        None, "severity-calibration.json",
+    )
+    validated_findings = _load_json(
+        args.validated_findings, p6_dir / "validated-findings.json",
+        None, "validated-findings.json",
+    )
+    threat_model = _load_json(
+        args.threat_model, p2_dir / "threat-model.json", None, "threat-model.json",
+    )
+    scope = _load_json(
+        args.scope, p0_dir / "scope.json", repo / "scope.json", "scope.json",
+    )
+
+    result = run_manual_severity_judgment(
+        repo, severity_prep, severity_calibration, validated_findings,
+        threat_model, scope,
+        output_dir=p7_dir,
+    )
+
+    tf_path = p7_dir / "triaged-findings.json"
+    tf_path.parent.mkdir(parents=True, exist_ok=True)
+    tf_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
+    print(json.dumps(result.to_dict(), indent=2))
+
+
 def _cmd_report_prep(args: argparse.Namespace) -> None:
     from audit_core.phases.p8_reporting.automated_report_prep import (
         run_automated_report_prep,
@@ -1950,6 +2060,102 @@ def _cmd_report_prep(args: argparse.Namespace) -> None:
     print(json.dumps(result.to_dict(), indent=2))
 
 
+def _cmd_report_validation(args: argparse.Namespace) -> None:
+    from audit_core.phases.p8_reporting.semi_automated_report_validation import (
+        run_semi_automated_report_validation,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p0_dir = output_dir / "p0_scoping"
+    p2_dir = output_dir / "p2_threat_modeling"
+    p7_dir = output_dir / "p7_severity_triage"
+    p8_dir = output_dir / "p8_reporting"
+
+    report_prep = _load_json(
+        args.report_prep, p8_dir / "report-prep.json",
+        None, "report-prep.json",
+    )
+    triaged_findings = _load_json(
+        args.triaged_findings, p7_dir / "triaged-findings.json",
+        None, "triaged-findings.json",
+    )
+    scope = _load_json(
+        args.scope, p0_dir / "scope.json", repo / "scope.json", "scope.json",
+    )
+    threat_model = _load_json(
+        args.threat_model, p2_dir / "threat-model.json",
+        None, "threat-model.json",
+    )
+
+    result = run_semi_automated_report_validation(
+        repo, report_prep, triaged_findings, scope, threat_model,
+        output_dir=p8_dir,
+    )
+
+    rv_path = p8_dir / "report-validation.json"
+    rv_path.parent.mkdir(parents=True, exist_ok=True)
+    rv_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
+    print(json.dumps(result.to_dict(), indent=2))
+
+
+def _cmd_report_write(args: argparse.Namespace) -> None:
+    from audit_core.phases.p8_reporting.manual_report_writing import (
+        run_manual_report_writing,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p0_dir = output_dir / "p0_scoping"
+    p1_dir = output_dir / "p1_fingerprinting"
+    p2_dir = output_dir / "p2_threat_modeling"
+    p6_dir = output_dir / "p6_exploit_development"
+    p7_dir = output_dir / "p7_severity_triage"
+    p8_dir = output_dir / "p8_reporting"
+
+    report_prep = _load_json(
+        args.report_prep, p8_dir / "report-prep.json",
+        None, "report-prep.json",
+    )
+    report_validation = _load_json(
+        args.report_validation, p8_dir / "report-validation.json",
+        None, "report-validation.json",
+    )
+    triaged_findings = _load_json(
+        args.triaged_findings, p7_dir / "triaged-findings.json",
+        None, "triaged-findings.json",
+    )
+    validated_findings = _load_json(
+        args.validated_findings, p6_dir / "validated-findings.json",
+        None, "validated-findings.json",
+    )
+    scope = _load_json(
+        args.scope, p0_dir / "scope.json", repo / "scope.json", "scope.json",
+    )
+    fingerprint = _load_json(
+        args.fingerprint, p1_dir / "fingerprint.json",
+        None, "fingerprint.json",
+    )
+    threat_model = _load_json(
+        args.threat_model, p2_dir / "threat-model.json", None, "threat-model.json",
+    )
+
+    result = run_manual_report_writing(
+        repo, report_prep, report_validation, triaged_findings,
+        validated_findings, scope, fingerprint, threat_model,
+        output_dir=p8_dir,
+    )
+
+    rw_path = p8_dir / "report.json"
+    rw_path.parent.mkdir(parents=True, exist_ok=True)
+    rw_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
+    print(json.dumps(result.to_dict(), indent=2))
+
+
 def _cmd_review_prep(args: argparse.Namespace) -> None:
     from audit_core.phases.p4_manual_review.automated_review_prep import (
         run_automated_review_prep,
@@ -1986,16 +2192,16 @@ def _cmd_review_workspace(args: argparse.Namespace) -> None:
     p3 = output_dir / "p3_automated_triage"
     p4 = output_dir / "p4_manual_review"
 
-    rp = _load_json(None, p4 / "review-prep.json", None, "review-prep.json")
-    vf = _load_json(None, p1 / "value-flow.json", None, "value-flow.json")
-    inv = _load_json(None, p2 / "invariants.json", None, "invariants.json")
-    prov = _load_json(None, p0 / "provenance.json", None, "provenance.json")
-    tp = _load_json(None, p0 / "target-profile.json", None, "target-profile.json")
-    tm = _load_json(None, p2 / "threat-model.json", None, "threat-model.json")
-    atk = _load_json(None, p1 / "attack-surface.json", None, "attack-surface.json")
-    tri = _load_json(None, p3 / "triage.json", None, "triage.json")
-    act = _load_json(None, p1 / "actors.json", None, "actors.json")
-    cov = _load_json(None, p3 / "coverage-analysis.json", None, "coverage-analysis.json")
+    rp = _load_json(args.review_prep, p4 / "review-prep.json", None, "review-prep.json")
+    vf = _load_json(args.value_flow, p1 / "value-flow.json", None, "value-flow.json")
+    inv = _load_json(args.invariants, p2 / "invariants.json", None, "invariants.json")
+    prov = _load_json(args.provenance, p0 / "provenance.json", None, "provenance.json")
+    tp = _load_json(args.target_profile, p0 / "target-profile.json", None, "target-profile.json")
+    tm = _load_json(args.threat_model, p2 / "threat-model.json", None, "threat-model.json")
+    atk = _load_json(args.attack_surface, p1 / "attack-surface.json", None, "attack-surface.json")
+    tri = _load_json(args.triage, p3 / "triage.json", None, "triage.json")
+    act = _load_json(args.actors, p1 / "actors.json", None, "actors.json")
+    cov = _load_json(args.coverage_analysis, p3 / "coverage-analysis.json", None, "coverage-analysis.json")
 
     result = run_semi_automated_review(
         repo,
@@ -2403,6 +2609,25 @@ def main() -> None:
     )
     p_hc.set_defaults(func=_cmd_hardhat_coverage)
 
+    # ── 1.6 doc-recon ────────────────────────────────────────────────
+    p_recon = sub.add_parser(
+        "doc-recon",
+        aliases=["recon"],
+        help="Phase 1.6 — documentation & ecosystem recon → recon.json",
+    )
+    p_recon.add_argument("repo", type=Path, help="Path to the target repository")
+    p_recon.add_argument("--scope", type=Path, default=None)
+    p_recon.add_argument("--fingerprint", type=Path, default=None)
+    p_recon.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_recon.add_argument(
+        "--skip-tools", action="store_true",
+        help="Skip external tools (git-cliff)",
+    )
+    p_recon.set_defaults(func=_cmd_doc_recon)
+
     # ── 1.7.1 source-level-arch-viz ────────────────────────────────────
     p_slv = sub.add_parser(
         "source-level-viz",
@@ -2693,6 +2918,7 @@ def main() -> None:
     p_xref.add_argument("--attack-surface", type=Path, default=None, dest="attack_surface")
     p_xref.add_argument("--custom-rules", type=Path, default=None, dest="custom_rules")
     p_xref.add_argument("--recon", type=Path, default=None)
+    p_xref.add_argument("--invariants", type=Path, default=None)
     p_xref.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
@@ -2781,25 +3007,6 @@ def main() -> None:
     )
     p_cov.set_defaults(func=_cmd_coverage_analysis)
 
-    # ── 1.6 doc-recon ────────────────────────────────────────────────
-    p_recon = sub.add_parser(
-        "doc-recon",
-        aliases=["recon"],
-        help="Phase 1.6 — documentation & ecosystem recon → recon.json",
-    )
-    p_recon.add_argument("repo", type=Path, help="Path to the target repository")
-    p_recon.add_argument("--scope", type=Path, default=None)
-    p_recon.add_argument("--fingerprint", type=Path, default=None)
-    p_recon.add_argument(
-        "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_recon.add_argument(
-        "--skip-tools", action="store_true",
-        help="Skip external tools (git-cliff)",
-    )
-    p_recon.set_defaults(func=_cmd_doc_recon)
-
     # ── 5A test-prep ───────────────────────────────────────────────
     p_tp = sub.add_parser(
         "test-prep",
@@ -2842,6 +3049,28 @@ def main() -> None:
     )
     p_tw.set_defaults(func=_cmd_test_workspace)
 
+    # ── 5C test-results ──────────────────────────────────────────────
+    p_tr = sub.add_parser(
+        "test-results",
+        aliases=["tr"],
+        help="Phase 5C — manual dynamic analysis → test-results.json",
+    )
+    p_tr.add_argument("repo", type=Path, help="Path to the target repository")
+    p_tr.add_argument("--test-workspace", type=Path, default=None, dest="test_workspace")
+    p_tr.add_argument("--findings", type=Path, default=None)
+    p_tr.add_argument(
+        "--untested-invariants", type=Path, default=None, dest="untested_invariants",
+    )
+    p_tr.add_argument(
+        "--scan-dir", type=Path, action="append", default=None,
+        help="Extra directories to scan for result files (repeatable)",
+    )
+    p_tr.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_tr.set_defaults(func=_cmd_test_results)
+
     # ── 6A exploit-prep ──────────────────────────────────────────────
     p_ep = sub.add_parser(
         "exploit-prep",
@@ -2881,6 +3110,21 @@ def main() -> None:
     )
     p_ev.set_defaults(func=_cmd_exploit_validation)
 
+    # ── 6C validated-findings ────────────────────────────────────────────
+    p_vf = sub.add_parser(
+        "validated-findings",
+        aliases=["vfi"],
+        help="Phase 6C — validated findings → validated-findings.json",
+    )
+    p_vf.add_argument("repo", type=Path, help="Path to the target repository")
+    p_vf.add_argument("--exploit-prep", type=Path, default=None, dest="exploit_prep")
+    p_vf.add_argument("--exploit-validation", type=Path, default=None, dest="exploit_validation")
+    p_vf.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_vf.set_defaults(func=_cmd_validated_findings)
+
     # ── 7A severity-prep ─────────────────────────────────────────────
     p_sp = sub.add_parser(
         "severity-prep",
@@ -2915,6 +3159,24 @@ def main() -> None:
     )
     p_sc.set_defaults(func=_cmd_severity_calibration)
 
+    # ── 7C severity-triage ───────────────────────────────────────────
+    p_st = sub.add_parser(
+        "severity-triage",
+        aliases=["st"],
+        help="Phase 7C — manual severity judgment → triaged-findings.json",
+    )
+    p_st.add_argument("repo", type=Path, help="Path to the target repository")
+    p_st.add_argument("--severity-prep", type=Path, default=None, dest="severity_prep")
+    p_st.add_argument("--severity-calibration", type=Path, default=None, dest="severity_calibration")
+    p_st.add_argument("--validated-findings", type=Path, default=None, dest="validated_findings")
+    p_st.add_argument("--threat-model", type=Path, default=None, dest="threat_model")
+    p_st.add_argument("--scope", type=Path, default=None)
+    p_st.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_st.set_defaults(func=_cmd_severity_triage)
+
     # ── 8A report-prep ───────────────────────────────────────────────
     p_rep = sub.add_parser(
         "report-prep",
@@ -2933,6 +3195,43 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_rep.set_defaults(func=_cmd_report_prep)
+
+    # ── 8B report-validation ─────────────────────────────────────────
+    p_rv = sub.add_parser(
+        "report-validation",
+        aliases=["rv"],
+        help="Phase 8B — semi-automated report validation → report-validation.json",
+    )
+    p_rv.add_argument("repo", type=Path, help="Path to the target repository")
+    p_rv.add_argument("--report-prep", type=Path, default=None, dest="report_prep")
+    p_rv.add_argument("--triaged-findings", type=Path, default=None, dest="triaged_findings")
+    p_rv.add_argument("--scope", type=Path, default=None)
+    p_rv.add_argument("--threat-model", type=Path, default=None, dest="threat_model")
+    p_rv.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_rv.set_defaults(func=_cmd_report_validation)
+
+    # ── 8C report-write ──────────────────────────────────────────────
+    p_rw = sub.add_parser(
+        "report-write",
+        aliases=["rw"],
+        help="Phase 8C — manual report writing → report.json",
+    )
+    p_rw.add_argument("repo", type=Path, help="Path to the target repository")
+    p_rw.add_argument("--report-prep", type=Path, default=None, dest="report_prep")
+    p_rw.add_argument("--report-validation", type=Path, default=None, dest="report_validation")
+    p_rw.add_argument("--triaged-findings", type=Path, default=None, dest="triaged_findings")
+    p_rw.add_argument("--validated-findings", type=Path, default=None, dest="validated_findings")
+    p_rw.add_argument("--scope", type=Path, default=None)
+    p_rw.add_argument("--fingerprint", type=Path, default=None)
+    p_rw.add_argument("--threat-model", type=Path, default=None, dest="threat_model")
+    p_rw.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_rw.set_defaults(func=_cmd_report_write)
 
     # ── 4A review-prep ───────────────────────────────────────────────
     p_rwp = sub.add_parser(
@@ -2958,6 +3257,16 @@ def main() -> None:
         help="Phase 4B — semi-automated review → review-workspace.json",
     )
     p_rws.add_argument("repo", type=Path, help="Path to the target repository")
+    p_rws.add_argument("--review-prep", type=Path, default=None, dest="review_prep")
+    p_rws.add_argument("--value-flow", type=Path, default=None, dest="value_flow")
+    p_rws.add_argument("--invariants", type=Path, default=None)
+    p_rws.add_argument("--threat-model", type=Path, default=None, dest="threat_model")
+    p_rws.add_argument("--attack-surface", type=Path, default=None, dest="attack_surface")
+    p_rws.add_argument("--triage", type=Path, default=None)
+    p_rws.add_argument("--actors", type=Path, default=None)
+    p_rws.add_argument("--provenance", type=Path, default=None)
+    p_rws.add_argument("--target-profile", type=Path, default=None, dest="target_profile")
+    p_rws.add_argument("--coverage-analysis", type=Path, default=None, dest="coverage_analysis")
     p_rws.add_argument(
         "--skip-tools", action="store_true",
         help="Skip external tool invocations",

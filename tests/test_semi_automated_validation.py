@@ -329,6 +329,7 @@ class TestValidateClassifications:
             "theft", "insolvency", "permanent-freeze", "temporary-freeze",
             "dilution", "unfair-redemption", "governance-capture", "replay",
             "oracle-abuse", "dos", "misconfiguration", "trust-violation",
+            "information-leak",
         ]
         candidates = [_cand(classification=c, id=f"C-{i}") for i, c in enumerate(valid)]
         count = validate_classifications(candidates, {})

@@ -1,0 +1,70 @@
+{
+  "accountingEquations": [
+    {
+      "contract": "",
+      "variables": [
+        {
+          "contract": "",
+          "name": "",
+          "varType": "",
+          "role": ""
+        }
+      ],
+      "shareEquation": "",
+      "propertyStubs": [],
+      "suspiciousRounding": []
+    }
+  ],
+  "diffTargets": [
+    {
+      "reference": "",
+      "modifiedFiles": [],
+      "addedLines": 0,
+      "removedLines": 0,
+      "diffuscScaffold": ""
+    }
+  ],
+  "mevSurfaces": [
+    {
+      "function": "",
+      "file": "",
+      "line": 0,
+      "missingProtection": "",
+      "isValueChanging": false
+    }
+  ],
+  "coverageGaps": {
+    "untestedRiskClusters": [],
+    "untracedTransferSites": [],
+    "zeroCoverageFunctions": [],
+    "unresolvedSuspicious": [],
+    "unguardedStateWriters": []
+  },
+  "fuzzScaffolds": [
+    {
+      "contract": "",
+      "tool": "",
+      "scaffoldPath": "",
+      "invariantsCovered": []
+    }
+  ],
+  "attackChecklist": [
+    {
+      "contract": "",
+      "objective": 0,
+      "objectiveLabel": "",
+      "relevant": false,
+      "notes": ""
+    }
+  ],
+  "offChainActors": [
+    {
+      "role": "",
+      "file": "",
+      "line": 0,
+      "pattern": "",
+      "trustAssumption": ""
+    }
+  ],
+  "notes": ""
+}

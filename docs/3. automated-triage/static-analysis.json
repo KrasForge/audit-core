@@ -20,18 +20,6 @@
       ]
     }
   ],
-  "customRuleSets": [
-    {
-      "category": "",
-      "reason": ""
-    }
-  ],
-  "toolAvailability": [
-    {
-      "tool": "",
-      "available": true,
-      "version": ""
-    }
-  ],
+  "customRuleSets": [],
   "notes": ""
 }

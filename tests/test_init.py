@@ -1,0 +1,233 @@
+"""Validate that init JSON templates match their dataclass models."""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import typing
+from pathlib import Path
+
+import pytest
+
+from audit_core.init import PHASE_DIRS, _templates_root, init_output
+from audit_core.models import (
+    Actors,
+    AttackSurface,
+    DynamicAnalysisResults,
+    Environment,
+    ExploitPrep,
+    ExploitValidation,
+    Fingerprint,
+    Invariants,
+    Provenance,
+    Recon,
+    Remediation,
+    Report,
+    ReportPrep,
+    ReportValidation,
+    ReviewPrep,
+    ReviewWorkspace,
+    ScopeArtefact,
+    SeverityCalibration,
+    SeverityPrep,
+    StaticAnalysis,
+    TargetProfile,
+    TestPrep,
+    TestWorkspace,
+    ThreatModel,
+    Triage,
+    TriagedFindings,
+    ValidatedFindings,
+    ValueFlow,
+    Visualizations,
+)
+
+# ── mapping: (phase_dir, template_name) → model class ─────────────────
+
+_TEMPLATE_MODEL_MAP: dict[tuple[str, str], type] = {
+    ("p0_scoping", "scope.json"): ScopeArtefact,
+    ("p0_scoping", "provenance.json"): Provenance,
+    ("p0_scoping", "target-profile.json"): TargetProfile,
+    ("p1_fingerprinting", "environment.json"): Environment,
+    ("p1_fingerprinting", "fingerprint.json"): Fingerprint,
+    ("p1_fingerprinting", "actors.json"): Actors,
+    ("p1_fingerprinting", "value-flow.json"): ValueFlow,
+    ("p1_fingerprinting", "attack-surface.json"): AttackSurface,
+    ("p1_fingerprinting", "visualizations.json"): Visualizations,
+    ("p1_fingerprinting", "recon.json"): Recon,
+    ("p2_threat_modeling", "threat-model.json"): ThreatModel,
+    ("p2_threat_modeling", "invariants.json"): Invariants,
+    ("p3_automated_triage", "static-analysis.json"): StaticAnalysis,
+    ("p3_automated_triage", "triage.json"): Triage,
+    ("p3_automated_triage", "visualizations.json"): Visualizations,
+    ("p4_manual_review", "review-prep.json"): ReviewPrep,
+    ("p4_manual_review", "review-workspace.json"): ReviewWorkspace,
+    ("p5_dynamic_analysis", "test-prep.json"): TestPrep,
+    ("p5_dynamic_analysis", "test-workspace.json"): TestWorkspace,
+    ("p5_dynamic_analysis", "test-results.json"): DynamicAnalysisResults,
+    ("p6_exploit_development", "exploit-prep.json"): ExploitPrep,
+    ("p6_exploit_development", "exploit-validation.json"): ExploitValidation,
+    ("p6_exploit_development", "validated-findings.json"): ValidatedFindings,
+    ("p7_severity_triage", "severity-prep.json"): SeverityPrep,
+    ("p7_severity_triage", "severity-calibration.json"): SeverityCalibration,
+    ("p7_severity_triage", "triaged-findings.json"): TriagedFindings,
+    ("p8_reporting", "report-prep.json"): ReportPrep,
+    ("p8_reporting", "report-validation.json"): ReportValidation,
+    ("p8_reporting", "report.json"): Report,
+    ("p9_remediation", "remediation.json"): Remediation,
+}
+
+# Templates without a backing model (human-populated P4C, schemaless P3 cov)
+_NO_MODEL = {
+    ("p3_automated_triage", "coverage-analysis.json"),
+    ("p4_manual_review", "findings.json"),
+    ("p4_manual_review", "suspicious-sites.json"),
+    ("p4_manual_review", "exploit-candidates.json"),
+    ("p4_manual_review", "untested-invariants.json"),
+}
+
+
+def _model_top_keys(cls: type) -> set[str]:
+    """Extract top-level field names from a dataclass."""
+    if not dataclasses.is_dataclass(cls):
+        return set()
+    return {f.name for f in dataclasses.fields(cls)}
+
+
+def _inner_type(tp: type) -> type | None:
+    """For list[X] or X, return X if it's a dataclass, else None."""
+    origin = typing.get_origin(tp)
+    if origin is list:
+        args = typing.get_args(tp)
+        if args and dataclasses.is_dataclass(args[0]):
+            return args[0]
+    if dataclasses.is_dataclass(tp):
+        return tp
+    return None
+
+
+def _model_keys_recursive(cls: type, prefix: str = "", _seen: set | None = None) -> set[str]:
+    """Recursively collect dotted key paths from a dataclass type."""
+    if _seen is None:
+        _seen = set()
+    keys: set[str] = set()
+    if not dataclasses.is_dataclass(cls) or cls in _seen:
+        return keys
+    _seen = _seen | {cls}
+    hints = typing.get_type_hints(cls)
+    for f in dataclasses.fields(cls):
+        full = f"{prefix}.{f.name}" if prefix else f.name
+        keys.add(full)
+        tp = hints.get(f.name, f.type)
+        inner = _inner_type(tp)
+        if inner is not None:
+            keys |= _model_keys_recursive(inner, full, _seen)
+    return keys
+
+
+def _collect_keys(d: dict, prefix: str = "") -> set[str]:
+    """Recursively collect dotted key paths from a dict."""
+    keys: set[str] = set()
+    for k, v in d.items():
+        full = f"{prefix}.{k}" if prefix else k
+        keys.add(full)
+        if isinstance(v, dict):
+            keys |= _collect_keys(v, full)
+        elif isinstance(v, list) and v and isinstance(v[0], dict):
+            keys |= _collect_keys(v[0], full)
+    return keys
+
+
+# ── tests ──────────────────────────────────────────────────────────────
+
+
+def test_templates_root_exists() -> None:
+    root = _templates_root()
+    assert root.is_dir()
+
+
+def test_all_phase_dirs_present() -> None:
+    root = _templates_root()
+    for phase in PHASE_DIRS:
+        assert (root / phase).is_dir(), f"missing template dir: {phase}"
+
+
+def test_every_template_has_valid_json() -> None:
+    root = _templates_root()
+    for phase in PHASE_DIRS:
+        phase_dir = root / phase
+        if not phase_dir.is_dir():
+            continue
+        for tmpl in phase_dir.iterdir():
+            if tmpl.suffix != ".json":
+                continue
+            data = json.loads(tmpl.read_text())
+            assert isinstance(data, dict), f"{phase}/{tmpl.name} is not a JSON object"
+
+
+def test_every_template_accounted_for() -> None:
+    """Every init template is either in the model map or the no-model set."""
+    root = _templates_root()
+    for phase in PHASE_DIRS:
+        phase_dir = root / phase
+        if not phase_dir.is_dir():
+            continue
+        for tmpl in sorted(phase_dir.iterdir()):
+            if tmpl.suffix != ".json":
+                continue
+            key = (phase, tmpl.name)
+            assert key in _TEMPLATE_MODEL_MAP or key in _NO_MODEL, (
+                f"template {phase}/{tmpl.name} not in model map or no-model set"
+            )
+
+
+@pytest.mark.parametrize(
+    "phase,name,model_cls",
+    [
+        pytest.param(phase, name, cls, id=f"{phase}/{name}")
+        for (phase, name), cls in sorted(_TEMPLATE_MODEL_MAP.items())
+    ],
+)
+def test_template_keys_match_model(
+    phase: str, name: str, model_cls: type,
+) -> None:
+    """Template top-level keys must match model fields; nested keys must be subsets."""
+    root = _templates_root()
+    tmpl_path = root / phase / name
+    tmpl_data = json.loads(tmpl_path.read_text())
+    # Strip meta blocks only if they're template-only metadata (not a model field)
+    model_top = _model_top_keys(model_cls)
+    if "meta" not in model_top:
+        tmpl_data.pop("meta", None)
+
+    model_keys = _model_keys_recursive(model_cls)
+    tmpl_keys = _collect_keys(tmpl_data)
+
+    extra = tmpl_keys - model_keys
+    assert not extra, (
+        f"{phase}/{name} has keys not in {model_cls.__name__}: {sorted(extra)}"
+    )
+
+    # Top-level keys must match exactly
+    tmpl_top = set(tmpl_data.keys())
+    model_top = _model_top_keys(model_cls)
+    missing = model_top - tmpl_top
+    assert not missing, (
+        f"{phase}/{name} missing top-level keys vs {model_cls.__name__}: {sorted(missing)}"
+    )
+
+
+def test_init_output_creates_all_templates(tmp_path: Path) -> None:
+    """init_output() scaffolds every template into the output directory."""
+    out = init_output(tmp_path / "audit-output")
+    root = _templates_root()
+    for phase in PHASE_DIRS:
+        phase_dir = root / phase
+        if not phase_dir.is_dir():
+            continue
+        for tmpl in phase_dir.iterdir():
+            if tmpl.suffix != ".json":
+                continue
+            dest = out / phase / tmpl.name
+            assert dest.exists(), f"init did not create {phase}/{tmpl.name}"
+            assert json.loads(dest.read_text()) == json.loads(tmpl.read_text())

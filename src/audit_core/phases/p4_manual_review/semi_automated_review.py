@@ -71,6 +71,44 @@ _FEE_RE = re.compile(
 
 _ROUNDING_RE = re.compile(r"/\s*\d+|/\s*\w+")
 
+# Regex to extract Solidity types from state variable declarations and
+# function return types.  Matches patterns like:
+#   uint256 public totalAssets;
+#   mapping(address => uint256) balanceOf;
+#   function totalAssets() ... returns (uint256)
+_STATE_VAR_TYPE_RE = re.compile(
+    r"^\s*(uint\d*|int\d*|address|bool|bytes\d*|string"
+    r"|mapping\s*\([^)]+\))\s+(?:public\s+|private\s+|internal\s+|constant\s+|immutable\s+)*(\w+)",
+)
+_RETURNS_TYPE_RE = re.compile(
+    r"returns\s*\(\s*(uint\d*|int\d*|address|bool|bytes\d*|string)\s*\)",
+)
+
+# Regex to detect share-price equations: numerator * or / denominator
+# covering patterns like  amount * totalSupply / totalAssets()
+_SHARE_EQUATION_RE = re.compile(
+    r"((?:totalAssets|totalSupply|convertToShares|convertToAssets"
+    r"|previewDeposit|previewRedeem|previewMint|previewWithdraw"
+    r"|balanceOf)\b[^;]*(?:\*|/)[^;]*"
+    r"(?:totalAssets|totalSupply|convertToShares|convertToAssets"
+    r"|previewDeposit|previewRedeem|previewMint|previewWithdraw"
+    r"|balanceOf)\b)",
+)
+
+
+def _extract_sol_type(line: str, var_name: str) -> str:
+    """Try to extract the Solidity type for *var_name* from *line*."""
+    # State variable declaration
+    m = _STATE_VAR_TYPE_RE.match(line)
+    if m and m.group(2) == var_name:
+        return m.group(1).strip()
+    # Function return type (e.g. function totalAssets() ... returns (uint256))
+    if f"function {var_name}" in line or f"function {var_name}(" in line:
+        rm = _RETURNS_TYPE_RE.search(line)
+        if rm:
+            return rm.group(1).strip()
+    return ""
+
 
 def extract_accounting_equations(
     repo: Path,
@@ -96,26 +134,33 @@ def extract_accounting_equations(
 
         acct_hits: list[AccountingVar] = []
         rounding_hits: list[str] = []
+        share_equations: list[str] = []
 
         for i, line in enumerate(text.splitlines(), 1):
             if _ACCOUNTING_RE.search(line):
                 m = _ACCOUNTING_RE.search(line)
+                name = m.group(1) if m else ""
                 acct_hits.append(AccountingVar(
                     contract=contract_name,
-                    name=m.group(1) if m else "",
-                    varType="",
-                    role=_classify_accounting_role(m.group(1) if m else ""),
+                    name=name,
+                    varType=_extract_sol_type(line, name),
+                    role=_classify_accounting_role(name),
                 ))
             if _FEE_RE.search(line) and "=" in line:
                 m = _FEE_RE.search(line)
+                name = m.group(1) if m else ""
                 acct_hits.append(AccountingVar(
                     contract=contract_name,
-                    name=m.group(1) if m else "",
-                    varType="",
+                    name=name,
+                    varType=_extract_sol_type(line, name),
                     role="fee-reward",
                 ))
             if _ROUNDING_RE.search(line) and not line.strip().startswith("//"):
                 rounding_hits.append(f"{rel}:{i}: {line.strip()}")
+            # Detect share-price equations (e.g. amount * totalSupply / totalAssets)
+            seq = _SHARE_EQUATION_RE.search(line)
+            if seq:
+                share_equations.append(seq.group(1).strip())
 
         if acct_hits or rounding_hits:
             eq = per_contract.setdefault(
@@ -124,6 +169,8 @@ def extract_accounting_equations(
             )
             eq.variables.extend(acct_hits)
             eq.suspiciousRounding.extend(rounding_hits)
+            if share_equations and not eq.shareEquation:
+                eq.shareEquation = share_equations[0]
 
     equations = list(per_contract.values())
     _log(f"extracted accounting equations from {len(equations)} contracts")
@@ -169,9 +216,17 @@ def prepare_diff_targets(
             mod_files = modified
         else:
             mod_files = []
+        added = dep.get("addedLines", 0)
+        removed = dep.get("removedLines", 0)
+        # If counts not in provenance, estimate from file count
+        if not added and not removed and mod_files:
+            added = len(mod_files)
+            removed = len(mod_files)
         targets.append(DiffTarget(
             reference=ref,
             modifiedFiles=mod_files,
+            addedLines=added,
+            removedLines=removed,
         ))
 
     _log(f"identified {len(targets)} diff targets")
@@ -255,10 +310,15 @@ def aggregate_coverage_gaps(
     """4B.4 — Aggregate blind spots from all prior phases."""
     gaps = CoverageGapAgg()
 
-    # Unresolved suspicious items from Phase 3
-    for item in (triage or {}).get("suspicious", []):
-        label = item.get("title", item.get("detectorId", str(item)))
+    # Unresolved suspicious items from Phase 3 (sorted by confidence desc)
+    suspicious = list((triage or {}).get("suspicious", []))
+    suspicious.sort(key=lambda x: x.get("confidence", 0) if isinstance(x, dict) else 0, reverse=True)
+    for item in suspicious:
+        label = item.get("title", item.get("detector", str(item)))
         if isinstance(label, str):
+            cat = item.get("category", "")
+            if cat:
+                label = f"{label} [{cat}]"
             gaps.unresolvedSuspicious.append(label)
 
     # Risk clusters with no matching findings
@@ -314,14 +374,24 @@ def generate_fuzz_scaffolds(
                     tool="slither-prop",
                 ))
 
-    # Map invariants to contracts
+    # Map invariants to their matching contracts
     for category in ("accounting", "authorization", "lifecycle", "economic"):
         for inv in (invariants or {}).get(category, []):
             if isinstance(inv, dict):
                 inv_id = inv.get("id", "")
+                inv_desc = inv.get("description", "").lower()
+                inv_related = [r.lower() for r in inv.get("related", [])]
                 if inv_id:
                     for sc in scaffolds:
-                        sc.invariantsCovered.append(inv_id)
+                        sc_name = sc.contract.lower()
+                        # Match if contract name appears in invariant description,
+                        # related list, or invariant id
+                        if (
+                            sc_name in inv_desc
+                            or sc_name in inv_id.lower()
+                            or any(sc_name in r for r in inv_related)
+                        ):
+                            sc.invariantsCovered.append(inv_id)
 
     _log(f"generated {len(scaffolds)} fuzz scaffolds")
     return scaffolds
@@ -345,10 +415,92 @@ _OBJECTIVES: list[tuple[int, str]] = [
 ]
 
 
+# Mapping from DASP-10 category keywords to relevant objective numbers.
+_CATEGORY_TO_OBJECTIVES: dict[str, set[int]] = {
+    "reentrancy":       {1, 2, 7},   # steal-funds, freeze-funds, timing-ordering
+    "access-control":   {4, 9},       # bypass-access-control, leak-information
+    "arithmetic":       {1, 3, 5, 6}, # steal-funds, manipulate-state, break-invariants, economic
+    "unchecked":        {1, 10},      # steal-funds, error-handling
+    "dos":              {2, 13},      # freeze-funds (13 maps to no objective but signals DoS)
+    "bad-randomness":   {3, 7},       # manipulate-state, timing-ordering
+    "front-running":    {7, 6},       # timing-ordering, economic-flaws
+    "time-manipulation":{7},          # timing-ordering
+    "short-address":    {10},         # error-handling
+    "unknown":          set(),
+    "upgrade":          {8},          # exploit-upgradeability
+    "oracle":           {6, 11},      # economic-flaws, cross-system
+    "flash-loan":       {6, 1},       # economic-flaws, steal-funds
+    "mev":              {7, 1},       # timing-ordering, steal-funds
+}
+
+
+def _infer_relevant_objectives(
+    contract_name: str,
+    threat_model: dict | None,
+    triage: dict | None,
+) -> set[int]:
+    """Return the set of objective numbers relevant to *contract_name*."""
+    relevant: set[int] = set()
+
+    # From threat-model risk clusters
+    for cluster in (threat_model or {}).get("riskClusters", []):
+        if not isinstance(cluster, dict):
+            continue
+        cluster_name = cluster.get("name", "").lower()
+        contracts = cluster.get("contracts", [])
+        # Check if this contract is in the cluster
+        if contracts and not any(
+            contract_name.lower() in str(c).lower() for c in contracts
+        ):
+            continue
+        # Map cluster name keywords to objectives
+        for cat_key, obj_set in _CATEGORY_TO_OBJECTIVES.items():
+            if cat_key in cluster_name:
+                relevant.update(obj_set)
+
+    # From threat-model hypotheses mentioning this contract
+    for hyp in (threat_model or {}).get("hypotheses", []):
+        if not isinstance(hyp, dict):
+            continue
+        desc = hyp.get("description", hyp.get("hypothesis", "")).lower()
+        if contract_name.lower() not in desc:
+            continue
+        for cat_key, obj_set in _CATEGORY_TO_OBJECTIVES.items():
+            if cat_key in desc:
+                relevant.update(obj_set)
+
+    # From Phase 3 triage confirmed leads with DASP categories
+    for lead in (triage or {}).get("confirmedLeads", []):
+        if not isinstance(lead, dict):
+            continue
+        file_field = lead.get("file", "")
+        if contract_name.lower() not in file_field.lower():
+            continue
+        category = lead.get("category", "").lower()
+        for cat_key, obj_set in _CATEGORY_TO_OBJECTIVES.items():
+            if cat_key in category:
+                relevant.update(obj_set)
+
+    # From Phase 3 suspicious items with categories
+    for item in (triage or {}).get("suspicious", []):
+        if not isinstance(item, dict):
+            continue
+        file_field = item.get("file", "")
+        if contract_name.lower() not in file_field.lower():
+            continue
+        category = item.get("category", "").lower()
+        for cat_key, obj_set in _CATEGORY_TO_OBJECTIVES.items():
+            if cat_key in category:
+                relevant.update(obj_set)
+
+    return relevant
+
+
 def generate_attack_checklist(
     attack_surface: dict | None = None,
     threat_model: dict | None = None,
     target_profile: dict | None = None,
+    triage: dict | None = None,
 ) -> list[AttackChecklistItem]:
     """4B.6 — Generate 12-objective × topRiskContracts checklist."""
     top_contracts = (attack_surface or {}).get("topRiskContracts", [])
@@ -356,12 +508,13 @@ def generate_attack_checklist(
 
     for contract in top_contracts:
         name = contract.get("name", str(contract)) if isinstance(contract, dict) else str(contract)
+        relevant_objs = _infer_relevant_objectives(name, threat_model, triage)
         for obj_num, obj_label in _OBJECTIVES:
             checklist.append(AttackChecklistItem(
                 contract=name,
                 objective=obj_num,
                 objectiveLabel=obj_label,
-                relevant=True,
+                relevant=obj_num in relevant_objs if relevant_objs else True,
             ))
 
     _log(f"generated attack checklist: {len(checklist)} items")
@@ -379,6 +532,16 @@ _OFFCHAIN_PATTERNS: list[tuple[str, str]] = [
     (r"\bbot\b", "keeper"),
     (r"\bautomation\b|\bautomate\b", "keeper"),
 ]
+
+# Default trust assumptions per off-chain role.  These are conservative —
+# an auditor can override them during 4C review.
+_DEFAULT_TRUST: dict[str, str] = {
+    "keeper": "assumed honest but non-privileged; may be MEV-frontrun or delayed",
+    "relayer": "untrusted relay; verify signatures on-chain, check replay/expiry",
+    "signer": "semi-trusted; assume key compromise is possible",
+    "oracle-updater": "trusted for liveness, untrusted for value; validate bounds on-chain",
+    "backend": "untrusted; all backend inputs must be verifiable on-chain",
+}
 
 
 def map_offchain_actors(
@@ -408,6 +571,7 @@ def map_offchain_actors(
                         file=rel,
                         line=i,
                         pattern=line.strip(),
+                        trustAssumption=_DEFAULT_TRUST.get(role, ""),
                     ))
                     break  # one match per line
 
@@ -481,6 +645,7 @@ def run_semi_automated_review(
         attack_surface=attack_surface,
         threat_model=threat_model,
         target_profile=target_profile,
+        triage=triage,
     )
 
     # 4B.7

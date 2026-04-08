@@ -1,0 +1,38 @@
+{
+  "hardeningFlags": [
+    {
+      "assignedId": "",
+      "flag": "",
+      "category": "vague-root-cause | unquantified-impact | missing-poc | missing-code-link | ambiguous-wording | unstated-precondition",
+      "suggestion": ""
+    }
+  ],
+  "completenessChecks": [
+    {
+      "assignedId": "",
+      "missingFields": [],
+      "complete": false
+    }
+  ],
+  "packagingWarnings": [
+    {
+      "assignedId": "",
+      "mistake": "",
+      "details": ""
+    }
+  ],
+  "platformCompliance": [
+    {
+      "assignedId": "",
+      "compliant": false,
+      "issues": []
+    }
+  ],
+  "disputePrep": [
+    {
+      "assignedId": "",
+      "likelyCounterarguments": [],
+      "rebuttalTemplates": []
+    }
+  ]
+}

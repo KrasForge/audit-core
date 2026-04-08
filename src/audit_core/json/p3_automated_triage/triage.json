@@ -5,7 +5,10 @@
       "file": "",
       "line": 0,
       "matchesRiskCluster": "",
-      "reason": ""
+      "reason": "",
+      "confidence": 0.0,
+      "category": "",
+      "correlationGroup": ""
     }
   ],
   "suspicious": [
@@ -13,7 +16,10 @@
       "detector": "",
       "file": "",
       "line": 0,
-      "reason": ""
+      "reason": "",
+      "confidence": 0.0,
+      "category": "",
+      "correlationGroup": ""
     }
   ],
   "dismissed": [

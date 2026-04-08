@@ -1146,6 +1146,61 @@ class ExploitValidation:
         return asdict(self)
 
 
+# ── Phase 6C — Manual Exploit Development ────────────────────────────────
+
+
+@dataclass
+class PoCInfo:
+    file: str = ""
+    command: str = ""
+    expectedOutput: str = ""
+
+
+@dataclass
+class FindingEconomics:
+    profitable: bool = False
+    capitalRequired: str = ""
+    repeatable: bool = False
+    scalesWithTVL: bool = False
+    notes: str = ""
+
+
+@dataclass
+class ValidatedFinding:
+    id: str = ""
+    title: str = ""
+    status: str = "proven"
+    classification: str = ""
+    rootCause: str = ""
+    impact: str = ""
+    preconditions: list[str] = field(default_factory=list)
+    callSequence: list[str] = field(default_factory=list)
+    invariantViolated: str = ""
+    poc: PoCInfo = field(default_factory=PoCInfo)
+    economics: FindingEconomics = field(default_factory=FindingEconomics)
+    redTeamReason: str = ""
+    sourcePhase: str = ""
+    sourceId: str = ""
+
+
+@dataclass
+class DiscardedCandidate:
+    id: str = ""
+    title: str = ""
+    reason: str = ""
+    sourcePhase: str = ""
+    sourceId: str = ""
+
+
+@dataclass
+class ValidatedFindings:
+    findings: list[ValidatedFinding] = field(default_factory=list)
+    discarded: list[DiscardedCandidate] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
 # ── Phase 7A — Automated Severity Prep ───────────────────────────────────
 
 
@@ -1239,6 +1294,59 @@ class SeverityCalibration:
         return asdict(self)
 
 
+# ── Phase 7C — Manual Severity Judgment ──────────────────────────────────
+
+
+@dataclass
+class TriagedPoCInfo:
+    file: str = ""
+    command: str = ""
+    expectedOutput: str = ""
+
+
+@dataclass
+class TriagedEconomics:
+    profitable: bool = False
+    capitalRequired: str = ""
+    repeatable: bool = False
+    scalesWithTVL: bool = False
+    notes: str = ""
+
+
+@dataclass
+class TriagedFinding:
+    id: str = ""
+    title: str = ""
+    severity: str = ""
+    confidence: str = ""
+    impactCategory: str = ""
+    access: str = ""
+    privilegedRole: str = ""
+    conditions: str = ""
+    scope: str = ""
+    duration: str = ""
+    recoveryPath: str = ""
+    assumptions: list[str] = field(default_factory=list)
+    chainedWith: list[str] = field(default_factory=list)
+    timingConstraint: str = ""
+    designVsImpl: str = ""
+    platformNotes: str = ""
+    rootCause: str = ""
+    impact: str = ""
+    poc: TriagedPoCInfo = field(default_factory=TriagedPoCInfo)
+    economics: TriagedEconomics = field(default_factory=TriagedEconomics)
+    sourcePhase: str = ""
+    sourceId: str = ""
+
+
+@dataclass
+class TriagedFindings:
+    findings: list[TriagedFinding] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
 # ── Phase 8A — Automated Report Prep ─────────────────────────────────────
 
 
@@ -1282,6 +1390,91 @@ class ReportPrep:
     preFilled: list[PreFilledFinding] = field(default_factory=list)
     platformTemplate: str = ""
     submissionPreSort: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Phase 8B — Semi-Automated Report Validation ─────────────────────────
+
+
+@dataclass
+class HardeningFlag:
+    assignedId: str = ""
+    flag: str = ""
+    category: str = ""
+    suggestion: str = ""
+
+
+@dataclass
+class CompletenessCheck:
+    assignedId: str = ""
+    missingFields: list[str] = field(default_factory=list)
+    complete: bool = False
+
+
+@dataclass
+class PackagingWarning:
+    assignedId: str = ""
+    mistake: str = ""
+    details: str = ""
+
+
+@dataclass
+class PlatformComplianceCheck:
+    assignedId: str = ""
+    compliant: bool = False
+    issues: list[str] = field(default_factory=list)
+
+
+@dataclass
+class DisputePrep:
+    assignedId: str = ""
+    likelyCounterarguments: list[str] = field(default_factory=list)
+    rebuttalTemplates: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ReportValidation:
+    hardeningFlags: list[HardeningFlag] = field(default_factory=list)
+    completenessChecks: list[CompletenessCheck] = field(default_factory=list)
+    packagingWarnings: list[PackagingWarning] = field(default_factory=list)
+    platformCompliance: list[PlatformComplianceCheck] = field(default_factory=list)
+    disputePrep: list[DisputePrep] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Phase 8C — Manual Report Writing ────────────────────────────────────
+
+
+@dataclass
+class ReportFinding:
+    id: str = ""
+    title: str = ""
+    severity: str = ""
+    confidence: str = ""
+    affectedCode: str = ""
+    rootCause: str = ""
+    attackScenario: str = ""
+    impact: str = ""
+    poc: str = ""
+    recommendation: str = ""
+    platformNotes: str = ""
+    disputeStatus: str = "none"
+    disputeNotes: str = ""
+
+
+@dataclass
+class Report:
+    meta: ReportMeta = field(default_factory=ReportMeta)
+    executiveSummary: str = ""
+    systemOverview: str = ""
+    findings: list[ReportFinding] = field(default_factory=list)
+    informationals: list[str] = field(default_factory=list)
+    submissionOrder: list[str] = field(default_factory=list)
+    platformFormat: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)

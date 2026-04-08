@@ -185,6 +185,7 @@
   },
   "active": "3cbe20b86737a000",
   "lastOpenFiles": [
+    "8. reporting/report-validation.json",
     "1. fingerprinting/pipeline-phase1.md",
     "3. automated-triage/visualizations.json",
     "6. exploit-development/exploit-validation.json",
@@ -219,7 +220,6 @@
     "1. fingerprinting/1.6.1.2 auditbase.md",
     "mcp-pipeline.md",
     "mcp-servers.md",
-    "ai-tools.md",
-    "8. reporting/8C/8.5 dispute handling.md"
+    "ai-tools.md"
   ]
 }

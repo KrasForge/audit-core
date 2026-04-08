@@ -104,6 +104,54 @@ class TestCollectInvariants:
     def test_empty(self):
         assert _collect_invariants_for_contract("Vault", {}) == []
 
+    def test_filters_by_contract_name(self):
+        inv_json = {
+            "accounting": [
+                {"id": "A1", "description": "Vault balance tracks deposits", "contract": "Vault"},
+                {"id": "A2", "description": "Pool liquidity invariant", "contract": "Pool"},
+            ],
+            "authorization": [],
+            "lifecycle": [],
+            "economic": [],
+        }
+        result = _collect_invariants_for_contract("Vault", inv_json)
+        assert len(result) == 1
+        assert result[0]["id"] == "A1"
+
+    def test_matches_in_description(self):
+        inv_json = {
+            "accounting": [
+                {"id": "A1", "description": "Treasury balance must not decrease"},
+            ],
+            "authorization": [],
+            "lifecycle": [],
+            "economic": [],
+        }
+        result = _collect_invariants_for_contract("Treasury", inv_json)
+        assert len(result) == 1
+
+    def test_falls_back_to_all_when_no_match(self):
+        inv_json = {
+            "accounting": [{"id": "A1", "description": "generic invariant"}],
+            "authorization": [{"id": "B1", "description": "admin only"}],
+            "lifecycle": [],
+            "economic": [],
+        }
+        result = _collect_invariants_for_contract("Vault", inv_json)
+        assert len(result) == 2
+
+    def test_case_insensitive(self):
+        inv_json = {
+            "accounting": [
+                {"id": "A1", "description": "vault balance", "contract": "vault"},
+            ],
+            "authorization": [],
+            "lifecycle": [],
+            "economic": [],
+        }
+        result = _collect_invariants_for_contract("Vault", inv_json)
+        assert len(result) == 1
+
 
 class TestRunHandlerScaffolding:
     def test_with_top_risk(self, tmp_path):
@@ -344,11 +392,19 @@ class TestAggregateResults:
         assert agg["totalViolations"] == 0
 
     def test_with_result_files(self, tmp_path):
-        results = {"violations": [{"prop": "x > 0"}]}
-        rf = tmp_path / "test-results-fuzz.json"
+        # Generic schema file (detected by "testRuns" key)
+        results = {
+            "testRuns": [
+                {"method": "unit", "tool": "forge", "property": "prop_x", "result": "fail"},
+            ],
+            "violations": [{"property": "prop_x", "method": "unit", "tool": "forge"}],
+            "provenProperties": [],
+        }
+        rf = tmp_path / "campaign-results.json"
         rf.write_text(json.dumps(results))
         agg = aggregate_results(tmp_path, {})
         assert agg["totalCampaigns"] == 1
+        assert agg["totalRuns"] == 1
         assert agg["totalViolations"] == 1
 
     def test_existing_suite_stats(self, tmp_path):
@@ -360,6 +416,37 @@ class TestAggregateResults:
     def test_none_output_dir(self):
         agg = aggregate_results(None, {})
         assert agg["totalCampaigns"] == 0
+
+    def test_counts_tested_invariants(self, tmp_path):
+        results = {
+            "testRuns": [
+                {"method": "invariant-fuzz", "property": "prop_a", "result": "pass"},
+                {"method": "invariant-fuzz", "property": "prop_b", "result": "fail"},
+            ],
+            "violations": [{"property": "prop_b"}],
+            "provenProperties": [],
+        }
+        (tmp_path / "results.json").write_text(json.dumps(results))
+        prep = {
+            "discoveredInvariants": [
+                {"property": "prop_a"},
+                {"property": "prop_b"},
+                {"property": "prop_c"},
+            ]
+        }
+        agg = aggregate_results(tmp_path, prep)
+        assert agg["testedInvariants"] == 2
+        assert agg["untestedInvariants"] == 1
+
+    def test_counts_proven(self, tmp_path):
+        results = {
+            "testRuns": [{"method": "formal", "property": "p", "result": "pass"}],
+            "violations": [],
+            "provenProperties": [{"property": "p", "tool": "certora", "scope": "global"}],
+        }
+        (tmp_path / "formal.json").write_text(json.dumps(results))
+        agg = aggregate_results(tmp_path, {})
+        assert agg["totalProven"] == 1
 
 
 # ── Orchestrator ─────────────────────────────────────────────────────────

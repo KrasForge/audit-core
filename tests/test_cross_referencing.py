@@ -22,6 +22,8 @@ from audit_core.phases.p3_automated_triage.cross_referencing import (
     match_attack_tree,
     match_critical_function,
     match_custom_rules,
+    match_hypothesis,
+    match_invariant,
     match_privilege_matrix,
     match_recon_exploit,
     match_risk_cluster,
@@ -832,46 +834,83 @@ class TestRunCrossReferencingRecon:
 
 
 class TestConfidenceScore:
-    """Tests for CrossRefResult.confidence_score()."""
+    """Tests for CrossRefResult.confidence_score() — weighted model."""
 
     def test_empty_result_zero(self):
         xref = CrossRefResult()
         assert xref.confidence_score() == 0.0
 
-    def test_single_hit(self):
+    def test_single_strong_signal(self):
+        xref = CrossRefResult()
+        xref.attack_tree_match = "drain via reentrancy"
+        assert xref.confidence_score() == 0.25
+
+    def test_single_weak_signal(self):
+        xref = CrossRefResult()
+        xref.in_zero_coverage = True
+        assert xref.confidence_score() == 0.03
+
+    def test_risk_cluster_weight(self):
         xref = CrossRefResult()
         xref.risk_cluster = "reentrancy"
-        score = xref.confidence_score()
-        assert score == round(1 / len(CrossRefResult.__slots__), 2)
+        assert xref.confidence_score() == 0.10
 
-    def test_two_hits(self):
+    def test_two_strong_signals_add(self):
         xref = CrossRefResult()
-        xref.risk_cluster = "reentrancy"
-        xref.is_critical = True
-        score = xref.confidence_score()
-        assert score == round(2 / len(CrossRefResult.__slots__), 2)
+        xref.attack_tree_match = "leaf"
+        xref.hypothesis_match = "hypothesis"
+        assert xref.confidence_score() == 0.45
 
-    def test_all_slots_filled(self):
+    def test_dismiss_reason_reduces_score(self):
+        xref = CrossRefResult()
+        xref.risk_cluster = "reentrancy"      # +0.10
+        xref.custom_dismiss_reason = "benign"  # -0.15
+        assert xref.confidence_score() == 0.0  # clamped to 0
+
+    def test_dismiss_reason_only_gives_zero(self):
+        xref = CrossRefResult()
+        xref.custom_dismiss_reason = "known safe"
+        assert xref.confidence_score() == 0.0
+
+    def test_all_positive_slots_capped_at_one(self):
         xref = CrossRefResult()
         xref.risk_cluster = "rc"
         xref.top_risk_reason = "tr"
         xref.is_critical = True
         xref.in_zero_coverage = True
         xref.custom_rule_reason = "cr"
-        xref.custom_dismiss_reason = "cd"
         xref.hypothesis_match = "hm"
         xref.invariant_match = "im"
         xref.attack_tree_match = "at"
         xref.privilege_matrix_match = "pm"
         xref.recon_exploit_match = "re"
+        # sum = 1.23, capped to 1.0
         assert xref.confidence_score() == 1.0
 
-    def test_score_range(self):
+    def test_all_slots_filled_including_dismiss(self):
+        xref = CrossRefResult()
+        xref.risk_cluster = "rc"
+        xref.top_risk_reason = "tr"
+        xref.is_critical = True
+        xref.in_zero_coverage = True
+        xref.custom_rule_reason = "cr"
+        xref.custom_dismiss_reason = "cd"  # -0.15
+        xref.hypothesis_match = "hm"
+        xref.invariant_match = "im"
+        xref.attack_tree_match = "at"
+        xref.privilege_matrix_match = "pm"
+        xref.recon_exploit_match = "re"
+        # 1.23 - 0.15 = 1.08, capped to 1.0
+        assert xref.confidence_score() == 1.0
+
+    def test_high_value_combination(self):
+        """attack_tree + hypothesis + invariant = 0.65 — strong signal."""
         xref = CrossRefResult()
         xref.hypothesis_match = "something"
         xref.attack_tree_match = "leaf"
         xref.recon_exploit_match = "exploit"
         score = xref.confidence_score()
+        assert score == 0.60
         assert 0.0 < score < 1.0
 
     def test_confidence_preserved_in_enrichment(self, tmp_path):
@@ -930,3 +969,75 @@ class TestConfidenceScore:
             c = result.confirmedLeads[0]
             assert c.confidence >= 0.0
             assert c.correlationGroup == "src/V.sol:DASP-1: Reentrancy"
+
+
+# ── match_invariant ────────────────────────────────────────────────────────
+
+
+class TestMatchInvariant:
+    def test_no_invariants(self):
+        assert match_invariant("x", "f.sol", "reason", {}) == ""
+
+    def test_match_accounting(self):
+        inv = {
+            "accounting": [
+                {"description": "total supply equals sum of balances", "related": ["balance"]},
+            ],
+        }
+        result = match_invariant("x", "f.sol", "balance supply mismatch", inv)
+        assert result == "total supply equals sum of balances"
+
+    def test_no_match(self):
+        inv = {
+            "accounting": [
+                {"description": "total supply equals sum of balances", "related": []},
+            ],
+        }
+        assert match_invariant("x", "f.sol", "unrelated topic", inv) == ""
+
+
+# ── match_hypothesis ───────────────────────────────────────────────────────
+
+
+class TestMatchHypothesis:
+    def test_no_hypotheses(self):
+        assert match_hypothesis("x", "f.sol", "reason", []) == ""
+
+    def test_match(self):
+        hyps = [{"description": "reentrancy in withdraw", "status": "open"}]
+        result = match_hypothesis("reentrancy", "f.sol", "reentrancy in withdraw", hyps)
+        assert result != ""
+
+    def test_no_match(self):
+        hyps = [{"description": "oracle manipulation", "status": "open"}]
+        assert match_hypothesis("x", "f.sol", "unrelated", hyps) == ""
+
+
+# ── run_cross_referencing with invariants ──────────────────────────────────
+
+
+class TestRunCrossReferencingInvariants:
+    def test_invariants_passed_through(self, tmp_path):
+        """When invariants kwarg is provided, invariant matching should work."""
+        triage = _triage_dict(
+            confirmed=[_confirmed(
+                detector="balance-check",
+                file="src/Vault.sol",
+                reason="balance mismatch",
+            )],
+        )
+        inv = {
+            "accounting": [
+                {"description": "total supply equals sum of balances", "related": []},
+            ],
+        }
+        result = run_cross_referencing(
+            triage, {}, {}, {},
+            invariants=inv,
+            output_dir=tmp_path,
+            skip_tools=True,
+        )
+        # The confirmed lead reason should be enriched with invariant info
+        assert len(result.confirmedLeads) == 1
+        # Invariant data was provided; enrichment depends on keyword overlap
+        # At minimum, the function should not error

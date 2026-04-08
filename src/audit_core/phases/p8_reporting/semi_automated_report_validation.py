@@ -1,0 +1,562 @@
+"""
+Phase 8B — Semi-Automated Report Validation
+
+Tool-assisted report validation requiring auditor triage:
+  8B.1 — Report Hardening Checks       (vague root cause, unquantified impact, …)
+  8B.2 — Finding Completeness          (8 required fields per finding)
+  8B.3 — Packaging Mistake Detection   (7 common mistakes)
+  8B.4 — Platform Compliance Check     (per-platform requirements)
+  8B.5 — Dispute Pre-Preparation       (counterarguments + rebuttal templates)
+
+→ writes ``report-validation.json``
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+from audit_core.models import (
+    CompletenessCheck,
+    DisputePrep,
+    HardeningFlag,
+    PackagingWarning,
+    PlatformComplianceCheck,
+    ReportValidation,
+)
+from audit_core.runner import log, save_raw
+
+PHASE = "8B"
+
+
+def _log(msg: str) -> None:
+    log(PHASE, msg)
+
+
+# ── 8B.1  Report Hardening Checks ───────────────────────────────────────
+
+_VAGUE_ROOT_CAUSE_PATTERNS = [
+    "improper", "incorrect", "wrong", "bad", "issue",
+    "not handled", "not checked", "missing check",
+]
+
+_AMBIGUOUS_PATTERNS = [
+    "could potentially", "might be", "possibly", "maybe",
+    "it seems", "appears to", "in some cases",
+]
+
+
+def check_hardening(pre_filled: list[dict]) -> list[HardeningFlag]:
+    """8B.1 — Detect vague root cause, unquantified impact, missing PoC, etc."""
+    flags: list[HardeningFlag] = []
+
+    for f in pre_filled:
+        aid = f.get("assignedId", "")
+
+        # Vague root cause
+        rc = (f.get("rootCause") or "").lower().strip()
+        if not rc:
+            flags.append(HardeningFlag(
+                assignedId=aid,
+                flag="Root cause is empty",
+                category="vague-root-cause",
+                suggestion="Add a specific root cause referencing the vulnerable code path",
+            ))
+        else:
+            for pat in _VAGUE_ROOT_CAUSE_PATTERNS:
+                if pat in rc and len(rc.split()) < 8:
+                    flags.append(HardeningFlag(
+                        assignedId=aid,
+                        flag=f"Root cause is vague: '{f.get('rootCause', '')}'",
+                        category="vague-root-cause",
+                        suggestion="Specify the exact code path and state transition that causes the issue",
+                    ))
+                    break
+
+        # Unquantified impact
+        impact = (f.get("impact") or "").strip()
+        if impact and not re.search(r"\d|%|\$|ETH|token|wei|USD|TVL", impact, re.IGNORECASE):
+            flags.append(HardeningFlag(
+                assignedId=aid,
+                flag="Impact has no quantified value",
+                category="unquantified-impact",
+                suggestion="Add concrete dollar/token amounts or percentages to quantify the impact",
+            ))
+
+        # Missing PoC reference
+        poc = (f.get("poc") or "").strip()
+        if not poc:
+            flags.append(HardeningFlag(
+                assignedId=aid,
+                flag="No PoC provided",
+                category="missing-poc",
+                suggestion="Add inline PoC code or reference to test file",
+            ))
+
+        # Missing code link
+        code = (f.get("affectedCode") or "").strip()
+        if not code:
+            flags.append(HardeningFlag(
+                assignedId=aid,
+                flag="No affected code reference",
+                category="missing-code-link",
+                suggestion="Add file path and function/line reference",
+            ))
+        elif ":" not in code and "/" not in code:
+            flags.append(HardeningFlag(
+                assignedId=aid,
+                flag="Affected code may lack specific line/function reference",
+                category="missing-code-link",
+                suggestion="Include file:line or file:function() format",
+            ))
+
+        # Ambiguous wording
+        title = (f.get("title") or "").lower()
+        scenario = (f.get("attackScenario") or "").lower()
+        combined = f"{title} {scenario} {impact.lower()}"
+        for pat in _AMBIGUOUS_PATTERNS:
+            if pat in combined:
+                flags.append(HardeningFlag(
+                    assignedId=aid,
+                    flag=f"Ambiguous wording detected: '{pat}'",
+                    category="ambiguous-wording",
+                    suggestion="Use definitive language: 'the attacker can ...' instead of hedging",
+                ))
+                break
+
+        # Unstated precondition
+        scenario_text = (f.get("attackScenario") or "").strip()
+        if not scenario_text:
+            flags.append(HardeningFlag(
+                assignedId=aid,
+                flag="No attack scenario / preconditions stated",
+                category="unstated-precondition",
+                suggestion="Describe the attack path including all preconditions",
+            ))
+
+    _log(f"hardening check produced {len(flags)} flags")
+    return flags
+
+
+# ── 8B.2  Finding Completeness Validation ────────────────────────────────
+
+_REQUIRED_FIELDS = [
+    ("title", "Title"),
+    ("severity", "Severity + justification"),
+    ("affectedCode", "Affected code"),
+    ("rootCause", "Root cause"),
+    ("attackScenario", "Attack scenario"),
+    ("impact", "Impact (quantified)"),
+    ("poc", "PoC (inline)"),
+    ("recommendation", "Recommendation"),
+]
+
+
+def validate_completeness(pre_filled: list[dict]) -> list[CompletenessCheck]:
+    """8B.2 — Check 8 required fields per finding."""
+    results: list[CompletenessCheck] = []
+
+    for f in pre_filled:
+        aid = f.get("assignedId", "")
+        missing: list[str] = []
+
+        for field_key, label in _REQUIRED_FIELDS:
+            val = (f.get(field_key) or "").strip()
+            if not val:
+                missing.append(label)
+
+        results.append(CompletenessCheck(
+            assignedId=aid,
+            missingFields=missing,
+            complete=len(missing) == 0,
+        ))
+
+    _log(f"completeness check: {sum(1 for r in results if r.complete)}/{len(results)} complete")
+    return results
+
+
+# ── 8B.3  Packaging Mistake Detection ───────────────────────────────────
+
+_DANGEROUS_RECOMMENDATIONS = [
+    "remove the check", "disable the guard", "remove validation",
+    "skip the require", "remove the modifier", "delete the assert",
+]
+
+
+def detect_packaging_mistakes(pre_filled: list[dict]) -> list[PackagingWarning]:
+    """8B.3 — Detect 7 common packaging mistakes."""
+    warnings: list[PackagingWarning] = []
+
+    for f in pre_filled:
+        aid = f.get("assignedId", "")
+
+        # 1. Vague root cause (overlap with hardening, but as packaging mistake)
+        rc = (f.get("rootCause") or "").strip()
+        if rc and len(rc.split()) < 4:
+            warnings.append(PackagingWarning(
+                assignedId=aid,
+                mistake="vague-root-cause",
+                details=f"Root cause too brief ({len(rc.split())} words): '{rc}'",
+            ))
+
+        # 2. Missing preconditions
+        scenario = (f.get("attackScenario") or "").strip()
+        if scenario and "precondition" not in scenario.lower() and "require" not in scenario.lower():
+            sev = (f.get("severity") or "").lower()
+            if sev in ("medium", "low"):
+                warnings.append(PackagingWarning(
+                    assignedId=aid,
+                    mistake="missing-preconditions",
+                    details="Medium/Low finding lacks explicit preconditions in attack scenario",
+                ))
+
+        # 3. Impact inflation
+        impact = (f.get("impact") or "").strip().lower()
+        sev = (f.get("severity") or "").lower()
+        if sev in ("low", "informational"):
+            inflation_terms = ["all funds", "total loss", "100%", "catastrophic", "critical"]
+            for term in inflation_terms:
+                if term in impact:
+                    warnings.append(PackagingWarning(
+                        assignedId=aid,
+                        mistake="impact-inflation",
+                        details=f"Severity is {sev} but impact claims '{term}'",
+                    ))
+                    break
+
+        # 4. No PoC
+        poc = (f.get("poc") or "").strip()
+        if not poc:
+            sev = (f.get("severity") or "").lower()
+            if sev in ("critical", "high"):
+                warnings.append(PackagingWarning(
+                    assignedId=aid,
+                    mistake="no-poc",
+                    details=f"{sev.capitalize()} finding without proof of concept",
+                ))
+
+        # 5. Bundled unrelated issues
+        title = (f.get("title") or "").strip()
+        if " and " in title.lower() and title.count(",") >= 2:
+            warnings.append(PackagingWarning(
+                assignedId=aid,
+                mistake="bundled-issues",
+                details="Title suggests multiple unrelated issues bundled together",
+            ))
+
+        # 6. Dangerous recommendation
+        rec = (f.get("recommendation") or "").lower()
+        for pat in _DANGEROUS_RECOMMENDATIONS:
+            if pat in rec:
+                warnings.append(PackagingWarning(
+                    assignedId=aid,
+                    mistake="dangerous-recommendation",
+                    details=f"Recommendation suggests removing security controls: '{pat}'",
+                ))
+                break
+
+        # 7. Missing code links
+        code = (f.get("affectedCode") or "").strip()
+        if not code:
+            warnings.append(PackagingWarning(
+                assignedId=aid,
+                mistake="missing-code-links",
+                details="No affected code reference provided",
+            ))
+
+    _log(f"packaging check produced {len(warnings)} warnings")
+    return warnings
+
+
+# ── 8B.4  Platform Compliance Check ─────────────────────────────────────
+
+_PLATFORM_REQUIREMENTS: dict[str, list[tuple[str, str]]] = {
+    "code4rena": [
+        ("poc", "Code4rena requires inline PoC for High/Critical findings"),
+        ("rootCause", "Code4rena requires explicit root cause"),
+        ("impact", "Code4rena requires quantified impact"),
+        ("recommendation", "Code4rena requires explicit recommendation"),
+    ],
+    "c4": [
+        ("poc", "Code4rena requires inline PoC for High/Critical findings"),
+        ("rootCause", "Code4rena requires explicit root cause"),
+        ("impact", "Code4rena requires quantified impact"),
+        ("recommendation", "Code4rena requires explicit recommendation"),
+    ],
+    "cantina": [
+        ("poc", "Cantina requires PoC for High/Critical findings"),
+        ("rootCause", "Cantina requires root cause analysis"),
+        ("impact", "Cantina requires impact quantification"),
+    ],
+    "sherlock": [
+        ("rootCause", "Sherlock requires root cause"),
+        ("attackScenario", "Sherlock requires detailed attack scenario"),
+        ("poc", "Sherlock strongly recommends PoC"),
+    ],
+    "immunefi": [
+        ("impact", "Immunefi requires impact-first format with quantified damage"),
+        ("poc", "Immunefi requires working PoC"),
+        ("affectedCode", "Immunefi requires affected code reference"),
+    ],
+    "private": [
+        ("rootCause", "Private audit reports require root cause"),
+        ("recommendation", "Private audit reports require actionable recommendation"),
+    ],
+}
+
+
+def check_platform_compliance(
+    pre_filled: list[dict],
+    scope: dict,
+) -> list[PlatformComplianceCheck]:
+    """8B.4 — Validate per-platform requirements."""
+    platform = (scope.get("platform") or "").lower().strip()
+    requirements = _PLATFORM_REQUIREMENTS.get(platform, [])
+
+    results: list[PlatformComplianceCheck] = []
+
+    for f in pre_filled:
+        aid = f.get("assignedId", "")
+        sev = (f.get("severity") or "").lower()
+        issues: list[str] = []
+
+        for field_key, msg in requirements:
+            val = (f.get(field_key) or "").strip()
+            if not val:
+                # Some requirements only apply to High/Critical
+                if "High/Critical" in msg and sev not in ("high", "critical"):
+                    continue
+                issues.append(msg)
+
+        results.append(PlatformComplianceCheck(
+            assignedId=aid,
+            compliant=len(issues) == 0,
+            issues=issues,
+        ))
+
+    if not requirements:
+        _log(f"no platform-specific requirements for '{platform or 'unknown'}'")
+    else:
+        compliant_count = sum(1 for r in results if r.compliant)
+        _log(f"platform compliance ({platform}): {compliant_count}/{len(results)} compliant")
+
+    return results
+
+
+# ── 8B.5  Dispute Pre-Preparation ───────────────────────────────────────
+
+_DISPUTE_PATTERNS: dict[str, dict[str, list[str]]] = {
+    "privileged-actor": {
+        "triggers": ["admin", "owner", "governance", "privileged", "multisig", "timelock"],
+        "counterarguments": [
+            "Admin/owner actions are trusted by design",
+            "Protocol has documented trust assumptions for privileged roles",
+            "Timelock provides sufficient mitigation",
+        ],
+        "rebuttals": [
+            "The privileged role can be compromised via key theft or social engineering",
+            "Trust assumptions are not documented in the codebase",
+            "Users cannot react to malicious admin action within timelock period",
+        ],
+    },
+    "rounding": {
+        "triggers": ["rounding", "precision", "truncat", "round down", "round up", "wei"],
+        "counterarguments": [
+            "Rounding error is negligible in practice",
+            "Loss is bounded to dust amounts per transaction",
+            "Standard Solidity integer division behavior",
+        ],
+        "rebuttals": [
+            "Rounding compounds across multiple operations, accumulating to significant loss",
+            "Attacker can amplify rounding via repeated small transactions",
+            "Loss scales linearly with TVL making it material at scale",
+        ],
+    },
+    "dos": {
+        "triggers": ["denial of service", "dos", "block gas", "griefing", "revert", "stuck"],
+        "counterarguments": [
+            "DoS is temporary and self-resolves",
+            "Attack cost exceeds benefit",
+            "Alternative execution paths exist",
+        ],
+        "rebuttals": [
+            "DoS during time-sensitive operations (liquidation, oracle update) causes fund loss",
+            "Attack cost is minimal compared to blocked value",
+            "No documented alternative path for affected users",
+        ],
+    },
+    "oracle": {
+        "triggers": ["oracle", "price feed", "chainlink", "twap", "stale price"],
+        "counterarguments": [
+            "Oracle manipulation requires large capital",
+            "TWAP provides sufficient manipulation resistance",
+            "Oracle provider handles liveness",
+        ],
+        "rebuttals": [
+            "Flash loan eliminates capital requirement for manipulation",
+            "TWAP window is too short for the pool's liquidity depth",
+            "No fallback oracle or staleness check in the contract",
+        ],
+    },
+    "reentrancy": {
+        "triggers": ["reentrancy", "reentrant", "callback", "hook", "external call"],
+        "counterarguments": [
+            "Function follows checks-effects-interactions",
+            "ReentrancyGuard modifier is applied",
+            "No state is read after external call",
+        ],
+        "rebuttals": [
+            "Cross-function reentrancy bypasses single-function CEI pattern",
+            "Read-only reentrancy via view functions exposes stale state",
+            "State in separate contract is not protected by the guard",
+        ],
+    },
+    "design-issue": {
+        "triggers": ["design", "architecture", "by design", "intended", "expected behavior"],
+        "counterarguments": [
+            "Behavior is documented and intended",
+            "Design tradeoff was acknowledged by the team",
+            "Users are expected to understand the mechanism",
+        ],
+        "rebuttals": [
+            "Design leads to user fund loss which is a vulnerability regardless of intent",
+            "No documentation warns users of this behavior",
+            "Reasonable user cannot be expected to understand the risk",
+        ],
+    },
+}
+
+
+def prepare_dispute_material(
+    pre_filled: list[dict],
+    triaged_findings: dict,
+    threat_model: dict | None = None,
+) -> list[DisputePrep]:
+    """8B.5 — Pre-generate counterarguments and rebuttal templates."""
+    # Build lookup from triaged findings for extra context
+    triaged_map: dict[str, dict] = {}
+    for f in triaged_findings.get("findings") or []:
+        fid = f.get("id") or f.get("assignedId") or f.get("findingId") or ""
+        if fid:
+            triaged_map[fid] = f
+
+    # Extract trust-boundary & assumption text from threat model
+    tm_text = ""
+    if threat_model:
+        for tb in threat_model.get("trustBoundaries") or []:
+            tm_text += " " + (tb if isinstance(tb, str) else (tb.get("name") or ""))
+            if isinstance(tb, dict):
+                tm_text += " " + (tb.get("description") or "")
+        for a in threat_model.get("assumptions") or []:
+            tm_text += " " + (a if isinstance(a, str) else (a.get("text") or ""))
+    tm_text = tm_text.lower()
+
+    results: list[DisputePrep] = []
+
+    for f in pre_filled:
+        aid = f.get("assignedId", "")
+
+        # Combine text fields to match dispute patterns
+        combined = " ".join([
+            (f.get("title") or ""),
+            (f.get("rootCause") or ""),
+            (f.get("attackScenario") or ""),
+            (f.get("impact") or ""),
+        ]).lower()
+
+        # Also check triaged finding fields
+        triaged = triaged_map.get(aid, {})
+        combined += " " + (triaged.get("designVsImpl") or "").lower()
+        combined += " " + " ".join(triaged.get("conditions") or []).lower()
+
+        # Include threat-model context for richer pattern matching
+        combined += " " + tm_text
+
+        counterargs: list[str] = []
+        rebuttals: list[str] = []
+
+        for _pattern_name, info in _DISPUTE_PATTERNS.items():
+            triggered = any(t in combined for t in info["triggers"])
+            if triggered:
+                counterargs.extend(info["counterarguments"])
+                rebuttals.extend(info["rebuttals"])
+
+        # Deduplicate while preserving order
+        seen_c: set[str] = set()
+        unique_counter: list[str] = []
+        for c in counterargs:
+            if c not in seen_c:
+                unique_counter.append(c)
+                seen_c.add(c)
+
+        seen_r: set[str] = set()
+        unique_rebut: list[str] = []
+        for r in rebuttals:
+            if r not in seen_r:
+                unique_rebut.append(r)
+                seen_r.add(r)
+
+        results.append(DisputePrep(
+            assignedId=aid,
+            likelyCounterarguments=unique_counter,
+            rebuttalTemplates=unique_rebut,
+        ))
+
+    _log(f"dispute prep generated for {len(results)} findings")
+    return results
+
+
+# ── Orchestrator ─────────────────────────────────────────────────────────
+
+
+def run_semi_automated_report_validation(
+    repo: Path,
+    report_prep: dict,
+    triaged_findings: dict,
+    scope: dict,
+    threat_model: dict | None = None,
+    *,
+    output_dir: Path | None = None,
+) -> ReportValidation:
+    """Phase 8B orchestrator — run all semi-automated report validation."""
+    _log("starting semi-automated report validation")
+
+    pre_filled: list[dict] = report_prep.get("preFilled") or []
+
+    # 8B.1
+    _log("── 8B.1 Report Hardening Checks ──")
+    hardening = check_hardening(pre_filled)
+
+    # 8B.2
+    _log("── 8B.2 Finding Completeness Validation ──")
+    completeness = validate_completeness(pre_filled)
+
+    # 8B.3
+    _log("── 8B.3 Packaging Mistake Detection ──")
+    packaging = detect_packaging_mistakes(pre_filled)
+
+    # 8B.4
+    _log("── 8B.4 Platform Compliance Check ──")
+    compliance = check_platform_compliance(pre_filled, scope)
+
+    # 8B.5
+    _log("── 8B.5 Dispute Pre-Preparation ──")
+    disputes = prepare_dispute_material(pre_filled, triaged_findings, threat_model or {})
+
+    result = ReportValidation(
+        hardeningFlags=hardening,
+        completenessChecks=completeness,
+        packagingWarnings=packaging,
+        platformCompliance=compliance,
+        disputePrep=disputes,
+    )
+
+    if output_dir:
+        save_raw(
+            output_dir, "report-validation-summary",
+            json.dumps(result.to_dict(), indent=2),
+        )
+
+    _log("semi-automated report validation complete")
+    return result

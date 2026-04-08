@@ -467,15 +467,29 @@ class CrossRefResult:
         return "; ".join(parts) if parts else ""
 
     def confidence_score(self) -> float:
-        """Return 0.0–1.0 score based on how many cross-ref dimensions matched.
+        """Return 0.0–1.0 weighted confidence based on cross-ref evidence.
 
-        Each non-empty / ``True`` slot contributes equally.
+        Each dimension has a calibrated weight reflecting its predictive
+        value for true-positive findings.  ``custom_dismiss_reason``
+        *reduces* confidence (it's counter-evidence).
         """
-        _TOTAL = len(self.__slots__)
-        hits = sum(
-            1 for attr in self.__slots__ if getattr(self, attr)
+        _WEIGHTS: dict[str, float] = {
+            "attack_tree_match":       0.25,
+            "hypothesis_match":        0.20,
+            "invariant_match":         0.20,
+            "recon_exploit_match":     0.15,
+            "risk_cluster":            0.10,
+            "privilege_matrix_match":  0.10,
+            "custom_rule_reason":      0.10,
+            "is_critical":             0.05,
+            "top_risk_reason":         0.05,
+            "in_zero_coverage":        0.03,
+            "custom_dismiss_reason":  -0.15,
+        }
+        score = sum(
+            w for attr, w in _WEIGHTS.items() if getattr(self, attr)
         )
-        return round(hits / _TOTAL, 2) if _TOTAL else 0.0
+        return round(min(max(score, 0.0), 1.0), 2)
 
 
 def cross_reference_item(
@@ -537,6 +551,7 @@ def run_cross_referencing(
     repo: Path | None = None,
     custom_rules: list[dict] | None = None,
     recon: dict | None = None,
+    invariants: dict | None = None,
     output_dir: Path | None = None,
     skip_tools: bool = False,
 ) -> Triage:
@@ -571,7 +586,7 @@ def run_cross_referencing(
         or fingerprint.get("testCoverage", {}).get("zeroCoverage", [])
     )
     hypotheses = threat_model.get("hypotheses", [])
-    invariants_data = threat_model.get("invariants", {})
+    invariants_data = invariants if invariants is not None else threat_model.get("invariants", {})
     attack_trees = threat_model.get("attackTrees", [])
     privilege_matrix = threat_model.get("privilegeMatrix", [])
     related_exploits = (recon or {}).get("relatedExploits", [])

@@ -201,8 +201,9 @@ def dependency_scan(
     result = run_dependency_scan(
         r, scope, fp, prov, output_dir=p1, skip_tools=skip_tools,
     )
-    data = {"dependencies": [asdict(d) for d in result]}
-    return _write_and_return(p1 / "attack-surface.json", data)
+    existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    existing_fp["dependencies"] = [asdict(d) for d in result]
+    return _write_and_return(p1 / "fingerprint.json", existing_fp)
 
 
 @mcp.tool()
@@ -240,6 +241,243 @@ def doc_recon(
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     result = run_doc_recon(r, scope, fp, output_dir=p1, skip_tools=skip_tools)
     return _write_and_return(p1 / "recon.json", result.to_dict())
+
+
+@mcp.tool()
+def metadata_fingerprint(
+    repo: str,
+    output_dir: str | None = None,
+    skip_tools: bool = False,
+) -> dict:
+    """Phase 1.3.1 — Compiler metadata fingerprinting per contract."""
+    from audit_core.phases.p1_fingerprinting.metadata_fingerprint import (
+        run_metadata_fingerprint,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p1 = o / "p1_fingerprinting"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    env = _upstream(o, "p1_fingerprinting", "environment.json")
+    result = run_metadata_fingerprint(r, scope, env, output_dir=p1, skip_tools=skip_tools)
+    existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    existing_fp["metadataFingerprints"] = [asdict(f) for f in result]
+    return _write_and_return(p1 / "fingerprint.json", existing_fp)
+
+
+@mcp.tool()
+def selector_fingerprint(
+    repo: str,
+    output_dir: str | None = None,
+    skip_tools: bool = False,
+) -> dict:
+    """Phase 1.3.2 — Function selector collision & shadow detection."""
+    from audit_core.phases.p1_fingerprinting.selector_fingerprint import (
+        run_selector_fingerprint,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p1 = o / "p1_fingerprinting"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    env = _upstream(o, "p1_fingerprinting", "environment.json")
+    result = run_selector_fingerprint(r, scope, fp, env, output_dir=p1, skip_tools=skip_tools)
+    existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    existing_fp["selectorFingerprints"] = [asdict(f) for f in result]
+    return _write_and_return(p1 / "fingerprint.json", existing_fp)
+
+
+@mcp.tool()
+def abi_fingerprint(
+    repo: str,
+    output_dir: str | None = None,
+    skip_tools: bool = False,
+) -> dict:
+    """Phase 1.3.3 — ABI-level fingerprinting for known vulnerability patterns."""
+    from audit_core.phases.p1_fingerprinting.abi_fingerprint import (
+        run_abi_fingerprint,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p1 = o / "p1_fingerprinting"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    env = _upstream(o, "p1_fingerprinting", "environment.json")
+    result = run_abi_fingerprint(r, scope, fp, env, output_dir=p1, skip_tools=skip_tools)
+    existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    existing_fp["abiFingerprints"] = [asdict(f) for f in result]
+    return _write_and_return(p1 / "fingerprint.json", existing_fp)
+
+
+@mcp.tool()
+def structural_fingerprint(
+    repo: str,
+    output_dir: str | None = None,
+    skip_tools: bool = False,
+) -> dict:
+    """Phase 1.3.4 — AST structural fingerprinting for code similarity."""
+    from audit_core.phases.p1_fingerprinting.structural_fingerprint import (
+        run_structural_fingerprint,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p1 = o / "p1_fingerprinting"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    env = _upstream(o, "p1_fingerprinting", "environment.json")
+    result = run_structural_fingerprint(r, scope, fp, env, output_dir=p1, skip_tools=skip_tools)
+    existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    existing_fp["structuralFingerprints"] = [asdict(f) for f in result]
+    return _write_and_return(p1 / "fingerprint.json", existing_fp)
+
+
+@mcp.tool()
+def similarity_fingerprint(
+    repo: str,
+    output_dir: str | None = None,
+    skip_tools: bool = False,
+) -> dict:
+    """Phase 1.3.5 — Cross-contract similarity detection."""
+    from audit_core.phases.p1_fingerprinting.similarity_fingerprint import (
+        run_similarity_fingerprint,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p1 = o / "p1_fingerprinting"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    env = _upstream(o, "p1_fingerprinting", "environment.json")
+    result = run_similarity_fingerprint(r, scope, fp, env, output_dir=p1, skip_tools=skip_tools)
+    existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    existing_fp["similarityFingerprints"] = [asdict(f) for f in result]
+    return _write_and_return(p1 / "fingerprint.json", existing_fp)
+
+
+@mcp.tool()
+def fingerprinting_questions(
+    repo: str,
+    output_dir: str | None = None,
+) -> dict:
+    """Phase 1.4 — Attack surface questions: lifecycle, timing, encoding, invariants."""
+    from audit_core.phases.p1_fingerprinting.fingerprinting_questions import (
+        run_fingerprinting_questions,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p1 = o / "p1_fingerprinting"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    actors = _upstream(o, "p1_fingerprinting", "actors.json")
+    vf = _upstream(o, "p1_fingerprinting", "value-flow.json")
+    result = run_fingerprinting_questions(r, scope, fp, actors, vf, output_dir=p1)
+    return _write_and_return(p1 / "attack-surface.json", result.to_dict())
+
+
+@mcp.tool()
+def forge_coverage(
+    repo: str,
+    output_dir: str | None = None,
+    skip_tools: bool = False,
+) -> dict:
+    """Phase 1.5.1 — Forge test coverage analysis."""
+    from audit_core.phases.p1_fingerprinting.forge_coverage import (
+        run_forge_coverage,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p1 = o / "p1_fingerprinting"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
+    actors = _upstream(o, "p1_fingerprinting", "actors.json")
+    result = run_forge_coverage(r, scope, fp, atk, actors, output_dir=p1, skip_tools=skip_tools)
+    existing_atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
+    existing_atk["testCoverage"] = asdict(result)
+    return _write_and_return(p1 / "attack-surface.json", existing_atk)
+
+
+@mcp.tool()
+def hardhat_coverage(
+    repo: str,
+    output_dir: str | None = None,
+    skip_tools: bool = False,
+) -> dict:
+    """Phase 1.5.2 — Hardhat test coverage analysis."""
+    from audit_core.phases.p1_fingerprinting.hardhat_coverage import (
+        run_hardhat_coverage,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p1 = o / "p1_fingerprinting"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
+    actors = _upstream(o, "p1_fingerprinting", "actors.json")
+    result = run_hardhat_coverage(r, scope, fp, atk, actors, output_dir=p1, skip_tools=skip_tools)
+    existing_atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
+    existing_atk["testCoverage"] = asdict(result)
+    return _write_and_return(p1 / "attack-surface.json", existing_atk)
+
+
+@mcp.tool()
+def source_level_arch_viz(
+    repo: str,
+    output_dir: str | None = None,
+    skip_tools: bool = False,
+) -> dict:
+    """Phase 1.7.1 — Call graphs, inheritance graphs, sequence diagrams."""
+    from audit_core.phases.p1_fingerprinting.source_level_arch_viz import (
+        run_source_level_arch_viz,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p1 = o / "p1_fingerprinting"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    env = _upstream(o, "p1_fingerprinting", "environment.json")
+    fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    viz = _upstream(o, "p1_fingerprinting", "visualizations.json")
+    result = run_source_level_arch_viz(r, scope, env, fp, viz, output_dir=p1, skip_tools=skip_tools)
+    return _write_and_return(p1 / "visualizations.json", result.to_dict())
+
+
+@mcp.tool()
+def storage_layout_viz(
+    repo: str,
+    output_dir: str | None = None,
+    skip_tools: bool = False,
+) -> dict:
+    """Phase 1.7.2 — Storage layout extraction and upgrade baseline."""
+    from audit_core.phases.p1_fingerprinting.storage_layout_viz import (
+        run_storage_layout_viz,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p1 = o / "p1_fingerprinting"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    env = _upstream(o, "p1_fingerprinting", "environment.json")
+    fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    viz = _upstream(o, "p1_fingerprinting", "visualizations.json")
+    result = run_storage_layout_viz(r, scope, env, fp, viz, output_dir=p1, skip_tools=skip_tools)
+    return _write_and_return(p1 / "visualizations.json", result.to_dict())
+
+
+@mcp.tool()
+def bytecode_arch_viz(
+    repo: str,
+    output_dir: str | None = None,
+    skip_tools: bool = False,
+) -> dict:
+    """Phase 1.7.3 — Bytecode-level CFGs and decompilation."""
+    from audit_core.phases.p1_fingerprinting.bytecode_arch_viz import (
+        run_bytecode_arch_viz,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p1 = o / "p1_fingerprinting"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    viz = _upstream(o, "p1_fingerprinting", "visualizations.json")
+    result = run_bytecode_arch_viz(r, scope, fp, viz, output_dir=p1, skip_tools=skip_tools)
+    return _write_and_return(p1 / "visualizations.json", result.to_dict())
 
 
 # ── Phase 2 Tools ──────────────────────────────────────────────────────
@@ -343,6 +581,78 @@ def review_planning(
     return _write_and_return(p2 / "threat-model.json", out)
 
 
+@mcp.tool()
+def boundary_analysis(
+    repo: str,
+    output_dir: str | None = None,
+) -> dict:
+    """Phase 2.1.2 — Boundary analysis: cross-boundary trust paths and risk surfaces."""
+    from audit_core.phases.p2_threat_modeling.boundary_analysis import (
+        run_boundary_analysis,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p2 = o / "p2_threat_modeling"
+    actors = _upstream(o, "p1_fingerprinting", "actors.json")
+    fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
+    vf = _upstream(o, "p1_fingerprinting", "value-flow.json")
+    tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
+    result = run_boundary_analysis(r, tm, actors, vf, atk, tm, output_dir=p2)
+    out = tm.copy()
+    out.update(result.to_dict())
+    return _write_and_return(p2 / "threat-model.json", out)
+
+
+@mcp.tool()
+def environment_audit(
+    repo: str,
+    output_dir: str | None = None,
+    skip_tools: bool = False,
+) -> dict:
+    """Phase 2.1.3 — Environment audit: deployment config, compiler, and infra risks."""
+    from audit_core.phases.p2_threat_modeling.environment_audit import (
+        run_environment_audit,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p2 = o / "p2_threat_modeling"
+    fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
+    vf = _upstream(o, "p1_fingerprinting", "value-flow.json")
+    actors = _upstream(o, "p1_fingerprinting", "actors.json")
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
+    result = run_environment_audit(
+        r, fp, atk, vf, actors, scope, tm,
+        output_dir=p2, skip_tools=skip_tools,
+    )
+    out = tm.copy()
+    out.update(result.to_dict())
+    return _write_and_return(p2 / "threat-model.json", out)
+
+
+@mcp.tool()
+def threat_outputs(
+    repo: str,
+    output_dir: str | None = None,
+) -> dict:
+    """Phase 2.4 — Threat outputs: final threat-model consolidation."""
+    from audit_core.phases.p2_threat_modeling.threat_outputs import (
+        run_threat_outputs,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p2 = o / "p2_threat_modeling"
+    actors = _upstream(o, "p1_fingerprinting", "actors.json")
+    tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
+    vf = _upstream(o, "p1_fingerprinting", "value-flow.json")
+    result = run_threat_outputs(r, actors, tm, output_dir=p2, value_flow=vf)
+    out = tm.copy()
+    out.update(result.to_dict())
+    return _write_and_return(p2 / "threat-model.json", out)
+
+
 # ── Phase 3 Tools ──────────────────────────────────────────────────────
 
 
@@ -384,12 +694,16 @@ def standard_static_analyzers(
     )
     result.runs.extend(cpm.runs)
     result.customRuleSets.extend(cpm.customRuleSets)
+    if cpm.notes:
+        result.notes = f"{result.notes}; {cpm.notes}".strip("; ") if result.notes else cpm.notes
 
     # 3.1.3 — Bytecode / EVM analysis (Heimdall, Mythril bytecode, Panoramix)
     bca = run_bytecode_evm_analysis(
         r, scope, fp, atk, output_dir=p3, skip_tools=skip_tools,
     )
     result.runs.extend(bca.runs)
+    if bca.notes:
+        result.notes = f"{result.notes}; {bca.notes}".strip("; ") if result.notes else bca.notes
 
     # 3.1.4 — Visualization & architecture extraction
     existing_viz = _upstream(o, "p1_fingerprinting", "visualizations.json")
@@ -428,6 +742,7 @@ def triage_workflow(
     atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
     act = _upstream(o, "p1_fingerprinting", "actors.json")
     recon = _upstream(o, "p1_fingerprinting", "recon.json")
+    inv = _upstream(o, "p2_threat_modeling", "invariants.json")
 
     # 3.2.1 — Triage workflow (sort, dedup, classify)
     triage_result = run_triage_workflow(sa, tm, fp, atk, output_dir=p3)
@@ -435,7 +750,7 @@ def triage_workflow(
 
     # 3.2.2 — Cross-referencing (enrich with Slither printers, hypotheses)
     triage_result = run_cross_referencing(
-        triage_dict, tm, atk, fp, repo=r, recon=recon, output_dir=p3,
+        triage_dict, tm, atk, fp, repo=r, recon=recon, invariants=inv, output_dir=p3,
     )
     triage_dict = triage_result.to_dict()
 
@@ -581,6 +896,30 @@ def test_workspace(
     return _write_and_return(p5 / "test-workspace.json", result.to_dict())
 
 
+@mcp.tool()
+def test_results(
+    repo: str,
+    output_dir: str | None = None,
+) -> dict:
+    """Phase 5C — Manual dynamic analysis: collect and aggregate test results from all lanes."""
+    from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (
+        run_manual_dynamic_analysis,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p5 = o / "p5_dynamic_analysis"
+    tw = _upstream(o, "p5_dynamic_analysis", "test-workspace.json")
+    findings = _upstream(o, "p4_manual_review", "findings.json")
+    untested = _upstream(o, "p4_manual_review", "untested-invariants.json")
+    result = run_manual_dynamic_analysis(
+        r, tw,
+        findings=findings or None,
+        untested_invariants=untested or None,
+        output_dir=p5,
+    )
+    return _write_and_return(p5 / "test-results.json", result.to_dict())
+
+
 # ── Phase 6 Tools ──────────────────────────────────────────────────────
 
 
@@ -630,6 +969,24 @@ def exploit_validation(
     return _write_and_return(p6 / "exploit-validation.json", result.to_dict())
 
 
+@mcp.tool()
+def validated_findings(
+    repo: str,
+    output_dir: str | None = None,
+) -> dict:
+    """Phase 6C — Validated findings: promote candidates, assemble validated-findings.json."""
+    from audit_core.phases.p6_exploit_development.manual_exploit_development import (
+        run_manual_exploit_development,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p6 = o / "p6_exploit_development"
+    ep = _upstream(o, "p6_exploit_development", "exploit-prep.json")
+    ev = _upstream(o, "p6_exploit_development", "exploit-validation.json")
+    result = run_manual_exploit_development(r, ep, ev, output_dir=p6)
+    return _write_and_return(p6 / "validated-findings.json", result.to_dict())
+
+
 # ── Phase 7 Tools ──────────────────────────────────────────────────────
 
 
@@ -677,6 +1034,29 @@ def severity_calibration(
     return _write_and_return(p7 / "severity-calibration.json", result.to_dict())
 
 
+@mcp.tool()
+def severity_triage(
+    repo: str,
+    output_dir: str | None = None,
+) -> dict:
+    """Phase 7C — Severity triage: final severity judgment → triaged-findings.json."""
+    from audit_core.phases.p7_severity_triage.manual_severity_judgment import (
+        run_manual_severity_judgment,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p7 = o / "p7_severity_triage"
+    sp = _upstream(o, "p7_severity_triage", "severity-prep.json")
+    sc = _upstream(o, "p7_severity_triage", "severity-calibration.json")
+    vf = _upstream(o, "p6_exploit_development", "validated-findings.json")
+    tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    result = run_manual_severity_judgment(
+        r, sp, sc, vf, tm, scope, output_dir=p7,
+    )
+    return _write_and_return(p7 / "triaged-findings.json", result.to_dict())
+
+
 # ── Phase 8 Tool ───────────────────────────────────────────────────────
 
 
@@ -702,6 +1082,53 @@ def report_prep(
         r, triaged, scope, fp, tm, tr, vf, output_dir=p8,
     )
     return _write_and_return(p8 / "report-prep.json", result.to_dict())
+
+
+@mcp.tool()
+def report_validation(
+    repo: str,
+    output_dir: str | None = None,
+) -> dict:
+    """Phase 8B — Report validation: hardening checks, completeness, packaging, compliance, disputes."""
+    from audit_core.phases.p8_reporting.semi_automated_report_validation import (
+        run_semi_automated_report_validation,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p8 = o / "p8_reporting"
+    rp = _upstream(o, "p8_reporting", "report-prep.json")
+    triaged = _upstream(o, "p7_severity_triage", "triaged-findings.json")
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
+    result = run_semi_automated_report_validation(
+        r, rp, triaged, scope, tm, output_dir=p8,
+    )
+    return _write_and_return(p8 / "report-validation.json", result.to_dict())
+
+
+@mcp.tool()
+def report_write(
+    repo: str,
+    output_dir: str | None = None,
+) -> dict:
+    """Phase 8C — Report writing: exec summary, polished findings, platform format, disputes."""
+    from audit_core.phases.p8_reporting.manual_report_writing import (
+        run_manual_report_writing,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p8 = o / "p8_reporting"
+    rp = _upstream(o, "p8_reporting", "report-prep.json")
+    rv = _upstream(o, "p8_reporting", "report-validation.json")
+    triaged = _upstream(o, "p7_severity_triage", "triaged-findings.json")
+    vf = _upstream(o, "p6_exploit_development", "validated-findings.json")
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
+    result = run_manual_report_writing(
+        r, rp, rv, triaged, vf, scope, fp, tm, output_dir=p8,
+    )
+    return _write_and_return(p8 / "report.json", result.to_dict())
 
 
 # ── Phase 9 Tool ───────────────────────────────────────────────────────
@@ -746,7 +1173,7 @@ def remediation_check(
 
 # ── Resources ──────────────────────────────────────────────────────────
 
-_ARTIFACT_MAP: dict[str, tuple[str, str]] = {
+_ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "scope.json": ("p0_scoping", "Scope: target, in-scope files, dependencies, upgrade model"),
     "provenance.json": ("p0_scoping", "Provenance: commit verification, submodules, build"),
     "environment.json": ("p1_fingerprinting", "Environment: compiler, framework, build, tests"),
@@ -760,7 +1187,8 @@ _ARTIFACT_MAP: dict[str, tuple[str, str]] = {
     "static-analysis.json": ("p3_automated_triage", "Static analysis: tool runs and findings"),
     "triage.json": ("p3_automated_triage", "Triage: confirmed, suspicious, dismissed"),
     "coverage-analysis.json": ("p3_automated_triage", "Coverage: line/branch/function gaps"),
-    "visualizations.json": ("p3_automated_triage", "Visualizations: call graphs, inheritance, control flow"),
+    "visualizations.json": ("p1_fingerprinting", "Visualizations: call graphs, inheritance, control flow, decompilations"),
+    "p3-visualizations.json": ("p3_automated_triage", "Visualizations: CFGs, storage maps, decompilations (Phase 3)", "visualizations.json"),
     "review-prep.json": ("p4_manual_review", "Review prep: transfer sites, auth, CVEs, gas patterns"),
     "review-workspace.json": ("p4_manual_review", "Review workspace: accounting, diff targets, MEV, fuzz scaffolds"),
     "findings.json": ("p4_manual_review", "Findings: all findings from 14 manual review lanes"),
@@ -777,6 +1205,7 @@ _ARTIFACT_MAP: dict[str, tuple[str, str]] = {
     "severity-calibration.json": ("p7_severity_triage", "Severity calibration: chains, conditions"),
     "triaged-findings.json": ("p7_severity_triage", "Triaged findings: final severity, impact, economics"),
     "report-prep.json": ("p8_reporting", "Report prep: finding IDs, write-ups, template"),
+    "report-validation.json": ("p8_reporting", "Report validation: hardening, completeness, compliance, disputes"),
     "report.json": ("p8_reporting", "Report: final audit report with executive summary and findings"),
     "remediation.json": ("p9_remediation", "Remediation: fixes, deployment, readiness, knowledge"),
     "target-profile.json": ("p0_scoping", "Target profile: protocol type, objectives, competitive edge"),
@@ -797,8 +1226,10 @@ def read_artifact(artifact: str) -> str:
     """Read an audit artifact JSON file by name (e.g. 'fingerprint.json')."""
     if artifact not in _ARTIFACT_MAP:
         return json.dumps({"error": f"unknown artifact: {artifact}"})
-    phase_dir, _desc = _ARTIFACT_MAP[artifact]
-    path = _get_resource_root() / phase_dir / artifact
+    entry = _ARTIFACT_MAP[artifact]
+    phase_dir = entry[0]
+    filename = entry[2] if len(entry) > 2 else artifact
+    path = _get_resource_root() / phase_dir / filename
     if not path.exists():
         return json.dumps({"error": f"artifact not found: {path}"})
     return path.read_text()

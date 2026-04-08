@@ -1,0 +1,38 @@
+{
+  "callGraphs": [
+    {
+      "tool": "",
+      "scope": "",
+      "format": "",
+      "path": ""
+    }
+  ],
+  "inheritanceGraphs": [
+    {
+      "tool": "",
+      "scope": "",
+      "format": "",
+      "path": ""
+    }
+  ],
+  "sequenceDiagrams": [
+    {
+      "tool": "",
+      "scope": "",
+      "format": "",
+      "path": ""
+    }
+  ],
+  "flattenedFiles": [
+    {
+      "tool": "",
+      "scope": "",
+      "format": "",
+      "path": ""
+    }
+  ],
+  "storageMaps": [],
+  "cfgs": [],
+  "decompilations": [],
+  "notes": ""
+}
