@@ -18,6 +18,7 @@ from audit_core.phases.p3_automated_triage.fp_classification import (
     _is_access_control_detector,
     _is_upgrade_detector,
     classify_context_fp,
+    classify_flow_spec_fp,
     classify_static_fp,
     extract_context,
     is_test_file,
@@ -499,3 +500,140 @@ class TestFPClassificationCLI:
             sys.argv = ["audit-core", "fpc", "--help"]
             from audit_core.cli import main
             main()
+
+
+# ── classify_flow_spec_fp ──────────────────────────────────────────────────
+
+
+class TestClassifyFlowSpecFP:
+    def test_empty_specs(self):
+        assert classify_flow_spec_fp("det", "f.sol", "r", [], []) is None
+
+    def test_trace_spec_external_call_match(self):
+        trace_specs = [{
+            "flow": "deposit → vault",
+            "entry": "deposit()",
+            "externalCalls": ["oracle.getPrice"],
+            "risks": [],
+        }]
+        result = classify_flow_spec_fp(
+            "unchecked-call", "Vault.sol", "unchecked call to oracle.getPrice",
+            trace_specs, [],
+        )
+        assert result is not None
+        assert "oracle.getPrice" in result
+        assert "trace spec" in result
+
+    def test_trace_spec_risk_acknowledged(self):
+        trace_specs = [{
+            "flow": "withdraw",
+            "entry": "withdraw()",
+            "externalCalls": [],
+            "risks": ["reentrancy"],
+        }]
+        result = classify_flow_spec_fp(
+            "reentrancy-eth", "Vault.sol", "reentrancy guard missing",
+            trace_specs, [],
+        )
+        assert result is not None
+        assert "reentrancy" in result
+        assert "acknowledged" in result
+
+    def test_flow_spec_edge_case_match(self):
+        flow_specs = [{
+            "flow": "liquidation",
+            "edgeCases": ["zero collateral ratio triggers forced liquidation"],
+            "preconditions": [],
+        }]
+        result = classify_flow_spec_fp(
+            "division-before-multiply", "Lending.sol",
+            "collateral ratio precision loss triggers forced liquidation",
+            [], flow_specs,
+        )
+        assert result is not None
+        assert "edge case" in result.lower()
+
+    def test_flow_spec_precondition_match(self):
+        flow_specs = [{
+            "flow": "borrow",
+            "edgeCases": [],
+            "preconditions": ["caller must provide sufficient collateral before borrowing"],
+        }]
+        result = classify_flow_spec_fp(
+            "missing-check", "Lending.sol",
+            "missing check on collateral before borrowing",
+            [], flow_specs,
+        )
+        assert result is not None
+        assert "precondition" in result.lower()
+
+    def test_no_match(self):
+        trace_specs = [{
+            "flow": "deposit",
+            "entry": "deposit()",
+            "externalCalls": ["oracle.getPrice"],
+            "risks": [],
+        }]
+        assert classify_flow_spec_fp(
+            "overflow", "Math.sol", "integer overflow", trace_specs, [],
+        ) is None
+
+
+# ── run_fp_classification with threat_model ────────────────────────────────
+
+
+class TestRunFPClassificationWithThreatModel:
+    def test_flow_spec_dismisses_suspicious(self, tmp_path):
+        triage = _triage_dict(suspicious=[
+            _suspicious(
+                detector="unchecked-call", file="src/Vault.sol",
+                reason="unchecked call to oracle.getPrice",
+            ),
+        ])
+        tm = {
+            "traceSpecs": [{
+                "flow": "deposit → vault",
+                "entry": "deposit()",
+                "externalCalls": ["oracle.getPrice"],
+                "risks": [],
+            }],
+            "flowSpecs": [],
+        }
+        result = run_fp_classification(
+            triage, {}, {}, threat_model=tm, output_dir=tmp_path,
+        )
+        assert len(result.dismissed) == 1
+        assert "oracle.getPrice" in result.dismissed[0].dismissalReason
+
+    def test_threat_model_none_safe(self, tmp_path):
+        """threat_model=None doesn't break anything."""
+        triage = _triage_dict(suspicious=[
+            _suspicious(detector="det", reason="r"),
+        ])
+        result = run_fp_classification(
+            triage, {}, {}, threat_model=None, output_dir=tmp_path,
+        )
+        # Should just pass through
+        assert len(result.suspicious) == 1
+
+    def test_flow_spec_does_not_dismiss_non_matching(self, tmp_path):
+        triage = _triage_dict(suspicious=[
+            _suspicious(
+                detector="overflow", file="src/Math.sol",
+                reason="integer overflow",
+            ),
+        ])
+        tm = {
+            "traceSpecs": [{
+                "flow": "deposit",
+                "entry": "deposit()",
+                "externalCalls": ["oracle.getPrice"],
+                "risks": [],
+            }],
+            "flowSpecs": [],
+        }
+        result = run_fp_classification(
+            triage, {}, {}, threat_model=tm, output_dir=tmp_path,
+        )
+        assert len(result.suspicious) == 1
+        assert len(result.dismissed) == 0

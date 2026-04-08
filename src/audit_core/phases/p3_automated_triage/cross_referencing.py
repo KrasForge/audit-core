@@ -209,6 +209,192 @@ def custom_rule_dismisses(
     return ""
 
 
+# ── hypothesis matching ────────────────────────────────────────────────────
+
+def match_hypothesis(
+    detector: str,
+    file: str,
+    reason: str,
+    hypotheses: list[dict],
+) -> str:
+    """Return the hypothesis description if a finding matches.
+
+    Checks escalation paths and accumulation hypotheses from Phase 2
+    threat-model ``hypotheses[]``.
+    """
+    if not hypotheses:
+        return ""
+    combined = f"{detector} {reason} {file}".lower()
+    for hyp in hypotheses:
+        desc = hyp.get("description", hyp.get("hypothesis", ""))
+        keywords = hyp.get("keywords", [])
+        # Match by keywords first
+        for kw in keywords:
+            if kw.lower() in combined:
+                return desc
+        # Fallback: match by description tokens
+        if desc:
+            tokens = [t.lower() for t in desc.split() if len(t) > 4]
+            matches = sum(1 for t in tokens if t in combined)
+            if matches >= 2:
+                return desc
+    return ""
+
+
+# ── invariant matching ─────────────────────────────────────────────────────
+
+def match_invariant(
+    detector: str,
+    file: str,
+    reason: str,
+    invariants: dict,
+) -> str:
+    """Return the invariant description if a finding relates to a known invariant.
+
+    Checks accounting, authorization, lifecycle, and economic invariants
+    from ``invariants.json``.
+    """
+    if not invariants:
+        return ""
+    combined = f"{detector} {reason} {file}".lower()
+    for category in ("accounting", "authorization", "lifecycle", "economic"):
+        for inv in invariants.get(category, []):
+            inv_desc = inv.get("description", "").lower()
+            related = inv.get("related", [])
+            # Match by related keywords
+            for rel in related:
+                if rel.lower() in combined:
+                    return inv.get("description", "")
+            # Match by description tokens
+            tokens = [t for t in inv_desc.split() if len(t) > 4]
+            matches = sum(1 for t in tokens if t in combined)
+            if matches >= 2:
+                return inv.get("description", "")
+    return ""
+
+
+# ── attack tree leaf matching ──────────────────────────────────────────────
+
+def _collect_leaves(node: dict) -> list[dict]:
+    """Recursively collect all LEAF nodes from an attack tree node."""
+    leaves: list[dict] = []
+    if node.get("type") == "LEAF":
+        leaves.append(node)
+    for child in node.get("children", []):
+        leaves.extend(_collect_leaves(child))
+    return leaves
+
+
+def match_attack_tree(
+    detector: str,
+    file: str,
+    reason: str,
+    attack_trees: list[dict],
+) -> str:
+    """Return the attack tree leaf goal if a finding matches.
+
+    Walks all attack trees, collects LEAF nodes, and checks whether the
+    finding's detector/file/reason overlaps with the leaf's goal or
+    description keywords.  Returns the leaf goal string on match, or
+    empty string.
+    """
+    if not attack_trees:
+        return ""
+    combined = f"{detector} {reason} {file}".lower()
+    for tree in attack_trees:
+        root = tree.get("root", {})
+        for leaf in _collect_leaves(root):
+            goal = leaf.get("goal", "")
+            desc = leaf.get("description", "")
+            # Tokenise goal into keywords (words > 4 chars)
+            tokens = [t.lower() for t in goal.split() if len(t) > 4]
+            token_hits = sum(1 for t in tokens if t in combined)
+            if token_hits >= 2:
+                tree_id = tree.get("id", tree.get("protocolType", ""))
+                return f"{goal} [tree:{tree_id}]"
+            # Also check description tokens
+            if desc:
+                desc_tokens = [t.lower() for t in desc.split() if len(t) > 4]
+                desc_hits = sum(1 for t in desc_tokens if t in combined)
+                if desc_hits >= 2:
+                    tree_id = tree.get("id", tree.get("protocolType", ""))
+                    return f"{goal} [tree:{tree_id}]"
+    return ""
+
+
+# ── privilege matrix matching ──────────────────────────────────────────────
+
+def match_privilege_matrix(
+    detector: str,
+    file: str,
+    reason: str,
+    privilege_matrix: list[dict],
+) -> str:
+    """Return a reason string if the finding affects a privileged function.
+
+    Checks whether the finding's file/detector/reason mentions a function
+    or actor from the privilege matrix.  Prioritises entries that can
+    steal/freeze/brick funds.
+    """
+    if not privilege_matrix:
+        return ""
+    combined = f"{detector} {reason} {file}".lower()
+    for entry in privilege_matrix:
+        func = entry.get("function", "")
+        actor = entry.get("actor", "")
+        if not func:
+            continue
+        func_lower = func.lower()
+        # Match function name in the combined string
+        if func_lower in combined:
+            impact_parts: list[str] = []
+            if entry.get("canSteal"):
+                impact_parts.append("canSteal")
+            if entry.get("canFreeze"):
+                impact_parts.append("canFreeze")
+            if entry.get("canBrick"):
+                impact_parts.append("canBrick")
+            impact = ", ".join(impact_parts) if impact_parts else "privileged"
+            return f"affects privileged function '{func}' (actor={actor}, {impact})"
+    return ""
+
+
+# ── recon exploit matching ─────────────────────────────────────────────────
+
+def match_recon_exploit(
+    detector: str,
+    file: str,
+    reason: str,
+    related_exploits: list[dict],
+) -> str:
+    """Return exploit info if the finding matches a known historical exploit.
+
+    Cross-references the detector/reason with the ``category`` and
+    ``relevance`` fields of ``recon.json → relatedExploits[]``.
+    """
+    if not related_exploits:
+        return ""
+    combined = f"{detector} {reason}".lower()
+    for exploit in related_exploits:
+        category = exploit.get("category", "").lower()
+        relevance = exploit.get("relevance", "").lower()
+        protocol = exploit.get("protocol", "")
+        if not category:
+            continue
+        # Match category keywords in the finding
+        cat_tokens = [t for t in category.split() if len(t) > 3]
+        hits = sum(1 for t in cat_tokens if t in combined)
+        if hits >= 1:
+            return f"matches historical exploit on {protocol} ({category})"
+        # Also check relevance field
+        if relevance:
+            rel_tokens = [t for t in relevance.split() if len(t) > 4]
+            rel_hits = sum(1 for t in rel_tokens if t in combined)
+            if rel_hits >= 2:
+                return f"matches historical exploit on {protocol} ({category})"
+    return ""
+
+
 # ── cross-reference result for a single item ──────────────────────────────
 
 class CrossRefResult:
@@ -221,6 +407,11 @@ class CrossRefResult:
         "in_zero_coverage",
         "custom_rule_reason",
         "custom_dismiss_reason",
+        "hypothesis_match",
+        "invariant_match",
+        "attack_tree_match",
+        "privilege_matrix_match",
+        "recon_exploit_match",
     )
 
     def __init__(self) -> None:
@@ -230,6 +421,11 @@ class CrossRefResult:
         self.in_zero_coverage: bool = False
         self.custom_rule_reason: str = ""
         self.custom_dismiss_reason: str = ""
+        self.hypothesis_match: str = ""
+        self.invariant_match: str = ""
+        self.attack_tree_match: str = ""
+        self.privilege_matrix_match: str = ""
+        self.recon_exploit_match: str = ""
 
     @property
     def should_promote(self) -> bool:
@@ -239,6 +435,11 @@ class CrossRefResult:
             or self.top_risk_reason
             or self.is_critical
             or self.custom_rule_reason
+            or self.hypothesis_match
+            or self.invariant_match
+            or self.attack_tree_match
+            or self.privilege_matrix_match
+            or self.recon_exploit_match
         )
 
     def promotion_reason(self) -> str:
@@ -253,7 +454,28 @@ class CrossRefResult:
             parts.append("in zero-coverage area — can't dismiss")
         if self.custom_rule_reason:
             parts.append(f"custom rule: {self.custom_rule_reason}")
+        if self.hypothesis_match:
+            parts.append(f"confirms hypothesis: {self.hypothesis_match[:80]}")
+        if self.invariant_match:
+            parts.append(f"relates to invariant: {self.invariant_match[:80]}")
+        if self.attack_tree_match:
+            parts.append(f"confirms attack tree leaf: {self.attack_tree_match[:80]}")
+        if self.privilege_matrix_match:
+            parts.append(self.privilege_matrix_match[:100])
+        if self.recon_exploit_match:
+            parts.append(self.recon_exploit_match[:100])
         return "; ".join(parts) if parts else ""
+
+    def confidence_score(self) -> float:
+        """Return 0.0–1.0 score based on how many cross-ref dimensions matched.
+
+        Each non-empty / ``True`` slot contributes equally.
+        """
+        _TOTAL = len(self.__slots__)
+        hits = sum(
+            1 for attr in self.__slots__ if getattr(self, attr)
+        )
+        return round(hits / _TOTAL, 2) if _TOTAL else 0.0
 
 
 def cross_reference_item(
@@ -266,6 +488,11 @@ def cross_reference_item(
     review_queue: list[dict],
     zero_coverage_files: list[str],
     custom_rules: list[dict],
+    hypotheses: list[dict] | None = None,
+    invariants: dict | None = None,
+    attack_trees: list[dict] | None = None,
+    privilege_matrix: list[dict] | None = None,
+    related_exploits: list[dict] | None = None,
 ) -> CrossRefResult:
     """Run all cross-reference checks on a single item."""
     result = CrossRefResult()
@@ -281,6 +508,21 @@ def cross_reference_item(
     result.custom_dismiss_reason = custom_rule_dismisses(
         detector, file, reason, custom_rules,
     )
+    result.hypothesis_match = match_hypothesis(
+        detector, file, reason, hypotheses or [],
+    )
+    result.invariant_match = match_invariant(
+        detector, file, reason, invariants or {},
+    )
+    result.attack_tree_match = match_attack_tree(
+        detector, file, reason, attack_trees or [],
+    )
+    result.privilege_matrix_match = match_privilege_matrix(
+        detector, file, reason, privilege_matrix or [],
+    )
+    result.recon_exploit_match = match_recon_exploit(
+        detector, file, reason, related_exploits or [],
+    )
     return result
 
 
@@ -294,6 +536,7 @@ def run_cross_referencing(
     *,
     repo: Path | None = None,
     custom_rules: list[dict] | None = None,
+    recon: dict | None = None,
     output_dir: Path | None = None,
     skip_tools: bool = False,
 ) -> Triage:
@@ -327,6 +570,11 @@ def run_cross_referencing(
         attack_surface.get("testCoverage", {}).get("zeroCoverage", [])
         or fingerprint.get("testCoverage", {}).get("zeroCoverage", [])
     )
+    hypotheses = threat_model.get("hypotheses", [])
+    invariants_data = threat_model.get("invariants", {})
+    attack_trees = threat_model.get("attackTrees", [])
+    privilege_matrix = threat_model.get("privilegeMatrix", [])
+    related_exploits = (recon or {}).get("relatedExploits", [])
 
     # ── load existing triage lists ──────────────────────────────────────
     existing_confirmed = [
@@ -355,6 +603,11 @@ def run_cross_referencing(
             review_queue=review_queue,
             zero_coverage_files=zero_coverage,
             custom_rules=rules,
+            hypotheses=hypotheses,
+            invariants=invariants_data,
+            attack_trees=attack_trees,
+            privilege_matrix=privilege_matrix,
+            related_exploits=related_exploits,
         )
         # Merge new cross-ref info into existing reason
         new_parts: list[str] = []
@@ -364,6 +617,16 @@ def run_cross_referencing(
             new_parts.append("in zero-coverage area")
         if xref.custom_rule_reason:
             new_parts.append(f"custom rule: {xref.custom_rule_reason}")
+        if xref.hypothesis_match and "hypothesis" not in c.reason:
+            new_parts.append(f"confirms hypothesis: {xref.hypothesis_match[:80]}")
+        if xref.invariant_match and "invariant" not in c.reason:
+            new_parts.append(f"relates to invariant: {xref.invariant_match[:80]}")
+        if xref.attack_tree_match and "attack tree" not in c.reason:
+            new_parts.append(f"confirms attack tree leaf: {xref.attack_tree_match[:80]}")
+        if xref.privilege_matrix_match and "privileged" not in c.reason:
+            new_parts.append(xref.privilege_matrix_match[:100])
+        if xref.recon_exploit_match and "exploit" not in c.reason:
+            new_parts.append(xref.recon_exploit_match[:100])
 
         reason = c.reason
         if new_parts:
@@ -376,6 +639,9 @@ def run_cross_referencing(
             line=c.line,
             matchesRiskCluster=cluster,
             reason=reason,
+            confidence=max(c.confidence, xref.confidence_score()),
+            category=c.category,
+            correlationGroup=c.correlationGroup,
         ))
 
     # ── build unguarded-write file set from printers ──────────────────
@@ -398,6 +664,11 @@ def run_cross_referencing(
             review_queue=review_queue,
             zero_coverage_files=zero_coverage,
             custom_rules=rules,
+            hypotheses=hypotheses,
+            invariants=invariants_data,
+            attack_trees=attack_trees,
+            privilege_matrix=privilege_matrix,
+            related_exploits=related_exploits,
         )
 
         # Check if finding is in an unguarded write function
@@ -414,6 +685,9 @@ def run_cross_referencing(
                 line=s.line,
                 matchesRiskCluster=xref.risk_cluster,
                 reason=promo_reason,
+                confidence=xref.confidence_score(),
+                category=s.category,
+                correlationGroup=s.correlationGroup,
             ))
             promoted_count += 1
         else:
@@ -426,6 +700,9 @@ def run_cross_referencing(
                 file=s.file,
                 line=s.line,
                 reason=reason,
+                confidence=xref.confidence_score(),
+                category=s.category,
+                correlationGroup=s.correlationGroup,
             ))
 
     _log(f"promoted {promoted_count} suspicious → confirmed")

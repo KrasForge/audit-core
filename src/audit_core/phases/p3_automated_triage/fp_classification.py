@@ -66,6 +66,45 @@ _TEST_PATH_SEGMENTS = (
 
 # ── context extractors ────────────────────────────────────────────────────
 
+
+def _has_transient_storage(fingerprint: dict) -> bool:
+    """Check if the fingerprint indicates transient storage usage (tstore/tload)."""
+    chain_checks = fingerprint.get("chainChecks", {})
+    if chain_checks.get("transientStorage"):
+        return True
+    unusual = fingerprint.get("unusualPatterns", [])
+    for pat in unusual:
+        desc = pat.get("description", pat) if isinstance(pat, dict) else str(pat)
+        if "tstore" in desc.lower() or "tload" in desc.lower() or "transient" in desc.lower():
+            return True
+    return False
+
+
+def _has_loop_bounds(fingerprint: dict) -> bool:
+    """Check if fingerprint notes bounded loops / known iteration limits."""
+    lifecycle = fingerprint.get("lifecycle", [])
+    for entry in lifecycle:
+        if isinstance(entry, dict) and entry.get("bounded"):
+            return True
+    return False
+
+
+def _is_l2_target(fingerprint: dict) -> bool:
+    """Check if the target deploys on an L2 / rollup."""
+    chain_checks = fingerprint.get("chainChecks", {})
+    if chain_checks.get("sequencerDependency"):
+        return True
+    if chain_checks.get("push0Support") is False:
+        return True  # explicit push0 incompatibility suggests L2 awareness
+    chains = fingerprint.get("chains", [])
+    l2_keywords = ("arbitrum", "optimism", "base", "zksync", "scroll",
+                   "linea", "polygon-zkevm", "starknet", "mantle")
+    for ch in chains:
+        name = ch.get("name", ch) if isinstance(ch, dict) else str(ch)
+        if any(kw in name.lower() for kw in l2_keywords):
+            return True
+    return False
+
 def extract_context(
     fingerprint: dict,
     actors: dict,
@@ -97,6 +136,9 @@ def extract_context(
         "has_access_control": bool(auth_model),
         "is_upgradeable": upgrade_model not in ("", "none", "immutable"),
         "actor_names": actor_names,
+        "uses_transient_storage": _has_transient_storage(fingerprint),
+        "has_loop_bounds": _has_loop_bounds(fingerprint),
+        "is_l2": _is_l2_target(fingerprint),
     }
 
 
@@ -172,6 +214,111 @@ def classify_context_fp(
         if "initializ" in det_lower:
             return "Initializer finding in non-upgradeable contract — constructor suffices"
 
+    # ── transient-storage reentrancy guard ─────────────────────────────
+    if context.get("uses_transient_storage"):
+        if "reentrancy" in det_lower:
+            if "tstore" in combined or "tload" in combined or "transient" in combined:
+                return (
+                    "Reentrancy finding on function using transient-storage "
+                    "reentrancy guard (EIP-1153) — guard clears automatically"
+                )
+
+    # ── L2 sequencer-specific false positives ─────────────────────────
+    if context.get("is_l2"):
+        if "block.timestamp" in det_lower or "timestamp" in det_lower:
+            if "sequencer" in combined or "l2" in combined:
+                return (
+                    "Timestamp finding on L2 target — sequencer controls "
+                    "block.timestamp, documented as accepted assumption"
+                )
+
+    # ── bounded-loop DoS dismissal ────────────────────────────────────
+    if context.get("has_loop_bounds"):
+        if "unbounded" in det_lower or "dos" in det_lower:
+            if "loop" in combined or "iteration" in combined:
+                return (
+                    "Unbounded-loop / DoS finding in contract with "
+                    "documented loop bounds — verify bound is enforced"
+                )
+
+    return None
+
+
+# ── trace / flow spec FP classification ────────────────────────────────────
+
+def classify_flow_spec_fp(
+    detector: str,
+    file: str,
+    reason: str,
+    trace_specs: list[dict],
+    flow_specs: list[dict],
+) -> str | None:
+    """Dismiss findings that match a documented trace/flow spec.
+
+    If a finding mentions a function or behaviour that is explicitly
+    described in a ``traceSpec`` or ``flowSpec`` from the threat model,
+    the finding is on a *documented, expected* code path and likely a
+    false positive.
+
+    Returns a dismissal reason or None.
+    """
+    det_lower = detector.lower()
+    combined = f"{detector} {reason} {file}".lower()
+
+    # ── trace specs: external calls / risks already documented ────────
+    for ts in trace_specs:
+        entry = ts.get("entry", "").lower()
+        flow = ts.get("flow", "").lower()
+        raw_external_calls = ts.get("externalCalls", [])
+        raw_risks = ts.get("risks", [])
+
+        # Match: finding is about an external call that TraceSpec documents
+        if "unchecked" in det_lower or "external" in det_lower or "low-level" in det_lower:
+            for ext_raw in raw_external_calls:
+                if ext_raw and ext_raw.lower() in combined:
+                    return (
+                        f"External call finding on documented trace spec "
+                        f"'{ts.get('flow', '')}' — call to {ext_raw} is expected"
+                    )
+
+        # Match: finding risk already acknowledged in TraceSpec.risks
+        for risk_raw in raw_risks:
+            if risk_raw and risk_raw.lower() in combined:
+                return (
+                    f"Finding risk already documented in trace spec "
+                    f"'{ts.get('flow', '')}' — acknowledged risk: {risk_raw}"
+                )
+
+    # ── flow specs: documented edge cases & preconditions ─────────────
+    for fs in flow_specs:
+        flow = fs.get("flow", "").lower()
+        edge_cases = [e.lower() for e in fs.get("edgeCases", [])]
+        preconditions = [p.lower() for p in fs.get("preconditions", [])]
+
+        # Match: finding matches a documented edge case
+        for edge in edge_cases:
+            if not edge:
+                continue
+            edge_tokens = [t for t in edge.split() if len(t) > 4]
+            hits = sum(1 for t in edge_tokens if t in combined)
+            if hits >= 2:
+                return (
+                    f"Finding matches documented edge case in flow spec "
+                    f"'{fs.get('flow', '')}' — {edge[:80]}"
+                )
+
+        # Match: finding about a precondition that's documented
+        for pre in preconditions:
+            if not pre:
+                continue
+            pre_tokens = [t for t in pre.split() if len(t) > 4]
+            hits = sum(1 for t in pre_tokens if t in combined)
+            if hits >= 2:
+                return (
+                    f"Finding matches documented precondition in flow spec "
+                    f"'{fs.get('flow', '')}' — {pre[:80]}"
+                )
+
     return None
 
 
@@ -206,6 +353,7 @@ def run_fp_classification(
     fingerprint: dict,
     actors: dict,
     *,
+    threat_model: dict | None = None,
     output_dir: Path | None = None,
 ) -> Triage:
     """Phase 3.2.3 — false positive classification.
@@ -224,6 +372,11 @@ def run_fp_classification(
         f"upgradeModel={context['upgradeModel']!r}, "
         f"compositionModel={context['compositionModel']!r}"
     )
+
+    # ── extract trace/flow specs from threat model ──────────────────────
+    tm = threat_model or {}
+    trace_specs = tm.get("traceSpecs", [])
+    flow_specs = tm.get("flowSpecs", [])
 
     # ── load existing triage ────────────────────────────────────────────
     confirmed_in = [
@@ -273,6 +426,18 @@ def run_fp_classification(
             new_dismissed.append(DismissedItem(
                 detector=s.detector, file=s.file, line=s.line,
                 dismissalReason=ctx_reason,
+            ))
+            dismissed_count += 1
+            continue
+
+        # 4. Trace/flow spec FP rules
+        flow_reason = classify_flow_spec_fp(
+            s.detector, s.file, s.reason, trace_specs, flow_specs,
+        )
+        if flow_reason:
+            new_dismissed.append(DismissedItem(
+                detector=s.detector, file=s.file, line=s.line,
+                dismissalReason=flow_reason,
             ))
             dismissed_count += 1
             continue

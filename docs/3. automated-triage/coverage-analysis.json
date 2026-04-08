@@ -1,0 +1,63 @@
+{
+  "meta": {
+    "populatedBy": ["3.3", "3.3.1", "3.3.2"],
+    "consumedBy": ["3.2.2", "4.x", "5.x"]
+  },
+  "toolUsed": "",
+  "coverageRecords": [
+    {
+      "file": "",
+      "line": 0.0,
+      "statement": 0.0,
+      "branch": 0.0,
+      "function": 0.0
+    }
+  ],
+  "zeroCoverage": [],
+  "lowBranch": [
+    {
+      "contract": "",
+      "statement": 0.0,
+      "branch": 0.0
+    }
+  ],
+  "happyPathOnly": [
+    {
+      "file": "",
+      "statement": 0.0,
+      "branch": 0.0
+    }
+  ],
+  "zeroCoverageFunctions": [
+    {
+      "file": "",
+      "function": "",
+      "line": 0
+    }
+  ],
+  "reviewTargets": [
+    {
+      "file": "",
+      "reason": "",
+      "priority": ""
+    }
+  ],
+  "mutationScore": {
+    "overallScore": 0.0,
+    "files": [
+      {
+        "file": "",
+        "total": 0,
+        "killed": 0,
+        "score": 0.0
+      }
+    ]
+  },
+  "gasOutliers": [
+    {
+      "test": "",
+      "gas": 0,
+      "reason": ""
+    }
+  ]
+}
