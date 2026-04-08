@@ -1,0 +1,364 @@
+"""Tests for the audit-core MCP server."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from audit_core.mcp_server import (
+    _ARTIFACT_MAP,
+    _resolve,
+    _write_and_return,
+    mcp,
+    read_artifact,
+)
+
+
+def _write(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
+
+
+# ── helper tests ───────────────────────────────────────────────────────
+
+
+def test_resolve_defaults() -> None:
+    r, o = _resolve("/tmp/repo", None)
+    assert r == Path("/tmp/repo")
+    assert o == Path("/tmp/repo/audit-output")
+
+
+def test_resolve_custom_output() -> None:
+    r, o = _resolve("/tmp/repo", "/tmp/out")
+    assert r == Path("/tmp/repo")
+    assert o == Path("/tmp/out")
+
+
+def test_write_and_return(tmp_path: Path) -> None:
+    p = tmp_path / "sub" / "test.json"
+    data = {"key": "value"}
+    result = _write_and_return(p, data)
+    assert result == data
+    assert p.exists()
+    assert json.loads(p.read_text()) == data
+
+
+# ── tool registration ─────────────────────────────────────────────────
+
+
+def test_all_tools_registered() -> None:
+    tools = list(mcp._tool_manager._tools.keys())
+    expected = [
+        "scope_recon", "provenance_check",
+        "environment_setup", "surface_scan", "control_plane_scan",
+        "value_flow_scan", "dependency_scan", "test_scan", "doc_recon",
+        "trust_boundaries", "threat_tooling", "spec_reconstruction",
+        "review_planning",
+        "standard_static_analyzers", "triage_workflow", "coverage_analysis",
+        "review_prep", "review_workspace",
+        "test_prep", "test_workspace",
+        "exploit_prep", "exploit_validation",
+        "severity_prep", "severity_calibration",
+        "report_prep",
+        "remediation_check",
+    ]
+    for name in expected:
+        assert name in tools, f"missing tool: {name}"
+    assert len(tools) == len(expected)
+
+
+# ── resource registration ─────────────────────────────────────────────
+
+
+def test_artifact_map_completeness() -> None:
+    """All major artifacts are in the map."""
+    assert "fingerprint.json" in _ARTIFACT_MAP
+    assert "threat-model.json" in _ARTIFACT_MAP
+    assert "static-analysis.json" in _ARTIFACT_MAP
+    assert "review-prep.json" in _ARTIFACT_MAP
+    assert "review-workspace.json" in _ARTIFACT_MAP
+    assert "findings.json" in _ARTIFACT_MAP
+    assert "test-results.json" in _ARTIFACT_MAP
+    assert "visualizations.json" in _ARTIFACT_MAP
+    assert "target-profile.json" in _ARTIFACT_MAP
+    assert "remediation.json" in _ARTIFACT_MAP
+    assert "report-prep.json" in _ARTIFACT_MAP
+    assert len(_ARTIFACT_MAP) == 33
+
+
+def test_read_artifact_unknown() -> None:
+    result = read_artifact("nonexistent.json")
+    parsed = json.loads(result)
+    assert "error" in parsed
+
+
+def test_read_artifact_missing_file(tmp_path: Path) -> None:
+    import audit_core.mcp_server as mod
+    old = mod._resource_root
+    mod._resource_root = tmp_path
+    try:
+        result = read_artifact("fingerprint.json")
+        parsed = json.loads(result)
+        assert "error" in parsed
+        assert "not found" in parsed["error"]
+    finally:
+        mod._resource_root = old
+
+
+def test_read_artifact_success(tmp_path: Path) -> None:
+    import audit_core.mcp_server as mod
+    old = mod._resource_root
+
+    data = {"scope": {"nsloc": 1000}}
+    _write(
+        tmp_path / "p1_fingerprinting" / "fingerprint.json",
+        json.dumps(data),
+    )
+    mod._resource_root = tmp_path
+    try:
+        result = read_artifact("fingerprint.json")
+        parsed = json.loads(result)
+        assert parsed == data
+    finally:
+        mod._resource_root = old
+
+
+# ── tool invocations (via call_tool) ──────────────────────────────────
+
+
+@pytest.fixture
+def event_loop():
+    loop = asyncio.new_event_loop()
+    yield loop
+    loop.close()
+
+
+def _call_tool(name: str, args: dict) -> dict:
+    """Synchronously call an MCP tool and parse the JSON response."""
+    result = asyncio.get_event_loop().run_until_complete(
+        mcp.call_tool(name, args),
+    )
+    text = result[0].text
+    return json.loads(text)
+
+
+def test_scope_recon_tool(tmp_path: Path) -> None:
+    _write(tmp_path / "foundry.toml", "[profile.default]")
+    _write(tmp_path / "src" / "Token.sol", "contract Token {}")
+
+    loop = asyncio.new_event_loop()
+    result = loop.run_until_complete(
+        mcp.call_tool("scope_recon", {
+            "repo": str(tmp_path),
+            "skip_tools": True,
+        }),
+    )
+    loop.close()
+    data = json.loads(result[0].text)
+    assert data["target"]["framework"] == "foundry"
+    assert len(data["inScope"]) >= 1
+    # Also wrote to disk
+    out_path = tmp_path / "audit-output" / "p0_scoping" / "scope.json"
+    assert out_path.exists()
+
+
+def test_review_prep_tool(tmp_path: Path) -> None:
+    _write(tmp_path / "src" / "V.sol", """
+contract V {
+    function w() external {
+        msg.sender.transfer(1);
+    }
+}
+""")
+    loop = asyncio.new_event_loop()
+    result = loop.run_until_complete(
+        mcp.call_tool("review_prep", {
+            "repo": str(tmp_path),
+            "skip_tools": True,
+        }),
+    )
+    loop.close()
+    data = json.loads(result[0].text)
+    assert len(data["transferSites"]) >= 1
+    out_path = tmp_path / "audit-output" / "p4_manual_review" / "review-prep.json"
+    assert out_path.exists()
+
+
+def test_review_workspace_tool(tmp_path: Path) -> None:
+    loop = asyncio.new_event_loop()
+    result = loop.run_until_complete(
+        mcp.call_tool("review_workspace", {
+            "repo": str(tmp_path),
+            "skip_tools": True,
+        }),
+    )
+    loop.close()
+    data = json.loads(result[0].text)
+    assert isinstance(data, dict)
+    out_path = tmp_path / "audit-output" / "p4_manual_review" / "review-workspace.json"
+    assert out_path.exists()
+
+
+def test_remediation_check_tool(tmp_path: Path) -> None:
+    loop = asyncio.new_event_loop()
+    result = loop.run_until_complete(
+        mcp.call_tool("remediation_check", {
+            "repo": str(tmp_path),
+            "skip_tools": True,
+        }),
+    )
+    loop.close()
+    data = json.loads(result[0].text)
+    assert "fixes" in data
+    assert "deployment" in data
+    assert "scannerHealth" in data
+
+
+def test_provenance_check_tool(tmp_path: Path) -> None:
+    loop = asyncio.new_event_loop()
+    result = loop.run_until_complete(
+        mcp.call_tool("provenance_check", {
+            "repo": str(tmp_path),
+            "skip_tools": True,
+        }),
+    )
+    loop.close()
+    data = json.loads(result[0].text)
+    assert "commit" in data
+    assert "submodules" in data
+
+
+def test_tool_writes_output_to_custom_dir(tmp_path: Path) -> None:
+    out = tmp_path / "custom-out"
+    loop = asyncio.new_event_loop()
+    result = loop.run_until_complete(
+        mcp.call_tool("scope_recon", {
+            "repo": str(tmp_path),
+            "output_dir": str(out),
+            "skip_tools": True,
+        }),
+    )
+    loop.close()
+    assert (out / "p0_scoping" / "scope.json").exists()
+
+
+def test_environment_setup_tool(tmp_path: Path) -> None:
+    _write(tmp_path / "foundry.toml", "[profile.default]")
+    loop = asyncio.new_event_loop()
+    result = loop.run_until_complete(
+        mcp.call_tool("environment_setup", {
+            "repo": str(tmp_path),
+            "skip_tools": True,
+        }),
+    )
+    loop.close()
+    data = json.loads(result[0].text)
+    assert "compiler" in data or "framework" in data or "build" in data
+
+
+def test_surface_scan_tool(tmp_path: Path) -> None:
+    _write(tmp_path / "src" / "A.sol", "contract A {}")
+    loop = asyncio.new_event_loop()
+    result = loop.run_until_complete(
+        mcp.call_tool("surface_scan", {
+            "repo": str(tmp_path),
+            "skip_tools": True,
+        }),
+    )
+    loop.close()
+    data = json.loads(result[0].text)
+    assert isinstance(data, dict)
+
+
+def test_trust_boundaries_tool(tmp_path: Path) -> None:
+    _write(tmp_path / "src" / "B.sol", "contract B {}")
+    loop = asyncio.new_event_loop()
+    result = loop.run_until_complete(
+        mcp.call_tool("trust_boundaries", {
+            "repo": str(tmp_path),
+        }),
+    )
+    loop.close()
+    data = json.loads(result[0].text)
+    assert isinstance(data, dict)
+
+
+def test_standard_static_analyzers_tool(tmp_path: Path) -> None:
+    loop = asyncio.new_event_loop()
+    result = loop.run_until_complete(
+        mcp.call_tool("standard_static_analyzers", {
+            "repo": str(tmp_path),
+            "skip_tools": True,
+        }),
+    )
+    loop.close()
+    data = json.loads(result[0].text)
+    assert isinstance(data, dict)
+
+
+def test_triage_workflow_tool(tmp_path: Path) -> None:
+    loop = asyncio.new_event_loop()
+    result = loop.run_until_complete(
+        mcp.call_tool("triage_workflow", {
+            "repo": str(tmp_path),
+        }),
+    )
+    loop.close()
+    data = json.loads(result[0].text)
+    assert isinstance(data, dict)
+    # Verify full pipeline ran (3.2.1 → 3.2.2 → 3.2.3 → 3.2.4)
+    assert "confirmedLeads" in data
+    assert "dismissed" in data
+
+
+def test_test_prep_tool(tmp_path: Path) -> None:
+    loop = asyncio.new_event_loop()
+    result = loop.run_until_complete(
+        mcp.call_tool("test_prep", {
+            "repo": str(tmp_path),
+            "skip_tools": True,
+        }),
+    )
+    loop.close()
+    data = json.loads(result[0].text)
+    assert isinstance(data, dict)
+
+
+def test_exploit_prep_tool(tmp_path: Path) -> None:
+    loop = asyncio.new_event_loop()
+    result = loop.run_until_complete(
+        mcp.call_tool("exploit_prep", {
+            "repo": str(tmp_path),
+        }),
+    )
+    loop.close()
+    data = json.loads(result[0].text)
+    assert isinstance(data, dict)
+
+
+def test_severity_prep_tool(tmp_path: Path) -> None:
+    loop = asyncio.new_event_loop()
+    result = loop.run_until_complete(
+        mcp.call_tool("severity_prep", {
+            "repo": str(tmp_path),
+        }),
+    )
+    loop.close()
+    data = json.loads(result[0].text)
+    assert isinstance(data, dict)
+
+
+def test_report_prep_tool(tmp_path: Path) -> None:
+    loop = asyncio.new_event_loop()
+    result = loop.run_until_complete(
+        mcp.call_tool("report_prep", {
+            "repo": str(tmp_path),
+        }),
+    )
+    loop.close()
+    data = json.loads(result[0].text)
+    assert isinstance(data, dict)
