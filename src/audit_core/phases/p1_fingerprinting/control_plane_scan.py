@@ -81,6 +81,27 @@ ROLE_MGMT_PATTERN = re.compile(
     r"\b(grantRole|revokeRole|renounceRole|_grantRole|_revokeRole)\b"
 )
 
+# Reentrancy guard detection
+REENTRANCY_GUARD_PATTERN = re.compile(
+    r"\b(nonReentrant|ReentrancyGuard|_locked|reentrancyGuardEntered)\b"
+)
+
+# Immutable variable detection
+IMMUTABLE_PATTERN = re.compile(
+    r"\b(immutable)\b\s+(\w+)", re.MULTILINE
+)
+
+# CREATE2 / factory / metamorphic detection
+CREATE2_PATTERN = re.compile(
+    r"\b(CREATE2|create2|SELFDESTRUCT|selfdestruct)\b|new\s+\w+\{[^}]*salt",
+    re.MULTILINE,
+)
+
+# Transient storage (EIP-1153)
+TRANSIENT_STORAGE_PATTERN = re.compile(
+    r"\b(tstore|tload|transient)\b", re.IGNORECASE
+)
+
 # Function with modifier — capture function name + modifiers on same/next line
 FUNC_WITH_MOD_PATTERN = re.compile(
     r"function\s+(\w+)\s*\([^)]*\)\s*(?:external|public|internal|private)?"
@@ -103,6 +124,11 @@ class _FileScanResult:
     roles_defined: list[str] = field(default_factory=list)
     role_mgmt_present: bool = False
     guarded_functions: list[tuple[str, str]] = field(default_factory=list)  # (func, modifier)
+    reentrancy_guards: list[str] = field(default_factory=list)
+    immutables: list[str] = field(default_factory=list)
+    create2_present: bool = False
+    selfdestruct_present: bool = False
+    transient_storage: bool = False
 
 
 # ── source scanning ────────────────────────────────────────────────────────
@@ -150,6 +176,40 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
     # Guarded functions (function name → modifier)
     for m in FUNC_WITH_MOD_PATTERN.finditer(text):
         result.guarded_functions.append((m.group(1), m.group(2)))
+
+    # Reentrancy guards
+    for m in REENTRANCY_GUARD_PATTERN.finditer(text):
+        token = m.group(1)
+        if token not in result.reentrancy_guards:
+            result.reentrancy_guards.append(token)
+
+    # Immutable variables
+    for m in IMMUTABLE_PATTERN.finditer(text):
+        var_name = m.group(2)
+        if var_name not in result.immutables:
+            result.immutables.append(var_name)
+
+    # CREATE2 / factory / metamorphic
+    c2_match = CREATE2_PATTERN.search(text)
+    if c2_match:
+        token = (c2_match.group(1) or "").lower()
+        if token in ("create2", ""):
+            result.create2_present = True
+        if token == "selfdestruct":
+            result.selfdestruct_present = True
+        else:
+            result.create2_present = True
+    # Full scan for both
+    for m2 in CREATE2_PATTERN.finditer(text):
+        t = (m2.group(1) or "").lower()
+        if t == "selfdestruct":
+            result.selfdestruct_present = True
+        elif t in ("create2", "") or "salt" in (m2.group(0) or ""):
+            result.create2_present = True
+
+    # Transient storage (EIP-1153)
+    if TRANSIENT_STORAGE_PATTERN.search(text):
+        result.transient_storage = True
 
     return result
 
@@ -309,6 +369,10 @@ def _detect_trust_boundaries(
     has_timelock = any(r.timelock_present for r in scan_results)
     if has_timelock:
         boundaries.append("timelock → protocol (delayed execution)")
+
+    has_create2 = any(r.create2_present for r in scan_results)
+    if has_create2:
+        boundaries.append("factory → child contracts (CREATE2 deterministic deployment)")
 
     return boundaries
 

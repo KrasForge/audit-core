@@ -9,8 +9,10 @@ graph TD
 
     subgraph "1.1 Environment Setup"
         S1_1[1.1 Environment Setup]
+        S1_1_3["1.1.3 L2/Chain-Specific Check"]
         env[environment.json]
         S1_1 --> env
+        S1_1_3 --> env
     end
 
     subgraph "1.2 Five-Pass Code Read"

@@ -260,6 +260,21 @@ class TestAssignTestingLane:
     def test_default(self):
         assert _assign_testing_lane({}) == "5C.3"
 
+    def test_authorization(self):
+        assert _assign_testing_lane({"category": "authorization"}) == "5C.8"
+
+    def test_access_control(self):
+        assert _assign_testing_lane({"category": "access-control"}) == "5C.8"
+
+    def test_economic(self):
+        assert _assign_testing_lane({"category": "economic"}) == "5C.5"
+
+    def test_mev(self):
+        assert _assign_testing_lane({"category": "mev"}) == "5C.5"
+
+    def test_incentive(self):
+        assert _assign_testing_lane({"category": "incentive"}) == "5C.5"
+
 
 class TestTriageInvariants:
     def test_discovered_invariants(self):
@@ -278,6 +293,18 @@ class TestTriageInvariants:
         result = triage_invariants({}, invs, {})
         assert len(result) == 1
         assert result[0].source == "manual"
+
+    def test_authorization_routed_to_adversarial(self):
+        invs = {"authorization": [{"id": "Z1", "description": "only owner can pause"}]}
+        result = triage_invariants({}, invs, {})
+        assert len(result) == 1
+        assert result[0].assignedTo == "5C.8"
+
+    def test_economic_routed_to_deep_fuzz(self):
+        invs = {"economic": [{"id": "E1", "description": "no sandwich profit"}]}
+        result = triage_invariants({}, invs, {})
+        assert len(result) == 1
+        assert result[0].assignedTo == "5C.5"
 
     def test_hypotheses(self):
         tm = {"hypotheses": [{"hypothesis": "oracle can be manipulated"}]}
@@ -411,3 +438,121 @@ class TestRunSemiAutomatedTesting:
 
         # Aggregated results present
         assert result.aggregatedResults["existingSuitePassed"] == 50
+
+
+# ── Findings wiring into fuzz campaigns ─────────────────────────────────
+
+
+class TestFindingsWiring:
+    def test_needsFuzz_adds_targets(self, tmp_path):
+        scaffolds = [HandlerScaffold(contract="Vault")]
+        findings = {
+            "items": [
+                {"needsFuzz": True, "location": "Router"},
+                {"needsFuzz": False, "location": "Helper"},
+            ]
+        }
+        result = configure_fuzz_campaigns(
+            tmp_path, {}, scaffolds, findings=findings,
+            output_dir=tmp_path, skip_tools=True,
+        )
+        assert len(result) == 1
+        assert "Router" in result[0].targets
+        assert "Helper" not in result[0].targets
+
+    def test_no_duplicates(self, tmp_path):
+        scaffolds = [HandlerScaffold(contract="Vault")]
+        findings = {
+            "items": [
+                {"needsFuzz": True, "location": "Vault"},
+            ]
+        }
+        result = configure_fuzz_campaigns(
+            tmp_path, {}, scaffolds, findings=findings,
+            output_dir=tmp_path, skip_tools=True,
+        )
+        assert result[0].targets.count("Vault") == 1
+
+    def test_no_findings(self, tmp_path):
+        scaffolds = [HandlerScaffold(contract="Vault")]
+        result = configure_fuzz_campaigns(
+            tmp_path, {}, scaffolds, findings=None,
+            output_dir=tmp_path, skip_tools=True,
+        )
+        assert result[0].targets == ["Vault"]
+
+    def test_orchestrator_passes_findings(self, tmp_path):
+        fp = {
+            "topRiskContracts": [{"name": "Vault", "abi": SAMPLE_ABI}],
+        }
+        findings = {
+            "items": [{"needsFuzz": True, "location": "Pool"}],
+        }
+        result = run_semi_automated_testing(
+            tmp_path, fp, {}, {}, {},
+            findings=findings,
+            output_dir=tmp_path, skip_tools=True,
+        )
+        all_targets = []
+        for c in result.fuzzCampaigns:
+            all_targets.extend(c.targets)
+        assert "Pool" in all_targets
+
+
+# ── DynamicAnalysisResults model ─────────────────────────────────────────
+
+
+class TestDynamicAnalysisResults:
+    def test_defaults(self):
+        from audit_core.models import DynamicAnalysisResults
+        r = DynamicAnalysisResults()
+        assert r.testRuns == []
+        assert r.violations == []
+        assert r.provenProperties == []
+        assert r.notes == ""
+
+    def test_to_dict(self):
+        from audit_core.models import (
+            DynamicAnalysisResults, TestRun, Violation, ProvenProperty,
+        )
+        r = DynamicAnalysisResults(
+            testRuns=[TestRun(method="unit", tool="forge", result="pass")],
+            violations=[Violation(property="x > 0", method="invariant-fuzz", severity="High")],
+            provenProperties=[ProvenProperty(property="solvency", tool="halmos", scope="Vault")],
+            notes="all clear",
+        )
+        d = r.to_dict()
+        assert len(d["testRuns"]) == 1
+        assert d["testRuns"][0]["method"] == "unit"
+        assert len(d["violations"]) == 1
+        assert d["violations"][0]["severity"] == "High"
+        assert len(d["provenProperties"]) == 1
+        assert d["provenProperties"][0]["tool"] == "halmos"
+        assert d["notes"] == "all clear"
+
+    def test_test_run_fields(self):
+        from audit_core.models import TestRun
+        tr = TestRun(
+            method="formal", tool="certora", target="Vault",
+            property="solvency", result="pass",
+            counterexample="", duration="120s", coverage="100%",
+            notes="proven",
+        )
+        assert tr.method == "formal"
+        assert tr.tool == "certora"
+        assert tr.result == "pass"
+
+    def test_violation_fields(self):
+        from audit_core.models import Violation
+        v = Violation(
+            property="totalSupply >= 0", method="stateful-fuzz",
+            tool="echidna", counterexample="deposit(0);withdraw(1)",
+            severity="Critical", findingId="F-001",
+        )
+        assert v.findingId == "F-001"
+        assert v.severity == "Critical"
+
+    def test_proven_property_fields(self):
+        from audit_core.models import ProvenProperty
+        p = ProvenProperty(property="no overflow", tool="halmos", scope="MathLib")
+        assert p.scope == "MathLib"

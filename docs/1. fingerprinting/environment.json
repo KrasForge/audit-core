@@ -1,4 +1,8 @@
 {
+  "meta": {
+    "populatedBy": ["1.1", "1.1.3"],
+    "consumedBy": ["1.2", "1.5"]
+  },
   "framework": "",
   "compilerVersions": [],
   "optimizer": { "enabled": false, "runs": 0 },
@@ -17,6 +21,16 @@
     "zeroCoverage": [],
     "lowBranchCoverage": [],
     "untestedPaths": []
+  },
+  "chainChecks": {
+    "targetChains": [],
+    "evmVersion": "",
+    "push0Risk": false,
+    "blockPropertyUsage": [],
+    "sequencerAware": false,
+    "hardcodedAddresses": [],
+    "gasModelRisks": [],
+    "notes": ""
   },
   "notes": ""
 }

@@ -1,4 +1,8 @@
 {
+  "meta": {
+    "populatedBy": ["1.4"],
+    "consumedBy": ["2.3"]
+  },
   "valueCustody": {
     "direct": [],
     "external": [],

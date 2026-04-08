@@ -1,4 +1,8 @@
 {
+  "meta": {
+    "populatedBy": ["1.4", "1.5"],
+    "consumedBy": ["2.x", "3.x"]
+  },
   "dependencies": [
     {
       "name": "",

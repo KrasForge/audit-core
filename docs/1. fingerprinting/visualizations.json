@@ -1,4 +1,8 @@
 {
+  "meta": {
+    "populatedBy": ["1.7"],
+    "consumedBy": []
+  },
   "callGraphs": [
     {
       "tool": "",

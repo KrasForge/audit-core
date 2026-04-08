@@ -1,4 +1,8 @@
 {
+  "meta": {
+    "populatedBy": ["1.6"],
+    "consumedBy": ["2.1", "2.3"]
+  },
   "previousAudits": [
     {
       "auditor": "",

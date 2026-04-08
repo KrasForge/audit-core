@@ -1,4 +1,8 @@
 {
+  "meta": {
+    "populatedBy": ["1.4"],
+    "consumedBy": ["2.1", "2.2", "2.3"]
+  },
   "actors": [
     {
       "name": "",
