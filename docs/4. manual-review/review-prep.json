@@ -1,0 +1,57 @@
+{
+  "meta": {
+    "id": "review-prep",
+    "description": "Automated pre-computation before manual review. Gathers structured data that every manual review lane consumes.",
+    "populatedBy": ["4A.1", "4A.2", "4A.3", "4A.4", "4A.5"],
+    "consumedBy": ["4B.1", "4B.2", "4B.3", "4B.4", "4B.5", "4B.6", "4B.7", "4C.1", "4C.3", "4C.4", "4C.7", "4C.13"]
+  },
+
+  "transferSites": [
+    {
+      "file": "",
+      "line": 0,
+      "function": "",
+      "transferType": "native-transfer | native-send | low-level-call-value | ERC20-transfer | ERC20-transferFrom | ERC20-safeTransfer | ERC20-safeTransferFrom | mint | burn",
+      "snippet": ""
+    }
+  ],
+
+  "authSurface": [
+    {
+      "file": "",
+      "function": "",
+      "modifiers": [],
+      "stateVarsWritten": []
+    }
+  ],
+
+  "cveScan": [
+    {
+      "package": "",
+      "version": "",
+      "cve": "",
+      "severity": "Critical | High | Medium | Low",
+      "description": "",
+      "source": "npm-audit | osv-scanner | snyk"
+    }
+  ],
+
+  "upgradeChecks": [
+    {
+      "tool": "",
+      "passed": false,
+      "findings": []
+    }
+  ],
+
+  "gasPatterns": [
+    {
+      "file": "",
+      "line": 0,
+      "pattern": "unbounded-loop-over-length | missing-gas-cap | gasleft-usage | push-over-pull-payout | uncapped-array-push | storage-array-delete | hash-collision-risk-encodePacked | tx-origin-usage | timestamp-dependency | selfdestruct | delegatecall",
+      "snippet": ""
+    }
+  ],
+
+  "notes": ""
+}

@@ -11,7 +11,10 @@
       "file": "",
       "function": "",
       "reason": "",
-      "lane": ""
+      "lane": "",
+      "severity": "MAYBE-H | MAYBE-M | MAYBE-L",
+      "hypothesis": "",
+      "riskCluster": ""
     }
   ]
 }

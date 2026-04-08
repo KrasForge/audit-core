@@ -14,6 +14,7 @@ graph TD
         scope["scope.json"]
         prov["provenance.json"]
         tp["target-profile.json"]
+        ca["coverage-analysis.json"]
     end
 
     %% ───────────────────────────────────────
@@ -67,6 +68,7 @@ graph TD
     tri --> B4
     tm --> B4
     as --> B4
+    ca --> B4
     rp --> B5
     inv --> B5
     rp --> B6
