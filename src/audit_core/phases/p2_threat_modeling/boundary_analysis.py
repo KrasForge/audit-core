@@ -35,6 +35,9 @@ _DEFIHACKLABS_CATEGORIES: list[tuple[list[str], str, str]] = [
     (["liquidat"], "liquidation-exploit", "DeFiHackLabs: liquidation manipulation and bad-debt PoCs"),
     (["dex", "swap", "router"], "sandwich-attack", "DeFiHackLabs: sandwich and MEV extraction PoCs"),
     (["emergency", "rescue", "sweep"], "privilege-escalation", "DeFiHackLabs: emergency function misuse PoCs"),
+    (["flash", "flashloan", "borrow"], "flash-loan-manipulation", "DeFiHackLabs: flash loan state manipulation PoCs"),
+    (["transient", "tstore", "tload"], "transient-storage-misuse", "DeFiHackLabs: transient storage reentrancy PoCs"),
+    (["create2", "metamorphic", "factory"], "metamorphic-deploy", "DeFiHackLabs: CREATE2 address collision and metamorphic contract PoCs"),
 ]
 
 
@@ -67,6 +70,11 @@ _SWC_MAPPING: dict[str, tuple[str, str]] = {
     "liquidation-manipulation": ("SWC-105", "Unprotected Ether Withdrawal"),
     "governance-attack": ("SWC-115", "Authorization through tx.origin"),
     "external-dependency": ("SWC-110", "Assert Violation"),
+    "transient-storage-misuse": ("SWC-107", "Reentrancy"),
+    "metamorphic-deploy": ("SWC-124", "Write to Arbitrary Storage Location"),
+    "flash-loan-manipulation": ("SWC-120", "Weak Sources of Randomness from Chain Attributes"),
+    "read-only-reentrancy": ("SWC-107", "Reentrancy"),
+    "dos-griefing": ("SWC-113", "DoS with Failed Call"),
 }
 
 
@@ -174,6 +182,42 @@ _BOUNDARY_RISK_PATTERNS: list[tuple[list[str], str, str, str]] = [
         "Lending protocol dependency",
         "External lending boundary introduces bad-debt or liquidation cascade risk",
         "external-dependency",
+    ),
+    (
+        ["transient", "tstore", "tload"],
+        "Transient storage misuse",
+        "Transient state persists within tx but not across — reentrancy via transient slots",
+        "transient-storage-misuse",
+    ),
+    (
+        ["create2", "factory", "metamorphic"],
+        "Deterministic deploy exploitation",
+        "CREATE2 address pre-computation enables front-running or code replacement",
+        "metamorphic-deploy",
+    ),
+    (
+        ["flash", "flashloan"],
+        "Flash loan attack surface",
+        "Single-tx manipulation of protocol-observable state via borrowed liquidity",
+        "flash-loan-manipulation",
+    ),
+    (
+        ["read-only", "readonly"],
+        "Read-only reentrancy",
+        "View functions report stale state mid-callback that composing protocols rely on",
+        "read-only-reentrancy",
+    ),
+    (
+        ["cross-contract", "cross-function", "composab"],
+        "Cross-contract reentrancy",
+        "Re-entry from Protocol B back into A via a different function during external call",
+        "reentrancy",
+    ),
+    (
+        ["dos", "grief", "unbounded", "gas limit"],
+        "Denial of service / griefing",
+        "Unbounded loops, reverting callbacks, or dust spam exhaust gas or block operations",
+        "dos-griefing",
     ),
 ]
 
@@ -334,7 +378,7 @@ def run_boundary_analysis(
         for key in ("protocol", "date", "auditor", "trustBoundaries",
                      "environmentAssumptions", "reviewQueue", "traceSpecs",
                      "flowSpecs", "specDriftFindings", "privilegeMatrix",
-                     "hypotheses", "notes"):
+                     "hypotheses", "attackTrees", "notes"):
             val = existing_tm.get(key)
             if val is not None:
                 setattr(result, key, val)

@@ -271,6 +271,20 @@ _FLOW_SPECS: dict[str, FlowSpec] = {
         actorPermissions=["pauser / guardian / multisig"],
         edgeCases=["pause griefing", "cannot unpause", "partial vs full pause"],
     ),
+    "flash_loan": FlowSpec(
+        flow="flash loan",
+        preconditions=["pool has sufficient liquidity", "borrower implements callback interface"],
+        stateTransitions=["pool balance reduced then restored", "fee accrued"],
+        postconditions=["pool balance >= pre-loan balance + fee", "no state manipulated by borrower persists incorrectly"],
+        events=["FlashLoan(borrower, token, amount, fee)"],
+        assetMovements=["token: pool → borrower → pool + fee"],
+        actorPermissions=["permissionless"],
+        edgeCases=[
+            "borrow entire pool", "zero-fee flash loan", "reentrancy during callback",
+            "manipulate oracle/price during callback", "manipulate governance votes during callback",
+            "flash-mint token supply spike",
+        ],
+    ),
 }
 
 
@@ -421,6 +435,30 @@ def _extract_invariants(
                 category="accounting",
                 related=["deposit", "redeem", "share-price"],
             ),
+            InvariantEntry(
+                id="acc-round-deposit",
+                description="deposit: shares rounded DOWN (favor vault)",
+                category="accounting",
+                related=["deposit", "convertToShares"],
+            ),
+            InvariantEntry(
+                id="acc-round-withdraw",
+                description="withdraw: assets rounded DOWN (favor vault)",
+                category="accounting",
+                related=["withdraw", "convertToAssets"],
+            ),
+            InvariantEntry(
+                id="acc-round-mint",
+                description="mint: assets rounded UP (favor vault)",
+                category="accounting",
+                related=["mint", "previewMint"],
+            ),
+            InvariantEntry(
+                id="acc-round-redeem",
+                description="redeem: assets rounded DOWN (favor vault)",
+                category="accounting",
+                related=["redeem", "previewRedeem"],
+            ),
         ])
 
     if "lending" in category:
@@ -436,6 +474,12 @@ def _extract_invariants(
                 description="sum(userBorrow) == totalBorrow",
                 category="accounting",
                 related=["borrow", "repay"],
+            ),
+            InvariantEntry(
+                id="acc-round-liquidation",
+                description="liquidation bonus: rounded DOWN (favor protocol)",
+                category="accounting",
+                related=["liquidation", "bonus"],
             ),
         ])
 
@@ -487,6 +531,37 @@ def _extract_invariants(
             category="lifecycle",
             related=["bridge", "receive", "finalize"],
         ))
+
+    # State machine completeness from attack-surface lifecycle states
+    lifecycle_states = threat_model.get("lifecycle", [])
+    if not lifecycle_states:
+        # Also check if passed as part of attack_surface data
+        lifecycle_states = threat_model.get("attackSurface", {}).get("lifecycle", [])
+    for ls in (lifecycle_states if isinstance(lifecycle_states, list) else []):
+        state = ls.get("state", "") if isinstance(ls, dict) else ""
+        entries = ls.get("entryFunctions", []) if isinstance(ls, dict) else []
+        exits = ls.get("exitFunctions", []) if isinstance(ls, dict) else []
+        if state:
+            entries_str = ", ".join(entries[:3]) if entries else "unknown"
+            exits_str = ", ".join(exits[:3]) if exits else "none"
+            lifecycle.append(InvariantEntry(
+                id=f"lc-sm-{state[:20].lower().replace(' ', '-')}",
+                description=f"State '{state}' can only be entered via [{entries_str}] and exited via [{exits_str}]",
+                category="lifecycle",
+                related=[state] + entries[:2] + exits[:2],
+            ))
+    # Terminal state detection
+    terminal = [ls for ls in (lifecycle_states if isinstance(lifecycle_states, list) else [])
+                if isinstance(ls, dict) and not ls.get("exitFunctions")]
+    for ts in terminal:
+        st = ts.get("state", "")
+        if st:
+            lifecycle.append(InvariantEntry(
+                id=f"lc-terminal-{st[:20].lower().replace(' ', '-')}",
+                description=f"Terminal state '{st}' has no exit transitions — verify not reachable by accident",
+                category="lifecycle",
+                related=[st],
+            ))
 
     # Economic invariants
     if any("4626" in e for e in ercs) or "vault" in category:
@@ -588,7 +663,7 @@ def run_spec_reconstruction(
         for key in ("protocol", "date", "auditor", "trustBoundaries",
                      "environmentAssumptions", "riskClusters", "topBugClasses",
                      "reviewQueue", "traceSpecs", "privilegeMatrix",
-                     "hypotheses", "notes"):
+                     "hypotheses", "attackTrees", "notes"):
             val = existing_tm.get(key)
             if val is not None:
                 setattr(result, key, val)

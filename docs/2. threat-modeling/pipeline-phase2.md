@@ -16,28 +16,28 @@ graph TD
 
     subgraph "2.1 Threat Modeling"
         S2_1["2.1 Threat Modeling"]
-        S2_1_1["2.1.1 Trust Boundaries"]
-        S2_1_2["2.1.2 Boundary Analysis"]
-        S2_1_3["2.1.3 Environment Assumptions"]
+        S2_1_1["2.1.1 Trust Boundaries<br/><small>+ L2/chain, transient, CREATE2</small>"]
+        S2_1_2["2.1.2 Boundary Analysis<br/><small>+ flash loan, read-only reentr, DoS</small>"]
+        S2_1_3["2.1.3 Environment Assumptions<br/><small>+ chainChecks, EIP-1153, PUSH0</small>"]
         S2_1_4["2.1.4 Tooling Selection"]
         S2_1_1 --> S2_1_2 --> S2_1_3
         S2_1_4 -.->|supports| S2_1_1
     end
 
     subgraph "2.2 Review Planning"
-        S2_2["2.2 Review Planning & Prioritization"]
+        S2_2["2.2 Review Planning & Prioritization<br/><small>+ DoS/griefing vectors</small>"]
         S2_2_q["reviewQueue[], traceSpecs[]"]
         S2_2 --> S2_2_q
     end
 
     subgraph "2.3 Spec Reconstruction"
-        S2_3["2.3 Spec Reconstruction"]
+        S2_3["2.3 Spec Reconstruction<br/><small>+ flash loan, rounding, state machine</small>"]
         S2_3_inv["flowSpecs[], specDriftFindings[]"]
         S2_3 --> S2_3_inv
     end
 
     subgraph "2.4 Aggregation"
-        S2_4["2.4 Threat Modeling Outputs"]
+        S2_4["2.4 Threat Modeling Outputs<br/><small>+ escalation paths, accumulation</small>"]
         tm["threat-model.json"]
         inv["invariants.json"]
         S2_4 --> tm
