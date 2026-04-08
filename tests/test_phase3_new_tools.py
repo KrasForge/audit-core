@@ -465,7 +465,7 @@ class TestClassifyDasp10:
         assert classify_dasp10("REENTRANCY-ETH") == "DASP-1: Reentrancy"
 
     def test_all_categories_covered(self):
-        assert len(_DASP_10) == 9  # 1-9, 10 is catch-all
+        assert len(_DASP_10) == 13  # DASP 1-9 + DeFi 1-4
 
 
 class TestIngestSarifRuns:

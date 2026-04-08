@@ -1,4 +1,8 @@
 {
+  "meta": {
+    "populatedBy": ["3.1.1", "3.1.2", "3.1.3", "3.1.4"],
+    "consumedBy": ["3.2"]
+  },
   "runs": [
     {
       "tool": "",
@@ -16,6 +20,18 @@
       ]
     }
   ],
-  "customRuleSets": [],
+  "customRuleSets": [
+    {
+      "category": "",
+      "reason": ""
+    }
+  ],
+  "toolAvailability": [
+    {
+      "tool": "",
+      "available": true,
+      "version": ""
+    }
+  ],
   "notes": ""
 }

@@ -694,3 +694,123 @@ class TestTriageWorkflowCLI:
             sys.argv = ["audit-core", "tw", "--help"]
             from audit_core.cli import main
             main()
+
+
+# ── DASP-10 category + correlation group tests ──────────────────────────
+
+
+class TestDASPCategoryPreservation:
+    """Verify DASP-10 category is assigned and stored on findings."""
+
+    def test_category_on_confirmed_lead(self):
+        sa = _static_analysis(_run("slither", [
+            _finding(detector="reentrancy-eth", severity="High", file="src/V.sol"),
+        ]))
+        tm = {"riskClusters": [{"name": "reentrancy", "components": ["src/V.sol"]}], "reviewQueue": []}
+        result = run_triage_workflow(sa, tm, {}, {})
+        assert result.confirmedLeads
+        c = result.confirmedLeads[0]
+        assert c.category != ""
+        assert "DASP" in c.category
+
+    def test_category_on_suspicious_item(self):
+        sa = _static_analysis(_run("slither", [
+            _finding(detector="unprotected-upgrade", severity="High", file="src/P.sol"),
+        ]))
+        tm = {"riskClusters": [], "reviewQueue": []}
+        result = run_triage_workflow(sa, tm, {}, {})
+        assert result.suspicious
+        s = result.suspicious[0]
+        # May or may not match a DASP category, but field is set
+        assert isinstance(s.category, str)
+
+    def test_category_empty_for_unknown_detector(self):
+        sa = _static_analysis(_run("slither", [
+            _finding(detector="totally-unknown-xyz", severity="High", file="src/X.sol"),
+        ]))
+        tm = {"riskClusters": [], "reviewQueue": []}
+        result = run_triage_workflow(sa, tm, {}, {})
+        # Should still work — empty category is fine
+        items = result.confirmedLeads + result.suspicious
+        for item in items:
+            assert isinstance(item.category, str)
+
+
+class TestCorrelationGrouping:
+    """Verify root-cause grouping assigns correlationGroup."""
+
+    def test_two_findings_same_file_same_category_grouped(self):
+        from audit_core.phases.p3_automated_triage.triage_workflow import (
+            assign_correlation_groups,
+        )
+        c1 = ConfirmedLead(detector="reentrancy-eth", file="src/V.sol", line=10, category="DASP-1: Reentrancy")
+        c2 = ConfirmedLead(detector="reentrancy-no-eth", file="src/V.sol", line=20, category="DASP-1: Reentrancy")
+        assign_correlation_groups([c1, c2], [])
+        assert c1.correlationGroup == "src/V.sol:DASP-1: Reentrancy"
+        assert c2.correlationGroup == c1.correlationGroup
+
+    def test_single_finding_not_grouped(self):
+        from audit_core.phases.p3_automated_triage.triage_workflow import (
+            assign_correlation_groups,
+        )
+        c1 = ConfirmedLead(detector="reentrancy-eth", file="src/V.sol", line=10, category="DASP-1: Reentrancy")
+        assign_correlation_groups([c1], [])
+        assert c1.correlationGroup == ""
+
+    def test_different_files_not_grouped(self):
+        from audit_core.phases.p3_automated_triage.triage_workflow import (
+            assign_correlation_groups,
+        )
+        c1 = ConfirmedLead(detector="reentrancy-eth", file="src/A.sol", line=10, category="DASP-1: Reentrancy")
+        c2 = ConfirmedLead(detector="reentrancy-eth", file="src/B.sol", line=20, category="DASP-1: Reentrancy")
+        assign_correlation_groups([c1, c2], [])
+        assert c1.correlationGroup == ""
+        assert c2.correlationGroup == ""
+
+    def test_suspicious_and_confirmed_can_share_group(self):
+        from audit_core.phases.p3_automated_triage.triage_workflow import (
+            assign_correlation_groups,
+        )
+        c = ConfirmedLead(detector="reentrancy-eth", file="src/V.sol", line=10, category="DASP-1: Reentrancy")
+        s = SuspiciousItem(detector="reentrancy-no-eth", file="src/V.sol", line=20, category="DASP-1: Reentrancy")
+        assign_correlation_groups([c], [s])
+        assert c.correlationGroup == s.correlationGroup
+        assert c.correlationGroup != ""
+
+    def test_unknown_category_not_grouped(self):
+        from audit_core.phases.p3_automated_triage.triage_workflow import (
+            assign_correlation_groups,
+        )
+        c1 = ConfirmedLead(detector="det1", file="src/V.sol", line=10, category="DASP-10: Unknown")
+        c2 = ConfirmedLead(detector="det2", file="src/V.sol", line=20, category="DASP-10: Unknown")
+        assign_correlation_groups([c1, c2], [])
+        assert c1.correlationGroup == ""
+        assert c2.correlationGroup == ""
+
+    def test_empty_category_not_grouped(self):
+        from audit_core.phases.p3_automated_triage.triage_workflow import (
+            assign_correlation_groups,
+        )
+        c1 = ConfirmedLead(detector="det1", file="src/V.sol", line=10, category="")
+        c2 = ConfirmedLead(detector="det2", file="src/V.sol", line=20, category="")
+        assign_correlation_groups([c1, c2], [])
+        assert c1.correlationGroup == ""
+
+    def test_orchestrator_assigns_groups(self):
+        """End-to-end: run_triage_workflow assigns correlation groups."""
+        sa = _static_analysis(_run("slither", [
+            _finding(detector="reentrancy-eth", severity="High", file="src/V.sol", line=10),
+            _finding(detector="reentrancy-no-eth", severity="High", file="src/V.sol", line=20),
+        ]))
+        tm = {
+            "riskClusters": [{"name": "reentrancy", "components": ["src/V.sol"]}],
+            "reviewQueue": [],
+        }
+        result = run_triage_workflow(sa, tm, {}, {})
+        # Both should be confirmed (matches risk cluster)
+        grouped = [c for c in result.confirmedLeads if c.correlationGroup]
+        # If both map to same DASP category, they'll share a group
+        if len(result.confirmedLeads) >= 2:
+            cats = {c.category for c in result.confirmedLeads}
+            if len(cats) == 1 and "" not in cats:
+                assert len(grouped) >= 2

@@ -121,6 +121,92 @@ def _generate_hypotheses(
 
     return hypotheses
 
+def _generate_escalation_paths(
+    privilege_matrix: list[PrivilegeMatrixEntry],
+) -> list[Hypothesis]:
+    """Chain privilege matrix entries into multi-step escalation hypotheses."""
+    hypotheses: list[Hypothesis] = []
+    stealers = [pm for pm in privilege_matrix if pm.canSteal]
+    freezers = [pm for pm in privilege_matrix if pm.canFreeze]
+    brickers = [pm for pm in privilege_matrix if pm.canBrick]
+
+    # Instant steal without timelock
+    for s in stealers:
+        if not s.timelocked:
+            hypotheses.append(Hypothesis(
+                hypothesis=f"Compromised {s.actor} calls {s.function}() to extract value — no timelock delay",
+                riskCluster="privilege-escalation",
+                testStrategy="verify timelock enforcement + multisig requirement",
+            ))
+
+    # Freeze-then-drain: pause blocks users, then admin drains
+    for f in freezers:
+        for s in stealers:
+            if f.actor == s.actor and f.function != s.function:
+                hypotheses.append(Hypothesis(
+                    hypothesis=f"{f.actor} calls {f.function}() then {s.function}() — freeze-then-drain",
+                    riskCluster="privilege-escalation",
+                    testStrategy="check if pause blocks admin extraction or only user actions",
+                ))
+                break  # one per actor pair
+
+    # Drain-then-brick: steal then destroy evidence
+    for s in stealers:
+        for b in brickers:
+            if s.actor == b.actor and s.function != b.function:
+                hypotheses.append(Hypothesis(
+                    hypothesis=f"{s.actor} calls {s.function}() then {b.function}() — drain then destroy evidence",
+                    riskCluster="privilege-escalation",
+                    testStrategy="verify brick function cannot be called after value extraction",
+                ))
+                break  # one per actor pair
+
+    return hypotheses
+
+
+def _generate_accumulation_hypotheses(
+    value_flow: dict,
+    existing_tm: dict,
+) -> list[Hypothesis]:
+    """Generate hypotheses for attacks that work via accumulation over time."""
+    hypotheses: list[Hypothesis] = []
+
+    fee_points = value_flow.get("feeExtractionPoints", [])
+    if fee_points:
+        hypotheses.append(Hypothesis(
+            hypothesis="Can repeated small fee extractions accumulate to drain protocol over N epochs?",
+            riskCluster="accumulation-attack",
+            testStrategy="run N iterations of fee accrual, check invariant drift",
+        ))
+
+    rounding = value_flow.get("roundingStrategy", {})
+    if rounding.get("sensitivePaths"):
+        hypotheses.append(Hypothesis(
+            hypothesis="Do accumulated rounding errors across many deposit/withdraw cycles exceed materiality threshold?",
+            riskCluster="accumulation-attack",
+            testStrategy="fuzz N sequential deposit+withdraw with varying amounts, check cumulative error",
+        ))
+
+    custody = value_flow.get("valueCustody", {})
+    if custody.get("direct"):
+        hypotheses.append(Hypothesis(
+            hypothesis="Can repeated small donations shift share price to extract from other depositors?",
+            riskCluster="accumulation-attack",
+            testStrategy="simulate N small donations + withdrawals, track share price drift",
+        ))
+
+    env_assumptions = existing_tm.get("environmentAssumptions", [])
+    for ea in env_assumptions:
+        assumption = ea.get("assumption", "") if isinstance(ea, dict) else ""
+        if "interest" in assumption.lower() or "accrual" in assumption.lower():
+            hypotheses.append(Hypothesis(
+                hypothesis="Can interest rate manipulation over many blocks accumulate to meaningful debt inflation?",
+                riskCluster="accumulation-attack",
+                testStrategy="simulate N blocks of interest accrual with adversarial rate changes",
+            ))
+            break
+
+    return hypotheses
 
 # ── orchestrator ────────────────────────────────────────────────────────────
 
@@ -130,6 +216,7 @@ def run_threat_outputs(
     existing_tm: dict,
     *,
     output_dir: Path | None = None,
+    value_flow: dict | None = None,
 ) -> ThreatModel:
     """Phase 2.4 — threat modeling outputs.
 
@@ -146,6 +233,18 @@ def run_threat_outputs(
     drift_findings = existing_tm.get("specDriftFindings", [])
 
     hypotheses = _generate_hypotheses(risk_clusters, bug_classes, drift_findings)
+
+    # Escalation paths from privilege matrix
+    escalation = _generate_escalation_paths(privilege_matrix)
+    hypotheses.extend(escalation)
+    _log(f"escalation path hypotheses: {len(escalation)}")
+
+    # Accumulation attack hypotheses
+    vf = value_flow or {}
+    accumulation = _generate_accumulation_hypotheses(vf, existing_tm)
+    hypotheses.extend(accumulation)
+    _log(f"accumulation hypotheses: {len(accumulation)}")
+
     _log(f"hypotheses: {len(hypotheses)}")
 
     result = ThreatModel(
@@ -158,7 +257,7 @@ def run_threat_outputs(
         for key in ("protocol", "date", "auditor", "trustBoundaries",
                      "environmentAssumptions", "riskClusters", "topBugClasses",
                      "reviewQueue", "traceSpecs", "flowSpecs",
-                     "specDriftFindings", "notes"):
+                     "specDriftFindings", "attackTrees", "notes"):
             val = existing_tm.get(key)
             if val is not None:
                 setattr(result, key, val)

@@ -472,3 +472,105 @@ class TestTriageOutputCLI:
             sys.argv = ["audit-core", "tout", "--help"]
             from audit_core.cli import main
             main()
+
+
+# ── per-detector hit rate tests ──────────────────────────────────────────
+
+
+class TestDetectorHitRates:
+    """Tests for detectorHitRates in compute_stats."""
+
+    def test_single_detector_confirmed(self):
+        t = _triage_obj(
+            confirmed=[_confirmed(detector="reentrancy-eth")],
+        )
+        stats = compute_stats(t)
+        hr = stats["detectorHitRates"]
+        assert "reentrancy-eth" in hr
+        assert hr["reentrancy-eth"]["confirmed"] == 1
+        assert hr["reentrancy-eth"]["suspicious"] == 0
+        assert hr["reentrancy-eth"]["dismissed"] == 0
+        assert hr["reentrancy-eth"]["total"] == 1
+        assert hr["reentrancy-eth"]["precision"] == 100.0
+
+    def test_single_detector_dismissed(self):
+        t = _triage_obj(
+            dismissed=[_dismissed(detector="constant-function-asm")],
+        )
+        stats = compute_stats(t)
+        hr = stats["detectorHitRates"]
+        assert "constant-function-asm" in hr
+        assert hr["constant-function-asm"]["precision"] == 0.0
+
+    def test_mixed_detectors(self):
+        t = _triage_obj(
+            confirmed=[_confirmed(detector="reentrancy-eth")],
+            suspicious=[_suspicious(detector="reentrancy-eth")],
+            dismissed=[_dismissed(detector="reentrancy-eth")],
+        )
+        stats = compute_stats(t)
+        hr = stats["detectorHitRates"]
+        det = hr["reentrancy-eth"]
+        assert det["confirmed"] == 1
+        assert det["suspicious"] == 1
+        assert det["dismissed"] == 1
+        assert det["total"] == 3
+        assert det["precision"] == round(1 / 3 * 100, 1)
+
+    def test_multiple_detectors(self):
+        t = _triage_obj(
+            confirmed=[
+                _confirmed(detector="reentrancy-eth"),
+                _confirmed(detector="unprotected-upgrade"),
+            ],
+            dismissed=[_dismissed(detector="reentrancy-eth")],
+        )
+        stats = compute_stats(t)
+        hr = stats["detectorHitRates"]
+        assert len(hr) == 2
+        assert hr["reentrancy-eth"]["precision"] == 50.0
+        assert hr["unprotected-upgrade"]["precision"] == 100.0
+
+    def test_empty_triage_no_hit_rates(self):
+        t = _triage_obj()
+        stats = compute_stats(t)
+        assert stats["detectorHitRates"] == {}
+
+    def test_hit_rates_in_summary_report(self):
+        t = _triage_obj(
+            confirmed=[_confirmed(detector="reentrancy-eth")],
+            dismissed=[_dismissed(detector="reentrancy-eth")],
+        )
+        stats = compute_stats(t)
+        report = generate_summary_report(t, stats)
+        assert "Per-Detector Hit Rates" in report
+        assert "reentrancy-eth" in report
+        assert "Precision" in report
+
+
+class TestCategoryConfidenceInReport:
+    """Tests for category/confidence display in summary report."""
+
+    def test_category_shown_in_confirmed(self):
+        t = _triage_obj(
+            confirmed=[{**_confirmed(), "category": "DASP-1: Reentrancy", "confidence": 0.45, "correlationGroup": ""}],
+        )
+        stats = compute_stats(t)
+        report = generate_summary_report(t, stats)
+        assert "DASP-1: Reentrancy" in report
+
+    def test_confidence_shown_in_confirmed(self):
+        t = _triage_obj(
+            confirmed=[{**_confirmed(), "category": "", "confidence": 0.73, "correlationGroup": ""}],
+        )
+        stats = compute_stats(t)
+        report = generate_summary_report(t, stats)
+        assert "0.73" in report
+
+    def test_no_confidence_when_zero(self):
+        t = _triage_obj(
+            confirmed=[{**_confirmed(), "category": "", "confidence": 0.0, "correlationGroup": ""}],
+        )
+        stats = compute_stats(t)
+        report = generate_summary_report(t, stats)
+        assert "confidence" not in report.lower() or "0.0" not in report

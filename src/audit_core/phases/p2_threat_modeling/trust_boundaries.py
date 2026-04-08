@@ -144,6 +144,82 @@ def _boundaries_from_fingerprint(fingerprint: dict) -> list[TrustBoundary]:
     return results
 
 
+def _boundaries_from_chain_checks(fingerprint: dict) -> list[TrustBoundary]:
+    """Extract boundaries from Phase 1 chainChecks and unusual patterns."""
+    results: list[TrustBoundary] = []
+
+    cc = fingerprint.get("chainChecks", {})
+    if cc:
+        if cc.get("push0Risk"):
+            results.append(TrustBoundary(
+                name="Compiler ↔ chain EVM version",
+                crossingData="PUSH0 opcode used but target chain may not support it",
+                assumptions=["Target chain supports PUSH0 (EIP-3855)"],
+                riskLevel="high",
+            ))
+        if cc.get("sequencerAware"):
+            results.append(TrustBoundary(
+                name="Sequencer ↔ transaction ordering",
+                crossingData="Protocol depends on L2 sequencer for tx ordering and liveness",
+                assumptions=["Sequencer is honest and available"],
+                riskLevel="high",
+            ))
+        chains = cc.get("targetChains", [])
+        if len(chains) > 1:
+            results.append(TrustBoundary(
+                name="Protocol ↔ multi-chain EVM divergence",
+                crossingData=f"Deployed across {', '.join(chains[:5])} with potentially different EVM behaviour",
+                assumptions=["All target chains have identical opcode behaviour"],
+                riskLevel="medium",
+            ))
+        if cc.get("gasModelRisks"):
+            results.append(TrustBoundary(
+                name="Protocol ↔ chain gas model",
+                crossingData="Gas-dependent logic may behave differently across chains",
+                assumptions=[f"Gas model: {r}" for r in cc["gasModelRisks"][:3]],
+                riskLevel="medium",
+            ))
+
+    # Transient storage (EIP-1153)
+    unusual = fingerprint.get("unusualPatterns", [])
+    if any("tload" in p.lower() or "tstore" in p.lower() or "transient" in p.lower()
+           for p in unusual):
+        results.append(TrustBoundary(
+            name="Transient storage ↔ persistent state",
+            crossingData="EIP-1153 transient storage used alongside persistent storage",
+            assumptions=[
+                "TSTORE clears at transaction end",
+                "try/catch does not clear transient storage on revert",
+                "Transient slots not shared across unrelated calls",
+            ],
+            riskLevel="high",
+        ))
+
+    # CREATE2 / factory / metamorphic
+    creates = sum(
+        sf.get("creates", 0) for sf in fingerprint.get("structuralFingerprints", [])
+    )
+    has_create2 = any("create2" in p.lower() for p in unusual)
+    has_metamorphic = any("metamorphic" in p.lower() for p in unusual)
+
+    if has_create2 or creates > 0:
+        results.append(TrustBoundary(
+            name="Factory ↔ deployed child",
+            crossingData="CREATE2 or factory pattern deploys child contracts with deterministic addresses",
+            assumptions=["Deployed bytecode matches expected", "Deploy access control is enforced"],
+            riskLevel="medium",
+        ))
+    if has_metamorphic:
+        results.append(TrustBoundary(
+            name="CREATE2 ↔ code replacement (metamorphic)",
+            crossingData="Metamorphic pattern: SELFDESTRUCT + CREATE2 redeployment replaces code at same address",
+            assumptions=["Code at address is immutable after deployment"],
+            riskLevel="high",
+        ))
+
+    return results
+
+
 def _boundaries_from_attack_surface(attack_surface: dict) -> list[TrustBoundary]:
     """Extract boundaries from dependencies and async boundaries."""
     results: list[TrustBoundary] = []
@@ -204,6 +280,7 @@ def run_trust_boundaries(
     boundaries: list[TrustBoundary] = []
     boundaries.extend(_boundaries_from_actors(actors))
     boundaries.extend(_boundaries_from_fingerprint(fingerprint))
+    boundaries.extend(_boundaries_from_chain_checks(fingerprint))
     boundaries.extend(_boundaries_from_attack_surface(attack_surface))
     boundaries = _dedup_boundaries(boundaries)
 
@@ -216,7 +293,7 @@ def run_trust_boundaries(
         for key in ("protocol", "date", "auditor", "environmentAssumptions",
                      "riskClusters", "topBugClasses", "reviewQueue",
                      "traceSpecs", "flowSpecs", "specDriftFindings",
-                     "privilegeMatrix", "hypotheses", "notes"):
+                     "privilegeMatrix", "hypotheses", "attackTrees", "notes"):
             val = existing_tm.get(key)
             if val is not None:
                 setattr(result, key, val)

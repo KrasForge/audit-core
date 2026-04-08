@@ -9,9 +9,11 @@ description = "Web3 security automation framework"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
+dependencies = ["mcp>=1.0.0"]
 
 [project.scripts]
 audit-core = "audit_core.cli:main"
+audit-core-mcp = "audit_core.mcp_server:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/audit_core"]

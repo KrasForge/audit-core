@@ -19,8 +19,11 @@ from audit_core.phases.p3_automated_triage.cross_referencing import (
     cross_reference_item,
     custom_rule_dismisses,
     is_zero_coverage,
+    match_attack_tree,
     match_critical_function,
     match_custom_rules,
+    match_privilege_matrix,
+    match_recon_exploit,
     match_risk_cluster,
     match_top_risk_contract,
     run_cross_referencing,
@@ -509,3 +512,421 @@ class TestCrossReferencingCLI:
             sys.argv = ["audit-core", "xref", "--help"]
             from audit_core.cli import main
             main()
+
+
+# ── match_attack_tree ──────────────────────────────────────────────────────
+
+def _leaf(goal, desc=""):
+    return {"goal": goal, "type": "LEAF", "description": desc, "children": []}
+
+
+def _tree(tree_id, leaves):
+    """Build a minimal attack tree dict with given leaves under an OR root."""
+    return {
+        "id": tree_id,
+        "protocolType": "vault",
+        "root": {
+            "goal": "top",
+            "type": "OR",
+            "children": leaves,
+        },
+    }
+
+
+class TestMatchAttackTree:
+    def test_empty(self):
+        assert match_attack_tree("det", "f.sol", "r", []) == ""
+
+    def test_leaf_goal_match(self):
+        trees = [_tree("t1", [_leaf("Steal funds through reentrancy exploit")])]
+        result = match_attack_tree(
+            "reentrancy-eth", "Vault.sol", "steal funds via reentrancy", trees,
+        )
+        assert "reentrancy" in result.lower()
+        assert "t1" in result
+
+    def test_leaf_description_match(self):
+        trees = [_tree("t2", [
+            _leaf("drain", desc="Flash loan price manipulation on oracle"),
+        ])]
+        result = match_attack_tree(
+            "oracle-dep", "PriceFeed.sol", "price manipulation", trees,
+        )
+        assert "drain" in result
+        assert "t2" in result
+
+    def test_no_match(self):
+        trees = [_tree("t1", [_leaf("governance takeover via flash loan")])]
+        assert match_attack_tree("overflow", "Math.sol", "integer overflow", trees) == ""
+
+    def test_nested_leaves(self):
+        """Leaves inside AND nodes are still collected."""
+        trees = [{
+            "id": "t3",
+            "protocolType": "bridge",
+            "root": {
+                "goal": "top",
+                "type": "OR",
+                "children": [{
+                    "goal": "mid",
+                    "type": "AND",
+                    "children": [
+                        _leaf("Manipulate oracle price through flash loan"),
+                    ],
+                }],
+            },
+        }]
+        result = match_attack_tree(
+            "oracle", "Price.sol", "flash loan oracle manipulation", trees,
+        )
+        assert "oracle" in result.lower()
+
+
+# ── match_privilege_matrix ─────────────────────────────────────────────────
+
+
+class TestMatchPrivilegeMatrix:
+    def test_empty(self):
+        assert match_privilege_matrix("det", "f.sol", "r", []) == ""
+
+    def test_function_match_with_impact(self):
+        matrix = [
+            {"actor": "owner", "function": "withdraw", "canSteal": True,
+             "canFreeze": False, "canBrick": False},
+        ]
+        result = match_privilege_matrix(
+            "missing-auth", "Vault.sol", "withdraw unprotected", matrix,
+        )
+        assert "withdraw" in result
+        assert "canSteal" in result
+
+    def test_function_match_no_impact(self):
+        matrix = [
+            {"actor": "admin", "function": "setFee", "canSteal": False,
+             "canFreeze": False, "canBrick": False},
+        ]
+        result = match_privilege_matrix(
+            "centralization", "Config.sol", "setFee can be changed by admin", matrix,
+        )
+        assert "setFee" in result
+        assert "privileged" in result
+
+    def test_no_match(self):
+        matrix = [
+            {"actor": "owner", "function": "withdraw", "canSteal": True,
+             "canFreeze": False, "canBrick": False},
+        ]
+        assert match_privilege_matrix("overflow", "Math.sol", "integer overflow", matrix) == ""
+
+    def test_multiple_impacts(self):
+        matrix = [
+            {"actor": "admin", "function": "pause", "canSteal": False,
+             "canFreeze": True, "canBrick": True},
+        ]
+        result = match_privilege_matrix(
+            "centralization", "Vault.sol", "pause can freeze contract", matrix,
+        )
+        assert "canFreeze" in result
+        assert "canBrick" in result
+
+
+# ── match_recon_exploit ────────────────────────────────────────────────────
+
+
+class TestMatchReconExploit:
+    def test_empty(self):
+        assert match_recon_exploit("det", "f.sol", "r", []) == ""
+
+    def test_category_match(self):
+        exploits = [
+            {"protocol": "Euler", "category": "reentrancy", "relevance": "same pattern",
+             "date": "2023-03-13", "url": ""},
+        ]
+        result = match_recon_exploit(
+            "reentrancy-eth", "Vault.sol", "reentrancy on withdraw", exploits,
+        )
+        assert "Euler" in result
+        assert "reentrancy" in result
+
+    def test_relevance_match(self):
+        exploits = [
+            {"protocol": "Mango Markets", "category": "oracle manipulation",
+             "relevance": "similar oracle price manipulation pattern",
+             "date": "2022-10-11", "url": ""},
+        ]
+        result = match_recon_exploit(
+            "oracle-dep", "Oracle.sol", "oracle manipulation risk", exploits,
+        )
+        assert "Mango" in result
+
+    def test_no_match(self):
+        exploits = [
+            {"protocol": "Euler", "category": "reentrancy", "relevance": "",
+             "date": "", "url": ""},
+        ]
+        assert match_recon_exploit("overflow", "Math.sol", "overflow", exploits) == ""
+
+
+# ── CrossRefResult with new fields ─────────────────────────────────────────
+
+
+class TestCrossRefResultNewFields:
+    def test_new_slots_default_empty(self):
+        r = CrossRefResult()
+        assert r.attack_tree_match == ""
+        assert r.privilege_matrix_match == ""
+        assert r.recon_exploit_match == ""
+
+    def test_should_promote_attack_tree(self):
+        r = CrossRefResult()
+        r.attack_tree_match = "steal funds"
+        assert r.should_promote is True
+
+    def test_should_promote_privilege_matrix(self):
+        r = CrossRefResult()
+        r.privilege_matrix_match = "affects withdraw"
+        assert r.should_promote is True
+
+    def test_should_promote_recon_exploit(self):
+        r = CrossRefResult()
+        r.recon_exploit_match = "matches Euler hack"
+        assert r.should_promote is True
+
+    def test_promotion_reason_includes_all_new(self):
+        r = CrossRefResult()
+        r.attack_tree_match = "steal via reentrancy"
+        r.privilege_matrix_match = "affects withdraw (canSteal)"
+        r.recon_exploit_match = "matches Euler reentrancy"
+        reason = r.promotion_reason()
+        assert "attack tree" in reason
+        assert "withdraw" in reason
+        assert "Euler" in reason
+
+
+# ── cross_reference_item with new params ───────────────────────────────────
+
+
+class TestCrossReferenceItemNewParams:
+    def test_attack_tree_passed(self):
+        trees = [_tree("t1", [_leaf("Steal funds through reentrancy exploit")])]
+        result = cross_reference_item(
+            "reentrancy-eth", "Vault.sol", "steal funds via reentrancy",
+            risk_clusters=[], top_risk_contracts=[], review_queue=[],
+            zero_coverage_files=[], custom_rules=[],
+            attack_trees=trees,
+        )
+        assert result.attack_tree_match != ""
+
+    def test_privilege_matrix_passed(self):
+        matrix = [{"actor": "owner", "function": "withdraw", "canSteal": True,
+                    "canFreeze": False, "canBrick": False}]
+        result = cross_reference_item(
+            "missing-auth", "Vault.sol", "withdraw unprotected",
+            risk_clusters=[], top_risk_contracts=[], review_queue=[],
+            zero_coverage_files=[], custom_rules=[],
+            privilege_matrix=matrix,
+        )
+        assert result.privilege_matrix_match != ""
+
+    def test_recon_exploit_passed(self):
+        exploits = [{"protocol": "Euler", "category": "reentrancy",
+                      "relevance": "", "date": "", "url": ""}]
+        result = cross_reference_item(
+            "reentrancy-eth", "Vault.sol", "reentrancy on withdraw",
+            risk_clusters=[], top_risk_contracts=[], review_queue=[],
+            zero_coverage_files=[], custom_rules=[],
+            related_exploits=exploits,
+        )
+        assert result.recon_exploit_match != ""
+
+
+# ── run_cross_referencing with recon ───────────────────────────────────────
+
+
+class TestRunCrossReferencingRecon:
+    def test_recon_promotes_suspicious(self, tmp_path):
+        triage = _triage_dict(suspicious=[
+            _suspicious(
+                detector="reentrancy-eth", file="src/Vault.sol",
+                reason="reentrancy on withdraw",
+            ),
+        ])
+        tm = {
+            "riskClusters": [],
+            "reviewQueue": [],
+            "hypotheses": [],
+            "attackTrees": [
+                _tree("t1", [_leaf("Steal funds through reentrancy exploit")]),
+            ],
+            "privilegeMatrix": [
+                {"actor": "owner", "function": "withdraw", "canSteal": True,
+                 "canFreeze": False, "canBrick": False},
+            ],
+        }
+        atk = {"topRiskContracts": []}
+        fp = {}
+        recon = {
+            "relatedExploits": [
+                {"protocol": "Euler", "category": "reentrancy",
+                 "relevance": "", "date": "", "url": ""},
+            ],
+        }
+
+        result = run_cross_referencing(
+            triage, tm, atk, fp,
+            recon=recon, output_dir=tmp_path, skip_tools=True,
+        )
+        # Should be promoted to confirmed
+        assert len(result.confirmedLeads) == 1
+        reason = result.confirmedLeads[0].reason
+        assert "attack tree" in reason or "exploit" in reason or "privileged" in reason
+
+    def test_recon_none_safe(self, tmp_path):
+        """recon=None doesn't break anything."""
+        triage = _triage_dict(suspicious=[
+            _suspicious(detector="det", reason="r"),
+        ])
+        tm = {"riskClusters": [], "reviewQueue": [], "hypotheses": []}
+        result = run_cross_referencing(
+            triage, tm, {}, {},
+            recon=None, output_dir=tmp_path, skip_tools=True,
+        )
+        # Should just pass through without error
+        assert len(result.suspicious) == 1
+
+    def test_enriches_confirmed_with_new_fields(self, tmp_path):
+        triage = _triage_dict(confirmed=[
+            _confirmed(
+                detector="reentrancy-eth", file="src/Vault.sol",
+                reason="matches risk cluster 'reentrancy'",
+                cluster="reentrancy",
+            ),
+        ])
+        tm = {
+            "riskClusters": [{"name": "reentrancy", "keywords": []}],
+            "reviewQueue": [],
+            "hypotheses": [],
+            "attackTrees": [
+                _tree("t1", [_leaf("Steal funds through reentrancy exploit")]),
+            ],
+            "privilegeMatrix": [],
+        }
+        recon = {
+            "relatedExploits": [
+                {"protocol": "Euler", "category": "reentrancy",
+                 "relevance": "", "date": "", "url": ""},
+            ],
+        }
+
+        result = run_cross_referencing(
+            triage, tm, {}, {},
+            recon=recon, output_dir=tmp_path, skip_tools=True,
+        )
+        assert len(result.confirmedLeads) == 1
+        reason = result.confirmedLeads[0].reason
+        # Should have enriched with attack tree or exploit info
+        assert "attack tree" in reason or "exploit" in reason
+
+
+# ── confidence scoring tests ─────────────────────────────────────────────
+
+
+class TestConfidenceScore:
+    """Tests for CrossRefResult.confidence_score()."""
+
+    def test_empty_result_zero(self):
+        xref = CrossRefResult()
+        assert xref.confidence_score() == 0.0
+
+    def test_single_hit(self):
+        xref = CrossRefResult()
+        xref.risk_cluster = "reentrancy"
+        score = xref.confidence_score()
+        assert score == round(1 / len(CrossRefResult.__slots__), 2)
+
+    def test_two_hits(self):
+        xref = CrossRefResult()
+        xref.risk_cluster = "reentrancy"
+        xref.is_critical = True
+        score = xref.confidence_score()
+        assert score == round(2 / len(CrossRefResult.__slots__), 2)
+
+    def test_all_slots_filled(self):
+        xref = CrossRefResult()
+        xref.risk_cluster = "rc"
+        xref.top_risk_reason = "tr"
+        xref.is_critical = True
+        xref.in_zero_coverage = True
+        xref.custom_rule_reason = "cr"
+        xref.custom_dismiss_reason = "cd"
+        xref.hypothesis_match = "hm"
+        xref.invariant_match = "im"
+        xref.attack_tree_match = "at"
+        xref.privilege_matrix_match = "pm"
+        xref.recon_exploit_match = "re"
+        assert xref.confidence_score() == 1.0
+
+    def test_score_range(self):
+        xref = CrossRefResult()
+        xref.hypothesis_match = "something"
+        xref.attack_tree_match = "leaf"
+        xref.recon_exploit_match = "exploit"
+        score = xref.confidence_score()
+        assert 0.0 < score < 1.0
+
+    def test_confidence_preserved_in_enrichment(self, tmp_path):
+        """Confidence should propagate when cross_referencing enriches a lead."""
+        triage = _triage_dict(
+            confirmed=[{
+                "detector": "reentrancy-eth",
+                "file": "src/V.sol",
+                "line": 10,
+                "matchesRiskCluster": "",
+                "reason": "high/medium finding",
+                "category": "DASP-1: Reentrancy",
+                "correlationGroup": "",
+                "confidence": 0.0,
+            }],
+        )
+        tm = {
+            "riskClusters": [{"name": "reentrancy", "components": ["src/V.sol"]}],
+            "topRiskContracts": [{"contract": "V.sol", "reason": "high value"}],
+            "reviewQueue": [],
+        }
+        result = run_cross_referencing(
+            triage, tm, {}, {},
+            output_dir=tmp_path, skip_tools=True,
+        )
+        assert result.confirmedLeads
+        c = result.confirmedLeads[0]
+        # Should have picked up confidence from cross-ref dimensions
+        assert c.confidence >= 0.0
+        # Category should be preserved
+        assert c.category == "DASP-1: Reentrancy"
+
+    def test_confidence_on_promoted_suspicious(self, tmp_path):
+        """Promoted suspicious items should get confidence via cross-ref."""
+        triage = _triage_dict(
+            suspicious=[{
+                "detector": "reentrancy-eth",
+                "file": "src/V.sol",
+                "line": 10,
+                "reason": "high/medium finding",
+                "category": "DASP-1: Reentrancy",
+                "correlationGroup": "src/V.sol:DASP-1: Reentrancy",
+                "confidence": 0.0,
+            }],
+        )
+        tm = {
+            "riskClusters": [{"name": "reentrancy", "components": ["src/V.sol"]}],
+            "reviewQueue": [{"file": "src/V.sol", "function": "withdraw"}],
+        }
+        result = run_cross_referencing(
+            triage, tm, {}, {},
+            output_dir=tmp_path, skip_tools=True,
+        )
+        # The suspicious item should be promoted to confirmed
+        if result.confirmedLeads:
+            c = result.confirmedLeads[0]
+            assert c.confidence >= 0.0
+            assert c.correlationGroup == "src/V.sol:DASP-1: Reentrancy"

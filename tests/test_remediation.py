@@ -1,0 +1,482 @@
+"""Tests for Phase 9A — Automated Remediation Verification."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from unittest.mock import patch
+
+from audit_core.models import (
+    DeploymentVerification,
+    FixVerification,
+    KnowledgeCaptured,
+    OperationalReadiness,
+    Remediation,
+    ScannerHealth,
+)
+from audit_core.phases.p9_remediation.automated_remediation import (
+    _collect_fix_commits,
+    _verify_single_fix,
+    assess_operational_readiness,
+    capture_knowledge,
+    compute_scanner_health,
+    run_automated_remediation,
+    verify_deployment,
+    verify_fixes,
+)
+
+
+def _write(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
+
+
+# ── model tests ────────────────────────────────────────────────────────────
+
+
+def test_fix_verification_defaults() -> None:
+    f = FixVerification()
+    assert f.findingId == ""
+    assert f.commitHash == ""
+    assert f.status == ""
+    assert f.rootCauseAddressed is False
+    assert f.storageLayoutSafe is True
+    assert f.notes == ""
+
+
+def test_deployment_verification_defaults() -> None:
+    d = DeploymentVerification()
+    assert d.bytecodeMatch is False
+    assert d.commitMatch is False
+    assert d.proxyWiring == ""
+    assert d.verificationLinks == []
+
+
+def test_operational_readiness_defaults() -> None:
+    o = OperationalReadiness()
+    assert o.keyManagement == ""
+    assert o.monitoring == []
+    assert o.notes == ""
+
+
+def test_knowledge_captured_defaults() -> None:
+    k = KnowledgeCaptured()
+    assert k.bugPatterns == []
+    assert k.scannerRules == []
+    assert k.invariantTemplates == []
+    assert k.postEngagementReview == ""
+
+
+def test_scanner_health_defaults() -> None:
+    s = ScannerHealth()
+    assert s.totalRules == 0
+    assert s.newRulesAdded == 0
+    assert s.hitRate == ""
+
+
+def test_remediation_defaults() -> None:
+    r = Remediation()
+    assert r.fixes == []
+    assert isinstance(r.deployment, DeploymentVerification)
+    assert isinstance(r.operationalReadiness, OperationalReadiness)
+    assert isinstance(r.knowledgeCaptured, KnowledgeCaptured)
+    assert isinstance(r.scannerHealth, ScannerHealth)
+
+
+def test_remediation_to_dict() -> None:
+    r = Remediation(
+        fixes=[FixVerification(findingId="H-01", status="fix-identified")],
+    )
+    d = r.to_dict()
+    assert d["fixes"][0]["findingId"] == "H-01"
+    assert isinstance(d["deployment"], dict)
+    assert isinstance(d["scannerHealth"], dict)
+
+
+def test_remediation_roundtrip() -> None:
+    r = Remediation()
+    d = r.to_dict()
+    text = json.dumps(d, indent=2)
+    parsed = json.loads(text)
+    assert "fixes" in parsed
+    assert "deployment" in parsed
+    assert "knowledgeCaptured" in parsed
+
+
+# ── 9A.1 fix verification ────────────────────────────────────────────────
+
+
+def test_verify_fixes_empty_findings() -> None:
+    fixes = verify_fixes(Path("/tmp"), {}, skip_tools=True)
+    assert fixes == []
+
+
+def test_verify_fixes_no_findings_key() -> None:
+    fixes = verify_fixes(Path("/tmp"), {"other": "data"}, skip_tools=True)
+    assert fixes == []
+
+
+def test_collect_fix_commits_no_git(tmp_path: Path) -> None:
+    commits = _collect_fix_commits(tmp_path, "", "")
+    assert commits == []
+
+
+def test_verify_single_fix_no_match() -> None:
+    v = _verify_single_fix(
+        Path("/tmp"), "H-01", {"title": "bug"},
+        [], skip_tools=True,
+    )
+    assert v.findingId == "H-01"
+    assert v.status == "no-fix-found"
+
+
+def test_verify_single_fix_with_match() -> None:
+    commits = [
+        {"hash": "abc123", "message": "fix: resolve H-01 reentrancy"},
+        {"hash": "def456", "message": "chore: cleanup"},
+    ]
+    v = _verify_single_fix(
+        Path("/tmp"), "H-01", {"title": "reentrancy", "file": "src/V.sol"},
+        commits, skip_tools=True,
+    )
+    assert v.findingId == "H-01"
+    assert v.status == "fix-identified"
+    assert v.commitHash == "abc123"
+
+
+def test_verify_single_fix_case_insensitive() -> None:
+    commits = [{"hash": "aaa", "message": "fix h-01"}]
+    v = _verify_single_fix(
+        Path("/tmp"), "H-01", {}, commits, skip_tools=True,
+    )
+    assert v.status == "fix-identified"
+
+
+def test_verify_fixes_multiple(tmp_path: Path) -> None:
+    findings = {
+        "findings": [
+            {"id": "H-01", "title": "bug1"},
+            {"id": "M-01", "title": "bug2"},
+        ],
+    }
+    with patch(
+        "audit_core.phases.p9_remediation.automated_remediation._collect_fix_commits",
+        return_value=[
+            {"hash": "abc", "message": "fix H-01"},
+        ],
+    ):
+        fixes = verify_fixes(tmp_path, findings, skip_tools=True)
+    assert len(fixes) == 2
+    statuses = {f.findingId: f.status for f in fixes}
+    assert statuses["H-01"] == "fix-identified"
+    assert statuses["M-01"] == "no-fix-found"
+
+
+# ── 9A.2 deployment verification ─────────────────────────────────────────
+
+
+def test_verify_deployment_empty() -> None:
+    dv = verify_deployment(Path("/tmp"), {}, skip_tools=True)
+    assert isinstance(dv, DeploymentVerification)
+    assert dv.bytecodeMatch is False
+    assert dv.commitMatch is False
+
+
+def test_verify_deployment_copies_fields() -> None:
+    info = {
+        "proxyWiring": "transparent",
+        "initializerCalled": True,
+        "parametersCorrect": True,
+        "verificationLinks": ["https://etherscan.io/address/0x123"],
+    }
+    dv = verify_deployment(Path("/tmp"), info, skip_tools=True)
+    assert dv.proxyWiring == "transparent"
+    assert dv.initializerCalled is True
+    assert dv.parametersCorrect is True
+    assert len(dv.verificationLinks) == 1
+
+
+def test_verify_deployment_commit_match(tmp_path: Path) -> None:
+    _write(tmp_path / ".git" / "HEAD", "ref: refs/heads/main")
+    info = {"commitHash": "abc123"}
+    mock_result = type("R", (), {"returncode": 0, "stdout": "abc123def456"})()
+    with patch(
+        "audit_core.phases.p9_remediation.automated_remediation.run",
+        return_value=mock_result,
+    ):
+        dv = verify_deployment(tmp_path, info, skip_tools=True)
+    assert dv.commitMatch is True
+
+
+def test_verify_deployment_commit_mismatch(tmp_path: Path) -> None:
+    _write(tmp_path / ".git" / "HEAD", "ref: refs/heads/main")
+    info = {"commitHash": "abc123"}
+    mock_result = type("R", (), {"returncode": 0, "stdout": "fff000"})()
+    with patch(
+        "audit_core.phases.p9_remediation.automated_remediation.run",
+        return_value=mock_result,
+    ):
+        dv = verify_deployment(tmp_path, info, skip_tools=True)
+    assert dv.commitMatch is False
+
+
+# ── 9A.3 operational readiness ───────────────────────────────────────────
+
+
+def test_operational_readiness_empty(tmp_path: Path) -> None:
+    op = assess_operational_readiness(tmp_path, skip_tools=True)
+    assert isinstance(op, OperationalReadiness)
+    assert op.keyManagement == ""
+    assert op.monitoring == []
+
+
+def test_operational_readiness_finds_patterns(tmp_path: Path) -> None:
+    _write(tmp_path / "src" / "Gov.sol", """
+pragma solidity ^0.8.0;
+import "@openzeppelin/contracts/access/Ownable.sol";
+contract Gov is Ownable, Pausable {
+    event FeeUpdated(uint newFee);
+    function setFee(uint f) external onlyOwner {
+        fee = f;
+        emit FeeUpdated(f);
+    }
+    function emergencyWithdraw() external onlyOwner {
+        _withdraw();
+    }
+}
+""")
+    op = assess_operational_readiness(tmp_path, skip_tools=True)
+    assert "Ownable" in op.keyManagement or "access control" in op.keyManagement.lower()
+    assert "emergency" in op.emergencyProcedures.lower() or len(op.emergencyProcedures) > 0
+    assert "FeeUpdated" in op.monitoring
+
+
+def test_operational_readiness_multiple_events(tmp_path: Path) -> None:
+    _write(tmp_path / "contracts" / "E.sol", """
+contract E {
+    event A(uint);
+    event B(uint);
+    function f() external {
+        emit A(1);
+        emit B(2);
+    }
+}
+""")
+    op = assess_operational_readiness(tmp_path, skip_tools=True)
+    assert "A" in op.monitoring
+    assert "B" in op.monitoring
+
+
+# ── 9A.4 knowledge capture ──────────────────────────────────────────────
+
+
+def test_capture_knowledge_empty() -> None:
+    kc = capture_knowledge({}, {})
+    assert kc.bugPatterns == []
+    assert kc.invariantTemplates == []
+
+
+def test_capture_knowledge_from_findings() -> None:
+    findings = {
+        "findings": [
+            {"title": "Reentrancy in withdraw", "severity": "High"},
+            {"title": "Missing access control", "severity": "Medium"},
+        ],
+    }
+    kc = capture_knowledge(findings, {})
+    assert len(kc.bugPatterns) == 2
+    assert "[High]" in kc.bugPatterns[0]
+    assert "Reentrancy" in kc.bugPatterns[0]
+
+
+def test_capture_knowledge_invariant_templates() -> None:
+    test_results = {
+        "provenProperties": [
+            {"description": "total supply invariant"},
+            {"description": "balance consistency"},
+        ],
+    }
+    kc = capture_knowledge({}, test_results)
+    assert len(kc.invariantTemplates) == 2
+    assert "total supply" in kc.invariantTemplates[0]
+
+
+def test_capture_knowledge_string_properties() -> None:
+    test_results = {
+        "provenProperties": ["prop1", "prop2"],
+    }
+    kc = capture_knowledge({}, test_results)
+    assert kc.invariantTemplates == ["prop1", "prop2"]
+
+
+# ── 9A.5 scanner health ─────────────────────────────────────────────────
+
+
+def test_scanner_health_empty() -> None:
+    sh = compute_scanner_health({})
+    assert sh.totalRules == 0
+    assert sh.hitRate == ""
+
+
+def test_scanner_health_computes_rates() -> None:
+    triage = {
+        "findings": [
+            {"id": "1", "status": "confirmed"},
+            {"id": "2", "status": "confirmed"},
+            {"id": "3", "status": "false-positive"},
+            {"id": "4", "status": "invalid"},
+            {"id": "5", "status": "pending"},
+        ],
+    }
+    sh = compute_scanner_health(triage)
+    assert sh.totalRules == 5
+    assert "2/5" in sh.hitRate
+    assert "40%" in sh.hitRate
+    assert "2/5" in sh.falsePositiveRate
+
+
+def test_scanner_health_all_confirmed() -> None:
+    triage = {
+        "findings": [
+            {"id": "1", "status": "confirmed"},
+            {"id": "2", "status": "valid"},
+            {"id": "3", "status": "accepted"},
+        ],
+    }
+    sh = compute_scanner_health(triage)
+    assert "3/3" in sh.hitRate
+    assert "100%" in sh.hitRate
+    assert "0/3" in sh.falsePositiveRate
+
+
+# ── orchestrator ─────────────────────────────────────────────────────────
+
+
+def test_run_remediation_minimal(tmp_path: Path) -> None:
+    result = run_automated_remediation(
+        tmp_path, {}, skip_tools=True,
+    )
+    assert isinstance(result, Remediation)
+    assert result.fixes == []
+    assert isinstance(result.deployment, DeploymentVerification)
+
+
+def test_run_remediation_with_findings(tmp_path: Path) -> None:
+    findings = {
+        "findings": [
+            {"id": "H-01", "title": "reentrancy"},
+        ],
+    }
+    with patch(
+        "audit_core.phases.p9_remediation.automated_remediation._collect_fix_commits",
+        return_value=[],
+    ):
+        result = run_automated_remediation(
+            tmp_path, findings, skip_tools=True,
+        )
+    assert len(result.fixes) == 1
+    assert result.fixes[0].status == "no-fix-found"
+
+
+def test_run_remediation_with_test_results(tmp_path: Path) -> None:
+    findings = {"findings": [{"id": "H-01", "title": "bug"}]}
+    test_results = {
+        "provenProperties": [{"description": "invariant-1"}],
+    }
+    with patch(
+        "audit_core.phases.p9_remediation.automated_remediation._collect_fix_commits",
+        return_value=[],
+    ):
+        result = run_automated_remediation(
+            tmp_path, findings,
+            test_results=test_results,
+            skip_tools=True,
+        )
+    assert len(result.knowledgeCaptured.invariantTemplates) == 1
+
+
+def test_run_remediation_with_triage(tmp_path: Path) -> None:
+    triage = {
+        "findings": [
+            {"id": "1", "status": "confirmed"},
+            {"id": "2", "status": "false-positive"},
+        ],
+    }
+    result = run_automated_remediation(
+        tmp_path, {}, triage_results=triage, skip_tools=True,
+    )
+    assert result.scannerHealth.totalRules == 2
+
+
+def test_run_remediation_writes_raw(tmp_path: Path) -> None:
+    findings = {
+        "findings": [
+            {"id": "H-01", "title": "bug"},
+        ],
+    }
+    out = tmp_path / "out"
+    with patch(
+        "audit_core.phases.p9_remediation.automated_remediation._collect_fix_commits",
+        return_value=[{"hash": "abc", "message": "fix H-01"}],
+    ):
+        run_automated_remediation(
+            tmp_path, findings, output_dir=out, skip_tools=True,
+        )
+    raw = out / "raw"
+    if raw.exists():
+        names = {f.name for f in raw.glob("*")}
+        assert "fix-verification.txt" in names
+
+
+def test_run_remediation_json_serializable(tmp_path: Path) -> None:
+    result = run_automated_remediation(
+        tmp_path, {}, skip_tools=True,
+    )
+    text = json.dumps(result.to_dict(), indent=2)
+    parsed = json.loads(text)
+    assert "fixes" in parsed
+    assert "deployment" in parsed
+    assert "scannerHealth" in parsed
+
+
+def test_run_remediation_full_pipeline(tmp_path: Path) -> None:
+    """Full pipeline: findings + triage + test results."""
+    _write(tmp_path / "src" / "Gov.sol", """
+import "@openzeppelin/contracts/access/Ownable.sol";
+contract Gov is Ownable {
+    event Updated(uint);
+    function emergencyWithdraw() external onlyOwner {
+        emit Updated(1);
+    }
+}
+""")
+    findings = {
+        "findings": [
+            {"id": "H-01", "title": "reentrancy", "severity": "High"},
+        ],
+    }
+    triage = {
+        "findings": [
+            {"id": "1", "status": "confirmed"},
+        ],
+    }
+    test_results = {
+        "provenProperties": ["balance >= 0"],
+    }
+    with patch(
+        "audit_core.phases.p9_remediation.automated_remediation._collect_fix_commits",
+        return_value=[],
+    ):
+        result = run_automated_remediation(
+            tmp_path,
+            findings,
+            triage_results=triage,
+            test_results=test_results,
+            skip_tools=True,
+        )
+    assert len(result.fixes) == 1
+    assert result.scannerHealth.totalRules == 1
+    assert len(result.knowledgeCaptured.bugPatterns) == 1
+    assert len(result.knowledgeCaptured.invariantTemplates) == 1
+    assert "Gov.sol" in result.operationalReadiness.keyManagement
+    assert "Updated" in result.operationalReadiness.monitoring

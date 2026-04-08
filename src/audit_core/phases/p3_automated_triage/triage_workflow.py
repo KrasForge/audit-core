@@ -61,6 +61,21 @@ _DASP_10: list[tuple[str, list[str]]] = [
     ("DASP-9: Short Addresses", [
         "short-address", "calldata",
     ]),
+    ("DeFi-1: Flash Loan Manipulation", [
+        "flash-loan", "flashloan", "flash-mint", "callback-manipulation",
+    ]),
+    ("DeFi-2: Oracle Manipulation", [
+        "oracle", "price-manipulation", "stale-price", "twap",
+        "spot-price", "oracle-manipulation",
+    ]),
+    ("DeFi-3: Governance Manipulation", [
+        "governance", "vote-manipulation", "flash-governance",
+        "proposal", "quorum",
+    ]),
+    ("DeFi-4: Cross-Chain / L2", [
+        "cross-chain", "bridge", "sequencer", "l2",
+        "message-replay", "relayer",
+    ]),
 ]
 
 
@@ -121,6 +136,41 @@ _SEVERITY_ORDER: dict[str, int] = {
 def _severity_rank(severity: str) -> int:
     """Return sort rank for a severity string (lower = more severe)."""
     return _SEVERITY_ORDER.get(severity.lower().strip(), 5)
+
+
+# ── root-cause correlation grouping ────────────────────────────────────────
+
+def assign_correlation_groups(
+    confirmed: list[ConfirmedLead],
+    suspicious: list[SuspiciousItem],
+) -> None:
+    """Assign ``correlationGroup`` to findings that share (file, DASP category).
+
+    Findings in the same file with the same vulnerability category are
+    likely related to the same root cause (e.g. Slither ``reentrancy-eth``
+    and ``reentrancy-no-eth`` on ``Vault.sol``).  The group ID is
+    ``<file>:<DASP-category>``, allowing downstream phases to collapse
+    correlated findings.
+
+    Mutates the input lists in-place.
+    """
+    from collections import Counter
+
+    pair_counter: Counter[str] = Counter()
+    # Count occurrences per (file, category)
+    for item in (*confirmed, *suspicious):
+        cat = item.category
+        f = item.file
+        if cat and f and cat != "DASP-10: Unknown":
+            pair_counter[f"{f}:{cat}"] += 1
+
+    # Only assign groups where 2+ findings share the same (file, category)
+    multi_groups = {k for k, v in pair_counter.items() if v >= 2}
+
+    for item in (*confirmed, *suspicious):
+        key = f"{item.file}:{item.category}"
+        if key in multi_groups:
+            item.correlationGroup = key
 
 
 # ── flatten & sort ─────────────────────────────────────────────────────────
@@ -357,6 +407,7 @@ def run_triage_workflow(
 
         # Classify
         sev_rank = _severity_rank(f.get("severity", ""))
+        dasp_category = f.get("dasp10", "")
 
         if cluster or (is_critical and sev_rank <= 1):
             reason_parts = []
@@ -372,6 +423,7 @@ def run_triage_workflow(
                 line=f.get("line", 0),
                 matchesRiskCluster=cluster,
                 reason="; ".join(reason_parts),
+                category=dasp_category,
             ))
         elif sev_rank <= 1:
             # High/Medium without cluster match — suspicious
@@ -383,6 +435,7 @@ def run_triage_workflow(
                 file=file_path,
                 line=f.get("line", 0),
                 reason=reason,
+                category=dasp_category,
             ))
         elif fp_reason:
             dismissed.append(DismissedItem(
@@ -408,6 +461,7 @@ def run_triage_workflow(
                 file=file_path,
                 line=f.get("line", 0),
                 reason=reason,
+                category=dasp_category,
             ))
 
         # Track extra review targets — files not on existing review queue
@@ -422,6 +476,9 @@ def run_triage_workflow(
             function="",
             reason="scanner found findings in file not on review queue",
         ))
+
+    # ── root-cause correlation ──────────────────────────────────────────
+    assign_correlation_groups(confirmed, suspicious)
 
     _log(
         f"classified: {len(confirmed)} confirmed, "

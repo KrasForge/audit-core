@@ -54,6 +54,8 @@ _CRITICAL_KEYWORDS: list[tuple[str, str]] = [
     ("harvest", "rebalancer/strategy"),
     ("settle", "settlement queue processing"),
     ("processqueue", "settlement queue processing"),
+    ("flashloan", "flash loan entry/callback"),
+    ("flash", "flash loan entry/callback"),
 ]
 
 _HIGH_KEYWORDS: list[tuple[str, str]] = [
@@ -197,6 +199,56 @@ def _build_review_queue(
 
     queue.sort(key=lambda e: e.priority)
     return queue
+
+
+def _detect_dos_vectors(
+    attack_surface: dict,
+    fingerprint: dict,
+) -> list[ReviewQueueEntry]:
+    """Identify DoS/griefing vectors that warrant dedicated review."""
+    entries: list[ReviewQueueEntry] = []
+    seen: set[str] = set()
+
+    # Error handling patterns: unchecked external calls that can revert
+    for eh in attack_surface.get("errorHandling", []):
+        pattern = eh.get("pattern", "")
+        for f in eh.get("files", [])[:3]:
+            key = f"dos-revert:{f}"
+            if key not in seen:
+                seen.add(key)
+                entries.append(ReviewQueueEntry(
+                    priority=1,
+                    entryPoint=f"{f} ({pattern})",
+                    accessControl="dos-vector",
+                ))
+
+    # Lifecycle states with queue/batch processing
+    for ls in attack_surface.get("lifecycle", []):
+        state = ls.get("state", "").lower()
+        if any(kw in state for kw in ("queue", "batch", "process", "settle", "epoch")):
+            key = f"dos-lifecycle:{state}"
+            if key not in seen:
+                seen.add(key)
+                entries.append(ReviewQueueEntry(
+                    priority=1,
+                    entryPoint=f"lifecycle:{ls.get('state', '')}",
+                    accessControl="dos-vector",
+                ))
+
+    # Encoding risks — malformed calldata DoS
+    for er in attack_surface.get("encodingRisks", []):
+        pattern = er.get("pattern", "")
+        if pattern:
+            key = f"dos-encoding:{pattern}"
+            if key not in seen:
+                seen.add(key)
+                entries.append(ReviewQueueEntry(
+                    priority=2,
+                    entryPoint=f"encoding-risk:{pattern}",
+                    accessControl="dos-vector",
+                ))
+
+    return entries
 
 
 # ── solidity-metrics complexity boosting ───────────────────────────────────
@@ -404,6 +456,19 @@ def run_review_planning(
     _log(f"entry points: {len(entry_points)}, untested paths: {len(untested)}")
 
     review_queue = _build_review_queue(entry_points, risk_clusters, untested)
+
+    # DoS/griefing vector injection
+    dos_entries = _detect_dos_vectors(attack_surface, fingerprint)
+    if dos_entries:
+        _log(f"dos/griefing vectors: {len(dos_entries)}")
+        # Merge — avoid duplicates by entry point
+        existing_eps = {e.entryPoint for e in review_queue}
+        for de in dos_entries:
+            if de.entryPoint not in existing_eps:
+                review_queue.append(de)
+                existing_eps.add(de.entryPoint)
+        review_queue.sort(key=lambda e: e.priority)
+
     trace_specs = _generate_trace_specs(entry_points, actors)
 
     # Complexity-driven prioritisation
@@ -424,7 +489,7 @@ def run_review_planning(
         for key in ("protocol", "date", "auditor", "trustBoundaries",
                      "environmentAssumptions", "riskClusters", "topBugClasses",
                      "flowSpecs", "specDriftFindings", "privilegeMatrix",
-                     "hypotheses", "notes"):
+                     "hypotheses", "attackTrees", "notes"):
             val = existing_tm.get(key)
             if val is not None:
                 setattr(result, key, val)

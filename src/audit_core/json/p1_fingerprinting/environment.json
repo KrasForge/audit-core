@@ -18,5 +18,15 @@
     "lowBranchCoverage": [],
     "untestedPaths": []
   },
+  "chainChecks": {
+    "targetChains": [],
+    "evmVersion": "",
+    "push0Risk": false,
+    "blockPropertyUsage": [],
+    "sequencerAware": false,
+    "hardcodedAddresses": [],
+    "gasModelRisks": [],
+    "notes": ""
+  },
   "notes": ""
 }

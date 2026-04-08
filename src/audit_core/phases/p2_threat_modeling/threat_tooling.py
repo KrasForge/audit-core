@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from audit_core.models import RiskCluster, ThreatModel
+from audit_core.models import AttackTree, AttackTreeNode, RiskCluster, ThreatModel
 from audit_core.runner import log, run, save_raw, which
 
 PHASE = "2.1.4"
@@ -609,6 +609,240 @@ def run_ityfuzz_check(
     return "ityfuzz"
 
 
+# ── attack tree templates ───────────────────────────────────────────────────
+
+def _leaf(goal: str, *, feasibility: str = "", mitigated: bool = False) -> AttackTreeNode:
+    return AttackTreeNode(
+        goal=goal, type="LEAF", feasibility=feasibility, mitigated=mitigated,
+    )
+
+
+def _defense(goal: str) -> AttackTreeNode:
+    return AttackTreeNode(goal=goal, type="DEFENSE", mitigated=True)
+
+
+def _or(goal: str, children: list[AttackTreeNode], **kw: object) -> AttackTreeNode:
+    return AttackTreeNode(goal=goal, type="OR", children=children, **kw)  # type: ignore[arg-type]
+
+
+def _and(goal: str, children: list[AttackTreeNode], **kw: object) -> AttackTreeNode:
+    return AttackTreeNode(goal=goal, type="AND", children=children, **kw)  # type: ignore[arg-type]
+
+
+_PROTOCOL_TEMPLATES: dict[str, tuple[str, AttackTreeNode]] = {}
+
+
+def _register(proto_type: str, tree_id: str, root: AttackTreeNode) -> None:
+    _PROTOCOL_TEMPLATES[tree_id] = (proto_type, root)
+
+
+# Vault / ERC-4626
+_register("vault", "vault-exploit", _or("Exploit vault", [
+    _leaf("First depositor inflation attack", feasibility="high"),
+    _leaf("Rounding direction: deposit rounds up shares, withdraw rounds down", feasibility="high"),
+    _leaf("Stale totalAssets from unharvested yield", feasibility="medium"),
+    _leaf("Donate-to-vault to manipulate share price", feasibility="medium"),
+    _leaf("Preview vs execution divergence", feasibility="medium"),
+]))
+
+# Bridge
+_register("bridge", "bridge-exploit", _or("Exploit bridge", [
+    _leaf("Replay message on destination (missing nonce)", feasibility="high"),
+    _leaf("Spoof source chain sender (unchecked origin)", feasibility="high"),
+    _leaf("Mint on destination without burn on source", feasibility="high"),
+    _leaf("Stuck funds via failed message with no retry", feasibility="medium"),
+    _leaf("Decimal mismatch between chains", feasibility="medium"),
+]))
+
+# Upgradeable system
+_register("upgradeable", "upgrade-exploit", _or("Exploit upgrade", [
+    _leaf("Initialize implementation directly (uninitialized proxy)", feasibility="high"),
+    _leaf("Front-run upgrade with state manipulation", feasibility="medium"),
+    _leaf("Race between upgrade tx and reinitializer tx", feasibility="medium"),
+    _leaf("Storage slot collision after upgrade (shifted layout)", feasibility="high"),
+    _leaf("Upgrade to malicious implementation (missing access control)", feasibility="high"),
+]))
+
+# ZK protocol
+_register("zk", "zk-exploit", _or("Break privacy / soundness", [
+    _leaf("Under-constrained circuit (invalid proof accepted)", feasibility="high"),
+    _leaf("Nullifier reuse (double-spend)", feasibility="high"),
+    _leaf("Public inputs leak private data (privacy break)", feasibility="medium"),
+    _leaf("Proof replay across contexts (missing domain binding)", feasibility="medium"),
+    _leaf("Fiat-Shamir transcript manipulation (proof malleability)", feasibility="low"),
+]))
+
+# Governance
+_register("governance", "governance-takeover", _or("Governance takeover", [
+    _leaf("Flash loan voting power (no snapshot)", feasibility="high"),
+    _leaf("Timelock bypass (zero delay, direct execution)", feasibility="high"),
+    _leaf("Proposal ID collision (overwrite legitimate proposal)", feasibility="medium"),
+    _leaf("Cancel without authorization (grief governance)", feasibility="medium"),
+    _leaf("Self-upgrade bypass (governor upgrades itself without timelock)", feasibility="high"),
+]))
+
+# Lending
+_register("lending", "lending-exploit", _or("Exploit lending protocol", [
+    _leaf("Oracle manipulation → bad liquidation price", feasibility="high"),
+    _leaf("Bad debt accumulation via dust positions", feasibility="medium"),
+    _leaf("Interest rate manipulation via flash loan utilization spike", feasibility="medium"),
+    _leaf("Liquidation bonus exceeds collateral (underwater position)", feasibility="medium"),
+    _leaf("Borrow-without-collateral via callback reentrancy", feasibility="high"),
+]))
+
+# DEX / AMM
+_register("dex", "dex-exploit", _or("Exploit DEX / AMM", [
+    _leaf("Sandwich attack via missing slippage / deadline", feasibility="high"),
+    _leaf("Spot-price oracle manipulation (same-block)", feasibility="high"),
+    _leaf("LP share inflation (first depositor variant)", feasibility="medium"),
+    _leaf("Fee-on-transfer token breaks constant-product assumption", feasibility="medium"),
+    _leaf("Reentrancy during swap callback drains reserves", feasibility="high"),
+]))
+
+
+def _detect_protocol_types(
+    fingerprint: dict,
+    trust_boundaries: list[dict],
+    risk_clusters: list[dict],
+) -> list[str]:
+    """Detect which protocol-type templates to instantiate."""
+    types: set[str] = set()
+
+    # From fingerprint category / specialistModule / compositionModel
+    cat = (fingerprint.get("category", "") or "").lower()
+    module = (fingerprint.get("specialistModule", "") or "").lower()
+    composition = (fingerprint.get("compositionModel", "") or "").lower()
+
+    if any(k in cat for k in ("vault", "erc-4626", "erc4626", "yield")):
+        types.add("vault")
+    if any(k in cat for k in ("bridge", "cross-chain", "crosschain")):
+        types.add("bridge")
+    if any(k in cat for k in ("lending", "borrow", "cdp", "money-market")):
+        types.add("lending")
+    if any(k in cat for k in ("dex", "amm", "swap", "exchange")):
+        types.add("dex")
+    if any(k in cat for k in ("governance", "dao", "voting")):
+        types.add("governance")
+    if any(k in cat for k in ("zk", "zero-knowledge", "snark", "stark")):
+        types.add("zk")
+
+    for src in (module, composition):
+        if "vault" in src:
+            types.add("vault")
+        if "bridge" in src:
+            types.add("bridge")
+        if "lending" in src:
+            types.add("lending")
+        if "governance" in src:
+            types.add("governance")
+        if "zk" in src:
+            types.add("zk")
+
+    # From ERCs
+    ercs = {str(e).lower() for e in fingerprint.get("ercsDetected", [])}
+    if ercs & {"erc-4626", "erc4626", "4626"}:
+        types.add("vault")
+
+    # From upgrade model
+    upgrade = (fingerprint.get("upgradeModel", "") or "").lower()
+    if upgrade and upgrade != "none":
+        types.add("upgradeable")
+
+    # From trust boundaries / risk clusters
+    all_text = " ".join(
+        b.get("name", "") for b in trust_boundaries
+    ) + " " + " ".join(
+        c.get("name", "") for c in risk_clusters
+    )
+    lower_text = all_text.lower()
+    if "governance" in lower_text and "governance" not in types:
+        types.add("governance")
+    if "oracle" in lower_text and not types & {"lending", "dex"}:
+        types.add("lending")
+    if "bridge" in lower_text:
+        types.add("bridge")
+
+    return sorted(types)
+
+
+def _annotate_defenses(
+    tree: AttackTreeNode,
+    trust_boundaries: list[dict],
+    risk_clusters: list[dict],
+) -> None:
+    """Mark leaf nodes as mitigated if a matching defense exists in boundaries."""
+    defenses_text = " ".join(
+        b.get("validation", "") + " " + b.get("name", "")
+        for b in trust_boundaries
+    ).lower()
+
+    for child in tree.children:
+        if child.type == "LEAF":
+            # Check if any defense keyword matches this leaf's goal
+            goal_words = {w for w in child.goal.lower().split() if len(w) > 3}
+            matched = sum(1 for w in goal_words if w in defenses_text)
+            if matched >= 2:
+                child.mitigated = True
+        elif child.children:
+            _annotate_defenses(child, trust_boundaries, risk_clusters)
+
+
+def _build_boundary_tree(trust_boundaries: list[dict]) -> AttackTree | None:
+    """Build an additional tree from trust boundaries that don't match templates."""
+    unmatched: list[AttackTreeNode] = []
+    for b in trust_boundaries:
+        name = b.get("name", "")
+        risk = b.get("riskLevel", "")
+        if not name:
+            continue
+        feasibility = "high" if risk in ("high", "critical") else "medium" if risk == "medium" else "low"
+        unmatched.append(_leaf(
+            f"Exploit boundary: {name}",
+            feasibility=feasibility,
+        ))
+    if not unmatched:
+        return None
+    return AttackTree(
+        id="boundary-derived",
+        protocolType="cross-cutting",
+        root=_or("Exploit trust boundary violations", unmatched),
+    )
+
+
+def build_attack_trees(
+    fingerprint: dict,
+    existing_tm: dict,
+) -> list[AttackTree]:
+    """Build protocol-type-aware attack trees from fingerprint and threat model."""
+    trust_boundaries = existing_tm.get("trustBoundaries", [])
+    risk_clusters = existing_tm.get("riskClusters", [])
+
+    proto_types = _detect_protocol_types(fingerprint, trust_boundaries, risk_clusters)
+    _log(f"detected protocol types for attack trees: {proto_types or ['(none)']}")
+
+    trees: list[AttackTree] = []
+
+    for tree_id, (proto_type, template_root) in _PROTOCOL_TEMPLATES.items():
+        if proto_type in proto_types:
+            # Deep-copy the template via dataclass reconstruction
+            import copy
+            root = copy.deepcopy(template_root)
+            _annotate_defenses(root, trust_boundaries, risk_clusters)
+            trees.append(AttackTree(
+                id=tree_id,
+                protocolType=proto_type,
+                root=root,
+            ))
+
+    # Add boundary-derived tree
+    boundary_tree = _build_boundary_tree(trust_boundaries)
+    if boundary_tree:
+        trees.append(boundary_tree)
+
+    _log(f"built {len(trees)} attack trees")
+    return trees
+
+
 # ── orchestrator ────────────────────────────────────────────────────────────
 
 def run_threat_tooling(
@@ -618,6 +852,7 @@ def run_threat_tooling(
     *,
     output_dir: Path | None = None,
     skip_tools: bool = False,
+    fingerprint: dict | None = None,
 ) -> ThreatModel:
     """Phase 2.1.4 — threat modeling tooling.
 
@@ -682,10 +917,16 @@ def run_threat_tooling(
         for key in ("protocol", "date", "auditor", "trustBoundaries",
                      "environmentAssumptions", "topBugClasses", "reviewQueue",
                      "traceSpecs", "flowSpecs", "specDriftFindings",
-                     "privilegeMatrix", "hypotheses", "notes"):
+                     "privilegeMatrix", "hypotheses", "attackTrees", "notes"):
             val = existing_tm.get(key)
             if val is not None:
                 setattr(result, key, val)
+
+    # Attack trees — build from fingerprint + accumulated threat model
+    fp = fingerprint or {}
+    attack_trees = build_attack_trees(fp, result.to_dict())
+    if attack_trees:
+        result.attackTrees = attack_trees
 
     # Summary
     active_tools = [k for k, v in tool_outputs.items() if v]
@@ -693,6 +934,7 @@ def run_threat_tooling(
         "=== Phase 2.1.4 — Threat Modeling Tooling ===",
         "",
         f"New risk clusters from tools: {len(new_clusters)}",
+        f"Attack trees generated: {len(attack_trees)}",
         f"Active tools: {', '.join(active_tools) or '(none)'}",
         "",
     ]

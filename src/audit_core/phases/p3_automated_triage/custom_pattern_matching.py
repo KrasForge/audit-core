@@ -120,6 +120,31 @@ CATEGORY_TRIGGERS: dict[str, set[str]] = {
         "hyperlane", "ccip",
         "nonce-reuse", "gas-limit-manipulation",
     },
+    "dos-griefing": {
+        "dos", "griefing", "gas-griefing", "block-stuffing",
+        "unbounded-loop", "return-bomb", "oog",
+        "dos-griefing", "liveness",
+    },
+    "flash-loan": {
+        "flash-loan", "flashloan", "flash", "flash-mint",
+        "aave", "dydx", "balancer",
+        "flash-loan-manipulation", "callback",
+    },
+    "read-only-reentrancy": {
+        "read-only-reentrancy", "view-reentrancy",
+        "cross-contract-reentrancy", "cross-function-reentrancy",
+        "reentrancy",
+    },
+    "accumulation": {
+        "accumulation", "fee-accumulation", "rounding-accumulation",
+        "donation-attack", "interest-accumulation",
+        "dust", "precision-loss",
+    },
+    "metamorphic": {
+        "metamorphic", "create2", "selfdestruct-redeploy",
+        "deterministic-deploy", "create2-redeploy",
+        "code-replacement",
+    },
 }
 
 #: Default semgrep rules base directory.

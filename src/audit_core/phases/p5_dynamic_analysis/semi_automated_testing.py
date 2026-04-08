@@ -264,6 +264,7 @@ def configure_fuzz_campaigns(
     repo: Path,
     fingerprint: dict,
     handler_scaffolds: list[HandlerScaffold],
+    findings: dict | None = None,
     *,
     output_dir: Path | None = None,
     skip_tools: bool = False,
@@ -272,6 +273,17 @@ def configure_fuzz_campaigns(
     campaigns: list[FuzzCampaign] = []
     inferred = _infer_campaign_config(fingerprint)
     targets = [s.contract for s in handler_scaffolds]
+
+    # Extract fuzz-worthy targets from findings.json
+    fuzz_targets: list[str] = []
+    for item in (findings or {}).get("items") or (findings or {}).get("findings") or []:
+        if isinstance(item, dict) and item.get("needsFuzz"):
+            loc = item.get("location") or item.get("contract") or ""
+            if loc and loc not in targets:
+                fuzz_targets.append(loc)
+    if fuzz_targets:
+        targets = targets + fuzz_targets
+        _log(f"added {len(fuzz_targets)} fuzz targets from findings")
 
     # Echidna campaign
     if not skip_tools and which("echidna"):
@@ -666,6 +678,14 @@ def _assign_testing_lane(inv: dict) -> str:
     if category in ("accounting", "solvency", "safety"):
         return "5C.3"
 
+    # Authorization → adversarial harnesses (access control testing)
+    if category in ("authorization", "access-control"):
+        return "5C.8"
+
+    # Economic invariants → deep stateful fuzzing (multi-step exploits)
+    if category in ("economic", "mev", "incentive"):
+        return "5C.5"
+
     # Complex state properties → deep fuzzing
     if category in ("lifecycle", "state-machine", "temporal"):
         return "5C.5"
@@ -827,6 +847,7 @@ def run_semi_automated_testing(
     test_prep: dict,
     invariants_json: dict,
     threat_model: dict,
+    findings: dict | None = None,
     *,
     output_dir: Path | None = None,
     skip_tools: bool = False,
@@ -846,6 +867,7 @@ def run_semi_automated_testing(
     _log("── 5B.2 Fuzzing Campaign Orchestration ──")
     fuzz_campaigns = configure_fuzz_campaigns(
         repo, fingerprint, handler_scaffolds,
+        findings=findings,
         output_dir=output_dir,
         skip_tools=skip_tools,
     )

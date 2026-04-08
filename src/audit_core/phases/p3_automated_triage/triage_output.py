@@ -119,6 +119,36 @@ def compute_stats(triage: Triage) -> dict:
 
     fp_rate = len(dismissed) / total * 100 if total else 0.0
 
+    # Per-detector hit rates
+    detector_stats: dict[str, dict[str, int]] = {}
+    for c in confirmed:
+        d = c.detector
+        if d:
+            detector_stats.setdefault(d, {"confirmed": 0, "suspicious": 0, "dismissed": 0})
+            detector_stats[d]["confirmed"] += 1
+    for s in suspicious:
+        d = s.detector
+        if d:
+            detector_stats.setdefault(d, {"confirmed": 0, "suspicious": 0, "dismissed": 0})
+            detector_stats[d]["suspicious"] += 1
+    for di in dismissed:
+        d = di.detector
+        if d:
+            detector_stats.setdefault(d, {"confirmed": 0, "suspicious": 0, "dismissed": 0})
+            detector_stats[d]["dismissed"] += 1
+
+    detector_hit_rates: dict[str, dict] = {}
+    for det, counts in sorted(detector_stats.items()):
+        det_total = counts["confirmed"] + counts["suspicious"] + counts["dismissed"]
+        precision = (
+            counts["confirmed"] / det_total * 100 if det_total else 0.0
+        )
+        detector_hit_rates[det] = {
+            **counts,
+            "total": det_total,
+            "precision": round(precision, 1),
+        }
+
     return {
         "totalFindings": total,
         "confirmedLeads": len(confirmed),
@@ -129,6 +159,7 @@ def compute_stats(triage: Triage) -> dict:
         "uniqueDetectors": len(detectors),
         "riskClustersMatched": sorted(risk_clusters),
         "falsePositiveRate": round(fp_rate, 1),
+        "detectorHitRates": detector_hit_rates,
     }
 
 
@@ -155,15 +186,31 @@ def generate_summary_report(triage: Triage, stats: dict) -> str:
         )
     lines.append("")
 
+    # Per-detector hit rates
+    hit_rates = stats.get("detectorHitRates", {})
+    if hit_rates:
+        lines.append("## Per-Detector Hit Rates")
+        lines.append("")
+        lines.append("| Detector | Confirmed | Suspicious | Dismissed | Total | Precision |")
+        lines.append("|----------|-----------|------------|-----------|-------|-----------|")
+        for det, hr in hit_rates.items():
+            lines.append(
+                f"| {det} | {hr['confirmed']} | {hr['suspicious']} | "
+                f"{hr['dismissed']} | {hr['total']} | {hr['precision']}% |"
+            )
+        lines.append("")
+
     # Confirmed leads
     lines.append("## Confirmed Leads (add to manual review queue)")
     lines.append("")
     if triage.confirmedLeads:
         for i, c in enumerate(triage.confirmedLeads, 1):
             cluster = f", matches risk cluster {c.matchesRiskCluster}" if c.matchesRiskCluster else ""
+            cat = f" [{c.category}]" if c.category else ""
+            conf = f" (confidence: {c.confidence})" if c.confidence else ""
             lines.append(
                 f"{i}. [Detector: {c.detector}] [{c.file}:{c.line}] — "
-                f"{c.reason}{cluster}"
+                f"{c.reason}{cluster}{cat}{conf}"
             )
     else:
         lines.append("_No confirmed leads._")
@@ -174,8 +221,10 @@ def generate_summary_report(triage: Triage, stats: dict) -> str:
     lines.append("")
     if triage.suspicious:
         for i, s in enumerate(triage.suspicious, 1):
+            cat = f" [{s.category}]" if s.category else ""
+            conf = f" (confidence: {s.confidence})" if s.confidence else ""
             lines.append(
-                f"{i}. [Detector: {s.detector}] [{s.file}:{s.line}] — {s.reason}"
+                f"{i}. [Detector: {s.detector}] [{s.file}:{s.line}] — {s.reason}{cat}{conf}"
             )
     else:
         lines.append("_No suspicious items._")

@@ -157,6 +157,16 @@ SEQUENCER_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+# Force-sent ETH: address(this).balance used in accounting
+SELF_BALANCE_ETH_PATTERN = re.compile(
+    r"address\s*\(\s*this\s*\)\s*\.balance", re.MULTILINE
+)
+
+# receive() / fallback() presence
+RECEIVE_FALLBACK_PATTERN = re.compile(
+    r"\b(receive|fallback)\s*\(\s*\)\s*(external|public)", re.MULTILINE
+)
+
 
 # ── per-file scan result ───────────────────────────────────────────────────
 
@@ -183,6 +193,9 @@ class _FileScanResult:
     magic_numbers: list[str] = field(default_factory=list)
     sequencer_risk: bool = False
     native_eth: bool = False
+    force_sent_eth_risk: bool = False
+    has_receive: bool = False
+    has_fallback: bool = False
 
 
 # ── file scanning ──────────────────────────────────────────────────────────
@@ -295,6 +308,17 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
 
     # Sequencer risk
     result.sequencer_risk = bool(SEQUENCER_PATTERN.search(text))
+
+    # Force-sent ETH risk: address(this).balance in accounting logic
+    result.force_sent_eth_risk = bool(SELF_BALANCE_ETH_PATTERN.search(text))
+
+    # receive() / fallback() presence
+    for m in RECEIVE_FALLBACK_PATTERN.finditer(text):
+        fn = m.group(1)
+        if fn == "receive":
+            result.has_receive = True
+        elif fn == "fallback":
+            result.has_fallback = True
 
     return result
 

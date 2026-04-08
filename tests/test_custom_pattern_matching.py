@@ -511,6 +511,8 @@ class TestCategoryTriggers:
         expected = {
             "oracle", "erc4626", "bridge", "signature", "zk",
             "defi-math", "evm-edge", "token", "access-control", "cross-chain",
+            "dos-griefing", "flash-loan", "read-only-reentrancy",
+            "accumulation", "metamorphic",
         }
         assert set(CATEGORY_TRIGGERS.keys()) == expected
 

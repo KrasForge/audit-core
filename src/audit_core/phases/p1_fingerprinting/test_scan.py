@@ -51,6 +51,14 @@ _CATEGORY_PATTERNS: dict[str, re.Pattern] = {
     "frontrun": re.compile(r"(frontrun|sandwich|mev)", re.IGNORECASE),
 }
 
+# ── formal spec / invariant artifact patterns ──────────────────────────────
+
+_CERTORA_PATTERN = re.compile(r"@custom:certora|rule\s+\w+|invariant\s+\w+")
+_SCRIBBLE_PATTERN = re.compile(r"///\s*#if_succeeds|///\s*#invariant")
+_SMT_PATTERN = re.compile(r"pragma\s+experimental\s+SMTChecker")
+_HALMOS_PATTERN = re.compile(r"\bcheck_\w+|\bhalmos\b")
+_ECHIDNA_PATTERN = re.compile(r"\bechidna_\w+|\bproperty_\w+")
+
 
 # ── per-file scan ──────────────────────────────────────────────────────────
 
@@ -242,6 +250,66 @@ def _determine_untested(
     return sorted(set(untested))
 
 
+# ── formal spec detection ───────────────────────────────────────────────────
+
+
+def _detect_formal_specs(repo: Path) -> list[str]:
+    """Detect existing formal verification artifacts in the repo."""
+    specs: list[str] = []
+
+    # Certora spec directories
+    for name in ("spec", "certora"):
+        d = repo / name
+        if d.is_dir():
+            cvl_files = list(d.rglob("*.spec")) + list(d.rglob("*.cvl"))
+            if cvl_files:
+                specs.append(f"certora ({len(cvl_files)} spec files in {name}/)")
+
+    # Echidna / Medusa config files
+    if (repo / "echidna.yaml").exists():
+        specs.append("echidna (echidna.yaml)")
+    if (repo / "medusa.json").exists():
+        specs.append("medusa (medusa.json)")
+
+    # Scan source files for inline formal spec annotations
+    all_sol = list(repo.rglob("*.sol"))
+    dep_dirs = [repo / d for d in ("lib", "node_modules") if (repo / d).is_dir()]
+
+    scribble_files: list[str] = []
+    smt_files: list[str] = []
+    halmos_files: list[str] = []
+    echidna_files: list[str] = []
+
+    for f in all_sol:
+        if any(f.is_relative_to(d) for d in dep_dirs):
+            continue
+        try:
+            text = f.read_text(errors="replace")
+        except OSError:
+            continue
+        rel = str(f.relative_to(repo))
+
+        if _SCRIBBLE_PATTERN.search(text):
+            scribble_files.append(rel)
+        if _SMT_PATTERN.search(text):
+            smt_files.append(rel)
+        if _HALMOS_PATTERN.search(text):
+            halmos_files.append(rel)
+        if _ECHIDNA_PATTERN.search(text):
+            echidna_files.append(rel)
+
+    if scribble_files:
+        specs.append(f"scribble annotations ({len(scribble_files)} files)")
+    if smt_files:
+        specs.append(f"SMTChecker pragmas ({len(smt_files)} files)")
+    if halmos_files:
+        specs.append(f"halmos symbolic tests ({len(halmos_files)} files)")
+    if echidna_files:
+        specs.append(f"echidna/medusa properties ({len(echidna_files)} files)")
+
+    return specs
+
+
 # ── orchestrator ────────────────────────────────────────────────────────────
 
 
@@ -363,6 +431,12 @@ def run_test_scan(
     scope_contracts = fingerprint.get("scope", {}).get("contracts", [])
     untested = _determine_untested(scope_contracts, zero_cov, scans)
 
+    # ── formal spec / invariant artifact detection ──────────────────────
+    formal_specs = _detect_formal_specs(repo)
+    if formal_specs:
+        _log(f"formal specs detected: {formal_specs}")
+        save_raw(output_dir, "formal-specs", "\n".join(formal_specs))
+
     # ── build result ────────────────────────────────────────────────────
     ts = TestScan(
         testCount=total_tests,
@@ -376,6 +450,7 @@ def run_test_scan(
         untestedPaths=untested,
         bulloakTreeFiles=len(tree_files),
         bulloakMissingBranches=bulloak_missing,
+        formalSpecs=formal_specs,
     )
 
     _log(

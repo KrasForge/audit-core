@@ -12,6 +12,10 @@ import pytest
 from audit_core.models import RiskCluster, ThreatModel
 from audit_core.phases.p2_threat_modeling.threat_tooling import (
     _find_source_root,
+    build_attack_trees,
+    _detect_protocol_types,
+    _annotate_defenses,
+    _build_boundary_tree,
     run_certora_check,
     run_echidna_config,
     run_foundry_invariant_check,
@@ -546,3 +550,266 @@ class TestCLI:
             with pytest.raises(SystemExit) as exc:
                 main()
             assert exc.value.code == 0
+
+
+# ── _detect_protocol_types ─────────────────────────────────────────────────
+
+
+class TestDetectProtocolTypes:
+    def test_empty(self):
+        assert _detect_protocol_types({}, [], []) == []
+
+    def test_vault_from_category(self):
+        types = _detect_protocol_types({"category": "Vault"}, [], [])
+        assert "vault" in types
+
+    def test_erc4626_from_ercs(self):
+        types = _detect_protocol_types({"ercsDetected": ["ERC-4626"]}, [], [])
+        assert "vault" in types
+
+    def test_bridge_from_category(self):
+        types = _detect_protocol_types({"category": "bridge"}, [], [])
+        assert "bridge" in types
+
+    def test_lending_from_category(self):
+        types = _detect_protocol_types({"category": "lending"}, [], [])
+        assert "lending" in types
+
+    def test_dex_from_category(self):
+        types = _detect_protocol_types({"category": "AMM"}, [], [])
+        assert "dex" in types
+
+    def test_governance_from_category(self):
+        types = _detect_protocol_types({"category": "governance"}, [], [])
+        assert "governance" in types
+
+    def test_zk_from_category(self):
+        types = _detect_protocol_types({"category": "zk"}, [], [])
+        assert "zk" in types
+
+    def test_upgradeable_from_upgrade_model(self):
+        types = _detect_protocol_types({"upgradeModel": "UUPS"}, [], [])
+        assert "upgradeable" in types
+
+    def test_no_upgrade_when_none(self):
+        types = _detect_protocol_types({"upgradeModel": "none"}, [], [])
+        assert "upgradeable" not in types
+
+    def test_from_specialist_module(self):
+        types = _detect_protocol_types({"specialistModule": "vault"}, [], [])
+        assert "vault" in types
+
+    def test_governance_from_boundaries(self):
+        types = _detect_protocol_types({}, [{"name": "governance boundary"}], [])
+        assert "governance" in types
+
+    def test_bridge_from_risk_clusters(self):
+        types = _detect_protocol_types({}, [], [{"name": "bridge relay risk"}])
+        assert "bridge" in types
+
+    def test_multiple_types(self):
+        fp = {"category": "lending", "upgradeModel": "UUPS", "ercsDetected": ["ERC-4626"]}
+        types = _detect_protocol_types(fp, [], [])
+        assert "lending" in types
+        assert "upgradeable" in types
+        assert "vault" in types
+
+    def test_sorted_output(self):
+        fp = {"category": "lending", "upgradeModel": "UUPS"}
+        types = _detect_protocol_types(fp, [], [])
+        assert types == sorted(types)
+
+
+# ── _annotate_defenses ─────────────────────────────────────────────────────
+
+
+class TestAnnotateDefenses:
+    def test_no_defenses(self):
+        from audit_core.models import AttackTreeNode
+        root = AttackTreeNode(goal="root", type="OR", children=[
+            AttackTreeNode(goal="leaf attack", type="LEAF"),
+        ])
+        _annotate_defenses(root, [], [])
+        assert not root.children[0].mitigated
+
+    def test_matching_defense(self):
+        from audit_core.models import AttackTreeNode
+        root = AttackTreeNode(goal="root", type="OR", children=[
+            AttackTreeNode(goal="Initialize implementation directly", type="LEAF"),
+        ])
+        boundaries = [{"name": "implementation proxy", "validation": "initialize check"}]
+        _annotate_defenses(root, boundaries, [])
+        assert root.children[0].mitigated
+
+    def test_no_match_insufficient_words(self):
+        from audit_core.models import AttackTreeNode
+        root = AttackTreeNode(goal="root", type="OR", children=[
+            AttackTreeNode(goal="Flash loan voting power", type="LEAF"),
+        ])
+        boundaries = [{"name": "unrelated boundary", "validation": "check"}]
+        _annotate_defenses(root, boundaries, [])
+        assert not root.children[0].mitigated
+
+
+# ── _build_boundary_tree ───────────────────────────────────────────────────
+
+
+class TestBuildBoundaryTree:
+    def test_empty(self):
+        assert _build_boundary_tree([]) is None
+
+    def test_single_boundary(self):
+        tree = _build_boundary_tree([{"name": "oracle", "riskLevel": "high"}])
+        assert tree is not None
+        assert tree.id == "boundary-derived"
+        assert tree.protocolType == "cross-cutting"
+        assert len(tree.root.children) == 1
+        assert tree.root.children[0].feasibility == "high"
+
+    def test_multiple_boundaries(self):
+        boundaries = [
+            {"name": "oracle", "riskLevel": "critical"},
+            {"name": "proxy", "riskLevel": "medium"},
+            {"name": "callback", "riskLevel": "low"},
+        ]
+        tree = _build_boundary_tree(boundaries)
+        assert len(tree.root.children) == 3
+        assert tree.root.children[0].feasibility == "high"
+        assert tree.root.children[1].feasibility == "medium"
+        assert tree.root.children[2].feasibility == "low"
+
+    def test_empty_name_skipped(self):
+        tree = _build_boundary_tree([{"name": "", "riskLevel": "high"}])
+        assert tree is None
+
+
+# ── build_attack_trees ─────────────────────────────────────────────────────
+
+
+class TestBuildAttackTrees:
+    def test_empty(self, tmp_path):
+        trees = build_attack_trees({}, {})
+        # Only boundary-derived tree skipped (no boundaries), so empty
+        assert trees == []
+
+    def test_vault_from_fingerprint(self, tmp_path):
+        fp = {"category": "Vault", "ercsDetected": ["ERC-4626"]}
+        trees = build_attack_trees(fp, {})
+        ids = [t.id for t in trees]
+        assert "vault-exploit" in ids
+
+    def test_upgradeable_tree(self):
+        fp = {"upgradeModel": "UUPS"}
+        trees = build_attack_trees(fp, {})
+        ids = [t.id for t in trees]
+        assert "upgrade-exploit" in ids
+
+    def test_lending_tree(self):
+        fp = {"category": "lending"}
+        trees = build_attack_trees(fp, {})
+        ids = [t.id for t in trees]
+        assert "lending-exploit" in ids
+
+    def test_dex_tree(self):
+        fp = {"category": "AMM"}
+        trees = build_attack_trees(fp, {})
+        ids = [t.id for t in trees]
+        assert "dex-exploit" in ids
+
+    def test_bridge_tree(self):
+        fp = {"category": "bridge"}
+        trees = build_attack_trees(fp, {})
+        ids = [t.id for t in trees]
+        assert "bridge-exploit" in ids
+
+    def test_governance_tree(self):
+        fp = {"category": "governance"}
+        trees = build_attack_trees(fp, {})
+        ids = [t.id for t in trees]
+        assert "governance-takeover" in ids
+
+    def test_zk_tree(self):
+        fp = {"category": "zk"}
+        trees = build_attack_trees(fp, {})
+        ids = [t.id for t in trees]
+        assert "zk-exploit" in ids
+
+    def test_multiple_protocol_types(self):
+        fp = {"category": "lending", "upgradeModel": "UUPS"}
+        trees = build_attack_trees(fp, {})
+        ids = [t.id for t in trees]
+        assert "lending-exploit" in ids
+        assert "upgrade-exploit" in ids
+
+    def test_boundary_derived_tree(self):
+        tm = {"trustBoundaries": [{"name": "oracle", "riskLevel": "high"}]}
+        trees = build_attack_trees({}, tm)
+        ids = [t.id for t in trees]
+        assert "boundary-derived" in ids
+
+    def test_tree_has_children(self):
+        fp = {"category": "Vault"}
+        trees = build_attack_trees(fp, {})
+        vault_tree = [t for t in trees if t.id == "vault-exploit"][0]
+        assert len(vault_tree.root.children) >= 5
+        assert vault_tree.root.type == "OR"
+
+    def test_leaves_have_feasibility(self):
+        fp = {"category": "Vault"}
+        trees = build_attack_trees(fp, {})
+        vault_tree = [t for t in trees if t.id == "vault-exploit"][0]
+        for child in vault_tree.root.children:
+            assert child.feasibility in ("high", "medium", "low")
+
+    def test_serializable(self):
+        fp = {"category": "lending", "upgradeModel": "UUPS"}
+        tm = {"trustBoundaries": [{"name": "oracle", "riskLevel": "high"}]}
+        trees = build_attack_trees(fp, tm)
+        from dataclasses import asdict
+        for tree in trees:
+            d = asdict(tree)
+            j = json.dumps(d)
+            loaded = json.loads(j)
+            assert "root" in loaded
+            assert "children" in loaded["root"]
+
+    def test_defense_annotation(self):
+        fp = {"category": "Vault"}
+        tm = {"trustBoundaries": [
+            {"name": "first depositor inflation", "validation": "first depositor inflation attack protection"},
+        ]}
+        trees = build_attack_trees(fp, tm)
+        vault_tree = [t for t in trees if t.id == "vault-exploit"][0]
+        first_leaf = vault_tree.root.children[0]
+        # The first leaf is "First depositor inflation attack" — should be mitigated
+        assert first_leaf.mitigated
+
+
+# ── orchestrator attack tree integration ───────────────────────────────────
+
+
+class TestOrchestratorAttackTrees:
+    def test_attack_trees_in_result(self, tmp_path):
+        fp = {"category": "Vault"}
+        result = run_threat_tooling(
+            tmp_path, {}, {}, output_dir=tmp_path, skip_tools=True, fingerprint=fp,
+        )
+        assert len(result.attackTrees) >= 1
+        ids = [t.id for t in result.attackTrees]
+        assert "vault-exploit" in ids
+
+    def test_attack_trees_serialized(self, tmp_path):
+        fp = {"category": "lending"}
+        result = run_threat_tooling(
+            tmp_path, {}, {}, output_dir=tmp_path, skip_tools=True, fingerprint=fp,
+        )
+        d = result.to_dict()
+        assert "attackTrees" in d
+        assert len(d["attackTrees"]) >= 1
+
+    def test_no_fingerprint(self, tmp_path):
+        result = run_threat_tooling(
+            tmp_path, {}, {}, output_dir=tmp_path, skip_tools=True,
+        )
+        # No fingerprint → no protocol types → only boundary-derived (if any)
+        assert isinstance(result.attackTrees, list)

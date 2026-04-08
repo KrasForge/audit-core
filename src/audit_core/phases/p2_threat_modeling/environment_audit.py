@@ -385,6 +385,57 @@ def _assumptions_from_scope(scope: dict) -> list[EnvironmentAssumption]:
     return results
 
 
+def _assumptions_from_chain_checks(fingerprint: dict) -> list[EnvironmentAssumption]:
+    """Generate assumptions from Phase 1 chainChecks and transient storage signals."""
+    results: list[EnvironmentAssumption] = []
+
+    cc = fingerprint.get("chainChecks", {})
+    if cc:
+        if cc.get("push0Risk"):
+            results.append(EnvironmentAssumption(
+                assumption="Target chain supports PUSH0 opcode (EIP-3855)",
+                enforcedInCode=False,
+                breakageConsequence="Deployment fails or runtime revert on chains without PUSH0 support",
+            ))
+        for risk in cc.get("gasModelRisks", []):
+            results.append(EnvironmentAssumption(
+                assumption=f"Gas model assumption: {risk}",
+                enforcedInCode=False,
+                breakageConsequence="Gas-dependent logic misbehaves on chains with different gas pricing",
+            ))
+        if len(cc.get("targetChains", [])) > 1:
+            results.append(EnvironmentAssumption(
+                assumption="All target chains have identical EVM opcode behaviour",
+                enforcedInCode=False,
+                breakageConsequence="Chain-specific opcode differences cause unexpected behaviour",
+            ))
+
+    # Transient storage (EIP-1153)
+    unusual = fingerprint.get("unusualPatterns", [])
+    if any("tload" in p.lower() or "tstore" in p.lower() or "transient" in p.lower()
+           for p in unusual):
+        results.append(EnvironmentAssumption(
+            assumption="Transient storage (EIP-1153) clears at transaction end and is not shared across calls",
+            enforcedInCode=False,
+            breakageConsequence="Transient state persists within sub-calls enabling cross-function reentrancy via transient slots",
+        ))
+        results.append(EnvironmentAssumption(
+            assumption="try/catch blocks do not clear transient storage on revert",
+            enforcedInCode=False,
+            breakageConsequence="Reverted sub-call leaves stale transient data observable by caller",
+        ))
+
+    # CREATE2 / metamorphic
+    if any("create2" in p.lower() or "metamorphic" in p.lower() for p in unusual):
+        results.append(EnvironmentAssumption(
+            assumption="Code at CREATE2-deployed address is immutable after deployment",
+            enforcedInCode=False,
+            breakageConsequence="SELFDESTRUCT + CREATE2 redeployment replaces contract code at trusted address",
+        ))
+
+    return results
+
+
 def _dedup_assumptions(
     assumptions: list[EnvironmentAssumption],
 ) -> list[EnvironmentAssumption]:
@@ -424,6 +475,7 @@ def run_environment_audit(
     assumptions.extend(_assumptions_from_value_flow(value_flow))
     assumptions.extend(_assumptions_from_actors(actors))
     assumptions.extend(_assumptions_from_scope(scope))
+    assumptions.extend(_assumptions_from_chain_checks(fingerprint))
 
     # Weird-ERC20 checklist
     assumptions.extend(_assumptions_from_weird_erc20(fingerprint))
@@ -444,7 +496,7 @@ def run_environment_audit(
         for key in ("protocol", "date", "auditor", "trustBoundaries",
                      "riskClusters", "topBugClasses", "reviewQueue",
                      "traceSpecs", "flowSpecs", "specDriftFindings",
-                     "privilegeMatrix", "hypotheses", "notes"):
+                     "privilegeMatrix", "hypotheses", "attackTrees", "notes"):
             val = existing_tm.get(key)
             if val is not None:
                 setattr(result, key, val)

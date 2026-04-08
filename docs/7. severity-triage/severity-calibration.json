@@ -1,0 +1,13 @@
+{
+  "findings": [
+    {
+      "findingId": "",
+      "title": "",
+      "severitySuggestion": "",
+      "chainDetection": "",
+      "conditionAnnotation": "",
+      "designVsImpl": "",
+      "calibrationWarnings": []
+    }
+  ]
+}

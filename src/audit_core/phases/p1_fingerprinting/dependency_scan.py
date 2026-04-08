@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from audit_core.models import Dependency
-from audit_core.runner import log, save_raw, which
+from audit_core.runner import log, run, save_raw, which
 
 PHASE = "1.2.4"
 
@@ -358,6 +358,12 @@ _OZ_IMPORT_PATTERN = re.compile(
     re.MULTILINE,
 )
 
+# ── Hardcoded addresses (chain-specific assumptions) ────────────────────────
+
+_HARDCODED_ADDR_PATTERN = re.compile(
+    r"\b(0x[0-9a-fA-F]{40})\b"
+)
+
 
 # ── per-file scan ───────────────────────────────────────────────────────────
 
@@ -366,6 +372,7 @@ class _FileScanResult:
     path: str = ""
     deps_found: list[str] = field(default_factory=list)  # dep names
     oz_imports: list[str] = field(default_factory=list)
+    hardcoded_addresses: list[str] = field(default_factory=list)
 
 
 def _scan_file(path: Path, rel: str) -> _FileScanResult:
@@ -385,6 +392,16 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
         imp = m.group(1)
         if imp not in result.oz_imports:
             result.oz_imports.append(imp)
+
+    # Hardcoded addresses (skip comment lines)
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("//") or stripped.startswith("*"):
+            continue
+        for m in _HARDCODED_ADDR_PATTERN.finditer(stripped):
+            addr = m.group(1)
+            if addr not in result.hardcoded_addresses:
+                result.hardcoded_addresses.append(addr)
 
     return result
 
@@ -473,6 +490,27 @@ def _collect_oz_imports(scan_results: list[_FileScanResult]) -> list[str]:
     return sorted(imports)
 
 
+# ── dependency CVE audit ────────────────────────────────────────────────────
+
+def _run_dep_audit(repo: Path, output_dir: Path | None) -> None:
+    """Run npm/yarn audit for known CVEs in JS dependencies."""
+    pkg = repo / "package.json"
+    if not pkg.exists():
+        return
+    if which("npm"):
+        _log("npm audit")
+        r = run(["npm", "audit", "--json"], cwd=repo, timeout=120)
+        raw = (r.stdout or "") + (r.stderr or "")
+        if raw.strip():
+            save_raw(output_dir, "npm-audit", raw)
+    elif which("yarn"):
+        _log("yarn audit")
+        r = run(["yarn", "audit", "--json"], cwd=repo, timeout=120)
+        raw = (r.stdout or "") + (r.stderr or "")
+        if raw.strip():
+            save_raw(output_dir, "yarn-audit", raw)
+
+
 # ── orchestration ───────────────────────────────────────────────────────────
 
 def run_dependency_scan(
@@ -525,6 +563,21 @@ def run_dependency_scan(
     # Save OZ import listing as raw output
     if oz_imports:
         save_raw(output_dir, "openzeppelin-imports", "\n".join(oz_imports))
+
+    # Collect and save hardcoded addresses
+    all_addrs: list[str] = []
+    for res in scan_results:
+        for addr in res.hardcoded_addresses:
+            entry = f"{res.path}: {addr}"
+            if entry not in all_addrs:
+                all_addrs.append(entry)
+    if all_addrs:
+        save_raw(output_dir, "hardcoded-addresses", "\n".join(all_addrs))
+        _log(f"hardcoded addresses: {len(all_addrs)} across {sum(1 for r in scan_results if r.hardcoded_addresses)} files")
+
+    # Dependency CVE scan (npm audit / yarn audit)
+    if not skip_tools:
+        _run_dep_audit(repo, output_dir)
 
     # Check vendored deps from provenance.json
     vendored = provenance.get("vendoredDeps", [])
