@@ -1,4 +1,8 @@
 {
+  "meta": {
+    "populatedBy": ["0.3"],
+    "consumedBy": ["4B"]
+  },
   "protocolType": "",
   "priorityObjectives": [],
   "selection": {

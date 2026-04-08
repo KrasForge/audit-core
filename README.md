@@ -57,12 +57,12 @@ Phase 1  Fingerprinting        → environment.json, fingerprint.json, actors.js
 Phase 2  Threat Modeling        → threat-model.json, invariants.json
 Phase 3  Automated Triage       → static-analysis.json, triage.json,
                                   coverage-analysis.json, visualizations.json
-Phase 4  Manual Review          → (human-driven, templates provided)
+Phase 4  Manual Review          → review-prep.json (4A auto) + human review
 Phase 5  Dynamic Analysis       → test-prep.json, test-workspace.json
 Phase 6  Exploit Development    → exploit-prep.json, exploit-validation.json
 Phase 7  Severity Triage        → severity-prep.json, severity-calibration.json
 Phase 8  Reporting              → report-prep.json
-Phase 9  Remediation            → (templates provided)
+Phase 9  Remediation            → remediation.json
 ```
 
 See [docs/pipeline.md](docs/pipeline.md) for the full data-flow diagram and per-phase internal pipelines.
@@ -110,6 +110,7 @@ Every subcommand accepts `--output-dir` and most accept `--skip-tools`.
 | `cross-referencing` | `xref` | 3.2.2 | `triage.json` |
 | `fp-classification` | `fpc` | 3.2.3 | `triage.json` |
 | `triage-output` | `tout` | 3.2.4 | `triage.json` |
+| `review-prep` | `rwp` | 4A | `review-prep.json` |
 | `test-prep` | `tp` | 5A | `test-prep.json` |
 | `test-workspace` | `twk` | 5B | `test-workspace.json` |
 | `exploit-prep` | `ep` | 6A | `exploit-prep.json` |
@@ -117,6 +118,7 @@ Every subcommand accepts `--output-dir` and most accept `--skip-tools`.
 | `severity-prep` | `sp` | 7A | `severity-prep.json` |
 | `severity-calibration` | `sc` | 7B | `severity-calibration.json` |
 | `report-prep` | `rep` | 8A | `report-prep.json` |
+| `remediation-check` | `rc` | 9A | `remediation.json` |
 
 ## Output Directory Structure
 
@@ -144,6 +146,7 @@ audit-output/
 │   ├── coverage-analysis.json
 │   └── visualizations.json
 ├── p4_manual_review/
+│   └── review-prep.json
 ├── p5_dynamic_analysis/
 │   ├── test-prep.json
 │   └── test-workspace.json
@@ -156,6 +159,7 @@ audit-output/
 ├── p8_reporting/
 │   └── report-prep.json
 └── p9_remediation/
+    └── remediation.json
 ```
 
 ## Data Model
@@ -177,7 +181,8 @@ Most JSON artefacts are backed by typed Python dataclasses in [`src/audit_core/m
 | `ThreatModel` | `threat-model.json` | Trust boundaries, risk clusters, review queue, hypotheses |
 | `Invariants` | `invariants.json` | Accounting, authorization, lifecycle, economic invariants |
 | `StaticAnalysis` | `static-analysis.json` | Tool runs and normalized findings |
-| `Triage` | `triage.json` | Confirmed leads, suspicious items, dismissed items |
+| `Triage` | `triage.json` | Confirmed leads, suspicious items, dismissed items — with DASP-10 categories, confidence scores, per-detector hit rates, and root-cause correlation groups |
+| `ReviewPrep` | `review-prep.json` | Transfer sites, auth surface, CVE scan, upgrade checks, gas patterns |
 | `TestPrep` | `test-prep.json` | Existing suite results, discovered invariants, differential scaffolds |
 | `TestWorkspace` | `test-workspace.json` | Handler scaffolds, fuzz campaigns, adversarial mocks |
 | `ExploitPrep` | `exploit-prep.json` | Exploit candidates with economics templates |
@@ -185,6 +190,7 @@ Most JSON artefacts are backed by typed Python dataclasses in [`src/audit_core/m
 | `SeverityPrep` | `severity-prep.json` | Impact pre-fill, confidence scoring, platform rubrics |
 | `SeverityCalibration` | `severity-calibration.json` | Chain detection, condition annotation, design vs impl |
 | `ReportPrep` | `report-prep.json` | Finding IDs, pre-filled write-ups, platform template |
+| `Remediation` | `remediation.json` | Fixes, deployment, operational readiness, knowledge capture, scanner health |
 
 ## External Tools
 
@@ -200,6 +206,17 @@ The framework orchestrates these tools when available (all optional):
 - **AI/LLM**: Ollama, OpenAI, Anthropic (via `llm.py` adapter — local-first, optional)
 - **MCP servers**: mcp-etherscan, mcp-github, mcp-fetch, mcp-evm, mcp-brave-search, mcp-alchemy, mcp-dune
 - **Other**: Bulloak, git-cliff, erc20-verifier, Trace2Inv, Auditbase
+
+## Phase 3 Triage Pipeline
+
+The automated triage sub-pipeline (3.2.1 → 3.2.4) enriches raw scanner findings with:
+
+- **DASP-10 classification** — every finding is tagged with a vulnerability category (e.g. `DASP-1: Reentrancy`)
+- **Root-cause correlation** — findings sharing the same file and DASP category are grouped under a `correlationGroup` to collapse related reports
+- **Confidence scoring** — cross-referencing computes a 0.0–1.0 score per finding based on how many independent evidence dimensions (risk cluster, hypothesis, invariant, attack tree, privilege matrix, recon exploit, etc.) corroborate it
+- **Per-detector hit rates** — `triage-stats.json` includes precision metrics per detector (confirmed / total), surfacing which scanners produce the most signal
+
+All four dimensions are preserved through the full pipeline: classification → cross-referencing → FP dismissal → final output.
 
 ## Testing
 

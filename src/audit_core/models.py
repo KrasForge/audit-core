@@ -154,6 +154,18 @@ class Coverage:
 
 
 @dataclass
+class ChainChecks:
+    targetChains: list[str] = field(default_factory=list)
+    evmVersion: str = ""
+    push0Risk: bool = False
+    blockPropertyUsage: list[str] = field(default_factory=list)
+    sequencerAware: bool = False
+    hardcodedAddresses: list[str] = field(default_factory=list)
+    gasModelRisks: list[str] = field(default_factory=list)
+    notes: str = ""
+
+
+@dataclass
 class Environment:
     framework: str = ""
     compilerVersions: list[str] = field(default_factory=list)
@@ -163,6 +175,7 @@ class Environment:
     buildWarnings: list[str] = field(default_factory=list)
     testResults: TestResults = field(default_factory=TestResults)
     coverage: Coverage = field(default_factory=Coverage)
+    chainChecks: ChainChecks = field(default_factory=ChainChecks)
     notes: str = ""
 
     def to_dict(self) -> dict:
@@ -367,6 +380,7 @@ class TestScan:
     untestedPaths: list[str] = field(default_factory=list)
     bulloakTreeFiles: int = 0
     bulloakMissingBranches: list[str] = field(default_factory=list)
+    formalSpecs: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -706,6 +720,25 @@ class Hypothesis:
 
 
 @dataclass
+class AttackTreeNode:
+    """A node in an attack-defense tree (AND/OR decomposition)."""
+    goal: str = ""
+    type: str = "OR"  # "AND" | "OR" | "LEAF" | "DEFENSE"
+    description: str = ""
+    feasibility: str = ""  # "high" | "medium" | "low" | ""
+    mitigated: bool = False
+    children: list["AttackTreeNode"] = field(default_factory=list)
+
+
+@dataclass
+class AttackTree:
+    """A complete attack tree rooted at a top-level attacker goal."""
+    id: str = ""
+    protocolType: str = ""
+    root: AttackTreeNode = field(default_factory=AttackTreeNode)
+
+
+@dataclass
 class ThreatModel:
     protocol: str = ""
     date: str = ""
@@ -720,6 +753,7 @@ class ThreatModel:
     specDriftFindings: list[SpecDriftFinding] = field(default_factory=list)
     privilegeMatrix: list[PrivilegeMatrixEntry] = field(default_factory=list)
     hypotheses: list[Hypothesis] = field(default_factory=list)
+    attackTrees: list[AttackTree] = field(default_factory=list)
     notes: str = ""
 
     def to_dict(self) -> dict:
@@ -837,6 +871,9 @@ class ConfirmedLead:
     line: int = 0
     matchesRiskCluster: str = ""
     reason: str = ""
+    confidence: float = 0.0
+    category: str = ""
+    correlationGroup: str = ""
 
 
 @dataclass
@@ -845,6 +882,9 @@ class SuspiciousItem:
     file: str = ""
     line: int = 0
     reason: str = ""
+    confidence: float = 0.0
+    category: str = ""
+    correlationGroup: str = ""
 
 
 @dataclass
@@ -961,6 +1001,50 @@ class TestWorkspace:
     adversarialMocks: list[AdversarialMock] = field(default_factory=list)
     triagedInvariants: list[TriagedInvariant] = field(default_factory=list)
     aggregatedResults: dict = field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Phase 5 — Dynamic Analysis Results (test-results.json) ──────────────
+
+
+@dataclass
+class TestRun:
+    method: str = ""
+    tool: str = ""
+    target: str = ""
+    property: str = ""
+    result: str = ""
+    counterexample: str = ""
+    duration: str = ""
+    coverage: str = ""
+    notes: str = ""
+
+
+@dataclass
+class Violation:
+    property: str = ""
+    method: str = ""
+    tool: str = ""
+    counterexample: str = ""
+    severity: str = ""
+    findingId: str = ""
+
+
+@dataclass
+class ProvenProperty:
+    property: str = ""
+    tool: str = ""
+    scope: str = ""
+
+
+@dataclass
+class DynamicAnalysisResults:
+    testRuns: list[TestRun] = field(default_factory=list)
+    violations: list[Violation] = field(default_factory=list)
+    provenProperties: list[ProvenProperty] = field(default_factory=list)
+    notes: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -1198,6 +1282,222 @@ class ReportPrep:
     preFilled: list[PreFilledFinding] = field(default_factory=list)
     platformTemplate: str = ""
     submissionPreSort: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Phase 4A — Automated Review Prep ─────────────────────────────────────
+
+
+@dataclass
+class TransferSite:
+    file: str = ""
+    line: int = 0
+    function: str = ""
+    transferType: str = ""
+    snippet: str = ""
+
+
+@dataclass
+class AuthEntry:
+    file: str = ""
+    function: str = ""
+    modifiers: list[str] = field(default_factory=list)
+    stateVarsWritten: list[str] = field(default_factory=list)
+
+
+@dataclass
+class CveFinding:
+    package: str = ""
+    version: str = ""
+    cve: str = ""
+    severity: str = ""
+    description: str = ""
+    source: str = ""
+
+
+@dataclass
+class UpgradeCheck:
+    tool: str = ""
+    passed: bool = False
+    findings: list[str] = field(default_factory=list)
+
+
+@dataclass
+class GasPattern:
+    file: str = ""
+    line: int = 0
+    pattern: str = ""
+    snippet: str = ""
+
+
+@dataclass
+class ReviewPrep:
+    transferSites: list[TransferSite] = field(default_factory=list)
+    authSurface: list[AuthEntry] = field(default_factory=list)
+    cveScan: list[CveFinding] = field(default_factory=list)
+    upgradeChecks: list[UpgradeCheck] = field(default_factory=list)
+    gasPatterns: list[GasPattern] = field(default_factory=list)
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Phase 4B — Semi-Automated Review ─────────────────────────────────────
+
+
+@dataclass
+class AccountingVar:
+    contract: str = ""
+    name: str = ""
+    varType: str = ""
+    role: str = ""
+
+
+@dataclass
+class AccountingEquation:
+    contract: str = ""
+    variables: list[AccountingVar] = field(default_factory=list)
+    shareEquation: str = ""
+    propertyStubs: list[str] = field(default_factory=list)
+    suspiciousRounding: list[str] = field(default_factory=list)
+
+
+@dataclass
+class DiffTarget:
+    reference: str = ""
+    modifiedFiles: list[str] = field(default_factory=list)
+    addedLines: int = 0
+    removedLines: int = 0
+    diffuscScaffold: str = ""
+
+
+@dataclass
+class MevSurface:
+    function: str = ""
+    file: str = ""
+    line: int = 0
+    missingProtection: str = ""
+    isValueChanging: bool = False
+
+
+@dataclass
+class CoverageGapAgg:
+    untestedRiskClusters: list[str] = field(default_factory=list)
+    untracedTransferSites: list[str] = field(default_factory=list)
+    zeroCoverageFunctions: list[str] = field(default_factory=list)
+    unresolvedSuspicious: list[str] = field(default_factory=list)
+    unguardedStateWriters: list[str] = field(default_factory=list)
+
+
+@dataclass
+class FuzzScaffold:
+    contract: str = ""
+    tool: str = ""
+    scaffoldPath: str = ""
+    invariantsCovered: list[str] = field(default_factory=list)
+
+
+@dataclass
+class AttackChecklistItem:
+    contract: str = ""
+    objective: int = 0
+    objectiveLabel: str = ""
+    relevant: bool = False
+    notes: str = ""
+
+
+@dataclass
+class OffChainActorEntry:
+    role: str = ""
+    file: str = ""
+    line: int = 0
+    pattern: str = ""
+    trustAssumption: str = ""
+
+
+@dataclass
+class ReviewWorkspace:
+    accountingEquations: list[AccountingEquation] = field(default_factory=list)
+    diffTargets: list[DiffTarget] = field(default_factory=list)
+    mevSurfaces: list[MevSurface] = field(default_factory=list)
+    coverageGaps: CoverageGapAgg = field(default_factory=CoverageGapAgg)
+    fuzzScaffolds: list[FuzzScaffold] = field(default_factory=list)
+    attackChecklist: list[AttackChecklistItem] = field(default_factory=list)
+    offChainActors: list[OffChainActorEntry] = field(default_factory=list)
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Phase 9A — Automated Remediation Prep ────────────────────────────────
+
+
+@dataclass
+class FixVerification:
+    findingId: str = ""
+    commitHash: str = ""
+    status: str = ""
+    rootCauseAddressed: bool = False
+    pocResult: str = ""
+    regressionResult: str = ""
+    storageLayoutSafe: bool = True
+    notes: str = ""
+
+
+@dataclass
+class DeploymentVerification:
+    bytecodeMatch: bool = False
+    commitMatch: bool = False
+    proxyWiring: str = ""
+    initializerCalled: bool = False
+    parametersCorrect: bool = False
+    verificationLinks: list[str] = field(default_factory=list)
+
+
+@dataclass
+class OperationalReadiness:
+    keyManagement: str = ""
+    multisigDistribution: str = ""
+    emergencyProcedures: str = ""
+    monitoring: list[str] = field(default_factory=list)
+    notes: str = ""
+
+
+@dataclass
+class KnowledgeCaptured:
+    bugPatterns: list[str] = field(default_factory=list)
+    scannerRules: list[str] = field(default_factory=list)
+    invariantTemplates: list[str] = field(default_factory=list)
+    flowTemplates: list[str] = field(default_factory=list)
+    adversarialMocks: list[str] = field(default_factory=list)
+    postEngagementReview: str = ""
+
+
+@dataclass
+class ScannerHealth:
+    totalRules: int = 0
+    newRulesAdded: int = 0
+    hitRate: str = ""
+    falsePositiveRate: str = ""
+
+
+@dataclass
+class Remediation:
+    fixes: list[FixVerification] = field(default_factory=list)
+    deployment: DeploymentVerification = field(
+        default_factory=DeploymentVerification,
+    )
+    operationalReadiness: OperationalReadiness = field(
+        default_factory=OperationalReadiness,
+    )
+    knowledgeCaptured: KnowledgeCaptured = field(
+        default_factory=KnowledgeCaptured,
+    )
+    scannerHealth: ScannerHealth = field(default_factory=ScannerHealth)
 
     def to_dict(self) -> dict:
         return asdict(self)

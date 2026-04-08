@@ -1,4 +1,8 @@
 {
+  "meta": {
+    "populatedBy": ["0.2"],
+    "consumedBy": ["1.1", "1.2.4", "4B", "5A"]
+  },
   "commit": "",
   "commitVerified": false,
   "submodules": [
