@@ -54,8 +54,13 @@ def _upstream(output_dir: Path, phase_dir: str, name: str) -> dict:
 
 
 def _write_and_return(path: Path, data: dict) -> dict:
+    from audit_core.render import render as _render_md
+
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2) + "\n")
+    md = _render_md(path.name, data)
+    if md:
+        path.with_suffix(".md").write_text(md + "\n")
     return data
 
 
@@ -1233,6 +1238,138 @@ def read_artifact(artifact: str) -> str:
     if not path.exists():
         return json.dumps({"error": f"artifact not found: {path}"})
     return path.read_text()
+
+
+# ── External MCP Servers ────────────────────────────────────────────────
+
+_EXTERNAL_SERVERS: list[dict] = [
+    # Tier 1
+    {
+        "name": "github",
+        "tier": 1,
+        "package": "@modelcontextprotocol/server-github",
+        "install": "npx -y @modelcontextprotocol/server-github",
+        "envVars": ["GITHUB_PERSONAL_ACCESS_TOKEN"],
+        "phases": ["0.2 provenance", "1.6.4 git-history", "9.1 remediation"],
+        "feeds": ["provenance.json", "recon.json"],
+        "description": "GitHub API: PR diffs, commit history, CI status, file contents.",
+    },
+    {
+        "name": "etherscan",
+        "tier": 1,
+        "package": "mcp-etherscan",
+        "install": "npx -y mcp-etherscan",
+        "envVars": ["ETHERSCAN_API_KEY"],
+        "phases": ["0.2 provenance", "1.3.1 metadata", "1.3.2 selectors", "6A exploit-prep"],
+        "feeds": ["fingerprint.json", "provenance.json"],
+        "description": "Etherscan API: verified source, ABI, deployment tx, compiler settings.",
+    },
+    {
+        "name": "fetch",
+        "tier": 1,
+        "package": "@modelcontextprotocol/server-fetch",
+        "install": "npx -y @modelcontextprotocol/server-fetch",
+        "envVars": [],
+        "phases": ["1.6.3 spec-drift", "2.3 spec-reconstruction"],
+        "feeds": ["recon.json", "threat-model.json", "invariants.json"],
+        "description": "Web page fetch: audit reports, whitepapers, docs, governance posts.",
+    },
+    # Tier 2
+    {
+        "name": "evm",
+        "tier": 2,
+        "package": "mcp-evm",
+        "install": "npx -y mcp-evm",
+        "envVars": ["EVM_RPC_URL"],
+        "phases": ["1.3.4 structural", "1.2.3 value-flow", "6A exploit-prep", "9.2 deployment"],
+        "feeds": ["fingerprint.json", "attack-surface.json"],
+        "description": "Direct EVM RPC: eth_getCode, eth_getStorageAt, debug_traceTransaction.",
+    },
+    {
+        "name": "brave-search",
+        "tier": 2,
+        "package": "@modelcontextprotocol/server-brave-search",
+        "install": "npx -y @modelcontextprotocol/server-brave-search",
+        "envVars": ["BRAVE_API_KEY"],
+        "phases": ["1.6.2 ecosystem-recon", "3.2.2 cross-referencing"],
+        "feeds": ["recon.json", "threat-model.json"],
+        "description": "Web search: exploit history, CVE lookup, protocol intelligence.",
+    },
+    {
+        "name": "alchemy",
+        "tier": 2,
+        "package": "@anthropic/mcp-alchemy",
+        "install": "npx -y @anthropic/mcp-alchemy",
+        "envVars": ["ALCHEMY_API_KEY"],
+        "phases": ["1.2.3 value-flow", "6A exploit-prep"],
+        "feeds": ["value-flow.json", "exploit-prep.json"],
+        "description": "Alchemy enhanced RPC: token balances, NFT metadata, trace_call, TVL.",
+    },
+    # Tier 3
+    {
+        "name": "dune",
+        "tier": 3,
+        "package": "mcp-dune",
+        "install": "npx -y mcp-dune",
+        "envVars": ["DUNE_API_KEY"],
+        "phases": ["6A exploit economics"],
+        "feeds": ["exploit-prep.json", "exploit-validation.json"],
+        "description": "Dune Analytics SQL: TVL time series, gas stats, flash loan pool sizes.",
+    },
+    {
+        "name": "sqlite-kb",
+        "tier": 3,
+        "package": "@modelcontextprotocol/server-sqlite",
+        "install": "npx -y @modelcontextprotocol/server-sqlite <db-path>",
+        "envVars": [],
+        "phases": ["3.2.2 cross-referencing", "7.3 severity-calibration", "9.4 knowledge-capture"],
+        "feeds": ["triage.json", "severity-calibration.json"],
+        "description": "Local SQLite knowledge base: past findings, exploit patterns, TP/FP rates.",
+    },
+]
+
+
+@mcp.tool()
+def list_external_servers(tier: int | None = None) -> list[dict]:
+    """List external MCP servers that complement audit-core.
+
+    These servers provide on-chain data, web search, and knowledge base
+    capabilities that audit-core tools can reference during an audit.
+    Filter by tier (1=essential, 2=high-value, 3=nice-to-have).
+    """
+    if tier is not None:
+        return [s for s in _EXTERNAL_SERVERS if s["tier"] == tier]
+    return _EXTERNAL_SERVERS
+
+
+@mcp.tool()
+def check_external_server_env(name: str | None = None) -> dict:
+    """Check which external MCP servers have their required env vars set.
+
+    Returns readiness status for each server. Pass a server name to check
+    only that server, or omit to check all.
+    """
+    import os
+
+    results: dict[str, dict] = {}
+    servers = _EXTERNAL_SERVERS
+    if name:
+        servers = [s for s in _EXTERNAL_SERVERS if s["name"] == name]
+        if not servers:
+            return {"error": f"unknown server: {name}",
+                    "available": [s["name"] for s in _EXTERNAL_SERVERS]}
+
+    for srv in servers:
+        env_vars = srv["envVars"]
+        if not env_vars:
+            results[srv["name"]] = {"ready": True, "missing": []}
+        else:
+            missing = [v for v in env_vars if not os.environ.get(v)]
+            results[srv["name"]] = {
+                "ready": len(missing) == 0,
+                "missing": missing,
+            }
+    return results
 
 
 # ── Entrypoint ─────────────────────────────────────────────────────────

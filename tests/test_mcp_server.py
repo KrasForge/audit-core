@@ -11,8 +11,11 @@ import pytest
 
 from audit_core.mcp_server import (
     _ARTIFACT_MAP,
+    _EXTERNAL_SERVERS,
     _resolve,
     _write_and_return,
+    check_external_server_env,
+    list_external_servers,
     mcp,
     read_artifact,
 )
@@ -71,6 +74,7 @@ def test_all_tools_registered() -> None:
         "severity_prep", "severity_calibration", "severity_triage",
         "report_prep", "report_validation", "report_write",
         "remediation_check",
+        "list_external_servers", "check_external_server_env",
     ]
     for name in expected:
         assert name in tools, f"missing tool: {name}"
@@ -427,3 +431,94 @@ def test_report_write_tool(tmp_path: Path) -> None:
     data = json.loads(result[0].text)
     assert isinstance(data, dict)
     assert "findings" in data
+
+
+# ── external server registry ──────────────────────────────────────────
+
+
+def test_external_servers_registry_has_all_servers() -> None:
+    names = {s["name"] for s in _EXTERNAL_SERVERS}
+    expected = {
+        "github", "etherscan", "fetch",
+        "evm", "brave-search", "alchemy",
+        "dune", "sqlite-kb",
+    }
+    assert names == expected
+
+
+def test_external_servers_have_required_fields() -> None:
+    required_keys = {"name", "tier", "package", "install", "envVars",
+                     "phases", "feeds", "description"}
+    for srv in _EXTERNAL_SERVERS:
+        missing = required_keys - set(srv.keys())
+        assert not missing, f"{srv['name']} missing keys: {missing}"
+        assert srv["tier"] in (1, 2, 3)
+        assert isinstance(srv["envVars"], list)
+        assert isinstance(srv["phases"], list)
+        assert isinstance(srv["feeds"], list)
+
+
+def test_list_external_servers_all() -> None:
+    loop = asyncio.new_event_loop()
+    result = loop.run_until_complete(
+        mcp.call_tool("list_external_servers", {}),
+    )
+    loop.close()
+    data = [json.loads(item.text) for item in result[0]]
+    assert len(data) == 8
+
+
+def test_list_external_servers_by_tier() -> None:
+    loop = asyncio.new_event_loop()
+    result = loop.run_until_complete(
+        mcp.call_tool("list_external_servers", {"tier": 1}),
+    )
+    loop.close()
+    data = [json.loads(item.text) for item in result[0]]
+    assert len(data) == 3
+    assert all(s["tier"] == 1 for s in data)
+
+
+def test_check_external_server_env_unknown() -> None:
+    loop = asyncio.new_event_loop()
+    result = loop.run_until_complete(
+        mcp.call_tool("check_external_server_env", {"name": "nonexistent"}),
+    )
+    loop.close()
+    data = json.loads(result[0].text)
+    assert "error" in data
+
+
+def test_check_external_server_env_no_key_needed() -> None:
+    loop = asyncio.new_event_loop()
+    result = loop.run_until_complete(
+        mcp.call_tool("check_external_server_env", {"name": "fetch"}),
+    )
+    loop.close()
+    data = json.loads(result[0].text)
+    assert data["fetch"]["ready"] is True
+    assert data["fetch"]["missing"] == []
+
+
+def test_check_external_server_env_missing_key() -> None:
+    with patch.dict("os.environ", {}, clear=True):
+        loop = asyncio.new_event_loop()
+        result = loop.run_until_complete(
+            mcp.call_tool("check_external_server_env", {"name": "etherscan"}),
+        )
+        loop.close()
+        data = json.loads(result[0].text)
+        assert data["etherscan"]["ready"] is False
+        assert "ETHERSCAN_API_KEY" in data["etherscan"]["missing"]
+
+
+def test_check_external_server_env_key_present() -> None:
+    with patch.dict("os.environ", {"ETHERSCAN_API_KEY": "test-key"}):
+        loop = asyncio.new_event_loop()
+        result = loop.run_until_complete(
+            mcp.call_tool("check_external_server_env", {"name": "etherscan"}),
+        )
+        loop.close()
+        data = json.loads(result[0].text)
+        assert data["etherscan"]["ready"] is True
+        assert data["etherscan"]["missing"] == []

@@ -7,6 +7,8 @@ import json
 import sys
 from pathlib import Path
 
+from audit_core.render import render as _render_md
+
 DEFAULT_OUTPUT_DIR = "audit-output"
 
 
@@ -24,6 +26,17 @@ def _load_json(
             except (json.JSONDecodeError, OSError) as exc:
                 print(f"warning: failed to read {label}: {exc}", file=sys.stderr)
     return {}
+
+
+def _emit(path: Path, data: dict, *, markdown: bool = False) -> None:
+    """Write JSON artifact to *path* and optionally a Markdown sibling."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2))
+    print(json.dumps(data, indent=2))
+    if markdown:
+        md = _render_md(path.name, data)
+        if md:
+            path.with_suffix(".md").write_text(md + "\n")
 
 
 def _cmd_init(args: argparse.Namespace) -> None:
@@ -53,8 +66,7 @@ def _cmd_scope_recon(args: argparse.Namespace) -> None:
 
     out_path = output_dir / "p0_scoping" / "scope.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(scope.to_dict(), indent=2) + "\n")
-    print(json.dumps(scope.to_dict(), indent=2))
+    _emit(out_path, scope.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_provenance_check(args: argparse.Namespace) -> None:
@@ -91,8 +103,7 @@ def _cmd_provenance_check(args: argparse.Namespace) -> None:
 
     out_path = output_dir / "p0_scoping" / "provenance.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(prov.to_dict(), indent=2) + "\n")
-    print(json.dumps(prov.to_dict(), indent=2))
+    _emit(out_path, prov.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_environment_setup(args: argparse.Namespace) -> None:
@@ -130,8 +141,7 @@ def _cmd_environment_setup(args: argparse.Namespace) -> None:
 
     out_path = output_dir / "p1_fingerprinting" / "environment.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(env.to_dict(), indent=2) + "\n")
-    print(json.dumps(env.to_dict(), indent=2))
+    _emit(out_path, env.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_surface_scan(args: argparse.Namespace) -> None:
@@ -167,8 +177,7 @@ def _cmd_surface_scan(args: argparse.Namespace) -> None:
 
     out_path = output_dir / "p1_fingerprinting" / "fingerprint.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(fp.to_dict(), indent=2) + "\n")
-    print(json.dumps(fp.to_dict(), indent=2))
+    _emit(out_path, fp.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_control_plane_scan(args: argparse.Namespace) -> None:
@@ -220,8 +229,7 @@ def _cmd_control_plane_scan(args: argparse.Namespace) -> None:
 
     out_path = output_dir / "p1_fingerprinting" / "actors.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(actors.to_dict(), indent=2) + "\n")
-    print(json.dumps(actors.to_dict(), indent=2))
+    _emit(out_path, actors.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_value_flow_scan(args: argparse.Namespace) -> None:
@@ -270,8 +278,7 @@ def _cmd_value_flow_scan(args: argparse.Namespace) -> None:
 
     out_path = output_dir / "p1_fingerprinting" / "value-flow.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(vf.to_dict(), indent=2) + "\n")
-    print(json.dumps(vf.to_dict(), indent=2))
+    _emit(out_path, vf.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_dependency_scan(args: argparse.Namespace) -> None:
@@ -329,8 +336,7 @@ def _cmd_dependency_scan(args: argparse.Namespace) -> None:
             pass
     fp_data["dependencies"] = [asdict(d) for d in deps]
     fp_path.parent.mkdir(parents=True, exist_ok=True)
-    fp_path.write_text(json.dumps(fp_data, indent=2) + "\n")
-    print(json.dumps([asdict(d) for d in deps], indent=2))
+    _emit(fp_path, fp_data, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_test_scan(args: argparse.Namespace) -> None:
@@ -386,8 +392,7 @@ def _cmd_test_scan(args: argparse.Namespace) -> None:
             pass
     fp_data["testScan"] = asdict(ts)
     fp_path.parent.mkdir(parents=True, exist_ok=True)
-    fp_path.write_text(json.dumps(fp_data, indent=2) + "\n")
-    print(json.dumps(asdict(ts), indent=2))
+    _emit(fp_path, fp_data, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_metadata_fingerprint(args: argparse.Namespace) -> None:
@@ -437,8 +442,7 @@ def _cmd_metadata_fingerprint(args: argparse.Namespace) -> None:
             pass
     fp_data["metadataFingerprints"] = [asdict(f) for f in fps]
     fp_path.parent.mkdir(parents=True, exist_ok=True)
-    fp_path.write_text(json.dumps(fp_data, indent=2) + "\n")
-    print(json.dumps([asdict(f) for f in fps], indent=2))
+    _emit(fp_path, fp_data, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_selector_fingerprint(args: argparse.Namespace) -> None:
@@ -496,8 +500,7 @@ def _cmd_selector_fingerprint(args: argparse.Namespace) -> None:
             pass
     fp_data["selectorFingerprints"] = [asdict(f) for f in sfs]
     fp_path.parent.mkdir(parents=True, exist_ok=True)
-    fp_path.write_text(json.dumps(fp_data, indent=2) + "\n")
-    print(json.dumps([asdict(f) for f in sfs], indent=2))
+    _emit(fp_path, fp_data, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_abi_fingerprint(args: argparse.Namespace) -> None:
@@ -555,8 +558,7 @@ def _cmd_abi_fingerprint(args: argparse.Namespace) -> None:
             pass
     fp_data["abiFingerprints"] = [asdict(f) for f in afs]
     fp_path.parent.mkdir(parents=True, exist_ok=True)
-    fp_path.write_text(json.dumps(fp_data, indent=2) + "\n")
-    print(json.dumps([asdict(f) for f in afs], indent=2))
+    _emit(fp_path, fp_data, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_structural_fingerprint(args: argparse.Namespace) -> None:
@@ -614,8 +616,7 @@ def _cmd_structural_fingerprint(args: argparse.Namespace) -> None:
             pass
     fp_data["structuralFingerprints"] = [asdict(f) for f in sfs]
     fp_path.parent.mkdir(parents=True, exist_ok=True)
-    fp_path.write_text(json.dumps(fp_data, indent=2) + "\n")
-    print(json.dumps([asdict(f) for f in sfs], indent=2))
+    _emit(fp_path, fp_data, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_similarity_fingerprint(args: argparse.Namespace) -> None:
@@ -667,8 +668,7 @@ def _cmd_similarity_fingerprint(args: argparse.Namespace) -> None:
             pass
     fp_data["similarityFingerprints"] = [asdict(f) for f in sfs]
     fp_path.parent.mkdir(parents=True, exist_ok=True)
-    fp_path.write_text(json.dumps(fp_data, indent=2) + "\n")
-    print(json.dumps([asdict(f) for f in sfs], indent=2))
+    _emit(fp_path, fp_data, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_source_level_arch_viz(args: argparse.Namespace) -> None:
@@ -718,8 +718,7 @@ def _cmd_source_level_arch_viz(args: argparse.Namespace) -> None:
 
     viz_path = fp_dir / "visualizations.json"
     viz_path.parent.mkdir(parents=True, exist_ok=True)
-    viz_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(viz_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_storage_layout_viz(args: argparse.Namespace) -> None:
@@ -769,8 +768,7 @@ def _cmd_storage_layout_viz(args: argparse.Namespace) -> None:
 
     viz_path = fp_dir / "visualizations.json"
     viz_path.parent.mkdir(parents=True, exist_ok=True)
-    viz_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(viz_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_bytecode_arch_viz(args: argparse.Namespace) -> None:
@@ -813,8 +811,7 @@ def _cmd_bytecode_arch_viz(args: argparse.Namespace) -> None:
 
     viz_path = fp_dir / "visualizations.json"
     viz_path.parent.mkdir(parents=True, exist_ok=True)
-    viz_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(viz_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_hardhat_coverage(args: argparse.Namespace) -> None:
@@ -874,8 +871,7 @@ def _cmd_hardhat_coverage(args: argparse.Namespace) -> None:
             pass
     as_data["testCoverage"] = asdict(result)
     as_path.parent.mkdir(parents=True, exist_ok=True)
-    as_path.write_text(json.dumps(as_data, indent=2) + "\n")
-    print(json.dumps(asdict(result), indent=2))
+    _emit(as_path, as_data, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_forge_coverage(args: argparse.Namespace) -> None:
@@ -935,8 +931,7 @@ def _cmd_forge_coverage(args: argparse.Namespace) -> None:
             pass
     as_data["testCoverage"] = asdict(result)
     as_path.parent.mkdir(parents=True, exist_ok=True)
-    as_path.write_text(json.dumps(as_data, indent=2) + "\n")
-    print(json.dumps(asdict(result), indent=2))
+    _emit(as_path, as_data, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_fingerprinting_questions(args: argparse.Namespace) -> None:
@@ -985,8 +980,7 @@ def _cmd_fingerprinting_questions(args: argparse.Namespace) -> None:
     # Write attack-surface.json
     as_path = output_dir / "p1_fingerprinting" / "attack-surface.json"
     as_path.parent.mkdir(parents=True, exist_ok=True)
-    as_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(as_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 # ────────────────────────── Phase 2 handlers ──────────────────────────
@@ -1026,8 +1020,7 @@ def _cmd_trust_boundaries(args: argparse.Namespace) -> None:
     # Merge into existing
     out = existing_tm.copy()
     out.update(result.to_dict())
-    tm_path.write_text(json.dumps(out, indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(tm_path, out, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_boundary_analysis(args: argparse.Namespace) -> None:
@@ -1064,8 +1057,7 @@ def _cmd_boundary_analysis(args: argparse.Namespace) -> None:
     tm_path.parent.mkdir(parents=True, exist_ok=True)
     out = existing_tm.copy()
     out.update(result.to_dict())
-    tm_path.write_text(json.dumps(out, indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(tm_path, out, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_environment_audit(args: argparse.Namespace) -> None:
@@ -1109,8 +1101,7 @@ def _cmd_environment_audit(args: argparse.Namespace) -> None:
     tm_path.parent.mkdir(parents=True, exist_ok=True)
     out = existing_tm.copy()
     out.update(result.to_dict())
-    tm_path.write_text(json.dumps(out, indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(tm_path, out, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_threat_tooling(args: argparse.Namespace) -> None:
@@ -1146,8 +1137,7 @@ def _cmd_threat_tooling(args: argparse.Namespace) -> None:
     tm_path.parent.mkdir(parents=True, exist_ok=True)
     out = existing_tm.copy()
     out.update(result.to_dict())
-    tm_path.write_text(json.dumps(out, indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(tm_path, out, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_review_planning(args: argparse.Namespace) -> None:
@@ -1185,8 +1175,7 @@ def _cmd_review_planning(args: argparse.Namespace) -> None:
     tm_path.parent.mkdir(parents=True, exist_ok=True)
     out = existing_tm.copy()
     out.update(result.to_dict())
-    tm_path.write_text(json.dumps(out, indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(tm_path, out, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_spec_reconstruction(args: argparse.Namespace) -> None:
@@ -1225,15 +1214,13 @@ def _cmd_spec_reconstruction(args: argparse.Namespace) -> None:
 
     # Write threat-model.json
     tm_path = tm_dir / "threat-model.json"
-    tm_path.parent.mkdir(parents=True, exist_ok=True)
     out = existing_tm.copy()
     out.update(tm_result.to_dict())
-    tm_path.write_text(json.dumps(out, indent=2) + "\n")
+    _emit(tm_path, out, markdown=getattr(args, "markdown", False))
 
     # Write invariants.json
     inv_path = tm_dir / "invariants.json"
-    inv_path.write_text(json.dumps(inv_result.to_dict(), indent=2) + "\n")
-    print(json.dumps({"threatModel": tm_result.to_dict(), "invariants": inv_result.to_dict()}, indent=2))
+    _emit(inv_path, inv_result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_threat_outputs(args: argparse.Namespace) -> None:
@@ -1269,8 +1256,7 @@ def _cmd_threat_outputs(args: argparse.Namespace) -> None:
     tm_path.parent.mkdir(parents=True, exist_ok=True)
     out = existing_tm.copy()
     out.update(result.to_dict())
-    tm_path.write_text(json.dumps(out, indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(tm_path, out, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_bytecode_evm_analysis(args: argparse.Namespace) -> None:
@@ -1314,8 +1300,7 @@ def _cmd_bytecode_evm_analysis(args: argparse.Namespace) -> None:
     if result.notes:
         prev_notes = merged.get("notes", "")
         merged["notes"] = f"{prev_notes}; {result.notes}".strip("; ") if prev_notes else result.notes
-    sa_path.write_text(json.dumps(merged, indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(sa_path, merged, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_triage_output(args: argparse.Namespace) -> None:
@@ -1337,8 +1322,7 @@ def _cmd_triage_output(args: argparse.Namespace) -> None:
 
     triage_path = triage_dir / "triage.json"
     triage_path.parent.mkdir(parents=True, exist_ok=True)
-    triage_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(triage_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_fp_classification(args: argparse.Namespace) -> None:
@@ -1375,8 +1359,7 @@ def _cmd_fp_classification(args: argparse.Namespace) -> None:
 
     triage_path = triage_dir / "triage.json"
     triage_path.parent.mkdir(parents=True, exist_ok=True)
-    triage_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(triage_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_cross_referencing(args: argparse.Namespace) -> None:
@@ -1431,8 +1414,7 @@ def _cmd_cross_referencing(args: argparse.Namespace) -> None:
 
     triage_path = triage_dir / "triage.json"
     triage_path.parent.mkdir(parents=True, exist_ok=True)
-    triage_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(triage_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_triage_workflow(args: argparse.Namespace) -> None:
@@ -1469,8 +1451,7 @@ def _cmd_triage_workflow(args: argparse.Namespace) -> None:
 
     triage_path = triage_dir / "triage.json"
     triage_path.parent.mkdir(parents=True, exist_ok=True)
-    triage_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(triage_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_viz_arch_extraction(args: argparse.Namespace) -> None:
@@ -1499,8 +1480,7 @@ def _cmd_viz_arch_extraction(args: argparse.Namespace) -> None:
 
     viz_path = triage_dir / "visualizations.json"
     viz_path.parent.mkdir(parents=True, exist_ok=True)
-    viz_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(viz_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_standard_static_analyzers(args: argparse.Namespace) -> None:
@@ -1535,8 +1515,7 @@ def _cmd_standard_static_analyzers(args: argparse.Namespace) -> None:
 
     sa_path = triage_dir / "static-analysis.json"
     sa_path.parent.mkdir(parents=True, exist_ok=True)
-    sa_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(sa_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_custom_pattern_matching(args: argparse.Namespace) -> None:
@@ -1591,8 +1570,7 @@ def _cmd_custom_pattern_matching(args: argparse.Namespace) -> None:
     if result.notes:
         prev_notes = merged.get("notes", "")
         merged["notes"] = f"{prev_notes}; {result.notes}".strip("; ") if prev_notes else result.notes
-    sa_path.write_text(json.dumps(merged, indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(sa_path, merged, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_coverage_analysis(args: argparse.Namespace) -> None:
@@ -1622,8 +1600,7 @@ def _cmd_coverage_analysis(args: argparse.Namespace) -> None:
 
     cov_path = triage_dir / "coverage-analysis.json"
     cov_path.parent.mkdir(parents=True, exist_ok=True)
-    cov_path.write_text(json.dumps(result, indent=2) + "\n")
-    print(json.dumps(result, indent=2))
+    _emit(cov_path, result, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_doc_recon(args: argparse.Namespace) -> None:
@@ -1650,8 +1627,7 @@ def _cmd_doc_recon(args: argparse.Namespace) -> None:
 
     recon_path = fp_dir / "recon.json"
     recon_path.parent.mkdir(parents=True, exist_ok=True)
-    recon_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(recon_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_test_prep(args: argparse.Namespace) -> None:
@@ -1685,8 +1661,7 @@ def _cmd_test_prep(args: argparse.Namespace) -> None:
 
     tp_path = p5_dir / "test-prep.json"
     tp_path.parent.mkdir(parents=True, exist_ok=True)
-    tp_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(tp_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_test_workspace(args: argparse.Namespace) -> None:
@@ -1728,8 +1703,7 @@ def _cmd_test_workspace(args: argparse.Namespace) -> None:
 
     tw_path = p5_dir / "test-workspace.json"
     tw_path.parent.mkdir(parents=True, exist_ok=True)
-    tw_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(tw_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_test_results(args: argparse.Namespace) -> None:
@@ -1769,8 +1743,7 @@ def _cmd_test_results(args: argparse.Namespace) -> None:
 
     tr_path = p5_dir / "test-results.json"
     tr_path.parent.mkdir(parents=True, exist_ok=True)
-    tr_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(tr_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_exploit_prep(args: argparse.Namespace) -> None:
@@ -1816,8 +1789,7 @@ def _cmd_exploit_prep(args: argparse.Namespace) -> None:
 
     ep_path = p6_dir / "exploit-prep.json"
     ep_path.parent.mkdir(parents=True, exist_ok=True)
-    ep_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(ep_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_exploit_validation(args: argparse.Namespace) -> None:
@@ -1851,8 +1823,7 @@ def _cmd_exploit_validation(args: argparse.Namespace) -> None:
 
     ev_path = p6_dir / "exploit-validation.json"
     ev_path.parent.mkdir(parents=True, exist_ok=True)
-    ev_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(ev_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_validated_findings(args: argparse.Namespace) -> None:
@@ -1881,8 +1852,7 @@ def _cmd_validated_findings(args: argparse.Namespace) -> None:
 
     vf_path = p6_dir / "validated-findings.json"
     vf_path.parent.mkdir(parents=True, exist_ok=True)
-    vf_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(vf_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_severity_prep(args: argparse.Namespace) -> None:
@@ -1921,8 +1891,7 @@ def _cmd_severity_prep(args: argparse.Namespace) -> None:
 
     sp_path = p7_dir / "severity-prep.json"
     sp_path.parent.mkdir(parents=True, exist_ok=True)
-    sp_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(sp_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_severity_calibration(args: argparse.Namespace) -> None:
@@ -1961,8 +1930,7 @@ def _cmd_severity_calibration(args: argparse.Namespace) -> None:
 
     sc_path = p7_dir / "severity-calibration.json"
     sc_path.parent.mkdir(parents=True, exist_ok=True)
-    sc_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(sc_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_severity_triage(args: argparse.Namespace) -> None:
@@ -2006,8 +1974,7 @@ def _cmd_severity_triage(args: argparse.Namespace) -> None:
 
     tf_path = p7_dir / "triaged-findings.json"
     tf_path.parent.mkdir(parents=True, exist_ok=True)
-    tf_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(tf_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_report_prep(args: argparse.Namespace) -> None:
@@ -2056,8 +2023,7 @@ def _cmd_report_prep(args: argparse.Namespace) -> None:
 
     rp_path = p8_dir / "report-prep.json"
     rp_path.parent.mkdir(parents=True, exist_ok=True)
-    rp_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(rp_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_report_validation(args: argparse.Namespace) -> None:
@@ -2097,8 +2063,7 @@ def _cmd_report_validation(args: argparse.Namespace) -> None:
 
     rv_path = p8_dir / "report-validation.json"
     rv_path.parent.mkdir(parents=True, exist_ok=True)
-    rv_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(rv_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_report_write(args: argparse.Namespace) -> None:
@@ -2152,8 +2117,7 @@ def _cmd_report_write(args: argparse.Namespace) -> None:
 
     rw_path = p8_dir / "report.json"
     rw_path.parent.mkdir(parents=True, exist_ok=True)
-    rw_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(rw_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_review_prep(args: argparse.Namespace) -> None:
@@ -2173,8 +2137,7 @@ def _cmd_review_prep(args: argparse.Namespace) -> None:
 
     out_path = p4_dir / "review-prep.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(out_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_review_workspace(args: argparse.Namespace) -> None:
@@ -2221,8 +2184,7 @@ def _cmd_review_workspace(args: argparse.Namespace) -> None:
 
     out_path = p4 / "review-workspace.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(out_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_remediation_check(args: argparse.Namespace) -> None:
@@ -2272,14 +2234,17 @@ def _cmd_remediation_check(args: argparse.Namespace) -> None:
 
     out_path = p9_dir / "remediation.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(out_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="audit-core",
         description="Web3 security automation framework",
+    )
+    parser.add_argument(
+        "--markdown", "--md", action="store_true",
+        help="Write a human-readable Markdown summary next to each JSON artifact",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 

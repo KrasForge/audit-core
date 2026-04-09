@@ -1,0 +1,66 @@
+{
+  "servers": {
+    "audit-core": {
+      "command": "audit-core-mcp",
+      "args": ["--output-dir", "${workspaceFolder}/audit-output"]
+    },
+
+    "github": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"],
+      "env": {
+        "GITHUB_PERSONAL_ACCESS_TOKEN": "${env:GITHUB_TOKEN}"
+      }
+    },
+
+    "etherscan": {
+      "command": "npx",
+      "args": ["-y", "mcp-etherscan"],
+      "env": {
+        "ETHERSCAN_API_KEY": "${env:ETHERSCAN_API_KEY}"
+      }
+    },
+
+    "fetch": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-fetch"]
+    },
+
+    "evm": {
+      "command": "npx",
+      "args": ["-y", "mcp-evm"],
+      "env": {
+        "EVM_RPC_URL": "${env:ETH_RPC_URL}"
+      }
+    },
+
+    "brave-search": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-brave-search"],
+      "env": {
+        "BRAVE_API_KEY": "${env:BRAVE_API_KEY}"
+      }
+    },
+
+    "alchemy": {
+      "command": "npx",
+      "args": ["-y", "@anthropic/mcp-alchemy"],
+      "env": {
+        "ALCHEMY_API_KEY": "${env:ALCHEMY_API_KEY}"
+      }
+    },
+
+    "dune": {
+      "command": "npx",
+      "args": ["-y", "mcp-dune"],
+      "env": {
+        "DUNE_API_KEY": "${env:DUNE_API_KEY}"
+      }
+    },
+
+    "sqlite-kb": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-sqlite", "${workspaceFolder}/audit-output/knowledge-base.db"]
+    }
+  }
+}

@@ -185,6 +185,8 @@
   },
   "active": "3cbe20b86737a000",
   "lastOpenFiles": [
+    "1. fingerprinting/diagrams/pipeline-phase1.md",
+    "1. fingerprinting/diagrams",
     "8. reporting/report-validation.json",
     "1. fingerprinting/pipeline-phase1.md",
     "3. automated-triage/visualizations.json",
@@ -195,8 +197,6 @@
     "7. severity-triage/severity-prep.json",
     "5. dynamic-analysis/test-workspace.json",
     "5. dynamic-analysis/test-prep.json",
-    "4. manual-review/review-workspace.json",
-    "4. manual-review/review-prep.json",
     "3. automated-triage/3.3 coverage analysis.md",
     "1. fingerprinting/1.1.3 l2-chain-specific.md",
     "9. remediation/9.1.1 mcp-github-remediation.md",
