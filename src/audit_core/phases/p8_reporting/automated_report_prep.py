@@ -318,6 +318,180 @@ def presort_submissions(
     return order
 
 
+# ── LLM-assisted report draft generation ────────────────────────────────
+
+_SOURCE_DIRS = ("src", "contracts", "solidity", "protocol")
+
+_REPORT_DRAFT_LLM_SYSTEM = """\
+You are a smart-contract security auditor writing finding reports for a \
+professional audit.
+
+Given a finding's metadata (title, severity, affected code, root cause) \
+and the Solidity source context, generate polished report sections.
+
+Return a JSON object:
+{
+  "findings": [
+    {
+      "index": 0,
+      "description": "1-2 paragraph description of the vulnerability",
+      "impact": "Clear statement of what an attacker can achieve and \
+the financial/operational damage",
+      "attackScenario": "Step-by-step exploit scenario with concrete \
+actions",
+      "recommendation": "Specific, actionable fix with code-level guidance"
+    }
+  ]
+}
+
+Guidelines:
+- Be precise and technical — reference specific function names, state \
+variables, and code paths.
+- Description should explain the root cause clearly to someone reading \
+the code for the first time.
+- Impact should quantify damage where possible (e.g., "drain all vault \
+funds", "permanent DoS").
+- Attack scenario should be a numbered list of concrete steps.
+- Recommendation should include specific code changes, not just "fix the \
+bug".
+- Use Solidity code snippets in markdown fences where helpful.
+- Maintain a professional, neutral tone appropriate for a published audit \
+report.
+- Do NOT invent code that doesn't exist — only reference what's in the \
+source.
+"""
+
+
+def _find_source_root(repo: Path) -> Path:
+    for d in _SOURCE_DIRS:
+        candidate = repo / d
+        if candidate.is_dir() and any(candidate.rglob("*.sol")):
+            return candidate
+    return repo
+
+
+def _collect_sources(repo: Path, *, max_chars: int = 120_000) -> str:
+    """Concatenate in-scope Solidity source for the LLM prompt."""
+    source_root = _find_source_root(repo)
+    parts: list[str] = []
+    total = 0
+    for sol in sorted(source_root.rglob("*.sol")):
+        if any(p in sol.parts for p in ("node_modules", "lib", "forge-std", "openzeppelin")):
+            continue
+        try:
+            text = sol.read_text(errors="replace")
+        except OSError:
+            continue
+        header = f"// ── {sol.relative_to(repo)} ──\n"
+        if total + len(header) + len(text) > max_chars:
+            break
+        parts.append(header + text)
+        total += len(header) + len(text)
+    return "\n\n".join(parts)
+
+
+def generate_report_drafts_llm(
+    repo: Path,
+    pre_filled: list[PreFilledFinding],
+    fingerprint: dict,
+    *,
+    output_dir: Path | None = None,
+) -> int:
+    """Generate report draft sections for pre-filled findings via LLM.
+
+    Mutates ``pre_filled`` in place, enriching empty description/impact/
+    attackScenario/recommendation fields.  Returns the number of findings
+    successfully enriched.
+    """
+    from audit_core.llm import available, complete_json
+
+    if not available():
+        _log("LLM backend not available, skipping report draft generation")
+        return 0
+
+    if not pre_filled:
+        return 0
+
+    source_text = _collect_sources(repo)
+    if not source_text:
+        _log("no Solidity sources found for LLM report drafts")
+        return 0
+
+    # ── build user prompt ───────────────────────────────────────────────
+    findings_block: list[dict] = []
+    for idx, pf in enumerate(pre_filled):
+        findings_block.append({
+            "index": idx,
+            "assignedId": pf.assignedId,
+            "title": pf.title,
+            "severity": pf.severity,
+            "affectedCode": pf.affectedCode,
+            "rootCause": pf.rootCause,
+            "impact": pf.impact,
+            "attackScenario": pf.attackScenario,
+            "recommendation": pf.recommendation,
+        })
+
+    user_parts = [f"## Solidity Source\n\n{source_text}"]
+
+    if fingerprint:
+        fp_summary = {
+            k: fingerprint[k]
+            for k in ("type", "standards", "patterns", "name")
+            if k in fingerprint
+        }
+        if fp_summary:
+            user_parts.append(
+                "## Fingerprint\n\n```json\n"
+                + json.dumps(fp_summary, indent=2)
+                + "\n```"
+            )
+
+    user_parts.append(
+        "## Findings to Draft\n\n```json\n"
+        + json.dumps(findings_block, indent=2)[:12000]
+        + "\n```"
+    )
+
+    user_prompt = "\n\n".join(user_parts)
+
+    try:
+        result = complete_json(_REPORT_DRAFT_LLM_SYSTEM, user_prompt)
+    except Exception:
+        _log("LLM report draft generation failed")
+        return 0
+
+    drafts = result.get("findings", [])
+    if not drafts:
+        _log("LLM returned no drafts")
+        return 0
+
+    # ── map results back ────────────────────────────────────────────────
+    enriched = 0
+    for draft in drafts:
+        idx = draft.get("index")
+        if idx is None or not isinstance(idx, int) or idx < 0 or idx >= len(pre_filled):
+            continue
+        pf = pre_filled[idx]
+        changed = False
+        for field in ("description", "impact", "attackScenario", "recommendation"):
+            val = draft.get(field, "")
+            if val and isinstance(val, str):
+                # Only overwrite if current value is empty or very short
+                current = getattr(pf, field, "")
+                if not current or len(current) < 20:
+                    setattr(pf, field, val)
+                    changed = True
+        if changed:
+            enriched += 1
+
+    if output_dir:
+        save_raw(output_dir, "llm-report-drafts", json.dumps(result, indent=2))
+
+    _log(f"enriched {enriched}/{len(pre_filled)} findings with LLM drafts")
+    return enriched
+
+
 # ── Orchestrator ─────────────────────────────────────────────────────────
 
 
@@ -331,6 +505,7 @@ def run_automated_report_prep(
     validated_findings: dict,
     *,
     output_dir: Path | None = None,
+    llm: bool = False,
 ) -> ReportPrep:
     """Phase 8A orchestrator — run all automated report prep modules."""
     _log("starting automated report prep")
@@ -363,6 +538,13 @@ def run_automated_report_prep(
     # 8A.3
     _log("── 8A.3 Finding Template Pre-Fill ──")
     pre_filled = prefill_finding_templates(findings, id_mappings)
+
+    # 8A.6 — LLM Report Draft Generation (optional)
+    if llm:
+        _log("── 8A.6 LLM Report Draft Generation ──")
+        generate_report_drafts_llm(
+            repo, pre_filled, fingerprint, output_dir=output_dir,
+        )
 
     # 8A.4
     _log("── 8A.4 Platform Template Selection ──")

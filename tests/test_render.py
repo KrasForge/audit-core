@@ -28,7 +28,7 @@ class TestRegistry:
             "scope.json", "provenance.json", "target-profile.json",
             "environment.json", "fingerprint.json", "actors.json",
             "value-flow.json", "attack-surface.json", "recon.json",
-            "visualizations.json",
+            "visualizations.json", "graph-analysis.json",
             "threat-model.json", "invariants.json",
             "static-analysis.json", "triage.json", "coverage-analysis.json",
             "review-prep.json", "review-workspace.json",

@@ -441,6 +441,9 @@ def run_custom_pattern_matching(
     # ── resolve rules dir ───────────────────────────────────────────────
     rules_dir = Path(semgrep_rules_dir) if semgrep_rules_dir else Path(DEFAULT_SEMGREP_RULES_DIR)
 
+    if not rules_dir.is_dir():
+        _log(f"semgrep rules directory not found: {rules_dir} — custom semgrep rules will be skipped")
+
     # ── semgrep custom rules per category ───────────────────────────────
     if which("semgrep"):
         for a in activated:

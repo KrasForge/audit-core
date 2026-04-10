@@ -10,13 +10,17 @@ from audit_core.models import (
     PreviousAudit,
     Recon,
     RelatedExploit,
+    SpecDriftItem,
     SpecDriftSources,
 )
 from audit_core.phases.p1_fingerprinting.doc_recon import (
+    _collect_docs,
+    _collect_sources,
     _detect_spec_drift_sources,
     _git_contributor_count,
     _git_recent_changes,
     _scan_todo_fixme_hack,
+    generate_spec_drift_llm,
     run_doc_recon,
 )
 
@@ -342,3 +346,265 @@ def test_run_doc_recon_immunefi_bounty(tmp_path: Path) -> None:
     (tmp_path / ".immunefi").mkdir()
     result = run_doc_recon(tmp_path, {}, {}, output_dir=tmp_path / "out")
     assert result.activeBountyProgram is True
+
+
+# ── LLM spec-drift tests ────────────────────────────────────────────────
+
+LLM = "audit_core.llm"
+MOD = "audit_core.phases.p1_fingerprinting.doc_recon"
+
+
+class TestCollectSourcesDocRecon:
+    def test_collects_sol_files(self, tmp_path: Path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Vault.sol").write_text("// SPDX\ncontract Vault {}")
+        result = _collect_sources(tmp_path)
+        assert "Vault.sol" in result
+        assert "contract Vault" in result
+
+    def test_skips_dependencies(self, tmp_path: Path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Vault.sol").write_text("contract Vault {}")
+        lib = src / "node_modules"
+        lib.mkdir()
+        (lib / "Dep.sol").write_text("contract Dep {}")
+        result = _collect_sources(tmp_path)
+        assert "Vault" in result
+        assert "Dep" not in result
+
+    def test_returns_empty_when_no_sol(self, tmp_path: Path):
+        result = _collect_sources(tmp_path)
+        assert result == ""
+
+
+class TestCollectDocs:
+    def test_collects_readme(self, tmp_path: Path):
+        (tmp_path / "README.md").write_text("# My Project\nLinear vesting over 12 months.")
+        sds = SpecDriftSources(readme="README.md")
+        result = _collect_docs(tmp_path, sds)
+        assert "My Project" in result
+        assert "Linear vesting" in result
+
+    def test_collects_whitepaper_md(self, tmp_path: Path):
+        docs = tmp_path / "docs"
+        docs.mkdir()
+        (docs / "whitepaper.md").write_text("# Whitepaper\nCapped supply at 1M tokens.")
+        sds = SpecDriftSources(whitepaper="docs/whitepaper.md")
+        result = _collect_docs(tmp_path, sds)
+        assert "Capped supply" in result
+
+    def test_skips_pdf_whitepaper(self, tmp_path: Path):
+        (tmp_path / "whitepaper.pdf").write_bytes(b"PDF binary")
+        sds = SpecDriftSources(whitepaper="whitepaper.pdf")
+        result = _collect_docs(tmp_path, sds)
+        assert result == ""
+
+    def test_returns_empty_when_no_docs(self, tmp_path: Path):
+        sds = SpecDriftSources()
+        result = _collect_docs(tmp_path, sds)
+        assert result == ""
+
+    def test_combines_readme_and_whitepaper(self, tmp_path: Path):
+        (tmp_path / "README.md").write_text("# README")
+        docs = tmp_path / "docs"
+        docs.mkdir()
+        (docs / "whitepaper.md").write_text("# Whitepaper")
+        sds = SpecDriftSources(readme="README.md", whitepaper="docs/whitepaper.md")
+        result = _collect_docs(tmp_path, sds)
+        assert "README" in result
+        assert "Whitepaper" in result
+
+
+class TestGenerateSpecDriftLLM:
+    def _setup_repo(self, tmp_path: Path) -> Path:
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Vault.sol").write_text(
+            "// SPDX\ncontract Vault {\n"
+            "  /// @notice Cliff vesting over 6 months\n"
+            "  function vest() public { /* actually linear */ }\n"
+            "}"
+        )
+        (tmp_path / "README.md").write_text(
+            "# Vault\nLinear vesting over 12 months.\nCapped supply at 1M."
+        )
+        return tmp_path
+
+    def test_detects_drift(self, tmp_path: Path):
+        repo = self._setup_repo(tmp_path)
+        sds = SpecDriftSources(readme="README.md")
+        llm_response = {
+            "specDrift": [
+                {
+                    "docSource": "README.md",
+                    "claim": "Linear vesting over 12 months",
+                    "actual": "Code implements cliff vesting over 6 months",
+                    "severity": "high",
+                    "location": "src/Vault.sol:vest()",
+                },
+            ]
+        }
+        with patch(f"{LLM}.available", return_value=True), \
+             patch(f"{LLM}.complete_json", return_value=llm_response):
+            items = generate_spec_drift_llm(repo, sds, {})
+        assert len(items) == 1
+        assert items[0].docSource == "README.md"
+        assert items[0].claim == "Linear vesting over 12 months"
+        assert items[0].severity == "high"
+        assert items[0].location == "src/Vault.sol:vest()"
+
+    def test_skips_when_llm_unavailable(self, tmp_path: Path):
+        with patch(f"{LLM}.available", return_value=False):
+            items = generate_spec_drift_llm(tmp_path, SpecDriftSources(), {})
+        assert items == []
+
+    def test_skips_when_no_sources(self, tmp_path: Path):
+        (tmp_path / "README.md").write_text("# Project")
+        sds = SpecDriftSources(readme="README.md")
+        with patch(f"{LLM}.available", return_value=True):
+            items = generate_spec_drift_llm(tmp_path, sds, {})
+        assert items == []
+
+    def test_skips_when_no_docs(self, tmp_path: Path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "V.sol").write_text("contract V {}")
+        with patch(f"{LLM}.available", return_value=True):
+            items = generate_spec_drift_llm(tmp_path, SpecDriftSources(), {})
+        assert items == []
+
+    def test_ignores_empty_claim(self, tmp_path: Path):
+        repo = self._setup_repo(tmp_path)
+        sds = SpecDriftSources(readme="README.md")
+        llm_response = {
+            "specDrift": [
+                {"docSource": "README.md", "claim": "", "actual": "something", "severity": "high", "location": ""},
+                {"docSource": "README.md", "claim": "Valid claim", "actual": "Valid actual", "severity": "medium", "location": ""},
+            ]
+        }
+        with patch(f"{LLM}.available", return_value=True), \
+             patch(f"{LLM}.complete_json", return_value=llm_response):
+            items = generate_spec_drift_llm(repo, sds, {})
+        assert len(items) == 1
+        assert items[0].claim == "Valid claim"
+
+    def test_ignores_empty_actual(self, tmp_path: Path):
+        repo = self._setup_repo(tmp_path)
+        sds = SpecDriftSources(readme="README.md")
+        llm_response = {
+            "specDrift": [
+                {"docSource": "X", "claim": "C", "actual": "", "severity": "high", "location": ""},
+            ]
+        }
+        with patch(f"{LLM}.available", return_value=True), \
+             patch(f"{LLM}.complete_json", return_value=llm_response):
+            items = generate_spec_drift_llm(repo, sds, {})
+        assert items == []
+
+    def test_defaults_invalid_severity_to_low(self, tmp_path: Path):
+        repo = self._setup_repo(tmp_path)
+        sds = SpecDriftSources(readme="README.md")
+        llm_response = {
+            "specDrift": [
+                {"docSource": "X", "claim": "C", "actual": "A", "severity": "MEGA", "location": ""},
+            ]
+        }
+        with patch(f"{LLM}.available", return_value=True), \
+             patch(f"{LLM}.complete_json", return_value=llm_response):
+            items = generate_spec_drift_llm(repo, sds, {})
+        assert len(items) == 1
+        assert items[0].severity == "low"
+
+    def test_handles_llm_exception(self, tmp_path: Path):
+        repo = self._setup_repo(tmp_path)
+        sds = SpecDriftSources(readme="README.md")
+        with patch(f"{LLM}.available", return_value=True), \
+             patch(f"{LLM}.complete_json", side_effect=RuntimeError("boom")):
+            items = generate_spec_drift_llm(repo, sds, {})
+        assert items == []
+
+    def test_saves_raw_output(self, tmp_path: Path):
+        repo = self._setup_repo(tmp_path)
+        out = tmp_path / "out"
+        out.mkdir()
+        sds = SpecDriftSources(readme="README.md")
+        llm_response = {
+            "specDrift": [
+                {"docSource": "README.md", "claim": "C", "actual": "A", "severity": "high", "location": "x.sol"},
+            ]
+        }
+        with patch(f"{LLM}.available", return_value=True), \
+             patch(f"{LLM}.complete_json", return_value=llm_response):
+            generate_spec_drift_llm(repo, sds, {}, output_dir=out)
+        saved = list(out.rglob("*llm-spec-drift*"))
+        assert len(saved) == 1
+
+    def test_handles_empty_response(self, tmp_path: Path):
+        repo = self._setup_repo(tmp_path)
+        sds = SpecDriftSources(readme="README.md")
+        with patch(f"{LLM}.available", return_value=True), \
+             patch(f"{LLM}.complete_json", return_value={}):
+            items = generate_spec_drift_llm(repo, sds, {})
+        assert items == []
+
+    def test_passes_fingerprint_contracts(self, tmp_path: Path):
+        repo = self._setup_repo(tmp_path)
+        sds = SpecDriftSources(readme="README.md")
+        fp = {"contractNames": ["Vault", "Token"]}
+        llm_response = {"specDrift": []}
+        with patch(f"{LLM}.available", return_value=True), \
+             patch(f"{LLM}.complete_json", return_value=llm_response) as mock_cj:
+            generate_spec_drift_llm(repo, sds, fp)
+        call_args = mock_cj.call_args
+        assert "Vault" in call_args[0][1]
+
+
+class TestRunDocReconLLM:
+    def test_orchestrator_calls_llm_when_enabled(self, tmp_path: Path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "V.sol").write_text("contract V {}")
+        (tmp_path / "README.md").write_text("# V\nCapped supply.")
+        llm_response = {
+            "specDrift": [
+                {"docSource": "README.md", "claim": "Capped supply", "actual": "No cap", "severity": "high", "location": "src/V.sol"},
+            ]
+        }
+        with patch(f"{LLM}.available", return_value=True), \
+             patch(f"{LLM}.complete_json", return_value=llm_response):
+            result = run_doc_recon(
+                tmp_path, {}, {}, output_dir=tmp_path / "out", llm=True,
+            )
+        assert len(result.specDrift) == 1
+        assert result.specDrift[0].claim == "Capped supply"
+        assert result.specDrift[0].severity == "high"
+
+    def test_orchestrator_skips_llm_when_disabled(self, tmp_path: Path):
+        result = run_doc_recon(tmp_path, {}, {}, output_dir=tmp_path / "out", llm=False)
+        assert result.specDrift == []
+
+    def test_orchestrator_default_no_llm(self, tmp_path: Path):
+        result = run_doc_recon(tmp_path, {}, {}, output_dir=tmp_path / "out")
+        assert result.specDrift == []
+
+    def test_spec_drift_in_to_dict(self, tmp_path: Path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "V.sol").write_text("contract V {}")
+        (tmp_path / "README.md").write_text("# V\nFee is 0.3%.")
+        llm_response = {
+            "specDrift": [
+                {"docSource": "README.md", "claim": "Fee is 0.3%", "actual": "Fee is 0.5%", "severity": "medium", "location": "src/V.sol:fee()"},
+            ]
+        }
+        with patch(f"{LLM}.available", return_value=True), \
+             patch(f"{LLM}.complete_json", return_value=llm_response):
+            result = run_doc_recon(
+                tmp_path, {}, {}, output_dir=tmp_path / "out", llm=True,
+            )
+        d = result.to_dict()
+        assert "specDrift" in d
+        assert len(d["specDrift"]) == 1
+        assert d["specDrift"][0]["claim"] == "Fee is 0.3%"

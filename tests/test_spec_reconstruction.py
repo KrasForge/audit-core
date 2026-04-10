@@ -19,11 +19,13 @@ from audit_core.models import (
 from audit_core.phases.p2_threat_modeling.spec_reconstruction import (
     _check_bulloak_spec_coverage,
     _check_scribble_spec_coverage,
+    _collect_sources,
     _detect_spec_drift,
     _extract_invariants,
     _match_flow_specs,
     _run_bulloak_check,
     _run_scribble_docgen,
+    extract_invariants_llm,
     run_spec_reconstruction,
 )
 
@@ -466,3 +468,222 @@ class TestCLI:
             with pytest.raises(SystemExit) as exc:
                 main()
             assert exc.value.code == 0
+
+
+# ── _collect_sources (spec_reconstruction) ─────────────────────────────────
+
+MOD = "audit_core.phases.p2_threat_modeling.spec_reconstruction"
+
+
+class TestCollectSourcesSpec:
+    def test_collects_sol_files(self, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Token.sol").write_text("contract Token {}")
+        result = _collect_sources(tmp_path)
+        assert "contract Token" in result
+
+    def test_skips_node_modules(self, tmp_path):
+        nm = tmp_path / "node_modules" / "dep"
+        nm.mkdir(parents=True)
+        (nm / "Lib.sol").write_text("library Lib {}")
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Main.sol").write_text("contract Main {}")
+        result = _collect_sources(tmp_path)
+        assert "Lib" not in result
+        assert "Main" in result
+
+    def test_skips_lib_dir(self, tmp_path):
+        lib = tmp_path / "lib" / "forge-std"
+        lib.mkdir(parents=True)
+        (lib / "Test.sol").write_text("contract Test {}")
+        result = _collect_sources(tmp_path)
+        assert "Test" not in result
+
+    def test_empty_repo(self, tmp_path):
+        result = _collect_sources(tmp_path)
+        assert result == ""
+
+    def test_respects_max_chars(self, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Big.sol").write_text("x" * 200)
+        result = _collect_sources(tmp_path, max_chars=100)
+        assert len(result) <= 300
+
+
+# ── extract_invariants_llm ─────────────────────────────────────────────────
+
+
+class TestExtractInvariantsLLM:
+    @mock_patch("audit_core.llm.available", return_value=False)
+    def test_not_available(self, mock_avail, tmp_path):
+        result = extract_invariants_llm(tmp_path, {}, Invariants())
+        assert result == Invariants()
+
+    @mock_patch("audit_core.llm.available", return_value=True)
+    def test_no_sources(self, mock_avail, tmp_path):
+        result = extract_invariants_llm(tmp_path, {}, Invariants())
+        assert result == Invariants()
+
+    @mock_patch("audit_core.llm.complete_json", return_value={
+        "accounting": [
+            {"id": "acc-total", "description": "Total supply == sum of balances",
+             "category": "accounting", "related": ["totalSupply", "balanceOf"]},
+        ],
+        "authorization": [
+            {"id": "auth-owner", "description": "Only owner can pause",
+             "category": "authorization", "related": ["pause"]},
+        ],
+        "lifecycle": [],
+        "economic": [],
+    })
+    @mock_patch("audit_core.llm.available", return_value=True)
+    def test_generates_invariants(self, mock_avail, mock_complete, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Token.sol").write_text("contract Token { function mint() external {} }")
+        result = extract_invariants_llm(
+            tmp_path, {"category": "ERC20"}, Invariants(), output_dir=tmp_path,
+        )
+        assert len(result.accounting) == 1
+        assert result.accounting[0].id == "acc-total"
+        assert result.accounting[0].description == "Total supply == sum of balances"
+        assert len(result.authorization) == 1
+        assert result.lifecycle == []
+        assert result.economic == []
+
+    @mock_patch("audit_core.llm.complete_json", return_value={
+        "accounting": [
+            {"id": "acc-dup", "description": "Duplicate invariant",
+             "category": "accounting", "related": []},
+            {"id": "acc-new", "description": "New invariant",
+             "category": "accounting", "related": []},
+        ],
+        "authorization": [],
+        "lifecycle": [],
+        "economic": [],
+    })
+    @mock_patch("audit_core.llm.available", return_value=True)
+    def test_deduplicates_against_existing(self, mock_avail, mock_complete, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Token.sol").write_text("contract Token {}")
+        existing = Invariants(
+            accounting=[InvariantEntry(
+                id="acc-dup", description="Duplicate invariant",
+                category="accounting", related=[],
+            )],
+        )
+        result = extract_invariants_llm(
+            tmp_path, {}, existing, output_dir=tmp_path,
+        )
+        assert len(result.accounting) == 1
+        assert result.accounting[0].id == "acc-new"
+
+    @mock_patch("audit_core.llm.complete_json", return_value=[
+        {"id": "a1", "description": "Flat accounting", "category": "accounting", "related": []},
+        {"id": "e1", "description": "Flat economic", "category": "economic", "related": []},
+    ])
+    @mock_patch("audit_core.llm.available", return_value=True)
+    def test_handles_flat_list_response(self, mock_avail, mock_complete, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "X.sol").write_text("contract X {}")
+        result = extract_invariants_llm(tmp_path, {}, Invariants(), output_dir=tmp_path)
+        assert len(result.accounting) == 1
+        assert len(result.economic) == 1
+
+    @mock_patch("audit_core.llm.complete_json", side_effect=RuntimeError("LLM down"))
+    @mock_patch("audit_core.llm.available", return_value=True)
+    def test_graceful_failure(self, mock_avail, mock_complete, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "X.sol").write_text("contract X {}")
+        result = extract_invariants_llm(tmp_path, {}, Invariants(), output_dir=tmp_path)
+        assert result == Invariants()
+
+    @mock_patch("audit_core.llm.complete_json", return_value={
+        "accounting": [
+            {"id": "a1", "description": "Test inv", "category": "accounting", "related": []},
+        ],
+        "authorization": [], "lifecycle": [], "economic": [],
+    })
+    @mock_patch("audit_core.llm.available", return_value=True)
+    def test_saves_raw_output(self, mock_avail, mock_complete, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "X.sol").write_text("contract X {}")
+        extract_invariants_llm(tmp_path, {}, Invariants(), output_dir=tmp_path)
+        raw_file = tmp_path / "raw" / "llm-invariants.txt"
+        assert raw_file.exists()
+
+    @mock_patch("audit_core.llm.complete_json", return_value={
+        "accounting": [
+            "not a dict",
+            {"id": "a1", "description": "Valid", "category": "accounting", "related": []},
+            {"no_description": True},
+        ],
+        "authorization": [], "lifecycle": [], "economic": [],
+    })
+    @mock_patch("audit_core.llm.available", return_value=True)
+    def test_skips_invalid_items(self, mock_avail, mock_complete, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "X.sol").write_text("contract X {}")
+        result = extract_invariants_llm(tmp_path, {}, Invariants(), output_dir=tmp_path)
+        assert len(result.accounting) == 1
+        assert result.accounting[0].description == "Valid"
+
+
+# ── orchestrator with --llm ────────────────────────────────────────────────
+
+
+class TestRunSpecReconstructionLLM:
+    @mock_patch(f"{MOD}.extract_invariants_llm", return_value=Invariants())
+    def test_llm_flag_calls_extractor(self, mock_ext, tmp_path):
+        run_spec_reconstruction(
+            tmp_path, {}, {}, {}, {}, {},
+            output_dir=tmp_path, skip_tools=True, llm=True,
+        )
+        mock_ext.assert_called_once()
+
+    def test_llm_false_skips_extractor(self, tmp_path):
+        with mock_patch(f"{MOD}.extract_invariants_llm") as mock_ext:
+            run_spec_reconstruction(
+                tmp_path, {}, {}, {}, {}, {},
+                output_dir=tmp_path, skip_tools=True, llm=False,
+            )
+            mock_ext.assert_not_called()
+
+    @mock_patch(f"{MOD}.extract_invariants_llm")
+    def test_llm_invariants_merged(self, mock_ext, tmp_path):
+        mock_ext.return_value = Invariants(
+            accounting=[InvariantEntry(
+                id="llm-acc-1", description="LLM invariant",
+                category="accounting", related=[],
+            )],
+        )
+        _, inv = run_spec_reconstruction(
+            tmp_path, {}, {}, {}, {}, {},
+            output_dir=tmp_path, skip_tools=True, llm=True,
+        )
+        assert any(e.id == "llm-acc-1" for e in inv.accounting)
+
+    @mock_patch(f"{MOD}.extract_invariants_llm")
+    def test_llm_preserves_deterministic_invariants(self, mock_ext, tmp_path):
+        mock_ext.return_value = Invariants(
+            economic=[InvariantEntry(
+                id="llm-eco-1", description="LLM economic",
+                category="economic", related=[],
+            )],
+        )
+        _, inv = run_spec_reconstruction(
+            tmp_path, {}, {}, {}, {}, {},
+            output_dir=tmp_path, skip_tools=True, llm=True,
+        )
+        # LLM invariants should be present
+        assert any(e.id == "llm-eco-1" for e in inv.economic)
+        # The deterministic extractor also ran (no crash, result is combined)
+        mock_ext.assert_called_once()

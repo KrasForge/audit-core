@@ -123,6 +123,7 @@ def prioritise_review_targets(
     zero_coverage: list[str],
     low_branch: list[dict],
     attack_surface: dict,
+    happy_path: list[dict] | None = None,
 ) -> list[dict]:
     """Build prioritised review targets from coverage blind spots.
 
@@ -186,6 +187,31 @@ def prioritise_review_targets(
                 "priority": "high",
             })
 
+    for entry in (happy_path or []):
+        fname = entry["file"]
+        if fname in seen:
+            continue
+        seen.add(fname)
+        branch = entry["branch"]
+        if fname in high_targets:
+            targets.append({
+                "file": fname,
+                "reason": f"happy-path-only (branch {branch}%) + high-priority target",
+                "priority": "critical",
+            })
+        elif _matches_sensitive_pattern(fname):
+            targets.append({
+                "file": fname,
+                "reason": f"happy-path-only (branch {branch}%) + sensitive pattern",
+                "priority": "high",
+            })
+        else:
+            targets.append({
+                "file": fname,
+                "reason": f"happy-path-only (branch {branch}%)",
+                "priority": "high",
+            })
+
     return targets
 
 
@@ -195,15 +221,20 @@ def _matches_sensitive_pattern(filename: str) -> bool:
     return any(p in lower for p in SENSITIVE_PATTERNS)
 
 
-def identify_happy_path_only(records: list[dict]) -> list[dict]:
+def identify_happy_path_only(
+    records: list[dict],
+    statement_threshold: float = 80.0,
+    branch_threshold: float = 40.0,
+) -> list[dict]:
     """Find contracts with high statement coverage but low branch coverage.
 
-    These are "happy-path-only" tested -- statement > 80% but branch < 40%.
+    These are "happy-path-only" tested -- statement > *statement_threshold*
+    but branch < *branch_threshold*.
     Returns ``{"file", "statement", "branch"}`` dicts.
     """
     results: list[dict] = []
     for r in records:
-        if r["statement"] > 80.0 and r["branch"] < 40.0:
+        if r["statement"] > statement_threshold and r["branch"] < branch_threshold:
             results.append({
                 "file": r["file"],
                 "statement": r["statement"],
@@ -325,15 +356,19 @@ def run_gambit(
     sol_files: list[str],
     *,
     output_dir: Path | None = None,
+    max_targets: int = 10,
+    timeout_per_target: int = 300,
 ) -> dict:
     """Run ``gambit mutate`` and compute mutation scores."""
     all_mutants: list[dict] = []
-    targets = sol_files[:10]
+    targets = sol_files[:max_targets]
+    if len(sol_files) > max_targets:
+        _log(f"WARNING: gambit capped at {max_targets}/{len(sol_files)} files — {len(sol_files) - max_targets} files will NOT be mutation-tested")
 
     for sol in targets:
         cmd = ["gambit", "mutate", "--solc", "solc", sol, "--json"]
         _log(f"gambit mutate {sol}")
-        result = run(cmd, cwd=repo, timeout=300)
+        result = run(cmd, cwd=repo, timeout=timeout_per_target)
 
         combined = (result.stdout or "") + "\n" + (result.stderr or "")
         safe_name = Path(sol).stem
@@ -579,7 +614,7 @@ def run_coverage_analysis(
         _log("forge not found -- skipping gas snapshot")
 
     # Prioritise
-    review_targets = prioritise_review_targets(zero_cov, low_branch, attack_surface)
+    review_targets = prioritise_review_targets(zero_cov, low_branch, attack_surface, happy_path)
     _log(f"review targets: {len(review_targets)}")
 
     # Build result

@@ -814,6 +814,60 @@ def _cmd_bytecode_arch_viz(args: argparse.Namespace) -> None:
     _emit(viz_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
+def _cmd_graph_analysis(args: argparse.Namespace) -> None:
+    from audit_core.phases.p1_fingerprinting.graph_analysis import run_graph_analysis
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    fp_dir = output_dir / "p1_fingerprinting"
+    viz = _load_json(
+        args.visualizations,
+        fp_dir / "visualizations.json",
+        None,
+        "visualizations.json",
+    )
+    scope = _load_json(
+        args.scope,
+        output_dir / "p0_scoping" / "scope.json",
+        repo / "scope.json",
+        "scope.json",
+    )
+    fp = _load_json(
+        args.fingerprint,
+        fp_dir / "fingerprint.json",
+        None,
+        "fingerprint.json",
+    )
+    actors = _load_json(
+        args.actors,
+        fp_dir / "actors.json",
+        None,
+        "actors.json",
+    )
+    attack_surface = _load_json(
+        getattr(args, "attack_surface", None),
+        fp_dir / "attack-surface.json",
+        None,
+        "attack-surface.json",
+    )
+    value_flow = _load_json(
+        getattr(args, "value_flow", None),
+        fp_dir / "value-flow.json",
+        None,
+        "value-flow.json",
+    )
+
+    result = run_graph_analysis(
+        viz, scope, fp, actors, attack_surface, value_flow, output_dir=fp_dir,
+    )
+
+    ga_path = fp_dir / "graph-analysis.json"
+    ga_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(ga_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+
+
 def _cmd_hardhat_coverage(args: argparse.Namespace) -> None:
     from audit_core.phases.p1_fingerprinting.hardhat_coverage import (
         run_hardhat_coverage,
@@ -1131,6 +1185,7 @@ def _cmd_threat_tooling(args: argparse.Namespace) -> None:
         output_dir=tm_dir,
         skip_tools=args.skip_tools,
         fingerprint=fingerprint,
+        llm=getattr(args, "llm", False),
     )
 
     tm_path = tm_dir / "threat-model.json"
@@ -1210,6 +1265,7 @@ def _cmd_spec_reconstruction(args: argparse.Namespace) -> None:
         repo, fingerprint, value_flow, actors, attack_surface, existing_tm,
         output_dir=tm_dir,
         skip_tools=args.skip_tools,
+        llm=getattr(args, "llm", False),
     )
 
     # Write threat-model.json
@@ -1446,7 +1502,9 @@ def _cmd_triage_workflow(args: argparse.Namespace) -> None:
 
     result = run_triage_workflow(
         static_analysis, threat_model, fingerprint, attack_surface,
+        repo=repo,
         output_dir=triage_dir,
+        llm=getattr(args, "llm", False),
     )
 
     triage_path = triage_dir / "triage.json"
@@ -1511,6 +1569,7 @@ def _cmd_standard_static_analyzers(args: argparse.Namespace) -> None:
         repo, scope, fingerprint, attack_surface, threat_model,
         output_dir=triage_dir,
         skip_tools=args.skip_tools,
+        llm=getattr(args, "llm", False),
     )
 
     sa_path = triage_dir / "static-analysis.json"
@@ -1623,6 +1682,7 @@ def _cmd_doc_recon(args: argparse.Namespace) -> None:
         repo, scope, fingerprint,
         output_dir=fp_dir,
         skip_tools=args.skip_tools,
+        llm=getattr(args, "llm", False),
     )
 
     recon_path = fp_dir / "recon.json"
@@ -1785,6 +1845,11 @@ def _cmd_exploit_prep(args: argparse.Namespace) -> None:
         repo, findings_json, test_results, actors_json, threat_model,
         scope, attack_surface,
         output_dir=p6_dir,
+        fingerprint=_load_json(
+            args.fingerprint if hasattr(args, "fingerprint") and args.fingerprint else None,
+            fp_dir / "fingerprint.json", None, "fingerprint.json",
+        ),
+        llm=getattr(args, "llm", False),
     )
 
     ep_path = p6_dir / "exploit-prep.json"
@@ -1926,6 +1991,7 @@ def _cmd_severity_calibration(args: argparse.Namespace) -> None:
     result = run_semi_automated_calibration(
         repo, severity_prep, validated_findings, threat_model, scope,
         output_dir=p7_dir,
+        llm=getattr(args, "llm", False),
     )
 
     sc_path = p7_dir / "severity-calibration.json"
@@ -2019,6 +2085,7 @@ def _cmd_report_prep(args: argparse.Namespace) -> None:
     result = run_automated_report_prep(
         repo, triaged_findings, scope, fingerprint, threat_model,
         test_results, validated_findings, output_dir=p8_dir,
+        llm=getattr(args, "llm", False),
     )
 
     rp_path = p8_dir / "report-prep.json"
@@ -2591,6 +2658,7 @@ def main() -> None:
         "--skip-tools", action="store_true",
         help="Skip external tools (git-cliff)",
     )
+    p_recon.add_argument("--llm", action="store_true", default=False, help="Enable LLM spec-drift detection")
     p_recon.set_defaults(func=_cmd_doc_recon)
 
     # ── 1.7.1 source-level-arch-viz ────────────────────────────────────
@@ -2654,6 +2722,25 @@ def main() -> None:
         help="Skip external tools (evm-cfg-builder, ethersolve, ghidra-evm, ethersplay)",
     )
     p_bav.set_defaults(func=_cmd_bytecode_arch_viz)
+
+    # ── 1.7.5 graph-analysis ───────────────────────────────────────────
+    p_ga = sub.add_parser(
+        "graph-analysis",
+        aliases=["ga"],
+        help="Phase 1.7.5 — parse graph artifacts, extract structural facts → graph-analysis.json",
+    )
+    p_ga.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ga.add_argument("--scope", type=Path, default=None)
+    p_ga.add_argument("--fingerprint", type=Path, default=None)
+    p_ga.add_argument("--actors", type=Path, default=None)
+    p_ga.add_argument("--attack-surface", type=Path, default=None, dest="attack_surface")
+    p_ga.add_argument("--value-flow", type=Path, default=None, dest="value_flow")
+    p_ga.add_argument("--visualizations", type=Path, default=None)
+    p_ga.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ga.set_defaults(func=_cmd_graph_analysis)
 
     # ── 2.1.1 trust-boundaries ─────────────────────────────────────────
     p_tb = sub.add_parser(
@@ -2730,6 +2817,10 @@ def main() -> None:
         "--skip-tools", action="store_true",
         help="Skip external tools (threagile, pytm, threatspec, scribble, echidna, certoraRun, forge)",
     )
+    p_tt.add_argument(
+        "--llm", action="store_true",
+        help="Enable LLM-assisted threat hypothesis generation (requires LLM_BACKEND env var)",
+    )
     p_tt.set_defaults(func=_cmd_threat_tooling)
 
     # ── 2.2 review-planning ───────────────────────────────────────────
@@ -2773,6 +2864,10 @@ def main() -> None:
         "--skip-tools", action="store_true",
         help="Skip external tools (scribble, bulloak)",
     )
+    p_sr.add_argument(
+        "--llm", action="store_true",
+        help="Enable LLM-assisted invariant extraction (requires LLM_BACKEND env var)",
+    )
     p_sr.set_defaults(func=_cmd_spec_reconstruction)
 
     # ── 2.4 threat-outputs ────────────────────────────────────────────
@@ -2809,6 +2904,10 @@ def main() -> None:
     p_ssa.add_argument(
         "--skip-tools", action="store_true",
         help="Skip external tools (slither, aderyn, wake, solhint, mythril, semgrep)",
+    )
+    p_ssa.add_argument(
+        "--llm", action="store_true",
+        help="Generate custom Semgrep rules via LLM (requires LLM_BACKEND env)",
     )
     p_ssa.set_defaults(func=_cmd_standard_static_analyzers)
 
@@ -2867,6 +2966,10 @@ def main() -> None:
     p_tw.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_tw.add_argument(
+        "--llm", action="store_true",
+        help="Enable LLM-assisted triage reasoning (requires LLM_BACKEND env var)",
     )
     p_tw.set_defaults(func=_cmd_triage_workflow)
 
@@ -3053,6 +3156,10 @@ def main() -> None:
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
+    p_ep.add_argument(
+        "--llm", action="store_true",
+        help="Enable LLM-assisted PoC scaffold generation (requires LLM_BACKEND env var)",
+    )
     p_ep.set_defaults(func=_cmd_exploit_prep)
 
     # ── 6B exploit-validation ────────────────────────────────────────────
@@ -3122,6 +3229,7 @@ def main() -> None:
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
+    p_sc.add_argument("--llm", action="store_true", default=False, help="Enable LLM severity calibration")
     p_sc.set_defaults(func=_cmd_severity_calibration)
 
     # ── 7C severity-triage ───────────────────────────────────────────
@@ -3158,6 +3266,10 @@ def main() -> None:
     p_rep.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_rep.add_argument(
+        "--llm", action="store_true",
+        help="Generate report draft sections via LLM (requires LLM_BACKEND env)",
     )
     p_rep.set_defaults(func=_cmd_report_prep)
 

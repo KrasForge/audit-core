@@ -26,6 +26,15 @@
     "deployedConfig": "",
     "mismatches": []
   },
+  "specDrift": [
+    {
+      "docSource": "",
+      "claim": "",
+      "actual": "",
+      "severity": "",
+      "location": ""
+    }
+  ],
   "gitHistory": {
     "recentChanges": [],
     "contributorCount": 0,

@@ -53,7 +53,7 @@ Each command reads prior artefacts from `<repo>/audit-output/` by default and wr
 Phase 0  Scoping               → scope.json, provenance.json, target-profile.json
 Phase 1  Fingerprinting        → environment.json, fingerprint.json, actors.json,
                                   value-flow.json, attack-surface.json, recon.json,
-                                  visualizations.json
+                                  visualizations.json, graph-analysis.json
 Phase 2  Threat Modeling        → threat-model.json, invariants.json
 Phase 3  Automated Triage       → static-analysis.json, triage.json,
                                   coverage-analysis.json, visualizations.json
@@ -99,6 +99,7 @@ Every subcommand accepts `--output-dir` and most accept `--skip-tools`.
 | `source-level-viz` | `slv` | 1.7.1 | `visualizations.json` |
 | `storage-layout-viz` | `stv` | 1.7.2 | `visualizations.json` |
 | `bytecode-arch-viz` | `bav` | 1.7.3 | `visualizations.json` |
+| `graph-analysis` | `ga` | 1.7.5 | `graph-analysis.json` |
 | `trust-boundaries` | `tb` | 2.1.1 | `threat-model.json` |
 | `boundary-analysis` | `ba` | 2.1.2 | `threat-model.json` |
 | `environment-audit` | `ea` | 2.1.3 | `threat-model.json` |
@@ -147,6 +148,7 @@ audit-output/
 │   ├── attack-surface.json
 │   ├── recon.json
 │   ├── visualizations.json
+│   ├── graph-analysis.json
 │   └── raw/               ← raw tool output
 ├── p2_threat_modeling/
 │   ├── threat-model.json
@@ -198,10 +200,12 @@ Most JSON artefacts are backed by typed Python dataclasses in [`src/audit_core/m
 | `ValueFlow` | `value-flow.json` | Token surface, custody, fees, MEV exposure, rounding |
 | `AttackSurface` | `attack-surface.json` | Async boundaries, lifecycle, timing, invariants, coverage |
 | `Recon` | `recon.json` | Previous audits, related exploits, spec drift, git history |
-| `Visualizations` | `visualizations.json` | Call graphs, inheritance, storage maps, CFGs |
+| `Visualizations` | `visualizations.json` | Call graphs, inheritance, storage maps, CFGs, decompilations |
+| `GraphAnalysis` | `graph-analysis.json` | Call graph facts, inheritance patterns, CFG metrics, cross-references |
 | `ThreatModel` | `threat-model.json` | Trust boundaries, risk clusters, review queue, hypotheses |
 | `Invariants` | `invariants.json` | Accounting, authorization, lifecycle, economic invariants |
 | `StaticAnalysis` | `static-analysis.json` | Tool runs and normalized findings |
+| `CoverageAnalysis` | `coverage-analysis.json` | Function-level coverage, uncovered lines, gap analysis |
 | `Triage` | `triage.json` | Confirmed leads, suspicious items, dismissed items — with DASP-10 categories, confidence scores, per-detector hit rates, and root-cause correlation groups |
 | `ReviewPrep` | `review-prep.json` | Transfer sites, auth surface, CVE scan, upgrade checks, gas patterns |
 | `ReviewWorkspace` | `review-workspace.json` | Accounting equations, diff targets, MEV surfaces, coverage gaps, fuzz scaffolds, attack checklist, off-chain actors |
@@ -230,8 +234,9 @@ The framework orchestrates these tools when available (all optional):
 - **Dynamic**: Foundry (forge), Echidna, Medusa, fuzz-utils
 - **Formal verification**: Certora, Scribble
 - **Metrics**: tokei, cloc, solidity-code-metrics
-- **AI/LLM**: Ollama, OpenAI, Anthropic (via `llm.py` adapter — local-first, optional)
-- **MCP servers**: mcp-etherscan, mcp-github, mcp-fetch, mcp-evm, mcp-brave-search, mcp-alchemy, mcp-dune
+- **AI/LLM**: Ollama, OpenAI, Anthropic, OpenRouter (via `llm.py` adapter — local-first, optional)
+- **Threat modeling**: Threagile, Pytm, Threatspec
+- **MCP servers**: mcp-etherscan, mcp-github, mcp-fetch, mcp-evm, mcp-duckduckgo, mcp-alchemy, mcp-dune, mcp-tenderly, mcp-sqlite-kb, context7
 - **Other**: Bulloak, git-cliff, erc20-verifier, Trace2Inv, Auditbase
 
 ## Phase 3 Triage Pipeline
@@ -244,6 +249,20 @@ The automated triage sub-pipeline (3.2.1 → 3.2.4) enriches raw scanner finding
 - **Per-detector hit rates** — `triage-stats.json` includes precision metrics per detector (confirmed / total), surfacing which scanners produce the most signal
 
 All four dimensions are preserved through the full pipeline: classification → cross-referencing → FP dismissal → final output.
+
+## MCP Server
+
+`audit-core` exposes itself as an MCP (Model Context Protocol) server, allowing LLM agents to drive the full pipeline programmatically:
+
+```bash
+# Run the MCP server
+audit-core-mcp --output-dir ./audit-output
+
+# Or via Python
+python -m audit_core.mcp_server --output-dir ./audit-output
+```
+
+All CLI subcommands are available as MCP tools (e.g. `scope_recon`, `surface_scan`, `triage_workflow`).
 
 ## Testing
 

@@ -1,0 +1,205 @@
+{
+  "meta": {
+    "populatedBy": ["1.7.5"],
+    "consumedBy": ["2.1", "3.2", "4", "6", "7", "8"]
+  },
+  "callGraph": {
+    "entryPoints": [
+      {
+        "function": "",
+        "contract": "",
+        "reachableCount": 0,
+        "maxDepth": 0
+      }
+    ],
+    "sinks": [
+      {
+        "function": "",
+        "contract": ""
+      }
+    ],
+    "externalCalls": [
+      {
+        "from": "",
+        "to": "",
+        "callType": "",
+        "trustLevel": ""
+      }
+    ],
+    "fanMetrics": [
+      {
+        "function": "",
+        "fanIn": 0,
+        "fanOut": 0,
+        "classification": ""
+      }
+    ],
+    "cycles": [
+      {
+        "nodes": [],
+        "involvesExternalCall": false,
+        "involvesValueTransfer": false
+      }
+    ],
+    "reachability": [
+      {
+        "entryPoint": "",
+        "reachable": [],
+        "depth": 0
+      }
+    ],
+    "crossContractChains": [
+      {
+        "path": [],
+        "contractsCrossed": [],
+        "boundaryCount": 0,
+        "hasCallback": false
+      }
+    ],
+    "criticalPathDepth": 0
+  },
+  "inheritanceGraph": {
+    "diamondPatterns": [
+      {
+        "descendant": "",
+        "sharedAncestor": "",
+        "paths": []
+      }
+    ],
+    "overrideDepth": [
+      {
+        "function": "",
+        "contracts": [],
+        "depth": 0
+      }
+    ],
+    "rootContracts": [],
+    "leafContracts": [],
+    "multiParent": [
+      {
+        "contract": "",
+        "parents": [],
+        "nonInterfaceParentCount": 0
+      }
+    ]
+  },
+  "sequenceDiagrams": {
+    "interactionChains": [
+      {
+        "source": "",
+        "participants": [],
+        "calls": [
+          {
+            "from": "",
+            "to": "",
+            "function": "",
+            "isReturn": false,
+            "order": 0
+          }
+        ]
+      }
+    ],
+    "callbackPatterns": [
+      {
+        "source": "",
+        "reEntrantParticipant": "",
+        "callChain": []
+      }
+    ]
+  },
+  "cfgFacts": [
+    {
+      "function": "",
+      "contract": "",
+      "loops": 0,
+      "unreachableBlocks": 0,
+      "cyclomaticComplexity": 0
+    }
+  ],
+  "crossReferences": {
+    "entryPointCoverage": {
+      "gaps": [
+        {
+          "function": "",
+          "reason": "",
+          "severity": ""
+        }
+      ],
+      "stale": [
+        {
+          "function": "",
+          "reason": ""
+        }
+      ],
+      "covered": 0,
+      "total": 0
+    },
+    "externalCallTrust": [
+      {
+        "from": "",
+        "to": "",
+        "resolvedActor": "",
+        "trustLevel": "",
+        "note": ""
+      }
+    ],
+    "valueCycles": [
+      {
+        "cycle": [],
+        "valueFlows": [],
+        "riskLevel": "",
+        "note": ""
+      }
+    ],
+    "unprotectedHighFanIn": [
+      {
+        "function": "",
+        "fanIn": 0,
+        "hasAccessControl": false,
+        "callers": [],
+        "note": ""
+      }
+    ],
+    "diamondUpgradeRisks": [
+      {
+        "contract": "",
+        "sharedAncestor": "",
+        "upgradeType": "",
+        "riskLevel": "",
+        "note": ""
+      }
+    ],
+    "contractReachability": [
+      {
+        "entryPoint": "",
+        "reachableContracts": [],
+        "unexpectedReach": [],
+        "note": ""
+      }
+    ],
+    "summary": {
+      "entryPointGaps": 0,
+      "unknownExternals": 0,
+      "valueCycles": 0,
+      "unprotectedHighFanIn": 0,
+      "diamondUpgradeRisks": 0,
+      "unexpectedReachability": 0,
+      "totalCorrelations": 0,
+      "criticalCount": 0,
+      "highCount": 0,
+      "mediumCount": 0,
+      "lowCount": 0
+    }
+  },
+  "parsedGraphs": [
+    {
+      "source": "",
+      "tool": "",
+      "graphType": "",
+      "nodeCount": 0,
+      "edgeCount": 0,
+      "parseWarnings": []
+    }
+  ],
+  "notes": ""
+}

@@ -425,6 +425,173 @@ def check_calibration_mistakes(
     _log(f"calibration checks: {warned_count}/{len(calibration_findings)} have warnings")
 
 
+# ── LLM-assisted severity calibration ───────────────────────────────────
+
+_SOURCE_DIRS = ("src", "contracts", "solidity", "protocol")
+
+_SEVERITY_LLM_SYSTEM = """\
+You are a smart-contract security auditor performing severity calibration \
+for audit findings.
+
+Given each finding's title, suggested severity, calibration context \
+(chain detection, conditions, design vs implementation), warnings, and \
+the Solidity source code, provide an independent severity assessment with \
+detailed reasoning.
+
+Return a JSON object:
+{
+  "findings": [
+    {
+      "index": 0,
+      "llmSeverity": "Critical|High|Medium|Low|Informational",
+      "severityReasoning": "2-3 sentence justification referencing \
+specific code, impact quantification, and exploit prerequisites"
+    }
+  ]
+}
+
+Severity criteria:
+- **Critical**: Direct loss of funds or permanent protocol breakage with \
+no preconditions beyond a standard transaction.
+- **High**: Loss of funds or severe disruption requiring specific but \
+realistic conditions (e.g., oracle manipulation, front-running).
+- **Medium**: Conditional impact, limited loss, or governance/admin \
+risk that requires privileged access.
+- **Low**: Minor issues, gas inefficiencies, or informational findings \
+with theoretical but impractical impact.
+- **Informational**: Best practices, code quality, or style issues \
+with no security impact.
+
+Consider:
+- Does the finding require privileged access? If so, is the admin \
+trusted or untrusted per the threat model?
+- Are conditions realistic or purely theoretical?
+- Is this a design decision (documented, users warned) vs a bug?
+- Does chaining with other findings escalate severity?
+- Quantify financial impact where possible.
+"""
+
+
+def _find_source_root(repo: Path) -> Path:
+    for d in _SOURCE_DIRS:
+        candidate = repo / d
+        if candidate.is_dir() and any(candidate.rglob("*.sol")):
+            return candidate
+    return repo
+
+
+def _collect_sources(repo: Path, *, max_chars: int = 120_000) -> str:
+    """Concatenate in-scope Solidity source for the LLM prompt."""
+    source_root = _find_source_root(repo)
+    parts: list[str] = []
+    total = 0
+    for sol in sorted(source_root.rglob("*.sol")):
+        if any(p in sol.parts for p in ("node_modules", "lib", "forge-std", "openzeppelin")):
+            continue
+        try:
+            text = sol.read_text(errors="replace")
+        except OSError:
+            continue
+        header = f"// ── {sol.relative_to(repo)} ──\n"
+        if total + len(header) + len(text) > max_chars:
+            break
+        parts.append(header + text)
+        total += len(header) + len(text)
+    return "\n\n".join(parts)
+
+
+def generate_severity_calibration_llm(
+    repo: Path,
+    calibration_findings: list[SeverityCalibrationFinding],
+    scope: dict,
+    *,
+    output_dir: Path | None = None,
+) -> int:
+    """Generate LLM severity assessments for calibration findings.
+
+    Mutates ``calibration_findings`` in place, setting ``llmSeverity``
+    and ``severityReasoning``.  Returns the count of findings enriched.
+    """
+    from audit_core.llm import available, complete_json
+
+    if not available():
+        _log("LLM backend not available, skipping severity calibration LLM")
+        return 0
+
+    if not calibration_findings:
+        return 0
+
+    source_text = _collect_sources(repo)
+    if not source_text:
+        _log("no Solidity sources found for LLM severity calibration")
+        return 0
+
+    # ── build user prompt ───────────────────────────────────────────────
+    findings_block: list[dict] = []
+    for idx, cf in enumerate(calibration_findings):
+        findings_block.append({
+            "index": idx,
+            "findingId": cf.findingId,
+            "title": cf.title,
+            "severitySuggestion": cf.severitySuggestion,
+            "isChained": cf.chainDetection.isChained,
+            "chainedWith": cf.chainDetection.chainedWith,
+            "chainedSeverity": cf.chainDetection.chainedSeverity,
+            "hasConditions": cf.conditionAnnotation.hasConditions,
+            "conditions": cf.conditionAnnotation.conditions,
+            "conditionRealism": cf.conditionAnnotation.conditionRealism,
+            "isDesignIssue": cf.designVsImpl.isDesignIssue,
+            "documentedBehavior": cf.designVsImpl.documentedBehavior,
+            "calibrationWarnings": cf.calibrationWarnings,
+        })
+
+    user_parts = [f"## Solidity Source\n\n{source_text}"]
+
+    platform = (scope.get("platform") or "").strip()
+    if platform:
+        user_parts.append(f"## Platform\n\n{platform}")
+
+    user_parts.append(
+        "## Findings to Calibrate\n\n```json\n"
+        + json.dumps(findings_block, indent=2)[:12000]
+        + "\n```"
+    )
+
+    user_prompt = "\n\n".join(user_parts)
+
+    try:
+        result = complete_json(_SEVERITY_LLM_SYSTEM, user_prompt)
+    except Exception:
+        _log("LLM severity calibration failed")
+        return 0
+
+    drafts = result.get("findings", [])
+    if not drafts:
+        _log("LLM returned no severity assessments")
+        return 0
+
+    # ── map results back ────────────────────────────────────────────────
+    enriched = 0
+    valid_severities = {"Critical", "High", "Medium", "Low", "Informational"}
+    for draft in drafts:
+        idx = draft.get("index")
+        if idx is None or not isinstance(idx, int) or idx < 0 or idx >= len(calibration_findings):
+            continue
+        cf = calibration_findings[idx]
+        sev = draft.get("llmSeverity", "")
+        reasoning = draft.get("severityReasoning", "")
+        if sev in valid_severities and reasoning:
+            cf.llmSeverity = sev
+            cf.severityReasoning = reasoning
+            enriched += 1
+
+    if output_dir:
+        save_raw(output_dir, "llm-severity-calibration", json.dumps(result, indent=2))
+
+    _log(f"LLM calibrated {enriched}/{len(calibration_findings)} findings")
+    return enriched
+
+
 # ── Orchestrator ─────────────────────────────────────────────────────────
 
 
@@ -436,6 +603,7 @@ def run_semi_automated_calibration(
     scope: dict,
     *,
     output_dir: Path | None = None,
+    llm: bool = False,
 ) -> SeverityCalibration:
     """Phase 7B orchestrator — run all semi-automated calibration modules."""
     _log("starting semi-automated calibration")
@@ -479,6 +647,13 @@ def run_semi_automated_calibration(
     # 7B.5
     _log("── 7B.5 Calibration Mistake Check ──")
     check_calibration_mistakes(calibration_findings, findings, prep_findings)
+
+    # 7B.6 — LLM severity calibration (optional)
+    if llm:
+        _log("── 7B.6 LLM Severity Calibration ──")
+        generate_severity_calibration_llm(
+            repo, calibration_findings, scope, output_dir=output_dir,
+        )
 
     result = SeverityCalibration(findings=calibration_findings)
 

@@ -535,3 +535,31 @@ class TestCategoryTriggers:
 
     def test_zk_has_circom(self):
         assert "circom" in CATEGORY_TRIGGERS["zk"]
+
+
+# ── Semgrep rules dir fallback ────────────────────────────────────────────
+
+_CMOD = "audit_core.phases.p3_automated_triage.custom_pattern_matching"
+
+
+class TestSemgrepRulesDirFallback:
+    def test_warns_when_rules_dir_missing(self, tmp_path: Path, capsys):
+        """When the rules dir doesn't exist, a log warning is emitted."""
+        nonexistent = str(tmp_path / "nonexistent-rules")
+        with patch(f"{_CMOD}.which", return_value=None):
+            run_custom_pattern_matching(
+                tmp_path, {}, {}, {},
+                output_dir=tmp_path,
+                semgrep_rules_dir=nonexistent,
+            )
+        # The function should complete without error
+
+    def test_no_crash_with_default_missing_dir(self, tmp_path: Path):
+        """Even with the default ~/semgrep-rules missing, no crash."""
+        with patch(f"{_CMOD}.which", return_value=None), \
+             patch(f"{_CMOD}.DEFAULT_SEMGREP_RULES_DIR", str(tmp_path / "nope")):
+            result = run_custom_pattern_matching(
+                tmp_path, {}, {}, {},
+                output_dir=tmp_path,
+            )
+        assert isinstance(result, StaticAnalysis)

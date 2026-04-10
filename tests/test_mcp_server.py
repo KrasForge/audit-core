@@ -64,6 +64,7 @@ def test_all_tools_registered() -> None:
         "fingerprinting_questions",
         "forge_coverage", "hardhat_coverage",
         "source_level_arch_viz", "storage_layout_viz", "bytecode_arch_viz",
+        "graph_analysis",
         "trust_boundaries", "threat_tooling", "spec_reconstruction",
         "review_planning",
         "boundary_analysis", "environment_audit", "threat_outputs",
@@ -440,7 +441,7 @@ def test_external_servers_registry_has_all_servers() -> None:
     names = {s["name"] for s in _EXTERNAL_SERVERS}
     expected = {
         "github", "etherscan", "fetch",
-        "evm", "brave-search", "alchemy",
+        "evm", "ddg", "alchemy",
         "dune", "sqlite-kb",
     }
     assert names == expected

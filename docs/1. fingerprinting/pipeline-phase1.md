@@ -42,6 +42,8 @@ graph TD
 
     subgraph "1.7 Visualization"
         S1_7["1.7 Architecture Visualization"]
+        S1_7_5["1.7.5 Graph Analysis"]
+        S1_7 --> S1_7_5
     end
 
     subgraph "Phase 1 Outputs"
@@ -51,6 +53,7 @@ graph TD
         as[attack-surface.json]
         recon[recon.json]
         viz[visualizations.json]
+        ga[graph-analysis.json]
     end
 
     %% Phase 0 → 1.1
@@ -92,4 +95,12 @@ graph TD
 
     %% 1.7 visualization
     S1_7 --> viz
+
+    %% 1.7.5 graph analysis
+    viz --> S1_7_5
+    fp --> S1_7_5
+    act --> S1_7_5
+    as --> S1_7_5
+    vf --> S1_7_5
+    S1_7_5 --> ga
 ```

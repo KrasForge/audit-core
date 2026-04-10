@@ -213,10 +213,14 @@ def run_mythril_bytecode(
     repo: Path,
     *,
     output_dir: Path | None = None,
+    max_targets: int = 5,
+    timeout_per_target: int = 600,
 ) -> StaticAnalysisRun:
     """Run ``myth analyze --bin-runtime`` on bytecode targets."""
     all_findings: list[StaticAnalysisFinding] = []
-    targets = bytecodes[:5]  # cap — mythril is slow on bytecode
+    targets = bytecodes[:max_targets]
+    if len(bytecodes) > max_targets:
+        _log(f"WARNING: mythril-bytecode capped at {max_targets}/{len(bytecodes)} targets — {len(bytecodes) - max_targets} bytecodes will NOT be analysed")
 
     for target in targets:
         label = target["label"]
@@ -231,7 +235,7 @@ def run_mythril_bytecode(
             "-o", "json",
         ]
         _log(f"myth analyze --bin-runtime {label}")
-        result = run(cmd, cwd=repo, timeout=600)
+        result = run(cmd, cwd=repo, timeout=timeout_per_target)
 
         combined = (result.stdout or "") + "\n" + (result.stderr or "")
         safe_label = re.sub(r"[^a-zA-Z0-9_-]", "_", label)

@@ -425,6 +425,104 @@ def _render_visualizations(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_graph_analysis(d: dict) -> str:
+    parts: list[str] = [_h1("Graph Analysis")]
+
+    cg = d.get("callGraph", {})
+    if cg.get("entryPoints"):
+        parts.append(_h2("Entry Points"))
+        parts.append(_table(
+            ["Function", "Contract", "Reachable", "Depth"],
+            [[e.get("function", ""), e.get("contract", ""),
+              e.get("reachableCount", 0), e.get("maxDepth", 0)]
+             for e in cg["entryPoints"]],
+        ))
+
+    if cg.get("sinks"):
+        parts.append(_h2("Sinks"))
+        parts.append(_table(
+            ["Function", "Contract", "Type"],
+            [[s.get("function", ""), s.get("contract", ""),
+              s.get("sinkType", "")] for s in cg["sinks"]],
+        ))
+
+    if cg.get("cycles"):
+        parts.append(_h2("Call Cycles"))
+        for c in cg["cycles"]:
+            parts.append(
+                f"- {' \u2192 '.join(c.get('nodes', []))} "
+                f"(external: {c.get('involvesExternalCall', False)}, "
+                f"value: {c.get('involvesValueTransfer', False)})"
+            )
+
+    if cg.get("fanMetrics"):
+        high = [f for f in cg["fanMetrics"] if f.get("classification")]
+        if high:
+            parts.append(_h2("Fan Metrics"))
+            parts.append(_table(
+                ["Function", "Fan-In", "Fan-Out", "Class"],
+                [[f.get("function", ""), f.get("fanIn", 0),
+                  f.get("fanOut", 0), f.get("classification", "")]
+                 for f in high],
+            ))
+
+    inh = d.get("inheritanceGraph", {})
+    if inh.get("diamondPatterns"):
+        parts.append(_h2("Diamond Inheritance"))
+        for dp in inh["diamondPatterns"]:
+            parts.append(
+                f"- **{dp.get('descendant', '')}** \u2190 "
+                f"{dp.get('sharedAncestor', '')} via "
+                f"{len(dp.get('paths', []))} paths"
+            )
+
+    if inh.get("overrideDepth"):
+        deep = [o for o in inh["overrideDepth"] if o.get("depth", 0) > 2]
+        if deep:
+            parts.append(_h2("Deep Override Chains"))
+            parts.append(_table(
+                ["Contract", "Depth", "Chain"],
+                [[o.get("contract", ""), o.get("depth", 0),
+                  " \u2192 ".join(o.get("chain", []))]
+                 for o in deep],
+            ))
+
+    seq = d.get("sequenceDiagrams", {})
+    if seq.get("callbackPatterns"):
+        parts.append(_h2("Callback Patterns"))
+        for cb in seq["callbackPatterns"]:
+            parts.append(
+                f"- **{cb.get('caller', '')}** \u2192 "
+                f"{cb.get('callee', '')} \u2192 callback "
+                f"(depth: {cb.get('depth', 0)})"
+            )
+
+    cfgs = d.get("cfgFacts", [])
+    if cfgs:
+        notable = [c for c in cfgs if c.get("cyclomaticComplexity", 0) > 5
+                   or c.get("unreachableBlocks", 0) > 0]
+        if notable:
+            parts.append(_h2("Notable CFGs"))
+            parts.append(_table(
+                ["Function", "Contract", "Complexity", "Loops", "Unreachable"],
+                [[c.get("function", ""), c.get("contract", ""),
+                  c.get("cyclomaticComplexity", 0), c.get("loops", 0),
+                  c.get("unreachableBlocks", 0)] for c in notable],
+            ))
+
+    xrefs = d.get("crossReferences", {})
+    summary = xrefs.get("summary", {})
+    if any(summary.get(k, 0) for k in summary):
+        parts.append(_h2("Cross-Reference Summary"))
+        parts.append(_table(
+            ["Metric", "Count"],
+            [[k, v] for k, v in summary.items() if v],
+        ))
+
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
 # ---------------------------------------------------------------------------
 # Phase 2
 # ---------------------------------------------------------------------------
@@ -1324,6 +1422,7 @@ _RENDERERS: dict[str, object] = {
     "attack-surface.json": _render_attack_surface,
     "recon.json": _render_recon,
     "visualizations.json": _render_visualizations,
+    "graph-analysis.json": _render_graph_analysis,
     # Phase 2
     "threat-model.json": _render_threat_model,
     "invariants.json": _render_invariants,

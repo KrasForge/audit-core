@@ -236,6 +236,7 @@ def doc_recon(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    llm: bool = False,
 ) -> dict:
     """Phase 1.6 — Previous audits, related exploits, spec-drift, git history."""
     from audit_core.phases.p1_fingerprinting.doc_recon import run_doc_recon
@@ -244,7 +245,7 @@ def doc_recon(
     p1 = o / "p1_fingerprinting"
     scope = _upstream(o, "p0_scoping", "scope.json")
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
-    result = run_doc_recon(r, scope, fp, output_dir=p1, skip_tools=skip_tools)
+    result = run_doc_recon(r, scope, fp, output_dir=p1, skip_tools=skip_tools, llm=llm)
     return _write_and_return(p1 / "recon.json", result.to_dict())
 
 
@@ -485,6 +486,28 @@ def bytecode_arch_viz(
     return _write_and_return(p1 / "visualizations.json", result.to_dict())
 
 
+@mcp.tool()
+def graph_analysis(
+    repo: str,
+    output_dir: str | None = None,
+) -> dict:
+    """Phase 1.7.5 — Parse visualization graphs, extract structural facts, cross-reference."""
+    from audit_core.phases.p1_fingerprinting.graph_analysis import run_graph_analysis
+
+    r, o = _resolve(repo, output_dir)
+    p1 = o / "p1_fingerprinting"
+    viz = _upstream(o, "p1_fingerprinting", "visualizations.json")
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    actors = _upstream(o, "p1_fingerprinting", "actors.json")
+    attack_surface = _upstream(o, "p1_fingerprinting", "attack-surface.json")
+    value_flow = _upstream(o, "p1_fingerprinting", "value-flow.json")
+    result = run_graph_analysis(
+        viz, scope, fp, actors, attack_surface, value_flow, output_dir=p1,
+    )
+    return _write_and_return(p1 / "graph-analysis.json", result.to_dict())
+
+
 # ── Phase 2 Tools ──────────────────────────────────────────────────────
 
 
@@ -515,8 +538,12 @@ def threat_tooling(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    llm: bool = False,
 ) -> dict:
-    """Phase 2.1.4 — Threat tooling: risk clusters, hypotheses, attack trees."""
+    """Phase 2.1.4 — Threat tooling: risk clusters, hypotheses, attack trees.
+
+    Set llm=True to generate threat hypotheses via LLM (requires LLM_BACKEND env).
+    """
     from audit_core.phases.p2_threat_modeling.threat_tooling import (
         run_threat_tooling,
     )
@@ -526,7 +553,7 @@ def threat_tooling(
     scope = _upstream(o, "p0_scoping", "scope.json")
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
-    result = run_threat_tooling(r, scope, tm, output_dir=p2, skip_tools=skip_tools, fingerprint=fp)
+    result = run_threat_tooling(r, scope, tm, output_dir=p2, skip_tools=skip_tools, fingerprint=fp, llm=llm)
     out = tm.copy()
     out.update(result.to_dict())
     return _write_and_return(p2 / "threat-model.json", out)
@@ -537,8 +564,12 @@ def spec_reconstruction(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    llm: bool = False,
 ) -> dict:
-    """Phase 2.3 — Spec reconstruction: invariants, flow specs from code + docs."""
+    """Phase 2.3 — Spec reconstruction: invariants, flow specs from code + docs.
+
+    Set llm=True to extract invariants via LLM (requires LLM_BACKEND env).
+    """
     from audit_core.phases.p2_threat_modeling.spec_reconstruction import (
         run_spec_reconstruction,
     )
@@ -551,7 +582,7 @@ def spec_reconstruction(
     atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
     tm_result, inv_result = run_spec_reconstruction(
-        r, fp, vf, actors, atk, tm, output_dir=p2, skip_tools=skip_tools,
+        r, fp, vf, actors, atk, tm, output_dir=p2, skip_tools=skip_tools, llm=llm,
     )
     # Write threat-model.json
     out = tm.copy()
@@ -666,8 +697,12 @@ def standard_static_analyzers(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    llm: bool = False,
 ) -> dict:
-    """Phase 3.1 — Static analysis: standard analyzers + custom patterns + bytecode + visualization."""
+    """Phase 3.1 — Static analysis: standard analyzers + custom patterns + bytecode + visualization.
+
+    Set llm=True to generate custom Semgrep rules via LLM (requires LLM_BACKEND env).
+    """
     from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
         run_standard_static_analyzers,
     )
@@ -690,7 +725,7 @@ def standard_static_analyzers(
 
     # 3.1.1 — Standard analyzers (Slither, Aderyn, Wake, …)
     result = run_standard_static_analyzers(
-        r, scope, fp, atk, tm, output_dir=p3, skip_tools=skip_tools,
+        r, scope, fp, atk, tm, output_dir=p3, skip_tools=skip_tools, llm=llm,
     )
 
     # 3.1.2 — Custom pattern matching (Semgrep categories, CodeQL, custom Slither)
@@ -724,8 +759,12 @@ def standard_static_analyzers(
 def triage_workflow(
     repo: str,
     output_dir: str | None = None,
+    llm: bool = False,
 ) -> dict:
-    """Phase 3.2 — Full triage pipeline: workflow → cross-ref → FP classification → output."""
+    """Phase 3.2 — Full triage pipeline: workflow → cross-ref → FP classification → output.
+
+    Set llm=True to generate per-finding reasoning via LLM (requires LLM_BACKEND env).
+    """
     from audit_core.phases.p3_automated_triage.triage_workflow import (
         run_triage_workflow,
     )
@@ -750,7 +789,7 @@ def triage_workflow(
     inv = _upstream(o, "p2_threat_modeling", "invariants.json")
 
     # 3.2.1 — Triage workflow (sort, dedup, classify)
-    triage_result = run_triage_workflow(sa, tm, fp, atk, output_dir=p3)
+    triage_result = run_triage_workflow(sa, tm, fp, atk, repo=r, output_dir=p3, llm=llm)
     triage_dict = triage_result.to_dict()
 
     # 3.2.2 — Cross-referencing (enrich with Slither printers, hypotheses)
@@ -932,8 +971,12 @@ def test_results(
 def exploit_prep(
     repo: str,
     output_dir: str | None = None,
+    llm: bool = False,
 ) -> dict:
-    """Phase 6A — Exploit prep: candidates with economics templates."""
+    """Phase 6A — Exploit prep: candidates with economics templates.
+
+    Set llm=True to generate LLM-enhanced PoC scaffolds (requires LLM_BACKEND env).
+    """
     from audit_core.phases.p6_exploit_development.automated_exploit_prep import (
         run_automated_exploit_prep,
     )
@@ -946,8 +989,10 @@ def exploit_prep(
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
     scope = _upstream(o, "p0_scoping", "scope.json")
     atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
+    fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     result = run_automated_exploit_prep(
-        r, findings, test_results, actors, tm, scope, atk, output_dir=p6,
+        r, findings, test_results, actors, tm, scope, atk,
+        output_dir=p6, fingerprint=fp, llm=llm,
     )
     return _write_and_return(p6 / "exploit-prep.json", result.to_dict())
 
@@ -1021,6 +1066,7 @@ def severity_prep(
 def severity_calibration(
     repo: str,
     output_dir: str | None = None,
+    llm: bool = False,
 ) -> dict:
     """Phase 7B — Severity calibration: chain detection, condition annotation, design vs impl."""
     from audit_core.phases.p7_severity_triage.semi_automated_calibration import (
@@ -1034,7 +1080,7 @@ def severity_calibration(
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
     scope = _upstream(o, "p0_scoping", "scope.json")
     result = run_semi_automated_calibration(
-        r, sp, vf, tm, scope, output_dir=p7,
+        r, sp, vf, tm, scope, output_dir=p7, llm=llm,
     )
     return _write_and_return(p7 / "severity-calibration.json", result.to_dict())
 
@@ -1069,8 +1115,12 @@ def severity_triage(
 def report_prep(
     repo: str,
     output_dir: str | None = None,
+    llm: bool = False,
 ) -> dict:
-    """Phase 8A — Report prep: finding IDs, pre-filled write-ups, platform template."""
+    """Phase 8A — Report prep: finding IDs, pre-filled write-ups, platform template.
+
+    Set llm=True to generate report draft sections via LLM (requires LLM_BACKEND env).
+    """
     from audit_core.phases.p8_reporting.automated_report_prep import (
         run_automated_report_prep,
     )
@@ -1084,7 +1134,7 @@ def report_prep(
     tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
     vf = _upstream(o, "p6_exploit_development", "validated-findings.json")
     result = run_automated_report_prep(
-        r, triaged, scope, fp, tm, tr, vf, output_dir=p8,
+        r, triaged, scope, fp, tm, tr, vf, output_dir=p8, llm=llm,
     )
     return _write_and_return(p8 / "report-prep.json", result.to_dict())
 
@@ -1286,14 +1336,14 @@ _EXTERNAL_SERVERS: list[dict] = [
         "description": "Direct EVM RPC: eth_getCode, eth_getStorageAt, debug_traceTransaction.",
     },
     {
-        "name": "brave-search",
+        "name": "ddg",
         "tier": 2,
-        "package": "@modelcontextprotocol/server-brave-search",
-        "install": "npx -y @modelcontextprotocol/server-brave-search",
-        "envVars": ["BRAVE_API_KEY"],
+        "package": "@anthropic/mcp-ddg",
+        "install": "npx -y @anthropic/mcp-ddg",
+        "envVars": [],
         "phases": ["1.6.2 ecosystem-recon", "3.2.2 cross-referencing"],
         "feeds": ["recon.json", "threat-model.json"],
-        "description": "Web search: exploit history, CVE lookup, protocol intelligence.",
+        "description": "DuckDuckGo web search: exploit history, CVE lookup, protocol intelligence. Free, no API key.",
     },
     {
         "name": "alchemy",

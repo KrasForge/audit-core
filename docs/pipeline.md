@@ -16,6 +16,7 @@ graph TD
         S1_5[attack-surface.json]
         S1_6[recon.json]
         S1_7[visualizations.json]
+        S1_8[graph-analysis.json]
     end
 
     subgraph "Phase 2 — Threat Modeling"
@@ -67,11 +68,13 @@ graph TD
     S1_5 --> S2_1
     S1_6 --> S2_1
     S1_7 --> S2_1
+    S1_8 --> S2_1
     S2_1 -.->|invariants extracted| S2_2
 
     %% Phase 2 → Phase 3
     S2_1 --> S3_1
     S1_5 --> S3_1
+    S1_8 --> S3_2
     S3_1 --> S3_2
 
     %% Phase 2+3 → Phase 4
