@@ -10,6 +10,7 @@ spec drift across documentation layers, and extracts formal invariants.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from audit_core.models import (
@@ -598,6 +599,194 @@ def _extract_invariants(
     )
 
 
+# ── LLM-assisted invariant extraction ───────────────────────────────────────
+
+_SOURCE_DIRS = ("src", "contracts", "solidity", "protocol")
+
+_INVARIANT_SYSTEM = """\
+You are a smart-contract security researcher.  Given Solidity source code, a \
+protocol fingerprint, and existing invariants, extract **implicit invariants** \
+from the code.  Focus on properties that are assumed but never tested:
+  - balance-sheet identities (sum of parts equals total)
+  - monotonicity (share price only goes up)
+  - access control (only X can call Y)
+  - state machine ordering (state A always before state B)
+  - economic bounds (fees <= max, slippage <= limit)
+
+Return a JSON object with four arrays — "accounting", "authorization", \
+"lifecycle", "economic".  Each element has:
+  "id" — short kebab-case identifier (e.g. "acc-total-supply")
+  "description" — one-sentence property in Solidity-like pseudo-code or \
+natural language
+  "category" — one of "accounting", "authorization", "lifecycle", "economic"
+  "related" — list of 1-4 function/variable names this invariant relates to
+
+Return between 5 and 40 invariants depending on code complexity.  Prioritise \
+high-value invariants that, if violated, would cause fund loss.  Do NOT \
+duplicate invariants already provided.  Do NOT include markdown fences.\
+"""
+
+
+def _collect_sources(repo: Path, *, max_chars: int = 120_000) -> str:
+    """Concatenate in-scope Solidity source for the LLM prompt."""
+    source_root = repo
+    for d in _SOURCE_DIRS:
+        candidate = repo / d
+        if candidate.is_dir() and any(candidate.rglob("*.sol")):
+            source_root = candidate
+            break
+
+    parts: list[str] = []
+    total = 0
+    for sol in sorted(source_root.rglob("*.sol")):
+        if any(p in sol.parts for p in ("node_modules", "lib", "forge-std", "openzeppelin")):
+            continue
+        try:
+            text = sol.read_text(errors="replace")
+        except OSError:
+            continue
+        header = f"// ── {sol.relative_to(repo)} ──\n"
+        if total + len(header) + len(text) > max_chars:
+            break
+        parts.append(header + text)
+        total += len(header) + len(text)
+    return "\n\n".join(parts)
+
+
+def extract_invariants_llm(
+    repo: Path,
+    fingerprint: dict,
+    existing_invariants: Invariants,
+    *,
+    output_dir: Path | None = None,
+) -> Invariants:
+    """Extract invariants via LLM, deduplicating against existing ones.
+
+    Returns an ``Invariants`` instance containing **only the new** entries.
+    On failure, returns an empty ``Invariants`` (graceful degradation).
+    """
+    from audit_core.llm import available, complete_json
+
+    if not available():
+        _log("LLM backend not available, skipping invariant extraction")
+        return Invariants()
+
+    source_text = _collect_sources(repo)
+    if not source_text:
+        _log("no Solidity sources found for LLM invariant extraction")
+        return Invariants()
+
+    # Collect existing IDs + descriptions for dedup
+    existing_ids: set[str] = set()
+    existing_descs: set[str] = set()
+    for cat in (existing_invariants.accounting, existing_invariants.authorization,
+                existing_invariants.lifecycle, existing_invariants.economic):
+        for inv in cat:
+            existing_ids.add(inv.id.lower())
+            existing_descs.add(inv.description.lower())
+
+    # Build user prompt
+    user_parts = [f"## Solidity Source\n\n{source_text}"]
+
+    if fingerprint:
+        user_parts.append(
+            "## Fingerprint\n\n```json\n"
+            + json.dumps(fingerprint, indent=2)[:8000]
+            + "\n```"
+        )
+
+    if existing_ids:
+        existing_text = "\n".join(
+            f"- [{inv.id}] {inv.description}"
+            for cat in (existing_invariants.accounting, existing_invariants.authorization,
+                        existing_invariants.lifecycle, existing_invariants.economic)
+            for inv in cat
+        )
+        user_parts.append(
+            f"## Existing Invariants (do NOT duplicate these)\n\n{existing_text}"
+        )
+
+    user_prompt = "\n\n".join(user_parts)
+
+    _log("extracting invariants with LLM …")
+
+    try:
+        raw = complete_json(
+            _INVARIANT_SYSTEM,
+            user_prompt,
+            schema={
+                "type": "object",
+                "properties": {
+                    "accounting": {"type": "array", "items": {"type": "object"}},
+                    "authorization": {"type": "array", "items": {"type": "object"}},
+                    "lifecycle": {"type": "array", "items": {"type": "object"}},
+                    "economic": {"type": "array", "items": {"type": "object"}},
+                },
+            },
+        )
+    except RuntimeError as exc:
+        _log(f"LLM invariant extraction failed: {exc}")
+        return Invariants()
+
+    # Parse response — accept both {"accounting": [...], ...} and flat [...]
+    if isinstance(raw, list):
+        # Flat list — bucket by category field
+        buckets: dict[str, list[dict]] = {
+            "accounting": [], "authorization": [], "lifecycle": [], "economic": [],
+        }
+        for item in raw:
+            cat = (item.get("category", "accounting") if isinstance(item, dict) else "accounting").lower()
+            if cat not in buckets:
+                cat = "accounting"
+            buckets[cat].append(item)
+    elif isinstance(raw, dict):
+        buckets = {
+            "accounting": raw.get("accounting", []),
+            "authorization": raw.get("authorization", []),
+            "lifecycle": raw.get("lifecycle", []),
+            "economic": raw.get("economic", []),
+        }
+    else:
+        _log("LLM returned unexpected type for invariants")
+        return Invariants()
+
+    def _parse_entries(items: list, category: str) -> list[InvariantEntry]:
+        entries: list[InvariantEntry] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            desc = item.get("description", "").strip()
+            inv_id = item.get("id", "").strip()
+            if not desc:
+                continue
+            # Dedup
+            if inv_id.lower() in existing_ids or desc.lower() in existing_descs:
+                continue
+            entries.append(InvariantEntry(
+                id=inv_id or f"llm-{category[:3]}-{len(entries) + 1}",
+                description=desc,
+                category=category,
+                related=item.get("related", []) if isinstance(item.get("related"), list) else [],
+            ))
+            existing_ids.add(inv_id.lower())
+            existing_descs.add(desc.lower())
+        return entries
+
+    result = Invariants(
+        accounting=_parse_entries(buckets.get("accounting", []), "accounting"),
+        authorization=_parse_entries(buckets.get("authorization", []), "authorization"),
+        lifecycle=_parse_entries(buckets.get("lifecycle", []), "lifecycle"),
+        economic=_parse_entries(buckets.get("economic", []), "economic"),
+    )
+
+    total = (len(result.accounting) + len(result.authorization)
+             + len(result.lifecycle) + len(result.economic))
+
+    save_raw(output_dir, "llm-invariants", json.dumps(raw, indent=2))
+    _log(f"LLM extracted {total} new invariants")
+    return result
+
+
 # ── orchestrator ────────────────────────────────────────────────────────────
 
 def run_spec_reconstruction(
@@ -610,6 +799,7 @@ def run_spec_reconstruction(
     *,
     output_dir: Path | None = None,
     skip_tools: bool = False,
+    llm: bool = False,
 ) -> tuple[ThreatModel, Invariants]:
     """Phase 2.3 — spec reconstruction.
 
@@ -647,6 +837,18 @@ def run_spec_reconstruction(
 
         missing_branches = _run_bulloak_check(repo, tool_dir)
         drift_findings.extend(_check_bulloak_spec_coverage(missing_branches, flow_specs))
+
+    # LLM-assisted invariant extraction
+    if llm:
+        tool_dir = output_dir / "spec-tools" if output_dir else repo / "spec-tools"
+        tool_dir.mkdir(parents=True, exist_ok=True)
+        llm_inv = extract_invariants_llm(
+            repo, fingerprint, invariants, output_dir=tool_dir,
+        )
+        invariants.accounting.extend(llm_inv.accounting)
+        invariants.authorization.extend(llm_inv.authorization)
+        invariants.lifecycle.extend(llm_inv.lifecycle)
+        invariants.economic.extend(llm_inv.economic)
 
     _log(f"flow specs: {len(flow_specs)}, drift findings: {len(drift_findings)}")
     _log(f"invariants: accounting={len(invariants.accounting)}, "

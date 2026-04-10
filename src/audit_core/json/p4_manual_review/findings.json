@@ -1,4 +1,11 @@
 {
+  "meta": {
+    "id": "findings",
+    "description": "All findings from all 14 manual review lanes. Each finding references its source lane, severity estimate, and downstream testing needs.",
+    "populatedBy": ["4.1", "4.2", "4.3", "4.4", "4.5", "4.6", "4.7", "4.8", "4.9", "4.10", "4.11", "4.12", "4.13", "4.14"],
+    "consumedBy": ["5.x", "6.1", "7.x", "8.x"]
+  },
+
   "findings": [
     {
       "id": "",

@@ -1,7 +1,7 @@
 {
   "meta": {
     "populatedBy": ["1.7", "3.1.4"],
-    "consumedBy": []
+    "consumedBy": ["1.7.5"]
   },
   "callGraphs": [
     {
@@ -12,6 +12,22 @@
     }
   ],
   "inheritanceGraphs": [
+    {
+      "tool": "",
+      "scope": "",
+      "format": "",
+      "path": ""
+    }
+  ],
+  "sequenceDiagrams": [
+    {
+      "tool": "",
+      "scope": "",
+      "format": "",
+      "path": ""
+    }
+  ],
+  "flattenedFiles": [
     {
       "tool": "",
       "scope": "",
@@ -31,15 +47,7 @@
   "cfgs": [
     {
       "tool": "",
-      "contract": "",
-      "format": "",
-      "path": ""
-    }
-  ],
-  "sequenceDiagrams": [
-    {
-      "tool": "",
-      "flow": "",
+      "address": "",
       "format": "",
       "path": ""
     }
@@ -48,6 +56,7 @@
     {
       "tool": "",
       "address": "",
+      "format": "",
       "path": ""
     }
   ],

@@ -1,0 +1,593 @@
+"""Tests for audit_core.render — Markdown rendering of JSON artefacts."""
+
+from __future__ import annotations
+
+import pytest
+
+from audit_core.render import render, _RENDERERS
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _non_empty_md(name: str, data: dict) -> str:
+    md = render(name, data)
+    assert isinstance(md, str)
+    assert len(md) > 0, f"render({name!r}) returned empty"
+    return md
+
+
+# ---------------------------------------------------------------------------
+# Registry
+# ---------------------------------------------------------------------------
+
+class TestRegistry:
+    def test_all_artifacts_have_renderers(self):
+        expected = {
+            "scope.json", "provenance.json", "target-profile.json",
+            "environment.json", "fingerprint.json", "actors.json",
+            "value-flow.json", "attack-surface.json", "recon.json",
+            "visualizations.json", "graph-analysis.json",
+            "threat-model.json", "invariants.json",
+            "static-analysis.json", "triage.json", "coverage-analysis.json",
+            "review-prep.json", "review-workspace.json",
+            "test-prep.json", "test-workspace.json", "test-results.json",
+            "exploit-prep.json", "exploit-validation.json", "validated-findings.json",
+            "severity-prep.json", "severity-calibration.json", "triaged-findings.json",
+            "report-prep.json", "report-validation.json", "report.json",
+            "remediation.json",
+        }
+        assert set(_RENDERERS.keys()) == expected
+
+    def test_unknown_artifact_returns_empty(self):
+        assert render("nonexistent.json", {}) == ""
+
+
+# ---------------------------------------------------------------------------
+# Phase 0
+# ---------------------------------------------------------------------------
+
+class TestScope:
+    def test_empty(self):
+        md = _non_empty_md("scope.json", {})
+        assert "# Scope" in md
+
+    def test_populated(self):
+        data = {
+            "engagement": {"client": "Acme", "type": "competition"},
+            "target": {"repository": "acme/vault", "commit": "abc123", "branch": "main", "framework": "foundry"},
+            "inScope": ["src/Vault.sol", "src/Router.sol"],
+            "outOfScope": ["test/"],
+            "actors": [{"name": "owner", "trustLevel": "high", "powers": ["pause", "upgrade"]}],
+            "dependencies": [{"name": "openzeppelin", "version": "5.0", "type": "npm"}],
+            "upgradeModel": "UUPS",
+            "previousAudits": [{"auditor": "Trail of Bits", "date": "2025-01", "url": "https://example.com"}],
+            "assumptions": ["Oracle is trusted"],
+        }
+        md = _non_empty_md("scope.json", data)
+        assert "acme/vault" in md
+        assert "`abc123`" in md
+        assert "Vault.sol" in md
+        assert "owner" in md
+        assert "UUPS" in md
+        assert "Trail of Bits" in md
+
+
+class TestProvenance:
+    def test_empty(self):
+        md = _non_empty_md("provenance.json", {})
+        assert "# Provenance" in md
+
+    def test_populated(self):
+        data = {
+            "commit": "abc123",
+            "commitVerified": True,
+            "buildReproducible": True,
+            "deployedBytecodeMatch": False,
+            "submodules": [{"path": "lib/oz", "pinnedTo": "v5.0", "verified": True}],
+            "vendoredDeps": [{"path": "lib/custom", "locallyModified": True, "diffSummary": "+5 -2"}],
+            "generatedFiles": ["abi/Vault.json"],
+            "notes": "Build uses custom plugin",
+        }
+        md = _non_empty_md("provenance.json", data)
+        assert "abc123" in md
+        assert "Yes" in md  # commitVerified
+        assert "lib/oz" in md
+        assert "Build uses custom plugin" in md
+
+
+class TestTargetProfile:
+    def test_empty(self):
+        md = _non_empty_md("target-profile.json", {})
+        assert "# Target Profile" in md
+
+
+# ---------------------------------------------------------------------------
+# Phase 1
+# ---------------------------------------------------------------------------
+
+class TestEnvironment:
+    def test_populated(self):
+        data = {
+            "compiler": {"name": "solc", "version": "0.8.21", "optimizer": {"enabled": True, "runs": 200}},
+            "framework": "foundry",
+            "buildCommand": "forge build",
+            "buildSuccess": True,
+            "testResults": {"total": 42, "passed": 40, "failed": 1, "skipped": 1},
+            "coverage": {"line": "85%", "branch": "70%", "function": "90%"},
+        }
+        md = _non_empty_md("environment.json", data)
+        assert "solc" in md
+        assert "200 runs" in md
+        assert "40" in md
+
+
+class TestFingerprint:
+    def test_populated(self):
+        data = {
+            "protocolCategory": "lending",
+            "scope": {"totalContracts": 12, "totalNsloc": 3400, "complexity": "medium"},
+            "ercs": ["ERC-20", "ERC-4626"],
+            "dependencies": [{"name": "oz", "type": "npm", "bugFamilies": ["reentrancy"]}],
+            "testScan": {
+                "framework": "forge",
+                "testFileCount": 8,
+                "testFunctionCount": 42,
+                "hasFuzzing": True,
+                "hasInvariantTests": True,
+                "hasForkTests": False,
+            },
+        }
+        md = _non_empty_md("fingerprint.json", data)
+        assert "lending" in md
+        assert "ERC-4626" in md
+        assert "reentrancy" in md
+
+
+class TestActors:
+    def test_populated(self):
+        data = {
+            "authModel": "role-based",
+            "actors": [{"name": "admin", "trustLevel": "high", "functions": ["pause"], "modifiers": ["onlyOwner"]}],
+        }
+        md = _non_empty_md("actors.json", data)
+        assert "admin" in md
+        assert "onlyOwner" in md
+
+
+class TestValueFlow:
+    def test_populated(self):
+        data = {
+            "tokenSurface": {"nativeETH": True, "erc20s": ["USDC", "WETH"]},
+            "custody": {"holdsFunds": True, "escrowPattern": "pull"},
+            "mevExposure": {"sandwich": True, "frontrun": False, "backrun": False, "jit": False},
+        }
+        md = _non_empty_md("value-flow.json", data)
+        assert "Token Surface" in md
+        assert "Sandwich" in md
+
+
+class TestAttackSurface:
+    def test_populated(self):
+        data = {
+            "entries": [{"file": "Vault.sol", "function": "deposit", "category": "value-entry", "riskLevel": "high"}],
+            "testCoverage": {
+                "lowBranchCoverage": [{"contract": "Vault.sol", "branch": "40%", "statement": "60%"}],
+            },
+        }
+        md = _non_empty_md("attack-surface.json", data)
+        assert "deposit" in md
+        assert "40%" in md
+
+
+class TestRecon:
+    def test_populated(self):
+        data = {
+            "previousAudits": [{"auditor": "Spearbit", "date": "2025-03", "url": "", "keyFindings": ["Reentrancy in withdraw"]}],
+            "relatedExploits": [{"protocol": "Euler", "date": "2023-03", "category": "flash-loan", "relevance": "high"}],
+            "activeBountyProgram": True,
+        }
+        md = _non_empty_md("recon.json", data)
+        assert "Spearbit" in md
+        assert "Euler" in md
+
+
+class TestVisualizations:
+    def test_populated(self):
+        data = {
+            "callGraphs": [{"tool": "surya", "scope": "Vault.sol", "format": "dot", "path": "viz/cg.dot"}],
+            "storageMaps": [{"tool": "sol2uml", "contract": "Vault", "format": "svg", "path": "viz/storage.svg"}],
+            "cfgs": [{"tool": "slither", "address": "0x123", "format": "dot", "path": "viz/cfg.dot"}],
+        }
+        md = _non_empty_md("visualizations.json", data)
+        assert "surya" in md
+        assert "Call Graphs" in md
+        assert "Storage Maps" in md
+
+
+# ---------------------------------------------------------------------------
+# Phase 2
+# ---------------------------------------------------------------------------
+
+class TestThreatModel:
+    def test_populated(self):
+        data = {
+            "protocol": "Vault",
+            "auditor": "ik",
+            "date": "2026-04",
+            "trustBoundaries": [{"name": "oracle", "crossingData": "price feed", "validation": "chainlink", "riskLevel": "high"}],
+            "riskClusters": [{"name": "withdrawal", "description": "All redeem paths", "risks": ["rounding", "reentrancy"]}],
+            "topBugClasses": [{"bugClass": "reentrancy", "rationale": "External calls before state update"}],
+            "reviewQueue": [{"priority": 1, "entryPoint": "withdraw()", "accessControl": "none"}],
+            "hypotheses": [{"hypothesis": "Rounding favors attacker", "riskCluster": "withdrawal", "testStrategy": "fuzz"}],
+            "privilegeMatrix": [{"actor": "owner", "function": "pause()", "instant": True, "timelocked": False, "canSteal": False, "canFreeze": True, "canBrick": False}],
+            "attackTrees": [{
+                "id": "AT-1", "protocolType": "lending",
+                "root": {"goal": "Drain vault", "type": "OR", "feasibility": "medium", "mitigated": False, "children": [
+                    {"goal": "Flash loan attack", "type": "LEAF", "feasibility": "high", "mitigated": False, "children": []},
+                ]},
+            }],
+        }
+        md = _non_empty_md("threat-model.json", data)
+        assert "Vault" in md
+        assert "oracle" in md
+        assert "reentrancy" in md
+        assert "withdraw()" in md
+        assert "Drain vault" in md
+        assert "Flash loan attack" in md
+
+
+class TestInvariants:
+    def test_populated(self):
+        data = {
+            "accounting": [{"id": "INV-1", "description": "Total shares == sum of deposits", "category": "accounting", "related": ["deposit", "withdraw"]}],
+            "authorization": [{"id": "INV-2", "description": "Only owner can pause", "category": "authorization", "related": []}],
+        }
+        md = _non_empty_md("invariants.json", data)
+        assert "INV-1" in md
+        assert "Total shares" in md
+        assert "Accounting" in md
+
+
+# ---------------------------------------------------------------------------
+# Phase 3
+# ---------------------------------------------------------------------------
+
+class TestStaticAnalysis:
+    def test_populated(self):
+        data = {
+            "runs": [{
+                "tool": "slither",
+                "command": "slither .",
+                "findings": [
+                    {"detector": "reentrancy-eth", "severity": "high", "file": "Vault.sol", "line": 42, "description": "Reentrancy in withdraw", "confidence": "high"},
+                    {"detector": "unused-return", "severity": "medium", "file": "Router.sol", "line": 10, "description": "Unused return value", "confidence": "medium"},
+                ],
+            }],
+            "notes": "Custom detectors enabled",
+        }
+        md = _non_empty_md("static-analysis.json", data)
+        assert "slither" in md
+        assert "reentrancy-eth" in md
+        assert "Total Findings:** 2" in md
+
+
+class TestTriage:
+    def test_populated(self):
+        data = {
+            "confirmedLeads": [
+                {"detector": "slither", "file": "Vault.sol", "line": 42, "matchesRiskCluster": "withdrawal", "reason": "reentrancy", "confidence": 0.9, "category": "reentrancy", "correlationGroup": "G1"},
+            ],
+            "suspicious": [
+                {"detector": "semgrep", "file": "Router.sol", "line": 10, "reason": "unchecked return", "confidence": 0.5, "category": "unchecked", "correlationGroup": "G2"},
+            ],
+            "dismissed": [
+                {"detector": "slither", "file": "Lib.sol", "line": 5, "dismissalReason": "false positive"},
+            ],
+            "extraReviewTargets": [
+                {"file": "Oracle.sol", "function": "getPrice", "reason": "stale price risk"},
+            ],
+        }
+        md = _non_empty_md("triage.json", data)
+        assert "Confirmed:** 1" in md
+        assert "Suspicious:** 1" in md
+        assert "Dismissed:** 1" in md
+        assert "Vault.sol" in md
+        assert "Oracle.sol" in md
+
+
+class TestCoverageAnalysis:
+    def test_populated(self):
+        data = {
+            "tool": "forge coverage",
+            "contractsScanned": 12,
+            "zeroCoverage": ["Lib.sol"],
+            "lowBranchCoverage": [{"contract": "Vault.sol", "branch": "40%", "statement": "65%"}],
+            "summary": {
+                "zeroCoverageCount": 1,
+                "lowBranchCount": 1,
+                "happyPathOnlyCount": 0,
+                "criticalTargets": 2,
+                "highTargets": 3,
+                "zeroCoverageFunctionCount": 5,
+                "mutationScore": 0.72,
+                "gasOutlierCount": 1,
+            },
+            "notes": "Mutation testing via gambit",
+        }
+        md = _non_empty_md("coverage-analysis.json", data)
+        assert "forge coverage" in md
+        assert "Vault.sol" in md
+        assert "0.72" in md
+
+
+# ---------------------------------------------------------------------------
+# Phase 4
+# ---------------------------------------------------------------------------
+
+class TestReviewPrep:
+    def test_populated(self):
+        data = {
+            "transferSites": [{"file": "Vault.sol", "line": 55, "function": "withdraw", "transferType": "ERC20", "snippet": "token.transfer(to, amount)"}],
+            "authSurface": [{"file": "Vault.sol", "function": "pause", "modifiers": ["onlyOwner"], "stateVarsWritten": ["paused"]}],
+            "cveScan": [{"package": "openzeppelin", "version": "4.8.0", "cve": "CVE-2023-1234", "severity": "high", "description": "Reentrancy guard bypass"}],
+        }
+        md = _non_empty_md("review-prep.json", data)
+        assert "withdraw" in md
+        assert "CVE-2023-1234" in md
+
+
+class TestReviewWorkspace:
+    def test_populated(self):
+        data = {
+            "accountingEquations": [{"contract": "Vault", "shareEquation": "shares * rate == assets", "propertyStubs": ["p1"], "suspiciousRounding": ["roundDown"]}],
+            "mevSurfaces": [{"function": "swap", "file": "AMM.sol", "line": 100, "missingProtection": "no deadline"}],
+            "coverageGaps": {"untestedRiskClusters": ["oracle"], "zeroCoverageFunctions": ["emergencyWithdraw"]},
+        }
+        md = _non_empty_md("review-workspace.json", data)
+        assert "Vault" in md
+        assert "swap" in md
+        assert "oracle" in md
+
+
+# ---------------------------------------------------------------------------
+# Phase 5
+# ---------------------------------------------------------------------------
+
+class TestTestPrep:
+    def test_populated(self):
+        data = {
+            "existingSuiteResults": {"framework": "forge", "totalTests": 42, "passed": 40, "failed": 1, "skipped": 1},
+            "discoveredInvariants": [{"source": "spec", "property": "totalSupply == sum(balances)", "confidence": "high", "category": "accounting"}],
+        }
+        md = _non_empty_md("test-prep.json", data)
+        assert "forge" in md
+        assert "totalSupply" in md
+
+
+class TestTestWorkspace:
+    def test_populated(self):
+        data = {
+            "handlerScaffolds": [{"contract": "Vault", "functions": ["deposit", "withdraw"], "status": "generated", "scaffoldPath": "test/handlers/Vault.t.sol"}],
+            "fuzzCampaigns": [{"tool": "echidna", "targets": ["Vault.sol"], "status": "configured"}],
+        }
+        md = _non_empty_md("test-workspace.json", data)
+        assert "Vault" in md
+        assert "echidna" in md
+
+
+class TestTestResults:
+    def test_populated(self):
+        data = {
+            "testRuns": [{"method": "invariant", "tool": "echidna", "target": "Vault", "result": "pass", "duration": "120s"}],
+            "violations": [{"property": "shares > 0", "method": "fuzz", "tool": "medusa", "counterexample": "deposit(0)", "severity": "high"}],
+            "provenProperties": [{"property": "no reentrancy", "tool": "echidna", "scope": "Vault"}],
+        }
+        md = _non_empty_md("test-results.json", data)
+        assert "Violations:** 1" in md
+        assert "deposit(0)" in md
+        assert "no reentrancy" in md
+
+
+# ---------------------------------------------------------------------------
+# Phase 6
+# ---------------------------------------------------------------------------
+
+class TestExploitPrep:
+    def test_populated(self):
+        data = {
+            "privilegePreScreen": {"trustedActorCandidates": 2, "untrustedActorCandidates": 5, "unknownActorCandidates": 1},
+            "candidates": [{
+                "id": "EC-1", "title": "Reentrancy in withdraw",
+                "sourcePhase": "3", "sourceId": "CL-1",
+                "requiredActor": "attacker", "actorTrustLevel": "untrusted",
+                "privilegeFlag": "none", "suggestedClassification": "theft",
+                "pocScaffoldPath": "poc/EC1.t.sol",
+            }],
+        }
+        md = _non_empty_md("exploit-prep.json", data)
+        assert "EC-1" in md
+        assert "Reentrancy" in md
+        assert "Untrusted Actor Candidates:** 5" in md
+
+
+class TestExploitValidation:
+    def test_populated(self):
+        data = {
+            "validatedCandidates": [{"candidateId": "EC-1", "title": "Reentrancy", "verdict": "confirmed", "confidenceSignals": 4, "classificationValidated": True}],
+            "compilationResults": [{"candidateId": "EC-1", "compiled": True, "errors": ""}],
+        }
+        md = _non_empty_md("exploit-validation.json", data)
+        assert "confirmed" in md
+
+
+class TestValidatedFindings:
+    def test_populated(self):
+        data = {
+            "findings": [{
+                "id": "F-1", "title": "Reentrancy in withdraw",
+                "status": "proven", "classification": "theft",
+                "rootCause": "External call before state update",
+                "impact": "Drain vault funds",
+                "preconditions": ["Attacker has tokens"],
+                "callSequence": ["deposit", "withdraw"],
+                "invariantViolated": "INV-1",
+                "poc": {"file": "poc/F1.t.sol", "command": "forge test --match F1"},
+                "economics": {"profitable": True, "capitalRequired": "1 ETH"},
+            }],
+            "discarded": [{"id": "D-1", "title": "Fake lead", "reason": "Not exploitable"}],
+        }
+        md = _non_empty_md("validated-findings.json", data)
+        assert "Proven:** 1" in md
+        assert "Discarded:** 1" in md
+        assert "Drain vault" in md
+        assert "INV-1" in md
+
+
+# ---------------------------------------------------------------------------
+# Phase 7
+# ---------------------------------------------------------------------------
+
+class TestSeverityPrep:
+    def test_populated(self):
+        data = {
+            "findings": [{"findingId": "F-1", "title": "Reentrancy", "impactCategory": "theft", "typicalSeverity": "critical", "accessLevel": "permissionless", "scope": "vault"}],
+        }
+        md = _non_empty_md("severity-prep.json", data)
+        assert "F-1" in md
+        assert "critical" in md
+
+
+class TestSeverityCalibration:
+    def test_populated(self):
+        data = {
+            "findings": [{
+                "findingId": "F-1", "title": "Reentrancy",
+                "severitySuggestion": "critical",
+                "chainDetection": {"isChained": False},
+                "conditionAnnotation": {"hasConditions": True, "conditions": ["Needs >0 balance"]},
+                "designVsImpl": {"isDesignIssue": False},
+                "calibrationWarnings": ["Conditions are realistic"],
+            }],
+        }
+        md = _non_empty_md("severity-calibration.json", data)
+        assert "critical" in md
+        assert "Conditions are realistic" in md
+
+
+class TestTriagedFindings:
+    def test_populated(self):
+        data = {
+            "findings": [
+                {
+                    "id": "F-1", "title": "Reentrancy in withdraw",
+                    "severity": "critical", "confidence": "high",
+                    "impactCategory": "theft", "access": "permissionless",
+                    "scope": "vault", "duration": "permanent",
+                    "rootCause": "External call before state update",
+                    "impact": "Drain vault funds",
+                    "poc": {"file": "poc/F1.t.sol"},
+                },
+                {
+                    "id": "F-2", "title": "Missing deadline check",
+                    "severity": "medium", "confidence": "high",
+                    "impactCategory": "dos", "access": "permissionless",
+                    "scope": "router", "duration": "temporary",
+                    "rootCause": "No deadline parameter",
+                    "impact": "Transaction can be held indefinitely",
+                },
+            ],
+        }
+        md = _non_empty_md("triaged-findings.json", data)
+        assert "critical:** 1" in md
+        assert "medium:** 1" in md
+        assert "Reentrancy in withdraw" in md
+        assert "Missing deadline" in md
+
+
+# ---------------------------------------------------------------------------
+# Phase 8
+# ---------------------------------------------------------------------------
+
+class TestReportPrep:
+    def test_populated(self):
+        data = {
+            "meta": {"auditor": "ik", "platform": "cantina", "commitHash": "abc123", "date": "2026-04"},
+            "findingIds": [{"findingId": "F-1", "assignedId": "H-01", "severity": "critical", "title": "Reentrancy"}],
+            "preFilled": [{
+                "assignedId": "H-01", "title": "Reentrancy", "severity": "critical",
+                "affectedCode": "Vault.sol:42", "rootCause": "CEI violation",
+                "impact": "Drain funds", "recommendation": "Use ReentrancyGuard",
+            }],
+        }
+        md = _non_empty_md("report-prep.json", data)
+        assert "H-01" in md
+        assert "CEI violation" in md
+
+
+class TestReportValidation:
+    def test_populated(self):
+        data = {
+            "hardeningFlags": [{"assignedId": "H-01", "flag": "weak-poc", "category": "evidence", "suggestion": "Add fork test"}],
+            "completenessChecks": [{"assignedId": "H-01", "missingFields": ["recommendation"], "complete": False}],
+            "packagingWarnings": [{"assignedId": "H-01", "mistake": "wrong-severity-label", "details": "Says medium but impact is critical"}],
+        }
+        md = _non_empty_md("report-validation.json", data)
+        assert "weak-poc" in md
+        assert "recommendation" in md
+
+
+class TestReport:
+    def test_populated(self):
+        data = {
+            "meta": {"auditor": "ik", "platform": "cantina", "commitHash": "abc123", "date": "2026-04"},
+            "executiveSummary": "One critical finding identified.",
+            "systemOverview": "ERC-4626 vault with oracle integration.",
+            "findings": [{
+                "id": "H-01", "title": "Reentrancy", "severity": "critical", "confidence": "high",
+                "affectedCode": "Vault.sol:42", "rootCause": "CEI violation",
+                "attackScenario": "Attacker calls withdraw reentrantly",
+                "impact": "Drain all vault funds",
+                "poc": "forge test --match testReentrancy",
+                "recommendation": "Use ReentrancyGuard",
+            }],
+        }
+        md = _non_empty_md("report.json", data)
+        assert "# Audit Report" in md
+        assert "One critical finding" in md
+        assert "CEI violation" in md
+        assert "testReentrancy" in md
+
+
+# ---------------------------------------------------------------------------
+# Phase 9
+# ---------------------------------------------------------------------------
+
+class TestRemediation:
+    def test_populated(self):
+        data = {
+            "fixes": [{"findingId": "H-01", "status": "fixed", "rootCauseAddressed": True, "pocResult": "pass", "regressionResult": "pass"}],
+            "deployment": {"bytecodeMatch": True, "commitMatch": True, "proxyWiring": "UUPS", "initializerCalled": True, "parametersCorrect": True},
+            "knowledgeCaptured": {"bugPatterns": ["reentrancy-with-value"], "scannerRules": ["custom-cei-check"]},
+            "scannerHealth": {"totalRules": 50, "newRulesAdded": 1, "hitRate": "12%"},
+        }
+        md = _non_empty_md("remediation.json", data)
+        assert "H-01" in md
+        assert "fixed" in md
+        assert "UUPS" in md
+        assert "reentrancy-with-value" in md
+
+
+# ---------------------------------------------------------------------------
+# Render from empty data still produces valid Markdown
+# ---------------------------------------------------------------------------
+
+class TestAllRenderersWithEmptyData:
+    @pytest.mark.parametrize("name", sorted(_RENDERERS.keys()))
+    def test_renders_without_error(self, name: str):
+        md = render(name, {})
+        assert isinstance(md, str)
+        assert len(md) > 0
+        # Should start with a Markdown heading
+        assert md.lstrip().startswith("#")

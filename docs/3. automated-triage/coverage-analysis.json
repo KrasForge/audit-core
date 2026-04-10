@@ -3,18 +3,10 @@
     "populatedBy": ["3.3", "3.3.1", "3.3.2"],
     "consumedBy": ["3.2.2", "4.x", "5.x"]
   },
-  "toolUsed": "",
-  "coverageRecords": [
-    {
-      "file": "",
-      "line": 0.0,
-      "statement": 0.0,
-      "branch": 0.0,
-      "function": 0.0
-    }
-  ],
+  "tool": "",
+  "contractsScanned": 0,
   "zeroCoverage": [],
-  "lowBranch": [
+  "lowBranchCoverage": [
     {
       "contract": "",
       "statement": 0.0,
@@ -28,18 +20,18 @@
       "branch": 0.0
     }
   ],
-  "zeroCoverageFunctions": [
-    {
-      "file": "",
-      "function": "",
-      "line": 0
-    }
-  ],
   "reviewTargets": [
     {
       "file": "",
       "reason": "",
       "priority": ""
+    }
+  ],
+  "zeroCoverageFunctions": [
+    {
+      "file": "",
+      "function": "",
+      "line": 0
     }
   ],
   "mutationScore": {
@@ -53,11 +45,25 @@
       }
     ]
   },
-  "gasOutliers": [
-    {
-      "test": "",
-      "gas": 0,
-      "reason": ""
-    }
-  ]
+  "gasSnapshot": {
+    "totalTests": 0,
+    "outliers": [
+      {
+        "test": "",
+        "gas": 0,
+        "reason": ""
+      }
+    ]
+  },
+  "summary": {
+    "zeroCoverageCount": 0,
+    "lowBranchCount": 0,
+    "happyPathOnlyCount": 0,
+    "criticalTargets": 0,
+    "highTargets": 0,
+    "zeroCoverageFunctionCount": 0,
+    "mutationScore": null,
+    "gasOutlierCount": 0
+  },
+  "notes": ""
 }

@@ -17,8 +17,10 @@ from audit_core.models import (
     ReviewWorkspace,
 )
 from audit_core.phases.p4_manual_review.semi_automated_review import (
+    _DEFAULT_TRUST,
     _OBJECTIVES,
     _classify_accounting_role,
+    _extract_sol_type,
     aggregate_coverage_gaps,
     detect_mev_surfaces,
     extract_accounting_equations,
@@ -184,6 +186,80 @@ contract Fee {
     assert "fee-reward" in roles
 
 
+def test_extract_sol_type_state_var() -> None:
+    assert _extract_sol_type("    uint256 public totalAssets;", "totalAssets") == "uint256"
+    assert _extract_sol_type("    mapping(address => uint256) balanceOf;", "balanceOf") == "mapping(address => uint256)"
+    assert _extract_sol_type("    int128 private fee;", "fee") == "int128"
+
+
+def test_extract_sol_type_function_return() -> None:
+    line = "    function totalAssets() public view returns (uint256) {"
+    assert _extract_sol_type(line, "totalAssets") == "uint256"
+
+
+def test_extract_sol_type_no_match() -> None:
+    assert _extract_sol_type("    emit Transfer(from, to, amount);", "Transfer") == ""
+
+
+def test_extract_accounting_populates_vartype(tmp_path: Path) -> None:
+    """varType should be populated when Solidity type is on the same line."""
+    _write(tmp_path / "src" / "Vault.sol", """
+pragma solidity ^0.8.0;
+contract Vault {
+    uint256 public totalSupply;
+    function totalAssets() public view returns (uint256) {
+        return token.balanceOf(address(this));
+    }
+}
+""")
+    eqs = extract_accounting_equations(tmp_path)
+    assert len(eqs) >= 1
+    by_name = {v.name: v for eq in eqs for v in eq.variables}
+    assert by_name["totalSupply"].varType == "uint256"
+    assert by_name["totalAssets"].varType == "uint256"
+
+
+def test_extract_accounting_fee_vartype(tmp_path: Path) -> None:
+    _write(tmp_path / "src" / "Fee.sol", """
+contract Fee {
+    uint256 public fee = 100;
+}
+""")
+    eqs = extract_accounting_equations(tmp_path)
+    fee_var = next(v for eq in eqs for v in eq.variables if v.name == "fee")
+    assert fee_var.varType == "uint256"
+
+
+def test_extract_accounting_share_equation(tmp_path: Path) -> None:
+    """shareEquation should capture share-price formulas."""
+    _write(tmp_path / "src" / "Vault.sol", """
+pragma solidity ^0.8.0;
+contract Vault {
+    function convertToShares(uint256 assets) public view returns (uint256) {
+        return assets * totalSupply / totalAssets();
+    }
+}
+""")
+    eqs = extract_accounting_equations(tmp_path)
+    assert len(eqs) >= 1
+    eq = eqs[0]
+    assert eq.shareEquation != ""
+    assert "totalSupply" in eq.shareEquation
+    assert "totalAssets" in eq.shareEquation
+
+
+def test_extract_accounting_no_share_equation(tmp_path: Path) -> None:
+    """No share equation when no cross-reference pattern exists."""
+    _write(tmp_path / "src" / "Simple.sol", """
+contract Simple {
+    uint256 public totalSupply;
+}
+""")
+    eqs = extract_accounting_equations(tmp_path)
+    assert len(eqs) >= 1
+    assert eqs[0].shareEquation == ""
+
+
 # ── 4B.2 differential review prep ───────────────────────────────────────
 
 
@@ -198,6 +274,28 @@ def test_prepare_diff_targets_with_vendored() -> None:
     assert len(targets) == 2
     assert targets[0].reference == "openzeppelin/contracts@4.9.0"
     assert targets[1].modifiedFiles == ["Pool.sol", "Factory.sol"]
+    # Gap 4: line counts estimated from modified file count
+    assert targets[0].addedLines == 1
+    assert targets[0].removedLines == 1
+    assert targets[1].addedLines == 2
+    assert targets[1].removedLines == 2
+
+
+def test_prepare_diff_targets_explicit_line_counts() -> None:
+    """Gap 4: explicit addedLines/removedLines from provenance."""
+    prov = {
+        "vendoredDeps": [
+            {
+                "reference": "oz@5.0.0",
+                "modifiedFiles": ["A.sol"],
+                "addedLines": 42,
+                "removedLines": 7,
+            },
+        ]
+    }
+    targets = prepare_diff_targets(Path("/dummy"), provenance=prov)
+    assert targets[0].addedLines == 42
+    assert targets[0].removedLines == 7
 
 
 def test_prepare_diff_targets_empty() -> None:
@@ -285,6 +383,38 @@ def test_aggregate_coverage_gaps_all_sources() -> None:
     assert len(gaps.unguardedStateWriters) == 1
 
 
+def test_aggregate_coverage_gaps_uses_detector_not_detectorId() -> None:
+    """Gap 6: uses 'detector' field, not 'detectorId'."""
+    gaps = aggregate_coverage_gaps(
+        triage={"suspicious": [{"detector": "reentrancy-eth", "file": "a.sol"}]},
+    )
+    assert gaps.unresolvedSuspicious == ["reentrancy-eth"]
+
+
+def test_aggregate_coverage_gaps_confidence_ordering() -> None:
+    """Gap 5: suspicious items sorted by confidence descending."""
+    gaps = aggregate_coverage_gaps(
+        triage={"suspicious": [
+            {"detector": "low", "confidence": 0.1},
+            {"detector": "high", "confidence": 0.9},
+            {"detector": "mid", "confidence": 0.5},
+        ]},
+    )
+    assert gaps.unresolvedSuspicious[0] == "high"
+    assert gaps.unresolvedSuspicious[1] == "mid"
+    assert gaps.unresolvedSuspicious[2] == "low"
+
+
+def test_aggregate_coverage_gaps_category_tagged() -> None:
+    """Gap 5: suspicious items with a category get it in the label."""
+    gaps = aggregate_coverage_gaps(
+        triage={"suspicious": [
+            {"detector": "vuln-1", "category": "reentrancy"},
+        ]},
+    )
+    assert "[reentrancy]" in gaps.unresolvedSuspicious[0]
+
+
 def test_aggregate_coverage_gaps_empty() -> None:
     gaps = aggregate_coverage_gaps()
     assert gaps.unresolvedSuspicious == []
@@ -315,6 +445,37 @@ def test_generate_fuzz_scaffolds_no_invariants(tmp_path: Path) -> None:
     assert scaffolds == []
 
 
+def test_generate_fuzz_scaffolds_matches_invariants_to_contracts(tmp_path: Path) -> None:
+    """Gap 2: invariants assigned only to matching contracts."""
+    from unittest.mock import patch
+    # Simulate slither being available so scaffolds are created
+    _write(tmp_path / "src" / "Vault.sol", "contract Vault {}")
+    _write(tmp_path / "src" / "Router.sol", "contract Router {}")
+    with patch(
+        "audit_core.phases.p4_manual_review.semi_automated_review.which",
+        return_value="/usr/bin/slither",
+    ):
+        scaffolds = generate_fuzz_scaffolds(
+            tmp_path,
+            invariants={
+                "accounting": [
+                    {"id": "ACC-01", "description": "Vault totalAssets >= totalSupply", "related": []},
+                    {"id": "ACC-02", "description": "Router fee balance", "related": ["Router"]},
+                ],
+                "authorization": [
+                    {"id": "AUTH-01", "description": "only owner", "related": ["Vault"]},
+                ],
+            },
+        )
+    vault_sc = next(s for s in scaffolds if s.contract == "Vault")
+    router_sc = next(s for s in scaffolds if s.contract == "Router")
+    assert "ACC-01" in vault_sc.invariantsCovered
+    assert "AUTH-01" in vault_sc.invariantsCovered
+    assert "ACC-02" not in vault_sc.invariantsCovered
+    assert "ACC-02" in router_sc.invariantsCovered
+    assert "ACC-01" not in router_sc.invariantsCovered
+
+
 # ── 4B.6 attack checklist generation ────────────────────────────────────
 
 
@@ -323,6 +484,7 @@ def test_objectives_count() -> None:
 
 
 def test_generate_attack_checklist() -> None:
+    """Without threat/triage context, all 12 objectives are relevant."""
     checklist = generate_attack_checklist(
         attack_surface={"topRiskContracts": [{"name": "Vault"}, {"name": "Router"}]},
     )
@@ -331,6 +493,8 @@ def test_generate_attack_checklist() -> None:
     assert len(vault_items) == 12
     objectives = {c.objective for c in vault_items}
     assert objectives == set(range(1, 13))
+    # No context → everything marked relevant
+    assert all(c.relevant for c in checklist)
 
 
 def test_generate_attack_checklist_empty() -> None:
@@ -344,6 +508,51 @@ def test_generate_attack_checklist_string_contracts() -> None:
     )
     assert len(checklist) == 12
     assert checklist[0].contract == "Vault"
+
+
+def test_generate_attack_checklist_smart_relevance() -> None:
+    """Gap 1: with threat model context, only matching objectives are relevant."""
+    checklist = generate_attack_checklist(
+        attack_surface={"topRiskContracts": [{"name": "Vault"}]},
+        threat_model={
+            "riskClusters": [{"name": "reentrancy", "contracts": ["Vault"]}],
+        },
+    )
+    assert len(checklist) == 12
+    relevant = {c.objective for c in checklist if c.relevant}
+    # reentrancy maps to objectives {1, 2, 7}
+    assert 1 in relevant  # steal-funds
+    assert 2 in relevant  # freeze-funds
+    assert 7 in relevant  # timing-ordering
+    # Unrelated objectives should NOT be relevant
+    assert 8 not in relevant  # exploit-upgradeability
+    assert 9 not in relevant  # leak-information
+
+
+def test_generate_attack_checklist_triage_categories() -> None:
+    """Gap 1+5: confirmed leads with DASP categories drive relevance."""
+    checklist = generate_attack_checklist(
+        attack_surface={"topRiskContracts": [{"name": "Token"}]},
+        triage={"confirmedLeads": [
+            {"file": "Token.sol", "detector": "x", "category": "access-control"},
+        ]},
+    )
+    relevant = {c.objective for c in checklist if c.relevant}
+    assert 4 in relevant  # bypass-access-control
+    assert 9 in relevant  # leak-information
+    # Not related
+    assert 7 not in relevant  # timing-ordering
+
+
+def test_generate_attack_checklist_no_context_all_relevant() -> None:
+    """When no threat/triage context exists, all objectives default relevant."""
+    checklist = generate_attack_checklist(
+        attack_surface={"topRiskContracts": [{"name": "X"}]},
+        threat_model={"riskClusters": []},
+        triage={},
+    )
+    # Empty context → all relevant
+    assert all(c.relevant for c in checklist)
 
 
 # ── 4B.7 off-chain actor mapping ────────────────────────────────────────
@@ -366,6 +575,36 @@ contract Keeper {
     assert "keeper" in roles
     assert "oracle-updater" in roles
     assert "relayer" in roles
+
+
+def test_map_offchain_actors_trust_assumptions(tmp_path: Path) -> None:
+    """Each off-chain actor should have a default trust assumption."""
+    _write(tmp_path / "src" / "System.sol", """
+contract System {
+    // keeper calls harvest
+    function harvest() external {}
+    // relayer submits
+    function relay(bytes sig) external {}
+    // signer signs
+    function verify(address signer) external {}
+    // oracle update
+    function updateOracle(uint price) external { oracle.update(price); }
+    // offchain backend
+    function sync() external {}
+}
+""")
+    actors = map_offchain_actors(tmp_path)
+    for actor in actors:
+        assert actor.trustAssumption != "", f"empty trustAssumption for role={actor.role}"
+        assert actor.trustAssumption == _DEFAULT_TRUST[actor.role]
+
+
+def test_default_trust_covers_all_roles() -> None:
+    """Every role in _OFFCHAIN_PATTERNS must have a default trust assumption."""
+    from audit_core.phases.p4_manual_review.semi_automated_review import _OFFCHAIN_PATTERNS
+    roles = {role for _, role in _OFFCHAIN_PATTERNS}
+    for role in roles:
+        assert role in _DEFAULT_TRUST, f"missing default trust for role={role}"
 
 
 def test_map_offchain_actors_empty_repo(tmp_path: Path) -> None:

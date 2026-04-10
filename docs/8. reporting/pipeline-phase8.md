@@ -54,6 +54,7 @@ graph TD
     scope --> B4
     rp --> B5
     tm --> B5
+    tf --> B5
 
     B1 --> rv["report-validation.json"]
     B2 --> rv

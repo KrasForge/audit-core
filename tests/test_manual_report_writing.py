@@ -1,0 +1,703 @@
+"""Tests for Phase 8C — Manual Report Writing."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from audit_core.phases.p8_reporting.manual_report_writing import (
+    annotate_disputes,
+    apply_platform_format,
+    build_submission_order,
+    compose_executive_summary,
+    polish_findings,
+    run_manual_report_writing,
+    _extract_informationals,
+)
+from audit_core.models import (
+    Report,
+    ReportFinding,
+    ReportMeta,
+)
+
+
+# ── Sample data ──────────────────────────────────────────────────────────
+
+SAMPLE_META = {
+    "commitHash": "abc123def456",
+    "platform": "code4rena",
+    "scope": "VaultProtocol",
+    "auditor": "auditor1",
+    "date": "2026-04-08",
+    "toolsUsed": ["slither", "foundry"],
+    "methodology": "manual + automated",
+}
+
+SAMPLE_REPORT_PREP = {
+    "meta": SAMPLE_META,
+    "findingIds": [
+        {"findingId": "F-001", "assignedId": "H-01", "severity": "High", "title": "Share inflation"},
+        {"findingId": "F-002", "assignedId": "M-01", "severity": "Medium", "title": "Stale oracle"},
+        {"findingId": "F-003", "assignedId": "L-01", "severity": "Low", "title": "Missing check"},
+    ],
+    "preFilled": [
+        {
+            "assignedId": "H-01",
+            "title": "Share inflation via first-depositor attack",
+            "severity": "High",
+            "confidence": "high",
+            "affectedCode": "src/Vault.sol:deposit()",
+            "rootCause": "totalAssets uses balanceOf allowing manipulation",
+            "attackScenario": "Attacker deposits 1 wei, donates tokens, next depositor loses funds",
+            "impact": "Attacker steals 100% of vault ($5M TVL)",
+            "poc": "function test_exploit() { ... }",
+            "recommendation": "Track internal balance",
+        },
+        {
+            "assignedId": "M-01",
+            "title": "Stale oracle price for 24h",
+            "severity": "Medium",
+            "confidence": "medium",
+            "affectedCode": "src/PriceOracle.sol:getPrice()",
+            "rootCause": "No staleness check",
+            "attackScenario": "Oracle goes stale, users liquidated at wrong price",
+            "impact": "Users lose $500K in unfair liquidations",
+            "poc": "function test_stale() { ... }",
+            "recommendation": "Add staleness check",
+        },
+        {
+            "assignedId": "L-01",
+            "title": "Missing zero-address check",
+            "severity": "Low",
+            "confidence": "high",
+            "affectedCode": "src/Vault.sol:constructor()",
+            "rootCause": "No validation",
+            "attackScenario": "",
+            "impact": "Constructor can brick deployment",
+            "poc": "",
+            "recommendation": "Add require(addr != address(0))",
+        },
+    ],
+    "platformTemplate": "markdown-c4",
+    "submissionPreSort": ["H-01", "M-01", "L-01 [low-value-pattern]"],
+}
+
+SAMPLE_REPORT_VALIDATION = {
+    "hardeningFlags": [
+        {"assignedId": "L-01", "flag": "No PoC", "category": "missing-poc", "suggestion": "Add inline PoC"},
+        {"assignedId": "L-01", "flag": "No scenario", "category": "unstated-precondition", "suggestion": "Describe attack path"},
+    ],
+    "completenessChecks": [
+        {"assignedId": "H-01", "missingFields": [], "complete": True},
+        {"assignedId": "M-01", "missingFields": [], "complete": True},
+        {"assignedId": "L-01", "missingFields": ["Attack scenario", "PoC (inline)"], "complete": False},
+    ],
+    "packagingWarnings": [],
+    "platformCompliance": [
+        {"assignedId": "H-01", "compliant": True, "issues": []},
+        {"assignedId": "M-01", "compliant": True, "issues": []},
+        {"assignedId": "L-01", "compliant": False, "issues": ["Code4rena requires explicit recommendation"]},
+    ],
+    "disputePrep": [
+        {
+            "assignedId": "H-01",
+            "likelyCounterarguments": ["EIP-4626 handles this", "Known issue"],
+            "rebuttalTemplates": ["EIP-4626 does not protect against first depositor", "No mitigation in code"],
+        },
+        {
+            "assignedId": "M-01",
+            "likelyCounterarguments": ["Oracle provider handles liveness"],
+            "rebuttalTemplates": ["No fallback oracle in contract"],
+        },
+        {
+            "assignedId": "L-01",
+            "likelyCounterarguments": [],
+            "rebuttalTemplates": [],
+        },
+    ],
+}
+
+SAMPLE_TRIAGED_FINDINGS = {
+    "findings": [
+        {"id": "H-01", "severity": "High", "title": "Share inflation", "classification": "theft", "impactCategory": "direct-theft"},
+        {"id": "M-01", "severity": "Medium", "title": "Stale oracle", "classification": "oracle-abuse", "impactCategory": "unfair-liquidation"},
+        {"id": "L-01", "severity": "Low", "title": "Missing check", "classification": "misconfiguration"},
+        {"id": "I-01", "severity": "Informational", "title": "Missing event emission"},
+    ],
+}
+
+SAMPLE_VALIDATED_FINDINGS = {
+    "proven": [{"id": "H-01"}, {"id": "M-01"}],
+    "discarded": [
+        {"id": "D-01", "title": "Reentrancy in withdraw", "reason": "False positive: CEI pattern followed"},
+        {"id": "D-02", "title": "Front-running risk", "discardReason": "Impact below threshold"},
+    ],
+}
+
+SAMPLE_SCOPE_C4 = {"platform": "code4rena"}
+SAMPLE_SCOPE_SHERLOCK = {"platform": "sherlock"}
+SAMPLE_SCOPE_IMMUNEFI = {"platform": "immunefi"}
+SAMPLE_SCOPE_PRIVATE = {"platform": "private"}
+SAMPLE_SCOPE_UNKNOWN = {"platform": ""}
+
+SAMPLE_FINGERPRINT = {
+    "architecture": "ERC-4626 vault with lending pool",
+    "category": "DeFi",
+    "dependencies": [
+        {"name": "OpenZeppelin", "version": "4.9.0"},
+        {"name": "Chainlink", "version": "0.8"},
+    ],
+}
+
+SAMPLE_THREAT_MODEL = {
+    "trustBoundaries": [
+        {"name": "Admin → Protocol", "boundary": "admin-protocol"},
+        {"name": "User → Vault", "boundary": "user-vault"},
+    ],
+}
+
+
+# ── 8C.1 — Executive Summary & System Overview ──────────────────────────
+
+
+class TestComposeExecutiveSummary:
+    def test_returns_three_parts(self):
+        meta, summary, overview = compose_executive_summary(
+            SAMPLE_REPORT_PREP, SAMPLE_TRIAGED_FINDINGS,
+            SAMPLE_FINGERPRINT, SAMPLE_THREAT_MODEL,
+        )
+        assert isinstance(meta, ReportMeta)
+        assert isinstance(summary, str)
+        assert isinstance(overview, str)
+
+    def test_meta_fields_copied(self):
+        meta, _, _ = compose_executive_summary(
+            SAMPLE_REPORT_PREP, SAMPLE_TRIAGED_FINDINGS,
+            SAMPLE_FINGERPRINT, SAMPLE_THREAT_MODEL,
+        )
+        assert meta.commitHash == "abc123def456"
+        assert meta.platform == "code4rena"
+        assert meta.scope == "VaultProtocol"
+        assert "slither" in meta.toolsUsed
+
+    def test_summary_contains_severity_counts(self):
+        _, summary, _ = compose_executive_summary(
+            SAMPLE_REPORT_PREP, SAMPLE_TRIAGED_FINDINGS,
+            SAMPLE_FINGERPRINT, SAMPLE_THREAT_MODEL,
+        )
+        assert "High" in summary
+        assert "Medium" in summary
+        assert "4 finding" in summary
+
+    def test_summary_contains_risk_themes(self):
+        _, summary, _ = compose_executive_summary(
+            SAMPLE_REPORT_PREP, SAMPLE_TRIAGED_FINDINGS,
+            SAMPLE_FINGERPRINT, SAMPLE_THREAT_MODEL,
+        )
+        assert "direct-theft" in summary or "theft" in summary or "oracle" in summary
+
+    def test_overview_contains_architecture(self):
+        _, _, overview = compose_executive_summary(
+            SAMPLE_REPORT_PREP, SAMPLE_TRIAGED_FINDINGS,
+            SAMPLE_FINGERPRINT, SAMPLE_THREAT_MODEL,
+        )
+        assert "ERC-4626" in overview or "vault" in overview
+
+    def test_overview_contains_trust_boundaries(self):
+        _, _, overview = compose_executive_summary(
+            SAMPLE_REPORT_PREP, SAMPLE_TRIAGED_FINDINGS,
+            SAMPLE_FINGERPRINT, SAMPLE_THREAT_MODEL,
+        )
+        assert "Trust boundaries" in overview
+
+    def test_overview_contains_dependencies(self):
+        _, _, overview = compose_executive_summary(
+            SAMPLE_REPORT_PREP, SAMPLE_TRIAGED_FINDINGS,
+            SAMPLE_FINGERPRINT, SAMPLE_THREAT_MODEL,
+        )
+        assert "OpenZeppelin" in overview
+
+    def test_empty_inputs(self):
+        meta, summary, overview = compose_executive_summary(
+            {}, {"findings": []}, {}, {},
+        )
+        assert meta.commitHash == ""
+        assert "0 finding" in summary
+        assert overview == "" or isinstance(overview, str)
+
+    def test_commit_hash_truncated(self):
+        _, summary, _ = compose_executive_summary(
+            SAMPLE_REPORT_PREP, SAMPLE_TRIAGED_FINDINGS,
+            SAMPLE_FINGERPRINT, SAMPLE_THREAT_MODEL,
+        )
+        assert "abc123de..." in summary
+
+    def test_string_dependencies(self):
+        fp = {"dependencies": ["OpenZeppelin", "Chainlink"]}
+        _, _, overview = compose_executive_summary(
+            SAMPLE_REPORT_PREP, SAMPLE_TRIAGED_FINDINGS, fp, {},
+        )
+        assert "OpenZeppelin" in overview
+
+    def test_string_boundaries(self):
+        tm = {"trustBoundaries": ["admin-protocol", "user-vault"]}
+        _, _, overview = compose_executive_summary(
+            SAMPLE_REPORT_PREP, SAMPLE_TRIAGED_FINDINGS, {}, tm,
+        )
+        assert "admin-protocol" in overview
+
+
+# ── 8C.2 — Finding Prose Polishing ─────────────────────────────────────
+
+
+class TestPolishFindings:
+    def test_returns_report_findings(self):
+        findings = polish_findings(SAMPLE_REPORT_PREP, SAMPLE_REPORT_VALIDATION)
+        assert all(isinstance(f, ReportFinding) for f in findings)
+        assert len(findings) == 3
+
+    def test_complete_finding_clean(self):
+        findings = polish_findings(SAMPLE_REPORT_PREP, SAMPLE_REPORT_VALIDATION)
+        h01 = [f for f in findings if f.id == "H-01"][0]
+        assert h01.title == "Share inflation via first-depositor attack"
+        assert h01.severity == "High"
+        assert h01.poc != ""
+        assert h01.disputeStatus == "none"
+
+    def test_incomplete_finding_has_notes(self):
+        findings = polish_findings(SAMPLE_REPORT_PREP, SAMPLE_REPORT_VALIDATION)
+        l01 = [f for f in findings if f.id == "L-01"][0]
+        assert "Missing fields" in l01.platformNotes
+        assert "Add inline PoC" in l01.platformNotes
+
+    def test_empty_inputs(self):
+        findings = polish_findings({"preFilled": []}, {})
+        assert findings == []
+
+    def test_fields_preserved(self):
+        findings = polish_findings(SAMPLE_REPORT_PREP, SAMPLE_REPORT_VALIDATION)
+        m01 = [f for f in findings if f.id == "M-01"][0]
+        assert m01.affectedCode == "src/PriceOracle.sol:getPrice()"
+        assert m01.rootCause == "No staleness check"
+        assert m01.confidence == "medium"
+
+    def test_no_validation_data(self):
+        findings = polish_findings(SAMPLE_REPORT_PREP, {})
+        assert len(findings) == 3
+        for f in findings:
+            assert f.disputeStatus == "none"
+
+
+# ── 8C.3 — Platform-Specific Formatting ─────────────────────────────────
+
+
+class TestApplyPlatformFormat:
+    def _make_findings(self):
+        return [
+            ReportFinding(id="H-01", title="Test", severity="High", poc="test"),
+            ReportFinding(id="M-01", title="Test2", severity="Medium", poc=""),
+            ReportFinding(id="L-01", title="Test3", severity="Low", poc=""),
+        ]
+
+    def test_c4_format(self):
+        findings, fmt = apply_platform_format(self._make_findings(), SAMPLE_SCOPE_C4)
+        assert fmt == "markdown-c4"
+
+    def test_sherlock_format(self):
+        findings, fmt = apply_platform_format(self._make_findings(), SAMPLE_SCOPE_SHERLOCK)
+        assert fmt == "markdown-sherlock"
+
+    def test_immunefi_format(self):
+        findings, fmt = apply_platform_format(self._make_findings(), SAMPLE_SCOPE_IMMUNEFI)
+        assert fmt == "impact-first-immunefi"
+
+    def test_private_format(self):
+        findings, fmt = apply_platform_format(self._make_findings(), SAMPLE_SCOPE_PRIVATE)
+        assert fmt == "pdf-private"
+
+    def test_unknown_format(self):
+        findings, fmt = apply_platform_format(self._make_findings(), SAMPLE_SCOPE_UNKNOWN)
+        assert fmt == "markdown-generic"
+
+    def test_c4_missing_poc_high(self):
+        findings = [ReportFinding(id="H-01", severity="Critical", poc="")]
+        findings, _ = apply_platform_format(findings, SAMPLE_SCOPE_C4)
+        assert "[C4]" in findings[0].platformNotes
+
+    def test_c4_has_poc_no_warning(self):
+        findings = [ReportFinding(id="H-01", severity="High", poc="test()")]
+        findings, _ = apply_platform_format(findings, SAMPLE_SCOPE_C4)
+        assert "[C4]" not in (findings[0].platformNotes or "")
+
+    def test_sherlock_missing_scenario(self):
+        findings = [ReportFinding(id="H-01", severity="High", attackScenario="")]
+        findings, _ = apply_platform_format(findings, SAMPLE_SCOPE_SHERLOCK)
+        assert "[Sherlock]" in findings[0].platformNotes
+
+    def test_immunefi_missing_poc(self):
+        findings = [ReportFinding(id="H-01", severity="High", poc="")]
+        findings, _ = apply_platform_format(findings, SAMPLE_SCOPE_IMMUNEFI)
+        assert "[Immunefi]" in findings[0].platformNotes
+
+    def test_immunefi_no_dollar_impact(self):
+        findings = [ReportFinding(id="H-01", severity="High", poc="test", impact="Users lose funds")]
+        findings, _ = apply_platform_format(findings, SAMPLE_SCOPE_IMMUNEFI)
+        assert "dollar amount" in findings[0].platformNotes.lower()
+
+    def test_preserves_existing_notes(self):
+        findings = [ReportFinding(id="H-01", severity="High", poc="", platformNotes="existing note")]
+        findings, _ = apply_platform_format(findings, SAMPLE_SCOPE_C4)
+        assert "existing note" in findings[0].platformNotes
+
+    def test_empty_findings(self):
+        findings, fmt = apply_platform_format([], SAMPLE_SCOPE_C4)
+        assert findings == []
+        assert fmt == "markdown-c4"
+
+
+# ── 8C.4 — Submission Ordering ──────────────────────────────────────────
+
+
+class TestBuildSubmissionOrder:
+    def test_uses_presort(self):
+        findings = [
+            ReportFinding(id="H-01"), ReportFinding(id="M-01"), ReportFinding(id="L-01"),
+        ]
+        order = build_submission_order(findings, SAMPLE_REPORT_PREP)
+        assert order == ["H-01", "M-01", "L-01"]
+
+    def test_presort_with_flags_stripped(self):
+        prep = {"submissionPreSort": ["H-01 [low-value-pattern]", "M-01"]}
+        findings = [ReportFinding(id="H-01"), ReportFinding(id="M-01")]
+        order = build_submission_order(findings, prep)
+        assert order[0] == "H-01"
+        assert order[1] == "M-01"
+
+    def test_adds_missing_findings(self):
+        prep = {"submissionPreSort": ["H-01"]}
+        findings = [ReportFinding(id="H-01"), ReportFinding(id="M-01")]
+        order = build_submission_order(findings, prep)
+        assert "M-01" in order
+
+    def test_fallback_severity_sort(self):
+        findings = [
+            ReportFinding(id="L-01", severity="Low", confidence="high"),
+            ReportFinding(id="H-01", severity="High", confidence="high"),
+            ReportFinding(id="M-01", severity="Medium", confidence="medium"),
+        ]
+        order = build_submission_order(findings, {"submissionPreSort": []})
+        assert order[0] == "H-01"
+        assert order[1] == "M-01"
+        assert order[2] == "L-01"
+
+    def test_empty_findings(self):
+        order = build_submission_order([], {"submissionPreSort": []})
+        assert order == []
+
+    def test_no_presort_key(self):
+        findings = [
+            ReportFinding(id="H-01", severity="High", confidence="high"),
+        ]
+        order = build_submission_order(findings, {})
+        assert order == ["H-01"]
+
+
+# ── 8C.5 — Dispute Annotation ───────────────────────────────────────────
+
+
+class TestAnnotateDisputes:
+    def test_annotates_findings(self):
+        findings = [
+            ReportFinding(id="H-01"),
+            ReportFinding(id="M-01"),
+            ReportFinding(id="L-01"),
+        ]
+        annotated = annotate_disputes(findings, SAMPLE_REPORT_VALIDATION)
+        h01 = [f for f in annotated if f.id == "H-01"][0]
+        assert "counter-arguments" in h01.disputeNotes.lower()
+        assert "EIP-4626" in h01.disputeNotes or "Known issue" in h01.disputeNotes
+
+    def test_no_dispute_material(self):
+        findings = [ReportFinding(id="L-01")]
+        annotated = annotate_disputes(findings, SAMPLE_REPORT_VALIDATION)
+        assert annotated[0].disputeNotes == ""
+
+    def test_empty_findings(self):
+        annotated = annotate_disputes([], SAMPLE_REPORT_VALIDATION)
+        assert annotated == []
+
+    def test_m01_has_oracle_dispute(self):
+        findings = [ReportFinding(id="M-01")]
+        annotated = annotate_disputes(findings, SAMPLE_REPORT_VALIDATION)
+        assert "oracle" in annotated[0].disputeNotes.lower() or "liveness" in annotated[0].disputeNotes.lower()
+
+    def test_no_validation_data(self):
+        findings = [ReportFinding(id="H-01")]
+        annotated = annotate_disputes(findings, {})
+        assert annotated[0].disputeNotes == ""
+
+    def test_preserves_other_fields(self):
+        findings = [ReportFinding(id="H-01", title="Test", severity="High")]
+        annotated = annotate_disputes(findings, SAMPLE_REPORT_VALIDATION)
+        assert annotated[0].title == "Test"
+        assert annotated[0].severity == "High"
+
+
+# ── Informationals Extraction ────────────────────────────────────────────
+
+
+class TestExtractInformationals:
+    def test_discarded_findings(self):
+        info = _extract_informationals(SAMPLE_VALIDATED_FINDINGS, {"findings": []})
+        assert len(info) == 2
+        assert any("Reentrancy" in i for i in info)
+        assert any("False positive" in i for i in info)
+
+    def test_informational_triaged(self):
+        info = _extract_informationals({"discarded": []}, SAMPLE_TRIAGED_FINDINGS)
+        assert any("Missing event" in i for i in info)
+
+    def test_combined(self):
+        info = _extract_informationals(SAMPLE_VALIDATED_FINDINGS, SAMPLE_TRIAGED_FINDINGS)
+        assert len(info) >= 3
+
+    def test_empty_inputs(self):
+        info = _extract_informationals({}, {"findings": []})
+        assert info == []
+
+    def test_discarded_with_reason(self):
+        vf = {"discarded": [{"title": "Test", "reason": "FP"}]}
+        info = _extract_informationals(vf, {"findings": []})
+        assert info[0] == "Test — FP"
+
+    def test_discarded_with_discard_reason(self):
+        vf = {"discarded": [{"title": "Test", "discardReason": "below threshold"}]}
+        info = _extract_informationals(vf, {"findings": []})
+        assert "below threshold" in info[0]
+
+
+# ── Orchestrator Tests ───────────────────────────────────────────────────
+
+
+class TestRunManualReportWriting:
+    def test_returns_report(self):
+        result = run_manual_report_writing(
+            Path("/tmp/repo"),
+            SAMPLE_REPORT_PREP, SAMPLE_REPORT_VALIDATION,
+            SAMPLE_TRIAGED_FINDINGS, SAMPLE_VALIDATED_FINDINGS,
+            SAMPLE_SCOPE_C4, SAMPLE_FINGERPRINT, SAMPLE_THREAT_MODEL,
+        )
+        assert isinstance(result, Report)
+
+    def test_meta_populated(self):
+        result = run_manual_report_writing(
+            Path("/tmp/repo"),
+            SAMPLE_REPORT_PREP, SAMPLE_REPORT_VALIDATION,
+            SAMPLE_TRIAGED_FINDINGS, SAMPLE_VALIDATED_FINDINGS,
+            SAMPLE_SCOPE_C4, SAMPLE_FINGERPRINT, SAMPLE_THREAT_MODEL,
+        )
+        assert result.meta.commitHash == "abc123def456"
+        assert result.meta.platform == "code4rena"
+
+    def test_executive_summary_populated(self):
+        result = run_manual_report_writing(
+            Path("/tmp/repo"),
+            SAMPLE_REPORT_PREP, SAMPLE_REPORT_VALIDATION,
+            SAMPLE_TRIAGED_FINDINGS, SAMPLE_VALIDATED_FINDINGS,
+            SAMPLE_SCOPE_C4, SAMPLE_FINGERPRINT, SAMPLE_THREAT_MODEL,
+        )
+        assert result.executiveSummary != ""
+        assert "finding" in result.executiveSummary.lower()
+
+    def test_system_overview_populated(self):
+        result = run_manual_report_writing(
+            Path("/tmp/repo"),
+            SAMPLE_REPORT_PREP, SAMPLE_REPORT_VALIDATION,
+            SAMPLE_TRIAGED_FINDINGS, SAMPLE_VALIDATED_FINDINGS,
+            SAMPLE_SCOPE_C4, SAMPLE_FINGERPRINT, SAMPLE_THREAT_MODEL,
+        )
+        assert result.systemOverview != ""
+
+    def test_findings_populated(self):
+        result = run_manual_report_writing(
+            Path("/tmp/repo"),
+            SAMPLE_REPORT_PREP, SAMPLE_REPORT_VALIDATION,
+            SAMPLE_TRIAGED_FINDINGS, SAMPLE_VALIDATED_FINDINGS,
+            SAMPLE_SCOPE_C4, SAMPLE_FINGERPRINT, SAMPLE_THREAT_MODEL,
+        )
+        assert len(result.findings) == 3
+        ids = [f.id for f in result.findings]
+        assert "H-01" in ids
+        assert "M-01" in ids
+        assert "L-01" in ids
+
+    def test_informationals_populated(self):
+        result = run_manual_report_writing(
+            Path("/tmp/repo"),
+            SAMPLE_REPORT_PREP, SAMPLE_REPORT_VALIDATION,
+            SAMPLE_TRIAGED_FINDINGS, SAMPLE_VALIDATED_FINDINGS,
+            SAMPLE_SCOPE_C4, SAMPLE_FINGERPRINT, SAMPLE_THREAT_MODEL,
+        )
+        assert len(result.informationals) >= 2
+
+    def test_submission_order(self):
+        result = run_manual_report_writing(
+            Path("/tmp/repo"),
+            SAMPLE_REPORT_PREP, SAMPLE_REPORT_VALIDATION,
+            SAMPLE_TRIAGED_FINDINGS, SAMPLE_VALIDATED_FINDINGS,
+            SAMPLE_SCOPE_C4, SAMPLE_FINGERPRINT, SAMPLE_THREAT_MODEL,
+        )
+        assert len(result.submissionOrder) >= 3
+        assert result.submissionOrder[0] == "H-01"
+
+    def test_platform_format(self):
+        result = run_manual_report_writing(
+            Path("/tmp/repo"),
+            SAMPLE_REPORT_PREP, SAMPLE_REPORT_VALIDATION,
+            SAMPLE_TRIAGED_FINDINGS, SAMPLE_VALIDATED_FINDINGS,
+            SAMPLE_SCOPE_C4, SAMPLE_FINGERPRINT, SAMPLE_THREAT_MODEL,
+        )
+        assert result.platformFormat == "markdown-c4"
+
+    def test_to_dict(self):
+        result = run_manual_report_writing(
+            Path("/tmp/repo"),
+            SAMPLE_REPORT_PREP, SAMPLE_REPORT_VALIDATION,
+            SAMPLE_TRIAGED_FINDINGS, SAMPLE_VALIDATED_FINDINGS,
+            SAMPLE_SCOPE_C4, SAMPLE_FINGERPRINT, SAMPLE_THREAT_MODEL,
+        )
+        d = result.to_dict()
+        assert "meta" in d
+        assert "executiveSummary" in d
+        assert "systemOverview" in d
+        assert "findings" in d
+        assert "informationals" in d
+        assert "submissionOrder" in d
+        assert "platformFormat" in d
+
+    def test_json_serializable(self):
+        result = run_manual_report_writing(
+            Path("/tmp/repo"),
+            SAMPLE_REPORT_PREP, SAMPLE_REPORT_VALIDATION,
+            SAMPLE_TRIAGED_FINDINGS, SAMPLE_VALIDATED_FINDINGS,
+            SAMPLE_SCOPE_C4, SAMPLE_FINGERPRINT, SAMPLE_THREAT_MODEL,
+        )
+        text = json.dumps(result.to_dict(), indent=2)
+        parsed = json.loads(text)
+        assert isinstance(parsed["findings"], list)
+        assert parsed["findings"][0]["id"] in ("H-01", "M-01", "L-01")
+
+    def test_empty_inputs(self):
+        result = run_manual_report_writing(
+            Path("/tmp/repo"),
+            {}, {}, {"findings": []}, {}, {}, {}, {},
+        )
+        assert isinstance(result, Report)
+        assert result.findings == []
+        assert result.informationals == []
+
+    def test_output_dir(self, tmp_path):
+        out = tmp_path / "p8"
+        out.mkdir()
+        result = run_manual_report_writing(
+            tmp_path,
+            SAMPLE_REPORT_PREP, SAMPLE_REPORT_VALIDATION,
+            SAMPLE_TRIAGED_FINDINGS, SAMPLE_VALIDATED_FINDINGS,
+            SAMPLE_SCOPE_C4, SAMPLE_FINGERPRINT, SAMPLE_THREAT_MODEL,
+            output_dir=out,
+        )
+        assert isinstance(result, Report)
+
+    def test_dispute_annotations_applied(self):
+        result = run_manual_report_writing(
+            Path("/tmp/repo"),
+            SAMPLE_REPORT_PREP, SAMPLE_REPORT_VALIDATION,
+            SAMPLE_TRIAGED_FINDINGS, SAMPLE_VALIDATED_FINDINGS,
+            SAMPLE_SCOPE_C4, SAMPLE_FINGERPRINT, SAMPLE_THREAT_MODEL,
+        )
+        h01 = [f for f in result.findings if f.id == "H-01"][0]
+        assert h01.disputeNotes != ""
+
+    def test_sherlock_platform(self):
+        result = run_manual_report_writing(
+            Path("/tmp/repo"),
+            SAMPLE_REPORT_PREP, SAMPLE_REPORT_VALIDATION,
+            SAMPLE_TRIAGED_FINDINGS, SAMPLE_VALIDATED_FINDINGS,
+            SAMPLE_SCOPE_SHERLOCK, SAMPLE_FINGERPRINT, SAMPLE_THREAT_MODEL,
+        )
+        assert result.platformFormat == "markdown-sherlock"
+
+
+# ── CLI Integration Tests ────────────────────────────────────────────────
+
+
+class TestCLIReportWrite:
+    def test_cli_report_write(self, tmp_path):
+        from audit_core.cli import main as cli_main
+        import sys
+
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        out = tmp_path / "audit-output"
+        out.mkdir()
+
+        p0 = out / "p0_scoping"
+        p0.mkdir(parents=True)
+        (p0 / "scope.json").write_text(json.dumps(SAMPLE_SCOPE_C4))
+
+        p1 = out / "p1_fingerprinting"
+        p1.mkdir(parents=True)
+        (p1 / "fingerprint.json").write_text(json.dumps(SAMPLE_FINGERPRINT))
+
+        p2 = out / "p2_threat_modeling"
+        p2.mkdir(parents=True)
+        (p2 / "threat-model.json").write_text(json.dumps(SAMPLE_THREAT_MODEL))
+
+        p6 = out / "p6_exploit_development"
+        p6.mkdir(parents=True)
+        (p6 / "validated-findings.json").write_text(json.dumps(SAMPLE_VALIDATED_FINDINGS))
+
+        p7 = out / "p7_severity_triage"
+        p7.mkdir(parents=True)
+        (p7 / "triaged-findings.json").write_text(json.dumps(SAMPLE_TRIAGED_FINDINGS))
+
+        p8 = out / "p8_reporting"
+        p8.mkdir(parents=True)
+        (p8 / "report-prep.json").write_text(json.dumps(SAMPLE_REPORT_PREP))
+        (p8 / "report-validation.json").write_text(json.dumps(SAMPLE_REPORT_VALIDATION))
+
+        old_argv = sys.argv
+        sys.argv = [
+            "audit-core", "report-write",
+            str(repo),
+            "--output-dir", str(out),
+        ]
+        try:
+            cli_main()
+        except SystemExit:
+            pass
+        finally:
+            sys.argv = old_argv
+
+        rw_path = p8 / "report.json"
+        assert rw_path.exists()
+        data = json.loads(rw_path.read_text())
+        assert "meta" in data
+        assert "executiveSummary" in data
+        assert "findings" in data
+        assert len(data["findings"]) == 3
+
+
+# ── MCP Integration Test ────────────────────────────────────────────────
+
+
+class TestMCPReportWrite:
+    def test_report_write_tool_registered(self):
+        from audit_core.mcp_server import mcp
+
+        tool_names = []
+        for tool in mcp._tool_manager._tools.values():
+            tool_names.append(tool.name)
+        assert "report_write" in tool_names

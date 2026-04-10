@@ -1,0 +1,377 @@
+"""
+Phase 7C — Manual Severity Judgment
+
+Assembles triaged findings from 7A/7B outputs:
+  7C.1 — Final Severity Judgment   (apply suggestions + calibration)
+  7C.2 — Assumption Validation     (check conditions against threat model)
+  7C.3 — Chain Severity Assignment (resolve chained findings)
+  7C.4 — Platform Overrides        (apply platform-specific adjustments)
+  7C.5 — Edge-Case Re-Grading      (design issues, edge-case conditions)
+
+→ writes ``triaged-findings.json``
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from audit_core.models import (
+    TriagedEconomics,
+    TriagedFinding,
+    TriagedFindings,
+    TriagedPoCInfo,
+)
+from audit_core.runner import log, save_raw
+
+PHASE = "7C"
+
+_VALID_SEVERITIES = frozenset({
+    "critical", "high", "medium", "low", "informational",
+})
+
+_SEVERITY_RANK: dict[str, int] = {
+    "critical": 4, "high": 3, "medium": 2, "low": 1, "informational": 0,
+}
+
+
+def _log(msg: str) -> None:
+    log(PHASE, msg)
+
+
+# ── 7C.1  Final Severity Judgment ────────────────────────────────────────
+
+
+def assign_severity(
+    severity_prep: dict,
+    severity_calibration: dict,
+    validated_findings: dict,
+) -> list[TriagedFinding]:
+    """Combine 7A prep, 7B calibration, and 6C findings into triaged findings."""
+    triaged: list[TriagedFinding] = []
+
+    # Build lookup maps
+    prep_map: dict[str, dict] = {}
+    for pf in severity_prep.get("findings") or []:
+        if isinstance(pf, dict):
+            prep_map[pf.get("findingId", "")] = pf
+
+    cal_map: dict[str, dict] = {}
+    for cf in severity_calibration.get("findings") or []:
+        if isinstance(cf, dict):
+            cal_map[cf.get("findingId", "")] = cf
+
+    # Iterate validated findings
+    for vf in validated_findings.get("findings") or []:
+        if not isinstance(vf, dict):
+            continue
+
+        fid = vf.get("id", "")
+        title = vf.get("title", "")
+        prep = prep_map.get(fid, {})
+        cal = cal_map.get(fid, {})
+
+        # Severity: prefer calibration suggestion, fall back to prep typical
+        severity = (
+            cal.get("severitySuggestion", "")
+            or (prep.get("platformRubric") or {}).get("suggestedSeverity", "")
+            or prep.get("typicalSeverity", "")
+            or "Medium"
+        )
+
+        # Confidence from prep auto-score
+        conf_data = prep.get("confidenceScore") or {}
+        confidence = conf_data.get("autoConfidence", "") or "medium"
+
+        # Access from prep
+        access = prep.get("accessLevel", "") or "permissionless"
+
+        # Impact category from prep
+        impact_cat = prep.get("impactCategory", "") or vf.get("classification", "")
+
+        # Scope from prep
+        scope = prep.get("scope", "")
+
+        # Duration from triage pre-fill
+        triage_pf = prep.get("triagePreFill") or {}
+        if triage_pf.get("permanent", False):
+            duration = "permanent"
+        elif triage_pf.get("directTheft", False):
+            duration = "permanent"
+        else:
+            duration = "temporary"
+
+        # Recovery path
+        recovery = vf.get("recoveryPath", "") or vf.get("recovery", "")
+
+        # Build triaged finding
+        tf = TriagedFinding(
+            id=fid,
+            title=title,
+            severity=severity,
+            confidence=confidence,
+            impactCategory=impact_cat,
+            access=access,
+            scope=scope,
+            duration=duration,
+            recoveryPath=recovery,
+            rootCause=vf.get("rootCause", ""),
+            impact=vf.get("impact", ""),
+            sourcePhase=vf.get("sourcePhase", ""),
+            sourceId=vf.get("sourceId", ""),
+        )
+
+        # PoC info
+        poc_data = vf.get("poc") or {}
+        if isinstance(poc_data, dict):
+            tf.poc = TriagedPoCInfo(
+                file=poc_data.get("file", ""),
+                command=poc_data.get("command", ""),
+                expectedOutput=poc_data.get("expectedOutput", ""),
+            )
+
+        # Economics
+        econ_data = vf.get("economics") or {}
+        if isinstance(econ_data, dict):
+            tf.economics = TriagedEconomics(
+                profitable=bool(econ_data.get("profitable", False)),
+                capitalRequired=econ_data.get("capitalRequired", ""),
+                repeatable=bool(econ_data.get("repeatable", False)),
+                scalesWithTVL=bool(econ_data.get("scalesWithTVL", False)),
+                notes=econ_data.get("notes", ""),
+            )
+
+        # Assumptions from validated finding
+        assumptions = vf.get("preconditions") or vf.get("assumptions") or []
+        if isinstance(assumptions, list):
+            tf.assumptions = [str(a) for a in assumptions if a]
+
+        triaged.append(tf)
+
+    _log(f"assigned severity to {len(triaged)} findings")
+    return triaged
+
+
+# ── 7C.2  Assumption Validation ──────────────────────────────────────────
+
+
+def validate_assumptions(
+    triaged: list[TriagedFinding],
+    threat_model: dict,
+) -> None:
+    """Check finding assumptions against threat model. Mutates in-place."""
+    # Gather documented assumptions from threat model
+    tm_assumptions: set[str] = set()
+    for a in threat_model.get("assumptions") or []:
+        if isinstance(a, str):
+            tm_assumptions.add(a.lower())
+        elif isinstance(a, dict):
+            tm_assumptions.add(
+                (a.get("description", "") or a.get("text", "")).lower()
+            )
+
+    invalidated = 0
+    for tf in triaged:
+        for assumption in tf.assumptions:
+            alower = assumption.lower()
+            # If assumption contradicts a documented threat model assumption
+            for tm_a in tm_assumptions:
+                if "trusted" in tm_a and "untrusted" in alower:
+                    tf.conditions = (
+                        tf.conditions + "; " if tf.conditions else ""
+                    ) + f"contradicts assumption: {tm_a}"
+                    invalidated += 1
+                    break
+
+    _log(f"assumption validation: {invalidated} contradictions found")
+
+
+# ── 7C.3  Chain Severity Assignment ──────────────────────────────────────
+
+
+def resolve_chains(
+    triaged: list[TriagedFinding],
+    severity_calibration: dict,
+) -> None:
+    """Apply chained severity from 7B chain detection. Mutates in-place."""
+    cal_map: dict[str, dict] = {}
+    for cf in severity_calibration.get("findings") or []:
+        if isinstance(cf, dict):
+            cal_map[cf.get("findingId", "")] = cf
+
+    chained_count = 0
+    for tf in triaged:
+        cal = cal_map.get(tf.id, {})
+        chain_data = cal.get("chainDetection") or {}
+
+        if not chain_data.get("isChained", False):
+            continue
+
+        chained_with = chain_data.get("chainedWith") or []
+        chained_sev = chain_data.get("chainedSeverity", "")
+
+        if chained_with:
+            tf.chainedWith = chained_with
+            chained_count += 1
+
+        # Apply chained severity if it's higher
+        if chained_sev:
+            current_rank = _SEVERITY_RANK.get(tf.severity.lower(), 2)
+            chained_rank = _SEVERITY_RANK.get(chained_sev.lower(), 2)
+            if chained_rank > current_rank:
+                tf.severity = chained_sev
+
+    _log(f"chain resolution: {chained_count} chained findings")
+
+
+# ── 7C.4  Platform Overrides ────────────────────────────────────────────
+
+
+def apply_platform_overrides(
+    triaged: list[TriagedFinding],
+    severity_prep: dict,
+    scope: dict,
+) -> None:
+    """Apply platform-specific severity adjustments. Mutates in-place."""
+    scope_platform = (scope.get("platform") or "").lower()
+
+    prep_map: dict[str, dict] = {}
+    for pf in severity_prep.get("findings") or []:
+        if isinstance(pf, dict):
+            prep_map[pf.get("findingId", "")] = pf
+
+    overridden = 0
+    for tf in triaged:
+        prep = prep_map.get(tf.id, {})
+        rubric = prep.get("platformRubric") or {}
+        platform = rubric.get("platform", "")
+        rubric_notes = rubric.get("rubricNotes", "")
+
+        # Cross-check rubric platform against scope platform
+        if scope_platform and platform and platform.lower() != scope_platform:
+            tf.platformNotes = (
+                f"scope platform ({scope_platform}) differs from "
+                f"rubric platform ({platform})"
+            )
+        elif platform:
+            tf.platformNotes = rubric_notes or f"Platform: {platform}"
+
+        rubric_sev = rubric.get("suggestedSeverity", "")
+        if rubric_sev and rubric_sev != tf.severity:
+            # Record but don't auto-override — auditor should review
+            tf.platformNotes = (
+                (tf.platformNotes + "; " if tf.platformNotes else "")
+                + f"rubric suggests {rubric_sev} (current: {tf.severity})"
+            )
+            overridden += 1
+
+    _log(f"platform overrides: {overridden} findings with rubric differences")
+
+
+# ── 7C.5  Edge-Case Re-Grading ──────────────────────────────────────────
+
+
+def apply_edge_case_adjustments(
+    triaged: list[TriagedFinding],
+    severity_calibration: dict,
+) -> None:
+    """Downgrade findings with edge-case conditions or design flags. Mutates in-place."""
+    cal_map: dict[str, dict] = {}
+    for cf in severity_calibration.get("findings") or []:
+        if isinstance(cf, dict):
+            cal_map[cf.get("findingId", "")] = cf
+
+    adjusted = 0
+    for tf in triaged:
+        cal = cal_map.get(tf.id, {})
+
+        # Design vs implementation
+        design_data = cal.get("designVsImpl") or {}
+        if design_data.get("isDesignIssue", False):
+            tf.designVsImpl = "design-issue"
+            if design_data.get("documentedBehavior") and design_data.get("usersWarned"):
+                tf.designVsImpl = "documented-design"
+
+        # Condition realism
+        cond_data = cal.get("conditionAnnotation") or {}
+        if cond_data.get("hasConditions", False):
+            conditions = cond_data.get("conditions") or []
+            if conditions:
+                joined = "; ".join(conditions)
+                tf.conditions = (
+                    (tf.conditions + "; " if tf.conditions else "") + joined
+                )
+            realism = cond_data.get("conditionRealism", "")
+            if realism == "edge-case":
+                tf.timingConstraint = "edge-case conditions"
+
+        # Calibration warnings
+        warnings = cal.get("calibrationWarnings") or []
+        if warnings:
+            # Record warnings but don't auto-downgrade
+            for w in warnings:
+                tf.conditions = (
+                    (tf.conditions + "; " if tf.conditions else "") + w
+                )
+            adjusted += 1
+
+        # Check access for privileged role
+        if tf.access == "privileged":
+            tf.privilegedRole = "privileged-actor"
+
+    _log(f"edge-case adjustments: {adjusted} findings with warnings applied")
+
+
+# ── Orchestrator ─────────────────────────────────────────────────────────
+
+
+def run_manual_severity_judgment(
+    repo: Path,
+    severity_prep: dict,
+    severity_calibration: dict,
+    validated_findings: dict,
+    threat_model: dict,
+    scope: dict,
+    *,
+    output_dir: Path | None = None,
+) -> TriagedFindings:
+    """Phase 7C orchestrator — assemble triaged-findings.json from 7A/7B outputs."""
+    _log("starting manual severity judgment prep")
+
+    # 7C.1
+    _log("── 7C.1 Final Severity Judgment ──")
+    triaged = assign_severity(severity_prep, severity_calibration, validated_findings)
+
+    if not triaged:
+        _log("no findings to triage")
+        return TriagedFindings()
+
+    # 7C.2
+    _log("── 7C.2 Assumption Validation ──")
+    validate_assumptions(triaged, threat_model)
+
+    # 7C.3
+    _log("── 7C.3 Chain Severity Assignment ──")
+    resolve_chains(triaged, severity_calibration)
+
+    # 7C.4
+    _log("── 7C.4 Platform Overrides ──")
+    apply_platform_overrides(triaged, severity_prep, scope)
+
+    # 7C.5
+    _log("── 7C.5 Edge-Case Re-Grading ──")
+    apply_edge_case_adjustments(triaged, severity_calibration)
+
+    result = TriagedFindings(findings=triaged)
+
+    if output_dir:
+        save_raw(
+            output_dir,
+            "triaged-findings-summary",
+            json.dumps(result.to_dict(), indent=2),
+        )
+
+    _log(
+        f"triaged-findings assembled: {len(triaged)} findings"
+    )
+    return result

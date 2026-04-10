@@ -96,7 +96,33 @@ def _scan_transfer_rg(repo: Path, dirs: list[Path]) -> list[TransferSite]:
             parsed = _parse_rg_line(line, ttype, repo)
             if parsed:
                 sites.append(parsed)
-    return _dedup_sites(sites)
+    return _resolve_functions(_dedup_sites(sites), repo)
+
+
+def _resolve_functions(sites: list[TransferSite], repo: Path) -> list[TransferSite]:
+    """Resolve enclosing function names for transfer sites via file read."""
+    func_re = re.compile(r"function\s+(\w+)\s*\(")
+    by_file: dict[str, list[TransferSite]] = {}
+    for s in sites:
+        by_file.setdefault(s.file, []).append(s)
+
+    for fpath, file_sites in by_file.items():
+        full = repo / fpath
+        if not full.is_file():
+            continue
+        try:
+            lines = full.read_text(errors="replace").splitlines()
+        except OSError:
+            continue
+        current_func = ""
+        for i, raw_line in enumerate(lines, 1):
+            fm = func_re.search(raw_line)
+            if fm:
+                current_func = fm.group(1)
+            for s in file_sites:
+                if s.line == i and not s.function:
+                    s.function = current_func
+    return sites
 
 
 def _parse_rg_line(
@@ -120,13 +146,18 @@ def _scan_transfer_py(repo: Path, dirs: list[Path]) -> list[TransferSite]:
     """Pure-Python fallback when rg is unavailable."""
     sites: list[TransferSite] = []
     compiled = [(re.compile(p), t) for p, t in _TRANSFER_PATTERNS]
+    func_re = re.compile(r"function\s+(\w+)\s*\(")
     for d in dirs:
         for sol in sorted(d.rglob("*.sol")):
             try:
                 text = sol.read_text(errors="replace")
             except OSError:
                 continue
+            current_func = ""
             for i, raw_line in enumerate(text.splitlines(), 1):
+                fm = func_re.search(raw_line)
+                if fm:
+                    current_func = fm.group(1)
                 for regex, ttype in compiled:
                     if regex.search(raw_line):
                         try:
@@ -136,6 +167,7 @@ def _scan_transfer_py(repo: Path, dirs: list[Path]) -> list[TransferSite]:
                         sites.append(TransferSite(
                             file=rel,
                             line=i,
+                            function=current_func,
                             transferType=ttype,
                             snippet=raw_line.strip(),
                         ))

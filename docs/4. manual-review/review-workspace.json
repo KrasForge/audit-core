@@ -6,23 +6,22 @@
     "consumedBy": ["4C.1", "4C.2", "4C.3", "4C.4", "4C.5", "4C.6", "4C.7", "4C.8", "4C.9", "4C.10", "4C.11", "4C.12", "4C.13", "4C.14"]
   },
 
-  "accountingVars": {
-    "contracts": [
-      {
-        "contract": "",
-        "variables": [
-          {
-            "name": "",
-            "type": "",
-            "role": "totalAssets | totalSupply | sharePrice | fee | reward | debt | liability | index"
-          }
-        ],
-        "shareEquation": "",
-        "propertyStubs": [],
-        "suspiciousRounding": []
-      }
-    ]
-  },
+  "accountingEquations": [
+    {
+      "contract": "",
+      "variables": [
+        {
+          "contract": "",
+          "name": "",
+          "varType": "",
+          "role": "totalAssets | totalSupply | sharePrice | balance | fee-reward | debt"
+        }
+      ],
+      "shareEquation": "",
+      "propertyStubs": [],
+      "suspiciousRounding": []
+    }
+  ],
 
   "diffTargets": [
     {

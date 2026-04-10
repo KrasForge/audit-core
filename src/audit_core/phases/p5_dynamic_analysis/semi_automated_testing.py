@@ -144,13 +144,33 @@ def _collect_invariants_for_contract(
     contract_name: str,
     invariants_json: dict,
 ) -> list[dict]:
-    """Collect invariants from invariants.json relevant to any contract."""
+    """Collect invariants from invariants.json relevant to *contract_name*.
+
+    Filters by checking whether the contract name appears in the
+    invariant's ``contract``, ``target``, ``scope``, ``description``,
+    or ``property`` field.  Falls back to returning all invariants
+    when none specifically mention the contract.
+    """
     all_invs: list[dict] = []
+    matched: list[dict] = []
+    name_lower = contract_name.lower()
+
     for category in ("accounting", "authorization", "lifecycle", "economic"):
         for inv in invariants_json.get(category) or []:
-            if isinstance(inv, dict):
-                all_invs.append(inv)
-    return all_invs
+            if not isinstance(inv, dict):
+                continue
+            all_invs.append(inv)
+            # Check if this invariant mentions the target contract
+            searchable = " ".join(
+                str(inv.get(f, ""))
+                for f in ("contract", "target", "scope", "description", "property", "id")
+            ).lower()
+            if name_lower in searchable:
+                matched.append(inv)
+
+    # If explicit matches found, use only those; otherwise return all
+    # (protocol-wide invariants apply to every contract)
+    return matched if matched else all_invs
 
 
 def run_handler_scaffolding(
@@ -801,40 +821,71 @@ def aggregate_results(
     output_dir: Path | None,
     test_prep: dict,
 ) -> dict:
-    """5B.5 — Aggregate test results from all 5C test runs."""
+    """5B.5 — Aggregate test results from all 5C test runs.
+
+    Scans ``output_dir`` for test-results JSON files produced by
+    Forge, Echidna, Medusa, or the generic schema.  Counts campaigns,
+    violations, tested invariants, and computes coverage deltas against
+    the existing suite from 5A.
+    """
+    from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (
+        collect_results_from_file,
+        scan_result_files,
+    )
+
     agg: dict = {
         "totalCampaigns": 0,
+        "totalRuns": 0,
         "totalViolations": 0,
+        "totalProven": 0,
         "coverageDelta": {},
         "testedInvariants": 0,
         "untestedInvariants": 0,
     }
 
     if not output_dir:
-        return agg
+        return _finalise_agg(agg, test_prep)
 
-    # Scan for test result files
-    results_dir = output_dir
-    result_files = list(results_dir.glob("**/test-results*.json"))
+    # Scan for test result files using the 5C scanner
+    detected = scan_result_files(output_dir)
+    tested_props: set[str] = set()
 
-    for rf in result_files:
-        try:
-            data = json.loads(rf.read_text())
-        except (json.JSONDecodeError, OSError):
-            continue
+    for path, fmt in detected:
+        runs, viols, proven = collect_results_from_file(path, fmt)
+        if runs:
+            agg["totalCampaigns"] += 1
+            agg["totalRuns"] += len(runs)
+            agg["totalViolations"] += len(viols)
+            agg["totalProven"] += len(proven)
+            for r in runs:
+                if r.property:
+                    tested_props.add(r.property.strip().lower())
 
-        agg["totalCampaigns"] += 1
-        agg["totalViolations"] += len(data.get("violations") or [])
+    agg["testedInvariants"] = len(tested_props)
 
-    # Count existing suite coverage vs new coverage
-    existing = test_prep.get("existingSuiteResults") or {}
-    agg["existingSuitePassed"] = existing.get("passed", 0)
-    agg["existingSuiteFailed"] = existing.get("failed", 0)
+    # Count untested from test_prep discovered invariants
+    discovered = test_prep.get("discoveredInvariants") or []
+    untested_count = 0
+    for inv in discovered:
+        if isinstance(inv, dict):
+            prop = (inv.get("property", "") or "").strip().lower()
+            if prop and prop not in tested_props:
+                untested_count += 1
+    agg["untestedInvariants"] = untested_count
 
     _log(
         f"aggregated {agg['totalCampaigns']} campaigns, "
-        f"{agg['totalViolations']} violations"
+        f"{agg['totalRuns']} runs, {agg['totalViolations']} violations, "
+        f"{agg['totalProven']} proven"
     )
+    return _finalise_agg(agg, test_prep)
+
+
+def _finalise_agg(agg: dict, test_prep: dict) -> dict:
+    """Merge existing suite stats into aggregation dict."""
+    existing = test_prep.get("existingSuiteResults") or {}
+    agg["existingSuitePassed"] = existing.get("passed", 0)
+    agg["existingSuiteFailed"] = existing.get("failed", 0)
     return agg
 
 

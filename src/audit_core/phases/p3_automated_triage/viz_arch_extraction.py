@@ -231,7 +231,7 @@ def run_viz_arch_extraction(
         notes=existing_viz.get("notes", ""),
     )
 
-    # Preserve storageMaps / decompilations from existing output.
+    # Preserve storageMaps / decompilations / flattenedFiles from existing output.
     storage_maps = existing_viz.get("storageMaps", [])
     if storage_maps:
         result.storageMaps = [
@@ -243,6 +243,12 @@ def run_viz_arch_extraction(
         result.decompilations = [
             DecompilationEntry(**e) if isinstance(e, dict) else e
             for e in decomps
+        ]
+    flat_files = existing_viz.get("flattenedFiles", [])
+    if flat_files:
+        result.flattenedFiles = [
+            VisualizationEntry(**e) if isinstance(e, dict) else e
+            for e in flat_files
         ]
 
     # ── raw summary ─────────────────────────────────────────────────────

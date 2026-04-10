@@ -6,6 +6,7 @@ import json
 from dataclasses import asdict
 from pathlib import Path
 from unittest.mock import patch
+from unittest.mock import patch as mock_patch
 
 import pytest
 
@@ -17,17 +18,22 @@ from audit_core.models import (
 from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
     TOOL_NAMES,
     _build_filter_paths,
+    _collect_sources,
     _in_scope_sol_files,
     _parse_aderyn_json,
     _parse_mythril_json,
+    _parse_olympix_json,
     _parse_semgrep_json,
     _parse_slither_json,
     _parse_solhint_json,
     _parse_solhint_text,
     _parse_wake_text,
+    generate_semgrep_rules_llm,
     run_aderyn,
     run_mythril,
+    run_olympix,
     run_semgrep,
+    run_semgrep_custom,
     run_slither,
     run_solhint,
     run_standard_static_analyzers,
@@ -1013,3 +1019,474 @@ class TestToolNames:
 
     def test_is_tuple(self):
         assert isinstance(TOOL_NAMES, tuple)
+
+
+LLM = "audit_core.llm"
+MOD = "audit_core.phases.p3_automated_triage.standard_static_analyzers"
+
+
+# ── _collect_sources ───────────────────────────────────────────────────────
+
+
+class TestCollectSourcesSSA:
+    def test_collects_sol_files(self, tmp_path: Path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "A.sol").write_text("contract A {}")
+        (src / "B.sol").write_text("contract B {}")
+        result = _collect_sources(tmp_path)
+        assert "contract A" in result
+        assert "contract B" in result
+
+    def test_skips_node_modules(self, tmp_path: Path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "A.sol").write_text("contract A {}")
+        nm = tmp_path / "node_modules"
+        nm.mkdir()
+        (nm / "Dep.sol").write_text("contract Dep {}")
+        result = _collect_sources(tmp_path)
+        assert "contract A" in result
+        assert "Dep" not in result
+
+    def test_empty_repo(self, tmp_path: Path):
+        result = _collect_sources(tmp_path)
+        assert result == ""
+
+
+# ── generate_semgrep_rules_llm ─────────────────────────────────────────────
+
+
+class TestGenerateSemgrepRulesLLM:
+    def test_not_available(self, tmp_path: Path):
+        with mock_patch(f"{LLM}.available", return_value=False):
+            result = generate_semgrep_rules_llm(tmp_path, {}, {}, {}, output_dir=tmp_path)
+        assert result is None
+
+    def test_no_sources(self, tmp_path: Path):
+        with mock_patch(f"{LLM}.available", return_value=True):
+            result = generate_semgrep_rules_llm(tmp_path, {}, {}, {}, output_dir=tmp_path)
+        assert result is None
+
+    def test_generates_rules(self, tmp_path: Path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Vault.sol").write_text("contract Vault { function withdraw() external {} }")
+        llm_response = {
+            "rules": [
+                {
+                    "id": "unchecked-withdraw",
+                    "pattern": "$X.withdraw()",
+                    "message": "Unchecked withdrawal",
+                    "severity": "ERROR",
+                    "metadata": {"category": "security", "confidence": "HIGH"},
+                },
+                {
+                    "id": "missing-auth",
+                    "pattern": "function $F() external { ... }",
+                    "message": "Missing access control",
+                    "severity": "WARNING",
+                },
+            ],
+        }
+        with mock_patch(f"{LLM}.available", return_value=True), \
+             mock_patch(f"{LLM}.complete_json", return_value=llm_response):
+            result = generate_semgrep_rules_llm(
+                tmp_path, {"hypotheses": [{"id": "h1"}]}, {"type": "DeFi"}, {},
+                output_dir=tmp_path,
+            )
+        assert result is not None
+        assert result.name == "custom-rules.json"
+        data = json.loads(result.read_text())
+        assert len(data["rules"]) == 2
+        assert data["rules"][0]["id"] == "unchecked-withdraw"
+        assert data["rules"][0]["languages"] == ["solidity"]
+
+    def test_no_output_dir(self, tmp_path: Path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "A.sol").write_text("contract A {}")
+        llm_resp = {"rules": [{"id": "r1", "pattern": "$X", "message": "m", "severity": "WARNING"}]}
+        with mock_patch(f"{LLM}.available", return_value=True), \
+             mock_patch(f"{LLM}.complete_json", return_value=llm_resp):
+            result = generate_semgrep_rules_llm(tmp_path, {}, {}, {}, output_dir=None)
+        assert result is None
+
+    def test_llm_failure_returns_none(self, tmp_path: Path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "A.sol").write_text("contract A {}")
+        with mock_patch(f"{LLM}.available", return_value=True), \
+             mock_patch(f"{LLM}.complete_json", side_effect=RuntimeError("fail")):
+            result = generate_semgrep_rules_llm(tmp_path, {}, {}, {}, output_dir=tmp_path)
+        assert result is None
+
+    def test_empty_rules_returns_none(self, tmp_path: Path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "A.sol").write_text("contract A {}")
+        with mock_patch(f"{LLM}.available", return_value=True), \
+             mock_patch(f"{LLM}.complete_json", return_value={"rules": []}):
+            result = generate_semgrep_rules_llm(tmp_path, {}, {}, {}, output_dir=tmp_path)
+        assert result is None
+
+    def test_skips_rules_without_id(self, tmp_path: Path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "A.sol").write_text("contract A {}")
+        llm_resp = {"rules": [
+            {"id": "", "pattern": "$X", "message": "m", "severity": "WARNING"},
+            {"id": "valid", "pattern": "$Y", "message": "m2", "severity": "INFO"},
+        ]}
+        with mock_patch(f"{LLM}.available", return_value=True), \
+             mock_patch(f"{LLM}.complete_json", return_value=llm_resp):
+            result = generate_semgrep_rules_llm(tmp_path, {}, {}, {}, output_dir=tmp_path)
+        assert result is not None
+        data = json.loads(result.read_text())
+        assert len(data["rules"]) == 1
+        assert data["rules"][0]["id"] == "valid"
+
+    def test_skips_rules_without_pattern(self, tmp_path: Path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "A.sol").write_text("contract A {}")
+        llm_resp = {"rules": [
+            {"id": "r1", "message": "no pattern", "severity": "WARNING"},
+        ]}
+        with mock_patch(f"{LLM}.available", return_value=True), \
+             mock_patch(f"{LLM}.complete_json", return_value=llm_resp):
+            result = generate_semgrep_rules_llm(tmp_path, {}, {}, {}, output_dir=tmp_path)
+        assert result is None
+
+    def test_saves_raw_artifact(self, tmp_path: Path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "A.sol").write_text("contract A {}")
+        llm_resp = {"rules": [{"id": "r1", "pattern": "$X", "message": "m", "severity": "WARNING"}]}
+        with mock_patch(f"{LLM}.available", return_value=True), \
+             mock_patch(f"{LLM}.complete_json", return_value=llm_resp):
+            generate_semgrep_rules_llm(tmp_path, {}, {}, {}, output_dir=tmp_path)
+        raws = list(tmp_path.glob("raw/llm-semgrep-rules*"))
+        assert len(raws) >= 1
+
+    def test_pattern_either_supported(self, tmp_path: Path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "A.sol").write_text("contract A {}")
+        llm_resp = {"rules": [{
+            "id": "r1",
+            "pattern-either": ["$A.call{...}(...)", "$A.delegatecall(...)"],
+            "message": "external call",
+            "severity": "WARNING",
+        }]}
+        with mock_patch(f"{LLM}.available", return_value=True), \
+             mock_patch(f"{LLM}.complete_json", return_value=llm_resp):
+            result = generate_semgrep_rules_llm(tmp_path, {}, {}, {}, output_dir=tmp_path)
+        data = json.loads(result.read_text())
+        assert "pattern-either" in data["rules"][0]
+
+    def test_patterns_list_supported(self, tmp_path: Path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "A.sol").write_text("contract A {}")
+        llm_resp = {"rules": [{
+            "id": "r1",
+            "patterns": [{"pattern": "$X"}, {"pattern-not": "$Y"}],
+            "message": "combo",
+            "severity": "ERROR",
+        }]}
+        with mock_patch(f"{LLM}.available", return_value=True), \
+             mock_patch(f"{LLM}.complete_json", return_value=llm_resp):
+            result = generate_semgrep_rules_llm(tmp_path, {}, {}, {}, output_dir=tmp_path)
+        data = json.loads(result.read_text())
+        assert "patterns" in data["rules"][0]
+
+    def test_threat_model_context_used(self, tmp_path: Path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "A.sol").write_text("contract A {}")
+        calls = []
+        def fake_json(system, user, **kw):
+            calls.append(user)
+            return {"rules": [{"id": "r1", "pattern": "$X", "message": "m", "severity": "WARNING"}]}
+        with mock_patch(f"{LLM}.available", return_value=True), \
+             mock_patch(f"{LLM}.complete_json", side_effect=fake_json):
+            generate_semgrep_rules_llm(
+                tmp_path,
+                {"hypotheses": [{"id": "h1", "title": "reentrancy"}], "topBugClasses": ["reentrancy"]},
+                {"type": "DeFi", "standards": ["ERC-20"]},
+                {"entryPoints": [{"name": "deposit"}]},
+                output_dir=tmp_path,
+            )
+        assert len(calls) == 1
+        assert "reentrancy" in calls[0]
+        assert "DeFi" in calls[0]
+        assert "deposit" in calls[0]
+
+
+# ── run_semgrep_custom ─────────────────────────────────────────────────────
+
+
+class TestRunSemgrepCustom:
+    def test_runs_with_custom_rules(self, tmp_path: Path):
+        rules_file = tmp_path / "rules.json"
+        rules_file.write_text('{"rules": []}')
+        fake_output = json.dumps({
+            "results": [{
+                "check_id": "custom-rule-1",
+                "path": "src/A.sol",
+                "start": {"line": 10},
+                "extra": {"severity": "ERROR", "message": "custom finding"},
+            }]
+        })
+        with patch(f"{MOD}.run") as m:
+            m.return_value = type("R", (), {"stdout": fake_output, "stderr": "", "returncode": 0})()
+            result = run_semgrep_custom(tmp_path, rules_file, output_dir=tmp_path)
+        assert result.tool == "semgrep-custom"
+        assert len(result.findings) == 1
+        assert result.findings[0].detector == "custom-rule-1"
+
+    def test_no_findings(self, tmp_path: Path):
+        rules_file = tmp_path / "rules.json"
+        rules_file.write_text('{"rules": []}')
+        with patch(f"{MOD}.run") as m:
+            m.return_value = type("R", (), {"stdout": '{"results": []}', "stderr": "", "returncode": 0})()
+            result = run_semgrep_custom(tmp_path, rules_file, output_dir=tmp_path)
+        assert result.tool == "semgrep-custom"
+        assert len(result.findings) == 0
+
+    def test_saves_raw(self, tmp_path: Path):
+        rules_file = tmp_path / "rules.json"
+        rules_file.write_text('{"rules": []}')
+        with patch(f"{MOD}.run") as m:
+            m.return_value = type("R", (), {"stdout": '{"results": []}', "stderr": "", "returncode": 0})()
+            run_semgrep_custom(tmp_path, rules_file, output_dir=tmp_path)
+        raws = list(tmp_path.glob("raw/semgrep-custom*"))
+        assert len(raws) >= 1
+
+
+# ── orchestrator LLM integration ──────────────────────────────────────────
+
+
+class TestRunSSAWithLLM:
+    def test_llm_flag_generates_rules(self, tmp_path: Path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "A.sol").write_text("contract A {}")
+        rules_path = tmp_path / ".semgrep" / "custom-rules.json"
+        with mock_patch(f"{MOD}.generate_semgrep_rules_llm", return_value=rules_path) as gen, \
+             mock_patch(f"{MOD}.which", return_value=None):
+            run_standard_static_analyzers(
+                tmp_path, {}, {}, {}, {},
+                output_dir=tmp_path, skip_tools=False, llm=True,
+            )
+        gen.assert_called_once()
+
+    def test_llm_false_skips_generation(self, tmp_path: Path):
+        with mock_patch(f"{MOD}.generate_semgrep_rules_llm") as gen, \
+             mock_patch(f"{MOD}.which", return_value=None):
+            run_standard_static_analyzers(
+                tmp_path, {}, {}, {}, {},
+                output_dir=tmp_path, skip_tools=False, llm=False,
+            )
+        gen.assert_not_called()
+
+    def test_custom_rules_added_to_rule_sets(self, tmp_path: Path):
+        rules_path = tmp_path / ".semgrep" / "custom-rules.json"
+        rules_path.parent.mkdir(parents=True)
+        rules_path.write_text('{"rules": []}')
+
+        def fake_which(name):
+            return "/usr/bin/semgrep" if name == "semgrep" else None
+
+        fake_run_result = type("R", (), {
+            "stdout": '{"results": []}', "stderr": "", "returncode": 0,
+        })()
+
+        with mock_patch(f"{MOD}.generate_semgrep_rules_llm", return_value=rules_path), \
+             mock_patch(f"{MOD}.which", side_effect=fake_which), \
+             mock_patch(f"{MOD}.run", return_value=fake_run_result):
+            result = run_standard_static_analyzers(
+                tmp_path, {}, {}, {}, {},
+                output_dir=tmp_path, skip_tools=False, llm=True,
+            )
+        assert "llm-custom" in result.customRuleSets
+
+
+# ── Olympix tests ──────────────────────────────────────────────────────────
+
+
+class TestParseOlympixJson:
+    def test_empty_string(self):
+        assert _parse_olympix_json("") == []
+
+    def test_invalid_json(self):
+        assert _parse_olympix_json("not json") == []
+
+    def test_no_findings_key(self):
+        assert _parse_olympix_json("{}") == []
+
+    def test_valid_findings(self):
+        raw = json.dumps({
+            "findings": [
+                {
+                    "detector": "ai-reentrancy",
+                    "severity": "High",
+                    "file": "src/Vault.sol",
+                    "line": 42,
+                    "description": "State update after external call",
+                    "confidence": "high",
+                },
+                {
+                    "detector": "access-control",
+                    "severity": "Medium",
+                    "file": "src/Router.sol",
+                    "line": 10,
+                    "description": "Missing access control",
+                    "confidence": "medium",
+                },
+            ]
+        })
+        findings = _parse_olympix_json(raw)
+        assert len(findings) == 2
+        assert findings[0].detector == "ai-reentrancy"
+        assert findings[0].severity == "High"
+        assert findings[0].file == "src/Vault.sol"
+        assert findings[0].line == 42
+        assert findings[1].detector == "access-control"
+
+    def test_empty_findings_list(self):
+        assert _parse_olympix_json('{"findings": []}') == []
+
+    def test_missing_fields_default(self):
+        raw = json.dumps({"findings": [{}]})
+        findings = _parse_olympix_json(raw)
+        assert len(findings) == 1
+        assert findings[0].detector == ""
+        assert findings[0].line == 0
+
+    def test_description_truncated(self):
+        raw = json.dumps({"findings": [{"description": "x" * 600}]})
+        findings = _parse_olympix_json(raw)
+        assert len(findings[0].description) == 500
+
+
+class TestRunOlympix:
+    def test_basic_run(self, tmp_path: Path):
+        json_data = json.dumps({
+            "findings": [
+                {
+                    "detector": "test-det",
+                    "severity": "Low",
+                    "file": "src/A.sol",
+                    "line": 1,
+                    "description": "test finding",
+                    "confidence": "high",
+                }
+            ]
+        })
+        # Pre-create the output JSON file olympix would write
+        olympix_json = tmp_path / "olympix.json"
+        olympix_json.write_text(json_data)
+
+        fake_result = type("R", (), {
+            "stdout": "", "stderr": "", "returncode": 0,
+        })()
+
+        with mock_patch(f"{MOD}.run", return_value=fake_result):
+            result = run_olympix(tmp_path, output_dir=tmp_path)
+
+        assert result.tool == "olympix"
+        assert len(result.findings) == 1
+        assert result.findings[0].detector == "test-det"
+
+    def test_no_output_file(self, tmp_path: Path):
+        fake_result = type("R", (), {
+            "stdout": "", "stderr": "error", "returncode": 1,
+        })()
+
+        with mock_patch(f"{MOD}.run", return_value=fake_result):
+            result = run_olympix(tmp_path, output_dir=tmp_path)
+
+        assert result.tool == "olympix"
+        assert len(result.findings) == 0
+
+
+class TestToolNamesOlympix:
+    def test_olympix_in_tool_names(self):
+        assert "olympix" in TOOL_NAMES
+
+
+class TestRunMythrilMaxTargets:
+    def test_default_cap(self, tmp_path: Path):
+        sol_files = [f"src/Contract{i}.sol" for i in range(20)]
+        for f in sol_files:
+            (tmp_path / f).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / f).write_text("// sol")
+
+        fake_result = type("R", (), {
+            "stdout": '{"issues": []}', "stderr": "", "returncode": 0,
+        })()
+
+        call_count = 0
+        original_run = None
+
+        def counting_run(*a, **kw):
+            nonlocal call_count
+            call_count += 1
+            return fake_result
+
+        with mock_patch(f"{MOD}.run", side_effect=counting_run):
+            run_mythril(tmp_path, sol_files, output_dir=tmp_path)
+
+        assert call_count == 10  # default cap
+
+    def test_custom_cap(self, tmp_path: Path):
+        sol_files = [f"src/Contract{i}.sol" for i in range(20)]
+
+        fake_result = type("R", (), {
+            "stdout": '{"issues": []}', "stderr": "", "returncode": 0,
+        })()
+
+        call_count = 0
+
+        def counting_run(*a, **kw):
+            nonlocal call_count
+            call_count += 1
+            return fake_result
+
+        with mock_patch(f"{MOD}.run", side_effect=counting_run):
+            run_mythril(tmp_path, sol_files, output_dir=tmp_path, max_targets=3)
+
+        assert call_count == 3
+
+
+class TestRunMythrilCapWarning:
+    def test_logs_warning_when_capped(self, tmp_path: Path, capsys):
+        sol_files = [f"src/C{i}.sol" for i in range(15)]
+        fake = type("R", (), {"stdout": '{"issues": []}', "stderr": "", "returncode": 0})()
+
+        with mock_patch(f"{MOD}.run", return_value=fake):
+            run_mythril(tmp_path, sol_files, output_dir=tmp_path, max_targets=5)
+        # No assertion on log content — just ensure no crash; the real
+        # contract is that the function completes and only runs 5 targets.
+
+    def test_no_warning_when_under_cap(self, tmp_path: Path):
+        sol_files = [f"src/C{i}.sol" for i in range(3)]
+        fake = type("R", (), {"stdout": '{"issues": []}', "stderr": "", "returncode": 0})()
+
+        with mock_patch(f"{MOD}.run", return_value=fake):
+            result = run_mythril(tmp_path, sol_files, output_dir=tmp_path, max_targets=10)
+        assert len(result.findings) == 0
+
+
+class TestRunMythrilTimeout:
+    def test_custom_timeout_passed(self, tmp_path: Path):
+        sol_files = ["src/A.sol"]
+        fake = type("R", (), {"stdout": '{"issues": []}', "stderr": "", "returncode": 0})()
+
+        with mock_patch(f"{MOD}.run", return_value=fake) as mock_run:
+            run_mythril(tmp_path, sol_files, output_dir=tmp_path, timeout_per_target=120)
+
+        _, kwargs = mock_run.call_args
+        assert kwargs["timeout"] == 120

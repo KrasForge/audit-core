@@ -345,16 +345,20 @@ def run_mythril(
     sol_files: list[str],
     *,
     output_dir: Path | None = None,
+    max_targets: int = 10,
+    timeout_per_target: int = 600,
 ) -> StaticAnalysisRun:
     """Run ``myth analyze`` on contracts and parse findings."""
     all_findings: list[StaticAnalysisFinding] = []
-    targets = sol_files[:10]  # cap to avoid excessive runtime
+    targets = sol_files[:max_targets]
+    if len(sol_files) > max_targets:
+        _log(f"WARNING: mythril capped at {max_targets}/{len(sol_files)} files — {len(sol_files) - max_targets} files will NOT be analysed")
 
     for sol in targets:
         cmd = ["myth", "analyze", sol, "--execution-timeout", "300",
                "--solver-timeout", "60", "-o", "json"]
         _log(f"myth analyze {sol}")
-        result = run(cmd, cwd=repo, timeout=600)
+        result = run(cmd, cwd=repo, timeout=timeout_per_target)
 
         combined = (result.stdout or "") + "\n" + (result.stderr or "")
         safe_name = Path(sol).stem
@@ -657,13 +661,67 @@ def run_slitherin(
     )
 
 
+# ── olympix ────────────────────────────────────────────────────────────────
+
+
+def _parse_olympix_json(raw: str) -> list[StaticAnalysisFinding]:
+    """Parse olympix JSON output."""
+    findings: list[StaticAnalysisFinding] = []
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return findings
+
+    for item in data.get("findings", []):
+        findings.append(StaticAnalysisFinding(
+            detector=item.get("detector", ""),
+            severity=item.get("severity", ""),
+            file=item.get("file", ""),
+            line=item.get("line", 0),
+            description=item.get("description", "")[:500],
+            confidence=item.get("confidence", ""),
+        ))
+    return findings
+
+
+def run_olympix(
+    repo: Path,
+    *,
+    output_dir: Path | None = None,
+) -> StaticAnalysisRun:
+    """Run ``olympix analyze`` and parse JSON output."""
+    json_path = (output_dir or repo) / "olympix.json"
+    cmd = ["olympix", "analyze", ".", "--format", "json", "--output", str(json_path)]
+
+    _log("olympix")
+    result = run(cmd, cwd=repo)
+
+    combined = (result.stdout or "") + "\n" + (result.stderr or "")
+    save_raw(output_dir, "olympix", combined)
+
+    raw = ""
+    if json_path.is_file():
+        raw = json_path.read_text(errors="replace")
+        save_raw(output_dir, "olympix-json", raw)
+
+    findings = _parse_olympix_json(raw)
+    _log(f"olympix: {len(findings)} findings")
+
+    return StaticAnalysisRun(
+        tool="olympix",
+        command=" ".join(cmd),
+        pathFilters=[],
+        findings=findings,
+    )
+
+
 # ── orchestrator ───────────────────────────────────────────────────────────
 
 #: Tools that can be skipped via --skip-tools
 TOOL_NAMES = (
     "slither", "aderyn", "wake", "solhint",
     "mythril", "semgrep", "4naly3er", "c4udit",
-    "pyrometer", "slitherin",
+    "pyrometer", "slitherin", "olympix",
 )
 
 
@@ -712,6 +770,214 @@ def _build_notes(threat_model: dict, attack_surface: dict) -> str:
     return "; ".join(parts)
 
 
+# ── LLM-assisted custom Semgrep rule generation ───────────────────────────
+
+_SOURCE_DIRS = ("src", "contracts", "solidity", "protocol")
+
+_SEMGREP_RULES_LLM_SYSTEM = """\
+You are a smart-contract security expert generating custom Semgrep rules \
+for Solidity audits.
+
+Given the contract source code, threat model, and attack surface, produce \
+project-specific Semgrep rules that target the identified threat hypotheses \
+and bug classes.  Each rule must be precise enough to avoid excessive false \
+positives while catching specific vulnerability patterns in this codebase.
+
+Return a JSON object:
+{
+  "rules": [
+    {
+      "id": "rule-id-kebab-case",
+      "pattern": "semgrep pattern string",
+      "message": "description of what this catches",
+      "severity": "ERROR|WARNING|INFO",
+      "metadata": {"category": "security", "confidence": "HIGH|MEDIUM|LOW"}
+    }
+  ]
+}
+
+Guidelines:
+- Use Semgrep pattern syntax for Solidity (language: solidity).
+- Focus on project-specific patterns, not generic ones already covered by \
+p/smart-contracts.
+- Reference specific function names, state variables, or patterns from the \
+source.
+- Include metavariables like $X, $FUNC, $ADDR for flexible matching.
+- You may use "patterns" (list) or "pattern-either" (list) instead of a \
+single "pattern" string when the rule needs multiple clauses.
+- Severity: ERROR for high-impact issues, WARNING for medium, INFO for low.
+- Generate 5-15 rules targeting the most critical threat hypotheses.
+"""
+
+
+def _find_source_root(repo: Path) -> Path:
+    for d in _SOURCE_DIRS:
+        candidate = repo / d
+        if candidate.is_dir() and any(candidate.rglob("*.sol")):
+            return candidate
+    return repo
+
+
+def _collect_sources(repo: Path, *, max_chars: int = 120_000) -> str:
+    """Concatenate in-scope Solidity source for the LLM prompt."""
+    source_root = _find_source_root(repo)
+    parts: list[str] = []
+    total = 0
+    for sol in sorted(source_root.rglob("*.sol")):
+        if any(p in sol.parts for p in ("node_modules", "lib", "forge-std", "openzeppelin")):
+            continue
+        try:
+            text = sol.read_text(errors="replace")
+        except OSError:
+            continue
+        header = f"// ── {sol.relative_to(repo)} ──\n"
+        if total + len(header) + len(text) > max_chars:
+            break
+        parts.append(header + text)
+        total += len(header) + len(text)
+    return "\n\n".join(parts)
+
+
+def generate_semgrep_rules_llm(
+    repo: Path,
+    threat_model: dict,
+    fingerprint: dict,
+    attack_surface: dict,
+    *,
+    output_dir: Path | None = None,
+) -> Path | None:
+    """Generate custom Semgrep rules via LLM.
+
+    Returns the path to the saved rules JSON file, or ``None`` on failure.
+    """
+    from audit_core.llm import available, complete_json
+
+    if not available():
+        _log("LLM backend not available, skipping custom rule generation")
+        return None
+
+    source_text = _collect_sources(repo)
+    if not source_text:
+        _log("no Solidity sources found for LLM rule generation")
+        return None
+
+    # ── build user prompt ───────────────────────────────────────────────
+    user_parts = [f"## Solidity Source\n\n{source_text}"]
+
+    if threat_model:
+        hypotheses = threat_model.get("hypotheses", [])
+        if hypotheses:
+            user_parts.append(
+                "## Threat Hypotheses\n\n```json\n"
+                + json.dumps(hypotheses[:20], indent=2)[:8000]
+                + "\n```"
+            )
+        bug_classes = threat_model.get("topBugClasses", [])
+        if bug_classes:
+            user_parts.append(f"## Top Bug Classes\n\n{json.dumps(bug_classes)}")
+
+    if fingerprint:
+        fp_summary = {
+            k: fingerprint[k]
+            for k in ("type", "standards", "patterns", "name")
+            if k in fingerprint
+        }
+        if fp_summary:
+            user_parts.append(
+                "## Fingerprint\n\n```json\n"
+                + json.dumps(fp_summary, indent=2)
+                + "\n```"
+            )
+
+    if attack_surface:
+        entry_points = attack_surface.get("entryPoints", [])
+        if entry_points:
+            user_parts.append(
+                "## Entry Points\n\n```json\n"
+                + json.dumps(entry_points[:20], indent=2)[:4000]
+                + "\n```"
+            )
+
+    user_prompt = "\n\n".join(user_parts)
+
+    try:
+        result = complete_json(_SEMGREP_RULES_LLM_SYSTEM, user_prompt)
+    except Exception:
+        _log("LLM rule generation failed")
+        return None
+
+    raw_rules = result.get("rules", [])
+    if not raw_rules:
+        _log("LLM returned no rules")
+        return None
+
+    # ── normalise into valid semgrep rule objects ───────────────────────
+    semgrep_rules: list[dict] = []
+    for r in raw_rules:
+        rule_id = r.get("id", "")
+        if not rule_id:
+            continue
+        rule: dict = {
+            "id": rule_id,
+            "languages": ["solidity"],
+            "severity": r.get("severity", "WARNING"),
+            "message": r.get("message", ""),
+            "metadata": r.get("metadata", {"category": "security"}),
+        }
+        if "patterns" in r:
+            rule["patterns"] = r["patterns"]
+        elif "pattern-either" in r:
+            rule["pattern-either"] = r["pattern-either"]
+        elif "pattern" in r:
+            rule["pattern"] = r["pattern"]
+        else:
+            continue
+        semgrep_rules.append(rule)
+
+    if not semgrep_rules:
+        _log("no valid rules after filtering")
+        return None
+
+    rules_data = {"rules": semgrep_rules}
+
+    if not output_dir:
+        return None
+
+    rules_dir = output_dir / ".semgrep"
+    rules_dir.mkdir(parents=True, exist_ok=True)
+    rules_path = rules_dir / "custom-rules.json"
+    rules_path.write_text(json.dumps(rules_data, indent=2))
+    save_raw(output_dir, "llm-semgrep-rules", json.dumps(rules_data, indent=2))
+    _log(f"wrote {len(semgrep_rules)} custom Semgrep rules to {rules_path}")
+    return rules_path
+
+
+def run_semgrep_custom(
+    repo: Path,
+    rules_path: Path,
+    *,
+    output_dir: Path | None = None,
+) -> StaticAnalysisRun:
+    """Run ``semgrep`` with a custom rules file and parse findings."""
+    cmd = ["semgrep", "--config", str(rules_path), "--json", "."]
+
+    _log(f"semgrep --config {rules_path.name}")
+    result = run(cmd, cwd=repo)
+
+    combined = (result.stdout or "") + "\n" + (result.stderr or "")
+    save_raw(output_dir, "semgrep-custom", combined)
+
+    findings = _parse_semgrep_json(result.stdout)
+    _log(f"semgrep custom: {len(findings)} findings")
+
+    return StaticAnalysisRun(
+        tool="semgrep-custom",
+        command=" ".join(cmd),
+        pathFilters=[],
+        findings=findings,
+    )
+
+
 def run_standard_static_analyzers(
     repo: Path,
     scope: dict,
@@ -721,6 +987,7 @@ def run_standard_static_analyzers(
     *,
     output_dir: Path | None = None,
     skip_tools: bool = False,
+    llm: bool = False,
 ) -> StaticAnalysis:
     """Phase 3.1.1 — run standard static analyzers.
 
@@ -790,12 +1057,30 @@ def run_standard_static_analyzers(
     if which("slither"):
         runs.append(run_slitherin(repo, path_filters, output_dir=output_dir))
 
+    # ── AI-native analyzers ─────────────────────────────────────────────
+    if which("olympix"):
+        runs.append(run_olympix(repo, output_dir=output_dir))
+    else:
+        _log("olympix not found — skipping")
+
     # ── Layer 4: meta-frameworks ────────────────────────────────────────
     if which("semgrep"):
         runs.append(run_semgrep(repo, output_dir=output_dir))
         custom_rule_sets.append("p/smart-contracts")
     else:
         _log("semgrep not found — skipping")
+
+    # ── LLM-generated custom Semgrep rules ──────────────────────────────
+    if llm:
+        rules_path = generate_semgrep_rules_llm(
+            repo, threat_model, fingerprint, attack_surface,
+            output_dir=output_dir,
+        )
+        if rules_path and which("semgrep"):
+            runs.append(run_semgrep_custom(repo, rules_path, output_dir=output_dir))
+            custom_rule_sets.append("llm-custom")
+        elif rules_path:
+            _log("semgrep not found — custom rules saved but not executed")
 
     total = sum(len(r.findings) for r in runs)
     _log(f"total: {len(runs)} tools, {total} findings")

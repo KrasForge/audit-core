@@ -4,9 +4,21 @@
       "findingId": "",
       "title": "",
       "severitySuggestion": "",
-      "chainDetection": "",
-      "conditionAnnotation": "",
-      "designVsImpl": "",
+      "chainDetection": {
+        "isChained": false,
+        "chainedWith": [],
+        "chainedSeverity": ""
+      },
+      "conditionAnnotation": {
+        "hasConditions": false,
+        "conditions": [],
+        "conditionRealism": ""
+      },
+      "designVsImpl": {
+        "isDesignIssue": false,
+        "documentedBehavior": false,
+        "usersWarned": false
+      },
       "calibrationWarnings": []
     }
   ]

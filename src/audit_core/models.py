@@ -626,6 +626,269 @@ class Visualizations:
         return asdict(self)
 
 
+# ── graph-analysis.json ────────────────────────────────────────────────────
+
+
+@dataclass
+class CallGraphEntryPoint:
+    function: str = ""
+    contract: str = ""
+    reachableCount: int = 0
+    maxDepth: int = 0
+
+
+@dataclass
+class CallGraphSink:
+    function: str = ""
+    contract: str = ""
+
+
+@dataclass
+class GraphExternalCall:
+    fromFunction: str = ""
+    toFunction: str = ""
+    callType: str = ""
+    trustLevel: str = ""
+
+
+@dataclass
+class FanMetric:
+    function: str = ""
+    fanIn: int = 0
+    fanOut: int = 0
+    classification: str = ""
+
+
+@dataclass
+class Cycle:
+    nodes: list[str] = field(default_factory=list)
+    involvesExternalCall: bool = False
+    involvesValueTransfer: bool = False
+
+
+@dataclass
+class ReachabilityEntry:
+    entryPoint: str = ""
+    reachable: list[str] = field(default_factory=list)
+    depth: int = 0
+
+
+@dataclass
+class CrossContractChain:
+    path: list[str] = field(default_factory=list)
+    contractsCrossed: list[str] = field(default_factory=list)
+    boundaryCount: int = 0
+    hasCallback: bool = False
+
+
+@dataclass
+class CallGraphFacts:
+    entryPoints: list[CallGraphEntryPoint] = field(default_factory=list)
+    sinks: list[CallGraphSink] = field(default_factory=list)
+    externalCalls: list[GraphExternalCall] = field(default_factory=list)
+    fanMetrics: list[FanMetric] = field(default_factory=list)
+    cycles: list[Cycle] = field(default_factory=list)
+    reachability: list[ReachabilityEntry] = field(default_factory=list)
+    crossContractChains: list[CrossContractChain] = field(default_factory=list)
+    criticalPathDepth: int = 0
+
+
+@dataclass
+class DiamondPattern:
+    descendant: str = ""
+    sharedAncestor: str = ""
+    paths: list[list[str]] = field(default_factory=list)
+
+
+@dataclass
+class OverrideDepthEntry:
+    function: str = ""
+    contracts: list[str] = field(default_factory=list)
+    depth: int = 0
+
+
+@dataclass
+class MultiParentEntry:
+    contract: str = ""
+    parents: list[str] = field(default_factory=list)
+    nonInterfaceParentCount: int = 0
+
+
+@dataclass
+class InheritanceGraphFacts:
+    diamondPatterns: list[DiamondPattern] = field(default_factory=list)
+    overrideDepth: list[OverrideDepthEntry] = field(default_factory=list)
+    rootContracts: list[str] = field(default_factory=list)
+    leafContracts: list[str] = field(default_factory=list)
+    multiParent: list[MultiParentEntry] = field(default_factory=list)
+
+
+@dataclass
+class SequenceCall:
+    fromParticipant: str = ""
+    toParticipant: str = ""
+    function: str = ""
+    isReturn: bool = False
+    order: int = 0
+
+
+@dataclass
+class InteractionChain:
+    source: str = ""
+    participants: list[str] = field(default_factory=list)
+    calls: list[SequenceCall] = field(default_factory=list)
+
+
+@dataclass
+class CallbackPattern:
+    source: str = ""
+    reEntrantParticipant: str = ""
+    callChain: list[str] = field(default_factory=list)
+
+
+@dataclass
+class SequenceDiagramFacts:
+    interactionChains: list[InteractionChain] = field(default_factory=list)
+    callbackPatterns: list[CallbackPattern] = field(default_factory=list)
+
+
+@dataclass
+class CfgFact:
+    function: str = ""
+    contract: str = ""
+    loops: int = 0
+    unreachableBlocks: int = 0
+    cyclomaticComplexity: int = 0
+
+
+@dataclass
+class EntryPointGap:
+    function: str = ""
+    reason: str = ""
+    severity: str = ""
+
+
+@dataclass
+class StaleEntry:
+    function: str = ""
+    reason: str = ""
+
+
+@dataclass
+class EntryPointCoverage:
+    gaps: list[EntryPointGap] = field(default_factory=list)
+    stale: list[StaleEntry] = field(default_factory=list)
+    covered: int = 0
+    total: int = 0
+
+
+@dataclass
+class ExternalCallTrust:
+    fromFunction: str = ""
+    toFunction: str = ""
+    resolvedActor: str = ""
+    trustLevel: str = ""
+    note: str = ""
+
+
+@dataclass
+class ValueCycle:
+    cycle: list[str] = field(default_factory=list)
+    valueFlows: list[dict] = field(default_factory=list)
+    riskLevel: str = ""
+    note: str = ""
+
+
+@dataclass
+class UnprotectedHighFanIn:
+    function: str = ""
+    fanIn: int = 0
+    hasAccessControl: bool = False
+    callers: list[str] = field(default_factory=list)
+    note: str = ""
+
+
+@dataclass
+class DiamondUpgradeRisk:
+    contract: str = ""
+    sharedAncestor: str = ""
+    upgradeType: str = ""
+    riskLevel: str = ""
+    note: str = ""
+
+
+@dataclass
+class ContractReachability:
+    entryPoint: str = ""
+    reachableContracts: list[str] = field(default_factory=list)
+    unexpectedReach: list[str] = field(default_factory=list)
+    note: str = ""
+
+
+@dataclass
+class CrossReferenceSummary:
+    entryPointGaps: int = 0
+    unknownExternals: int = 0
+    valueCycles: int = 0
+    unprotectedHighFanIn: int = 0
+    diamondUpgradeRisks: int = 0
+    unexpectedReachability: int = 0
+    totalCorrelations: int = 0
+    criticalCount: int = 0
+    highCount: int = 0
+    mediumCount: int = 0
+    lowCount: int = 0
+
+
+@dataclass
+class CrossReferences:
+    entryPointCoverage: EntryPointCoverage = field(
+        default_factory=EntryPointCoverage
+    )
+    externalCallTrust: list[ExternalCallTrust] = field(default_factory=list)
+    valueCycles: list[ValueCycle] = field(default_factory=list)
+    unprotectedHighFanIn: list[UnprotectedHighFanIn] = field(
+        default_factory=list
+    )
+    diamondUpgradeRisks: list[DiamondUpgradeRisk] = field(
+        default_factory=list
+    )
+    contractReachability: list[ContractReachability] = field(
+        default_factory=list
+    )
+    summary: CrossReferenceSummary = field(
+        default_factory=CrossReferenceSummary
+    )
+
+
+@dataclass
+class ParsedGraphMeta:
+    source: str = ""
+    tool: str = ""
+    graphType: str = ""
+    nodeCount: int = 0
+    edgeCount: int = 0
+    parseWarnings: list[str] = field(default_factory=list)
+
+
+@dataclass
+class GraphAnalysis:
+    callGraph: CallGraphFacts = field(default_factory=CallGraphFacts)
+    inheritanceGraph: InheritanceGraphFacts = field(
+        default_factory=InheritanceGraphFacts
+    )
+    sequenceDiagrams: SequenceDiagramFacts = field(
+        default_factory=SequenceDiagramFacts
+    )
+    cfgFacts: list[CfgFact] = field(default_factory=list)
+    crossReferences: CrossReferences = field(default_factory=CrossReferences)
+    parsedGraphs: list[ParsedGraphMeta] = field(default_factory=list)
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
 # ── threat-model.json ──────────────────────────────────────────────────────
 
 @dataclass
@@ -843,6 +1106,15 @@ class SpecDriftSources:
 
 
 @dataclass
+class SpecDriftItem:
+    docSource: str = ""
+    claim: str = ""
+    actual: str = ""
+    severity: str = ""
+    location: str = ""
+
+
+@dataclass
 class GitHistory:
     recentChanges: list[str] = field(default_factory=list)
     contributorCount: int = 0
@@ -854,6 +1126,7 @@ class Recon:
     previousAudits: list[PreviousAudit] = field(default_factory=list)
     relatedExploits: list[RelatedExploit] = field(default_factory=list)
     specDriftSources: SpecDriftSources = field(default_factory=SpecDriftSources)
+    specDrift: list[SpecDriftItem] = field(default_factory=list)
     gitHistory: GitHistory = field(default_factory=GitHistory)
     activeBountyProgram: bool = False
     notes: str = ""
@@ -874,6 +1147,7 @@ class ConfirmedLead:
     confidence: float = 0.0
     category: str = ""
     correlationGroup: str = ""
+    llmReasoning: str = ""
 
 
 @dataclass
@@ -885,6 +1159,7 @@ class SuspiciousItem:
     confidence: float = 0.0
     category: str = ""
     correlationGroup: str = ""
+    llmReasoning: str = ""
 
 
 @dataclass
@@ -893,6 +1168,7 @@ class DismissedItem:
     file: str = ""
     line: int = 0
     dismissalReason: str = ""
+    llmReasoning: str = ""
 
 
 @dataclass
@@ -1146,6 +1422,61 @@ class ExploitValidation:
         return asdict(self)
 
 
+# ── Phase 6C — Manual Exploit Development ────────────────────────────────
+
+
+@dataclass
+class PoCInfo:
+    file: str = ""
+    command: str = ""
+    expectedOutput: str = ""
+
+
+@dataclass
+class FindingEconomics:
+    profitable: bool = False
+    capitalRequired: str = ""
+    repeatable: bool = False
+    scalesWithTVL: bool = False
+    notes: str = ""
+
+
+@dataclass
+class ValidatedFinding:
+    id: str = ""
+    title: str = ""
+    status: str = "proven"
+    classification: str = ""
+    rootCause: str = ""
+    impact: str = ""
+    preconditions: list[str] = field(default_factory=list)
+    callSequence: list[str] = field(default_factory=list)
+    invariantViolated: str = ""
+    poc: PoCInfo = field(default_factory=PoCInfo)
+    economics: FindingEconomics = field(default_factory=FindingEconomics)
+    redTeamReason: str = ""
+    sourcePhase: str = ""
+    sourceId: str = ""
+
+
+@dataclass
+class DiscardedCandidate:
+    id: str = ""
+    title: str = ""
+    reason: str = ""
+    sourcePhase: str = ""
+    sourceId: str = ""
+
+
+@dataclass
+class ValidatedFindings:
+    findings: list[ValidatedFinding] = field(default_factory=list)
+    discarded: list[DiscardedCandidate] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
 # ── Phase 7A — Automated Severity Prep ───────────────────────────────────
 
 
@@ -1229,11 +1560,66 @@ class SeverityCalibrationFinding:
     conditionAnnotation: ConditionAnnotation = field(default_factory=ConditionAnnotation)
     designVsImpl: DesignVsImpl = field(default_factory=DesignVsImpl)
     calibrationWarnings: list[str] = field(default_factory=list)
+    llmSeverity: str = ""
+    severityReasoning: str = ""
 
 
 @dataclass
 class SeverityCalibration:
     findings: list[SeverityCalibrationFinding] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Phase 7C — Manual Severity Judgment ──────────────────────────────────
+
+
+@dataclass
+class TriagedPoCInfo:
+    file: str = ""
+    command: str = ""
+    expectedOutput: str = ""
+
+
+@dataclass
+class TriagedEconomics:
+    profitable: bool = False
+    capitalRequired: str = ""
+    repeatable: bool = False
+    scalesWithTVL: bool = False
+    notes: str = ""
+
+
+@dataclass
+class TriagedFinding:
+    id: str = ""
+    title: str = ""
+    severity: str = ""
+    confidence: str = ""
+    impactCategory: str = ""
+    access: str = ""
+    privilegedRole: str = ""
+    conditions: str = ""
+    scope: str = ""
+    duration: str = ""
+    recoveryPath: str = ""
+    assumptions: list[str] = field(default_factory=list)
+    chainedWith: list[str] = field(default_factory=list)
+    timingConstraint: str = ""
+    designVsImpl: str = ""
+    platformNotes: str = ""
+    rootCause: str = ""
+    impact: str = ""
+    poc: TriagedPoCInfo = field(default_factory=TriagedPoCInfo)
+    economics: TriagedEconomics = field(default_factory=TriagedEconomics)
+    sourcePhase: str = ""
+    sourceId: str = ""
+
+
+@dataclass
+class TriagedFindings:
+    findings: list[TriagedFinding] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -1267,6 +1653,7 @@ class PreFilledFinding:
     title: str = ""
     severity: str = ""
     confidence: str = ""
+    description: str = ""
     affectedCode: str = ""
     rootCause: str = ""
     attackScenario: str = ""
@@ -1282,6 +1669,91 @@ class ReportPrep:
     preFilled: list[PreFilledFinding] = field(default_factory=list)
     platformTemplate: str = ""
     submissionPreSort: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Phase 8B — Semi-Automated Report Validation ─────────────────────────
+
+
+@dataclass
+class HardeningFlag:
+    assignedId: str = ""
+    flag: str = ""
+    category: str = ""
+    suggestion: str = ""
+
+
+@dataclass
+class CompletenessCheck:
+    assignedId: str = ""
+    missingFields: list[str] = field(default_factory=list)
+    complete: bool = False
+
+
+@dataclass
+class PackagingWarning:
+    assignedId: str = ""
+    mistake: str = ""
+    details: str = ""
+
+
+@dataclass
+class PlatformComplianceCheck:
+    assignedId: str = ""
+    compliant: bool = False
+    issues: list[str] = field(default_factory=list)
+
+
+@dataclass
+class DisputePrep:
+    assignedId: str = ""
+    likelyCounterarguments: list[str] = field(default_factory=list)
+    rebuttalTemplates: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ReportValidation:
+    hardeningFlags: list[HardeningFlag] = field(default_factory=list)
+    completenessChecks: list[CompletenessCheck] = field(default_factory=list)
+    packagingWarnings: list[PackagingWarning] = field(default_factory=list)
+    platformCompliance: list[PlatformComplianceCheck] = field(default_factory=list)
+    disputePrep: list[DisputePrep] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Phase 8C — Manual Report Writing ────────────────────────────────────
+
+
+@dataclass
+class ReportFinding:
+    id: str = ""
+    title: str = ""
+    severity: str = ""
+    confidence: str = ""
+    affectedCode: str = ""
+    rootCause: str = ""
+    attackScenario: str = ""
+    impact: str = ""
+    poc: str = ""
+    recommendation: str = ""
+    platformNotes: str = ""
+    disputeStatus: str = "none"
+    disputeNotes: str = ""
+
+
+@dataclass
+class Report:
+    meta: ReportMeta = field(default_factory=ReportMeta)
+    executiveSummary: str = ""
+    systemOverview: str = ""
+    findings: list[ReportFinding] = field(default_factory=list)
+    informationals: list[str] = field(default_factory=list)
+    submissionOrder: list[str] = field(default_factory=list)
+    platformFormat: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)

@@ -123,6 +123,39 @@ class TestParseForgeTest:
         assert r.passed == 1
         assert r.failed == 1
 
+    def test_gas_report_populated(self):
+        data = {
+            "src/Vault.sol": {
+                "VaultTest": {
+                    "test_results": [
+                        {"test": "test_deposit", "status": "Success", "gas": 45000},
+                        {"test": "test_withdraw", "status": "Success", "gas": 120000},
+                        {"test": "test_skip", "status": "Skipped"},
+                    ]
+                }
+            }
+        }
+        r = parse_forge_test_json(json.dumps(data))
+        assert r.gasReport == {"test_deposit": 45000, "test_withdraw": 120000}
+
+    def test_gas_report_empty_when_no_gas(self):
+        r = parse_forge_test_json(FORGE_TEST_SAMPLE)
+        assert r.gasReport == {}
+
+    def test_gas_report_skips_zero(self):
+        data = {
+            "src/A.sol": {
+                "ATest": {
+                    "test_results": [
+                        {"test": "t1", "status": "Success", "gas": 0},
+                        {"test": "t2", "status": "Success", "gas": 50000},
+                    ]
+                }
+            }
+        }
+        r = parse_forge_test_json(json.dumps(data))
+        assert r.gasReport == {"t2": 50000}
+
 
 # ── hardhat test parser ──────────────────────────────────────────────────
 

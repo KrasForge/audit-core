@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from audit_core.models import AttackTree, AttackTreeNode, RiskCluster, ThreatModel
+from audit_core.models import AttackTree, AttackTreeNode, Hypothesis, RiskCluster, ThreatModel
 from audit_core.runner import log, run, save_raw, which
 
 PHASE = "2.1.4"
@@ -843,6 +843,161 @@ def build_attack_trees(
     return trees
 
 
+# ── LLM-assisted hypothesis generation ──────────────────────────────────────
+
+_HYPOTHESIS_SYSTEM = """\
+You are a smart-contract security researcher.  Given Solidity source code, a \
+protocol fingerprint, and an actor model, generate structured threat \
+hypotheses.  Each hypothesis describes a concrete attack scenario that an \
+auditor should investigate.
+
+Return a JSON array.  Each element has exactly three string fields:
+  "hypothesis" — a one-sentence description of the attack scenario
+  "riskCluster" — the risk area it belongs to (e.g. "access-control", \
+"oracle-manipulation", "reentrancy", "share-price-integrity", …)
+  "testStrategy" — how to verify: "fuzz", "invariant-test", "symbolic", \
+"manual-review", or "unit-test"
+
+Return between 5 and 30 hypotheses depending on the complexity of the code.  \
+Prioritise high-impact scenarios.  Do NOT include markdown fences.\
+"""
+
+
+def _collect_sources(repo: Path, *, max_chars: int = 120_000) -> str:
+    """Concatenate in-scope Solidity source for the LLM prompt."""
+    source_root = _find_source_root(repo)
+    parts: list[str] = []
+    total = 0
+    for sol in sorted(source_root.rglob("*.sol")):
+        # Skip libraries / dependencies
+        if any(p in sol.parts for p in ("node_modules", "lib", "forge-std", "openzeppelin")):
+            continue
+        try:
+            text = sol.read_text(errors="replace")
+        except OSError:
+            continue
+        header = f"// ── {sol.relative_to(repo)} ──\n"
+        if total + len(header) + len(text) > max_chars:
+            break
+        parts.append(header + text)
+        total += len(header) + len(text)
+    return "\n\n".join(parts)
+
+
+def generate_hypotheses_llm(
+    repo: Path,
+    fingerprint: dict,
+    actors: dict | list,
+    existing_hypotheses: list[dict],
+    *,
+    output_dir: Path | None = None,
+) -> list[Hypothesis]:
+    """Generate threat hypotheses via LLM.
+
+    Returns a list of ``Hypothesis`` dataclasses.  On failure, returns an
+    empty list (graceful degradation).
+    """
+    from audit_core.llm import available, complete_json
+
+    if not available():
+        _log("LLM backend not available, skipping hypothesis generation")
+        return []
+
+    source_text = _collect_sources(repo)
+    if not source_text:
+        _log("no Solidity sources found for LLM hypothesis generation")
+        return []
+
+    # Build the user prompt with all available context
+    user_parts = [f"## Solidity Source\n\n{source_text}"]
+
+    if fingerprint:
+        user_parts.append(
+            "## Fingerprint\n\n```json\n"
+            + json.dumps(fingerprint, indent=2)[:8000]
+            + "\n```"
+        )
+
+    if actors:
+        user_parts.append(
+            "## Actors\n\n```json\n"
+            + json.dumps(actors, indent=2)[:4000]
+            + "\n```"
+        )
+
+    if existing_hypotheses:
+        existing_text = "\n".join(
+            f"- {h.get('hypothesis', h) if isinstance(h, dict) else h}"
+            for h in existing_hypotheses[:20]
+        )
+        user_parts.append(
+            f"## Existing Hypotheses (do NOT duplicate these)\n\n{existing_text}"
+        )
+
+    user_prompt = "\n\n".join(user_parts)
+
+    _log("generating threat hypotheses with LLM …")
+
+    try:
+        raw = complete_json(
+            _HYPOTHESIS_SYSTEM,
+            user_prompt,
+            schema={
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "hypothesis": {"type": "string"},
+                        "riskCluster": {"type": "string"},
+                        "testStrategy": {"type": "string"},
+                    },
+                    "required": ["hypothesis", "riskCluster", "testStrategy"],
+                },
+            },
+        )
+    except RuntimeError as exc:
+        _log(f"LLM hypothesis generation failed: {exc}")
+        return []
+
+    # Normalise — the model may return {"hypotheses": [...]} or [...]
+    items: list[dict] = []
+    if isinstance(raw, list):
+        items = raw
+    elif isinstance(raw, dict):
+        for key in ("hypotheses", "items", "results"):
+            if isinstance(raw.get(key), list):
+                items = raw[key]
+                break
+        if not items:
+            items = [raw]
+
+    # Deduplicate against existing hypotheses
+    existing_set = {
+        (h.get("hypothesis", "") if isinstance(h, dict) else "").lower()
+        for h in existing_hypotheses
+    }
+
+    hypotheses: list[Hypothesis] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        h_text = item.get("hypothesis", "").strip()
+        if not h_text or h_text.lower() in existing_set:
+            continue
+        hypotheses.append(Hypothesis(
+            hypothesis=h_text,
+            riskCluster=item.get("riskCluster", ""),
+            testStrategy=item.get("testStrategy", ""),
+        ))
+        existing_set.add(h_text.lower())
+
+    # Persist raw LLM output
+    save_raw(output_dir, "llm-hypotheses", json.dumps(raw, indent=2))
+
+    _log(f"LLM generated {len(hypotheses)} new hypotheses")
+    return hypotheses
+
+
 # ── orchestrator ────────────────────────────────────────────────────────────
 
 def run_threat_tooling(
@@ -853,6 +1008,7 @@ def run_threat_tooling(
     output_dir: Path | None = None,
     skip_tools: bool = False,
     fingerprint: dict | None = None,
+    llm: bool = False,
 ) -> ThreatModel:
     """Phase 2.1.4 — threat modeling tooling.
 
@@ -928,6 +1084,18 @@ def run_threat_tooling(
     if attack_trees:
         result.attackTrees = attack_trees
 
+    # LLM-assisted hypothesis generation
+    llm_hypotheses: list[Hypothesis] = []
+    if llm:
+        actors = existing_tm.get("actors", scope.get("actors", []))
+        llm_hypotheses = generate_hypotheses_llm(
+            repo, fp, actors, existing_tm.get("hypotheses", []),
+            output_dir=tool_dir,
+        )
+        if llm_hypotheses:
+            existing_h = result.hypotheses if isinstance(result.hypotheses, list) else []
+            result.hypotheses = existing_h + llm_hypotheses
+
     # Summary
     active_tools = [k for k, v in tool_outputs.items() if v]
     lines = [
@@ -935,6 +1103,7 @@ def run_threat_tooling(
         "",
         f"New risk clusters from tools: {len(new_clusters)}",
         f"Attack trees generated: {len(attack_trees)}",
+        f"LLM hypotheses generated: {len(llm_hypotheses)}",
         f"Active tools: {', '.join(active_tools) or '(none)'}",
         "",
     ]

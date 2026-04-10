@@ -1,0 +1,22 @@
+{
+  "tool": "",
+  "contractsScanned": 0,
+  "zeroCoverage": [],
+  "lowBranchCoverage": [],
+  "happyPathOnly": [],
+  "reviewTargets": [],
+  "zeroCoverageFunctions": [],
+  "mutationScore": {},
+  "gasSnapshot": {},
+  "summary": {
+    "zeroCoverageCount": 0,
+    "lowBranchCount": 0,
+    "happyPathOnlyCount": 0,
+    "criticalTargets": 0,
+    "highTargets": 0,
+    "zeroCoverageFunctionCount": 0,
+    "mutationScore": null,
+    "gasOutlierCount": 0
+  },
+  "notes": ""
+}

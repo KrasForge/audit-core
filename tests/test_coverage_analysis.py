@@ -428,3 +428,97 @@ class TestRunCoverageAnalysis:
         run_coverage_analysis(tmp_path, {}, {}, output_dir=out, skip_tools=True)
         summary = out / "raw" / "phase-3.3-summary.txt"
         assert summary.exists()
+
+
+# ── happy-path-only → review targets ──────────────────────────────────────
+
+
+class TestHappyPathReviewTargets:
+    def test_happy_path_added_to_targets(self):
+        happy = [{"file": "src/Pool.sol", "statement": 95.0, "branch": 20.0}]
+        targets = prioritise_review_targets([], [], {}, happy)
+        assert len(targets) == 1
+        assert targets[0]["file"] == "src/Pool.sol"
+        assert "happy-path-only" in targets[0]["reason"]
+        assert targets[0]["priority"] == "high"
+
+    def test_happy_path_critical_with_attack_surface(self):
+        happy = [{"file": "src/Vault.sol", "statement": 90.0, "branch": 30.0}]
+        attack_surface = {
+            "attackSurface": [{"target": "src/Vault.sol", "priority": "high"}],
+        }
+        targets = prioritise_review_targets([], [], attack_surface, happy)
+        assert len(targets) == 1
+        assert targets[0]["priority"] == "critical"
+        assert "high-priority target" in targets[0]["reason"]
+
+    def test_happy_path_sensitive_pattern(self):
+        happy = [{"file": "src/TokenVault.sol", "statement": 85.0, "branch": 25.0}]
+        targets = prioritise_review_targets([], [], {}, happy)
+        assert len(targets) == 1
+        assert targets[0]["priority"] == "high"
+        assert "sensitive pattern" in targets[0]["reason"]
+
+    def test_happy_path_deduped_with_zero_coverage(self):
+        zero = ["src/A.sol"]
+        happy = [{"file": "src/A.sol", "statement": 90.0, "branch": 10.0}]
+        targets = prioritise_review_targets(zero, [], {}, happy)
+        # A.sol should only appear once (from zero coverage)
+        files = [t["file"] for t in targets]
+        assert files.count("src/A.sol") == 1
+
+    def test_happy_path_none_backward_compat(self):
+        targets = prioritise_review_targets([], [], {})
+        assert targets == []
+
+    @patch("audit_core.phases.p3_automated_triage.coverage_analysis.run")
+    @patch("audit_core.phases.p3_automated_triage.coverage_analysis.which")
+    def test_happy_path_in_orchestrator_review_targets(self, mock_which, mock_run, tmp_path):
+        mock_which.return_value = True
+        # Pool.sol: stmt=90% branch=20% → happy-path-only candidate
+        sample = "| src/Pool.sol | 90.00% (9/10) | 90.00% (9/10) | 20.00% (1/5) | 90.00% (9/10) |"
+        mock_run.return_value = _completed(stdout=sample)
+
+        result = run_coverage_analysis(tmp_path, {}, {})
+        assert len(result["happyPathOnly"]) == 1
+        # The happy-path file should now appear in review targets
+        target_files = [t["file"] for t in result["reviewTargets"]]
+        assert "src/Pool.sol" in target_files
+
+
+# ── identify_happy_path_only thresholds ──────────────────────────────────
+
+
+class TestHappyPathThresholds:
+    def _records(self, stmt: float, branch: float) -> list[dict]:
+        return [{"file": "A.sol", "line": stmt, "statement": stmt, "branch": branch, "function": 100.0}]
+
+    def test_defaults_match_original_behavior(self):
+        # stmt=90 branch=20 → match with defaults (>80, <40)
+        assert len(identify_happy_path_only(self._records(90.0, 20.0))) == 1
+        # stmt=70 branch=20 → no match (stmt ≤ 80)
+        assert len(identify_happy_path_only(self._records(70.0, 20.0))) == 0
+        # stmt=90 branch=50 → no match (branch ≥ 40)
+        assert len(identify_happy_path_only(self._records(90.0, 50.0))) == 0
+
+    def test_custom_statement_threshold(self):
+        # stmt=65 would fail default (80) but pass custom (60)
+        result = identify_happy_path_only(self._records(65.0, 20.0), statement_threshold=60.0)
+        assert len(result) == 1
+
+    def test_custom_branch_threshold(self):
+        # branch=45 would fail default (<40) but pass custom (<50)
+        result = identify_happy_path_only(self._records(90.0, 45.0), branch_threshold=50.0)
+        assert len(result) == 1
+
+    def test_both_custom_thresholds(self):
+        result = identify_happy_path_only(
+            self._records(55.0, 25.0),
+            statement_threshold=50.0,
+            branch_threshold=30.0,
+        )
+        assert len(result) == 1
+
+    def test_boundary_not_included(self):
+        # Exactly at thresholds — should NOT match (> and < are strict)
+        assert len(identify_happy_path_only(self._records(80.0, 40.0))) == 0

@@ -60,6 +60,8 @@ def parse_forge_test_json(raw: str) -> ExistingSuiteResults:
     except json.JSONDecodeError:
         return results
 
+    gas_entries: dict[str, int] = {}
+
     for _file, suites in data.items():
         if not isinstance(suites, dict):
             continue
@@ -75,15 +77,22 @@ def parse_forge_test_json(raw: str) -> ExistingSuiteResults:
                         continue
                     results.totalTests += 1
                     status = t.get("status", "")
+                    name = t.get("test", "") or t.get("name", "")
                     if status == "Success":
                         results.passed += 1
                     elif status == "Failure":
                         results.failed += 1
-                        name = t.get("test", "") or t.get("name", "")
                         if name:
                             results.failedTests.append(name)
                     elif status == "Skipped":
                         results.skipped += 1
+
+                    gas = t.get("gas", 0)
+                    if name and isinstance(gas, (int, float)) and gas > 0:
+                        gas_entries[name] = int(gas)
+
+    if gas_entries:
+        results.gasReport = gas_entries
 
     return results
 

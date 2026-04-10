@@ -1,0 +1,28 @@
+{
+  "existingSuiteResults": {
+    "framework": "",
+    "totalTests": 0,
+    "passed": 0,
+    "failed": 0,
+    "skipped": 0,
+    "coverage": {},
+    "failedTests": [],
+    "gasReport": {}
+  },
+  "discoveredInvariants": [
+    {
+      "source": "",
+      "property": "",
+      "confidence": "",
+      "category": ""
+    }
+  ],
+  "differentialScaffolds": [
+    {
+      "target": "",
+      "previewFn": "",
+      "executionFn": "",
+      "scaffoldPath": ""
+    }
+  ]
+}

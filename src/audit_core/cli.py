@@ -7,6 +7,8 @@ import json
 import sys
 from pathlib import Path
 
+from audit_core.render import render as _render_md
+
 DEFAULT_OUTPUT_DIR = "audit-output"
 
 
@@ -24,6 +26,17 @@ def _load_json(
             except (json.JSONDecodeError, OSError) as exc:
                 print(f"warning: failed to read {label}: {exc}", file=sys.stderr)
     return {}
+
+
+def _emit(path: Path, data: dict, *, markdown: bool = False) -> None:
+    """Write JSON artifact to *path* and optionally a Markdown sibling."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2))
+    print(json.dumps(data, indent=2))
+    if markdown:
+        md = _render_md(path.name, data)
+        if md:
+            path.with_suffix(".md").write_text(md + "\n")
 
 
 def _cmd_init(args: argparse.Namespace) -> None:
@@ -53,8 +66,7 @@ def _cmd_scope_recon(args: argparse.Namespace) -> None:
 
     out_path = output_dir / "p0_scoping" / "scope.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(scope.to_dict(), indent=2) + "\n")
-    print(json.dumps(scope.to_dict(), indent=2))
+    _emit(out_path, scope.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_provenance_check(args: argparse.Namespace) -> None:
@@ -91,8 +103,7 @@ def _cmd_provenance_check(args: argparse.Namespace) -> None:
 
     out_path = output_dir / "p0_scoping" / "provenance.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(prov.to_dict(), indent=2) + "\n")
-    print(json.dumps(prov.to_dict(), indent=2))
+    _emit(out_path, prov.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_environment_setup(args: argparse.Namespace) -> None:
@@ -104,33 +115,20 @@ def _cmd_environment_setup(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
 
-    # Resolve output dir — look for existing audit-output, else use <repo>/audit-output
     output_dir = args.output_dir
     if output_dir is None:
         output_dir = repo / DEFAULT_OUTPUT_DIR
     output_dir = output_dir.resolve()
 
-    scope: dict = {}
-    scope_path = args.scope or output_dir / "p0_scoping" / "scope.json"
-    if not scope_path.exists():
-        scope_path = repo / "scope.json"
-    if scope_path.exists():
-        try:
-            scope = json.loads(scope_path.read_text())
-        except (json.JSONDecodeError, OSError) as exc:
-            print(f"warning: failed to read scope.json: {exc}", file=sys.stderr)
+    p0_dir = output_dir / "p0_scoping"
 
-    provenance: dict = {}
-    prov_path = args.provenance or output_dir / "p0_scoping" / "provenance.json"
-    if not prov_path.exists():
-        prov_path = repo / "provenance.json"
-    if prov_path.exists():
-        try:
-            provenance = json.loads(prov_path.read_text())
-        except (json.JSONDecodeError, OSError) as exc:
-            print(
-                f"warning: failed to read provenance.json: {exc}", file=sys.stderr
-            )
+    scope = _load_json(
+        args.scope, p0_dir / "scope.json", repo / "scope.json", "scope.json",
+    )
+    provenance = _load_json(
+        args.provenance, p0_dir / "provenance.json",
+        repo / "provenance.json", "provenance.json",
+    )
 
     env = run_environment_setup(
         repo,
@@ -143,8 +141,7 @@ def _cmd_environment_setup(args: argparse.Namespace) -> None:
 
     out_path = output_dir / "p1_fingerprinting" / "environment.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(env.to_dict(), indent=2) + "\n")
-    print(json.dumps(env.to_dict(), indent=2))
+    _emit(out_path, env.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_surface_scan(args: argparse.Namespace) -> None:
@@ -159,28 +156,16 @@ def _cmd_surface_scan(args: argparse.Namespace) -> None:
         output_dir = repo / DEFAULT_OUTPUT_DIR
     output_dir = output_dir.resolve()
 
-    # Load scope.json
-    scope: dict = {}
-    scope_path = args.scope or output_dir / "p0_scoping" / "scope.json"
-    if not scope_path.exists():
-        scope_path = repo / "scope.json"
-    if scope_path.exists():
-        try:
-            scope = json.loads(scope_path.read_text())
-        except (json.JSONDecodeError, OSError) as exc:
-            print(f"warning: failed to read scope.json: {exc}", file=sys.stderr)
+    p0_dir = output_dir / "p0_scoping"
+    p1_dir = output_dir / "p1_fingerprinting"
 
-    # Load environment.json
-    environment: dict = {}
-    env_path = args.environment or output_dir / "p1_fingerprinting" / "environment.json"
-    if env_path.exists():
-        try:
-            environment = json.loads(env_path.read_text())
-        except (json.JSONDecodeError, OSError) as exc:
-            print(
-                f"warning: failed to read environment.json: {exc}",
-                file=sys.stderr,
-            )
+    scope = _load_json(
+        args.scope, p0_dir / "scope.json", repo / "scope.json", "scope.json",
+    )
+    environment = _load_json(
+        args.environment, p1_dir / "environment.json",
+        None, "environment.json",
+    )
 
     fp = run_surface_scan(
         repo,
@@ -192,8 +177,7 @@ def _cmd_surface_scan(args: argparse.Namespace) -> None:
 
     out_path = output_dir / "p1_fingerprinting" / "fingerprint.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(fp.to_dict(), indent=2) + "\n")
-    print(json.dumps(fp.to_dict(), indent=2))
+    _emit(out_path, fp.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_control_plane_scan(args: argparse.Namespace) -> None:
@@ -245,8 +229,7 @@ def _cmd_control_plane_scan(args: argparse.Namespace) -> None:
 
     out_path = output_dir / "p1_fingerprinting" / "actors.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(actors.to_dict(), indent=2) + "\n")
-    print(json.dumps(actors.to_dict(), indent=2))
+    _emit(out_path, actors.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_value_flow_scan(args: argparse.Namespace) -> None:
@@ -295,8 +278,7 @@ def _cmd_value_flow_scan(args: argparse.Namespace) -> None:
 
     out_path = output_dir / "p1_fingerprinting" / "value-flow.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(vf.to_dict(), indent=2) + "\n")
-    print(json.dumps(vf.to_dict(), indent=2))
+    _emit(out_path, vf.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_dependency_scan(args: argparse.Namespace) -> None:
@@ -354,8 +336,7 @@ def _cmd_dependency_scan(args: argparse.Namespace) -> None:
             pass
     fp_data["dependencies"] = [asdict(d) for d in deps]
     fp_path.parent.mkdir(parents=True, exist_ok=True)
-    fp_path.write_text(json.dumps(fp_data, indent=2) + "\n")
-    print(json.dumps([asdict(d) for d in deps], indent=2))
+    _emit(fp_path, fp_data, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_test_scan(args: argparse.Namespace) -> None:
@@ -411,8 +392,7 @@ def _cmd_test_scan(args: argparse.Namespace) -> None:
             pass
     fp_data["testScan"] = asdict(ts)
     fp_path.parent.mkdir(parents=True, exist_ok=True)
-    fp_path.write_text(json.dumps(fp_data, indent=2) + "\n")
-    print(json.dumps(asdict(ts), indent=2))
+    _emit(fp_path, fp_data, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_metadata_fingerprint(args: argparse.Namespace) -> None:
@@ -462,8 +442,7 @@ def _cmd_metadata_fingerprint(args: argparse.Namespace) -> None:
             pass
     fp_data["metadataFingerprints"] = [asdict(f) for f in fps]
     fp_path.parent.mkdir(parents=True, exist_ok=True)
-    fp_path.write_text(json.dumps(fp_data, indent=2) + "\n")
-    print(json.dumps([asdict(f) for f in fps], indent=2))
+    _emit(fp_path, fp_data, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_selector_fingerprint(args: argparse.Namespace) -> None:
@@ -521,8 +500,7 @@ def _cmd_selector_fingerprint(args: argparse.Namespace) -> None:
             pass
     fp_data["selectorFingerprints"] = [asdict(f) for f in sfs]
     fp_path.parent.mkdir(parents=True, exist_ok=True)
-    fp_path.write_text(json.dumps(fp_data, indent=2) + "\n")
-    print(json.dumps([asdict(f) for f in sfs], indent=2))
+    _emit(fp_path, fp_data, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_abi_fingerprint(args: argparse.Namespace) -> None:
@@ -580,8 +558,7 @@ def _cmd_abi_fingerprint(args: argparse.Namespace) -> None:
             pass
     fp_data["abiFingerprints"] = [asdict(f) for f in afs]
     fp_path.parent.mkdir(parents=True, exist_ok=True)
-    fp_path.write_text(json.dumps(fp_data, indent=2) + "\n")
-    print(json.dumps([asdict(f) for f in afs], indent=2))
+    _emit(fp_path, fp_data, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_structural_fingerprint(args: argparse.Namespace) -> None:
@@ -639,8 +616,7 @@ def _cmd_structural_fingerprint(args: argparse.Namespace) -> None:
             pass
     fp_data["structuralFingerprints"] = [asdict(f) for f in sfs]
     fp_path.parent.mkdir(parents=True, exist_ok=True)
-    fp_path.write_text(json.dumps(fp_data, indent=2) + "\n")
-    print(json.dumps([asdict(f) for f in sfs], indent=2))
+    _emit(fp_path, fp_data, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_similarity_fingerprint(args: argparse.Namespace) -> None:
@@ -692,8 +668,7 @@ def _cmd_similarity_fingerprint(args: argparse.Namespace) -> None:
             pass
     fp_data["similarityFingerprints"] = [asdict(f) for f in sfs]
     fp_path.parent.mkdir(parents=True, exist_ok=True)
-    fp_path.write_text(json.dumps(fp_data, indent=2) + "\n")
-    print(json.dumps([asdict(f) for f in sfs], indent=2))
+    _emit(fp_path, fp_data, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_source_level_arch_viz(args: argparse.Namespace) -> None:
@@ -743,8 +718,7 @@ def _cmd_source_level_arch_viz(args: argparse.Namespace) -> None:
 
     viz_path = fp_dir / "visualizations.json"
     viz_path.parent.mkdir(parents=True, exist_ok=True)
-    viz_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(viz_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_storage_layout_viz(args: argparse.Namespace) -> None:
@@ -794,8 +768,7 @@ def _cmd_storage_layout_viz(args: argparse.Namespace) -> None:
 
     viz_path = fp_dir / "visualizations.json"
     viz_path.parent.mkdir(parents=True, exist_ok=True)
-    viz_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(viz_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_bytecode_arch_viz(args: argparse.Namespace) -> None:
@@ -838,8 +811,61 @@ def _cmd_bytecode_arch_viz(args: argparse.Namespace) -> None:
 
     viz_path = fp_dir / "visualizations.json"
     viz_path.parent.mkdir(parents=True, exist_ok=True)
-    viz_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(viz_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+
+
+def _cmd_graph_analysis(args: argparse.Namespace) -> None:
+    from audit_core.phases.p1_fingerprinting.graph_analysis import run_graph_analysis
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    fp_dir = output_dir / "p1_fingerprinting"
+    viz = _load_json(
+        args.visualizations,
+        fp_dir / "visualizations.json",
+        None,
+        "visualizations.json",
+    )
+    scope = _load_json(
+        args.scope,
+        output_dir / "p0_scoping" / "scope.json",
+        repo / "scope.json",
+        "scope.json",
+    )
+    fp = _load_json(
+        args.fingerprint,
+        fp_dir / "fingerprint.json",
+        None,
+        "fingerprint.json",
+    )
+    actors = _load_json(
+        args.actors,
+        fp_dir / "actors.json",
+        None,
+        "actors.json",
+    )
+    attack_surface = _load_json(
+        getattr(args, "attack_surface", None),
+        fp_dir / "attack-surface.json",
+        None,
+        "attack-surface.json",
+    )
+    value_flow = _load_json(
+        getattr(args, "value_flow", None),
+        fp_dir / "value-flow.json",
+        None,
+        "value-flow.json",
+    )
+
+    result = run_graph_analysis(
+        viz, scope, fp, actors, attack_surface, value_flow, output_dir=fp_dir,
+    )
+
+    ga_path = fp_dir / "graph-analysis.json"
+    ga_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(ga_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_hardhat_coverage(args: argparse.Namespace) -> None:
@@ -899,8 +925,7 @@ def _cmd_hardhat_coverage(args: argparse.Namespace) -> None:
             pass
     as_data["testCoverage"] = asdict(result)
     as_path.parent.mkdir(parents=True, exist_ok=True)
-    as_path.write_text(json.dumps(as_data, indent=2) + "\n")
-    print(json.dumps(asdict(result), indent=2))
+    _emit(as_path, as_data, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_forge_coverage(args: argparse.Namespace) -> None:
@@ -960,8 +985,7 @@ def _cmd_forge_coverage(args: argparse.Namespace) -> None:
             pass
     as_data["testCoverage"] = asdict(result)
     as_path.parent.mkdir(parents=True, exist_ok=True)
-    as_path.write_text(json.dumps(as_data, indent=2) + "\n")
-    print(json.dumps(asdict(result), indent=2))
+    _emit(as_path, as_data, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_fingerprinting_questions(args: argparse.Namespace) -> None:
@@ -1010,8 +1034,7 @@ def _cmd_fingerprinting_questions(args: argparse.Namespace) -> None:
     # Write attack-surface.json
     as_path = output_dir / "p1_fingerprinting" / "attack-surface.json"
     as_path.parent.mkdir(parents=True, exist_ok=True)
-    as_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(as_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 # ────────────────────────── Phase 2 handlers ──────────────────────────
@@ -1051,8 +1074,7 @@ def _cmd_trust_boundaries(args: argparse.Namespace) -> None:
     # Merge into existing
     out = existing_tm.copy()
     out.update(result.to_dict())
-    tm_path.write_text(json.dumps(out, indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(tm_path, out, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_boundary_analysis(args: argparse.Namespace) -> None:
@@ -1089,8 +1111,7 @@ def _cmd_boundary_analysis(args: argparse.Namespace) -> None:
     tm_path.parent.mkdir(parents=True, exist_ok=True)
     out = existing_tm.copy()
     out.update(result.to_dict())
-    tm_path.write_text(json.dumps(out, indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(tm_path, out, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_environment_audit(args: argparse.Namespace) -> None:
@@ -1134,8 +1155,7 @@ def _cmd_environment_audit(args: argparse.Namespace) -> None:
     tm_path.parent.mkdir(parents=True, exist_ok=True)
     out = existing_tm.copy()
     out.update(result.to_dict())
-    tm_path.write_text(json.dumps(out, indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(tm_path, out, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_threat_tooling(args: argparse.Namespace) -> None:
@@ -1165,14 +1185,14 @@ def _cmd_threat_tooling(args: argparse.Namespace) -> None:
         output_dir=tm_dir,
         skip_tools=args.skip_tools,
         fingerprint=fingerprint,
+        llm=getattr(args, "llm", False),
     )
 
     tm_path = tm_dir / "threat-model.json"
     tm_path.parent.mkdir(parents=True, exist_ok=True)
     out = existing_tm.copy()
     out.update(result.to_dict())
-    tm_path.write_text(json.dumps(out, indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(tm_path, out, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_review_planning(args: argparse.Namespace) -> None:
@@ -1210,8 +1230,7 @@ def _cmd_review_planning(args: argparse.Namespace) -> None:
     tm_path.parent.mkdir(parents=True, exist_ok=True)
     out = existing_tm.copy()
     out.update(result.to_dict())
-    tm_path.write_text(json.dumps(out, indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(tm_path, out, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_spec_reconstruction(args: argparse.Namespace) -> None:
@@ -1246,19 +1265,18 @@ def _cmd_spec_reconstruction(args: argparse.Namespace) -> None:
         repo, fingerprint, value_flow, actors, attack_surface, existing_tm,
         output_dir=tm_dir,
         skip_tools=args.skip_tools,
+        llm=getattr(args, "llm", False),
     )
 
     # Write threat-model.json
     tm_path = tm_dir / "threat-model.json"
-    tm_path.parent.mkdir(parents=True, exist_ok=True)
     out = existing_tm.copy()
     out.update(tm_result.to_dict())
-    tm_path.write_text(json.dumps(out, indent=2) + "\n")
+    _emit(tm_path, out, markdown=getattr(args, "markdown", False))
 
     # Write invariants.json
     inv_path = tm_dir / "invariants.json"
-    inv_path.write_text(json.dumps(inv_result.to_dict(), indent=2) + "\n")
-    print(json.dumps({"threatModel": tm_result.to_dict(), "invariants": inv_result.to_dict()}, indent=2))
+    _emit(inv_path, inv_result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_threat_outputs(args: argparse.Namespace) -> None:
@@ -1294,8 +1312,7 @@ def _cmd_threat_outputs(args: argparse.Namespace) -> None:
     tm_path.parent.mkdir(parents=True, exist_ok=True)
     out = existing_tm.copy()
     out.update(result.to_dict())
-    tm_path.write_text(json.dumps(out, indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(tm_path, out, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_bytecode_evm_analysis(args: argparse.Namespace) -> None:
@@ -1339,8 +1356,7 @@ def _cmd_bytecode_evm_analysis(args: argparse.Namespace) -> None:
     if result.notes:
         prev_notes = merged.get("notes", "")
         merged["notes"] = f"{prev_notes}; {result.notes}".strip("; ") if prev_notes else result.notes
-    sa_path.write_text(json.dumps(merged, indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(sa_path, merged, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_triage_output(args: argparse.Namespace) -> None:
@@ -1362,8 +1378,7 @@ def _cmd_triage_output(args: argparse.Namespace) -> None:
 
     triage_path = triage_dir / "triage.json"
     triage_path.parent.mkdir(parents=True, exist_ok=True)
-    triage_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(triage_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_fp_classification(args: argparse.Namespace) -> None:
@@ -1400,8 +1415,7 @@ def _cmd_fp_classification(args: argparse.Namespace) -> None:
 
     triage_path = triage_dir / "triage.json"
     triage_path.parent.mkdir(parents=True, exist_ok=True)
-    triage_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(triage_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_cross_referencing(args: argparse.Namespace) -> None:
@@ -1440,20 +1454,23 @@ def _cmd_cross_referencing(args: argparse.Namespace) -> None:
     recon = _load_json(
         args.recon, fp_dir / "recon.json", None, "recon.json",
     )
+    invariants = _load_json(
+        args.invariants, tm_dir / "invariants.json", None, "invariants.json",
+    )
 
     result = run_cross_referencing(
         triage, threat_model, attack_surface, fingerprint,
         repo=repo,
         custom_rules=custom_rules,
         recon=recon,
+        invariants=invariants,
         output_dir=triage_dir,
         skip_tools=args.skip_tools,
     )
 
     triage_path = triage_dir / "triage.json"
     triage_path.parent.mkdir(parents=True, exist_ok=True)
-    triage_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(triage_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_triage_workflow(args: argparse.Namespace) -> None:
@@ -1485,13 +1502,14 @@ def _cmd_triage_workflow(args: argparse.Namespace) -> None:
 
     result = run_triage_workflow(
         static_analysis, threat_model, fingerprint, attack_surface,
+        repo=repo,
         output_dir=triage_dir,
+        llm=getattr(args, "llm", False),
     )
 
     triage_path = triage_dir / "triage.json"
     triage_path.parent.mkdir(parents=True, exist_ok=True)
-    triage_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(triage_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_viz_arch_extraction(args: argparse.Namespace) -> None:
@@ -1520,8 +1538,7 @@ def _cmd_viz_arch_extraction(args: argparse.Namespace) -> None:
 
     viz_path = triage_dir / "visualizations.json"
     viz_path.parent.mkdir(parents=True, exist_ok=True)
-    viz_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(viz_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_standard_static_analyzers(args: argparse.Namespace) -> None:
@@ -1552,12 +1569,12 @@ def _cmd_standard_static_analyzers(args: argparse.Namespace) -> None:
         repo, scope, fingerprint, attack_surface, threat_model,
         output_dir=triage_dir,
         skip_tools=args.skip_tools,
+        llm=getattr(args, "llm", False),
     )
 
     sa_path = triage_dir / "static-analysis.json"
     sa_path.parent.mkdir(parents=True, exist_ok=True)
-    sa_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(sa_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_custom_pattern_matching(args: argparse.Namespace) -> None:
@@ -1595,10 +1612,24 @@ def _cmd_custom_pattern_matching(args: argparse.Namespace) -> None:
         custom_slither_detectors=detectors or None,
     )
 
+    # Merge into existing static-analysis.json if present
     sa_path = triage_dir / "static-analysis.json"
     sa_path.parent.mkdir(parents=True, exist_ok=True)
-    sa_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    existing: dict = {}
+    if sa_path.is_file():
+        try:
+            existing = json.loads(sa_path.read_text())
+        except (json.JSONDecodeError, OSError):
+            pass
+    merged_runs = existing.get("runs", []) + result.to_dict()["runs"]
+    merged_rule_sets = existing.get("customRuleSets", []) + result.to_dict().get("customRuleSets", [])
+    merged = existing.copy()
+    merged["runs"] = merged_runs
+    merged["customRuleSets"] = merged_rule_sets
+    if result.notes:
+        prev_notes = merged.get("notes", "")
+        merged["notes"] = f"{prev_notes}; {result.notes}".strip("; ") if prev_notes else result.notes
+    _emit(sa_path, merged, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_coverage_analysis(args: argparse.Namespace) -> None:
@@ -1628,8 +1659,7 @@ def _cmd_coverage_analysis(args: argparse.Namespace) -> None:
 
     cov_path = triage_dir / "coverage-analysis.json"
     cov_path.parent.mkdir(parents=True, exist_ok=True)
-    cov_path.write_text(json.dumps(result, indent=2) + "\n")
-    print(json.dumps(result, indent=2))
+    _emit(cov_path, result, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_doc_recon(args: argparse.Namespace) -> None:
@@ -1652,12 +1682,12 @@ def _cmd_doc_recon(args: argparse.Namespace) -> None:
         repo, scope, fingerprint,
         output_dir=fp_dir,
         skip_tools=args.skip_tools,
+        llm=getattr(args, "llm", False),
     )
 
     recon_path = fp_dir / "recon.json"
     recon_path.parent.mkdir(parents=True, exist_ok=True)
-    recon_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(recon_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_test_prep(args: argparse.Namespace) -> None:
@@ -1691,8 +1721,7 @@ def _cmd_test_prep(args: argparse.Namespace) -> None:
 
     tp_path = p5_dir / "test-prep.json"
     tp_path.parent.mkdir(parents=True, exist_ok=True)
-    tp_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(tp_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_test_workspace(args: argparse.Namespace) -> None:
@@ -1734,8 +1763,47 @@ def _cmd_test_workspace(args: argparse.Namespace) -> None:
 
     tw_path = p5_dir / "test-workspace.json"
     tw_path.parent.mkdir(parents=True, exist_ok=True)
-    tw_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(tw_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+
+
+def _cmd_test_results(args: argparse.Namespace) -> None:
+    from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (
+        run_manual_dynamic_analysis,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p4_dir = output_dir / "p4_manual_review"
+    p5_dir = output_dir / "p5_dynamic_analysis"
+
+    test_workspace = _load_json(
+        args.test_workspace, p5_dir / "test-workspace.json", None, "test-workspace.json",
+    )
+    findings = _load_json(
+        args.findings, p4_dir / "findings.json", None, "findings.json",
+    )
+    untested = _load_json(
+        args.untested_invariants, p4_dir / "untested-invariants.json",
+        None, "untested-invariants.json",
+    )
+
+    scan_dirs: list[Path] = []
+    if args.scan_dir:
+        scan_dirs.extend(p.resolve() for p in args.scan_dir)
+
+    result = run_manual_dynamic_analysis(
+        repo, test_workspace,
+        findings=findings or None,
+        untested_invariants=untested or None,
+        output_dir=p5_dir,
+        scan_dirs=scan_dirs or None,
+    )
+
+    tr_path = p5_dir / "test-results.json"
+    tr_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(tr_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_exploit_prep(args: argparse.Namespace) -> None:
@@ -1777,12 +1845,16 @@ def _cmd_exploit_prep(args: argparse.Namespace) -> None:
         repo, findings_json, test_results, actors_json, threat_model,
         scope, attack_surface,
         output_dir=p6_dir,
+        fingerprint=_load_json(
+            args.fingerprint if hasattr(args, "fingerprint") and args.fingerprint else None,
+            fp_dir / "fingerprint.json", None, "fingerprint.json",
+        ),
+        llm=getattr(args, "llm", False),
     )
 
     ep_path = p6_dir / "exploit-prep.json"
     ep_path.parent.mkdir(parents=True, exist_ok=True)
-    ep_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(ep_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_exploit_validation(args: argparse.Namespace) -> None:
@@ -1816,8 +1888,36 @@ def _cmd_exploit_validation(args: argparse.Namespace) -> None:
 
     ev_path = p6_dir / "exploit-validation.json"
     ev_path.parent.mkdir(parents=True, exist_ok=True)
-    ev_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(ev_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+
+
+def _cmd_validated_findings(args: argparse.Namespace) -> None:
+    from audit_core.phases.p6_exploit_development.manual_exploit_development import (
+        run_manual_exploit_development,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p6_dir = output_dir / "p6_exploit_development"
+
+    exploit_prep = _load_json(
+        args.exploit_prep, p6_dir / "exploit-prep.json", None, "exploit-prep.json",
+    )
+    exploit_validation = _load_json(
+        args.exploit_validation, p6_dir / "exploit-validation.json",
+        None, "exploit-validation.json",
+    )
+
+    result = run_manual_exploit_development(
+        repo, exploit_prep, exploit_validation,
+        output_dir=p6_dir,
+    )
+
+    vf_path = p6_dir / "validated-findings.json"
+    vf_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(vf_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_severity_prep(args: argparse.Namespace) -> None:
@@ -1856,8 +1956,7 @@ def _cmd_severity_prep(args: argparse.Namespace) -> None:
 
     sp_path = p7_dir / "severity-prep.json"
     sp_path.parent.mkdir(parents=True, exist_ok=True)
-    sp_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(sp_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_severity_calibration(args: argparse.Namespace) -> None:
@@ -1892,12 +1991,56 @@ def _cmd_severity_calibration(args: argparse.Namespace) -> None:
     result = run_semi_automated_calibration(
         repo, severity_prep, validated_findings, threat_model, scope,
         output_dir=p7_dir,
+        llm=getattr(args, "llm", False),
     )
 
     sc_path = p7_dir / "severity-calibration.json"
     sc_path.parent.mkdir(parents=True, exist_ok=True)
-    sc_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(sc_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+
+
+def _cmd_severity_triage(args: argparse.Namespace) -> None:
+    from audit_core.phases.p7_severity_triage.manual_severity_judgment import (
+        run_manual_severity_judgment,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p0_dir = output_dir / "p0_scoping"
+    p2_dir = output_dir / "p2_threat_modeling"
+    p6_dir = output_dir / "p6_exploit_development"
+    p7_dir = output_dir / "p7_severity_triage"
+
+    severity_prep = _load_json(
+        args.severity_prep, p7_dir / "severity-prep.json",
+        None, "severity-prep.json",
+    )
+    severity_calibration = _load_json(
+        args.severity_calibration, p7_dir / "severity-calibration.json",
+        None, "severity-calibration.json",
+    )
+    validated_findings = _load_json(
+        args.validated_findings, p6_dir / "validated-findings.json",
+        None, "validated-findings.json",
+    )
+    threat_model = _load_json(
+        args.threat_model, p2_dir / "threat-model.json", None, "threat-model.json",
+    )
+    scope = _load_json(
+        args.scope, p0_dir / "scope.json", repo / "scope.json", "scope.json",
+    )
+
+    result = run_manual_severity_judgment(
+        repo, severity_prep, severity_calibration, validated_findings,
+        threat_model, scope,
+        output_dir=p7_dir,
+    )
+
+    tf_path = p7_dir / "triaged-findings.json"
+    tf_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(tf_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_report_prep(args: argparse.Namespace) -> None:
@@ -1942,12 +2085,106 @@ def _cmd_report_prep(args: argparse.Namespace) -> None:
     result = run_automated_report_prep(
         repo, triaged_findings, scope, fingerprint, threat_model,
         test_results, validated_findings, output_dir=p8_dir,
+        llm=getattr(args, "llm", False),
     )
 
     rp_path = p8_dir / "report-prep.json"
     rp_path.parent.mkdir(parents=True, exist_ok=True)
-    rp_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(rp_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+
+
+def _cmd_report_validation(args: argparse.Namespace) -> None:
+    from audit_core.phases.p8_reporting.semi_automated_report_validation import (
+        run_semi_automated_report_validation,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p0_dir = output_dir / "p0_scoping"
+    p2_dir = output_dir / "p2_threat_modeling"
+    p7_dir = output_dir / "p7_severity_triage"
+    p8_dir = output_dir / "p8_reporting"
+
+    report_prep = _load_json(
+        args.report_prep, p8_dir / "report-prep.json",
+        None, "report-prep.json",
+    )
+    triaged_findings = _load_json(
+        args.triaged_findings, p7_dir / "triaged-findings.json",
+        None, "triaged-findings.json",
+    )
+    scope = _load_json(
+        args.scope, p0_dir / "scope.json", repo / "scope.json", "scope.json",
+    )
+    threat_model = _load_json(
+        args.threat_model, p2_dir / "threat-model.json",
+        None, "threat-model.json",
+    )
+
+    result = run_semi_automated_report_validation(
+        repo, report_prep, triaged_findings, scope, threat_model,
+        output_dir=p8_dir,
+    )
+
+    rv_path = p8_dir / "report-validation.json"
+    rv_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(rv_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+
+
+def _cmd_report_write(args: argparse.Namespace) -> None:
+    from audit_core.phases.p8_reporting.manual_report_writing import (
+        run_manual_report_writing,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p0_dir = output_dir / "p0_scoping"
+    p1_dir = output_dir / "p1_fingerprinting"
+    p2_dir = output_dir / "p2_threat_modeling"
+    p6_dir = output_dir / "p6_exploit_development"
+    p7_dir = output_dir / "p7_severity_triage"
+    p8_dir = output_dir / "p8_reporting"
+
+    report_prep = _load_json(
+        args.report_prep, p8_dir / "report-prep.json",
+        None, "report-prep.json",
+    )
+    report_validation = _load_json(
+        args.report_validation, p8_dir / "report-validation.json",
+        None, "report-validation.json",
+    )
+    triaged_findings = _load_json(
+        args.triaged_findings, p7_dir / "triaged-findings.json",
+        None, "triaged-findings.json",
+    )
+    validated_findings = _load_json(
+        args.validated_findings, p6_dir / "validated-findings.json",
+        None, "validated-findings.json",
+    )
+    scope = _load_json(
+        args.scope, p0_dir / "scope.json", repo / "scope.json", "scope.json",
+    )
+    fingerprint = _load_json(
+        args.fingerprint, p1_dir / "fingerprint.json",
+        None, "fingerprint.json",
+    )
+    threat_model = _load_json(
+        args.threat_model, p2_dir / "threat-model.json", None, "threat-model.json",
+    )
+
+    result = run_manual_report_writing(
+        repo, report_prep, report_validation, triaged_findings,
+        validated_findings, scope, fingerprint, threat_model,
+        output_dir=p8_dir,
+    )
+
+    rw_path = p8_dir / "report.json"
+    rw_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(rw_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_review_prep(args: argparse.Namespace) -> None:
@@ -1967,8 +2204,7 @@ def _cmd_review_prep(args: argparse.Namespace) -> None:
 
     out_path = p4_dir / "review-prep.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(out_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_review_workspace(args: argparse.Namespace) -> None:
@@ -1986,16 +2222,16 @@ def _cmd_review_workspace(args: argparse.Namespace) -> None:
     p3 = output_dir / "p3_automated_triage"
     p4 = output_dir / "p4_manual_review"
 
-    rp = _load_json(None, p4 / "review-prep.json", None, "review-prep.json")
-    vf = _load_json(None, p1 / "value-flow.json", None, "value-flow.json")
-    inv = _load_json(None, p2 / "invariants.json", None, "invariants.json")
-    prov = _load_json(None, p0 / "provenance.json", None, "provenance.json")
-    tp = _load_json(None, p0 / "target-profile.json", None, "target-profile.json")
-    tm = _load_json(None, p2 / "threat-model.json", None, "threat-model.json")
-    atk = _load_json(None, p1 / "attack-surface.json", None, "attack-surface.json")
-    tri = _load_json(None, p3 / "triage.json", None, "triage.json")
-    act = _load_json(None, p1 / "actors.json", None, "actors.json")
-    cov = _load_json(None, p3 / "coverage-analysis.json", None, "coverage-analysis.json")
+    rp = _load_json(args.review_prep, p4 / "review-prep.json", None, "review-prep.json")
+    vf = _load_json(args.value_flow, p1 / "value-flow.json", None, "value-flow.json")
+    inv = _load_json(args.invariants, p2 / "invariants.json", None, "invariants.json")
+    prov = _load_json(args.provenance, p0 / "provenance.json", None, "provenance.json")
+    tp = _load_json(args.target_profile, p0 / "target-profile.json", None, "target-profile.json")
+    tm = _load_json(args.threat_model, p2 / "threat-model.json", None, "threat-model.json")
+    atk = _load_json(args.attack_surface, p1 / "attack-surface.json", None, "attack-surface.json")
+    tri = _load_json(args.triage, p3 / "triage.json", None, "triage.json")
+    act = _load_json(args.actors, p1 / "actors.json", None, "actors.json")
+    cov = _load_json(args.coverage_analysis, p3 / "coverage-analysis.json", None, "coverage-analysis.json")
 
     result = run_semi_automated_review(
         repo,
@@ -2015,8 +2251,7 @@ def _cmd_review_workspace(args: argparse.Namespace) -> None:
 
     out_path = p4 / "review-workspace.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(out_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_remediation_check(args: argparse.Namespace) -> None:
@@ -2066,14 +2301,17 @@ def _cmd_remediation_check(args: argparse.Namespace) -> None:
 
     out_path = p9_dir / "remediation.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    print(json.dumps(result.to_dict(), indent=2))
+    _emit(out_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="audit-core",
         description="Web3 security automation framework",
+    )
+    parser.add_argument(
+        "--markdown", "--md", action="store_true",
+        help="Write a human-readable Markdown summary next to each JSON artifact",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -2403,6 +2641,26 @@ def main() -> None:
     )
     p_hc.set_defaults(func=_cmd_hardhat_coverage)
 
+    # ── 1.6 doc-recon ────────────────────────────────────────────────
+    p_recon = sub.add_parser(
+        "doc-recon",
+        aliases=["recon"],
+        help="Phase 1.6 — documentation & ecosystem recon → recon.json",
+    )
+    p_recon.add_argument("repo", type=Path, help="Path to the target repository")
+    p_recon.add_argument("--scope", type=Path, default=None)
+    p_recon.add_argument("--fingerprint", type=Path, default=None)
+    p_recon.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_recon.add_argument(
+        "--skip-tools", action="store_true",
+        help="Skip external tools (git-cliff)",
+    )
+    p_recon.add_argument("--llm", action="store_true", default=False, help="Enable LLM spec-drift detection")
+    p_recon.set_defaults(func=_cmd_doc_recon)
+
     # ── 1.7.1 source-level-arch-viz ────────────────────────────────────
     p_slv = sub.add_parser(
         "source-level-viz",
@@ -2464,6 +2722,25 @@ def main() -> None:
         help="Skip external tools (evm-cfg-builder, ethersolve, ghidra-evm, ethersplay)",
     )
     p_bav.set_defaults(func=_cmd_bytecode_arch_viz)
+
+    # ── 1.7.5 graph-analysis ───────────────────────────────────────────
+    p_ga = sub.add_parser(
+        "graph-analysis",
+        aliases=["ga"],
+        help="Phase 1.7.5 — parse graph artifacts, extract structural facts → graph-analysis.json",
+    )
+    p_ga.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ga.add_argument("--scope", type=Path, default=None)
+    p_ga.add_argument("--fingerprint", type=Path, default=None)
+    p_ga.add_argument("--actors", type=Path, default=None)
+    p_ga.add_argument("--attack-surface", type=Path, default=None, dest="attack_surface")
+    p_ga.add_argument("--value-flow", type=Path, default=None, dest="value_flow")
+    p_ga.add_argument("--visualizations", type=Path, default=None)
+    p_ga.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ga.set_defaults(func=_cmd_graph_analysis)
 
     # ── 2.1.1 trust-boundaries ─────────────────────────────────────────
     p_tb = sub.add_parser(
@@ -2540,6 +2817,10 @@ def main() -> None:
         "--skip-tools", action="store_true",
         help="Skip external tools (threagile, pytm, threatspec, scribble, echidna, certoraRun, forge)",
     )
+    p_tt.add_argument(
+        "--llm", action="store_true",
+        help="Enable LLM-assisted threat hypothesis generation (requires LLM_BACKEND env var)",
+    )
     p_tt.set_defaults(func=_cmd_threat_tooling)
 
     # ── 2.2 review-planning ───────────────────────────────────────────
@@ -2583,6 +2864,10 @@ def main() -> None:
         "--skip-tools", action="store_true",
         help="Skip external tools (scribble, bulloak)",
     )
+    p_sr.add_argument(
+        "--llm", action="store_true",
+        help="Enable LLM-assisted invariant extraction (requires LLM_BACKEND env var)",
+    )
     p_sr.set_defaults(func=_cmd_spec_reconstruction)
 
     # ── 2.4 threat-outputs ────────────────────────────────────────────
@@ -2619,6 +2904,10 @@ def main() -> None:
     p_ssa.add_argument(
         "--skip-tools", action="store_true",
         help="Skip external tools (slither, aderyn, wake, solhint, mythril, semgrep)",
+    )
+    p_ssa.add_argument(
+        "--llm", action="store_true",
+        help="Generate custom Semgrep rules via LLM (requires LLM_BACKEND env)",
     )
     p_ssa.set_defaults(func=_cmd_standard_static_analyzers)
 
@@ -2678,6 +2967,10 @@ def main() -> None:
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
+    p_tw.add_argument(
+        "--llm", action="store_true",
+        help="Enable LLM-assisted triage reasoning (requires LLM_BACKEND env var)",
+    )
     p_tw.set_defaults(func=_cmd_triage_workflow)
 
     # ── 3.2.2 cross-referencing ─────────────────────────────────────────
@@ -2693,6 +2986,7 @@ def main() -> None:
     p_xref.add_argument("--attack-surface", type=Path, default=None, dest="attack_surface")
     p_xref.add_argument("--custom-rules", type=Path, default=None, dest="custom_rules")
     p_xref.add_argument("--recon", type=Path, default=None)
+    p_xref.add_argument("--invariants", type=Path, default=None)
     p_xref.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
@@ -2781,25 +3075,6 @@ def main() -> None:
     )
     p_cov.set_defaults(func=_cmd_coverage_analysis)
 
-    # ── 1.6 doc-recon ────────────────────────────────────────────────
-    p_recon = sub.add_parser(
-        "doc-recon",
-        aliases=["recon"],
-        help="Phase 1.6 — documentation & ecosystem recon → recon.json",
-    )
-    p_recon.add_argument("repo", type=Path, help="Path to the target repository")
-    p_recon.add_argument("--scope", type=Path, default=None)
-    p_recon.add_argument("--fingerprint", type=Path, default=None)
-    p_recon.add_argument(
-        "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_recon.add_argument(
-        "--skip-tools", action="store_true",
-        help="Skip external tools (git-cliff)",
-    )
-    p_recon.set_defaults(func=_cmd_doc_recon)
-
     # ── 5A test-prep ───────────────────────────────────────────────
     p_tp = sub.add_parser(
         "test-prep",
@@ -2842,6 +3117,28 @@ def main() -> None:
     )
     p_tw.set_defaults(func=_cmd_test_workspace)
 
+    # ── 5C test-results ──────────────────────────────────────────────
+    p_tr = sub.add_parser(
+        "test-results",
+        aliases=["tr"],
+        help="Phase 5C — manual dynamic analysis → test-results.json",
+    )
+    p_tr.add_argument("repo", type=Path, help="Path to the target repository")
+    p_tr.add_argument("--test-workspace", type=Path, default=None, dest="test_workspace")
+    p_tr.add_argument("--findings", type=Path, default=None)
+    p_tr.add_argument(
+        "--untested-invariants", type=Path, default=None, dest="untested_invariants",
+    )
+    p_tr.add_argument(
+        "--scan-dir", type=Path, action="append", default=None,
+        help="Extra directories to scan for result files (repeatable)",
+    )
+    p_tr.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_tr.set_defaults(func=_cmd_test_results)
+
     # ── 6A exploit-prep ──────────────────────────────────────────────
     p_ep = sub.add_parser(
         "exploit-prep",
@@ -2858,6 +3155,10 @@ def main() -> None:
     p_ep.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ep.add_argument(
+        "--llm", action="store_true",
+        help="Enable LLM-assisted PoC scaffold generation (requires LLM_BACKEND env var)",
     )
     p_ep.set_defaults(func=_cmd_exploit_prep)
 
@@ -2880,6 +3181,21 @@ def main() -> None:
         help="Skip external tools (forge)",
     )
     p_ev.set_defaults(func=_cmd_exploit_validation)
+
+    # ── 6C validated-findings ────────────────────────────────────────────
+    p_vf = sub.add_parser(
+        "validated-findings",
+        aliases=["vfi"],
+        help="Phase 6C — validated findings → validated-findings.json",
+    )
+    p_vf.add_argument("repo", type=Path, help="Path to the target repository")
+    p_vf.add_argument("--exploit-prep", type=Path, default=None, dest="exploit_prep")
+    p_vf.add_argument("--exploit-validation", type=Path, default=None, dest="exploit_validation")
+    p_vf.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_vf.set_defaults(func=_cmd_validated_findings)
 
     # ── 7A severity-prep ─────────────────────────────────────────────
     p_sp = sub.add_parser(
@@ -2913,7 +3229,26 @@ def main() -> None:
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
+    p_sc.add_argument("--llm", action="store_true", default=False, help="Enable LLM severity calibration")
     p_sc.set_defaults(func=_cmd_severity_calibration)
+
+    # ── 7C severity-triage ───────────────────────────────────────────
+    p_st = sub.add_parser(
+        "severity-triage",
+        aliases=["st"],
+        help="Phase 7C — manual severity judgment → triaged-findings.json",
+    )
+    p_st.add_argument("repo", type=Path, help="Path to the target repository")
+    p_st.add_argument("--severity-prep", type=Path, default=None, dest="severity_prep")
+    p_st.add_argument("--severity-calibration", type=Path, default=None, dest="severity_calibration")
+    p_st.add_argument("--validated-findings", type=Path, default=None, dest="validated_findings")
+    p_st.add_argument("--threat-model", type=Path, default=None, dest="threat_model")
+    p_st.add_argument("--scope", type=Path, default=None)
+    p_st.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_st.set_defaults(func=_cmd_severity_triage)
 
     # ── 8A report-prep ───────────────────────────────────────────────
     p_rep = sub.add_parser(
@@ -2932,7 +3267,48 @@ def main() -> None:
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
+    p_rep.add_argument(
+        "--llm", action="store_true",
+        help="Generate report draft sections via LLM (requires LLM_BACKEND env)",
+    )
     p_rep.set_defaults(func=_cmd_report_prep)
+
+    # ── 8B report-validation ─────────────────────────────────────────
+    p_rv = sub.add_parser(
+        "report-validation",
+        aliases=["rv"],
+        help="Phase 8B — semi-automated report validation → report-validation.json",
+    )
+    p_rv.add_argument("repo", type=Path, help="Path to the target repository")
+    p_rv.add_argument("--report-prep", type=Path, default=None, dest="report_prep")
+    p_rv.add_argument("--triaged-findings", type=Path, default=None, dest="triaged_findings")
+    p_rv.add_argument("--scope", type=Path, default=None)
+    p_rv.add_argument("--threat-model", type=Path, default=None, dest="threat_model")
+    p_rv.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_rv.set_defaults(func=_cmd_report_validation)
+
+    # ── 8C report-write ──────────────────────────────────────────────
+    p_rw = sub.add_parser(
+        "report-write",
+        aliases=["rw"],
+        help="Phase 8C — manual report writing → report.json",
+    )
+    p_rw.add_argument("repo", type=Path, help="Path to the target repository")
+    p_rw.add_argument("--report-prep", type=Path, default=None, dest="report_prep")
+    p_rw.add_argument("--report-validation", type=Path, default=None, dest="report_validation")
+    p_rw.add_argument("--triaged-findings", type=Path, default=None, dest="triaged_findings")
+    p_rw.add_argument("--validated-findings", type=Path, default=None, dest="validated_findings")
+    p_rw.add_argument("--scope", type=Path, default=None)
+    p_rw.add_argument("--fingerprint", type=Path, default=None)
+    p_rw.add_argument("--threat-model", type=Path, default=None, dest="threat_model")
+    p_rw.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_rw.set_defaults(func=_cmd_report_write)
 
     # ── 4A review-prep ───────────────────────────────────────────────
     p_rwp = sub.add_parser(
@@ -2958,6 +3334,16 @@ def main() -> None:
         help="Phase 4B — semi-automated review → review-workspace.json",
     )
     p_rws.add_argument("repo", type=Path, help="Path to the target repository")
+    p_rws.add_argument("--review-prep", type=Path, default=None, dest="review_prep")
+    p_rws.add_argument("--value-flow", type=Path, default=None, dest="value_flow")
+    p_rws.add_argument("--invariants", type=Path, default=None)
+    p_rws.add_argument("--threat-model", type=Path, default=None, dest="threat_model")
+    p_rws.add_argument("--attack-surface", type=Path, default=None, dest="attack_surface")
+    p_rws.add_argument("--triage", type=Path, default=None)
+    p_rws.add_argument("--actors", type=Path, default=None)
+    p_rws.add_argument("--provenance", type=Path, default=None)
+    p_rws.add_argument("--target-profile", type=Path, default=None, dest="target_profile")
+    p_rws.add_argument("--coverage-analysis", type=Path, default=None, dest="coverage_analysis")
     p_rws.add_argument(
         "--skip-tools", action="store_true",
         help="Skip external tool invocations",

@@ -1,0 +1,45 @@
+{
+  "transferSites": [
+    {
+      "file": "",
+      "line": 0,
+      "function": "",
+      "transferType": "",
+      "snippet": ""
+    }
+  ],
+  "authSurface": [
+    {
+      "file": "",
+      "function": "",
+      "modifiers": [],
+      "stateVarsWritten": []
+    }
+  ],
+  "cveScan": [
+    {
+      "package": "",
+      "version": "",
+      "cve": "",
+      "severity": "",
+      "description": "",
+      "source": ""
+    }
+  ],
+  "upgradeChecks": [
+    {
+      "tool": "",
+      "passed": false,
+      "findings": []
+    }
+  ],
+  "gasPatterns": [
+    {
+      "file": "",
+      "line": 0,
+      "pattern": "",
+      "snippet": ""
+    }
+  ],
+  "notes": ""
+}

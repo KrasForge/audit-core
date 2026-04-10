@@ -136,6 +136,9 @@ contract Vault {
     types = {s.transferType for s in sites}
     assert "native-transfer" in types
     assert "ERC20-safeTransfer" in types
+    # Gap 3: function name should be populated
+    for s in sites:
+        assert s.function == "withdraw"
 
 
 def test_scan_transfer_py_no_sources(tmp_path: Path) -> None:
@@ -168,6 +171,7 @@ contract P {
 """)
     sites = _scan_transfer_py(tmp_path, [tmp_path / "src"])
     assert any(s.transferType == "low-level-call-value" for s in sites)
+    assert all(s.function == "pay" for s in sites)
 
 
 def test_scan_transfer_detects_transferFrom(tmp_path: Path) -> None:
@@ -180,6 +184,25 @@ contract P {
 """)
     sites = _scan_transfer_py(tmp_path, [tmp_path / "src"])
     assert any(s.transferType == "ERC20-transferFrom" for s in sites)
+    assert all(s.function == "pull" for s in sites)
+
+
+def test_scan_transfer_py_multi_function(tmp_path: Path) -> None:
+    """Transfer sites inside different functions get the correct function name."""
+    _write(tmp_path / "src" / "Multi.sol", """
+contract Multi {
+    function deposit() external {
+        token.transferFrom(msg.sender, address(this), amt);
+    }
+    function withdraw() external {
+        msg.sender.transfer(balance);
+    }
+}
+""")
+    sites = _scan_transfer_py(tmp_path, [tmp_path / "src"])
+    by_func = {s.function: s.transferType for s in sites}
+    assert by_func.get("deposit") == "ERC20-transferFrom"
+    assert by_func.get("withdraw") == "native-transfer"
 
 
 # ── 4A.2 auth surface ────────────────────────────────────────────────────

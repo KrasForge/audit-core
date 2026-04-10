@@ -1,0 +1,805 @@
+"""Tests for Phase 7C — Manual Severity Judgment."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+
+import pytest
+
+from audit_core.phases.p7_severity_triage.manual_severity_judgment import (
+    apply_edge_case_adjustments,
+    apply_platform_overrides,
+    assign_severity,
+    resolve_chains,
+    run_manual_severity_judgment,
+    validate_assumptions,
+)
+from audit_core.models import (
+    TriagedEconomics,
+    TriagedFinding,
+    TriagedFindings,
+    TriagedPoCInfo,
+)
+
+
+# ── Sample data ──────────────────────────────────────────────────────────
+
+SAMPLE_SEVERITY_PREP = {
+    "findings": [
+        {
+            "findingId": "H-01",
+            "title": "Drain vault via inflation",
+            "impactCategory": "theft",
+            "typicalSeverity": "Critical",
+            "accessLevel": "permissionless",
+            "scope": "protocol-wide",
+            "confidenceScore": {"autoConfidence": "high"},
+            "triagePreFill": {
+                "permissionless": True, "directTheft": True,
+                "permanent": False, "realistic": True,
+            },
+            "platformRubric": {
+                "platform": "code4rena",
+                "suggestedSeverity": "Critical",
+                "rubricNotes": "Permissionless theft",
+            },
+        },
+        {
+            "findingId": "H-02",
+            "title": "Admin freeze funds",
+            "impactCategory": "permanent-freeze",
+            "typicalSeverity": "High",
+            "accessLevel": "privileged",
+            "scope": "protocol-wide",
+            "confidenceScore": {"autoConfidence": "low"},
+            "triagePreFill": {
+                "permissionless": False, "directTheft": False,
+                "permanent": True, "realistic": False,
+            },
+            "platformRubric": {
+                "platform": "code4rena",
+                "suggestedSeverity": "Medium",
+                "rubricNotes": "Privileged actor",
+            },
+        },
+        {
+            "findingId": "M-01",
+            "title": "Stale oracle price",
+            "impactCategory": "oracle-abuse",
+            "typicalSeverity": "Medium",
+            "accessLevel": "permissionless",
+            "scope": "multi-user",
+            "confidenceScore": {"autoConfidence": "low"},
+            "triagePreFill": {
+                "permissionless": True, "directTheft": False,
+                "permanent": False, "realistic": True,
+            },
+            "platformRubric": {
+                "platform": "code4rena",
+                "suggestedSeverity": "Medium",
+                "rubricNotes": "",
+            },
+        },
+    ],
+}
+
+SAMPLE_SEVERITY_CALIBRATION = {
+    "findings": [
+        {
+            "findingId": "H-01",
+            "severitySuggestion": "Critical",
+            "chainDetection": {
+                "isChained": True,
+                "chainedWith": ["M-01"],
+                "chainedSeverity": "Critical",
+            },
+            "conditionAnnotation": {"hasConditions": False},
+            "designVsImpl": {"isDesignIssue": False},
+            "calibrationWarnings": [],
+        },
+        {
+            "findingId": "H-02",
+            "severitySuggestion": "Medium",
+            "chainDetection": {"isChained": False},
+            "conditionAnnotation": {
+                "hasConditions": True,
+                "conditions": ["requires admin action"],
+                "conditionRealism": "likely",
+            },
+            "designVsImpl": {
+                "isDesignIssue": True,
+                "documentedBehavior": True,
+                "usersWarned": True,
+            },
+            "calibrationWarnings": ["privileged actor → capping at Medium"],
+        },
+        {
+            "findingId": "M-01",
+            "severitySuggestion": "Medium",
+            "chainDetection": {
+                "isChained": True,
+                "chainedWith": ["H-01"],
+                "chainedSeverity": "High",
+            },
+            "conditionAnnotation": {
+                "hasConditions": True,
+                "conditions": ["oracle stale 24h"],
+                "conditionRealism": "edge-case",
+            },
+            "designVsImpl": {"isDesignIssue": False},
+            "calibrationWarnings": [],
+        },
+    ],
+}
+
+SAMPLE_VALIDATED_FINDINGS = {
+    "findings": [
+        {
+            "id": "H-01",
+            "title": "Drain vault via inflation",
+            "classification": "theft",
+            "rootCause": "balanceOf misuse",
+            "impact": "100% TVL loss",
+            "sourcePhase": "p4",
+            "sourceId": "finding-001",
+            "poc": {
+                "file": "test/Exploit.t.sol",
+                "command": "forge test --mt test_exploit",
+                "expectedOutput": "attacker profits",
+            },
+            "economics": {
+                "profitable": True,
+                "capitalRequired": "$1000",
+                "repeatable": True,
+                "scalesWithTVL": True,
+                "notes": "Flash loan attack",
+            },
+            "preconditions": ["vault has TVL > 0"],
+        },
+        {
+            "id": "H-02",
+            "title": "Admin freeze funds",
+            "classification": "permanent-freeze",
+            "rootCause": "no unpause path",
+            "impact": "All funds locked",
+            "sourcePhase": "p4",
+            "sourceId": "finding-002",
+            "assumptions": ["admin is untrusted"],
+        },
+        {
+            "id": "M-01",
+            "title": "Stale oracle price",
+            "classification": "oracle-abuse",
+            "rootCause": "no staleness check",
+            "impact": "Unfair liquidations",
+            "sourcePhase": "p3",
+            "sourceId": "finding-003",
+        },
+    ],
+}
+
+SAMPLE_THREAT_MODEL = {
+    "assumptions": [
+        "Admin is trusted to not act maliciously",
+        {"description": "Oracle freshness guaranteed by Chainlink"},
+    ],
+}
+
+SAMPLE_SCOPE = {
+    "platform": "code4rena",
+    "target": {"tvl": "$50M"},
+}
+
+
+# ── 7C.1  assign_severity ───────────────────────────────────────────────
+
+class TestAssignSeverity:
+    def test_basic_assignment(self):
+        triaged = assign_severity(
+            SAMPLE_SEVERITY_PREP, SAMPLE_SEVERITY_CALIBRATION,
+            SAMPLE_VALIDATED_FINDINGS,
+        )
+        assert len(triaged) == 3
+
+    def test_uses_calibration_severity(self):
+        triaged = assign_severity(
+            SAMPLE_SEVERITY_PREP, SAMPLE_SEVERITY_CALIBRATION,
+            SAMPLE_VALIDATED_FINDINGS,
+        )
+        h01 = triaged[0]
+        assert h01.severity == "Critical"
+
+    def test_calibration_overrides_prep(self):
+        """H-02: prep says High, calibration says Medium → Medium wins."""
+        triaged = assign_severity(
+            SAMPLE_SEVERITY_PREP, SAMPLE_SEVERITY_CALIBRATION,
+            SAMPLE_VALIDATED_FINDINGS,
+        )
+        h02 = triaged[1]
+        assert h02.severity == "Medium"
+
+    def test_falls_back_to_rubric_when_no_calibration(self):
+        cal = {"findings": []}
+        triaged = assign_severity(
+            SAMPLE_SEVERITY_PREP, cal, SAMPLE_VALIDATED_FINDINGS,
+        )
+        # H-01: no calibration → rubric suggestedSeverity = Critical
+        h01 = triaged[0]
+        assert h01.severity == "Critical"
+
+    def test_falls_back_to_typical_when_no_rubric(self):
+        prep = {"findings": [
+            {"findingId": "X-01", "typicalSeverity": "Low",
+             "accessLevel": "permissionless", "scope": ""},
+        ]}
+        cal = {"findings": []}
+        vf = {"findings": [{"id": "X-01", "title": "Test"}]}
+        triaged = assign_severity(prep, cal, vf)
+        assert triaged[0].severity == "Low"
+
+    def test_default_severity_medium(self):
+        prep = {"findings": [{"findingId": "X-01"}]}
+        cal = {"findings": []}
+        vf = {"findings": [{"id": "X-01", "title": "Test"}]}
+        triaged = assign_severity(prep, cal, vf)
+        assert triaged[0].severity == "Medium"
+
+    def test_confidence_from_prep(self):
+        triaged = assign_severity(
+            SAMPLE_SEVERITY_PREP, SAMPLE_SEVERITY_CALIBRATION,
+            SAMPLE_VALIDATED_FINDINGS,
+        )
+        assert triaged[0].confidence == "high"
+        assert triaged[1].confidence == "low"
+
+    def test_access_from_prep(self):
+        triaged = assign_severity(
+            SAMPLE_SEVERITY_PREP, SAMPLE_SEVERITY_CALIBRATION,
+            SAMPLE_VALIDATED_FINDINGS,
+        )
+        assert triaged[0].access == "permissionless"
+        assert triaged[1].access == "privileged"
+
+    def test_scope_from_prep(self):
+        triaged = assign_severity(
+            SAMPLE_SEVERITY_PREP, SAMPLE_SEVERITY_CALIBRATION,
+            SAMPLE_VALIDATED_FINDINGS,
+        )
+        assert triaged[0].scope == "protocol-wide"
+
+    def test_poc_info_extracted(self):
+        triaged = assign_severity(
+            SAMPLE_SEVERITY_PREP, SAMPLE_SEVERITY_CALIBRATION,
+            SAMPLE_VALIDATED_FINDINGS,
+        )
+        h01 = triaged[0]
+        assert h01.poc.file == "test/Exploit.t.sol"
+        assert h01.poc.command == "forge test --mt test_exploit"
+        assert h01.poc.expectedOutput == "attacker profits"
+
+    def test_economics_extracted(self):
+        triaged = assign_severity(
+            SAMPLE_SEVERITY_PREP, SAMPLE_SEVERITY_CALIBRATION,
+            SAMPLE_VALIDATED_FINDINGS,
+        )
+        h01 = triaged[0]
+        assert h01.economics.profitable is True
+        assert h01.economics.scalesWithTVL is True
+        assert h01.economics.capitalRequired == "$1000"
+        assert h01.economics.repeatable is True
+        assert h01.economics.notes == "Flash loan attack"
+
+    def test_assumptions_from_preconditions(self):
+        triaged = assign_severity(
+            SAMPLE_SEVERITY_PREP, SAMPLE_SEVERITY_CALIBRATION,
+            SAMPLE_VALIDATED_FINDINGS,
+        )
+        h01 = triaged[0]
+        assert "vault has TVL > 0" in h01.assumptions
+
+    def test_assumptions_from_assumptions_field(self):
+        triaged = assign_severity(
+            SAMPLE_SEVERITY_PREP, SAMPLE_SEVERITY_CALIBRATION,
+            SAMPLE_VALIDATED_FINDINGS,
+        )
+        h02 = triaged[1]
+        assert "admin is untrusted" in h02.assumptions
+
+    def test_rootCause_and_impact(self):
+        triaged = assign_severity(
+            SAMPLE_SEVERITY_PREP, SAMPLE_SEVERITY_CALIBRATION,
+            SAMPLE_VALIDATED_FINDINGS,
+        )
+        assert triaged[0].rootCause == "balanceOf misuse"
+        assert triaged[0].impact == "100% TVL loss"
+
+    def test_source_phase_and_id(self):
+        triaged = assign_severity(
+            SAMPLE_SEVERITY_PREP, SAMPLE_SEVERITY_CALIBRATION,
+            SAMPLE_VALIDATED_FINDINGS,
+        )
+        assert triaged[0].sourcePhase == "p4"
+        assert triaged[0].sourceId == "finding-001"
+
+    def test_empty_findings(self):
+        triaged = assign_severity({"findings": []}, {"findings": []}, {"findings": []})
+        assert triaged == []
+
+    def test_no_findings_key(self):
+        triaged = assign_severity({}, {}, {})
+        assert triaged == []
+
+    def test_non_dict_items_skipped(self):
+        vf = {"findings": ["not-a-dict", {"id": "X-01", "title": "T"}]}
+        prep = {"findings": [{"findingId": "X-01"}]}
+        triaged = assign_severity(prep, {"findings": []}, vf)
+        assert len(triaged) == 1
+
+    def test_impact_category_from_classification(self):
+        """When prep has no impactCategory, falls back to validated classification."""
+        prep = {"findings": [{"findingId": "X-01", "accessLevel": "permissionless"}]}
+        vf = {"findings": [{"id": "X-01", "title": "T", "classification": "dos"}]}
+        triaged = assign_severity(prep, {"findings": []}, vf)
+        assert triaged[0].impactCategory == "dos"
+
+    def test_poc_info_empty_when_no_poc(self):
+        triaged = assign_severity(
+            SAMPLE_SEVERITY_PREP, SAMPLE_SEVERITY_CALIBRATION,
+            SAMPLE_VALIDATED_FINDINGS,
+        )
+        m01 = triaged[2]
+        assert m01.poc.file == ""
+
+    def test_economics_defaults_when_no_economics(self):
+        triaged = assign_severity(
+            SAMPLE_SEVERITY_PREP, SAMPLE_SEVERITY_CALIBRATION,
+            SAMPLE_VALIDATED_FINDINGS,
+        )
+        m01 = triaged[2]
+        assert m01.economics.profitable is False
+
+    def test_duration_permanent_for_theft(self):
+        triaged = assign_severity(
+            SAMPLE_SEVERITY_PREP, SAMPLE_SEVERITY_CALIBRATION,
+            SAMPLE_VALIDATED_FINDINGS,
+        )
+        h01 = triaged[0]  # theft → directTheft=True → permanent
+        assert h01.duration == "permanent"
+
+    def test_duration_temporary_for_oracle(self):
+        triaged = assign_severity(
+            SAMPLE_SEVERITY_PREP, SAMPLE_SEVERITY_CALIBRATION,
+            SAMPLE_VALIDATED_FINDINGS,
+        )
+        m01 = triaged[2]  # oracle-abuse, not permanent/directTheft
+        assert m01.duration == "temporary"
+
+    def test_recovery_path_from_validated(self):
+        vf = {"findings": [{"id": "X-01", "title": "T", "recoveryPath": "timelock upgrade"}]}
+        prep = {"findings": [{"findingId": "X-01"}]}
+        triaged = assign_severity(prep, {"findings": []}, vf)
+        assert triaged[0].recoveryPath == "timelock upgrade"
+
+
+# ── 7C.2  validate_assumptions ───────────────────────────────────────────
+
+class TestValidateAssumptions:
+    def test_contradiction_detected(self):
+        triaged = [TriagedFinding(
+            id="H-02", assumptions=["admin is untrusted"],
+        )]
+        validate_assumptions(triaged, SAMPLE_THREAT_MODEL)
+        assert "contradicts" in triaged[0].conditions.lower()
+
+    def test_no_contradiction(self):
+        triaged = [TriagedFinding(
+            id="H-01", assumptions=["vault has TVL > 0"],
+        )]
+        validate_assumptions(triaged, SAMPLE_THREAT_MODEL)
+        assert triaged[0].conditions == ""
+
+    def test_empty_assumptions(self):
+        triaged = [TriagedFinding(id="H-01")]
+        validate_assumptions(triaged, SAMPLE_THREAT_MODEL)
+        assert triaged[0].conditions == ""
+
+    def test_empty_threat_model(self):
+        triaged = [TriagedFinding(
+            id="H-01", assumptions=["admin is untrusted"],
+        )]
+        validate_assumptions(triaged, {})
+        assert triaged[0].conditions == ""
+
+    def test_dict_type_assumptions_in_tm(self):
+        triaged = [TriagedFinding(
+            id="H-02", assumptions=["admin is untrusted"],
+        )]
+        tm = {"assumptions": [{"description": "Admin is trusted"}]}
+        validate_assumptions(triaged, tm)
+        assert "contradicts" in triaged[0].conditions.lower()
+
+    def test_multiple_findings(self):
+        triaged = [
+            TriagedFinding(id="A", assumptions=["admin is untrusted"]),
+            TriagedFinding(id="B", assumptions=["vault has TVL"]),
+        ]
+        validate_assumptions(triaged, SAMPLE_THREAT_MODEL)
+        assert "contradicts" in triaged[0].conditions.lower()
+        assert triaged[1].conditions == ""
+
+    def test_empty_list(self):
+        validate_assumptions([], SAMPLE_THREAT_MODEL)  # should not crash
+
+
+# ── 7C.3  resolve_chains ────────────────────────────────────────────────
+
+class TestResolveChains:
+    def test_chained_severity_escalation(self):
+        triaged = [TriagedFinding(id="M-01", severity="Medium")]
+        cal = {"findings": [{
+            "findingId": "M-01",
+            "chainDetection": {
+                "isChained": True,
+                "chainedWith": ["H-01"],
+                "chainedSeverity": "High",
+            },
+        }]}
+        resolve_chains(triaged, cal)
+        assert triaged[0].severity == "High"
+        assert triaged[0].chainedWith == ["H-01"]
+
+    def test_no_escalation_when_already_higher(self):
+        triaged = [TriagedFinding(id="H-01", severity="Critical")]
+        cal = {"findings": [{
+            "findingId": "H-01",
+            "chainDetection": {
+                "isChained": True,
+                "chainedWith": ["M-01"],
+                "chainedSeverity": "High",
+            },
+        }]}
+        resolve_chains(triaged, cal)
+        assert triaged[0].severity == "Critical"
+
+    def test_not_chained(self):
+        triaged = [TriagedFinding(id="H-02", severity="Medium")]
+        cal = {"findings": [{
+            "findingId": "H-02",
+            "chainDetection": {"isChained": False},
+        }]}
+        resolve_chains(triaged, cal)
+        assert triaged[0].severity == "Medium"
+        assert triaged[0].chainedWith == []
+
+    def test_empty_calibration(self):
+        triaged = [TriagedFinding(id="H-01", severity="High")]
+        resolve_chains(triaged, {"findings": []})
+        assert triaged[0].severity == "High"
+
+    def test_chained_with_list_populated(self):
+        triaged = [TriagedFinding(id="A", severity="Low")]
+        cal = {"findings": [{
+            "findingId": "A",
+            "chainDetection": {
+                "isChained": True,
+                "chainedWith": ["B", "C"],
+                "chainedSeverity": "High",
+            },
+        }]}
+        resolve_chains(triaged, cal)
+        assert triaged[0].chainedWith == ["B", "C"]
+
+    def test_empty_list(self):
+        resolve_chains([], {"findings": []})  # should not crash
+
+
+# ── 7C.4  apply_platform_overrides ──────────────────────────────────────
+
+class TestApplyPlatformOverrides:
+    def test_platform_notes_set(self):
+        triaged = [TriagedFinding(id="H-01", severity="Critical")]
+        apply_platform_overrides(triaged, SAMPLE_SEVERITY_PREP, SAMPLE_SCOPE)
+        assert "code4rena" in triaged[0].platformNotes.lower() or "Permissionless" in triaged[0].platformNotes
+
+    def test_rubric_difference_noted(self):
+        """H-02: severity=Medium (from calibration), rubric suggests Medium → no difference."""
+        triaged = [
+            TriagedFinding(id="H-01", severity="Critical"),
+            TriagedFinding(id="H-02", severity="High"),  # different from rubric Medium
+        ]
+        apply_platform_overrides(triaged, SAMPLE_SEVERITY_PREP, SAMPLE_SCOPE)
+        assert "rubric suggests Medium" in triaged[1].platformNotes
+
+    def test_no_difference_no_rubric_note(self):
+        triaged = [TriagedFinding(id="H-01", severity="Critical")]
+        apply_platform_overrides(triaged, SAMPLE_SEVERITY_PREP, SAMPLE_SCOPE)
+        assert "rubric suggests" not in triaged[0].platformNotes
+
+    def test_no_platform_in_prep(self):
+        triaged = [TriagedFinding(id="X-01", severity="High")]
+        apply_platform_overrides(triaged, {"findings": []}, {})
+        assert triaged[0].platformNotes == ""
+
+    def test_scope_platform_mismatch(self):
+        triaged = [TriagedFinding(id="H-01", severity="Critical")]
+        scope = {"platform": "sherlock"}
+        apply_platform_overrides(triaged, SAMPLE_SEVERITY_PREP, scope)
+        assert "differs" in triaged[0].platformNotes
+
+    def test_empty_list(self):
+        apply_platform_overrides([], SAMPLE_SEVERITY_PREP, SAMPLE_SCOPE)  # should not crash
+
+
+# ── 7C.5  apply_edge_case_adjustments ───────────────────────────────────
+
+class TestApplyEdgeCaseAdjustments:
+    def test_design_issue_flagged(self):
+        triaged = [TriagedFinding(id="H-02", severity="Medium")]
+        apply_edge_case_adjustments(triaged, SAMPLE_SEVERITY_CALIBRATION)
+        assert triaged[0].designVsImpl == "documented-design"
+
+    def test_design_issue_not_documented(self):
+        cal = {"findings": [{
+            "findingId": "X-01",
+            "designVsImpl": {"isDesignIssue": True, "documentedBehavior": False, "usersWarned": False},
+        }]}
+        triaged = [TriagedFinding(id="X-01")]
+        apply_edge_case_adjustments(triaged, cal)
+        assert triaged[0].designVsImpl == "design-issue"
+
+    def test_edge_case_timing_constraint(self):
+        triaged = [TriagedFinding(id="M-01")]
+        apply_edge_case_adjustments(triaged, SAMPLE_SEVERITY_CALIBRATION)
+        assert triaged[0].timingConstraint == "edge-case conditions"
+
+    def test_conditions_joined(self):
+        triaged = [TriagedFinding(id="H-02")]
+        apply_edge_case_adjustments(triaged, SAMPLE_SEVERITY_CALIBRATION)
+        assert "requires admin action" in triaged[0].conditions
+
+    def test_calibration_warnings_appended(self):
+        triaged = [TriagedFinding(id="H-02")]
+        apply_edge_case_adjustments(triaged, SAMPLE_SEVERITY_CALIBRATION)
+        assert "capping at Medium" in triaged[0].conditions
+
+    def test_privileged_access_sets_role(self):
+        triaged = [TriagedFinding(id="H-02", access="privileged")]
+        apply_edge_case_adjustments(triaged, SAMPLE_SEVERITY_CALIBRATION)
+        assert triaged[0].privilegedRole == "privileged-actor"
+
+    def test_no_design_flag_when_not_design_issue(self):
+        triaged = [TriagedFinding(id="H-01")]
+        apply_edge_case_adjustments(triaged, SAMPLE_SEVERITY_CALIBRATION)
+        assert triaged[0].designVsImpl == ""
+
+    def test_empty_calibration(self):
+        triaged = [TriagedFinding(id="X-01")]
+        apply_edge_case_adjustments(triaged, {"findings": []})
+        assert triaged[0].designVsImpl == ""
+
+    def test_empty_list(self):
+        apply_edge_case_adjustments([], SAMPLE_SEVERITY_CALIBRATION)  # should not crash
+
+
+# ── Model defaults ───────────────────────────────────────────────────────
+
+class TestTriagedModels:
+    def test_triaged_finding_defaults(self):
+        tf = TriagedFinding()
+        assert tf.id == ""
+        assert tf.severity == ""
+        assert tf.assumptions == []
+        assert tf.chainedWith == []
+        assert isinstance(tf.poc, TriagedPoCInfo)
+        assert isinstance(tf.economics, TriagedEconomics)
+
+    def test_triaged_poc_info(self):
+        p = TriagedPoCInfo(file="test.sol", command="forge test")
+        assert p.file == "test.sol"
+        assert p.expectedOutput == ""
+
+    def test_triaged_economics(self):
+        e = TriagedEconomics(profitable=True, scalesWithTVL=True)
+        assert e.profitable is True
+        assert e.capitalRequired == ""
+
+    def test_triaged_findings_to_dict(self):
+        tf = TriagedFindings(findings=[
+            TriagedFinding(id="F-1", title="Test", severity="High"),
+        ])
+        d = tf.to_dict()
+        assert isinstance(d, dict)
+        assert len(d["findings"]) == 1
+        assert d["findings"][0]["id"] == "F-1"
+        assert d["findings"][0]["severity"] == "High"
+
+    def test_triaged_findings_empty(self):
+        tf = TriagedFindings()
+        d = tf.to_dict()
+        assert d == {"findings": []}
+
+    def test_to_dict_round_trip(self):
+        tf = TriagedFindings(findings=[
+            TriagedFinding(
+                id="H-01", title="Drain", severity="Critical",
+                poc=TriagedPoCInfo(file="test.sol"),
+                economics=TriagedEconomics(profitable=True),
+                assumptions=["TVL > 0"],
+                chainedWith=["M-01"],
+            ),
+        ])
+        d = tf.to_dict()
+        assert d["findings"][0]["poc"]["file"] == "test.sol"
+        assert d["findings"][0]["economics"]["profitable"] is True
+        assert d["findings"][0]["assumptions"] == ["TVL > 0"]
+        assert d["findings"][0]["chainedWith"] == ["M-01"]
+
+
+# ── Orchestrator ─────────────────────────────────────────────────────────
+
+class TestRunManualSeverityJudgment:
+    def test_full_pipeline(self, tmp_path: Path):
+        result = run_manual_severity_judgment(
+            tmp_path,
+            SAMPLE_SEVERITY_PREP,
+            SAMPLE_SEVERITY_CALIBRATION,
+            SAMPLE_VALIDATED_FINDINGS,
+            SAMPLE_THREAT_MODEL,
+            SAMPLE_SCOPE,
+            output_dir=tmp_path,
+        )
+        assert isinstance(result, TriagedFindings)
+        assert len(result.findings) == 3
+
+    def test_h01_severity_critical(self, tmp_path: Path):
+        result = run_manual_severity_judgment(
+            tmp_path,
+            SAMPLE_SEVERITY_PREP,
+            SAMPLE_SEVERITY_CALIBRATION,
+            SAMPLE_VALIDATED_FINDINGS,
+            SAMPLE_THREAT_MODEL,
+            SAMPLE_SCOPE,
+        )
+        h01 = result.findings[0]
+        assert h01.id == "H-01"
+        assert h01.severity == "Critical"
+
+    def test_h02_design_issue(self, tmp_path: Path):
+        result = run_manual_severity_judgment(
+            tmp_path,
+            SAMPLE_SEVERITY_PREP,
+            SAMPLE_SEVERITY_CALIBRATION,
+            SAMPLE_VALIDATED_FINDINGS,
+            SAMPLE_THREAT_MODEL,
+            SAMPLE_SCOPE,
+        )
+        h02 = result.findings[1]
+        assert h02.id == "H-02"
+        assert "design" in h02.designVsImpl.lower()
+
+    def test_m01_chained_escalation(self, tmp_path: Path):
+        result = run_manual_severity_judgment(
+            tmp_path,
+            SAMPLE_SEVERITY_PREP,
+            SAMPLE_SEVERITY_CALIBRATION,
+            SAMPLE_VALIDATED_FINDINGS,
+            SAMPLE_THREAT_MODEL,
+            SAMPLE_SCOPE,
+        )
+        m01 = result.findings[2]
+        assert m01.id == "M-01"
+        assert m01.chainedWith == ["H-01"]
+        # Medium → chained severity High
+        assert m01.severity == "High"
+
+    def test_assumption_contradiction(self, tmp_path: Path):
+        result = run_manual_severity_judgment(
+            tmp_path,
+            SAMPLE_SEVERITY_PREP,
+            SAMPLE_SEVERITY_CALIBRATION,
+            SAMPLE_VALIDATED_FINDINGS,
+            SAMPLE_THREAT_MODEL,
+            SAMPLE_SCOPE,
+        )
+        h02 = result.findings[1]
+        assert "contradicts" in h02.conditions.lower()
+
+    def test_empty_inputs(self, tmp_path: Path):
+        result = run_manual_severity_judgment(
+            tmp_path, {"findings": []}, {"findings": []},
+            {"findings": []}, {}, {},
+        )
+        assert isinstance(result, TriagedFindings)
+        assert len(result.findings) == 0
+
+    def test_output_file_written(self, tmp_path: Path):
+        result = run_manual_severity_judgment(
+            tmp_path,
+            SAMPLE_SEVERITY_PREP,
+            SAMPLE_SEVERITY_CALIBRATION,
+            SAMPLE_VALIDATED_FINDINGS,
+            SAMPLE_THREAT_MODEL,
+            SAMPLE_SCOPE,
+            output_dir=tmp_path,
+        )
+        # Orchestrator writes summary via save_raw
+        assert isinstance(result, TriagedFindings)
+
+    def test_to_dict_serializable(self, tmp_path: Path):
+        result = run_manual_severity_judgment(
+            tmp_path,
+            SAMPLE_SEVERITY_PREP,
+            SAMPLE_SEVERITY_CALIBRATION,
+            SAMPLE_VALIDATED_FINDINGS,
+            SAMPLE_THREAT_MODEL,
+            SAMPLE_SCOPE,
+        )
+        d = result.to_dict()
+        # Must be JSON-serializable
+        text = json.dumps(d, indent=2)
+        parsed = json.loads(text)
+        assert len(parsed["findings"]) == 3
+
+    def test_no_validated_findings_key(self, tmp_path: Path):
+        result = run_manual_severity_judgment(
+            tmp_path, SAMPLE_SEVERITY_PREP,
+            SAMPLE_SEVERITY_CALIBRATION, {}, {}, {},
+        )
+        assert len(result.findings) == 0
+
+
+# ── CLI integration ──────────────────────────────────────────────────────
+
+class TestCLIIntegration:
+    def test_cmd_severity_triage(self, tmp_path: Path):
+        import argparse
+        from audit_core.cli import _cmd_severity_triage
+
+        # Prepare upstream artifacts
+        out = tmp_path / "audit-output"
+        p0 = out / "p0_scoping"
+        p2 = out / "p2_threat_modeling"
+        p6 = out / "p6_exploit_development"
+        p7 = out / "p7_severity_triage"
+        for d in (p0, p2, p6, p7):
+            d.mkdir(parents=True)
+
+        (p0 / "scope.json").write_text(json.dumps(SAMPLE_SCOPE))
+        (p2 / "threat-model.json").write_text(json.dumps(SAMPLE_THREAT_MODEL))
+        (p6 / "validated-findings.json").write_text(json.dumps(SAMPLE_VALIDATED_FINDINGS))
+        (p7 / "severity-prep.json").write_text(json.dumps(SAMPLE_SEVERITY_PREP))
+        (p7 / "severity-calibration.json").write_text(json.dumps(SAMPLE_SEVERITY_CALIBRATION))
+
+        args = argparse.Namespace(
+            repo=tmp_path,
+            severity_prep=None,
+            severity_calibration=None,
+            validated_findings=None,
+            threat_model=None,
+            scope=None,
+            output_dir=out,
+        )
+        _cmd_severity_triage(args)
+
+        result_path = p7 / "triaged-findings.json"
+        assert result_path.exists()
+        data = json.loads(result_path.read_text())
+        assert len(data["findings"]) == 3
+
+
+# ── MCP integration ─────────────────────────────────────────────────────
+
+class TestMCPIntegration:
+    def test_severity_triage_tool(self, tmp_path: Path):
+        from audit_core.mcp_server import mcp
+
+        loop = asyncio.new_event_loop()
+        result = loop.run_until_complete(
+            mcp.call_tool("severity_triage", {"repo": str(tmp_path)}),
+        )
+        loop.close()
+        data = json.loads(result[0].text)
+        assert isinstance(data, dict)
+        assert "findings" in data

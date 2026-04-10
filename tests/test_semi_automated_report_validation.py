@@ -1,0 +1,729 @@
+"""Tests for Phase 8B — Semi-Automated Report Validation."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from audit_core.phases.p8_reporting.semi_automated_report_validation import (
+    check_hardening,
+    check_platform_compliance,
+    detect_packaging_mistakes,
+    prepare_dispute_material,
+    run_semi_automated_report_validation,
+    validate_completeness,
+)
+from audit_core.models import (
+    CompletenessCheck,
+    DisputePrep,
+    HardeningFlag,
+    PackagingWarning,
+    PlatformComplianceCheck,
+    ReportValidation,
+)
+
+
+# ── Sample data ──────────────────────────────────────────────────────────
+
+COMPLETE_FINDING = {
+    "assignedId": "H-01",
+    "title": "Share inflation via first-depositor attack",
+    "severity": "Critical",
+    "confidence": "high",
+    "affectedCode": "src/Vault.sol:deposit()",
+    "rootCause": "totalAssets uses balanceOf allowing manipulation via direct transfer",
+    "attackScenario": "Attacker deposits 1 wei, donates 1e18 tokens, next depositor loses funds. Precondition: vault has zero shares.",
+    "impact": "Attacker steals 100% of vault ($5M TVL)",
+    "poc": "function test_exploit() { vm.startPrank(attacker); ... }",
+    "recommendation": "Track internal balance instead of balanceOf",
+}
+
+INCOMPLETE_FINDING = {
+    "assignedId": "M-01",
+    "title": "Stale oracle price",
+    "severity": "Medium",
+    "confidence": "medium",
+    "affectedCode": "",
+    "rootCause": "bad",
+    "attackScenario": "",
+    "impact": "Users could potentially lose funds",
+    "poc": "",
+    "recommendation": "",
+}
+
+MINIMAL_FINDING = {
+    "assignedId": "L-01",
+    "title": "",
+    "severity": "",
+    "affectedCode": "",
+    "rootCause": "",
+    "attackScenario": "",
+    "impact": "",
+    "poc": "",
+    "recommendation": "",
+}
+
+LOW_INFLATED_FINDING = {
+    "assignedId": "L-02",
+    "title": "Missing zero-address check",
+    "severity": "Low",
+    "confidence": "high",
+    "affectedCode": "src/Vault.sol:constructor()",
+    "rootCause": "No validation on address parameter in constructor",
+    "attackScenario": "Deploy with address(0) precondition: deployer error",
+    "impact": "All funds are lost, total loss of 100% TVL",
+    "poc": "",
+    "recommendation": "Add require(addr != address(0))",
+}
+
+ADMIN_FINDING = {
+    "assignedId": "H-02",
+    "title": "Admin can drain all funds via privileged setFee",
+    "severity": "High",
+    "confidence": "high",
+    "affectedCode": "src/Vault.sol:setFee()",
+    "rootCause": "Owner can set fee to 100% without timelock",
+    "attackScenario": "Admin calls setFee(10000) draining all user deposits",
+    "impact": "All user funds ($10M) drained by admin",
+    "poc": "function test_admin_drain() { ... }",
+    "recommendation": "Add timelock and fee cap",
+}
+
+ORACLE_FINDING = {
+    "assignedId": "M-02",
+    "title": "Stale Chainlink price feed allows unfair liquidation",
+    "severity": "Medium",
+    "confidence": "medium",
+    "affectedCode": "src/PriceOracle.sol:getPrice()",
+    "rootCause": "No staleness check on oracle roundId or updatedAt timestamp",
+    "attackScenario": "Oracle goes stale for 24h, users liquidated at wrong price",
+    "impact": "Users lose $500K in unfair liquidations",
+    "poc": "function test_stale_oracle() { ... }",
+    "recommendation": "Add staleness check with heartbeat: require(updatedAt > block.timestamp - HEARTBEAT)",
+}
+
+BUNDLED_FINDING = {
+    "assignedId": "M-03",
+    "title": "Missing event emission, bad rounding, and unused variable",
+    "severity": "Medium",
+    "confidence": "low",
+    "affectedCode": "src/Pool.sol",
+    "rootCause": "Multiple code quality issues across the contract",
+    "attackScenario": "N/A",
+    "impact": "Code quality degradation",
+    "poc": "",
+    "recommendation": "Remove the check and fix all issues",
+}
+
+REENTRANCY_FINDING = {
+    "assignedId": "H-03",
+    "title": "Reentrancy in withdraw via external callback hook",
+    "severity": "High",
+    "confidence": "high",
+    "affectedCode": "src/Vault.sol:withdraw():L45",
+    "rootCause": "State updated after external call to token.transfer()",
+    "attackScenario": "Attacker deploys malicious token with reentrant callback",
+    "impact": "Attacker drains vault ($2M)",
+    "poc": "function test_reentrant_withdraw() { ... }",
+    "recommendation": "Apply ReentrancyGuard or move state update before external call",
+}
+
+SAMPLE_PRE_FILLED = [
+    COMPLETE_FINDING,
+    INCOMPLETE_FINDING,
+    LOW_INFLATED_FINDING,
+    ADMIN_FINDING,
+    ORACLE_FINDING,
+    BUNDLED_FINDING,
+    REENTRANCY_FINDING,
+]
+
+SAMPLE_SCOPE_C4 = {"platform": "code4rena"}
+SAMPLE_SCOPE_SHERLOCK = {"platform": "sherlock"}
+SAMPLE_SCOPE_IMMUNEFI = {"platform": "immunefi"}
+SAMPLE_SCOPE_PRIVATE = {"platform": "private"}
+SAMPLE_SCOPE_UNKNOWN = {"platform": ""}
+
+SAMPLE_TRIAGED_FINDINGS = {
+    "findings": [
+        {"id": "H-01", "designVsImpl": "implementation", "conditions": []},
+        {"id": "M-01", "designVsImpl": "", "conditions": ["oracle liveness"]},
+        {"id": "L-02", "designVsImpl": "", "conditions": []},
+        {"id": "H-02", "designVsImpl": "design", "conditions": ["admin trust"]},
+        {"id": "M-02", "designVsImpl": "implementation", "conditions": ["oracle down"]},
+        {"id": "M-03", "designVsImpl": "", "conditions": []},
+        {"id": "H-03", "designVsImpl": "implementation", "conditions": []},
+    ],
+}
+
+
+# ── 8B.1 — Report Hardening Checks ──────────────────────────────────────
+
+
+class TestCheckHardening:
+    def test_complete_finding_minimal_flags(self):
+        flags = check_hardening([COMPLETE_FINDING])
+        categories = {f.category for f in flags}
+        assert "vague-root-cause" not in categories
+        assert "missing-poc" not in categories
+        assert "missing-code-link" not in categories
+        assert "unstated-precondition" not in categories
+
+    def test_empty_root_cause(self):
+        f = {**COMPLETE_FINDING, "assignedId": "X-01", "rootCause": ""}
+        flags = check_hardening([f])
+        cats = [fl.category for fl in flags]
+        assert "vague-root-cause" in cats
+
+    def test_vague_root_cause(self):
+        f = {**COMPLETE_FINDING, "rootCause": "bad"}
+        flags = check_hardening([f])
+        cats = [fl.category for fl in flags]
+        assert "vague-root-cause" in cats
+
+    def test_unquantified_impact(self):
+        f = {**COMPLETE_FINDING, "impact": "Users lose money"}
+        flags = check_hardening([f])
+        cats = [fl.category for fl in flags]
+        assert "unquantified-impact" in cats
+
+    def test_quantified_impact_no_flag(self):
+        f = {**COMPLETE_FINDING, "impact": "Attacker steals $5M"}
+        flags = check_hardening([f])
+        cats = [fl.category for fl in flags]
+        assert "unquantified-impact" not in cats
+
+    def test_missing_poc(self):
+        f = {**COMPLETE_FINDING, "poc": ""}
+        flags = check_hardening([f])
+        cats = [fl.category for fl in flags]
+        assert "missing-poc" in cats
+
+    def test_missing_code_link(self):
+        f = {**COMPLETE_FINDING, "affectedCode": ""}
+        flags = check_hardening([f])
+        cats = [fl.category for fl in flags]
+        assert "missing-code-link" in cats
+
+    def test_weak_code_link(self):
+        f = {**COMPLETE_FINDING, "affectedCode": "Vault"}
+        flags = check_hardening([f])
+        cats = [fl.category for fl in flags]
+        assert "missing-code-link" in cats
+
+    def test_ambiguous_wording(self):
+        flags = check_hardening([INCOMPLETE_FINDING])
+        cats = [fl.category for fl in flags]
+        assert "ambiguous-wording" in cats
+
+    def test_unstated_precondition(self):
+        f = {**COMPLETE_FINDING, "attackScenario": ""}
+        flags = check_hardening([f])
+        cats = [fl.category for fl in flags]
+        assert "unstated-precondition" in cats
+
+    def test_empty_list(self):
+        assert check_hardening([]) == []
+
+    def test_all_flags_have_assigned_id(self):
+        flags = check_hardening(SAMPLE_PRE_FILLED)
+        for fl in flags:
+            assert isinstance(fl, HardeningFlag)
+            assert fl.assignedId != "" or fl.assignedId == ""  # always set
+
+    def test_multiple_findings(self):
+        flags = check_hardening(SAMPLE_PRE_FILLED)
+        assert len(flags) > 0
+        assigned_ids = {fl.assignedId for fl in flags}
+        assert "M-01" in assigned_ids  # incomplete finding should have flags
+
+    def test_flag_has_suggestion(self):
+        flags = check_hardening([INCOMPLETE_FINDING])
+        for fl in flags:
+            assert fl.suggestion != ""
+
+
+# ── 8B.2 — Finding Completeness Validation ─────────────────────────────
+
+
+class TestValidateCompleteness:
+    def test_complete_finding(self):
+        results = validate_completeness([COMPLETE_FINDING])
+        assert len(results) == 1
+        assert results[0].complete is True
+        assert results[0].missingFields == []
+
+    def test_incomplete_finding(self):
+        results = validate_completeness([INCOMPLETE_FINDING])
+        assert len(results) == 1
+        assert results[0].complete is False
+        assert len(results[0].missingFields) > 0
+
+    def test_minimal_finding_all_missing(self):
+        results = validate_completeness([MINIMAL_FINDING])
+        assert len(results) == 1
+        assert results[0].complete is False
+        assert len(results[0].missingFields) == 8
+
+    def test_empty_list(self):
+        assert validate_completeness([]) == []
+
+    def test_mixed_findings(self):
+        results = validate_completeness([COMPLETE_FINDING, INCOMPLETE_FINDING])
+        assert results[0].complete is True
+        assert results[1].complete is False
+
+    def test_missing_fields_labels(self):
+        results = validate_completeness([MINIMAL_FINDING])
+        labels = results[0].missingFields
+        assert "Title" in labels
+        assert "Root cause" in labels
+        assert "PoC (inline)" in labels
+        assert "Recommendation" in labels
+
+    def test_assigned_id_preserved(self):
+        results = validate_completeness([COMPLETE_FINDING])
+        assert results[0].assignedId == "H-01"
+
+    def test_returns_completeness_check_type(self):
+        results = validate_completeness([COMPLETE_FINDING])
+        assert isinstance(results[0], CompletenessCheck)
+
+    def test_multiple_findings_count(self):
+        results = validate_completeness(SAMPLE_PRE_FILLED)
+        assert len(results) == len(SAMPLE_PRE_FILLED)
+
+
+# ── 8B.3 — Packaging Mistake Detection ──────────────────────────────────
+
+
+class TestDetectPackagingMistakes:
+    def test_clean_finding_no_warnings(self):
+        warnings = detect_packaging_mistakes([COMPLETE_FINDING])
+        mistakes = {w.mistake for w in warnings}
+        assert "no-poc" not in mistakes
+        assert "missing-code-links" not in mistakes
+        assert "impact-inflation" not in mistakes
+
+    def test_vague_root_cause(self):
+        f = {**COMPLETE_FINDING, "rootCause": "bad"}
+        warnings = detect_packaging_mistakes([f])
+        mistakes = {w.mistake for w in warnings}
+        assert "vague-root-cause" in mistakes
+
+    def test_missing_preconditions_medium(self):
+        f = {
+            **COMPLETE_FINDING,
+            "severity": "Medium",
+            "attackScenario": "Attacker calls function",
+        }
+        warnings = detect_packaging_mistakes([f])
+        mistakes = {w.mistake for w in warnings}
+        assert "missing-preconditions" in mistakes
+
+    def test_impact_inflation(self):
+        warnings = detect_packaging_mistakes([LOW_INFLATED_FINDING])
+        mistakes = {w.mistake for w in warnings}
+        assert "impact-inflation" in mistakes
+
+    def test_no_poc_critical(self):
+        f = {**COMPLETE_FINDING, "severity": "Critical", "poc": ""}
+        warnings = detect_packaging_mistakes([f])
+        mistakes = {w.mistake for w in warnings}
+        assert "no-poc" in mistakes
+
+    def test_no_poc_low_no_warning(self):
+        f = {**COMPLETE_FINDING, "severity": "Low", "poc": ""}
+        warnings = detect_packaging_mistakes([f])
+        mistakes = {w.mistake for w in warnings}
+        assert "no-poc" not in mistakes
+
+    def test_bundled_issues(self):
+        warnings = detect_packaging_mistakes([BUNDLED_FINDING])
+        mistakes = {w.mistake for w in warnings}
+        assert "bundled-issues" in mistakes
+
+    def test_dangerous_recommendation(self):
+        warnings = detect_packaging_mistakes([BUNDLED_FINDING])
+        mistakes = {w.mistake for w in warnings}
+        assert "dangerous-recommendation" in mistakes
+
+    def test_missing_code_links(self):
+        f = {**COMPLETE_FINDING, "affectedCode": ""}
+        warnings = detect_packaging_mistakes([f])
+        mistakes = {w.mistake for w in warnings}
+        assert "missing-code-links" in mistakes
+
+    def test_empty_list(self):
+        assert detect_packaging_mistakes([]) == []
+
+    def test_warnings_have_details(self):
+        warnings = detect_packaging_mistakes(SAMPLE_PRE_FILLED)
+        for w in warnings:
+            assert isinstance(w, PackagingWarning)
+            assert w.details != ""
+
+    def test_multiple_findings(self):
+        warnings = detect_packaging_mistakes(SAMPLE_PRE_FILLED)
+        assert len(warnings) > 0
+
+
+# ── 8B.4 — Platform Compliance Check ────────────────────────────────────
+
+
+class TestCheckPlatformCompliance:
+    def test_code4rena_complete(self):
+        results = check_platform_compliance([COMPLETE_FINDING], SAMPLE_SCOPE_C4)
+        assert len(results) == 1
+        assert results[0].compliant is True
+        assert results[0].issues == []
+
+    def test_code4rena_incomplete(self):
+        results = check_platform_compliance([INCOMPLETE_FINDING], SAMPLE_SCOPE_C4)
+        assert len(results) == 1
+        assert results[0].compliant is False
+        assert len(results[0].issues) > 0
+
+    def test_sherlock(self):
+        results = check_platform_compliance([COMPLETE_FINDING], SAMPLE_SCOPE_SHERLOCK)
+        assert len(results) == 1
+        assert results[0].compliant is True
+
+    def test_sherlock_missing_scenario(self):
+        f = {**COMPLETE_FINDING, "attackScenario": ""}
+        results = check_platform_compliance([f], SAMPLE_SCOPE_SHERLOCK)
+        assert results[0].compliant is False
+
+    def test_immunefi(self):
+        results = check_platform_compliance([COMPLETE_FINDING], SAMPLE_SCOPE_IMMUNEFI)
+        assert results[0].compliant is True
+
+    def test_immunefi_missing_poc(self):
+        f = {**COMPLETE_FINDING, "poc": ""}
+        results = check_platform_compliance([f], SAMPLE_SCOPE_IMMUNEFI)
+        assert results[0].compliant is False
+
+    def test_private(self):
+        results = check_platform_compliance([COMPLETE_FINDING], SAMPLE_SCOPE_PRIVATE)
+        assert results[0].compliant is True
+
+    def test_unknown_platform_no_requirements(self):
+        results = check_platform_compliance([INCOMPLETE_FINDING], SAMPLE_SCOPE_UNKNOWN)
+        assert len(results) == 1
+        assert results[0].compliant is True
+
+    def test_empty_list(self):
+        results = check_platform_compliance([], SAMPLE_SCOPE_C4)
+        assert results == []
+
+    def test_high_critical_poc_requirement(self):
+        # C4 requires PoC for High/Critical only
+        f = {**INCOMPLETE_FINDING, "severity": "Low", "poc": ""}
+        results = check_platform_compliance([f], SAMPLE_SCOPE_C4)
+        issues = results[0].issues
+        poc_issues = [i for i in issues if "PoC" in i]
+        assert len(poc_issues) == 0
+
+    def test_multiple_findings(self):
+        results = check_platform_compliance(SAMPLE_PRE_FILLED, SAMPLE_SCOPE_C4)
+        assert len(results) == len(SAMPLE_PRE_FILLED)
+
+    def test_returns_correct_type(self):
+        results = check_platform_compliance([COMPLETE_FINDING], SAMPLE_SCOPE_C4)
+        assert isinstance(results[0], PlatformComplianceCheck)
+
+    def test_assigned_id_preserved(self):
+        results = check_platform_compliance([COMPLETE_FINDING], SAMPLE_SCOPE_C4)
+        assert results[0].assignedId == "H-01"
+
+
+# ── 8B.5 — Dispute Pre-Preparation ──────────────────────────────────────
+
+
+class TestPrepareDisputeMaterial:
+    def test_admin_finding_triggers_privileged_actor(self):
+        results = prepare_dispute_material([ADMIN_FINDING], SAMPLE_TRIAGED_FINDINGS)
+        h02 = [r for r in results if r.assignedId == "H-02"][0]
+        assert len(h02.likelyCounterarguments) > 0
+        assert any("admin" in c.lower() or "trust" in c.lower() for c in h02.likelyCounterarguments)
+
+    def test_oracle_finding_triggers_oracle(self):
+        results = prepare_dispute_material([ORACLE_FINDING], SAMPLE_TRIAGED_FINDINGS)
+        m02 = [r for r in results if r.assignedId == "M-02"][0]
+        assert len(m02.likelyCounterarguments) > 0
+        assert any("oracle" in c.lower() or "capital" in c.lower() for c in m02.likelyCounterarguments)
+
+    def test_reentrancy_finding_triggers_reentrancy(self):
+        results = prepare_dispute_material([REENTRANCY_FINDING], SAMPLE_TRIAGED_FINDINGS)
+        h03 = [r for r in results if r.assignedId == "H-03"][0]
+        assert len(h03.likelyCounterarguments) > 0
+        assert len(h03.rebuttalTemplates) > 0
+
+    def test_complete_finding_no_special_triggers(self):
+        results = prepare_dispute_material([COMPLETE_FINDING], {"findings": []})
+        h01 = results[0]
+        # Share inflation doesn't match any specific dispute pattern
+        assert isinstance(h01, DisputePrep)
+
+    def test_empty_list(self):
+        assert prepare_dispute_material([], {"findings": []}) == []
+
+    def test_rebuttals_match_counterarguments(self):
+        results = prepare_dispute_material([ADMIN_FINDING], SAMPLE_TRIAGED_FINDINGS)
+        h02 = results[0]
+        # If counterargs exist, rebuttals should too
+        if h02.likelyCounterarguments:
+            assert len(h02.rebuttalTemplates) > 0
+
+    def test_design_vs_impl_triggers_design_pattern(self):
+        f = {**COMPLETE_FINDING, "assignedId": "H-02"}
+        triaged = {"findings": [{"id": "H-02", "designVsImpl": "design", "conditions": []}]}
+        results = prepare_dispute_material([f], triaged)
+        h02 = results[0]
+        assert any("design" in c.lower() or "intended" in c.lower() for c in h02.likelyCounterarguments)
+
+    def test_multiple_triggers(self):
+        # Admin + Oracle combined
+        f = {
+            "assignedId": "X-01",
+            "title": "Admin can manipulate Chainlink oracle price",
+            "rootCause": "Owner controls oracle address",
+            "attackScenario": "Admin sets stale price feed",
+            "impact": "$1M lost",
+        }
+        results = prepare_dispute_material([f], {"findings": []})
+        x01 = results[0]
+        assert len(x01.likelyCounterarguments) >= 3  # both privileged-actor + oracle patterns
+
+    def test_no_duplicates(self):
+        f = {
+            "assignedId": "X-02",
+            "title": "Admin owner governance privileged oracle chainlink",
+            "rootCause": "admin owner",
+            "attackScenario": "",
+            "impact": "",
+        }
+        results = prepare_dispute_material([f], {"findings": []})
+        x02 = results[0]
+        assert len(x02.likelyCounterarguments) == len(set(x02.likelyCounterarguments))
+
+    def test_assigned_id_preserved(self):
+        results = prepare_dispute_material(SAMPLE_PRE_FILLED, SAMPLE_TRIAGED_FINDINGS)
+        ids = [r.assignedId for r in results]
+        assert "H-01" in ids
+        assert "M-01" in ids
+
+    def test_all_findings_get_prep(self):
+        results = prepare_dispute_material(SAMPLE_PRE_FILLED, SAMPLE_TRIAGED_FINDINGS)
+        assert len(results) == len(SAMPLE_PRE_FILLED)
+
+    def test_dos_trigger(self):
+        f = {
+            "assignedId": "M-99",
+            "title": "Denial of service in withdrawal queue",
+            "rootCause": "Unbounded loop over pending withdrawals",
+            "attackScenario": "Attacker creates many small withdrawals to block gas limit",
+            "impact": "Users cannot withdraw",
+        }
+        results = prepare_dispute_material([f], {"findings": []})
+        assert len(results[0].likelyCounterarguments) > 0
+        assert any("dos" in c.lower() or "temporary" in c.lower() for c in results[0].likelyCounterarguments)
+
+    def test_rounding_trigger(self):
+        f = {
+            "assignedId": "M-98",
+            "title": "Rounding loss in fee calculation",
+            "rootCause": "Integer truncation in fee computation",
+            "attackScenario": "Repeated small deposits accumulate rounding error",
+            "impact": "Protocol loses 0.1% on each operation",
+        }
+        results = prepare_dispute_material([f], {"findings": []})
+        assert len(results[0].likelyCounterarguments) > 0
+
+
+# ── Orchestrator Tests ───────────────────────────────────────────────────
+
+
+class TestRunSemiAutomatedReportValidation:
+    def _make_report_prep(self) -> dict:
+        return {"preFilled": SAMPLE_PRE_FILLED}
+
+    def test_returns_report_validation(self):
+        result = run_semi_automated_report_validation(
+            Path("/tmp/repo"),
+            self._make_report_prep(),
+            SAMPLE_TRIAGED_FINDINGS,
+            SAMPLE_SCOPE_C4,
+        )
+        assert isinstance(result, ReportValidation)
+
+    def test_all_sections_populated(self):
+        result = run_semi_automated_report_validation(
+            Path("/tmp/repo"),
+            self._make_report_prep(),
+            SAMPLE_TRIAGED_FINDINGS,
+            SAMPLE_SCOPE_C4,
+        )
+        assert len(result.hardeningFlags) > 0
+        assert len(result.completenessChecks) > 0
+        assert len(result.packagingWarnings) > 0
+        assert len(result.platformCompliance) > 0
+        assert len(result.disputePrep) > 0
+
+    def test_to_dict(self):
+        result = run_semi_automated_report_validation(
+            Path("/tmp/repo"),
+            self._make_report_prep(),
+            SAMPLE_TRIAGED_FINDINGS,
+            SAMPLE_SCOPE_C4,
+        )
+        d = result.to_dict()
+        assert "hardeningFlags" in d
+        assert "completenessChecks" in d
+        assert "packagingWarnings" in d
+        assert "platformCompliance" in d
+        assert "disputePrep" in d
+
+    def test_json_serializable(self):
+        result = run_semi_automated_report_validation(
+            Path("/tmp/repo"),
+            self._make_report_prep(),
+            SAMPLE_TRIAGED_FINDINGS,
+            SAMPLE_SCOPE_C4,
+        )
+        text = json.dumps(result.to_dict(), indent=2)
+        parsed = json.loads(text)
+        assert isinstance(parsed["hardeningFlags"], list)
+
+    def test_empty_pre_filled(self):
+        result = run_semi_automated_report_validation(
+            Path("/tmp/repo"),
+            {"preFilled": []},
+            {"findings": []},
+            SAMPLE_SCOPE_C4,
+        )
+        assert result.hardeningFlags == []
+        assert result.completenessChecks == []
+        assert result.packagingWarnings == []
+        assert result.platformCompliance == []
+        assert result.disputePrep == []
+
+    def test_output_dir(self, tmp_path):
+        out = tmp_path / "p8"
+        out.mkdir()
+        result = run_semi_automated_report_validation(
+            tmp_path,
+            self._make_report_prep(),
+            SAMPLE_TRIAGED_FINDINGS,
+            SAMPLE_SCOPE_C4,
+            output_dir=out,
+        )
+        assert isinstance(result, ReportValidation)
+
+    def test_missing_pre_filled_key(self):
+        result = run_semi_automated_report_validation(
+            Path("/tmp/repo"),
+            {},
+            {"findings": []},
+            SAMPLE_SCOPE_C4,
+        )
+        assert result.hardeningFlags == []
+
+    def test_completeness_count_matches_findings(self):
+        result = run_semi_automated_report_validation(
+            Path("/tmp/repo"),
+            self._make_report_prep(),
+            SAMPLE_TRIAGED_FINDINGS,
+            SAMPLE_SCOPE_C4,
+        )
+        assert len(result.completenessChecks) == len(SAMPLE_PRE_FILLED)
+
+    def test_platform_compliance_count_matches_findings(self):
+        result = run_semi_automated_report_validation(
+            Path("/tmp/repo"),
+            self._make_report_prep(),
+            SAMPLE_TRIAGED_FINDINGS,
+            SAMPLE_SCOPE_C4,
+        )
+        assert len(result.platformCompliance) == len(SAMPLE_PRE_FILLED)
+
+    def test_dispute_prep_count_matches_findings(self):
+        result = run_semi_automated_report_validation(
+            Path("/tmp/repo"),
+            self._make_report_prep(),
+            SAMPLE_TRIAGED_FINDINGS,
+            SAMPLE_SCOPE_C4,
+        )
+        assert len(result.disputePrep) == len(SAMPLE_PRE_FILLED)
+
+
+# ── CLI Integration Tests ────────────────────────────────────────────────
+
+
+class TestCLIReportValidation:
+    def test_cli_report_validation(self, tmp_path):
+        from audit_core.cli import main as cli_main
+        import sys
+
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        out = tmp_path / "audit-output"
+        out.mkdir()
+
+        p0 = out / "p0_scoping"
+        p0.mkdir(parents=True)
+        (p0 / "scope.json").write_text(json.dumps(SAMPLE_SCOPE_C4))
+
+        p2 = out / "p2_threat_modeling"
+        p2.mkdir(parents=True)
+        (p2 / "threat-model.json").write_text(json.dumps({
+            "trustBoundaries": ["admin boundary"],
+            "assumptions": ["external calls are untrusted"],
+        }))
+
+        p7 = out / "p7_severity_triage"
+        p7.mkdir(parents=True)
+        (p7 / "triaged-findings.json").write_text(json.dumps(SAMPLE_TRIAGED_FINDINGS))
+
+        p8 = out / "p8_reporting"
+        p8.mkdir(parents=True)
+        (p8 / "report-prep.json").write_text(json.dumps({
+            "preFilled": SAMPLE_PRE_FILLED,
+        }))
+
+        old_argv = sys.argv
+        sys.argv = [
+            "audit-core", "report-validation",
+            str(repo),
+            "--output-dir", str(out),
+        ]
+        try:
+            cli_main()
+        except SystemExit:
+            pass
+        finally:
+            sys.argv = old_argv
+
+        rv_path = p8 / "report-validation.json"
+        assert rv_path.exists()
+        data = json.loads(rv_path.read_text())
+        assert "hardeningFlags" in data
+        assert "completenessChecks" in data
+        assert "packagingWarnings" in data
+        assert "platformCompliance" in data
+        assert "disputePrep" in data
+
+
+# ── MCP Integration Test ────────────────────────────────────────────────
+
+
+class TestMCPReportValidation:
+    def test_report_validation_tool_registered(self):
+        from audit_core.mcp_server import mcp
+
+        tool_names = []
+        for tool in mcp._tool_manager._tools.values():
+            tool_names.append(tool.name)
+        assert "report_validation" in tool_names

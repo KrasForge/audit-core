@@ -1,51 +1,24 @@
 {
-  "dependencies": [
-    {
-      "name": "",
-      "version": "",
-      "type": "",
-      "activatedBugFamilies": []
-    }
+  "dependencies": [],
+  "asyncBoundaries": [
+    { "pattern": "", "files": [] }
   ],
-  "asyncBoundaries": [],
-  "lifecycle": {
-    "states": [],
-    "transitions": [],
-    "skipRisks": []
-  },
-  "timingDeps": {
-    "timestampUsage": [],
-    "blockNumberUsage": [],
-    "deadlines": [],
-    "durations": [],
-    "relativeVsAbsolute": ""
-  },
+  "lifecycle": [
+    { "state": "", "entryFunctions": [], "exitFunctions": [] }
+  ],
+  "timingDeps": [
+    { "pattern": "", "files": [] }
+  ],
   "invariants": [],
-  "errorHandling": {
-    "revertCascading": "",
-    "silentFailures": [],
-    "partialExecution": "",
-    "defaultValues": [],
-    "fallbackBehavior": ""
-  },
-  "encodingRisks": {
-    "abiEncode": false,
-    "abiEncodePacked": false,
-    "customSerialization": false,
-    "bridgePayloads": false,
-    "multicallData": false,
-    "signatureEncoding": ""
-  },
-  "attackSurface": {
-    "externalEntryPoints": [],
-    "valueMoverFunctions": [],
-    "highComplexityPaths": [],
-    "crossBoundaryPaths": [],
-    "crossAsyncPaths": [],
-    "precisionSensitivePaths": [],
-    "externalDataTrustPaths": [],
-    "ranked": []
-  },
+  "errorHandling": [
+    { "pattern": "", "files": [] }
+  ],
+  "encodingRisks": [
+    { "pattern": "", "files": [] }
+  ],
+  "attackSurface": [
+    { "target": "", "priority": "", "rationale": "" }
+  ],
   "testCoverage": {
     "zeroCoverage": [],
     "lowBranchCoverage": [],
@@ -53,9 +26,6 @@
     "untestedPrivilegedFunctions": [],
     "adversarialTestsExist": false
   },
-  "topRiskContracts": [
-    { "contract": "", "reason": "" }
-  ],
-  "topHypothesis": "",
-  "leastLikelyBugs": []
+  "questionsAnswered": 0,
+  "gaps": []
 }

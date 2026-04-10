@@ -1,0 +1,393 @@
+"""
+Phase 8C — Manual Report Writing
+
+Auditor-driven report assembly using 8A prep and 8B validation:
+  8C.1 — Executive Summary & System Overview  (meta, scope, architecture)
+  8C.2 — Finding Prose Polishing              (pre-filled → polished findings)
+  8C.3 — Platform-Specific Formatting         (adapt format per platform)
+  8C.4 — Submission Ordering                  (timing-aware ordering)
+  8C.5 — Dispute Annotation                   (pre-attach dispute material)
+
+→ writes ``report.json``
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from audit_core.models import (
+    Report,
+    ReportFinding,
+    ReportMeta,
+)
+from audit_core.runner import log, save_raw
+
+PHASE = "8C"
+
+
+def _log(msg: str) -> None:
+    log(PHASE, msg)
+
+
+# ── 8C.1  Executive Summary & System Overview ───────────────────────────
+
+
+def compose_executive_summary(
+    report_prep: dict,
+    triaged_findings: dict,
+    fingerprint: dict,
+    threat_model: dict,
+) -> tuple[ReportMeta, str, str]:
+    """8C.1 — Build meta, executive summary, and system overview."""
+    # ── Meta (carry from 8A) ──
+    meta_raw = report_prep.get("meta") or {}
+    meta = ReportMeta(
+        commitHash=meta_raw.get("commitHash", ""),
+        platform=meta_raw.get("platform", ""),
+        scope=meta_raw.get("scope", ""),
+        auditor=meta_raw.get("auditor", ""),
+        date=meta_raw.get("date", ""),
+        toolsUsed=meta_raw.get("toolsUsed") or [],
+        methodology=meta_raw.get("methodology", ""),
+    )
+
+    # ── Severity distribution for exec summary ──
+    findings_list: list[dict] = triaged_findings.get("findings") or []
+    severity_counts: dict[str, int] = {}
+    for f in findings_list:
+        sev = (f.get("severity") or "Unknown").capitalize()
+        severity_counts[sev] = severity_counts.get(sev, 0) + 1
+
+    total = len(findings_list)
+    dist_parts: list[str] = []
+    for sev in ["Critical", "High", "Medium", "Low", "Informational"]:
+        cnt = severity_counts.get(sev, 0)
+        if cnt:
+            dist_parts.append(f"{cnt} {sev}")
+
+    dist_text = ", ".join(dist_parts) if dist_parts else "no findings"
+
+    # ── Risk themes ──
+    risk_themes: set[str] = set()
+    for f in findings_list:
+        cat = (f.get("impactCategory") or f.get("classification") or "").strip()
+        if cat:
+            risk_themes.add(cat)
+    themes_text = ", ".join(sorted(risk_themes)) if risk_themes else "N/A"
+
+    exec_summary = (
+        f"Audit of {meta.scope or 'target protocol'} "
+        f"at commit {meta.commitHash[:8] + '...' if len(meta.commitHash) > 8 else meta.commitHash or 'N/A'}. "
+        f"Identified {total} finding(s): {dist_text}. "
+        f"Key risk themes: {themes_text}."
+    )
+
+    # ── System overview from fingerprint + threat model ──
+    arch = fingerprint.get("architecture") or fingerprint.get("category") or ""
+    trust = ""
+    boundaries = threat_model.get("trustBoundaries") or []
+    if boundaries:
+        boundary_names = []
+        for b in boundaries[:5]:
+            if isinstance(b, dict):
+                boundary_names.append(b.get("name") or b.get("boundary") or "")
+            elif isinstance(b, str):
+                boundary_names.append(b)
+        trust = "Trust boundaries: " + ", ".join(n for n in boundary_names if n)
+
+    deps = fingerprint.get("dependencies") or []
+    dep_text = ""
+    if deps:
+        dep_names = []
+        for d in deps[:5]:
+            if isinstance(d, dict):
+                dep_names.append(d.get("name") or d.get("package") or "")
+            elif isinstance(d, str):
+                dep_names.append(d)
+        dep_text = "Key dependencies: " + ", ".join(n for n in dep_names if n)
+
+    overview_parts = [p for p in [arch, trust, dep_text] if p]
+    system_overview = ". ".join(overview_parts) + "." if overview_parts else ""
+
+    _log("composed executive summary and system overview")
+    return meta, exec_summary, system_overview
+
+
+# ── 8C.2  Finding Prose Polishing ────────────────────────────────────────
+
+
+def polish_findings(
+    report_prep: dict,
+    report_validation: dict,
+) -> list[ReportFinding]:
+    """8C.2 — Convert pre-filled findings into polished ReportFinding objects."""
+    pre_filled: list[dict] = report_prep.get("preFilled") or []
+
+    # Build lookup of hardening flags and completeness for annotations
+    hardening_by_id: dict[str, list[str]] = {}
+    for flag in report_validation.get("hardeningFlags") or []:
+        aid = flag.get("assignedId", "")
+        hardening_by_id.setdefault(aid, []).append(flag.get("suggestion", ""))
+
+    completeness_by_id: dict[str, list[str]] = {}
+    for check in report_validation.get("completenessChecks") or []:
+        aid = check.get("assignedId", "")
+        missing = check.get("missingFields") or []
+        if missing:
+            completeness_by_id[aid] = missing
+
+    results: list[ReportFinding] = []
+    for f in pre_filled:
+        aid = f.get("assignedId", "")
+
+        # Build platform notes from any unresolved hardening suggestions
+        notes_parts: list[str] = []
+        for suggestion in hardening_by_id.get(aid, []):
+            if suggestion:
+                notes_parts.append(suggestion)
+
+        # If missing fields, note them
+        missing = completeness_by_id.get(aid, [])
+        if missing:
+            notes_parts.append(f"Missing fields: {', '.join(missing)}")
+
+        results.append(ReportFinding(
+            id=aid,
+            title=f.get("title", ""),
+            severity=f.get("severity", ""),
+            confidence=f.get("confidence", ""),
+            affectedCode=f.get("affectedCode", ""),
+            rootCause=f.get("rootCause", ""),
+            attackScenario=f.get("attackScenario", ""),
+            impact=f.get("impact", ""),
+            poc=f.get("poc", ""),
+            recommendation=f.get("recommendation", ""),
+            platformNotes="; ".join(notes_parts) if notes_parts else "",
+            disputeStatus="none",
+            disputeNotes="",
+        ))
+
+    _log(f"polished {len(results)} findings")
+    return results
+
+
+# ── 8C.3  Platform-Specific Formatting ──────────────────────────────────
+
+_PLATFORM_FORMATS: dict[str, str] = {
+    "code4rena": "markdown-c4",
+    "c4": "markdown-c4",
+    "cantina": "markdown-c4",
+    "sherlock": "markdown-sherlock",
+    "immunefi": "impact-first-immunefi",
+    "private": "pdf-private",
+}
+
+_DEFAULT_FORMAT = "markdown-generic"
+
+
+def apply_platform_format(
+    findings: list[ReportFinding],
+    scope: dict,
+) -> tuple[list[ReportFinding], str]:
+    """8C.3 — Apply platform-specific formatting rules."""
+    platform = (scope.get("platform") or "").lower().strip()
+    fmt = _PLATFORM_FORMATS.get(platform, _DEFAULT_FORMAT)
+
+    for f in findings:
+        notes: list[str] = []
+        if f.platformNotes:
+            notes.append(f.platformNotes)
+
+        if platform in ("code4rena", "c4", "cantina"):
+            # C4/Cantina require inline PoC for High/Critical
+            sev = (f.severity or "").lower()
+            if sev in ("critical", "high") and not f.poc:
+                notes.append("[C4] Missing required inline PoC for High/Critical")
+        elif platform == "sherlock":
+            if not f.attackScenario:
+                notes.append("[Sherlock] Missing required detailed attack scenario")
+        elif platform == "immunefi":
+            if not f.poc:
+                notes.append("[Immunefi] Missing required working PoC")
+            if not f.impact or "$" not in f.impact:
+                notes.append("[Immunefi] Impact should lead with dollar amount at risk")
+
+        f.platformNotes = "; ".join(notes) if notes else f.platformNotes
+
+    _log(f"applied platform format '{fmt}' for '{platform or 'unknown'}'")
+    return findings, fmt
+
+
+# ── 8C.4  Submission Ordering ────────────────────────────────────────────
+
+_SEVERITY_RANK: dict[str, int] = {
+    "critical": 0,
+    "high": 1,
+    "medium": 2,
+    "low": 3,
+    "informational": 4,
+}
+
+
+def build_submission_order(
+    findings: list[ReportFinding],
+    report_prep: dict,
+) -> list[str]:
+    """8C.4 — Build final submission order from pre-sort + polished findings."""
+    # Start with 8A pre-sort if available
+    pre_sort: list[str] = report_prep.get("submissionPreSort") or []
+
+    if pre_sort:
+        # Use pre-sort as base, extract clean IDs
+        order: list[str] = []
+        for entry in pre_sort:
+            # Entry might be "H-01 [low-value-pattern]"
+            clean_id = entry.split("[")[0].strip()
+            if clean_id:
+                order.append(clean_id)
+        # Add any findings not in pre-sort
+        existing = set(order)
+        for f in findings:
+            if f.id and f.id not in existing:
+                order.append(f.id)
+        _log(f"submission order from pre-sort: {len(order)} findings")
+        return order
+
+    # Fallback: sort by severity rank then confidence
+    def _sort_key(f: ReportFinding) -> tuple[int, int, str]:
+        sev_rank = _SEVERITY_RANK.get(f.severity.lower(), 5)
+        conf_rank = {"high": 0, "medium": 1, "low": 2}.get(
+            (f.confidence or "").lower(), 3
+        )
+        return (sev_rank, conf_rank, f.title.lower())
+
+    sorted_findings = sorted(findings, key=_sort_key)
+    order = [f.id for f in sorted_findings if f.id]
+    _log(f"submission order from severity sort: {len(order)} findings")
+    return order
+
+
+# ── 8C.5  Dispute Annotation ────────────────────────────────────────────
+
+
+def annotate_disputes(
+    findings: list[ReportFinding],
+    report_validation: dict,
+) -> list[ReportFinding]:
+    """8C.5 — Pre-attach dispute material from 8B dispute prep."""
+    dispute_by_id: dict[str, dict] = {}
+    for dp in report_validation.get("disputePrep") or []:
+        aid = dp.get("assignedId", "")
+        if aid:
+            dispute_by_id[aid] = dp
+
+    annotated = 0
+    for f in findings:
+        dp = dispute_by_id.get(f.id, {})
+        counterargs = dp.get("likelyCounterarguments") or []
+        rebuttals = dp.get("rebuttalTemplates") or []
+
+        if counterargs or rebuttals:
+            parts: list[str] = []
+            if counterargs:
+                parts.append(f"Likely counter-arguments: {'; '.join(counterargs[:3])}")
+            if rebuttals:
+                parts.append(f"Rebuttal templates: {'; '.join(rebuttals[:3])}")
+            f.disputeNotes = " | ".join(parts)
+            annotated += 1
+
+    _log(f"annotated {annotated} findings with dispute material")
+    return findings
+
+
+# ── Orchestrator ─────────────────────────────────────────────────────────
+
+
+def _extract_informationals(
+    validated_findings: dict,
+    triaged_findings: dict,
+) -> list[str]:
+    """Extract informational notes from discarded findings and low-severity items."""
+    informationals: list[str] = []
+
+    # Discarded findings from validation
+    for d in validated_findings.get("discarded") or []:
+        if isinstance(d, dict):
+            title = d.get("title") or d.get("id") or ""
+            reason = d.get("reason") or d.get("discardReason") or ""
+            if title:
+                note = title
+                if reason:
+                    note += f" — {reason}"
+                informationals.append(note)
+
+    # Informational-severity triaged findings
+    for f in triaged_findings.get("findings") or []:
+        sev = (f.get("severity") or "").lower()
+        if sev == "informational":
+            title = f.get("title") or f.get("id") or ""
+            if title:
+                informationals.append(title)
+
+    return informationals
+
+
+def run_manual_report_writing(
+    repo: Path,
+    report_prep: dict,
+    report_validation: dict,
+    triaged_findings: dict,
+    validated_findings: dict,
+    scope: dict,
+    fingerprint: dict,
+    threat_model: dict,
+    *,
+    output_dir: Path | None = None,
+) -> Report:
+    """Phase 8C orchestrator — assemble the final report."""
+    _log("starting manual report writing")
+
+    # 8C.1
+    _log("── 8C.1 Executive Summary & System Overview ──")
+    meta, exec_summary, system_overview = compose_executive_summary(
+        report_prep, triaged_findings, fingerprint, threat_model,
+    )
+
+    # 8C.2
+    _log("── 8C.2 Finding Prose Polishing ──")
+    findings = polish_findings(report_prep, report_validation)
+
+    # 8C.3
+    _log("── 8C.3 Platform-Specific Formatting ──")
+    findings, platform_format = apply_platform_format(findings, scope)
+
+    # 8C.4
+    _log("── 8C.4 Submission Ordering ──")
+    submission_order = build_submission_order(findings, report_prep)
+
+    # 8C.5
+    _log("── 8C.5 Dispute Annotation ──")
+    findings = annotate_disputes(findings, report_validation)
+
+    # Extract informationals
+    informationals = _extract_informationals(validated_findings, triaged_findings)
+
+    result = Report(
+        meta=meta,
+        executiveSummary=exec_summary,
+        systemOverview=system_overview,
+        findings=findings,
+        informationals=informationals,
+        submissionOrder=submission_order,
+        platformFormat=platform_format,
+    )
+
+    if output_dir:
+        save_raw(
+            output_dir, "report-summary",
+            json.dumps(result.to_dict(), indent=2),
+        )
+
+    _log("manual report writing complete")
+    return result

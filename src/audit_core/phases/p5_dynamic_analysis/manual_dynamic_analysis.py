@@ -1,0 +1,578 @@
+"""
+Phase 5C — Manual Dynamic Analysis Result Collection
+
+Collects and aggregates test results from auditor-driven testing lanes
+(5C.1–5C.9).  The auditor runs tests outside the pipeline; this module
+parses their outputs into the ``DynamicAnalysisResults`` model and writes
+``test-results.json``.
+
+Supported result formats:
+  • Forge test JSON            (``forge test --json``)
+  • Echidna JSON               (``echidna … --format json``)
+  • Medusa JSON                (``medusa fuzz … --json``)
+  • Generic test-results JSON  (pre-formatted to the schema)
+
+→ writes ``test-results.json``
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import asdict
+from pathlib import Path
+
+from audit_core.models import (
+    DynamicAnalysisResults,
+    ProvenProperty,
+    TestRun,
+    Violation,
+)
+from audit_core.runner import log, save_raw
+
+PHASE = "5C"
+
+# Valid method values (from doc schema)
+_VALID_METHODS = frozenset({
+    "unit", "fork", "invariant-fuzz", "stateful-fuzz",
+    "differential", "formal", "adversarial",
+})
+
+
+def _log(msg: str) -> None:
+    log(PHASE, msg)
+
+
+# ── Forge test JSON parser ──────────────────────────────────────────────
+
+
+def parse_forge_test_results(raw: str) -> list[TestRun]:
+    """Parse ``forge test --json`` output into *TestRun* entries."""
+    if not raw or not raw.strip():
+        return []
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return []
+
+    runs: list[TestRun] = []
+    for filepath, suites in data.items():
+        if not isinstance(suites, dict):
+            continue
+        for suite_name, suite in suites.items():
+            if not isinstance(suite, dict):
+                continue
+            test_results = suite.get("test_results") or {}
+            if isinstance(test_results, dict):
+                test_results = list(test_results.values())
+            if not isinstance(test_results, list):
+                continue
+            for t in test_results:
+                if not isinstance(t, dict):
+                    continue
+                name = t.get("test", "") or t.get("name", "")
+                status = t.get("status", "")
+                result_str = {
+                    "Success": "pass",
+                    "Failure": "fail",
+                }.get(status, "error")
+
+                method = _infer_method_from_name(name)
+                gas = t.get("gas", "")
+                duration_ms = t.get("duration", "")
+                duration_str = f"{duration_ms}ms" if duration_ms else ""
+
+                counterexample = ""
+                ce = t.get("counterexample") or t.get("decoded_logs") or ""
+                if ce:
+                    counterexample = (
+                        json.dumps(ce) if isinstance(ce, (dict, list)) else str(ce)
+                    )
+
+                runs.append(TestRun(
+                    method=method,
+                    tool="forge",
+                    target=suite_name,
+                    property=name,
+                    result=result_str,
+                    counterexample=counterexample,
+                    duration=duration_str,
+                    coverage="",
+                    notes=f"gas={gas}" if gas else "",
+                ))
+    return runs
+
+
+def _infer_method_from_name(name: str) -> str:
+    """Infer the testing method from a test function name."""
+    lower = name.lower()
+    if "invariant" in lower:
+        return "invariant-fuzz"
+    if "fuzz" in lower or "stateful" in lower:
+        return "stateful-fuzz"
+    if "fork" in lower:
+        return "fork"
+    if "diff" in lower:
+        return "differential"
+    if "adversarial" in lower or "mock" in lower:
+        return "adversarial"
+    return "unit"
+
+
+# ── Echidna JSON parser ────────────────────────────────────────────────
+
+
+def parse_echidna_results(raw: str) -> tuple[list[TestRun], list[Violation]]:
+    """Parse Echidna JSON output.
+
+    Echidna ``--format json`` produces an array of property-test results::
+
+        [{"name": "prop_...", "status": "passed|failed|…",
+          "counterexample": [...], ...}]
+
+    Returns ``(test_runs, violations)``.
+    """
+    if not raw or not raw.strip():
+        return [], []
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return [], []
+
+    if isinstance(data, dict):
+        data = data.get("tests") or data.get("results") or []
+    if not isinstance(data, list):
+        return [], []
+
+    runs: list[TestRun] = []
+    violations: list[Violation] = []
+
+    for entry in data:
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get("name", "") or entry.get("property", "")
+        status = (entry.get("status") or "").lower()
+        ce = entry.get("counterexample") or entry.get("reproducer") or ""
+        ce_str = json.dumps(ce) if isinstance(ce, (dict, list)) else str(ce) if ce else ""
+
+        result_str = "pass"
+        if status in ("failed", "falsified"):
+            result_str = "fail"
+        elif status in ("timeout",):
+            result_str = "timeout"
+        elif status not in ("passed", "fuzzing", "solved"):
+            result_str = "error"
+
+        runs.append(TestRun(
+            method="invariant-fuzz",
+            tool="echidna",
+            target="",
+            property=name,
+            result=result_str,
+            counterexample=ce_str,
+        ))
+
+        if result_str == "fail":
+            violations.append(Violation(
+                property=name,
+                method="invariant-fuzz",
+                tool="echidna",
+                counterexample=ce_str,
+                severity="",
+            ))
+
+    return runs, violations
+
+
+# ── Medusa JSON parser ─────────────────────────────────────────────────
+
+
+def parse_medusa_results(raw: str) -> tuple[list[TestRun], list[Violation]]:
+    """Parse Medusa JSON output.
+
+    Medusa ``--json`` output contains a ``propertyTests`` and/or
+    ``results`` array similar to Echidna.
+
+    Returns ``(test_runs, violations)``.
+    """
+    if not raw or not raw.strip():
+        return [], []
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return [], []
+
+    entries: list[dict] = []
+    if isinstance(data, list):
+        entries = data
+    elif isinstance(data, dict):
+        entries = data.get("propertyTests") or data.get("results") or data.get("tests") or []
+
+    runs: list[TestRun] = []
+    violations: list[Violation] = []
+
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get("name", "") or entry.get("property", "")
+        status = (entry.get("status") or "").lower()
+        ce = entry.get("counterexample") or entry.get("sequence") or ""
+        ce_str = json.dumps(ce) if isinstance(ce, (dict, list)) else str(ce) if ce else ""
+
+        result_str = "pass"
+        if status in ("failed", "falsified"):
+            result_str = "fail"
+        elif status in ("timeout",):
+            result_str = "timeout"
+        elif status not in ("passed", "fuzzing"):
+            result_str = "error"
+
+        runs.append(TestRun(
+            method="stateful-fuzz",
+            tool="medusa",
+            target="",
+            property=name,
+            result=result_str,
+            counterexample=ce_str,
+        ))
+
+        if result_str == "fail":
+            violations.append(Violation(
+                property=name,
+                method="stateful-fuzz",
+                tool="medusa",
+                counterexample=ce_str,
+                severity="",
+            ))
+
+    return runs, violations
+
+
+# ── Generic pre-formatted JSON parser ──────────────────────────────────
+
+
+def parse_generic_results(raw: str) -> DynamicAnalysisResults:
+    """Parse a pre-formatted ``test-results.json`` into the model.
+
+    Accepts JSON matching the ``test-results.json`` schema directly.
+    """
+    if not raw or not raw.strip():
+        return DynamicAnalysisResults()
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return DynamicAnalysisResults()
+
+    if not isinstance(data, dict):
+        return DynamicAnalysisResults()
+
+    runs = [
+        TestRun(**{k: v for k, v in tr.items() if k in TestRun.__dataclass_fields__})
+        for tr in (data.get("testRuns") or [])
+        if isinstance(tr, dict)
+    ]
+    viols = [
+        Violation(**{k: v for k, v in v.items() if k in Violation.__dataclass_fields__})
+        for v in (data.get("violations") or [])
+        if isinstance(v, dict)
+    ]
+    proven = [
+        ProvenProperty(**{k: v for k, v in p.items() if k in ProvenProperty.__dataclass_fields__})
+        for p in (data.get("provenProperties") or [])
+        if isinstance(p, dict)
+    ]
+
+    return DynamicAnalysisResults(
+        testRuns=runs,
+        violations=viols,
+        provenProperties=proven,
+        notes=data.get("notes", ""),
+    )
+
+
+# ── File scanner ────────────────────────────────────────────────────────
+
+
+_MEDUSA_INDICATORS = ("medusa", "propertytests")
+_ECHIDNA_INDICATORS = ("echidna",)
+_FORGE_INDICATORS = ("test_results",)
+
+
+def _detect_format(data: dict | list) -> str:
+    """Heuristic detection of tool output format."""
+    # Check top-level keys first for fast matching
+    if isinstance(data, dict):
+        if "testRuns" in data:
+            return "generic"
+        if "propertyTests" in data:
+            return "medusa"
+    # Array of property-test entries → echidna
+    if isinstance(data, list) and data:
+        sample = data[0] if isinstance(data[0], dict) else {}
+        if "name" in sample and "status" in sample:
+            return "echidna"
+    # Also handle {"tests": [...]} wrapper for echidna
+    if isinstance(data, dict) and "tests" in data:
+        tests = data["tests"]
+        if isinstance(tests, list) and tests:
+            sample = tests[0] if isinstance(tests[0], dict) else {}
+            if "name" in sample and "status" in sample:
+                return "echidna"
+    raw_str = json.dumps(data)[:2000].lower()
+    if any(ind in raw_str for ind in _MEDUSA_INDICATORS):
+        return "medusa"
+    if any(ind in raw_str for ind in _ECHIDNA_INDICATORS):
+        return "echidna"
+    if any(ind in raw_str for ind in _FORGE_INDICATORS):
+        return "forge"
+    return "unknown"
+
+
+def scan_result_files(directory: Path) -> list[tuple[Path, str]]:
+    """Scan a directory for test result files and detect their format.
+
+    Returns ``[(path, format)]`` pairs where format is one of
+    ``forge``, ``echidna``, ``medusa``, ``generic``, ``unknown``.
+    """
+    results: list[tuple[Path, str]] = []
+    if not directory.is_dir():
+        return results
+
+    patterns = ("*.json",)
+    for pattern in patterns:
+        for path in sorted(directory.rglob(pattern)):
+            if not path.is_file():
+                continue
+            # Skip files that are clearly not test results
+            name_lower = path.name.lower()
+            if any(skip in name_lower for skip in (
+                "scope", "fingerprint", "threat", "invariant", "provenance",
+                "attack-surface", "actors", "findings", "test-prep",
+                "test-workspace", "exploit", "severity", "report", "remediation",
+                "package", "tsconfig", "hardhat.config",
+            )):
+                continue
+            try:
+                data = json.loads(path.read_text(errors="replace"))
+            except (json.JSONDecodeError, OSError):
+                continue
+            fmt = _detect_format(data)
+            if fmt != "unknown":
+                results.append((path, fmt))
+
+    return results
+
+
+def collect_results_from_file(
+    path: Path,
+    fmt: str,
+) -> tuple[list[TestRun], list[Violation], list[ProvenProperty]]:
+    """Parse a single result file into model entries."""
+    try:
+        raw = path.read_text(errors="replace")
+    except OSError:
+        return [], [], []
+
+    runs: list[TestRun] = []
+    viols: list[Violation] = []
+    proven: list[ProvenProperty] = []
+
+    if fmt == "forge":
+        runs = parse_forge_test_results(raw)
+        # Extract violations from failed runs
+        for r in runs:
+            if r.result == "fail":
+                viols.append(Violation(
+                    property=r.property,
+                    method=r.method,
+                    tool=r.tool,
+                    counterexample=r.counterexample,
+                    severity="",
+                ))
+    elif fmt == "echidna":
+        runs, viols = parse_echidna_results(raw)
+    elif fmt == "medusa":
+        runs, viols = parse_medusa_results(raw)
+    elif fmt == "generic":
+        result = parse_generic_results(raw)
+        runs = result.testRuns
+        viols = result.violations
+        proven = result.provenProperties
+
+    return runs, viols, proven
+
+
+# ── Feedback: update findings + untested invariants ─────────────────────
+
+
+def update_findings_with_violations(
+    findings: dict,
+    violations: list[Violation],
+) -> dict:
+    """Promote violations to finding entries in findings.json.
+
+    Appends new entries to ``findings["items"]`` with a ``"dynamic"``
+    source tag.  Deduplicates by property name.
+    """
+    items = findings.get("items") or []
+    existing = {
+        (it.get("property", "") or it.get("title", "")).strip().lower()
+        for it in items
+        if isinstance(it, dict)
+    }
+
+    for v in violations:
+        key = v.property.strip().lower()
+        if not key or key in existing:
+            continue
+        existing.add(key)
+        items.append({
+            "id": v.findingId or f"DYN-{len(items) + 1:03d}",
+            "title": v.property,
+            "source": "dynamic",
+            "method": v.method,
+            "tool": v.tool,
+            "severity": v.severity or "undetermined",
+            "counterexample": v.counterexample,
+        })
+
+    findings["items"] = items
+    return findings
+
+
+def update_untested_invariants(
+    untested: dict,
+    tested_properties: set[str],
+    newly_discovered: list[ProvenProperty],
+) -> dict:
+    """Remove tested invariants, append newly proven properties.
+
+    ``untested`` is the deserialized ``untested-invariants.json``.
+    """
+    items = untested.get("items") or []
+    tested_lower = {p.strip().lower() for p in tested_properties}
+
+    # Remove invariants that were tested
+    remaining = [
+        it for it in items
+        if isinstance(it, dict) and (it.get("property", "") or it.get("id", "")).strip().lower() not in tested_lower
+    ]
+
+    # Append proven properties as "verified"
+    for pp in newly_discovered:
+        remaining.append({
+            "property": pp.property,
+            "tool": pp.tool,
+            "scope": pp.scope,
+            "status": "proven",
+        })
+
+    untested["items"] = remaining
+    return untested
+
+
+# ── Orchestrator ────────────────────────────────────────────────────────
+
+
+def run_manual_dynamic_analysis(
+    repo: Path,
+    test_workspace: dict,
+    findings: dict | None = None,
+    untested_invariants: dict | None = None,
+    *,
+    output_dir: Path | None = None,
+    scan_dirs: list[Path] | None = None,
+) -> DynamicAnalysisResults:
+    """Phase 5C — collect results from auditor-driven testing lanes.
+
+    Scans *scan_dirs* (defaults to ``output_dir`` and ``repo/test``)
+    for test result files, aggregates them into *DynamicAnalysisResults*,
+    and optionally updates ``findings.json`` and
+    ``untested-invariants.json``.
+    """
+    _log("starting manual dynamic analysis result collection")
+
+    all_runs: list[TestRun] = []
+    all_violations: list[Violation] = []
+    all_proven: list[ProvenProperty] = []
+
+    # Determine directories to scan
+    dirs_to_scan: list[Path] = []
+    if scan_dirs:
+        dirs_to_scan.extend(scan_dirs)
+    if output_dir and output_dir.is_dir():
+        dirs_to_scan.append(output_dir)
+    test_dir = repo / "test"
+    if test_dir.is_dir():
+        dirs_to_scan.append(test_dir)
+    # Also scan for raw outputs saved by previous phases
+    raw_dir = output_dir / "raw" if output_dir else None
+    if raw_dir and raw_dir.is_dir():
+        dirs_to_scan.append(raw_dir)
+
+    # Deduplicate
+    seen_paths: set[Path] = set()
+    for d in dirs_to_scan:
+        if not d.is_dir():
+            continue
+        file_results = scan_result_files(d)
+        _log(f"found {len(file_results)} result files in {d}")
+        for path, fmt in file_results:
+            if path in seen_paths:
+                continue
+            seen_paths.add(path)
+            runs, viols, proven = collect_results_from_file(path, fmt)
+            all_runs.extend(runs)
+            all_violations.extend(viols)
+            all_proven.extend(proven)
+            _log(f"  {path.name}: {len(runs)} runs, {len(viols)} violations ({fmt})")
+
+    _log(
+        f"total: {len(all_runs)} runs, {len(all_violations)} violations, "
+        f"{len(all_proven)} proven properties"
+    )
+
+    # Build result
+    result = DynamicAnalysisResults(
+        testRuns=all_runs,
+        violations=all_violations,
+        provenProperties=all_proven,
+        notes=(
+            f"Collected from {len(seen_paths)} result files. "
+            f"Violations: {len(all_violations)}. Proven: {len(all_proven)}."
+        ),
+    )
+
+    # ── Feedback: update findings.json ──────────────────────────────
+    if findings is not None and all_violations:
+        _log(f"updating findings with {len(all_violations)} violations")
+        update_findings_with_violations(findings, all_violations)
+        if output_dir:
+            findings_path = output_dir.parent / "p4_manual_review" / "findings.json"
+            if findings_path.parent.is_dir():
+                findings_path.write_text(json.dumps(findings, indent=2) + "\n")
+                _log(f"wrote updated findings.json")
+
+    # ── Feedback: update untested-invariants.json ───────────────────
+    if untested_invariants is not None:
+        tested = {r.property.strip() for r in all_runs if r.property}
+        if tested or all_proven:
+            _log(f"updating untested invariants ({len(tested)} tested)")
+            update_untested_invariants(untested_invariants, tested, all_proven)
+            if output_dir:
+                ui_path = output_dir.parent / "p4_manual_review" / "untested-invariants.json"
+                if ui_path.parent.is_dir():
+                    ui_path.write_text(
+                        json.dumps(untested_invariants, indent=2) + "\n"
+                    )
+                    _log("wrote updated untested-invariants.json")
+
+    # Save result
+    if output_dir:
+        save_raw(
+            output_dir, "test-results-summary",
+            json.dumps(result.to_dict(), indent=2),
+        )
+
+    _log("manual dynamic analysis result collection complete")
+    return result

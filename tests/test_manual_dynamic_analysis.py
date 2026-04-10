@@ -1,0 +1,593 @@
+"""Tests for Phase 5C — Manual Dynamic Analysis Result Collection."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (
+    _detect_format,
+    _infer_method_from_name,
+    collect_results_from_file,
+    parse_echidna_results,
+    parse_forge_test_results,
+    parse_generic_results,
+    parse_medusa_results,
+    run_manual_dynamic_analysis,
+    scan_result_files,
+    update_findings_with_violations,
+    update_untested_invariants,
+)
+from audit_core.models import (
+    DynamicAnalysisResults,
+    ProvenProperty,
+    TestRun,
+    Violation,
+)
+
+
+# ── fixtures ─────────────────────────────────────────────────────────────
+
+FORGE_JSON = json.dumps({
+    "test/Vault.t.sol": {
+        "VaultTest": {
+            "test_results": [
+                {
+                    "test": "test_deposit",
+                    "status": "Success",
+                    "gas": 45000,
+                },
+                {
+                    "test": "test_withdraw_invariant",
+                    "status": "Failure",
+                    "gas": 120000,
+                    "counterexample": {"args": [999]},
+                },
+                {
+                    "test": "test_fork_integration",
+                    "status": "Success",
+                    "gas": 80000,
+                },
+            ]
+        }
+    }
+})
+
+ECHIDNA_JSON = json.dumps([
+    {
+        "name": "prop_totalSupply_gte_balance",
+        "status": "passed",
+    },
+    {
+        "name": "prop_no_free_tokens",
+        "status": "failed",
+        "counterexample": [
+            {"call": "deposit(100)", "sender": "0xuser1"},
+            {"call": "withdraw(200)", "sender": "0xuser1"},
+        ],
+    },
+    {
+        "name": "prop_fee_never_negative",
+        "status": "timeout",
+    },
+])
+
+MEDUSA_JSON = json.dumps({
+    "propertyTests": [
+        {
+            "name": "invariant_sharesAccountable",
+            "status": "passed",
+        },
+        {
+            "name": "invariant_noSandwich",
+            "status": "failed",
+            "counterexample": {"sequence": ["flashLoan", "swap", "repay"]},
+        },
+    ]
+})
+
+GENERIC_JSON = json.dumps({
+    "testRuns": [
+        {
+            "method": "formal",
+            "tool": "certora",
+            "target": "Pool",
+            "property": "totalAssets >= totalLiabilities",
+            "result": "pass",
+        },
+    ],
+    "violations": [],
+    "provenProperties": [
+        {
+            "property": "totalAssets >= totalLiabilities",
+            "tool": "certora",
+            "scope": "global",
+        },
+    ],
+    "notes": "formal verification complete",
+})
+
+
+# ── method inference ─────────────────────────────────────────────────────
+
+class TestInferMethod:
+    def test_invariant(self):
+        assert _infer_method_from_name("test_invariant_balance") == "invariant-fuzz"
+
+    def test_fuzz(self):
+        assert _infer_method_from_name("testFuzz_deposit") == "stateful-fuzz"
+
+    def test_fork(self):
+        assert _infer_method_from_name("test_fork_mainnet") == "fork"
+
+    def test_diff(self):
+        assert _infer_method_from_name("test_diff_preview") == "differential"
+
+    def test_adversarial(self):
+        assert _infer_method_from_name("test_adversarial_fee") == "adversarial"
+
+    def test_unit(self):
+        assert _infer_method_from_name("test_deposit") == "unit"
+
+    def test_stateful(self):
+        assert _infer_method_from_name("testStateful_sequence") == "stateful-fuzz"
+
+    def test_mock(self):
+        assert _infer_method_from_name("test_with_mock_oracle") == "adversarial"
+
+
+# ── Forge parser ─────────────────────────────────────────────────────────
+
+class TestParseForgeTestResults:
+    def test_basic(self):
+        runs = parse_forge_test_results(FORGE_JSON)
+        assert len(runs) == 3
+        assert all(r.tool == "forge" for r in runs)
+
+    def test_statuses(self):
+        runs = parse_forge_test_results(FORGE_JSON)
+        results = {r.property: r.result for r in runs}
+        assert results["test_deposit"] == "pass"
+        assert results["test_withdraw_invariant"] == "fail"
+        assert results["test_fork_integration"] == "pass"
+
+    def test_methods_inferred(self):
+        runs = parse_forge_test_results(FORGE_JSON)
+        methods = {r.property: r.method for r in runs}
+        assert methods["test_deposit"] == "unit"
+        assert methods["test_withdraw_invariant"] == "invariant-fuzz"
+        assert methods["test_fork_integration"] == "fork"
+
+    def test_counterexample(self):
+        runs = parse_forge_test_results(FORGE_JSON)
+        fail = [r for r in runs if r.result == "fail"][0]
+        assert "999" in fail.counterexample
+
+    def test_gas_in_notes(self):
+        runs = parse_forge_test_results(FORGE_JSON)
+        dep = [r for r in runs if r.property == "test_deposit"][0]
+        assert "gas=45000" in dep.notes
+
+    def test_empty_input(self):
+        assert parse_forge_test_results("") == []
+        assert parse_forge_test_results("{}") == []
+
+    def test_malformed_json(self):
+        assert parse_forge_test_results("{not json") == []
+
+    def test_target_is_suite_name(self):
+        runs = parse_forge_test_results(FORGE_JSON)
+        assert all(r.target == "VaultTest" for r in runs)
+
+
+# ── Echidna parser ───────────────────────────────────────────────────────
+
+class TestParseEchidnaResults:
+    def test_basic(self):
+        runs, viols = parse_echidna_results(ECHIDNA_JSON)
+        assert len(runs) == 3
+        assert len(viols) == 1
+
+    def test_statuses(self):
+        runs, _ = parse_echidna_results(ECHIDNA_JSON)
+        results = {r.property: r.result for r in runs}
+        assert results["prop_totalSupply_gte_balance"] == "pass"
+        assert results["prop_no_free_tokens"] == "fail"
+        assert results["prop_fee_never_negative"] == "timeout"
+
+    def test_all_invariant_fuzz(self):
+        runs, _ = parse_echidna_results(ECHIDNA_JSON)
+        assert all(r.method == "invariant-fuzz" for r in runs)
+
+    def test_violation_created(self):
+        _, viols = parse_echidna_results(ECHIDNA_JSON)
+        assert viols[0].property == "prop_no_free_tokens"
+        assert viols[0].tool == "echidna"
+        assert viols[0].counterexample
+
+    def test_counterexample_serialized(self):
+        _, viols = parse_echidna_results(ECHIDNA_JSON)
+        assert "deposit(100)" in viols[0].counterexample
+
+    def test_empty(self):
+        runs, viols = parse_echidna_results("")
+        assert runs == []
+        assert viols == []
+
+    def test_dict_wrapper(self):
+        wrapped = json.dumps({"tests": json.loads(ECHIDNA_JSON)})
+        runs, viols = parse_echidna_results(wrapped)
+        assert len(runs) == 3
+        assert len(viols) == 1
+
+
+# ── Medusa parser ────────────────────────────────────────────────────────
+
+class TestParseMedusaResults:
+    def test_basic(self):
+        runs, viols = parse_medusa_results(MEDUSA_JSON)
+        assert len(runs) == 2
+        assert len(viols) == 1
+
+    def test_statuses(self):
+        runs, _ = parse_medusa_results(MEDUSA_JSON)
+        results = {r.property: r.result for r in runs}
+        assert results["invariant_sharesAccountable"] == "pass"
+        assert results["invariant_noSandwich"] == "fail"
+
+    def test_all_stateful_fuzz(self):
+        runs, _ = parse_medusa_results(MEDUSA_JSON)
+        assert all(r.method == "stateful-fuzz" for r in runs)
+
+    def test_violation(self):
+        _, viols = parse_medusa_results(MEDUSA_JSON)
+        assert viols[0].property == "invariant_noSandwich"
+        assert viols[0].tool == "medusa"
+
+    def test_empty(self):
+        runs, viols = parse_medusa_results("")
+        assert runs == []
+        assert viols == []
+
+    def test_list_format(self):
+        data = json.loads(MEDUSA_JSON)["propertyTests"]
+        runs, viols = parse_medusa_results(json.dumps(data))
+        assert len(runs) == 2
+
+
+# ── Generic parser ───────────────────────────────────────────────────────
+
+class TestParseGenericResults:
+    def test_basic(self):
+        result = parse_generic_results(GENERIC_JSON)
+        assert len(result.testRuns) == 1
+        assert len(result.provenProperties) == 1
+        assert result.notes == "formal verification complete"
+
+    def test_proven_property(self):
+        result = parse_generic_results(GENERIC_JSON)
+        pp = result.provenProperties[0]
+        assert pp.property == "totalAssets >= totalLiabilities"
+        assert pp.tool == "certora"
+        assert pp.scope == "global"
+
+    def test_run_fields(self):
+        result = parse_generic_results(GENERIC_JSON)
+        run = result.testRuns[0]
+        assert run.method == "formal"
+        assert run.tool == "certora"
+        assert run.result == "pass"
+
+    def test_empty(self):
+        result = parse_generic_results("")
+        assert result.testRuns == []
+        assert result.violations == []
+
+    def test_malformed(self):
+        result = parse_generic_results("not json")
+        assert result.testRuns == []
+
+
+# ── Format detection ─────────────────────────────────────────────────────
+
+class TestDetectFormat:
+    def test_forge(self):
+        data = json.loads(FORGE_JSON)
+        assert _detect_format(data) == "forge"
+
+    def test_echidna(self):
+        data = json.loads(ECHIDNA_JSON)
+        assert _detect_format(data) == "echidna"
+
+    def test_medusa(self):
+        data = json.loads(MEDUSA_JSON)
+        assert _detect_format(data) == "medusa"
+
+    def test_generic(self):
+        data = json.loads(GENERIC_JSON)
+        assert _detect_format(data) == "generic"
+
+    def test_unknown(self):
+        assert _detect_format({"foo": "bar"}) == "unknown"
+
+
+# ── File scanner ─────────────────────────────────────────────────────────
+
+class TestScanResultFiles:
+    def test_finds_json_files(self, tmp_path):
+        (tmp_path / "echidna-output.json").write_text(ECHIDNA_JSON)
+        (tmp_path / "forge-results.json").write_text(FORGE_JSON)
+        results = scan_result_files(tmp_path)
+        assert len(results) == 2
+        formats = {fmt for _, fmt in results}
+        assert "echidna" in formats
+        assert "forge" in formats
+
+    def test_skips_non_result_files(self, tmp_path):
+        (tmp_path / "scope.json").write_text("{}")
+        (tmp_path / "fingerprint.json").write_text("{}")
+        results = scan_result_files(tmp_path)
+        assert len(results) == 0
+
+    def test_skips_malformed(self, tmp_path):
+        (tmp_path / "bad.json").write_text("not json")
+        results = scan_result_files(tmp_path)
+        assert len(results) == 0
+
+    def test_empty_dir(self, tmp_path):
+        assert scan_result_files(tmp_path) == []
+
+    def test_nonexistent_dir(self, tmp_path):
+        assert scan_result_files(tmp_path / "nope") == []
+
+    def test_recursive(self, tmp_path):
+        sub = tmp_path / "sub"
+        sub.mkdir()
+        (sub / "echidna.json").write_text(ECHIDNA_JSON)
+        results = scan_result_files(tmp_path)
+        assert len(results) == 1
+
+
+# ── collect_results_from_file ────────────────────────────────────────────
+
+class TestCollectResultsFromFile:
+    def test_forge(self, tmp_path):
+        p = tmp_path / "forge.json"
+        p.write_text(FORGE_JSON)
+        runs, viols, proven = collect_results_from_file(p, "forge")
+        assert len(runs) == 3
+        assert len(viols) == 1
+        assert proven == []
+
+    def test_echidna(self, tmp_path):
+        p = tmp_path / "echidna.json"
+        p.write_text(ECHIDNA_JSON)
+        runs, viols, proven = collect_results_from_file(p, "echidna")
+        assert len(runs) == 3
+        assert len(viols) == 1
+
+    def test_medusa(self, tmp_path):
+        p = tmp_path / "medusa.json"
+        p.write_text(MEDUSA_JSON)
+        runs, viols, proven = collect_results_from_file(p, "medusa")
+        assert len(runs) == 2
+        assert len(viols) == 1
+
+    def test_generic(self, tmp_path):
+        p = tmp_path / "generic.json"
+        p.write_text(GENERIC_JSON)
+        runs, viols, proven = collect_results_from_file(p, "generic")
+        assert len(runs) == 1
+        assert len(proven) == 1
+
+    def test_missing_file(self, tmp_path):
+        runs, viols, proven = collect_results_from_file(tmp_path / "nope.json", "forge")
+        assert runs == []
+
+
+# ── update_findings_with_violations ──────────────────────────────────────
+
+class TestUpdateFindings:
+    def test_adds_violations(self):
+        findings = {"items": []}
+        viols = [
+            Violation(property="reentrancy in withdraw", method="invariant-fuzz", tool="echidna"),
+        ]
+        result = update_findings_with_violations(findings, viols)
+        assert len(result["items"]) == 1
+        item = result["items"][0]
+        assert item["title"] == "reentrancy in withdraw"
+        assert item["source"] == "dynamic"
+        assert item["method"] == "invariant-fuzz"
+
+    def test_deduplicates(self):
+        findings = {"items": [{"title": "Reentrancy in Withdraw", "source": "manual"}]}
+        viols = [
+            Violation(property="reentrancy in withdraw", method="fuzz", tool="echidna"),
+        ]
+        result = update_findings_with_violations(findings, viols)
+        assert len(result["items"]) == 1
+
+    def test_empty_violations(self):
+        findings = {"items": [{"title": "existing"}]}
+        result = update_findings_with_violations(findings, [])
+        assert len(result["items"]) == 1
+
+    def test_assigns_id(self):
+        findings = {"items": []}
+        viols = [Violation(property="bug1"), Violation(property="bug2")]
+        result = update_findings_with_violations(findings, viols)
+        ids = [it["id"] for it in result["items"]]
+        assert ids == ["DYN-001", "DYN-002"]
+
+    def test_uses_findingId_if_set(self):
+        findings = {"items": []}
+        viols = [Violation(property="bug", findingId="CUSTOM-1")]
+        result = update_findings_with_violations(findings, viols)
+        assert result["items"][0]["id"] == "CUSTOM-1"
+
+    def test_preserves_existing(self):
+        findings = {"items": [{"title": "existing", "source": "manual"}]}
+        viols = [Violation(property="new bug")]
+        result = update_findings_with_violations(findings, viols)
+        assert len(result["items"]) == 2
+        assert result["items"][0]["title"] == "existing"
+
+
+# ── update_untested_invariants ───────────────────────────────────────────
+
+class TestUpdateUntestedInvariants:
+    def test_removes_tested(self):
+        untested = {"items": [
+            {"property": "balance >= 0"},
+            {"property": "fee <= 100"},
+        ]}
+        tested = {"balance >= 0"}
+        result = update_untested_invariants(untested, tested, [])
+        assert len(result["items"]) == 1
+        assert result["items"][0]["property"] == "fee <= 100"
+
+    def test_appends_proven(self):
+        untested = {"items": []}
+        proven = [ProvenProperty(property="no overflow", tool="certora", scope="global")]
+        result = update_untested_invariants(untested, set(), proven)
+        assert len(result["items"]) == 1
+        assert result["items"][0]["status"] == "proven"
+        assert result["items"][0]["property"] == "no overflow"
+
+    def test_case_insensitive_removal(self):
+        untested = {"items": [{"property": "Balance >= 0"}]}
+        tested = {"balance >= 0"}
+        result = update_untested_invariants(untested, tested, [])
+        assert len(result["items"]) == 0
+
+    def test_empty(self):
+        result = update_untested_invariants({"items": []}, set(), [])
+        assert result["items"] == []
+
+
+# ── orchestrator ─────────────────────────────────────────────────────────
+
+class TestRunManualDynamicAnalysis:
+    def test_empty_scan(self, tmp_path):
+        result = run_manual_dynamic_analysis(
+            tmp_path, {}, output_dir=tmp_path / "out",
+        )
+        assert isinstance(result, DynamicAnalysisResults)
+        assert result.testRuns == []
+        assert result.violations == []
+
+    def test_collects_from_scan_dirs(self, tmp_path):
+        scan_dir = tmp_path / "results"
+        scan_dir.mkdir()
+        (scan_dir / "echidna-output.json").write_text(ECHIDNA_JSON)
+
+        result = run_manual_dynamic_analysis(
+            tmp_path, {},
+            output_dir=tmp_path / "out",
+            scan_dirs=[scan_dir],
+        )
+        assert len(result.testRuns) == 3
+        assert len(result.violations) == 1
+
+    def test_collects_forge_results(self, tmp_path):
+        out = tmp_path / "out"
+        out.mkdir()
+        (out / "forge-results.json").write_text(FORGE_JSON)
+
+        result = run_manual_dynamic_analysis(
+            tmp_path, {},
+            output_dir=out,
+        )
+        assert len(result.testRuns) == 3
+
+    def test_updates_findings(self, tmp_path):
+        scan_dir = tmp_path / "results"
+        scan_dir.mkdir()
+        (scan_dir / "echidna.json").write_text(ECHIDNA_JSON)
+        p4_dir = tmp_path / "out" / "p4_manual_review"
+        p4_dir.mkdir(parents=True)
+
+        findings = {"items": []}
+        out = tmp_path / "out" / "p5_dynamic_analysis"
+        out.mkdir(parents=True)
+
+        result = run_manual_dynamic_analysis(
+            tmp_path, {},
+            findings=findings,
+            output_dir=out,
+            scan_dirs=[scan_dir],
+        )
+        assert len(findings["items"]) == 1
+        assert findings["items"][0]["source"] == "dynamic"
+
+    def test_updates_untested_invariants(self, tmp_path):
+        scan_dir = tmp_path / "results"
+        scan_dir.mkdir()
+        (scan_dir / "echidna.json").write_text(ECHIDNA_JSON)
+        p4_dir = tmp_path / "out" / "p4_manual_review"
+        p4_dir.mkdir(parents=True)
+
+        untested = {"items": [
+            {"property": "prop_totalSupply_gte_balance"},
+            {"property": "some_other_prop"},
+        ]}
+        out = tmp_path / "out" / "p5_dynamic_analysis"
+        out.mkdir(parents=True)
+
+        run_manual_dynamic_analysis(
+            tmp_path, {},
+            untested_invariants=untested,
+            output_dir=out,
+            scan_dirs=[scan_dir],
+        )
+        props = [it["property"] for it in untested["items"]]
+        assert "prop_totalSupply_gte_balance" not in props
+        assert "some_other_prop" in props
+
+    def test_deduplicates_across_dirs(self, tmp_path):
+        dir1 = tmp_path / "d1"
+        dir1.mkdir()
+        dir2 = tmp_path / "d2"
+        dir2.mkdir()
+        # Same file content in both dirs - but different files
+        (dir1 / "echidna.json").write_text(ECHIDNA_JSON)
+        (dir2 / "medusa.json").write_text(MEDUSA_JSON)
+
+        result = run_manual_dynamic_analysis(
+            tmp_path, {},
+            output_dir=tmp_path / "out",
+            scan_dirs=[dir1, dir2],
+        )
+        assert len(result.testRuns) == 5  # 3 echidna + 2 medusa
+
+    def test_notes_populated(self, tmp_path):
+        scan_dir = tmp_path / "results"
+        scan_dir.mkdir()
+        (scan_dir / "forge.json").write_text(FORGE_JSON)
+
+        result = run_manual_dynamic_analysis(
+            tmp_path, {},
+            output_dir=tmp_path / "out",
+            scan_dirs=[scan_dir],
+        )
+        assert "Collected from" in result.notes
+        assert "1 result files" in result.notes
+
+    def test_to_dict(self, tmp_path):
+        scan_dir = tmp_path / "results"
+        scan_dir.mkdir()
+        (scan_dir / "generic.json").write_text(GENERIC_JSON)
+
+        result = run_manual_dynamic_analysis(
+            tmp_path, {},
+            output_dir=tmp_path / "out",
+            scan_dirs=[scan_dir],
+        )
+        d = result.to_dict()
+        assert "testRuns" in d
+        assert "violations" in d
+        assert "provenProperties" in d
+        assert len(d["provenProperties"]) == 1

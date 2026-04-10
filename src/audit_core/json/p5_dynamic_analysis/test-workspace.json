@@ -1,0 +1,15 @@
+{
+  "handlerScaffolds": [
+    {
+      "contract": "",
+      "functions": [],
+      "invariants": [],
+      "scaffoldPath": "",
+      "status": "generated"
+    }
+  ],
+  "fuzzCampaigns": [],
+  "adversarialMocks": [],
+  "triagedInvariants": [],
+  "aggregatedResults": {}
+}

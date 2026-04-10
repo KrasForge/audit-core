@@ -737,3 +737,41 @@ class TestRunAutomatedSeverityPrep:
         result = run_automated_severity_prep(tmp_path, data, {}, {}, {})
         assert result.findings[0].triagePreFill.chainable is True
         assert result.findings[1].triagePreFill.chainable is True
+
+
+# ── CLI integration ──────────────────────────────────────────────────────
+
+class TestCLIIntegration:
+    def test_cmd_severity_prep(self, tmp_path: Path):
+        import argparse
+        from audit_core.cli import _cmd_severity_prep
+
+        out = tmp_path / "audit-output"
+        p0 = out / "p0_scoping"
+        p2 = out / "p2_threat_modeling"
+        p5 = out / "p5_dynamic_analysis"
+        p6 = out / "p6_exploit_development"
+        p7 = out / "p7_severity_triage"
+        for d in (p0, p2, p5, p6, p7):
+            d.mkdir(parents=True)
+
+        (p0 / "scope.json").write_text(json.dumps(SAMPLE_SCOPE))
+        (p2 / "threat-model.json").write_text(json.dumps(SAMPLE_THREAT_MODEL))
+        (p5 / "test-results.json").write_text(json.dumps(SAMPLE_TEST_RESULTS))
+        (p6 / "validated-findings.json").write_text(json.dumps(SAMPLE_VALIDATED_FINDINGS))
+
+        args = argparse.Namespace(
+            repo=tmp_path,
+            validated_findings=None,
+            test_results=None,
+            scope=None,
+            threat_model=None,
+            output_dir=out,
+        )
+        _cmd_severity_prep(args)
+
+        result_path = p7 / "severity-prep.json"
+        assert result_path.exists()
+        data = json.loads(result_path.read_text())
+        assert len(data["findings"]) == 5
+        assert data["findings"][0]["findingId"] == "H-01"

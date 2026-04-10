@@ -582,3 +582,69 @@ class TestToolNames:
 
     def test_is_tuple(self):
         assert isinstance(TOOL_NAMES, tuple)
+
+
+# ── Mythril bytecode configurable cap ─────────────────────────────────────
+
+_BMOD = "audit_core.phases.p3_automated_triage.bytecode_evm_analysis"
+
+
+class TestMythrilBytecodeMaxTargets:
+    def _make_bytecodes(self, n: int) -> list[dict]:
+        return [{"label": f"Contract{i}", "bytecode": "0x6080"} for i in range(n)]
+
+    def test_default_cap_is_5(self, tmp_path: Path):
+        bytecodes = self._make_bytecodes(10)
+        fake = type("R", (), {"stdout": '{"issues": []}', "stderr": "", "returncode": 0})()
+        call_count = 0
+
+        def counting_run(*a, **kw):
+            nonlocal call_count
+            call_count += 1
+            return fake
+
+        with patch(f"{_BMOD}.run", side_effect=counting_run):
+            run_mythril_bytecode(bytecodes, tmp_path, output_dir=tmp_path)
+
+        assert call_count == 5
+
+    def test_custom_cap(self, tmp_path: Path):
+        bytecodes = self._make_bytecodes(10)
+        fake = type("R", (), {"stdout": '{"issues": []}', "stderr": "", "returncode": 0})()
+        call_count = 0
+
+        def counting_run(*a, **kw):
+            nonlocal call_count
+            call_count += 1
+            return fake
+
+        with patch(f"{_BMOD}.run", side_effect=counting_run):
+            run_mythril_bytecode(bytecodes, tmp_path, output_dir=tmp_path, max_targets=2)
+
+        assert call_count == 2
+
+
+class TestMythrilBytecodeCapWarning:
+    def _make_bytecodes(self, n: int) -> list[dict]:
+        return [{"label": f"Contract{i}", "bytecode": "0x6080"} for i in range(n)]
+
+    def test_no_crash_when_capped(self, tmp_path: Path):
+        bytecodes = self._make_bytecodes(10)
+        fake = type("R", (), {"stdout": '{"issues": []}', "stderr": "", "returncode": 0})()
+
+        with patch(f"{_BMOD}.run", return_value=fake):
+            result = run_mythril_bytecode(bytecodes, tmp_path, output_dir=tmp_path, max_targets=3)
+
+        assert result.tool == "mythril-bytecode"
+
+
+class TestMythrilBytecodeTimeout:
+    def test_custom_timeout_passed(self, tmp_path: Path):
+        bytecodes = [{"label": "Test", "bytecode": "0x6080"}]
+        fake = type("R", (), {"stdout": '{"issues": []}', "stderr": "", "returncode": 0})()
+
+        with patch(f"{_BMOD}.run", return_value=fake) as mock_run:
+            run_mythril_bytecode(bytecodes, tmp_path, output_dir=tmp_path, timeout_per_target=120)
+
+        _, kwargs = mock_run.call_args
+        assert kwargs["timeout"] == 120

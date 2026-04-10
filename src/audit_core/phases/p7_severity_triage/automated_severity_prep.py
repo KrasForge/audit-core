@@ -39,6 +39,7 @@ _CLASSIFICATION_TO_IMPACT: dict[str, tuple[str, str]] = {
     "permanent-freeze": ("Permanent fund freeze", "High"),
     "temporary-freeze": ("Temporary fund freeze", "Medium"),
     "dilution": ("Dilution / unfair redemption", "Medium"),
+    "unfair-redemption": ("Dilution / unfair redemption", "Medium"),
     "oracle-abuse": ("Oracle abuse", "Medium"),
     "dos": ("Loss of liveness (DoS)", "Medium"),
     "governance-capture": ("Governance capture", "High"),

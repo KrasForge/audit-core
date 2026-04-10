@@ -1,0 +1,32 @@
+{
+  "findings": [
+    {
+      "findingId": "",
+      "title": "",
+      "impactCategory": "",
+      "typicalSeverity": "",
+      "accessLevel": "",
+      "scope": "",
+      "triagePreFill": {
+        "permissionless": false,
+        "realistic": false,
+        "protocolWide": false,
+        "permanent": false,
+        "directTheft": false,
+        "violatesAssumptions": false,
+        "chainable": false
+      },
+      "confidenceScore": {
+        "hasPoc": false,
+        "rootCauseVerified": false,
+        "impactQuantified": false,
+        "autoConfidence": ""
+      },
+      "platformRubric": {
+        "platform": "",
+        "suggestedSeverity": "",
+        "rubricNotes": ""
+      }
+    }
+  ]
+}

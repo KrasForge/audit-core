@@ -1,0 +1,59 @@
+{
+  "servers": {
+    "audit-core": {
+      "type": "stdio",
+      "command": "/usr/bin/python3",
+      "args": ["-m", "audit_core.mcp_server", "--output-dir", "${workspaceFolder}/audit-output"]
+    },
+
+    "github": {
+      "command": "flatpak-spawn",
+      "args": ["--host", "bash", "-c", "set -a && source /home/ik/Desktop/Auditing/audit-core/.env && set +a && source ~/.nvm/nvm.sh && GITHUB_PERSONAL_ACCESS_TOKEN=$GITHUB_TOKEN npx -y @modelcontextprotocol/server-github"]
+    },
+
+    "etherscan": {
+      "command": "flatpak-spawn",
+      "args": ["--host", "bash", "-c", "set -a && source /home/ik/Desktop/Auditing/audit-core/.env && set +a && source ~/.nvm/nvm.sh && npx -y mcp-etherscan-server"]
+    },
+
+    "fetch": {
+      "command": "flatpak-spawn",
+      "args": ["--host", "/home/ik/.local/bin/uvx", "mcp-server-fetch"]
+    },
+
+    "evm": {
+      "command": "flatpak-spawn",
+      "args": ["--host", "bash", "-c", "set -a && source /home/ik/Desktop/Auditing/audit-core/.env && set +a && source ~/.nvm/nvm.sh && RPC_PROVIDER_URL=https://eth-sepolia.g.alchemy.com/v2/$ALCHEMY_API_KEY npx -y evm-mcp"]
+    },
+
+    "duckduckgo": {
+      "command": "flatpak-spawn",
+      "args": ["--host", "bash", "-c", "source ~/.nvm/nvm.sh && npx -y duckduckgo-mcp-server"]
+    },
+
+    "sqlite-kb": {
+      "command": "flatpak-spawn",
+      "args": ["--host", "bash", "-c", "source ~/.nvm/nvm.sh && npx -y mcp-server-sqlite /home/ik/Desktop/Auditing/audit-core/audit-output/knowledge-base.db"]
+    },
+
+    "alchemy": {
+      "command": "flatpak-spawn",
+      "args": ["--host", "bash", "-c", "set -a && source /home/ik/Desktop/Auditing/audit-core/.env && set +a && source ~/.nvm/nvm.sh && npx -y @alchemy/mcp-server"]
+    },
+
+    "tenderly": {
+      "command": "flatpak-spawn",
+      "args": ["--host", "bash", "-c", "set -a && source /home/ik/Desktop/Auditing/audit-core/.env && set +a && source ~/.nvm/nvm.sh && node /home/ik/Desktop/Auditing/mcp-tenderly/dist/index.js"]
+    },
+
+    "dune": {
+      "command": "flatpak-spawn",
+      "args": ["--host", "bash", "-c", "set -a && source /home/ik/Desktop/Auditing/audit-core/.env && set +a && cd /home/ik/Desktop/Auditing/dune-analytics-mcp && /home/ik/.local/bin/uv run python main.py"]
+    },
+
+    "context7": {
+      "command": "flatpak-spawn",
+      "args": ["--host", "bash", "-c", "source ~/.nvm/nvm.sh && npx -y @upstash/context7-mcp"]
+    }
+  }
+}

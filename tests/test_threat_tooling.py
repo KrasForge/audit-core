@@ -13,9 +13,11 @@ from audit_core.models import RiskCluster, ThreatModel
 from audit_core.phases.p2_threat_modeling.threat_tooling import (
     _find_source_root,
     build_attack_trees,
+    _collect_sources,
     _detect_protocol_types,
     _annotate_defenses,
     _build_boundary_tree,
+    generate_hypotheses_llm,
     run_certora_check,
     run_echidna_config,
     run_foundry_invariant_check,
@@ -813,3 +815,210 @@ class TestOrchestratorAttackTrees:
         )
         # No fingerprint → no protocol types → only boundary-derived (if any)
         assert isinstance(result.attackTrees, list)
+
+
+# ── _collect_sources ───────────────────────────────────────────────────────
+
+
+class TestCollectSources:
+    def test_collects_sol_files(self, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Vault.sol").write_text("contract Vault {}")
+        result = _collect_sources(tmp_path)
+        assert "contract Vault" in result
+
+    def test_skips_node_modules(self, tmp_path):
+        nm = tmp_path / "node_modules" / "dep"
+        nm.mkdir(parents=True)
+        (nm / "Lib.sol").write_text("library Lib {}")
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Main.sol").write_text("contract Main {}")
+        result = _collect_sources(tmp_path)
+        assert "Lib" not in result
+        assert "Main" in result
+
+    def test_skips_lib_dir(self, tmp_path):
+        lib = tmp_path / "lib" / "forge-std"
+        lib.mkdir(parents=True)
+        (lib / "Test.sol").write_text("contract Test {}")
+        result = _collect_sources(tmp_path)
+        assert "Test" not in result
+
+    def test_empty_repo(self, tmp_path):
+        result = _collect_sources(tmp_path)
+        assert result == ""
+
+    def test_respects_max_chars(self, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        # Create a large file that exceeds limit
+        (src / "Big.sol").write_text("x" * 200)
+        result = _collect_sources(tmp_path, max_chars=100)
+        # Should be truncated — only include files up to limit
+        assert len(result) <= 300  # header + some content
+
+
+# ── generate_hypotheses_llm ────────────────────────────────────────────────
+
+LLM_MOD = "audit_core.phases.p2_threat_modeling.threat_tooling"
+
+
+class TestGenerateHypothesesLLM:
+    @patch(f"{LLM_MOD}.generate_hypotheses_llm.__module__", create=True)
+    @patch("audit_core.llm.available", return_value=False)
+    def test_not_available(self, mock_avail, tmp_path):
+        result = generate_hypotheses_llm(tmp_path, {}, [], [])
+        assert result == []
+
+    @patch("audit_core.llm.available", return_value=True)
+    def test_no_sources(self, mock_avail, tmp_path):
+        result = generate_hypotheses_llm(tmp_path, {}, [], [])
+        assert result == []
+
+    @patch("audit_core.llm.complete_json", return_value=[
+        {"hypothesis": "First depositor can steal funds via inflation attack",
+         "riskCluster": "share-price-integrity",
+         "testStrategy": "fuzz"},
+        {"hypothesis": "Missing slippage check in withdraw",
+         "riskCluster": "value-extraction",
+         "testStrategy": "unit-test"},
+    ])
+    @patch("audit_core.llm.available", return_value=True)
+    def test_generates_hypotheses(self, mock_avail, mock_complete, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Vault.sol").write_text("contract Vault { function deposit() external {} }")
+        result = generate_hypotheses_llm(
+            tmp_path, {"category": "vault"}, [], [], output_dir=tmp_path,
+        )
+        assert len(result) == 2
+        assert result[0].hypothesis == "First depositor can steal funds via inflation attack"
+        assert result[0].riskCluster == "share-price-integrity"
+        assert result[0].testStrategy == "fuzz"
+
+    @patch("audit_core.llm.complete_json", return_value=[
+        {"hypothesis": "Existing hypothesis", "riskCluster": "a", "testStrategy": "fuzz"},
+        {"hypothesis": "New hypothesis", "riskCluster": "b", "testStrategy": "manual-review"},
+    ])
+    @patch("audit_core.llm.available", return_value=True)
+    def test_deduplicates_against_existing(self, mock_avail, mock_complete, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Vault.sol").write_text("contract Vault {}")
+        existing = [{"hypothesis": "Existing hypothesis"}]
+        result = generate_hypotheses_llm(
+            tmp_path, {}, [], existing, output_dir=tmp_path,
+        )
+        assert len(result) == 1
+        assert result[0].hypothesis == "New hypothesis"
+
+    @patch("audit_core.llm.complete_json", return_value={
+        "hypotheses": [
+            {"hypothesis": "Wrapped response", "riskCluster": "a", "testStrategy": "fuzz"},
+        ]
+    })
+    @patch("audit_core.llm.available", return_value=True)
+    def test_handles_wrapped_response(self, mock_avail, mock_complete, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "X.sol").write_text("contract X {}")
+        result = generate_hypotheses_llm(tmp_path, {}, [], [], output_dir=tmp_path)
+        assert len(result) == 1
+
+    @patch("audit_core.llm.complete_json", side_effect=RuntimeError("LLM down"))
+    @patch("audit_core.llm.available", return_value=True)
+    def test_graceful_failure(self, mock_avail, mock_complete, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "X.sol").write_text("contract X {}")
+        result = generate_hypotheses_llm(tmp_path, {}, [], [], output_dir=tmp_path)
+        assert result == []
+
+    @patch("audit_core.llm.complete_json", return_value=[
+        {"hypothesis": "H1", "riskCluster": "a", "testStrategy": "fuzz"},
+    ])
+    @patch("audit_core.llm.available", return_value=True)
+    def test_saves_raw_output(self, mock_avail, mock_complete, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "X.sol").write_text("contract X {}")
+        generate_hypotheses_llm(tmp_path, {}, [], [], output_dir=tmp_path)
+        raw_file = tmp_path / "raw" / "llm-hypotheses.txt"
+        assert raw_file.exists()
+
+    @patch("audit_core.llm.complete_json", return_value=[
+        "not a dict",
+        {"hypothesis": "Valid", "riskCluster": "a", "testStrategy": "fuzz"},
+        {"no_hypothesis_key": True},
+    ])
+    @patch("audit_core.llm.available", return_value=True)
+    def test_skips_invalid_items(self, mock_avail, mock_complete, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "X.sol").write_text("contract X {}")
+        result = generate_hypotheses_llm(tmp_path, {}, [], [], output_dir=tmp_path)
+        assert len(result) == 1
+        assert result[0].hypothesis == "Valid"
+
+
+# ── orchestrator with --llm ────────────────────────────────────────────────
+
+
+class TestRunThreatToolingLLM:
+    @patch(f"{LLM_MOD}.generate_hypotheses_llm", return_value=[])
+    def test_llm_flag_calls_generator(self, mock_gen, tmp_path):
+        run_threat_tooling(
+            tmp_path, {}, {}, output_dir=tmp_path, skip_tools=True, llm=True,
+        )
+        mock_gen.assert_called_once()
+
+    def test_llm_false_skips_generator(self, tmp_path):
+        with patch(f"{LLM_MOD}.generate_hypotheses_llm") as mock_gen:
+            run_threat_tooling(
+                tmp_path, {}, {}, output_dir=tmp_path, skip_tools=True, llm=False,
+            )
+            mock_gen.assert_not_called()
+
+    @patch(f"{LLM_MOD}.generate_hypotheses_llm")
+    def test_llm_hypotheses_merged(self, mock_gen, tmp_path):
+        from audit_core.models import Hypothesis
+        mock_gen.return_value = [
+            Hypothesis(hypothesis="LLM finding", riskCluster="test", testStrategy="fuzz"),
+        ]
+        result = run_threat_tooling(
+            tmp_path, {}, {}, output_dir=tmp_path, skip_tools=True, llm=True,
+        )
+        hyps = result.hypotheses
+        assert any(
+            (h.hypothesis if hasattr(h, "hypothesis") else h.get("hypothesis")) == "LLM finding"
+            for h in hyps
+        )
+
+    @patch(f"{LLM_MOD}.generate_hypotheses_llm")
+    def test_llm_preserves_existing_hypotheses(self, mock_gen, tmp_path):
+        from audit_core.models import Hypothesis
+        mock_gen.return_value = [
+            Hypothesis(hypothesis="New", riskCluster="a", testStrategy="fuzz"),
+        ]
+        existing_tm = {
+            "hypotheses": [
+                {"hypothesis": "Existing", "riskCluster": "b", "testStrategy": "manual-review"},
+            ],
+        }
+        result = run_threat_tooling(
+            tmp_path, {}, existing_tm, output_dir=tmp_path, skip_tools=True, llm=True,
+        )
+        hyps = result.hypotheses
+        assert len(hyps) == 2
+
+    @patch(f"{LLM_MOD}.generate_hypotheses_llm")
+    def test_llm_receives_fingerprint(self, mock_gen, tmp_path):
+        mock_gen.return_value = []
+        fp = {"category": "vault"}
+        run_threat_tooling(
+            tmp_path, {}, {}, output_dir=tmp_path, skip_tools=True, llm=True, fingerprint=fp,
+        )
+        call_args = mock_gen.call_args
+        assert call_args[0][1] == fp  # second positional arg is fingerprint

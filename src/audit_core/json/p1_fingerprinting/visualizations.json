@@ -15,6 +15,22 @@
       "path": ""
     }
   ],
+  "sequenceDiagrams": [
+    {
+      "tool": "",
+      "scope": "",
+      "format": "",
+      "path": ""
+    }
+  ],
+  "flattenedFiles": [
+    {
+      "tool": "",
+      "scope": "",
+      "format": "",
+      "path": ""
+    }
+  ],
   "storageMaps": [
     {
       "tool": "",
@@ -27,15 +43,7 @@
   "cfgs": [
     {
       "tool": "",
-      "contract": "",
-      "format": "",
-      "path": ""
-    }
-  ],
-  "sequenceDiagrams": [
-    {
-      "tool": "",
-      "flow": "",
+      "address": "",
       "format": "",
       "path": ""
     }
@@ -44,6 +52,7 @@
     {
       "tool": "",
       "address": "",
+      "format": "",
       "path": ""
     }
   ],
