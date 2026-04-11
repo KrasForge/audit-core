@@ -18,7 +18,8 @@ import json
 from dataclasses import asdict
 from pathlib import Path
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import Context, FastMCP
+from pydantic import AnyUrl
 
 mcp = FastMCP(
     "audit-core",
@@ -53,7 +54,7 @@ def _upstream(output_dir: Path, phase_dir: str, name: str) -> dict:
     return _load_json_file(output_dir / phase_dir / name)
 
 
-def _write_and_return(path: Path, data: dict) -> dict:
+async def _write_and_return(path: Path, data: dict, ctx: Context | None = None) -> dict:
     from audit_core.render import render as _render_md
 
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -61,6 +62,14 @@ def _write_and_return(path: Path, data: dict) -> dict:
     md = _render_md(path.name, data)
     if md:
         path.with_suffix(".md").write_text(md + "\n")
+    # Notify subscribed clients that this artifact changed.
+    if ctx is not None:
+        try:
+            await ctx.session.send_resource_updated(
+                AnyUrl(f"audit://{path.name}"),
+            )
+        except Exception:
+            pass  # no active subscription — safe to ignore
     return data
 
 
@@ -68,10 +77,11 @@ def _write_and_return(path: Path, data: dict) -> dict:
 
 
 @mcp.tool()
-def scope_recon(
+async def scope_recon(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 0.1 — Auto-populate scope.json from a repository.
 
@@ -82,14 +92,15 @@ def scope_recon(
     r, o = _resolve(repo, output_dir)
     p0 = o / "p0_scoping"
     result = run_scope_recon(r, output_dir=p0, skip_tools=skip_tools)
-    return _write_and_return(p0 / "scope.json", result.to_dict())
+    return await _write_and_return(p0 / "scope.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
-def provenance_check(
+async def provenance_check(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 0.2 — Verify commit, submodules, vendored deps, build reproducibility."""
     from audit_core.phases.p0_scoping.provenance_check import run_provenance_check
@@ -98,17 +109,18 @@ def provenance_check(
     p0 = o / "p0_scoping"
     scope = _upstream(o, "p0_scoping", "scope.json")
     result = run_provenance_check(r, scope, output_dir=p0, skip_tools=skip_tools)
-    return _write_and_return(p0 / "provenance.json", result.to_dict())
+    return await _write_and_return(p0 / "provenance.json", result.to_dict(), ctx)
 
 
 # ── Phase 1 Tools ──────────────────────────────────────────────────────
 
 
 @mcp.tool()
-def environment_setup(
+async def environment_setup(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 1.1 — Detect compiler, build system, test framework, run build + tests."""
     from audit_core.phases.p1_fingerprinting.environment_setup import (
@@ -123,14 +135,15 @@ def environment_setup(
         r, scope, provenance, output_dir=p1,
         skip_tests=skip_tools, skip_coverage=skip_tools,
     )
-    return _write_and_return(p1 / "environment.json", result.to_dict())
+    return await _write_and_return(p1 / "environment.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
-def surface_scan(
+async def surface_scan(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 1.2.1 — Protocol category, scope, ERCs, nSLOC, inheritance."""
     from audit_core.phases.p1_fingerprinting.surface_scan import run_surface_scan
@@ -140,14 +153,15 @@ def surface_scan(
     scope = _upstream(o, "p0_scoping", "scope.json")
     env = _upstream(o, "p1_fingerprinting", "environment.json")
     result = run_surface_scan(r, scope, env, output_dir=p1, skip_tools=skip_tools)
-    return _write_and_return(p1 / "fingerprint.json", result.to_dict())
+    return await _write_and_return(p1 / "fingerprint.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
-def control_plane_scan(
+async def control_plane_scan(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 1.2.2 — Privileged roles, auth model, access control patterns."""
     from audit_core.phases.p1_fingerprinting.control_plane_scan import (
@@ -162,14 +176,15 @@ def control_plane_scan(
     result = run_control_plane_scan(
         r, scope, fp, env, output_dir=p1, skip_tools=skip_tools,
     )
-    return _write_and_return(p1 / "actors.json", result.to_dict())
+    return await _write_and_return(p1 / "actors.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
-def value_flow_scan(
+async def value_flow_scan(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 1.2.3 — Token surface, custody, fees, MEV exposure."""
     from audit_core.phases.p1_fingerprinting.value_flow_scan import (
@@ -184,14 +199,15 @@ def value_flow_scan(
     result = run_value_flow_scan(
         r, scope, fp, env, output_dir=p1, skip_tools=skip_tools,
     )
-    return _write_and_return(p1 / "value-flow.json", result.to_dict())
+    return await _write_and_return(p1 / "value-flow.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
-def dependency_scan(
+async def dependency_scan(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 1.2.4 — External dependencies, lifecycle risks, coverage gaps."""
     from audit_core.phases.p1_fingerprinting.dependency_scan import (
@@ -208,14 +224,15 @@ def dependency_scan(
     )
     existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     existing_fp["dependencies"] = [asdict(d) for d in result]
-    return _write_and_return(p1 / "fingerprint.json", existing_fp)
+    return await _write_and_return(p1 / "fingerprint.json", existing_fp, ctx)
 
 
 @mcp.tool()
-def test_scan(
+async def test_scan(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 1.2.5 — Existing test suite analysis, coverage baseline."""
     from audit_core.phases.p1_fingerprinting.test_scan import run_test_scan
@@ -228,15 +245,16 @@ def test_scan(
     result = run_test_scan(r, scope, fp, env, output_dir=p1, skip_tools=skip_tools)
     existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     existing_fp["testScan"] = asdict(result)
-    return _write_and_return(p1 / "fingerprint.json", existing_fp)
+    return await _write_and_return(p1 / "fingerprint.json", existing_fp, ctx)
 
 
 @mcp.tool()
-def doc_recon(
+async def doc_recon(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
     llm: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 1.6 — Previous audits, related exploits, spec-drift, git history."""
     from audit_core.phases.p1_fingerprinting.doc_recon import run_doc_recon
@@ -246,14 +264,15 @@ def doc_recon(
     scope = _upstream(o, "p0_scoping", "scope.json")
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     result = run_doc_recon(r, scope, fp, output_dir=p1, skip_tools=skip_tools, llm=llm)
-    return _write_and_return(p1 / "recon.json", result.to_dict())
+    return await _write_and_return(p1 / "recon.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
-def metadata_fingerprint(
+async def metadata_fingerprint(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 1.3.1 — Compiler metadata fingerprinting per contract."""
     from audit_core.phases.p1_fingerprinting.metadata_fingerprint import (
@@ -267,18 +286,20 @@ def metadata_fingerprint(
     result = run_metadata_fingerprint(r, scope, env, output_dir=p1, skip_tools=skip_tools)
     existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     existing_fp["metadataFingerprints"] = [asdict(f) for f in result]
-    return _write_and_return(p1 / "fingerprint.json", existing_fp)
+    return await _write_and_return(p1 / "fingerprint.json", existing_fp, ctx)
 
 
 @mcp.tool()
-def selector_fingerprint(
+async def selector_fingerprint(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 1.3.2 — Function selector collision & shadow detection."""
     from audit_core.phases.p1_fingerprinting.selector_fingerprint import (
         run_selector_fingerprint,
+        scan_erc_compliance_diff,
     )
 
     r, o = _resolve(repo, output_dir)
@@ -289,14 +310,18 @@ def selector_fingerprint(
     result = run_selector_fingerprint(r, scope, fp, env, output_dir=p1, skip_tools=skip_tools)
     existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     existing_fp["selectorFingerprints"] = [asdict(f) for f in result]
-    return _write_and_return(p1 / "fingerprint.json", existing_fp)
+    existing_fp["ercComplianceDiff"] = [
+        asdict(d) for d in scan_erc_compliance_diff(r, existing_fp)
+    ]
+    return await _write_and_return(p1 / "fingerprint.json", existing_fp, ctx)
 
 
 @mcp.tool()
-def abi_fingerprint(
+async def abi_fingerprint(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 1.3.3 — ABI-level fingerprinting for known vulnerability patterns."""
     from audit_core.phases.p1_fingerprinting.abi_fingerprint import (
@@ -311,14 +336,15 @@ def abi_fingerprint(
     result = run_abi_fingerprint(r, scope, fp, env, output_dir=p1, skip_tools=skip_tools)
     existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     existing_fp["abiFingerprints"] = [asdict(f) for f in result]
-    return _write_and_return(p1 / "fingerprint.json", existing_fp)
+    return await _write_and_return(p1 / "fingerprint.json", existing_fp, ctx)
 
 
 @mcp.tool()
-def structural_fingerprint(
+async def structural_fingerprint(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 1.3.4 — AST structural fingerprinting for code similarity."""
     from audit_core.phases.p1_fingerprinting.structural_fingerprint import (
@@ -333,14 +359,15 @@ def structural_fingerprint(
     result = run_structural_fingerprint(r, scope, fp, env, output_dir=p1, skip_tools=skip_tools)
     existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     existing_fp["structuralFingerprints"] = [asdict(f) for f in result]
-    return _write_and_return(p1 / "fingerprint.json", existing_fp)
+    return await _write_and_return(p1 / "fingerprint.json", existing_fp, ctx)
 
 
 @mcp.tool()
-def similarity_fingerprint(
+async def similarity_fingerprint(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 1.3.5 — Cross-contract similarity detection."""
     from audit_core.phases.p1_fingerprinting.similarity_fingerprint import (
@@ -355,13 +382,14 @@ def similarity_fingerprint(
     result = run_similarity_fingerprint(r, scope, fp, env, output_dir=p1, skip_tools=skip_tools)
     existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     existing_fp["similarityFingerprints"] = [asdict(f) for f in result]
-    return _write_and_return(p1 / "fingerprint.json", existing_fp)
+    return await _write_and_return(p1 / "fingerprint.json", existing_fp, ctx)
 
 
 @mcp.tool()
-def fingerprinting_questions(
+async def fingerprinting_questions(
     repo: str,
     output_dir: str | None = None,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 1.4 — Attack surface questions: lifecycle, timing, encoding, invariants."""
     from audit_core.phases.p1_fingerprinting.fingerprinting_questions import (
@@ -375,14 +403,15 @@ def fingerprinting_questions(
     actors = _upstream(o, "p1_fingerprinting", "actors.json")
     vf = _upstream(o, "p1_fingerprinting", "value-flow.json")
     result = run_fingerprinting_questions(r, scope, fp, actors, vf, output_dir=p1)
-    return _write_and_return(p1 / "attack-surface.json", result.to_dict())
+    return await _write_and_return(p1 / "attack-surface.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
-def forge_coverage(
+async def forge_coverage(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 1.5.1 — Forge test coverage analysis."""
     from audit_core.phases.p1_fingerprinting.forge_coverage import (
@@ -398,14 +427,15 @@ def forge_coverage(
     result = run_forge_coverage(r, scope, fp, atk, actors, output_dir=p1, skip_tools=skip_tools)
     existing_atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
     existing_atk["testCoverage"] = asdict(result)
-    return _write_and_return(p1 / "attack-surface.json", existing_atk)
+    return await _write_and_return(p1 / "attack-surface.json", existing_atk, ctx)
 
 
 @mcp.tool()
-def hardhat_coverage(
+async def hardhat_coverage(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 1.5.2 — Hardhat test coverage analysis."""
     from audit_core.phases.p1_fingerprinting.hardhat_coverage import (
@@ -421,14 +451,15 @@ def hardhat_coverage(
     result = run_hardhat_coverage(r, scope, fp, atk, actors, output_dir=p1, skip_tools=skip_tools)
     existing_atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
     existing_atk["testCoverage"] = asdict(result)
-    return _write_and_return(p1 / "attack-surface.json", existing_atk)
+    return await _write_and_return(p1 / "attack-surface.json", existing_atk, ctx)
 
 
 @mcp.tool()
-def source_level_arch_viz(
+async def source_level_arch_viz(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 1.7.1 — Call graphs, inheritance graphs, sequence diagrams."""
     from audit_core.phases.p1_fingerprinting.source_level_arch_viz import (
@@ -442,14 +473,15 @@ def source_level_arch_viz(
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     viz = _upstream(o, "p1_fingerprinting", "visualizations.json")
     result = run_source_level_arch_viz(r, scope, env, fp, viz, output_dir=p1, skip_tools=skip_tools)
-    return _write_and_return(p1 / "visualizations.json", result.to_dict())
+    return await _write_and_return(p1 / "visualizations.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
-def storage_layout_viz(
+async def storage_layout_viz(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 1.7.2 — Storage layout extraction and upgrade baseline."""
     from audit_core.phases.p1_fingerprinting.storage_layout_viz import (
@@ -463,14 +495,15 @@ def storage_layout_viz(
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     viz = _upstream(o, "p1_fingerprinting", "visualizations.json")
     result = run_storage_layout_viz(r, scope, env, fp, viz, output_dir=p1, skip_tools=skip_tools)
-    return _write_and_return(p1 / "visualizations.json", result.to_dict())
+    return await _write_and_return(p1 / "visualizations.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
-def bytecode_arch_viz(
+async def bytecode_arch_viz(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 1.7.3 — Bytecode-level CFGs and decompilation."""
     from audit_core.phases.p1_fingerprinting.bytecode_arch_viz import (
@@ -483,13 +516,14 @@ def bytecode_arch_viz(
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     viz = _upstream(o, "p1_fingerprinting", "visualizations.json")
     result = run_bytecode_arch_viz(r, scope, fp, viz, output_dir=p1, skip_tools=skip_tools)
-    return _write_and_return(p1 / "visualizations.json", result.to_dict())
+    return await _write_and_return(p1 / "visualizations.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
-def graph_analysis(
+async def graph_analysis(
     repo: str,
     output_dir: str | None = None,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 1.7.5 — Parse visualization graphs, extract structural facts, cross-reference."""
     from audit_core.phases.p1_fingerprinting.graph_analysis import run_graph_analysis
@@ -503,18 +537,20 @@ def graph_analysis(
     attack_surface = _upstream(o, "p1_fingerprinting", "attack-surface.json")
     value_flow = _upstream(o, "p1_fingerprinting", "value-flow.json")
     result = run_graph_analysis(
-        viz, scope, fp, actors, attack_surface, value_flow, output_dir=p1,
+        viz, scope, fp, actors, attack_surface, value_flow,
+        repo=r, output_dir=p1,
     )
-    return _write_and_return(p1 / "graph-analysis.json", result.to_dict())
+    return await _write_and_return(p1 / "graph-analysis.json", result.to_dict(), ctx)
 
 
 # ── Phase 2 Tools ──────────────────────────────────────────────────────
 
 
 @mcp.tool()
-def trust_boundaries(
+async def trust_boundaries(
     repo: str,
     output_dir: str | None = None,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 2.1.1 — Trust boundaries: external calls, privilege, oracles, assembly."""
     from audit_core.phases.p2_threat_modeling.trust_boundaries import (
@@ -530,15 +566,16 @@ def trust_boundaries(
     result = run_trust_boundaries(r, actors, fp, atk, tm, output_dir=p2)
     out = tm.copy()
     out.update(result.to_dict())
-    return _write_and_return(p2 / "threat-model.json", out)
+    return await _write_and_return(p2 / "threat-model.json", out, ctx)
 
 
 @mcp.tool()
-def threat_tooling(
+async def threat_tooling(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
     llm: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 2.1.4 — Threat tooling: risk clusters, hypotheses, attack trees.
 
@@ -556,15 +593,16 @@ def threat_tooling(
     result = run_threat_tooling(r, scope, tm, output_dir=p2, skip_tools=skip_tools, fingerprint=fp, llm=llm)
     out = tm.copy()
     out.update(result.to_dict())
-    return _write_and_return(p2 / "threat-model.json", out)
+    return await _write_and_return(p2 / "threat-model.json", out, ctx)
 
 
 @mcp.tool()
-def spec_reconstruction(
+async def spec_reconstruction(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
     llm: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 2.3 — Spec reconstruction: invariants, flow specs from code + docs.
 
@@ -587,16 +625,17 @@ def spec_reconstruction(
     # Write threat-model.json
     out = tm.copy()
     out.update(tm_result.to_dict())
-    _write_and_return(p2 / "threat-model.json", out)
+    await _write_and_return(p2 / "threat-model.json", out, ctx)
     # Write and return invariants.json
-    return _write_and_return(p2 / "invariants.json", inv_result.to_dict())
+    return await _write_and_return(p2 / "invariants.json", inv_result.to_dict(), ctx)
 
 
 @mcp.tool()
-def review_planning(
+async def review_planning(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 2.2 — Review planning: lane assignments, sub-phase ordering."""
     from audit_core.phases.p2_threat_modeling.review_planning import (
@@ -614,13 +653,14 @@ def review_planning(
     )
     out = tm.copy()
     out.update(result.to_dict())
-    return _write_and_return(p2 / "threat-model.json", out)
+    return await _write_and_return(p2 / "threat-model.json", out, ctx)
 
 
 @mcp.tool()
-def boundary_analysis(
+async def boundary_analysis(
     repo: str,
     output_dir: str | None = None,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 2.1.2 — Boundary analysis: cross-boundary trust paths and risk surfaces."""
     from audit_core.phases.p2_threat_modeling.boundary_analysis import (
@@ -637,14 +677,15 @@ def boundary_analysis(
     result = run_boundary_analysis(r, tm, actors, vf, atk, tm, output_dir=p2)
     out = tm.copy()
     out.update(result.to_dict())
-    return _write_and_return(p2 / "threat-model.json", out)
+    return await _write_and_return(p2 / "threat-model.json", out, ctx)
 
 
 @mcp.tool()
-def environment_audit(
+async def environment_audit(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 2.1.3 — Environment audit: deployment config, compiler, and infra risks."""
     from audit_core.phases.p2_threat_modeling.environment_audit import (
@@ -665,13 +706,14 @@ def environment_audit(
     )
     out = tm.copy()
     out.update(result.to_dict())
-    return _write_and_return(p2 / "threat-model.json", out)
+    return await _write_and_return(p2 / "threat-model.json", out, ctx)
 
 
 @mcp.tool()
-def threat_outputs(
+async def threat_outputs(
     repo: str,
     output_dir: str | None = None,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 2.4 — Threat outputs: final threat-model consolidation."""
     from audit_core.phases.p2_threat_modeling.threat_outputs import (
@@ -686,18 +728,19 @@ def threat_outputs(
     result = run_threat_outputs(r, actors, tm, output_dir=p2, value_flow=vf)
     out = tm.copy()
     out.update(result.to_dict())
-    return _write_and_return(p2 / "threat-model.json", out)
+    return await _write_and_return(p2 / "threat-model.json", out, ctx)
 
 
 # ── Phase 3 Tools ──────────────────────────────────────────────────────
 
 
 @mcp.tool()
-def standard_static_analyzers(
+async def standard_static_analyzers(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
     llm: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 3.1 — Static analysis: standard analyzers + custom patterns + bytecode + visualization.
 
@@ -750,16 +793,17 @@ def standard_static_analyzers(
     viz = run_viz_arch_extraction(
         r, scope, existing_viz, output_dir=p3, skip_tools=skip_tools,
     )
-    _write_and_return(p3 / "visualizations.json", viz.to_dict())
+    await _write_and_return(p3 / "visualizations.json", viz.to_dict(), ctx)
 
-    return _write_and_return(p3 / "static-analysis.json", result.to_dict())
+    return await _write_and_return(p3 / "static-analysis.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
-def triage_workflow(
+async def triage_workflow(
     repo: str,
     output_dir: str | None = None,
     llm: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 3.2 — Full triage pipeline: workflow → cross-ref → FP classification → output.
 
@@ -807,14 +851,15 @@ def triage_workflow(
     # 3.2.4 — Triage output (validate, stats, summary report)
     triage_result = run_triage_output(triage_dict, output_dir=p3)
 
-    return _write_and_return(p3 / "triage.json", triage_result.to_dict())
+    return await _write_and_return(p3 / "triage.json", triage_result.to_dict(), ctx)
 
 
 @mcp.tool()
-def coverage_analysis(
+async def coverage_analysis(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 3.3 — Coverage analysis: line/branch/function coverage gaps."""
     from audit_core.phases.p3_automated_triage.coverage_analysis import (
@@ -826,17 +871,18 @@ def coverage_analysis(
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
     result = run_coverage_analysis(r, fp, atk, output_dir=p3, skip_tools=skip_tools)
-    return _write_and_return(p3 / "coverage-analysis.json", result)
+    return await _write_and_return(p3 / "coverage-analysis.json", result, ctx)
 
 
 # ── Phase 4A Tool ──────────────────────────────────────────────────────
 
 
 @mcp.tool()
-def review_prep(
+async def review_prep(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 4A — Automated review prep: transfer sites, auth surface, CVEs, upgrade checks, gas patterns."""
     from audit_core.phases.p4_manual_review.automated_review_prep import (
@@ -846,14 +892,15 @@ def review_prep(
     r, o = _resolve(repo, output_dir)
     p4 = o / "p4_manual_review"
     result = run_automated_review_prep(r, output_dir=p4, skip_tools=skip_tools)
-    return _write_and_return(p4 / "review-prep.json", result.to_dict())
+    return await _write_and_return(p4 / "review-prep.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
-def review_workspace(
+async def review_workspace(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 4B — Semi-automated review: accounting equations, diff targets, MEV surface, fuzz scaffolds."""
     from audit_core.phases.p4_manual_review.semi_automated_review import (
@@ -887,17 +934,18 @@ def review_workspace(
         output_dir=p4,
         skip_tools=skip_tools,
     )
-    return _write_and_return(p4 / "review-workspace.json", result.to_dict())
+    return await _write_and_return(p4 / "review-workspace.json", result.to_dict(), ctx)
 
 
 # ── Phase 5 Tools ──────────────────────────────────────────────────────
 
 
 @mcp.tool()
-def test_prep(
+async def test_prep(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 5A — Test prep: existing suite analysis, invariant discovery, differential scaffolds."""
     from audit_core.phases.p5_dynamic_analysis.automated_test_prep import (
@@ -912,14 +960,15 @@ def test_prep(
     result = run_automated_test_prep(
         r, scope, fp, prov, output_dir=p5, skip_tools=skip_tools,
     )
-    return _write_and_return(p5 / "test-prep.json", result.to_dict())
+    return await _write_and_return(p5 / "test-prep.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
-def test_workspace(
+async def test_workspace(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 5B — Test workspace: handler scaffolds, fuzz campaigns, adversarial mocks."""
     from audit_core.phases.p5_dynamic_analysis.semi_automated_testing import (
@@ -937,13 +986,14 @@ def test_workspace(
         r, fp, tp, inv, tm, findings=findings,
         output_dir=p5, skip_tools=skip_tools,
     )
-    return _write_and_return(p5 / "test-workspace.json", result.to_dict())
+    return await _write_and_return(p5 / "test-workspace.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
-def test_results(
+async def test_results(
     repo: str,
     output_dir: str | None = None,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 5C — Manual dynamic analysis: collect and aggregate test results from all lanes."""
     from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (
@@ -961,17 +1011,18 @@ def test_results(
         untested_invariants=untested or None,
         output_dir=p5,
     )
-    return _write_and_return(p5 / "test-results.json", result.to_dict())
+    return await _write_and_return(p5 / "test-results.json", result.to_dict(), ctx)
 
 
 # ── Phase 6 Tools ──────────────────────────────────────────────────────
 
 
 @mcp.tool()
-def exploit_prep(
+async def exploit_prep(
     repo: str,
     output_dir: str | None = None,
     llm: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 6A — Exploit prep: candidates with economics templates.
 
@@ -994,14 +1045,15 @@ def exploit_prep(
         r, findings, test_results, actors, tm, scope, atk,
         output_dir=p6, fingerprint=fp, llm=llm,
     )
-    return _write_and_return(p6 / "exploit-prep.json", result.to_dict())
+    return await _write_and_return(p6 / "exploit-prep.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
-def exploit_validation(
+async def exploit_validation(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 6B — Exploit validation: red team checklists, compilation, incentive screens."""
     from audit_core.phases.p6_exploit_development.semi_automated_validation import (
@@ -1016,13 +1068,14 @@ def exploit_validation(
     result = run_semi_automated_validation(
         r, ep, tm, scope, output_dir=p6, skip_tools=skip_tools,
     )
-    return _write_and_return(p6 / "exploit-validation.json", result.to_dict())
+    return await _write_and_return(p6 / "exploit-validation.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
-def validated_findings(
+async def validated_findings(
     repo: str,
     output_dir: str | None = None,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 6C — Validated findings: promote candidates, assemble validated-findings.json."""
     from audit_core.phases.p6_exploit_development.manual_exploit_development import (
@@ -1034,16 +1087,17 @@ def validated_findings(
     ep = _upstream(o, "p6_exploit_development", "exploit-prep.json")
     ev = _upstream(o, "p6_exploit_development", "exploit-validation.json")
     result = run_manual_exploit_development(r, ep, ev, output_dir=p6)
-    return _write_and_return(p6 / "validated-findings.json", result.to_dict())
+    return await _write_and_return(p6 / "validated-findings.json", result.to_dict(), ctx)
 
 
 # ── Phase 7 Tools ──────────────────────────────────────────────────────
 
 
 @mcp.tool()
-def severity_prep(
+async def severity_prep(
     repo: str,
     output_dir: str | None = None,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 7A — Severity prep: impact pre-fill, confidence scoring, platform rubrics."""
     from audit_core.phases.p7_severity_triage.automated_severity_prep import (
@@ -1059,14 +1113,15 @@ def severity_prep(
     result = run_automated_severity_prep(
         r, vf, test_results, scope, tm, output_dir=p7,
     )
-    return _write_and_return(p7 / "severity-prep.json", result.to_dict())
+    return await _write_and_return(p7 / "severity-prep.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
-def severity_calibration(
+async def severity_calibration(
     repo: str,
     output_dir: str | None = None,
     llm: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 7B — Severity calibration: chain detection, condition annotation, design vs impl."""
     from audit_core.phases.p7_severity_triage.semi_automated_calibration import (
@@ -1082,13 +1137,14 @@ def severity_calibration(
     result = run_semi_automated_calibration(
         r, sp, vf, tm, scope, output_dir=p7, llm=llm,
     )
-    return _write_and_return(p7 / "severity-calibration.json", result.to_dict())
+    return await _write_and_return(p7 / "severity-calibration.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
-def severity_triage(
+async def severity_triage(
     repo: str,
     output_dir: str | None = None,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 7C — Severity triage: final severity judgment → triaged-findings.json."""
     from audit_core.phases.p7_severity_triage.manual_severity_judgment import (
@@ -1105,17 +1161,18 @@ def severity_triage(
     result = run_manual_severity_judgment(
         r, sp, sc, vf, tm, scope, output_dir=p7,
     )
-    return _write_and_return(p7 / "triaged-findings.json", result.to_dict())
+    return await _write_and_return(p7 / "triaged-findings.json", result.to_dict(), ctx)
 
 
 # ── Phase 8 Tool ───────────────────────────────────────────────────────
 
 
 @mcp.tool()
-def report_prep(
+async def report_prep(
     repo: str,
     output_dir: str | None = None,
     llm: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 8A — Report prep: finding IDs, pre-filled write-ups, platform template.
 
@@ -1136,13 +1193,14 @@ def report_prep(
     result = run_automated_report_prep(
         r, triaged, scope, fp, tm, tr, vf, output_dir=p8, llm=llm,
     )
-    return _write_and_return(p8 / "report-prep.json", result.to_dict())
+    return await _write_and_return(p8 / "report-prep.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
-def report_validation(
+async def report_validation(
     repo: str,
     output_dir: str | None = None,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 8B — Report validation: hardening checks, completeness, packaging, compliance, disputes."""
     from audit_core.phases.p8_reporting.semi_automated_report_validation import (
@@ -1158,13 +1216,14 @@ def report_validation(
     result = run_semi_automated_report_validation(
         r, rp, triaged, scope, tm, output_dir=p8,
     )
-    return _write_and_return(p8 / "report-validation.json", result.to_dict())
+    return await _write_and_return(p8 / "report-validation.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
-def report_write(
+async def report_write(
     repo: str,
     output_dir: str | None = None,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 8C — Report writing: exec summary, polished findings, platform format, disputes."""
     from audit_core.phases.p8_reporting.manual_report_writing import (
@@ -1183,20 +1242,21 @@ def report_write(
     result = run_manual_report_writing(
         r, rp, rv, triaged, vf, scope, fp, tm, output_dir=p8,
     )
-    return _write_and_return(p8 / "report.json", result.to_dict())
+    return await _write_and_return(p8 / "report.json", result.to_dict(), ctx)
 
 
 # ── Phase 9 Tool ───────────────────────────────────────────────────────
 
 
 @mcp.tool()
-def remediation_check(
+async def remediation_check(
     repo: str,
     output_dir: str | None = None,
     deployment_info: str | None = None,
     fix_branch: str = "",
     base_branch: str = "",
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 9A — Remediation verification: fix verification, deployment, operational readiness."""
     from audit_core.phases.p9_remediation.automated_remediation import (
@@ -1223,7 +1283,30 @@ def remediation_check(
         output_dir=p9,
         skip_tools=skip_tools,
     )
-    return _write_and_return(p9 / "remediation.json", result.to_dict())
+    return await _write_and_return(p9 / "remediation.json", result.to_dict(), ctx)
+
+
+# ── Discoverability ────────────────────────────────────────────────────
+
+
+@mcp.tool()
+def list_artifacts() -> dict:
+    """List all pipeline artifacts with their phase, description, URI, and existence status."""
+    root = _get_resource_root()
+    artifacts = []
+    for name, info in _ARTIFACT_MAP.items():
+        phase_dir = info[0]
+        description = info[1]
+        filename = info[2] if len(info) > 2 else name
+        path = root / phase_dir / filename
+        artifacts.append({
+            "artifact": name,
+            "uri": f"audit://{name}",
+            "phase": phase_dir,
+            "description": description,
+            "exists": path.is_file(),
+        })
+    return {"artifacts": artifacts}
 
 
 # ── Resources ──────────────────────────────────────────────────────────

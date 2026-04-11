@@ -9,9 +9,10 @@ freshness, sequencing, governance honesty, bridge guarantees, etc.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
-from audit_core.models import EnvironmentAssumption, ThreatModel
+from audit_core.models import EnvironmentAssumption, ExternalStateDependency, ThreatModel
 from audit_core.runner import log, save_raw, which
 
 PHASE = "2.1.3"
@@ -436,6 +437,181 @@ def _assumptions_from_chain_checks(fingerprint: dict) -> list[EnvironmentAssumpt
     return results
 
 
+# ── external state dependency scanning ─────────────────────────────────────
+
+_EXT_CALL_RE = re.compile(r"(\b\w+)\.(\w+)\s*\(")
+
+_DEPENDENCY_METHODS: dict[str, str] = {
+    # price-feed
+    "latestAnswer": "price-feed",
+    "latestRoundData": "price-feed",
+    "getPrice": "price-feed",
+    "latestPrice": "price-feed",
+    "getRoundData": "price-feed",
+    # reserve-query
+    "getReserves": "reserve-query",
+    "slot0": "reserve-query",
+    "observe": "reserve-query",
+    "getAmountOut": "reserve-query",
+    "getAmountsOut": "reserve-query",
+    # vault-state
+    "totalAssets": "vault-state",
+    "convertToAssets": "vault-state",
+    "convertToShares": "vault-state",
+    "pricePerShare": "vault-state",
+    "exchangeRate": "vault-state",
+    "exchangeRateCurrent": "vault-state",
+    "exchangeRateStored": "vault-state",
+    # balance-check
+    "balanceOf": "balance-check",
+    # registry-lookup
+    "getAddress": "registry-lookup",
+    "getPool": "registry-lookup",
+    "getVault": "registry-lookup",
+}
+
+_IN_TX_MANIPULABLE: frozenset[str] = frozenset({
+    "latestAnswer", "latestRoundData", "getPrice", "latestPrice",
+    "getRoundData",
+    "getReserves", "slot0", "observe", "getAmountOut", "getAmountsOut",
+    "totalAssets", "convertToAssets", "convertToShares",
+    "pricePerShare", "exchangeRate", "exchangeRateCurrent",
+    "exchangeRateStored",
+    "balanceOf",
+})
+
+_HIGH_RISK_METHODS: frozenset[str] = frozenset({
+    "latestAnswer", "latestRoundData", "getPrice", "latestPrice",
+    "getRoundData",
+    "getReserves", "slot0",
+})
+
+_VALIDATION_PATTERNS: list[re.Pattern[str]] = [
+    re.compile(r"\bupdatedAt\b"),
+    re.compile(r"\broundId\b"),
+    re.compile(r"\bansweredInRound\b"),
+    re.compile(r"\bstale\b", re.IGNORECASE),
+    re.compile(r"\btwap\b", re.IGNORECASE),
+    re.compile(r"\bobserve\b"),
+    re.compile(r"\bheartbeat\b", re.IGNORECASE),
+    re.compile(r"\bmaxDelay\b"),
+    re.compile(r"\bmaxAge\b"),
+    re.compile(r"\brequire\s*\(\s*block\.timestamp\b"),
+]
+
+_RISK_NOTES: dict[str, str] = {
+    "price-feed": "spot price — flash-loan manipulable if single source, no staleness check",
+    "reserve-query": "pool reserves — sandwichable, should not be used for pricing",
+    "vault-state": "vault share price — donation-attackable, needs time-weighted protection",
+    "balance-check": "raw balance — force-send ETH / airdrop can inflate, avoid for accounting invariants",
+    "registry-lookup": "registry address — governance-mutable, verify returned address is a contract",
+}
+
+
+def _extract_function_name(lines: list[str], line_idx: int) -> str:
+    """Walk backwards from *line_idx* to find the enclosing ``function`` declaration."""
+    for i in range(line_idx, -1, -1):
+        m = re.match(r"\s*function\s+(\w+\s*\([^)]*\))", lines[i])
+        if m:
+            return m.group(1)
+    return "<unknown>"
+
+
+def _has_validation(lines: list[str], line_idx: int) -> bool:
+    """Check whether any validation pattern appears near the call site (±15 lines)."""
+    start = max(0, line_idx - 15)
+    end = min(len(lines), line_idx + 16)
+    window = "\n".join(lines[start:end])
+    return any(p.search(window) for p in _VALIDATION_PATTERNS)
+
+
+def _classify_risk(method: str, validated: bool) -> str:
+    if validated:
+        return "low"
+    if method in _HIGH_RISK_METHODS:
+        return "critical"
+    return "high"
+
+
+def _scan_external_state_dependencies(
+    repo: Path,
+    scope: dict,
+) -> list[ExternalStateDependency]:
+    """Scan Solidity sources for external view/pure calls that match dependency patterns."""
+    source_root = _find_source_root(repo)
+    sol_files = sorted(source_root.rglob("*.sol"))
+
+    # Filter to scope if provided
+    scope_files = scope.get("files", [])
+    if scope_files:
+        scope_set = {f.lower() for f in scope_files}
+        sol_files = [
+            f for f in sol_files
+            if any(s in str(f).lower() for s in scope_set)
+        ]
+
+    results: list[ExternalStateDependency] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    for sol_file in sol_files:
+        try:
+            content = sol_file.read_text(errors="replace")
+        except OSError:
+            continue
+
+        rel = str(sol_file.relative_to(repo))
+        lines = content.splitlines()
+
+        for line_idx, line in enumerate(lines):
+            # Skip comments
+            stripped = line.lstrip()
+            if stripped.startswith("//") or stripped.startswith("*"):
+                continue
+
+            for m in _EXT_CALL_RE.finditer(line):
+                receiver = m.group(1)
+                method = m.group(2)
+
+                dep_type = _DEPENDENCY_METHODS.get(method)
+                if dep_type is None:
+                    continue
+
+                # Skip self-calls (this, super, internal type names starting lowercase)
+                if receiver in ("this", "super"):
+                    continue
+
+                func_name = _extract_function_name(lines, line_idx)
+                call_str = f"{receiver}.{method}()"
+
+                key = (rel, func_name, call_str)
+                if key in seen:
+                    continue
+                seen.add(key)
+
+                validated = _has_validation(lines, line_idx)
+                manipulable = method in _IN_TX_MANIPULABLE
+                risk = _classify_risk(method, validated)
+
+                note_parts: list[str] = [_RISK_NOTES.get(dep_type, "")]
+                if validated:
+                    note_parts.append("validation pattern found near call site")
+                if not validated and manipulable:
+                    note_parts.append("no validation detected")
+
+                results.append(ExternalStateDependency(
+                    file=rel,
+                    function=func_name,
+                    externalCall=call_str,
+                    dependencyType=dep_type,
+                    inTxManipulable=manipulable,
+                    validationFound=validated,
+                    risk=risk,
+                    note=" — ".join(p for p in note_parts if p),
+                ))
+
+    return results
+
+
 def _dedup_assumptions(
     assumptions: list[EnvironmentAssumption],
 ) -> list[EnvironmentAssumption]:
@@ -490,7 +666,14 @@ def run_environment_audit(
 
     _log(f"identified {len(assumptions)} environment assumptions")
 
-    result = ThreatModel(environmentAssumptions=assumptions)
+    # External state dependency scan
+    ext_deps = _scan_external_state_dependencies(repo, scope)
+    _log(f"identified {len(ext_deps)} external state dependencies")
+
+    result = ThreatModel(
+        environmentAssumptions=assumptions,
+        externalStateDependencies=ext_deps,
+    )
 
     if existing_tm:
         for key in ("protocol", "date", "auditor", "trustBoundaries",
@@ -505,6 +688,7 @@ def run_environment_audit(
         "=== Phase 2.1.3 — Environment and Assumption Audit ===",
         "",
         f"Total assumptions: {len(assumptions)}",
+        f"Total external state dependencies: {len(ext_deps)}",
         "",
     ]
     for i, a in enumerate(assumptions, 1):
@@ -513,6 +697,17 @@ def run_environment_audit(
             f"  {i}. [{enforced}] {a.assumption}",
             f"     Breakage: {a.breakageConsequence}",
         ])
+    if ext_deps:
+        lines.append("")
+        lines.append("--- External State Dependencies ---")
+        lines.append("")
+        for i, dep in enumerate(ext_deps, 1):
+            validated = "YES" if dep.validationFound else "NO"
+            lines.extend([
+                f"  {i}. [{dep.risk.upper()}] {dep.file}:{dep.function}",
+                f"     Call: {dep.externalCall}  Type: {dep.dependencyType}  Validated: {validated}",
+                f"     Note: {dep.note}",
+            ])
     save_raw(output_dir, "environment-audit", "\n".join(lines))
 
     _log("done")

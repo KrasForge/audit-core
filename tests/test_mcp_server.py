@@ -44,7 +44,7 @@ def test_resolve_custom_output() -> None:
 def test_write_and_return(tmp_path: Path) -> None:
     p = tmp_path / "sub" / "test.json"
     data = {"key": "value"}
-    result = _write_and_return(p, data)
+    result = asyncio.get_event_loop().run_until_complete(_write_and_return(p, data))
     assert result == data
     assert p.exists()
     assert json.loads(p.read_text()) == data
@@ -75,6 +75,7 @@ def test_all_tools_registered() -> None:
         "severity_prep", "severity_calibration", "severity_triage",
         "report_prep", "report_validation", "report_write",
         "remediation_check",
+        "list_artifacts",
         "list_external_servers", "check_external_server_env",
     ]
     for name in expected:
@@ -523,3 +524,28 @@ def test_check_external_server_env_key_present() -> None:
         data = json.loads(result[0].text)
         assert data["etherscan"]["ready"] is True
         assert data["etherscan"]["missing"] == []
+
+
+def test_list_artifacts_tool(tmp_path: Path) -> None:
+    import audit_core.mcp_server as mod
+    old = mod._resource_root
+    mod._resource_root = tmp_path
+    try:
+        loop = asyncio.new_event_loop()
+        result = loop.run_until_complete(
+            mcp.call_tool("list_artifacts", {}),
+        )
+        loop.close()
+        data = json.loads(result[0].text)
+        assert "artifacts" in data
+        assert len(data["artifacts"]) == 35
+        # All should show exists=False on empty dir
+        assert all(a["exists"] is False for a in data["artifacts"])
+        # Check structure
+        first = data["artifacts"][0]
+        assert "uri" in first
+        assert "phase" in first
+        assert "description" in first
+        assert first["uri"].startswith("audit://")
+    finally:
+        mod._resource_root = old

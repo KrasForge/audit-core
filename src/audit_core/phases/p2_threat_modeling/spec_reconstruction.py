@@ -665,7 +665,7 @@ def extract_invariants_llm(
     Returns an ``Invariants`` instance containing **only the new** entries.
     On failure, returns an empty ``Invariants`` (graceful degradation).
     """
-    from audit_core.llm import available, complete_json
+    from audit_core.llm import available, complete_json, model_for_task
 
     if not available():
         _log("LLM backend not available, skipping invariant extraction")
@@ -723,6 +723,7 @@ def extract_invariants_llm(
                     "economic": {"type": "array", "items": {"type": "object"}},
                 },
             },
+            model=model_for_task("invariant_extraction"),
         )
     except RuntimeError as exc:
         _log(f"LLM invariant extraction failed: {exc}")

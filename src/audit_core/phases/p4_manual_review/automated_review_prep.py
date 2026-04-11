@@ -402,7 +402,7 @@ def _slither_upgrade_check(repo: Path) -> UpgradeCheck:
 _GAS_PATTERNS: list[tuple[str, str]] = [
     # Doc-specified (4A.5)
     (r"\.length\b.*\bfor\b|for\b.*\.length\b", "unbounded-loop-over-length"),
-    (r"\.call\s*\{(?!.*gas\s*:)", "missing-gas-cap"),
+    (r"\.call\s*\{(?!.*gas\s*:)" , "missing-gas-cap"),
     (r"\bgasleft\s*\(\)", "gasleft-usage"),
     (r"for\b.*\.transfer\s*\(|for\b.*\.send\s*\(", "push-over-pull-payout"),
     (r"\.push\s*\(", "uncapped-array-push"),
@@ -413,6 +413,11 @@ _GAS_PATTERNS: list[tuple[str, str]] = [
     (r"block\.timestamp", "timestamp-dependency"),
     (r"\bselfdestruct\s*\(", "selfdestruct"),
     (r"delegatecall\s*\(", "delegatecall"),
+    # 8.4 Gas griefing (63/64 rule)
+    (r"\.call\s*\{[^}]*gas\s*:\s*gasleft\s*\(\)\s*\*\s*63\s*/\s*64", "gas-griefing-63-64"),
+    # 8.7 Storage slot griefing: mapping/array growth with user-controlled keys (heuristic)
+    (r"mapping\s*\(.*=>.*\)\s*public", "public-mapping-potential-griefing"),
+    (r"\[msg\.sender\]|\[tx\.origin\]|\[user\]|\[account\]", "user-indexed-storage-potential-griefing"),
 ]
 
 

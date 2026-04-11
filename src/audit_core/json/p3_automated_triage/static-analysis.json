@@ -17,5 +17,30 @@
     }
   ],
   "customRuleSets": [],
+  "reentrancyLockScope": {
+    "lockType": "",
+    "lockScope": "",
+    "guarded": [],
+    "unguarded": [],
+    "sharedStateConflicts": [
+      {
+        "slot": "",
+        "guardedWriters": [],
+        "unguardedWriters": [],
+        "risk": "",
+        "note": ""
+      }
+    ],
+    "crossContractGaps": [
+      {
+        "contractA": "",
+        "contractB": "",
+        "sharedState": "",
+        "lockShared": false,
+        "risk": "",
+        "note": ""
+      }
+    ]
+  },
   "notes": ""
 }

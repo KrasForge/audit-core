@@ -384,6 +384,17 @@ class TestScan:
 
 
 @dataclass
+class ErcComplianceDiff:
+    contract: str = ""
+    standard: str = ""
+    function: str = ""
+    issue: str = ""
+    specRequirement: str = ""
+    composabilityImpact: str = ""
+    risk: str = ""
+
+
+@dataclass
 class Fingerprint:
     protocol: str = ""
     category: str = ""
@@ -408,6 +419,9 @@ class Fingerprint:
         default_factory=list
     )
     similarityFingerprints: list[SimilarityFingerprint] = field(
+        default_factory=list
+    )
+    ercComplianceDiff: list[ErcComplianceDiff] = field(
         default_factory=list
     )
     compositionModel: str = ""
@@ -454,6 +468,12 @@ class TokenSurface:
     erc4626: bool = False
     nativeEth: bool = False
     approvalPattern: str = ""
+    callbackTriggers: list[str] = field(default_factory=list)
+    pausableRisks: list[str] = field(default_factory=list)
+    blocklistRisks: list[str] = field(default_factory=list)
+    upgradeableTokenRisks: list[str] = field(default_factory=list)
+    multiEntryPointRisks: list[str] = field(default_factory=list)
+    flashMintRisks: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -463,6 +483,8 @@ class MevExposure:
     backrunTargets: list[str] = field(default_factory=list)
     sequencerRisk: bool = False
     slippageProtection: str = ""
+    uselessDeadlines: list[str] = field(default_factory=list)
+    blockStuffingRisks: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -470,6 +492,9 @@ class RoundingStrategy:
     direction: str = ""
     sensitivePaths: list[str] = field(default_factory=list)
     consistent: bool = True
+    unsafeCasts: list[str] = field(default_factory=list)
+    phantomOverflowSites: list[str] = field(default_factory=list)
+    divisionZeroRisks: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -482,10 +507,74 @@ class EconomicParams:
 
 
 @dataclass
+class OracleRisks:
+    multiOracleNoDeviation: list[str] = field(default_factory=list)
+    decimalMismatches: list[str] = field(default_factory=list)
+    twapShortWindows: list[str] = field(default_factory=list)
+    roundCompletenessGaps: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ReturnValueAssumption:
+    file: str = ""
+    line: int = 0
+    externalCall: str = ""
+    returnHandling: str = ""  # discarded | checked | arithmetic | control-flow
+    risk: str = ""  # high | medium | low
+    note: str = ""
+
+
+@dataclass
 class ValueCustody:
     direct: list[str] = field(default_factory=list)
     external: list[str] = field(default_factory=list)
     accountingOnly: list[str] = field(default_factory=list)
+
+
+@dataclass
+class TokenCompatibilityCheck:
+    safe: bool = False
+    pattern: str = ""
+
+
+@dataclass
+class TokenCompatibilityEntry:
+    function: str = ""
+    file: str = ""
+    feeOnTransfer: TokenCompatibilityCheck = field(
+        default_factory=TokenCompatibilityCheck
+    )
+    rebasing: TokenCompatibilityCheck = field(
+        default_factory=TokenCompatibilityCheck
+    )
+    erc777Callback: TokenCompatibilityCheck = field(
+        default_factory=TokenCompatibilityCheck
+    )
+    zeroDecimals: TokenCompatibilityCheck = field(
+        default_factory=TokenCompatibilityCheck
+    )
+    noReturnTransfer: TokenCompatibilityCheck = field(
+        default_factory=TokenCompatibilityCheck
+    )
+    pausable: TokenCompatibilityCheck = field(
+        default_factory=TokenCompatibilityCheck
+    )
+    blocklist: TokenCompatibilityCheck = field(
+        default_factory=TokenCompatibilityCheck
+    )
+
+
+@dataclass
+class ApprovalExposureEntry:
+    file: str = ""
+    line: int = 0
+    token: str = ""
+    spender: str = ""
+    amount: str = ""
+    spenderUpgradeable: bool = False
+    revocationExists: bool = False
+    risk: str = ""  # critical | high | medium | low
+    note: str = ""
 
 
 @dataclass
@@ -497,6 +586,12 @@ class ValueFlow:
     mevExposure: MevExposure = field(default_factory=MevExposure)
     roundingStrategy: RoundingStrategy = field(default_factory=RoundingStrategy)
     economicParams: EconomicParams = field(default_factory=EconomicParams)
+    oracleRisks: OracleRisks = field(default_factory=OracleRisks)
+    returnValueAssumptions: list[ReturnValueAssumption] = field(default_factory=list)
+    tokenCompatibilityMatrix: list[TokenCompatibilityEntry] = field(
+        default_factory=list
+    )
+    approvalExposure: list[ApprovalExposureEntry] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -872,6 +967,41 @@ class ParsedGraphMeta:
 
 
 @dataclass
+class ReadOnlyReentrancyDirtyWindow:
+    mutatingFunction: str = ""
+    externalCallInWindow: str = ""
+    slotsModifiedBeforeCall: list[str] = field(default_factory=list)
+    slotsModifiedAfterCall: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ReadOnlyReentrancyEntry:
+    viewFunction: str = ""
+    readsSlots: list[str] = field(default_factory=list)
+    dirtyDuring: ReadOnlyReentrancyDirtyWindow = field(
+        default_factory=ReadOnlyReentrancyDirtyWindow
+    )
+    risk: str = ""
+    note: str = ""
+
+
+@dataclass
+class HookInventoryEntry:
+    """A single hook/callback site where external code gains execution."""
+    file: str = ""
+    function: str = ""
+    hookType: str = ""
+    hookSite: str = ""
+    line: int = 0
+    dirtyState: list[str] = field(default_factory=list)
+    guards: list[str] = field(default_factory=list)
+    callbackReach: list[str] = field(default_factory=list)
+    valueAtRisk: bool = False
+    risk: str = ""
+    note: str = ""
+
+
+@dataclass
 class GraphAnalysis:
     callGraph: CallGraphFacts = field(default_factory=CallGraphFacts)
     inheritanceGraph: InheritanceGraphFacts = field(
@@ -882,6 +1012,10 @@ class GraphAnalysis:
     )
     cfgFacts: list[CfgFact] = field(default_factory=list)
     crossReferences: CrossReferences = field(default_factory=CrossReferences)
+    readOnlyReentrancy: list[ReadOnlyReentrancyEntry] = field(
+        default_factory=list
+    )
+    hookInventory: list[HookInventoryEntry] = field(default_factory=list)
     parsedGraphs: list[ParsedGraphMeta] = field(default_factory=list)
     notes: str = ""
 
@@ -1002,6 +1136,19 @@ class AttackTree:
 
 
 @dataclass
+class ExternalStateDependency:
+    """A single external state read that a function depends on."""
+    file: str = ""
+    function: str = ""
+    externalCall: str = ""
+    dependencyType: str = ""
+    inTxManipulable: bool = False
+    validationFound: bool = False
+    risk: str = ""
+    note: str = ""
+
+
+@dataclass
 class ThreatModel:
     protocol: str = ""
     date: str = ""
@@ -1017,6 +1164,7 @@ class ThreatModel:
     privilegeMatrix: list[PrivilegeMatrixEntry] = field(default_factory=list)
     hypotheses: list[Hypothesis] = field(default_factory=list)
     attackTrees: list[AttackTree] = field(default_factory=list)
+    externalStateDependencies: list[ExternalStateDependency] = field(default_factory=list)
     notes: str = ""
 
     def to_dict(self) -> dict:
@@ -1065,9 +1213,41 @@ class StaticAnalysisRun:
 
 
 @dataclass
+class SharedStateConflict:
+    slot: str = ""
+    guardedWriters: list[str] = field(default_factory=list)
+    unguardedWriters: list[str] = field(default_factory=list)
+    risk: str = ""
+    note: str = ""
+
+
+@dataclass
+class CrossContractGap:
+    contractA: str = ""
+    contractB: str = ""
+    sharedState: str = ""
+    lockShared: bool = False
+    risk: str = ""
+    note: str = ""
+
+
+@dataclass
+class ReentrancyLockScope:
+    lockType: str = ""
+    lockScope: str = ""
+    guarded: list[str] = field(default_factory=list)
+    unguarded: list[str] = field(default_factory=list)
+    sharedStateConflicts: list[SharedStateConflict] = field(default_factory=list)
+    crossContractGaps: list[CrossContractGap] = field(default_factory=list)
+
+
+@dataclass
 class StaticAnalysis:
     runs: list[StaticAnalysisRun] = field(default_factory=list)
     customRuleSets: list[str] = field(default_factory=list)
+    reentrancyLockScope: ReentrancyLockScope = field(
+        default_factory=ReentrancyLockScope
+    )
     notes: str = ""
 
     def to_dict(self) -> dict:

@@ -448,6 +448,7 @@ def _cmd_metadata_fingerprint(args: argparse.Namespace) -> None:
 def _cmd_selector_fingerprint(args: argparse.Namespace) -> None:
     from audit_core.phases.p1_fingerprinting.selector_fingerprint import (
         run_selector_fingerprint,
+        scan_erc_compliance_diff,
     )
     from dataclasses import asdict
 
@@ -499,6 +500,9 @@ def _cmd_selector_fingerprint(args: argparse.Namespace) -> None:
         except (json.JSONDecodeError, OSError):
             pass
     fp_data["selectorFingerprints"] = [asdict(f) for f in sfs]
+    fp_data["ercComplianceDiff"] = [
+        asdict(d) for d in scan_erc_compliance_diff(repo, fp_data)
+    ]
     fp_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(fp_path, fp_data, markdown=getattr(args, "markdown", False))
 
@@ -860,7 +864,8 @@ def _cmd_graph_analysis(args: argparse.Namespace) -> None:
     )
 
     result = run_graph_analysis(
-        viz, scope, fp, actors, attack_surface, value_flow, output_dir=fp_dir,
+        viz, scope, fp, actors, attack_surface, value_flow,
+        repo=repo, output_dir=fp_dir,
     )
 
     ga_path = fp_dir / "graph-analysis.json"

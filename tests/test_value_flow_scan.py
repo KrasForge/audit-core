@@ -8,29 +8,63 @@ import pytest
 
 from audit_core.phases.p1_fingerprinting.value_flow_scan import (
     ACCOUNTING_VAR_PATTERN,
+    AGGREGATOR_DECL_PATTERN,
+    ANSWERED_IN_ROUND_CHECK_PATTERN,
+    BLOCK_SENSITIVE_TIMING_PATTERN,
+    BLOCKLIST_PATTERN,
     BPS_CONSTANT_PATTERN,
+    CALLBACK_TRIGGER_PATTERN,
+    DECIMALS_CALL_PATTERN,
+    DEVIATION_CHECK_PATTERN,
+    DIVISION_ZERO_RISK_PATTERN,
     ETH_TRANSFER_PATTERN,
     ERC4626_PATTERN,
     FEE_ON_TRANSFER_PATTERN,
     FEE_PATTERN,
+    FLASH_MINT_PATTERN,
+    GRACE_PERIOD_PATTERN,
+    HARDCODED_DECIMAL_PATTERN,
+    LATEST_ROUND_DATA_PATTERN,
     MEV_FRONTRUN_PATTERN,
     MEV_SANDWICH_PATTERN,
+    PAUSABLE_TOKEN_PATTERN,
+    PHANTOM_OVERFLOW_PATTERN,
     REBASING_PATTERN,
+    SAFE_CAST_PATTERN,
     SELF_BALANCE_PATTERN,
     SLIPPAGE_PATTERN,
     TOKEN_TRANSFER_PATTERN,
+    TOTAL_SUPPLY_INVARIANT_PATTERN,
+    TWAP_CALL_PATTERN,
+    TWAP_SHORT_WINDOW_PATTERN,
+    UNSAFE_CAST_PATTERN,
+    UPGRADEABLE_TOKEN_PATTERN,
+    USELESS_DEADLINE_PATTERN,
     VALUE_MOVE_PATTERN,
     _FileScanResult,
     _build_fee_extraction,
     _build_mev_exposure,
+    _build_oracle_risks,
+    _build_return_value_assumptions,
     _build_rounding_strategy,
     _build_token_surface,
     _build_value_custody,
     _detect_accounting_model,
     _scan_file,
+    _scan_return_value_assumptions,
+    _scan_token_compatibility,
+    _build_token_compatibility_matrix,
+    _scan_approval_exposure,
+    _build_approval_exposure,
     run_value_flow_scan,
 )
-from audit_core.models import ValueFlow
+from audit_core.models import (
+    ApprovalExposureEntry,
+    ReturnValueAssumption,
+    TokenCompatibilityCheck,
+    TokenCompatibilityEntry,
+    ValueFlow,
+)
 
 
 # ── regex tests ─────────────────────────────────────────────────────────────
@@ -50,6 +84,14 @@ def test_token_transfer_pattern():
     assert TOKEN_TRANSFER_PATTERN.search("token.transferFrom(from, to, amount);")
     assert TOKEN_TRANSFER_PATTERN.search("token.safeTransfer(to, amount);")
     assert TOKEN_TRANSFER_PATTERN.search("token.safeTransferFrom(from, to, amount);")
+
+
+def test_callback_trigger_pattern():
+    assert CALLBACK_TRIGGER_PATTERN.search("_safeMint(to, tokenId);")
+    assert CALLBACK_TRIGGER_PATTERN.search("_safeTransfer(from, to, tokenId, data);")
+    assert CALLBACK_TRIGGER_PATTERN.search("safeBatchTransferFrom(from, to, ids, amounts, data);")
+    assert CALLBACK_TRIGGER_PATTERN.search("safeTransferFrom(from, to, tokenId);")
+    assert not CALLBACK_TRIGGER_PATTERN.search("_mint(to, tokenId);")
 
 
 def test_eth_transfer_pattern():
@@ -320,6 +362,19 @@ def test_build_token_surface():
     assert "permit" in ts.approvalPattern
 
 
+def test_build_token_surface_callback_triggers():
+    results = [
+        _FileScanResult(
+            path="NFTStaking.sol",
+            callback_triggers=["_safeMint", "safeTransferFrom"],
+        ),
+    ]
+    ts = _build_token_surface(results, {"ercsDetected": ["ERC-721"]})
+    assert ts.erc721 is True
+    assert "_safeMint" in ts.callbackTriggers
+    assert "safeTransferFrom" in ts.callbackTriggers
+
+
 def test_build_mev_exposure():
     results = [
         _FileScanResult(
@@ -366,6 +421,826 @@ def test_build_rounding_strategy_single_direction():
     rs = _build_rounding_strategy(results)
     assert rs.direction == "up (ceil)"
     assert rs.consistent is True
+
+
+# ── 3.4 unsafe casting tests ───────────────────────────────────────────────
+
+
+def test_unsafe_cast_pattern():
+    assert UNSAFE_CAST_PATTERN.search("uint128(amount)")
+    assert UNSAFE_CAST_PATTERN.search("uint96(value)")
+    assert UNSAFE_CAST_PATTERN.search("int128(delta)")
+    assert not UNSAFE_CAST_PATTERN.search("uint256(amount)")  # no narrowing
+
+
+def test_safe_cast_pattern():
+    assert SAFE_CAST_PATTERN.search("SafeCast.toUint128(amount)")
+    assert SAFE_CAST_PATTERN.search("toUint128(x)")
+    assert not SAFE_CAST_PATTERN.search("uint128(amount)")
+
+
+def test_scan_file_unsafe_cast(tmp_path):
+    sol = tmp_path / "Pool.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract Pool {
+    function pack(uint256 amount) internal pure returns (uint128) {
+        return uint128(amount);
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "Pool.sol")
+    assert "uint128" in result.unsafe_casts
+    assert result.has_safe_cast is False
+
+
+def test_scan_file_safe_cast_used(tmp_path):
+    sol = tmp_path / "Pool.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
+contract Pool {
+    function pack(uint256 amount) internal pure returns (uint128) {
+        return SafeCast.toUint128(amount);
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "Pool.sol")
+    assert result.has_safe_cast is True
+
+
+def test_build_rounding_unsafe_casts():
+    results = [
+        _FileScanResult(path="Pool.sol", unsafe_casts=["uint128", "uint96"]),
+    ]
+    rs = _build_rounding_strategy(results)
+    assert len(rs.unsafeCasts) == 1
+    assert "Pool.sol" in rs.unsafeCasts[0]
+    assert "uint128" in rs.unsafeCasts[0]
+
+
+# ── 3.5 phantom overflow tests ─────────────────────────────────────────────
+
+
+def test_phantom_overflow_pattern():
+    assert PHANTOM_OVERFLOW_PATTERN.search("amount * price / PRECISION")
+    assert PHANTOM_OVERFLOW_PATTERN.search("a * b / c")
+    assert not PHANTOM_OVERFLOW_PATTERN.search("mulDiv(a, b, c)")
+
+
+def test_scan_file_phantom_overflow(tmp_path):
+    sol = tmp_path / "Math.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract Math {
+    function calc(uint256 a, uint256 b, uint256 c) internal pure returns (uint256) {
+        return a * b / c;
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "Math.sol")
+    assert len(result.phantom_overflow_sites) > 0
+
+
+def test_scan_file_no_phantom_with_muldiv(tmp_path):
+    sol = tmp_path / "Math.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+import {FullMath} from "./FullMath.sol";
+contract Math {
+    function calc(uint256 a, uint256 b, uint256 c) internal pure returns (uint256) {
+        return FullMath.mulDiv(a, b, c);
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "Math.sol")
+    assert len(result.phantom_overflow_sites) == 0
+
+
+def test_build_rounding_phantom_overflows():
+    results = [
+        _FileScanResult(path="Vault.sol", phantom_overflow_sites=["a * b / c"]),
+    ]
+    rs = _build_rounding_strategy(results)
+    assert len(rs.phantomOverflowSites) == 1
+    assert "Vault.sol" in rs.phantomOverflowSites[0]
+
+
+# ── 3.6 division by zero tests ─────────────────────────────────────────────
+
+
+def test_division_zero_risk_pattern():
+    assert DIVISION_ZERO_RISK_PATTERN.search("amount / totalSupply")
+    assert DIVISION_ZERO_RISK_PATTERN.search("reward / totalShares")
+    assert DIVISION_ZERO_RISK_PATTERN.search("value / totalStaked")
+    assert not DIVISION_ZERO_RISK_PATTERN.search("amount / PRECISION")
+
+
+def test_scan_file_division_zero_risk(tmp_path):
+    sol = tmp_path / "Staking.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract Staking {
+    uint256 public totalStaked;
+    function rewardPerToken(uint256 reward) external view returns (uint256) {
+        return reward / totalStaked;
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "Staking.sol")
+    assert "totalStaked" in result.division_zero_risks
+
+
+def test_build_rounding_division_zero():
+    results = [
+        _FileScanResult(path="Staking.sol", division_zero_risks=["totalStaked"]),
+    ]
+    rs = _build_rounding_strategy(results)
+    assert len(rs.divisionZeroRisks) == 1
+    assert "totalStaked" in rs.divisionZeroRisks[0]
+
+
+# ── 4.4 multi-oracle inconsistency tests ───────────────────────────────────
+
+
+def test_aggregator_decl_pattern():
+    assert AGGREGATOR_DECL_PATTERN.search("AggregatorV3Interface public priceFeed;")
+    assert AGGREGATOR_DECL_PATTERN.search("AggregatorV2V3Interface internal ethFeed;")
+    assert not AGGREGATOR_DECL_PATTERN.search("interface ICustomOracle {")
+
+
+def test_deviation_check_pattern():
+    assert DEVIATION_CHECK_PATTERN.search("require(deviation < MAX_DEVIATION);")
+    assert DEVIATION_CHECK_PATTERN.search("uint256 priceDiff = priceA - priceB;")
+    assert not DEVIATION_CHECK_PATTERN.search("uint256 amount = 100;")
+
+
+def test_scan_file_multi_oracle_no_deviation(tmp_path):
+    sol = tmp_path / "OracleRouter.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+import {AggregatorV3Interface} from "@chainlink/contracts/src/v0.8/interfaces/AggregatorV3Interface.sol";
+contract OracleRouter {
+    AggregatorV3Interface public ethFeed;
+    AggregatorV3Interface public btcFeed;
+    function getEthPrice() external view returns (int256) {
+        (, int256 price,,,) = ethFeed.latestRoundData();
+        return price;
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "OracleRouter.sol")
+    assert result.aggregator_count >= 2
+    assert result.has_deviation_check is False
+
+
+def test_scan_file_multi_oracle_with_deviation(tmp_path):
+    sol = tmp_path / "OracleRouter.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+import {AggregatorV3Interface} from "@chainlink/contracts/src/v0.8/interfaces/AggregatorV3Interface.sol";
+contract OracleRouter {
+    AggregatorV3Interface public ethFeed;
+    AggregatorV3Interface public fallbackFeed;
+    uint256 public constant MAX_DEVIATION = 500;
+    function getPrice() external view returns (int256) {
+        (, int256 p1,,,) = ethFeed.latestRoundData();
+        (, int256 p2,,,) = fallbackFeed.latestRoundData();
+        require(uint256(p1 - p2) < MAX_DEVIATION, "deviation too high");
+        return p1;
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "OracleRouter.sol")
+    assert result.aggregator_count >= 2
+    assert result.has_deviation_check is True
+
+
+def test_build_oracle_risks_multi_oracle():
+    results = [
+        _FileScanResult(
+            path="OracleRouter.sol",
+            aggregator_count=2,
+            has_deviation_check=False,
+        ),
+    ]
+    risks = _build_oracle_risks(results)
+    assert len(risks.multiOracleNoDeviation) == 1
+    assert "OracleRouter.sol" in risks.multiOracleNoDeviation[0]
+
+
+# ── 4.5 oracle decimal mismatch tests ──────────────────────────────────────
+
+
+def test_latest_round_data_pattern():
+    assert LATEST_ROUND_DATA_PATTERN.search("ethFeed.latestRoundData();")
+    assert not LATEST_ROUND_DATA_PATTERN.search("getFeedData();")
+
+
+def test_hardcoded_decimal_pattern():
+    assert HARDCODED_DECIMAL_PATTERN.search("price * 1e18 / 1e8")
+    assert HARDCODED_DECIMAL_PATTERN.search("answer * 10 ** 18")
+    assert not HARDCODED_DECIMAL_PATTERN.search("price * decimals")
+
+
+def test_decimals_call_pattern():
+    assert DECIMALS_CALL_PATTERN.search("feed.decimals()")
+    assert not DECIMALS_CALL_PATTERN.search("uint8 decimals = 18;")
+
+
+def test_scan_file_decimal_mismatch(tmp_path):
+    sol = tmp_path / "PriceConsumer.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+import {AggregatorV3Interface} from "@chainlink/contracts/src/v0.8/interfaces/AggregatorV3Interface.sol";
+contract PriceConsumer {
+    AggregatorV3Interface public feed;
+    function getPrice() external view returns (uint256) {
+        (, int256 answer,,,) = feed.latestRoundData();
+        return uint256(answer) * 1e18 / 1e8;
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "PriceConsumer.sol")
+    assert result.oracle_decimal_mismatch is True
+
+
+def test_scan_file_no_decimal_mismatch_with_decimals_call(tmp_path):
+    sol = tmp_path / "PriceConsumer.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+import {AggregatorV3Interface} from "@chainlink/contracts/src/v0.8/interfaces/AggregatorV3Interface.sol";
+contract PriceConsumer {
+    AggregatorV3Interface public feed;
+    function getPrice() external view returns (uint256) {
+        uint8 d = feed.decimals();
+        (, int256 answer,,,) = feed.latestRoundData();
+        return uint256(answer) * 10 ** (18 - d);
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "PriceConsumer.sol")
+    assert result.oracle_decimal_mismatch is False
+
+
+def test_build_oracle_risks_decimal_mismatch():
+    results = [
+        _FileScanResult(path="PriceConsumer.sol", oracle_decimal_mismatch=True),
+    ]
+    risks = _build_oracle_risks(results)
+    assert len(risks.decimalMismatches) == 1
+    assert "PriceConsumer.sol" in risks.decimalMismatches[0]
+
+
+# ── 4.6 TWAP manipulation tests ────────────────────────────────────────────
+
+
+def test_twap_call_pattern():
+    assert TWAP_CALL_PATTERN.search("pool.observe(secondsAgos)")
+    assert TWAP_CALL_PATTERN.search("oracle.consult(token, 600)")
+    assert not TWAP_CALL_PATTERN.search("observer.start()")
+
+
+def test_twap_short_window_pattern():
+    m = TWAP_SHORT_WINDOW_PATTERN.search("pool.observe(600)")
+    assert m is not None
+    assert int(m.group(2)) == 600
+
+
+def test_scan_file_twap_short_window(tmp_path):
+    sol = tmp_path / "TWAPOracle.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract TWAPOracle {
+    function getPrice(address pool) external view returns (uint256) {
+        uint32[] memory secondsAgos = new uint32[](2);
+        secondsAgos[0] = 600;
+        secondsAgos[1] = 0;
+        (int56[] memory ticks,) = IUniswapV3Pool(pool).observe(600);
+        return uint256(int256(ticks[1] - ticks[0]));
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "TWAPOracle.sol")
+    assert len(result.twap_short_windows) > 0
+    assert "600s" in result.twap_short_windows[0]
+
+
+def test_scan_file_twap_safe_window(tmp_path):
+    sol = tmp_path / "TWAPOracle.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract TWAPOracle {
+    function getPrice(address pool) external view returns (uint256) {
+        (int56[] memory ticks,) = IUniswapV3Pool(pool).observe(1800);
+        return uint256(int256(ticks[1] - ticks[0]));
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "TWAPOracle.sol")
+    assert len(result.twap_short_windows) == 0
+
+
+def test_build_oracle_risks_twap():
+    results = [
+        _FileScanResult(path="TWAPOracle.sol", twap_short_windows=["observe(600s)"]),
+    ]
+    risks = _build_oracle_risks(results)
+    assert len(risks.twapShortWindows) == 1
+    assert "TWAPOracle.sol" in risks.twapShortWindows[0]
+
+
+# ── 4.7 round completeness tests ───────────────────────────────────────────
+
+
+def test_answered_in_round_check_pattern():
+    assert ANSWERED_IN_ROUND_CHECK_PATTERN.search("require(answeredInRound >= roundId);")
+    assert ANSWERED_IN_ROUND_CHECK_PATTERN.search("if (roundId <= answeredInRound)")
+    assert not ANSWERED_IN_ROUND_CHECK_PATTERN.search("answeredInRound = 0;")
+
+
+def test_scan_file_round_completeness_gap(tmp_path):
+    sol = tmp_path / "PriceFeed.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+import {AggregatorV3Interface} from "@chainlink/contracts/src/v0.8/interfaces/AggregatorV3Interface.sol";
+contract PriceFeed {
+    AggregatorV3Interface public feed;
+    function getPrice() external view returns (int256) {
+        (, int256 price,, uint256 updatedAt,) = feed.latestRoundData();
+        require(updatedAt > 0, "stale");
+        return price;
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "PriceFeed.sol")
+    assert result.has_latest_round_data is True
+    assert result.has_round_completeness_check is False
+
+
+def test_scan_file_round_completeness_present(tmp_path):
+    sol = tmp_path / "PriceFeed.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+import {AggregatorV3Interface} from "@chainlink/contracts/src/v0.8/interfaces/AggregatorV3Interface.sol";
+contract PriceFeed {
+    AggregatorV3Interface public feed;
+    function getPrice() external view returns (int256) {
+        (uint80 roundId, int256 price,, uint256 updatedAt, uint80 answeredInRound) = feed.latestRoundData();
+        require(answeredInRound >= roundId, "stale round");
+        require(updatedAt > 0, "stale");
+        return price;
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "PriceFeed.sol")
+    assert result.has_latest_round_data is True
+    assert result.has_round_completeness_check is True
+
+
+def test_build_oracle_risks_round_completeness():
+    results = [
+        _FileScanResult(
+            path="PriceFeed.sol",
+            has_latest_round_data=True,
+            has_round_completeness_check=False,
+        ),
+    ]
+    risks = _build_oracle_risks(results)
+    assert len(risks.roundCompletenessGaps) == 1
+    assert "PriceFeed.sol" in risks.roundCompletenessGaps[0]
+
+
+# ── 5.4 useless deadline tests ─────────────────────────────────────────────
+
+
+def test_useless_deadline_pattern_block_timestamp():
+    assert USELESS_DEADLINE_PATTERN.search("deadline: block.timestamp")
+    assert USELESS_DEADLINE_PATTERN.search("deadline = block.timestamp;")
+
+
+def test_useless_deadline_pattern_type_max():
+    assert USELESS_DEADLINE_PATTERN.search("deadline = type(uint256).max;")
+
+
+def test_useless_deadline_pattern_no_match():
+    assert not USELESS_DEADLINE_PATTERN.search("deadline = block.timestamp + 3600;")
+
+
+def test_scan_file_useless_deadline(tmp_path):
+    sol = tmp_path / "Router.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract Router {
+    function doSwap(uint256 amount) external {
+        ISwapRouter.ExactInputSingleParams memory params = ISwapRouter.ExactInputSingleParams({
+            tokenIn: token0,
+            tokenOut: token1,
+            amountIn: amount,
+            amountOutMinimum: 0,
+            deadline: block.timestamp
+        });
+        router.exactInputSingle(params);
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "Router.sol")
+    assert len(result.useless_deadlines) > 0
+
+
+def test_scan_file_useless_deadline_type_max(tmp_path):
+    sol = tmp_path / "Router.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract Router {
+    function doSwap(uint256 amount) external {
+        uint256 deadline = type(uint256).max;
+        router.swap(amount, 0, deadline);
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "Router.sol")
+    assert len(result.useless_deadlines) > 0
+
+
+def test_scan_file_proper_deadline(tmp_path):
+    sol = tmp_path / "Router.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract Router {
+    function doSwap(uint256 amount, uint256 deadline) external {
+        require(deadline >= block.timestamp + 300, "expired");
+        router.swap(amount, 0, deadline);
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "Router.sol")
+    assert len(result.useless_deadlines) == 0
+
+
+def test_build_mev_useless_deadlines():
+    results = [
+        _FileScanResult(
+            path="Router.sol",
+            useless_deadlines=["deadline: block.timestamp"],
+        ),
+    ]
+    mev = _build_mev_exposure(results)
+    assert len(mev.uselessDeadlines) == 1
+    assert "Router.sol" in mev.uselessDeadlines[0]
+
+
+# ── 5.6 block stuffing tests ───────────────────────────────────────────────
+
+
+def test_block_sensitive_timing_pattern():
+    assert BLOCK_SENSITIVE_TIMING_PATTERN.search("uint256 public auctionEnd;")
+    assert BLOCK_SENSITIVE_TIMING_PATTERN.search("require(block.number < endBlock);")
+    assert BLOCK_SENSITIVE_TIMING_PATTERN.search(
+        "require(block.timestamp < auctionDeadline);"
+    )
+
+
+def test_grace_period_pattern():
+    assert GRACE_PERIOD_PATTERN.search("uint256 public gracePeriod = 1 hours;")
+    assert GRACE_PERIOD_PATTERN.search("GRACE_PERIOD")
+    assert GRACE_PERIOD_PATTERN.search("function extendAuction() external {")
+    assert not GRACE_PERIOD_PATTERN.search("uint256 public delay;")
+
+
+def test_scan_file_block_stuffing_risk(tmp_path):
+    sol = tmp_path / "Auction.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract Auction {
+    uint256 public auctionEnd;
+    function bid() external payable {
+        require(block.timestamp < auctionEnd, "ended");
+        // accept bid
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "Auction.sol")
+    assert len(result.block_sensitive_timings) > 0
+    assert result.has_grace_period is False
+
+
+def test_scan_file_block_stuffing_with_grace(tmp_path):
+    sol = tmp_path / "Auction.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract Auction {
+    uint256 public auctionEnd;
+    uint256 public constant GRACE_PERIOD = 15 minutes;
+    function bid() external payable {
+        require(block.timestamp < auctionEnd, "ended");
+        if (block.timestamp > auctionEnd - GRACE_PERIOD) {
+            auctionEnd += GRACE_PERIOD;
+        }
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "Auction.sol")
+    assert result.has_grace_period is True
+
+
+def test_build_mev_block_stuffing():
+    results = [
+        _FileScanResult(
+            path="Auction.sol",
+            block_sensitive_timings=["auctionEnd"],
+            has_grace_period=False,
+        ),
+    ]
+    mev = _build_mev_exposure(results)
+    assert len(mev.blockStuffingRisks) == 1
+    assert "Auction.sol" in mev.blockStuffingRisks[0]
+
+
+def test_build_mev_block_stuffing_with_grace():
+    results = [
+        _FileScanResult(
+            path="Auction.sol",
+            block_sensitive_timings=["auctionEnd"],
+            has_grace_period=True,
+        ),
+    ]
+    mev = _build_mev_exposure(results)
+    assert len(mev.blockStuffingRisks) == 0
+
+
+# ── 6.7 pausable token tests ───────────────────────────────────────────────
+
+
+def test_pausable_token_pattern():
+    assert PAUSABLE_TOKEN_PATTERN.search("modifier whenNotPaused() {")
+    assert PAUSABLE_TOKEN_PATTERN.search("require(!paused(), 'paused');")
+    assert not PAUSABLE_TOKEN_PATTERN.search("function deposit() external {")
+
+
+def test_scan_file_pausable_token_risk(tmp_path):
+    sol = tmp_path / "Vault.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+import {Pausable} from "@openzeppelin/contracts/security/Pausable.sol";
+contract Vault is Pausable {
+    function withdraw(uint256 amount) external whenNotPaused {
+        IERC20(token).safeTransfer(msg.sender, amount);
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "Vault.sol")
+    assert result.pausable_token is True
+    assert result.has_transfer_try_catch is False
+
+
+def test_scan_file_pausable_with_try_catch(tmp_path):
+    sol = tmp_path / "Vault.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+import {Pausable} from "@openzeppelin/contracts/security/Pausable.sol";
+contract Vault is Pausable {
+    function withdraw(uint256 amount) external {
+        try IERC20(token).transfer(msg.sender, amount) {
+        } catch {
+            pendingWithdrawals[msg.sender] += amount;
+        }
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "Vault.sol")
+    assert result.pausable_token is True
+    assert result.has_transfer_try_catch is True
+
+
+def test_build_token_surface_pausable():
+    results = [
+        _FileScanResult(
+            path="Vault.sol",
+            pausable_token=True,
+            token_transfers=["safeTransfer"],
+            has_transfer_try_catch=False,
+        ),
+    ]
+    ts = _build_token_surface(results, {})
+    assert len(ts.pausableRisks) == 1
+    assert "Vault.sol" in ts.pausableRisks[0]
+
+
+# ── 6.8 blocklist token tests ──────────────────────────────────────────────
+
+
+def test_blocklist_pattern():
+    assert BLOCKLIST_PATTERN.search("mapping(address => bool) public isBlacklisted;")
+    assert BLOCKLIST_PATTERN.search("require(!blocklist[sender]);")
+    assert not BLOCKLIST_PATTERN.search("function transfer() external {")
+
+
+def test_scan_file_blocklist_token(tmp_path):
+    sol = tmp_path / "Pool.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract Pool {
+    mapping(address => bool) public isBlacklisted;
+    function deposit(uint256 amount) external {
+        require(!isBlacklisted[msg.sender], "blocked");
+        IERC20(token).transferFrom(msg.sender, address(this), amount);
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "Pool.sol")
+    assert result.blocklist_token is True
+
+
+def test_build_token_surface_blocklist():
+    results = [
+        _FileScanResult(
+            path="Pool.sol",
+            blocklist_token=True,
+            token_transfers=["transferFrom"],
+        ),
+    ]
+    ts = _build_token_surface(results, {})
+    assert len(ts.blocklistRisks) == 1
+    assert "Pool.sol" in ts.blocklistRisks[0]
+
+
+# ── 6.9 upgradeable token tests ────────────────────────────────────────────
+
+
+def test_upgradeable_token_pattern():
+    assert UPGRADEABLE_TOKEN_PATTERN.search("UUPSUpgradeable")
+    assert UPGRADEABLE_TOKEN_PATTERN.search("TransparentUpgradeableProxy")
+    assert not UPGRADEABLE_TOKEN_PATTERN.search("constructor() {")
+
+
+def test_scan_file_upgradeable_token_immutable(tmp_path):
+    sol = tmp_path / "Vault.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+import {UUPSUpgradeable} from "@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol";
+contract Vault {
+    address public immutable token;
+    constructor(address _token) { token = _token; }
+    function deposit(uint256 amount) external {
+        IERC20(token).transferFrom(msg.sender, address(this), amount);
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "Vault.sol")
+    assert result.upgradeable_token_refs is True
+    assert result.immutable_token_addr is True
+
+
+def test_build_token_surface_upgradeable():
+    results = [
+        _FileScanResult(
+            path="Vault.sol",
+            upgradeable_token_refs=True,
+            immutable_token_addr=True,
+            token_transfers=["transferFrom"],
+        ),
+    ]
+    ts = _build_token_surface(results, {})
+    assert len(ts.upgradeableTokenRisks) == 1
+    assert "immutable" in ts.upgradeableTokenRisks[0]
+
+
+# ── 6.10 multi-entry-point token tests ─────────────────────────────────────
+
+
+def test_scan_file_multi_entry_point(tmp_path):
+    sol = tmp_path / "Pool.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract Pool {
+    address public legacyToken;
+    function deposit(uint256 amount) external {
+        IERC20(legacyToken).transferFrom(msg.sender, address(this), amount);
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "Pool.sol")
+    assert result.multi_entry_point_risk is True
+
+
+def test_build_token_surface_multi_entry():
+    results = [
+        _FileScanResult(
+            path="Pool.sol",
+            multi_entry_point_risk=True,
+            token_transfers=["transferFrom"],
+        ),
+    ]
+    ts = _build_token_surface(results, {})
+    assert len(ts.multiEntryPointRisks) == 1
+    assert "Pool.sol" in ts.multiEntryPointRisks[0]
+
+
+# ── 6.11 flash-mintable token tests ────────────────────────────────────────
+
+
+def test_flash_mint_pattern():
+    assert FLASH_MINT_PATTERN.search("contract Token is ERC3156FlashLender {")
+    assert FLASH_MINT_PATTERN.search("function flashMint(uint256 amount) external {")
+    assert not FLASH_MINT_PATTERN.search("function flashLoan() external {")
+
+
+def test_total_supply_invariant_pattern():
+    assert TOTAL_SUPPLY_INVARIANT_PATTERN.search("require(totalSupply() <= maxSupply);")
+    assert TOTAL_SUPPLY_INVARIANT_PATTERN.search("assert(totalSupply() > 0);")
+    assert not TOTAL_SUPPLY_INVARIANT_PATTERN.search("uint256 supply = totalSupply();")
+
+
+def test_scan_file_flash_mint_with_invariant(tmp_path):
+    sol = tmp_path / "Token.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+import {ERC3156FlashLender} from "./ERC3156.sol";
+contract Token is ERC3156FlashLender {
+    function mint(address to, uint256 amount) external {
+        _mint(to, amount);
+        require(totalSupply() <= maxSupply, "cap");
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "Token.sol")
+    assert result.flash_mintable is True
+    assert result.total_supply_invariant is True
+
+
+def test_build_token_surface_flash_mint():
+    results = [
+        _FileScanResult(
+            path="Token.sol",
+            flash_mintable=True,
+            total_supply_invariant=True,
+        ),
+    ]
+    ts = _build_token_surface(results, {})
+    assert len(ts.flashMintRisks) == 1
+    assert "totalSupply" in ts.flashMintRisks[0]
+
+
+def test_build_token_surface_flash_mint_no_invariant():
+    results = [
+        _FileScanResult(
+            path="Token.sol",
+            flash_mintable=True,
+            total_supply_invariant=False,
+        ),
+    ]
+    ts = _build_token_surface(results, {})
+    assert len(ts.flashMintRisks) == 1
+    assert "flash-mintable" in ts.flashMintRisks[0]
 
 
 # ── full orchestration tests ────────────────────────────────────────────────
@@ -481,3 +1356,993 @@ def test_run_value_flow_scan_empty_repo(tmp_path):
     assert result.accountingModel == "none detected"
     d = result.to_dict()
     assert isinstance(d, dict)
+
+
+# ── F1: Return Value Assumption Tests ──────────────────────────────────────
+
+
+class TestScanReturnValueAssumptions:
+    """Direct tests for _scan_return_value_assumptions()."""
+
+    def test_discarded_transfer_return(self):
+        """ERC-20 transfer() with no return check → discarded, high risk."""
+        src = """
+pragma solidity ^0.8.0;
+contract Vault {
+    function withdraw(uint256 amount) external {
+        token.transfer(msg.sender, amount);
+    }
+}
+"""
+        results = _scan_return_value_assumptions(src, "src/Vault.sol")
+        assert len(results) >= 1
+        hit = next(r for r in results if r.returnHandling == "discarded")
+        assert hit.risk == "high"
+        assert "transfer" in hit.note
+        assert hit.file == "src/Vault.sol"
+        assert hit.line > 0
+
+    def test_discarded_transferFrom_return(self):
+        """transferFrom with no check → discarded."""
+        src = """
+contract Vault {
+    function deposit(uint256 amount) external {
+        token.transferFrom(msg.sender, address(this), amount);
+    }
+}
+"""
+        results = _scan_return_value_assumptions(src, "src/Vault.sol")
+        discarded = [r for r in results if r.returnHandling == "discarded"]
+        assert len(discarded) >= 1
+        assert "transferFrom" in discarded[0].note
+
+    def test_discarded_approve_return(self):
+        """approve() with no check → discarded."""
+        src = """
+contract Strategy {
+    function setApproval() external {
+        token.approve(pool, type(uint256).max);
+    }
+}
+"""
+        results = _scan_return_value_assumptions(src, "src/Strategy.sol")
+        discarded = [r for r in results if r.returnHandling == "discarded"]
+        assert len(discarded) >= 1
+        assert "approve" in discarded[0].note
+
+    def test_checked_transfer_with_require(self):
+        """require(token.transfer(...)) → safe, no finding."""
+        src = """
+contract Vault {
+    function withdraw(uint256 amount) external {
+        require(token.transfer(msg.sender, amount), "failed");
+    }
+}
+"""
+        results = _scan_return_value_assumptions(src, "src/Vault.sol")
+        discarded = [r for r in results if r.returnHandling == "discarded"]
+        assert len(discarded) == 0
+
+    def test_checked_transfer_with_if(self):
+        """if (!token.transfer(...)) revert → safe."""
+        src = """
+contract Vault {
+    function withdraw(uint256 amount) external {
+        if (!token.transfer(msg.sender, amount)) revert TransferFailed();
+    }
+}
+"""
+        results = _scan_return_value_assumptions(src, "src/Vault.sol")
+        discarded = [r for r in results if r.returnHandling == "discarded"]
+        assert len(discarded) == 0
+
+    def test_safe_erc20_wrapper_skipped(self):
+        """safeTransfer/safeTransferFrom → safe wrapper, skipped."""
+        src = """
+contract Vault {
+    using SafeERC20 for IERC20;
+    function withdraw(uint256 amount) external {
+        token.safeTransfer(msg.sender, amount);
+    }
+}
+"""
+        results = _scan_return_value_assumptions(src, "src/Vault.sol")
+        # Safe wrappers should not be flagged
+        assert all(r.returnHandling != "discarded" for r in results)
+
+    def test_safe_erc20_import_suppresses_raw_transfer(self):
+        """When SafeERC20 is imported, raw transfer() is suppressed."""
+        src = """
+import {SafeERC20} from "openzeppelin/token/ERC20/utils/SafeERC20.sol";
+contract Vault {
+    function withdraw(uint256 amount) external {
+        token.transfer(msg.sender, amount);
+    }
+}
+"""
+        results = _scan_return_value_assumptions(src, "src/Vault.sol")
+        discarded = [r for r in results if r.returnHandling == "discarded"]
+        assert len(discarded) == 0
+
+    def test_arithmetic_use_convertToAssets(self):
+        """vault.convertToAssets() stored in variable → arithmetic, medium."""
+        src = """
+contract Router {
+    function check(uint256 shares) external view returns (uint256) {
+        uint256 assets = vault.convertToAssets(shares);
+        return assets / totalShares;
+    }
+}
+"""
+        results = _scan_return_value_assumptions(src, "src/Router.sol")
+        arith = [r for r in results if r.returnHandling == "arithmetic"]
+        assert len(arith) >= 1
+        assert arith[0].risk == "medium"
+        assert "convertToAssets" in arith[0].note
+
+    def test_arithmetic_use_latestAnswer_high_risk(self):
+        """oracle.latestAnswer() in arithmetic → high risk."""
+        src = """
+contract Liquidator {
+    function getPrice() external view returns (uint256) {
+        uint256 price = oracle.latestAnswer();
+        return price * amount / 1e8;
+    }
+}
+"""
+        results = _scan_return_value_assumptions(src, "src/Liquidator.sol")
+        arith = [r for r in results if r.returnHandling == "arithmetic"]
+        assert len(arith) >= 1
+        assert arith[0].risk == "high"
+
+    def test_arithmetic_use_getReserves_high_risk(self):
+        """pool.getReserves() in arithmetic → high risk."""
+        src = """
+contract PriceOracle {
+    function getPrice() external view returns (uint256) {
+        uint256 reserves = pool.getReserves();
+        return reserves * 1e18 / totalSupply;
+    }
+}
+"""
+        results = _scan_return_value_assumptions(src, "src/PriceOracle.sol")
+        arith = [r for r in results if r.returnHandling == "arithmetic"]
+        assert len(arith) >= 1
+        assert arith[0].risk == "high"
+
+    def test_arithmetic_use_slot0_high_risk(self):
+        """pool.slot0() in arithmetic → high risk (manipulable)."""
+        src = """
+contract Adapter {
+    function getSpot() external view returns (uint256) {
+        uint256 sqrtPriceX96 = pool.slot0();
+        return sqrtPriceX96 * sqrtPriceX96;
+    }
+}
+"""
+        results = _scan_return_value_assumptions(src, "src/Adapter.sol")
+        arith = [r for r in results if r.returnHandling == "arithmetic"]
+        assert len(arith) >= 1
+        assert arith[0].risk == "high"
+
+    def test_control_flow_use(self):
+        """oracle.latestAnswer() in if-condition → control-flow."""
+        src = """
+contract Liquidator {
+    function canLiquidate(address user) external view returns (bool) {
+        if (oracle.latestAnswer() > threshold) return true;
+        return false;
+    }
+}
+"""
+        results = _scan_return_value_assumptions(src, "src/Liquidator.sol")
+        cf = [r for r in results if r.returnHandling == "control-flow"]
+        assert len(cf) >= 1
+        assert cf[0].risk == "medium"
+
+    def test_self_calls_skipped(self):
+        """this.foo() and abi.encode() not flagged."""
+        src = """
+contract Foo {
+    function bar() external {
+        this.doSomething();
+        abi.encode(1, 2);
+        address(token).call(data);
+    }
+}
+"""
+        results = _scan_return_value_assumptions(src, "src/Foo.sol")
+        # None of this/abi/address should generate findings
+        assert all("this" not in r.externalCall and "abi" not in r.externalCall
+                    for r in results)
+
+    def test_comment_lines_skipped(self):
+        """Lines starting with // or * should not generate findings."""
+        src = """
+contract Foo {
+    // token.transfer(msg.sender, amount);
+    * token.transfer(msg.sender, amount);
+    /* token.transfer(msg.sender, amount); */
+}
+"""
+        results = _scan_return_value_assumptions(src, "src/Foo.sol")
+        discarded = [r for r in results if r.returnHandling == "discarded"]
+        assert len(discarded) == 0
+
+    def test_import_pragma_skipped(self):
+        """Import and pragma lines should not generate findings."""
+        src = """
+pragma solidity ^0.8.0;
+import {IERC20} from "openzeppelin/token/ERC20/IERC20.sol";
+contract Foo {}
+"""
+        results = _scan_return_value_assumptions(src, "src/Foo.sol")
+        assert len(results) == 0
+
+    def test_empty_source(self):
+        """Empty source produces no findings."""
+        results = _scan_return_value_assumptions("", "src/Empty.sol")
+        assert results == []
+
+    def test_multiple_findings_same_file(self):
+        """Multiple external calls in same file → multiple findings."""
+        src = """
+contract MultiCall {
+    function bad() external {
+        tokenA.transfer(msg.sender, 100);
+        tokenB.approve(spender, type(uint256).max);
+        uint256 price = oracle.latestAnswer();
+    }
+}
+"""
+        results = _scan_return_value_assumptions(src, "src/MultiCall.sol")
+        assert len(results) >= 2  # at least transfer + approve discarded
+
+
+class TestBuildReturnValueAssumptions:
+    """Tests for the _build_return_value_assumptions aggregator."""
+
+    def test_aggregates_across_files(self):
+        a1 = ReturnValueAssumption(
+            file="src/A.sol", line=10, externalCall="token.transfer(to, amt)",
+            returnHandling="discarded", risk="high", note="unchecked",
+        )
+        a2 = ReturnValueAssumption(
+            file="src/B.sol", line=20, externalCall="oracle.latestAnswer()",
+            returnHandling="arithmetic", risk="high", note="manipulable",
+        )
+        r1 = _FileScanResult(path="src/A.sol", return_value_assumptions=[a1])
+        r2 = _FileScanResult(path="src/B.sol", return_value_assumptions=[a2])
+        result = _build_return_value_assumptions([r1, r2])
+        assert len(result) == 2
+        files = {r.file for r in result}
+        assert files == {"src/A.sol", "src/B.sol"}
+
+    def test_deduplicates_by_file_line(self):
+        a1 = ReturnValueAssumption(
+            file="src/A.sol", line=10, externalCall="token.transfer(to, amt)",
+            returnHandling="discarded", risk="high", note="unchecked",
+        )
+        # Same file+line but different note — should be deduplicated
+        a2 = ReturnValueAssumption(
+            file="src/A.sol", line=10, externalCall="token.transfer(to, amt)",
+            returnHandling="discarded", risk="high", note="different note",
+        )
+        r1 = _FileScanResult(path="src/A.sol", return_value_assumptions=[a1, a2])
+        result = _build_return_value_assumptions([r1])
+        assert len(result) == 1
+
+    def test_caps_at_100(self):
+        assumptions = [
+            ReturnValueAssumption(
+                file=f"src/File{i}.sol", line=i,
+                externalCall=f"token.transfer(to, {i})",
+                returnHandling="discarded", risk="high", note="unchecked",
+            )
+            for i in range(150)
+        ]
+        r = _FileScanResult(path="src/Big.sol", return_value_assumptions=assumptions)
+        result = _build_return_value_assumptions([r])
+        assert len(result) == 100
+
+    def test_empty_input(self):
+        result = _build_return_value_assumptions([])
+        assert result == []
+
+    def test_no_assumptions(self):
+        r = _FileScanResult(path="src/Safe.sol")
+        result = _build_return_value_assumptions([r])
+        assert result == []
+
+
+class TestReturnValueIntegration:
+    """Integration tests: _scan_file and run_value_flow_scan pick up F1."""
+
+    def test_scan_file_populates_assumptions(self, tmp_path):
+        sol = tmp_path / "src" / "Vault.sol"
+        sol.parent.mkdir(parents=True)
+        sol.write_text("""
+pragma solidity ^0.8.0;
+contract Vault {
+    function withdraw(uint256 amount) external {
+        token.transfer(msg.sender, amount);
+    }
+    function getPrice() external view returns (uint256) {
+        uint256 price = oracle.latestAnswer();
+        return price;
+    }
+}
+""")
+        result = _scan_file(sol, "src/Vault.sol")
+        assert len(result.return_value_assumptions) >= 1
+
+    def test_run_value_flow_scan_includes_assumptions(self, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Vault.sol").write_text("""
+pragma solidity ^0.8.0;
+contract Vault {
+    function withdraw(uint256 amount) external {
+        token.transfer(msg.sender, amount);
+    }
+}
+""")
+        result = run_value_flow_scan(
+            tmp_path, scope={}, fingerprint={}, environment={},
+            skip_tools=True,
+        )
+        assert isinstance(result.returnValueAssumptions, list)
+        assert len(result.returnValueAssumptions) >= 1
+        assert result.returnValueAssumptions[0].returnHandling == "discarded"
+
+    def test_to_dict_includes_assumptions(self, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Vault.sol").write_text("""
+pragma solidity ^0.8.0;
+contract Vault {
+    function bad() external {
+        token.approve(router, type(uint256).max);
+    }
+}
+""")
+        result = run_value_flow_scan(
+            tmp_path, scope={}, fingerprint={}, environment={},
+            skip_tools=True,
+        )
+        d = result.to_dict()
+        assert "returnValueAssumptions" in d
+        assert isinstance(d["returnValueAssumptions"], list)
+        if d["returnValueAssumptions"]:
+            entry = d["returnValueAssumptions"][0]
+            assert "file" in entry
+            assert "line" in entry
+            assert "returnHandling" in entry
+            assert "risk" in entry
+
+    def test_empty_repo_has_empty_assumptions(self, tmp_path):
+        result = run_value_flow_scan(
+            tmp_path, scope={}, fingerprint={}, environment={},
+            skip_tools=True,
+        )
+        assert result.returnValueAssumptions == []
+
+    def test_safe_contract_no_assumptions(self, tmp_path):
+        """Contract using only safe patterns produces no findings."""
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "SafeVault.sol").write_text("""
+pragma solidity ^0.8.0;
+import {SafeERC20} from "openzeppelin/utils/SafeERC20.sol";
+contract SafeVault {
+    using SafeERC20 for IERC20;
+    function withdraw(uint256 amount) external {
+        token.safeTransfer(msg.sender, amount);
+    }
+}
+""")
+        result = run_value_flow_scan(
+            tmp_path, scope={}, fingerprint={}, environment={},
+            skip_tools=True,
+        )
+        discarded = [a for a in result.returnValueAssumptions
+                     if a.returnHandling == "discarded"]
+        assert len(discarded) == 0
+
+
+# ── F3: Token Compatibility Matrix tests ────────────────────────────────────
+
+
+class TestScanTokenCompatibility:
+    """Unit tests for _scan_token_compatibility."""
+
+    def test_detects_value_moving_function(self):
+        src = """
+contract Vault {
+    function deposit(uint256 amount) external {
+        token.transfer(address(this), amount);
+    }
+}
+"""
+        entries = _scan_token_compatibility(src, "src/Vault.sol")
+        assert len(entries) == 1
+        assert entries[0].function == "deposit"
+        assert entries[0].file == "src/Vault.sol"
+
+    def test_fee_on_transfer_safe(self):
+        src = """
+contract Vault {
+    function deposit(uint256 amount) external {
+        uint256 balanceBefore = token.balanceOf(address(this));
+        token.safeTransferFrom(msg.sender, address(this), amount);
+        uint256 balanceAfter = token.balanceOf(address(this));
+        uint256 actual = balanceAfter - balanceBefore;
+    }
+}
+"""
+        entries = _scan_token_compatibility(src, "src/Vault.sol")
+        assert len(entries) == 1
+        assert entries[0].feeOnTransfer.safe is True
+        assert entries[0].feeOnTransfer.pattern != ""
+
+    def test_fee_on_transfer_unsafe(self):
+        src = """
+contract Vault {
+    function deposit(uint256 amount) external {
+        token.transferFrom(msg.sender, address(this), amount);
+    }
+}
+"""
+        entries = _scan_token_compatibility(src, "src/Vault.sol")
+        assert len(entries) == 1
+        assert entries[0].feeOnTransfer.safe is False
+
+    def test_erc777_callback_safe_with_nonreentrant(self):
+        src = """
+contract Vault {
+    function deposit(uint256 amount) external nonReentrant {
+        token.transferFrom(msg.sender, address(this), amount);
+    }
+}
+"""
+        entries = _scan_token_compatibility(src, "src/Vault.sol")
+        assert len(entries) == 1
+        assert entries[0].erc777Callback.safe is True
+        assert "nonReentrant" in entries[0].erc777Callback.pattern
+
+    def test_erc777_callback_unsafe(self):
+        src = """
+contract Vault {
+    function deposit(uint256 amount) external {
+        token.transferFrom(msg.sender, address(this), amount);
+    }
+}
+"""
+        entries = _scan_token_compatibility(src, "src/Vault.sol")
+        assert len(entries) == 1
+        assert entries[0].erc777Callback.safe is False
+
+    def test_no_return_transfer_safe_with_safe_erc20(self):
+        src = """
+contract Vault {
+    function withdraw(uint256 amount) external {
+        token.safeTransfer(msg.sender, amount);
+    }
+}
+"""
+        entries = _scan_token_compatibility(src, "src/Vault.sol")
+        assert len(entries) == 1
+        assert entries[0].noReturnTransfer.safe is True
+        assert "safeTransfer" in entries[0].noReturnTransfer.pattern
+
+    def test_no_return_transfer_unsafe(self):
+        src = """
+contract Vault {
+    function withdraw(uint256 amount) external {
+        token.transfer(msg.sender, amount);
+    }
+}
+"""
+        entries = _scan_token_compatibility(src, "src/Vault.sol")
+        assert len(entries) == 1
+        assert entries[0].noReturnTransfer.safe is False
+        assert entries[0].noReturnTransfer.pattern != ""
+
+    def test_zero_decimals_safe_with_decimals_call(self):
+        src = """
+contract Vault {
+    function deposit(uint256 amount) external {
+        uint8 decimals = token.decimals();
+        uint256 normalized = amount * (10 ** decimals);
+    }
+}
+"""
+        entries = _scan_token_compatibility(src, "src/Vault.sol")
+        assert len(entries) == 1
+        assert entries[0].zeroDecimals.safe is True
+        assert ".decimals()" in entries[0].zeroDecimals.pattern
+
+    def test_zero_decimals_unsafe_with_hardcoded(self):
+        src = """
+contract Vault {
+    function deposit(uint256 amount) external {
+        uint256 normalized = amount * 1e18;
+    }
+}
+"""
+        entries = _scan_token_compatibility(src, "src/Vault.sol")
+        assert len(entries) == 1
+        assert entries[0].zeroDecimals.safe is False
+        assert "hardcoded" in entries[0].zeroDecimals.pattern
+
+    def test_pausable_safe_with_try_catch(self):
+        src = """
+contract Vault {
+    function withdraw(uint256 amount) external {
+        try IERC20(token).transfer(msg.sender, amount) {
+        } catch {
+            revert("transfer failed");
+        }
+    }
+}
+"""
+        entries = _scan_token_compatibility(src, "src/Vault.sol")
+        assert len(entries) == 1
+        assert entries[0].pausable.safe is True
+        assert entries[0].pausable.pattern == "try-catch"
+
+    def test_blocklist_safe_with_check(self):
+        src = """
+contract Vault {
+    function withdraw(uint256 amount) external {
+        require(!blocklist.isBlocked(msg.sender), "blocked");
+        token.transfer(msg.sender, amount);
+    }
+}
+"""
+        entries = _scan_token_compatibility(src, "src/Vault.sol")
+        assert len(entries) == 1
+        assert entries[0].blocklist.safe is True
+
+    def test_ignores_non_value_functions(self):
+        src = """
+contract Vault {
+    function setFee(uint256 newFee) external {
+        fee = newFee;
+    }
+    function owner() external view returns (address) {
+        return _owner;
+    }
+}
+"""
+        entries = _scan_token_compatibility(src, "src/Vault.sol")
+        assert len(entries) == 0
+
+    def test_multiple_functions(self):
+        src = """
+contract Vault {
+    function deposit(uint256 amount) external nonReentrant {
+        token.safeTransferFrom(msg.sender, address(this), amount);
+    }
+    function withdraw(uint256 amount) external nonReentrant {
+        token.safeTransfer(msg.sender, amount);
+    }
+}
+"""
+        entries = _scan_token_compatibility(src, "src/Vault.sol")
+        assert len(entries) == 2
+        names = {e.function for e in entries}
+        assert names == {"deposit", "withdraw"}
+
+    def test_flash_prefixed_function(self):
+        src = """
+contract Vault {
+    function flashLoan(uint256 amount) external {
+        token.transfer(msg.sender, amount);
+    }
+}
+"""
+        entries = _scan_token_compatibility(src, "src/Vault.sol")
+        assert len(entries) == 1
+        assert entries[0].function == "flashLoan"
+
+
+class TestBuildTokenCompatibilityMatrix:
+    """Unit tests for _build_token_compatibility_matrix."""
+
+    def test_aggregates_across_files(self):
+        e1 = TokenCompatibilityEntry(function="deposit", file="src/A.sol")
+        e2 = TokenCompatibilityEntry(function="withdraw", file="src/B.sol")
+        r1 = _FileScanResult(path="src/A.sol", token_compatibility=[e1])
+        r2 = _FileScanResult(path="src/B.sol", token_compatibility=[e2])
+        result = _build_token_compatibility_matrix([r1, r2])
+        assert len(result) == 2
+        funcs = {e.function for e in result}
+        assert funcs == {"deposit", "withdraw"}
+
+    def test_deduplicates_by_file_function(self):
+        e1 = TokenCompatibilityEntry(function="deposit", file="src/A.sol")
+        e2 = TokenCompatibilityEntry(function="deposit", file="src/A.sol")
+        r1 = _FileScanResult(path="src/A.sol", token_compatibility=[e1, e2])
+        result = _build_token_compatibility_matrix([r1])
+        assert len(result) == 1
+
+    def test_caps_at_200(self):
+        entries = [
+            TokenCompatibilityEntry(function=f"func{i}", file=f"src/F{i}.sol")
+            for i in range(250)
+        ]
+        r = _FileScanResult(path="src/Big.sol", token_compatibility=entries)
+        result = _build_token_compatibility_matrix([r])
+        assert len(result) == 200
+
+    def test_empty_input(self):
+        result = _build_token_compatibility_matrix([])
+        assert result == []
+
+    def test_no_entries(self):
+        r = _FileScanResult(path="src/Safe.sol")
+        result = _build_token_compatibility_matrix([r])
+        assert result == []
+
+
+class TestTokenCompatibilityIntegration:
+    """Integration tests: _scan_file and run_value_flow_scan pick up F3."""
+
+    def test_scan_file_populates_compatibility(self, tmp_path):
+        sol = tmp_path / "src" / "Vault.sol"
+        sol.parent.mkdir(parents=True)
+        sol.write_text("""
+pragma solidity ^0.8.0;
+contract Vault {
+    function deposit(uint256 amount) external nonReentrant {
+        uint256 balanceBefore = token.balanceOf(address(this));
+        token.safeTransferFrom(msg.sender, address(this), amount);
+        uint256 balanceAfter = token.balanceOf(address(this));
+    }
+}
+""")
+        result = _scan_file(sol, "src/Vault.sol")
+        assert len(result.token_compatibility) >= 1
+        entry = result.token_compatibility[0]
+        assert entry.function == "deposit"
+        assert entry.feeOnTransfer.safe is True
+        assert entry.erc777Callback.safe is True
+        assert entry.noReturnTransfer.safe is True
+
+    def test_run_value_flow_scan_includes_matrix(self, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Vault.sol").write_text("""
+pragma solidity ^0.8.0;
+contract Vault {
+    function withdraw(uint256 amount) external {
+        token.transfer(msg.sender, amount);
+    }
+}
+""")
+        result = run_value_flow_scan(
+            tmp_path, scope={}, fingerprint={}, environment={},
+            skip_tools=True,
+        )
+        assert isinstance(result.tokenCompatibilityMatrix, list)
+        assert len(result.tokenCompatibilityMatrix) >= 1
+        entry = result.tokenCompatibilityMatrix[0]
+        assert entry.function == "withdraw"
+
+    def test_to_dict_includes_matrix(self, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Vault.sol").write_text("""
+pragma solidity ^0.8.0;
+contract Vault {
+    function deposit(uint256 amount) external {
+        token.transferFrom(msg.sender, address(this), amount);
+    }
+}
+""")
+        result = run_value_flow_scan(
+            tmp_path, scope={}, fingerprint={}, environment={},
+            skip_tools=True,
+        )
+        d = result.to_dict()
+        assert "tokenCompatibilityMatrix" in d
+        assert isinstance(d["tokenCompatibilityMatrix"], list)
+        if d["tokenCompatibilityMatrix"]:
+            entry = d["tokenCompatibilityMatrix"][0]
+            assert "function" in entry
+            assert "file" in entry
+            assert "feeOnTransfer" in entry
+            assert "safe" in entry["feeOnTransfer"]
+
+    def test_empty_repo_has_empty_matrix(self, tmp_path):
+        result = run_value_flow_scan(
+            tmp_path, scope={}, fingerprint={}, environment={},
+            skip_tools=True,
+        )
+        assert result.tokenCompatibilityMatrix == []
+
+
+# ── F4: Approval Exposure Graph tests ──────────────────────────────────────
+
+
+class TestScanApprovalExposure:
+    """Unit tests for _scan_approval_exposure."""
+
+    def test_detects_basic_approve(self):
+        src = """
+contract Strategy {
+    function initialize() external {
+        asset.approve(lendingPool, type(uint256).max);
+    }
+}
+"""
+        entries = _scan_approval_exposure(src, "src/Strategy.sol")
+        assert len(entries) == 1
+        assert entries[0].token == "asset"
+        assert entries[0].spender == "lendingPool"
+        assert entries[0].amount == "type(uint256).max"
+
+    def test_detects_safe_approve(self):
+        src = """
+contract Strategy {
+    function initialize() external {
+        asset.safeApprove(router, type(uint256).max);
+    }
+}
+"""
+        entries = _scan_approval_exposure(src, "src/Strategy.sol")
+        assert len(entries) == 1
+        assert entries[0].token == "asset"
+        assert entries[0].spender == "router"
+
+    def test_detects_force_approve(self):
+        src = """
+contract Strategy {
+    function initialize() external {
+        asset.forceApprove(router, type(uint256).max);
+    }
+}
+"""
+        entries = _scan_approval_exposure(src, "src/Strategy.sol")
+        assert len(entries) == 1
+
+    def test_detects_increase_allowance(self):
+        src = """
+contract Strategy {
+    function prepare() external {
+        asset.increaseAllowance(spender, amount);
+    }
+}
+"""
+        entries = _scan_approval_exposure(src, "src/Strategy.sol")
+        assert len(entries) == 1
+        assert entries[0].amount == "amount"
+
+    def test_infinite_approval_detected(self):
+        src = """
+contract Strategy {
+    function initialize() external {
+        asset.approve(lendingPool, type(uint256).max);
+    }
+}
+"""
+        entries = _scan_approval_exposure(src, "src/Strategy.sol")
+        assert len(entries) == 1
+        assert entries[0].amount == "type(uint256).max"
+
+    def test_bounded_approval(self):
+        src = """
+contract Strategy {
+    function deposit(uint256 amount) external {
+        asset.approve(pool, amount);
+    }
+}
+"""
+        entries = _scan_approval_exposure(src, "src/Strategy.sol")
+        assert len(entries) == 1
+        assert entries[0].amount == "amount"
+        assert entries[0].risk == "low"
+
+    def test_upgradeable_spender_critical(self):
+        src = """
+import {TransparentUpgradeableProxy} from "openzeppelin/proxy/transparent/TransparentUpgradeableProxy.sol";
+contract Strategy {
+    function initialize() external {
+        asset.approve(lendingPool, type(uint256).max);
+    }
+}
+"""
+        entries = _scan_approval_exposure(src, "src/Strategy.sol")
+        assert len(entries) == 1
+        assert entries[0].spenderUpgradeable is True
+        assert entries[0].risk == "critical"
+
+    def test_revocation_exists(self):
+        src = """
+contract Strategy {
+    function initialize() external {
+        asset.approve(pool, type(uint256).max);
+    }
+    function revoke() external {
+        asset.approve(pool, 0);
+    }
+}
+"""
+        entries = _scan_approval_exposure(src, "src/Strategy.sol")
+        assert len(entries) == 1
+        assert entries[0].revocationExists is True
+        assert entries[0].risk == "medium"
+
+    def test_no_revocation_high_risk(self):
+        src = """
+contract Strategy {
+    function initialize() external {
+        asset.approve(pool, type(uint256).max);
+    }
+}
+"""
+        entries = _scan_approval_exposure(src, "src/Strategy.sol")
+        assert len(entries) == 1
+        assert entries[0].revocationExists is False
+        assert entries[0].risk == "high"
+
+    def test_skips_revocation_calls(self):
+        src = """
+contract Strategy {
+    function revoke() external {
+        asset.approve(pool, 0);
+    }
+}
+"""
+        entries = _scan_approval_exposure(src, "src/Strategy.sol")
+        assert len(entries) == 0
+
+    def test_multiple_approvals(self):
+        src = """
+contract Strategy {
+    function initialize() external {
+        asset.approve(poolA, type(uint256).max);
+        asset.approve(poolB, type(uint256).max);
+    }
+}
+"""
+        entries = _scan_approval_exposure(src, "src/Strategy.sol")
+        assert len(entries) == 2
+        spenders = {e.spender for e in entries}
+        assert spenders == {"poolA", "poolB"}
+
+    def test_ignores_comments(self):
+        src = """
+contract Strategy {
+    function initialize() external {
+        // asset.approve(pool, type(uint256).max);
+        /* asset.approve(pool2, type(uint256).max); */
+    }
+}
+"""
+        entries = _scan_approval_exposure(src, "src/Strategy.sol")
+        assert len(entries) == 0
+
+    def test_upgradeable_spender_name(self):
+        src = """
+contract Strategy {
+    function initialize() external {
+        asset.approve(upgradeableProxy, type(uint256).max);
+    }
+}
+"""
+        entries = _scan_approval_exposure(src, "src/Strategy.sol")
+        assert len(entries) == 1
+        assert entries[0].spenderUpgradeable is True
+
+
+class TestBuildApprovalExposure:
+    """Unit tests for _build_approval_exposure."""
+
+    def test_aggregates_across_files(self):
+        e1 = ApprovalExposureEntry(
+            file="src/A.sol", line=10, token="asset", spender="pool",
+        )
+        e2 = ApprovalExposureEntry(
+            file="src/B.sol", line=20, token="asset", spender="router",
+        )
+        r1 = _FileScanResult(path="src/A.sol", approval_exposure=[e1])
+        r2 = _FileScanResult(path="src/B.sol", approval_exposure=[e2])
+        result = _build_approval_exposure([r1, r2])
+        assert len(result) == 2
+
+    def test_deduplicates_by_file_line(self):
+        e1 = ApprovalExposureEntry(file="src/A.sol", line=10)
+        e2 = ApprovalExposureEntry(file="src/A.sol", line=10)
+        r1 = _FileScanResult(path="src/A.sol", approval_exposure=[e1, e2])
+        result = _build_approval_exposure([r1])
+        assert len(result) == 1
+
+    def test_caps_at_200(self):
+        entries = [
+            ApprovalExposureEntry(file=f"src/F{i}.sol", line=i)
+            for i in range(250)
+        ]
+        r = _FileScanResult(path="src/Big.sol", approval_exposure=entries)
+        result = _build_approval_exposure([r])
+        assert len(result) == 200
+
+    def test_empty_input(self):
+        assert _build_approval_exposure([]) == []
+
+    def test_no_entries(self):
+        r = _FileScanResult(path="src/Safe.sol")
+        assert _build_approval_exposure([r]) == []
+
+
+class TestApprovalExposureIntegration:
+    """Integration tests: _scan_file and run_value_flow_scan pick up F4."""
+
+    def test_scan_file_populates_exposure(self, tmp_path):
+        sol = tmp_path / "src" / "Strategy.sol"
+        sol.parent.mkdir(parents=True)
+        sol.write_text("""
+pragma solidity ^0.8.0;
+contract Strategy {
+    function initialize() external {
+        asset.approve(lendingPool, type(uint256).max);
+    }
+}
+""")
+        result = _scan_file(sol, "src/Strategy.sol")
+        assert len(result.approval_exposure) >= 1
+        entry = result.approval_exposure[0]
+        assert entry.token == "asset"
+        assert entry.spender == "lendingPool"
+
+    def test_run_value_flow_scan_includes_exposure(self, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Strategy.sol").write_text("""
+pragma solidity ^0.8.0;
+contract Strategy {
+    function initialize() external {
+        asset.approve(pool, type(uint256).max);
+    }
+}
+""")
+        result = run_value_flow_scan(
+            tmp_path, scope={}, fingerprint={}, environment={},
+            skip_tools=True,
+        )
+        assert isinstance(result.approvalExposure, list)
+        assert len(result.approvalExposure) >= 1
+        assert result.approvalExposure[0].token == "asset"
+
+    def test_to_dict_includes_exposure(self, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Strategy.sol").write_text("""
+pragma solidity ^0.8.0;
+contract Strategy {
+    function setup() external {
+        token.approve(router, type(uint256).max);
+    }
+}
+""")
+        result = run_value_flow_scan(
+            tmp_path, scope={}, fingerprint={}, environment={},
+            skip_tools=True,
+        )
+        d = result.to_dict()
+        assert "approvalExposure" in d
+        assert isinstance(d["approvalExposure"], list)
+        if d["approvalExposure"]:
+            entry = d["approvalExposure"][0]
+            assert "file" in entry
+            assert "token" in entry
+            assert "spender" in entry
+            assert "risk" in entry
+
+    def test_empty_repo_has_empty_exposure(self, tmp_path):
+        result = run_value_flow_scan(
+            tmp_path, scope={}, fingerprint={}, environment={},
+            skip_tools=True,
+        )
+        assert result.approvalExposure == []

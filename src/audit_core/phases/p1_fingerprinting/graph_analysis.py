@@ -33,12 +33,15 @@ from audit_core.models import (
     FanMetric,
     GraphAnalysis,
     GraphExternalCall,
+    HookInventoryEntry,
     InheritanceGraphFacts,
     InteractionChain,
     MultiParentEntry,
     OverrideDepthEntry,
     ParsedGraphMeta,
     ReachabilityEntry,
+    ReadOnlyReentrancyDirtyWindow,
+    ReadOnlyReentrancyEntry,
     SequenceCall,
     SequenceDiagramFacts,
     StaleEntry,
@@ -1002,6 +1005,669 @@ def _xref_reachability(
     return results
 
 
+# ── Read-only reentrancy surface scanning ──────────────────────────────────
+
+_SOURCE_DIRS = ("src", "contracts", "solidity", "protocol")
+
+# Known view functions that are classic read-only reentrancy targets
+_KNOWN_RISKY_VIEW_METHODS: set[str] = {
+    "convertToAssets", "convertToShares", "totalAssets", "totalSupply",
+    "balanceOf", "getReserves", "exchangeRate", "exchangeRateStored",
+    "exchangeRateCurrent", "pricePerShare", "pricePerFullShare",
+    "get_virtual_price", "getRate", "getRateProviders",
+    "slot0", "observe", "price0CumulativeLast", "price1CumulativeLast",
+    "getPoolTokens", "getAmountOut", "getAmountIn",
+    "previewDeposit", "previewMint", "previewWithdraw", "previewRedeem",
+    "maxDeposit", "maxMint", "maxWithdraw", "maxRedeem",
+}
+
+# Contract declaration
+_RE_CONTRACT_DECL = re.compile(
+    r"\b(?:contract|abstract\s+contract)\s+(\w+)"
+    r"(?:\s+is\s+([^{]+))?\s*\{",
+)
+
+# Function declaration — captures name, params, qualifiers, and opening brace
+_RE_FUNC_DECL = re.compile(
+    r"\bfunction\s+(\w+)\s*\(([^)]*)\)\s+"
+    r"((?:(?:external|public|internal|private|view|pure|payable"
+    r"|virtual|override|returns\s*\([^)]*\))\s*)+)\{",
+)
+
+# State variable assignment patterns
+_RE_STATE_WRITE = re.compile(
+    r"\b(\w+)\s*(?:=(?!=)|(?:\+|-|\*|/|%|\||\&|\^)=)",
+)
+
+# External call patterns (the reentrancy window)
+_RE_EXTERNAL_CALL = re.compile(
+    r"(?:"
+    r"\.call\s*[({]"
+    r"|\.delegatecall\s*[({]"
+    r"|\.transfer\s*\("
+    r"|\.send\s*\("
+    r"|\.safeTransfer\s*\("
+    r"|\.safeTransferFrom\s*\("
+    r"|\.transferFrom\s*\("
+    r"|\.withdraw\s*\("
+    r"|\.deposit\s*\("
+    r"|\.mint\s*\("
+    r"|\.burn\s*\("
+    r"|\.swap\s*\("
+    r"|\.flashLoan\s*\("
+    r")",
+)
+
+# State variable declaration at contract level
+_RE_STATE_VAR_DECL = re.compile(
+    r"^\s+(?:uint\d*|int\d*|address|bool|bytes\d*|string"
+    r"|mapping\s*\([^)]*\))\s+"
+    r"(?:(?:public|private|internal|constant|immutable)\s+)*"
+    r"(\w+)\s*[;=]",
+    re.MULTILINE,
+)
+
+
+def _collect_sol_files(repo: Path) -> list[Path]:
+    """Collect in-scope .sol files from the repo, excluding tests and deps."""
+    all_sol = list(repo.rglob("*.sol"))
+    dep_dirs = [repo / d for d in ("lib", "node_modules") if (repo / d).is_dir()]
+    test_dirs = [repo / d for d in ("test", "tests") if (repo / d).is_dir()]
+    source_files: list[Path] = []
+    for f in all_sol:
+        parts = f.relative_to(repo).parts
+        if any(f.is_relative_to(d) for d in dep_dirs):
+            continue
+        if any(f.is_relative_to(d) for d in test_dirs):
+            continue
+        if any(p in ("test", "tests", "mock", "mocks") for p in parts):
+            continue
+        if f.name.endswith(".t.sol") or f.name.startswith("Test"):
+            continue
+        if "script" in parts or "scripts" in parts:
+            continue
+        source_files.append(f)
+    return source_files
+
+
+def _extract_brace_block(text: str, start: int) -> str:
+    """Extract the body between braces starting at *start* (the ``{``)."""
+    depth = 0
+    i = start
+    while i < len(text):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start + 1 : i]
+        i += 1
+    return text[start + 1 :]
+
+
+def _strip_comments(text: str) -> str:
+    """Remove single-line and multi-line comments from Solidity source."""
+    # Remove multi-line comments
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+    # Remove single-line comments
+    text = re.sub(r"//[^\n]*", "", text)
+    return text
+
+
+def _parse_contract_functions(
+    contract_body: str,
+    state_vars: set[str],
+) -> tuple[
+    list[tuple[str, set[str]]],
+    list[tuple[str, list[str], list[str], list[tuple[str, int]]]],
+]:
+    """Parse functions in a contract body.
+
+    Returns:
+        view_funcs: list of (funcName, {state vars read})
+        mutating_funcs: list of (funcName, writes_before_call, writes_after_call,
+                                 external_calls_with_line_offsets)
+    """
+    view_funcs: list[tuple[str, set[str]]] = []
+    mutating_funcs: list[tuple[str, list[str], list[str], list[tuple[str, int]]]] = []
+
+    for m in _RE_FUNC_DECL.finditer(contract_body):
+        func_name = m.group(1)
+        qualifiers = m.group(3).lower()
+        # Find the opening brace of this function
+        brace_pos = m.end() - 1
+        body = _extract_brace_block(contract_body, brace_pos)
+        body_stripped = _strip_comments(body)
+        is_view = "view" in qualifiers or "pure" in qualifiers
+        is_public = "external" in qualifiers or "public" in qualifiers
+
+        if is_view and is_public:
+            # Find state variables referenced in this view function body
+            reads: set[str] = set()
+            # Tokenize identifiers in the body
+            identifiers = set(re.findall(r"\b(\w+)\b", body_stripped))
+            reads = identifiers & state_vars
+            if reads or func_name in _KNOWN_RISKY_VIEW_METHODS:
+                view_funcs.append((func_name, reads))
+        elif not is_view:
+            # Mutating function — find state writes and external calls
+            lines = body_stripped.splitlines()
+            external_calls: list[tuple[str, int]] = []
+            state_writes_before: list[str] = []
+            state_writes_after: list[str] = []
+            first_ext_call_line: int | None = None
+
+            for line_idx, line in enumerate(lines):
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                # Check for external call
+                ext_m = _RE_EXTERNAL_CALL.search(stripped)
+                if ext_m:
+                    call_frag = stripped[:120].strip()
+                    external_calls.append((call_frag, line_idx))
+                    if first_ext_call_line is None:
+                        first_ext_call_line = line_idx
+
+                # Check for state variable writes
+                for wm in _RE_STATE_WRITE.finditer(stripped):
+                    var_name = wm.group(1)
+                    if var_name not in state_vars:
+                        continue
+                    # Skip declarations (uint, address, etc.)
+                    if re.match(
+                        r"^\s*(?:uint|int|address|bool|bytes|string|mapping)",
+                        stripped,
+                    ):
+                        continue
+                    if first_ext_call_line is None:
+                        if var_name not in state_writes_before:
+                            state_writes_before.append(var_name)
+                    else:
+                        if var_name not in state_writes_after:
+                            state_writes_after.append(var_name)
+
+            if external_calls and (state_writes_before or state_writes_after):
+                mutating_funcs.append((
+                    func_name,
+                    state_writes_before,
+                    state_writes_after,
+                    external_calls,
+                ))
+
+    return view_funcs, mutating_funcs
+
+
+def _scan_read_only_reentrancy(
+    repo: Path,
+) -> list[ReadOnlyReentrancyEntry]:
+    """Scan Solidity source files for read-only reentrancy surfaces.
+
+    Finds view/pure functions returning mutable-state-derived values,
+    cross-references against mutating functions that modify the same state
+    while making external calls — the classic read-only reentrancy pattern.
+    """
+    sol_files = _collect_sol_files(repo)
+    if not sol_files:
+        return []
+
+    results: list[ReadOnlyReentrancyEntry] = []
+
+    for sol_file in sol_files:
+        try:
+            text = sol_file.read_text(errors="replace")
+        except OSError:
+            continue
+
+        text = _strip_comments(text)
+
+        # Find all contracts in this file
+        for cm in _RE_CONTRACT_DECL.finditer(text):
+            contract_name = cm.group(1)
+            brace_pos = text.index("{", cm.end() - 1)
+            contract_body = _extract_brace_block(text, brace_pos)
+
+            # Extract state variable names from contract body
+            state_vars: set[str] = set()
+            # Only consider lines at the top level (not inside functions)
+            # Walk the body and skip function blocks
+            depth = 0
+            for line in contract_body.splitlines():
+                stripped = line.strip()
+                depth += stripped.count("{") - stripped.count("}")
+                if depth <= 0:
+                    sv_m = _RE_STATE_VAR_DECL.match(line)
+                    if sv_m:
+                        state_vars.add(sv_m.group(1))
+
+            if not state_vars:
+                continue
+
+            view_funcs, mutating_funcs = _parse_contract_functions(
+                contract_body, state_vars,
+            )
+
+            if not view_funcs or not mutating_funcs:
+                continue
+
+            # Cross-reference: for each view function, check if any
+            # mutating function writes to state vars it reads AND
+            # makes external calls
+            for view_name, reads in view_funcs:
+                for mut_name, before, after, ext_calls in mutating_funcs:
+                    written_vars = set(before) | set(after)
+                    overlap = reads & written_vars
+                    if not overlap:
+                        continue
+
+                    # Determine risk level
+                    # Critical: state writes on both sides of external call
+                    # AND view function reads from both sides
+                    before_overlap = reads & set(before)
+                    after_overlap = reads & set(after)
+                    if before_overlap and after_overlap:
+                        risk = "critical"
+                        note = (
+                            f"composing protocol calling "
+                            f"{contract_name}.{view_name} during "
+                            f"{contract_name}.{mut_name} callback sees "
+                            f"stale {', '.join(sorted(after_overlap))}"
+                        )
+                    elif before_overlap and after:
+                        risk = "critical"
+                        note = (
+                            f"{contract_name}.{view_name} reads state "
+                            f"modified before external call in "
+                            f"{contract_name}.{mut_name} — inconsistent "
+                            f"view during callback window"
+                        )
+                    else:
+                        risk = "high"
+                        note = (
+                            f"{contract_name}.{view_name} reads "
+                            f"{', '.join(sorted(overlap))} modified by "
+                            f"{contract_name}.{mut_name} which makes "
+                            f"external calls"
+                        )
+
+                    # Boost risk if view function is a known risky method
+                    if view_name in _KNOWN_RISKY_VIEW_METHODS and risk == "high":
+                        risk = "critical"
+
+                    # Use the first external call as representative
+                    ext_call_text = ext_calls[0][0] if ext_calls else ""
+
+                    results.append(ReadOnlyReentrancyEntry(
+                        viewFunction=f"{contract_name}.{view_name}",
+                        readsSlots=sorted(overlap),
+                        dirtyDuring=ReadOnlyReentrancyDirtyWindow(
+                            mutatingFunction=(
+                                f"{contract_name}.{mut_name}"
+                            ),
+                            externalCallInWindow=ext_call_text,
+                            slotsModifiedBeforeCall=before,
+                            slotsModifiedAfterCall=after,
+                        ),
+                        risk=risk,
+                        note=note,
+                    ))
+
+    return results
+
+
+# ── Hook / callback inventory ──────────────────────────────────────────────
+
+# Maps method names to hook type classification.
+_HOOK_METHODS: dict[str, str] = {
+    # Token transfer hooks (ERC-721, ERC-1155, ERC-777)
+    "onERC721Received": "token-transfer",
+    "onERC1155Received": "token-transfer",
+    "onERC1155BatchReceived": "token-transfer",
+    "tokensReceived": "token-transfer",
+    "tokensToSend": "token-transfer",
+    # Safe-transfer triggers (caller side)
+    "safeTransferFrom": "token-transfer",
+    "safeTransfer": "token-transfer",
+    "_safeMint": "token-transfer",
+    "safeBatchTransferFrom": "token-transfer",
+    # Flash loan callbacks
+    "onFlashLoan": "flash-loan",
+    "executeOperation": "flash-loan",
+    "receiveFlashLoan": "flash-loan",
+    # DEX callbacks
+    "uniswapV3SwapCallback": "dex-callback",
+    "uniswapV3MintCallback": "dex-callback",
+    "uniswapV3FlashCallback": "dex-callback",
+    "pancakeV3SwapCallback": "dex-callback",
+    # Protocol-specific callbacks
+    "afterSwap": "protocol-callback",
+    "beforeSwap": "protocol-callback",
+    "afterInitialize": "protocol-callback",
+    "beforeInitialize": "protocol-callback",
+    "afterAddLiquidity": "protocol-callback",
+    "afterRemoveLiquidity": "protocol-callback",
+    "onRepay": "protocol-callback",
+    "checkVault": "protocol-callback",
+}
+
+# Patterns that indicate a low-level call to a user-controlled address.
+_RE_LOW_LEVEL_CALL = re.compile(
+    r"(\w+)\.(call|delegatecall)\s*[({]",
+)
+
+# Patterns for fallback/receive hooks.
+_RE_FALLBACK_RECEIVE = re.compile(
+    r"\b(?:fallback|receive)\s*\(\s*\)\s+"
+    r"(?:(?:external|payable|virtual|override)\s*)+\{",
+)
+
+# Guard patterns to detect reentrancy protection.
+_RE_GUARD = re.compile(
+    r"\bnonReentrant\b"
+    r"|\bReentrancyGuard\b"
+    r"|\b_status\s*!=\s*_ENTERED\b"
+    r"|\btstore\b"
+    r"|\btload\b"
+    r"|\block\b",
+    re.IGNORECASE,
+)
+
+# Pattern matching hook method calls (receiver.hookMethod(...)).
+# Handles both `receiver.method(` and `TypeCast(expr).method(` patterns.
+_HOOK_METHOD_ALT = "|".join(re.escape(m) for m in _HOOK_METHODS)
+_RE_HOOK_CALL = re.compile(
+    r"(?:(\w+)|(\w+)\s*\([^)]*\))\s*\.\s*(" + _HOOK_METHOD_ALT + r")\s*\(",
+)
+
+# More permissive function-declaration regex that handles custom modifiers
+# (e.g. nonReentrant, onlyOwner) which _RE_FUNC_DECL doesn't capture.
+_RE_FUNC_DECL_RELAXED = re.compile(
+    r"\bfunction\s+(\w+)\s*\(([^)]*)\)\s+"
+    r"((?:(?:\w+|returns\s*\([^)]*\))\s*)+)\{",
+)
+
+
+def _detect_guards(func_body: str, contract_body: str, func_qualifiers: str) -> list[str]:
+    """Detect reentrancy guards on a function."""
+    guards: list[str] = []
+    if "nonReentrant" in func_qualifiers or "nonReentrant" in func_body:
+        guards.append("nonReentrant")
+    if re.search(r"\b_status\s*!=\s*_ENTERED\b", func_body):
+        guards.append("ReentrancyGuard (manual check)")
+    if re.search(r"\btstore\b|\btload\b", func_body, re.IGNORECASE):
+        guards.append("transient-storage-lock")
+    if re.search(r"\brequire\s*\(\s*msg\.sender\s*==", func_body):
+        guards.append("msg.sender check")
+    return guards
+
+
+def _find_public_functions(contract_body: str) -> list[str]:
+    """Return names of public/external non-view functions in a contract."""
+    result: list[str] = []
+    for m in _RE_FUNC_DECL_RELAXED.finditer(contract_body):
+        qualifiers = m.group(3).lower()
+        if "view" in qualifiers or "pure" in qualifiers:
+            continue
+        if "external" in qualifiers or "public" in qualifiers:
+            result.append(m.group(1) + "()")
+    return result
+
+
+def _scan_hook_inventory(
+    repo: Path,
+    value_flow: dict,
+) -> list[HookInventoryEntry]:
+    """Scan Solidity sources for hook/callback sites where external code gains execution."""
+    sol_files = _collect_sol_files(repo)
+    if not sol_files:
+        return []
+
+    # Gather value-flow transfer sites for cross-reference.
+    vf_transfers: set[str] = set()
+    for entry in value_flow.get("transferSites", []):
+        fn = entry.get("function", "")
+        if fn:
+            vf_transfers.add(fn)
+    for entry in value_flow.get("flowAnalysis", []):
+        fn = entry.get("function", "")
+        if fn:
+            vf_transfers.add(fn)
+
+    results: list[HookInventoryEntry] = []
+    seen: set[tuple[str, str, str, int]] = set()
+
+    for sol_file in sol_files:
+        try:
+            text = sol_file.read_text(errors="replace")
+        except OSError:
+            continue
+
+        rel = str(sol_file.relative_to(repo))
+        clean = _strip_comments(text)
+        raw_lines = text.splitlines()
+
+        for cm in _RE_CONTRACT_DECL.finditer(clean):
+            contract_name = cm.group(1)
+            brace_pos = clean.index("{", cm.end() - 1)
+            contract_body = _extract_brace_block(clean, brace_pos)
+
+            # Extract state vars for dirty-state analysis
+            state_vars: set[str] = set()
+            depth = 0
+            for line in contract_body.splitlines():
+                stripped = line.strip()
+                depth += stripped.count("{") - stripped.count("}")
+                if depth <= 0:
+                    sv_m = _RE_STATE_VAR_DECL.match(line)
+                    if sv_m:
+                        state_vars.add(sv_m.group(1))
+
+            # Get callback reach (all public non-view functions)
+            callback_reach = _find_public_functions(contract_body)
+
+            # Scan each function for hook sites
+            for fm in _RE_FUNC_DECL_RELAXED.finditer(contract_body):
+                func_name = fm.group(1)
+                func_params = fm.group(2)
+                func_qualifiers = fm.group(3)
+                brace_start = contract_body.index("{", fm.end() - 1)
+                func_body = _extract_brace_block(contract_body, brace_start)
+                func_body_stripped = _strip_comments(func_body)
+
+                func_sig = f"{func_name}({func_params})"
+                guards = _detect_guards(func_body_stripped, contract_body, func_qualifiers)
+
+                # Find state writes before and after each hook site
+                func_lines = func_body_stripped.splitlines()
+
+                # --- Check for hook method calls ---
+                for line_idx, line in enumerate(func_lines):
+                    stripped_line = line.strip()
+                    if not stripped_line:
+                        continue
+
+                    # Hook method calls (safeTransfer, onFlashLoan, etc.)
+                    for hm in _RE_HOOK_CALL.finditer(stripped_line):
+                        receiver = hm.group(1) or hm.group(2)
+                        method = hm.group(3)
+                        if receiver in ("this", "super"):
+                            continue
+                        hook_type = _HOOK_METHODS[method]
+                        hook_site = stripped_line[:120].strip()
+
+                        # Find approximate line in original file
+                        approx_line = _approx_line_number(raw_lines, func_name, stripped_line)
+
+                        key = (rel, func_sig, hook_type, approx_line)
+                        if key in seen:
+                            continue
+                        seen.add(key)
+
+                        dirty = _dirty_state_at(func_lines, line_idx, state_vars)
+                        val_at_risk = bool(
+                            dirty
+                            or func_name in vf_transfers
+                            or any(func_name in t for t in vf_transfers)
+                        )
+                        risk = _hook_risk(hook_type, guards, dirty, val_at_risk)
+
+                        results.append(HookInventoryEntry(
+                            file=rel,
+                            function=func_sig,
+                            hookType=hook_type,
+                            hookSite=hook_site,
+                            line=approx_line,
+                            dirtyState=dirty,
+                            guards=guards,
+                            callbackReach=callback_reach,
+                            valueAtRisk=val_at_risk,
+                            risk=risk,
+                            note=_hook_note(contract_name, func_name, hook_type, guards, dirty),
+                        ))
+
+                    # Low-level .call/.delegatecall to user-controlled address
+                    lm = _RE_LOW_LEVEL_CALL.search(stripped_line)
+                    if lm:
+                        target_var = lm.group(1)
+                        call_type = lm.group(2)
+                        hook_site = stripped_line[:120].strip()
+                        approx_line = _approx_line_number(raw_lines, func_name, stripped_line)
+
+                        key = (rel, func_sig, "low-level-call", approx_line)
+                        if key in seen:
+                            continue
+                        seen.add(key)
+
+                        dirty = _dirty_state_at(func_lines, line_idx, state_vars)
+                        val_at_risk = bool(dirty) or func_name in vf_transfers
+                        risk = _hook_risk("low-level-call", guards, dirty, val_at_risk)
+
+                        results.append(HookInventoryEntry(
+                            file=rel,
+                            function=func_sig,
+                            hookType="low-level-call",
+                            hookSite=hook_site,
+                            line=approx_line,
+                            dirtyState=dirty,
+                            guards=guards,
+                            callbackReach=callback_reach,
+                            valueAtRisk=val_at_risk,
+                            risk=risk,
+                            note=f"{target_var}.{call_type}() gives arbitrary execution to target",
+                        ))
+
+            # --- Check for fallback/receive as hook surfaces ---
+            if _RE_FALLBACK_RECEIVE.search(contract_body):
+                for fallback_m in _RE_FALLBACK_RECEIVE.finditer(contract_body):
+                    matched = fallback_m.group(0)
+                    fn_name = "receive()" if "receive" in matched else "fallback()"
+                    approx_line = _approx_line_number(raw_lines, fn_name.replace("()", ""), matched.strip())
+
+                    key = (rel, fn_name, "fallback-receive", approx_line)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+
+                    results.append(HookInventoryEntry(
+                        file=rel,
+                        function=fn_name,
+                        hookType="fallback-receive",
+                        hookSite=matched.strip()[:120],
+                        line=approx_line,
+                        dirtyState=[],
+                        guards=[],
+                        callbackReach=callback_reach,
+                        valueAtRisk=True,
+                        risk="medium",
+                        note=f"{contract_name}.{fn_name} gives execution to sender on ETH transfer",
+                    ))
+
+    return results
+
+
+def _approx_line_number(raw_lines: list[str], func_name: str, target_line: str) -> int:
+    """Find approximate 1-based line number of *target_line* within *func_name*."""
+    in_func = False
+    target_stripped = target_line.strip()
+    for i, line in enumerate(raw_lines):
+        if func_name in line and ("function" in line or "receive" in line or "fallback" in line):
+            in_func = True
+        if in_func and target_stripped and target_stripped in line:
+            return i + 1
+    # Fallback: search entire file
+    for i, line in enumerate(raw_lines):
+        if target_stripped and target_stripped in line:
+            return i + 1
+    return 0
+
+
+def _dirty_state_at(
+    func_lines: list[str],
+    hook_line_idx: int,
+    state_vars: set[str],
+) -> list[str]:
+    """Find state variables written before *hook_line_idx* (dirty when callback fires)."""
+    dirty: list[str] = []
+    for i in range(hook_line_idx):
+        stripped = func_lines[i].strip()
+        if not stripped:
+            continue
+        for wm in _RE_STATE_WRITE.finditer(stripped):
+            var = wm.group(1)
+            if var in state_vars and var not in dirty:
+                # Skip local variable declarations
+                if re.match(r"^\s*(?:uint|int|address|bool|bytes|string|mapping)", stripped):
+                    continue
+                dirty.append(var)
+    return dirty
+
+
+def _hook_risk(hook_type: str, guards: list[str], dirty: list[str], value_at_risk: bool) -> str:
+    """Classify risk for a hook site."""
+    if guards:
+        if dirty and value_at_risk:
+            return "medium"
+        return "low"
+    # No guards
+    if dirty and value_at_risk:
+        return "critical"
+    if dirty or value_at_risk:
+        return "high"
+    if hook_type in ("low-level-call", "flash-loan"):
+        return "high"
+    return "medium"
+
+
+def _hook_note(
+    contract_name: str,
+    func_name: str,
+    hook_type: str,
+    guards: list[str],
+    dirty: list[str],
+) -> str:
+    """Generate a human-readable note for a hook site."""
+    parts: list[str] = []
+    if guards:
+        parts.append(f"guarded by {', '.join(guards)}")
+    else:
+        parts.append("no reentrancy guard")
+    if dirty:
+        parts.append(f"state dirty: {', '.join(dirty)}")
+    if hook_type == "token-transfer":
+        parts.append("external code gets execution during token transfer")
+    elif hook_type == "flash-loan":
+        parts.append("borrower gets execution with borrowed funds")
+    elif hook_type == "dex-callback":
+        parts.append("protocol gets callback during swap")
+    elif hook_type == "protocol-callback":
+        parts.append("composing protocol triggers callback")
+    elif hook_type == "low-level-call":
+        parts.append("arbitrary execution to target")
+    elif hook_type == "fallback-receive":
+        parts.append("receiver gets execution on ETH transfer")
+    return " — ".join(parts)
+
+
 # ── Orchestrator ───────────────────────────────────────────────────────────
 
 
@@ -1025,6 +1691,7 @@ def run_graph_analysis(
     attack_surface: dict,
     value_flow: dict,
     *,
+    repo: Path | None = None,
     output_dir: Path | None = None,
 ) -> GraphAnalysis:
     """Phase 1.7.5 — parse graph artifacts and extract structural facts."""
@@ -1172,6 +1839,20 @@ def run_graph_analysis(
         f"M:{summary.mediumCount} L:{summary.lowCount})"
     )
 
+    # ── 7. Read-only reentrancy surface scan ───────────────────────────
+    ro_reentrancy: list[ReadOnlyReentrancyEntry] = []
+    if repo and repo.is_dir():
+        _log("scanning for read-only reentrancy surfaces")
+        ro_reentrancy = _scan_read_only_reentrancy(repo)
+        _log(f"read-only reentrancy findings: {len(ro_reentrancy)}")
+
+    # ── 8. Hook / callback inventory ───────────────────────────────────
+    hook_inventory: list[HookInventoryEntry] = []
+    if repo and repo.is_dir():
+        _log("scanning for hook/callback sites")
+        hook_inventory = _scan_hook_inventory(repo, value_flow)
+        _log(f"hook inventory entries: {len(hook_inventory)}")
+
     notes = "; ".join(warnings) if warnings else ""
     result = GraphAnalysis(
         callGraph=call_facts,
@@ -1179,6 +1860,8 @@ def run_graph_analysis(
         sequenceDiagrams=sequence_facts,
         cfgFacts=cfg_facts,
         crossReferences=xrefs,
+        readOnlyReentrancy=ro_reentrancy,
+        hookInventory=hook_inventory,
         parsedGraphs=parsed_graphs,
         notes=notes,
     )

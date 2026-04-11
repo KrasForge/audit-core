@@ -83,6 +83,44 @@ class TestConfig:
         assert llm._base_url() == "http://custom:8080/v1"
 
 
+# ── model_for_task ──────────────────────────────────────────────────────────
+
+
+class TestModelForTask:
+    @patch.dict("os.environ", {"LLM_BACKEND": "openrouter", "LLM_API_KEY": "sk-or-test"}, clear=False)
+    def test_openrouter_returns_task_model(self):
+        assert llm.model_for_task("threat_hypotheses") == "deepseek/deepseek-r1-0528"
+        assert llm.model_for_task("poc_scaffolding") == "anthropic/claude-sonnet-4"
+        assert llm.model_for_task("semgrep_rules") == "deepseek/deepseek-v3.2"
+        assert llm.model_for_task("spec_drift") == "google/gemini-2.5-pro"
+
+    @patch.dict("os.environ", {"LLM_BACKEND": "ollama", "LLM_MODEL": ""}, clear=False)
+    def test_non_openrouter_returns_global(self):
+        # For non-openrouter backends, task-specific routing is ignored
+        assert llm.model_for_task("threat_hypotheses") == "deepseek-r1:14b"
+
+    @patch.dict("os.environ", {"LLM_BACKEND": "openrouter", "LLM_API_KEY": "sk-or-test"}, clear=False)
+    def test_unknown_task_returns_global(self):
+        result = llm.model_for_task("nonexistent_task")
+        assert result == llm._model()
+
+    @patch.dict("os.environ", {
+        "LLM_BACKEND": "openrouter",
+        "LLM_API_KEY": "sk-or-test",
+        "LLM_MODEL_POC_SCAFFOLDING": "anthropic/claude-sonnet-4.5",
+    }, clear=False)
+    def test_env_override_wins(self):
+        assert llm.model_for_task("poc_scaffolding") == "anthropic/claude-sonnet-4.5"
+
+    @patch.dict("os.environ", {
+        "LLM_BACKEND": "ollama",
+        "LLM_MODEL_THREAT_HYPOTHESES": "custom/model",
+    }, clear=False)
+    def test_env_override_works_for_any_backend(self):
+        # Env override applies regardless of backend
+        assert llm.model_for_task("threat_hypotheses") == "custom/model"
+
+
 # ── complete_json ───────────────────────────────────────────────────────────
 
 
@@ -108,6 +146,11 @@ class TestCompleteJson:
         call_args = mock_complete.call_args
         assert "schema" in call_args[0][0].lower() or "schema" in call_args.kwargs.get("system", "").lower() or "JSON" in call_args[0][0]
 
+    @patch(f"{MOD}.complete", return_value='{"ok": true}')
+    def test_model_propagated_to_complete(self, mock_complete):
+        llm.complete_json("sys", "usr", model="custom/model")
+        assert mock_complete.call_args.kwargs.get("model") == "custom/model"
+
 
 # ── _complete_openai_compat ─────────────────────────────────────────────────
 
@@ -128,6 +171,28 @@ class TestCompleteOpenAI:
         with patch("urllib.request.urlopen", return_value=mock_response):
             result = llm._complete_openai_compat("system", "user", temperature=0.3)
             assert result == "hello"
+
+    @patch(f"{MOD}._api_key", return_value="sk-test")
+    @patch(f"{MOD}._model", return_value="gpt-4o-mini")
+    @patch(f"{MOD}._base_url", return_value="http://localhost:11434/v1")
+    @patch(f"{MOD}._backend", return_value="openrouter")
+    def test_model_override_in_request_body(self, _b, _u, _m, _k):
+        mock_response = MagicMock()
+        mock_response.read.return_value = json.dumps({
+            "choices": [{"message": {"content": "ok"}}]
+        }).encode()
+        mock_response.__enter__ = lambda s: s
+        mock_response.__exit__ = MagicMock(return_value=False)
+
+        with patch("urllib.request.urlopen", return_value=mock_response) as mock_urlopen:
+            llm._complete_openai_compat(
+                "system", "user", temperature=0.3,
+                model="deepseek/deepseek-r1-0528",
+            )
+            # Extract the request body to verify model was overridden
+            req = mock_urlopen.call_args[0][0]
+            body = json.loads(req.data)
+            assert body["model"] == "deepseek/deepseek-r1-0528"
 
 
 class TestCompleteAnthropic:

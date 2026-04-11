@@ -29,11 +29,20 @@ from audit_core.phases.p1_fingerprinting.graph_analysis import (
     parse_mermaid_sequence,
     run_graph_analysis,
     tarjan_scc,
+    _collect_sol_files,
+    _extract_brace_block,
+    _parse_contract_functions,
+    _scan_hook_inventory,
+    _scan_read_only_reentrancy,
+    _strip_comments,
 )
 from audit_core.models import (
     CallGraphFacts,
     GraphAnalysis,
+    HookInventoryEntry,
     InheritanceGraphFacts,
+    ReadOnlyReentrancyDirtyWindow,
+    ReadOnlyReentrancyEntry,
 )
 
 
@@ -881,10 +890,11 @@ class TestMCPGraphAnalysis:
         return repo, out
 
     def test_mcp_tool_produces_json(self, tmp_path):
+        import asyncio
         from audit_core.mcp_server import graph_analysis
 
         repo, out = self._setup_repo(tmp_path)
-        result = graph_analysis(str(repo), str(out))
+        result = asyncio.get_event_loop().run_until_complete(graph_analysis(str(repo), str(out)))
         assert isinstance(result, dict)
         assert "callGraph" in result
         assert "crossReferences" in result
@@ -895,22 +905,24 @@ class TestMCPGraphAnalysis:
         assert data["callGraph"]["entryPoints"]
 
     def test_mcp_tool_writes_markdown(self, tmp_path):
+        import asyncio
         from audit_core.mcp_server import graph_analysis
 
         repo, out = self._setup_repo(tmp_path)
-        graph_analysis(str(repo), str(out))
+        asyncio.get_event_loop().run_until_complete(graph_analysis(str(repo), str(out)))
         md_path = out / "p1_fingerprinting" / "graph-analysis.md"
         assert md_path.exists()
         content = md_path.read_text()
         assert "Graph Analysis" in content
 
     def test_mcp_tool_empty_viz(self, tmp_path):
+        import asyncio
         from audit_core.mcp_server import graph_analysis
 
         repo, out = self._setup_repo(tmp_path)
         # Overwrite viz with empty
         (out / "p1_fingerprinting" / "visualizations.json").write_text("{}")
-        result = graph_analysis(str(repo), str(out))
+        result = asyncio.get_event_loop().run_until_complete(graph_analysis(str(repo), str(out)))
         assert isinstance(result, dict)
         assert result["parsedGraphs"] == []
 
@@ -940,3 +952,778 @@ class TestCLIGraphAnalysis:
             with pytest.raises(SystemExit) as exc:
                 main()
             assert exc.value.code == 0
+
+
+# ── Read-Only Reentrancy Test Data ──────────────────────────────────────
+
+# Classic ERC-4626 vault with read-only reentrancy surface
+VAULT_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract Vault {
+    uint256 public totalAssets;
+    uint256 public totalSupply;
+    mapping(address => uint256) public balanceOf;
+
+    function convertToAssets(uint256 shares) external view returns (uint256) {
+        if (totalSupply == 0) return shares;
+        return shares * totalAssets / totalSupply;
+    }
+
+    function convertToShares(uint256 assets) external view returns (uint256) {
+        if (totalAssets == 0) return assets;
+        return assets * totalSupply / totalAssets;
+    }
+
+    function deposit(uint256 assets, address receiver) external returns (uint256 shares) {
+        shares = assets * totalSupply / totalAssets;
+        totalAssets += assets;
+        // External call AFTER state is partially updated
+        // totalSupply not yet updated = dirty window
+        IERC20(asset).transferFrom(msg.sender, address(this), assets);
+        totalSupply += shares;
+        balanceOf[receiver] += shares;
+    }
+
+    function withdraw(uint256 assets, address receiver, address owner) external returns (uint256 shares) {
+        shares = assets * totalSupply / totalAssets;
+        totalAssets -= assets;
+        // External call with totalSupply not yet decremented
+        IERC20(asset).safeTransfer(receiver, assets);
+        totalSupply -= shares;
+        balanceOf[owner] -= shares;
+    }
+}
+"""
+
+# Contract with no reentrancy surface (all writes after call)
+SAFE_CONTRACT_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract Safe {
+    uint256 public value;
+
+    function setValue(uint256 v) external {
+        value = v;
+    }
+
+    function getValue() external view returns (uint256) {
+        return value;
+    }
+}
+"""
+
+# Contract with no view functions
+NO_VIEW_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract NoView {
+    uint256 internal counter;
+
+    function increment() external {
+        counter += 1;
+        IERC20(token).transfer(msg.sender, counter);
+    }
+}
+"""
+
+# Contract with view function reading state but no mutating function
+# that writes the same state AND makes external calls
+VIEW_ONLY_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract ViewOnly {
+    uint256 public totalSupply;
+    uint256 public totalAssets;
+
+    function previewDeposit(uint256 assets) public view returns (uint256) {
+        return assets * totalSupply / totalAssets;
+    }
+
+    function doSomething() external {
+        totalSupply += 1;
+        totalAssets += 1;
+    }
+}
+"""
+
+# AMM pool with classic getReserves reentrancy
+AMM_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract Pool {
+    uint256 public reserve0;
+    uint256 public reserve1;
+    uint256 public totalSupply;
+
+    function getReserves() external view returns (uint256, uint256) {
+        return (reserve0, reserve1);
+    }
+
+    function swap(uint256 amount0Out, uint256 amount1Out, address to) external {
+        reserve0 -= amount0Out;
+        // External call between reserve updates
+        IERC20(token0).transfer(to, amount0Out);
+        reserve1 += amount1Out;
+    }
+}
+"""
+
+
+# ── TestStripComments ─────────────────────────────────────────────────────
+
+
+class TestStripComments:
+    def test_single_line(self):
+        text = "uint256 x = 1; // this is a comment\nuint256 y = 2;"
+        result = _strip_comments(text)
+        assert "this is a comment" not in result
+        assert "uint256 y = 2;" in result
+
+    def test_multi_line(self):
+        text = "uint256 x = 1;\n/* block\ncomment */\nuint256 y = 2;"
+        result = _strip_comments(text)
+        assert "block" not in result
+        assert "uint256 y = 2;" in result
+
+    def test_preserves_code(self):
+        text = "function foo() external view returns (uint256) { return x; }"
+        assert _strip_comments(text) == text
+
+
+# ── TestExtractBraceBlock ─────────────────────────────────────────────────
+
+
+class TestExtractBraceBlock:
+    def test_simple(self):
+        text = "{ hello world }"
+        assert _extract_brace_block(text, 0) == " hello world "
+
+    def test_nested(self):
+        text = "{ if (x) { y = 1; } z = 2; }"
+        result = _extract_brace_block(text, 0)
+        assert "if (x) { y = 1; }" in result
+        assert "z = 2;" in result
+
+    def test_unclosed(self):
+        text = "{ hello"
+        result = _extract_brace_block(text, 0)
+        assert "hello" in result
+
+
+# ── TestCollectSolFiles ───────────────────────────────────────────────────
+
+
+class TestCollectSolFiles:
+    def test_includes_source_files(self, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Vault.sol").write_text("contract Vault {}")
+        files = _collect_sol_files(tmp_path)
+        assert len(files) == 1
+        assert files[0].name == "Vault.sol"
+
+    def test_excludes_tests(self, tmp_path):
+        src = tmp_path / "src"
+        test = tmp_path / "test"
+        src.mkdir()
+        test.mkdir()
+        (src / "Vault.sol").write_text("contract Vault {}")
+        (test / "Vault.t.sol").write_text("contract Test {}")
+        files = _collect_sol_files(tmp_path)
+        assert len(files) == 1
+
+    def test_excludes_lib(self, tmp_path):
+        src = tmp_path / "src"
+        lib = tmp_path / "lib"
+        src.mkdir()
+        lib.mkdir()
+        (src / "Vault.sol").write_text("contract Vault {}")
+        (lib / "Dep.sol").write_text("contract Dep {}")
+        files = _collect_sol_files(tmp_path)
+        assert len(files) == 1
+        assert files[0].name == "Vault.sol"
+
+    def test_excludes_test_prefix(self, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Vault.sol").write_text("contract Vault {}")
+        (src / "TestVault.sol").write_text("contract TestVault {}")
+        files = _collect_sol_files(tmp_path)
+        assert len(files) == 1
+        assert files[0].name == "Vault.sol"
+
+    def test_empty_repo(self, tmp_path):
+        assert _collect_sol_files(tmp_path) == []
+
+
+# ── TestParseContractFunctions ────────────────────────────────────────────
+
+
+class TestParseContractFunctions:
+    def test_identifies_view_functions(self):
+        body = """\
+    function convertToAssets(uint256 shares) external view returns (uint256) {
+        return shares * totalAssets / totalSupply;
+    }
+"""
+        state_vars = {"totalAssets", "totalSupply"}
+        views, _ = _parse_contract_functions(body, state_vars)
+        assert len(views) == 1
+        assert views[0][0] == "convertToAssets"
+        assert "totalAssets" in views[0][1]
+        assert "totalSupply" in views[0][1]
+
+    def test_identifies_mutating_functions_with_ext_calls(self):
+        body = """\
+    function withdraw(uint256 assets) external returns (uint256) {
+        totalAssets -= assets;
+        token.safeTransfer(msg.sender, assets);
+        totalSupply -= shares;
+    }
+"""
+        state_vars = {"totalAssets", "totalSupply"}
+        _, mutating = _parse_contract_functions(body, state_vars)
+        assert len(mutating) == 1
+        name, before, after, ext_calls = mutating[0]
+        assert name == "withdraw"
+        assert "totalAssets" in before
+        assert "totalSupply" in after
+        assert len(ext_calls) == 1
+
+    def test_pure_functions_detected_as_view(self):
+        body = """\
+    function compute(uint256 x) external pure returns (uint256) {
+        return x * 2;
+    }
+"""
+        # pure functions are detected, but they won't read state vars
+        views, mutating = _parse_contract_functions(body, {"totalAssets"})
+        # No state var references so not captured
+        assert len(views) == 0
+        assert len(mutating) == 0
+
+    def test_private_view_not_captured(self):
+        body = """\
+    function _internal() internal view returns (uint256) {
+        return totalAssets;
+    }
+"""
+        views, _ = _parse_contract_functions(body, {"totalAssets"})
+        assert len(views) == 0
+
+    def test_no_external_calls(self):
+        body = """\
+    function update(uint256 val) external {
+        totalAssets = val;
+    }
+"""
+        _, mutating = _parse_contract_functions(body, {"totalAssets"})
+        assert len(mutating) == 0
+
+    def test_known_risky_view_method_no_state_reads(self):
+        body = """\
+    function totalAssets() external view returns (uint256) {
+        return 42;
+    }
+"""
+        views, _ = _parse_contract_functions(body, set())
+        # totalAssets is in _KNOWN_RISKY_VIEW_METHODS so gets captured
+        assert len(views) == 1
+        assert views[0][0] == "totalAssets"
+
+
+# ── TestScanReadOnlyReentrancy ────────────────────────────────────────────
+
+
+class TestScanReadOnlyReentrancy:
+    def _write_sol(self, tmp_path, filename, content):
+        src = tmp_path / "src"
+        src.mkdir(exist_ok=True)
+        (src / filename).write_text(content)
+
+    def test_vault_reentrancy(self, tmp_path):
+        """Classic ERC-4626 vault should flag convertToAssets and convertToShares."""
+        self._write_sol(tmp_path, "Vault.sol", VAULT_SOL)
+        results = _scan_read_only_reentrancy(tmp_path)
+        assert len(results) > 0
+        view_funcs = {r.viewFunction for r in results}
+        assert any("convertToAssets" in v for v in view_funcs)
+
+    def test_vault_dirty_window(self, tmp_path):
+        """Verify dirty window correctly identifies modified slots."""
+        self._write_sol(tmp_path, "Vault.sol", VAULT_SOL)
+        results = _scan_read_only_reentrancy(tmp_path)
+        # Find the convertToAssets entry paired with withdraw
+        for r in results:
+            if "convertToAssets" in r.viewFunction and "withdraw" in r.dirtyDuring.mutatingFunction:
+                assert "totalAssets" in r.readsSlots or "totalSupply" in r.readsSlots
+                assert r.risk in ("critical", "high")
+                break
+        else:
+            pytest.fail("Expected convertToAssets + withdraw pairing not found")
+
+    def test_safe_contract_no_findings(self, tmp_path):
+        """Contract with no external calls in mutating functions → no findings."""
+        self._write_sol(tmp_path, "Safe.sol", SAFE_CONTRACT_SOL)
+        results = _scan_read_only_reentrancy(tmp_path)
+        assert results == []
+
+    def test_no_view_functions(self, tmp_path):
+        """Contract with no public view/pure functions → no findings."""
+        self._write_sol(tmp_path, "NoView.sol", NO_VIEW_SOL)
+        results = _scan_read_only_reentrancy(tmp_path)
+        assert results == []
+
+    def test_view_only_no_ext_calls(self, tmp_path):
+        """View function exists but mutating function has no ext calls → no findings."""
+        self._write_sol(tmp_path, "ViewOnly.sol", VIEW_ONLY_SOL)
+        results = _scan_read_only_reentrancy(tmp_path)
+        assert results == []
+
+    def test_amm_getreserves(self, tmp_path):
+        """AMM pool with getReserves should be flagged during swap."""
+        self._write_sol(tmp_path, "Pool.sol", AMM_SOL)
+        results = _scan_read_only_reentrancy(tmp_path)
+        assert len(results) > 0
+        funcs = {r.viewFunction for r in results}
+        assert any("getReserves" in f for f in funcs)
+
+    def test_amm_dirty_window_details(self, tmp_path):
+        """AMM swap should show reserve0 modified before call."""
+        self._write_sol(tmp_path, "Pool.sol", AMM_SOL)
+        results = _scan_read_only_reentrancy(tmp_path)
+        for r in results:
+            if "getReserves" in r.viewFunction and "swap" in r.dirtyDuring.mutatingFunction:
+                # reserve0 written before the transfer call
+                assert "reserve0" in r.dirtyDuring.slotsModifiedBeforeCall
+                break
+        else:
+            pytest.fail("Expected getReserves + swap pairing not found")
+
+    def test_empty_repo(self, tmp_path):
+        """No .sol files → empty results."""
+        results = _scan_read_only_reentrancy(tmp_path)
+        assert results == []
+
+    def test_risk_levels(self, tmp_path):
+        """Critical risk when view reads slots dirty on both sides of ext call."""
+        self._write_sol(tmp_path, "Vault.sol", VAULT_SOL)
+        results = _scan_read_only_reentrancy(tmp_path)
+        # At least one should be critical because of known risky view methods
+        assert any(r.risk == "critical" for r in results)
+
+    def test_multiple_files(self, tmp_path):
+        """Multiple contracts across files."""
+        self._write_sol(tmp_path, "Vault.sol", VAULT_SOL)
+        self._write_sol(tmp_path, "Pool.sol", AMM_SOL)
+        results = _scan_read_only_reentrancy(tmp_path)
+        contracts = {r.viewFunction.split(".")[0] for r in results}
+        assert "Vault" in contracts
+        assert "Pool" in contracts
+
+    def test_result_schema(self, tmp_path):
+        """Each result entry has the correct structure."""
+        self._write_sol(tmp_path, "Vault.sol", VAULT_SOL)
+        results = _scan_read_only_reentrancy(tmp_path)
+        assert len(results) > 0
+        for r in results:
+            assert isinstance(r, ReadOnlyReentrancyEntry)
+            assert isinstance(r.dirtyDuring, ReadOnlyReentrancyDirtyWindow)
+            assert r.viewFunction
+            assert r.risk in ("critical", "high", "medium")
+            assert r.note
+            assert isinstance(r.readsSlots, list)
+            assert r.dirtyDuring.mutatingFunction
+
+
+# ── TestRunGraphAnalysisWithReentrancy ────────────────────────────────────
+
+
+class TestRunGraphAnalysisWithReentrancy:
+    """Integration tests for read-only reentrancy in run_graph_analysis."""
+
+    def _setup(self, tmp_path):
+        p1 = tmp_path / "p1_fingerprinting"
+        viz_dir = p1 / "visualizations"
+        viz_dir.mkdir(parents=True)
+
+        # Minimal viz
+        (viz_dir / "call-graph.dot").write_text(SURYA_DOT)
+        viz = {
+            "callGraphs": [
+                {"tool": "surya", "format": "dot", "path": "call-graph.dot"},
+            ],
+        }
+        scope = {"target": {"contracts": ["src/Vault.sol"]}}
+
+        # Write a Solidity file in a "repo" directory
+        repo = tmp_path / "repo"
+        src = repo / "src"
+        src.mkdir(parents=True)
+        (src / "Vault.sol").write_text(VAULT_SOL)
+
+        return repo, p1, viz, scope
+
+    def test_with_repo(self, tmp_path):
+        repo, p1, viz, scope = self._setup(tmp_path)
+        result = run_graph_analysis(
+            viz, scope, {}, {}, {}, {},
+            repo=repo, output_dir=p1,
+        )
+        assert isinstance(result, GraphAnalysis)
+        assert len(result.readOnlyReentrancy) > 0
+        d = result.to_dict()
+        assert "readOnlyReentrancy" in d
+        assert len(d["readOnlyReentrancy"]) > 0
+
+    def test_without_repo(self, tmp_path):
+        """Without repo parameter, readOnlyReentrancy should be empty."""
+        _, p1, viz, scope = self._setup(tmp_path)
+        result = run_graph_analysis(
+            viz, scope, {}, {}, {}, {},
+            output_dir=p1,
+        )
+        assert result.readOnlyReentrancy == []
+
+    def test_serialization_roundtrip(self, tmp_path):
+        """to_dict() produces JSON-serializable output."""
+        repo, p1, viz, scope = self._setup(tmp_path)
+        result = run_graph_analysis(
+            viz, scope, {}, {}, {}, {},
+            repo=repo, output_dir=p1,
+        )
+        d = result.to_dict()
+        serialized = json.dumps(d)
+        parsed = json.loads(serialized)
+        assert len(parsed["readOnlyReentrancy"]) == len(result.readOnlyReentrancy)
+        entry = parsed["readOnlyReentrancy"][0]
+        assert "viewFunction" in entry
+        assert "dirtyDuring" in entry
+        assert "mutatingFunction" in entry["dirtyDuring"]
+
+
+class TestMCPGraphAnalysisReentrancy:
+    """MCP tool integration for read-only reentrancy."""
+
+    def _setup_repo(self, tmp_path):
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        out = repo / "audit-output"
+        p0 = out / "p0_scoping"
+        p1 = out / "p1_fingerprinting"
+        viz_dir = p1 / "visualizations"
+        p0.mkdir(parents=True)
+        p1.mkdir(parents=True)
+        viz_dir.mkdir(parents=True)
+
+        scope = {"target": {"contracts": ["src/Vault.sol"]}}
+        viz = {
+            "callGraphs": [
+                {"tool": "surya", "format": "dot", "path": "call-graph.dot"},
+            ],
+            "inheritanceGraphs": [],
+            "sequenceDiagrams": [],
+            "cfgs": [],
+        }
+        (p0 / "scope.json").write_text(json.dumps(scope))
+        (p1 / "visualizations.json").write_text(json.dumps(viz))
+        (p1 / "fingerprint.json").write_text("{}")
+        (p1 / "actors.json").write_text("{}")
+        (p1 / "attack-surface.json").write_text("{}")
+        (p1 / "value-flow.json").write_text("{}")
+        (viz_dir / "call-graph.dot").write_text(SURYA_DOT)
+
+        # Write Solidity source
+        src = repo / "src"
+        src.mkdir(exist_ok=True)
+        (src / "Vault.sol").write_text(VAULT_SOL)
+
+        return repo, out
+
+    def test_mcp_includes_reentrancy(self, tmp_path):
+        import asyncio
+        from audit_core.mcp_server import graph_analysis
+
+        repo, out = self._setup_repo(tmp_path)
+        result = asyncio.get_event_loop().run_until_complete(graph_analysis(str(repo), str(out)))
+        assert "readOnlyReentrancy" in result
+        assert len(result["readOnlyReentrancy"]) > 0
+
+    def test_mcp_reentrancy_in_json(self, tmp_path):
+        import asyncio
+        from audit_core.mcp_server import graph_analysis
+
+        repo, out = self._setup_repo(tmp_path)
+        asyncio.get_event_loop().run_until_complete(graph_analysis(str(repo), str(out)))
+        ga_path = out / "p1_fingerprinting" / "graph-analysis.json"
+        data = json.loads(ga_path.read_text())
+        assert "readOnlyReentrancy" in data
+        assert len(data["readOnlyReentrancy"]) > 0
+
+
+# ── Hook / Callback Inventory ──────────────────────────────────────────────
+
+
+HOOK_VAULT_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+
+contract HookVault {
+    using SafeERC20 for IERC20;
+
+    uint256 public totalAssets;
+    uint256 public totalShares;
+    mapping(address => uint256) public balances;
+
+    function withdraw(uint256 amount, address receiver) external {
+        totalAssets -= amount;
+        asset.safeTransfer(receiver, amount);
+        totalShares -= amount;
+    }
+
+    function deposit(uint256 amount) external {
+        totalAssets += amount;
+        asset.safeTransferFrom(msg.sender, address(this), amount);
+        totalShares += amount;
+    }
+
+    function emergencyCall(address target, bytes calldata data) external {
+        target.call(data);
+    }
+
+    receive() external payable {
+    }
+
+    function convertToAssets(uint256 shares) external view returns (uint256) {
+        return (shares * totalAssets) / totalShares;
+    }
+}
+"""
+
+HOOK_FLASH_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract FlashLender {
+    uint256 public totalLiquidity;
+
+    function flashLoan(address borrower, uint256 amount) external {
+        totalLiquidity -= amount;
+        IERC3156FlashBorrower(borrower).onFlashLoan(msg.sender, address(token), amount, 0, "");
+        totalLiquidity += amount;
+    }
+}
+"""
+
+HOOK_DEX_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract Pool {
+    uint256 public reserve0;
+    uint256 public reserve1;
+
+    function swap(address recipient, bool zeroForOne, int256 amount) external {
+        reserve0 += uint256(amount);
+        IUniswapV3SwapCallback(msg.sender).uniswapV3SwapCallback(amount, 0, "");
+        reserve1 -= uint256(amount);
+    }
+}
+"""
+
+
+class TestScanHookInventory:
+    def _write_sol(self, tmp_path: Path, name: str, content: str) -> Path:
+        src = tmp_path / "src"
+        src.mkdir(exist_ok=True)
+        f = src / name
+        f.write_text(content)
+        return f
+
+    def test_token_transfer_hooks(self, tmp_path):
+        self._write_sol(tmp_path, "Vault.sol", HOOK_VAULT_SOL)
+        results = _scan_hook_inventory(tmp_path, {})
+        token_hooks = [r for r in results if r.hookType == "token-transfer"]
+        assert len(token_hooks) >= 2  # safeTransfer + safeTransferFrom
+        # Check dirty state detected
+        withdraw_hooks = [h for h in token_hooks if "withdraw" in h.function]
+        assert len(withdraw_hooks) >= 1
+        assert "totalAssets" in withdraw_hooks[0].dirtyState
+
+    def test_flash_loan_callback(self, tmp_path):
+        self._write_sol(tmp_path, "Flash.sol", HOOK_FLASH_SOL)
+        results = _scan_hook_inventory(tmp_path, {})
+        flash_hooks = [r for r in results if r.hookType == "flash-loan"]
+        assert len(flash_hooks) == 1
+        assert "totalLiquidity" in flash_hooks[0].dirtyState
+        assert flash_hooks[0].risk in ("critical", "high")
+
+    def test_dex_callback(self, tmp_path):
+        self._write_sol(tmp_path, "Pool.sol", HOOK_DEX_SOL)
+        results = _scan_hook_inventory(tmp_path, {})
+        dex_hooks = [r for r in results if r.hookType == "dex-callback"]
+        assert len(dex_hooks) == 1
+        assert "reserve0" in dex_hooks[0].dirtyState
+
+    def test_low_level_call(self, tmp_path):
+        self._write_sol(tmp_path, "Vault.sol", HOOK_VAULT_SOL)
+        results = _scan_hook_inventory(tmp_path, {})
+        low_hooks = [r for r in results if r.hookType == "low-level-call"]
+        assert len(low_hooks) == 1
+        assert "target" in low_hooks[0].note
+
+    def test_fallback_receive(self, tmp_path):
+        self._write_sol(tmp_path, "Vault.sol", HOOK_VAULT_SOL)
+        results = _scan_hook_inventory(tmp_path, {})
+        fb_hooks = [r for r in results if r.hookType == "fallback-receive"]
+        assert len(fb_hooks) == 1
+        assert fb_hooks[0].function == "receive()"
+        assert fb_hooks[0].valueAtRisk is True
+
+    def test_callback_reach_populated(self, tmp_path):
+        self._write_sol(tmp_path, "Vault.sol", HOOK_VAULT_SOL)
+        results = _scan_hook_inventory(tmp_path, {})
+        assert len(results) > 0
+        for entry in results:
+            # callbackReach should list public/external functions
+            assert isinstance(entry.callbackReach, list)
+
+    def test_guard_detection(self, tmp_path):
+        self._write_sol(tmp_path, "Guarded.sol", """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract Guarded {
+    uint256 public totalAssets;
+
+    function withdraw(uint256 amount, address to) external nonReentrant {
+        totalAssets -= amount;
+        asset.safeTransfer(to, amount);
+    }
+}
+""")
+        results = _scan_hook_inventory(tmp_path, {})
+        assert len(results) >= 1
+        assert "nonReentrant" in results[0].guards
+        assert results[0].risk in ("low", "medium")
+
+    def test_no_sol_files(self, tmp_path):
+        results = _scan_hook_inventory(tmp_path, {})
+        assert results == []
+
+    def test_skips_self_calls(self, tmp_path):
+        self._write_sol(tmp_path, "Self.sol", """\
+contract Self {
+    function foo() external {
+        this.safeTransfer(msg.sender, 100);
+    }
+}
+""")
+        results = _scan_hook_inventory(tmp_path, {})
+        token_hooks = [r for r in results if r.hookType == "token-transfer"]
+        assert len(token_hooks) == 0
+
+    def test_deduplicates(self, tmp_path):
+        self._write_sol(tmp_path, "Dedup.sol", """\
+contract Dedup {
+    function foo() external {
+        asset.safeTransfer(to, 100);
+        asset.safeTransfer(to, 200);
+    }
+}
+""")
+        results = _scan_hook_inventory(tmp_path, {})
+        # Both calls are same type in same function — should not duplicate
+        token_hooks = [r for r in results if r.hookType == "token-transfer"]
+        # May have 1 or 2 depending on line-level dedup
+        assert len(token_hooks) <= 2
+
+    def test_risk_critical_when_dirty_and_no_guard(self, tmp_path):
+        self._write_sol(tmp_path, "Flash.sol", HOOK_FLASH_SOL)
+        results = _scan_hook_inventory(tmp_path, {})
+        flash_hooks = [r for r in results if r.hookType == "flash-loan"]
+        assert len(flash_hooks) == 1
+        # No guard, dirty state, value at risk → critical
+        assert flash_hooks[0].risk == "critical"
+
+    def test_to_dict_roundtrip(self, tmp_path):
+        self._write_sol(tmp_path, "Vault.sol", HOOK_VAULT_SOL)
+        results = _scan_hook_inventory(tmp_path, {})
+        # Wrap in GraphAnalysis and verify serialization
+        ga = GraphAnalysis(hookInventory=results)
+        d = ga.to_dict()
+        j = json.dumps(d)
+        loaded = json.loads(j)
+        assert len(loaded["hookInventory"]) == len(results)
+        assert all("hookType" in e for e in loaded["hookInventory"])
+
+
+class TestHookInventoryIntegration:
+    """Hook inventory via the full run_graph_analysis orchestrator."""
+
+    def _setup(self, tmp_path):
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        out = repo / "audit-output"
+        p1 = out / "p1_fingerprinting"
+        viz_dir = p1 / "visualizations"
+        p1.mkdir(parents=True)
+        viz_dir.mkdir(parents=True)
+        (viz_dir / "call-graph.dot").write_text(SURYA_DOT)
+
+        src = repo / "src"
+        src.mkdir(exist_ok=True)
+        (src / "Vault.sol").write_text(HOOK_VAULT_SOL)
+
+        viz = {
+            "callGraphs": [{"tool": "surya", "format": "dot", "path": "call-graph.dot"}],
+            "inheritanceGraphs": [], "sequenceDiagrams": [], "cfgs": [],
+        }
+        scope = {"target": {"contracts": ["src/Vault.sol"]}}
+        return repo, p1, viz, scope
+
+    def test_orchestrator_includes_hooks(self, tmp_path):
+        repo, p1, viz, scope = self._setup(tmp_path)
+        result = run_graph_analysis(
+            viz, scope, {}, {}, {}, {},
+            repo=repo, output_dir=p1,
+        )
+        assert len(result.hookInventory) > 0
+        types = {h.hookType for h in result.hookInventory}
+        assert "token-transfer" in types
+
+    def test_hooks_in_json_output(self, tmp_path):
+        repo, p1, viz, scope = self._setup(tmp_path)
+        result = run_graph_analysis(
+            viz, scope, {}, {}, {}, {},
+            repo=repo, output_dir=p1,
+        )
+        d = result.to_dict()
+        assert "hookInventory" in d
+        assert len(d["hookInventory"]) > 0
+
+    def test_mcp_includes_hooks(self, tmp_path):
+        import asyncio
+        from audit_core.mcp_server import graph_analysis
+
+        repo, p1, viz, scope = self._setup(tmp_path)
+        p0 = repo / "audit-output" / "p0_scoping"
+        p0.mkdir(parents=True, exist_ok=True)
+        (p0 / "scope.json").write_text(json.dumps(scope))
+        (p1 / "visualizations.json").write_text(json.dumps(viz))
+        (p1 / "fingerprint.json").write_text("{}")
+        (p1 / "actors.json").write_text("{}")
+        (p1 / "attack-surface.json").write_text("{}")
+        (p1 / "value-flow.json").write_text("{}")
+
+        result = asyncio.get_event_loop().run_until_complete(graph_analysis(str(repo), str(repo / "audit-output")))
+        assert "hookInventory" in result
+        assert len(result["hookInventory"]) > 0

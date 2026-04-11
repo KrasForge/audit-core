@@ -263,7 +263,7 @@ def generate_spec_drift_llm(
 
     Returns a list of ``SpecDriftItem`` instances.
     """
-    from audit_core.llm import available, complete_json
+    from audit_core.llm import available, complete_json, model_for_task
 
     if not available():
         _log("LLM backend not available, skipping spec-drift detection")
@@ -296,7 +296,10 @@ def generate_spec_drift_llm(
     user_prompt = "\n\n".join(user_parts)
 
     try:
-        result = complete_json(_SPEC_DRIFT_LLM_SYSTEM, user_prompt)
+        result = complete_json(
+            _SPEC_DRIFT_LLM_SYSTEM, user_prompt,
+            model=model_for_task("spec_drift"),
+        )
     except Exception:
         _log("LLM spec-drift detection failed")
         return []

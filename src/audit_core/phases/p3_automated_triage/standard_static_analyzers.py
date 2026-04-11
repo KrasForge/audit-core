@@ -14,6 +14,9 @@ import re
 from pathlib import Path
 
 from audit_core.models import (
+    CrossContractGap,
+    ReentrancyLockScope,
+    SharedStateConflict,
     StaticAnalysis,
     StaticAnalysisFinding,
     StaticAnalysisRun,
@@ -850,7 +853,7 @@ def generate_semgrep_rules_llm(
 
     Returns the path to the saved rules JSON file, or ``None`` on failure.
     """
-    from audit_core.llm import available, complete_json
+    from audit_core.llm import available, complete_json, model_for_task
 
     if not available():
         _log("LLM backend not available, skipping custom rule generation")
@@ -901,7 +904,10 @@ def generate_semgrep_rules_llm(
     user_prompt = "\n\n".join(user_parts)
 
     try:
-        result = complete_json(_SEMGREP_RULES_LLM_SYSTEM, user_prompt)
+        result = complete_json(
+            _SEMGREP_RULES_LLM_SYSTEM, user_prompt,
+            model=model_for_task("semgrep_rules"),
+        )
     except Exception:
         _log("LLM rule generation failed")
         return None
@@ -978,6 +984,353 @@ def run_semgrep_custom(
     )
 
 
+# ── reentrancy lock scope analysis ────────────────────────────────────────
+
+_RE_COMMENT = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
+
+_RE_CONTRACT = re.compile(
+    r"\bcontract\s+(\w+)\s+(?:is\s+[^{]+)?\{",
+)
+
+_RE_FUNC_SIG = re.compile(
+    r"\bfunction\s+(\w+)\s*\(([^)]*)\)\s+"
+    r"((?:(?:\w+|returns\s*\([^)]*\))\s*)*)\{",
+)
+
+_RE_STATE_WRITE = re.compile(
+    r"\b(\w+)\s*(?:\[[^\]]*\])?\s*(?:=|\+=|-=|\*=|/=)",
+)
+
+_RE_LOCK_OZ_STORAGE = re.compile(
+    r"\b(?:ReentrancyGuard|nonReentrant|_locked|reentrancyGuardEntered)\b",
+)
+
+_RE_LOCK_MANUAL = re.compile(
+    r"\b_status\s*!=\s*_ENTERED\b",
+)
+
+_RE_LOCK_TSTORE = re.compile(
+    r"\b(?:tstore|tload)\b", re.IGNORECASE,
+)
+
+_RE_NON_REENTRANT_MOD = re.compile(
+    r"\bnonReentrant\b",
+)
+
+_RE_DELEGATECALL = re.compile(
+    r"\.delegatecall\b",
+)
+
+# Common non-state identifiers to exclude from write detection
+_NON_STATE_VARS = frozenset({
+    "memory", "calldata", "storage", "uint256", "uint128", "uint64",
+    "uint32", "uint16", "uint8", "int256", "int128", "int64", "int32",
+    "int16", "int8", "address", "bool", "bytes32", "bytes", "string",
+    "i", "j", "k", "n", "len", "length", "result", "success",
+    "data", "ret", "temp", "tmp", "err",
+})
+
+
+def _strip_comments(src: str) -> str:
+    return _RE_COMMENT.sub("", src)
+
+
+def _extract_contract_blocks(src: str) -> list[tuple[str, str]]:
+    """Return [(contractName, contractBodyIncludingBraces), ...]."""
+    results: list[tuple[str, str]] = []
+    for m in _RE_CONTRACT.finditer(src):
+        name = m.group(1)
+        start = m.end() - 1
+        depth = 0
+        for i in range(start, len(src)):
+            if src[i] == "{":
+                depth += 1
+            elif src[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    results.append((name, src[start : i + 1]))
+                    break
+    return results
+
+
+def _extract_function_body(src: str, func_start_end: int) -> str:
+    """Extract function body from the opening { to matching }."""
+    depth = 0
+    for i in range(func_start_end, len(src)):
+        if src[i] == "{":
+            depth += 1
+        elif src[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return src[func_start_end : i + 1]
+    return ""
+
+
+def _parse_functions(contract_body: str) -> list[dict]:
+    """Parse functions in a contract body.
+
+    Returns list of dicts with keys:
+    name, qualifiers, body, guarded (bool), state_writes (set of var names).
+    """
+    functions: list[dict] = []
+    for m in _RE_FUNC_SIG.finditer(contract_body):
+        name = m.group(1)
+        qualifiers = m.group(3)
+        body = _extract_function_body(contract_body, m.end() - 1)
+        if not body:
+            continue
+
+        # Determine visibility — skip pure/view since they don't write state
+        qual_lower = qualifiers.lower()
+        if "view" in qual_lower or "pure" in qual_lower:
+            continue
+
+        # Check reentrancy guard
+        guarded = bool(_RE_NON_REENTRANT_MOD.search(qualifiers))
+        if not guarded:
+            guarded = bool(
+                _RE_NON_REENTRANT_MOD.search(body)
+                or _RE_LOCK_MANUAL.search(body)
+                or _RE_LOCK_TSTORE.search(body)
+            )
+
+        # Detect state variable writes
+        writes: set[str] = set()
+        for wm in _RE_STATE_WRITE.finditer(body):
+            var = wm.group(1)
+            if var not in _NON_STATE_VARS and not var[0].isupper():
+                writes.add(var)
+
+        # Only include external/public state-mutating functions
+        is_external = "external" in qual_lower or "public" in qual_lower
+        is_internal = "internal" in qual_lower or "private" in qual_lower
+        if is_internal:
+            continue
+
+        functions.append({
+            "name": name,
+            "qualifiers": qualifiers,
+            "body": body,
+            "guarded": guarded,
+            "state_writes": writes,
+            "is_external": is_external,
+        })
+
+    return functions
+
+
+def _detect_lock_type(contract_body: str) -> str:
+    """Detect the reentrancy lock type used in a contract."""
+    if _RE_LOCK_TSTORE.search(contract_body):
+        return "transient-storage-lock (TSTORE/TLOAD)"
+    if _RE_LOCK_MANUAL.search(contract_body):
+        return "OpenZeppelin ReentrancyGuard (manual _status check)"
+    if re.search(r"\bReentrancyGuard\b", contract_body):
+        return "OpenZeppelin ReentrancyGuard (storage)"
+    if _RE_NON_REENTRANT_MOD.search(contract_body):
+        return "nonReentrant modifier"
+    if re.search(r"\b_locked\b", contract_body):
+        return "bool lock (_locked)"
+    return "none"
+
+
+def _detect_lock_scope(contracts: list[tuple[str, str]]) -> str:
+    """Determine if lock is per-contract or shared."""
+    if len(contracts) <= 1:
+        return "per-contract"
+    # Check if multiple contracts share a lock via inheritance or common base
+    lock_contracts = [
+        name for name, body in contracts
+        if _RE_LOCK_OZ_STORAGE.search(body)
+        or _RE_LOCK_MANUAL.search(body)
+        or _RE_LOCK_TSTORE.search(body)
+    ]
+    if len(lock_contracts) > 1:
+        # Check for delegatecall which implies shared state
+        for _, body in contracts:
+            if _RE_DELEGATECALL.search(body):
+                return "shared-via-delegatecall"
+        return "per-contract (separate locks)"
+    return "per-contract"
+
+
+def _find_shared_state_conflicts(
+    all_functions: list[dict],
+) -> list[SharedStateConflict]:
+    """Cross-reference guarded vs unguarded functions writing the same slots."""
+    # Build slot → {guarded_writers, unguarded_writers}
+    slot_map: dict[str, dict[str, list[str]]] = {}
+    for fn in all_functions:
+        for var in fn["state_writes"]:
+            entry = slot_map.setdefault(var, {"guarded": [], "unguarded": []})
+            key = "guarded" if fn["guarded"] else "unguarded"
+            sig = f"{fn['contract']}.{fn['name']}()"
+            if sig not in entry[key]:
+                entry[key].append(sig)
+
+    conflicts: list[SharedStateConflict] = []
+    for slot, writers in sorted(slot_map.items()):
+        if writers["guarded"] and writers["unguarded"]:
+            ug = writers["unguarded"]
+            risk = "high" if len(ug) > 0 else "medium"
+            note_parts = [
+                f"{fn} modifies {slot} without reentrancy guard"
+                for fn in ug
+            ]
+            conflicts.append(SharedStateConflict(
+                slot=slot,
+                guardedWriters=writers["guarded"],
+                unguardedWriters=writers["unguarded"],
+                risk=risk,
+                note=" — ".join(note_parts)
+                + " — cross-function reentrancy via callback in unguarded path",
+            ))
+
+    return conflicts
+
+
+def _find_cross_contract_gaps(
+    contract_functions: dict[str, list[dict]],
+) -> list[CrossContractGap]:
+    """Check if multiple contracts write the same state without shared locks."""
+    # Build slot → {contract → guarded?}
+    slot_contracts: dict[str, dict[str, bool]] = {}
+    for contract_name, functions in contract_functions.items():
+        for fn in functions:
+            for var in fn["state_writes"]:
+                entry = slot_contracts.setdefault(var, {})
+                # If any function in the contract that writes this slot is guarded
+                if contract_name not in entry:
+                    entry[contract_name] = fn["guarded"]
+                elif fn["guarded"]:
+                    entry[contract_name] = True
+
+    gaps: list[CrossContractGap] = []
+    seen: set[tuple[str, str, str]] = set()
+    for slot, contracts in sorted(slot_contracts.items()):
+        contract_names = sorted(contracts.keys())
+        if len(contract_names) < 2:
+            continue
+        for i, ca in enumerate(contract_names):
+            for cb in contract_names[i + 1 :]:
+                key = (ca, cb, slot)
+                if key in seen:
+                    continue
+                seen.add(key)
+                both_guarded = contracts[ca] and contracts[cb]
+                if not both_guarded:
+                    gaps.append(CrossContractGap(
+                        contractA=ca,
+                        contractB=cb,
+                        sharedState=slot,
+                        lockShared=False,
+                        risk="high",
+                        note=f"{ca} and {cb} both write {slot} but "
+                        f"{'use separate' if contracts[ca] or contracts[cb] else 'lack'} "
+                        f"reentrancy locks",
+                    ))
+
+    return gaps
+
+
+def scan_reentrancy_lock_scope(
+    repo: Path,
+    scope: dict,
+) -> ReentrancyLockScope:
+    """Scan source code for reentrancy lock scope and coverage gaps.
+
+    Identifies lock types, maps guarded vs unguarded functions,
+    detects shared-state conflicts, and cross-contract lock gaps.
+    """
+    _log("starting reentrancy lock scope analysis")
+
+    sol_rels = _in_scope_sol_files(repo, scope)
+    if not sol_rels:
+        _log("no in-scope .sol files found")
+        return ReentrancyLockScope()
+
+    # Parse all contracts and functions
+    contract_functions: dict[str, list[dict]] = {}
+    all_contracts: list[tuple[str, str]] = []
+    lock_types_found: set[str] = set()
+
+    for rel in sol_rels:
+        fpath = repo / rel
+        try:
+            raw = fpath.read_text(errors="replace")
+        except OSError:
+            continue
+
+        src = _strip_comments(raw)
+        if not src.strip():
+            continue
+
+        contracts = _extract_contract_blocks(src)
+        for cname, cbody in contracts:
+            all_contracts.append((cname, cbody))
+
+            lock = _detect_lock_type(cbody)
+            if lock != "none":
+                lock_types_found.add(lock)
+
+            functions = _parse_functions(cbody)
+            for fn in functions:
+                fn["contract"] = cname
+                fn["file"] = rel
+
+            contract_functions.setdefault(cname, []).extend(functions)
+
+    if not contract_functions:
+        _log("no contracts found")
+        return ReentrancyLockScope()
+
+    # Flatten all functions
+    all_functions: list[dict] = []
+    for fns in contract_functions.values():
+        all_functions.extend(fns)
+
+    # Build guarded/unguarded lists
+    guarded: list[str] = []
+    unguarded: list[str] = []
+    for fn in all_functions:
+        sig = f"{fn['name']}()"
+        if fn["guarded"]:
+            if sig not in guarded:
+                guarded.append(sig)
+        else:
+            if sig not in unguarded:
+                unguarded.append(sig)
+
+    # Find shared state conflicts
+    conflicts = _find_shared_state_conflicts(all_functions)
+
+    # Find cross-contract gaps
+    cross_gaps = _find_cross_contract_gaps(contract_functions)
+
+    # Determine lock type and scope
+    if lock_types_found:
+        lock_type = " + ".join(sorted(lock_types_found))
+    else:
+        lock_type = "none detected"
+
+    lock_scope = _detect_lock_scope(all_contracts)
+
+    _log(
+        f"done: lock={lock_type}, guarded={len(guarded)}, "
+        f"unguarded={len(unguarded)}, conflicts={len(conflicts)}, "
+        f"cross-contract gaps={len(cross_gaps)}"
+    )
+
+    return ReentrancyLockScope(
+        lockType=lock_type,
+        lockScope=lock_scope,
+        guarded=sorted(guarded),
+        unguarded=sorted(unguarded),
+        sharedStateConflicts=conflicts,
+        crossContractGaps=cross_gaps,
+    )
+
+
 def run_standard_static_analyzers(
     repo: Path,
     scope: dict,
@@ -1006,9 +1359,17 @@ def run_standard_static_analyzers(
     # ── notes from threat model context ─────────────────────────────────
     notes = _build_notes(threat_model, attack_surface)
 
+    # ── Reentrancy lock scope analysis (source-only, no external tool) ──
+    reentrancy_lock_scope = scan_reentrancy_lock_scope(repo, scope)
+
     if skip_tools:
         _log("skip_tools=True — skipping all external tools")
-        return StaticAnalysis(runs=runs, customRuleSets=custom_rule_sets, notes=notes)
+        return StaticAnalysis(
+            runs=runs,
+            customRuleSets=custom_rule_sets,
+            reentrancyLockScope=reentrancy_lock_scope,
+            notes=notes,
+        )
 
     # ── Layer 1: general-purpose ────────────────────────────────────────
     if which("slither"):
@@ -1088,6 +1449,7 @@ def run_standard_static_analyzers(
     result = StaticAnalysis(
         runs=runs,
         customRuleSets=custom_rule_sets,
+        reentrancyLockScope=reentrancy_lock_scope,
         notes=notes,
     )
 

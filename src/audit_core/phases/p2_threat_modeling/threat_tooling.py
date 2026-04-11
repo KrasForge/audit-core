@@ -897,7 +897,7 @@ def generate_hypotheses_llm(
     Returns a list of ``Hypothesis`` dataclasses.  On failure, returns an
     empty list (graceful degradation).
     """
-    from audit_core.llm import available, complete_json
+    from audit_core.llm import available, complete_json, model_for_task
 
     if not available():
         _log("LLM backend not available, skipping hypothesis generation")
@@ -954,6 +954,7 @@ def generate_hypotheses_llm(
                     "required": ["hypothesis", "riskCluster", "testStrategy"],
                 },
             },
+            model=model_for_task("threat_hypotheses"),
         )
     except RuntimeError as exc:
         _log(f"LLM hypothesis generation failed: {exc}")

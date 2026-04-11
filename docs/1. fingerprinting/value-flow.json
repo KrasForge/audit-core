@@ -38,5 +38,14 @@
     "caps": [],
     "hardcodedConstants": [],
     "magicNumbers": []
-  }
+  },
+  "oracleRisks": {
+    "multiOracleNoDeviation": [],
+    "decimalMismatches": [],
+    "twapShortWindows": [],
+    "roundCompletenessGaps": []
+  },
+  "returnValueAssumptions": [],
+  "tokenCompatibilityMatrix": [],
+  "approvalExposure": []
 }

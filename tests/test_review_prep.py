@@ -292,6 +292,32 @@ contract Loop {
     assert "delegatecall" in labels
 
 
+def test_gas_py_detects_gas_griefing_63_64(tmp_path: Path) -> None:
+    _write(tmp_path / "src" / "G.sol", """
+contract G {
+    function callWithGas(address target, bytes memory data) external {
+        (bool ok, ) = target.call{gas: gasleft() * 63 / 64}(data);
+    }
+}
+""")
+    patterns = _gas_py(tmp_path, [tmp_path / "src"])
+    assert any(p.pattern == "gas-griefing-63-64" for p in patterns)
+
+
+def test_gas_py_detects_storage_slot_griefing(tmp_path: Path) -> None:
+    _write(tmp_path / "src" / "S.sol", """
+contract S {
+    mapping(address => uint256) public balances;
+    function deposit(uint256 amount) external {
+        balances[msg.sender] += amount;
+    }
+}
+""")
+    patterns = _gas_py(tmp_path, [tmp_path / "src"])
+    labels = {p.pattern for p in patterns}
+    assert "public-mapping-potential-griefing" in labels or "user-indexed-storage-potential-griefing" in labels
+
+
 def test_gas_py_encodepacked(tmp_path: Path) -> None:
     _write(tmp_path / "src" / "H.sol", """
 contract H {

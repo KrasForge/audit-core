@@ -14,15 +14,31 @@ from audit_core.phases.p1_fingerprinting.selector_fingerprint import (
     _ERC4626_SELECTORS,
     _KNOWN_INTERFACES,
     _PROXY_SELECTORS,
+    _check_erc20,
+    _check_erc165,
+    _check_erc2612,
+    _check_erc4626,
+    _check_erc721,
+    _check_erc1155,
+    _detect_ercs_in_source,
     _extract_addresses,
+    _extract_function_body,
     _find_foundry_artifacts,
+    _has_return_bool,
+    _strip_comments,
     extract_selectors_from_bytecode,
     extract_selectors_from_foundry_artifact,
     match_candidate_interfaces,
     resolve_selectors_offline,
     run_selector_fingerprint,
+    scan_erc_compliance_diff,
 )
-from audit_core.models import CandidateInterface, DetectedSelector, SelectorFingerprint
+from audit_core.models import (
+    CandidateInterface,
+    DetectedSelector,
+    ErcComplianceDiff,
+    SelectorFingerprint,
+)
 
 
 # ── EVM bytecode test vectors ──────────────────────────────────────────────
@@ -430,3 +446,607 @@ def test_run_multiple_artifacts(tmp_path):
         tmp_path, scope={}, fingerprint={}, environment={}, skip_tools=True
     )
     assert len(sfs) == 2
+
+
+# ── ERC Compliance Diff test fixtures ──────────────────────────────────────
+
+ERC20_TOKEN_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+import "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+
+contract MyToken is ERC20 {
+    constructor() ERC20("MyToken", "MTK") {}
+
+    function transfer(address to, uint256 amount) public override returns (bool) {
+        _transfer(msg.sender, to, amount);
+        return true;
+    }
+
+    function transferFrom(address from, address to, uint256 amount) public override returns (bool) {
+        _spendAllowance(from, msg.sender, amount);
+        _transfer(from, to, amount);
+        return true;
+    }
+
+    function approve(address spender, uint256 amount) public override returns (bool) {
+        _approve(msg.sender, spender, amount);
+        return true;
+    }
+}
+"""
+
+ERC20_NO_RETURN_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract BadToken {
+    mapping(address => uint256) balances;
+
+    function totalSupply() external view returns (uint256) {
+        return 1000;
+    }
+
+    function balanceOf(address a) external view returns (uint256) {
+        return balances[a];
+    }
+
+    function transfer(address to, uint256 amount) external {
+        balances[msg.sender] -= amount;
+        balances[to] += amount;
+    }
+
+    function transferFrom(address from, address to, uint256 amount) external {
+        balances[from] -= amount;
+        balances[to] += amount;
+    }
+
+    function approve(address spender, uint256 amount) external {
+        // does not return bool
+    }
+}
+"""
+
+ERC20_APPROVE_ZERO_FIRST_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+import "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+
+contract USDTLike is ERC20 {
+    mapping(address => mapping(address => uint256)) _allowances;
+
+    constructor() ERC20("USDTLike", "USDTL") {}
+
+    function approve(address spender, uint256 amount) public override returns (bool) {
+        require(_allowances[msg.sender][spender] == 0, "reset first");
+        _allowances[msg.sender][spender] = amount;
+        return true;
+    }
+}
+"""
+
+ERC20_FEE_ON_TRANSFER_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract FeeToken {
+    mapping(address => uint256) balances;
+    uint256 public fee = 100; // 1%
+
+    function totalSupply() external view returns (uint256) { return 1000; }
+    function balanceOf(address a) external view returns (uint256) { return balances[a]; }
+
+    function transfer(address to, uint256 amount) external returns (bool) {
+        uint256 tax = amount * fee / 10000;
+        balances[msg.sender] -= amount;
+        balances[to] += amount - tax;
+        return true;
+    }
+
+    function approve(address spender, uint256 amount) external returns (bool) {
+        return true;
+    }
+}
+"""
+
+ERC4626_VAULT_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+import "@openzeppelin/contracts/token/ERC20/extensions/ERC4626.sol";
+
+contract MyVault is ERC4626 {
+    uint256 public depositLimit;
+
+    function convertToAssets(uint256 shares) public view override returns (uint256) {
+        return shares * totalAssets() / totalSupply();
+    }
+
+    function convertToShares(uint256 assets) public view override returns (uint256) {
+        return assets * totalSupply() / totalAssets();
+    }
+
+    function deposit(uint256 assets, address receiver) public override returns (uint256) {
+        require(assets > 0, "zero deposit");
+        uint256 shares = convertToShares(assets);
+        _deposit(msg.sender, receiver, assets, shares);
+        return shares;
+    }
+
+    function withdraw(uint256 assets, address receiver, address owner) public override returns (uint256) {
+        require(assets > 0, "zero withdraw");
+        uint256 shares = convertToAssets(assets);
+        _withdraw(msg.sender, receiver, owner, assets, shares);
+        return shares;
+    }
+
+    function mint(uint256 shares, address receiver) public override returns (uint256) {
+        require(shares > 0, "zero mint");
+        return super.mint(shares, receiver);
+    }
+
+    function redeem(uint256 shares, address receiver, address owner) public override returns (uint256) {
+        require(shares > 0, "zero redeem");
+        return super.redeem(shares, receiver, owner);
+    }
+
+    function maxDeposit(address) public view override returns (uint256) {
+        return type(uint256).max;
+    }
+
+    function totalAssets() public view override returns (uint256) {
+        return 1000;
+    }
+
+    function previewMint(uint256 shares) public view override returns (uint256) {
+        return shares * totalAssets() / totalSupply();
+    }
+}
+"""
+
+ERC4626_ROUNDING_BAD_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+import "@openzeppelin/contracts/token/ERC20/extensions/ERC4626.sol";
+
+contract BadVault is ERC4626 {
+    function convertToAssets(uint256 shares) public view override returns (uint256) {
+        return mulDivUp(shares, totalAssets(), totalSupply());
+    }
+
+    function convertToShares(uint256 assets) public view override returns (uint256) {
+        return roundUp(assets * totalSupply(), totalAssets());
+    }
+
+    function previewMint(uint256 shares) public view override returns (uint256) {
+        return mulDivDown(shares, totalAssets(), totalSupply());
+    }
+
+    function previewWithdraw(uint256 assets) public view override returns (uint256) {
+        return mulDiv(assets, totalSupply(), totalAssets());
+    }
+
+    function totalAssets() public view override returns (uint256) {
+        return 1000;
+    }
+}
+"""
+
+ERC4626_REVERTING_CONVERT_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+import "@openzeppelin/contracts/token/ERC20/extensions/ERC4626.sol";
+
+contract RevertVault is ERC4626 {
+    function convertToAssets(uint256 shares) public view override returns (uint256) {
+        require(totalSupply() > 0, "no supply");
+        return shares * totalAssets() / totalSupply();
+    }
+
+    function totalAssets() public view override returns (uint256) {
+        return 1000;
+    }
+}
+"""
+
+ERC2612_PERMIT_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract PermitToken {
+    bytes32 public DOMAIN_SEPARATOR;
+    mapping(address => uint256) public nonces;
+
+    function permit(
+        address owner, address spender, uint256 value,
+        uint256 deadline, uint8 v, bytes32 r, bytes32 s
+    ) external {
+        require(block.timestamp <= deadline, "expired");
+        nonces[owner]++;
+        // ecrecover etc.
+    }
+}
+"""
+
+ERC2612_NO_DEADLINE_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract BadPermit {
+    bytes32 public DOMAIN_SEPARATOR;
+
+    function permit(
+        address owner, address spender, uint256 value,
+        uint256 expiry, uint8 v, bytes32 r, bytes32 s
+    ) external {
+        _approve(owner, spender, value);
+    }
+}
+"""
+
+ERC165_GOOD_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+import "@openzeppelin/contracts/utils/introspection/ERC165.sol";
+
+contract MyContract is ERC165 {
+    function supportsInterface(bytes4 interfaceId) public view override returns (bool) {
+        return interfaceId == 0x01ffc9a7 || super.supportsInterface(interfaceId);
+    }
+}
+"""
+
+ERC165_NO_IMPL_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+// Claims ERC-165 via import but no supportsInterface
+import "@openzeppelin/contracts/utils/introspection/IERC165.sol";
+
+contract BadContract is IERC165 {
+    // missing supportsInterface
+}
+"""
+
+ERC721_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+import "@openzeppelin/contracts/token/ERC721/ERC721.sol";
+
+contract MyNFT is ERC721 {
+    function safeTransferFrom(address from, address to, uint256 tokenId) public override {
+        require(_isApprovedOrOwner(msg.sender, tokenId), "not approved");
+        _safeTransfer(from, to, tokenId, "");
+        _checkOnERC721Received(from, to, tokenId, "");
+    }
+
+    function transferFrom(address from, address to, uint256 tokenId) public override {
+        require(_isApprovedOrOwner(msg.sender, tokenId), "not approved");
+        _transfer(from, to, tokenId);
+    }
+}
+"""
+
+ERC721_BAD_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+import "@openzeppelin/contracts/token/ERC721/IERC721.sol";
+
+contract BadNFT is IERC721 {
+    function safeTransferFrom(address from, address to, uint256 tokenId) public override {
+        _transfer(from, to, tokenId);
+    }
+
+    function transferFrom(address from, address to, uint256 tokenId) public override {
+        _transfer(from, to, tokenId);
+    }
+}
+"""
+
+ERC1155_BAD_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+import "@openzeppelin/contracts/token/ERC1155/IERC1155.sol";
+
+contract BadMulti is IERC1155 {
+    function safeTransferFrom(address from, address to, uint256 id, uint256 amount, bytes calldata data) public override {
+        _transfer(from, to, id, amount);
+    }
+
+    function safeBatchTransferFrom(address from, address to, uint256[] calldata ids, uint256[] calldata amounts, bytes calldata data) public override {
+        _batchTransfer(from, to, ids, amounts);
+    }
+}
+"""
+
+
+# ── Helper tests ───────────────────────────────────────────────────────────
+
+class TestStripComments:
+    def test_single_line(self):
+        src = "uint x = 1; // comment\nuint y = 2;"
+        assert _strip_comments(src) == "uint x = 1; \nuint y = 2;"
+
+    def test_multi_line(self):
+        src = "uint x = 1; /* multi\nline */ uint y = 2;"
+        assert _strip_comments(src) == "uint x = 1;  uint y = 2;"
+
+
+class TestDetectErcsInSource:
+    def test_erc20(self):
+        assert "ERC-20" in _detect_ercs_in_source(ERC20_TOKEN_SOL)
+
+    def test_erc4626(self):
+        assert "ERC-4626" in _detect_ercs_in_source(ERC4626_VAULT_SOL)
+
+    def test_erc2612(self):
+        assert "ERC-2612" in _detect_ercs_in_source(ERC2612_PERMIT_SOL)
+
+    def test_erc165(self):
+        assert "ERC-165" in _detect_ercs_in_source(ERC165_GOOD_SOL)
+
+    def test_erc20_by_signatures(self):
+        """Detect ERC-20 via function signatures even without ERC20 keyword."""
+        assert "ERC-20" in _detect_ercs_in_source(ERC20_NO_RETURN_SOL)
+
+
+class TestExtractFunctionBody:
+    def test_simple(self):
+        body = _extract_function_body(ERC20_TOKEN_SOL, "transfer")
+        assert body is not None
+        assert "return true" in body
+
+    def test_missing(self):
+        assert _extract_function_body(ERC20_TOKEN_SOL, "nonexistent") is None
+
+
+class TestHasReturnBool:
+    def test_returns_bool(self):
+        assert _has_return_bool(ERC20_TOKEN_SOL, "transfer") is True
+
+    def test_no_returns(self):
+        assert _has_return_bool(ERC20_NO_RETURN_SOL, "transfer") is False
+
+
+# ── ERC-20 compliance tests ───────────────────────────────────────────────
+
+class TestCheckErc20:
+    def test_compliant(self):
+        diffs = _check_erc20("Token.sol", ERC20_TOKEN_SOL)
+        assert len(diffs) == 0
+
+    def test_no_return_bool(self):
+        diffs = _check_erc20("BadToken.sol", ERC20_NO_RETURN_SOL)
+        fns = {d.function for d in diffs}
+        assert "transfer(address,uint256)" in fns
+        assert "transferFrom(address,address,uint256)" in fns
+        assert "approve(address,uint256)" in fns
+        assert all(d.risk == "high" for d in diffs if "return" in d.issue)
+
+    def test_approve_zero_first(self):
+        diffs = _check_erc20("USDT.sol", ERC20_APPROVE_ZERO_FIRST_SOL)
+        zero_diffs = [d for d in diffs if "zero" in d.issue]
+        assert len(zero_diffs) == 1
+        assert zero_diffs[0].risk == "medium"
+
+    def test_fee_on_transfer(self):
+        diffs = _check_erc20("FeeToken.sol", ERC20_FEE_ON_TRANSFER_SOL)
+        fee_diffs = [d for d in diffs if "fee" in d.issue]
+        assert len(fee_diffs) == 1
+        assert fee_diffs[0].risk == "medium"
+
+
+# ── ERC-4626 compliance tests ─────────────────────────────────────────────
+
+class TestCheckErc4626:
+    def test_compliant_vault(self):
+        diffs = _check_erc4626("Vault.sol", ERC4626_VAULT_SOL)
+        # maxDeposit returns max despite depositLimit → flagged
+        max_diffs = [d for d in diffs if "maxDeposit" in d.function]
+        assert len(max_diffs) == 1
+
+    def test_rounding_bad(self):
+        diffs = _check_erc4626("BadVault.sol", ERC4626_ROUNDING_BAD_SOL)
+        fns = {d.function for d in diffs}
+        assert "convertToAssets(uint256)" in fns
+        assert "convertToShares(uint256)" in fns
+        assert "previewMint(uint256)" in fns
+        assert "previewWithdraw(uint256)" in fns
+
+    def test_reverting_convert(self):
+        diffs = _check_erc4626("RevertVault.sol", ERC4626_REVERTING_CONVERT_SOL)
+        revert_diffs = [d for d in diffs if "revert" in d.issue]
+        assert len(revert_diffs) >= 1
+        assert revert_diffs[0].function == "convertToAssets(uint256)"
+
+
+# ── ERC-2612 compliance tests ─────────────────────────────────────────────
+
+class TestCheckErc2612:
+    def test_compliant_permit(self):
+        diffs = _check_erc2612("Permit.sol", ERC2612_PERMIT_SOL)
+        assert len(diffs) == 0
+
+    def test_no_deadline(self):
+        diffs = _check_erc2612("BadPermit.sol", ERC2612_NO_DEADLINE_SOL)
+        issues = {d.issue for d in diffs}
+        assert "does not check deadline" in issues
+        assert "does not check nonce" in issues
+        assert all(d.risk == "high" for d in diffs)
+
+
+# ── ERC-165 compliance tests ──────────────────────────────────────────────
+
+class TestCheckErc165:
+    def test_compliant(self):
+        diffs = _check_erc165("Good.sol", ERC165_GOOD_SOL)
+        assert len(diffs) == 0
+
+    def test_missing_impl(self):
+        diffs = _check_erc165("Bad.sol", ERC165_NO_IMPL_SOL)
+        assert len(diffs) == 1
+        assert "missing" in diffs[0].issue
+
+
+# ── ERC-721 compliance tests ──────────────────────────────────────────────
+
+class TestCheckErc721:
+    def test_compliant(self):
+        diffs = _check_erc721("NFT.sol", ERC721_SOL)
+        assert len(diffs) == 0
+
+    def test_missing_receiver_check(self):
+        diffs = _check_erc721("BadNFT.sol", ERC721_BAD_SOL)
+        fns = {d.function for d in diffs}
+        assert "safeTransferFrom(address,address,uint256)" in fns
+        assert "transferFrom(address,address,uint256)" in fns
+
+
+# ── ERC-1155 compliance tests ─────────────────────────────────────────────
+
+class TestCheckErc1155:
+    def test_missing_callbacks(self):
+        diffs = _check_erc1155("BadMulti.sol", ERC1155_BAD_SOL)
+        assert len(diffs) == 2
+        fns = {d.function for d in diffs}
+        assert any("safeTransferFrom" in f for f in fns)
+        assert any("safeBatchTransferFrom" in f for f in fns)
+
+
+# ── Integration: scan_erc_compliance_diff ──────────────────────────────────
+
+class TestScanErcComplianceDiff:
+    def test_erc20_no_return(self, tmp_path):
+        src_dir = tmp_path / "src"
+        src_dir.mkdir()
+        (src_dir / "BadToken.sol").write_text(ERC20_NO_RETURN_SOL)
+        diffs = scan_erc_compliance_diff(tmp_path, {})
+        assert len(diffs) >= 3  # transfer, transferFrom, approve
+        assert all(isinstance(d, ErcComplianceDiff) for d in diffs)
+
+    def test_erc4626_rounding(self, tmp_path):
+        src_dir = tmp_path / "src"
+        src_dir.mkdir()
+        (src_dir / "BadVault.sol").write_text(ERC4626_ROUNDING_BAD_SOL)
+        diffs = scan_erc_compliance_diff(tmp_path, {})
+        standards = {d.standard for d in diffs}
+        assert "ERC-4626" in standards
+
+    def test_upstream_ercs_used(self, tmp_path):
+        """Upstream ercsDetected feeds into compliance scan."""
+        src_dir = tmp_path / "src"
+        src_dir.mkdir()
+        (src_dir / "Token.sol").write_text(ERC20_NO_RETURN_SOL)
+        diffs = scan_erc_compliance_diff(tmp_path, {"ercsDetected": ["ERC-20"]})
+        assert len(diffs) >= 3
+
+    def test_no_sol_files(self, tmp_path):
+        diffs = scan_erc_compliance_diff(tmp_path, {})
+        assert diffs == []
+
+    def test_dedup(self, tmp_path):
+        """Same issue in same file is not duplicated."""
+        src_dir = tmp_path / "src"
+        src_dir.mkdir()
+        (src_dir / "BadToken.sol").write_text(ERC20_NO_RETURN_SOL)
+        diffs = scan_erc_compliance_diff(tmp_path, {"ercsDetected": ["ERC-20"]})
+        keys = [(d.contract, d.function, d.issue) for d in diffs]
+        assert len(keys) == len(set(keys))
+
+    def test_multi_file(self, tmp_path):
+        """Multiple files each get their own compliance entries."""
+        src_dir = tmp_path / "src"
+        src_dir.mkdir()
+        (src_dir / "BadToken.sol").write_text(ERC20_NO_RETURN_SOL)
+        (src_dir / "BadVault.sol").write_text(ERC4626_ROUNDING_BAD_SOL)
+        diffs = scan_erc_compliance_diff(tmp_path, {})
+        contracts = {d.contract for d in diffs}
+        assert len(contracts) >= 2
+
+    def test_to_dict_roundtrip(self, tmp_path):
+        src_dir = tmp_path / "src"
+        src_dir.mkdir()
+        (src_dir / "BadToken.sol").write_text(ERC20_NO_RETURN_SOL)
+        diffs = scan_erc_compliance_diff(tmp_path, {})
+        from dataclasses import asdict
+        for d in diffs:
+            data = asdict(d)
+            assert data["contract"]
+            assert data["standard"]
+            assert data["risk"] in ("high", "medium", "low")
+
+    def test_comments_stripped(self, tmp_path):
+        """Comments don't trigger false positives."""
+        src_dir = tmp_path / "src"
+        src_dir.mkdir()
+        src = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+import "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+
+contract OkToken is ERC20 {
+    // function transfer does not return bool -- this is a comment only
+    function transfer(address to, uint256 amount) public override returns (bool) {
+        return super.transfer(to, amount);
+    }
+
+    function approve(address spender, uint256 amount) public override returns (bool) {
+        return super.approve(spender, amount);
+    }
+
+    function transferFrom(address from, address to, uint256 amount) public override returns (bool) {
+        return super.transferFrom(from, to, amount);
+    }
+}
+"""
+        (src_dir / "OkToken.sol").write_text(src)
+        diffs = scan_erc_compliance_diff(tmp_path, {})
+        assert len(diffs) == 0
+
+    def test_test_files_excluded(self, tmp_path):
+        """Test files should be excluded from scanning."""
+        test_dir = tmp_path / "test"
+        test_dir.mkdir()
+        (test_dir / "BadToken.t.sol").write_text(ERC20_NO_RETURN_SOL)
+        diffs = scan_erc_compliance_diff(tmp_path, {})
+        assert diffs == []
+
+
+# ── MCP integration test ──────────────────────────────────────────────────
+
+class TestErcComplianceDiffMcp:
+    def test_mcp_selector_fingerprint_includes_diff(self, tmp_path):
+        """MCP tool wiring populates ercComplianceDiff in fingerprint.json."""
+        from audit_core.mcp_server import selector_fingerprint as mcp_fn
+        from unittest.mock import patch
+
+        src_dir = tmp_path / "src"
+        src_dir.mkdir()
+        (src_dir / "BadToken.sol").write_text(ERC20_NO_RETURN_SOL)
+
+        out = tmp_path / "audit_output"
+        out.mkdir()
+        p0 = out / "p0_scoping"
+        p0.mkdir()
+        import json as _json
+        (p0 / "scope.json").write_text(_json.dumps({}))
+        p1 = out / "p1_fingerprinting"
+        p1.mkdir()
+        (p1 / "fingerprint.json").write_text(_json.dumps({"ercsDetected": []}))
+        (p1 / "environment.json").write_text(_json.dumps({}))
+
+        with patch("audit_core.mcp_server._resolve", return_value=(tmp_path, out)):
+            import asyncio
+            result = asyncio.get_event_loop().run_until_complete(mcp_fn(str(tmp_path), str(out), skip_tools=True))
+
+        assert "ercComplianceDiff" in result
+        assert len(result["ercComplianceDiff"]) >= 3

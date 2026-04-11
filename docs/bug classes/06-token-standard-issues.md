@@ -1,0 +1,31 @@
+# 6. Token Standard Issues
+
+Canonical bug class IDs: `token-behaviour`
+
+Rule categories: `token`
+
+| # | Bug Class | Description | Status | Pipeline Reference |
+|---|---|---|---|---|
+| 6.1 | Fee-on-transfer tokens | Protocol uses `amount` parameter instead of actual received balance | ✅ | `token` category; value-flow `fee_on_transfer`; adversarial mocks |
+| 6.2 | Rebasing tokens | Balance changes between reads without transfer | ✅ | `token` category; value-flow `rebasing`; adversarial mocks |
+| 6.3 | ERC-20 `transfer()` no return value | Some tokens (USDT) don't return `bool` — requires `SafeERC20` | ✅ | `token-behaviour` (SWC-130) |
+| 6.4 | ERC-20 `approve` race condition | USDT requires approve to 0 before setting new non-zero value | ✅ | Value-flow `approval_patterns`; adversarial mocks |
+| 6.5 | Non-standard decimals | Tokens with 2, 6, 8, or 36 decimals break hardcoded `1e18` scaling | ✅ | Adversarial mocks (weird-decimal template) |
+| 6.6 | ERC-777 hooks without reentrancy guard | `tokensToSend` / `tokensReceived` hooks grant external control flow | ✅ | Trust boundaries ERC-777 detection |
+| 6.7 | Pausable tokens | Token paused → protocol functions that transfer revert → user funds locked | ✅ | Value-flow `tokenSurface.pausableRisks`; boundary analysis `pausable` |
+| 6.8 | Blocklist tokens (USDC, USDT) | Blocklisted address → `transfer` reverts → funds locked in protocol | ✅ | Value-flow `tokenSurface.blocklistRisks`; boundary analysis `blocklist` |
+| 6.9 | Upgradeable tokens | Token implementation can change behavior post-deployment (USDC, USDT) | ✅ | Value-flow `tokenSurface.upgradeableTokenRisks`; boundary analysis `upgradeable token` |
+| 6.10 | Multiple entry-point tokens | Tokens with two addresses (legacy proxy pattern, e.g., old SNX/sETH) → double-counting | ✅ | Value-flow `tokenSurface.multiEntryPointRisks`; boundary analysis `multi-entry` |
+| 6.11 | Flash-mintable tokens | Token supply inflatable within a single tx → breaks supply-based invariants | ✅ | Value-flow `tokenSurface.flashMintRisks`; boundary analysis `flash mint` |
+
+## Detection Approach for Gaps
+
+**6.7 — Pausable tokens:** Detect if protocol interacts with known pausable tokens (USDC, USDT, DAI) or if imported interfaces include `paused()` / `whenNotPaused`. Check whether the protocol handles transfer reverts from paused tokens (try/catch or pull-over-push pattern).
+
+**6.8 — Blocklist tokens:** Same approach as 6.7. Check if addresses can be blocklisted by the token contract. Flag when the protocol has no rescue path for blocklisted user funds.
+
+**6.9 — Upgradeable tokens:** Cross-reference token addresses with known upgradeable token list. Flag when protocol stores token addresses as `immutable` but the token itself is upgradeable.
+
+**6.10 — Multiple entry-point tokens:** Detect when protocol interacts with known dual-address tokens, or when two different token variables point to the same underlying asset.
+
+**6.11 — Flash-mintable tokens:** Detect `flashMint` or `ERC3156FlashLender` in token contracts. Flag protocols that use `totalSupply()` as an invariant when interacting with flash-mintable tokens.

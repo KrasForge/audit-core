@@ -257,7 +257,8 @@ def run_threat_outputs(
         for key in ("protocol", "date", "auditor", "trustBoundaries",
                      "environmentAssumptions", "riskClusters", "topBugClasses",
                      "reviewQueue", "traceSpecs", "flowSpecs",
-                     "specDriftFindings", "attackTrees", "notes"):
+                     "specDriftFindings", "attackTrees",
+                     "externalStateDependencies", "notes"):
             val = existing_tm.get(key)
             if val is not None:
                 setattr(result, key, val)

@@ -145,6 +145,16 @@ class TestBoundariesFromFingerprint:
         result = _boundaries_from_fingerprint(_fingerprint(ercs=["ERC-1363"]))
         assert any("callback" in b.name.lower() for b in result)
 
+    def test_erc721_callback(self):
+        result = _boundaries_from_fingerprint(_fingerprint(ercs=["ERC-721"]))
+        assert any("callback" in b.name.lower() for b in result)
+        assert any("onERC721Received" in b.crossingData for b in result)
+
+    def test_erc1155_callback(self):
+        result = _boundaries_from_fingerprint(_fingerprint(ercs=["ERC-1155"]))
+        assert any("callback" in b.name.lower() for b in result)
+        assert any("onERC1155Received" in b.crossingData for b in result)
+
 
 # ── _boundaries_from_attack_surface ────────────────────────────────────────
 

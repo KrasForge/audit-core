@@ -11,6 +11,9 @@ from unittest.mock import patch as mock_patch
 import pytest
 
 from audit_core.models import (
+    CrossContractGap,
+    ReentrancyLockScope,
+    SharedStateConflict,
     StaticAnalysis,
     StaticAnalysisFinding,
     StaticAnalysisRun,
@@ -38,6 +41,14 @@ from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
     run_solhint,
     run_standard_static_analyzers,
     run_wake,
+    scan_reentrancy_lock_scope,
+    _detect_lock_type,
+    _detect_lock_scope,
+    _extract_contract_blocks,
+    _find_cross_contract_gaps,
+    _find_shared_state_conflicts,
+    _parse_functions,
+    _strip_comments,
 )
 
 
@@ -1490,3 +1501,396 @@ class TestRunMythrilTimeout:
 
         _, kwargs = mock_run.call_args
         assert kwargs["timeout"] == 120
+
+
+# ── Reentrancy Lock Scope Analysis (F8) ──────────────────────────────────
+
+GUARDED_SOL = """\
+pragma solidity ^0.8.0;
+import "@openzeppelin/contracts/security/ReentrancyGuard.sol";
+contract Vault is ReentrancyGuard {
+    mapping(address => uint256) public balances;
+
+    function deposit() external payable nonReentrant {
+        balances[msg.sender] += msg.value;
+    }
+
+    function withdraw(uint256 amount) external nonReentrant {
+        balances[msg.sender] -= amount;
+        payable(msg.sender).transfer(amount);
+    }
+
+    function getBalance() external view returns (uint256) {
+        return balances[msg.sender];
+    }
+}
+"""
+
+MIXED_GUARD_SOL = """\
+pragma solidity ^0.8.0;
+contract MixedVault {
+    uint256 private _status;
+    uint256 constant _NOT_ENTERED = 1;
+    uint256 constant _ENTERED = 2;
+    mapping(address => uint256) public balances;
+
+    modifier nonReentrant() {
+        require(_status != _ENTERED);
+        _status = _ENTERED;
+        _;
+        _status = _NOT_ENTERED;
+    }
+
+    function deposit() external payable nonReentrant {
+        balances[msg.sender] += msg.value;
+    }
+
+    function emergencyWithdraw(uint256 amount) external {
+        balances[msg.sender] -= amount;
+        payable(msg.sender).transfer(amount);
+    }
+}
+"""
+
+TSTORE_SOL = """\
+pragma solidity ^0.8.24;
+contract TstoreVault {
+    mapping(address => uint256) public balances;
+
+    modifier nonReentrant() {
+        assembly { if tload(0) { revert(0, 0) } tstore(0, 1) }
+        _;
+        assembly { tstore(0, 0) }
+    }
+
+    function deposit() external payable nonReentrant {
+        balances[msg.sender] += msg.value;
+    }
+}
+"""
+
+NO_GUARD_SOL = """\
+pragma solidity ^0.8.0;
+contract Unguarded {
+    mapping(address => uint256) public balances;
+
+    function deposit() external payable {
+        balances[msg.sender] += msg.value;
+    }
+
+    function withdraw(uint256 amount) external {
+        balances[msg.sender] -= amount;
+        payable(msg.sender).transfer(amount);
+    }
+}
+"""
+
+MULTI_CONTRACT_SOL = """\
+pragma solidity ^0.8.0;
+contract VaultA {
+    uint256 public totalDeposits;
+    modifier nonReentrant() { _; }
+
+    function deposit() external payable nonReentrant {
+        totalDeposits += msg.value;
+    }
+}
+
+contract VaultB {
+    uint256 public totalDeposits;
+
+    function deposit() external payable {
+        totalDeposits += msg.value;
+    }
+}
+"""
+
+BOOL_LOCK_SOL = """\
+pragma solidity ^0.8.0;
+contract BoolLock {
+    bool private _locked;
+    uint256 public value;
+
+    modifier guard() {
+        require(!_locked);
+        _locked = true;
+        _;
+        _locked = false;
+    }
+
+    function setValue(uint256 v) external guard {
+        value = v;
+    }
+}
+"""
+
+
+class TestStripCommentsF8:
+    def test_removes_single_line(self):
+        assert _strip_comments("uint x; // comment\nuint y;") == "uint x; \nuint y;"
+
+    def test_removes_multi_line(self):
+        assert _strip_comments("a /* multi\nline */ b") == "a  b"
+
+
+class TestExtractContractBlocks:
+    def test_single_contract(self):
+        blocks = _extract_contract_blocks(_strip_comments(GUARDED_SOL))
+        assert len(blocks) == 1
+        assert blocks[0][0] == "Vault"
+
+    def test_multi_contract(self):
+        blocks = _extract_contract_blocks(_strip_comments(MULTI_CONTRACT_SOL))
+        assert len(blocks) == 2
+        names = {b[0] for b in blocks}
+        assert names == {"VaultA", "VaultB"}
+
+
+class TestDetectLockType:
+    def test_oz_reentrancy_guard(self):
+        src = _strip_comments(GUARDED_SOL)
+        blocks = _extract_contract_blocks(src)
+        # The body contains nonReentrant modifiers on functions
+        assert "nonReentrant" in _detect_lock_type(blocks[0][1])
+
+    def test_manual_status(self):
+        src = _strip_comments(MIXED_GUARD_SOL)
+        blocks = _extract_contract_blocks(src)
+        lock = _detect_lock_type(blocks[0][1])
+        assert "_status" in lock or "manual" in lock.lower()
+
+    def test_tstore(self):
+        src = _strip_comments(TSTORE_SOL)
+        blocks = _extract_contract_blocks(src)
+        assert "TSTORE" in _detect_lock_type(blocks[0][1])
+
+    def test_bool_lock(self):
+        src = _strip_comments(BOOL_LOCK_SOL)
+        blocks = _extract_contract_blocks(src)
+        assert "_locked" in _detect_lock_type(blocks[0][1])
+
+    def test_no_guard(self):
+        src = _strip_comments(NO_GUARD_SOL)
+        blocks = _extract_contract_blocks(src)
+        assert _detect_lock_type(blocks[0][1]) == "none"
+
+
+class TestDetectLockScope:
+    def test_single_contract(self):
+        src = _strip_comments(GUARDED_SOL)
+        blocks = _extract_contract_blocks(src)
+        assert _detect_lock_scope(blocks) == "per-contract"
+
+    def test_multi_separate(self):
+        src = _strip_comments(MULTI_CONTRACT_SOL)
+        blocks = _extract_contract_blocks(src)
+        # Only VaultA has nonReentrant — single lock contract
+        assert "per-contract" in _detect_lock_scope(blocks)
+
+
+class TestParseFunctions:
+    def test_guarded_functions(self):
+        src = _strip_comments(GUARDED_SOL)
+        blocks = _extract_contract_blocks(src)
+        funcs = _parse_functions(blocks[0][1])
+        names = {f["name"] for f in funcs}
+        assert "deposit" in names
+        assert "withdraw" in names
+        # getBalance is view — should be excluded
+        assert "getBalance" not in names
+        for f in funcs:
+            assert f["guarded"] is True
+
+    def test_mixed_guard(self):
+        src = _strip_comments(MIXED_GUARD_SOL)
+        blocks = _extract_contract_blocks(src)
+        funcs = _parse_functions(blocks[0][1])
+        by_name = {f["name"]: f for f in funcs}
+        assert by_name["deposit"]["guarded"] is True
+        assert by_name["emergencyWithdraw"]["guarded"] is False
+
+    def test_state_writes_detected(self):
+        src = _strip_comments(MIXED_GUARD_SOL)
+        blocks = _extract_contract_blocks(src)
+        funcs = _parse_functions(blocks[0][1])
+        by_name = {f["name"]: f for f in funcs}
+        assert "balances" in by_name["deposit"]["state_writes"]
+        assert "balances" in by_name["emergencyWithdraw"]["state_writes"]
+
+
+class TestFindSharedStateConflicts:
+    def test_conflict_detected(self):
+        src = _strip_comments(MIXED_GUARD_SOL)
+        blocks = _extract_contract_blocks(src)
+        funcs = _parse_functions(blocks[0][1])
+        for f in funcs:
+            f["contract"] = "MixedVault"
+        conflicts = _find_shared_state_conflicts(funcs)
+        assert len(conflicts) >= 1
+        assert conflicts[0].slot == "balances"
+        assert conflicts[0].risk == "high"
+
+    def test_no_conflict_all_guarded(self):
+        src = _strip_comments(GUARDED_SOL)
+        blocks = _extract_contract_blocks(src)
+        funcs = _parse_functions(blocks[0][1])
+        for f in funcs:
+            f["contract"] = "Vault"
+        conflicts = _find_shared_state_conflicts(funcs)
+        assert len(conflicts) == 0
+
+    def test_no_conflict_all_unguarded(self):
+        src = _strip_comments(NO_GUARD_SOL)
+        blocks = _extract_contract_blocks(src)
+        funcs = _parse_functions(blocks[0][1])
+        for f in funcs:
+            f["contract"] = "Unguarded"
+        # No conflict: both are unguarded (no guarded writer to conflict with)
+        conflicts = _find_shared_state_conflicts(funcs)
+        assert len(conflicts) == 0
+
+
+class TestFindCrossContractGaps:
+    def test_gap_detected(self):
+        src = _strip_comments(MULTI_CONTRACT_SOL)
+        blocks = _extract_contract_blocks(src)
+        contract_fns: dict[str, list[dict]] = {}
+        for cname, cbody in blocks:
+            funcs = _parse_functions(cbody)
+            for f in funcs:
+                f["contract"] = cname
+            contract_fns[cname] = funcs
+        gaps = _find_cross_contract_gaps(contract_fns)
+        assert len(gaps) >= 1
+        assert gaps[0].sharedState == "totalDeposits"
+        assert gaps[0].risk == "high"
+
+    def test_no_gap_single_contract(self):
+        src = _strip_comments(GUARDED_SOL)
+        blocks = _extract_contract_blocks(src)
+        contract_fns: dict[str, list[dict]] = {}
+        for cname, cbody in blocks:
+            funcs = _parse_functions(cbody)
+            for f in funcs:
+                f["contract"] = cname
+            contract_fns[cname] = funcs
+        gaps = _find_cross_contract_gaps(contract_fns)
+        assert len(gaps) == 0
+
+
+class TestScanReentrancyLockScope:
+    def test_empty_repo(self, tmp_path: Path):
+        result = scan_reentrancy_lock_scope(tmp_path, {"files": []})
+        assert result.lockType == ""
+        assert result.guarded == []
+        assert result.unguarded == []
+
+    def test_fully_guarded(self, tmp_path: Path):
+        _write(tmp_path / "src" / "Vault.sol", GUARDED_SOL)
+        scope = {"files": ["src/Vault.sol"]}
+        result = scan_reentrancy_lock_scope(tmp_path, scope)
+        assert "nonReentrant" in result.lockType
+        assert len(result.guarded) >= 2
+        assert len(result.unguarded) == 0
+        assert len(result.sharedStateConflicts) == 0
+
+    def test_mixed_guard(self, tmp_path: Path):
+        _write(tmp_path / "src" / "MixedVault.sol", MIXED_GUARD_SOL)
+        scope = {"files": ["src/MixedVault.sol"]}
+        result = scan_reentrancy_lock_scope(tmp_path, scope)
+        assert "deposit()" in result.guarded
+        assert "emergencyWithdraw()" in result.unguarded
+        assert len(result.sharedStateConflicts) >= 1
+
+    def test_tstore_lock(self, tmp_path: Path):
+        _write(tmp_path / "src" / "Tstore.sol", TSTORE_SOL)
+        scope = {"files": ["src/Tstore.sol"]}
+        result = scan_reentrancy_lock_scope(tmp_path, scope)
+        assert "TSTORE" in result.lockType
+        assert "deposit()" in result.guarded
+
+    def test_no_guard(self, tmp_path: Path):
+        _write(tmp_path / "src" / "Unguarded.sol", NO_GUARD_SOL)
+        scope = {"files": ["src/Unguarded.sol"]}
+        result = scan_reentrancy_lock_scope(tmp_path, scope)
+        assert result.lockType == "none detected"
+        assert len(result.guarded) == 0
+        assert len(result.unguarded) >= 2
+
+    def test_multi_contract_cross_gap(self, tmp_path: Path):
+        _write(tmp_path / "src" / "Multi.sol", MULTI_CONTRACT_SOL)
+        scope = {"files": ["src/Multi.sol"]}
+        result = scan_reentrancy_lock_scope(tmp_path, scope)
+        assert len(result.crossContractGaps) >= 1
+
+    def test_bool_lock(self, tmp_path: Path):
+        _write(tmp_path / "src" / "BoolLock.sol", BOOL_LOCK_SOL)
+        scope = {"files": ["src/BoolLock.sol"]}
+        result = scan_reentrancy_lock_scope(tmp_path, scope)
+        assert "_locked" in result.lockType
+
+    def test_roundtrip_to_dict(self, tmp_path: Path):
+        _write(tmp_path / "src" / "MixedVault.sol", MIXED_GUARD_SOL)
+        scope = {"files": ["src/MixedVault.sol"]}
+        result = scan_reentrancy_lock_scope(tmp_path, scope)
+        d = asdict(result)
+        assert isinstance(d["sharedStateConflicts"], list)
+        assert isinstance(d["crossContractGaps"], list)
+        assert d["lockType"] != ""
+
+
+class TestReentrancyLockScopeOrchestrator:
+    def test_orchestrator_includes_reentrancy(self, tmp_path: Path):
+        _write(tmp_path / "src" / "Vault.sol", GUARDED_SOL)
+        scope = {"files": ["src/Vault.sol"]}
+        result = run_standard_static_analyzers(
+            tmp_path, scope, {}, {}, {},
+            output_dir=tmp_path,
+            skip_tools=True,
+        )
+        assert result.reentrancyLockScope is not None
+        rls = result.reentrancyLockScope
+        assert rls.lockType != ""
+        assert len(rls.guarded) >= 2
+
+    def test_orchestrator_to_dict(self, tmp_path: Path):
+        _write(tmp_path / "src" / "MixedVault.sol", MIXED_GUARD_SOL)
+        scope = {"files": ["src/MixedVault.sol"]}
+        result = run_standard_static_analyzers(
+            tmp_path, scope, {}, {}, {},
+            output_dir=tmp_path,
+            skip_tools=True,
+        )
+        d = result.to_dict()
+        assert "reentrancyLockScope" in d
+        assert d["reentrancyLockScope"]["lockType"] != ""
+
+
+class TestReentrancyLockScopeRender:
+    def test_render_includes_lock_scope(self):
+        from audit_core.render import render
+
+        data = {
+            "runs": [],
+            "reentrancyLockScope": {
+                "lockType": "nonReentrant modifier",
+                "lockScope": "per-contract",
+                "guarded": ["deposit()", "withdraw()"],
+                "unguarded": ["emergencyWithdraw()"],
+                "sharedStateConflicts": [{
+                    "slot": "balances",
+                    "guardedWriters": ["Vault.deposit()"],
+                    "unguardedWriters": ["Vault.emergencyWithdraw()"],
+                    "risk": "high",
+                    "note": "test",
+                }],
+                "crossContractGaps": [],
+            },
+            "notes": "",
+        }
+        md = render("static-analysis.json", data)
+        assert "Reentrancy Lock Scope" in md
+        assert "nonReentrant modifier" in md
+        assert "deposit()" in md
+        assert "UNGUARDED" in md
+        assert "Shared State Conflicts" in md

@@ -38,6 +38,20 @@ _DEFAULT_MODELS: dict[str, str] = {
     "openrouter": "deepseek/deepseek-r1",
 }
 
+# Per-task model routing for OpenRouter — maps task name → model ID.
+# Only used when LLM_BACKEND=openrouter.  Override any task via
+# LLM_MODEL_<TASK_UPPER>, e.g. LLM_MODEL_POC_SCAFFOLDING=anthropic/claude-sonnet-4.5
+TASK_MODELS: dict[str, str] = {
+    "threat_hypotheses": "deepseek/deepseek-r1-0528",
+    "invariant_extraction": "deepseek/deepseek-r1-0528",
+    "triage_reasoning": "deepseek/deepseek-r1-0528",
+    "poc_scaffolding": "anthropic/claude-sonnet-4",
+    "semgrep_rules": "deepseek/deepseek-v3.2",
+    "report_drafts": "anthropic/claude-sonnet-4",
+    "severity_calibration": "deepseek/deepseek-r1-0528",
+    "spec_drift": "google/gemini-2.5-pro",
+}
+
 
 # ── public helpers ──────────────────────────────────────────────────────────
 
@@ -68,6 +82,27 @@ def _base_url() -> str:
     return os.environ.get("LLM_BASE_URL", "") or _DEFAULT_URLS.get(_backend(), "")
 
 
+def model_for_task(task: str) -> str:
+    """Return the model to use for *task*.
+
+    When ``LLM_BACKEND=openrouter``, returns the task-specific model from
+    :data:`TASK_MODELS` (or a per-task env-var override such as
+    ``LLM_MODEL_THREAT_HYPOTHESES``).  For other backends the global
+    ``_model()`` is returned unchanged.
+    """
+    # Per-task env-var override always wins
+    env_key = f"LLM_MODEL_{task.upper()}"
+    env_val = os.environ.get(env_key, "").strip()
+    if env_val:
+        return env_val
+
+    # Task-specific routing only applies to OpenRouter
+    if _backend() == "openrouter" and task in TASK_MODELS:
+        return TASK_MODELS[task]
+
+    return _model()
+
+
 def available() -> bool:
     """Return True if an LLM backend is configured and usable."""
     b = _backend()
@@ -79,15 +114,22 @@ def available() -> bool:
     return bool(_api_key())
 
 
-def complete(system: str, user: str, *, temperature: float = 0.3) -> str:
+def complete(
+    system: str,
+    user: str,
+    *,
+    temperature: float = 0.3,
+    model: str | None = None,
+) -> str:
     """Send a chat completion request and return the assistant message text.
 
+    *model* overrides the configured default for this single call.
     Raises ``RuntimeError`` on failure so callers can catch and degrade.
     """
     b = _backend()
     if b == "anthropic":
-        return _complete_anthropic(system, user, temperature=temperature)
-    return _complete_openai_compat(system, user, temperature=temperature)
+        return _complete_anthropic(system, user, temperature=temperature, model=model)
+    return _complete_openai_compat(system, user, temperature=temperature, model=model)
 
 
 def complete_json(
@@ -96,6 +138,7 @@ def complete_json(
     schema: dict[str, Any] | None = None,
     *,
     temperature: float = 0.1,
+    model: str | None = None,
 ) -> dict:
     """Chat completion that returns parsed JSON.
 
@@ -109,7 +152,7 @@ def complete_json(
             + json.dumps(schema, indent=2)
         )
 
-    raw = complete(system, user, temperature=temperature)
+    raw = complete(system, user, temperature=temperature, model=model)
     # Strip markdown fences if the model wraps its response
     text = raw.strip()
     if text.startswith("```"):
@@ -129,7 +172,7 @@ def complete_json(
 # ── backend implementations ────────────────────────────────────────────────
 
 def _complete_openai_compat(
-    system: str, user: str, *, temperature: float,
+    system: str, user: str, *, temperature: float, model: str | None = None,
 ) -> str:
     """OpenAI-compatible /v1/chat/completions (works for Ollama, OpenAI, OpenRouter)."""
     import urllib.request
@@ -137,7 +180,7 @@ def _complete_openai_compat(
 
     url = _base_url().rstrip("/") + "/chat/completions"
     body = json.dumps({
-        "model": _model(),
+        "model": model or _model(),
         "temperature": temperature,
         "messages": [
             {"role": "system", "content": system},
@@ -165,7 +208,7 @@ def _complete_openai_compat(
 
 
 def _complete_anthropic(
-    system: str, user: str, *, temperature: float,
+    system: str, user: str, *, temperature: float, model: str | None = None,
 ) -> str:
     """Anthropic Messages API."""
     import urllib.request
@@ -173,7 +216,7 @@ def _complete_anthropic(
 
     url = "https://api.anthropic.com/v1/messages"
     body = json.dumps({
-        "model": _model(),
+        "model": model or _model(),
         "max_tokens": 8192,
         "temperature": temperature,
         "system": system,

@@ -140,6 +140,20 @@ def _boundaries_from_fingerprint(fingerprint: dict) -> list[TrustBoundary]:
                 assumptions=["Reentrancy guards protect callback paths"],
                 riskLevel="high",
             ))
+        if "721" in erc_lower:
+            results.append(TrustBoundary(
+                name="Protocol ↔ token callback",
+                crossingData=f"{erc} onERC721Received callback crosses trust boundary (_safeMint, safeTransferFrom)",
+                assumptions=["Reentrancy guards protect callback paths"],
+                riskLevel="high",
+            ))
+        if "1155" in erc_lower:
+            results.append(TrustBoundary(
+                name="Protocol ↔ token callback",
+                crossingData=f"{erc} onERC1155Received callback crosses trust boundary (safeTransferFrom, safeBatchTransferFrom)",
+                assumptions=["Reentrancy guards protect callback paths"],
+                riskLevel="high",
+            ))
 
     return results
 

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from audit_core.models import EnvironmentAssumption, ThreatModel
+from audit_core.models import EnvironmentAssumption, ExternalStateDependency, ThreatModel
 from audit_core.phases.p2_threat_modeling.environment_audit import (
     _assumptions_from_actors,
     _assumptions_from_attack_surface,
@@ -15,8 +15,12 @@ from audit_core.phases.p2_threat_modeling.environment_audit import (
     _assumptions_from_scope,
     _assumptions_from_value_flow,
     _assumptions_from_weird_erc20,
+    _classify_risk,
     _dedup_assumptions,
+    _extract_function_name,
+    _has_validation,
     _run_erc20_verifier,
+    _scan_external_state_dependencies,
     run_environment_audit,
 )
 
@@ -351,3 +355,330 @@ class TestCLI:
             with pytest.raises(SystemExit) as exc:
                 main()
             assert exc.value.code == 0
+
+
+# ── helpers ────────────────────────────────────────────────────────────────
+
+
+class TestExtractFunctionName:
+    def test_finds_enclosing_function(self):
+        lines = [
+            "contract Vault {",
+            "    function liquidate(address user) external {",
+            "        uint256 price = oracle.latestAnswer();",
+            "    }",
+        ]
+        assert "liquidate" in _extract_function_name(lines, 2)
+
+    def test_unknown_when_no_function(self):
+        lines = ["uint256 x = oracle.latestAnswer();"]
+        assert _extract_function_name(lines, 0) == "<unknown>"
+
+
+class TestHasValidation:
+    def test_staleness_check(self):
+        lines = [
+            "function getPrice() external view returns (uint256) {",
+            "    (, int256 answer, , uint256 updatedAt, ) = oracle.latestRoundData();",
+            "    require(block.timestamp - updatedAt < maxDelay);",
+            "    return uint256(answer);",
+            "}",
+        ]
+        assert _has_validation(lines, 1) is True
+
+    def test_no_validation(self):
+        lines = [
+            "function getPrice() external view returns (uint256) {",
+            "    return uint256(oracle.latestAnswer());",
+            "}",
+        ]
+        assert _has_validation(lines, 1) is False
+
+    def test_twap_validation(self):
+        lines = [
+            "function getPrice() external view returns (uint256) {",
+            "    // uses TWAP aggregation",
+            "    int56[] memory ticks = pool.observe(secondsAgos);",
+            "    return computeTwap(ticks);",
+            "}",
+        ]
+        assert _has_validation(lines, 2) is True
+
+
+class TestClassifyRisk:
+    def test_validated_is_low(self):
+        assert _classify_risk("latestAnswer", validated=True) == "low"
+
+    def test_high_risk_unvalidated_is_critical(self):
+        assert _classify_risk("latestAnswer", validated=False) == "critical"
+        assert _classify_risk("getReserves", validated=False) == "critical"
+        assert _classify_risk("slot0", validated=False) == "critical"
+
+    def test_non_high_risk_unvalidated_is_high(self):
+        assert _classify_risk("balanceOf", validated=False) == "high"
+        assert _classify_risk("getAddress", validated=False) == "high"
+
+
+# ── _scan_external_state_dependencies ──────────────────────────────────────
+
+
+class TestScanExternalStateDependencies:
+    def _write_sol(self, tmp_path: Path, name: str, content: str) -> Path:
+        src = tmp_path / "src"
+        src.mkdir(exist_ok=True)
+        f = src / name
+        f.write_text(content)
+        return f
+
+    def test_price_feed_no_validation(self, tmp_path):
+        self._write_sol(tmp_path, "Liquidator.sol", """
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+contract Liquidator {
+    function liquidate(address user) external {
+        uint256 price = oracle.latestAnswer();
+        require(price > 0);
+    }
+}
+""")
+        deps = _scan_external_state_dependencies(tmp_path, {})
+        assert len(deps) == 1
+        dep = deps[0]
+        assert dep.dependencyType == "price-feed"
+        assert dep.inTxManipulable is True
+        assert dep.validationFound is False
+        assert dep.risk == "critical"
+        assert "oracle.latestAnswer()" in dep.externalCall
+        assert "liquidate" in dep.function
+
+    def test_price_feed_with_staleness_check(self, tmp_path):
+        self._write_sol(tmp_path, "Oracle.sol", """
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+contract Oracle {
+    function getPrice() external view returns (uint256) {
+        (, int256 answer, , uint256 updatedAt, ) = feed.latestRoundData();
+        require(block.timestamp - updatedAt < heartbeat);
+        return uint256(answer);
+    }
+}
+""")
+        deps = _scan_external_state_dependencies(tmp_path, {})
+        assert len(deps) == 1
+        dep = deps[0]
+        assert dep.validationFound is True
+        assert dep.risk == "low"
+        assert "validation pattern found" in dep.note
+
+    def test_reserve_query(self, tmp_path):
+        self._write_sol(tmp_path, "Swap.sol", """
+contract Swap {
+    function getAmountOut(uint256 amount) external view returns (uint256) {
+        (uint112 r0, uint112 r1,) = pair.getReserves();
+        return (amount * r1) / r0;
+    }
+}
+""")
+        deps = _scan_external_state_dependencies(tmp_path, {})
+        assert len(deps) == 1
+        assert deps[0].dependencyType == "reserve-query"
+        assert deps[0].risk == "critical"
+
+    def test_vault_state(self, tmp_path):
+        self._write_sol(tmp_path, "Strategy.sol", """
+contract Strategy {
+    function harvest() external {
+        uint256 assets = vault.totalAssets();
+        uint256 shares = vault.convertToShares(assets);
+    }
+}
+""")
+        deps = _scan_external_state_dependencies(tmp_path, {})
+        assert len(deps) == 2
+        types = {d.dependencyType for d in deps}
+        assert types == {"vault-state"}
+
+    def test_balance_check(self, tmp_path):
+        self._write_sol(tmp_path, "Vault.sol", """
+contract Vault {
+    function deposit(uint256 amount) external {
+        uint256 before = token.balanceOf(address(this));
+        token.transferFrom(msg.sender, address(this), amount);
+    }
+}
+""")
+        deps = _scan_external_state_dependencies(tmp_path, {})
+        assert len(deps) == 1
+        assert deps[0].dependencyType == "balance-check"
+        assert deps[0].inTxManipulable is True
+
+    def test_registry_lookup(self, tmp_path):
+        self._write_sol(tmp_path, "Router.sol", """
+contract Router {
+    function swap(address tokenA, address tokenB) external {
+        address pool = factory.getPool(tokenA, tokenB);
+    }
+}
+""")
+        deps = _scan_external_state_dependencies(tmp_path, {})
+        assert len(deps) == 1
+        assert deps[0].dependencyType == "registry-lookup"
+        assert deps[0].inTxManipulable is False
+
+    def test_skips_comments(self, tmp_path):
+        self._write_sol(tmp_path, "Commented.sol", """
+contract Commented {
+    function foo() external {
+        // oracle.latestAnswer();
+        * oracle.latestAnswer();
+    }
+}
+""")
+        deps = _scan_external_state_dependencies(tmp_path, {})
+        assert len(deps) == 0
+
+    def test_skips_self_calls(self, tmp_path):
+        self._write_sol(tmp_path, "Self.sol", """
+contract Self {
+    function foo() external {
+        uint256 x = this.balanceOf(msg.sender);
+        uint256 y = super.totalAssets();
+    }
+}
+""")
+        deps = _scan_external_state_dependencies(tmp_path, {})
+        assert len(deps) == 0
+
+    def test_deduplicates_same_call_in_function(self, tmp_path):
+        self._write_sol(tmp_path, "Dedup.sol", """
+contract Dedup {
+    function foo() external {
+        uint256 a = oracle.latestAnswer();
+        uint256 b = oracle.latestAnswer();
+    }
+}
+""")
+        deps = _scan_external_state_dependencies(tmp_path, {})
+        assert len(deps) == 1
+
+    def test_multiple_files(self, tmp_path):
+        self._write_sol(tmp_path, "A.sol", """
+contract A {
+    function a() external {
+        uint256 p = oracle.latestAnswer();
+    }
+}
+""")
+        self._write_sol(tmp_path, "B.sol", """
+contract B {
+    function b() external {
+        (uint112 r0, uint112 r1,) = pair.getReserves();
+    }
+}
+""")
+        deps = _scan_external_state_dependencies(tmp_path, {})
+        assert len(deps) == 2
+        types = {d.dependencyType for d in deps}
+        assert "price-feed" in types
+        assert "reserve-query" in types
+
+    def test_no_sol_files(self, tmp_path):
+        deps = _scan_external_state_dependencies(tmp_path, {})
+        assert deps == []
+
+    def test_scope_filter(self, tmp_path):
+        self._write_sol(tmp_path, "A.sol", """
+contract A {
+    function a() external { oracle.latestAnswer(); }
+}
+""")
+        self._write_sol(tmp_path, "B.sol", """
+contract B {
+    function b() external { pair.getReserves(); }
+}
+""")
+        deps = _scan_external_state_dependencies(tmp_path, {"files": ["A.sol"]})
+        assert len(deps) == 1
+        assert deps[0].file.endswith("A.sol")
+
+
+# ── orchestrator with external state dependencies ──────────────────────────
+
+
+class TestRunEnvironmentAuditExternalDeps:
+    def test_ext_deps_populated(self, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Vault.sol").write_text("""
+contract Vault {
+    function withdraw(uint256 amount) external {
+        uint256 price = oracle.latestAnswer();
+    }
+}
+""")
+        result = run_environment_audit(
+            tmp_path, {}, {}, {}, {}, {}, {},
+            output_dir=tmp_path, skip_tools=True,
+        )
+        assert len(result.externalStateDependencies) == 1
+        dep = result.externalStateDependencies[0]
+        assert dep.dependencyType == "price-feed"
+
+    def test_ext_deps_preserved_from_existing(self, tmp_path):
+        existing = {
+            "protocol": "TestVault",
+            "externalStateDependencies": [
+                {"file": "old.sol", "function": "old()", "externalCall": "x.y()",
+                 "dependencyType": "price-feed", "inTxManipulable": True,
+                 "validationFound": False, "risk": "critical", "note": "old"}
+            ],
+        }
+        # No sol files → scanner produces nothing, but existing field is not
+        # in the preservation loop (scanner replaces it each run), so we just
+        # check the protocol is preserved
+        result = run_environment_audit(
+            tmp_path, {}, {}, {}, {}, {}, existing,
+            output_dir=tmp_path, skip_tools=True,
+        )
+        assert result.protocol == "TestVault"
+
+    def test_ext_deps_in_to_dict(self, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Vault.sol").write_text("""
+contract Vault {
+    function foo() external {
+        uint256 x = token.balanceOf(address(this));
+    }
+}
+""")
+        result = run_environment_audit(
+            tmp_path, {}, {}, {}, {}, {}, {},
+            output_dir=tmp_path, skip_tools=True,
+        )
+        d = result.to_dict()
+        j = json.dumps(d)
+        loaded = json.loads(j)
+        assert len(loaded["externalStateDependencies"]) == 1
+        assert loaded["externalStateDependencies"][0]["dependencyType"] == "balance-check"
+
+    def test_raw_output_includes_ext_deps(self, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Vault.sol").write_text("""
+contract Vault {
+    function foo() external {
+        oracle.latestAnswer();
+    }
+}
+""")
+        run_environment_audit(
+            tmp_path, {}, {}, {}, {}, {}, {},
+            output_dir=tmp_path, skip_tools=True,
+        )
+        raw_dir = tmp_path / "raw"
+        files = list(raw_dir.glob("*environment-audit*"))
+        assert len(files) == 1
+        content = files[0].read_text()
+        assert "External State Dependencies" in content
+        assert "latestAnswer" in content

@@ -102,6 +102,36 @@ TRANSIENT_STORAGE_PATTERN = re.compile(
     r"\b(tstore|tload|transient)\b", re.IGNORECASE
 )
 
+# Role setup in constructor/initializer — detect _grantRole/_setupRole/transferOwnership
+ROLE_SETUP_PATTERN = re.compile(
+    r"\b(_grantRole|_setupRole|grantRole|transferOwnership)\s*\(",
+    re.MULTILINE,
+)
+
+# DEFAULT_ADMIN_ROLE reference
+DEFAULT_ADMIN_ROLE_PATTERN = re.compile(
+    r"\bDEFAULT_ADMIN_ROLE\b", re.MULTILINE
+)
+
+# Timelock bypass: delay settable to 0 or MINIMUM_DELAY = 0
+TIMELOCK_ZERO_DELAY_PATTERN = re.compile(
+    r"MINIMUM_DELAY\s*=\s*0\b|setDelay\s*\(|updateDelay\s*\(",
+    re.MULTILINE,
+)
+
+# ecrecover usage
+ECRECOVER_PATTERN = re.compile(
+    r"\becrecover\s*\(", re.MULTILINE
+)
+
+# Zero-address check after ecrecover
+ECRECOVER_ZERO_CHECK_PATTERN = re.compile(
+    r"!=\s*address\s*\(\s*0[x0]*\s*\)|==\s*address\s*\(\s*0[x0]*\s*\)"
+    r"|recovered\s*!=\s*address\s*\(|signer\s*!=\s*address\s*\("
+    r"|ECDSA\.recover|SignatureChecker",
+    re.MULTILINE,
+)
+
 # Function with modifier — capture function name + modifiers on same/next line
 FUNC_WITH_MOD_PATTERN = re.compile(
     r"function\s+(\w+)\s*\([^)]*\)\s*(?:external|public|internal|private)?"
@@ -129,6 +159,11 @@ class _FileScanResult:
     create2_present: bool = False
     selfdestruct_present: bool = False
     transient_storage: bool = False
+    role_setup_in_init: bool = False
+    default_admin_role_assigned: bool = False
+    timelock_bypass_risks: list[str] = field(default_factory=list)
+    ecrecover_used: bool = False
+    ecrecover_zero_checked: bool = False
 
 
 # ── source scanning ────────────────────────────────────────────────────────
@@ -210,6 +245,24 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
     # Transient storage (EIP-1153)
     if TRANSIENT_STORAGE_PATTERN.search(text):
         result.transient_storage = True
+
+    # Role setup in constructor/initializer
+    if ROLE_SETUP_PATTERN.search(text):
+        result.role_setup_in_init = True
+    if DEFAULT_ADMIN_ROLE_PATTERN.search(text):
+        result.default_admin_role_assigned = True
+
+    # Timelock bypass risks
+    for m in TIMELOCK_ZERO_DELAY_PATTERN.finditer(text):
+        token = m.group(0).strip()
+        if token not in result.timelock_bypass_risks:
+            result.timelock_bypass_risks.append(token)
+
+    # ecrecover zero-address check
+    if ECRECOVER_PATTERN.search(text):
+        result.ecrecover_used = True
+        if ECRECOVER_ZERO_CHECK_PATTERN.search(text):
+            result.ecrecover_zero_checked = True
 
     return result
 
@@ -373,6 +426,24 @@ def _detect_trust_boundaries(
     has_create2 = any(r.create2_present for r in scan_results)
     if has_create2:
         boundaries.append("factory → child contracts (CREATE2 deterministic deployment)")
+
+    # Role misconfiguration (2.6): roles managed but DEFAULT_ADMIN_ROLE not assigned
+    has_role_mgmt = any(r.role_mgmt_present or r.role_setup_in_init for r in scan_results)
+    has_default_admin = any(r.default_admin_role_assigned for r in scan_results)
+    if has_role_mgmt and not has_default_admin:
+        boundaries.append("role misconfiguration → DEFAULT_ADMIN_ROLE not explicitly assigned")
+
+    # Timelock bypass (2.7): timelock present but delay can be set to 0
+    has_timelock_bypass = any(r.timelock_bypass_risks for r in scan_results)
+    if has_timelock and has_timelock_bypass:
+        bypass_details = [risk for r in scan_results for risk in r.timelock_bypass_risks]
+        boundaries.append(f"timelock bypass risk → delay may be set to 0 ({', '.join(bypass_details)})")
+
+    # ecrecover zero-address (2.8): ecrecover used without zero check
+    has_ecrecover = any(r.ecrecover_used for r in scan_results)
+    has_zero_check = any(r.ecrecover_zero_checked for r in scan_results)
+    if has_ecrecover and not has_zero_check:
+        boundaries.append("signature → ecrecover without address(0) check")
 
     return boundaries
 

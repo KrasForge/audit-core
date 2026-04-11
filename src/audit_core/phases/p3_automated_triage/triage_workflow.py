@@ -414,7 +414,7 @@ def generate_triage_reasoning(
 
     On failure, items are left unchanged (graceful degradation).
     """
-    from audit_core.llm import available, complete_json
+    from audit_core.llm import available, complete_json, model_for_task
 
     if not available():
         _log("LLM backend not available, skipping triage reasoning")
@@ -456,6 +456,7 @@ def generate_triage_reasoning(
                     },
                 },
             },
+            model=model_for_task("triage_reasoning"),
         )
     except RuntimeError as exc:
         _log(f"LLM triage reasoning failed: {exc}")

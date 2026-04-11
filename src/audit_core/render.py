@@ -271,6 +271,19 @@ def _render_fingerprint(d: dict) -> str:
         parts.append(f"- **Invariant Tests:** {'Yes' if ts.get('hasInvariantTests') else 'No'}")
         parts.append(f"- **Fork Tests:** {'Yes' if ts.get('hasForkTests') else 'No'}")
 
+    ecd = d.get("ercComplianceDiff", [])
+    if ecd:
+        parts.append(_h2(f"ERC Compliance Diff ({len(ecd)})"))
+        parts.append(_table(
+            ["Contract", "Standard", "Function", "Issue", "Spec Requirement",
+             "Composability Impact", "Risk"],
+            [[e.get("contract", ""), e.get("standard", ""),
+              e.get("function", ""), e.get("issue", ""),
+              e.get("specRequirement", ""),
+              e.get("composabilityImpact", ""), e.get("risk", "")]
+             for e in ecd],
+        ))
+
     parts.append(_notes(d))
     return "\n".join(parts)
 
@@ -318,6 +331,53 @@ def _render_value_flow(d: dict) -> str:
         parts.append(f"- **Frontrun:** {'Yes' if mev.get('frontrun') else 'No'}")
         parts.append(f"- **Backrun:** {'Yes' if mev.get('backrun') else 'No'}")
         parts.append(f"- **JIT:** {'Yes' if mev.get('jit') else 'No'}")
+
+    rva = d.get("returnValueAssumptions", [])
+    if rva:
+        parts.append(_h2(f"Return Value Assumptions ({len(rva)})"))
+        parts.append(_table(
+            ["File", "Line", "Handling", "Risk", "Note"],
+            [[a.get("file", ""), str(a.get("line", "")),
+              a.get("returnHandling", ""), a.get("risk", ""),
+              a.get("note", "")] for a in rva],
+        ))
+
+    tcm = d.get("tokenCompatibilityMatrix", [])
+    if tcm:
+        parts.append(_h2(f"Token Compatibility Matrix ({len(tcm)})"))
+        headers = [
+            "Function", "File",
+            "Fee-on-Transfer", "Rebasing", "ERC-777",
+            "Zero Decimals", "No-Return", "Pausable", "Blocklist",
+        ]
+        rows: list[list[str]] = []
+        for e in tcm:
+            row = [e.get("function", ""), e.get("file", "")]
+            for key in (
+                "feeOnTransfer", "rebasing", "erc777Callback",
+                "zeroDecimals", "noReturnTransfer", "pausable", "blocklist",
+            ):
+                check = e.get(key, {})
+                safe = check.get("safe", False)
+                pat = check.get("pattern", "")
+                cell = ("Y" if safe else "N") + (f" ({pat})" if pat else "")
+                row.append(cell)
+            rows.append(row)
+        parts.append(_table(headers, rows))
+
+    ae = d.get("approvalExposure", [])
+    if ae:
+        parts.append(_h2(f"Approval Exposure ({len(ae)})"))
+        parts.append(_table(
+            ["File", "Line", "Token", "Spender", "Amount",
+             "Upgradeable", "Revocation", "Risk", "Note"],
+            [[a.get("file", ""), str(a.get("line", "")),
+              a.get("token", ""), a.get("spender", ""),
+              a.get("amount", ""),
+              "Yes" if a.get("spenderUpgradeable") else "No",
+              "Yes" if a.get("revocationExists") else "No",
+              a.get("risk", ""), a.get("note", "")] for a in ae],
+        ))
 
     parts.append(_notes(d))
     return "\n".join(parts)
@@ -519,6 +579,40 @@ def _render_graph_analysis(d: dict) -> str:
             [[k, v] for k, v in summary.items() if v],
         ))
 
+    # Read-Only Reentrancy
+    ro = d.get("readOnlyReentrancy", [])
+    if ro:
+        parts.append(_h2("Read-Only Reentrancy Surface"))
+        rows: list[list] = []
+        for entry in ro:
+            dirty = entry.get("dirtyDuring", {})
+            rows.append([
+                entry.get("viewFunction", ""),
+                ", ".join(entry.get("readsSlots", [])),
+                dirty.get("mutatingFunction", ""),
+                dirty.get("externalCallInWindow", "")[:80],
+                entry.get("risk", ""),
+            ])
+        parts.append(_table(
+            ["View Function", "Reads Slots", "Dirty During", "Ext Call", "Risk"],
+            rows,
+        ))
+
+    hooks = d.get("hookInventory", [])
+    if hooks:
+        parts.append(_h2(f"Hook / Callback Inventory ({len(hooks)})"))
+        parts.append(_table(
+            ["File", "Function", "Hook Type", "Hook Site", "Line",
+             "Dirty State", "Guards", "Value at Risk", "Risk", "Note"],
+            [[h.get("file", ""), _code(h.get("function", "")),
+              h.get("hookType", ""), _code(h.get("hookSite", "")[:60]),
+              str(h.get("line", "")),
+              ", ".join(h.get("dirtyState", [])),
+              ", ".join(h.get("guards", [])),
+              "Yes" if h.get("valueAtRisk") else "No",
+              h.get("risk", ""), h.get("note", "")] for h in hooks],
+        ))
+
     parts.append(_notes(d))
     return "\n".join(parts)
 
@@ -611,6 +705,19 @@ def _render_threat_model(d: dict) -> str:
             if root:
                 parts.append(_render_attack_tree_node(root, indent=0))
 
+    ext_deps = d.get("externalStateDependencies", [])
+    if ext_deps:
+        parts.append(_h2(f"External State Dependencies ({len(ext_deps)})"))
+        parts.append(_table(
+            ["File", "Function", "External Call", "Type", "Manipulable?",
+             "Validated?", "Risk", "Note"],
+            [[ed.get("file", ""), _code(ed.get("function", "")),
+              _code(ed.get("externalCall", "")), ed.get("dependencyType", ""),
+              "Yes" if ed.get("inTxManipulable") else "No",
+              "Yes" if ed.get("validationFound") else "No",
+              ed.get("risk", ""), ed.get("note", "")] for ed in ext_deps],
+        ))
+
     flows = d.get("flowSpecs", [])
     if flows:
         parts.append(_h2(f"Flow Specs ({len(flows)})"))
@@ -683,6 +790,49 @@ def _render_static_analysis(d: dict) -> str:
                 [[f.get("severity", ""), f.get("detector", ""),
                   _code(f.get("file", "")), str(f.get("line", "")),
                   f.get("description", "")] for f in findings],
+            ))
+
+    # ── Reentrancy Lock Scope ───────────────────────────────────────
+    rls = d.get("reentrancyLockScope", {})
+    if rls and (rls.get("lockType") or rls.get("guarded") or rls.get("unguarded")):
+        parts.append(_h2("Reentrancy Lock Scope"))
+        parts.append(f"**Lock Type:** {rls.get('lockType', 'N/A')}  ")
+        parts.append(f"**Lock Scope:** {rls.get('lockScope', 'N/A')}")
+
+        guarded = rls.get("guarded", [])
+        unguarded = rls.get("unguarded", [])
+        if guarded or unguarded:
+            parts.append(_h3("Function Coverage"))
+            rows = []
+            for fn in guarded:
+                rows.append([_code(fn), "guarded"])
+            for fn in unguarded:
+                rows.append([_code(fn), "**UNGUARDED**"])
+            parts.append(_table(["Function", "Status"], rows))
+
+        conflicts = rls.get("sharedStateConflicts", [])
+        if conflicts:
+            parts.append(_h3("Shared State Conflicts"))
+            parts.append(_table(
+                ["Slot", "Guarded Writers", "Unguarded Writers", "Risk", "Note"],
+                [[c.get("slot", ""),
+                  ", ".join(c.get("guardedWriters", [])),
+                  ", ".join(c.get("unguardedWriters", [])),
+                  c.get("risk", ""),
+                  c.get("note", "")] for c in conflicts],
+            ))
+
+        gaps = rls.get("crossContractGaps", [])
+        if gaps:
+            parts.append(_h3("Cross-Contract Gaps"))
+            parts.append(_table(
+                ["Contract A", "Contract B", "Shared State", "Lock Shared", "Risk", "Note"],
+                [[g.get("contractA", ""),
+                  g.get("contractB", ""),
+                  g.get("sharedState", ""),
+                  str(g.get("lockShared", False)),
+                  g.get("risk", ""),
+                  g.get("note", "")] for g in gaps],
             ))
 
     parts.append(_notes(d))
