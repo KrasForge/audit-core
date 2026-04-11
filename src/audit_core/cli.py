@@ -2259,6 +2259,102 @@ def _cmd_review_workspace(args: argparse.Namespace) -> None:
     _emit(out_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
+# ── Phase 4C — Manual Findings Collection (Human-in-the-Loop) ───────────
+
+
+def _cmd_add_finding(args: argparse.Namespace) -> None:
+    from audit_core.phases.p4_manual_review.manual_findings import add_finding
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p4 = output_dir / "p4_manual_review"
+    result = add_finding(
+        p4,
+        lane=args.lane,
+        status=args.status,
+        severity=args.severity,
+        title=args.title,
+        file=args.file,
+        line=args.line,
+        description=args.description,
+        riskCluster=args.risk_cluster,
+        attackObjective=args.attack_objective,
+        hypothesis=args.hypothesis,
+        needsPoc=args.needs_poc,
+        needsFuzz=args.needs_fuzz,
+        needsFormal=args.needs_formal,
+        finding_id=args.finding_id,
+    )
+    _emit(p4 / "findings.json", result.to_dict())
+
+
+def _cmd_add_suspicious_site(args: argparse.Namespace) -> None:
+    from audit_core.phases.p4_manual_review.manual_findings import (
+        add_suspicious_site,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p4 = output_dir / "p4_manual_review"
+    result = add_suspicious_site(
+        p4,
+        file=args.file,
+        function=args.function,
+        reason=args.reason,
+        lane=args.lane,
+        severity=args.severity,
+        hypothesis=args.hypothesis,
+        riskCluster=args.risk_cluster,
+    )
+    _emit(p4 / "suspicious-sites.json", result.to_dict())
+
+
+def _cmd_promote_candidate(args: argparse.Namespace) -> None:
+    from audit_core.phases.p4_manual_review.manual_findings import (
+        promote_to_exploit_candidate,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p4 = output_dir / "p4_manual_review"
+    result = promote_to_exploit_candidate(
+        p4,
+        findingId=args.finding_id,
+        lane=args.lane,
+        title=args.title,
+        severity=args.severity,
+        attackPath=args.attack_path,
+        readyForPoc=args.ready_for_poc,
+    )
+    _emit(p4 / "exploit-candidates.json", result.to_dict())
+
+
+def _cmd_add_untested_invariant(args: argparse.Namespace) -> None:
+    from audit_core.phases.p4_manual_review.manual_findings import (
+        add_untested_invariant,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p4 = output_dir / "p4_manual_review"
+    result = add_untested_invariant(
+        p4,
+        description=args.description,
+        category=args.category,
+        source=args.source,
+        invariant_id=args.invariant_id,
+    )
+    _emit(p4 / "untested-invariants.json", result.to_dict())
+
+
 def _cmd_remediation_check(args: argparse.Namespace) -> None:
     from audit_core.phases.p9_remediation.automated_remediation import (
         run_automated_remediation,
@@ -3358,6 +3454,89 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_rws.set_defaults(func=_cmd_review_workspace)
+
+    # ── 4C add-finding ───────────────────────────────────────────────
+    p_af = sub.add_parser(
+        "add-finding",
+        aliases=["adf"],
+        help="Phase 4C — record a manual review finding → findings.json",
+    )
+    p_af.add_argument("repo", type=Path, help="Path to the target repository")
+    p_af.add_argument("--title", type=str, required=True)
+    p_af.add_argument("--severity", type=str, required=True)
+    p_af.add_argument("--description", type=str, required=True)
+    p_af.add_argument("--file", type=str, default="")
+    p_af.add_argument("--line", type=int, default=0)
+    p_af.add_argument("--lane", type=str, default="")
+    p_af.add_argument("--status", type=str, default="open")
+    p_af.add_argument("--risk-cluster", type=str, default="", dest="risk_cluster")
+    p_af.add_argument("--attack-objective", type=int, default=0, dest="attack_objective")
+    p_af.add_argument("--hypothesis", type=str, default="")
+    p_af.add_argument("--needs-poc", action="store_true", dest="needs_poc")
+    p_af.add_argument("--needs-fuzz", action="store_true", dest="needs_fuzz")
+    p_af.add_argument("--needs-formal", action="store_true", dest="needs_formal")
+    p_af.add_argument("--finding-id", type=str, default="", dest="finding_id")
+    p_af.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_af.set_defaults(func=_cmd_add_finding)
+
+    # ── 4C add-suspicious-site ───────────────────────────────────────
+    p_ss = sub.add_parser(
+        "add-suspicious-site",
+        aliases=["ass"],
+        help="Phase 4C — record a suspicious code site → suspicious-sites.json",
+    )
+    p_ss.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ss.add_argument("--file", type=str, required=True)
+    p_ss.add_argument("--function", type=str, required=True)
+    p_ss.add_argument("--reason", type=str, required=True)
+    p_ss.add_argument("--lane", type=str, default="")
+    p_ss.add_argument("--severity", type=str, default="")
+    p_ss.add_argument("--hypothesis", type=str, default="")
+    p_ss.add_argument("--risk-cluster", type=str, default="", dest="risk_cluster")
+    p_ss.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ss.set_defaults(func=_cmd_add_suspicious_site)
+
+    # ── 4C promote-candidate ─────────────────────────────────────────
+    p_pc = sub.add_parser(
+        "promote-candidate",
+        aliases=["prc"],
+        help="Phase 4C — promote finding to exploit candidate → exploit-candidates.json",
+    )
+    p_pc.add_argument("repo", type=Path, help="Path to the target repository")
+    p_pc.add_argument("--finding-id", type=str, required=True, dest="finding_id")
+    p_pc.add_argument("--title", type=str, required=True)
+    p_pc.add_argument("--severity", type=str, required=True)
+    p_pc.add_argument("--attack-path", type=str, required=True, dest="attack_path")
+    p_pc.add_argument("--lane", type=str, default="")
+    p_pc.add_argument("--ready-for-poc", action="store_true", dest="ready_for_poc")
+    p_pc.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_pc.set_defaults(func=_cmd_promote_candidate)
+
+    # ── 4C add-untested-invariant ────────────────────────────────────
+    p_ui = sub.add_parser(
+        "add-untested-invariant",
+        aliases=["aui"],
+        help="Phase 4C — record untested invariant → untested-invariants.json",
+    )
+    p_ui.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ui.add_argument("--description", type=str, required=True)
+    p_ui.add_argument("--category", type=str, default="")
+    p_ui.add_argument("--source", type=str, default="")
+    p_ui.add_argument("--invariant-id", type=str, default="", dest="invariant_id")
+    p_ui.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ui.set_defaults(func=_cmd_add_untested_invariant)
 
     # ── 9A remediation-check ─────────────────────────────────────────
     p_rc = sub.add_parser(

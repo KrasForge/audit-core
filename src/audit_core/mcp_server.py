@@ -937,6 +937,164 @@ async def review_workspace(
     return await _write_and_return(p4 / "review-workspace.json", result.to_dict(), ctx)
 
 
+# ── Phase 4C Tools (Human-in-the-Loop Findings Collection) ────────────
+
+
+@mcp.tool()
+async def add_finding(
+    repo: str,
+    title: str,
+    severity: str,
+    description: str,
+    file: str = "",
+    line: int = 0,
+    lane: str = "",
+    status: str = "open",
+    riskCluster: str = "",
+    attackObjective: int = 0,
+    hypothesis: str = "",
+    needsPoc: bool = False,
+    needsFuzz: bool = False,
+    needsFormal: bool = False,
+    finding_id: str = "",
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 4C — Record a manual review finding → findings.json.
+
+    Call this whenever you identify a vulnerability during manual review.
+    Auto-generates an ID (F-001, F-002, …) unless finding_id is provided.
+    """
+    from audit_core.phases.p4_manual_review.manual_findings import (
+        add_finding as _add_finding,
+    )
+
+    _, o = _resolve(repo, output_dir)
+    p4 = o / "p4_manual_review"
+    result = _add_finding(
+        p4,
+        lane=lane,
+        status=status,
+        severity=severity,
+        title=title,
+        file=file,
+        line=line,
+        description=description,
+        riskCluster=riskCluster,
+        attackObjective=attackObjective,
+        hypothesis=hypothesis,
+        needsPoc=needsPoc,
+        needsFuzz=needsFuzz,
+        needsFormal=needsFormal,
+        finding_id=finding_id,
+    )
+    return await _write_and_return(p4 / "findings.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
+async def add_suspicious_site(
+    repo: str,
+    file: str,
+    function: str,
+    reason: str,
+    lane: str = "",
+    severity: str = "",
+    hypothesis: str = "",
+    riskCluster: str = "",
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 4C — Record a suspicious code site → suspicious-sites.json.
+
+    Use when a code location is flagged but not yet a confirmed finding.
+    These feed into Phase 5 fuzz and formal-verification targets.
+    """
+    from audit_core.phases.p4_manual_review.manual_findings import (
+        add_suspicious_site as _add_suspicious_site,
+    )
+
+    _, o = _resolve(repo, output_dir)
+    p4 = o / "p4_manual_review"
+    result = _add_suspicious_site(
+        p4,
+        file=file,
+        function=function,
+        reason=reason,
+        lane=lane,
+        severity=severity,
+        hypothesis=hypothesis,
+        riskCluster=riskCluster,
+    )
+    return await _write_and_return(p4 / "suspicious-sites.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
+async def promote_to_exploit_candidate(
+    repo: str,
+    findingId: str,
+    title: str,
+    severity: str,
+    attackPath: str,
+    lane: str = "",
+    readyForPoc: bool = False,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 4C — Promote a finding to exploit candidate → exploit-candidates.json.
+
+    Marks a finding as ready for Phase 6 PoC construction.
+    """
+    from audit_core.phases.p4_manual_review.manual_findings import (
+        promote_to_exploit_candidate as _promote,
+    )
+
+    _, o = _resolve(repo, output_dir)
+    p4 = o / "p4_manual_review"
+    result = _promote(
+        p4,
+        findingId=findingId,
+        lane=lane,
+        title=title,
+        severity=severity,
+        attackPath=attackPath,
+        readyForPoc=readyForPoc,
+    )
+    return await _write_and_return(p4 / "exploit-candidates.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
+async def add_untested_invariant(
+    repo: str,
+    description: str,
+    category: str = "",
+    source: str = "",
+    invariant_id: str = "",
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 4C — Record an untested invariant → untested-invariants.json.
+
+    Invariants identified during review that were never tested.
+    Hands off to Phase 5 for invariant discovery and fuzzing.
+    """
+    from audit_core.phases.p4_manual_review.manual_findings import (
+        add_untested_invariant as _add_untested,
+    )
+
+    _, o = _resolve(repo, output_dir)
+    p4 = o / "p4_manual_review"
+    result = _add_untested(
+        p4,
+        description=description,
+        category=category,
+        source=source,
+        invariant_id=invariant_id,
+    )
+    return await _write_and_return(
+        p4 / "untested-invariants.json", result.to_dict(), ctx,
+    )
+
+
 # ── Phase 5 Tools ──────────────────────────────────────────────────────
 
 

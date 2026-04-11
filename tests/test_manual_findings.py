@@ -1,0 +1,330 @@
+"""Tests for Phase 4C — Manual Findings Collection."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+
+from audit_core.models import (
+    Finding,
+    ManualFindings,
+    ReviewExploitCandidate,
+    ReviewExploitCandidates,
+    SuspiciousSite,
+    SuspiciousSites,
+    UntestedInvariant,
+    UntestedInvariants,
+)
+from audit_core.phases.p4_manual_review.manual_findings import (
+    add_finding,
+    add_suspicious_site,
+    add_untested_invariant,
+    promote_to_exploit_candidate,
+)
+
+
+# ── model defaults ──────────────────────────────────────────────────────
+
+
+def test_finding_defaults() -> None:
+    f = Finding()
+    assert f.id == ""
+    assert f.lane == ""
+    assert f.status == ""
+    assert f.severity == ""
+    assert f.title == ""
+    assert f.file == ""
+    assert f.line == 0
+    assert f.description == ""
+    assert f.riskCluster == ""
+    assert f.attackObjective == 0
+    assert f.hypothesis == ""
+    assert f.needsPoc is False
+    assert f.needsFuzz is False
+    assert f.needsFormal is False
+
+
+def test_manual_findings_defaults() -> None:
+    mf = ManualFindings()
+    assert mf.findings == []
+    assert mf.notes == ""
+
+
+def test_manual_findings_to_dict() -> None:
+    mf = ManualFindings(
+        findings=[Finding(id="F-001", title="test")],
+        notes="note",
+    )
+    d = mf.to_dict()
+    assert d["notes"] == "note"
+    assert len(d["findings"]) == 1
+    assert d["findings"][0]["id"] == "F-001"
+
+
+def test_suspicious_site_defaults() -> None:
+    s = SuspiciousSite()
+    assert s.file == ""
+    assert s.function == ""
+    assert s.reason == ""
+    assert s.lane == ""
+    assert s.severity == ""
+    assert s.hypothesis == ""
+    assert s.riskCluster == ""
+
+
+def test_suspicious_sites_to_dict() -> None:
+    ss = SuspiciousSites(
+        sites=[SuspiciousSite(file="a.sol", function="f")],
+    )
+    d = ss.to_dict()
+    assert len(d["sites"]) == 1
+    assert d["sites"][0]["file"] == "a.sol"
+
+
+def test_review_exploit_candidate_defaults() -> None:
+    c = ReviewExploitCandidate()
+    assert c.findingId == ""
+    assert c.lane == ""
+    assert c.title == ""
+    assert c.severity == ""
+    assert c.attackPath == ""
+    assert c.readyForPoc is False
+
+
+def test_review_exploit_candidates_to_dict() -> None:
+    rc = ReviewExploitCandidates(
+        candidates=[ReviewExploitCandidate(findingId="F-001", title="test")],
+    )
+    d = rc.to_dict()
+    assert len(d["candidates"]) == 1
+    assert d["candidates"][0]["findingId"] == "F-001"
+
+
+def test_untested_invariant_defaults() -> None:
+    i = UntestedInvariant()
+    assert i.id == ""
+    assert i.description == ""
+    assert i.category == ""
+    assert i.source == ""
+
+
+def test_untested_invariants_to_dict() -> None:
+    ui = UntestedInvariants(
+        invariants=[UntestedInvariant(id="UI-001", description="x")],
+    )
+    d = ui.to_dict()
+    assert len(d["invariants"]) == 1
+    assert d["invariants"][0]["id"] == "UI-001"
+
+
+# ── add_finding ─────────────────────────────────────────────────────────
+
+
+def test_add_finding_creates_file(tmp_path: Path) -> None:
+    result = add_finding(
+        tmp_path,
+        title="Reentrancy in withdraw",
+        severity="High",
+        description="No CEI pattern in withdraw()",
+        file="src/Vault.sol",
+        line=42,
+        lane="4.1",
+    )
+    assert len(result.findings) == 1
+    assert result.findings[0].id == "F-001"
+    assert result.findings[0].title == "Reentrancy in withdraw"
+    assert (tmp_path / "findings.json").exists()
+
+    # Verify file roundtrips.
+    raw = json.loads((tmp_path / "findings.json").read_text())
+    assert raw["findings"][0]["severity"] == "High"
+
+
+def test_add_finding_auto_increments_id(tmp_path: Path) -> None:
+    add_finding(tmp_path, title="First", severity="Low", description="A")
+    result = add_finding(tmp_path, title="Second", severity="Medium", description="B")
+    assert len(result.findings) == 2
+    assert result.findings[0].id == "F-001"
+    assert result.findings[1].id == "F-002"
+
+
+def test_add_finding_custom_id(tmp_path: Path) -> None:
+    result = add_finding(
+        tmp_path,
+        title="Custom",
+        severity="High",
+        description="desc",
+        finding_id="CUSTOM-01",
+    )
+    assert result.findings[0].id == "CUSTOM-01"
+
+
+def test_add_finding_preserves_existing(tmp_path: Path) -> None:
+    # Pre-populate.
+    (tmp_path / "findings.json").write_text(json.dumps({
+        "findings": [
+            {"id": "F-001", "title": "Existing", "severity": "High",
+             "description": "old", "lane": "", "status": "open", "file": "",
+             "line": 0, "riskCluster": "", "attackObjective": 0,
+             "hypothesis": "", "needsPoc": False, "needsFuzz": False,
+             "needsFormal": False}
+        ],
+        "notes": "keep me",
+    }))
+    result = add_finding(tmp_path, title="New", severity="Low", description="new")
+    assert len(result.findings) == 2
+    assert result.findings[0].title == "Existing"
+    assert result.findings[1].id == "F-002"
+    assert result.notes == "keep me"
+
+
+# ── add_suspicious_site ─────────────────────────────────────────────────
+
+
+def test_add_suspicious_site_creates_file(tmp_path: Path) -> None:
+    result = add_suspicious_site(
+        tmp_path,
+        file="src/Token.sol",
+        function="transfer",
+        reason="Unchecked return value",
+    )
+    assert len(result.sites) == 1
+    assert result.sites[0].file == "src/Token.sol"
+    assert (tmp_path / "suspicious-sites.json").exists()
+
+
+def test_add_suspicious_site_appends(tmp_path: Path) -> None:
+    add_suspicious_site(tmp_path, file="a.sol", function="f1", reason="r1")
+    result = add_suspicious_site(tmp_path, file="b.sol", function="f2", reason="r2")
+    assert len(result.sites) == 2
+
+
+# ── promote_to_exploit_candidate ────────────────────────────────────────
+
+
+def test_promote_creates_file(tmp_path: Path) -> None:
+    result = promote_to_exploit_candidate(
+        tmp_path,
+        findingId="F-001",
+        title="Reentrancy",
+        severity="High",
+        attackPath="call withdraw → reenter → drain",
+    )
+    assert len(result.candidates) == 1
+    assert result.candidates[0].findingId == "F-001"
+    assert (tmp_path / "exploit-candidates.json").exists()
+
+
+def test_promote_appends(tmp_path: Path) -> None:
+    promote_to_exploit_candidate(
+        tmp_path, findingId="F-001", title="A", severity="High", attackPath="p1",
+    )
+    result = promote_to_exploit_candidate(
+        tmp_path, findingId="F-002", title="B", severity="Medium", attackPath="p2",
+    )
+    assert len(result.candidates) == 2
+
+
+# ── add_untested_invariant ──────────────────────────────────────────────
+
+
+def test_add_untested_invariant_creates_file(tmp_path: Path) -> None:
+    result = add_untested_invariant(
+        tmp_path,
+        description="totalAssets >= totalSupply * pricePerShare",
+        category="accounting",
+    )
+    assert len(result.invariants) == 1
+    assert result.invariants[0].id == "UI-001"
+    assert (tmp_path / "untested-invariants.json").exists()
+
+
+def test_add_untested_invariant_auto_increments(tmp_path: Path) -> None:
+    add_untested_invariant(tmp_path, description="inv1")
+    result = add_untested_invariant(tmp_path, description="inv2")
+    assert result.invariants[0].id == "UI-001"
+    assert result.invariants[1].id == "UI-002"
+
+
+def test_add_untested_invariant_custom_id(tmp_path: Path) -> None:
+    result = add_untested_invariant(
+        tmp_path, description="x", invariant_id="MY-001",
+    )
+    assert result.invariants[0].id == "MY-001"
+
+
+# ── MCP tool integration ───────────────────────────────────────────────
+
+
+def test_add_finding_mcp_tool(tmp_path: Path) -> None:
+    from audit_core.mcp_server import mcp
+
+    loop = asyncio.new_event_loop()
+    result = loop.run_until_complete(
+        mcp.call_tool("add_finding", {
+            "repo": str(tmp_path),
+            "title": "MCP finding",
+            "severity": "High",
+            "description": "From MCP",
+        }),
+    )
+    loop.close()
+    data = json.loads(result[0].text)
+    assert len(data["findings"]) == 1
+    assert data["findings"][0]["id"] == "F-001"
+    assert (tmp_path / "audit-output" / "p4_manual_review" / "findings.json").exists()
+
+
+def test_add_suspicious_site_mcp_tool(tmp_path: Path) -> None:
+    from audit_core.mcp_server import mcp
+
+    loop = asyncio.new_event_loop()
+    result = loop.run_until_complete(
+        mcp.call_tool("add_suspicious_site", {
+            "repo": str(tmp_path),
+            "file": "Vault.sol",
+            "function": "withdraw",
+            "reason": "No reentrancy guard",
+        }),
+    )
+    loop.close()
+    data = json.loads(result[0].text)
+    assert len(data["sites"]) == 1
+    assert (tmp_path / "audit-output" / "p4_manual_review" / "suspicious-sites.json").exists()
+
+
+def test_promote_to_exploit_candidate_mcp_tool(tmp_path: Path) -> None:
+    from audit_core.mcp_server import mcp
+
+    loop = asyncio.new_event_loop()
+    result = loop.run_until_complete(
+        mcp.call_tool("promote_to_exploit_candidate", {
+            "repo": str(tmp_path),
+            "findingId": "F-001",
+            "title": "Reentrancy",
+            "severity": "High",
+            "attackPath": "call → reenter → drain",
+        }),
+    )
+    loop.close()
+    data = json.loads(result[0].text)
+    assert len(data["candidates"]) == 1
+    assert (tmp_path / "audit-output" / "p4_manual_review" / "exploit-candidates.json").exists()
+
+
+def test_add_untested_invariant_mcp_tool(tmp_path: Path) -> None:
+    from audit_core.mcp_server import mcp
+
+    loop = asyncio.new_event_loop()
+    result = loop.run_until_complete(
+        mcp.call_tool("add_untested_invariant", {
+            "repo": str(tmp_path),
+            "description": "totalAssets >= totalDebt",
+        }),
+    )
+    loop.close()
+    data = json.loads(result[0].text)
+    assert len(data["invariants"]) == 1
+    assert data["invariants"][0]["id"] == "UI-001"
+    assert (tmp_path / "audit-output" / "p4_manual_review" / "untested-invariants.json").exists()

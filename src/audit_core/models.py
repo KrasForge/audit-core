@@ -2095,6 +2095,89 @@ class ReviewWorkspace:
         return asdict(self)
 
 
+# ── Phase 4C — Manual Findings Collection ────────────────────────────────
+
+
+@dataclass
+class Finding:
+    id: str = ""
+    lane: str = ""
+    status: str = ""
+    severity: str = ""
+    title: str = ""
+    file: str = ""
+    line: int = 0
+    description: str = ""
+    riskCluster: str = ""
+    attackObjective: int = 0
+    hypothesis: str = ""
+    needsPoc: bool = False
+    needsFuzz: bool = False
+    needsFormal: bool = False
+
+
+@dataclass
+class ManualFindings:
+    findings: list[Finding] = field(default_factory=list)
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class SuspiciousSite:
+    file: str = ""
+    function: str = ""
+    reason: str = ""
+    lane: str = ""
+    severity: str = ""
+    hypothesis: str = ""
+    riskCluster: str = ""
+
+
+@dataclass
+class SuspiciousSites:
+    sites: list[SuspiciousSite] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class ReviewExploitCandidate:
+    findingId: str = ""
+    lane: str = ""
+    title: str = ""
+    severity: str = ""
+    attackPath: str = ""
+    readyForPoc: bool = False
+
+
+@dataclass
+class ReviewExploitCandidates:
+    candidates: list[ReviewExploitCandidate] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class UntestedInvariant:
+    id: str = ""
+    description: str = ""
+    category: str = ""
+    source: str = ""
+
+
+@dataclass
+class UntestedInvariants:
+    invariants: list[UntestedInvariant] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
 # ── Phase 9A — Automated Remediation Prep ────────────────────────────────
 
 

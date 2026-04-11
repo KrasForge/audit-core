@@ -1568,6 +1568,88 @@ def _render_remediation(d: dict) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Phase 4C
+# ---------------------------------------------------------------------------
+
+def _render_findings(d: dict) -> str:
+    parts: list[str] = [_h1("Findings")]
+    findings = d.get("findings", [])
+    if findings:
+        parts.append(_table(
+            ["ID", "Severity", "Title", "File", "Line", "Lane", "Status"],
+            [[f.get("id", ""), f.get("severity", ""), f.get("title", ""),
+              _code(f.get("file", "")), str(f.get("line", "")),
+              f.get("lane", ""), f.get("status", "")] for f in findings],
+        ))
+        for f in findings:
+            parts.append(f"\n### {f.get('id', '')} — {f.get('title', '')}\n")
+            parts.append(f"**Severity:** {f.get('severity', '')} | "
+                         f"**Lane:** {f.get('lane', '')} | "
+                         f"**Status:** {f.get('status', '')}")
+            if f.get("file"):
+                parts.append(f"**Location:** {_code(f['file'])}:{f.get('line', 0)}")
+            if f.get("description"):
+                parts.append(f"\n{f['description']}")
+            flags = []
+            if f.get("needsPoc"):
+                flags.append("PoC")
+            if f.get("needsFuzz"):
+                flags.append("Fuzz")
+            if f.get("needsFormal"):
+                flags.append("Formal")
+            if flags:
+                parts.append(f"\n**Needs:** {', '.join(flags)}")
+    else:
+        parts.append("_No findings recorded yet._")
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
+def _render_suspicious_sites(d: dict) -> str:
+    parts: list[str] = [_h1("Suspicious Sites")]
+    sites = d.get("sites", [])
+    if sites:
+        parts.append(_table(
+            ["File", "Function", "Reason", "Lane", "Severity"],
+            [[_code(s.get("file", "")), _code(s.get("function", "")),
+              s.get("reason", ""), s.get("lane", ""),
+              s.get("severity", "")] for s in sites],
+        ))
+    else:
+        parts.append("_No suspicious sites recorded yet._")
+    return "\n".join(parts)
+
+
+def _render_exploit_candidates(d: dict) -> str:
+    parts: list[str] = [_h1("Exploit Candidates")]
+    cands = d.get("candidates", [])
+    if cands:
+        parts.append(_table(
+            ["Finding", "Title", "Severity", "Attack Path", "Ready"],
+            [[c.get("findingId", ""), c.get("title", ""),
+              c.get("severity", ""), c.get("attackPath", ""),
+              "Yes" if c.get("readyForPoc") else "No"] for c in cands],
+        ))
+    else:
+        parts.append("_No exploit candidates yet._")
+    return "\n".join(parts)
+
+
+def _render_untested_invariants(d: dict) -> str:
+    parts: list[str] = [_h1("Untested Invariants")]
+    invs = d.get("invariants", [])
+    if invs:
+        parts.append(_table(
+            ["ID", "Description", "Category", "Source"],
+            [[i.get("id", ""), i.get("description", ""),
+              i.get("category", ""), i.get("source", "")] for i in invs],
+        ))
+    else:
+        parts.append("_No untested invariants recorded yet._")
+    return "\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
 # Renderer registry
 # ---------------------------------------------------------------------------
 
@@ -1595,6 +1677,10 @@ _RENDERERS: dict[str, object] = {
     # Phase 4
     "review-prep.json": _render_review_prep,
     "review-workspace.json": _render_review_workspace,
+    "findings.json": _render_findings,
+    "suspicious-sites.json": _render_suspicious_sites,
+    "exploit-candidates.json": _render_exploit_candidates,
+    "untested-invariants.json": _render_untested_invariants,
     # Phase 5
     "test-prep.json": _render_test_prep,
     "test-workspace.json": _render_test_workspace,
