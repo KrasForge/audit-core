@@ -352,6 +352,193 @@ def run_forge_flatten(
     return entries
 
 
+# ── Soroban / Rust architecture visualization ──────────────────────────────
+
+_RS_SOURCE_DIRS = ("src", "contracts", "crates", "programs")
+_RS_FN_DEF = re.compile(r"\bpub\s+fn\s+(\w+)")
+_RS_INVOKE_CONTRACT = re.compile(r"\binvoke_contract\b")
+_RS_IMPL_BLOCK = re.compile(r"impl\s+(\w+)")
+_RS_USE_IMPORT = re.compile(r"use\s+([\w:]+)")
+_RS_TRAIT_DEF = re.compile(r"\btrait\s+(\w+)")
+
+
+def _find_rs_source_root(repo: Path) -> Path:
+    for d in _RS_SOURCE_DIRS:
+        candidate = repo / d
+        if candidate.is_dir() and any(candidate.rglob("*.rs")):
+            return candidate
+    return repo
+
+
+def _collect_rs_source_files_viz(repo: Path) -> list[Path]:
+    root = _find_rs_source_root(repo)
+    files: list[Path] = []
+    for rs in root.rglob("*.rs"):
+        parts = rs.relative_to(repo).parts
+        if "target" in parts:
+            continue
+        if any(p in ("test", "tests") for p in parts):
+            continue
+        files.append(rs)
+    return sorted(files)
+
+
+def _generate_soroban_mermaid_call_graph(repo: Path, files: list[Path]) -> str:
+    """Generate a Mermaid flowchart from Rust pub fn definitions & cross-contract calls."""
+    lines = ["flowchart TD"]
+    modules: dict[str, list[str]] = {}
+
+    for fpath in files:
+        try:
+            text = fpath.read_text(errors="replace")
+        except OSError:
+            continue
+        try:
+            rel = str(fpath.relative_to(repo))
+        except ValueError:
+            rel = fpath.name
+
+        mod_name = fpath.stem
+        fns = _RS_FN_DEF.findall(text)
+        if fns:
+            modules[mod_name] = fns
+
+        # Cross-contract call edges
+        if _RS_INVOKE_CONTRACT.search(text):
+            for fn_name in fns:
+                lines.append(f"    {mod_name}_{fn_name}[{mod_name}::{fn_name}] --> ext_invoke[invoke_contract]")
+
+    for mod, fns in modules.items():
+        for fn_name in fns:
+            node_id = f"{mod}_{fn_name}"
+            lines.append(f"    {node_id}[{mod}::{fn_name}]")
+
+    return "\n".join(lines) if len(lines) > 1 else ""
+
+
+def _generate_soroban_mermaid_trait_diagram(repo: Path, files: list[Path]) -> str:
+    """Generate a Mermaid class diagram showing impl/trait relationships."""
+    lines = ["classDiagram"]
+    impls: list[tuple[str, str]] = []  # (struct, file)
+    traits: list[tuple[str, str]] = []  # (trait, file)
+
+    for fpath in files:
+        try:
+            text = fpath.read_text(errors="replace")
+        except OSError:
+            continue
+        mod_name = fpath.stem
+
+        for m in _RS_IMPL_BLOCK.finditer(text):
+            impls.append((m.group(1), mod_name))
+
+        for m in _RS_TRAIT_DEF.finditer(text):
+            traits.append((m.group(1), mod_name))
+
+    for trait_name, _mod in traits:
+        lines.append(f"    class {trait_name} {{ <<trait>> }}")
+
+    for impl_name, mod in impls:
+        lines.append(f"    class {impl_name}")
+
+    return "\n".join(lines) if len(lines) > 1 else ""
+
+
+def _run_soroban_arch_viz(
+    repo: Path,
+    scope: dict,
+    environment: dict,
+    existing_viz: dict,
+    *,
+    output_dir: Path | None = None,
+    skip_tools: bool = False,
+) -> Visualizations:
+    """Source-level architecture visualization for Soroban/Rust projects."""
+    _log("soroban source-level architecture visualization")
+
+    source_root = _find_rs_source_root(repo)
+    _log(f"source root: {source_root}")
+
+    viz_dir = output_dir / "visualizations" if output_dir else repo / "visualizations"
+    viz_dir.mkdir(parents=True, exist_ok=True)
+
+    call_graphs: list[VisualizationEntry] = []
+    inheritance_graphs: list[VisualizationEntry] = []
+    sequence_diagrams: list[VisualizationEntry] = []
+
+    rs_files = _collect_rs_source_files_viz(repo)
+    _log(f"found {len(rs_files)} Rust source files")
+
+    # Mermaid call graph from source parsing
+    mermaid_cg = _generate_soroban_mermaid_call_graph(repo, rs_files)
+    if mermaid_cg:
+        out_path = viz_dir / "soroban-call-graph.mmd"
+        out_path.write_text(mermaid_cg)
+        call_graphs.append(VisualizationEntry(
+            tool="source-parse",
+            scope="all-contracts",
+            path=str(out_path.relative_to(repo) if output_dir else out_path),
+            format="mermaid",
+        ))
+        _log("generated Mermaid call graph")
+
+    # Mermaid trait/impl diagram
+    mermaid_td = _generate_soroban_mermaid_trait_diagram(repo, rs_files)
+    if mermaid_td:
+        out_path = viz_dir / "soroban-trait-diagram.mmd"
+        out_path.write_text(mermaid_td)
+        inheritance_graphs.append(VisualizationEntry(
+            tool="source-parse",
+            scope="all-contracts",
+            path=str(out_path.relative_to(repo) if output_dir else out_path),
+            format="mermaid",
+        ))
+        _log("generated Mermaid trait diagram")
+
+    # cargo-call-stack (optional)
+    if not skip_tools and which("cargo-call-stack"):
+        _log("running cargo-call-stack")
+        result = run(
+            ["cargo-call-stack", "--all-targets"],
+            cwd=repo, timeout=120,
+        )
+        raw = (result.stdout or "") + (result.stderr or "")
+        save_raw(output_dir, "cargo-call-stack", raw)
+        if result.returncode == 0 and result.stdout:
+            out_path = viz_dir / "cargo-call-stack.dot"
+            out_path.write_text(result.stdout)
+            call_graphs.append(VisualizationEntry(
+                tool="cargo-call-stack",
+                scope="all-targets",
+                path=str(out_path.relative_to(repo) if output_dir else out_path),
+                format="dot",
+            ))
+            _log("cargo-call-stack: generated DOT call graph")
+
+    result = Visualizations(
+        callGraphs=call_graphs,
+        inheritanceGraphs=inheritance_graphs,
+        sequenceDiagrams=sequence_diagrams,
+        flattenedFiles=[],
+    )
+
+    if existing_viz and existing_viz.get("notes"):
+        result.notes = existing_viz["notes"]
+
+    lines = [
+        "=== Phase 1.7.1 — Soroban Architecture Visualization ===",
+        "",
+        f"Source root: {source_root}",
+        f"Rust files scanned: {len(rs_files)}",
+        f"Call graphs generated: {len(call_graphs)}",
+        f"Trait diagrams generated: {len(inheritance_graphs)}",
+    ]
+    save_raw(output_dir, "source-level-arch-viz", "\n".join(lines))
+
+    _log("done")
+    return result
+
+
 # ── orchestrator ────────────────────────────────────────────────────────────
 
 def run_source_level_arch_viz(
@@ -370,6 +557,14 @@ def run_source_level_arch_viz(
     graphs, and sequence diagrams populated from available tools.
     """
     _log("starting source-level architecture visualization")
+
+    # Soroban dispatch
+    framework = environment.get("framework", "")
+    if framework == "soroban":
+        return _run_soroban_arch_viz(
+            repo, scope, environment, existing_viz,
+            output_dir=output_dir, skip_tools=skip_tools,
+        )
 
     source_root = find_source_root(repo, environment)
     _log(f"source root: {source_root}")

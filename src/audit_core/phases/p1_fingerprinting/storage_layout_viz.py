@@ -10,6 +10,7 @@ maps that reveal slot assignments, gap arrays, and upgrade-safety status.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from audit_core.models import StorageMapEntry, Visualizations
@@ -250,6 +251,153 @@ def run_slither_storage_order(
     return None
 
 
+# ── Soroban / Rust storage scanning ───────────────────────────────────────
+
+_RS_SOURCE_DIRS = ("src", "contracts", "crates", "programs")
+
+_RS_PERSISTENT = re.compile(r"\.persistent\(\)")
+_RS_TEMPORARY = re.compile(r"\.temporary\(\)")
+_RS_INSTANCE = re.compile(r"\.instance\(\)")
+_RS_STORAGE_GET = re.compile(r"\.get\s*[:<]")
+_RS_STORAGE_SET = re.compile(r"\.set\s*\(")
+_RS_STORAGE_HAS = re.compile(r"\.has\s*\(")
+_RS_STORAGE_REMOVE = re.compile(r"\.(remove|bump)\s*\(")
+_RS_STORAGE_EXTEND_TTL = re.compile(r"\.extend_ttl\s*\(")
+_RS_DATAKEY_ENUM = re.compile(
+    r"enum\s+(\w*[Kk]ey\w*)\s*\{([^}]*)\}", re.DOTALL
+)
+
+
+def _find_rs_source_root_storage(repo: Path) -> Path:
+    for d in _RS_SOURCE_DIRS:
+        candidate = repo / d
+        if candidate.is_dir() and any(candidate.rglob("*.rs")):
+            return candidate
+    return repo
+
+
+def _run_soroban_storage_viz(
+    repo: Path,
+    scope: dict,
+    environment: dict,
+    existing_viz: dict,
+    *,
+    output_dir: Path | None = None,
+) -> Visualizations:
+    """Storage layout visualization for Soroban/Rust projects.
+
+    Scans for persistent/temporary/instance storage usage and DataKey enums.
+    """
+    _log("soroban storage layout visualization")
+
+    source_root = _find_rs_source_root_storage(repo)
+    _log(f"source root: {source_root}")
+
+    viz_dir = output_dir / "visualizations" if output_dir else repo / "visualizations"
+    viz_dir.mkdir(parents=True, exist_ok=True)
+
+    storage_maps: list[StorageMapEntry] = []
+
+    # Scan all .rs files
+    rs_files: list[Path] = []
+    for rs in source_root.rglob("*.rs"):
+        parts = rs.relative_to(repo).parts
+        if "target" in parts:
+            continue
+        rs_files.append(rs)
+
+    persistent_files: list[str] = []
+    temporary_files: list[str] = []
+    instance_files: list[str] = []
+    data_keys: dict[str, list[str]] = {}
+
+    for fpath in rs_files:
+        try:
+            text = fpath.read_text(errors="replace")
+        except OSError:
+            continue
+        try:
+            rel = str(fpath.relative_to(repo))
+        except ValueError:
+            rel = fpath.name
+
+        if _RS_PERSISTENT.search(text):
+            persistent_files.append(rel)
+        if _RS_TEMPORARY.search(text):
+            temporary_files.append(rel)
+        if _RS_INSTANCE.search(text):
+            instance_files.append(rel)
+
+        for m in _RS_DATAKEY_ENUM.finditer(text):
+            enum_name = m.group(1)
+            variants = [
+                v.strip().split("(")[0].strip()
+                for v in m.group(2).split(",")
+                if v.strip() and not v.strip().startswith("//")
+            ]
+            data_keys[f"{rel}::{enum_name}"] = variants
+
+    # Build Mermaid storage diagram
+    mermaid_lines = ["classDiagram"]
+    if persistent_files or temporary_files or instance_files:
+        mermaid_lines.append("    class PersistentStorage {")
+        for f in persistent_files:
+            mermaid_lines.append(f"        +{f}")
+        mermaid_lines.append("    }")
+        mermaid_lines.append("    class TemporaryStorage {")
+        for f in temporary_files:
+            mermaid_lines.append(f"        +{f}")
+        mermaid_lines.append("    }")
+        mermaid_lines.append("    class InstanceStorage {")
+        for f in instance_files:
+            mermaid_lines.append(f"        +{f}")
+        mermaid_lines.append("    }")
+
+    for key_path, variants in data_keys.items():
+        enum_id = key_path.replace("/", "_").replace("::", "_").replace(".", "_")
+        mermaid_lines.append(f"    class {enum_id} {{")
+        for v in variants:
+            mermaid_lines.append(f"        {v}")
+        mermaid_lines.append("    }")
+
+    if len(mermaid_lines) > 1:
+        mermaid_text = "\n".join(mermaid_lines)
+        out_path = viz_dir / "soroban-storage-layout.mmd"
+        out_path.write_text(mermaid_text)
+        storage_maps.append(StorageMapEntry(
+            tool="source-parse",
+            contract="soroban-ledger-storage",
+            format="mermaid",
+            path=str(out_path.relative_to(repo) if output_dir else out_path),
+        ))
+        _log("generated Mermaid storage diagram")
+
+    result = Visualizations(storageMaps=storage_maps)
+
+    if existing_viz:
+        for key in ("callGraphs", "inheritanceGraphs", "sequenceDiagrams", "notes"):
+            val = existing_viz.get(key)
+            if val is not None:
+                setattr(result, key, val)
+
+    lines = [
+        "=== Phase 1.7.2 — Soroban Storage Layout ===",
+        "",
+        f"Source root: {source_root}",
+        f"Persistent storage files: {len(persistent_files)}",
+        f"Temporary storage files: {len(temporary_files)}",
+        f"Instance storage files: {len(instance_files)}",
+        f"DataKey enums found: {len(data_keys)}",
+        "",
+    ]
+    for key_path, variants in data_keys.items():
+        lines.append(f"  {key_path}: {', '.join(variants)}")
+    save_raw(output_dir, "storage-layout-viz", "\n".join(lines))
+
+    _log("done")
+    return result
+
+
 # ── orchestrator ────────────────────────────────────────────────────────────
 
 def run_storage_layout_viz(
@@ -268,6 +416,14 @@ def run_storage_layout_viz(
     Other Visualizations fields are preserved from *existing_viz*.
     """
     _log("starting storage layout visualization")
+
+    # Soroban dispatch
+    framework_env = environment.get("framework", "")
+    if framework_env == "soroban":
+        return _run_soroban_storage_viz(
+            repo, scope, environment, existing_viz,
+            output_dir=output_dir,
+        )
 
     source_root = _find_source_root(repo, environment)
     upgradeable = _is_upgradeable(fingerprint)

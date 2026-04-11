@@ -1,6 +1,8 @@
-# Phase 1 — Fingerprinting
+# Phase 1 — Fingerprinting (Solidity)
 
-Paste the prompt below into VS Code Agent mode to run full fingerprinting on a target repository. Fill in the repo path on the first line.
+Paste the prompt below into VS Code Agent mode to run full fingerprinting on a Solidity target repository. Fill in the repo path on the first line.
+
+> For Soroban/Stellar Rust targets, use [phase-1-fingerprinting-soroban.md](phase-1-fingerprinting-soroban.md) instead.
 
 ---
 

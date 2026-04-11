@@ -1531,6 +1531,261 @@ def _run_slither_call_graph(repo: Path) -> str | None:
     return (r.stdout or "") + "\n" + (r.stderr or "")
 
 
+# ── Soroban / Rust value-flow patterns ─────────────────────────────────────
+
+# Soroban token operations
+SOROBAN_TOKEN_TRANSFER_PATTERN = re.compile(
+    r"\b(transfer|transfer_from|approve|burn|burn_from|mint|mint_to)\s*\(",
+    re.MULTILINE,
+)
+
+SOROBAN_TOKEN_CLIENT_PATTERN = re.compile(
+    r"\b(StellarAssetClient|TokenClient|token::Client)\b",
+)
+
+# Soroban cross-contract calls (value-relevant)
+SOROBAN_INVOKE_PATTERN = re.compile(
+    r"\.invoke\s*\(|env\.invoke_contract\b",
+)
+
+# Soroban value-moving fn names
+SOROBAN_VALUE_FN_PATTERN = re.compile(
+    r"fn\s+(deposit|withdraw|swap|stake|unstake|claim|harvest|liquidate|redeem|mint|burn)\s*\(",
+    re.MULTILINE,
+)
+
+# Soroban fee patterns
+SOROBAN_FEE_PATTERN = re.compile(
+    r"\b(fee|fees|fee_rate|fee_bps|protocol_fee|swap_fee)\b",
+    re.IGNORECASE,
+)
+
+# Soroban accounting patterns
+SOROBAN_ACCOUNTING_PATTERN = re.compile(
+    r"\b(total_supply|total_assets|total_shares|total_staked|balance_of"
+    r"|total_debt|exchange_rate|share_price|price_per_share)\b",
+    re.MULTILINE,
+)
+
+# Soroban rounding / division
+SOROBAN_DIVISION_PATTERN = re.compile(
+    r"(\w+)\s*/\s*(\w+)|checked_div|checked_mul",
+    re.MULTILINE,
+)
+
+# Soroban overflow patterns (Rust's checked/wrapping/saturating math)
+SOROBAN_OVERFLOW_PATTERN = re.compile(
+    r"\b(checked_add|checked_sub|checked_mul|checked_div"
+    r"|wrapping_add|wrapping_sub|wrapping_mul"
+    r"|saturating_add|saturating_sub|saturating_mul"
+    r"|overflowing_add|overflowing_sub)\b",
+)
+
+# Unsafe arithmetic (no checked/wrapping calls in arithmetic-heavy code)
+SOROBAN_UNCHECKED_ARITH_PATTERN = re.compile(
+    r"(\w+)\s*[+\-*/]\s*(\w+)\s*(?:as\s+(?:u64|u128|i64|i128))?",
+)
+
+# Soroban panic/unwrap in value paths (DoS risk)
+SOROBAN_PANIC_VALUE_PATTERN = re.compile(
+    r"\b(panic!|unwrap\(\)|expect\()\b",
+)
+
+# Soroban storage access (value custody indicator)
+SOROBAN_STORAGE_GET_PATTERN = re.compile(
+    r"\.get\s*\(|\.set\s*\(|\.has\s*\(|\.remove\s*\(",
+)
+
+
+@dataclass
+class _RsValueFlowResult:
+    path: str = ""
+    value_functions: list[str] = field(default_factory=list)
+    token_transfers: list[str] = field(default_factory=list)
+    token_client_used: bool = False
+    cross_contract_calls: int = 0
+    fee_vars: list[str] = field(default_factory=list)
+    accounting_vars: list[str] = field(default_factory=list)
+    rounding_sites: list[str] = field(default_factory=list)
+    has_checked_math: bool = False
+    panic_count: int = 0
+    storage_accesses: int = 0
+
+
+def _scan_rs_value_flow(path: Path, rel: str) -> _RsValueFlowResult:
+    """Scan a single Rust/Soroban file for value-flow patterns."""
+    result = _RsValueFlowResult(path=rel)
+    try:
+        text = path.read_text(errors="replace")
+    except OSError:
+        return result
+
+    # Strip test modules
+    text = re.sub(r"#\[cfg\(test\)\]\s*mod\s+\w+\s*\{.*", "", text, flags=re.DOTALL)
+
+    for m in SOROBAN_VALUE_FN_PATTERN.finditer(text):
+        fn = m.group(1)
+        if fn not in result.value_functions:
+            result.value_functions.append(fn)
+
+    for m in SOROBAN_TOKEN_TRANSFER_PATTERN.finditer(text):
+        t = m.group(1)
+        if t not in result.token_transfers:
+            result.token_transfers.append(t)
+
+    result.token_client_used = bool(SOROBAN_TOKEN_CLIENT_PATTERN.search(text))
+    result.cross_contract_calls = len(SOROBAN_INVOKE_PATTERN.findall(text))
+
+    for m in SOROBAN_FEE_PATTERN.finditer(text):
+        v = m.group(1)
+        if v not in result.fee_vars:
+            result.fee_vars.append(v)
+
+    for m in SOROBAN_ACCOUNTING_PATTERN.finditer(text):
+        v = m.group(1)
+        if v not in result.accounting_vars:
+            result.accounting_vars.append(v)
+
+    for m in SOROBAN_DIVISION_PATTERN.finditer(text):
+        site = m.group(0).strip()
+        if site and site not in result.rounding_sites and len(site) < 80:
+            result.rounding_sites.append(site)
+
+    result.has_checked_math = bool(SOROBAN_OVERFLOW_PATTERN.search(text))
+    result.panic_count = len(SOROBAN_PANIC_VALUE_PATTERN.findall(text))
+    result.storage_accesses = len(SOROBAN_STORAGE_GET_PATTERN.findall(text))
+
+    return result
+
+
+def _collect_rs_source_files_vf(repo: Path) -> list[Path]:
+    """Collect source .rs files for value-flow scanning."""
+    all_rs = list(repo.rglob("*.rs"))
+    source_files: list[Path] = []
+    for f in all_rs:
+        parts = f.relative_to(repo).parts
+        if "target" in parts:
+            continue
+        if any(p in ("test", "tests", "mock", "mocks", "examples") for p in parts):
+            continue
+        if f.name.startswith("test_") or f.name == "tests.rs":
+            continue
+        source_files.append(f)
+    return source_files
+
+
+def _run_soroban_value_flow_scan(
+    repo: Path,
+    scope: dict,
+    fingerprint: dict,
+    *,
+    output_dir: Path | None = None,
+) -> ValueFlow:
+    """Execute value-flow scan for Soroban/Rust projects."""
+    source_files = _collect_rs_source_files_vf(repo)
+    in_scope: list[str] = scope.get("inScope", [])
+    out_scope: list[str] = scope.get("outOfScope", [])
+    if in_scope:
+        source_files = [
+            f for f in source_files
+            if any(s in str(f.relative_to(repo)) for s in in_scope)
+        ]
+    if out_scope:
+        source_files = [
+            f for f in source_files
+            if not any(s in str(f.relative_to(repo)) for s in out_scope)
+        ]
+
+    _log(f"scanning {len(source_files)} Rust files for value-flow")
+    rs_results = [_scan_rs_value_flow(f, str(f.relative_to(repo))) for f in source_files]
+
+    # Build value custody
+    direct_custody: list[str] = []
+    external_custody: list[str] = []
+    for r in rs_results:
+        if r.storage_accesses > 0 and r.token_transfers:
+            direct_custody.append(r.path)
+        if r.cross_contract_calls > 0:
+            external_custody.append(r.path)
+
+    value_custody = ValueCustody(
+        direct=_unique(direct_custody),
+        external=_unique(external_custody),
+    )
+
+    # Fee extraction
+    fee_set: list[str] = []
+    for r in rs_results:
+        for fv in r.fee_vars:
+            entry = f"{fv} ({r.path})"
+            if entry not in fee_set:
+                fee_set.append(entry)
+
+    # Accounting model
+    all_acct: list[str] = []
+    for r in rs_results:
+        all_acct.extend(r.accounting_vars)
+    acct_model = "shares-based" if any("share" in v for v in all_acct) else (
+        "balance-tracking" if all_acct else "none detected"
+    )
+
+    # Token surface
+    token_surface = TokenSurface()
+    for r in rs_results:
+        if r.token_client_used:
+            token_surface.erc20s.append(r.path)  # reuse field for Stellar tokens
+
+    # Rounding
+    all_round: list[str] = []
+    has_checked = False
+    for r in rs_results:
+        all_round.extend(r.rounding_sites)
+        if r.has_checked_math:
+            has_checked = True
+
+    rounding = RoundingStrategy(
+        divisionSites=all_round[:20],
+        favorDirection="unknown",
+        consistencyIssues=[
+            "checked math not used uniformly"
+        ] if all_round and not has_checked else [],
+    )
+
+    # Economic params
+    econ = EconomicParams(
+        bpsConstants=[],
+        magicNumbers=[],
+    )
+
+    # Panic risk as part of notes
+    total_panics = sum(r.panic_count for r in rs_results)
+
+    lines = [
+        "=== Soroban Value-Flow Scan ===",
+        f"Files scanned: {len(source_files)}",
+        f"Value functions: {sum(len(r.value_functions) for r in rs_results)}",
+        f"Token transfers: {sum(len(r.token_transfers) for r in rs_results)}",
+        f"Cross-contract calls: {sum(r.cross_contract_calls for r in rs_results)}",
+        f"Fee variables: {len(fee_set)}",
+        f"Accounting model: {acct_model}",
+        f"Rounding sites: {len(all_round)}",
+        f"Checked math used: {has_checked}",
+        f"Panic/unwrap count: {total_panics}",
+    ]
+    save_raw(output_dir, "soroban-value-flow", "\n".join(lines))
+
+    return ValueFlow(
+        valueCustody=value_custody,
+        feeExtractionPoints=fee_set,
+        accountingModel=acct_model,
+        tokenSurface=token_surface,
+        mevExposure=MevExposure(),
+        roundingStrategy=rounding,
+        economicParams=econ,
+        oracleRisks=OracleRisks(),
+    )
+
+
 # ── orchestration ───────────────────────────────────────────────────────────
 
 def run_value_flow_scan(
@@ -1545,6 +1800,14 @@ def run_value_flow_scan(
     """
     Execute Pass 3 Value-Flow Scan and return populated ValueFlow.
     """
+    framework = (environment.get("framework") or "").lower()
+    is_soroban = framework == "soroban"
+
+    if is_soroban:
+        return _run_soroban_value_flow_scan(
+            repo, scope, fingerprint, output_dir=output_dir,
+        )
+
     source_root = _find_source_root(repo)
     _log(f"source root: {source_root.relative_to(repo)}")
 

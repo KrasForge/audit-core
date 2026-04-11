@@ -710,6 +710,156 @@ def _scan_file(path: Path, rel: str) -> _FileScan:
 
     return result
 
+
+# ── Soroban / Rust source helpers & scanner ─────────────────────────────────
+
+_RS_SOURCE_DIRS = ("src", "contracts", "crates", "programs")
+
+
+def _find_rs_source_root(repo: Path) -> Path:
+    for d in _RS_SOURCE_DIRS:
+        candidate = repo / d
+        if candidate.is_dir() and any(candidate.rglob("*.rs")):
+            return candidate
+    return repo
+
+
+def _collect_rs_source_files(repo: Path) -> list[Path]:
+    """Collect source .rs files, excluding tests, target/, and deps."""
+    root = _find_rs_source_root(repo)
+    all_rs = list(root.rglob("*.rs"))
+
+    source_files: list[Path] = []
+    for f in all_rs:
+        parts = f.relative_to(repo).parts
+        if "target" in parts:
+            continue
+        if any(p in ("test", "tests", "mock", "mocks") for p in parts):
+            continue
+        if f.name.startswith("test_") or f.name.endswith("_test.rs"):
+            continue
+        source_files.append(f)
+    return source_files
+
+
+# Soroban regex patterns for fingerprinting questions
+_SOL_FP_CROSS_CONTRACT = re.compile(
+    r"\binvoke_contract\b|\bcross_contract\b|\benv\.invoke_contract\b",
+    re.MULTILINE,
+)
+_SOL_FP_PAUSE = re.compile(
+    r"\bpause\b|\bunpause\b|\bis_paused\b|\bset_paused\b", re.MULTILINE
+)
+_SOL_FP_INIT = re.compile(
+    r"\bfn\s+initialize\b|\bfn\s+init\b|\bfn\s+__constructor\b", re.MULTILINE
+)
+_SOL_FP_MIGRATION = re.compile(
+    r"\bupdate_current_contract_wasm\b|\bmigrate\b|\bfn\s+upgrade\b", re.MULTILINE
+)
+_SOL_FP_TIMESTAMP = re.compile(
+    r"env\.ledger\(\)\.timestamp\(\)|ledger_timestamp|current_timestamp", re.MULTILINE
+)
+_SOL_FP_DEADLINE = re.compile(
+    r"\b(expiry|deadline|expires_at|valid_until|timeout)\b", re.MULTILINE | re.IGNORECASE
+)
+_SOL_FP_SOLVENCY = re.compile(
+    r"\b(total_supply|total_balance|reserve|collateral|balance)\b", re.MULTILINE | re.IGNORECASE
+)
+_SOL_FP_SHARE_ROUNDTRIP = re.compile(
+    r"(deposit.*withdraw|withdraw.*deposit|mint.*burn|burn.*mint)", re.DOTALL
+)
+_SOL_FP_UNWRAP = re.compile(r"\.unwrap\(\)", re.MULTILINE)
+_SOL_FP_EXPECT = re.compile(r"\.expect\(", re.MULTILINE)
+_SOL_FP_INVOKE = re.compile(r"\binvoke_contract\b", re.MULTILINE)
+_SOL_FP_MERKLE = re.compile(r"[Mm]erkle|merkle_root|merkle_proof", re.MULTILINE)
+_SOL_FP_MULTICALL = re.compile(r"\bmulticall\b|\bbatch_execute\b", re.MULTILINE)
+_SOL_FP_REQUIRE_AUTH = re.compile(r"require_auth\b", re.MULTILINE)
+_SOL_FP_LZ_RECEIVE = re.compile(
+    r"\blz_receive\b|\breceive_message\b|\bon_receive\b", re.MULTILINE
+)
+_SOL_FP_SRC_CHAIN_CHECK = re.compile(
+    r"(src_chain|source_chain|origin_chain|src_eid|source_eid)", re.MULTILINE
+)
+_SOL_FP_NONCE_SEQ = re.compile(
+    r"(nonce|sequence_number|msg_nonce|next_nonce)", re.MULTILINE
+)
+_SOL_FP_STAKING = re.compile(
+    r"\b(stake|unstake|staking|staked_balance)\b", re.MULTILINE | re.IGNORECASE
+)
+_SOL_FP_SLASH = re.compile(r"\bslash\b|\bpenalty\b|\bpenalize\b", re.MULTILINE | re.IGNORECASE)
+_SOL_FP_RATE = re.compile(
+    r"\b(exchange_rate|rate_per_share|conversion_rate|price_per_share)\b",
+    re.MULTILINE | re.IGNORECASE,
+)
+_SOL_FP_UPGRADE = re.compile(
+    r"\bupdate_current_contract_wasm\b|\bupgradeable\b|\bset_wasm_hash\b", re.MULTILINE
+)
+
+
+def _scan_rs_file(path: Path, rel: str) -> _FileScan:
+    """Scan a Rust/Soroban source file, populating _FileScan for the builders."""
+    result = _FileScan(path=rel)
+    try:
+        text = path.read_text(errors="replace")
+    except OSError:
+        return result
+
+    # Strip test modules
+    text_no_tests = re.sub(
+        r"#\[cfg\(test\)\]\s*mod\s+\w+\s*\{.*", "", text, flags=re.DOTALL
+    )
+    result.line_count = text_no_tests.count("\n") + 1
+
+    # Q5: Async — cross-contract calls act as async boundary
+    if _SOL_FP_CROSS_CONTRACT.search(text_no_tests):
+        result.async_bridge.append("cross-contract-invoke")
+
+    # Q13: Lifecycle
+    result.has_pause = bool(_SOL_FP_PAUSE.search(text_no_tests))
+    result.has_init = bool(_SOL_FP_INIT.search(text_no_tests))
+    result.has_migration = bool(_SOL_FP_MIGRATION.search(text_no_tests))
+
+    # Q14: Timing
+    result.has_timestamp = bool(_SOL_FP_TIMESTAMP.search(text_no_tests))
+    for m in _SOL_FP_DEADLINE.finditer(text_no_tests):
+        v = m.group(1)
+        if v not in result.deadline_vars:
+            result.deadline_vars.append(v)
+
+    # Q16: Invariants
+    for m in _SOL_FP_SOLVENCY.finditer(text_no_tests):
+        v = m.group(1)
+        if v not in result.solvency_vars:
+            result.solvency_vars.append(v)
+    result.share_roundtrip = bool(_SOL_FP_SHARE_ROUNDTRIP.search(text_no_tests))
+
+    # Q17: Error handling
+    result.unchecked_returns = len(_SOL_FP_UNWRAP.findall(text_no_tests))
+    result.low_level_calls = len(_SOL_FP_INVOKE.findall(text_no_tests))
+
+    # Q18: Encoding
+    result.has_merkle = bool(_SOL_FP_MERKLE.search(text_no_tests))
+    result.has_multicall = bool(_SOL_FP_MULTICALL.search(text_no_tests))
+
+    # Bridge (11.x)
+    result.bridge_has_receiver = bool(_SOL_FP_LZ_RECEIVE.search(text_no_tests))
+    result.bridge_has_src_check = bool(_SOL_FP_SRC_CHAIN_CHECK.search(text_no_tests))
+    result.bridge_has_nonce_seq = bool(_SOL_FP_NONCE_SEQ.search(text_no_tests))
+
+    # Logic (14.x)
+    result.logic_has_staking = bool(_SOL_FP_STAKING.search(text_no_tests))
+    result.logic_has_slash = bool(_SOL_FP_SLASH.search(text_no_tests))
+    result.logic_has_rate_func = bool(_SOL_FP_RATE.search(text_no_tests))
+
+    # Upgrade (7.x)
+    result.proxy_has_upgradeable = bool(_SOL_FP_UPGRADE.search(text_no_tests))
+
+    # Complexity for Q20
+    result.external_calls = len(_SOL_FP_INVOKE.findall(text_no_tests))
+
+    return result
+
+
 # ── Governance & Voting: build governance risks (10.2-10.5) ───────────────
 def build_governance_risks(scans: list[_FileScan]) -> list[EncodingRisk]:
     """Detect governance/voting risks: 10.2-10.5."""
@@ -1580,10 +1730,20 @@ def run_fingerprinting_questions(
     """
     _log("starting fingerprinting questions (20-question synthesis)")
 
-    # Collect and scan source files
-    source_files = _collect_source_files(repo)
-    _log(f"scanning {len(source_files)} source files")
-    scans = [_scan_file(f, str(f.relative_to(repo))) for f in source_files]
+    # Soroban: use Rust source scanner
+    framework = fingerprint.get("framework", "")
+    if not framework:
+        framework = scope.get("target", {}).get("framework", "")
+    is_soroban = "soroban" in framework.lower() if framework else False
+
+    if is_soroban:
+        source_files = _collect_rs_source_files(repo)
+        _log(f"scanning {len(source_files)} Rust source files (Soroban)")
+        scans = [_scan_rs_file(f, str(f.relative_to(repo))) for f in source_files]
+    else:
+        source_files = _collect_source_files(repo)
+        _log(f"scanning {len(source_files)} source files")
+        scans = [_scan_file(f, str(f.relative_to(repo))) for f in source_files]
 
     # Q4: Dependencies (copy from fingerprint)
     fp_deps = fingerprint.get("dependencies", [])
