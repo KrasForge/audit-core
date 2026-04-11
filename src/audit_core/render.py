@@ -151,7 +151,15 @@ def _render_provenance(d: dict) -> str:
     parts.append(f"**Commit:** {_code(d.get('commit', ''))}")
     parts.append(f"**Verified:** {'Yes' if d.get('commitVerified') else 'No'}")
     parts.append(f"**Build Reproducible:** {'Yes' if d.get('buildReproducible') else 'No'}")
-    parts.append(f"**Deployed Bytecode Match:** {'Yes' if d.get('deployedBytecodeMatch') else 'No'}")
+
+    bytecode_match = d.get("deployedBytecodeMatch")
+    notes = d.get("notes", "")
+    if bytecode_match:
+        parts.append("**Deployed Bytecode Match:** Yes")
+    elif "Source-only audit" in notes:
+        parts.append("**Deployed Bytecode Match:** N/A (source-only audit)")
+    else:
+        parts.append("**Deployed Bytecode Match:** No")
 
     subs = d.get("submodules", [])
     if subs:

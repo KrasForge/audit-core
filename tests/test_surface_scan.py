@@ -6,9 +6,11 @@ from pathlib import Path
 
 from audit_core.models import Fingerprint
 from audit_core.phases.p1_fingerprinting.surface_scan import (
+    _classify_rs_files,
     _classify_sol_files,
     _count_nsloc_native,
     _find_source_root,
+    _scan_soroban_content,
     _scan_source_content,
     run_surface_scan,
 )
@@ -164,3 +166,101 @@ def test_run_surface_scan_basic_repo(tmp_path: Path) -> None:
     assert fp.scope.nsloc > 0
     assert "vault-erc4626" in fp.category
     assert isinstance(fp.to_dict(), dict)
+
+
+# ── Soroban / Rust support ─────────────────────────────────────────────────
+
+
+def test_find_source_root_rust(tmp_path: Path) -> None:
+    _write(tmp_path / "contracts" / "endpoint" / "src" / "lib.rs", "pub fn init() {}")
+    assert _find_source_root(tmp_path) == tmp_path / "contracts"
+
+
+def test_classify_rs_files(tmp_path: Path) -> None:
+    _write(tmp_path / "contracts" / "src" / "lib.rs", "pub fn init() {}")
+    _write(tmp_path / "contracts" / "src" / "storage.rs", "pub mod s;")
+    _write(tmp_path / "contracts" / "tests" / "test_lib.rs", "fn test_it() {}")
+    _write(tmp_path / "target" / "release" / "build.rs", "fn main() {}")
+
+    src, test, dep = _classify_rs_files(tmp_path, tmp_path / "contracts")
+    assert len(src) == 2
+    assert len(test) == 1
+    assert len(dep) == 1  # target/ file
+
+
+def test_scan_soroban_token_category(tmp_path: Path) -> None:
+    rs = tmp_path / "lib.rs"
+    rs.write_text(
+        "use soroban_sdk::token;\n"
+        "fn do_mint() { token::Client::new(&env, &addr).mint(&to, &amount); }\n"
+        "fn get_balance() { token::Client::new(&env, &addr).balance(&from); }\n"
+    )
+    categories, unsafe, _ = _scan_soroban_content([rs])
+    assert "token" in categories
+
+
+def test_scan_soroban_bridge_category(tmp_path: Path) -> None:
+    rs = tmp_path / "oapp.rs"
+    rs.write_text(
+        "pub fn lz_receive(env: &Env, msg: Bytes) -> Result<(), Error> {}\n"
+        "fn endpoint() -> Address { env.storage().get(&ENDPOINT_KEY) }\n"
+    )
+    categories, _, _ = _scan_soroban_content([rs])
+    assert "bridge-messaging" in categories
+
+
+def test_scan_soroban_detects_unsafe(tmp_path: Path) -> None:
+    rs = tmp_path / "lib.rs"
+    rs.write_text(
+        "pub fn risky() {\n"
+        "    let x = some_option.unwrap();\n"
+        "}\n"
+    )
+    _, unsafe_found, _ = _scan_soroban_content([rs])
+    assert unsafe_found is True
+
+
+def test_scan_soroban_detects_upgrade(tmp_path: Path) -> None:
+    rs = tmp_path / "admin.rs"
+    rs.write_text(
+        "pub fn update_wasm(env: Env, new_hash: BytesN<32>) {\n"
+        "    env.deployer().update_current_contract_wasm(new_hash);\n"
+        "}\n"
+    )
+    _, _, upgrades = _scan_soroban_content([rs])
+    assert "update_wasm" in upgrades
+
+
+def test_count_nsloc_rust(tmp_path: Path) -> None:
+    rs = tmp_path / "lib.rs"
+    rs.write_text(
+        "// A comment\n"
+        "use soroban_sdk::Env;\n"
+        "\n"
+        "/* block\n"
+        "   comment */\n"
+        "pub fn init(env: Env) {\n"
+        "    let x = 1;\n"
+        "}\n"
+    )
+    assert _count_nsloc_native([rs]) == 4  # use, pub fn, let, }
+
+
+def test_run_surface_scan_soroban(tmp_path: Path) -> None:
+    _write(
+        tmp_path / "contracts" / "endpoint" / "src" / "lib.rs",
+        "use soroban_sdk::Env;\n"
+        "pub fn lz_receive(env: &Env, msg: Bytes) {}\n"
+        "fn endpoint() -> Address {}\n"
+    )
+    _write(
+        tmp_path / "contracts" / "endpoint" / "tests" / "test_lib.rs",
+        "#[test] fn test_it() {}\n"
+    )
+
+    env = {"framework": "soroban"}
+    fp = run_surface_scan(tmp_path, {}, env, skip_tools=True)
+    assert fp.scope.sourceContracts == 1
+    assert fp.scope.testContracts == 1
+    assert fp.scope.nsloc > 0
+    assert fp.ercsDetected == []  # no ERCs on Stellar

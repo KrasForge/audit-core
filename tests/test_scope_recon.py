@@ -18,9 +18,11 @@ from audit_core.models import (
 )
 from audit_core.phases.p0_scoping.scope_recon import (
     _detect_upgrade_model,
+    detect_dependencies_cargo,
     detect_dependencies_foundry,
     detect_dependencies_npm,
     detect_framework,
+    detect_rust_source_files,
     detect_solidity_files,
     get_git_branch,
     get_git_commit,
@@ -449,3 +451,146 @@ def test_run_scope_recon_skip_tools(tmp_path: Path) -> None:
     _write(tmp_path / "foundry.toml", "[profile.default]")
     result = run_scope_recon(tmp_path, output_dir=tmp_path / "out", skip_tools=True)
     assert isinstance(result, ScopeArtefact)
+
+
+# ── Soroban / Stellar detection ────────────────────────────────────────────
+
+
+def test_detect_soroban_framework(tmp_path: Path) -> None:
+    _write(tmp_path / "contracts" / "token" / "Cargo.toml", """\
+[package]
+name = "token"
+
+[dependencies]
+soroban-sdk = "21.0.0"
+""")
+    assert detect_framework(tmp_path) == "soroban"
+
+
+def test_detect_soroban_stellar_strkey(tmp_path: Path) -> None:
+    _write(tmp_path / "Cargo.toml", """\
+[dependencies]
+stellar-strkey = "0.0.8"
+""")
+    assert detect_framework(tmp_path) == "soroban"
+
+
+def test_detect_soroban_not_plain_rust(tmp_path: Path) -> None:
+    """A plain Rust project without soroban-sdk is NOT detected as soroban."""
+    _write(tmp_path / "Cargo.toml", """\
+[package]
+name = "my-tool"
+
+[dependencies]
+serde = "1.0"
+""")
+    assert detect_framework(tmp_path) == ""
+
+
+def test_detect_soroban_ignores_target_dir(tmp_path: Path) -> None:
+    """Cargo.toml inside target/ should be ignored."""
+    _write(tmp_path / "target" / "release" / "build" / "soroban-sdk-xxx" / "Cargo.toml", """\
+[dependencies]
+soroban-sdk = "21.0.0"
+""")
+    assert detect_framework(tmp_path) == ""
+
+
+def test_foundry_takes_priority_over_soroban(tmp_path: Path) -> None:
+    """EVM frameworks still take priority when config files exist."""
+    _write(tmp_path / "foundry.toml", "[profile.default]")
+    _write(tmp_path / "contracts" / "Cargo.toml", """\
+[dependencies]
+soroban-sdk = "21.0.0"
+""")
+    assert detect_framework(tmp_path) == "foundry"
+
+
+# ── Rust source file detection ─────────────────────────────────────────────
+
+
+def test_detect_rust_files(tmp_path: Path) -> None:
+    _write(tmp_path / "contracts" / "token" / "src" / "lib.rs", "pub fn init() {}")
+    _write(tmp_path / "contracts" / "token" / "src" / "storage.rs", "pub mod s;")
+    files = detect_rust_source_files(tmp_path)
+    assert len(files) == 2
+    assert any("lib.rs" in f for f in files)
+
+
+def test_detect_rust_files_excludes_tests(tmp_path: Path) -> None:
+    _write(tmp_path / "src" / "lib.rs", "pub fn init() {}")
+    _write(tmp_path / "src" / "tests" / "test_lib.rs", "fn test_it() {}")
+    files = detect_rust_source_files(tmp_path)
+    assert len(files) == 1
+    assert "lib.rs" in files[0]
+
+
+def test_detect_rust_files_excludes_target(tmp_path: Path) -> None:
+    _write(tmp_path / "src" / "lib.rs", "pub fn init() {}")
+    _write(tmp_path / "src" / "target" / "release" / "build.rs", "fn main() {}")
+    files = detect_rust_source_files(tmp_path)
+    assert len(files) == 1
+
+
+def test_detect_rust_files_empty(tmp_path: Path) -> None:
+    files = detect_rust_source_files(tmp_path)
+    assert files == []
+
+
+# ── Cargo dependency detection ─────────────────────────────────────────────
+
+
+def test_detect_deps_cargo(tmp_path: Path) -> None:
+    _write(tmp_path / "Cargo.toml", """\
+[package]
+name = "myproject"
+
+[dependencies]
+soroban-sdk = "21.0.0"
+soroban-token-sdk = "21.0.0"
+
+[dev-dependencies]
+soroban-test = "21.0.0"
+""")
+    deps = detect_dependencies_cargo(tmp_path)
+    names = [d.name for d in deps]
+    assert "soroban-sdk" in names
+    assert "soroban-token-sdk" in names
+    # dev-dependencies should be excluded
+    assert "soroban-test" not in names
+    assert all(d.type == "cargo" for d in deps)
+
+
+def test_detect_deps_cargo_ignores_target(tmp_path: Path) -> None:
+    _write(tmp_path / "target" / "debug" / "Cargo.toml", """\
+[dependencies]
+x = "1.0"
+""")
+    deps = detect_dependencies_cargo(tmp_path)
+    assert deps == []
+
+
+def test_detect_deps_cargo_empty(tmp_path: Path) -> None:
+    deps = detect_dependencies_cargo(tmp_path)
+    assert deps == []
+
+
+# ── Soroban scope recon orchestration ──────────────────────────────────────
+
+
+def test_run_scope_recon_soroban(tmp_path: Path) -> None:
+    _write(tmp_path / "contracts" / "endpoint" / "Cargo.toml", """\
+[package]
+name = "endpoint"
+
+[dependencies]
+soroban-sdk = "21.0.0"
+""")
+    _write(tmp_path / "contracts" / "endpoint" / "src" / "lib.rs", "pub fn init() {}")
+    _write(tmp_path / "contracts" / "endpoint" / "src" / "storage.rs", "pub mod s;")
+
+    result = run_scope_recon(tmp_path, output_dir=tmp_path / "out")
+    assert result.target.framework == "soroban"
+    assert len(result.inScope) == 2
+    assert any(".rs" in f for f in result.inScope)
+    assert any(d.type == "cargo" for d in result.dependencies)

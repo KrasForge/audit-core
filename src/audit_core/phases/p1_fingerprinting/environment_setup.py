@@ -24,7 +24,7 @@ def _log(msg: str) -> None:
 
 def detect_framework(repo: Path, scope_framework: str) -> str:
     """
-    Detect whether the repo uses Foundry, Hardhat, or both.
+    Detect whether the repo uses Foundry, Hardhat, Soroban, or both Foundry+Hardhat.
     Honour the hint from scope.json if present.
     """
     has_foundry = (repo / "foundry.toml").exists()
@@ -39,6 +39,10 @@ def detect_framework(repo: Path, scope_framework: str) -> str:
         return "foundry"
     if has_hardhat:
         return "hardhat"
+
+    # Soroban / Stellar smart contracts (Rust + soroban-sdk)
+    if _is_soroban_project(repo):
+        return "soroban"
 
     if scope_framework:
         return scope_framework
@@ -57,6 +61,21 @@ def detect_framework(repo: Path, scope_framework: str) -> str:
             pass
 
     return "unknown"
+
+
+def _is_soroban_project(repo: Path) -> bool:
+    """Return True when the repo (or a sub-crate) uses the soroban-sdk."""
+    for cargo in repo.rglob("Cargo.toml"):
+        rel = str(cargo.relative_to(repo))
+        if any(part in rel for part in ("target/", ".cargo/", "node_modules/")):
+            continue
+        try:
+            text = cargo.read_text(errors="replace")
+        except OSError:
+            continue
+        if "soroban-sdk" in text or "stellar-strkey" in text:
+            return True
+    return False
 
 
 # ── Foundry helpers ─────────────────────────────────────────────────────────
@@ -327,6 +346,142 @@ def _hardhat_coverage(env: Environment, repo: Path) -> str:
     return combined
 
 
+# ── Soroban / Stellar helpers ───────────────────────────────────────────────
+
+def _find_soroban_workspace(repo: Path) -> Path:
+    """Return the directory containing the root Cargo.toml with soroban deps."""
+    for cargo in repo.rglob("Cargo.toml"):
+        rel = str(cargo.relative_to(repo))
+        if any(part in rel for part in ("target/", ".cargo/", "node_modules/")):
+            continue
+        try:
+            text = cargo.read_text(errors="replace")
+        except OSError:
+            continue
+        if "soroban-sdk" in text or "[workspace]" in text:
+            return cargo.parent
+    return repo
+
+
+def _soroban_build(env: Environment, repo: Path) -> str:
+    """Build Soroban contracts via stellar contract build or cargo build."""
+    ws = _find_soroban_workspace(repo)
+
+    # Prefer `stellar contract build` when available
+    if which("stellar"):
+        _log("stellar contract build")
+        r = run(["stellar", "contract", "build"], cwd=ws, timeout=600)
+    else:
+        _log("cargo build --target wasm32-unknown-unknown --release (stellar-cli not found)")
+        r = run(
+            ["cargo", "build", "--target", "wasm32-unknown-unknown", "--release"],
+            cwd=ws, timeout=600,
+        )
+
+    stdout = r.stdout or ""
+    stderr = r.stderr or ""
+    env.buildSuccess = r.returncode == 0
+
+    for line in stderr.splitlines():
+        stripped = line.strip()
+        if stripped and "warning" in stripped.lower():
+            env.buildWarnings.append(stripped)
+
+    if not env.buildSuccess:
+        _log(f"build failed:\n{stderr}")
+
+    return stdout + "\n" + stderr
+
+
+def _extract_soroban_compiler_settings(env: Environment, repo: Path) -> None:
+    """Extract Rust toolchain version used for compilation."""
+    r = run(["rustc", "--version"], cwd=repo, timeout=10)
+    if r.returncode == 0 and r.stdout:
+        env.compilerVersions = [r.stdout.strip()]
+
+    # Soroban doesn't use a Solidity optimizer, but record edition/profile
+    env.optimizer = Optimizer(enabled=False, runs=0)
+    env.viaIR = False
+
+
+def _soroban_test(env: Environment, repo: Path) -> str:
+    """Run ``cargo test`` for Soroban projects."""
+    ws = _find_soroban_workspace(repo)
+    _log("cargo test")
+    r = run(["cargo", "test"], cwd=ws, timeout=600)
+
+    stdout = r.stdout or ""
+    stderr = r.stderr or ""
+    combined = stdout + "\n" + stderr
+
+    # Parse Rust test output: "test result: ok. 42 passed; 0 failed; 0 ignored"
+    m = re.search(
+        r"test result:.*?(\d+)\s+passed;\s*(\d+)\s+failed;\s*(\d+)\s+ignored",
+        combined,
+    )
+    if m:
+        env.testResults.passed = int(m.group(1))
+        env.testResults.failed = int(m.group(2))
+        env.testResults.skipped = int(m.group(3))
+    else:
+        # Accumulate from multiple test binaries
+        for m_sub in re.finditer(
+            r"test result:.*?(\d+)\s+passed;\s*(\d+)\s+failed;\s*(\d+)\s+ignored",
+            combined,
+        ):
+            env.testResults.passed += int(m_sub.group(1))
+            env.testResults.failed += int(m_sub.group(2))
+            env.testResults.skipped += int(m_sub.group(3))
+
+    # Collect individual failures: "test <name> ... FAILED"
+    for m_fail in re.finditer(r"test\s+(\S+)\s+\.\.\.\s+FAILED", combined):
+        env.testResults.brokenTests.append(m_fail.group(1))
+
+    # Mock detection (common Soroban test patterns)
+    for mock_signal in (
+        "MockEnv", "mock_env", "mock_auth", "register_stellar_asset",
+        "MockPriceOracle", "mock",
+    ):
+        if mock_signal.lower() in combined.lower():
+            env.testResults.mocksCriticalDeps = True
+            break
+
+    return combined
+
+
+def _soroban_coverage(env: Environment, repo: Path) -> str:
+    """Run coverage for Soroban via cargo-tarpaulin if available."""
+    ws = _find_soroban_workspace(repo)
+
+    if not which("cargo-tarpaulin"):
+        _log("cargo-tarpaulin not found — skipping Soroban coverage")
+        env.notes += (
+            "cargo-tarpaulin not found. Install: cargo install cargo-tarpaulin\n"
+        )
+        return ""
+
+    _log("cargo tarpaulin")
+    r = run(
+        ["cargo", "tarpaulin", "--out", "Stdout", "--skip-clean"],
+        cwd=ws, timeout=900,
+    )
+
+    combined = (r.stdout or "") + "\n" + (r.stderr or "")
+
+    # Parse tarpaulin output: "src/foo.rs: 0/20 lines, 0.00%"
+    for m_line in re.finditer(
+        r"([\w/.-]+\.rs):\s+\d+/\d+\s+lines?,?\s+([\d.]+)%", combined,
+    ):
+        fname = m_line.group(1)
+        pct = float(m_line.group(2))
+        if pct == 0.0:
+            env.coverage.zeroCoverage.append(fname)
+        elif pct < 20.0:
+            env.coverage.lowBranchCoverage.append(fname)
+
+    return combined
+
+
 # ── orchestration ───────────────────────────────────────────────────────────
 
 def run_environment_setup(
@@ -353,6 +508,7 @@ def run_environment_setup(
 
     is_foundry = env.framework in ("foundry", "mixed")
     is_hardhat = env.framework in ("hardhat", "mixed")
+    is_soroban = env.framework == "soroban"
 
     # prerequisite checks
     if is_foundry and not which("forge"):
@@ -364,6 +520,12 @@ def run_environment_setup(
     if is_hardhat and not which("npx"):
         env.notes += "npx not found on PATH. Install Node.js.\n"
         is_hardhat = False
+    if is_soroban and not which("cargo"):
+        env.notes += (
+            "cargo not found on PATH. "
+            "Install Rust: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh\n"
+        )
+        is_soroban = False
 
     # install dependencies
     if is_foundry:
@@ -372,6 +534,9 @@ def run_environment_setup(
         _hardhat_install(repo)
 
     # build
+    if is_soroban:
+        save_raw(output_dir, "soroban-build", _soroban_build(env, repo))
+        _extract_soroban_compiler_settings(env, repo)
     if is_foundry:
         save_raw(output_dir, "forge-build", _foundry_build(env, repo))
         _extract_foundry_compiler_settings(env, repo)
@@ -383,6 +548,8 @@ def run_environment_setup(
 
     # tests
     if not skip_tests:
+        if is_soroban:
+            save_raw(output_dir, "cargo-test", _soroban_test(env, repo))
         if is_foundry:
             save_raw(output_dir, "forge-test", _foundry_test(env, repo))
         if is_hardhat:
@@ -390,7 +557,9 @@ def run_environment_setup(
 
     # coverage
     if not skip_coverage:
-        if is_foundry:
+        if is_soroban:
+            save_raw(output_dir, "cargo-tarpaulin", _soroban_coverage(env, repo))
+        elif is_foundry:
             save_raw(output_dir, "forge-coverage", _foundry_coverage(env, repo))
         elif is_hardhat:
             save_raw(output_dir, "hardhat-coverage", _hardhat_coverage(env, repo))

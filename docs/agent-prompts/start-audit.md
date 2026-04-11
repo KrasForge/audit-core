@@ -1,15 +1,15 @@
 # Start Audit — User Prompt
 
-Copy the prompt below into VS Code Agent mode chat to run a full audit pipeline on a target repository.
-
-Replace `<TARGET_REPO>` with the absolute path to the repository you want to audit.
+Copy the prompt below into VS Code Agent mode chat to run a full audit pipeline on a target repository. Fill in the repo path on the first line.
 
 ---
 
 ## Prompt
 
 ```
-Run a full smart-contract security audit on <TARGET_REPO> using the audit-core MCP tools.
+Target repo: /path/to/target
+
+Run a full smart-contract security audit on the repo above using the audit-core MCP tools.
 
 Execute phases 0 through 9 sequentially. After each tool call, read the resulting artifact and summarize key findings before proceeding. Adapt the pipeline based on what you discover — prioritize tools and review lanes according to the protocol category, upgrade model, ERCs detected, and risk cluster distribution.
 
@@ -109,7 +109,9 @@ Start now.
 For experienced users who don't need step-by-step guidance:
 
 ```
-Audit <TARGET_REPO> using audit-core MCP tools. Run all phases 0–9 sequentially, read artifacts between steps, adapt based on protocol category and risk clusters. Pause at manual phases (4B, 5C, 6C) for my input. Use external servers if available. Start with check_external_server_env then scope_recon.
+Target repo: /path/to/target
+
+Audit the repo above using audit-core MCP tools. Run all phases 0–9 sequentially, read artifacts between steps, adapt based on protocol category and risk clusters. Pause at manual phases (4B, 5C, 6C) for my input. Use external servers if available. Start with check_external_server_env then scope_recon.
 ```
 
 ---
@@ -120,25 +122,35 @@ Run individual phases when you need to re-run or focus:
 
 ### Scoping only
 ```
-Run audit-core scoping on <TARGET_REPO>: scope_recon then provenance_check. Summarize scope.json.
+Target repo: /path/to/target
+
+Run audit-core scoping on the repo above: scope_recon then provenance_check. Summarize scope.json.
 ```
 
 ### Fingerprinting only
 ```
-Run full audit-core fingerprinting on <TARGET_REPO>: environment_setup, surface_scan, control_plane_scan, value_flow_scan, dependency_scan, test_scan, fingerprinting_questions, forge_coverage, all *_fingerprint tools, doc_recon, all *_viz tools, graph_analysis. Summarize the protocol profile.
+Target repo: /path/to/target
+
+Run full audit-core fingerprinting on the repo above: environment_setup, surface_scan, control_plane_scan, value_flow_scan, dependency_scan, test_scan, fingerprinting_questions, forge_coverage, all *_fingerprint tools, doc_recon, all *_viz tools, graph_analysis. Summarize the protocol profile.
 ```
 
 ### Threat modeling only
 ```
-Run audit-core threat modeling on <TARGET_REPO>: trust_boundaries, boundary_analysis, environment_audit, threat_tooling, spec_reconstruction, review_planning, threat_outputs. Identify top risk clusters and invariants.
+Target repo: /path/to/target
+
+Run audit-core threat modeling on the repo above: trust_boundaries, boundary_analysis, environment_audit, threat_tooling, spec_reconstruction, review_planning, threat_outputs. Identify top risk clusters and invariants.
 ```
 
 ### Static analysis + triage only
 ```
-Run audit-core triage on <TARGET_REPO>: standard_static_analyzers, triage_workflow, coverage_analysis. Cross-reference against threat-model.json risk clusters. Summarize confirmed vs suspicious vs dismissed.
+Target repo: /path/to/target
+
+Run audit-core triage on the repo above: standard_static_analyzers, triage_workflow, coverage_analysis. Cross-reference against threat-model.json risk clusters. Summarize confirmed vs suspicious vs dismissed.
 ```
 
 ### Severity + reporting only
 ```
-Run audit-core severity and reporting on <TARGET_REPO>: severity_prep, severity_calibration, severity_triage, report_prep, report_validation, report_write. Present the final report structure.
+Target repo: /path/to/target
+
+Run audit-core severity and reporting on the repo above: severity_prep, severity_calibration, severity_triage, report_prep, report_validation, report_write. Present the final report structure.
 ```

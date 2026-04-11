@@ -36,7 +36,7 @@ def _log(msg: str) -> None:
 
 
 def detect_framework(repo: Path) -> str:
-    """Detect the Solidity framework from config files."""
+    """Detect the smart-contract framework from config files."""
     if (repo / "foundry.toml").exists():
         return "foundry"
     if (repo / "hardhat.config.ts").exists() or (repo / "hardhat.config.js").exists():
@@ -47,7 +47,26 @@ def detect_framework(repo: Path) -> str:
         return "brownie"
     if (repo / "ape-config.yaml").exists():
         return "ape"
+    # Soroban / Stellar smart contracts (Rust + soroban-sdk)
+    if _is_soroban_project(repo):
+        return "soroban"
     return ""
+
+
+def _is_soroban_project(repo: Path) -> bool:
+    """Return True when the repo (or a sub-crate) uses the soroban-sdk."""
+    for cargo in repo.rglob("Cargo.toml"):
+        # Skip vendored / dependency directories
+        rel = str(cargo.relative_to(repo))
+        if any(part in rel for part in ("target/", ".cargo/", "node_modules/")):
+            continue
+        try:
+            text = cargo.read_text(errors="replace")
+        except OSError:
+            continue
+        if "soroban-sdk" in text or "stellar-strkey" in text:
+            return True
+    return False
 
 
 def detect_solidity_files(repo: Path) -> list[str]:
@@ -64,6 +83,57 @@ def detect_solidity_files(repo: Path) -> list[str]:
             except ValueError:
                 files.append(sol.name)
     return files
+
+
+def detect_rust_source_files(repo: Path) -> list[str]:
+    """List .rs files under common source directories (excluding tests/target)."""
+    source_dirs = ["src", "contracts", "protocol"]
+    files: list[str] = []
+    seen: set[str] = set()
+    for d in source_dirs:
+        src = repo / d
+        if not src.is_dir():
+            continue
+        for rs in sorted(src.rglob("*.rs")):
+            rel = str(rs.relative_to(repo))
+            if any(part in rel for part in ("target/", "/test", "/tests")):
+                continue
+            if rel not in seen:
+                files.append(rel)
+                seen.add(rel)
+    return files
+
+
+def detect_dependencies_cargo(repo: Path) -> list[ScopeDependency]:
+    """Parse Cargo.toml [dependencies] for crate dependencies."""
+    deps: list[ScopeDependency] = []
+    seen: set[str] = set()
+    for cargo in repo.rglob("Cargo.toml"):
+        rel = str(cargo.relative_to(repo))
+        if any(part in rel for part in ("target/", ".cargo/")):
+            continue
+        try:
+            text = cargo.read_text(errors="replace")
+        except OSError:
+            continue
+        in_deps = False
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("["):
+                in_deps = "dependencies" in stripped.lower() and "dev" not in stripped.lower()
+                continue
+            if not in_deps:
+                continue
+            m = re.match(r'^([\w-]+)\s*=', stripped)
+            if m:
+                name = m.group(1)
+                if name not in seen:
+                    # Extract version if simple string value
+                    vm = re.search(r'"([^"]+)"', stripped)
+                    ver = vm.group(1) if vm else ""
+                    deps.append(ScopeDependency(name=name, version=ver, type="cargo"))
+                    seen.add(name)
+    return deps
 
 
 def detect_dependencies_foundry(repo: Path) -> list[ScopeDependency]:
@@ -167,12 +237,21 @@ def run_scope_recon(
         _log("no .git directory — limited metadata")
 
     # ── in-scope files ──────────────────────────────────────────────────
-    sol_files = detect_solidity_files(repo)
-    scope.inScope = sol_files
-    _log(f"found {len(sol_files)} Solidity files in scope")
+    framework = scope.target.framework
+    if framework == "soroban":
+        rs_files = detect_rust_source_files(repo)
+        scope.inScope = rs_files
+        _log(f"found {len(rs_files)} Rust/Soroban files in scope")
+    else:
+        sol_files = detect_solidity_files(repo)
+        scope.inScope = sol_files
+        _log(f"found {len(sol_files)} Solidity files in scope")
 
     # ── dependencies ────────────────────────────────────────────────────
-    deps = detect_dependencies_foundry(repo) + detect_dependencies_npm(repo)
+    if framework == "soroban":
+        deps = detect_dependencies_cargo(repo)
+    else:
+        deps = detect_dependencies_foundry(repo) + detect_dependencies_npm(repo)
     scope.dependencies = deps
     _log(f"found {len(deps)} dependencies")
 
