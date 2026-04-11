@@ -49,6 +49,9 @@ from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
     _find_shared_state_conflicts,
     _parse_functions,
     _strip_comments,
+    _detect_tstore_try_catch,
+    _detect_upgradeable_lock_risk,
+    _detect_unguarded_external_calls,
 )
 
 
@@ -1894,3 +1897,297 @@ class TestReentrancyLockScopeRender:
         assert "deposit()" in md
         assert "UNGUARDED" in md
         assert "Shared State Conflicts" in md
+
+
+# ── new behavioral-check fixtures & tests ──────────────────────────────────
+
+TSTORE_TRY_CATCH_SOL = """\
+pragma solidity ^0.8.24;
+contract TstoreTryCatch {
+    mapping(address => uint256) public balances;
+    IExternal ext;
+
+    modifier nonReentrant() {
+        assembly { if tload(0) { revert(0, 0) } tstore(0, 1) }
+        _;
+        assembly { tstore(0, 0) }
+    }
+
+    function deposit() external payable nonReentrant {
+        balances[msg.sender] += msg.value;
+        try ext.callback{value: msg.value}() {} catch {}
+    }
+}
+interface IExternal { function callback() external payable; }
+"""
+
+TSTORE_NO_TRY_CATCH_SOL = """\
+pragma solidity ^0.8.24;
+contract TstoreSafe {
+    mapping(address => uint256) public balances;
+
+    modifier nonReentrant() {
+        assembly { if tload(0) { revert(0, 0) } tstore(0, 1) }
+        _;
+        assembly { tstore(0, 0) }
+    }
+
+    function deposit() external payable nonReentrant {
+        balances[msg.sender] += msg.value;
+    }
+}
+"""
+
+UPGRADEABLE_STORAGE_LOCK_SOL = """\
+pragma solidity ^0.8.0;
+import "@openzeppelin/contracts-upgradeable/proxy/utils/Initializable.sol";
+import "@openzeppelin/contracts/security/ReentrancyGuard.sol";
+contract UpgradeableVault is Initializable, ReentrancyGuard {
+    mapping(address => uint256) public balances;
+
+    function initialize() external initializer {}
+
+    function deposit() external payable nonReentrant {
+        balances[msg.sender] += msg.value;
+    }
+}
+"""
+
+UPGRADEABLE_TSTORE_LOCK_SOL = """\
+pragma solidity ^0.8.24;
+import "@openzeppelin/contracts-upgradeable/proxy/utils/Initializable.sol";
+contract UpgradeableTstoreVault is Initializable {
+    mapping(address => uint256) public balances;
+
+    modifier nonReentrant() {
+        assembly { if tload(0) { revert(0, 0) } tstore(0, 1) }
+        _;
+        assembly { tstore(0, 0) }
+    }
+
+    function initialize() external initializer {}
+
+    function deposit() external payable nonReentrant {
+        balances[msg.sender] += msg.value;
+    }
+}
+"""
+
+NON_UPGRADEABLE_LOCK_SOL = """\
+pragma solidity ^0.8.0;
+import "@openzeppelin/contracts/security/ReentrancyGuard.sol";
+contract SimpleVault is ReentrancyGuard {
+    mapping(address => uint256) public balances;
+
+    function deposit() external payable nonReentrant {
+        balances[msg.sender] += msg.value;
+    }
+}
+"""
+
+UNGUARDED_EXTERNAL_CALL_SOL = """\
+pragma solidity ^0.8.0;
+import "@openzeppelin/contracts/security/ReentrancyGuard.sol";
+contract VulnerableVault is ReentrancyGuard {
+    mapping(address => uint256) public balances;
+
+    function deposit() external payable nonReentrant {
+        balances[msg.sender] += msg.value;
+    }
+
+    function withdrawUnsafe(uint256 amount) external {
+        balances[msg.sender] -= amount;
+        payable(msg.sender).transfer(amount);
+    }
+}
+"""
+
+GUARDED_EXTERNAL_CALL_SOL = """\
+pragma solidity ^0.8.0;
+import "@openzeppelin/contracts/security/ReentrancyGuard.sol";
+contract SafeVault is ReentrancyGuard {
+    mapping(address => uint256) public balances;
+
+    function deposit() external payable nonReentrant {
+        balances[msg.sender] += msg.value;
+    }
+
+    function withdraw(uint256 amount) external nonReentrant {
+        balances[msg.sender] -= amount;
+        payable(msg.sender).transfer(amount);
+    }
+}
+"""
+
+
+class TestDetectTstoreTryCatch:
+    def test_tstore_with_try_catch_flagged(self):
+        src = _strip_comments(TSTORE_TRY_CATCH_SOL)
+        blocks = _extract_contract_blocks(src)
+        cname, cbody = blocks[0]
+        funcs = _parse_functions(cbody)
+        for fn in funcs:
+            fn["contract"] = cname
+        vulns = _detect_tstore_try_catch(cname, cbody, funcs)
+        assert len(vulns) == 1
+        assert vulns[0].pattern == "TSTORE-try-catch-bypass"
+        assert vulns[0].risk == "high"
+        assert "deposit()" in vulns[0].function
+
+    def test_tstore_without_try_catch_clean(self):
+        src = _strip_comments(TSTORE_NO_TRY_CATCH_SOL)
+        blocks = _extract_contract_blocks(src)
+        cname, cbody = blocks[0]
+        funcs = _parse_functions(cbody)
+        for fn in funcs:
+            fn["contract"] = cname
+        vulns = _detect_tstore_try_catch(cname, cbody, funcs)
+        assert len(vulns) == 0
+
+    def test_non_tstore_with_try_catch_clean(self):
+        """Non-TSTORE lock + try/catch should not flag."""
+        src = _strip_comments(GUARDED_SOL)
+        blocks = _extract_contract_blocks(src)
+        cname, cbody = blocks[0]
+        funcs = _parse_functions(cbody)
+        for fn in funcs:
+            fn["contract"] = cname
+        vulns = _detect_tstore_try_catch(cname, cbody, funcs)
+        assert len(vulns) == 0
+
+
+class TestDetectUpgradeableLockRisk:
+    def test_upgradeable_storage_lock_flagged(self):
+        src = _strip_comments(UPGRADEABLE_STORAGE_LOCK_SOL)
+        blocks = _extract_contract_blocks(src)
+        vulns = _detect_upgradeable_lock_risk(blocks, src)
+        assert len(vulns) >= 1
+        assert vulns[0].pattern == "upgradeable-storage-lock"
+        assert vulns[0].risk == "medium"
+
+    def test_upgradeable_tstore_lock_safe(self):
+        """TSTORE is per-transaction — safe across upgrades."""
+        src = _strip_comments(UPGRADEABLE_TSTORE_LOCK_SOL)
+        blocks = _extract_contract_blocks(src)
+        vulns = _detect_upgradeable_lock_risk(blocks, src)
+        assert len(vulns) == 0
+
+    def test_non_upgradeable_lock_safe(self):
+        src = _strip_comments(NON_UPGRADEABLE_LOCK_SOL)
+        blocks = _extract_contract_blocks(src)
+        vulns = _detect_upgradeable_lock_risk(blocks, src)
+        assert len(vulns) == 0
+
+
+class TestDetectUnguardedExternalCalls:
+    def test_unguarded_external_call_flagged(self):
+        src = _strip_comments(UNGUARDED_EXTERNAL_CALL_SOL)
+        blocks = _extract_contract_blocks(src)
+        all_fns = []
+        for cname, cbody in blocks:
+            funcs = _parse_functions(cbody)
+            for fn in funcs:
+                fn["contract"] = cname
+            all_fns.extend(funcs)
+        vulns = _detect_unguarded_external_calls(all_fns)
+        assert len(vulns) == 1
+        assert vulns[0].pattern == "unguarded-external-call"
+        assert vulns[0].risk == "critical"
+        assert "withdrawUnsafe()" in vulns[0].function
+
+    def test_guarded_external_call_clean(self):
+        src = _strip_comments(GUARDED_EXTERNAL_CALL_SOL)
+        blocks = _extract_contract_blocks(src)
+        all_fns = []
+        for cname, cbody in blocks:
+            funcs = _parse_functions(cbody)
+            for fn in funcs:
+                fn["contract"] = cname
+            all_fns.extend(funcs)
+        vulns = _detect_unguarded_external_calls(all_fns)
+        assert len(vulns) == 0
+
+    def test_unguarded_no_external_call_clean(self):
+        src = _strip_comments(NO_GUARD_SOL)
+        blocks = _extract_contract_blocks(src)
+        all_fns = []
+        for cname, cbody in blocks:
+            funcs = _parse_functions(cbody)
+            for fn in funcs:
+                fn["contract"] = cname
+            all_fns.extend(funcs)
+        # deposit() has no external call, withdraw() has .transfer but also no guard
+        vulns = _detect_unguarded_external_calls(all_fns)
+        # withdraw uses .transfer — should flag since it writes state + external call
+        transfer_vulns = [v for v in vulns if "withdraw" in v.function]
+        assert len(transfer_vulns) == 1
+
+
+class TestScanReentrancyLockScopeVulns:
+    def test_tstore_try_catch_in_scan(self, tmp_path: Path):
+        _write(tmp_path / "src" / "TstoreTryCatch.sol", TSTORE_TRY_CATCH_SOL)
+        scope = {"files": ["src/TstoreTryCatch.sol"]}
+        result = scan_reentrancy_lock_scope(tmp_path, scope)
+        assert len(result.lockVulnerabilities) >= 1
+        patterns = {v.pattern for v in result.lockVulnerabilities}
+        assert "TSTORE-try-catch-bypass" in patterns
+
+    def test_upgradeable_lock_in_scan(self, tmp_path: Path):
+        _write(tmp_path / "src" / "Upgradeable.sol", UPGRADEABLE_STORAGE_LOCK_SOL)
+        scope = {"files": ["src/Upgradeable.sol"]}
+        result = scan_reentrancy_lock_scope(tmp_path, scope)
+        assert len(result.lockVulnerabilities) >= 1
+        patterns = {v.pattern for v in result.lockVulnerabilities}
+        assert "upgradeable-storage-lock" in patterns
+
+    def test_unguarded_external_in_scan(self, tmp_path: Path):
+        _write(tmp_path / "src" / "Vulnerable.sol", UNGUARDED_EXTERNAL_CALL_SOL)
+        scope = {"files": ["src/Vulnerable.sol"]}
+        result = scan_reentrancy_lock_scope(tmp_path, scope)
+        assert len(result.lockVulnerabilities) >= 1
+        patterns = {v.pattern for v in result.lockVulnerabilities}
+        assert "unguarded-external-call" in patterns
+
+    def test_clean_scan_no_vulns(self, tmp_path: Path):
+        _write(tmp_path / "src" / "Safe.sol", GUARDED_EXTERNAL_CALL_SOL)
+        scope = {"files": ["src/Safe.sol"]}
+        result = scan_reentrancy_lock_scope(tmp_path, scope)
+        assert len(result.lockVulnerabilities) == 0
+
+    def test_roundtrip_includes_vulns(self, tmp_path: Path):
+        _write(tmp_path / "src" / "TstoreTryCatch.sol", TSTORE_TRY_CATCH_SOL)
+        scope = {"files": ["src/TstoreTryCatch.sol"]}
+        result = scan_reentrancy_lock_scope(tmp_path, scope)
+        d = asdict(result)
+        assert "lockVulnerabilities" in d
+        assert len(d["lockVulnerabilities"]) >= 1
+        assert d["lockVulnerabilities"][0]["pattern"] == "TSTORE-try-catch-bypass"
+
+
+class TestReentrancyVulnsRender:
+    def test_render_includes_lock_vulns(self):
+        from audit_core.render import render
+
+        data = {
+            "runs": [],
+            "reentrancyLockScope": {
+                "lockType": "transient-storage-lock (TSTORE/TLOAD)",
+                "lockScope": "per-contract",
+                "guarded": ["deposit()"],
+                "unguarded": [],
+                "sharedStateConflicts": [],
+                "crossContractGaps": [],
+                "lockVulnerabilities": [{
+                    "pattern": "TSTORE-try-catch-bypass",
+                    "contract": "TstoreTryCatch",
+                    "function": "deposit()",
+                    "risk": "high",
+                    "note": "test vulnerability note",
+                }],
+            },
+            "notes": "",
+        }
+        md = render("static-analysis.json", data)
+        assert "Lock Vulnerabilities" in md
+        assert "TSTORE-try-catch-bypass" in md
+        assert "deposit()" in md

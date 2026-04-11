@@ -20,7 +20,7 @@ from audit_core.models import (
     DifferentialScaffold,
     DiscoveredInvariant,
     ExistingSuiteResults,
-    TestPrep,
+    SuitePrep,
 )
 from audit_core.runner import log, run, save_raw, which
 
@@ -497,7 +497,7 @@ def run_automated_test_prep(
     *,
     output_dir: Path | None = None,
     skip_tools: bool = False,
-) -> TestPrep:
+) -> SuitePrep:
     """Phase 5A orchestrator — run all automated test prep modules."""
     _log("starting automated test prep")
 
@@ -525,7 +525,7 @@ def run_automated_test_prep(
     )
     _log(f"generated {len(scaffolds)} differential scaffolds")
 
-    prep = TestPrep(
+    prep = SuitePrep(
         existingSuiteResults=suite_results,
         discoveredInvariants=invariants,
         differentialScaffolds=scaffolds,

@@ -894,7 +894,7 @@ class TestMCPGraphAnalysis:
         from audit_core.mcp_server import graph_analysis
 
         repo, out = self._setup_repo(tmp_path)
-        result = asyncio.get_event_loop().run_until_complete(graph_analysis(str(repo), str(out)))
+        result = asyncio.run(graph_analysis(str(repo), str(out)))
         assert isinstance(result, dict)
         assert "callGraph" in result
         assert "crossReferences" in result
@@ -909,7 +909,7 @@ class TestMCPGraphAnalysis:
         from audit_core.mcp_server import graph_analysis
 
         repo, out = self._setup_repo(tmp_path)
-        asyncio.get_event_loop().run_until_complete(graph_analysis(str(repo), str(out)))
+        asyncio.run(graph_analysis(str(repo), str(out)))
         md_path = out / "p1_fingerprinting" / "graph-analysis.md"
         assert md_path.exists()
         content = md_path.read_text()
@@ -922,7 +922,7 @@ class TestMCPGraphAnalysis:
         repo, out = self._setup_repo(tmp_path)
         # Overwrite viz with empty
         (out / "p1_fingerprinting" / "visualizations.json").write_text("{}")
-        result = asyncio.get_event_loop().run_until_complete(graph_analysis(str(repo), str(out)))
+        result = asyncio.run(graph_analysis(str(repo), str(out)))
         assert isinstance(result, dict)
         assert result["parsedGraphs"] == []
 
@@ -1451,7 +1451,7 @@ class TestMCPGraphAnalysisReentrancy:
         from audit_core.mcp_server import graph_analysis
 
         repo, out = self._setup_repo(tmp_path)
-        result = asyncio.get_event_loop().run_until_complete(graph_analysis(str(repo), str(out)))
+        result = asyncio.run(graph_analysis(str(repo), str(out)))
         assert "readOnlyReentrancy" in result
         assert len(result["readOnlyReentrancy"]) > 0
 
@@ -1460,7 +1460,7 @@ class TestMCPGraphAnalysisReentrancy:
         from audit_core.mcp_server import graph_analysis
 
         repo, out = self._setup_repo(tmp_path)
-        asyncio.get_event_loop().run_until_complete(graph_analysis(str(repo), str(out)))
+        asyncio.run(graph_analysis(str(repo), str(out)))
         ga_path = out / "p1_fingerprinting" / "graph-analysis.json"
         data = json.loads(ga_path.read_text())
         assert "readOnlyReentrancy" in data
@@ -1724,6 +1724,6 @@ class TestHookInventoryIntegration:
         (p1 / "attack-surface.json").write_text("{}")
         (p1 / "value-flow.json").write_text("{}")
 
-        result = asyncio.get_event_loop().run_until_complete(graph_analysis(str(repo), str(repo / "audit-output")))
+        result = asyncio.run(graph_analysis(str(repo), str(repo / "audit-output")))
         assert "hookInventory" in result
         assert len(result["hookInventory"]) > 0

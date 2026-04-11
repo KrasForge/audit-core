@@ -40,6 +40,15 @@
         "risk": "",
         "note": ""
       }
+    ],
+    "lockVulnerabilities": [
+      {
+        "pattern": "",
+        "contract": "",
+        "function": "",
+        "risk": "",
+        "note": ""
+      }
     ]
   },
   "notes": ""

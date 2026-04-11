@@ -257,7 +257,7 @@ Functions that make decisions based on state read from external contracts have i
 
 ---
 
-## Feature 6 — Hook & Callback Inventory
+## Feature 6 — Hook & Callback Inventory ✅
 
 **Phase:** 1.7.5 (graph analysis) extension or new 1.7.6  
 **Output:** `graph-analysis.json` → `hookInventory`
@@ -314,7 +314,7 @@ The pipeline needs to enumerate every code path where an external contract gains
 
 ---
 
-## Feature 7 — ERC Standard Compliance Diff
+## Feature 7 — ERC Standard Compliance Diff ✅
 
 **Phase:** 1.3.2 (selector fingerprint) extension or new 1.3.6  
 **Output:** `fingerprint.json` → `ercComplianceDiff`
@@ -363,9 +363,29 @@ Composability bugs often arise from non-compliance with the ERC standard a contr
 }
 ```
 
+### Implementation Notes
+
+Implemented in `selector_fingerprint.py` via `scan_erc_compliance_diff()` with per-standard checker functions. Beyond selector/return-type heuristics, the following deep behavioral checks are now included:
+
+| Standard | Behavioral Check | Risk |
+|---|---|---|
+| ERC-20 | Transfer/Approval event emission (delegates to `_transfer`/`_approve` excluded) | medium |
+| ERC-20 | Hardcoded `1e18`/`10**18` without `decimals()` call | medium |
+| ERC-4626 | Deposit/Withdraw event emission | medium |
+| ERC-4626 | Converter function purity — flags external state calls (e.g. `oracle.latestAnswer()`) | medium |
+| ERC-4626 | First-depositor inflation attack protection (virtual shares / `_DECIMALS_OFFSET` / min deposit) | high |
+| ERC-2612 | `ecrecover` / `ECDSA.recover` presence | critical |
+| ERC-2612 | `DOMAIN_SEPARATOR` includes `block.chainid` | medium |
+| ERC-2612 | Immutable `DOMAIN_SEPARATOR` without fork protection | medium |
+| ERC-721 | Hook return selector verification (`onERC721Received` returns `0x150b7a02`) | medium |
+| ERC-721 | Transfer/Approval event emission | medium |
+| ERC-1155 | Hook return selector verification (single: `0xf23a6e61`, batch: `0xbc197c81`) | medium |
+| ERC-1155 | TransferSingle/TransferBatch event emission | medium |
+| ERC-165 | `0xffffffff` must-return-false check (excludes `super.supportsInterface` delegation) | medium |
+
 ---
 
-## Feature 8 — Reentrancy Lock Scope Analysis
+## Feature 8 — Reentrancy Lock Scope Analysis ✅
 
 **Phase:** 3.1 (static analysis) or 1.2.2 (control-plane scan) extension  
 **Output:** `static-analysis.json` → `reentrancyLockScope`
@@ -419,10 +439,29 @@ Detecting that `nonReentrant` exists is not enough. The real question is: **what
         "risk": "high",
         "note": "Vault and Strategy both write totalDebt but use separate reentrancy locks"
       }
+    ],
+    "lockVulnerabilities": [
+      {
+        "pattern": "TSTORE-try-catch-bypass",
+        "contract": "Vault",
+        "function": "deposit()",
+        "risk": "high",
+        "note": "Vault.deposit() uses TSTORE lock with try/catch around external call — callback within try block may bypass transient storage lock via controlled revert"
+      }
     ]
   }
 }
 ```
+
+### Implementation Notes
+
+Implemented in `standard_static_analyzers.py` via `scan_reentrancy_lock_scope()`. Beyond guard-level detection (guarded/unguarded mapping, cross-function and cross-contract conflict detection), the following deep behavioral checks are now included via the `lockVulnerabilities` output:
+
+| Pattern | Detection | Risk |
+|---|---|---|
+| TSTORE + try/catch bypass | Guarded function with TSTORE lock containing `try { } catch { }` — controlled revert may bypass transient storage lock | high |
+| Upgradeable + storage lock | Contract uses proxy/upgradeable pattern with storage-based lock (bool, _status) — new implementation can omit lock; TSTORE locks are safe | medium |
+| Unguarded external call | Unguarded state-writing function that also makes an external call — highest-risk reentrancy vector | critical |
 
 ---
 

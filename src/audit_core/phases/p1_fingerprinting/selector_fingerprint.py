@@ -517,6 +517,52 @@ def _check_erc20(contract: str, src: str) -> list[ErcComplianceDiff]:
             risk="medium",
         ))
 
+    # ── event emission checks ──────────────────────────────────────────
+    # ERC-20: MUST emit Transfer event on transfer/transferFrom
+    for fn in ("transfer", "transferFrom"):
+        fn_body = _extract_function_body(src, fn)
+        if fn_body and not re.search(r"\bemit\s+Transfer\b|Transfer\s*\(", fn_body):
+            # Exclude if it delegates to a helper that likely emits
+            if not re.search(r"\b_transfer\b|\bsuper\.", fn_body):
+                diffs.append(ErcComplianceDiff(
+                    contract=contract,
+                    standard="ERC-20",
+                    function=fn,
+                    issue="does not emit Transfer event",
+                    specRequirement="MUST emit Transfer event (EIP-20)",
+                    composabilityImpact="composing protocols monitoring Transfer events miss state changes",
+                    risk="medium",
+                ))
+
+    # ERC-20: MUST emit Approval event on approve
+    approve_body = _extract_function_body(src, "approve")
+    if approve_body and not re.search(r"\bemit\s+Approval\b|Approval\s*\(", approve_body):
+        if not re.search(r"\b_approve\b|\bsuper\.", approve_body):
+            diffs.append(ErcComplianceDiff(
+                contract=contract,
+                standard="ERC-20",
+                function="approve(address,uint256)",
+                issue="does not emit Approval event",
+                specRequirement="MUST emit Approval event (EIP-20)",
+                composabilityImpact="composing protocols tracking allowances via events see stale data",
+                risk="medium",
+            ))
+
+    # ── decimals() hardcoding check ────────────────────────────────────
+    # Detect hardcoded 1e18 scaling without decimals() call — breaks with
+    # non-18-decimal tokens (USDC=6, WBTC=8, etc.)
+    if re.search(r"\b1e18\b|10\s*\*\*\s*18", src):
+        if not re.search(r"\bdecimals\s*\(\s*\)", src):
+            diffs.append(ErcComplianceDiff(
+                contract=contract,
+                standard="ERC-20",
+                function="(contract-level)",
+                issue="hardcoded 1e18 scaling without decimals() call",
+                specRequirement="decimals() is optional; callers MUST NOT assume 18 (EIP-20)",
+                composabilityImpact="breaks with USDC (6), WBTC (8), or other non-18-decimal tokens",
+                risk="medium",
+            ))
+
     return diffs
 
 
@@ -624,6 +670,78 @@ def _check_erc4626(contract: str, src: str) -> list[ErcComplianceDiff]:
                 risk="low",
             ))
 
+    # ── event emission: Deposit / Withdraw ─────────────────────────────
+    for fn, event in (("deposit", "Deposit"), ("mint", "Deposit"),
+                      ("withdraw", "Withdraw"), ("redeem", "Withdraw")):
+        fn_body = _extract_function_body(src, fn)
+        if fn_body and not re.search(
+            rf"\bemit\s+{event}\b|{event}\s*\(", fn_body
+        ):
+            if not re.search(r"\b_deposit\b|\b_withdraw\b|\bsuper\.", fn_body):
+                diffs.append(ErcComplianceDiff(
+                    contract=contract,
+                    standard="ERC-4626",
+                    function=fn,
+                    issue=f"does not emit {event} event",
+                    specRequirement=f"MUST emit {event} event (EIP-4626)",
+                    composabilityImpact=f"composing protocols monitoring {event} events miss vault state changes",
+                    risk="medium",
+                ))
+
+    # ── converter function purity ──────────────────────────────────────
+    # ERC-4626 converters MUST be deterministic view functions that do not
+    # depend on external mutable state. If they call external contracts,
+    # the return value is donation-attackable / manipulable.
+    for fn in ("convertToAssets", "convertToShares"):
+        fn_body = _extract_function_body(src, fn)
+        if fn_body and re.search(
+            r"\.\w+\s*\(|I\w+\s*\(\s*\w+\s*\)\s*\.\w+",
+            fn_body,
+        ):
+            # Exclude self-calls (totalAssets, totalSupply) which are expected
+            stripped = re.sub(
+                r"\b(?:totalAssets|totalSupply|balanceOf)\s*\(",
+                "",
+                fn_body,
+            )
+            if re.search(
+                r"\.(?:latestAnswer|getReserves|balanceOf|totalAssets|getRate|exchangeRate)\s*\(",
+                stripped,
+            ):
+                diffs.append(ErcComplianceDiff(
+                    contract=contract,
+                    standard="ERC-4626",
+                    function=f"{fn}(uint256)",
+                    issue="calls external state in converter",
+                    specRequirement="converters SHOULD be deterministic view functions (EIP-4626 security considerations)",
+                    composabilityImpact="composing routers get manipulable preview values; donation/oracle attack vector",
+                    risk="high",
+                ))
+
+    # ── first-depositor / inflation attack protection ──────────────────
+    # ERC-4626 vaults without virtual shares/assets or minimum deposit are
+    # vulnerable to share-price inflation (first depositor donates to vault).
+    has_virtual = bool(re.search(
+        r"\b(?:_?virtual[Ss]hares|_?virtual[Aa]ssets|_DECIMALS_OFFSET|_?decimalsOffset|1\s*[+*])\b",
+        src,
+    ))
+    has_min_deposit = bool(re.search(
+        r"\brequire\s*\(.*(?:shares|assets)\s*(?:>=\s*[2-9]\d*|>=\s*1[0-9]+|>\s*[1-9]\d*)",
+        src,
+    ))
+    if not has_virtual and not has_min_deposit:
+        # Only flag if it actually implements deposit
+        if re.search(r"\bfunction\s+deposit\b", src):
+            diffs.append(ErcComplianceDiff(
+                contract=contract,
+                standard="ERC-4626",
+                function="deposit(uint256,address)",
+                issue="no first-depositor / inflation attack protection",
+                specRequirement="EIP-4626 security considerations: vaults SHOULD use virtual shares/assets offset",
+                composabilityImpact="first depositor can inflate share price via donation; subsequent depositors lose funds via rounding",
+                risk="high",
+            ))
+
     return diffs
 
 
@@ -655,6 +773,46 @@ def _check_erc2612(contract: str, src: str) -> list[ErcComplianceDiff]:
                 specRequirement="MUST use and increment nonce (EIP-2612)",
                 composabilityImpact="signature replay allows repeated approvals",
                 risk="high",
+            ))
+
+        # Must use ecrecover or ECDSA library for signature verification
+        if not re.search(r"\becrecover\b|\bECDSA\.recover\b|\bSignatureChecker\b", body):
+            if not re.search(r"\bsuper\.\s*permit\b", body):
+                diffs.append(ErcComplianceDiff(
+                    contract=contract,
+                    standard="ERC-2612",
+                    function="permit(address,address,uint256,uint256,uint8,bytes32,bytes32)",
+                    issue="no ecrecover or ECDSA.recover in permit body",
+                    specRequirement="MUST verify signature via ecrecover (EIP-2612)",
+                    composabilityImpact="forged permit signatures accepted; unauthorized approvals via composing protocols",
+                    risk="critical",
+                ))
+
+    # DOMAIN_SEPARATOR should incorporate chainId to prevent cross-chain replay
+    ds_body = _extract_function_body(src, "DOMAIN_SEPARATOR")
+    if ds_body:
+        if not re.search(r"\bchainId\b|\bblock\.chainid\b|chain_id", ds_body, re.IGNORECASE):
+            diffs.append(ErcComplianceDiff(
+                contract=contract,
+                standard="ERC-2612",
+                function="DOMAIN_SEPARATOR()",
+                issue="DOMAIN_SEPARATOR does not include chainId",
+                specRequirement="DOMAIN_SEPARATOR MUST include chainId (EIP-712)",
+                composabilityImpact="permit signatures valid on forked chains; cross-chain replay",
+                risk="high",
+            ))
+    elif re.search(r"\bDOMAIN_SEPARATOR\b", src):
+        # Check if DOMAIN_SEPARATOR is an immutable that doesn't recompute
+        # on chain fork (should recompute when block.chainid changes)
+        if re.search(r"\bimmutable\b[^;]*\bDOMAIN_SEPARATOR\b", src):
+            diffs.append(ErcComplianceDiff(
+                contract=contract,
+                standard="ERC-2612",
+                function="DOMAIN_SEPARATOR",
+                issue="DOMAIN_SEPARATOR stored as immutable without recomputation on chainId change",
+                specRequirement="DOMAIN_SEPARATOR SHOULD be recomputed if chainId changes (EIP-712 fork protection)",
+                composabilityImpact="post-fork permit signatures remain valid on both chains",
+                risk="medium",
             ))
 
     return diffs
@@ -690,6 +848,18 @@ def _check_erc165(contract: str, src: str) -> list[ErcComplianceDiff]:
                     risk="low",
                 ))
 
+            # Must return false for 0xffffffff
+            if not re.search(r"0xffffffff", body) and not re.search(r"\bsuper\.\s*supportsInterface\b", body):
+                diffs.append(ErcComplianceDiff(
+                    contract=contract,
+                    standard="ERC-165",
+                    function="supportsInterface(bytes4)",
+                    issue="does not explicitly return false for 0xffffffff",
+                    specRequirement="MUST return false for 0xffffffff (EIP-165)",
+                    composabilityImpact="composing protocols may misidentify supported interfaces",
+                    risk="low",
+                ))
+
     return diffs
 
 
@@ -710,6 +880,22 @@ def _check_erc721(contract: str, src: str) -> list[ErcComplianceDiff]:
             risk="high",
         ))
 
+    # safeTransferFrom — verify return selector is checked
+    if body and re.search(r"onERC721Received|_checkOnERC721Received", body):
+        if not re.search(
+            r"onERC721Received\.selector|0x150b7a02|_checkOnERC721Received|(?:require|revert).*(?:selector|0x150b7a02)",
+            body,
+        ):
+            diffs.append(ErcComplianceDiff(
+                contract=contract,
+                standard="ERC-721",
+                function="safeTransferFrom(address,address,uint256)",
+                issue="calls onERC721Received but does not verify return selector",
+                specRequirement="MUST check that onERC721Received returns 0x150b7a02 (EIP-721)",
+                composabilityImpact="tokens accepted by contracts that don't properly implement the receiver interface",
+                risk="medium",
+            ))
+
     # transferFrom must validate ownership / approval
     body = _extract_function_body(src, "transferFrom")
     if body and not re.search(r"\b(?:require|revert|assert)\b", body):
@@ -722,6 +908,35 @@ def _check_erc721(contract: str, src: str) -> list[ErcComplianceDiff]:
             composabilityImpact="unauthorized transfers possible through composing protocols",
             risk="high",
         ))
+
+    # Transfer event emission
+    for fn in ("transferFrom", "safeTransferFrom"):
+        fn_body = _extract_function_body(src, fn)
+        if fn_body and not re.search(r"\bemit\s+Transfer\b|Transfer\s*\(", fn_body):
+            if not re.search(r"\b_transfer\b|\b_safeTransfer\b|\bsuper\.", fn_body):
+                diffs.append(ErcComplianceDiff(
+                    contract=contract,
+                    standard="ERC-721",
+                    function=fn,
+                    issue="does not emit Transfer event",
+                    specRequirement="MUST emit Transfer event on any NFT transfer (EIP-721)",
+                    composabilityImpact="composing protocols (marketplaces, indexers) monitoring Transfer events miss ownership changes",
+                    risk="medium",
+                ))
+
+    # Approval event emission
+    approve_body = _extract_function_body(src, "approve")
+    if approve_body and not re.search(r"\bemit\s+Approval\b|Approval\s*\(", approve_body):
+        if not re.search(r"\b_approve\b|\bsuper\.", approve_body):
+            diffs.append(ErcComplianceDiff(
+                contract=contract,
+                standard="ERC-721",
+                function="approve(address,uint256)",
+                issue="does not emit Approval event",
+                specRequirement="MUST emit Approval event (EIP-721)",
+                composabilityImpact="composing protocols tracking approvals via events see stale data",
+                risk="medium",
+            ))
 
     return diffs
 
@@ -743,6 +958,22 @@ def _check_erc1155(contract: str, src: str) -> list[ErcComplianceDiff]:
             risk="high",
         ))
 
+    # safeTransferFrom — verify return selector is checked
+    if body and re.search(r"onERC1155Received|_doSafeTransferAcceptanceCheck", body):
+        if not re.search(
+            r"onERC1155Received\.selector|0xf23a6e61|_doSafeTransferAcceptanceCheck|(?:require|revert).*(?:selector|0xf23a6e61)",
+            body,
+        ):
+            diffs.append(ErcComplianceDiff(
+                contract=contract,
+                standard="ERC-1155",
+                function="safeTransferFrom(address,address,uint256,uint256,bytes)",
+                issue="calls onERC1155Received but does not verify return selector",
+                specRequirement="MUST check that onERC1155Received returns 0xf23a6e61 (EIP-1155)",
+                composabilityImpact="tokens accepted by contracts that don't properly implement the receiver interface",
+                risk="medium",
+            ))
+
     # safeBatchTransferFrom must check onERC1155BatchReceived
     body = _extract_function_body(src, "safeBatchTransferFrom")
     if body and not re.search(r"onERC1155BatchReceived|_doSafeBatchTransferAcceptanceCheck", body):
@@ -755,6 +986,49 @@ def _check_erc1155(contract: str, src: str) -> list[ErcComplianceDiff]:
             composabilityImpact="batch-transferred tokens to contracts without handler are permanently lost",
             risk="high",
         ))
+
+    # safeBatchTransferFrom — verify return selector is checked
+    if body and re.search(r"onERC1155BatchReceived|_doSafeBatchTransferAcceptanceCheck", body):
+        if not re.search(
+            r"onERC1155BatchReceived\.selector|0xbc197c81|_doSafeBatchTransferAcceptanceCheck|(?:require|revert).*(?:selector|0xbc197c81)",
+            body,
+        ):
+            diffs.append(ErcComplianceDiff(
+                contract=contract,
+                standard="ERC-1155",
+                function="safeBatchTransferFrom(address,address,uint256[],uint256[],bytes)",
+                issue="calls onERC1155BatchReceived but does not verify return selector",
+                specRequirement="MUST check that onERC1155BatchReceived returns 0xbc197c81 (EIP-1155)",
+                composabilityImpact="batch tokens accepted by contracts that don't properly implement the receiver interface",
+                risk="medium",
+            ))
+
+    # TransferSingle / TransferBatch event emission
+    st_body = _extract_function_body(src, "safeTransferFrom")
+    if st_body and not re.search(r"\bemit\s+TransferSingle\b|TransferSingle\s*\(", st_body):
+        if not re.search(r"\b_safeTransferFrom\b|\b_doSafe|\bsuper\.", st_body):
+            diffs.append(ErcComplianceDiff(
+                contract=contract,
+                standard="ERC-1155",
+                function="safeTransferFrom",
+                issue="does not emit TransferSingle event",
+                specRequirement="MUST emit TransferSingle event (EIP-1155)",
+                composabilityImpact="composing protocols monitoring ERC-1155 events miss transfers",
+                risk="medium",
+            ))
+
+    bt_body = _extract_function_body(src, "safeBatchTransferFrom")
+    if bt_body and not re.search(r"\bemit\s+TransferBatch\b|TransferBatch\s*\(", bt_body):
+        if not re.search(r"\b_safeBatchTransferFrom\b|\b_doSafe|\bsuper\.", bt_body):
+            diffs.append(ErcComplianceDiff(
+                contract=contract,
+                standard="ERC-1155",
+                function="safeBatchTransferFrom",
+                issue="does not emit TransferBatch event",
+                specRequirement="MUST emit TransferBatch event (EIP-1155)",
+                composabilityImpact="composing protocols monitoring ERC-1155 events miss batch transfers",
+                risk="medium",
+            ))
 
     return diffs
 

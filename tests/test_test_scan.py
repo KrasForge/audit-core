@@ -20,7 +20,7 @@ from audit_core.phases.p1_fingerprinting.test_scan import (
     _scan_test_file,
     run_test_scan,
 )
-from audit_core.models import TestCoverage, TestScan
+from audit_core.models import SuiteCoverage, SuiteScan
 
 
 # ── pattern matching tests ──────────────────────────────────────────────────

@@ -22,7 +22,7 @@ from audit_core.models import (
     AdversarialMock,
     FuzzCampaign,
     HandlerScaffold,
-    TestWorkspace,
+    SuiteWorkspace,
     TriagedInvariant,
 )
 from audit_core.runner import log, run, save_raw, which
@@ -902,7 +902,7 @@ def run_semi_automated_testing(
     *,
     output_dir: Path | None = None,
     skip_tools: bool = False,
-) -> TestWorkspace:
+) -> SuiteWorkspace:
     """Phase 5B orchestrator — run all semi-automated testing modules."""
     _log("starting semi-automated testing")
 
@@ -938,7 +938,7 @@ def run_semi_automated_testing(
     _log("── 5B.5 Result Aggregation ──")
     aggregated = aggregate_results(output_dir, test_prep)
 
-    workspace = TestWorkspace(
+    workspace = SuiteWorkspace(
         handlerScaffolds=handler_scaffolds,
         fuzzCampaigns=fuzz_campaigns,
         adversarialMocks=adversarial_mocks,

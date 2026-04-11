@@ -25,7 +25,7 @@ from pathlib import Path
 from audit_core.models import (
     DynamicAnalysisResults,
     ProvenProperty,
-    TestRun,
+    SuiteRun,
     Violation,
 )
 from audit_core.runner import log, save_raw
@@ -46,8 +46,8 @@ def _log(msg: str) -> None:
 # ── Forge test JSON parser ──────────────────────────────────────────────
 
 
-def parse_forge_test_results(raw: str) -> list[TestRun]:
-    """Parse ``forge test --json`` output into *TestRun* entries."""
+def parse_forge_test_results(raw: str) -> list[SuiteRun]:
+    """Parse ``forge test --json`` output into *SuiteRun* entries."""
     if not raw or not raw.strip():
         return []
     try:
@@ -55,7 +55,7 @@ def parse_forge_test_results(raw: str) -> list[TestRun]:
     except json.JSONDecodeError:
         return []
 
-    runs: list[TestRun] = []
+    runs: list[SuiteRun] = []
     for filepath, suites in data.items():
         if not isinstance(suites, dict):
             continue
@@ -89,7 +89,7 @@ def parse_forge_test_results(raw: str) -> list[TestRun]:
                         json.dumps(ce) if isinstance(ce, (dict, list)) else str(ce)
                     )
 
-                runs.append(TestRun(
+                runs.append(SuiteRun(
                     method=method,
                     tool="forge",
                     target=suite_name,
@@ -122,7 +122,7 @@ def _infer_method_from_name(name: str) -> str:
 # ── Echidna JSON parser ────────────────────────────────────────────────
 
 
-def parse_echidna_results(raw: str) -> tuple[list[TestRun], list[Violation]]:
+def parse_echidna_results(raw: str) -> tuple[list[SuiteRun], list[Violation]]:
     """Parse Echidna JSON output.
 
     Echidna ``--format json`` produces an array of property-test results::
@@ -144,7 +144,7 @@ def parse_echidna_results(raw: str) -> tuple[list[TestRun], list[Violation]]:
     if not isinstance(data, list):
         return [], []
 
-    runs: list[TestRun] = []
+    runs: list[SuiteRun] = []
     violations: list[Violation] = []
 
     for entry in data:
@@ -163,7 +163,7 @@ def parse_echidna_results(raw: str) -> tuple[list[TestRun], list[Violation]]:
         elif status not in ("passed", "fuzzing", "solved"):
             result_str = "error"
 
-        runs.append(TestRun(
+        runs.append(SuiteRun(
             method="invariant-fuzz",
             tool="echidna",
             target="",
@@ -187,7 +187,7 @@ def parse_echidna_results(raw: str) -> tuple[list[TestRun], list[Violation]]:
 # ── Medusa JSON parser ─────────────────────────────────────────────────
 
 
-def parse_medusa_results(raw: str) -> tuple[list[TestRun], list[Violation]]:
+def parse_medusa_results(raw: str) -> tuple[list[SuiteRun], list[Violation]]:
     """Parse Medusa JSON output.
 
     Medusa ``--json`` output contains a ``propertyTests`` and/or
@@ -208,7 +208,7 @@ def parse_medusa_results(raw: str) -> tuple[list[TestRun], list[Violation]]:
     elif isinstance(data, dict):
         entries = data.get("propertyTests") or data.get("results") or data.get("tests") or []
 
-    runs: list[TestRun] = []
+    runs: list[SuiteRun] = []
     violations: list[Violation] = []
 
     for entry in entries:
@@ -227,7 +227,7 @@ def parse_medusa_results(raw: str) -> tuple[list[TestRun], list[Violation]]:
         elif status not in ("passed", "fuzzing"):
             result_str = "error"
 
-        runs.append(TestRun(
+        runs.append(SuiteRun(
             method="stateful-fuzz",
             tool="medusa",
             target="",
@@ -267,7 +267,7 @@ def parse_generic_results(raw: str) -> DynamicAnalysisResults:
         return DynamicAnalysisResults()
 
     runs = [
-        TestRun(**{k: v for k, v in tr.items() if k in TestRun.__dataclass_fields__})
+        SuiteRun(**{k: v for k, v in tr.items() if k in SuiteRun.__dataclass_fields__})
         for tr in (data.get("testRuns") or [])
         if isinstance(tr, dict)
     ]
@@ -366,14 +366,14 @@ def scan_result_files(directory: Path) -> list[tuple[Path, str]]:
 def collect_results_from_file(
     path: Path,
     fmt: str,
-) -> tuple[list[TestRun], list[Violation], list[ProvenProperty]]:
+) -> tuple[list[SuiteRun], list[Violation], list[ProvenProperty]]:
     """Parse a single result file into model entries."""
     try:
         raw = path.read_text(errors="replace")
     except OSError:
         return [], [], []
 
-    runs: list[TestRun] = []
+    runs: list[SuiteRun] = []
     viols: list[Violation] = []
     proven: list[ProvenProperty] = []
 
@@ -492,7 +492,7 @@ def run_manual_dynamic_analysis(
     """
     _log("starting manual dynamic analysis result collection")
 
-    all_runs: list[TestRun] = []
+    all_runs: list[SuiteRun] = []
     all_violations: list[Violation] = []
     all_proven: list[ProvenProperty] = []
 

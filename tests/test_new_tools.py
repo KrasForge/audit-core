@@ -10,7 +10,7 @@ import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
-from audit_core.models import TestScan, Visualizations, VisualizationEntry
+from audit_core.models import SuiteScan, Visualizations, VisualizationEntry
 
 
 def _write(path: Path, content: str) -> None:
@@ -153,12 +153,12 @@ class TestBulloak:
         assert len(result) == 2
 
     def test_test_scan_model_bulloak_fields(self) -> None:
-        ts = TestScan(bulloakTreeFiles=3, bulloakMissingBranches=["x", "y"])
+        ts = SuiteScan(bulloakTreeFiles=3, bulloakMissingBranches=["x", "y"])
         assert ts.bulloakTreeFiles == 3
         assert ts.bulloakMissingBranches == ["x", "y"]
 
     def test_test_scan_model_defaults(self) -> None:
-        ts = TestScan()
+        ts = SuiteScan()
         assert ts.bulloakTreeFiles == 0
         assert ts.bulloakMissingBranches == []
 

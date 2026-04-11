@@ -23,7 +23,7 @@ from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (
 from audit_core.models import (
     DynamicAnalysisResults,
     ProvenProperty,
-    TestRun,
+    SuiteRun,
     Violation,
 )
 

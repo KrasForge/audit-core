@@ -835,6 +835,18 @@ def _render_static_analysis(d: dict) -> str:
                   g.get("note", "")] for g in gaps],
             ))
 
+        vulns = rls.get("lockVulnerabilities", [])
+        if vulns:
+            parts.append(_h3("Lock Vulnerabilities"))
+            parts.append(_table(
+                ["Pattern", "Contract", "Function", "Risk", "Note"],
+                [[v.get("pattern", ""),
+                  v.get("contract", ""),
+                  _code(v.get("function", "")) if v.get("function") else "",
+                  v.get("risk", ""),
+                  v.get("note", "")] for v in vulns],
+            ))
+
     parts.append(_notes(d))
     return "\n".join(parts)
 

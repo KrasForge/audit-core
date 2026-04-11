@@ -358,7 +358,7 @@ class Dependency:
 
 
 @dataclass
-class TestCoverage:
+class SuiteCoverage:
     linePercent: float = 0.0
     statementPercent: float = 0.0
     branchPercent: float = 0.0
@@ -368,7 +368,7 @@ class TestCoverage:
 
 
 @dataclass
-class TestScan:
+class SuiteScan:
     testCount: int = 0
     revertTestCount: int = 0
     invariantTestCount: int = 0
@@ -376,7 +376,7 @@ class TestScan:
     testActors: list[str] = field(default_factory=list)
     categoriesTested: list[str] = field(default_factory=list)
     adversarialTestsExist: bool = False
-    testCoverage: TestCoverage = field(default_factory=TestCoverage)
+    testCoverage: SuiteCoverage = field(default_factory=SuiteCoverage)
     untestedPaths: list[str] = field(default_factory=list)
     bulloakTreeFiles: int = 0
     bulloakMissingBranches: list[str] = field(default_factory=list)
@@ -405,7 +405,7 @@ class Fingerprint:
     ercsDetected: list[str] = field(default_factory=list)
     assemblyUsed: bool = False
     dependencies: list[Dependency] = field(default_factory=list)
-    testScan: TestScan = field(default_factory=TestScan)
+    testScan: SuiteScan = field(default_factory=SuiteScan)
     metadataFingerprints: list[ContractMetadataFingerprint] = field(
         default_factory=list
     )
@@ -1232,6 +1232,15 @@ class CrossContractGap:
 
 
 @dataclass
+class LockVulnerability:
+    pattern: str = ""
+    contract: str = ""
+    function: str = ""
+    risk: str = ""
+    note: str = ""
+
+
+@dataclass
 class ReentrancyLockScope:
     lockType: str = ""
     lockScope: str = ""
@@ -1239,6 +1248,7 @@ class ReentrancyLockScope:
     unguarded: list[str] = field(default_factory=list)
     sharedStateConflicts: list[SharedStateConflict] = field(default_factory=list)
     crossContractGaps: list[CrossContractGap] = field(default_factory=list)
+    lockVulnerabilities: list[LockVulnerability] = field(default_factory=list)
 
 
 @dataclass
@@ -1402,7 +1412,7 @@ class DifferentialScaffold:
 
 
 @dataclass
-class TestPrep:
+class SuitePrep:
     existingSuiteResults: ExistingSuiteResults = field(
         default_factory=ExistingSuiteResults
     )
@@ -1451,7 +1461,7 @@ class TriagedInvariant:
 
 
 @dataclass
-class TestWorkspace:
+class SuiteWorkspace:
     handlerScaffolds: list[HandlerScaffold] = field(default_factory=list)
     fuzzCampaigns: list[FuzzCampaign] = field(default_factory=list)
     adversarialMocks: list[AdversarialMock] = field(default_factory=list)
@@ -1466,7 +1476,7 @@ class TestWorkspace:
 
 
 @dataclass
-class TestRun:
+class SuiteRun:
     method: str = ""
     tool: str = ""
     target: str = ""
@@ -1497,7 +1507,7 @@ class ProvenProperty:
 
 @dataclass
 class DynamicAnalysisResults:
-    testRuns: list[TestRun] = field(default_factory=list)
+    testRuns: list[SuiteRun] = field(default_factory=list)
     violations: list[Violation] = field(default_factory=list)
     provenProperties: list[ProvenProperty] = field(default_factory=list)
     notes: str = ""

@@ -12,7 +12,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from audit_core.models import TestCoverage, TestScan
+from audit_core.models import SuiteCoverage, SuiteScan
 from audit_core.phases.p1_fingerprinting.forge_coverage import (
     parse_lcov_to_records,
     records_to_test_coverage,
@@ -134,9 +134,9 @@ _COV_LINE = re.compile(
 
 def _parse_forge_coverage(
     output: str,
-) -> tuple[TestCoverage, list[str], list[str]]:
-    """Parse ``forge coverage`` table → (TestCoverage, zeroCov, lowBranch)."""
-    cov = TestCoverage()
+) -> tuple[SuiteCoverage, list[str], list[str]]:
+    """Parse ``forge coverage`` table → (SuiteCoverage, zeroCov, lowBranch)."""
+    cov = SuiteCoverage()
     zero_cov: list[str] = []
     low_branch: list[str] = []
 
@@ -321,8 +321,8 @@ def run_test_scan(
     *,
     output_dir: Path | None = None,
     skip_tools: bool = False,
-) -> TestScan:
-    """Phase 1.2.5 — scan test files and coverage → TestScan."""
+) -> SuiteScan:
+    """Phase 1.2.5 — scan test files and coverage → SuiteScan."""
     _log("starting test scan")
 
     # ── discover test files ─────────────────────────────────────────────
@@ -384,7 +384,7 @@ def run_test_scan(
     save_raw(output_dir, "test-actors", "\n".join(actor_lines))
 
     # ── forge coverage ──────────────────────────────────────────────────
-    cov = TestCoverage()
+    cov = SuiteCoverage()
     zero_cov: list[str] = []
     if not skip_tools and which("forge"):
         # Primary: LCOV structured output
@@ -438,7 +438,7 @@ def run_test_scan(
         save_raw(output_dir, "formal-specs", "\n".join(formal_specs))
 
     # ── build result ────────────────────────────────────────────────────
-    ts = TestScan(
+    ts = SuiteScan(
         testCount=total_tests,
         revertTestCount=total_reverts,
         invariantTestCount=total_invariants,

@@ -15,6 +15,7 @@ from pathlib import Path
 
 from audit_core.models import (
     CrossContractGap,
+    LockVulnerability,
     ReentrancyLockScope,
     SharedStateConflict,
     StaticAnalysis,
@@ -1233,6 +1234,121 @@ def _find_cross_contract_gaps(
     return gaps
 
 
+# ── new behavioral checks ────────────────────────────────────────────────
+
+_RE_EXTERNAL_CALL = re.compile(
+    r"\.call\s*[\({]|\.delegatecall\s*\(|\.transfer\s*\(|\.send\s*\(",
+)
+
+_RE_TRY_CATCH = re.compile(
+    r"\btry\b[^;]*\{",
+)
+
+_RE_UPGRADEABLE = re.compile(
+    r"\b(?:UUPSUpgradeable|TransparentUpgradeableProxy|Initializable|"
+    r"initializer|reinitializer|"
+    r"upgradeTo|upgradeToAndCall|_authorizeUpgrade|"
+    r"ERC1967Upgrade|StorageSlot\.getAddressSlot|"
+    r"_implementation\b)",
+)
+
+
+def _detect_tstore_try_catch(
+    contract_name: str,
+    contract_body: str,
+    functions: list[dict],
+) -> list[LockVulnerability]:
+    """Detect TSTORE-based lock with try/catch in guarded functions.
+
+    When a TSTORE lock guards a function that uses try/catch around an
+    external call, a controlled revert inside the try block can lead to
+    lock bypass because the caller continues execution after catch while
+    the callee's transient storage changes are reverted.
+    """
+    if not _RE_LOCK_TSTORE.search(contract_body):
+        return []
+
+    vulns: list[LockVulnerability] = []
+    for fn in functions:
+        if not fn["guarded"]:
+            continue
+        body = fn["body"]
+        # Solidity try/catch always involves an external call, so the
+        # try keyword alone is sufficient to detect this pattern.
+        if _RE_TRY_CATCH.search(body):
+            vulns.append(LockVulnerability(
+                pattern="TSTORE-try-catch-bypass",
+                contract=contract_name,
+                function=f"{fn['name']}()",
+                risk="high",
+                note=f"{contract_name}.{fn['name']}() uses TSTORE lock with "
+                f"try/catch around external call — callback within try block "
+                f"may bypass transient storage lock via controlled revert",
+            ))
+    return vulns
+
+
+def _detect_upgradeable_lock_risk(
+    contracts: list[tuple[str, str]],
+    all_sources: str,
+) -> list[LockVulnerability]:
+    """Detect storage-based reentrancy locks in upgradeable contracts.
+
+    If the contract is upgradeable (proxy pattern) and uses a storage-based
+    lock (bool, _status), a new implementation can omit the lock entirely.
+    TSTORE locks are safe since transient storage resets each transaction.
+    """
+    if not _RE_UPGRADEABLE.search(all_sources):
+        return []
+
+    vulns: list[LockVulnerability] = []
+    for cname, cbody in contracts:
+        lock = _detect_lock_type(cbody)
+        if lock == "none":
+            continue
+        # TSTORE is per-transaction, safe across upgrades
+        if "TSTORE" in lock:
+            continue
+        vulns.append(LockVulnerability(
+            pattern="upgradeable-storage-lock",
+            contract=cname,
+            function="",
+            risk="medium",
+            note=f"{cname} uses {lock} but contract is upgradeable — "
+            f"new implementation may omit or bypass the lock",
+        ))
+    return vulns
+
+
+def _detect_unguarded_external_calls(
+    all_functions: list[dict],
+) -> list[LockVulnerability]:
+    """Detect unguarded state-writing functions that also make external calls.
+
+    These are the highest-risk reentrancy vectors: the external call is
+    the entry point for reentrancy, and the state write is the exploitable
+    effect.
+    """
+    vulns: list[LockVulnerability] = []
+    for fn in all_functions:
+        if fn["guarded"]:
+            continue
+        if not fn["state_writes"]:
+            continue
+        body = fn["body"]
+        if _RE_EXTERNAL_CALL.search(body):
+            slots = ", ".join(sorted(fn["state_writes"]))
+            vulns.append(LockVulnerability(
+                pattern="unguarded-external-call",
+                contract=fn["contract"],
+                function=f"{fn['name']}()",
+                risk="critical",
+                note=f"{fn['contract']}.{fn['name']}() makes external call "
+                f"without reentrancy guard while writing state ({slots})",
+            ))
+    return vulns
+
+
 def scan_reentrancy_lock_scope(
     repo: Path,
     scope: dict,
@@ -1253,6 +1369,7 @@ def scan_reentrancy_lock_scope(
     contract_functions: dict[str, list[dict]] = {}
     all_contracts: list[tuple[str, str]] = []
     lock_types_found: set[str] = set()
+    all_sources: list[str] = []
 
     for rel in sol_rels:
         fpath = repo / rel
@@ -1264,6 +1381,8 @@ def scan_reentrancy_lock_scope(
         src = _strip_comments(raw)
         if not src.strip():
             continue
+
+        all_sources.append(src)
 
         contracts = _extract_contract_blocks(src)
         for cname, cbody in contracts:
@@ -1307,6 +1426,23 @@ def scan_reentrancy_lock_scope(
     # Find cross-contract gaps
     cross_gaps = _find_cross_contract_gaps(contract_functions)
 
+    # ── new behavioral checks ──────────────────────────────────────
+    lock_vulns: list[LockVulnerability] = []
+
+    # TSTORE + try/catch bypass
+    for cname, cbody in all_contracts:
+        fns = contract_functions.get(cname, [])
+        lock_vulns.extend(_detect_tstore_try_catch(cname, cbody, fns))
+
+    # Upgradeable contract + storage-based lock
+    combined_src = "\n".join(all_sources)
+    lock_vulns.extend(
+        _detect_upgradeable_lock_risk(all_contracts, combined_src)
+    )
+
+    # Unguarded external calls with state writes
+    lock_vulns.extend(_detect_unguarded_external_calls(all_functions))
+
     # Determine lock type and scope
     if lock_types_found:
         lock_type = " + ".join(sorted(lock_types_found))
@@ -1318,7 +1454,8 @@ def scan_reentrancy_lock_scope(
     _log(
         f"done: lock={lock_type}, guarded={len(guarded)}, "
         f"unguarded={len(unguarded)}, conflicts={len(conflicts)}, "
-        f"cross-contract gaps={len(cross_gaps)}"
+        f"cross-contract gaps={len(cross_gaps)}, "
+        f"lock vulns={len(lock_vulns)}"
     )
 
     return ReentrancyLockScope(
@@ -1328,6 +1465,7 @@ def scan_reentrancy_lock_scope(
         unguarded=sorted(unguarded),
         sharedStateConflicts=conflicts,
         crossContractGaps=cross_gaps,
+        lockVulnerabilities=lock_vulns,
     )
 
 

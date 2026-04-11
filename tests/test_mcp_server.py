@@ -44,7 +44,7 @@ def test_resolve_custom_output() -> None:
 def test_write_and_return(tmp_path: Path) -> None:
     p = tmp_path / "sub" / "test.json"
     data = {"key": "value"}
-    result = asyncio.get_event_loop().run_until_complete(_write_and_return(p, data))
+    result = asyncio.run(_write_and_return(p, data))
     assert result == data
     assert p.exists()
     assert json.loads(p.read_text()) == data
@@ -157,7 +157,7 @@ def event_loop():
 
 def _call_tool(name: str, args: dict) -> dict:
     """Synchronously call an MCP tool and parse the JSON response."""
-    result = asyncio.get_event_loop().run_until_complete(
+    result = asyncio.run(
         mcp.call_tool(name, args),
     )
     text = result[0].text

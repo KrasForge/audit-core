@@ -600,10 +600,10 @@ class TestDynamicAnalysisResults:
 
     def test_to_dict(self):
         from audit_core.models import (
-            DynamicAnalysisResults, TestRun, Violation, ProvenProperty,
+            DynamicAnalysisResults, SuiteRun, Violation, ProvenProperty,
         )
         r = DynamicAnalysisResults(
-            testRuns=[TestRun(method="unit", tool="forge", result="pass")],
+            testRuns=[SuiteRun(method="unit", tool="forge", result="pass")],
             violations=[Violation(property="x > 0", method="invariant-fuzz", severity="High")],
             provenProperties=[ProvenProperty(property="solvency", tool="halmos", scope="Vault")],
             notes="all clear",
@@ -618,8 +618,8 @@ class TestDynamicAnalysisResults:
         assert d["notes"] == "all clear"
 
     def test_test_run_fields(self):
-        from audit_core.models import TestRun
-        tr = TestRun(
+        from audit_core.models import SuiteRun
+        tr = SuiteRun(
             method="formal", tool="certora", target="Vault",
             property="solvency", result="pass",
             counterexample="", duration="120s", coverage="100%",
