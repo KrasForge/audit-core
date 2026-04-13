@@ -29,6 +29,30 @@ def _log(msg: str) -> None:
     log(PHASE, msg)
 
 
+# ── Rust / Soroban path helpers ────────────────────────────────────────────
+
+_RS_SOURCE_DIRS = ("contracts", "crates", "src", "programs")
+
+
+def _in_scope_rs_files(repo, scope: dict) -> list[str]:
+    """Return in-scope ``.rs`` file paths (relative to *repo*)."""
+    from pathlib import Path as _P
+
+    in_scope: list[str] = scope.get("inScope", [])
+    out_scope: list[str] = scope.get("outOfScope", [])
+    rs_files: list[str] = []
+    for p in _P(str(repo)).rglob("*.rs"):
+        rel = str(p.relative_to(repo))
+        if any(seg in rel for seg in ("target/", "test/", "tests/")):
+            continue
+        if out_scope and any(o in rel for o in out_scope):
+            continue
+        if in_scope and not any(s in rel for s in in_scope):
+            continue
+        rs_files.append(rel)
+    return sorted(rs_files)
+
+
 # ── Slither printer helpers ────────────────────────────────────────────────
 
 
@@ -99,6 +123,91 @@ def run_slither_printers(
 
     total = len(result_data["unguarded_writes"]) + len(result_data["high_complexity"])
     _log(f"slither printers: {total} enrichment entries")
+
+    return result_data
+
+
+# ── Soroban enrichment (replaces Slither printers for Rust repos) ──────────
+
+import re as _re
+
+_RE_RS_PUB_FN = _re.compile(
+    r"pub\s+fn\s+(\w+)\s*\(([^)]*)\)", _re.MULTILINE,
+)
+_RE_RS_REQUIRE_AUTH = _re.compile(r"require_auth")
+_RE_RS_STORAGE_WRITE = _re.compile(
+    r"env\.storage\(\)\.\w+\(\)\.set\b",
+)
+
+
+def scan_soroban_unguarded_writes(
+    repo, scope: dict, *, output_dir=None,
+) -> dict:
+    """Scan Soroban Rust sources for unguarded state-mutating functions.
+
+    Returns the same shape as :func:`run_slither_printers`::
+
+        {"unguarded_writes": [{"function", "file"}],
+         "high_complexity": []}
+
+    ``high_complexity`` is always empty — Rust doesn't have a direct
+    equivalent of the Slither human-summary complexity metric.
+    """
+    from pathlib import Path as _P
+
+    result_data: dict = {"unguarded_writes": [], "high_complexity": []}
+    rs_files = _in_scope_rs_files(repo, scope)
+    if not rs_files:
+        _log("no in-scope .rs files — skipping Soroban enrichment")
+        return result_data
+
+    for rel in rs_files:
+        fpath = _P(str(repo)) / rel
+        try:
+            src = fpath.read_text(errors="replace")
+        except OSError:
+            continue
+
+        # Strip test modules
+        cleaned = _re.sub(
+            r"#\[cfg\(test\)\]\s*mod\s+\w+\s*\{.*", "", src, flags=_re.DOTALL,
+        )
+
+        for m in _RE_RS_PUB_FN.finditer(cleaned):
+            name = m.group(1)
+            # Find function body
+            start = cleaned.find("{", m.end())
+            if start == -1:
+                continue
+            depth = 0
+            end = start
+            for i in range(start, len(cleaned)):
+                if cleaned[i] == "{":
+                    depth += 1
+                elif cleaned[i] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end = i + 1
+                        break
+            body = cleaned[start:end]
+
+            has_auth = bool(_RE_RS_REQUIRE_AUTH.search(body))
+            has_storage_write = bool(_RE_RS_STORAGE_WRITE.search(body))
+
+            if has_storage_write and not has_auth:
+                result_data["unguarded_writes"].append({
+                    "function": name,
+                    "file": rel,
+                })
+
+    total = len(result_data["unguarded_writes"])
+    _log(f"soroban enrichment: {total} unguarded state-mutating functions")
+
+    if output_dir:
+        lines = ["=== Soroban Unguarded Writes ===", ""]
+        for ug in result_data["unguarded_writes"]:
+            lines.append(f"  {ug['file']}::{ug['function']}")
+        save_raw(output_dir, "soroban-unguarded-writes", "\n".join(lines))
 
     return result_data
 
@@ -564,16 +673,24 @@ def run_cross_referencing(
     2. Annotates zero-coverage items that can't be dismissed.
     3. Applies custom cross-reference rules (promote / dismiss / flag).
     4. Adds extra review targets for top-risk contracts not already tracked.
-    5. Optionally runs Slither printers for auth-guard enrichment.
+    5. Optionally runs Slither printers (Solidity) or Soroban source scan
+       (Rust) for auth-guard enrichment.
 
     Returns a new :class:`Triage`.
     """
     _log("starting cross-referencing")
 
-    # ── optional slither printer enrichment ──────────────────────────────
+    # ── optional enrichment (Slither for Solidity, source scan for Soroban)
     printer_data: dict = {"unguarded_writes": [], "high_complexity": []}
+    framework = (fingerprint.get("framework") or "").lower()
+    is_soroban = framework == "soroban"
     if repo is not None and not skip_tools:
-        printer_data = run_slither_printers(repo, output_dir=output_dir)
+        if is_soroban:
+            printer_data = scan_soroban_unguarded_writes(
+                repo, {}, output_dir=output_dir,
+            )
+        else:
+            printer_data = run_slither_printers(repo, output_dir=output_dir)
 
     rules = custom_rules or []
 
@@ -692,7 +809,10 @@ def run_cross_referencing(
         if xref.should_promote or in_unguarded:
             promo_reason = xref.promotion_reason()
             if in_unguarded:
-                ug_note = "in unguarded state-mutating function (slither vars-and-auth)"
+                if is_soroban:
+                    ug_note = "in unguarded state-mutating function (soroban require_auth scan)"
+                else:
+                    ug_note = "in unguarded state-mutating function (slither vars-and-auth)"
                 promo_reason = f"{promo_reason}; {ug_note}" if promo_reason else ug_note
             promoted.append(ConfirmedLead(
                 detector=s.detector,

@@ -17,6 +17,7 @@ Runs external threat-modeling and property-specification tools:
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from audit_core.models import AttackTree, AttackTreeNode, Hypothesis, RiskCluster, ThreatModel
@@ -25,6 +26,7 @@ from audit_core.runner import log, run, save_raw, which
 PHASE = "2.1.4"
 
 _SOURCE_DIRS = ("src", "contracts", "solidity", "protocol")
+_RS_SOURCE_DIRS = ("contracts", "crates", "src", "programs")
 
 
 def _log(msg: str) -> None:
@@ -37,6 +39,23 @@ def _find_source_root(repo: Path) -> Path:
         if candidate.is_dir() and any(candidate.rglob("*.sol")):
             return candidate
     return repo
+
+
+def _find_rs_source_root(repo: Path) -> Path:
+    """Find the first directory containing .rs files."""
+    for d in _RS_SOURCE_DIRS:
+        candidate = repo / d
+        if candidate.is_dir() and any(candidate.rglob("*.rs")):
+            return candidate
+    return repo
+
+
+def _collect_rs_source_files(root: Path) -> list[Path]:
+    """Collect .rs files under *root*, excluding ``target/``."""
+    return sorted(
+        p for p in root.rglob("*.rs")
+        if "target" not in p.parts
+    )
 
 
 # ── tool runners ────────────────────────────────────────────────────────────
@@ -609,6 +628,127 @@ def run_ityfuzz_check(
     return "ityfuzz"
 
 
+# ── Soroban tool runners ───────────────────────────────────────────────────
+
+
+def run_cargo_fuzz_check(
+    repo: Path,
+    output_dir: Path,
+) -> str | None:
+    """Check for cargo-fuzz / libfuzzer configuration in the repo."""
+    fuzz_dir = repo / "fuzz"
+    has_fuzz_dir = fuzz_dir.is_dir() and any(fuzz_dir.rglob("*.rs"))
+
+    cargo_toml = repo / "Cargo.toml"
+    has_cargo_fuzz = False
+    if cargo_toml.is_file():
+        try:
+            text = cargo_toml.read_text(errors="replace")
+            has_cargo_fuzz = "cargo-fuzz" in text or "libfuzzer" in text
+        except OSError:
+            pass
+
+    if not has_fuzz_dir and not has_cargo_fuzz:
+        _log("no cargo-fuzz configuration found, skipping")
+        return None
+
+    info_lines = ["=== Cargo Fuzz Configuration ===", ""]
+    info_lines.append(f"Fuzz directory: {has_fuzz_dir}")
+    info_lines.append(f"Cargo.toml references: {has_cargo_fuzz}")
+    if has_fuzz_dir:
+        for rs in sorted(fuzz_dir.rglob("*.rs")):
+            info_lines.append(f"  {rs.relative_to(repo)}")
+
+    combined = "\n".join(info_lines)
+    save_raw(output_dir, "cargo-fuzz", combined)
+    _log("cargo-fuzz configuration detected")
+    return "cargo-fuzz"
+
+
+def run_proptest_check(
+    repo: Path,
+    output_dir: Path,
+) -> str | None:
+    """Check for proptest property-based testing in Rust sources."""
+    rs_root = _find_rs_source_root(repo)
+    proptest_files: list[str] = []
+
+    for rs in _collect_rs_source_files(rs_root):
+        try:
+            text = rs.read_text(errors="replace")
+        except OSError:
+            continue
+        if "proptest!" in text or "use proptest" in text:
+            proptest_files.append(str(rs.relative_to(repo)))
+
+    if not proptest_files:
+        _log("no proptest usage found, skipping")
+        return None
+
+    info_lines = ["=== Proptest Configuration ===", ""]
+    info_lines.append(f"Files with proptest: {len(proptest_files)}")
+    for f in proptest_files:
+        info_lines.append(f"  {f}")
+
+    combined = "\n".join(info_lines)
+    save_raw(output_dir, "proptest", combined)
+    _log("proptest configuration detected")
+    return "proptest"
+
+
+def run_cargo_audit_check(
+    repo: Path,
+    output_dir: Path,
+) -> str | None:
+    """Check for cargo-audit availability and Cargo.lock."""
+    if not which("cargo-audit") and not which("cargo"):
+        _log("cargo-audit / cargo not found, skipping")
+        return None
+
+    lock_file = repo / "Cargo.lock"
+    if not lock_file.is_file():
+        _log("no Cargo.lock found, skipping cargo-audit")
+        return None
+
+    info_lines = ["=== Cargo Audit ===", ""]
+    info_lines.append(f"Cargo.lock: {lock_file}")
+    info_lines.append(f"cargo-audit available: {bool(which('cargo-audit'))}")
+
+    combined = "\n".join(info_lines)
+    save_raw(output_dir, "cargo-audit", combined)
+    _log("cargo-audit configuration detected")
+    return "cargo-audit"
+
+
+def run_stellar_cli_check(
+    repo: Path,
+    output_dir: Path,
+) -> str | None:
+    """Check for stellar/soroban CLI availability."""
+    stellar = which("stellar") or which("soroban")
+    if not stellar:
+        _log("stellar/soroban CLI not found, skipping")
+        return None
+
+    has_soroban = any([
+        (repo / "Cargo.toml").is_file(),
+        (repo / "soroban-settings.json").is_file(),
+        any(repo.rglob("*.wasm")),
+    ])
+
+    if not has_soroban:
+        _log("no Soroban project markers found, skipping")
+        return None
+
+    info_lines = ["=== Stellar / Soroban CLI ===", ""]
+    info_lines.append(f"CLI: {stellar}")
+
+    combined = "\n".join(info_lines)
+    save_raw(output_dir, "stellar-cli", combined)
+    _log("stellar/soroban CLI detected")
+    return "stellar-cli"
+
+
 # ── attack tree templates ───────────────────────────────────────────────────
 
 def _leaf(goal: str, *, feasibility: str = "", mitigated: bool = False) -> AttackTreeNode:
@@ -699,6 +839,61 @@ _register("dex", "dex-exploit", _or("Exploit DEX / AMM", [
     _leaf("Reentrancy during swap callback drains reserves", feasibility="high"),
 ]))
 
+# ── Soroban-specific attack tree templates ──────────────────────────────────
+
+# Soroban auth bypass
+_register("soroban-auth", "soroban-auth-bypass", _or("Bypass Soroban authorization", [
+    _leaf("Missing require_auth on privileged function", feasibility="high"),
+    _leaf("Impersonate admin via unchecked Address parameter", feasibility="high"),
+    _leaf("Bypass multi-sig by calling sub-invocations directly", feasibility="medium"),
+    _leaf("Auth context not verified for cross-contract calls", feasibility="medium"),
+    _leaf("Stale admin after transfer — no two-step handover", feasibility="medium"),
+]))
+
+# Soroban cross-contract invocation
+_register("soroban-cross-contract", "soroban-cross-contract-exploit", _or(
+    "Exploit cross-contract invocation", [
+        _leaf("Re-enter via cross-contract callback", feasibility="medium"),
+        _leaf("Call untrusted contract address from user input", feasibility="high"),
+        _leaf("Return value not validated from external invoke", feasibility="high"),
+        _leaf("Dependency contract upgraded to malicious version", feasibility="medium"),
+        _leaf("Resource griefing via unbounded cross-contract loop", feasibility="medium"),
+    ],
+))
+
+# Soroban storage / TTL lifecycle
+_register("soroban-storage", "soroban-ttl-exploit", _or(
+    "Exploit storage / TTL lifecycle", [
+        _leaf("Critical state expires due to insufficient TTL extension", feasibility="high"),
+        _leaf("Temporary storage treated as persistent (data loss)", feasibility="high"),
+        _leaf("TTL extension front-run to grief storage costs", feasibility="medium"),
+        _leaf("Instance storage bloat causes upgrade failure", feasibility="medium"),
+        _leaf("Storage key collision between different data types", feasibility="low"),
+    ],
+))
+
+# Soroban WASM upgrade
+_register("soroban-upgrade", "soroban-wasm-upgrade-exploit", _or(
+    "Exploit WASM upgrade mechanism", [
+        _leaf("Upgrade function callable without admin auth", feasibility="high"),
+        _leaf("No event emitted on upgrade — silent takeover", feasibility="medium"),
+        _leaf("Storage layout incompatibility after upgrade", feasibility="high"),
+        _leaf("Race between upgrade and pending transactions", feasibility="medium"),
+        _leaf("Malicious WASM deployed via compromised build pipeline", feasibility="low"),
+    ],
+))
+
+# Soroban resource exhaustion
+_register("soroban-resource", "soroban-resource-exhaustion", _or(
+    "Resource / compute exhaustion", [
+        _leaf("Unbounded loop exceeds CPU instruction limit", feasibility="high"),
+        _leaf("Large Vec/Map operations exceed memory limit", feasibility="high"),
+        _leaf("Excessive ledger reads/writes in single transaction", feasibility="medium"),
+        _leaf("Event emission flood raises transaction cost", feasibility="medium"),
+        _leaf("Panic unwinding causes unexpected state rollback", feasibility="medium"),
+    ],
+))
+
 
 def _detect_protocol_types(
     fingerprint: dict,
@@ -761,6 +956,18 @@ def _detect_protocol_types(
         types.add("lending")
     if "bridge" in lower_text:
         types.add("bridge")
+
+    # From framework — Soroban-specific types
+    framework = (fingerprint.get("framework", "") or "").lower()
+    if framework == "soroban":
+        types.add("soroban-auth")
+        types.add("soroban-storage")
+        types.add("soroban-cross-contract")
+        types.add("soroban-resource")
+        if upgrade and upgrade != "none":
+            types.add("soroban-upgrade")
+        if any(k in cat for k in ("wasm", "upgrade")):
+            types.add("soroban-upgrade")
 
     return sorted(types)
 
@@ -862,6 +1069,31 @@ Return between 5 and 30 hypotheses depending on the complexity of the code.  \
 Prioritise high-impact scenarios.  Do NOT include markdown fences.\
 """
 
+_SOROBAN_HYPOTHESIS_SYSTEM = """\
+You are a Soroban smart-contract security researcher.  Given Rust/Soroban \
+source code, a protocol fingerprint, and an actor model, generate structured \
+threat hypotheses.  Each hypothesis describes a concrete attack scenario that \
+an auditor should investigate on the Stellar/Soroban platform.
+
+Focus on Soroban-specific risks:
+  - Authorization: require_auth, admin checks, Address impersonation
+  - Storage lifecycle: TTL expiry, temporary vs persistent vs instance storage
+  - Cross-contract: invoke, auth context propagation, reentrancy
+  - Resource limits: CPU instructions, memory, ledger I/O, events
+  - WASM upgrades: unauthorized upgrade, storage layout compatibility
+  - Token: balance tracking, supply conservation, decimal handling
+
+Return a JSON array.  Each element has exactly three string fields:
+  "hypothesis" — a one-sentence description of the attack scenario
+  "riskCluster" — the risk area (e.g. "authorization", "storage-lifecycle", \
+"cross-contract", "resource-exhaustion", "token-integrity", …)
+  "testStrategy" — how to verify: "fuzz", "property-test", "symbolic", \
+"manual-review", or "unit-test"
+
+Return between 5 and 30 hypotheses depending on the complexity of the code.  \
+Prioritise high-impact scenarios.  Do NOT include markdown fences.\
+"""
+
 
 def _collect_sources(repo: Path, *, max_chars: int = 120_000) -> str:
     """Concatenate in-scope Solidity source for the LLM prompt."""
@@ -884,6 +1116,28 @@ def _collect_sources(repo: Path, *, max_chars: int = 120_000) -> str:
     return "\n\n".join(parts)
 
 
+def _collect_soroban_sources(repo: Path, *, max_chars: int = 120_000) -> str:
+    """Concatenate in-scope Rust/Soroban source for the LLM prompt."""
+    rs_root = _find_rs_source_root(repo)
+    parts: list[str] = []
+    total = 0
+    for rs in _collect_rs_source_files(rs_root):
+        try:
+            text = rs.read_text(errors="replace")
+        except OSError:
+            continue
+        # Strip test modules
+        text = re.sub(
+            r"#\[cfg\(test\)\]\s*mod\s+\w+\s*\{.*", "", text, flags=re.DOTALL,
+        )
+        header = f"// ── {rs.relative_to(repo)} ──\n"
+        if total + len(header) + len(text) > max_chars:
+            break
+        parts.append(header + text)
+        total += len(header) + len(text)
+    return "\n\n".join(parts)
+
+
 def generate_hypotheses_llm(
     repo: Path,
     fingerprint: dict,
@@ -891,6 +1145,7 @@ def generate_hypotheses_llm(
     existing_hypotheses: list[dict],
     *,
     output_dir: Path | None = None,
+    framework: str = "",
 ) -> list[Hypothesis]:
     """Generate threat hypotheses via LLM.
 
@@ -903,13 +1158,25 @@ def generate_hypotheses_llm(
         _log("LLM backend not available, skipping hypothesis generation")
         return []
 
-    source_text = _collect_sources(repo)
-    if not source_text:
-        _log("no Solidity sources found for LLM hypothesis generation")
-        return []
+    is_soroban = framework.lower() == "soroban"
+
+    if is_soroban:
+        source_text = _collect_soroban_sources(repo)
+        if not source_text:
+            _log("no Rust/Soroban sources found for LLM hypothesis generation")
+            return []
+        system_prompt = _SOROBAN_HYPOTHESIS_SYSTEM
+        source_label = "Rust / Soroban Source"
+    else:
+        source_text = _collect_sources(repo)
+        if not source_text:
+            _log("no Solidity sources found for LLM hypothesis generation")
+            return []
+        system_prompt = _HYPOTHESIS_SYSTEM
+        source_label = "Solidity Source"
 
     # Build the user prompt with all available context
-    user_parts = [f"## Solidity Source\n\n{source_text}"]
+    user_parts = [f"## {source_label}\n\n{source_text}"]
 
     if fingerprint:
         user_parts.append(
@@ -940,7 +1207,7 @@ def generate_hypotheses_llm(
 
     try:
         raw = complete_json(
-            _HYPOTHESIS_SYSTEM,
+            system_prompt,
             user_prompt,
             schema={
                 "type": "array",
@@ -1021,11 +1288,15 @@ def run_threat_tooling(
     tool_dir = output_dir / "threat-tools" if output_dir else repo / "threat-tools"
     tool_dir.mkdir(parents=True, exist_ok=True)
 
+    fp = fingerprint or {}
+    framework = (fp.get("framework") or "").lower()
+    is_soroban = framework == "soroban"
+
     new_clusters: list[RiskCluster] = []
     tool_outputs: dict[str, str | None] = {}
 
     if not skip_tools:
-        # Threat-model-as-code tools
+        # Framework-agnostic: threat-model-as-code tools
         threagile_clusters = run_threagile(repo, tool_dir)
         new_clusters.extend(threagile_clusters)
 
@@ -1036,20 +1307,27 @@ def run_threat_tooling(
         stride_clusters = run_stride_gpt(repo, tool_dir)
         new_clusters.extend(stride_clusters)
 
-        # Executable property tools
-        tool_outputs["scribble"] = run_scribble(repo, tool_dir)
-        tool_outputs["echidna"] = run_echidna_config(repo, tool_dir)
-        tool_outputs["certora"] = run_certora_check(repo, tool_dir)
-        tool_outputs["foundry_invariants"] = run_foundry_invariant_check(repo, tool_dir)
+        if is_soroban:
+            # Soroban-specific tools
+            tool_outputs["cargo_fuzz"] = run_cargo_fuzz_check(repo, tool_dir)
+            tool_outputs["proptest"] = run_proptest_check(repo, tool_dir)
+            tool_outputs["cargo_audit"] = run_cargo_audit_check(repo, tool_dir)
+            tool_outputs["stellar_cli"] = run_stellar_cli_check(repo, tool_dir)
+        else:
+            # Solidity-specific: executable property tools
+            tool_outputs["scribble"] = run_scribble(repo, tool_dir)
+            tool_outputs["echidna"] = run_echidna_config(repo, tool_dir)
+            tool_outputs["certora"] = run_certora_check(repo, tool_dir)
+            tool_outputs["foundry_invariants"] = run_foundry_invariant_check(repo, tool_dir)
 
-        # Symbolic execution tools
-        tool_outputs["horus"] = run_horus(repo, tool_dir)
-        tool_outputs["halmos"] = run_halmos(repo, tool_dir)
-        tool_outputs["kontrol"] = run_kontrol(repo, tool_dir)
+            # Symbolic execution tools
+            tool_outputs["horus"] = run_horus(repo, tool_dir)
+            tool_outputs["halmos"] = run_halmos(repo, tool_dir)
+            tool_outputs["kontrol"] = run_kontrol(repo, tool_dir)
 
-        # Additional fuzzers
-        tool_outputs["medusa"] = run_medusa_check(repo, tool_dir)
-        tool_outputs["ityfuzz"] = run_ityfuzz_check(repo, tool_dir)
+            # Additional fuzzers
+            tool_outputs["medusa"] = run_medusa_check(repo, tool_dir)
+            tool_outputs["ityfuzz"] = run_ityfuzz_check(repo, tool_dir)
     else:
         _log("skip-tools: all external tools skipped")
 
@@ -1080,7 +1358,6 @@ def run_threat_tooling(
                 setattr(result, key, val)
 
     # Attack trees — build from fingerprint + accumulated threat model
-    fp = fingerprint or {}
     attack_trees = build_attack_trees(fp, result.to_dict())
     if attack_trees:
         result.attackTrees = attack_trees
@@ -1092,6 +1369,7 @@ def run_threat_tooling(
         llm_hypotheses = generate_hypotheses_llm(
             repo, fp, actors, existing_tm.get("hypotheses", []),
             output_dir=tool_dir,
+            framework=framework,
         )
         if llm_hypotheses:
             existing_h = result.hypotheses if isinstance(result.hypotheses, list) else []

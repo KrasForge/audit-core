@@ -12,6 +12,7 @@ from audit_core.phases.p2_threat_modeling.trust_boundaries import (
     _boundaries_from_actors,
     _boundaries_from_attack_surface,
     _boundaries_from_fingerprint,
+    _boundaries_from_soroban_patterns,
     _dedup_boundaries,
     run_trust_boundaries,
 )
@@ -39,6 +40,27 @@ def _attack_surface(deps=None, async_boundaries=None):
     return {
         "dependencies": deps or [],
         "asyncBoundaries": async_boundaries or [],
+    }
+
+
+def _soroban_fingerprint(
+    upgrade="",
+    composition="",
+    ercs=None,
+    unusual=None,
+    storage=None,
+    panic=0,
+    unwrap=0,
+):
+    return {
+        "framework": "soroban",
+        "upgradeModel": upgrade,
+        "compositionModel": composition,
+        "ercsDetected": ercs or [],
+        "unusualPatterns": unusual or [],
+        "storagePatterns": storage or {},
+        "panicCount": panic,
+        "unwrapCount": unwrap,
     }
 
 
@@ -251,6 +273,154 @@ class TestRunTrustBoundaries:
         j = json.dumps(d)
         loaded = json.loads(j)
         assert len(loaded["trustBoundaries"]) > 0
+
+
+# ── Soroban boundaries ─────────────────────────────────────────────────────
+
+
+class TestBoundariesFromSorobanPatterns:
+    def test_empty_inputs(self):
+        result = _boundaries_from_soroban_patterns({}, {}, {})
+        assert result == []
+
+    def test_cross_contract_invoke_from_value_flows(self):
+        attack_surface = {"valueFlows": [{"mechanism": "invoke_contract"}]}
+        result = _boundaries_from_soroban_patterns({}, {}, attack_surface)
+        assert any("cross-contract" in b.name.lower() for b in result)
+
+    def test_cross_contract_invoke_from_unusual_patterns(self):
+        fp = {"unusualPatterns": ["invoke_contract detected in 3 files"]}
+        result = _boundaries_from_soroban_patterns(fp, {}, {})
+        assert any("invoke" in b.name.lower() for b in result)
+
+    def test_ledger_storage_temporary(self):
+        fp = {"storagePatterns": {"temporary": 5}}
+        result = _boundaries_from_soroban_patterns(fp, {}, {})
+        ttl_b = [b for b in result if "ttl" in b.name.lower() or "storage" in b.name.lower()]
+        assert ttl_b
+        assert ttl_b[0].riskLevel == "high"
+
+    def test_ledger_storage_persistent_no_ttl(self):
+        fp = {"storagePatterns": {"persistent": 3}, "unusualPatterns": []}
+        result = _boundaries_from_soroban_patterns(fp, {}, {})
+        ttl_b = [b for b in result if "ttl" in b.name.lower() or "storage" in b.name.lower()]
+        assert ttl_b
+        assert any("not extended" in a for a in ttl_b[0].assumptions)
+
+    def test_ledger_storage_persistent_with_ttl(self):
+        fp = {"storagePatterns": {"persistent": 3}, "unusualPatterns": ["extend_ttl in 2 files"]}
+        result = _boundaries_from_soroban_patterns(fp, {}, {})
+        ttl_b = [b for b in result if "ttl" in b.name.lower() or "storage" in b.name.lower()]
+        assert ttl_b
+        assert ttl_b[0].riskLevel == "medium"
+
+    def test_panic_unwrap_dos(self):
+        fp = {"panicCount": 3, "unwrapCount": 4}
+        result = _boundaries_from_soroban_patterns(fp, {}, {})
+        panic_b = [b for b in result if "panic" in b.name.lower() or "dos" in b.name.lower()]
+        assert panic_b
+        assert "7" in panic_b[0].crossingData
+        assert panic_b[0].riskLevel == "high"
+
+    def test_panic_low_count(self):
+        fp = {"panicCount": 1, "unwrapCount": 1}
+        result = _boundaries_from_soroban_patterns(fp, {}, {})
+        panic_b = [b for b in result if "panic" in b.name.lower()]
+        assert panic_b
+        assert panic_b[0].riskLevel == "medium"
+
+    def test_missing_require_auth(self):
+        actors = {
+            "authModel": "require_auth",
+            "missingAuthFunctions": ["deposit", "withdraw", "set_admin"],
+        }
+        result = _boundaries_from_soroban_patterns({}, actors, {})
+        auth_b = [b for b in result if "require_auth" in b.name.lower() or "missing" in b.name.lower()]
+        assert auth_b
+        assert auth_b[0].riskLevel == "high"
+        assert "3" in auth_b[0].crossingData
+
+    def test_no_missing_auth_no_boundary(self):
+        actors = {"authModel": "require_auth", "missingAuthFunctions": []}
+        result = _boundaries_from_soroban_patterns({}, actors, {})
+        auth_b = [b for b in result if "missing" in b.name.lower()]
+        assert not auth_b
+
+    def test_sep41_token_boundary(self):
+        fp = {"ercsDetected": ["SEP-41"]}
+        result = _boundaries_from_soroban_patterns(fp, {}, {})
+        assert any("sep-41" in b.name.lower() for b in result)
+
+    def test_sep10_auth_boundary(self):
+        fp = {"ercsDetected": ["SEP-10"]}
+        result = _boundaries_from_soroban_patterns(fp, {}, {})
+        assert any("sep-10" in b.name.lower() for b in result)
+
+    def test_resource_limits(self):
+        fp = {"unusualPatterns": ["resource budget exceeded in test"]}
+        result = _boundaries_from_soroban_patterns(fp, {}, {})
+        assert any("resource" in b.name.lower() for b in result)
+
+
+class TestSorobanOrchestrator:
+    def test_soroban_skips_chain_checks(self, tmp_path):
+        """Soroban path should not produce EVM-specific boundaries."""
+        fp = _soroban_fingerprint(
+            unusual=["invoke_contract in 2 files"],
+            storage={"persistent": 3, "temporary": 1},
+            panic=2,
+        )
+        actors = _actors(auth_model="require_auth")
+        result = run_trust_boundaries(tmp_path, actors, fp, {}, {}, output_dir=tmp_path)
+        names = [b.name for b in result.trustBoundaries]
+        # Should NOT contain EVM-specific boundaries
+        assert not any("push0" in n.lower() for n in names)
+        assert not any("eip-1153" in n.lower() or "transient" in n.lower() for n in names)
+        assert not any("create2" in n.lower() or "metamorphic" in n.lower() for n in names)
+        # Should contain Soroban boundaries
+        assert any("invoke" in n.lower() or "cross-contract" in n.lower() for n in names)
+        assert any("ttl" in n.lower() or "storage" in n.lower() for n in names)
+
+    def test_soroban_wasm_upgrade_boundary(self, tmp_path):
+        fp = _soroban_fingerprint(upgrade="wasm update_current_contract_wasm")
+        result = run_trust_boundaries(tmp_path, {}, fp, {}, {}, output_dir=tmp_path)
+        assert any("wasm" in b.name.lower() for b in result.trustBoundaries)
+
+    def test_solidity_still_uses_chain_checks(self, tmp_path):
+        """Non-Soroban path should use EVM chain checks."""
+        fp = {
+            "upgradeModel": "UUPS",
+            "chainChecks": {"push0Risk": True},
+        }
+        result = run_trust_boundaries(tmp_path, {}, fp, {}, {}, output_dir=tmp_path)
+        names = [b.name for b in result.trustBoundaries]
+        assert any("push0" in n.lower() or "evm" in n.lower() for n in names)
+
+    def test_soroban_full_profile(self, tmp_path):
+        fp = _soroban_fingerprint(
+            upgrade="wasm",
+            composition="bridge endpoint",
+            ercs=["SEP-41"],
+            unusual=["invoke_contract detected", "extend_ttl in 3 files"],
+            storage={"persistent": 5, "temporary": 2, "instance": 1},
+            panic=3,
+            unwrap=8,
+        )
+        actors = _actors(
+            actors_list=[{"name": "admin", "trustLevel": "trusted", "powers": ["upgrade"]}],
+            auth_model="require_auth",
+        )
+        attack_surface = _attack_surface(
+            deps=[{"name": "soroban-sdk", "type": "framework", "bugFamilies": []}],
+        )
+        result = run_trust_boundaries(tmp_path, actors, fp, attack_surface, {}, output_dir=tmp_path)
+        assert len(result.trustBoundaries) >= 5
+        names = [b.name for b in result.trustBoundaries]
+        assert any("wasm" in n.lower() for n in names)
+        assert any("bridge" in n.lower() for n in names)
+        assert any("sep-41" in n.lower() for n in names)
+        assert any("invoke" in n.lower() or "cross-contract" in n.lower() for n in names)
+        assert any("panic" in n.lower() or "dos" in n.lower() for n in names)
 
 
 # ── CLI ────────────────────────────────────────────────────────────────────

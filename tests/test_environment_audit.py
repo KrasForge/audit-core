@@ -13,14 +13,19 @@ from audit_core.phases.p2_threat_modeling.environment_audit import (
     _assumptions_from_attack_surface,
     _assumptions_from_fingerprint,
     _assumptions_from_scope,
+    _assumptions_from_soroban_fingerprint,
+    _assumptions_from_soroban_token,
     _assumptions_from_value_flow,
     _assumptions_from_weird_erc20,
     _classify_risk,
     _dedup_assumptions,
     _extract_function_name,
+    _extract_rs_function_name,
+    _has_rs_validation,
     _has_validation,
     _run_erc20_verifier,
     _scan_external_state_dependencies,
+    _scan_soroban_external_state_dependencies,
     run_environment_audit,
 )
 
@@ -682,3 +687,358 @@ contract Vault {
         content = files[0].read_text()
         assert "External State Dependencies" in content
         assert "latestAnswer" in content
+
+
+# ── Soroban assumptions ────────────────────────────────────────────────────
+
+
+class TestAssumptionsFromSorobanFingerprint:
+    def test_empty(self):
+        assert len(_assumptions_from_soroban_fingerprint({})) >= 1  # resource limits always
+
+    def test_persistent_storage(self):
+        fp = {"storagePatterns": {"persistent": 5}}
+        result = _assumptions_from_soroban_fingerprint(fp)
+        assert any("ttl" in a.assumption.lower() or "expiry" in a.assumption.lower() for a in result)
+
+    def test_temporary_storage(self):
+        fp = {"storagePatterns": {"temporary": 3}}
+        result = _assumptions_from_soroban_fingerprint(fp)
+        assert any("temporary" in a.assumption.lower() for a in result)
+
+    def test_instance_storage(self):
+        fp = {"storagePatterns": {"instance": 2}}
+        result = _assumptions_from_soroban_fingerprint(fp)
+        assert any("instance" in a.assumption.lower() for a in result)
+
+    def test_panic_unwrap(self):
+        fp = {"panicCount": 3, "unwrapCount": 4}
+        result = _assumptions_from_soroban_fingerprint(fp)
+        assert any("7" in a.assumption and "panic" in a.assumption.lower() for a in result)
+
+    def test_wasm_upgrade(self):
+        fp = {"upgradeModel": "wasm update_current_contract_wasm"}
+        result = _assumptions_from_soroban_fingerprint(fp)
+        assert any("wasm" in a.assumption.lower() and "auth" in a.assumption.lower() for a in result)
+        assert any("storage" in a.assumption.lower() and "compatible" in a.assumption.lower() for a in result)
+
+    def test_resource_limits_always(self):
+        result = _assumptions_from_soroban_fingerprint({})
+        assert any("resource" in a.assumption.lower() or "budget" in a.assumption.lower() for a in result)
+
+    def test_cross_contract_invoke(self):
+        fp = {"unusualPatterns": ["invoke_contract in 3 files"]}
+        result = _assumptions_from_soroban_fingerprint(fp)
+        assert any("invoke" in a.assumption.lower() or "cross-contract" in a.assumption.lower() for a in result)
+
+
+class TestAssumptionsFromSorobanToken:
+    def test_no_token(self):
+        assert _assumptions_from_soroban_token({}) == []
+        assert _assumptions_from_soroban_token({"ercsDetected": ["SEP-10"]}) == []
+
+    def test_sep41_token(self):
+        result = _assumptions_from_soroban_token({"ercsDetected": ["SEP-41"]})
+        assert len(result) >= 6
+        assumptions = [a.assumption.lower() for a in result]
+        assert any("require_auth" in a for a in assumptions)
+        assert any("ttl" in a for a in assumptions)
+        assert any("panic" in a for a in assumptions)
+        assert any("overflow" in a or "math" in a for a in assumptions)
+
+    def test_token_in_unusual_patterns(self):
+        result = _assumptions_from_soroban_token({"unusualPatterns": ["token::Client in 5 files"]})
+        assert len(result) >= 6
+
+    def test_each_has_breakage(self):
+        result = _assumptions_from_soroban_token({"ercsDetected": ["SEP-41"]})
+        for a in result:
+            assert a.breakageConsequence
+            assert not a.enforcedInCode
+
+
+# ── Soroban Rust helpers ───────────────────────────────────────────────────
+
+
+class TestExtractRsFunctionName:
+    def test_finds_pub_fn(self):
+        lines = [
+            "impl Contract {",
+            "    pub fn deposit(env: Env, from: Address, amount: i128) {",
+            "        token::Client::new(&env, &token_id).transfer(&from, &to, &amount);",
+            "    }",
+        ]
+        assert "deposit" in _extract_rs_function_name(lines, 2)
+
+    def test_finds_private_fn(self):
+        lines = [
+            "fn helper(env: &Env) -> i128 {",
+            "    env.storage().persistent().get(&key).unwrap()",
+            "}",
+        ]
+        assert "helper" in _extract_rs_function_name(lines, 1)
+
+    def test_unknown_when_no_fn(self):
+        lines = ["let x = env.invoke_contract(&addr, &sym, &args);"]
+        assert _extract_rs_function_name(lines, 0) == "<unknown>"
+
+
+class TestHasRsValidation:
+    def test_require_auth_nearby(self):
+        lines = [
+            "pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {",
+            "    from.require_auth();",
+            "    token::Client::new(&env, &token_id).transfer(&from, &to, &amount);",
+            "}",
+        ]
+        assert _has_rs_validation(lines, 2) is True
+
+    def test_question_mark_operator(self):
+        lines = [
+            "pub fn get_data(env: Env) -> Option<i128> {",
+            "    let val = env.storage().persistent().get(&key)?;",
+            "    Some(val)",
+            "}",
+        ]
+        assert _has_rs_validation(lines, 1) is True
+
+    def test_no_validation(self):
+        lines = [
+            "pub fn read(env: Env) -> i128 {",
+            "    token::Client::new(&env, &addr).balance(&user)",
+            "}",
+        ]
+        assert _has_rs_validation(lines, 1) is False
+
+
+# ── Soroban external state dependency scanning ─────────────────────────────
+
+
+class TestScanSorobanExternalStateDependencies:
+    def _write_rs(self, tmp_path: Path, crate_name: str, content: str) -> Path:
+        d = tmp_path / "contracts" / crate_name / "src"
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / "lib.rs"
+        f.write_text(content)
+        return f
+
+    def test_token_client(self, tmp_path):
+        self._write_rs(tmp_path, "vault", """
+use soroban_sdk::token;
+impl Vault {
+    pub fn deposit(env: Env, from: Address, amount: i128) {
+        let client = token::Client::new(&env, &token_id);
+        client.transfer(&from, &contract_addr, &amount);
+    }
+}
+""")
+        deps = _scan_soroban_external_state_dependencies(tmp_path, {})
+        assert len(deps) >= 1
+        assert any(d.dependencyType == "token-client" for d in deps)
+
+    def test_invoke_contract(self, tmp_path):
+        self._write_rs(tmp_path, "bridge", """
+impl Bridge {
+    pub fn relay(env: Env, target: Address, data: Bytes) {
+        env.invoke_contract(&target, &symbol!("receive"), data);
+    }
+}
+""")
+        deps = _scan_soroban_external_state_dependencies(tmp_path, {})
+        assert any(d.dependencyType == "cross-contract-invoke" for d in deps)
+        invoke_dep = [d for d in deps if d.dependencyType == "cross-contract-invoke"][0]
+        assert invoke_dep.inTxManipulable is True
+
+    def test_ledger_timestamp(self, tmp_path):
+        self._write_rs(tmp_path, "timelock", """
+impl Timelock {
+    pub fn check_expiry(env: Env) -> bool {
+        let now = env.ledger().timestamp();
+        now > self.deadline
+    }
+}
+""")
+        deps = _scan_soroban_external_state_dependencies(tmp_path, {})
+        assert any(d.dependencyType == "ledger-timestamp" for d in deps)
+
+    def test_temporary_storage_read(self, tmp_path):
+        self._write_rs(tmp_path, "cache", """
+impl Cache {
+    pub fn get_cached(env: Env, key: DataKey) -> Option<i128> {
+        env.storage().temporary().get(&key)
+    }
+}
+""")
+        deps = _scan_soroban_external_state_dependencies(tmp_path, {})
+        assert any(d.dependencyType == "temporary-storage-read" for d in deps)
+
+    def test_skips_comments(self, tmp_path):
+        self._write_rs(tmp_path, "commented", """
+impl Foo {
+    pub fn bar(env: Env) {
+        // token::Client::new(&env, &addr);
+    }
+}
+""")
+        deps = _scan_soroban_external_state_dependencies(tmp_path, {})
+        assert len(deps) == 0
+
+    def test_skips_test_modules(self, tmp_path):
+        self._write_rs(tmp_path, "tested", """
+impl Foo {
+    pub fn bar(env: Env) -> i128 {
+        42
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    fn test_thing() {
+        let client = token::Client::new(&env, &addr);
+    }
+}
+""")
+        deps = _scan_soroban_external_state_dependencies(tmp_path, {})
+        assert len(deps) == 0
+
+    def test_deduplicates(self, tmp_path):
+        self._write_rs(tmp_path, "dedup", """
+impl Dedup {
+    pub fn foo(env: Env) {
+        let c = token::Client::new(&env, &a);
+        let d = token::Client::new(&env, &b);
+    }
+}
+""")
+        deps = _scan_soroban_external_state_dependencies(tmp_path, {})
+        token_deps = [d for d in deps if d.dependencyType == "token-client"]
+        assert len(token_deps) == 1
+
+    def test_validation_lowers_risk(self, tmp_path):
+        self._write_rs(tmp_path, "validated", """
+impl Safe {
+    pub fn safe_call(env: Env, from: Address, amount: i128) {
+        from.require_auth();
+        token::Client::new(&env, &token_id).transfer(&from, &to, &amount);
+    }
+}
+""")
+        deps = _scan_soroban_external_state_dependencies(tmp_path, {})
+        token_deps = [d for d in deps if d.dependencyType == "token-client"]
+        assert token_deps
+        assert token_deps[0].validationFound is True
+        assert token_deps[0].risk == "low"
+
+    def test_no_rs_files(self, tmp_path):
+        assert _scan_soroban_external_state_dependencies(tmp_path, {}) == []
+
+    def test_multiple_files(self, tmp_path):
+        self._write_rs(tmp_path, "a", """
+impl A {
+    pub fn foo(env: Env) {
+        let c = token::Client::new(&env, &addr);
+    }
+}
+""")
+        d = tmp_path / "contracts" / "b" / "src"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "lib.rs").write_text("""
+impl B {
+    pub fn bar(env: Env) {
+        let ts = env.ledger().timestamp();
+    }
+}
+""")
+        deps = _scan_soroban_external_state_dependencies(tmp_path, {})
+        types = {d.dependencyType for d in deps}
+        assert "token-client" in types
+        assert "ledger-timestamp" in types
+
+
+# ── Soroban orchestrator integration ───────────────────────────────────────
+
+
+class TestRunEnvironmentAuditSoroban:
+    def _write_rs(self, tmp_path: Path, crate_name: str, content: str) -> Path:
+        d = tmp_path / "contracts" / crate_name / "src"
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / "lib.rs"
+        f.write_text(content)
+        return f
+
+    def test_soroban_skips_evm_checks(self, tmp_path):
+        fp = {
+            "framework": "soroban",
+            "ercsDetected": ["SEP-41"],
+            "storagePatterns": {"persistent": 3},
+        }
+        result = run_environment_audit(tmp_path, fp, {}, {}, {}, {}, {}, output_dir=tmp_path, skip_tools=True)
+        assumptions = [a.assumption.lower() for a in result.environmentAssumptions]
+        assert not any("erc-20" in a for a in assumptions)
+        assert not any("push0" in a for a in assumptions)
+        assert not any("eip-1153" in a or "transient storage" in a for a in assumptions)
+        assert any("ttl" in a or "expiry" in a for a in assumptions)
+        assert any("resource" in a or "budget" in a for a in assumptions)
+
+    def test_soroban_token_assumptions(self, tmp_path):
+        fp = {"framework": "soroban", "ercsDetected": ["SEP-41"]}
+        result = run_environment_audit(tmp_path, fp, {}, {}, {}, {}, {}, output_dir=tmp_path, skip_tools=True)
+        assumptions = [a.assumption.lower() for a in result.environmentAssumptions]
+        assert any("require_auth" in a for a in assumptions)
+
+    def test_soroban_ext_deps_scanned(self, tmp_path):
+        self._write_rs(tmp_path, "vault", """
+impl Vault {
+    pub fn withdraw(env: Env, user: Address, amount: i128) {
+        let client = token::Client::new(&env, &token_id);
+        client.transfer(&contract, &user, &amount);
+    }
+}
+""")
+        fp = {"framework": "soroban"}
+        result = run_environment_audit(tmp_path, fp, {}, {}, {}, {}, {}, output_dir=tmp_path, skip_tools=True)
+        assert len(result.externalStateDependencies) >= 1
+        assert any(d.dependencyType == "token-client" for d in result.externalStateDependencies)
+
+    def test_solidity_still_uses_evm_path(self, tmp_path):
+        fp = {"ercsDetected": ["ERC-20"], "chainChecks": {"push0Risk": True}}
+        result = run_environment_audit(tmp_path, fp, {}, {}, {}, {}, {}, output_dir=tmp_path, skip_tools=True)
+        assumptions = [a.assumption.lower() for a in result.environmentAssumptions]
+        assert any("push0" in a for a in assumptions)
+        assert any("fee" in a for a in assumptions)
+
+    def test_soroban_saves_raw(self, tmp_path):
+        fp = {"framework": "soroban", "storagePatterns": {"persistent": 1}}
+        run_environment_audit(tmp_path, fp, {}, {}, {}, {}, {}, output_dir=tmp_path, skip_tools=True)
+        raw_dir = tmp_path / "raw"
+        assert raw_dir.exists()
+        files = list(raw_dir.glob("*environment-audit*"))
+        assert len(files) == 1
+
+    def test_soroban_full_profile(self, tmp_path):
+        self._write_rs(tmp_path, "protocol", """
+impl Protocol {
+    pub fn process(env: Env, user: Address) {
+        user.require_auth();
+        let ts = env.ledger().timestamp();
+        let client = token::Client::new(&env, &token_id);
+        client.transfer(&user, &contract, &100);
+    }
+}
+""")
+        fp = {
+            "framework": "soroban",
+            "ercsDetected": ["SEP-41"],
+            "upgradeModel": "wasm",
+            "storagePatterns": {"persistent": 5, "temporary": 2, "instance": 1},
+            "panicCount": 2,
+            "unwrapCount": 3,
+            "unusualPatterns": ["invoke_contract in 2 files"],
+        }
+        actors = {"actors": [{"name": "Admin", "trustLevel": "admin", "powers": ["upgrade"]}]}
+        result = run_environment_audit(
+            tmp_path, fp, {}, {}, actors, {}, {},
+            output_dir=tmp_path, skip_tools=True,
+        )
+        assert len(result.environmentAssumptions) >= 8
+        assert len(result.externalStateDependencies) >= 1

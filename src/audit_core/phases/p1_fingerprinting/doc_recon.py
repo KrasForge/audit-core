@@ -40,17 +40,17 @@ def _git_recent_changes(repo: Path, months: int = 3) -> list[str]:
 
 
 def _git_contributor_count(repo: Path) -> int:
-    """Count unique contributors via ``git shortlog -sn``."""
+    """Count unique contributors via ``git log --format=%ae``."""
     result = run(
-        ["git", "shortlog", "-sn", "--no-merges", "--", "."],
+        ["git", "log", "--format=%ae", "--no-merges"],
         cwd=repo,
         timeout=30,
     )
     if result.returncode != 0 or not result.stdout:
         return 0
-    return len([
-        line for line in result.stdout.strip().splitlines() if line.strip()
-    ])
+    return len(set(
+        line.strip() for line in result.stdout.strip().splitlines() if line.strip()
+    ))
 
 
 _TODO_PATTERN = re.compile(

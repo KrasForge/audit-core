@@ -10,12 +10,14 @@ End-to-end smart contract security automation — from scoping to remediation.
 
 `audit-core` is a 10-phase pipeline that automates the mechanical work of a smart contract audit. Point it at a repo and it produces structured JSON artefacts at every stage: scope definition, codebase fingerprinting, threat modeling, static analysis triage, manual review prep, dynamic analysis orchestration, exploit development, severity calibration, report generation, and remediation tracking.
 
-It wraps 30+ industry tools (Slither, Aderyn, Mythril, Semgrep, Foundry, Echidna, Medusa, Heimdall, sol2uml, Surya, …) behind a single CLI, normalizing their output into a unified data model. Every tool is optional — subcommands degrade gracefully when a binary is missing.
+It wraps 30+ industry tools (Slither, Aderyn, Mythril, Semgrep, Foundry, Echidna, Medusa, Heimdall, sol2uml, Surya, cargo-call-stack, Kani, …) behind a single CLI, normalizing their output into a unified data model. Every tool is optional — subcommands degrade gracefully when a binary is missing.
 
 **Key capabilities:**
 
-- **57 CLI subcommands** covering the full audit lifecycle, each with a short alias
+- **58 CLI subcommands** covering the full audit lifecycle, each with a short alias
 - **53 MCP tools** exposing the same pipeline to LLM agents (Copilot, Claude, custom)
+- **Multi-framework** — EVM/Solidity and Soroban/Stellar Rust, with framework-aware fingerprinting, visualization, and analysis
+- **Graph analysis** — DOT and Mermaid parsers (call graphs, inheritance, sequence diagrams, flowcharts, classDiagrams), structural fact extraction, cross-referencing, trait hierarchy analysis
 - **Composability detection** — read-only reentrancy maps, hook/callback inventory, token compatibility matrix, approval exposure graphs, ERC compliance diffs, reentrancy lock scope analysis
 - **LLM integration** — optional threat hypothesis generation, invariant extraction, triage reasoning, PoC scaffolding, Semgrep rule generation, report drafting (Ollama, OpenAI, Anthropic, OpenRouter)
 - **Triage enrichment** — DASP-10 classification, root-cause correlation, 0.0–1.0 confidence scoring, per-detector hit rates
@@ -256,8 +258,9 @@ All optional — the framework orchestrates these when available:
 | Bytecode | Heimdall, Panoramix, Ethpector, EVMole, evm-cfg-builder, Ethersolve |
 | Visualization | sol2uml, Surya, Solgraph, Ethersplay |
 | Dynamic | Foundry (forge), Echidna, Medusa, fuzz-utils |
-| Formal verification | Certora, Scribble |
+| Formal verification | Certora, Scribble, Kani |
 | Metrics | tokei, cloc, solidity-code-metrics |
+| Soroban/Stellar | cargo-call-stack, proptest, cargo-fuzz |
 | Threat modeling | Threagile, Pytm, Threatspec |
 | Other | Bulloak, git-cliff, erc20-verifier, Trace2Inv, Auditbase |
 
@@ -309,7 +312,7 @@ All artefacts are backed by typed Python dataclasses in [`src/audit_core/models.
 | `AttackSurface` | `attack-surface.json` | Async boundaries, lifecycle, timing, invariants, coverage |
 | `Recon` | `recon.json` | Previous audits, related exploits, spec drift, git history |
 | `Visualizations` | `visualizations.json` | Call graphs, inheritance, storage maps, CFGs, decompilations |
-| `GraphAnalysis` | `graph-analysis.json` | Call graph facts, inheritance patterns, CFG metrics, cross-references |
+| `GraphAnalysis` | `graph-analysis.json` | Call graph facts, inheritance patterns, CFG metrics, cross-references, trait analysis, upgrade topology |
 | `ThreatModel` | `threat-model.json` | Trust boundaries, risk clusters, review queue, hypotheses |
 | `Invariants` | `invariants.json` | Accounting, authorization, lifecycle, economic invariants |
 | `StaticAnalysis` | `static-analysis.json` | Tool runs and normalized findings |
@@ -336,7 +339,7 @@ All artefacts are backed by typed Python dataclasses in [`src/audit_core/models.
 ## Testing
 
 ```bash
-pytest                  # 3700+ tests
+pytest                  # 4200+ tests
 pytest -x -q            # stop on first failure
 ```
 

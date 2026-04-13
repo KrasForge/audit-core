@@ -28,6 +28,37 @@ def _log(msg: str) -> None:
     log(PHASE, msg)
 
 
+# ── Rust / Soroban path helpers ─────────────────────────────────────────────
+
+_RS_SOURCE_DIRS = ("contracts", "crates", "src", "programs")
+
+
+def _find_rs_source_root(repo: Path) -> Path:
+    """Return the first conventional Rust source directory found."""
+    for d in _RS_SOURCE_DIRS:
+        candidate = repo / d
+        if candidate.is_dir() and any(candidate.rglob("*.rs")):
+            return candidate
+    return repo
+
+
+def _in_scope_rs_files(repo: Path, scope: dict) -> list[str]:
+    """Return in-scope ``.rs`` file paths (relative to *repo*)."""
+    in_scope: list[str] = scope.get("inScope", [])
+    out_scope: list[str] = scope.get("outOfScope", [])
+    rs_files: list[str] = []
+    for p in repo.rglob("*.rs"):
+        rel = str(p.relative_to(repo))
+        if any(seg in rel for seg in ("target/", "test/", "tests/")):
+            continue
+        if out_scope and any(o in rel for o in out_scope):
+            continue
+        if in_scope and not any(s in rel for s in in_scope):
+            continue
+        rs_files.append(rel)
+    return sorted(rs_files)
+
+
 # ── forge coverage parsing ──────────────────────────────────────────────────
 
 _COV_LINE = re.compile(
@@ -116,6 +147,13 @@ SENSITIVE_PATTERNS = (
     "bridge", "settlement", "mint", "redeem", "withdraw",
     "deposit", "swap", "liquidat", "oracle", "fee",
     "treasury", "escrow",
+)
+
+SOROBAN_SENSITIVE_PATTERNS = (
+    "token", "vault", "pool", "staking", "reward",
+    "bridge", "mint", "withdraw", "deposit", "swap",
+    "liquidat", "oracle", "fee", "treasury", "escrow",
+    "admin", "auth", "upgrade", "storage", "ttl",
 )
 
 
@@ -219,6 +257,12 @@ def _matches_sensitive_pattern(filename: str) -> bool:
     """Check if a filename matches any sensitive pattern."""
     lower = filename.lower()
     return any(p in lower for p in SENSITIVE_PATTERNS)
+
+
+def _matches_soroban_sensitive_pattern(filename: str) -> bool:
+    """Check if a Rust filename matches any Soroban-sensitive pattern."""
+    lower = filename.lower()
+    return any(p in lower for p in SOROBAN_SENSITIVE_PATTERNS)
 
 
 def identify_happy_path_only(
@@ -463,6 +507,169 @@ def run_forge_snapshot(
 
 # ── orchestrator ────────────────────────────────────────────────────────────
 
+# ── cargo-tarpaulin coverage ────────────────────────────────────────────────
+
+
+def parse_tarpaulin_json(raw: str) -> list[dict]:
+    """Parse ``cargo tarpaulin --out Json`` output into coverage records.
+
+    Tarpaulin JSON is a list of file-level entries with covered/coverable
+    lines and optional function information.  Returns the same
+    ``{"file", "line", "statement", "branch", "function"}`` shape used
+    by the Solidity parsers.
+    """
+    records: list[dict] = []
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return records
+
+    # Tarpaulin JSON wraps data in a list (one entry per run).
+    entries: list[dict] = []
+    if isinstance(data, list):
+        for item in data:
+            if isinstance(item, dict) and "files" in item:
+                entries.extend(item["files"])
+            elif isinstance(item, dict) and "path" in item:
+                entries.append(item)
+    elif isinstance(data, dict) and "files" in data:
+        entries = data["files"]
+
+    per_file: dict[str, dict] = {}
+    for entry in entries:
+        path = entry.get("path", "")
+        if not path:
+            continue
+        if path not in per_file:
+            per_file[path] = {"covered": 0, "coverable": 0}
+        covered = entry.get("covered", 0)
+        coverable = entry.get("coverable", 0)
+        per_file[path]["covered"] += covered
+        per_file[path]["coverable"] += coverable
+
+    for path, counts in sorted(per_file.items()):
+        coverable = counts["coverable"]
+        covered = counts["covered"]
+        pct = round(covered / coverable * 100, 2) if coverable else 0.0
+        records.append({
+            "file": path,
+            "line": pct,
+            "statement": pct,
+            "branch": 0.0,  # tarpaulin does not report branch separately
+            "function": pct,
+        })
+
+    return records
+
+
+def run_cargo_tarpaulin(
+    repo: Path,
+    *,
+    output_dir: Path | None = None,
+    timeout: int = 600,
+) -> tuple[list[dict], str]:
+    """Run ``cargo tarpaulin`` and return ``(records, lcov_content)``.
+
+    Attempts JSON output first, then falls back to LCOV.
+    Returns ``(records, lcov_raw)`` where *lcov_raw* is non-empty only
+    when LCOV output was available.
+    """
+    _log("running cargo tarpaulin --out Json Lcov")
+    result = run(
+        ["cargo", "tarpaulin", "--out", "Json", "Lcov", "--output-dir", str(output_dir or repo)],
+        cwd=repo,
+        timeout=timeout,
+    )
+    combined = (result.stdout or "") + "\n" + (result.stderr or "")
+    save_raw(output_dir, "cargo-tarpaulin", combined)
+
+    records: list[dict] = []
+    lcov_content = ""
+
+    # JSON output
+    json_path = (output_dir or repo) / "tarpaulin-report.json"
+    if json_path.exists():
+        raw = json_path.read_text(errors="replace")
+        records = parse_tarpaulin_json(raw)
+        if records:
+            _log(f"parsed {len(records)} coverage records from tarpaulin JSON")
+
+    # LCOV output (for function-level analysis)
+    lcov_path = (output_dir or repo) / "lcov.info"
+    if lcov_path.exists():
+        lcov_content = lcov_path.read_text(errors="replace")
+        if not records:
+            records = parse_lcov_to_records(lcov_content)
+            _log(f"parsed {len(records)} coverage records from tarpaulin LCOV (fallback)")
+
+    if not records:
+        _log(f"cargo tarpaulin produced no results (exit {result.returncode})")
+
+    return records, lcov_content
+
+
+# ── cargo-mutants (Rust mutation testing) ───────────────────────────────────
+
+
+def _parse_cargo_mutants_json(raw: str) -> list[dict]:
+    """Parse ``cargo mutants`` outcomes JSON.
+
+    Returns list of ``{"file", "line", "type", "killed"}`` dicts
+    compatible with :func:`compute_mutation_score`.
+    """
+    records: list[dict] = []
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return records
+
+    outcomes = data if isinstance(data, list) else data.get("outcomes", [])
+    for o in outcomes:
+        mutant = o if "function" in o else o.get("scenario", {}).get("mutant", o)
+        killed = o.get("summary", o.get("status", "")) in ("CaughtMutant", "Timeout")
+        records.append({
+            "file": mutant.get("source_file", mutant.get("file", "")),
+            "line": mutant.get("line", 0),
+            "type": mutant.get("genre", mutant.get("type", "")),
+            "killed": killed,
+        })
+
+    return records
+
+
+def run_cargo_mutants(
+    repo: Path,
+    *,
+    output_dir: Path | None = None,
+    timeout: int = 600,
+) -> dict:
+    """Run ``cargo mutants`` and compute mutation scores."""
+    _log("running cargo mutants --json")
+    result = run(
+        ["cargo", "mutants", "--json"],
+        cwd=repo,
+        timeout=timeout,
+    )
+    combined = (result.stdout or "") + "\n" + (result.stderr or "")
+    save_raw(output_dir, "cargo-mutants", combined)
+
+    # cargo mutants writes outcomes.json in mutants.out/
+    mutants_dir = repo / "mutants.out"
+    outcomes_path = mutants_dir / "outcomes.json"
+    raw = ""
+    if outcomes_path.exists():
+        raw = outcomes_path.read_text(errors="replace")
+    elif result.stdout:
+        raw = result.stdout
+
+    mutants = _parse_cargo_mutants_json(raw)
+    _log(f"cargo mutants: {len(mutants)} mutants")
+
+    return compute_mutation_score(mutants)
+
+
+# ── orchestrator ────────────────────────────────────────────────────────────
+
 def run_coverage_analysis(
     repo: Path,
     fingerprint: dict,
@@ -478,99 +685,116 @@ def run_coverage_analysis(
     _log("starting coverage analysis")
 
     records: list[dict] = []
-    framework = fingerprint.get("framework", "")
+    framework = (fingerprint.get("framework") or "").lower()
+    is_soroban = framework == "soroban"
     tool_used = ""
+    lcov_raw = ""  # may be populated by tarpaulin for function-level analysis
 
     if not skip_tools:
-        # Try forge first, then hardhat
-        if which("forge"):
-            # Primary: LCOV structured output
-            _log("running forge coverage --report lcov")
-            lcov_result = run(
-                ["forge", "coverage", "--report", "lcov"],
-                cwd=repo,
-                timeout=600,
-            )
-            lcov_path = repo / "lcov.info"
-            if lcov_result.returncode == 0 and lcov_path.exists():
-                lcov_content = lcov_path.read_text(errors="replace")
-                save_raw(output_dir, "forge-coverage-lcov", lcov_content)
-                records = parse_lcov_to_records(lcov_content)
+        if is_soroban:
+            # ── Soroban / Rust coverage via cargo-tarpaulin ─────────────
+            if which("cargo"):
+                records, lcov_raw = run_cargo_tarpaulin(
+                    repo, output_dir=output_dir,
+                )
                 if records:
-                    tool_used = "forge"
-                    _log(f"parsed {len(records)} coverage records from lcov")
+                    tool_used = "cargo-tarpaulin"
+            else:
+                _log("cargo not found — skipping tarpaulin")
 
-            # Fallback: summary table (regex-based)
             if not records:
-                _log("running forge coverage --report summary (fallback)")
-                result = run(
-                    ["forge", "coverage", "--report", "summary"],
+                _log("no coverage data obtained from Rust tools")
+        else:
+            # ── Solidity coverage (forge / hardhat) ─────────────────────
+            # Try forge first, then hardhat
+            if which("forge"):
+                # Primary: LCOV structured output
+                _log("running forge coverage --report lcov")
+                lcov_result = run(
+                    ["forge", "coverage", "--report", "lcov"],
                     cwd=repo,
                     timeout=600,
                 )
-                save_raw(output_dir, "forge-coverage-summary", result.stdout)
-                if result.stderr:
-                    save_raw(output_dir, "forge-coverage-stderr", result.stderr)
-                if result.returncode == 0:
-                    records = parse_forge_coverage(result.stdout)
-                    tool_used = "forge"
-                    _log(f"parsed {len(records)} records from summary (fallback)")
-                else:
-                    _log(f"forge coverage failed (exit {result.returncode})")
+                lcov_path = repo / "lcov.info"
+                if lcov_result.returncode == 0 and lcov_path.exists():
+                    lcov_content = lcov_path.read_text(errors="replace")
+                    save_raw(output_dir, "forge-coverage-lcov", lcov_content)
+                    records = parse_lcov_to_records(lcov_content)
+                    if records:
+                        tool_used = "forge"
+                        _log(f"parsed {len(records)} coverage records from lcov")
 
-        if not records and which("npx"):
-            _log("running npx hardhat coverage")
-            result = run(
-                ["npx", "hardhat", "coverage"],
-                cwd=repo,
-                timeout=900,
-            )
-            combined = (result.stdout or "") + "\n" + (result.stderr or "")
-            save_raw(output_dir, "hardhat-coverage", combined)
+                # Fallback: summary table (regex-based)
+                if not records:
+                    _log("running forge coverage --report summary (fallback)")
+                    result = run(
+                        ["forge", "coverage", "--report", "summary"],
+                        cwd=repo,
+                        timeout=600,
+                    )
+                    save_raw(output_dir, "forge-coverage-summary", result.stdout)
+                    if result.stderr:
+                        save_raw(output_dir, "forge-coverage-stderr", result.stderr)
+                    if result.returncode == 0:
+                        records = parse_forge_coverage(result.stdout)
+                        tool_used = "forge"
+                        _log(f"parsed {len(records)} records from summary (fallback)")
+                    else:
+                        _log(f"forge coverage failed (exit {result.returncode})")
 
-            # Primary: JSON coverage report
-            json_path = repo / "coverage" / "coverage-final.json"
-            if result.returncode == 0 and json_path.exists():
-                try:
-                    cov_data = json.loads(json_path.read_text(errors="replace"))
-                    for filepath, info in cov_data.items():
-                        s_map = info.get("s", {})
-                        b_map = info.get("b", {})
-                        f_map = info.get("f", {})
-                        s_total = len(s_map)
-                        s_hit = sum(1 for v in s_map.values() if v > 0) if s_total else 0
-                        b_total = sum(len(v) for v in b_map.values()) if b_map else 0
-                        b_hit = sum(1 for v in b_map.values() for c in v if c > 0) if b_total else 0
-                        f_total = len(f_map)
-                        f_hit = sum(1 for v in f_map.values() if v > 0) if f_total else 0
-                        s_pct = round(s_hit / s_total * 100, 2) if s_total else 0.0
-                        b_pct = round(b_hit / b_total * 100, 2) if b_total else 0.0
-                        f_pct = round(f_hit / f_total * 100, 2) if f_total else 0.0
-                        records.append({
-                            "file": filepath,
-                            "line": s_pct,
-                            "statement": s_pct,
-                            "branch": b_pct,
-                            "function": f_pct,
-                        })
+            if not records and which("npx"):
+                _log("running npx hardhat coverage")
+                result = run(
+                    ["npx", "hardhat", "coverage"],
+                    cwd=repo,
+                    timeout=900,
+                )
+                combined = (result.stdout or "") + "\n" + (result.stderr or "")
+                save_raw(output_dir, "hardhat-coverage", combined)
+
+                # Primary: JSON coverage report
+                json_path = repo / "coverage" / "coverage-final.json"
+                if result.returncode == 0 and json_path.exists():
+                    try:
+                        cov_data = json.loads(json_path.read_text(errors="replace"))
+                        for filepath, info in cov_data.items():
+                            s_map = info.get("s", {})
+                            b_map = info.get("b", {})
+                            f_map = info.get("f", {})
+                            s_total = len(s_map)
+                            s_hit = sum(1 for v in s_map.values() if v > 0) if s_total else 0
+                            b_total = sum(len(v) for v in b_map.values()) if b_map else 0
+                            b_hit = sum(1 for v in b_map.values() for c in v if c > 0) if b_total else 0
+                            f_total = len(f_map)
+                            f_hit = sum(1 for v in f_map.values() if v > 0) if f_total else 0
+                            s_pct = round(s_hit / s_total * 100, 2) if s_total else 0.0
+                            b_pct = round(b_hit / b_total * 100, 2) if b_total else 0.0
+                            f_pct = round(f_hit / f_total * 100, 2) if f_total else 0.0
+                            records.append({
+                                "file": filepath,
+                                "line": s_pct,
+                                "statement": s_pct,
+                                "branch": b_pct,
+                                "function": f_pct,
+                            })
+                        if records:
+                            tool_used = "hardhat"
+                            _log(f"parsed {len(records)} coverage records from JSON")
+                    except (json.JSONDecodeError, OSError):
+                        pass
+
+                # Fallback: terminal table (regex-based)
+                if not records and result.returncode == 0:
+                    records = parse_hardhat_coverage(result.stdout)
                     if records:
                         tool_used = "hardhat"
-                        _log(f"parsed {len(records)} coverage records from JSON")
-                except (json.JSONDecodeError, OSError):
-                    pass
+                        _log(f"parsed {len(records)} coverage records from terminal (fallback)")
 
-            # Fallback: terminal table (regex-based)
-            if not records and result.returncode == 0:
-                records = parse_hardhat_coverage(result.stdout)
-                if records:
-                    tool_used = "hardhat"
-                    _log(f"parsed {len(records)} coverage records from terminal (fallback)")
+                if not records and result.returncode != 0:
+                    _log(f"hardhat coverage failed (exit {result.returncode})")
 
-            if not records and result.returncode != 0:
-                _log(f"hardhat coverage failed (exit {result.returncode})")
-
-        if not records:
-            _log("no coverage data obtained from any tool")
+            if not records:
+                _log("no coverage data obtained from any tool")
     else:
         _log("skipping tools (--skip-tools)")
 
@@ -584,34 +808,48 @@ def run_coverage_analysis(
 
     # ── LCOV detailed function-level analysis ───────────────────────────
     zero_cov_functions: list[dict] = []
-    lcov_path = repo / "lcov.info"
-    if lcov_path.exists():
-        _log("parsing lcov.info for function-level coverage")
-        lcov_content = lcov_path.read_text(errors="replace")
-        lcov_records = parse_lcov(lcov_content)
+    if lcov_raw:
+        # Soroban path: tarpaulin already provided LCOV content
+        _log("parsing tarpaulin LCOV for function-level coverage")
+        lcov_records = parse_lcov(lcov_raw)
         zero_cov_functions = classify_zero_coverage_functions(lcov_records)
         _log(f"lcov: {len(zero_cov_functions)} zero-coverage functions")
+    else:
+        lcov_path = repo / "lcov.info"
+        if lcov_path.exists():
+            _log("parsing lcov.info for function-level coverage")
+            lcov_content = lcov_path.read_text(errors="replace")
+            lcov_records = parse_lcov(lcov_content)
+            zero_cov_functions = classify_zero_coverage_functions(lcov_records)
+            _log(f"lcov: {len(zero_cov_functions)} zero-coverage functions")
 
-    # ── Gambit mutation testing ─────────────────────────────────────────
+    # ── Mutation testing ────────────────────────────────────────────────
     mutation_score: dict = {}
-    if not skip_tools and which("gambit"):
-        # Collect sol files for gambit
-        gambit_files: list[str] = []
-        for p in repo.rglob("*.sol"):
-            rel = str(p.relative_to(repo))
-            if not any(seg in rel for seg in ("test/", "lib/", "node_modules/", "script/")):
-                gambit_files.append(rel)
-        if gambit_files:
-            mutation_score = run_gambit(repo, sorted(gambit_files), output_dir=output_dir)
-    elif not skip_tools:
-        _log("gambit not found -- skipping mutation testing")
+    if is_soroban:
+        if not skip_tools and which("cargo"):
+            mutation_score = run_cargo_mutants(repo, output_dir=output_dir)
+        elif not skip_tools:
+            _log("cargo not found — skipping mutation testing")
+    else:
+        if not skip_tools and which("gambit"):
+            # Collect sol files for gambit
+            gambit_files: list[str] = []
+            for p in repo.rglob("*.sol"):
+                rel = str(p.relative_to(repo))
+                if not any(seg in rel for seg in ("test/", "lib/", "node_modules/", "script/")):
+                    gambit_files.append(rel)
+            if gambit_files:
+                mutation_score = run_gambit(repo, sorted(gambit_files), output_dir=output_dir)
+        elif not skip_tools:
+            _log("gambit not found -- skipping mutation testing")
 
-    # ── Forge gas snapshot ──────────────────────────────────────────────
+    # ── Forge gas snapshot (Solidity only) ──────────────────────────────
     gas_snapshot: dict = {}
-    if not skip_tools and which("forge"):
-        gas_snapshot = run_forge_snapshot(repo, output_dir=output_dir)
-    elif not skip_tools:
-        _log("forge not found -- skipping gas snapshot")
+    if not is_soroban:
+        if not skip_tools and which("forge"):
+            gas_snapshot = run_forge_snapshot(repo, output_dir=output_dir)
+        elif not skip_tools:
+            _log("forge not found -- skipping gas snapshot")
 
     # Prioritise
     review_targets = prioritise_review_targets(zero_cov, low_branch, attack_surface, happy_path)

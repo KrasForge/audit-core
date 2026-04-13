@@ -1744,16 +1744,14 @@ def _run_soroban_value_flow_scan(
             has_checked = True
 
     rounding = RoundingStrategy(
-        divisionSites=all_round[:20],
-        favorDirection="unknown",
-        consistencyIssues=[
-            "checked math not used uniformly"
-        ] if all_round and not has_checked else [],
+        sensitivePaths=all_round[:20],
+        direction="unknown",
+        consistent=not (all_round and not has_checked),
     )
 
     # Economic params
     econ = EconomicParams(
-        bpsConstants=[],
+        hardcodedConstants=[],
         magicNumbers=[],
     )
 

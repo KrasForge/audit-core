@@ -4,11 +4,15 @@ Phase 4B — Semi-Automated Review
 Tool-assisted analysis producing structured output requiring auditor triage:
   4B.1 — Accounting Equation Extraction   (rg + slither-prop)
   4B.2 — Differential Review Prep         (diff + diffusc scaffold)
-  4B.3 — MEV Surface Detection            (rg + semgrep)
+  4B.3 — MEV Surface Detection            (rg + semgrep; N/A for Soroban)
   4B.4 — Coverage-Gap Aggregation          (data aggregation)
-  4B.5 — Fuzz Scaffold Generation          (fuzz-utils, slither-prop)
+  4B.5 — Fuzz Scaffold Generation          (fuzz-utils, slither-prop /
+                                            proptest, cargo-fuzz for Soroban)
   4B.6 — Attack Checklist Generation       (12-objective × topRiskContracts)
   4B.7 — Off-Chain Actor Mapping           (rg)
+
+Soroban/Rust support: pass ``fingerprint={"framework": "soroban"}`` to
+``run_semi_automated_review`` to activate Rust-specific code paths.
 
 → writes ``review-workspace.json``
 """
@@ -54,6 +58,15 @@ def _sol_files(dirs: list[Path]) -> list[Path]:
     for d in dirs:
         files.extend(sorted(d.rglob("*.sol")))
     return files
+
+
+def _rs_source_files(repo: Path) -> list[Path]:
+    """Return non-test .rs files under the repo."""
+    return sorted(
+        p for p in repo.rglob("*.rs")
+        if "target" not in p.parts
+        and not any(seg in p.parts for seg in ("tests", "test"))
+    )
 
 
 # ── 4B.1  Accounting Equation Extraction ────────────────────────────────
@@ -114,8 +127,22 @@ def extract_accounting_equations(
     repo: Path,
     value_flow: dict | None = None,
     invariants: dict | None = None,
+    fingerprint: dict | None = None,
 ) -> list[AccountingEquation]:
-    """4B.1 — Find accounting-related state variables and flag rounding."""
+    """4B.1 — Find accounting-related variables and flag rounding.
+
+    For Soroban repos scans ``.rs`` files for ``i128``/``u128`` amount
+    variables, ``token::Client`` interactions, and arithmetic operations.
+    For EVM repos scans ``.sol`` files.
+    """
+    fp = fingerprint or {}
+    is_soroban = (fp.get("framework") or "").lower() == "soroban"
+
+    if is_soroban:
+        equations = _extract_rs_accounting(repo, value_flow, invariants)
+        _log(f"extracted accounting equations from {len(equations)} Soroban crates")
+        return equations
+
     dirs = _sol_dirs(repo)
     per_contract: dict[str, AccountingEquation] = {}
 
@@ -195,6 +222,93 @@ def _classify_accounting_role(name: str) -> str:
     return mapping.get(name, "")
 
 
+# Rust/Soroban accounting keyword patterns
+_RS_ACCOUNTING_RE = re.compile(
+    r"\b(total_supply|total_assets|balance|amount|shares|tokens"
+    r"|total_balance|reserve|deposit|withdraw|fee|reward)\b",
+)
+_RS_ROUNDING_RE = re.compile(r"/\s*[a-zA-Z0-9_]+\s*[;\)]")
+_RS_SHARE_EQ_RE = re.compile(
+    r"((?:total_supply|total_assets|balance|shares)\b[^;]*(?:\*|/)[^;]*"
+    r"(?:total_supply|total_assets|balance|shares)\b)",
+)
+
+
+def _extract_rs_accounting(
+    repo: Path,
+    value_flow: dict | None = None,
+    invariants: dict | None = None,
+) -> list[AccountingEquation]:
+    """Scan Rust sources for token/share accounting variables."""
+    per_crate: dict[str, AccountingEquation] = {}
+
+    for rs in _rs_source_files(repo):
+        try:
+            text = rs.read_text(errors="replace")
+        except OSError:
+            continue
+        try:
+            rel = str(rs.relative_to(repo))
+        except ValueError:
+            rel = rs.name
+
+        # Use crate name from directory structure
+        parts = rs.parts
+        crate_name = parts[-2] if len(parts) >= 2 else rs.stem
+
+        acct_hits: list[AccountingVar] = []
+        rounding_hits: list[str] = []
+        share_equations: list[str] = []
+
+        for i, line in enumerate(text.splitlines(), 1):
+            if _RS_ACCOUNTING_RE.search(line):
+                m = _RS_ACCOUNTING_RE.search(line)
+                name = m.group(1) if m else ""
+                # Determine type from i128/u128 annotations
+                var_type = "i128" if "i128" in line else ("u128" if "u128" in line else "")
+                acct_hits.append(AccountingVar(
+                    contract=crate_name,
+                    name=name,
+                    varType=var_type,
+                    role=_classify_rs_accounting_role(name),
+                ))
+            if _RS_ROUNDING_RE.search(line) and "/=" not in line and not line.strip().startswith("//"):
+                rounding_hits.append(f"{rel}:{i}: {line.strip()}")
+            seq = _RS_SHARE_EQ_RE.search(line)
+            if seq:
+                share_equations.append(seq.group(1).strip())
+
+        if acct_hits or rounding_hits:
+            eq = per_crate.setdefault(
+                crate_name,
+                AccountingEquation(contract=crate_name),
+            )
+            eq.variables.extend(acct_hits)
+            eq.suspiciousRounding.extend(rounding_hits)
+            if share_equations and not eq.shareEquation:
+                eq.shareEquation = share_equations[0]
+
+    return list(per_crate.values())
+
+
+def _classify_rs_accounting_role(name: str) -> str:
+    mapping = {
+        "total_supply": "totalSupply",
+        "total_assets": "totalAssets",
+        "balance": "balance",
+        "amount": "balance",
+        "shares": "sharePrice",
+        "tokens": "balance",
+        "total_balance": "totalAssets",
+        "reserve": "totalAssets",
+        "deposit": "balance",
+        "withdraw": "balance",
+        "fee": "fee-reward",
+        "reward": "fee-reward",
+    }
+    return mapping.get(name, "")
+
+
 # ── 4B.2  Differential Review Prep ──────────────────────────────────────
 
 
@@ -250,8 +364,19 @@ _SLIPPAGE_RE = re.compile(
 def detect_mev_surfaces(
     repo: Path,
     review_prep: dict | None = None,
+    fingerprint: dict | None = None,
 ) -> list[MevSurface]:
-    """4B.3 — Find value-changing functions missing slippage/deadline."""
+    """4B.3 — Find value-changing functions missing slippage/deadline.
+
+    MEV (miner/validator-extracted value) is an EVM-specific concern.
+    For Soroban repos this function always returns an empty list — there
+    is no mempool or front-running surface on Stellar.
+    """
+    fp = fingerprint or {}
+    if (fp.get("framework") or "").lower() == "soroban":
+        _log("MEV surface detection skipped (Soroban — no mempool)")
+        return []
+
     dirs = _sol_dirs(repo)
     surfaces: list[MevSurface] = []
 
@@ -360,21 +485,50 @@ def generate_fuzz_scaffolds(
     invariants: dict | None = None,
     *,
     skip_tools: bool = False,
+    fingerprint: dict | None = None,
 ) -> list[FuzzScaffold]:
-    """4B.5 — Generate fuzz harness scaffolds from invariants."""
+    """4B.5 — Generate fuzz harness scaffolds from invariants.
+
+    For Soroban repos emits ``proptest`` and ``cargo-fuzz`` scaffolds
+    targeting public ``pub fn`` entry points.  For EVM repos uses
+    ``slither-prop`` if available.
+    """
+    fp = fingerprint or {}
+    is_soroban = (fp.get("framework") or "").lower() == "soroban"
     scaffolds: list[FuzzScaffold] = []
 
-    if not skip_tools and which("slither"):
-        dirs = _sol_dirs(repo)
-        for d in dirs:
-            for sol in sorted(d.rglob("*.sol")):
-                contract_name = sol.stem
+    if is_soroban:
+        # Emit one scaffold per Rust crate containing pub fn entry points
+        fn_re = re.compile(r"pub(?:\s+\w+)?\s+fn\s+(\w+)\s*\(")
+        crates_seen: set[str] = set()
+        for rs in _rs_source_files(repo):
+            try:
+                text = rs.read_text(errors="replace")
+            except OSError:
+                continue
+            parts = rs.parts
+            crate_name = parts[-2] if len(parts) >= 2 else rs.stem
+            if crate_name in crates_seen:
+                continue
+            if fn_re.search(text):
+                crates_seen.add(crate_name)
+                tool = "cargo-fuzz" if which("cargo-fuzz") else "proptest"
                 scaffolds.append(FuzzScaffold(
-                    contract=contract_name,
-                    tool="slither-prop",
+                    contract=crate_name,
+                    tool=tool,
                 ))
+    else:
+        if not skip_tools and which("slither"):
+            dirs = _sol_dirs(repo)
+            for d in dirs:
+                for sol in sorted(d.rglob("*.sol")):
+                    contract_name = sol.stem
+                    scaffolds.append(FuzzScaffold(
+                        contract=contract_name,
+                        tool="slither-prop",
+                    ))
 
-    # Map invariants to their matching contracts
+    # Map invariants to their matching contracts/crates
     for category in ("accounting", "authorization", "lifecycle", "economic"):
         for inv in (invariants or {}).get(category, []):
             if isinstance(inv, dict):
@@ -384,8 +538,6 @@ def generate_fuzz_scaffolds(
                 if inv_id:
                     for sc in scaffolds:
                         sc_name = sc.contract.lower()
-                        # Match if contract name appears in invariant description,
-                        # related list, or invariant id
                         if (
                             sc_name in inv_desc
                             or sc_name in inv_id.lower()
@@ -533,6 +685,16 @@ _OFFCHAIN_PATTERNS: list[tuple[str, str]] = [
     (r"\bautomation\b|\bautomate\b", "keeper"),
 ]
 
+# Soroban-specific off-chain role patterns (added to EVM patterns for .rs scans)
+_RS_OFFCHAIN_PATTERNS: list[tuple[str, str]] = [
+    (r"\boracle\b", "oracle-updater"),
+    (r"\bsequencer\b", "sequencer"),
+    (r"\brelayer\b|\bbridge\b", "relayer"),
+    (r"\badmin\b|\bowner\b|\bauthority\b", "admin"),
+    (r"\bkeeper\b|\bautomation\b", "keeper"),
+    (r"\bwatcher\b|\bguardian\b", "watcher"),
+]
+
 # Default trust assumptions per off-chain role.  These are conservative —
 # an auditor can override them during 4C review.
 _DEFAULT_TRUST: dict[str, str] = {
@@ -541,17 +703,54 @@ _DEFAULT_TRUST: dict[str, str] = {
     "signer": "semi-trusted; assume key compromise is possible",
     "oracle-updater": "trusted for liveness, untrusted for value; validate bounds on-chain",
     "backend": "untrusted; all backend inputs must be verifiable on-chain",
+    "sequencer": "trusted for ordering; validate inclusion proofs on-chain",
+    "admin": "semi-trusted; require_auth must gate all admin entry points",
+    "watcher": "untrusted observer; any on-chain reaction must be self-contained",
 }
 
 
 def map_offchain_actors(
     repo: Path,
     actors: dict | None = None,
+    fingerprint: dict | None = None,
 ) -> list[OffChainActorEntry]:
-    """4B.7 — Extract keeper/signer/relayer/oracle patterns from source."""
-    dirs = _sol_dirs(repo)
+    """4B.7 — Extract keeper/signer/relayer/oracle patterns from source.
+
+    For Soroban repos scans ``.rs`` files using Soroban-specific role
+    patterns.  For EVM repos scans ``.sol`` files.
+    """
+    fp = fingerprint or {}
+    is_soroban = (fp.get("framework") or "").lower() == "soroban"
+
     entries: list[OffChainActorEntry] = []
-    compiled = [(re.compile(p, re.IGNORECASE), role) for p, role in _OFFCHAIN_PATTERNS]
+
+    if is_soroban:
+        compiled = [(re.compile(p, re.IGNORECASE), role) for p, role in _RS_OFFCHAIN_PATTERNS]
+        for rs in _rs_source_files(repo):
+            try:
+                text = rs.read_text(errors="replace")
+            except OSError:
+                continue
+            try:
+                rel = str(rs.relative_to(repo))
+            except ValueError:
+                rel = rs.name
+            for i, line in enumerate(text.splitlines(), 1):
+                for regex, role in compiled:
+                    if regex.search(line):
+                        entries.append(OffChainActorEntry(
+                            role=role,
+                            file=rel,
+                            line=i,
+                            pattern=line.strip(),
+                            trustAssumption=_DEFAULT_TRUST.get(role, ""),
+                        ))
+                        break
+        _log(f"found {len(entries)} off-chain actor references (Soroban)")
+        return entries
+
+    dirs = _sol_dirs(repo)
+    compiled_sol = [(re.compile(p, re.IGNORECASE), role) for p, role in _OFFCHAIN_PATTERNS]
 
     for sol in _sol_files(dirs):
         try:
@@ -564,7 +763,7 @@ def map_offchain_actors(
             rel = sol.name
 
         for i, line in enumerate(text.splitlines(), 1):
-            for regex, role in compiled:
+            for regex, role in compiled_sol:
                 if regex.search(line):
                     entries.append(OffChainActorEntry(
                         role=role,
@@ -597,17 +796,21 @@ def run_semi_automated_review(
     coverage_analysis: dict | None = None,
     output_dir: Path | None = None,
     skip_tools: bool = False,
+    fingerprint: dict | None = None,
 ) -> ReviewWorkspace:
     """Phase 4B — Semi-Automated Review → ReviewWorkspace.
 
     Runs seven tool-assisted modules before manual code review:
       4B.1 — Accounting Equation Extraction
       4B.2 — Differential Review Prep
-      4B.3 — MEV Surface Detection
+      4B.3 — MEV Surface Detection (skipped for Soroban — no mempool)
       4B.4 — Coverage-Gap Aggregation
       4B.5 — Fuzz Scaffold Generation
       4B.6 — Attack Checklist Generation
       4B.7 — Off-Chain Actor Mapping
+
+    Pass ``fingerprint={"framework": "soroban"}`` to activate Soroban paths
+    throughout all sub-modules.
     """
     _log("starting semi-automated review")
 
@@ -615,7 +818,7 @@ def run_semi_automated_review(
 
     # 4B.1
     ws.accountingEquations = extract_accounting_equations(
-        repo, value_flow=value_flow, invariants=invariants,
+        repo, value_flow=value_flow, invariants=invariants, fingerprint=fingerprint,
     )
 
     # 4B.2
@@ -624,7 +827,7 @@ def run_semi_automated_review(
     )
 
     # 4B.3
-    ws.mevSurfaces = detect_mev_surfaces(repo, review_prep=review_prep)
+    ws.mevSurfaces = detect_mev_surfaces(repo, review_prep=review_prep, fingerprint=fingerprint)
 
     # 4B.4
     ws.coverageGaps = aggregate_coverage_gaps(
@@ -637,7 +840,7 @@ def run_semi_automated_review(
 
     # 4B.5
     ws.fuzzScaffolds = generate_fuzz_scaffolds(
-        repo, invariants=invariants, skip_tools=skip_tools,
+        repo, invariants=invariants, skip_tools=skip_tools, fingerprint=fingerprint,
     )
 
     # 4B.6
@@ -649,7 +852,7 @@ def run_semi_automated_review(
     )
 
     # 4B.7
-    ws.offChainActors = map_offchain_actors(repo, actors=actors)
+    ws.offChainActors = map_offchain_actors(repo, actors=actors, fingerprint=fingerprint)
 
     if output_dir:
         save_raw(output_dir, "review-workspace", json.dumps(

@@ -18,6 +18,8 @@ from audit_core.models import (
     LockVulnerability,
     ReentrancyLockScope,
     SharedStateConflict,
+    SorobanAuthFinding,
+    SorobanAuthScope,
     StaticAnalysis,
     StaticAnalysisFinding,
     StaticAnalysisRun,
@@ -44,6 +46,47 @@ def _filter_paths_arg(filters: list[str]) -> list[str]:
     if not filters:
         return []
     return ["--filter-paths", "|".join(filters)]
+
+
+# ── Soroban / Rust path helpers ────────────────────────────────────────────
+
+_RS_SOURCE_DIRS = ("contracts", "crates", "src", "programs")
+
+
+def _find_rs_source_root(repo: Path) -> Path:
+    """Find the first directory containing .rs files."""
+    for d in _RS_SOURCE_DIRS:
+        candidate = repo / d
+        if candidate.is_dir() and any(candidate.rglob("*.rs")):
+            return candidate
+    return repo
+
+
+def _collect_rs_source_files(root: Path) -> list[Path]:
+    """Collect .rs files under *root*, excluding ``target/``."""
+    return sorted(
+        p for p in root.rglob("*.rs")
+        if "target" not in p.parts
+    )
+
+
+def _in_scope_rs_files(repo: Path, scope: dict) -> list[str]:
+    """Return list of in-scope .rs file paths relative to repo."""
+    in_scope: list[str] = scope.get("inScope", [])
+    out_scope: list[str] = scope.get("outOfScope", [])
+
+    rs_files: list[str] = []
+    for p in repo.rglob("*.rs"):
+        rel = str(p.relative_to(repo))
+        if any(seg in rel for seg in ("target/", "test/", "tests/")):
+            continue
+        if out_scope and any(o in rel for o in out_scope):
+            continue
+        if in_scope and not any(s in rel for s in in_scope):
+            continue
+        rs_files.append(rel)
+
+    return sorted(rs_files)
 
 
 # ── slither ────────────────────────────────────────────────────────────────
@@ -719,6 +762,181 @@ def run_olympix(
     )
 
 
+# ── Soroban / Rust tool runners ───────────────────────────────────────────
+
+
+def _parse_cargo_clippy_json(raw: str) -> list[StaticAnalysisFinding]:
+    """Parse ``cargo clippy --message-format=json`` output (ndjson)."""
+    findings: list[StaticAnalysisFinding] = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if obj.get("reason") != "compiler-message":
+            continue
+        msg = obj.get("message", {})
+        level = msg.get("level", "")
+        if level not in ("warning", "error"):
+            continue
+        code = msg.get("code")
+        detector = code.get("code", "") if isinstance(code, dict) else ""
+        spans = msg.get("spans", [])
+        src_file = ""
+        src_line = 0
+        if spans:
+            primary = next((s for s in spans if s.get("is_primary")), spans[0])
+            src_file = primary.get("file_name", "")
+            src_line = primary.get("line_start", 0)
+        sev = "High" if level == "error" else "Medium"
+        findings.append(StaticAnalysisFinding(
+            detector=detector or f"clippy-{level}",
+            severity=sev,
+            file=src_file,
+            line=src_line,
+            description=msg.get("message", "")[:500],
+            confidence="",
+        ))
+    return findings
+
+
+def run_cargo_clippy(
+    repo: Path,
+    *,
+    output_dir: Path | None = None,
+    manifest_path: Path | None = None,
+) -> StaticAnalysisRun:
+    """Run ``cargo clippy --message-format=json`` and parse findings."""
+    cmd = ["cargo", "clippy", "--message-format=json", "--", "-W", "clippy::all"]
+    if manifest_path:
+        cmd.insert(2, f"--manifest-path={manifest_path}")
+
+    _log("cargo clippy")
+    result = run(cmd, cwd=repo, timeout=300)
+
+    combined = (result.stdout or "") + "\n" + (result.stderr or "")
+    save_raw(output_dir, "cargo-clippy", combined)
+
+    findings = _parse_cargo_clippy_json(result.stdout or "")
+    _log(f"cargo clippy: {len(findings)} findings")
+
+    return StaticAnalysisRun(
+        tool="cargo-clippy",
+        command=" ".join(cmd),
+        pathFilters=[],
+        findings=findings,
+    )
+
+
+def _parse_cargo_audit_json(raw: str) -> list[StaticAnalysisFinding]:
+    """Parse ``cargo audit --json`` output."""
+    findings: list[StaticAnalysisFinding] = []
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return findings
+
+    vulns = data.get("vulnerabilities", {})
+    for v in vulns.get("list", []):
+        advisory = v.get("advisory", {})
+        pkg = v.get("package", {})
+        sev = (advisory.get("severity", "") or "").capitalize() or "Medium"
+        findings.append(StaticAnalysisFinding(
+            detector=advisory.get("id", ""),
+            severity=sev,
+            file=f"Cargo.lock ({pkg.get('name', '')} {pkg.get('version', '')})",
+            line=0,
+            description=advisory.get("title", "")[:500],
+            confidence="",
+        ))
+
+    return findings
+
+
+def run_cargo_audit(
+    repo: Path,
+    *,
+    output_dir: Path | None = None,
+) -> StaticAnalysisRun:
+    """Run ``cargo audit --json`` and parse findings."""
+    cmd = ["cargo", "audit", "--json"]
+
+    _log("cargo audit")
+    result = run(cmd, cwd=repo, timeout=120)
+
+    combined = (result.stdout or "") + "\n" + (result.stderr or "")
+    save_raw(output_dir, "cargo-audit", combined)
+
+    findings = _parse_cargo_audit_json(result.stdout or "")
+    _log(f"cargo audit: {len(findings)} findings")
+
+    return StaticAnalysisRun(
+        tool="cargo-audit",
+        command=" ".join(cmd),
+        pathFilters=[],
+        findings=findings,
+    )
+
+
+def _find_cargo_workspace_root(repo: Path) -> Path:
+    """Return the deepest directory under *repo* that contains a workspace Cargo.toml.
+
+    Walks breadth-first (max depth 4) looking for a Cargo.toml that declares
+    ``[workspace]``.  Falls back to *repo* if none is found.
+    """
+    from collections import deque
+    queue: deque[tuple[Path, int]] = deque([(repo, 0)])
+    best: Path | None = None
+    while queue:
+        d, depth = queue.popleft()
+        ct = d / "Cargo.toml"
+        if ct.exists():
+            try:
+                text = ct.read_text(errors="replace")
+                if "[workspace]" in text:
+                    best = d
+                    # don't recurse deeper than a found workspace
+                    continue
+            except OSError:
+                pass
+        if depth < 4:
+            try:
+                for child in sorted(d.iterdir()):
+                    if child.is_dir() and not child.name.startswith("."):
+                        queue.append((child, depth + 1))
+            except OSError:
+                pass
+    return best or repo
+
+
+def run_semgrep_rust(
+    repo: Path,
+    *,
+    output_dir: Path | None = None,
+) -> StaticAnalysisRun:
+    """Run ``semgrep`` with Rust rules and parse findings."""
+    cmd = ["semgrep", "--config", "p/rust", "--json", "."]
+
+    _log("semgrep --config p/rust")
+    result = run(cmd, cwd=repo)
+
+    combined = (result.stdout or "") + "\n" + (result.stderr or "")
+    save_raw(output_dir, "semgrep-rust", combined)
+
+    findings = _parse_semgrep_json(result.stdout)
+    _log(f"semgrep rust: {len(findings)} findings")
+
+    return StaticAnalysisRun(
+        tool="semgrep-rust",
+        command=" ".join(cmd),
+        pathFilters=[],
+        findings=findings,
+    )
+
+
 # ── orchestrator ───────────────────────────────────────────────────────────
 
 #: Tools that can be skipped via --skip-tools
@@ -726,6 +944,7 @@ TOOL_NAMES = (
     "slither", "aderyn", "wake", "solhint",
     "mythril", "semgrep", "4naly3er", "c4udit",
     "pyrometer", "slitherin", "olympix",
+    "cargo-clippy", "cargo-audit", "semgrep-rust",
 )
 
 
@@ -761,7 +980,11 @@ def _build_notes(threat_model: dict, attack_surface: dict) -> str:
 
     bug_classes = threat_model.get("topBugClasses", [])
     if bug_classes:
-        names = [bc.get("name", bc) if isinstance(bc, dict) else bc for bc in bug_classes]
+        def _bc_name(bc: object) -> str:
+            if isinstance(bc, dict):
+                return bc.get("name") or bc.get("bugClass") or str(bc)
+            return str(bc)
+        names = [_bc_name(bc) for bc in bug_classes]
         parts.append(f"Top bug classes: {', '.join(names)}")
 
     dep_types = [
@@ -813,6 +1036,41 @@ single "pattern" string when the rule needs multiple clauses.
 - Generate 5-15 rules targeting the most critical threat hypotheses.
 """
 
+_SOROBAN_SEMGREP_RULES_LLM_SYSTEM = """\
+You are a Soroban/Rust smart-contract security expert generating custom \
+Semgrep rules for Soroban audits.
+
+Given the Rust/Soroban source code, threat model, and attack surface, \
+produce project-specific Semgrep rules that target the identified threat \
+hypotheses and bug classes.  Each rule must be precise enough to avoid \
+excessive false positives while catching specific vulnerability patterns \
+in this codebase.
+
+Return a JSON object:
+{
+  "rules": [
+    {
+      "id": "rule-id-kebab-case",
+      "pattern": "semgrep pattern string",
+      "message": "description of what this catches",
+      "severity": "ERROR|WARNING|INFO",
+      "metadata": {"category": "security", "confidence": "HIGH|MEDIUM|LOW"}
+    }
+  ]
+}
+
+Guidelines:
+- Use Semgrep pattern syntax for Rust (language: rust).
+- Focus on Soroban-specific patterns: missing require_auth, unsafe storage \
+access, cross-contract invocation risks, TTL management, panic paths.
+- Reference specific function names, types, or patterns from the source.
+- Include metavariables like $X, $FUNC, $ADDR for flexible matching.
+- You may use "patterns" (list) or "pattern-either" (list) instead of a \
+single "pattern" string when the rule needs multiple clauses.
+- Severity: ERROR for high-impact issues, WARNING for medium, INFO for low.
+- Generate 5-15 rules targeting the most critical threat hypotheses.
+"""
+
 
 def _find_source_root(repo: Path) -> Path:
     for d in _SOURCE_DIRS:
@@ -842,6 +1100,27 @@ def _collect_sources(repo: Path, *, max_chars: int = 120_000) -> str:
     return "\n\n".join(parts)
 
 
+def _collect_soroban_sources(repo: Path, *, max_chars: int = 120_000) -> str:
+    """Concatenate in-scope Rust/Soroban source for the LLM prompt."""
+    rs_root = _find_rs_source_root(repo)
+    parts: list[str] = []
+    total = 0
+    for rs in _collect_rs_source_files(rs_root):
+        try:
+            text = rs.read_text(errors="replace")
+        except OSError:
+            continue
+        text = re.sub(
+            r"#\[cfg\(test\)\]\s*mod\s+\w+\s*\{.*", "", text, flags=re.DOTALL,
+        )
+        header = f"// ── {rs.relative_to(repo)} ──\n"
+        if total + len(header) + len(text) > max_chars:
+            break
+        parts.append(header + text)
+        total += len(header) + len(text)
+    return "\n\n".join(parts)
+
+
 def generate_semgrep_rules_llm(
     repo: Path,
     threat_model: dict,
@@ -849,6 +1128,7 @@ def generate_semgrep_rules_llm(
     attack_surface: dict,
     *,
     output_dir: Path | None = None,
+    framework: str = "",
 ) -> Path | None:
     """Generate custom Semgrep rules via LLM.
 
@@ -860,13 +1140,27 @@ def generate_semgrep_rules_llm(
         _log("LLM backend not available, skipping custom rule generation")
         return None
 
-    source_text = _collect_sources(repo)
-    if not source_text:
-        _log("no Solidity sources found for LLM rule generation")
-        return None
+    is_soroban = framework.lower() == "soroban"
+
+    if is_soroban:
+        source_text = _collect_soroban_sources(repo)
+        if not source_text:
+            _log("no Rust/Soroban sources found for LLM rule generation")
+            return None
+        system_prompt = _SOROBAN_SEMGREP_RULES_LLM_SYSTEM
+        source_label = "Rust / Soroban Source"
+        rule_language = "rust"
+    else:
+        source_text = _collect_sources(repo)
+        if not source_text:
+            _log("no Solidity sources found for LLM rule generation")
+            return None
+        system_prompt = _SEMGREP_RULES_LLM_SYSTEM
+        source_label = "Solidity Source"
+        rule_language = "solidity"
 
     # ── build user prompt ───────────────────────────────────────────────
-    user_parts = [f"## Solidity Source\n\n{source_text}"]
+    user_parts = [f"## {source_label}\n\n{source_text}"]
 
     if threat_model:
         hypotheses = threat_model.get("hypotheses", [])
@@ -906,7 +1200,7 @@ def generate_semgrep_rules_llm(
 
     try:
         result = complete_json(
-            _SEMGREP_RULES_LLM_SYSTEM, user_prompt,
+            system_prompt, user_prompt,
             model=model_for_task("semgrep_rules"),
         )
     except Exception:
@@ -926,7 +1220,7 @@ def generate_semgrep_rules_llm(
             continue
         rule: dict = {
             "id": rule_id,
-            "languages": ["solidity"],
+            "languages": [rule_language],
             "severity": r.get("severity", "WARNING"),
             "message": r.get("message", ""),
             "metadata": r.get("metadata", {"category": "security"}),
@@ -1469,6 +1763,154 @@ def scan_reentrancy_lock_scope(
     )
 
 
+# ── Soroban authorization scope analysis ──────────────────────────────────
+
+_RE_RS_PUB_FN = re.compile(
+    r"\bpub\s+fn\s+(\w+)\s*\(([^)]*)\)",
+)
+
+_RE_RS_REQUIRE_AUTH = re.compile(
+    r"(?:require_auth|require_auth_for_args)\b",
+)
+
+_RE_RS_STORAGE_WRITE = re.compile(
+    r"\b(?:env\.storage\(\)|storage)\s*\.\s*(?:persistent|temporary|instance)\s*\(\)\s*\.\s*set\b",
+)
+
+_RE_RS_CROSS_CONTRACT = re.compile(
+    r"\bclient\.\w+\(|env\.invoke_contract\b",
+)
+
+_RE_RS_ADMIN_SET = re.compile(
+    r"\bfn\s+(?:set_admin|transfer_admin|initialize)\b",
+)
+
+
+def _parse_soroban_functions(
+    file_path: str,
+    src: str,
+) -> list[dict]:
+    """Parse pub fn signatures in Soroban Rust source.
+
+    Returns list of dicts with keys: name, file, has_auth, has_storage_write,
+    has_cross_contract, has_env.
+    """
+    # Strip test modules
+    cleaned = re.sub(
+        r"#\[cfg\(test\)\]\s*mod\s+\w+\s*\{.*", "", src, flags=re.DOTALL,
+    )
+    functions: list[dict] = []
+    for m in _RE_RS_PUB_FN.finditer(cleaned):
+        name = m.group(1)
+        params = m.group(2)
+        # Find the function body — scan for balanced braces
+        start = src.find("{", m.end())
+        if start == -1:
+            continue
+        depth = 0
+        end = start
+        for i in range(start, len(src)):
+            if src[i] == "{":
+                depth += 1
+            elif src[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    end = i + 1
+                    break
+        body = src[start:end]
+
+        has_env = "env" in params.lower() or "Env" in params
+        has_auth = bool(_RE_RS_REQUIRE_AUTH.search(body))
+        has_storage_write = bool(_RE_RS_STORAGE_WRITE.search(body))
+        has_cross_contract = bool(_RE_RS_CROSS_CONTRACT.search(body))
+
+        functions.append({
+            "name": name,
+            "file": file_path,
+            "has_env": has_env,
+            "has_auth": has_auth,
+            "has_storage_write": has_storage_write,
+            "has_cross_contract": has_cross_contract,
+        })
+
+    return functions
+
+
+def scan_soroban_auth_scope(
+    repo: Path,
+    scope: dict,
+) -> SorobanAuthScope:
+    """Scan Soroban Rust source for authorization coverage gaps.
+
+    Identifies public functions with and without require_auth,
+    storage-writing functions lacking auth, and cross-contract call risks.
+    """
+    _log("starting Soroban auth scope analysis")
+
+    rs_files = _in_scope_rs_files(repo, scope)
+    if not rs_files:
+        _log("no in-scope .rs files found")
+        return SorobanAuthScope()
+
+    all_functions: list[dict] = []
+    for rel in rs_files:
+        fpath = repo / rel
+        try:
+            raw = fpath.read_text(errors="replace")
+        except OSError:
+            continue
+        functions = _parse_soroban_functions(rel, raw)
+        all_functions.extend(functions)
+
+    if not all_functions:
+        _log("no public functions found")
+        return SorobanAuthScope()
+
+    guarded: list[str] = []
+    unguarded: list[str] = []
+    findings: list[SorobanAuthFinding] = []
+
+    for fn in all_functions:
+        sig = f"{fn['name']}()"
+        if fn["has_auth"]:
+            if sig not in guarded:
+                guarded.append(sig)
+        else:
+            if sig not in unguarded:
+                unguarded.append(sig)
+
+        # Storage write without auth
+        if fn["has_storage_write"] and not fn["has_auth"] and fn["has_env"]:
+            findings.append(SorobanAuthFinding(
+                pattern="storage-write-no-auth",
+                contract=fn["file"],
+                function=sig,
+                risk="high",
+                note=f"{fn['name']}() writes to storage without require_auth",
+            ))
+
+        # Cross-contract call without auth
+        if fn["has_cross_contract"] and not fn["has_auth"] and fn["has_env"]:
+            findings.append(SorobanAuthFinding(
+                pattern="cross-contract-no-auth",
+                contract=fn["file"],
+                function=sig,
+                risk="medium",
+                note=f"{fn['name']}() makes cross-contract call without require_auth",
+            ))
+
+    _log(
+        f"done: guarded={len(guarded)}, unguarded={len(unguarded)}, "
+        f"findings={len(findings)}"
+    )
+
+    return SorobanAuthScope(
+        guarded=sorted(guarded),
+        unguarded=sorted(unguarded),
+        authFindings=findings,
+    )
+
+
 def run_standard_static_analyzers(
     repo: Path,
     scope: dict,
@@ -1487,9 +1929,13 @@ def run_standard_static_analyzers(
     """
     _log("starting standard static analysis")
 
+    framework = (fingerprint.get("framework") or "").lower()
+    is_soroban = framework == "soroban"
+
     path_filters = _build_filter_paths(scope)
     sol_files = _in_scope_sol_files(repo, scope)
-    _log(f"in-scope .sol files: {len(sol_files)}")
+    rs_files = _in_scope_rs_files(repo, scope) if is_soroban else []
+    _log(f"in-scope .sol files: {len(sol_files)}, .rs files: {len(rs_files)}")
 
     runs: list[StaticAnalysisRun] = []
     custom_rule_sets: list[str] = []
@@ -1497,8 +1943,14 @@ def run_standard_static_analyzers(
     # ── notes from threat model context ─────────────────────────────────
     notes = _build_notes(threat_model, attack_surface)
 
-    # ── Reentrancy lock scope analysis (source-only, no external tool) ──
-    reentrancy_lock_scope = scan_reentrancy_lock_scope(repo, scope)
+    # ── Source-only scope analysis (no external tool) ───────────────────
+    reentrancy_lock_scope = ReentrancyLockScope()
+    soroban_auth_scope = SorobanAuthScope()
+
+    if is_soroban:
+        soroban_auth_scope = scan_soroban_auth_scope(repo, scope)
+    else:
+        reentrancy_lock_scope = scan_reentrancy_lock_scope(repo, scope)
 
     if skip_tools:
         _log("skip_tools=True — skipping all external tools")
@@ -1506,74 +1958,99 @@ def run_standard_static_analyzers(
             runs=runs,
             customRuleSets=custom_rule_sets,
             reentrancyLockScope=reentrancy_lock_scope,
+            sorobanAuthScope=soroban_auth_scope,
             notes=notes,
         )
 
-    # ── Layer 1: general-purpose ────────────────────────────────────────
-    if which("slither"):
-        runs.append(run_slither(repo, path_filters, output_dir=output_dir))
-    else:
-        _log("slither not found — skipping")
+    if is_soroban:
+        # ── Soroban / Rust tools ────────────────────────────────────────
+        cargo_root = _find_cargo_workspace_root(repo)
+        if cargo_root != repo:
+            _log(f"detected Cargo workspace root: {cargo_root}")
+        if which("cargo"):
+            runs.append(run_cargo_clippy(cargo_root, output_dir=output_dir))
+        else:
+            _log("cargo not found — skipping clippy")
 
-    if which("aderyn"):
-        runs.append(run_aderyn(repo, output_dir=output_dir))
-    else:
-        _log("aderyn not found — skipping")
+        if which("cargo") or which("cargo-audit"):
+            runs.append(run_cargo_audit(cargo_root, output_dir=output_dir))
+        else:
+            _log("cargo / cargo-audit not found — skipping audit")
 
-    if which("wake"):
-        runs.append(run_wake(repo, output_dir=output_dir))
-    else:
-        _log("wake not found — skipping")
+        if which("semgrep"):
+            runs.append(run_semgrep_rust(cargo_root, output_dir=output_dir))
+            custom_rule_sets.append("p/rust")
+        else:
+            _log("semgrep not found — skipping")
 
-    if which("solhint"):
-        runs.append(run_solhint(repo, output_dir=output_dir))
     else:
-        _log("solhint not found — skipping")
+        # ── Solidity tools ──────────────────────────────────────────────
+        # Layer 1: general-purpose
+        if which("slither"):
+            runs.append(run_slither(repo, path_filters, output_dir=output_dir))
+        else:
+            _log("slither not found — skipping")
 
-    # ── Layer 3: research / specialized ─────────────────────────────────
-    if which("myth"):
-        runs.append(run_mythril(repo, sol_files, output_dir=output_dir))
-    else:
-        _log("mythril not found — skipping")
+        if which("aderyn"):
+            runs.append(run_aderyn(repo, output_dir=output_dir))
+        else:
+            _log("aderyn not found — skipping")
 
-    # ── Layer 2: competition / specialised ─────────────────────────────
-    if which("4naly3er"):
-        runs.append(run_4naly3er(repo, output_dir=output_dir))
-    else:
-        _log("4naly3er not found — skipping")
+        if which("wake"):
+            runs.append(run_wake(repo, output_dir=output_dir))
+        else:
+            _log("wake not found — skipping")
 
-    if which("c4udit"):
-        runs.append(run_c4udit(repo, output_dir=output_dir))
-    else:
-        _log("c4udit not found — skipping")
+        if which("solhint"):
+            runs.append(run_solhint(repo, output_dir=output_dir))
+        else:
+            _log("solhint not found — skipping")
 
-    if which("pyrometer"):
-        runs.append(run_pyrometer(repo, sol_files, output_dir=output_dir))
-    else:
-        _log("pyrometer not found — skipping")
+        # Layer 3: research / specialized
+        if which("myth"):
+            runs.append(run_mythril(repo, sol_files, output_dir=output_dir))
+        else:
+            _log("mythril not found — skipping")
 
-    # Slitherin runs as a slither plugin — need slither present
-    if which("slither"):
-        runs.append(run_slitherin(repo, path_filters, output_dir=output_dir))
+        # Layer 2: competition / specialised
+        if which("4naly3er"):
+            runs.append(run_4naly3er(repo, output_dir=output_dir))
+        else:
+            _log("4naly3er not found — skipping")
 
-    # ── AI-native analyzers ─────────────────────────────────────────────
-    if which("olympix"):
-        runs.append(run_olympix(repo, output_dir=output_dir))
-    else:
-        _log("olympix not found — skipping")
+        if which("c4udit"):
+            runs.append(run_c4udit(repo, output_dir=output_dir))
+        else:
+            _log("c4udit not found — skipping")
 
-    # ── Layer 4: meta-frameworks ────────────────────────────────────────
-    if which("semgrep"):
-        runs.append(run_semgrep(repo, output_dir=output_dir))
-        custom_rule_sets.append("p/smart-contracts")
-    else:
-        _log("semgrep not found — skipping")
+        if which("pyrometer"):
+            runs.append(run_pyrometer(repo, sol_files, output_dir=output_dir))
+        else:
+            _log("pyrometer not found — skipping")
+
+        # Slitherin runs as a slither plugin — need slither present
+        if which("slither"):
+            runs.append(run_slitherin(repo, path_filters, output_dir=output_dir))
+
+        # AI-native analyzers
+        if which("olympix"):
+            runs.append(run_olympix(repo, output_dir=output_dir))
+        else:
+            _log("olympix not found — skipping")
+
+        # Layer 4: meta-frameworks
+        if which("semgrep"):
+            runs.append(run_semgrep(repo, output_dir=output_dir))
+            custom_rule_sets.append("p/smart-contracts")
+        else:
+            _log("semgrep not found — skipping")
 
     # ── LLM-generated custom Semgrep rules ──────────────────────────────
     if llm:
         rules_path = generate_semgrep_rules_llm(
             repo, threat_model, fingerprint, attack_surface,
             output_dir=output_dir,
+            framework=framework,
         )
         if rules_path and which("semgrep"):
             runs.append(run_semgrep_custom(repo, rules_path, output_dir=output_dir))
@@ -1588,6 +2065,7 @@ def run_standard_static_analyzers(
         runs=runs,
         customRuleSets=custom_rule_sets,
         reentrancyLockScope=reentrancy_lock_scope,
+        sorobanAuthScope=soroban_auth_scope,
         notes=notes,
     )
 

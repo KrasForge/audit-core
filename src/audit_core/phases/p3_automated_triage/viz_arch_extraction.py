@@ -20,6 +20,9 @@ from audit_core.models import (
     Visualizations,
 )
 from audit_core.phases.p1_fingerprinting.source_level_arch_viz import (
+    _collect_rs_source_files_viz,
+    _generate_soroban_mermaid_call_graph,
+    _generate_soroban_mermaid_trait_diagram,
     find_source_root,
     run_slither_call_graph,
     run_slither_inheritance_graph,
@@ -32,7 +35,7 @@ from audit_core.runner import log, run, save_raw, which
 PHASE = "3.1.4"
 
 #: Tools that can be skipped via ``--skip-tools``.
-TOOL_NAMES = ("sol2uml", "surya", "slither")
+TOOL_NAMES = ("sol2uml", "surya", "slither", "cargo-call-stack")
 
 
 def _log(msg: str) -> None:
@@ -54,6 +57,124 @@ def _has_tool(entries: list, tool: str) -> bool:
 
 
 # ── new tool runners (not present in Phase 1.7.1) ──────────────────────────
+
+
+# ── Soroban / Rust equivalents ─────────────────────────────────────────────
+
+
+def run_soroban_cargo_tree(
+    repo: "Path",
+    output_dir: "Path",
+) -> str | None:
+    """Run ``cargo tree`` to describe the crate dependency structure.
+
+    Soroban equivalent of ``surya describe`` — lists workspace crates and
+    their dependencies.  Only the raw output is saved; no graph is emitted.
+    """
+    if not which("cargo"):
+        _log("cargo not found, skipping cargo tree")
+        return None
+
+    result = run(
+        ["cargo", "tree", "--workspace"],
+        cwd=repo,
+        timeout=120,
+    )
+    combined = result.stdout + result.stderr
+    save_raw(output_dir, "cargo-tree", combined)
+
+    if result.stdout.strip():
+        _log("cargo tree completed")
+        return result.stdout
+    _log("cargo tree produced no output")
+    return None
+
+
+def run_soroban_call_graph(
+    repo: "Path",
+    output_dir: "Path",
+) -> list[VisualizationEntry]:
+    """Generate a Mermaid call graph for a Soroban repository.
+
+    Parses Rust source files to produce a Mermaid flowchart showing
+    cross-contract calls (``XxxxClient::new`` invocations) and public
+    entry points.  Returns a list with one :class:`VisualizationEntry`
+    (or empty if there is nothing to render).
+
+    Optionally supplements with ``cargo-call-stack`` DOT output when
+    the tool is present.
+    """
+    from pathlib import Path as _P
+
+    viz_dir = output_dir / "visualizations"
+    viz_dir.mkdir(parents=True, exist_ok=True)
+
+    entries: list[VisualizationEntry] = []
+    rs_files = _collect_rs_source_files_viz(_P(str(repo)))
+
+    # Source-parsed Mermaid call graph
+    mermaid_cg = _generate_soroban_mermaid_call_graph(_P(str(repo)), rs_files)
+    if mermaid_cg:
+        out_path = viz_dir / "soroban-call-graph.mmd"
+        out_path.write_text(mermaid_cg)
+        entries.append(VisualizationEntry(
+            tool="source-parse",
+            scope="all-contracts",
+            path=str(out_path.relative_to(output_dir)),
+            format="mermaid",
+        ))
+        _log("soroban: generated Mermaid call graph")
+
+    # Optional cargo-call-stack DOT
+    if which("cargo-call-stack"):
+        result = run(
+            ["cargo-call-stack", "--all-targets"],
+            cwd=repo, timeout=180,
+        )
+        raw = (result.stdout or "") + (result.stderr or "")
+        save_raw(output_dir, "cargo-call-stack", raw)
+        if result.returncode == 0 and result.stdout:
+            dot_path = viz_dir / "cargo-call-stack.dot"
+            dot_path.write_text(result.stdout)
+            entries.append(VisualizationEntry(
+                tool="cargo-call-stack",
+                scope="all-targets",
+                path=str(dot_path.relative_to(output_dir)),
+                format="dot",
+            ))
+            _log("soroban: cargo-call-stack DOT graph generated")
+
+    return entries
+
+
+def run_soroban_trait_diagram(
+    repo: "Path",
+    output_dir: "Path",
+) -> VisualizationEntry | None:
+    """Generate a Mermaid trait/impl diagram for a Soroban repository.
+
+    Soroban equivalent of an inheritance graph — maps ``trait``
+    definitions and their ``impl ... for`` relationships.
+    """
+    from pathlib import Path as _P
+
+    viz_dir = output_dir / "visualizations"
+    viz_dir.mkdir(parents=True, exist_ok=True)
+
+    rs_files = _collect_rs_source_files_viz(_P(str(repo)))
+    mermaid_td = _generate_soroban_mermaid_trait_diagram(_P(str(repo)), rs_files)
+    if not mermaid_td:
+        return None
+
+    out_path = viz_dir / "soroban-trait-diagram.mmd"
+    out_path.write_text(mermaid_td)
+    _log("soroban: generated Mermaid trait diagram")
+    return VisualizationEntry(
+        tool="source-parse",
+        scope="all-contracts",
+        path=str(out_path.relative_to(output_dir)),
+        format="mermaid",
+    )
 
 
 def run_surya_describe(
@@ -140,14 +261,21 @@ def run_viz_arch_extraction(
     *,
     output_dir: Path | None = None,
     skip_tools: bool = False,
+    fingerprint: dict | None = None,
 ) -> Visualizations:
     """Phase 3.1.4 — visualization and architecture extraction.
 
-    Re-runs visualization tools not already present in *existing_viz*,
-    adds ``surya describe`` and ``slither --print cfg``.
+    Re-runs visualization tools not already present in *existing_viz*.
+    For Solidity: adds ``surya describe`` and ``slither --print cfg``.
+    For Soroban:  adds source-parsed Mermaid call/trait graphs and
+    optionally ``cargo-call-stack``.
     Returns an updated :class:`Visualizations`.
     """
     _log("starting visualization and architecture extraction")
+
+    fp = fingerprint or {}
+    framework = (fp.get("framework") or "").lower()
+    is_soroban = framework == "soroban"
 
     source_root = find_source_root(repo, scope)
     _log(f"source root: {source_root}")
@@ -175,7 +303,29 @@ def run_viz_arch_extraction(
 
     if skip_tools:
         _log("skip_tools=True — skipping all external tools")
+    elif is_soroban:
+        _log("framework=soroban — running Rust/Soroban visualization tools")
+
+        # ── Soroban call graphs ─────────────────────────────────────────
+        if not _has_tool(call_graphs, "source-parse") and not _has_tool(call_graphs, "cargo-call-stack"):
+            new_cg = run_soroban_call_graph(repo, viz_dir.parent if output_dir else viz_dir)
+            call_graphs.extend(new_cg)
+        else:
+            _log("soroban call graph already exists, skipping")
+
+        # ── Soroban trait/impl diagram (inheritance equivalent) ─────────
+        if not _has_tool(inheritance_graphs, "source-parse"):
+            entry = run_soroban_trait_diagram(repo, viz_dir.parent if output_dir else viz_dir)
+            if entry:
+                inheritance_graphs.append(entry)
+        else:
+            _log("soroban trait diagram already exists, skipping")
+
+        # ── cargo tree (informational, raw-only) ────────────────────────
+        run_soroban_cargo_tree(repo, viz_dir.parent if output_dir else viz_dir)
+
     else:
+        # ── Solidity / EVM tools ────────────────────────────────────────
         # ── call graphs (skip if tool already present) ──────────────────
         if not _has_tool(call_graphs, "sol2uml"):
             entry = run_sol2uml_class(repo, source_root, viz_dir)

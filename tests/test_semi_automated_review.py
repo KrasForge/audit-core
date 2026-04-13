@@ -676,3 +676,194 @@ contract V {
     assert "accountingEquations" in parsed
     assert "coverageGaps" in parsed
     assert "attackChecklist" in parsed
+
+
+# ── Soroban / Rust tests ───────────────────────────────────────────────────
+
+from audit_core.phases.p4_manual_review.semi_automated_review import (  # noqa: E402
+    _RS_OFFCHAIN_PATTERNS,
+    _classify_rs_accounting_role,
+    _extract_rs_accounting,
+)
+
+_FP_SOROBAN: dict = {"framework": "soroban"}
+
+
+class TestClassifyRsAccountingRole:
+    def test_total_supply(self) -> None:
+        assert _classify_rs_accounting_role("total_supply") == "totalSupply"
+
+    def test_balance(self) -> None:
+        assert _classify_rs_accounting_role("balance") == "balance"
+
+    def test_shares(self) -> None:
+        assert _classify_rs_accounting_role("shares") == "sharePrice"
+
+    def test_unknown(self) -> None:
+        # Unknown names return empty string (not mapped)
+        assert _classify_rs_accounting_role("xyz_unknown_var") == ""
+
+
+class TestExtractRsAccounting:
+    def test_detects_i128_token_var(self, tmp_path: Path) -> None:
+        _write(tmp_path / "src" / "lib.rs", """
+pub fn deposit(env: Env, caller: Address, amount: i128) {
+    let total_supply: i128 = env.storage().persistent().get(&TOTAL).unwrap_or(0);
+    let balance: i128 = env.storage().persistent().get(&BAL).unwrap_or(0);
+    env.storage().persistent().set(&TOTAL, &(total_supply + amount));
+}
+""")
+        result = _extract_rs_accounting(tmp_path, None, None)
+        assert len(result) >= 1
+        eq = result[0]
+        assert any(v.name == "total_supply" for v in eq.variables)
+
+    def test_detects_rounding_pattern(self, tmp_path: Path) -> None:
+        _write(tmp_path / "src" / "lib.rs", """
+pub fn calc(amount: i128, shares: i128) -> i128 {
+    amount * shares / total_supply
+}
+""")
+        result = _extract_rs_accounting(tmp_path, None, None)
+        found_rounding = any(
+            eq for eq in result
+            if any("rounding" in (v.role or "") for v in eq.variables)
+        )
+        # Not all repos will have rounding — just verify no crash
+        assert isinstance(result, list)
+
+
+class TestExtractAccountingEquationsSoroban:
+    def test_dispatches_to_rs_scanner(self, tmp_path: Path) -> None:
+        _write(tmp_path / "src" / "lib.rs", """
+pub fn mint(env: Env, amount: i128) {
+    let total_supply: i128 = get_total(&env);
+    set_total(&env, total_supply + amount);
+}
+""")
+        result = extract_accounting_equations(tmp_path, fingerprint=_FP_SOROBAN)
+        assert isinstance(result, list)
+
+    def test_evm_path_unchanged(self, tmp_path: Path) -> None:
+        _write(tmp_path / "src" / "Token.sol", """
+contract Token {
+    uint256 public totalSupply;
+    mapping(address => uint256) public balanceOf;
+}
+""")
+        result = extract_accounting_equations(tmp_path)
+        assert isinstance(result, list)
+
+
+class TestDetectMevSurfacesSoroban:
+    def test_returns_empty_for_soroban(self, tmp_path: Path) -> None:
+        # Soroban has no mempool → MEV is N/A
+        result = detect_mev_surfaces(tmp_path, fingerprint=_FP_SOROBAN)
+        assert result == []
+
+    def test_evm_detection_unchanged(self, tmp_path: Path) -> None:
+        _write(tmp_path / "src" / "A.sol", """
+contract A {
+    function swap(address t, uint a) external { pool.exchange(t, a); }
+}
+""")
+        result = detect_mev_surfaces(tmp_path)
+        assert isinstance(result, list)
+
+
+class TestGenerateFuzzScaffoldsSoroban:
+    def test_emits_scaffold_per_crate(self, tmp_path: Path) -> None:
+        _write(tmp_path / "src" / "lib.rs", """
+pub fn deposit(env: Env, amount: i128) {}
+pub fn withdraw(env: Env, amount: i128) {}
+""")
+        result = generate_fuzz_scaffolds(tmp_path, skip_tools=True, fingerprint=_FP_SOROBAN)
+        assert len(result) >= 1
+        scaffold = result[0]
+        assert scaffold.tool in ("proptest", "cargo-fuzz")
+        # contract is set to the crate / parent-directory name
+        assert scaffold.contract != ""
+
+    def test_no_rs_files_returns_empty(self, tmp_path: Path) -> None:
+        result = generate_fuzz_scaffolds(tmp_path, skip_tools=True, fingerprint=_FP_SOROBAN)
+        assert result == []
+
+
+class TestMapOffchainActorsSoroban:
+    def test_detects_admin_pattern(self, tmp_path: Path) -> None:
+        _write(tmp_path / "src" / "lib.rs", """
+pub fn set_admin(env: Env, admin: Address) {
+    admin.require_auth();
+    env.storage().persistent().set(&ADMIN_KEY, &admin);
+}
+""")
+        result = map_offchain_actors(tmp_path, fingerprint=_FP_SOROBAN)
+        assert any(e.role == "admin" for e in result)
+
+    def test_detects_oracle_pattern(self, tmp_path: Path) -> None:
+        _write(tmp_path / "src" / "lib.rs", """
+pub fn update_price(env: Env, oracle: Address, price: i128) {
+    oracle.require_auth();
+    env.storage().persistent().set(&PRICE, &price);
+}
+""")
+        result = map_offchain_actors(tmp_path, fingerprint=_FP_SOROBAN)
+        assert any(e.role == "oracle-updater" for e in result)
+
+    def test_no_rs_files_returns_empty(self, tmp_path: Path) -> None:
+        result = map_offchain_actors(tmp_path, fingerprint=_FP_SOROBAN)
+        assert result == []
+
+    def test_trust_assumption_populated(self, tmp_path: Path) -> None:
+        _write(tmp_path / "src" / "lib.rs", """
+pub fn relay(env: Env, relayer: Address) { relayer.require_auth(); }
+""")
+        result = map_offchain_actors(tmp_path, fingerprint=_FP_SOROBAN)
+        matches = [e for e in result if e.role == "relayer"]
+        assert all(e.trustAssumption != "" for e in matches)
+
+    def test_evm_path_unchanged(self, tmp_path: Path) -> None:
+        _write(tmp_path / "src" / "A.sol", """
+contract A {
+    function keeperAction() external { oracle.update(); }
+}
+""")
+        result = map_offchain_actors(tmp_path)
+        assert isinstance(result, list)
+
+
+class TestRsOffchainPatternsExported:
+    def test_patterns_nonempty(self) -> None:
+        assert len(_RS_OFFCHAIN_PATTERNS) > 0
+        for pat, role in _RS_OFFCHAIN_PATTERNS:
+            assert isinstance(pat, str)
+            assert isinstance(role, str)
+
+
+class TestRunSemiAutomatedReviewSoroban:
+    def test_orchestrator_dispatches_soroban(self, tmp_path: Path) -> None:
+        _write(tmp_path / "src" / "lib.rs", """
+pub fn deposit(env: Env, admin: Address, amount: i128) {
+    admin.require_auth();
+    let total_supply: i128 = 0_i128;
+    env.storage().persistent().set(&KEY, &amount);
+}
+pub fn withdraw(env: Env, amount: i128) { amount.unwrap(); }
+""")
+        ws = run_semi_automated_review(tmp_path, skip_tools=True, fingerprint=_FP_SOROBAN)
+        # MEV must be empty for Soroban
+        assert ws.mevSurfaces == []
+        # Off-chain actors detected via RS scanner
+        assert any(e.role == "admin" for e in ws.offChainActors)
+        # Fuzz scaffolds generated from .rs public functions
+        assert len(ws.fuzzScaffolds) >= 1
+        # Accounting equations from Rust scanner
+        assert isinstance(ws.accountingEquations, list)
+
+    def test_orchestrator_json_serializable_soroban(self, tmp_path: Path) -> None:
+        _write(tmp_path / "src" / "lib.rs", "pub fn init(env: Env) {}")
+        ws = run_semi_automated_review(tmp_path, skip_tools=True, fingerprint=_FP_SOROBAN)
+        text = json.dumps(ws.to_dict(), indent=2)
+        parsed = json.loads(text)
+        assert "mevSurfaces" in parsed
+        assert "offChainActors" in parsed

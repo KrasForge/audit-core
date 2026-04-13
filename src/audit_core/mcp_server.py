@@ -882,6 +882,7 @@ async def review_prep(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    fingerprint: dict | None = None,
     ctx: Context | None = None,
 ) -> dict:
     """Phase 4A — Automated review prep: transfer sites, auth surface, CVEs, upgrade checks, gas patterns."""
@@ -891,7 +892,8 @@ async def review_prep(
 
     r, o = _resolve(repo, output_dir)
     p4 = o / "p4_manual_review"
-    result = run_automated_review_prep(r, output_dir=p4, skip_tools=skip_tools)
+    fp = fingerprint or _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    result = run_automated_review_prep(r, output_dir=p4, skip_tools=skip_tools, fingerprint=fp)
     return await _write_and_return(p4 / "review-prep.json", result.to_dict(), ctx)
 
 
@@ -900,6 +902,7 @@ async def review_workspace(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    fingerprint: dict | None = None,
     ctx: Context | None = None,
 ) -> dict:
     """Phase 4B — Semi-automated review: accounting equations, diff targets, MEV surface, fuzz scaffolds."""
@@ -919,6 +922,7 @@ async def review_workspace(
     tri = _upstream(o, "p3_automated_triage", "triage.json")
     act = _upstream(o, "p1_fingerprinting", "actors.json")
     cov = _upstream(o, "p3_automated_triage", "coverage-analysis.json")
+    fp = fingerprint or _upstream(o, "p1_fingerprinting", "fingerprint.json")
     result = run_semi_automated_review(
         r,
         review_prep=rp,
@@ -933,6 +937,7 @@ async def review_workspace(
         coverage_analysis=cov,
         output_dir=p4,
         skip_tools=skip_tools,
+        fingerprint=fp,
     )
     return await _write_and_return(p4 / "review-workspace.json", result.to_dict(), ctx)
 

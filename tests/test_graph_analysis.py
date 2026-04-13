@@ -26,6 +26,8 @@ from audit_core.phases.p1_fingerprinting.graph_analysis import (
     parse_dot_blocks,
     parse_dot_file,
     parse_mermaid_file,
+    parse_mermaid_flowchart,
+    parse_mermaid_flowchart_file,
     parse_mermaid_sequence,
     run_graph_analysis,
     tarjan_scc,
@@ -225,6 +227,95 @@ sequenceDiagram
     def test_parse_mermaid_file_missing(self, tmp_path):
         p = tmp_path / "nope.mmd"
         assert parse_mermaid_file(p) == []
+
+
+# ── TestParseMermaidFlowchart ─────────────────────────────────────────────
+
+SOROBAN_FLOWCHART = """\
+flowchart TD
+    auth["auth"]
+    layerzero_endpoint_v2["layerzero_endpoint_v2"]
+    auth --> layerzero_endpoint_v2
+    dvn["dvn"]
+    dvn_fee_lib["dvn_fee_lib"]
+    dvn --> dvn_fee_lib
+    invoke_contract["invoke_contract (low-level)"]
+    dvn --> invoke_contract
+    send_uln["send_uln"]
+    send_uln --> dvn
+    executor["executor"]
+    send_uln --> executor
+"""
+
+
+class TestParseMermaidFlowchart:
+    def test_basic_edges(self):
+        edges = parse_mermaid_flowchart(SOROBAN_FLOWCHART)
+        assert ("auth", "layerzero_endpoint_v2") in edges
+        assert ("dvn", "dvn_fee_lib") in edges
+        assert ("dvn", "invoke_contract (low-level)") in edges
+        assert ("send_uln", "dvn") in edges
+        assert ("send_uln", "executor") in edges
+
+    def test_edge_count(self):
+        edges = parse_mermaid_flowchart(SOROBAN_FLOWCHART)
+        assert len(edges) == 5
+
+    def test_label_resolution(self):
+        edges = parse_mermaid_flowchart(SOROBAN_FLOWCHART)
+        # invoke_contract has a label with parentheses — should resolve
+        targets = {tgt for _, tgt in edges}
+        assert "invoke_contract (low-level)" in targets
+
+    def test_bare_ids_without_labels(self):
+        content = """\
+flowchart TD
+    A --> B
+    B --> C
+"""
+        edges = parse_mermaid_flowchart(content)
+        assert ("A", "B") in edges
+        assert ("B", "C") in edges
+
+    def test_labeled_edges(self):
+        content = """\
+flowchart LR
+    A["Alpha"]
+    B["Beta"]
+    A -->|calls| B
+"""
+        edges = parse_mermaid_flowchart(content)
+        assert ("Alpha", "Beta") in edges
+
+    def test_empty(self):
+        assert parse_mermaid_flowchart("") == []
+
+    def test_file_reader(self, tmp_path):
+        p = tmp_path / "call-graph.mmd"
+        p.write_text(SOROBAN_FLOWCHART)
+        edges = parse_mermaid_flowchart_file(p)
+        assert len(edges) == 5
+
+    def test_file_reader_non_flowchart(self, tmp_path):
+        p = tmp_path / "sequence.mmd"
+        p.write_text("sequenceDiagram\n    A->>B: call\n")
+        assert parse_mermaid_flowchart_file(p) == []
+
+    def test_file_reader_missing(self):
+        assert parse_mermaid_flowchart_file(Path("/no/such/file.mmd")) == []
+
+    def test_graph_keyword(self, tmp_path):
+        """Old-style `graph TD` should also parse."""
+        content = """\
+graph TD
+    X["ex"]
+    Y["why"]
+    X --> Y
+"""
+        p = tmp_path / "old.mmd"
+        p.write_text(content)
+        edges = parse_mermaid_flowchart_file(p)
+        assert ("ex", "why") in edges
 
 
 # ── TestNormalizeNode ─────────────────────────────────────────────────────
@@ -772,6 +863,40 @@ class TestRunGraphAnalysis:
         assert raw_dir.exists()
         raw_files = list(raw_dir.iterdir())
         assert any("graph-analysis" in f.name for f in raw_files)
+
+
+class TestRunGraphAnalysisMermaidCallGraph:
+    """Orchestrator picks up Mermaid flowchart call graphs."""
+
+    def test_mermaid_call_graph_parsed(self, tmp_path):
+        p1 = tmp_path / "p1_fingerprinting"
+        viz_dir = p1 / "visualizations"
+        viz_dir.mkdir(parents=True)
+
+        (viz_dir / "soroban-call-graph.mmd").write_text(SOROBAN_FLOWCHART)
+
+        viz = {
+            "callGraphs": [
+                {"tool": "source-parse", "format": "mermaid",
+                 "path": "soroban-call-graph.mmd"},
+            ],
+            "inheritanceGraphs": [],
+            "sequenceDiagrams": [],
+            "cfgs": [],
+        }
+        scope = {"target": {"contracts": ["dvn", "send_uln", "executor"]}}
+        result = run_graph_analysis(
+            viz, scope, {}, {}, {}, {},
+            output_dir=p1,
+        )
+        assert isinstance(result, GraphAnalysis)
+        assert len(result.callGraph.entryPoints) > 0
+        assert len(result.callGraph.sinks) > 0
+        assert result.callGraph.criticalPathDepth >= 2
+        # Parsed graph tracked as callGraph
+        cg_parsed = [g for g in result.parsedGraphs if g.graphType == "callGraph"]
+        assert len(cg_parsed) == 1
+        assert cg_parsed[0].edgeCount == 5
 
 
 class TestRunGraphAnalysisEmpty:

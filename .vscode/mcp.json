@@ -2,8 +2,8 @@
   "servers": {
     "audit-core": {
       "type": "stdio",
-      "command": "/usr/bin/python3",
-      "args": ["-m", "audit_core.mcp_server", "--output-dir", "${workspaceFolder}/audit-output"]
+      "command": "bash",
+      "args": ["-c", "set -a && source /home/ik/Desktop/Auditing/audit-core/.env && set +a && exec /usr/bin/python3 -m audit_core.mcp_server --output-dir ${workspaceFolder}/audit-output"]
     },
 
     "github": {

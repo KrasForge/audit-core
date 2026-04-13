@@ -264,8 +264,55 @@ _RS_STORAGE_HAS = re.compile(r"\.has\s*\(")
 _RS_STORAGE_REMOVE = re.compile(r"\.(remove|bump)\s*\(")
 _RS_STORAGE_EXTEND_TTL = re.compile(r"\.extend_ttl\s*\(")
 _RS_DATAKEY_ENUM = re.compile(
-    r"enum\s+(\w*[Kk]ey\w*)\s*\{([^}]*)\}", re.DOTALL
+    r"enum\s+(\w+(?:Storage|Key)\w*)\s*\{"
 )
+
+
+def _extract_enum_variants(text: str, start: int) -> list[str]:
+    """Extract enum variant names starting just after the opening '{' at `start`.
+
+    Uses brace counting so nested braces inside tuple variants don't cause
+    premature truncation (fixing the [^}]* bug in the original regex).
+    """
+    depth = 1
+    i = start
+    body_chars: list[str] = []
+    while i < len(text) and depth > 0:
+        ch = text[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                break
+        body_chars.append(ch)
+        i += 1
+    body = "".join(body_chars)
+    variants: list[str] = []
+    for line in body.splitlines():
+        line = line.split("//")[0].strip().rstrip(",")
+        if not line or line.startswith("#"):
+            continue
+        name = line.split("(")[0].split("{")[0].strip()
+        if name and name.isidentifier():
+            variants.append(name)
+    return variants
+
+
+def _crate_short_name(rel_path: str) -> str:
+    """Derive a short, Mermaid-safe class name from a repo-relative file path.
+
+    e.g. ``contracts/protocol/stellar/contracts/endpoint-v2/src/storage.rs``
+    → ``endpoint_v2_storage``
+    """
+    parts = rel_path.replace("\\", "/").split("/")
+    skip = {"contracts", "protocol", "stellar", "src", "crates", "programs"}
+    meaningful: list[str] = []
+    for p in parts:
+        stem = p.rsplit(".", 1)[0]
+        if stem and stem not in skip:
+            meaningful.append(stem.replace("-", "_"))
+    return "_".join(meaningful[-3:]) if meaningful else "unknown"
 
 
 def _find_rs_source_root_storage(repo: Path) -> Path:
@@ -304,12 +351,12 @@ def _run_soroban_storage_viz(
         parts = rs.relative_to(repo).parts
         if "target" in parts:
             continue
+        if any(p in ("test", "tests", "ui", "integration-tests", "integration_tests") for p in parts):
+            continue
         rs_files.append(rs)
 
-    persistent_files: list[str] = []
-    temporary_files: list[str] = []
-    instance_files: list[str] = []
-    data_keys: dict[str, list[str]] = {}
+    # Collect DataKey enums only — drop the file-listing approach
+    data_keys: dict[str, list[str]] = {}  # short_crate_name::EnumName -> [variants]
 
     for fpath in rs_files:
         try:
@@ -321,43 +368,34 @@ def _run_soroban_storage_viz(
         except ValueError:
             rel = fpath.name
 
-        if _RS_PERSISTENT.search(text):
-            persistent_files.append(rel)
-        if _RS_TEMPORARY.search(text):
-            temporary_files.append(rel)
-        if _RS_INSTANCE.search(text):
-            instance_files.append(rel)
-
         for m in _RS_DATAKEY_ENUM.finditer(text):
             enum_name = m.group(1)
-            variants = [
-                v.strip().split("(")[0].strip()
-                for v in m.group(2).split(",")
-                if v.strip() and not v.strip().startswith("//")
-            ]
-            data_keys[f"{rel}::{enum_name}"] = variants
+            variants = _extract_enum_variants(text, m.end())
+            if variants:  # skip empty (e.g. re-exported type aliases)
+                short = _crate_short_name(rel)
+                key = f"{short}::{enum_name}"
+                # Merge if same key seen (macro-generated duplicates)
+                if key not in data_keys:
+                    data_keys[key] = variants
 
-    # Build Mermaid storage diagram
+    if not data_keys:
+        result = Visualizations(storageMaps=storage_maps)
+        if existing_viz:
+            for key in ("callGraphs", "inheritanceGraphs", "sequenceDiagrams", "notes"):
+                val = existing_viz.get(key)
+                if val is not None:
+                    setattr(result, key, val)
+        return result
+
+    # Build Mermaid storage diagram — one class per DataKey enum
     mermaid_lines = ["classDiagram"]
-    if persistent_files or temporary_files or instance_files:
-        mermaid_lines.append("    class PersistentStorage {")
-        for f in persistent_files:
-            mermaid_lines.append(f"        +{f}")
-        mermaid_lines.append("    }")
-        mermaid_lines.append("    class TemporaryStorage {")
-        for f in temporary_files:
-            mermaid_lines.append(f"        +{f}")
-        mermaid_lines.append("    }")
-        mermaid_lines.append("    class InstanceStorage {")
-        for f in instance_files:
-            mermaid_lines.append(f"        +{f}")
-        mermaid_lines.append("    }")
-
-    for key_path, variants in data_keys.items():
-        enum_id = key_path.replace("/", "_").replace("::", "_").replace(".", "_")
-        mermaid_lines.append(f"    class {enum_id} {{")
+    for key, variants in sorted(data_keys.items()):
+        # Class ID: strip :: and any remaining non-alnum chars for Mermaid
+        class_id = key.replace("::", "__").replace("-", "_")
+        label = key  # shown as label
+        mermaid_lines.append(f"    class {class_id}[\"{label}\"] {{")
         for v in variants:
-            mermaid_lines.append(f"        {v}")
+            mermaid_lines.append(f"        +{v}")
         mermaid_lines.append("    }")
 
     if len(mermaid_lines) > 1:
@@ -368,7 +406,7 @@ def _run_soroban_storage_viz(
             tool="source-parse",
             contract="soroban-ledger-storage",
             format="mermaid",
-            path=str(out_path.relative_to(repo) if output_dir else out_path),
+            path=str(out_path.relative_to(output_dir) if output_dir else out_path),
         ))
         _log("generated Mermaid storage diagram")
 
@@ -384,9 +422,6 @@ def _run_soroban_storage_viz(
         "=== Phase 1.7.2 — Soroban Storage Layout ===",
         "",
         f"Source root: {source_root}",
-        f"Persistent storage files: {len(persistent_files)}",
-        f"Temporary storage files: {len(temporary_files)}",
-        f"Instance storage files: {len(instance_files)}",
         f"DataKey enums found: {len(data_keys)}",
         "",
     ]

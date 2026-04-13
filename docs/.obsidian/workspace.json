@@ -13,12 +13,12 @@
             "state": {
               "type": "markdown",
               "state": {
-                "file": "bug classes/15-information-disclosure.md",
+                "file": "6. exploit-development/6A/6A. automated-exploit-prep.md",
                 "mode": "source",
                 "source": false
               },
               "icon": "lucide-file",
-              "title": "15-information-disclosure"
+              "title": "6A. automated-exploit-prep"
             }
           }
         ]
@@ -94,7 +94,7 @@
             "state": {
               "type": "backlink",
               "state": {
-                "file": "1.8 fingerprinting scripts.md",
+                "file": "6. exploit-development/6A/6A. automated-exploit-prep.md",
                 "collapseAll": false,
                 "extraContext": false,
                 "sortOrder": "alphabetical",
@@ -104,7 +104,7 @@
                 "unlinkedCollapsed": true
               },
               "icon": "links-coming-in",
-              "title": "Backlinks for 1.8 fingerprinting scripts"
+              "title": "Backlinks for 6A. automated-exploit-prep"
             }
           },
           {
@@ -169,8 +169,7 @@
       }
     ],
     "direction": "horizontal",
-    "width": 300,
-    "collapsed": true
+    "width": 300
   },
   "left-ribbon": {
     "hiddenItems": {
@@ -185,32 +184,34 @@
   },
   "active": "3cbe20b86737a000",
   "lastOpenFiles": [
+    "agent-prompts/phase-6-exploit-dev.md",
+    "6. exploit-development/6. exploit-development.md",
+    "6. exploit-development/6C/6.3 incentive-to-exploit check.md",
+    "6. exploit-development/6C/6.2 writing the poc.md",
+    "6. exploit-development/6C/6.1 proving a finding.md",
+    "5. dynamic-analysis/5. dynamic-analysis.md",
+    "5. dynamic-analysis/pipeline-phase5.md",
+    "agent-prompts/soroban/phase-5-dynamic-analysis-soroban.md",
+    "7. severity-triage/7. severity-triage.md",
+    "4. manual-review/4. manual-review.md",
+    "agent-prompts/soroban/phase-4-manual-review-soroban.md",
+    "agent-prompts/phase-4-manual-review.md",
+    "agent-prompts/phase-3-triage.md",
+    "agent-prompts/triage-agent.md",
+    "agent-prompts/soroban/phase-3-triage-soroban.md",
+    "agent-prompts/soroban/phase-2-threat-modeling-soroban.md",
+    "agent-prompts/phase-2-threat-modeling.md",
+    "agent-prompts/phase-1-fingerprinting.md",
+    "agent-prompts/soroban/phase-1-fingerprinting-soroban.md",
+    "agent-prompts/soroban",
+    "agent-prompts/phase-1-fingerprinting-soroban.md",
+    "bug classes/15-information-disclosure.md",
     "agent-prompts/sedFtW88C",
     "agent-prompts/phase-9-remediation.md",
     "agent-prompts/phase-8-reporting.md",
     "agent-prompts/phase-7-severity.md",
-    "agent-prompts/phase-6-exploit-dev.md",
     "agent-prompts/phase-5-dynamic-analysis.md",
-    "agent-prompts/phase-4-manual-review.md",
-    "agent-prompts/phase-3-triage.md",
-    "agent-prompts/phase-2-threat-modeling.md",
-    "agent-prompts/phase-1-fingerprinting.md",
     "agent-prompts/phase-0-scoping.md",
-    "bug classes/13-evm-level-low-level.md",
-    "bug classes/12-flash-loan-and-composability.md",
-    "bug classes/11-cross-chain-bridge.md",
-    "bug classes/10-governance-and-voting.md",
-    "bug classes/15-information-disclosure.md",
-    "bug classes/14-logic-errors.md",
-    "bug classes/09-signature-and-cryptography.md",
-    "bug classes/bug-class-taxonomy.md",
-    "bug classes/08-denial-of-service-griefing.md",
-    "bug classes/07-upgrade-and-proxy.md",
-    "bug classes/06-token-standard-issues.md",
-    "bug classes/05-mev-and-transaction-ordering.md",
-    "bug classes/03-arithmetic-and-precision.md",
-    "bug classes/02-access-control.md",
-    "bug classes/04-oracle-and-price-manipulation.md",
     "bug classes",
     "1. fingerprinting/graph-analysis.json",
     "agent-prompts",
@@ -218,8 +219,6 @@
     "8. reporting/report-validation.json",
     "3. automated-triage/visualizations.json",
     "6. exploit-development/exploit-validation.json",
-    "6. exploit-development/exploit-prep.json",
-    "8. reporting/report-prep.json",
-    "7. severity-triage/severity-calibration.json"
+    "6. exploit-development/exploit-prep.json"
   ]
 }

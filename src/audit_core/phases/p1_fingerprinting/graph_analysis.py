@@ -15,6 +15,8 @@ from collections import defaultdict
 from pathlib import Path
 
 from audit_core.models import (
+    AuthTraitEntry,
+    AuthTraitGraph,
     CallbackPattern,
     CallGraphEntryPoint,
     CallGraphFacts,
@@ -22,6 +24,7 @@ from audit_core.models import (
     CfgFact,
     ContractReachability,
     CrossContractChain,
+    CrossContractTrustEntry,
     CrossReferences,
     CrossReferenceSummary,
     Cycle,
@@ -35,17 +38,25 @@ from audit_core.models import (
     GraphExternalCall,
     HookInventoryEntry,
     InheritanceGraphFacts,
+    InterfaceCompletenessEntry,
     InteractionChain,
+    MermaidClassDiagram,
     MultiParentEntry,
     OverrideDepthEntry,
     ParsedGraphMeta,
+    PrivilegeEscalationEntry,
     ReachabilityEntry,
     ReadOnlyReentrancyDirtyWindow,
     ReadOnlyReentrancyEntry,
     SequenceCall,
     SequenceDiagramFacts,
     StaleEntry,
+    TraitAnalysis,
+    TraitHierarchyFacts,
+    TraitSurfaceEntry,
+    TrustBoundaryEdge,
     UnprotectedHighFanIn,
+    UpgradeTopologyEntry,
     ValueCycle,
 )
 from audit_core.runner import log, save_raw
@@ -178,6 +189,50 @@ def parse_mermaid_file(
     except OSError:
         return []
     return parse_mermaid_sequence(content)
+
+
+# ── Mermaid flowchart parsing ──────────────────────────────────────────────
+
+# Node declarations: id["label"]  or  id(["label"])  or bare id
+_MERMAID_FC_NODE = re.compile(
+    r'^\s*(\w[\w.]*)\s*\["([^"]+)"\]', re.MULTILINE
+)
+# Edges: A --> B  or  A -->|label| B  or  A -- text --> B
+_MERMAID_FC_EDGE = re.compile(
+    r'^\s*(\w[\w.]*)\s+--+>(?:\|[^|]*\|)?\s*(\w[\w.]*)',
+    re.MULTILINE,
+)
+
+
+def parse_mermaid_flowchart(content: str) -> list[tuple[str, str]]:
+    """Parse a Mermaid ``flowchart`` into ``(source, target)`` edge tuples.
+
+    Node labels (``id["label"]``) are resolved so edges use human-readable
+    names rather than raw Mermaid identifiers.
+    """
+    # Build label map from node declarations
+    labels: dict[str, str] = {}
+    for m in _MERMAID_FC_NODE.finditer(content):
+        labels[m.group(1)] = m.group(2)
+
+    edges: list[tuple[str, str]] = []
+    for m in _MERMAID_FC_EDGE.finditer(content):
+        src_id, tgt_id = m.group(1), m.group(2)
+        src = labels.get(src_id, src_id)
+        tgt = labels.get(tgt_id, tgt_id)
+        edges.append((src, tgt))
+    return edges
+
+
+def parse_mermaid_flowchart_file(path: Path) -> list[tuple[str, str]]:
+    """Read a Mermaid file and parse as flowchart. Returns empty on error."""
+    try:
+        content = path.read_text(errors="replace")
+    except OSError:
+        return []
+    if not re.search(r"flowchart\b|graph\b", content, re.IGNORECASE):
+        return []
+    return parse_mermaid_flowchart(content)
 
 
 # ── Graph algorithms ───────────────────────────────────────────────────────
@@ -1668,6 +1723,450 @@ def _hook_note(
     return " — ".join(parts)
 
 
+# ── Mermaid classDiagram parsing ───────────────────────────────────────────
+
+_MERMAID_CLASS_IMPL = re.compile(
+    r"^\s*(\S+)\s+\.\.\|>\s+(\S+)", re.MULTILINE
+)
+_MERMAID_CLASS_INHERIT = re.compile(
+    r"^\s*(\S+)\s+--\|>\s+(\S+)", re.MULTILINE
+)
+_MERMAID_CLASS_DECL = re.compile(
+    r"^\s*class\s+(\S+)\s*[\{~]", re.MULTILINE
+)
+_MERMAID_CLASS_ANNOTATION = re.compile(
+    r"^\s*<<(\w+)>>\s*$", re.MULTILINE
+)
+
+
+def parse_mermaid_class_diagram(content: str) -> MermaidClassDiagram:
+    """Parse a Mermaid ``classDiagram`` into a :class:`MermaidClassDiagram`.
+
+    Edge conventions:
+    - ``Struct ..|> Trait``  → struct implements trait (``impl Trait for Struct``)
+    - ``Child --|> Parent``  → supertrait bound (``trait Child: Parent``)
+    """
+    impl_edges: list[tuple[str, str]] = []
+    super_edges: list[tuple[str, str]] = []
+    trait_set: set[str] = set()
+    struct_set: set[str] = set()
+
+    for m in _MERMAID_CLASS_IMPL.finditer(content):
+        struct, trait = m.group(1), m.group(2)
+        impl_edges.append((struct, trait))
+        struct_set.add(struct)
+        trait_set.add(trait)
+
+    for m in _MERMAID_CLASS_INHERIT.finditer(content):
+        child, parent = m.group(1), m.group(2)
+        super_edges.append((child, parent))
+        trait_set.add(child)
+        trait_set.add(parent)
+
+    # Also pick up class declarations to catch orphan traits/structs
+    for m in _MERMAID_CLASS_DECL.finditer(content):
+        name = m.group(1)
+        # If it's a target of ..|> it's a trait. If a source of ..|> it's a struct..
+        # Classes not on any edge: check if <<trait>> annotation follows
+        pos = m.end()
+        # Scan ahead for <<trait>> or <<struct>>
+        block_end = content.find("}", pos)
+        if block_end == -1:
+            block_end = len(content)
+        block = content[pos:block_end]
+        if re.search(r"<<trait>>", block) or re.search(r"<<interface>>", block):
+            trait_set.add(name)
+        elif name not in trait_set:
+            struct_set.add(name)
+
+    # Structs that appear as supertrait targets are actually traits
+    for child, parent in super_edges:
+        struct_set.discard(child)
+        struct_set.discard(parent)
+
+    return MermaidClassDiagram(
+        traits=sorted(trait_set),
+        structs=sorted(struct_set),
+        implEdges=impl_edges,
+        supertraitEdges=super_edges,
+    )
+
+
+def parse_mermaid_class_file(path: Path) -> MermaidClassDiagram | None:
+    """Read a Mermaid file and parse as a classDiagram. Returns ``None`` on error."""
+    try:
+        content = path.read_text(errors="replace")
+    except OSError:
+        return None
+    if "classDiagram" not in content:
+        return None
+    return parse_mermaid_class_diagram(content)
+
+
+# ── Trait analysis functions ───────────────────────────────────────────────
+
+# Auth-related trait names (case-insensitive matching)
+_AUTH_TRAITS = {
+    "auth", "ownable", "accesscontrol", "rolebasedaccesscontrol",
+    "rbac", "multisig", "customaccountinterface", "admin",
+    "pausable", "guardian",
+}
+
+# Upgrade-related trait names
+_UPGRADE_TRAITS = {
+    "upgradeable", "upgradeablerbac", "proxy", "migratable",
+    "versionable",
+}
+
+
+def extract_trait_hierarchy(diagram: MermaidClassDiagram) -> TraitHierarchyFacts:
+    """Build supertrait DAG, compute depths, identify roots and leaves."""
+    # supertraits: child → [parents]
+    supertraits: dict[str, list[str]] = defaultdict(list)
+    children: set[str] = set()
+    parents: set[str] = set()
+    for child, parent in diagram.supertraitEdges:
+        supertraits[child].append(parent)
+        children.add(child)
+        parents.add(parent)
+
+    all_traits = set(diagram.traits)
+    roots = sorted(all_traits - children)  # never a child
+    leaves = sorted(all_traits - parents)  # never a parent
+
+    # Compute depth via BFS from roots (depth = longest path from any root)
+    depth: dict[str, int] = {}
+    # Build child→parents adj already have it. Build parent→children for BFS.
+    parent_to_children: dict[str, list[str]] = defaultdict(list)
+    for child, parent in diagram.supertraitEdges:
+        parent_to_children[parent].append(child)
+
+    # Initialize roots at depth 0
+    queue = list(roots)
+    for r in roots:
+        depth[r] = 0
+    # Also set depth 0 for traits with no supertrait edges at all
+    for t in all_traits:
+        if t not in supertraits and t not in depth:
+            depth[t] = 0
+            queue.append(t)
+
+    while queue:
+        node = queue.pop(0)
+        for child in parent_to_children.get(node, []):
+            new_depth = depth[node] + 1
+            if child not in depth or new_depth > depth[child]:
+                depth[child] = new_depth
+                queue.append(child)
+
+    return TraitHierarchyFacts(
+        supertraits=dict(supertraits),
+        depth=depth,
+        roots=roots,
+        leaves=leaves,
+    )
+
+
+def extract_auth_trait_graph(
+    diagram: MermaidClassDiagram,
+    hierarchy: TraitHierarchyFacts,
+) -> AuthTraitGraph:
+    """Identify which structs/traits carry auth semantics (direct or inherited)."""
+    # Determine which traits are auth traits
+    direct_auth: set[str] = set()
+    for t in diagram.traits:
+        if t.lower() in _AUTH_TRAITS:
+            direct_auth.add(t)
+
+    # Auth traits inherited via supertrait chain
+    inherited_auth: set[str] = set()
+    # BFS: if a trait has a supertrait that is auth, it inherits auth
+    changed = True
+    auth_set = set(direct_auth)
+    while changed:
+        changed = False
+        for child, parents in hierarchy.supertraits.items():
+            if child not in auth_set:
+                for p in parents:
+                    if p in auth_set:
+                        auth_set.add(child)
+                        inherited_auth.add(child)
+                        changed = True
+                        break
+
+    all_auth = direct_auth | inherited_auth
+
+    entries: list[AuthTraitEntry] = []
+    unprotected: list[str] = []
+
+    for s in diagram.structs:
+        # What traits does this struct implement?
+        impl_traits = [t for st, t in diagram.implEdges if st == s]
+        auth_traits = [t for t in impl_traits if t in all_auth]
+        if auth_traits:
+            entries.append(AuthTraitEntry(
+                node=s,
+                authTraits=auth_traits,
+                inherited=any(t in inherited_auth for t in auth_traits),
+                note=f"{s} implements {', '.join(auth_traits)}",
+            ))
+        else:
+            unprotected.append(s)
+
+    # Also tag traits themselves if relevant
+    for t in diagram.traits:
+        if t in all_auth:
+            entries.append(AuthTraitEntry(
+                node=t,
+                authTraits=[t] if t in direct_auth else [],
+                inherited=t in inherited_auth,
+                note=f"trait {t} {'is' if t in direct_auth else 'inherits'} auth",
+            ))
+
+    return AuthTraitGraph(
+        entries=entries,
+        unprotectedStructs=sorted(unprotected),
+    )
+
+
+def compute_trait_surface(diagram: MermaidClassDiagram) -> list[TraitSurfaceEntry]:
+    """Compute trait-implementation surface for each struct ("blast radius")."""
+    struct_traits: dict[str, list[str]] = defaultdict(list)
+    for struct, trait in diagram.implEdges:
+        struct_traits[struct].append(trait)
+
+    entries: list[TraitSurfaceEntry] = []
+    for struct in sorted(struct_traits):
+        traits = struct_traits[struct]
+        count = len(traits)
+        if count >= 10:
+            risk = "critical"
+        elif count >= 6:
+            risk = "high"
+        elif count >= 3:
+            risk = "medium"
+        else:
+            risk = "low"
+        entries.append(TraitSurfaceEntry(
+            struct=struct,
+            traits=sorted(traits),
+            traitCount=count,
+            risk=risk,
+        ))
+
+    return sorted(entries, key=lambda e: e.traitCount, reverse=True)
+
+
+def detect_privilege_escalation_paths(
+    diagram: MermaidClassDiagram,
+    hierarchy: TraitHierarchyFacts,
+) -> list[PrivilegeEscalationEntry]:
+    """Find structs that reach auth/upgrade traits through supertrait chains."""
+    # Build resolved supertrait closure for each trait
+    closure: dict[str, set[str]] = {}
+
+    def _resolve(trait: str) -> set[str]:
+        if trait in closure:
+            return closure[trait]
+        result: set[str] = {trait}
+        for parent in hierarchy.supertraits.get(trait, []):
+            result |= _resolve(parent)
+        closure[trait] = result
+        return result
+
+    for t in diagram.traits:
+        _resolve(t)
+
+    sensitive = _AUTH_TRAITS | _UPGRADE_TRAITS
+    entries: list[PrivilegeEscalationEntry] = []
+
+    for struct in diagram.structs:
+        impl_traits = [t for s, t in diagram.implEdges if s == struct]
+        for trait in impl_traits:
+            resolved = closure.get(trait, {trait})
+            escalation_targets = [
+                r for r in resolved
+                if r.lower() in sensitive and r != trait
+            ]
+            if escalation_targets:
+                # Build the path from the impl trait to the sensitive one
+                path = [struct, trait] + escalation_targets[:1]
+                risk = "high" if any(
+                    t.lower() in _UPGRADE_TRAITS for t in escalation_targets
+                ) else "medium"
+                entries.append(PrivilegeEscalationEntry(
+                    struct=struct,
+                    path=path,
+                    escalationTraits=sorted(escalation_targets),
+                    risk=risk,
+                    note=f"{struct} via {trait} reaches {', '.join(escalation_targets)}",
+                ))
+
+    return entries
+
+
+def check_interface_completeness(
+    diagram: MermaidClassDiagram,
+    scope_contracts: set[str] | None = None,
+) -> list[InterfaceCompletenessEntry]:
+    """For each trait, identify which in-scope structs implement it (and which don't)."""
+    # trait → list of implementors
+    trait_impls: dict[str, list[str]] = defaultdict(list)
+    for struct, trait in diagram.implEdges:
+        trait_impls[trait].append(struct)
+
+    all_structs = set(diagram.structs)
+    if scope_contracts:
+        all_structs &= scope_contracts
+
+    entries: list[InterfaceCompletenessEntry] = []
+    for trait in sorted(diagram.traits):
+        implementors = sorted(trait_impls.get(trait, []))
+        # Only flag traits that are partially implemented (not all, not none)
+        impl_set = set(implementors) & all_structs
+        missing = sorted(all_structs - impl_set)
+        if implementors:  # only report traits with at least one implementor
+            note = ""
+            if missing and len(impl_set) > 0:
+                note = f"partial: {len(impl_set)}/{len(all_structs)} structs"
+            entries.append(InterfaceCompletenessEntry(
+                trait=trait,
+                implementors=implementors,
+                implementorCount=len(implementors),
+                missing=missing,
+                note=note,
+            ))
+
+    return entries
+
+
+def extract_cross_contract_trust(
+    diagram: MermaidClassDiagram,
+) -> list[CrossContractTrustEntry]:
+    """Identify trust boundaries where structs depend on cross-cutting traits."""
+    # Traits implemented by multiple structs form cross-contract boundaries
+    trait_structs: dict[str, list[str]] = defaultdict(list)
+    for struct, trait in diagram.implEdges:
+        trait_structs[trait].append(struct)
+
+    cross_traits = {
+        t: structs for t, structs in trait_structs.items()
+        if len(structs) >= 2
+    }
+
+    entries: list[CrossContractTrustEntry] = []
+    seen: set[str] = set()
+
+    for struct in diagram.structs:
+        impl_traits = [t for s, t in diagram.implEdges if s == struct]
+        external = [t for t in impl_traits if t in cross_traits]
+        if not external or struct in seen:
+            continue
+        seen.add(struct)
+
+        boundary_edges: list[TrustBoundaryEdge] = []
+        for t in external:
+            for other in cross_traits[t]:
+                if other != struct:
+                    boundary_edges.append(TrustBoundaryEdge(
+                        fromNode=struct,
+                        toNode=other,
+                        edgeType=f"shared-trait:{t}",
+                        crossesBoundary=True,
+                    ))
+
+        risk = "high" if len(external) >= 3 else (
+            "medium" if len(external) >= 2 else "low"
+        )
+        entries.append(CrossContractTrustEntry(
+            struct=struct,
+            externalTraits=sorted(external),
+            boundaryEdges=boundary_edges,
+            risk=risk,
+            note=f"{struct} shares {len(external)} traits across contracts",
+        ))
+
+    return entries
+
+
+def analyze_upgrade_topology(
+    diagram: MermaidClassDiagram,
+    hierarchy: TraitHierarchyFacts,
+) -> list[UpgradeTopologyEntry]:
+    """Find structs with upgrade capability and who controls them."""
+    # Resolve full supertrait closure
+    closure: dict[str, set[str]] = {}
+
+    def _resolve(trait: str) -> set[str]:
+        if trait in closure:
+            return closure[trait]
+        result: set[str] = {trait}
+        for parent in hierarchy.supertraits.get(trait, []):
+            result |= _resolve(parent)
+        closure[trait] = result
+        return result
+
+    for t in diagram.traits:
+        _resolve(t)
+
+    entries: list[UpgradeTopologyEntry] = []
+    for struct in diagram.structs:
+        impl_traits = [t for s, t in diagram.implEdges if s == struct]
+
+        # Check direct and inherited upgrade traits
+        upgrade_traits: list[str] = []
+        controlling: list[str] = []
+        for trait in impl_traits:
+            resolved = closure.get(trait, {trait})
+            for r in resolved:
+                if r.lower() in _UPGRADE_TRAITS and r not in upgrade_traits:
+                    upgrade_traits.append(r)
+            for r in resolved:
+                if r.lower() in _AUTH_TRAITS and r not in controlling:
+                    controlling.append(r)
+
+        if not upgrade_traits:
+            continue
+
+        risk = "critical" if not controlling else (
+            "high" if len(upgrade_traits) > 1 else "medium"
+        )
+        entries.append(UpgradeTopologyEntry(
+            struct=struct,
+            upgradeTraits=sorted(upgrade_traits),
+            controllingTraits=sorted(controlling),
+            risk=risk,
+            note=f"{struct} upgradeable via {', '.join(upgrade_traits)}"
+                 + (f", controlled by {', '.join(controlling)}" if controlling else ", NO AUTH CONTROL"),
+        ))
+
+    return entries
+
+
+def run_trait_analysis(
+    diagram: MermaidClassDiagram,
+    scope_contracts: set[str] | None = None,
+) -> TraitAnalysis:
+    """Run all trait analysis passes on a parsed Mermaid classDiagram."""
+    hierarchy = extract_trait_hierarchy(diagram)
+    auth_graph = extract_auth_trait_graph(diagram, hierarchy)
+    surface = compute_trait_surface(diagram)
+    escalation = detect_privilege_escalation_paths(diagram, hierarchy)
+    completeness = check_interface_completeness(diagram, scope_contracts)
+    trust = extract_cross_contract_trust(diagram)
+    upgrade = analyze_upgrade_topology(diagram, hierarchy)
+
+    return TraitAnalysis(
+        hierarchy=hierarchy,
+        authGraph=auth_graph,
+        traitSurface=surface,
+        privilegeEscalation=escalation,
+        interfaceCompleteness=completeness,
+        crossContractTrust=trust,
+        upgradeTopology=upgrade,
+    )
+
+
 # ── Orchestrator ───────────────────────────────────────────────────────────
 
 
@@ -1706,10 +2205,10 @@ def run_graph_analysis(
     all_call_edges: list[tuple[str, str]] = []
     for entry in visualizations.get("callGraphs", []):
         fmt = entry.get("format", "")
-        if fmt != "dot":
-            continue
         rel_path = entry.get("path", "")
         if not rel_path:
+            continue
+        if fmt not in ("dot", "mermaid"):
             continue
         path = viz_dir / rel_path
         if not path.exists():
@@ -1717,7 +2216,10 @@ def run_graph_analysis(
             warnings.append(w)
             _log(w)
             continue
-        edges = parse_dot_file(path)
+        if fmt == "dot":
+            edges = parse_dot_file(path)
+        else:
+            edges = parse_mermaid_flowchart_file(path)
         all_call_edges.extend(edges)
         parsed_graphs.append(ParsedGraphMeta(
             source=rel_path,
@@ -1753,6 +2255,34 @@ def run_graph_analysis(
             edgeCount=len(edges),
         ))
         _log(f"parsed inheritance graph: {rel_path} ({len(edges)} edges)")
+
+    # ── 2b. Parse Mermaid classDiagrams (trait diagrams) ────────────────
+    class_diagrams: list[MermaidClassDiagram] = []
+    for entry in visualizations.get("inheritanceGraphs", []):
+        fmt = entry.get("format", "")
+        if fmt != "mermaid":
+            continue
+        rel_path = entry.get("path", "")
+        if not rel_path:
+            continue
+        path = viz_dir / rel_path
+        if not path.exists():
+            w = f"trait diagram not found: {rel_path}"
+            warnings.append(w)
+            _log(w)
+            continue
+        cd = parse_mermaid_class_file(path)
+        if cd:
+            class_diagrams.append(cd)
+            parsed_graphs.append(ParsedGraphMeta(
+                source=rel_path,
+                tool=entry.get("tool", ""),
+                graphType="classDiagram",
+                nodeCount=len(cd.traits) + len(cd.structs),
+                edgeCount=len(cd.implEdges) + len(cd.supertraitEdges),
+            ))
+            _log(f"parsed trait diagram: {rel_path} "
+                 f"({len(cd.traits)} traits, {len(cd.structs)} structs)")
 
     # ── 3. Parse sequence diagrams ─────────────────────────────────────
     all_sequences: list[list[tuple[str, str, str, bool]]] = []
@@ -1853,6 +2383,23 @@ def run_graph_analysis(
         hook_inventory = _scan_hook_inventory(repo, value_flow)
         _log(f"hook inventory entries: {len(hook_inventory)}")
 
+    # ── 9. Trait analysis ──────────────────────────────────────────────
+    trait_analysis = TraitAnalysis()
+    if class_diagrams:
+        _log("running trait analysis")
+        # Merge all class diagrams into one (usually just one file)
+        merged = class_diagrams[0]
+        for cd in class_diagrams[1:]:
+            merged.traits = sorted(set(merged.traits) | set(cd.traits))
+            merged.structs = sorted(set(merged.structs) | set(cd.structs))
+            merged.implEdges.extend(cd.implEdges)
+            merged.supertraitEdges.extend(cd.supertraitEdges)
+        trait_analysis = run_trait_analysis(merged, scope_contracts)
+        _log(
+            f"trait analysis: {len(trait_analysis.traitSurface)} structs, "
+            f"{len(trait_analysis.upgradeTopology)} upgrade entries"
+        )
+
     notes = "; ".join(warnings) if warnings else ""
     result = GraphAnalysis(
         callGraph=call_facts,
@@ -1862,6 +2409,7 @@ def run_graph_analysis(
         crossReferences=xrefs,
         readOnlyReentrancy=ro_reentrancy,
         hookInventory=hook_inventory,
+        traitAnalysis=trait_analysis,
         parsedGraphs=parsed_graphs,
         notes=notes,
     )

@@ -43,6 +43,7 @@ _UPGRADE_BOUNDARIES: dict[str, tuple[str, str]] = {
     "transparent": ("Proxy ↔ implementation (Transparent)", "ProxyAdmin controls implementation slot"),
     "beacon": ("Beacon ↔ implementations", "Beacon controls shared implementation for proxies"),
     "diamond": ("Diamond ↔ facets", "Diamond proxy routes calls to facet implementations"),
+    "wasm": ("WASM upgrade ↔ contract code", "update_current_contract_wasm replaces entire contract bytecode"),
 }
 
 _COMPOSITION_BOUNDARIES: dict[str, tuple[str, str]] = {
@@ -234,6 +235,109 @@ def _boundaries_from_chain_checks(fingerprint: dict) -> list[TrustBoundary]:
     return results
 
 
+# ── Soroban-specific boundaries ─────────────────────────────────────────
+
+def _boundaries_from_soroban_patterns(
+    fingerprint: dict,
+    actors: dict,
+    attack_surface: dict,
+) -> list[TrustBoundary]:
+    """Extract trust boundaries specific to Soroban/Stellar Rust contracts."""
+    results: list[TrustBoundary] = []
+
+    # Cross-contract invoke boundary
+    value_flow = attack_surface.get("valueFlows") or []
+    has_invoke = any(
+        "invoke" in (vf.get("mechanism") or "").lower()
+        or "cross-contract" in (vf.get("mechanism") or "").lower()
+        for vf in value_flow
+    )
+    # Also check fingerprint unusualPatterns or raw data
+    unusual = fingerprint.get("unusualPatterns", [])
+    if has_invoke or any("invoke_contract" in p.lower() for p in unusual):
+        results.append(TrustBoundary(
+            name="Cross-contract invoke boundary",
+            crossingData="invoke_contract / Client calls cross trust boundary to external contract",
+            assumptions=[
+                "Callee contract is not attacker-controlled",
+                "Return values are validated before use",
+            ],
+            riskLevel="high",
+        ))
+
+    # Ledger storage TTL expiry
+    storage_patterns = fingerprint.get("storagePatterns", {})
+    has_temporary = storage_patterns.get("temporary", 0) > 0
+    has_persistent = storage_patterns.get("persistent", 0) > 0
+    has_ttl = any("ttl" in p.lower() or "extend_ttl" in p.lower() for p in unusual)
+    if has_temporary or has_persistent:
+        assumptions = []
+        if has_temporary:
+            assumptions.append("Temporary storage entries expire — protocol handles missing data")
+        if has_persistent and not has_ttl:
+            assumptions.append("Persistent storage TTL not extended — data may expire unexpectedly")
+        results.append(TrustBoundary(
+            name="Ledger storage ↔ TTL expiry",
+            crossingData="Soroban ledger entries have TTL; expired data is permanently lost",
+            assumptions=assumptions or ["Storage TTL is managed correctly"],
+            riskLevel="high" if (has_temporary or not has_ttl) else "medium",
+        ))
+
+    # Panic / unwrap DoS surface
+    panic_count = fingerprint.get("panicCount", 0)
+    unwrap_count = fingerprint.get("unwrapCount", 0)
+    total_panic = panic_count + unwrap_count
+    if total_panic > 0:
+        results.append(TrustBoundary(
+            name="User input ↔ panic/unwrap DoS",
+            crossingData=f"{total_panic} panic/unwrap sites in non-test code; any reachable from external input = DoS",
+            assumptions=["All panic paths are unreachable from untrusted input"],
+            riskLevel="high" if total_panic > 5 else "medium",
+        ))
+
+    # require_auth coverage
+    auth_model = actors.get("authModel", "")
+    if "require_auth" in auth_model.lower():
+        missing_auth = actors.get("missingAuthFunctions", [])
+        if missing_auth:
+            results.append(TrustBoundary(
+                name="Public function ↔ missing require_auth",
+                crossingData=f"{len(missing_auth)} public functions lack require_auth: {', '.join(missing_auth[:5])}",
+                assumptions=["All state-changing public functions are auth-gated"],
+                riskLevel="high",
+            ))
+
+    # SEP-41 token standard boundary
+    ercs = fingerprint.get("ercsDetected", [])
+    for erc in ercs:
+        erc_lower = erc.lower()
+        if "sep-41" in erc_lower or "sep41" in erc_lower:
+            results.append(TrustBoundary(
+                name="Protocol ↔ SEP-41 token interface",
+                crossingData="SEP-41 token standard: transfer/approve/allowance boundary",
+                assumptions=["require_auth enforced on all token mutations"],
+                riskLevel="high",
+            ))
+        if "sep-10" in erc_lower or "sep10" in erc_lower:
+            results.append(TrustBoundary(
+                name="Protocol ↔ Stellar authentication (SEP-10)",
+                crossingData="SEP-10 web authentication used for off-chain identity verification",
+                assumptions=["Challenge/response is not replayable"],
+                riskLevel="medium",
+            ))
+
+    # Resource limits boundary (Soroban has CPU + memory instruction limits)
+    if any("resource" in p.lower() or "budget" in p.lower() for p in unusual):
+        results.append(TrustBoundary(
+            name="Transaction ↔ Soroban resource limits",
+            crossingData="Soroban enforces CPU and memory instruction budgets per transaction",
+            assumptions=["Contract operations fit within resource limits"],
+            riskLevel="medium",
+        ))
+
+    return results
+
+
 def _boundaries_from_attack_surface(attack_surface: dict) -> list[TrustBoundary]:
     """Extract boundaries from dependencies and async boundaries."""
     results: list[TrustBoundary] = []
@@ -294,7 +398,18 @@ def run_trust_boundaries(
     boundaries: list[TrustBoundary] = []
     boundaries.extend(_boundaries_from_actors(actors))
     boundaries.extend(_boundaries_from_fingerprint(fingerprint))
-    boundaries.extend(_boundaries_from_chain_checks(fingerprint))
+
+    framework = (fingerprint.get("framework") or "").lower()
+    is_soroban = framework == "soroban"
+
+    if is_soroban:
+        _log("Soroban target detected — using Soroban boundary heuristics")
+        boundaries.extend(_boundaries_from_soroban_patterns(
+            fingerprint, actors, attack_surface,
+        ))
+    else:
+        boundaries.extend(_boundaries_from_chain_checks(fingerprint))
+
     boundaries.extend(_boundaries_from_attack_surface(attack_surface))
     boundaries = _dedup_boundaries(boundaries)
 

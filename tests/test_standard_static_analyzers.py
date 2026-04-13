@@ -14,6 +14,7 @@ from audit_core.models import (
     CrossContractGap,
     ReentrancyLockScope,
     SharedStateConflict,
+    SorobanAuthScope,
     StaticAnalysis,
     StaticAnalysisFinding,
     StaticAnalysisRun,
@@ -22,26 +23,37 @@ from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
     TOOL_NAMES,
     _build_filter_paths,
     _collect_sources,
+    _collect_soroban_sources,
+    _find_rs_source_root,
+    _collect_rs_source_files,
+    _in_scope_rs_files,
     _in_scope_sol_files,
     _parse_aderyn_json,
+    _parse_cargo_audit_json,
+    _parse_cargo_clippy_json,
     _parse_mythril_json,
     _parse_olympix_json,
     _parse_semgrep_json,
     _parse_slither_json,
     _parse_solhint_json,
     _parse_solhint_text,
+    _parse_soroban_functions,
     _parse_wake_text,
     generate_semgrep_rules_llm,
     run_aderyn,
+    run_cargo_audit,
+    run_cargo_clippy,
     run_mythril,
     run_olympix,
     run_semgrep,
     run_semgrep_custom,
+    run_semgrep_rust,
     run_slither,
     run_solhint,
     run_standard_static_analyzers,
     run_wake,
     scan_reentrancy_lock_scope,
+    scan_soroban_auth_scope,
     _detect_lock_type,
     _detect_lock_scope,
     _extract_contract_blocks,
@@ -2191,3 +2203,521 @@ class TestReentrancyVulnsRender:
         assert "Lock Vulnerabilities" in md
         assert "TSTORE-try-catch-bypass" in md
         assert "deposit()" in md
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Soroban support tests
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+# ── Rust / Soroban path helpers ────────────────────────────────────────────
+
+
+class TestFindRsSourceRoot:
+    def test_contracts_dir(self, tmp_path: Path):
+        d = tmp_path / "contracts"
+        d.mkdir()
+        (d / "lib.rs").write_text("fn main() {}")
+        assert _find_rs_source_root(tmp_path) == d
+
+    def test_src_dir(self, tmp_path: Path):
+        d = tmp_path / "src"
+        d.mkdir()
+        (d / "lib.rs").write_text("fn main() {}")
+        assert _find_rs_source_root(tmp_path) == d
+
+    def test_programs_dir(self, tmp_path: Path):
+        d = tmp_path / "programs"
+        d.mkdir()
+        (d / "lib.rs").write_text("fn main() {}")
+        assert _find_rs_source_root(tmp_path) == d
+
+    def test_fallback(self, tmp_path: Path):
+        assert _find_rs_source_root(tmp_path) == tmp_path
+
+
+class TestCollectRsSourceFiles:
+    def test_basic(self, tmp_path: Path):
+        (tmp_path / "lib.rs").write_text("")
+        (tmp_path / "util.rs").write_text("")
+        result = _collect_rs_source_files(tmp_path)
+        assert len(result) == 2
+
+    def test_excludes_target(self, tmp_path: Path):
+        t = tmp_path / "target" / "debug"
+        t.mkdir(parents=True)
+        (t / "build.rs").write_text("")
+        (tmp_path / "lib.rs").write_text("")
+        result = _collect_rs_source_files(tmp_path)
+        assert len(result) == 1
+
+    def test_empty(self, tmp_path: Path):
+        assert _collect_rs_source_files(tmp_path) == []
+
+
+class TestInScopeRsFiles:
+    def test_basic(self, tmp_path: Path):
+        _write(tmp_path / "src" / "lib.rs", "pub fn transfer() {}")
+        result = _in_scope_rs_files(tmp_path, {})
+        assert len(result) == 1
+        assert "src/lib.rs" in result[0]
+
+    def test_excludes_target(self, tmp_path: Path):
+        _write(tmp_path / "src" / "lib.rs", "")
+        _write(tmp_path / "target" / "debug" / "build.rs", "")
+        result = _in_scope_rs_files(tmp_path, {})
+        assert len(result) == 1
+
+    def test_excludes_tests(self, tmp_path: Path):
+        _write(tmp_path / "src" / "lib.rs", "")
+        _write(tmp_path / "tests" / "test_lib.rs", "")
+        result = _in_scope_rs_files(tmp_path, {})
+        assert all("tests/" not in f for f in result)
+
+    def test_out_of_scope(self, tmp_path: Path):
+        _write(tmp_path / "src" / "lib.rs", "")
+        _write(tmp_path / "src" / "vendor.rs", "")
+        result = _in_scope_rs_files(tmp_path, {"outOfScope": ["vendor"]})
+        assert len(result) == 1
+
+
+# ── cargo clippy parser ───────────────────────────────────────────────────
+
+
+class TestParseCargoClippyJson:
+    def test_empty(self):
+        assert _parse_cargo_clippy_json("") == []
+
+    def test_valid_warning(self):
+        line = json.dumps({
+            "reason": "compiler-message",
+            "message": {
+                "level": "warning",
+                "code": {"code": "clippy::needless_return"},
+                "message": "unneeded `return` statement",
+                "spans": [
+                    {"file_name": "src/lib.rs", "line_start": 42, "is_primary": True}
+                ],
+            },
+        })
+        result = _parse_cargo_clippy_json(line)
+        assert len(result) == 1
+        assert result[0].detector == "clippy::needless_return"
+        assert result[0].severity == "Medium"
+        assert result[0].file == "src/lib.rs"
+        assert result[0].line == 42
+
+    def test_error_level(self):
+        line = json.dumps({
+            "reason": "compiler-message",
+            "message": {
+                "level": "error",
+                "code": {"code": "E0308"},
+                "message": "mismatched types",
+                "spans": [{"file_name": "src/lib.rs", "line_start": 10, "is_primary": True}],
+            },
+        })
+        result = _parse_cargo_clippy_json(line)
+        assert len(result) == 1
+        assert result[0].severity == "High"
+
+    def test_skips_non_compiler_message(self):
+        line = json.dumps({"reason": "build-script-executed"})
+        assert _parse_cargo_clippy_json(line) == []
+
+    def test_skips_info_level(self):
+        line = json.dumps({
+            "reason": "compiler-message",
+            "message": {"level": "note", "code": None, "message": "info", "spans": []},
+        })
+        assert _parse_cargo_clippy_json(line) == []
+
+    def test_no_code(self):
+        line = json.dumps({
+            "reason": "compiler-message",
+            "message": {
+                "level": "warning",
+                "code": None,
+                "message": "unused var",
+                "spans": [{"file_name": "src/lib.rs", "line_start": 1, "is_primary": True}],
+            },
+        })
+        result = _parse_cargo_clippy_json(line)
+        assert len(result) == 1
+        assert result[0].detector == "clippy-warning"
+
+
+# ── cargo audit parser ────────────────────────────────────────────────────
+
+
+class TestParseCargoAuditJson:
+    def test_empty(self):
+        assert _parse_cargo_audit_json("") == []
+
+    def test_valid(self):
+        raw = json.dumps({
+            "vulnerabilities": {
+                "list": [{
+                    "advisory": {"id": "RUSTSEC-2021-001", "title": "vuln", "severity": "high"},
+                    "package": {"name": "foo", "version": "1.0.0"},
+                }],
+            },
+        })
+        result = _parse_cargo_audit_json(raw)
+        assert len(result) == 1
+        assert result[0].detector == "RUSTSEC-2021-001"
+        assert result[0].severity == "High"
+        assert "foo" in result[0].file
+
+    def test_no_vulns(self):
+        raw = json.dumps({"vulnerabilities": {"list": []}})
+        assert _parse_cargo_audit_json(raw) == []
+
+
+# ── Soroban function parser ───────────────────────────────────────────────
+
+SOROBAN_TOKEN_SRC = """\
+use soroban_sdk::{contract, contractimpl, Address, Env};
+
+#[contract]
+pub struct TokenContract;
+
+#[contractimpl]
+impl TokenContract {
+    pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
+        from.require_auth();
+        let balance = env.storage().persistent().get(&from).unwrap_or(0i128);
+        env.storage().persistent().set(&from, &(balance - amount));
+        env.storage().persistent().set(&to, &(get_bal(&env, &to) + amount));
+    }
+
+    pub fn balance(env: Env, addr: Address) -> i128 {
+        env.storage().persistent().get(&addr).unwrap_or(0i128)
+    }
+
+    pub fn mint(env: Env, to: Address, amount: i128) {
+        env.storage().persistent().set(&to, &amount);
+    }
+
+    pub fn cross_call(env: Env, addr: Address) {
+        let client = token::Client::new(&env, &addr);
+        client.transfer(&env.current_contract_address(), &addr, &100);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    fn test_transfer() {}
+}
+"""
+
+
+class TestParseSorobanFunctions:
+    def test_basic(self):
+        fns = _parse_soroban_functions("src/lib.rs", SOROBAN_TOKEN_SRC)
+        names = [f["name"] for f in fns]
+        assert "transfer" in names
+        assert "balance" in names
+        assert "mint" in names
+        assert "cross_call" in names
+
+    def test_auth_detection(self):
+        fns = _parse_soroban_functions("src/lib.rs", SOROBAN_TOKEN_SRC)
+        transfer = [f for f in fns if f["name"] == "transfer"][0]
+        assert transfer["has_auth"] is True
+        mint = [f for f in fns if f["name"] == "mint"][0]
+        assert mint["has_auth"] is False
+
+    def test_storage_write(self):
+        fns = _parse_soroban_functions("src/lib.rs", SOROBAN_TOKEN_SRC)
+        transfer = [f for f in fns if f["name"] == "transfer"][0]
+        assert transfer["has_storage_write"] is True
+        balance = [f for f in fns if f["name"] == "balance"][0]
+        assert balance["has_storage_write"] is False
+
+    def test_cross_contract(self):
+        fns = _parse_soroban_functions("src/lib.rs", SOROBAN_TOKEN_SRC)
+        cc = [f for f in fns if f["name"] == "cross_call"][0]
+        assert cc["has_cross_contract"] is True
+        transfer = [f for f in fns if f["name"] == "transfer"][0]
+        assert transfer["has_cross_contract"] is False
+
+    def test_env_detection(self):
+        fns = _parse_soroban_functions("src/lib.rs", SOROBAN_TOKEN_SRC)
+        for fn in fns:
+            assert fn["has_env"] is True
+
+    def test_strips_test_module(self):
+        fns = _parse_soroban_functions("src/lib.rs", SOROBAN_TOKEN_SRC)
+        names = [f["name"] for f in fns]
+        assert "test_transfer" not in names
+
+
+# ── scan_soroban_auth_scope ───────────────────────────────────────────────
+
+
+class TestScanSorobanAuthScope:
+    def test_basic(self, tmp_path: Path):
+        _write(tmp_path / "src" / "lib.rs", SOROBAN_TOKEN_SRC)
+        result = scan_soroban_auth_scope(tmp_path, {})
+        assert "transfer()" in result.guarded
+        assert "mint()" in result.unguarded
+
+    def test_storage_write_no_auth_finding(self, tmp_path: Path):
+        _write(tmp_path / "src" / "lib.rs", SOROBAN_TOKEN_SRC)
+        result = scan_soroban_auth_scope(tmp_path, {})
+        patterns = [f.pattern for f in result.authFindings]
+        assert "storage-write-no-auth" in patterns
+
+    def test_cross_contract_no_auth_finding(self, tmp_path: Path):
+        _write(tmp_path / "src" / "lib.rs", SOROBAN_TOKEN_SRC)
+        result = scan_soroban_auth_scope(tmp_path, {})
+        patterns = [f.pattern for f in result.authFindings]
+        assert "cross-contract-no-auth" in patterns
+
+    def test_empty_repo(self, tmp_path: Path):
+        result = scan_soroban_auth_scope(tmp_path, {})
+        assert result.guarded == []
+        assert result.unguarded == []
+        assert result.authFindings == []
+
+    def test_no_public_functions(self, tmp_path: Path):
+        _write(tmp_path / "src" / "lib.rs", "fn private_fn() {}")
+        result = scan_soroban_auth_scope(tmp_path, {})
+        assert result.guarded == []
+        assert result.unguarded == []
+
+    def test_roundtrip(self, tmp_path: Path):
+        _write(tmp_path / "src" / "lib.rs", SOROBAN_TOKEN_SRC)
+        result = scan_soroban_auth_scope(tmp_path, {})
+        d = asdict(result)
+        assert "guarded" in d
+        assert "unguarded" in d
+        assert "authFindings" in d
+
+
+# ── _collect_soroban_sources ──────────────────────────────────────────────
+
+
+class TestCollectSorobanSources:
+    def test_collects_rs(self, tmp_path: Path):
+        _write(tmp_path / "src" / "lib.rs", "pub fn transfer() {}")
+        result = _collect_soroban_sources(tmp_path)
+        assert "pub fn transfer" in result
+
+    def test_strips_tests(self, tmp_path: Path):
+        _write(
+            tmp_path / "src" / "lib.rs",
+            "pub fn transfer() {}\n\n#[cfg(test)]\nmod tests {\n  fn test_it() {}\n}\n",
+        )
+        result = _collect_soroban_sources(tmp_path)
+        assert "transfer" in result
+        assert "test_it" not in result
+
+    def test_skips_target(self, tmp_path: Path):
+        _write(tmp_path / "target" / "debug" / "build.rs", "build junk")
+        _write(tmp_path / "src" / "lib.rs", "pub fn ok() {}")
+        result = _collect_soroban_sources(tmp_path)
+        assert "build junk" not in result
+
+    def test_empty(self, tmp_path: Path):
+        assert _collect_soroban_sources(tmp_path) == ""
+
+    def test_max_chars(self, tmp_path: Path):
+        _write(tmp_path / "src" / "big.rs", "x" * 200)
+        result = _collect_soroban_sources(tmp_path, max_chars=100)
+        assert len(result) <= 300
+
+
+# ── orchestrator Soroban dispatch ─────────────────────────────────────────
+
+
+class TestOrchestratorSorobanDispatch:
+    def test_soroban_skip_tools_returns_auth_scope(self, tmp_path: Path):
+        _write(tmp_path / "src" / "lib.rs", SOROBAN_TOKEN_SRC)
+        fp = {"framework": "soroban"}
+        result = run_standard_static_analyzers(
+            tmp_path, {}, fp, {}, {},
+            output_dir=tmp_path, skip_tools=True,
+        )
+        assert "transfer()" in result.sorobanAuthScope.guarded
+        assert "mint()" in result.sorobanAuthScope.unguarded
+        # Reentrancy scope should be empty for Soroban
+        assert result.reentrancyLockScope.lockType == ""
+
+    def test_solidity_skip_tools_returns_reentrancy_scope(self, tmp_path: Path):
+        _write(
+            tmp_path / "src" / "Vault.sol",
+            "contract Vault { function deposit() external { } }",
+        )
+        result = run_standard_static_analyzers(
+            tmp_path, {}, {}, {}, {},
+            output_dir=tmp_path, skip_tools=True,
+        )
+        assert isinstance(result.reentrancyLockScope, ReentrancyLockScope)
+        assert result.sorobanAuthScope.guarded == []
+
+    def test_soroban_skips_solidity_tools(self, tmp_path: Path):
+        fp = {"framework": "soroban"}
+        with patch(f"{MOD}.which", return_value=None):
+            with patch(f"{MOD}.run_slither") as m_slither, \
+                 patch(f"{MOD}.run_aderyn") as m_aderyn, \
+                 patch(f"{MOD}.run_mythril") as m_mythril:
+                run_standard_static_analyzers(
+                    tmp_path, {}, fp, {}, {},
+                    output_dir=tmp_path, skip_tools=False,
+                )
+                m_slither.assert_not_called()
+                m_aderyn.assert_not_called()
+                m_mythril.assert_not_called()
+
+    def test_soroban_runs_rust_tools(self, tmp_path: Path):
+        fp = {"framework": "soroban"}
+        with patch(f"{MOD}.which", return_value="/usr/bin/fake"), \
+             patch(f"{MOD}.run_cargo_clippy") as m_clippy, \
+             patch(f"{MOD}.run_cargo_audit") as m_audit, \
+             patch(f"{MOD}.run_semgrep_rust") as m_semgrep:
+            m_clippy.return_value = StaticAnalysisRun(tool="cargo-clippy")
+            m_audit.return_value = StaticAnalysisRun(tool="cargo-audit")
+            m_semgrep.return_value = StaticAnalysisRun(tool="semgrep-rust")
+            result = run_standard_static_analyzers(
+                tmp_path, {}, fp, {}, {},
+                output_dir=tmp_path, skip_tools=False,
+            )
+            m_clippy.assert_called_once()
+            m_audit.assert_called_once()
+            m_semgrep.assert_called_once()
+            tools = [r.tool for r in result.runs]
+            assert "cargo-clippy" in tools
+            assert "cargo-audit" in tools
+            assert "semgrep-rust" in tools
+
+    def test_soroban_serializable(self, tmp_path: Path):
+        _write(tmp_path / "src" / "lib.rs", SOROBAN_TOKEN_SRC)
+        fp = {"framework": "soroban"}
+        result = run_standard_static_analyzers(
+            tmp_path, {}, fp, {}, {},
+            output_dir=tmp_path, skip_tools=True,
+        )
+        d = result.to_dict()
+        assert "sorobanAuthScope" in d
+        assert "authFindings" in d["sorobanAuthScope"]
+        j = json.dumps(d)
+        loaded = json.loads(j)
+        assert "sorobanAuthScope" in loaded
+
+    def test_soroban_auth_findings_in_result(self, tmp_path: Path):
+        _write(tmp_path / "src" / "lib.rs", SOROBAN_TOKEN_SRC)
+        fp = {"framework": "soroban"}
+        result = run_standard_static_analyzers(
+            tmp_path, {}, fp, {}, {},
+            output_dir=tmp_path, skip_tools=True,
+        )
+        findings = result.sorobanAuthScope.authFindings
+        assert len(findings) >= 1
+        patterns = [f.pattern for f in findings]
+        assert "storage-write-no-auth" in patterns
+
+
+# ── LLM semgrep rules Soroban dispatch ────────────────────────────────────
+
+LLM_MOD = MOD
+
+
+class TestGenerateSemgrepRulesLLMSoroban:
+    @patch("audit_core.llm.available", return_value=True)
+    def test_no_rs_sources(self, mock_avail, tmp_path: Path):
+        result = generate_semgrep_rules_llm(
+            tmp_path, {}, {}, {},
+            output_dir=tmp_path, framework="soroban",
+        )
+        assert result is None
+
+    @patch("audit_core.llm.complete_json", return_value={
+        "rules": [
+            {
+                "id": "soroban-missing-auth",
+                "pattern": "pub fn $FUNC(env: Env, ...) { ... }",
+                "message": "Missing require_auth",
+                "severity": "ERROR",
+            }
+        ]
+    })
+    @patch("audit_core.llm.available", return_value=True)
+    def test_generates_rust_rules(self, mock_avail, mock_complete, tmp_path: Path):
+        _write(tmp_path / "src" / "lib.rs", "pub fn transfer(env: Env) {}")
+        result = generate_semgrep_rules_llm(
+            tmp_path, {}, {"framework": "soroban"}, {},
+            output_dir=tmp_path, framework="soroban",
+        )
+        assert result is not None
+        rules_data = json.loads(result.read_text())
+        assert rules_data["rules"][0]["languages"] == ["rust"]
+
+    @patch("audit_core.llm.complete_json", return_value={
+        "rules": [
+            {
+                "id": "sol-rule",
+                "pattern": "$X.call{value: $V}($D)",
+                "message": "Unchecked call",
+                "severity": "ERROR",
+            }
+        ]
+    })
+    @patch("audit_core.llm.available", return_value=True)
+    def test_solidity_default_language(self, mock_avail, mock_complete, tmp_path: Path):
+        _write(tmp_path / "src" / "Vault.sol", "contract Vault {}")
+        result = generate_semgrep_rules_llm(
+            tmp_path, {}, {}, {},
+            output_dir=tmp_path, framework="",
+        )
+        assert result is not None
+        rules_data = json.loads(result.read_text())
+        assert rules_data["rules"][0]["languages"] == ["solidity"]
+
+    @patch("audit_core.llm.complete_json", return_value={
+        "rules": [
+            {
+                "id": "soroban-rule",
+                "pattern": "env.storage()...",
+                "message": "Storage issue",
+                "severity": "WARNING",
+            }
+        ]
+    })
+    @patch("audit_core.llm.available", return_value=True)
+    def test_uses_soroban_system_prompt(self, mock_avail, mock_complete, tmp_path: Path):
+        _write(tmp_path / "src" / "lib.rs", "pub fn transfer(env: Env) {}")
+        generate_semgrep_rules_llm(
+            tmp_path, {}, {}, {},
+            output_dir=tmp_path, framework="soroban",
+        )
+        call_args = mock_complete.call_args
+        system = call_args[0][0]
+        assert "Soroban" in system
+        assert "Rust" in system
+
+    @patch(f"{LLM_MOD}.which", return_value=None)
+    @patch(f"{LLM_MOD}.generate_semgrep_rules_llm")
+    def test_orchestrator_passes_framework(self, mock_gen, mock_which, tmp_path: Path):
+        mock_gen.return_value = None
+        fp = {"framework": "soroban"}
+        run_standard_static_analyzers(
+            tmp_path, {}, fp, {}, {},
+            output_dir=tmp_path, skip_tools=False, llm=True,
+        )
+        mock_gen.assert_called_once()
+        call_kwargs = mock_gen.call_args[1]
+        assert call_kwargs.get("framework") == "soroban"
+
+    @patch(f"{LLM_MOD}.which", return_value=None)
+    @patch(f"{LLM_MOD}.generate_semgrep_rules_llm")
+    def test_orchestrator_passes_empty_framework(self, mock_gen, mock_which, tmp_path: Path):
+        mock_gen.return_value = None
+        run_standard_static_analyzers(
+            tmp_path, {}, {}, {}, {},
+            output_dir=tmp_path, skip_tools=False, llm=True,
+        )
+        mock_gen.assert_called_once()
+        call_kwargs = mock_gen.call_args[1]
+        assert call_kwargs.get("framework") == ""

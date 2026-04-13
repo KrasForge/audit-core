@@ -1001,6 +1001,110 @@ class HookInventoryEntry:
     note: str = ""
 
 
+# ── Trait / class-diagram analysis (Soroban) ───────────────────────────────
+
+
+@dataclass
+class MermaidClassDiagram:
+    """Parsed representation of a Mermaid classDiagram."""
+    traits: list[str] = field(default_factory=list)
+    structs: list[str] = field(default_factory=list)
+    implEdges: list[tuple[str, str]] = field(default_factory=list)
+    supertraitEdges: list[tuple[str, str]] = field(default_factory=list)
+
+
+@dataclass
+class TraitHierarchyFacts:
+    supertraits: dict[str, list[str]] = field(default_factory=dict)
+    depth: dict[str, int] = field(default_factory=dict)
+    roots: list[str] = field(default_factory=list)
+    leaves: list[str] = field(default_factory=list)
+
+
+@dataclass
+class AuthTraitEntry:
+    node: str = ""
+    authTraits: list[str] = field(default_factory=list)
+    inherited: bool = False
+    note: str = ""
+
+
+@dataclass
+class AuthTraitGraph:
+    entries: list[AuthTraitEntry] = field(default_factory=list)
+    unprotectedStructs: list[str] = field(default_factory=list)
+
+
+@dataclass
+class TraitSurfaceEntry:
+    struct: str = ""
+    traits: list[str] = field(default_factory=list)
+    traitCount: int = 0
+    risk: str = ""
+
+
+@dataclass
+class PrivilegeEscalationEntry:
+    struct: str = ""
+    path: list[str] = field(default_factory=list)
+    escalationTraits: list[str] = field(default_factory=list)
+    risk: str = ""
+    note: str = ""
+
+
+@dataclass
+class InterfaceCompletenessEntry:
+    trait: str = ""
+    implementors: list[str] = field(default_factory=list)
+    implementorCount: int = 0
+    missing: list[str] = field(default_factory=list)
+    note: str = ""
+
+
+@dataclass
+class TrustBoundaryEdge:
+    fromNode: str = ""
+    toNode: str = ""
+    edgeType: str = ""
+    crossesBoundary: bool = False
+
+
+@dataclass
+class CrossContractTrustEntry:
+    struct: str = ""
+    externalTraits: list[str] = field(default_factory=list)
+    boundaryEdges: list[TrustBoundaryEdge] = field(default_factory=list)
+    risk: str = ""
+    note: str = ""
+
+
+@dataclass
+class UpgradeTopologyEntry:
+    struct: str = ""
+    upgradeTraits: list[str] = field(default_factory=list)
+    controllingTraits: list[str] = field(default_factory=list)
+    risk: str = ""
+    note: str = ""
+
+
+@dataclass
+class TraitAnalysis:
+    hierarchy: TraitHierarchyFacts = field(default_factory=TraitHierarchyFacts)
+    authGraph: AuthTraitGraph = field(default_factory=AuthTraitGraph)
+    traitSurface: list[TraitSurfaceEntry] = field(default_factory=list)
+    privilegeEscalation: list[PrivilegeEscalationEntry] = field(
+        default_factory=list
+    )
+    interfaceCompleteness: list[InterfaceCompletenessEntry] = field(
+        default_factory=list
+    )
+    crossContractTrust: list[CrossContractTrustEntry] = field(
+        default_factory=list
+    )
+    upgradeTopology: list[UpgradeTopologyEntry] = field(default_factory=list)
+    notes: str = ""
+
+
 @dataclass
 class GraphAnalysis:
     callGraph: CallGraphFacts = field(default_factory=CallGraphFacts)
@@ -1016,6 +1120,7 @@ class GraphAnalysis:
         default_factory=list
     )
     hookInventory: list[HookInventoryEntry] = field(default_factory=list)
+    traitAnalysis: TraitAnalysis = field(default_factory=TraitAnalysis)
     parsedGraphs: list[ParsedGraphMeta] = field(default_factory=list)
     notes: str = ""
 
@@ -1252,11 +1357,30 @@ class ReentrancyLockScope:
 
 
 @dataclass
+class SorobanAuthFinding:
+    pattern: str = ""
+    contract: str = ""
+    function: str = ""
+    risk: str = ""
+    note: str = ""
+
+
+@dataclass
+class SorobanAuthScope:
+    guarded: list[str] = field(default_factory=list)
+    unguarded: list[str] = field(default_factory=list)
+    authFindings: list[SorobanAuthFinding] = field(default_factory=list)
+
+
+@dataclass
 class StaticAnalysis:
     runs: list[StaticAnalysisRun] = field(default_factory=list)
     customRuleSets: list[str] = field(default_factory=list)
     reentrancyLockScope: ReentrancyLockScope = field(
         default_factory=ReentrancyLockScope
+    )
+    sorobanAuthScope: SorobanAuthScope = field(
+        default_factory=SorobanAuthScope
     )
     notes: str = ""
 

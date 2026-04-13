@@ -51,5 +51,18 @@
       }
     ]
   },
+  "sorobanAuthScope": {
+    "guarded": [],
+    "unguarded": [],
+    "authFindings": [
+      {
+        "pattern": "",
+        "contract": "",
+        "function": "",
+        "risk": "",
+        "note": ""
+      }
+    ]
+  },
   "notes": ""
 }
