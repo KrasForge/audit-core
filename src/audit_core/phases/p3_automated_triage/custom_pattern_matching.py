@@ -145,10 +145,40 @@ CATEGORY_TRIGGERS: dict[str, set[str]] = {
         "deterministic-deploy", "create2-redeploy",
         "code-replacement",
     },
+    "accounting": {
+        "lending", "vault", "staking", "yield", "amm", "dex",
+        "liquidation", "auction", "bond", "proxy",
+        "one-sided-accounting", "mint-burn-mismatch", "counter-desync",
+        "accounting-divergence",
+    },
+    "emergency": {
+        "emergency", "pause", "guardian", "timelock",
+        "emergency-withdrawal", "emergency-shutdown",
+        "dual-path-conflict", "ghost-entry",
+    },
+}
+
+#: Maps activated categories → slither-audit-core plugin detector names.
+#: These run automatically when the category is activated AND the plugin
+#: is installed.  Add new detectors here as they are written.
+CATEGORY_SLITHER_DETECTORS: dict[str, list[str]] = {
+    "emergency": ["audit-core-dual-path-conflict"],
 }
 
 #: Default semgrep rules base directory.
 DEFAULT_SEMGREP_RULES_DIR = os.path.expanduser("~/semgrep-rules")
+
+#: Bundled rules shipped with the package (fallback).
+_BUNDLED_SEMGREP_RULES_DIR = Path(__file__).resolve().parents[4] / "semgrep-rules"
+
+
+def _slither_plugin_installed() -> bool:
+    """Return True if slither-audit-core plugin is importable."""
+    try:
+        import slither_audit_core  # noqa: F401
+        return True
+    except Exception:
+        return False
 
 
 def _log(msg: str) -> None:
@@ -439,7 +469,15 @@ def run_custom_pattern_matching(
         )
 
     # ── resolve rules dir ───────────────────────────────────────────────
-    rules_dir = Path(semgrep_rules_dir) if semgrep_rules_dir else Path(DEFAULT_SEMGREP_RULES_DIR)
+    if semgrep_rules_dir:
+        rules_dir = Path(semgrep_rules_dir)
+    elif Path(DEFAULT_SEMGREP_RULES_DIR).is_dir():
+        rules_dir = Path(DEFAULT_SEMGREP_RULES_DIR)
+    elif _BUNDLED_SEMGREP_RULES_DIR.is_dir():
+        rules_dir = _BUNDLED_SEMGREP_RULES_DIR
+        _log(f"using bundled semgrep rules: {rules_dir}")
+    else:
+        rules_dir = Path(DEFAULT_SEMGREP_RULES_DIR)
 
     if not rules_dir.is_dir():
         _log(f"semgrep rules directory not found: {rules_dir} — custom semgrep rules will be skipped")
@@ -459,7 +497,21 @@ def run_custom_pattern_matching(
         _log("semgrep not found — skipping custom semgrep rules")
 
     # ── custom slither detectors ────────────────────────────────────────
-    detectors = custom_slither_detectors or []
+    detectors = list(custom_slither_detectors or [])
+
+    # Auto-add plugin detectors for activated categories
+    if _slither_plugin_installed():
+        for a in activated:
+            for det in CATEGORY_SLITHER_DETECTORS.get(a["category"], []):
+                if det not in detectors:
+                    detectors.append(det)
+                    _log(f"auto-added slither plugin detector: {det} (via {a['category']})")
+    else:
+        plugin_dets = {d for dets in CATEGORY_SLITHER_DETECTORS.values() for d in dets}
+        needed = {d for a in activated for d in CATEGORY_SLITHER_DETECTORS.get(a["category"], [])}
+        if needed:
+            _log(f"slither-audit-core plugin not installed — skipping: {', '.join(needed)}")
+
     if detectors and which("slither"):
         for det in detectors:
             runs.append(

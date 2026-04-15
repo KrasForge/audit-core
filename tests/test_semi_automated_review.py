@@ -9,19 +9,26 @@ from audit_core.models import (
     AccountingEquation,
     AccountingVar,
     AttackChecklistItem,
+    CallbackAccountingHazard,
     CoverageGapAgg,
+    CrossContractAccountingFlow,
+    CrossContractAccountingReport,
+    CrossContractInvariantLink,
     DiffTarget,
     FuzzScaffold,
     MevSurface,
     OffChainActorEntry,
     ReviewWorkspace,
+    TokenFlowEdge,
 )
 from audit_core.phases.p4_manual_review.semi_automated_review import (
     _DEFAULT_TRUST,
     _OBJECTIVES,
     _classify_accounting_role,
     _extract_sol_type,
+    _pass6_cross_chain_message_accounting,
     aggregate_coverage_gaps,
+    analyze_cross_contract_accounting,
     detect_mev_surfaces,
     extract_accounting_equations,
     generate_attack_checklist,
@@ -104,6 +111,7 @@ def test_review_workspace_defaults() -> None:
     assert ws.fuzzScaffolds == []
     assert ws.attackChecklist == []
     assert ws.offChainActors == []
+    assert isinstance(ws.crossContractAccounting, CrossContractAccountingReport)
     assert ws.notes == ""
 
 
@@ -867,3 +875,500 @@ pub fn withdraw(env: Env, amount: i128) { amount.unwrap(); }
         parsed = json.loads(text)
         assert "mevSurfaces" in parsed
         assert "offChainActors" in parsed
+
+
+# ── 4B.8 Cross-Contract Accounting Tests ───────────────────────────────
+
+
+class TestCrossContractAccountingModels:
+    def test_token_flow_edge_defaults(self) -> None:
+        e = TokenFlowEdge()
+        assert e.contract == ""
+        assert e.transferType == ""
+        assert e.amountTracked is False
+
+    def test_cross_contract_accounting_flow_defaults(self) -> None:
+        f = CrossContractAccountingFlow()
+        assert f.chain == []
+        assert f.conservationStatus == ""
+
+    def test_cross_contract_invariant_link_defaults(self) -> None:
+        link = CrossContractInvariantLink()
+        assert link.contractA == ""
+        assert link.relationship == ""
+        assert link.verified is False
+
+    def test_callback_accounting_hazard_defaults(self) -> None:
+        h = CallbackAccountingHazard()
+        assert h.chain == []
+        assert h.staleVariable == ""
+
+    def test_cross_contract_accounting_report_defaults(self) -> None:
+        r = CrossContractAccountingReport()
+        assert r.flows == []
+        assert r.invariantLinks == []
+        assert r.callbackHazards == []
+        assert r.totalFlowsAnalyzed == 0
+        assert r.suspiciousFlows == 0
+
+    def test_report_to_dict(self) -> None:
+        r = CrossContractAccountingReport(notes="test")
+        d = r.to_dict()
+        assert d["notes"] == "test"
+        assert isinstance(d["flows"], list)
+
+
+class TestAnalyzeCrossContractAccountingBasic:
+    def test_empty_inputs(self, tmp_path: Path) -> None:
+        report = analyze_cross_contract_accounting(tmp_path)
+        assert report.totalFlowsAnalyzed == 0
+        assert report.suspiciousFlows == 0
+        assert report.flows == []
+        assert report.invariantLinks == []
+
+    def test_basic_flow_detection(self, tmp_path: Path) -> None:
+        _write(tmp_path / "src" / "Router.sol", """
+// SPDX-License-Identifier: MIT
+contract Router {
+    function swap(address token, uint256 amount) external {
+        IPool(pool).deposit(token, amount);
+        IERC20(token).transferFrom(msg.sender, address(this), amount);
+    }
+}
+""")
+        _write(tmp_path / "src" / "Pool.sol", """
+// SPDX-License-Identifier: MIT
+contract Pool {
+    function deposit(address token, uint256 amount) external {
+        IERC20(token).transfer(address(vault), amount);
+    }
+}
+""")
+        ga = {
+            "crossContractChains": [
+                {
+                    "path": ["Router.swap", "Pool.deposit"],
+                    "contractsCrossed": ["Router", "Pool"],
+                    "boundaryCount": 2,
+                    "hasCallback": False,
+                }
+            ]
+        }
+        report = analyze_cross_contract_accounting(
+            tmp_path, graph_analysis=ga,
+        )
+        assert report.totalFlowsAnalyzed == 1
+        assert len(report.flows) == 1
+        flow = report.flows[0]
+        assert flow.contracts == ["Router", "Pool"]
+        assert len(flow.tokenTransfers) >= 2
+
+    def test_suspicious_untracked_amounts(self, tmp_path: Path) -> None:
+        _write(tmp_path / "src" / "Router.sol", """
+contract Router {
+    function swap() external {
+        IPool(pool).deposit();
+        IERC20(token).transfer(to, result);
+    }
+}
+""")
+        _write(tmp_path / "src" / "Pool.sol", """
+contract Pool {
+    function deposit() external {
+        // no transfer here
+    }
+}
+""")
+        ga = {
+            "crossContractChains": [
+                {
+                    "path": ["Router.swap", "Pool.deposit"],
+                    "contractsCrossed": ["Router", "Pool"],
+                    "boundaryCount": 2,
+                    "hasCallback": False,
+                }
+            ]
+        }
+        report = analyze_cross_contract_accounting(
+            tmp_path, graph_analysis=ga,
+        )
+        assert report.totalFlowsAnalyzed == 1
+        assert report.suspiciousFlows == 1
+        assert report.flows[0].conservationStatus == "suspicious"
+
+
+class TestFeeStackingDetection:
+    def test_fee_stacking(self, tmp_path: Path) -> None:
+        _write(tmp_path / "src" / "Router.sol", """
+contract Router {
+    uint256 public fee;
+    function swap(uint256 amount) external {
+        IERC20(token).transfer(pool, amount);
+    }
+}
+""")
+        _write(tmp_path / "src" / "Pool.sol", """
+contract Pool {
+    uint256 public fee;
+    function deposit(uint256 amount) external {
+        IERC20(token).transfer(vault, amount);
+    }
+}
+""")
+        ga = {
+            "crossContractChains": [
+                {
+                    "path": ["Router.swap", "Pool.deposit"],
+                    "contractsCrossed": ["Router", "Pool"],
+                    "boundaryCount": 2,
+                    "hasCallback": False,
+                }
+            ]
+        }
+        equations = [
+            AccountingEquation(
+                contract="Router",
+                variables=[AccountingVar(contract="Router", name="fee", role="fee-reward")],
+            ),
+            AccountingEquation(
+                contract="Pool",
+                variables=[AccountingVar(contract="Pool", name="fee", role="fee-reward")],
+            ),
+        ]
+        report = analyze_cross_contract_accounting(
+            tmp_path,
+            graph_analysis=ga,
+            accounting_equations=equations,
+        )
+        assert any("fee-stacking" in r for r in report.feePropagationRisks)
+
+
+class TestRoundingPropagation:
+    def test_compounding_rounding(self, tmp_path: Path) -> None:
+        _write(tmp_path / "src" / "Vault.sol", """
+contract Vault {
+    function convertToShares(uint256 assets) public view returns (uint256) {
+        return assets * totalSupply / totalAssets;
+    }
+    function deposit(uint256 amount) external {
+        IERC20(token).transferFrom(msg.sender, address(this), amount);
+    }
+}
+""")
+        _write(tmp_path / "src" / "Strategy.sol", """
+contract Strategy {
+    function harvest(uint256 amount) external {
+        uint256 fee = amount / 100;
+        IERC20(token).transfer(vault, amount);
+    }
+}
+""")
+        ga = {
+            "crossContractChains": [
+                {
+                    "path": ["Vault.deposit", "Strategy.harvest"],
+                    "contractsCrossed": ["Vault", "Strategy"],
+                    "boundaryCount": 2,
+                    "hasCallback": False,
+                }
+            ]
+        }
+        equations = [
+            AccountingEquation(
+                contract="Vault",
+                suspiciousRounding=["Vault.sol:3: assets * totalSupply / totalAssets"],
+            ),
+            AccountingEquation(
+                contract="Strategy",
+                suspiciousRounding=["Strategy.sol:3: amount / 100"],
+            ),
+        ]
+        report = analyze_cross_contract_accounting(
+            tmp_path,
+            graph_analysis=ga,
+            accounting_equations=equations,
+        )
+        assert any("compounding-rounding" in r for r in report.roundingPropagationRisks)
+
+
+class TestInvariantLinking:
+    def test_total_assets_balance_of_link(self, tmp_path: Path) -> None:
+        ga = {
+            "crossContractChains": [
+                {
+                    "path": ["Vault.deposit", "Token.transfer"],
+                    "contractsCrossed": ["Vault", "Token"],
+                    "boundaryCount": 2,
+                    "hasCallback": False,
+                }
+            ]
+        }
+        equations = [
+            AccountingEquation(
+                contract="Vault",
+                variables=[
+                    AccountingVar(contract="Vault", name="totalAssets", role="totalAssets"),
+                ],
+            ),
+            AccountingEquation(
+                contract="Token",
+                variables=[
+                    AccountingVar(contract="Token", name="balanceOf", role="balance"),
+                ],
+            ),
+        ]
+        report = analyze_cross_contract_accounting(
+            tmp_path,
+            graph_analysis=ga,
+            accounting_equations=equations,
+        )
+        assert len(report.invariantLinks) >= 1
+        link = report.invariantLinks[0]
+        assert link.contractA == "Vault"
+        assert link.contractB == "Token"
+        assert link.verified is False
+
+
+class TestCallbackHazard:
+    def test_callback_hazard_detection(self, tmp_path: Path) -> None:
+        _write(tmp_path / "src" / "Vault.sol", """
+contract Vault {
+    uint256 public totalAssets;
+    function deposit(uint256 amount) external {
+        totalAssets += amount;
+        IERC20(token).transferFrom(msg.sender, address(this), amount);
+    }
+    function onFlashLoan(address, uint256, uint256, bytes calldata) external {
+        uint256 bal = totalAssets;
+    }
+}
+""")
+        ga = {
+            "crossContractChains": [
+                {
+                    "path": ["Vault.deposit", "Token.transferFrom"],
+                    "contractsCrossed": ["Vault", "Token"],
+                    "boundaryCount": 2,
+                    "hasCallback": True,
+                }
+            ]
+        }
+        equations = [
+            AccountingEquation(
+                contract="Vault",
+                variables=[
+                    AccountingVar(contract="Vault", name="totalAssets", role="totalAssets"),
+                ],
+            ),
+        ]
+        report = analyze_cross_contract_accounting(
+            tmp_path,
+            graph_analysis=ga,
+            accounting_equations=equations,
+        )
+        assert len(report.callbackHazards) >= 1
+        h = report.callbackHazards[0]
+        assert h.staleVariable == "totalAssets"
+        assert h.contract == "Vault"
+
+
+class TestSorobanTransferDetection:
+    def test_soroban_token_transfer(self, tmp_path: Path) -> None:
+        _write(tmp_path / "src" / "vault.rs", """
+use soroban_sdk::token;
+pub fn deposit(env: &Env, from: Address, amount: i128) {
+    let client = token::Client::new(&env, &token_id);
+    client.transfer(&from, &contract_address, &amount);
+}
+""")
+        _write(tmp_path / "src" / "strategy.rs", """
+use soroban_sdk::token;
+pub fn harvest(env: &Env, amount: i128) {
+    let client = token::Client::new(&env, &token_id);
+    client.transfer(&contract_address, &vault_address, &amount);
+}
+""")
+        ga = {
+            "crossContractChains": [
+                {
+                    "path": ["vault::deposit", "strategy::harvest"],
+                    "contractsCrossed": ["vault", "strategy"],
+                    "boundaryCount": 2,
+                    "hasCallback": False,
+                }
+            ]
+        }
+        report = analyze_cross_contract_accounting(
+            tmp_path,
+            graph_analysis=ga,
+            fingerprint={"framework": "soroban"},
+        )
+        assert report.totalFlowsAnalyzed == 1
+        assert len(report.flows) == 1
+        assert any(
+            e.transferType == "transfer" for e in report.flows[0].tokenTransfers
+        )
+
+
+class TestOrchestratorIncludesCrossContractAccounting:
+    def test_review_workspace_includes_cross_contract(self, tmp_path: Path) -> None:
+        _write(tmp_path / "src" / "Router.sol", """
+contract Router {
+    function swap(uint256 amount) external {
+        IERC20(token).transfer(pool, amount);
+    }
+}
+""")
+        ws = run_semi_automated_review(tmp_path, skip_tools=True)
+        assert isinstance(ws.crossContractAccounting, CrossContractAccountingReport)
+        d = ws.to_dict()
+        assert "crossContractAccounting" in d
+        text = json.dumps(d, indent=2)
+        assert "crossContractAccounting" in text
+
+    def test_code_scan_param_accepted(self, tmp_path: Path) -> None:
+        _write(tmp_path / "src" / "X.sol", "contract X {}")
+        cs = {"messagePatterns": [], "bugCandidates": []}
+        ws = run_semi_automated_review(tmp_path, skip_tools=True, code_scan=cs)
+        assert isinstance(ws.crossContractAccounting, CrossContractAccountingReport)
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  Pass 6 — cross-chain message accounting
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class TestPass6CrossChainMessageAccounting:
+    def test_empty_code_scan(self) -> None:
+        risks = _pass6_cross_chain_message_accounting([], [], {})
+        assert risks == []
+
+    def test_sender_without_accounting(self) -> None:
+        code_scan = {
+            "messagePatterns": [
+                {"contract": "Bridge", "pattern": "send", "file": "a.sol", "line": 1},
+            ],
+            "bugCandidates": [],
+        }
+        risks = _pass6_cross_chain_message_accounting([], [], code_scan)
+        assert len(risks) == 1
+        assert "Bridge" in risks[0]
+        assert "no-accounting" in risks[0]
+
+    def test_receiver_without_accounting(self) -> None:
+        code_scan = {
+            "messagePatterns": [
+                {"contract": "OFT", "pattern": "receive", "file": "o.sol", "line": 5},
+            ],
+            "bugCandidates": [],
+        }
+        risks = _pass6_cross_chain_message_accounting([], [], code_scan)
+        assert len(risks) == 1
+        assert "receiver" in risks[0]
+
+    def test_sender_with_accounting_no_risk(self) -> None:
+        code_scan = {
+            "messagePatterns": [
+                {"contract": "Bridge", "pattern": "send", "file": "a.sol", "line": 1},
+            ],
+            "bugCandidates": [],
+        }
+        equations = [AccountingEquation(contract="Bridge", shareEquation="a = b")]
+        risks = _pass6_cross_chain_message_accounting([], equations, code_scan)
+        assert not any("no-accounting" in r for r in risks)
+
+    def test_bug_escalates_flow_risk(self) -> None:
+        code_scan = {
+            "messagePatterns": [
+                {"contract": "Bridge", "pattern": "receive", "file": "a.sol", "line": 1},
+            ],
+            "bugCandidates": [
+                {"contract": "Bridge", "category": "missing-peer-check"},
+            ],
+        }
+        flow = CrossContractAccountingFlow(
+            chain=["Bridge.deposit"],
+            contracts=["Bridge", "Vault"],
+            risk="low",
+        )
+        risks = _pass6_cross_chain_message_accounting([flow], [], code_scan)
+        assert any("scanner-bug" in r for r in risks)
+        assert flow.risk == "medium"
+
+    def test_bug_escalates_medium_to_high(self) -> None:
+        code_scan = {
+            "messagePatterns": [],
+            "bugCandidates": [
+                {"contract": "Relay", "category": "missing-nonce-check"},
+            ],
+        }
+        flow = CrossContractAccountingFlow(
+            chain=["Relay.forward"],
+            contracts=["Relay"],
+            risk="medium",
+        )
+        risks = _pass6_cross_chain_message_accounting([flow], [], code_scan)
+        assert flow.risk == "high"
+        assert len(risks) >= 1
+
+
+class TestNestedGraphAnalysisAccounting:
+    """Verify that accounting reads crossContractChains from nested structure."""
+
+    def test_nested_ga_produces_flows(self, tmp_path: Path) -> None:
+        _write(tmp_path / "src" / "Vault.sol", """
+contract Vault {
+    function deposit(uint256 amount) external {
+        IERC20(token).transferFrom(msg.sender, address(this), amount);
+        shares[msg.sender] += amount;
+    }
+}
+""")
+        ga = {
+            "callGraph": {
+                "crossContractChains": [
+                    {
+                        "path": ["Vault.deposit", "Strategy.invest"],
+                        "contractsCrossed": ["Vault", "Strategy"],
+                        "boundaryCount": 2,
+                        "hasCallback": False,
+                    }
+                ]
+            }
+        }
+        report = analyze_cross_contract_accounting(tmp_path, graph_analysis=ga)
+        assert report.totalFlowsAnalyzed >= 1
+
+    def test_code_scan_wired_into_accounting(self, tmp_path: Path) -> None:
+        _write(tmp_path / "src" / "Bridge.sol", """
+contract Bridge {
+    function _lzReceive(bytes calldata msg) external {
+        _mint(recipient, abi.decode(msg, (uint)));
+    }
+}
+""")
+        ga = {
+            "callGraph": {
+                "crossContractChains": [
+                    {
+                        "path": ["Bridge._lzReceive", "Token.mint"],
+                        "contractsCrossed": ["Bridge", "Token"],
+                        "boundaryCount": 2,
+                        "hasCallback": False,
+                    }
+                ]
+            }
+        }
+        cs = {
+            "messagePatterns": [
+                {"contract": "Bridge", "pattern": "receive",
+                 "file": "Bridge.sol", "line": 3},
+            ],
+            "bugCandidates": [
+                {"contract": "Bridge", "category": "missing-peer-check"},
+            ],
+        }
+        report = analyze_cross_contract_accounting(
+            tmp_path, graph_analysis=ga, code_scan=cs,
+        )
+        assert isinstance(report.crossChainMessageRisks, list)

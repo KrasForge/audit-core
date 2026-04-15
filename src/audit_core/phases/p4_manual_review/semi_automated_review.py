@@ -10,6 +10,7 @@ Tool-assisted analysis producing structured output requiring auditor triage:
                                             proptest, cargo-fuzz for Soroban)
   4B.6 — Attack Checklist Generation       (12-objective × topRiskContracts)
   4B.7 — Off-Chain Actor Mapping           (rg)
+  4B.8 — Cross-Contract Accounting         (graph × accounting correlation)
 
 Soroban/Rust support: pass ``fingerprint={"framework": "soroban"}`` to
 ``run_semi_automated_review`` to activate Rust-specific code paths.
@@ -27,12 +28,17 @@ from audit_core.models import (
     AccountingEquation,
     AccountingVar,
     AttackChecklistItem,
+    CallbackAccountingHazard,
     CoverageGapAgg,
+    CrossContractAccountingFlow,
+    CrossContractAccountingReport,
+    CrossContractInvariantLink,
     DiffTarget,
     FuzzScaffold,
     MevSurface,
     OffChainActorEntry,
     ReviewWorkspace,
+    TokenFlowEdge,
 )
 from audit_core.runner import log, run, save_raw, which
 
@@ -778,6 +784,512 @@ def map_offchain_actors(
     return entries
 
 
+# ── 4B.8  Cross-Contract Accounting ─────────────────────────────────────
+
+_TRANSFER_RE = re.compile(
+    r"\b(transfer|transferFrom|safeTransfer|safeTransferFrom)\s*\(",
+    re.IGNORECASE,
+)
+_MINT_BURN_RE = re.compile(r"\b(mint|burn|_mint|_burn)\s*\(", re.IGNORECASE)
+_CALLBACK_RE = re.compile(
+    r"\b(onFlashLoan|onERC721Received|tokensReceived|uniswapV3.*Callback|"
+    r"pancakeV3.*Callback|fallback|receive)\b",
+    re.IGNORECASE,
+)
+_SOROBAN_TRANSFER_RE = re.compile(
+    r"(token::Client|StellarAssetClient).*\.(transfer|mint|burn|invoke_contract)"
+    r"|\.(?:transfer|mint|burn)\s*\(",
+)
+
+# Accounting variable names that indicate cross-contract invariant relationships
+_INVARIANT_PAIRS = [
+    ("totalAssets", "balanceOf", "must-not-exceed"),
+    ("totalSupply", "totalAssets", "derived-from"),
+    ("totalAssets", "totalAssets", "must-equal"),
+    ("totalSupply", "totalSupply", "must-equal"),
+    ("balance", "total_supply", "must-not-exceed"),
+    ("total_assets", "balance", "must-not-exceed"),
+]
+
+
+def _scan_file_for_transfers(
+    fpath: Path,
+    repo: Path,
+    is_soroban: bool,
+) -> list[TokenFlowEdge]:
+    """Scan a single source file for token transfer sites."""
+    try:
+        text = fpath.read_text(errors="replace")
+    except OSError:
+        return []
+
+    try:
+        rel = str(fpath.relative_to(repo))
+    except ValueError:
+        rel = fpath.name
+
+    contract = fpath.stem
+    edges: list[TokenFlowEdge] = []
+
+    for i, line in enumerate(text.splitlines(), 1):
+        if is_soroban:
+            m = _SOROBAN_TRANSFER_RE.search(line)
+            if m:
+                # group(2) from first alternative, or extract from method call
+                ttype = m.group(2) if m.group(2) else ""
+                if not ttype:
+                    for t in ("transfer", "mint", "burn"):
+                        if f".{t}" in line:
+                            ttype = t
+                            break
+                edges.append(TokenFlowEdge(
+                    contract=contract,
+                    function="",
+                    transferType=ttype,
+                    amountTracked="amount" in line.lower(),
+                    file=rel,
+                    line=i,
+                ))
+            continue
+
+        mt = _TRANSFER_RE.search(line)
+        if mt:
+            edges.append(TokenFlowEdge(
+                contract=contract,
+                function="",
+                transferType=mt.group(1),
+                amountTracked="amount" in line.lower() or "value" in line.lower(),
+                file=rel,
+                line=i,
+            ))
+        mm = _MINT_BURN_RE.search(line)
+        if mm:
+            edges.append(TokenFlowEdge(
+                contract=contract,
+                function="",
+                transferType=mm.group(1).lstrip("_"),
+                amountTracked="amount" in line.lower(),
+                file=rel,
+                line=i,
+            ))
+
+    return edges
+
+
+def _contract_files(repo: Path, contract_name: str, is_soroban: bool) -> list[Path]:
+    """Find source files matching a contract name."""
+    ext = "*.rs" if is_soroban else "*.sol"
+    lc = contract_name.lower()
+    results: list[Path] = []
+    for p in repo.rglob(ext):
+        if is_soroban and "target" in p.parts:
+            continue
+        if p.stem.lower() == lc or lc in p.stem.lower():
+            results.append(p)
+    return results
+
+
+def _pass1_token_flow_conservation(
+    repo: Path,
+    chains: list[dict],
+    is_soroban: bool,
+) -> list[CrossContractAccountingFlow]:
+    """Pass 1: Check token flow conservation across cross-contract chains."""
+    flows: list[CrossContractAccountingFlow] = []
+
+    for chain in chains:
+        path = chain.get("path", [])
+        contracts = chain.get("contractsCrossed", [])
+        if len(contracts) < 2:
+            continue
+
+        all_edges: list[TokenFlowEdge] = []
+        contracts_with_transfers: set[str] = set()
+
+        for cname in contracts:
+            for fpath in _contract_files(repo, cname, is_soroban):
+                edges = _scan_file_for_transfers(fpath, repo, is_soroban)
+                all_edges.extend(edges)
+                if edges:
+                    contracts_with_transfers.add(cname)
+
+        # Determine conservation status
+        has_mint = any(e.transferType in ("mint", "burn") for e in all_edges)
+        has_transfer = any(
+            e.transferType in ("transfer", "transferFrom", "safeTransfer", "safeTransferFrom")
+            for e in all_edges
+        )
+        untracked = any(not e.amountTracked for e in all_edges)
+
+        if not all_edges:
+            status = "unverified"
+            risk = "low"
+            note = "No token transfer sites found in chain"
+        elif contracts_with_transfers != set(contracts) and len(contracts) > 1:
+            status = "suspicious"
+            risk = "high"
+            note = (
+                f"Transfer at {contracts_with_transfers} but not all "
+                f"contracts ({set(contracts) - contracts_with_transfers})"
+            )
+        elif has_mint and has_transfer and untracked:
+            status = "suspicious"
+            risk = "medium"
+            note = "Mint/burn with transfers and untracked amounts"
+        elif untracked:
+            status = "suspicious"
+            risk = "medium"
+            note = "Untracked amounts in cross-contract transfers"
+        else:
+            status = "verified"
+            risk = "low"
+            note = ""
+
+        flows.append(CrossContractAccountingFlow(
+            chain=path,
+            contracts=contracts,
+            tokenTransfers=all_edges,
+            conservationStatus=status,
+            risk=risk,
+            note=note,
+        ))
+
+    return flows
+
+
+def _pass2_fee_propagation(
+    flows: list[CrossContractAccountingFlow],
+    equations: list[AccountingEquation],
+) -> list[str]:
+    """Pass 2: Detect fee stacking and fee-truncation across chains."""
+    risks: list[str] = []
+
+    # Build per-contract fee-variable index
+    contract_fees: dict[str, list[str]] = {}
+    for eq in equations:
+        for v in eq.variables:
+            if v.role == "fee-reward":
+                contract_fees.setdefault(eq.contract, []).append(v.name)
+
+    for flow in flows:
+        fee_contracts = [c for c in flow.contracts if c in contract_fees]
+        if len(fee_contracts) >= 2:
+            risks.append(
+                f"fee-stacking: {fee_contracts} independently take fees on chain "
+                f"{' → '.join(flow.contracts)}"
+            )
+            flow.feePoints = [
+                f"{c}: {', '.join(contract_fees[c])}" for c in fee_contracts
+            ]
+            if flow.risk == "low":
+                flow.risk = "medium"
+
+        # Fee + rounding at same contract
+        contract_rounding: dict[str, list[str]] = {}
+        for eq in equations:
+            if eq.suspiciousRounding:
+                contract_rounding[eq.contract] = eq.suspiciousRounding
+
+        for c in fee_contracts:
+            if c in contract_rounding:
+                risks.append(
+                    f"fee-truncation: {c} takes fee and has rounding "
+                    f"({len(contract_rounding[c])} sites)"
+                )
+
+    return risks
+
+
+def _pass3_rounding_propagation(
+    flows: list[CrossContractAccountingFlow],
+    equations: list[AccountingEquation],
+) -> list[str]:
+    """Pass 3: Detect compounding rounding across chains."""
+    risks: list[str] = []
+
+    contract_rounding: dict[str, list[str]] = {}
+    for eq in equations:
+        if eq.suspiciousRounding:
+            contract_rounding[eq.contract] = eq.suspiciousRounding
+
+    for flow in flows:
+        rounding_contracts = [c for c in flow.contracts if c in contract_rounding]
+        if len(rounding_contracts) >= 2:
+            risks.append(
+                f"compounding-rounding: {rounding_contracts} both have rounding "
+                f"on chain {' → '.join(flow.contracts)}"
+            )
+            flow.roundingSites = [
+                f"{c}: {len(contract_rounding[c])} sites" for c in rounding_contracts
+            ]
+            if flow.risk == "low":
+                flow.risk = "medium"
+
+    return risks
+
+
+def _pass4_invariant_linking(
+    equations: list[AccountingEquation],
+    chains: list[dict],
+) -> list[CrossContractInvariantLink]:
+    """Pass 4: Link cross-contract accounting invariants."""
+    links: list[CrossContractInvariantLink] = []
+
+    # Build per-contract variable name → role index
+    contract_vars: dict[str, dict[str, str]] = {}
+    for eq in equations:
+        for v in eq.variables:
+            contract_vars.setdefault(eq.contract, {})[v.name] = v.role
+
+    # Extract all contract pairs from chains
+    chain_pairs: set[tuple[str, str]] = set()
+    for chain in chains:
+        contracts = chain.get("contractsCrossed", [])
+        for i in range(len(contracts)):
+            for j in range(i + 1, len(contracts)):
+                chain_pairs.add((contracts[i], contracts[j]))
+
+    for ca, cb in chain_pairs:
+        vars_a = contract_vars.get(ca, {})
+        vars_b = contract_vars.get(cb, {})
+        if not vars_a or not vars_b:
+            continue
+
+        for va, role_a in vars_a.items():
+            for vb, role_b in vars_b.items():
+                for pa, pb, rel in _INVARIANT_PAIRS:
+                    if (
+                        (pa.lower() in va.lower() or pa == role_a)
+                        and (pb.lower() in vb.lower() or pb == role_b)
+                        and ca != cb
+                    ):
+                        links.append(CrossContractInvariantLink(
+                            contractA=ca,
+                            contractB=cb,
+                            variableA=va,
+                            variableB=vb,
+                            relationship=rel,
+                            verified=False,
+                            note=f"auto-detected from {role_a} ↔ {role_b}",
+                        ))
+
+    # Deduplicate by (contractA, contractB, variableA, variableB)
+    seen: set[tuple[str, str, str, str]] = set()
+    unique: list[CrossContractInvariantLink] = []
+    for link in links:
+        key = (link.contractA, link.contractB, link.variableA, link.variableB)
+        if key not in seen:
+            seen.add(key)
+            unique.append(link)
+
+    return unique
+
+
+def _pass5_callback_hazards(
+    repo: Path,
+    chains: list[dict],
+    equations: list[AccountingEquation],
+    is_soroban: bool,
+) -> list[CallbackAccountingHazard]:
+    """Pass 5: Detect callback accounting hazards in cross-contract chains."""
+    hazards: list[CallbackAccountingHazard] = []
+
+    # Collect accounting variable names per contract
+    contract_acct_vars: dict[str, list[str]] = {}
+    for eq in equations:
+        for v in eq.variables:
+            contract_acct_vars.setdefault(eq.contract, []).append(v.name)
+
+    for chain in chains:
+        path = chain.get("path", [])
+        contracts = chain.get("contractsCrossed", [])
+        has_callback = chain.get("hasCallback", False)
+
+        if len(contracts) < 2:
+            continue
+
+        # Check each contract in the chain for callback patterns
+        for cname in contracts:
+            acct_vars = contract_acct_vars.get(cname, [])
+            if not acct_vars:
+                continue
+
+            for fpath in _contract_files(repo, cname, is_soroban):
+                try:
+                    text = fpath.read_text(errors="replace")
+                except OSError:
+                    continue
+
+                has_cb = bool(_CALLBACK_RE.search(text))
+                if has_callback or has_cb:
+                    for var in acct_vars:
+                        if var in text:
+                            hazards.append(CallbackAccountingHazard(
+                                chain=path,
+                                callbackPoint=cname,
+                                staleVariable=var,
+                                contract=cname,
+                                risk="high" if has_callback else "medium",
+                                note=(
+                                    f"Accounting var '{var}' read in contract with "
+                                    f"callback pattern; may be stale during re-entry"
+                                ),
+                            ))
+
+    return hazards
+
+
+def _pass6_cross_chain_message_accounting(
+    flows: list[CrossContractAccountingFlow],
+    equations: list[AccountingEquation],
+    code_scan: dict,
+) -> list[str]:
+    """Pass 6: Check cross-chain message endpoints for accounting coverage.
+
+    Uses code-scan data (``messagePatterns``, ``bugCandidates``) to:
+      a) Identify sender/receiver contracts and check if they appear in
+         accounting equations (missing coverage → risk).
+      b) Escalate flow risk when a flow contract has a scanner bug
+         (missing peer/nonce check, unsafe decode).
+    """
+    risks: list[str] = []
+    if not code_scan:
+        return risks
+
+    patterns = code_scan.get("messagePatterns", [])
+    bug_candidates = code_scan.get("bugCandidates", [])
+
+    # Build sets of sender/receiver contracts from code-scan
+    senders: set[str] = set()
+    receivers: set[str] = set()
+    for pat in patterns:
+        contract = pat.get("contract", "")
+        if not contract:
+            continue
+        p = pat.get("pattern", "")
+        if p == "send":
+            senders.add(contract)
+        elif p == "receive":
+            receivers.add(contract)
+
+    # Contracts with accounting equations
+    acct_contracts: set[str] = {eq.contract for eq in equations if eq.contract}
+
+    # (a) Sender/receiver without accounting coverage
+    msg_contracts = senders | receivers
+    uncovered = msg_contracts - acct_contracts
+    for c in sorted(uncovered):
+        role = []
+        if c in senders:
+            role.append("sender")
+        if c in receivers:
+            role.append("receiver")
+        risks.append(
+            f"cross-chain-{'/'.join(role)}-no-accounting: {c} handles "
+            f"cross-chain messages but has no accounting equation"
+        )
+
+    # (b) Bug candidates that affect flow contracts → escalate risk
+    bug_contracts: dict[str, list[str]] = {}
+    for bug in bug_candidates:
+        bc = bug.get("contract", "")
+        cat = bug.get("category", "")
+        if bc and cat:
+            bug_contracts.setdefault(bc, []).append(cat)
+
+    for flow in flows:
+        for c in flow.contracts:
+            if c in bug_contracts:
+                cats = bug_contracts[c]
+                risks.append(
+                    f"flow-with-scanner-bug: contract {c} on accounting flow "
+                    f"{' → '.join(flow.contracts)} has scanner findings: "
+                    f"{', '.join(cats)}"
+                )
+                if flow.risk == "low":
+                    flow.risk = "medium"
+                elif flow.risk == "medium":
+                    flow.risk = "high"
+
+    return risks
+
+
+def analyze_cross_contract_accounting(
+    repo: Path,
+    *,
+    graph_analysis: dict | None = None,
+    accounting_equations: list[AccountingEquation] | None = None,
+    value_flow: dict | None = None,
+    invariants: dict | None = None,
+    fingerprint: dict | None = None,
+    code_scan: dict | None = None,
+) -> CrossContractAccountingReport:
+    """4B.8 — Correlate cross-contract chains with accounting equations.
+
+    Six detection passes:
+      1. Token flow conservation across chain boundaries
+      2. Fee propagation / fee-stacking detection
+      3. Rounding propagation across chains
+      4. Cross-contract invariant linking
+      5. Callback accounting hazards
+      6. Cross-chain message endpoint accounting (when *code_scan* provided)
+    """
+    fp = fingerprint or {}
+    is_soroban = (fp.get("framework") or "").lower() == "soroban"
+
+    ga = graph_analysis or {}
+    # graph-analysis.json nests chains under callGraph; accept flat dict too
+    cg = ga.get("callGraph", {})
+    chains: list[dict] = cg.get("crossContractChains", [])
+    if not chains:
+        chains = ga.get("crossContractChains", [])
+    equations = accounting_equations or []
+
+    if not chains and not equations:
+        _log("no cross-contract chains or accounting equations — skipping 4B.8")
+        return CrossContractAccountingReport()
+
+    # Pass 1: Token flow conservation
+    flows = _pass1_token_flow_conservation(repo, chains, is_soroban)
+
+    # Pass 2: Fee propagation
+    fee_risks = _pass2_fee_propagation(flows, equations)
+
+    # Pass 3: Rounding propagation
+    rounding_risks = _pass3_rounding_propagation(flows, equations)
+
+    # Pass 4: Cross-contract invariant linking
+    inv_links = _pass4_invariant_linking(equations, chains)
+
+    # Pass 5: Callback accounting hazards
+    cb_hazards = _pass5_callback_hazards(repo, chains, equations, is_soroban)
+
+    # Pass 6: Cross-chain message endpoint accounting
+    cc_msg_risks = _pass6_cross_chain_message_accounting(
+        flows, equations, code_scan or {},
+    )
+
+    suspicious = sum(1 for f in flows if f.conservationStatus == "suspicious")
+
+    report = CrossContractAccountingReport(
+        flows=flows,
+        invariantLinks=inv_links,
+        callbackHazards=cb_hazards,
+        feePropagationRisks=fee_risks,
+        roundingPropagationRisks=rounding_risks,
+        crossChainMessageRisks=cc_msg_risks,
+        totalFlowsAnalyzed=len(flows),
+        suspiciousFlows=suspicious,
+    )
+
+    _log(
+        f"cross-contract accounting: {len(flows)} flows, "
+        f"{suspicious} suspicious, {len(inv_links)} invariant links, "
+        f"{len(cb_hazards)} callback hazards"
+    )
+    return report
+
+
 # ── orchestrator ────────────────────────────────────────────────────────
 
 
@@ -794,13 +1306,15 @@ def run_semi_automated_review(
     triage: dict | None = None,
     actors: dict | None = None,
     coverage_analysis: dict | None = None,
+    graph_analysis: dict | None = None,
     output_dir: Path | None = None,
     skip_tools: bool = False,
     fingerprint: dict | None = None,
+    code_scan: dict | None = None,
 ) -> ReviewWorkspace:
     """Phase 4B — Semi-Automated Review → ReviewWorkspace.
 
-    Runs seven tool-assisted modules before manual code review:
+    Runs eight tool-assisted modules before manual code review:
       4B.1 — Accounting Equation Extraction
       4B.2 — Differential Review Prep
       4B.3 — MEV Surface Detection (skipped for Soroban — no mempool)
@@ -808,6 +1322,7 @@ def run_semi_automated_review(
       4B.5 — Fuzz Scaffold Generation
       4B.6 — Attack Checklist Generation
       4B.7 — Off-Chain Actor Mapping
+      4B.8 — Cross-Contract Accounting
 
     Pass ``fingerprint={"framework": "soroban"}`` to activate Soroban paths
     throughout all sub-modules.
@@ -853,6 +1368,17 @@ def run_semi_automated_review(
 
     # 4B.7
     ws.offChainActors = map_offchain_actors(repo, actors=actors, fingerprint=fingerprint)
+
+    # 4B.8
+    ws.crossContractAccounting = analyze_cross_contract_accounting(
+        repo,
+        graph_analysis=graph_analysis,
+        accounting_equations=ws.accountingEquations,
+        value_flow=value_flow,
+        invariants=invariants,
+        fingerprint=fingerprint,
+        code_scan=code_scan,
+    )
 
     if output_dir:
         save_raw(output_dir, "review-workspace", json.dumps(

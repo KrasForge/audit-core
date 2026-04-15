@@ -1,0 +1,17 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "slither-audit-core"
+version = "0.1.0"
+description = "Custom Slither detectors for audit-core."
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = ["slither-analyzer>=0.10.0"]
+
+[project.entry-points."slither_analyzer.plugin"]
+slither_audit_core = "slither_audit_core:make_plugin"
+
+[tool.hatch.build.targets.wheel]
+packages = ["slither_audit_core"]

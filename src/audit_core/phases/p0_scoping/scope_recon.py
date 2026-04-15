@@ -18,6 +18,8 @@ from pathlib import Path
 from audit_core.models import (
     ChainEntry,
     EngagementMeta,
+    KnownIssueEntry,
+    PreviousAuditEntry,
     ScopeArtefact,
     ScopeActor,
     ScopeDependency,
@@ -194,6 +196,197 @@ def get_git_remote_url(repo: Path) -> str:
     return ""
 
 
+# ── previous audit & known issue detection ─────────────────────────────────
+
+_AUDIT_DIR_NAMES = (
+    "audits", "audit", "audit-reports", "security-audits",
+    "security", "reports",
+)
+
+_AUDIT_FILE_PATTERNS = re.compile(
+    r"audit|security.review|security.assessment|pentest",
+    re.IGNORECASE,
+)
+
+_AUDIT_EXTENSIONS = frozenset({".pdf", ".md", ".html"})
+
+# Common auditor names in filenames
+_AUDITOR_HINTS = {
+    "trail-of-bits": "Trail of Bits", "trailofbits": "Trail of Bits",
+    "openzeppelin": "OpenZeppelin", "open-zeppelin": "OpenZeppelin",
+    "consensys": "Consensys Diligence", "diligence": "Consensys Diligence",
+    "spearbit": "Spearbit", "cantina": "Cantina",
+    "sherlock": "Sherlock", "code4rena": "Code4rena", "c4": "Code4rena",
+    "certora": "Certora", "cyfrin": "Cyfrin",
+    "halborn": "Halborn", "quantstamp": "Quantstamp",
+    "ackee": "Ackee Blockchain", "zellic": "Zellic",
+    "pashov": "Pashov Audit Group", "mixbytes": "MixBytes",
+    "sigma-prime": "Sigma Prime", "sigmaprime": "Sigma Prime",
+    "chainsecurity": "ChainSecurity", "chain-security": "ChainSecurity",
+    "dedaub": "Dedaub", "watchpug": "WatchPug",
+    "immunefi": "Immunefi",
+}
+
+# Date patterns in filenames: 2024-01, 2024_01, 202401, Jan-2024, etc.
+_DATE_IN_FILENAME = re.compile(
+    r"(20\d{2})[_-]?(\d{2})"
+    r"|(\w{3,9})[_-](20\d{2})",
+)
+
+
+def detect_previous_audits(repo: Path) -> list[PreviousAuditEntry]:
+    """Scan the repository for previous audit report files."""
+    entries: list[PreviousAuditEntry] = []
+    seen_paths: set[str] = set()
+
+    # Look in known audit directories
+    candidates: list[Path] = []
+    for dirname in _AUDIT_DIR_NAMES:
+        audit_dir = repo / dirname
+        if audit_dir.is_dir():
+            for f in audit_dir.rglob("*"):
+                if f.is_file() and f.suffix.lower() in _AUDIT_EXTENSIONS:
+                    candidates.append(f)
+        # Also check docs/<dirname>
+        docs_audit = repo / "docs" / dirname
+        if docs_audit.is_dir():
+            for f in docs_audit.rglob("*"):
+                if f.is_file() and f.suffix.lower() in _AUDIT_EXTENSIONS:
+                    candidates.append(f)
+
+    # Also check top-level files matching audit patterns
+    for f in repo.iterdir():
+        if f.is_file() and f.suffix.lower() in _AUDIT_EXTENSIONS:
+            if _AUDIT_FILE_PATTERNS.search(f.stem):
+                candidates.append(f)
+
+    for f in candidates:
+        try:
+            rel = str(f.relative_to(repo))
+        except ValueError:
+            continue
+        if rel in seen_paths:
+            continue
+        seen_paths.add(rel)
+
+        stem_lower = f.stem.lower().replace(" ", "-")
+
+        # Try to extract auditor from filename
+        auditor = ""
+        for hint, name in _AUDITOR_HINTS.items():
+            if hint in stem_lower:
+                auditor = name
+                break
+
+        # Try to extract date from filename
+        date = ""
+        dm = _DATE_IN_FILENAME.search(stem_lower)
+        if dm:
+            if dm.group(1):
+                date = f"{dm.group(1)}-{dm.group(2)}"
+            elif dm.group(3):
+                date = f"{dm.group(4)}-{dm.group(3)}"
+
+        entries.append(PreviousAuditEntry(
+            auditor=auditor,
+            date=date,
+            reportPath=rel,
+        ))
+
+    return entries
+
+
+_KNOWN_ISSUE_FILES = (
+    "known-issues.md", "known_issues.md", "KNOWN_ISSUES.md",
+    "KNOWN-ISSUES.md", "known-issues.txt",
+    "known-findings.md", "acknowledged-findings.md",
+    "bot-report.md", "bot_report.md",
+)
+
+_KNOWN_ISSUE_HEADING = re.compile(
+    r"^#{1,3}\s+\[?([HMLQI]\w*-\d+)\]?\s*[-:—]?\s*(.+)",
+    re.MULTILINE,
+)
+
+_KNOWN_ISSUE_BULLET = re.compile(
+    r"^\s*[-*]\s+\*?\*?\[?([HMLQI]\w*-\d+)\]?\*?\*?\s*[-:—]?\s*(.+)",
+    re.MULTILINE,
+)
+
+
+def detect_known_issues(repo: Path) -> list[KnownIssueEntry]:
+    """Scan the repository for known-issues / acknowledged-findings files."""
+    entries: list[KnownIssueEntry] = []
+    seen_ids: set[str] = set()
+
+    # Find known-issue files in repo root, docs/, audits/
+    search_roots = [repo, repo / "docs", repo / "audits", repo / "audit"]
+    candidate_files: list[Path] = []
+
+    for root in search_roots:
+        if not root.is_dir():
+            continue
+        for name in _KNOWN_ISSUE_FILES:
+            f = root / name
+            if f.is_file():
+                candidate_files.append(f)
+
+    # Also scan for files with "known" in name under audit dirs
+    for dirname in _AUDIT_DIR_NAMES:
+        d = repo / dirname
+        if d.is_dir():
+            for f in d.rglob("*"):
+                if f.is_file() and "known" in f.name.lower() and f.suffix.lower() in (".md", ".txt"):
+                    if f not in candidate_files:
+                        candidate_files.append(f)
+
+    for f in candidate_files:
+        try:
+            text = f.read_text(errors="replace")
+            rel = str(f.relative_to(repo))
+        except OSError:
+            continue
+
+        # Parse headings: ## [H-01] - Title
+        for m in _KNOWN_ISSUE_HEADING.finditer(text):
+            issue_id = m.group(1).strip()
+            title = m.group(2).strip()
+            if issue_id not in seen_ids:
+                seen_ids.add(issue_id)
+                entries.append(KnownIssueEntry(
+                    id=issue_id,
+                    title=title,
+                    severity=_severity_from_id(issue_id),
+                    status="acknowledged",
+                    source=rel,
+                ))
+
+        # Parse bullet items: - **[M-02]** — Title
+        for m in _KNOWN_ISSUE_BULLET.finditer(text):
+            issue_id = m.group(1).strip()
+            title = m.group(2).strip()
+            if issue_id not in seen_ids:
+                seen_ids.add(issue_id)
+                entries.append(KnownIssueEntry(
+                    id=issue_id,
+                    title=title,
+                    severity=_severity_from_id(issue_id),
+                    status="acknowledged",
+                    source=rel,
+                ))
+
+    return entries
+
+
+def _severity_from_id(issue_id: str) -> str:
+    """Infer severity from standard issue ID prefix (H-01, M-02, etc.)."""
+    prefix = issue_id[0].upper() if issue_id else ""
+    return {
+        "H": "high", "M": "medium", "L": "low",
+        "Q": "informational", "I": "informational",
+    }.get(prefix, "")
+
+
 # ── orchestrator ────────────────────────────────────────────────────────────
 
 
@@ -259,6 +452,18 @@ def run_scope_recon(
     scope.upgradeModel = _detect_upgrade_model(repo)
     if scope.upgradeModel:
         _log(f"upgrade model: {scope.upgradeModel}")
+
+    # ── previous audits ─────────────────────────────────────────────────
+    prev_audits = detect_previous_audits(repo)
+    scope.previousAudits = prev_audits
+    if prev_audits:
+        _log(f"previous audits: {len(prev_audits)} report(s) found")
+
+    # ── known issues ────────────────────────────────────────────────────
+    known = detect_known_issues(repo)
+    scope.knownIssues = known
+    if known:
+        _log(f"known issues: {len(known)} acknowledged findings")
 
     _log("done")
     return scope

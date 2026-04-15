@@ -471,7 +471,9 @@ class TestRunBytecodeEvmAnalysis:
                 tmp_path, scope, {}, {},
                 output_dir=tmp_path,
             )
-        assert result.runs == []
+        # Only the 3 built-in tools run (no external tools available)
+        tools = {r.tool for r in result.runs}
+        assert tools == {"opcode-frequency", "bytecode-similarity", "create2-metamorphic"}
 
     def test_heimdall_only(self, tmp_path: Path):
         scope = {"chains": [{"addresses": [
@@ -490,7 +492,7 @@ class TestRunBytecodeEvmAnalysis:
                 output_dir=tmp_path,
             )
 
-        assert len(result.runs) == 1
+        assert len(result.runs) == 4  # heimdall + 3 built-in
         assert result.runs[0].tool == "heimdall"
 
     def test_all_tools_available(self, tmp_path: Path):
@@ -557,7 +559,7 @@ class TestRunBytecodeEvmAnalysis:
                 output_dir=tmp_path,
             )
 
-        assert len(result.runs) == 1
+        assert len(result.runs) == 4  # heimdall + 3 built-in
 
     def test_json_serializable(self, tmp_path: Path):
         result = run_bytecode_evm_analysis(

@@ -66,5 +66,54 @@
       "trustAssumption": ""
     }
   ],
+  "crossContractAccounting": {
+    "flows": [
+      {
+        "chain": [],
+        "contracts": [],
+        "tokenTransfers": [
+          {
+            "contract": "",
+            "function": "",
+            "transferType": "",
+            "amountTracked": false,
+            "file": "",
+            "line": 0
+          }
+        ],
+        "feePoints": [],
+        "roundingSites": [],
+        "conservationStatus": "",
+        "risk": "",
+        "note": ""
+      }
+    ],
+    "invariantLinks": [
+      {
+        "contractA": "",
+        "contractB": "",
+        "variableA": "",
+        "variableB": "",
+        "relationship": "",
+        "verified": false,
+        "note": ""
+      }
+    ],
+    "callbackHazards": [
+      {
+        "chain": [],
+        "callbackPoint": "",
+        "staleVariable": "",
+        "contract": "",
+        "risk": "",
+        "note": ""
+      }
+    ],
+    "feePropagationRisks": [],
+    "roundingPropagationRisks": [],
+    "totalFlowsAnalyzed": 0,
+    "suspiciousFlows": 0,
+    "notes": ""
+  },
   "notes": ""
 }

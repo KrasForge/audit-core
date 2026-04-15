@@ -18,6 +18,8 @@ from audit_core.models import (
     OracleRisks,
     ReturnValueAssumption,
     RoundingStrategy,
+    SignatureSemanticEntry,
+    SignatureSemantics,
     TokenCompatibilityCheck,
     TokenCompatibilityEntry,
     TokenSurface,
@@ -297,6 +299,31 @@ ANSWERED_IN_ROUND_CHECK_PATTERN = re.compile(
     r"|roundId\s*(<=|<|==)\s*answeredInRound",
 )
 
+# 4.8 Oracle Staleness
+ORACLE_STALENESS_PATTERN = re.compile(
+    r"block\.timestamp\s*-\s*(updatedAt|time|updated_at)\s*(<=|<|>|>=)\s*[A-Za-z0-9_]+"
+    r"|[A-Za-z0-9_]+\s*(<=|<|>|>=)\s*block\.timestamp\s*-\s*(updatedAt|time|updated_at)",
+    re.IGNORECASE,
+)
+
+# 4.9 Oracle Zero Price
+ORACLE_ZERO_PRICE_PATTERN = re.compile(
+    r"(answer|price|currentPrice|latestAnswer)\s*(>|>=)\s*0"
+    r"|0\s*(<|<=)\s*(answer|price|currentPrice|latestAnswer)",
+    re.IGNORECASE,
+)
+
+# 4.10 L2 Sequencer Grace Period
+L2_SEQUENCER_GRACE_PATTERN = re.compile(
+    r"block\.timestamp\s*-\s*(startedAt|time|started_at)\s*(<=|<|>|>=)\s*(gracePeriod|[A-Za-z0-9_]*GRACE[A-Za-z0-9_]*)",
+    re.IGNORECASE,
+)
+
+# 4.11 Oracle Try/Catch Fallback
+ORACLE_TRY_CATCH_PATTERN = re.compile(
+    r"try\s+[a-zA-Z0-9_.]+\.latestRoundData\s*\(",
+)
+
 # Force-sent ETH: address(this).balance used in accounting
 SELF_BALANCE_ETH_PATTERN = re.compile(
     r"address\s*\(\s*this\s*\)\s*\.balance", re.MULTILINE
@@ -305,6 +332,101 @@ SELF_BALANCE_ETH_PATTERN = re.compile(
 # receive() / fallback() presence
 RECEIVE_FALLBACK_PATTERN = re.compile(
     r"\b(receive|fallback)\s*\(\s*\)\s*(external|public)", re.MULTILINE
+)
+
+
+# ── F5: Signature / Permit / Intent semantic patterns ──────────────────────
+
+# 7.1 ecrecover / ECDSA.recover — raw signature verification
+ECRECOVER_PATTERN = re.compile(
+    r"\becrecover\s*\("
+    r"|\bECDSA\.recover\s*\("
+    r"|\bECDSA\.tryRecover\s*\("
+    r"|\bSignatureChecker\.isValidSignatureNow\s*\(",
+    re.MULTILINE,
+)
+
+# 7.2 ERC-1271: isValidSignature — contract wallet signature support
+ERC1271_PATTERN = re.compile(
+    r"\bisValidSignature\s*\("
+    r"|\bIERC1271\b"
+    r"|\bERC1271\b"
+    r"|\b0x1626ba7e\b",   # ERC-1271 magic value
+    re.MULTILINE,
+)
+
+# 7.3 Permit: EIP-2612 permit + Dai-style permit
+PERMIT_PATTERN = re.compile(
+    r"\bpermit\s*\(\s*address"
+    r"|\bIERC20Permit\b"
+    r"|\bERC20Permit\b"
+    r"|\bDAI.*permit\b"
+    r"|\bnonces\s*\(\s*"
+    r"|\b_useNonce\s*\(",
+    re.MULTILINE,
+)
+
+# 7.4 Signature malleability guards — s-value checks
+SIG_MALLEABILITY_PATTERN = re.compile(
+    r"0x7FFFFFFF"    # upper-half s-value boundary
+    r"|\bs\s*>\s*0x"
+    r"|\bs\s*<=?\s*0x7"
+    r"|\bv\s*==\s*27\b"
+    r"|\bv\s*==\s*28\b"
+    r"|\b_throwError\s*\("   # OZ ECDSA internal error handling
+    r"|\brecoverError\b",
+    re.IGNORECASE,
+)
+
+# 7.5 EIP-712 domain separator
+DOMAIN_SEPARATOR_PATTERN = re.compile(
+    r"\bDOMAIN_SEPARATOR\b"
+    r"|\b_domainSeparatorV4\s*\("
+    r"|\bEIP712\b"
+    r"|\b_buildDomainSeparator\s*\("
+    r"|\bkeccak256\s*\([^)]*EIP712Domain",
+    re.MULTILINE,
+)
+
+# 7.5a Domain separator cached in constructor (immutable → not fork-safe)
+DOMAIN_SEP_CACHED_PATTERN = re.compile(
+    r"(?:constructor|initialize)\s*\([^)]*\)\s*[^}]*DOMAIN_SEPARATOR\s*="
+    r"|immutable\s+.*DOMAIN_SEPARATOR",
+    re.DOTALL,
+)
+
+# 7.5b Dynamic domain separator (fork-safe)
+DOMAIN_SEP_DYNAMIC_PATTERN = re.compile(
+    r"function\s+DOMAIN_SEPARATOR\s*\("
+    r"|block\.chainid\s*!=\s*_CACHED_CHAIN_ID"
+    r"|_domainSeparatorV4\s*\(",
+    re.MULTILINE,
+)
+
+# 7.6 Nonce management — nonce incremented after signature use
+NONCE_INCREMENT_PATTERN = re.compile(
+    r"nonces?\s*\[[^\]]+\]\s*\+\+|"
+    r"nonces?\s*\[[^\]]+\]\s*\+=\s*1|"
+    r"_useNonce\s*\(|"
+    r"_nonces\s*\[[^\]]+\]\s*\+\+",
+    re.MULTILINE,
+)
+
+# 7.7 Signature deadline / expiry enforcement
+SIG_DEADLINE_PATTERN = re.compile(
+    r"\brequire\s*\([^)]*deadline\s*[><=!]+"
+    r"|\brequire\s*\([^)]*expir\w*\s*[><=!]+"
+    r"|\bif\s*\([^)]*deadline\s*<\s*block\.timestamp"
+    r"|\bif\s*\([^)]*block\.timestamp\s*>\s*deadline"
+    r"|\bSignatureExpired\b"
+    r"|\bExpiredSignature\b",
+    re.IGNORECASE,
+)
+
+# 7.8 Replay protection: msg.sender or address(this) in signed hash
+REPLAY_PROTECTION_PATTERN = re.compile(
+    r"abi\.encode(?:Packed)?\s*\([^)]*(?:msg\.sender|address\s*\(\s*this\s*\)|block\.chainid|nonce)",
+    re.MULTILINE,
 )
 
 
@@ -801,6 +923,153 @@ def _build_approval_exposure(
     return out[:200]  # cap to avoid noise
 
 
+def _scan_signature_semantics(
+    text: str, rel_path: str,
+) -> list[SignatureSemanticEntry]:
+    """F5: Scan source for signature/permit/intent patterns and assess risks."""
+    entries: list[SignatureSemanticEntry] = []
+    # Strip comments for analysis
+    cleaned = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+    cleaned = re.sub(r"//[^\n]*", "", cleaned)
+
+    lines = cleaned.splitlines()
+
+    has_ecrecover = bool(ECRECOVER_PATTERN.search(cleaned))
+    has_erc1271 = bool(ERC1271_PATTERN.search(cleaned))
+    has_permit = bool(PERMIT_PATTERN.search(cleaned))
+    has_malleability = bool(SIG_MALLEABILITY_PATTERN.search(cleaned))
+    has_domain_sep = bool(DOMAIN_SEPARATOR_PATTERN.search(cleaned))
+    domain_cached = bool(DOMAIN_SEP_CACHED_PATTERN.search(cleaned))
+    domain_dynamic = bool(DOMAIN_SEP_DYNAMIC_PATTERN.search(cleaned))
+    has_nonce = bool(NONCE_INCREMENT_PATTERN.search(cleaned))
+    has_deadline = bool(SIG_DEADLINE_PATTERN.search(cleaned))
+    has_replay = bool(REPLAY_PROTECTION_PATTERN.search(cleaned))
+
+    # Find line-level ecrecover / ECDSA.recover sites
+    for i, line in enumerate(lines):
+        if ECRECOVER_PATTERN.search(line):
+            risk = "high" if not has_malleability else "medium"
+            note = "raw ecrecover without malleability guard" if not has_malleability else "ecrecover with malleability guard present"
+            entries.append(SignatureSemanticEntry(
+                file=rel_path, line=i + 1, category="ecrecover",
+                pattern=line.strip()[:120], risk=risk, note=note,
+            ))
+
+    # ERC-1271 sites
+    for i, line in enumerate(lines):
+        if ERC1271_PATTERN.search(line):
+            entries.append(SignatureSemanticEntry(
+                file=rel_path, line=i + 1, category="erc1271",
+                pattern=line.strip()[:120], risk="info",
+                note="ERC-1271 contract signature support",
+            ))
+
+    # Permit sites — check nonce + deadline enforcement
+    for i, line in enumerate(lines):
+        if PERMIT_PATTERN.search(line):
+            risk = "info"
+            note = "permit call"
+            if not has_nonce:
+                risk = "high"
+                note = "permit without nonce increment — replay risk"
+            elif not has_deadline:
+                risk = "medium"
+                note = "permit without deadline enforcement"
+            entries.append(SignatureSemanticEntry(
+                file=rel_path, line=i + 1, category="permit",
+                pattern=line.strip()[:120], risk=risk, note=note,
+            ))
+
+    # ecrecover without ERC-1271 fallback (no smart-wallet support)
+    if has_ecrecover and not has_erc1271:
+        entries.append(SignatureSemanticEntry(
+            file=rel_path, line=0, category="erc1271",
+            pattern="missing", risk="medium",
+            note="ecrecover without ERC-1271 fallback — no smart-wallet support",
+        ))
+
+    # Domain separator issues
+    if has_domain_sep:
+        if domain_cached and not domain_dynamic:
+            entries.append(SignatureSemanticEntry(
+                file=rel_path, line=0, category="eip712",
+                pattern="DOMAIN_SEPARATOR cached", risk="medium",
+                note="DOMAIN_SEPARATOR cached in constructor — not fork-safe",
+            ))
+        elif domain_dynamic:
+            entries.append(SignatureSemanticEntry(
+                file=rel_path, line=0, category="eip712",
+                pattern="DOMAIN_SEPARATOR dynamic", risk="info",
+                note="DOMAIN_SEPARATOR computed dynamically — fork-safe",
+            ))
+
+    # Replay risks: ecrecover/permit without replay protection
+    if (has_ecrecover or has_permit) and not has_replay and not has_nonce:
+        entries.append(SignatureSemanticEntry(
+            file=rel_path, line=0, category="replay",
+            pattern="missing nonce+context", risk="high",
+            note="signature use without nonce or replay context (msg.sender/chainid)",
+        ))
+
+    return entries
+
+
+def _build_signature_semantics(
+    results: list["_FileScanResult"],
+) -> SignatureSemantics:
+    """F5: Aggregate signature semantic findings into structured output."""
+    ecrecover: list[SignatureSemanticEntry] = []
+    erc1271: list[SignatureSemanticEntry] = []
+    permit: list[SignatureSemanticEntry] = []
+    malleability: list[SignatureSemanticEntry] = []
+    domain_sep: list[SignatureSemanticEntry] = []
+    replay: list[SignatureSemanticEntry] = []
+
+    seen: set[tuple[str, int, str]] = set()
+
+    for r in results:
+        for e in r.signature_entries:
+            key = (e.file, e.line, e.category)
+            if key in seen:
+                continue
+            seen.add(key)
+
+            if e.category == "ecrecover":
+                ecrecover.append(e)
+            elif e.category == "erc1271":
+                erc1271.append(e)
+            elif e.category == "permit":
+                permit.append(e)
+            elif e.category == "malleability":
+                malleability.append(e)
+            elif e.category == "eip712":
+                domain_sep.append(e)
+            elif e.category == "replay":
+                replay.append(e)
+
+    # Cross-file malleability analysis: files with ecrecover but no guard
+    for r in results:
+        if r.has_ecrecover and not r.has_malleability_guard:
+            key = (r.path, 0, "malleability")
+            if key not in seen:
+                seen.add(key)
+                malleability.append(SignatureSemanticEntry(
+                    file=r.path, line=0, category="malleability",
+                    pattern="ecrecover without s-value check",
+                    risk="high",
+                    note="ecrecover/ECDSA.recover used without signature malleability guard",
+                ))
+
+    return SignatureSemantics(
+        ecrecoverSites=ecrecover[:50],
+        erc1271Sites=erc1271[:50],
+        permitSites=permit[:50],
+        malleabilityRisks=malleability[:50],
+        domainSeparatorIssues=domain_sep[:50],
+        replayRisks=replay[:50],
+    )
+
+
 # ── per-file scan result ───────────────────────────────────────────────────
 
 @dataclass
@@ -841,6 +1110,10 @@ class _FileScanResult:
     twap_short_windows: list[str] = field(default_factory=list)
     has_latest_round_data: bool = False
     has_round_completeness_check: bool = False
+    has_oracle_staleness_check: bool = False
+    has_oracle_zero_price_check: bool = False
+    has_l2_grace_period: bool = False
+    has_oracle_try_catch: bool = False
     # MEV risks (5.4, 5.6)
     useless_deadlines: list[str] = field(default_factory=list)
     block_sensitive_timings: list[str] = field(default_factory=list)
@@ -866,6 +1139,20 @@ class _FileScanResult:
     approval_exposure: list[ApprovalExposureEntry] = field(
         default_factory=list,
     )
+    # F5: Signature semantics
+    signature_entries: list[SignatureSemanticEntry] = field(
+        default_factory=list,
+    )
+    has_ecrecover: bool = False
+    has_erc1271: bool = False
+    has_permit: bool = False
+    has_malleability_guard: bool = False
+    has_domain_separator: bool = False
+    domain_sep_cached: bool = False
+    domain_sep_dynamic: bool = False
+    has_nonce_management: bool = False
+    has_sig_deadline: bool = False
+    has_replay_protection: bool = False
 
 
 # ── file scanning ──────────────────────────────────────────────────────────
@@ -1081,6 +1368,18 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
         result.has_round_completeness_check = bool(
             ANSWERED_IN_ROUND_CHECK_PATTERN.search(text)
         )
+        result.has_oracle_staleness_check = bool(
+            ORACLE_STALENESS_PATTERN.search(text)
+        )
+        result.has_oracle_zero_price_check = bool(
+            ORACLE_ZERO_PRICE_PATTERN.search(text)
+        )
+        result.has_l2_grace_period = bool(
+            L2_SEQUENCER_GRACE_PATTERN.search(text)
+        )
+        result.has_oracle_try_catch = bool(
+            ORACLE_TRY_CATCH_PATTERN.search(text)
+        )
 
     # F1: Return value assumptions
     result.return_value_assumptions = _scan_return_value_assumptions(text, rel)
@@ -1090,6 +1389,19 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
 
     # F4: Approval exposure
     result.approval_exposure = _scan_approval_exposure(text, rel)
+
+    # F5: Signature / Permit / Intent semantics
+    result.signature_entries = _scan_signature_semantics(text, rel)
+    result.has_ecrecover = bool(ECRECOVER_PATTERN.search(text))
+    result.has_erc1271 = bool(ERC1271_PATTERN.search(text))
+    result.has_permit = bool(PERMIT_PATTERN.search(text))
+    result.has_malleability_guard = bool(SIG_MALLEABILITY_PATTERN.search(text))
+    result.has_domain_separator = bool(DOMAIN_SEPARATOR_PATTERN.search(text))
+    result.domain_sep_cached = bool(DOMAIN_SEP_CACHED_PATTERN.search(text))
+    result.domain_sep_dynamic = bool(DOMAIN_SEP_DYNAMIC_PATTERN.search(text))
+    result.has_nonce_management = bool(NONCE_INCREMENT_PATTERN.search(text))
+    result.has_sig_deadline = bool(SIG_DEADLINE_PATTERN.search(text))
+    result.has_replay_protection = bool(REPLAY_PROTECTION_PATTERN.search(text))
 
     return result
 
@@ -1407,11 +1719,15 @@ def _build_division_zero_risks(results: list[_FileScanResult]) -> list[str]:
 
 
 def _build_oracle_risks(results: list[_FileScanResult]) -> OracleRisks:
-    """Build oracle risk signals (gaps 4.4-4.7)."""
+    """Build oracle risk signals (gaps 4.4-4.11)."""
     multi_oracle: list[str] = []
     decimal_mm: list[str] = []
     twap_short: list[str] = []
     round_gaps: list[str] = []
+    time_gaps: list[str] = []
+    zero_price: list[str] = []
+    l2_grace: list[str] = []
+    fallback: list[str] = []
 
     for r in results:
         # 4.4 Multi-oracle without deviation check
@@ -1423,15 +1739,28 @@ def _build_oracle_risks(results: list[_FileScanResult]) -> OracleRisks:
         # 4.6 TWAP short windows
         for w in r.twap_short_windows:
             twap_short.append(f"{r.path}: {w}")
-        # 4.7 Round completeness
-        if r.has_latest_round_data and not r.has_round_completeness_check:
-            round_gaps.append(f"{r.path}: latestRoundData without answeredInRound check")
+        # 4.7-4.11 Extended Oracle Semantics
+        if r.has_latest_round_data:
+            if not r.has_round_completeness_check:
+                round_gaps.append(f"{r.path}: latestRoundData without answeredInRound check")
+            if not r.has_oracle_staleness_check:
+                time_gaps.append(f"{r.path}: latestRoundData without staleness check (block.timestamp - updatedAt)")
+            if not r.has_oracle_zero_price_check:
+                zero_price.append(f"{r.path}: latestRoundData without zero price check (> 0)")
+            if not r.has_l2_grace_period:
+                l2_grace.append(f"{r.path}: missing L2 sequencer grace period check")
+            if not r.has_oracle_try_catch:
+                fallback.append(f"{r.path}: missing try/catch fallback for oracles")
 
     return OracleRisks(
         multiOracleNoDeviation=_unique(multi_oracle),
         decimalMismatches=_unique(decimal_mm),
         twapShortWindows=_unique(twap_short),
         roundCompletenessGaps=_unique(round_gaps),
+        timeStalenessGaps=_unique(time_gaps),
+        unvalidatedZeroPrice=_unique(zero_price),
+        l2GracePeriodMissing=_unique(l2_grace),
+        hasOracleFallback=_unique(fallback),
     )
 
 
@@ -1841,6 +2170,7 @@ def run_value_flow_scan(
     return_value_assumptions = _build_return_value_assumptions(scan_results)
     token_compat_matrix = _build_token_compatibility_matrix(scan_results)
     approval_exposure = _build_approval_exposure(scan_results)
+    sig_semantics = _build_signature_semantics(scan_results)
 
     _log(f"direct custody: {len(value_custody.direct)} contracts")
     _log(f"external custody: {len(value_custody.external)} integrations")
@@ -1852,6 +2182,7 @@ def run_value_flow_scan(
     _log(f"return-value assumptions: {len(return_value_assumptions)} findings")
     _log(f"token compatibility matrix: {len(token_compat_matrix)} entries")
     _log(f"approval exposure: {len(approval_exposure)} entries")
+    _log(f"signature semantics: ecrecover={len(sig_semantics.ecrecoverSites)}, permit={len(sig_semantics.permitSites)}, malleability={len(sig_semantics.malleabilityRisks)}, replay={len(sig_semantics.replayRisks)}")
 
     # Optional tool runs
     if not skip_tools:
@@ -1869,4 +2200,5 @@ def run_value_flow_scan(
         returnValueAssumptions=return_value_assumptions,
         tokenCompatibilityMatrix=token_compat_matrix,
         approvalExposure=approval_exposure,
+        signatureSemantics=sig_semantics,
     )

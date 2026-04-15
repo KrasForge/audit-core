@@ -265,7 +265,9 @@ def test_check_upgradeability_skip_tools(tmp_path: Path) -> None:
 def test_check_upgradeability_no_slither(tmp_path: Path) -> None:
     with patch("audit_core.phases.p4_manual_review.automated_review_prep.which", return_value=None):
         checks = check_upgradeability(tmp_path, skip_tools=False)
-    assert checks == []
+    assert len(checks) == 2
+    assert checks[0].tool == "two-step-role-scan"
+    assert checks[1].tool == "graph-analysis-upgrade"
 
 
 # ── 4A.5 gas patterns ───────────────────────────────────────────────────

@@ -28,6 +28,7 @@ from audit_core.models import (
     CrossReferences,
     CrossReferenceSummary,
     Cycle,
+    DfgFact,
     DiamondPattern,
     DiamondUpgradeRisk,
     EntryPointCoverage,
@@ -51,6 +52,7 @@ from audit_core.models import (
     SequenceCall,
     SequenceDiagramFacts,
     StaleEntry,
+    TaintedValueFlow,
     TraitAnalysis,
     TraitHierarchyFacts,
     TraitSurfaceEntry,
@@ -777,6 +779,228 @@ def extract_cfg_facts(
             cyclomaticComplexity=cc,
         ))
     return facts
+
+
+# ── DFG (data-dependency) parsing ──────────────────────────────────────────
+
+# Slither data-dependency output format:
+#   Contract ContractName
+#   	Function funcName(uint256,address)
+#   		varA (uint256) -> [ varB, varC ]
+#   		...
+# We also handle the "is dependent on" variant:
+#   varA is dependent on: varB, varC
+
+_DEP_CONTRACT_RE = re.compile(r"^Contract\s+(\S+)", re.IGNORECASE)
+_DEP_FUNCTION_RE = re.compile(
+    r"^\s+Function\s+(\S+)", re.IGNORECASE,
+)
+_DEP_ARROW_RE = re.compile(
+    r"^\s+(\S+)(?:\s+\([^)]*\))?\s*->\s*\[\s*(.*?)\s*\]",
+)
+_DEP_DEPENDENT_RE = re.compile(
+    r"^\s+(\S+)(?:\s+\([^)]*\))?\s+is\s+dependent\s+on:\s*(.*)",
+    re.IGNORECASE,
+)
+
+
+def parse_slither_data_dependency(text: str) -> list[DfgFact]:
+    """Parse slither ``--print data-dependency`` text output into :class:`DfgFact` entries."""
+    facts: list[DfgFact] = []
+    current_contract = ""
+    current_function = ""
+
+    for line in text.splitlines():
+        # Contract header
+        cm = _DEP_CONTRACT_RE.match(line)
+        if cm:
+            current_contract = cm.group(1)
+            current_function = ""
+            continue
+
+        # Function header
+        fm = _DEP_FUNCTION_RE.match(line)
+        if fm:
+            raw_fn = fm.group(1)
+            # Strip parameter list for the function name
+            current_function = re.sub(r"\(.*\)$", "", raw_fn)
+            continue
+
+        # Arrow format: var -> [ dep1, dep2 ]
+        am = _DEP_ARROW_RE.match(line)
+        if am:
+            var_name = am.group(1).strip()
+            deps_str = am.group(2).strip()
+            deps = [d.strip() for d in deps_str.split(",") if d.strip()]
+            if deps:
+                facts.append(DfgFact(
+                    contract=current_contract,
+                    function=current_function,
+                    variable=var_name,
+                    dependsOn=deps,
+                ))
+            continue
+
+        # "is dependent on" format
+        dm = _DEP_DEPENDENT_RE.match(line)
+        if dm:
+            var_name = dm.group(1).strip()
+            deps_str = dm.group(2).strip()
+            deps = [d.strip() for d in deps_str.split(",") if d.strip()]
+            if deps:
+                facts.append(DfgFact(
+                    contract=current_contract,
+                    function=current_function,
+                    variable=var_name,
+                    dependsOn=deps,
+                ))
+            continue
+
+    return facts
+
+
+# Taint sources: variables that come from user-controllable or external inputs
+_TAINT_SOURCES = frozenset({
+    "msg.sender", "msg.value", "msg.data", "tx.origin",
+    "block.timestamp", "block.number", "block.basefee",
+    "block.prevrandao", "block.difficulty",
+    # Slither often reports parameter names — these are handled
+    # dynamically by checking call-site context.
+})
+
+# Sink patterns: variable names that indicate value-moving operations
+_VALUE_SINK_PATTERNS = re.compile(
+    r"(?i)(?:amount|value|balance|shares|assets|price|rate|fee|debt|"
+    r"reward|deposit|withdraw|transfer|mint|burn|repay|borrow|"
+    r"collateral|liquidity|supply|reserve)",
+)
+
+
+def _xref_dfg_value_flow(
+    dfg_facts: list[DfgFact],
+    value_flow: dict,
+) -> list[TaintedValueFlow]:
+    """Cross-reference DFG dependency chains against value-flow artefacts.
+
+    Finds cases where:
+    1. A user-controllable input (taint source) flows into a variable
+       used in a value-moving operation (taint sink).
+    2. An oracle return value flows into accounting/transfer variables
+       without evident validation.
+    3. Fee parameters depend on external inputs.
+    """
+    results: list[TaintedValueFlow] = []
+    if not dfg_facts:
+        return results
+
+    # Build per-contract per-function dependency graph for BFS
+    # key = (contract, function), value = {variable: [deps]}
+    dep_graph: dict[tuple[str, str], dict[str, list[str]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    for f in dfg_facts:
+        key = (f.contract, f.function)
+        dep_graph[key][f.variable] = f.dependsOn
+
+    # Collect value-flow context for matching
+    transfer_sites = set()
+    for site in value_flow.get("valueCustody", {}).get("direct", []):
+        if isinstance(site, str):
+            transfer_sites.add(site)
+    fee_vars: set[str] = set()
+    for fee in value_flow.get("feeExtractionPoints", []):
+        if isinstance(fee, str):
+            fee_vars.update(fee.lower().split())
+    oracle_funcs: set[str] = set()
+    for risk_list in value_flow.get("oracleRisks", {}).values():
+        if isinstance(risk_list, list):
+            for item in risk_list:
+                if isinstance(item, dict):
+                    oracle_funcs.add(item.get("function", ""))
+                elif isinstance(item, str):
+                    oracle_funcs.add(item)
+
+    seen: set[tuple[str, str, str, str]] = set()
+
+    for (contract, function), var_deps in dep_graph.items():
+        # For each variable in this function, trace backwards to see
+        # if it reaches a taint source.
+        for variable, deps in var_deps.items():
+            # Only care about sink-like variables
+            if not _VALUE_SINK_PATTERNS.search(variable):
+                continue
+
+            # BFS backwards through dependency chain
+            visited: set[str] = set()
+            queue = list(deps)
+            chain: list[str] = [variable]
+
+            while queue:
+                dep = queue.pop(0)
+                if dep in visited:
+                    continue
+                visited.add(dep)
+                chain.append(dep)
+
+                # Check if this dependency is a taint source
+                if dep in _TAINT_SOURCES or dep.startswith("_"):
+                    dedup_key = (contract, function, variable, dep)
+                    if dedup_key not in seen:
+                        seen.add(dedup_key)
+                        vf_type = _classify_value_flow_type(
+                            variable, dep, fee_vars, oracle_funcs, transfer_sites
+                        )
+                        results.append(TaintedValueFlow(
+                            contract=contract,
+                            function=function,
+                            sinkVariable=variable,
+                            taintSource=dep,
+                            taintChain=list(chain),
+                            valueFlowType=vf_type,
+                            risk=_assess_taint_risk(vf_type, dep),
+                            note=f"{dep} flows into {variable} in {contract}.{function}",
+                        ))
+
+                # Continue tracing through the variable's own deps
+                if dep in var_deps:
+                    for upstream in var_deps[dep]:
+                        if upstream not in visited:
+                            queue.append(upstream)
+
+    return results
+
+
+def _classify_value_flow_type(
+    sink: str,
+    source: str,
+    fee_vars: set[str],
+    oracle_funcs: set[str],
+    transfer_sites: set[str],
+) -> str:
+    """Classify the type of value flow a taint path represents."""
+    sink_lower = sink.lower()
+    source_lower = source.lower()
+
+    if any(kw in sink_lower for kw in ("fee", "commission", "royalty")):
+        return "fee"
+    if any(kw in source_lower for kw in ("price", "oracle", "latestround", "answer")):
+        return "oracle"
+    if any(kw in sink_lower for kw in ("transfer", "amount", "value", "mint", "burn")):
+        return "transfer"
+    return "accounting"
+
+
+def _assess_taint_risk(vf_type: str, source: str) -> str:
+    """Assess risk level based on value-flow type and taint source."""
+    if source in ("msg.value", "msg.data"):
+        return "high"
+    if vf_type == "oracle":
+        return "high"
+    if vf_type == "transfer" and source in _TAINT_SOURCES:
+        return "medium"
+    if vf_type == "fee":
+        return "medium"
+    return "low"
 
 
 # ── Cross-referencing ──────────────────────────────────────────────────────
@@ -2343,12 +2567,47 @@ def run_graph_analysis(
         ))
         _log(f"parsed CFG: {rel_path} ({len(blocks)} functions)")
 
+    # ── 4b. Parse DFGs (data-dependency) ───────────────────────────────
+    all_dfg_text = ""
+    for entry in visualizations.get("dfgs", []):
+        fmt = entry.get("format", "")
+        rel_path = entry.get("path", "")
+        if not rel_path:
+            continue
+        path = viz_dir / rel_path
+        if not path.exists():
+            w = f"DFG not found: {rel_path}"
+            warnings.append(w)
+            _log(w)
+            continue
+        try:
+            content = path.read_text(errors="replace")
+        except OSError:
+            continue
+        all_dfg_text += content + "\n"
+        # Count lines for metadata
+        dep_lines = [
+            l for l in content.splitlines()
+            if "->" in l or "dependent on" in l.lower()
+        ]
+        parsed_graphs.append(ParsedGraphMeta(
+            source=rel_path,
+            tool=entry.get("tool", ""),
+            graphType="dfg",
+            nodeCount=0,
+            edgeCount=len(dep_lines),
+        ))
+        _log(f"parsed DFG: {rel_path} ({len(dep_lines)} dependency edges)")
+
     # ── 5. Extract facts ───────────────────────────────────────────────
     _log("extracting structural facts")
     call_facts = extract_call_graph_facts(all_call_edges, scope_contracts)
     inheritance_facts = extract_inheritance_facts(all_inheritance_edges)
     sequence_facts = extract_sequence_facts(all_sequences, seq_sources)
     cfg_facts = extract_cfg_facts(all_cfg_blocks)
+    dfg_facts = parse_slither_data_dependency(all_dfg_text)
+    if dfg_facts:
+        _log(f"DFG facts: {len(dfg_facts)} variable dependencies")
 
     # ── 6. Cross-reference ─────────────────────────────────────────────
     _log("cross-referencing against pipeline artifacts")
@@ -2361,6 +2620,13 @@ def run_graph_analysis(
         fingerprint,
         scope_contracts,
     )
+
+    # ── 6b. DFG × value-flow taint cross-reference ────────────────────
+    tainted_flows: list[TaintedValueFlow] = []
+    if dfg_facts:
+        _log("cross-referencing DFG dependencies against value-flow")
+        tainted_flows = _xref_dfg_value_flow(dfg_facts, value_flow)
+        _log(f"tainted value flows: {len(tainted_flows)}")
 
     summary = xrefs.summary
     _log(
@@ -2406,6 +2672,8 @@ def run_graph_analysis(
         inheritanceGraph=inheritance_facts,
         sequenceDiagrams=sequence_facts,
         cfgFacts=cfg_facts,
+        dfgFacts=dfg_facts,
+        taintedValueFlows=tainted_flows,
         crossReferences=xrefs,
         readOnlyReentrancy=ro_reentrancy,
         hookInventory=hook_inventory,

@@ -56,7 +56,7 @@ def test_write_and_return(tmp_path: Path) -> None:
 def test_all_tools_registered() -> None:
     tools = list(mcp._tool_manager._tools.keys())
     expected = [
-        "scope_recon", "provenance_check",
+        "scope_recon", "provenance_check", "target_profile",
         "environment_setup", "surface_scan", "control_plane_scan",
         "value_flow_scan", "dependency_scan", "test_scan", "doc_recon",
         "metadata_fingerprint", "selector_fingerprint", "abi_fingerprint",
@@ -65,15 +65,26 @@ def test_all_tools_registered() -> None:
         "forge_coverage", "hardhat_coverage",
         "source_level_arch_viz", "storage_layout_viz", "bytecode_arch_viz",
         "graph_analysis",
+        "return_value_assumptions", "token_compatibility_matrix",
+        "read_only_reentrancy",
         "trust_boundaries", "threat_tooling", "spec_reconstruction",
         "review_planning",
         "boundary_analysis", "environment_audit", "threat_outputs",
+        "vm_semantic_diff",
+        "state_machine_analysis",
+        "message_lifecycle_analysis",
+        "config_interaction_analysis",
+        "oapp_integration_misuse_analysis",
+        "cross_chain_code_scan",
+        "assumption_liveness_analysis",
+        "scenario_harness_generator",
         "standard_static_analyzers", "triage_workflow", "coverage_analysis",
         "review_prep", "review_workspace",
         "add_finding", "add_suspicious_site",
         "promote_to_exploit_candidate", "add_untested_invariant",
         "test_prep", "test_workspace", "test_results",
         "exploit_prep", "exploit_validation", "validated_findings",
+        "economic_modeling",
         "severity_prep", "severity_calibration", "severity_triage",
         "report_prep", "report_validation", "report_write",
         "remediation_check",
@@ -101,13 +112,14 @@ def test_artifact_map_completeness() -> None:
     assert "untested-invariants.json" in _ARTIFACT_MAP
     assert "test-results.json" in _ARTIFACT_MAP
     assert "visualizations.json" in _ARTIFACT_MAP
+    assert "graph-analysis.json" in _ARTIFACT_MAP
     assert "p3-visualizations.json" in _ARTIFACT_MAP
     assert "target-profile.json" in _ARTIFACT_MAP
     assert "remediation.json" in _ARTIFACT_MAP
     assert "report-prep.json" in _ARTIFACT_MAP
     assert "report-validation.json" in _ARTIFACT_MAP
     assert "report.json" in _ARTIFACT_MAP
-    assert len(_ARTIFACT_MAP) == 35
+    assert len(_ARTIFACT_MAP) == 45
 
 
 def test_read_artifact_unknown() -> None:
@@ -444,22 +456,39 @@ def test_external_servers_registry_has_all_servers() -> None:
     names = {s["name"] for s in _EXTERNAL_SERVERS}
     expected = {
         "github", "etherscan", "fetch",
-        "evm", "ddg", "alchemy",
-        "dune", "sqlite-kb",
+        "evm", "ddg", "alchemy", "tenderly",
+        "dune", "sqlite-kb", "context7",
+        # Tier 4 – Extended Coverage
+        "sourcify", "blockscout", "openchain", "defillama", "forta", "gitlab",
+        "thegraph", "coingecko",
+        # Tier 5 – Domain-Specific Enrichment
+        "solodit", "safe", "mev", "defender", "phalcon", "dedaub",
+        "immunefi", "rekt", "chainlink", "stellar",
+        # Tier 6 – Niche / Conditional
+        "dexscreener", "geckoterminal", "1inch", "revokecash", "flashbots",
+        "layerzeroscan", "wormholescan", "axelarscan", "tally",
+        "pyth", "chronicle", "redstone", "l2beat",
+        "starknet", "sui", "aptos", "cosmos", "solana", "chainalysis",
     }
     assert names == expected
 
 
 def test_external_servers_have_required_fields() -> None:
     required_keys = {"name", "tier", "package", "install", "envVars",
-                     "phases", "feeds", "description"}
+                     "phases", "feeds", "description",
+                     "rateLimit", "fallbacks"}
     for srv in _EXTERNAL_SERVERS:
         missing = required_keys - set(srv.keys())
         assert not missing, f"{srv['name']} missing keys: {missing}"
-        assert srv["tier"] in (1, 2, 3)
+        assert srv["tier"] in (1, 2, 3, 4, 5, 6)
         assert isinstance(srv["envVars"], list)
         assert isinstance(srv["phases"], list)
         assert isinstance(srv["feeds"], list)
+        assert isinstance(srv["fallbacks"], list)
+        if srv["rateLimit"] is not None:
+            assert "requests" in srv["rateLimit"], f"{srv['name']} rateLimit missing 'requests'"
+            assert "window" in srv["rateLimit"], f"{srv['name']} rateLimit missing 'window'"
+            assert srv["rateLimit"]["window"] in ("second", "minute", "hour")
 
 
 def test_list_external_servers_all() -> None:
@@ -469,7 +498,7 @@ def test_list_external_servers_all() -> None:
     )
     loop.close()
     data = [json.loads(item.text) for item in result[0]]
-    assert len(data) == 8
+    assert len(data) == 47
 
 
 def test_list_external_servers_by_tier() -> None:
@@ -481,6 +510,21 @@ def test_list_external_servers_by_tier() -> None:
     data = [json.loads(item.text) for item in result[0]]
     assert len(data) == 3
     assert all(s["tier"] == 1 for s in data)
+
+
+def test_external_servers_fallbacks_reference_valid_names() -> None:
+    names = {s["name"] for s in _EXTERNAL_SERVERS}
+    for srv in _EXTERNAL_SERVERS:
+        for fb in srv["fallbacks"]:
+            assert fb in names, f"{srv['name']} fallback '{fb}' not in registry"
+            assert fb != srv["name"], f"{srv['name']} lists itself as fallback"
+
+
+def test_external_servers_fetch_routed_have_endpoints() -> None:
+    for srv in _EXTERNAL_SERVERS:
+        if srv.get("routing") == "fetch":
+            assert "fetchEndpoints" in srv, f"{srv['name']} fetch-routed but no fetchEndpoints"
+            assert len(srv["fetchEndpoints"]) >= 2, f"{srv['name']} has only {len(srv['fetchEndpoints'])} endpoint(s)"
 
 
 def test_check_external_server_env_unknown() -> None:
@@ -540,7 +584,7 @@ def test_list_artifacts_tool(tmp_path: Path) -> None:
         loop.close()
         data = json.loads(result[0].text)
         assert "artifacts" in data
-        assert len(data["artifacts"]) == 35
+        assert len(data["artifacts"]) == 45
         # All should show exists=False on empty dir
         assert all(a["exists"] is False for a in data["artifacts"])
         # Check structure

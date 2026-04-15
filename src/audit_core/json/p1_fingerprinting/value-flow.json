@@ -43,5 +43,13 @@
   },
   "returnValueAssumptions": [],
   "tokenCompatibilityMatrix": [],
-  "approvalExposure": []
+  "approvalExposure": [],
+  "signatureSemantics": {
+    "ecrecoverSites": [],
+    "erc1271Sites": [],
+    "permitSites": [],
+    "malleabilityRisks": [],
+    "domainSeparatorIssues": [],
+    "replayRisks": []
+  }
 }

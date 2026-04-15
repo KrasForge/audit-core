@@ -48,6 +48,14 @@
       "path": ""
     }
   ],
+  "dfgs": [
+    {
+      "tool": "",
+      "address": "",
+      "format": "",
+      "path": ""
+    }
+  ],
   "decompilations": [
     {
       "tool": "",

@@ -14,6 +14,7 @@ from pathlib import Path
 
 from audit_core.models import (
     CfgEntry,
+    DfgEntry,
     DecompilationEntry,
     StorageMapEntry,
     VisualizationEntry,
@@ -251,6 +252,52 @@ def run_slither_cfg(
     return entries
 
 
+def run_slither_dfg(
+    repo: Path,
+    output_dir: Path,
+) -> list[DfgEntry]:
+    """Run ``slither . --print data-dependency`` and save the text output.
+
+    Slither's data-dependency printer writes human-readable dependency
+    information to stdout (not DOT files).  We save the raw text and
+    create a single :class:`DfgEntry` pointing at it.
+    """
+    if not which("slither"):
+        _log("slither not found, skipping DFG extraction")
+        return []
+
+    result = run(
+        ["slither", ".", "--print", "data-dependency"],
+        cwd=repo,
+        timeout=300,
+    )
+    combined = result.stdout + result.stderr
+    save_raw(output_dir, "slither-dfg", combined)
+
+    # The useful dependency info is in stdout.
+    text = result.stdout.strip()
+    if not text:
+        _log("slither data-dependency produced no output")
+        return []
+
+    dfg_dir = output_dir / "dfg"
+    dfg_dir.mkdir(parents=True, exist_ok=True)
+    dest = dfg_dir / "data-dependency.txt"
+    dest.write_text(text)
+
+    entries: list[DfgEntry] = [
+        DfgEntry(
+            tool="slither",
+            address="all",
+            format="text",
+            path=str(dest.relative_to(output_dir)),
+        )
+    ]
+
+    _log("slither data-dependency: text output saved")
+    return entries
+
+
 # ── orchestrator ────────────────────────────────────────────────────────────
 
 
@@ -299,6 +346,10 @@ def run_viz_arch_extraction(
     cfgs: list[CfgEntry] = [
         CfgEntry(**e) if isinstance(e, dict) else e
         for e in existing_viz.get("cfgs", [])
+    ]
+    dfgs: list[DfgEntry] = [
+        DfgEntry(**e) if isinstance(e, dict) else e
+        for e in existing_viz.get("dfgs", [])
     ]
 
     if skip_tools:
@@ -373,11 +424,19 @@ def run_viz_arch_extraction(
         else:
             _log("CFG entries already present, skipping slither cfg")
 
+        # ── slither DFG ─────────────────────────────────────────────────
+        if not dfgs:
+            dfg_entries = run_slither_dfg(repo, viz_dir)
+            dfgs.extend(dfg_entries)
+        else:
+            _log("DFG entries already present, skipping slither dfg")
+
     result = Visualizations(
         callGraphs=call_graphs,
         inheritanceGraphs=inheritance_graphs,
         sequenceDiagrams=sequence_diagrams,
         cfgs=cfgs,
+        dfgs=dfgs,
         notes=existing_viz.get("notes", ""),
     )
 
@@ -405,12 +464,15 @@ def run_viz_arch_extraction(
     prev_cg = len(existing_viz.get("callGraphs", []))
     prev_ig = len(existing_viz.get("inheritanceGraphs", []))
     prev_cfg = len(existing_viz.get("cfgs", []))
+    prev_dfg = len(existing_viz.get("dfgs", []))
     lines = [
         "=== Phase 3.1.4 — Visualization and Architecture Extraction ===",
         "",
         f"Source root: {source_root}",
         f"Call graphs: {len(call_graphs)} total ({len(call_graphs) - prev_cg} new)",
         f"Inheritance graphs: {len(inheritance_graphs)} total ({len(inheritance_graphs) - prev_ig} new)",
+        f"CFGs: {len(cfgs)} total ({len(cfgs) - prev_cfg} new)",
+        f"DFGs: {len(dfgs)} total ({len(dfgs) - prev_dfg} new)",
         f"Sequence diagrams: {len(sequence_diagrams)} (carried forward)",
         f"CFGs: {len(cfgs)} total ({len(cfgs) - prev_cfg} new)",
         "",

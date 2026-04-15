@@ -208,6 +208,38 @@ def _generate_accumulation_hypotheses(
 
     return hypotheses
 
+
+def _generate_state_machine_hypotheses(sm: dict) -> list[Hypothesis]:
+    """Generate hypotheses from state machine analysis risks."""
+    hypotheses: list[Hypothesis] = []
+    risks = sm.get("risks", [])
+    if not isinstance(risks, list):
+        return hypotheses
+
+    _STRATEGY: dict[str, str] = {
+        "unguarded-transition": "fuzz state variable from all enum values before calling function",
+        "backward-transition": "sequence test: advance to later state, attempt backward call",
+        "no-access-control": "call from unauthorized address, verify revert",
+        "missing-outgoing-transition": "reach state and verify protocol can still progress",
+        "cross-contract-coupling": "reentrancy test on external call during transition",
+        "temporal-ordering": "manipulate block.timestamp across transition boundary",
+    }
+
+    for risk in risks:
+        if not isinstance(risk, dict):
+            continue
+        cat = risk.get("category", "")
+        func = risk.get("function", "")
+        desc = risk.get("description", "")
+        strategy = _STRATEGY.get(cat, "manual review + property testing")
+        hypotheses.append(Hypothesis(
+            hypothesis=f"Can {cat.replace('-', ' ')} in {func or 'state machine'} be exploited? {desc}",
+            riskCluster="state-machine",
+            testStrategy=strategy,
+        ))
+    return hypotheses
+
+
 # ── orchestrator ────────────────────────────────────────────────────────────
 
 def run_threat_outputs(
@@ -217,6 +249,7 @@ def run_threat_outputs(
     *,
     output_dir: Path | None = None,
     value_flow: dict | None = None,
+    state_machine: dict | None = None,
 ) -> ThreatModel:
     """Phase 2.4 — threat modeling outputs.
 
@@ -244,6 +277,13 @@ def run_threat_outputs(
     accumulation = _generate_accumulation_hypotheses(vf, existing_tm)
     hypotheses.extend(accumulation)
     _log(f"accumulation hypotheses: {len(accumulation)}")
+
+    # State machine risk hypotheses
+    sm = state_machine or {}
+    sm_hypos = _generate_state_machine_hypotheses(sm)
+    hypotheses.extend(sm_hypos)
+    if sm_hypos:
+        _log(f"state machine hypotheses: {len(sm_hypos)}")
 
     _log(f"hypotheses: {len(hypotheses)}")
 

@@ -1,0 +1,102 @@
+rules:
+  # ── F-012 pattern: one-sided conditional accounting ──────────────────
+  #
+  # When a storage mapping is updated inside an `if` with no `else`,
+  # the opposite case (penalty / loss / shortfall) is silently skipped
+  # and the counter retains a stale, inflated value.
+  #
+  # Real-world example (LiquidationProxy.settle):
+  #   if (withdrawnAmount_ > initialKickerAmount) {
+  #       kickerAmount[kicker] += extraAmount;   // reward handled
+  #   }
+  #   // NO else → penalty case: kickerAmount stays stale
+  #
+  # Bug-class: 14.9 — One-sided conditional accounting
+
+  - id: one-sided-conditional-storage-increment
+    patterns:
+      - pattern: |
+          if ($COND) {
+            ...
+            $STORAGE[$KEY] += $AMT;
+            ...
+          }
+      - pattern-not: |
+          if ($COND) {
+            ...
+          } else {
+            ...
+          }
+    message: >-
+      Storage mapping `$STORAGE[$KEY]` is incremented inside an if-block
+      with no else branch. If this handles the reward/profit case, the
+      loss/penalty case is silently skipped — the counter retains a stale
+      value. Verify the opposite case is handled or add an else branch.
+      [bug-class 14.9]
+    languages: [solidity]
+    severity: WARNING
+    metadata:
+      category: security
+      subcategory: accounting
+      bug-class: "14.9"
+      confidence: MEDIUM
+      references:
+        - "https://github.com/example/audit-core/docs/bug%20classes/14-logic-errors.md"
+
+  - id: one-sided-conditional-storage-decrement
+    patterns:
+      - pattern: |
+          if ($COND) {
+            ...
+            $STORAGE[$KEY] -= $AMT;
+            ...
+          }
+      - pattern-not: |
+          if ($COND) {
+            ...
+          } else {
+            ...
+          }
+    message: >-
+      Storage mapping `$STORAGE[$KEY]` is decremented inside an if-block
+      with no else branch. If this handles the loss/penalty case, the
+      reward/profit case is silently skipped — the counter retains a stale
+      value. Verify the opposite case is handled or add an else branch.
+      [bug-class 14.9]
+    languages: [solidity]
+    severity: WARNING
+    metadata:
+      category: security
+      subcategory: accounting
+      bug-class: "14.9"
+      confidence: MEDIUM
+
+  # Variant: plain assignment (e.g.  kickerAmount[k] = newVal)
+  # inside if-without-else where the mapping is ALSO read before the if.
+  - id: one-sided-conditional-storage-assign
+    patterns:
+      - pattern: |
+          $OLD = $STORAGE[$KEY];
+          ...
+          if ($COND) {
+            ...
+            $STORAGE[$KEY] = $NEW;
+            ...
+          }
+      - pattern-not: |
+          if ($COND) {
+            ...
+          } else {
+            ...
+          }
+    message: >-
+      Storage mapping `$STORAGE[$KEY]` is read then conditionally
+      overwritten with no else branch. If the condition is false the
+      mapping retains a potentially stale value. [bug-class 14.9]
+    languages: [solidity]
+    severity: WARNING
+    metadata:
+      category: security
+      subcategory: accounting
+      bug-class: "14.9"
+      confidence: MEDIUM

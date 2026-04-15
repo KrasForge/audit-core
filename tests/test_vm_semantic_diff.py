@@ -1,0 +1,561 @@
+"""Tests for Phase 2.5 — VM semantic diff."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from audit_core.models import (
+    ChainSemanticProfile,
+    SemanticMismatch,
+    SuggestedHarness,
+    SuggestedInvariant,
+    VmSemanticDiffInput,
+    VmSemanticDiffReport,
+)
+from audit_core.phases.p2_threat_modeling.vm_semantic_diff import (
+    _CATEGORIES,
+    _CATEGORY_FIELD,
+    _compute_risk_summary,
+    _default_comparator,
+    _fields_match,
+    _generate_harnesses,
+    _generate_invariants,
+    _normalise,
+    _render_markdown,
+    build_vm_semantic_diff,
+    build_vm_semantic_diff_from_names,
+    get_framework_profile,
+    list_framework_profiles,
+    register_comparator,
+    register_framework_profile,
+)
+
+
+# ── Model tests ────────────────────────────────────────────────────────
+
+
+class TestModels:
+    def test_chain_semantic_profile_defaults(self):
+        p = ChainSemanticProfile()
+        assert p.chain == ""
+        assert p.addressFormat == ""
+        assert p.notes == ""
+
+    def test_semantic_mismatch_defaults(self):
+        m = SemanticMismatch()
+        assert m.id == ""
+        assert m.riskScore == 0.0
+        assert m.invariants == []
+        assert m.testIdeas == []
+
+    def test_suggested_invariant_defaults(self):
+        inv = SuggestedInvariant()
+        assert inv.mismatchId == ""
+
+    def test_suggested_harness_defaults(self):
+        h = SuggestedHarness()
+        assert h.testStrategy == ""
+
+    def test_vm_semantic_diff_input_defaults(self):
+        inp = VmSemanticDiffInput()
+        assert inp.source.chain == ""
+        assert inp.dest.chain == ""
+
+    def test_vm_semantic_diff_report_to_dict(self):
+        r = VmSemanticDiffReport(
+            source=ChainSemanticProfile(chain="A"),
+            dest=ChainSemanticProfile(chain="B"),
+            mismatches=[SemanticMismatch(id="VM-DIFF-001", category="auth")],
+            riskSummary="test",
+        )
+        d = r.to_dict()
+        assert d["source"]["chain"] == "A"
+        assert d["dest"]["chain"] == "B"
+        assert len(d["mismatches"]) == 1
+        assert d["mismatches"][0]["id"] == "VM-DIFF-001"
+
+    def test_report_roundtrip_json(self):
+        r = VmSemanticDiffReport(
+            source=ChainSemanticProfile(chain="EVM"),
+            dest=ChainSemanticProfile(chain="Soroban"),
+        )
+        s = json.dumps(r.to_dict())
+        parsed = json.loads(s)
+        assert parsed["source"]["chain"] == "EVM"
+
+
+# ── Normalisation tests ───────────────────────────────────────────────
+
+
+class TestNormalisation:
+    def test_normalise_strips_whitespace(self):
+        assert _normalise("  foo  ") == "foo"
+
+    def test_normalise_lowercases(self):
+        assert _normalise("FOO") == "foo"
+
+    def test_fields_match_case_insensitive(self):
+        assert _fields_match("MSG.SENDER", "msg.sender")
+
+    def test_fields_match_whitespace(self):
+        assert _fields_match("  gas  ", "gas")
+
+    def test_fields_no_match(self):
+        assert not _fields_match("gas", "resource fees")
+
+
+# ── Framework registry tests ──────────────────────────────────────────
+
+
+class TestFrameworkRegistry:
+    def test_builtin_profiles_exist(self):
+        names = list_framework_profiles()
+        assert "evm" in names
+        assert "soroban" in names
+        assert "cosmwasm" in names
+        assert "solana" in names
+
+    def test_get_existing_profile(self):
+        p = get_framework_profile("evm")
+        assert p is not None
+        assert p.chain == "EVM"
+
+    def test_get_nonexistent_profile(self):
+        assert get_framework_profile("nonexistent-chain") is None
+
+    def test_get_case_insensitive(self):
+        p = get_framework_profile("EVM")
+        assert p is not None
+        assert p.chain == "EVM"
+
+    def test_register_custom_profile(self):
+        custom = ChainSemanticProfile(chain="TestChain", addressFormat="custom")
+        register_framework_profile("test-chain", custom)
+        p = get_framework_profile("test-chain")
+        assert p is not None
+        assert p.addressFormat == "custom"
+
+    def test_evm_profile_fields_populated(self):
+        p = get_framework_profile("evm")
+        assert p is not None
+        for cat in _CATEGORIES:
+            fn = _CATEGORY_FIELD[cat]
+            assert getattr(p, fn), f"EVM profile missing {fn}"
+
+    def test_soroban_profile_fields_populated(self):
+        p = get_framework_profile("soroban")
+        assert p is not None
+        for cat in _CATEGORIES:
+            fn = _CATEGORY_FIELD[cat]
+            assert getattr(p, fn), f"Soroban profile missing {fn}"
+
+
+# ── Default comparator tests ─────────────────────────────────────────
+
+
+class TestDefaultComparator:
+    def test_match_returns_empty(self):
+        src = ChainSemanticProfile(addressFormat="20-byte hex")
+        dst = ChainSemanticProfile(addressFormat="20-byte hex")
+        result = _default_comparator(src, dst, "address", 1)
+        assert result == []
+
+    def test_mismatch_returns_one(self):
+        src = ChainSemanticProfile(chain="EVM", addressFormat="20-byte hex")
+        dst = ChainSemanticProfile(chain="Soroban", addressFormat="32-byte Ed25519")
+        result = _default_comparator(src, dst, "address", 1)
+        assert len(result) == 1
+        assert result[0].category == "address"
+
+    def test_empty_src_skips(self):
+        src = ChainSemanticProfile(addressFormat="")
+        dst = ChainSemanticProfile(addressFormat="32-byte")
+        result = _default_comparator(src, dst, "address", 1)
+        assert result == []
+
+    def test_empty_dst_skips(self):
+        src = ChainSemanticProfile(addressFormat="20-byte")
+        dst = ChainSemanticProfile(addressFormat="")
+        result = _default_comparator(src, dst, "address", 1)
+        assert result == []
+
+    def test_normalised_match_no_mismatch(self):
+        src = ChainSemanticProfile(authModel="msg.sender")
+        dst = ChainSemanticProfile(authModel="  MSG.SENDER  ")
+        result = _default_comparator(src, dst, "auth", 1)
+        assert result == []
+
+    def test_mismatch_has_risk_score(self):
+        src = ChainSemanticProfile(chain="A", integerModel="uint256")
+        dst = ChainSemanticProfile(chain="B", integerModel="i128")
+        result = _default_comparator(src, dst, "integers", 1)
+        assert len(result) == 1
+        assert result[0].riskScore > 0
+
+    def test_mismatch_confidence_observed_for_known(self):
+        evm = get_framework_profile("evm")
+        soroban = get_framework_profile("soroban")
+        result = _default_comparator(evm, soroban, "auth", 1)
+        assert len(result) == 1
+        assert result[0].confidence == "observed"
+
+    def test_mismatch_confidence_heuristic_for_unknown(self):
+        src = ChainSemanticProfile(chain="Custom1", authModel="a")
+        dst = ChainSemanticProfile(chain="Custom2", authModel="b")
+        result = _default_comparator(src, dst, "auth", 1)
+        assert len(result) == 1
+        assert result[0].confidence == "heuristic"
+
+
+# ── Identical profiles → zero mismatches ─────────────────────────────
+
+
+class TestIdenticalProfiles:
+    def test_identical_evm_evm(self):
+        evm = get_framework_profile("evm")
+        inp = VmSemanticDiffInput(source=evm, dest=evm)
+        report = build_vm_semantic_diff(inp)
+        assert report.mismatches == []
+        assert "low" in report.riskSummary.lower() or "no mismatch" in report.riskSummary.lower()
+
+    def test_identical_soroban_soroban(self):
+        sor = get_framework_profile("soroban")
+        inp = VmSemanticDiffInput(source=sor, dest=sor)
+        report = build_vm_semantic_diff(inp)
+        assert report.mismatches == []
+
+    def test_identical_from_names(self):
+        report = build_vm_semantic_diff_from_names("evm", "evm")
+        assert report.mismatches == []
+
+    def test_identical_invariants_empty(self):
+        evm = get_framework_profile("evm")
+        inp = VmSemanticDiffInput(source=evm, dest=evm)
+        report = build_vm_semantic_diff(inp)
+        assert report.suggestedInvariants == []
+        assert report.suggestedHarnesses == []
+
+
+# ── EVM vs Soroban → flags known mismatches ──────────────────────────
+
+
+class TestEvmVsSoroban:
+    @pytest.fixture()
+    def report(self):
+        return build_vm_semantic_diff_from_names("evm", "soroban")
+
+    def test_has_mismatches(self, report):
+        assert len(report.mismatches) > 0
+
+    def test_known_categories_flagged(self, report):
+        cats = {m.category for m in report.mismatches}
+        # These should always differ between EVM and Soroban
+        assert "auth" in cats
+        assert "storage" in cats
+        assert "callback" in cats
+        assert "address" in cats
+        assert "integers" in cats
+
+    def test_mismatches_have_sequential_ids(self, report):
+        for i, m in enumerate(report.mismatches, 1):
+            assert m.id == f"VM-DIFF-{i:03d}"
+
+    def test_mismatches_have_invariants(self, report):
+        for m in report.mismatches:
+            assert len(m.invariants) > 0
+
+    def test_mismatches_have_test_ideas(self, report):
+        for m in report.mismatches:
+            assert len(m.testIdeas) > 0
+
+    def test_suggested_invariants_generated(self, report):
+        assert len(report.suggestedInvariants) > 0
+
+    def test_suggested_harnesses_generated(self, report):
+        assert len(report.suggestedHarnesses) > 0
+
+    def test_risk_summary_not_empty(self, report):
+        assert report.riskSummary
+        assert "heuristic" in report.riskSummary.lower()
+
+    def test_source_preserved(self, report):
+        assert report.source.chain == "EVM"
+
+    def test_dest_preserved(self, report):
+        assert report.dest.chain == "Soroban"
+
+    def test_confidence_is_observed(self, report):
+        for m in report.mismatches:
+            assert m.confidence == "observed"
+
+
+# ── Missing fields → graceful handling ───────────────────────────────
+
+
+class TestMissingFields:
+    def test_empty_profiles_no_crash(self):
+        inp = VmSemanticDiffInput(
+            source=ChainSemanticProfile(),
+            dest=ChainSemanticProfile(),
+        )
+        report = build_vm_semantic_diff(inp)
+        assert report.mismatches == []
+
+    def test_partial_source_no_crash(self):
+        src = ChainSemanticProfile(chain="X", authModel="custom-auth")
+        dst = ChainSemanticProfile()
+        inp = VmSemanticDiffInput(source=src, dest=dst)
+        report = build_vm_semantic_diff(inp)
+        # No crash; auth won't flag because dest is empty
+        assert all(m.category != "auth" for m in report.mismatches)
+
+    def test_partial_dest_no_crash(self):
+        src = ChainSemanticProfile()
+        dst = ChainSemanticProfile(chain="Y", storageModel="kv store")
+        inp = VmSemanticDiffInput(source=src, dest=dst)
+        report = build_vm_semantic_diff(inp)
+        assert all(m.category != "storage" for m in report.mismatches)
+
+    def test_unknown_chain_name_raises(self):
+        with pytest.raises(ValueError, match="Unknown source chain"):
+            build_vm_semantic_diff_from_names("nonexistent", "evm")
+
+    def test_unknown_dest_chain_raises(self):
+        with pytest.raises(ValueError, match="Unknown dest chain"):
+            build_vm_semantic_diff_from_names("evm", "nonexistent")
+
+
+# ── Normalisation avoids false positives ─────────────────────────────
+
+
+class TestNormalisationNoFalsePositives:
+    def test_case_difference_not_flagged(self):
+        src = ChainSemanticProfile(chain="A", authModel="msg.sender")
+        dst = ChainSemanticProfile(chain="B", authModel="MSG.SENDER")
+        inp = VmSemanticDiffInput(source=src, dest=dst)
+        report = build_vm_semantic_diff(inp)
+        auth_mismatches = [m for m in report.mismatches if m.category == "auth"]
+        assert auth_mismatches == []
+
+    def test_whitespace_difference_not_flagged(self):
+        src = ChainSemanticProfile(chain="A", feeModel="gas")
+        dst = ChainSemanticProfile(chain="B", feeModel="  gas  ")
+        inp = VmSemanticDiffInput(source=src, dest=dst)
+        report = build_vm_semantic_diff(inp)
+        fee_mismatches = [m for m in report.mismatches if m.category == "fees"]
+        assert fee_mismatches == []
+
+
+# ── Custom comparator registration ───────────────────────────────────
+
+
+class TestCustomComparator:
+    def test_custom_comparator_replaces_default(self):
+        def always_match(src, dst, cat, idx):
+            return []  # never flag
+
+        register_comparator("address", always_match)
+        try:
+            src = ChainSemanticProfile(chain="A", addressFormat="abc")
+            dst = ChainSemanticProfile(chain="B", addressFormat="xyz")
+            inp = VmSemanticDiffInput(source=src, dest=dst)
+            report = build_vm_semantic_diff(inp)
+            addr_mismatches = [m for m in report.mismatches if m.category == "address"]
+            assert addr_mismatches == []
+        finally:
+            # Clean up: remove custom comparator so other tests use default
+            from audit_core.phases.p2_threat_modeling.vm_semantic_diff import _COMPARATORS
+            _COMPARATORS.pop("address", None)
+
+
+# ── Risk scoring tests ───────────────────────────────────────────────
+
+
+class TestRiskScoring:
+    def test_no_mismatches_low_risk(self):
+        s = _compute_risk_summary([])
+        assert "no mismatch" in s.lower() or "low" in s.lower()
+
+    def test_high_risk_detected(self):
+        m = SemanticMismatch(riskScore=0.9)
+        s = _compute_risk_summary([m])
+        assert "HIGH" in s
+
+    def test_medium_risk(self):
+        m = SemanticMismatch(riskScore=0.6)
+        s = _compute_risk_summary([m])
+        assert "MEDIUM" in s
+
+    def test_low_risk_all_below_threshold(self):
+        m = SemanticMismatch(riskScore=0.3)
+        s = _compute_risk_summary([m])
+        assert "LOW" in s
+
+    def test_heuristic_label_present(self):
+        m = SemanticMismatch(riskScore=0.5)
+        s = _compute_risk_summary([m])
+        assert "heuristic" in s.lower()
+
+
+# ── Invariant / harness generation tests ─────────────────────────────
+
+
+class TestGeneration:
+    def test_invariants_from_mismatches(self):
+        m = SemanticMismatch(
+            id="VM-DIFF-001", category="auth",
+            invariants=["check auth", "verify sender"],
+        )
+        invs = _generate_invariants([m])
+        assert len(invs) == 2
+        assert invs[0].mismatchId == "VM-DIFF-001"
+
+    def test_harnesses_from_mismatches(self):
+        m = SemanticMismatch(
+            id="VM-DIFF-001", category="auth",
+            testIdeas=["fuzz auth boundaries"],
+        )
+        harnesses = _generate_harnesses([m])
+        assert len(harnesses) == 1
+        assert harnesses[0].mismatchId == "VM-DIFF-001"
+
+    def test_empty_mismatches_empty_output(self):
+        assert _generate_invariants([]) == []
+        assert _generate_harnesses([]) == []
+
+
+# ── Markdown rendering tests ─────────────────────────────────────────
+
+
+class TestMarkdownRendering:
+    def test_render_contains_header(self):
+        r = VmSemanticDiffReport(
+            source=ChainSemanticProfile(chain="EVM"),
+            dest=ChainSemanticProfile(chain="Soroban"),
+        )
+        md = _render_markdown(r)
+        assert "# VM Semantic Diff Report" in md
+
+    def test_render_contains_env_table(self):
+        r = VmSemanticDiffReport(
+            source=ChainSemanticProfile(chain="EVM", authModel="msg.sender"),
+            dest=ChainSemanticProfile(chain="Soroban", authModel="require_auth()"),
+        )
+        md = _render_markdown(r)
+        assert "Environment Summary" in md
+        assert "msg.sender" in md
+        assert "require_auth()" in md
+
+    def test_render_no_mismatches_says_so(self):
+        r = VmSemanticDiffReport()
+        md = _render_markdown(r)
+        assert "No semantic mismatches detected" in md
+
+    def test_render_with_mismatches_has_table(self):
+        r = VmSemanticDiffReport(
+            source=ChainSemanticProfile(chain="EVM"),
+            dest=ChainSemanticProfile(chain="Soroban"),
+            mismatches=[SemanticMismatch(
+                id="VM-DIFF-001", category="auth",
+                riskScore=0.9, confidence="observed",
+                difference="auth model differs",
+            )],
+        )
+        md = _render_markdown(r)
+        assert "VM-DIFF-001" in md
+        assert "auth" in md
+
+    def test_render_high_risk_clusters(self):
+        r = VmSemanticDiffReport(
+            source=ChainSemanticProfile(chain="EVM"),
+            dest=ChainSemanticProfile(chain="Soroban"),
+            mismatches=[SemanticMismatch(
+                id="VM-DIFF-001", category="callback",
+                riskScore=0.9, confidence="observed",
+                difference="reentrancy differs",
+                sourceEnv="EVM: reentrancy possible",
+                destEnv="Soroban: no reentrancy",
+                impact="critical",
+            )],
+        )
+        md = _render_markdown(r)
+        assert "Highest-Risk Clusters" in md
+
+    def test_render_invariants_section(self):
+        r = VmSemanticDiffReport(
+            suggestedInvariants=[SuggestedInvariant(
+                id="INV-001", mismatchId="VM-DIFF-001",
+                description="check auth", category="auth",
+            )],
+        )
+        md = _render_markdown(r)
+        assert "Suggested Invariants" in md
+
+    def test_render_harnesses_section(self):
+        r = VmSemanticDiffReport(
+            suggestedHarnesses=[SuggestedHarness(
+                id="HARNESS-001", mismatchId="VM-DIFF-001",
+                description="fuzz auth", targetFunction="transfer",
+                testStrategy="boundary fuzz",
+            )],
+        )
+        md = _render_markdown(r)
+        assert "Suggested Test Harnesses" in md
+
+
+# ── Output artefact tests ────────────────────────────────────────────
+
+
+class TestOutputArtefacts:
+    def test_saves_raw_markdown(self, tmp_path):
+        report = build_vm_semantic_diff_from_names(
+            "evm", "soroban", output_dir=tmp_path,
+        )
+        raw_file = tmp_path / "raw" / "vm-semantic-diff.txt"
+        assert raw_file.exists()
+        content = raw_file.read_text()
+        assert "VM Semantic Diff Report" in content
+
+    def test_report_to_dict_is_json_serialisable(self):
+        report = build_vm_semantic_diff_from_names("evm", "soroban")
+        s = json.dumps(report.to_dict())
+        assert isinstance(json.loads(s), dict)
+
+
+# ── Cross-chain pair tests ───────────────────────────────────────────
+
+
+class TestCrossChainPairs:
+    @pytest.mark.parametrize("src,dst", [
+        ("evm", "soroban"),
+        ("evm", "cosmwasm"),
+        ("evm", "solana"),
+        ("soroban", "cosmwasm"),
+        ("soroban", "solana"),
+        ("cosmwasm", "solana"),
+    ])
+    def test_different_chains_have_mismatches(self, src, dst):
+        report = build_vm_semantic_diff_from_names(src, dst)
+        assert len(report.mismatches) > 0
+
+    @pytest.mark.parametrize("chain", ["evm", "soroban", "cosmwasm", "solana"])
+    def test_same_chain_no_mismatches(self, chain):
+        report = build_vm_semantic_diff_from_names(chain, chain)
+        assert report.mismatches == []
+
+
+# ── Category coverage test ───────────────────────────────────────────
+
+
+class TestCategoryCoverage:
+    def test_all_categories_have_field_mapping(self):
+        for cat in _CATEGORIES:
+            assert cat in _CATEGORY_FIELD
+
+    def test_all_field_mappings_exist_on_profile(self):
+        p = ChainSemanticProfile()
+        for fn in _CATEGORY_FIELD.values():
+            assert hasattr(p, fn), f"ChainSemanticProfile missing field {fn}"
