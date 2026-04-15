@@ -13,7 +13,7 @@ import json
 import re
 from pathlib import Path
 
-from audit_core.models import StorageMapEntry, Visualizations
+from audit_core.models import StorageMapEntry, StorageLayoutDiffReport, StorageSlotDiff, Visualizations
 from audit_core.runner import log, run, save_raw, which
 
 PHASE = "1.7.2"
@@ -431,6 +431,179 @@ def _run_soroban_storage_viz(
 
     _log("done")
     return result
+
+
+# ── Storage layout diff ─────────────────────────────────────────────────
+
+
+def _parse_storage_json(raw: dict) -> list[dict]:
+    """Normalise storage layout JSON from forge/solc/hardhat into a list of
+    ``{slot, label, type, offset, contract}`` dicts.
+
+    Accepts the ``storageLayout.storage`` array from ``forge inspect`` or
+    ``solc --storage-layout`` output directly.
+    """
+    entries: list[dict] = []
+
+    # forge inspect / solc output: {"storage": [...], "types": {...}}
+    storage = raw.get("storage") or raw.get("storageLayout", {}).get("storage")
+    if isinstance(storage, list):
+        for item in storage:
+            entries.append({
+                "slot": str(item.get("slot", "")),
+                "label": item.get("label", ""),
+                "type": item.get("type", ""),
+                "offset": int(item.get("offset", 0)),
+                "contract": item.get("contract", item.get("astId", "")),
+            })
+        return entries
+
+    # If the whole dict is a list already (some tools emit just the array)
+    if isinstance(raw, list):
+        for item in raw:
+            entries.append({
+                "slot": str(item.get("slot", "")),
+                "label": item.get("label", ""),
+                "type": item.get("type", ""),
+                "offset": int(item.get("offset", 0)),
+                "contract": item.get("contract", ""),
+            })
+    return entries
+
+
+def diff_storage_layouts(
+    base_layout: dict,
+    head_layout: dict,
+    base_commit: str = "",
+    head_commit: str = "",
+) -> StorageLayoutDiffReport:
+    """Compare two storage layout JSONs and return a diff report.
+
+    Each layout argument should be the decoded JSON from
+    ``forge inspect <Contract> storageLayout`` or equivalent solc output.
+    """
+    base_slots = _parse_storage_json(base_layout)
+    head_slots = _parse_storage_json(head_layout)
+
+    # Index by (slot, offset) for structured comparison
+    base_by_key: dict[tuple[str, int], dict] = {}
+    for s in base_slots:
+        key = (s["slot"], s["offset"])
+        base_by_key[key] = s
+
+    head_by_key: dict[tuple[str, int], dict] = {}
+    for s in head_slots:
+        key = (s["slot"], s["offset"])
+        head_by_key[key] = s
+
+    diffs: list[StorageSlotDiff] = []
+    gap_exhausted: list[str] = []
+    collisions: list[str] = []
+    contracts_seen: set[str] = set()
+
+    all_keys = sorted(set(base_by_key) | set(head_by_key))
+
+    for key in all_keys:
+        slot_str, offset = key
+        b = base_by_key.get(key)
+        h = head_by_key.get(key)
+
+        if b:
+            contracts_seen.add(b.get("contract", ""))
+        if h:
+            contracts_seen.add(h.get("contract", ""))
+
+        if b and not h:
+            diffs.append(StorageSlotDiff(
+                slot=slot_str,
+                contract=b.get("contract", ""),
+                oldLabel=b["label"],
+                newLabel="",
+                oldType=b["type"],
+                newType="",
+                oldOffset=offset,
+                newOffset=0,
+                change="removed",
+                risk="high" if "__gap" not in b["label"] else "medium",
+            ))
+            if "__gap" in b["label"]:
+                gap_exhausted.append(f"slot {slot_str}: gap variable removed")
+
+        elif h and not b:
+            diffs.append(StorageSlotDiff(
+                slot=slot_str,
+                contract=h.get("contract", ""),
+                oldLabel="",
+                newLabel=h["label"],
+                oldType="",
+                newType=h["type"],
+                oldOffset=0,
+                newOffset=offset,
+                change="added",
+                risk="low",
+            ))
+
+        elif b and h:
+            if b["label"] != h["label"] or b["type"] != h["type"]:
+                # Determine change kind
+                if b["type"] != h["type"]:
+                    change = "type-changed"
+                    risk = "critical"
+                elif b["label"] != h["label"]:
+                    change = "renamed"
+                    risk = "low"
+                else:
+                    change = "shifted"
+                    risk = "high"
+
+                diffs.append(StorageSlotDiff(
+                    slot=slot_str,
+                    contract=h.get("contract", b.get("contract", "")),
+                    oldLabel=b["label"],
+                    newLabel=h["label"],
+                    oldType=b["type"],
+                    newType=h["type"],
+                    oldOffset=b.get("offset", offset),
+                    newOffset=h.get("offset", offset),
+                    change=change,
+                    risk=risk,
+                ))
+
+    # Detect new slot collisions — head uses a slot+offset already used by
+    # a different label in base
+    base_label_by_key = {(s["slot"], s["offset"]): s["label"] for s in base_slots}
+    for s in head_slots:
+        key = (s["slot"], s["offset"])
+        old_label = base_label_by_key.get(key, "")
+        if old_label and old_label != s["label"] and old_label != "":
+            collisions.append(
+                f"slot {s['slot']} offset {s['offset']}: "
+                f"{old_label} -> {s['label']}"
+            )
+
+    contracts_compared = sorted(c for c in contracts_seen if c)
+    safe = len(diffs) == 0 and len(collisions) == 0
+
+    notes_parts: list[str] = []
+    if diffs:
+        critical = sum(1 for d in diffs if d.risk == "critical")
+        high = sum(1 for d in diffs if d.risk == "high")
+        notes_parts.append(f"{len(diffs)} diffs ({critical} critical, {high} high)")
+    if collisions:
+        notes_parts.append(f"{len(collisions)} slot collisions")
+    if gap_exhausted:
+        notes_parts.append(f"{len(gap_exhausted)} gap slots consumed")
+
+    return StorageLayoutDiffReport(
+        baseCommit=base_commit,
+        headCommit=head_commit,
+        contractsCompared=contracts_compared,
+        diffs=diffs,
+        gapExhausted=gap_exhausted,
+        newSlotCollisions=collisions,
+        safe=safe,
+        notes="; ".join(notes_parts) if notes_parts else "no changes detected",
+    )
 
 
 # ── orchestrator ────────────────────────────────────────────────────────────

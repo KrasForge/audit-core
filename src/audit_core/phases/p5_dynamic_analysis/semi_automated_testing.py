@@ -363,6 +363,130 @@ def run_handler_scaffolding(
     return scaffolds
 
 
+# ── 5B.1b  Foundry Invariant Harness Generation ────────────────────────
+
+_INVARIANT_HARNESS_TEMPLATE = textwrap.dedent("""\
+    // SPDX-License-Identifier: MIT
+    // Auto-generated Foundry invariant harness for {contract}
+    pragma solidity ^0.8.0;
+
+    import "forge-std/Test.sol";
+    import "forge-std/StdInvariant.sol";
+
+    contract InvariantTest_{safe_name} is StdInvariant, Test {{
+        // ── Target ──
+        // {contract}
+
+        function setUp() public {{
+            // TODO: deploy target contract and configure
+            // targetContract(address(target));
+    {target_selectors}
+        }}
+
+    {invariant_functions}
+    }}
+""")
+
+_INVARIANT_FN_TEMPLATE = textwrap.dedent("""\
+        function invariant_{inv_id}() public view {{
+            // {description}
+            // Category: {category}
+            // Confidence: {confidence}
+            // TODO: implement assertion
+        }}
+""")
+
+
+def generate_invariant_harness(
+    contract_name: str,
+    invariants: list[dict],
+    handler_selectors: list[str] | None = None,
+) -> str:
+    """Generate a Foundry ``InvariantTest`` contract for *contract_name*."""
+    safe_name = _safe_ident(contract_name)
+
+    # Build targetSelectors block
+    selector_lines: list[str] = []
+    if handler_selectors:
+        for sel in handler_selectors[:20]:
+            safe_sel = _safe_ident(sel)
+            selector_lines.append(
+                f"            // targetSelector(FuzzSelector(address(handler), handler.{safe_sel}.selector));"
+            )
+
+    inv_blocks: list[str] = []
+    for inv in invariants:
+        iid = inv.get("id", "") or inv.get("description", "")[:30]
+        inv_blocks.append(_INVARIANT_FN_TEMPLATE.format(
+            inv_id=_safe_ident(iid),
+            description=inv.get("description", ""),
+            category=inv.get("category", "unknown"),
+            confidence=inv.get("confidence", "unknown"),
+        ))
+
+    return _INVARIANT_HARNESS_TEMPLATE.format(
+        contract=contract_name,
+        safe_name=safe_name,
+        target_selectors="\n".join(selector_lines) if selector_lines else "            // (no selectors specified)",
+        invariant_functions="\n".join(inv_blocks) if inv_blocks else "        // (no invariants specified)",
+    )
+
+
+def run_invariant_harness_generation(
+    repo: Path,
+    fingerprint: dict,
+    invariants_json: dict,
+    handler_scaffolds: list[HandlerScaffold],
+    *,
+    output_dir: Path | None = None,
+) -> list[str]:
+    """5B.1b — Generate Foundry invariant test harnesses.
+
+    Reads invariants and handler scaffolds to produce ``InvariantTest``
+    contracts with ``targetContracts`` and ``targetSelectors``.
+
+    Returns a list of file paths to generated harnesses.
+    """
+    _log("generating Foundry invariant harnesses")
+
+    fp = fingerprint or {}
+    if (fp.get("framework") or "").lower() == "soroban":
+        _log("skipping — Soroban repos use proptest, not Foundry invariants")
+        return []
+
+    harness_paths: list[str] = []
+    seen_contracts: set[str] = set()
+
+    for scaffold in handler_scaffolds:
+        contract_name = scaffold.contract
+        if contract_name in seen_contracts:
+            continue
+        seen_contracts.add(contract_name)
+
+        invs = _collect_invariants_for_contract(contract_name, invariants_json)
+        if not invs:
+            continue
+
+        handler_fns = scaffold.functions[:20]
+        code = generate_invariant_harness(contract_name, invs, handler_fns)
+
+        safe_name = _safe_ident(contract_name)
+        filename = f"InvariantTest_{safe_name}.t.sol"
+
+        if output_dir:
+            harness_dir = output_dir / "invariant-harnesses"
+            harness_dir.mkdir(parents=True, exist_ok=True)
+            path = harness_dir / filename
+            path.write_text(code)
+            _log(f"wrote invariant harness: {filename}")
+            harness_paths.append(str(path))
+        else:
+            harness_paths.append(filename)
+
+    _log(f"generated {len(harness_paths)} invariant harnesses")
+    return harness_paths
+
+
 # ── 5B.2  Fuzzing Campaign Orchestration ────────────────────────────────
 
 _DEFAULT_ECHIDNA_CONFIG = {
@@ -1230,6 +1354,13 @@ def run_semi_automated_testing(
         skip_tools=skip_tools,
     )
 
+    # 5B.1b
+    _log("── 5B.1b Foundry Invariant Harness Generation ──")
+    invariant_harnesses = run_invariant_harness_generation(
+        repo, fingerprint, invariants_json, handler_scaffolds,
+        output_dir=output_dir,
+    )
+
     # 5B.2
     _log("── 5B.2 Fuzzing Campaign Orchestration ──")
     fuzz_campaigns = configure_fuzz_campaigns(
@@ -1259,6 +1390,7 @@ def run_semi_automated_testing(
         fuzzCampaigns=fuzz_campaigns,
         adversarialMocks=adversarial_mocks,
         triagedInvariants=triaged,
+        invariantHarnesses=invariant_harnesses,
         aggregatedResults=aggregated,
     )
 

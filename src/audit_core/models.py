@@ -767,7 +767,79 @@ class Visualizations:
         return asdict(self)
 
 
+# ── Storage layout diff (Phase 1.7.2 extension) ───────────────────────────
+
+
+@dataclass
+class StorageSlotDiff:
+    slot: str = ""
+    contract: str = ""
+    oldLabel: str = ""
+    newLabel: str = ""
+    oldType: str = ""
+    newType: str = ""
+    oldOffset: int = 0
+    newOffset: int = 0
+    change: str = ""  # added | removed | type-changed | shifted | renamed
+    risk: str = ""
+
+
+@dataclass
+class StorageLayoutDiffReport:
+    baseCommit: str = ""
+    headCommit: str = ""
+    contractsCompared: list[str] = field(default_factory=list)
+    diffs: list[StorageSlotDiff] = field(default_factory=list)
+    gapExhausted: list[str] = field(default_factory=list)
+    newSlotCollisions: list[str] = field(default_factory=list)
+    safe: bool = True
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── ERC compliance matrix (Phase 1 extension) ─────────────────────────────
+
+
+@dataclass
+class ErcComplianceCheck:
+    checkId: str = ""
+    ercStandard: str = ""
+    requirement: str = ""
+    contract: str = ""
+    function: str = ""
+    status: str = ""  # pass | fail | warning | not-applicable
+    detail: str = ""
+    severity: str = ""
+
+
+@dataclass
+class ErcComplianceMatrix:
+    detectedStandards: list[str] = field(default_factory=list)
+    checks: list[ErcComplianceCheck] = field(default_factory=list)
+    passCount: int = 0
+    failCount: int = 0
+    warningCount: int = 0
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
 # ── graph-analysis.json ────────────────────────────────────────────────────
+
+
+@dataclass
+class CentralityScore:
+    """Centrality metrics for a single function/contract node."""
+    node: str = ""
+    inDegree: int = 0
+    outDegree: int = 0
+    degreeCentrality: float = 0.0
+    betweenness: float = 0.0
+    rank: int = 0
+    classification: str = ""  # hub | authority | bridge | peripheral
 
 
 @dataclass
@@ -832,6 +904,7 @@ class CallGraphFacts:
     reachability: list[ReachabilityEntry] = field(default_factory=list)
     crossContractChains: list[CrossContractChain] = field(default_factory=list)
     criticalPathDepth: int = 0
+    centralityScores: list[CentralityScore] = field(default_factory=list)
 
 
 @dataclass
@@ -1574,6 +1647,36 @@ class Triage:
         return asdict(self)
 
 
+# ── Known-exploit pattern matcher (Phase 3.2 extension) ──────────────────
+
+
+@dataclass
+class KnownExploitMatch:
+    matchId: str = ""
+    exploitName: str = ""
+    exploitDate: str = ""
+    protocol: str = ""
+    lossUsd: str = ""
+    bugClass: str = ""
+    pattern: str = ""
+    matchedArtifact: str = ""
+    matchedDetail: str = ""
+    confidence: str = ""  # high | medium | low
+    reference: str = ""
+    notes: str = ""
+
+
+@dataclass
+class KnownExploitReport:
+    matches: list[KnownExploitMatch] = field(default_factory=list)
+    patternsChecked: int = 0
+    highConfidenceCount: int = 0
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
 # ── Phase 5A — Automated Test Prep ───────────────────────────────────────
 
 
@@ -1660,6 +1763,7 @@ class SuiteWorkspace:
     fuzzCampaigns: list[FuzzCampaign] = field(default_factory=list)
     adversarialMocks: list[AdversarialMock] = field(default_factory=list)
     triagedInvariants: list[TriagedInvariant] = field(default_factory=list)
+    invariantHarnesses: list[str] = field(default_factory=list)
     aggregatedResults: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
@@ -1796,11 +1900,26 @@ class ValidatedCandidate:
 
 
 @dataclass
+class TenderlySimulationResult:
+    candidateId: str = ""
+    simulationUrl: str = ""
+    success: bool = False
+    gasUsed: int = 0
+    assetChanges: list[dict] = field(default_factory=list)
+    stateDiff: list[dict] = field(default_factory=list)
+    errorMessage: str = ""
+    notes: str = ""
+
+
+@dataclass
 class ExploitValidation:
     redTeamChecklists: list[RedTeamChecklist] = field(default_factory=list)
     compilationResults: list[CompilationResult] = field(default_factory=list)
     incentiveScreens: list[IncentiveScreen] = field(default_factory=list)
     validatedCandidates: list[ValidatedCandidate] = field(default_factory=list)
+    tenderlySimulations: list[TenderlySimulationResult] = field(
+        default_factory=list
+    )
 
     def to_dict(self) -> dict:
         return asdict(self)

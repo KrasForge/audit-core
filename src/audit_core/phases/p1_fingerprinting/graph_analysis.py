@@ -21,6 +21,7 @@ from audit_core.models import (
     CallGraphEntryPoint,
     CallGraphFacts,
     CallGraphSink,
+    CentralityScore,
     CfgFact,
     ContractReachability,
     CrossContractChain,
@@ -284,6 +285,116 @@ def compute_degrees(
     return {n: (in_deg.get(n, 0), out_deg.get(n, 0)) for n in all_nodes}
 
 
+def compute_centrality_scores(
+    adj: dict[str, list[str]],
+) -> list[CentralityScore]:
+    """Compute degree centrality and approximate betweenness for all nodes.
+
+    Betweenness is approximated via BFS-based shortest-path counting from
+    every node (Brandes algorithm, unweighted).  For very large graphs
+    (>500 nodes) only a random sample of sources is used.
+    """
+    degrees = compute_degrees(adj)
+    n = len(degrees)
+    if n == 0:
+        return []
+
+    # Build reverse adjacency for undirected-style BFS (betweenness uses
+    # the directed graph as-is).
+    reverse_adj: dict[str, list[str]] = defaultdict(list)
+    for src, targets in adj.items():
+        for tgt in targets:
+            reverse_adj[tgt].append(src)
+
+    # ── Brandes betweenness (directed, unweighted) ─────────────────────
+    betweenness: dict[str, float] = {node: 0.0 for node in degrees}
+    all_nodes = sorted(degrees.keys())
+
+    # Sample sources for large graphs to keep runtime manageable
+    import random
+    sources = all_nodes
+    if len(all_nodes) > 500:
+        sources = random.sample(all_nodes, min(200, len(all_nodes)))
+
+    from collections import deque
+
+    for s in sources:
+        # BFS from s
+        stack: list[str] = []
+        pred: dict[str, list[str]] = {node: [] for node in all_nodes}
+        sigma: dict[str, int] = {node: 0 for node in all_nodes}
+        sigma[s] = 1
+        dist: dict[str, int] = {node: -1 for node in all_nodes}
+        dist[s] = 0
+        queue: deque[str] = deque([s])
+
+        while queue:
+            v = queue.popleft()
+            stack.append(v)
+            for w in adj.get(v, []):
+                if dist[w] < 0:
+                    dist[w] = dist[v] + 1
+                    queue.append(w)
+                if dist[w] == dist[v] + 1:
+                    sigma[w] += sigma[v]
+                    pred[w].append(v)
+
+        delta: dict[str, float] = {node: 0.0 for node in all_nodes}
+        while stack:
+            w = stack.pop()
+            for v in pred[w]:
+                if sigma[w] > 0:
+                    delta[v] += (sigma[v] / sigma[w]) * (1 + delta[w])
+            if w != s:
+                betweenness[w] += delta[w]
+
+    # Normalize betweenness
+    if n > 2:
+        norm = 1.0 / ((n - 1) * (n - 2))
+    else:
+        norm = 1.0
+    # If we sampled, scale up
+    if len(sources) < len(all_nodes):
+        norm *= len(all_nodes) / len(sources)
+    for node in betweenness:
+        betweenness[node] *= norm
+
+    # ── Build CentralityScore list ─────────────────────────────────────
+    max_degree = max((fi + fo for fi, fo in degrees.values()), default=1) or 1
+    scores: list[CentralityScore] = []
+    for node in sorted(degrees.keys()):
+        fi, fo = degrees[node]
+        dc = (fi + fo) / max_degree
+        bw = betweenness.get(node, 0.0)
+
+        # Classification
+        if fi >= _FAN_IN_THRESHOLD and fo >= _FAN_OUT_THRESHOLD:
+            classification = "hub"
+        elif fi >= _FAN_IN_THRESHOLD:
+            classification = "authority"
+        elif bw > 0.1:
+            classification = "bridge"
+        else:
+            classification = "peripheral"
+
+        scores.append(CentralityScore(
+            node=node,
+            inDegree=fi,
+            outDegree=fo,
+            degreeCentrality=round(dc, 4),
+            betweenness=round(bw, 6),
+            rank=0,
+            classification=classification,
+        ))
+
+    # Assign ranks by combined score (degree + betweenness)
+    scores.sort(key=lambda s: s.degreeCentrality + s.betweenness, reverse=True)
+    for i, sc in enumerate(scores):
+        sc.rank = i + 1
+
+    return scores
+
+
 def tarjan_scc(adj: dict[str, list[str]]) -> list[list[str]]:
     """Tarjan's SCC algorithm. Returns SCCs with >1 node or self-loops."""
     index_counter = [0]
@@ -542,6 +653,9 @@ def extract_call_graph_facts(
     # Critical path depth
     crit_depth = longest_path_dag(adj)
 
+    # Centrality scoring
+    centrality = compute_centrality_scores(adj)
+
     return CallGraphFacts(
         entryPoints=entry_points,
         sinks=sinks,
@@ -551,6 +665,7 @@ def extract_call_graph_facts(
         reachability=reachability,
         crossContractChains=cross_chains,
         criticalPathDepth=crit_depth,
+        centralityScores=centrality,
     )
 
 

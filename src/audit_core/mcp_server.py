@@ -522,6 +522,60 @@ async def storage_layout_viz(
 
 
 @mcp.tool()
+async def storage_layout_diff(
+    repo: str,
+    base_layout_json: str,
+    head_layout_json: str,
+    base_commit: str = "",
+    head_commit: str = "",
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 1.7.2 extension — Diff two storage layout JSONs for upgrade safety.
+
+    Pass the JSON output of ``forge inspect <Contract> storageLayout``
+    (or solc ``--storage-layout``) for both a base and head revision.
+    """
+    import json as _json
+
+    from audit_core.phases.p1_fingerprinting.storage_layout_viz import (
+        diff_storage_layouts,
+    )
+
+    base = _json.loads(base_layout_json)
+    head = _json.loads(head_layout_json)
+    r, o = _resolve(repo, output_dir)
+    p1 = o / "p1_fingerprinting"
+    result = diff_storage_layouts(base, head, base_commit, head_commit)
+    return await _write_and_return(
+        p1 / "storage-layout-diff.json", result.to_dict(), ctx,
+    )
+
+
+@mcp.tool()
+async def erc_compliance(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 1 extension — ERC compliance matrix.
+
+    Scans Solidity sources for known ERC standard compliance issues
+    (ERC-4626 rounding, ERC-2612 replay, ERC-4337 validation, ERC-1155 batch).
+    """
+    from audit_core.phases.p1_fingerprinting.erc_compliance import (
+        run_erc_compliance,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p1 = o / "p1_fingerprinting"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    result = run_erc_compliance(r, scope, fp, output_dir=p1)
+    return await _write_and_return(p1 / "erc-compliance.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
 async def bytecode_arch_viz(
     repo: str,
     output_dir: str | None = None,
@@ -1231,6 +1285,38 @@ async def triage_workflow(
     triage_result = run_triage_output(triage_dict, output_dir=p3)
 
     return await _write_and_return(p3 / "triage.json", triage_result.to_dict(), ctx)
+
+
+@mcp.tool()
+async def known_exploit_matching(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 3.2 extension — Match pipeline artifacts against known historical DeFi exploits.
+
+    Cross-references attack surface, triage, composability, and value-flow
+    artifacts against a curated database of exploit patterns (Euler, Curve,
+    Nomad, Wormhole, etc.).
+    """
+    from audit_core.phases.p3_automated_triage.known_exploit_matcher import (
+        run_known_exploit_matching,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p3 = o / "p3_automated_triage"
+    triage = _upstream(o, "p3_automated_triage", "triage.json")
+    atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
+    comp = _upstream(o, "p1_fingerprinting", "composability-assumptions.json")
+    vf = _upstream(o, "p1_fingerprinting", "value-flow.json")
+    ga = _upstream(o, "p1_fingerprinting", "graph-analysis.json")
+    result = run_known_exploit_matching(
+        triage, atk, composability=comp, value_flow=vf,
+        graph_analysis_data=ga, output_dir=p3,
+    )
+    return await _write_and_return(
+        p3 / "known-exploit-matches.json", result.to_dict(), ctx,
+    )
 
 
 @mcp.tool()
