@@ -804,3 +804,85 @@ def run_state_machine_analysis(
 
     _log("done")
     return report
+
+
+# ── Post-triage synthesis ──────────────────────────────────────────────────
+
+
+def correlate_state_machine_risks_with_triage(
+    state_machine: dict,
+    triage: dict,
+) -> list[dict]:
+    """Cross-reference state machine risks with confirmed triage leads.
+
+    For each ``StateMachineRisk`` with severity != "low", check whether any
+    confirmed lead references the same contract (by name or file stem).  A
+    risk with an adjacent confirmed lead means an unguarded / badly-guarded
+    transition is concretely reachable via an already-flagged code path.
+
+    Returns a list sorted by severity then match count, descending::
+
+        {
+            "category": str, "severity": str,
+            "contract": str, "function": str,
+            "fromState": str, "toState": str,
+            "description": str,
+            "matchingFindings": [{"detector": str, "file": str, "line": int}]
+        }
+    """
+    risks: list[dict] = state_machine.get("risks", [])
+    confirmed: list[dict] = triage.get("confirmedLeads", [])
+
+    _SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+
+    results: list[dict] = []
+    for risk in risks:
+        if risk.get("severity", "low") == "low":
+            continue
+
+        contract = risk.get("contract", "").lower()
+        function = risk.get("function", "").lower()
+
+        matching: list[dict] = []
+        for lead in confirmed:
+            lead_file = lead.get("file", "").replace("\\", "/").lower()
+            lead_text = " ".join([
+                lead_file,
+                lead.get("reason", ""),
+                lead.get("detector", ""),
+            ]).lower()
+
+            # Match: contract name in file path, or function keyword in reason
+            file_stem = lead_file.split("/")[-1].replace(".sol", "").replace(".rs", "")
+            contract_match = contract and (
+                contract in lead_file or file_stem == contract
+            )
+            func_tokens = {w for w in function.split() if len(w) > 3}
+            func_match = func_tokens and any(t in lead_text for t in func_tokens)
+
+            if contract_match or func_match:
+                matching.append({
+                    "detector": lead.get("detector", ""),
+                    "file": lead.get("file", ""),
+                    "line": lead.get("line", 0),
+                })
+
+        if matching:
+            results.append({
+                "category": risk.get("category", ""),
+                "severity": risk.get("severity", ""),
+                "contract": risk.get("contract", ""),
+                "function": risk.get("function", ""),
+                "fromState": risk.get("fromState", ""),
+                "toState": risk.get("toState", ""),
+                "description": risk.get("description", ""),
+                "matchingFindings": matching,
+            })
+
+    results.sort(
+        key=lambda e: (
+            _SEVERITY_ORDER.get(e["severity"], 9),
+            -len(e["matchingFindings"]),
+        )
+    )
+    return results

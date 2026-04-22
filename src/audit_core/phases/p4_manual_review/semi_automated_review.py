@@ -437,25 +437,63 @@ def aggregate_coverage_gaps(
     attack_surface: dict | None = None,
     review_prep: dict | None = None,
     coverage_analysis: dict | None = None,
+    phase3_synthesis: dict | None = None,
 ) -> CoverageGapAgg:
-    """4B.4 — Aggregate blind spots from all prior phases."""
+    """4B.4 — Aggregate blind spots from all prior phases.
+
+    When *phase3_synthesis* is provided it is preferred over raw *triage*:
+    - ``unresolvedSuspicious`` is populated from synthesis priority-queue
+      entries that received no boost (i.e. no confirmed lead backing).
+    - ``untestedRiskClusters`` is populated from synthesis
+      ``uncoveredRiskClusters`` (already cross-referenced) rather than
+      the raw threat-model cluster list.
+    - ``synthesisBlindSpots`` is populated from ``uncoveredRiskClusters``
+      and ``unvalidatedHypotheses`` (audit dead zones).
+    """
     gaps = CoverageGapAgg()
 
-    # Unresolved suspicious items from Phase 3 (sorted by confidence desc)
-    suspicious = list((triage or {}).get("suspicious", []))
-    suspicious.sort(key=lambda x: x.get("confidence", 0) if isinstance(x, dict) else 0, reverse=True)
-    for item in suspicious:
-        label = item.get("title", item.get("detector", str(item)))
-        if isinstance(label, str):
-            cat = item.get("category", "")
-            if cat:
-                label = f"{label} [{cat}]"
-            gaps.unresolvedSuspicious.append(label)
+    syn = phase3_synthesis or {}
 
-    # Risk clusters with no matching findings
-    for cluster in (threat_model or {}).get("riskClusters", []):
-        name = cluster.get("name", str(cluster)) if isinstance(cluster, dict) else str(cluster)
-        gaps.untestedRiskClusters.append(name)
+    if syn:
+        # Unresolved: priority-queue entries with no confirmed-lead boost
+        for entry in syn.get("reviewPriorityQueue", []):
+            if not entry.get("boostReasons"):
+                ep = entry.get("entryPoint", "")
+                ac = entry.get("accessControl", "")
+                label = f"{ep} [{ac}]" if ac else ep
+                if label:
+                    gaps.unresolvedSuspicious.append(label)
+
+        # Untested clusters: synthesis already filtered to zero-coverage ones
+        for name in syn.get("uncoveredRiskClusters", []):
+            if isinstance(name, str) and name:
+                gaps.untestedRiskClusters.append(name)
+
+        # Synthesis blind spots = uncovered clusters + unvalidated hypotheses
+        seen_blindspots: set[str] = set(gaps.untestedRiskClusters)
+        for hypo in syn.get("unvalidatedHypotheses", []):
+            if not isinstance(hypo, dict):
+                continue
+            rc = hypo.get("riskCluster", "") or hypo.get("hypothesis", "")
+            if rc and rc not in seen_blindspots:
+                seen_blindspots.add(rc)
+                gaps.synthesisBlindSpots.append(rc)
+    else:
+        # Fallback: raw triage
+        suspicious = list((triage or {}).get("suspicious", []))
+        suspicious.sort(key=lambda x: x.get("confidence", 0) if isinstance(x, dict) else 0, reverse=True)
+        for item in suspicious:
+            label = item.get("title", item.get("detector", str(item)))
+            if isinstance(label, str):
+                cat = item.get("category", "")
+                if cat:
+                    label = f"{label} [{cat}]"
+                gaps.unresolvedSuspicious.append(label)
+
+        # Risk clusters with no matching findings
+        for cluster in (threat_model or {}).get("riskClusters", []):
+            name = cluster.get("name", str(cluster)) if isinstance(cluster, dict) else str(cluster)
+            gaps.untestedRiskClusters.append(name)
 
     # Zero-coverage functions from Phase 3.3
     for fn in (coverage_analysis or {}).get("zeroCoverageFunctions", []):
@@ -596,8 +634,21 @@ def _infer_relevant_objectives(
     contract_name: str,
     threat_model: dict | None,
     triage: dict | None,
+    phase3_synthesis: dict | None = None,
 ) -> set[int]:
-    """Return the set of objective numbers relevant to *contract_name*."""
+    """Return the set of objective numbers relevant to *contract_name*.
+
+    When *phase3_synthesis* is provided it is used instead of raw *triage*
+    to source per-contract findings and category signals:
+    - ``custodyLeadCrossRef`` replaces ``triage.confirmedLeads`` — each
+      finding's detector name and reason text are scanned for category
+      keywords.
+    - ``reviewPriorityQueue`` entries whose ``entryPoint`` matches the
+      contract name contribute via their ``accessControl`` and
+      ``boostReasons`` text.
+    - ``unvalidatedHypotheses`` whose ``riskCluster`` mentions the contract
+      flag objectives that have no tool coverage yet (dead zones).
+    """
     relevant: set[int] = set()
 
     # From threat-model risk clusters
@@ -627,29 +678,74 @@ def _infer_relevant_objectives(
             if cat_key in desc:
                 relevant.update(obj_set)
 
-    # From Phase 3 triage confirmed leads with DASP categories
-    for lead in (triage or {}).get("confirmedLeads", []):
-        if not isinstance(lead, dict):
-            continue
-        file_field = lead.get("file", "")
-        if contract_name.lower() not in file_field.lower():
-            continue
-        category = lead.get("category", "").lower()
-        for cat_key, obj_set in _CATEGORY_TO_OBJECTIVES.items():
-            if cat_key in category:
-                relevant.update(obj_set)
+    syn = phase3_synthesis or {}
 
-    # From Phase 3 suspicious items with categories
-    for item in (triage or {}).get("suspicious", []):
-        if not isinstance(item, dict):
-            continue
-        file_field = item.get("file", "")
-        if contract_name.lower() not in file_field.lower():
-            continue
-        category = item.get("category", "").lower()
-        for cat_key, obj_set in _CATEGORY_TO_OBJECTIVES.items():
-            if cat_key in category:
-                relevant.update(obj_set)
+    if syn:
+        cn_lower = contract_name.lower()
+
+        # From synthesis custodyLeadCrossRef — confirmed leads in custody files
+        for entry in syn.get("custodyLeadCrossRef", []):
+            if not isinstance(entry, dict):
+                continue
+            if cn_lower not in entry.get("file", "").lower():
+                continue
+            for finding in entry.get("findings", []):
+                text = (
+                    finding.get("detector", "") + " " +
+                    finding.get("reason", "")
+                ).lower()
+                for cat_key, obj_set in _CATEGORY_TO_OBJECTIVES.items():
+                    if cat_key in text:
+                        relevant.update(obj_set)
+
+        # From synthesis reviewPriorityQueue — entry points for this contract
+        for entry in syn.get("reviewPriorityQueue", []):
+            ep = entry.get("entryPoint", "").lower()
+            # entryPoint may be "Contract.function" or a file path
+            if cn_lower not in ep:
+                continue
+            text = (
+                entry.get("accessControl", "") + " " +
+                " ".join(entry.get("boostReasons", []))
+            ).lower()
+            for cat_key, obj_set in _CATEGORY_TO_OBJECTIVES.items():
+                if cat_key in text:
+                    relevant.update(obj_set)
+
+        # From synthesis unvalidatedHypotheses — dead zones mentioning contract
+        for hypo in syn.get("unvalidatedHypotheses", []):
+            if not isinstance(hypo, dict):
+                continue
+            rc = (hypo.get("riskCluster", "") + " " + hypo.get("hypothesis", "")).lower()
+            if cn_lower not in rc:
+                continue
+            for cat_key, obj_set in _CATEGORY_TO_OBJECTIVES.items():
+                if cat_key in rc:
+                    relevant.update(obj_set)
+    else:
+        # Fallback: raw triage confirmed leads with DASP categories
+        for lead in (triage or {}).get("confirmedLeads", []):
+            if not isinstance(lead, dict):
+                continue
+            file_field = lead.get("file", "")
+            if contract_name.lower() not in file_field.lower():
+                continue
+            category = lead.get("category", "").lower()
+            for cat_key, obj_set in _CATEGORY_TO_OBJECTIVES.items():
+                if cat_key in category:
+                    relevant.update(obj_set)
+
+        # From Phase 3 suspicious items with categories
+        for item in (triage or {}).get("suspicious", []):
+            if not isinstance(item, dict):
+                continue
+            file_field = item.get("file", "")
+            if contract_name.lower() not in file_field.lower():
+                continue
+            category = item.get("category", "").lower()
+            for cat_key, obj_set in _CATEGORY_TO_OBJECTIVES.items():
+                if cat_key in category:
+                    relevant.update(obj_set)
 
     return relevant
 
@@ -659,14 +755,27 @@ def generate_attack_checklist(
     threat_model: dict | None = None,
     target_profile: dict | None = None,
     triage: dict | None = None,
+    phase3_synthesis: dict | None = None,
 ) -> list[AttackChecklistItem]:
-    """4B.6 — Generate 12-objective × topRiskContracts checklist."""
-    top_contracts = (attack_surface or {}).get("topRiskContracts", [])
+    """4B.6 — Generate 12-objective × topRiskContracts checklist.
+
+    When *phase3_synthesis* is provided ``_infer_relevant_objectives`` reads
+    synthesis signals (custodyLeadCrossRef, reviewPriorityQueue,
+    unvalidatedHypotheses) instead of raw triage leads.
+    """
+    _atk = attack_surface or {}
+    top_contracts = _atk.get("topRiskContracts") or _atk.get("attackSurface") or []
     checklist: list[AttackChecklistItem] = []
 
     for contract in top_contracts:
-        name = contract.get("name", str(contract)) if isinstance(contract, dict) else str(contract)
-        relevant_objs = _infer_relevant_objectives(name, threat_model, triage)
+        # Support both {name:...} and {target:...} shapes
+        if isinstance(contract, dict):
+            name = contract.get("name") or contract.get("target") or str(contract)
+        else:
+            name = str(contract)
+        relevant_objs = _infer_relevant_objectives(
+            name, threat_model, triage, phase3_synthesis=phase3_synthesis,
+        )
         for obj_num, obj_label in _OBJECTIVES:
             checklist.append(AttackChecklistItem(
                 contract=name,
@@ -1311,6 +1420,7 @@ def run_semi_automated_review(
     skip_tools: bool = False,
     fingerprint: dict | None = None,
     code_scan: dict | None = None,
+    phase3_synthesis: dict | None = None,
 ) -> ReviewWorkspace:
     """Phase 4B — Semi-Automated Review → ReviewWorkspace.
 
@@ -1351,6 +1461,7 @@ def run_semi_automated_review(
         attack_surface=attack_surface,
         review_prep=review_prep,
         coverage_analysis=coverage_analysis,
+        phase3_synthesis=phase3_synthesis,
     )
 
     # 4B.5
@@ -1364,6 +1475,7 @@ def run_semi_automated_review(
         threat_model=threat_model,
         target_profile=target_profile,
         triage=triage,
+        phase3_synthesis=phase3_synthesis,
     )
 
     # 4B.7

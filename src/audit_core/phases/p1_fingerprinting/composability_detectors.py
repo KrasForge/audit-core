@@ -243,3 +243,160 @@ def _count_by(
         val = getattr(item, attr, "")
         counts[val] = counts.get(val, 0) + 1
     return counts
+
+
+# ---------------------------------------------------------------------------
+# Analysis helpers — post-processing of composability/token/read-only data
+# ---------------------------------------------------------------------------
+
+
+def find_manipulation_sensitive_arithmetic(
+    composability: dict,
+    value_flow: dict,
+) -> list[dict]:
+    """Return return-value assumptions where arithmetic/control-flow handling
+    is present in files that also hold direct custody of funds.
+
+    Entries are sorted by risk descending (high before medium).  Each entry::
+
+        {
+            "file": str, "line": int, "externalCall": str,
+            "returnHandling": str, "risk": str, "note": str,
+            "custodyConfirmed": bool
+        }
+    """
+    _SENSITIVE = {"arithmetic", "control-flow"}
+    _RISKY = {"medium", "high"}
+    assumptions: list[dict] = composability.get("returnValueAssumptions", [])
+    custody_files: set[str] = set(
+        value_flow.get("valueCustody", {}).get("direct", [])
+    )
+
+    filtered: list[dict] = []
+    for entry in assumptions:
+        if entry.get("returnHandling") in _SENSITIVE and entry.get("risk") in _RISKY:
+            f = entry.get("file", "")
+            in_custody = any(f.endswith(c) or c.endswith(f) for c in custody_files)
+            filtered.append({
+                "file": f,
+                "line": entry.get("line", 0),
+                "externalCall": entry.get("externalCall", ""),
+                "returnHandling": entry.get("returnHandling", ""),
+                "risk": entry.get("risk", ""),
+                "note": entry.get("note", ""),
+                "custodyConfirmed": in_custody,
+            })
+
+    _RISK_ORDER = {"high": 0, "medium": 1, "low": 2}
+    filtered.sort(
+        key=lambda e: (_RISK_ORDER.get(e["risk"], 9), not e["custodyConfirmed"])
+    )
+    return filtered
+
+
+def find_token_compatibility_gaps(
+    token_compat: dict,
+    value_flow: dict,
+) -> list[dict]:
+    """Return token-compatibility matrix entries with unsafe dangerous properties.
+
+    Dangerous properties are those with direct exploit history:
+    ``feeOnTransfer``, ``rebasing``, ``erc777Callback``.
+
+    Each entry::
+
+        {
+            "function": str, "file": str,
+            "dangerousProperties": [str],
+            "inCustody": bool
+        }
+    """
+    _DANGEROUS = ("feeOnTransfer", "rebasing", "erc777Callback")
+    matrix: list[dict] = token_compat.get("tokenCompatibilityMatrix", [])
+    custody_files: set[str] = set(
+        value_flow.get("valueCustody", {}).get("direct", [])
+    )
+
+    results: list[dict] = []
+    for entry in matrix:
+        dangerous: list[str] = []
+        for prop in _DANGEROUS:
+            prop_data = entry.get(prop, {})
+            if isinstance(prop_data, dict) and not prop_data.get("safe", True):
+                dangerous.append(prop)
+        if not dangerous:
+            continue
+        f = entry.get("file", "")
+        in_custody = any(f.endswith(c) or c.endswith(f) for c in custody_files)
+        results.append({
+            "function": entry.get("function", ""),
+            "file": f,
+            "dangerousProperties": dangerous,
+            "inCustody": in_custody,
+        })
+
+    return results
+
+
+def score_ro_reentrancy_exposure(
+    ro_reentrancy: dict,
+    attack_surface: dict,
+) -> list[dict]:
+    """Cross-reference read-only reentrancy surfaces against risky dependencies.
+
+    Dependencies historically vulnerable to read-only reentrancy (Curve,
+    Balancer, Uniswap V3 via callbacks) elevate risk of in-scope view
+    functions that read from shared storage slots.
+
+    Each entry::
+
+        {
+            "viewFunction": str, "readsSlots": [str],
+            "hasExternalDepMatch": bool,
+            "matchedDeps": [str],
+            "riskScore": "critical" | "high" | "medium"
+        }
+    """
+    _RO_RE_KEYWORDS = frozenset({
+        "read-only reentrancy", "virtual price", "reentrancy",
+    })
+    _HIGH_RISK_DEP_PREFIXES = frozenset({"curve", "balancer", "uniswap"})
+
+    view_entries: list[dict] = ro_reentrancy.get("readOnlyReentrancy", [])
+    deps: list[dict] = attack_surface.get("dependencies", [])
+
+    # Find deps with read-only reentrancy / virtual price bug families
+    risky_dep_names: list[str] = []
+    for dep in deps:
+        dep_name = dep.get("name", "")
+        bug_families: list[str] = [bf.lower() for bf in dep.get("bugFamilies", [])]
+        has_ror = any(
+            any(kw in bf for kw in _RO_RE_KEYWORDS)
+            for bf in bug_families
+        )
+        first_word = dep_name.lower().split()[0] if dep_name.strip() else ""
+        is_high_risk = first_word in _HIGH_RISK_DEP_PREFIXES
+        if has_ror or is_high_risk:
+            risky_dep_names.append(dep_name)
+
+    _RISK_ORDER = {"critical": 0, "high": 1, "medium": 2}
+    results: list[dict] = []
+    for entry in view_entries:
+        func = entry.get("viewFunction", "")
+        slots = entry.get("readsSlots", [])
+        has_match = bool(risky_dep_names)
+        if has_match:
+            risk = "critical" if len(risky_dep_names) >= 2 else "high"
+        else:
+            risk = "medium"
+
+        results.append({
+            "viewFunction": func,
+            "readsSlots": slots,
+            "hasExternalDepMatch": has_match,
+            "matchedDeps": risky_dep_names,
+            "riskScore": risk,
+        })
+
+    results.sort(key=lambda e: _RISK_ORDER.get(e["riskScore"], 9))
+    return results

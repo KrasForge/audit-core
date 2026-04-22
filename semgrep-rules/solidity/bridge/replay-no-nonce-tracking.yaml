@@ -1,0 +1,102 @@
+rules:
+  # ── F-003 pattern: bridge receive with no replay protection ──────────
+  #
+  # A bridge receive/relay function accepts an external identifier
+  # (nonce, externalId, messageId, txHash …) but never writes it to a
+  # "processed" mapping.  Without tracking, the same withdrawal can be
+  # replayed indefinitely.
+  #
+  # Real-world example (Whitechain Bridge receiveTokens):
+  #   function receiveTokens(..., uint externalId, ...) external onlyRole(RELAYER_ROLE) {
+  #       // externalId is used in event but never recorded as processed
+  #       _executeTokenTransfer(fromToken, toAddress, amount, ...);
+  #   }
+  #
+  # Bug-class: 11.1 — Missing replay / nonce protection
+
+  - id: bridge-receive-no-nonce-write
+    patterns:
+      - pattern: |
+          function $FUNC(..., uint256 $EXT_ID, ...) ... {
+              ...
+          }
+      - metavariable-regex:
+          metavariable: $FUNC
+          regex: ^(receive|relay|handle|execute|process|claim|withdraw|bridge|unlock)\w*$
+      - metavariable-regex:
+          metavariable: $EXT_ID
+          regex: ^(externalId|nonce|messageId|txHash|withdrawalId|transferId|requestId|batchId)$
+      - pattern-not: |
+          function $FUNC(..., uint256 $EXT_ID, ...) ... {
+              ...
+              $MAPPING[$EXT_ID] = ...;
+              ...
+          }
+      - pattern-not: |
+          function $FUNC(..., uint256 $EXT_ID, ...) ... {
+              ...
+              require(!$MAPPING[$EXT_ID], ...);
+              ...
+          }
+      - pattern-not: |
+          function $FUNC(..., uint256 $EXT_ID, ...) ... {
+              ...
+              if ($MAPPING[$EXT_ID]) revert ...;
+              ...
+          }
+    message: >-
+      Bridge/relay function `$FUNC` accepts `$EXT_ID` but never records
+      it in a processed-nonce mapping.  Without replay tracking, the
+      same external transaction can be relayed multiple times, draining
+      bridge funds.
+      [bug-class 11.1]
+    languages: [solidity]
+    severity: ERROR
+    metadata:
+      category: security
+      subcategory: bridge
+      bug-class: "11.1"
+      confidence: HIGH
+
+  - id: bridge-receive-no-bytes32-nonce-write
+    patterns:
+      - pattern: |
+          function $FUNC(..., bytes32 $EXT_ID, ...) ... {
+              ...
+          }
+      - metavariable-regex:
+          metavariable: $FUNC
+          regex: ^(receive|relay|handle|execute|process|claim|withdraw|bridge|unlock)\w*$
+      - metavariable-regex:
+          metavariable: $EXT_ID
+          regex: ^(externalId|nonce|messageId|txHash|guid|messageGuid|withdrawalId|transferId)$
+      - pattern-not: |
+          function $FUNC(..., bytes32 $EXT_ID, ...) ... {
+              ...
+              $MAPPING[$EXT_ID] = ...;
+              ...
+          }
+      - pattern-not: |
+          function $FUNC(..., bytes32 $EXT_ID, ...) ... {
+              ...
+              require(!$MAPPING[$EXT_ID], ...);
+              ...
+          }
+      - pattern-not: |
+          function $FUNC(..., bytes32 $EXT_ID, ...) ... {
+              ...
+              if ($MAPPING[$EXT_ID]) revert ...;
+              ...
+          }
+    message: >-
+      Bridge/relay function `$FUNC` accepts `$EXT_ID` (bytes32) but
+      never records it as processed.  Without replay tracking, the
+      same message can be delivered multiple times.
+      [bug-class 11.1]
+    languages: [solidity]
+    severity: ERROR
+    metadata:
+      category: security
+      subcategory: bridge
+      bug-class: "11.1"
+      confidence: HIGH

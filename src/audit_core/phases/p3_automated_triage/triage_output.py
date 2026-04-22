@@ -371,3 +371,208 @@ def run_triage_output(
         save_raw(output_dir, "triage-validation-warnings", "\n".join(warnings))
 
     return result
+
+
+# ── phase 3 synthesis ──────────────────────────────────────────────────────
+
+def run_phase3_synthesis(
+    triage: dict,
+    static_analysis: dict,
+    known_exploits: dict,
+    coverage_analysis: dict,
+    threat_model: dict,
+    invariants: dict,
+    value_flow: dict,
+    *,
+    graph_analysis: dict | None = None,
+    output_dir: Path | None = None,
+) -> dict:
+    """Phase 3 synthesis — consolidate all Phase 3 artifacts into one JSON.
+
+    Aggregates results from every cross-artifact synthesis helper into a
+    single ``phase3-synthesis.json`` consumed by Phase 4+.  Mirrors the role
+    that ``threat-model.json`` plays at the end of Phase 2.
+
+    Parameters
+    ----------
+    triage:
+        ``triage.json`` artifact (Phase 3.2.4 output).
+    static_analysis:
+        ``static-analysis.json`` artifact.
+    known_exploits:
+        ``known-exploit-matches.json`` artifact.
+    coverage_analysis:
+        ``coverage-analysis.json`` artifact.
+    threat_model:
+        ``threat-model.json`` from Phase 2 (used for cross-referencing).
+    invariants:
+        ``invariants.json`` from Phase 2.
+    value_flow:
+        ``value-flow.json`` from Phase 1.
+    graph_analysis:
+        Optional ``graph-analysis.json`` from Phase 1.
+    output_dir:
+        Directory to write ``phase3-synthesis.json`` (and a summary md).
+
+    Returns
+    -------
+    dict
+        The full Phase 3 synthesis artifact.
+    """
+    import json
+    import datetime
+
+    _log("starting phase 3 synthesis")
+
+    # ── cross_referencing helpers ────────────────────────────────────
+    from audit_core.phases.p3_automated_triage.cross_referencing import (
+        cross_ref_custody_with_triage,
+        find_invariants_threatened_by_triage,
+        find_uncovered_risk_clusters,
+        score_attack_tree_leaf_coverage,
+        synthesize_review_priority_queue,
+        find_unvalidated_hypotheses,
+        correlate_spec_drift_with_triage,
+        build_audit_synopsis,
+    )
+
+    # ── bytecode synthesis helpers ───────────────────────────────────
+    from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
+        cross_ref_bytecode_with_triage,
+        find_metamorphic_custody_risk,
+        find_dangerous_opcode_in_custody,
+        find_upgrade_diff_risks,
+        score_high_entropy_contracts,
+        find_transient_storage_risks,
+        find_dead_code_in_custody,
+        score_gas_cliff_functions,
+    )
+
+    # ── known exploit + coverage helpers ────────────────────────────
+    from audit_core.phases.p3_automated_triage.known_exploit_matcher import (
+        prioritize_exploit_matches,
+    )
+    from audit_core.phases.p3_automated_triage.coverage_analysis import (
+        find_uncovered_custody_contracts,
+    )
+
+    # ── run cross_referencing synthesis ─────────────────────────────
+    _log("running cross-referencing synthesis")
+    custody_cross_ref = cross_ref_custody_with_triage(value_flow, triage)
+    threatened_invariants = find_invariants_threatened_by_triage(invariants, triage)
+    uncovered_clusters = find_uncovered_risk_clusters(threat_model, triage)
+    attack_tree_coverage = score_attack_tree_leaf_coverage(threat_model, triage)
+    review_priority_queue = synthesize_review_priority_queue(
+        threat_model, triage, coverage_analysis, known_exploits,
+    )
+    unvalidated_hypotheses = find_unvalidated_hypotheses(threat_model, triage)
+    spec_drift_correlations = correlate_spec_drift_with_triage(threat_model, triage)
+    audit_synopsis = build_audit_synopsis(
+        threat_model, invariants, triage, coverage_analysis, known_exploits,
+    )
+
+    # ── run bytecode synthesis ───────────────────────────────────────
+    _log("running bytecode synthesis")
+    bytecode_cross_ref = cross_ref_bytecode_with_triage(static_analysis, triage)
+    metamorphic_custody_risks = find_metamorphic_custody_risk(static_analysis, value_flow)
+    dangerous_opcode_in_custody = find_dangerous_opcode_in_custody(static_analysis, value_flow)
+    upgrade_diff_risks = find_upgrade_diff_risks(static_analysis, triage)
+    high_entropy_contracts = score_high_entropy_contracts(static_analysis, value_flow)
+    transient_storage_risks = find_transient_storage_risks(static_analysis, triage)
+    dead_code_in_custody = find_dead_code_in_custody(static_analysis, value_flow)
+    gas_cliff_functions = score_gas_cliff_functions(static_analysis, threat_model)
+
+    # ── run known exploit + coverage synthesis ───────────────────────
+    _log("running known-exploit and coverage synthesis")
+    prioritized_exploits = prioritize_exploit_matches(known_exploits, triage)
+    uncovered_custody = find_uncovered_custody_contracts(coverage_analysis, value_flow)
+
+    # ── run graph synthesis (optional) ──────────────────────────────
+    cfg_hotspots: list[dict] = []
+    hook_custody_risks: list[dict] = []
+    tainted_flows_to_custody: list[dict] = []
+    ro_reentrancy: list[dict] = []
+    external_call_cycles: list[dict] = []
+    unprotected_fan_in: list[dict] = []
+    taint_flows_corroborated: list[dict] = []
+    dead_code_security_context: list[dict] = []
+
+    if graph_analysis:
+        _log("running graph synthesis")
+        from audit_core.phases.p1_fingerprinting.graph_analysis import (
+            cross_ref_cfg_hotspots_with_triage,
+            find_hook_custody_risks,
+            find_tainted_flows_to_custody,
+            find_ro_reentrancy_with_triage,
+            score_external_call_cycles,
+            find_unprotected_fan_in_with_custody,
+            correlate_taint_flows_with_triage,
+            find_dead_code_in_security_context,
+        )
+        cfg_hotspots = cross_ref_cfg_hotspots_with_triage(graph_analysis, triage)
+        hook_custody_risks = find_hook_custody_risks(graph_analysis, value_flow)
+        tainted_flows_to_custody = find_tainted_flows_to_custody(graph_analysis, value_flow)
+        ro_reentrancy = find_ro_reentrancy_with_triage(graph_analysis, triage)
+        external_call_cycles = score_external_call_cycles(graph_analysis, value_flow)
+        unprotected_fan_in = find_unprotected_fan_in_with_custody(graph_analysis, value_flow)
+        taint_flows_corroborated = correlate_taint_flows_with_triage(graph_analysis, triage)
+        dead_code_security_context = find_dead_code_in_security_context(graph_analysis, triage)
+
+    # ── triage stats summary ─────────────────────────────────────────
+    triage_stats = {
+        "confirmedLeads": len(triage.get("confirmedLeads", [])),
+        "suspicious": len(triage.get("suspicious", [])),
+        "dismissed": len(triage.get("dismissed", [])),
+        "extraReviewTargets": len(triage.get("extraReviewTargets", [])),
+    }
+
+    _log(
+        f"synthesis complete — {triage_stats['confirmedLeads']} confirmed, "
+        f"{len(review_priority_queue)} priority entries, "
+        f"{len(uncovered_clusters)} blind-spot clusters"
+    )
+
+    # ── assemble output ──────────────────────────────────────────────
+    result: dict = {
+        "meta": {
+            "date": datetime.datetime.utcnow().isoformat() + "Z",
+            "triageStats": triage_stats,
+        },
+        # cross-referencing
+        "reviewPriorityQueue": review_priority_queue,
+        "auditSynopsis": audit_synopsis,
+        "unvalidatedHypotheses": unvalidated_hypotheses,
+        "uncoveredRiskClusters": uncovered_clusters,
+        "attackTreeCoverage": attack_tree_coverage,
+        "specDriftCorrelations": spec_drift_correlations,
+        "custodyLeadCrossRef": custody_cross_ref,
+        "threatenedInvariants": threatened_invariants,
+        # known exploit + coverage
+        "prioritizedExploitMatches": prioritized_exploits,
+        "uncoveredCustodyContracts": uncovered_custody,
+        # bytecode
+        "bytecodeCrossRef": bytecode_cross_ref,
+        "metamorphicCustodyRisks": metamorphic_custody_risks,
+        "dangerousOpcodeInCustody": dangerous_opcode_in_custody,
+        "upgradeDiffRisks": upgrade_diff_risks,
+        "highEntropyContracts": high_entropy_contracts,
+        "transientStorageRisks": transient_storage_risks,
+        "deadCodeInCustody": dead_code_in_custody,
+        "gasCliffFunctions": gas_cliff_functions,
+        # graph (populated when graph_analysis provided)
+        "cfgHotspotsWithTriage": cfg_hotspots,
+        "hookCustodyRisks": hook_custody_risks,
+        "taintedFlowsToCustody": tainted_flows_to_custody,
+        "roReentrancyWithTriage": ro_reentrancy,
+        "externalCallCycles": external_call_cycles,
+        "unprotectedFanInCustody": unprotected_fan_in,
+        "taintFlowsCorroborated": taint_flows_corroborated,
+        "deadCodeSecurityContext": dead_code_security_context,
+        "notes": "",
+    }
+
+    # ── persist ──────────────────────────────────────────────────────
+    save_raw(output_dir, "phase3-synthesis", json.dumps(result, indent=2))
+
+    _log("phase3-synthesis.json written")
+    return result

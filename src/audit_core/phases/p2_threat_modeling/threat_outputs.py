@@ -331,3 +331,142 @@ def run_threat_outputs(
 
     _log("done")
     return result
+
+
+# ── Post-triage synthesis helpers ──────────────────────────────────────────
+
+
+def score_privilege_matrix_risk(
+    threat_model: dict,
+    triage: dict,
+) -> list[dict]:
+    """Flag privilege matrix entries that are both dangerous and confirmed.
+
+    An entry is flagged when:
+    - ``canSteal=True`` or ``canBrick=True``
+    - AND at least one confirmed lead references the same function name or file
+
+    Entries with ``instant=True`` and ``canSteal=True`` with a confirmed lead
+    are the highest-priority manual review targets (admin key compromise
+    → immediate fund loss).
+
+    Returns a list sorted by risk descending::
+
+        {
+            "actor": str, "function": str,
+            "canSteal": bool, "canBrick": bool, "instant": bool,
+            "matchingFindings": [{"detector": str, "file": str, "line": int}]
+        }
+    """
+    privilege_matrix: list[dict] = threat_model.get("privilegeMatrix", [])
+    confirmed: list[dict] = triage.get("confirmedLeads", [])
+
+    results: list[dict] = []
+    for entry in privilege_matrix:
+        can_steal = entry.get("canSteal", False)
+        can_brick = entry.get("canBrick", False)
+        if not (can_steal or can_brick):
+            continue
+
+        func = entry.get("function", "").lower()
+        matching: list[dict] = []
+        for lead in confirmed:
+            lead_text = " ".join([
+                lead.get("file", ""),
+                lead.get("reason", ""),
+                lead.get("detector", ""),
+            ]).lower()
+            if func and func in lead_text:
+                matching.append({
+                    "detector": lead.get("detector", ""),
+                    "file": lead.get("file", ""),
+                    "line": lead.get("line", 0),
+                })
+
+        if matching:
+            results.append({
+                "actor": entry.get("actor", ""),
+                "function": entry.get("function", ""),
+                "canSteal": can_steal,
+                "canBrick": can_brick,
+                "instant": entry.get("instant", False),
+                "matchingFindings": matching,
+            })
+
+    # Sort: instant+canSteal first, then canSteal, then canBrick
+    results.sort(
+        key=lambda e: (
+            not (e["instant"] and e["canSteal"]),
+            not e["canSteal"],
+            not e["canBrick"],
+        )
+    )
+    return results
+
+
+def find_violated_environment_assumptions(
+    threat_model: dict,
+    triage: dict,
+) -> list[dict]:
+    """Surface environment assumptions broken by confirmed triage evidence.
+
+    An assumption is considered *violated* when:
+    - ``enforcedInCode=False`` (no on-chain enforcement found)
+    - AND at least one confirmed lead's file/reason text contains a keyword
+      from ``enforcementLocation``
+
+    A violated, code-unenforced assumption is a design-level bug proven by
+    static analysis.
+
+    Returns a list sorted by breakage severity (keywords: drain/steal/loss
+    sorts before others)::
+
+        {
+            "assumption": str,
+            "breakageConsequence": str,
+            "enforcementLocation": str,
+            "matchingFindings": [{"detector": str, "file": str, "line": int}]
+        }
+    """
+    env_assumptions: list[dict] = threat_model.get("environmentAssumptions", [])
+    confirmed: list[dict] = triage.get("confirmedLeads", [])
+
+    _HIGH_CONSEQUENCE = frozenset({
+        "drain", "steal", "loss", "theft", "arbitrary", "unauthorized",
+    })
+
+    results: list[dict] = []
+    for assumption in env_assumptions:
+        if assumption.get("enforcedInCode", True):
+            continue  # has code enforcement — skip
+
+        loc = assumption.get("enforcementLocation", "")
+        loc_tokens = {w.lower() for w in loc.replace("/", " ").replace(".", " ").split() if len(w) > 3}
+
+        matching: list[dict] = []
+        for lead in confirmed:
+            lead_text = " ".join([
+                lead.get("file", ""),
+                lead.get("reason", ""),
+                lead.get("detector", ""),
+            ]).lower()
+            if loc_tokens and any(t in lead_text for t in loc_tokens):
+                matching.append({
+                    "detector": lead.get("detector", ""),
+                    "file": lead.get("file", ""),
+                    "line": lead.get("line", 0),
+                })
+
+        if matching:
+            consequence = assumption.get("breakageConsequence", "").lower()
+            results.append({
+                "assumption": assumption.get("assumption", ""),
+                "breakageConsequence": assumption.get("breakageConsequence", ""),
+                "enforcementLocation": loc,
+                "matchingFindings": matching,
+                "_severity": any(kw in consequence for kw in _HIGH_CONSEQUENCE),
+            })
+
+    # Sort: high-consequence first
+    results.sort(key=lambda e: not e.pop("_severity"))
+    return results

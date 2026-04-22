@@ -484,3 +484,83 @@ def run_boundary_analysis(
 
     _log("done")
     return result
+
+
+# ── Post-triage synthesis ──────────────────────────────────────────────────
+
+
+def score_external_state_dependency_risk(
+    threat_model: dict,
+    triage: dict,
+) -> list[dict]:
+    """Flag unvalidated, in-tx-manipulable external state dependencies with
+    confirmed triage evidence — oracle manipulation / sandwich attack surfaces.
+
+    Filters ``externalStateDependencies[]`` to entries where:
+    - ``inTxManipulable=True``
+    - ``validationFound=False``
+    - At least one confirmed lead overlaps by file path or function keyword
+
+    Returns a list sorted by risk descending
+    (``risk="high"`` first, then ``"medium"``)::
+
+        {
+            "file": str, "function": str, "externalCall": str,
+            "dependencyType": str, "risk": str,
+            "confirmedFindings": [{"detector": str, "file": str, "line": int}]
+        }
+    """
+    ext_deps: list[dict] = threat_model.get("externalStateDependencies", [])
+    confirmed: list[dict] = triage.get("confirmedLeads", [])
+
+    _RISK_ORDER = {"high": 0, "medium": 1, "low": 2}
+
+    results: list[dict] = []
+    for dep in ext_deps:
+        if not dep.get("inTxManipulable", False):
+            continue
+        if dep.get("validationFound", True):
+            continue
+
+        dep_file = dep.get("file", "").lower()
+        dep_func = dep.get("function", "").lower()
+        dep_call = dep.get("externalCall", "").lower()
+
+        matching: list[dict] = []
+        for lead in confirmed:
+            lead_file = lead.get("file", "").lower()
+            lead_text = " ".join([
+                lead_file,
+                lead.get("reason", ""),
+                lead.get("detector", ""),
+            ]).lower()
+
+            # File overlap or function/call keyword overlap
+            file_match = dep_file and (
+                lead_file.endswith(dep_file) or dep_file.endswith(lead_file)
+            )
+            func_tokens = {w for w in dep_func.split() if len(w) > 3}
+            call_tokens = {w for w in dep_call.replace(".", " ").split() if len(w) > 3}
+            text_match = (func_tokens | call_tokens) and any(
+                t in lead_text for t in (func_tokens | call_tokens)
+            )
+
+            if file_match or text_match:
+                matching.append({
+                    "detector": lead.get("detector", ""),
+                    "file": lead.get("file", ""),
+                    "line": lead.get("line", 0),
+                })
+
+        if matching:
+            results.append({
+                "file": dep.get("file", ""),
+                "function": dep.get("function", ""),
+                "externalCall": dep.get("externalCall", ""),
+                "dependencyType": dep.get("dependencyType", ""),
+                "risk": dep.get("risk", "medium"),
+                "confirmedFindings": matching,
+            })
+
+    results.sort(key=lambda e: _RISK_ORDER.get(e["risk"], 9))
+    return results

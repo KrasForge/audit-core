@@ -39,6 +39,10 @@ def _log(msg: str) -> None:
 # context_pattern is matched against the combined string of
 # detector + description/reason + file path.
 _STATIC_FP_RULES: list[tuple[str, str, str]] = [
+    # Specific Slither reentrancy sub-variants must come BEFORE the generic
+    # "reentrancy" rule so the more-specific match wins.
+    ("reentrancy-benign", "", "Slither reentrancy-benign — state change after CALL with no exploitable desync"),
+    ("reentrancy-events", "", "Slither reentrancy-events — event emission after external call; not exploitable"),
     ("reentrancy", "view", "Reentrancy on view function — no state mutation"),
     ("reentrancy", "nonreentrant", "Reentrancy with nonReentrant guard"),
     ("uninitialized", "default", "Uninitialized variable with default-is-correct"),

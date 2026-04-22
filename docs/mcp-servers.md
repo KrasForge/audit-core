@@ -166,3 +166,153 @@ Deterministic CLI tools with good JSON output are better served by subprocess ca
 ## MCP Pipeline Plan
 
 For the plan to expose audit-core itself as an MCP server, see [mcp-pipeline.md](mcp-pipeline.md).
+
+---
+
+## Configuration Examples for Tier 1-5 MCP Servers
+
+Below are configuration examples for all MCP servers listed in Tiers 1-5. These configurations can be used with Roo Code, Claude Desktop, or any MCP-compatible host.
+
+### Roo Code Configuration
+
+Create or update `.roo/mcp-servers.json` in your workspace:
+
+```json
+{
+  "mcpServers": {
+    "audit-core": {
+      "command": "python",
+      "args": ["-m", "audit_core.mcp_server"],
+      "env": {
+        "PYTHONPATH": "${workspaceFolder}/src"
+      }
+    },
+    "mcp-github": {
+      "command": "npx",
+      "args": ["@modelcontextprotocol/server-github"],
+      "env": {
+        "GITHUB_PERSONAL_ACCESS_TOKEN": "${env:GITHUB_TOKEN}"
+      }
+    },
+    "mcp-etherscan": {
+      "command": "npx",
+      "args": ["@modelcontextprotocol/server-etherscan"],
+      "env": {
+        "ETHERSCAN_API_KEY": "${env:ETHERSCAN_API_KEY}"
+      }
+    },
+    "mcp-fetch": {
+      "command": "npx",
+      "args": ["@modelcontextprotocol/server-fetch"]
+    },
+    "mcp-evm": {
+      "command": "npx",
+      "args": ["@modelcontextprotocol/server-evm"]
+    },
+    "mcp-brave-search": {
+      "command": "npx",
+      "args": ["@modelcontextprotocol/server-brave-search"],
+      "env": {
+        "BRAVE_API_KEY": "${env:BRAVE_API_KEY}"
+      }
+    },
+    "mcp-alchemy": {
+      "command": "npx",
+      "args": ["@modelcontextprotocol/server-alchemy"],
+      "env": {
+        "ALCHEMY_API_KEY": "${env:ALCHEMY_API_KEY}"
+      }
+    },
+    "mcp-tenderly": {
+      "command": "npx",
+      "args": ["@modelcontextprotocol/server-tenderly"],
+      "env": {
+        "TENDERLY_ACCESS_TOKEN": "${env:TENDERLY_ACCESS_TOKEN}",
+        "TENDERLY_ACCOUNT": "${env:TENDERLY_ACCOUNT}",
+        "TENDERLY_PROJECT": "${env:TENDERLY_PROJECT}"
+      }
+    }
+  }
+}
+```
+
+### Complete Configuration File
+
+A complete configuration file with all Tier 1-5 MCP servers is available at `.roo/all-mcp-servers.json` in this repository. It includes configurations for:
+
+- **Tier 1**: mcp-github, mcp-etherscan, mcp-fetch
+- **Tier 2**: mcp-evm, mcp-brave-search, mcp-alchemy, mcp-tenderly
+- **Tier 3**: mcp-dune, mcp-sqlite, mcp-context7, mcp-github (remediation)
+- **Tier 4**: mcp-sourcify, mcp-blockscout, mcp-openchain, mcp-defillama, mcp-forta, mcp-gitlab, mcp-thegraph, mcp-coingecko
+- **Tier 5**: mcp-solodit, mcp-safe, mcp-mev, mcp-defender, mcp-phalcon, mcp-dedaub, mcp-immunefi, mcp-rekt, mcp-chainlink, mcp-stellar
+
+### Installation Requirements
+
+Most MCP servers require Node.js and can be installed via npm:
+
+```bash
+# Install individual servers
+npm install -g @modelcontextprotocol/server-github
+npm install -g @modelcontextprotocol/server-etherscan
+# ... etc
+
+# Or run via npx (recommended for configuration)
+npx @modelcontextprotocol/server-github
+```
+
+### Environment Variables
+
+Set the following environment variables for authenticated servers:
+
+```bash
+# GitHub
+export GITHUB_TOKEN=your_personal_access_token
+
+# Etherscan
+export ETHERSCAN_API_KEY=your_etherscan_api_key
+
+# Alchemy
+export ALCHEMY_API_KEY=your_alchemy_api_key
+
+# Tenderly
+export TENDERLY_ACCESS_TOKEN=your_tenderly_token
+export TENDERLY_ACCOUNT=your_account
+export TENDERLY_PROJECT=your_project
+
+# Brave Search
+export BRAVE_API_KEY=your_brave_api_key
+
+# Dune
+export DUNE_API_KEY=your_dune_api_key
+
+# Forta
+export FORTA_API_KEY=your_forta_api_key
+
+# GitLab
+export GITLAB_TOKEN=your_gitlab_token
+
+# Defender
+export DEFENDER_API_KEY=your_defender_key
+export DEFENDER_API_SECRET=your_defender_secret
+
+# Chainalysis
+export CHAINALYSIS_API_KEY=your_chainalysis_key
+```
+
+### Testing MCP Servers
+
+Test individual servers with:
+
+```bash
+# Test via npx
+npx @modelcontextprotocol/server-github
+
+# Test with audit-core integration
+python -m audit_core.mcp_server --help
+```
+
+### Integration with Audit-Core
+
+Once configured, these MCP servers will be available to audit-core through the MCP tooling interface. The audit-core pipeline automatically detects and uses available MCP servers based on the routing decisions documented in the tables above.
+
+For detailed setup instructions, see [add-audit-core-mcp.md](add-audit-core-mcp.md).

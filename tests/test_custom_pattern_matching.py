@@ -563,3 +563,75 @@ class TestSemgrepRulesDirFallback:
                 output_dir=tmp_path,
             )
         assert isinstance(result, StaticAnalysis)
+
+
+# ── Semgrep YAML validity smoke tests ────────────────────────────────────
+
+import yaml
+
+
+class TestSemgrepRuleFilesValid:
+    """Verify every .yaml file under semgrep-rules/ parses as valid YAML
+    and has the expected top-level ``rules`` key."""
+
+    _RULES_DIR = Path(__file__).resolve().parents[1] / "semgrep-rules" / "solidity"
+
+    def _rule_files(self):
+        if not self._RULES_DIR.is_dir():
+            pytest.skip("semgrep-rules/solidity not found")
+        return sorted(self._RULES_DIR.rglob("*.yaml"))
+
+    def test_at_least_one_rule_file_exists(self):
+        files = self._rule_files()
+        assert len(files) > 0, "Expected at least one .yaml rule file"
+
+    @pytest.mark.parametrize("yaml_file", [
+        pytest.param(p, id=str(p.relative_to(p.parents[2])))
+        for p in sorted(
+            (Path(__file__).resolve().parents[1] / "semgrep-rules" / "solidity")
+            .rglob("*.yaml")
+        )
+    ] if (Path(__file__).resolve().parents[1] / "semgrep-rules" / "solidity").is_dir() else [])
+    def test_yaml_parses_and_has_rules_key(self, yaml_file: Path):
+        content = yaml_file.read_text()
+        data = yaml.safe_load(content)
+        assert isinstance(data, dict), f"{yaml_file.name}: top-level must be a mapping"
+        assert "rules" in data, f"{yaml_file.name}: missing 'rules' key"
+        assert isinstance(data["rules"], list), f"{yaml_file.name}: 'rules' must be a list"
+        for rule in data["rules"]:
+            assert "id" in rule, f"{yaml_file.name}: rule missing 'id'"
+            assert "message" in rule, f"{yaml_file.name}: rule missing 'message'"
+            assert "severity" in rule, f"{yaml_file.name}: rule missing 'severity'"
+            assert "languages" in rule, f"{yaml_file.name}: rule missing 'languages'"
+            assert rule["severity"] in ("ERROR", "WARNING", "INFO"), \
+                f"{yaml_file.name}: unexpected severity {rule['severity']}"
+            if "metadata" in rule:
+                meta = rule["metadata"]
+                assert "bug-class" in meta, f"{yaml_file.name}/{rule['id']}: metadata missing 'bug-class'"
+
+
+# ── Slither detector import smoke tests ──────────────────────────────────
+
+
+class TestSlitherDetectorImports:
+    """Verify slither-audit-core detectors can be imported and have
+    required class attributes."""
+
+    def test_make_plugin_returns_all_detectors(self):
+        from slither_audit_core import make_plugin
+        detectors, printers = make_plugin()
+        assert isinstance(detectors, list)
+        assert len(detectors) >= 2, "Expected at least DualPathStateConflict + SlidingWindowRateLimit"
+        names = {d.__name__ for d in detectors}
+        assert "DualPathStateConflict" in names
+        assert "SlidingWindowRateLimit" in names
+
+    def test_dual_path_state_conflict_attributes(self):
+        from slither_audit_core.detectors.dual_path_state_conflict import DualPathStateConflict
+        assert DualPathStateConflict.ARGUMENT == "audit-core-dual-path-conflict"
+        assert hasattr(DualPathStateConflict, "_detect")
+
+    def test_sliding_window_rate_limit_attributes(self):
+        from slither_audit_core.detectors.sliding_window_rate_limit import SlidingWindowRateLimit
+        assert SlidingWindowRateLimit.ARGUMENT == "audit-core-sliding-window-rate-limit"
+        assert hasattr(SlidingWindowRateLimit, "_detect")

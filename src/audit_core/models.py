@@ -976,6 +976,45 @@ class CfgFact:
 
 
 @dataclass
+class CfgComplexityHotspot:
+    """A function flagged as a security-relevant CFG complexity hotspot."""
+    function: str = ""
+    contract: str = ""
+    cyclomaticComplexity: int = 0
+    loops: int = 0
+    unreachableBlocks: int = 0
+    riskTier: str = ""          # "critical" | "high" | "medium"
+    riskReasons: list[str] = field(default_factory=list)
+    hasHookCallback: bool = False
+    isHighFanIn: bool = False
+    note: str = ""
+
+
+@dataclass
+class ExternalCallCycle:
+    """A multi-hop call cycle that contains external calls — reentrancy / composability risk."""
+    cycleNodes: list[str] = field(default_factory=list)
+    hopCount: int = 0
+    externalCallsInCycle: list[str] = field(default_factory=list)
+    maxNodeComplexity: int = 0
+    hasUnreachableInCycle: bool = False
+    riskLevel: str = ""         # "critical" | "high" | "medium"
+    note: str = ""
+
+
+@dataclass
+class DeadCodeHotspot:
+    """A function with unreachable CFG blocks in a security-critical context."""
+    function: str = ""
+    contract: str = ""
+    unreachableBlocks: int = 0
+    cyclomaticComplexity: int = 0
+    securityContext: str = ""   # e.g. "governance", "value-moving", "auth", "high-fan-in"
+    riskLevel: str = ""         # "high" | "medium"
+    note: str = ""
+
+
+@dataclass
 class DfgFact:
     """A single data-dependency relationship from slither --print data-dependency."""
     contract: str = ""
@@ -1265,6 +1304,9 @@ class GraphAnalysis:
     hookInventory: list[HookInventoryEntry] = field(default_factory=list)
     traitAnalysis: TraitAnalysis = field(default_factory=TraitAnalysis)
     parsedGraphs: list[ParsedGraphMeta] = field(default_factory=list)
+    cfgHotspots: list[CfgComplexityHotspot] = field(default_factory=list)
+    externalCallCycles: list[ExternalCallCycle] = field(default_factory=list)
+    deadCodeHotspots: list[DeadCodeHotspot] = field(default_factory=list)
     notes: str = ""
 
     def to_dict(self) -> dict:
@@ -2314,6 +2356,7 @@ class ReviewPrep:
     cveScan: list[CveFinding] = field(default_factory=list)
     upgradeChecks: list[UpgradeCheck] = field(default_factory=list)
     gasPatterns: list[GasPattern] = field(default_factory=list)
+    synthesisLeads: list[dict] = field(default_factory=list)
     notes: str = ""
 
     def to_dict(self) -> dict:
@@ -2365,6 +2408,7 @@ class CoverageGapAgg:
     zeroCoverageFunctions: list[str] = field(default_factory=list)
     unresolvedSuspicious: list[str] = field(default_factory=list)
     unguardedStateWriters: list[str] = field(default_factory=list)
+    synthesisBlindSpots: list[str] = field(default_factory=list)
 
 
 @dataclass

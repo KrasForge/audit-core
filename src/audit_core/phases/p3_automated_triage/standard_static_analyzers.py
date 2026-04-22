@@ -134,8 +134,42 @@ def run_slither(
     path_filters: list[str],
     *,
     output_dir: Path | None = None,
+    scope: dict | None = None,
 ) -> StaticAnalysisRun:
-    """Run ``slither . --json -`` and parse findings."""
+    """Run ``slither . --json -`` and parse findings.
+
+    When no ``.sol`` files exist under *repo* but *scope* contains on-chain
+    addresses, falls back to ``slither <address> --etherscan-apikey`` so
+    that address-only / bug-bounty engagements still get static analysis.
+    """
+    import os
+
+    # Detect address-only mode: no Solidity sources in repo
+    has_sol = any(True for _ in repo.rglob("*.sol"))
+    addresses = _scope_addresses(scope or {}) if not has_sol else []
+
+    if addresses:
+        api_key = os.environ.get("ETHERSCAN_API_KEY", "")
+        all_findings: list[StaticAnalysisFinding] = []
+        commands: list[str] = []
+        for address in addresses:
+            cmd = ["slither", address, "--json", "-", "--no-fail"]
+            if api_key:
+                cmd += ["--etherscan-apikey", api_key]
+            _log(f"slither (etherscan) {address}")
+            result = run(cmd, cwd=repo)
+            combined = (result.stdout or "") + "\n" + (result.stderr or "")
+            save_raw(output_dir, f"slither-{address[:10]}", combined)
+            all_findings.extend(_parse_slither_json(result.stdout))
+            commands.append(" ".join(cmd[:3] + ["..."]))
+        _log(f"slither (etherscan): {len(all_findings)} findings")
+        return StaticAnalysisRun(
+            tool="slither",
+            command="; ".join(commands) or "slither <address>",
+            pathFilters=path_filters,
+            findings=all_findings,
+        )
+
     cmd = ["slither", ".", "--json", "-"]
     cmd += _filter_paths_arg(path_filters)
     cmd += ["--no-fail"]
@@ -394,9 +428,35 @@ def run_mythril(
     output_dir: Path | None = None,
     max_targets: int = 10,
     timeout_per_target: int = 600,
+    addresses: list[str] | None = None,
 ) -> StaticAnalysisRun:
-    """Run ``myth analyze`` on contracts and parse findings."""
+    """Run ``myth analyze`` on contracts and parse findings.
+
+    When *sol_files* is empty and *addresses* are provided, analyses each
+    address on-chain via ``myth analyze -a <address>``.
+    """
     all_findings: list[StaticAnalysisFinding] = []
+
+    # ── address-only / on-chain mode ────────────────────────────────────
+    if not sol_files and addresses:
+        for address in addresses[:max_targets]:
+            cmd = ["myth", "analyze", "-a", address,
+                   "--execution-timeout", "300",
+                   "--solver-timeout", "60", "-o", "json"]
+            _log(f"myth analyze -a {address}")
+            result = run(cmd, cwd=repo, timeout=timeout_per_target)
+            combined = (result.stdout or "") + "\n" + (result.stderr or "")
+            save_raw(output_dir, f"mythril-{address[:10]}", combined)
+            all_findings.extend(_parse_mythril_json(result.stdout))
+        _log(f"mythril (on-chain): {len(all_findings)} findings")
+        return StaticAnalysisRun(
+            tool="mythril",
+            command="myth analyze -a <address>",
+            pathFilters=[],
+            findings=all_findings,
+        )
+
+    # ── source-file mode ────────────────────────────────────────────────
     targets = sol_files[:max_targets]
     if len(sol_files) > max_targets:
         _log(f"WARNING: mythril capped at {max_targets}/{len(sol_files)} files — {len(sol_files) - max_targets} files will NOT be analysed")
@@ -946,6 +1006,18 @@ TOOL_NAMES = (
     "pyrometer", "slitherin", "olympix",
     "cargo-clippy", "cargo-audit", "semgrep-rust",
 )
+
+
+def _scope_addresses(scope: dict) -> list[str]:
+    """Extract on-chain addresses from scope.json chains[] structure."""
+    addresses: list[str] = []
+    for chain in scope.get("chains", []):
+        addrs = chain.get("addresses", {})
+        if isinstance(addrs, dict):
+            addresses.extend(v for v in addrs.values() if isinstance(v, str) and v)
+        elif isinstance(addrs, list):
+            addresses.extend(a for a in addrs if isinstance(a, str) and a)
+    return addresses
 
 
 def _in_scope_sol_files(repo: Path, scope: dict) -> list[str]:
@@ -1987,7 +2059,7 @@ def run_standard_static_analyzers(
         # ── Solidity tools ──────────────────────────────────────────────
         # Layer 1: general-purpose
         if which("slither"):
-            runs.append(run_slither(repo, path_filters, output_dir=output_dir))
+            runs.append(run_slither(repo, path_filters, output_dir=output_dir, scope=scope))
         else:
             _log("slither not found — skipping")
 
@@ -2008,7 +2080,8 @@ def run_standard_static_analyzers(
 
         # Layer 3: research / specialized
         if which("myth"):
-            runs.append(run_mythril(repo, sol_files, output_dir=output_dir))
+            addr_targets = _scope_addresses(scope) if not sol_files else []
+            runs.append(run_mythril(repo, sol_files, addresses=addr_targets, output_dir=output_dir))
         else:
             _log("mythril not found — skipping")
 

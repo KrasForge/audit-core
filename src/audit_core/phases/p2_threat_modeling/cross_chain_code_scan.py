@@ -79,14 +79,16 @@ def _rel(path: Path, repo: Path) -> str:
 _MSG_SEND_SOL = re.compile(
     r"\b(_lzSend|lzSend|send\s*\(|_send\s*\(|endpoint\.send|"
     r"ILayerZeroEndpoint.*\.send|sendMessage|ccipSend|"
-    r"IBridge.*\.send|IMailbox.*\.dispatch|_dispatch\s*\()\b",
+    r"IBridge.*\.send|IMailbox.*\.dispatch|_dispatch\s*\(|"
+    r"bridgeTokens|bridgeTo|sendTokens|lockTokens|relayTokens)\b",
     re.IGNORECASE,
 )
 # Solidity cross-chain message receiving
 _MSG_RECV_SOL = re.compile(
     r"\b(lzReceive|_lzReceive|onReceive|_blockingLzReceive|"
     r"_nonblockingLzReceive|ccipReceive|handleReceive|"
-    r"handle\s*\(\s*uint32|onOFTReceived|_execute\s*\()\b",
+    r"handle\s*\(\s*uint32|onOFTReceived|_execute\s*\(|"
+    r"receiveTokens|bridgeFrom|unlockTokens|onMessageReceived)\b",
 )
 # Nonce checking
 _NONCE_CHECK_SOL = re.compile(
@@ -112,10 +114,12 @@ _DECODE_SOL = re.compile(
     r"\b(abi\.decode|_decodePayload|OFTMsgCodec\.decode|"
     r"OFTComposeMsgCodec\.decode|abi\.decodePacked)\b",
 )
-# Verify/commit/clear pattern (LZ-specific)
+# Verify/commit/clear pattern (LZ-specific + generic bridge)
 _VERIFY_SOL = re.compile(
     r"\b(verify|_verify|verifyPayload|verifyAndDeliver|"
-    r"commitVerification|DVN.*verify)\b",
+    r"commitVerification|DVN.*verify|"
+    r"validateSignatures|verifySignatures|checkSignatures|"
+    r"ecrecover|isValidSignature)\b",
 )
 _COMMIT_SOL = re.compile(
     r"\b(commitPacket|_commit|initializable\.verify|"
@@ -156,7 +160,10 @@ _CONFIG_SURFACE_SOL = re.compile(
     r"setPeer|setEnforcedOptions|setDVN|setExecutor|"
     r"setTreasury|setFeeLib|setDefaultSendLibrary|"
     r"setDefaultReceiveLibrary|registerLibrary|"
-    r"setUlnConfig|setSendConfig|setReceiveConfig)\b",
+    r"setUlnConfig|setSendConfig|setReceiveConfig|"
+    r"setRelayer|setDailyLimit|setMaxDailyVolume|"
+    r"setRequiredSignatures|setValidator|setBridge|"
+    r"setMinConfirmations|setGasLimit)\b",
 )
 _GRACE_PERIOD_SOL = re.compile(
     r"\b(gracePeriod|grace_period|GRACE_PERIOD|timelock|"
@@ -211,9 +218,10 @@ _RETRY_FEATURE_SOL = re.compile(
 # ---------------------------------------------------------------------------
 
 _RECEIVE_NO_AUTH_RE = re.compile(
-    r"function\s+(lzReceive|_lzReceive|onReceive|ccipReceive)\s*\([^)]*\)\s*"
-    r"(external|public)\b(?!.*\b(onlyEndpoint|onlyRouter|onlyBridge|"
-    r"require\s*\(\s*msg\.sender))",
+    r"function\s+(lzReceive|_lzReceive|onReceive|ccipReceive|"
+    r"receiveTokens|bridgeFrom|unlockTokens|onMessageReceived)\s*\([^)]*\)\s*"
+    r"(external|public)\b(?!.*\b(onlyEndpoint|onlyRouter|onlyBridge|onlyRelayer|"
+    r"onlyValidator|require\s*\(\s*msg\.sender))",
     re.DOTALL,
 )
 _EID_CHECK_RE = re.compile(

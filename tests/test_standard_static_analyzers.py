@@ -32,7 +32,6 @@ from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
     _parse_cargo_audit_json,
     _parse_cargo_clippy_json,
     _parse_mythril_json,
-    _parse_olympix_json,
     _parse_semgrep_json,
     _parse_slither_json,
     _parse_solhint_json,
@@ -44,7 +43,6 @@ from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
     run_cargo_audit,
     run_cargo_clippy,
     run_mythril,
-    run_olympix,
     run_semgrep,
     run_semgrep_custom,
     run_semgrep_rust,
@@ -1337,110 +1335,6 @@ class TestRunSSAWithLLM:
                 output_dir=tmp_path, skip_tools=False, llm=True,
             )
         assert "llm-custom" in result.customRuleSets
-
-
-# ── Olympix tests ──────────────────────────────────────────────────────────
-
-
-class TestParseOlympixJson:
-    def test_empty_string(self):
-        assert _parse_olympix_json("") == []
-
-    def test_invalid_json(self):
-        assert _parse_olympix_json("not json") == []
-
-    def test_no_findings_key(self):
-        assert _parse_olympix_json("{}") == []
-
-    def test_valid_findings(self):
-        raw = json.dumps({
-            "findings": [
-                {
-                    "detector": "ai-reentrancy",
-                    "severity": "High",
-                    "file": "src/Vault.sol",
-                    "line": 42,
-                    "description": "State update after external call",
-                    "confidence": "high",
-                },
-                {
-                    "detector": "access-control",
-                    "severity": "Medium",
-                    "file": "src/Router.sol",
-                    "line": 10,
-                    "description": "Missing access control",
-                    "confidence": "medium",
-                },
-            ]
-        })
-        findings = _parse_olympix_json(raw)
-        assert len(findings) == 2
-        assert findings[0].detector == "ai-reentrancy"
-        assert findings[0].severity == "High"
-        assert findings[0].file == "src/Vault.sol"
-        assert findings[0].line == 42
-        assert findings[1].detector == "access-control"
-
-    def test_empty_findings_list(self):
-        assert _parse_olympix_json('{"findings": []}') == []
-
-    def test_missing_fields_default(self):
-        raw = json.dumps({"findings": [{}]})
-        findings = _parse_olympix_json(raw)
-        assert len(findings) == 1
-        assert findings[0].detector == ""
-        assert findings[0].line == 0
-
-    def test_description_truncated(self):
-        raw = json.dumps({"findings": [{"description": "x" * 600}]})
-        findings = _parse_olympix_json(raw)
-        assert len(findings[0].description) == 500
-
-
-class TestRunOlympix:
-    def test_basic_run(self, tmp_path: Path):
-        json_data = json.dumps({
-            "findings": [
-                {
-                    "detector": "test-det",
-                    "severity": "Low",
-                    "file": "src/A.sol",
-                    "line": 1,
-                    "description": "test finding",
-                    "confidence": "high",
-                }
-            ]
-        })
-        # Pre-create the output JSON file olympix would write
-        olympix_json = tmp_path / "olympix.json"
-        olympix_json.write_text(json_data)
-
-        fake_result = type("R", (), {
-            "stdout": "", "stderr": "", "returncode": 0,
-        })()
-
-        with mock_patch(f"{MOD}.run", return_value=fake_result):
-            result = run_olympix(tmp_path, output_dir=tmp_path)
-
-        assert result.tool == "olympix"
-        assert len(result.findings) == 1
-        assert result.findings[0].detector == "test-det"
-
-    def test_no_output_file(self, tmp_path: Path):
-        fake_result = type("R", (), {
-            "stdout": "", "stderr": "error", "returncode": 1,
-        })()
-
-        with mock_patch(f"{MOD}.run", return_value=fake_result):
-            result = run_olympix(tmp_path, output_dir=tmp_path)
-
-        assert result.tool == "olympix"
-        assert len(result.findings) == 0
-
-
-class TestToolNamesOlympix:
-    def test_olympix_in_tool_names(self):
-        assert "olympix" in TOOL_NAMES
 
 
 class TestRunMythrilMaxTargets:

@@ -7,6 +7,7 @@ Detects framework, builds, runs tests, collects coverage → environment.json
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 
@@ -518,8 +519,39 @@ def run_environment_setup(
         )
         is_foundry = False
     if is_hardhat and not which("npx"):
-        env.notes += "npx not found on PATH. Install Node.js.\n"
-        is_hardhat = False
+        # Try to find npx via nvm, fnm, or volta before giving up
+        _node_found = False
+        for node_mgr_dir in (
+            Path.home() / ".nvm" / "versions" / "node",
+            Path(os.environ.get("NVM_DIR", "")) / "versions" / "node" if os.environ.get("NVM_DIR") else None,
+            Path.home() / ".fnm" / "node-versions",
+            Path.home() / ".volta" / "bin",
+        ):
+            if node_mgr_dir is None or not node_mgr_dir.is_dir():
+                continue
+            # For nvm/fnm: find latest installed version's bin/
+            if "volta" in str(node_mgr_dir):
+                npx_path = node_mgr_dir / "npx"
+                if npx_path.exists():
+                    os.environ["PATH"] = f"{node_mgr_dir}:{os.environ.get('PATH', '')}"
+                    env.notes += f"npx found via volta: {node_mgr_dir}\n"
+                    _node_found = True
+                    break
+            else:
+                versions = sorted(node_mgr_dir.iterdir(), reverse=True)
+                for ver_dir in versions:
+                    bin_dir = ver_dir / "bin"
+                    if (bin_dir / "npx").exists():
+                        os.environ["PATH"] = f"{bin_dir}:{os.environ.get('PATH', '')}"
+                        env.notes += f"npx found via node manager: {bin_dir}\n"
+                        _node_found = True
+                        break
+            if _node_found:
+                break
+
+        if not _node_found:
+            env.notes += "npx not found on PATH. Install Node.js.\n"
+            is_hardhat = False
     if is_soroban and not which("cargo"):
         env.notes += (
             "cargo not found on PATH. "

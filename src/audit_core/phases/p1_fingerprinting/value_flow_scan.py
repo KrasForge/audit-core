@@ -40,7 +40,9 @@ def _log(msg: str) -> None:
 # Value-moving function names
 VALUE_MOVE_PATTERN = re.compile(
     r"\bfunction\s+(deposit|withdraw|mint|redeem|swap|borrow|repay|liquidate"
-    r"|claim|harvest|report|settle|stake|unstake|wrap|unwrap|flash\w*)\s*\(",
+    r"|claim|harvest|report|settle|stake|unstake|wrap|unwrap|flash\w*"
+    r"|bridge\w*|lock\w*|unlock\w*|receiveTokens|sendTokens"
+    r"|bridgeFrom|bridgeTo|relayTokens)\s*\(",
     re.MULTILINE,
 )
 
@@ -75,6 +77,15 @@ EXTERNAL_PROTOCOL_PATTERN = re.compile(
     r"\b(IPool|ILendingPool|ICToken|ICompound|IAave|IStrategy|IVault"
     r"|IUniswapV[23]|ISwapRouter|ICurve|IBalancerVault"
     r"|IYearn|IMorpho|IEuler|IGearbox|IConvex|ISilo|IStargate)\b",
+    re.MULTILINE,
+)
+
+# Bridge-specific custody: lock/unlock, mint/burn relay, rate limiting
+BRIDGE_CUSTODY_PATTERN = re.compile(
+    r"\b(dailyLimit|dailyVolume|maxDailyAmount|rateLimitAmount"
+    r"|lockTokens|unlockTokens|lockedBalance|bridgeBalance"
+    r"|relayer|validateSignatures|signaturesRequired"
+    r"|mapId|externalId|nonce\s*\+\+|processedNonces)\b",
     re.MULTILINE,
 )
 
@@ -592,9 +603,7 @@ def _scan_return_value_assumptions(
 # Function declaration pattern — matches function name + qualifiers + opening brace
 _FUNC_DECL_PATTERN = re.compile(
     r"\bfunction\s+(\w+)\s*\([^)]*\)\s+"
-    r"(?:(?:external|public|internal|private|view|pure|payable"
-    r"|virtual|override|returns\s*\([^)]*\)|nonReentrant"
-    r"|whenNotPaused|onlyOwner|\w+)\s*)*\{",
+    r"[^{;]*\{",
 )
 
 # Value-moving function name set (aligned with VALUE_MOVE_PATTERN)
@@ -1099,6 +1108,7 @@ class _FileScanResult:
     has_receive: bool = False
     has_fallback: bool = False
     callback_triggers: list[str] = field(default_factory=list)
+    bridge_custody_signals: list[str] = field(default_factory=list)
     unsafe_casts: list[str] = field(default_factory=list)
     has_safe_cast: bool = False
     phantom_overflow_sites: list[str] = field(default_factory=list)
@@ -1198,6 +1208,12 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
         p = m.group(1)
         if p not in result.external_protocols:
             result.external_protocols.append(p)
+
+    # Bridge custody signals
+    for m in BRIDGE_CUSTODY_PATTERN.finditer(text):
+        v = m.group(1)
+        if v not in result.bridge_custody_signals:
+            result.bridge_custody_signals.append(v)
 
     # Accounting variables
     for m in ACCOUNTING_VAR_PATTERN.finditer(text):
@@ -1473,6 +1489,11 @@ def _build_value_custody(
         if r.external_protocols:
             protos = ", ".join(r.external_protocols)
             external.append(f"{r.path} → {protos}")
+
+        # Bridge custody: lock/unlock, relayer, rate limiting patterns
+        if r.bridge_custody_signals:
+            signals = ", ".join(r.bridge_custody_signals)
+            direct.append(f"{r.path} (bridge custody: {signals})")
 
         # Accounting-only: has accounting vars but no self-balance and no transfers
         if r.accounting_vars and not r.has_self_balance and not r.token_transfers:

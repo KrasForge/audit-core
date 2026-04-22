@@ -12,6 +12,12 @@ These are harder to detect statically because they depend on protocol-specific i
 | 14.4 | Missing slashing conditions | Validator/staker not slashed for provable misbehavior | ✅ | `build_logic_risks` — staking/validator without slash/penalty function |
 | 14.5 | Interest rate model error | Rate curve has discontinuity at utilization boundaries, 0% utilization edge case, or overflow at 100% | ✅ | `build_logic_risks` — rate function without boundary clamping detection |
 | 14.6 | Withdrawal queue fairness violation | FIFO violated, large withdrawal blocks small ones, or queue can be griefed to DOS | ✅ | `build_logic_risks` — queue without FIFO/partial fill or bounded length |
+| 14.7 | Dual-path state conflict | Emergency and normal paths write overlapping state without shared boolean guard → ghost entries / double-spend | ✅ | `emergency` rule category; Semgrep `emergency-no-completion-guard`; Slither `audit-core-dual-path-conflict` |
+| 14.8 | *(reserved)* | | | |
+| 14.9 | One-sided conditional storage update | If-without-else updates a storage counter (increment, decrement, or assign) — diverges over time | ✅ | `accounting` rule category; Semgrep `one-sided-conditional-storage-update` |
+| 14.10 | Mint-without-burn lifecycle asymmetry | Contract mints tokens but has no corresponding burn path — supply grows unboundedly | ✅ | `accounting` rule category; Semgrep `mint-without-burn` |
+| 14.11 | Zero-key sentinel collision in mapping | Mapping enable/register function doesn't guard against key==0 — activates uninitialised zero-slot | ✅ | `accounting` rule category; Semgrep `zero-sentinel-mapping-enable` |
+| 14.12 | Sliding-window rate-limit boundary bypass | Rate-limit counter hard-reset to zero at window boundary — attacker extracts ~2x limit around reset | ✅ | `bridge` rule category; Slither `audit-core-sliding-window-rate-limit` |
 
 ## Detection Approach for Gaps
 

@@ -38,6 +38,9 @@ BUCKET_SIGNALS: dict[str, list[str]] = {
     ],
     "bridge-messaging": [
         "lzReceive", "ccipReceive", "trustedRemote", "endpoint",
+        "bridgeTokens", "receiveTokens", "relayer", "dailyLimit",
+        "originChain", "targetChain", "crossChain", "bridgeFrom",
+        "bridgeTo", "externalId", "mapId",
     ],
     "governance-timelock": [
         "propose", "vote", "execute", "queue", "quorum",
@@ -151,6 +154,9 @@ def _classify_sol_files(
             test_files.append(f)
         # Script files (forge scripts)
         elif "script" in parts or "scripts" in parts:
+            dep_files.append(f)
+        # Build artifacts (Hardhat / Typechain / cache)
+        elif any(p in ("artifacts", "typechain-types", "typechain", "cache") for p in parts):
             dep_files.append(f)
         # Dependency files
         elif any(f.is_relative_to(d) for d in dep_dirs):

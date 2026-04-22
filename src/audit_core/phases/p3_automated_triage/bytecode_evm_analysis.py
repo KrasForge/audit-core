@@ -2486,3 +2486,524 @@ def run_bytecode_evm_analysis(
     save_raw(output_dir, "phase-3.1.3-summary", "\n".join(summary_lines))
 
     return result
+
+
+# ── Bytecode cross-referencing / synthesis helpers ────────────────────────
+
+_METAMORPHIC_DETECTORS: frozenset[str] = frozenset({
+    "metamorphic-create2-selfdestruct",
+    "metamorphic-delegatecall-selfdestruct",
+    "metamorphic-create-selfdestruct",
+    "selfdestruct-present",
+    "bytecode-upgrade-gained-selfdestruct",
+})
+
+_DANGEROUS_OPCODE_DETECTORS: frozenset[str] = frozenset({
+    "delegatecall-detected",
+    "selfdestruct-detected",
+    "callcode-detected",
+    "callcode-deprecated",
+    "metamorphic-create2-selfdestruct",
+    "metamorphic-delegatecall-selfdestruct",
+})
+
+_UPGRADE_RISK_DETECTORS: frozenset[str] = frozenset({
+    "bytecode-upgrade-new-selectors",
+    "bytecode-upgrade-new-storage-slots",
+    "bytecode-upgrade-gained-selfdestruct",
+    "bytecode-upgrade-gained-create2",
+    "bytecode-upgrade-gained-callcode",
+    "bytecode-upgrade-gained-delegatecall",
+    "bytecode-upgrade-new-call-sites",
+})
+
+_TRANSIENT_RISK_DETECTORS: frozenset[str] = frozenset({
+    "transient-storage-reentrancy-risk",
+    "transient-storage-uninitialised-read",
+})
+
+_SEV_ORDER: dict[str, int] = {
+    "High": 3, "Medium": 2, "Low": 1, "Informational": 0,
+}
+
+
+def _bytecode_custody_labels(value_flow: dict) -> set[str]:
+    """Return the set of direct-custody contract labels from *value_flow*."""
+    return set(value_flow.get("valueCustody", {}).get("direct", []))
+
+
+def _label_in_custody(label: str, custody: set[str]) -> bool:
+    return any(label.endswith(c) or c.endswith(label) for c in custody)
+
+
+def cross_ref_bytecode_with_triage(
+    static_analysis: dict,
+    triage: dict,
+) -> list[dict]:
+    """Cross-reference bytecode findings with Phase 3 triage confirmed leads.
+
+    Returns contracts where the same contract label (or address) appears in
+    both bytecode tool output and in ``triage.confirmedLeads``.  Surfaces
+    bytecode-confirmed evidence that corroborates a source-level finding.
+
+    Args:
+        static_analysis: Serialised :class:`StaticAnalysis` dict
+            (``runs[].findings[]``).
+        triage: Serialised triage artifact with ``confirmedLeads``.
+
+    Returns:
+        List of dicts with keys:
+            ``label``, ``bytecodeDetectors``, ``triageDetectors``,
+            ``bytecodeFindings``, ``triageFindings``, ``highestSeverity``.
+        Sorted descending by severity.
+    """
+    confirmed: list[dict] = triage.get("confirmedLeads", [])
+    if not confirmed:
+        return []
+
+    triage_by_label: dict[str, list[dict]] = {}
+    for lead in confirmed:
+        lbl = lead.get("file", "")
+        if lbl:
+            triage_by_label.setdefault(lbl, []).append(lead)
+
+    # Collect non-informational bytecode findings per label
+    bytecode_by_label: dict[str, list[dict]] = {}
+    for run in static_analysis.get("runs", []):
+        for f in run.get("findings", []):
+            if f.get("severity") == "Informational":
+                continue
+            lbl = f.get("file", "")
+            if lbl:
+                bytecode_by_label.setdefault(lbl, []).append(f)
+
+    results: list[dict] = []
+    for b_label, b_findings in bytecode_by_label.items():
+        matching_triage: list[dict] = []
+        for t_label, t_findings in triage_by_label.items():
+            if b_label == t_label or b_label.endswith(t_label) or t_label.endswith(b_label):
+                matching_triage.extend(t_findings)
+        if not matching_triage:
+            continue
+
+        all_sevs = [
+            _SEV_ORDER.get(f.get("severity", ""), 0)
+            for f in b_findings + matching_triage
+        ]
+        highest = {3: "High", 2: "Medium", 1: "Low", 0: "Informational"}.get(
+            max(all_sevs, default=0), "Low"
+        )
+
+        results.append({
+            "label": b_label,
+            "bytecodeDetectors": sorted({f.get("detector", "") for f in b_findings}),
+            "triageDetectors": sorted({f.get("detector", "") for f in matching_triage}),
+            "bytecodeFindings": b_findings[:10],
+            "triageFindings": matching_triage[:10],
+            "highestSeverity": highest,
+        })
+
+    results.sort(key=lambda x: _SEV_ORDER.get(x["highestSeverity"], 0), reverse=True)
+    return results
+
+
+def find_metamorphic_custody_risk(
+    static_analysis: dict,
+    value_flow: dict,
+) -> list[dict]:
+    """Flag metamorphic deployment patterns in direct-custody contracts.
+
+    CREATE2+SELFDESTRUCT or DELEGATECALL+SELFDESTRUCT in a contract that
+    holds direct custody of funds means the contract can be atomically
+    replaced while users believe the address is immutable.
+
+    Args:
+        static_analysis: Serialised :class:`StaticAnalysis` dict.
+        value_flow: Serialised value-flow artifact with ``valueCustody``.
+
+    Returns:
+        List of dicts with keys:
+            ``label``, ``detector``, ``severity``, ``description``, ``inCustody``.
+        Sorted descending by severity.
+    """
+    custody = _bytecode_custody_labels(value_flow)
+    if not custody:
+        return []
+
+    results: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+
+    for run in static_analysis.get("runs", []):
+        for f in run.get("findings", []):
+            if f.get("detector") not in _METAMORPHIC_DETECTORS:
+                continue
+            label = f.get("file", "")
+            if not label or not _label_in_custody(label, custody):
+                continue
+            key = (label, f.get("detector", ""))
+            if key in seen:
+                continue
+            seen.add(key)
+            results.append({
+                "label": label,
+                "detector": f.get("detector"),
+                "severity": f.get("severity"),
+                "description": f.get("description"),
+                "inCustody": True,
+            })
+
+    results.sort(key=lambda x: _SEV_ORDER.get(x.get("severity", ""), 0), reverse=True)
+    return results
+
+
+def find_dangerous_opcode_in_custody(
+    static_analysis: dict,
+    value_flow: dict,
+) -> list[dict]:
+    """Detect dangerous low-level opcodes in direct-custody contracts.
+
+    Bytecode tools (Heimdall, Mythril) and the built-in scanner confirm
+    DELEGATECALL, CALLCODE, and SELFDESTRUCT in deployed bytecode, bypassing
+    source-level obfuscation.  Finding them in a value-custody contract is a
+    priority review signal.
+
+    Args:
+        static_analysis: Serialised :class:`StaticAnalysis` dict.
+        value_flow: Serialised value-flow artifact with ``valueCustody``.
+
+    Returns:
+        List of dicts with keys:
+            ``label``, ``tool``, ``detector``, ``severity``, ``description``.
+        Sorted descending by severity.
+    """
+    custody = _bytecode_custody_labels(value_flow)
+    if not custody:
+        return []
+
+    results: list[dict] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    for run in static_analysis.get("runs", []):
+        tool = run.get("tool", "")
+        for f in run.get("findings", []):
+            if f.get("detector") not in _DANGEROUS_OPCODE_DETECTORS:
+                continue
+            label = f.get("file", "")
+            if not label or not _label_in_custody(label, custody):
+                continue
+            key = (label, tool, f.get("detector", ""))
+            if key in seen:
+                continue
+            seen.add(key)
+            results.append({
+                "label": label,
+                "tool": tool,
+                "detector": f.get("detector"),
+                "severity": f.get("severity"),
+                "description": f.get("description"),
+            })
+
+    results.sort(key=lambda x: _SEV_ORDER.get(x.get("severity", ""), 0), reverse=True)
+    return results
+
+
+def find_upgrade_diff_risks(
+    static_analysis: dict,
+    triage: dict,
+) -> list[dict]:
+    """Cross upgrade-diff bytecode findings with triage confirmed leads.
+
+    When an upgraded contract gains new ABI selectors, new storage slots, or
+    dangerous new opcodes AND that same contract has confirmed source-level
+    findings, the combination signals a regression or hidden-backdoor risk.
+
+    Args:
+        static_analysis: Serialised :class:`StaticAnalysis` dict.
+        triage: Serialised triage artifact with ``confirmedLeads``.
+
+    Returns:
+        List of dicts with keys:
+            ``label``, ``upgradeDiffDetectors``, ``triageDetectors``,
+            ``severity``, ``upgradeFindings``, ``triageFindings``.
+        Sorted descending by severity.
+    """
+    confirmed: list[dict] = triage.get("confirmedLeads", [])
+
+    triage_by_label: dict[str, list[dict]] = {}
+    for lead in confirmed:
+        lbl = lead.get("file", "")
+        if lbl:
+            triage_by_label.setdefault(lbl, []).append(lead)
+
+    upgrade_by_label: dict[str, list[dict]] = {}
+    for run in static_analysis.get("runs", []):
+        for f in run.get("findings", []):
+            if f.get("detector") not in _UPGRADE_RISK_DETECTORS:
+                continue
+            lbl = f.get("file", "")
+            if lbl:
+                upgrade_by_label.setdefault(lbl, []).append(f)
+
+    if not upgrade_by_label:
+        return []
+
+    results: list[dict] = []
+    for u_label, u_findings in upgrade_by_label.items():
+        matching_triage: list[dict] = []
+        for t_label, t_findings in triage_by_label.items():
+            if u_label == t_label or u_label.endswith(t_label) or t_label.endswith(u_label):
+                matching_triage.extend(t_findings)
+
+        all_sevs = [
+            _SEV_ORDER.get(f.get("severity", ""), 0)
+            for f in u_findings + matching_triage
+        ]
+        sev = max(all_sevs, default=1)
+        sev_label = {3: "High", 2: "Medium", 1: "Low", 0: "Informational"}.get(sev, "Low")
+
+        results.append({
+            "label": u_label,
+            "upgradeDiffDetectors": sorted({f.get("detector", "") for f in u_findings}),
+            "triageDetectors": sorted({f.get("detector", "") for f in matching_triage}),
+            "severity": sev_label,
+            "upgradeFindings": u_findings[:10],
+            "triageFindings": matching_triage[:10],
+        })
+
+    results.sort(key=lambda x: _SEV_ORDER.get(x.get("severity", ""), 0), reverse=True)
+    return results
+
+
+def score_high_entropy_contracts(
+    static_analysis: dict,
+    value_flow: dict,
+) -> list[dict]:
+    """Score contracts by opcode entropy and flag high-entropy custody contracts.
+
+    High Shannon entropy in the opcode distribution (> 5.5 bits) indicates
+    obfuscated, complex, or compiler-generated code.  Custody contracts with
+    high entropy deserve extra scrutiny as they may hide control-flow paths.
+
+    Parses ``entropy=X.XX`` from ``opcode-frequency`` finding descriptions.
+
+    Args:
+        static_analysis: Serialised :class:`StaticAnalysis` dict.
+        value_flow: Serialised value-flow artifact with ``valueCustody``.
+
+    Returns:
+        List of dicts sorted descending by entropy, with keys:
+            ``label``, ``entropy``, ``inCustody``, ``highEntropy``, ``topOpcodes``.
+    """
+    custody = _bytecode_custody_labels(value_flow)
+    _ENTROPY_THRESHOLD = 5.5
+
+    results: list[dict] = []
+    for run in static_analysis.get("runs", []):
+        for f in run.get("findings", []):
+            if f.get("detector") != "opcode-frequency":
+                continue
+            label = f.get("file", "")
+            desc = f.get("description", "")
+            m = re.search(r"entropy=(\d+\.\d+)", desc)
+            if not m:
+                continue
+            entropy = float(m.group(1))
+            top_match = re.search(r"top:\s*(.+)$", desc)
+            top_opcodes = top_match.group(1).strip() if top_match else ""
+            in_custody = _label_in_custody(label, custody) if custody else False
+            results.append({
+                "label": label,
+                "entropy": entropy,
+                "inCustody": in_custody,
+                "highEntropy": entropy > _ENTROPY_THRESHOLD,
+                "topOpcodes": top_opcodes,
+            })
+
+    results.sort(key=lambda x: x["entropy"], reverse=True)
+    return results
+
+
+def find_transient_storage_risks(
+    static_analysis: dict,
+    triage: dict,
+) -> list[dict]:
+    """Cross EIP-1153 transient storage risks with triage confirmed leads.
+
+    ``transient-storage-reentrancy-risk`` or ``transient-storage-uninitialised-read``
+    combined with a reentrancy or accounting confirmed lead on the same
+    contract creates a high-priority cross-function risk.
+
+    Args:
+        static_analysis: Serialised :class:`StaticAnalysis` dict.
+        triage: Serialised triage artifact with ``confirmedLeads``.
+
+    Returns:
+        List of dicts with keys:
+            ``label``, ``transientDetectors``, ``triageDetectors``,
+            ``reentrancyTriageHits``, ``transientFindings``, ``triageFindings``.
+        Sorted descending by ``reentrancyTriageHits``.
+    """
+    confirmed: list[dict] = triage.get("confirmedLeads", [])
+
+    triage_by_label: dict[str, list[dict]] = {}
+    for lead in confirmed:
+        lbl = lead.get("file", "")
+        if lbl:
+            triage_by_label.setdefault(lbl, []).append(lead)
+
+    transient_by_label: dict[str, list[dict]] = {}
+    for run in static_analysis.get("runs", []):
+        for f in run.get("findings", []):
+            if f.get("detector") not in _TRANSIENT_RISK_DETECTORS:
+                continue
+            lbl = f.get("file", "")
+            if lbl:
+                transient_by_label.setdefault(lbl, []).append(f)
+
+    if not transient_by_label:
+        return []
+
+    _REENTRANCY_KEYWORDS = frozenset({
+        "reentrancy", "reentrant", "accounting", "balance", "transfer",
+    })
+
+    results: list[dict] = []
+    for ts_label, ts_findings in transient_by_label.items():
+        matching_triage: list[dict] = []
+        for t_label, t_findings in triage_by_label.items():
+            if ts_label == t_label or ts_label.endswith(t_label) or t_label.endswith(ts_label):
+                matching_triage.extend(t_findings)
+
+        reentrancy_hits = sum(
+            1 for tl in matching_triage
+            if any(
+                kw in tl.get("detector", "").lower()
+                or kw in tl.get("description", "").lower()
+                for kw in _REENTRANCY_KEYWORDS
+            )
+        )
+        results.append({
+            "label": ts_label,
+            "transientDetectors": sorted({f.get("detector", "") for f in ts_findings}),
+            "triageDetectors": sorted({f.get("detector", "") for f in matching_triage}),
+            "reentrancyTriageHits": reentrancy_hits,
+            "transientFindings": ts_findings[:10],
+            "triageFindings": matching_triage[:10],
+        })
+
+    results.sort(key=lambda x: x["reentrancyTriageHits"], reverse=True)
+    return results
+
+
+def find_dead_code_in_custody(
+    static_analysis: dict,
+    value_flow: dict,
+) -> list[dict]:
+    """Detect unreachable JUMPDEST regions in direct-custody contracts.
+
+    Unreachable bytecode in custody contracts may hide deprecated logic,
+    emergency backdoors, or compiler artefacts that could be activated by
+    a future upgrade or unusual call path.
+
+    Args:
+        static_analysis: Serialised :class:`StaticAnalysis` dict.
+        value_flow: Serialised value-flow artifact with ``valueCustody``.
+
+    Returns:
+        List of dicts with keys:
+            ``label``, ``detector``, ``description``, ``inCustody``.
+    """
+    custody = _bytecode_custody_labels(value_flow)
+    if not custody:
+        return []
+
+    _DEAD_CODE_DETECTORS: frozenset[str] = frozenset({
+        "jumpdest-dead-code",
+        "jumpdest-unreachable",
+    })
+
+    results: list[dict] = []
+    seen: set[str] = set()
+
+    for run in static_analysis.get("runs", []):
+        for f in run.get("findings", []):
+            if f.get("detector") not in _DEAD_CODE_DETECTORS:
+                continue
+            label = f.get("file", "")
+            if not label or not _label_in_custody(label, custody):
+                continue
+            if label in seen:
+                continue
+            seen.add(label)
+            results.append({
+                "label": label,
+                "detector": f.get("detector"),
+                "description": f.get("description"),
+                "inCustody": True,
+            })
+
+    return results
+
+
+def score_gas_cliff_functions(
+    static_analysis: dict,
+    threat_model: dict,
+) -> list[dict]:
+    """Flag high-gas functions that overlap with the threat-model review queue.
+
+    A function with a worst-case gas estimate exceeding the threshold that is
+    also listed as a review entry point is a concrete DoS / gas-griefing
+    candidate.
+
+    Parses ``selector=gas`` pairs from ``function-gas-high`` finding
+    descriptions (e.g. ``"0xabc123=120,000"``).
+
+    Args:
+        static_analysis: Serialised :class:`StaticAnalysis` dict.
+        threat_model: Serialised threat-model artifact with ``reviewQueue``.
+
+    Returns:
+        List of dicts sorted descending by ``worstCaseGas``, with keys:
+            ``label``, ``selector``, ``worstCaseGas``, ``inReviewQueue``,
+            ``reviewQueueEntry``.
+    """
+    review_queue: list[dict] = threat_model.get("reviewQueue", [])
+
+    rq_names: set[str] = set()
+    for entry in review_queue:
+        for ep in entry.get("entryPoints", []):
+            rq_names.add(ep.lower())
+        name = entry.get("name", entry.get("contract", ""))
+        if name:
+            rq_names.add(name.lower())
+
+    results: list[dict] = []
+    for run in static_analysis.get("runs", []):
+        for f in run.get("findings", []):
+            if f.get("detector") != "function-gas-high":
+                continue
+            label = f.get("file", "")
+            desc = f.get("description", "")
+            # Parse "selector=gas" pairs: e.g. "0xabc123=120,000" or "(root)=55,000"
+            pairs = re.findall(r"(0x[0-9a-fA-F]+|\(root\))=(\d[\d,]*)", desc)
+            for sel, gas_str in pairs:
+                gas = int(gas_str.replace(",", ""))
+                in_rq = sel.lower() in rq_names or label.lower() in rq_names
+                rq_match = next(
+                    (
+                        e for e in review_queue
+                        if sel.lower() in [ep.lower() for ep in e.get("entryPoints", [])]
+                        or label.lower() in e.get("contract", "").lower()
+                    ),
+                    None,
+                )
+                results.append({
+                    "label": label,
+                    "selector": sel,
+                    "worstCaseGas": gas,
+                    "inReviewQueue": in_rq,
+                    "reviewQueueEntry": rq_match,
+                })
+
+    results.sort(key=lambda x: x["worstCaseGas"], reverse=True)
+    return results

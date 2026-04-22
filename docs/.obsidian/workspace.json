@@ -13,12 +13,12 @@
             "state": {
               "type": "markdown",
               "state": {
-                "file": "2. threat-modeling/2.1.2 boundary analysis.md",
+                "file": "agent-prompts/phase-2-threat-modeling.md",
                 "mode": "source",
                 "source": false
               },
               "icon": "lucide-file",
-              "title": "2.1.2 boundary analysis"
+              "title": "phase-2-threat-modeling"
             }
           }
         ]
@@ -185,6 +185,27 @@
   },
   "active": "3cbe20b86737a000",
   "lastOpenFiles": [
+    "audit-core-roo-integration.md",
+    "add-audit-core-mcp.md",
+    "agent-prompts/soroban/phase-5-dynamic-analysis-soroban.md",
+    "agent-prompts/soroban/phase-4-manual-review-soroban.md",
+    "agent-prompts/soroban/phase-3-triage-soroban.md",
+    "agent-prompts/soroban/phase-2-threat-modeling-soroban.md",
+    "agent-prompts/soroban/phase-1-fingerprinting-soroban.md",
+    "agent-prompts/soroban",
+    "agent-prompts/phase-1-fingerprinting.md",
+    "agent-prompts/phase-0-scoping.md",
+    "agent-prompts/phase-2-threat-modeling.md",
+    "agent-prompts/soroban/phase-5-dynamic-analysis-soroban.md.tmp",
+    "agent-prompts/soroban/phase-4-manual-review-soroban.md.tmp",
+    "agent-prompts/soroban/phase-3-triage-soroban.md.tmp",
+    "agent-prompts/soroban/phase-2-threat-modeling-soroban.md.tmp",
+    "agent-prompts/soroban/phase-1-fingerprinting-soroban.md.tmp",
+    "agent-prompts/phase-9-remediation.md.tmp",
+    "agent-prompts/phase-8-reporting.md.tmp",
+    "agent-prompts/phase-7-severity.md.tmp",
+    "agent-prompts/phase-5-dynamic-analysis.md.tmp",
+    "2. threat-modeling/2.1.2 boundary analysis.md",
     "3. automated-triage/3.2.2 cross-referencing.md",
     "6. exploit-development/6A/6A. automated-exploit-prep.md",
     "4. manual-review/4C/4.5.8 euler-price-oracles.md",
@@ -199,27 +220,6 @@
     "4. manual-review/4C/4.12.8 mcp-mev.md",
     "4. manual-review/4C/4.4.7 mcp-safe.md",
     "1. fingerprinting/1.6.1.3 mcp-solodit.md",
-    "0. scoping/0.2.3 mcp-gitlab.md",
-    "3. automated-triage/3.2.2.3 mcp-forta.md",
-    "1. fingerprinting/1.6.2.4 mcp-defillama.md",
-    "1. fingerprinting/1.3.2.14 mcp-openchain.md",
-    "1. fingerprinting/1.3.1.11 mcp-blockscout.md",
-    "1. fingerprinting/1.3.1.10 mcp-sourcify.md",
-    "agent-prompts/phase-6-exploit-dev.md",
-    "6. exploit-development/6. exploit-development.md",
-    "6. exploit-development/6C/6.3 incentive-to-exploit check.md",
-    "6. exploit-development/6C/6.2 writing the poc.md",
-    "6. exploit-development/6C/6.1 proving a finding.md",
-    "5. dynamic-analysis/5. dynamic-analysis.md",
-    "agent-prompts/soroban",
-    "agent-prompts/sedFtW88C",
-    "bug classes",
-    "1. fingerprinting/graph-analysis.json",
-    "agent-prompts",
-    "1. fingerprinting/diagrams",
-    "8. reporting/report-validation.json",
-    "3. automated-triage/visualizations.json",
-    "6. exploit-development/exploit-validation.json",
-    "6. exploit-development/exploit-prep.json"
+    "0. scoping/0.2.3 mcp-gitlab.md"
   ]
 }

@@ -10,8 +10,11 @@ Paste the prompt below into VS Code Agent mode to run full fingerprinting on a S
 
 ```
 Target repo: /path/to/target
+Output dir: ./audit-output
 
 Run audit-core Phase 1 (Fingerprinting) on the repo above.
+All tools accept an optional output_dir parameter. Default: {repo}/audit-output/
+Phase 1 artifacts are written to: {output_dir}/p1_fingerprinting/
 
 ### Step 1: Environment & Surface
 Run environment_setup.
@@ -64,6 +67,31 @@ Read each artifact. Flag:
 - Known vulnerable ABI patterns
 - High similarity scores between contracts (copy-paste bugs)
 
+### Step 6b: Security Surface Analysis
+Run return_value_assumptions.
+Read audit://return-value-assumptions.json. Flag:
+- Discarded ERC-20 return values (silent transfer failures)
+- Oracle values used in arithmetic without validation
+- Control-flow decisions based on external state
+
+Run token_compatibility_matrix.
+Read audit://token-compat.json. For each value-moving function, check compatibility with:
+- Fee-on-transfer tokens, rebasing tokens, ERC-777 callbacks
+- Zero-decimal tokens, no-return transfers, pausable/blocklisted tokens
+
+Run read_only_reentrancy.
+Read audit://read-only-reentrancy.json. Identify:
+- View/pure functions that return stale state during callback windows
+- The pattern behind Curve, Balancer, and Euler exploits
+
+### Step 6c: ERC Compliance
+Run erc_compliance.
+Read audit://erc-compliance.json. Check:
+- ERC-4626 rounding direction compliance
+- ERC-2612 permit replay protection
+- ERC-4337 UserOp validation rules
+- ERC-1155 batch callback safety
+
 ### Step 7: Documentation Recon
 Run doc_recon.
 Read audit://recon.json. Extract:
@@ -77,6 +105,13 @@ Run source_level_arch_viz — call graphs, inheritance, sequence diagrams.
 Run storage_layout_viz — storage layout for upgrade safety.
 Run bytecode_arch_viz — bytecode-level CFGs.
 
+If the protocol is upgradeable, also run:
+Run storage_layout_diff(base_layout_json=<base>, head_layout_json=<head>) — diff storage layouts between revisions.
+Read audit://storage-layout-diff.json. Flag:
+- Added, removed, or type-changed slots
+- Storage gap exhaustion and collisions
+- Renamed or shifted variables
+
 Run graph_analysis — parse all visualization artifacts, extract structural facts, cross-reference.
 Read audit://graph-analysis.json.
 
@@ -87,12 +122,28 @@ After all tools complete, present a protocol profile:
 3. **ERCs:** Which standards are implemented and compliance status
 4. **Scale:** nSLOC, contract count, dependency count
 5. **Coverage:** Line/branch coverage baseline, zero-coverage contracts
-6. **Risk Signals:** Selector collisions, known vuln patterns, similar code blocks, dependency risks
-7. **History:** Previous audits, known exploits, spec drift, git hotspots
-8. **Actors:** Privileged roles, admin powers, trust assumptions
-9. **Value Flow:** Token paths, custody, fees, MEV surface
+6. **Risk Signals:** Selector collisions, known vuln patterns, similar code blocks, dependency risks, unchecked return values, read-only reentrancy surface
+7. **Token Compatibility:** Which value-moving functions are vulnerable to weird tokens
+8. **ERC Compliance:** Compliance issues per detected standard
+9. **History:** Previous audits, known exploits, spec drift, git hotspots
+10. **Actors:** Privileged roles, admin powers, trust assumptions
+11. **Value Flow:** Token paths, custody, fees, MEV surface
 
 Recommend proceeding to Phase 2 (Threat Modeling) and highlight which risk areas should drive threat model focus.
+
+---
+### Available audit-core MCP Tools (all phases)
+Phase 0 — Scoping: scope_recon, provenance_check, target_profile
+Phase 1 — Fingerprinting: environment_setup, surface_scan, control_plane_scan, value_flow_scan, dependency_scan, test_scan, return_value_assumptions, token_compatibility_matrix, doc_recon, metadata_fingerprint, selector_fingerprint, abi_fingerprint, structural_fingerprint, similarity_fingerprint, read_only_reentrancy, fingerprinting_questions, forge_coverage, hardhat_coverage, source_level_arch_viz, storage_layout_viz, storage_layout_diff, erc_compliance, bytecode_arch_viz, graph_analysis
+Phase 2 — Threat Modeling: trust_boundaries, boundary_analysis, environment_audit, threat_tooling, spec_reconstruction, review_planning, threat_outputs, vm_semantic_diff, state_machine_analysis, message_lifecycle_analysis, config_interaction_analysis, oapp_integration_misuse_analysis, cross_chain_code_scan, assumption_liveness_analysis, scenario_harness_generator
+Phase 3 — Automated Triage: standard_static_analyzers, triage_workflow, known_exploit_matching, coverage_analysis
+Phase 4 — Manual Review: review_prep, review_workspace, add_finding, add_suspicious_site, promote_to_exploit_candidate, add_untested_invariant
+Phase 5 — Dynamic Analysis: test_prep, test_workspace, test_results
+Phase 6 — Exploit Development: exploit_prep, exploit_validation, validated_findings, economic_modeling
+Phase 7 — Severity Triage: severity_prep, severity_calibration, severity_triage
+Phase 8 — Reporting: report_prep, report_validation, report_write
+Phase 9 — Remediation: remediation_check
+Utility: list_artifacts, list_external_servers, check_external_server_env
 ```
 
 ---
@@ -120,6 +171,11 @@ Recommend proceeding to Phase 2 (Threat Modeling) and highlight which risk areas
 | `storage_layout_viz` | 1.7.2 | Storage layout extraction and upgrade baseline | `storage-layout.json` |
 | `bytecode_arch_viz` | 1.7.3 | Bytecode-level CFGs and decompilation | `bytecode-viz.json` |
 | `graph_analysis` | 1.7.5 | Parse visualization graphs, extract structural facts | `graph-analysis.json` |
+| `storage_layout_diff` | 1.7.2b | Diff two storage layouts for upgrade safety (slot changes, collisions) | `storage-layout-diff.json` |
+| `erc_compliance` | 1.8 | ERC compliance matrix: rounding, replay, validation, batch safety | `erc-compliance.json` |
+| `return_value_assumptions` | 1.2.6 | Unchecked external-call return values and manipulation-sensitive reads | `return-value-assumptions.json` |
+| `token_compatibility_matrix` | 1.2.6b | Per-function weird-token compatibility (fee-on-transfer, rebasing, etc.) | `token-compat.json` |
+| `read_only_reentrancy` | 1.7.6 | Read-only reentrancy surface: view functions returning stale state | `read-only-reentrancy.json` |
 
 ---
 
@@ -129,6 +185,7 @@ Recommend proceeding to Phase 2 (Threat Modeling) and highlight which risk areas
 |----------|--------|
 | `audit://scope.json` | Phase 0 |
 | `audit://provenance.json` | Phase 0 |
+| `audit://target-profile.json` | Phase 0 |
 
 ---
 
@@ -145,6 +202,11 @@ Recommend proceeding to Phase 2 (Threat Modeling) and highlight which risk areas
 | `audit://attack-surface.json` | Lifecycle events, timing, encoding, invariant hints |
 | `audit://recon.json` | Previous audits, exploits, spec-drift, git hotspots |
 | `audit://graph-analysis.json` | Structural facts from architecture visualizations |
+| `audit://erc-compliance.json` | ERC compliance issues per detected standard |
+| `audit://return-value-assumptions.json` | Unchecked return values and manipulation-sensitive reads |
+| `audit://token-compat.json` | Per-function weird-token compatibility matrix |
+| `audit://read-only-reentrancy.json` | Read-only reentrancy surface map |
+| `audit://storage-layout-diff.json` | Storage layout diff between revisions (if upgradeable) |
 | Various fingerprint artifacts | Selector collisions, ABI patterns, similarity scores |
 
 ---

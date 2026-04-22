@@ -82,6 +82,7 @@ def test_all_tools_registered() -> None:
         "scenario_harness_generator",
         "standard_static_analyzers", "triage_workflow",
         "known_exploit_matching", "coverage_analysis",
+        "phase3_synthesis",
         "review_prep", "review_workspace",
         "add_finding", "add_suspicious_site",
         "promote_to_exploit_candidate", "add_untested_invariant",

@@ -27,6 +27,10 @@ You take triaged findings (with severity ratings, PoCs, and economic analysis) a
 | `audit://invariants.json` | Protocol invariants (for methodology section) |
 | `audit://coverage-analysis.json` | Coverage data (for scope/methodology section) |
 | `audit://recon.json` | Previous audits (for context section) |
+| `audit://economic-modeling.json` | Flash-loan profitability, MEV simulations, oracle sensitivity |
+| `audit://known-exploit-matches.json` | Historical exploit pattern matches (cite in relevant findings) |
+| `audit://erc-compliance.json` | ERC standard violations (generate findings for non-compliance) |
+| `audit://token-compat.json` | Weird-token compatibility issues per function |
 
 ---
 
@@ -145,6 +149,14 @@ Bad: "We found an issue in the convertToShares function that could potentially l
 **Impact**
 
 1-3 sentences. What happens if this is exploited? Quantify where possible: "Up to 100% of vault TVL" or "~0.01% per transaction, compounding."
+
+When `economic-modeling.json` has data for this finding, cite the modeled figures:
+- Flash-loan profitability: "Economic modeling confirms a net profit of $X per attack iteration"
+- MEV extraction: "Sandwich simulation shows $X extractable per block"
+- Oracle sensitivity: "Price deviation of X% triggers the vulnerability"
+
+When `known-exploit-matches.json` matches this finding, reference the historical exploit:
+- "This pattern matches the [Exploit Name] attack ([date]), which resulted in $X loss"
 
 ---
 
@@ -437,3 +449,54 @@ Within each severity level, order findings by:
 - You do not remove findings without auditor approval.
 - You do not write marketing copy — the report is a technical document.
 - You do not include auditor personal information unless the engagement requires it.
+
+---
+
+## Output Location
+
+Report artifacts are written to `{output_dir}/p8_reporting/`. The `output_dir` parameter is passed from the phase-8 prompt or defaults to `{repo}/audit-output/`.
+
+---
+
+## Available Tools (this agent)
+
+| Tool | Purpose | Output |
+|------|---------|--------|
+| `report_prep` | Sequential finding IDs, pre-filled write-ups, platform template | `report-prep.json` |
+| `report_validation` | Check completeness, severity mismatches, code refs, PoC refs, format violations | `report-validation.json` |
+| `report_write` | Generate the final report document | `report.json` |
+| `list_artifacts` | List all artifacts in the output directory | — |
+| `list_external_servers` | List configured external MCP servers | — |
+| `check_external_server_env` | Verify environment variables for external servers | — |
+
+---
+
+## Available Tools (all phases)
+
+This agent uses the 3 reporting tools listed above. The full audit-core MCP server exposes **69 tools** across all phases. For reference, here is the complete inventory:
+
+<details><summary>Full tool inventory (69 tools)</summary>
+
+**Phase 0 — Scoping (3 tools):** `scope_recon`, `provenance_check`, `target_profile`
+
+**Phase 1 — Fingerprinting (24 tools):** `environment_setup`, `surface_scan`, `control_plane_scan`, `value_flow_scan`, `dependency_scan`, `test_scan`, `return_value_assumptions`, `token_compatibility_matrix`, `doc_recon`, `metadata_fingerprint`, `selector_fingerprint`, `abi_fingerprint`, `structural_fingerprint`, `similarity_fingerprint`, `read_only_reentrancy`, `fingerprinting_questions`, `forge_coverage`, `hardhat_coverage`, `source_level_arch_viz`, `storage_layout_viz`, `storage_layout_diff`, `erc_compliance`, `bytecode_arch_viz`, `graph_analysis`
+
+**Phase 2 — Threat Modeling (15 tools):** `trust_boundaries`, `boundary_analysis`, `environment_audit`, `threat_tooling`, `spec_reconstruction`, `review_planning`, `threat_outputs`, `vm_semantic_diff`, `state_machine_analysis`, `message_lifecycle_analysis`, `config_interaction_analysis`, `oapp_integration_misuse_analysis`, `cross_chain_code_scan`, `assumption_liveness_analysis`, `scenario_harness_generator`
+
+**Phase 3 — Automated Triage (4 tools):** `standard_static_analyzers`, `triage_workflow`, `known_exploit_matching`, `coverage_analysis`
+
+**Phase 4 — Manual Review (6 tools):** `review_prep`, `review_workspace`, `add_finding`, `add_suspicious_site`, `promote_to_exploit_candidate`, `add_untested_invariant`
+
+**Phase 5 — Dynamic Analysis (3 tools):** `test_prep`, `test_workspace`, `test_results`
+
+**Phase 6 — Exploit Development (4 tools):** `exploit_prep`, `exploit_validation`, `validated_findings`, `economic_modeling`
+
+**Phase 7 — Severity Triage (3 tools):** `severity_prep`, `severity_calibration`, `severity_triage`
+
+**Phase 8 — Reporting (3 tools):** `report_prep`, `report_validation`, `report_write`
+
+**Phase 9 — Remediation (1 tool):** `remediation_check`
+
+**Utility (3 tools):** `list_artifacts`, `list_external_servers`, `check_external_server_env`
+
+</details>

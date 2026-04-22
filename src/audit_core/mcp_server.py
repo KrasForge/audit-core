@@ -2717,7 +2717,10 @@ _EXTERNAL_SERVERS: list[dict] = [
 
 
 @mcp.tool()
-def list_external_servers(tier: int | None = None) -> list[dict]:
+def list_external_servers(
+    tier: int | None = None,
+    engagement_type: str | None = None,
+) -> list[dict]:
     """List external MCP servers that complement audit-core.
 
     These servers provide on-chain data, web search, and knowledge base
@@ -2725,12 +2728,29 @@ def list_external_servers(tier: int | None = None) -> list[dict]:
     Filter by tier (1=essential, 2=high-value, 3=nice-to-have,
     4=extended-coverage, 5=domain-specific, 6=niche-conditional).
 
+    Pass ``engagement_type="bug_bounty"`` to elevate the immunefi server
+    to Tier 1 and move it to the top of the list automatically.
+
     Servers with ``"routing": "fetch"`` don't need a separate install —
     use mcp-fetch to hit their endpoints directly.
     """
+    servers = _EXTERNAL_SERVERS
+
+    # For bug-bounty engagements, elevate immunefi to Tier 1 and surface it first
+    if engagement_type in ("bug_bounty", "immunefi"):
+        immunefi_elevated = None
+        rest: list[dict] = []
+        for s in servers:
+            if s["name"] == "immunefi":
+                immunefi_elevated = {**s, "tier": 1}
+            else:
+                rest.append(s)
+        if immunefi_elevated:
+            servers = [immunefi_elevated] + rest
+
     if tier is not None:
-        return [s for s in _EXTERNAL_SERVERS if s["tier"] == tier]
-    return _EXTERNAL_SERVERS
+        return [s for s in servers if s["tier"] == tier]
+    return servers
 
 
 @mcp.tool()

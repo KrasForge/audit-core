@@ -827,6 +827,36 @@ def _gas_py(repo: Path, dirs: list[Path]) -> list[GasPattern]:
 # ── orchestrator ────────────────────────────────────────────────────────
 
 
+def _extract_synthesis_leads(
+    phase3_synthesis: dict,
+    top_n: int = 50,
+) -> list[dict]:
+    """Return the top-*top_n* entries from the synthesis review priority queue.
+
+    Each entry preserves the synthesis fields (entryPoint, accessControl,
+    finalPriority, boostReasons) so the Phase 4 reviewer has an ordered
+    work queue ready to use.
+    """
+    queue: list[dict] = phase3_synthesis.get("reviewPriorityQueue", [])
+    # Already sorted descending by finalPriority from Phase 3 synthesis
+    leads: list[dict] = []
+    seen_eps: set[str] = set()
+    for entry in queue:
+        ep = entry.get("entryPoint", "")
+        if ep and ep not in seen_eps:
+            seen_eps.add(ep)
+            leads.append({
+                "entryPoint": ep,
+                "accessControl": entry.get("accessControl", ""),
+                "callChain": entry.get("callChain", []),
+                "finalPriority": entry.get("finalPriority", 0),
+                "boostReasons": entry.get("boostReasons", []),
+            })
+        if len(leads) >= top_n:
+            break
+    return leads
+
+
 def run_automated_review_prep(
     repo: Path,
     *,
@@ -834,6 +864,7 @@ def run_automated_review_prep(
     skip_tools: bool = False,
     fingerprint: dict | None = None,
     graph_analysis: dict | None = None,
+    phase3_synthesis: dict | None = None,
 ) -> ReviewPrep:
     """Phase 4A — Automated Review Prep → ReviewPrep.
 
@@ -843,9 +874,12 @@ def run_automated_review_prep(
       4A.3 — Dependency CVE Scan
       4A.4 — Upgradeability Safety Check
       4A.5 — Gas / DoS Pattern Scan
+      4A.6 — Phase 3 Synthesis Bridge (top priority queue entries)
 
     Pass ``fingerprint={"framework": "soroban"}`` to activate Rust/Soroban
     code paths.  All other fingerprint values use the EVM/Solidity paths.
+    When ``phase3_synthesis`` is provided the top-50 entries from the
+    synthesis ``reviewPriorityQueue`` are attached as ``synthesisLeads``.
     """
     _log("starting automated review prep")
 
@@ -881,6 +915,11 @@ def run_automated_review_prep(
     prep.gasPatterns = scan_gas_patterns(
         repo, skip_tools=skip_tools, fingerprint=fingerprint,
     )
+
+    # 4A.6 — Phase 3 synthesis bridge
+    if phase3_synthesis:
+        prep.synthesisLeads = _extract_synthesis_leads(phase3_synthesis)
+        _log(f"attached {len(prep.synthesisLeads)} synthesis leads from priority queue")
 
     _log("done")
     return prep

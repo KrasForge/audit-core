@@ -8,8 +8,11 @@ Paste the prompt below into VS Code Agent mode to run dynamic analysis (fuzzing,
 
 ```
 Target repo: /path/to/target
+Output dir: ./audit-output
 
 Run audit-core Phase 5 (Dynamic Analysis) on the repo above.
+All tools accept an optional output_dir parameter. Default: {repo}/audit-output/
+Phase 5 artifacts are written to: {output_dir}/p5_dynamic_analysis/
 
 ### Step 1: Test Prep (Automated)
 Run test_prep.
@@ -22,6 +25,7 @@ Summarize:
 - How many existing tests? What's the quality baseline?
 - Which invariants from Phase 2 (invariants.json) have no corresponding test?
 - Which untested invariants from Phase 4 (untested-invariants.json) need fuzz campaigns?
+- Are there scenario harnesses from Phase 2 (scenario-harnesses.json) ready to integrate?
 
 ### Step 2: Test Workspace (Semi-Automated)
 Run test_workspace.
@@ -61,6 +65,20 @@ Summarize:
 5. **Exploit Candidates:** Any new findings that should be promoted for Phase 6 PoC
 
 Recommend proceeding to Phase 6 (Exploit Development) with the combined finding set from Phase 4 + Phase 5.
+
+---
+### Available audit-core MCP Tools (all phases)
+Phase 0 — Scoping: scope_recon, provenance_check, target_profile
+Phase 1 — Fingerprinting: environment_setup, surface_scan, control_plane_scan, value_flow_scan, dependency_scan, test_scan, return_value_assumptions, token_compatibility_matrix, doc_recon, metadata_fingerprint, selector_fingerprint, abi_fingerprint, structural_fingerprint, similarity_fingerprint, read_only_reentrancy, fingerprinting_questions, forge_coverage, hardhat_coverage, source_level_arch_viz, storage_layout_viz, storage_layout_diff, erc_compliance, bytecode_arch_viz, graph_analysis
+Phase 2 — Threat Modeling: trust_boundaries, boundary_analysis, environment_audit, threat_tooling, spec_reconstruction, review_planning, threat_outputs, vm_semantic_diff, state_machine_analysis, message_lifecycle_analysis, config_interaction_analysis, oapp_integration_misuse_analysis, cross_chain_code_scan, assumption_liveness_analysis, scenario_harness_generator
+Phase 3 — Automated Triage: standard_static_analyzers, triage_workflow, known_exploit_matching, coverage_analysis
+Phase 4 — Manual Review: review_prep, review_workspace, add_finding, add_suspicious_site, promote_to_exploit_candidate, add_untested_invariant
+Phase 5 — Dynamic Analysis: test_prep, test_workspace, test_results
+Phase 6 — Exploit Development: exploit_prep, exploit_validation, validated_findings, economic_modeling
+Phase 7 — Severity Triage: severity_prep, severity_calibration, severity_triage
+Phase 8 — Reporting: report_prep, report_validation, report_write
+Phase 9 — Remediation: remediation_check
+Utility: list_artifacts, list_external_servers, check_external_server_env
 ```
 
 ---
@@ -87,6 +105,10 @@ Recommend proceeding to Phase 6 (Exploit Development) with the combined finding 
 | `audit://findings.json` | Phase 4 | Findings to reproduce and extend |
 | `audit://untested-invariants.json` | Phase 4 | Invariants flagged during review |
 | `audit://suspicious-sites.json` | Phase 4 | Sites to probe with targeted fuzzing |
+| `audit://scenario-harnesses.json` | Phase 2 | Generated test harnesses from threat modeling |
+| `audit://known-exploit-matches.json` | Phase 3 | Historical exploit patterns to reproduce |
+| `audit://erc-compliance.json` | Phase 1 | ERC compliance issues to test |
+| `audit://token-compat.json` | Phase 1 | Weird-token scenarios to simulate |
 
 ---
 
@@ -141,3 +163,4 @@ Simulated malicious actors:
 | **Bridge / Messaging** | Message replay attempts, nonce gap handling, finality delay simulation, cross-chain call ordering |
 | **AMM / DEX** | Sandwich attack simulation, slippage bounds, LP share math across extreme reserves, donation attack |
 | **Governance / Timelock** | Flash loan voting, timelock delay enforcement, proposal cancellation edge cases, vote delegation |
+

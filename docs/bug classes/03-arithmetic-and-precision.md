@@ -13,6 +13,7 @@ Rule categories: `defi-math`, `accumulation`, `erc4626`
 | 3.5 | Phantom overflow in intermediate product | `a * b / c` where `a * b` overflows even though `a * b / c` fits in `uint256` | ✅ | Value-flow scan (1.2.3) `PHANTOM_OVERFLOW_PATTERN` detects `a * b / c` without `mulDiv`/`FullMath`; surfaced in `RoundingStrategy.phantomOverflowSites` |
 | 3.6 | Division by zero | Denominator can be zero in edge cases (empty pool, zero total supply, first/last user) | ✅ | Value-flow scan (1.2.3) `DIVISION_ZERO_RISK_PATTERN` detects division by `totalSupply`, `totalShares`, `totalStaked`, `length`, etc.; surfaced in `RoundingStrategy.divisionZeroRisks` |
 | 3.7 | Accumulator rounding drift | Reward-per-token index accumulates rounding error over many small updates | ✅ | `accumulation` rule category |
+| 3.8 | Counter-transfer variable mismatch | Storage counter decremented by variable A but transfer uses different variable B — accounting divergence | ✅ | `accounting` rule category; Semgrep `counter-transfer-variable-mismatch` |
 
 ## Detection Approach for Gaps
 

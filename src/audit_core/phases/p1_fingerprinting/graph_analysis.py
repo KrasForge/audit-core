@@ -22,6 +22,7 @@ from audit_core.models import (
     CallGraphFacts,
     CallGraphSink,
     CentralityScore,
+    CfgComplexityHotspot,
     CfgFact,
     ContractReachability,
     CrossContractChain,
@@ -29,11 +30,13 @@ from audit_core.models import (
     CrossReferences,
     CrossReferenceSummary,
     Cycle,
+    DeadCodeHotspot,
     DfgFact,
     DiamondPattern,
     DiamondUpgradeRisk,
     EntryPointCoverage,
     EntryPointGap,
+    ExternalCallCycle,
     ExternalCallTrust,
     FanMetric,
     GraphAnalysis,
@@ -1777,7 +1780,7 @@ _RE_HOOK_CALL = re.compile(
 # (e.g. nonReentrant, onlyOwner) which _RE_FUNC_DECL doesn't capture.
 _RE_FUNC_DECL_RELAXED = re.compile(
     r"\bfunction\s+(\w+)\s*\(([^)]*)\)\s+"
-    r"((?:(?:\w+|returns\s*\([^)]*\))\s*)+)\{",
+    r"([^{;]*)\{",
 )
 
 
@@ -2509,6 +2512,286 @@ def run_trait_analysis(
 # ── Orchestrator ───────────────────────────────────────────────────────────
 
 
+# ── CFG security analysis ─────────────────────────────────────────────────
+
+_CC_HIGH_THRESHOLD = 6
+_CC_CRITICAL_THRESHOLD = 10
+_LOOP_THRESHOLD = 3
+_UNREACHABLE_THRESHOLD = 3
+
+_RE_VALUE_FN = re.compile(
+    r"(?i)(?:transfer|mint|burn|redeem|withdraw|deposit|liquidat|repay|borrow"
+    r"|swap|stake|unstake|claim|collect|harvest)"
+)
+_RE_GOVERNANCE_FN = re.compile(
+    r"(?i)(?:propose|execute|queue|cancel|vote|timelock|schedule|approve)"
+)
+_RE_AUTH_FN = re.compile(
+    r"(?i)(?:initialize|upgrade|setOwner|setAdmin|grant|revoke|renounce|pause|unpause)"
+)
+
+_CFG_PREFIX_RE = re.compile(r"^cfg/\.-?|\.dot$")
+
+
+def _clean_cfg_name(raw: str) -> str:
+    """Strip ``cfg/.-`` prefix and ``.dot`` suffix from a cfgFact function name."""
+    return _CFG_PREFIX_RE.sub("", raw)
+
+
+def analyze_cfg_hotspots(
+    cfg_facts: list[CfgFact],
+    call_facts: CallGraphFacts,
+    hook_facts: list[HookInventoryEntry],
+) -> list[CfgComplexityHotspot]:
+    """Identify security-relevant CFG complexity hotspots.
+
+    Flags functions with high cyclomatic complexity (CC ≥ 6), excessive
+    back-edges (loops ≥ 3), significant unreachable blocks (≥ 3), or risky
+    combinations thereof — cross-referenced against the hook inventory and
+    call-graph fan-in data for further context.
+    """
+    hook_functions: set[str] = {h.function.split("(")[0] for h in hook_facts}
+    high_fanin: set[str] = {
+        fm.function for fm in call_facts.fanMetrics if fm.fanIn >= _FAN_IN_THRESHOLD
+    }
+
+    results: list[CfgComplexityHotspot] = []
+
+    for fact in cfg_facts:
+        # Only real-function CFGs; call-graph overview files lack ".-" in name
+        if ".-" not in fact.function:
+            continue
+
+        clean = _clean_cfg_name(fact.function)
+        fn_only = (
+            clean.split("-", 1)[-1].split("(")[0] if "-" in clean else clean
+        )
+
+        cc = fact.cyclomaticComplexity
+        loops = fact.loops
+        unreachable = fact.unreachableBlocks
+
+        if (
+            cc < _CC_HIGH_THRESHOLD
+            and loops < _LOOP_THRESHOLD
+            and unreachable < _UNREACHABLE_THRESHOLD
+        ):
+            continue
+
+        reasons: list[str] = []
+        tier = "medium"
+
+        if cc >= _CC_CRITICAL_THRESHOLD:
+            reasons.append(f"very high cyclomatic complexity (CC={cc})")
+            tier = "critical"
+        elif cc >= _CC_HIGH_THRESHOLD:
+            reasons.append(f"high cyclomatic complexity (CC={cc})")
+            tier = "high"
+
+        if loops >= _LOOP_THRESHOLD:
+            reasons.append(f"{loops} back-edges (loop risk)")
+            if tier == "medium":
+                tier = "high"
+
+        if unreachable >= _UNREACHABLE_THRESHOLD:
+            reasons.append(f"{unreachable} unreachable blocks")
+            # Unreachable + high CC escalates to critical
+            if cc >= _CC_HIGH_THRESHOLD and tier != "critical":
+                tier = "critical"
+            elif tier == "medium":
+                tier = "high"
+
+        # Escalate medium → high for security-sensitive function names
+        is_value = bool(_RE_VALUE_FN.search(fn_only))
+        is_gov = bool(_RE_GOVERNANCE_FN.search(fn_only))
+        is_auth = bool(_RE_AUTH_FN.search(fn_only))
+        if (is_value or is_gov or is_auth) and tier == "medium":
+            tier = "high"
+            reasons.append("security-sensitive function name")
+
+        has_hook = fn_only in hook_functions or fact.contract in hook_functions
+        is_hi_fi = clean in high_fanin or fact.contract in high_fanin
+
+        note_parts: list[str] = []
+        if fact.contract:
+            note_parts.append(f"{fact.contract}.{fn_only}")
+        else:
+            note_parts.append(fn_only)
+        if is_value:
+            note_parts.append("value-moving")
+        if is_gov:
+            note_parts.append("governance")
+        if is_auth:
+            note_parts.append("auth-critical")
+        if has_hook:
+            note_parts.append("has-hook-callback")
+
+        results.append(
+            CfgComplexityHotspot(
+                function=clean,
+                contract=fact.contract,
+                cyclomaticComplexity=cc,
+                loops=loops,
+                unreachableBlocks=unreachable,
+                riskTier=tier,
+                riskReasons=reasons,
+                hasHookCallback=has_hook,
+                isHighFanIn=is_hi_fi,
+                note=" — ".join(note_parts),
+            )
+        )
+
+    _tier_order = {"critical": 0, "high": 1, "medium": 2}
+    results.sort(
+        key=lambda h: (_tier_order.get(h.riskTier, 9), -h.cyclomaticComplexity)
+    )
+    return results
+
+
+def find_external_call_cycles(
+    call_facts: CallGraphFacts,
+    cfg_facts: list[CfgFact],
+) -> list[ExternalCallCycle]:
+    """Extract multi-hop call cycles that involve external calls.
+
+    Single-node self-loops are excluded.  Each returned entry is enriched
+    with CFG-level complexity data (max CC, presence of unreachable blocks)
+    for the nodes in the cycle.
+    """
+    # Build a CFG lookup keyed by clean name and by contract.function
+    cfg_by_name: dict[str, CfgFact] = {}
+    for f in cfg_facts:
+        if ".-" not in f.function:
+            continue
+        clean = _clean_cfg_name(f.function)
+        cfg_by_name[clean] = f
+        fn_part = clean.split("-", 1)[-1] if "-" in clean else clean
+        contract_part = clean.split("-")[0] if "-" in clean else ""
+        if contract_part:
+            cfg_by_name[f"{contract_part}.{fn_part.split('(')[0]}"] = f
+
+    results: list[ExternalCallCycle] = []
+    for cycle in call_facts.cycles:
+        if len(cycle.nodes) < 2:
+            continue
+        if not cycle.involvesExternalCall:
+            continue
+
+        cycle_set = set(cycle.nodes)
+        ext_in_cycle = [
+            e.toFunction
+            for e in call_facts.externalCalls
+            if e.fromFunction in cycle_set
+        ]
+
+        max_cc = 0
+        has_unreachable = False
+        for node in cycle.nodes:
+            fact = cfg_by_name.get(node)
+            if fact:
+                max_cc = max(max_cc, fact.cyclomaticComplexity)
+                if fact.unreachableBlocks > 0:
+                    has_unreachable = True
+
+        hop_count = len(cycle.nodes)
+        if hop_count >= 3 and max_cc >= _CC_HIGH_THRESHOLD:
+            risk = "critical"
+        elif hop_count >= 3 or max_cc >= _CC_HIGH_THRESHOLD:
+            risk = "high"
+        else:
+            risk = "medium"
+
+        note = (
+            f"{hop_count}-hop cycle with external call(s); "
+            f"max node CC={max_cc}"
+        )
+        if has_unreachable:
+            note += "; unreachable blocks present in cycle path"
+
+        results.append(
+            ExternalCallCycle(
+                cycleNodes=cycle.nodes,
+                hopCount=hop_count,
+                externalCallsInCycle=ext_in_cycle[:5],
+                maxNodeComplexity=max_cc,
+                hasUnreachableInCycle=has_unreachable,
+                riskLevel=risk,
+                note=note,
+            )
+        )
+
+    results.sort(key=lambda c: (-c.hopCount, -c.maxNodeComplexity))
+    return results
+
+
+def analyze_dead_code_hotspots(
+    cfg_facts: list[CfgFact],
+    call_facts: CallGraphFacts,
+) -> list[DeadCodeHotspot]:
+    """Flag functions with unreachable CFG blocks in security-critical paths.
+
+    Unreachable code in governance, auth, or value-moving functions often
+    indicates dead guard logic — branches that can never trigger, leaving
+    code permanently without the intended protection.
+    """
+    high_fanin: set[str] = {
+        fm.function for fm in call_facts.fanMetrics if fm.fanIn >= _FAN_IN_THRESHOLD
+    }
+
+    results: list[DeadCodeHotspot] = []
+
+    for fact in cfg_facts:
+        if ".-" not in fact.function:
+            continue
+        if fact.unreachableBlocks < _UNREACHABLE_THRESHOLD:
+            continue
+
+        clean = _clean_cfg_name(fact.function)
+        fn_only = (
+            clean.split("-", 1)[-1].split("(")[0] if "-" in clean else clean
+        )
+
+        contexts: list[str] = []
+        if _RE_VALUE_FN.search(fn_only):
+            contexts.append("value-moving")
+        if _RE_GOVERNANCE_FN.search(fn_only):
+            contexts.append("governance")
+        if _RE_AUTH_FN.search(fn_only):
+            contexts.append("auth")
+        if clean in high_fanin or fact.contract in high_fanin:
+            contexts.append("high-fan-in")
+
+        # Report if security context is present OR block count is very high
+        if not contexts and fact.unreachableBlocks < 5:
+            continue
+
+        if "governance" in contexts or "auth" in contexts or "value-moving" in contexts:
+            risk = "high"
+        else:
+            risk = "medium"
+
+        sec_ctx = ", ".join(contexts) if contexts else "structurally-complex"
+        note = (
+            f"{fact.unreachableBlocks} unreachable blocks in {clean} "
+            f"({sec_ctx}) — dead guard paths may represent permanently-unprotected logic"
+        )
+
+        results.append(
+            DeadCodeHotspot(
+                function=clean,
+                contract=fact.contract,
+                unreachableBlocks=fact.unreachableBlocks,
+                cyclomaticComplexity=fact.cyclomaticComplexity,
+                securityContext=sec_ctx,
+                riskLevel=risk,
+                note=note,
+            )
+        )
+
+    results.sort(key=lambda d: -d.unreachableBlocks)
+    return results
+
+
 def _extract_scope_contracts(scope: dict) -> set[str]:
     """Pull contract names from scope.json."""
     contracts: set[str] = set()
@@ -2714,6 +2997,59 @@ def run_graph_analysis(
         ))
         _log(f"parsed DFG: {rel_path} ({len(dep_lines)} dependency edges)")
 
+    # ── 4c. Source-level call graph fallback ──────────────────────────
+    #   When no pre-generated graph artifacts are available (e.g. Hardhat
+    #   projects without Slither), build a lightweight call graph from
+    #   source-level regex: function declarations and external/internal calls.
+    if not all_call_edges and repo and repo.is_dir():
+        _log("no graph artifacts found — running source-level call graph fallback")
+        sol_files = sorted(repo.rglob("*.sol"))
+        _fn_decl_re = re.compile(r"function\s+(\w+)\s*\(")
+        _fn_call_re = re.compile(r"\b(\w+)\s*\(")
+        _exclude_dirs = {"node_modules", "lib", "test", "tests", "artifacts",
+                         "typechain-types", "cache", "script", "scripts"}
+        for sol in sol_files:
+            parts = set(sol.relative_to(repo).parts)
+            if parts & _exclude_dirs:
+                continue
+            try:
+                text = sol.read_text(errors="replace")
+            except OSError:
+                continue
+            contract = sol.stem
+            declared: set[str] = set()
+            for m in _fn_decl_re.finditer(text):
+                declared.add(m.group(1))
+
+            current_fn = ""
+            for line in text.splitlines():
+                fn_m = _fn_decl_re.search(line)
+                if fn_m:
+                    current_fn = f"{contract}.{fn_m.group(1)}"
+                elif current_fn:
+                    for cm in _fn_call_re.finditer(line):
+                        callee = cm.group(1)
+                        # Skip common Solidity keywords
+                        if callee in ("require", "assert", "revert", "emit",
+                                      "if", "for", "while", "return", "new",
+                                      "keccak256", "abi", "msg", "block", "tx",
+                                      "address", "uint256", "bool", "bytes32"):
+                            continue
+                        target = callee if callee in declared else callee
+                        edge = (current_fn, f"{contract}.{target}")
+                        if edge not in all_call_edges:
+                            all_call_edges.append(edge)
+
+        if all_call_edges:
+            parsed_graphs.append(ParsedGraphMeta(
+                source="source-level-fallback",
+                tool="regex",
+                graphType="callGraph",
+                nodeCount=len({n for e in all_call_edges for n in e}),
+                edgeCount=len(all_call_edges),
+            ))
+            _log(f"source-level fallback: {len(all_call_edges)} call edges")
+
     # ── 5. Extract facts ───────────────────────────────────────────────
     _log("extracting structural facts")
     call_facts = extract_call_graph_facts(all_call_edges, scope_contracts)
@@ -2781,6 +3117,34 @@ def run_graph_analysis(
             f"{len(trait_analysis.upgradeTopology)} upgrade entries"
         )
 
+    # ── 10. CFG security analysis ──────────────────────────────────────
+    cfg_hotspots: list[CfgComplexityHotspot] = []
+    ext_call_cycles: list[ExternalCallCycle] = []
+    dead_code_hotspots: list[DeadCodeHotspot] = []
+    if cfg_facts:
+        _log("analyzing CFG complexity hotspots")
+        cfg_hotspots = analyze_cfg_hotspots(cfg_facts, call_facts, hook_inventory)
+        _log(
+            f"CFG hotspots: {len(cfg_hotspots)} "
+            f"(critical={sum(1 for h in cfg_hotspots if h.riskTier == 'critical')}, "
+            f"high={sum(1 for h in cfg_hotspots if h.riskTier == 'high')})"
+        )
+
+        _log("finding external-call cycles")
+        ext_call_cycles = find_external_call_cycles(call_facts, cfg_facts)
+        _log(
+            f"external-call cycles: {len(ext_call_cycles)} "
+            f"(critical={sum(1 for c in ext_call_cycles if c.riskLevel == 'critical')}, "
+            f"high={sum(1 for c in ext_call_cycles if c.riskLevel == 'high')})"
+        )
+
+        _log("analyzing dead-code hotspots")
+        dead_code_hotspots = analyze_dead_code_hotspots(cfg_facts, call_facts)
+        _log(
+            f"dead-code hotspots: {len(dead_code_hotspots)} "
+            f"(high={sum(1 for d in dead_code_hotspots if d.riskLevel == 'high')})"
+        )
+
     notes = "; ".join(warnings) if warnings else ""
     result = GraphAnalysis(
         callGraph=call_facts,
@@ -2794,6 +3158,9 @@ def run_graph_analysis(
         hookInventory=hook_inventory,
         traitAnalysis=trait_analysis,
         parsedGraphs=parsed_graphs,
+        cfgHotspots=cfg_hotspots,
+        externalCallCycles=ext_call_cycles,
+        deadCodeHotspots=dead_code_hotspots,
         notes=notes,
     )
 
@@ -2806,3 +3173,496 @@ def run_graph_analysis(
         )
 
     return result
+
+
+# ── Graph cross-referencing / synthesis helpers ───────────────────────────
+
+_GRAPH_SEV_ORDER: dict[str, int] = {
+    "critical": 4, "High": 3, "high": 3,
+    "Medium": 2, "medium": 2,
+    "Low": 1, "low": 1,
+    "Informational": 0, "informational": 0,
+}
+
+_RISK_TIER_ORDER: dict[str, int] = {
+    "critical": 3, "high": 2, "medium": 1, "low": 0,
+}
+
+
+def _graph_custody_labels(value_flow: dict) -> set[str]:
+    """Return direct-custody contract labels from *value_flow*."""
+    return set(value_flow.get("valueCustody", {}).get("direct", []))
+
+
+def _label_matches(label: str, candidates: set[str]) -> bool:
+    """True if *label* matches any candidate by stem/suffix."""
+    lbl_stem = label.split(".")[-1].lower()
+    for c in candidates:
+        c_stem = c.split(".")[-1].lower()
+        if lbl_stem == c_stem or label.endswith(c) or c.endswith(label):
+            return True
+    return False
+
+
+def cross_ref_cfg_hotspots_with_triage(
+    graph_analysis: dict,
+    triage: dict,
+) -> list[dict]:
+    """Intersect CFG complexity hotspots with Phase 3 triage confirmed leads.
+
+    Functions that are both structurally complex (high cyclomatic complexity,
+    loops, hooks) AND carry confirmed static-analysis findings are the highest
+    priority review targets.
+
+    Args:
+        graph_analysis: Serialised :class:`GraphAnalysis` dict.
+        triage: Serialised triage artifact with ``confirmedLeads``.
+
+    Returns:
+        List of dicts sorted descending by ``riskTier``, with keys:
+            ``contract``, ``function``, ``riskTier``, ``cyclomaticComplexity``,
+            ``loops``, ``hasHookCallback``, ``triageDetectors``,
+            ``triageFindings``, ``confirmedLeadsCount``.
+    """
+    confirmed: list[dict] = triage.get("confirmedLeads", [])
+    hotspots: list[dict] = graph_analysis.get("cfgHotspots", [])
+    if not confirmed or not hotspots:
+        return []
+
+    # Build triage index: contract_stem → findings
+    triage_by_contract: dict[str, list[dict]] = {}
+    for lead in confirmed:
+        f = lead.get("file", "")
+        stem = f.split(".")[-1].lower() if f else ""
+        if stem:
+            triage_by_contract.setdefault(stem, []).append(lead)
+
+    results: list[dict] = []
+    for hs in hotspots:
+        if hs.get("riskTier") not in ("critical", "high"):
+            continue
+        contract = hs.get("contract", "")
+        function = hs.get("function", "")
+        c_stem = contract.lower()
+
+        matching: list[dict] = []
+        for t_stem, t_findings in triage_by_contract.items():
+            if t_stem == c_stem or t_stem in c_stem or c_stem in t_stem:
+                matching.extend(t_findings)
+        # Also match on function name
+        if not matching:
+            fn_lower = function.lower()
+            for lead in confirmed:
+                if fn_lower in lead.get("file", "").lower():
+                    matching.append(lead)
+
+        results.append({
+            "contract": contract,
+            "function": function,
+            "riskTier": hs.get("riskTier"),
+            "cyclomaticComplexity": hs.get("cyclomaticComplexity", 0),
+            "loops": hs.get("loops", 0),
+            "hasHookCallback": hs.get("hasHookCallback", False),
+            "triageDetectors": sorted({l.get("detector", "") for l in matching}),
+            "triageFindings": matching[:10],
+            "confirmedLeadsCount": len(matching),
+        })
+
+    results.sort(
+        key=lambda x: (
+            _RISK_TIER_ORDER.get(x["riskTier"], 0),
+            x["confirmedLeadsCount"],
+            x["cyclomaticComplexity"],
+        ),
+        reverse=True,
+    )
+    return results
+
+
+def find_hook_custody_risks(
+    graph_analysis: dict,
+    value_flow: dict,
+) -> list[dict]:
+    """Identify hook/callback sites with dirty state in direct-custody contracts.
+
+    A hook or callback that modifies state variables (``dirtyState`` non-empty)
+    or involves a value-at-risk signal inside a contract that holds direct
+    custody of funds is a priority reentrancy / griefing candidate.
+
+    Args:
+        graph_analysis: Serialised :class:`GraphAnalysis` dict.
+        value_flow: Serialised value-flow artifact with ``valueCustody``.
+
+    Returns:
+        List of dicts sorted by ``valueAtRisk`` (True first) then risk level,
+        with keys: ``contract``, ``function``, ``hookType``, ``hookSite``,
+        ``dirtyState``, ``guards``, ``valueAtRisk``, ``risk``, ``inCustody``.
+    """
+    custody = _graph_custody_labels(value_flow)
+    hooks: list[dict] = graph_analysis.get("hookInventory", [])
+    if not hooks:
+        return []
+
+    results: list[dict] = []
+    for hook in hooks:
+        dirty = hook.get("dirtyState", [])
+        value_at_risk = hook.get("valueAtRisk", False)
+        if not dirty and not value_at_risk:
+            continue
+        file_label = hook.get("file", "")
+        contract = hook.get("function", "").split(".")[0] if "." in hook.get("function", "") else file_label
+        in_custody = _label_matches(file_label, custody) or _label_matches(contract, custody) if custody else False
+        results.append({
+            "contract": contract,
+            "function": hook.get("function"),
+            "hookType": hook.get("hookType"),
+            "hookSite": hook.get("hookSite"),
+            "dirtyState": dirty,
+            "guards": hook.get("guards", []),
+            "valueAtRisk": value_at_risk,
+            "risk": hook.get("risk", ""),
+            "inCustody": in_custody,
+        })
+
+    results.sort(
+        key=lambda x: (x["inCustody"], x["valueAtRisk"], _GRAPH_SEV_ORDER.get(x["risk"], 0)),
+        reverse=True,
+    )
+    return results
+
+
+def find_tainted_flows_to_custody(
+    graph_analysis: dict,
+    value_flow: dict,
+) -> list[dict]:
+    """Filter DFG tainted flows to value-transfer sinks in custody contracts.
+
+    User-controllable input reaching a ``transfer``, ``fee``, or ``accounting``
+    sink (from the DFG × value-flow cross-reference) in a direct-custody
+    contract is a high-confidence manipulation path.
+
+    Args:
+        graph_analysis: Serialised :class:`GraphAnalysis` dict.
+        value_flow: Serialised value-flow artifact with ``valueCustody``.
+
+    Returns:
+        List of dicts sorted descending by risk, with keys:
+            ``contract``, ``function``, ``sinkVariable``, ``taintSource``,
+            ``taintChain``, ``valueFlowType``, ``risk``, ``inCustody``.
+    """
+    _VALUE_TYPES = frozenset({"transfer", "fee", "oracle", "accounting"})
+    custody = _graph_custody_labels(value_flow)
+    flows: list[dict] = graph_analysis.get("taintedValueFlows", [])
+    if not flows:
+        return []
+
+    results: list[dict] = []
+    for tf in flows:
+        if tf.get("valueFlowType") not in _VALUE_TYPES:
+            continue
+        contract = tf.get("contract", "")
+        in_custody = _label_matches(contract, custody) if custody else False
+        results.append({
+            "contract": contract,
+            "function": tf.get("function"),
+            "sinkVariable": tf.get("sinkVariable"),
+            "taintSource": tf.get("taintSource"),
+            "taintChain": tf.get("taintChain", []),
+            "valueFlowType": tf.get("valueFlowType"),
+            "risk": tf.get("risk", ""),
+            "inCustody": in_custody,
+        })
+
+    results.sort(
+        key=lambda x: (x["inCustody"], _GRAPH_SEV_ORDER.get(x["risk"], 0)),
+        reverse=True,
+    )
+    return results
+
+
+def find_ro_reentrancy_with_triage(
+    graph_analysis: dict,
+    triage: dict,
+) -> list[dict]:
+    """Cross read-only reentrancy surfaces with triage confirmed leads.
+
+    A read-only reentrancy entry describes a ``view`` function reading storage
+    slots that are in a "dirty" window during an external call in another
+    function.  When the same contract also has a confirmed triage finding,
+    the cross-contract read is actionable.
+
+    Args:
+        graph_analysis: Serialised :class:`GraphAnalysis` dict.
+        triage: Serialised triage artifact with ``confirmedLeads``.
+
+    Returns:
+        List of dicts sorted by risk level (high first), with keys:
+            ``viewFunction``, ``risk``, ``readsSlots``, ``dirtyDuring``,
+            ``triageFindings``, ``triageDetectors``.
+    """
+    entries: list[dict] = graph_analysis.get("readOnlyReentrancy", [])
+    confirmed: list[dict] = triage.get("confirmedLeads", [])
+    if not entries:
+        return []
+
+    triage_by_contract: dict[str, list[dict]] = {}
+    for lead in confirmed:
+        f = lead.get("file", "")
+        stem = f.split(".")[-1].lower() if f else ""
+        if stem:
+            triage_by_contract.setdefault(stem, []).append(lead)
+
+    results: list[dict] = []
+    for entry in entries:
+        risk = entry.get("risk", "")
+        if _GRAPH_SEV_ORDER.get(risk, 0) < 1:
+            continue
+        view_fn = entry.get("viewFunction", "")
+        contract_stem = view_fn.split(".")[0].lower() if "." in view_fn else view_fn.lower()
+        matching: list[dict] = []
+        for t_stem, t_findings in triage_by_contract.items():
+            if t_stem == contract_stem or t_stem in contract_stem or contract_stem in t_stem:
+                matching.extend(t_findings)
+        results.append({
+            "viewFunction": view_fn,
+            "risk": risk,
+            "readsSlots": entry.get("readsSlots", []),
+            "dirtyDuring": entry.get("dirtyDuring", {}),
+            "triageFindings": matching[:10],
+            "triageDetectors": sorted({l.get("detector", "") for l in matching}),
+        })
+
+    results.sort(key=lambda x: _GRAPH_SEV_ORDER.get(x["risk"], 0), reverse=True)
+    return results
+
+
+def score_external_call_cycles(
+    graph_analysis: dict,
+    value_flow: dict,
+) -> list[dict]:
+    """Score external-call cycles by risk level and custody contract overlap.
+
+    A call cycle that involves an external call AND passes through a
+    direct-custody contract is the strongest reentrancy signal available from
+    static graph analysis.
+
+    Args:
+        graph_analysis: Serialised :class:`GraphAnalysis` dict.
+        value_flow: Serialised value-flow artifact with ``valueCustody``.
+
+    Returns:
+        List of dicts sorted by custody overlap (True first) then risk level,
+        with keys: ``cycleNodes``, ``riskLevel``, ``hopCount``,
+        ``externalCallsInCycle``, ``custodyNodes``, ``involvesCustody``.
+    """
+    cycles: list[dict] = graph_analysis.get("externalCallCycles", [])
+    custody = _graph_custody_labels(value_flow)
+    if not cycles:
+        return []
+
+    results: list[dict] = []
+    for cycle in cycles:
+        nodes: list[str] = cycle.get("cycleNodes", [])
+        custody_nodes: list[str] = []
+        if custody:
+            for node in nodes:
+                contract = node.split(".")[0] if "." in node else node
+                if _label_matches(contract, custody):
+                    custody_nodes.append(node)
+        results.append({
+            "cycleNodes": nodes,
+            "riskLevel": cycle.get("riskLevel", ""),
+            "hopCount": cycle.get("hopCount", 0),
+            "externalCallsInCycle": cycle.get("externalCallsInCycle", []),
+            "custodyNodes": custody_nodes,
+            "involvesCustody": bool(custody_nodes),
+        })
+
+    results.sort(
+        key=lambda x: (x["involvesCustody"], _RISK_TIER_ORDER.get(x["riskLevel"], 0)),
+        reverse=True,
+    )
+    return results
+
+
+def find_unprotected_fan_in_with_custody(
+    graph_analysis: dict,
+    value_flow: dict,
+) -> list[dict]:
+    """Flag unprotected high-fan-in functions in direct-custody contracts.
+
+    A function callable from many different callers with no access control
+    guard inside a contract that custodies funds is a critical entry point
+    for unauthorized state manipulation.
+
+    Args:
+        graph_analysis: Serialised :class:`GraphAnalysis` dict.
+        value_flow: Serialised value-flow artifact with ``valueCustody``.
+
+    Returns:
+        List of dicts sorted descending by ``fanIn``, with keys:
+            ``function``, ``contract``, ``fanIn``, ``hasAccessControl``,
+            ``inCustody``, ``callers``.
+    """
+    custody = _graph_custody_labels(value_flow)
+    unprotected: list[dict] = (
+        graph_analysis.get("crossReferences", {}).get("unprotectedHighFanIn", [])
+    )
+    if not unprotected:
+        return []
+
+    results: list[dict] = []
+    for entry in unprotected:
+        function = entry.get("function", "")
+        contract = function.split(".")[0] if "." in function else ""
+        in_custody = _label_matches(contract, custody) if (custody and contract) else False
+        results.append({
+            "function": function,
+            "contract": contract,
+            "fanIn": entry.get("fanIn", 0),
+            "hasAccessControl": entry.get("hasAccessControl", False),
+            "inCustody": in_custody,
+            "callers": entry.get("callers", []),
+        })
+
+    results.sort(
+        key=lambda x: (x["inCustody"], x["fanIn"]),
+        reverse=True,
+    )
+    return results
+
+
+def correlate_taint_flows_with_triage(
+    graph_analysis: dict,
+    triage: dict,
+) -> list[dict]:
+    """Cross DFG tainted value flows with triage confirmed leads.
+
+    When a DFG-confirmed tainted path (user-controlled input → value sink)
+    is corroborated by a confirmed static-analysis finding on the same
+    contract and function, the evidence is strongest.
+
+    Args:
+        graph_analysis: Serialised :class:`GraphAnalysis` dict.
+        triage: Serialised triage artifact with ``confirmedLeads``.
+
+    Returns:
+        List of dicts sorted by risk level then corroboration count, with keys:
+            ``contract``, ``function``, ``sinkVariable``, ``taintSource``,
+            ``valueFlowType``, ``risk``, ``triageDetectors``,
+            ``triageFindings``, ``corroborationCount``.
+    """
+    flows: list[dict] = graph_analysis.get("taintedValueFlows", [])
+    confirmed: list[dict] = triage.get("confirmedLeads", [])
+    if not flows or not confirmed:
+        return []
+
+    triage_by_contract: dict[str, list[dict]] = {}
+    for lead in confirmed:
+        f = lead.get("file", "")
+        stem = f.split(".")[-1].lower() if f else ""
+        if stem:
+            triage_by_contract.setdefault(stem, []).append(lead)
+
+    results: list[dict] = []
+    for tf in flows:
+        risk = tf.get("risk", "")
+        if _GRAPH_SEV_ORDER.get(risk, 0) < 1:
+            continue
+        contract = tf.get("contract", "")
+        function = tf.get("function", "")
+        c_stem = contract.split(".")[-1].lower()
+        fn_stem = function.split(".")[-1].lower() if function else ""
+
+        matching: list[dict] = []
+        for t_stem, t_findings in triage_by_contract.items():
+            if t_stem == c_stem or t_stem in c_stem or c_stem in t_stem:
+                # Prefer function-level match
+                fn_matches = [
+                    l for l in t_findings
+                    if fn_stem and fn_stem in l.get("file", "").lower()
+                ]
+                matching.extend(fn_matches if fn_matches else t_findings)
+
+        results.append({
+            "contract": contract,
+            "function": function,
+            "sinkVariable": tf.get("sinkVariable"),
+            "taintSource": tf.get("taintSource"),
+            "valueFlowType": tf.get("valueFlowType"),
+            "risk": risk,
+            "triageDetectors": sorted({l.get("detector", "") for l in matching}),
+            "triageFindings": matching[:10],
+            "corroborationCount": len(matching),
+        })
+
+    results.sort(
+        key=lambda x: (_GRAPH_SEV_ORDER.get(x["risk"], 0), x["corroborationCount"]),
+        reverse=True,
+    )
+    return results
+
+
+def find_dead_code_in_security_context(
+    graph_analysis: dict,
+    triage: dict,
+) -> list[dict]:
+    """Flag dead-code hotspots that sit in security-critical functions with triage hits.
+
+    Unreachable CFG blocks in functions tagged as ``governance``, ``value-moving``,
+    or ``auth`` contexts warrant review.  Triage corroboration elevates priority.
+
+    Args:
+        graph_analysis: Serialised :class:`GraphAnalysis` dict.
+        triage: Serialised triage artifact with ``confirmedLeads``.
+
+    Returns:
+        List of dicts sorted by risk level then corroboration, with keys:
+            ``contract``, ``function``, ``unreachableBlocks``,
+            ``securityContext``, ``riskLevel``, ``triageDetectors``,
+            ``triageFindings``.
+    """
+    dead_hotspots: list[dict] = graph_analysis.get("deadCodeHotspots", [])
+    confirmed: list[dict] = triage.get("confirmedLeads", [])
+    if not dead_hotspots:
+        return []
+
+    triage_by_contract: dict[str, list[dict]] = {}
+    for lead in confirmed:
+        f = lead.get("file", "")
+        stem = f.split(".")[-1].lower() if f else ""
+        if stem:
+            triage_by_contract.setdefault(stem, []).append(lead)
+
+    _CRITICAL_CONTEXTS = frozenset({"governance", "value-moving", "auth", "high-fan-in"})
+
+    results: list[dict] = []
+    for dh in dead_hotspots:
+        ctx = dh.get("securityContext", "")
+        risk = dh.get("riskLevel", "")
+        # Only flag critical security contexts or explicitly high risk
+        if ctx not in _CRITICAL_CONTEXTS and _RISK_TIER_ORDER.get(risk, 0) < 2:
+            continue
+        contract = dh.get("contract", "")
+        c_stem = contract.lower()
+
+        matching: list[dict] = []
+        for t_stem, t_findings in triage_by_contract.items():
+            if t_stem == c_stem or t_stem in c_stem or c_stem in t_stem:
+                matching.extend(t_findings)
+
+        results.append({
+            "contract": contract,
+            "function": dh.get("function", ""),
+            "unreachableBlocks": dh.get("unreachableBlocks", 0),
+            "securityContext": ctx,
+            "riskLevel": risk,
+            "triageDetectors": sorted({l.get("detector", "") for l in matching}),
+            "triageFindings": matching[:10],
+        })
+
+    results.sort(
+        key=lambda x: (_RISK_TIER_ORDER.get(x["riskLevel"], 0), len(x["triageFindings"])),
+        reverse=True,
+    )
+    return results

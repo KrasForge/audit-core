@@ -10,8 +10,11 @@ Paste the prompt below into VS Code Agent mode to run severity triage on a targe
 
 ```
 Target repo: /path/to/target
+Output dir: ./audit-output
 
 Run audit-core Phase 7 (Severity Triage) on the repo above.
+All tools accept an optional output_dir parameter. Default: {repo}/audit-output/
+Phase 7 artifacts are written to: {output_dir}/p7_severity/
 
 ### Step 1: Severity Prep
 Run severity_prep.
@@ -60,6 +63,20 @@ After my review, present:
 5. **Admin Trust Dependency:** Findings whose severity changes based on admin trust assumption
 
 Recommend proceeding to Phase 8 (Reporting) with the finalized severity assignments.
+
+---
+### Available audit-core MCP Tools (all phases)
+Phase 0 — Scoping: scope_recon, provenance_check, target_profile
+Phase 1 — Fingerprinting: environment_setup, surface_scan, control_plane_scan, value_flow_scan, dependency_scan, test_scan, return_value_assumptions, token_compatibility_matrix, doc_recon, metadata_fingerprint, selector_fingerprint, abi_fingerprint, structural_fingerprint, similarity_fingerprint, read_only_reentrancy, fingerprinting_questions, forge_coverage, hardhat_coverage, source_level_arch_viz, storage_layout_viz, storage_layout_diff, erc_compliance, bytecode_arch_viz, graph_analysis
+Phase 2 — Threat Modeling: trust_boundaries, boundary_analysis, environment_audit, threat_tooling, spec_reconstruction, review_planning, threat_outputs, vm_semantic_diff, state_machine_analysis, message_lifecycle_analysis, config_interaction_analysis, oapp_integration_misuse_analysis, cross_chain_code_scan, assumption_liveness_analysis, scenario_harness_generator
+Phase 3 — Automated Triage: standard_static_analyzers, triage_workflow, known_exploit_matching, coverage_analysis
+Phase 4 — Manual Review: review_prep, review_workspace, add_finding, add_suspicious_site, promote_to_exploit_candidate, add_untested_invariant
+Phase 5 — Dynamic Analysis: test_prep, test_workspace, test_results
+Phase 6 — Exploit Development: exploit_prep, exploit_validation, validated_findings, economic_modeling
+Phase 7 — Severity Triage: severity_prep, severity_calibration, severity_triage
+Phase 8 — Reporting: report_prep, report_validation, report_write
+Phase 9 — Remediation: remediation_check
+Utility: list_artifacts, list_external_servers, check_external_server_env
 ```
 
 ---
@@ -130,3 +147,4 @@ Recommend proceeding to Phase 8 (Reporting) with the finalized severity assignme
 3. **Theoretical vs. practical** — conditions that have never occurred on-chain
 4. **Conflicting rubrics** — platform rubric disagrees with impact assessment
 5. **Duplicate across audits** — same issue found before and not fixed
+

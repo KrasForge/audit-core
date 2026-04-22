@@ -228,7 +228,9 @@ def annotate_conditions(
                 conditions.append(val.strip())
 
         # Extract from PoC setup assumptions
-        poc = (orig.get("poc") or "").strip()
+        poc_raw = orig.get("poc") or ""
+        poc = poc_raw if isinstance(poc_raw, str) else str(poc_raw.get("file", "")) if isinstance(poc_raw, dict) else ""
+        poc = poc.strip()
         if poc:
             # Look for "assumes" or "setup:" patterns
             for line in poc.split("\n"):

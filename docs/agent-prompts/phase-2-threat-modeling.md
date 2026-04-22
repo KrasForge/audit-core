@@ -8,8 +8,11 @@ Paste the prompt below into VS Code Agent mode to run threat modeling on a targe
 
 ```
 Target repo: /path/to/target
+Output dir: ./audit-output
 
 Run audit-core Phase 2 (Threat Modeling) on the repo above.
+All tools accept an optional output_dir parameter. Default: {repo}/audit-output/
+Phase 2 artifacts are written to: {output_dir}/p2_threat_modeling/
 
 ### Step 1: Trust Boundary Mapping
 Run trust_boundaries.
@@ -66,15 +69,60 @@ Read audit://threat-model.json (updated). Verify the consolidated threat model i
 - Prioritized attack hypotheses
 - Review lane assignments
 
+### Step 7: Cross-Chain Analysis (if bridge/messaging/cross-chain detected)
+If protocolCategory is bridge, messaging, or cross-chain, run these additional tools:
+
+Run cross_chain_code_scan.
+Read audit://cross-chain-scan.json. Identify cross-chain patterns, config surfaces, OApp features, and bug candidates.
+
+Run message_lifecycle_analysis.
+Read audit://message-lifecycle.json. Analyze message replay, ordering, and duplication edge cases.
+
+Run config_interaction_analysis.
+Read audit://config-interaction.json. Map config surfaces, precedence rules, era transitions, and in-flight safety.
+
+Run vm_semantic_diff(source_chain=<source>, dest_chain=<dest>).
+Read audit://vm-semantic-diff.json. Detect boundary-condition mismatches between chains (gas, overflow, precompile differences).
+
+If LayerZero OApp detected, also run:
+Run oapp_integration_misuse_analysis.
+Read audit://oapp-misuse.json. Check hostile OApp scenarios and integration assumption violations.
+
+Run assumption_liveness_analysis.
+Read audit://assumption-liveness.json. Map weird-condition scenarios, operational failures, and recovery friction.
+
+### Step 8: State Machine Analysis (if complex state machines detected)
+Run state_machine_analysis.
+Read audit://state-machine.json. Extract state enums, transitions, guards, and detect lifecycle risks (unreachable states, missing guards, stuck transitions).
+
+### Step 9: Test Harness Generation
+Run scenario_harness_generator.
+Read audit://scenario-harnesses.json. Generate test harnesses from all threat-modeling artifacts gathered above.
+
 ### Summary
 Present the threat model:
 1. **Top 3 Risk Clusters** — the areas most likely to contain critical vulnerabilities
 2. **Key Invariants** — the protocol's core safety properties and whether they're tested
 3. **Attack Hypotheses** — the most plausible attack scenarios, ranked by impact × likelihood
 4. **Review Lanes** — the recommended ordering for manual review
-5. **Trust Assumptions** — what the protocol assumes is true (admin is honest, oracle is fresh, etc.)
-
+5. **Trust Assumptions** — what the protocol assumes is true (admin is honest, oracle is fresh, etc.)6. **Cross-Chain Risks** — (if applicable) message lifecycle issues, VM differences, config interaction risks
+7. **State Machine Risks** — (if applicable) unreachable states, missing guards, stuck transitions
+8. **Generated Harnesses** — scenario test harnesses ready for Phase 5
 Recommend proceeding to Phase 3 (Automated Triage). Highlight which risk clusters should drive triage prioritization.
+
+---
+### Available audit-core MCP Tools (all phases)
+Phase 0 — Scoping: scope_recon, provenance_check, target_profile
+Phase 1 — Fingerprinting: environment_setup, surface_scan, control_plane_scan, value_flow_scan, dependency_scan, test_scan, return_value_assumptions, token_compatibility_matrix, doc_recon, metadata_fingerprint, selector_fingerprint, abi_fingerprint, structural_fingerprint, similarity_fingerprint, read_only_reentrancy, fingerprinting_questions, forge_coverage, hardhat_coverage, source_level_arch_viz, storage_layout_viz, storage_layout_diff, erc_compliance, bytecode_arch_viz, graph_analysis
+Phase 2 — Threat Modeling: trust_boundaries, boundary_analysis, environment_audit, threat_tooling, spec_reconstruction, review_planning, threat_outputs, vm_semantic_diff, state_machine_analysis, message_lifecycle_analysis, config_interaction_analysis, oapp_integration_misuse_analysis, cross_chain_code_scan, assumption_liveness_analysis, scenario_harness_generator
+Phase 3 — Automated Triage: standard_static_analyzers, triage_workflow, known_exploit_matching, coverage_analysis
+Phase 4 — Manual Review: review_prep, review_workspace, add_finding, add_suspicious_site, promote_to_exploit_candidate, add_untested_invariant
+Phase 5 — Dynamic Analysis: test_prep, test_workspace, test_results
+Phase 6 — Exploit Development: exploit_prep, exploit_validation, validated_findings, economic_modeling
+Phase 7 — Severity Triage: severity_prep, severity_calibration, severity_triage
+Phase 8 — Reporting: report_prep, report_validation, report_write
+Phase 9 — Remediation: remediation_check
+Utility: list_artifacts, list_external_servers, check_external_server_env
 ```
 
 ---
@@ -90,6 +138,14 @@ Recommend proceeding to Phase 3 (Automated Triage). Highlight which risk cluster
 | `spec_reconstruction` | 2.3 | Invariants, flow specs from code + docs | `invariants.json` |
 | `review_planning` | 2.2 | Lane assignments, sub-phase ordering | `review-plan.json` |
 | `threat_outputs` | 2.4 | Final threat-model consolidation | `threat-model.json` |
+| `vm_semantic_diff` | 2.5 | VM semantic diff: boundary-condition mismatches between chains | `vm-semantic-diff.json` |
+| `message_lifecycle_analysis` | 2.6 | Message lifecycle: replay, ordering, duplication edge cases | `message-lifecycle.json` |
+| `config_interaction_analysis` | 2.7 | Config surfaces, precedence, era transitions, in-flight safety | `config-interaction.json` |
+| `oapp_integration_misuse_analysis` | 2.8 | OApp integration misuse: hostile OApp scenarios, assumption checks | `oapp-misuse.json` |
+| `assumption_liveness_analysis` | 2.9 | Assumption liveness: weird-condition scenarios, operational failures | `assumption-liveness.json` |
+| `scenario_harness_generator` | 2.10 | Generate test harnesses from threat-modeling artifacts | `scenario-harnesses.json` |
+| `state_machine_analysis` | 2.11 | State machine extraction: state enums, transitions, guards, lifecycle risks | `state-machine.json` |
+| `cross_chain_code_scan` | 2.x | Cross-chain code patterns, config surfaces, OApp features, bug candidates | `cross-chain-scan.json` |
 
 ---
 
@@ -102,8 +158,9 @@ Recommend proceeding to Phase 3 (Automated Triage). Highlight which risk cluster
 | `audit://actors.json` | Phase 1 | Privilege map feeds trust boundary analysis |
 | `audit://value-flow.json` | Phase 1 | Token flows define what's at stake |
 | `audit://attack-surface.json` | Phase 1 | Lifecycle events feed attack hypothesis generation |
-| `audit://recon.json` | Phase 1 | Historical exploits seed attack trees |
-
+| `audit://recon.json` | Phase 1 | Historical exploits seed attack trees || `audit://erc-compliance.json` | Phase 1 | ERC compliance issues inform standard-specific risks |
+| `audit://token-compat.json` | Phase 1 | Weird-token compatibility gaps seed risk clusters |
+| `audit://read-only-reentrancy.json` | Phase 1 | Read-only reentrancy surface for callback risks |
 ---
 
 ## Output Artifacts
@@ -116,6 +173,14 @@ Recommend proceeding to Phase 3 (Automated Triage). Highlight which risk cluster
 | `audit://threat-model.json` | Risk clusters, attack hypotheses, attack trees |
 | `audit://invariants.json` | Protocol invariants: stated, inferred, broken, untested |
 | `audit://review-plan.json` | Review lanes with ordering and tool suggestions |
+| `audit://vm-semantic-diff.json` | VM boundary-condition mismatches between chains |
+| `audit://message-lifecycle.json` | Message replay, ordering, duplication edge cases |
+| `audit://config-interaction.json` | Config surfaces, precedence, era transitions |
+| `audit://oapp-misuse.json` | OApp integration misuse analysis |
+| `audit://assumption-liveness.json` | Assumption liveness: weird conditions, recovery friction |
+| `audit://state-machine.json` | State enums, transitions, guards, lifecycle risks |
+| `audit://cross-chain-scan.json` | Cross-chain patterns, config surfaces, bug candidates |
+| `audit://scenario-harnesses.json` | Generated test harnesses from threat artifacts |
 
 ---
 

@@ -89,6 +89,9 @@ CATEGORY_TRIGGERS: dict[str, set[str]] = {
         "bridge", "cross-chain", "layerzero", "wormhole", "axelar",
         "hyperlane", "ccip",
         "cross-chain-replay", "message-replay",
+        "relay", "relayer", "token-bridge", "rate-limit",
+        "daily-limit", "withdrawal-limit", "lock-and-mint",
+        "burn-and-release",
     },
     "signature": {
         "permit", "meta-tx", "gasless", "eip712", "eip2612",
@@ -163,6 +166,7 @@ CATEGORY_TRIGGERS: dict[str, set[str]] = {
 #: is installed.  Add new detectors here as they are written.
 CATEGORY_SLITHER_DETECTORS: dict[str, list[str]] = {
     "emergency": ["audit-core-dual-path-conflict"],
+    "bridge": ["audit-core-sliding-window-rate-limit"],
 }
 
 #: Default semgrep rules base directory.

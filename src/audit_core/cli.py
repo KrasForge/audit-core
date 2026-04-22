@@ -100,6 +100,158 @@ def _cmd_init(args: argparse.Namespace) -> None:
     print(out)
 
 
+def _write_etherscan_source(data: dict, src_dir: Path) -> list[str]:
+    """Write Etherscan-verified source files into *src_dir*.
+
+    Handles plain-string, standard JSON input, and double-braced formats.
+    Returns relative paths (relative to src_dir.parent) of files written.
+    """
+    written: list[str] = []
+    source_code = data.get("SourceCode", "")
+    contract_name = data.get("ContractName", "Contract")
+    if not source_code:
+        return written
+
+    stripped = source_code.strip()
+    if stripped.startswith("{{") and stripped.endswith("}}"):
+        stripped = stripped[1:-1]
+
+    try:
+        obj = json.loads(stripped)
+    except (json.JSONDecodeError, ValueError):
+        obj = None
+
+    if isinstance(obj, dict):
+        sources = obj.get("sources", {})
+        if not isinstance(sources, dict):
+            sources = {}
+        for path_key, file_obj in sources.items():
+            content = file_obj.get("content", "") if isinstance(file_obj, dict) else ""
+            if not content:
+                continue
+            dest = src_dir / path_key
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(content, encoding="utf-8")
+            written.append(str(Path("src") / path_key))
+    else:
+        safe_name = contract_name.replace("/", "_").strip() or "Contract"
+        if not safe_name.endswith(".sol"):
+            safe_name += ".sol"
+        dest = src_dir / safe_name
+        dest.write_text(source_code, encoding="utf-8")
+        written.append(str(Path("src") / safe_name))
+
+    return written
+
+
+def _cmd_init_address(args: argparse.Namespace) -> None:
+    """Bootstrap a working directory from an on-chain contract address."""
+    import os
+    import re
+    from audit_core.runner import run as _run_proc
+
+    address = args.address.strip()
+    chain_id: int = args.chain_id
+    platform: str | None = args.platform
+    engagement_type: str = args.engagement_type
+
+    # Validate address format
+    if not re.match(r"^0x[0-9a-fA-F]{40}$", address):
+        sys.exit(f"error: invalid Ethereum address: {address}")
+
+    output_dir: Path = (
+        args.output_dir if args.output_dir else Path(f"audit-{address[:8]}")
+    ).resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    src_dir = output_dir / "src"
+    src_dir.mkdir(exist_ok=True)
+
+    print(f"Bootstrapping {address} (chain {chain_id}) → {output_dir}", file=sys.stderr)
+
+    # ── fetch verified source ────────────────────────────────────────────
+    sources_written: list[str] = []
+    source_from = ""
+
+    # 1. cast etherscan-source (uses ETHERSCAN_API_KEY env var)
+    result = _run_proc(
+        ["cast", "etherscan-source", "--json", address],
+        cwd=output_dir,
+        timeout=30,
+    )
+    if result.returncode == 0 and result.stdout:
+        try:
+            etherscan_data = json.loads(result.stdout)
+            sources_written = _write_etherscan_source(etherscan_data, src_dir)
+            if sources_written:
+                source_from = "etherscan"
+        except (json.JSONDecodeError, OSError):
+            pass
+
+    # 2. Sourcify fallback
+    if not sources_written:
+        result = _run_proc(
+            [
+                "curl", "-sf",
+                f"https://sourcify.dev/server/files/any/{chain_id}/{address}",
+            ],
+            cwd=output_dir,
+            timeout=30,
+        )
+        if result.returncode == 0 and result.stdout:
+            try:
+                sourcify_data = json.loads(result.stdout)
+                files = (
+                    sourcify_data.get("files", [])
+                    if isinstance(sourcify_data, dict) else []
+                )
+                for f in files:
+                    name = f.get("name", "")
+                    content = f.get("content", "")
+                    if name.endswith(".sol") and content:
+                        dest = src_dir / name
+                        dest.write_text(content, encoding="utf-8")
+                        sources_written.append(str(Path("src") / name))
+                if sources_written:
+                    source_from = "sourcify"
+            except (json.JSONDecodeError, OSError):
+                pass
+
+    if sources_written:
+        print(
+            f"Fetched {len(sources_written)} source file(s) from {source_from}.",
+            file=sys.stderr,
+        )
+    else:
+        print(
+            "WARNING: could not fetch verified source. "
+            "Set ETHERSCAN_API_KEY or check the address/chain.",
+            file=sys.stderr,
+        )
+
+    # ── write scope.json ─────────────────────────────────────────────────
+    scope: dict = {
+        "target": {"address": address, "chainId": chain_id},
+        "chains": [
+            {
+                "chainId": chain_id,
+                "addresses": {"target": address},
+            }
+        ],
+        "inScope": sources_written,
+        "outOfScope": [],
+        "engagementType": engagement_type,
+        "platform": platform,
+    }
+
+    audit_out = output_dir / DEFAULT_OUTPUT_DIR
+    scope_path = audit_out / "p0_scoping" / "scope.json"
+    scope_path.parent.mkdir(parents=True, exist_ok=True)
+    scope_path.write_text(json.dumps(scope, indent=2))
+
+    print(json.dumps(scope, indent=2))
+
+
 def _cmd_scope_recon(args: argparse.Namespace) -> None:
     from audit_core.phases.p0_scoping.scope_recon import run_scope_recon
 
@@ -2256,6 +2408,7 @@ def _cmd_test_results(args: argparse.Namespace) -> None:
     output_dir = (
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
+    p1_dir = output_dir / "p1_fingerprinting"
     p4_dir = output_dir / "p4_manual_review"
     p5_dir = output_dir / "p5_dynamic_analysis"
 
@@ -2924,6 +3077,34 @@ def main() -> None:
         "--force", action="store_true", help="Overwrite existing files"
     )
     p_init.set_defaults(func=_cmd_init)
+
+    # ── init-address ─────────────────────────────────────────────────────
+    p_ia = sub.add_parser(
+        "init-address",
+        aliases=["ia"],
+        help="Bootstrap a working directory from an on-chain contract address",
+    )
+    p_ia.add_argument(
+        "--address", required=True,
+        help="Contract address (0x...)",
+    )
+    p_ia.add_argument(
+        "--chain-id", type=int, default=1, dest="chain_id",
+        help="EVM chain ID (default: 1 = Ethereum Mainnet)",
+    )
+    p_ia.add_argument(
+        "--output-dir", type=Path, default=None, dest="output_dir",
+        help="Working directory to create (default: audit-<address[:8]>)",
+    )
+    p_ia.add_argument(
+        "--platform", default=None,
+        help='Bug bounty platform (e.g. "immunefi", "code4rena")',
+    )
+    p_ia.add_argument(
+        "--engagement-type", default="audit", dest="engagement_type",
+        help='Engagement type: audit | bug_bounty (default: audit)',
+    )
+    p_ia.set_defaults(func=_cmd_init_address)
 
     # ── 0.1 scope-recon ─────────────────────────────────────────────────
     p_sr0 = sub.add_parser(

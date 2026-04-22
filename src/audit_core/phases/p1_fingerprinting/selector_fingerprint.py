@@ -346,7 +346,7 @@ _RE_COMMENT = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
 
 _RE_FUNC_DECL = re.compile(
     r"\bfunction\s+(\w+)\s*\(([^)]*)\)\s+"
-    r"((?:(?:\w+|returns\s*\([^)]*\))\s*)*)\{",
+    r"([^{;]*)\{",
 )
 
 

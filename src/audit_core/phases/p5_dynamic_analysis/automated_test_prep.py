@@ -588,22 +588,115 @@ def generate_erc4626_scaffold(
     )
 
 
+# ── Titanoboa fork-state scaffold for address-only targets ────────────────
+
+_BOA_FORK_SCAFFOLD = textwrap.dedent("""\
+    # Auto-generated: Titanoboa fork-state test scaffold
+    # Prerequisites: pip install titanoboa
+    # Usage: FORK_URL=https://mainnet.infura.io/v3/KEY python {filename}
+    import os
+    import boa
+
+    # Fork the network at the latest block
+    FORK_URL = os.environ.get("FORK_URL", "")
+    if not FORK_URL:
+        raise EnvironmentError("Set FORK_URL to an RPC endpoint (e.g. Infura/Alchemy)")
+
+    boa.set_network_env(FORK_URL)
+
+    # Load each in-scope contract directly from Etherscan (requires ETHERSCAN_API_KEY)
+{contract_lines}
+
+    def test_basics():
+        \"\"\"Sanity-check all fetched contracts.\"\"\"
+        contracts = [{contract_vars}]
+        for c in contracts:
+            print(f"  {{type(c).__name__}} @ {{c.address}}")
+
+    if __name__ == "__main__":
+        test_basics()
+        print("Titanoboa fork scaffold OK")
+""")
+
+
+def _scope_boa_addresses(scope: dict) -> list[dict]:
+    """Extract address entries from scope.json chains[] for Boa scaffold."""
+    entries: list[dict] = []
+    for chain in scope.get("chains", []):
+        chain_id = chain.get("chainId", 0)
+        addrs = chain.get("addresses", {})
+        if isinstance(addrs, dict):
+            for name, addr in addrs.items():
+                if isinstance(addr, str) and addr:
+                    entries.append({"name": name, "address": addr, "chainId": chain_id})
+        elif isinstance(addrs, list):
+            for addr in addrs:
+                if isinstance(addr, str) and addr:
+                    entries.append({"name": addr[:8], "address": addr, "chainId": chain_id})
+    return entries
+
+
+def generate_boa_fork_scaffold(entries: list[dict]) -> str:
+    """Return Python source for a ``boa.from_etherscan`` fork scaffold."""
+    contract_lines = []
+    var_names = []
+    for e in entries:
+        safe_var = re.sub(r"[^a-zA-Z0-9_]", "_", e["name"]) or "contract_0"
+        line = f"    {safe_var} = boa.from_etherscan(\"{e['address']}\")"
+        contract_lines.append(line)
+        var_names.append(safe_var)
+
+    filename = "boa_fork_scaffold.py"
+    return _BOA_FORK_SCAFFOLD.format(
+        filename=filename,
+        contract_lines="\n".join(contract_lines) if contract_lines else "    pass  # add addresses",
+        contract_vars=", ".join(var_names),
+    )
+
+
 def run_differential_scaffold_generation(
     repo: Path,
     fingerprint: dict,
     provenance: dict,
     *,
     output_dir: Path | None = None,
+    scope: dict | None = None,
 ) -> list[DifferentialScaffold]:
     """5A.3 — Generate differential test scaffolds from fingerprint/provenance.
 
     For Soroban repos with SEP-41 tokens, generates a Rust ``#[test]``
     scaffold covering transfer/approve invariants.  For EVM repos, generates
     ERC-4626 preview-vs-execution Solidity scaffolds.
+
+    For address-only engagements (no local ``.sol`` files), also generates a
+    ``boa_fork_scaffold.py`` using ``boa.from_etherscan`` for each in-scope
+    address so that analysts can immediately run fork-state property tests.
     """
     scaffolds: list[DifferentialScaffold] = []
     fp = fingerprint or {}
     is_soroban = (fp.get("framework") or "").lower() == "soroban"
+
+    # ── Titanoboa fork scaffold for address-only (EVM) engagements ──────
+    if not is_soroban and scope:
+        has_sol = any(True for _ in repo.rglob("*.sol"))
+        boa_entries = _scope_boa_addresses(scope)
+        if not has_sol and boa_entries:
+            scaffold_code = generate_boa_fork_scaffold(boa_entries)
+            scaffold_filename = "boa_fork_scaffold.py"
+            if output_dir:
+                scaffold_dir = output_dir / "scaffolds"
+                scaffold_dir.mkdir(parents=True, exist_ok=True)
+                scaffold_path = scaffold_dir / scaffold_filename
+                scaffold_path.write_text(scaffold_code)
+                _log(f"wrote Titanoboa fork scaffold: {scaffold_filename}")
+            else:
+                scaffold_path = Path(scaffold_filename)
+            scaffolds.append(DifferentialScaffold(
+                target=", ".join(e["address"] for e in boa_entries),
+                previewFn="boa.from_etherscan (fork-state load)",
+                executionFn="property tests against live state",
+                scaffoldPath=str(scaffold_path),
+            ))
 
     if is_soroban:
         # SEP-41 differential scaffold (one per detected SEP-41 token)
@@ -721,7 +814,7 @@ def run_automated_test_prep(
     # 5A.3
     _log("── 5A.3 Differential Test Scaffold Generation ──")
     scaffolds = run_differential_scaffold_generation(
-        repo, fingerprint, provenance, output_dir=output_dir
+        repo, fingerprint, provenance, output_dir=output_dir, scope=scope,
     )
     _log(f"generated {len(scaffolds)} differential scaffolds")
 
