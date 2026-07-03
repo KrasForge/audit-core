@@ -20,7 +20,11 @@ audit-core-mcp = "audit_core.mcp_server:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/audit_core"]
-artifacts = ["src/audit_core/json/**/*.json", "semgrep-rules/**/*.yaml"]
+artifacts = [
+  "src/audit_core/json/**/*.json",
+  "src/audit_core/solana/templates/**/*.json",
+  "semgrep-rules/**/*.yaml",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

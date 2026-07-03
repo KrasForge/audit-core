@@ -4507,6 +4507,11 @@ def main() -> None:
     )
     p_rc.set_defaults(func=_cmd_remediation_check)
 
+    # ── Solana pack (seamed; no EVM phase handler is touched) ────────────
+    from audit_core.solana.cli import register as _register_solana
+
+    _register_solana(sub)
+
     args = parser.parse_args()
     args.func(args)
 
