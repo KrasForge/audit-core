@@ -41,6 +41,33 @@ def _cmd_solana_fingerprint(args: argparse.Namespace) -> None:
     print(json.dumps(fp, indent=2))
 
 
+def _cmd_solana_detect(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.solana.artefacts import SOLANA_DIR
+    from audit_core.solana.checks import run_findings
+    from audit_core.solana.detectors import DetectorContext
+    from audit_core.solana.fingerprint import _load_idl
+    from audit_core.solana.source import load_program
+
+    program = args.program.resolve()
+    if not program.is_dir():
+        sys.exit(f"error: {program} is not a directory")
+
+    sources = load_program(program)
+    idl = _load_idl(program, args.idl)
+    ctx = DetectorContext.from_sources(
+        program, [(sf.path, sf.text) for sf in sources], idl
+    )
+    payload = run_findings(ctx)
+
+    output_dir = args.output_dir or (program / _DEFAULT_OUTPUT_DIR)
+    out_path = (output_dir / SOLANA_DIR / "findings.json").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(payload, indent=2))
+    print(json.dumps(payload, indent=2))
+
+
 def _cmd_solana_taxonomy(args: argparse.Namespace) -> None:
     from audit_core.solana.taxonomy import CATEGORIES, ids
 
@@ -80,6 +107,18 @@ def register(sub: argparse._SubParsersAction) -> None:
         help="Source-only fingerprint; do not invoke external toolchains",
     )
     p_fp.set_defaults(func=_cmd_solana_fingerprint)
+
+    p_det = sub.add_parser(
+        "solana-detect",
+        help="Run the Solana static detectors over a program into findings.json",
+    )
+    p_det.add_argument("program", type=Path, help="Path to the Solana program / workspace")
+    p_det.add_argument("--idl", type=Path, default=None, help="Explicit Anchor IDL path")
+    p_det.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_det.set_defaults(func=_cmd_solana_detect)
 
     p_tax = sub.add_parser(
         "solana-taxonomy",
