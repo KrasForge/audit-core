@@ -11,6 +11,7 @@ from audit_core.move_lang.checks import (  # noqa: F401
     arithmetic,
     capability_leak,
     generic_confusion,
+    public_entry,
     resource_leak,
 )
 from audit_core.move_lang.detectors import DetectorContext, all_detectors, run_all
