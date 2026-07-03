@@ -10,6 +10,7 @@ from audit_core.cosmwasm.checks import (  # noqa: F401
     _common,
     funds_accounting,
     ibc_handling,
+    integer_overflow,
     migrate_auth,
     missing_admin,
     reply_reentrancy,
