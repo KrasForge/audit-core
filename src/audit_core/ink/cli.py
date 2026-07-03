@@ -16,6 +16,24 @@ def _cmd_ink_init(args: argparse.Namespace) -> None:
     print(out)
 
 
+def _cmd_ink_fingerprint(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.ink.artefacts import INK_DIR
+    from audit_core.ink.fingerprint import run_fingerprint
+
+    contract = args.contract.resolve()
+    if not contract.is_dir():
+        sys.exit(f"error: {contract} is not a directory")
+    fp = run_fingerprint(contract, metadata_path=args.metadata)
+
+    output_dir = args.output_dir or (contract / _DEFAULT_OUTPUT_DIR)
+    out_path = (output_dir / INK_DIR / "fingerprint.json").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(fp, indent=2))
+    print(json.dumps(fp, indent=2))
+
+
 def _cmd_ink_taxonomy(args: argparse.Namespace) -> None:
     from audit_core.ink.taxonomy import CATEGORIES, ids
 
@@ -39,6 +57,22 @@ def register(sub: argparse._SubParsersAction) -> None:
     )
     p_init.add_argument("--force", action="store_true", help="Overwrite existing files")
     p_init.set_defaults(func=_cmd_ink_init)
+
+    p_fp = sub.add_parser(
+        "ink-fingerprint",
+        help="Fingerprint an ink! contract (.contract + source) into fingerprint.json",
+    )
+    p_fp.add_argument("contract", type=Path, help="Path to the ink! contract / crate")
+    p_fp.add_argument("--metadata", type=Path, default=None, help="Explicit .contract path")
+    p_fp.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <contract>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_fp.add_argument(
+        "--skip-tools", action="store_true",
+        help="Source-only fingerprint; do not invoke external toolchains",
+    )
+    p_fp.set_defaults(func=_cmd_ink_fingerprint)
 
     p_tax = sub.add_parser(
         "ink-taxonomy",
