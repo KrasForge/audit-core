@@ -18,10 +18,17 @@ register_tool(ToolSpec(
     purpose="Compile and test Aptos Move packages",
     install_hint="see https://aptos.dev (aptos CLI)",
 ))
+register_tool(ToolSpec(
+    name="sui",
+    binary="sui",
+    purpose="Build and test Sui Move packages",
+    install_hint="see https://docs.sui.io (sui CLI)",
+))
 
-# chain -> (binary, compile argv, test argv, label)
+# chain -> (binary, compile/build argv, test argv, label)
 _CHAIN_CMDS: dict[str, tuple[str, list[str], list[str], str]] = {
     "aptos": ("aptos", ["move", "compile"], ["move", "test"], "aptos move"),
+    "sui": ("sui", ["move", "build"], ["move", "test"], "sui move"),
 }
 
 
@@ -35,8 +42,8 @@ def run_build(
         return {"tool": chain, "ran": False, "ok": False,
                 "skippedReason": f"unsupported chain: {chain}"}
     binary, compile_argv, test_argv, label = _CHAIN_CMDS[chain]
-    action = "test" if test else "compile"
-    result: dict = {"tool": f"{label} {action}", "ran": False, "ok": False,
+    argv = test_argv if test else compile_argv
+    result: dict = {"tool": f"{label} {argv[-1]}", "ran": False, "ok": False,
                     "skippedReason": ""}
 
     if skip_tools:
@@ -46,7 +53,6 @@ def run_build(
         result["skippedReason"] = f"{binary} not found on PATH"
         return result
 
-    argv = test_argv if test else compile_argv
     proc = run([binary, *argv], cwd=package_dir, timeout=timeout)
     result["ran"] = True
     result["ok"] = proc.returncode == 0
