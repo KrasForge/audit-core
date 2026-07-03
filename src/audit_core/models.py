@@ -138,6 +138,7 @@ class Optimizer:
 
 @dataclass
 class TestResults:
+    __test__ = False  # domain model, not a pytest test class despite Test* name
     passed: int = 0
     failed: int = 0
     skipped: int = 0
@@ -359,6 +360,7 @@ class Dependency:
 
 @dataclass
 class TestCoverage:
+    __test__ = False  # domain model, not a pytest test class despite Test* name
     linePercent: float = 0.0
     statementPercent: float = 0.0
     branchPercent: float = 0.0
@@ -369,6 +371,7 @@ class TestCoverage:
 
 @dataclass
 class TestScan:
+    __test__ = False  # domain model, not a pytest test class despite Test* name
     testCount: int = 0
     revertTestCount: int = 0
     invariantTestCount: int = 0
@@ -1223,6 +1226,7 @@ class DifferentialScaffold:
 
 @dataclass
 class TestPrep:
+    __test__ = False  # domain model, not a pytest test class despite Test* name
     existingSuiteResults: ExistingSuiteResults = field(
         default_factory=ExistingSuiteResults
     )
@@ -1272,6 +1276,7 @@ class TriagedInvariant:
 
 @dataclass
 class TestWorkspace:
+    __test__ = False  # domain model, not a pytest test class despite Test* name
     handlerScaffolds: list[HandlerScaffold] = field(default_factory=list)
     fuzzCampaigns: list[FuzzCampaign] = field(default_factory=list)
     adversarialMocks: list[AdversarialMock] = field(default_factory=list)
@@ -1287,6 +1292,7 @@ class TestWorkspace:
 
 @dataclass
 class TestRun:
+    __test__ = False  # domain model, not a pytest test class despite Test* name
     method: str = ""
     tool: str = ""
     target: str = ""
