@@ -64,6 +64,23 @@ def _write_and_return(path: Path, data: dict) -> dict:
     return data
 
 
+# ── Utility Tools ──────────────────────────────────────────────────────
+
+
+@mcp.tool()
+def validate(output_dir: str) -> dict:
+    """Validate audit-output artefacts for schema and cross-phase drift.
+
+    Checks every present artefact against its canonical template shape plus a
+    set of element-level / cross-phase invariants (the shapes whose violation
+    has crashed phases before). Returns ``issues`` with ``errorCount`` /
+    ``warningCount`` and artefact-presence counts.
+    """
+    from audit_core.validate import validate_audit_output
+
+    return validate_audit_output(Path(output_dir).resolve())
+
+
 # ── Phase 0 Tools ──────────────────────────────────────────────────────
 
 

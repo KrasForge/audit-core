@@ -1,0 +1,228 @@
+"""Validate audit-output artefacts for schema drift and cross-phase drift.
+
+The shipped ``json/<phase>/*.json`` templates are the canonical shape of each
+artefact, so we validate a run's output against them: every present artefact
+must be valid JSON whose top-level fields keep the template's JSON *category*
+(object / array / string / number / bool). On top of that we run a curated set
+of element-level and cross-phase invariants — the exact shapes whose violation
+crashed phases in the past (e.g. ``topBugClasses`` entries must be objects with
+a ``bugClass`` key; a finding's ``poc`` must be an object).
+
+The goal is that a data-shape mismatch surfaces here, loudly and early, instead
+of crashing three phases downstream.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass
+from importlib import resources
+from pathlib import Path
+
+from audit_core.init import PHASE_DIRS
+
+
+@dataclass
+class ValidationIssue:
+    severity: str   # "error" | "warning"
+    artefact: str   # e.g. "p2_threat_modeling/threat-model.json"
+    path: str       # dotted field path, e.g. "topBugClasses[0].bugClass"
+    message: str
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def _templates_root() -> Path:
+    return Path(str(resources.files("audit_core") / "json"))
+
+
+def _load_json(path: Path) -> tuple[object, str]:
+    """Return (data, "") on success or (None, error message)."""
+    try:
+        return json.loads(path.read_text(errors="replace")), ""
+    except FileNotFoundError:
+        return None, "not found"
+    except json.JSONDecodeError as e:
+        return None, f"invalid JSON: {e}"
+    except OSError as e:  # pragma: no cover - unusual FS errors
+        return None, f"unreadable: {e}"
+
+
+def _category(value: object) -> str:
+    """JSON type category (bool checked before int — bool subclasses int)."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "bool"
+    if isinstance(value, (int, float)):
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, dict):
+        return "object"
+    return "unknown"
+
+
+def _compatible(template_value: object, actual: object) -> bool:
+    """True if *actual* keeps the template value's JSON category.
+
+    ``null`` is always allowed (an unfilled field). A template default of ``0``
+    permits any number; empty string permits any string; etc.
+    """
+    if actual is None:
+        return True
+    tcat = _category(template_value)
+    acat = _category(actual)
+    if tcat == acat:
+        return True
+    # A template scalar default is a weak hint; only object<->array<->scalar
+    # confusions are worth flagging.
+    scalar = {"string", "number", "bool"}
+    return tcat in scalar and acat in scalar
+
+
+def _check_template_shapes(output_dir: Path) -> tuple[list[ValidationIssue], int, int]:
+    """Validate each present artefact's top-level shape against its template.
+
+    Returns (issues, present_count, expected_count).
+    """
+    issues: list[ValidationIssue] = []
+    templates = _templates_root()
+    present = 0
+    expected = 0
+
+    for phase in PHASE_DIRS:
+        tdir = templates / phase
+        if not tdir.is_dir():
+            continue
+        for tmpl in sorted(tdir.glob("*.json")):
+            expected += 1
+            rel = f"{phase}/{tmpl.name}"
+            out_path = output_dir / phase / tmpl.name
+            if not out_path.exists():
+                continue  # a not-yet-run phase is normal; not an issue
+            present += 1
+
+            data, err = _load_json(out_path)
+            if err:
+                issues.append(ValidationIssue("error", rel, "", err))
+                continue
+
+            tmpl_data, _ = _load_json(tmpl)
+            if _category(tmpl_data) != _category(data):
+                issues.append(ValidationIssue(
+                    "error", rel, "",
+                    f"top-level type is {_category(data)}, "
+                    f"expected {_category(tmpl_data)}",
+                ))
+                continue
+
+            if isinstance(tmpl_data, dict) and isinstance(data, dict):
+                for key, tval in tmpl_data.items():
+                    if key not in data:
+                        continue  # partial fill is allowed
+                    if not _compatible(tval, data[key]):
+                        issues.append(ValidationIssue(
+                            "error", rel, key,
+                            f"field is {_category(data[key])}, "
+                            f"expected {_category(tval)}",
+                        ))
+
+    return issues, present, expected
+
+
+def _check_invariants(output_dir: Path) -> list[ValidationIssue]:
+    """Element-level and cross-phase invariants that shape checks can't infer
+    from an (empty) template."""
+    issues: list[ValidationIssue] = []
+
+    def art(phase: str, name: str) -> object:
+        data, err = _load_json(output_dir / phase / name)
+        return data if not err else None
+
+    # threat-model.topBugClasses[] must be objects with a "bugClass" key.
+    tm = art("p2_threat_modeling", "threat-model.json")
+    if isinstance(tm, dict):
+        for i, bc in enumerate(tm.get("topBugClasses") or []):
+            if not isinstance(bc, dict) or "bugClass" not in bc:
+                issues.append(ValidationIssue(
+                    "error", "p2_threat_modeling/threat-model.json",
+                    f"topBugClasses[{i}]",
+                    "expected an object with a 'bugClass' key",
+                ))
+
+    # scope.chains[].addresses is canonically a {name: address} object.
+    scope = art("p0_scoping", "scope.json")
+    if isinstance(scope, dict):
+        for i, chain in enumerate(scope.get("chains") or []):
+            if isinstance(chain, dict) and "addresses" in chain:
+                if not isinstance(chain["addresses"], dict):
+                    issues.append(ValidationIssue(
+                        "warning", "p0_scoping/scope.json",
+                        f"chains[{i}].addresses",
+                        "expected a {name: address} object",
+                    ))
+
+    # validated-findings.findings[].poc must be an object (PoCInfo), not a str.
+    vf = art("p6_exploit_development", "validated-findings.json")
+    if isinstance(vf, dict):
+        for i, finding in enumerate(vf.get("findings") or []):
+            if not isinstance(finding, dict):
+                continue
+            poc = finding.get("poc")
+            if poc is not None and not isinstance(poc, dict):
+                issues.append(ValidationIssue(
+                    "error", "p6_exploit_development/validated-findings.json",
+                    f"findings[{i}].poc",
+                    f"expected an object, got {_category(poc)}",
+                ))
+
+    return issues
+
+
+def validate_audit_output(output_dir: Path) -> dict:
+    """Validate an audit-output directory.
+
+    Returns a dict with ``issues`` (list), ``errorCount``, ``warningCount``,
+    ``artefactsPresent`` and ``artefactsExpected``.
+    """
+    shape_issues, present, expected = _check_template_shapes(output_dir)
+    issues = shape_issues + _check_invariants(output_dir)
+    errors = sum(1 for i in issues if i.severity == "error")
+    warnings = sum(1 for i in issues if i.severity == "warning")
+    return {
+        "issues": [i.to_dict() for i in issues],
+        "errorCount": errors,
+        "warningCount": warnings,
+        "artefactsPresent": present,
+        "artefactsExpected": expected,
+    }
+
+
+def format_report(result: dict) -> str:
+    """Human-readable report for the CLI."""
+    lines = [
+        f"Artefacts present: {result['artefactsPresent']}/"
+        f"{result['artefactsExpected']}",
+    ]
+    issues = result["issues"]
+    if not issues:
+        lines.append("No schema or cross-phase issues found. ✓")
+        return "\n".join(lines)
+
+    for sev in ("error", "warning"):
+        group = [i for i in issues if i["severity"] == sev]
+        if not group:
+            continue
+        lines.append(f"\n{sev.upper()}S ({len(group)}):")
+        for i in group:
+            loc = f"{i['artefact']}:{i['path']}" if i["path"] else i["artefact"]
+            lines.append(f"  {loc} — {i['message']}")
+
+    lines.append(
+        f"\n{result['errorCount']} error(s), {result['warningCount']} warning(s)."
+    )
+    return "\n".join(lines)

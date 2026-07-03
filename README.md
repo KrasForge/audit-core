@@ -79,6 +79,7 @@ Every subcommand accepts `--output-dir` and most accept `--skip-tools`.
 | Command | Alias | Phase | Output |
 |---|---|---|---|
 | `init` | | — | Scaffold `audit-output/` with blank JSON templates |
+| `validate` | `check` | — | Validate `audit-output/` for schema & cross-phase drift |
 | `scope-recon` | `s0` | 0.1 | `scope.json` |
 | `provenance-check` | `pc` | 0.2 | `provenance.json` |
 | `environment-setup` | `env` | 1.1 | `environment.json` |
@@ -263,6 +264,23 @@ python -m audit_core.mcp_server --output-dir ./audit-output
 ```
 
 All CLI subcommands are available as MCP tools (e.g. `scope_recon`, `surface_scan`, `triage_workflow`).
+
+## Validation
+
+Because each phase reads the JSON artefacts written by earlier phases, a
+data-shape mismatch in one artefact can crash a phase several steps later. The
+`validate` command surfaces these early — it checks every present artefact
+against its canonical template shape plus a set of element-level and
+cross-phase invariants (e.g. `topBugClasses` entries must be objects with a
+`bugClass` key, a finding's `poc` must be an object, `chains[].addresses` must
+be a `{name: address}` map):
+
+```bash
+audit-core validate ./audit-output   # alias: audit-core check
+```
+
+It exits non-zero if any errors are found, so it can gate a pipeline run. The
+same check is exposed as the `validate` MCP tool.
 
 ## Testing
 
