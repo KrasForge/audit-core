@@ -23,6 +23,7 @@ packages = ["src/audit_core"]
 artifacts = [
   "src/audit_core/json/**/*.json",
   "src/audit_core/solana/templates/**/*.json",
+  "src/audit_core/move_lang/templates/**/*.json",
   "semgrep-rules/**/*.yaml",
 ]
 
