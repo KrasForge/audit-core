@@ -135,6 +135,24 @@ def _cmd_move_prove(args: argparse.Namespace) -> None:
     print(json.dumps(result, indent=2))
 
 
+def _cmd_move_fuzz(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.move_lang.artefacts import MOVE_DIR
+    from audit_core.move_lang.dynamic.fuzz import run_fuzz
+
+    package = args.package.resolve()
+    if not package.is_dir():
+        sys.exit(f"error: {package} is not a directory")
+    result = run_fuzz(package, chain=args.chain, skip_tools=args.skip_tools)
+
+    output_dir = args.output_dir or (package / _DEFAULT_OUTPUT_DIR)
+    out_path = (output_dir / MOVE_DIR / "fuzz.json").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(result, indent=2))
+    print(json.dumps(result, indent=2))
+
+
 def _cmd_move_taxonomy(args: argparse.Namespace) -> None:
     from audit_core.move_lang.taxonomy import CATEGORIES, ids
 
@@ -230,6 +248,19 @@ def register(sub: argparse._SubParsersAction) -> None:
         help=f"Audit output directory (default: <package>/{_DEFAULT_OUTPUT_DIR})",
     )
     p_prove.set_defaults(func=_cmd_move_prove)
+
+    p_fuzz = sub.add_parser(
+        "move-fuzz",
+        help="Run the Move test harness and ingest failures into fuzz.json",
+    )
+    p_fuzz.add_argument("package", type=Path, help="Path to the Move package")
+    p_fuzz.add_argument("--chain", default="aptos", help="Target chain (aptos/sui)")
+    p_fuzz.add_argument("--skip-tools", action="store_true", help="Do not invoke the tool")
+    p_fuzz.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <package>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_fuzz.set_defaults(func=_cmd_move_fuzz)
 
     p_tax = sub.add_parser(
         "move-taxonomy",
