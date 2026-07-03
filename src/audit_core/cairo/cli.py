@@ -100,6 +100,32 @@ def _cmd_cairo_amarna(args: argparse.Namespace) -> None:
     print(json.dumps(result, indent=2))
 
 
+def _cmd_cairo_detect(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.cairo.artefacts import CAIRO_DIR
+    from audit_core.cairo.checks import run_findings
+    from audit_core.cairo.detectors import DetectorContext
+    from audit_core.cairo.source import detect_edition, load_contract
+
+    contract = args.contract.resolve()
+    if not contract.is_dir():
+        sys.exit(f"error: {contract} is not a directory")
+
+    sources = load_contract(contract)
+    edition = args.edition or detect_edition(sources)
+    ctx = DetectorContext.from_sources(
+        contract, [(sf.path, sf.text) for sf in sources], edition
+    )
+    payload = run_findings(ctx)
+
+    output_dir = args.output_dir or (contract / _DEFAULT_OUTPUT_DIR)
+    out_path = (output_dir / CAIRO_DIR / "findings.json").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(payload, indent=2))
+    print(json.dumps(payload, indent=2))
+
+
 def _cmd_cairo_taxonomy(args: argparse.Namespace) -> None:
     from audit_core.cairo.taxonomy import CATEGORIES, ids
 
@@ -178,6 +204,18 @@ def register(sub: argparse._SubParsersAction) -> None:
         help=f"Audit output directory (default: <contract>/{_DEFAULT_OUTPUT_DIR})",
     )
     p_am.set_defaults(func=_cmd_cairo_amarna)
+
+    p_det = sub.add_parser(
+        "cairo-detect",
+        help="Run the Cairo static detectors over a contract into findings.json",
+    )
+    p_det.add_argument("contract", type=Path, help="Path to the Cairo contract / package")
+    p_det.add_argument("--edition", default=None, help="Force edition (cairo1/cairo0)")
+    p_det.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <contract>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_det.set_defaults(func=_cmd_cairo_detect)
 
     p_tax = sub.add_parser(
         "cairo-taxonomy",
