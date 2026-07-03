@@ -22,6 +22,25 @@ def _cmd_solana_init(args: argparse.Namespace) -> None:
     print(out)
 
 
+def _cmd_solana_fingerprint(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.solana.artefacts import SOLANA_DIR
+    from audit_core.solana.fingerprint import run_fingerprint
+
+    program = args.program.resolve()
+    if not program.is_dir():
+        sys.exit(f"error: {program} is not a directory")
+
+    fp = run_fingerprint(program, idl_path=args.idl)
+
+    output_dir = args.output_dir or (program / _DEFAULT_OUTPUT_DIR)
+    out_path = (output_dir / SOLANA_DIR / "fingerprint.json").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(fp, indent=2))
+    print(json.dumps(fp, indent=2))
+
+
 def _cmd_solana_taxonomy(args: argparse.Namespace) -> None:
     from audit_core.solana.taxonomy import CATEGORIES, ids
 
@@ -45,6 +64,22 @@ def register(sub: argparse._SubParsersAction) -> None:
     )
     p_init.add_argument("--force", action="store_true", help="Overwrite existing files")
     p_init.set_defaults(func=_cmd_solana_init)
+
+    p_fp = sub.add_parser(
+        "solana-fingerprint",
+        help="Fingerprint a Solana program (IDL + source scan) into fingerprint.json",
+    )
+    p_fp.add_argument("program", type=Path, help="Path to the Solana program / workspace")
+    p_fp.add_argument("--idl", type=Path, default=None, help="Explicit Anchor IDL path")
+    p_fp.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_fp.add_argument(
+        "--skip-tools", action="store_true",
+        help="Source-only fingerprint; do not invoke external toolchains",
+    )
+    p_fp.set_defaults(func=_cmd_solana_fingerprint)
 
     p_tax = sub.add_parser(
         "solana-taxonomy",
