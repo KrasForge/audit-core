@@ -1,0 +1,87 @@
+# Move (Aptos / Sui) pack
+
+The Move pack audits Move packages across the two major Move chains. Aptos is
+the base (account / global-storage model); Sui is a first-class sub-pack whose
+object-centric ownership changes the bug surface materially. It is a
+self-contained module tree under `src/audit_core/move_lang/`, seamed from the
+EVM phases and attached to the CLI with a single `register()` call.
+
+## Supported inputs
+
+- An Aptos or Sui Move package (a directory of `.move` sources, usually under
+  `sources/`).
+- The pack detects the target chain (aptos / sui / generic) from imports and
+  usage, or you can force it with `--chain`.
+
+## Commands
+
+| Command | Purpose |
+|---|---|
+| `move-init [output]` | Scaffold the `move/` output tree with blank artefact templates. |
+| `move-fingerprint <package>` | Parse the package into `fingerprint.json` (modules, functions, structs, abilities, resources, acquires, Sui objects). |
+| `move-detect <package>` | Run the static detectors into `findings.json`. |
+| `move-doctor` | Report which pack tools are available on PATH. |
+| `move-build <package> --chain aptos/sui [--test]` | Compile or test the package. |
+| `move-analyze <package>` | Run move-analyzer diagnostics. |
+| `move-prove <package> [--gen-specs]` | Generate Move Prover specs or run the prover. |
+| `move-fuzz <package> --chain aptos/sui` | Run the test harness; ingest failures. |
+| `move-taxonomy` | List the vulnerability taxonomy. |
+
+Every tool-backed command accepts `--skip-tools` and degrades gracefully when a
+binary is absent.
+
+## Artefacts
+
+Written under `<output>/move/`:
+
+- `scope.json` - protocol, chain, addresses, modules, in/out of scope.
+- `fingerprint.json` - modules, function signatures, structs and abilities,
+  Aptos resources and acquires edges, Sui objects and their ownership.
+- `findings.json` - detector findings with per-severity counts.
+- Tool artefacts: `move-analyzer.json`, `prover.json`, `specs.spec.move`,
+  `fuzz.json`.
+
+These are registered with the `validate` engine (a clean tree passes; corrupted
+shapes flag), covering both Aptos and Sui shapes.
+
+## Tools
+
+Behind a `ToolSpec` visible to `move-doctor`:
+
+- `aptos`, `sui` - build and test orchestration.
+- `move-analyzer` - language-server diagnostics.
+- `move-prover` (via `aptos move prove`) - formal verification, the pack's
+  headline step.
+
+## Taxonomy and detectors
+
+| Category | Detector | Chain |
+|---|---|---|
+| capability-leak | public function returning a capability type | both |
+| arithmetic-overflow | division-before-multiply and narrowing casts | both |
+| generic-type-confusion | public generic producing a type with no witness | both |
+| resource-leak | global read without a matching acquires | aptos |
+| public-entry-exposure | entry mutating state with no authorization | both |
+| sui-object-ownership | shared object that also has the store ability | sui |
+| economic-invariant | value returned with a hot-potato receipt | both |
+
+Findings from the detectors, the wrapped tools, the Prover, and the fuzz path
+all share one `Finding` shape and fold into the same triage flow.
+
+## Aptos vs. Sui
+
+The two chains share the Move language but differ in the state model, which is
+why Sui is a sub-pack rather than an afterthought.
+
+| Aspect | Aptos | Sui |
+|---|---|---|
+| State model | Global storage keyed by account address | Object-centric; objects owned/shared/immutable |
+| Resource access | `borrow_global` / `move_to` with `acquires` | Objects passed in per transaction |
+| Key bug surface | acquires correctness, capability leaks, entry auth | object ownership, `share_object` + `store` wrapping, transfer mistakes |
+| Fingerprint focus | resources and acquires edges | Sui objects, `UID`, ownership from transfer ops |
+| Build / test | `aptos move compile` / `aptos move test` | `sui move build` / `sui move test` |
+
+Detectors are tagged with the chain they apply to; the `sui-object-ownership`
+detector only runs for Sui (or generic) packages, and `resource-leak` targets
+the Aptos global-storage model. Chain detection routes a package to the right
+subset automatically, and `--chain` overrides it.
