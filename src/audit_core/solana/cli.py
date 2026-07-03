@@ -68,6 +68,33 @@ def _cmd_solana_detect(args: argparse.Namespace) -> None:
     print(json.dumps(payload, indent=2))
 
 
+def _cmd_solana_doctor(args: argparse.Namespace) -> None:
+    import audit_core.solana.integrations  # noqa: F401  (registers ToolSpecs)
+    from audit_core.solana.toolspec import doctor
+
+    report = doctor()
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2))
+        return
+    for t in report:
+        mark = "ok " if t["available"] else "MISSING"
+        print(f"[{mark}] {t['name']:20} ({t['binary']}) - {t['purpose']}")
+        if not t["available"] and t["installHint"]:
+            print(f"          install: {t['installHint']}")
+
+
+def _cmd_solana_build(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.solana.integrations.build import run_build
+
+    program = args.program.resolve()
+    if not program.is_dir():
+        sys.exit(f"error: {program} is not a directory")
+    result = run_build(program, skip_tools=args.skip_tools)
+    print(json.dumps(result, indent=2))
+
+
 def _cmd_solana_taxonomy(args: argparse.Namespace) -> None:
     from audit_core.solana.taxonomy import CATEGORIES, ids
 
@@ -119,6 +146,23 @@ def register(sub: argparse._SubParsersAction) -> None:
         help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
     )
     p_det.set_defaults(func=_cmd_solana_detect)
+
+    p_doc = sub.add_parser(
+        "solana-doctor",
+        help="Report which Solana pack tools are available on PATH",
+    )
+    p_doc.add_argument("--json", action="store_true", help="Emit as JSON")
+    p_doc.set_defaults(func=_cmd_solana_doctor)
+
+    p_build = sub.add_parser(
+        "solana-build",
+        help="Build a Solana program (anchor build / cargo build-sbf)",
+    )
+    p_build.add_argument("program", type=Path, help="Path to the program / workspace")
+    p_build.add_argument(
+        "--skip-tools", action="store_true", help="Do not invoke the toolchain"
+    )
+    p_build.set_defaults(func=_cmd_solana_build)
 
     p_tax = sub.add_parser(
         "solana-taxonomy",
