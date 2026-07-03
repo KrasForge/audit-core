@@ -95,6 +95,24 @@ def _cmd_solana_build(args: argparse.Namespace) -> None:
     print(json.dumps(result, indent=2))
 
 
+def _cmd_solana_cargo_audit(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.solana.artefacts import SOLANA_DIR
+    from audit_core.solana.integrations.cargo_audit import run_cargo_audit
+
+    program = args.program.resolve()
+    if not program.is_dir():
+        sys.exit(f"error: {program} is not a directory")
+    result = run_cargo_audit(program, skip_tools=args.skip_tools)
+
+    output_dir = args.output_dir or (program / _DEFAULT_OUTPUT_DIR)
+    out_path = (output_dir / SOLANA_DIR / "cargo-audit.json").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(result, indent=2))
+    print(json.dumps(result, indent=2))
+
+
 def _cmd_solana_taxonomy(args: argparse.Namespace) -> None:
     from audit_core.solana.taxonomy import CATEGORIES, ids
 
@@ -163,6 +181,20 @@ def register(sub: argparse._SubParsersAction) -> None:
         "--skip-tools", action="store_true", help="Do not invoke the toolchain"
     )
     p_build.set_defaults(func=_cmd_solana_build)
+
+    p_ca = sub.add_parser(
+        "solana-cargo-audit",
+        help="Run cargo-audit over the program crates into cargo-audit.json",
+    )
+    p_ca.add_argument("program", type=Path, help="Path to the program / workspace")
+    p_ca.add_argument(
+        "--skip-tools", action="store_true", help="Do not invoke cargo-audit"
+    )
+    p_ca.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_ca.set_defaults(func=_cmd_solana_cargo_audit)
 
     p_tax = sub.add_parser(
         "solana-taxonomy",
