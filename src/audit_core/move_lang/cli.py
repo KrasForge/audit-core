@@ -84,6 +84,32 @@ def _cmd_move_analyzer(args: argparse.Namespace) -> None:
     print(json.dumps(result, indent=2))
 
 
+def _cmd_move_detect(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.move_lang.artefacts import MOVE_DIR
+    from audit_core.move_lang.checks import run_findings
+    from audit_core.move_lang.detectors import DetectorContext
+    from audit_core.move_lang.source import detect_chain, load_package
+
+    package = args.package.resolve()
+    if not package.is_dir():
+        sys.exit(f"error: {package} is not a directory")
+
+    sources = load_package(package)
+    chain = args.chain or detect_chain(sources)
+    ctx = DetectorContext.from_sources(
+        package, [(sf.path, sf.text) for sf in sources], chain
+    )
+    payload = run_findings(ctx)
+
+    output_dir = args.output_dir or (package / _DEFAULT_OUTPUT_DIR)
+    out_path = (output_dir / MOVE_DIR / "findings.json").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(payload, indent=2))
+    print(json.dumps(payload, indent=2))
+
+
 def _cmd_move_taxonomy(args: argparse.Namespace) -> None:
     from audit_core.move_lang.taxonomy import CATEGORIES, ids
 
@@ -151,6 +177,18 @@ def register(sub: argparse._SubParsersAction) -> None:
         help=f"Audit output directory (default: <package>/{_DEFAULT_OUTPUT_DIR})",
     )
     p_ma.set_defaults(func=_cmd_move_analyzer)
+
+    p_det = sub.add_parser(
+        "move-detect",
+        help="Run the Move static detectors over a package into findings.json",
+    )
+    p_det.add_argument("package", type=Path, help="Path to the Move package")
+    p_det.add_argument("--chain", default=None, help="Force target chain (aptos/sui)")
+    p_det.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <package>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_det.set_defaults(func=_cmd_move_detect)
 
     p_tax = sub.add_parser(
         "move-taxonomy",
