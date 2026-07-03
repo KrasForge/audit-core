@@ -186,28 +186,28 @@ def _check_invariants(output_dir: Path) -> list[ValidationIssue]:
 _VALID_SEVERITIES = {"high", "medium", "low", "info"}
 
 
-def _check_solana(output_dir: Path) -> tuple[list[ValidationIssue], int, int]:
-    """Validate the seamed Solana artefacts, if a ``solana/`` subtree exists.
+def _check_pack(
+    output_dir: Path, dir_name: str, artefacts: tuple[str, ...], troot: Path,
+) -> tuple[list[ValidationIssue], int, int]:
+    """Validate a seamed pack subtree (``solana/``, ``move/``, ...), if present.
 
-    Returns (issues, present, expected). When no ``solana/`` directory is
-    present the pack was not run, so nothing is expected and the totals are
-    untouched (an EVM-only tree is unaffected).
+    Returns (issues, present, expected). When the pack subdirectory is absent
+    the pack was not run, so nothing is expected and the totals are untouched.
+    Shared by every seamed pack so the shape and finding invariants stay
+    identical across ecosystems.
     """
-    from audit_core.solana.artefacts import ARTEFACTS, SOLANA_DIR, templates_root
-
-    sdir = output_dir / SOLANA_DIR
-    if not sdir.is_dir():
+    pdir = output_dir / dir_name
+    if not pdir.is_dir():
         return [], 0, 0
 
     issues: list[ValidationIssue] = []
-    troot = templates_root()
     present = 0
     expected = 0
 
-    for name in ARTEFACTS:
+    for name in artefacts:
         expected += 1
-        rel = f"{SOLANA_DIR}/{name}"
-        out_path = sdir / name
+        rel = f"{dir_name}/{name}"
+        out_path = pdir / name
         if not out_path.exists():
             continue
         present += 1
@@ -233,18 +233,17 @@ def _check_solana(output_dir: Path) -> tuple[list[ValidationIssue], int, int]:
                         f"expected {_category(tval)}",
                     ))
 
-    issues += _check_solana_invariants(sdir)
+    issues += _check_findings_invariants(pdir / "findings.json", f"{dir_name}/findings.json")
     return issues, present, expected
 
 
-def _check_solana_invariants(sdir: Path) -> list[ValidationIssue]:
-    """Element-level invariants for Solana-specific shapes."""
+def _check_findings_invariants(findings_path: Path, rel: str) -> list[ValidationIssue]:
+    """Element-level invariants for a pack ``findings.json`` (shared shape)."""
     issues: list[ValidationIssue] = []
-    findings, err = _load_json(sdir / "findings.json")
+    findings, err = _load_json(findings_path)
     if err or not isinstance(findings, dict):
         return issues
 
-    rel = "solana/findings.json"
     entries = findings.get("findings")
     if entries is not None and isinstance(entries, list):
         for i, f in enumerate(entries):
@@ -271,6 +270,18 @@ def _check_solana_invariants(sdir: Path) -> list[ValidationIssue]:
     return issues
 
 
+def _check_solana(output_dir: Path) -> tuple[list[ValidationIssue], int, int]:
+    from audit_core.solana.artefacts import ARTEFACTS, SOLANA_DIR, templates_root
+
+    return _check_pack(output_dir, SOLANA_DIR, ARTEFACTS, templates_root())
+
+
+def _check_move(output_dir: Path) -> tuple[list[ValidationIssue], int, int]:
+    from audit_core.move_lang.artefacts import ARTEFACTS, MOVE_DIR, templates_root
+
+    return _check_pack(output_dir, MOVE_DIR, ARTEFACTS, templates_root())
+
+
 def validate_audit_output(output_dir: Path) -> dict:
     """Validate an audit-output directory.
 
@@ -278,10 +289,12 @@ def validate_audit_output(output_dir: Path) -> dict:
     ``artefactsPresent`` and ``artefactsExpected``.
     """
     shape_issues, present, expected = _check_template_shapes(output_dir)
-    solana_issues, s_present, s_expected = _check_solana(output_dir)
-    present += s_present
-    expected += s_expected
-    issues = shape_issues + _check_invariants(output_dir) + solana_issues
+    issues = shape_issues + _check_invariants(output_dir)
+    for pack_check in (_check_solana, _check_move):
+        pack_issues, p_present, p_expected = pack_check(output_dir)
+        issues += pack_issues
+        present += p_present
+        expected += p_expected
     errors = sum(1 for i in issues if i.severity == "error")
     warnings = sum(1 for i in issues if i.severity == "warning")
     return {
