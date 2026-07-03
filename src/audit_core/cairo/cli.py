@@ -126,6 +126,24 @@ def _cmd_cairo_detect(args: argparse.Namespace) -> None:
     print(json.dumps(payload, indent=2))
 
 
+def _cmd_cairo_snforge_gen(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.cairo.dynamic.snforge import write_harness
+    from audit_core.cairo.fingerprint import _load_abi
+
+    contract = args.contract.resolve()
+    if not contract.is_dir():
+        sys.exit(f"error: {contract} is not a directory")
+    abi = _load_abi(contract, args.abi)
+    if abi is None:
+        sys.exit("error: no ABI found; pass --abi or build the contract first")
+
+    out_dir = (args.output_dir or (contract / "tests")).resolve()
+    for p in write_harness(abi, out_dir):
+        print(p)
+
+
 def _cmd_cairo_taxonomy(args: argparse.Namespace) -> None:
     from audit_core.cairo.taxonomy import CATEGORIES, ids
 
@@ -216,6 +234,18 @@ def register(sub: argparse._SubParsersAction) -> None:
         help=f"Audit output directory (default: <contract>/{_DEFAULT_OUTPUT_DIR})",
     )
     p_det.set_defaults(func=_cmd_cairo_detect)
+
+    p_sg = sub.add_parser(
+        "cairo-snforge-gen",
+        help="Generate a snforge fuzz + invariant harness from the ABI",
+    )
+    p_sg.add_argument("contract", type=Path, help="Path to the Cairo contract / package")
+    p_sg.add_argument("--abi", type=Path, default=None, help="Explicit ABI JSON path")
+    p_sg.add_argument(
+        "--output-dir", type=Path, default=None,
+        help="Harness output dir (default: <contract>/tests)",
+    )
+    p_sg.set_defaults(func=_cmd_cairo_snforge_gen)
 
     p_tax = sub.add_parser(
         "cairo-taxonomy",
