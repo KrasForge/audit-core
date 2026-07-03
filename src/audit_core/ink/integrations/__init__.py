@@ -1,0 +1,9 @@
+"""ink! tool integrations.
+
+Importing this package registers every wrapped tool's :class:`ToolSpec`, so
+``ink-doctor`` sees the full set.
+"""
+
+from __future__ import annotations
+
+from audit_core.ink.integrations import build  # noqa: F401
