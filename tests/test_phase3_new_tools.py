@@ -685,6 +685,20 @@ class TestParseGambit:
         mutants = _parse_gambit_json(raw)
         assert len(mutants) == 1
 
+    def test_sourceroot_does_not_override_file(self):
+        # Real Gambit records carry both a shared "sourceroot" dir and the
+        # per-file path; per-file grouping must use "file", not "sourceroot".
+        raw = json.dumps({"mutants": [
+            {"file": "src/Vault.sol", "sourceroot": "src", "line": 1,
+             "name": "X", "killed": True},
+            {"file": "src/Pool.sol", "sourceroot": "src", "line": 2,
+             "name": "Y", "killed": False},
+        ]})
+        mutants = _parse_gambit_json(raw)
+        assert {m["file"] for m in mutants} == {"src/Vault.sol", "src/Pool.sol"}
+        score = compute_mutation_score(mutants)
+        assert len(score["files"]) == 2
+
 
 class TestComputeMutationScore:
     def test_score(self):

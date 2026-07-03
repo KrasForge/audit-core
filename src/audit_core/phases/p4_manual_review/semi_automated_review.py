@@ -241,8 +241,11 @@ _MEV_FUNC_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Slippage/min-output protection only. "deadline" is intentionally NOT here:
+# it is a distinct protection tracked separately via has_deadline, and folding
+# it in made every deadline-only function look slippage-protected.
 _SLIPPAGE_RE = re.compile(
-    r"\b(minOut|minAmount|minReturn|deadline|maxSlippage|slippage)\b",
+    r"\b(minOut|minAmount|minReturn|maxSlippage|slippage)\b",
     re.IGNORECASE,
 )
 

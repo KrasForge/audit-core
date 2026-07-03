@@ -757,8 +757,15 @@ def _build_notes(threat_model: dict, attack_surface: dict) -> str:
 
     bug_classes = threat_model.get("topBugClasses", [])
     if bug_classes:
-        names = [bc.get("name", bc) if isinstance(bc, dict) else bc for bc in bug_classes]
-        parts.append(f"Top bug classes: {', '.join(names)}")
+        # Phase 2 serializes BugClass as {"bugClass", "rationale"}; tolerate a
+        # plain string form too. Filter empties like the risk-cluster block.
+        names = [
+            bc.get("bugClass", "") if isinstance(bc, dict) else str(bc)
+            for bc in bug_classes
+        ]
+        names = [n for n in names if n]
+        if names:
+            parts.append(f"Top bug classes: {', '.join(names)}")
 
     dep_types = [
         d.get("type", "") for d in attack_surface.get("dependencies", [])

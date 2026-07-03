@@ -320,7 +320,12 @@ def _run_evmole(bytecode_hex: str, repo: Path) -> list[AbiEntry]:
             continue
         # EVMole outputs: selector\tsignature or just selector
         parts = line.split("\t")
-        sel = parts[0].strip().lstrip("0x").lower()
+        sel = parts[0].strip()
+        # Strip a 0x prefix without lstrip("0x"), which would also eat leading
+        # 0/x chars of selectors like 06fdde03 (name()).
+        if sel[:2].lower() == "0x":
+            sel = sel[2:]
+        sel = sel.lower()
         sig = parts[1].strip() if len(parts) > 1 else ""
 
         name = ""

@@ -67,6 +67,14 @@ class TestExtractAddresses:
         assert len(result) == 1
         assert result[0]["chainId"] == 137
 
+    def test_chains_named_dict(self):
+        # Canonical ChainEntry.addresses is a {name: address} dict; the address
+        # VALUE must be extracted, not the name key (regression).
+        scope = {"chains": [{"chainId": 1, "addresses": {"vault": ADDR, "pool": ADDR2}}]}
+        result = _extract_addresses(scope)
+        assert {r["address"] for r in result} == {ADDR, ADDR2}
+        assert all(r["chainId"] == 1 for r in result)
+
     def test_target_addresses_fallback(self):
         scope = {"target": {"addresses": [ADDR]}}
         result = _extract_addresses(scope)

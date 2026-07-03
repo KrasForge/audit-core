@@ -952,6 +952,26 @@ class TestRunStandardStaticAnalyzers:
         assert "Reentrancy" in result.notes
         assert "oracle" in result.notes or "vault" in result.notes
 
+    def test_notes_from_serialized_bug_classes(self, tmp_path: Path):
+        # Phase 2 writes topBugClasses as serialized BugClass dicts
+        # ({"bugClass", "rationale"}), not plain strings. This must not crash
+        # and must surface the bug-class name.
+        threat_model = {
+            "topBugClasses": [
+                {"bugClass": "reentrancy", "rationale": "external calls"},
+                {"bugClass": "access-control", "rationale": "unguarded setters"},
+            ],
+        }
+
+        result = run_standard_static_analyzers(
+            tmp_path, {}, {}, {}, threat_model,
+            output_dir=tmp_path,
+            skip_tools=True,
+        )
+
+        assert "reentrancy" in result.notes
+        assert "access-control" in result.notes
+
     def test_notes_empty_when_no_context(self, tmp_path: Path):
         result = run_standard_static_analyzers(
             tmp_path, {}, {}, {}, {},

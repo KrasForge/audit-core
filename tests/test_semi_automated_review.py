@@ -363,6 +363,24 @@ contract Dex {
     assert surfaces[0].missingProtection == "deadline"
 
 
+def test_detect_mev_deadline_only_missing_slippage(tmp_path: Path) -> None:
+    # A deadline check but NO slippage/minOut guard is still sandwichable and
+    # must be flagged missing="slippage". Regression: "deadline" used to be in
+    # the slippage regex, so has_slippage was always true and these were
+    # silently skipped.
+    _write(tmp_path / "src" / "Dex.sol", """
+contract Dex {
+    function swap(address token, uint amount, uint deadline) external {
+        require(block.timestamp <= deadline);
+        pool.exchange(token, amount);
+    }
+}
+""")
+    surfaces = detect_mev_surfaces(tmp_path)
+    assert len(surfaces) >= 1
+    assert surfaces[0].missingProtection == "slippage"
+
+
 # ── 4B.4 coverage-gap aggregation ───────────────────────────────────────
 
 
