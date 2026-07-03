@@ -4522,6 +4522,11 @@ def main() -> None:
 
     _register_cairo(sub)
 
+    # ── ink! pack (seamed) ───────────────────────────────────────────────
+    from audit_core.ink.cli import register as _register_ink
+
+    _register_ink(sub)
+
     args = parser.parse_args()
     args.func(args)
 
