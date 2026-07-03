@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from audit_core.cosmwasm.checks import (  # noqa: F401
     _common,
+    funds_accounting,
     ibc_handling,
     migrate_auth,
     missing_admin,
