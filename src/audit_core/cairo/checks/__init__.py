@@ -12,6 +12,7 @@ from audit_core.cairo.checks import (  # noqa: F401
     felt_overflow,
     l1_handler_auth,
     message_replay,
+    storage_collision,
 )
 from audit_core.cairo.detectors import DetectorContext, all_detectors, run_all
 from audit_core.cairo.findings import Finding
