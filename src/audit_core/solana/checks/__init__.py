@@ -10,6 +10,7 @@ from __future__ import annotations
 from audit_core.solana.checks import (  # noqa: F401
     _common,
     account_cosplay,
+    arbitrary_cpi,
     missing_owner,
     missing_signer,
 )
