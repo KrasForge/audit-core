@@ -11,6 +11,7 @@ from audit_core.cairo.checks import (  # noqa: F401
     account_abstraction,
     felt_overflow,
     l1_handler_auth,
+    library_call,
     message_replay,
     reentrancy,
     storage_collision,
