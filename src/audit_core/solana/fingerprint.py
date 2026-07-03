@@ -13,6 +13,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from audit_core.rust_wasm.crates import fingerprint_crates
 from audit_core.solana import source
 from audit_core.solana.idl import Idl, parse_idl
 from audit_core.solana.keys import account_discriminator, instruction_discriminator
@@ -45,30 +46,6 @@ def _load_idl(program_dir: Path, idl_path: Path | None) -> Idl | None:
         return parse_idl(json.loads(path.read_text()))
     except (OSError, ValueError):
         return None
-
-
-def _parse_crates(program_dir: Path) -> list[str]:
-    """Crate names from every Cargo.toml's [dependencies] table."""
-    crates: set[str] = set()
-    dep_line = re.compile(r"^\s*([A-Za-z0-9_-]+)\s*=")
-    for cargo in program_dir.rglob("Cargo.toml"):
-        if "target" in cargo.parts:
-            continue
-        in_deps = False
-        try:
-            lines = cargo.read_text(errors="replace").splitlines()
-        except OSError:
-            continue
-        for ln in lines:
-            s = ln.strip()
-            if s.startswith("["):
-                in_deps = "dependencies" in s
-                continue
-            if in_deps:
-                m = dep_line.match(ln)
-                if m:
-                    crates.add(m.group(1))
-    return sorted(crates)
 
 
 def _state_accounts(sources: list[source.SourceFile]) -> list[str]:
@@ -186,7 +163,7 @@ def run_fingerprint(program_dir: Path, idl_path: Path | None = None) -> dict:
         ],
         "constraints": constraints,
         "discriminators": {"instructions": disc_ix, "accounts": disc_acc},
-        "crates": _parse_crates(program_dir),
+        "crates": [c.name for c in fingerprint_crates(program_dir)],
         "nativeFallback": native_fallback,
         "notes": notes,
     }
