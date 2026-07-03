@@ -96,6 +96,29 @@ def _cmd_cw_cargo_audit(args: argparse.Namespace) -> None:
     print(json.dumps(result, indent=2))
 
 
+def _cmd_cw_detect(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.cosmwasm.artefacts import COSMWASM_DIR
+    from audit_core.cosmwasm.checks import run_findings
+    from audit_core.cosmwasm.detectors import DetectorContext
+    from audit_core.cosmwasm.source import load_contract
+
+    contract = args.contract.resolve()
+    if not contract.is_dir():
+        sys.exit(f"error: {contract} is not a directory")
+
+    sources = load_contract(contract)
+    ctx = DetectorContext.from_sources(contract, [(sf.path, sf.text) for sf in sources])
+    payload = run_findings(ctx)
+
+    output_dir = args.output_dir or (contract / _DEFAULT_OUTPUT_DIR)
+    out_path = (output_dir / COSMWASM_DIR / "findings.json").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(payload, indent=2))
+    print(json.dumps(payload, indent=2))
+
+
 def _cmd_cw_taxonomy(args: argparse.Namespace) -> None:
     from audit_core.cosmwasm.taxonomy import CATEGORIES, ids
 
@@ -173,6 +196,17 @@ def register(sub: argparse._SubParsersAction) -> None:
         help=f"Audit output directory (default: <contract>/{_DEFAULT_OUTPUT_DIR})",
     )
     p_ca.set_defaults(func=_cmd_cw_cargo_audit)
+
+    p_det = sub.add_parser(
+        "cosmwasm-detect",
+        help="Run the CosmWasm static detectors over a contract into findings.json",
+    )
+    p_det.add_argument("contract", type=Path, help="Path to the CosmWasm contract / crate")
+    p_det.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <contract>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_det.set_defaults(func=_cmd_cw_detect)
 
     p_tax = sub.add_parser(
         "cosmwasm-taxonomy",
