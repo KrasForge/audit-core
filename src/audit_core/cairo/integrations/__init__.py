@@ -6,4 +6,4 @@ Importing this package registers every wrapped tool's :class:`ToolSpec`, so
 
 from __future__ import annotations
 
-from audit_core.cairo.integrations import build, caracal  # noqa: F401
+from audit_core.cairo.integrations import amarna, build, caracal  # noqa: F401

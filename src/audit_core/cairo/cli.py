@@ -82,6 +82,24 @@ def _cmd_cairo_caracal(args: argparse.Namespace) -> None:
     print(json.dumps(result, indent=2))
 
 
+def _cmd_cairo_amarna(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.cairo.artefacts import CAIRO_DIR
+    from audit_core.cairo.integrations.amarna import run_amarna
+
+    contract = args.contract.resolve()
+    if not contract.is_dir():
+        sys.exit(f"error: {contract} is not a directory")
+    result = run_amarna(contract, skip_tools=args.skip_tools)
+
+    output_dir = args.output_dir or (contract / _DEFAULT_OUTPUT_DIR)
+    out_path = (output_dir / CAIRO_DIR / "amarna.json").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(result, indent=2))
+    print(json.dumps(result, indent=2))
+
+
 def _cmd_cairo_taxonomy(args: argparse.Namespace) -> None:
     from audit_core.cairo.taxonomy import CATEGORIES, ids
 
@@ -148,6 +166,18 @@ def register(sub: argparse._SubParsersAction) -> None:
         help=f"Audit output directory (default: <contract>/{_DEFAULT_OUTPUT_DIR})",
     )
     p_car.set_defaults(func=_cmd_cairo_caracal)
+
+    p_am = sub.add_parser(
+        "cairo-amarna",
+        help="Run amarna (Cairo 0) static analysis into amarna.json",
+    )
+    p_am.add_argument("contract", type=Path, help="Path to the Cairo 0 sources")
+    p_am.add_argument("--skip-tools", action="store_true", help="Do not invoke amarna")
+    p_am.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <contract>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_am.set_defaults(func=_cmd_cairo_amarna)
 
     p_tax = sub.add_parser(
         "cairo-taxonomy",
