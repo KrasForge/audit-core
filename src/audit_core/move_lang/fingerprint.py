@@ -1,0 +1,65 @@
+"""Assemble the Move fingerprint artefact.
+
+Built up across the fingerprint issues: this module captures module and function
+signatures and struct abilities. Resource / acquires (Aptos) and Sui object
+capture extend it in the following steps.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from audit_core.move_lang import source
+
+
+def fingerprint_signatures(package_dir: Path) -> dict:
+    """Capture modules, function signatures, and struct abilities."""
+    package_dir = Path(package_dir)
+    sources = source.load_package(package_dir)
+    modules = source.parse_modules(sources)
+    functions = source.parse_functions(sources)
+    structs = source.parse_structs(sources)
+
+    abilities = {s.name: s.abilities for s in structs}
+
+    return {
+        "modules": [
+            {"name": m.name, "address": m.address, "file": m.file} for m in modules
+        ],
+        "functions": [
+            {
+                "name": f.name,
+                "module": f.module,
+                "visibility": f.visibility,
+                "entry": f.is_entry,
+                "params": f.params,
+                "ret": f.ret,
+            }
+            for f in functions
+        ],
+        "structs": [
+            {"name": s.name, "module": s.module, "abilities": s.abilities}
+            for s in structs
+        ],
+        "abilities": abilities,
+    }
+
+
+def run_fingerprint(package_dir: Path) -> dict:
+    """Build the Move fingerprint artefact dict for *package_dir*."""
+    package_dir = Path(package_dir).resolve()
+    sigs = fingerprint_signatures(package_dir)
+    return {
+        "protocol": package_dir.name,
+        "chain": "",
+        "framework": "move",
+        "modules": sigs["modules"],
+        "functions": sigs["functions"],
+        "structs": sigs["structs"],
+        "resources": [],
+        "acquires": [],
+        "suiObjects": [],
+        "abilities": sigs["abilities"],
+        "dependencies": [],
+        "notes": "",
+    }
