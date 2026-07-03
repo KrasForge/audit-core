@@ -34,6 +34,32 @@ def _cmd_cw_fingerprint(args: argparse.Namespace) -> None:
     print(json.dumps(fp, indent=2))
 
 
+def _cmd_cw_doctor(args: argparse.Namespace) -> None:
+    import audit_core.cosmwasm.integrations  # noqa: F401  (registers ToolSpecs)
+    from audit_core.cosmwasm.toolspec import doctor
+
+    report = doctor()
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2))
+        return
+    for t in report:
+        mark = "ok " if t["available"] else "MISSING"
+        print(f"[{mark}] {t['name']:16} ({t['binary']}) - {t['purpose']}")
+        if not t["available"] and t["installHint"]:
+            print(f"          install: {t['installHint']}")
+
+
+def _cmd_cw_build(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.cosmwasm.integrations.build import run_build
+
+    contract = args.contract.resolve()
+    if not contract.is_dir():
+        sys.exit(f"error: {contract} is not a directory")
+    print(json.dumps(run_build(contract, skip_tools=args.skip_tools), indent=2))
+
+
 def _cmd_cw_taxonomy(args: argparse.Namespace) -> None:
     from audit_core.cosmwasm.taxonomy import CATEGORIES, ids
 
@@ -72,6 +98,21 @@ def register(sub: argparse._SubParsersAction) -> None:
         help="Source-only fingerprint; do not invoke external toolchains",
     )
     p_fp.set_defaults(func=_cmd_cw_fingerprint)
+
+    p_doc = sub.add_parser(
+        "cosmwasm-doctor",
+        help="Report which CosmWasm pack tools are available on PATH",
+    )
+    p_doc.add_argument("--json", action="store_true", help="Emit as JSON")
+    p_doc.set_defaults(func=_cmd_cw_doctor)
+
+    p_build = sub.add_parser(
+        "cosmwasm-build",
+        help="Build a CosmWasm contract to Wasm",
+    )
+    p_build.add_argument("contract", type=Path, help="Path to the CosmWasm contract crate")
+    p_build.add_argument("--skip-tools", action="store_true", help="Do not invoke cargo")
+    p_build.set_defaults(func=_cmd_cw_build)
 
     p_tax = sub.add_parser(
         "cosmwasm-taxonomy",
