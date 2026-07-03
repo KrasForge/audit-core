@@ -39,6 +39,33 @@ def _cmd_move_fingerprint(args: argparse.Namespace) -> None:
     print(json.dumps(fp, indent=2))
 
 
+def _cmd_move_doctor(args: argparse.Namespace) -> None:
+    import audit_core.move_lang.integrations  # noqa: F401  (registers ToolSpecs)
+    from audit_core.move_lang.toolspec import doctor
+
+    report = doctor()
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2))
+        return
+    for t in report:
+        mark = "ok " if t["available"] else "MISSING"
+        print(f"[{mark}] {t['name']:16} ({t['binary']}) - {t['purpose']}")
+        if not t["available"] and t["installHint"]:
+            print(f"          install: {t['installHint']}")
+
+
+def _cmd_move_build(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.move_lang.integrations.build import run_build
+
+    package = args.package.resolve()
+    if not package.is_dir():
+        sys.exit(f"error: {package} is not a directory")
+    result = run_build(package, chain=args.chain, test=args.test, skip_tools=args.skip_tools)
+    print(json.dumps(result, indent=2))
+
+
 def _cmd_move_taxonomy(args: argparse.Namespace) -> None:
     from audit_core.move_lang.taxonomy import CATEGORIES, ids
 
@@ -77,6 +104,23 @@ def register(sub: argparse._SubParsersAction) -> None:
         help="Source-only fingerprint; do not invoke external toolchains",
     )
     p_fp.set_defaults(func=_cmd_move_fingerprint)
+
+    p_doc = sub.add_parser(
+        "move-doctor",
+        help="Report which Move pack tools are available on PATH",
+    )
+    p_doc.add_argument("--json", action="store_true", help="Emit as JSON")
+    p_doc.set_defaults(func=_cmd_move_doctor)
+
+    p_build = sub.add_parser(
+        "move-build",
+        help="Build/test a Move package (aptos move / sui move)",
+    )
+    p_build.add_argument("package", type=Path, help="Path to the Move package")
+    p_build.add_argument("--chain", default="aptos", help="Target chain (aptos/sui)")
+    p_build.add_argument("--test", action="store_true", help="Run tests instead of compile")
+    p_build.add_argument("--skip-tools", action="store_true", help="Do not invoke the tool")
+    p_build.set_defaults(func=_cmd_move_build)
 
     p_tax = sub.add_parser(
         "move-taxonomy",
