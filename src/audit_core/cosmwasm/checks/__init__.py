@@ -6,7 +6,11 @@ whole set and assembles the findings payload.
 
 from __future__ import annotations
 
-from audit_core.cosmwasm.checks import _common, missing_admin  # noqa: F401
+from audit_core.cosmwasm.checks import (  # noqa: F401
+    _common,
+    migrate_auth,
+    missing_admin,
+)
 from audit_core.cosmwasm.detectors import DetectorContext, all_detectors, run_all
 from audit_core.cosmwasm.findings import Finding
 
