@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from audit_core.render import render, _RENDERERS
-
+from audit_core.render import _RENDERERS, render
 
 # ---------------------------------------------------------------------------
 # Helpers

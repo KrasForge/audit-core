@@ -9,8 +9,8 @@ from unittest.mock import patch
 from audit_core.models import (
     ChainEntry,
     EngagementMeta,
-    ScopeArtefact,
     ScopeActor,
+    ScopeArtefact,
     ScopeDependency,
     SelectionCriteria,
     TargetProfile,

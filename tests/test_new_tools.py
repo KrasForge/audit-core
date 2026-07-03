@@ -10,7 +10,7 @@ import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
-from audit_core.models import TestScan, Visualizations, VisualizationEntry
+from audit_core.models import TestScan, VisualizationEntry, Visualizations
 
 
 def _write(path: Path, content: str) -> None:

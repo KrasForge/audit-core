@@ -16,10 +16,7 @@ import re
 from pathlib import Path
 
 from audit_core.models import (
-    ChainEntry,
-    EngagementMeta,
     ScopeArtefact,
-    ScopeActor,
     ScopeDependency,
     TargetRepo,
 )

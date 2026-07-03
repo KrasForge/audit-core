@@ -9,14 +9,14 @@ from unittest.mock import patch
 
 import pytest
 
-from audit_core.models import RiskCluster, ThreatModel
+from audit_core.models import ThreatModel
 from audit_core.phases.p2_threat_modeling.threat_tooling import (
-    _find_source_root,
-    build_attack_trees,
-    _collect_sources,
-    _detect_protocol_types,
     _annotate_defenses,
     _build_boundary_tree,
+    _collect_sources,
+    _detect_protocol_types,
+    _find_source_root,
+    build_attack_trees,
     generate_hypotheses_llm,
     run_certora_check,
     run_echidna_config,
@@ -29,9 +29,9 @@ from audit_core.phases.p2_threat_modeling.threat_tooling import (
     run_pytm,
     run_scribble,
     run_stride_gpt,
+    run_threagile,
     run_threat_tooling,
     run_threatspec,
-    run_threagile,
 )
 
 MOD = "audit_core.phases.p2_threat_modeling.threat_tooling"
@@ -536,6 +536,7 @@ class TestCLI:
     def test_tt_subcommand_exists(self):
         import sys
         from unittest.mock import patch
+
         from audit_core.cli import main
 
         with patch.object(sys, "argv", ["audit-core", "tt", "--help"]):
@@ -546,6 +547,7 @@ class TestCLI:
     def test_threat_tooling_alias(self):
         import sys
         from unittest.mock import patch
+
         from audit_core.cli import main
 
         with patch.object(sys, "argv", ["audit-core", "threat-tooling", "--help"]):

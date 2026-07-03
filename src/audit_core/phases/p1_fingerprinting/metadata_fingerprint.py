@@ -8,7 +8,6 @@ parse local build artifacts → populates fingerprint.metadataFingerprints[]
 from __future__ import annotations
 
 import json
-import re
 import struct
 from pathlib import Path
 

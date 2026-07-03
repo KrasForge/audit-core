@@ -206,7 +206,7 @@ def _check_bytecode_match(
     if not rpc:
         return False
 
-    for label, addr in addresses.items():
+    for _label, addr in addresses.items():
         if not isinstance(addr, str) or not addr.startswith("0x"):
             continue
         result = run(

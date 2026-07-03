@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 
-
 # ── Phase 0 — scope.json ───────────────────────────────────────────────────
 
 
@@ -993,7 +992,7 @@ class AttackTreeNode:
     description: str = ""
     feasibility: str = ""  # "high" | "medium" | "low" | ""
     mitigated: bool = False
-    children: list["AttackTreeNode"] = field(default_factory=list)
+    children: list[AttackTreeNode] = field(default_factory=list)
 
 
 @dataclass

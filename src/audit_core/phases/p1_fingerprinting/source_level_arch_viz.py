@@ -9,7 +9,6 @@ call graphs, inheritance graphs, and sequence diagrams.
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
 
 from audit_core.models import VisualizationEntry, Visualizations

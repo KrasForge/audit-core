@@ -17,7 +17,6 @@ Populates: cfg, storageAccesses, delegatecalls, functionBoundaries,
 from __future__ import annotations
 
 import json
-import re
 from pathlib import Path
 
 from audit_core.models import (
@@ -176,7 +175,7 @@ def build_cfg(
     # Identify block leaders (first instruction + targets of jumps + after jumps)
     leaders: set[int] = {instructions[0][0]}
     leaders |= jumpdests
-    for idx, (off, op, _imm) in enumerate(instructions):
+    for idx, (_off, op, _imm) in enumerate(instructions):
         if op in (_OPCODE_JUMP, _OPCODE_JUMPI, _OPCODE_STOP,
                   _OPCODE_REVERT, _OPCODE_RETURN, _OPCODE_INVALID,
                   _OPCODE_SELFDESTRUCT):
@@ -185,7 +184,7 @@ def build_cfg(
                 leaders.add(instructions[idx + 1][0])
 
     sorted_leaders = sorted(leaders)
-    leader_to_idx = {l: i for i, l in enumerate(sorted_leaders)}
+    leader_to_idx = {ldr: i for i, ldr in enumerate(sorted_leaders)}
 
     # Build blocks
     blocks: list[dict] = []
@@ -196,15 +195,11 @@ def build_cfg(
         blocks.append({"start": leader, "end": end, "succs": []})
 
     # Resolve edges
-    # Build offset → instruction index map
-    off_to_idx = {off: idx for idx, (off, _op, _imm) in enumerate(instructions)}
     total_edges = 0
     back_edges = 0
 
     for bi, block in enumerate(blocks):
-        # Find the last instruction in this block
-        last_off = block["end"] - 1
-        # Walk back to find actual last instruction offset
+        # Find the actual last instruction in this block by walking back
         last_instr = None
         for off, op, imm in reversed(instructions):
             if block["start"] <= off < block["end"]:
@@ -277,7 +272,7 @@ def _resolve_push_target(
     instructions: list[tuple[int, int, bytes]], jump_off: int
 ) -> int | None:
     """Find the PUSH value immediately before a JUMP/JUMPI."""
-    for i, (off, op, imm) in enumerate(instructions):
+    for i, (off, _op, _imm) in enumerate(instructions):
         if off == jump_off:
             # Look at previous instruction
             if i > 0:
@@ -307,7 +302,7 @@ def analyze_opcodes(
     creates = 0
     log_count = 0
 
-    for i, (off, op, imm) in enumerate(instructions):
+    for i, (off, op, _imm) in enumerate(instructions):
         if op == _OPCODE_SLOAD:
             slot = _preceding_push_hex(instructions, i)
             storage_accesses.append(StorageAccess(

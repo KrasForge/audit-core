@@ -4,10 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
-from pathlib import Path
 from unittest.mock import patch
-
-import pytest
 
 from audit_core.phases.p5_dynamic_analysis.automated_test_prep import (
     _detect_framework,

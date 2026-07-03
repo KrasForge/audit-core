@@ -4,11 +4,9 @@ from __future__ import annotations
 
 import json
 import subprocess
-from pathlib import Path
 from unittest.mock import patch
 
-import pytest
-
+from audit_core.models import HandlerScaffold
 from audit_core.phases.p5_dynamic_analysis.semi_automated_testing import (
     _assign_testing_lane,
     _collect_invariants_for_contract,
@@ -24,7 +22,6 @@ from audit_core.phases.p5_dynamic_analysis.semi_automated_testing import (
     run_semi_automated_testing,
     triage_invariants,
 )
-from audit_core.models import HandlerScaffold
 
 
 def _completed(stdout="", stderr="", rc=0):
@@ -600,7 +597,10 @@ class TestDynamicAnalysisResults:
 
     def test_to_dict(self):
         from audit_core.models import (
-            DynamicAnalysisResults, TestRun, Violation, ProvenProperty,
+            DynamicAnalysisResults,
+            ProvenProperty,
+            TestRun,
+            Violation,
         )
         r = DynamicAnalysisResults(
             testRuns=[TestRun(method="unit", tool="forge", result="pass")],

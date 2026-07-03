@@ -15,8 +15,8 @@ from pathlib import Path
 
 from audit_core.models import (
     FlowSpec,
-    Invariants,
     InvariantEntry,
+    Invariants,
     SpecDriftFinding,
     ThreatModel,
 )

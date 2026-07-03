@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 import pytest
 
@@ -19,7 +18,6 @@ from audit_core.phases.p2_threat_modeling.environment_audit import (
     _run_erc20_verifier,
     run_environment_audit,
 )
-
 
 # ── _assumptions_from_fingerprint ──────────────────────────────────────────
 
@@ -335,6 +333,7 @@ class TestCLI:
     def test_ea_subcommand_exists(self):
         import sys
         from unittest.mock import patch
+
         from audit_core.cli import main
 
         with patch.object(sys, "argv", ["audit-core", "ea", "--help"]):
@@ -345,6 +344,7 @@ class TestCLI:
     def test_environment_audit_alias(self):
         import sys
         from unittest.mock import patch
+
         from audit_core.cli import main
 
         with patch.object(sys, "argv", ["audit-core", "environment-audit", "--help"]):

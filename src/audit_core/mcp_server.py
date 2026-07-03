@@ -630,7 +630,6 @@ def boundary_analysis(
     r, o = _resolve(repo, output_dir)
     p2 = o / "p2_threat_modeling"
     actors = _upstream(o, "p1_fingerprinting", "actors.json")
-    fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
     vf = _upstream(o, "p1_fingerprinting", "value-flow.json")
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
@@ -703,14 +702,14 @@ def standard_static_analyzers(
 
     Set llm=True to generate custom Semgrep rules via LLM (requires LLM_BACKEND env).
     """
-    from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
-        run_standard_static_analyzers,
+    from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
+        run_bytecode_evm_analysis,
     )
     from audit_core.phases.p3_automated_triage.custom_pattern_matching import (
         run_custom_pattern_matching,
     )
-    from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
-        run_bytecode_evm_analysis,
+    from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+        run_standard_static_analyzers,
     )
     from audit_core.phases.p3_automated_triage.viz_arch_extraction import (
         run_viz_arch_extraction,
@@ -765,9 +764,6 @@ def triage_workflow(
 
     Set llm=True to generate per-finding reasoning via LLM (requires LLM_BACKEND env).
     """
-    from audit_core.phases.p3_automated_triage.triage_workflow import (
-        run_triage_workflow,
-    )
     from audit_core.phases.p3_automated_triage.cross_referencing import (
         run_cross_referencing,
     )
@@ -776,6 +772,9 @@ def triage_workflow(
     )
     from audit_core.phases.p3_automated_triage.triage_output import (
         run_triage_output,
+    )
+    from audit_core.phases.p3_automated_triage.triage_workflow import (
+        run_triage_workflow,
     )
 
     r, o = _resolve(repo, output_dir)

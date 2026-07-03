@@ -6,8 +6,12 @@ import asyncio
 import json
 from pathlib import Path
 
-import pytest
-
+from audit_core.models import (
+    TriagedEconomics,
+    TriagedFinding,
+    TriagedFindings,
+    TriagedPoCInfo,
+)
 from audit_core.phases.p7_severity_triage.manual_severity_judgment import (
     apply_edge_case_adjustments,
     apply_platform_overrides,
@@ -16,13 +20,6 @@ from audit_core.phases.p7_severity_triage.manual_severity_judgment import (
     run_manual_severity_judgment,
     validate_assumptions,
 )
-from audit_core.models import (
-    TriagedEconomics,
-    TriagedFinding,
-    TriagedFindings,
-    TriagedPoCInfo,
-)
-
 
 # ── Sample data ──────────────────────────────────────────────────────────
 
@@ -755,6 +752,7 @@ class TestRunManualSeverityJudgment:
 class TestCLIIntegration:
     def test_cmd_severity_triage(self, tmp_path: Path):
         import argparse
+
         from audit_core.cli import _cmd_severity_triage
 
         # Prepare upstream artifacts

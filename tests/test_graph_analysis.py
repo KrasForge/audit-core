@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 import pytest
 
+from audit_core.models import (
+    CallGraphFacts,
+    GraphAnalysis,
+    InheritanceGraphFacts,
+)
 from audit_core.phases.p1_fingerprinting.graph_analysis import (
-    build_adjacency,
     bfs_reachable,
+    build_adjacency,
     compute_degrees,
     cross_reference,
     cyclomatic_complexity,
@@ -30,12 +34,6 @@ from audit_core.phases.p1_fingerprinting.graph_analysis import (
     run_graph_analysis,
     tarjan_scc,
 )
-from audit_core.models import (
-    CallGraphFacts,
-    GraphAnalysis,
-    InheritanceGraphFacts,
-)
-
 
 # ── DOT test data ─────────────────────────────────────────────────────────
 
@@ -924,6 +922,7 @@ class TestCLIGraphAnalysis:
     def test_ga_alias_help(self):
         import sys
         from unittest.mock import patch as mpatch
+
         from audit_core.cli import main
 
         with mpatch.object(sys, "argv", ["audit-core", "ga", "--help"]):
@@ -934,6 +933,7 @@ class TestCLIGraphAnalysis:
     def test_graph_analysis_full_name_help(self):
         import sys
         from unittest.mock import patch as mpatch
+
         from audit_core.cli import main
 
         with mpatch.object(sys, "argv", ["audit-core", "graph-analysis", "--help"]):

@@ -9,7 +9,6 @@ CFGs and decompilations. Used when source is unavailable.
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 from audit_core.models import CfgEntry, DecompilationEntry, Visualizations

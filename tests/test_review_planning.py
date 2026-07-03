@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import json
 import subprocess
-from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
-from audit_core.models import ReviewQueueEntry, ThreatModel, TraceSpec
+from audit_core.models import ReviewQueueEntry, ThreatModel
 from audit_core.phases.p2_threat_modeling.review_planning import (
     _boost_by_complexity,
     _build_review_queue,
@@ -20,7 +19,6 @@ from audit_core.phases.p2_threat_modeling.review_planning import (
     _run_solidity_metrics,
     run_review_planning,
 )
-
 
 # ── _classify_entry_point ──────────────────────────────────────────────────
 
@@ -409,6 +407,7 @@ class TestCLI:
     def test_rp_subcommand_exists(self):
         import sys
         from unittest.mock import patch
+
         from audit_core.cli import main
 
         with patch.object(sys, "argv", ["audit-core", "rp", "--help"]):
@@ -419,6 +418,7 @@ class TestCLI:
     def test_review_planning_alias(self):
         import sys
         from unittest.mock import patch
+
         from audit_core.cli import main
 
         with patch.object(sys, "argv", ["audit-core", "review-planning", "--help"]):

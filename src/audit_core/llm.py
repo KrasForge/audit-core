@@ -19,8 +19,6 @@ import json
 import os
 from typing import Any
 
-from audit_core.runner import log
-
 _PHASE = "llm"
 
 # ── defaults ────────────────────────────────────────────────────────────────
@@ -132,8 +130,8 @@ def _complete_openai_compat(
     system: str, user: str, *, temperature: float,
 ) -> str:
     """OpenAI-compatible /v1/chat/completions (works for Ollama, OpenAI, OpenRouter)."""
-    import urllib.request
     import urllib.error
+    import urllib.request
 
     url = _base_url().rstrip("/") + "/chat/completions"
     body = json.dumps({
@@ -168,8 +166,8 @@ def _complete_anthropic(
     system: str, user: str, *, temperature: float,
 ) -> str:
     """Anthropic Messages API."""
-    import urllib.request
     import urllib.error
+    import urllib.request
 
     url = "https://api.anthropic.com/v1/messages"
     body = json.dumps({

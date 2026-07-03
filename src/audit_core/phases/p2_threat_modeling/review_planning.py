@@ -10,7 +10,6 @@ by audit value rather than file order.
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
 
 from audit_core.models import ReviewQueueEntry, ThreatModel, TraceSpec

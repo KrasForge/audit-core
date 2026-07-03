@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
-import pytest
-
+from audit_core.models import Dependency
 from audit_core.phases.p1_fingerprinting.dependency_scan import (
     _DEP_DEFS,
     _OZ_IMPORT_PATTERN,
@@ -15,8 +12,6 @@ from audit_core.phases.p1_fingerprinting.dependency_scan import (
     _scan_file,
     run_dependency_scan,
 )
-from audit_core.models import Dependency
-
 
 # ── pattern matching tests ──────────────────────────────────────────────────
 

@@ -5,8 +5,13 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import pytest
-
+from audit_core.models import (
+    ChainDetection,
+    ConditionAnnotation,
+    DesignVsImpl,
+    SeverityCalibration,
+    SeverityCalibrationFinding,
+)
 from audit_core.phases.p7_severity_triage.semi_automated_calibration import (
     _clamp_severity,
     _collect_sources,
@@ -19,14 +24,6 @@ from audit_core.phases.p7_severity_triage.semi_automated_calibration import (
     run_semi_automated_calibration,
     suggest_severity,
 )
-from audit_core.models import (
-    ChainDetection,
-    ConditionAnnotation,
-    DesignVsImpl,
-    SeverityCalibration,
-    SeverityCalibrationFinding,
-)
-
 
 # ── Sample data ──────────────────────────────────────────────────────────
 
@@ -666,6 +663,7 @@ class TestRunSemiAutomatedCalibration:
 class TestCLIIntegration:
     def test_cmd_severity_calibration(self, tmp_path: Path):
         import argparse
+
         from audit_core.cli import _cmd_severity_calibration
 
         out = tmp_path / "audit-output"

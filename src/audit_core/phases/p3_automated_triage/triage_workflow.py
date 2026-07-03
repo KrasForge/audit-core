@@ -609,7 +609,7 @@ def run_triage_workflow(
             ))
         elif sev_rank <= 1:
             # High/Medium without cluster match — suspicious
-            reason = f"high/medium finding"
+            reason = "high/medium finding"
             if in_zero_cov:
                 reason += " in zero-coverage area — can't dismiss"
             suspicious.append(SuspiciousItem(

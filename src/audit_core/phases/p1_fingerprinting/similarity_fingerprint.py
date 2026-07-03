@@ -554,7 +554,6 @@ def run_similarity_fingerprint(
     # Collect prior-layer data
     structural_fps = fingerprint.get("structuralFingerprints", [])
     selector_fps = fingerprint.get("selectorFingerprints", [])
-    abi_fps = fingerprint.get("abiFingerprints", [])
 
     # Map structural fingerprint classification by address
     classif_by_addr: dict[str, str] = {}
@@ -676,7 +675,7 @@ def run_similarity_fingerprint(
     # ── artefact self-comparison ────────────────────────────────────────
     if len(registry) > 1:
         artefact_lines: list[str] = []
-        for idx, entry in enumerate(registry):
+        for entry in registry:
             sf = SimilarityFingerprint(notes=entry["label"])
             sf.bytecodeHash = entry["bytecodeHash"]
             sf.codeSize = entry["codeSize"]

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
-import pytest
-
+from audit_core.models import (
+    DynamicAnalysisResults,
+    ProvenProperty,
+    Violation,
+)
 from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (
     _detect_format,
     _infer_method_from_name,
@@ -20,13 +22,6 @@ from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (
     update_findings_with_violations,
     update_untested_invariants,
 )
-from audit_core.models import (
-    DynamicAnalysisResults,
-    ProvenProperty,
-    TestRun,
-    Violation,
-)
-
 
 # ── fixtures ─────────────────────────────────────────────────────────────
 
@@ -514,7 +509,7 @@ class TestRunManualDynamicAnalysis:
         out = tmp_path / "out" / "p5_dynamic_analysis"
         out.mkdir(parents=True)
 
-        result = run_manual_dynamic_analysis(
+        run_manual_dynamic_analysis(
             tmp_path, {},
             findings=findings,
             output_dir=out,

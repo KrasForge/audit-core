@@ -5,8 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import pytest
-
+from audit_core.models import SimilarityMatch
 from audit_core.phases.p1_fingerprinting.similarity_fingerprint import (
     _build_local_registry,
     _compare_to_registry,
@@ -24,10 +23,7 @@ from audit_core.phases.p1_fingerprinting.similarity_fingerprint import (
     source_hash,
     strip_0x,
     strip_cbor_metadata,
-    strip_constructor_args,
 )
-from audit_core.models import SimilarityFingerprint, SimilarityMatch
-
 
 # ── bytecode normalisation tests ──────────────────────────────────────────
 

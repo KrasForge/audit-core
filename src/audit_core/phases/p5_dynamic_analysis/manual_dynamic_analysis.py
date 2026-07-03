@@ -18,8 +18,6 @@ Supported result formats:
 from __future__ import annotations
 
 import json
-import re
-from dataclasses import asdict
 from pathlib import Path
 
 from audit_core.models import (
@@ -56,7 +54,7 @@ def parse_forge_test_results(raw: str) -> list[TestRun]:
         return []
 
     runs: list[TestRun] = []
-    for filepath, suites in data.items():
+    for _filepath, suites in data.items():
         if not isinstance(suites, dict):
             continue
         for suite_name, suite in suites.items():
@@ -551,7 +549,7 @@ def run_manual_dynamic_analysis(
             findings_path = output_dir.parent / "p4_manual_review" / "findings.json"
             if findings_path.parent.is_dir():
                 findings_path.write_text(json.dumps(findings, indent=2) + "\n")
-                _log(f"wrote updated findings.json")
+                _log("wrote updated findings.json")
 
     # ── Feedback: update untested-invariants.json ───────────────────
     if untested_invariants is not None:

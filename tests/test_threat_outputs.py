@@ -3,17 +3,15 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 import pytest
 
-from audit_core.models import Hypothesis, PrivilegeMatrixEntry, ThreatModel
+from audit_core.models import ThreatModel
 from audit_core.phases.p2_threat_modeling.threat_outputs import (
     _build_privilege_matrix,
     _generate_hypotheses,
     run_threat_outputs,
 )
-
 
 # ── _build_privilege_matrix ────────────────────────────────────────────────
 
@@ -281,6 +279,7 @@ class TestCLI:
     def test_to_subcommand_exists(self):
         import sys
         from unittest.mock import patch
+
         from audit_core.cli import main
 
         with patch.object(sys, "argv", ["audit-core", "to", "--help"]):
@@ -291,6 +290,7 @@ class TestCLI:
     def test_threat_outputs_alias(self):
         import sys
         from unittest.mock import patch
+
         from audit_core.cli import main
 
         with patch.object(sys, "argv", ["audit-core", "threat-outputs", "--help"]):

@@ -10,7 +10,7 @@ import json
 import re
 from pathlib import Path
 
-from audit_core.models import Coverage, Environment, Optimizer, TestResults
+from audit_core.models import Environment
 from audit_core.runner import log, run, save_raw, which
 
 PHASE = "1.1"

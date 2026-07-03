@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
-import pytest
-
+from audit_core.models import ValueFlow
 from audit_core.phases.p1_fingerprinting.value_flow_scan import (
     ACCOUNTING_VAR_PATTERN,
     BPS_CONSTANT_PATTERN,
-    ETH_TRANSFER_PATTERN,
     ERC4626_PATTERN,
+    ETH_TRANSFER_PATTERN,
     FEE_ON_TRANSFER_PATTERN,
     FEE_PATTERN,
     MEV_FRONTRUN_PATTERN,
@@ -20,18 +17,16 @@ from audit_core.phases.p1_fingerprinting.value_flow_scan import (
     SLIPPAGE_PATTERN,
     TOKEN_TRANSFER_PATTERN,
     VALUE_MOVE_PATTERN,
-    _FileScanResult,
     _build_fee_extraction,
     _build_mev_exposure,
     _build_rounding_strategy,
     _build_token_surface,
     _build_value_custody,
     _detect_accounting_model,
+    _FileScanResult,
     _scan_file,
     run_value_flow_scan,
 )
-from audit_core.models import ValueFlow
-
 
 # ── regex tests ─────────────────────────────────────────────────────────────
 

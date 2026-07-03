@@ -5,8 +5,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import pytest
-
 from audit_core.phases.p1_fingerprinting.selector_fingerprint import (
     _ERC20_SELECTORS,
     _ERC721_SELECTORS,
@@ -15,15 +13,12 @@ from audit_core.phases.p1_fingerprinting.selector_fingerprint import (
     _KNOWN_INTERFACES,
     _PROXY_SELECTORS,
     _extract_addresses,
-    _find_foundry_artifacts,
     extract_selectors_from_bytecode,
     extract_selectors_from_foundry_artifact,
     match_candidate_interfaces,
     resolve_selectors_offline,
     run_selector_fingerprint,
 )
-from audit_core.models import CandidateInterface, DetectedSelector, SelectorFingerprint
-
 
 # ── EVM bytecode test vectors ──────────────────────────────────────────────
 # Minimal dispatch tables with PUSH4 <selector> patterns.

@@ -20,7 +20,6 @@ from audit_core.models import (
     PlatformRubric,
     SeverityPrep,
     SeverityPrepFinding,
-    TriagePreFill,
 )
 from audit_core.runner import log, save_raw
 

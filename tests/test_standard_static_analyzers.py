@@ -3,12 +3,9 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict
 from pathlib import Path
 from unittest.mock import patch
 from unittest.mock import patch as mock_patch
-
-import pytest
 
 from audit_core.models import (
     StaticAnalysis,
@@ -1429,7 +1426,6 @@ class TestRunMythrilMaxTargets:
         })()
 
         call_count = 0
-        original_run = None
 
         def counting_run(*a, **kw):
             nonlocal call_count

@@ -30,7 +30,7 @@ from audit_core.models import (
     OffChainActorEntry,
     ReviewWorkspace,
 )
-from audit_core.runner import log, run, save_raw, which
+from audit_core.runner import log, save_raw, which
 
 PHASE = "4B"
 

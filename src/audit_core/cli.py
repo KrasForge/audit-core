@@ -282,10 +282,11 @@ def _cmd_value_flow_scan(args: argparse.Namespace) -> None:
 
 
 def _cmd_dependency_scan(args: argparse.Namespace) -> None:
+    from dataclasses import asdict
+
     from audit_core.phases.p1_fingerprinting.dependency_scan import (
         run_dependency_scan,
     )
-    from dataclasses import asdict
 
     repo = args.repo.resolve()
     if not repo.is_dir():
@@ -340,8 +341,9 @@ def _cmd_dependency_scan(args: argparse.Namespace) -> None:
 
 
 def _cmd_test_scan(args: argparse.Namespace) -> None:
-    from audit_core.phases.p1_fingerprinting.test_scan import run_test_scan
     from dataclasses import asdict
+
+    from audit_core.phases.p1_fingerprinting.test_scan import run_test_scan
 
     repo = args.repo.resolve()
     if not repo.is_dir():
@@ -396,10 +398,11 @@ def _cmd_test_scan(args: argparse.Namespace) -> None:
 
 
 def _cmd_metadata_fingerprint(args: argparse.Namespace) -> None:
+    from dataclasses import asdict
+
     from audit_core.phases.p1_fingerprinting.metadata_fingerprint import (
         run_metadata_fingerprint,
     )
-    from dataclasses import asdict
 
     repo = args.repo.resolve()
     if not repo.is_dir():
@@ -446,10 +449,11 @@ def _cmd_metadata_fingerprint(args: argparse.Namespace) -> None:
 
 
 def _cmd_selector_fingerprint(args: argparse.Namespace) -> None:
+    from dataclasses import asdict
+
     from audit_core.phases.p1_fingerprinting.selector_fingerprint import (
         run_selector_fingerprint,
     )
-    from dataclasses import asdict
 
     repo = args.repo.resolve()
     if not repo.is_dir():
@@ -504,10 +508,11 @@ def _cmd_selector_fingerprint(args: argparse.Namespace) -> None:
 
 
 def _cmd_abi_fingerprint(args: argparse.Namespace) -> None:
+    from dataclasses import asdict
+
     from audit_core.phases.p1_fingerprinting.abi_fingerprint import (
         run_abi_fingerprint,
     )
-    from dataclasses import asdict
 
     repo = args.repo.resolve()
     if not repo.is_dir():
@@ -562,10 +567,11 @@ def _cmd_abi_fingerprint(args: argparse.Namespace) -> None:
 
 
 def _cmd_structural_fingerprint(args: argparse.Namespace) -> None:
+    from dataclasses import asdict
+
     from audit_core.phases.p1_fingerprinting.structural_fingerprint import (
         run_structural_fingerprint,
     )
-    from dataclasses import asdict
 
     repo = args.repo.resolve()
     if not repo.is_dir():

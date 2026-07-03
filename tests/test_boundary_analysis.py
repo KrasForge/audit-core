@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 import pytest
 
-from audit_core.models import BugClass, RiskCluster, ThreatModel
+from audit_core.models import BugClass, ThreatModel
 from audit_core.phases.p2_threat_modeling.boundary_analysis import (
     _classify_swc,
     _clusters_from_attack_surface,
@@ -16,7 +15,6 @@ from audit_core.phases.p2_threat_modeling.boundary_analysis import (
     _match_defihacklabs,
     run_boundary_analysis,
 )
-
 
 # ── _match_boundary_to_patterns ────────────────────────────────────────────
 
@@ -322,6 +320,7 @@ class TestCLI:
     def test_ba_subcommand_exists(self):
         import sys
         from unittest.mock import patch
+
         from audit_core.cli import main
 
         with patch.object(sys, "argv", ["audit-core", "ba", "--help"]):
@@ -332,6 +331,7 @@ class TestCLI:
     def test_boundary_analysis_alias(self):
         import sys
         from unittest.mock import patch
+
         from audit_core.cli import main
 
         with patch.object(sys, "argv", ["audit-core", "boundary-analysis", "--help"]):

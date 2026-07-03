@@ -5,12 +5,10 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import pytest
-
+from audit_core.models import AbiEntry
 from audit_core.phases.p1_fingerprinting.abi_fingerprint import (
     _DIAMOND_SELECTORS,
     _PROXY_SELECTORS,
-    _UUPS_SELECTORS,
     _extract_addresses,
     _find_foundry_artifacts,
     _find_hardhat_artifacts,
@@ -26,8 +24,6 @@ from audit_core.phases.p1_fingerprinting.abi_fingerprint import (
     run_abi_fingerprint,
     selectors_to_abi_entries,
 )
-from audit_core.models import AbiEntry, AbiFingerprint
-
 
 # ── test ABI data ──────────────────────────────────────────────────────────
 

@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
-
-import pytest
 
 from audit_core.models import (
     AsyncBoundary,
@@ -30,7 +27,6 @@ from audit_core.phases.p1_fingerprinting.fingerprinting_questions import (
     detect_gaps,
     run_fingerprinting_questions,
 )
-
 
 # ── helpers ────────────────────────────────────────────────────────────────
 

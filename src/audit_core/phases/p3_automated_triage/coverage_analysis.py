@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import asdict
 from pathlib import Path
 
 from audit_core.phases.p1_fingerprinting.forge_coverage import (
@@ -152,7 +151,7 @@ def prioritise_review_targets(
         elif _matches_sensitive_pattern(f):
             targets.append({
                 "file": f,
-                "reason": f"zero coverage + sensitive pattern in filename",
+                "reason": "zero coverage + sensitive pattern in filename",
                 "priority": "critical",
             })
         else:
@@ -478,7 +477,6 @@ def run_coverage_analysis(
     _log("starting coverage analysis")
 
     records: list[dict] = []
-    framework = fingerprint.get("framework", "")
     tool_used = ""
 
     if not skip_tools:

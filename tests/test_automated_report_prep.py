@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 from datetime import date
 from pathlib import Path
-
-import pytest
-
 from unittest.mock import patch as mock_patch
 
+from audit_core.models import (
+    FindingIdMapping,
+    PreFilledFinding,
+    ReportPrep,
+)
 from audit_core.phases.p8_reporting.automated_report_prep import (
     _collect_sources,
     _title_similarity,
@@ -21,13 +23,6 @@ from audit_core.phases.p8_reporting.automated_report_prep import (
     run_automated_report_prep,
     select_platform_template,
 )
-from audit_core.models import (
-    FindingIdMapping,
-    PreFilledFinding,
-    ReportMeta,
-    ReportPrep,
-)
-
 
 # ── Sample data ──────────────────────────────────────────────────────────
 

@@ -4,20 +4,14 @@ from __future__ import annotations
 
 import json
 import subprocess
-from dataclasses import asdict
 from pathlib import Path
 from unittest.mock import patch
 
-import pytest
-
 from audit_core.models import (
     StaticAnalysis,
-    StaticAnalysisFinding,
-    StaticAnalysisRun,
 )
 from audit_core.phases.p3_automated_triage.custom_pattern_matching import (
     CATEGORY_TRIGGERS,
-    DEFAULT_SEMGREP_RULES_DIR,
     _collect_tokens,
     _parse_semgrep_json,
     _parse_slither_json,
@@ -26,7 +20,6 @@ from audit_core.phases.p3_automated_triage.custom_pattern_matching import (
     run_slither_custom_detector,
     select_rule_categories,
 )
-
 
 # ── helpers ────────────────────────────────────────────────────────────────
 
@@ -329,7 +322,7 @@ class TestRunSemgrepCategory:
     def test_saves_raw(self, mock_run, tmp_path):
         mock_run.return_value = _completed(stdout="{}", stderr="info")
         out = tmp_path / "out"
-        result = run_semgrep_category(tmp_path, "bridge", tmp_path, output_dir=out)
+        run_semgrep_category(tmp_path, "bridge", tmp_path, output_dir=out)
         raw_file = out / "raw" / "semgrep-custom-bridge.txt"
         assert raw_file.exists()
 

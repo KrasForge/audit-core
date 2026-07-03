@@ -3,15 +3,10 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 import pytest
 
 from audit_core.models import (
-    ConfirmedLead,
-    DismissedItem,
-    ExtraReviewTarget,
-    SuspiciousItem,
     Triage,
 )
 from audit_core.phases.p3_automated_triage.cross_referencing import (
@@ -30,7 +25,6 @@ from audit_core.phases.p3_automated_triage.cross_referencing import (
     match_top_risk_contract,
     run_cross_referencing,
 )
-
 
 # ── helpers ────────────────────────────────────────────────────────────────
 

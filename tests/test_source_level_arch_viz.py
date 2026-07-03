@@ -2,27 +2,22 @@
 
 from __future__ import annotations
 
-import json
-import textwrap
 from pathlib import Path
 from unittest.mock import patch
 
-import pytest
-
 from audit_core.models import VisualizationEntry, Visualizations
 from audit_core.phases.p1_fingerprinting.source_level_arch_viz import (
+    _scope_contracts,
     find_source_root,
-    run_sol2uml_class,
-    run_solgraph,
-    run_sol2seq,
     run_slither_call_graph,
     run_slither_inheritance_graph,
+    run_sol2seq,
+    run_sol2uml_class,
+    run_solgraph,
     run_source_level_arch_viz,
     run_surya_graph,
     run_surya_inheritance,
-    _scope_contracts,
 )
-
 
 # ── helpers ─────────────────────────────────────────────────────────────────
 
@@ -338,7 +333,7 @@ class TestRunSourceLevelArchViz:
     def test_env_source_root(self, tmp_path):
         _make_sol(tmp_path, "custom_src/Token.sol")
         out = tmp_path / "out"
-        result = run_source_level_arch_viz(
+        run_source_level_arch_viz(
             tmp_path, scope={},
             environment={"sourceRoot": "custom_src"},
             fingerprint={}, existing_viz={},

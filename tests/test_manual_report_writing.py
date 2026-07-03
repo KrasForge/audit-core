@@ -5,23 +5,20 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import pytest
-
+from audit_core.models import (
+    Report,
+    ReportFinding,
+    ReportMeta,
+)
 from audit_core.phases.p8_reporting.manual_report_writing import (
+    _extract_informationals,
     annotate_disputes,
     apply_platform_format,
     build_submission_order,
     compose_executive_summary,
     polish_findings,
     run_manual_report_writing,
-    _extract_informationals,
 )
-from audit_core.models import (
-    Report,
-    ReportFinding,
-    ReportMeta,
-)
-
 
 # ── Sample data ──────────────────────────────────────────────────────────
 
@@ -635,8 +632,9 @@ class TestRunManualReportWriting:
 
 class TestCLIReportWrite:
     def test_cli_report_write(self, tmp_path):
-        from audit_core.cli import main as cli_main
         import sys
+
+        from audit_core.cli import main as cli_main
 
         repo = tmp_path / "repo"
         repo.mkdir()

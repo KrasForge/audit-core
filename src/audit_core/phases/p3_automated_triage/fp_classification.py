@@ -14,7 +14,6 @@ with a reason.  Every dismissal must have a documented reason.
 
 from __future__ import annotations
 
-from dataclasses import asdict
 from pathlib import Path
 
 from audit_core.models import (
@@ -267,8 +266,6 @@ def classify_flow_spec_fp(
 
     # ── trace specs: external calls / risks already documented ────────
     for ts in trace_specs:
-        entry = ts.get("entry", "").lower()
-        flow = ts.get("flow", "").lower()
         raw_external_calls = ts.get("externalCalls", [])
         raw_risks = ts.get("risks", [])
 
@@ -291,7 +288,6 @@ def classify_flow_spec_fp(
 
     # ── flow specs: documented edge cases & preconditions ─────────────
     for fs in flow_specs:
-        flow = fs.get("flow", "").lower()
         edge_cases = [e.lower() for e in fs.get("edgeCases", [])]
         preconditions = [p.lower() for p in fs.get("preconditions", [])]
 

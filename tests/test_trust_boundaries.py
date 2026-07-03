@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 import pytest
 
@@ -15,7 +14,6 @@ from audit_core.phases.p2_threat_modeling.trust_boundaries import (
     _dedup_boundaries,
     run_trust_boundaries,
 )
-
 
 # ── helpers ─────────────────────────────────────────────────────────────────
 
@@ -250,6 +248,7 @@ class TestCLI:
     def test_tb_subcommand_exists(self):
         import sys
         from unittest.mock import patch
+
         from audit_core.cli import main
 
         with patch.object(sys, "argv", ["audit-core", "tb", "--help"]):
@@ -260,6 +259,7 @@ class TestCLI:
     def test_trust_boundaries_alias(self):
         import sys
         from unittest.mock import patch
+
         from audit_core.cli import main
 
         with patch.object(sys, "argv", ["audit-core", "trust-boundaries", "--help"]):
