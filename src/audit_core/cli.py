@@ -4512,6 +4512,11 @@ def main() -> None:
 
     _register_solana(sub)
 
+    # ── Move pack (seamed) ───────────────────────────────────────────────
+    from audit_core.move_lang.cli import register as _register_move
+
+    _register_move(sub)
+
     args = parser.parse_args()
     args.func(args)
 
