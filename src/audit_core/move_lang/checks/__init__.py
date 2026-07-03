@@ -13,6 +13,7 @@ from audit_core.move_lang.checks import (  # noqa: F401
     generic_confusion,
     public_entry,
     resource_leak,
+    sui_ownership,
 )
 from audit_core.move_lang.detectors import DetectorContext, all_detectors, run_all
 from audit_core.move_lang.findings import Finding
