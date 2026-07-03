@@ -10,6 +10,7 @@ from audit_core.move_lang.checks import (  # noqa: F401
     _common,
     arithmetic,
     capability_leak,
+    generic_confusion,
 )
 from audit_core.move_lang.detectors import DetectorContext, all_detectors, run_all
 from audit_core.move_lang.findings import Finding
