@@ -10,6 +10,7 @@ from audit_core.move_lang.checks import (  # noqa: F401
     _common,
     arithmetic,
     capability_leak,
+    economic,
     generic_confusion,
     public_entry,
     resource_leak,
