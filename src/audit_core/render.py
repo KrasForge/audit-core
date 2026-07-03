@@ -450,7 +450,7 @@ def _render_graph_analysis(d: dict) -> str:
         parts.append(_h2("Call Cycles"))
         for c in cg["cycles"]:
             parts.append(
-                f"- {' \u2192 '.join(c.get('nodes', []))} "
+                f"- {' → '.join(c.get('nodes', []))} "
                 f"(external: {c.get('involvesExternalCall', False)}, "
                 f"value: {c.get('involvesValueTransfer', False)})"
             )
