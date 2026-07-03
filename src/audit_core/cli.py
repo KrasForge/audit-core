@@ -4517,6 +4517,11 @@ def main() -> None:
 
     _register_move(sub)
 
+    # ── Cairo pack (seamed) ──────────────────────────────────────────────
+    from audit_core.cairo.cli import register as _register_cairo
+
+    _register_cairo(sub)
+
     args = parser.parse_args()
     args.func(args)
 

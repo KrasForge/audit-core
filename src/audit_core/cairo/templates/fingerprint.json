@@ -1,0 +1,16 @@
+{
+  "protocol": "",
+  "network": "",
+  "edition": "",
+  "classHash": "",
+  "contracts": [],
+  "functions": [],
+  "externalFunctions": [],
+  "l1Handlers": [],
+  "events": [],
+  "structs": [],
+  "storageVars": [],
+  "selectors": {},
+  "dependencies": [],
+  "notes": ""
+}
