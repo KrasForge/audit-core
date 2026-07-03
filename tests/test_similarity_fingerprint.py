@@ -14,6 +14,7 @@ from audit_core.phases.p1_fingerprinting.similarity_fingerprint import (
     _find_hardhat_artifacts,
     _find_solidity_sources,
     bytecode_hash,
+    canon_selector,
     normalise_bytecode,
     normalise_source,
     normalised_bytecode_hash,
@@ -325,7 +326,24 @@ class TestBuildLocalRegistry:
         ]
         _make_foundry_artifact(tmp_path, "Token", "608060405200", abi)
         reg = _build_local_registry(tmp_path)
-        assert len(reg[0]["selectors"]) == 1
+        # Selectors are keccak256(signature)[:4], not the raw signature string,
+        # so they compare directly against on-chain selectors.
+        assert reg[0]["selectors"] == ["a9059cbb"]
+
+    def test_selectors_overlap_with_onchain(self, tmp_path):
+        # The registry selector derived from an ABI must match the on-chain
+        # 4-byte selector, so selector_overlap actually fires (previously the
+        # registry stored signature strings and overlap was always 0.0).
+        abi = [
+            {"type": "function", "name": "transfer",
+             "inputs": [{"type": "address"}, {"type": "uint256"}]},
+            {"type": "function", "name": "approve",
+             "inputs": [{"type": "address"}, {"type": "uint256"}]},
+        ]
+        _make_foundry_artifact(tmp_path, "Token", "608060405200", abi)
+        reg = _build_local_registry(tmp_path)
+        onchain = [canon_selector(s) for s in ("0xa9059cbb", "0x095ea7b3")]
+        assert selector_overlap(onchain, reg[0]["selectors"]) == 1.0
 
     def test_empty(self, tmp_path):
         assert _build_local_registry(tmp_path) == []

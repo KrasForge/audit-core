@@ -21,6 +21,7 @@ import json
 import re
 from pathlib import Path
 
+from audit_core.keccak import function_selector
 from audit_core.models import SimilarityFingerprint, SimilarityMatch
 from audit_core.runner import log, run, save_raw, which
 
@@ -40,6 +41,15 @@ def strip_0x(hexstr: str) -> str:
     if raw.startswith(("0x", "0X")):
         raw = raw[2:]
     return raw.lower()
+
+
+def canon_selector(sel: str) -> str:
+    """Canonicalise a 4-byte selector to lowercase 8-hex with no ``0x``.
+
+    Lets on-chain selectors (often ``0x...``) compare equal to selectors
+    derived from ABI signatures via :func:`audit_core.keccak.function_selector`.
+    """
+    return strip_0x(sel)
 
 
 def strip_cbor_metadata(bytecode_hex: str) -> str:
@@ -295,9 +305,12 @@ def _build_local_registry(
                                 for inp in item.get("inputs", [])
                             )
                             name = item.get("name", "")
+                            if not name:
+                                continue
                             sig = f"{name}({inp_types})"
-                            # If we had keccak we'd compute selector; store sig
-                            sels.append(sig)
+                            # 4-byte selector = keccak256(signature)[:4], so it
+                            # compares directly against on-chain selectors.
+                            sels.append(function_selector(sig))
             except (json.JSONDecodeError, OSError):
                 pass
 
@@ -574,7 +587,8 @@ def run_similarity_fingerprint(
         if addr:
             detected = sfp.get("detectedSelectors", [])
             sels_by_addr[addr] = [
-                d.get("selector", "") for d in detected if d.get("selector")
+                canon_selector(d.get("selector", ""))
+                for d in detected if d.get("selector")
             ]
 
     # ── source-code clones ──────────────────────────────────────────────
