@@ -25,6 +25,7 @@ artifacts = [
   "src/audit_core/solana/templates/**/*.json",
   "src/audit_core/move_lang/templates/**/*.json",
   "src/audit_core/cairo/templates/**/*.json",
+  "src/audit_core/ink/templates/**/*.json",
   "semgrep-rules/**/*.yaml",
 ]
 
