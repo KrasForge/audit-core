@@ -110,6 +110,31 @@ def _cmd_move_detect(args: argparse.Namespace) -> None:
     print(json.dumps(payload, indent=2))
 
 
+def _cmd_move_prove(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.move_lang.artefacts import MOVE_DIR
+    from audit_core.move_lang.dynamic.prover import generate_specs, run_prover
+
+    package = args.package.resolve()
+    if not package.is_dir():
+        sys.exit(f"error: {package} is not a directory")
+
+    output_dir = args.output_dir or (package / _DEFAULT_OUTPUT_DIR)
+    move_out = (output_dir / MOVE_DIR).resolve()
+    move_out.mkdir(parents=True, exist_ok=True)
+
+    if args.gen_specs:
+        specs = generate_specs(package)
+        (move_out / "specs.spec.move").write_text(specs)
+        print(move_out / "specs.spec.move")
+        return
+
+    result = run_prover(package, skip_tools=args.skip_tools)
+    (move_out / "prover.json").write_text(json.dumps(result, indent=2))
+    print(json.dumps(result, indent=2))
+
+
 def _cmd_move_taxonomy(args: argparse.Namespace) -> None:
     from audit_core.move_lang.taxonomy import CATEGORIES, ids
 
@@ -189,6 +214,22 @@ def register(sub: argparse._SubParsersAction) -> None:
         help=f"Audit output directory (default: <package>/{_DEFAULT_OUTPUT_DIR})",
     )
     p_det.set_defaults(func=_cmd_move_detect)
+
+    p_prove = sub.add_parser(
+        "move-prove",
+        help="Generate Move Prover specs or run the prover into prover.json",
+    )
+    p_prove.add_argument("package", type=Path, help="Path to the Move package")
+    p_prove.add_argument(
+        "--gen-specs", action="store_true", dest="gen_specs",
+        help="Write a spec skeleton instead of running the prover",
+    )
+    p_prove.add_argument("--skip-tools", action="store_true", help="Do not invoke the prover")
+    p_prove.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <package>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_prove.set_defaults(func=_cmd_move_prove)
 
     p_tax = sub.add_parser(
         "move-taxonomy",
