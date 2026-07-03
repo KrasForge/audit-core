@@ -146,9 +146,14 @@ def _parse_account_attr(attr: str) -> dict:
     return out
 
 
+# Doc comments are matched line-bounded ([^\n]*) so DOTALL (needed for
+# multi-line #[account(...)] attributes and types) cannot let a `///` line
+# swallow the field that follows it. Doc comments may appear before or after
+# the attribute.
 _FIELD_RE = re.compile(
+    r"(?:///[^\n]*\n\s*)*"
     r"(?:#\[account\((?P<attr>.*?)\)\]\s*)?"
-    r"(?:///.*\n\s*)*"
+    r"(?:///[^\n]*\n\s*)*"
     r"pub\s+(?P<name>\w+)\s*:\s*(?P<ty>[^,}]+)",
     re.DOTALL,
 )
