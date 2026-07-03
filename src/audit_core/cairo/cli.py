@@ -64,6 +64,24 @@ def _cmd_cairo_build(args: argparse.Namespace) -> None:
     print(json.dumps(run_build(contract, skip_tools=args.skip_tools), indent=2))
 
 
+def _cmd_cairo_caracal(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.cairo.artefacts import CAIRO_DIR
+    from audit_core.cairo.integrations.caracal import run_caracal
+
+    contract = args.contract.resolve()
+    if not contract.is_dir():
+        sys.exit(f"error: {contract} is not a directory")
+    result = run_caracal(contract, skip_tools=args.skip_tools)
+
+    output_dir = args.output_dir or (contract / _DEFAULT_OUTPUT_DIR)
+    out_path = (output_dir / CAIRO_DIR / "caracal.json").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(result, indent=2))
+    print(json.dumps(result, indent=2))
+
+
 def _cmd_cairo_taxonomy(args: argparse.Namespace) -> None:
     from audit_core.cairo.taxonomy import CATEGORIES, ids
 
@@ -118,6 +136,18 @@ def register(sub: argparse._SubParsersAction) -> None:
     p_build.add_argument("contract", type=Path, help="Path to the Cairo package")
     p_build.add_argument("--skip-tools", action="store_true", help="Do not invoke scarb")
     p_build.set_defaults(func=_cmd_cairo_build)
+
+    p_car = sub.add_parser(
+        "cairo-caracal",
+        help="Run Caracal (Cairo 1) static analysis into caracal.json",
+    )
+    p_car.add_argument("contract", type=Path, help="Path to the Cairo package")
+    p_car.add_argument("--skip-tools", action="store_true", help="Do not invoke Caracal")
+    p_car.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <contract>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_car.set_defaults(func=_cmd_cairo_caracal)
 
     p_tax = sub.add_parser(
         "cairo-taxonomy",
