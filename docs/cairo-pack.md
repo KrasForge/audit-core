@@ -1,0 +1,115 @@
+# Cairo / Starknet pack
+
+The Cairo pack audits Starknet contracts written in Cairo. Cairo 1 runs over a
+STARK-provable VM where every value is a `felt252` field element, so arithmetic
+and overflow semantics differ from EVM; Starknet also has native account
+abstraction and L1<->L2 messaging. It is a self-contained module tree under
+`src/audit_core/cairo/`, seamed from the EVM phases and attached to the CLI with
+a single `register()` call. Trail of Bits maintains real Cairo analyzers
+(Caracal for Cairo 1, amarna for Cairo 0), so the tooling story here is strong.
+
+## Supported inputs
+
+- A Cairo package (a directory of `.cairo` sources).
+- A Starknet contract ABI (`target/**/*.contract_class.json` or a path passed
+  with `--abi`); functions and selectors are read from the ABI when present and
+  from the source scan otherwise.
+- The pack detects the edition (cairo1 / cairo0), or you can force it with
+  `--edition`.
+
+## Commands
+
+| Command | Purpose |
+|---|---|
+| `cairo-init [output]` | Scaffold the `cairo/` output tree with blank artefact templates. |
+| `cairo-fingerprint <contract>` | Parse ABI + source into `fingerprint.json` (class hash, selectors, functions, l1_handlers, storage vars, events). |
+| `cairo-detect <contract>` | Run the static detectors into `findings.json`. |
+| `cairo-doctor` | Report which pack tools are available on PATH. |
+| `cairo-build <contract>` | Build with scarb (Sierra/CASM, ABI). |
+| `cairo-caracal <contract>` | Run Caracal (Cairo 1) static analysis. |
+| `cairo-amarna <contract>` | Run amarna (Cairo 0) static analysis. |
+| `cairo-snforge-gen <contract>` | Generate a snforge fuzz + invariant harness from the ABI. |
+| `cairo-dynamic <contract>` | Run snforge + Caracal; fold results into `dynamic.json`. |
+| `cairo-taxonomy` | List the vulnerability taxonomy. |
+
+Every tool-backed command accepts `--skip-tools` and degrades gracefully when a
+binary is absent.
+
+## Artefacts
+
+Written under `<output>/cairo/`:
+
+- `scope.json` - protocol, network, edition, contracts, class hashes.
+- `fingerprint.json` - class hash, contracts, functions and selectors,
+  external functions, l1_handlers, events, structs, storage vars.
+- `findings.json` - detector findings with per-severity counts.
+- Tool artefacts: `caracal.json`, `amarna.json`, `dynamic.json`.
+
+These are registered with the `validate` engine (a clean tree passes; corrupted
+shapes flag).
+
+## Tools
+
+Behind a `ToolSpec` visible to `cairo-doctor`:
+
+- `scarb` - build (Sierra/CASM, ABI).
+- `caracal` - Trail of Bits static analyzer for Cairo 1.
+- `amarna` - Trail of Bits static analyzer for Cairo 0.
+- `snforge` - Starknet Foundry fuzz / invariant testing.
+
+## Taxonomy and detectors
+
+| Category | Detector |
+|---|---|
+| felt-overflow | felt252 arithmetic and unchecked try_into casts |
+| l1l2-message-replay | l1_handler mutating state with no nonce/processed guard |
+| l1-handler-auth | l1_handler acting without checking from_address |
+| account-abstraction | __validate__ without a signature check / __execute__ without __validate__ |
+| storage-collision | manual storage access or duplicate storage var names |
+| reentrancy | state write after an external call_contract with no guard |
+| library-call-upgrade | replace_class / library_call on a caller-supplied class hash with no auth |
+
+Findings from the detectors, the wrapped tools, and the snforge run all share
+one `Finding` shape and fold into the same triage flow.
+
+## Gotchas
+
+### felt252 arithmetic
+
+`felt252` is a field element: arithmetic is modulo the STARK prime, with no
+overflow abort. Treating a `felt252` as a bounded integer (adding balances,
+subtracting amounts) is unsound, and comparisons like `<` are not defined the
+way they are for `u256`. Value math should use `u256`. Casting a `felt252` down
+to a sized integer with `try_into().unwrap()` panics or truncates on
+out-of-range input. The `felt-overflow` detector flags both.
+
+### The entry-point selector
+
+A Starknet entry-point selector is `starknet_keccak(name)`: Keccak-256 of the
+function name, masked to 250 bits (`keccak.py` provides the Keccak; the pack
+masks it). It is not the 4-byte EVM selector, and it is derived from the name
+only, not the full signature.
+
+### L1<->L2 messaging
+
+L1 can send messages consumed on L2 by `#[l1_handler]` entry points, and L2 can
+post messages to L1. Two recurring bugs: an l1_handler that does not verify
+`from_address` (the L1 sender, its first argument), letting any L1 contract
+trigger it; and one that credits state without recording a nonce, so a replayed
+message double-credits. The `l1-handler-auth` and `l1l2-message-replay`
+detectors target these.
+
+### Account abstraction
+
+Every Starknet account is a contract with `__validate__` (which must verify the
+transaction signature) and `__execute__`. A `__validate__` that returns
+`VALIDATED` without checking a signature, or an `__execute__` with no paired
+`__validate__`, is an authorization hole; the `account-abstraction` detector
+flags them.
+
+### Upgrades
+
+`replace_class_syscall` swaps the contract's code and `library_call_syscall`
+delegates to another class. If the class hash is caller-supplied and unchecked,
+an attacker hijacks the contract; the `library-call-upgrade` detector flags an
+upgrade path that takes a `ClassHash` argument with no authorization guard.
