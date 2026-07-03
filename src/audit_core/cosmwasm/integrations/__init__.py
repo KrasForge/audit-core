@@ -6,4 +6,8 @@ Importing this package registers every wrapped tool's :class:`ToolSpec`, so
 
 from __future__ import annotations
 
-from audit_core.cosmwasm.integrations import build, cosmwasm_check  # noqa: F401
+from audit_core.cosmwasm.integrations import (  # noqa: F401
+    build,
+    cargo_audit,
+    cosmwasm_check,
+)
