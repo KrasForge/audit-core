@@ -7,7 +7,11 @@ findings artefact payload for a context.
 
 from __future__ import annotations
 
-from audit_core.solana.checks import _common, missing_signer  # noqa: F401
+from audit_core.solana.checks import (  # noqa: F401
+    _common,
+    missing_owner,
+    missing_signer,
+)
 from audit_core.solana.detectors import DetectorContext, all_detectors, run_all
 from audit_core.solana.findings import Finding
 
