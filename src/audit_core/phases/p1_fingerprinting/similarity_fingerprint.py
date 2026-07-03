@@ -92,7 +92,12 @@ def bytecode_hash(bytecode_hex: str) -> str:
     raw = strip_0x(bytecode_hex)
     if not raw:
         return ""
-    return hashlib.sha256(bytes.fromhex(raw)).hexdigest()
+    try:
+        return hashlib.sha256(bytes.fromhex(raw)).hexdigest()
+    except ValueError:
+        # Non-hex content (e.g. unresolved library link placeholders __$..$__
+        # in Foundry artifacts) — mirror normalised_bytecode_hash.
+        return ""
 
 
 def normalised_bytecode_hash(bytecode_hex: str) -> str:

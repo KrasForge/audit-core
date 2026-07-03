@@ -109,6 +109,11 @@ class TestBytecodeHash:
         h2 = bytecode_hash("608060405200")
         assert h1 == h2
 
+    def test_non_hex_returns_empty(self):
+        # Foundry artifacts for library-linked contracts contain __$..$__
+        # link placeholders; hashing must not raise (regression).
+        assert bytecode_hash("0x__$abc123$__deadbeef") == ""
+
 
 class TestNormalisedBytecodeHash:
     def test_basic(self):

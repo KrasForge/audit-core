@@ -414,6 +414,22 @@ class TestAggregateResults:
         agg = aggregate_results(None, {})
         assert agg["totalCampaigns"] == 0
 
+    def test_proven_without_runs_counted(self, tmp_path):
+        # Formal-verification style result: proven properties, no test runs.
+        # Regression: gating on `runs` alone dropped these from totalProven.
+        results = {
+            "testRuns": [],
+            "violations": [],
+            "provenProperties": [
+                {"property": "prop_solvency"},
+                {"property": "prop_no_underflow"},
+            ],
+        }
+        (tmp_path / "formal-results.json").write_text(json.dumps(results))
+        agg = aggregate_results(tmp_path, {})
+        assert agg["totalProven"] == 2
+        assert agg["totalCampaigns"] == 1
+
     def test_counts_tested_invariants(self, tmp_path):
         results = {
             "testRuns": [
