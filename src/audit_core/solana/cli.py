@@ -168,6 +168,24 @@ def _cmd_solana_trident_gen(args: argparse.Namespace) -> None:
         print(p)
 
 
+def _cmd_solana_dynamic(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.solana.artefacts import SOLANA_DIR
+    from audit_core.solana.dynamic.run import run_dynamic
+
+    program = args.program.resolve()
+    if not program.is_dir():
+        sys.exit(f"error: {program} is not a directory")
+    result = run_dynamic(program, tool=args.tool, skip_tools=args.skip_tools)
+
+    output_dir = args.output_dir or (program / _DEFAULT_OUTPUT_DIR)
+    out_path = (output_dir / SOLANA_DIR / "dynamic.json").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(result, indent=2))
+    print(json.dumps(result, indent=2))
+
+
 def _cmd_solana_taxonomy(args: argparse.Namespace) -> None:
     from audit_core.solana.taxonomy import CATEGORIES, ids
 
@@ -286,6 +304,22 @@ def register(sub: argparse._SubParsersAction) -> None:
         help="Harness output dir (default: <program>/trident-tests)",
     )
     p_tg.set_defaults(func=_cmd_solana_trident_gen)
+
+    p_dyn = sub.add_parser(
+        "solana-dynamic",
+        help="Run anchor test / Trident and ingest violations into dynamic.json",
+    )
+    p_dyn.add_argument("program", type=Path, help="Path to the program / workspace")
+    p_dyn.add_argument(
+        "--tool", choices=["anchor", "trident"], default="anchor",
+        help="Dynamic tool to run (default: anchor)",
+    )
+    p_dyn.add_argument("--skip-tools", action="store_true", help="Do not invoke the tool")
+    p_dyn.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_dyn.set_defaults(func=_cmd_solana_dynamic)
 
     p_tax = sub.add_parser(
         "solana-taxonomy",
