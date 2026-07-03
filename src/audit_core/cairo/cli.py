@@ -20,6 +20,24 @@ def _cmd_cairo_init(args: argparse.Namespace) -> None:
     print(out)
 
 
+def _cmd_cairo_fingerprint(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.cairo.artefacts import CAIRO_DIR
+    from audit_core.cairo.fingerprint import run_fingerprint
+
+    contract = args.contract.resolve()
+    if not contract.is_dir():
+        sys.exit(f"error: {contract} is not a directory")
+    fp = run_fingerprint(contract, abi_path=args.abi)
+
+    output_dir = args.output_dir or (contract / _DEFAULT_OUTPUT_DIR)
+    out_path = (output_dir / CAIRO_DIR / "fingerprint.json").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(fp, indent=2))
+    print(json.dumps(fp, indent=2))
+
+
 def _cmd_cairo_taxonomy(args: argparse.Namespace) -> None:
     from audit_core.cairo.taxonomy import CATEGORIES, ids
 
@@ -43,6 +61,22 @@ def register(sub: argparse._SubParsersAction) -> None:
     )
     p_init.add_argument("--force", action="store_true", help="Overwrite existing files")
     p_init.set_defaults(func=_cmd_cairo_init)
+
+    p_fp = sub.add_parser(
+        "cairo-fingerprint",
+        help="Fingerprint a Starknet contract (ABI + source) into fingerprint.json",
+    )
+    p_fp.add_argument("contract", type=Path, help="Path to the Cairo contract / package")
+    p_fp.add_argument("--abi", type=Path, default=None, help="Explicit ABI JSON path")
+    p_fp.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <contract>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_fp.add_argument(
+        "--skip-tools", action="store_true",
+        help="Source-only fingerprint; do not invoke external toolchains",
+    )
+    p_fp.set_defaults(func=_cmd_cairo_fingerprint)
 
     p_tax = sub.add_parser(
         "cairo-taxonomy",
