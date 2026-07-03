@@ -101,6 +101,35 @@ def _cmd_ink_detect(args: argparse.Namespace) -> None:
     print(json.dumps(payload, indent=2))
 
 
+def _cmd_ink_drink_gen(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.ink.dynamic.drink import write_harness
+    from audit_core.ink.fingerprint import _load_metadata
+    from audit_core.ink.metadata import InkMessage, InkMetadata
+    from audit_core.ink.source import load_contract, parse_entry_points
+
+    contract = args.contract.resolve()
+    if not contract.is_dir():
+        sys.exit(f"error: {contract} is not a directory")
+
+    md = _load_metadata(contract, args.metadata)
+    if md is None:
+        # No .contract bundle: reconstruct a minimal model from the source scan.
+        entries = parse_entry_points(load_contract(contract))
+        from audit_core.ink.keys import ink_selector
+
+        messages = [
+            InkMessage(label=fn.name, selector=ink_selector(fn.name), mutates=fn.mutates)
+            for fn in entries if fn.kind == "message"
+        ]
+        md = InkMetadata(contract.name, "", "", "", messages=messages)
+
+    out_dir = (args.output_dir or (contract / "tests")).resolve()
+    for p in write_harness(md, out_dir):
+        print(p)
+
+
 def _cmd_ink_taxonomy(args: argparse.Namespace) -> None:
     from audit_core.ink.taxonomy import CATEGORIES, ids
 
@@ -178,6 +207,18 @@ def register(sub: argparse._SubParsersAction) -> None:
         help=f"Audit output directory (default: <contract>/{_DEFAULT_OUTPUT_DIR})",
     )
     p_det.set_defaults(func=_cmd_ink_detect)
+
+    p_dg = sub.add_parser(
+        "ink-drink-gen",
+        help="Generate a drink! scenario + invariant harness from the metadata",
+    )
+    p_dg.add_argument("contract", type=Path, help="Path to the ink! contract / crate")
+    p_dg.add_argument("--metadata", type=Path, default=None, help="Explicit .contract path")
+    p_dg.add_argument(
+        "--output-dir", type=Path, default=None,
+        help="Harness output dir (default: <contract>/tests)",
+    )
+    p_dg.set_defaults(func=_cmd_ink_drink_gen)
 
     p_tax = sub.add_parser(
         "ink-taxonomy",
