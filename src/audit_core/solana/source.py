@@ -154,7 +154,9 @@ _FIELD_RE = re.compile(
     r"(?:///[^\n]*\n\s*)*"
     r"(?:#\[account\((?P<attr>.*?)\)\]\s*)?"
     r"(?:///[^\n]*\n\s*)*"
-    r"pub\s+(?P<name>\w+)\s*:\s*(?P<ty>[^,}]+)",
+    # Type capture is bracket-aware so a generic like Account<'info, Vault>
+    # (whose comma is inside <>) is not truncated at that inner comma.
+    r"pub\s+(?P<name>\w+)\s*:\s*(?P<ty>(?:[^,}<]|<[^>]*>)+)",
     re.DOTALL,
 )
 
