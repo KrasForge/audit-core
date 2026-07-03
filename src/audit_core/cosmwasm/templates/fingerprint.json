@@ -1,0 +1,14 @@
+{
+  "protocol": "",
+  "chain": "",
+  "codeId": "",
+  "contract": "",
+  "executeMsgs": [],
+  "queryMsgs": [],
+  "instantiateFields": [],
+  "entryPoints": [],
+  "riskEntryPoints": [],
+  "hasIbc": false,
+  "crates": [],
+  "notes": ""
+}

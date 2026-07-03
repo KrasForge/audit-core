@@ -4527,6 +4527,11 @@ def main() -> None:
 
     _register_ink(sub)
 
+    # ── CosmWasm pack (seamed) ───────────────────────────────────────────
+    from audit_core.cosmwasm.cli import register as _register_cosmwasm
+
+    _register_cosmwasm(sub)
+
     args = parser.parse_args()
     args.func(args)
 
