@@ -6,7 +6,11 @@ whole set and assembles the findings payload.
 
 from __future__ import annotations
 
-from audit_core.cairo.checks import _common, felt_overflow  # noqa: F401
+from audit_core.cairo.checks import (  # noqa: F401
+    _common,
+    felt_overflow,
+    message_replay,
+)
 from audit_core.cairo.detectors import DetectorContext, all_detectors, run_all
 from audit_core.cairo.findings import Finding
 
