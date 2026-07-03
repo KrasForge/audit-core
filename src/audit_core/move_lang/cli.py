@@ -21,6 +21,24 @@ def _cmd_move_init(args: argparse.Namespace) -> None:
     print(out)
 
 
+def _cmd_move_fingerprint(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.move_lang.artefacts import MOVE_DIR
+    from audit_core.move_lang.fingerprint import run_fingerprint
+
+    package = args.package.resolve()
+    if not package.is_dir():
+        sys.exit(f"error: {package} is not a directory")
+    fp = run_fingerprint(package)
+
+    output_dir = args.output_dir or (package / _DEFAULT_OUTPUT_DIR)
+    out_path = (output_dir / MOVE_DIR / "fingerprint.json").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(fp, indent=2))
+    print(json.dumps(fp, indent=2))
+
+
 def _cmd_move_taxonomy(args: argparse.Namespace) -> None:
     from audit_core.move_lang.taxonomy import CATEGORIES, ids
 
@@ -44,6 +62,21 @@ def register(sub: argparse._SubParsersAction) -> None:
     )
     p_init.add_argument("--force", action="store_true", help="Overwrite existing files")
     p_init.set_defaults(func=_cmd_move_init)
+
+    p_fp = sub.add_parser(
+        "move-fingerprint",
+        help="Fingerprint a Move package (Aptos/Sui) into fingerprint.json",
+    )
+    p_fp.add_argument("package", type=Path, help="Path to the Move package")
+    p_fp.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <package>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_fp.add_argument(
+        "--skip-tools", action="store_true",
+        help="Source-only fingerprint; do not invoke external toolchains",
+    )
+    p_fp.set_defaults(func=_cmd_move_fingerprint)
 
     p_tax = sub.add_parser(
         "move-taxonomy",

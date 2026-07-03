@@ -70,21 +70,44 @@ def fingerprint_resources(package_dir: Path) -> dict:
     return {"resources": resources, "acquires": acquires}
 
 
+def fingerprint_sui(package_dir: Path) -> dict:
+    """Capture Sui object types, their ownership, and transfer capabilities."""
+    package_dir = Path(package_dir)
+    sources = source.load_package(package_dir)
+    structs = source.parse_structs(sources)
+    transfers = source.parse_transfers(sources)
+
+    objects = []
+    for s in source.parse_sui_objects(structs):
+        module_ops = sorted({t["ownership"] for t in transfers if t["module"] == s.module})
+        objects.append({
+            "name": s.name,
+            "module": s.module,
+            "abilities": s.abilities,
+            "store": "store" in s.abilities,
+            "ownership": module_ops,
+        })
+    return {"suiObjects": objects}
+
+
 def run_fingerprint(package_dir: Path) -> dict:
-    """Build the Move fingerprint artefact dict for *package_dir*."""
+    """Build the Move fingerprint artefact dict for *package_dir* (both chains)."""
     package_dir = Path(package_dir).resolve()
+    sources = source.load_package(package_dir)
+    chain = source.detect_chain(sources)
     sigs = fingerprint_signatures(package_dir)
     res = fingerprint_resources(package_dir)
+    sui = fingerprint_sui(package_dir)
     return {
         "protocol": package_dir.name,
-        "chain": "",
+        "chain": chain,
         "framework": "move",
         "modules": sigs["modules"],
         "functions": sigs["functions"],
         "structs": sigs["structs"],
         "resources": res["resources"],
         "acquires": res["acquires"],
-        "suiObjects": [],
+        "suiObjects": sui["suiObjects"],
         "abilities": sigs["abilities"],
         "dependencies": [],
         "notes": "",

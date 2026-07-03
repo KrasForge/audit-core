@@ -178,6 +178,42 @@ def load_package(package_dir: Path) -> list[SourceFile]:
     return sources
 
 
+_TRANSFER_RE = re.compile(
+    r"(?:transfer::)?(?P<kind>public_transfer|public_share_object|public_freeze_object"
+    r"|share_object|freeze_object|transfer)\s*\("
+)
+
+# Ownership category implied by each Sui transfer operation.
+_OWNERSHIP = {
+    "share_object": "shared",
+    "public_share_object": "shared",
+    "freeze_object": "immutable",
+    "public_freeze_object": "immutable",
+    "transfer": "owned",
+    "public_transfer": "owned",
+}
+
+
+def parse_sui_objects(structs: list[MoveStruct]) -> list[MoveStruct]:
+    """Sui objects are key-ability structs that carry a UID field."""
+    return [s for s in structs if s.is_sui_object]
+
+
+def parse_transfers(sources: list[SourceFile]) -> list[dict]:
+    """Ownership operations per module, as ``{module, kind, ownership}``."""
+    ops: list[dict] = []
+    for sf in sources:
+        mod_index = _module_index(sf)
+        for m in _TRANSFER_RE.finditer(sf.text):
+            kind = m.group("kind")
+            ops.append({
+                "module": _module_at(mod_index, m.start()),
+                "kind": kind,
+                "ownership": _OWNERSHIP.get(kind, "owned"),
+            })
+    return ops
+
+
 def detect_chain(sources: list[SourceFile]) -> str:
     """Guess the target chain from imports/usage."""
     blob = "\n".join(sf.text for sf in sources)
