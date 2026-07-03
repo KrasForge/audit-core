@@ -45,10 +45,36 @@ def fingerprint_signatures(package_dir: Path) -> dict:
     }
 
 
+def fingerprint_resources(package_dir: Path) -> dict:
+    """Capture Aptos resources (key structs) and acquires relationships."""
+    package_dir = Path(package_dir)
+    sources = source.load_package(package_dir)
+    structs = source.parse_structs(sources)
+    functions = source.parse_functions(sources)
+
+    resources = [
+        {
+            "name": s.name,
+            "module": s.module,
+            "abilities": s.abilities,
+            "fields": s.fields,
+        }
+        for s in structs
+        if s.is_resource
+    ]
+    acquires = [
+        {"function": f.name, "module": f.module, "acquires": f.acquires}
+        for f in functions
+        if f.acquires
+    ]
+    return {"resources": resources, "acquires": acquires}
+
+
 def run_fingerprint(package_dir: Path) -> dict:
     """Build the Move fingerprint artefact dict for *package_dir*."""
     package_dir = Path(package_dir).resolve()
     sigs = fingerprint_signatures(package_dir)
+    res = fingerprint_resources(package_dir)
     return {
         "protocol": package_dir.name,
         "chain": "",
@@ -56,8 +82,8 @@ def run_fingerprint(package_dir: Path) -> dict:
         "modules": sigs["modules"],
         "functions": sigs["functions"],
         "structs": sigs["structs"],
-        "resources": [],
-        "acquires": [],
+        "resources": res["resources"],
+        "acquires": res["acquires"],
         "suiObjects": [],
         "abilities": sigs["abilities"],
         "dependencies": [],
