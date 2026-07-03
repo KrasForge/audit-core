@@ -6,7 +6,11 @@ Importing this package registers every detector with the pack registry.
 
 from __future__ import annotations
 
-from audit_core.move_lang.checks import _common, capability_leak  # noqa: F401
+from audit_core.move_lang.checks import (  # noqa: F401
+    _common,
+    arithmetic,
+    capability_leak,
+)
 from audit_core.move_lang.detectors import DetectorContext, all_detectors, run_all
 from audit_core.move_lang.findings import Finding
 
