@@ -6,7 +6,11 @@ whole set and assembles the findings payload.
 
 from __future__ import annotations
 
-from audit_core.ink.checks import _common, reentrancy  # noqa: F401
+from audit_core.ink.checks import (  # noqa: F401
+    _common,
+    integer_overflow,
+    reentrancy,
+)
 from audit_core.ink.detectors import DetectorContext, all_detectors, run_all
 from audit_core.ink.findings import Finding
 
