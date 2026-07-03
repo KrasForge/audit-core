@@ -149,6 +149,25 @@ def _cmd_solana_soteria(args: argparse.Namespace) -> None:
     print(json.dumps(result, indent=2))
 
 
+def _cmd_solana_trident_gen(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.solana.dynamic.trident import write_harness
+    from audit_core.solana.fingerprint import _load_idl
+
+    program = args.program.resolve()
+    if not program.is_dir():
+        sys.exit(f"error: {program} is not a directory")
+    idl = _load_idl(program, args.idl)
+    if idl is None:
+        sys.exit("error: no Anchor IDL found; pass --idl or build the program first")
+
+    out_dir = (args.output_dir or (program / "trident-tests")).resolve()
+    written = write_harness(idl, out_dir)
+    for p in written:
+        print(p)
+
+
 def _cmd_solana_taxonomy(args: argparse.Namespace) -> None:
     from audit_core.solana.taxonomy import CATEGORIES, ids
 
@@ -255,6 +274,18 @@ def register(sub: argparse._SubParsersAction) -> None:
         help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
     )
     p_sot.set_defaults(func=_cmd_solana_soteria)
+
+    p_tg = sub.add_parser(
+        "solana-trident-gen",
+        help="Generate a Trident invariant-fuzz harness from the IDL",
+    )
+    p_tg.add_argument("program", type=Path, help="Path to the program / workspace")
+    p_tg.add_argument("--idl", type=Path, default=None, help="Explicit Anchor IDL path")
+    p_tg.add_argument(
+        "--output-dir", type=Path, default=None,
+        help="Harness output dir (default: <program>/trident-tests)",
+    )
+    p_tg.set_defaults(func=_cmd_solana_trident_gen)
 
     p_tax = sub.add_parser(
         "solana-taxonomy",
