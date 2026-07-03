@@ -183,6 +183,94 @@ def _check_invariants(output_dir: Path) -> list[ValidationIssue]:
     return issues
 
 
+_VALID_SEVERITIES = {"high", "medium", "low", "info"}
+
+
+def _check_solana(output_dir: Path) -> tuple[list[ValidationIssue], int, int]:
+    """Validate the seamed Solana artefacts, if a ``solana/`` subtree exists.
+
+    Returns (issues, present, expected). When no ``solana/`` directory is
+    present the pack was not run, so nothing is expected and the totals are
+    untouched (an EVM-only tree is unaffected).
+    """
+    from audit_core.solana.artefacts import ARTEFACTS, SOLANA_DIR, templates_root
+
+    sdir = output_dir / SOLANA_DIR
+    if not sdir.is_dir():
+        return [], 0, 0
+
+    issues: list[ValidationIssue] = []
+    troot = templates_root()
+    present = 0
+    expected = 0
+
+    for name in ARTEFACTS:
+        expected += 1
+        rel = f"{SOLANA_DIR}/{name}"
+        out_path = sdir / name
+        if not out_path.exists():
+            continue
+        present += 1
+
+        data, err = _load_json(out_path)
+        if err:
+            issues.append(ValidationIssue("error", rel, "", err))
+            continue
+        tmpl_data, _ = _load_json(troot / name)
+        if _category(tmpl_data) != _category(data):
+            issues.append(ValidationIssue(
+                "error", rel, "",
+                f"top-level type is {_category(data)}, "
+                f"expected {_category(tmpl_data)}",
+            ))
+            continue
+        if isinstance(tmpl_data, dict) and isinstance(data, dict):
+            for key, tval in tmpl_data.items():
+                if key in data and not _compatible(tval, data[key]):
+                    issues.append(ValidationIssue(
+                        "error", rel, key,
+                        f"field is {_category(data[key])}, "
+                        f"expected {_category(tval)}",
+                    ))
+
+    issues += _check_solana_invariants(sdir)
+    return issues, present, expected
+
+
+def _check_solana_invariants(sdir: Path) -> list[ValidationIssue]:
+    """Element-level invariants for Solana-specific shapes."""
+    issues: list[ValidationIssue] = []
+    findings, err = _load_json(sdir / "findings.json")
+    if err or not isinstance(findings, dict):
+        return issues
+
+    rel = "solana/findings.json"
+    entries = findings.get("findings")
+    if entries is not None and isinstance(entries, list):
+        for i, f in enumerate(entries):
+            if not isinstance(f, dict):
+                issues.append(ValidationIssue(
+                    "error", rel, f"findings[{i}]", "expected a finding object"))
+                continue
+            for req in ("detector", "category", "severity"):
+                if req not in f:
+                    issues.append(ValidationIssue(
+                        "error", rel, f"findings[{i}].{req}", "missing required field"))
+            sev = f.get("severity")
+            if sev is not None and sev not in _VALID_SEVERITIES:
+                issues.append(ValidationIssue(
+                    "error", rel, f"findings[{i}].severity",
+                    f"invalid severity {sev!r} (expected one of "
+                    f"{sorted(_VALID_SEVERITIES)})"))
+
+    counts = findings.get("counts")
+    if counts is not None and not isinstance(counts, dict):
+        issues.append(ValidationIssue(
+            "error", rel, "counts", "expected an object of severity -> count"))
+
+    return issues
+
+
 def validate_audit_output(output_dir: Path) -> dict:
     """Validate an audit-output directory.
 
@@ -190,7 +278,10 @@ def validate_audit_output(output_dir: Path) -> dict:
     ``artefactsPresent`` and ``artefactsExpected``.
     """
     shape_issues, present, expected = _check_template_shapes(output_dir)
-    issues = shape_issues + _check_invariants(output_dir)
+    solana_issues, s_present, s_expected = _check_solana(output_dir)
+    present += s_present
+    expected += s_expected
+    issues = shape_issues + _check_invariants(output_dir) + solana_issues
     errors = sum(1 for i in issues if i.severity == "error")
     warnings = sum(1 for i in issues if i.severity == "warning")
     return {
