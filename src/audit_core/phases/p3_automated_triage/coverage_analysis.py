@@ -463,6 +463,135 @@ def run_forge_snapshot(
     }
 
 
+# ── coverage tool runners ───────────────────────────────────────────────────
+
+def _try_forge_coverage(
+    repo: Path, output_dir: Path | None,
+) -> tuple[list[dict], str]:
+    """Run forge coverage (LCOV, then summary fallback). Returns (records, tool)."""
+    if not which("forge"):
+        return [], ""
+    records: list[dict] = []
+
+    # Primary: LCOV structured output
+    _log("running forge coverage --report lcov")
+    lcov_result = run(
+        ["forge", "coverage", "--report", "lcov"], cwd=repo, timeout=600,
+    )
+    lcov_path = repo / "lcov.info"
+    if lcov_result.returncode == 0 and lcov_path.exists():
+        lcov_content = lcov_path.read_text(errors="replace")
+        save_raw(output_dir, "forge-coverage-lcov", lcov_content)
+        records = parse_lcov_to_records(lcov_content)
+        if records:
+            _log(f"parsed {len(records)} coverage records from lcov")
+            return records, "forge"
+
+    # Fallback: summary table (regex-based)
+    _log("running forge coverage --report summary (fallback)")
+    result = run(
+        ["forge", "coverage", "--report", "summary"], cwd=repo, timeout=600,
+    )
+    save_raw(output_dir, "forge-coverage-summary", result.stdout)
+    if result.stderr:
+        save_raw(output_dir, "forge-coverage-stderr", result.stderr)
+    if result.returncode == 0:
+        records = parse_forge_coverage(result.stdout)
+        if records:
+            _log(f"parsed {len(records)} records from summary (fallback)")
+            return records, "forge"
+    else:
+        _log(f"forge coverage failed (exit {result.returncode})")
+    return [], ""
+
+
+def _try_hardhat_coverage(
+    repo: Path, output_dir: Path | None,
+) -> tuple[list[dict], str]:
+    """Run hardhat coverage (JSON, then terminal fallback). Returns (records, tool)."""
+    if not which("npx"):
+        return [], ""
+    _log("running npx hardhat coverage")
+    result = run(["npx", "hardhat", "coverage"], cwd=repo, timeout=900)
+    combined = (result.stdout or "") + "\n" + (result.stderr or "")
+    save_raw(output_dir, "hardhat-coverage", combined)
+
+    records: list[dict] = []
+    # Primary: JSON coverage report
+    json_path = repo / "coverage" / "coverage-final.json"
+    if result.returncode == 0 and json_path.exists():
+        try:
+            cov_data = json.loads(json_path.read_text(errors="replace"))
+            for filepath, info in cov_data.items():
+                s_map = info.get("s", {})
+                b_map = info.get("b", {})
+                f_map = info.get("f", {})
+                s_total = len(s_map)
+                s_hit = sum(1 for v in s_map.values() if v > 0) if s_total else 0
+                b_total = sum(len(v) for v in b_map.values()) if b_map else 0
+                b_hit = sum(1 for v in b_map.values() for c in v if c > 0) if b_total else 0
+                f_total = len(f_map)
+                f_hit = sum(1 for v in f_map.values() if v > 0) if f_total else 0
+                s_pct = round(s_hit / s_total * 100, 2) if s_total else 0.0
+                b_pct = round(b_hit / b_total * 100, 2) if b_total else 0.0
+                f_pct = round(f_hit / f_total * 100, 2) if f_total else 0.0
+                records.append({
+                    "file": filepath,
+                    "line": s_pct,
+                    "statement": s_pct,
+                    "branch": b_pct,
+                    "function": f_pct,
+                })
+            if records:
+                _log(f"parsed {len(records)} coverage records from JSON")
+                return records, "hardhat"
+        except (json.JSONDecodeError, OSError):
+            pass
+
+    # Fallback: terminal table (regex-based)
+    if result.returncode == 0:
+        records = parse_hardhat_coverage(result.stdout)
+        if records:
+            _log(f"parsed {len(records)} coverage records from terminal (fallback)")
+            return records, "hardhat"
+    else:
+        _log(f"hardhat coverage failed (exit {result.returncode})")
+    return [], ""
+
+
+def _collect_coverage(
+    repo: Path, fingerprint: dict, output_dir: Path | None,
+) -> tuple[list[dict], str]:
+    """Run the coverage tool matching the detected framework first.
+
+    Falls back to the other tool. Trying the right tool first avoids wasting
+    a full (failing) forge run on a hardhat project before falling back.
+    """
+    from audit_core.phases.p1_fingerprinting.environment_setup import (
+        detect_framework,
+    )
+
+    framework = (fingerprint.get("framework") or "").lower()
+    if not framework:
+        framework = detect_framework(repo, "")
+
+    if framework == "hardhat":
+        _log("detected hardhat — trying hardhat coverage first")
+        attempts = (_try_hardhat_coverage, _try_forge_coverage)
+    else:
+        # foundry / mixed / unknown → forge first (faster, and the default)
+        if framework in ("foundry", "mixed"):
+            _log(f"detected {framework} — trying forge coverage first")
+        attempts = (_try_forge_coverage, _try_hardhat_coverage)
+
+    for attempt in attempts:
+        records, tool_used = attempt(repo, output_dir)
+        if records:
+            return records, tool_used
+    _log("no coverage data obtained from any tool")
+    return [], ""
+
+
 # ── orchestrator ────────────────────────────────────────────────────────────
 
 def run_coverage_analysis(
@@ -483,95 +612,7 @@ def run_coverage_analysis(
     tool_used = ""
 
     if not skip_tools:
-        # Try forge first, then hardhat
-        if which("forge"):
-            # Primary: LCOV structured output
-            _log("running forge coverage --report lcov")
-            lcov_result = run(
-                ["forge", "coverage", "--report", "lcov"],
-                cwd=repo,
-                timeout=600,
-            )
-            lcov_path = repo / "lcov.info"
-            if lcov_result.returncode == 0 and lcov_path.exists():
-                lcov_content = lcov_path.read_text(errors="replace")
-                save_raw(output_dir, "forge-coverage-lcov", lcov_content)
-                records = parse_lcov_to_records(lcov_content)
-                if records:
-                    tool_used = "forge"
-                    _log(f"parsed {len(records)} coverage records from lcov")
-
-            # Fallback: summary table (regex-based)
-            if not records:
-                _log("running forge coverage --report summary (fallback)")
-                result = run(
-                    ["forge", "coverage", "--report", "summary"],
-                    cwd=repo,
-                    timeout=600,
-                )
-                save_raw(output_dir, "forge-coverage-summary", result.stdout)
-                if result.stderr:
-                    save_raw(output_dir, "forge-coverage-stderr", result.stderr)
-                if result.returncode == 0:
-                    records = parse_forge_coverage(result.stdout)
-                    tool_used = "forge"
-                    _log(f"parsed {len(records)} records from summary (fallback)")
-                else:
-                    _log(f"forge coverage failed (exit {result.returncode})")
-
-        if not records and which("npx"):
-            _log("running npx hardhat coverage")
-            result = run(
-                ["npx", "hardhat", "coverage"],
-                cwd=repo,
-                timeout=900,
-            )
-            combined = (result.stdout or "") + "\n" + (result.stderr or "")
-            save_raw(output_dir, "hardhat-coverage", combined)
-
-            # Primary: JSON coverage report
-            json_path = repo / "coverage" / "coverage-final.json"
-            if result.returncode == 0 and json_path.exists():
-                try:
-                    cov_data = json.loads(json_path.read_text(errors="replace"))
-                    for filepath, info in cov_data.items():
-                        s_map = info.get("s", {})
-                        b_map = info.get("b", {})
-                        f_map = info.get("f", {})
-                        s_total = len(s_map)
-                        s_hit = sum(1 for v in s_map.values() if v > 0) if s_total else 0
-                        b_total = sum(len(v) for v in b_map.values()) if b_map else 0
-                        b_hit = sum(1 for v in b_map.values() for c in v if c > 0) if b_total else 0
-                        f_total = len(f_map)
-                        f_hit = sum(1 for v in f_map.values() if v > 0) if f_total else 0
-                        s_pct = round(s_hit / s_total * 100, 2) if s_total else 0.0
-                        b_pct = round(b_hit / b_total * 100, 2) if b_total else 0.0
-                        f_pct = round(f_hit / f_total * 100, 2) if f_total else 0.0
-                        records.append({
-                            "file": filepath,
-                            "line": s_pct,
-                            "statement": s_pct,
-                            "branch": b_pct,
-                            "function": f_pct,
-                        })
-                    if records:
-                        tool_used = "hardhat"
-                        _log(f"parsed {len(records)} coverage records from JSON")
-                except (json.JSONDecodeError, OSError):
-                    pass
-
-            # Fallback: terminal table (regex-based)
-            if not records and result.returncode == 0:
-                records = parse_hardhat_coverage(result.stdout)
-                if records:
-                    tool_used = "hardhat"
-                    _log(f"parsed {len(records)} coverage records from terminal (fallback)")
-
-            if not records and result.returncode != 0:
-                _log(f"hardhat coverage failed (exit {result.returncode})")
-
-        if not records:
-            _log("no coverage data obtained from any tool")
+        records, tool_used = _collect_coverage(repo, fingerprint, output_dir)
     else:
         _log("skipping tools (--skip-tools)")
 

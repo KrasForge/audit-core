@@ -366,6 +366,45 @@ class TestRunCoverageAnalysis:
 
     @patch("audit_core.phases.p3_automated_triage.coverage_analysis.run")
     @patch("audit_core.phases.p3_automated_triage.coverage_analysis.which")
+    def test_hardhat_project_tries_hardhat_first(self, mock_which, mock_run, tmp_path):
+        # A detected hardhat project should run hardhat coverage first instead
+        # of wasting a failing forge run before falling back.
+        (tmp_path / "hardhat.config.js").write_text("module.exports = {};")
+        mock_which.return_value = True
+        cmds: list[list] = []
+
+        def side_effect(cmd, cwd, timeout=600):
+            cmds.append(cmd)
+            if cmd[0] == "npx":
+                return _completed(stdout=HH_SAMPLE)
+            return _completed(stdout=FORGE_SAMPLE)
+
+        mock_run.side_effect = side_effect
+        result = run_coverage_analysis(tmp_path, {}, {})
+        assert result["tool"] == "hardhat"
+        # hardhat coverage ran; forge *coverage* was never attempted (a later
+        # forge gas-snapshot call is unrelated and allowed).
+        assert ["npx", "hardhat", "coverage"] in cmds
+        assert not any(c[:2] == ["forge", "coverage"] for c in cmds)
+
+    @patch("audit_core.phases.p3_automated_triage.coverage_analysis.run")
+    @patch("audit_core.phases.p3_automated_triage.coverage_analysis.which")
+    def test_foundry_project_tries_forge_first(self, mock_which, mock_run, tmp_path):
+        (tmp_path / "foundry.toml").write_text("[profile.default]")
+        mock_which.return_value = True
+        calls: list[str] = []
+
+        def side_effect(cmd, cwd, timeout=600):
+            calls.append(cmd[0])
+            return _completed(stdout=FORGE_SAMPLE)
+
+        mock_run.side_effect = side_effect
+        result = run_coverage_analysis(tmp_path, {}, {})
+        assert result["tool"] == "forge"
+        assert calls[0] == "forge"
+
+    @patch("audit_core.phases.p3_automated_triage.coverage_analysis.run")
+    @patch("audit_core.phases.p3_automated_triage.coverage_analysis.which")
     def test_review_targets_in_output(self, mock_which, mock_run, tmp_path):
         mock_which.return_value = True
         mock_run.return_value = _completed(stdout=FORGE_SAMPLE)
