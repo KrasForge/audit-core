@@ -345,7 +345,7 @@ def _scan_source_content(source_files: list[Path]) -> tuple[
     list[str],   # upgrade patterns
 ]:
     """Scan source file contents for bucket signals, ERCs, assembly, upgrades."""
-    bucket_hits: dict[str, int] = {b: 0 for b in BUCKET_SIGNALS}
+    bucket_hits: dict[str, int] = dict.fromkeys(BUCKET_SIGNALS, 0)
     erc_hits: set[str] = set()
     assembly_found = False
     upgrade_matches: list[str] = []

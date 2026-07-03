@@ -5,25 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import pytest
-
 from audit_core.phases.p1_fingerprinting.structural_fingerprint import (
     _CLASSIFICATION_SELECTORS,
-    _DANGEROUS_OPCODES,
-    _OPCODE_CALL,
-    _OPCODE_CREATE,
-    _OPCODE_CREATE2,
-    _OPCODE_DELEGATECALL,
-    _OPCODE_JUMP,
-    _OPCODE_JUMPDEST,
-    _OPCODE_JUMPI,
-    _OPCODE_LOG0,
-    _OPCODE_PUSH4,
-    _OPCODE_RETURN,
-    _OPCODE_SELFDESTRUCT,
-    _OPCODE_SLOAD,
-    _OPCODE_SSTORE,
-    _OPCODE_STATICCALL,
     _extract_addresses,
     _find_foundry_artifacts,
     analyze_opcodes,
@@ -34,14 +17,6 @@ from audit_core.phases.p1_fingerprinting.structural_fingerprint import (
     extract_bytecode_from_foundry_artifact,
     run_structural_fingerprint,
 )
-from audit_core.models import (
-    CfgSummary,
-    ExternalCall,
-    FunctionBoundary,
-    StorageAccess,
-    StructuralFingerprint,
-)
-
 
 # ── test bytecode vectors ─────────────────────────────────────────────────
 
@@ -614,7 +589,7 @@ def test_run_classification_from_artifact(tmp_path):
     code += "00"  # STOP
     # Pad and add JUMPDEST bodies
     current = len(code) // 2
-    for sel, target in sels:
+    for _sel, target in sels:
         pad = target - current
         if pad > 0:
             code += "00" * pad

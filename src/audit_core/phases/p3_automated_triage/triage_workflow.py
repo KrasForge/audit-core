@@ -158,8 +158,11 @@ def assign_correlation_groups(
     from collections import Counter
 
     pair_counter: Counter[str] = Counter()
+    # Confirmed leads and suspicious items share the (file, category,
+    # correlationGroup) fields used below; type the merged view as their union.
+    all_items: list[ConfirmedLead | SuspiciousItem] = [*confirmed, *suspicious]
     # Count occurrences per (file, category)
-    for item in (*confirmed, *suspicious):
+    for item in all_items:
         cat = item.category
         f = item.file
         if cat and f and cat != "DASP-10: Unknown":
@@ -168,7 +171,7 @@ def assign_correlation_groups(
     # Only assign groups where 2+ findings share the same (file, category)
     multi_groups = {k for k, v in pair_counter.items() if v >= 2}
 
-    for item in (*confirmed, *suspicious):
+    for item in all_items:
         key = f"{item.file}:{item.category}"
         if key in multi_groups:
             item.correlationGroup = key
@@ -614,7 +617,7 @@ def run_triage_workflow(
             ))
         elif sev_rank <= 1:
             # High/Medium without cluster match — suspicious
-            reason = f"high/medium finding"
+            reason = "high/medium finding"
             if in_zero_cov:
                 reason += " in zero-coverage area — can't dismiss"
             suspicious.append(SuspiciousItem(

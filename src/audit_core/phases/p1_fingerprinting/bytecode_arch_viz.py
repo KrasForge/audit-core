@@ -9,7 +9,6 @@ CFGs and decompilations. Used when source is unavailable.
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 from audit_core.models import CfgEntry, DecompilationEntry, Visualizations
@@ -29,44 +28,39 @@ def _extract_addresses(scope: dict) -> list[dict]:
 
     Returns a list of dicts with ``address`` and ``chainId``.
     Looks in ``scope.chains[].addresses`` or ``scope.target.addresses``.
+    ``addresses`` is canonically a ``{name: address}`` dict (see
+    ``ChainEntry.addresses``); a list of strings/dicts is also tolerated.
     """
     results: list[dict] = []
 
-    # scope.chains[].addresses pattern
-    chains = scope.get("chains", [])
-    for chain in chains:
-        chain_id = chain.get("chainId", chain.get("id", 0))
-        for addr in chain.get("addresses", []):
+    def _collect(addrs: object, chain_id: int) -> None:
+        # A dict is the canonical {name: address} form; iterate its values.
+        if isinstance(addrs, dict):
+            seq: list = list(addrs.values())
+        elif isinstance(addrs, (list, tuple)):
+            seq = list(addrs)
+        else:
+            return
+        for addr in seq:
             if isinstance(addr, str):
                 results.append({"address": addr, "chainId": chain_id})
             elif isinstance(addr, dict):
                 results.append({
                     "address": addr.get("address", ""),
-                    "chainId": chain_id,
+                    "chainId": addr.get("chainId", chain_id),
                 })
+
+    # scope.chains[].addresses pattern
+    for chain in scope.get("chains", []):
+        _collect(chain.get("addresses", {}), chain.get("chainId", chain.get("id", 0)))
 
     # scope.target.addresses fallback
     if not results:
-        target_addrs = scope.get("target", {}).get("addresses", [])
-        for addr in target_addrs:
-            if isinstance(addr, str):
-                results.append({"address": addr, "chainId": 0})
-            elif isinstance(addr, dict):
-                results.append({
-                    "address": addr.get("address", ""),
-                    "chainId": addr.get("chainId", 0),
-                })
+        _collect(scope.get("target", {}).get("addresses", {}), 0)
 
     # Flat addresses[] fallback
     if not results:
-        for addr in scope.get("addresses", []):
-            if isinstance(addr, str):
-                results.append({"address": addr, "chainId": 0})
-            elif isinstance(addr, dict):
-                results.append({
-                    "address": addr.get("address", ""),
-                    "chainId": addr.get("chainId", 0),
-                })
+        _collect(scope.get("addresses", {}), 0)
 
     return [r for r in results if r.get("address")]
 
@@ -366,9 +360,9 @@ def run_bytecode_arch_viz(
             if decomp_e:
                 decompilations.append(decomp_e)
 
-            entry = run_ethersplay_disasm(repo, viz_dir, addr, bytecode_file)
-            if entry:
-                decompilations.append(entry)
+            disasm_entry = run_ethersplay_disasm(repo, viz_dir, addr, bytecode_file)
+            if disasm_entry:
+                decompilations.append(disasm_entry)
     elif skip_tools:
         _log("skip-tools: all external tools skipped")
     else:
@@ -394,7 +388,8 @@ def run_bytecode_arch_viz(
         f"Decompilations generated: {len(decompilations)}",
         "",
     ]
-    for label, items in [("CFGs", cfgs), ("Decompilations", decompilations)]:
+    sections: list[tuple[str, list]] = [("CFGs", cfgs), ("Decompilations", decompilations)]
+    for label, items in sections:
         lines.append(f"--- {label} ---")
         for e in items:
             lines.append(f"  [{e.tool}] {e.address} → {e.path} ({e.format})")

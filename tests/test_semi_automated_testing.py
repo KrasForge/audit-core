@@ -735,8 +735,7 @@ class TestRunHandlerScaffoldingSoroban:
         run_handler_scaffolding(tmp_path, fp, invs, output_dir=tmp_path)
         rs_files = list(tmp_path.rglob("*.rs"))
         assert len(rs_files) >= 1
-        content = rs_files[0].read_text()
-        assert "proptest" in content
+        assert any("proptest" in f.read_text() for f in rs_files)
 
 
 # ── Soroban: configure_fuzz_campaigns ────────────────────────────────────

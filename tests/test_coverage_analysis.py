@@ -1,16 +1,14 @@
 """Tests for Phase 3.3 — Coverage Analysis."""
 
 from __future__ import annotations
+import pytest
+from pathlib import Path
 
 import json
 import subprocess
-from pathlib import Path
 from unittest.mock import patch
 
-import pytest
-
 from audit_core.phases.p3_automated_triage.coverage_analysis import (
-    SENSITIVE_PATTERNS,
     _build_notes,
     _matches_sensitive_pattern,
     classify_low_branch,

@@ -5,16 +5,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import pytest
-
-from audit_core.phases.p8_reporting.semi_automated_report_validation import (
-    check_hardening,
-    check_platform_compliance,
-    detect_packaging_mistakes,
-    prepare_dispute_material,
-    run_semi_automated_report_validation,
-    validate_completeness,
-)
 from audit_core.models import (
     CompletenessCheck,
     DisputePrep,
@@ -23,7 +13,14 @@ from audit_core.models import (
     PlatformComplianceCheck,
     ReportValidation,
 )
-
+from audit_core.phases.p8_reporting.semi_automated_report_validation import (
+    check_hardening,
+    check_platform_compliance,
+    detect_packaging_mistakes,
+    prepare_dispute_material,
+    run_semi_automated_report_validation,
+    validate_completeness,
+)
 
 # ── Sample data ──────────────────────────────────────────────────────────
 
@@ -664,8 +661,9 @@ class TestRunSemiAutomatedReportValidation:
 
 class TestCLIReportValidation:
     def test_cli_report_validation(self, tmp_path):
-        from audit_core.cli import main as cli_main
         import sys
+
+        from audit_core.cli import main as cli_main
 
         repo = tmp_path / "repo"
         repo.mkdir()

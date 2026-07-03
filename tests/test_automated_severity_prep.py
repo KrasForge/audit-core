@@ -5,8 +5,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import pytest
-
+from audit_core.models import (
+    ConfidenceScore,
+    SeverityPrep,
+    SeverityPrepFinding,
+)
 from audit_core.phases.p7_severity_triage.automated_severity_prep import (
     _detect_chainable,
     _infer_access_level,
@@ -18,14 +21,6 @@ from audit_core.phases.p7_severity_triage.automated_severity_prep import (
     run_automated_severity_prep,
     score_confidence,
 )
-from audit_core.models import (
-    ConfidenceScore,
-    PlatformRubric,
-    SeverityPrep,
-    SeverityPrepFinding,
-    TriagePreFill,
-)
-
 
 # ── Sample data ──────────────────────────────────────────────────────────
 
@@ -744,6 +739,7 @@ class TestRunAutomatedSeverityPrep:
 class TestCLIIntegration:
     def test_cmd_severity_prep(self, tmp_path: Path):
         import argparse
+
         from audit_core.cli import _cmd_severity_prep
 
         out = tmp_path / "audit-output"

@@ -5,13 +5,14 @@ Detects framework, builds, runs tests, collects coverage → environment.json
 """
 
 from __future__ import annotations
+from audit_core.models import Optimizer
 
 import json
 import os
 import re
 from pathlib import Path
 
-from audit_core.models import Coverage, Environment, Optimizer, TestResults
+from audit_core.models import Environment
 from audit_core.runner import log, run, save_raw, which
 
 PHASE = "1.1"
@@ -145,22 +146,18 @@ def _foundry_test(env: Environment, repo: Path) -> str:
     stderr = r.stderr or ""
     combined = stdout + "\n" + stderr
 
-    m = re.search(
-        r"(\d+)\s+passed.*?(\d+)\s+failed.*?(\d+)\s+skipped",
-        combined,
-        re.IGNORECASE,
+    # Forge prints one "N passed; M failed; K skipped" line PER suite (there
+    # is no single grand-total line in this wording), so sum across suites. A
+    # single re.search captures only the first suite and undercounts.
+    env.testResults.passed = sum(
+        int(x) for x in re.findall(r"(\d+)\s+passed", combined, re.IGNORECASE)
     )
-    if m:
-        env.testResults.passed = int(m.group(1))
-        env.testResults.failed = int(m.group(2))
-        env.testResults.skipped = int(m.group(3))
-    else:
-        passes = re.findall(r"(\d+) passed", combined)
-        fails = re.findall(r"(\d+) failed", combined)
-        skips = re.findall(r"(\d+) skipped", combined)
-        env.testResults.passed = sum(int(x) for x in passes)
-        env.testResults.failed = sum(int(x) for x in fails)
-        env.testResults.skipped = sum(int(x) for x in skips)
+    env.testResults.failed = sum(
+        int(x) for x in re.findall(r"(\d+)\s+failed", combined, re.IGNORECASE)
+    )
+    env.testResults.skipped = sum(
+        int(x) for x in re.findall(r"(\d+)\s+skipped", combined, re.IGNORECASE)
+    )
 
     for m_fail in re.finditer(r"\[FAIL[^\]]*\]\s+(\S+)", combined):
         env.testResults.brokenTests.append(m_fail.group(1))

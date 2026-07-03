@@ -7,8 +7,6 @@ import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
-import pytest
-
 from audit_core.models import StorageMapEntry, Visualizations
 from audit_core.phases.p1_fingerprinting.storage_layout_viz import (
     _contract_names_from_files,
@@ -22,7 +20,6 @@ from audit_core.phases.p1_fingerprinting.storage_layout_viz import (
     run_sol2uml_storage,
     run_storage_layout_viz,
 )
-
 
 # ── test helpers ────────────────────────────────────────────────────────────
 

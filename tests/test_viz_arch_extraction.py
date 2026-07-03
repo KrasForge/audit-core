@@ -7,11 +7,8 @@ import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
-import pytest
-
-from audit_core.models import CfgEntry, VisualizationEntry, Visualizations
+from audit_core.models import VisualizationEntry, Visualizations
 from audit_core.phases.p3_automated_triage.viz_arch_extraction import (
-    TOOL_NAMES,
     _has_tool,
     run_slither_cfg,
     run_soroban_call_graph,
@@ -20,7 +17,6 @@ from audit_core.phases.p3_automated_triage.viz_arch_extraction import (
     run_surya_describe,
     run_viz_arch_extraction,
 )
-
 
 # ── helpers ─────────────────────────────────────────────────────────────────
 

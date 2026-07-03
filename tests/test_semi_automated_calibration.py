@@ -5,8 +5,13 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import pytest
-
+from audit_core.models import (
+    ChainDetection,
+    ConditionAnnotation,
+    DesignVsImpl,
+    SeverityCalibration,
+    SeverityCalibrationFinding,
+)
 from audit_core.phases.p7_severity_triage.semi_automated_calibration import (
     _clamp_severity,
     _collect_sources,
@@ -19,14 +24,6 @@ from audit_core.phases.p7_severity_triage.semi_automated_calibration import (
     run_semi_automated_calibration,
     suggest_severity,
 )
-from audit_core.models import (
-    ChainDetection,
-    ConditionAnnotation,
-    DesignVsImpl,
-    SeverityCalibration,
-    SeverityCalibrationFinding,
-)
-
 
 # ── Sample data ──────────────────────────────────────────────────────────
 
@@ -387,6 +384,25 @@ class TestAnnotateConditions:
         annotate_conditions(cfs, findings)
         assert cfs[0].conditionAnnotation.hasConditions is True
 
+    def test_poc_dict_shape_does_not_crash(self):
+        # Canonical schema: ValidatedFinding.poc is a PoCInfo dict, not a
+        # string. Regression: (orig.get("poc") or "").strip() raised
+        # AttributeError on the dict, aborting all of phase 7B.
+        cfs = [SeverityCalibrationFinding(findingId="F-1")]
+        findings = [{"id": "F-1", "poc": {
+            "file": "test/Exploit.t.sol",
+            "command": "forge test",
+            "expectedOutput": "setup: deal attacker 1 ether\nassume oracle stale",
+        }}]
+        annotate_conditions(cfs, findings)  # must not raise on a dict poc
+        assert cfs[0].conditionAnnotation is not None
+
+    def test_poc_empty_dict_no_crash(self):
+        cfs = [SeverityCalibrationFinding(findingId="F-1")]
+        findings = [{"id": "F-1", "poc": {"file": "", "command": "", "expectedOutput": ""}}]
+        annotate_conditions(cfs, findings)  # must not raise
+        assert cfs[0].conditionAnnotation.hasConditions is False
+
     def test_assumptions_field(self):
         cfs = [SeverityCalibrationFinding(findingId="F-1")]
         findings = [{"id": "F-1", "assumptions": "Admin does not act maliciously"}]
@@ -666,6 +682,7 @@ class TestRunSemiAutomatedCalibration:
 class TestCLIIntegration:
     def test_cmd_severity_calibration(self, tmp_path: Path):
         import argparse
+
         from audit_core.cli import _cmd_severity_calibration
 
         out = tmp_path / "audit-output"

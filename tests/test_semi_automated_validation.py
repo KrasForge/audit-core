@@ -7,6 +7,13 @@ from pathlib import Path
 
 import pytest
 
+from audit_core.models import (
+    CompilationResult,
+    EconomicsTemplate,
+    ExploitCandidate,
+    ExploitValidation,
+    IncentiveScreen,
+)
 from audit_core.phases.p6_exploit_development.semi_automated_validation import (
     _count_signals,
     check_poc_compilation,
@@ -16,17 +23,6 @@ from audit_core.phases.p6_exploit_development.semi_automated_validation import (
     triage_candidates,
     validate_classifications,
 )
-from audit_core.models import (
-    CompilationResult,
-    EconomicsTemplate,
-    ExploitCandidate,
-    ExploitValidation,
-    IncentiveScreen,
-    RedTeamCheck,
-    RedTeamChecklist,
-    ValidatedCandidate,
-)
-
 
 # ── Sample data ──────────────────────────────────────────────────────────
 
@@ -429,7 +425,6 @@ class TestTriageCandidates:
             _cand(id="C-2", classification="", scaffold="", privilege="unknown", tvl=""),
         ]
         result = self._run_triage(candidates)
-        verdicts = {v.candidateId: v.verdict for v in result}
         # C-1 has more signals than C-2
         assert result[0].candidateId == "C-1"
 

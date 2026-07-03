@@ -2,10 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
-import pytest
-
 from audit_core.models import CoverageAnalysis, CoverageBranchEntry
 from audit_core.phases.p1_fingerprinting.forge_coverage import (
     check_adversarial_tests,
@@ -18,7 +14,6 @@ from audit_core.phases.p1_fingerprinting.forge_coverage import (
     records_to_test_coverage,
     run_forge_coverage,
 )
-
 
 # ── sample forge coverage output ────────────────────────────────────────────
 
@@ -614,9 +609,10 @@ class TestEdgeCases:
         )
         # ANSI codes may break parsing; currently we don't strip them
         records = parse_forge_coverage(output)
-        # This is expected to fail to parse (ANSI breaks \S+\.sol)
-        # We document this as a known limitation
-        # In practice forge summary output to pipe is usually without colors
+        # ANSI codes break the \S+\.sol regex, so nothing parses. Lock in
+        # this known limitation as a characterisation test (forge output to
+        # a pipe is usually uncolored, so it rarely bites in practice).
+        assert records == []
 
     def test_happy_path_warning(self):
         """High statement, low branch → happy path only."""

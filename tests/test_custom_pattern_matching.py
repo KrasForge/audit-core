@@ -1,23 +1,18 @@
 """Tests for Phase 3.1.2 — Custom Pattern Matching."""
 
 from __future__ import annotations
+import pytest
 
 import json
 import subprocess
-from dataclasses import asdict
 from pathlib import Path
 from unittest.mock import patch
 
-import pytest
-
 from audit_core.models import (
     StaticAnalysis,
-    StaticAnalysisFinding,
-    StaticAnalysisRun,
 )
 from audit_core.phases.p3_automated_triage.custom_pattern_matching import (
     CATEGORY_TRIGGERS,
-    DEFAULT_SEMGREP_RULES_DIR,
     _collect_tokens,
     _parse_semgrep_json,
     _parse_slither_json,
@@ -26,7 +21,6 @@ from audit_core.phases.p3_automated_triage.custom_pattern_matching import (
     run_slither_custom_detector,
     select_rule_categories,
 )
-
 
 # ── helpers ────────────────────────────────────────────────────────────────
 
@@ -329,7 +323,7 @@ class TestRunSemgrepCategory:
     def test_saves_raw(self, mock_run, tmp_path):
         mock_run.return_value = _completed(stdout="{}", stderr="info")
         out = tmp_path / "out"
-        result = run_semgrep_category(tmp_path, "bridge", tmp_path, output_dir=out)
+        run_semgrep_category(tmp_path, "bridge", tmp_path, output_dir=out)
         raw_file = out / "raw" / "semgrep-custom-bridge.txt"
         assert raw_file.exists()
 
@@ -618,6 +612,7 @@ class TestSlitherDetectorImports:
     required class attributes."""
 
     def test_make_plugin_returns_all_detectors(self):
+        pytest.importorskip("slither_audit_core")
         from slither_audit_core import make_plugin
         detectors, printers = make_plugin()
         assert isinstance(detectors, list)
@@ -627,11 +622,13 @@ class TestSlitherDetectorImports:
         assert "SlidingWindowRateLimit" in names
 
     def test_dual_path_state_conflict_attributes(self):
+        pytest.importorskip("slither_audit_core")
         from slither_audit_core.detectors.dual_path_state_conflict import DualPathStateConflict
         assert DualPathStateConflict.ARGUMENT == "audit-core-dual-path-conflict"
         assert hasattr(DualPathStateConflict, "_detect")
 
     def test_sliding_window_rate_limit_attributes(self):
+        pytest.importorskip("slither_audit_core")
         from slither_audit_core.detectors.sliding_window_rate_limit import SlidingWindowRateLimit
         assert SlidingWindowRateLimit.ARGUMENT == "audit-core-sliding-window-rate-limit"
         assert hasattr(SlidingWindowRateLimit, "_detect")

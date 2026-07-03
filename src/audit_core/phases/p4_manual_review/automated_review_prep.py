@@ -472,7 +472,7 @@ def _npm_audit(repo: Path) -> list[CveFinding]:
                     package=pkg_name,
                     version=info.get("range", ""),
                     cve=via.get("url", ""),
-                    severity=via.get("severity", info.get("severity", "")),
+                    severity=via.get("severity") or info.get("severity") or "",
                     description=via.get("title", ""),
                     source="npm-audit",
                 ))

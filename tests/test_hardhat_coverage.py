@@ -3,17 +3,13 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
-import pytest
-
-from audit_core.models import CoverageAnalysis, CoverageBranchEntry
+from audit_core.models import CoverageAnalysis
 from audit_core.phases.p1_fingerprinting.hardhat_coverage import (
     parse_hardhat_coverage,
     parse_hardhat_coverage_json,
     run_hardhat_coverage,
 )
-
 
 # ── sample hardhat coverage terminal output ─────────────────────────────────
 

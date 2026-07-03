@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 
 def render(artifact_name: str, data: dict) -> str:
     """Return Markdown for *artifact_name*, or ``""`` if no renderer exists."""
@@ -518,7 +520,7 @@ def _render_graph_analysis(d: dict) -> str:
         parts.append(_h2("Call Cycles"))
         for c in cg["cycles"]:
             parts.append(
-                f"- {' \u2192 '.join(c.get('nodes', []))} "
+                f"- {' → '.join(c.get('nodes', []))} "
                 f"(external: {c.get('involvesExternalCall', False)}, "
                 f"value: {c.get('involvesValueTransfer', False)})"
             )
@@ -2245,7 +2247,7 @@ def _render_economic_modeling(d: dict) -> str:
 # Renderer registry
 # ---------------------------------------------------------------------------
 
-_RENDERERS: dict[str, object] = {
+_RENDERERS: dict[str, Callable[[dict], str]] = {
     # Phase 0
     "scope.json": _render_scope,
     "provenance.json": _render_provenance,

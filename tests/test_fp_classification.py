@@ -3,15 +3,10 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 import pytest
 
 from audit_core.models import (
-    ConfirmedLead,
-    DismissedItem,
-    ExtraReviewTarget,
-    SuspiciousItem,
     Triage,
 )
 from audit_core.phases.p3_automated_triage.fp_classification import (
@@ -24,7 +19,6 @@ from audit_core.phases.p3_automated_triage.fp_classification import (
     is_test_file,
     run_fp_classification,
 )
-
 
 # ── helpers ────────────────────────────────────────────────────────────────
 

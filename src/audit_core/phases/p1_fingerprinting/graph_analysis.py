@@ -491,7 +491,7 @@ def longest_path_dag(adj: dict[str, list[str]]) -> int:
         return max(bfs_reachable(adj, e)[1] for e in entries)
 
     # DP longest path
-    dist: dict[str, int] = {n: 0 for n in order}
+    dist: dict[str, int] = dict.fromkeys(order, 0)
     for n in order:
         for neighbor in adj.get(n, []):
             if dist[neighbor] < dist[n] + 1:
@@ -791,7 +791,7 @@ def extract_sequence_facts(
     chains: list[InteractionChain] = []
     callbacks: list[CallbackPattern] = []
 
-    for seq, source in zip(sequences, sources):
+    for seq, source in zip(sequences, sources, strict=True):
         if not seq:
             continue
         participants: set[str] = set()

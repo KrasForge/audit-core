@@ -5,8 +5,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import pytest
-
 from audit_core.phases.p1_fingerprinting.metadata_fingerprint import (
     _extract_addresses,
     _find_foundry_artifacts,
@@ -17,8 +15,6 @@ from audit_core.phases.p1_fingerprinting.metadata_fingerprint import (
     parse_hardhat_build_info,
     run_metadata_fingerprint,
 )
-from audit_core.models import CborMetadata, ContractMetadataFingerprint
-
 
 # ── CBOR test vectors ──────────────────────────────────────────────────────
 # Built with struct.pack + manual CBOR encoding matching solc output format.

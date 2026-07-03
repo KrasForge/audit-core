@@ -4,16 +4,14 @@ from __future__ import annotations
 
 import json
 import subprocess
-from pathlib import Path
 from unittest.mock import patch as mock_patch
 
 import pytest
 
 from audit_core.models import (
     FlowSpec,
-    Invariants,
     InvariantEntry,
-    SpecDriftFinding,
+    Invariants,
     ThreatModel,
 )
 from audit_core.phases.p2_threat_modeling.spec_reconstruction import (
@@ -32,7 +30,6 @@ from audit_core.phases.p2_threat_modeling.spec_reconstruction import (
     extract_invariants_llm,
     run_spec_reconstruction,
 )
-
 
 # ── _match_flow_specs ──────────────────────────────────────────────────────
 
@@ -456,6 +453,7 @@ class TestCLI:
     def test_sr_subcommand_exists(self):
         import sys
         from unittest.mock import patch
+
         from audit_core.cli import main
 
         with patch.object(sys, "argv", ["audit-core", "sr", "--help"]):
@@ -466,6 +464,7 @@ class TestCLI:
     def test_spec_reconstruction_alias(self):
         import sys
         from unittest.mock import patch
+
         from audit_core.cli import main
 
         with patch.object(sys, "argv", ["audit-core", "spec-reconstruction", "--help"]):

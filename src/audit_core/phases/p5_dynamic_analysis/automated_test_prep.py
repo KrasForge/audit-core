@@ -145,15 +145,17 @@ def parse_ape_test_json(raw: str) -> ExistingSuiteResults:
     if not raw or not raw.strip():
         return results
 
-    # ape test outputs pytest-style summary: "X passed, Y failed, Z skipped"
-    m = re.search(
-        r"(\d+)\s+passed(?:.*?(\d+)\s+failed)?(?:.*?(\d+)\s+skipped)?", raw
-    )
-    if m:
-        results.passed = int(m.group(1))
-        results.failed = int(m.group(2)) if m.group(2) else 0
-        results.skipped = int(m.group(3)) if m.group(3) else 0
-        results.totalTests = results.passed + results.failed + results.skipped
+    # pytest/ape lists outcomes in an arbitrary order (failures come first on
+    # a failing run, e.g. "1 failed, 4 passed, 2 skipped"), so match each
+    # keyword independently rather than assuming passed appears first.
+    def _count(keyword: str) -> int:
+        m = re.search(rf"(\d+)\s+{keyword}", raw)
+        return int(m.group(1)) if m else 0
+
+    results.passed = _count("passed")
+    results.failed = _count("failed")
+    results.skipped = _count("skipped")
+    results.totalTests = results.passed + results.failed + results.skipped
 
     # Collect FAILED lines
     for line in raw.splitlines():

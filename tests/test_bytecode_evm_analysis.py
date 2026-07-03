@@ -6,12 +6,8 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
-import pytest
-
 from audit_core.models import (
     StaticAnalysis,
-    StaticAnalysisFinding,
-    StaticAnalysisRun,
 )
 from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
     TOOL_NAMES,
@@ -332,7 +328,7 @@ class TestRunHeimdall:
         ]
         with patch("audit_core.phases.p3_automated_triage.bytecode_evm_analysis.run") as m:
             m.return_value = _FakeResult(stdout="clean output")
-            result = run_heimdall(bc, tmp_path, output_dir=tmp_path)
+            run_heimdall(bc, tmp_path, output_dir=tmp_path)
 
         assert m.call_count == 2
 

@@ -100,7 +100,7 @@ def _assumptions_from_weird_erc20(fingerprint: dict) -> list[EnvironmentAssumpti
     if not has_erc20:
         return results
 
-    for behaviour, assumption, consequence in _WEIRD_ERC20_BEHAVIOURS:
+    for _behaviour, assumption, consequence in _WEIRD_ERC20_BEHAVIOURS:
         results.append(EnvironmentAssumption(
             assumption=assumption,
             enforcedInCode=False,
@@ -134,7 +134,7 @@ def _run_erc20_verifier(
         ))
         return results
 
-    from audit_core.runner import run as _run  # noqa: avoid shadowing
+    from audit_core.runner import run as _run  # aliased to avoid shadowing
 
     source_root = _find_source_root(repo)
     sol_files = list(source_root.rglob("*.sol"))
@@ -620,7 +620,7 @@ def _assumptions_from_attack_surface(attack_surface: dict) -> list[EnvironmentAs
             results.append(EnvironmentAssumption(
                 assumption=f"External dependency '{dep_name}' behaves as expected and remains available",
                 enforcedInCode=False,
-                breakageConsequence=f"Dependency failure cascades into protocol failure",
+                breakageConsequence="Dependency failure cascades into protocol failure",
             ))
 
     # Async boundaries
@@ -723,7 +723,7 @@ def _assumptions_from_scope(scope: dict) -> list[EnvironmentAssumption]:
             results.append(EnvironmentAssumption(
                 assumption=f"Chain '{chain_name}' EVM behaviour matches Ethereum mainnet",
                 enforcedInCode=False,
-                breakageConsequence=f"Chain-specific quirks (gas, precompiles, opcodes) cause unexpected behaviour",
+                breakageConsequence="Chain-specific quirks (gas, precompiles, opcodes) cause unexpected behaviour",
             ))
 
     return results

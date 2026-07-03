@@ -4,10 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
-from pathlib import Path
 from unittest.mock import patch
-
-import pytest
 
 from audit_core.phases.p5_dynamic_analysis.automated_test_prep import (
     _detect_framework,
@@ -216,6 +213,15 @@ class TestParseApeTest:
     def test_empty(self):
         r = parse_ape_test_json("")
         assert r.totalTests == 0
+
+    def test_failed_before_passed(self):
+        # pytest/ape put failures first on a failing run; the count must not
+        # be lost to a passed-first assumption (regression).
+        r = parse_ape_test_json("===== 1 failed, 4 passed, 2 skipped in 0.1s =====")
+        assert r.passed == 4
+        assert r.failed == 1
+        assert r.skipped == 2
+        assert r.totalTests == 7
 
 
 # ── invariant parsers ────────────────────────────────────────────────────

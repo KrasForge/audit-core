@@ -16,12 +16,11 @@ from audit_core.phases.p1_fingerprinting.bytecode_arch_viz import (
     _extract_recovered_selectors,
     find_bytecode_file,
     run_bytecode_arch_viz,
-    run_ethersplay_disasm,
     run_ethersolve,
+    run_ethersplay_disasm,
     run_evm_cfg_builder,
     run_ghidra_evm,
 )
-
 
 # ── test helpers ────────────────────────────────────────────────────────────
 
@@ -67,6 +66,14 @@ class TestExtractAddresses:
         result = _extract_addresses(scope)
         assert len(result) == 1
         assert result[0]["chainId"] == 137
+
+    def test_chains_named_dict(self):
+        # Canonical ChainEntry.addresses is a {name: address} dict; the address
+        # VALUE must be extracted, not the name key (regression).
+        scope = {"chains": [{"chainId": 1, "addresses": {"vault": ADDR, "pool": ADDR2}}]}
+        result = _extract_addresses(scope)
+        assert {r["address"] for r in result} == {ADDR, ADDR2}
+        assert all(r["chainId"] == 1 for r in result)
 
     def test_target_addresses_fallback(self):
         scope = {"target": {"addresses": [ADDR]}}
@@ -588,7 +595,7 @@ class TestRunBytecodeArchViz:
     def test_bytecode_file_found(self, mock_ecb, mock_es, mock_gh, mock_ep, mock_find, tmp_path):
         bc = _make_bytecode(tmp_path, ADDR)
         mock_find.return_value = bc
-        viz = run_bytecode_arch_viz(
+        run_bytecode_arch_viz(
             tmp_path, self._scope_one(), {}, {},
             output_dir=tmp_path, skip_tools=False,
         )
@@ -637,10 +644,10 @@ class TestModelSerialization:
 
 class TestCLI:
     def test_bav_subcommand_exists(self):
-        import argparse
-        from audit_core.cli import main
         import sys
         from unittest.mock import patch as mpatch
+
+        from audit_core.cli import main
 
         with mpatch.object(sys, "argv", ["audit-core", "bav", "--help"]):
             with pytest.raises(SystemExit) as exc:
@@ -649,8 +656,9 @@ class TestCLI:
 
     def test_bytecode_arch_viz_alias(self):
         import sys
-        from audit_core.cli import main
         from unittest.mock import patch as mpatch
+
+        from audit_core.cli import main
 
         with mpatch.object(sys, "argv", ["audit-core", "bytecode-arch-viz", "--help"]):
             with pytest.raises(SystemExit) as exc:

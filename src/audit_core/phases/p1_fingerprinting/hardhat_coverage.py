@@ -15,7 +15,7 @@ import json
 import re
 from pathlib import Path
 
-from audit_core.models import CoverageAnalysis, CoverageBranchEntry
+from audit_core.models import CoverageAnalysis
 from audit_core.phases.p1_fingerprinting.forge_coverage import (
     check_adversarial_tests,
     classify_low_branch,

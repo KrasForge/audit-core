@@ -100,6 +100,18 @@ def _cmd_init(args: argparse.Namespace) -> None:
     print(out)
 
 
+def _cmd_validate(args: argparse.Namespace) -> None:
+    from audit_core.validate import format_report, validate_audit_output
+
+    out = args.output.resolve()
+    if not out.is_dir():
+        sys.exit(f"error: {out} is not a directory (run 'audit-core init' first?)")
+    result = validate_audit_output(out)
+    print(format_report(result))
+    if result["errorCount"]:
+        sys.exit(1)
+
+
 def _write_etherscan_source(data: dict, src_dir: Path) -> list[str]:
     """Write Etherscan-verified source files into *src_dir*.
 
@@ -3078,6 +3090,17 @@ def main() -> None:
     )
     p_init.set_defaults(func=_cmd_init)
 
+    p_val = sub.add_parser(
+        "validate",
+        aliases=["check"],
+        help="Validate audit-output artefacts for schema / cross-phase drift",
+    )
+    p_val.add_argument(
+        "output", type=Path, nargs="?", default=Path(DEFAULT_OUTPUT_DIR),
+        help=f"Audit output directory (default: ./{DEFAULT_OUTPUT_DIR})",
+    )
+    p_val.set_defaults(func=_cmd_validate)
+
     # ── init-address ─────────────────────────────────────────────────────
     p_ia = sub.add_parser(
         "init-address",
@@ -4486,3 +4509,7 @@ def main() -> None:
 
     args = parser.parse_args()
     args.func(args)
+
+
+if __name__ == "__main__":
+    main()

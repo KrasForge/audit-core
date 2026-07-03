@@ -2,14 +2,9 @@
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
-
-import pytest
-
+from audit_core.models import Actors
 from audit_core.phases.p1_fingerprinting.control_plane_scan import (
     EMERGENCY_PATTERN,
-    FUNC_WITH_MOD_PATTERN,
     INIT_PATTERN,
     MODIFIER_PATTERN,
     ROLE_DEF_PATTERN,
@@ -21,8 +16,6 @@ from audit_core.phases.p1_fingerprinting.control_plane_scan import (
     _scan_file,
     run_control_plane_scan,
 )
-from audit_core.models import Actors
-
 
 # ── regex tests ─────────────────────────────────────────────────────────────
 

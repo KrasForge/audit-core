@@ -1292,7 +1292,10 @@ def aggregate_results(
 
     for path, fmt in detected:
         runs, viols, proven = collect_results_from_file(path, fmt)
-        if runs:
+        # Count a campaign if the file yielded anything: formal-verification
+        # results (Certora/Halmos) can carry proven properties with no test
+        # runs, and gating solely on `runs` dropped their counts entirely.
+        if runs or viols or proven:
             agg["totalCampaigns"] += 1
             agg["totalRuns"] += len(runs)
             agg["totalViolations"] += len(viols)

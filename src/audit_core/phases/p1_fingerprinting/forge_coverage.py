@@ -360,7 +360,7 @@ def run_forge_coverage(
     adversarial = check_adversarial_tests(fingerprint)
     _log(f"adversarial tests exist: {adversarial}")
 
-    result = CoverageAnalysis(
+    analysis = CoverageAnalysis(
         zeroCoverage=zero_cov,
         lowBranchCoverage=low_branch,
         untestedCriticalPaths=untested_critical,
@@ -404,4 +404,4 @@ def run_forge_coverage(
     save_raw(output_dir, "forge-coverage-analysis", "\n".join(lines))
 
     _log("done")
-    return result
+    return analysis

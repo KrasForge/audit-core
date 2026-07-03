@@ -73,6 +73,23 @@ async def _write_and_return(path: Path, data: dict, ctx: Context | None = None) 
     return data
 
 
+# ── Utility Tools ──────────────────────────────────────────────────────
+
+
+@mcp.tool()
+def validate(output_dir: str) -> dict:
+    """Validate audit-output artefacts for schema and cross-phase drift.
+
+    Checks every present artefact against its canonical template shape plus a
+    set of element-level / cross-phase invariants (the shapes whose violation
+    has crashed phases before). Returns ``issues`` with ``errorCount`` /
+    ``warningCount`` and artefact-presence counts.
+    """
+    from audit_core.validate import validate_audit_output
+
+    return validate_audit_output(Path(output_dir).resolve())
+
+
 # ── Phase 0 Tools ──────────────────────────────────────────────────────
 
 
@@ -1179,14 +1196,14 @@ async def standard_static_analyzers(
 
     Set llm=True to generate custom Semgrep rules via LLM (requires LLM_BACKEND env).
     """
-    from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
-        run_standard_static_analyzers,
+    from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
+        run_bytecode_evm_analysis,
     )
     from audit_core.phases.p3_automated_triage.custom_pattern_matching import (
         run_custom_pattern_matching,
     )
-    from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
-        run_bytecode_evm_analysis,
+    from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+        run_standard_static_analyzers,
     )
     from audit_core.phases.p3_automated_triage.viz_arch_extraction import (
         run_viz_arch_extraction,
@@ -1242,9 +1259,6 @@ async def triage_workflow(
 
     Set llm=True to generate per-finding reasoning via LLM (requires LLM_BACKEND env).
     """
-    from audit_core.phases.p3_automated_triage.triage_workflow import (
-        run_triage_workflow,
-    )
     from audit_core.phases.p3_automated_triage.cross_referencing import (
         run_cross_referencing,
     )
@@ -1253,6 +1267,9 @@ async def triage_workflow(
     )
     from audit_core.phases.p3_automated_triage.triage_output import (
         run_triage_output,
+    )
+    from audit_core.phases.p3_automated_triage.triage_workflow import (
+        run_triage_workflow,
     )
 
     r, o = _resolve(repo, output_dir)

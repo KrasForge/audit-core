@@ -10,7 +10,6 @@ from audit_core.models import (
     PreviousAudit,
     Recon,
     RelatedExploit,
-    SpecDriftItem,
     SpecDriftSources,
 )
 from audit_core.phases.p1_fingerprinting.doc_recon import (

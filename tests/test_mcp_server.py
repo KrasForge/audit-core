@@ -56,6 +56,7 @@ def test_write_and_return(tmp_path: Path) -> None:
 def test_all_tools_registered() -> None:
     tools = list(mcp._tool_manager._tools.keys())
     expected = [
+        "validate",
         "scope_recon", "provenance_check", "target_profile",
         "environment_setup", "surface_scan", "control_plane_scan",
         "value_flow_scan", "dependency_scan", "test_scan", "doc_recon",
@@ -82,7 +83,6 @@ def test_all_tools_registered() -> None:
         "scenario_harness_generator",
         "standard_static_analyzers", "triage_workflow",
         "known_exploit_matching", "coverage_analysis",
-        "phase3_synthesis",
         "review_prep", "review_workspace",
         "add_finding", "add_suspicious_site",
         "promote_to_exploit_candidate", "add_untested_invariant",

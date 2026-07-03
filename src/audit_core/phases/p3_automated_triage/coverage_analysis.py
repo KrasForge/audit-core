@@ -355,7 +355,7 @@ def _parse_gambit_json(raw: str) -> list[dict]:
     mutants = data if isinstance(data, list) else data.get("mutants", [])
     for m in mutants:
         records.append({
-            "file": m.get("sourceroot", m.get("file", "")),
+            "file": m.get("file", m.get("sourceroot", "")),
             "line": m.get("line", 0),
             "type": m.get("name", m.get("type", "")),
             "killed": m.get("killed", False),

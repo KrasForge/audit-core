@@ -6,8 +6,12 @@ import asyncio
 import json
 from pathlib import Path
 
-import pytest
-
+from audit_core.models import (
+    TriagedEconomics,
+    TriagedFinding,
+    TriagedFindings,
+    TriagedPoCInfo,
+)
 from audit_core.phases.p7_severity_triage.manual_severity_judgment import (
     apply_edge_case_adjustments,
     apply_platform_overrides,
@@ -16,13 +20,6 @@ from audit_core.phases.p7_severity_triage.manual_severity_judgment import (
     run_manual_severity_judgment,
     validate_assumptions,
 )
-from audit_core.models import (
-    TriagedEconomics,
-    TriagedFinding,
-    TriagedFindings,
-    TriagedPoCInfo,
-)
-
 
 # ── Sample data ──────────────────────────────────────────────────────────
 
@@ -528,6 +525,19 @@ class TestApplyPlatformOverrides:
         apply_platform_overrides(triaged, SAMPLE_SEVERITY_PREP, scope)
         assert "differs" in triaged[0].platformNotes
 
+    def test_scope_platform_alias_no_false_mismatch(self):
+        # 7A stores the rubric platform aliased ("c4" -> "code4rena"). The
+        # scope platform must be aliased the same way before comparing, or the
+        # standard "c4"/"cantina" shorthand triggers a bogus "differs" note and
+        # suppresses the real rubric guidance (regression).
+        for shorthand in ("c4", "cantina"):
+            triaged = [TriagedFinding(id="H-01", severity="Critical")]
+            apply_platform_overrides(
+                triaged, SAMPLE_SEVERITY_PREP, {"platform": shorthand},
+            )
+            assert "differs" not in triaged[0].platformNotes
+            assert triaged[0].platformNotes  # real guidance present
+
     def test_empty_list(self):
         apply_platform_overrides([], SAMPLE_SEVERITY_PREP, SAMPLE_SCOPE)  # should not crash
 
@@ -755,6 +765,7 @@ class TestRunManualSeverityJudgment:
 class TestCLIIntegration:
     def test_cmd_severity_triage(self, tmp_path: Path):
         import argparse
+
         from audit_core.cli import _cmd_severity_triage
 
         # Prepare upstream artifacts

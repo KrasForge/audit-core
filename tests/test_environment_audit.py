@@ -1,9 +1,9 @@
 """Tests for Phase 2.1.3 — Environment and Assumption Audit."""
 
 from __future__ import annotations
+from pathlib import Path
 
 import json
-from pathlib import Path
 
 import pytest
 
@@ -28,7 +28,6 @@ from audit_core.phases.p2_threat_modeling.environment_audit import (
     _scan_soroban_external_state_dependencies,
     run_environment_audit,
 )
-
 
 # ── _assumptions_from_fingerprint ──────────────────────────────────────────
 
@@ -344,6 +343,7 @@ class TestCLI:
     def test_ea_subcommand_exists(self):
         import sys
         from unittest.mock import patch
+
         from audit_core.cli import main
 
         with patch.object(sys, "argv", ["audit-core", "ea", "--help"]):
@@ -354,6 +354,7 @@ class TestCLI:
     def test_environment_audit_alias(self):
         import sys
         from unittest.mock import patch
+
         from audit_core.cli import main
 
         with patch.object(sys, "argv", ["audit-core", "environment-audit", "--help"]):

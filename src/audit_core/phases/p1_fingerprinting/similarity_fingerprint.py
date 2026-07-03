@@ -21,6 +21,7 @@ import json
 import re
 from pathlib import Path
 
+from audit_core.keccak import function_selector
 from audit_core.models import SimilarityFingerprint, SimilarityMatch
 from audit_core.runner import log, run, save_raw, which
 
@@ -40,6 +41,15 @@ def strip_0x(hexstr: str) -> str:
     if raw.startswith(("0x", "0X")):
         raw = raw[2:]
     return raw.lower()
+
+
+def canon_selector(sel: str) -> str:
+    """Canonicalise a 4-byte selector to lowercase 8-hex with no ``0x``.
+
+    Lets on-chain selectors (often ``0x...``) compare equal to selectors
+    derived from ABI signatures via :func:`audit_core.keccak.function_selector`.
+    """
+    return strip_0x(sel)
 
 
 def strip_cbor_metadata(bytecode_hex: str) -> str:
@@ -92,7 +102,12 @@ def bytecode_hash(bytecode_hex: str) -> str:
     raw = strip_0x(bytecode_hex)
     if not raw:
         return ""
-    return hashlib.sha256(bytes.fromhex(raw)).hexdigest()
+    try:
+        return hashlib.sha256(bytes.fromhex(raw)).hexdigest()
+    except ValueError:
+        # Non-hex content (e.g. unresolved library link placeholders __$..$__
+        # in Foundry artifacts) — mirror normalised_bytecode_hash.
+        return ""
 
 
 def normalised_bytecode_hash(bytecode_hex: str) -> str:
@@ -290,9 +305,12 @@ def _build_local_registry(
                                 for inp in item.get("inputs", [])
                             )
                             name = item.get("name", "")
+                            if not name:
+                                continue
                             sig = f"{name}({inp_types})"
-                            # If we had keccak we'd compute selector; store sig
-                            sels.append(sig)
+                            # 4-byte selector = keccak256(signature)[:4], so it
+                            # compares directly against on-chain selectors.
+                            sels.append(function_selector(sig))
             except (json.JSONDecodeError, OSError):
                 pass
 
@@ -614,7 +632,6 @@ def run_similarity_fingerprint(
     # Collect prior-layer data
     structural_fps = fingerprint.get("structuralFingerprints", [])
     selector_fps = fingerprint.get("selectorFingerprints", [])
-    abi_fps = fingerprint.get("abiFingerprints", [])
 
     # Map structural fingerprint classification by address
     classif_by_addr: dict[str, str] = {}
@@ -630,20 +647,21 @@ def run_similarity_fingerprint(
         if addr:
             detected = sfp.get("detectedSelectors", [])
             sels_by_addr[addr] = [
-                d.get("selector", "") for d in detected if d.get("selector")
+                canon_selector(d.get("selector", ""))
+                for d in detected if d.get("selector")
             ]
 
     # ── source-code clones ──────────────────────────────────────────────
     sol_sources = _find_solidity_sources(repo)
     source_hashes: dict[str, list[str]] = {}  # hash → [file_path]
-    for sf in sol_sources:
+    for src_path in sol_sources:
         try:
-            text = sf.read_text(errors="replace")
+            text = src_path.read_text(errors="replace")
         except OSError:
             continue
         h = source_hash(text)
         if h:
-            source_hashes.setdefault(h, []).append(str(sf))
+            source_hashes.setdefault(h, []).append(str(src_path))
 
     source_clone_groups = [
         paths for paths in source_hashes.values() if len(paths) > 1
@@ -747,7 +765,7 @@ def run_similarity_fingerprint(
     # ── artefact self-comparison ────────────────────────────────────────
     if len(registry) > 1:
         artefact_lines: list[str] = []
-        for idx, entry in enumerate(registry):
+        for entry in registry:
             sf = SimilarityFingerprint(notes=entry["label"])
             sf.bytecodeHash = entry["bytecodeHash"]
             sf.codeSize = entry["codeSize"]

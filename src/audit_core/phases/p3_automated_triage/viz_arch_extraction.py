@@ -477,11 +477,12 @@ def run_viz_arch_extraction(
         f"CFGs: {len(cfgs)} total ({len(cfgs) - prev_cfg} new)",
         "",
     ]
-    for label, items in [
+    sections: list[tuple[str, list]] = [
         ("Call Graphs", call_graphs),
         ("Inheritance Graphs", inheritance_graphs),
         ("CFGs", cfgs),
-    ]:
+    ]
+    for label, items in sections:
         lines.append(f"--- {label} ---")
         for e in items:
             lines.append(f"  [{e.tool}] {e.path} ({e.format})")

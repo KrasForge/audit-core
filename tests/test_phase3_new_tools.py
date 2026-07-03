@@ -5,9 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
-from unittest.mock import patch, MagicMock
-
-import pytest
+from unittest.mock import patch
 
 # ── helpers ────────────────────────────────────────────────────────────────
 
@@ -23,6 +21,8 @@ def _completed(stdout="", stderr="", rc=0):
 SSA = "audit_core.phases.p3_automated_triage.standard_static_analyzers"
 
 from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+    SLITHERIN_DETECTORS,
+    TOOL_NAMES,
     _parse_4naly3er_md,
     _parse_c4udit_text,
     _parse_pyrometer_text,
@@ -30,10 +30,7 @@ from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
     run_c4udit,
     run_pyrometer,
     run_slitherin,
-    SLITHERIN_DETECTORS,
-    TOOL_NAMES,
 )
-
 
 # ── 4naly3er parser ───────────────────────────────────────────────────────
 
@@ -229,11 +226,10 @@ class TestToolNames:
 CPM = "audit_core.phases.p3_automated_triage.custom_pattern_matching"
 
 from audit_core.phases.p3_automated_triage.custom_pattern_matching import (
+    _SARIF_LEVEL_MAP,
     parse_sarif,
     run_codeql,
-    _SARIF_LEVEL_MAP,
 )
-
 
 SARIF_SAMPLE = json.dumps({
     "runs": [{
@@ -336,11 +332,13 @@ class TestRunCodeql:
 BEA = "audit_core.phases.p3_automated_triage.bytecode_evm_analysis"
 
 from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
-    _parse_evm_cfg_output,
-    _parse_ethersolve_output,
-    run_evm_cfg_builder,
-    run_ethersolve,
     TOOL_NAMES as BEA_TOOL_NAMES,
+)
+from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
+    _parse_ethersolve_output,
+    _parse_evm_cfg_output,
+    run_ethersolve,
+    run_evm_cfg_builder,
 )
 
 
@@ -421,8 +419,8 @@ class TestBEAToolNames:
 TW = "audit_core.phases.p3_automated_triage.triage_workflow"
 
 from audit_core.phases.p3_automated_triage.triage_workflow import (
-    classify_dasp10,
     _DASP_10,
+    classify_dasp10,
     ingest_sarif_runs,
 )
 
@@ -494,10 +492,9 @@ class TestIngestSarifRuns:
 XREF = "audit_core.phases.p3_automated_triage.cross_referencing"
 
 from audit_core.phases.p3_automated_triage.cross_referencing import (
-    run_slither_printers,
     run_cross_referencing,
+    run_slither_printers,
 )
-
 
 _RUNNER = "audit_core.runner"
 
@@ -592,16 +589,15 @@ class TestCrossRefWithPrinters:
 COV = "audit_core.phases.p3_automated_triage.coverage_analysis"
 
 from audit_core.phases.p3_automated_triage.coverage_analysis import (
-    parse_lcov,
-    classify_zero_coverage_functions,
-    _parse_gambit_json,
-    compute_mutation_score,
     _parse_forge_snapshot,
+    _parse_gambit_json,
+    classify_zero_coverage_functions,
+    compute_mutation_score,
     identify_gas_outliers,
-    run_gambit,
+    parse_lcov,
     run_forge_snapshot,
+    run_gambit,
 )
-
 
 LCOV_SAMPLE = """\
 SF:src/Vault.sol
@@ -688,6 +684,20 @@ class TestParseGambit:
         raw = json.dumps([{"file": "a.sol", "line": 1, "name": "X", "killed": True}])
         mutants = _parse_gambit_json(raw)
         assert len(mutants) == 1
+
+    def test_sourceroot_does_not_override_file(self):
+        # Real Gambit records carry both a shared "sourceroot" dir and the
+        # per-file path; per-file grouping must use "file", not "sourceroot".
+        raw = json.dumps({"mutants": [
+            {"file": "src/Vault.sol", "sourceroot": "src", "line": 1,
+             "name": "X", "killed": True},
+            {"file": "src/Pool.sol", "sourceroot": "src", "line": 2,
+             "name": "Y", "killed": False},
+        ]})
+        mutants = _parse_gambit_json(raw)
+        assert {m["file"] for m in mutants} == {"src/Vault.sol", "src/Pool.sol"}
+        score = compute_mutation_score(mutants)
+        assert len(score["files"]) == 2
 
 
 class TestComputeMutationScore:

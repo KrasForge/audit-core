@@ -122,20 +122,20 @@ def compute_stats(triage: Triage) -> dict:
     # Per-detector hit rates
     detector_stats: dict[str, dict[str, int]] = {}
     for c in confirmed:
-        d = c.detector
-        if d:
-            detector_stats.setdefault(d, {"confirmed": 0, "suspicious": 0, "dismissed": 0})
-            detector_stats[d]["confirmed"] += 1
+        det = c.detector
+        if det:
+            detector_stats.setdefault(det, {"confirmed": 0, "suspicious": 0, "dismissed": 0})
+            detector_stats[det]["confirmed"] += 1
     for s in suspicious:
-        d = s.detector
-        if d:
-            detector_stats.setdefault(d, {"confirmed": 0, "suspicious": 0, "dismissed": 0})
-            detector_stats[d]["suspicious"] += 1
+        det = s.detector
+        if det:
+            detector_stats.setdefault(det, {"confirmed": 0, "suspicious": 0, "dismissed": 0})
+            detector_stats[det]["suspicious"] += 1
     for di in dismissed:
-        d = di.detector
-        if d:
-            detector_stats.setdefault(d, {"confirmed": 0, "suspicious": 0, "dismissed": 0})
-            detector_stats[d]["dismissed"] += 1
+        det = di.detector
+        if det:
+            detector_stats.setdefault(det, {"confirmed": 0, "suspicious": 0, "dismissed": 0})
+            detector_stats[det]["dismissed"] += 1
 
     detector_hit_rates: dict[str, dict] = {}
     for det, counts in sorted(detector_stats.items()):

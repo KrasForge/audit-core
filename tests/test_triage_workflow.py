@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict
-from pathlib import Path
 from unittest.mock import patch as mock_patch
 
 import pytest
@@ -20,19 +18,18 @@ from audit_core.phases.p3_automated_triage.triage_workflow import (
     _collect_sources,
     _findings_to_prompt,
     _flatten_findings,
+    _is_critical_function,
+    _is_informational,
     _is_test_file,
     _is_zero_coverage,
     _match_fp_rule,
     _matches_risk_cluster,
-    _is_critical_function,
-    _is_informational,
     _severity_rank,
     deduplicate_findings,
     generate_triage_reasoning,
     run_triage_workflow,
     sort_findings,
 )
-
 
 # ── helpers ────────────────────────────────────────────────────────────────
 
@@ -679,12 +676,11 @@ class TestRunTriageWorkflow:
 
 class TestTriageWorkflowCLI:
     def test_parser_has_triage_workflow(self):
-        from audit_core.cli import main
-        import argparse
 
         # Verify the subcommand exists by checking help doesn't crash
         import sys
-        from io import StringIO
+
+        from audit_core.cli import main
 
         with pytest.raises(SystemExit):
             sys.argv = ["audit-core", "triage-workflow", "--help"]
@@ -692,7 +688,6 @@ class TestTriageWorkflowCLI:
 
     def test_parser_alias(self):
         import sys
-        from io import StringIO
 
         with pytest.raises(SystemExit):
             sys.argv = ["audit-core", "tw", "--help"]
