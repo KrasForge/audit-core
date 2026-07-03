@@ -17,6 +17,7 @@ from audit_core.solana.checks import (  # noqa: F401
     pda_seeds,
     rent_revival,
     sysvar_spoofing,
+    unchecked_math,
 )
 from audit_core.solana.detectors import DetectorContext, all_detectors, run_all
 from audit_core.solana.findings import Finding
