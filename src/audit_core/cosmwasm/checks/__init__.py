@@ -10,6 +10,7 @@ from audit_core.cosmwasm.checks import (  # noqa: F401
     _common,
     migrate_auth,
     missing_admin,
+    reply_reentrancy,
 )
 from audit_core.cosmwasm.detectors import DetectorContext, all_detectors, run_all
 from audit_core.cosmwasm.findings import Finding
