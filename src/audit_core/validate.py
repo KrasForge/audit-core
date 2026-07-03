@@ -282,6 +282,12 @@ def _check_move(output_dir: Path) -> tuple[list[ValidationIssue], int, int]:
     return _check_pack(output_dir, MOVE_DIR, ARTEFACTS, templates_root())
 
 
+def _check_cairo(output_dir: Path) -> tuple[list[ValidationIssue], int, int]:
+    from audit_core.cairo.artefacts import ARTEFACTS, CAIRO_DIR, templates_root
+
+    return _check_pack(output_dir, CAIRO_DIR, ARTEFACTS, templates_root())
+
+
 def validate_audit_output(output_dir: Path) -> dict:
     """Validate an audit-output directory.
 
@@ -290,7 +296,7 @@ def validate_audit_output(output_dir: Path) -> dict:
     """
     shape_issues, present, expected = _check_template_shapes(output_dir)
     issues = shape_issues + _check_invariants(output_dir)
-    for pack_check in (_check_solana, _check_move):
+    for pack_check in (_check_solana, _check_move, _check_cairo):
         pack_issues, p_present, p_expected = pack_check(output_dir)
         issues += pack_issues
         present += p_present
