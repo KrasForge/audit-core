@@ -11,6 +11,7 @@ from audit_core.solana.checks import (  # noqa: F401
     _common,
     account_cosplay,
     arbitrary_cpi,
+    duplicate_mutable,
     missing_owner,
     missing_signer,
     pda_seeds,
