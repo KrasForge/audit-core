@@ -233,7 +233,15 @@ def apply_platform_overrides(
     scope: dict,
 ) -> None:
     """Apply platform-specific severity adjustments. Mutates in-place."""
-    scope_platform = (scope.get("platform") or "").lower()
+    # 7A stored the rubric platform in canonical (aliased) form, so resolve the
+    # scope platform through the same map before comparing — otherwise "c4" /
+    # "cantina" always look like they "differ" from their own rubric.
+    from audit_core.phases.p7_severity_triage.automated_severity_prep import (
+        _PLATFORM_ALIASES,
+    )
+
+    scope_platform_raw = (scope.get("platform") or "").lower().strip()
+    scope_platform = _PLATFORM_ALIASES.get(scope_platform_raw, scope_platform_raw)
 
     prep_map: dict[str, dict] = {}
     for pf in severity_prep.get("findings") or []:

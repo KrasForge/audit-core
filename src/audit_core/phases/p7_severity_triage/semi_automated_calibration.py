@@ -227,8 +227,15 @@ def annotate_conditions(
             elif isinstance(val, str) and val.strip():
                 conditions.append(val.strip())
 
-        # Extract from PoC setup assumptions
-        poc = (orig.get("poc") or "").strip()
+        # Extract from PoC setup assumptions. poc is canonically a PoCInfo
+        # dict ({file, command, expectedOutput}); tolerate a plain string too.
+        poc_raw = orig.get("poc") or ""
+        if isinstance(poc_raw, dict):
+            poc = "\n".join(
+                str(poc_raw.get(k, "")) for k in ("command", "expectedOutput")
+            ).strip()
+        else:
+            poc = str(poc_raw).strip()
         if poc:
             # Look for "assumes" or "setup:" patterns
             for line in poc.split("\n"):

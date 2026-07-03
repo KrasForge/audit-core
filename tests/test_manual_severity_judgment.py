@@ -525,6 +525,19 @@ class TestApplyPlatformOverrides:
         apply_platform_overrides(triaged, SAMPLE_SEVERITY_PREP, scope)
         assert "differs" in triaged[0].platformNotes
 
+    def test_scope_platform_alias_no_false_mismatch(self):
+        # 7A stores the rubric platform aliased ("c4" -> "code4rena"). The
+        # scope platform must be aliased the same way before comparing, or the
+        # standard "c4"/"cantina" shorthand triggers a bogus "differs" note and
+        # suppresses the real rubric guidance (regression).
+        for shorthand in ("c4", "cantina"):
+            triaged = [TriagedFinding(id="H-01", severity="Critical")]
+            apply_platform_overrides(
+                triaged, SAMPLE_SEVERITY_PREP, {"platform": shorthand},
+            )
+            assert "differs" not in triaged[0].platformNotes
+            assert triaged[0].platformNotes  # real guidance present
+
     def test_empty_list(self):
         apply_platform_overrides([], SAMPLE_SEVERITY_PREP, SAMPLE_SCOPE)  # should not crash
 

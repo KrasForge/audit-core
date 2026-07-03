@@ -384,6 +384,27 @@ class TestAnnotateConditions:
         annotate_conditions(cfs, findings)
         assert cfs[0].conditionAnnotation.hasConditions is True
 
+    def test_poc_dict_shape_does_not_crash(self):
+        # Canonical schema: ValidatedFinding.poc is a PoCInfo dict, not a
+        # string. Regression: (orig.get("poc") or "").strip() raised
+        # AttributeError on the dict, aborting all of phase 7B.
+        cfs = [SeverityCalibrationFinding(findingId="F-1")]
+        findings = [{"id": "F-1", "poc": {
+            "file": "test/Exploit.t.sol",
+            "command": "forge test",
+            "expectedOutput": "setup: deal attacker 1 ether\nassume oracle stale",
+        }}]
+        annotate_conditions(cfs, findings)
+        conds = cfs[0].conditionAnnotation.conditions
+        assert any("setup" in c.lower() for c in conds)
+        assert any("assume" in c.lower() for c in conds)
+
+    def test_poc_empty_dict_no_crash(self):
+        cfs = [SeverityCalibrationFinding(findingId="F-1")]
+        findings = [{"id": "F-1", "poc": {"file": "", "command": "", "expectedOutput": ""}}]
+        annotate_conditions(cfs, findings)  # must not raise
+        assert cfs[0].conditionAnnotation.hasConditions is False
+
     def test_assumptions_field(self):
         cfs = [SeverityCalibrationFinding(findingId="F-1")]
         findings = [{"id": "F-1", "assumptions": "Admin does not act maliciously"}]
