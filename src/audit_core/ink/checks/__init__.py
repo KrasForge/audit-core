@@ -12,6 +12,7 @@ from audit_core.ink.checks import (  # noqa: F401
     integer_overflow,
     reentrancy,
     storage_exhaustion,
+    unchecked_call,
 )
 from audit_core.ink.detectors import DetectorContext, all_detectors, run_all
 from audit_core.ink.findings import Finding
