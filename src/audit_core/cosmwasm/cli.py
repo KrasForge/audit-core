@@ -119,6 +119,27 @@ def _cmd_cw_detect(args: argparse.Namespace) -> None:
     print(json.dumps(payload, indent=2))
 
 
+def _cmd_cw_multitest_gen(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.cosmwasm.dynamic.multitest import write_harness
+    from audit_core.cosmwasm.fingerprint import _find_schema, _load_schema
+    from audit_core.cosmwasm.schema import parse_msg_schema
+
+    contract = args.contract.resolve()
+    if not contract.is_dir():
+        sys.exit(f"error: {contract} is not a directory")
+
+    schema = _load_schema(contract, "execute", args.schema)
+    if schema is None and _find_schema(contract, "execute") is None:
+        sys.exit("error: no ExecuteMsg schema found; pass --schema or run cargo schema")
+    variants = parse_msg_schema(schema) if schema else []
+
+    out_dir = (args.output_dir or (contract / "tests")).resolve()
+    for p in write_harness(variants, out_dir):
+        print(p)
+
+
 def _cmd_cw_taxonomy(args: argparse.Namespace) -> None:
     from audit_core.cosmwasm.taxonomy import CATEGORIES, ids
 
@@ -207,6 +228,18 @@ def register(sub: argparse._SubParsersAction) -> None:
         help=f"Audit output directory (default: <contract>/{_DEFAULT_OUTPUT_DIR})",
     )
     p_det.set_defaults(func=_cmd_cw_detect)
+
+    p_mg = sub.add_parser(
+        "cosmwasm-multitest-gen",
+        help="Generate a cw-multi-test scenario + invariant harness from the schema",
+    )
+    p_mg.add_argument("contract", type=Path, help="Path to the CosmWasm contract / crate")
+    p_mg.add_argument("--schema", type=Path, default=None, help="Explicit ExecuteMsg schema path")
+    p_mg.add_argument(
+        "--output-dir", type=Path, default=None,
+        help="Harness output dir (default: <contract>/tests)",
+    )
+    p_mg.set_defaults(func=_cmd_cw_multitest_gen)
 
     p_tax = sub.add_parser(
         "cosmwasm-taxonomy",
