@@ -13,6 +13,7 @@ from audit_core.solana.checks import (  # noqa: F401
     arbitrary_cpi,
     missing_owner,
     missing_signer,
+    pda_seeds,
 )
 from audit_core.solana.detectors import DetectorContext, all_detectors, run_all
 from audit_core.solana.findings import Finding
