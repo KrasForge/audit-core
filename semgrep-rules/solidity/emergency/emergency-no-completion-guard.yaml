@@ -1,0 +1,110 @@
+rules:
+  # ── F-009 pattern: emergency function without completion guard ───────
+  #
+  # An "emergency" function zeroes or deletes storage but never sets a
+  # boolean flag that would prevent the normal-path function from
+  # replaying the same operation.  This allows both paths to execute
+  # against overlapping state → double-spend / ghost entries.
+  #
+  # Real-world example (emergencyWithdrawLenderAaveForEpoch):
+  #   epochToAaveLenderDeposits[epoch] = 0;   // aggregate zeroed
+  #   // no flag set → closeEpoch() still runs on the same epoch
+  #   // per-user mappings survive as ghost entries → double-spend
+  #
+  # Bug-class: 14.7 — Dual-path state conflict
+
+  - id: emergency-function-zeroes-mapping-no-flag
+    patterns:
+      - pattern: |
+          function $FUNC(...) {
+            ...
+            $MAP[$KEY] = 0;
+            ...
+          }
+      - metavariable-regex:
+          metavariable: $FUNC
+          regex: "(?i)emergency"
+      - pattern-not: |
+          function $FUNC(...) {
+            ...
+            $FLAG = true;
+            ...
+          }
+    message: >-
+      Emergency function `$FUNC` zeroes a storage mapping but never sets
+      a boolean completion flag. The normal-path counterpart may replay
+      the same operation on overlapping state, causing double-spend or
+      ghost entries. Add a per-key completion flag and check it in
+      the normal path. [bug-class 14.7]
+    languages: [solidity]
+    severity: ERROR
+    metadata:
+      category: security
+      subcategory: emergency-safety
+      bug-class: "14.7"
+      confidence: MEDIUM
+
+  - id: emergency-function-deletes-no-flag
+    patterns:
+      - pattern: |
+          function $FUNC(...) {
+            ...
+            delete $MAP[$KEY];
+            ...
+          }
+      - metavariable-regex:
+          metavariable: $FUNC
+          regex: "(?i)emergency"
+      - pattern-not: |
+          function $FUNC(...) {
+            ...
+            $FLAG = true;
+            ...
+          }
+    message: >-
+      Emergency function `$FUNC` deletes a storage entry but never sets
+      a boolean completion flag. Without a mutex, the normal code path
+      may see stale per-entry data after the aggregate has been wiped.
+      [bug-class 14.7]
+    languages: [solidity]
+    severity: ERROR
+    metadata:
+      category: security
+      subcategory: emergency-safety
+      bug-class: "14.7"
+      confidence: MEDIUM
+
+  # Broader variant: emergency function modifies state without ANY
+  # boolean write — catches cases that don't use mapping[key]=0.
+  - id: emergency-function-no-bool-guard
+    patterns:
+      - pattern: |
+          function $FUNC(...) {
+            ...
+            $SETTER($...ARGS);
+            ...
+          }
+      - metavariable-regex:
+          metavariable: $FUNC
+          regex: "(?i)emergency"
+      - metavariable-regex:
+          metavariable: $SETTER
+          regex: "(?i)set"
+      - pattern-not: |
+          function $FUNC(...) {
+            ...
+            $GUARD = true;
+            ...
+          }
+    message: >-
+      Emergency function `$FUNC` calls a setter (`$SETTER`) but never
+      writes a boolean guard. Without a flag, the normal code path has no
+      way to detect that the emergency path already executed.
+      [bug-class 14.7]
+    languages: [solidity]
+    severity: WARNING
+    metadata:
+      category: security
+      subcategory: emergency-safety
+      bug-class: "14.7"
+      confidence: LOW

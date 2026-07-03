@@ -85,7 +85,9 @@ def check_hardening(pre_filled: list[dict]) -> list[HardeningFlag]:
             ))
 
         # Missing PoC reference
-        poc = (f.get("poc") or "").strip()
+        poc_raw = f.get("poc") or ""
+        poc = poc_raw if isinstance(poc_raw, str) else str(poc_raw.get("file", "")) if isinstance(poc_raw, dict) else ""
+        poc = poc.strip()
         if not poc:
             flags.append(HardeningFlag(
                 assignedId=aid,
@@ -162,8 +164,9 @@ def validate_completeness(pre_filled: list[dict]) -> list[CompletenessCheck]:
         missing: list[str] = []
 
         for field_key, label in _REQUIRED_FIELDS:
-            val = (f.get(field_key) or "").strip()
-            if not val:
+            raw = f.get(field_key) or ""
+            val = raw if isinstance(raw, str) else str(raw) if raw else ""
+            if not val.strip():
                 missing.append(label)
 
         results.append(CompletenessCheck(
@@ -226,7 +229,9 @@ def detect_packaging_mistakes(pre_filled: list[dict]) -> list[PackagingWarning]:
                     break
 
         # 4. No PoC
-        poc = (f.get("poc") or "").strip()
+        poc_raw = f.get("poc") or ""
+        poc = poc_raw if isinstance(poc_raw, str) else str(poc_raw.get("file", "")) if isinstance(poc_raw, dict) else ""
+        poc = poc.strip()
         if not poc:
             sev = (f.get("severity") or "").lower()
             if sev in ("critical", "high"):

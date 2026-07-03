@@ -39,6 +39,10 @@ def _log(msg: str) -> None:
 # context_pattern is matched against the combined string of
 # detector + description/reason + file path.
 _STATIC_FP_RULES: list[tuple[str, str, str]] = [
+    # Specific Slither reentrancy sub-variants must come BEFORE the generic
+    # "reentrancy" rule so the more-specific match wins.
+    ("reentrancy-benign", "", "Slither reentrancy-benign — state change after CALL with no exploitable desync"),
+    ("reentrancy-events", "", "Slither reentrancy-events — event emission after external call; not exploitable"),
     ("reentrancy", "view", "Reentrancy on view function — no state mutation"),
     ("reentrancy", "nonreentrant", "Reentrancy with nonReentrant guard"),
     ("uninitialized", "default", "Uninitialized variable with default-is-correct"),
@@ -57,10 +61,30 @@ _STATIC_FP_RULES: list[tuple[str, str, str]] = [
     ("boolean-equal", "", "Boolean equality comparison — style only"),
 ]
 
+# Soroban / Rust equivalent — detector patterns from Clippy, cargo-audit, Semgrep
+_SOROBAN_STATIC_FP_RULES: list[tuple[str, str, str]] = [
+    ("needless_pass_by_value", "env", "Env passed by value — Soroban convention"),
+    ("too_many_arguments", "", "Too many arguments — common in contract entry points"),
+    ("missing_panics_doc", "", "Missing panics doc — informational"),
+    ("module_name_repetitions", "", "Module name repetition — style only"),
+    ("must_use_candidate", "", "Must-use candidate — informational"),
+    ("unused-import", "", "Unused import — informational"),
+    ("dead-code", "", "Dead code detection — informational"),
+    ("dead_code", "", "Dead code detection — informational"),
+    ("cast_possible_truncation", "wasm", "Integer truncation in wasm context — may be intentional"),
+    ("clippy::redundant_closure", "", "Redundant closure — style only"),
+    ("clippy::single_match", "", "Single match arm — style only"),
+    ("clippy::match_bool", "", "Match on bool — style only"),
+    ("unused_variables", "", "Unused variable — informational"),
+    ("clippy::len_without_is_empty", "", "Missing is_empty — style only"),
+    ("clippy::derive_partial_eq_without_eq", "", "Derive PartialEq without Eq — style only"),
+]
+
 _TEST_PATH_SEGMENTS = (
     "test/", "tests/", "test_", ".t.sol",
     "mock/", "mocks/", "Mock",
     "script/", "scripts/",
+    "_test.rs",
 )
 
 
@@ -129,6 +153,9 @@ def extract_context(
         if name:
             actor_names.add(name.lower())
 
+    framework = (fingerprint.get("framework") or "").lower()
+    is_soroban = framework == "soroban"
+
     return {
         "authModel": auth_model,
         "upgradeModel": upgrade_model,
@@ -139,6 +166,7 @@ def extract_context(
         "uses_transient_storage": _has_transient_storage(fingerprint),
         "has_loop_bounds": _has_loop_bounds(fingerprint),
         "is_l2": _is_l2_target(fingerprint),
+        "is_soroban": is_soroban,
     }
 
 
@@ -148,12 +176,15 @@ def classify_static_fp(
     detector: str,
     file: str,
     reason: str,
+    *,
+    is_soroban: bool = False,
 ) -> str | None:
     """Match against static FP rules.  Returns dismissal reason or None."""
     det_lower = detector.lower()
     combined = f"{detector} {reason} {file}".lower()
 
-    for det_pattern, ctx_pattern, fp_reason in _STATIC_FP_RULES:
+    rules = _SOROBAN_STATIC_FP_RULES if is_soroban else _STATIC_FP_RULES
+    for det_pattern, ctx_pattern, fp_reason in rules:
         if det_pattern and det_pattern not in det_lower:
             continue
         if ctx_pattern and ctx_pattern not in combined:
@@ -239,6 +270,33 @@ def classify_context_fp(
                 return (
                     "Unbounded-loop / DoS finding in contract with "
                     "documented loop bounds — verify bound is enforced"
+                )
+
+    # ── Soroban-specific context rules ────────────────────────────────
+    if context.get("is_soroban"):
+        # require_auth-guarded access-control findings
+        if context.get("has_access_control"):
+            if _is_access_control_detector(det_lower):
+                if "require_auth" in combined:
+                    return (
+                        "Access control finding on require_auth-guarded function "
+                        "— Soroban auth model active"
+                    )
+
+        # Checked arithmetic is the Rust default — overflow panics at runtime
+        if "overflow" in det_lower or "underflow" in det_lower:
+            if "checked" in combined or "saturating" in combined:
+                return (
+                    "Arithmetic overflow/underflow finding — Rust uses "
+                    "checked arithmetic by default (panics on overflow)"
+                )
+
+        # Panic findings in functions with explicit require/assert guards
+        if "panic" in det_lower or "unwrap" in det_lower:
+            if "require" in combined or "assert" in combined or "expect" in combined:
+                return (
+                    "Panic/unwrap finding in function with explicit guard — "
+                    "controlled abort path"
                 )
 
     return None
@@ -411,7 +469,10 @@ def run_fp_classification(
             continue
 
         # 2. Static FP rules
-        fp_reason = classify_static_fp(s.detector, s.file, s.reason)
+        fp_reason = classify_static_fp(
+            s.detector, s.file, s.reason,
+            is_soroban=context.get("is_soroban", False),
+        )
         if fp_reason:
             new_dismissed.append(DismissedItem(
                 detector=s.detector, file=s.file, line=s.line,

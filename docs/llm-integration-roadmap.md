@@ -126,12 +126,13 @@ Compare on-chain documentation (whitepaper, README, NatSpec) against actual cont
 ## Architecture When LLM Backends Are Added
 
 ```
-src/audit_core/llm.py  (~100 lines)
-├── configure(backend, model, api_key)
-│     backends: "ollama" | "openai" | "anthropic" | "openrouter"
-├── complete(system, user) → str
-├── complete_json(system, user, schema) → dict
-└── available() → bool
+src/audit_core/llm.py  (~150 lines)
+├── available() → bool
+├── complete(system, user, *, model=None) → str
+├── complete_json(system, user, schema, *, model=None) → dict
+├── model_for_task(task) → str          # per-task model routing
+└── TASK_MODELS: dict[str, str]         # task → OpenRouter model ID
+      backends: "ollama" | "openai" | "anthropic" | "openrouter"
 ```
 
 ### Configuration
@@ -141,10 +142,10 @@ src/audit_core/llm.py  (~100 lines)
 LLM_BACKEND=ollama          # local, free, private (default)
 LLM_MODEL=deepseek-r1:14b   # or qwen2.5-coder:32b
 
-# Or remote
+# Or remote — with per-task model routing
 LLM_BACKEND=openrouter
-LLM_MODEL=deepseek/deepseek-r1
 LLM_API_KEY=sk-or-...
+# LLM_MODEL is optional — each task auto-selects its optimal model
 ```
 
 ### Design Principles
@@ -157,16 +158,18 @@ LLM_API_KEY=sk-or-...
 
 ### Recommended Models by Task
 
-| Task | Model | Reason |
+| Task | OpenRouter Model ID | Reason |
 |---|---|---|
-| Threat hypotheses | DeepSeek R1 | Strong reasoning, low cost |
-| Invariant extraction | DeepSeek R1 | Pattern recognition in code |
-| Triage reasoning | DeepSeek R1 | Chain-of-thought explanations |
-| PoC scaffolding | Claude Sonnet 4 | Best code generation quality |
-| Semgrep rules | DeepSeek V3 | Fast, good at structured output |
-| Report drafts | Claude Sonnet 4 | Natural language quality |
-| Severity calibration | DeepSeek R1 | Consistent reasoning |
-| Spec-drift detection | Gemini 2.5 Pro | Long context for whitepaper + code |
+| Threat hypotheses | `deepseek/deepseek-r1-0528` | Strong reasoning, low cost |
+| Invariant extraction | `deepseek/deepseek-r1-0528` | Pattern recognition in code |
+| Triage reasoning | `deepseek/deepseek-r1-0528` | Chain-of-thought explanations |
+| PoC scaffolding | `anthropic/claude-sonnet-4` | Best code generation quality |
+| Semgrep rules | `deepseek/deepseek-v3.2` | Fast, good at structured output |
+| Report drafts | `anthropic/claude-sonnet-4` | Natural language quality |
+| Severity calibration | `deepseek/deepseek-r1-0528` | Consistent reasoning |
+| Spec-drift detection | `google/gemini-2.5-pro` | Long context for whitepaper + code |
+
+When `LLM_BACKEND=openrouter`, each pipeline task auto-selects the model above via `model_for_task()`.  Override any task with `LLM_MODEL_<TASK>` env vars (e.g. `LLM_MODEL_POC_SCAFFOLDING=anthropic/claude-sonnet-4.5`).  For non-OpenRouter backends, all tasks use the global `LLM_MODEL`.
 
 ### Cost Estimates (per audit, ~20 contracts in scope)
 
@@ -190,6 +193,7 @@ Phase 2:  Invariant extraction + triage reasoning          ✅
 Phase 3:  PoC scaffolding                                 ✅
 Phase 4:  Report drafts + severity calibration            ✅
 Phase 5:  Semgrep rule gen + spec-drift detection         ✅
+Phase 6:  Per-task model routing via OpenRouter             ✅
 ```
 
 Each phase ships independently. No phase depends on a previous one being complete.

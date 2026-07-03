@@ -40,17 +40,17 @@ def _git_recent_changes(repo: Path, months: int = 3) -> list[str]:
 
 
 def _git_contributor_count(repo: Path) -> int:
-    """Count unique contributors via ``git shortlog -sn``."""
+    """Count unique contributors via ``git log --format=%ae``."""
     result = run(
-        ["git", "shortlog", "-sn", "--no-merges", "--", "."],
+        ["git", "log", "--format=%ae", "--no-merges"],
         cwd=repo,
         timeout=30,
     )
     if result.returncode != 0 or not result.stdout:
         return 0
-    return len([
-        line for line in result.stdout.strip().splitlines() if line.strip()
-    ])
+    return len(set(
+        line.strip() for line in result.stdout.strip().splitlines() if line.strip()
+    ))
 
 
 _TODO_PATTERN = re.compile(
@@ -198,6 +198,67 @@ def _find_source_root(repo: Path) -> Path:
     return repo
 
 
+# ── Soroban / Rust source helpers ──────────────────────────────────────────
+
+_RS_SOURCE_DIRS = ("src", "contracts", "crates", "programs")
+
+
+def _find_rs_source_root(repo: Path) -> Path:
+    for d in _RS_SOURCE_DIRS:
+        candidate = repo / d
+        if candidate.is_dir() and any(candidate.rglob("*.rs")):
+            return candidate
+    return repo
+
+
+def _scan_todo_fixme_hack_rs(repo: Path) -> list[str]:
+    """Scan Rust source files for TODO/FIXME/HACK/XXX markers."""
+    hits: list[str] = []
+    source_dirs = list(_RS_SOURCE_DIRS)
+    for d in source_dirs:
+        src = repo / d
+        if not src.is_dir():
+            continue
+        for rs in src.rglob("*.rs"):
+            parts = rs.relative_to(repo).parts
+            if "target" in parts:
+                continue
+            try:
+                text = rs.read_text(errors="replace")
+            except OSError:
+                continue
+            for i, line in enumerate(text.splitlines(), 1):
+                m = _TODO_PATTERN.search(line)
+                if m:
+                    try:
+                        rel = str(rs.relative_to(repo))
+                    except ValueError:
+                        rel = rs.name
+                    hits.append(f"{rel}:{i}: {line.strip()}")
+        break  # only process first found source dir
+    return hits
+
+
+def _collect_rs_sources(repo: Path, *, max_chars: int = 120_000) -> str:
+    """Concatenate in-scope Rust source for the LLM prompt."""
+    source_root = _find_rs_source_root(repo)
+    parts: list[str] = []
+    total = 0
+    for rs in sorted(source_root.rglob("*.rs")):
+        if any(p in rs.parts for p in ("target", "test", "tests")):
+            continue
+        try:
+            text = rs.read_text(errors="replace")
+        except OSError:
+            continue
+        header = f"// ── {rs.relative_to(repo)} ──\n"
+        if total + len(header) + len(text) > max_chars:
+            break
+        parts.append(header + text)
+        total += len(header) + len(text)
+    return "\n\n".join(parts)
+
+
 def _collect_sources(repo: Path, *, max_chars: int = 120_000) -> str:
     """Concatenate in-scope Solidity source for the LLM prompt."""
     source_root = _find_source_root(repo)
@@ -258,20 +319,24 @@ def generate_spec_drift_llm(
     fingerprint: dict,
     *,
     output_dir: Path | None = None,
+    is_soroban: bool = False,
 ) -> list[SpecDriftItem]:
     """Detect spec-drift via LLM by comparing docs against source code.
 
     Returns a list of ``SpecDriftItem`` instances.
     """
-    from audit_core.llm import available, complete_json
+    from audit_core.llm import available, complete_json, model_for_task
 
     if not available():
         _log("LLM backend not available, skipping spec-drift detection")
         return []
 
-    source_text = _collect_sources(repo)
+    source_text = (
+        _collect_rs_sources(repo) if is_soroban else _collect_sources(repo)
+    )
+    lang = "Rust/Soroban" if is_soroban else "Solidity"
     if not source_text:
-        _log("no Solidity sources found for LLM spec-drift detection")
+        _log(f"no {lang} sources found for LLM spec-drift detection")
         return []
 
     doc_text = _collect_docs(repo, sds)
@@ -282,7 +347,7 @@ def generate_spec_drift_llm(
     # ── build user prompt ───────────────────────────────────────────────
     user_parts = [
         f"## Documentation\n\n{doc_text}",
-        f"## Solidity Source\n\n{source_text}",
+        f"## {lang} Source\n\n{source_text}",
     ]
 
     # Include fingerprint summary if available
@@ -296,7 +361,10 @@ def generate_spec_drift_llm(
     user_prompt = "\n\n".join(user_parts)
 
     try:
-        result = complete_json(_SPEC_DRIFT_LLM_SYSTEM, user_prompt)
+        result = complete_json(
+            _SPEC_DRIFT_LLM_SYSTEM, user_prompt,
+            model=model_for_task("spec_drift"),
+        )
     except Exception:
         _log("LLM spec-drift detection failed")
         return []
@@ -349,12 +417,21 @@ def run_doc_recon(
 
     recon = Recon()
 
+    # Detect Soroban
+    framework = fingerprint.get("framework", "")
+    if not framework:
+        framework = scope.get("target", {}).get("framework", "")
+    is_soroban = "soroban" in framework.lower() if framework else False
+
     # ── git history ─────────────────────────────────────────────────────
     has_git = (repo / ".git").is_dir()
     if has_git:
         recent = _git_recent_changes(repo)
         contrib_count = _git_contributor_count(repo)
-        todos = _scan_todo_fixme_hack(repo)
+        todos = (
+            _scan_todo_fixme_hack_rs(repo) if is_soroban
+            else _scan_todo_fixme_hack(repo)
+        )
 
         recon.gitHistory = GitHistory(
             recentChanges=recent,
@@ -389,7 +466,8 @@ def run_doc_recon(
     if llm:
         _log("── 1.6 LLM Spec-Drift Detection ──")
         recon.specDrift = generate_spec_drift_llm(
-            repo, recon.specDriftSources, fingerprint, output_dir=output_dir,
+            repo, recon.specDriftSources, fingerprint,
+            output_dir=output_dir, is_soroban=is_soroban,
         )
 
     # ── bounty program heuristic ────────────────────────────────────────

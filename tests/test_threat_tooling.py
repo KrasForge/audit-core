@@ -12,12 +12,17 @@ import pytest
 from audit_core.models import RiskCluster, ThreatModel
 from audit_core.phases.p2_threat_modeling.threat_tooling import (
     _find_source_root,
+    _find_rs_source_root,
+    _collect_rs_source_files,
+    _collect_soroban_sources,
     build_attack_trees,
     _collect_sources,
     _detect_protocol_types,
     _annotate_defenses,
     _build_boundary_tree,
     generate_hypotheses_llm,
+    run_cargo_audit_check,
+    run_cargo_fuzz_check,
     run_certora_check,
     run_echidna_config,
     run_foundry_invariant_check,
@@ -26,8 +31,10 @@ from audit_core.phases.p2_threat_modeling.threat_tooling import (
     run_ityfuzz_check,
     run_kontrol,
     run_medusa_check,
+    run_proptest_check,
     run_pytm,
     run_scribble,
+    run_stellar_cli_check,
     run_stride_gpt,
     run_threat_tooling,
     run_threatspec,
@@ -1022,3 +1029,683 @@ class TestRunThreatToolingLLM:
         )
         call_args = mock_gen.call_args
         assert call_args[0][1] == fp  # second positional arg is fingerprint
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Soroban support tests
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+# ── _find_rs_source_root ───────────────────────────────────────────────────
+
+
+class TestFindRsSourceRoot:
+    def test_contracts_dir(self, tmp_path):
+        d = tmp_path / "contracts"
+        d.mkdir()
+        (d / "lib.rs").write_text("fn main() {}")
+        assert _find_rs_source_root(tmp_path) == d
+
+    def test_crates_dir(self, tmp_path):
+        d = tmp_path / "crates"
+        d.mkdir()
+        (d / "lib.rs").write_text("fn main() {}")
+        assert _find_rs_source_root(tmp_path) == d
+
+    def test_src_dir(self, tmp_path):
+        d = tmp_path / "src"
+        d.mkdir()
+        (d / "lib.rs").write_text("fn main() {}")
+        assert _find_rs_source_root(tmp_path) == d
+
+    def test_programs_dir(self, tmp_path):
+        d = tmp_path / "programs"
+        d.mkdir()
+        (d / "lib.rs").write_text("fn main() {}")
+        assert _find_rs_source_root(tmp_path) == d
+
+    def test_fallback_to_repo(self, tmp_path):
+        assert _find_rs_source_root(tmp_path) == tmp_path
+
+    def test_priority_order(self, tmp_path):
+        """contracts/ should beat src/ due to ordering."""
+        for d in ("contracts", "src"):
+            p = tmp_path / d
+            p.mkdir()
+            (p / "lib.rs").write_text("fn main() {}")
+        assert _find_rs_source_root(tmp_path) == tmp_path / "contracts"
+
+
+# ── _collect_rs_source_files ───────────────────────────────────────────────
+
+
+class TestCollectRsSourceFiles:
+    def test_collects_rs(self, tmp_path):
+        (tmp_path / "lib.rs").write_text("fn main() {}")
+        (tmp_path / "util.rs").write_text("pub fn util() {}")
+        result = _collect_rs_source_files(tmp_path)
+        assert len(result) == 2
+
+    def test_excludes_target_dir(self, tmp_path):
+        target = tmp_path / "target" / "debug"
+        target.mkdir(parents=True)
+        (target / "build.rs").write_text("")
+        (tmp_path / "lib.rs").write_text("fn main() {}")
+        result = _collect_rs_source_files(tmp_path)
+        assert len(result) == 1
+        assert result[0].name == "lib.rs"
+
+    def test_empty_dir(self, tmp_path):
+        assert _collect_rs_source_files(tmp_path) == []
+
+    def test_nested_rs(self, tmp_path):
+        sub = tmp_path / "token"
+        sub.mkdir()
+        (sub / "lib.rs").write_text("")
+        result = _collect_rs_source_files(tmp_path)
+        assert len(result) == 1
+
+
+# ── run_cargo_fuzz_check ───────────────────────────────────────────────────
+
+
+class TestRunCargoFuzzCheck:
+    def test_no_fuzz_config(self, tmp_path):
+        out = tmp_path / "out"
+        out.mkdir()
+        assert run_cargo_fuzz_check(tmp_path, out) is None
+
+    def test_fuzz_dir_detected(self, tmp_path):
+        out = tmp_path / "out"
+        out.mkdir()
+        fuzz = tmp_path / "fuzz"
+        fuzz.mkdir()
+        (fuzz / "fuzz_target.rs").write_text("fuzz_target!(|data| {})")
+        result = run_cargo_fuzz_check(tmp_path, out)
+        assert result == "cargo-fuzz"
+
+    def test_cargo_toml_cargo_fuzz(self, tmp_path):
+        out = tmp_path / "out"
+        out.mkdir()
+        (tmp_path / "Cargo.toml").write_text('[dependencies]\ncargo-fuzz = "0.1"')
+        result = run_cargo_fuzz_check(tmp_path, out)
+        assert result == "cargo-fuzz"
+
+    def test_cargo_toml_libfuzzer(self, tmp_path):
+        out = tmp_path / "out"
+        out.mkdir()
+        (tmp_path / "Cargo.toml").write_text('[dependencies]\nlibfuzzer-sys = "0.4"')
+        # libfuzzer not in text, but "libfuzzer" IS
+        # Actually "libfuzzer" is in "libfuzzer-sys"
+        result = run_cargo_fuzz_check(tmp_path, out)
+        assert result == "cargo-fuzz"
+
+    def test_saves_raw(self, tmp_path):
+        out = tmp_path / "out"
+        out.mkdir()
+        fuzz = tmp_path / "fuzz"
+        fuzz.mkdir()
+        (fuzz / "target.rs").write_text("")
+        run_cargo_fuzz_check(tmp_path, out)
+        assert (out / "raw" / "cargo-fuzz.txt").exists()
+
+
+# ── run_proptest_check ─────────────────────────────────────────────────────
+
+
+class TestRunProptestCheck:
+    def test_no_proptest(self, tmp_path):
+        out = tmp_path / "out"
+        out.mkdir()
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "lib.rs").write_text("fn main() {}")
+        assert run_proptest_check(tmp_path, out) is None
+
+    def test_proptest_macro_detected(self, tmp_path):
+        out = tmp_path / "out"
+        out.mkdir()
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "lib.rs").write_text("proptest! { fn test_stuff(val in 0..100u64) {} }")
+        result = run_proptest_check(tmp_path, out)
+        assert result == "proptest"
+
+    def test_use_proptest_detected(self, tmp_path):
+        out = tmp_path / "out"
+        out.mkdir()
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "lib.rs").write_text("use proptest::prelude::*;")
+        result = run_proptest_check(tmp_path, out)
+        assert result == "proptest"
+
+    def test_saves_raw(self, tmp_path):
+        out = tmp_path / "out"
+        out.mkdir()
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "lib.rs").write_text("use proptest::prelude::*;")
+        run_proptest_check(tmp_path, out)
+        assert (out / "raw" / "proptest.txt").exists()
+
+
+# ── run_cargo_audit_check ─────────────────────────────────────────────────
+
+
+class TestRunCargoAuditCheck:
+    @patch(f"{MOD}.which", return_value=None)
+    def test_no_cargo(self, mock_which, tmp_path):
+        out = tmp_path / "out"
+        out.mkdir()
+        assert run_cargo_audit_check(tmp_path, out) is None
+
+    @patch(f"{MOD}.which", side_effect=lambda x: "/usr/bin/cargo" if x == "cargo" else None)
+    def test_no_lock_file(self, mock_which, tmp_path):
+        out = tmp_path / "out"
+        out.mkdir()
+        assert run_cargo_audit_check(tmp_path, out) is None
+
+    @patch(f"{MOD}.which", side_effect=lambda x: "/usr/bin/cargo-audit" if x == "cargo-audit" else None)
+    def test_with_lock_file(self, mock_which, tmp_path):
+        out = tmp_path / "out"
+        out.mkdir()
+        (tmp_path / "Cargo.lock").write_text("")
+        result = run_cargo_audit_check(tmp_path, out)
+        assert result == "cargo-audit"
+
+    @patch(f"{MOD}.which", side_effect=lambda x: "/usr/bin/cargo" if x == "cargo" else None)
+    def test_cargo_fallback(self, mock_which, tmp_path):
+        out = tmp_path / "out"
+        out.mkdir()
+        (tmp_path / "Cargo.lock").write_text("")
+        result = run_cargo_audit_check(tmp_path, out)
+        assert result == "cargo-audit"
+
+    @patch(f"{MOD}.which", side_effect=lambda x: "/usr/bin/cargo-audit" if x == "cargo-audit" else None)
+    def test_saves_raw(self, mock_which, tmp_path):
+        out = tmp_path / "out"
+        out.mkdir()
+        (tmp_path / "Cargo.lock").write_text("")
+        run_cargo_audit_check(tmp_path, out)
+        assert (out / "raw" / "cargo-audit.txt").exists()
+
+
+# ── run_stellar_cli_check ─────────────────────────────────────────────────
+
+
+class TestRunStellarCliCheck:
+    @patch(f"{MOD}.which", return_value=None)
+    def test_no_cli(self, mock_which, tmp_path):
+        out = tmp_path / "out"
+        out.mkdir()
+        assert run_stellar_cli_check(tmp_path, out) is None
+
+    @patch(f"{MOD}.which", side_effect=lambda x: "/usr/bin/stellar" if x == "stellar" else None)
+    def test_no_soroban_markers(self, mock_which, tmp_path):
+        out = tmp_path / "out"
+        out.mkdir()
+        assert run_stellar_cli_check(tmp_path, out) is None
+
+    @patch(f"{MOD}.which", side_effect=lambda x: "/usr/bin/stellar" if x == "stellar" else None)
+    def test_with_cargo_toml(self, mock_which, tmp_path):
+        out = tmp_path / "out"
+        out.mkdir()
+        (tmp_path / "Cargo.toml").write_text('[package]\nname = "my-token"')
+        result = run_stellar_cli_check(tmp_path, out)
+        assert result == "stellar-cli"
+
+    @patch(f"{MOD}.which", side_effect=lambda x: "/usr/bin/soroban" if x == "soroban" else None)
+    def test_soroban_cli_fallback(self, mock_which, tmp_path):
+        out = tmp_path / "out"
+        out.mkdir()
+        (tmp_path / "Cargo.toml").write_text("")
+        result = run_stellar_cli_check(tmp_path, out)
+        assert result == "stellar-cli"
+
+    @patch(f"{MOD}.which", side_effect=lambda x: "/usr/bin/stellar" if x == "stellar" else None)
+    def test_saves_raw(self, mock_which, tmp_path):
+        out = tmp_path / "out"
+        out.mkdir()
+        (tmp_path / "Cargo.toml").write_text("")
+        run_stellar_cli_check(tmp_path, out)
+        assert (out / "raw" / "stellar-cli.txt").exists()
+
+    @patch(f"{MOD}.which", side_effect=lambda x: "/usr/bin/stellar" if x == "stellar" else None)
+    def test_wasm_file_marker(self, mock_which, tmp_path):
+        out = tmp_path / "out"
+        out.mkdir()
+        (tmp_path / "contract.wasm").write_text("")
+        result = run_stellar_cli_check(tmp_path, out)
+        assert result == "stellar-cli"
+
+
+# ── Soroban attack tree templates ──────────────────────────────────────────
+
+
+class TestSorobanAttackTrees:
+    def test_soroban_auth_bypass_tree(self):
+        fp = {"framework": "soroban"}
+        trees = build_attack_trees(fp, {})
+        ids = [t.id for t in trees]
+        assert "soroban-auth-bypass" in ids
+
+    def test_soroban_cross_contract_tree(self):
+        fp = {"framework": "soroban"}
+        trees = build_attack_trees(fp, {})
+        ids = [t.id for t in trees]
+        assert "soroban-cross-contract-exploit" in ids
+
+    def test_soroban_ttl_tree(self):
+        fp = {"framework": "soroban"}
+        trees = build_attack_trees(fp, {})
+        ids = [t.id for t in trees]
+        assert "soroban-ttl-exploit" in ids
+
+    def test_soroban_resource_tree(self):
+        fp = {"framework": "soroban"}
+        trees = build_attack_trees(fp, {})
+        ids = [t.id for t in trees]
+        assert "soroban-resource-exhaustion" in ids
+
+    def test_soroban_upgrade_tree_with_upgrade_model(self):
+        fp = {"framework": "soroban", "upgradeModel": "wasm"}
+        trees = build_attack_trees(fp, {})
+        ids = [t.id for t in trees]
+        assert "soroban-wasm-upgrade-exploit" in ids
+
+    def test_soroban_no_upgrade_tree_without_model(self):
+        fp = {"framework": "soroban"}
+        trees = build_attack_trees(fp, {})
+        ids = [t.id for t in trees]
+        assert "soroban-wasm-upgrade-exploit" not in ids
+
+    def test_soroban_upgrade_from_category(self):
+        fp = {"framework": "soroban", "category": "wasm upgrade"}
+        trees = build_attack_trees(fp, {})
+        ids = [t.id for t in trees]
+        assert "soroban-wasm-upgrade-exploit" in ids
+
+    def test_soroban_all_base_trees(self):
+        """Soroban should always get auth, cross-contract, storage, resource."""
+        fp = {"framework": "soroban"}
+        trees = build_attack_trees(fp, {})
+        ids = set(t.id for t in trees)
+        expected = {
+            "soroban-auth-bypass",
+            "soroban-cross-contract-exploit",
+            "soroban-ttl-exploit",
+            "soroban-resource-exhaustion",
+        }
+        assert expected <= ids
+
+    def test_soroban_tree_children(self):
+        fp = {"framework": "soroban"}
+        trees = build_attack_trees(fp, {})
+        auth_tree = [t for t in trees if t.id == "soroban-auth-bypass"][0]
+        assert len(auth_tree.root.children) >= 5
+        assert auth_tree.root.type == "OR"
+
+    def test_soroban_tree_serializable(self):
+        fp = {"framework": "soroban", "upgradeModel": "wasm"}
+        trees = build_attack_trees(fp, {})
+        from dataclasses import asdict
+        for tree in trees:
+            d = asdict(tree)
+            j = json.dumps(d)
+            loaded = json.loads(j)
+            assert "root" in loaded
+
+    def test_soroban_with_bridge_category(self):
+        """Soroban bridge should get both Soroban trees and bridge tree."""
+        fp = {"framework": "soroban", "category": "bridge"}
+        trees = build_attack_trees(fp, {})
+        ids = [t.id for t in trees]
+        assert "bridge-exploit" in ids
+        assert "soroban-auth-bypass" in ids
+
+    def test_soroban_defense_annotation(self):
+        fp = {"framework": "soroban"}
+        tm = {"trustBoundaries": [
+            {"name": "require_auth admin check authorization",
+             "validation": "require_auth enforced on all admin functions"},
+        ]}
+        trees = build_attack_trees(fp, tm)
+        auth_tree = [t for t in trees if t.id == "soroban-auth-bypass"][0]
+        # Check that at least one leaf is mitigated
+        mitigated = [c for c in auth_tree.root.children if c.mitigated]
+        assert len(mitigated) >= 1
+
+
+# ── Soroban _detect_protocol_types ─────────────────────────────────────────
+
+
+class TestDetectProtocolTypesSoroban:
+    def test_soroban_base_types(self):
+        fp = {"framework": "soroban"}
+        result = _detect_protocol_types(fp, [], [])
+        assert "soroban-auth" in result
+        assert "soroban-storage" in result
+        assert "soroban-cross-contract" in result
+        assert "soroban-resource" in result
+
+    def test_soroban_no_upgrade_by_default(self):
+        fp = {"framework": "soroban"}
+        result = _detect_protocol_types(fp, [], [])
+        assert "soroban-upgrade" not in result
+
+    def test_soroban_upgrade_with_model(self):
+        fp = {"framework": "soroban", "upgradeModel": "wasm"}
+        result = _detect_protocol_types(fp, [], [])
+        assert "soroban-upgrade" in result
+
+    def test_soroban_upgrade_from_category(self):
+        fp = {"framework": "soroban", "category": "wasm-upgrade"}
+        result = _detect_protocol_types(fp, [], [])
+        assert "soroban-upgrade" in result
+
+    def test_soroban_with_vault_category(self):
+        fp = {"framework": "soroban", "category": "vault"}
+        result = _detect_protocol_types(fp, [], [])
+        assert "vault" in result
+        assert "soroban-auth" in result
+
+    def test_soroban_with_lending(self):
+        fp = {"framework": "soroban", "category": "lending"}
+        result = _detect_protocol_types(fp, [], [])
+        assert "lending" in result
+        assert "soroban-auth" in result
+
+    def test_non_soroban_no_soroban_types(self):
+        fp = {"category": "vault"}
+        result = _detect_protocol_types(fp, [], [])
+        assert "soroban-auth" not in result
+        assert "vault" in result
+
+    def test_soroban_sorted(self):
+        fp = {"framework": "soroban"}
+        result = _detect_protocol_types(fp, [], [])
+        assert result == sorted(result)
+
+
+# ── _collect_soroban_sources ───────────────────────────────────────────────
+
+
+class TestCollectSorobanSources:
+    def test_collects_rs_files(self, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "lib.rs").write_text("pub fn transfer() {}")
+        result = _collect_soroban_sources(tmp_path)
+        assert "pub fn transfer" in result
+
+    def test_skips_target_dir(self, tmp_path):
+        target = tmp_path / "target" / "debug"
+        target.mkdir(parents=True)
+        (target / "build.rs").write_text("build stuff")
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "lib.rs").write_text("pub fn transfer() {}")
+        result = _collect_soroban_sources(tmp_path)
+        assert "build stuff" not in result
+        assert "pub fn transfer" in result
+
+    def test_strips_test_modules(self, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "lib.rs").write_text(
+            "pub fn transfer() {}\n\n"
+            "#[cfg(test)]\nmod tests {\n  fn test_it() {}\n}\n"
+        )
+        result = _collect_soroban_sources(tmp_path)
+        assert "pub fn transfer" in result
+        assert "test_it" not in result
+
+    def test_empty_repo(self, tmp_path):
+        result = _collect_soroban_sources(tmp_path)
+        assert result == ""
+
+    def test_respects_max_chars(self, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Big.rs").write_text("x" * 200)
+        result = _collect_soroban_sources(tmp_path, max_chars=100)
+        assert len(result) <= 300  # header + some truncation logic
+
+
+# ── orchestrator Soroban dispatch ──────────────────────────────────────────
+
+
+class TestRunThreatToolingSoroban:
+    def test_soroban_attack_trees(self, tmp_path):
+        fp = {"framework": "soroban"}
+        result = run_threat_tooling(
+            tmp_path, {}, {}, output_dir=tmp_path, skip_tools=True, fingerprint=fp,
+        )
+        ids = [t.id for t in result.attackTrees]
+        assert "soroban-auth-bypass" in ids
+        assert "soroban-cross-contract-exploit" in ids
+        assert "soroban-ttl-exploit" in ids
+        assert "soroban-resource-exhaustion" in ids
+
+    def test_soroban_skip_solidity_tools(self, tmp_path):
+        """When framework=soroban and skip_tools=False, Solidity tools
+        should NOT be called (they would fail on Rust repos anyway)."""
+        fp = {"framework": "soroban"}
+        with patch(f"{MOD}.run_scribble") as mock_scribble, \
+             patch(f"{MOD}.run_echidna_config") as mock_echidna, \
+             patch(f"{MOD}.run_certora_check") as mock_certora, \
+             patch(f"{MOD}.run_foundry_invariant_check") as mock_foundry, \
+             patch(f"{MOD}.run_horus") as mock_horus, \
+             patch(f"{MOD}.run_halmos") as mock_halmos, \
+             patch(f"{MOD}.run_kontrol") as mock_kontrol, \
+             patch(f"{MOD}.run_medusa_check") as mock_medusa, \
+             patch(f"{MOD}.run_ityfuzz_check") as mock_ityfuzz, \
+             patch(f"{MOD}.run_threagile", return_value=[]), \
+             patch(f"{MOD}.run_pytm", return_value=None), \
+             patch(f"{MOD}.run_threatspec", return_value=None), \
+             patch(f"{MOD}.run_stride_gpt", return_value=[]), \
+             patch(f"{MOD}.run_cargo_fuzz_check", return_value=None), \
+             patch(f"{MOD}.run_proptest_check", return_value=None), \
+             patch(f"{MOD}.run_cargo_audit_check", return_value=None), \
+             patch(f"{MOD}.run_stellar_cli_check", return_value=None):
+            run_threat_tooling(
+                tmp_path, {}, {}, output_dir=tmp_path, skip_tools=False, fingerprint=fp,
+            )
+            mock_scribble.assert_not_called()
+            mock_echidna.assert_not_called()
+            mock_certora.assert_not_called()
+            mock_foundry.assert_not_called()
+            mock_horus.assert_not_called()
+            mock_halmos.assert_not_called()
+            mock_kontrol.assert_not_called()
+            mock_medusa.assert_not_called()
+            mock_ityfuzz.assert_not_called()
+
+    def test_soroban_runs_soroban_tools(self, tmp_path):
+        """When framework=soroban, Soroban tools should be invoked."""
+        fp = {"framework": "soroban"}
+        with patch(f"{MOD}.run_threagile", return_value=[]), \
+             patch(f"{MOD}.run_pytm", return_value=None), \
+             patch(f"{MOD}.run_threatspec", return_value=None), \
+             patch(f"{MOD}.run_stride_gpt", return_value=[]), \
+             patch(f"{MOD}.run_cargo_fuzz_check", return_value=None) as mock_fuzz, \
+             patch(f"{MOD}.run_proptest_check", return_value=None) as mock_proptest, \
+             patch(f"{MOD}.run_cargo_audit_check", return_value=None) as mock_audit, \
+             patch(f"{MOD}.run_stellar_cli_check", return_value=None) as mock_stellar:
+            run_threat_tooling(
+                tmp_path, {}, {}, output_dir=tmp_path, skip_tools=False, fingerprint=fp,
+            )
+            mock_fuzz.assert_called_once()
+            mock_proptest.assert_called_once()
+            mock_audit.assert_called_once()
+            mock_stellar.assert_called_once()
+
+    def test_soroban_still_runs_agnostic_tools(self, tmp_path):
+        """Framework-agnostic tools (threagile, pytm, etc.) still run."""
+        fp = {"framework": "soroban"}
+        with patch(f"{MOD}.run_threagile", return_value=[]) as mock_threagile, \
+             patch(f"{MOD}.run_pytm", return_value=None) as mock_pytm, \
+             patch(f"{MOD}.run_threatspec", return_value=None) as mock_threatspec, \
+             patch(f"{MOD}.run_stride_gpt", return_value=[]) as mock_stride, \
+             patch(f"{MOD}.run_cargo_fuzz_check", return_value=None), \
+             patch(f"{MOD}.run_proptest_check", return_value=None), \
+             patch(f"{MOD}.run_cargo_audit_check", return_value=None), \
+             patch(f"{MOD}.run_stellar_cli_check", return_value=None):
+            run_threat_tooling(
+                tmp_path, {}, {}, output_dir=tmp_path, skip_tools=False, fingerprint=fp,
+            )
+            mock_threagile.assert_called_once()
+            mock_pytm.assert_called_once()
+            mock_threatspec.assert_called_once()
+            mock_stride.assert_called_once()
+
+    def test_soroban_serializable(self, tmp_path):
+        fp = {"framework": "soroban", "upgradeModel": "wasm"}
+        result = run_threat_tooling(
+            tmp_path, {}, {}, output_dir=tmp_path, skip_tools=True, fingerprint=fp,
+        )
+        d = result.to_dict()
+        assert "attackTrees" in d
+        assert len(d["attackTrees"]) >= 4  # auth, cross-contract, storage, resource
+
+    def test_soroban_preserves_existing(self, tmp_path):
+        fp = {"framework": "soroban"}
+        existing_tm = {
+            "trustBoundaries": [{"name": "admin", "riskLevel": "high"}],
+            "hypotheses": [{"hypothesis": "Existing"}],
+        }
+        result = run_threat_tooling(
+            tmp_path, {}, existing_tm, output_dir=tmp_path, skip_tools=True, fingerprint=fp,
+        )
+        assert result.trustBoundaries == [{"name": "admin", "riskLevel": "high"}]
+        assert any(
+            (h.get("hypothesis") if isinstance(h, dict) else getattr(h, "hypothesis", ""))
+            == "Existing"
+            for h in result.hypotheses
+        )
+
+
+# ── Soroban LLM hypothesis dispatch ───────────────────────────────────────
+
+
+class TestGenerateHypothesesLLMSoroban:
+    @patch("audit_core.llm.available", return_value=True)
+    def test_no_rs_sources(self, mock_avail, tmp_path):
+        result = generate_hypotheses_llm(
+            tmp_path, {}, [], [], framework="soroban",
+        )
+        assert result == []
+
+    @patch("audit_core.llm.complete_json", return_value=[
+        {"hypothesis": "Missing require_auth on transfer",
+         "riskCluster": "authorization",
+         "testStrategy": "manual-review"},
+    ])
+    @patch("audit_core.llm.available", return_value=True)
+    def test_generates_soroban_hypotheses(self, mock_avail, mock_complete, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "lib.rs").write_text("pub fn transfer(env: Env) {}")
+        result = generate_hypotheses_llm(
+            tmp_path, {"framework": "soroban"}, [], [],
+            output_dir=tmp_path, framework="soroban",
+        )
+        assert len(result) == 1
+        assert result[0].hypothesis == "Missing require_auth on transfer"
+        assert result[0].riskCluster == "authorization"
+
+    @patch("audit_core.llm.complete_json", return_value=[
+        {"hypothesis": "TTL drift", "riskCluster": "storage", "testStrategy": "unit-test"},
+    ])
+    @patch("audit_core.llm.available", return_value=True)
+    def test_uses_soroban_system_prompt(self, mock_avail, mock_complete, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "lib.rs").write_text("pub fn extend_ttl(env: Env) {}")
+        generate_hypotheses_llm(
+            tmp_path, {}, [], [], output_dir=tmp_path, framework="soroban",
+        )
+        # Verify the system prompt passed to complete_json mentions Soroban
+        call_args = mock_complete.call_args
+        system_prompt = call_args[0][0]
+        assert "Soroban" in system_prompt
+
+    @patch("audit_core.llm.complete_json", return_value=[
+        {"hypothesis": "H1", "riskCluster": "a", "testStrategy": "fuzz"},
+    ])
+    @patch("audit_core.llm.available", return_value=True)
+    def test_soroban_source_label(self, mock_avail, mock_complete, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "lib.rs").write_text("pub fn init(env: Env) {}")
+        generate_hypotheses_llm(
+            tmp_path, {}, [], [], output_dir=tmp_path, framework="soroban",
+        )
+        call_args = mock_complete.call_args
+        user_prompt = call_args[0][1]
+        assert "Rust / Soroban Source" in user_prompt
+
+    @patch("audit_core.llm.complete_json", return_value=[
+        {"hypothesis": "H1", "riskCluster": "a", "testStrategy": "fuzz"},
+    ])
+    @patch("audit_core.llm.available", return_value=True)
+    def test_solidity_source_label_default(self, mock_avail, mock_complete, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Vault.sol").write_text("contract Vault {}")
+        generate_hypotheses_llm(
+            tmp_path, {}, [], [], output_dir=tmp_path, framework="",
+        )
+        call_args = mock_complete.call_args
+        user_prompt = call_args[0][1]
+        assert "Solidity Source" in user_prompt
+
+
+# ── Soroban LLM via orchestrator ──────────────────────────────────────────
+
+
+class TestRunThreatToolingSorobanLLM:
+    @patch(f"{LLM_MOD}.generate_hypotheses_llm", return_value=[])
+    def test_soroban_llm_passes_framework(self, mock_gen, tmp_path):
+        fp = {"framework": "soroban"}
+        run_threat_tooling(
+            tmp_path, {}, {}, output_dir=tmp_path, skip_tools=True, llm=True,
+            fingerprint=fp,
+        )
+        mock_gen.assert_called_once()
+        call_kwargs = mock_gen.call_args[1]
+        assert call_kwargs.get("framework") == "soroban"
+
+    @patch(f"{LLM_MOD}.generate_hypotheses_llm", return_value=[])
+    def test_solidity_llm_passes_empty_framework(self, mock_gen, tmp_path):
+        fp = {"category": "vault"}
+        run_threat_tooling(
+            tmp_path, {}, {}, output_dir=tmp_path, skip_tools=True, llm=True,
+            fingerprint=fp,
+        )
+        mock_gen.assert_called_once()
+        call_kwargs = mock_gen.call_args[1]
+        assert call_kwargs.get("framework") == ""
+
+    @patch(f"{LLM_MOD}.generate_hypotheses_llm")
+    def test_soroban_llm_hypotheses_merged(self, mock_gen, tmp_path):
+        from audit_core.models import Hypothesis
+        mock_gen.return_value = [
+            Hypothesis(
+                hypothesis="Missing require_auth",
+                riskCluster="authorization",
+                testStrategy="manual-review",
+            ),
+        ]
+        fp = {"framework": "soroban"}
+        result = run_threat_tooling(
+            tmp_path, {}, {}, output_dir=tmp_path, skip_tools=True, llm=True,
+            fingerprint=fp,
+        )
+        hyps = result.hypotheses
+        assert any(
+            (h.hypothesis if hasattr(h, "hypothesis") else h.get("hypothesis"))
+            == "Missing require_auth"
+            for h in hyps
+        )

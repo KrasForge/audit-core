@@ -10,8 +10,11 @@ and appends ``runs[]`` entries to ``static-analysis.json``.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+from collections import Counter
+from math import log2
 from pathlib import Path
 
 from audit_core.models import (
@@ -331,7 +334,11 @@ def run_panoramix(
 # ── orchestrator ───────────────────────────────────────────────────────────
 
 #: Tools that can be skipped via --skip-tools
-TOOL_NAMES = ("heimdall", "mythril", "panoramix", "evm-cfg-builder", "ethersolve")
+TOOL_NAMES = ("heimdall", "mythril", "panoramix", "evm-cfg-builder", "ethersolve",
+              "whatsabi", "evmole", "ethpector", "opcode-frequency",
+              "bytecode-similarity", "create2-metamorphic",
+              "dispatcher-topology", "transient-storage", "jumpdest-dead-code",
+              "bytecode-upgrade-diff", "function-gas")
 
 
 # ── evm-cfg-builder ──────────────────────────────────────────────────────
@@ -460,6 +467,1864 @@ def run_ethersolve(
     )
 
 
+# ── whatsabi ────────────────────────────────────────────────────────────────
+
+_WHATSABI_PROXY_RE = re.compile(
+    r'"(?:isProxy|proxied)":\s*true',
+    re.IGNORECASE,
+)
+
+
+def _parse_whatsabi_output(raw: str, label: str) -> list[StaticAnalysisFinding]:
+    """Parse whatsabi JSON output for proxy patterns and selector mismatches."""
+    findings: list[StaticAnalysisFinding] = []
+
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, ValueError):
+        # Fall back to regex scanning if JSON parse fails
+        if _WHATSABI_PROXY_RE.search(raw):
+            findings.append(StaticAnalysisFinding(
+                detector="whatsabi-proxy",
+                severity="Informational",
+                file=label,
+                line=0,
+                description=f"Proxy pattern detected in bytecode for {label}",
+                confidence="High",
+            ))
+        return findings
+
+    # Proxy detection
+    if data.get("isProxy") or data.get("proxied"):
+        findings.append(StaticAnalysisFinding(
+            detector="whatsabi-proxy",
+            severity="Informational",
+            file=label,
+            line=0,
+            description=f"Proxy contract detected: {label}",
+            confidence="High",
+        ))
+
+    # Selectors with no resolved name indicate unverified/custom functions
+    selectors = data.get("selectors", data.get("abi", []))
+    unresolved = 0
+    if isinstance(selectors, list):
+        for entry in selectors:
+            if isinstance(entry, str) and len(entry) == 10:
+                # Raw selector without resolved name
+                unresolved += 1
+            elif isinstance(entry, dict) and not entry.get("name"):
+                unresolved += 1
+    if unresolved > 0:
+        findings.append(StaticAnalysisFinding(
+            detector="whatsabi-unresolved-selectors",
+            severity="Informational",
+            file=label,
+            line=0,
+            description=(
+                f"{unresolved} unresolved function selector(s) in {label} — "
+                "may indicate custom or obfuscated functions"
+            ),
+            confidence="Medium",
+        ))
+
+    return findings
+
+
+def run_whatsabi(
+    bytecodes: list[dict],
+    repo: Path,
+    *,
+    output_dir: Path | None = None,
+) -> StaticAnalysisRun:
+    """Run ``whatsabi`` via npx to extract ABIs from unverified bytecode."""
+    all_findings: list[StaticAnalysisFinding] = []
+
+    for target in bytecodes:
+        label = target["label"]
+        bc = _clean_hex(target["bytecode"])
+        if not bc:
+            continue
+
+        hex_bc = bc if bc.startswith("0x") else f"0x{bc}"
+        cmd = ["npx", "--yes", "@shazow/whatsabi", hex_bc]
+        _log(f"whatsabi {label}")
+        result = run(cmd, cwd=repo, timeout=60)
+
+        combined = (result.stdout or "") + "\n" + (result.stderr or "")
+        safe_label = re.sub(r"[^a-zA-Z0-9_-]", "_", label)
+        save_raw(output_dir, f"whatsabi-{safe_label}", combined)
+
+        all_findings.extend(_parse_whatsabi_output(result.stdout or "", label))
+
+    _log(f"whatsabi: {len(all_findings)} findings across {len(bytecodes)} targets")
+
+    return StaticAnalysisRun(
+        tool="whatsabi",
+        command="npx @shazow/whatsabi <bytecode>",
+        pathFilters=[],
+        findings=all_findings,
+    )
+
+
+# ── evmole ──────────────────────────────────────────────────────────────────
+
+
+def _parse_evmole_output(raw: str, label: str) -> list[StaticAnalysisFinding]:
+    """Parse evmole output for function selectors and mutability."""
+    findings: list[StaticAnalysisFinding] = []
+
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, ValueError):
+        data = None
+
+    payable_count = 0
+    total_selectors = 0
+
+    if isinstance(data, dict):
+        selectors = data.get("selectors", [])
+        mutability = data.get("mutability", {})
+        total_selectors = len(selectors)
+        for sel in selectors:
+            sel_hex = sel if isinstance(sel, str) else sel.get("selector", "")
+            mut = mutability.get(sel_hex, "")
+            if mut == "payable":
+                payable_count += 1
+    elif isinstance(data, list):
+        total_selectors = len(data)
+        for entry in data:
+            if isinstance(entry, dict) and entry.get("mutability") == "payable":
+                payable_count += 1
+    else:
+        lines = [ln.strip() for ln in raw.strip().splitlines() if ln.strip()]
+        total_selectors = len(lines)
+        for line in lines:
+            if "payable" in line.lower():
+                payable_count += 1
+
+    if total_selectors > 0:
+        findings.append(StaticAnalysisFinding(
+            detector="evmole-selectors",
+            severity="Informational",
+            file=label,
+            line=0,
+            description=f"{total_selectors} function selector(s) extracted from bytecode",
+            confidence="High",
+        ))
+
+    if payable_count > 0:
+        findings.append(StaticAnalysisFinding(
+            detector="evmole-payable",
+            severity="Low",
+            file=label,
+            line=0,
+            description=(
+                f"{payable_count} payable function(s) detected — "
+                "review ETH handling logic"
+            ),
+            confidence="High",
+        ))
+
+    return findings
+
+
+def run_evmole(
+    bytecodes: list[dict],
+    repo: Path,
+    *,
+    output_dir: Path | None = None,
+) -> StaticAnalysisRun:
+    """Run ``evmole`` to extract selectors, arg types and mutability."""
+    all_findings: list[StaticAnalysisFinding] = []
+
+    for target in bytecodes:
+        label = target["label"]
+        bc = _clean_hex(target["bytecode"])
+        if not bc:
+            continue
+
+        hex_bc = bc if bc.startswith("0x") else f"0x{bc}"
+        cmd = ["evmole", "-c", hex_bc, "--format", "json"]
+        _log(f"evmole {label}")
+        result = run(cmd, cwd=repo, timeout=60)
+
+        combined = (result.stdout or "") + "\n" + (result.stderr or "")
+        safe_label = re.sub(r"[^a-zA-Z0-9_-]", "_", label)
+        save_raw(output_dir, f"evmole-{safe_label}", combined)
+
+        all_findings.extend(_parse_evmole_output(result.stdout or "", label))
+
+    _log(f"evmole: {len(all_findings)} findings across {len(bytecodes)} targets")
+
+    return StaticAnalysisRun(
+        tool="evmole",
+        command="evmole -c <bytecode> --format json",
+        pathFilters=[],
+        findings=all_findings,
+    )
+
+
+# ── ethpector ───────────────────────────────────────────────────────────────
+
+
+def _parse_ethpector_output(raw: str, label: str) -> list[StaticAnalysisFinding]:
+    """Parse ethpector JSON output for classification and proxy patterns."""
+    findings: list[StaticAnalysisFinding] = []
+
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, ValueError):
+        return findings
+
+    # Contract classification
+    classification = data.get("classification", data.get("type", ""))
+    if classification:
+        findings.append(StaticAnalysisFinding(
+            detector="ethpector-classification",
+            severity="Informational",
+            file=label,
+            line=0,
+            description=f"Contract classified as: {classification}",
+            confidence="High",
+        ))
+
+    # Proxy detection
+    proxy_info = data.get("proxy", data.get("isProxy", False))
+    if proxy_info:
+        impl = ""
+        if isinstance(proxy_info, dict):
+            impl = proxy_info.get("implementation", "")
+        desc = f"Proxy contract detected in {label}"
+        if impl:
+            desc += f" — implementation: {impl}"
+        findings.append(StaticAnalysisFinding(
+            detector="ethpector-proxy",
+            severity="Medium",
+            file=label,
+            line=0,
+            description=desc,
+            confidence="High",
+        ))
+
+    # Sender constraints (access control)
+    constraints = data.get("senderConstraints", data.get("access_control", []))
+    if constraints:
+        count = len(constraints) if isinstance(constraints, list) else 1
+        findings.append(StaticAnalysisFinding(
+            detector="ethpector-access-control",
+            severity="Informational",
+            file=label,
+            line=0,
+            description=(
+                f"{count} sender constraint(s) / access control check(s) detected"
+            ),
+            confidence="Medium",
+        ))
+
+    # Storage slots
+    storage = data.get("storage", data.get("storageLayout", []))
+    if storage:
+        count = len(storage) if isinstance(storage, list) else 1
+        findings.append(StaticAnalysisFinding(
+            detector="ethpector-storage",
+            severity="Informational",
+            file=label,
+            line=0,
+            description=f"{count} storage slot(s) inferred from bytecode",
+            confidence="Medium",
+        ))
+
+    return findings
+
+
+def run_ethpector(
+    bytecodes: list[dict],
+    repo: Path,
+    *,
+    output_dir: Path | None = None,
+) -> StaticAnalysisRun:
+    """Run ``ethpector`` for contract classification from bytecode."""
+    all_findings: list[StaticAnalysisFinding] = []
+
+    for target in bytecodes:
+        label = target["label"]
+        bc = _clean_hex(target["bytecode"])
+        if not bc:
+            continue
+
+        hex_bc = bc if bc.startswith("0x") else f"0x{bc}"
+        cmd = ["ethpector", "--bytecode", hex_bc, "-o", "json"]
+        _log(f"ethpector {label}")
+        result = run(cmd, cwd=repo, timeout=120)
+
+        combined = (result.stdout or "") + "\n" + (result.stderr or "")
+        safe_label = re.sub(r"[^a-zA-Z0-9_-]", "_", label)
+        save_raw(output_dir, f"ethpector-{safe_label}", combined)
+
+        all_findings.extend(_parse_ethpector_output(result.stdout or "", label))
+
+    _log(f"ethpector: {len(all_findings)} findings across {len(bytecodes)} targets")
+
+    return StaticAnalysisRun(
+        tool="ethpector",
+        command="ethpector --bytecode <bytecode> -o json",
+        pathFilters=[],
+        findings=all_findings,
+    )
+
+
+# ── opcode frequency analysis (pure Python) ────────────────────────────────
+
+_OPCODE_NAMES: dict[int, str] = {
+    0x00: "STOP", 0x01: "ADD", 0x02: "MUL", 0x03: "SUB", 0x04: "DIV",
+    0x05: "SDIV", 0x06: "MOD", 0x07: "SMOD", 0x08: "ADDMOD", 0x09: "MULMOD",
+    0x0a: "EXP", 0x0b: "SIGNEXTEND",
+    0x10: "LT", 0x11: "GT", 0x12: "SLT", 0x13: "SGT", 0x14: "EQ",
+    0x15: "ISZERO", 0x16: "AND", 0x17: "OR", 0x18: "XOR", 0x19: "NOT",
+    0x1a: "BYTE", 0x1b: "SHL", 0x1c: "SHR", 0x1d: "SAR",
+    0x20: "SHA3",
+    0x30: "ADDRESS", 0x31: "BALANCE", 0x32: "ORIGIN", 0x33: "CALLER",
+    0x34: "CALLVALUE", 0x35: "CALLDATALOAD", 0x36: "CALLDATASIZE",
+    0x37: "CALLDATACOPY", 0x38: "CODESIZE", 0x39: "CODECOPY",
+    0x3a: "GASPRICE", 0x3b: "EXTCODESIZE", 0x3c: "EXTCODECOPY",
+    0x3d: "RETURNDATASIZE", 0x3e: "RETURNDATACOPY", 0x3f: "EXTCODEHASH",
+    0x40: "BLOCKHASH", 0x41: "COINBASE", 0x42: "TIMESTAMP", 0x43: "NUMBER",
+    0x44: "PREVRANDAO", 0x45: "GASLIMIT", 0x46: "CHAINID",
+    0x47: "SELFBALANCE", 0x48: "BASEFEE",
+    0x50: "POP", 0x51: "MLOAD", 0x52: "MSTORE", 0x53: "MSTORE8",
+    0x54: "SLOAD", 0x55: "SSTORE", 0x56: "JUMP", 0x57: "JUMPI",
+    0x58: "PC", 0x59: "MSIZE", 0x5a: "GAS", 0x5b: "JUMPDEST",
+    0x5c: "TLOAD", 0x5d: "TSTORE", 0x5f: "PUSH0",
+    0xf0: "CREATE", 0xf1: "CALL", 0xf2: "CALLCODE", 0xf3: "RETURN",
+    0xf4: "DELEGATECALL", 0xf5: "CREATE2",
+    0xfa: "STATICCALL", 0xfd: "REVERT", 0xfe: "INVALID", 0xff: "SELFDESTRUCT",
+}
+for _i in range(32):
+    _OPCODE_NAMES[0x60 + _i] = f"PUSH{_i + 1}"
+for _i in range(16):
+    _OPCODE_NAMES[0x80 + _i] = f"DUP{_i + 1}"
+for _i in range(16):
+    _OPCODE_NAMES[0x90 + _i] = f"SWAP{_i + 1}"
+for _i in range(5):
+    _OPCODE_NAMES[0xa0 + _i] = f"LOG{_i}"
+
+
+def _disassemble_opcodes(hex_bc: str) -> list[int]:
+    """Disassemble hex bytecode into opcode bytes, skipping PUSH immediates."""
+    try:
+        bc = bytes.fromhex(_clean_hex(hex_bc))
+    except ValueError:
+        return []
+    opcodes: list[int] = []
+    i = 0
+    while i < len(bc):
+        op = bc[i]
+        opcodes.append(op)
+        if 0x60 <= op <= 0x7f:
+            i += op - 0x5f  # skip PUSH immediate bytes
+        i += 1
+    return opcodes
+
+
+def _opcode_name(op: int) -> str:
+    """Return EVM opcode mnemonic for a given byte."""
+    return _OPCODE_NAMES.get(op, f"UNKNOWN(0x{op:02x})")
+
+
+#: Thresholds for opcode frequency flags
+_SSTORE_DENSITY_THRESHOLD = 0.03  # 3% of opcodes
+_EXTERNAL_CALL_THRESHOLD = 8
+_GAS_HEAVY_OPS = frozenset({
+    0x54, 0x55,  # SLOAD, SSTORE
+    0x3b, 0x3c, 0x3f,  # EXTCODESIZE, EXTCODECOPY, EXTCODEHASH
+    0x31,  # BALANCE
+})
+
+
+def run_opcode_frequency_analysis(
+    bytecodes: list[dict],
+    repo: Path,
+    *,
+    output_dir: Path | None = None,
+) -> StaticAnalysisRun:
+    """Disassemble bytecodes and analyse opcode frequency distribution."""
+    all_findings: list[StaticAnalysisFinding] = []
+
+    for target in bytecodes:
+        label = target["label"]
+        bc = target["bytecode"]
+        if not bc:
+            continue
+
+        opcodes = _disassemble_opcodes(bc)
+        if not opcodes:
+            continue
+
+        counts = Counter(opcodes)
+        total = len(opcodes)
+        unique = len(counts)
+
+        # Shannon entropy
+        entropy = 0.0
+        for c in counts.values():
+            if c > 0:
+                p = c / total
+                entropy -= p * log2(p)
+
+        # Summary
+        top5 = counts.most_common(5)
+        top5_str = ", ".join(f"{_opcode_name(op)}={n}" for op, n in top5)
+
+        safe_label = re.sub(r"[^a-zA-Z0-9_-]", "_", label)
+        save_raw(output_dir, f"opcode-freq-{safe_label}", "\n".join([
+            f"total_opcodes={total}",
+            f"unique_opcodes={unique}",
+            f"entropy={entropy:.2f}",
+            f"top5=[{top5_str}]",
+            "",
+            "Full distribution:",
+        ] + [f"  {_opcode_name(op)}: {n}" for op, n in counts.most_common()]))
+
+        all_findings.append(StaticAnalysisFinding(
+            detector="opcode-frequency",
+            severity="Informational",
+            file=label,
+            line=0,
+            description=(
+                f"Opcode profile: {total} opcodes, {unique} unique, "
+                f"entropy={entropy:.2f}, top: {top5_str}"
+            ),
+            confidence="High",
+        ))
+
+        # High SSTORE density → gas bomb risk
+        sstore_count = counts.get(0x55, 0)
+        if total > 0 and sstore_count / total > _SSTORE_DENSITY_THRESHOLD:
+            all_findings.append(StaticAnalysisFinding(
+                detector="opcode-high-sstore-density",
+                severity="Medium",
+                file=label,
+                line=0,
+                description=(
+                    f"High SSTORE density: {sstore_count}/{total} "
+                    f"({sstore_count / total:.1%}) — potential gas bomb or DoS vector"
+                ),
+                confidence="Medium",
+            ))
+
+        # Heavy gas-consuming opcode ratio
+        gas_heavy = sum(counts.get(op, 0) for op in _GAS_HEAVY_OPS)
+        if total > 0 and gas_heavy / total > 0.08:
+            all_findings.append(StaticAnalysisFinding(
+                detector="opcode-gas-heavy",
+                severity="Low",
+                file=label,
+                line=0,
+                description=(
+                    f"High gas-heavy opcode ratio: {gas_heavy}/{total} "
+                    f"({gas_heavy / total:.1%}) — review for gas optimisation"
+                ),
+                confidence="Medium",
+            ))
+
+        # Many external calls → large interaction surface
+        ext_calls = (
+            counts.get(0xf1, 0)   # CALL
+            + counts.get(0xfa, 0)  # STATICCALL
+            + counts.get(0xf4, 0)  # DELEGATECALL
+            + counts.get(0xf2, 0)  # CALLCODE
+        )
+        if ext_calls > _EXTERNAL_CALL_THRESHOLD:
+            all_findings.append(StaticAnalysisFinding(
+                detector="opcode-many-external-calls",
+                severity="Low",
+                file=label,
+                line=0,
+                description=(
+                    f"{ext_calls} external call opcodes — "
+                    "large interaction surface, review for reentrancy "
+                    "and callback safety"
+                ),
+                confidence="Medium",
+            ))
+
+        # Low entropy → minimal proxy / packed contract
+        if total > 20 and entropy < 2.5:
+            all_findings.append(StaticAnalysisFinding(
+                detector="opcode-low-entropy",
+                severity="Informational",
+                file=label,
+                line=0,
+                description=(
+                    f"Low opcode entropy ({entropy:.2f}) — "
+                    "may indicate minimal proxy, packed contract, or stub"
+                ),
+                confidence="Medium",
+            ))
+
+    _log(
+        f"opcode-frequency: {len(all_findings)} findings "
+        f"across {len(bytecodes)} targets"
+    )
+
+    return StaticAnalysisRun(
+        tool="opcode-frequency",
+        command="(built-in opcode frequency analysis)",
+        pathFilters=[],
+        findings=all_findings,
+    )
+
+
+# ── bytecode similarity / library detection (pure Python) ──────────────────
+
+
+def _strip_metadata(hex_bc: str) -> str:
+    """Strip Solidity CBOR metadata suffix from hex bytecode."""
+    bc = _clean_hex(hex_bc)
+    if len(bc) < 4:
+        return bc
+    # Last 2 bytes encode CBOR metadata length
+    try:
+        meta_len = int(bc[-4:], 16) * 2  # byte count → hex char count
+    except ValueError:
+        return bc
+    if 0 < meta_len < len(bc) - 4:
+        return bc[:-(meta_len + 4)]
+    return bc
+
+
+def run_bytecode_similarity(
+    bytecodes: list[dict],
+    repo: Path,
+    *,
+    output_dir: Path | None = None,
+) -> StaticAnalysisRun:
+    """Compute bytecode hashes and detect clones / minimal proxies."""
+    all_findings: list[StaticAnalysisFinding] = []
+
+    hashes: dict[str, list[str]] = {}  # code_hash → [labels]
+    for target in bytecodes:
+        label = target["label"]
+        bc = _clean_hex(target["bytecode"])
+        if not bc:
+            continue
+
+        full_hash = hashlib.sha256(bc.encode()).hexdigest()[:16]
+        stripped = _strip_metadata(bc)
+        code_hash = hashlib.sha256(stripped.encode()).hexdigest()[:16]
+
+        hashes.setdefault(code_hash, []).append(label)
+
+        size = len(bc) // 2  # bytes
+        all_findings.append(StaticAnalysisFinding(
+            detector="bytecode-hash",
+            severity="Informational",
+            file=label,
+            line=0,
+            description=(
+                f"Bytecode hash: full={full_hash}, code-only={code_hash}, "
+                f"size={size}B"
+            ),
+            confidence="High",
+        ))
+
+        # EIP-1167 minimal proxy clone detection
+        if stripped.startswith("363d3d373d3d3d363d73"):
+            all_findings.append(StaticAnalysisFinding(
+                detector="bytecode-minimal-proxy",
+                severity="Informational",
+                file=label,
+                line=0,
+                description=f"EIP-1167 minimal proxy clone detected: {label}",
+                confidence="High",
+            ))
+
+        # Very small bytecode (< 100 bytes) → likely proxy or stub
+        if size < 100:
+            all_findings.append(StaticAnalysisFinding(
+                detector="bytecode-small",
+                severity="Informational",
+                file=label,
+                line=0,
+                description=(
+                    f"Very small bytecode ({size}B) — "
+                    "likely proxy, stub, or library"
+                ),
+                confidence="Medium",
+            ))
+
+    # Detect clones (identical code-only hash across targets)
+    for code_hash, labels in hashes.items():
+        if len(labels) > 1:
+            all_findings.append(StaticAnalysisFinding(
+                detector="bytecode-clone",
+                severity="Low",
+                file=labels[0],
+                line=0,
+                description=(
+                    f"Identical code in {len(labels)} contracts "
+                    f"(hash={code_hash}): {', '.join(labels[:10])}"
+                ),
+                confidence="High",
+            ))
+
+    summary_lines = [
+        f"{t['label']}: {hashlib.sha256(_clean_hex(t['bytecode']).encode()).hexdigest()[:16]}"
+        for t in bytecodes if t.get("bytecode")
+    ]
+    save_raw(
+        output_dir, "bytecode-similarity",
+        "\n".join(summary_lines) if summary_lines else "(no targets)",
+    )
+
+    _log(
+        f"bytecode-similarity: {len(all_findings)} findings "
+        f"across {len(bytecodes)} targets"
+    )
+
+    return StaticAnalysisRun(
+        tool="bytecode-similarity",
+        command="(built-in bytecode similarity analysis)",
+        pathFilters=[],
+        findings=all_findings,
+    )
+
+
+# ── CREATE2 / metamorphic detection (pure Python) ──────────────────────────
+
+
+def run_create2_metamorphic_scan(
+    bytecodes: list[dict],
+    repo: Path,
+    *,
+    output_dir: Path | None = None,
+) -> StaticAnalysisRun:
+    """Scan bytecodes for CREATE2 + SELFDESTRUCT metamorphic patterns."""
+    all_findings: list[StaticAnalysisFinding] = []
+
+    for target in bytecodes:
+        label = target["label"]
+        bc = target["bytecode"]
+        if not bc:
+            continue
+
+        opcodes = _disassemble_opcodes(bc)
+        if not opcodes:
+            continue
+
+        opset = set(opcodes)
+        has_create2 = 0xf5 in opset
+        has_create = 0xf0 in opset
+        has_selfdestruct = 0xff in opset
+        has_delegatecall = 0xf4 in opset
+        has_callcode = 0xf2 in opset
+
+        # CREATE2 + SELFDESTRUCT → metamorphic contract
+        if has_create2 and has_selfdestruct:
+            all_findings.append(StaticAnalysisFinding(
+                detector="metamorphic-create2-selfdestruct",
+                severity="High",
+                file=label,
+                line=0,
+                description=(
+                    "CREATE2 + SELFDESTRUCT in same contract — "
+                    "metamorphic pattern: contract can be destroyed and "
+                    "redeployed with different code at the same address"
+                ),
+                confidence="High",
+            ))
+
+        # DELEGATECALL + SELFDESTRUCT → destructible proxy
+        elif has_delegatecall and has_selfdestruct:
+            all_findings.append(StaticAnalysisFinding(
+                detector="metamorphic-delegatecall-selfdestruct",
+                severity="High",
+                file=label,
+                line=0,
+                description=(
+                    "DELEGATECALL + SELFDESTRUCT — destructible proxy pattern: "
+                    "implementation can trigger selfdestruct on the proxy"
+                ),
+                confidence="Medium",
+            ))
+
+        # CREATE + SELFDESTRUCT → factory with self-destructing children
+        elif has_create and has_selfdestruct:
+            all_findings.append(StaticAnalysisFinding(
+                detector="metamorphic-create-selfdestruct",
+                severity="Medium",
+                file=label,
+                line=0,
+                description=(
+                    "CREATE + SELFDESTRUCT — factory may deploy "
+                    "self-destructing contracts, review for griefing "
+                    "or fund-locking risks"
+                ),
+                confidence="Medium",
+            ))
+
+        # CREATE2 alone → factory (informational)
+        elif has_create2:
+            all_findings.append(StaticAnalysisFinding(
+                detector="create2-factory",
+                severity="Informational",
+                file=label,
+                line=0,
+                description=(
+                    "CREATE2 usage detected — deterministic deployment; "
+                    "verify salt is not user-controllable for address "
+                    "prediction attacks"
+                ),
+                confidence="High",
+            ))
+
+        # SELFDESTRUCT alone (no CREATE/CREATE2)
+        if has_selfdestruct and not has_create2 and not has_create:
+            all_findings.append(StaticAnalysisFinding(
+                detector="selfdestruct-present",
+                severity="Medium",
+                file=label,
+                line=0,
+                description=(
+                    "SELFDESTRUCT opcode present — contract can be "
+                    "permanently destroyed; verify access control on "
+                    "destruction path"
+                ),
+                confidence="High",
+            ))
+
+        # CALLCODE (deprecated, dangerous)
+        if has_callcode:
+            all_findings.append(StaticAnalysisFinding(
+                detector="callcode-deprecated",
+                severity="Medium",
+                file=label,
+                line=0,
+                description=(
+                    "CALLCODE opcode present (deprecated) — "
+                    "should use DELEGATECALL instead; callcode retains "
+                    "msg.sender of the caller which may cause "
+                    "authorisation confusion"
+                ),
+                confidence="High",
+            ))
+
+    _log(
+        f"create2-metamorphic: {len(all_findings)} findings "
+        f"across {len(bytecodes)} targets"
+    )
+
+    return StaticAnalysisRun(
+        tool="create2-metamorphic",
+        command="(built-in CREATE2/metamorphic scan)",
+        pathFilters=[],
+        findings=all_findings,
+    )
+
+
+# ── dispatcher topology analysis (pure Python) ─────────────────────────────
+
+#: Minimum bytecode size to attempt dispatcher analysis
+_DISPATCHER_MIN_SIZE = 20
+
+#: Max dispatcher scan depth (opcodes) before giving up
+_DISPATCHER_SCAN_LIMIT = 512
+
+
+def _extract_dispatcher_selectors(opcodes: list[int], raw_bc: bytes) -> list[dict]:
+    """Walk the ABI dispatcher and extract selectors with their JUMPDEST targets.
+
+    Returns a list of dicts:
+        - ``selector``: 8-char hex string (e.g. "a9059cbb")
+        - ``jumpdest``:  PC of the JUMPDEST target, or -1 if indeterminate
+        - ``payable``:  True if the branch does not have a CALLVALUE check before jump
+    """
+    entries: list[dict] = []
+    seen_selectors: set[str] = set()
+    i = 0
+    limit = min(len(opcodes), _DISPATCHER_SCAN_LIMIT)
+
+    # State for tracking callvalue presence in current branch
+    last_callvalue_pc = -1
+    last_selector: str | None = None
+    pending_pc: int = 0  # approximate PC corresponding to opcodes[i]
+
+    # Build an approx PC → opcode index map for PUSH-skipped bytes
+    # We need the *actual* byte positions to correlate PUSH4 immediates
+    try:
+        bc = raw_bc
+    except Exception:  # noqa: BLE001
+        return entries
+
+    byte_i = 0  # byte index into bc
+    op_i = 0    # index into our opcode list
+
+    # Rebuild selector scan directly from bytes (more reliable than opcode list)
+    byte_pos = 0
+    while byte_pos < len(bc) and byte_pos < _DISPATCHER_SCAN_LIMIT * 4:
+        op = bc[byte_pos]
+
+        if op == 0x34:  # CALLVALUE
+            last_callvalue_pc = byte_pos
+
+        if op == 0x80 and byte_pos + 5 < len(bc):
+            # Check for PUSH4 (0x63) which typically carries the selector
+            pass  # handled below
+
+        if op == 0x63 and byte_pos + 4 < len(bc):  # PUSH4
+            sel_bytes = bc[byte_pos + 1: byte_pos + 5]
+            sel_hex = sel_bytes.hex()
+            last_selector = sel_hex
+            pending_pc = byte_pos
+
+        if op in (0x14, 0x10, 0x11) and last_selector:  # EQ / LT / GT after selector
+            pass  # sel is still being matched
+
+        if op == 0x57 and last_selector and last_selector not in seen_selectors:
+            # JUMPI — branch target
+            # The PUSH immediately before JUMPI holds the target JUMPDEST
+            # Try to read it from the two bytes before this opcode
+            target = -1
+            # Look back up to 5 bytes for a PUSHn immediate
+            for back in range(1, 6):
+                prev_pos = byte_pos - back
+                if prev_pos < 0:
+                    break
+                prev_op = bc[prev_pos]
+                if 0x60 <= prev_op <= 0x7f:
+                    push_size = prev_op - 0x5f
+                    if prev_pos + push_size < byte_pos:
+                        try:
+                            target = int.from_bytes(
+                                bc[prev_pos + 1: prev_pos + 1 + push_size],
+                                "big",
+                            )
+                        except ValueError:
+                            pass
+                    break
+
+            # Check payability: no CALLVALUE check in the last 50 bytes
+            payable = last_callvalue_pc < (byte_pos - 50)
+
+            seen_selectors.add(last_selector)
+            entries.append({
+                "selector": last_selector,
+                "jumpdest": target,
+                "payable": payable,
+            })
+            last_selector = None
+
+        # Advance ptr, skipping PUSH immediates
+        if 0x60 <= op <= 0x7f:
+            byte_pos += op - 0x5f  # skip immediates
+        byte_pos += 1
+
+    return entries
+
+
+def _check_fallback_receive(opcodes: list[int]) -> dict:
+    """Return basic info about fallback/receive handler presence."""
+    opset = set(opcodes)
+    has_callvalue = 0x34 in opset
+    has_revert = 0xfd in opset
+    # Heuristic: if a very small contract only has STOP/REVERT after dispatch
+    # it has no payable fallback
+    return {
+        "hasCallvalue": has_callvalue,
+        "hasRevert": has_revert,
+    }
+
+
+def run_dispatcher_topology_analysis(
+    bytecodes: list[dict],
+    repo: Path,
+    *,
+    output_dir: Path | None = None,
+) -> StaticAnalysisRun:
+    """Analyse ABI dispatcher structure from bytecode.
+
+    Extracts function selectors with their JUMPDEST targets, identifies:
+    - Hidden selectors (not in the ABI fingerprint)
+    - Global auth gate before dispatch (single CALLER/EQ check before all JUMPs)
+    - Payable branch presence
+    - Selector collision risk (4-byte collision between selectors)
+    """
+    all_findings: list[StaticAnalysisFinding] = []
+
+    for target in bytecodes:
+        label = target["label"]
+        raw_hex = _clean_hex(target["bytecode"])
+        if not raw_hex or len(raw_hex) < _DISPATCHER_MIN_SIZE * 2:
+            continue
+
+        try:
+            bc = bytes.fromhex(raw_hex)
+        except ValueError:
+            continue
+
+        opcodes = _disassemble_opcodes(raw_hex)
+        if not opcodes:
+            continue
+
+        selectors = _extract_dispatcher_selectors(opcodes, bc)
+
+        safe_label = re.sub(r"[^a-zA-Z0-9_-]", "_", label)
+        save_raw(
+            output_dir,
+            f"dispatcher-topology-{safe_label}",
+            "\n".join(
+                f"  {e['selector']} -> jumpdest={e['jumpdest']} payable={e['payable']}"
+                for e in selectors
+            ) or "(no selectors found)",
+        )
+
+        if not selectors:
+            continue
+
+        sel_hex_list = [e["selector"] for e in selectors]
+
+        # Summary informational finding
+        all_findings.append(StaticAnalysisFinding(
+            detector="dispatcher-topology",
+            severity="Informational",
+            file=label,
+            line=0,
+            description=(
+                f"Dispatcher exposes {len(selectors)} selector(s): "
+                + ", ".join(sel_hex_list[:10])
+                + (" …" if len(selectors) > 10 else "")
+            ),
+            confidence="Medium",
+        ))
+
+        # Payable selectors — review ETH handling
+        payable_sels = [e["selector"] for e in selectors if e["payable"]]
+        if payable_sels:
+            all_findings.append(StaticAnalysisFinding(
+                detector="dispatcher-payable-branch",
+                severity="Low",
+                file=label,
+                line=0,
+                description=(
+                    f"{len(payable_sels)} payable branch(es) detected in dispatcher: "
+                    + ", ".join(payable_sels[:10])
+                ),
+                confidence="Medium",
+            ))
+
+        # Selector collision detection (birthday problem — 4 bytes)
+        if len(sel_hex_list) >= 2:
+            collisions: list[tuple[str, str]] = []
+            for idx_a in range(len(sel_hex_list)):
+                for idx_b in range(idx_a + 1, len(sel_hex_list)):
+                    if sel_hex_list[idx_a] == sel_hex_list[idx_b]:
+                        collisions.append((sel_hex_list[idx_a], sel_hex_list[idx_b]))
+            if collisions:
+                all_findings.append(StaticAnalysisFinding(
+                    detector="dispatcher-selector-collision",
+                    severity="High",
+                    file=label,
+                    line=0,
+                    description=(
+                        f"Selector collision detected: "
+                        + "; ".join(f"{a}=={b}" for a, b in collisions[:5])
+                    ),
+                    confidence="High",
+                ))
+
+        # Global auth gate heuristic: CALLER opcode appears before any JUMPDEST
+        opset = set(opcodes)
+        caller_idx = next(
+            (j for j, op in enumerate(opcodes) if op == 0x33), -1
+        )  # CALLER
+        first_jumpdest_idx = next(
+            (j for j, op in enumerate(opcodes) if op == 0x5b), len(opcodes)
+        )
+        if 0 <= caller_idx < first_jumpdest_idx:
+            all_findings.append(StaticAnalysisFinding(
+                detector="dispatcher-global-auth-gate",
+                severity="Informational",
+                file=label,
+                line=0,
+                description=(
+                    "CALLER check appears before first JUMPDEST — "
+                    "possible global auth gate applied to all dispatched calls; "
+                    "verify it is intentional and not bypassable via fallback"
+                ),
+                confidence="Low",
+            ))
+
+    _log(
+        f"dispatcher-topology: {len(all_findings)} findings "
+        f"across {len(bytecodes)} targets"
+    )
+
+    return StaticAnalysisRun(
+        tool="dispatcher-topology",
+        command="(built-in dispatcher topology analysis)",
+        pathFilters=[],
+        findings=all_findings,
+    )
+
+
+# ── TLOAD / TSTORE (EIP-1153) security pass (pure Python) ──────────────────
+
+def run_transient_storage_analysis(
+    bytecodes: list[dict],
+    repo: Path,
+    *,
+    output_dir: Path | None = None,
+) -> StaticAnalysisRun:
+    """Detect security risks from EIP-1153 transient storage (TLOAD/TSTORE).
+
+    Flags:
+    - TSTORE inside ``receive()`` / ``fallback()`` (cross-call state leak)
+    - TSTORE + CALL in same function scope (transient-state reentrancy guard bypass)
+    - TSTORE without a subsequent TLOAD in the same bytecode (write-only, wasted gas)
+    - TLOAD without a prior TSTORE in the same bytecode (reads uninitialised slot)
+    """
+    all_findings: list[StaticAnalysisFinding] = []
+
+    for target in bytecodes:
+        label = target["label"]
+        raw_hex = _clean_hex(target["bytecode"])
+        if not raw_hex:
+            continue
+
+        opcodes = _disassemble_opcodes(raw_hex)
+        if not opcodes:
+            continue
+
+        has_tstore = 0x5d in set(opcodes)
+        has_tload = 0x5c in set(opcodes)
+
+        if not has_tstore and not has_tload:
+            continue  # no transient storage usage, nothing to flag
+
+        tstore_count = opcodes.count(0x5d)
+        tload_count = opcodes.count(0x5c)
+        call_count = (
+            opcodes.count(0xf1)   # CALL
+            + opcodes.count(0xfa)  # STATICCALL
+            + opcodes.count(0xf4)  # DELEGATECALL
+        )
+        has_callvalue = 0x34 in set(opcodes)
+
+        safe_label = re.sub(r"[^a-zA-Z0-9_-]", "_", label)
+        save_raw(
+            output_dir,
+            f"transient-storage-{safe_label}",
+            f"TSTORE×{tstore_count}  TLOAD×{tload_count}  "
+            f"CALL×{call_count}  CALLVALUE={has_callvalue}",
+        )
+
+        # Summary
+        all_findings.append(StaticAnalysisFinding(
+            detector="transient-storage-usage",
+            severity="Informational",
+            file=label,
+            line=0,
+            description=(
+                f"EIP-1153 transient storage in use: "
+                f"TSTORE×{tstore_count}, TLOAD×{tload_count}"
+            ),
+            confidence="High",
+        ))
+
+        # TSTORE + external CALL(s) in same bytecode → potential reentrancy-guard bypass
+        if has_tstore and call_count > 0:
+            all_findings.append(StaticAnalysisFinding(
+                detector="transient-storage-reentrancy-risk",
+                severity="Medium",
+                file=label,
+                line=0,
+                description=(
+                    f"TSTORE ({tstore_count}) and external CALL ({call_count}) "
+                    "coexist — if TSTORE is used as a reentrancy guard, "
+                    "a callback during the external call window can read the "
+                    "transient slot before it is cleared, bypassing the guard"
+                ),
+                confidence="Medium",
+            ))
+
+        # TSTORE present but no TLOAD → possible write-only slot (dead write)
+        if has_tstore and not has_tload:
+            all_findings.append(StaticAnalysisFinding(
+                detector="transient-storage-write-only",
+                severity="Low",
+                file=label,
+                line=0,
+                description=(
+                    f"TSTORE ({tstore_count}) without any TLOAD — "
+                    "transient slot written but never read in this bytecode; "
+                    "check whether a downstream contract or callback reads it "
+                    "or if this is dead code"
+                ),
+                confidence="Medium",
+            ))
+
+        # TLOAD present but no TSTORE → reads uninitialised transient slot
+        if has_tload and not has_tstore:
+            all_findings.append(StaticAnalysisFinding(
+                detector="transient-storage-uninitialised-read",
+                severity="Medium",
+                file=label,
+                line=0,
+                description=(
+                    f"TLOAD ({tload_count}) without any TSTORE in same bytecode — "
+                    "relying on another contract or prior call to initialise "
+                    "the transient slot; incorrect ordering can yield "
+                    "stale or zero values"
+                ),
+                confidence="Medium",
+            ))
+
+        # TSTORE with CALLVALUE (payable context) → transient write in receive/fallback
+        if has_tstore and has_callvalue:
+            all_findings.append(StaticAnalysisFinding(
+                detector="transient-storage-in-payable-context",
+                severity="Low",
+                file=label,
+                line=0,
+                description=(
+                    "TSTORE and CALLVALUE both present — "
+                    "transient write may occur in a payable function or "
+                    "receive(); state set here persists across the tx and "
+                    "may be observable by a subsequent callback"
+                ),
+                confidence="Low",
+            ))
+
+    _log(
+        f"transient-storage: {len(all_findings)} findings "
+        f"across {len(bytecodes)} targets"
+    )
+
+    return StaticAnalysisRun(
+        tool="transient-storage",
+        command="(built-in EIP-1153 transient storage analysis)",
+        pathFilters=[],
+        findings=all_findings,
+    )
+
+
+# ── JUMPDEST reachability / dead-code detection (pure Python) ──────────────
+
+def _build_jumpdest_reachability(bc: bytes) -> tuple[set[int], set[int]]:
+    """Static JUMPDEST reachability analysis via worklist.
+
+    Returns ``(reachable_pcs, all_jumpdest_pcs)``.
+
+    Uses a simple forward worklist from PC=0.  Handles:
+    - Unconditional JUMP via static PUSH target
+    - Conditional JUMPI via static PUSH target (both branches enqueued)
+    - Falls through all non-terminating opcodes
+
+    Dynamic JUMPs (computed targets) are treated as opaque — no target is
+    added for them, which may under-approximate reachability.  This is
+    intentional: unreported JUMPDESTs are *candidates*, not confirmed dead.
+    """
+    _TERM_OPS = frozenset({0x00, 0xf3, 0xfd, 0xfe, 0xff})  # STOP RETURN REVERT INVALID SELFDESTRUCT
+
+    # First pass: find all JUMPDEST positions and build a PC→prev_push map
+    all_jd: set[int] = set()
+
+    # Build pc→opcode map (honouring PUSH skips) and prev_push_target[pc]
+    # so we can resolve JUMP/JUMPI targets from the preceding PUSH
+    pc_op: dict[int, int] = {}  # pc → opcode byte
+    prev_push_val: dict[int, int | None] = {}  # pc → immediate from the PUSH just before this pc
+
+    pos = 0
+    last_push_val: int | None = None
+    while pos < len(bc):
+        op = bc[pos]
+        pc_op[pos] = op
+        prev_push_val[pos] = last_push_val
+        if op == 0x5b:  # JUMPDEST
+            all_jd.add(pos)
+        if 0x60 <= op <= 0x7f:
+            push_size = op - 0x5f
+            end = pos + 1 + push_size
+            if end <= len(bc):
+                last_push_val = int.from_bytes(bc[pos + 1:end], "big")
+            else:
+                last_push_val = None
+            pos += push_size
+        else:
+            last_push_val = None
+        pos += 1
+
+    reachable: set[int] = set()
+    visited: set[int] = set()
+    worklist: list[int] = [0]
+
+    while worklist:
+        pc = worklist.pop()
+        if pc in visited or pc >= len(bc) or pc not in pc_op:
+            continue
+        visited.add(pc)
+        reachable.add(pc)
+
+        op = pc_op[pc]
+
+        # Determine next PC(s)
+        if op in _TERM_OPS:
+            continue  # no fall-through
+
+        push_size = 0
+        immediate_val: int | None = None
+        if 0x60 <= op <= 0x7f:
+            push_size = op - 0x5f
+            end = pc + 1 + push_size
+            if end <= len(bc):
+                immediate_val = int.from_bytes(bc[pc + 1:end], "big")
+
+        next_pc = pc + 1 + push_size
+
+        if op == 0x56:  # JUMP — unconditional; target is the preceding PUSH value
+            target = prev_push_val.get(pc)
+            if target is not None and target in all_jd:
+                worklist.append(target)
+            # No fall-through for JUMP
+            continue
+
+        if op == 0x57:  # JUMPI — conditional; target is the preceding PUSH value
+            target = prev_push_val.get(pc)
+            if target is not None and target in all_jd:
+                worklist.append(target)
+            worklist.append(next_pc)  # fall-through (condition false)
+            continue
+
+        # PUSH: the immediate bytes are part of this instruction; skip them
+        if immediate_val is not None:
+            # These are data bytes, not opcodes — skip them in the worklist
+            # (they are not executable PCs)
+            pass
+
+        # All other ops: fall through
+        worklist.append(next_pc)
+
+    return reachable, all_jd
+
+
+def run_jumpdest_dead_code_analysis(
+    bytecodes: list[dict],
+    repo: Path,
+    *,
+    output_dir: Path | None = None,
+) -> StaticAnalysisRun:
+    """Detect unreachable JUMPDEST blocks via pure-Python static analysis.
+
+    Builds the JUMPDEST reachability set from PC=0 and flags any JUMPDEST
+    that is never reached by a statically-known JUMP/JUMPI target.
+
+    Unreachable JUMPDESTs may indicate:
+    - Dead code left by the compiler
+    - Inline assembly backdoors
+    - Obfuscated entry points
+    """
+    all_findings: list[StaticAnalysisFinding] = []
+
+    for target in bytecodes:
+        label = target["label"]
+        raw_hex = _clean_hex(target["bytecode"])
+        if not raw_hex or len(raw_hex) < 2:
+            continue
+
+        try:
+            bc = bytes.fromhex(raw_hex)
+        except ValueError:
+            continue
+
+        reachable, all_jd = _build_jumpdest_reachability(bc)
+
+        unreachable_jds = sorted(all_jd - reachable)
+
+        safe_label = re.sub(r"[^a-zA-Z0-9_-]", "_", label)
+        save_raw(
+            output_dir,
+            f"jumpdest-reachability-{safe_label}",
+            (
+                f"total_jumpdests={len(all_jd)}\n"
+                f"reachable={len(all_jd) - len(unreachable_jds)}\n"
+                f"unreachable={len(unreachable_jds)}\n"
+                "unreachable_pcs=" + ",".join(hex(p) for p in unreachable_jds)
+            ),
+        )
+
+        if not all_jd:
+            continue
+
+        # Summary informational
+        all_findings.append(StaticAnalysisFinding(
+            detector="jumpdest-reachability",
+            severity="Informational",
+            file=label,
+            line=0,
+            description=(
+                f"{len(all_jd)} JUMPDEST(s): {len(all_jd) - len(unreachable_jds)} reachable, "
+                f"{len(unreachable_jds)} potentially unreachable"
+            ),
+            confidence="Medium",
+        ))
+
+        if unreachable_jds:
+            pcs_str = ", ".join(hex(p) for p in unreachable_jds[:20])
+            severity = "Medium" if len(unreachable_jds) > 3 else "Low"
+            all_findings.append(StaticAnalysisFinding(
+                detector="jumpdest-dead-code",
+                severity=severity,
+                file=label,
+                line=0,
+                description=(
+                    f"{len(unreachable_jds)} unreachable JUMPDEST(s) detected — "
+                    "may indicate dead code, inline assembly backdoor, or "
+                    f"obfuscated entry point. PCs: {pcs_str}"
+                    + (" …" if len(unreachable_jds) > 20 else "")
+                ),
+                confidence="Medium",
+            ))
+
+    _log(
+        f"jumpdest-dead-code: {len(all_findings)} findings "
+        f"across {len(bytecodes)} targets"
+    )
+
+    return StaticAnalysisRun(
+        tool="jumpdest-dead-code",
+        command="(built-in JUMPDEST reachability analysis)",
+        pathFilters=[],
+        findings=all_findings,
+    )
+
+
+# ── bytecode upgrade diff (pure Python) ──────────────────────────────────────
+
+def _selectors_from_bytecode(bc: bytes) -> set[str]:
+    """Extract 4-byte selectors from bytecode dispatcher (PUSH4 followed by EQ)."""
+    selectors: set[str] = set()
+    pos = 0
+    while pos < len(bc) - 5:
+        op = bc[pos]
+        if op == 0x63:  # PUSH4
+            sel = bc[pos + 1: pos + 5].hex()
+            # Look ahead up to 3 opcodes for EQ (0x14)
+            lookahead_end = min(len(bc), pos + 10)
+            for k in range(pos + 5, lookahead_end):
+                if bc[k] == 0x14:
+                    selectors.add(sel)
+                    break
+        if 0x60 <= op <= 0x7f:
+            pos += op - 0x5f
+        pos += 1
+    return selectors
+
+
+def _sstore_slots_from_bytecode(bc: bytes) -> set[str]:
+    """Extract statically-known storage slot keys written by SSTORE.
+
+    Only finds PUSH32/PUSH1..PUSH4 immediately before SSTORE.
+    """
+    slots: set[str] = set()
+    pos = 0
+    while pos < len(bc) - 1:
+        op = bc[pos]
+        if 0x60 <= op <= 0x7f:
+            push_size = op - 0x5f
+            end = pos + 1 + push_size
+            if end < len(bc) and bc[end] == 0x55:  # next op is SSTORE
+                slot_val = bc[pos + 1: end].hex().zfill(64)
+                slots.add(slot_val)
+            pos += push_size
+        pos += 1
+    return slots
+
+
+def _new_call_sites(old_bc: bytes, new_bc: bytes) -> tuple[int, int]:
+    """Count CALL/DELEGATECALL/STATICCALL opcodes in old and new bytecode."""
+    _call_ops = frozenset({0xf1, 0xf4, 0xfa})
+
+    def _count(bc: bytes) -> int:
+        n = 0
+        pos = 0
+        while pos < len(bc):
+            op = bc[pos]
+            if op in _call_ops:
+                n += 1
+            if 0x60 <= op <= 0x7f:
+                pos += op - 0x5f
+            pos += 1
+        return n
+
+    return _count(old_bc), _count(new_bc)
+
+
+def run_bytecode_upgrade_diff(
+    bytecodes: list[dict],
+    repo: Path,
+    *,
+    output_dir: Path | None = None,
+) -> StaticAnalysisRun:
+    """Compare pairs of bytecodes to surface security-relevant upgrade changes.
+
+    Scans for pairs in *bytecodes* where two entries share the same label
+    suffixed with ``_v1`` / ``_v2`` (or ``_old`` / ``_new``), or accepts
+    bytecodes from ``scope.json`` chains where ``previous_bytecode`` is set.
+
+    For each pair, reports:
+    - Added / removed ABI selectors
+    - New SSTORE slot targets
+    - New external CALL sites
+    - New SELFDESTRUCT / CREATE2 presence
+    - New CALLCODE / DELEGATECALL presence
+    """
+    all_findings: list[StaticAnalysisFinding] = []
+
+    # Build pairs
+    by_label: dict[str, dict] = {t["label"]: t for t in bytecodes}
+
+    pairs: list[tuple[str, dict, dict]] = []
+
+    _SUFFIXES = [
+        ("_v1", "_v2"),
+        ("_old", "_new"),
+        ("_impl_v1", "_impl_v2"),
+    ]
+
+    for label_a, target_a in list(by_label.items()):
+        for suf_old, suf_new in _SUFFIXES:
+            if label_a.endswith(suf_old):
+                base = label_a[: -len(suf_old)]
+                label_b = base + suf_new
+                if label_b in by_label:
+                    pairs.append((base, target_a, by_label[label_b]))
+                    break
+
+    # Also check for ``previous_bytecode`` field on a target
+    for target in bytecodes:
+        prev_hex = target.get("previous_bytecode", "")
+        if prev_hex:
+            pairs.append((
+                target["label"],
+                {"label": target["label"] + "_prev", "bytecode": prev_hex},
+                target,
+            ))
+
+    if not pairs:
+        _log("bytecode-upgrade-diff: no upgrade pairs found")
+        return StaticAnalysisRun(
+            tool="bytecode-upgrade-diff",
+            command="(built-in bytecode upgrade diff)",
+            pathFilters=[],
+            findings=[],
+        )
+
+    for pair_label, old_t, new_t in pairs:
+        old_hex = _clean_hex(old_t.get("bytecode", ""))
+        new_hex = _clean_hex(new_t.get("bytecode", ""))
+        if not old_hex or not new_hex:
+            continue
+
+        try:
+            old_bc = bytes.fromhex(old_hex)
+            new_bc = bytes.fromhex(new_hex)
+        except ValueError:
+            continue
+
+        old_sels = _selectors_from_bytecode(old_bc)
+        new_sels = _selectors_from_bytecode(new_bc)
+        added_sels = new_sels - old_sels
+        removed_sels = old_sels - new_sels
+
+        old_slots = _sstore_slots_from_bytecode(old_bc)
+        new_slots = _sstore_slots_from_bytecode(new_bc)
+        new_storage_slots = new_slots - old_slots
+
+        old_calls, new_calls = _new_call_sites(old_bc, new_bc)
+        net_new_calls = new_calls - old_calls
+
+        old_opset = set(_disassemble_opcodes(old_hex))
+        new_opset = set(_disassemble_opcodes(new_hex))
+
+        gained_ops = {
+            0xff: ("SELFDESTRUCT", "High"),
+            0xf5: ("CREATE2", "Medium"),
+            0xf2: ("CALLCODE", "Medium"),
+            0xf4: ("DELEGATECALL", "Low"),
+        }
+
+        safe_name = re.sub(r"[^a-zA-Z0-9_-]", "_", pair_label)
+        summary_lines = [
+            f"upgrade diff: {old_t['label']} → {new_t['label']}",
+            f"  added selectors:   {sorted(added_sels)}",
+            f"  removed selectors: {sorted(removed_sels)}",
+            f"  new storage slots: {sorted(new_storage_slots)}",
+            f"  call site delta:   {net_new_calls:+d}",
+        ]
+        save_raw(output_dir, f"bytecode-upgrade-diff-{safe_name}", "\n".join(summary_lines))
+
+        # Summary finding
+        all_findings.append(StaticAnalysisFinding(
+            detector="bytecode-upgrade-diff",
+            severity="Informational",
+            file=pair_label,
+            line=0,
+            description=(
+                f"Upgrade diff {old_t['label']} → {new_t['label']}: "
+                f"+{len(added_sels)}/−{len(removed_sels)} selectors, "
+                f"{len(new_storage_slots)} new storage slots, "
+                f"{net_new_calls:+d} call sites"
+            ),
+            confidence="High",
+        ))
+
+        if added_sels:
+            all_findings.append(StaticAnalysisFinding(
+                detector="bytecode-upgrade-new-selectors",
+                severity="Low",
+                file=pair_label,
+                line=0,
+                description=(
+                    f"{len(added_sels)} new ABI selector(s) after upgrade: "
+                    + ", ".join(sorted(added_sels)[:10])
+                ),
+                confidence="High",
+            ))
+
+        if removed_sels:
+            all_findings.append(StaticAnalysisFinding(
+                detector="bytecode-upgrade-removed-selectors",
+                severity="Low",
+                file=pair_label,
+                line=0,
+                description=(
+                    f"{len(removed_sels)} removed ABI selector(s) after upgrade: "
+                    + ", ".join(sorted(removed_sels)[:10])
+                ),
+                confidence="High",
+            ))
+
+        if new_storage_slots:
+            all_findings.append(StaticAnalysisFinding(
+                detector="bytecode-upgrade-new-storage-slots",
+                severity="Medium",
+                file=pair_label,
+                line=0,
+                description=(
+                    f"{len(new_storage_slots)} new SSTORE target slot(s) in upgrade — "
+                    "verify no collision with proxy or existing layout: "
+                    + ", ".join(sorted(new_storage_slots)[:5])
+                ),
+                confidence="Medium",
+            ))
+
+        if net_new_calls > 0:
+            all_findings.append(StaticAnalysisFinding(
+                detector="bytecode-upgrade-new-call-sites",
+                severity="Medium",
+                file=pair_label,
+                line=0,
+                description=(
+                    f"{net_new_calls} new external CALL/DELEGATECALL/STATICCALL "
+                    "site(s) introduced in upgrade — review for new trust assumptions"
+                ),
+                confidence="Medium",
+            ))
+
+        for opcode, (name, severity) in gained_ops.items():
+            if opcode not in old_opset and opcode in new_opset:
+                all_findings.append(StaticAnalysisFinding(
+                    detector=f"bytecode-upgrade-gained-{name.lower()}",
+                    severity=severity,
+                    file=pair_label,
+                    line=0,
+                    description=(
+                        f"Upgrade introduced {name} opcode — "
+                        "was not present in previous implementation"
+                    ),
+                    confidence="High",
+                ))
+
+    _log(
+        f"bytecode-upgrade-diff: {len(all_findings)} findings "
+        f"across {len(pairs)} upgrade pair(s)"
+    )
+
+    return StaticAnalysisRun(
+        tool="bytecode-upgrade-diff",
+        command="(built-in bytecode upgrade diff)",
+        pathFilters=[],
+        findings=all_findings,
+    )
+
+
+# ── per-function worst-case gas path estimate (pure Python) ────────────────
+
+#: EVM Berlin/Shanghai gas costs for relevant opcodes
+_OPCODE_GAS: dict[int, int] = {
+    0x00: 0,    # STOP
+    0x01: 3, 0x02: 5, 0x03: 3, 0x04: 5, 0x05: 5,  # ADD MUL SUB DIV SDIV
+    0x06: 5, 0x07: 5, 0x08: 8, 0x09: 8,            # MOD SMOD ADDMOD MULMOD
+    0x0a: 10,   # EXP (base; actual cost scales with exponent bytes)
+    0x10: 3, 0x11: 3, 0x12: 3, 0x13: 3, 0x14: 3,  # LT GT SLT SGT EQ
+    0x15: 3, 0x16: 3, 0x17: 3, 0x18: 3, 0x19: 3,  # ISZERO AND OR XOR NOT
+    0x1a: 3, 0x1b: 3, 0x1c: 3, 0x1d: 3,           # BYTE SHL SHR SAR
+    0x20: 30,   # SHA3 (base; actual scales with size)
+    0x30: 2, 0x31: 100, 0x32: 2, 0x33: 2,          # ADDRESS BALANCE ORIGIN CALLER
+    0x34: 2, 0x35: 3, 0x36: 2, 0x37: 3,            # CALLVALUE CALLDATALOAD CALLDATASIZE CALLDATACOPY
+    0x38: 2, 0x39: 3, 0x3a: 2,                     # CODESIZE CODECOPY GASPRICE
+    0x3b: 100, 0x3c: 100, 0x3f: 100,               # EXTCODESIZE EXTCODECOPY EXTCODEHASH
+    0x40: 20, 0x41: 2, 0x42: 2, 0x43: 2,           # BLOCKHASH COINBASE TIMESTAMP NUMBER
+    0x44: 2, 0x45: 2, 0x46: 2, 0x47: 5, 0x48: 2,  # PREVRANDAO GASLIMIT CHAINID SELFBALANCE BASEFEE
+    0x50: 2, 0x51: 3, 0x52: 3, 0x53: 3,            # POP MLOAD MSTORE MSTORE8
+    0x54: 100, 0x55: 20000,                         # SLOAD SSTORE (cold; worst-case)
+    0x56: 8, 0x57: 10, 0x58: 2, 0x59: 2, 0x5a: 2, # JUMP JUMPI PC MSIZE GAS
+    0x5b: 1,    # JUMPDEST
+    0x5c: 100, 0x5d: 100,                           # TLOAD TSTORE
+    0x5f: 2,    # PUSH0
+    0xf0: 32000, 0xf1: 100, 0xf2: 100,             # CREATE CALL CALLCODE (base)
+    0xf3: 0, 0xf4: 100, 0xf5: 32000,               # RETURN DELEGATECALL CREATE2
+    0xfa: 100, 0xfd: 0, 0xfe: 0, 0xff: 5000,       # STATICCALL REVERT INVALID SELFDESTRUCT
+}
+for _gi in range(32):
+    _OPCODE_GAS[0x60 + _gi] = 3   # PUSH1..PUSH32
+for _gi in range(16):
+    _OPCODE_GAS[0x80 + _gi] = 3   # DUP1..DUP16
+for _gi in range(16):
+    _OPCODE_GAS[0x90 + _gi] = 3   # SWAP1..SWAP16
+for _gi in range(5):
+    _OPCODE_GAS[0xa0 + _gi] = 375  # LOG0..LOG4 (base)
+
+#: Threshold to flag as high-gas function
+_GAS_HIGH_THRESHOLD = 50_000
+#: Max CFG path length to prevent combinatorial explosion
+_MAX_PATH_DEPTH = 200
+
+
+def _build_prev_push_map(bc: bytes) -> dict[int, int | None]:
+    """Build a map of pc → the PUSH immediate value from the instruction just before pc.
+
+    Used to resolve JUMP/JUMPI targets from preceding PUSH instructions.
+    """
+    result: dict[int, int | None] = {}
+    pos = 0
+    last_push_val: int | None = None
+    while pos < len(bc):
+        op = bc[pos]
+        result[pos] = last_push_val
+        if 0x60 <= op <= 0x7f:
+            push_size = op - 0x5f
+            end = pos + 1 + push_size
+            last_push_val = int.from_bytes(bc[pos + 1:end], "big") if end <= len(bc) else None
+            pos += push_size
+        else:
+            last_push_val = None
+        pos += 1
+    return result
+
+
+def _worst_case_gas_path(
+    bc: bytes,
+    start_pc: int,
+    jumpdest_pcs: set[int],
+    prev_push_map: dict[int, int | None] | None = None,
+) -> int:
+    """Estimate worst-case gas for a linear basic-block walk from *start_pc*.
+
+    Uses a simple DFS that always takes the more expensive branch at JUMPI.
+    Stops at STOP/RETURN/REVERT/INVALID/SELFDESTRUCT or exceeds depth limit.
+    Returns total accumulated gas cost.
+    """
+    _TERM_OPS = frozenset({0x00, 0xf3, 0xfd, 0xfe, 0xff})
+
+    if prev_push_map is None:
+        prev_push_map = _build_prev_push_map(bc)
+
+    best_gas: dict[int, int] = {}  # pc → max gas seen
+    result = [0]
+
+    def _dfs(pc: int, depth: int, accumulated: int) -> None:
+        if depth > _MAX_PATH_DEPTH or pc >= len(bc) or pc < 0:
+            result[0] = max(result[0], accumulated)
+            return
+        if accumulated <= best_gas.get(pc, -1):
+            return  # prune dominated paths
+        best_gas[pc] = accumulated
+
+        op = bc[pc]
+        op_gas = _OPCODE_GAS.get(op, 3)
+        new_acc = accumulated + op_gas
+
+        if op in _TERM_OPS:
+            result[0] = max(result[0], new_acc)
+            return
+
+        push_size = 0
+        if 0x60 <= op <= 0x7f:
+            push_size = op - 0x5f
+
+        next_pc = pc + 1 + push_size
+
+        if op == 0x56:  # JUMP — target from preceding PUSH
+            target = prev_push_map.get(pc)
+            if target is not None and target in jumpdest_pcs:
+                _dfs(target, depth + 1, new_acc)
+            else:
+                result[0] = max(result[0], new_acc)
+            return
+
+        if op == 0x57:  # JUMPI — take both branches, keep max
+            fall_through = next_pc
+            _dfs(fall_through, depth + 1, new_acc)
+            target = prev_push_map.get(pc)
+            if target is not None and target in jumpdest_pcs:
+                _dfs(target, depth + 1, new_acc)
+            return
+
+        _dfs(next_pc, depth + 1, new_acc)
+
+    _dfs(start_pc, 0, 0)
+    return result[0]
+
+
+def run_function_gas_analysis(
+    bytecodes: list[dict],
+    repo: Path,
+    *,
+    output_dir: Path | None = None,
+    gas_threshold: int = _GAS_HIGH_THRESHOLD,
+) -> StaticAnalysisRun:
+    """Estimate per-function worst-case gas paths from bytecode.
+
+    Uses dispatcher selector analysis to find function entry points, then
+    walks the CFG from each JUMPDEST target accumulating opcode gas costs.
+
+    Flags:
+    - Functions exceeding ``gas_threshold`` (default 50 000 gas)
+    - Functions with SLOAD inside a loop (SLOAD between two JUMPDESTs on same path)
+    - Functions with unbounded MSTORE growth (many MSTORE without MSIZE check)
+    """
+    all_findings: list[StaticAnalysisFinding] = []
+
+    for target in bytecodes:
+        label = target["label"]
+        raw_hex = _clean_hex(target["bytecode"])
+        if not raw_hex or len(raw_hex) < 2:
+            continue
+
+        try:
+            bc = bytes.fromhex(raw_hex)
+        except ValueError:
+            continue
+
+        opcodes_list = _disassemble_opcodes(raw_hex)
+        if not opcodes_list:
+            continue
+
+        # Get JUMPDEST set
+        _, all_jd = _build_jumpdest_reachability(bc)
+
+        # Pre-build prev_push_map once per bytecode for gas path DFS
+        prev_push_map = _build_prev_push_map(bc)
+
+        # Get dispatcher selectors and their JUMPDEST targets
+        selectors = _extract_dispatcher_selectors(opcodes_list, bc)
+
+        # Build (selector, start_pc) pairs; fall back to all JUMPDESTs if no selectors
+        entry_points: list[tuple[str, int]] = []
+        for entry in selectors:
+            jd = entry.get("jumpdest", -1)
+            if jd >= 0 and jd in all_jd:
+                entry_points.append((entry["selector"], jd))
+
+        if not entry_points:
+            # No dispatcher found — analyse from PC=0 only
+            entry_points = [("(root)", 0)]
+
+        results_per_fn: list[tuple[str, int]] = []
+        for sel_label, start_pc in entry_points:
+            gas = _worst_case_gas_path(bc, start_pc, all_jd, prev_push_map)
+            results_per_fn.append((sel_label, gas))
+
+        safe_label = re.sub(r"[^a-zA-Z0-9_-]", "_", label)
+        save_raw(
+            output_dir,
+            f"function-gas-{safe_label}",
+            "\n".join(
+                f"  {sel}: {gas:,} gas (worst-case)"
+                for sel, gas in sorted(results_per_fn, key=lambda x: -x[1])
+            ) or "(no entry points)",
+        )
+
+        if not results_per_fn:
+            continue
+
+        max_gas = max(g for _, g in results_per_fn)
+        max_sel = max(results_per_fn, key=lambda x: x[1])[0]
+
+        all_findings.append(StaticAnalysisFinding(
+            detector="function-gas-profile",
+            severity="Informational",
+            file=label,
+            line=0,
+            description=(
+                f"Gas profile: {len(results_per_fn)} function(s), "
+                f"worst-case {max_gas:,} gas (selector {max_sel})"
+            ),
+            confidence="Medium",
+        ))
+
+        high_gas_fns = [(s, g) for s, g in results_per_fn if g > gas_threshold]
+        if high_gas_fns:
+            all_findings.append(StaticAnalysisFinding(
+                detector="function-gas-high",
+                severity="Medium",
+                file=label,
+                line=0,
+                description=(
+                    f"{len(high_gas_fns)} function(s) exceed {gas_threshold:,} gas "
+                    "(worst-case estimate): "
+                    + ", ".join(
+                        f"{s}={g:,}" for s, g in
+                        sorted(high_gas_fns, key=lambda x: -x[1])[:5]
+                    )
+                ),
+                confidence="Medium",
+            ))
+
+        # SLOAD-in-loop heuristic: SLOAD count per path exceeding 5
+        sload_count = opcodes_list.count(0x54)
+        jumpi_count = opcodes_list.count(0x57)
+        if sload_count >= 3 and jumpi_count >= 1:
+            # Rough heuristic: many SLOADs + branching → possible loop with SLOAD
+            ratio = sload_count / max(len(opcodes_list), 1)
+            if ratio > 0.02:
+                all_findings.append(StaticAnalysisFinding(
+                    detector="function-gas-sload-loop",
+                    severity="Medium",
+                    file=label,
+                    line=0,
+                    description=(
+                        f"High SLOAD density ({sload_count} SLOADs, {jumpi_count} branches) — "
+                        "possible SLOAD inside loop; cache storage reads in memory"
+                    ),
+                    confidence="Low",
+                ))
+
+    _log(
+        f"function-gas: {len(all_findings)} findings "
+        f"across {len(bytecodes)} targets"
+    )
+
+    return StaticAnalysisRun(
+        tool="function-gas",
+        command="(built-in per-function gas path analysis)",
+        pathFilters=[],
+        findings=all_findings,
+    )
+
+
 def _build_notes(
     fingerprint: dict, attack_surface: dict,
 ) -> str:
@@ -544,6 +2409,64 @@ def run_bytecode_evm_analysis(
     else:
         _log("ethersolve not found — skipping")
 
+    # ── WhatsABI (via npx) ──────────────────────────────────────────────
+    if which("npx"):
+        runs.append(run_whatsabi(bytecodes, repo, output_dir=output_dir))
+    else:
+        _log("npx not found — skipping whatsabi")
+
+    # ── EVMole ──────────────────────────────────────────────────────────
+    if which("evmole"):
+        runs.append(run_evmole(bytecodes, repo, output_dir=output_dir))
+    else:
+        _log("evmole not found — skipping")
+
+    # ── Ethpector ───────────────────────────────────────────────────────
+    if which("ethpector"):
+        runs.append(run_ethpector(bytecodes, repo, output_dir=output_dir))
+    else:
+        _log("ethpector not found — skipping")
+
+    # ── Opcode Frequency (built-in) ────────────────────────────────────
+    runs.append(run_opcode_frequency_analysis(
+        bytecodes, repo, output_dir=output_dir,
+    ))
+
+    # ── Bytecode Similarity (built-in) ─────────────────────────────────
+    runs.append(run_bytecode_similarity(
+        bytecodes, repo, output_dir=output_dir,
+    ))
+
+    # ── CREATE2 / Metamorphic Scan (built-in) ──────────────────────────
+    runs.append(run_create2_metamorphic_scan(
+        bytecodes, repo, output_dir=output_dir,
+    ))
+
+    # ── Dispatcher Topology (built-in) ────────────────────────────────
+    runs.append(run_dispatcher_topology_analysis(
+        bytecodes, repo, output_dir=output_dir,
+    ))
+
+    # ── Transient Storage / EIP-1153 (built-in) ───────────────────────
+    runs.append(run_transient_storage_analysis(
+        bytecodes, repo, output_dir=output_dir,
+    ))
+
+    # ── JUMPDEST Dead-Code (built-in) ──────────────────────────────────
+    runs.append(run_jumpdest_dead_code_analysis(
+        bytecodes, repo, output_dir=output_dir,
+    ))
+
+    # ── Bytecode Upgrade Diff (built-in) ──────────────────────────────
+    runs.append(run_bytecode_upgrade_diff(
+        bytecodes, repo, output_dir=output_dir,
+    ))
+
+    # ── Per-Function Gas Path (built-in) ──────────────────────────────
+    runs.append(run_function_gas_analysis(
+        bytecodes, repo, output_dir=output_dir,
+    ))
+
     total = sum(len(r.findings) for r in runs)
     _log(f"total: {len(runs)} tools, {total} findings")
 
@@ -563,3 +2486,524 @@ def run_bytecode_evm_analysis(
     save_raw(output_dir, "phase-3.1.3-summary", "\n".join(summary_lines))
 
     return result
+
+
+# ── Bytecode cross-referencing / synthesis helpers ────────────────────────
+
+_METAMORPHIC_DETECTORS: frozenset[str] = frozenset({
+    "metamorphic-create2-selfdestruct",
+    "metamorphic-delegatecall-selfdestruct",
+    "metamorphic-create-selfdestruct",
+    "selfdestruct-present",
+    "bytecode-upgrade-gained-selfdestruct",
+})
+
+_DANGEROUS_OPCODE_DETECTORS: frozenset[str] = frozenset({
+    "delegatecall-detected",
+    "selfdestruct-detected",
+    "callcode-detected",
+    "callcode-deprecated",
+    "metamorphic-create2-selfdestruct",
+    "metamorphic-delegatecall-selfdestruct",
+})
+
+_UPGRADE_RISK_DETECTORS: frozenset[str] = frozenset({
+    "bytecode-upgrade-new-selectors",
+    "bytecode-upgrade-new-storage-slots",
+    "bytecode-upgrade-gained-selfdestruct",
+    "bytecode-upgrade-gained-create2",
+    "bytecode-upgrade-gained-callcode",
+    "bytecode-upgrade-gained-delegatecall",
+    "bytecode-upgrade-new-call-sites",
+})
+
+_TRANSIENT_RISK_DETECTORS: frozenset[str] = frozenset({
+    "transient-storage-reentrancy-risk",
+    "transient-storage-uninitialised-read",
+})
+
+_SEV_ORDER: dict[str, int] = {
+    "High": 3, "Medium": 2, "Low": 1, "Informational": 0,
+}
+
+
+def _bytecode_custody_labels(value_flow: dict) -> set[str]:
+    """Return the set of direct-custody contract labels from *value_flow*."""
+    return set(value_flow.get("valueCustody", {}).get("direct", []))
+
+
+def _label_in_custody(label: str, custody: set[str]) -> bool:
+    return any(label.endswith(c) or c.endswith(label) for c in custody)
+
+
+def cross_ref_bytecode_with_triage(
+    static_analysis: dict,
+    triage: dict,
+) -> list[dict]:
+    """Cross-reference bytecode findings with Phase 3 triage confirmed leads.
+
+    Returns contracts where the same contract label (or address) appears in
+    both bytecode tool output and in ``triage.confirmedLeads``.  Surfaces
+    bytecode-confirmed evidence that corroborates a source-level finding.
+
+    Args:
+        static_analysis: Serialised :class:`StaticAnalysis` dict
+            (``runs[].findings[]``).
+        triage: Serialised triage artifact with ``confirmedLeads``.
+
+    Returns:
+        List of dicts with keys:
+            ``label``, ``bytecodeDetectors``, ``triageDetectors``,
+            ``bytecodeFindings``, ``triageFindings``, ``highestSeverity``.
+        Sorted descending by severity.
+    """
+    confirmed: list[dict] = triage.get("confirmedLeads", [])
+    if not confirmed:
+        return []
+
+    triage_by_label: dict[str, list[dict]] = {}
+    for lead in confirmed:
+        lbl = lead.get("file", "")
+        if lbl:
+            triage_by_label.setdefault(lbl, []).append(lead)
+
+    # Collect non-informational bytecode findings per label
+    bytecode_by_label: dict[str, list[dict]] = {}
+    for run in static_analysis.get("runs", []):
+        for f in run.get("findings", []):
+            if f.get("severity") == "Informational":
+                continue
+            lbl = f.get("file", "")
+            if lbl:
+                bytecode_by_label.setdefault(lbl, []).append(f)
+
+    results: list[dict] = []
+    for b_label, b_findings in bytecode_by_label.items():
+        matching_triage: list[dict] = []
+        for t_label, t_findings in triage_by_label.items():
+            if b_label == t_label or b_label.endswith(t_label) or t_label.endswith(b_label):
+                matching_triage.extend(t_findings)
+        if not matching_triage:
+            continue
+
+        all_sevs = [
+            _SEV_ORDER.get(f.get("severity", ""), 0)
+            for f in b_findings + matching_triage
+        ]
+        highest = {3: "High", 2: "Medium", 1: "Low", 0: "Informational"}.get(
+            max(all_sevs, default=0), "Low"
+        )
+
+        results.append({
+            "label": b_label,
+            "bytecodeDetectors": sorted({f.get("detector", "") for f in b_findings}),
+            "triageDetectors": sorted({f.get("detector", "") for f in matching_triage}),
+            "bytecodeFindings": b_findings[:10],
+            "triageFindings": matching_triage[:10],
+            "highestSeverity": highest,
+        })
+
+    results.sort(key=lambda x: _SEV_ORDER.get(x["highestSeverity"], 0), reverse=True)
+    return results
+
+
+def find_metamorphic_custody_risk(
+    static_analysis: dict,
+    value_flow: dict,
+) -> list[dict]:
+    """Flag metamorphic deployment patterns in direct-custody contracts.
+
+    CREATE2+SELFDESTRUCT or DELEGATECALL+SELFDESTRUCT in a contract that
+    holds direct custody of funds means the contract can be atomically
+    replaced while users believe the address is immutable.
+
+    Args:
+        static_analysis: Serialised :class:`StaticAnalysis` dict.
+        value_flow: Serialised value-flow artifact with ``valueCustody``.
+
+    Returns:
+        List of dicts with keys:
+            ``label``, ``detector``, ``severity``, ``description``, ``inCustody``.
+        Sorted descending by severity.
+    """
+    custody = _bytecode_custody_labels(value_flow)
+    if not custody:
+        return []
+
+    results: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+
+    for run in static_analysis.get("runs", []):
+        for f in run.get("findings", []):
+            if f.get("detector") not in _METAMORPHIC_DETECTORS:
+                continue
+            label = f.get("file", "")
+            if not label or not _label_in_custody(label, custody):
+                continue
+            key = (label, f.get("detector", ""))
+            if key in seen:
+                continue
+            seen.add(key)
+            results.append({
+                "label": label,
+                "detector": f.get("detector"),
+                "severity": f.get("severity"),
+                "description": f.get("description"),
+                "inCustody": True,
+            })
+
+    results.sort(key=lambda x: _SEV_ORDER.get(x.get("severity", ""), 0), reverse=True)
+    return results
+
+
+def find_dangerous_opcode_in_custody(
+    static_analysis: dict,
+    value_flow: dict,
+) -> list[dict]:
+    """Detect dangerous low-level opcodes in direct-custody contracts.
+
+    Bytecode tools (Heimdall, Mythril) and the built-in scanner confirm
+    DELEGATECALL, CALLCODE, and SELFDESTRUCT in deployed bytecode, bypassing
+    source-level obfuscation.  Finding them in a value-custody contract is a
+    priority review signal.
+
+    Args:
+        static_analysis: Serialised :class:`StaticAnalysis` dict.
+        value_flow: Serialised value-flow artifact with ``valueCustody``.
+
+    Returns:
+        List of dicts with keys:
+            ``label``, ``tool``, ``detector``, ``severity``, ``description``.
+        Sorted descending by severity.
+    """
+    custody = _bytecode_custody_labels(value_flow)
+    if not custody:
+        return []
+
+    results: list[dict] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    for run in static_analysis.get("runs", []):
+        tool = run.get("tool", "")
+        for f in run.get("findings", []):
+            if f.get("detector") not in _DANGEROUS_OPCODE_DETECTORS:
+                continue
+            label = f.get("file", "")
+            if not label or not _label_in_custody(label, custody):
+                continue
+            key = (label, tool, f.get("detector", ""))
+            if key in seen:
+                continue
+            seen.add(key)
+            results.append({
+                "label": label,
+                "tool": tool,
+                "detector": f.get("detector"),
+                "severity": f.get("severity"),
+                "description": f.get("description"),
+            })
+
+    results.sort(key=lambda x: _SEV_ORDER.get(x.get("severity", ""), 0), reverse=True)
+    return results
+
+
+def find_upgrade_diff_risks(
+    static_analysis: dict,
+    triage: dict,
+) -> list[dict]:
+    """Cross upgrade-diff bytecode findings with triage confirmed leads.
+
+    When an upgraded contract gains new ABI selectors, new storage slots, or
+    dangerous new opcodes AND that same contract has confirmed source-level
+    findings, the combination signals a regression or hidden-backdoor risk.
+
+    Args:
+        static_analysis: Serialised :class:`StaticAnalysis` dict.
+        triage: Serialised triage artifact with ``confirmedLeads``.
+
+    Returns:
+        List of dicts with keys:
+            ``label``, ``upgradeDiffDetectors``, ``triageDetectors``,
+            ``severity``, ``upgradeFindings``, ``triageFindings``.
+        Sorted descending by severity.
+    """
+    confirmed: list[dict] = triage.get("confirmedLeads", [])
+
+    triage_by_label: dict[str, list[dict]] = {}
+    for lead in confirmed:
+        lbl = lead.get("file", "")
+        if lbl:
+            triage_by_label.setdefault(lbl, []).append(lead)
+
+    upgrade_by_label: dict[str, list[dict]] = {}
+    for run in static_analysis.get("runs", []):
+        for f in run.get("findings", []):
+            if f.get("detector") not in _UPGRADE_RISK_DETECTORS:
+                continue
+            lbl = f.get("file", "")
+            if lbl:
+                upgrade_by_label.setdefault(lbl, []).append(f)
+
+    if not upgrade_by_label:
+        return []
+
+    results: list[dict] = []
+    for u_label, u_findings in upgrade_by_label.items():
+        matching_triage: list[dict] = []
+        for t_label, t_findings in triage_by_label.items():
+            if u_label == t_label or u_label.endswith(t_label) or t_label.endswith(u_label):
+                matching_triage.extend(t_findings)
+
+        all_sevs = [
+            _SEV_ORDER.get(f.get("severity", ""), 0)
+            for f in u_findings + matching_triage
+        ]
+        sev = max(all_sevs, default=1)
+        sev_label = {3: "High", 2: "Medium", 1: "Low", 0: "Informational"}.get(sev, "Low")
+
+        results.append({
+            "label": u_label,
+            "upgradeDiffDetectors": sorted({f.get("detector", "") for f in u_findings}),
+            "triageDetectors": sorted({f.get("detector", "") for f in matching_triage}),
+            "severity": sev_label,
+            "upgradeFindings": u_findings[:10],
+            "triageFindings": matching_triage[:10],
+        })
+
+    results.sort(key=lambda x: _SEV_ORDER.get(x.get("severity", ""), 0), reverse=True)
+    return results
+
+
+def score_high_entropy_contracts(
+    static_analysis: dict,
+    value_flow: dict,
+) -> list[dict]:
+    """Score contracts by opcode entropy and flag high-entropy custody contracts.
+
+    High Shannon entropy in the opcode distribution (> 5.5 bits) indicates
+    obfuscated, complex, or compiler-generated code.  Custody contracts with
+    high entropy deserve extra scrutiny as they may hide control-flow paths.
+
+    Parses ``entropy=X.XX`` from ``opcode-frequency`` finding descriptions.
+
+    Args:
+        static_analysis: Serialised :class:`StaticAnalysis` dict.
+        value_flow: Serialised value-flow artifact with ``valueCustody``.
+
+    Returns:
+        List of dicts sorted descending by entropy, with keys:
+            ``label``, ``entropy``, ``inCustody``, ``highEntropy``, ``topOpcodes``.
+    """
+    custody = _bytecode_custody_labels(value_flow)
+    _ENTROPY_THRESHOLD = 5.5
+
+    results: list[dict] = []
+    for run in static_analysis.get("runs", []):
+        for f in run.get("findings", []):
+            if f.get("detector") != "opcode-frequency":
+                continue
+            label = f.get("file", "")
+            desc = f.get("description", "")
+            m = re.search(r"entropy=(\d+\.\d+)", desc)
+            if not m:
+                continue
+            entropy = float(m.group(1))
+            top_match = re.search(r"top:\s*(.+)$", desc)
+            top_opcodes = top_match.group(1).strip() if top_match else ""
+            in_custody = _label_in_custody(label, custody) if custody else False
+            results.append({
+                "label": label,
+                "entropy": entropy,
+                "inCustody": in_custody,
+                "highEntropy": entropy > _ENTROPY_THRESHOLD,
+                "topOpcodes": top_opcodes,
+            })
+
+    results.sort(key=lambda x: x["entropy"], reverse=True)
+    return results
+
+
+def find_transient_storage_risks(
+    static_analysis: dict,
+    triage: dict,
+) -> list[dict]:
+    """Cross EIP-1153 transient storage risks with triage confirmed leads.
+
+    ``transient-storage-reentrancy-risk`` or ``transient-storage-uninitialised-read``
+    combined with a reentrancy or accounting confirmed lead on the same
+    contract creates a high-priority cross-function risk.
+
+    Args:
+        static_analysis: Serialised :class:`StaticAnalysis` dict.
+        triage: Serialised triage artifact with ``confirmedLeads``.
+
+    Returns:
+        List of dicts with keys:
+            ``label``, ``transientDetectors``, ``triageDetectors``,
+            ``reentrancyTriageHits``, ``transientFindings``, ``triageFindings``.
+        Sorted descending by ``reentrancyTriageHits``.
+    """
+    confirmed: list[dict] = triage.get("confirmedLeads", [])
+
+    triage_by_label: dict[str, list[dict]] = {}
+    for lead in confirmed:
+        lbl = lead.get("file", "")
+        if lbl:
+            triage_by_label.setdefault(lbl, []).append(lead)
+
+    transient_by_label: dict[str, list[dict]] = {}
+    for run in static_analysis.get("runs", []):
+        for f in run.get("findings", []):
+            if f.get("detector") not in _TRANSIENT_RISK_DETECTORS:
+                continue
+            lbl = f.get("file", "")
+            if lbl:
+                transient_by_label.setdefault(lbl, []).append(f)
+
+    if not transient_by_label:
+        return []
+
+    _REENTRANCY_KEYWORDS = frozenset({
+        "reentrancy", "reentrant", "accounting", "balance", "transfer",
+    })
+
+    results: list[dict] = []
+    for ts_label, ts_findings in transient_by_label.items():
+        matching_triage: list[dict] = []
+        for t_label, t_findings in triage_by_label.items():
+            if ts_label == t_label or ts_label.endswith(t_label) or t_label.endswith(ts_label):
+                matching_triage.extend(t_findings)
+
+        reentrancy_hits = sum(
+            1 for tl in matching_triage
+            if any(
+                kw in tl.get("detector", "").lower()
+                or kw in tl.get("description", "").lower()
+                for kw in _REENTRANCY_KEYWORDS
+            )
+        )
+        results.append({
+            "label": ts_label,
+            "transientDetectors": sorted({f.get("detector", "") for f in ts_findings}),
+            "triageDetectors": sorted({f.get("detector", "") for f in matching_triage}),
+            "reentrancyTriageHits": reentrancy_hits,
+            "transientFindings": ts_findings[:10],
+            "triageFindings": matching_triage[:10],
+        })
+
+    results.sort(key=lambda x: x["reentrancyTriageHits"], reverse=True)
+    return results
+
+
+def find_dead_code_in_custody(
+    static_analysis: dict,
+    value_flow: dict,
+) -> list[dict]:
+    """Detect unreachable JUMPDEST regions in direct-custody contracts.
+
+    Unreachable bytecode in custody contracts may hide deprecated logic,
+    emergency backdoors, or compiler artefacts that could be activated by
+    a future upgrade or unusual call path.
+
+    Args:
+        static_analysis: Serialised :class:`StaticAnalysis` dict.
+        value_flow: Serialised value-flow artifact with ``valueCustody``.
+
+    Returns:
+        List of dicts with keys:
+            ``label``, ``detector``, ``description``, ``inCustody``.
+    """
+    custody = _bytecode_custody_labels(value_flow)
+    if not custody:
+        return []
+
+    _DEAD_CODE_DETECTORS: frozenset[str] = frozenset({
+        "jumpdest-dead-code",
+        "jumpdest-unreachable",
+    })
+
+    results: list[dict] = []
+    seen: set[str] = set()
+
+    for run in static_analysis.get("runs", []):
+        for f in run.get("findings", []):
+            if f.get("detector") not in _DEAD_CODE_DETECTORS:
+                continue
+            label = f.get("file", "")
+            if not label or not _label_in_custody(label, custody):
+                continue
+            if label in seen:
+                continue
+            seen.add(label)
+            results.append({
+                "label": label,
+                "detector": f.get("detector"),
+                "description": f.get("description"),
+                "inCustody": True,
+            })
+
+    return results
+
+
+def score_gas_cliff_functions(
+    static_analysis: dict,
+    threat_model: dict,
+) -> list[dict]:
+    """Flag high-gas functions that overlap with the threat-model review queue.
+
+    A function with a worst-case gas estimate exceeding the threshold that is
+    also listed as a review entry point is a concrete DoS / gas-griefing
+    candidate.
+
+    Parses ``selector=gas`` pairs from ``function-gas-high`` finding
+    descriptions (e.g. ``"0xabc123=120,000"``).
+
+    Args:
+        static_analysis: Serialised :class:`StaticAnalysis` dict.
+        threat_model: Serialised threat-model artifact with ``reviewQueue``.
+
+    Returns:
+        List of dicts sorted descending by ``worstCaseGas``, with keys:
+            ``label``, ``selector``, ``worstCaseGas``, ``inReviewQueue``,
+            ``reviewQueueEntry``.
+    """
+    review_queue: list[dict] = threat_model.get("reviewQueue", [])
+
+    rq_names: set[str] = set()
+    for entry in review_queue:
+        for ep in entry.get("entryPoints", []):
+            rq_names.add(ep.lower())
+        name = entry.get("name", entry.get("contract", ""))
+        if name:
+            rq_names.add(name.lower())
+
+    results: list[dict] = []
+    for run in static_analysis.get("runs", []):
+        for f in run.get("findings", []):
+            if f.get("detector") != "function-gas-high":
+                continue
+            label = f.get("file", "")
+            desc = f.get("description", "")
+            # Parse "selector=gas" pairs: e.g. "0xabc123=120,000" or "(root)=55,000"
+            pairs = re.findall(r"(0x[0-9a-fA-F]+|\(root\))=(\d[\d,]*)", desc)
+            for sel, gas_str in pairs:
+                gas = int(gas_str.replace(",", ""))
+                in_rq = sel.lower() in rq_names or label.lower() in rq_names
+                rq_match = next(
+                    (
+                        e for e in review_queue
+                        if sel.lower() in [ep.lower() for ep in e.get("entryPoints", [])]
+                        or label.lower() in e.get("contract", "").lower()
+                    ),
+                    None,
+                )
+                results.append({
+                    "label": label,
+                    "selector": sel,
+                    "worstCaseGas": gas,
+                    "inReviewQueue": in_rq,
+                    "reviewQueueEntry": rq_match,
+                })
+
+    results.sort(key=lambda x: x["worstCaseGas"], reverse=True)
+    return results

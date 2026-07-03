@@ -15,6 +15,7 @@ from pathlib import Path
 from audit_core.models import (
     CandidateInterface,
     DetectedSelector,
+    ErcComplianceDiff,
     SelectorFingerprint,
 )
 from audit_core.runner import log, run, save_raw, which
@@ -337,6 +338,768 @@ def _fetch_bytecode_cast(address: str, rpc_url: str, repo: Path) -> str:
     if result.returncode == 0 and result.stdout:
         return result.stdout.strip()
     return ""
+
+
+# ── ERC compliance diff ────────────────────────────────────────────────────
+
+_RE_COMMENT = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
+
+_RE_FUNC_DECL = re.compile(
+    r"\bfunction\s+(\w+)\s*\(([^)]*)\)\s+"
+    r"([^{;]*)\{",
+)
+
+
+def _strip_comments(src: str) -> str:
+    """Remove Solidity single-line and multi-line comments."""
+    return _RE_COMMENT.sub("", src)
+
+
+def _collect_sol_files(repo: Path) -> list[Path]:
+    """Collect in-scope .sol files, excluding tests and deps."""
+    all_sol = list(repo.rglob("*.sol"))
+    dep_dirs = [repo / d for d in ("lib", "node_modules") if (repo / d).is_dir()]
+    test_dirs = [repo / d for d in ("test", "tests") if (repo / d).is_dir()]
+    source_files: list[Path] = []
+    for f in all_sol:
+        parts = f.relative_to(repo).parts
+        if any(f.is_relative_to(d) for d in dep_dirs):
+            continue
+        if any(f.is_relative_to(d) for d in test_dirs):
+            continue
+        if any(p in ("test", "tests", "mock", "mocks") for p in parts):
+            continue
+        if f.name.endswith(".t.sol") or f.name.startswith("Test"):
+            continue
+        source_files.append(f)
+    return sorted(source_files)
+
+
+def _detect_ercs_in_source(src: str) -> set[str]:
+    """Detect ERC standards claimed in a single source file."""
+    ercs: set[str] = set()
+    low = src.lower()
+    # ERC-20 indicators
+    if re.search(r"\b(?:erc20|ierc20|erc-20)\b", low):
+        ercs.add("ERC-20")
+    elif all(
+        re.search(rf"\bfunction\s+{fn}\b", src)
+        for fn in ("transfer", "approve", "balanceOf", "totalSupply")
+    ):
+        ercs.add("ERC-20")
+    # ERC-721
+    if re.search(r"\b(?:erc721|ierc721|erc-721)\b", low):
+        ercs.add("ERC-721")
+    # ERC-1155
+    if re.search(r"\b(?:erc1155|ierc1155|erc-1155)\b", low):
+        ercs.add("ERC-1155")
+    # ERC-4626
+    if re.search(r"\b(?:erc4626|ierc4626|erc-4626)\b", low):
+        ercs.add("ERC-4626")
+    elif all(
+        re.search(rf"\bfunction\s+{fn}\b", src)
+        for fn in ("convertToShares", "convertToAssets", "deposit", "withdraw", "totalAssets")
+    ):
+        ercs.add("ERC-4626")
+    # ERC-2612
+    if re.search(r"\b(?:erc2612|ierc2612|erc-2612)\b", low):
+        ercs.add("ERC-2612")
+    elif re.search(r"\bfunction\s+permit\b", src) and re.search(r"\bDOMAIN_SEPARATOR\b", src):
+        ercs.add("ERC-2612")
+    # ERC-165
+    if re.search(r"\b(?:erc165|ierc165|erc-165)\b", low):
+        ercs.add("ERC-165")
+    elif re.search(r"\bfunction\s+supportsInterface\b", src):
+        ercs.add("ERC-165")
+    return ercs
+
+
+def _extract_function_body(src: str, func_name: str) -> str | None:
+    """Extract the body of a named function (between outermost braces)."""
+    for m in _RE_FUNC_DECL.finditer(src):
+        if m.group(1) != func_name:
+            continue
+        start = m.end() - 1  # the opening {
+        depth = 0
+        for i in range(start, len(src)):
+            if src[i] == "{":
+                depth += 1
+            elif src[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    return src[start : i + 1]
+    return None
+
+
+def _has_return_bool(src: str, func_name: str) -> bool:
+    """Check whether a function's signature declares ``returns (bool)``."""
+    for m in _RE_FUNC_DECL.finditer(src):
+        if m.group(1) != func_name:
+            continue
+        qualifiers = m.group(3)
+        if re.search(r"returns\s*\(\s*bool\b", qualifiers):
+            return True
+    return False
+
+
+# ── per-ERC compliance rules ──────────────────────────────────────────────
+
+def _check_erc20(contract: str, src: str) -> list[ErcComplianceDiff]:
+    """Check ERC-20 behavioral compliance."""
+    diffs: list[ErcComplianceDiff] = []
+
+    # transfer must return bool
+    if re.search(r"\bfunction\s+transfer\s*\(", src):
+        if not _has_return_bool(src, "transfer"):
+            diffs.append(ErcComplianceDiff(
+                contract=contract,
+                standard="ERC-20",
+                function="transfer(address,uint256)",
+                issue="does not return bool",
+                specRequirement="MUST return bool (EIP-20)",
+                composabilityImpact="SafeERC20 wrappers revert; raw callers silently fail",
+                risk="high",
+            ))
+
+    # transferFrom must return bool
+    if re.search(r"\bfunction\s+transferFrom\s*\(", src):
+        if not _has_return_bool(src, "transferFrom"):
+            diffs.append(ErcComplianceDiff(
+                contract=contract,
+                standard="ERC-20",
+                function="transferFrom(address,address,uint256)",
+                issue="does not return bool",
+                specRequirement="MUST return bool (EIP-20)",
+                composabilityImpact="SafeERC20 wrappers revert; raw callers silently fail",
+                risk="high",
+            ))
+
+    # approve must return bool
+    if re.search(r"\bfunction\s+approve\s*\(", src):
+        if not _has_return_bool(src, "approve"):
+            diffs.append(ErcComplianceDiff(
+                contract=contract,
+                standard="ERC-20",
+                function="approve(address,uint256)",
+                issue="does not return bool",
+                specRequirement="MUST return bool (EIP-20)",
+                composabilityImpact="SafeERC20 wrappers revert; raw callers silently fail",
+                risk="high",
+            ))
+
+    # approve requires zero-first (USDT-style)
+    body = _extract_function_body(src, "approve")
+    if body and re.search(r"require\s*\(.*(?:==\s*0|allowance)", body):
+        diffs.append(ErcComplianceDiff(
+            contract=contract,
+            standard="ERC-20",
+            function="approve(address,uint256)",
+            issue="requires current allowance be zero before setting new value",
+            specRequirement="approve SHOULD allow overwrite (EIP-20); zero-first is non-standard",
+            composabilityImpact="composing contracts that approve(newAmount) directly get reverts",
+            risk="medium",
+        ))
+
+    # transfer fee-on-transfer detection
+    body = _extract_function_body(src, "transfer") or ""
+    body_from = _extract_function_body(src, "transferFrom") or ""
+    combined = body + body_from
+    if re.search(r"\b(?:fee|tax|burn)\b", combined, re.IGNORECASE) and re.search(
+        r"balances?\s*\[", combined
+    ):
+        diffs.append(ErcComplianceDiff(
+            contract=contract,
+            standard="ERC-20",
+            function="transfer/transferFrom",
+            issue="implements fee-on-transfer",
+            specRequirement="EIP-20 expects exact amount delivered; fee breaks this assumption",
+            composabilityImpact="composing protocols receive less than expected; accounting errors",
+            risk="medium",
+        ))
+
+    # ── event emission checks ──────────────────────────────────────────
+    # ERC-20: MUST emit Transfer event on transfer/transferFrom
+    for fn in ("transfer", "transferFrom"):
+        fn_body = _extract_function_body(src, fn)
+        if fn_body and not re.search(r"\bemit\s+Transfer\b|Transfer\s*\(", fn_body):
+            # Exclude if it delegates to a helper that likely emits
+            if not re.search(r"\b_transfer\b|\bsuper\.", fn_body):
+                diffs.append(ErcComplianceDiff(
+                    contract=contract,
+                    standard="ERC-20",
+                    function=fn,
+                    issue="does not emit Transfer event",
+                    specRequirement="MUST emit Transfer event (EIP-20)",
+                    composabilityImpact="composing protocols monitoring Transfer events miss state changes",
+                    risk="medium",
+                ))
+
+    # ERC-20: MUST emit Approval event on approve
+    approve_body = _extract_function_body(src, "approve")
+    if approve_body and not re.search(r"\bemit\s+Approval\b|Approval\s*\(", approve_body):
+        if not re.search(r"\b_approve\b|\bsuper\.", approve_body):
+            diffs.append(ErcComplianceDiff(
+                contract=contract,
+                standard="ERC-20",
+                function="approve(address,uint256)",
+                issue="does not emit Approval event",
+                specRequirement="MUST emit Approval event (EIP-20)",
+                composabilityImpact="composing protocols tracking allowances via events see stale data",
+                risk="medium",
+            ))
+
+    # ── decimals() hardcoding check ────────────────────────────────────
+    # Detect hardcoded 1e18 scaling without decimals() call — breaks with
+    # non-18-decimal tokens (USDC=6, WBTC=8, etc.)
+    if re.search(r"\b1e18\b|10\s*\*\*\s*18", src):
+        if not re.search(r"\bdecimals\s*\(\s*\)", src):
+            diffs.append(ErcComplianceDiff(
+                contract=contract,
+                standard="ERC-20",
+                function="(contract-level)",
+                issue="hardcoded 1e18 scaling without decimals() call",
+                specRequirement="decimals() is optional; callers MUST NOT assume 18 (EIP-20)",
+                composabilityImpact="breaks with USDC (6), WBTC (8), or other non-18-decimal tokens",
+                risk="medium",
+            ))
+
+    return diffs
+
+
+def _check_erc4626(contract: str, src: str) -> list[ErcComplianceDiff]:
+    """Check ERC-4626 behavioral compliance."""
+    diffs: list[ErcComplianceDiff] = []
+
+    # convertToAssets / convertToShares should not revert
+    for fn in ("convertToAssets", "convertToShares"):
+        body = _extract_function_body(src, fn)
+        if body and re.search(r"\brevert\b|\brequire\s*\(", body):
+            diffs.append(ErcComplianceDiff(
+                contract=contract,
+                standard="ERC-4626",
+                function=f"{fn}(uint256)",
+                issue="may revert",
+                specRequirement="MUST NOT revert (EIP-4626)",
+                composabilityImpact="composing routers that preview amounts will revert unexpectedly",
+                risk="medium",
+            ))
+
+    # roundUp in convertToAssets → should round down
+    body = _extract_function_body(src, "convertToAssets")
+    if body and re.search(r"\b(?:roundUp|[Rr]ound[Uu]p|mulDivUp|\+\s*1\b|\+\s*(?:rounding|1))", body):
+        diffs.append(ErcComplianceDiff(
+            contract=contract,
+            standard="ERC-4626",
+            function="convertToAssets(uint256)",
+            issue="rounds up instead of down",
+            specRequirement="MUST round down (EIP-4626 security considerations)",
+            composabilityImpact="composing routers over-estimate withdrawal amounts",
+            risk="medium",
+        ))
+
+    # convertToShares → should round down
+    body = _extract_function_body(src, "convertToShares")
+    if body and re.search(r"\b(?:roundUp|[Rr]ound[Uu]p|mulDivUp|\+\s*1\b|\+\s*(?:rounding|1))", body):
+        diffs.append(ErcComplianceDiff(
+            contract=contract,
+            standard="ERC-4626",
+            function="convertToShares(uint256)",
+            issue="rounds up instead of down",
+            specRequirement="MUST round down (EIP-4626 security considerations)",
+            composabilityImpact="composing depositors over-estimate shares received",
+            risk="medium",
+        ))
+
+    # previewMint → should round up
+    body = _extract_function_body(src, "previewMint")
+    if body and re.search(r"\b(?:roundDown|[Rr]ound[Dd]own|mulDivDown|mulDiv\b)", body):
+        if not re.search(r"\b(?:roundUp|[Rr]ound[Uu]p|mulDivUp)", body):
+            diffs.append(ErcComplianceDiff(
+                contract=contract,
+                standard="ERC-4626",
+                function="previewMint(uint256)",
+                issue="rounds down instead of up",
+                specRequirement="MUST round up (EIP-4626: favor vault)",
+                composabilityImpact="composing minters under-pay for shares; dust extraction",
+                risk="medium",
+            ))
+
+    # previewWithdraw → should round up
+    body = _extract_function_body(src, "previewWithdraw")
+    if body and re.search(r"\b(?:roundDown|[Rr]ound[Dd]own|mulDivDown|mulDiv\b)", body):
+        if not re.search(r"\b(?:roundUp|[Rr]ound[Uu]p|mulDivUp)", body):
+            diffs.append(ErcComplianceDiff(
+                contract=contract,
+                standard="ERC-4626",
+                function="previewWithdraw(uint256)",
+                issue="rounds down instead of up",
+                specRequirement="MUST round up (EIP-4626: favor vault)",
+                composabilityImpact="composing withdrawers burn fewer shares than needed; share inflation",
+                risk="medium",
+            ))
+
+    # maxDeposit returns type(uint256).max when vault has cap logic
+    body = _extract_function_body(src, "maxDeposit")
+    if body:
+        has_max = re.search(r"type\s*\(\s*uint256\s*\)\s*\.\s*max", body)
+        has_cap = re.search(r"\b(?:cap|limit|max[Ss]upply|depositLimit)\b", src)
+        if has_max and has_cap:
+            diffs.append(ErcComplianceDiff(
+                contract=contract,
+                standard="ERC-4626",
+                function="maxDeposit(address)",
+                issue="returns type(uint256).max despite vault cap",
+                specRequirement="MUST return actual max deposit considering limits (EIP-4626)",
+                composabilityImpact="composing routers deposit too much; transaction reverts",
+                risk="medium",
+            ))
+
+    # deposit/mint/withdraw/redeem missing revert on zero shares or zero assets
+    for fn in ("deposit", "mint", "withdraw", "redeem"):
+        if not re.search(rf"\bfunction\s+{fn}\b", src):
+            continue
+        body = _extract_function_body(src, fn)
+        if body and not re.search(r"\brequire\s*\(|revert\b|assert\b", body):
+            diffs.append(ErcComplianceDiff(
+                contract=contract,
+                standard="ERC-4626",
+                function=f"{fn}",
+                issue="no revert conditions found",
+                specRequirement=f"MUST revert when {fn} would result in zero output (EIP-4626)",
+                composabilityImpact="composing protocols may silently accept zero-value operations",
+                risk="low",
+            ))
+
+    # ── event emission: Deposit / Withdraw ─────────────────────────────
+    for fn, event in (("deposit", "Deposit"), ("mint", "Deposit"),
+                      ("withdraw", "Withdraw"), ("redeem", "Withdraw")):
+        fn_body = _extract_function_body(src, fn)
+        if fn_body and not re.search(
+            rf"\bemit\s+{event}\b|{event}\s*\(", fn_body
+        ):
+            if not re.search(r"\b_deposit\b|\b_withdraw\b|\bsuper\.", fn_body):
+                diffs.append(ErcComplianceDiff(
+                    contract=contract,
+                    standard="ERC-4626",
+                    function=fn,
+                    issue=f"does not emit {event} event",
+                    specRequirement=f"MUST emit {event} event (EIP-4626)",
+                    composabilityImpact=f"composing protocols monitoring {event} events miss vault state changes",
+                    risk="medium",
+                ))
+
+    # ── converter function purity ──────────────────────────────────────
+    # ERC-4626 converters MUST be deterministic view functions that do not
+    # depend on external mutable state. If they call external contracts,
+    # the return value is donation-attackable / manipulable.
+    for fn in ("convertToAssets", "convertToShares"):
+        fn_body = _extract_function_body(src, fn)
+        if fn_body and re.search(
+            r"\.\w+\s*\(|I\w+\s*\(\s*\w+\s*\)\s*\.\w+",
+            fn_body,
+        ):
+            # Exclude self-calls (totalAssets, totalSupply) which are expected
+            stripped = re.sub(
+                r"\b(?:totalAssets|totalSupply|balanceOf)\s*\(",
+                "",
+                fn_body,
+            )
+            if re.search(
+                r"\.(?:latestAnswer|getReserves|balanceOf|totalAssets|getRate|exchangeRate)\s*\(",
+                stripped,
+            ):
+                diffs.append(ErcComplianceDiff(
+                    contract=contract,
+                    standard="ERC-4626",
+                    function=f"{fn}(uint256)",
+                    issue="calls external state in converter",
+                    specRequirement="converters SHOULD be deterministic view functions (EIP-4626 security considerations)",
+                    composabilityImpact="composing routers get manipulable preview values; donation/oracle attack vector",
+                    risk="high",
+                ))
+
+    # ── first-depositor / inflation attack protection ──────────────────
+    # ERC-4626 vaults without virtual shares/assets or minimum deposit are
+    # vulnerable to share-price inflation (first depositor donates to vault).
+    has_virtual = bool(re.search(
+        r"\b(?:_?virtual[Ss]hares|_?virtual[Aa]ssets|_DECIMALS_OFFSET|_?decimalsOffset|1\s*[+*])\b",
+        src,
+    ))
+    has_min_deposit = bool(re.search(
+        r"\brequire\s*\(.*(?:shares|assets)\s*(?:>=\s*[2-9]\d*|>=\s*1[0-9]+|>\s*[1-9]\d*)",
+        src,
+    ))
+    if not has_virtual and not has_min_deposit:
+        # Only flag if it actually implements deposit
+        if re.search(r"\bfunction\s+deposit\b", src):
+            diffs.append(ErcComplianceDiff(
+                contract=contract,
+                standard="ERC-4626",
+                function="deposit(uint256,address)",
+                issue="no first-depositor / inflation attack protection",
+                specRequirement="EIP-4626 security considerations: vaults SHOULD use virtual shares/assets offset",
+                composabilityImpact="first depositor can inflate share price via donation; subsequent depositors lose funds via rounding",
+                risk="high",
+            ))
+
+    return diffs
+
+
+def _check_erc2612(contract: str, src: str) -> list[ErcComplianceDiff]:
+    """Check ERC-2612 (permit) behavioral compliance."""
+    diffs: list[ErcComplianceDiff] = []
+
+    body = _extract_function_body(src, "permit")
+    if body:
+        # Must check deadline
+        if not re.search(r"\bdeadline\b", body):
+            diffs.append(ErcComplianceDiff(
+                contract=contract,
+                standard="ERC-2612",
+                function="permit(address,address,uint256,uint256,uint8,bytes32,bytes32)",
+                issue="does not check deadline",
+                specRequirement="MUST revert if block.timestamp > deadline (EIP-2612)",
+                composabilityImpact="signatures valid forever; replay risk across composing protocols",
+                risk="high",
+            ))
+
+        # Must check nonce
+        if not re.search(r"\bnonce", body, re.IGNORECASE):
+            diffs.append(ErcComplianceDiff(
+                contract=contract,
+                standard="ERC-2612",
+                function="permit(address,address,uint256,uint256,uint8,bytes32,bytes32)",
+                issue="does not check nonce",
+                specRequirement="MUST use and increment nonce (EIP-2612)",
+                composabilityImpact="signature replay allows repeated approvals",
+                risk="high",
+            ))
+
+        # Must use ecrecover or ECDSA library for signature verification
+        if not re.search(r"\becrecover\b|\bECDSA\.recover\b|\bSignatureChecker\b", body):
+            if not re.search(r"\bsuper\.\s*permit\b", body):
+                diffs.append(ErcComplianceDiff(
+                    contract=contract,
+                    standard="ERC-2612",
+                    function="permit(address,address,uint256,uint256,uint8,bytes32,bytes32)",
+                    issue="no ecrecover or ECDSA.recover in permit body",
+                    specRequirement="MUST verify signature via ecrecover (EIP-2612)",
+                    composabilityImpact="forged permit signatures accepted; unauthorized approvals via composing protocols",
+                    risk="critical",
+                ))
+
+    # DOMAIN_SEPARATOR should incorporate chainId to prevent cross-chain replay
+    ds_body = _extract_function_body(src, "DOMAIN_SEPARATOR")
+    if ds_body:
+        if not re.search(r"\bchainId\b|\bblock\.chainid\b|chain_id", ds_body, re.IGNORECASE):
+            diffs.append(ErcComplianceDiff(
+                contract=contract,
+                standard="ERC-2612",
+                function="DOMAIN_SEPARATOR()",
+                issue="DOMAIN_SEPARATOR does not include chainId",
+                specRequirement="DOMAIN_SEPARATOR MUST include chainId (EIP-712)",
+                composabilityImpact="permit signatures valid on forked chains; cross-chain replay",
+                risk="high",
+            ))
+    elif re.search(r"\bDOMAIN_SEPARATOR\b", src):
+        # Check if DOMAIN_SEPARATOR is an immutable that doesn't recompute
+        # on chain fork (should recompute when block.chainid changes)
+        if re.search(r"\bimmutable\b[^;]*\bDOMAIN_SEPARATOR\b", src):
+            diffs.append(ErcComplianceDiff(
+                contract=contract,
+                standard="ERC-2612",
+                function="DOMAIN_SEPARATOR",
+                issue="DOMAIN_SEPARATOR stored as immutable without recomputation on chainId change",
+                specRequirement="DOMAIN_SEPARATOR SHOULD be recomputed if chainId changes (EIP-712 fork protection)",
+                composabilityImpact="post-fork permit signatures remain valid on both chains",
+                risk="medium",
+            ))
+
+    return diffs
+
+
+def _check_erc165(contract: str, src: str) -> list[ErcComplianceDiff]:
+    """Check ERC-165 behavioral compliance."""
+    diffs: list[ErcComplianceDiff] = []
+
+    # If contract claims ERC-165 but has no supportsInterface
+    if not re.search(r"\bfunction\s+supportsInterface\b", src):
+        diffs.append(ErcComplianceDiff(
+            contract=contract,
+            standard="ERC-165",
+            function="supportsInterface(bytes4)",
+            issue="missing supportsInterface implementation",
+            specRequirement="MUST implement supportsInterface (EIP-165)",
+            composabilityImpact="composing protocols cannot detect capabilities; fall back to wrong path",
+            risk="medium",
+        ))
+    else:
+        body = _extract_function_body(src, "supportsInterface")
+        if body:
+            # Must return true for 0x01ffc9a7 (ERC-165 interface ID)
+            if not re.search(r"0x01ffc9a7", body):
+                diffs.append(ErcComplianceDiff(
+                    contract=contract,
+                    standard="ERC-165",
+                    function="supportsInterface(bytes4)",
+                    issue="does not check for ERC-165 interface ID (0x01ffc9a7)",
+                    specRequirement="MUST return true for 0x01ffc9a7 (EIP-165)",
+                    composabilityImpact="ERC-165 detection itself fails",
+                    risk="low",
+                ))
+
+            # Must return false for 0xffffffff
+            if not re.search(r"0xffffffff", body) and not re.search(r"\bsuper\.\s*supportsInterface\b", body):
+                diffs.append(ErcComplianceDiff(
+                    contract=contract,
+                    standard="ERC-165",
+                    function="supportsInterface(bytes4)",
+                    issue="does not explicitly return false for 0xffffffff",
+                    specRequirement="MUST return false for 0xffffffff (EIP-165)",
+                    composabilityImpact="composing protocols may misidentify supported interfaces",
+                    risk="low",
+                ))
+
+    return diffs
+
+
+def _check_erc721(contract: str, src: str) -> list[ErcComplianceDiff]:
+    """Check ERC-721 behavioral compliance."""
+    diffs: list[ErcComplianceDiff] = []
+
+    # safeTransferFrom must check onERC721Received
+    body = _extract_function_body(src, "safeTransferFrom")
+    if body and not re.search(r"onERC721Received|_checkOnERC721Received", body):
+        diffs.append(ErcComplianceDiff(
+            contract=contract,
+            standard="ERC-721",
+            function="safeTransferFrom(address,address,uint256)",
+            issue="does not call onERC721Received",
+            specRequirement="MUST call onERC721Received on receiver (EIP-721)",
+            composabilityImpact="tokens sent to contracts without handler are permanently lost",
+            risk="high",
+        ))
+
+    # safeTransferFrom — verify return selector is checked
+    if body and re.search(r"onERC721Received|_checkOnERC721Received", body):
+        if not re.search(
+            r"onERC721Received\.selector|0x150b7a02|_checkOnERC721Received|(?:require|revert).*(?:selector|0x150b7a02)",
+            body,
+        ):
+            diffs.append(ErcComplianceDiff(
+                contract=contract,
+                standard="ERC-721",
+                function="safeTransferFrom(address,address,uint256)",
+                issue="calls onERC721Received but does not verify return selector",
+                specRequirement="MUST check that onERC721Received returns 0x150b7a02 (EIP-721)",
+                composabilityImpact="tokens accepted by contracts that don't properly implement the receiver interface",
+                risk="medium",
+            ))
+
+    # transferFrom must validate ownership / approval
+    body = _extract_function_body(src, "transferFrom")
+    if body and not re.search(r"\b(?:require|revert|assert)\b", body):
+        diffs.append(ErcComplianceDiff(
+            contract=contract,
+            standard="ERC-721",
+            function="transferFrom(address,address,uint256)",
+            issue="no validation found in transferFrom",
+            specRequirement="MUST revert unless caller is owner/approved (EIP-721)",
+            composabilityImpact="unauthorized transfers possible through composing protocols",
+            risk="high",
+        ))
+
+    # Transfer event emission
+    for fn in ("transferFrom", "safeTransferFrom"):
+        fn_body = _extract_function_body(src, fn)
+        if fn_body and not re.search(r"\bemit\s+Transfer\b|Transfer\s*\(", fn_body):
+            if not re.search(r"\b_transfer\b|\b_safeTransfer\b|\bsuper\.", fn_body):
+                diffs.append(ErcComplianceDiff(
+                    contract=contract,
+                    standard="ERC-721",
+                    function=fn,
+                    issue="does not emit Transfer event",
+                    specRequirement="MUST emit Transfer event on any NFT transfer (EIP-721)",
+                    composabilityImpact="composing protocols (marketplaces, indexers) monitoring Transfer events miss ownership changes",
+                    risk="medium",
+                ))
+
+    # Approval event emission
+    approve_body = _extract_function_body(src, "approve")
+    if approve_body and not re.search(r"\bemit\s+Approval\b|Approval\s*\(", approve_body):
+        if not re.search(r"\b_approve\b|\bsuper\.", approve_body):
+            diffs.append(ErcComplianceDiff(
+                contract=contract,
+                standard="ERC-721",
+                function="approve(address,uint256)",
+                issue="does not emit Approval event",
+                specRequirement="MUST emit Approval event (EIP-721)",
+                composabilityImpact="composing protocols tracking approvals via events see stale data",
+                risk="medium",
+            ))
+
+    return diffs
+
+
+def _check_erc1155(contract: str, src: str) -> list[ErcComplianceDiff]:
+    """Check ERC-1155 behavioral compliance."""
+    diffs: list[ErcComplianceDiff] = []
+
+    # safeTransferFrom must check onERC1155Received
+    body = _extract_function_body(src, "safeTransferFrom")
+    if body and not re.search(r"onERC1155Received|_doSafeTransferAcceptanceCheck", body):
+        diffs.append(ErcComplianceDiff(
+            contract=contract,
+            standard="ERC-1155",
+            function="safeTransferFrom(address,address,uint256,uint256,bytes)",
+            issue="does not call onERC1155Received",
+            specRequirement="MUST call onERC1155Received on receiver (EIP-1155)",
+            composabilityImpact="tokens sent to contracts without handler are permanently lost",
+            risk="high",
+        ))
+
+    # safeTransferFrom — verify return selector is checked
+    if body and re.search(r"onERC1155Received|_doSafeTransferAcceptanceCheck", body):
+        if not re.search(
+            r"onERC1155Received\.selector|0xf23a6e61|_doSafeTransferAcceptanceCheck|(?:require|revert).*(?:selector|0xf23a6e61)",
+            body,
+        ):
+            diffs.append(ErcComplianceDiff(
+                contract=contract,
+                standard="ERC-1155",
+                function="safeTransferFrom(address,address,uint256,uint256,bytes)",
+                issue="calls onERC1155Received but does not verify return selector",
+                specRequirement="MUST check that onERC1155Received returns 0xf23a6e61 (EIP-1155)",
+                composabilityImpact="tokens accepted by contracts that don't properly implement the receiver interface",
+                risk="medium",
+            ))
+
+    # safeBatchTransferFrom must check onERC1155BatchReceived
+    body = _extract_function_body(src, "safeBatchTransferFrom")
+    if body and not re.search(r"onERC1155BatchReceived|_doSafeBatchTransferAcceptanceCheck", body):
+        diffs.append(ErcComplianceDiff(
+            contract=contract,
+            standard="ERC-1155",
+            function="safeBatchTransferFrom(address,address,uint256[],uint256[],bytes)",
+            issue="does not call onERC1155BatchReceived",
+            specRequirement="MUST call onERC1155BatchReceived on receiver (EIP-1155)",
+            composabilityImpact="batch-transferred tokens to contracts without handler are permanently lost",
+            risk="high",
+        ))
+
+    # safeBatchTransferFrom — verify return selector is checked
+    if body and re.search(r"onERC1155BatchReceived|_doSafeBatchTransferAcceptanceCheck", body):
+        if not re.search(
+            r"onERC1155BatchReceived\.selector|0xbc197c81|_doSafeBatchTransferAcceptanceCheck|(?:require|revert).*(?:selector|0xbc197c81)",
+            body,
+        ):
+            diffs.append(ErcComplianceDiff(
+                contract=contract,
+                standard="ERC-1155",
+                function="safeBatchTransferFrom(address,address,uint256[],uint256[],bytes)",
+                issue="calls onERC1155BatchReceived but does not verify return selector",
+                specRequirement="MUST check that onERC1155BatchReceived returns 0xbc197c81 (EIP-1155)",
+                composabilityImpact="batch tokens accepted by contracts that don't properly implement the receiver interface",
+                risk="medium",
+            ))
+
+    # TransferSingle / TransferBatch event emission
+    st_body = _extract_function_body(src, "safeTransferFrom")
+    if st_body and not re.search(r"\bemit\s+TransferSingle\b|TransferSingle\s*\(", st_body):
+        if not re.search(r"\b_safeTransferFrom\b|\b_doSafe|\bsuper\.", st_body):
+            diffs.append(ErcComplianceDiff(
+                contract=contract,
+                standard="ERC-1155",
+                function="safeTransferFrom",
+                issue="does not emit TransferSingle event",
+                specRequirement="MUST emit TransferSingle event (EIP-1155)",
+                composabilityImpact="composing protocols monitoring ERC-1155 events miss transfers",
+                risk="medium",
+            ))
+
+    bt_body = _extract_function_body(src, "safeBatchTransferFrom")
+    if bt_body and not re.search(r"\bemit\s+TransferBatch\b|TransferBatch\s*\(", bt_body):
+        if not re.search(r"\b_safeBatchTransferFrom\b|\b_doSafe|\bsuper\.", bt_body):
+            diffs.append(ErcComplianceDiff(
+                contract=contract,
+                standard="ERC-1155",
+                function="safeBatchTransferFrom",
+                issue="does not emit TransferBatch event",
+                specRequirement="MUST emit TransferBatch event (EIP-1155)",
+                composabilityImpact="composing protocols monitoring ERC-1155 events miss batch transfers",
+                risk="medium",
+            ))
+
+    return diffs
+
+
+_ERC_CHECKERS: dict[str, callable] = {
+    "ERC-20": _check_erc20,
+    "ERC-4626": _check_erc4626,
+    "ERC-2612": _check_erc2612,
+    "ERC-165": _check_erc165,
+    "ERC-721": _check_erc721,
+    "ERC-1155": _check_erc1155,
+}
+
+
+def scan_erc_compliance_diff(
+    repo: Path,
+    fingerprint: dict,
+) -> list[ErcComplianceDiff]:
+    """Scan source files for ERC behavioral non-compliance.
+
+    Combines ERCs detected from upstream ``fingerprint.ercsDetected`` with
+    source-level detection, then runs per-ERC compliance checkers.
+    """
+    _log("starting ERC compliance diff scan")
+
+    sol_files = _collect_sol_files(repo)
+    if not sol_files:
+        _log("no .sol files found")
+        return []
+
+    # ERCs from upstream fingerprint
+    upstream_ercs: set[str] = set()
+    for e in fingerprint.get("ercsDetected", []):
+        normed = str(e).upper().replace("ERC", "ERC-").replace("ERC--", "ERC-")
+        if not normed.startswith("ERC-"):
+            normed = f"ERC-{normed}"
+        upstream_ercs.add(normed)
+
+    diffs: list[ErcComplianceDiff] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    for f in sol_files:
+        try:
+            raw = f.read_text(errors="replace")
+        except OSError:
+            continue
+
+        src = _strip_comments(raw)
+        if not src.strip():
+            continue
+
+        try:
+            rel = str(f.relative_to(repo))
+        except ValueError:
+            rel = f.name
+
+        # Detect ERCs in this file (union with upstream)
+        file_ercs = _detect_ercs_in_source(src) | upstream_ercs
+
+        for erc in file_ercs:
+            checker = _ERC_CHECKERS.get(erc)
+            if not checker:
+                continue
+            for d in checker(rel, src):
+                key = (d.contract, d.function, d.issue)
+                if key not in seen:
+                    seen.add(key)
+                    diffs.append(d)
+
+    _log(f"done: {len(diffs)} compliance issues found")
+    return diffs
 
 
 def run_selector_fingerprint(

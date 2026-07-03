@@ -102,6 +102,36 @@ TRANSIENT_STORAGE_PATTERN = re.compile(
     r"\b(tstore|tload|transient)\b", re.IGNORECASE
 )
 
+# Role setup in constructor/initializer — detect _grantRole/_setupRole/transferOwnership
+ROLE_SETUP_PATTERN = re.compile(
+    r"\b(_grantRole|_setupRole|grantRole|transferOwnership)\s*\(",
+    re.MULTILINE,
+)
+
+# DEFAULT_ADMIN_ROLE reference
+DEFAULT_ADMIN_ROLE_PATTERN = re.compile(
+    r"\bDEFAULT_ADMIN_ROLE\b", re.MULTILINE
+)
+
+# Timelock bypass: delay settable to 0 or MINIMUM_DELAY = 0
+TIMELOCK_ZERO_DELAY_PATTERN = re.compile(
+    r"MINIMUM_DELAY\s*=\s*0\b|setDelay\s*\(|updateDelay\s*\(",
+    re.MULTILINE,
+)
+
+# ecrecover usage
+ECRECOVER_PATTERN = re.compile(
+    r"\becrecover\s*\(", re.MULTILINE
+)
+
+# Zero-address check after ecrecover
+ECRECOVER_ZERO_CHECK_PATTERN = re.compile(
+    r"!=\s*address\s*\(\s*0[x0]*\s*\)|==\s*address\s*\(\s*0[x0]*\s*\)"
+    r"|recovered\s*!=\s*address\s*\(|signer\s*!=\s*address\s*\("
+    r"|ECDSA\.recover|SignatureChecker",
+    re.MULTILINE,
+)
+
 # Function with modifier — capture function name + modifiers on same/next line
 FUNC_WITH_MOD_PATTERN = re.compile(
     r"function\s+(\w+)\s*\([^)]*\)\s*(?:external|public|internal|private)?"
@@ -129,6 +159,11 @@ class _FileScanResult:
     create2_present: bool = False
     selfdestruct_present: bool = False
     transient_storage: bool = False
+    role_setup_in_init: bool = False
+    default_admin_role_assigned: bool = False
+    timelock_bypass_risks: list[str] = field(default_factory=list)
+    ecrecover_used: bool = False
+    ecrecover_zero_checked: bool = False
 
 
 # ── source scanning ────────────────────────────────────────────────────────
@@ -210,6 +245,24 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
     # Transient storage (EIP-1153)
     if TRANSIENT_STORAGE_PATTERN.search(text):
         result.transient_storage = True
+
+    # Role setup in constructor/initializer
+    if ROLE_SETUP_PATTERN.search(text):
+        result.role_setup_in_init = True
+    if DEFAULT_ADMIN_ROLE_PATTERN.search(text):
+        result.default_admin_role_assigned = True
+
+    # Timelock bypass risks
+    for m in TIMELOCK_ZERO_DELAY_PATTERN.finditer(text):
+        token = m.group(0).strip()
+        if token not in result.timelock_bypass_risks:
+            result.timelock_bypass_risks.append(token)
+
+    # ecrecover zero-address check
+    if ECRECOVER_PATTERN.search(text):
+        result.ecrecover_used = True
+        if ECRECOVER_ZERO_CHECK_PATTERN.search(text):
+            result.ecrecover_zero_checked = True
 
     return result
 
@@ -374,6 +427,24 @@ def _detect_trust_boundaries(
     if has_create2:
         boundaries.append("factory → child contracts (CREATE2 deterministic deployment)")
 
+    # Role misconfiguration (2.6): roles managed but DEFAULT_ADMIN_ROLE not assigned
+    has_role_mgmt = any(r.role_mgmt_present or r.role_setup_in_init for r in scan_results)
+    has_default_admin = any(r.default_admin_role_assigned for r in scan_results)
+    if has_role_mgmt and not has_default_admin:
+        boundaries.append("role misconfiguration → DEFAULT_ADMIN_ROLE not explicitly assigned")
+
+    # Timelock bypass (2.7): timelock present but delay can be set to 0
+    has_timelock_bypass = any(r.timelock_bypass_risks for r in scan_results)
+    if has_timelock and has_timelock_bypass:
+        bypass_details = [risk for r in scan_results for risk in r.timelock_bypass_risks]
+        boundaries.append(f"timelock bypass risk → delay may be set to 0 ({', '.join(bypass_details)})")
+
+    # ecrecover zero-address (2.8): ecrecover used without zero check
+    has_ecrecover = any(r.ecrecover_used for r in scan_results)
+    has_zero_check = any(r.ecrecover_zero_checked for r in scan_results)
+    if has_ecrecover and not has_zero_check:
+        boundaries.append("signature → ecrecover without address(0) check")
+
     return boundaries
 
 
@@ -436,6 +507,20 @@ def _find_source_root(repo: Path) -> Path:
     return repo
 
 
+def _find_source_root_rs(repo: Path) -> Path:
+    """Locate the main Rust/Soroban source directory."""
+    for d in _SOURCE_DIRS:
+        candidate = repo / d
+        if candidate.is_dir() and any(candidate.rglob("*.rs")):
+            return candidate
+    # Soroban workspaces may have contracts/* layout
+    for sub in ("contracts", "crates"):
+        candidate = repo / sub
+        if candidate.is_dir() and any(candidate.rglob("*.rs")):
+            return candidate
+    return repo
+
+
 def _collect_source_files(repo: Path, source_root: Path) -> list[Path]:
     """Collect source .sol files, excluding tests and deps."""
     all_sol = list(repo.rglob("*.sol"))
@@ -459,6 +544,270 @@ def _collect_source_files(repo: Path, source_root: Path) -> list[Path]:
     return source_files
 
 
+def _collect_rs_source_files(repo: Path) -> list[Path]:
+    """Collect source .rs files, excluding tests, deps, and build artefacts."""
+    all_rs = list(repo.rglob("*.rs"))
+    source_files: list[Path] = []
+    for f in all_rs:
+        parts = f.relative_to(repo).parts
+        if "target" in parts:
+            continue
+        if any(p in ("test", "tests", "mock", "mocks", "examples") for p in parts):
+            continue
+        if f.name.startswith("test_") or f.name == "tests.rs":
+            continue
+        # Skip test modules inside src/ (inline #[cfg(test)] handled at scan time)
+        source_files.append(f)
+    return source_files
+
+
+# ── Soroban / Rust control-plane patterns ──────────────────────────────────
+
+# Soroban authorization primitives
+SOROBAN_AUTH_PATTERN = re.compile(
+    r"\b(require_auth|require_auth_for_args)\b",
+)
+
+# Generic Rust access-control patterns
+RUST_ADMIN_CHECK_PATTERN = re.compile(
+    r"\b(is_admin|is_owner|only_admin|only_owner|check_admin|check_owner"
+    r"|assert_admin|assert_owner|has_role|check_role)\b",
+)
+
+# Soroban storage modifiers (persistent / temporary / instance)
+SOROBAN_STORAGE_PATTERN = re.compile(
+    r"\benv\.(storage)\(\)\.(persistent|temporary|instance)\(\)",
+)
+
+# Soroban initialisation (commonly `fn initialize(`)
+SOROBAN_INIT_PATTERN = re.compile(
+    r"fn\s+(initialize|init|setup)\s*\(",
+    re.MULTILINE,
+)
+
+# Soroban setter functions (set_*, update_*, change_*)
+SOROBAN_SETTER_PATTERN = re.compile(
+    r"fn\s+(set_\w+|update_\w+|change_\w+)\s*\(",
+    re.MULTILINE,
+)
+
+# Soroban pause / emergency patterns
+SOROBAN_EMERGENCY_PATTERN = re.compile(
+    r"\b(pause|unpause|emergency|is_paused|set_paused)\b",
+    re.IGNORECASE,
+)
+
+# Soroban upgrade (Wasm update)
+SOROBAN_UPGRADE_PATTERN = re.compile(
+    r"\b(update_current_contract_wasm|deployer\(\)\.update_current_contract_wasm)\b",
+)
+
+# Soroban contract invocation (cross-contract calls)
+SOROBAN_INVOKE_PATTERN = re.compile(
+    r"\.invoke\s*\(|env\.invoke_contract\b",
+)
+
+# Soroban token trait and standard SEP-41
+SOROBAN_TOKEN_PATTERN = re.compile(
+    r"\b(StellarAssetClient|TokenClient|token::|SEP-?0?41)\b",
+)
+
+# Soroban Address type usage (privilege boundaries)
+SOROBAN_ADDRESS_PATTERN = re.compile(r"\bAddress\b")
+
+# Panic / unwrap in privileged paths (Rust-specific risk)
+SOROBAN_PANIC_PATTERN = re.compile(
+    r"\b(panic!|unwrap\(\)|expect\()\b",
+)
+
+
+@dataclass
+class _RsFileScanResult:
+    path: str = ""
+    auth_calls: list[str] = field(default_factory=list)
+    admin_checks: list[str] = field(default_factory=list)
+    setters: list[str] = field(default_factory=list)
+    initializers: list[str] = field(default_factory=list)
+    emergency_functions: list[str] = field(default_factory=list)
+    upgrade_present: bool = False
+    cross_contract_calls: int = 0
+    token_interactions: bool = False
+    panics_in_code: int = 0
+    storage_types_used: list[str] = field(default_factory=list)
+    address_params: int = 0
+
+
+def _scan_rs_file(path: Path, rel: str) -> _RsFileScanResult:
+    """Scan a single Rust/Soroban file for control-plane patterns."""
+    result = _RsFileScanResult(path=rel)
+    try:
+        text = path.read_text(errors="replace")
+    except OSError:
+        return result
+
+    # Strip #[cfg(test)] modules to avoid false positives
+    text = re.sub(r"#\[cfg\(test\)\]\s*mod\s+\w+\s*\{.*", "", text, flags=re.DOTALL)
+
+    for m in SOROBAN_AUTH_PATTERN.finditer(text):
+        result.auth_calls.append(m.group(1))
+
+    for m in RUST_ADMIN_CHECK_PATTERN.finditer(text):
+        if m.group(1) not in result.admin_checks:
+            result.admin_checks.append(m.group(1))
+
+    for m in SOROBAN_SETTER_PATTERN.finditer(text):
+        result.setters.append(m.group(1))
+
+    for m in SOROBAN_INIT_PATTERN.finditer(text):
+        result.initializers.append(m.group(1))
+
+    for m in SOROBAN_EMERGENCY_PATTERN.finditer(text):
+        token = m.group(1).lower()
+        if token not in result.emergency_functions:
+            result.emergency_functions.append(token)
+
+    if SOROBAN_UPGRADE_PATTERN.search(text):
+        result.upgrade_present = True
+
+    result.cross_contract_calls = len(SOROBAN_INVOKE_PATTERN.findall(text))
+
+    if SOROBAN_TOKEN_PATTERN.search(text):
+        result.token_interactions = True
+
+    result.panics_in_code = len(SOROBAN_PANIC_PATTERN.findall(text))
+
+    for m in SOROBAN_STORAGE_PATTERN.finditer(text):
+        st = m.group(2)
+        if st not in result.storage_types_used:
+            result.storage_types_used.append(st)
+
+    result.address_params = len(SOROBAN_ADDRESS_PATTERN.findall(text))
+
+    return result
+
+
+def _build_soroban_actors(
+    scan_results: list[_RsFileScanResult], scope_actors: list[dict],
+) -> list[Actor]:
+    """Assemble actor list from Soroban scan results."""
+    actor_map: dict[str, Actor] = {}
+
+    for sa in scope_actors:
+        name = sa.get("name", "").lower()
+        if name:
+            actor_map[name] = Actor(
+                name=name,
+                trustLevel=sa.get("trustLevel", ""),
+                powers=list(sa.get("powers", [])),
+                type="scope-defined",
+            )
+
+    # Discover actors from auth patterns
+    for res in scan_results:
+        if res.auth_calls:
+            if "contract-caller" not in actor_map:
+                actor_map["contract-caller"] = Actor(
+                    name="contract-caller",
+                    instant=True,
+                    type="auth-discovered",
+                )
+            for func in res.setters:
+                power = f"{func} ({res.path})"
+                if power not in actor_map["contract-caller"].powers:
+                    actor_map["contract-caller"].powers.append(power)
+
+        for check in res.admin_checks:
+            role = check.replace("is_", "").replace("only_", "").replace("check_", "").replace("assert_", "")
+            if role and role not in actor_map:
+                actor_map[role] = Actor(
+                    name=role, instant=True, type="admin-check-discovered",
+                )
+            if role in actor_map:
+                for func in res.setters:
+                    power = f"{func} ({res.path})"
+                    if power not in actor_map[role].powers:
+                        actor_map[role].powers.append(power)
+
+    # Upgrade capability actor
+    has_upgrade = any(r.upgrade_present for r in scan_results)
+    if has_upgrade:
+        if "upgrader" not in actor_map:
+            actor_map["upgrader"] = Actor(
+                name="upgrader", instant=True, type="upgrade-discovered",
+            )
+        for res in scan_results:
+            if res.upgrade_present:
+                power = f"update_current_contract_wasm ({res.path})"
+                if power not in actor_map["upgrader"].powers:
+                    actor_map["upgrader"].powers.append(power)
+
+    # Pause capability
+    has_pause = any("pause" in res.emergency_functions for res in scan_results)
+    if has_pause:
+        if "pauser" not in actor_map:
+            actor_map["pauser"] = Actor(
+                name="pauser", instant=True, type="emergency-discovered",
+            )
+
+    return sorted(actor_map.values(), key=lambda a: a.name)
+
+
+def _detect_soroban_auth_model(scan_results: list[_RsFileScanResult]) -> str:
+    """Determine the overall authorization model for Soroban contracts."""
+    has_auth = any(r.auth_calls for r in scan_results)
+    has_admin = any(r.admin_checks for r in scan_results)
+    has_upgrade = any(r.upgrade_present for r in scan_results)
+
+    parts: list[str] = []
+    if has_auth:
+        parts.append("Soroban require_auth")
+    if has_admin:
+        parts.append("admin-checked")
+    if has_upgrade:
+        parts.append("upgradeable")
+    if not parts:
+        parts.append("none detected")
+    return " + ".join(parts)
+
+
+def _detect_soroban_trust_boundaries(
+    scan_results: list[_RsFileScanResult], actors: list[Actor],
+) -> list[str]:
+    """Identify trust boundaries from Soroban scan results."""
+    boundaries: list[str] = []
+    actor_names = {a.name for a in actors}
+
+    if "admin" in actor_names or "owner" in actor_names:
+        boundaries.append("admin → contract (privileged configuration)")
+
+    has_auth = any(r.auth_calls for r in scan_results)
+    if has_auth:
+        boundaries.append("caller → contract (require_auth boundary)")
+
+    has_init = any(r.initializers for r in scan_results)
+    if has_init:
+        boundaries.append("deployer → contract (initialization)")
+
+    has_upgrade = any(r.upgrade_present for r in scan_results)
+    if has_upgrade:
+        boundaries.append("upgrader → contract (WASM code replacement)")
+
+    has_cross = any(r.cross_contract_calls > 0 for r in scan_results)
+    if has_cross:
+        boundaries.append("contract → external contract (cross-contract invocations)")
+
+    has_panic = any(r.panics_in_code > 0 for r in scan_results)
+    if has_panic:
+        total_panics = sum(r.panics_in_code for r in scan_results)
+        boundaries.append(f"panic/unwrap risk → {total_panics} instances (DoS vector)")
+
+    has_pause = any("pause" in r.emergency_functions for r in scan_results)
+    if has_pause:
+        boundaries.append("emergency → contract (pause/unpause)")
+
+    return boundaries
+
+
 # ── orchestration ───────────────────────────────────────────────────────────
 
 def run_control_plane_scan(
@@ -473,6 +822,12 @@ def run_control_plane_scan(
     """
     Execute Pass 2 Control-Plane Scan and return populated Actors.
     """
+    framework = (environment.get("framework") or "").lower()
+    is_soroban = framework == "soroban"
+
+    if is_soroban:
+        return _run_soroban_control_plane_scan(repo, scope, output_dir=output_dir)
+
     source_root = _find_source_root(repo)
     _log(f"source root: {source_root.relative_to(repo)}")
 
@@ -515,6 +870,66 @@ def run_control_plane_scan(
         save_raw(output_dir, "slither-vars-and-auth", _run_slither_vars_and_auth(repo))
         save_raw(output_dir, "slither-modifiers", _run_slither_modifiers(repo))
         save_raw(output_dir, "surya-describe", _run_surya_describe(repo, source_root))
+
+    return Actors(
+        actors=actors,
+        trustBoundaries=trust_boundaries,
+        authModel=auth_model,
+    )
+
+
+def _run_soroban_control_plane_scan(
+    repo: Path,
+    scope: dict,
+    *,
+    output_dir: Path | None = None,
+) -> Actors:
+    """Execute control-plane scan for Soroban/Rust projects."""
+    source_root = _find_source_root_rs(repo)
+    _log(f"soroban source root: {source_root.relative_to(repo)}")
+
+    source_files = _collect_rs_source_files(repo)
+    in_scope: list[str] = scope.get("inScope", [])
+    out_scope: list[str] = scope.get("outOfScope", [])
+    if in_scope:
+        source_files = [
+            f for f in source_files
+            if any(s in str(f.relative_to(repo)) for s in in_scope)
+        ]
+    if out_scope:
+        source_files = [
+            f for f in source_files
+            if not any(s in str(f.relative_to(repo)) for s in out_scope)
+        ]
+
+    _log(f"scanning {len(source_files)} Rust source files")
+
+    scan_results = [
+        _scan_rs_file(f, str(f.relative_to(repo))) for f in source_files
+    ]
+
+    scope_actors = scope.get("actors", [])
+    actors = _build_soroban_actors(scan_results, scope_actors)
+    auth_model = _detect_soroban_auth_model(scan_results)
+    trust_boundaries = _detect_soroban_trust_boundaries(scan_results, actors)
+
+    _log(f"actors discovered: {[a.name for a in actors]}")
+    _log(f"auth model: {auth_model}")
+    _log(f"trust boundaries: {len(trust_boundaries)}")
+
+    # Save raw scan summary
+    lines = [
+        "=== Soroban Control-Plane Scan ===",
+        f"Files scanned: {len(source_files)}",
+        f"Auth calls: {sum(len(r.auth_calls) for r in scan_results)}",
+        f"Admin checks: {sum(len(r.admin_checks) for r in scan_results)}",
+        f"Setters: {sum(len(r.setters) for r in scan_results)}",
+        f"Initializers: {sum(len(r.initializers) for r in scan_results)}",
+        f"Upgrade present: {any(r.upgrade_present for r in scan_results)}",
+        f"Cross-contract calls: {sum(r.cross_contract_calls for r in scan_results)}",
+        f"Panics: {sum(r.panics_in_code for r in scan_results)}",
+    ]
+    save_raw(output_dir, "soroban-control-plane", "\n".join(lines))
 
     return Actors(
         actors=actors,

@@ -1,0 +1,148 @@
+rules:
+  # ── F-004 pattern: ECDSA hash without chain binding ─────────────────
+  #
+  # Signature verification where the hash fed to ecrecover / ECDSA
+  # does not include address(this) AND block.chainid, allowing
+  # cross-chain or cross-contract signature replay.
+  #
+  # Real-world example (Whitechain Bridge _validateECDSA):
+  #   bytes32 hash = keccak256(abi.encode(toAddress, token, amount));
+  #   // Missing: address(this), block.chainid
+  #   address signer = ECDSA.recover(hash, signature);
+  #
+  # Bug-class: 9.2 — Cross-chain / cross-contract signature replay
+
+  - id: ecdsa-missing-address-this-in-hash
+    patterns:
+      - pattern: |
+          $HASH = keccak256(abi.encode(...));
+          ...
+          $SIGNER = ECDSA.recover($HASH, ...);
+      - pattern-not: |
+          $HASH = keccak256(abi.encode(..., address(this), ...));
+          ...
+          $SIGNER = ECDSA.recover($HASH, ...);
+    message: >-
+      ECDSA signature hash does not include `address(this)`.
+      A valid signature can be replayed against a different contract
+      deployed at a different address.  Include `address(this)` and
+      `block.chainid` in the signed hash.
+      [bug-class 9.2]
+    languages: [solidity]
+    severity: ERROR
+    metadata:
+      category: security
+      subcategory: bridge
+      bug-class: "9.2"
+      confidence: MEDIUM
+
+  - id: ecdsa-missing-chainid-in-hash
+    patterns:
+      - pattern: |
+          $HASH = keccak256(abi.encode(...));
+          ...
+          $SIGNER = ECDSA.recover($HASH, ...);
+      - pattern-not: |
+          $HASH = keccak256(abi.encode(..., block.chainid, ...));
+          ...
+          $SIGNER = ECDSA.recover($HASH, ...);
+    message: >-
+      ECDSA signature hash does not include `block.chainid`.
+      A valid signature can be replayed on a fork or another chain.
+      Include `block.chainid` and `address(this)` in the signed hash.
+      [bug-class 9.2]
+    languages: [solidity]
+    severity: ERROR
+    metadata:
+      category: security
+      subcategory: bridge
+      bug-class: "9.2"
+      confidence: MEDIUM
+
+  - id: ecrecover-missing-address-this-in-hash
+    patterns:
+      - pattern: |
+          $HASH = keccak256(abi.encode(...));
+          ...
+          ecrecover($HASH, ...);
+      - pattern-not: |
+          $HASH = keccak256(abi.encode(..., address(this), ...));
+          ...
+          ecrecover($HASH, ...);
+    message: >-
+      ecrecover hash does not include `address(this)`.  A signature
+      can be replayed against another contract at a different address.
+      [bug-class 9.2]
+    languages: [solidity]
+    severity: ERROR
+    metadata:
+      category: security
+      subcategory: bridge
+      bug-class: "9.2"
+      confidence: MEDIUM
+
+  - id: ecrecover-missing-chainid-in-hash
+    patterns:
+      - pattern: |
+          $HASH = keccak256(abi.encode(...));
+          ...
+          ecrecover($HASH, ...);
+      - pattern-not: |
+          $HASH = keccak256(abi.encode(..., block.chainid, ...));
+          ...
+          ecrecover($HASH, ...);
+    message: >-
+      ecrecover hash does not include `block.chainid`.  A signature
+      can be replayed on a different chain or fork.
+      [bug-class 9.2]
+    languages: [solidity]
+    severity: ERROR
+    metadata:
+      category: security
+      subcategory: bridge
+      bug-class: "9.2"
+      confidence: MEDIUM
+
+  - id: ecdsa-encodepacked-missing-address-this
+    patterns:
+      - pattern: |
+          $HASH = keccak256(abi.encodePacked(...));
+          ...
+          $SIGNER = ECDSA.recover($HASH, ...);
+      - pattern-not: |
+          $HASH = keccak256(abi.encodePacked(..., address(this), ...));
+          ...
+          $SIGNER = ECDSA.recover($HASH, ...);
+    message: >-
+      ECDSA hash uses abi.encodePacked without `address(this)`.
+      Signature can be replayed against another contract.
+      [bug-class 9.2]
+    languages: [solidity]
+    severity: ERROR
+    metadata:
+      category: security
+      subcategory: bridge
+      bug-class: "9.2"
+      confidence: MEDIUM
+
+  - id: ecdsa-encodepacked-missing-chainid
+    patterns:
+      - pattern: |
+          $HASH = keccak256(abi.encodePacked(...));
+          ...
+          $SIGNER = ECDSA.recover($HASH, ...);
+      - pattern-not: |
+          $HASH = keccak256(abi.encodePacked(..., block.chainid, ...));
+          ...
+          $SIGNER = ECDSA.recover($HASH, ...);
+    message: >-
+      ECDSA hash uses abi.encodePacked without `block.chainid`.
+      Signature can be replayed on another chain or fork.
+      [bug-class 9.2]
+    languages: [solidity]
+    severity: ERROR
+    metadata:
+      category: security
+      subcategory: bridge
+      bug-class: "9.2"
+      confidence: MEDIUM

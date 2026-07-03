@@ -25,7 +25,7 @@ from pathlib import Path
 from audit_core.models import (
     DynamicAnalysisResults,
     ProvenProperty,
-    TestRun,
+    SuiteRun,
     Violation,
 )
 from audit_core.runner import log, save_raw
@@ -46,8 +46,8 @@ def _log(msg: str) -> None:
 # ── Forge test JSON parser ──────────────────────────────────────────────
 
 
-def parse_forge_test_results(raw: str) -> list[TestRun]:
-    """Parse ``forge test --json`` output into *TestRun* entries."""
+def parse_forge_test_results(raw: str) -> list[SuiteRun]:
+    """Parse ``forge test --json`` output into *SuiteRun* entries."""
     if not raw or not raw.strip():
         return []
     try:
@@ -55,7 +55,7 @@ def parse_forge_test_results(raw: str) -> list[TestRun]:
     except json.JSONDecodeError:
         return []
 
-    runs: list[TestRun] = []
+    runs: list[SuiteRun] = []
     for filepath, suites in data.items():
         if not isinstance(suites, dict):
             continue
@@ -89,7 +89,7 @@ def parse_forge_test_results(raw: str) -> list[TestRun]:
                         json.dumps(ce) if isinstance(ce, (dict, list)) else str(ce)
                     )
 
-                runs.append(TestRun(
+                runs.append(SuiteRun(
                     method=method,
                     tool="forge",
                     target=suite_name,
@@ -122,7 +122,7 @@ def _infer_method_from_name(name: str) -> str:
 # ── Echidna JSON parser ────────────────────────────────────────────────
 
 
-def parse_echidna_results(raw: str) -> tuple[list[TestRun], list[Violation]]:
+def parse_echidna_results(raw: str) -> tuple[list[SuiteRun], list[Violation]]:
     """Parse Echidna JSON output.
 
     Echidna ``--format json`` produces an array of property-test results::
@@ -144,7 +144,7 @@ def parse_echidna_results(raw: str) -> tuple[list[TestRun], list[Violation]]:
     if not isinstance(data, list):
         return [], []
 
-    runs: list[TestRun] = []
+    runs: list[SuiteRun] = []
     violations: list[Violation] = []
 
     for entry in data:
@@ -163,7 +163,7 @@ def parse_echidna_results(raw: str) -> tuple[list[TestRun], list[Violation]]:
         elif status not in ("passed", "fuzzing", "solved"):
             result_str = "error"
 
-        runs.append(TestRun(
+        runs.append(SuiteRun(
             method="invariant-fuzz",
             tool="echidna",
             target="",
@@ -187,7 +187,7 @@ def parse_echidna_results(raw: str) -> tuple[list[TestRun], list[Violation]]:
 # ── Medusa JSON parser ─────────────────────────────────────────────────
 
 
-def parse_medusa_results(raw: str) -> tuple[list[TestRun], list[Violation]]:
+def parse_medusa_results(raw: str) -> tuple[list[SuiteRun], list[Violation]]:
     """Parse Medusa JSON output.
 
     Medusa ``--json`` output contains a ``propertyTests`` and/or
@@ -208,7 +208,7 @@ def parse_medusa_results(raw: str) -> tuple[list[TestRun], list[Violation]]:
     elif isinstance(data, dict):
         entries = data.get("propertyTests") or data.get("results") or data.get("tests") or []
 
-    runs: list[TestRun] = []
+    runs: list[SuiteRun] = []
     violations: list[Violation] = []
 
     for entry in entries:
@@ -227,7 +227,7 @@ def parse_medusa_results(raw: str) -> tuple[list[TestRun], list[Violation]]:
         elif status not in ("passed", "fuzzing"):
             result_str = "error"
 
-        runs.append(TestRun(
+        runs.append(SuiteRun(
             method="stateful-fuzz",
             tool="medusa",
             target="",
@@ -246,6 +246,48 @@ def parse_medusa_results(raw: str) -> tuple[list[TestRun], list[Violation]]:
             ))
 
     return runs, violations
+
+
+# ── Cargo test text parser ────────────────────────────────────────────
+
+_CARGO_TEST_LINE_RE = re.compile(
+    r"^test\s+(\S+)\s+\.\.\.\s*(ok|FAILED|ignored)", re.MULTILINE
+)
+_CARGO_SUMMARY_RE = re.compile(
+    r"test result:\s*(ok|FAILED)\.\s*(\d+)\s+passed;\s*(\d+)\s+failed"
+)
+
+
+def parse_cargo_test_output(raw: str) -> list[SuiteRun]:
+    """Parse ``cargo test`` stdout into *SuiteRun* entries.
+
+    Handles individual test lines of the form::
+
+        test some::path::test_name ... ok
+        test other::test_fail ... FAILED
+
+    and the trailing summary line::
+
+        test result: ok. 5 passed; 0 failed; 0 ignored
+    """
+    if not raw or not raw.strip():
+        return []
+
+    runs: list[SuiteRun] = []
+    for m in _CARGO_TEST_LINE_RE.finditer(raw):
+        name, outcome = m.group(1), m.group(2)
+        if outcome == "ignored":
+            continue
+        result_str = "pass" if outcome == "ok" else "fail"
+        runs.append(SuiteRun(
+            method=_infer_method_from_name(name),
+            tool="cargo-test",
+            target="",
+            property=name,
+            result=result_str,
+            counterexample="",
+        ))
+    return runs
 
 
 # ── Generic pre-formatted JSON parser ──────────────────────────────────
@@ -267,7 +309,7 @@ def parse_generic_results(raw: str) -> DynamicAnalysisResults:
         return DynamicAnalysisResults()
 
     runs = [
-        TestRun(**{k: v for k, v in tr.items() if k in TestRun.__dataclass_fields__})
+        SuiteRun(**{k: v for k, v in tr.items() if k in SuiteRun.__dataclass_fields__})
         for tr in (data.get("testRuns") or [])
         if isinstance(tr, dict)
     ]
@@ -328,37 +370,56 @@ def _detect_format(data: dict | list) -> str:
     return "unknown"
 
 
+def _detect_cargo_text_format(raw: str) -> bool:
+    """Return True if *raw* looks like ``cargo test`` stdout output."""
+    return bool(_CARGO_TEST_LINE_RE.search(raw) or _CARGO_SUMMARY_RE.search(raw))
+
+
 def scan_result_files(directory: Path) -> list[tuple[Path, str]]:
     """Scan a directory for test result files and detect their format.
 
     Returns ``[(path, format)]`` pairs where format is one of
-    ``forge``, ``echidna``, ``medusa``, ``generic``, ``unknown``.
+    ``forge``, ``echidna``, ``medusa``, ``generic``, ``cargo``, ``unknown``.
     """
     results: list[tuple[Path, str]] = []
     if not directory.is_dir():
         return results
 
-    patterns = ("*.json",)
-    for pattern in patterns:
-        for path in sorted(directory.rglob(pattern)):
-            if not path.is_file():
-                continue
-            # Skip files that are clearly not test results
-            name_lower = path.name.lower()
-            if any(skip in name_lower for skip in (
-                "scope", "fingerprint", "threat", "invariant", "provenance",
-                "attack-surface", "actors", "findings", "test-prep",
-                "test-workspace", "exploit", "severity", "report", "remediation",
-                "package", "tsconfig", "hardhat.config",
-            )):
-                continue
-            try:
-                data = json.loads(path.read_text(errors="replace"))
-            except (json.JSONDecodeError, OSError):
-                continue
-            fmt = _detect_format(data)
-            if fmt != "unknown":
-                results.append((path, fmt))
+    _SKIP_NAMES = (
+        "scope", "fingerprint", "threat", "invariant", "provenance",
+        "attack-surface", "actors", "findings", "test-prep",
+        "test-workspace", "exploit", "severity", "report", "remediation",
+        "package", "tsconfig", "hardhat.config",
+    )
+
+    # JSON result files (forge, echidna, medusa, generic)
+    for path in sorted(directory.rglob("*.json")):
+        if not path.is_file():
+            continue
+        name_lower = path.name.lower()
+        if any(skip in name_lower for skip in _SKIP_NAMES):
+            continue
+        try:
+            data = json.loads(path.read_text(errors="replace"))
+        except (json.JSONDecodeError, OSError):
+            continue
+        fmt = _detect_format(data)
+        if fmt != "unknown":
+            results.append((path, fmt))
+
+    # Text result files (cargo test stdout)
+    for path in sorted(directory.rglob("*.txt")):
+        if not path.is_file():
+            continue
+        name_lower = path.name.lower()
+        if any(skip in name_lower for skip in _SKIP_NAMES):
+            continue
+        try:
+            raw = path.read_text(errors="replace")
+        except OSError:
+            continue
+        if _detect_cargo_text_format(raw):
+            results.append((path, "cargo"))
 
     return results
 
@@ -366,14 +427,14 @@ def scan_result_files(directory: Path) -> list[tuple[Path, str]]:
 def collect_results_from_file(
     path: Path,
     fmt: str,
-) -> tuple[list[TestRun], list[Violation], list[ProvenProperty]]:
+) -> tuple[list[SuiteRun], list[Violation], list[ProvenProperty]]:
     """Parse a single result file into model entries."""
     try:
         raw = path.read_text(errors="replace")
     except OSError:
         return [], [], []
 
-    runs: list[TestRun] = []
+    runs: list[SuiteRun] = []
     viols: list[Violation] = []
     proven: list[ProvenProperty] = []
 
@@ -398,6 +459,17 @@ def collect_results_from_file(
         runs = result.testRuns
         viols = result.violations
         proven = result.provenProperties
+    elif fmt == "cargo":
+        runs = parse_cargo_test_output(raw)
+        for r in runs:
+            if r.result == "fail":
+                viols.append(Violation(
+                    property=r.property,
+                    method=r.method,
+                    tool=r.tool,
+                    counterexample=r.counterexample,
+                    severity="",
+                ))
 
     return runs, viols, proven
 
@@ -479,6 +551,7 @@ def run_manual_dynamic_analysis(
     test_workspace: dict,
     findings: dict | None = None,
     untested_invariants: dict | None = None,
+    fingerprint: dict | None = None,
     *,
     output_dir: Path | None = None,
     scan_dirs: list[Path] | None = None,
@@ -489,10 +562,15 @@ def run_manual_dynamic_analysis(
     for test result files, aggregates them into *DynamicAnalysisResults*,
     and optionally updates ``findings.json`` and
     ``untested-invariants.json``.
+
+    *fingerprint* is optional; when present and ``framework == "soroban"``,
+    the scanner also looks for ``*.txt`` cargo test output files.
     """
+    fp = fingerprint or {}
+    is_soroban = (fp.get("framework") or "").lower() == "soroban"
     _log("starting manual dynamic analysis result collection")
 
-    all_runs: list[TestRun] = []
+    all_runs: list[SuiteRun] = []
     all_violations: list[Violation] = []
     all_proven: list[ProvenProperty] = []
 
@@ -505,6 +583,11 @@ def run_manual_dynamic_analysis(
     test_dir = repo / "test"
     if test_dir.is_dir():
         dirs_to_scan.append(test_dir)
+    # For Soroban repos, also include tests/ directory
+    if is_soroban:
+        soroban_test_dir = repo / "tests"
+        if soroban_test_dir.is_dir():
+            dirs_to_scan.append(soroban_test_dir)
     # Also scan for raw outputs saved by previous phases
     raw_dir = output_dir / "raw" if output_dir else None
     if raw_dir and raw_dir.is_dir():

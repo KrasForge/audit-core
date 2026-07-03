@@ -11,6 +11,10 @@ from unittest.mock import patch as mock_patch
 import pytest
 
 from audit_core.models import (
+    CrossContractGap,
+    ReentrancyLockScope,
+    SharedStateConflict,
+    SorobanAuthScope,
     StaticAnalysis,
     StaticAnalysisFinding,
     StaticAnalysisRun,
@@ -19,25 +23,45 @@ from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
     TOOL_NAMES,
     _build_filter_paths,
     _collect_sources,
+    _collect_soroban_sources,
+    _find_rs_source_root,
+    _collect_rs_source_files,
+    _in_scope_rs_files,
     _in_scope_sol_files,
     _parse_aderyn_json,
+    _parse_cargo_audit_json,
+    _parse_cargo_clippy_json,
     _parse_mythril_json,
-    _parse_olympix_json,
     _parse_semgrep_json,
     _parse_slither_json,
     _parse_solhint_json,
     _parse_solhint_text,
+    _parse_soroban_functions,
     _parse_wake_text,
     generate_semgrep_rules_llm,
     run_aderyn,
+    run_cargo_audit,
+    run_cargo_clippy,
     run_mythril,
-    run_olympix,
     run_semgrep,
     run_semgrep_custom,
+    run_semgrep_rust,
     run_slither,
     run_solhint,
     run_standard_static_analyzers,
     run_wake,
+    scan_reentrancy_lock_scope,
+    scan_soroban_auth_scope,
+    _detect_lock_type,
+    _detect_lock_scope,
+    _extract_contract_blocks,
+    _find_cross_contract_gaps,
+    _find_shared_state_conflicts,
+    _parse_functions,
+    _strip_comments,
+    _detect_tstore_try_catch,
+    _detect_upgradeable_lock_risk,
+    _detect_unguarded_external_calls,
 )
 
 
@@ -1313,110 +1337,6 @@ class TestRunSSAWithLLM:
         assert "llm-custom" in result.customRuleSets
 
 
-# ── Olympix tests ──────────────────────────────────────────────────────────
-
-
-class TestParseOlympixJson:
-    def test_empty_string(self):
-        assert _parse_olympix_json("") == []
-
-    def test_invalid_json(self):
-        assert _parse_olympix_json("not json") == []
-
-    def test_no_findings_key(self):
-        assert _parse_olympix_json("{}") == []
-
-    def test_valid_findings(self):
-        raw = json.dumps({
-            "findings": [
-                {
-                    "detector": "ai-reentrancy",
-                    "severity": "High",
-                    "file": "src/Vault.sol",
-                    "line": 42,
-                    "description": "State update after external call",
-                    "confidence": "high",
-                },
-                {
-                    "detector": "access-control",
-                    "severity": "Medium",
-                    "file": "src/Router.sol",
-                    "line": 10,
-                    "description": "Missing access control",
-                    "confidence": "medium",
-                },
-            ]
-        })
-        findings = _parse_olympix_json(raw)
-        assert len(findings) == 2
-        assert findings[0].detector == "ai-reentrancy"
-        assert findings[0].severity == "High"
-        assert findings[0].file == "src/Vault.sol"
-        assert findings[0].line == 42
-        assert findings[1].detector == "access-control"
-
-    def test_empty_findings_list(self):
-        assert _parse_olympix_json('{"findings": []}') == []
-
-    def test_missing_fields_default(self):
-        raw = json.dumps({"findings": [{}]})
-        findings = _parse_olympix_json(raw)
-        assert len(findings) == 1
-        assert findings[0].detector == ""
-        assert findings[0].line == 0
-
-    def test_description_truncated(self):
-        raw = json.dumps({"findings": [{"description": "x" * 600}]})
-        findings = _parse_olympix_json(raw)
-        assert len(findings[0].description) == 500
-
-
-class TestRunOlympix:
-    def test_basic_run(self, tmp_path: Path):
-        json_data = json.dumps({
-            "findings": [
-                {
-                    "detector": "test-det",
-                    "severity": "Low",
-                    "file": "src/A.sol",
-                    "line": 1,
-                    "description": "test finding",
-                    "confidence": "high",
-                }
-            ]
-        })
-        # Pre-create the output JSON file olympix would write
-        olympix_json = tmp_path / "olympix.json"
-        olympix_json.write_text(json_data)
-
-        fake_result = type("R", (), {
-            "stdout": "", "stderr": "", "returncode": 0,
-        })()
-
-        with mock_patch(f"{MOD}.run", return_value=fake_result):
-            result = run_olympix(tmp_path, output_dir=tmp_path)
-
-        assert result.tool == "olympix"
-        assert len(result.findings) == 1
-        assert result.findings[0].detector == "test-det"
-
-    def test_no_output_file(self, tmp_path: Path):
-        fake_result = type("R", (), {
-            "stdout": "", "stderr": "error", "returncode": 1,
-        })()
-
-        with mock_patch(f"{MOD}.run", return_value=fake_result):
-            result = run_olympix(tmp_path, output_dir=tmp_path)
-
-        assert result.tool == "olympix"
-        assert len(result.findings) == 0
-
-
-class TestToolNamesOlympix:
-    def test_olympix_in_tool_names(self):
-        assert "olympix" in TOOL_NAMES
-
-
 class TestRunMythrilMaxTargets:
     def test_default_cap(self, tmp_path: Path):
         sol_files = [f"src/Contract{i}.sol" for i in range(20)]
@@ -1490,3 +1410,1208 @@ class TestRunMythrilTimeout:
 
         _, kwargs = mock_run.call_args
         assert kwargs["timeout"] == 120
+
+
+# ── Reentrancy Lock Scope Analysis (F8) ──────────────────────────────────
+
+GUARDED_SOL = """\
+pragma solidity ^0.8.0;
+import "@openzeppelin/contracts/security/ReentrancyGuard.sol";
+contract Vault is ReentrancyGuard {
+    mapping(address => uint256) public balances;
+
+    function deposit() external payable nonReentrant {
+        balances[msg.sender] += msg.value;
+    }
+
+    function withdraw(uint256 amount) external nonReentrant {
+        balances[msg.sender] -= amount;
+        payable(msg.sender).transfer(amount);
+    }
+
+    function getBalance() external view returns (uint256) {
+        return balances[msg.sender];
+    }
+}
+"""
+
+MIXED_GUARD_SOL = """\
+pragma solidity ^0.8.0;
+contract MixedVault {
+    uint256 private _status;
+    uint256 constant _NOT_ENTERED = 1;
+    uint256 constant _ENTERED = 2;
+    mapping(address => uint256) public balances;
+
+    modifier nonReentrant() {
+        require(_status != _ENTERED);
+        _status = _ENTERED;
+        _;
+        _status = _NOT_ENTERED;
+    }
+
+    function deposit() external payable nonReentrant {
+        balances[msg.sender] += msg.value;
+    }
+
+    function emergencyWithdraw(uint256 amount) external {
+        balances[msg.sender] -= amount;
+        payable(msg.sender).transfer(amount);
+    }
+}
+"""
+
+TSTORE_SOL = """\
+pragma solidity ^0.8.24;
+contract TstoreVault {
+    mapping(address => uint256) public balances;
+
+    modifier nonReentrant() {
+        assembly { if tload(0) { revert(0, 0) } tstore(0, 1) }
+        _;
+        assembly { tstore(0, 0) }
+    }
+
+    function deposit() external payable nonReentrant {
+        balances[msg.sender] += msg.value;
+    }
+}
+"""
+
+NO_GUARD_SOL = """\
+pragma solidity ^0.8.0;
+contract Unguarded {
+    mapping(address => uint256) public balances;
+
+    function deposit() external payable {
+        balances[msg.sender] += msg.value;
+    }
+
+    function withdraw(uint256 amount) external {
+        balances[msg.sender] -= amount;
+        payable(msg.sender).transfer(amount);
+    }
+}
+"""
+
+MULTI_CONTRACT_SOL = """\
+pragma solidity ^0.8.0;
+contract VaultA {
+    uint256 public totalDeposits;
+    modifier nonReentrant() { _; }
+
+    function deposit() external payable nonReentrant {
+        totalDeposits += msg.value;
+    }
+}
+
+contract VaultB {
+    uint256 public totalDeposits;
+
+    function deposit() external payable {
+        totalDeposits += msg.value;
+    }
+}
+"""
+
+BOOL_LOCK_SOL = """\
+pragma solidity ^0.8.0;
+contract BoolLock {
+    bool private _locked;
+    uint256 public value;
+
+    modifier guard() {
+        require(!_locked);
+        _locked = true;
+        _;
+        _locked = false;
+    }
+
+    function setValue(uint256 v) external guard {
+        value = v;
+    }
+}
+"""
+
+
+class TestStripCommentsF8:
+    def test_removes_single_line(self):
+        assert _strip_comments("uint x; // comment\nuint y;") == "uint x; \nuint y;"
+
+    def test_removes_multi_line(self):
+        assert _strip_comments("a /* multi\nline */ b") == "a  b"
+
+
+class TestExtractContractBlocks:
+    def test_single_contract(self):
+        blocks = _extract_contract_blocks(_strip_comments(GUARDED_SOL))
+        assert len(blocks) == 1
+        assert blocks[0][0] == "Vault"
+
+    def test_multi_contract(self):
+        blocks = _extract_contract_blocks(_strip_comments(MULTI_CONTRACT_SOL))
+        assert len(blocks) == 2
+        names = {b[0] for b in blocks}
+        assert names == {"VaultA", "VaultB"}
+
+
+class TestDetectLockType:
+    def test_oz_reentrancy_guard(self):
+        src = _strip_comments(GUARDED_SOL)
+        blocks = _extract_contract_blocks(src)
+        # The body contains nonReentrant modifiers on functions
+        assert "nonReentrant" in _detect_lock_type(blocks[0][1])
+
+    def test_manual_status(self):
+        src = _strip_comments(MIXED_GUARD_SOL)
+        blocks = _extract_contract_blocks(src)
+        lock = _detect_lock_type(blocks[0][1])
+        assert "_status" in lock or "manual" in lock.lower()
+
+    def test_tstore(self):
+        src = _strip_comments(TSTORE_SOL)
+        blocks = _extract_contract_blocks(src)
+        assert "TSTORE" in _detect_lock_type(blocks[0][1])
+
+    def test_bool_lock(self):
+        src = _strip_comments(BOOL_LOCK_SOL)
+        blocks = _extract_contract_blocks(src)
+        assert "_locked" in _detect_lock_type(blocks[0][1])
+
+    def test_no_guard(self):
+        src = _strip_comments(NO_GUARD_SOL)
+        blocks = _extract_contract_blocks(src)
+        assert _detect_lock_type(blocks[0][1]) == "none"
+
+
+class TestDetectLockScope:
+    def test_single_contract(self):
+        src = _strip_comments(GUARDED_SOL)
+        blocks = _extract_contract_blocks(src)
+        assert _detect_lock_scope(blocks) == "per-contract"
+
+    def test_multi_separate(self):
+        src = _strip_comments(MULTI_CONTRACT_SOL)
+        blocks = _extract_contract_blocks(src)
+        # Only VaultA has nonReentrant — single lock contract
+        assert "per-contract" in _detect_lock_scope(blocks)
+
+
+class TestParseFunctions:
+    def test_guarded_functions(self):
+        src = _strip_comments(GUARDED_SOL)
+        blocks = _extract_contract_blocks(src)
+        funcs = _parse_functions(blocks[0][1])
+        names = {f["name"] for f in funcs}
+        assert "deposit" in names
+        assert "withdraw" in names
+        # getBalance is view — should be excluded
+        assert "getBalance" not in names
+        for f in funcs:
+            assert f["guarded"] is True
+
+    def test_mixed_guard(self):
+        src = _strip_comments(MIXED_GUARD_SOL)
+        blocks = _extract_contract_blocks(src)
+        funcs = _parse_functions(blocks[0][1])
+        by_name = {f["name"]: f for f in funcs}
+        assert by_name["deposit"]["guarded"] is True
+        assert by_name["emergencyWithdraw"]["guarded"] is False
+
+    def test_state_writes_detected(self):
+        src = _strip_comments(MIXED_GUARD_SOL)
+        blocks = _extract_contract_blocks(src)
+        funcs = _parse_functions(blocks[0][1])
+        by_name = {f["name"]: f for f in funcs}
+        assert "balances" in by_name["deposit"]["state_writes"]
+        assert "balances" in by_name["emergencyWithdraw"]["state_writes"]
+
+
+class TestFindSharedStateConflicts:
+    def test_conflict_detected(self):
+        src = _strip_comments(MIXED_GUARD_SOL)
+        blocks = _extract_contract_blocks(src)
+        funcs = _parse_functions(blocks[0][1])
+        for f in funcs:
+            f["contract"] = "MixedVault"
+        conflicts = _find_shared_state_conflicts(funcs)
+        assert len(conflicts) >= 1
+        assert conflicts[0].slot == "balances"
+        assert conflicts[0].risk == "high"
+
+    def test_no_conflict_all_guarded(self):
+        src = _strip_comments(GUARDED_SOL)
+        blocks = _extract_contract_blocks(src)
+        funcs = _parse_functions(blocks[0][1])
+        for f in funcs:
+            f["contract"] = "Vault"
+        conflicts = _find_shared_state_conflicts(funcs)
+        assert len(conflicts) == 0
+
+    def test_no_conflict_all_unguarded(self):
+        src = _strip_comments(NO_GUARD_SOL)
+        blocks = _extract_contract_blocks(src)
+        funcs = _parse_functions(blocks[0][1])
+        for f in funcs:
+            f["contract"] = "Unguarded"
+        # No conflict: both are unguarded (no guarded writer to conflict with)
+        conflicts = _find_shared_state_conflicts(funcs)
+        assert len(conflicts) == 0
+
+
+class TestFindCrossContractGaps:
+    def test_gap_detected(self):
+        src = _strip_comments(MULTI_CONTRACT_SOL)
+        blocks = _extract_contract_blocks(src)
+        contract_fns: dict[str, list[dict]] = {}
+        for cname, cbody in blocks:
+            funcs = _parse_functions(cbody)
+            for f in funcs:
+                f["contract"] = cname
+            contract_fns[cname] = funcs
+        gaps = _find_cross_contract_gaps(contract_fns)
+        assert len(gaps) >= 1
+        assert gaps[0].sharedState == "totalDeposits"
+        assert gaps[0].risk == "high"
+
+    def test_no_gap_single_contract(self):
+        src = _strip_comments(GUARDED_SOL)
+        blocks = _extract_contract_blocks(src)
+        contract_fns: dict[str, list[dict]] = {}
+        for cname, cbody in blocks:
+            funcs = _parse_functions(cbody)
+            for f in funcs:
+                f["contract"] = cname
+            contract_fns[cname] = funcs
+        gaps = _find_cross_contract_gaps(contract_fns)
+        assert len(gaps) == 0
+
+
+class TestScanReentrancyLockScope:
+    def test_empty_repo(self, tmp_path: Path):
+        result = scan_reentrancy_lock_scope(tmp_path, {"files": []})
+        assert result.lockType == ""
+        assert result.guarded == []
+        assert result.unguarded == []
+
+    def test_fully_guarded(self, tmp_path: Path):
+        _write(tmp_path / "src" / "Vault.sol", GUARDED_SOL)
+        scope = {"files": ["src/Vault.sol"]}
+        result = scan_reentrancy_lock_scope(tmp_path, scope)
+        assert "nonReentrant" in result.lockType
+        assert len(result.guarded) >= 2
+        assert len(result.unguarded) == 0
+        assert len(result.sharedStateConflicts) == 0
+
+    def test_mixed_guard(self, tmp_path: Path):
+        _write(tmp_path / "src" / "MixedVault.sol", MIXED_GUARD_SOL)
+        scope = {"files": ["src/MixedVault.sol"]}
+        result = scan_reentrancy_lock_scope(tmp_path, scope)
+        assert "deposit()" in result.guarded
+        assert "emergencyWithdraw()" in result.unguarded
+        assert len(result.sharedStateConflicts) >= 1
+
+    def test_tstore_lock(self, tmp_path: Path):
+        _write(tmp_path / "src" / "Tstore.sol", TSTORE_SOL)
+        scope = {"files": ["src/Tstore.sol"]}
+        result = scan_reentrancy_lock_scope(tmp_path, scope)
+        assert "TSTORE" in result.lockType
+        assert "deposit()" in result.guarded
+
+    def test_no_guard(self, tmp_path: Path):
+        _write(tmp_path / "src" / "Unguarded.sol", NO_GUARD_SOL)
+        scope = {"files": ["src/Unguarded.sol"]}
+        result = scan_reentrancy_lock_scope(tmp_path, scope)
+        assert result.lockType == "none detected"
+        assert len(result.guarded) == 0
+        assert len(result.unguarded) >= 2
+
+    def test_multi_contract_cross_gap(self, tmp_path: Path):
+        _write(tmp_path / "src" / "Multi.sol", MULTI_CONTRACT_SOL)
+        scope = {"files": ["src/Multi.sol"]}
+        result = scan_reentrancy_lock_scope(tmp_path, scope)
+        assert len(result.crossContractGaps) >= 1
+
+    def test_bool_lock(self, tmp_path: Path):
+        _write(tmp_path / "src" / "BoolLock.sol", BOOL_LOCK_SOL)
+        scope = {"files": ["src/BoolLock.sol"]}
+        result = scan_reentrancy_lock_scope(tmp_path, scope)
+        assert "_locked" in result.lockType
+
+    def test_roundtrip_to_dict(self, tmp_path: Path):
+        _write(tmp_path / "src" / "MixedVault.sol", MIXED_GUARD_SOL)
+        scope = {"files": ["src/MixedVault.sol"]}
+        result = scan_reentrancy_lock_scope(tmp_path, scope)
+        d = asdict(result)
+        assert isinstance(d["sharedStateConflicts"], list)
+        assert isinstance(d["crossContractGaps"], list)
+        assert d["lockType"] != ""
+
+
+class TestReentrancyLockScopeOrchestrator:
+    def test_orchestrator_includes_reentrancy(self, tmp_path: Path):
+        _write(tmp_path / "src" / "Vault.sol", GUARDED_SOL)
+        scope = {"files": ["src/Vault.sol"]}
+        result = run_standard_static_analyzers(
+            tmp_path, scope, {}, {}, {},
+            output_dir=tmp_path,
+            skip_tools=True,
+        )
+        assert result.reentrancyLockScope is not None
+        rls = result.reentrancyLockScope
+        assert rls.lockType != ""
+        assert len(rls.guarded) >= 2
+
+    def test_orchestrator_to_dict(self, tmp_path: Path):
+        _write(tmp_path / "src" / "MixedVault.sol", MIXED_GUARD_SOL)
+        scope = {"files": ["src/MixedVault.sol"]}
+        result = run_standard_static_analyzers(
+            tmp_path, scope, {}, {}, {},
+            output_dir=tmp_path,
+            skip_tools=True,
+        )
+        d = result.to_dict()
+        assert "reentrancyLockScope" in d
+        assert d["reentrancyLockScope"]["lockType"] != ""
+
+
+class TestReentrancyLockScopeRender:
+    def test_render_includes_lock_scope(self):
+        from audit_core.render import render
+
+        data = {
+            "runs": [],
+            "reentrancyLockScope": {
+                "lockType": "nonReentrant modifier",
+                "lockScope": "per-contract",
+                "guarded": ["deposit()", "withdraw()"],
+                "unguarded": ["emergencyWithdraw()"],
+                "sharedStateConflicts": [{
+                    "slot": "balances",
+                    "guardedWriters": ["Vault.deposit()"],
+                    "unguardedWriters": ["Vault.emergencyWithdraw()"],
+                    "risk": "high",
+                    "note": "test",
+                }],
+                "crossContractGaps": [],
+            },
+            "notes": "",
+        }
+        md = render("static-analysis.json", data)
+        assert "Reentrancy Lock Scope" in md
+        assert "nonReentrant modifier" in md
+        assert "deposit()" in md
+        assert "UNGUARDED" in md
+        assert "Shared State Conflicts" in md
+
+
+# ── new behavioral-check fixtures & tests ──────────────────────────────────
+
+TSTORE_TRY_CATCH_SOL = """\
+pragma solidity ^0.8.24;
+contract TstoreTryCatch {
+    mapping(address => uint256) public balances;
+    IExternal ext;
+
+    modifier nonReentrant() {
+        assembly { if tload(0) { revert(0, 0) } tstore(0, 1) }
+        _;
+        assembly { tstore(0, 0) }
+    }
+
+    function deposit() external payable nonReentrant {
+        balances[msg.sender] += msg.value;
+        try ext.callback{value: msg.value}() {} catch {}
+    }
+}
+interface IExternal { function callback() external payable; }
+"""
+
+TSTORE_NO_TRY_CATCH_SOL = """\
+pragma solidity ^0.8.24;
+contract TstoreSafe {
+    mapping(address => uint256) public balances;
+
+    modifier nonReentrant() {
+        assembly { if tload(0) { revert(0, 0) } tstore(0, 1) }
+        _;
+        assembly { tstore(0, 0) }
+    }
+
+    function deposit() external payable nonReentrant {
+        balances[msg.sender] += msg.value;
+    }
+}
+"""
+
+UPGRADEABLE_STORAGE_LOCK_SOL = """\
+pragma solidity ^0.8.0;
+import "@openzeppelin/contracts-upgradeable/proxy/utils/Initializable.sol";
+import "@openzeppelin/contracts/security/ReentrancyGuard.sol";
+contract UpgradeableVault is Initializable, ReentrancyGuard {
+    mapping(address => uint256) public balances;
+
+    function initialize() external initializer {}
+
+    function deposit() external payable nonReentrant {
+        balances[msg.sender] += msg.value;
+    }
+}
+"""
+
+UPGRADEABLE_TSTORE_LOCK_SOL = """\
+pragma solidity ^0.8.24;
+import "@openzeppelin/contracts-upgradeable/proxy/utils/Initializable.sol";
+contract UpgradeableTstoreVault is Initializable {
+    mapping(address => uint256) public balances;
+
+    modifier nonReentrant() {
+        assembly { if tload(0) { revert(0, 0) } tstore(0, 1) }
+        _;
+        assembly { tstore(0, 0) }
+    }
+
+    function initialize() external initializer {}
+
+    function deposit() external payable nonReentrant {
+        balances[msg.sender] += msg.value;
+    }
+}
+"""
+
+NON_UPGRADEABLE_LOCK_SOL = """\
+pragma solidity ^0.8.0;
+import "@openzeppelin/contracts/security/ReentrancyGuard.sol";
+contract SimpleVault is ReentrancyGuard {
+    mapping(address => uint256) public balances;
+
+    function deposit() external payable nonReentrant {
+        balances[msg.sender] += msg.value;
+    }
+}
+"""
+
+UNGUARDED_EXTERNAL_CALL_SOL = """\
+pragma solidity ^0.8.0;
+import "@openzeppelin/contracts/security/ReentrancyGuard.sol";
+contract VulnerableVault is ReentrancyGuard {
+    mapping(address => uint256) public balances;
+
+    function deposit() external payable nonReentrant {
+        balances[msg.sender] += msg.value;
+    }
+
+    function withdrawUnsafe(uint256 amount) external {
+        balances[msg.sender] -= amount;
+        payable(msg.sender).transfer(amount);
+    }
+}
+"""
+
+GUARDED_EXTERNAL_CALL_SOL = """\
+pragma solidity ^0.8.0;
+import "@openzeppelin/contracts/security/ReentrancyGuard.sol";
+contract SafeVault is ReentrancyGuard {
+    mapping(address => uint256) public balances;
+
+    function deposit() external payable nonReentrant {
+        balances[msg.sender] += msg.value;
+    }
+
+    function withdraw(uint256 amount) external nonReentrant {
+        balances[msg.sender] -= amount;
+        payable(msg.sender).transfer(amount);
+    }
+}
+"""
+
+
+class TestDetectTstoreTryCatch:
+    def test_tstore_with_try_catch_flagged(self):
+        src = _strip_comments(TSTORE_TRY_CATCH_SOL)
+        blocks = _extract_contract_blocks(src)
+        cname, cbody = blocks[0]
+        funcs = _parse_functions(cbody)
+        for fn in funcs:
+            fn["contract"] = cname
+        vulns = _detect_tstore_try_catch(cname, cbody, funcs)
+        assert len(vulns) == 1
+        assert vulns[0].pattern == "TSTORE-try-catch-bypass"
+        assert vulns[0].risk == "high"
+        assert "deposit()" in vulns[0].function
+
+    def test_tstore_without_try_catch_clean(self):
+        src = _strip_comments(TSTORE_NO_TRY_CATCH_SOL)
+        blocks = _extract_contract_blocks(src)
+        cname, cbody = blocks[0]
+        funcs = _parse_functions(cbody)
+        for fn in funcs:
+            fn["contract"] = cname
+        vulns = _detect_tstore_try_catch(cname, cbody, funcs)
+        assert len(vulns) == 0
+
+    def test_non_tstore_with_try_catch_clean(self):
+        """Non-TSTORE lock + try/catch should not flag."""
+        src = _strip_comments(GUARDED_SOL)
+        blocks = _extract_contract_blocks(src)
+        cname, cbody = blocks[0]
+        funcs = _parse_functions(cbody)
+        for fn in funcs:
+            fn["contract"] = cname
+        vulns = _detect_tstore_try_catch(cname, cbody, funcs)
+        assert len(vulns) == 0
+
+
+class TestDetectUpgradeableLockRisk:
+    def test_upgradeable_storage_lock_flagged(self):
+        src = _strip_comments(UPGRADEABLE_STORAGE_LOCK_SOL)
+        blocks = _extract_contract_blocks(src)
+        vulns = _detect_upgradeable_lock_risk(blocks, src)
+        assert len(vulns) >= 1
+        assert vulns[0].pattern == "upgradeable-storage-lock"
+        assert vulns[0].risk == "medium"
+
+    def test_upgradeable_tstore_lock_safe(self):
+        """TSTORE is per-transaction — safe across upgrades."""
+        src = _strip_comments(UPGRADEABLE_TSTORE_LOCK_SOL)
+        blocks = _extract_contract_blocks(src)
+        vulns = _detect_upgradeable_lock_risk(blocks, src)
+        assert len(vulns) == 0
+
+    def test_non_upgradeable_lock_safe(self):
+        src = _strip_comments(NON_UPGRADEABLE_LOCK_SOL)
+        blocks = _extract_contract_blocks(src)
+        vulns = _detect_upgradeable_lock_risk(blocks, src)
+        assert len(vulns) == 0
+
+
+class TestDetectUnguardedExternalCalls:
+    def test_unguarded_external_call_flagged(self):
+        src = _strip_comments(UNGUARDED_EXTERNAL_CALL_SOL)
+        blocks = _extract_contract_blocks(src)
+        all_fns = []
+        for cname, cbody in blocks:
+            funcs = _parse_functions(cbody)
+            for fn in funcs:
+                fn["contract"] = cname
+            all_fns.extend(funcs)
+        vulns = _detect_unguarded_external_calls(all_fns)
+        assert len(vulns) == 1
+        assert vulns[0].pattern == "unguarded-external-call"
+        assert vulns[0].risk == "critical"
+        assert "withdrawUnsafe()" in vulns[0].function
+
+    def test_guarded_external_call_clean(self):
+        src = _strip_comments(GUARDED_EXTERNAL_CALL_SOL)
+        blocks = _extract_contract_blocks(src)
+        all_fns = []
+        for cname, cbody in blocks:
+            funcs = _parse_functions(cbody)
+            for fn in funcs:
+                fn["contract"] = cname
+            all_fns.extend(funcs)
+        vulns = _detect_unguarded_external_calls(all_fns)
+        assert len(vulns) == 0
+
+    def test_unguarded_no_external_call_clean(self):
+        src = _strip_comments(NO_GUARD_SOL)
+        blocks = _extract_contract_blocks(src)
+        all_fns = []
+        for cname, cbody in blocks:
+            funcs = _parse_functions(cbody)
+            for fn in funcs:
+                fn["contract"] = cname
+            all_fns.extend(funcs)
+        # deposit() has no external call, withdraw() has .transfer but also no guard
+        vulns = _detect_unguarded_external_calls(all_fns)
+        # withdraw uses .transfer — should flag since it writes state + external call
+        transfer_vulns = [v for v in vulns if "withdraw" in v.function]
+        assert len(transfer_vulns) == 1
+
+
+class TestScanReentrancyLockScopeVulns:
+    def test_tstore_try_catch_in_scan(self, tmp_path: Path):
+        _write(tmp_path / "src" / "TstoreTryCatch.sol", TSTORE_TRY_CATCH_SOL)
+        scope = {"files": ["src/TstoreTryCatch.sol"]}
+        result = scan_reentrancy_lock_scope(tmp_path, scope)
+        assert len(result.lockVulnerabilities) >= 1
+        patterns = {v.pattern for v in result.lockVulnerabilities}
+        assert "TSTORE-try-catch-bypass" in patterns
+
+    def test_upgradeable_lock_in_scan(self, tmp_path: Path):
+        _write(tmp_path / "src" / "Upgradeable.sol", UPGRADEABLE_STORAGE_LOCK_SOL)
+        scope = {"files": ["src/Upgradeable.sol"]}
+        result = scan_reentrancy_lock_scope(tmp_path, scope)
+        assert len(result.lockVulnerabilities) >= 1
+        patterns = {v.pattern for v in result.lockVulnerabilities}
+        assert "upgradeable-storage-lock" in patterns
+
+    def test_unguarded_external_in_scan(self, tmp_path: Path):
+        _write(tmp_path / "src" / "Vulnerable.sol", UNGUARDED_EXTERNAL_CALL_SOL)
+        scope = {"files": ["src/Vulnerable.sol"]}
+        result = scan_reentrancy_lock_scope(tmp_path, scope)
+        assert len(result.lockVulnerabilities) >= 1
+        patterns = {v.pattern for v in result.lockVulnerabilities}
+        assert "unguarded-external-call" in patterns
+
+    def test_clean_scan_no_vulns(self, tmp_path: Path):
+        _write(tmp_path / "src" / "Safe.sol", GUARDED_EXTERNAL_CALL_SOL)
+        scope = {"files": ["src/Safe.sol"]}
+        result = scan_reentrancy_lock_scope(tmp_path, scope)
+        assert len(result.lockVulnerabilities) == 0
+
+    def test_roundtrip_includes_vulns(self, tmp_path: Path):
+        _write(tmp_path / "src" / "TstoreTryCatch.sol", TSTORE_TRY_CATCH_SOL)
+        scope = {"files": ["src/TstoreTryCatch.sol"]}
+        result = scan_reentrancy_lock_scope(tmp_path, scope)
+        d = asdict(result)
+        assert "lockVulnerabilities" in d
+        assert len(d["lockVulnerabilities"]) >= 1
+        assert d["lockVulnerabilities"][0]["pattern"] == "TSTORE-try-catch-bypass"
+
+
+class TestReentrancyVulnsRender:
+    def test_render_includes_lock_vulns(self):
+        from audit_core.render import render
+
+        data = {
+            "runs": [],
+            "reentrancyLockScope": {
+                "lockType": "transient-storage-lock (TSTORE/TLOAD)",
+                "lockScope": "per-contract",
+                "guarded": ["deposit()"],
+                "unguarded": [],
+                "sharedStateConflicts": [],
+                "crossContractGaps": [],
+                "lockVulnerabilities": [{
+                    "pattern": "TSTORE-try-catch-bypass",
+                    "contract": "TstoreTryCatch",
+                    "function": "deposit()",
+                    "risk": "high",
+                    "note": "test vulnerability note",
+                }],
+            },
+            "notes": "",
+        }
+        md = render("static-analysis.json", data)
+        assert "Lock Vulnerabilities" in md
+        assert "TSTORE-try-catch-bypass" in md
+        assert "deposit()" in md
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Soroban support tests
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+# ── Rust / Soroban path helpers ────────────────────────────────────────────
+
+
+class TestFindRsSourceRoot:
+    def test_contracts_dir(self, tmp_path: Path):
+        d = tmp_path / "contracts"
+        d.mkdir()
+        (d / "lib.rs").write_text("fn main() {}")
+        assert _find_rs_source_root(tmp_path) == d
+
+    def test_src_dir(self, tmp_path: Path):
+        d = tmp_path / "src"
+        d.mkdir()
+        (d / "lib.rs").write_text("fn main() {}")
+        assert _find_rs_source_root(tmp_path) == d
+
+    def test_programs_dir(self, tmp_path: Path):
+        d = tmp_path / "programs"
+        d.mkdir()
+        (d / "lib.rs").write_text("fn main() {}")
+        assert _find_rs_source_root(tmp_path) == d
+
+    def test_fallback(self, tmp_path: Path):
+        assert _find_rs_source_root(tmp_path) == tmp_path
+
+
+class TestCollectRsSourceFiles:
+    def test_basic(self, tmp_path: Path):
+        (tmp_path / "lib.rs").write_text("")
+        (tmp_path / "util.rs").write_text("")
+        result = _collect_rs_source_files(tmp_path)
+        assert len(result) == 2
+
+    def test_excludes_target(self, tmp_path: Path):
+        t = tmp_path / "target" / "debug"
+        t.mkdir(parents=True)
+        (t / "build.rs").write_text("")
+        (tmp_path / "lib.rs").write_text("")
+        result = _collect_rs_source_files(tmp_path)
+        assert len(result) == 1
+
+    def test_empty(self, tmp_path: Path):
+        assert _collect_rs_source_files(tmp_path) == []
+
+
+class TestInScopeRsFiles:
+    def test_basic(self, tmp_path: Path):
+        _write(tmp_path / "src" / "lib.rs", "pub fn transfer() {}")
+        result = _in_scope_rs_files(tmp_path, {})
+        assert len(result) == 1
+        assert "src/lib.rs" in result[0]
+
+    def test_excludes_target(self, tmp_path: Path):
+        _write(tmp_path / "src" / "lib.rs", "")
+        _write(tmp_path / "target" / "debug" / "build.rs", "")
+        result = _in_scope_rs_files(tmp_path, {})
+        assert len(result) == 1
+
+    def test_excludes_tests(self, tmp_path: Path):
+        _write(tmp_path / "src" / "lib.rs", "")
+        _write(tmp_path / "tests" / "test_lib.rs", "")
+        result = _in_scope_rs_files(tmp_path, {})
+        assert all("tests/" not in f for f in result)
+
+    def test_out_of_scope(self, tmp_path: Path):
+        _write(tmp_path / "src" / "lib.rs", "")
+        _write(tmp_path / "src" / "vendor.rs", "")
+        result = _in_scope_rs_files(tmp_path, {"outOfScope": ["vendor"]})
+        assert len(result) == 1
+
+
+# ── cargo clippy parser ───────────────────────────────────────────────────
+
+
+class TestParseCargoClippyJson:
+    def test_empty(self):
+        assert _parse_cargo_clippy_json("") == []
+
+    def test_valid_warning(self):
+        line = json.dumps({
+            "reason": "compiler-message",
+            "message": {
+                "level": "warning",
+                "code": {"code": "clippy::needless_return"},
+                "message": "unneeded `return` statement",
+                "spans": [
+                    {"file_name": "src/lib.rs", "line_start": 42, "is_primary": True}
+                ],
+            },
+        })
+        result = _parse_cargo_clippy_json(line)
+        assert len(result) == 1
+        assert result[0].detector == "clippy::needless_return"
+        assert result[0].severity == "Medium"
+        assert result[0].file == "src/lib.rs"
+        assert result[0].line == 42
+
+    def test_error_level(self):
+        line = json.dumps({
+            "reason": "compiler-message",
+            "message": {
+                "level": "error",
+                "code": {"code": "E0308"},
+                "message": "mismatched types",
+                "spans": [{"file_name": "src/lib.rs", "line_start": 10, "is_primary": True}],
+            },
+        })
+        result = _parse_cargo_clippy_json(line)
+        assert len(result) == 1
+        assert result[0].severity == "High"
+
+    def test_skips_non_compiler_message(self):
+        line = json.dumps({"reason": "build-script-executed"})
+        assert _parse_cargo_clippy_json(line) == []
+
+    def test_skips_info_level(self):
+        line = json.dumps({
+            "reason": "compiler-message",
+            "message": {"level": "note", "code": None, "message": "info", "spans": []},
+        })
+        assert _parse_cargo_clippy_json(line) == []
+
+    def test_no_code(self):
+        line = json.dumps({
+            "reason": "compiler-message",
+            "message": {
+                "level": "warning",
+                "code": None,
+                "message": "unused var",
+                "spans": [{"file_name": "src/lib.rs", "line_start": 1, "is_primary": True}],
+            },
+        })
+        result = _parse_cargo_clippy_json(line)
+        assert len(result) == 1
+        assert result[0].detector == "clippy-warning"
+
+
+# ── cargo audit parser ────────────────────────────────────────────────────
+
+
+class TestParseCargoAuditJson:
+    def test_empty(self):
+        assert _parse_cargo_audit_json("") == []
+
+    def test_valid(self):
+        raw = json.dumps({
+            "vulnerabilities": {
+                "list": [{
+                    "advisory": {"id": "RUSTSEC-2021-001", "title": "vuln", "severity": "high"},
+                    "package": {"name": "foo", "version": "1.0.0"},
+                }],
+            },
+        })
+        result = _parse_cargo_audit_json(raw)
+        assert len(result) == 1
+        assert result[0].detector == "RUSTSEC-2021-001"
+        assert result[0].severity == "High"
+        assert "foo" in result[0].file
+
+    def test_no_vulns(self):
+        raw = json.dumps({"vulnerabilities": {"list": []}})
+        assert _parse_cargo_audit_json(raw) == []
+
+
+# ── Soroban function parser ───────────────────────────────────────────────
+
+SOROBAN_TOKEN_SRC = """\
+use soroban_sdk::{contract, contractimpl, Address, Env};
+
+#[contract]
+pub struct TokenContract;
+
+#[contractimpl]
+impl TokenContract {
+    pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
+        from.require_auth();
+        let balance = env.storage().persistent().get(&from).unwrap_or(0i128);
+        env.storage().persistent().set(&from, &(balance - amount));
+        env.storage().persistent().set(&to, &(get_bal(&env, &to) + amount));
+    }
+
+    pub fn balance(env: Env, addr: Address) -> i128 {
+        env.storage().persistent().get(&addr).unwrap_or(0i128)
+    }
+
+    pub fn mint(env: Env, to: Address, amount: i128) {
+        env.storage().persistent().set(&to, &amount);
+    }
+
+    pub fn cross_call(env: Env, addr: Address) {
+        let client = token::Client::new(&env, &addr);
+        client.transfer(&env.current_contract_address(), &addr, &100);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    fn test_transfer() {}
+}
+"""
+
+
+class TestParseSorobanFunctions:
+    def test_basic(self):
+        fns = _parse_soroban_functions("src/lib.rs", SOROBAN_TOKEN_SRC)
+        names = [f["name"] for f in fns]
+        assert "transfer" in names
+        assert "balance" in names
+        assert "mint" in names
+        assert "cross_call" in names
+
+    def test_auth_detection(self):
+        fns = _parse_soroban_functions("src/lib.rs", SOROBAN_TOKEN_SRC)
+        transfer = [f for f in fns if f["name"] == "transfer"][0]
+        assert transfer["has_auth"] is True
+        mint = [f for f in fns if f["name"] == "mint"][0]
+        assert mint["has_auth"] is False
+
+    def test_storage_write(self):
+        fns = _parse_soroban_functions("src/lib.rs", SOROBAN_TOKEN_SRC)
+        transfer = [f for f in fns if f["name"] == "transfer"][0]
+        assert transfer["has_storage_write"] is True
+        balance = [f for f in fns if f["name"] == "balance"][0]
+        assert balance["has_storage_write"] is False
+
+    def test_cross_contract(self):
+        fns = _parse_soroban_functions("src/lib.rs", SOROBAN_TOKEN_SRC)
+        cc = [f for f in fns if f["name"] == "cross_call"][0]
+        assert cc["has_cross_contract"] is True
+        transfer = [f for f in fns if f["name"] == "transfer"][0]
+        assert transfer["has_cross_contract"] is False
+
+    def test_env_detection(self):
+        fns = _parse_soroban_functions("src/lib.rs", SOROBAN_TOKEN_SRC)
+        for fn in fns:
+            assert fn["has_env"] is True
+
+    def test_strips_test_module(self):
+        fns = _parse_soroban_functions("src/lib.rs", SOROBAN_TOKEN_SRC)
+        names = [f["name"] for f in fns]
+        assert "test_transfer" not in names
+
+
+# ── scan_soroban_auth_scope ───────────────────────────────────────────────
+
+
+class TestScanSorobanAuthScope:
+    def test_basic(self, tmp_path: Path):
+        _write(tmp_path / "src" / "lib.rs", SOROBAN_TOKEN_SRC)
+        result = scan_soroban_auth_scope(tmp_path, {})
+        assert "transfer()" in result.guarded
+        assert "mint()" in result.unguarded
+
+    def test_storage_write_no_auth_finding(self, tmp_path: Path):
+        _write(tmp_path / "src" / "lib.rs", SOROBAN_TOKEN_SRC)
+        result = scan_soroban_auth_scope(tmp_path, {})
+        patterns = [f.pattern for f in result.authFindings]
+        assert "storage-write-no-auth" in patterns
+
+    def test_cross_contract_no_auth_finding(self, tmp_path: Path):
+        _write(tmp_path / "src" / "lib.rs", SOROBAN_TOKEN_SRC)
+        result = scan_soroban_auth_scope(tmp_path, {})
+        patterns = [f.pattern for f in result.authFindings]
+        assert "cross-contract-no-auth" in patterns
+
+    def test_empty_repo(self, tmp_path: Path):
+        result = scan_soroban_auth_scope(tmp_path, {})
+        assert result.guarded == []
+        assert result.unguarded == []
+        assert result.authFindings == []
+
+    def test_no_public_functions(self, tmp_path: Path):
+        _write(tmp_path / "src" / "lib.rs", "fn private_fn() {}")
+        result = scan_soroban_auth_scope(tmp_path, {})
+        assert result.guarded == []
+        assert result.unguarded == []
+
+    def test_roundtrip(self, tmp_path: Path):
+        _write(tmp_path / "src" / "lib.rs", SOROBAN_TOKEN_SRC)
+        result = scan_soroban_auth_scope(tmp_path, {})
+        d = asdict(result)
+        assert "guarded" in d
+        assert "unguarded" in d
+        assert "authFindings" in d
+
+
+# ── _collect_soroban_sources ──────────────────────────────────────────────
+
+
+class TestCollectSorobanSources:
+    def test_collects_rs(self, tmp_path: Path):
+        _write(tmp_path / "src" / "lib.rs", "pub fn transfer() {}")
+        result = _collect_soroban_sources(tmp_path)
+        assert "pub fn transfer" in result
+
+    def test_strips_tests(self, tmp_path: Path):
+        _write(
+            tmp_path / "src" / "lib.rs",
+            "pub fn transfer() {}\n\n#[cfg(test)]\nmod tests {\n  fn test_it() {}\n}\n",
+        )
+        result = _collect_soroban_sources(tmp_path)
+        assert "transfer" in result
+        assert "test_it" not in result
+
+    def test_skips_target(self, tmp_path: Path):
+        _write(tmp_path / "target" / "debug" / "build.rs", "build junk")
+        _write(tmp_path / "src" / "lib.rs", "pub fn ok() {}")
+        result = _collect_soroban_sources(tmp_path)
+        assert "build junk" not in result
+
+    def test_empty(self, tmp_path: Path):
+        assert _collect_soroban_sources(tmp_path) == ""
+
+    def test_max_chars(self, tmp_path: Path):
+        _write(tmp_path / "src" / "big.rs", "x" * 200)
+        result = _collect_soroban_sources(tmp_path, max_chars=100)
+        assert len(result) <= 300
+
+
+# ── orchestrator Soroban dispatch ─────────────────────────────────────────
+
+
+class TestOrchestratorSorobanDispatch:
+    def test_soroban_skip_tools_returns_auth_scope(self, tmp_path: Path):
+        _write(tmp_path / "src" / "lib.rs", SOROBAN_TOKEN_SRC)
+        fp = {"framework": "soroban"}
+        result = run_standard_static_analyzers(
+            tmp_path, {}, fp, {}, {},
+            output_dir=tmp_path, skip_tools=True,
+        )
+        assert "transfer()" in result.sorobanAuthScope.guarded
+        assert "mint()" in result.sorobanAuthScope.unguarded
+        # Reentrancy scope should be empty for Soroban
+        assert result.reentrancyLockScope.lockType == ""
+
+    def test_solidity_skip_tools_returns_reentrancy_scope(self, tmp_path: Path):
+        _write(
+            tmp_path / "src" / "Vault.sol",
+            "contract Vault { function deposit() external { } }",
+        )
+        result = run_standard_static_analyzers(
+            tmp_path, {}, {}, {}, {},
+            output_dir=tmp_path, skip_tools=True,
+        )
+        assert isinstance(result.reentrancyLockScope, ReentrancyLockScope)
+        assert result.sorobanAuthScope.guarded == []
+
+    def test_soroban_skips_solidity_tools(self, tmp_path: Path):
+        fp = {"framework": "soroban"}
+        with patch(f"{MOD}.which", return_value=None):
+            with patch(f"{MOD}.run_slither") as m_slither, \
+                 patch(f"{MOD}.run_aderyn") as m_aderyn, \
+                 patch(f"{MOD}.run_mythril") as m_mythril:
+                run_standard_static_analyzers(
+                    tmp_path, {}, fp, {}, {},
+                    output_dir=tmp_path, skip_tools=False,
+                )
+                m_slither.assert_not_called()
+                m_aderyn.assert_not_called()
+                m_mythril.assert_not_called()
+
+    def test_soroban_runs_rust_tools(self, tmp_path: Path):
+        fp = {"framework": "soroban"}
+        with patch(f"{MOD}.which", return_value="/usr/bin/fake"), \
+             patch(f"{MOD}.run_cargo_clippy") as m_clippy, \
+             patch(f"{MOD}.run_cargo_audit") as m_audit, \
+             patch(f"{MOD}.run_semgrep_rust") as m_semgrep:
+            m_clippy.return_value = StaticAnalysisRun(tool="cargo-clippy")
+            m_audit.return_value = StaticAnalysisRun(tool="cargo-audit")
+            m_semgrep.return_value = StaticAnalysisRun(tool="semgrep-rust")
+            result = run_standard_static_analyzers(
+                tmp_path, {}, fp, {}, {},
+                output_dir=tmp_path, skip_tools=False,
+            )
+            m_clippy.assert_called_once()
+            m_audit.assert_called_once()
+            m_semgrep.assert_called_once()
+            tools = [r.tool for r in result.runs]
+            assert "cargo-clippy" in tools
+            assert "cargo-audit" in tools
+            assert "semgrep-rust" in tools
+
+    def test_soroban_serializable(self, tmp_path: Path):
+        _write(tmp_path / "src" / "lib.rs", SOROBAN_TOKEN_SRC)
+        fp = {"framework": "soroban"}
+        result = run_standard_static_analyzers(
+            tmp_path, {}, fp, {}, {},
+            output_dir=tmp_path, skip_tools=True,
+        )
+        d = result.to_dict()
+        assert "sorobanAuthScope" in d
+        assert "authFindings" in d["sorobanAuthScope"]
+        j = json.dumps(d)
+        loaded = json.loads(j)
+        assert "sorobanAuthScope" in loaded
+
+    def test_soroban_auth_findings_in_result(self, tmp_path: Path):
+        _write(tmp_path / "src" / "lib.rs", SOROBAN_TOKEN_SRC)
+        fp = {"framework": "soroban"}
+        result = run_standard_static_analyzers(
+            tmp_path, {}, fp, {}, {},
+            output_dir=tmp_path, skip_tools=True,
+        )
+        findings = result.sorobanAuthScope.authFindings
+        assert len(findings) >= 1
+        patterns = [f.pattern for f in findings]
+        assert "storage-write-no-auth" in patterns
+
+
+# ── LLM semgrep rules Soroban dispatch ────────────────────────────────────
+
+LLM_MOD = MOD
+
+
+class TestGenerateSemgrepRulesLLMSoroban:
+    @patch("audit_core.llm.available", return_value=True)
+    def test_no_rs_sources(self, mock_avail, tmp_path: Path):
+        result = generate_semgrep_rules_llm(
+            tmp_path, {}, {}, {},
+            output_dir=tmp_path, framework="soroban",
+        )
+        assert result is None
+
+    @patch("audit_core.llm.complete_json", return_value={
+        "rules": [
+            {
+                "id": "soroban-missing-auth",
+                "pattern": "pub fn $FUNC(env: Env, ...) { ... }",
+                "message": "Missing require_auth",
+                "severity": "ERROR",
+            }
+        ]
+    })
+    @patch("audit_core.llm.available", return_value=True)
+    def test_generates_rust_rules(self, mock_avail, mock_complete, tmp_path: Path):
+        _write(tmp_path / "src" / "lib.rs", "pub fn transfer(env: Env) {}")
+        result = generate_semgrep_rules_llm(
+            tmp_path, {}, {"framework": "soroban"}, {},
+            output_dir=tmp_path, framework="soroban",
+        )
+        assert result is not None
+        rules_data = json.loads(result.read_text())
+        assert rules_data["rules"][0]["languages"] == ["rust"]
+
+    @patch("audit_core.llm.complete_json", return_value={
+        "rules": [
+            {
+                "id": "sol-rule",
+                "pattern": "$X.call{value: $V}($D)",
+                "message": "Unchecked call",
+                "severity": "ERROR",
+            }
+        ]
+    })
+    @patch("audit_core.llm.available", return_value=True)
+    def test_solidity_default_language(self, mock_avail, mock_complete, tmp_path: Path):
+        _write(tmp_path / "src" / "Vault.sol", "contract Vault {}")
+        result = generate_semgrep_rules_llm(
+            tmp_path, {}, {}, {},
+            output_dir=tmp_path, framework="",
+        )
+        assert result is not None
+        rules_data = json.loads(result.read_text())
+        assert rules_data["rules"][0]["languages"] == ["solidity"]
+
+    @patch("audit_core.llm.complete_json", return_value={
+        "rules": [
+            {
+                "id": "soroban-rule",
+                "pattern": "env.storage()...",
+                "message": "Storage issue",
+                "severity": "WARNING",
+            }
+        ]
+    })
+    @patch("audit_core.llm.available", return_value=True)
+    def test_uses_soroban_system_prompt(self, mock_avail, mock_complete, tmp_path: Path):
+        _write(tmp_path / "src" / "lib.rs", "pub fn transfer(env: Env) {}")
+        generate_semgrep_rules_llm(
+            tmp_path, {}, {}, {},
+            output_dir=tmp_path, framework="soroban",
+        )
+        call_args = mock_complete.call_args
+        system = call_args[0][0]
+        assert "Soroban" in system
+        assert "Rust" in system
+
+    @patch(f"{LLM_MOD}.which", return_value=None)
+    @patch(f"{LLM_MOD}.generate_semgrep_rules_llm")
+    def test_orchestrator_passes_framework(self, mock_gen, mock_which, tmp_path: Path):
+        mock_gen.return_value = None
+        fp = {"framework": "soroban"}
+        run_standard_static_analyzers(
+            tmp_path, {}, fp, {}, {},
+            output_dir=tmp_path, skip_tools=False, llm=True,
+        )
+        mock_gen.assert_called_once()
+        call_kwargs = mock_gen.call_args[1]
+        assert call_kwargs.get("framework") == "soroban"
+
+    @patch(f"{LLM_MOD}.which", return_value=None)
+    @patch(f"{LLM_MOD}.generate_semgrep_rules_llm")
+    def test_orchestrator_passes_empty_framework(self, mock_gen, mock_which, tmp_path: Path):
+        mock_gen.return_value = None
+        run_standard_static_analyzers(
+            tmp_path, {}, {}, {}, {},
+            output_dir=tmp_path, skip_tools=False, llm=True,
+        )
+        mock_gen.assert_called_once()
+        call_kwargs = mock_gen.call_args[1]
+        assert call_kwargs.get("framework") == ""

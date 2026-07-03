@@ -26,7 +26,7 @@ def _log(msg: str) -> None:
 _DEFIHACKLABS_CATEGORIES: list[tuple[list[str], str, str]] = [
     # (boundary keywords, exploit category, evidence note)
     (["oracle", "price"], "price-manipulation", "DeFiHackLabs: flash-loan oracle manipulation PoCs"),
-    (["reentr", "callback", "777", "1363"], "reentrancy", "DeFiHackLabs: read-only and cross-function reentrancy PoCs"),
+    (["reentr", "callback", "777", "1363", "721", "1155"], "reentrancy", "DeFiHackLabs: read-only and cross-function reentrancy PoCs"),
     (["proxy", "upgrade", "implementation"], "uninitialized-proxy", "DeFiHackLabs: uninitialized proxy and storage collision PoCs"),
     (["accounting", "deposit", "withdraw", "vault"], "donation-attack", "DeFiHackLabs: first-depositor and donation/inflation attack PoCs"),
     (["governance", "timelock", "vote"], "governance-attack", "DeFiHackLabs: governance manipulation PoCs"),
@@ -94,13 +94,37 @@ _BOUNDARY_RISK_PATTERNS: list[tuple[list[str], str, str, str]] = [
         "price-manipulation",
     ),
     (
+        ["multi-oracle", "fallback oracle", "deviation"],
+        "Multi-oracle inconsistency",
+        "Multiple oracle feeds without deviation check allow price divergence exploitation",
+        "price-manipulation",
+    ),
+    (
+        ["decimal mismatch", "oracle decimal", "1e8", "1e18"],
+        "Oracle decimal mismatch",
+        "Hardcoded decimals assumption may break with feeds returning different precision",
+        "price-manipulation",
+    ),
+    (
+        ["twap", "observe", "consult", "short window"],
+        "TWAP manipulation",
+        "Short TWAP observation window is vulnerable to sustained multi-block manipulation",
+        "price-manipulation",
+    ),
+    (
+        ["answeredInRound", "round completeness", "roundId"],
+        "Oracle round completeness",
+        "Missing answeredInRound >= roundId check allows stale/incomplete round data",
+        "price-manipulation",
+    ),
+    (
         ["proxy", "implementation", "upgrade"],
         "Upgrade safety",
         "Implementation change can introduce storage collision or re-initialisation",
         "upgrade-safety",
     ),
     (
-        ["callback", "777", "1363", "reentr"],
+        ["callback", "777", "1363", "721", "1155", "reentr"],
         "Reentrancy via token callback",
         "Token callback crosses boundary before caller state is settled",
         "reentrancy",
@@ -142,6 +166,24 @@ _BOUNDARY_RISK_PATTERNS: list[tuple[list[str], str, str, str]] = [
         "access-control-bypass",
     ),
     (
+        ["role misconfiguration", "default_admin_role"],
+        "Role misconfiguration",
+        "Role-based access control may have DEFAULT_ADMIN_ROLE unassigned or misconfigured",
+        "access-control-bypass",
+    ),
+    (
+        ["timelock bypass", "delay may be set to 0"],
+        "Timelock bypass",
+        "Timelock delay can be set to zero, allowing immediate privileged execution",
+        "governance-attack",
+    ),
+    (
+        ["ecrecover", "address(0)"],
+        "Signature zero-address bypass",
+        "ecrecover returns address(0) on invalid signature; missing zero check allows forgery",
+        "signature-replay",
+    ),
+    (
         ["async", "settlement", "queue", "epoch"],
         "Temporal boundary manipulation",
         "Epoch or settlement window can be exploited via timing",
@@ -154,9 +196,51 @@ _BOUNDARY_RISK_PATTERNS: list[tuple[list[str], str, str, str]] = [
         "mev-extraction",
     ),
     (
+        ["useless deadline", "block.timestamp deadline", "type(uint256).max"],
+        "Useless deadline",
+        "Swap deadline set to block.timestamp or max uint always passes, offering no MEV protection",
+        "mev-extraction",
+    ),
+    (
+        ["block stuffing", "auction end", "hard deadline", "block number threshold"],
+        "Block stuffing / censorship griefing",
+        "Time-sensitive operation with hard deadline is vulnerable to block stuffing attack",
+        "temporal-manipulation",
+    ),
+    (
         ["token", "erc20", "asset", "erc4626"],
         "Token behaviour mismatch",
         "Assumption about token interface (fee-on-transfer, rebasing, callbacks) violated",
+        "token-behaviour",
+    ),
+    (
+        ["pausable", "paused", "whenNotPaused"],
+        "Pausable token risk",
+        "Token can be paused, causing transfer reverts and locking user funds in protocol",
+        "token-behaviour",
+    ),
+    (
+        ["blocklist", "blacklist", "denylist", "frozen"],
+        "Blocklist token risk",
+        "Token blocklist can freeze addresses, causing transfer reverts and fund lockup",
+        "token-behaviour",
+    ),
+    (
+        ["upgradeable token", "token proxy", "implementation change"],
+        "Upgradeable token risk",
+        "Token implementation can change post-deployment, altering transfer behaviour",
+        "token-behaviour",
+    ),
+    (
+        ["multi-entry", "dual address", "legacy proxy token"],
+        "Multi-entry-point token risk",
+        "Token with multiple addresses can cause double-counting in balance tracking",
+        "token-behaviour",
+    ),
+    (
+        ["flash mint", "flashMint", "ERC3156", "maxFlashLoan"],
+        "Flash-mintable token risk",
+        "Token supply inflatable within a single tx breaks totalSupply-based invariants",
         "token-behaviour",
     ),
     (
@@ -400,3 +484,83 @@ def run_boundary_analysis(
 
     _log("done")
     return result
+
+
+# ── Post-triage synthesis ──────────────────────────────────────────────────
+
+
+def score_external_state_dependency_risk(
+    threat_model: dict,
+    triage: dict,
+) -> list[dict]:
+    """Flag unvalidated, in-tx-manipulable external state dependencies with
+    confirmed triage evidence — oracle manipulation / sandwich attack surfaces.
+
+    Filters ``externalStateDependencies[]`` to entries where:
+    - ``inTxManipulable=True``
+    - ``validationFound=False``
+    - At least one confirmed lead overlaps by file path or function keyword
+
+    Returns a list sorted by risk descending
+    (``risk="high"`` first, then ``"medium"``)::
+
+        {
+            "file": str, "function": str, "externalCall": str,
+            "dependencyType": str, "risk": str,
+            "confirmedFindings": [{"detector": str, "file": str, "line": int}]
+        }
+    """
+    ext_deps: list[dict] = threat_model.get("externalStateDependencies", [])
+    confirmed: list[dict] = triage.get("confirmedLeads", [])
+
+    _RISK_ORDER = {"high": 0, "medium": 1, "low": 2}
+
+    results: list[dict] = []
+    for dep in ext_deps:
+        if not dep.get("inTxManipulable", False):
+            continue
+        if dep.get("validationFound", True):
+            continue
+
+        dep_file = dep.get("file", "").lower()
+        dep_func = dep.get("function", "").lower()
+        dep_call = dep.get("externalCall", "").lower()
+
+        matching: list[dict] = []
+        for lead in confirmed:
+            lead_file = lead.get("file", "").lower()
+            lead_text = " ".join([
+                lead_file,
+                lead.get("reason", ""),
+                lead.get("detector", ""),
+            ]).lower()
+
+            # File overlap or function/call keyword overlap
+            file_match = dep_file and (
+                lead_file.endswith(dep_file) or dep_file.endswith(lead_file)
+            )
+            func_tokens = {w for w in dep_func.split() if len(w) > 3}
+            call_tokens = {w for w in dep_call.replace(".", " ").split() if len(w) > 3}
+            text_match = (func_tokens | call_tokens) and any(
+                t in lead_text for t in (func_tokens | call_tokens)
+            )
+
+            if file_match or text_match:
+                matching.append({
+                    "detector": lead.get("detector", ""),
+                    "file": lead.get("file", ""),
+                    "line": lead.get("line", 0),
+                })
+
+        if matching:
+            results.append({
+                "file": dep.get("file", ""),
+                "function": dep.get("function", ""),
+                "externalCall": dep.get("externalCall", ""),
+                "dependencyType": dep.get("dependencyType", ""),
+                "risk": dep.get("risk", "medium"),
+                "confirmedFindings": matching,
+            })
+
+    results.sort(key=lambda e: _RISK_ORDER.get(e["risk"], 9))
+    return results

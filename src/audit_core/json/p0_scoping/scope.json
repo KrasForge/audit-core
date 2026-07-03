@@ -41,7 +41,18 @@
     {
       "auditor": "",
       "date": "",
-      "url": ""
+      "url": "",
+      "reportPath": ""
+    }
+  ],
+  "knownIssues": [
+    {
+      "id": "",
+      "title": "",
+      "severity": "",
+      "status": "",
+      "source": "",
+      "note": ""
     }
   ],
   "assumptions": []

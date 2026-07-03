@@ -38,6 +38,9 @@ BUCKET_SIGNALS: dict[str, list[str]] = {
     ],
     "bridge-messaging": [
         "lzReceive", "ccipReceive", "trustedRemote", "endpoint",
+        "bridgeTokens", "receiveTokens", "relayer", "dailyLimit",
+        "originChain", "targetChain", "crossChain", "bridgeFrom",
+        "bridgeTo", "externalId", "mapId",
     ],
     "governance-timelock": [
         "propose", "vote", "execute", "queue", "quorum",
@@ -92,12 +95,13 @@ _SOURCE_DIRS = ("src", "contracts", "solidity", "protocol")
 
 
 def _find_source_root(repo: Path) -> Path:
-    """Locate the main Solidity source directory."""
+    """Locate the main source directory (Solidity or Rust)."""
     for d in _SOURCE_DIRS:
         candidate = repo / d
-        if candidate.is_dir() and any(candidate.rglob("*.sol")):
+        if candidate.is_dir() and (
+            any(candidate.rglob("*.sol")) or any(candidate.rglob("*.rs"))
+        ):
             return candidate
-    # Fallback: repo root itself
     return repo
 
 
@@ -151,6 +155,9 @@ def _classify_sol_files(
         # Script files (forge scripts)
         elif "script" in parts or "scripts" in parts:
             dep_files.append(f)
+        # Build artifacts (Hardhat / Typechain / cache)
+        elif any(p in ("artifacts", "typechain-types", "typechain", "cache") for p in parts):
+            dep_files.append(f)
         # Dependency files
         elif any(f.is_relative_to(d) for d in dep_dirs):
             dep_files.append(f)
@@ -160,10 +167,40 @@ def _classify_sol_files(
     return source_files, test_files, dep_files
 
 
+def _classify_rs_files(
+    repo: Path, source_root: Path
+) -> tuple[list[Path], list[Path], list[Path]]:
+    """
+    Walk the repo and classify .rs files into source, test, dependency.
+    Returns (source_files, test_files, dep_files).
+    """
+    all_rs = list(repo.rglob("*.rs"))
+
+    source_files: list[Path] = []
+    test_files: list[Path] = []
+    dep_files: list[Path] = []
+
+    for f in all_rs:
+        rel = str(f.relative_to(repo))
+
+        # Skip build artefacts and vendored deps
+        if any(part in rel for part in ("target/", ".cargo/", "node_modules/")):
+            dep_files.append(f)
+            continue
+
+        # Test files
+        if "/tests/" in rel or "/test/" in rel or f.name.startswith("test_"):
+            test_files.append(f)
+        else:
+            source_files.append(f)
+
+    return source_files, test_files, dep_files
+
+
 # ── line counting ───────────────────────────────────────────────────────────
 
 def _count_nsloc_native(files: list[Path]) -> int:
-    """Count non-blank, non-comment Solidity lines (pure Python fallback)."""
+    """Count non-blank, non-comment lines (Solidity or Rust)."""
     total = 0
     in_block_comment = False
     for f in files:
@@ -346,6 +383,69 @@ def _scan_source_content(source_files: list[Path]) -> tuple[
     return categories, sorted(erc_hits), assembly_found, upgrade_matches
 
 
+# ── Soroban / Rust content scanning ────────────────────────────────────────
+
+SOROBAN_BUCKET_SIGNALS: dict[str, list[str]] = {
+    "token": [
+        "token::Client", "StellarAssetClient", "mint", "burn", "balance",
+        "transfer", "approve", "allowance",
+    ],
+    "bridge-messaging": [
+        "lz_receive", "endpoint", "send_compose", "oapp",
+        "messaging_channel", "trusted_remote",
+    ],
+    "vault": [
+        "deposit", "withdraw", "total_supply", "shares",
+    ],
+    "governance": [
+        "propose", "vote", "execute", "quorum",
+    ],
+    "oracle-adapter": [
+        "get_price", "last_price", "twap", "price_feed",
+    ],
+    "upgradeable": [
+        "update_wasm", "set_admin", "upgrade",
+    ],
+}
+
+SOROBAN_UNSAFE_PATTERNS = re.compile(
+    r"\bunsafe\b|unwrap\(\)|expect\(|panic!\(|todo!\(",
+)
+
+
+def _scan_soroban_content(source_files: list[Path]) -> tuple[
+    list[str],   # categories
+    bool,        # has unsafe / unwrap
+    list[str],   # upgrade patterns
+]:
+    """Scan Rust/Soroban source files for protocol category signals."""
+    bucket_hits: dict[str, int] = {b: 0 for b in SOROBAN_BUCKET_SIGNALS}
+    unsafe_found = False
+    upgrade_matches: list[str] = []
+
+    for f in source_files:
+        try:
+            text = f.read_text(errors="replace")
+        except OSError:
+            continue
+
+        for bucket, signals in SOROBAN_BUCKET_SIGNALS.items():
+            for sig in signals:
+                if sig in text:
+                    bucket_hits[bucket] += 1
+
+        if SOROBAN_UNSAFE_PATTERNS.search(text):
+            unsafe_found = True
+
+        for m in re.finditer(r"update_wasm|set_admin|upgrade", text):
+            token = m.group(0)
+            if token not in upgrade_matches:
+                upgrade_matches.append(token)
+
+    categories = [b for b, count in bucket_hits.items() if count >= 2]
+    return categories, unsafe_found, upgrade_matches
+
+
 # ── orchestration ───────────────────────────────────────────────────────────
 
 def run_surface_scan(
@@ -366,7 +466,13 @@ def run_surface_scan(
     _log(f"source root: {source_root.relative_to(repo)}")
 
     # ── classify files ──────────────────────────────────────────────────
-    source_files, test_files, dep_files = _classify_sol_files(repo, source_root)
+    framework = environment.get("framework", scope.get("target", {}).get("framework", ""))
+    is_soroban = framework == "soroban"
+
+    if is_soroban:
+        source_files, test_files, dep_files = _classify_rs_files(repo, source_root)
+    else:
+        source_files, test_files, dep_files = _classify_sol_files(repo, source_root)
 
     fp.scope = Scope(
         contracts=[
@@ -404,16 +510,18 @@ def run_surface_scan(
         tokei_data = _run_tokei(source_root)
         if tokei_data:
             save_raw(output_dir, "tokei", json.dumps(tokei_data, indent=2))
-            sol = tokei_data.get("Solidity", tokei_data.get("inner", {}))
-            if isinstance(sol, dict):
-                nsloc = sol.get("code", 0)
+            lang_key = "Rust" if is_soroban else "Solidity"
+            lang_data = tokei_data.get(lang_key, tokei_data.get("inner", {}))
+            if isinstance(lang_data, dict):
+                nsloc = lang_data.get("code", 0)
 
         if nsloc == 0:
             cloc_data = _run_cloc(source_root)
             if cloc_data:
                 save_raw(output_dir, "cloc", json.dumps(cloc_data, indent=2))
-                if "Solidity" in cloc_data:
-                    nsloc = cloc_data["Solidity"].get("code", 0)
+                lang_key = "Rust" if is_soroban else "Solidity"
+                if lang_key in cloc_data:
+                    nsloc = cloc_data[lang_key].get("code", 0)
 
     if nsloc == 0:
         _log("counting nSLOC natively")
@@ -423,18 +531,27 @@ def run_surface_scan(
     _log(f"nSLOC: {nsloc}")
 
     # ── content scan ────────────────────────────────────────────────────
-    categories, ercs, assembly, upgrades = _scan_source_content(source_files)
-
-    fp.category = ", ".join(categories) if categories else ""
-    fp.ercsDetected = ercs
-    fp.assemblyUsed = assembly
-
-    if upgrades:
-        fp.upgradeModel = ", ".join(upgrades)
+    if is_soroban:
+        categories, unsafe, upgrades = _scan_soroban_content(source_files)
+        fp.category = ", ".join(categories) if categories else ""
+        fp.assemblyUsed = unsafe  # repurpose: signals unsafe/unwrap usage
+        fp.ercsDetected = []  # no ERCs on Stellar
+        if upgrades:
+            fp.upgradeModel = ", ".join(upgrades)
+    else:
+        categories, ercs, assembly, upgrades = _scan_source_content(source_files)
+        fp.category = ", ".join(categories) if categories else ""
+        fp.ercsDetected = ercs
+        fp.assemblyUsed = assembly
+        if upgrades:
+            fp.upgradeModel = ", ".join(upgrades)
 
     _log(f"category: {fp.category or '(unclassified)'}")
-    _log(f"ERCs: {ercs}")
-    _log(f"assembly: {assembly}")
+    if not is_soroban:
+        _log(f"ERCs: {fp.ercsDetected}")
+        _log(f"assembly: {fp.assemblyUsed}")
+    else:
+        _log(f"unsafe/unwrap: {fp.assemblyUsed}")
     if upgrades:
         _log(f"upgrade patterns: {upgrades}")
 
@@ -458,17 +575,18 @@ def run_surface_scan(
     if not skip_tools and output_dir:
         output_dir.mkdir(parents=True, exist_ok=True)
 
-        slither_out = _run_slither_summary(repo)
-        save_raw(output_dir, "slither-human-summary", slither_out)
-        if slither_out:
-            # Parse ERCs from slither human-summary output
-            for erc, pattern in ERC_PATTERNS.items():
-                if pattern.search(slither_out) and erc not in fp.ercsDetected:
-                    fp.ercsDetected.append(erc)
-            fp.ercsDetected.sort()
+        if not is_soroban:
+            # Solidity-specific tools
+            slither_out = _run_slither_summary(repo)
+            save_raw(output_dir, "slither-human-summary", slither_out)
+            if slither_out:
+                for erc, pattern in ERC_PATTERNS.items():
+                    if pattern.search(slither_out) and erc not in fp.ercsDetected:
+                        fp.ercsDetected.append(erc)
+                fp.ercsDetected.sort()
 
-        _run_sol2uml(source_root, output_dir)
-        _run_forge_doc(repo, output_dir)
-        _run_solidity_metrics(source_root, output_dir)
+            _run_sol2uml(source_root, output_dir)
+            _run_forge_doc(repo, output_dir)
+            _run_solidity_metrics(source_root, output_dir)
 
     return fp

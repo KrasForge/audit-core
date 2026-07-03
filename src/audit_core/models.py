@@ -51,6 +51,17 @@ class PreviousAuditEntry:
     auditor: str = ""
     date: str = ""
     url: str = ""
+    reportPath: str = ""
+
+
+@dataclass
+class KnownIssueEntry:
+    id: str = ""
+    title: str = ""
+    severity: str = ""
+    status: str = ""  # acknowledged | fixed | wontfix | mitigated
+    source: str = ""  # file path or URL where the issue was documented
+    note: str = ""
 
 
 @dataclass
@@ -65,6 +76,7 @@ class ScopeArtefact:
     upgradeModel: str = ""
     severityRubric: str = ""
     previousAudits: list[PreviousAuditEntry] = field(default_factory=list)
+    knownIssues: list[KnownIssueEntry] = field(default_factory=list)
     assumptions: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
@@ -358,7 +370,7 @@ class Dependency:
 
 
 @dataclass
-class TestCoverage:
+class SuiteCoverage:
     linePercent: float = 0.0
     statementPercent: float = 0.0
     branchPercent: float = 0.0
@@ -368,7 +380,7 @@ class TestCoverage:
 
 
 @dataclass
-class TestScan:
+class SuiteScan:
     testCount: int = 0
     revertTestCount: int = 0
     invariantTestCount: int = 0
@@ -376,11 +388,22 @@ class TestScan:
     testActors: list[str] = field(default_factory=list)
     categoriesTested: list[str] = field(default_factory=list)
     adversarialTestsExist: bool = False
-    testCoverage: TestCoverage = field(default_factory=TestCoverage)
+    testCoverage: SuiteCoverage = field(default_factory=SuiteCoverage)
     untestedPaths: list[str] = field(default_factory=list)
     bulloakTreeFiles: int = 0
     bulloakMissingBranches: list[str] = field(default_factory=list)
     formalSpecs: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ErcComplianceDiff:
+    contract: str = ""
+    standard: str = ""
+    function: str = ""
+    issue: str = ""
+    specRequirement: str = ""
+    composabilityImpact: str = ""
+    risk: str = ""
 
 
 @dataclass
@@ -394,7 +417,7 @@ class Fingerprint:
     ercsDetected: list[str] = field(default_factory=list)
     assemblyUsed: bool = False
     dependencies: list[Dependency] = field(default_factory=list)
-    testScan: TestScan = field(default_factory=TestScan)
+    testScan: SuiteScan = field(default_factory=SuiteScan)
     metadataFingerprints: list[ContractMetadataFingerprint] = field(
         default_factory=list
     )
@@ -408,6 +431,9 @@ class Fingerprint:
         default_factory=list
     )
     similarityFingerprints: list[SimilarityFingerprint] = field(
+        default_factory=list
+    )
+    ercComplianceDiff: list[ErcComplianceDiff] = field(
         default_factory=list
     )
     compositionModel: str = ""
@@ -454,6 +480,12 @@ class TokenSurface:
     erc4626: bool = False
     nativeEth: bool = False
     approvalPattern: str = ""
+    callbackTriggers: list[str] = field(default_factory=list)
+    pausableRisks: list[str] = field(default_factory=list)
+    blocklistRisks: list[str] = field(default_factory=list)
+    upgradeableTokenRisks: list[str] = field(default_factory=list)
+    multiEntryPointRisks: list[str] = field(default_factory=list)
+    flashMintRisks: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -463,6 +495,8 @@ class MevExposure:
     backrunTargets: list[str] = field(default_factory=list)
     sequencerRisk: bool = False
     slippageProtection: str = ""
+    uselessDeadlines: list[str] = field(default_factory=list)
+    blockStuffingRisks: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -470,6 +504,9 @@ class RoundingStrategy:
     direction: str = ""
     sensitivePaths: list[str] = field(default_factory=list)
     consistent: bool = True
+    unsafeCasts: list[str] = field(default_factory=list)
+    phantomOverflowSites: list[str] = field(default_factory=list)
+    divisionZeroRisks: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -482,10 +519,98 @@ class EconomicParams:
 
 
 @dataclass
+class OracleRisks:
+    multiOracleNoDeviation: list[str] = field(default_factory=list)
+    decimalMismatches: list[str] = field(default_factory=list)
+    twapShortWindows: list[str] = field(default_factory=list)
+    roundCompletenessGaps: list[str] = field(default_factory=list)
+    timeStalenessGaps: list[str] = field(default_factory=list)
+    unvalidatedZeroPrice: list[str] = field(default_factory=list)
+    l2GracePeriodMissing: list[str] = field(default_factory=list)
+    hasOracleFallback: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ReturnValueAssumption:
+    file: str = ""
+    line: int = 0
+    externalCall: str = ""
+    returnHandling: str = ""  # discarded | checked | arithmetic | control-flow
+    risk: str = ""  # high | medium | low
+    note: str = ""
+
+
+@dataclass
 class ValueCustody:
     direct: list[str] = field(default_factory=list)
     external: list[str] = field(default_factory=list)
     accountingOnly: list[str] = field(default_factory=list)
+
+
+@dataclass
+class TokenCompatibilityCheck:
+    safe: bool = False
+    pattern: str = ""
+
+
+@dataclass
+class TokenCompatibilityEntry:
+    function: str = ""
+    file: str = ""
+    feeOnTransfer: TokenCompatibilityCheck = field(
+        default_factory=TokenCompatibilityCheck
+    )
+    rebasing: TokenCompatibilityCheck = field(
+        default_factory=TokenCompatibilityCheck
+    )
+    erc777Callback: TokenCompatibilityCheck = field(
+        default_factory=TokenCompatibilityCheck
+    )
+    zeroDecimals: TokenCompatibilityCheck = field(
+        default_factory=TokenCompatibilityCheck
+    )
+    noReturnTransfer: TokenCompatibilityCheck = field(
+        default_factory=TokenCompatibilityCheck
+    )
+    pausable: TokenCompatibilityCheck = field(
+        default_factory=TokenCompatibilityCheck
+    )
+    blocklist: TokenCompatibilityCheck = field(
+        default_factory=TokenCompatibilityCheck
+    )
+
+
+@dataclass
+class ApprovalExposureEntry:
+    file: str = ""
+    line: int = 0
+    token: str = ""
+    spender: str = ""
+    amount: str = ""
+    spenderUpgradeable: bool = False
+    revocationExists: bool = False
+    risk: str = ""  # critical | high | medium | low
+    note: str = ""
+
+
+@dataclass
+class SignatureSemanticEntry:
+    file: str = ""
+    line: int = 0
+    category: str = ""  # ecrecover | erc1271 | permit | malleability | eip712 | replay
+    pattern: str = ""
+    risk: str = ""  # critical | high | medium | low | info
+    note: str = ""
+
+
+@dataclass
+class SignatureSemantics:
+    ecrecoverSites: list[SignatureSemanticEntry] = field(default_factory=list)
+    erc1271Sites: list[SignatureSemanticEntry] = field(default_factory=list)
+    permitSites: list[SignatureSemanticEntry] = field(default_factory=list)
+    malleabilityRisks: list[SignatureSemanticEntry] = field(default_factory=list)
+    domainSeparatorIssues: list[SignatureSemanticEntry] = field(default_factory=list)
+    replayRisks: list[SignatureSemanticEntry] = field(default_factory=list)
 
 
 @dataclass
@@ -497,6 +622,13 @@ class ValueFlow:
     mevExposure: MevExposure = field(default_factory=MevExposure)
     roundingStrategy: RoundingStrategy = field(default_factory=RoundingStrategy)
     economicParams: EconomicParams = field(default_factory=EconomicParams)
+    oracleRisks: OracleRisks = field(default_factory=OracleRisks)
+    returnValueAssumptions: list[ReturnValueAssumption] = field(default_factory=list)
+    tokenCompatibilityMatrix: list[TokenCompatibilityEntry] = field(
+        default_factory=list
+    )
+    approvalExposure: list[ApprovalExposureEntry] = field(default_factory=list)
+    signatureSemantics: SignatureSemantics = field(default_factory=SignatureSemantics)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -604,6 +736,14 @@ class CfgEntry:
 
 
 @dataclass
+class DfgEntry:
+    tool: str = ""
+    address: str = ""
+    format: str = ""
+    path: str = ""
+
+
+@dataclass
 class DecompilationEntry:
     tool: str = ""
     address: str = ""
@@ -619,6 +759,7 @@ class Visualizations:
     flattenedFiles: list[VisualizationEntry] = field(default_factory=list)
     storageMaps: list[StorageMapEntry] = field(default_factory=list)
     cfgs: list[CfgEntry] = field(default_factory=list)
+    dfgs: list[DfgEntry] = field(default_factory=list)
     decompilations: list[DecompilationEntry] = field(default_factory=list)
     notes: str = ""
 
@@ -626,7 +767,79 @@ class Visualizations:
         return asdict(self)
 
 
+# ── Storage layout diff (Phase 1.7.2 extension) ───────────────────────────
+
+
+@dataclass
+class StorageSlotDiff:
+    slot: str = ""
+    contract: str = ""
+    oldLabel: str = ""
+    newLabel: str = ""
+    oldType: str = ""
+    newType: str = ""
+    oldOffset: int = 0
+    newOffset: int = 0
+    change: str = ""  # added | removed | type-changed | shifted | renamed
+    risk: str = ""
+
+
+@dataclass
+class StorageLayoutDiffReport:
+    baseCommit: str = ""
+    headCommit: str = ""
+    contractsCompared: list[str] = field(default_factory=list)
+    diffs: list[StorageSlotDiff] = field(default_factory=list)
+    gapExhausted: list[str] = field(default_factory=list)
+    newSlotCollisions: list[str] = field(default_factory=list)
+    safe: bool = True
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── ERC compliance matrix (Phase 1 extension) ─────────────────────────────
+
+
+@dataclass
+class ErcComplianceCheck:
+    checkId: str = ""
+    ercStandard: str = ""
+    requirement: str = ""
+    contract: str = ""
+    function: str = ""
+    status: str = ""  # pass | fail | warning | not-applicable
+    detail: str = ""
+    severity: str = ""
+
+
+@dataclass
+class ErcComplianceMatrix:
+    detectedStandards: list[str] = field(default_factory=list)
+    checks: list[ErcComplianceCheck] = field(default_factory=list)
+    passCount: int = 0
+    failCount: int = 0
+    warningCount: int = 0
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
 # ── graph-analysis.json ────────────────────────────────────────────────────
+
+
+@dataclass
+class CentralityScore:
+    """Centrality metrics for a single function/contract node."""
+    node: str = ""
+    inDegree: int = 0
+    outDegree: int = 0
+    degreeCentrality: float = 0.0
+    betweenness: float = 0.0
+    rank: int = 0
+    classification: str = ""  # hub | authority | bridge | peripheral
 
 
 @dataclass
@@ -691,6 +904,7 @@ class CallGraphFacts:
     reachability: list[ReachabilityEntry] = field(default_factory=list)
     crossContractChains: list[CrossContractChain] = field(default_factory=list)
     criticalPathDepth: int = 0
+    centralityScores: list[CentralityScore] = field(default_factory=list)
 
 
 @dataclass
@@ -759,6 +973,67 @@ class CfgFact:
     loops: int = 0
     unreachableBlocks: int = 0
     cyclomaticComplexity: int = 0
+
+
+@dataclass
+class CfgComplexityHotspot:
+    """A function flagged as a security-relevant CFG complexity hotspot."""
+    function: str = ""
+    contract: str = ""
+    cyclomaticComplexity: int = 0
+    loops: int = 0
+    unreachableBlocks: int = 0
+    riskTier: str = ""          # "critical" | "high" | "medium"
+    riskReasons: list[str] = field(default_factory=list)
+    hasHookCallback: bool = False
+    isHighFanIn: bool = False
+    note: str = ""
+
+
+@dataclass
+class ExternalCallCycle:
+    """A multi-hop call cycle that contains external calls — reentrancy / composability risk."""
+    cycleNodes: list[str] = field(default_factory=list)
+    hopCount: int = 0
+    externalCallsInCycle: list[str] = field(default_factory=list)
+    maxNodeComplexity: int = 0
+    hasUnreachableInCycle: bool = False
+    riskLevel: str = ""         # "critical" | "high" | "medium"
+    note: str = ""
+
+
+@dataclass
+class DeadCodeHotspot:
+    """A function with unreachable CFG blocks in a security-critical context."""
+    function: str = ""
+    contract: str = ""
+    unreachableBlocks: int = 0
+    cyclomaticComplexity: int = 0
+    securityContext: str = ""   # e.g. "governance", "value-moving", "auth", "high-fan-in"
+    riskLevel: str = ""         # "high" | "medium"
+    note: str = ""
+
+
+@dataclass
+class DfgFact:
+    """A single data-dependency relationship from slither --print data-dependency."""
+    contract: str = ""
+    function: str = ""
+    variable: str = ""
+    dependsOn: list[str] = field(default_factory=list)
+
+
+@dataclass
+class TaintedValueFlow:
+    """DFG × value-flow cross-reference: user-controllable input reaches a value sink."""
+    contract: str = ""
+    function: str = ""
+    sinkVariable: str = ""
+    taintSource: str = ""
+    taintChain: list[str] = field(default_factory=list)
+    valueFlowType: str = ""  # "transfer" | "fee" | "oracle" | "accounting"
+    risk: str = ""
+    note: str = ""
 
 
 @dataclass
@@ -872,6 +1147,145 @@ class ParsedGraphMeta:
 
 
 @dataclass
+class ReadOnlyReentrancyDirtyWindow:
+    mutatingFunction: str = ""
+    externalCallInWindow: str = ""
+    slotsModifiedBeforeCall: list[str] = field(default_factory=list)
+    slotsModifiedAfterCall: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ReadOnlyReentrancyEntry:
+    viewFunction: str = ""
+    readsSlots: list[str] = field(default_factory=list)
+    dirtyDuring: ReadOnlyReentrancyDirtyWindow = field(
+        default_factory=ReadOnlyReentrancyDirtyWindow
+    )
+    risk: str = ""
+    note: str = ""
+
+
+@dataclass
+class HookInventoryEntry:
+    """A single hook/callback site where external code gains execution."""
+    file: str = ""
+    function: str = ""
+    hookType: str = ""
+    hookSite: str = ""
+    line: int = 0
+    dirtyState: list[str] = field(default_factory=list)
+    guards: list[str] = field(default_factory=list)
+    callbackReach: list[str] = field(default_factory=list)
+    valueAtRisk: bool = False
+    risk: str = ""
+    note: str = ""
+
+
+# ── Trait / class-diagram analysis (Soroban) ───────────────────────────────
+
+
+@dataclass
+class MermaidClassDiagram:
+    """Parsed representation of a Mermaid classDiagram."""
+    traits: list[str] = field(default_factory=list)
+    structs: list[str] = field(default_factory=list)
+    implEdges: list[tuple[str, str]] = field(default_factory=list)
+    supertraitEdges: list[tuple[str, str]] = field(default_factory=list)
+
+
+@dataclass
+class TraitHierarchyFacts:
+    supertraits: dict[str, list[str]] = field(default_factory=dict)
+    depth: dict[str, int] = field(default_factory=dict)
+    roots: list[str] = field(default_factory=list)
+    leaves: list[str] = field(default_factory=list)
+
+
+@dataclass
+class AuthTraitEntry:
+    node: str = ""
+    authTraits: list[str] = field(default_factory=list)
+    inherited: bool = False
+    note: str = ""
+
+
+@dataclass
+class AuthTraitGraph:
+    entries: list[AuthTraitEntry] = field(default_factory=list)
+    unprotectedStructs: list[str] = field(default_factory=list)
+
+
+@dataclass
+class TraitSurfaceEntry:
+    struct: str = ""
+    traits: list[str] = field(default_factory=list)
+    traitCount: int = 0
+    risk: str = ""
+
+
+@dataclass
+class PrivilegeEscalationEntry:
+    struct: str = ""
+    path: list[str] = field(default_factory=list)
+    escalationTraits: list[str] = field(default_factory=list)
+    risk: str = ""
+    note: str = ""
+
+
+@dataclass
+class InterfaceCompletenessEntry:
+    trait: str = ""
+    implementors: list[str] = field(default_factory=list)
+    implementorCount: int = 0
+    missing: list[str] = field(default_factory=list)
+    note: str = ""
+
+
+@dataclass
+class TrustBoundaryEdge:
+    fromNode: str = ""
+    toNode: str = ""
+    edgeType: str = ""
+    crossesBoundary: bool = False
+
+
+@dataclass
+class CrossContractTrustEntry:
+    struct: str = ""
+    externalTraits: list[str] = field(default_factory=list)
+    boundaryEdges: list[TrustBoundaryEdge] = field(default_factory=list)
+    risk: str = ""
+    note: str = ""
+
+
+@dataclass
+class UpgradeTopologyEntry:
+    struct: str = ""
+    upgradeTraits: list[str] = field(default_factory=list)
+    controllingTraits: list[str] = field(default_factory=list)
+    risk: str = ""
+    note: str = ""
+
+
+@dataclass
+class TraitAnalysis:
+    hierarchy: TraitHierarchyFacts = field(default_factory=TraitHierarchyFacts)
+    authGraph: AuthTraitGraph = field(default_factory=AuthTraitGraph)
+    traitSurface: list[TraitSurfaceEntry] = field(default_factory=list)
+    privilegeEscalation: list[PrivilegeEscalationEntry] = field(
+        default_factory=list
+    )
+    interfaceCompleteness: list[InterfaceCompletenessEntry] = field(
+        default_factory=list
+    )
+    crossContractTrust: list[CrossContractTrustEntry] = field(
+        default_factory=list
+    )
+    upgradeTopology: list[UpgradeTopologyEntry] = field(default_factory=list)
+    notes: str = ""
+
+
+@dataclass
 class GraphAnalysis:
     callGraph: CallGraphFacts = field(default_factory=CallGraphFacts)
     inheritanceGraph: InheritanceGraphFacts = field(
@@ -881,8 +1295,18 @@ class GraphAnalysis:
         default_factory=SequenceDiagramFacts
     )
     cfgFacts: list[CfgFact] = field(default_factory=list)
+    dfgFacts: list[DfgFact] = field(default_factory=list)
+    taintedValueFlows: list[TaintedValueFlow] = field(default_factory=list)
     crossReferences: CrossReferences = field(default_factory=CrossReferences)
+    readOnlyReentrancy: list[ReadOnlyReentrancyEntry] = field(
+        default_factory=list
+    )
+    hookInventory: list[HookInventoryEntry] = field(default_factory=list)
+    traitAnalysis: TraitAnalysis = field(default_factory=TraitAnalysis)
     parsedGraphs: list[ParsedGraphMeta] = field(default_factory=list)
+    cfgHotspots: list[CfgComplexityHotspot] = field(default_factory=list)
+    externalCallCycles: list[ExternalCallCycle] = field(default_factory=list)
+    deadCodeHotspots: list[DeadCodeHotspot] = field(default_factory=list)
     notes: str = ""
 
     def to_dict(self) -> dict:
@@ -1002,6 +1426,19 @@ class AttackTree:
 
 
 @dataclass
+class ExternalStateDependency:
+    """A single external state read that a function depends on."""
+    file: str = ""
+    function: str = ""
+    externalCall: str = ""
+    dependencyType: str = ""
+    inTxManipulable: bool = False
+    validationFound: bool = False
+    risk: str = ""
+    note: str = ""
+
+
+@dataclass
 class ThreatModel:
     protocol: str = ""
     date: str = ""
@@ -1017,6 +1454,7 @@ class ThreatModel:
     privilegeMatrix: list[PrivilegeMatrixEntry] = field(default_factory=list)
     hypotheses: list[Hypothesis] = field(default_factory=list)
     attackTrees: list[AttackTree] = field(default_factory=list)
+    externalStateDependencies: list[ExternalStateDependency] = field(default_factory=list)
     notes: str = ""
 
     def to_dict(self) -> dict:
@@ -1065,9 +1503,70 @@ class StaticAnalysisRun:
 
 
 @dataclass
+class SharedStateConflict:
+    slot: str = ""
+    guardedWriters: list[str] = field(default_factory=list)
+    unguardedWriters: list[str] = field(default_factory=list)
+    risk: str = ""
+    note: str = ""
+
+
+@dataclass
+class CrossContractGap:
+    contractA: str = ""
+    contractB: str = ""
+    sharedState: str = ""
+    lockShared: bool = False
+    risk: str = ""
+    note: str = ""
+
+
+@dataclass
+class LockVulnerability:
+    pattern: str = ""
+    contract: str = ""
+    function: str = ""
+    risk: str = ""
+    note: str = ""
+
+
+@dataclass
+class ReentrancyLockScope:
+    lockType: str = ""
+    lockScope: str = ""
+    guarded: list[str] = field(default_factory=list)
+    unguarded: list[str] = field(default_factory=list)
+    sharedStateConflicts: list[SharedStateConflict] = field(default_factory=list)
+    crossContractGaps: list[CrossContractGap] = field(default_factory=list)
+    lockVulnerabilities: list[LockVulnerability] = field(default_factory=list)
+
+
+@dataclass
+class SorobanAuthFinding:
+    pattern: str = ""
+    contract: str = ""
+    function: str = ""
+    risk: str = ""
+    note: str = ""
+
+
+@dataclass
+class SorobanAuthScope:
+    guarded: list[str] = field(default_factory=list)
+    unguarded: list[str] = field(default_factory=list)
+    authFindings: list[SorobanAuthFinding] = field(default_factory=list)
+
+
+@dataclass
 class StaticAnalysis:
     runs: list[StaticAnalysisRun] = field(default_factory=list)
     customRuleSets: list[str] = field(default_factory=list)
+    reentrancyLockScope: ReentrancyLockScope = field(
+        default_factory=ReentrancyLockScope
+    )
+    sorobanAuthScope: SorobanAuthScope = field(
+        default_factory=SorobanAuthScope
+    )
     notes: str = ""
 
     def to_dict(self) -> dict:
@@ -1190,6 +1689,36 @@ class Triage:
         return asdict(self)
 
 
+# ── Known-exploit pattern matcher (Phase 3.2 extension) ──────────────────
+
+
+@dataclass
+class KnownExploitMatch:
+    matchId: str = ""
+    exploitName: str = ""
+    exploitDate: str = ""
+    protocol: str = ""
+    lossUsd: str = ""
+    bugClass: str = ""
+    pattern: str = ""
+    matchedArtifact: str = ""
+    matchedDetail: str = ""
+    confidence: str = ""  # high | medium | low
+    reference: str = ""
+    notes: str = ""
+
+
+@dataclass
+class KnownExploitReport:
+    matches: list[KnownExploitMatch] = field(default_factory=list)
+    patternsChecked: int = 0
+    highConfidenceCount: int = 0
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
 # ── Phase 5A — Automated Test Prep ───────────────────────────────────────
 
 
@@ -1222,7 +1751,7 @@ class DifferentialScaffold:
 
 
 @dataclass
-class TestPrep:
+class SuitePrep:
     existingSuiteResults: ExistingSuiteResults = field(
         default_factory=ExistingSuiteResults
     )
@@ -1271,11 +1800,12 @@ class TriagedInvariant:
 
 
 @dataclass
-class TestWorkspace:
+class SuiteWorkspace:
     handlerScaffolds: list[HandlerScaffold] = field(default_factory=list)
     fuzzCampaigns: list[FuzzCampaign] = field(default_factory=list)
     adversarialMocks: list[AdversarialMock] = field(default_factory=list)
     triagedInvariants: list[TriagedInvariant] = field(default_factory=list)
+    invariantHarnesses: list[str] = field(default_factory=list)
     aggregatedResults: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
@@ -1286,7 +1816,7 @@ class TestWorkspace:
 
 
 @dataclass
-class TestRun:
+class SuiteRun:
     method: str = ""
     tool: str = ""
     target: str = ""
@@ -1317,7 +1847,7 @@ class ProvenProperty:
 
 @dataclass
 class DynamicAnalysisResults:
-    testRuns: list[TestRun] = field(default_factory=list)
+    testRuns: list[SuiteRun] = field(default_factory=list)
     violations: list[Violation] = field(default_factory=list)
     provenProperties: list[ProvenProperty] = field(default_factory=list)
     notes: str = ""
@@ -1412,11 +1942,26 @@ class ValidatedCandidate:
 
 
 @dataclass
+class TenderlySimulationResult:
+    candidateId: str = ""
+    simulationUrl: str = ""
+    success: bool = False
+    gasUsed: int = 0
+    assetChanges: list[dict] = field(default_factory=list)
+    stateDiff: list[dict] = field(default_factory=list)
+    errorMessage: str = ""
+    notes: str = ""
+
+
+@dataclass
 class ExploitValidation:
     redTeamChecklists: list[RedTeamChecklist] = field(default_factory=list)
     compilationResults: list[CompilationResult] = field(default_factory=list)
     incentiveScreens: list[IncentiveScreen] = field(default_factory=list)
     validatedCandidates: list[ValidatedCandidate] = field(default_factory=list)
+    tenderlySimulations: list[TenderlySimulationResult] = field(
+        default_factory=list
+    )
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -1811,6 +2356,7 @@ class ReviewPrep:
     cveScan: list[CveFinding] = field(default_factory=list)
     upgradeChecks: list[UpgradeCheck] = field(default_factory=list)
     gasPatterns: list[GasPattern] = field(default_factory=list)
+    synthesisLeads: list[dict] = field(default_factory=list)
     notes: str = ""
 
     def to_dict(self) -> dict:
@@ -1862,6 +2408,7 @@ class CoverageGapAgg:
     zeroCoverageFunctions: list[str] = field(default_factory=list)
     unresolvedSuspicious: list[str] = field(default_factory=list)
     unguardedStateWriters: list[str] = field(default_factory=list)
+    synthesisBlindSpots: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -1891,6 +2438,65 @@ class OffChainActorEntry:
 
 
 @dataclass
+class TokenFlowEdge:
+    contract: str = ""
+    function: str = ""
+    transferType: str = ""  # "transfer" | "transferFrom" | "mint" | "burn" | "invoke"
+    amountTracked: bool = False
+    file: str = ""
+    line: int = 0
+
+
+@dataclass
+class CrossContractAccountingFlow:
+    chain: list[str] = field(default_factory=list)
+    contracts: list[str] = field(default_factory=list)
+    tokenTransfers: list[TokenFlowEdge] = field(default_factory=list)
+    feePoints: list[str] = field(default_factory=list)
+    roundingSites: list[str] = field(default_factory=list)
+    conservationStatus: str = ""  # "verified" | "unverified" | "suspicious"
+    risk: str = ""
+    note: str = ""
+
+
+@dataclass
+class CrossContractInvariantLink:
+    contractA: str = ""
+    contractB: str = ""
+    variableA: str = ""
+    variableB: str = ""
+    relationship: str = ""  # "must-equal" | "must-not-exceed" | "derived-from"
+    verified: bool = False
+    note: str = ""
+
+
+@dataclass
+class CallbackAccountingHazard:
+    chain: list[str] = field(default_factory=list)
+    callbackPoint: str = ""
+    staleVariable: str = ""
+    contract: str = ""
+    risk: str = ""
+    note: str = ""
+
+
+@dataclass
+class CrossContractAccountingReport:
+    flows: list[CrossContractAccountingFlow] = field(default_factory=list)
+    invariantLinks: list[CrossContractInvariantLink] = field(default_factory=list)
+    callbackHazards: list[CallbackAccountingHazard] = field(default_factory=list)
+    feePropagationRisks: list[str] = field(default_factory=list)
+    roundingPropagationRisks: list[str] = field(default_factory=list)
+    crossChainMessageRisks: list[str] = field(default_factory=list)
+    totalFlowsAnalyzed: int = 0
+    suspiciousFlows: int = 0
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
 class ReviewWorkspace:
     accountingEquations: list[AccountingEquation] = field(default_factory=list)
     diffTargets: list[DiffTarget] = field(default_factory=list)
@@ -1899,7 +2505,93 @@ class ReviewWorkspace:
     fuzzScaffolds: list[FuzzScaffold] = field(default_factory=list)
     attackChecklist: list[AttackChecklistItem] = field(default_factory=list)
     offChainActors: list[OffChainActorEntry] = field(default_factory=list)
+    crossContractAccounting: CrossContractAccountingReport = field(
+        default_factory=CrossContractAccountingReport,
+    )
     notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Phase 4C — Manual Findings Collection ────────────────────────────────
+
+
+@dataclass
+class Finding:
+    id: str = ""
+    lane: str = ""
+    status: str = ""
+    severity: str = ""
+    title: str = ""
+    file: str = ""
+    line: int = 0
+    description: str = ""
+    riskCluster: str = ""
+    attackObjective: int = 0
+    hypothesis: str = ""
+    needsPoc: bool = False
+    needsFuzz: bool = False
+    needsFormal: bool = False
+
+
+@dataclass
+class ManualFindings:
+    findings: list[Finding] = field(default_factory=list)
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class SuspiciousSite:
+    file: str = ""
+    function: str = ""
+    reason: str = ""
+    lane: str = ""
+    severity: str = ""
+    hypothesis: str = ""
+    riskCluster: str = ""
+
+
+@dataclass
+class SuspiciousSites:
+    sites: list[SuspiciousSite] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class ReviewExploitCandidate:
+    findingId: str = ""
+    lane: str = ""
+    title: str = ""
+    severity: str = ""
+    attackPath: str = ""
+    readyForPoc: bool = False
+
+
+@dataclass
+class ReviewExploitCandidates:
+    candidates: list[ReviewExploitCandidate] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class UntestedInvariant:
+    id: str = ""
+    description: str = ""
+    category: str = ""
+    source: str = ""
+
+
+@dataclass
+class UntestedInvariants:
+    invariants: list[UntestedInvariant] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -1970,6 +2662,945 @@ class Remediation:
         default_factory=KnowledgeCaptured,
     )
     scannerHealth: ScannerHealth = field(default_factory=ScannerHealth)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── vm-semantic-diff.json ──────────────────────────────────────────────────
+
+
+@dataclass
+class ChainSemanticProfile:
+    chain: str = ""
+    addressFormat: str = ""
+    integerModel: str = ""
+    authModel: str = ""
+    replayProtection: str = ""
+    storageModel: str = ""
+    callbackModel: str = ""
+    txOrdering: str = ""
+    feeModel: str = ""
+    encodingModel: str = ""
+    failureModel: str = ""
+    upgradeModel: str = ""
+    notes: str = ""
+
+
+@dataclass
+class SemanticMismatch:
+    id: str = ""
+    category: str = ""
+    sourceEnv: str = ""
+    destEnv: str = ""
+    difference: str = ""
+    impact: str = ""
+    invariants: list[str] = field(default_factory=list)
+    testIdeas: list[str] = field(default_factory=list)
+    confidence: str = ""
+    riskScore: float = 0.0
+
+
+@dataclass
+class SuggestedInvariant:
+    id: str = ""
+    mismatchId: str = ""
+    description: str = ""
+    category: str = ""
+
+
+@dataclass
+class SuggestedHarness:
+    id: str = ""
+    mismatchId: str = ""
+    description: str = ""
+    targetFunction: str = ""
+    testStrategy: str = ""
+
+
+@dataclass
+class VmSemanticDiffInput:
+    source: ChainSemanticProfile = field(default_factory=ChainSemanticProfile)
+    dest: ChainSemanticProfile = field(default_factory=ChainSemanticProfile)
+    notes: str = ""
+
+
+@dataclass
+class VmSemanticDiffReport:
+    source: ChainSemanticProfile = field(default_factory=ChainSemanticProfile)
+    dest: ChainSemanticProfile = field(default_factory=ChainSemanticProfile)
+    mismatches: list[SemanticMismatch] = field(default_factory=list)
+    suggestedInvariants: list[SuggestedInvariant] = field(default_factory=list)
+    suggestedHarnesses: list[SuggestedHarness] = field(default_factory=list)
+    riskSummary: str = ""
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── message-lifecycle.json ─────────────────────────────────────────────────
+
+
+@dataclass
+class PacketField:
+    name: str = ""
+    type: str = ""
+    required: bool = True
+    description: str = ""
+    validationRule: str = ""
+
+
+@dataclass
+class ChannelDescriptor:
+    channelId: str = ""
+    sourceChain: str = ""
+    destChain: str = ""
+    protocol: str = ""
+    version: str = ""
+    identityFields: list[str] = field(default_factory=list)
+    notes: str = ""
+
+
+@dataclass
+class MsgLifecycleState:
+    name: str = ""
+    description: str = ""
+    terminal: bool = False
+
+
+@dataclass
+class MsgTransition:
+    fromState: str = ""
+    toState: str = ""
+    action: str = ""
+    guard: str = ""
+    notes: str = ""
+
+
+@dataclass
+class ReplayClass:
+    name: str = ""
+    description: str = ""
+    category: str = ""
+    mitigations: list[str] = field(default_factory=list)
+
+
+@dataclass
+class EdgeCaseScenario:
+    id: str = ""
+    title: str = ""
+    preconditions: list[str] = field(default_factory=list)
+    transitionSequence: list[str] = field(default_factory=list)
+    safetyInvariant: str = ""
+    failureMode: str = ""
+    severityHypothesis: str = ""
+    replayClass: str = ""
+    recommendedHarness: str = ""
+
+
+@dataclass
+class MessageLifecycleInput:
+    channel: ChannelDescriptor = field(default_factory=ChannelDescriptor)
+    packetFields: list[PacketField] = field(default_factory=list)
+    nonceSemantics: str = ""
+    guidSemantics: str = ""
+    payloadHashSemantics: str = ""
+    states: list[MsgLifecycleState] = field(default_factory=list)
+    transitions: list[MsgTransition] = field(default_factory=list)
+    replayClasses: list[ReplayClass] = field(default_factory=list)
+    notes: str = ""
+
+
+@dataclass
+class MessageLifecycleReport:
+    channel: ChannelDescriptor = field(default_factory=ChannelDescriptor)
+    packetFields: list[PacketField] = field(default_factory=list)
+    states: list[MsgLifecycleState] = field(default_factory=list)
+    transitions: list[MsgTransition] = field(default_factory=list)
+    replayClasses: list[ReplayClass] = field(default_factory=list)
+    edgeCases: list[EdgeCaseScenario] = field(default_factory=list)
+    validationErrors: list[str] = field(default_factory=list)
+    riskSummary: str = ""
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Phase 2.7: Config Interaction Analysis ─────────────────────────────
+
+
+@dataclass
+class ConfigSurface:
+    """A named configuration surface (e.g. 'defaultSendLib', 'oappOverride')."""
+
+    name: str = ""
+    module: str = ""
+    setter: str = ""
+    setterRole: str = ""
+    defaultValue: str = ""
+    overrideValue: str = ""
+    gracePeriod: str = ""
+    notes: str = ""
+
+
+@dataclass
+class ConfigNode:
+    """A node in the configuration precedence graph."""
+
+    id: str = ""
+    label: str = ""
+    module: str = ""
+    nodeType: str = ""
+    era: str = ""
+    trusted: bool = True
+    notes: str = ""
+
+
+@dataclass
+class ConfigEdge:
+    """A directed edge in the configuration graph (precedence or dependency)."""
+
+    source: str = ""
+    target: str = ""
+    edgeType: str = ""
+    label: str = ""
+    notes: str = ""
+
+
+@dataclass
+class ResolutionTrace:
+    """Trace showing how a configuration value is resolved for a given message."""
+
+    messageId: str = ""
+    configKey: str = ""
+    resolvedValue: str = ""
+    chain: list[str] = field(default_factory=list)
+    era: str = ""
+    notes: str = ""
+
+
+@dataclass
+class ConfigScenario:
+    """A dangerous configuration interaction scenario."""
+
+    id: str = ""
+    title: str = ""
+    description: str = ""
+    category: str = ""
+    severity: str = "medium"
+    preconditions: list[str] = field(default_factory=list)
+    affectedModules: list[str] = field(default_factory=list)
+    failureMode: str = ""
+    hypothesis: str = ""
+    invariantTest: str = ""
+    notes: str = ""
+
+
+@dataclass
+class SuspiciousTransition:
+    """A config state transition that may be unsafe for in-flight messages."""
+
+    id: str = ""
+    fromEra: str = ""
+    toEra: str = ""
+    changedSurface: str = ""
+    risk: str = ""
+    inFlightImpact: str = ""
+    mitigatedByGrace: bool = False
+    notes: str = ""
+
+
+@dataclass
+class ConfigInteractionInput:
+    """Input for config interaction analysis."""
+
+    surfaces: list[ConfigSurface] = field(default_factory=list)
+    nodes: list[ConfigNode] = field(default_factory=list)
+    edges: list[ConfigEdge] = field(default_factory=list)
+    protocol: str = ""
+    sourceChain: str = ""
+    destChain: str = ""
+    eras: list[str] = field(default_factory=list)
+    annotations: dict[str, str] = field(default_factory=dict)
+    notes: str = ""
+
+
+@dataclass
+class ConfigInteractionReport:
+    """Output of config interaction analysis."""
+
+    surfaces: list[ConfigSurface] = field(default_factory=list)
+    nodes: list[ConfigNode] = field(default_factory=list)
+    edges: list[ConfigEdge] = field(default_factory=list)
+    resolutionTraces: list[ResolutionTrace] = field(default_factory=list)
+    scenarios: list[ConfigScenario] = field(default_factory=list)
+    suspiciousTransitions: list[SuspiciousTransition] = field(default_factory=list)
+    validationErrors: list[str] = field(default_factory=list)
+    riskSummary: str = ""
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Phase 2.8: OApp Integration Misuse Analysis ───────────────────────
+
+
+@dataclass
+class IntegrationSurface:
+    """A hook or integration surface exposed by the protocol to OApps."""
+
+    name: str = ""
+    hookType: str = ""
+    module: str = ""
+    description: str = ""
+    callerRestriction: str = ""
+    canRevert: bool = True
+    mutatesState: bool = False
+    notes: str = ""
+
+
+@dataclass
+class MisuseScenario:
+    """A scenario where an OApp misuses or is misused through a hook."""
+
+    id: str = ""
+    title: str = ""
+    targetHook: str = ""
+    violatedAssumption: str = ""
+    category: str = ""
+    severity: str = "medium"
+    protocolConsequence: str = ""
+    oappConsequence: str = ""
+    preconditions: list[str] = field(default_factory=list)
+    recommendedHarness: str = ""
+    mitigationNote: str = ""
+    faultClass: str = ""
+    notes: str = ""
+
+
+@dataclass
+class HostileOAppProfile:
+    """A reusable hostile mock OApp profile for dynamic analysis."""
+
+    id: str = ""
+    name: str = ""
+    description: str = ""
+    behaviour: str = ""
+    targetHooks: list[str] = field(default_factory=list)
+    setupCode: str = ""
+    notes: str = ""
+
+
+@dataclass
+class ProtocolAssumption:
+    """An assumption the protocol makes about OApp behaviour."""
+
+    id: str = ""
+    assumption: str = ""
+    surface: str = ""
+    violationImpact: str = ""
+    checkType: str = ""
+    invariant: str = ""
+    notes: str = ""
+
+
+@dataclass
+class OAppIntegrationInput:
+    """Input for OApp integration misuse analysis."""
+
+    surfaces: list[IntegrationSurface] = field(default_factory=list)
+    protocol: str = ""
+    hasComposeHook: bool = False
+    hasMessageInspector: bool = False
+    hasOrderedNonce: bool = False
+    hasTrustedPeerMapping: bool = False
+    hasDelegateConfig: bool = False
+    hasRefundHandling: bool = False
+    hasDecimalConversion: bool = False
+    hasRetryMechanism: bool = False
+    annotations: dict[str, str] = field(default_factory=dict)
+    notes: str = ""
+
+
+@dataclass
+class OAppIntegrationReport:
+    """Output of OApp integration misuse analysis."""
+
+    surfaces: list[IntegrationSurface] = field(default_factory=list)
+    scenarios: list[MisuseScenario] = field(default_factory=list)
+    hostileProfiles: list[HostileOAppProfile] = field(default_factory=list)
+    assumptions: list[ProtocolAssumption] = field(default_factory=list)
+    validationErrors: list[str] = field(default_factory=list)
+    riskSummary: str = ""
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Cross-Chain Code Scan Results ────────────────────────────────────
+
+
+@dataclass
+class MessagePatternHit:
+    """A cross-chain message pattern found in source code."""
+
+    file: str = ""
+    line: int = 0
+    pattern: str = ""  # "send" | "receive" | "verify" | "commit" | "clear" | "retry" | "nonce-check" | "guid-check" | "encode" | "decode"
+    snippet: str = ""
+    contract: str = ""
+    function: str = ""
+
+
+@dataclass
+class ConfigSurfaceHit:
+    """A config surface or setter found in source code."""
+
+    file: str = ""
+    line: int = 0
+    name: str = ""
+    setter: str = ""
+    setterRole: str = ""  # "owner" | "admin" | "delegate" | "anyone"
+    hasGracePeriod: bool = False
+    hasDefault: bool = False
+    hasOverride: bool = False
+    snippet: str = ""
+
+
+@dataclass
+class OAppFeatureHit:
+    """An OApp feature flag detected from source code."""
+
+    feature: str = ""  # maps to OAppIntegrationInput boolean fields
+    file: str = ""
+    line: int = 0
+    snippet: str = ""
+    confidence: str = ""  # "high" | "medium" | "low"
+
+
+@dataclass
+class CrossChainBugCandidate:
+    """A potential cross-chain bug found by direct code detection."""
+
+    id: str = ""
+    category: str = ""  # "missing-nonce-check" | "unguarded-receive" | "no-replay-protection" | "config-no-grace" | "unsafe-decode" | "missing-peer-check" | "missing-eid-check" | "compose-revert-risk" | "unbounded-retry"
+    severity: str = ""  # "critical" | "high" | "medium" | "low"
+    file: str = ""
+    line: int = 0
+    contract: str = ""
+    function: str = ""
+    snippet: str = ""
+    description: str = ""
+    hypothesis: str = ""
+
+
+@dataclass
+class CrossChainCodeScanReport:
+    """Combined results from cross-chain code scanning."""
+
+    messagePatterns: list[MessagePatternHit] = field(default_factory=list)
+    configSurfaces: list[ConfigSurfaceHit] = field(default_factory=list)
+    oappFeatures: list[OAppFeatureHit] = field(default_factory=list)
+    bugCandidates: list[CrossChainBugCandidate] = field(default_factory=list)
+    totalFilesScanned: int = 0
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Phase 2.9: Assumption Liveness Analysis ──────────────────────────
+
+
+@dataclass
+class RecoveryPath:
+    """How a failed assumption can be recovered from."""
+
+    id: str = ""
+    description: str = ""
+    permissionless: bool = False
+    requiredRole: str = ""
+    estimatedCost: str = ""
+    steps: list[str] = field(default_factory=list)
+    timeEstimate: str = ""
+
+
+@dataclass
+class OperationalBurden:
+    """Captures operator and user burden when an assumption fails."""
+
+    operatorActions: list[str] = field(default_factory=list)
+    userActions: list[str] = field(default_factory=list)
+    monitoringHooks: list[str] = field(default_factory=list)
+    estimatedDowntime: str = ""
+    requiresGovernance: bool = False
+
+
+@dataclass
+class AssumptionLedgerRow:
+    """Single row in the assumption ledger."""
+
+    id: str = ""
+    statement: str = ""
+    owner: str = ""
+    dependencyType: str = ""
+    whatBreaksIfFalse: str = ""
+    detectability: str = ""
+    recoverability: str = ""
+    permissionlessRecovery: bool = False
+    whoPaysRecoveryCost: str = ""
+    impactClass: str = ""
+    status: str = "unverified"  # verified | unverified | contradicted
+    source: str = ""
+    notes: str = ""
+
+
+@dataclass
+class LivenessScenario:
+    """A weird-condition scenario that can cause operational failure."""
+
+    id: str = ""
+    title: str = ""
+    triggeringAssumptions: list[str] = field(default_factory=list)
+    symptoms: list[str] = field(default_factory=list)
+    impactClass: str = ""
+    category: str = ""
+    severity: str = "medium"
+    recoveryPath: RecoveryPath = field(default_factory=RecoveryPath)
+    operationalBurden: OperationalBurden = field(default_factory=OperationalBurden)
+    recommendedTests: list[str] = field(default_factory=list)
+    mitigationNote: str = ""
+
+
+@dataclass
+class AssumptionLivenessInput:
+    """Input for assumption liveness analysis."""
+
+    manualAssumptions: list[str] = field(default_factory=list)
+    environmentAssumptions: list[str] = field(default_factory=list)
+    configDependencies: list[str] = field(default_factory=list)
+    externalActorAssumptions: list[str] = field(default_factory=list)
+    timingAssumptions: list[str] = field(default_factory=list)
+    feeAssumptions: list[str] = field(default_factory=list)
+    protocol: str = ""
+    annotations: dict[str, str] = field(default_factory=dict)
+    priorPhaseArtifacts: list[str] = field(default_factory=list)
+    notes: str = ""
+
+
+@dataclass
+class AssumptionLivenessReport:
+    """Output of assumption liveness analysis."""
+
+    ledger: list[AssumptionLedgerRow] = field(default_factory=list)
+    scenarios: list[LivenessScenario] = field(default_factory=list)
+    validationErrors: list[str] = field(default_factory=list)
+    riskSummary: str = ""
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Phase 2.10: Scenario Harness Generator ──────────────────────────────
+
+
+@dataclass
+class HarnessScenario:
+    """A single generated test harness scenario."""
+
+    id: str = ""
+    title: str = ""
+    category: str = ""
+    severity: str = "medium"
+    setupSteps: list[str] = field(default_factory=list)
+    actionSteps: list[str] = field(default_factory=list)
+    assertionSteps: list[str] = field(default_factory=list)
+    preConditions: list[str] = field(default_factory=list)
+    postConditions: list[str] = field(default_factory=list)
+    sourcePhase: str = ""
+    sourceArtifact: str = ""
+    framework: str = ""
+
+
+@dataclass
+class ScenarioHarnessInput:
+    """Input for scenario harness generator."""
+
+    protocol: str = ""
+    framework: str = ""
+    priorArtifacts: list[str] = field(default_factory=list)
+    focusCategories: list[str] = field(default_factory=list)
+    notes: str = ""
+
+
+@dataclass
+class ScenarioHarnessReport:
+    """Output of scenario harness generator."""
+
+    scenarios: list[HarnessScenario] = field(default_factory=list)
+    validationErrors: list[str] = field(default_factory=list)
+    summary: str = ""
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Phase 2.11: State Machine Analysis ──────────────────────────────────
+
+
+@dataclass
+class StateMachineTransition:
+    """A single state transition edge."""
+
+    fromState: str = ""
+    toState: str = ""
+    function: str = ""
+    guard: str = ""
+    modifierGuard: str = ""
+    accessRole: str = ""
+    file: str = ""
+    line: int = 0
+
+
+@dataclass
+class StateMachineRisk:
+    """A risk found in a state machine."""
+
+    category: str = ""
+    severity: str = ""
+    contract: str = ""
+    function: str = ""
+    fromState: str = ""
+    toState: str = ""
+    description: str = ""
+
+
+@dataclass
+class StateMachine:
+    """A reconstructed state machine from a single enum + state variable."""
+
+    enumName: str = ""
+    enumMembers: list[str] = field(default_factory=list)
+    stateVariable: str = ""
+    contract: str = ""
+    file: str = ""
+    transitions: list[StateMachineTransition] = field(default_factory=list)
+    entryState: str = ""
+    terminalStates: list[str] = field(default_factory=list)
+    unreachableStates: list[str] = field(default_factory=list)
+
+
+@dataclass
+class StateMachineReport:
+    """Output of state machine analysis."""
+
+    machines: list[StateMachine] = field(default_factory=list)
+    risks: list[StateMachineRisk] = field(default_factory=list)
+    diagrams: list[str] = field(default_factory=list)
+    totalEnumsFound: int = 0
+    totalTransitionsExtracted: int = 0
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Economic Modeling — Attack Profitability ──────────────────────────
+
+
+@dataclass
+class AttackCostBreakdown:
+    gasCostUsd: str = ""
+    flashLoanFeeUsd: str = ""
+    capitalCostUsd: str = ""
+    totalCostUsd: str = ""
+    notes: str = ""
+
+
+@dataclass
+class AttackProfitabilityResult:
+    """Quantitative profitability assessment for a single exploit candidate."""
+
+    candidateId: str = ""
+    title: str = ""
+    classification: str = ""
+    extractableValueUsd: str = ""
+    costs: AttackCostBreakdown = field(default_factory=AttackCostBreakdown)
+    netProfitUsd: str = ""
+    profitabilityRatio: str = ""
+    minimumTvlRequiredUsd: str = ""
+    flashLoanFeasible: bool = False
+    repeatableBlocks: str = ""
+    economicSeverity: str = ""  # critical | high | medium | low | negligible
+    notes: str = ""
+
+
+@dataclass
+class AttackProfitabilityReport:
+    results: list[AttackProfitabilityResult] = field(default_factory=list)
+    tvlContext: str = ""
+    chainGasPrice: str = ""
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Economic Modeling — Liquidation Cascade ───────────────────────────
+
+
+@dataclass
+class LiquidationPosition:
+    positionId: str = ""
+    collateralToken: str = ""
+    debtToken: str = ""
+    collateralValueUsd: str = ""
+    debtValueUsd: str = ""
+    healthFactor: str = ""
+    liquidationThreshold: str = ""
+    liquidationPenalty: str = ""
+
+
+@dataclass
+class CascadeStep:
+    step: int = 0
+    trigger: str = ""
+    liquidatedPositions: list[str] = field(default_factory=list)
+    priceImpactPercent: str = ""
+    badDebtUsd: str = ""
+    notes: str = ""
+
+
+@dataclass
+class LiquidationCascadeReport:
+    protocol: str = ""
+    exposedPositions: list[LiquidationPosition] = field(default_factory=list)
+    cascadeScenarios: list[CascadeStep] = field(default_factory=list)
+    worstCaseBadDebtUsd: str = ""
+    liquidationBotCompetition: str = ""
+    oracleDependencies: list[str] = field(default_factory=list)
+    mitigations: list[str] = field(default_factory=list)
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Economic Modeling — Governance Attack Cost ────────────────────────
+
+
+@dataclass
+class GovernanceAttackVector:
+    vectorId: str = ""
+    description: str = ""
+    requiredVotingPower: str = ""
+    tokenAcquisitionCostUsd: str = ""
+    flashLoanFeasible: bool = False
+    briberyEstimateUsd: str = ""
+    extractableValueUsd: str = ""
+    netProfitUsd: str = ""
+    timelock: str = ""
+    feasibility: str = ""  # feasible | borderline | infeasible
+
+
+@dataclass
+class GovernanceAttackCostReport:
+    protocol: str = ""
+    governanceToken: str = ""
+    totalSupply: str = ""
+    quorumPercent: str = ""
+    timelockSeconds: int = 0
+    vectors: list[GovernanceAttackVector] = field(default_factory=list)
+    cheapestAttackCostUsd: str = ""
+    defenses: list[str] = field(default_factory=list)
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Economic Modeling — MEV Extraction Profitability ─────────────────
+
+
+@dataclass
+class MevOpportunity:
+    opportunityId: str = ""
+    mevType: str = ""  # sandwich | frontrun | backrun | jit | liquidation | arbitrage
+    targetFunction: str = ""
+    targetFile: str = ""
+    estimatedProfitUsd: str = ""
+    gasCostUsd: str = ""
+    netProfitUsd: str = ""
+    requiredCapitalUsd: str = ""
+    frequency: str = ""  # per-block | per-tx | rare
+    competitionLevel: str = ""  # low | medium | high
+    artemisStrategy: str = ""  # reference Artemis collector/strategy pattern
+    notes: str = ""
+
+
+@dataclass
+class MevExtractionReport:
+    sandwichOpportunities: list[MevOpportunity] = field(default_factory=list)
+    frontrunOpportunities: list[MevOpportunity] = field(default_factory=list)
+    backrunOpportunities: list[MevOpportunity] = field(default_factory=list)
+    liquidationOpportunities: list[MevOpportunity] = field(default_factory=list)
+    totalEstimatedMevUsd: str = ""
+    slippageProtectionGaps: list[str] = field(default_factory=list)
+    sequencerRisk: bool = False
+    mitigations: list[str] = field(default_factory=list)
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Economic Modeling — Token Emission / Inflation Impact ────────────
+
+
+@dataclass
+class EmissionScheduleEntry:
+    period: str = ""
+    newTokens: str = ""
+    inflationRatePercent: str = ""
+    recipientRole: str = ""
+    vestingCliff: str = ""
+    vestingDuration: str = ""
+
+
+@dataclass
+class TokenInflationRisk:
+    riskId: str = ""
+    description: str = ""
+    impactOnStakers: str = ""
+    impactOnLPs: str = ""
+    impactOnTreasury: str = ""
+    severity: str = ""
+
+
+@dataclass
+class TokenEmissionReport:
+    token: str = ""
+    currentSupply: str = ""
+    maxSupply: str = ""
+    emissionSchedule: list[EmissionScheduleEntry] = field(default_factory=list)
+    annualInflationPercent: str = ""
+    dilutionRisks: list[TokenInflationRisk] = field(default_factory=list)
+    rewardSustainability: str = ""  # sustainable | at-risk | unsustainable
+    ponziFlags: list[str] = field(default_factory=list)
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Economic Modeling — crytic/properties ERC Integration ────────────
+
+
+@dataclass
+class ErcPropertyResult:
+    propertyId: str = ""
+    ercStandard: str = ""  # ERC-20 | ERC-721 | ERC-4626
+    description: str = ""
+    status: str = ""  # passed | failed | not-applicable
+    violationDetails: str = ""
+    file: str = ""
+    function: str = ""
+
+
+@dataclass
+class ErcPropertyHarness:
+    ercStandard: str = ""
+    contractName: str = ""
+    harnessPath: str = ""
+    fuzzer: str = ""  # echidna | medusa | foundry
+    propertyCount: int = 0
+    properties: list[ErcPropertyResult] = field(default_factory=list)
+
+
+@dataclass
+class ErcPropertiesReport:
+    """Results from crytic/properties invariant fuzzing."""
+
+    detectedStandards: list[str] = field(default_factory=list)
+    harnesses: list[ErcPropertyHarness] = field(default_factory=list)
+    failedProperties: list[ErcPropertyResult] = field(default_factory=list)
+    passedCount: int = 0
+    failedCount: int = 0
+    notApplicableCount: int = 0
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Economic Modeling — radCAD Simulation ────────────────────────────
+
+
+@dataclass
+class RadCadParameter:
+    name: str = ""
+    values: list[str] = field(default_factory=list)
+    description: str = ""
+
+
+@dataclass
+class RadCadSimulationRun:
+    runId: str = ""
+    subset: int = 0
+    run: int = 0
+    timestep: int = 0
+    parameters: dict = field(default_factory=dict)
+    finalState: dict = field(default_factory=dict)
+    invariantViolations: list[str] = field(default_factory=list)
+
+
+@dataclass
+class RadCadSimulationReport:
+    """Output of radCAD-based economic parameter sweep simulation."""
+
+    protocol: str = ""
+    simulationScript: str = ""
+    sweepParameters: list[RadCadParameter] = field(default_factory=list)
+    monteCarloRuns: int = 0
+    runs: list[RadCadSimulationRun] = field(default_factory=list)
+    invariantViolationCount: int = 0
+    criticalParameters: list[str] = field(default_factory=list)
+    sensitivityNotes: str = ""
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Economic Modeling — Consolidated Report ───────────────────────────
+
+
+@dataclass
+class EconomicModelingReport:
+    """Top-level artifact for Phase 6D economic modeling (economic-modeling.json)."""
+
+    attackProfitability: AttackProfitabilityReport = field(
+        default_factory=AttackProfitabilityReport
+    )
+    liquidationCascade: LiquidationCascadeReport = field(
+        default_factory=LiquidationCascadeReport
+    )
+    governanceAttackCost: GovernanceAttackCostReport = field(
+        default_factory=GovernanceAttackCostReport
+    )
+    mevExtraction: MevExtractionReport = field(default_factory=MevExtractionReport)
+    tokenEmission: TokenEmissionReport = field(default_factory=TokenEmissionReport)
+    ercProperties: ErcPropertiesReport = field(default_factory=ErcPropertiesReport)
+    radCadSimulation: RadCadSimulationReport = field(
+        default_factory=RadCadSimulationReport
+    )
+    notes: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)

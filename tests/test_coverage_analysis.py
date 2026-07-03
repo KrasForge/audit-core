@@ -522,3 +522,444 @@ class TestHappyPathThresholds:
     def test_boundary_not_included(self):
         # Exactly at thresholds — should NOT match (> and < are strict)
         assert len(identify_happy_path_only(self._records(80.0, 40.0))) == 0
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Soroban / Rust coverage support
+# ═══════════════════════════════════════════════════════════════════════════
+
+from audit_core.phases.p3_automated_triage.coverage_analysis import (
+    SOROBAN_SENSITIVE_PATTERNS,
+    _find_rs_source_root,
+    _in_scope_rs_files,
+    _matches_soroban_sensitive_pattern,
+    _parse_cargo_mutants_json,
+    compute_mutation_score,
+    parse_tarpaulin_json,
+    run_cargo_mutants,
+    run_cargo_tarpaulin,
+)
+
+MOD = "audit_core.phases.p3_automated_triage.coverage_analysis"
+
+
+def _write(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
+
+
+# ── Rust path helpers ──────────────────────────────────────────────────────
+
+
+class TestFindRsSourceRoot:
+    def test_contracts_dir(self, tmp_path: Path):
+        d = tmp_path / "contracts"
+        d.mkdir()
+        (d / "lib.rs").write_text("fn main() {}")
+        assert _find_rs_source_root(tmp_path) == d
+
+    def test_src_dir(self, tmp_path: Path):
+        d = tmp_path / "src"
+        d.mkdir()
+        (d / "lib.rs").write_text("fn main() {}")
+        assert _find_rs_source_root(tmp_path) == d
+
+    def test_fallback(self, tmp_path: Path):
+        assert _find_rs_source_root(tmp_path) == tmp_path
+
+
+class TestInScopeRsFiles:
+    def test_basic(self, tmp_path: Path):
+        _write(tmp_path / "src" / "lib.rs", "pub fn transfer() {}")
+        result = _in_scope_rs_files(tmp_path, {})
+        assert len(result) == 1
+        assert "src/lib.rs" in result[0]
+
+    def test_excludes_target(self, tmp_path: Path):
+        _write(tmp_path / "src" / "lib.rs", "")
+        _write(tmp_path / "target" / "debug" / "build.rs", "")
+        result = _in_scope_rs_files(tmp_path, {})
+        assert len(result) == 1
+
+    def test_excludes_tests(self, tmp_path: Path):
+        _write(tmp_path / "src" / "lib.rs", "")
+        _write(tmp_path / "tests" / "test_lib.rs", "")
+        result = _in_scope_rs_files(tmp_path, {})
+        assert all("tests/" not in f for f in result)
+
+    def test_out_of_scope(self, tmp_path: Path):
+        _write(tmp_path / "src" / "lib.rs", "")
+        _write(tmp_path / "src" / "vendor.rs", "")
+        result = _in_scope_rs_files(tmp_path, {"outOfScope": ["vendor"]})
+        assert len(result) == 1
+
+
+# ── Soroban sensitive patterns ─────────────────────────────────────────────
+
+
+class TestSorobanSensitivePatterns:
+    def test_token_matches(self):
+        assert _matches_soroban_sensitive_pattern("src/token.rs")
+
+    def test_vault_matches(self):
+        assert _matches_soroban_sensitive_pattern("contracts/vault_contract.rs")
+
+    def test_admin_matches(self):
+        assert _matches_soroban_sensitive_pattern("src/admin.rs")
+
+    def test_auth_matches(self):
+        assert _matches_soroban_sensitive_pattern("src/auth_module.rs")
+
+    def test_upgrade_matches(self):
+        assert _matches_soroban_sensitive_pattern("src/upgrade.rs")
+
+    def test_storage_matches(self):
+        assert _matches_soroban_sensitive_pattern("src/storage_manager.rs")
+
+    def test_ttl_matches(self):
+        assert _matches_soroban_sensitive_pattern("src/ttl_extension.rs")
+
+    def test_utils_no_match(self):
+        assert not _matches_soroban_sensitive_pattern("src/utils.rs")
+
+    def test_helpers_no_match(self):
+        assert not _matches_soroban_sensitive_pattern("src/helpers.rs")
+
+    def test_case_insensitive(self):
+        assert _matches_soroban_sensitive_pattern("src/TOKEN_CONTRACT.rs")
+
+
+# ── parse_tarpaulin_json ──────────────────────────────────────────────────
+
+
+TARPAULIN_SAMPLE = json.dumps([{
+    "files": [
+        {"path": "src/lib.rs", "covered": 8, "coverable": 10},
+        {"path": "src/admin.rs", "covered": 0, "coverable": 5},
+        {"path": "src/token.rs", "covered": 15, "coverable": 20},
+    ],
+}])
+
+
+class TestParseTarpaulinJson:
+    def test_basic(self):
+        records = parse_tarpaulin_json(TARPAULIN_SAMPLE)
+        assert len(records) == 3
+
+    def test_file_names(self):
+        records = parse_tarpaulin_json(TARPAULIN_SAMPLE)
+        files = [r["file"] for r in records]
+        assert "src/lib.rs" in files
+        assert "src/admin.rs" in files
+
+    def test_coverage_values(self):
+        records = parse_tarpaulin_json(TARPAULIN_SAMPLE)
+        lib = [r for r in records if r["file"] == "src/lib.rs"][0]
+        assert lib["line"] == 80.0
+        assert lib["statement"] == 80.0
+        assert lib["function"] == 80.0
+
+    def test_zero_coverage(self):
+        records = parse_tarpaulin_json(TARPAULIN_SAMPLE)
+        admin = [r for r in records if r["file"] == "src/admin.rs"][0]
+        assert admin["line"] == 0.0
+
+    def test_branch_always_zero(self):
+        records = parse_tarpaulin_json(TARPAULIN_SAMPLE)
+        for r in records:
+            assert r["branch"] == 0.0
+
+    def test_empty_input(self):
+        assert parse_tarpaulin_json("") == []
+
+    def test_invalid_json(self):
+        assert parse_tarpaulin_json("not json") == []
+
+    def test_flat_dict_format(self):
+        raw = json.dumps({"files": [
+            {"path": "src/lib.rs", "covered": 5, "coverable": 10},
+        ]})
+        records = parse_tarpaulin_json(raw)
+        assert len(records) == 1
+        assert records[0]["line"] == 50.0
+
+    def test_flat_list_of_entries(self):
+        raw = json.dumps([
+            {"path": "src/lib.rs", "covered": 3, "coverable": 10},
+        ])
+        records = parse_tarpaulin_json(raw)
+        assert len(records) == 1
+
+    def test_zero_coverable(self):
+        raw = json.dumps([{"files": [
+            {"path": "src/empty.rs", "covered": 0, "coverable": 0},
+        ]}])
+        records = parse_tarpaulin_json(raw)
+        assert len(records) == 1
+        assert records[0]["line"] == 0.0
+
+    def test_classify_zero_on_tarpaulin(self):
+        records = parse_tarpaulin_json(TARPAULIN_SAMPLE)
+        zero = classify_zero_coverage(records)
+        assert "src/admin.rs" in zero
+        assert "src/lib.rs" not in zero
+
+
+# ── _parse_cargo_mutants_json ─────────────────────────────────────────────
+
+
+class TestParseCargoMutantsJson:
+    def test_empty(self):
+        assert _parse_cargo_mutants_json("") == []
+
+    def test_outcomes_format(self):
+        raw = json.dumps({"outcomes": [
+            {
+                "scenario": {"mutant": {
+                    "source_file": "src/lib.rs",
+                    "line": 42,
+                    "genre": "BinaryOperator",
+                }},
+                "summary": "CaughtMutant",
+            },
+            {
+                "scenario": {"mutant": {
+                    "source_file": "src/lib.rs",
+                    "line": 50,
+                    "genre": "UnaryOperator",
+                }},
+                "summary": "Missed",
+            },
+        ]})
+        result = _parse_cargo_mutants_json(raw)
+        assert len(result) == 2
+        assert result[0]["killed"] is True
+        assert result[1]["killed"] is False
+
+    def test_timeout_counts_as_killed(self):
+        raw = json.dumps({"outcomes": [{
+            "scenario": {"mutant": {"source_file": "src/lib.rs", "line": 1, "genre": "X"}},
+            "summary": "Timeout",
+        }]})
+        result = _parse_cargo_mutants_json(raw)
+        assert result[0]["killed"] is True
+
+    def test_flat_list(self):
+        raw = json.dumps([{
+            "function": "transfer",
+            "source_file": "src/token.rs",
+            "line": 10,
+            "genre": "Replace",
+            "status": "CaughtMutant",
+        }])
+        result = _parse_cargo_mutants_json(raw)
+        assert len(result) == 1
+        assert result[0]["file"] == "src/token.rs"
+
+    def test_mutation_score_integration(self):
+        raw = json.dumps({"outcomes": [
+            {"scenario": {"mutant": {"source_file": "src/lib.rs", "line": 1, "genre": "A"}}, "summary": "CaughtMutant"},
+            {"scenario": {"mutant": {"source_file": "src/lib.rs", "line": 2, "genre": "B"}}, "summary": "CaughtMutant"},
+            {"scenario": {"mutant": {"source_file": "src/lib.rs", "line": 3, "genre": "C"}}, "summary": "Missed"},
+        ]})
+        mutants = _parse_cargo_mutants_json(raw)
+        score = compute_mutation_score(mutants)
+        assert score["overallScore"] == pytest.approx(66.67, abs=0.01)
+        assert len(score["files"]) == 1
+
+
+# ── run_cargo_tarpaulin (mocked) ──────────────────────────────────────────
+
+
+class TestRunCargoTarpaulin:
+    @patch(f"{MOD}.run")
+    def test_json_output(self, mock_run, tmp_path: Path):
+        mock_run.return_value = _completed(stdout="", rc=0)
+        # Create tarpaulin JSON output file
+        report = tmp_path / "tarpaulin-report.json"
+        report.write_text(TARPAULIN_SAMPLE)
+        records, lcov = run_cargo_tarpaulin(tmp_path, output_dir=tmp_path)
+        assert len(records) == 3
+        mock_run.assert_called_once()
+
+    @patch(f"{MOD}.run")
+    def test_lcov_fallback(self, mock_run, tmp_path: Path):
+        mock_run.return_value = _completed(stdout="", rc=0)
+        # No JSON, create LCOV file
+        lcov_content = (
+            "SF:src/lib.rs\n"
+            "FN:1,transfer\n"
+            "FNDA:5,transfer\n"
+            "LF:10\nLH:8\n"
+            "end_of_record\n"
+        )
+        lcov_path = tmp_path / "lcov.info"
+        lcov_path.write_text(lcov_content)
+        records, lcov_raw = run_cargo_tarpaulin(tmp_path, output_dir=tmp_path)
+        assert lcov_raw == lcov_content
+
+    @patch(f"{MOD}.run")
+    def test_no_output(self, mock_run, tmp_path: Path):
+        mock_run.return_value = _completed(stdout="", rc=1)
+        records, lcov_raw = run_cargo_tarpaulin(tmp_path, output_dir=tmp_path)
+        assert records == []
+        assert lcov_raw == ""
+
+
+# ── run_cargo_mutants (mocked) ────────────────────────────────────────────
+
+
+class TestRunCargoMutants:
+    @patch(f"{MOD}.run")
+    def test_reads_outcomes_json(self, mock_run, tmp_path: Path):
+        mock_run.return_value = _completed(stdout="", rc=0)
+        mutants_dir = tmp_path / "mutants.out"
+        mutants_dir.mkdir()
+        outcomes = [
+            {"scenario": {"mutant": {"source_file": "src/lib.rs", "line": 1, "genre": "A"}}, "summary": "CaughtMutant"},
+            {"scenario": {"mutant": {"source_file": "src/lib.rs", "line": 2, "genre": "B"}}, "summary": "Missed"},
+        ]
+        (mutants_dir / "outcomes.json").write_text(json.dumps({"outcomes": outcomes}))
+        result = run_cargo_mutants(tmp_path, output_dir=tmp_path)
+        assert result["overallScore"] == 50.0
+
+    @patch(f"{MOD}.run")
+    def test_falls_back_to_stdout(self, mock_run, tmp_path: Path):
+        stdout_data = json.dumps({"outcomes": [
+            {"scenario": {"mutant": {"source_file": "src/lib.rs", "line": 1, "genre": "A"}}, "summary": "CaughtMutant"},
+        ]})
+        mock_run.return_value = _completed(stdout=stdout_data, rc=0)
+        result = run_cargo_mutants(tmp_path, output_dir=tmp_path)
+        assert result["overallScore"] == 100.0
+
+
+# ── orchestrator Soroban dispatch ─────────────────────────────────────────
+
+
+class TestRunCoverageAnalysisSoroban:
+    def test_skip_tools_soroban(self, tmp_path: Path):
+        fp = {"framework": "soroban"}
+        result = run_coverage_analysis(tmp_path, fp, {}, skip_tools=True)
+        assert result["tool"] == ""
+        assert result["contractsScanned"] == 0
+
+    @patch(f"{MOD}.which", return_value=None)
+    def test_no_cargo_skip(self, mock_which, tmp_path: Path):
+        fp = {"framework": "soroban"}
+        result = run_coverage_analysis(tmp_path, fp, {})
+        assert result["tool"] == ""
+
+    @patch(f"{MOD}.run")
+    @patch(f"{MOD}.which", return_value="/usr/bin/cargo")
+    def test_runs_tarpaulin(self, mock_which, mock_run, tmp_path: Path):
+        mock_run.return_value = _completed(stdout="", rc=0)
+        report = tmp_path / "tarpaulin-report.json"
+        report.write_text(TARPAULIN_SAMPLE)
+        fp = {"framework": "soroban"}
+        result = run_coverage_analysis(tmp_path, fp, {}, output_dir=tmp_path)
+        assert result["tool"] == "cargo-tarpaulin"
+        assert result["contractsScanned"] == 3
+
+    @patch(f"{MOD}.run")
+    @patch(f"{MOD}.which", return_value="/usr/bin/cargo")
+    def test_zero_coverage_detected(self, mock_which, mock_run, tmp_path: Path):
+        mock_run.return_value = _completed(stdout="", rc=0)
+        report = tmp_path / "tarpaulin-report.json"
+        report.write_text(TARPAULIN_SAMPLE)
+        fp = {"framework": "soroban"}
+        result = run_coverage_analysis(tmp_path, fp, {}, output_dir=tmp_path)
+        assert "src/admin.rs" in result["zeroCoverage"]
+
+    @patch(f"{MOD}.run")
+    @patch(f"{MOD}.which", return_value="/usr/bin/cargo")
+    def test_review_targets_populated(self, mock_which, mock_run, tmp_path: Path):
+        mock_run.return_value = _completed(stdout="", rc=0)
+        report = tmp_path / "tarpaulin-report.json"
+        report.write_text(TARPAULIN_SAMPLE)
+        fp = {"framework": "soroban"}
+        result = run_coverage_analysis(tmp_path, fp, {}, output_dir=tmp_path)
+        assert len(result["reviewTargets"]) >= 1
+
+    @patch(f"{MOD}.run")
+    @patch(f"{MOD}.which", return_value="/usr/bin/cargo")
+    def test_soroban_skips_forge_and_hardhat(self, mock_which, mock_run, tmp_path: Path):
+        mock_run.return_value = _completed(stdout="", rc=0)
+        fp = {"framework": "soroban"}
+        run_coverage_analysis(tmp_path, fp, {}, output_dir=tmp_path)
+        # Verify forge/hardhat commands were NOT called
+        for call in mock_run.call_args_list:
+            cmd = call[0][0]
+            assert cmd[0] != "forge"
+            assert cmd[0] != "npx"
+
+    @patch(f"{MOD}.run")
+    @patch(f"{MOD}.which", return_value="/usr/bin/cargo")
+    def test_soroban_mutation_testing(self, mock_which, mock_run, tmp_path: Path):
+        """Verify cargo-mutants runs for Soroban repos."""
+        mock_run.return_value = _completed(stdout="", rc=0)
+        # tarpaulin output
+        report = tmp_path / "tarpaulin-report.json"
+        report.write_text(TARPAULIN_SAMPLE)
+        # mutants output
+        mutants_dir = tmp_path / "mutants.out"
+        mutants_dir.mkdir()
+        (mutants_dir / "outcomes.json").write_text(json.dumps({"outcomes": [
+            {"scenario": {"mutant": {"source_file": "src/lib.rs", "line": 1, "genre": "A"}}, "summary": "CaughtMutant"},
+        ]}))
+        fp = {"framework": "soroban"}
+        result = run_coverage_analysis(tmp_path, fp, {}, output_dir=tmp_path)
+        assert result["mutationScore"]["overallScore"] == 100.0
+
+    @patch(f"{MOD}.run")
+    @patch(f"{MOD}.which", return_value="/usr/bin/cargo")
+    def test_soroban_no_gas_snapshot(self, mock_which, mock_run, tmp_path: Path):
+        """Gas snapshot should be skipped for Soroban."""
+        mock_run.return_value = _completed(stdout="", rc=0)
+        fp = {"framework": "soroban"}
+        result = run_coverage_analysis(tmp_path, fp, {}, output_dir=tmp_path)
+        assert result["gasSnapshot"] == {}
+
+    @patch(f"{MOD}.run")
+    @patch(f"{MOD}.which", return_value="/usr/bin/cargo")
+    def test_soroban_lcov_function_level(self, mock_which, mock_run, tmp_path: Path):
+        """Verify tarpaulin LCOV is used for function-level analysis."""
+        mock_run.return_value = _completed(stdout="", rc=0)
+        # tarpaulin JSON
+        report = tmp_path / "tarpaulin-report.json"
+        report.write_text(TARPAULIN_SAMPLE)
+        # tarpaulin LCOV
+        lcov_content = (
+            "SF:src/lib.rs\n"
+            "FN:1,transfer\n"
+            "FNDA:0,transfer\n"
+            "LF:10\nLH:0\n"
+            "end_of_record\n"
+        )
+        (tmp_path / "lcov.info").write_text(lcov_content)
+        fp = {"framework": "soroban"}
+        result = run_coverage_analysis(tmp_path, fp, {}, output_dir=tmp_path)
+        assert len(result["zeroCoverageFunctions"]) == 1
+        assert result["zeroCoverageFunctions"][0]["function"] == "transfer"
+
+    def test_soroban_notes(self, tmp_path: Path):
+        fp = {"framework": "soroban"}
+        result = run_coverage_analysis(tmp_path, fp, {}, skip_tools=True)
+        assert result["notes"] == "No coverage data available"
+
+    def test_solidity_unchanged(self, tmp_path: Path):
+        """Ensure Solidity path still works when no tools available."""
+        result = run_coverage_analysis(tmp_path, {}, {}, skip_tools=True)
+        assert result["tool"] == ""
+        assert result["notes"] == "No coverage data available"
+
+    @patch(f"{MOD}.run")
+    @patch(f"{MOD}.which", return_value="/usr/bin/cargo")
+    def test_soroban_serializable(self, mock_which, mock_run, tmp_path: Path):
+        mock_run.return_value = _completed(stdout="", rc=0)
+        report = tmp_path / "tarpaulin-report.json"
+        report.write_text(TARPAULIN_SAMPLE)
+        fp = {"framework": "soroban"}
+        result = run_coverage_analysis(tmp_path, fp, {}, output_dir=tmp_path)
+        j = json.dumps(result)
+        loaded = json.loads(j)
+        assert loaded["tool"] == "cargo-tarpaulin"

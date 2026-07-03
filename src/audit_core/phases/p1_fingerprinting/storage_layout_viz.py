@@ -10,9 +10,10 @@ maps that reveal slot assignments, gap arrays, and upgrade-safety status.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
-from audit_core.models import StorageMapEntry, Visualizations
+from audit_core.models import StorageMapEntry, StorageLayoutDiffReport, StorageSlotDiff, Visualizations
 from audit_core.runner import log, run, save_raw, which
 
 PHASE = "1.7.2"
@@ -250,6 +251,361 @@ def run_slither_storage_order(
     return None
 
 
+# ── Soroban / Rust storage scanning ───────────────────────────────────────
+
+_RS_SOURCE_DIRS = ("src", "contracts", "crates", "programs")
+
+_RS_PERSISTENT = re.compile(r"\.persistent\(\)")
+_RS_TEMPORARY = re.compile(r"\.temporary\(\)")
+_RS_INSTANCE = re.compile(r"\.instance\(\)")
+_RS_STORAGE_GET = re.compile(r"\.get\s*[:<]")
+_RS_STORAGE_SET = re.compile(r"\.set\s*\(")
+_RS_STORAGE_HAS = re.compile(r"\.has\s*\(")
+_RS_STORAGE_REMOVE = re.compile(r"\.(remove|bump)\s*\(")
+_RS_STORAGE_EXTEND_TTL = re.compile(r"\.extend_ttl\s*\(")
+_RS_DATAKEY_ENUM = re.compile(
+    r"enum\s+(\w+(?:Storage|Key)\w*)\s*\{"
+)
+
+
+def _extract_enum_variants(text: str, start: int) -> list[str]:
+    """Extract enum variant names starting just after the opening '{' at `start`.
+
+    Uses brace counting so nested braces inside tuple variants don't cause
+    premature truncation (fixing the [^}]* bug in the original regex).
+    """
+    depth = 1
+    i = start
+    body_chars: list[str] = []
+    while i < len(text) and depth > 0:
+        ch = text[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                break
+        body_chars.append(ch)
+        i += 1
+    body = "".join(body_chars)
+    variants: list[str] = []
+    for line in body.splitlines():
+        line = line.split("//")[0].strip().rstrip(",")
+        if not line or line.startswith("#"):
+            continue
+        name = line.split("(")[0].split("{")[0].strip()
+        if name and name.isidentifier():
+            variants.append(name)
+    return variants
+
+
+def _crate_short_name(rel_path: str) -> str:
+    """Derive a short, Mermaid-safe class name from a repo-relative file path.
+
+    e.g. ``contracts/protocol/stellar/contracts/endpoint-v2/src/storage.rs``
+    → ``endpoint_v2_storage``
+    """
+    parts = rel_path.replace("\\", "/").split("/")
+    skip = {"contracts", "protocol", "stellar", "src", "crates", "programs"}
+    meaningful: list[str] = []
+    for p in parts:
+        stem = p.rsplit(".", 1)[0]
+        if stem and stem not in skip:
+            meaningful.append(stem.replace("-", "_"))
+    return "_".join(meaningful[-3:]) if meaningful else "unknown"
+
+
+def _find_rs_source_root_storage(repo: Path) -> Path:
+    for d in _RS_SOURCE_DIRS:
+        candidate = repo / d
+        if candidate.is_dir() and any(candidate.rglob("*.rs")):
+            return candidate
+    return repo
+
+
+def _run_soroban_storage_viz(
+    repo: Path,
+    scope: dict,
+    environment: dict,
+    existing_viz: dict,
+    *,
+    output_dir: Path | None = None,
+) -> Visualizations:
+    """Storage layout visualization for Soroban/Rust projects.
+
+    Scans for persistent/temporary/instance storage usage and DataKey enums.
+    """
+    _log("soroban storage layout visualization")
+
+    source_root = _find_rs_source_root_storage(repo)
+    _log(f"source root: {source_root}")
+
+    viz_dir = output_dir / "visualizations" if output_dir else repo / "visualizations"
+    viz_dir.mkdir(parents=True, exist_ok=True)
+
+    storage_maps: list[StorageMapEntry] = []
+
+    # Scan all .rs files
+    rs_files: list[Path] = []
+    for rs in source_root.rglob("*.rs"):
+        parts = rs.relative_to(repo).parts
+        if "target" in parts:
+            continue
+        if any(p in ("test", "tests", "ui", "integration-tests", "integration_tests") for p in parts):
+            continue
+        rs_files.append(rs)
+
+    # Collect DataKey enums only — drop the file-listing approach
+    data_keys: dict[str, list[str]] = {}  # short_crate_name::EnumName -> [variants]
+
+    for fpath in rs_files:
+        try:
+            text = fpath.read_text(errors="replace")
+        except OSError:
+            continue
+        try:
+            rel = str(fpath.relative_to(repo))
+        except ValueError:
+            rel = fpath.name
+
+        for m in _RS_DATAKEY_ENUM.finditer(text):
+            enum_name = m.group(1)
+            variants = _extract_enum_variants(text, m.end())
+            if variants:  # skip empty (e.g. re-exported type aliases)
+                short = _crate_short_name(rel)
+                key = f"{short}::{enum_name}"
+                # Merge if same key seen (macro-generated duplicates)
+                if key not in data_keys:
+                    data_keys[key] = variants
+
+    if not data_keys:
+        result = Visualizations(storageMaps=storage_maps)
+        if existing_viz:
+            for key in ("callGraphs", "inheritanceGraphs", "sequenceDiagrams", "notes"):
+                val = existing_viz.get(key)
+                if val is not None:
+                    setattr(result, key, val)
+        return result
+
+    # Build Mermaid storage diagram — one class per DataKey enum
+    mermaid_lines = ["classDiagram"]
+    for key, variants in sorted(data_keys.items()):
+        # Class ID: strip :: and any remaining non-alnum chars for Mermaid
+        class_id = key.replace("::", "__").replace("-", "_")
+        label = key  # shown as label
+        mermaid_lines.append(f"    class {class_id}[\"{label}\"] {{")
+        for v in variants:
+            mermaid_lines.append(f"        +{v}")
+        mermaid_lines.append("    }")
+
+    if len(mermaid_lines) > 1:
+        mermaid_text = "\n".join(mermaid_lines)
+        out_path = viz_dir / "soroban-storage-layout.mmd"
+        out_path.write_text(mermaid_text)
+        storage_maps.append(StorageMapEntry(
+            tool="source-parse",
+            contract="soroban-ledger-storage",
+            format="mermaid",
+            path=str(out_path.relative_to(output_dir) if output_dir else out_path),
+        ))
+        _log("generated Mermaid storage diagram")
+
+    result = Visualizations(storageMaps=storage_maps)
+
+    if existing_viz:
+        for key in ("callGraphs", "inheritanceGraphs", "sequenceDiagrams", "notes"):
+            val = existing_viz.get(key)
+            if val is not None:
+                setattr(result, key, val)
+
+    lines = [
+        "=== Phase 1.7.2 — Soroban Storage Layout ===",
+        "",
+        f"Source root: {source_root}",
+        f"DataKey enums found: {len(data_keys)}",
+        "",
+    ]
+    for key_path, variants in data_keys.items():
+        lines.append(f"  {key_path}: {', '.join(variants)}")
+    save_raw(output_dir, "storage-layout-viz", "\n".join(lines))
+
+    _log("done")
+    return result
+
+
+# ── Storage layout diff ─────────────────────────────────────────────────
+
+
+def _parse_storage_json(raw: dict) -> list[dict]:
+    """Normalise storage layout JSON from forge/solc/hardhat into a list of
+    ``{slot, label, type, offset, contract}`` dicts.
+
+    Accepts the ``storageLayout.storage`` array from ``forge inspect`` or
+    ``solc --storage-layout`` output directly.
+    """
+    entries: list[dict] = []
+
+    # forge inspect / solc output: {"storage": [...], "types": {...}}
+    storage = raw.get("storage") or raw.get("storageLayout", {}).get("storage")
+    if isinstance(storage, list):
+        for item in storage:
+            entries.append({
+                "slot": str(item.get("slot", "")),
+                "label": item.get("label", ""),
+                "type": item.get("type", ""),
+                "offset": int(item.get("offset", 0)),
+                "contract": item.get("contract", item.get("astId", "")),
+            })
+        return entries
+
+    # If the whole dict is a list already (some tools emit just the array)
+    if isinstance(raw, list):
+        for item in raw:
+            entries.append({
+                "slot": str(item.get("slot", "")),
+                "label": item.get("label", ""),
+                "type": item.get("type", ""),
+                "offset": int(item.get("offset", 0)),
+                "contract": item.get("contract", ""),
+            })
+    return entries
+
+
+def diff_storage_layouts(
+    base_layout: dict,
+    head_layout: dict,
+    base_commit: str = "",
+    head_commit: str = "",
+) -> StorageLayoutDiffReport:
+    """Compare two storage layout JSONs and return a diff report.
+
+    Each layout argument should be the decoded JSON from
+    ``forge inspect <Contract> storageLayout`` or equivalent solc output.
+    """
+    base_slots = _parse_storage_json(base_layout)
+    head_slots = _parse_storage_json(head_layout)
+
+    # Index by (slot, offset) for structured comparison
+    base_by_key: dict[tuple[str, int], dict] = {}
+    for s in base_slots:
+        key = (s["slot"], s["offset"])
+        base_by_key[key] = s
+
+    head_by_key: dict[tuple[str, int], dict] = {}
+    for s in head_slots:
+        key = (s["slot"], s["offset"])
+        head_by_key[key] = s
+
+    diffs: list[StorageSlotDiff] = []
+    gap_exhausted: list[str] = []
+    collisions: list[str] = []
+    contracts_seen: set[str] = set()
+
+    all_keys = sorted(set(base_by_key) | set(head_by_key))
+
+    for key in all_keys:
+        slot_str, offset = key
+        b = base_by_key.get(key)
+        h = head_by_key.get(key)
+
+        if b:
+            contracts_seen.add(b.get("contract", ""))
+        if h:
+            contracts_seen.add(h.get("contract", ""))
+
+        if b and not h:
+            diffs.append(StorageSlotDiff(
+                slot=slot_str,
+                contract=b.get("contract", ""),
+                oldLabel=b["label"],
+                newLabel="",
+                oldType=b["type"],
+                newType="",
+                oldOffset=offset,
+                newOffset=0,
+                change="removed",
+                risk="high" if "__gap" not in b["label"] else "medium",
+            ))
+            if "__gap" in b["label"]:
+                gap_exhausted.append(f"slot {slot_str}: gap variable removed")
+
+        elif h and not b:
+            diffs.append(StorageSlotDiff(
+                slot=slot_str,
+                contract=h.get("contract", ""),
+                oldLabel="",
+                newLabel=h["label"],
+                oldType="",
+                newType=h["type"],
+                oldOffset=0,
+                newOffset=offset,
+                change="added",
+                risk="low",
+            ))
+
+        elif b and h:
+            if b["label"] != h["label"] or b["type"] != h["type"]:
+                # Determine change kind
+                if b["type"] != h["type"]:
+                    change = "type-changed"
+                    risk = "critical"
+                elif b["label"] != h["label"]:
+                    change = "renamed"
+                    risk = "low"
+                else:
+                    change = "shifted"
+                    risk = "high"
+
+                diffs.append(StorageSlotDiff(
+                    slot=slot_str,
+                    contract=h.get("contract", b.get("contract", "")),
+                    oldLabel=b["label"],
+                    newLabel=h["label"],
+                    oldType=b["type"],
+                    newType=h["type"],
+                    oldOffset=b.get("offset", offset),
+                    newOffset=h.get("offset", offset),
+                    change=change,
+                    risk=risk,
+                ))
+
+    # Detect new slot collisions — head uses a slot+offset already used by
+    # a different label in base
+    base_label_by_key = {(s["slot"], s["offset"]): s["label"] for s in base_slots}
+    for s in head_slots:
+        key = (s["slot"], s["offset"])
+        old_label = base_label_by_key.get(key, "")
+        if old_label and old_label != s["label"] and old_label != "":
+            collisions.append(
+                f"slot {s['slot']} offset {s['offset']}: "
+                f"{old_label} -> {s['label']}"
+            )
+
+    contracts_compared = sorted(c for c in contracts_seen if c)
+    safe = len(diffs) == 0 and len(collisions) == 0
+
+    notes_parts: list[str] = []
+    if diffs:
+        critical = sum(1 for d in diffs if d.risk == "critical")
+        high = sum(1 for d in diffs if d.risk == "high")
+        notes_parts.append(f"{len(diffs)} diffs ({critical} critical, {high} high)")
+    if collisions:
+        notes_parts.append(f"{len(collisions)} slot collisions")
+    if gap_exhausted:
+        notes_parts.append(f"{len(gap_exhausted)} gap slots consumed")
+
+    return StorageLayoutDiffReport(
+        baseCommit=base_commit,
+        headCommit=head_commit,
+        contractsCompared=contracts_compared,
+        diffs=diffs,
+        gapExhausted=gap_exhausted,
+        newSlotCollisions=collisions,
+        safe=safe,
+        notes="; ".join(notes_parts) if notes_parts else "no changes detected",
+    )
+
+
 # ── orchestrator ────────────────────────────────────────────────────────────
 
 def run_storage_layout_viz(
@@ -268,6 +624,14 @@ def run_storage_layout_viz(
     Other Visualizations fields are preserved from *existing_viz*.
     """
     _log("starting storage layout visualization")
+
+    # Soroban dispatch
+    framework_env = environment.get("framework", "")
+    if framework_env == "soroban":
+        return _run_soroban_storage_viz(
+            repo, scope, environment, existing_viz,
+            output_dir=output_dir,
+        )
 
     source_root = _find_source_root(repo, environment)
     upgradeable = _is_upgradeable(fingerprint)

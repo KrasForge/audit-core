@@ -2,8 +2,8 @@
   "servers": {
     "audit-core": {
       "type": "stdio",
-      "command": "/usr/bin/python3",
-      "args": ["-m", "audit_core.mcp_server", "--output-dir", "${workspaceFolder}/audit-output"]
+      "command": "bash",
+      "args": ["-c", "set -a && source /home/ik/Desktop/Auditing/audit-core/.env && set +a && exec /usr/bin/python3 -m audit_core.mcp_server --output-dir ${workspaceFolder}/audit-output"]
     },
 
     "github": {
@@ -54,6 +54,46 @@
     "context7": {
       "command": "flatpak-spawn",
       "args": ["--host", "bash", "-c", "source ~/.nvm/nvm.sh && npx -y @upstash/context7-mcp"]
+    },
+
+    "brave-search": {
+      "command": "flatpak-spawn",
+      "args": ["--host", "bash", "-c", "set -a && source /home/ik/Desktop/Auditing/audit-core/.env && set +a && source ~/.nvm/nvm.sh && npx -y @modelcontextprotocol/server-brave-search"]
+    },
+
+    "defillama": {
+      "command": "flatpak-spawn",
+      "args": ["--host", "bash", "-c", "source ~/.nvm/nvm.sh && npx -y mcp-defillama"]
+    },
+
+    "gitlab": {
+      "command": "flatpak-spawn",
+      "args": ["--host", "bash", "-c", "set -a && source /home/ik/Desktop/Auditing/audit-core/.env && set +a && source ~/.nvm/nvm.sh && GITLAB_PERSONAL_ACCESS_TOKEN=$GITLAB_TOKEN npx -y mcp-gitlab"]
+    },
+
+    "safe": {
+      "command": "flatpak-spawn",
+      "args": ["--host", "bash", "-c", "source ~/.nvm/nvm.sh && npx -y mcp-safe"]
+    },
+
+    "coingecko": {
+      "command": "flatpak-spawn",
+      "args": ["--host", "bash", "-c", "set -a && source /home/ik/Desktop/Auditing/audit-core/.env && set +a && source ~/.nvm/nvm.sh && npx -y @coingecko/coingecko-mcp"]
+    },
+
+    "solodit": {
+      "command": "flatpak-spawn",
+      "args": ["--host", "bash", "-c", "source ~/.nvm/nvm.sh && npx -y @marchev/claudit"]
+    },
+
+    "stellar": {
+      "command": "flatpak-spawn",
+      "args": ["--host", "bash", "-c", "source ~/.nvm/nvm.sh && npx -y stellar-mcp"]
+    },
+
+    "blockscout": {
+      "type": "http",
+      "url": "https://mcp.blockscout.com/mcp"
     }
   }
 }

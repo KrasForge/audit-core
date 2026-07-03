@@ -7,11 +7,13 @@ from unittest.mock import patch
 
 from audit_core.models import Provenance, SubmoduleEntry, VendoredDep
 from audit_core.phases.p0_scoping.provenance_check import (
+    _has_deployment_addresses,
     check_build_reproducible,
     check_vendored_deps,
     detect_generated_files,
     run_provenance_check,
     verify_commit,
+    verify_deployed_bytecode,
     verify_submodules,
 )
 
@@ -406,3 +408,159 @@ def test_run_provenance_check_empty_scope(tmp_path: Path) -> None:
     )
     assert result.commit == ""
     assert result.buildReproducible is False
+
+
+# ── deployed bytecode verification ─────────────────────────────────────────
+
+
+def test_has_deployment_addresses_empty() -> None:
+    assert _has_deployment_addresses({}) is False
+    assert _has_deployment_addresses({"chains": []}) is False
+    assert _has_deployment_addresses({"chains": [{"name": "Ethereum"}]}) is False
+    assert _has_deployment_addresses({"chains": [{"addresses": {}}]}) is False
+
+
+def test_has_deployment_addresses_present() -> None:
+    scope = {"chains": [{"name": "Ethereum", "addresses": {"Vault": "0xabc"}}]}
+    assert _has_deployment_addresses(scope) is True
+
+
+def test_verify_no_addresses_source_only(tmp_path: Path) -> None:
+    """No addresses → source-only audit note."""
+    matched, notes = verify_deployed_bytecode(tmp_path, {}, "foundry")
+    assert matched is False
+    assert "Source-only audit" in notes
+
+
+def test_verify_skip_tools(tmp_path: Path) -> None:
+    scope = {"chains": [{"addresses": {"V": "0x1"}}]}
+    matched, notes = verify_deployed_bytecode(
+        tmp_path, scope, "foundry", skip_tools=True,
+    )
+    assert matched is False
+    assert "skipped" in notes
+
+
+def test_verify_evm_no_cast(tmp_path: Path) -> None:
+    scope = {"chains": [{"name": "Ethereum", "addresses": {"V": "0x1"}, "rpcUrl": "https://rpc.example.com"}]}
+    with patch("audit_core.phases.p0_scoping.provenance_check.which", return_value=False):
+        matched, notes = verify_deployed_bytecode(tmp_path, scope, "foundry")
+    assert matched is False
+    assert "cast not found" in notes
+
+
+def test_verify_evm_no_rpc(tmp_path: Path) -> None:
+    scope = {"chains": [{"name": "Ethereum", "addresses": {"V": "0x1"}}]}
+    with patch("audit_core.phases.p0_scoping.provenance_check.which", return_value=True):
+        matched, notes = verify_deployed_bytecode(tmp_path, scope, "foundry")
+    assert matched is False
+    assert "rpcUrl" in notes
+
+
+def test_verify_evm_bytecode_found(tmp_path: Path) -> None:
+    import subprocess
+    scope = {
+        "chains": [{
+            "name": "Ethereum",
+            "addresses": {"Vault": "0xabc"},
+            "rpcUrl": "https://rpc.example.com",
+        }],
+    }
+    with patch("audit_core.phases.p0_scoping.provenance_check.which", return_value=True):
+        with patch("audit_core.phases.p0_scoping.provenance_check.run") as m:
+            m.return_value = subprocess.CompletedProcess(
+                [], 0, stdout="0x6080604052...\n", stderr="",
+            )
+            matched, notes = verify_deployed_bytecode(tmp_path, scope, "foundry")
+    assert matched is True
+
+
+def test_verify_evm_empty_bytecode(tmp_path: Path) -> None:
+    import subprocess
+    scope = {
+        "chains": [{
+            "name": "Ethereum",
+            "addresses": {"Vault": "0xabc"},
+            "rpcUrl": "https://rpc.example.com",
+        }],
+    }
+    with patch("audit_core.phases.p0_scoping.provenance_check.which", return_value=True):
+        with patch("audit_core.phases.p0_scoping.provenance_check.run") as m:
+            m.return_value = subprocess.CompletedProcess(
+                [], 0, stdout="0x\n", stderr="",
+            )
+            matched, notes = verify_deployed_bytecode(tmp_path, scope, "foundry")
+    assert matched is False
+    assert "No deployed bytecode" in notes
+
+
+def test_verify_soroban_no_stellar_cli(tmp_path: Path) -> None:
+    scope = {"chains": [{"name": "Stellar", "addresses": {"Endpoint": "CABC..."}}]}
+    with patch("audit_core.phases.p0_scoping.provenance_check.which", return_value=False):
+        matched, notes = verify_deployed_bytecode(tmp_path, scope, "soroban")
+    assert matched is False
+    assert "stellar-cli not found" in notes
+
+
+def test_verify_soroban_contract_found(tmp_path: Path) -> None:
+    import subprocess
+    scope = {"chains": [{"name": "Stellar", "addresses": {"Endpoint": "CABC..."}}]}
+
+    def mock_which(name):
+        return name == "stellar"
+
+    with patch("audit_core.phases.p0_scoping.provenance_check.which", side_effect=mock_which):
+        with patch("audit_core.phases.p0_scoping.provenance_check.run") as m:
+            m.return_value = subprocess.CompletedProcess(
+                [], 0, stdout="contract info...\n", stderr="",
+            )
+            matched, notes = verify_deployed_bytecode(tmp_path, scope, "soroban")
+    assert matched is True
+    assert "verified" in notes.lower()
+
+
+# ── build reproducibility: Soroban ─────────────────────────────────────────
+
+
+def test_build_reproducible_soroban_stellar(tmp_path: Path) -> None:
+    import subprocess
+
+    def mock_which(name):
+        return name == "stellar"
+
+    with patch("audit_core.phases.p0_scoping.provenance_check.which", side_effect=mock_which):
+        with patch("audit_core.phases.p0_scoping.provenance_check.run") as m:
+            m.return_value = subprocess.CompletedProcess([], 0, stdout="ok", stderr="")
+            result = check_build_reproducible(tmp_path, "soroban")
+    assert result is True
+
+
+def test_build_reproducible_soroban_cargo_fallback(tmp_path: Path) -> None:
+    import subprocess
+
+    def mock_which(name):
+        return name == "cargo"
+
+    with patch("audit_core.phases.p0_scoping.provenance_check.which", side_effect=mock_which):
+        with patch("audit_core.phases.p0_scoping.provenance_check.run") as m:
+            m.return_value = subprocess.CompletedProcess([], 0, stdout="ok", stderr="")
+            result = check_build_reproducible(tmp_path, "soroban")
+    assert result is True
+
+
+def test_build_reproducible_soroban_no_tools(tmp_path: Path) -> None:
+    with patch("audit_core.phases.p0_scoping.provenance_check.which", return_value=False):
+        result = check_build_reproducible(tmp_path, "soroban")
+    assert result is False
+
+
+# ── orchestrator with bytecode verification ────────────────────────────────
+
+
+def test_run_provenance_source_only_notes(tmp_path: Path) -> None:
+    """Source-only audit should set deployedBytecodeMatch=False with explanation."""
+    result = run_provenance_check(
+        tmp_path, {}, output_dir=tmp_path / "out", skip_tools=True,
+    )
+    assert result.deployedBytecodeMatch is False
+    assert "source-only" in result.notes.lower() or "skipped" in result.notes.lower()

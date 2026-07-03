@@ -55,6 +55,7 @@ graph TD
         B5["4B.5 Fuzz Scaffold Generation"]
         B6["4B.6 Attack Checklist Generation"]
         B7["4B.7 Off-Chain Actor Mapping"]
+        B8["4B.8 Cross-Contract Accounting"]
     end
 
     rp --> B1

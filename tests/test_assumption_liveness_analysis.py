@@ -1,0 +1,841 @@
+"""Tests for Phase 2.9 — Assumption Liveness Analysis."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from audit_core.models import (
+    AssumptionLedgerRow,
+    AssumptionLivenessInput,
+    AssumptionLivenessReport,
+    LivenessScenario,
+    OperationalBurden,
+    RecoveryPath,
+)
+from audit_core.phases.p2_threat_modeling.assumption_liveness_analysis import (
+    PHASE,
+    _SCENARIO_GENERATORS,
+    _classify_dependency,
+    _classify_detectability,
+    _classify_impact,
+    _classify_recoverability,
+    _render_markdown,
+    _validate_input,
+    analyze_assumption_liveness,
+    build_ledger,
+    compute_risk_summary,
+    import_assumptions_from_artifacts,
+)
+
+
+# ── Fixtures ─────────────────────────────────────────────────────────
+
+
+@pytest.fixture()
+def verified_input():
+    """All assumptions verified — healthy protocol."""
+    return AssumptionLivenessInput(
+        manualAssumptions=["Oracle price feed updated every 60 seconds"],
+        environmentAssumptions=["Gas price stays below 500 gwei"],
+        configDependencies=["Config threshold set to 100"],
+        externalActorAssumptions=["Relayer submits messages within 10 minutes"],
+        timingAssumptions=["Deadline of 24 hours for claim"],
+        feeAssumptions=["Executor bounty covers gas cost"],
+        protocol="test-protocol",
+        annotations={
+            "A-001:status": "verified",
+            "A-002:status": "verified",
+            "A-003:status": "verified",
+            "A-004:status": "verified",
+            "A-005:status": "verified",
+            "A-006:status": "verified",
+        },
+    )
+
+
+@pytest.fixture()
+def permissionless_recovery_input():
+    """Assumption violated but permissionless recovery exists."""
+    return AssumptionLivenessInput(
+        environmentAssumptions=[
+            "Receiver clears pending inbound messages promptly",
+        ],
+    )
+
+
+@pytest.fixture()
+def privileged_recovery_input():
+    """Assumption violated with privileged recovery only."""
+    return AssumptionLivenessInput(
+        externalActorAssumptions=[
+            "DVN verifier quorum of 3-of-5 is always available",
+        ],
+    )
+
+
+@pytest.fixture()
+def stale_archive_input():
+    """Stale / archived / restoration case."""
+    return AssumptionLivenessInput(
+        timingAssumptions=[
+            "Historical state is archived but restorable from snapshot",
+        ],
+    )
+
+
+@pytest.fixture()
+def mitigated_input():
+    """False-positive control: weird condition fully mitigated."""
+    return AssumptionLivenessInput(
+        environmentAssumptions=[
+            "Block time remains approximately 12 seconds",
+        ],
+        annotations={
+            "Block time remains approximately 12 seconds:status": "verified",
+        },
+    )
+
+
+@pytest.fixture()
+def full_input():
+    """Rich input with assumptions from many sources."""
+    return AssumptionLivenessInput(
+        manualAssumptions=[
+            "Oracle price feed is always fresh",
+            "Protocol admin is available 24/7",
+        ],
+        environmentAssumptions=[
+            "Gas price stays below 500 gwei",
+            "Block time remains ~12 seconds",
+        ],
+        configDependencies=[
+            "Config threshold cannot be changed mid-flight",
+            "Quorum parameter is 3-of-5 signers",
+        ],
+        externalActorAssumptions=[
+            "Executor relays messages within 10 minutes",
+            "DVN verifier quorum always available",
+        ],
+        timingAssumptions=[
+            "Message expiry is 7 days",
+            "Archived state restorable from snapshot",
+        ],
+        feeAssumptions=[
+            "Executor bounty ≥ 2x gas cost at current gas price",
+            "Gas estimation captures full callback cost",
+        ],
+        protocol="layerzero",
+    )
+
+
+@pytest.fixture()
+def stale_price_input():
+    """Input triggering the stale-price-feed scenario."""
+    return AssumptionLivenessInput(
+        externalActorAssumptions=[
+            "Chainlink price feed updated every heartbeat interval",
+        ],
+    )
+
+
+@pytest.fixture()
+def config_midflight_input():
+    """Input triggering config-change-midflight."""
+    return AssumptionLivenessInput(
+        configDependencies=[
+            "Config parameter cannot change while operations are in-flight",
+        ],
+    )
+
+
+@pytest.fixture()
+def executor_input():
+    """Input triggering mispriced-executor."""
+    return AssumptionLivenessInput(
+        feeAssumptions=[
+            "Executor bounty covers gas cost plus margin",
+        ],
+    )
+
+
+@pytest.fixture()
+def simulation_input():
+    """Input triggering simulation-footprint-omission."""
+    return AssumptionLivenessInput(
+        feeAssumptions=[
+            "Gas estimation captures full simulation footprint",
+        ],
+    )
+
+
+@pytest.fixture()
+def quorum_input():
+    """Input triggering quorum-change-pending-jobs."""
+    return AssumptionLivenessInput(
+        configDependencies=[
+            "Quorum threshold does not change while jobs are pending",
+        ],
+    )
+
+
+@pytest.fixture()
+def no_traffic_input():
+    """Input triggering no-traffic-extended."""
+    return AssumptionLivenessInput(
+        timingAssumptions=[
+            "Protocol sees regular traffic activity every hour",
+        ],
+    )
+
+
+# ── Model defaults ──────────────────────────────────────────────────
+
+
+class TestModels:
+    def test_recovery_path_defaults(self):
+        rp = RecoveryPath()
+        assert rp.permissionless is False
+        assert rp.steps == []
+
+    def test_operational_burden_defaults(self):
+        ob = OperationalBurden()
+        assert ob.operatorActions == []
+        assert ob.requiresGovernance is False
+
+    def test_ledger_row_defaults(self):
+        r = AssumptionLedgerRow()
+        assert r.status == "unverified"
+        assert r.permissionlessRecovery is False
+
+    def test_liveness_scenario_defaults(self):
+        s = LivenessScenario()
+        assert s.severity == "medium"
+        assert s.triggeringAssumptions == []
+
+    def test_input_defaults(self):
+        i = AssumptionLivenessInput()
+        assert i.manualAssumptions == []
+        assert i.annotations == {}
+
+    def test_report_to_dict(self):
+        r = AssumptionLivenessReport()
+        d = r.to_dict()
+        assert "ledger" in d
+        assert "scenarios" in d
+
+    def test_report_json_roundtrip(self):
+        r = AssumptionLivenessReport(riskSummary="test-risk")
+        s = json.dumps(r.to_dict())
+        d = json.loads(s)
+        assert d["riskSummary"] == "test-risk"
+
+
+# ── Phase constant ───────────────────────────────────────────────────
+
+
+class TestPhase:
+    def test_phase_value(self):
+        assert PHASE == "2.9"
+
+
+# ── Classification helpers ───────────────────────────────────────────
+
+
+class TestClassification:
+    def test_dependency_environment(self):
+        assert _classify_dependency("Gas price fluctuates") == "environment"
+
+    def test_dependency_config(self):
+        assert _classify_dependency("Config parameter changes") == "config"
+
+    def test_dependency_external_actor(self):
+        assert _classify_dependency("Oracle provides fresh data") == "external-actor"
+
+    def test_dependency_timing(self):
+        assert _classify_dependency("Deadline expires after 24h") == "timing"
+
+    def test_dependency_fee(self):
+        assert _classify_dependency("Fee is paid by sender") == "fee"
+
+    def test_dependency_unknown(self):
+        assert _classify_dependency("Something vague") == "unknown"
+
+    def test_impact_liveness(self):
+        assert _classify_impact("Protocol halts and is stuck") == "liveness-failure"
+
+    def test_impact_operational(self):
+        assert _classify_impact("Requires manual operator intervention") == "operational-friction"
+
+    def test_impact_ux(self):
+        assert _classify_impact("Users experience delays") == "ux-degradation"
+
+    def test_impact_exploit(self):
+        assert _classify_impact("Attacker can drain funds") == "exploitability"
+
+    def test_detectability_observable(self):
+        assert _classify_detectability("Emit event on failure") == "observable"
+
+    def test_detectability_hard(self):
+        assert _classify_detectability("Silent gradual accumulation") == "hard-to-detect"
+
+    def test_detectability_moderate(self):
+        assert _classify_detectability("Something happens") == "moderate"
+
+    def test_recoverability_irrecoverable(self):
+        assert _classify_recoverability("Permanent loss") == "irrecoverable"
+
+    def test_recoverability_privileged(self):
+        assert _classify_recoverability("Admin must intervene") == "privileged-recovery"
+
+    def test_recoverability_permissionless(self):
+        assert _classify_recoverability("Auto-retry mechanism") == "permissionless-recovery"
+
+    def test_recoverability_uncertain(self):
+        assert _classify_recoverability("Unknown outcome") == "uncertain"
+
+
+# ── Ledger builder ───────────────────────────────────────────────────
+
+
+class TestLedgerBuilder:
+    def test_builds_rows(self, verified_input):
+        ledger = build_ledger(verified_input)
+        assert len(ledger) == 6
+
+    def test_ids_sequential(self, verified_input):
+        ledger = build_ledger(verified_input)
+        ids = [r.id for r in ledger]
+        assert ids == ["A-001", "A-002", "A-003", "A-004", "A-005", "A-006"]
+
+    def test_source_labels(self, verified_input):
+        ledger = build_ledger(verified_input)
+        sources = {r.source for r in ledger}
+        assert "manual" in sources
+        assert "environment" in sources
+        assert "config" in sources
+
+    def test_status_from_annotation(self, verified_input):
+        ledger = build_ledger(verified_input)
+        for r in ledger:
+            assert r.status == "verified"
+
+    def test_empty_statements_skipped(self):
+        inp = AssumptionLivenessInput(manualAssumptions=["valid", "", "  "])
+        ledger = build_ledger(inp)
+        assert len(ledger) == 1
+
+    def test_owner_inferred(self, full_input):
+        ledger = build_ledger(full_input)
+        owners = {r.owner for r in ledger}
+        assert len(owners) >= 2
+
+    def test_dependency_type_assigned(self, full_input):
+        ledger = build_ledger(full_input)
+        types = {r.dependencyType for r in ledger}
+        assert len(types) >= 3
+
+    def test_what_breaks_populated(self, full_input):
+        ledger = build_ledger(full_input)
+        for r in ledger:
+            assert r.whatBreaksIfFalse
+
+    def test_who_pays_populated(self, full_input):
+        ledger = build_ledger(full_input)
+        for r in ledger:
+            assert r.whoPaysRecoveryCost
+
+
+# ── All assumptions verified ─────────────────────────────────────────
+
+
+class TestVerifiedAssumptions:
+    def test_all_verified_status(self, verified_input):
+        report = analyze_assumption_liveness(verified_input)
+        for r in report.ledger:
+            assert r.status == "verified"
+
+    def test_produces_scenarios(self, verified_input):
+        report = analyze_assumption_liveness(verified_input)
+        assert len(report.scenarios) >= 1
+
+    def test_risk_summary(self, verified_input):
+        report = analyze_assumption_liveness(verified_input)
+        assert report.riskSummary
+
+
+# ── Permissionless recovery ──────────────────────────────────────────
+
+
+class TestPermissionlessRecovery:
+    def test_receiver_never_clears(self, permissionless_recovery_input):
+        report = analyze_assumption_liveness(permissionless_recovery_input)
+        ids = {s.id for s in report.scenarios}
+        assert "receiver-never-clears" in ids
+
+    def test_recovery_is_permissionless(self, permissionless_recovery_input):
+        report = analyze_assumption_liveness(permissionless_recovery_input)
+        sc = [s for s in report.scenarios if s.id == "receiver-never-clears"]
+        assert sc[0].recoveryPath.permissionless is True
+
+
+# ── Privileged recovery only ─────────────────────────────────────────
+
+
+class TestPrivilegedRecovery:
+    def test_partial_verifier(self, privileged_recovery_input):
+        report = analyze_assumption_liveness(privileged_recovery_input)
+        ids = {s.id for s in report.scenarios}
+        assert "partial-verifier-participation" in ids
+
+    def test_recovery_requires_role(self, privileged_recovery_input):
+        report = analyze_assumption_liveness(privileged_recovery_input)
+        sc = [s for s in report.scenarios if s.id == "partial-verifier-participation"]
+        assert sc[0].recoveryPath.permissionless is False
+        assert sc[0].recoveryPath.requiredRole
+
+    def test_requires_governance(self, privileged_recovery_input):
+        report = analyze_assumption_liveness(privileged_recovery_input)
+        sc = [s for s in report.scenarios if s.id == "partial-verifier-participation"]
+        assert sc[0].operationalBurden.requiresGovernance is True
+
+
+# ── Stale / archived / restoration case ──────────────────────────────
+
+
+class TestStaleArchive:
+    def test_archived_scenario_detected(self, stale_archive_input):
+        report = analyze_assumption_liveness(stale_archive_input)
+        ids = {s.id for s in report.scenarios}
+        assert "archived-restorable-state" in ids
+
+    def test_restoration_cost_high(self, stale_archive_input):
+        report = analyze_assumption_liveness(stale_archive_input)
+        sc = [s for s in report.scenarios if s.id == "archived-restorable-state"]
+        assert "high" in sc[0].recoveryPath.estimatedCost.lower()
+
+
+# ── False-positive control (mitigated) ───────────────────────────────
+
+
+class TestFalsePositiveControl:
+    def test_verified_assumption_still_in_ledger(self, mitigated_input):
+        """Verified assumption is recorded but status reflects verified."""
+        report = analyze_assumption_liveness(mitigated_input)
+        assert len(report.ledger) == 1
+        assert report.ledger[0].status == "verified"
+
+    def test_no_critical_scenarios_for_verified(self, mitigated_input):
+        """No critical/high scenarios for a simple verified env assumption."""
+        report = analyze_assumption_liveness(mitigated_input)
+        critical = [s for s in report.scenarios if s.severity in ("critical", "high")]
+        assert len(critical) == 0
+
+
+# ── Specific scenario generators ─────────────────────────────────────
+
+
+class TestScenarioGenerators:
+    def test_generator_count(self):
+        assert len(_SCENARIO_GENERATORS) >= 10
+
+    def test_stale_price_feed(self, stale_price_input):
+        report = analyze_assumption_liveness(stale_price_input)
+        ids = {s.id for s in report.scenarios}
+        assert "stale-price-feed" in ids
+
+    def test_stale_price_critical(self, stale_price_input):
+        report = analyze_assumption_liveness(stale_price_input)
+        sc = [s for s in report.scenarios if s.id == "stale-price-feed"]
+        assert sc[0].severity == "critical"
+
+    def test_config_midflight(self, config_midflight_input):
+        report = analyze_assumption_liveness(config_midflight_input)
+        ids = {s.id for s in report.scenarios}
+        assert "config-change-midflight" in ids
+
+    def test_mispriced_executor(self, executor_input):
+        report = analyze_assumption_liveness(executor_input)
+        ids = {s.id for s in report.scenarios}
+        assert "mispriced-executor" in ids
+
+    def test_simulation_footprint(self, simulation_input):
+        report = analyze_assumption_liveness(simulation_input)
+        ids = {s.id for s in report.scenarios}
+        assert "simulation-footprint-omission" in ids
+
+    def test_quorum_change_pending(self, quorum_input):
+        report = analyze_assumption_liveness(quorum_input)
+        ids = {s.id for s in report.scenarios}
+        assert "quorum-change-pending-jobs" in ids
+
+    def test_no_traffic(self, no_traffic_input):
+        report = analyze_assumption_liveness(no_traffic_input)
+        ids = {s.id for s in report.scenarios}
+        assert "no-traffic-extended" in ids
+
+
+# ── Scenario properties ─────────────────────────────────────────────
+
+
+class TestScenarioProperties:
+    def test_all_have_triggering_assumptions(self, full_input):
+        report = analyze_assumption_liveness(full_input)
+        for sc in report.scenarios:
+            assert sc.triggeringAssumptions
+
+    def test_all_have_symptoms(self, full_input):
+        report = analyze_assumption_liveness(full_input)
+        for sc in report.scenarios:
+            assert sc.symptoms
+
+    def test_all_have_impact_class(self, full_input):
+        report = analyze_assumption_liveness(full_input)
+        for sc in report.scenarios:
+            assert sc.impactClass
+
+    def test_all_have_recovery_path(self, full_input):
+        report = analyze_assumption_liveness(full_input)
+        for sc in report.scenarios:
+            assert sc.recoveryPath.description
+
+    def test_all_have_recommended_tests(self, full_input):
+        report = analyze_assumption_liveness(full_input)
+        for sc in report.scenarios:
+            assert sc.recommendedTests
+
+    def test_all_have_mitigation(self, full_input):
+        report = analyze_assumption_liveness(full_input)
+        for sc in report.scenarios:
+            assert sc.mitigationNote
+
+    def test_all_have_monitoring_hooks(self, full_input):
+        report = analyze_assumption_liveness(full_input)
+        for sc in report.scenarios:
+            assert sc.operationalBurden.monitoringHooks
+
+
+# ── Impact class separation ──────────────────────────────────────────
+
+
+class TestImpactClassSeparation:
+    def test_multiple_impact_classes(self, full_input):
+        report = analyze_assumption_liveness(full_input)
+        classes = {s.impactClass for s in report.scenarios}
+        assert len(classes) >= 2
+
+    def test_liveness_vs_operational(self, full_input):
+        report = analyze_assumption_liveness(full_input)
+        classes = {s.impactClass for s in report.scenarios}
+        assert "liveness-failure" in classes
+        assert "operational-friction" in classes
+
+    def test_exploitability_separate(self, stale_price_input):
+        report = analyze_assumption_liveness(stale_price_input)
+        sc = [s for s in report.scenarios if s.id == "stale-price-feed"]
+        assert sc[0].impactClass == "exploitability"
+
+
+# ── Risk scoring ─────────────────────────────────────────────────────
+
+
+class TestRiskScoring:
+    def test_no_scenarios_low(self):
+        s = compute_risk_summary([], [])
+        assert "low" in s
+
+    def test_critical_scenario(self):
+        s = compute_risk_summary(
+            [LivenessScenario(severity="critical")], [])
+        assert "critical" in s
+
+    def test_high_scenario(self):
+        s = compute_risk_summary(
+            [LivenessScenario(severity="high")], [])
+        assert "high" in s
+
+    def test_contradicted_noted(self):
+        s = compute_risk_summary(
+            [LivenessScenario(severity="medium")],
+            [AssumptionLedgerRow(status="contradicted")],
+        )
+        assert "contradicted" in s
+
+    def test_privileged_only_noted(self):
+        s = compute_risk_summary(
+            [LivenessScenario(
+                severity="high",
+                recoveryPath=RecoveryPath(permissionless=False),
+            )],
+            [],
+        )
+        assert "privileged" in s
+
+
+# ── Assumption status mechanism ──────────────────────────────────────
+
+
+class TestAssumptionStatus:
+    def test_default_unverified(self):
+        inp = AssumptionLivenessInput(manualAssumptions=["Some assumption"])
+        report = analyze_assumption_liveness(inp)
+        assert report.ledger[0].status == "unverified"
+
+    def test_verified_via_annotation(self):
+        inp = AssumptionLivenessInput(
+            manualAssumptions=["Some assumption"],
+            annotations={"A-001:status": "verified"},
+        )
+        report = analyze_assumption_liveness(inp)
+        assert report.ledger[0].status == "verified"
+
+    def test_contradicted_via_annotation(self):
+        inp = AssumptionLivenessInput(
+            manualAssumptions=["Some assumption"],
+            annotations={"A-001:status": "contradicted"},
+        )
+        report = analyze_assumption_liveness(inp)
+        assert report.ledger[0].status == "contradicted"
+
+    def test_status_by_statement_key(self):
+        inp = AssumptionLivenessInput(
+            manualAssumptions=["Unique statement"],
+            annotations={"Unique statement:status": "verified"},
+        )
+        report = analyze_assumption_liveness(inp)
+        assert report.ledger[0].status == "verified"
+
+
+# ── Validation ───────────────────────────────────────────────────────
+
+
+class TestValidation:
+    def test_empty_input_error(self):
+        inp = AssumptionLivenessInput()
+        errs = _validate_input(inp)
+        assert any("No assumptions" in e for e in errs)
+
+    def test_duplicate_assumption_error(self):
+        inp = AssumptionLivenessInput(
+            manualAssumptions=["Same thing", "Same thing"],
+        )
+        errs = _validate_input(inp)
+        assert any("Duplicate" in e for e in errs)
+
+    def test_valid_input_no_errors(self, verified_input):
+        errs = _validate_input(verified_input)
+        assert errs == []
+
+
+# ── Prior-phase import ───────────────────────────────────────────────
+
+
+class TestPriorPhaseImport:
+    def test_import_assumptions_list(self, tmp_path):
+        art = tmp_path / "phase1.json"
+        art.write_text(json.dumps({"assumptions": ["A1", "A2"]}))
+        result = import_assumptions_from_artifacts([str(art)])
+        assert result == ["A1", "A2"]
+
+    def test_import_environment_notes(self, tmp_path):
+        art = tmp_path / "phase1.json"
+        art.write_text(json.dumps({"environmentNotes": ["E1"]}))
+        result = import_assumptions_from_artifacts([str(art)])
+        assert result == ["E1"]
+
+    def test_import_string_value(self, tmp_path):
+        art = tmp_path / "phase1.json"
+        art.write_text(json.dumps({"assumption": "single"}))
+        result = import_assumptions_from_artifacts([str(art)])
+        assert result == ["single"]
+
+    def test_missing_file_skipped(self, tmp_path):
+        result = import_assumptions_from_artifacts([str(tmp_path / "nope.json")])
+        assert result == []
+
+    def test_invalid_json_skipped(self, tmp_path):
+        art = tmp_path / "bad.json"
+        art.write_text("not json{{{")
+        result = import_assumptions_from_artifacts([str(art)])
+        assert result == []
+
+    def test_integration_with_analyze(self, tmp_path):
+        """Prior artifacts are imported into the analysis."""
+        art = tmp_path / "prior.json"
+        art.write_text(json.dumps({
+            "assumptions": ["Executor relayer is always online"],
+        }))
+        inp = AssumptionLivenessInput(
+            priorPhaseArtifacts=[str(art)],
+        )
+        report = analyze_assumption_liveness(inp)
+        statements = [r.statement for r in report.ledger]
+        assert "Executor relayer is always online" in statements
+
+
+# ── Markdown rendering ───────────────────────────────────────────────
+
+
+class TestMarkdownRendering:
+    def test_header(self, verified_input):
+        report = analyze_assumption_liveness(verified_input)
+        md = _render_markdown(report)
+        assert "# Assumption Liveness Analysis" in md
+
+    def test_ledger_table(self, verified_input):
+        report = analyze_assumption_liveness(verified_input)
+        md = _render_markdown(report)
+        assert "## Assumption Ledger" in md
+        assert "A-001" in md
+
+    def test_scenario_matrix(self, full_input):
+        report = analyze_assumption_liveness(full_input)
+        md = _render_markdown(report)
+        assert "## Weird-Condition Scenario Matrix" in md
+
+    def test_highest_friction(self, full_input):
+        report = analyze_assumption_liveness(full_input)
+        md = _render_markdown(report)
+        assert "## Highest-Friction Recoveries" in md
+
+    def test_permission_map(self, full_input):
+        report = analyze_assumption_liveness(full_input)
+        md = _render_markdown(report)
+        assert "## Permissionless vs Privileged Recovery Map" in md
+
+    def test_pain_points(self, full_input):
+        report = analyze_assumption_liveness(full_input)
+        md = _render_markdown(report)
+        assert "## Likely Operational Pain Points" in md
+
+    def test_risk_summary_in_md(self, verified_input):
+        report = analyze_assumption_liveness(verified_input)
+        md = _render_markdown(report)
+        assert "**Risk summary:**" in md
+
+    def test_no_scenarios_message(self):
+        report = AssumptionLivenessReport()
+        md = _render_markdown(report)
+        assert "No weird-condition scenarios detected" in md
+
+    def test_validation_errors_shown(self):
+        report = AssumptionLivenessReport(validationErrors=["bad input"])
+        md = _render_markdown(report)
+        assert "## Validation Errors" in md
+        assert "bad input" in md
+
+
+# ── Output artefacts ─────────────────────────────────────────────────
+
+
+class TestOutputArtefacts:
+    def test_saves_json(self, tmp_path, verified_input):
+        analyze_assumption_liveness(verified_input, output_dir=tmp_path)
+        assert (tmp_path / "assumption-liveness.json").exists()
+
+    def test_saves_md(self, tmp_path, verified_input):
+        analyze_assumption_liveness(verified_input, output_dir=tmp_path)
+        assert (tmp_path / "assumption-liveness.md").exists()
+
+    def test_json_parseable(self, tmp_path, verified_input):
+        analyze_assumption_liveness(verified_input, output_dir=tmp_path)
+        data = json.loads((tmp_path / "assumption-liveness.json").read_text())
+        assert "ledger" in data
+        assert "scenarios" in data
+
+    def test_report_json_serialisable(self, full_input):
+        report = analyze_assumption_liveness(full_input)
+        s = json.dumps(report.to_dict())
+        assert '"ledger"' in s
+        assert '"scenarios"' in s
+
+
+# ── Empty / partial inputs ───────────────────────────────────────────
+
+
+class TestPartialInputs:
+    def test_empty_input_no_crash(self):
+        report = analyze_assumption_liveness(AssumptionLivenessInput())
+        assert report.riskSummary
+
+    def test_single_assumption(self):
+        inp = AssumptionLivenessInput(
+            manualAssumptions=["Oracle is always fresh"],
+        )
+        report = analyze_assumption_liveness(inp)
+        assert len(report.ledger) == 1
+
+    def test_fee_only(self):
+        inp = AssumptionLivenessInput(
+            feeAssumptions=["Gas estimation is accurate"],
+        )
+        report = analyze_assumption_liveness(inp)
+        assert len(report.ledger) == 1
+
+
+# ── Full-featured analysis ───────────────────────────────────────────
+
+
+class TestFullFeatured:
+    def test_many_scenarios(self, full_input):
+        report = analyze_assumption_liveness(full_input)
+        assert len(report.scenarios) >= 6
+
+    def test_many_ledger_rows(self, full_input):
+        report = analyze_assumption_liveness(full_input)
+        assert len(report.ledger) == 12
+
+    def test_permissionless_and_privileged(self, full_input):
+        report = analyze_assumption_liveness(full_input)
+        perm = [s for s in report.scenarios if s.recoveryPath.permissionless]
+        priv = [s for s in report.scenarios if not s.recoveryPath.permissionless]
+        assert perm
+        assert priv
+
+    def test_multiple_categories(self, full_input):
+        report = analyze_assumption_liveness(full_input)
+        cats = {s.category for s in report.scenarios}
+        assert len(cats) >= 4
+
+    def test_all_scenarios_have_category(self, full_input):
+        report = analyze_assumption_liveness(full_input)
+        for sc in report.scenarios:
+            assert sc.category
+
+    def test_all_recovery_paths_have_steps(self, full_input):
+        report = analyze_assumption_liveness(full_input)
+        for sc in report.scenarios:
+            assert sc.recoveryPath.steps
+
+    def test_operator_burden_present(self, full_input):
+        report = analyze_assumption_liveness(full_input)
+        for sc in report.scenarios:
+            ob = sc.operationalBurden
+            assert ob.operatorActions or ob.userActions
+
+
+# ── Expensive recovery scenario ──────────────────────────────────────
+
+
+class TestExpensiveRecovery:
+    def test_expensive_detected(self):
+        """Privileged recovery on liveness-critical assumption."""
+        inp = AssumptionLivenessInput(
+            externalActorAssumptions=[
+                "Admin must manually restart the protocol if halted",
+            ],
+        )
+        report = analyze_assumption_liveness(inp)
+        ids = {s.id for s in report.scenarios}
+        assert "expensive-recovery-path" in ids
+
+    def test_expensive_privileged(self):
+        inp = AssumptionLivenessInput(
+            externalActorAssumptions=[
+                "Admin must manually restart the protocol if halted",
+            ],
+        )
+        report = analyze_assumption_liveness(inp)
+        sc = [s for s in report.scenarios if s.id == "expensive-recovery-path"]
+        assert sc[0].recoveryPath.permissionless is False

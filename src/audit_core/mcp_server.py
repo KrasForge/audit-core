@@ -18,7 +18,8 @@ import json
 from dataclasses import asdict
 from pathlib import Path
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import Context, FastMCP
+from pydantic import AnyUrl
 
 mcp = FastMCP(
     "audit-core",
@@ -53,7 +54,7 @@ def _upstream(output_dir: Path, phase_dir: str, name: str) -> dict:
     return _load_json_file(output_dir / phase_dir / name)
 
 
-def _write_and_return(path: Path, data: dict) -> dict:
+async def _write_and_return(path: Path, data: dict, ctx: Context | None = None) -> dict:
     from audit_core.render import render as _render_md
 
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -61,6 +62,14 @@ def _write_and_return(path: Path, data: dict) -> dict:
     md = _render_md(path.name, data)
     if md:
         path.with_suffix(".md").write_text(md + "\n")
+    # Notify subscribed clients that this artifact changed.
+    if ctx is not None:
+        try:
+            await ctx.session.send_resource_updated(
+                AnyUrl(f"audit://{path.name}"),
+            )
+        except Exception:
+            pass  # no active subscription — safe to ignore
     return data
 
 
@@ -68,10 +77,11 @@ def _write_and_return(path: Path, data: dict) -> dict:
 
 
 @mcp.tool()
-def scope_recon(
+async def scope_recon(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 0.1 — Auto-populate scope.json from a repository.
 
@@ -82,14 +92,15 @@ def scope_recon(
     r, o = _resolve(repo, output_dir)
     p0 = o / "p0_scoping"
     result = run_scope_recon(r, output_dir=p0, skip_tools=skip_tools)
-    return _write_and_return(p0 / "scope.json", result.to_dict())
+    return await _write_and_return(p0 / "scope.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
-def provenance_check(
+async def provenance_check(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 0.2 — Verify commit, submodules, vendored deps, build reproducibility."""
     from audit_core.phases.p0_scoping.provenance_check import run_provenance_check
@@ -98,17 +109,41 @@ def provenance_check(
     p0 = o / "p0_scoping"
     scope = _upstream(o, "p0_scoping", "scope.json")
     result = run_provenance_check(r, scope, output_dir=p0, skip_tools=skip_tools)
-    return _write_and_return(p0 / "provenance.json", result.to_dict())
+    return await _write_and_return(p0 / "provenance.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
+async def target_profile(
+    repo: str,
+    output_dir: str | None = None,
+    protocol_type: str = "",
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 0.3 — Build target-profile.json from repo analysis and scope.json.
+
+    Auto-detects protocol type, maps to priority attacker objectives,
+    and pre-fills selection criteria.
+    """
+    from audit_core.phases.p0_scoping.target_profile import run_target_profile
+
+    r, o = _resolve(repo, output_dir)
+    p0 = o / "p0_scoping"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    result = run_target_profile(
+        r, scope, protocol_type=protocol_type, output_dir=p0,
+    )
+    return await _write_and_return(p0 / "target-profile.json", result.to_dict(), ctx)
 
 
 # ── Phase 1 Tools ──────────────────────────────────────────────────────
 
 
 @mcp.tool()
-def environment_setup(
+async def environment_setup(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 1.1 — Detect compiler, build system, test framework, run build + tests."""
     from audit_core.phases.p1_fingerprinting.environment_setup import (
@@ -123,14 +158,15 @@ def environment_setup(
         r, scope, provenance, output_dir=p1,
         skip_tests=skip_tools, skip_coverage=skip_tools,
     )
-    return _write_and_return(p1 / "environment.json", result.to_dict())
+    return await _write_and_return(p1 / "environment.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
-def surface_scan(
+async def surface_scan(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 1.2.1 — Protocol category, scope, ERCs, nSLOC, inheritance."""
     from audit_core.phases.p1_fingerprinting.surface_scan import run_surface_scan
@@ -140,14 +176,15 @@ def surface_scan(
     scope = _upstream(o, "p0_scoping", "scope.json")
     env = _upstream(o, "p1_fingerprinting", "environment.json")
     result = run_surface_scan(r, scope, env, output_dir=p1, skip_tools=skip_tools)
-    return _write_and_return(p1 / "fingerprint.json", result.to_dict())
+    return await _write_and_return(p1 / "fingerprint.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
-def control_plane_scan(
+async def control_plane_scan(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 1.2.2 — Privileged roles, auth model, access control patterns."""
     from audit_core.phases.p1_fingerprinting.control_plane_scan import (
@@ -162,14 +199,15 @@ def control_plane_scan(
     result = run_control_plane_scan(
         r, scope, fp, env, output_dir=p1, skip_tools=skip_tools,
     )
-    return _write_and_return(p1 / "actors.json", result.to_dict())
+    return await _write_and_return(p1 / "actors.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
-def value_flow_scan(
+async def value_flow_scan(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 1.2.3 — Token surface, custody, fees, MEV exposure."""
     from audit_core.phases.p1_fingerprinting.value_flow_scan import (
@@ -184,14 +222,15 @@ def value_flow_scan(
     result = run_value_flow_scan(
         r, scope, fp, env, output_dir=p1, skip_tools=skip_tools,
     )
-    return _write_and_return(p1 / "value-flow.json", result.to_dict())
+    return await _write_and_return(p1 / "value-flow.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
-def dependency_scan(
+async def dependency_scan(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 1.2.4 — External dependencies, lifecycle risks, coverage gaps."""
     from audit_core.phases.p1_fingerprinting.dependency_scan import (
@@ -208,14 +247,15 @@ def dependency_scan(
     )
     existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     existing_fp["dependencies"] = [asdict(d) for d in result]
-    return _write_and_return(p1 / "fingerprint.json", existing_fp)
+    return await _write_and_return(p1 / "fingerprint.json", existing_fp, ctx)
 
 
 @mcp.tool()
-def test_scan(
+async def test_scan(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 1.2.5 — Existing test suite analysis, coverage baseline."""
     from audit_core.phases.p1_fingerprinting.test_scan import run_test_scan
@@ -228,15 +268,16 @@ def test_scan(
     result = run_test_scan(r, scope, fp, env, output_dir=p1, skip_tools=skip_tools)
     existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     existing_fp["testScan"] = asdict(result)
-    return _write_and_return(p1 / "fingerprint.json", existing_fp)
+    return await _write_and_return(p1 / "fingerprint.json", existing_fp, ctx)
 
 
 @mcp.tool()
-def doc_recon(
+async def doc_recon(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
     llm: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 1.6 — Previous audits, related exploits, spec-drift, git history."""
     from audit_core.phases.p1_fingerprinting.doc_recon import run_doc_recon
@@ -246,14 +287,15 @@ def doc_recon(
     scope = _upstream(o, "p0_scoping", "scope.json")
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     result = run_doc_recon(r, scope, fp, output_dir=p1, skip_tools=skip_tools, llm=llm)
-    return _write_and_return(p1 / "recon.json", result.to_dict())
+    return await _write_and_return(p1 / "recon.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
-def metadata_fingerprint(
+async def metadata_fingerprint(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 1.3.1 — Compiler metadata fingerprinting per contract."""
     from audit_core.phases.p1_fingerprinting.metadata_fingerprint import (
@@ -267,18 +309,20 @@ def metadata_fingerprint(
     result = run_metadata_fingerprint(r, scope, env, output_dir=p1, skip_tools=skip_tools)
     existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     existing_fp["metadataFingerprints"] = [asdict(f) for f in result]
-    return _write_and_return(p1 / "fingerprint.json", existing_fp)
+    return await _write_and_return(p1 / "fingerprint.json", existing_fp, ctx)
 
 
 @mcp.tool()
-def selector_fingerprint(
+async def selector_fingerprint(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 1.3.2 — Function selector collision & shadow detection."""
     from audit_core.phases.p1_fingerprinting.selector_fingerprint import (
         run_selector_fingerprint,
+        scan_erc_compliance_diff,
     )
 
     r, o = _resolve(repo, output_dir)
@@ -289,14 +333,18 @@ def selector_fingerprint(
     result = run_selector_fingerprint(r, scope, fp, env, output_dir=p1, skip_tools=skip_tools)
     existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     existing_fp["selectorFingerprints"] = [asdict(f) for f in result]
-    return _write_and_return(p1 / "fingerprint.json", existing_fp)
+    existing_fp["ercComplianceDiff"] = [
+        asdict(d) for d in scan_erc_compliance_diff(r, existing_fp)
+    ]
+    return await _write_and_return(p1 / "fingerprint.json", existing_fp, ctx)
 
 
 @mcp.tool()
-def abi_fingerprint(
+async def abi_fingerprint(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 1.3.3 — ABI-level fingerprinting for known vulnerability patterns."""
     from audit_core.phases.p1_fingerprinting.abi_fingerprint import (
@@ -311,14 +359,15 @@ def abi_fingerprint(
     result = run_abi_fingerprint(r, scope, fp, env, output_dir=p1, skip_tools=skip_tools)
     existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     existing_fp["abiFingerprints"] = [asdict(f) for f in result]
-    return _write_and_return(p1 / "fingerprint.json", existing_fp)
+    return await _write_and_return(p1 / "fingerprint.json", existing_fp, ctx)
 
 
 @mcp.tool()
-def structural_fingerprint(
+async def structural_fingerprint(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 1.3.4 — AST structural fingerprinting for code similarity."""
     from audit_core.phases.p1_fingerprinting.structural_fingerprint import (
@@ -333,14 +382,15 @@ def structural_fingerprint(
     result = run_structural_fingerprint(r, scope, fp, env, output_dir=p1, skip_tools=skip_tools)
     existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     existing_fp["structuralFingerprints"] = [asdict(f) for f in result]
-    return _write_and_return(p1 / "fingerprint.json", existing_fp)
+    return await _write_and_return(p1 / "fingerprint.json", existing_fp, ctx)
 
 
 @mcp.tool()
-def similarity_fingerprint(
+async def similarity_fingerprint(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 1.3.5 — Cross-contract similarity detection."""
     from audit_core.phases.p1_fingerprinting.similarity_fingerprint import (
@@ -355,13 +405,14 @@ def similarity_fingerprint(
     result = run_similarity_fingerprint(r, scope, fp, env, output_dir=p1, skip_tools=skip_tools)
     existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     existing_fp["similarityFingerprints"] = [asdict(f) for f in result]
-    return _write_and_return(p1 / "fingerprint.json", existing_fp)
+    return await _write_and_return(p1 / "fingerprint.json", existing_fp, ctx)
 
 
 @mcp.tool()
-def fingerprinting_questions(
+async def fingerprinting_questions(
     repo: str,
     output_dir: str | None = None,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 1.4 — Attack surface questions: lifecycle, timing, encoding, invariants."""
     from audit_core.phases.p1_fingerprinting.fingerprinting_questions import (
@@ -375,14 +426,15 @@ def fingerprinting_questions(
     actors = _upstream(o, "p1_fingerprinting", "actors.json")
     vf = _upstream(o, "p1_fingerprinting", "value-flow.json")
     result = run_fingerprinting_questions(r, scope, fp, actors, vf, output_dir=p1)
-    return _write_and_return(p1 / "attack-surface.json", result.to_dict())
+    return await _write_and_return(p1 / "attack-surface.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
-def forge_coverage(
+async def forge_coverage(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 1.5.1 — Forge test coverage analysis."""
     from audit_core.phases.p1_fingerprinting.forge_coverage import (
@@ -398,14 +450,15 @@ def forge_coverage(
     result = run_forge_coverage(r, scope, fp, atk, actors, output_dir=p1, skip_tools=skip_tools)
     existing_atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
     existing_atk["testCoverage"] = asdict(result)
-    return _write_and_return(p1 / "attack-surface.json", existing_atk)
+    return await _write_and_return(p1 / "attack-surface.json", existing_atk, ctx)
 
 
 @mcp.tool()
-def hardhat_coverage(
+async def hardhat_coverage(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 1.5.2 — Hardhat test coverage analysis."""
     from audit_core.phases.p1_fingerprinting.hardhat_coverage import (
@@ -421,14 +474,15 @@ def hardhat_coverage(
     result = run_hardhat_coverage(r, scope, fp, atk, actors, output_dir=p1, skip_tools=skip_tools)
     existing_atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
     existing_atk["testCoverage"] = asdict(result)
-    return _write_and_return(p1 / "attack-surface.json", existing_atk)
+    return await _write_and_return(p1 / "attack-surface.json", existing_atk, ctx)
 
 
 @mcp.tool()
-def source_level_arch_viz(
+async def source_level_arch_viz(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 1.7.1 — Call graphs, inheritance graphs, sequence diagrams."""
     from audit_core.phases.p1_fingerprinting.source_level_arch_viz import (
@@ -442,14 +496,15 @@ def source_level_arch_viz(
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     viz = _upstream(o, "p1_fingerprinting", "visualizations.json")
     result = run_source_level_arch_viz(r, scope, env, fp, viz, output_dir=p1, skip_tools=skip_tools)
-    return _write_and_return(p1 / "visualizations.json", result.to_dict())
+    return await _write_and_return(p1 / "visualizations.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
-def storage_layout_viz(
+async def storage_layout_viz(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 1.7.2 — Storage layout extraction and upgrade baseline."""
     from audit_core.phases.p1_fingerprinting.storage_layout_viz import (
@@ -463,14 +518,69 @@ def storage_layout_viz(
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     viz = _upstream(o, "p1_fingerprinting", "visualizations.json")
     result = run_storage_layout_viz(r, scope, env, fp, viz, output_dir=p1, skip_tools=skip_tools)
-    return _write_and_return(p1 / "visualizations.json", result.to_dict())
+    return await _write_and_return(p1 / "visualizations.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
-def bytecode_arch_viz(
+async def storage_layout_diff(
+    repo: str,
+    base_layout_json: str,
+    head_layout_json: str,
+    base_commit: str = "",
+    head_commit: str = "",
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 1.7.2 extension — Diff two storage layout JSONs for upgrade safety.
+
+    Pass the JSON output of ``forge inspect <Contract> storageLayout``
+    (or solc ``--storage-layout``) for both a base and head revision.
+    """
+    import json as _json
+
+    from audit_core.phases.p1_fingerprinting.storage_layout_viz import (
+        diff_storage_layouts,
+    )
+
+    base = _json.loads(base_layout_json)
+    head = _json.loads(head_layout_json)
+    r, o = _resolve(repo, output_dir)
+    p1 = o / "p1_fingerprinting"
+    result = diff_storage_layouts(base, head, base_commit, head_commit)
+    return await _write_and_return(
+        p1 / "storage-layout-diff.json", result.to_dict(), ctx,
+    )
+
+
+@mcp.tool()
+async def erc_compliance(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 1 extension — ERC compliance matrix.
+
+    Scans Solidity sources for known ERC standard compliance issues
+    (ERC-4626 rounding, ERC-2612 replay, ERC-4337 validation, ERC-1155 batch).
+    """
+    from audit_core.phases.p1_fingerprinting.erc_compliance import (
+        run_erc_compliance,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p1 = o / "p1_fingerprinting"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    result = run_erc_compliance(r, scope, fp, output_dir=p1)
+    return await _write_and_return(p1 / "erc-compliance.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
+async def bytecode_arch_viz(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 1.7.3 — Bytecode-level CFGs and decompilation."""
     from audit_core.phases.p1_fingerprinting.bytecode_arch_viz import (
@@ -483,13 +593,14 @@ def bytecode_arch_viz(
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     viz = _upstream(o, "p1_fingerprinting", "visualizations.json")
     result = run_bytecode_arch_viz(r, scope, fp, viz, output_dir=p1, skip_tools=skip_tools)
-    return _write_and_return(p1 / "visualizations.json", result.to_dict())
+    return await _write_and_return(p1 / "visualizations.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
-def graph_analysis(
+async def graph_analysis(
     repo: str,
     output_dir: str | None = None,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 1.7.5 — Parse visualization graphs, extract structural facts, cross-reference."""
     from audit_core.phases.p1_fingerprinting.graph_analysis import run_graph_analysis
@@ -503,18 +614,94 @@ def graph_analysis(
     attack_surface = _upstream(o, "p1_fingerprinting", "attack-surface.json")
     value_flow = _upstream(o, "p1_fingerprinting", "value-flow.json")
     result = run_graph_analysis(
-        viz, scope, fp, actors, attack_surface, value_flow, output_dir=p1,
+        viz, scope, fp, actors, attack_surface, value_flow,
+        repo=r, output_dir=p1,
     )
-    return _write_and_return(p1 / "graph-analysis.json", result.to_dict())
+    return await _write_and_return(p1 / "graph-analysis.json", result.to_dict(), ctx)
+
+
+# ── Composability Detector Tools ───────────────────────────────────────
+
+
+@mcp.tool()
+async def return_value_assumptions(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 1.2.6 — Detect unchecked/mishandled external-call return values.
+
+    Flags discarded ERC-20 returns, manipulation-sensitive oracle values used
+    in arithmetic, and control-flow decisions based on external state.
+    """
+    from audit_core.phases.p1_fingerprinting.composability_detectors import (
+        run_return_value_assumptions,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p1 = o / "p1_fingerprinting"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    result = run_return_value_assumptions(r, scope, output_dir=p1)
+    return await _write_and_return(
+        p1 / "composability-assumptions.json", result, ctx,
+    )
+
+
+@mcp.tool()
+async def token_compatibility_matrix(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 1.2.6 — Per-function token weird-behaviour compatibility matrix.
+
+    Checks each value-moving function (deposit, withdraw, swap, …) against
+    7 token properties: fee-on-transfer, rebasing, ERC-777 callback,
+    zero-decimals, no-return transfer, pausable, blocklist.
+    """
+    from audit_core.phases.p1_fingerprinting.composability_detectors import (
+        run_token_compatibility_matrix,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p1 = o / "p1_fingerprinting"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    result = run_token_compatibility_matrix(r, scope, output_dir=p1)
+    return await _write_and_return(p1 / "token-compatibility.json", result, ctx)
+
+
+@mcp.tool()
+async def read_only_reentrancy(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 1.7.6 — Read-only reentrancy surface map.
+
+    Identifies view/pure functions returning stale state during a callback
+    window — the pattern behind Curve, Balancer, and Euler exploits.
+    """
+    from audit_core.phases.p1_fingerprinting.composability_detectors import (
+        run_read_only_reentrancy_scan,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p1 = o / "p1_fingerprinting"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    result = run_read_only_reentrancy_scan(r, scope, output_dir=p1)
+    return await _write_and_return(
+        p1 / "read-only-reentrancy.json", result, ctx,
+    )
 
 
 # ── Phase 2 Tools ──────────────────────────────────────────────────────
 
 
 @mcp.tool()
-def trust_boundaries(
+async def trust_boundaries(
     repo: str,
     output_dir: str | None = None,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 2.1.1 — Trust boundaries: external calls, privilege, oracles, assembly."""
     from audit_core.phases.p2_threat_modeling.trust_boundaries import (
@@ -530,15 +717,16 @@ def trust_boundaries(
     result = run_trust_boundaries(r, actors, fp, atk, tm, output_dir=p2)
     out = tm.copy()
     out.update(result.to_dict())
-    return _write_and_return(p2 / "threat-model.json", out)
+    return await _write_and_return(p2 / "threat-model.json", out, ctx)
 
 
 @mcp.tool()
-def threat_tooling(
+async def threat_tooling(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
     llm: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 2.1.4 — Threat tooling: risk clusters, hypotheses, attack trees.
 
@@ -556,15 +744,16 @@ def threat_tooling(
     result = run_threat_tooling(r, scope, tm, output_dir=p2, skip_tools=skip_tools, fingerprint=fp, llm=llm)
     out = tm.copy()
     out.update(result.to_dict())
-    return _write_and_return(p2 / "threat-model.json", out)
+    return await _write_and_return(p2 / "threat-model.json", out, ctx)
 
 
 @mcp.tool()
-def spec_reconstruction(
+async def spec_reconstruction(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
     llm: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 2.3 — Spec reconstruction: invariants, flow specs from code + docs.
 
@@ -587,16 +776,17 @@ def spec_reconstruction(
     # Write threat-model.json
     out = tm.copy()
     out.update(tm_result.to_dict())
-    _write_and_return(p2 / "threat-model.json", out)
+    await _write_and_return(p2 / "threat-model.json", out, ctx)
     # Write and return invariants.json
-    return _write_and_return(p2 / "invariants.json", inv_result.to_dict())
+    return await _write_and_return(p2 / "invariants.json", inv_result.to_dict(), ctx)
 
 
 @mcp.tool()
-def review_planning(
+async def review_planning(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 2.2 — Review planning: lane assignments, sub-phase ordering."""
     from audit_core.phases.p2_threat_modeling.review_planning import (
@@ -614,13 +804,14 @@ def review_planning(
     )
     out = tm.copy()
     out.update(result.to_dict())
-    return _write_and_return(p2 / "threat-model.json", out)
+    return await _write_and_return(p2 / "threat-model.json", out, ctx)
 
 
 @mcp.tool()
-def boundary_analysis(
+async def boundary_analysis(
     repo: str,
     output_dir: str | None = None,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 2.1.2 — Boundary analysis: cross-boundary trust paths and risk surfaces."""
     from audit_core.phases.p2_threat_modeling.boundary_analysis import (
@@ -630,21 +821,21 @@ def boundary_analysis(
     r, o = _resolve(repo, output_dir)
     p2 = o / "p2_threat_modeling"
     actors = _upstream(o, "p1_fingerprinting", "actors.json")
-    fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
     vf = _upstream(o, "p1_fingerprinting", "value-flow.json")
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
     result = run_boundary_analysis(r, tm, actors, vf, atk, tm, output_dir=p2)
     out = tm.copy()
     out.update(result.to_dict())
-    return _write_and_return(p2 / "threat-model.json", out)
+    return await _write_and_return(p2 / "threat-model.json", out, ctx)
 
 
 @mcp.tool()
-def environment_audit(
+async def environment_audit(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 2.1.3 — Environment audit: deployment config, compiler, and infra risks."""
     from audit_core.phases.p2_threat_modeling.environment_audit import (
@@ -665,13 +856,14 @@ def environment_audit(
     )
     out = tm.copy()
     out.update(result.to_dict())
-    return _write_and_return(p2 / "threat-model.json", out)
+    return await _write_and_return(p2 / "threat-model.json", out, ctx)
 
 
 @mcp.tool()
-def threat_outputs(
+async def threat_outputs(
     repo: str,
     output_dir: str | None = None,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 2.4 — Threat outputs: final threat-model consolidation."""
     from audit_core.phases.p2_threat_modeling.threat_outputs import (
@@ -683,21 +875,305 @@ def threat_outputs(
     actors = _upstream(o, "p1_fingerprinting", "actors.json")
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
     vf = _upstream(o, "p1_fingerprinting", "value-flow.json")
-    result = run_threat_outputs(r, actors, tm, output_dir=p2, value_flow=vf)
+    sm = _upstream(o, "p2_threat_modeling", "state-machine-analysis.json")
+    result = run_threat_outputs(r, actors, tm, output_dir=p2, value_flow=vf, state_machine=sm)
     out = tm.copy()
     out.update(result.to_dict())
-    return _write_and_return(p2 / "threat-model.json", out)
+    return await _write_and_return(p2 / "threat-model.json", out, ctx)
+
+
+@mcp.tool()
+async def vm_semantic_diff(
+    repo: str,
+    source_chain: str,
+    dest_chain: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 2.5 — VM semantic diff: detect boundary-condition mismatches between chains."""
+    from audit_core.phases.p2_threat_modeling.vm_semantic_diff import (
+        build_vm_semantic_diff_from_names,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p2 = o / "p2_threat_modeling"
+    result = build_vm_semantic_diff_from_names(
+        source_chain, dest_chain, output_dir=p2,
+    )
+    return await _write_and_return(p2 / "vm-semantic-diff.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
+async def state_machine_analysis(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 2.11 — State machine analysis: extract state enums, transitions, guards, and detect lifecycle risks."""
+    from audit_core.phases.p2_threat_modeling.state_machine_analysis import (
+        run_state_machine_analysis,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p2 = o / "p2_threat_modeling"
+    ga = _upstream(o, "p1_fingerprinting", "graph-analysis.json")
+    result = run_state_machine_analysis(r, graph_analysis=ga, output_dir=p2)
+    return await _write_and_return(
+        p2 / "state-machine-analysis.json", result.to_dict(), ctx,
+    )
+
+
+@mcp.tool()
+async def message_lifecycle_analysis(
+    repo: str,
+    protocol: str = "",
+    source_chain: str = "",
+    dest_chain: str = "",
+    nonce_semantics: str = "",
+    guid_semantics: str = "",
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 2.6 — Message lifecycle analysis: replay, ordering, and duplication edge cases."""
+    from audit_core.models import ChannelDescriptor, MessageLifecycleInput
+    from audit_core.phases.p2_threat_modeling.message_lifecycle_analysis import (
+        analyze_message_lifecycle,
+    )
+    from audit_core.phases.p2_threat_modeling.cross_chain_code_scan import (
+        build_message_input_from_scan,
+        scan_cross_chain_code,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p2 = o / "p2_threat_modeling"
+
+    # Auto-scan the repo for cross-chain patterns
+    ga = _upstream(o, "p1_fingerprinting", "graph-analysis.json")
+    scan_report = scan_cross_chain_code(r, graph_analysis=ga)
+    scanned_inp = build_message_input_from_scan(
+        scan_report,
+        protocol=protocol,
+        source_chain=source_chain,
+        dest_chain=dest_chain,
+    )
+    # User-provided values override auto-detected ones
+    inp = MessageLifecycleInput(
+        channel=ChannelDescriptor(
+            protocol=protocol or scanned_inp.channel.protocol,
+            sourceChain=source_chain or scanned_inp.channel.sourceChain,
+            destChain=dest_chain or scanned_inp.channel.destChain,
+        ),
+        nonceSemantics=nonce_semantics or scanned_inp.nonceSemantics,
+        guidSemantics=guid_semantics or scanned_inp.guidSemantics,
+        payloadHashSemantics=scanned_inp.payloadHashSemantics,
+    )
+    result = analyze_message_lifecycle(inp, output_dir=p2)
+    out = result.to_dict()
+    out["codeScan"] = scan_report.to_dict()
+    return await _write_and_return(p2 / "message-lifecycle.json", out, ctx)
+
+
+@mcp.tool()
+async def config_interaction_analysis(
+    repo: str,
+    protocol: str = "",
+    source_chain: str = "",
+    dest_chain: str = "",
+    eras: str = "",
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 2.7 — Config interaction analysis: config surfaces, precedence, era transitions, in-flight safety."""
+    from audit_core.models import ConfigInteractionInput
+    from audit_core.phases.p2_threat_modeling.config_interaction_analysis import (
+        analyze_config_interactions,
+    )
+    from audit_core.phases.p2_threat_modeling.cross_chain_code_scan import (
+        build_config_input_from_scan,
+        scan_cross_chain_code,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p2 = o / "p2_threat_modeling"
+    era_list = [e.strip() for e in eras.split(",") if e.strip()] if eras else []
+
+    # Auto-scan the repo for config surfaces
+    ga = _upstream(o, "p1_fingerprinting", "graph-analysis.json")
+    scan_report = scan_cross_chain_code(r, graph_analysis=ga)
+    scanned_inp = build_config_input_from_scan(
+        scan_report,
+        protocol=protocol,
+        source_chain=source_chain,
+        dest_chain=dest_chain,
+        eras=era_list or None,
+    )
+    # Merge: user-provided surfaces + auto-detected
+    inp = ConfigInteractionInput(
+        surfaces=scanned_inp.surfaces,
+        protocol=protocol or scanned_inp.protocol,
+        sourceChain=source_chain or scanned_inp.sourceChain,
+        destChain=dest_chain or scanned_inp.destChain,
+        eras=era_list or scanned_inp.eras,
+    )
+    result = analyze_config_interactions(inp, output_dir=p2)
+    out = result.to_dict()
+    out["codeScan"] = scan_report.to_dict()
+    return await _write_and_return(p2 / "config-interactions.json", out, ctx)
+
+
+@mcp.tool()
+async def oapp_integration_misuse_analysis(
+    repo: str,
+    protocol: str = "",
+    compose_hook: bool = False,
+    message_inspector: bool = False,
+    ordered_nonce: bool = False,
+    trusted_peer: bool = False,
+    delegate_config: bool = False,
+    refund_handling: bool = False,
+    decimal_conversion: bool = False,
+    retry_mechanism: bool = False,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 2.8 — OApp integration misuse: hostile OApp scenarios, assumption checks, harness ideas."""
+    from audit_core.models import OAppIntegrationInput
+    from audit_core.phases.p2_threat_modeling.oapp_integration_misuse_analysis import (
+        analyze_oapp_integration_misuse,
+    )
+    from audit_core.phases.p2_threat_modeling.cross_chain_code_scan import (
+        build_oapp_input_from_scan,
+        scan_cross_chain_code,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p2 = o / "p2_threat_modeling"
+
+    # Auto-scan the repo for OApp feature flags
+    ga = _upstream(o, "p1_fingerprinting", "graph-analysis.json")
+    scan_report = scan_cross_chain_code(r, graph_analysis=ga)
+    scanned_inp = build_oapp_input_from_scan(scan_report, protocol=protocol)
+    # User-provided flags override (True wins over auto-detected False)
+    inp = OAppIntegrationInput(
+        protocol=protocol or scanned_inp.protocol,
+        hasComposeHook=compose_hook or scanned_inp.hasComposeHook,
+        hasMessageInspector=message_inspector or scanned_inp.hasMessageInspector,
+        hasOrderedNonce=ordered_nonce or scanned_inp.hasOrderedNonce,
+        hasTrustedPeerMapping=trusted_peer or scanned_inp.hasTrustedPeerMapping,
+        hasDelegateConfig=delegate_config or scanned_inp.hasDelegateConfig,
+        hasRefundHandling=refund_handling or scanned_inp.hasRefundHandling,
+        hasDecimalConversion=decimal_conversion or scanned_inp.hasDecimalConversion,
+        hasRetryMechanism=retry_mechanism or scanned_inp.hasRetryMechanism,
+    )
+    result = analyze_oapp_integration_misuse(inp, output_dir=p2)
+    out = result.to_dict()
+    out["codeScan"] = scan_report.to_dict()
+    return await _write_and_return(p2 / "oapp-integration-misuse.json", out, ctx)
+
+
+@mcp.tool()
+async def cross_chain_code_scan(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 2.x — Cross-chain code scan: patterns, config surfaces, OApp features, and bug candidates."""
+    from audit_core.phases.p2_threat_modeling.cross_chain_code_scan import (
+        scan_cross_chain_code,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p2 = o / "p2_threat_modeling"
+    ga = _upstream(o, "p1_fingerprinting", "graph-analysis.json")
+    report = scan_cross_chain_code(r, graph_analysis=ga)
+    return await _write_and_return(p2 / "cross-chain-code-scan.json", report.to_dict(), ctx)
+
+
+@mcp.tool()
+async def assumption_liveness_analysis(
+    repo: str,
+    protocol: str = "",
+    manual_assumptions: str = "",
+    environment_assumptions: str = "",
+    config_dependencies: str = "",
+    external_actor_assumptions: str = "",
+    timing_assumptions: str = "",
+    fee_assumptions: str = "",
+    prior_artifacts: str = "",
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 2.9 — Assumption liveness: weird-condition scenarios, operational failures, recovery friction."""
+    from audit_core.models import AssumptionLivenessInput
+    from audit_core.phases.p2_threat_modeling.assumption_liveness_analysis import (
+        analyze_assumption_liveness,
+    )
+
+    def _split(val: str) -> list[str]:
+        if not val:
+            return []
+        return [s.strip() for s in val.split(";") if s.strip()]
+
+    r, o = _resolve(repo, output_dir)
+    p2 = o / "p2_threat_modeling"
+    inp = AssumptionLivenessInput(
+        protocol=protocol,
+        manualAssumptions=_split(manual_assumptions),
+        environmentAssumptions=_split(environment_assumptions),
+        configDependencies=_split(config_dependencies),
+        externalActorAssumptions=_split(external_actor_assumptions),
+        timingAssumptions=_split(timing_assumptions),
+        feeAssumptions=_split(fee_assumptions),
+        priorPhaseArtifacts=_split(prior_artifacts),
+    )
+    result = analyze_assumption_liveness(inp, output_dir=p2)
+    return await _write_and_return(p2 / "assumption-liveness.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
+async def scenario_harness_generator(
+    repo: str,
+    protocol: str = "",
+    framework: str = "",
+    prior_artifacts: str = "",
+    focus_categories: str = "",
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 2.10 — Scenario harness generator: create test harnesses from prior threat-modeling artifacts."""
+    from audit_core.models import ScenarioHarnessInput
+    from audit_core.phases.p2_threat_modeling.scenario_harness_generator import (
+        generate_scenario_harnesses,
+    )
+
+    def _split(val: str) -> list[str]:
+        if not val:
+            return []
+        return [s.strip() for s in val.split(";") if s.strip()]
+
+    r, o = _resolve(repo, output_dir)
+    p2 = o / "p2_threat_modeling"
+    cats = [c.strip() for c in focus_categories.split(",") if c.strip()] if focus_categories else []
+    inp = ScenarioHarnessInput(
+        protocol=protocol,
+        framework=framework,
+        priorArtifacts=_split(prior_artifacts),
+        focusCategories=cats,
+    )
+    result = generate_scenario_harnesses(inp, output_dir=p2)
+    return await _write_and_return(p2 / "scenario-harnesses.json", result.to_dict(), ctx)
 
 
 # ── Phase 3 Tools ──────────────────────────────────────────────────────
 
 
 @mcp.tool()
-def standard_static_analyzers(
+async def standard_static_analyzers(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
     llm: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 3.1 — Static analysis: standard analyzers + custom patterns + bytecode + visualization.
 
@@ -750,16 +1226,17 @@ def standard_static_analyzers(
     viz = run_viz_arch_extraction(
         r, scope, existing_viz, output_dir=p3, skip_tools=skip_tools,
     )
-    _write_and_return(p3 / "visualizations.json", viz.to_dict())
+    await _write_and_return(p3 / "visualizations.json", viz.to_dict(), ctx)
 
-    return _write_and_return(p3 / "static-analysis.json", result.to_dict())
+    return await _write_and_return(p3 / "static-analysis.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
-def triage_workflow(
+async def triage_workflow(
     repo: str,
     output_dir: str | None = None,
     llm: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 3.2 — Full triage pipeline: workflow → cross-ref → FP classification → output.
 
@@ -807,14 +1284,47 @@ def triage_workflow(
     # 3.2.4 — Triage output (validate, stats, summary report)
     triage_result = run_triage_output(triage_dict, output_dir=p3)
 
-    return _write_and_return(p3 / "triage.json", triage_result.to_dict())
+    return await _write_and_return(p3 / "triage.json", triage_result.to_dict(), ctx)
 
 
 @mcp.tool()
-def coverage_analysis(
+async def known_exploit_matching(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 3.2 extension — Match pipeline artifacts against known historical DeFi exploits.
+
+    Cross-references attack surface, triage, composability, and value-flow
+    artifacts against a curated database of exploit patterns (Euler, Curve,
+    Nomad, Wormhole, etc.).
+    """
+    from audit_core.phases.p3_automated_triage.known_exploit_matcher import (
+        run_known_exploit_matching,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p3 = o / "p3_automated_triage"
+    triage = _upstream(o, "p3_automated_triage", "triage.json")
+    atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
+    comp = _upstream(o, "p1_fingerprinting", "composability-assumptions.json")
+    vf = _upstream(o, "p1_fingerprinting", "value-flow.json")
+    ga = _upstream(o, "p1_fingerprinting", "graph-analysis.json")
+    result = run_known_exploit_matching(
+        triage, atk, composability=comp, value_flow=vf,
+        graph_analysis_data=ga, output_dir=p3,
+    )
+    return await _write_and_return(
+        p3 / "known-exploit-matches.json", result.to_dict(), ctx,
+    )
+
+
+@mcp.tool()
+async def coverage_analysis(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 3.3 — Coverage analysis: line/branch/function coverage gaps."""
     from audit_core.phases.p3_automated_triage.coverage_analysis import (
@@ -826,17 +1336,19 @@ def coverage_analysis(
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
     result = run_coverage_analysis(r, fp, atk, output_dir=p3, skip_tools=skip_tools)
-    return _write_and_return(p3 / "coverage-analysis.json", result)
+    return await _write_and_return(p3 / "coverage-analysis.json", result, ctx)
 
 
 # ── Phase 4A Tool ──────────────────────────────────────────────────────
 
 
 @mcp.tool()
-def review_prep(
+async def review_prep(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    fingerprint: dict | None = None,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 4A — Automated review prep: transfer sites, auth surface, CVEs, upgrade checks, gas patterns."""
     from audit_core.phases.p4_manual_review.automated_review_prep import (
@@ -845,17 +1357,21 @@ def review_prep(
 
     r, o = _resolve(repo, output_dir)
     p4 = o / "p4_manual_review"
-    result = run_automated_review_prep(r, output_dir=p4, skip_tools=skip_tools)
-    return _write_and_return(p4 / "review-prep.json", result.to_dict())
+    fp = fingerprint or _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    ga = _upstream(o, "p1_fingerprinting", "graph-analysis.json")
+    result = run_automated_review_prep(r, output_dir=p4, skip_tools=skip_tools, fingerprint=fp, graph_analysis=ga)
+    return await _write_and_return(p4 / "review-prep.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
-def review_workspace(
+async def review_workspace(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    fingerprint: dict | None = None,
+    ctx: Context | None = None,
 ) -> dict:
-    """Phase 4B — Semi-automated review: accounting equations, diff targets, MEV surface, fuzz scaffolds."""
+    """Phase 4B — Semi-automated review: accounting equations, diff targets, MEV surface, fuzz scaffolds, cross-contract accounting."""
     from audit_core.phases.p4_manual_review.semi_automated_review import (
         run_semi_automated_review,
     )
@@ -872,6 +1388,9 @@ def review_workspace(
     tri = _upstream(o, "p3_automated_triage", "triage.json")
     act = _upstream(o, "p1_fingerprinting", "actors.json")
     cov = _upstream(o, "p3_automated_triage", "coverage-analysis.json")
+    ga = _upstream(o, "p1_fingerprinting", "graph-analysis.json")
+    cs = _upstream(o, "p2_threat_modeling", "cross-chain-code-scan.json")
+    fp = fingerprint or _upstream(o, "p1_fingerprinting", "fingerprint.json")
     result = run_semi_automated_review(
         r,
         review_prep=rp,
@@ -884,20 +1403,182 @@ def review_workspace(
         triage=tri,
         actors=act,
         coverage_analysis=cov,
+        graph_analysis=ga,
         output_dir=p4,
         skip_tools=skip_tools,
+        fingerprint=fp,
+        code_scan=cs,
     )
-    return _write_and_return(p4 / "review-workspace.json", result.to_dict())
+    return await _write_and_return(p4 / "review-workspace.json", result.to_dict(), ctx)
+
+
+# ── Phase 4C Tools (Human-in-the-Loop Findings Collection) ────────────
+
+
+@mcp.tool()
+async def add_finding(
+    repo: str,
+    title: str,
+    severity: str,
+    description: str,
+    file: str = "",
+    line: int = 0,
+    lane: str = "",
+    status: str = "open",
+    riskCluster: str = "",
+    attackObjective: int = 0,
+    hypothesis: str = "",
+    needsPoc: bool = False,
+    needsFuzz: bool = False,
+    needsFormal: bool = False,
+    finding_id: str = "",
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 4C — Record a manual review finding → findings.json.
+
+    Call this whenever you identify a vulnerability during manual review.
+    Auto-generates an ID (F-001, F-002, …) unless finding_id is provided.
+    """
+    from audit_core.phases.p4_manual_review.manual_findings import (
+        add_finding as _add_finding,
+    )
+
+    _, o = _resolve(repo, output_dir)
+    p4 = o / "p4_manual_review"
+    result = _add_finding(
+        p4,
+        lane=lane,
+        status=status,
+        severity=severity,
+        title=title,
+        file=file,
+        line=line,
+        description=description,
+        riskCluster=riskCluster,
+        attackObjective=attackObjective,
+        hypothesis=hypothesis,
+        needsPoc=needsPoc,
+        needsFuzz=needsFuzz,
+        needsFormal=needsFormal,
+        finding_id=finding_id,
+    )
+    return await _write_and_return(p4 / "findings.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
+async def add_suspicious_site(
+    repo: str,
+    file: str,
+    function: str,
+    reason: str,
+    lane: str = "",
+    severity: str = "",
+    hypothesis: str = "",
+    riskCluster: str = "",
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 4C — Record a suspicious code site → suspicious-sites.json.
+
+    Use when a code location is flagged but not yet a confirmed finding.
+    These feed into Phase 5 fuzz and formal-verification targets.
+    """
+    from audit_core.phases.p4_manual_review.manual_findings import (
+        add_suspicious_site as _add_suspicious_site,
+    )
+
+    _, o = _resolve(repo, output_dir)
+    p4 = o / "p4_manual_review"
+    result = _add_suspicious_site(
+        p4,
+        file=file,
+        function=function,
+        reason=reason,
+        lane=lane,
+        severity=severity,
+        hypothesis=hypothesis,
+        riskCluster=riskCluster,
+    )
+    return await _write_and_return(p4 / "suspicious-sites.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
+async def promote_to_exploit_candidate(
+    repo: str,
+    findingId: str,
+    title: str,
+    severity: str,
+    attackPath: str,
+    lane: str = "",
+    readyForPoc: bool = False,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 4C — Promote a finding to exploit candidate → exploit-candidates.json.
+
+    Marks a finding as ready for Phase 6 PoC construction.
+    """
+    from audit_core.phases.p4_manual_review.manual_findings import (
+        promote_to_exploit_candidate as _promote,
+    )
+
+    _, o = _resolve(repo, output_dir)
+    p4 = o / "p4_manual_review"
+    result = _promote(
+        p4,
+        findingId=findingId,
+        lane=lane,
+        title=title,
+        severity=severity,
+        attackPath=attackPath,
+        readyForPoc=readyForPoc,
+    )
+    return await _write_and_return(p4 / "exploit-candidates.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
+async def add_untested_invariant(
+    repo: str,
+    description: str,
+    category: str = "",
+    source: str = "",
+    invariant_id: str = "",
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 4C — Record an untested invariant → untested-invariants.json.
+
+    Invariants identified during review that were never tested.
+    Hands off to Phase 5 for invariant discovery and fuzzing.
+    """
+    from audit_core.phases.p4_manual_review.manual_findings import (
+        add_untested_invariant as _add_untested,
+    )
+
+    _, o = _resolve(repo, output_dir)
+    p4 = o / "p4_manual_review"
+    result = _add_untested(
+        p4,
+        description=description,
+        category=category,
+        source=source,
+        invariant_id=invariant_id,
+    )
+    return await _write_and_return(
+        p4 / "untested-invariants.json", result.to_dict(), ctx,
+    )
 
 
 # ── Phase 5 Tools ──────────────────────────────────────────────────────
 
 
 @mcp.tool()
-def test_prep(
+async def test_prep(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 5A — Test prep: existing suite analysis, invariant discovery, differential scaffolds."""
     from audit_core.phases.p5_dynamic_analysis.automated_test_prep import (
@@ -912,14 +1593,15 @@ def test_prep(
     result = run_automated_test_prep(
         r, scope, fp, prov, output_dir=p5, skip_tools=skip_tools,
     )
-    return _write_and_return(p5 / "test-prep.json", result.to_dict())
+    return await _write_and_return(p5 / "test-prep.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
-def test_workspace(
+async def test_workspace(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 5B — Test workspace: handler scaffolds, fuzz campaigns, adversarial mocks."""
     from audit_core.phases.p5_dynamic_analysis.semi_automated_testing import (
@@ -937,13 +1619,14 @@ def test_workspace(
         r, fp, tp, inv, tm, findings=findings,
         output_dir=p5, skip_tools=skip_tools,
     )
-    return _write_and_return(p5 / "test-workspace.json", result.to_dict())
+    return await _write_and_return(p5 / "test-workspace.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
-def test_results(
+async def test_results(
     repo: str,
     output_dir: str | None = None,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 5C — Manual dynamic analysis: collect and aggregate test results from all lanes."""
     from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (
@@ -955,23 +1638,26 @@ def test_results(
     tw = _upstream(o, "p5_dynamic_analysis", "test-workspace.json")
     findings = _upstream(o, "p4_manual_review", "findings.json")
     untested = _upstream(o, "p4_manual_review", "untested-invariants.json")
+    fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     result = run_manual_dynamic_analysis(
         r, tw,
         findings=findings or None,
         untested_invariants=untested or None,
+        fingerprint=fp or None,
         output_dir=p5,
     )
-    return _write_and_return(p5 / "test-results.json", result.to_dict())
+    return await _write_and_return(p5 / "test-results.json", result.to_dict(), ctx)
 
 
 # ── Phase 6 Tools ──────────────────────────────────────────────────────
 
 
 @mcp.tool()
-def exploit_prep(
+async def exploit_prep(
     repo: str,
     output_dir: str | None = None,
     llm: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 6A — Exploit prep: candidates with economics templates.
 
@@ -994,14 +1680,15 @@ def exploit_prep(
         r, findings, test_results, actors, tm, scope, atk,
         output_dir=p6, fingerprint=fp, llm=llm,
     )
-    return _write_and_return(p6 / "exploit-prep.json", result.to_dict())
+    return await _write_and_return(p6 / "exploit-prep.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
-def exploit_validation(
+async def exploit_validation(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 6B — Exploit validation: red team checklists, compilation, incentive screens."""
     from audit_core.phases.p6_exploit_development.semi_automated_validation import (
@@ -1016,13 +1703,14 @@ def exploit_validation(
     result = run_semi_automated_validation(
         r, ep, tm, scope, output_dir=p6, skip_tools=skip_tools,
     )
-    return _write_and_return(p6 / "exploit-validation.json", result.to_dict())
+    return await _write_and_return(p6 / "exploit-validation.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
-def validated_findings(
+async def validated_findings(
     repo: str,
     output_dir: str | None = None,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 6C — Validated findings: promote candidates, assemble validated-findings.json."""
     from audit_core.phases.p6_exploit_development.manual_exploit_development import (
@@ -1034,16 +1722,52 @@ def validated_findings(
     ep = _upstream(o, "p6_exploit_development", "exploit-prep.json")
     ev = _upstream(o, "p6_exploit_development", "exploit-validation.json")
     result = run_manual_exploit_development(r, ep, ev, output_dir=p6)
-    return _write_and_return(p6 / "validated-findings.json", result.to_dict())
+    return await _write_and_return(p6 / "validated-findings.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
+async def economic_modeling(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 6D — Economic modeling: profitability, liquidation cascades, governance cost, MEV, token emission.
+
+    Runs five quantitative economic analysis modules plus two tool integrations:
+      6D.1 Attack Profitability Calculator — per-candidate cost/profit vs TVL
+      6D.2 Liquidation Cascade Modeling   — oracle-driven cascade scenarios
+      6D.3 Governance Attack Cost         — quorum acquisition cost vectors
+      6D.4 MEV Extraction Profitability   — sandwich/frontrun/liquidation sizing
+      6D.5 Token Emission Impact          — inflation/dilution/sustainability
+      6D.6 crytic/properties Detection    — ERC-20/721/4626 invariant harnesses
+      6D.7 radCAD Simulation Scaffold     — parameter sweep simulation script
+
+    Writes economic-modeling.json and scaffolds ERC harnesses and radCAD script.
+    Requires exploit-prep.json, value-flow.json, fingerprint.json, threat-model.json, scope.json.
+    """
+    from audit_core.phases.p6_exploit_development.economic_modeling import (
+        run_economic_modeling,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p6 = o / "p6_exploit_development"
+    ep = _upstream(o, "p6_exploit_development", "exploit-prep.json")
+    vf = _upstream(o, "p1_fingerprinting", "value-flow.json")
+    fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    result = run_economic_modeling(r, ep, vf, fp, tm, scope, output_dir=p6)
+    return await _write_and_return(p6 / "economic-modeling.json", result.to_dict(), ctx)
 
 
 # ── Phase 7 Tools ──────────────────────────────────────────────────────
 
 
 @mcp.tool()
-def severity_prep(
+async def severity_prep(
     repo: str,
     output_dir: str | None = None,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 7A — Severity prep: impact pre-fill, confidence scoring, platform rubrics."""
     from audit_core.phases.p7_severity_triage.automated_severity_prep import (
@@ -1059,14 +1783,15 @@ def severity_prep(
     result = run_automated_severity_prep(
         r, vf, test_results, scope, tm, output_dir=p7,
     )
-    return _write_and_return(p7 / "severity-prep.json", result.to_dict())
+    return await _write_and_return(p7 / "severity-prep.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
-def severity_calibration(
+async def severity_calibration(
     repo: str,
     output_dir: str | None = None,
     llm: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 7B — Severity calibration: chain detection, condition annotation, design vs impl."""
     from audit_core.phases.p7_severity_triage.semi_automated_calibration import (
@@ -1082,13 +1807,14 @@ def severity_calibration(
     result = run_semi_automated_calibration(
         r, sp, vf, tm, scope, output_dir=p7, llm=llm,
     )
-    return _write_and_return(p7 / "severity-calibration.json", result.to_dict())
+    return await _write_and_return(p7 / "severity-calibration.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
-def severity_triage(
+async def severity_triage(
     repo: str,
     output_dir: str | None = None,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 7C — Severity triage: final severity judgment → triaged-findings.json."""
     from audit_core.phases.p7_severity_triage.manual_severity_judgment import (
@@ -1105,17 +1831,18 @@ def severity_triage(
     result = run_manual_severity_judgment(
         r, sp, sc, vf, tm, scope, output_dir=p7,
     )
-    return _write_and_return(p7 / "triaged-findings.json", result.to_dict())
+    return await _write_and_return(p7 / "triaged-findings.json", result.to_dict(), ctx)
 
 
 # ── Phase 8 Tool ───────────────────────────────────────────────────────
 
 
 @mcp.tool()
-def report_prep(
+async def report_prep(
     repo: str,
     output_dir: str | None = None,
     llm: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 8A — Report prep: finding IDs, pre-filled write-ups, platform template.
 
@@ -1136,13 +1863,14 @@ def report_prep(
     result = run_automated_report_prep(
         r, triaged, scope, fp, tm, tr, vf, output_dir=p8, llm=llm,
     )
-    return _write_and_return(p8 / "report-prep.json", result.to_dict())
+    return await _write_and_return(p8 / "report-prep.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
-def report_validation(
+async def report_validation(
     repo: str,
     output_dir: str | None = None,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 8B — Report validation: hardening checks, completeness, packaging, compliance, disputes."""
     from audit_core.phases.p8_reporting.semi_automated_report_validation import (
@@ -1158,13 +1886,14 @@ def report_validation(
     result = run_semi_automated_report_validation(
         r, rp, triaged, scope, tm, output_dir=p8,
     )
-    return _write_and_return(p8 / "report-validation.json", result.to_dict())
+    return await _write_and_return(p8 / "report-validation.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
-def report_write(
+async def report_write(
     repo: str,
     output_dir: str | None = None,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 8C — Report writing: exec summary, polished findings, platform format, disputes."""
     from audit_core.phases.p8_reporting.manual_report_writing import (
@@ -1183,20 +1912,21 @@ def report_write(
     result = run_manual_report_writing(
         r, rp, rv, triaged, vf, scope, fp, tm, output_dir=p8,
     )
-    return _write_and_return(p8 / "report.json", result.to_dict())
+    return await _write_and_return(p8 / "report.json", result.to_dict(), ctx)
 
 
 # ── Phase 9 Tool ───────────────────────────────────────────────────────
 
 
 @mcp.tool()
-def remediation_check(
+async def remediation_check(
     repo: str,
     output_dir: str | None = None,
     deployment_info: str | None = None,
     fix_branch: str = "",
     base_branch: str = "",
     skip_tools: bool = False,
+    ctx: Context | None = None,
 ) -> dict:
     """Phase 9A — Remediation verification: fix verification, deployment, operational readiness."""
     from audit_core.phases.p9_remediation.automated_remediation import (
@@ -1223,7 +1953,30 @@ def remediation_check(
         output_dir=p9,
         skip_tools=skip_tools,
     )
-    return _write_and_return(p9 / "remediation.json", result.to_dict())
+    return await _write_and_return(p9 / "remediation.json", result.to_dict(), ctx)
+
+
+# ── Discoverability ────────────────────────────────────────────────────
+
+
+@mcp.tool()
+def list_artifacts() -> dict:
+    """List all pipeline artifacts with their phase, description, URI, and existence status."""
+    root = _get_resource_root()
+    artifacts = []
+    for name, info in _ARTIFACT_MAP.items():
+        phase_dir = info[0]
+        description = info[1]
+        filename = info[2] if len(info) > 2 else name
+        path = root / phase_dir / filename
+        artifacts.append({
+            "artifact": name,
+            "uri": f"audit://{name}",
+            "phase": phase_dir,
+            "description": description,
+            "exists": path.is_file(),
+        })
+    return {"artifacts": artifacts}
 
 
 # ── Resources ──────────────────────────────────────────────────────────
@@ -1239,10 +1992,19 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "recon.json": ("p1_fingerprinting", "Recon: past audits, exploits, spec-drift, git history"),
     "threat-model.json": ("p2_threat_modeling", "Threat model: trust boundaries, risk clusters, hypotheses"),
     "invariants.json": ("p2_threat_modeling", "Invariants: accounting, auth, lifecycle, economic"),
+    "vm-semantic-diff.json": ("p2_threat_modeling", "VM semantic diff: cross-chain mismatch analysis"),
+    "message-lifecycle.json": ("p2_threat_modeling", "Message lifecycle: state machine, replay classes, edge cases"),
+    "config-interactions.json": ("p2_threat_modeling", "Config interactions: surfaces, scenarios, suspicious transitions"),
+    "oapp-integration-misuse.json": ("p2_threat_modeling", "OApp integration misuse: hostile profiles, hook misuse"),
+    "cross-chain-code-scan.json": ("p2_threat_modeling", "Cross-chain code scan: message patterns, bug candidates"),
+    "assumption-liveness.json": ("p2_threat_modeling", "Assumption liveness: ledger, scenarios, status tracking"),
+    "scenario-harnesses.json": ("p2_threat_modeling", "Scenario harnesses: generated test scenarios from threat model"),
+    "state-machine-analysis.json": ("p2_threat_modeling", "State machine analysis: enum-based FSMs, transitions, risks"),
     "static-analysis.json": ("p3_automated_triage", "Static analysis: tool runs and findings"),
     "triage.json": ("p3_automated_triage", "Triage: confirmed, suspicious, dismissed"),
     "coverage-analysis.json": ("p3_automated_triage", "Coverage: line/branch/function gaps"),
     "visualizations.json": ("p1_fingerprinting", "Visualizations: call graphs, inheritance, control flow, decompilations"),
+    "graph-analysis.json": ("p1_fingerprinting", "Graph analysis: call graph, inheritance, dependency metrics"),
     "p3-visualizations.json": ("p3_automated_triage", "Visualizations: CFGs, storage maps, decompilations (Phase 3)", "visualizations.json"),
     "review-prep.json": ("p4_manual_review", "Review prep: transfer sites, auth, CVEs, gas patterns"),
     "review-workspace.json": ("p4_manual_review", "Review workspace: accounting, diff targets, MEV, fuzz scaffolds"),
@@ -1256,6 +2018,7 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "exploit-prep.json": ("p6_exploit_development", "Exploit prep: candidates with economics"),
     "exploit-validation.json": ("p6_exploit_development", "Exploit validation: checklists, incentives"),
     "validated-findings.json": ("p6_exploit_development", "Validated findings: proven/discarded with PoCs and economics"),
+    "economic-modeling.json": ("p6_exploit_development", "Economic modeling: profitability, cascade, governance cost, MEV, emission, ERC properties, radCAD"),
     "severity-prep.json": ("p7_severity_triage", "Severity prep: impact, confidence, rubrics"),
     "severity-calibration.json": ("p7_severity_triage", "Severity calibration: chains, conditions"),
     "triaged-findings.json": ("p7_severity_triage", "Triaged findings: final severity, impact, economics"),
@@ -1303,6 +2066,8 @@ _EXTERNAL_SERVERS: list[dict] = [
         "phases": ["0.2 provenance", "1.6.4 git-history", "9.1 remediation"],
         "feeds": ["provenance.json", "recon.json"],
         "description": "GitHub API: PR diffs, commit history, CI status, file contents.",
+        "rateLimit": {"requests": 5000, "window": "hour"},
+        "fallbacks": ["gitlab"],
     },
     {
         "name": "etherscan",
@@ -1313,6 +2078,8 @@ _EXTERNAL_SERVERS: list[dict] = [
         "phases": ["0.2 provenance", "1.3.1 metadata", "1.3.2 selectors", "6A exploit-prep"],
         "feeds": ["fingerprint.json", "provenance.json"],
         "description": "Etherscan API: verified source, ABI, deployment tx, compiler settings.",
+        "rateLimit": {"requests": 5, "window": "second"},
+        "fallbacks": ["sourcify", "blockscout"],
     },
     {
         "name": "fetch",
@@ -1323,6 +2090,8 @@ _EXTERNAL_SERVERS: list[dict] = [
         "phases": ["1.6.3 spec-drift", "2.3 spec-reconstruction"],
         "feeds": ["recon.json", "threat-model.json", "invariants.json"],
         "description": "Web page fetch: audit reports, whitepapers, docs, governance posts.",
+        "rateLimit": None,
+        "fallbacks": [],
     },
     # Tier 2
     {
@@ -1334,6 +2103,8 @@ _EXTERNAL_SERVERS: list[dict] = [
         "phases": ["1.3.4 structural", "1.2.3 value-flow", "6A exploit-prep", "9.2 deployment"],
         "feeds": ["fingerprint.json", "attack-surface.json"],
         "description": "Direct EVM RPC: eth_getCode, eth_getStorageAt, debug_traceTransaction.",
+        "rateLimit": None,
+        "fallbacks": ["alchemy"],
     },
     {
         "name": "ddg",
@@ -1344,6 +2115,8 @@ _EXTERNAL_SERVERS: list[dict] = [
         "phases": ["1.6.2 ecosystem-recon", "3.2.2 cross-referencing"],
         "feeds": ["recon.json", "threat-model.json"],
         "description": "DuckDuckGo web search: exploit history, CVE lookup, protocol intelligence. Free, no API key.",
+        "rateLimit": None,
+        "fallbacks": [],
     },
     {
         "name": "alchemy",
@@ -1354,6 +2127,24 @@ _EXTERNAL_SERVERS: list[dict] = [
         "phases": ["1.2.3 value-flow", "6A exploit-prep"],
         "feeds": ["value-flow.json", "exploit-prep.json"],
         "description": "Alchemy enhanced RPC: token balances, NFT metadata, trace_call, TVL.",
+        "rateLimit": {"requests": 330, "window": "second"},
+        "fallbacks": ["evm"],
+    },
+    {
+        "name": "tenderly",
+        "tier": 2,
+        "package": "mcp-tenderly",
+        "install": "npx -y mcp-tenderly",
+        "envVars": ["TENDERLY_ACCESS_KEY"],
+        "phases": [
+            "4.1 value-flow", "4.2 accounting", "4.3 authorization",
+            "4.4 external-deps", "4.5 economic-review", "4.12 mev-review",
+            "5.2 fork-testing", "9.2 deployment", "9.3 operational-readiness",
+        ],
+        "feeds": ["attack-surface.json", "findings.json", "remediation.json"],
+        "description": "Tenderly: simulation, debugger, state overrides, Virtual TestNets, alerts. Full-stack tx analysis.",
+        "rateLimit": {"requests": 1500, "window": "minute"},
+        "fallbacks": ["phalcon"],
     },
     # Tier 3
     {
@@ -1365,6 +2156,8 @@ _EXTERNAL_SERVERS: list[dict] = [
         "phases": ["6A exploit economics"],
         "feeds": ["exploit-prep.json", "exploit-validation.json"],
         "description": "Dune Analytics SQL: TVL time series, gas stats, flash loan pool sizes.",
+        "rateLimit": {"requests": 1, "window": "second"},
+        "fallbacks": [],
     },
     {
         "name": "sqlite-kb",
@@ -1375,21 +2168,589 @@ _EXTERNAL_SERVERS: list[dict] = [
         "phases": ["3.2.2 cross-referencing", "7.3 severity-calibration", "9.4 knowledge-capture"],
         "feeds": ["triage.json", "severity-calibration.json"],
         "description": "Local SQLite knowledge base: past findings, exploit patterns, TP/FP rates.",
+        "rateLimit": None,
+        "fallbacks": [],
+    },
+    {
+        "name": "context7",
+        "tier": 3,
+        "package": "@upstash/context7-mcp",
+        "install": "npx -y @upstash/context7-mcp",
+        "envVars": [],
+        "phases": ["2.3 spec-reconstruction", "4.4 external-deps", "4.7 upgradeability", "4.8 async-composition"],
+        "feeds": ["recon.json", "threat-model.json"],
+        "description": "Context7: up-to-date library/framework/SDK docs retrieval. OpenZeppelin, Solmate, LayerZero, Chainlink, etc.",
+        "rateLimit": None,
+        "fallbacks": ["fetch", "ddg"],
+    },
+    # Tier 4 — Extended Coverage
+    {
+        "name": "sourcify",
+        "tier": 4,
+        "package": "mcp-sourcify",
+        "install": "npx -y mcp-sourcify",
+        "envVars": [],
+        "phases": ["0.2 provenance", "1.3.1 metadata", "1.3.5 similarity"],
+        "feeds": ["fingerprint.json", "provenance.json"],
+        "description": "Sourcify verification: exact/partial match, metadata decode, similarity search. 100+ chains.",
+        "rateLimit": None,
+        "fallbacks": ["etherscan", "blockscout"],
+    },
+    {
+        "name": "blockscout",
+        "tier": 4,
+        "package": "mcp-blockscout",
+        "install": "npx -y mcp-blockscout",
+        "envVars": [],
+        "phases": ["0.2 provenance", "1.3.1 metadata", "1.3.5 similarity", "6A exploit-prep"],
+        "feeds": ["fingerprint.json", "environment.json"],
+        "description": "Blockscout explorer: near-match verification, bytecode DB similarity, L2/alt-L1 coverage.",
+        "rateLimit": None,
+        "fallbacks": ["etherscan", "sourcify"],
+    },
+    {
+        "name": "openchain",
+        "tier": 4,
+        "routing": "fetch",
+        "package": None,
+        "install": None,
+        "envVars": [],
+        "phases": ["1.3.2 selectors", "1.3.3 abi", "3.1.3 bytecode-evm"],
+        "feeds": ["fingerprint.json"],
+        "description": "OpenChain signature DB via mcp-fetch: resolve 4-byte selectors and event topics. No install needed.",
+        "rateLimit": None,
+        "fallbacks": ["etherscan"],
+        "fetchEndpoints": [
+            "https://api.openchain.xyz/signature-database/v1/lookup?function={selector}",
+            "https://api.openchain.xyz/signature-database/v1/lookup?event={topic}",
+            "https://api.openchain.xyz/signature-database/v1/lookup?function={selector}&event={topic}",
+        ],
+    },
+    {
+        "name": "defillama",
+        "tier": 4,
+        "routing": "fetch",
+        "package": None,
+        "install": None,
+        "envVars": [],
+        "phases": ["0.1 scoping", "1.6.2 ecosystem-recon", "6A exploit-prep", "7 severity-triage"],
+        "feeds": ["recon.json", "exploit-prep.json", "severity-calibration.json"],
+        "description": "DefiLlama via mcp-fetch: TVL, protocol metadata, chain deployments, yield data. No install needed.",
+        "rateLimit": None,
+        "fallbacks": [],
+        "fetchEndpoints": [
+            "https://api.llama.fi/protocol/{slug}",
+            "https://api.llama.fi/tvl/{slug}",
+            "https://api.llama.fi/protocols",
+            "https://yields.llama.fi/pools",
+            "https://api.llama.fi/v2/chains",
+            "https://stablecoins.llama.fi/stablecoins",
+        ],
+    },
+    {
+        "name": "forta",
+        "tier": 4,
+        "package": "mcp-forta",
+        "install": "npx -y mcp-forta",
+        "envVars": ["FORTA_API_KEY"],
+        "phases": ["3.2.2 cross-referencing", "4.3 authorization", "9.3 operational-readiness"],
+        "feeds": ["triage.json", "static-analysis.json", "recon.json"],
+        "description": "Forta network: historical security alerts, detection bot data, anomaly feeds. GraphQL API.",
+        "rateLimit": None,
+        "fallbacks": [],
+    },
+    {
+        "name": "gitlab",
+        "tier": 4,
+        "package": "mcp-gitlab",
+        "install": "npx -y mcp-gitlab",
+        "envVars": ["GITLAB_PERSONAL_ACCESS_TOKEN"],
+        "phases": ["0.2 provenance", "9.1 remediation"],
+        "feeds": ["provenance.json", "scope.json", "remediation.json"],
+        "description": "GitLab API: repo contents, commit history, MR diffs, CI status. For GitLab-hosted clients.",
+        "rateLimit": {"requests": 2000, "window": "minute"},
+        "fallbacks": ["github"],
+    },
+    {
+        "name": "thegraph",
+        "tier": 4,
+        "package": "mcp-thegraph",
+        "install": "npx -y mcp-thegraph",
+        "envVars": ["THEGRAPH_API_KEY"],
+        "phases": ["4.1 value-flow", "4.2 accounting", "4.5 economic-review", "6A exploit-prep"],
+        "feeds": ["recon.json", "attack-surface.json", "exploit-prep.json"],
+        "description": "The Graph: subgraph queries for protocol-indexed data — historical state, events, entity relationships. GraphQL.",
+        "rateLimit": {"requests": 1000, "window": "minute"},
+        "fallbacks": ["alchemy", "evm"],
+    },
+    {
+        "name": "coingecko",
+        "tier": 4,
+        "routing": "fetch",
+        "package": None,
+        "install": None,
+        "envVars": [],
+        "phases": ["7 severity-triage", "6A exploit-prep", "0.1 scoping"],
+        "feeds": ["severity-calibration.json", "exploit-prep.json", "recon.json"],
+        "description": "CoinGecko via mcp-fetch: token pricing, market cap, volume for severity $ calculations. No install needed.",
+        "rateLimit": {"requests": 30, "window": "minute"},
+        "fallbacks": ["defillama"],
+        "fetchEndpoints": [
+            "https://api.coingecko.com/api/v3/simple/price?ids={id}&vs_currencies=usd",
+            "https://api.coingecko.com/api/v3/coins/{id}",
+            "https://api.coingecko.com/api/v3/coins/{id}/market_chart?vs_currency=usd&days={days}",
+            "https://api.coingecko.com/api/v3/coins/list",
+        ],
+    },
+    # Tier 5 — Domain-Specific Enrichment
+    {
+        "name": "solodit",
+        "tier": 5,
+        "package": "mcp-solodit",
+        "install": "npx -y mcp-solodit",
+        "envVars": [],
+        "phases": ["1.6.1 previous-audits", "3.2.2 cross-referencing", "7.3 severity-calibration"],
+        "feeds": ["recon.json", "threat-model.json", "triage.json", "severity-calibration.json"],
+        "description": "Solodit: search past audit findings by protocol, category, ERC, severity. Pagination + faceted search.",
+        "rateLimit": None,
+        "fallbacks": ["rekt"],
+    },
+    {
+        "name": "safe",
+        "tier": 5,
+        "package": "mcp-safe",
+        "install": "npx -y mcp-safe",
+        "envVars": [],
+        "phases": ["4.3 authorization", "4.4 external-deps", "4.7 upgradeability", "9.2 deployment"],
+        "feeds": ["fingerprint.json", "recon.json", "remediation.json"],
+        "description": "Safe Transaction Service: multisig config, pending txs, execution history, delegates. Per-chain routing.",
+        "rateLimit": None,
+        "fallbacks": [],
+    },
+    {
+        "name": "mev",
+        "tier": 5,
+        "package": "mcp-mev",
+        "install": "npx -y mcp-mev",
+        "envVars": [],
+        "phases": ["4.5 economic-review", "4.12 mev-review", "6A exploit-prep"],
+        "feeds": ["attack-surface.json", "recon.json", "severity-calibration.json"],
+        "description": "MEV analytics (EigenPhi + Zeromev): sandwich/arb history, user harm, unified data model.",
+        "rateLimit": None,
+        "fallbacks": [],
+    },
+    {
+        "name": "defender",
+        "tier": 5,
+        "package": "mcp-defender",
+        "install": "npx -y mcp-defender",
+        "envVars": ["DEFENDER_API_KEY", "DEFENDER_API_SECRET"],
+        "phases": ["4.3 authorization", "4.7 upgradeability", "9.2 deployment", "9.3 operational-readiness"],
+        "feeds": ["fingerprint.json", "recon.json", "remediation.json"],
+        "description": "OZ Defender: monitors, deploys, relayers, actions. JWT auth (key+secret).",
+        "rateLimit": None,
+        "fallbacks": [],
+    },
+    {
+        "name": "phalcon",
+        "tier": 5,
+        "package": "mcp-phalcon",
+        "install": "npx -y mcp-phalcon",
+        "envVars": ["BLOCKSEC_API_KEY"],
+        "phases": ["4.1 value-flow", "4.2 accounting", "5.2 fork-testing", "6A exploit-prep"],
+        "feeds": ["value-flow.json", "attack-surface.json", "exploit-prep.json"],
+        "description": "BlockSec Phalcon: invocation flow, fund flow, balance changes, position-specific simulation.",
+        "rateLimit": None,
+        "fallbacks": ["tenderly"],
+    },
+    {
+        "name": "dedaub",
+        "tier": 5,
+        "package": "mcp-dedaub",
+        "install": "npx -y mcp-dedaub",
+        "envVars": ["DEDAUB_API_KEY"],
+        "phases": ["1.3.1 metadata", "1.3.4 structural", "1.3.5 similarity", "4.3 authorization"],
+        "feeds": ["fingerprint.json", "attack-surface.json"],
+        "description": "Dedaub: hosted decompiler, contract classification, static analysis. For unverified contracts.",
+        "rateLimit": None,
+        "fallbacks": [],
+    },
+    {
+        "name": "immunefi",
+        "tier": 5,
+        "package": "mcp-immunefi",
+        "install": "npx -y mcp-immunefi",
+        "envVars": [],
+        "phases": ["0.3 bounty-selection", "7.3 severity-calibration", "8A report-prep"],
+        "feeds": ["severity-calibration.json", "report-prep.json", "scope.json"],
+        "description": "Immunefi: bug bounty scope, severity rubrics, payout context. Structured program data extraction.",
+        "rateLimit": None,
+        "fallbacks": [],
+    },
+    {
+        "name": "rekt",
+        "tier": 5,
+        "package": "mcp-rekt",
+        "install": "npx -y mcp-rekt",
+        "envVars": [],
+        "phases": ["1.6.2 ecosystem-recon", "2.1 threat-modeling", "6A exploit-prep"],
+        "feeds": ["recon.json", "threat-model.json"],
+        "description": "rekt.news: exploit post-mortems, incident history, attack pattern research. Indexed + cached.",
+        "rateLimit": None,
+        "fallbacks": ["solodit", "ddg"],
+    },
+    {
+        "name": "chainlink",
+        "tier": 5,
+        "routing": "fetch",
+        "package": None,
+        "install": None,
+        "envVars": [],
+        "phases": ["4.4 external-deps", "4.8 async-composition", "9.3 operational-readiness"],
+        "feeds": ["recon.json", "remediation.json", "fingerprint.json"],
+        "description": "Chainlink via mcp-fetch + mcp-evm: Automation health, data feed checks, VRF/CCIP status. No install needed.",
+        "rateLimit": None,
+        "fallbacks": [],
+        "fetchEndpoints": [
+            "https://reference-data-directory.vercel.app/feeds-mainnet.json",
+            "https://reference-data-directory.vercel.app/feeds-ethereum-testnet-sepolia.json",
+            "https://reference-data-directory.vercel.app/feeds-matic-mainnet.json",
+            "https://reference-data-directory.vercel.app/feeds-bsc-mainnet.json",
+            "https://reference-data-directory.vercel.app/feeds-avalanche-mainnet.json",
+            "https://reference-data-directory.vercel.app/feeds-arbitrum-mainnet.json",
+            "https://reference-data-directory.vercel.app/feeds-optimism-mainnet.json",
+        ],
+    },
+    {
+        "name": "stellar",
+        "tier": 5,
+        "package": "mcp-stellar",
+        "install": "npx -y mcp-stellar",
+        "envVars": [],
+        "phases": [
+            "1.3.1 metadata", "1.3.4 structural", "4.1 value-flow",
+            "4.3 authorization", "6A exploit-prep",
+        ],
+        "feeds": ["fingerprint.json", "attack-surface.json", "recon.json"],
+        "description": "Stellar Horizon + Soroban RPC: account/ledger data, contract state, events, invocations. For Soroban audits.",
+        "rateLimit": None,
+        "fallbacks": [],
+    },
+    # Tier 6 — Niche / Conditional
+    # Liquidity & Market Microstructure
+    {
+        "name": "dexscreener",
+        "tier": 6,
+        "routing": "fetch",
+        "package": None,
+        "install": None,
+        "envVars": [],
+        "phases": ["6A exploit-prep", "7 severity-triage"],
+        "feeds": ["exploit-prep.json", "severity-calibration.json"],
+        "description": "DexScreener via mcp-fetch: DEX pair liquidity depth, price impact, volume per pool. No install needed.",
+        "rateLimit": {"requests": 300, "window": "minute"},
+        "fallbacks": ["geckoterminal"],
+        "fetchEndpoints": [
+            "https://api.dexscreener.com/latest/dex/pairs/{chainId}/{pairAddress}",
+            "https://api.dexscreener.com/latest/dex/tokens/{tokenAddress}",
+            "https://api.dexscreener.com/latest/dex/search?q={query}",
+        ],
+    },
+    {
+        "name": "geckoterminal",
+        "tier": 6,
+        "routing": "fetch",
+        "package": None,
+        "install": None,
+        "envVars": [],
+        "phases": ["6A exploit-prep", "7 severity-triage"],
+        "feeds": ["exploit-prep.json", "severity-calibration.json"],
+        "description": "GeckoTerminal via mcp-fetch: on-chain DEX analytics, OHLCV per pool, liquidity timeseries. No install needed.",
+        "rateLimit": {"requests": 30, "window": "minute"},
+        "fallbacks": ["dexscreener"],
+        "fetchEndpoints": [
+            "https://api.geckoterminal.com/api/v2/networks/{network}/pools/{pool_address}",
+            "https://api.geckoterminal.com/api/v2/networks/{network}/tokens/{token_address}",
+            "https://api.geckoterminal.com/api/v2/networks/{network}/pools/{pool_address}/ohlcv/day",
+        ],
+    },
+    # Routing
+    {
+        "name": "1inch",
+        "tier": 6,
+        "package": "mcp-1inch",
+        "install": "npx -y mcp-1inch",
+        "envVars": ["ONEINCH_API_KEY"],
+        "phases": ["6A exploit-prep", "7 severity-triage"],
+        "feeds": ["exploit-prep.json", "severity-calibration.json"],
+        "description": "1inch Routing API: optimal swap routing, slippage estimation for any token/amount. Exploit exit feasibility.",
+        "rateLimit": {"requests": 10, "window": "second"},
+        "fallbacks": [],
+    },
+    # Approvals
+    {
+        "name": "revokecash",
+        "tier": 6,
+        "package": "mcp-revokecash",
+        "install": "npx -y mcp-revokecash",
+        "envVars": [],
+        "phases": ["4.3 authorization", "7 severity-triage"],
+        "feeds": ["attack-surface.json", "severity-calibration.json"],
+        "description": "Revoke.cash: outstanding token approvals per address, spender contracts, approval amounts. Approval attack surface.",
+        "rateLimit": None,
+        "fallbacks": ["evm"],
+    },
+    # MEV & Block Building
+    {
+        "name": "flashbots",
+        "tier": 6,
+        "package": "mcp-flashbots",
+        "install": "npx -y mcp-flashbots",
+        "envVars": ["FLASHBOTS_AUTH_KEY"],
+        "phases": ["4.12 mev-review", "6A exploit-prep"],
+        "feeds": ["attack-surface.json", "exploit-prep.json"],
+        "description": "Flashbots Relay + Protect: bundle inclusion, builder market share, MEV-Share orderflow, private tx submission.",
+        "rateLimit": None,
+        "fallbacks": ["mev"],
+    },
+    # Cross-Chain Scanners
+    {
+        "name": "layerzeroscan",
+        "tier": 6,
+        "routing": "fetch",
+        "package": None,
+        "install": None,
+        "envVars": [],
+        "phases": ["4.8 async-composition", "4.4 external-deps", "9.3 operational-readiness"],
+        "feeds": ["recon.json", "attack-surface.json"],
+        "description": "LayerZero Scan via mcp-fetch: cross-chain message status, DVN confirmations, pathway health. No install needed.",
+        "rateLimit": None,
+        "fallbacks": [],
+        "fetchEndpoints": [
+            "https://scan.layerzero-api.com/v1/messages/tx/{txHash}",
+            "https://scan.layerzero-api.com/v1/messages?srcEid={srcEid}&dstEid={dstEid}",
+        ],
+    },
+    {
+        "name": "wormholescan",
+        "tier": 6,
+        "routing": "fetch",
+        "package": None,
+        "install": None,
+        "envVars": [],
+        "phases": ["4.8 async-composition", "4.4 external-deps"],
+        "feeds": ["recon.json", "attack-surface.json"],
+        "description": "Wormhole Scan via mcp-fetch: VAA status, guardian signatures, cross-chain transfer tracking. No install needed.",
+        "rateLimit": None,
+        "fallbacks": [],
+        "fetchEndpoints": [
+            "https://api.wormholescan.io/api/v1/vaas/{emitterChain}/{emitterAddress}/{sequence}",
+            "https://api.wormholescan.io/api/v1/transactions/{txHash}",
+        ],
+    },
+    {
+        "name": "axelarscan",
+        "tier": 6,
+        "routing": "fetch",
+        "package": None,
+        "install": None,
+        "envVars": [],
+        "phases": ["4.8 async-composition", "4.4 external-deps"],
+        "feeds": ["recon.json", "attack-surface.json"],
+        "description": "Axelar Scan via mcp-fetch: GMP message tracking, relayer status, chain connectivity. No install needed.",
+        "rateLimit": None,
+        "fallbacks": [],
+        "fetchEndpoints": [
+            "https://api.axelarscan.io/gmp/{txHash}",
+            "https://api.axelarscan.io/gmp/searchGMP?txHash={txHash}",
+        ],
+    },
+    # Governance
+    {
+        "name": "tally",
+        "tier": 6,
+        "package": "mcp-tally",
+        "install": "npx -y mcp-tally",
+        "envVars": ["TALLY_API_KEY"],
+        "phases": ["4.3 authorization", "4.7 upgradeability"],
+        "feeds": ["attack-surface.json", "recon.json"],
+        "description": "Tally: on-chain governance proposals, voting power distribution, delegation patterns. GraphQL. Centralization risk.",
+        "rateLimit": {"requests": 100, "window": "minute"},
+        "fallbacks": [],
+    },
+    # Oracles (alternatives to Chainlink)
+    {
+        "name": "pyth",
+        "tier": 6,
+        "routing": "fetch",
+        "package": None,
+        "install": None,
+        "envVars": [],
+        "phases": ["4.4 external-deps", "4.8 async-composition"],
+        "feeds": ["recon.json", "fingerprint.json"],
+        "description": "Pyth Network via mcp-fetch: price feed data, confidence intervals, publish times. For Pyth-dependent protocols.",
+        "rateLimit": None,
+        "fallbacks": ["chainlink"],
+        "fetchEndpoints": [
+            "https://hermes.pyth.network/api/latest_price_feeds?ids[]={feed_id}",
+            "https://hermes.pyth.network/v2/updates/price/latest?ids[]={feed_id}",
+        ],
+    },
+    {
+        "name": "chronicle",
+        "tier": 6,
+        "package": "mcp-chronicle",
+        "install": "npx -y mcp-chronicle",
+        "envVars": [],
+        "phases": ["4.4 external-deps"],
+        "feeds": ["recon.json", "fingerprint.json"],
+        "description": "Chronicle: MakerDAO oracle system, median feeds, Scribe oracle. For MakerDAO/Chronicle-dependent protocols.",
+        "rateLimit": None,
+        "fallbacks": ["chainlink"],
+    },
+    {
+        "name": "redstone",
+        "tier": 6,
+        "package": "mcp-redstone",
+        "install": "npx -y mcp-redstone",
+        "envVars": [],
+        "phases": ["4.4 external-deps", "4.8 async-composition"],
+        "feeds": ["recon.json", "fingerprint.json"],
+        "description": "RedStone: modular oracle, EVM calldata-based delivery, pull model. For RedStone-dependent protocols.",
+        "rateLimit": None,
+        "fallbacks": ["chainlink"],
+    },
+    # L2 Risk
+    {
+        "name": "l2beat",
+        "tier": 6,
+        "routing": "fetch",
+        "package": None,
+        "install": None,
+        "envVars": [],
+        "phases": ["0.1 scoping", "4.4 external-deps", "7 severity-triage"],
+        "feeds": ["recon.json", "severity-calibration.json"],
+        "description": "L2Beat via mcp-fetch: L2 risk assessments, TVL per rollup, technology classification, upgrade delays. No install needed.",
+        "rateLimit": None,
+        "fallbacks": [],
+        "fetchEndpoints": [
+            "https://l2beat.com/api/scaling/summary",
+            "https://l2beat.com/api/scaling/tvl/{project}",
+            "https://l2beat.com/api/scaling/activity/{project}",
+        ],
+    },
+    # Chain-Specific RPCs
+    {
+        "name": "starknet",
+        "tier": 6,
+        "package": "mcp-starknet",
+        "install": "npx -y mcp-starknet",
+        "envVars": ["STARKNET_RPC_URL"],
+        "phases": ["1.3.1 metadata", "1.3.4 structural", "4.1 value-flow", "6A exploit-prep"],
+        "feeds": ["fingerprint.json", "attack-surface.json"],
+        "description": "Starknet RPC: Sierra contract state, Cairo execution traces, storage proofs. For Starknet audits.",
+        "rateLimit": None,
+        "fallbacks": [],
+    },
+    {
+        "name": "sui",
+        "tier": 6,
+        "package": "mcp-sui",
+        "install": "npx -y mcp-sui",
+        "envVars": [],
+        "phases": ["1.3.1 metadata", "1.3.4 structural", "4.1 value-flow", "6A exploit-prep"],
+        "feeds": ["fingerprint.json", "attack-surface.json"],
+        "description": "Sui RPC: Move object/package state, dynamic fields, transaction effects. For Move/Sui audits.",
+        "rateLimit": None,
+        "fallbacks": [],
+    },
+    {
+        "name": "aptos",
+        "tier": 6,
+        "package": "mcp-aptos",
+        "install": "npx -y mcp-aptos",
+        "envVars": [],
+        "phases": ["1.3.1 metadata", "1.3.4 structural", "4.1 value-flow", "6A exploit-prep"],
+        "feeds": ["fingerprint.json", "attack-surface.json"],
+        "description": "Aptos RPC: Move module state, events, table items. For Move/Aptos audits.",
+        "rateLimit": None,
+        "fallbacks": ["sui"],
+    },
+    {
+        "name": "cosmos",
+        "tier": 6,
+        "package": "mcp-cosmos",
+        "install": "npx -y mcp-cosmos",
+        "envVars": ["COSMOS_LCD_URL"],
+        "phases": ["1.3.1 metadata", "4.4 external-deps", "4.8 async-composition"],
+        "feeds": ["fingerprint.json", "recon.json", "attack-surface.json"],
+        "description": "Cosmos LCD: IBC channel state, validator sets, governance params. For CosmWasm/IBC audits.",
+        "rateLimit": None,
+        "fallbacks": [],
+    },
+    {
+        "name": "solana",
+        "tier": 6,
+        "package": "mcp-solana",
+        "install": "npx -y mcp-solana",
+        "envVars": ["SOLANA_RPC_URL"],
+        "phases": ["1.3.1 metadata", "1.3.4 structural", "4.1 value-flow", "6A exploit-prep"],
+        "feeds": ["fingerprint.json", "attack-surface.json"],
+        "description": "Solana RPC: account data, program logs, transaction simulation. For Anchor/native Solana audits.",
+        "rateLimit": None,
+        "fallbacks": [],
+    },
+    # Compliance & Risk
+    {
+        "name": "chainalysis",
+        "tier": 6,
+        "package": "mcp-chainalysis",
+        "install": "npx -y mcp-chainalysis",
+        "envVars": ["CHAINALYSIS_API_KEY"],
+        "phases": ["7 severity-triage", "9.3 operational-readiness"],
+        "feeds": ["severity-calibration.json", "remediation.json"],
+        "description": "Chainalysis/TRM: address sanctions screening, risk scoring. Operational/compliance risk assessment.",
+        "rateLimit": {"requests": 100, "window": "minute"},
+        "fallbacks": [],
     },
 ]
 
 
 @mcp.tool()
-def list_external_servers(tier: int | None = None) -> list[dict]:
+def list_external_servers(
+    tier: int | None = None,
+    engagement_type: str | None = None,
+) -> list[dict]:
     """List external MCP servers that complement audit-core.
 
     These servers provide on-chain data, web search, and knowledge base
     capabilities that audit-core tools can reference during an audit.
-    Filter by tier (1=essential, 2=high-value, 3=nice-to-have).
+    Filter by tier (1=essential, 2=high-value, 3=nice-to-have,
+    4=extended-coverage, 5=domain-specific, 6=niche-conditional).
+
+    Pass ``engagement_type="bug_bounty"`` to elevate the immunefi server
+    to Tier 1 and move it to the top of the list automatically.
+
+    Servers with ``"routing": "fetch"`` don't need a separate install —
+    use mcp-fetch to hit their endpoints directly.
     """
+    servers = _EXTERNAL_SERVERS
+
+    # For bug-bounty engagements, elevate immunefi to Tier 1 and surface it first
+    if engagement_type in ("bug_bounty", "immunefi"):
+        immunefi_elevated = None
+        rest: list[dict] = []
+        for s in servers:
+            if s["name"] == "immunefi":
+                immunefi_elevated = {**s, "tier": 1}
+            else:
+                rest.append(s)
+        if immunefi_elevated:
+            servers = [immunefi_elevated] + rest
+
     if tier is not None:
-        return [s for s in _EXTERNAL_SERVERS if s["tier"] == tier]
-    return _EXTERNAL_SERVERS
+        return [s for s in servers if s["tier"] == tier]
+    return servers
 
 
 @mcp.tool()

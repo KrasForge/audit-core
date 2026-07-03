@@ -39,11 +39,217 @@ def _emit(path: Path, data: dict, *, markdown: bool = False) -> None:
             path.with_suffix(".md").write_text(md + "\n")
 
 
+def _add_common_flags(parser: argparse.ArgumentParser) -> None:
+    """Add standardised flags shared across Phase 2 threat-modelling commands."""
+    parser.add_argument(
+        "--input", type=Path, default=None, dest="input_file",
+        help="Path to a JSON file supplying all inputs (overrides individual args)",
+    )
+    parser.add_argument(
+        "--format", choices=["json", "both"], default="both", dest="output_format",
+        help="Output format: json-only or both json+markdown (default: both)",
+    )
+    parser.add_argument(
+        "--framework", default=None,
+        help="Protocol framework hint (e.g. foundry, hardhat)",
+    )
+    parser.add_argument(
+        "--strict", action="store_true", default=False,
+        help="Exit with error code on validation errors",
+    )
+    parser.add_argument(
+        "--skip-markdown", action="store_true", default=False, dest="skip_markdown",
+        help="Skip Markdown generation (equivalent to --format json)",
+    )
+
+
+def _want_markdown(args: argparse.Namespace) -> bool:
+    """Compute whether to write a Markdown sibling from common flags."""
+    if getattr(args, "skip_markdown", False):
+        return False
+    return getattr(args, "output_format", "both") == "both"
+
+
+def _check_strict(args: argparse.Namespace, errors: list[str]) -> None:
+    """If --strict and there are validation errors, print and exit."""
+    if getattr(args, "strict", False) and errors:
+        for e in errors:
+            print(f"error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+def _load_input_file(args: argparse.Namespace) -> dict | None:
+    """If --input was given, load and return the JSON dict; else None."""
+    path: Path | None = getattr(args, "input_file", None)
+    if path is None:
+        return None
+    if not path.exists():
+        print(f"error: input file not found: {path}", file=sys.stderr)
+        sys.exit(1)
+    try:
+        return json.loads(path.read_text())
+    except (json.JSONDecodeError, OSError) as exc:
+        print(f"error: cannot read input file: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
 def _cmd_init(args: argparse.Namespace) -> None:
     from audit_core.init import init_output
 
     out = init_output(args.output, force=args.force)
     print(out)
+
+
+def _write_etherscan_source(data: dict, src_dir: Path) -> list[str]:
+    """Write Etherscan-verified source files into *src_dir*.
+
+    Handles plain-string, standard JSON input, and double-braced formats.
+    Returns relative paths (relative to src_dir.parent) of files written.
+    """
+    written: list[str] = []
+    source_code = data.get("SourceCode", "")
+    contract_name = data.get("ContractName", "Contract")
+    if not source_code:
+        return written
+
+    stripped = source_code.strip()
+    if stripped.startswith("{{") and stripped.endswith("}}"):
+        stripped = stripped[1:-1]
+
+    try:
+        obj = json.loads(stripped)
+    except (json.JSONDecodeError, ValueError):
+        obj = None
+
+    if isinstance(obj, dict):
+        sources = obj.get("sources", {})
+        if not isinstance(sources, dict):
+            sources = {}
+        for path_key, file_obj in sources.items():
+            content = file_obj.get("content", "") if isinstance(file_obj, dict) else ""
+            if not content:
+                continue
+            dest = src_dir / path_key
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(content, encoding="utf-8")
+            written.append(str(Path("src") / path_key))
+    else:
+        safe_name = contract_name.replace("/", "_").strip() or "Contract"
+        if not safe_name.endswith(".sol"):
+            safe_name += ".sol"
+        dest = src_dir / safe_name
+        dest.write_text(source_code, encoding="utf-8")
+        written.append(str(Path("src") / safe_name))
+
+    return written
+
+
+def _cmd_init_address(args: argparse.Namespace) -> None:
+    """Bootstrap a working directory from an on-chain contract address."""
+    import os
+    import re
+    from audit_core.runner import run as _run_proc
+
+    address = args.address.strip()
+    chain_id: int = args.chain_id
+    platform: str | None = args.platform
+    engagement_type: str = args.engagement_type
+
+    # Validate address format
+    if not re.match(r"^0x[0-9a-fA-F]{40}$", address):
+        sys.exit(f"error: invalid Ethereum address: {address}")
+
+    output_dir: Path = (
+        args.output_dir if args.output_dir else Path(f"audit-{address[:8]}")
+    ).resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    src_dir = output_dir / "src"
+    src_dir.mkdir(exist_ok=True)
+
+    print(f"Bootstrapping {address} (chain {chain_id}) → {output_dir}", file=sys.stderr)
+
+    # ── fetch verified source ────────────────────────────────────────────
+    sources_written: list[str] = []
+    source_from = ""
+
+    # 1. cast etherscan-source (uses ETHERSCAN_API_KEY env var)
+    result = _run_proc(
+        ["cast", "etherscan-source", "--json", address],
+        cwd=output_dir,
+        timeout=30,
+    )
+    if result.returncode == 0 and result.stdout:
+        try:
+            etherscan_data = json.loads(result.stdout)
+            sources_written = _write_etherscan_source(etherscan_data, src_dir)
+            if sources_written:
+                source_from = "etherscan"
+        except (json.JSONDecodeError, OSError):
+            pass
+
+    # 2. Sourcify fallback
+    if not sources_written:
+        result = _run_proc(
+            [
+                "curl", "-sf",
+                f"https://sourcify.dev/server/files/any/{chain_id}/{address}",
+            ],
+            cwd=output_dir,
+            timeout=30,
+        )
+        if result.returncode == 0 and result.stdout:
+            try:
+                sourcify_data = json.loads(result.stdout)
+                files = (
+                    sourcify_data.get("files", [])
+                    if isinstance(sourcify_data, dict) else []
+                )
+                for f in files:
+                    name = f.get("name", "")
+                    content = f.get("content", "")
+                    if name.endswith(".sol") and content:
+                        dest = src_dir / name
+                        dest.write_text(content, encoding="utf-8")
+                        sources_written.append(str(Path("src") / name))
+                if sources_written:
+                    source_from = "sourcify"
+            except (json.JSONDecodeError, OSError):
+                pass
+
+    if sources_written:
+        print(
+            f"Fetched {len(sources_written)} source file(s) from {source_from}.",
+            file=sys.stderr,
+        )
+    else:
+        print(
+            "WARNING: could not fetch verified source. "
+            "Set ETHERSCAN_API_KEY or check the address/chain.",
+            file=sys.stderr,
+        )
+
+    # ── write scope.json ─────────────────────────────────────────────────
+    scope: dict = {
+        "target": {"address": address, "chainId": chain_id},
+        "chains": [
+            {
+                "chainId": chain_id,
+                "addresses": {"target": address},
+            }
+        ],
+        "inScope": sources_written,
+        "outOfScope": [],
+        "engagementType": engagement_type,
+        "platform": platform,
+    }
+
+    audit_out = output_dir / DEFAULT_OUTPUT_DIR
+    scope_path = audit_out / "p0_scoping" / "scope.json"
+    scope_path.parent.mkdir(parents=True, exist_ok=True)
+    scope_path.write_text(json.dumps(scope, indent=2))
+
+    print(json.dumps(scope, indent=2))
 
 
 def _cmd_scope_recon(args: argparse.Namespace) -> None:
@@ -104,6 +310,41 @@ def _cmd_provenance_check(args: argparse.Namespace) -> None:
     out_path = output_dir / "p0_scoping" / "provenance.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(out_path, prov.to_dict(), markdown=getattr(args, "markdown", False))
+
+
+def _cmd_target_profile(args: argparse.Namespace) -> None:
+    from audit_core.phases.p0_scoping.target_profile import run_target_profile
+
+    repo = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+
+    output_dir = args.output_dir
+    if output_dir is None:
+        output_dir = repo / DEFAULT_OUTPUT_DIR
+    output_dir = output_dir.resolve()
+
+    # Load scope.json for protocol-type detection and selection criteria
+    scope: dict = {}
+    scope_path = args.scope or output_dir / "p0_scoping" / "scope.json"
+    if not scope_path.exists():
+        scope_path = repo / "scope.json"
+    if scope_path.exists():
+        try:
+            scope = json.loads(scope_path.read_text())
+        except (json.JSONDecodeError, OSError) as exc:
+            print(f"warning: failed to read scope.json: {exc}", file=sys.stderr)
+
+    profile = run_target_profile(
+        repo,
+        scope,
+        protocol_type=args.protocol_type or "",
+        output_dir=output_dir / "p0_scoping",
+    )
+
+    out_path = output_dir / "p0_scoping" / "target-profile.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(out_path, profile.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_environment_setup(args: argparse.Namespace) -> None:
@@ -448,6 +689,7 @@ def _cmd_metadata_fingerprint(args: argparse.Namespace) -> None:
 def _cmd_selector_fingerprint(args: argparse.Namespace) -> None:
     from audit_core.phases.p1_fingerprinting.selector_fingerprint import (
         run_selector_fingerprint,
+        scan_erc_compliance_diff,
     )
     from dataclasses import asdict
 
@@ -499,6 +741,9 @@ def _cmd_selector_fingerprint(args: argparse.Namespace) -> None:
         except (json.JSONDecodeError, OSError):
             pass
     fp_data["selectorFingerprints"] = [asdict(f) for f in sfs]
+    fp_data["ercComplianceDiff"] = [
+        asdict(d) for d in scan_erc_compliance_diff(repo, fp_data)
+    ]
     fp_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(fp_path, fp_data, markdown=getattr(args, "markdown", False))
 
@@ -860,12 +1105,100 @@ def _cmd_graph_analysis(args: argparse.Namespace) -> None:
     )
 
     result = run_graph_analysis(
-        viz, scope, fp, actors, attack_surface, value_flow, output_dir=fp_dir,
+        viz, scope, fp, actors, attack_surface, value_flow,
+        repo=repo, output_dir=fp_dir,
     )
 
     ga_path = fp_dir / "graph-analysis.json"
     ga_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(ga_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+
+
+# ── composability detectors (standalone) ───────────────────────────────
+
+
+def _cmd_return_value_assumptions(args: argparse.Namespace) -> None:
+    from audit_core.phases.p1_fingerprinting.composability_detectors import (
+        run_return_value_assumptions,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    fp_dir = output_dir / "p1_fingerprinting"
+
+    scope = _load_json(
+        args.scope,
+        output_dir / "p0_scoping" / "scope.json",
+        repo / "scope.json",
+        "scope.json",
+    )
+
+    result = run_return_value_assumptions(repo, scope, output_dir=fp_dir)
+
+    out_path = fp_dir / "composability-assumptions.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(out_path, result, markdown=getattr(args, "markdown", False))
+
+
+def _cmd_token_compatibility_matrix(args: argparse.Namespace) -> None:
+    from audit_core.phases.p1_fingerprinting.composability_detectors import (
+        run_token_compatibility_matrix,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    fp_dir = output_dir / "p1_fingerprinting"
+
+    scope = _load_json(
+        args.scope,
+        output_dir / "p0_scoping" / "scope.json",
+        repo / "scope.json",
+        "scope.json",
+    )
+
+    result = run_token_compatibility_matrix(repo, scope, output_dir=fp_dir)
+
+    out_path = fp_dir / "token-compatibility.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(out_path, result, markdown=getattr(args, "markdown", False))
+
+
+def _cmd_read_only_reentrancy(args: argparse.Namespace) -> None:
+    from audit_core.phases.p1_fingerprinting.composability_detectors import (
+        run_read_only_reentrancy_scan,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    fp_dir = output_dir / "p1_fingerprinting"
+
+    scope = _load_json(
+        args.scope,
+        output_dir / "p0_scoping" / "scope.json",
+        repo / "scope.json",
+        "scope.json",
+    )
+
+    result = run_read_only_reentrancy_scan(repo, scope, output_dir=fp_dir)
+
+    out_path = fp_dir / "read-only-reentrancy.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(out_path, result, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_hardhat_coverage(args: argparse.Namespace) -> None:
@@ -1313,6 +1646,306 @@ def _cmd_threat_outputs(args: argparse.Namespace) -> None:
     out = existing_tm.copy()
     out.update(result.to_dict())
     _emit(tm_path, out, markdown=getattr(args, "markdown", False))
+
+
+def _cmd_vm_semantic_diff(args: argparse.Namespace) -> None:
+    from audit_core.phases.p2_threat_modeling.vm_semantic_diff import (
+        build_vm_semantic_diff,
+        build_vm_semantic_diff_from_names,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    tm_dir = output_dir / "p2_threat_modeling"
+
+    jf = _load_input_file(args)
+    source_chain: str = jf.get("sourceChain", args.source_chain) if jf else args.source_chain
+    dest_chain: str = jf.get("destChain", args.dest_chain) if jf else args.dest_chain
+
+    result = build_vm_semantic_diff_from_names(
+        source_chain, dest_chain, output_dir=tm_dir,
+    )
+
+    out_path = tm_dir / "vm-semantic-diff.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(out_path, result.to_dict(), markdown=_want_markdown(args))
+
+
+def _cmd_message_lifecycle(args: argparse.Namespace) -> None:
+    from audit_core.phases.p2_threat_modeling.message_lifecycle_analysis import (
+        analyze_message_lifecycle,
+    )
+    from audit_core.models import (
+        ChannelDescriptor,
+        MessageLifecycleInput,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    tm_dir = output_dir / "p2_threat_modeling"
+
+    jf = _load_input_file(args)
+    if jf:
+        ch = jf.get("channel", {})
+        channel = ChannelDescriptor(
+            protocol=ch.get("protocol", ""),
+            sourceChain=ch.get("sourceChain", ""),
+            destChain=ch.get("destChain", ""),
+        )
+        inp = MessageLifecycleInput(
+            channel=channel,
+            nonceSemantics=jf.get("nonceSemantics", ""),
+            guidSemantics=jf.get("guidSemantics", ""),
+        )
+    else:
+        channel = ChannelDescriptor(
+            protocol=args.protocol or "",
+            sourceChain=args.source_chain or "",
+            destChain=args.dest_chain or "",
+        )
+        inp = MessageLifecycleInput(
+            channel=channel,
+            nonceSemantics=args.nonce_semantics or "",
+            guidSemantics=args.guid_semantics or "",
+        )
+    result = analyze_message_lifecycle(inp, output_dir=tm_dir)
+
+    out_path = tm_dir / "message-lifecycle.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(out_path, result.to_dict(), markdown=_want_markdown(args))
+
+
+def _cmd_config_interaction(args: argparse.Namespace) -> None:
+    from audit_core.phases.p2_threat_modeling.config_interaction_analysis import (
+        analyze_config_interactions,
+    )
+    from audit_core.models import ConfigInteractionInput, ConfigSurface
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    tm_dir = output_dir / "p2_threat_modeling"
+
+    jf = _load_input_file(args)
+    if jf:
+        eras = jf.get("eras", [])
+        if isinstance(eras, str):
+            eras = [e.strip() for e in eras.split(",")]
+        inp = ConfigInteractionInput(
+            surfaces=[],
+            protocol=jf.get("protocol", ""),
+            sourceChain=jf.get("sourceChain", ""),
+            destChain=jf.get("destChain", ""),
+            eras=eras,
+        )
+    else:
+        surfaces: list[ConfigSurface] = []
+        eras_list: list[str] = []
+        if args.eras:
+            eras_list = [e.strip() for e in args.eras.split(",")]
+        inp = ConfigInteractionInput(
+            surfaces=surfaces,
+            protocol=args.protocol or "",
+            sourceChain=args.source_chain or "",
+            destChain=args.dest_chain or "",
+            eras=eras_list,
+        )
+    result = analyze_config_interactions(inp, output_dir=tm_dir)
+
+    out_path = tm_dir / "config-interactions.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(out_path, result.to_dict(), markdown=_want_markdown(args))
+
+
+def _cmd_oapp_integration_misuse(args: argparse.Namespace) -> None:
+    from audit_core.phases.p2_threat_modeling.oapp_integration_misuse_analysis import (
+        analyze_oapp_integration_misuse,
+    )
+    from audit_core.models import OAppIntegrationInput
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    tm_dir = output_dir / "p2_threat_modeling"
+
+    jf = _load_input_file(args)
+    if jf:
+        inp = OAppIntegrationInput(
+            protocol=jf.get("protocol", ""),
+            hasComposeHook=jf.get("hasComposeHook", False),
+            hasMessageInspector=jf.get("hasMessageInspector", False),
+            hasOrderedNonce=jf.get("hasOrderedNonce", False),
+            hasTrustedPeerMapping=jf.get("hasTrustedPeerMapping", False),
+            hasDelegateConfig=jf.get("hasDelegateConfig", False),
+            hasRefundHandling=jf.get("hasRefundHandling", False),
+            hasDecimalConversion=jf.get("hasDecimalConversion", False),
+            hasRetryMechanism=jf.get("hasRetryMechanism", False),
+        )
+    else:
+        inp = OAppIntegrationInput(
+            protocol=args.protocol or "",
+            hasComposeHook=args.compose_hook,
+            hasMessageInspector=args.message_inspector,
+            hasOrderedNonce=args.ordered_nonce,
+            hasTrustedPeerMapping=args.trusted_peer,
+            hasDelegateConfig=args.delegate_config,
+            hasRefundHandling=args.refund_handling,
+            hasDecimalConversion=args.decimal_conversion,
+            hasRetryMechanism=args.retry_mechanism,
+        )
+    result = analyze_oapp_integration_misuse(inp, output_dir=tm_dir)
+
+    out_path = tm_dir / "oapp-integration-misuse.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(out_path, result.to_dict(), markdown=_want_markdown(args))
+
+
+def _cmd_assumption_liveness(args: argparse.Namespace) -> None:
+    from audit_core.phases.p2_threat_modeling.assumption_liveness_analysis import (
+        analyze_assumption_liveness,
+    )
+    from audit_core.models import AssumptionLivenessInput
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    tm_dir = output_dir / "p2_threat_modeling"
+
+    def _split(val: str | None) -> list[str]:
+        if not val:
+            return []
+        return [s.strip() for s in val.split(";") if s.strip()]
+
+    jf = _load_input_file(args)
+    if jf:
+        inp = AssumptionLivenessInput(
+            manualAssumptions=jf.get("manualAssumptions", []),
+            environmentAssumptions=jf.get("environmentAssumptions", []),
+            configDependencies=jf.get("configDependencies", []),
+            externalActorAssumptions=jf.get("externalActorAssumptions", []),
+            timingAssumptions=jf.get("timingAssumptions", []),
+            feeAssumptions=jf.get("feeAssumptions", []),
+            protocol=jf.get("protocol", ""),
+            priorPhaseArtifacts=jf.get("priorPhaseArtifacts", []),
+        )
+    else:
+        inp = AssumptionLivenessInput(
+            manualAssumptions=_split(args.manual),
+            environmentAssumptions=_split(args.environment),
+            configDependencies=_split(args.config),
+            externalActorAssumptions=_split(args.external_actor),
+            timingAssumptions=_split(args.timing),
+            feeAssumptions=_split(args.fee),
+            protocol=args.protocol or "",
+            priorPhaseArtifacts=_split(args.prior_artifacts),
+        )
+    result = analyze_assumption_liveness(inp, output_dir=tm_dir)
+    _check_strict(args, result.validationErrors)
+
+    out_path = tm_dir / "assumption-liveness.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(out_path, result.to_dict(), markdown=_want_markdown(args))
+
+
+def _cmd_scenario_harness(args: argparse.Namespace) -> None:
+    from audit_core.phases.p2_threat_modeling.scenario_harness_generator import (
+        generate_scenario_harnesses,
+    )
+    from audit_core.models import ScenarioHarnessInput
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    tm_dir = output_dir / "p2_threat_modeling"
+
+    jf = _load_input_file(args)
+    if jf:
+        inp = ScenarioHarnessInput(
+            protocol=jf.get("protocol", ""),
+            framework=jf.get("framework", getattr(args, "framework", "") or ""),
+            priorArtifacts=jf.get("priorArtifacts", []),
+            focusCategories=jf.get("focusCategories", []),
+            notes=jf.get("notes", ""),
+        )
+    else:
+        artifacts: list[str] = []
+        if args.prior_artifacts:
+            artifacts = [s.strip() for s in args.prior_artifacts.split(";") if s.strip()]
+        categories: list[str] = []
+        if args.categories:
+            categories = [s.strip() for s in args.categories.split(",") if s.strip()]
+        inp = ScenarioHarnessInput(
+            protocol=args.protocol or "",
+            framework=getattr(args, "framework", "") or "",
+            priorArtifacts=artifacts,
+            focusCategories=categories,
+        )
+    result = generate_scenario_harnesses(inp, output_dir=tm_dir)
+    _check_strict(args, result.validationErrors)
+
+    out_path = tm_dir / "scenario-harnesses.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(out_path, result.to_dict(), markdown=_want_markdown(args))
+
+
+def _cmd_state_machine_analysis(args: argparse.Namespace) -> None:
+    from audit_core.phases.p2_threat_modeling.state_machine_analysis import (
+        run_state_machine_analysis,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    tm_dir = output_dir / "p2_threat_modeling"
+
+    ga: dict = {}
+    ga_path = output_dir / "p1_fingerprinting" / "graph-analysis.json"
+    if ga_path.exists():
+        try:
+            ga = json.loads(ga_path.read_text())
+        except (json.JSONDecodeError, OSError) as exc:
+            print(f"warning: failed to read graph-analysis.json: {exc}", file=sys.stderr)
+
+    result = run_state_machine_analysis(repo, graph_analysis=ga, output_dir=tm_dir)
+
+    out_path = tm_dir / "state-machine-analysis.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(out_path, result.to_dict(), markdown=_want_markdown(args))
+
+
+def _cmd_cross_chain_code_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p2_threat_modeling.cross_chain_code_scan import (
+        scan_cross_chain_code,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    tm_dir = output_dir / "p2_threat_modeling"
+
+    ga: dict = {}
+    ga_path = output_dir / "p1_fingerprinting" / "graph-analysis.json"
+    if ga_path.exists():
+        try:
+            ga = json.loads(ga_path.read_text())
+        except (json.JSONDecodeError, OSError) as exc:
+            print(f"warning: failed to read graph-analysis.json: {exc}", file=sys.stderr)
+
+    report = scan_cross_chain_code(repo, graph_analysis=ga)
+
+    out_path = tm_dir / "cross-chain-code-scan.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(out_path, report.to_dict(), markdown=_want_markdown(args))
 
 
 def _cmd_bytecode_evm_analysis(args: argparse.Namespace) -> None:
@@ -1775,6 +2408,7 @@ def _cmd_test_results(args: argparse.Namespace) -> None:
     output_dir = (
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
+    p1_dir = output_dir / "p1_fingerprinting"
     p4_dir = output_dir / "p4_manual_review"
     p5_dir = output_dir / "p5_dynamic_analysis"
 
@@ -1788,6 +2422,10 @@ def _cmd_test_results(args: argparse.Namespace) -> None:
         args.untested_invariants, p4_dir / "untested-invariants.json",
         None, "untested-invariants.json",
     )
+    fingerprint = _load_json(
+        getattr(args, "fingerprint", None), p1_dir / "fingerprint.json",
+        None, "fingerprint.json",
+    )
 
     scan_dirs: list[Path] = []
     if args.scan_dir:
@@ -1797,6 +2435,7 @@ def _cmd_test_results(args: argparse.Namespace) -> None:
         repo, test_workspace,
         findings=findings or None,
         untested_invariants=untested or None,
+        fingerprint=fingerprint or None,
         output_dir=p5_dir,
         scan_dirs=scan_dirs or None,
     )
@@ -2198,8 +2837,19 @@ def _cmd_review_prep(args: argparse.Namespace) -> None:
     )
     p4_dir = output_dir / "p4_manual_review"
 
+    fp_path = output_dir / "p1_fingerprinting" / "fingerprint.json"
+    ga_path = output_dir / "p1_fingerprinting" / "graph-analysis.json"
+    fp = None
+    ga = None
+    if fp_path.exists():
+        with open(fp_path) as f:
+            fp = json.load(f)
+    if ga_path.exists():
+        with open(ga_path) as f:
+            ga = json.load(f)
+
     result = run_automated_review_prep(
-        repo, output_dir=p4_dir, skip_tools=args.skip_tools,
+        repo, output_dir=p4_dir, skip_tools=args.skip_tools, fingerprint=fp, graph_analysis=ga
     )
 
     out_path = p4_dir / "review-prep.json"
@@ -2252,6 +2902,102 @@ def _cmd_review_workspace(args: argparse.Namespace) -> None:
     out_path = p4 / "review-workspace.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(out_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+
+
+# ── Phase 4C — Manual Findings Collection (Human-in-the-Loop) ───────────
+
+
+def _cmd_add_finding(args: argparse.Namespace) -> None:
+    from audit_core.phases.p4_manual_review.manual_findings import add_finding
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p4 = output_dir / "p4_manual_review"
+    result = add_finding(
+        p4,
+        lane=args.lane,
+        status=args.status,
+        severity=args.severity,
+        title=args.title,
+        file=args.file,
+        line=args.line,
+        description=args.description,
+        riskCluster=args.risk_cluster,
+        attackObjective=args.attack_objective,
+        hypothesis=args.hypothesis,
+        needsPoc=args.needs_poc,
+        needsFuzz=args.needs_fuzz,
+        needsFormal=args.needs_formal,
+        finding_id=args.finding_id,
+    )
+    _emit(p4 / "findings.json", result.to_dict())
+
+
+def _cmd_add_suspicious_site(args: argparse.Namespace) -> None:
+    from audit_core.phases.p4_manual_review.manual_findings import (
+        add_suspicious_site,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p4 = output_dir / "p4_manual_review"
+    result = add_suspicious_site(
+        p4,
+        file=args.file,
+        function=args.function,
+        reason=args.reason,
+        lane=args.lane,
+        severity=args.severity,
+        hypothesis=args.hypothesis,
+        riskCluster=args.risk_cluster,
+    )
+    _emit(p4 / "suspicious-sites.json", result.to_dict())
+
+
+def _cmd_promote_candidate(args: argparse.Namespace) -> None:
+    from audit_core.phases.p4_manual_review.manual_findings import (
+        promote_to_exploit_candidate,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p4 = output_dir / "p4_manual_review"
+    result = promote_to_exploit_candidate(
+        p4,
+        findingId=args.finding_id,
+        lane=args.lane,
+        title=args.title,
+        severity=args.severity,
+        attackPath=args.attack_path,
+        readyForPoc=args.ready_for_poc,
+    )
+    _emit(p4 / "exploit-candidates.json", result.to_dict())
+
+
+def _cmd_add_untested_invariant(args: argparse.Namespace) -> None:
+    from audit_core.phases.p4_manual_review.manual_findings import (
+        add_untested_invariant,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p4 = output_dir / "p4_manual_review"
+    result = add_untested_invariant(
+        p4,
+        description=args.description,
+        category=args.category,
+        source=args.source,
+        invariant_id=args.invariant_id,
+    )
+    _emit(p4 / "untested-invariants.json", result.to_dict())
 
 
 def _cmd_remediation_check(args: argparse.Namespace) -> None:
@@ -2332,6 +3078,34 @@ def main() -> None:
     )
     p_init.set_defaults(func=_cmd_init)
 
+    # ── init-address ─────────────────────────────────────────────────────
+    p_ia = sub.add_parser(
+        "init-address",
+        aliases=["ia"],
+        help="Bootstrap a working directory from an on-chain contract address",
+    )
+    p_ia.add_argument(
+        "--address", required=True,
+        help="Contract address (0x...)",
+    )
+    p_ia.add_argument(
+        "--chain-id", type=int, default=1, dest="chain_id",
+        help="EVM chain ID (default: 1 = Ethereum Mainnet)",
+    )
+    p_ia.add_argument(
+        "--output-dir", type=Path, default=None, dest="output_dir",
+        help="Working directory to create (default: audit-<address[:8]>)",
+    )
+    p_ia.add_argument(
+        "--platform", default=None,
+        help='Bug bounty platform (e.g. "immunefi", "code4rena")',
+    )
+    p_ia.add_argument(
+        "--engagement-type", default="audit", dest="engagement_type",
+        help='Engagement type: audit | bug_bounty (default: audit)',
+    )
+    p_ia.set_defaults(func=_cmd_init_address)
+
     # ── 0.1 scope-recon ─────────────────────────────────────────────────
     p_sr0 = sub.add_parser(
         "scope-recon",
@@ -2366,6 +3140,24 @@ def main() -> None:
         help="Skip build verification",
     )
     p_pc.set_defaults(func=_cmd_provenance_check)
+
+    # ── 0.3 target-profile ──────────────────────────────────────────────
+    p_tp = sub.add_parser(
+        "target-profile",
+        aliases=["tpr"],
+        help="Phase 0.3 — detect protocol type, map objectives → target-profile.json",
+    )
+    p_tp.add_argument("repo", type=Path, help="Path to the target repository")
+    p_tp.add_argument("--scope", type=Path, default=None)
+    p_tp.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_tp.add_argument(
+        "--protocol-type", default=None,
+        help="Override auto-detected protocol type (e.g. vault, lending, bridge)",
+    )
+    p_tp.set_defaults(func=_cmd_target_profile)
 
     # ── 1.1 environment-setup ───────────────────────────────────────────
     p_env = sub.add_parser(
@@ -2663,8 +3455,8 @@ def main() -> None:
 
     # ── 1.7.1 source-level-arch-viz ────────────────────────────────────
     p_slv = sub.add_parser(
-        "source-level-viz",
-        aliases=["slv"],
+        "source-level-arch-viz",
+        aliases=["slv", "source-level-viz"],
         help="Phase 1.7.1 — source-level architecture visualization → visualizations.json",
     )
     p_slv.add_argument("repo", type=Path, help="Path to the target repository")
@@ -2741,6 +3533,48 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_ga.set_defaults(func=_cmd_graph_analysis)
+
+    # ── 1.2.6a return-value-assumptions ────────────────────────────────
+    p_rva = sub.add_parser(
+        "return-value-assumptions",
+        aliases=["rva"],
+        help="Phase 1.2.6 — external-call return-value handling → composability-assumptions.json",
+    )
+    p_rva.add_argument("repo", type=Path, help="Path to the target repository")
+    p_rva.add_argument("--scope", type=Path, default=None)
+    p_rva.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_rva.set_defaults(func=_cmd_return_value_assumptions)
+
+    # ── 1.2.6b token-compatibility-matrix ──────────────────────────────
+    p_tcm = sub.add_parser(
+        "token-compatibility-matrix",
+        aliases=["tcm"],
+        help="Phase 1.2.6 — per-function token weird-behaviour safety → token-compatibility.json",
+    )
+    p_tcm.add_argument("repo", type=Path, help="Path to the target repository")
+    p_tcm.add_argument("--scope", type=Path, default=None)
+    p_tcm.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_tcm.set_defaults(func=_cmd_token_compatibility_matrix)
+
+    # ── 1.7.6 read-only-reentrancy ────────────────────────────────────
+    p_ror = sub.add_parser(
+        "read-only-reentrancy",
+        aliases=["ror"],
+        help="Phase 1.7.6 — read-only reentrancy surface map → read-only-reentrancy.json",
+    )
+    p_ror.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ror.add_argument("--scope", type=Path, default=None)
+    p_ror.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ror.set_defaults(func=_cmd_read_only_reentrancy)
 
     # ── 2.1.1 trust-boundaries ─────────────────────────────────────────
     p_tb = sub.add_parser(
@@ -2885,6 +3719,195 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_to.set_defaults(func=_cmd_threat_outputs)
+
+    # ── 2.5 vm-diff ───────────────────────────────────────────────────
+    p_vmd = sub.add_parser(
+        "vm-diff",
+        aliases=["vmd"],
+        help="Phase 2.5 — VM semantic diff → vm-semantic-diff.json",
+    )
+    p_vmd.add_argument("repo", type=Path, help="Path to the target repository")
+    p_vmd.add_argument(
+        "--source-chain", required=True, dest="source_chain",
+        help="Source chain name (e.g. evm, soroban, cosmwasm, solana)",
+    )
+    p_vmd.add_argument(
+        "--dest-chain", required=True, dest="dest_chain",
+        help="Destination chain name (e.g. evm, soroban, cosmwasm, solana)",
+    )
+    p_vmd.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    _add_common_flags(p_vmd)
+    p_vmd.set_defaults(func=_cmd_vm_semantic_diff)
+
+    # ── 2.6 message-lifecycle ──────────────────────────────────────────
+    p_mla = sub.add_parser(
+        "message-lifecycle",
+        aliases=["mla"],
+        help="Phase 2.6 — message lifecycle analysis → message-lifecycle.json",
+    )
+    p_mla.add_argument("repo", type=Path, help="Path to the target repository")
+    p_mla.add_argument(
+        "--protocol", default=None,
+        help="Protocol name (e.g. layerzero, ibc) for lifecycle registry lookup",
+    )
+    p_mla.add_argument(
+        "--source-chain", default=None, dest="source_chain",
+        help="Source chain identifier",
+    )
+    p_mla.add_argument(
+        "--dest-chain", default=None, dest="dest_chain",
+        help="Destination chain identifier",
+    )
+    p_mla.add_argument(
+        "--nonce-semantics", default=None, dest="nonce_semantics",
+        help="Describe nonce semantics (e.g. 'monotonic per-channel')",
+    )
+    p_mla.add_argument(
+        "--guid-semantics", default=None, dest="guid_semantics",
+        help="Describe GUID semantics (e.g. 'keccak256(sender,nonce)')",
+    )
+    p_mla.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    _add_common_flags(p_mla)
+    p_mla.set_defaults(func=_cmd_message_lifecycle)
+
+    # ── 2.7 config-interaction ─────────────────────────────────────────
+    p_cia = sub.add_parser(
+        "config-interaction",
+        aliases=["cia"],
+        help="Phase 2.7 — config interaction analysis → config-interactions.json",
+    )
+    p_cia.add_argument("repo", type=Path, help="Path to the target repository")
+    p_cia.add_argument(
+        "--protocol", default=None,
+        help="Protocol name (e.g. layerzero, ibc)",
+    )
+    p_cia.add_argument(
+        "--source-chain", default=None, dest="source_chain",
+        help="Source chain identifier",
+    )
+    p_cia.add_argument(
+        "--dest-chain", default=None, dest="dest_chain",
+        help="Destination chain identifier",
+    )
+    p_cia.add_argument(
+        "--eras", default=None,
+        help="Comma-separated list of config eras (e.g. 'v1,v2')",
+    )
+    p_cia.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    _add_common_flags(p_cia)
+    p_cia.set_defaults(func=_cmd_config_interaction)
+
+    # ── 2.8 oapp-integration-misuse ────────────────────────────────────
+    p_oim = sub.add_parser(
+        "oapp-integration-misuse",
+        aliases=["oim"],
+        help="Phase 2.8 — OApp integration misuse analysis → oapp-integration-misuse.json",
+    )
+    p_oim.add_argument("repo", type=Path, help="Path to the target repository")
+    p_oim.add_argument(
+        "--protocol", default=None,
+        help="Protocol name (e.g. layerzero) for hook registry lookup",
+    )
+    p_oim.add_argument("--compose-hook", action="store_true", default=False, dest="compose_hook")
+    p_oim.add_argument("--message-inspector", action="store_true", default=False, dest="message_inspector")
+    p_oim.add_argument("--ordered-nonce", action="store_true", default=False, dest="ordered_nonce")
+    p_oim.add_argument("--trusted-peer", action="store_true", default=False, dest="trusted_peer")
+    p_oim.add_argument("--delegate-config", action="store_true", default=False, dest="delegate_config")
+    p_oim.add_argument("--refund-handling", action="store_true", default=False, dest="refund_handling")
+    p_oim.add_argument("--decimal-conversion", action="store_true", default=False, dest="decimal_conversion")
+    p_oim.add_argument("--retry-mechanism", action="store_true", default=False, dest="retry_mechanism")
+    p_oim.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    _add_common_flags(p_oim)
+    p_oim.set_defaults(func=_cmd_oapp_integration_misuse)
+
+    # ── 2.9 assumption-liveness ─────────────────────────────────────────
+    p_al = sub.add_parser(
+        "assumption-liveness",
+        aliases=["al"],
+        help="Phase 2.9 — assumption liveness analysis → assumption-liveness.json",
+    )
+    p_al.add_argument("repo", type=Path, help="Path to the target repository")
+    p_al.add_argument(
+        "--protocol", default=None,
+        help="Protocol name for context",
+    )
+    p_al.add_argument("--manual", default=None, help="Semicolon-separated manual assumptions")
+    p_al.add_argument("--environment", default=None, help="Semicolon-separated environment assumptions")
+    p_al.add_argument("--config", default=None, help="Semicolon-separated config dependencies")
+    p_al.add_argument("--external-actor", default=None, dest="external_actor", help="Semicolon-separated external actor assumptions")
+    p_al.add_argument("--timing", default=None, help="Semicolon-separated timing assumptions")
+    p_al.add_argument("--fee", default=None, help="Semicolon-separated fee assumptions")
+    p_al.add_argument("--prior-artifacts", default=None, dest="prior_artifacts", help="Semicolon-separated paths to prior-phase JSON artifacts")
+    p_al.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    _add_common_flags(p_al)
+    p_al.set_defaults(func=_cmd_assumption_liveness)
+
+    # ── 2.10 scenario-harness ───────────────────────────────────────────
+    p_sh = sub.add_parser(
+        "scenario-harness",
+        aliases=["sh"],
+        help="Phase 2.10 — scenario harness generator → scenario-harnesses.json",
+    )
+    p_sh.add_argument("repo", type=Path, help="Path to the target repository")
+    p_sh.add_argument(
+        "--protocol", default=None,
+        help="Protocol name for context",
+    )
+    p_sh.add_argument(
+        "--prior-artifacts", default=None, dest="prior_artifacts",
+        help="Semicolon-separated paths to prior-phase JSON artifacts",
+    )
+    p_sh.add_argument(
+        "--categories", default=None,
+        help="Comma-separated focus categories (e.g. 'low-traffic,config-drift')",
+    )
+    p_sh.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    _add_common_flags(p_sh)
+    p_sh.set_defaults(func=_cmd_scenario_harness)
+
+    # ── 2.11 state-machine-analysis ─────────────────────────────────────
+    p_sma = sub.add_parser(
+        "state-machine-analysis",
+        aliases=["sma"],
+        help="Phase 2.11 — state machine extraction and risk analysis → state-machine-analysis.json",
+    )
+    p_sma.add_argument("repo", type=Path, help="Path to the target repository")
+    p_sma.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_sma.set_defaults(func=_cmd_state_machine_analysis)
+
+    # ── 2.x cross-chain-code-scan ───────────────────────────────────────
+    p_ccs = sub.add_parser(
+        "cross-chain-code-scan",
+        aliases=["ccs"],
+        help="Phase 2.x — cross-chain code pattern scan → cross-chain-code-scan.json",
+    )
+    p_ccs.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ccs.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ccs.set_defaults(func=_cmd_cross_chain_code_scan)
 
     # ── 3.1.1 standard-static-analyzers ────────────────────────────────
     p_ssa = sub.add_parser(
@@ -3152,6 +4175,7 @@ def main() -> None:
     p_ep.add_argument("--threat-model", type=Path, default=None, dest="threat_model")
     p_ep.add_argument("--scope", type=Path, default=None)
     p_ep.add_argument("--attack-surface", type=Path, default=None, dest="attack_surface")
+    p_ep.add_argument("--fingerprint", type=Path, default=None)
     p_ep.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
@@ -3353,6 +4377,89 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_rws.set_defaults(func=_cmd_review_workspace)
+
+    # ── 4C add-finding ───────────────────────────────────────────────
+    p_af = sub.add_parser(
+        "add-finding",
+        aliases=["adf"],
+        help="Phase 4C — record a manual review finding → findings.json",
+    )
+    p_af.add_argument("repo", type=Path, help="Path to the target repository")
+    p_af.add_argument("--title", type=str, required=True)
+    p_af.add_argument("--severity", type=str, required=True)
+    p_af.add_argument("--description", type=str, required=True)
+    p_af.add_argument("--file", type=str, default="")
+    p_af.add_argument("--line", type=int, default=0)
+    p_af.add_argument("--lane", type=str, default="")
+    p_af.add_argument("--status", type=str, default="open")
+    p_af.add_argument("--risk-cluster", type=str, default="", dest="risk_cluster")
+    p_af.add_argument("--attack-objective", type=int, default=0, dest="attack_objective")
+    p_af.add_argument("--hypothesis", type=str, default="")
+    p_af.add_argument("--needs-poc", action="store_true", dest="needs_poc")
+    p_af.add_argument("--needs-fuzz", action="store_true", dest="needs_fuzz")
+    p_af.add_argument("--needs-formal", action="store_true", dest="needs_formal")
+    p_af.add_argument("--finding-id", type=str, default="", dest="finding_id")
+    p_af.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_af.set_defaults(func=_cmd_add_finding)
+
+    # ── 4C add-suspicious-site ───────────────────────────────────────
+    p_ss = sub.add_parser(
+        "add-suspicious-site",
+        aliases=["ass"],
+        help="Phase 4C — record a suspicious code site → suspicious-sites.json",
+    )
+    p_ss.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ss.add_argument("--file", type=str, required=True)
+    p_ss.add_argument("--function", type=str, required=True)
+    p_ss.add_argument("--reason", type=str, required=True)
+    p_ss.add_argument("--lane", type=str, default="")
+    p_ss.add_argument("--severity", type=str, default="")
+    p_ss.add_argument("--hypothesis", type=str, default="")
+    p_ss.add_argument("--risk-cluster", type=str, default="", dest="risk_cluster")
+    p_ss.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ss.set_defaults(func=_cmd_add_suspicious_site)
+
+    # ── 4C promote-candidate ─────────────────────────────────────────
+    p_pc = sub.add_parser(
+        "promote-candidate",
+        aliases=["prc"],
+        help="Phase 4C — promote finding to exploit candidate → exploit-candidates.json",
+    )
+    p_pc.add_argument("repo", type=Path, help="Path to the target repository")
+    p_pc.add_argument("--finding-id", type=str, required=True, dest="finding_id")
+    p_pc.add_argument("--title", type=str, required=True)
+    p_pc.add_argument("--severity", type=str, required=True)
+    p_pc.add_argument("--attack-path", type=str, required=True, dest="attack_path")
+    p_pc.add_argument("--lane", type=str, default="")
+    p_pc.add_argument("--ready-for-poc", action="store_true", dest="ready_for_poc")
+    p_pc.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_pc.set_defaults(func=_cmd_promote_candidate)
+
+    # ── 4C add-untested-invariant ────────────────────────────────────
+    p_ui = sub.add_parser(
+        "add-untested-invariant",
+        aliases=["aui"],
+        help="Phase 4C — record untested invariant → untested-invariants.json",
+    )
+    p_ui.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ui.add_argument("--description", type=str, required=True)
+    p_ui.add_argument("--category", type=str, default="")
+    p_ui.add_argument("--source", type=str, default="")
+    p_ui.add_argument("--invariant-id", type=str, default="", dest="invariant_id")
+    p_ui.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ui.set_defaults(func=_cmd_add_untested_invariant)
 
     # ── 9A remediation-check ─────────────────────────────────────────
     p_rc = sub.add_parser(

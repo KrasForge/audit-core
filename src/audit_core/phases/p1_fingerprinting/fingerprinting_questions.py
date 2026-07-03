@@ -18,9 +18,9 @@ and answers 20 structured questions.  Populates or enriches:
 Questions whose data was already captured by prior passes are validated
 (gaps flagged).  New patterns for Q5, Q13, Q14, Q16–Q18, Q20 are scanned
 from source files.
-"""
 
 from __future__ import annotations
+"""
 
 import re
 from dataclasses import dataclass, field
@@ -103,6 +103,182 @@ ASYNC_BRIDGE = re.compile(
     r"\b(lzReceive|ccipReceive|_nonblockingLzReceive|receiveMessage"
     r"|relayMessage|trustedRemote|endpoint\.send|sendToL\d"
     r"|bridgeMessage|crossChainCall|receivePayload)\b",
+    re.MULTILINE,
+)
+# 11.3: Bridge receiver functions (LayerZero, CCIP, Axelar, Wormhole, etc.)
+BRIDGE_RECEIVER = re.compile(
+    r"function\s+(_?lzReceive|_?nonblockingLzReceive|ccipReceive"
+    r"|onMessageReceived|handleReceiveMessage|receivePayload"
+    r"|_executeMessage|receiveWormholeMessages|executeWithToken)\s*\(",
+    re.MULTILINE,
+)
+# 11.3: Source chain / sender verification keywords
+BRIDGE_SRC_CHAIN_CHECK = re.compile(
+    r"\b(srcChainId|sourceChainId|sourceChain|_srcChainId|srcEid"
+    r"|_origin\.srcEid|trustedRemoteLookup|isTrustedRemote"
+    r"|_srcAddress|trustedRemote|onlyTrustedRemote)\b",
+    re.MULTILINE,
+)
+# 11.5: Sequential nonce patterns
+BRIDGE_NONCE_SEQ = re.compile(
+    r"\b(inboundNonce|nextNonce|receivedNonces|nonceMapping"
+    r"|failedMessages|storedPayload|nonce\s*\+\+|nonce\s*\+=\s*1"
+    r"|messageNonce|_nonces)\b",
+    re.MULTILINE,
+)
+# 11.5: Non-blocking / retry patterns (mitigate nonce gap)
+BRIDGE_NONBLOCKING = re.compile(
+    r"\b(nonblockingLzReceive|retryMessage|retryPayload"
+    r"|forceResumeReceive|failedMessages|storedPayload)\b",
+    re.MULTILINE,
+)
+# 12.2: Flash mint detection
+FLASH_MINT_FUNC = re.compile(
+    r"\b(flashMint|flashLoan|ERC3156FlashLender|IERC3156"
+    r"|maxFlashLoan|_flashMint)\b",
+    re.MULTILINE,
+)
+# 12.2: totalSupply used as pricing/governance invariant
+TOTAL_SUPPLY_INVARIANT = re.compile(
+    r"(require\s*\([^)]*totalSupply|totalSupply\s*[><=!]=?"
+    r"|quorum.*totalSupply|price.*totalSupply|totalSupply.*price"
+    r"|totalSupply.*quorum)",
+    re.MULTILINE,
+)
+# 12.4: Flash fee function
+FLASH_FEE_FUNC = re.compile(
+    r"function\s+flashFee\s*\(",
+    re.MULTILINE,
+)
+# 12.4: Flash fee returning zero
+FLASH_FEE_ZERO = re.compile(
+    r"function\s+flashFee\s*\([^)]*\)[^{]*\{[^}]*return\s+0\s*;",
+    re.DOTALL,
+)
+# 13.4: SELFDESTRUCT usage (deprecated post-EIP-6780)
+EVM_SELFDESTRUCT = re.compile(
+    r"\bselfdestruct\s*\(",
+    re.MULTILINE,
+)
+# 13.5: extcodesize / code.length check (EOA check bypass in constructor)
+EVM_EXTCODESIZE_CHECK = re.compile(
+    r"(extcodesize\s*\([^)]*\)\s*==\s*0"
+    r"|\bcode\.length\s*==\s*0"
+    r"|isContract\s*\([^)]*\))",
+    re.MULTILINE,
+)
+# 13.6: msg.value inside for/while loop
+EVM_MSG_VALUE_IN_LOOP = re.compile(
+    r"(for|while)\s*\([^)]*\)\s*\{.{0,2000}?msg\.value",
+    re.DOTALL,
+)
+# 14.3: State transition guard (require(state == ...) near state assignment)
+LOGIC_STATE_TRANSITION_GUARD = re.compile(
+    r"require\s*\([^)]*(?:state|status)\s*==\s*",
+    re.MULTILINE,
+)
+# 14.3: State assignment (state = State.X)
+LOGIC_STATE_ASSIGNMENT = re.compile(
+    r"\b(?:state|status)\s*=\s*(?:State|Status)\.",
+    re.MULTILINE,
+)
+# 14.4: Staking/validator contract indicators
+LOGIC_STAKING_FUNC = re.compile(
+    r"function\s+(stake|deposit|delegate|registerValidator|createValidator)\s*\(",
+    re.MULTILINE,
+)
+# 14.4: Slash/penalty function
+LOGIC_SLASH_FUNC = re.compile(
+    r"\b(slash|slashValidator|penalty|penalize|confiscate|seize)\s*\(",
+    re.MULTILINE,
+)
+# 14.5: Interest rate model functions
+LOGIC_RATE_FUNC = re.compile(
+    r"function\s+(getBorrowRate|getSupplyRate|utilizationRate"
+    r"|baseRatePerBlock|baseRatePerSecond|getInterestRate"
+    r"|calculateInterestRate|interestRateModel)\s*\(",
+    re.MULTILINE,
+)
+# 14.5: Rate boundary clamping (min/max near rate)
+LOGIC_RATE_CLAMP = re.compile(
+    r"(?:Math\.min|Math\.max)\s*\([^)]*(?:rate|Rate|utilization)"
+    r"|(?:min|max)\([^)]*(?:rate|Rate|utilization)"
+    r"|(?:rate|Rate|utilization)\s*(?:>=?|<=?)\s*(?:\d|[A-Z_]+|1e)"
+    r"|(?:rate|Rate|utilization)[^;\n]*(?:Math\.min|Math\.max|min\(|max\()",
+    re.MULTILINE,
+)
+# 14.6: FIFO / queue ordering enforcement
+LOGIC_QUEUE_FIFO = re.compile(
+    r"\b(firstInQueue|queueHead|queueTail|nextInQueue|queueIndex"
+    r"|processQueue|fulfillQueue|partialFill|partialWithdraw)\b",
+    re.MULTILINE,
+)
+# 14.6: Bounded queue length
+LOGIC_QUEUE_BOUNDED = re.compile(
+    r"(require\s*\([^)]*(?:queue|Queue)\.length\s*<"
+    r"|maxQueueLength|MAX_QUEUE|queueLimit)",
+    re.MULTILINE,
+)
+# 15.2: Commit-reveal pattern (commit function + reveal function)
+INFO_COMMIT_FUNC = re.compile(
+    r"function\s+commit\w*\s*\([^)]*bytes32",
+    re.MULTILINE,
+)
+INFO_REVEAL_FUNC = re.compile(
+    r"function\s+reveal\w*\s*\(",
+    re.MULTILINE,
+)
+# 15.2: Commitment hash with salt/nonce
+INFO_COMMIT_SALT = re.compile(
+    r"keccak256\s*\([^)]*(?:salt|nonce|secret|sender|msg\.sender)",
+    re.MULTILINE,
+)
+# 15.3: Sensitive calldata parameters (bid amounts, trade values, reveal values)
+INFO_SENSITIVE_PARAM = re.compile(
+    r"function\s+(?:bid|placeBid|submitBid|swap|trade|reveal"
+    r"|submitOrder|placeOrder|commit)\s*\([^)]*(?:uint256|uint128|int256)",
+    re.MULTILINE,
+)
+# 15.3: Private/encrypted submission pattern
+INFO_PRIVATE_SUBMIT = re.compile(
+    r"\b(encryptedBid|sealedBid|privateTx|flashbots"
+    r"|privateMempool|submarineSend|commitHash)\b",
+    re.MULTILINE,
+)
+# 7.4: Transparent proxy pattern (selector clash risk)
+PROXY_TRANSPARENT = re.compile(
+    r"\b(TransparentUpgradeableProxy|TransparentProxy"
+    r"|AdminUpgradeabilityProxy|ProxyAdmin)\b",
+    re.MULTILINE,
+)
+# 7.4: ProxyAdmin usage (mitigates selector clash by isolating admin calls)
+PROXY_ADMIN_ISOLATED = re.compile(
+    r"\b(ProxyAdmin|ifAdmin|_fallback\s*\(\)|admin\(\)\s*==\s*msg\.sender"
+    r"|onlyProxyAdmin|_setAdmin)\b",
+    re.MULTILINE,
+)
+# 7.5: Beacon proxy pattern (shared upgrade risk)
+PROXY_BEACON = re.compile(
+    r"\b(BeaconProxy|UpgradeableBeacon|IBeacon|beacon\.implementation"
+    r"|_beacon|setBeacon)\b",
+    re.MULTILINE,
+)
+# 7.5: Canary / staged rollout mechanism (mitigates beacon risk)
+PROXY_BEACON_STAGED = re.compile(
+    r"\b(canary|staged|phased|rollout|gradual|batchUpgrade"
+    r"|upgradeSubset|pilotBeacon)\b",
+    re.MULTILINE,
+)
+# 7.7: Immutable variable declaration
+PROXY_IMMUTABLE_VAR = re.compile(
+    r"\b\w+\s+(?:public\s+|private\s+|internal\s+)?immutable\s+\w+",
+    re.MULTILINE,
+)
+# 7.7: Upgradeable / proxy inheritance pattern
+PROXY_UPGRADEABLE = re.compile(
+    r"\b(Initializable|UUPSUpgradeable|TransparentUpgradeableProxy"
+    r"|ERC1967Upgrade|_authorizeUpgrade|upgradeTo|upgradeToAndCall"
+    r"|OwnableUpgradeable|ERC20Upgradeable)\b",
     re.MULTILINE,
 )
 ASYNC_EPOCH = re.compile(
@@ -204,7 +380,6 @@ ERROR_FALLBACK = re.compile(
     re.MULTILINE,
 )
 
-# Q18: Data encoding & parsing
 ENCODING_DECODE = re.compile(
     r"abi\.decode\s*\(", re.MULTILINE,
 )
@@ -228,8 +403,29 @@ ENCODING_MULTICALL = re.compile(
     re.MULTILINE,
 )
 
+# Governance & Voting (Bug Class 10) patterns
+# 10.2: Proposal snapshot timing
+GOV_SNAPSHOT_AT_CREATION = re.compile(r"snapshot\s*=\s*block\.number|block\.timestamp", re.MULTILINE)
+GOV_SNAPSHOT_FUTURE = re.compile(r"snapshotBlock|snapshotTime|futureSnapshot", re.MULTILINE)
+# 10.3: Quorum calculation
+GOV_QUORUM_TOTALSUPPLY = re.compile(r"quorum\s*=\s*totalSupply|totalSupply\s*\(", re.MULTILINE)
+GOV_QUORUM_SNAPSHOT = re.compile(r"quorum\s*=\s*snapshot|snapshotTotalSupply|snapshot\s*\(", re.MULTILINE)
+# 10.4: Timelock bypass — detect execute functions, then check timelock presence separately
+GOV_EXECUTE_FUNCTION = re.compile(
+    r"\bfunction\s+execute\w*\s*\(", re.MULTILINE,
+)
+GOV_TIMELOCK_REF = re.compile(
+    r"(?:TimelockController|ITimelock|timelockDelay|_timelock|timelock\s*[=.(]|delay\s*>=?\s*\d|eta\s*[><=]|require\s*\([^)]*delay)",
+    re.MULTILINE,
+)
+# 10.5: Vote double-counting — require both delegation AND direct voting
+GOV_DELEGATE_FUNC = re.compile(r"\bdelegate\w*\s*\(", re.MULTILINE)
+GOV_VOTE_FUNC = re.compile(r"\b(castVote|_countVote|votingPower|getVotes)\s*\(", re.MULTILINE)
+GOV_CROSS_CHAIN_VOTE = re.compile(r"crossChainVote|voteAggregator|aggregateVotes", re.MULTILINE)
+
 
 # ── per-file scan ───────────────────────────────────────────────────────────
+
 
 @dataclass
 class _FileScan:
@@ -270,6 +466,56 @@ class _FileScan:
     has_merkle: bool = False
     has_eip712: bool = False
     has_multicall: bool = False
+    # Governance & Voting (10.2-10.5)
+    gov_snapshot_at_creation: bool = False
+    gov_snapshot_future: bool = False
+    gov_quorum_totalsupply: bool = False
+    gov_quorum_snapshot: bool = False
+    gov_has_execute: bool = False
+    gov_has_timelock: bool = False
+    gov_has_delegate: bool = False
+    gov_has_vote: bool = False
+    gov_cross_chain_vote: bool = False
+    # bridge / cross-chain (11.3, 11.5)
+    bridge_has_receiver: bool = False
+    bridge_has_src_check: bool = False
+    bridge_has_nonce_seq: bool = False
+    bridge_has_nonblocking: bool = False
+    # flash loan / composability (12.2, 12.4)
+    flash_has_mint: bool = False
+    flash_has_supply_invariant: bool = False
+    flash_has_fee_func: bool = False
+    flash_fee_zero: bool = False
+    # EVM-level / low-level (13.4, 13.5, 13.6)
+    evm_has_selfdestruct: bool = False
+    evm_extcodesize_check: bool = False
+    evm_msg_value_in_loop: bool = False
+    # logic errors (14.3, 14.4, 14.5, 14.6)
+    logic_has_state_enum: bool = False
+    logic_has_state_guard: bool = False
+    logic_has_state_assign: bool = False
+    logic_has_staking: bool = False
+    logic_has_slash: bool = False
+    logic_has_rate_func: bool = False
+    logic_has_rate_clamp: bool = False
+    logic_has_withdrawal_queue: bool = False
+    logic_has_queue_fifo: bool = False
+    logic_has_queue_bounded: bool = False
+    # information disclosure (15.2, 15.3)
+    info_has_commit: bool = False
+    info_has_reveal: bool = False
+    info_has_commit_salt: bool = False
+    info_has_sensitive_param: bool = False
+    info_has_private_submit: bool = False
+    # upgrade & proxy (7.4, 7.5, 7.7)
+    proxy_has_transparent: bool = False
+    proxy_has_admin_isolated: bool = False
+    proxy_has_beacon: bool = False
+    proxy_has_beacon_staged: bool = False
+    proxy_has_immutable_var: bool = False
+    proxy_has_upgradeable: bool = False
+    # Q18 – abi.encodePacked dynamic-type collision
+    encode_packed_dynamic_collision: bool = False
     # complexity (for Q20)
     line_count: int = 0
     external_calls: int = 0
@@ -290,6 +536,7 @@ def _scan_file(path: Path, rel: str) -> _FileScan:
         t = m.group(1)
         if t not in result.async_withdrawal:
             result.async_withdrawal.append(t)
+
     for m in ASYNC_BRIDGE.finditer(text):
         t = m.group(1)
         if t not in result.async_bridge:
@@ -360,11 +607,101 @@ def _scan_file(path: Path, rel: str) -> _FileScan:
 
     # Q18: Encoding
     result.abi_decode = len(ENCODING_DECODE.findall(text))
-    result.encode_packed = len(ENCODING_ENCODE_PACKED.findall(text))
+    # Count encodePacked and check for dynamic type collision risk
+    encode_packed_matches = list(ENCODING_ENCODE_PACKED.finditer(text))
+    result.encode_packed = len(encode_packed_matches)
+    # Heuristic: flag if any encodePacked call has >=2 dynamic types
+    result.encode_packed_dynamic_collision = False
+    for m in encode_packed_matches:
+        # Try to extract argument list (simple heuristic, not full parser)
+        start = m.end()
+        depth = 1
+        args = ""
+        for i, c in enumerate(text[start:], start):
+            if c == '(':
+                depth += 1
+            elif c == ')':
+                depth -= 1
+                if depth == 0:
+                    args = text[start:i]
+                    break
+        # Check for multiple dynamic types by argument name
+        if args:
+            # Split on commas, strip whitespace
+            argnames = [a.strip() for a in args.split(',') if a.strip()]
+            # Heuristic: names like s1, s2, arr1, arr2, bytes, string, ...[]
+            dyn_count = 0
+            for a in argnames:
+                if (
+                    'string' in a
+                    or 'bytes' in a
+                    or a.endswith('[]')
+                    or a.startswith('s')  # s1, s2
+                    or a.startswith('arr')  # arr1, arr2
+                ):
+                    dyn_count += 1
+            if dyn_count >= 2:
+                result.encode_packed_dynamic_collision = True
+                break
     result.calldata_slice = len(ENCODING_CALLDATA_SLICE.findall(text))
     result.has_merkle = bool(ENCODING_MERKLE.search(text))
     result.has_eip712 = bool(ENCODING_EIP712.search(text))
     result.has_multicall = bool(ENCODING_MULTICALL.search(text))
+
+    # Governance & Voting (10.2-10.5)
+    result.gov_snapshot_at_creation = bool(GOV_SNAPSHOT_AT_CREATION.search(text))
+    result.gov_snapshot_future = bool(GOV_SNAPSHOT_FUTURE.search(text))
+    result.gov_quorum_totalsupply = bool(GOV_QUORUM_TOTALSUPPLY.search(text))
+    result.gov_quorum_snapshot = bool(GOV_QUORUM_SNAPSHOT.search(text))
+    result.gov_has_execute = bool(GOV_EXECUTE_FUNCTION.search(text))
+    result.gov_has_timelock = bool(GOV_TIMELOCK_REF.search(text))
+    result.gov_has_delegate = bool(GOV_DELEGATE_FUNC.search(text))
+    result.gov_has_vote = bool(GOV_VOTE_FUNC.search(text))
+    result.gov_cross_chain_vote = bool(GOV_CROSS_CHAIN_VOTE.search(text))
+
+    # Bridge / cross-chain (11.3, 11.5)
+    result.bridge_has_receiver = bool(BRIDGE_RECEIVER.search(text))
+    result.bridge_has_src_check = bool(BRIDGE_SRC_CHAIN_CHECK.search(text))
+    result.bridge_has_nonce_seq = bool(BRIDGE_NONCE_SEQ.search(text))
+    result.bridge_has_nonblocking = bool(BRIDGE_NONBLOCKING.search(text))
+
+    # Flash loan / composability (12.2, 12.4)
+    result.flash_has_mint = bool(FLASH_MINT_FUNC.search(text))
+    result.flash_has_supply_invariant = bool(TOTAL_SUPPLY_INVARIANT.search(text))
+    result.flash_has_fee_func = bool(FLASH_FEE_FUNC.search(text))
+    result.flash_fee_zero = bool(FLASH_FEE_ZERO.search(text))
+
+    # EVM-level / low-level (13.4, 13.5, 13.6)
+    result.evm_has_selfdestruct = bool(EVM_SELFDESTRUCT.search(text))
+    result.evm_extcodesize_check = bool(EVM_EXTCODESIZE_CHECK.search(text))
+    result.evm_msg_value_in_loop = bool(EVM_MSG_VALUE_IN_LOOP.search(text))
+
+    # Logic errors (14.3, 14.4, 14.5, 14.6)
+    result.logic_has_state_enum = bool(LIFECYCLE_STATE_VAR.search(text))
+    result.logic_has_state_guard = bool(LOGIC_STATE_TRANSITION_GUARD.search(text))
+    result.logic_has_state_assign = bool(LOGIC_STATE_ASSIGNMENT.search(text))
+    result.logic_has_staking = bool(LOGIC_STAKING_FUNC.search(text))
+    result.logic_has_slash = bool(LOGIC_SLASH_FUNC.search(text))
+    result.logic_has_rate_func = bool(LOGIC_RATE_FUNC.search(text))
+    result.logic_has_rate_clamp = bool(LOGIC_RATE_CLAMP.search(text))
+    result.logic_has_withdrawal_queue = bool(ASYNC_WITHDRAWAL_QUEUE.search(text))
+    result.logic_has_queue_fifo = bool(LOGIC_QUEUE_FIFO.search(text))
+    result.logic_has_queue_bounded = bool(LOGIC_QUEUE_BOUNDED.search(text))
+
+    # Information disclosure (15.2, 15.3)
+    result.info_has_commit = bool(INFO_COMMIT_FUNC.search(text))
+    result.info_has_reveal = bool(INFO_REVEAL_FUNC.search(text))
+    result.info_has_commit_salt = bool(INFO_COMMIT_SALT.search(text))
+    result.info_has_sensitive_param = bool(INFO_SENSITIVE_PARAM.search(text))
+    result.info_has_private_submit = bool(INFO_PRIVATE_SUBMIT.search(text))
+
+    # Upgrade & proxy (7.4, 7.5, 7.7)
+    result.proxy_has_transparent = bool(PROXY_TRANSPARENT.search(text))
+    result.proxy_has_admin_isolated = bool(PROXY_ADMIN_ISOLATED.search(text))
+    result.proxy_has_beacon = bool(PROXY_BEACON.search(text))
+    result.proxy_has_beacon_staged = bool(PROXY_BEACON_STAGED.search(text))
+    result.proxy_has_immutable_var = bool(PROXY_IMMUTABLE_VAR.search(text))
+    result.proxy_has_upgradeable = bool(PROXY_UPGRADEABLE.search(text))
 
     # Complexity for Q20
     result.external_calls = len(
@@ -374,38 +711,499 @@ def _scan_file(path: Path, rel: str) -> _FileScan:
     return result
 
 
-# ── Q5: build async boundaries ─────────────────────────────────────────────
+# ── Soroban / Rust source helpers & scanner ─────────────────────────────────
 
-def build_async_boundaries(scans: list[_FileScan]) -> list[AsyncBoundary]:
-    """Q5: Identify async boundaries from scan results."""
-    groups: dict[str, list[str]] = {
-        "withdrawal-queue": [],
-        "bridge-message": [],
-        "epoch-settlement": [],
-        "governance-proposal": [],
-        "vesting-cliff": [],
-        "two-step-ownership": [],
-    }
+_RS_SOURCE_DIRS = ("src", "contracts", "crates", "programs")
 
-    for s in scans:
-        if s.async_withdrawal:
-            groups["withdrawal-queue"].append(s.path)
-        if s.async_bridge:
-            groups["bridge-message"].append(s.path)
-        if s.async_epoch:
-            groups["epoch-settlement"].append(s.path)
-        if s.async_governance:
-            groups["governance-proposal"].append(s.path)
-        if s.async_vesting:
-            groups["vesting-cliff"].append(s.path)
-        if s.async_two_step:
-            groups["two-step-ownership"].append(s.path)
 
-    return [
-        AsyncBoundary(pattern=pat, files=_unique(files))
-        for pat, files in groups.items()
-        if files
+def _find_rs_source_root(repo: Path) -> Path:
+    for d in _RS_SOURCE_DIRS:
+        candidate = repo / d
+        if candidate.is_dir() and any(candidate.rglob("*.rs")):
+            return candidate
+    return repo
+
+
+def _collect_rs_source_files(repo: Path) -> list[Path]:
+    """Collect source .rs files, excluding tests, target/, and deps."""
+    root = _find_rs_source_root(repo)
+    all_rs = list(root.rglob("*.rs"))
+
+    source_files: list[Path] = []
+    for f in all_rs:
+        parts = f.relative_to(repo).parts
+        if "target" in parts:
+            continue
+        if any(p in ("test", "tests", "mock", "mocks") for p in parts):
+            continue
+        if f.name.startswith("test_") or f.name.endswith("_test.rs"):
+            continue
+        source_files.append(f)
+    return source_files
+
+
+# Soroban regex patterns for fingerprinting questions
+_SOL_FP_CROSS_CONTRACT = re.compile(
+    r"\binvoke_contract\b|\bcross_contract\b|\benv\.invoke_contract\b",
+    re.MULTILINE,
+)
+_SOL_FP_PAUSE = re.compile(
+    r"\bpause\b|\bunpause\b|\bis_paused\b|\bset_paused\b", re.MULTILINE
+)
+_SOL_FP_INIT = re.compile(
+    r"\bfn\s+initialize\b|\bfn\s+init\b|\bfn\s+__constructor\b", re.MULTILINE
+)
+_SOL_FP_MIGRATION = re.compile(
+    r"\bupdate_current_contract_wasm\b|\bmigrate\b|\bfn\s+upgrade\b", re.MULTILINE
+)
+_SOL_FP_TIMESTAMP = re.compile(
+    r"env\.ledger\(\)\.timestamp\(\)|ledger_timestamp|current_timestamp", re.MULTILINE
+)
+_SOL_FP_DEADLINE = re.compile(
+    r"\b(expiry|deadline|expires_at|valid_until|timeout)\b", re.MULTILINE | re.IGNORECASE
+)
+_SOL_FP_SOLVENCY = re.compile(
+    r"\b(total_supply|total_balance|reserve|collateral|balance)\b", re.MULTILINE | re.IGNORECASE
+)
+_SOL_FP_SHARE_ROUNDTRIP = re.compile(
+    r"(deposit.*withdraw|withdraw.*deposit|mint.*burn|burn.*mint)", re.DOTALL
+)
+_SOL_FP_UNWRAP = re.compile(r"\.unwrap\(\)", re.MULTILINE)
+_SOL_FP_EXPECT = re.compile(r"\.expect\(", re.MULTILINE)
+_SOL_FP_INVOKE = re.compile(r"\binvoke_contract\b", re.MULTILINE)
+_SOL_FP_MERKLE = re.compile(r"[Mm]erkle|merkle_root|merkle_proof", re.MULTILINE)
+_SOL_FP_MULTICALL = re.compile(r"\bmulticall\b|\bbatch_execute\b", re.MULTILINE)
+_SOL_FP_REQUIRE_AUTH = re.compile(r"require_auth\b", re.MULTILINE)
+_SOL_FP_LZ_RECEIVE = re.compile(
+    r"\blz_receive\b|\breceive_message\b|\bon_receive\b", re.MULTILINE
+)
+_SOL_FP_SRC_CHAIN_CHECK = re.compile(
+    r"(src_chain|source_chain|origin_chain|src_eid|source_eid)", re.MULTILINE
+)
+_SOL_FP_NONCE_SEQ = re.compile(
+    r"(nonce|sequence_number|msg_nonce|next_nonce)", re.MULTILINE
+)
+_SOL_FP_STAKING = re.compile(
+    r"\b(stake|unstake|staking|staked_balance)\b", re.MULTILINE | re.IGNORECASE
+)
+_SOL_FP_SLASH = re.compile(r"\bslash\b|\bpenalty\b|\bpenalize\b", re.MULTILINE | re.IGNORECASE)
+_SOL_FP_RATE = re.compile(
+    r"\b(exchange_rate|rate_per_share|conversion_rate|price_per_share)\b",
+    re.MULTILINE | re.IGNORECASE,
+)
+_SOL_FP_UPGRADE = re.compile(
+    r"\bupdate_current_contract_wasm\b|\bupgradeable\b|\bset_wasm_hash\b", re.MULTILINE
+)
+
+
+def _scan_rs_file(path: Path, rel: str) -> _FileScan:
+    """Scan a Rust/Soroban source file, populating _FileScan for the builders."""
+    result = _FileScan(path=rel)
+    try:
+        text = path.read_text(errors="replace")
+    except OSError:
+        return result
+
+    # Strip test modules
+    text_no_tests = re.sub(
+        r"#\[cfg\(test\)\]\s*mod\s+\w+\s*\{.*", "", text, flags=re.DOTALL
+    )
+    result.line_count = text_no_tests.count("\n") + 1
+
+    # Q5: Async — cross-contract calls act as async boundary
+    if _SOL_FP_CROSS_CONTRACT.search(text_no_tests):
+        result.async_bridge.append("cross-contract-invoke")
+
+    # Q13: Lifecycle
+    result.has_pause = bool(_SOL_FP_PAUSE.search(text_no_tests))
+    result.has_init = bool(_SOL_FP_INIT.search(text_no_tests))
+    result.has_migration = bool(_SOL_FP_MIGRATION.search(text_no_tests))
+
+    # Q14: Timing
+    result.has_timestamp = bool(_SOL_FP_TIMESTAMP.search(text_no_tests))
+    for m in _SOL_FP_DEADLINE.finditer(text_no_tests):
+        v = m.group(1)
+        if v not in result.deadline_vars:
+            result.deadline_vars.append(v)
+
+    # Q16: Invariants
+    for m in _SOL_FP_SOLVENCY.finditer(text_no_tests):
+        v = m.group(1)
+        if v not in result.solvency_vars:
+            result.solvency_vars.append(v)
+    result.share_roundtrip = bool(_SOL_FP_SHARE_ROUNDTRIP.search(text_no_tests))
+
+    # Q17: Error handling
+    result.unchecked_returns = len(_SOL_FP_UNWRAP.findall(text_no_tests))
+    result.low_level_calls = len(_SOL_FP_INVOKE.findall(text_no_tests))
+
+    # Q18: Encoding
+    result.has_merkle = bool(_SOL_FP_MERKLE.search(text_no_tests))
+    result.has_multicall = bool(_SOL_FP_MULTICALL.search(text_no_tests))
+
+    # Bridge (11.x)
+    result.bridge_has_receiver = bool(_SOL_FP_LZ_RECEIVE.search(text_no_tests))
+    result.bridge_has_src_check = bool(_SOL_FP_SRC_CHAIN_CHECK.search(text_no_tests))
+    result.bridge_has_nonce_seq = bool(_SOL_FP_NONCE_SEQ.search(text_no_tests))
+
+    # Logic (14.x)
+    result.logic_has_staking = bool(_SOL_FP_STAKING.search(text_no_tests))
+    result.logic_has_slash = bool(_SOL_FP_SLASH.search(text_no_tests))
+    result.logic_has_rate_func = bool(_SOL_FP_RATE.search(text_no_tests))
+
+    # Upgrade (7.x)
+    result.proxy_has_upgradeable = bool(_SOL_FP_UPGRADE.search(text_no_tests))
+
+    # Complexity for Q20
+    result.external_calls = len(_SOL_FP_INVOKE.findall(text_no_tests))
+
+    return result
+
+
+# ── Governance & Voting: build governance risks (10.2-10.5) ───────────────
+def build_governance_risks(scans: list[_FileScan]) -> list[EncodingRisk]:
+    """Detect governance/voting risks: 10.2-10.5."""
+    risks: list[EncodingRisk] = []
+    # 10.2: Proposal snapshot timing
+    files_snapshot_at_creation = [s.path for s in scans if s.gov_snapshot_at_creation]
+    files_snapshot_future = [s.path for s in scans if s.gov_snapshot_future]
+    if files_snapshot_at_creation:
+        risks.append(EncodingRisk(
+            pattern="Proposal snapshot at creation (may be front-runnable)",
+            files=_unique(files_snapshot_at_creation),
+        ))
+    if files_snapshot_future:
+        risks.append(EncodingRisk(
+            pattern="Proposal snapshot at future block (less front-running risk)",
+            files=_unique(files_snapshot_future),
+        ))
+    # 10.3: Quorum manipulation
+    files_quorum_totalsupply = [s.path for s in scans if s.gov_quorum_totalsupply]
+    files_quorum_snapshot = [s.path for s in scans if s.gov_quorum_snapshot]
+    if files_quorum_totalsupply:
+        risks.append(EncodingRisk(
+            pattern="Quorum based on totalSupply (manipulable)",
+            files=_unique(files_quorum_totalsupply),
+        ))
+    if files_quorum_snapshot:
+        risks.append(EncodingRisk(
+            pattern="Quorum based on snapshot (less manipulable)",
+            files=_unique(files_quorum_snapshot),
+        ))
+    # 10.4: Timelock bypass — flag execute functions without timelock references
+    files_execute_no_timelock = [
+        s.path for s in scans if s.gov_has_execute and not s.gov_has_timelock
     ]
+    files_execute_with_timelock = [
+        s.path for s in scans if s.gov_has_execute and s.gov_has_timelock
+    ]
+    if files_execute_no_timelock:
+        risks.append(EncodingRisk(
+            pattern="Governance execute without timelock (delay bypass risk)",
+            files=_unique(files_execute_no_timelock),
+        ))
+    if files_execute_with_timelock:
+        risks.append(EncodingRisk(
+            pattern="Governance execute with timelock (delay present)",
+            files=_unique(files_execute_with_timelock),
+        ))
+    # 10.5: Vote double-counting — flag when both delegation AND voting present
+    files_delegate_and_vote = [
+        s.path for s in scans if s.gov_has_delegate and s.gov_has_vote
+    ]
+    files_cross_chain_vote = [s.path for s in scans if s.gov_cross_chain_vote]
+    if files_delegate_and_vote:
+        risks.append(EncodingRisk(
+            pattern="Delegation and direct vote both present (double-count risk)",
+            files=_unique(files_delegate_and_vote),
+        ))
+    if files_cross_chain_vote:
+        risks.append(EncodingRisk(
+            pattern="Cross-chain vote aggregation (double-count risk)",
+            files=_unique(files_cross_chain_vote),
+        ))
+    return risks
+
+
+def build_bridge_risks(scans: list[_FileScan]) -> list[EncodingRisk]:
+    """11.3 & 11.5: Detect cross-chain bridge risk patterns."""
+    risks: list[EncodingRisk] = []
+    # 11.3: Receiver without source chain verification
+    files_receiver_no_src = [
+        s.path for s in scans if s.bridge_has_receiver and not s.bridge_has_src_check
+    ]
+    files_receiver_with_src = [
+        s.path for s in scans if s.bridge_has_receiver and s.bridge_has_src_check
+    ]
+    if files_receiver_no_src:
+        risks.append(EncodingRisk(
+            pattern="Bridge receiver without source chain/sender verification (spoofing risk)",
+            files=_unique(files_receiver_no_src),
+        ))
+    if files_receiver_with_src:
+        risks.append(EncodingRisk(
+            pattern="Bridge receiver with source chain verification",
+            files=_unique(files_receiver_with_src),
+        ))
+    # 11.5: Sequential nonce without non-blocking / retry
+    files_nonce_no_retry = [
+        s.path for s in scans if s.bridge_has_nonce_seq and not s.bridge_has_nonblocking
+    ]
+    files_nonce_with_retry = [
+        s.path for s in scans if s.bridge_has_nonce_seq and s.bridge_has_nonblocking
+    ]
+    if files_nonce_no_retry:
+        risks.append(EncodingRisk(
+            pattern="Sequential nonce without retry/non-blocking (message drop risk)",
+            files=_unique(files_nonce_no_retry),
+        ))
+    if files_nonce_with_retry:
+        risks.append(EncodingRisk(
+            pattern="Sequential nonce with non-blocking/retry pattern",
+            files=_unique(files_nonce_with_retry),
+        ))
+    return risks
+
+
+def build_flash_loan_risks(scans: list[_FileScan]) -> list[EncodingRisk]:
+    """12.2 & 12.4: Detect flash loan / composability risk patterns."""
+    risks: list[EncodingRisk] = []
+    # 12.2: Flash mint + totalSupply invariant = inflation risk
+    files_flash_mint = [s.path for s in scans if s.flash_has_mint]
+    files_supply_invariant = [
+        s.path for s in scans if s.flash_has_supply_invariant
+    ]
+    if files_flash_mint and files_supply_invariant:
+        risks.append(EncodingRisk(
+            pattern="Flash mint with totalSupply invariant (inflation manipulation risk)",
+            files=_unique(files_flash_mint + files_supply_invariant),
+        ))
+    elif files_flash_mint:
+        risks.append(EncodingRisk(
+            pattern="Flash mint/loan capability present",
+            files=_unique(files_flash_mint),
+        ))
+    # 12.4: Flash fee zero — no fee charged
+    files_fee_zero = [s.path for s in scans if s.flash_fee_zero]
+    files_fee_nonzero = [
+        s.path for s in scans if s.flash_has_fee_func and not s.flash_fee_zero
+    ]
+    if files_fee_zero:
+        risks.append(EncodingRisk(
+            pattern="Flash loan fee returns zero (no-cost flash loan risk)",
+            files=_unique(files_fee_zero),
+        ))
+    if files_fee_nonzero:
+        risks.append(EncodingRisk(
+            pattern="Flash loan fee function present (non-zero)",
+            files=_unique(files_fee_nonzero),
+        ))
+    return risks
+
+
+def build_evm_risks(scans: list[_FileScan]) -> list[EncodingRisk]:
+    """13.4, 13.5, 13.6: Detect EVM-level / low-level risk patterns."""
+    risks: list[EncodingRisk] = []
+    # 13.4: SELFDESTRUCT usage (post-EIP-6780 deprecation)
+    files_selfdestruct = [s.path for s in scans if s.evm_has_selfdestruct]
+    if files_selfdestruct:
+        risks.append(EncodingRisk(
+            pattern="selfdestruct usage (deprecated post-EIP-6780, only sends ETH)",
+            files=_unique(files_selfdestruct),
+        ))
+    # 13.5: extcodesize/code.length == 0 as EOA check (bypassable in constructor)
+    files_extcodesize = [s.path for s in scans if s.evm_extcodesize_check]
+    if files_extcodesize:
+        risks.append(EncodingRisk(
+            pattern="extcodesize/code.length == 0 as EOA check (bypassable in constructor)",
+            files=_unique(files_extcodesize),
+        ))
+    # 13.6: msg.value reuse in loop (same ETH counted multiple times)
+    files_msg_value_loop = [s.path for s in scans if s.evm_msg_value_in_loop]
+    if files_msg_value_loop:
+        risks.append(EncodingRisk(
+            pattern="msg.value used inside loop (same ETH counted multiple times)",
+            files=_unique(files_msg_value_loop),
+        ))
+    return risks
+
+
+def build_logic_risks(scans: list[_FileScan]) -> list[EncodingRisk]:
+    """14.3-14.6: Detect protocol-specific logic error risk patterns."""
+    risks: list[EncodingRisk] = []
+    # 14.3: State enum with assignments but no transition guards
+    files_state_no_guard = [
+        s.path for s in scans
+        if s.logic_has_state_enum and s.logic_has_state_assign
+        and not s.logic_has_state_guard
+    ]
+    files_state_with_guard = [
+        s.path for s in scans
+        if s.logic_has_state_enum and s.logic_has_state_assign
+        and s.logic_has_state_guard
+    ]
+    if files_state_no_guard:
+        risks.append(EncodingRisk(
+            pattern="State machine transitions without guards (invalid transition risk)",
+            files=_unique(files_state_no_guard),
+        ))
+    if files_state_with_guard:
+        risks.append(EncodingRisk(
+            pattern="State machine with transition guards present",
+            files=_unique(files_state_with_guard),
+        ))
+    # 14.4: Staking contract without slash/penalty
+    files_staking_no_slash = [
+        s.path for s in scans if s.logic_has_staking and not s.logic_has_slash
+    ]
+    files_staking_with_slash = [
+        s.path for s in scans if s.logic_has_staking and s.logic_has_slash
+    ]
+    if files_staking_no_slash:
+        risks.append(EncodingRisk(
+            pattern="Staking/validator without slash or penalty function",
+            files=_unique(files_staking_no_slash),
+        ))
+    if files_staking_with_slash:
+        risks.append(EncodingRisk(
+            pattern="Staking/validator with slash mechanism present",
+            files=_unique(files_staking_with_slash),
+        ))
+    # 14.5: Rate model without boundary clamping
+    files_rate_no_clamp = [
+        s.path for s in scans if s.logic_has_rate_func and not s.logic_has_rate_clamp
+    ]
+    files_rate_with_clamp = [
+        s.path for s in scans if s.logic_has_rate_func and s.logic_has_rate_clamp
+    ]
+    if files_rate_no_clamp:
+        risks.append(EncodingRisk(
+            pattern="Interest rate model without boundary clamping (edge case risk)",
+            files=_unique(files_rate_no_clamp),
+        ))
+    if files_rate_with_clamp:
+        risks.append(EncodingRisk(
+            pattern="Interest rate model with boundary clamping",
+            files=_unique(files_rate_with_clamp),
+        ))
+    # 14.6: Withdrawal queue without FIFO/partial fill or unbounded
+    files_queue_no_fifo = [
+        s.path for s in scans
+        if s.logic_has_withdrawal_queue and not s.logic_has_queue_fifo
+    ]
+    files_queue_unbounded = [
+        s.path for s in scans
+        if s.logic_has_withdrawal_queue and not s.logic_has_queue_bounded
+    ]
+    if files_queue_no_fifo:
+        risks.append(EncodingRisk(
+            pattern="Withdrawal queue without FIFO/partial fill enforcement",
+            files=_unique(files_queue_no_fifo),
+        ))
+    if files_queue_unbounded:
+        risks.append(EncodingRisk(
+            pattern="Withdrawal queue without bounded length (DoS griefing risk)",
+            files=_unique(files_queue_unbounded),
+        ))
+    return risks
+
+
+def build_info_disclosure_risks(scans: list[_FileScan]) -> list[EncodingRisk]:
+    """15.2 & 15.3: Detect information disclosure risk patterns."""
+    risks: list[EncodingRisk] = []
+    # 15.2: Commit-reveal without salt (predictable commitment)
+    files_commit_no_salt = [
+        s.path for s in scans
+        if s.info_has_commit and s.info_has_reveal and not s.info_has_commit_salt
+    ]
+    files_commit_with_salt = [
+        s.path for s in scans
+        if s.info_has_commit and s.info_has_reveal and s.info_has_commit_salt
+    ]
+    if files_commit_no_salt:
+        risks.append(EncodingRisk(
+            pattern="Commit-reveal without salt/nonce (predictable commitment)",
+            files=_unique(files_commit_no_salt),
+        ))
+    if files_commit_with_salt:
+        risks.append(EncodingRisk(
+            pattern="Commit-reveal with salt/nonce present",
+            files=_unique(files_commit_with_salt),
+        ))
+    # 15.3: Sensitive calldata without private submission
+    files_sensitive_no_private = [
+        s.path for s in scans
+        if s.info_has_sensitive_param and not s.info_has_private_submit
+    ]
+    files_sensitive_with_private = [
+        s.path for s in scans
+        if s.info_has_sensitive_param and s.info_has_private_submit
+    ]
+    if files_sensitive_no_private:
+        risks.append(EncodingRisk(
+            pattern="Sensitive parameters in calldata without private submission (front-runnable)",
+            files=_unique(files_sensitive_no_private),
+        ))
+    if files_sensitive_with_private:
+        risks.append(EncodingRisk(
+            pattern="Sensitive parameters with private/encrypted submission",
+            files=_unique(files_sensitive_with_private),
+        ))
+    return risks
+
+
+def build_upgrade_proxy_risks(scans: list[_FileScan]) -> list[EncodingRisk]:
+    """7.4, 7.5, 7.7: Detect upgrade & proxy risk patterns."""
+    risks: list[EncodingRisk] = []
+    # 7.4: Transparent proxy without isolated admin (selector clash)
+    files_transparent_no_admin = [
+        s.path for s in scans
+        if s.proxy_has_transparent and not s.proxy_has_admin_isolated
+    ]
+    files_transparent_with_admin = [
+        s.path for s in scans
+        if s.proxy_has_transparent and s.proxy_has_admin_isolated
+    ]
+    if files_transparent_no_admin:
+        risks.append(EncodingRisk(
+            pattern="Transparent proxy without ProxyAdmin isolation (selector clash risk)",
+            files=_unique(files_transparent_no_admin),
+        ))
+    if files_transparent_with_admin:
+        risks.append(EncodingRisk(
+            pattern="Transparent proxy with ProxyAdmin isolation present",
+            files=_unique(files_transparent_with_admin),
+        ))
+    # 7.5: Beacon proxy without staged rollout
+    files_beacon_no_staged = [
+        s.path for s in scans
+        if s.proxy_has_beacon and not s.proxy_has_beacon_staged
+    ]
+    files_beacon_with_staged = [
+        s.path for s in scans
+        if s.proxy_has_beacon and s.proxy_has_beacon_staged
+    ]
+    if files_beacon_no_staged:
+        risks.append(EncodingRisk(
+            pattern="Beacon proxy without staged rollout (shared upgrade risk across all proxies)",
+            files=_unique(files_beacon_no_staged),
+        ))
+    if files_beacon_with_staged:
+        risks.append(EncodingRisk(
+            pattern="Beacon proxy with staged/canary rollout mechanism",
+            files=_unique(files_beacon_with_staged),
+        ))
+    # 7.7: Immutable variables in upgradeable contracts
+    files_immutable_upgradeable = [
+        s.path for s in scans
+        if s.proxy_has_immutable_var and s.proxy_has_upgradeable
+    ]
+    if files_immutable_upgradeable:
+        risks.append(EncodingRisk(
+            pattern="Immutable variables in upgradeable contract (values lost on upgrade)",
+            files=_unique(files_immutable_upgradeable),
+        ))
+    return risks
 
 
 # ── Q13: build lifecycle ───────────────────────────────────────────────────
@@ -495,6 +1293,8 @@ def derive_invariants(
     """Q16: Derive plausible core invariants from code patterns."""
     invs: list[str] = []
 
+    # Filter out None values from scans
+    scans = [s for s in scans if s is not None]
     # Solvency
     has_total_assets = any("totalAssets" in s.solvency_vars for s in scans)
     has_total_debt = any(
@@ -607,11 +1407,19 @@ def build_encoding_risks(scans: list[_FileScan]) -> list[EncodingRisk]:
     """Q18: Identify data encoding and parsing risks."""
     risks: list[EncodingRisk] = []
 
+    # Standard encodePacked risk
     packed_files = [s.path for s in scans if s.encode_packed > 0]
     if packed_files:
         risks.append(EncodingRisk(
-            pattern="abi.encodePacked (hash collision risk with dynamic types)",
+            pattern="abi.encodePacked (hash collision risk)",
             files=_unique(packed_files),
+        ))
+    # Specific: encodePacked with multiple dynamic types (SWC-133)
+    packed_dyn_files = [s.path for s in scans if s.encode_packed_dynamic_collision]
+    if packed_dyn_files:
+        risks.append(EncodingRisk(
+            pattern="abi.encodePacked with multiple dynamic types (SWC-133 hash collision)",
+            files=_unique(packed_dyn_files),
         ))
 
     decode_files = [s.path for s in scans if s.abi_decode > 0]
@@ -922,10 +1730,20 @@ def run_fingerprinting_questions(
     """
     _log("starting fingerprinting questions (20-question synthesis)")
 
-    # Collect and scan source files
-    source_files = _collect_source_files(repo)
-    _log(f"scanning {len(source_files)} source files")
-    scans = [_scan_file(f, str(f.relative_to(repo))) for f in source_files]
+    # Soroban: use Rust source scanner
+    framework = fingerprint.get("framework", "")
+    if not framework:
+        framework = scope.get("target", {}).get("framework", "")
+    is_soroban = "soroban" in framework.lower() if framework else False
+
+    if is_soroban:
+        source_files = _collect_rs_source_files(repo)
+        _log(f"scanning {len(source_files)} Rust source files (Soroban)")
+        scans = [_scan_rs_file(f, str(f.relative_to(repo))) for f in source_files]
+    else:
+        source_files = _collect_source_files(repo)
+        _log(f"scanning {len(source_files)} source files")
+        scans = [_scan_file(f, str(f.relative_to(repo))) for f in source_files]
 
     # Q4: Dependencies (copy from fingerprint)
     fp_deps = fingerprint.get("dependencies", [])
@@ -962,6 +1780,41 @@ def run_fingerprinting_questions(
     # Q18: Encoding risks
     encoding_risks = build_encoding_risks(scans)
     _log(f"Q18: {len(encoding_risks)} encoding risk patterns")
+
+    # Governance & Voting risks (10.2-10.5)
+    governance_risks = build_governance_risks(scans)
+    _log(f"Governance: {len(governance_risks)} governance risk patterns")
+    encoding_risks.extend(governance_risks)
+
+    # Bridge / Cross-chain risks (11.3, 11.5)
+    bridge_risks = build_bridge_risks(scans)
+    _log(f"Bridge: {len(bridge_risks)} bridge risk patterns")
+    encoding_risks.extend(bridge_risks)
+
+    # Flash Loan / Composability risks (12.2, 12.4)
+    flash_loan_risks = build_flash_loan_risks(scans)
+    _log(f"Flash loan: {len(flash_loan_risks)} flash loan risk patterns")
+    encoding_risks.extend(flash_loan_risks)
+
+    # EVM-level / Low-level risks (13.4, 13.5, 13.6)
+    evm_risks = build_evm_risks(scans)
+    _log(f"EVM: {len(evm_risks)} EVM-level risk patterns")
+    encoding_risks.extend(evm_risks)
+
+    # Logic error risks (14.3-14.6)
+    logic_risks = build_logic_risks(scans)
+    _log(f"Logic: {len(logic_risks)} logic risk patterns")
+    encoding_risks.extend(logic_risks)
+
+    # Information disclosure risks (15.2, 15.3)
+    info_risks = build_info_disclosure_risks(scans)
+    _log(f"Info disclosure: {len(info_risks)} info disclosure risk patterns")
+    encoding_risks.extend(info_risks)
+
+    # Upgrade & Proxy risks (7.4, 7.5, 7.7)
+    upgrade_risks = build_upgrade_proxy_risks(scans)
+    _log(f"Upgrade/proxy: {len(upgrade_risks)} upgrade risk patterns")
+    encoding_risks.extend(upgrade_risks)
 
     # Q20: Attack surface summary
     attack_entries = build_attack_surface_summary(
@@ -1037,3 +1890,35 @@ def run_fingerprinting_questions(
 
     _log("done")
     return result
+
+# ── Q5: build async boundaries ─────────────────────────────────────────────
+def build_async_boundaries(scans: list[_FileScan]) -> list[AsyncBoundary]:
+    """Q5: Identify async boundaries from scan results."""
+    groups: dict[str, list[str]] = {
+        "withdrawal-queue": [],
+        "bridge-message": [],
+        "epoch-settlement": [],
+        "governance-proposal": [],
+        "vesting-cliff": [],
+        "two-step-ownership": [],
+    }
+
+    for s in scans:
+        if s.async_withdrawal:
+            groups["withdrawal-queue"].append(s.path)
+        if s.async_bridge:
+            groups["bridge-message"].append(s.path)
+        if s.async_epoch:
+            groups["epoch-settlement"].append(s.path)
+        if s.async_governance:
+            groups["governance-proposal"].append(s.path)
+        if s.async_vesting:
+            groups["vesting-cliff"].append(s.path)
+        if s.async_two_step:
+            groups["two-step-ownership"].append(s.path)
+
+    return [
+        AsyncBoundary(pattern=pat, files=_unique(files))
+        for pat, files in groups.items()
+        if files
+    ]

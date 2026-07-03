@@ -1,0 +1,107 @@
+rules:
+  # ── F-001 pattern: conditional transfer with unchecked raw branch ───
+  #
+  # When a flag selects between safeTransfer and raw transfer, the raw
+  # branch's return value is typically ignored.  This matters for
+  # non-compliant ERC-20s (e.g. USDT) that return false on failure
+  # instead of reverting.
+  #
+  # Real-world example (Whitechain Bridge _executeTokenTransfer):
+  #   if (useTransfer) {
+  #       IERC20(token).transfer(to, amount);   // return unchecked
+  #   } else {
+  #       IERC20(token).safeTransfer(to, amount);
+  #   }
+  #
+  # Bug-class: 6.3 — Unchecked ERC-20 return value (conditional path)
+
+  - id: conditional-transfer-unchecked-return
+    patterns:
+      - pattern: |
+          if (...) {
+              ...
+              $TOKEN.transfer($TO, $AMT);
+              ...
+          }
+      - pattern-not: |
+          if (...) {
+              ...
+              require($TOKEN.transfer($TO, $AMT), ...);
+              ...
+          }
+      - pattern-not: |
+          if (...) {
+              ...
+              bool $OK = $TOKEN.transfer($TO, $AMT);
+              ...
+          }
+    message: >-
+      ERC-20 `transfer()` return value is not checked inside a
+      conditional branch.  Non-standard tokens (USDT, BNB, etc.)
+      return false on failure instead of reverting.  Use
+      `safeTransfer` from SafeERC20 or check the return value.
+      [bug-class 6.3]
+    languages: [solidity]
+    severity: WARNING
+    metadata:
+      category: security
+      subcategory: bridge
+      bug-class: "6.3"
+      confidence: HIGH
+
+  - id: conditional-transferfrom-unchecked-return
+    patterns:
+      - pattern: |
+          if (...) {
+              ...
+              $TOKEN.transferFrom($FROM, $TO, $AMT);
+              ...
+          }
+      - pattern-not: |
+          if (...) {
+              ...
+              require($TOKEN.transferFrom($FROM, $TO, $AMT), ...);
+              ...
+          }
+      - pattern-not: |
+          if (...) {
+              ...
+              bool $OK = $TOKEN.transferFrom($FROM, $TO, $AMT);
+              ...
+          }
+    message: >-
+      ERC-20 `transferFrom()` return value is not checked inside a
+      conditional branch.  Non-standard tokens return false on failure
+      instead of reverting.  Use `safeTransferFrom` or check the
+      return value.
+      [bug-class 6.3]
+    languages: [solidity]
+    severity: WARNING
+    metadata:
+      category: security
+      subcategory: bridge
+      bug-class: "6.3"
+      confidence: HIGH
+
+  - id: ierc20-transfer-no-return-check
+    patterns:
+      - pattern: |
+          IERC20($TOKEN).transfer($TO, $AMT);
+      - pattern-not-inside: |
+          require(IERC20($TOKEN).transfer($TO, $AMT), ...);
+      - pattern-not-inside: |
+          bool $OK = IERC20($TOKEN).transfer($TO, $AMT);
+      - pattern-not-inside: |
+          if (IERC20($TOKEN).transfer($TO, $AMT)) { ... }
+    message: >-
+      `IERC20.transfer()` return value is ignored.  Use SafeERC20's
+      `safeTransfer` to handle non-standard tokens that return false
+      instead of reverting.
+      [bug-class 6.3]
+    languages: [solidity]
+    severity: WARNING
+    metadata:
+      category: security
+      subcategory: bridge
+      bug-class: "6.3"
+      confidence: HIGH

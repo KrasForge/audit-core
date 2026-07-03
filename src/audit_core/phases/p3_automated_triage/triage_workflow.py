@@ -220,6 +220,10 @@ def deduplicate_findings(findings: list[dict]) -> list[dict]:
 #: Patterns that are likely false positives — (detector_substring, file/context pattern)
 _FP_RULES: list[tuple[str, str, str]] = [
     # (detector pattern, file/context pattern, reason)
+    # Specific Slither reentrancy sub-variants must come BEFORE the generic
+    # "reentrancy" rule so the more-specific match wins.
+    ("reentrancy-benign", "", "Slither reentrancy-benign — state change after CALL with no exploitable desync"),
+    ("reentrancy-events", "", "Slither reentrancy-events — event emission after external call; not exploitable"),
     ("reentrancy", "view", "Reentrancy on view function — no state mutation"),
     ("reentrancy", "nonreentrant", "Reentrancy with nonReentrant guard"),
     ("uninitialized", "default", "Uninitialized variable with default-is-correct"),
@@ -414,7 +418,7 @@ def generate_triage_reasoning(
 
     On failure, items are left unchanged (graceful degradation).
     """
-    from audit_core.llm import available, complete_json
+    from audit_core.llm import available, complete_json, model_for_task
 
     if not available():
         _log("LLM backend not available, skipping triage reasoning")
@@ -456,6 +460,7 @@ def generate_triage_reasoning(
                     },
                 },
             },
+            model=model_for_task("triage_reasoning"),
         )
     except RuntimeError as exc:
         _log(f"LLM triage reasoning failed: {exc}")
@@ -661,6 +666,51 @@ def run_triage_workflow(
 
     # ── root-cause correlation ──────────────────────────────────────────
     assign_correlation_groups(confirmed, suspicious)
+
+    # ── heuristic confidence scoring for suspicious items ───────────────
+    scope_files: set[str] = set()
+    for sf in fingerprint.get("sourceFiles") or []:
+        if isinstance(sf, str):
+            scope_files.add(sf)
+        elif isinstance(sf, dict):
+            scope_files.add(sf.get("path", ""))
+    zero_cov_files: set[str] = set()
+    for zc in zero_coverage:
+        if isinstance(zc, dict):
+            zero_cov_files.add(zc.get("file", ""))
+        elif isinstance(zc, str):
+            zero_cov_files.add(zc)
+    cluster_names: set[str] = {
+        c.get("name", "") for c in risk_clusters if isinstance(c, dict)
+    }
+
+    for s in suspicious:
+        conf = 0.3  # base confidence for suspicious items
+
+        # Severity boost: check if reason mentions high/medium
+        reason_lower = s.reason.lower()
+        if "high" in reason_lower:
+            conf += 0.3
+        elif "medium" in reason_lower:
+            conf += 0.15
+
+        # In-scope file boost
+        if s.file and (s.file in scope_files or any(s.file.endswith(sf) for sf in scope_files if sf)):
+            conf += 0.1
+
+        # Zero-coverage area boost
+        if s.file and (s.file in zero_cov_files or any(s.file.endswith(zf) for zf in zero_cov_files if zf)):
+            conf += 0.1
+
+        # Correlation group boost (correlated findings are more credible)
+        if s.correlationGroup:
+            conf += 0.05
+
+        # Risk cluster match boost
+        if s.category and s.category in cluster_names:
+            conf += 0.15
+
+        s.confidence = min(conf, 1.0)
 
     # ── LLM-assisted reasoning ──────────────────────────────────────────
     if llm and repo is not None:

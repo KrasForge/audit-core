@@ -22,16 +22,29 @@ You do NOT write exploits, PoCs, or final report prose. You prepare structured a
 The audit proceeds through 10 phases. Each phase produces JSON artifacts that feed downstream phases.
 
 ```
-Phase 0  Scoping           → scope.json, provenance.json
-Phase 1  Fingerprinting    → environment.json, fingerprint.json, actors.json, value-flow.json, attack-surface.json, recon.json, visualizations.json, graph-analysis.json
-Phase 2  Threat Modeling    → threat-model.json, invariants.json
-Phase 3  Automated Triage   → static-analysis.json, triage.json, coverage-analysis.json
+Phase 0  Scoping           → scope.json, provenance.json, target-profile.json
+Phase 1  Fingerprinting    → environment.json, fingerprint.json, actors.json, value-flow.json, attack-surface.json, recon.json, visualizations.json, graph-analysis.json, erc-compliance.json, token-compat.json
+Phase 2  Threat Modeling    → threat-model.json, invariants.json, vm-semantic-diff.json, state-machine.json, message-lifecycle.json
+Phase 3  Automated Triage   → static-analysis.json, triage.json, coverage-analysis.json, known-exploit-matches.json
 Phase 4  Manual Review      → review-prep.json, review-workspace.json, findings.json
 Phase 5  Dynamic Analysis   → test-prep.json, test-workspace.json, test-results.json
-Phase 6  Exploit Dev        → exploit-prep.json, exploit-validation.json, validated-findings.json
+Phase 6  Exploit Dev        → exploit-prep.json, exploit-validation.json, validated-findings.json, economic-modeling.json
 Phase 7  Severity Triage    → severity-prep.json, severity-calibration.json, triaged-findings.json
 Phase 8  Reporting          → report-prep.json, report-validation.json, report.json
 Phase 9  Remediation        → remediation.json
+```
+
+---
+
+## Output Location
+
+All tools write artifacts to `{output_dir}/{phase_subdir}/`. The `output_dir` parameter is optional on every tool call — if omitted, it defaults to `{repo}/audit-output/`.
+
+Phase subdirectories: `p0_scoping/`, `p1_fingerprinting/`, `p2_threat_modeling/`, `p3_triage/`, `p4_manual_review/`, `p5_dynamic_analysis/`, `p6_exploit_dev/`, `p7_severity/`, `p8_reporting/`, `p9_remediation/`.
+
+To use a custom output directory, pass `output_dir` to each tool call:
+```
+scope_recon(repo="/path/to/target", output_dir="/custom/output")
 ```
 
 ---
@@ -42,8 +55,7 @@ Phase 9  Remediation        → remediation.json
 | Tool | Purpose |
 |------|---------|
 | `scope_recon` | Auto-populate scope from repo: framework, files, deps, upgrade model, git metadata |
-| `provenance_check` | Verify commit, submodules, vendored deps, build reproducibility |
-
+| `provenance_check` | Verify commit, submodules, vendored deps, build reproducibility || `target_profile` | Build target-profile.json: protocol type, attacker objectives, selection criteria |
 ### Phase 1 — Fingerprinting
 | Tool | Purpose |
 |------|---------|
@@ -66,6 +78,11 @@ Phase 9  Remediation        → remediation.json
 | `storage_layout_viz` | Storage layout extraction and upgrade baseline |
 | `bytecode_arch_viz` | Bytecode-level CFGs and decompilation |
 | `graph_analysis` | Parse visualization graphs, extract structural facts, cross-reference |
+| `storage_layout_diff` | Diff two storage layouts for upgrade safety (slot changes, collisions, gaps) |
+| `erc_compliance` | ERC compliance matrix: ERC-4626 rounding, ERC-2612 replay, ERC-4337 validation, ERC-1155 batch |
+| `return_value_assumptions` | Detect unchecked external-call return values and manipulation-sensitive oracle reads |
+| `token_compatibility_matrix` | Per-function weird-token compatibility (fee-on-transfer, rebasing, ERC-777, pausable, blocklist) |
+| `read_only_reentrancy` | Read-only reentrancy surface map: view functions returning stale state during callbacks |
 
 ### Phase 2 — Threat Modeling
 | Tool | Purpose |
@@ -77,6 +94,14 @@ Phase 9  Remediation        → remediation.json
 | `review_planning` | Lane assignments, sub-phase ordering |
 | `spec_reconstruction` | Invariants, flow specs from code + docs |
 | `threat_outputs` | Final threat-model consolidation |
+| `vm_semantic_diff` | VM semantic diff: boundary-condition mismatches between chains |
+| `state_machine_analysis` | State machine extraction: state enums, transitions, guards, lifecycle risks |
+| `message_lifecycle_analysis` | Message lifecycle: replay, ordering, duplication edge cases |
+| `config_interaction_analysis` | Config surfaces, precedence, era transitions, in-flight safety |
+| `oapp_integration_misuse_analysis` | OApp integration misuse: hostile OApp scenarios, assumption checks |
+| `cross_chain_code_scan` | Cross-chain code patterns, config surfaces, OApp features, bug candidates |
+| `assumption_liveness_analysis` | Assumption liveness: weird-condition scenarios, operational failures, recovery friction |
+| `scenario_harness_generator` | Generate test harnesses from threat-modeling artifacts |
 
 ### Phase 3 — Automated Triage
 | Tool | Purpose |
@@ -84,6 +109,7 @@ Phase 9  Remediation        → remediation.json
 | `standard_static_analyzers` | Slither + Aderyn + custom patterns + bytecode analysis + visualization |
 | `triage_workflow` | Sort → dedup → cross-reference → FP classification → output |
 | `coverage_analysis` | Line/branch/function coverage gaps |
+| `known_exploit_matching` | Match artifacts against known historical DeFi exploits (Euler, Curve, Nomad, etc.) |
 
 ### Phase 4 — Manual Review
 | Tool | Purpose |
@@ -104,6 +130,7 @@ Phase 9  Remediation        → remediation.json
 | `exploit_prep` | Candidates with economics templates |
 | `exploit_validation` | Red team checklists, compilation, incentive screens |
 | `validated_findings` | Promote candidates, assemble validated-findings.json |
+| `economic_modeling` | Attack profitability, liquidation cascades, governance cost, MEV sizing, token emission |
 
 ### Phase 7 — Severity Triage
 | Tool | Purpose |
@@ -124,9 +151,20 @@ Phase 9  Remediation        → remediation.json
 |------|---------|
 | `remediation_check` | Fix verification, deployment, operational readiness |
 
+### Phase 4 — Manual Review
+| Tool | Purpose |
+|------|---------||
+| `review_prep` | Transfer sites, auth surface, CVEs, upgrade checks, gas patterns |
+| `review_workspace` | Accounting equations, diff targets, MEV surface, fuzz scaffolds |
+| `add_finding` | Record a manual review finding |
+| `add_suspicious_site` | Record a suspicious code site for investigation |
+| `promote_to_exploit_candidate` | Mark a finding as ready for Phase 6 PoC |
+| `add_untested_invariant` | Record an invariant with no test coverage |
+
 ### Utility
 | Tool | Purpose |
-|------|---------|
+|------|---------||
+| `list_artifacts` | List all pipeline artifacts with phase, description, URI, and existence status |
 | `list_external_servers` | List complementary MCP servers (GitHub, Etherscan, fetch, etc.) |
 | `check_external_server_env` | Check which external servers have required env vars set |
 
@@ -155,6 +193,7 @@ Always read the artifact after running a tool. The artifact contains the structu
 ```
 scope_recon → read audit://scope.json
 provenance_check → read audit://provenance.json
+target_profile → read audit://target-profile.json
 ```
 
 **Decision gate:** If provenance shows modified vendored deps or commit mismatch, stop and alert the auditor.
@@ -196,8 +235,13 @@ Run advanced fingerprinting:
 ```
 metadata_fingerprint, selector_fingerprint, abi_fingerprint
 structural_fingerprint, similarity_fingerprint
+return_value_assumptions → read audit://return-value-assumptions.json
+token_compatibility_matrix → read audit://token-compat.json
+read_only_reentrancy → read audit://read-only-reentrancy.json
+erc_compliance → read audit://erc-compliance.json
 doc_recon → read audit://recon.json
 source_level_arch_viz, storage_layout_viz, bytecode_arch_viz
+storage_layout_diff (if upgradeable — compare base vs head storage)
 graph_analysis → read audit://graph-analysis.json
 ```
 
@@ -213,6 +257,26 @@ review_planning
 threat_outputs → read audit://threat-model.json (final)
 ```
 
+**If bridge/messaging/cross-chain detected**, also run:
+```
+cross_chain_code_scan → read audit://cross-chain-scan.json
+message_lifecycle_analysis → read audit://message-lifecycle.json
+config_interaction_analysis → read audit://config-interaction.json
+oapp_integration_misuse_analysis → read audit://oapp-misuse.json
+assumption_liveness_analysis → read audit://assumption-liveness.json
+vm_semantic_diff → read audit://vm-semantic-diff.json
+```
+
+**For any protocol with complex state machines:**
+```
+state_machine_analysis → read audit://state-machine.json
+```
+
+**Generate test harnesses from threat artifacts:**
+```
+scenario_harness_generator → read audit://scenario-harnesses.json
+```
+
 **Decision gate:** After reading the final threat model, identify the top 3 risk clusters. These drive prioritization for all subsequent phases.
 
 ### 4. Automated Triage
@@ -220,10 +284,11 @@ threat_outputs → read audit://threat-model.json (final)
 ```
 standard_static_analyzers → read audit://static-analysis.json
 triage_workflow → read audit://triage.json
+known_exploit_matching → read audit://known-exploit-matches.json
 coverage_analysis → read audit://coverage-analysis.json
 ```
 
-**Key decision:** Cross-reference triage findings against threat model risk clusters. Findings that align with high-risk clusters get promoted. Findings in low-risk areas with low confidence get deprioritized.
+**Key decision:** Cross-reference triage findings against threat model risk clusters. Cross-reference known exploit matches. Findings that align with high-risk clusters or historical exploits get promoted.
 
 ### 5. Manual Review Preparation
 
@@ -252,6 +317,7 @@ test_results → read audit://test-results.json
 ```
 exploit_prep → read audit://exploit-prep.json
 exploit_validation → read audit://exploit-validation.json
+economic_modeling → read audit://economic-modeling.json
 ```
 
 **After auditor validates exploits:**
@@ -288,7 +354,7 @@ These rules override the standard flow when specific conditions are detected. Ea
 After reading `audit://fingerprint.json`, check `protocolCategory` and activate the matching lane:
 
 **Vault / ERC-4626** (`protocolCategory` contains `"vault"` or `ercsDetected` includes `"ERC-4626"`):
-- In Phase 1: Run `forge_coverage` and flag any vault function with <50% branch coverage
+- In Phase 1: Run `forge_coverage` and flag any vault function with <50% branch coverage; run `erc_compliance` for ERC-4626 rounding checks; run `token_compatibility_matrix` to map weird-token risks
 - In Phase 2: `spec_reconstruction` must produce `convertToAssets(convertToShares(x)) <= x` and solvency invariants
 - In Phase 3: Promote any finding in `deposit`, `withdraw`, `mint`, `redeem`, `convertToShares`, `convertToAssets`
 - In Phase 4: `review_workspace` must include share price monotonicity checks and inflation attack analysis
@@ -296,7 +362,7 @@ After reading `audit://fingerprint.json`, check `protocolCategory` and activate 
 - In Phase 7: Any finding affecting share price or solvency → minimum High
 
 **Lending / CDP** (`protocolCategory` contains `"lending"` or `"cdp"`):
-- In Phase 1: `dependency_scan` — flag all oracle imports; `value_flow_scan` — map borrow/repay/liquidate paths
+- In Phase 1: `dependency_scan` — flag all oracle imports; `value_flow_scan` — map borrow/repay/liquidate paths; `return_value_assumptions` — check oracle return value handling; `read_only_reentrancy` — map stale view functions in lending pools
 - In Phase 2: `trust_boundaries` must model oracle↔protocol and liquidator↔protocol boundaries
 - In Phase 3: Promote any finding in liquidation, interest accrual, collateral factor, or oracle-dependent paths
 - In Phase 5: `test_workspace` must scaffold `invariant_noUnbackedDebt`, `invariant_liquidationSolvency`, adversarial oracle mocks
@@ -304,8 +370,8 @@ After reading `audit://fingerprint.json`, check `protocolCategory` and activate 
 
 **Bridge / Messaging** (`protocolCategory` contains `"bridge"` or `"messaging"`):
 - In Phase 1: `control_plane_scan` — map every relayer/messenger endpoint; `source_level_arch_viz` — cross-chain call graphs
-- In Phase 2: `trust_boundaries` must model L1↔L2 and chain↔chain boundaries; `environment_audit` — check sequencer assumptions
-- In Phase 3: Promote any finding related to message replay, finality, ordering, or nonce handling
+- In Phase 2: `trust_boundaries` must model L1↔L2 and chain↔chain boundaries; `environment_audit` — check sequencer assumptions; run `cross_chain_code_scan`, `message_lifecycle_analysis`, `config_interaction_analysis`, `vm_semantic_diff`; if LayerZero — run `oapp_integration_misuse_analysis`
+- In Phase 3: Promote any finding related to message replay, finality, ordering, or nonce handling; `known_exploit_matching` will flag Nomad/Wormhole/Ronin patterns
 - In Phase 5: `test_workspace` must scaffold replay tests, out-of-order delivery, and delayed message scenarios
 - In Phase 7: Any message replay or double-spend → Critical
 

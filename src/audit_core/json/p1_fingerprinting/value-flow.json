@@ -34,5 +34,22 @@
     "caps": [],
     "hardcodedConstants": [],
     "magicNumbers": []
+  },
+  "oracleRisks": {
+    "multiOracleNoDeviation": [],
+    "decimalMismatches": [],
+    "twapShortWindows": [],
+    "roundCompletenessGaps": []
+  },
+  "returnValueAssumptions": [],
+  "tokenCompatibilityMatrix": [],
+  "approvalExposure": [],
+  "signatureSemantics": {
+    "ecrecoverSites": [],
+    "erc1271Sites": [],
+    "permitSites": [],
+    "malleabilityRisks": [],
+    "domainSeparatorIssues": [],
+    "replayRisks": []
   }
 }

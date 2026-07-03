@@ -1,0 +1,65 @@
+rules:
+  # ── F-003 pattern: token lifecycle asymmetry ─────────────────────────
+  #
+  # A function mints tokens (via _mint / mint / mintForProxy) but never
+  # calls the corresponding burn.  Minted supply that is not reconciled
+  # inflates totalSupply permanently.
+  #
+  # Real-world example (LiquidationProxy.take):
+  #   _mint(proxy, quoteTokenPayment);     // mint test-quote
+  #   pool.take(...);                       // external call
+  #   _burn(proxy, collateralReceived);     // burns test-COLLATERAL
+  #   // test-QUOTE never burned → totalSupply inflates each take()
+  #
+  # Bug-class: 14.10 — Token lifecycle asymmetry (mint without burn)
+
+  - id: mint-without-burn-internal
+    patterns:
+      - pattern: _mint($...ARGS)
+      - pattern-not-inside: |
+          function $F(...) {
+            ...
+            _burn($...BARGS);
+            ...
+          }
+    message: >-
+      `_mint()` is called but no `_burn()` exists in the same function.
+      Minted tokens may inflate totalSupply if not reconciled.
+      [bug-class 14.10]
+    languages: [solidity]
+    severity: WARNING
+    metadata:
+      category: security
+      subcategory: accounting
+      bug-class: "14.10"
+      confidence: MEDIUM
+
+  - id: mint-without-burn-proxy
+    patterns:
+      - pattern-either:
+          - pattern: $OBJ.mintForProxy($...ARGS)
+          - pattern: $OBJ.mint($...ARGS)
+      - pattern-not-inside: |
+          function $F(...) {
+            ...
+            $OBJ2.burnForProxy($...BARGS);
+            ...
+          }
+      - pattern-not-inside: |
+          function $F(...) {
+            ...
+            $OBJ2.burn($...BARGS);
+            ...
+          }
+    message: >-
+      External mint (`mintForProxy` / `mint`) is called without a
+      corresponding `burnForProxy` / `burn` in the same function.
+      Minted tokens may accumulate in totalSupply if not reconciled
+      post-operation. [bug-class 14.10]
+    languages: [solidity]
+    severity: WARNING
+    metadata:
+      category: security
+      subcategory: accounting
+      bug-class: "14.10"
+      confidence: MEDIUM

@@ -352,6 +352,355 @@ def run_forge_flatten(
     return entries
 
 
+# ── Soroban / Rust architecture visualization ──────────────────────────────
+
+_RS_SOURCE_DIRS = ("src", "contracts", "crates", "programs")
+_RS_FN_DEF = re.compile(r"\bpub\s+fn\s+(\w+)")
+_RS_INVOKE_CONTRACT = re.compile(r"\binvoke_contract\b")
+# Matches `impl TraitName for StructName` (with optional generics stripped)
+_RS_IMPL_FOR = re.compile(r"impl(?:<[^>]*>)?\s+(\w+)(?:<[^>]*>)?\s+for\s+(\w+)")
+# Matches plain `impl StructName` (no trait)
+_RS_IMPL_PLAIN = re.compile(r"impl(?:<[^>]*>)?\s+(\w+)(?:<[^>]*>)?\s*\{")
+# Matches `SomeClient::new` cross-contract calls
+_RS_CLIENT_CALL = re.compile(r"(\w+)Client::new")
+_RS_USE_IMPORT = re.compile(r"use\s+([\w:]+)")
+_RS_TRAIT_DEF = re.compile(r"\btrait\s+(\w+)")
+# Matches `trait TraitName: SuperA + SuperB + ...` (supertrait bounds)
+_RS_TRAIT_SUPER = re.compile(
+    r"\btrait\s+(\w+)(?:<[^>]*>)?\s*:\s*([^{]+)"
+)
+_RS_COMMENT_LINE = re.compile(r"^\s*//.*$", re.MULTILINE)
+
+
+def _strip_rs_comments(text: str) -> str:
+    """Remove line comments (// ...) from Rust source before regex scanning."""
+    return _RS_COMMENT_LINE.sub("", text)
+
+
+def _find_rs_source_root(repo: Path) -> Path:
+    for d in _RS_SOURCE_DIRS:
+        candidate = repo / d
+        if candidate.is_dir() and any(candidate.rglob("*.rs")):
+            return candidate
+    return repo
+
+
+def _collect_rs_source_files_viz(repo: Path) -> list[Path]:
+    root = _find_rs_source_root(repo)
+    files: list[Path] = []
+    for rs in root.rglob("*.rs"):
+        parts = rs.relative_to(repo).parts
+        if "target" in parts:
+            continue
+        if any(p in ("test", "tests") for p in parts):
+            continue
+        files.append(rs)
+    return sorted(files)
+
+
+def _pascal_to_snake(name: str) -> str:
+    """Convert PascalCase to snake_case: 'SendUln302' → 'send_uln302'."""
+    import re as _re
+    # Insert _ before an uppercase letter that follows a lowercase/digit,
+    # or before a run of uppercase+lowercase (e.g. "DVN" stays together,
+    # "DVNFeeLib" → "dvn_fee_lib").
+    s = _re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name)
+    s = _re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", s)
+    return s.lower()
+
+
+def _generate_soroban_mermaid_call_graph(repo: Path, files: list[Path]) -> str:
+    """Generate a Mermaid flowchart at module level showing cross-contract call edges.
+
+    One node per module (file stem). Edges are drawn when a module calls
+    another via ``XxxClient::new`` (Soroban cross-contract client pattern)
+    or the low-level ``invoke_contract`` builtin.
+    """
+    # Collect module → {clients called}
+    module_clients: dict[str, set[str]] = {}
+    module_uses_invoke: set[str] = set()
+
+    for fpath in files:
+        try:
+            text = fpath.read_text(errors="replace")
+        except OSError:
+            continue
+        code = _strip_rs_comments(text)
+        mod_name = fpath.stem
+
+        clients = set(_RS_CLIENT_CALL.findall(code))
+        if clients:
+            module_clients[mod_name] = module_clients.get(mod_name, set()) | clients
+
+        if _RS_INVOKE_CONTRACT.search(code):
+            module_uses_invoke.add(mod_name)
+
+    # Build a lookup: snake_case name → module stem
+    all_mods = {fpath.stem for fpath in files}
+    snake_to_mod: dict[str, str] = {}
+    for m in all_mods:
+        snake_to_mod[m] = m
+        # Also index without common prefixes
+        for prefix in ("layerzero_", "lz_", "layer_zero_"):
+            if m.startswith(prefix):
+                snake_to_mod[m[len(prefix):]] = m
+
+    def _resolve_client(client_pascal: str) -> str | None:
+        """Map a PascalCase client name to a module stem."""
+        snake = _pascal_to_snake(client_pascal)
+        # Direct match
+        if snake in snake_to_mod:
+            return snake_to_mod[snake]
+        # Strip common prefixes from the converted name too
+        stripped = snake
+        for prefix in ("layer_zero_", "layerzero_", "lz_"):
+            if snake.startswith(prefix):
+                stripped = snake[len(prefix):]
+                break
+        if stripped != snake and stripped in snake_to_mod:
+            return snake_to_mod[stripped]
+        # Collapse adjacent underscores for abbreviation mismatches
+        # e.g. "o_app_core" → try "oapp_core"
+        collapsed = snake.replace("_", "")
+        for key, mod in snake_to_mod.items():
+            if key.replace("_", "") == collapsed:
+                return mod
+        # Prefix matching: "send_uln302" starts with module stem "send_uln"
+        best: str | None = None
+        best_len = 0
+        for key, mod in snake_to_mod.items():
+            if snake.startswith(key) and len(key) > best_len:
+                best = mod
+                best_len = len(key)
+            elif key.startswith(snake) and len(snake) > best_len:
+                best = mod
+                best_len = len(snake)
+        return best
+
+    # Build edge set
+    edges: list[tuple[str, str]] = []
+    for caller, clients in module_clients.items():
+        for client_pascal in clients:
+            target = _resolve_client(client_pascal)
+            if target and target != caller:
+                edges.append((caller, target))
+    for caller in module_uses_invoke:
+        edges.append((caller, "invoke_contract"))
+
+    if not edges:
+        return ""
+
+    lines = ["flowchart TD"]
+    seen_nodes: set[str] = set()
+    for src, dst in sorted(set(edges)):
+        src_id = src.replace("-", "_")
+        dst_id = dst.replace("-", "_")
+        if src_id not in seen_nodes:
+            lines.append(f'    {src_id}["{src}"]')
+            seen_nodes.add(src_id)
+        if dst_id not in seen_nodes:
+            label = dst if dst != "invoke_contract" else "invoke_contract (low-level)"
+            lines.append(f'    {dst_id}["{label}"]')
+            seen_nodes.add(dst_id)
+        lines.append(f"    {src_id} --> {dst_id}")
+
+    return "\n".join(lines)
+
+
+# English words commonly captured from doc comments; exclude them
+_COMMON_WORDS = frozenset({
+    "a", "an", "the", "and", "or", "for", "with", "in", "to", "by",
+    "of", "on", "at", "is", "as", "be", "if", "it", "no", "so",
+    "impl", "that", "can", "are", "has", "was", "not", "but",
+    "all", "any", "new", "use", "let", "mut", "pub", "mod", "fn",
+    "enum", "type", "this", "self", "each", "into", "from",
+    "impls", "definitions", "definition", "implementation",
+    "implementations", "method", "methods", "provides", "allows",
+})
+
+
+def _generate_soroban_mermaid_trait_diagram(repo: Path, files: list[Path]) -> str:
+    """Generate a Mermaid class diagram showing trait definitions and impl relationships.
+
+    Strips line comments before scanning so doc-comment prose words are not
+    mistaken for trait/struct names.  Records ``impl Trait for Struct`` pairs
+    to draw inheritance arrows.
+    """
+    seen_traits: dict[str, None] = {}   # ordered set
+    seen_structs: dict[str, None] = {}  # ordered set
+    impl_for: list[tuple[str, str]] = []  # (trait, struct)
+    supertrait_edges: list[tuple[str, str]] = []  # (child_trait, parent_trait)
+
+    for fpath in files:
+        try:
+            text = fpath.read_text(errors="replace")
+        except OSError:
+            continue
+        code = _strip_rs_comments(text)
+
+        # Trait definitions
+        for m in _RS_TRAIT_DEF.finditer(code):
+            name = m.group(1)
+            if name and name[0].isupper() and name not in _COMMON_WORDS:
+                seen_traits[name] = None
+
+        # Supertrait bounds: trait A: B + C + D { ... }
+        for m in _RS_TRAIT_SUPER.finditer(code):
+            child = m.group(1)
+            bounds_str = m.group(2)
+            if not child or not child[0].isupper() or child in _COMMON_WORDS:
+                continue
+            # Split on '+', strip each, take the identifier (before any '<')
+            for part in bounds_str.split("+"):
+                parent = part.strip().split("<")[0].strip()
+                # Handle fully-qualified paths: take last segment
+                if "::" in parent:
+                    parent = parent.rsplit("::", 1)[-1]
+                if parent and parent[0].isupper() and parent not in _COMMON_WORDS:
+                    seen_traits[child] = None
+                    seen_traits[parent] = None
+                    supertrait_edges.append((child, parent))
+
+        # impl Trait for Struct
+        for m in _RS_IMPL_FOR.finditer(code):
+            trait_name, struct_name = m.group(1), m.group(2)
+            if (
+                trait_name and trait_name[0].isupper()
+                and trait_name not in _COMMON_WORDS
+                and struct_name and struct_name[0].isupper()
+                and struct_name not in _COMMON_WORDS
+            ):
+                seen_traits[trait_name] = None
+                seen_structs[struct_name] = None
+                impl_for.append((trait_name, struct_name))
+
+        # plain `impl Struct {` (no trait)
+        for m in _RS_IMPL_PLAIN.finditer(code):
+            name = m.group(1)
+            if name and name[0].isupper() and name not in _COMMON_WORDS:
+                seen_structs[name] = None
+
+    if not seen_traits and not seen_structs:
+        return ""
+
+    lines = ["classDiagram"]
+    for trait_name in seen_traits:
+        lines.append(f"    class {trait_name} {{ <<trait>> }}")
+    for struct_name in seen_structs:
+        if struct_name not in seen_traits:
+            lines.append(f"    class {struct_name}")
+    # Inheritance arrows: struct implements trait
+    emitted: set[tuple[str, str]] = set()
+    for trait_name, struct_name in impl_for:
+        key = (trait_name, struct_name)
+        if key not in emitted:
+            lines.append(f"    {struct_name} ..|> {trait_name}")
+            emitted.add(key)
+    # Supertrait arrows: child trait extends parent trait
+    for child, parent in supertrait_edges:
+        key = (parent, child)  # reuse same emitted set (parent, child) direction
+        if key not in emitted:
+            lines.append(f"    {child} --|> {parent}")
+            emitted.add(key)
+
+    return "\n".join(lines) if len(lines) > 1 else ""
+
+
+def _run_soroban_arch_viz(
+    repo: Path,
+    scope: dict,
+    environment: dict,
+    existing_viz: dict,
+    *,
+    output_dir: Path | None = None,
+    skip_tools: bool = False,
+) -> Visualizations:
+    """Source-level architecture visualization for Soroban/Rust projects."""
+    _log("soroban source-level architecture visualization")
+
+    source_root = _find_rs_source_root(repo)
+    _log(f"source root: {source_root}")
+
+    viz_dir = output_dir / "visualizations" if output_dir else repo / "visualizations"
+    viz_dir.mkdir(parents=True, exist_ok=True)
+
+    call_graphs: list[VisualizationEntry] = []
+    inheritance_graphs: list[VisualizationEntry] = []
+    sequence_diagrams: list[VisualizationEntry] = []
+
+    rs_files = _collect_rs_source_files_viz(repo)
+    _log(f"found {len(rs_files)} Rust source files")
+
+    # Mermaid call graph from source parsing
+    mermaid_cg = _generate_soroban_mermaid_call_graph(repo, rs_files)
+    if mermaid_cg:
+        out_path = viz_dir / "soroban-call-graph.mmd"
+        out_path.write_text(mermaid_cg)
+        call_graphs.append(VisualizationEntry(
+            tool="source-parse",
+            scope="all-contracts",
+            path=str(out_path.relative_to(output_dir) if output_dir else out_path),
+            format="mermaid",
+        ))
+        _log("generated Mermaid call graph")
+
+    # Mermaid trait/impl diagram
+    mermaid_td = _generate_soroban_mermaid_trait_diagram(repo, rs_files)
+    if mermaid_td:
+        out_path = viz_dir / "soroban-trait-diagram.mmd"
+        out_path.write_text(mermaid_td)
+        inheritance_graphs.append(VisualizationEntry(
+            tool="source-parse",
+            scope="all-contracts",
+            path=str(out_path.relative_to(output_dir) if output_dir else out_path),
+            format="mermaid",
+        ))
+        _log("generated Mermaid trait diagram")
+
+    # cargo-call-stack (optional)
+    if not skip_tools and which("cargo-call-stack"):
+        _log("running cargo-call-stack")
+        result = run(
+            ["cargo-call-stack", "--all-targets"],
+            cwd=repo, timeout=120,
+        )
+        raw = (result.stdout or "") + (result.stderr or "")
+        save_raw(output_dir, "cargo-call-stack", raw)
+        if result.returncode == 0 and result.stdout:
+            out_path = viz_dir / "cargo-call-stack.dot"
+            out_path.write_text(result.stdout)
+            call_graphs.append(VisualizationEntry(
+                tool="cargo-call-stack",
+                scope="all-targets",
+                path=str(out_path.relative_to(repo) if output_dir else out_path),
+                format="dot",
+            ))
+            _log("cargo-call-stack: generated DOT call graph")
+
+    result = Visualizations(
+        callGraphs=call_graphs,
+        inheritanceGraphs=inheritance_graphs,
+        sequenceDiagrams=sequence_diagrams,
+        flattenedFiles=[],
+    )
+
+    if existing_viz and existing_viz.get("notes"):
+        result.notes = existing_viz["notes"]
+
+    lines = [
+        "=== Phase 1.7.1 — Soroban Architecture Visualization ===",
+        "",
+        f"Source root: {source_root}",
+        f"Rust files scanned: {len(rs_files)}",
+        f"Call graphs generated: {len(call_graphs)}",
+        f"Trait diagrams generated: {len(inheritance_graphs)}",
+    ]
+    save_raw(output_dir, "source-level-arch-viz", "\n".join(lines))
+
+    _log("done")
+    return result
+
+
 # ── orchestrator ────────────────────────────────────────────────────────────
 
 def run_source_level_arch_viz(
@@ -370,6 +719,14 @@ def run_source_level_arch_viz(
     graphs, and sequence diagrams populated from available tools.
     """
     _log("starting source-level architecture visualization")
+
+    # Soroban dispatch
+    framework = environment.get("framework", "")
+    if framework == "soroban":
+        return _run_soroban_arch_viz(
+            repo, scope, environment, existing_viz,
+            output_dir=output_dir, skip_tools=skip_tools,
+        )
 
     source_root = find_source_root(repo, environment)
     _log(f"source root: {source_root}")

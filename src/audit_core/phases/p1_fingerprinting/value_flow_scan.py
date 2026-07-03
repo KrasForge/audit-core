@@ -12,9 +12,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from audit_core.models import (
+    ApprovalExposureEntry,
     EconomicParams,
     MevExposure,
+    OracleRisks,
+    ReturnValueAssumption,
     RoundingStrategy,
+    SignatureSemanticEntry,
+    SignatureSemantics,
+    TokenCompatibilityCheck,
+    TokenCompatibilityEntry,
     TokenSurface,
     ValueCustody,
     ValueFlow,
@@ -33,13 +40,21 @@ def _log(msg: str) -> None:
 # Value-moving function names
 VALUE_MOVE_PATTERN = re.compile(
     r"\bfunction\s+(deposit|withdraw|mint|redeem|swap|borrow|repay|liquidate"
-    r"|claim|harvest|report|settle|stake|unstake|wrap|unwrap|flash\w*)\s*\(",
+    r"|claim|harvest|report|settle|stake|unstake|wrap|unwrap|flash\w*"
+    r"|bridge\w*|lock\w*|unlock\w*|receiveTokens|sendTokens"
+    r"|bridgeFrom|bridgeTo|relayTokens)\s*\(",
     re.MULTILINE,
 )
 
 # Token transfer sites
 TOKEN_TRANSFER_PATTERN = re.compile(
     r"\.(transfer|transferFrom|safeTransfer|safeTransferFrom)\s*\(", re.MULTILINE
+)
+
+# ERC-721/1155 callback trigger sites (grant execution to receiver)
+CALLBACK_TRIGGER_PATTERN = re.compile(
+    r"\b(_safeMint|_safeTransfer|safeBatchTransferFrom|safeTransferFrom)\s*\(",
+    re.MULTILINE,
 )
 
 # ETH transfer sites
@@ -62,6 +77,15 @@ EXTERNAL_PROTOCOL_PATTERN = re.compile(
     r"\b(IPool|ILendingPool|ICToken|ICompound|IAave|IStrategy|IVault"
     r"|IUniswapV[23]|ISwapRouter|ICurve|IBalancerVault"
     r"|IYearn|IMorpho|IEuler|IGearbox|IConvex|ISilo|IStargate)\b",
+    re.MULTILINE,
+)
+
+# Bridge-specific custody: lock/unlock, mint/burn relay, rate limiting
+BRIDGE_CUSTODY_PATTERN = re.compile(
+    r"\b(dailyLimit|dailyVolume|maxDailyAmount|rateLimitAmount"
+    r"|lockTokens|unlockTokens|lockedBalance|bridgeBalance"
+    r"|relayer|validateSignatures|signaturesRequired"
+    r"|mapId|externalId|nonce\s*\+\+|processedNonces)\b",
     re.MULTILINE,
 )
 
@@ -111,6 +135,56 @@ APPROVAL_PATTERN = re.compile(
     re.MULTILINE,
 )
 
+# 6.7 Pausable tokens: protocol interacts with pausable token interface
+PAUSABLE_TOKEN_PATTERN = re.compile(
+    r"\b(paused|whenNotPaused|Pausable|_pause|_unpause|isPaused)\b",
+    re.MULTILINE,
+)
+TRANSFER_TRY_CATCH_PATTERN = re.compile(
+    r"try\s+.*\.(transfer|safeTransfer|transferFrom)"
+    r"|try\s+IERC20",
+    re.IGNORECASE,
+)
+
+# 6.8 Blocklist tokens: USDC/USDT blocklist interaction
+BLOCKLIST_PATTERN = re.compile(
+    r"\b(blocklist|blacklist|isBlocked|isBlacklisted|notBlacklisted"
+    r"|denylist|isDenylisted|isFrozen)\b",
+    re.IGNORECASE,
+)
+
+# 6.9 Upgradeable tokens: token behind proxy
+UPGRADEABLE_TOKEN_PATTERN = re.compile(
+    r"\b(TransparentUpgradeableProxy|UUPSUpgradeable|ERC1967Proxy"
+    r"|implementation\(\)|upgradeTo|upgradeToAndCall)\b",
+    re.MULTILINE,
+)
+IMMUTABLE_TOKEN_ADDR_PATTERN = re.compile(
+    r"\bimmutable\b.*\b(token|asset|underlying|USDC|USDT|DAI)\b"
+    r"|\b(token|asset|underlying|USDC|USDT|DAI)\b.*\bimmutable\b",
+    re.IGNORECASE,
+)
+
+# 6.10 Multiple entry-point tokens: dual address or legacy proxy tokens
+MULTI_ENTRY_POINT_PATTERN = re.compile(
+    r"\b(target|legacyToken|proxyToken|secondaryAddress)\b"
+    r"|\baddress\s+.*token[A-Z].*address\s+.*token[A-Z]",
+    re.IGNORECASE,
+)
+
+# 6.11 Flash-mintable tokens: ERC-3156 or flashMint
+FLASH_MINT_PATTERN = re.compile(
+    r"\b(flashMint|ERC3156FlashLender|flashLoanProvider|maxFlashLoan"
+    r"|flashFee|IERC3156)\b",
+    re.MULTILINE,
+)
+TOTAL_SUPPLY_INVARIANT_PATTERN = re.compile(
+    r"require\s*\([^)]*totalSupply"
+    r"|assert\s*\([^)]*totalSupply"
+    r"|totalSupply\s*[<>=!]+",
+    re.MULTILINE,
+)
+
 # MEV: sandwich targets (AMM swaps, price-sensitive operations)
 MEV_SANDWICH_PATTERN = re.compile(
     r"\b(swap|exactInput|exactOutput|swapExactTokens|addLiquidity"
@@ -132,10 +206,58 @@ SLIPPAGE_PATTERN = re.compile(
     re.MULTILINE,
 )
 
+# 5.4 Useless deadline: deadline set to block.timestamp or type(uint256).max
+USELESS_DEADLINE_PATTERN = re.compile(
+    r"deadline\s*[:=]\s*block\.timestamp(?!\s*[+\-*/])"
+    r"|deadline\s*[:=]\s*type\s*\(\s*uint256\s*\)\s*\.max"
+    r"|,\s*block\.timestamp\s*[,)]"  # trailing arg in swap call
+    r"|deadline.*block\.timestamp(?!\s*[+\-*/])",
+    re.IGNORECASE,
+)
+
+# 5.6 Block stuffing: time-sensitive operations with hard block/timestamp deadlines
+BLOCK_SENSITIVE_TIMING_PATTERN = re.compile(
+    r"\b(auctionEnd|auctionDeadline|endBlock|expiryBlock|windowEnd"
+    r"|biddingEnd|revealEnd|vestingEnd|lockEnd|maturity"
+    r"|block\.number\s*[<>=]+.*deadline"
+    r"|block\.timestamp\s*[<>=]+.*(?:end|expir|deadline))"
+    r"|\brequire\s*\([^)]*block\.(?:number|timestamp)\s*[<>=]\b",
+    re.IGNORECASE,
+)
+GRACE_PERIOD_PATTERN = re.compile(
+    r"gracePeriod|GRACE_PERIOD|extensionPeriod|EXTENSION"
+    r"|extendAuction|extendDeadline|bufferTime|BUFFER",
+    re.IGNORECASE,
+)
+
 # Rounding: division operations (potential rounding)
 ROUNDING_DIV_PATTERN = re.compile(
     r"(\w+)\s*/\s*(\w+)|mulDiv\w*|FullMath|Math\.ceil|Math\.floor"
     r"|roundUp|roundDown|divUp|divDown|ceilDiv|mulDivRoundingUp",
+    re.MULTILINE,
+)
+
+# Unsafe casting: raw narrowing casts without SafeCast
+UNSAFE_CAST_PATTERN = re.compile(
+    r"\b(uint(?:8|16|32|64|96|128|160|224)|int(?:8|16|32|64|96|128))\s*\(",
+    re.MULTILINE,
+)
+
+SAFE_CAST_PATTERN = re.compile(
+    r"\bSafeCast\b|\btoUint\d+\b|\btoInt\d+\b",
+    re.MULTILINE,
+)
+
+# Phantom overflow: a * b / c without mulDiv in unchecked or plain context
+PHANTOM_OVERFLOW_PATTERN = re.compile(
+    r"\b(\w+)\s*\*\s*(\w+)\s*/\s*(\w+)",
+    re.MULTILINE,
+)
+
+# Division-by-zero risk: division by state variable that can be zero
+DIVISION_ZERO_RISK_PATTERN = re.compile(
+    r"/\s*(totalSupply|totalShares|totalWeight|totalStaked|totalDeposits"
+    r"|totalAssets|totalDebt|length|count|numTokens|supply)",
     re.MULTILINE,
 )
 
@@ -157,6 +279,62 @@ SEQUENCER_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+# 4.4 Multi-oracle: contracts importing 2+ aggregator feed variables
+AGGREGATOR_DECL_PATTERN = re.compile(
+    r"\bAggregatorV[23](?:V3)?Interface\b",
+)
+DEVIATION_CHECK_PATTERN = re.compile(
+    r"deviation|MAX_DEVIATION|PRICE_DIFF|priceDiff|priceDeviation"
+    r"|maxPriceSpread|oracleSpread|comparePrices",
+    re.IGNORECASE,
+)
+
+# 4.5 Oracle decimal mismatch: latestRoundData() + hardcoded 1e8/1e18 without decimals()
+LATEST_ROUND_DATA_PATTERN = re.compile(r"latestRoundData\s*\(")
+HARDCODED_DECIMAL_PATTERN = re.compile(
+    r"\b1e8\b|\b1e18\b|\b10\s*\*\*\s*8\b|\b10\s*\*\*\s*18\b",
+)
+DECIMALS_CALL_PATTERN = re.compile(r"\.decimals\s*\(")
+
+# 4.6 TWAP: Uniswap V3 observe/consult with short window
+TWAP_CALL_PATTERN = re.compile(
+    r"\.(observe|consult)\s*\(",
+)
+TWAP_SHORT_WINDOW_PATTERN = re.compile(
+    r"(observe|consult)\s*\([^)]*\b(\d+)\b",
+)
+
+# 4.7 Round completeness: latestRoundData without answeredInRound >= roundId
+ANSWERED_IN_ROUND_CHECK_PATTERN = re.compile(
+    r"answeredInRound\s*(>=|>|==)\s*roundId"
+    r"|roundId\s*(<=|<|==)\s*answeredInRound",
+)
+
+# 4.8 Oracle Staleness
+ORACLE_STALENESS_PATTERN = re.compile(
+    r"block\.timestamp\s*-\s*(updatedAt|time|updated_at)\s*(<=|<|>|>=)\s*[A-Za-z0-9_]+"
+    r"|[A-Za-z0-9_]+\s*(<=|<|>|>=)\s*block\.timestamp\s*-\s*(updatedAt|time|updated_at)",
+    re.IGNORECASE,
+)
+
+# 4.9 Oracle Zero Price
+ORACLE_ZERO_PRICE_PATTERN = re.compile(
+    r"(answer|price|currentPrice|latestAnswer)\s*(>|>=)\s*0"
+    r"|0\s*(<|<=)\s*(answer|price|currentPrice|latestAnswer)",
+    re.IGNORECASE,
+)
+
+# 4.10 L2 Sequencer Grace Period
+L2_SEQUENCER_GRACE_PATTERN = re.compile(
+    r"block\.timestamp\s*-\s*(startedAt|time|started_at)\s*(<=|<|>|>=)\s*(gracePeriod|[A-Za-z0-9_]*GRACE[A-Za-z0-9_]*)",
+    re.IGNORECASE,
+)
+
+# 4.11 Oracle Try/Catch Fallback
+ORACLE_TRY_CATCH_PATTERN = re.compile(
+    r"try\s+[a-zA-Z0-9_.]+\.latestRoundData\s*\(",
+)
+
 # Force-sent ETH: address(this).balance used in accounting
 SELF_BALANCE_ETH_PATTERN = re.compile(
     r"address\s*\(\s*this\s*\)\s*\.balance", re.MULTILINE
@@ -166,6 +344,739 @@ SELF_BALANCE_ETH_PATTERN = re.compile(
 RECEIVE_FALLBACK_PATTERN = re.compile(
     r"\b(receive|fallback)\s*\(\s*\)\s*(external|public)", re.MULTILINE
 )
+
+
+# ── F5: Signature / Permit / Intent semantic patterns ──────────────────────
+
+# 7.1 ecrecover / ECDSA.recover — raw signature verification
+ECRECOVER_PATTERN = re.compile(
+    r"\becrecover\s*\("
+    r"|\bECDSA\.recover\s*\("
+    r"|\bECDSA\.tryRecover\s*\("
+    r"|\bSignatureChecker\.isValidSignatureNow\s*\(",
+    re.MULTILINE,
+)
+
+# 7.2 ERC-1271: isValidSignature — contract wallet signature support
+ERC1271_PATTERN = re.compile(
+    r"\bisValidSignature\s*\("
+    r"|\bIERC1271\b"
+    r"|\bERC1271\b"
+    r"|\b0x1626ba7e\b",   # ERC-1271 magic value
+    re.MULTILINE,
+)
+
+# 7.3 Permit: EIP-2612 permit + Dai-style permit
+PERMIT_PATTERN = re.compile(
+    r"\bpermit\s*\(\s*address"
+    r"|\bIERC20Permit\b"
+    r"|\bERC20Permit\b"
+    r"|\bDAI.*permit\b"
+    r"|\bnonces\s*\(\s*"
+    r"|\b_useNonce\s*\(",
+    re.MULTILINE,
+)
+
+# 7.4 Signature malleability guards — s-value checks
+SIG_MALLEABILITY_PATTERN = re.compile(
+    r"0x7FFFFFFF"    # upper-half s-value boundary
+    r"|\bs\s*>\s*0x"
+    r"|\bs\s*<=?\s*0x7"
+    r"|\bv\s*==\s*27\b"
+    r"|\bv\s*==\s*28\b"
+    r"|\b_throwError\s*\("   # OZ ECDSA internal error handling
+    r"|\brecoverError\b",
+    re.IGNORECASE,
+)
+
+# 7.5 EIP-712 domain separator
+DOMAIN_SEPARATOR_PATTERN = re.compile(
+    r"\bDOMAIN_SEPARATOR\b"
+    r"|\b_domainSeparatorV4\s*\("
+    r"|\bEIP712\b"
+    r"|\b_buildDomainSeparator\s*\("
+    r"|\bkeccak256\s*\([^)]*EIP712Domain",
+    re.MULTILINE,
+)
+
+# 7.5a Domain separator cached in constructor (immutable → not fork-safe)
+DOMAIN_SEP_CACHED_PATTERN = re.compile(
+    r"(?:constructor|initialize)\s*\([^)]*\)\s*[^}]*DOMAIN_SEPARATOR\s*="
+    r"|immutable\s+.*DOMAIN_SEPARATOR",
+    re.DOTALL,
+)
+
+# 7.5b Dynamic domain separator (fork-safe)
+DOMAIN_SEP_DYNAMIC_PATTERN = re.compile(
+    r"function\s+DOMAIN_SEPARATOR\s*\("
+    r"|block\.chainid\s*!=\s*_CACHED_CHAIN_ID"
+    r"|_domainSeparatorV4\s*\(",
+    re.MULTILINE,
+)
+
+# 7.6 Nonce management — nonce incremented after signature use
+NONCE_INCREMENT_PATTERN = re.compile(
+    r"nonces?\s*\[[^\]]+\]\s*\+\+|"
+    r"nonces?\s*\[[^\]]+\]\s*\+=\s*1|"
+    r"_useNonce\s*\(|"
+    r"_nonces\s*\[[^\]]+\]\s*\+\+",
+    re.MULTILINE,
+)
+
+# 7.7 Signature deadline / expiry enforcement
+SIG_DEADLINE_PATTERN = re.compile(
+    r"\brequire\s*\([^)]*deadline\s*[><=!]+"
+    r"|\brequire\s*\([^)]*expir\w*\s*[><=!]+"
+    r"|\bif\s*\([^)]*deadline\s*<\s*block\.timestamp"
+    r"|\bif\s*\([^)]*block\.timestamp\s*>\s*deadline"
+    r"|\bSignatureExpired\b"
+    r"|\bExpiredSignature\b",
+    re.IGNORECASE,
+)
+
+# 7.8 Replay protection: msg.sender or address(this) in signed hash
+REPLAY_PROTECTION_PATTERN = re.compile(
+    r"abi\.encode(?:Packed)?\s*\([^)]*(?:msg\.sender|address\s*\(\s*this\s*\)|block\.chainid|nonce)",
+    re.MULTILINE,
+)
+
+
+# ── F1: Return-value assumption patterns ────────────────────────────────────
+
+# External call sites whose return value matters for composability.
+# We scan line-by-line looking for these call patterns & classify how the
+# return value is consumed in the surrounding context.
+
+# Pattern: object.method(args) — captures the receiver + method name.
+_EXT_CALL_PATTERN = re.compile(
+    r"(\b\w+)\.(\w+)\s*\(", re.MULTILINE
+)
+
+# Methods whose return values are commonly discarded unsafely.
+_RETURN_SENSITIVE_METHODS: frozenset[str] = frozenset({
+    "transfer", "transferFrom", "approve",
+    "send",
+})
+
+# Methods whose return value is consumed in arithmetic (manipulation-sensitive).
+_MANIPULATION_SENSITIVE_METHODS: frozenset[str] = frozenset({
+    "convertToAssets", "convertToShares", "previewDeposit", "previewMint",
+    "previewWithdraw", "previewRedeem", "totalAssets",
+    "getAmountOut", "getAmountsOut", "quote",
+    "getReserves", "slot0", "observe",
+    "latestAnswer", "latestRoundData",
+    "pricePerShare", "exchangeRate", "exchangeRateCurrent",
+    "balanceOf",
+})
+
+# Return-value check: the line (or the next few lines) contain
+# require/if/assert/revert wrapping the call, or a bool capture that is checked.
+_RETURN_CHECK_PATTERN = re.compile(
+    r"\brequire\s*\(|"
+    r"\bif\s*\(\s*!|"
+    r"\bassert\s*\(|"
+    r"\brevert\b|"
+    r"\bbool\s+\w+\s*=",
+)
+
+# SafeERC20 wrappers — these already handle return-value checking.
+_SAFE_WRAPPER_PATTERN = re.compile(
+    r"\bsafeTransfer\b|\bsafeTransferFrom\b|\bsafeApprove\b|\bforceApprove\b"
+    r"|\bSafeERC20\b",
+)
+
+# Assignment: return value captured into a variable for arithmetic use.
+_ARITHMETIC_USE_PATTERN = re.compile(
+    r"(?:uint\d*|int\d*)\s+\w+\s*=|"
+    r"\w+\s*=\s*\w+\.\w+\s*\(",
+)
+
+# Control-flow use: return value directly in an if/require/ternary.
+_CONTROL_FLOW_PATTERN = re.compile(
+    r"\bif\s*\(.*\.\w+\s*\(|"
+    r"\brequire\s*\(.*\.\w+\s*\(|"
+    r"\.\w+\s*\([^)]*\)\s*[?><!=]=?",
+)
+
+
+def _scan_return_value_assumptions(
+    text: str, rel_path: str,
+) -> list[ReturnValueAssumption]:
+    """Scan source text for external call sites and classify return handling."""
+    results: list[ReturnValueAssumption] = []
+    lines = text.splitlines()
+    has_safe_erc20 = bool(_SAFE_WRAPPER_PATTERN.search(text))
+
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        # Skip comments, pragmas, imports
+        if stripped.startswith("//") or stripped.startswith("*") or stripped.startswith("/*"):
+            continue
+        if stripped.startswith("pragma ") or stripped.startswith("import "):
+            continue
+
+        for m in _EXT_CALL_PATTERN.finditer(stripped):
+            receiver = m.group(1)
+            method = m.group(2)
+
+            # Skip self-calls (this, super) and type casts / constructors
+            if receiver in ("this", "super", "abi", "type", "address",
+                            "uint256", "uint128", "uint64", "bytes32",
+                            "keccak256", "msg", "block", "tx"):
+                continue
+            # Skip common non-external patterns
+            if method in ("push", "pop", "length", "encode", "decode",
+                          "encodePacked", "encodeWithSelector",
+                          "encodeWithSignature", "encodeCall",
+                          "log", "emit"):
+                continue
+
+            # ── Classify return handling ───────────────────────────────
+
+            # Context: the line itself + up to 2 lines after
+            context_end = min(i + 3, len(lines))
+            context = "\n".join(lines[i:context_end])
+
+            # 1. SafeERC20 wrapper in use — skip (already safe)
+            if method in ("safeTransfer", "safeTransferFrom",
+                          "safeApprove", "forceApprove"):
+                continue
+
+            # 2. Check if return is discarded for sensitive methods
+            if method in _RETURN_SENSITIVE_METHODS:
+                # Is the call wrapped in require/if/assert?
+                if _RETURN_CHECK_PATTERN.search(context):
+                    continue  # checked — fine
+                # Is SafeERC20 imported and used for this token?
+                if has_safe_erc20 and method in ("transfer", "transferFrom", "approve"):
+                    continue
+                # Discarded return value
+                call_text = f"{receiver}.{method}("
+                # Capture the full call fragment (truncated)
+                call_frag = stripped[:120]
+                results.append(ReturnValueAssumption(
+                    file=rel_path,
+                    line=i + 1,
+                    externalCall=call_frag,
+                    returnHandling="discarded",
+                    risk="high",
+                    note=f"ERC-20 {method} return value not checked — "
+                         f"silent failure with non-compliant tokens",
+                ))
+                continue
+
+            # 3. Manipulation-sensitive methods (return used in arithmetic)
+            if method in _MANIPULATION_SENSITIVE_METHODS:
+                if _ARITHMETIC_USE_PATTERN.search(stripped):
+                    call_frag = stripped[:120]
+                    risk = "high" if method in (
+                        "latestAnswer", "latestRoundData", "getReserves",
+                        "slot0",
+                    ) else "medium"
+                    results.append(ReturnValueAssumption(
+                        file=rel_path,
+                        line=i + 1,
+                        externalCall=call_frag,
+                        returnHandling="arithmetic",
+                        risk=risk,
+                        note=f"Return value of {receiver}.{method}() used "
+                             f"in arithmetic — manipulation-sensitive within "
+                             f"same transaction",
+                    ))
+                elif _CONTROL_FLOW_PATTERN.search(stripped):
+                    call_frag = stripped[:120]
+                    results.append(ReturnValueAssumption(
+                        file=rel_path,
+                        line=i + 1,
+                        externalCall=call_frag,
+                        returnHandling="control-flow",
+                        risk="medium",
+                        note=f"Return value of {receiver}.{method}() used "
+                             f"in control flow — externally influenceable",
+                    ))
+
+    return results
+
+
+# ── F3: Token Integration Compatibility Matrix ─────────────────────────────
+
+# Function declaration pattern — matches function name + qualifiers + opening brace
+_FUNC_DECL_PATTERN = re.compile(
+    r"\bfunction\s+(\w+)\s*\([^)]*\)\s+"
+    r"[^{;]*\{",
+)
+
+# Value-moving function name set (aligned with VALUE_MOVE_PATTERN)
+_VALUE_MOVE_NAMES = {
+    "deposit", "withdraw", "mint", "redeem", "swap", "borrow", "repay",
+    "liquidate", "claim", "harvest", "report", "settle", "stake", "unstake",
+    "wrap", "unwrap",
+}
+
+# ERC-777 / reentrancy guard patterns
+_NONREENTRANT_PATTERN = re.compile(
+    r"\bnonReentrant\b|\bReentrancyGuard\b|\b_status\s*!=\s*_ENTERED\b"
+    r"|\block_\b",
+    re.IGNORECASE,
+)
+
+# Wrapping to non-rebasing token pattern
+_WRAP_NON_REBASING_PATTERN = re.compile(
+    r"\bwstETH\b|\bwrap\s*\(|\bunwrap\s*\("
+    r"|\bstaticToDynamic\b|\bgetSharesByPooledEth\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_brace_block(text: str, start: int) -> str:
+    """Extract substring between braces starting at *start* (the ``{``)."""
+    depth = 0
+    i = start
+    while i < len(text):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start + 1 : i]
+        i += 1
+    return text[start + 1 :]
+
+
+def _scan_token_compatibility(
+    text: str, rel_path: str,
+) -> list[TokenCompatibilityEntry]:
+    """Scan source for value-moving functions and check 7 token behaviors."""
+    entries: list[TokenCompatibilityEntry] = []
+    # Strip comments to avoid false positives
+    cleaned = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+    cleaned = re.sub(r"//[^\n]*", "", cleaned)
+
+    for m in _FUNC_DECL_PATTERN.finditer(cleaned):
+        func_name = m.group(1)
+        # Only consider value-moving functions (exact or prefix match for flash*)
+        if func_name not in _VALUE_MOVE_NAMES and not func_name.startswith("flash"):
+            continue
+
+        # Extract function body
+        brace_pos = m.end() - 1
+        body = _extract_brace_block(cleaned, brace_pos)
+        if not body:
+            continue
+
+        # Include qualifiers line for modifier detection
+        qualifiers_text = m.group(0)
+
+        # ── 1. feeOnTransfer ──────────────────────────────────────────
+        # Check both single-line pattern and multi-line balanceBefore/After
+        fee_safe = bool(FEE_ON_TRANSFER_PATTERN.search(body))
+        if not fee_safe:
+            # balanceBefore + balanceAfter may span multiple lines
+            fee_safe = bool(
+                re.search(r"\bbalanceBefore\b", body)
+                and re.search(r"\bbalanceAfter\b", body)
+            )
+        fee_pattern = ""
+        if fee_safe:
+            fm = FEE_ON_TRANSFER_PATTERN.search(body)
+            if fm:
+                fee_pattern = fm.group(0)[:80]
+            else:
+                fee_pattern = "balanceBefore/balanceAfter"
+
+        # ── 2. rebasing ───────────────────────────────────────────────
+        rebasing_safe = bool(
+            _WRAP_NON_REBASING_PATTERN.search(body)
+            or (REBASING_PATTERN.search(body)
+                and re.search(r"\bscaledBalance\b|\bshares\b", body, re.IGNORECASE))
+        )
+        rebasing_pattern = ""
+        if rebasing_safe:
+            rm = _WRAP_NON_REBASING_PATTERN.search(body) or REBASING_PATTERN.search(body)
+            rebasing_pattern = rm.group(0)[:80] if rm else ""
+
+        # ── 3. erc777Callback (reentrancy guard) ─────────────────────
+        erc777_safe = bool(_NONREENTRANT_PATTERN.search(qualifiers_text + " " + body))
+        erc777_pattern = ""
+        if erc777_safe:
+            em = _NONREENTRANT_PATTERN.search(qualifiers_text + " " + body)
+            erc777_pattern = em.group(0)[:80] if em else ""
+
+        # ── 4. zeroDecimals (no hardcoded decimals) ──────────────────
+        has_hardcoded = bool(HARDCODED_DECIMAL_PATTERN.search(body))
+        has_decimals_call = bool(DECIMALS_CALL_PATTERN.search(body))
+        zero_safe = has_decimals_call or not has_hardcoded
+        zero_pattern = ""
+        if has_decimals_call:
+            zero_pattern = ".decimals()"
+        elif has_hardcoded:
+            hm = HARDCODED_DECIMAL_PATTERN.search(body)
+            zero_pattern = f"hardcoded: {hm.group(0)}" if hm else ""
+
+        # ── 5. noReturnTransfer (SafeERC20 usage) ────────────────────
+        has_transfer = bool(TOKEN_TRANSFER_PATTERN.search(body))
+        has_safe_wrapper = bool(_SAFE_WRAPPER_PATTERN.search(body))
+        no_return_safe = has_safe_wrapper or not has_transfer
+        no_return_pattern = ""
+        if has_safe_wrapper:
+            sm = _SAFE_WRAPPER_PATTERN.search(body)
+            no_return_pattern = sm.group(0)[:80] if sm else ""
+        elif has_transfer:
+            tm = TOKEN_TRANSFER_PATTERN.search(body)
+            no_return_pattern = f"raw: {tm.group(0)}" if tm else ""
+
+        # ── 6. pausable (try-catch or whenNotPaused) ─────────────────
+        has_try_catch = bool(TRANSFER_TRY_CATCH_PATTERN.search(body))
+        has_when_not_paused = bool(
+            re.search(r"\bwhenNotPaused\b", qualifiers_text + " " + body)
+        )
+        pausable_safe = has_try_catch or has_when_not_paused
+        pausable_pattern = ""
+        if has_try_catch:
+            pausable_pattern = "try-catch"
+        elif has_when_not_paused:
+            pausable_pattern = "whenNotPaused"
+
+        # ── 7. blocklist (try-catch or alternative recipient) ────────
+        has_blocklist_check = bool(BLOCKLIST_PATTERN.search(body))
+        blocklist_safe = has_try_catch or has_blocklist_check
+        blocklist_pattern = ""
+        if has_blocklist_check:
+            bm = BLOCKLIST_PATTERN.search(body)
+            blocklist_pattern = bm.group(0)[:80] if bm else ""
+        elif has_try_catch:
+            blocklist_pattern = "try-catch"
+
+        entries.append(TokenCompatibilityEntry(
+            function=func_name,
+            file=rel_path,
+            feeOnTransfer=TokenCompatibilityCheck(
+                safe=fee_safe, pattern=fee_pattern,
+            ),
+            rebasing=TokenCompatibilityCheck(
+                safe=rebasing_safe, pattern=rebasing_pattern,
+            ),
+            erc777Callback=TokenCompatibilityCheck(
+                safe=erc777_safe, pattern=erc777_pattern,
+            ),
+            zeroDecimals=TokenCompatibilityCheck(
+                safe=zero_safe, pattern=zero_pattern,
+            ),
+            noReturnTransfer=TokenCompatibilityCheck(
+                safe=no_return_safe, pattern=no_return_pattern,
+            ),
+            pausable=TokenCompatibilityCheck(
+                safe=pausable_safe, pattern=pausable_pattern,
+            ),
+            blocklist=TokenCompatibilityCheck(
+                safe=blocklist_safe, pattern=blocklist_pattern,
+            ),
+        ))
+
+    return entries
+
+
+def _build_token_compatibility_matrix(
+    results: list["_FileScanResult"],
+) -> list[TokenCompatibilityEntry]:
+    """F3: Aggregate token-compatibility entries across all scanned files."""
+    out: list[TokenCompatibilityEntry] = []
+    seen: set[tuple[str, str]] = set()
+    for r in results:
+        for entry in r.token_compatibility:
+            key = (entry.file, entry.function)
+            if key not in seen:
+                seen.add(key)
+                out.append(entry)
+    return out[:200]  # cap to avoid noise
+
+
+# ── F4: Approval Exposure Graph ────────────────────────────────────────────
+
+# Matches: token.approve(spender, amount)  /  token.safeApprove(...)  etc.
+# Uses a non-greedy approach + allows nested parens in the amount arg.
+_APPROVAL_CALL_PATTERN = re.compile(
+    r"(\w+)\.(approve|safeApprove|forceApprove|increaseAllowance)"
+    r"\s*\(\s*"
+    r"([^,)]+)"        # spender (first arg — no commas or parens)
+    r"(?:\s*,\s*"
+    r"((?:[^()]+|\([^)]*\))+))?"  # amount (second arg — allows nested parens)
+    r"\s*\)",
+)
+
+# Infinite approval amounts
+_INFINITE_AMOUNT_PATTERN = re.compile(
+    r"type\s*\(\s*uint256\s*\)\s*\.max"
+    r"|\buint256\s*\(\s*-1\s*\)"
+    r"|\b0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\b"
+    r"|\bMAX_UINT\b|\bUINT256_MAX\b|\bUINT_MAX\b",
+    re.IGNORECASE,
+)
+
+# Revocation patterns — approve(spender, 0) or safeApprove(spender, 0)
+_REVOCATION_PATTERN = re.compile(
+    r"\.(approve|safeApprove|forceApprove)\s*\([^,]+,\s*0\s*\)"
+    r"|\.(approve|safeApprove|forceApprove)\s*\([^,]+,\s*0\b",
+)
+
+# Upgradeable spender hints — proxy patterns on the spender variable
+_UPGRADEABLE_SPENDER_PATTERN = re.compile(
+    r"proxy|[Uu]pgradeable|implementation"
+    r"|beacon|ERC1967|UUPS",
+    re.IGNORECASE,
+)
+
+
+def _scan_approval_exposure(
+    text: str, rel_path: str,
+) -> list[ApprovalExposureEntry]:
+    """Scan source for approval calls and assess exposure risk."""
+    entries: list[ApprovalExposureEntry] = []
+    # Strip comments
+    cleaned = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+    cleaned = re.sub(r"//[^\n]*", "", cleaned)
+
+    # Check file-level upgradeability context
+    file_has_upgradeable = bool(UPGRADEABLE_TOKEN_PATTERN.search(cleaned))
+
+    # Collect all spenders that have a revocation (approve(spender, 0))
+    revocable_spenders: set[str] = set()
+    for rm in _REVOCATION_PATTERN.finditer(cleaned):
+        # Extract the spender from the revocation call context
+        # Look back to find the full call to get the spender arg
+        start = max(0, rm.start() - 200)
+        context = cleaned[start : rm.end()]
+        # Find the last approve-like call in context
+        for am in _APPROVAL_CALL_PATTERN.finditer(context):
+            spender = am.group(3).strip()
+            revocable_spenders.add(spender)
+
+    lines = cleaned.splitlines()
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        for m in _APPROVAL_CALL_PATTERN.finditer(stripped):
+            token = m.group(1).strip()
+            method = m.group(2)
+            spender = m.group(3).strip()
+            amount_raw = (m.group(4) or "").strip()
+
+            # Classify amount
+            is_infinite = bool(_INFINITE_AMOUNT_PATTERN.search(amount_raw))
+            amount = "type(uint256).max" if is_infinite else (amount_raw or "unknown")
+
+            # Skip revocations themselves (approve(x, 0))
+            if amount_raw == "0":
+                continue
+
+            # Check if spender is upgradeable
+            spender_upgradeable = file_has_upgradeable or bool(
+                _UPGRADEABLE_SPENDER_PATTERN.search(spender)
+            )
+
+            # Check revocation exists for this spender
+            revocation_exists = spender in revocable_spenders
+
+            # Risk assessment
+            if is_infinite and spender_upgradeable:
+                risk = "critical"
+                note = (
+                    f"infinite approval to upgradeable {spender} — "
+                    f"implementation change can drain"
+                )
+            elif is_infinite and not revocation_exists:
+                risk = "high"
+                note = (
+                    f"infinite approval to {spender} with no revocation path"
+                )
+            elif is_infinite:
+                risk = "medium"
+                note = (
+                    f"infinite approval to {spender} — revocation exists"
+                )
+            elif spender_upgradeable:
+                risk = "medium"
+                note = (
+                    f"bounded approval to upgradeable {spender}"
+                )
+            else:
+                risk = "low"
+                note = f"bounded approval to {spender}"
+
+            entries.append(ApprovalExposureEntry(
+                file=rel_path,
+                line=i + 1,
+                token=token,
+                spender=spender,
+                amount=amount,
+                spenderUpgradeable=spender_upgradeable,
+                revocationExists=revocation_exists,
+                risk=risk,
+                note=note,
+            ))
+
+    return entries
+
+
+def _build_approval_exposure(
+    results: list["_FileScanResult"],
+) -> list[ApprovalExposureEntry]:
+    """F4: Aggregate approval-exposure entries across all scanned files."""
+    out: list[ApprovalExposureEntry] = []
+    seen: set[tuple[str, int]] = set()
+    for r in results:
+        for entry in r.approval_exposure:
+            key = (entry.file, entry.line)
+            if key not in seen:
+                seen.add(key)
+                out.append(entry)
+    return out[:200]  # cap to avoid noise
+
+
+def _scan_signature_semantics(
+    text: str, rel_path: str,
+) -> list[SignatureSemanticEntry]:
+    """F5: Scan source for signature/permit/intent patterns and assess risks."""
+    entries: list[SignatureSemanticEntry] = []
+    # Strip comments for analysis
+    cleaned = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+    cleaned = re.sub(r"//[^\n]*", "", cleaned)
+
+    lines = cleaned.splitlines()
+
+    has_ecrecover = bool(ECRECOVER_PATTERN.search(cleaned))
+    has_erc1271 = bool(ERC1271_PATTERN.search(cleaned))
+    has_permit = bool(PERMIT_PATTERN.search(cleaned))
+    has_malleability = bool(SIG_MALLEABILITY_PATTERN.search(cleaned))
+    has_domain_sep = bool(DOMAIN_SEPARATOR_PATTERN.search(cleaned))
+    domain_cached = bool(DOMAIN_SEP_CACHED_PATTERN.search(cleaned))
+    domain_dynamic = bool(DOMAIN_SEP_DYNAMIC_PATTERN.search(cleaned))
+    has_nonce = bool(NONCE_INCREMENT_PATTERN.search(cleaned))
+    has_deadline = bool(SIG_DEADLINE_PATTERN.search(cleaned))
+    has_replay = bool(REPLAY_PROTECTION_PATTERN.search(cleaned))
+
+    # Find line-level ecrecover / ECDSA.recover sites
+    for i, line in enumerate(lines):
+        if ECRECOVER_PATTERN.search(line):
+            risk = "high" if not has_malleability else "medium"
+            note = "raw ecrecover without malleability guard" if not has_malleability else "ecrecover with malleability guard present"
+            entries.append(SignatureSemanticEntry(
+                file=rel_path, line=i + 1, category="ecrecover",
+                pattern=line.strip()[:120], risk=risk, note=note,
+            ))
+
+    # ERC-1271 sites
+    for i, line in enumerate(lines):
+        if ERC1271_PATTERN.search(line):
+            entries.append(SignatureSemanticEntry(
+                file=rel_path, line=i + 1, category="erc1271",
+                pattern=line.strip()[:120], risk="info",
+                note="ERC-1271 contract signature support",
+            ))
+
+    # Permit sites — check nonce + deadline enforcement
+    for i, line in enumerate(lines):
+        if PERMIT_PATTERN.search(line):
+            risk = "info"
+            note = "permit call"
+            if not has_nonce:
+                risk = "high"
+                note = "permit without nonce increment — replay risk"
+            elif not has_deadline:
+                risk = "medium"
+                note = "permit without deadline enforcement"
+            entries.append(SignatureSemanticEntry(
+                file=rel_path, line=i + 1, category="permit",
+                pattern=line.strip()[:120], risk=risk, note=note,
+            ))
+
+    # ecrecover without ERC-1271 fallback (no smart-wallet support)
+    if has_ecrecover and not has_erc1271:
+        entries.append(SignatureSemanticEntry(
+            file=rel_path, line=0, category="erc1271",
+            pattern="missing", risk="medium",
+            note="ecrecover without ERC-1271 fallback — no smart-wallet support",
+        ))
+
+    # Domain separator issues
+    if has_domain_sep:
+        if domain_cached and not domain_dynamic:
+            entries.append(SignatureSemanticEntry(
+                file=rel_path, line=0, category="eip712",
+                pattern="DOMAIN_SEPARATOR cached", risk="medium",
+                note="DOMAIN_SEPARATOR cached in constructor — not fork-safe",
+            ))
+        elif domain_dynamic:
+            entries.append(SignatureSemanticEntry(
+                file=rel_path, line=0, category="eip712",
+                pattern="DOMAIN_SEPARATOR dynamic", risk="info",
+                note="DOMAIN_SEPARATOR computed dynamically — fork-safe",
+            ))
+
+    # Replay risks: ecrecover/permit without replay protection
+    if (has_ecrecover or has_permit) and not has_replay and not has_nonce:
+        entries.append(SignatureSemanticEntry(
+            file=rel_path, line=0, category="replay",
+            pattern="missing nonce+context", risk="high",
+            note="signature use without nonce or replay context (msg.sender/chainid)",
+        ))
+
+    return entries
+
+
+def _build_signature_semantics(
+    results: list["_FileScanResult"],
+) -> SignatureSemantics:
+    """F5: Aggregate signature semantic findings into structured output."""
+    ecrecover: list[SignatureSemanticEntry] = []
+    erc1271: list[SignatureSemanticEntry] = []
+    permit: list[SignatureSemanticEntry] = []
+    malleability: list[SignatureSemanticEntry] = []
+    domain_sep: list[SignatureSemanticEntry] = []
+    replay: list[SignatureSemanticEntry] = []
+
+    seen: set[tuple[str, int, str]] = set()
+
+    for r in results:
+        for e in r.signature_entries:
+            key = (e.file, e.line, e.category)
+            if key in seen:
+                continue
+            seen.add(key)
+
+            if e.category == "ecrecover":
+                ecrecover.append(e)
+            elif e.category == "erc1271":
+                erc1271.append(e)
+            elif e.category == "permit":
+                permit.append(e)
+            elif e.category == "malleability":
+                malleability.append(e)
+            elif e.category == "eip712":
+                domain_sep.append(e)
+            elif e.category == "replay":
+                replay.append(e)
+
+    # Cross-file malleability analysis: files with ecrecover but no guard
+    for r in results:
+        if r.has_ecrecover and not r.has_malleability_guard:
+            key = (r.path, 0, "malleability")
+            if key not in seen:
+                seen.add(key)
+                malleability.append(SignatureSemanticEntry(
+                    file=r.path, line=0, category="malleability",
+                    pattern="ecrecover without s-value check",
+                    risk="high",
+                    note="ecrecover/ECDSA.recover used without signature malleability guard",
+                ))
+
+    return SignatureSemantics(
+        ecrecoverSites=ecrecover[:50],
+        erc1271Sites=erc1271[:50],
+        permitSites=permit[:50],
+        malleabilityRisks=malleability[:50],
+        domainSeparatorIssues=domain_sep[:50],
+        replayRisks=replay[:50],
+    )
 
 
 # ── per-file scan result ───────────────────────────────────────────────────
@@ -196,6 +1107,62 @@ class _FileScanResult:
     force_sent_eth_risk: bool = False
     has_receive: bool = False
     has_fallback: bool = False
+    callback_triggers: list[str] = field(default_factory=list)
+    bridge_custody_signals: list[str] = field(default_factory=list)
+    unsafe_casts: list[str] = field(default_factory=list)
+    has_safe_cast: bool = False
+    phantom_overflow_sites: list[str] = field(default_factory=list)
+    division_zero_risks: list[str] = field(default_factory=list)
+    # Oracle risks (4.4-4.7)
+    aggregator_count: int = 0
+    has_deviation_check: bool = False
+    oracle_decimal_mismatch: bool = False
+    twap_short_windows: list[str] = field(default_factory=list)
+    has_latest_round_data: bool = False
+    has_round_completeness_check: bool = False
+    has_oracle_staleness_check: bool = False
+    has_oracle_zero_price_check: bool = False
+    has_l2_grace_period: bool = False
+    has_oracle_try_catch: bool = False
+    # MEV risks (5.4, 5.6)
+    useless_deadlines: list[str] = field(default_factory=list)
+    block_sensitive_timings: list[str] = field(default_factory=list)
+    has_grace_period: bool = False
+    # Token quirks (6.7-6.11)
+    pausable_token: bool = False
+    has_transfer_try_catch: bool = False
+    blocklist_token: bool = False
+    upgradeable_token_refs: bool = False
+    immutable_token_addr: bool = False
+    multi_entry_point_risk: bool = False
+    flash_mintable: bool = False
+    total_supply_invariant: bool = False
+    # F1: Return value assumptions
+    return_value_assumptions: list[ReturnValueAssumption] = field(
+        default_factory=list,
+    )
+    # F3: Token compatibility
+    token_compatibility: list[TokenCompatibilityEntry] = field(
+        default_factory=list,
+    )
+    # F4: Approval exposure
+    approval_exposure: list[ApprovalExposureEntry] = field(
+        default_factory=list,
+    )
+    # F5: Signature semantics
+    signature_entries: list[SignatureSemanticEntry] = field(
+        default_factory=list,
+    )
+    has_ecrecover: bool = False
+    has_erc1271: bool = False
+    has_permit: bool = False
+    has_malleability_guard: bool = False
+    has_domain_separator: bool = False
+    domain_sep_cached: bool = False
+    domain_sep_dynamic: bool = False
+    has_nonce_management: bool = False
+    has_sig_deadline: bool = False
+    has_replay_protection: bool = False
 
 
 # ── file scanning ──────────────────────────────────────────────────────────
@@ -220,6 +1187,12 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
         if t not in result.token_transfers:
             result.token_transfers.append(t)
 
+    # ERC-721/1155 callback triggers
+    for m in CALLBACK_TRIGGER_PATTERN.finditer(text):
+        t = m.group(1)
+        if t not in result.callback_triggers:
+            result.callback_triggers.append(t)
+
     # ETH transfers
     result.eth_transfers = len(ETH_TRANSFER_PATTERN.findall(text))
     result.native_eth = result.eth_transfers > 0 or "msg.value" in text or "receive()" in text
@@ -235,6 +1208,12 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
         p = m.group(1)
         if p not in result.external_protocols:
             result.external_protocols.append(p)
+
+    # Bridge custody signals
+    for m in BRIDGE_CUSTODY_PATTERN.finditer(text):
+        v = m.group(1)
+        if v not in result.bridge_custody_signals:
+            result.bridge_custody_signals.append(v)
 
     # Accounting variables
     for m in ACCOUNTING_VAR_PATTERN.finditer(text):
@@ -256,6 +1235,24 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
 
     # ERC-4626
     result.erc4626 = bool(ERC4626_PATTERN.search(text))
+
+    # 6.7 Pausable tokens
+    result.pausable_token = bool(PAUSABLE_TOKEN_PATTERN.search(text))
+    result.has_transfer_try_catch = bool(TRANSFER_TRY_CATCH_PATTERN.search(text))
+
+    # 6.8 Blocklist tokens
+    result.blocklist_token = bool(BLOCKLIST_PATTERN.search(text))
+
+    # 6.9 Upgradeable tokens
+    result.upgradeable_token_refs = bool(UPGRADEABLE_TOKEN_PATTERN.search(text))
+    result.immutable_token_addr = bool(IMMUTABLE_TOKEN_ADDR_PATTERN.search(text))
+
+    # 6.10 Multiple entry-point tokens
+    result.multi_entry_point_risk = bool(MULTI_ENTRY_POINT_PATTERN.search(text))
+
+    # 6.11 Flash-mintable tokens
+    result.flash_mintable = bool(FLASH_MINT_PATTERN.search(text))
+    result.total_supply_invariant = bool(TOTAL_SUPPLY_INVARIANT_PATTERN.search(text))
 
     # Approval patterns
     for m in APPROVAL_PATTERN.finditer(text):
@@ -280,6 +1277,19 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
         s = m.group(1)
         if s not in result.slippage_params:
             result.slippage_params.append(s)
+
+    # 5.4 Useless deadline
+    for m in USELESS_DEADLINE_PATTERN.finditer(text):
+        site = m.group(0).strip()
+        if site and len(site) < 120 and site not in result.useless_deadlines:
+            result.useless_deadlines.append(site)
+
+    # 5.6 Block stuffing / censorship griefing
+    for m in BLOCK_SENSITIVE_TIMING_PATTERN.finditer(text):
+        site = m.group(0).strip()
+        if site and site not in result.block_sensitive_timings and len(site) < 80:
+            result.block_sensitive_timings.append(site)
+    result.has_grace_period = bool(GRACE_PERIOD_PATTERN.search(text))
 
     # Rounding sites
     for m in ROUNDING_DIV_PATTERN.finditer(text):
@@ -319,6 +1329,95 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
             result.has_receive = True
         elif fn == "fallback":
             result.has_fallback = True
+
+    # Unsafe casting (3.4)
+    for m in UNSAFE_CAST_PATTERN.finditer(text):
+        cast_type = m.group(1)
+        if cast_type not in result.unsafe_casts:
+            result.unsafe_casts.append(cast_type)
+    if SAFE_CAST_PATTERN.search(text):
+        result.has_safe_cast = True
+
+    # Phantom overflow (3.5): a * b / c without mulDiv
+    has_muldiv = bool(re.search(r"\bmulDiv\w*\b|\bFullMath\b", text))
+    if not has_muldiv:
+        for m in PHANTOM_OVERFLOW_PATTERN.finditer(text):
+            site = m.group(0).strip()
+            if site and site not in result.phantom_overflow_sites and len(site) < 80:
+                result.phantom_overflow_sites.append(site)
+
+    # Division-by-zero risk (3.6)
+    for m in DIVISION_ZERO_RISK_PATTERN.finditer(text):
+        denominator = m.group(1)
+        if denominator not in result.division_zero_risks:
+            result.division_zero_risks.append(denominator)
+
+    # 4.4 Multi-oracle inconsistency
+    agg_matches = AGGREGATOR_DECL_PATTERN.findall(text)
+    result.aggregator_count = len(set(agg_matches)) if agg_matches else (
+        len(AGGREGATOR_DECL_PATTERN.findall(text))
+    )
+    # Count unique aggregator *variable declarations* (not just type mentions)
+    agg_vars = re.findall(
+        r"AggregatorV[23](?:V3)?Interface\s+(?:public\s+|private\s+|internal\s+)?(\w+)",
+        text,
+    )
+    result.aggregator_count = len(set(agg_vars)) if agg_vars else (
+        1 if agg_matches else 0
+    )
+    result.has_deviation_check = bool(DEVIATION_CHECK_PATTERN.search(text))
+
+    # 4.5 Oracle decimal mismatch
+    has_lrd = bool(LATEST_ROUND_DATA_PATTERN.search(text))
+    result.has_latest_round_data = has_lrd
+    if has_lrd and HARDCODED_DECIMAL_PATTERN.search(text) and not DECIMALS_CALL_PATTERN.search(text):
+        result.oracle_decimal_mismatch = True
+
+    # 4.6 TWAP short window
+    for m in TWAP_SHORT_WINDOW_PATTERN.finditer(text):
+        window = int(m.group(2))
+        if window < 1800:
+            result.twap_short_windows.append(f"{m.group(1)}({window}s)")
+
+    # 4.7 Round completeness
+    if has_lrd:
+        result.has_round_completeness_check = bool(
+            ANSWERED_IN_ROUND_CHECK_PATTERN.search(text)
+        )
+        result.has_oracle_staleness_check = bool(
+            ORACLE_STALENESS_PATTERN.search(text)
+        )
+        result.has_oracle_zero_price_check = bool(
+            ORACLE_ZERO_PRICE_PATTERN.search(text)
+        )
+        result.has_l2_grace_period = bool(
+            L2_SEQUENCER_GRACE_PATTERN.search(text)
+        )
+        result.has_oracle_try_catch = bool(
+            ORACLE_TRY_CATCH_PATTERN.search(text)
+        )
+
+    # F1: Return value assumptions
+    result.return_value_assumptions = _scan_return_value_assumptions(text, rel)
+
+    # F3: Token compatibility matrix
+    result.token_compatibility = _scan_token_compatibility(text, rel)
+
+    # F4: Approval exposure
+    result.approval_exposure = _scan_approval_exposure(text, rel)
+
+    # F5: Signature / Permit / Intent semantics
+    result.signature_entries = _scan_signature_semantics(text, rel)
+    result.has_ecrecover = bool(ECRECOVER_PATTERN.search(text))
+    result.has_erc1271 = bool(ERC1271_PATTERN.search(text))
+    result.has_permit = bool(PERMIT_PATTERN.search(text))
+    result.has_malleability_guard = bool(SIG_MALLEABILITY_PATTERN.search(text))
+    result.has_domain_separator = bool(DOMAIN_SEPARATOR_PATTERN.search(text))
+    result.domain_sep_cached = bool(DOMAIN_SEP_CACHED_PATTERN.search(text))
+    result.domain_sep_dynamic = bool(DOMAIN_SEP_DYNAMIC_PATTERN.search(text))
+    result.has_nonce_management = bool(NONCE_INCREMENT_PATTERN.search(text))
+    result.has_sig_deadline = bool(SIG_DEADLINE_PATTERN.search(text))
+    result.has_replay_protection = bool(REPLAY_PROTECTION_PATTERN.search(text))
 
     return result
 
@@ -390,6 +1489,11 @@ def _build_value_custody(
         if r.external_protocols:
             protos = ", ".join(r.external_protocols)
             external.append(f"{r.path} → {protos}")
+
+        # Bridge custody: lock/unlock, relayer, rate limiting patterns
+        if r.bridge_custody_signals:
+            signals = ", ".join(r.bridge_custody_signals)
+            direct.append(f"{r.path} (bridge custody: {signals})")
 
         # Accounting-only: has accounting vars but no self-balance and no transfers
         if r.accounting_vars and not r.has_self_balance and not r.token_transfers:
@@ -463,7 +1567,62 @@ def _build_token_surface(
         erc4626=any(r.erc4626 for r in results),
         nativeEth=any(r.native_eth for r in results),
         approvalPattern=_detect_approval_pattern(results),
+        callbackTriggers=_unique([t for r in results for t in r.callback_triggers]),
+        pausableRisks=_build_pausable_risks(results),
+        blocklistRisks=_build_blocklist_risks(results),
+        upgradeableTokenRisks=_build_upgradeable_token_risks(results),
+        multiEntryPointRisks=_build_multi_entry_point_risks(results),
+        flashMintRisks=_build_flash_mint_risks(results),
     )
+
+
+def _build_pausable_risks(results: list[_FileScanResult]) -> list[str]:
+    """6.7: Flag files with pausable token interaction but no try/catch."""
+    out: list[str] = []
+    for r in results:
+        if r.pausable_token and r.token_transfers and not r.has_transfer_try_catch:
+            out.append(f"{r.path}: pausable token without transfer try/catch")
+    return _unique(out)
+
+
+def _build_blocklist_risks(results: list[_FileScanResult]) -> list[str]:
+    """6.8: Flag files aware of blocklist tokens but lacking rescue paths."""
+    out: list[str] = []
+    for r in results:
+        if r.blocklist_token and r.token_transfers:
+            out.append(f"{r.path}: blocklist-aware token interaction")
+    return _unique(out)
+
+
+def _build_upgradeable_token_risks(results: list[_FileScanResult]) -> list[str]:
+    """6.9: Flag immutable token addresses that reference upgradeable patterns."""
+    out: list[str] = []
+    for r in results:
+        if r.immutable_token_addr and r.upgradeable_token_refs:
+            out.append(f"{r.path}: immutable address for upgradeable token")
+        elif r.upgradeable_token_refs and r.token_transfers:
+            out.append(f"{r.path}: interacts with upgradeable token")
+    return _unique(out)
+
+
+def _build_multi_entry_point_risks(results: list[_FileScanResult]) -> list[str]:
+    """6.10: Flag potential dual-address / multi-entry-point token patterns."""
+    out: list[str] = []
+    for r in results:
+        if r.multi_entry_point_risk and r.token_transfers:
+            out.append(f"{r.path}: potential multi-entry-point token pattern")
+    return _unique(out)
+
+
+def _build_flash_mint_risks(results: list[_FileScanResult]) -> list[str]:
+    """6.11: Flag contracts using totalSupply invariants with flash-mintable tokens."""
+    out: list[str] = []
+    for r in results:
+        if r.flash_mintable and r.total_supply_invariant:
+            out.append(f"{r.path}: totalSupply invariant with flash-mintable token")
+        elif r.flash_mintable:
+            out.append(f"{r.path}: flash-mintable token detected")
+    return _unique(out)
 
 
 def _detect_approval_pattern(results: list[_FileScanResult]) -> str:
@@ -522,6 +1681,107 @@ def _build_mev_exposure(results: list[_FileScanResult]) -> MevExposure:
         backrunTargets=backrun,
         sequencerRisk=any(r.sequencer_risk for r in results),
         slippageProtection=slippage_str,
+        uselessDeadlines=_build_useless_deadlines(results),
+        blockStuffingRisks=_build_block_stuffing_risks(results),
+    )
+
+
+def _build_useless_deadlines(results: list[_FileScanResult]) -> list[str]:
+    """Build list of useless deadline sites (5.4)."""
+    out: list[str] = []
+    for r in results:
+        for site in r.useless_deadlines:
+            entry = f"{r.path}: {site}"
+            if entry not in out:
+                out.append(entry)
+    return out[:20]
+
+
+def _build_block_stuffing_risks(results: list[_FileScanResult]) -> list[str]:
+    """Build list of block-sensitive timing without grace period (5.6)."""
+    out: list[str] = []
+    for r in results:
+        if r.block_sensitive_timings and not r.has_grace_period:
+            for site in r.block_sensitive_timings:
+                entry = f"{r.path}: {site}"
+                if entry not in out:
+                    out.append(entry)
+    return out[:20]
+
+
+def _build_unsafe_casts(results: list[_FileScanResult]) -> list[str]:
+    """Build list of files with raw narrowing casts (no SafeCast)."""
+    out: list[str] = []
+    for r in results:
+        if r.unsafe_casts and not r.has_safe_cast:
+            casts_str = ", ".join(r.unsafe_casts)
+            out.append(f"{r.path}: {casts_str}")
+    return _unique(out)
+
+
+def _build_phantom_overflows(results: list[_FileScanResult]) -> list[str]:
+    """Build list of a*b/c sites without mulDiv protection."""
+    out: list[str] = []
+    for r in results:
+        for site in r.phantom_overflow_sites:
+            out.append(f"{r.path}: {site}")
+    return out[:20]
+
+
+def _build_division_zero_risks(results: list[_FileScanResult]) -> list[str]:
+    """Build list of division-by-zero risk denominators."""
+    out: list[str] = []
+    for r in results:
+        for denom in r.division_zero_risks:
+            entry = f"{r.path}: / {denom}"
+            if entry not in out:
+                out.append(entry)
+    return out[:20]
+
+
+def _build_oracle_risks(results: list[_FileScanResult]) -> OracleRisks:
+    """Build oracle risk signals (gaps 4.4-4.11)."""
+    multi_oracle: list[str] = []
+    decimal_mm: list[str] = []
+    twap_short: list[str] = []
+    round_gaps: list[str] = []
+    time_gaps: list[str] = []
+    zero_price: list[str] = []
+    l2_grace: list[str] = []
+    fallback: list[str] = []
+
+    for r in results:
+        # 4.4 Multi-oracle without deviation check
+        if r.aggregator_count >= 2 and not r.has_deviation_check:
+            multi_oracle.append(f"{r.path}: {r.aggregator_count} feeds, no deviation check")
+        # 4.5 Decimal mismatch
+        if r.oracle_decimal_mismatch:
+            decimal_mm.append(f"{r.path}: hardcoded decimals without .decimals() call")
+        # 4.6 TWAP short windows
+        for w in r.twap_short_windows:
+            twap_short.append(f"{r.path}: {w}")
+        # 4.7-4.11 Extended Oracle Semantics
+        if r.has_latest_round_data:
+            if not r.has_round_completeness_check:
+                round_gaps.append(f"{r.path}: latestRoundData without answeredInRound check")
+            if not r.has_oracle_staleness_check:
+                time_gaps.append(f"{r.path}: latestRoundData without staleness check (block.timestamp - updatedAt)")
+            if not r.has_oracle_zero_price_check:
+                zero_price.append(f"{r.path}: latestRoundData without zero price check (> 0)")
+            if not r.has_l2_grace_period:
+                l2_grace.append(f"{r.path}: missing L2 sequencer grace period check")
+            if not r.has_oracle_try_catch:
+                fallback.append(f"{r.path}: missing try/catch fallback for oracles")
+
+    return OracleRisks(
+        multiOracleNoDeviation=_unique(multi_oracle),
+        decimalMismatches=_unique(decimal_mm),
+        twapShortWindows=_unique(twap_short),
+        roundCompletenessGaps=_unique(round_gaps),
+        timeStalenessGaps=_unique(time_gaps),
+        unvalidatedZeroPrice=_unique(zero_price),
+        l2GracePeriodMissing=_unique(l2_grace),
+        hasOracleFallback=_unique(fallback),
     )
 
 
@@ -557,6 +1817,9 @@ def _build_rounding_strategy(results: list[_FileScanResult]) -> RoundingStrategy
         direction=direction,
         sensitivePaths=all_sites[:20],  # cap to avoid noise
         consistent=not (has_round_up and has_round_down),
+        unsafeCasts=_build_unsafe_casts(results),
+        phantomOverflowSites=_build_phantom_overflows(results),
+        divisionZeroRisks=_build_division_zero_risks(results),
     )
 
 
@@ -587,6 +1850,21 @@ def _build_economic_params(results: list[_FileScanResult]) -> EconomicParams:
     )
 
 
+def _build_return_value_assumptions(
+    results: list[_FileScanResult],
+) -> list[ReturnValueAssumption]:
+    """F1: Aggregate return-value assumption findings across all files."""
+    out: list[ReturnValueAssumption] = []
+    seen: set[tuple[str, int]] = set()
+    for r in results:
+        for a in r.return_value_assumptions:
+            key = (a.file, a.line)
+            if key not in seen:
+                seen.add(key)
+                out.append(a)
+    return out[:100]  # cap to avoid noise
+
+
 # ── optional tool runners ──────────────────────────────────────────────────
 
 def _run_slither_call_graph(repo: Path) -> str | None:
@@ -603,6 +1881,259 @@ def _run_slither_call_graph(repo: Path) -> str | None:
     return (r.stdout or "") + "\n" + (r.stderr or "")
 
 
+# ── Soroban / Rust value-flow patterns ─────────────────────────────────────
+
+# Soroban token operations
+SOROBAN_TOKEN_TRANSFER_PATTERN = re.compile(
+    r"\b(transfer|transfer_from|approve|burn|burn_from|mint|mint_to)\s*\(",
+    re.MULTILINE,
+)
+
+SOROBAN_TOKEN_CLIENT_PATTERN = re.compile(
+    r"\b(StellarAssetClient|TokenClient|token::Client)\b",
+)
+
+# Soroban cross-contract calls (value-relevant)
+SOROBAN_INVOKE_PATTERN = re.compile(
+    r"\.invoke\s*\(|env\.invoke_contract\b",
+)
+
+# Soroban value-moving fn names
+SOROBAN_VALUE_FN_PATTERN = re.compile(
+    r"fn\s+(deposit|withdraw|swap|stake|unstake|claim|harvest|liquidate|redeem|mint|burn)\s*\(",
+    re.MULTILINE,
+)
+
+# Soroban fee patterns
+SOROBAN_FEE_PATTERN = re.compile(
+    r"\b(fee|fees|fee_rate|fee_bps|protocol_fee|swap_fee)\b",
+    re.IGNORECASE,
+)
+
+# Soroban accounting patterns
+SOROBAN_ACCOUNTING_PATTERN = re.compile(
+    r"\b(total_supply|total_assets|total_shares|total_staked|balance_of"
+    r"|total_debt|exchange_rate|share_price|price_per_share)\b",
+    re.MULTILINE,
+)
+
+# Soroban rounding / division
+SOROBAN_DIVISION_PATTERN = re.compile(
+    r"(\w+)\s*/\s*(\w+)|checked_div|checked_mul",
+    re.MULTILINE,
+)
+
+# Soroban overflow patterns (Rust's checked/wrapping/saturating math)
+SOROBAN_OVERFLOW_PATTERN = re.compile(
+    r"\b(checked_add|checked_sub|checked_mul|checked_div"
+    r"|wrapping_add|wrapping_sub|wrapping_mul"
+    r"|saturating_add|saturating_sub|saturating_mul"
+    r"|overflowing_add|overflowing_sub)\b",
+)
+
+# Unsafe arithmetic (no checked/wrapping calls in arithmetic-heavy code)
+SOROBAN_UNCHECKED_ARITH_PATTERN = re.compile(
+    r"(\w+)\s*[+\-*/]\s*(\w+)\s*(?:as\s+(?:u64|u128|i64|i128))?",
+)
+
+# Soroban panic/unwrap in value paths (DoS risk)
+SOROBAN_PANIC_VALUE_PATTERN = re.compile(
+    r"\b(panic!|unwrap\(\)|expect\()\b",
+)
+
+# Soroban storage access (value custody indicator)
+SOROBAN_STORAGE_GET_PATTERN = re.compile(
+    r"\.get\s*\(|\.set\s*\(|\.has\s*\(|\.remove\s*\(",
+)
+
+
+@dataclass
+class _RsValueFlowResult:
+    path: str = ""
+    value_functions: list[str] = field(default_factory=list)
+    token_transfers: list[str] = field(default_factory=list)
+    token_client_used: bool = False
+    cross_contract_calls: int = 0
+    fee_vars: list[str] = field(default_factory=list)
+    accounting_vars: list[str] = field(default_factory=list)
+    rounding_sites: list[str] = field(default_factory=list)
+    has_checked_math: bool = False
+    panic_count: int = 0
+    storage_accesses: int = 0
+
+
+def _scan_rs_value_flow(path: Path, rel: str) -> _RsValueFlowResult:
+    """Scan a single Rust/Soroban file for value-flow patterns."""
+    result = _RsValueFlowResult(path=rel)
+    try:
+        text = path.read_text(errors="replace")
+    except OSError:
+        return result
+
+    # Strip test modules
+    text = re.sub(r"#\[cfg\(test\)\]\s*mod\s+\w+\s*\{.*", "", text, flags=re.DOTALL)
+
+    for m in SOROBAN_VALUE_FN_PATTERN.finditer(text):
+        fn = m.group(1)
+        if fn not in result.value_functions:
+            result.value_functions.append(fn)
+
+    for m in SOROBAN_TOKEN_TRANSFER_PATTERN.finditer(text):
+        t = m.group(1)
+        if t not in result.token_transfers:
+            result.token_transfers.append(t)
+
+    result.token_client_used = bool(SOROBAN_TOKEN_CLIENT_PATTERN.search(text))
+    result.cross_contract_calls = len(SOROBAN_INVOKE_PATTERN.findall(text))
+
+    for m in SOROBAN_FEE_PATTERN.finditer(text):
+        v = m.group(1)
+        if v not in result.fee_vars:
+            result.fee_vars.append(v)
+
+    for m in SOROBAN_ACCOUNTING_PATTERN.finditer(text):
+        v = m.group(1)
+        if v not in result.accounting_vars:
+            result.accounting_vars.append(v)
+
+    for m in SOROBAN_DIVISION_PATTERN.finditer(text):
+        site = m.group(0).strip()
+        if site and site not in result.rounding_sites and len(site) < 80:
+            result.rounding_sites.append(site)
+
+    result.has_checked_math = bool(SOROBAN_OVERFLOW_PATTERN.search(text))
+    result.panic_count = len(SOROBAN_PANIC_VALUE_PATTERN.findall(text))
+    result.storage_accesses = len(SOROBAN_STORAGE_GET_PATTERN.findall(text))
+
+    return result
+
+
+def _collect_rs_source_files_vf(repo: Path) -> list[Path]:
+    """Collect source .rs files for value-flow scanning."""
+    all_rs = list(repo.rglob("*.rs"))
+    source_files: list[Path] = []
+    for f in all_rs:
+        parts = f.relative_to(repo).parts
+        if "target" in parts:
+            continue
+        if any(p in ("test", "tests", "mock", "mocks", "examples") for p in parts):
+            continue
+        if f.name.startswith("test_") or f.name == "tests.rs":
+            continue
+        source_files.append(f)
+    return source_files
+
+
+def _run_soroban_value_flow_scan(
+    repo: Path,
+    scope: dict,
+    fingerprint: dict,
+    *,
+    output_dir: Path | None = None,
+) -> ValueFlow:
+    """Execute value-flow scan for Soroban/Rust projects."""
+    source_files = _collect_rs_source_files_vf(repo)
+    in_scope: list[str] = scope.get("inScope", [])
+    out_scope: list[str] = scope.get("outOfScope", [])
+    if in_scope:
+        source_files = [
+            f for f in source_files
+            if any(s in str(f.relative_to(repo)) for s in in_scope)
+        ]
+    if out_scope:
+        source_files = [
+            f for f in source_files
+            if not any(s in str(f.relative_to(repo)) for s in out_scope)
+        ]
+
+    _log(f"scanning {len(source_files)} Rust files for value-flow")
+    rs_results = [_scan_rs_value_flow(f, str(f.relative_to(repo))) for f in source_files]
+
+    # Build value custody
+    direct_custody: list[str] = []
+    external_custody: list[str] = []
+    for r in rs_results:
+        if r.storage_accesses > 0 and r.token_transfers:
+            direct_custody.append(r.path)
+        if r.cross_contract_calls > 0:
+            external_custody.append(r.path)
+
+    value_custody = ValueCustody(
+        direct=_unique(direct_custody),
+        external=_unique(external_custody),
+    )
+
+    # Fee extraction
+    fee_set: list[str] = []
+    for r in rs_results:
+        for fv in r.fee_vars:
+            entry = f"{fv} ({r.path})"
+            if entry not in fee_set:
+                fee_set.append(entry)
+
+    # Accounting model
+    all_acct: list[str] = []
+    for r in rs_results:
+        all_acct.extend(r.accounting_vars)
+    acct_model = "shares-based" if any("share" in v for v in all_acct) else (
+        "balance-tracking" if all_acct else "none detected"
+    )
+
+    # Token surface
+    token_surface = TokenSurface()
+    for r in rs_results:
+        if r.token_client_used:
+            token_surface.erc20s.append(r.path)  # reuse field for Stellar tokens
+
+    # Rounding
+    all_round: list[str] = []
+    has_checked = False
+    for r in rs_results:
+        all_round.extend(r.rounding_sites)
+        if r.has_checked_math:
+            has_checked = True
+
+    rounding = RoundingStrategy(
+        sensitivePaths=all_round[:20],
+        direction="unknown",
+        consistent=not (all_round and not has_checked),
+    )
+
+    # Economic params
+    econ = EconomicParams(
+        hardcodedConstants=[],
+        magicNumbers=[],
+    )
+
+    # Panic risk as part of notes
+    total_panics = sum(r.panic_count for r in rs_results)
+
+    lines = [
+        "=== Soroban Value-Flow Scan ===",
+        f"Files scanned: {len(source_files)}",
+        f"Value functions: {sum(len(r.value_functions) for r in rs_results)}",
+        f"Token transfers: {sum(len(r.token_transfers) for r in rs_results)}",
+        f"Cross-contract calls: {sum(r.cross_contract_calls for r in rs_results)}",
+        f"Fee variables: {len(fee_set)}",
+        f"Accounting model: {acct_model}",
+        f"Rounding sites: {len(all_round)}",
+        f"Checked math used: {has_checked}",
+        f"Panic/unwrap count: {total_panics}",
+    ]
+    save_raw(output_dir, "soroban-value-flow", "\n".join(lines))
+
+    return ValueFlow(
+        valueCustody=value_custody,
+        feeExtractionPoints=fee_set,
+        accountingModel=acct_model,
+        tokenSurface=token_surface,
+        mevExposure=MevExposure(),
+        roundingStrategy=rounding,
+        economicParams=econ,
+        oracleRisks=OracleRisks(),
+    )
+
+
 # ── orchestration ───────────────────────────────────────────────────────────
 
 def run_value_flow_scan(
@@ -617,6 +2148,14 @@ def run_value_flow_scan(
     """
     Execute Pass 3 Value-Flow Scan and return populated ValueFlow.
     """
+    framework = (environment.get("framework") or "").lower()
+    is_soroban = framework == "soroban"
+
+    if is_soroban:
+        return _run_soroban_value_flow_scan(
+            repo, scope, fingerprint, output_dir=output_dir,
+        )
+
     source_root = _find_source_root(repo)
     _log(f"source root: {source_root.relative_to(repo)}")
 
@@ -648,6 +2187,11 @@ def run_value_flow_scan(
     mev_exposure = _build_mev_exposure(scan_results)
     rounding = _build_rounding_strategy(scan_results)
     econ_params = _build_economic_params(scan_results)
+    oracle_risks = _build_oracle_risks(scan_results)
+    return_value_assumptions = _build_return_value_assumptions(scan_results)
+    token_compat_matrix = _build_token_compatibility_matrix(scan_results)
+    approval_exposure = _build_approval_exposure(scan_results)
+    sig_semantics = _build_signature_semantics(scan_results)
 
     _log(f"direct custody: {len(value_custody.direct)} contracts")
     _log(f"external custody: {len(value_custody.external)} integrations")
@@ -655,6 +2199,11 @@ def run_value_flow_scan(
     _log(f"accounting model: {accounting_model}")
     _log(f"token surface: erc20={len(token_surface.erc20s)}, erc4626={token_surface.erc4626}, nativeEth={token_surface.nativeEth}")
     _log(f"MEV sandwich targets: {len(mev_exposure.sandwichTargets)}")
+    _log(f"oracle risks: multi={len(oracle_risks.multiOracleNoDeviation)}, decimals={len(oracle_risks.decimalMismatches)}, twap={len(oracle_risks.twapShortWindows)}, round={len(oracle_risks.roundCompletenessGaps)}")
+    _log(f"return-value assumptions: {len(return_value_assumptions)} findings")
+    _log(f"token compatibility matrix: {len(token_compat_matrix)} entries")
+    _log(f"approval exposure: {len(approval_exposure)} entries")
+    _log(f"signature semantics: ecrecover={len(sig_semantics.ecrecoverSites)}, permit={len(sig_semantics.permitSites)}, malleability={len(sig_semantics.malleabilityRisks)}, replay={len(sig_semantics.replayRisks)}")
 
     # Optional tool runs
     if not skip_tools:
@@ -668,4 +2217,9 @@ def run_value_flow_scan(
         mevExposure=mev_exposure,
         roundingStrategy=rounding,
         economicParams=econ_params,
+        oracleRisks=oracle_risks,
+        returnValueAssumptions=return_value_assumptions,
+        tokenCompatibilityMatrix=token_compat_matrix,
+        approvalExposure=approval_exposure,
+        signatureSemantics=sig_semantics,
     )
