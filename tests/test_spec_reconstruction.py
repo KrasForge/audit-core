@@ -17,10 +17,14 @@ from audit_core.models import (
 from audit_core.phases.p2_threat_modeling.spec_reconstruction import (
     _check_bulloak_spec_coverage,
     _check_scribble_spec_coverage,
+    _collect_rs_sources,
     _collect_sources,
+    _detect_soroban_spec_drift,
     _detect_spec_drift,
     _extract_invariants,
+    _extract_soroban_invariants,
     _match_flow_specs,
+    _match_soroban_flow_specs,
     _run_bulloak_check,
     _run_scribble_docgen,
     extract_invariants_llm,
@@ -686,3 +690,391 @@ class TestRunSpecReconstructionLLM:
         assert any(e.id == "llm-eco-1" for e in inv.economic)
         # The deterministic extractor also ran (no crash, result is combined)
         mock_ext.assert_called_once()
+
+
+# ── Soroban: _match_soroban_flow_specs ─────────────────────────────────────
+
+
+class TestMatchSorobanFlowSpecs:
+    def test_empty(self):
+        assert _match_soroban_flow_specs([], "") == []
+
+    def test_transfer_match(self):
+        result = _match_soroban_flow_specs(["transfer"], "")
+        assert len(result) == 1
+        assert result[0].flow == "transfer"
+
+    def test_mint_match(self):
+        result = _match_soroban_flow_specs(["mint"], "")
+        assert len(result) == 1
+        assert result[0].flow == "mint"
+
+    def test_burn_match(self):
+        result = _match_soroban_flow_specs(["burn"], "")
+        assert len(result) == 1
+        assert result[0].flow == "burn"
+
+    def test_approve_match(self):
+        result = _match_soroban_flow_specs(["approve"], "")
+        assert len(result) == 1
+        assert result[0].flow == "approve"
+
+    def test_cross_contract_invoke_match(self):
+        result = _match_soroban_flow_specs(["cross_contract_invoke"], "")
+        assert len(result) == 1
+        assert "cross-contract" in result[0].flow.lower()
+
+    def test_wasm_upgrade_match(self):
+        result = _match_soroban_flow_specs(["wasm_upgrade"], "")
+        assert len(result) == 1
+        assert "upgrade" in result[0].flow.lower()
+
+    def test_initialize_match(self):
+        result = _match_soroban_flow_specs(["initialize"], "")
+        assert len(result) == 1
+        assert result[0].flow == "initialize"
+
+    def test_set_admin_match(self):
+        result = _match_soroban_flow_specs(["set_admin"], "")
+        assert len(result) == 1
+        assert "admin" in result[0].flow.lower()
+
+    def test_storage_extend_ttl_match(self):
+        result = _match_soroban_flow_specs(["storage_extend_ttl"], "")
+        assert len(result) == 1
+        assert "ttl" in result[0].flow.lower()
+
+    def test_bridge_receive_match(self):
+        result = _match_soroban_flow_specs(["bridge_receive"], "")
+        assert len(result) == 1
+
+    def test_no_duplicate_flows(self):
+        result = _match_soroban_flow_specs(["transfer", "transfer_from"], "")
+        assert len(result) == 1
+
+    def test_category_token_adds_defaults(self):
+        result = _match_soroban_flow_specs([], "SEP-41 token")
+        flows = [r.flow for r in result]
+        assert "transfer" in flows
+        assert "mint" in flows
+        assert "burn" in flows
+        assert "approve" in flows
+
+    def test_category_bridge_adds_defaults(self):
+        result = _match_soroban_flow_specs([], "bridge protocol")
+        flows = [r.flow for r in result]
+        assert any("bridge" in f.lower() for f in flows)
+
+    def test_multiple_entry_points(self):
+        result = _match_soroban_flow_specs(["transfer", "mint", "initialize"], "")
+        assert len(result) == 3
+
+
+# ── Soroban: _detect_soroban_spec_drift ────────────────────────────────────
+
+
+class TestDetectSorobanSpecDrift:
+    def test_empty(self):
+        assert _detect_soroban_spec_drift({}, {}, {}) == []
+
+    def test_upgrade_without_admin_actor(self):
+        fp = {"upgradeModel": "WASM"}
+        actors = {"actors": [{"name": "user", "powers": []}]}
+        result = _detect_soroban_spec_drift({}, fp, actors)
+        assert any(f.severity == "high" for f in result)
+        assert any("upgrade" in f.expected.lower() or "admin" in f.expected.lower() for f in result)
+
+    def test_upgrade_with_admin_no_drift(self):
+        fp = {"upgradeModel": "WASM"}
+        actors = {"actors": [{"name": "admin", "powers": ["upgrade"]}]}
+        result = _detect_soroban_spec_drift({}, fp, actors)
+        assert not any("upgrade" in f.expected.lower() and f.severity == "high" for f in result)
+
+    def test_missing_auth_on_privileged_function(self):
+        fp = {"attackSurface": [
+            {"target": "set_admin", "authRequired": "none"},
+        ]}
+        result = _detect_soroban_spec_drift({}, fp, {})
+        assert any(f.severity == "high" for f in result)
+        assert any("require_auth" in f.expected.lower() for f in result)
+
+    def test_auth_present_no_drift(self):
+        fp = {"attackSurface": [
+            {"target": "set_admin", "authRequired": "admin"},
+        ]}
+        result = _detect_soroban_spec_drift({}, fp, {})
+        assert not any("set_admin" in f.expected for f in result)
+
+    def test_unenforced_assumptions(self):
+        tm = {"environmentAssumptions": [
+            {"assumption": "token has 7 decimals", "enforcedInCode": False}
+        ]}
+        result = _detect_soroban_spec_drift(tm, {}, {})
+        assert any("enforced" in f.actual.lower() for f in result)
+
+
+# ── Soroban: _extract_soroban_invariants ───────────────────────────────────
+
+
+class TestExtractSorobanInvariants:
+    def test_empty(self):
+        result = _extract_soroban_invariants({}, {}, {})
+        assert isinstance(result, Invariants)
+        # Always has require_auth, TTL, init, resource invariants
+        assert len(result.authorization) >= 1
+        assert len(result.lifecycle) >= 2
+        assert len(result.economic) >= 1
+
+    def test_token_accounting(self):
+        fp = {"category": "SEP-41 token"}
+        result = _extract_soroban_invariants(fp, {}, {})
+        assert len(result.accounting) >= 3
+        assert any("total_supply" in i.description for i in result.accounting)
+        assert any("balance" in i.description.lower() and ">= 0" in i.description for i in result.accounting)
+
+    def test_authorization_from_actors(self):
+        actors = {"actors": [
+            {"name": "Admin", "powers": ["set_fee", "pause"]},
+        ]}
+        result = _extract_soroban_invariants({}, actors, {})
+        # actors + require_auth base invariant
+        assert len(result.authorization) >= 3
+        assert any("require_auth" in i.description for i in result.authorization)
+
+    def test_upgrade_auth(self):
+        fp = {"upgradeModel": "WASM"}
+        result = _extract_soroban_invariants(fp, {}, {})
+        assert any("upgrade" in i.description.lower() for i in result.authorization)
+
+    def test_lifecycle_ttl(self):
+        result = _extract_soroban_invariants({}, {}, {})
+        assert any("ttl" in i.description.lower() or "TTL" in i.description for i in result.lifecycle)
+
+    def test_lifecycle_init_once(self):
+        result = _extract_soroban_invariants({}, {}, {})
+        assert any("initialize" in i.description.lower() for i in result.lifecycle)
+
+    def test_lifecycle_bridge(self):
+        fp = {"category": "bridge"}
+        result = _extract_soroban_invariants(fp, {}, {})
+        assert any("bridge" in i.description.lower() or "replay" in i.description.lower() for i in result.lifecycle)
+
+    def test_economic_resource_bound(self):
+        result = _extract_soroban_invariants({}, {}, {})
+        assert any("resource" in i.description.lower() for i in result.economic)
+
+    def test_economic_decimal_consistency(self):
+        fp = {"category": "token"}
+        result = _extract_soroban_invariants(fp, {}, {})
+        assert any("decimal" in i.description.lower() for i in result.economic)
+
+    def test_lifecycle_from_boundaries(self):
+        tm = {"trustBoundaries": [{"name": "epoch settlement queue"}]}
+        result = _extract_soroban_invariants({}, {}, tm)
+        assert any("epoch" in i.description.lower() for i in result.lifecycle)
+
+
+# ── Soroban: _collect_rs_sources ───────────────────────────────────────────
+
+
+class TestCollectRsSources:
+    def test_collects_rs_files(self, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "lib.rs").write_text("pub fn hello() {}")
+        result = _collect_rs_sources(tmp_path)
+        assert "pub fn hello" in result
+
+    def test_skips_target_dir(self, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "lib.rs").write_text("pub fn main_code() {}")
+        target = tmp_path / "target" / "debug"
+        target.mkdir(parents=True)
+        (target / "out.rs").write_text("generated code")
+        result = _collect_rs_sources(tmp_path)
+        assert "main_code" in result
+        assert "generated code" not in result
+
+    def test_strips_test_modules(self, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "lib.rs").write_text(
+            "pub fn real() {}\n"
+            "#[cfg(test)]\n"
+            "mod tests {\n"
+            "    fn test_something() {}\n"
+            "}"
+        )
+        result = _collect_rs_sources(tmp_path)
+        assert "real" in result
+        assert "test_something" not in result
+
+    def test_empty_repo(self, tmp_path):
+        result = _collect_rs_sources(tmp_path)
+        assert result == ""
+
+    def test_respects_max_chars(self, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "big.rs").write_text("x" * 200)
+        result = _collect_rs_sources(tmp_path, max_chars=100)
+        assert len(result) <= 300
+
+    def test_contracts_dir_preferred(self, tmp_path):
+        contracts = tmp_path / "contracts" / "token"
+        contracts.mkdir(parents=True)
+        (contracts / "lib.rs").write_text("pub fn token_fn() {}")
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "other.rs").write_text("pub fn other_fn() {}")
+        result = _collect_rs_sources(tmp_path)
+        assert "token_fn" in result
+
+
+# ── Soroban: orchestrator ──────────────────────────────────────────────────
+
+
+class TestRunSpecReconstructionSoroban:
+    def test_empty_soroban(self, tmp_path):
+        fp = {"framework": "soroban"}
+        tm, inv = run_spec_reconstruction(
+            tmp_path, fp, {}, {}, {}, {}, output_dir=tmp_path, skip_tools=True,
+        )
+        assert isinstance(tm, ThreatModel)
+        assert isinstance(inv, Invariants)
+        # Should have base Soroban invariants
+        assert len(inv.authorization) >= 1
+        assert len(inv.lifecycle) >= 2
+
+    def test_soroban_token_category(self, tmp_path):
+        fp = {"framework": "soroban", "category": "SEP-41 token"}
+        surface = {"attackSurface": [{"target": "transfer"}]}
+        tm, inv = run_spec_reconstruction(
+            tmp_path, fp, {}, {}, surface, {}, output_dir=tmp_path, skip_tools=True,
+        )
+        assert len(tm.flowSpecs) >= 1
+        assert any(fs.flow == "transfer" for fs in tm.flowSpecs)
+        assert len(inv.accounting) >= 3
+
+    def test_soroban_drift_detected(self, tmp_path):
+        fp = {"framework": "soroban", "upgradeModel": "WASM"}
+        actors = {"actors": [{"name": "user"}]}
+        tm, _ = run_spec_reconstruction(
+            tmp_path, fp, {}, actors, {}, {}, output_dir=tmp_path, skip_tools=True,
+        )
+        assert len(tm.specDriftFindings) >= 1
+
+    def test_soroban_skips_scribble_bulloak(self, tmp_path):
+        fp = {"framework": "soroban"}
+        with mock_patch(f"{MOD}._run_scribble_docgen") as mock_s, \
+             mock_patch(f"{MOD}._run_bulloak_check") as mock_b:
+            run_spec_reconstruction(
+                tmp_path, fp, {}, {}, {}, {}, output_dir=tmp_path, skip_tools=False,
+            )
+            mock_s.assert_not_called()
+            mock_b.assert_not_called()
+
+    def test_soroban_skips_abi_fingerprints(self, tmp_path):
+        fp = {
+            "framework": "soroban",
+            "abiFingerprints": [{"recoveredABI": [{"name": "deposit"}]}],
+        }
+        tm, _ = run_spec_reconstruction(
+            tmp_path, fp, {}, {}, {}, {}, output_dir=tmp_path, skip_tools=True,
+        )
+        # deposit is a Solidity flow, not Soroban — should not match
+        assert not any(fs.flow == "deposit" for fs in tm.flowSpecs)
+
+    def test_soroban_preserves_existing(self, tmp_path):
+        fp = {"framework": "soroban"}
+        existing = {"protocol": "SorobanTest", "notes": "test notes"}
+        tm, _ = run_spec_reconstruction(
+            tmp_path, fp, {}, {}, {}, existing, output_dir=tmp_path, skip_tools=True,
+        )
+        assert tm.protocol == "SorobanTest"
+        assert tm.notes == "test notes"
+
+    def test_soroban_saves_raw(self, tmp_path):
+        fp = {"framework": "soroban"}
+        run_spec_reconstruction(
+            tmp_path, fp, {}, {}, {}, {}, output_dir=tmp_path, skip_tools=True,
+        )
+        raw_dir = tmp_path / "raw"
+        assert raw_dir.exists()
+        files = list(raw_dir.glob("*spec-reconstruction*"))
+        assert len(files) == 1
+
+    @mock_patch(f"{MOD}.extract_invariants_llm", return_value=Invariants())
+    def test_soroban_llm_passes_framework(self, mock_ext, tmp_path):
+        fp = {"framework": "soroban"}
+        run_spec_reconstruction(
+            tmp_path, fp, {}, {}, {}, {},
+            output_dir=tmp_path, skip_tools=True, llm=True,
+        )
+        mock_ext.assert_called_once()
+        _, kwargs = mock_ext.call_args
+        assert kwargs.get("framework") == "soroban"
+
+    def test_solidity_still_works(self, tmp_path):
+        """Ensure non-Soroban path is untouched."""
+        fp = {"category": "vault", "ercsDetected": ["ERC-4626"]}
+        surface = {"attackSurface": [{"target": "deposit"}]}
+        tm, inv = run_spec_reconstruction(
+            tmp_path, fp, {}, {}, surface, {}, output_dir=tmp_path, skip_tools=True,
+        )
+        assert any(fs.flow == "deposit" for fs in tm.flowSpecs)
+        assert len(inv.accounting) >= 3
+
+
+# ── Soroban: extract_invariants_llm with framework ────────────────────────
+
+
+class TestExtractInvariantsLLMSoroban:
+    @mock_patch("audit_core.llm.available", return_value=True)
+    def test_no_rs_sources(self, mock_avail, tmp_path):
+        result = extract_invariants_llm(
+            tmp_path, {}, Invariants(), framework="soroban",
+        )
+        assert result == Invariants()
+
+    @mock_patch("audit_core.llm.complete_json", return_value={
+        "accounting": [
+            {"id": "acc-soroban-1", "description": "supply == sum(balances)",
+             "category": "accounting", "related": ["transfer"]},
+        ],
+        "authorization": [], "lifecycle": [], "economic": [],
+    })
+    @mock_patch("audit_core.llm.available", return_value=True)
+    def test_soroban_generates_invariants(self, mock_avail, mock_complete, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "lib.rs").write_text("pub fn transfer(env: Env) {}")
+        result = extract_invariants_llm(
+            tmp_path, {"category": "token"}, Invariants(),
+            output_dir=tmp_path, framework="soroban",
+        )
+        assert len(result.accounting) == 1
+        assert result.accounting[0].id == "acc-soroban-1"
+        # Verify Soroban system prompt was used
+        call_args = mock_complete.call_args
+        assert "Soroban" in call_args[0][0]  # system prompt
+
+    @mock_patch("audit_core.llm.complete_json", return_value={
+        "accounting": [
+            {"id": "acc-1", "description": "Sol inv",
+             "category": "accounting", "related": []},
+        ],
+        "authorization": [], "lifecycle": [], "economic": [],
+    })
+    @mock_patch("audit_core.llm.available", return_value=True)
+    def test_solidity_uses_solidity_prompt(self, mock_avail, mock_complete, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Token.sol").write_text("contract Token {}")
+        result = extract_invariants_llm(
+            tmp_path, {}, Invariants(), output_dir=tmp_path, framework="",
+        )
+        assert len(result.accounting) == 1
+        call_args = mock_complete.call_args
+        assert "Solidity" in call_args[0][0]  # system prompt

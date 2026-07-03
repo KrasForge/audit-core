@@ -1,6 +1,7 @@
 """Tests for Phase 3.2.2 — Cross-Referencing."""
 
 from __future__ import annotations
+from pathlib import Path
 
 import json
 
@@ -1035,3 +1036,205 @@ class TestRunCrossReferencingInvariants:
         assert len(result.confirmedLeads) == 1
         # Invariant data was provided; enrichment depends on keyword overlap
         # At minimum, the function should not error
+
+
+# ── Soroban / Rust helpers ─────────────────────────────────────────────────
+
+from audit_core.phases.p3_automated_triage.cross_referencing import (
+    _in_scope_rs_files,
+    scan_soroban_unguarded_writes,
+)
+from unittest.mock import patch
+
+
+def _write_rs(base, rel, content):
+    """Write a .rs file at *base / rel*."""
+    p = Path(base) / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(content)
+
+
+_RS_GUARDED = """\
+pub fn deposit(env: Env, user: Address, amount: i128) {
+    user.require_auth();
+    env.storage().persistent().set(&user, &amount);
+}
+"""
+
+_RS_UNGUARDED = """\
+pub fn set_admin(env: Env, new_admin: Address) {
+    env.storage().persistent().set(&ADMIN_KEY, &new_admin);
+}
+"""
+
+_RS_NO_STORAGE = """\
+pub fn get_balance(env: Env, user: Address) -> i128 {
+    env.storage().persistent().get(&user).unwrap_or(0)
+}
+"""
+
+
+class TestInScopeRsFilesCrossRef:
+    def test_basic(self, tmp_path):
+        _write_rs(tmp_path, "contracts/token/src/lib.rs", "// ok")
+        result = _in_scope_rs_files(tmp_path, {})
+        assert "contracts/token/src/lib.rs" in result
+
+    def test_excludes_target(self, tmp_path):
+        _write_rs(tmp_path, "target/debug/build/lib.rs", "// build")
+        _write_rs(tmp_path, "contracts/src/lib.rs", "// real")
+        result = _in_scope_rs_files(tmp_path, {})
+        assert len(result) == 1
+        assert "contracts/src/lib.rs" in result
+
+    def test_excludes_tests_dir(self, tmp_path):
+        _write_rs(tmp_path, "tests/integration.rs", "// test")
+        _write_rs(tmp_path, "src/lib.rs", "// real")
+        result = _in_scope_rs_files(tmp_path, {})
+        assert all("tests/" not in r for r in result)
+
+    def test_out_of_scope(self, tmp_path):
+        _write_rs(tmp_path, "contracts/token/src/lib.rs", "// ok")
+        _write_rs(tmp_path, "contracts/oracle/src/lib.rs", "// out")
+        result = _in_scope_rs_files(tmp_path, {"outOfScope": ["oracle"]})
+        assert len(result) == 1
+        assert "token" in result[0]
+
+    def test_in_scope(self, tmp_path):
+        _write_rs(tmp_path, "contracts/token/src/lib.rs", "// incl")
+        _write_rs(tmp_path, "contracts/oracle/src/lib.rs", "// excl")
+        result = _in_scope_rs_files(tmp_path, {"inScope": ["token"]})
+        assert len(result) == 1
+        assert "token" in result[0]
+
+    def test_empty_repo(self, tmp_path):
+        result = _in_scope_rs_files(tmp_path, {})
+        assert result == []
+
+
+class TestScanSorobanUnguardedWrites:
+    def test_detects_unguarded_write(self, tmp_path):
+        repo = tmp_path / "repo"
+        _write_rs(repo, "contracts/src/lib.rs", _RS_UNGUARDED)
+        data = scan_soroban_unguarded_writes(repo, {})
+        assert len(data["unguarded_writes"]) == 1
+        assert data["unguarded_writes"][0]["function"] == "set_admin"
+        assert data["high_complexity"] == []
+
+    def test_guarded_function_excluded(self, tmp_path):
+        repo = tmp_path / "repo"
+        _write_rs(repo, "contracts/src/lib.rs", _RS_GUARDED)
+        data = scan_soroban_unguarded_writes(repo, {})
+        assert data["unguarded_writes"] == []
+
+    def test_no_storage_excluded(self, tmp_path):
+        repo = tmp_path / "repo"
+        _write_rs(repo, "contracts/src/lib.rs", _RS_NO_STORAGE)
+        data = scan_soroban_unguarded_writes(repo, {})
+        assert data["unguarded_writes"] == []
+
+    def test_mixed_functions(self, tmp_path):
+        repo = tmp_path / "repo"
+        src = _RS_GUARDED + "\n" + _RS_UNGUARDED + "\n" + _RS_NO_STORAGE
+        _write_rs(repo, "contracts/src/lib.rs", src)
+        data = scan_soroban_unguarded_writes(repo, {})
+        assert len(data["unguarded_writes"]) == 1
+        assert data["unguarded_writes"][0]["function"] == "set_admin"
+
+    def test_strips_test_modules(self, tmp_path):
+        repo = tmp_path / "repo"
+        src = _RS_GUARDED + "\n#[cfg(test)]\nmod tests {\n" + _RS_UNGUARDED + "\n}\n"
+        _write_rs(repo, "contracts/src/lib.rs", src)
+        data = scan_soroban_unguarded_writes(repo, {})
+        # Unguarded write is inside #[cfg(test)] — should be stripped
+        assert data["unguarded_writes"] == []
+
+    def test_empty_repo(self, tmp_path):
+        data = scan_soroban_unguarded_writes(tmp_path, {})
+        assert data == {"unguarded_writes": [], "high_complexity": []}
+
+    def test_saves_raw_output(self, tmp_path):
+        repo = tmp_path / "repo"
+        out = tmp_path / "out"
+        _write_rs(repo, "contracts/src/lib.rs", _RS_UNGUARDED)
+        scan_soroban_unguarded_writes(repo, {}, output_dir=out)
+        raw_files = list(out.rglob("*soroban*"))
+        assert len(raw_files) >= 1
+
+
+class TestRunCrossReferencingSoroban:
+    """Orchestrator dispatches Soroban enrichment when framework=soroban."""
+
+    def test_skip_tools_no_enrichment(self, tmp_path):
+        """With skip_tools=True, no enrichment runs regardless of framework."""
+        triage = _triage_dict(suspicious=[
+            _suspicious(file="contracts/src/lib.rs", reason="unchecked"),
+        ])
+        fp = {"framework": "soroban"}
+        result = run_cross_referencing(
+            triage, {}, {}, fp,
+            output_dir=tmp_path, skip_tools=True,
+        )
+        # Suspicious is not promoted (no enrichment data)
+        assert len(result.suspicious) == 1
+        assert len(result.confirmedLeads) == 0
+
+    @patch("audit_core.phases.p3_automated_triage.cross_referencing.scan_soroban_unguarded_writes")
+    def test_soroban_calls_scan(self, mock_scan, tmp_path):
+        """With framework=soroban, orchestrator calls scan_soroban_unguarded_writes."""
+        mock_scan.return_value = {
+            "unguarded_writes": [{"function": "set_admin", "file": "contracts/src/lib.rs"}],
+            "high_complexity": [],
+        }
+        triage = _triage_dict(suspicious=[
+            _suspicious(file="contracts/src/lib.rs", reason="unchecked"),
+        ])
+        fp = {"framework": "soroban"}
+        result = run_cross_referencing(
+            triage, {}, {}, fp,
+            repo=tmp_path, output_dir=tmp_path, skip_tools=False,
+        )
+        mock_scan.assert_called_once()
+        # Suspicious item in unguarded file → promoted
+        assert len(result.confirmedLeads) == 1
+        assert "soroban" in result.confirmedLeads[0].reason.lower()
+
+    @patch("audit_core.phases.p3_automated_triage.cross_referencing.scan_soroban_unguarded_writes")
+    def test_soroban_no_unguarded_no_promotion(self, mock_scan, tmp_path):
+        """No unguarded writes → no promotion from enrichment alone."""
+        mock_scan.return_value = {"unguarded_writes": [], "high_complexity": []}
+        triage = _triage_dict(suspicious=[
+            _suspicious(file="contracts/src/lib.rs", reason="unchecked"),
+        ])
+        fp = {"framework": "soroban"}
+        result = run_cross_referencing(
+            triage, {}, {}, fp,
+            repo=tmp_path, output_dir=tmp_path, skip_tools=False,
+        )
+        assert len(result.suspicious) == 1
+        assert len(result.confirmedLeads) == 0
+
+    @patch("audit_core.phases.p3_automated_triage.cross_referencing.run_slither_printers")
+    def test_solidity_still_calls_slither(self, mock_slither, tmp_path):
+        """With framework != soroban, Slither path is still used."""
+        mock_slither.return_value = {"unguarded_writes": [], "high_complexity": []}
+        triage = _triage_dict(suspicious=[
+            _suspicious(file="src/Vault.sol", reason="unchecked"),
+        ])
+        fp = {"framework": "solidity"}
+        run_cross_referencing(
+            triage, {}, {}, fp,
+            repo=tmp_path, output_dir=tmp_path, skip_tools=False,
+        )
+        mock_slither.assert_called_once()
+
+    @patch("audit_core.phases.p3_automated_triage.cross_referencing.run_slither_printers")
+    def test_no_framework_defaults_to_slither(self, mock_slither, tmp_path):
+        """When no framework is set, defaults to Slither."""
+        mock_slither.return_value = {"unguarded_writes": [], "high_complexity": []}
+        triage = _triage_dict()
+        run_cross_referencing(
+            triage, {}, {}, {},
+            repo=tmp_path, output_dir=tmp_path, skip_tools=False,
+        )
+        mock_slither.assert_called_once()

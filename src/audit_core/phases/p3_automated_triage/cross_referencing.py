@@ -11,6 +11,8 @@ leads when a cross-reference matches.
 
 from __future__ import annotations
 
+import re
+from dataclasses import asdict
 from pathlib import Path
 
 from audit_core.models import (
@@ -28,6 +30,64 @@ def _log(msg: str) -> None:
     log(PHASE, msg)
 
 
+# ── Rust / Soroban path helpers ────────────────────────────────────────────
+
+_RS_SOURCE_DIRS = ("contracts", "crates", "src", "programs")
+
+# ── Detector-level promotion overrides ────────────────────────────────────
+
+# Detectors that ALWAYS promote to confirmed regardless of threat-model match.
+# These have near-zero FP rates for in-scope DeFi contracts; a match anywhere
+# in production code is worth manual review.
+_HIGH_SIGNAL_DETECTORS: frozenset[str] = frozenset({
+    # DASP-3: Arithmetic — rounding/precision bugs are reliably exploitable in DeFi
+    "divide-before-multiply",
+    "incorrect-equality",
+    "tautology",
+    # DASP-4: Unchecked return values — silent token-transfer failures
+    "unchecked-transfer",
+    "unchecked-send",
+    # Critical control-flow
+    "controlled-delegatecall",
+    "msg-value-loop",
+    "suicidal",
+    # Stateful ETH reentrancy (distinct from the benign/events variants)
+    "reentrancy-eth",
+    # Arbitrary fund extraction
+    "arbitrary-send-eth",
+})
+
+# Detectors that must NEVER be promoted, regardless of risk-cluster matches.
+# These are Slither informational variants with near-zero exploitability:
+#   reentrancy-benign  — Slither flags state changes after external calls when
+#                        there is no exploitable state desync ("benign" by design)
+#   reentrancy-events  — Only an event is emitted after an external call;
+#                        event ordering is not a security vulnerability
+_NEVER_PROMOTE_DETECTORS: frozenset[str] = frozenset({
+    "reentrancy-benign",
+    "reentrancy-events",
+})
+
+
+def _in_scope_rs_files(repo, scope: dict) -> list[str]:
+    """Return in-scope ``.rs`` file paths (relative to *repo*)."""
+    from pathlib import Path as _P
+
+    in_scope: list[str] = scope.get("inScope", [])
+    out_scope: list[str] = scope.get("outOfScope", [])
+    rs_files: list[str] = []
+    for p in _P(str(repo)).rglob("*.rs"):
+        rel = str(p.relative_to(repo))
+        if any(seg in rel for seg in ("target/", "test/", "tests/")):
+            continue
+        if out_scope and any(o in rel for o in out_scope):
+            continue
+        if in_scope and not any(s in rel for s in in_scope):
+            continue
+        rs_files.append(rel)
+    return sorted(rs_files)
+
+
 # ── Slither printer helpers ────────────────────────────────────────────────
 
 
@@ -40,8 +100,8 @@ def run_slither_printers(
       - ``unguarded_writes``: list of ``{"function", "file"}``
       - ``high_complexity``:  list of ``{"function", "file"}``
     """
-    from audit_core.runner import run, which
-    from audit_core.runner import save_raw as _save
+    from pathlib import Path as _P
+    from audit_core.runner import run, save_raw as _save, which
 
     result_data: dict = {"unguarded_writes": [], "high_complexity": []}
 
@@ -98,6 +158,91 @@ def run_slither_printers(
 
     total = len(result_data["unguarded_writes"]) + len(result_data["high_complexity"])
     _log(f"slither printers: {total} enrichment entries")
+
+    return result_data
+
+
+# ── Soroban enrichment (replaces Slither printers for Rust repos) ──────────
+
+import re as _re
+
+_RE_RS_PUB_FN = _re.compile(
+    r"pub\s+fn\s+(\w+)\s*\(([^)]*)\)", _re.MULTILINE,
+)
+_RE_RS_REQUIRE_AUTH = _re.compile(r"require_auth")
+_RE_RS_STORAGE_WRITE = _re.compile(
+    r"env\.storage\(\)\.\w+\(\)\.set\b",
+)
+
+
+def scan_soroban_unguarded_writes(
+    repo, scope: dict, *, output_dir=None,
+) -> dict:
+    """Scan Soroban Rust sources for unguarded state-mutating functions.
+
+    Returns the same shape as :func:`run_slither_printers`::
+
+        {"unguarded_writes": [{"function", "file"}],
+         "high_complexity": []}
+
+    ``high_complexity`` is always empty — Rust doesn't have a direct
+    equivalent of the Slither human-summary complexity metric.
+    """
+    from pathlib import Path as _P
+
+    result_data: dict = {"unguarded_writes": [], "high_complexity": []}
+    rs_files = _in_scope_rs_files(repo, scope)
+    if not rs_files:
+        _log("no in-scope .rs files — skipping Soroban enrichment")
+        return result_data
+
+    for rel in rs_files:
+        fpath = _P(str(repo)) / rel
+        try:
+            src = fpath.read_text(errors="replace")
+        except OSError:
+            continue
+
+        # Strip test modules
+        cleaned = _re.sub(
+            r"#\[cfg\(test\)\]\s*mod\s+\w+\s*\{.*", "", src, flags=_re.DOTALL,
+        )
+
+        for m in _RE_RS_PUB_FN.finditer(cleaned):
+            name = m.group(1)
+            # Find function body
+            start = cleaned.find("{", m.end())
+            if start == -1:
+                continue
+            depth = 0
+            end = start
+            for i in range(start, len(cleaned)):
+                if cleaned[i] == "{":
+                    depth += 1
+                elif cleaned[i] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end = i + 1
+                        break
+            body = cleaned[start:end]
+
+            has_auth = bool(_RE_RS_REQUIRE_AUTH.search(body))
+            has_storage_write = bool(_RE_RS_STORAGE_WRITE.search(body))
+
+            if has_storage_write and not has_auth:
+                result_data["unguarded_writes"].append({
+                    "function": name,
+                    "file": rel,
+                })
+
+    total = len(result_data["unguarded_writes"])
+    _log(f"soroban enrichment: {total} unguarded state-mutating functions")
+
+    if output_dir:
+        lines = ["=== Soroban Unguarded Writes ===", ""]
+        for ug in result_data["unguarded_writes"]:
+            lines.append(f"  {ug['file']}::{ug['function']}")
+        save_raw(output_dir, "soroban-unguarded-writes", "\n".join(lines))
 
     return result_data
 
@@ -563,16 +708,24 @@ def run_cross_referencing(
     2. Annotates zero-coverage items that can't be dismissed.
     3. Applies custom cross-reference rules (promote / dismiss / flag).
     4. Adds extra review targets for top-risk contracts not already tracked.
-    5. Optionally runs Slither printers for auth-guard enrichment.
+    5. Optionally runs Slither printers (Solidity) or Soroban source scan
+       (Rust) for auth-guard enrichment.
 
     Returns a new :class:`Triage`.
     """
     _log("starting cross-referencing")
 
-    # ── optional slither printer enrichment ──────────────────────────────
+    # ── optional enrichment (Slither for Solidity, source scan for Soroban)
     printer_data: dict = {"unguarded_writes": [], "high_complexity": []}
+    framework = (fingerprint.get("framework") or "").lower()
+    is_soroban = framework == "soroban"
     if repo is not None and not skip_tools:
-        printer_data = run_slither_printers(repo, output_dir=output_dir)
+        if is_soroban:
+            printer_data = scan_soroban_unguarded_writes(
+                repo, {}, output_dir=output_dir,
+            )
+        else:
+            printer_data = run_slither_printers(repo, output_dir=output_dir)
 
     rules = custom_rules or []
 
@@ -671,6 +824,13 @@ def run_cross_referencing(
     promoted_count = 0
 
     for s in existing_suspicious:
+        # Hard block: never promote informational reentrancy variants even
+        # if they match a risk cluster.  Emitting an event (or any benign
+        # state change) after an external call is not an exploitable desync.
+        if s.detector in _NEVER_PROMOTE_DETECTORS:
+            remaining_suspicious.append(s)
+            continue
+
         xref = cross_reference_item(
             s.detector, s.file, s.reason,
             risk_clusters=risk_clusters,
@@ -688,10 +848,27 @@ def run_cross_referencing(
         # Check if finding is in an unguarded write function
         in_unguarded = any(uf in s.file or s.file in uf for uf in unguarded_files)
 
-        if xref.should_promote or in_unguarded:
+        # Hard promote: high-signal detectors with near-zero FP rate don't need
+        # a threat-model cross-ref to justify manual review.
+        high_signal_reason = ""
+        if s.detector in _HIGH_SIGNAL_DETECTORS:
+            high_signal_reason = (
+                f"high-signal detector '{s.detector}' — "
+                "near-zero FP rate in DeFi; warrants manual review"
+            )
+
+        if xref.should_promote or in_unguarded or high_signal_reason:
             promo_reason = xref.promotion_reason()
+            if high_signal_reason:
+                promo_reason = (
+                    f"{promo_reason}; {high_signal_reason}"
+                    if promo_reason else high_signal_reason
+                )
             if in_unguarded:
-                ug_note = "in unguarded state-mutating function (slither vars-and-auth)"
+                if is_soroban:
+                    ug_note = "in unguarded state-mutating function (soroban require_auth scan)"
+                else:
+                    ug_note = "in unguarded state-mutating function (slither vars-and-auth)"
                 promo_reason = f"{promo_reason}; {ug_note}" if promo_reason else ug_note
             promoted.append(ConfirmedLead(
                 detector=s.detector,
@@ -829,3 +1006,516 @@ def _build_summary(
         lines.append(f"  {e.file} — {e.reason}")
     lines.append("")
     return lines
+
+
+# ── Post-triage cross-artifact analysis ───────────────────────────────────
+
+
+def cross_ref_custody_with_triage(value_flow: dict, triage: dict) -> list[dict]:
+    """Intersect valueCustody.direct files with confirmed triage leads.
+
+    For each file that directly holds value (per value-flow.json), return
+    all confirmed triage findings located in that file.
+
+    Returns a list of::
+
+        {
+            "file": str,
+            "custodyType": "direct",
+            "findings": [{"detector": str, "line": int, "reason": str}, ...]
+        }
+    """
+    custody_files: list[str] = (
+        value_flow.get("valueCustody", {}).get("direct", [])
+    )
+    confirmed: list[dict] = triage.get("confirmedLeads", [])
+
+    # Build index: file → list[finding]
+    file_to_findings: dict[str, list[dict]] = {}
+    for lead in confirmed:
+        f = lead.get("file", "")
+        if f:
+            file_to_findings.setdefault(f, []).append({
+                "detector": lead.get("detector", ""),
+                "line": lead.get("line", 0),
+                "reason": lead.get("reason", ""),
+            })
+
+    results: list[dict] = []
+    for cfile in custody_files:
+        # Normalise: custody paths may omit repo prefix
+        matches = [
+            f for f in file_to_findings
+            if f.endswith(cfile) or cfile.endswith(f)
+        ]
+        findings: list[dict] = []
+        for m in matches:
+            findings.extend(file_to_findings[m])
+        if findings:
+            results.append({
+                "file": cfile,
+                "custodyType": "direct",
+                "findings": findings,
+            })
+
+    return results
+
+
+def find_invariants_threatened_by_triage(
+    invariants: dict, triage: dict
+) -> list[dict]:
+    """Check each accounting/access invariant against confirmed triage leads.
+
+    For each invariant whose related functions overlap with a confirmed
+    triage finding (by file or reason text), return the invariant along
+    with the threatening findings.
+
+    Returns a list of::
+
+        {
+            "invariantId": str, "description": str, "category": str,
+            "relatedFunctions": [str],
+            "threateningFindings": [{"detector": str, "file": str, "line": int}]
+        }
+    """
+    accounting: list[dict] = invariants.get("accounting", [])
+    confirmed: list[dict] = triage.get("confirmedLeads", [])
+
+    results: list[dict] = []
+    for inv in accounting:
+        inv_id = inv.get("id", "")
+        description = inv.get("description", "")
+        category = inv.get("category", "")
+        related: list[str] = inv.get("related", [])
+
+        threatening: list[dict] = []
+        for lead in confirmed:
+            lead_file = lead.get("file", "").lower()
+            lead_reason = (
+                lead.get("reason", "") + " " + lead.get("matchesRiskCluster", "")
+            ).lower()
+            for func in related:
+                if func.lower() in lead_file or func.lower() in lead_reason:
+                    threatening.append({
+                        "detector": lead.get("detector", ""),
+                        "file": lead.get("file", ""),
+                        "line": lead.get("line", 0),
+                    })
+                    break  # one match per lead is sufficient
+
+        if threatening:
+            results.append({
+                "invariantId": inv_id,
+                "description": description,
+                "category": category,
+                "relatedFunctions": related,
+                "threateningFindings": threatening,
+            })
+
+    return results
+
+
+def find_uncovered_risk_clusters(threat_model: dict, triage: dict) -> list[str]:
+    """Return risk cluster names that have zero confirmed triage leads.
+
+    These clusters represent audit blind spots — no static tool fired on them.
+    """
+    clusters: list[dict] = threat_model.get("riskClusters", [])
+    confirmed: list[dict] = triage.get("confirmedLeads", [])
+
+    # Collect all cluster names referenced in confirmed leads
+    covered: set[str] = set()
+    for lead in confirmed:
+        rc = lead.get("matchesRiskCluster", "")
+        if rc:
+            covered.add(rc.strip())
+
+    return [
+        cluster.get("name", "")
+        for cluster in clusters
+        if cluster.get("name", "") and cluster.get("name", "") not in covered
+    ]
+
+
+def score_attack_tree_leaf_coverage(threat_model: dict, triage: dict) -> dict:
+    """For each attack tree, count how many leaf nodes have a confirmed finding.
+
+    A leaf node is any node in the tree that has no children.  Matching is
+    done by checking whether the leaf's text tokens appear in the aggregate
+    confirmed-lead text (reason + detector + matchesRiskCluster).
+
+    Returns::
+
+        {
+            "<tree_name>": {
+                "totalLeaves": int,
+                "covered": int,
+                "uncoveredLeaves": [str]
+            },
+            ...
+        }
+    """
+    attack_trees: list[dict] = threat_model.get("attackTrees", [])
+    confirmed: list[dict] = triage.get("confirmedLeads", [])
+
+    # Build a flat string of all confirmed-lead text for fast substring matching
+    confirmed_text: str = " ".join(
+        " ".join([
+            lead.get("reason", ""),
+            lead.get("detector", ""),
+            lead.get("matchesRiskCluster", ""),
+            lead.get("category", ""),
+        ]).lower()
+        for lead in confirmed
+    )
+
+    def _walk_leaves(node: dict) -> list[str]:
+        children = node.get("children", [])
+        if not children:
+            label = (
+                node.get("step", "")
+                or node.get("goal", "")
+                or node.get("label", "")
+                or node.get("name", "")
+            )
+            return [label] if label else []
+        leaves: list[str] = []
+        for child in children:
+            leaves.extend(_walk_leaves(child))
+        return leaves
+
+    result: dict = {}
+    for tree in attack_trees:
+        name = tree.get("name", "")
+        root = tree.get("root", tree)
+        leaves = _walk_leaves(root)
+
+        covered_leaves: list[str] = []
+        uncovered_leaves: list[str] = []
+        for leaf in leaves:
+            # Match on meaningful words (> 4 chars) to avoid stop-word noise
+            significant = [w for w in leaf.lower().split() if len(w) > 4]
+            if significant and any(w in confirmed_text for w in significant):
+                covered_leaves.append(leaf)
+            else:
+                uncovered_leaves.append(leaf)
+
+        result[name or f"tree-{len(result)}"] = {
+            "totalLeaves": len(leaves),
+            "covered": len(covered_leaves),
+            "uncoveredLeaves": uncovered_leaves,
+        }
+
+    return result
+
+
+def synthesize_review_priority_queue(
+    threat_model: dict,
+    triage: dict,
+    coverage: dict,
+    kex: dict,
+) -> list[dict]:
+    """Re-score threat-model reviewQueue entries using Phase 3 evidence.
+
+    Boost rules (each fires independently and stacks):
+
+    - +2  entry point file has at least one confirmed lead
+    - +1  per additional confirmed lead in that file (capped at +3 total)
+    - +2  file appears in zeroCoverage (unknown risk from test blindspot)
+    - +1  per high-confidence KEX match whose bugClass keyword appears in the
+          entry's reason/access-control text (capped at +2)
+
+    Returns a list sorted by ``finalPriority`` descending::
+
+        {
+            "entryPoint": str, "callChain": [str], "accessControl": str,
+            "basePriority": int, "finalPriority": int, "boostReasons": [str]
+        }
+    """
+    review_queue: list[dict] = threat_model.get("reviewQueue", [])
+    confirmed: list[dict] = triage.get("confirmedLeads", [])
+    zero_cov: list[str] = coverage.get("zeroCoverage", [])
+    kex_matches: list[dict] = kex.get("matches", [])
+
+    # Index: normalised file stem → list[confirmed lead]
+    file_index: dict[str, list[dict]] = {}
+    for lead in confirmed:
+        f = lead.get("file", "")
+        if f:
+            stem = f.replace("\\", "/").split("/")[-1].lower()
+            file_index.setdefault(stem, []).append(lead)
+
+    zero_cov_stems: set[str] = {
+        f.replace("\\", "/").split("/")[-1].lower() for f in zero_cov
+    }
+
+    # High-confidence KEX keyword sets
+    high_kex: list[set[str]] = []
+    for m in kex_matches:
+        if m.get("confidence") == "high":
+            bc = m.get("bugClass", "")
+            kwds = {w.lower() for w in re.split(r"[-\s]+", bc) if len(w) > 3}
+            if kwds:
+                high_kex.append(kwds)
+
+    results: list[dict] = []
+    for entry in review_queue:
+        ep = entry.get("entryPoint", "")
+        base = entry.get("priority", 0)
+        boost: list[str] = []
+
+        # Resolve stem — entryPoint may be "ContractName.function" or file path
+        ep_lower = ep.replace("\\", "/").replace(".", "/").split("/")[-1].lower()
+        ep_leads = file_index.get(ep_lower, [])
+
+        # Confirmed lead boost
+        if ep_leads:
+            boost.append(f"+2 confirmed lead in entry-point file ({len(ep_leads)} finding(s))")
+            lead_bonus = min(len(ep_leads) - 1, 1)  # one extra point, capped
+            if lead_bonus:
+                boost.append(f"+{lead_bonus} additional confirmed lead(s)")
+        else:
+            lead_bonus = 0
+
+        # Coverage blindspot boost
+        cov_bonus = 0
+        if ep_lower in zero_cov_stems:
+            cov_bonus = 2
+            boost.append("+2 zero-coverage blindspot")
+
+        # KEX overlap boost
+        ac_text = (
+            entry.get("accessControl", "") + " " +
+            " ".join(entry.get("stateVarsReadWritten", []))
+        ).lower()
+        kex_bonus = 0
+        for kwds in high_kex:
+            if any(kw in ac_text for kw in kwds):
+                kex_bonus += 1
+                if kex_bonus >= 2:
+                    break
+        if kex_bonus:
+            boost.append(f"+{kex_bonus} high-confidence KEX pattern overlap")
+
+        total_boost = (2 if ep_leads else 0) + lead_bonus + cov_bonus + kex_bonus
+        results.append({
+            "entryPoint": ep,
+            "callChain": entry.get("callChain", []),
+            "accessControl": entry.get("accessControl", ""),
+            "basePriority": base,
+            "finalPriority": base + total_boost,
+            "boostReasons": boost,
+        })
+
+    results.sort(key=lambda e: e["finalPriority"], reverse=True)
+    return results
+
+
+def find_unvalidated_hypotheses(
+    threat_model: dict,
+    triage: dict,
+) -> list[dict]:
+    """Return hypotheses whose risk cluster has no triage coverage at all.
+
+    A hypothesis is considered *unvalidated* when neither ``confirmedLeads``
+    nor ``dismissed`` items reference its ``riskCluster``.  These are audit
+    dead zones — nothing fired on them; they need explicit Phase 4/5 coverage.
+
+    Returns a list of::
+
+        {"hypothesis": str, "riskCluster": str, "testStrategy": str}
+    """
+    hypotheses: list[dict] = threat_model.get("hypotheses", [])
+    confirmed: list[dict] = triage.get("confirmedLeads", [])
+    dismissed: list[dict] = triage.get("dismissed", [])
+
+    # Collect all cluster names that have any triage coverage
+    covered_clusters: set[str] = set()
+    for lead in confirmed:
+        rc = lead.get("matchesRiskCluster", "").strip()
+        if rc:
+            covered_clusters.add(rc.lower())
+    for item in dismissed:
+        rc = item.get("dismissalReason", "").strip().lower()
+        # Dismissed items don't carry matchesRiskCluster; test against reason text
+        if rc:
+            covered_clusters.add(rc[:40])  # partial key to allow fuzzy hit below
+
+    results: list[dict] = []
+    for hypo in hypotheses:
+        cluster = hypo.get("riskCluster", "").strip()
+        cluster_lower = cluster.lower()
+        # Consider validated if cluster name appears anywhere in covered text
+        if cluster_lower and cluster_lower not in covered_clusters:
+            # Secondary: check if significant words appear in covered clusters
+            words = {w for w in cluster_lower.split() if len(w) > 4}
+            if not any(
+                any(w in covered for w in words)
+                for covered in covered_clusters
+            ):
+                results.append({
+                    "hypothesis": hypo.get("hypothesis", ""),
+                    "riskCluster": cluster,
+                    "testStrategy": hypo.get("testStrategy", ""),
+                })
+
+    return results
+
+
+def correlate_spec_drift_with_triage(
+    threat_model: dict,
+    triage: dict,
+) -> list[dict]:
+    """Match spec drift findings against confirmed triage leads.
+
+    A spec drift entry is *confirmed* when at least one confirmed lead's
+    file, reason, or detector text overlaps with the drift's expected/actual
+    text.  This surfaces inconsistencies that have a concrete exploit path.
+
+    Returns a list enriched with ``matchingFindings``::
+
+        {
+            "layer": str, "expected": str, "actual": str, "severity": str,
+            "confirmed": bool,
+            "matchingFindings": [{"detector": str, "file": str, "line": int}]
+        }
+    """
+    drift_findings: list[dict] = threat_model.get("specDriftFindings", [])
+    confirmed: list[dict] = triage.get("confirmedLeads", [])
+
+    results: list[dict] = []
+    for drift in drift_findings:
+        expected = drift.get("expected", "").lower()
+        actual = drift.get("actual", "").lower()
+        drift_tokens = {
+            w for w in (expected + " " + actual).split()
+            if len(w) > 4
+        }
+
+        matching: list[dict] = []
+        for lead in confirmed:
+            lead_text = " ".join([
+                lead.get("file", ""),
+                lead.get("reason", ""),
+                lead.get("detector", ""),
+                lead.get("matchesRiskCluster", ""),
+            ]).lower()
+            if drift_tokens and any(t in lead_text for t in drift_tokens):
+                matching.append({
+                    "detector": lead.get("detector", ""),
+                    "file": lead.get("file", ""),
+                    "line": lead.get("line", 0),
+                })
+
+        results.append({
+            "layer": drift.get("layer", ""),
+            "expected": drift.get("expected", ""),
+            "actual": drift.get("actual", ""),
+            "severity": drift.get("severity", ""),
+            "confirmed": bool(matching),
+            "matchingFindings": matching,
+        })
+
+    # Sort: confirmed-with-matches first, then by severity
+    _SEV = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+    results.sort(key=lambda e: (not e["confirmed"], _SEV.get(e["severity"], 9)))
+    return results
+
+
+def build_audit_synopsis(
+    threat_model: dict,
+    invariants: dict,
+    triage: dict,
+    coverage: dict,
+    kex: dict,
+) -> dict:
+    """Top-level briefing dict aggregating all Phase 2/3 signal.
+
+    Intended as the single structure passed to Phase 4/8 to orient the
+    auditor before manual review and report writing.
+
+    Returns::
+
+        {
+            "confirmedCount": int,
+            "suspiciousCount": int,
+            "dismissedCount": int,
+            "clusterCoverage": {"<cluster_name>": bool, ...},
+            "clusterCoverageRate": float,       # 0.0–1.0
+            "hypothesisValidationRate": float,  # fraction with triage evidence
+            "invariantsThreatened": int,
+            "topPriorityEntries": [...],         # top-5 from synthesize_review_priority_queue
+            "highConfKexMatches": [...],         # exploit name + lossUsd
+            "blindSpotClusters": [str],          # find_uncovered_risk_clusters
+            "unvalidatedHypotheses": int,
+            "specDriftConfirmed": int,
+        }
+    """
+    confirmed: list[dict] = triage.get("confirmedLeads", [])
+    suspicious: list[dict] = triage.get("suspicious", [])
+    dismissed: list[dict] = triage.get("dismissed", []) + triage.get("dismissedItems", [])
+
+    # Cluster coverage
+    clusters: list[dict] = threat_model.get("riskClusters", [])
+    covered_cluster_names: set[str] = {
+        lead.get("matchesRiskCluster", "").strip()
+        for lead in confirmed
+        if lead.get("matchesRiskCluster", "").strip()
+    }
+    cluster_coverage: dict[str, bool] = {
+        c.get("name", ""): c.get("name", "") in covered_cluster_names
+        for c in clusters
+        if c.get("name", "")
+    }
+    total_clusters = len(cluster_coverage)
+    covered_count = sum(1 for v in cluster_coverage.values() if v)
+    coverage_rate = covered_count / total_clusters if total_clusters else 0.0
+
+    # Hypothesis validation rate
+    hypotheses: list[dict] = threat_model.get("hypotheses", [])
+    unvalidated = find_unvalidated_hypotheses(threat_model, triage)
+    validated_count = len(hypotheses) - len(unvalidated)
+    hypo_rate = validated_count / len(hypotheses) if hypotheses else 0.0
+
+    # Invariants threatened
+    all_inv: list[dict] = (
+        invariants.get("accounting", []) +
+        invariants.get("authorization", []) +
+        invariants.get("lifecycle", []) +
+        invariants.get("economic", [])
+    )
+    threatened = find_invariants_threatened_by_triage(invariants, triage)
+
+    # Top priority entry points (top 5)
+    priority_queue = synthesize_review_priority_queue(threat_model, triage, coverage, kex)
+    top5 = priority_queue[:5]
+
+    # High-confidence KEX matches
+    kex_matches: list[dict] = kex.get("matches", [])
+    high_kex = [
+        {"exploitName": m.get("exploitName", ""), "lossUsd": m.get("lossUsd", ""), "bugClass": m.get("bugClass", "")}
+        for m in kex_matches
+        if m.get("confidence") == "high"
+    ]
+
+    # Blind spot clusters
+    blind_spots = find_uncovered_risk_clusters(threat_model, triage)
+
+    # Spec drift confirmed count
+    drift_results = correlate_spec_drift_with_triage(threat_model, triage)
+    spec_drift_confirmed = sum(1 for d in drift_results if d["confirmed"])
+
+    return {
+        "confirmedCount": len(confirmed),
+        "suspiciousCount": len(suspicious),
+        "dismissedCount": len(dismissed),
+        "clusterCoverage": cluster_coverage,
+        "clusterCoverageRate": round(coverage_rate, 3),
+        "hypothesisValidationRate": round(hypo_rate, 3),
+        "invariantsThreatened": len(threatened),
+        "topPriorityEntries": top5,
+        "highConfKexMatches": high_kex,
+        "blindSpotClusters": blind_spots,
+        "unvalidatedHypotheses": len(unvalidated),
+        "specDriftConfirmed": spec_drift_confirmed,
+    }

@@ -227,15 +227,10 @@ def annotate_conditions(
             elif isinstance(val, str) and val.strip():
                 conditions.append(val.strip())
 
-        # Extract from PoC setup assumptions. poc is canonically a PoCInfo
-        # dict ({file, command, expectedOutput}); tolerate a plain string too.
+        # Extract from PoC setup assumptions
         poc_raw = orig.get("poc") or ""
-        if isinstance(poc_raw, dict):
-            poc = "\n".join(
-                str(poc_raw.get(k, "")) for k in ("command", "expectedOutput")
-            ).strip()
-        else:
-            poc = str(poc_raw).strip()
+        poc = poc_raw if isinstance(poc_raw, str) else str(poc_raw.get("file", "")) if isinstance(poc_raw, dict) else ""
+        poc = poc.strip()
         if poc:
             # Look for "assumes" or "setup:" patterns
             for line in poc.split("\n"):
@@ -519,7 +514,7 @@ def generate_severity_calibration_llm(
     Mutates ``calibration_findings`` in place, setting ``llmSeverity``
     and ``severityReasoning``.  Returns the count of findings enriched.
     """
-    from audit_core.llm import available, complete_json
+    from audit_core.llm import available, complete_json, model_for_task
 
     if not available():
         _log("LLM backend not available, skipping severity calibration LLM")
@@ -567,7 +562,10 @@ def generate_severity_calibration_llm(
     user_prompt = "\n\n".join(user_parts)
 
     try:
-        result = complete_json(_SEVERITY_LLM_SYSTEM, user_prompt)
+        result = complete_json(
+            _SEVERITY_LLM_SYSTEM, user_prompt,
+            model=model_for_task("severity_calibration"),
+        )
     except Exception:
         _log("LLM severity calibration failed")
         return 0

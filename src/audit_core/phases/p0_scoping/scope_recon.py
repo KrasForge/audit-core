@@ -16,7 +16,12 @@ import re
 from pathlib import Path
 
 from audit_core.models import (
+    ChainEntry,
+    EngagementMeta,
+    KnownIssueEntry,
+    PreviousAuditEntry,
     ScopeArtefact,
+    ScopeActor,
     ScopeDependency,
     TargetRepo,
 )
@@ -33,7 +38,7 @@ def _log(msg: str) -> None:
 
 
 def detect_framework(repo: Path) -> str:
-    """Detect the Solidity framework from config files."""
+    """Detect the smart-contract framework from config files."""
     if (repo / "foundry.toml").exists():
         return "foundry"
     if (repo / "hardhat.config.ts").exists() or (repo / "hardhat.config.js").exists():
@@ -44,7 +49,26 @@ def detect_framework(repo: Path) -> str:
         return "brownie"
     if (repo / "ape-config.yaml").exists():
         return "ape"
+    # Soroban / Stellar smart contracts (Rust + soroban-sdk)
+    if _is_soroban_project(repo):
+        return "soroban"
     return ""
+
+
+def _is_soroban_project(repo: Path) -> bool:
+    """Return True when the repo (or a sub-crate) uses the soroban-sdk."""
+    for cargo in repo.rglob("Cargo.toml"):
+        # Skip vendored / dependency directories
+        rel = str(cargo.relative_to(repo))
+        if any(part in rel for part in ("target/", ".cargo/", "node_modules/")):
+            continue
+        try:
+            text = cargo.read_text(errors="replace")
+        except OSError:
+            continue
+        if "soroban-sdk" in text or "stellar-strkey" in text:
+            return True
+    return False
 
 
 def detect_solidity_files(repo: Path) -> list[str]:
@@ -61,6 +85,57 @@ def detect_solidity_files(repo: Path) -> list[str]:
             except ValueError:
                 files.append(sol.name)
     return files
+
+
+def detect_rust_source_files(repo: Path) -> list[str]:
+    """List .rs files under common source directories (excluding tests/target)."""
+    source_dirs = ["src", "contracts", "protocol"]
+    files: list[str] = []
+    seen: set[str] = set()
+    for d in source_dirs:
+        src = repo / d
+        if not src.is_dir():
+            continue
+        for rs in sorted(src.rglob("*.rs")):
+            rel = str(rs.relative_to(repo))
+            if any(part in rel for part in ("target/", "/test", "/tests")):
+                continue
+            if rel not in seen:
+                files.append(rel)
+                seen.add(rel)
+    return files
+
+
+def detect_dependencies_cargo(repo: Path) -> list[ScopeDependency]:
+    """Parse Cargo.toml [dependencies] for crate dependencies."""
+    deps: list[ScopeDependency] = []
+    seen: set[str] = set()
+    for cargo in repo.rglob("Cargo.toml"):
+        rel = str(cargo.relative_to(repo))
+        if any(part in rel for part in ("target/", ".cargo/")):
+            continue
+        try:
+            text = cargo.read_text(errors="replace")
+        except OSError:
+            continue
+        in_deps = False
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("["):
+                in_deps = "dependencies" in stripped.lower() and "dev" not in stripped.lower()
+                continue
+            if not in_deps:
+                continue
+            m = re.match(r'^([\w-]+)\s*=', stripped)
+            if m:
+                name = m.group(1)
+                if name not in seen:
+                    # Extract version if simple string value
+                    vm = re.search(r'"([^"]+)"', stripped)
+                    ver = vm.group(1) if vm else ""
+                    deps.append(ScopeDependency(name=name, version=ver, type="cargo"))
+                    seen.add(name)
+    return deps
 
 
 def detect_dependencies_foundry(repo: Path) -> list[ScopeDependency]:
@@ -121,6 +196,197 @@ def get_git_remote_url(repo: Path) -> str:
     return ""
 
 
+# ── previous audit & known issue detection ─────────────────────────────────
+
+_AUDIT_DIR_NAMES = (
+    "audits", "audit", "audit-reports", "security-audits",
+    "security", "reports",
+)
+
+_AUDIT_FILE_PATTERNS = re.compile(
+    r"audit|security.review|security.assessment|pentest",
+    re.IGNORECASE,
+)
+
+_AUDIT_EXTENSIONS = frozenset({".pdf", ".md", ".html"})
+
+# Common auditor names in filenames
+_AUDITOR_HINTS = {
+    "trail-of-bits": "Trail of Bits", "trailofbits": "Trail of Bits",
+    "openzeppelin": "OpenZeppelin", "open-zeppelin": "OpenZeppelin",
+    "consensys": "Consensys Diligence", "diligence": "Consensys Diligence",
+    "spearbit": "Spearbit", "cantina": "Cantina",
+    "sherlock": "Sherlock", "code4rena": "Code4rena", "c4": "Code4rena",
+    "certora": "Certora", "cyfrin": "Cyfrin",
+    "halborn": "Halborn", "quantstamp": "Quantstamp",
+    "ackee": "Ackee Blockchain", "zellic": "Zellic",
+    "pashov": "Pashov Audit Group", "mixbytes": "MixBytes",
+    "sigma-prime": "Sigma Prime", "sigmaprime": "Sigma Prime",
+    "chainsecurity": "ChainSecurity", "chain-security": "ChainSecurity",
+    "dedaub": "Dedaub", "watchpug": "WatchPug",
+    "immunefi": "Immunefi",
+}
+
+# Date patterns in filenames: 2024-01, 2024_01, 202401, Jan-2024, etc.
+_DATE_IN_FILENAME = re.compile(
+    r"(20\d{2})[_-]?(\d{2})"
+    r"|(\w{3,9})[_-](20\d{2})",
+)
+
+
+def detect_previous_audits(repo: Path) -> list[PreviousAuditEntry]:
+    """Scan the repository for previous audit report files."""
+    entries: list[PreviousAuditEntry] = []
+    seen_paths: set[str] = set()
+
+    # Look in known audit directories
+    candidates: list[Path] = []
+    for dirname in _AUDIT_DIR_NAMES:
+        audit_dir = repo / dirname
+        if audit_dir.is_dir():
+            for f in audit_dir.rglob("*"):
+                if f.is_file() and f.suffix.lower() in _AUDIT_EXTENSIONS:
+                    candidates.append(f)
+        # Also check docs/<dirname>
+        docs_audit = repo / "docs" / dirname
+        if docs_audit.is_dir():
+            for f in docs_audit.rglob("*"):
+                if f.is_file() and f.suffix.lower() in _AUDIT_EXTENSIONS:
+                    candidates.append(f)
+
+    # Also check top-level files matching audit patterns
+    for f in repo.iterdir():
+        if f.is_file() and f.suffix.lower() in _AUDIT_EXTENSIONS:
+            if _AUDIT_FILE_PATTERNS.search(f.stem):
+                candidates.append(f)
+
+    for f in candidates:
+        try:
+            rel = str(f.relative_to(repo))
+        except ValueError:
+            continue
+        if rel in seen_paths:
+            continue
+        seen_paths.add(rel)
+
+        stem_lower = f.stem.lower().replace(" ", "-")
+
+        # Try to extract auditor from filename
+        auditor = ""
+        for hint, name in _AUDITOR_HINTS.items():
+            if hint in stem_lower:
+                auditor = name
+                break
+
+        # Try to extract date from filename
+        date = ""
+        dm = _DATE_IN_FILENAME.search(stem_lower)
+        if dm:
+            if dm.group(1):
+                date = f"{dm.group(1)}-{dm.group(2)}"
+            elif dm.group(3):
+                date = f"{dm.group(4)}-{dm.group(3)}"
+
+        entries.append(PreviousAuditEntry(
+            auditor=auditor,
+            date=date,
+            reportPath=rel,
+        ))
+
+    return entries
+
+
+_KNOWN_ISSUE_FILES = (
+    "known-issues.md", "known_issues.md", "KNOWN_ISSUES.md",
+    "KNOWN-ISSUES.md", "known-issues.txt",
+    "known-findings.md", "acknowledged-findings.md",
+    "bot-report.md", "bot_report.md",
+)
+
+_KNOWN_ISSUE_HEADING = re.compile(
+    r"^#{1,3}\s+\[?([HMLQI]\w*-\d+)\]?\s*[-:—]?\s*(.+)",
+    re.MULTILINE,
+)
+
+_KNOWN_ISSUE_BULLET = re.compile(
+    r"^\s*[-*]\s+\*?\*?\[?([HMLQI]\w*-\d+)\]?\*?\*?\s*[-:—]?\s*(.+)",
+    re.MULTILINE,
+)
+
+
+def detect_known_issues(repo: Path) -> list[KnownIssueEntry]:
+    """Scan the repository for known-issues / acknowledged-findings files."""
+    entries: list[KnownIssueEntry] = []
+    seen_ids: set[str] = set()
+
+    # Find known-issue files in repo root, docs/, audits/
+    search_roots = [repo, repo / "docs", repo / "audits", repo / "audit"]
+    candidate_files: list[Path] = []
+
+    for root in search_roots:
+        if not root.is_dir():
+            continue
+        for name in _KNOWN_ISSUE_FILES:
+            f = root / name
+            if f.is_file():
+                candidate_files.append(f)
+
+    # Also scan for files with "known" in name under audit dirs
+    for dirname in _AUDIT_DIR_NAMES:
+        d = repo / dirname
+        if d.is_dir():
+            for f in d.rglob("*"):
+                if f.is_file() and "known" in f.name.lower() and f.suffix.lower() in (".md", ".txt"):
+                    if f not in candidate_files:
+                        candidate_files.append(f)
+
+    for f in candidate_files:
+        try:
+            text = f.read_text(errors="replace")
+            rel = str(f.relative_to(repo))
+        except OSError:
+            continue
+
+        # Parse headings: ## [H-01] - Title
+        for m in _KNOWN_ISSUE_HEADING.finditer(text):
+            issue_id = m.group(1).strip()
+            title = m.group(2).strip()
+            if issue_id not in seen_ids:
+                seen_ids.add(issue_id)
+                entries.append(KnownIssueEntry(
+                    id=issue_id,
+                    title=title,
+                    severity=_severity_from_id(issue_id),
+                    status="acknowledged",
+                    source=rel,
+                ))
+
+        # Parse bullet items: - **[M-02]** — Title
+        for m in _KNOWN_ISSUE_BULLET.finditer(text):
+            issue_id = m.group(1).strip()
+            title = m.group(2).strip()
+            if issue_id not in seen_ids:
+                seen_ids.add(issue_id)
+                entries.append(KnownIssueEntry(
+                    id=issue_id,
+                    title=title,
+                    severity=_severity_from_id(issue_id),
+                    status="acknowledged",
+                    source=rel,
+                ))
+
+    return entries
+
+
+def _severity_from_id(issue_id: str) -> str:
+    """Infer severity from standard issue ID prefix (H-01, M-02, etc.)."""
+    prefix = issue_id[0].upper() if issue_id else ""
+    return {
+        "H": "high", "M": "medium", "L": "low",
+        "Q": "informational", "I": "informational",
+    }.get(prefix, "")
+
+
 # ── orchestrator ────────────────────────────────────────────────────────────
 
 
@@ -164,12 +430,21 @@ def run_scope_recon(
         _log("no .git directory — limited metadata")
 
     # ── in-scope files ──────────────────────────────────────────────────
-    sol_files = detect_solidity_files(repo)
-    scope.inScope = sol_files
-    _log(f"found {len(sol_files)} Solidity files in scope")
+    framework = scope.target.framework
+    if framework == "soroban":
+        rs_files = detect_rust_source_files(repo)
+        scope.inScope = rs_files
+        _log(f"found {len(rs_files)} Rust/Soroban files in scope")
+    else:
+        sol_files = detect_solidity_files(repo)
+        scope.inScope = sol_files
+        _log(f"found {len(sol_files)} Solidity files in scope")
 
     # ── dependencies ────────────────────────────────────────────────────
-    deps = detect_dependencies_foundry(repo) + detect_dependencies_npm(repo)
+    if framework == "soroban":
+        deps = detect_dependencies_cargo(repo)
+    else:
+        deps = detect_dependencies_foundry(repo) + detect_dependencies_npm(repo)
     scope.dependencies = deps
     _log(f"found {len(deps)} dependencies")
 
@@ -177,6 +452,18 @@ def run_scope_recon(
     scope.upgradeModel = _detect_upgrade_model(repo)
     if scope.upgradeModel:
         _log(f"upgrade model: {scope.upgradeModel}")
+
+    # ── previous audits ─────────────────────────────────────────────────
+    prev_audits = detect_previous_audits(repo)
+    scope.previousAudits = prev_audits
+    if prev_audits:
+        _log(f"previous audits: {len(prev_audits)} report(s) found")
+
+    # ── known issues ────────────────────────────────────────────────────
+    known = detect_known_issues(repo)
+    scope.knownIssues = known
+    if known:
+        _log(f"known issues: {len(known)} acknowledged findings")
 
     _log("done")
     return scope

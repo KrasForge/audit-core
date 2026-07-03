@@ -108,6 +108,10 @@ Each CLI subcommand becomes an MCP tool. The tool handler calls the same orchest
 |---|---|---|---|
 | `review_prep` | `review-prep` | 4A | `ReviewPrep.to_dict()` → review-prep.json |
 | `review_workspace` | `review-workspace` | 4B | `ReviewWorkspace.to_dict()` → review-workspace.json |
+| `add_finding` | `add-finding` | 4C | `ManualFindings.to_dict()` → findings.json |
+| `add_suspicious_site` | `add-suspicious-site` | 4C | `SuspiciousSites.to_dict()` → suspicious-sites.json |
+| `promote_to_exploit_candidate` | `promote-candidate` | 4C | `ReviewExploitCandidates.to_dict()` → exploit-candidates.json |
+| `add_untested_invariant` | `add-untested-invariant` | 4C | `UntestedInvariants.to_dict()` → untested-invariants.json |
 
 ### Phase 5 — Dynamic Analysis
 

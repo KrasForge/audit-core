@@ -28,11 +28,20 @@ class TestRegistry:
             "environment.json", "fingerprint.json", "actors.json",
             "value-flow.json", "attack-surface.json", "recon.json",
             "visualizations.json", "graph-analysis.json",
+            "composability-assumptions.json", "token-compatibility.json",
+            "read-only-reentrancy.json",
             "threat-model.json", "invariants.json",
+            "vm-semantic-diff.json", "message-lifecycle.json",
+            "config-interactions.json", "oapp-integration-misuse.json",
+            "cross-chain-code-scan.json", "assumption-liveness.json",
+            "scenario-harnesses.json", "state-machine-analysis.json",
             "static-analysis.json", "triage.json", "coverage-analysis.json",
             "review-prep.json", "review-workspace.json",
+            "findings.json", "suspicious-sites.json",
+            "exploit-candidates.json", "untested-invariants.json",
             "test-prep.json", "test-workspace.json", "test-results.json",
             "exploit-prep.json", "exploit-validation.json", "validated-findings.json",
+            "economic-modeling.json",
             "severity-prep.json", "severity-calibration.json", "triaged-findings.json",
             "report-prep.json", "report-validation.json", "report.json",
             "remediation.json",
@@ -348,6 +357,70 @@ class TestReviewWorkspace:
         assert "Vault" in md
         assert "swap" in md
         assert "oracle" in md
+
+
+class TestFindings:
+    def test_empty(self):
+        md = _non_empty_md("findings.json", {"findings": []})
+        assert "No findings" in md
+
+    def test_populated(self):
+        data = {"findings": [
+            {"id": "F-001", "severity": "High", "title": "Reentrancy",
+             "file": "Vault.sol", "line": 42, "lane": "4.1", "status": "open",
+             "description": "No CEI pattern", "needsPoc": True},
+        ], "notes": "initial pass"}
+        md = _non_empty_md("findings.json", data)
+        assert "F-001" in md
+        assert "Reentrancy" in md
+        assert "Vault.sol" in md
+        assert "PoC" in md
+        assert "initial pass" in md
+
+
+class TestSuspiciousSites:
+    def test_empty(self):
+        md = _non_empty_md("suspicious-sites.json", {"sites": []})
+        assert "No suspicious" in md
+
+    def test_populated(self):
+        data = {"sites": [
+            {"file": "Token.sol", "function": "transfer", "reason": "unchecked",
+             "lane": "4.3", "severity": "Medium"},
+        ]}
+        md = _non_empty_md("suspicious-sites.json", data)
+        assert "Token.sol" in md
+        assert "transfer" in md
+
+
+class TestExploitCandidates:
+    def test_empty(self):
+        md = _non_empty_md("exploit-candidates.json", {"candidates": []})
+        assert "No exploit" in md
+
+    def test_populated(self):
+        data = {"candidates": [
+            {"findingId": "F-001", "title": "Reentrancy", "severity": "High",
+             "attackPath": "call → reenter", "readyForPoc": True},
+        ]}
+        md = _non_empty_md("exploit-candidates.json", data)
+        assert "F-001" in md
+        assert "Yes" in md
+
+
+class TestUntestedInvariants:
+    def test_empty(self):
+        md = _non_empty_md("untested-invariants.json", {"invariants": []})
+        assert "No untested" in md
+
+    def test_populated(self):
+        data = {"invariants": [
+            {"id": "UI-001", "description": "totalAssets >= totalDebt",
+             "category": "accounting", "source": "spec"},
+        ]}
+        md = _non_empty_md("untested-invariants.json", data)
+        assert "UI-001" in md
+        assert "totalAssets" in md
 
 
 # ---------------------------------------------------------------------------

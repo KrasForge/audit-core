@@ -1,0 +1,573 @@
+"""Tests for Phase 6D — Economic Modeling."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from audit_core.models import (
+    AttackProfitabilityReport,
+    EconomicModelingReport,
+    ErcPropertiesReport,
+    GovernanceAttackCostReport,
+    LiquidationCascadeReport,
+    MevExtractionReport,
+    RadCadSimulationReport,
+    TokenEmissionReport,
+)
+from audit_core.phases.p6_exploit_development.economic_modeling import (
+    _economic_severity,
+    _fmt_usd,
+    _parse_usd,
+    analyze_governance_attack_cost,
+    analyze_mev_extraction,
+    analyze_token_emission,
+    calculate_attack_profitability,
+    detect_erc_properties,
+    model_liquidation_cascade,
+    run_economic_modeling,
+    scaffold_radcad_simulation,
+)
+
+
+# ── Shared sample data ────────────────────────────────────────────────────────
+
+SCOPE_WITH_TVL = {
+    "target": {"tvl": "$10M", "chains": [{"name": "mainnet", "gasPrice": "30 gwei"}]},
+    "dependencies": [{"name": "aave-v3", "type": "flash-loan"}],
+}
+
+SCOPE_EMPTY = {}
+
+EXPLOIT_PREP_CANDIDATES = {
+    "candidates": [
+        {
+            "id": "CAND-001",
+            "title": "Steal funds via flash loan",
+            "suggestedClassification": "theft",
+            "privilegeFlag": "untrusted",
+        },
+        {
+            "id": "CAND-002",
+            "title": "Oracle manipulation",
+            "suggestedClassification": "oracle-abuse",
+            "privilegeFlag": "untrusted",
+        },
+        {
+            "id": "CAND-003",
+            "title": "Governance capture",
+            "suggestedClassification": "governance-capture",
+            "privilegeFlag": "trusted",
+        },
+    ]
+}
+
+VALUE_FLOW_MEV = {
+    "mevExposure": {
+        "sandwichTargets": ["swap (contracts/Pool.sol)"],
+        "frontrunTargets": ["deposit (contracts/Vault.sol)"],
+        "backrunTargets": ["liquidate (contracts/Lending.sol)"],
+        "slippageProtection": "NOT DETECTED — review needed",
+        "uselessDeadlines": ["Pool.sol: deadline = block.timestamp"],
+        "sequencerRisk": False,
+    },
+    "oracleRisks": {
+        "timeStalenessGaps": ["Vault.sol: latestRoundData without staleness check"],
+        "twapShortWindows": [],
+        "roundCompletenessGaps": [],
+    },
+    "economicParams": {
+        "feeRates": ["feeRate", "managementFee"],
+        "magicNumbers": ["10000"],
+        "hardcodedConstants": ["BPS_DENOMINATOR"],
+    },
+}
+
+VALUE_FLOW_EMPTY = {}
+
+FINGERPRINT_LENDING = {
+    "name": "TestLendingProtocol",
+    "protocolCategory": "lending",
+    "ercs": ["ERC-20", "ERC-4626"],
+    "contracts": ["Governor.sol", "Vault.sol"],
+    "actors": [{"name": "GovToken", "trustLevel": "governance"}],
+}
+
+FINGERPRINT_MINIMAL = {
+    "name": "MinimalProtocol",
+    "protocolCategory": "amm",
+    "ercs": ["ERC-20"],
+    "contracts": [],
+}
+
+THREAT_MODEL_GOV = {
+    "lanes": [
+        {
+            "hypotheses": [
+                {"description": "governance capture via quorum exploit"},
+                {"description": "liquidation cascade and bad debt accumulation"},
+            ],
+            "attackerObjectives": ["governance takeover"],
+        }
+    ]
+}
+
+THREAT_MODEL_EMPTY = {"lanes": []}
+
+
+# ── _parse_usd ────────────────────────────────────────────────────────────────
+
+def test_parse_usd_millions():
+    assert _parse_usd("$10M") == 10_000_000.0
+
+
+def test_parse_usd_thousands():
+    assert _parse_usd("$500K") == 500_000.0
+
+
+def test_parse_usd_plain():
+    assert _parse_usd("1000000") == 1_000_000.0
+
+
+def test_parse_usd_billions():
+    assert _parse_usd("$1.5B") == 1_500_000_000.0
+
+
+def test_parse_usd_empty():
+    assert _parse_usd("") == 0.0
+
+
+def test_parse_usd_invalid():
+    assert _parse_usd("no-number") == 0.0
+
+
+# ── _fmt_usd ──────────────────────────────────────────────────────────────────
+
+def test_fmt_usd_millions():
+    assert _fmt_usd(2_500_000) == "$2.50M"
+
+
+def test_fmt_usd_thousands():
+    assert _fmt_usd(75_000) == "$75.0K"
+
+
+def test_fmt_usd_small():
+    assert _fmt_usd(5.5) == "$5.50"
+
+
+# ── _economic_severity ────────────────────────────────────────────────────────
+
+def test_economic_severity_critical():
+    assert _economic_severity(1_500_000, 10_000_000) == "critical"
+
+
+def test_economic_severity_high():
+    assert _economic_severity(150_000, 10_000_000) == "high"
+
+
+def test_economic_severity_medium():
+    assert _economic_severity(15_000, 10_000_000) == "medium"
+
+
+def test_economic_severity_low():
+    assert _economic_severity(5, 10_000_000) == "low"
+
+
+def test_economic_severity_negligible():
+    assert _economic_severity(0, 10_000_000) == "negligible"
+
+
+def test_economic_severity_no_tvl():
+    assert _economic_severity(1_200_000, 0) == "critical"
+
+
+# ── calculate_attack_profitability ────────────────────────────────────────────
+
+def test_profitability_report_type():
+    report = calculate_attack_profitability(EXPLOIT_PREP_CANDIDATES, VALUE_FLOW_MEV, SCOPE_WITH_TVL)
+    assert isinstance(report, AttackProfitabilityReport)
+
+
+def test_profitability_candidate_count():
+    report = calculate_attack_profitability(EXPLOIT_PREP_CANDIDATES, VALUE_FLOW_MEV, SCOPE_WITH_TVL)
+    assert len(report.results) == 3
+
+
+def test_profitability_has_tvl():
+    report = calculate_attack_profitability(EXPLOIT_PREP_CANDIDATES, VALUE_FLOW_MEV, SCOPE_WITH_TVL)
+    assert report.tvlContext == "$10M"
+
+
+def test_profitability_theft_has_economic_severity():
+    report = calculate_attack_profitability(EXPLOIT_PREP_CANDIDATES, VALUE_FLOW_MEV, SCOPE_WITH_TVL)
+    theft = next(r for r in report.results if r.classification == "theft")
+    assert theft.economicSeverity in {"critical", "high", "medium", "low", "negligible"}
+
+
+def test_profitability_flash_loan_feasible():
+    report = calculate_attack_profitability(EXPLOIT_PREP_CANDIDATES, VALUE_FLOW_MEV, SCOPE_WITH_TVL)
+    theft = next(r for r in report.results if r.classification == "theft")
+    assert theft.flashLoanFeasible is True
+
+
+def test_profitability_trusted_no_flash_fee():
+    report = calculate_attack_profitability(EXPLOIT_PREP_CANDIDATES, VALUE_FLOW_MEV, SCOPE_WITH_TVL)
+    gov = next(r for r in report.results if r.classification == "governance-capture")
+    assert "$0.00" in gov.costs.capitalCostUsd or "0" in gov.costs.capitalCostUsd
+
+
+def test_profitability_empty_candidates():
+    report = calculate_attack_profitability({}, VALUE_FLOW_MEV, SCOPE_WITH_TVL)
+    assert report.results == []
+
+
+def test_profitability_no_tvl_unknown():
+    report = calculate_attack_profitability(EXPLOIT_PREP_CANDIDATES, VALUE_FLOW_MEV, SCOPE_EMPTY)
+    for r in report.results:
+        assert r.extractableValueUsd == "unknown"
+
+
+def test_profitability_to_dict():
+    report = calculate_attack_profitability(EXPLOIT_PREP_CANDIDATES, VALUE_FLOW_MEV, SCOPE_WITH_TVL)
+    d = report.to_dict()
+    assert "results" in d
+    assert isinstance(d["results"], list)
+
+
+# ── model_liquidation_cascade ─────────────────────────────────────────────────
+
+def test_cascade_type():
+    report = model_liquidation_cascade(VALUE_FLOW_MEV, FINGERPRINT_LENDING, THREAT_MODEL_GOV)
+    assert isinstance(report, LiquidationCascadeReport)
+
+
+def test_cascade_lending_has_steps():
+    report = model_liquidation_cascade(VALUE_FLOW_MEV, FINGERPRINT_LENDING, THREAT_MODEL_GOV)
+    assert len(report.cascadeScenarios) > 0
+
+
+def test_cascade_non_lending_no_steps():
+    report = model_liquidation_cascade(VALUE_FLOW_MEV, FINGERPRINT_MINIMAL, THREAT_MODEL_EMPTY)
+    assert report.cascadeScenarios == []
+
+
+def test_cascade_has_mitigations_for_lending():
+    report = model_liquidation_cascade(VALUE_FLOW_MEV, FINGERPRINT_LENDING, THREAT_MODEL_GOV)
+    assert len(report.mitigations) > 0
+
+
+def test_cascade_to_dict():
+    report = model_liquidation_cascade(VALUE_FLOW_MEV, FINGERPRINT_LENDING, THREAT_MODEL_GOV)
+    d = report.to_dict()
+    assert "cascadeScenarios" in d
+
+
+# ── analyze_governance_attack_cost ───────────────────────────────────────────
+
+def test_governance_type():
+    report = analyze_governance_attack_cost(VALUE_FLOW_MEV, FINGERPRINT_LENDING, THREAT_MODEL_GOV, SCOPE_WITH_TVL)
+    assert isinstance(report, GovernanceAttackCostReport)
+
+
+def test_governance_has_vectors():
+    report = analyze_governance_attack_cost(VALUE_FLOW_MEV, FINGERPRINT_LENDING, THREAT_MODEL_GOV, SCOPE_WITH_TVL)
+    assert len(report.vectors) > 0
+
+
+def test_governance_vector_ids_unique():
+    report = analyze_governance_attack_cost(VALUE_FLOW_MEV, FINGERPRINT_LENDING, THREAT_MODEL_GOV, SCOPE_WITH_TVL)
+    ids = [v.vectorId for v in report.vectors]
+    assert len(ids) == len(set(ids))
+
+
+def test_governance_flash_loan_vector():
+    report = analyze_governance_attack_cost(VALUE_FLOW_MEV, FINGERPRINT_LENDING, THREAT_MODEL_GOV, SCOPE_WITH_TVL)
+    gov001 = next(v for v in report.vectors if v.vectorId == "GOV-001")
+    assert gov001.flashLoanFeasible is True
+
+
+def test_governance_has_defenses():
+    report = analyze_governance_attack_cost(VALUE_FLOW_MEV, FINGERPRINT_LENDING, THREAT_MODEL_GOV, SCOPE_WITH_TVL)
+    assert len(report.defenses) > 0
+
+
+def test_governance_to_dict():
+    report = analyze_governance_attack_cost(VALUE_FLOW_MEV, FINGERPRINT_LENDING, THREAT_MODEL_GOV, SCOPE_WITH_TVL)
+    d = report.to_dict()
+    assert "vectors" in d
+
+
+# ── analyze_mev_extraction ────────────────────────────────────────────────────
+
+def test_mev_type():
+    report = analyze_mev_extraction(VALUE_FLOW_MEV, FINGERPRINT_MINIMAL, SCOPE_WITH_TVL)
+    assert isinstance(report, MevExtractionReport)
+
+
+def test_mev_sandwich_detected():
+    report = analyze_mev_extraction(VALUE_FLOW_MEV, FINGERPRINT_MINIMAL, SCOPE_WITH_TVL)
+    assert len(report.sandwichOpportunities) == 1
+
+
+def test_mev_frontrun_detected():
+    report = analyze_mev_extraction(VALUE_FLOW_MEV, FINGERPRINT_MINIMAL, SCOPE_WITH_TVL)
+    assert len(report.frontrunOpportunities) == 1
+
+
+def test_mev_liquidation_in_backrun():
+    report = analyze_mev_extraction(VALUE_FLOW_MEV, FINGERPRINT_MINIMAL, SCOPE_WITH_TVL)
+    # "liquidate" should be classified as liquidation, not backrun
+    assert len(report.liquidationOpportunities) == 1
+    assert report.backrunOpportunities == []
+
+
+def test_mev_slippage_gap_detected():
+    report = analyze_mev_extraction(VALUE_FLOW_MEV, FINGERPRINT_MINIMAL, SCOPE_WITH_TVL)
+    assert len(report.slippageProtectionGaps) > 0
+
+
+def test_mev_has_artemis_strategy():
+    report = analyze_mev_extraction(VALUE_FLOW_MEV, FINGERPRINT_MINIMAL, SCOPE_WITH_TVL)
+    sand = report.sandwichOpportunities[0]
+    assert "Artemis" in sand.artemisStrategy
+
+
+def test_mev_total_is_set():
+    report = analyze_mev_extraction(VALUE_FLOW_MEV, FINGERPRINT_MINIMAL, SCOPE_WITH_TVL)
+    assert report.totalEstimatedMevUsd  # non-empty
+
+
+def test_mev_has_mitigations():
+    report = analyze_mev_extraction(VALUE_FLOW_MEV, FINGERPRINT_MINIMAL, SCOPE_WITH_TVL)
+    assert len(report.mitigations) > 0
+
+
+def test_mev_empty_value_flow():
+    report = analyze_mev_extraction(VALUE_FLOW_EMPTY, FINGERPRINT_MINIMAL, SCOPE_EMPTY)
+    assert report.sandwichOpportunities == []
+    assert report.frontrunOpportunities == []
+
+
+def test_mev_to_dict():
+    report = analyze_mev_extraction(VALUE_FLOW_MEV, FINGERPRINT_MINIMAL, SCOPE_WITH_TVL)
+    d = report.to_dict()
+    assert "sandwichOpportunities" in d
+
+
+# ── analyze_token_emission ────────────────────────────────────────────────────
+
+def test_emission_type():
+    report = analyze_token_emission(VALUE_FLOW_MEV, FINGERPRINT_MINIMAL, THREAT_MODEL_GOV)
+    assert isinstance(report, TokenEmissionReport)
+
+
+def test_emission_has_risks():
+    report = analyze_token_emission(VALUE_FLOW_MEV, FINGERPRINT_MINIMAL, THREAT_MODEL_GOV)
+    # emission vars detected from fee_rates in VALUE_FLOW_MEV
+    assert isinstance(report.dilutionRisks, list)
+
+
+def test_emission_sustainability_set():
+    report = analyze_token_emission(VALUE_FLOW_MEV, FINGERPRINT_MINIMAL, THREAT_MODEL_GOV)
+    assert report.rewardSustainability in {"sustainable", "at-risk", "unsustainable", "unknown"}
+
+
+def test_emission_to_dict():
+    report = analyze_token_emission(VALUE_FLOW_MEV, FINGERPRINT_MINIMAL, THREAT_MODEL_GOV)
+    d = report.to_dict()
+    assert "dilutionRisks" in d
+
+
+# ── detect_erc_properties ─────────────────────────────────────────────────────
+
+def test_erc_properties_type():
+    report = detect_erc_properties(FINGERPRINT_LENDING, Path("/tmp"))
+    assert isinstance(report, ErcPropertiesReport)
+
+
+def test_erc_detects_standards():
+    report = detect_erc_properties(FINGERPRINT_LENDING, Path("/tmp"))
+    assert "ERC-20" in report.detectedStandards
+    assert "ERC-4626" in report.detectedStandards
+
+
+def test_erc_harness_count():
+    report = detect_erc_properties(FINGERPRINT_LENDING, Path("/tmp"))
+    assert len(report.harnesses) == 2  # ERC-20 + ERC-4626
+
+
+def test_erc_property_counts():
+    report = detect_erc_properties(FINGERPRINT_LENDING, Path("/tmp"))
+    erc4626 = next(h for h in report.harnesses if h.ercStandard == "ERC-4626")
+    assert erc4626.propertyCount == 37
+
+
+def test_erc_not_applicable_initialized():
+    report = detect_erc_properties(FINGERPRINT_LENDING, Path("/tmp"))
+    assert report.notApplicableCount > 0
+    assert report.failedCount == 0
+
+
+def test_erc_harness_writes_file(tmp_path):
+    fingerprint = {"name": "Test", "ercs": ["ERC-4626"]}
+    detect_erc_properties(fingerprint, tmp_path / "repo", output_dir=tmp_path)
+    harness = tmp_path / "erc_property_harnesses" / "ERC4626PropertiesHarness.t.sol"
+    assert harness.exists()
+    content = harness.read_text()
+    assert "CryticERC4626PropertyTests" in content
+
+
+def test_erc_unknown_standard_ignored():
+    fp = {"ercs": ["ERC-1155", "ERC-721"]}
+    report = detect_erc_properties(fp, Path("/tmp"))
+    assert "ERC-721" in report.detectedStandards
+    assert "ERC-1155" not in report.detectedStandards
+
+
+def test_erc_to_dict():
+    report = detect_erc_properties(FINGERPRINT_MINIMAL, Path("/tmp"))
+    d = report.to_dict()
+    assert "detectedStandards" in d
+
+
+# ── scaffold_radcad_simulation ────────────────────────────────────────────────
+
+def test_radcad_type():
+    report = scaffold_radcad_simulation(FINGERPRINT_MINIMAL, VALUE_FLOW_MEV, SCOPE_WITH_TVL)
+    assert isinstance(report, RadCadSimulationReport)
+
+
+def test_radcad_has_parameters():
+    report = scaffold_radcad_simulation(FINGERPRINT_MINIMAL, VALUE_FLOW_MEV, SCOPE_WITH_TVL)
+    param_names = [p.name for p in report.sweepParameters]
+    assert "emission_rate" in param_names
+    assert "quorum_pct" in param_names
+
+
+def test_radcad_critical_params():
+    report = scaffold_radcad_simulation(FINGERPRINT_MINIMAL, VALUE_FLOW_MEV, SCOPE_WITH_TVL)
+    assert "emission_rate" in report.criticalParameters
+
+
+def test_radcad_writes_script(tmp_path):
+    report = scaffold_radcad_simulation(
+        FINGERPRINT_MINIMAL, VALUE_FLOW_MEV, SCOPE_WITH_TVL, output_dir=tmp_path
+    )
+    script = tmp_path / "radcad_simulation" / "radcad_simulation.py"
+    assert script.exists()
+    assert report.simulationScript == str(script)
+    content = script.read_text()
+    assert "from radcad import" in content
+    assert "INITIAL_STATE" in content
+    assert "invariant" in content.lower()
+
+
+def test_radcad_includes_fee_rate_param():
+    report = scaffold_radcad_simulation(FINGERPRINT_MINIMAL, VALUE_FLOW_MEV, SCOPE_WITH_TVL)
+    param_names = [p.name for p in report.sweepParameters]
+    assert "fee_rate" in param_names  # because VALUE_FLOW_MEV has feeRates
+
+
+def test_radcad_monte_carlo_runs():
+    report = scaffold_radcad_simulation(FINGERPRINT_MINIMAL, VALUE_FLOW_MEV, SCOPE_WITH_TVL)
+    assert report.monteCarloRuns == 5
+
+
+def test_radcad_to_dict():
+    report = scaffold_radcad_simulation(FINGERPRINT_MINIMAL, VALUE_FLOW_MEV, SCOPE_WITH_TVL)
+    d = report.to_dict()
+    assert "sweepParameters" in d
+
+
+def test_radcad_tvl_in_script(tmp_path):
+    report = scaffold_radcad_simulation(
+        FINGERPRINT_MINIMAL, VALUE_FLOW_MEV, SCOPE_WITH_TVL, output_dir=tmp_path
+    )
+    script = (tmp_path / "radcad_simulation" / "radcad_simulation.py").read_text()
+    # $10M should appear as 10000000 in the script
+    assert "10000000" in script
+
+
+# ── run_economic_modeling (orchestrator) ─────────────────────────────────────
+
+def test_orchestrator_type():
+    report = run_economic_modeling(
+        repo=Path("/tmp"),
+        exploit_prep=EXPLOIT_PREP_CANDIDATES,
+        value_flow=VALUE_FLOW_MEV,
+        fingerprint=FINGERPRINT_LENDING,
+        threat_model=THREAT_MODEL_GOV,
+        scope=SCOPE_WITH_TVL,
+    )
+    assert isinstance(report, EconomicModelingReport)
+
+
+def test_orchestrator_all_submodules():
+    report = run_economic_modeling(
+        repo=Path("/tmp"),
+        exploit_prep=EXPLOIT_PREP_CANDIDATES,
+        value_flow=VALUE_FLOW_MEV,
+        fingerprint=FINGERPRINT_LENDING,
+        threat_model=THREAT_MODEL_GOV,
+        scope=SCOPE_WITH_TVL,
+    )
+    assert isinstance(report.attackProfitability, AttackProfitabilityReport)
+    assert isinstance(report.liquidationCascade, LiquidationCascadeReport)
+    assert isinstance(report.governanceAttackCost, GovernanceAttackCostReport)
+    assert isinstance(report.mevExtraction, MevExtractionReport)
+    assert isinstance(report.tokenEmission, TokenEmissionReport)
+    assert isinstance(report.ercProperties, ErcPropertiesReport)
+    assert isinstance(report.radCadSimulation, RadCadSimulationReport)
+
+
+def test_orchestrator_to_dict():
+    report = run_economic_modeling(
+        repo=Path("/tmp"),
+        exploit_prep=EXPLOIT_PREP_CANDIDATES,
+        value_flow=VALUE_FLOW_MEV,
+        fingerprint=FINGERPRINT_LENDING,
+        threat_model=THREAT_MODEL_GOV,
+        scope=SCOPE_WITH_TVL,
+    )
+    d = report.to_dict()
+    for key in (
+        "attackProfitability",
+        "liquidationCascade",
+        "governanceAttackCost",
+        "mevExtraction",
+        "tokenEmission",
+        "ercProperties",
+        "radCadSimulation",
+    ):
+        assert key in d
+
+
+def test_orchestrator_with_output_dir(tmp_path):
+    report = run_economic_modeling(
+        repo=tmp_path,
+        exploit_prep=EXPLOIT_PREP_CANDIDATES,
+        value_flow=VALUE_FLOW_MEV,
+        fingerprint=FINGERPRINT_LENDING,
+        threat_model=THREAT_MODEL_GOV,
+        scope=SCOPE_WITH_TVL,
+        output_dir=tmp_path,
+    )
+    # radCAD script should be written
+    assert (tmp_path / "radcad_simulation" / "radcad_simulation.py").exists()
+    # ERC harnesses should be written
+    assert (tmp_path / "erc_property_harnesses").exists()
+
+
+def test_orchestrator_empty_inputs():
+    report = run_economic_modeling(
+        repo=Path("/tmp"),
+        exploit_prep={},
+        value_flow={},
+        fingerprint={},
+        threat_model={},
+        scope={},
+    )
+    assert isinstance(report, EconomicModelingReport)
+    assert report.attackProfitability.results == []
+    assert report.mevExtraction.sandwichOpportunities == []

@@ -4,11 +4,16 @@ Phase 4B — Semi-Automated Review
 Tool-assisted analysis producing structured output requiring auditor triage:
   4B.1 — Accounting Equation Extraction   (rg + slither-prop)
   4B.2 — Differential Review Prep         (diff + diffusc scaffold)
-  4B.3 — MEV Surface Detection            (rg + semgrep)
+  4B.3 — MEV Surface Detection            (rg + semgrep; N/A for Soroban)
   4B.4 — Coverage-Gap Aggregation          (data aggregation)
-  4B.5 — Fuzz Scaffold Generation          (fuzz-utils, slither-prop)
+  4B.5 — Fuzz Scaffold Generation          (fuzz-utils, slither-prop /
+                                            proptest, cargo-fuzz for Soroban)
   4B.6 — Attack Checklist Generation       (12-objective × topRiskContracts)
   4B.7 — Off-Chain Actor Mapping           (rg)
+  4B.8 — Cross-Contract Accounting         (graph × accounting correlation)
+
+Soroban/Rust support: pass ``fingerprint={"framework": "soroban"}`` to
+``run_semi_automated_review`` to activate Rust-specific code paths.
 
 → writes ``review-workspace.json``
 """
@@ -23,12 +28,17 @@ from audit_core.models import (
     AccountingEquation,
     AccountingVar,
     AttackChecklistItem,
+    CallbackAccountingHazard,
     CoverageGapAgg,
+    CrossContractAccountingFlow,
+    CrossContractAccountingReport,
+    CrossContractInvariantLink,
     DiffTarget,
     FuzzScaffold,
     MevSurface,
     OffChainActorEntry,
     ReviewWorkspace,
+    TokenFlowEdge,
 )
 from audit_core.runner import log, save_raw, which
 
@@ -54,6 +64,15 @@ def _sol_files(dirs: list[Path]) -> list[Path]:
     for d in dirs:
         files.extend(sorted(d.rglob("*.sol")))
     return files
+
+
+def _rs_source_files(repo: Path) -> list[Path]:
+    """Return non-test .rs files under the repo."""
+    return sorted(
+        p for p in repo.rglob("*.rs")
+        if "target" not in p.parts
+        and not any(seg in p.parts for seg in ("tests", "test"))
+    )
 
 
 # ── 4B.1  Accounting Equation Extraction ────────────────────────────────
@@ -114,8 +133,22 @@ def extract_accounting_equations(
     repo: Path,
     value_flow: dict | None = None,
     invariants: dict | None = None,
+    fingerprint: dict | None = None,
 ) -> list[AccountingEquation]:
-    """4B.1 — Find accounting-related state variables and flag rounding."""
+    """4B.1 — Find accounting-related variables and flag rounding.
+
+    For Soroban repos scans ``.rs`` files for ``i128``/``u128`` amount
+    variables, ``token::Client`` interactions, and arithmetic operations.
+    For EVM repos scans ``.sol`` files.
+    """
+    fp = fingerprint or {}
+    is_soroban = (fp.get("framework") or "").lower() == "soroban"
+
+    if is_soroban:
+        equations = _extract_rs_accounting(repo, value_flow, invariants)
+        _log(f"extracted accounting equations from {len(equations)} Soroban crates")
+        return equations
+
     dirs = _sol_dirs(repo)
     per_contract: dict[str, AccountingEquation] = {}
 
@@ -195,6 +228,93 @@ def _classify_accounting_role(name: str) -> str:
     return mapping.get(name, "")
 
 
+# Rust/Soroban accounting keyword patterns
+_RS_ACCOUNTING_RE = re.compile(
+    r"\b(total_supply|total_assets|balance|amount|shares|tokens"
+    r"|total_balance|reserve|deposit|withdraw|fee|reward)\b",
+)
+_RS_ROUNDING_RE = re.compile(r"/\s*[a-zA-Z0-9_]+\s*[;\)]")
+_RS_SHARE_EQ_RE = re.compile(
+    r"((?:total_supply|total_assets|balance|shares)\b[^;]*(?:\*|/)[^;]*"
+    r"(?:total_supply|total_assets|balance|shares)\b)",
+)
+
+
+def _extract_rs_accounting(
+    repo: Path,
+    value_flow: dict | None = None,
+    invariants: dict | None = None,
+) -> list[AccountingEquation]:
+    """Scan Rust sources for token/share accounting variables."""
+    per_crate: dict[str, AccountingEquation] = {}
+
+    for rs in _rs_source_files(repo):
+        try:
+            text = rs.read_text(errors="replace")
+        except OSError:
+            continue
+        try:
+            rel = str(rs.relative_to(repo))
+        except ValueError:
+            rel = rs.name
+
+        # Use crate name from directory structure
+        parts = rs.parts
+        crate_name = parts[-2] if len(parts) >= 2 else rs.stem
+
+        acct_hits: list[AccountingVar] = []
+        rounding_hits: list[str] = []
+        share_equations: list[str] = []
+
+        for i, line in enumerate(text.splitlines(), 1):
+            if _RS_ACCOUNTING_RE.search(line):
+                m = _RS_ACCOUNTING_RE.search(line)
+                name = m.group(1) if m else ""
+                # Determine type from i128/u128 annotations
+                var_type = "i128" if "i128" in line else ("u128" if "u128" in line else "")
+                acct_hits.append(AccountingVar(
+                    contract=crate_name,
+                    name=name,
+                    varType=var_type,
+                    role=_classify_rs_accounting_role(name),
+                ))
+            if _RS_ROUNDING_RE.search(line) and "/=" not in line and not line.strip().startswith("//"):
+                rounding_hits.append(f"{rel}:{i}: {line.strip()}")
+            seq = _RS_SHARE_EQ_RE.search(line)
+            if seq:
+                share_equations.append(seq.group(1).strip())
+
+        if acct_hits or rounding_hits:
+            eq = per_crate.setdefault(
+                crate_name,
+                AccountingEquation(contract=crate_name),
+            )
+            eq.variables.extend(acct_hits)
+            eq.suspiciousRounding.extend(rounding_hits)
+            if share_equations and not eq.shareEquation:
+                eq.shareEquation = share_equations[0]
+
+    return list(per_crate.values())
+
+
+def _classify_rs_accounting_role(name: str) -> str:
+    mapping = {
+        "total_supply": "totalSupply",
+        "total_assets": "totalAssets",
+        "balance": "balance",
+        "amount": "balance",
+        "shares": "sharePrice",
+        "tokens": "balance",
+        "total_balance": "totalAssets",
+        "reserve": "totalAssets",
+        "deposit": "balance",
+        "withdraw": "balance",
+        "fee": "fee-reward",
+        "reward": "fee-reward",
+    }
+    return mapping.get(name, "")
+
+
 # ── 4B.2  Differential Review Prep ──────────────────────────────────────
 
 
@@ -253,8 +373,19 @@ _SLIPPAGE_RE = re.compile(
 def detect_mev_surfaces(
     repo: Path,
     review_prep: dict | None = None,
+    fingerprint: dict | None = None,
 ) -> list[MevSurface]:
-    """4B.3 — Find value-changing functions missing slippage/deadline."""
+    """4B.3 — Find value-changing functions missing slippage/deadline.
+
+    MEV (miner/validator-extracted value) is an EVM-specific concern.
+    For Soroban repos this function always returns an empty list — there
+    is no mempool or front-running surface on Stellar.
+    """
+    fp = fingerprint or {}
+    if (fp.get("framework") or "").lower() == "soroban":
+        _log("MEV surface detection skipped (Soroban — no mempool)")
+        return []
+
     dirs = _sol_dirs(repo)
     surfaces: list[MevSurface] = []
 
@@ -309,25 +440,63 @@ def aggregate_coverage_gaps(
     attack_surface: dict | None = None,
     review_prep: dict | None = None,
     coverage_analysis: dict | None = None,
+    phase3_synthesis: dict | None = None,
 ) -> CoverageGapAgg:
-    """4B.4 — Aggregate blind spots from all prior phases."""
+    """4B.4 — Aggregate blind spots from all prior phases.
+
+    When *phase3_synthesis* is provided it is preferred over raw *triage*:
+    - ``unresolvedSuspicious`` is populated from synthesis priority-queue
+      entries that received no boost (i.e. no confirmed lead backing).
+    - ``untestedRiskClusters`` is populated from synthesis
+      ``uncoveredRiskClusters`` (already cross-referenced) rather than
+      the raw threat-model cluster list.
+    - ``synthesisBlindSpots`` is populated from ``uncoveredRiskClusters``
+      and ``unvalidatedHypotheses`` (audit dead zones).
+    """
     gaps = CoverageGapAgg()
 
-    # Unresolved suspicious items from Phase 3 (sorted by confidence desc)
-    suspicious = list((triage or {}).get("suspicious", []))
-    suspicious.sort(key=lambda x: x.get("confidence", 0) if isinstance(x, dict) else 0, reverse=True)
-    for item in suspicious:
-        label = item.get("title", item.get("detector", str(item)))
-        if isinstance(label, str):
-            cat = item.get("category", "")
-            if cat:
-                label = f"{label} [{cat}]"
-            gaps.unresolvedSuspicious.append(label)
+    syn = phase3_synthesis or {}
 
-    # Risk clusters with no matching findings
-    for cluster in (threat_model or {}).get("riskClusters", []):
-        name = cluster.get("name", str(cluster)) if isinstance(cluster, dict) else str(cluster)
-        gaps.untestedRiskClusters.append(name)
+    if syn:
+        # Unresolved: priority-queue entries with no confirmed-lead boost
+        for entry in syn.get("reviewPriorityQueue", []):
+            if not entry.get("boostReasons"):
+                ep = entry.get("entryPoint", "")
+                ac = entry.get("accessControl", "")
+                label = f"{ep} [{ac}]" if ac else ep
+                if label:
+                    gaps.unresolvedSuspicious.append(label)
+
+        # Untested clusters: synthesis already filtered to zero-coverage ones
+        for name in syn.get("uncoveredRiskClusters", []):
+            if isinstance(name, str) and name:
+                gaps.untestedRiskClusters.append(name)
+
+        # Synthesis blind spots = uncovered clusters + unvalidated hypotheses
+        seen_blindspots: set[str] = set(gaps.untestedRiskClusters)
+        for hypo in syn.get("unvalidatedHypotheses", []):
+            if not isinstance(hypo, dict):
+                continue
+            rc = hypo.get("riskCluster", "") or hypo.get("hypothesis", "")
+            if rc and rc not in seen_blindspots:
+                seen_blindspots.add(rc)
+                gaps.synthesisBlindSpots.append(rc)
+    else:
+        # Fallback: raw triage
+        suspicious = list((triage or {}).get("suspicious", []))
+        suspicious.sort(key=lambda x: x.get("confidence", 0) if isinstance(x, dict) else 0, reverse=True)
+        for item in suspicious:
+            label = item.get("title", item.get("detector", str(item)))
+            if isinstance(label, str):
+                cat = item.get("category", "")
+                if cat:
+                    label = f"{label} [{cat}]"
+                gaps.unresolvedSuspicious.append(label)
+
+        # Risk clusters with no matching findings
+        for cluster in (threat_model or {}).get("riskClusters", []):
+            name = cluster.get("name", str(cluster)) if isinstance(cluster, dict) else str(cluster)
+            gaps.untestedRiskClusters.append(name)
 
     # Zero-coverage functions from Phase 3.3
     for fn in (coverage_analysis or {}).get("zeroCoverageFunctions", []):
@@ -363,21 +532,50 @@ def generate_fuzz_scaffolds(
     invariants: dict | None = None,
     *,
     skip_tools: bool = False,
+    fingerprint: dict | None = None,
 ) -> list[FuzzScaffold]:
-    """4B.5 — Generate fuzz harness scaffolds from invariants."""
+    """4B.5 — Generate fuzz harness scaffolds from invariants.
+
+    For Soroban repos emits ``proptest`` and ``cargo-fuzz`` scaffolds
+    targeting public ``pub fn`` entry points.  For EVM repos uses
+    ``slither-prop`` if available.
+    """
+    fp = fingerprint or {}
+    is_soroban = (fp.get("framework") or "").lower() == "soroban"
     scaffolds: list[FuzzScaffold] = []
 
-    if not skip_tools and which("slither"):
-        dirs = _sol_dirs(repo)
-        for d in dirs:
-            for sol in sorted(d.rglob("*.sol")):
-                contract_name = sol.stem
+    if is_soroban:
+        # Emit one scaffold per Rust crate containing pub fn entry points
+        fn_re = re.compile(r"pub(?:\s+\w+)?\s+fn\s+(\w+)\s*\(")
+        crates_seen: set[str] = set()
+        for rs in _rs_source_files(repo):
+            try:
+                text = rs.read_text(errors="replace")
+            except OSError:
+                continue
+            parts = rs.parts
+            crate_name = parts[-2] if len(parts) >= 2 else rs.stem
+            if crate_name in crates_seen:
+                continue
+            if fn_re.search(text):
+                crates_seen.add(crate_name)
+                tool = "cargo-fuzz" if which("cargo-fuzz") else "proptest"
                 scaffolds.append(FuzzScaffold(
-                    contract=contract_name,
-                    tool="slither-prop",
+                    contract=crate_name,
+                    tool=tool,
                 ))
+    else:
+        if not skip_tools and which("slither"):
+            dirs = _sol_dirs(repo)
+            for d in dirs:
+                for sol in sorted(d.rglob("*.sol")):
+                    contract_name = sol.stem
+                    scaffolds.append(FuzzScaffold(
+                        contract=contract_name,
+                        tool="slither-prop",
+                    ))
 
-    # Map invariants to their matching contracts
+    # Map invariants to their matching contracts/crates
     for category in ("accounting", "authorization", "lifecycle", "economic"):
         for inv in (invariants or {}).get(category, []):
             if isinstance(inv, dict):
@@ -387,8 +585,6 @@ def generate_fuzz_scaffolds(
                 if inv_id:
                     for sc in scaffolds:
                         sc_name = sc.contract.lower()
-                        # Match if contract name appears in invariant description,
-                        # related list, or invariant id
                         if (
                             sc_name in inv_desc
                             or sc_name in inv_id.lower()
@@ -441,8 +637,21 @@ def _infer_relevant_objectives(
     contract_name: str,
     threat_model: dict | None,
     triage: dict | None,
+    phase3_synthesis: dict | None = None,
 ) -> set[int]:
-    """Return the set of objective numbers relevant to *contract_name*."""
+    """Return the set of objective numbers relevant to *contract_name*.
+
+    When *phase3_synthesis* is provided it is used instead of raw *triage*
+    to source per-contract findings and category signals:
+    - ``custodyLeadCrossRef`` replaces ``triage.confirmedLeads`` — each
+      finding's detector name and reason text are scanned for category
+      keywords.
+    - ``reviewPriorityQueue`` entries whose ``entryPoint`` matches the
+      contract name contribute via their ``accessControl`` and
+      ``boostReasons`` text.
+    - ``unvalidatedHypotheses`` whose ``riskCluster`` mentions the contract
+      flag objectives that have no tool coverage yet (dead zones).
+    """
     relevant: set[int] = set()
 
     # From threat-model risk clusters
@@ -472,29 +681,74 @@ def _infer_relevant_objectives(
             if cat_key in desc:
                 relevant.update(obj_set)
 
-    # From Phase 3 triage confirmed leads with DASP categories
-    for lead in (triage or {}).get("confirmedLeads", []):
-        if not isinstance(lead, dict):
-            continue
-        file_field = lead.get("file", "")
-        if contract_name.lower() not in file_field.lower():
-            continue
-        category = lead.get("category", "").lower()
-        for cat_key, obj_set in _CATEGORY_TO_OBJECTIVES.items():
-            if cat_key in category:
-                relevant.update(obj_set)
+    syn = phase3_synthesis or {}
 
-    # From Phase 3 suspicious items with categories
-    for item in (triage or {}).get("suspicious", []):
-        if not isinstance(item, dict):
-            continue
-        file_field = item.get("file", "")
-        if contract_name.lower() not in file_field.lower():
-            continue
-        category = item.get("category", "").lower()
-        for cat_key, obj_set in _CATEGORY_TO_OBJECTIVES.items():
-            if cat_key in category:
-                relevant.update(obj_set)
+    if syn:
+        cn_lower = contract_name.lower()
+
+        # From synthesis custodyLeadCrossRef — confirmed leads in custody files
+        for entry in syn.get("custodyLeadCrossRef", []):
+            if not isinstance(entry, dict):
+                continue
+            if cn_lower not in entry.get("file", "").lower():
+                continue
+            for finding in entry.get("findings", []):
+                text = (
+                    finding.get("detector", "") + " " +
+                    finding.get("reason", "")
+                ).lower()
+                for cat_key, obj_set in _CATEGORY_TO_OBJECTIVES.items():
+                    if cat_key in text:
+                        relevant.update(obj_set)
+
+        # From synthesis reviewPriorityQueue — entry points for this contract
+        for entry in syn.get("reviewPriorityQueue", []):
+            ep = entry.get("entryPoint", "").lower()
+            # entryPoint may be "Contract.function" or a file path
+            if cn_lower not in ep:
+                continue
+            text = (
+                entry.get("accessControl", "") + " " +
+                " ".join(entry.get("boostReasons", []))
+            ).lower()
+            for cat_key, obj_set in _CATEGORY_TO_OBJECTIVES.items():
+                if cat_key in text:
+                    relevant.update(obj_set)
+
+        # From synthesis unvalidatedHypotheses — dead zones mentioning contract
+        for hypo in syn.get("unvalidatedHypotheses", []):
+            if not isinstance(hypo, dict):
+                continue
+            rc = (hypo.get("riskCluster", "") + " " + hypo.get("hypothesis", "")).lower()
+            if cn_lower not in rc:
+                continue
+            for cat_key, obj_set in _CATEGORY_TO_OBJECTIVES.items():
+                if cat_key in rc:
+                    relevant.update(obj_set)
+    else:
+        # Fallback: raw triage confirmed leads with DASP categories
+        for lead in (triage or {}).get("confirmedLeads", []):
+            if not isinstance(lead, dict):
+                continue
+            file_field = lead.get("file", "")
+            if contract_name.lower() not in file_field.lower():
+                continue
+            category = lead.get("category", "").lower()
+            for cat_key, obj_set in _CATEGORY_TO_OBJECTIVES.items():
+                if cat_key in category:
+                    relevant.update(obj_set)
+
+        # From Phase 3 suspicious items with categories
+        for item in (triage or {}).get("suspicious", []):
+            if not isinstance(item, dict):
+                continue
+            file_field = item.get("file", "")
+            if contract_name.lower() not in file_field.lower():
+                continue
+            category = item.get("category", "").lower()
+            for cat_key, obj_set in _CATEGORY_TO_OBJECTIVES.items():
+                if cat_key in category:
+                    relevant.update(obj_set)
 
     return relevant
 
@@ -504,14 +758,27 @@ def generate_attack_checklist(
     threat_model: dict | None = None,
     target_profile: dict | None = None,
     triage: dict | None = None,
+    phase3_synthesis: dict | None = None,
 ) -> list[AttackChecklistItem]:
-    """4B.6 — Generate 12-objective × topRiskContracts checklist."""
-    top_contracts = (attack_surface or {}).get("topRiskContracts", [])
+    """4B.6 — Generate 12-objective × topRiskContracts checklist.
+
+    When *phase3_synthesis* is provided ``_infer_relevant_objectives`` reads
+    synthesis signals (custodyLeadCrossRef, reviewPriorityQueue,
+    unvalidatedHypotheses) instead of raw triage leads.
+    """
+    _atk = attack_surface or {}
+    top_contracts = _atk.get("topRiskContracts") or _atk.get("attackSurface") or []
     checklist: list[AttackChecklistItem] = []
 
     for contract in top_contracts:
-        name = contract.get("name", str(contract)) if isinstance(contract, dict) else str(contract)
-        relevant_objs = _infer_relevant_objectives(name, threat_model, triage)
+        # Support both {name:...} and {target:...} shapes
+        if isinstance(contract, dict):
+            name = contract.get("name") or contract.get("target") or str(contract)
+        else:
+            name = str(contract)
+        relevant_objs = _infer_relevant_objectives(
+            name, threat_model, triage, phase3_synthesis=phase3_synthesis,
+        )
         for obj_num, obj_label in _OBJECTIVES:
             checklist.append(AttackChecklistItem(
                 contract=name,
@@ -536,6 +803,16 @@ _OFFCHAIN_PATTERNS: list[tuple[str, str]] = [
     (r"\bautomation\b|\bautomate\b", "keeper"),
 ]
 
+# Soroban-specific off-chain role patterns (added to EVM patterns for .rs scans)
+_RS_OFFCHAIN_PATTERNS: list[tuple[str, str]] = [
+    (r"\boracle\b", "oracle-updater"),
+    (r"\bsequencer\b", "sequencer"),
+    (r"\brelayer\b|\bbridge\b", "relayer"),
+    (r"\badmin\b|\bowner\b|\bauthority\b", "admin"),
+    (r"\bkeeper\b|\bautomation\b", "keeper"),
+    (r"\bwatcher\b|\bguardian\b", "watcher"),
+]
+
 # Default trust assumptions per off-chain role.  These are conservative —
 # an auditor can override them during 4C review.
 _DEFAULT_TRUST: dict[str, str] = {
@@ -544,17 +821,54 @@ _DEFAULT_TRUST: dict[str, str] = {
     "signer": "semi-trusted; assume key compromise is possible",
     "oracle-updater": "trusted for liveness, untrusted for value; validate bounds on-chain",
     "backend": "untrusted; all backend inputs must be verifiable on-chain",
+    "sequencer": "trusted for ordering; validate inclusion proofs on-chain",
+    "admin": "semi-trusted; require_auth must gate all admin entry points",
+    "watcher": "untrusted observer; any on-chain reaction must be self-contained",
 }
 
 
 def map_offchain_actors(
     repo: Path,
     actors: dict | None = None,
+    fingerprint: dict | None = None,
 ) -> list[OffChainActorEntry]:
-    """4B.7 — Extract keeper/signer/relayer/oracle patterns from source."""
-    dirs = _sol_dirs(repo)
+    """4B.7 — Extract keeper/signer/relayer/oracle patterns from source.
+
+    For Soroban repos scans ``.rs`` files using Soroban-specific role
+    patterns.  For EVM repos scans ``.sol`` files.
+    """
+    fp = fingerprint or {}
+    is_soroban = (fp.get("framework") or "").lower() == "soroban"
+
     entries: list[OffChainActorEntry] = []
-    compiled = [(re.compile(p, re.IGNORECASE), role) for p, role in _OFFCHAIN_PATTERNS]
+
+    if is_soroban:
+        compiled = [(re.compile(p, re.IGNORECASE), role) for p, role in _RS_OFFCHAIN_PATTERNS]
+        for rs in _rs_source_files(repo):
+            try:
+                text = rs.read_text(errors="replace")
+            except OSError:
+                continue
+            try:
+                rel = str(rs.relative_to(repo))
+            except ValueError:
+                rel = rs.name
+            for i, line in enumerate(text.splitlines(), 1):
+                for regex, role in compiled:
+                    if regex.search(line):
+                        entries.append(OffChainActorEntry(
+                            role=role,
+                            file=rel,
+                            line=i,
+                            pattern=line.strip(),
+                            trustAssumption=_DEFAULT_TRUST.get(role, ""),
+                        ))
+                        break
+        _log(f"found {len(entries)} off-chain actor references (Soroban)")
+        return entries
+
+    dirs = _sol_dirs(repo)
+    compiled_sol = [(re.compile(p, re.IGNORECASE), role) for p, role in _OFFCHAIN_PATTERNS]
 
     for sol in _sol_files(dirs):
         try:
@@ -567,7 +881,7 @@ def map_offchain_actors(
             rel = sol.name
 
         for i, line in enumerate(text.splitlines(), 1):
-            for regex, role in compiled:
+            for regex, role in compiled_sol:
                 if regex.search(line):
                     entries.append(OffChainActorEntry(
                         role=role,
@@ -580,6 +894,512 @@ def map_offchain_actors(
 
     _log(f"found {len(entries)} off-chain actor references")
     return entries
+
+
+# ── 4B.8  Cross-Contract Accounting ─────────────────────────────────────
+
+_TRANSFER_RE = re.compile(
+    r"\b(transfer|transferFrom|safeTransfer|safeTransferFrom)\s*\(",
+    re.IGNORECASE,
+)
+_MINT_BURN_RE = re.compile(r"\b(mint|burn|_mint|_burn)\s*\(", re.IGNORECASE)
+_CALLBACK_RE = re.compile(
+    r"\b(onFlashLoan|onERC721Received|tokensReceived|uniswapV3.*Callback|"
+    r"pancakeV3.*Callback|fallback|receive)\b",
+    re.IGNORECASE,
+)
+_SOROBAN_TRANSFER_RE = re.compile(
+    r"(token::Client|StellarAssetClient).*\.(transfer|mint|burn|invoke_contract)"
+    r"|\.(?:transfer|mint|burn)\s*\(",
+)
+
+# Accounting variable names that indicate cross-contract invariant relationships
+_INVARIANT_PAIRS = [
+    ("totalAssets", "balanceOf", "must-not-exceed"),
+    ("totalSupply", "totalAssets", "derived-from"),
+    ("totalAssets", "totalAssets", "must-equal"),
+    ("totalSupply", "totalSupply", "must-equal"),
+    ("balance", "total_supply", "must-not-exceed"),
+    ("total_assets", "balance", "must-not-exceed"),
+]
+
+
+def _scan_file_for_transfers(
+    fpath: Path,
+    repo: Path,
+    is_soroban: bool,
+) -> list[TokenFlowEdge]:
+    """Scan a single source file for token transfer sites."""
+    try:
+        text = fpath.read_text(errors="replace")
+    except OSError:
+        return []
+
+    try:
+        rel = str(fpath.relative_to(repo))
+    except ValueError:
+        rel = fpath.name
+
+    contract = fpath.stem
+    edges: list[TokenFlowEdge] = []
+
+    for i, line in enumerate(text.splitlines(), 1):
+        if is_soroban:
+            m = _SOROBAN_TRANSFER_RE.search(line)
+            if m:
+                # group(2) from first alternative, or extract from method call
+                ttype = m.group(2) if m.group(2) else ""
+                if not ttype:
+                    for t in ("transfer", "mint", "burn"):
+                        if f".{t}" in line:
+                            ttype = t
+                            break
+                edges.append(TokenFlowEdge(
+                    contract=contract,
+                    function="",
+                    transferType=ttype,
+                    amountTracked="amount" in line.lower(),
+                    file=rel,
+                    line=i,
+                ))
+            continue
+
+        mt = _TRANSFER_RE.search(line)
+        if mt:
+            edges.append(TokenFlowEdge(
+                contract=contract,
+                function="",
+                transferType=mt.group(1),
+                amountTracked="amount" in line.lower() or "value" in line.lower(),
+                file=rel,
+                line=i,
+            ))
+        mm = _MINT_BURN_RE.search(line)
+        if mm:
+            edges.append(TokenFlowEdge(
+                contract=contract,
+                function="",
+                transferType=mm.group(1).lstrip("_"),
+                amountTracked="amount" in line.lower(),
+                file=rel,
+                line=i,
+            ))
+
+    return edges
+
+
+def _contract_files(repo: Path, contract_name: str, is_soroban: bool) -> list[Path]:
+    """Find source files matching a contract name."""
+    ext = "*.rs" if is_soroban else "*.sol"
+    lc = contract_name.lower()
+    results: list[Path] = []
+    for p in repo.rglob(ext):
+        if is_soroban and "target" in p.parts:
+            continue
+        if p.stem.lower() == lc or lc in p.stem.lower():
+            results.append(p)
+    return results
+
+
+def _pass1_token_flow_conservation(
+    repo: Path,
+    chains: list[dict],
+    is_soroban: bool,
+) -> list[CrossContractAccountingFlow]:
+    """Pass 1: Check token flow conservation across cross-contract chains."""
+    flows: list[CrossContractAccountingFlow] = []
+
+    for chain in chains:
+        path = chain.get("path", [])
+        contracts = chain.get("contractsCrossed", [])
+        if len(contracts) < 2:
+            continue
+
+        all_edges: list[TokenFlowEdge] = []
+        contracts_with_transfers: set[str] = set()
+
+        for cname in contracts:
+            for fpath in _contract_files(repo, cname, is_soroban):
+                edges = _scan_file_for_transfers(fpath, repo, is_soroban)
+                all_edges.extend(edges)
+                if edges:
+                    contracts_with_transfers.add(cname)
+
+        # Determine conservation status
+        has_mint = any(e.transferType in ("mint", "burn") for e in all_edges)
+        has_transfer = any(
+            e.transferType in ("transfer", "transferFrom", "safeTransfer", "safeTransferFrom")
+            for e in all_edges
+        )
+        untracked = any(not e.amountTracked for e in all_edges)
+
+        if not all_edges:
+            status = "unverified"
+            risk = "low"
+            note = "No token transfer sites found in chain"
+        elif contracts_with_transfers != set(contracts) and len(contracts) > 1:
+            status = "suspicious"
+            risk = "high"
+            note = (
+                f"Transfer at {contracts_with_transfers} but not all "
+                f"contracts ({set(contracts) - contracts_with_transfers})"
+            )
+        elif has_mint and has_transfer and untracked:
+            status = "suspicious"
+            risk = "medium"
+            note = "Mint/burn with transfers and untracked amounts"
+        elif untracked:
+            status = "suspicious"
+            risk = "medium"
+            note = "Untracked amounts in cross-contract transfers"
+        else:
+            status = "verified"
+            risk = "low"
+            note = ""
+
+        flows.append(CrossContractAccountingFlow(
+            chain=path,
+            contracts=contracts,
+            tokenTransfers=all_edges,
+            conservationStatus=status,
+            risk=risk,
+            note=note,
+        ))
+
+    return flows
+
+
+def _pass2_fee_propagation(
+    flows: list[CrossContractAccountingFlow],
+    equations: list[AccountingEquation],
+) -> list[str]:
+    """Pass 2: Detect fee stacking and fee-truncation across chains."""
+    risks: list[str] = []
+
+    # Build per-contract fee-variable index
+    contract_fees: dict[str, list[str]] = {}
+    for eq in equations:
+        for v in eq.variables:
+            if v.role == "fee-reward":
+                contract_fees.setdefault(eq.contract, []).append(v.name)
+
+    for flow in flows:
+        fee_contracts = [c for c in flow.contracts if c in contract_fees]
+        if len(fee_contracts) >= 2:
+            risks.append(
+                f"fee-stacking: {fee_contracts} independently take fees on chain "
+                f"{' → '.join(flow.contracts)}"
+            )
+            flow.feePoints = [
+                f"{c}: {', '.join(contract_fees[c])}" for c in fee_contracts
+            ]
+            if flow.risk == "low":
+                flow.risk = "medium"
+
+        # Fee + rounding at same contract
+        contract_rounding: dict[str, list[str]] = {}
+        for eq in equations:
+            if eq.suspiciousRounding:
+                contract_rounding[eq.contract] = eq.suspiciousRounding
+
+        for c in fee_contracts:
+            if c in contract_rounding:
+                risks.append(
+                    f"fee-truncation: {c} takes fee and has rounding "
+                    f"({len(contract_rounding[c])} sites)"
+                )
+
+    return risks
+
+
+def _pass3_rounding_propagation(
+    flows: list[CrossContractAccountingFlow],
+    equations: list[AccountingEquation],
+) -> list[str]:
+    """Pass 3: Detect compounding rounding across chains."""
+    risks: list[str] = []
+
+    contract_rounding: dict[str, list[str]] = {}
+    for eq in equations:
+        if eq.suspiciousRounding:
+            contract_rounding[eq.contract] = eq.suspiciousRounding
+
+    for flow in flows:
+        rounding_contracts = [c for c in flow.contracts if c in contract_rounding]
+        if len(rounding_contracts) >= 2:
+            risks.append(
+                f"compounding-rounding: {rounding_contracts} both have rounding "
+                f"on chain {' → '.join(flow.contracts)}"
+            )
+            flow.roundingSites = [
+                f"{c}: {len(contract_rounding[c])} sites" for c in rounding_contracts
+            ]
+            if flow.risk == "low":
+                flow.risk = "medium"
+
+    return risks
+
+
+def _pass4_invariant_linking(
+    equations: list[AccountingEquation],
+    chains: list[dict],
+) -> list[CrossContractInvariantLink]:
+    """Pass 4: Link cross-contract accounting invariants."""
+    links: list[CrossContractInvariantLink] = []
+
+    # Build per-contract variable name → role index
+    contract_vars: dict[str, dict[str, str]] = {}
+    for eq in equations:
+        for v in eq.variables:
+            contract_vars.setdefault(eq.contract, {})[v.name] = v.role
+
+    # Extract all contract pairs from chains
+    chain_pairs: set[tuple[str, str]] = set()
+    for chain in chains:
+        contracts = chain.get("contractsCrossed", [])
+        for i in range(len(contracts)):
+            for j in range(i + 1, len(contracts)):
+                chain_pairs.add((contracts[i], contracts[j]))
+
+    for ca, cb in chain_pairs:
+        vars_a = contract_vars.get(ca, {})
+        vars_b = contract_vars.get(cb, {})
+        if not vars_a or not vars_b:
+            continue
+
+        for va, role_a in vars_a.items():
+            for vb, role_b in vars_b.items():
+                for pa, pb, rel in _INVARIANT_PAIRS:
+                    if (
+                        (pa.lower() in va.lower() or pa == role_a)
+                        and (pb.lower() in vb.lower() or pb == role_b)
+                        and ca != cb
+                    ):
+                        links.append(CrossContractInvariantLink(
+                            contractA=ca,
+                            contractB=cb,
+                            variableA=va,
+                            variableB=vb,
+                            relationship=rel,
+                            verified=False,
+                            note=f"auto-detected from {role_a} ↔ {role_b}",
+                        ))
+
+    # Deduplicate by (contractA, contractB, variableA, variableB)
+    seen: set[tuple[str, str, str, str]] = set()
+    unique: list[CrossContractInvariantLink] = []
+    for link in links:
+        key = (link.contractA, link.contractB, link.variableA, link.variableB)
+        if key not in seen:
+            seen.add(key)
+            unique.append(link)
+
+    return unique
+
+
+def _pass5_callback_hazards(
+    repo: Path,
+    chains: list[dict],
+    equations: list[AccountingEquation],
+    is_soroban: bool,
+) -> list[CallbackAccountingHazard]:
+    """Pass 5: Detect callback accounting hazards in cross-contract chains."""
+    hazards: list[CallbackAccountingHazard] = []
+
+    # Collect accounting variable names per contract
+    contract_acct_vars: dict[str, list[str]] = {}
+    for eq in equations:
+        for v in eq.variables:
+            contract_acct_vars.setdefault(eq.contract, []).append(v.name)
+
+    for chain in chains:
+        path = chain.get("path", [])
+        contracts = chain.get("contractsCrossed", [])
+        has_callback = chain.get("hasCallback", False)
+
+        if len(contracts) < 2:
+            continue
+
+        # Check each contract in the chain for callback patterns
+        for cname in contracts:
+            acct_vars = contract_acct_vars.get(cname, [])
+            if not acct_vars:
+                continue
+
+            for fpath in _contract_files(repo, cname, is_soroban):
+                try:
+                    text = fpath.read_text(errors="replace")
+                except OSError:
+                    continue
+
+                has_cb = bool(_CALLBACK_RE.search(text))
+                if has_callback or has_cb:
+                    for var in acct_vars:
+                        if var in text:
+                            hazards.append(CallbackAccountingHazard(
+                                chain=path,
+                                callbackPoint=cname,
+                                staleVariable=var,
+                                contract=cname,
+                                risk="high" if has_callback else "medium",
+                                note=(
+                                    f"Accounting var '{var}' read in contract with "
+                                    f"callback pattern; may be stale during re-entry"
+                                ),
+                            ))
+
+    return hazards
+
+
+def _pass6_cross_chain_message_accounting(
+    flows: list[CrossContractAccountingFlow],
+    equations: list[AccountingEquation],
+    code_scan: dict,
+) -> list[str]:
+    """Pass 6: Check cross-chain message endpoints for accounting coverage.
+
+    Uses code-scan data (``messagePatterns``, ``bugCandidates``) to:
+      a) Identify sender/receiver contracts and check if they appear in
+         accounting equations (missing coverage → risk).
+      b) Escalate flow risk when a flow contract has a scanner bug
+         (missing peer/nonce check, unsafe decode).
+    """
+    risks: list[str] = []
+    if not code_scan:
+        return risks
+
+    patterns = code_scan.get("messagePatterns", [])
+    bug_candidates = code_scan.get("bugCandidates", [])
+
+    # Build sets of sender/receiver contracts from code-scan
+    senders: set[str] = set()
+    receivers: set[str] = set()
+    for pat in patterns:
+        contract = pat.get("contract", "")
+        if not contract:
+            continue
+        p = pat.get("pattern", "")
+        if p == "send":
+            senders.add(contract)
+        elif p == "receive":
+            receivers.add(contract)
+
+    # Contracts with accounting equations
+    acct_contracts: set[str] = {eq.contract for eq in equations if eq.contract}
+
+    # (a) Sender/receiver without accounting coverage
+    msg_contracts = senders | receivers
+    uncovered = msg_contracts - acct_contracts
+    for c in sorted(uncovered):
+        role = []
+        if c in senders:
+            role.append("sender")
+        if c in receivers:
+            role.append("receiver")
+        risks.append(
+            f"cross-chain-{'/'.join(role)}-no-accounting: {c} handles "
+            f"cross-chain messages but has no accounting equation"
+        )
+
+    # (b) Bug candidates that affect flow contracts → escalate risk
+    bug_contracts: dict[str, list[str]] = {}
+    for bug in bug_candidates:
+        bc = bug.get("contract", "")
+        cat = bug.get("category", "")
+        if bc and cat:
+            bug_contracts.setdefault(bc, []).append(cat)
+
+    for flow in flows:
+        for c in flow.contracts:
+            if c in bug_contracts:
+                cats = bug_contracts[c]
+                risks.append(
+                    f"flow-with-scanner-bug: contract {c} on accounting flow "
+                    f"{' → '.join(flow.contracts)} has scanner findings: "
+                    f"{', '.join(cats)}"
+                )
+                if flow.risk == "low":
+                    flow.risk = "medium"
+                elif flow.risk == "medium":
+                    flow.risk = "high"
+
+    return risks
+
+
+def analyze_cross_contract_accounting(
+    repo: Path,
+    *,
+    graph_analysis: dict | None = None,
+    accounting_equations: list[AccountingEquation] | None = None,
+    value_flow: dict | None = None,
+    invariants: dict | None = None,
+    fingerprint: dict | None = None,
+    code_scan: dict | None = None,
+) -> CrossContractAccountingReport:
+    """4B.8 — Correlate cross-contract chains with accounting equations.
+
+    Six detection passes:
+      1. Token flow conservation across chain boundaries
+      2. Fee propagation / fee-stacking detection
+      3. Rounding propagation across chains
+      4. Cross-contract invariant linking
+      5. Callback accounting hazards
+      6. Cross-chain message endpoint accounting (when *code_scan* provided)
+    """
+    fp = fingerprint or {}
+    is_soroban = (fp.get("framework") or "").lower() == "soroban"
+
+    ga = graph_analysis or {}
+    # graph-analysis.json nests chains under callGraph; accept flat dict too
+    cg = ga.get("callGraph", {})
+    chains: list[dict] = cg.get("crossContractChains", [])
+    if not chains:
+        chains = ga.get("crossContractChains", [])
+    equations = accounting_equations or []
+
+    if not chains and not equations:
+        _log("no cross-contract chains or accounting equations — skipping 4B.8")
+        return CrossContractAccountingReport()
+
+    # Pass 1: Token flow conservation
+    flows = _pass1_token_flow_conservation(repo, chains, is_soroban)
+
+    # Pass 2: Fee propagation
+    fee_risks = _pass2_fee_propagation(flows, equations)
+
+    # Pass 3: Rounding propagation
+    rounding_risks = _pass3_rounding_propagation(flows, equations)
+
+    # Pass 4: Cross-contract invariant linking
+    inv_links = _pass4_invariant_linking(equations, chains)
+
+    # Pass 5: Callback accounting hazards
+    cb_hazards = _pass5_callback_hazards(repo, chains, equations, is_soroban)
+
+    # Pass 6: Cross-chain message endpoint accounting
+    cc_msg_risks = _pass6_cross_chain_message_accounting(
+        flows, equations, code_scan or {},
+    )
+
+    suspicious = sum(1 for f in flows if f.conservationStatus == "suspicious")
+
+    report = CrossContractAccountingReport(
+        flows=flows,
+        invariantLinks=inv_links,
+        callbackHazards=cb_hazards,
+        feePropagationRisks=fee_risks,
+        roundingPropagationRisks=rounding_risks,
+        crossChainMessageRisks=cc_msg_risks,
+        totalFlowsAnalyzed=len(flows),
+        suspiciousFlows=suspicious,
+    )
+
+    _log(
+        f"cross-contract accounting: {len(flows)} flows, "
+        f"{suspicious} suspicious, {len(inv_links)} invariant links, "
+        f"{len(cb_hazards)} callback hazards"
+    )
+    return report
 
 
 # ── orchestrator ────────────────────────────────────────────────────────
@@ -598,19 +1418,27 @@ def run_semi_automated_review(
     triage: dict | None = None,
     actors: dict | None = None,
     coverage_analysis: dict | None = None,
+    graph_analysis: dict | None = None,
     output_dir: Path | None = None,
     skip_tools: bool = False,
+    fingerprint: dict | None = None,
+    code_scan: dict | None = None,
+    phase3_synthesis: dict | None = None,
 ) -> ReviewWorkspace:
     """Phase 4B — Semi-Automated Review → ReviewWorkspace.
 
-    Runs seven tool-assisted modules before manual code review:
+    Runs eight tool-assisted modules before manual code review:
       4B.1 — Accounting Equation Extraction
       4B.2 — Differential Review Prep
-      4B.3 — MEV Surface Detection
+      4B.3 — MEV Surface Detection (skipped for Soroban — no mempool)
       4B.4 — Coverage-Gap Aggregation
       4B.5 — Fuzz Scaffold Generation
       4B.6 — Attack Checklist Generation
       4B.7 — Off-Chain Actor Mapping
+      4B.8 — Cross-Contract Accounting
+
+    Pass ``fingerprint={"framework": "soroban"}`` to activate Soroban paths
+    throughout all sub-modules.
     """
     _log("starting semi-automated review")
 
@@ -618,7 +1446,7 @@ def run_semi_automated_review(
 
     # 4B.1
     ws.accountingEquations = extract_accounting_equations(
-        repo, value_flow=value_flow, invariants=invariants,
+        repo, value_flow=value_flow, invariants=invariants, fingerprint=fingerprint,
     )
 
     # 4B.2
@@ -627,7 +1455,7 @@ def run_semi_automated_review(
     )
 
     # 4B.3
-    ws.mevSurfaces = detect_mev_surfaces(repo, review_prep=review_prep)
+    ws.mevSurfaces = detect_mev_surfaces(repo, review_prep=review_prep, fingerprint=fingerprint)
 
     # 4B.4
     ws.coverageGaps = aggregate_coverage_gaps(
@@ -636,11 +1464,12 @@ def run_semi_automated_review(
         attack_surface=attack_surface,
         review_prep=review_prep,
         coverage_analysis=coverage_analysis,
+        phase3_synthesis=phase3_synthesis,
     )
 
     # 4B.5
     ws.fuzzScaffolds = generate_fuzz_scaffolds(
-        repo, invariants=invariants, skip_tools=skip_tools,
+        repo, invariants=invariants, skip_tools=skip_tools, fingerprint=fingerprint,
     )
 
     # 4B.6
@@ -649,10 +1478,22 @@ def run_semi_automated_review(
         threat_model=threat_model,
         target_profile=target_profile,
         triage=triage,
+        phase3_synthesis=phase3_synthesis,
     )
 
     # 4B.7
-    ws.offChainActors = map_offchain_actors(repo, actors=actors)
+    ws.offChainActors = map_offchain_actors(repo, actors=actors, fingerprint=fingerprint)
+
+    # 4B.8
+    ws.crossContractAccounting = analyze_cross_contract_accounting(
+        repo,
+        graph_analysis=graph_analysis,
+        accounting_equations=ws.accountingEquations,
+        value_flow=value_flow,
+        invariants=invariants,
+        fingerprint=fingerprint,
+        code_scan=code_scan,
+    )
 
     if output_dir:
         save_raw(output_dir, "review-workspace", json.dumps(

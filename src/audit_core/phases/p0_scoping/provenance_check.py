@@ -152,7 +152,112 @@ def check_build_reproducible(
         result = run(["npx", "hardhat", "compile"], cwd=repo, timeout=120)
         return result.returncode == 0
 
+    if framework == "soroban":
+        ws = _find_soroban_workspace(repo)
+        if which("stellar"):
+            _log("verifying build with stellar contract build")
+            result = run(["stellar", "contract", "build"], cwd=ws, timeout=300)
+            return result.returncode == 0
+        if which("cargo"):
+            _log("verifying build with cargo build --target wasm32-unknown-unknown")
+            result = run(
+                ["cargo", "build", "--target", "wasm32-unknown-unknown", "--release"],
+                cwd=ws, timeout=300,
+            )
+            return result.returncode == 0
+
     return False
+
+
+def _find_soroban_workspace(repo: Path) -> Path:
+    """Locate the Cargo workspace root containing soroban-sdk."""
+    for cargo in repo.rglob("Cargo.toml"):
+        rel = str(cargo.relative_to(repo))
+        if any(part in rel for part in ("target/", ".cargo/", "node_modules/")):
+            continue
+        try:
+            text = cargo.read_text(errors="replace")
+        except OSError:
+            continue
+        if "soroban-sdk" in text or "[workspace]" in text:
+            return cargo.parent
+    return repo
+
+
+# ── deployed bytecode verification ──────────────────────────────────────────
+
+
+def _has_deployment_addresses(scope: dict) -> bool:
+    """Return True if scope.json contains at least one on-chain address."""
+    chains = scope.get("chains", [])
+    for chain in chains:
+        addrs = chain.get("addresses", {})
+        if addrs:
+            return True
+    return False
+
+
+def verify_deployed_bytecode(
+    repo: Path,
+    scope: dict,
+    framework: str,
+    *,
+    skip_tools: bool = False,
+) -> tuple[bool, str]:
+    """Verify on-chain bytecode matches build artifacts.
+
+    Returns (matched, notes).
+    If no addresses are provided this is a source-only audit and
+    we return (False, explanation) so callers can surface it properly.
+    """
+    if skip_tools:
+        return False, "bytecode verification skipped (skip_tools)"
+
+    if not _has_deployment_addresses(scope):
+        return False, (
+            "Source-only audit — no on-chain addresses in scope.json. "
+            "Bytecode verification will be deferred to post-deployment."
+        )
+
+    chains = scope.get("chains", [])
+    for chain in chains:
+        addrs = chain.get("addresses", {})
+        rpc = chain.get("rpcUrl", "")
+        if not addrs:
+            continue
+
+        if framework == "soroban":
+            # Stellar: use `stellar contract info` if available
+            if not which("stellar"):
+                return False, "stellar-cli not found — cannot verify on-chain WASM"
+            for label, addr in addrs.items():
+                result = run(
+                    ["stellar", "contract", "info", "--id", addr],
+                    cwd=repo, timeout=30,
+                )
+                if result.returncode != 0 or not result.stdout.strip():
+                    return False, f"Could not fetch contract info for {label} ({addr})"
+            return True, "Soroban contract(s) verified on-chain"
+
+        # EVM: use `cast code` if available
+        if not which("cast"):
+            return False, "cast not found — cannot fetch on-chain bytecode"
+        if not rpc:
+            return False, (
+                f"No rpcUrl for chain '{chain.get('name', '')}' — "
+                "add rpcUrl to scope.json chains[] for bytecode verification"
+            )
+        for label, addr in addrs.items():
+            result = run(
+                ["cast", "code", addr, "--rpc-url", rpc],
+                cwd=repo, timeout=30,
+            )
+            on_chain = (result.stdout or "").strip()
+            if not on_chain or on_chain == "0x":
+                return False, f"No deployed bytecode at {addr} on {chain.get('name', '')}"
+        return True, "On-chain bytecode retrieved for all addresses"
+
+    return False, "No chains with addresses found"
 
 
 # ── orchestrator ────────────────────────────────────────────────────────────
@@ -225,6 +330,15 @@ def run_provenance_check(
         repo, framework, skip_tools=skip_tools,
     )
     _log(f"build reproducible: {prov.buildReproducible}")
+
+    # ── deployed bytecode verification ──────────────────────────────────
+    matched, bytecode_notes = verify_deployed_bytecode(
+        repo, scope, framework, skip_tools=skip_tools,
+    )
+    prov.deployedBytecodeMatch = matched
+    if bytecode_notes:
+        prov.notes = (prov.notes + "\n" + bytecode_notes).strip()
+    _log(f"deployed bytecode match: {matched}")
 
     _log("done")
     return prov

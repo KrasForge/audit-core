@@ -265,7 +265,9 @@ def test_check_upgradeability_skip_tools(tmp_path: Path) -> None:
 def test_check_upgradeability_no_slither(tmp_path: Path) -> None:
     with patch("audit_core.phases.p4_manual_review.automated_review_prep.which", return_value=None):
         checks = check_upgradeability(tmp_path, skip_tools=False)
-    assert checks == []
+    assert len(checks) == 2
+    assert checks[0].tool == "two-step-role-scan"
+    assert checks[1].tool == "graph-analysis-upgrade"
 
 
 # ── 4A.5 gas patterns ───────────────────────────────────────────────────
@@ -290,6 +292,32 @@ contract Loop {
     assert "selfdestruct" in labels
     assert "tx-origin-usage" in labels
     assert "delegatecall" in labels
+
+
+def test_gas_py_detects_gas_griefing_63_64(tmp_path: Path) -> None:
+    _write(tmp_path / "src" / "G.sol", """
+contract G {
+    function callWithGas(address target, bytes memory data) external {
+        (bool ok, ) = target.call{gas: gasleft() * 63 / 64}(data);
+    }
+}
+""")
+    patterns = _gas_py(tmp_path, [tmp_path / "src"])
+    assert any(p.pattern == "gas-griefing-63-64" for p in patterns)
+
+
+def test_gas_py_detects_storage_slot_griefing(tmp_path: Path) -> None:
+    _write(tmp_path / "src" / "S.sol", """
+contract S {
+    mapping(address => uint256) public balances;
+    function deposit(uint256 amount) external {
+        balances[msg.sender] += amount;
+    }
+}
+""")
+    patterns = _gas_py(tmp_path, [tmp_path / "src"])
+    labels = {p.pattern for p in patterns}
+    assert "public-mapping-potential-griefing" in labels or "user-indexed-storage-potential-griefing" in labels
 
 
 def test_gas_py_encodepacked(tmp_path: Path) -> None:
@@ -408,3 +436,213 @@ contract Full {
     assert result.cveScan == []
     assert result.upgradeChecks == []
     assert len(result.gasPatterns) >= 1
+
+
+# ── Soroban / Rust tests ───────────────────────────────────────────────────
+
+from audit_core.phases.p4_manual_review.automated_review_prep import (  # noqa: E402
+    _auth_rs,
+    _cargo_audit,
+    _gas_rs,
+    _rs_source_files,
+    _scan_transfer_rs,
+    _wasm_upgrade_check,
+)
+
+_FP_SOROBAN: dict = {"framework": "soroban"}
+
+
+class TestRsSourceFiles:
+    def test_skips_target_and_test_dirs(self, tmp_path: Path) -> None:
+        _write(tmp_path / "src" / "lib.rs", "// lib")
+        _write(tmp_path / "target" / "debug" / "foo.rs", "// skip")
+        _write(tmp_path / "tests" / "test_foo.rs", "// skip")
+        _write(tmp_path / "test" / "foo_test.rs", "// skip")
+        files = _rs_source_files(tmp_path)
+        names = {f.name for f in files}
+        assert "lib.rs" in names
+        assert "foo.rs" not in names
+        assert "test_foo.rs" not in names
+        assert "foo_test.rs" not in names
+
+
+class TestScanTransferSitesRust:
+    def test_detects_sep41_transfer(self, tmp_path: Path) -> None:
+        _write(tmp_path / "src" / "lib.rs", """
+pub fn do_transfer(env: &Env, amount: i128) {
+    token::Client::new(&env, &token_addr).transfer(&from, &to, &amount);
+}
+""")
+        result = scan_transfer_sites(tmp_path, skip_tools=True, fingerprint=_FP_SOROBAN)
+        assert len(result) >= 1
+        assert result[0].transferType == "SEP41-transfer"
+
+    def test_detects_invoke_contract(self, tmp_path: Path) -> None:
+        _write(tmp_path / "src" / "lib.rs", """
+pub fn proxy(env: &Env) {
+    env.invoke_contract(&contract_id, &symbol_short!("transfer"), args);
+}
+""")
+        result = scan_transfer_sites(tmp_path, skip_tools=True, fingerprint=_FP_SOROBAN)
+        assert any(s.transferType == "invoke-contract" for s in result)
+
+    def test_no_rs_files_returns_empty(self, tmp_path: Path) -> None:
+        result = scan_transfer_sites(tmp_path, skip_tools=True, fingerprint=_FP_SOROBAN)
+        assert result == []
+
+    def test_evm_path_unchanged_without_fingerprint(self, tmp_path: Path) -> None:
+        _write(tmp_path / "src" / "A.sol", "contract A { function f() external { msg.sender.transfer(1); } }")
+        result = scan_transfer_sites(tmp_path, skip_tools=True)
+        assert len(result) >= 1
+
+
+class TestExtractAuthSurfaceRust:
+    def test_pub_fn_with_require_auth(self, tmp_path: Path) -> None:
+        _write(tmp_path / "src" / "lib.rs", """
+pub fn deposit(env: Env, caller: Address, amount: i128) {
+    caller.require_auth();
+    env.storage().persistent().set(&KEY, &amount);
+}
+""")
+        result = extract_auth_surface(tmp_path, skip_tools=True, fingerprint=_FP_SOROBAN)
+        assert len(result) >= 1
+        entry = result[0]
+        assert entry.function == "deposit"
+        assert "require_auth" in entry.modifiers
+
+    def test_pub_fn_without_require_auth(self, tmp_path: Path) -> None:
+        _write(tmp_path / "src" / "lib.rs", """
+pub fn get_balance(env: Env, addr: Address) -> i128 {
+    env.storage().persistent().get(&addr).unwrap_or(0)
+}
+""")
+        result = extract_auth_surface(tmp_path, skip_tools=True, fingerprint=_FP_SOROBAN)
+        assert len(result) >= 1
+        entry = result[0]
+        assert entry.function == "get_balance"
+        assert entry.modifiers == []
+
+    def test_no_rs_files_returns_empty(self, tmp_path: Path) -> None:
+        result = extract_auth_surface(tmp_path, skip_tools=True, fingerprint=_FP_SOROBAN)
+        assert result == []
+
+
+class TestCargoAudit:
+    def test_parses_json_output(self, tmp_path: Path) -> None:
+        cargo_json = json.dumps({
+            "vulnerabilities": {
+                "found": True,
+                "list": [
+                    {
+                        "advisory": {
+                            "id": "RUSTSEC-2022-0001",
+                            "package": "openssl",
+                            "title": "Null pointer deref",
+                            "cvss": None,
+                        },
+                        "package": {"name": "openssl", "version": "0.10.41"},
+                        "versions": {"patched": [">= 0.10.55"]},
+                    }
+                ],
+            }
+        })
+        _write(tmp_path / "Cargo.lock", "[package]\nname = \"openssl\"")
+        import subprocess
+        with patch("subprocess.run") as mock_run:
+            mock_run.return_value = type("R", (), {
+                "returncode": 1,
+                "stdout": cargo_json,
+                "stderr": "",
+            })()
+            findings = _cargo_audit(tmp_path)
+        assert len(findings) == 1
+        assert findings[0].package == "openssl"
+        assert findings[0].cve == "RUSTSEC-2022-0001"
+
+    def test_no_cargo_lock_returns_empty(self, tmp_path: Path) -> None:
+        # Cargo.lock absent → scan_dependency_cves short-circuits, never calls _cargo_audit.
+        # Simulate by patching which() so cargo-audit appears unavailable.
+        with patch("audit_core.phases.p4_manual_review.automated_review_prep.which", return_value=None):
+            result = scan_dependency_cves(tmp_path, skip_tools=False)
+        assert result == []
+
+
+class TestWasmUpgradeCheck:
+    def test_unguarded_upgrade(self, tmp_path: Path) -> None:
+        _write(tmp_path / "src" / "lib.rs", """
+pub fn upgrade(env: Env, new_wasm: BytesN<32>) {
+    env.deployer().update_current_contract_wasm(new_wasm);
+}
+""")
+        result = _wasm_upgrade_check(tmp_path)
+        assert result.tool == "wasm-upgrade-scan"
+        assert result.passed is False
+        assert len(result.findings) >= 1
+
+    def test_guarded_upgrade(self, tmp_path: Path) -> None:
+        _write(tmp_path / "src" / "lib.rs", """
+pub fn upgrade(env: Env, admin: Address, new_wasm: BytesN<32>) {
+    admin.require_auth();
+    env.deployer().update_current_contract_wasm(new_wasm);
+}
+""")
+        result = _wasm_upgrade_check(tmp_path)
+        assert result.tool == "wasm-upgrade-scan"
+        assert result.passed is True
+
+    def test_no_upgrade_function_passes(self, tmp_path: Path) -> None:
+        _write(tmp_path / "src" / "lib.rs", """
+pub fn get_balance(env: Env) -> i128 { 0 }
+""")
+        result = _wasm_upgrade_check(tmp_path)
+        assert result.passed is True
+
+
+class TestScanGasPatternsRust:
+    def test_detects_unwrap(self, tmp_path: Path) -> None:
+        _write(tmp_path / "src" / "lib.rs", """
+pub fn risky(env: Env) {
+    let val = compute().unwrap();
+}
+""")
+        result = scan_gas_patterns(tmp_path, skip_tools=True, fingerprint=_FP_SOROBAN)
+        assert any(g.pattern == "unwrap-panic" for g in result)
+
+    def test_detects_panic(self, tmp_path: Path) -> None:
+        _write(tmp_path / "src" / "lib.rs", """
+pub fn fail() {
+    panic!("oops");
+}
+""")
+        result = scan_gas_patterns(tmp_path, skip_tools=True, fingerprint=_FP_SOROBAN)
+        assert any(g.pattern == "explicit-panic" for g in result)
+
+    def test_detects_unbounded_storage(self, tmp_path: Path) -> None:
+        _write(tmp_path / "src" / "lib.rs", """
+pub fn store_all(env: Env) {
+    env.storage().persistent().set(&KEY, &val);
+}
+""")
+        result = scan_gas_patterns(tmp_path, skip_tools=True, fingerprint=_FP_SOROBAN)
+        assert any(g.pattern == "persistent-storage-write" for g in result)
+
+
+class TestRunAutomatedReviewPrepSoroban:
+    def test_full_soroban_dispatch(self, tmp_path: Path) -> None:
+        _write(tmp_path / "src" / "lib.rs", """
+pub fn transfer(env: Env, caller: Address, amount: i128) {
+    caller.require_auth();
+    token::Client::new(&env, &addr).transfer(&caller, &to, &amount);
+    env.storage().persistent().set(&KEY, &val);
+}
+""")
+        _write(tmp_path / "Cargo.lock", "[package]\nname=\"demo\"\nversion=\"0.1.0\"")
+        result = run_automated_review_prep(tmp_path, skip_tools=True, fingerprint=_FP_SOROBAN)
+        # Transfer sites detected via Rust scanner
+        assert len(result.transferSites) >= 1
+        # Auth surface detected via Rust scanner
+        assert len(result.authSurface) >= 1
+        # skip_tools suppresses cargo-audit and wasm-upgrade
+        assert result.cveScan == []
+        # Gas patterns detected via Rust scanner
+        assert len(result.gasPatterns) >= 1

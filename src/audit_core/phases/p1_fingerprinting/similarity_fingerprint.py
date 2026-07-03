@@ -439,6 +439,66 @@ def _run_etherscan_lookup(
     return {}
 
 
+def _write_etherscan_source_to_disk(
+    repo: Path,
+    contract_name: str,
+    source_code: str,
+) -> list[str]:
+    """Write Etherscan-verified source files from *source_code* into ``repo/src/``.
+
+    Handles three formats returned by ``cast etherscan-source --json``:
+
+    1. Plain Solidity string → written as ``src/<ContractName>.sol``.
+    2. Standard JSON input  → ``{"language": "Solidity", "sources": {...}}``.
+    3. Double-braced format → ``{{"language":..., "sources": {...}}}``
+       (Etherscan wraps the JSON in extra braces).
+
+    Returns a list of relative paths written (e.g. ``["src/Vault.sol"]``).
+    """
+    src_dir = repo / "src"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    written: list[str] = []
+
+    if not source_code:
+        return written
+
+    # Strip optional outer double-braces from Etherscan multi-file format
+    stripped = source_code.strip()
+    if stripped.startswith("{{") and stripped.endswith("}}"):
+        stripped = stripped[1:-1]
+
+    # Attempt to parse as JSON (multi-file or standard JSON input)
+    try:
+        obj = json.loads(stripped)
+    except (json.JSONDecodeError, ValueError):
+        obj = None
+
+    if isinstance(obj, dict):
+        # Standard JSON input: {"language": "Solidity", "sources": {"path": {"content": "..."}}}
+        sources = obj.get("sources", {})
+        if not isinstance(sources, dict):
+            sources = {}
+        for path_key, file_obj in sources.items():
+            content = file_obj.get("content", "") if isinstance(file_obj, dict) else ""
+            if not content:
+                continue
+            # Preserve directory structure under src/
+            dest = src_dir / path_key
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(content, encoding="utf-8")
+            written.append(str(dest.relative_to(repo)))
+    else:
+        # Plain source string — write as single file
+        safe_name = contract_name.replace("/", "_").strip() or "Contract"
+        if not safe_name.endswith(".sol"):
+            safe_name += ".sol"
+        dest = src_dir / safe_name
+        dest.write_text(source_code, encoding="utf-8")
+        written.append(str(dest.relative_to(repo)))
+
+    return written
+
+
 # ── Slither-simil integration ────────────────────────────────────────────
 
 
@@ -669,6 +729,17 @@ def run_similarity_fingerprint(
                     sf.notes = (
                         f"Etherscan: {etherscan_data.get('ContractName', '')}"
                     )
+                    # Write verified source files to disk so static tools
+                    # (slither, aderyn, etc.) can find them in address-only mode
+                    raw_src = etherscan_data.get("SourceCode", "")
+                    if raw_src and not sol_sources:
+                        written = _write_etherscan_source_to_disk(
+                            repo,
+                            etherscan_data.get("ContractName", address[:8]),
+                            raw_src,
+                        )
+                        if written:
+                            _log(f"wrote {len(written)} source file(s) to disk for {address[:10]}")
 
                 # Diffyscan — compare deployed vs local source
                 if has_diffyscan and default_rpc and sol_sources:

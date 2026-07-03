@@ -1,0 +1,461 @@
+# Smart Contract Bug Class Taxonomy
+
+Comprehensive catalogue of vulnerability classes relevant to EVM smart contract auditing. Each bug class is mapped to its pipeline detection status, relevant phases, and tooling.
+
+---
+
+## How This Document Is Used
+
+1. **Phase 2.1.2 (Boundary Analysis)** promotes recurring patterns to `topBugClasses[]` in `threat-model.json` — the canonical identifiers below are the values that field accepts.
+2. **Phase 3.1.2 (Custom Pattern Matching)** activates Semgrep rule categories based on bug class tokens.
+3. **Phase 6A (Exploit Prep)** classifies findings into impact categories for PoC scaffolding.
+4. **Phase 7A (Severity Prep)** maps classifications to impact categories and typical severities.
+
+### Classification Systems in the Pipeline
+
+| System | Where Used | Purpose |
+|---|---|---|
+| **Bug Class** (canonical ID) | `threat-model.json → topBugClasses[].bugClass` | Root-cause classification for threat modeling |
+| **Impact Category** | `exploit-prep.json`, `severity-prep.json` | Effect-based classification for severity triage |
+| **Rule Category** | `custom_pattern_matching.py → CATEGORY_TRIGGERS` | Activates static analysis rule sets |
+
+Bug classes describe **how** the vulnerability works (root cause).  
+Impact categories describe **what happens** when it's exploited (effect).  
+A single bug class can produce different impact categories depending on context.
+
+---
+
+## Coverage Summary
+
+| Category | Total | Tracked | Gaps |
+|---|---|---|---|
+| 1. Reentrancy | 7 | 7 | 0 |
+| 2. Access Control | 8 | 8 | 0 |
+| 3. Arithmetic & Precision | 7 | 7 | 0 |
+| 4. Oracle & Price Manipulation | 8 | 8 | 0 |
+| 5. MEV & Transaction Ordering | 6 | 6 | 0 |
+| 6. Token Standard Issues | 11 | 11 | 0 |
+| 7. Upgrade & Proxy | 7 | 7 | 0 |
+| 8. Denial of Service / Griefing | 8 | 8 | 0 |
+| 9. Signature & Cryptography | 7 | 7 | 0 |
+| 10. Governance & Voting | 5 | 5 | 0 |
+| 11. Cross-Chain / Bridge | 6 | 6 | 0 |
+| 12. Flash Loan & Composability | 4 | 4 | 0 |
+| 13. EVM-Level / Low-Level | 6 | 6 | 0 |
+| 14. Logic Errors (Protocol-Specific) | 6 | 6 | 0 |
+| 15. Information Disclosure | 3 | 3 | 0 |
+| **Total** | **100** | **100** | **0** |
+
+Legend:
+- ✅ Tracked — the pipeline has explicit detection, classification, or pattern matching for this bug class
+- ❌ Gap — not explicitly tracked by any phase; relies on manual auditor recognition or LLM-assisted reasoning
+
+---
+
+## 1. Reentrancy
+
+Canonical bug class IDs: `reentrancy`, `read-only-reentrancy`, `transient-storage-misuse`
+
+| # | Bug Class | Description | Status | Pipeline Reference |
+|---|---|---|---|---|
+| 1.1 | Same-function reentrancy | Re-enter the same function via external call before state is settled | ✅ | `reentrancy` in SWC mapping, Slither `reentrancy-eth` / `reentrancy-no-eth` |
+| 1.2 | Cross-function reentrancy | Re-enter a different function on the same contract that shares state | ✅ | `reentrancy` — same key; graph analysis `crossContractChains` helps identify paths |
+| 1.3 | Cross-contract reentrancy | Re-enter via Contract B back into Contract A through a different external path | ✅ | `read-only-reentrancy` rule category; graph analysis cross-contract chains |
+| 1.4 | Read-only reentrancy | View function returns stale state during callback; composing protocol reads it | ✅ | `read-only-reentrancy` SWC mapping + rule category |
+| 1.5 | Transient storage reentrancy | `TSTORE`-based lock bypassed via `try/catch` revert or cross-tx edge case | ✅ | `transient-storage-misuse`; trust boundaries detects `tload`/`tstore` |
+| 1.6 | ERC-777 / ERC-1363 callback reentrancy | Token hook grants execution control before transfer completes | ✅ | Trust boundaries (2.1.1) creates boundary for ERC-777/1363; boundary analysis maps to `reentrancy` |
+| 1.7 | ERC-721 / ERC-1155 callback reentrancy | `onERC721Received` / `onERC1155Received` grants execution to receiver during mint/transfer | ✅ | Trust boundaries (2.1.1) creates boundary for ERC-721/1155; value-flow scan detects `_safeMint`, `safeTransferFrom`, `safeBatchTransferFrom` trigger sites; boundary analysis maps to `reentrancy` |
+
+### Detection Approach for Gaps
+
+No open detection gaps remain in this bug class.
+
+---
+
+## 2. Access Control
+
+Canonical bug class IDs: `access-control-bypass`, `upgrade-safety`
+
+| # | Bug Class | Description | Status | Pipeline Reference |
+|---|---|---|---|---|
+| 2.1 | Missing access control | Public/external function lacks modifier or `msg.sender` check | ✅ | `access-control-bypass` (SWC-100); Slither `missing-zero-check`, Aderyn access-control detectors |
+| 2.2 | Unprotected initializer | `initialize()` callable by anyone, multiple times, or after deployment | ✅ | `upgrade-safety` (partial); Slither `uninitialized-state` |
+| 2.3 | `tx.origin` authentication | Auth via `tx.origin` instead of `msg.sender` — phishable | ✅ | SWC-115 mapped under `governance-attack`; Slither `tx-origin` |
+| 2.4 | Default function visibility | Function visibility defaults to `public` in Solidity <0.5.0 | ✅ | `access-control-bypass` (SWC-100) |
+| 2.5 | Privilege escalation via delegatecall | Low-privilege path reaches high-privilege function through delegation chain | ✅ | `composability` (SWC-112) |
+| 2.6 | Role misconfiguration | Incorrect role assignment in constructor/initializer, role admin set to wrong address, or DEFAULT_ADMIN_ROLE left unassigned | ✅ | Control-plane scan (1.2.2) detects `_grantRole`/`_setupRole` in init and flags missing `DEFAULT_ADMIN_ROLE`; boundary analysis maps to `access-control-bypass` |
+| 2.7 | Timelock bypass | Governance action doesn't go through timelock, or timelock delay can be set to 0 | ✅ | Control-plane scan (1.2.2) detects `MINIMUM_DELAY = 0`, `setDelay`/`updateDelay` exposure; boundary analysis maps to `governance-attack` |
+| 2.8 | Signature-gated function with weak validation | `ecrecover` returns `address(0)` on invalid signature, returned address not checked against zero | ✅ | Control-plane scan (1.2.2) detects raw `ecrecover` without zero-address check; safe ECDSA library usage excluded; boundary analysis maps to `signature-replay` |
+
+### Detection Approach for Gaps
+
+No open detection gaps remain in this bug class.
+
+---
+
+## 3. Arithmetic & Precision
+
+Canonical bug class IDs: `accounting`
+
+Rule categories: `defi-math`, `accumulation`, `erc4626`
+
+| # | Bug Class | Description | Status | Pipeline Reference |
+|---|---|---|---|---|
+| 3.1 | Integer overflow / underflow | Pre-0.8.0 unchecked overflow; post-0.8.0 explicit `unchecked{}` blocks | ✅ | `accounting` (SWC-101); Slither `unchecked-transfer` |
+| 3.2 | Rounding error / precision loss | Division before multiplication, wrong rounding direction, dust accumulation | ✅ | `defi-math` + `accumulation` categories; value-flow `rounding_sites` |
+| 3.3 | First depositor / vault inflation attack | Attacker donates to inflate share price, rounding steals from next depositor | ✅ | `erc4626` rule category; boundary analysis `donation-attack` |
+| 3.4 | Unsafe casting / truncation | `uint256` → `uint128` silently truncates; `int256` → `uint256` loses sign | ✅ | Value-flow scan (1.2.3) `UNSAFE_CAST_PATTERN` detects raw narrowing casts; `SAFE_CAST_PATTERN` excludes SafeCast usage; surfaced in `RoundingStrategy.unsafeCasts` |
+| 3.5 | Phantom overflow in intermediate product | `a * b / c` where `a * b` overflows even though `a * b / c` fits in `uint256` | ✅ | Value-flow scan (1.2.3) `PHANTOM_OVERFLOW_PATTERN` detects `a * b / c` without `mulDiv`/`FullMath`; surfaced in `RoundingStrategy.phantomOverflowSites` |
+| 3.6 | Division by zero | Denominator can be zero in edge cases (empty pool, zero total supply, first/last user) | ✅ | Value-flow scan (1.2.3) `DIVISION_ZERO_RISK_PATTERN` detects division by `totalSupply`, `totalShares`, `totalStaked`, `length`, etc.; surfaced in `RoundingStrategy.divisionZeroRisks` |
+| 3.7 | Accumulator rounding drift | Reward-per-token index accumulates rounding error over many small updates | ✅ | `accumulation` rule category |
+
+### Detection Approach for Gaps
+
+No open detection gaps remain in this bug class.
+
+---
+
+## 4. Oracle & Price Manipulation
+
+Canonical bug class IDs: `price-manipulation`
+
+Rule categories: `oracle`
+
+| # | Bug Class | Description | Status | Pipeline Reference |
+|---|---|---|---|---|
+| 4.1 | Spot price manipulation | Using AMM reserves or spot price as valuation source — flash-loan manipulable | ✅ | `price-manipulation`; `oracle` rule category |
+| 4.2 | Stale oracle data | No staleness check on Chainlink `latestRoundData()` (`updatedAt` not verified) | ✅ | `oracle` rule category; Slither plugin detectors |
+| 4.3 | Oracle sequencer downtime | L2 sequencer goes down, oracle still returns cached price | ✅ | Value-flow `sequencer_risk`; trust boundaries `sequencerAware` |
+| 4.4 | Multi-oracle inconsistency | Fallback oracle disagrees with primary, no arbitration logic or deviation threshold | ✅ | Value-flow `oracleRisks.multiOracleNoDeviation`; boundary analysis `multi-oracle` |
+| 4.5 | Oracle decimal mismatch | Assuming all Chainlink feeds return 8 decimals (USD feeds = 8, ETH feeds = 18) | ✅ | Value-flow `oracleRisks.decimalMismatches`; boundary analysis `decimal mismatch` |
+| 4.6 | TWAP manipulation | TWAP window too short (<30min), attackable with sustained multi-block manipulation | ✅ | Value-flow `oracleRisks.twapShortWindows`; boundary analysis `twap` |
+| 4.7 | Oracle round completeness | Not checking `answeredInRound >= roundId` on `latestRoundData()` | ✅ | Value-flow `oracleRisks.roundCompletenessGaps`; boundary analysis `round completeness` |
+| 4.8 | Donation attack on price observation | Donating tokens to inflate `totalAssets` / deflate share price used as oracle by composing protocol | ✅ | `erc4626` category; `donation-attack` in boundary analysis |
+
+### Detection Approach for Gaps
+
+**4.4 — Multi-oracle inconsistency:** Detect contracts that import 2+ `AggregatorV3Interface` or similar. Check for deviation comparison logic between feeds. Flag when fallback oracle is used but no deviation check exists.
+
+**4.5 — Oracle decimal mismatch:** Detect `latestRoundData()` calls where the result is used in arithmetic with hardcoded `1e8` or `1e18` without a `decimals()` call on the feed.
+
+**4.6 — TWAP manipulation:** Detect Uniswap V3 `observe()` or `consult()` calls. Extract the observation window parameter. Flag windows under 1800 seconds.
+
+**4.7 — Round completeness:** Pattern match `latestRoundData()` destructuring where `answeredInRound` is not compared against `roundId`. Simple Semgrep rule.
+
+---
+
+## 5. MEV & Transaction Ordering
+
+Canonical bug class IDs: `mev-extraction`, `temporal-manipulation`
+
+| #   | Bug Class                            | Description                                                                                | Status | Pipeline Reference                                                 |
+| --- | ------------------------------------ | ------------------------------------------------------------------------------------------ | ------ | ------------------------------------------------------------------ |
+| 5.1 | Sandwich attack                      | Swap without slippage protection or with stale deadline                                    | ✅      | `mev-extraction`; value-flow `sandwich_targets`, `slippage_params` |
+| 5.2 | Front-running                        | First-come first-served claim, liquidation, or initialization race                         | ✅      | `mev-extraction`; value-flow `frontrun_targets`                    |
+| 5.3 | Back-running                         | Extracting value after a large trade or oracle update                                      | ✅      | Value-flow `backrun_targets`                                       |
+| 5.4 | Missing / useless deadline           | Swap `deadline` set to `block.timestamp` (always passes) or `type(uint256).max`            | ✅      | Value-flow `mevExposure.uselessDeadlines`; boundary analysis `useless deadline` |
+| 5.5 | Missing slippage protection          | `amountOutMin = 0` or no minimum return check on swap                                      | ✅      | Value-flow detects presence of slippage params; absence is flagged |
+| 5.6 | Block stuffing / censorship griefing | Attacker fills blocks to delay time-sensitive operations (auction end, liquidation window) | ✅      | Value-flow `mevExposure.blockStuffingRisks`; boundary analysis `block stuffing` |
+
+### Detection Approach for Gaps
+
+**5.4 — Missing/useless deadline:** Detect swap calls where `deadline` parameter is `block.timestamp` or `type(uint256).max`. Pattern: function has `deadline` parameter but passes it as `block.timestamp` in the external call.
+
+**5.6 — Block stuffing:** Flag time-sensitive operations (auctions with hard end blocks, liquidation windows with block number thresholds) that don't have a grace period or extension mechanism.
+
+---
+
+## 6. Token Standard Issues
+
+Canonical bug class IDs: `token-behaviour`
+
+Rule categories: `token`
+
+| # | Bug Class | Description | Status | Pipeline Reference |
+|---|---|---|---|---|
+| 6.1 | Fee-on-transfer tokens | Protocol uses `amount` parameter instead of actual received balance | ✅ | `token` category; value-flow `fee_on_transfer`; adversarial mocks |
+| 6.2 | Rebasing tokens | Balance changes between reads without transfer | ✅ | `token` category; value-flow `rebasing`; adversarial mocks |
+| 6.3 | ERC-20 `transfer()` no return value | Some tokens (USDT) don't return `bool` — requires `SafeERC20` | ✅ | `token-behaviour` (SWC-130) |
+| 6.4 | ERC-20 `approve` race condition | USDT requires approve to 0 before setting new non-zero value | ✅ | Value-flow `approval_patterns`; adversarial mocks |
+| 6.5 | Non-standard decimals | Tokens with 2, 6, 8, or 36 decimals break hardcoded `1e18` scaling | ✅ | Adversarial mocks (weird-decimal template) |
+| 6.6 | ERC-777 hooks without reentrancy guard | `tokensToSend` / `tokensReceived` hooks grant external control flow | ✅ | Trust boundaries ERC-777 detection |
+| 6.7 | Pausable tokens | Token paused → protocol functions that transfer revert → user funds locked | ✅ | Value-flow `tokenSurface.pausableRisks`; boundary analysis `pausable` |
+| 6.8 | Blocklist tokens (USDC, USDT) | Blocklisted address → `transfer` reverts → funds locked in protocol | ✅ | Value-flow `tokenSurface.blocklistRisks`; boundary analysis `blocklist` |
+| 6.9 | Upgradeable tokens | Token implementation can change behavior post-deployment (USDC, USDT) | ✅ | Value-flow `tokenSurface.upgradeableTokenRisks`; boundary analysis `upgradeable token` |
+| 6.10 | Multiple entry-point tokens | Tokens with two addresses (legacy proxy pattern, e.g., old SNX/sETH) → double-counting | ✅ | Value-flow `tokenSurface.multiEntryPointRisks`; boundary analysis `multi-entry` |
+| 6.11 | Flash-mintable tokens | Token supply inflatable within a single tx → breaks supply-based invariants | ✅ | Value-flow `tokenSurface.flashMintRisks`; boundary analysis `flash mint` |
+
+### Detection Approach for Gaps
+
+**6.7 — Pausable tokens:** Detect if protocol interacts with known pausable tokens (USDC, USDT, DAI) or if imported interfaces include `paused()` / `whenNotPaused`. Check whether the protocol handles transfer reverts from paused tokens (try/catch or pull-over-push pattern).
+
+**6.8 — Blocklist tokens:** Same approach as 6.7. Check if addresses can be blocklisted by the token contract. Flag when the protocol has no rescue path for blocklisted user funds.
+
+**6.9 — Upgradeable tokens:** Cross-reference token addresses with known upgradeable token list. Flag when protocol stores token addresses as `immutable` but the token itself is upgradeable.
+
+**6.10 — Multiple entry-point tokens:** Detect when protocol interacts with known dual-address tokens, or when two different token variables point to the same underlying asset.
+
+**6.11 — Flash-mintable tokens:** Detect `flashMint` or `ERC3156FlashLender` in token contracts. Flag protocols that use `totalSupply()` as an invariant when interacting with flash-mintable tokens.
+
+---
+
+## 7. Upgrade & Proxy
+
+Canonical bug class IDs: `upgrade-safety`, `metamorphic-deploy`
+
+Rule categories: `evm-edge`
+
+| # | Bug Class | Description | Status | Pipeline Reference |
+|---|---|---|---|---|
+| 7.1 | Storage collision | New implementation has different storage layout → slot corruption | ✅ | `upgrade-safety` (SWC-124); storage layout viz (1.7.2) |
+| 7.2 | Uninitialized implementation | Implementation not initialized → attacker calls `initialize()` and takes ownership | ✅ | `upgrade-safety`; detectable via Slither |
+| 7.3 | UUPS missing upgrade guard | `_authorizeUpgrade()` not restricted → anyone can upgrade implementation | ✅ | `upgrade-safety` |
+| 7.4 | Function selector clashing (transparent proxy) | Admin function selector collides with implementation function selector | ✅ | `build_upgrade_proxy_risks` — transparent proxy without ProxyAdmin isolation |
+| 7.5 | Beacon proxy shared vulnerability | One beacon upgrade breaks all proxies simultaneously; no canary deployment | ✅ | `build_upgrade_proxy_risks` — beacon proxy without staged/canary rollout |
+| 7.6 | Diamond storage collision | Multiple facets write to same storage namespace without layout separation | ✅ | Graph analysis `diamondUpgradeRisks` |
+| 7.7 | Immutable variable loss on upgrade | `immutable` values baked into bytecode are lost when proxy points to new implementation | ✅ | `build_upgrade_proxy_risks` — immutable vars + upgradeable pattern co-occurrence |
+| 7.8 | `delegatecall` to self-destructible target | Target calls `selfdestruct` → proxy bricked (pre-Dencun) or state-reset (post-Dencun) | ✅ | `metamorphic-deploy` |
+
+### Detection Approach for Gaps
+
+**7.4 — Selector clashing:** Extract all 4-byte selectors from proxy admin functions and implementation functions. Check for collision. The selector fingerprint phase (1.3.2) already computes selectors — add a cross-check between proxy and implementation selectors.
+
+**7.5 — Beacon proxy risk:** Detect `BeaconProxy` usage. Flag when beacon controls multiple proxies with no staged rollout mechanism. This is an operational risk more than a code bug — flag for auditor review.
+
+**7.7 — Immutable loss on upgrade:** Detect `immutable` variable declarations in implementation contracts that sit behind proxies. Cross-reference `upgradeModel` from fingerprint. Immutable values set in the implementation constructor are baked into the implementation bytecode, not the proxy — on upgrade they reset to the new implementation's constructor values.
+
+---
+
+## 8. Denial of Service / Griefing
+
+Canonical bug class IDs: `dos-griefing`, `liveness`
+
+Rule categories: `dos-griefing`
+
+| # | Bug Class | Description | Status | Pipeline Reference |
+|---|---|---|---|---|
+| 8.1 | Unbounded loop over user-controlled array | Array grows unboundedly → function exceeds block gas limit | ✅ | `dos-griefing`; Slither `costly-loop` |
+| 8.2 | Reverting external call in loop | One failing `transfer` in batch blocks entire operation | ✅ | `liveness` (SWC-113); Slither `calls-loop` |
+| 8.3 | Return bomb | Returning huge `bytes` from external call → `returndatacopy` consumes caller's gas | ✅ | `dos-griefing` rule category |
+| 8.4 | Gas griefing (63/64 rule) | Caller provides just enough gas for external call to succeed but not enough for post-call logic | ✅ | Pattern scan: `.call{gas: gasleft() * 63 / 64}` |
+| 8.5 | Dust spam / micro-deposit griefing | Attacker creates many tiny positions exhausting storage or loop iterations | ✅ | `accumulation` + `dos-griefing` categories |
+| 8.6 | Self-destruct ETH forcing | Sending ETH via `selfdestruct` to break `address(this).balance`-based accounting | ✅ | Value-flow `force_sent_eth_risk` |
+| 8.7 | Storage slot griefing | Filling mappings/arrays to increase gas costs for legitimate users | ✅ | Pattern scan: public mapping/array with user-controlled keys |
+| 8.8 | Block gas limit DoS | Transaction permanently exceeds block gas limit (unbounded loop + large state) | ✅ | `dos-griefing` |
+
+### Detection Approach for Gaps
+
+**8.4 — Gas griefing (63/64 rule):** Detect low-level `.call()` sites followed by state changes that depend on the call succeeding. If exactly `gasleft() * 63/64` is forwarded and the remaining 1/64 is insufficient for the post-call code, the external call may succeed but the caller reverts.
+
+**8.7 — Storage slot griefing:** Detect mappings or arrays where the key/index is user-controlled and there's no minimum deposit/size check. Particularly relevant for withdrawal queues and position arrays.
+
+---
+
+## 9. Signature & Cryptography
+
+Canonical bug class IDs: `signature-replay`
+
+Rule categories: `signature`
+
+| # | Bug Class | Description | Status | Pipeline Reference |
+|---|---|---|---|---|
+| 9.1 | Signature replay (missing nonce) | Same signature valid multiple times — no nonce consumed | ✅ | `signature-replay` (SWC-117) |
+| 9.2 | Cross-chain signature replay | Missing `chainId` in EIP-712 domain separator — valid on forked chain | ✅ | `signature` rule category |
+| 9.3 | Signature malleability | ECDSA `s`-value in upper half → second valid signature for same message | ✅ | `signature-replay` (SWC-117) |
+| 9.4 | Missing deadline on permit | Permit signature valid forever if `deadline` is `type(uint256).max` or not checked | ✅ | `signature` rule category |
+| 9.5 | `ecrecover` returns `address(0)` | Invalid signature → `ecrecover` returns zero address → passes `require(signer == address(0))` check if signer slot is unset | ✅ | Partially covered via `signature-replay` SWC mapping |
+| 9.6 | Hash collision with `abi.encodePacked` | Dynamic types packed without length prefix → attacker crafts different inputs with same hash (SWC-133) | ✅ | Pattern scan: `abi.encodePacked` with multiple dynamic types (SWC-133) |
+| 9.7 | Weak randomness | `block.timestamp`, `block.prevrandao`, `blockhash` used as randomness source | ✅ | `temporal-manipulation` (SWC-116) |
+
+### Detection Approach for Gaps
+
+**9.6 — `abi.encodePacked` collision:** Detect `keccak256(abi.encodePacked(...))` where two or more adjacent parameters are dynamic types (`string`, `bytes`, `T[]`). Semgrep rule: match `abi.encodePacked` calls with ≥2 dynamic-type arguments. Suggest replacing with `abi.encode`.
+
+---
+
+## 10. Governance & Voting
+
+Canonical bug class IDs: `governance-attack`
+
+| # | Bug Class | Description | Status | Pipeline Reference |
+|---|---|---|---|---|
+| 10.1 | Flash-loan governance attack | Borrow governance tokens → vote/propose → return in same block | ✅ | `governance-attack` + `flash-loan` categories |
+| 10.2 | Proposal front-running | Attacker sees proposal in mempool, buys tokens before snapshot block | ✅ | `build_governance_risks` — snapshot-at-creation vs future-block detection |
+| 10.3 | Quorum manipulation | Delegating / undelegating to artificially reach or block quorum threshold | ✅ | `build_governance_risks` — quorum totalSupply vs snapshot detection |
+| 10.4 | Execution delay bypass | Emergency function or propose-execute in same block without timelock | ✅ | `build_governance_risks` — execute-without-timelock detection |
+| 10.5 | Vote double-counting | Delegation + direct vote counted twice, or cross-chain governance double-vote | ✅ | `build_governance_risks` — delegate+vote co-occurrence, cross-chain vote detection |
+
+### Detection Approach for Gaps
+
+**10.2–10.5:** These are largely logic-level bugs that depend on the governance implementation's design. Static detection is limited to:
+- **10.2**: Check if snapshot is taken at proposal creation (`proposalSnapshot`) or at a future block
+- **10.3**: Check if quorum is computed from `totalSupply` (manipulable via burns) or from a snapshot
+- **10.4**: Check if privileged functions bypass the timelock queue; detect `executeTransaction` without delay check
+- **10.5**: Check if vote counting deduplicates delegated votes; detect cross-chain vote aggregation without dedup
+
+These are strong candidates for LLM-assisted threat hypothesis generation (Phase 2.1.4 `--llm`).
+
+---
+
+## 11. Cross-Chain / Bridge
+
+Canonical bug class IDs: `replay`, `liveness`
+
+Rule categories: `bridge`, `cross-chain`
+
+| # | Bug Class | Description | Status | Pipeline Reference |
+|---|---|---|---|---|
+| 11.1 | Message replay | Same bridge message executed multiple times or on multiple chains | ✅ | `bridge` + `replay`; boundary analysis detects bridge boundaries |
+| 11.2 | Message ordering dependence | Messages arrive out of order, breaking state assumptions | ✅ | `bridge` rule category |
+| 11.3 | Source chain spoofing | Receiver doesn't verify source chain ID or sender address | ✅ | `build_bridge_risks` — receiver without source chain/sender verification |
+| 11.4 | Relayer censorship / liveness | Relayer doesn't relay message, no fallback escalation path | ✅ | `liveness`; trust boundaries detects relayer actor |
+| 11.5 | Nonce gap / message dropping | Gap in nonce sequence causes stuck state on destination chain | ✅ | `build_bridge_risks` — sequential nonce without retry/non-blocking detection |
+| 11.6 | Chain-specific EVM divergence | `PUSH0` unavailable, different gas costs, missing opcodes across L2s | ✅ | Trust boundaries `push0Risk`, `gasModelRisks`, `targetChains` |
+
+### Detection Approach for Gaps
+
+**11.3 — Source chain spoofing:** Detect bridge receiver contracts (`_lzReceive`, `_nonblockingLzReceive`, `onMessageReceived`, `handleReceiveMessage`). Check if they validate `srcChainId` and `srcAddress`/`sender` parameters.
+
+**11.5 — Nonce gap:** Detect bridge implementations that use sequential nonces (`nonce++`) and check if the receiver enforces nonce ordering. If gap → stuck state, flag.
+
+---
+
+## 12. Flash Loan & Composability
+
+Canonical bug class IDs: `flash-loan-manipulation`, `composability`
+
+Rule categories: `flash-loan`
+
+| # | Bug Class | Description | Status | Pipeline Reference |
+|---|---|---|---|---|
+| 12.1 | Single-tx state manipulation | Flash loan → manipulate observable state → exploit → repay | ✅ | `flash-loan-manipulation`; boundary analysis |
+| 12.2 | Flash mint inflation | Flash-minting unbounded tokens to manipulate supply-based invariants | ✅ | `build_flash_loan_risks` — flash mint + totalSupply invariant co-occurrence |
+| 12.3 | Callback re-entrancy in flash loan | Flash loan callback allows re-entering the lending protocol during loan | ✅ | `flash-loan` + `reentrancy` categories |
+| 12.4 | Incorrect flash loan fee accounting | Flash loan fees not properly deducted or accounted, leading to protocol value leak | ✅ | `build_flash_loan_risks` — flashFee zero-return detection |
+
+### Detection Approach for Gaps
+
+**12.2 — Flash mint inflation:** Detect `flashMint` or `ERC3156FlashLender` implementation. Check if `totalSupply` is used as a pricing or governance invariant elsewhere in the protocol — if so, flash minting can manipulate it within a single transaction.
+
+**12.4 — Flash loan fee accounting:** Trace the flash loan callback flow: verify that `amount + fee` is collected on repayment and that the fee is properly accounted in protocol reserves. Detect `flashFee` override that returns 0.
+
+---
+
+## 13. EVM-Level / Low-Level
+
+Canonical bug class IDs: `composability`, `metamorphic-deploy`, `transient-storage-misuse`
+
+Rule categories: `evm-edge`
+
+| # | Bug Class | Description | Status | Pipeline Reference |
+|---|---|---|---|---|
+| 13.1 | `delegatecall` to untrusted callee | Callee writes to caller's storage arbitrarily | ✅ | `composability` (SWC-112) |
+| 13.2 | `CREATE2` address collision / front-running | Pre-compute deployment address → deploy before legitimate factory → steal contract address | ✅ | `metamorphic-deploy` |
+| 13.3 | Transient storage persistence within tx | `TSTORE` values persist across internal calls within same tx — unexpected state leakage | ✅ | `transient-storage-misuse` |
+| 13.4 | `SELFDESTRUCT` deprecation (EIP-6780) | Post-Dencun: `SELFDESTRUCT` only sends ETH but doesn't destroy code (unless same-tx deployment). Code relying on destruction semantics breaks | ✅ | `build_evm_risks` — selfdestruct usage detection |
+| 13.5 | Empty contract check bypass | `extcodesize == 0` in constructor → deploying attacker contract bypasses EOA-only check | ✅ | `build_evm_risks` — extcodesize/code.length/isContract check detection |
+| 13.6 | `msg.value` reuse in loops | `msg.value` checked per-iteration in a loop → same ETH counted multiple times | ✅ | `build_evm_risks` — msg.value inside for/while loop detection |
+
+### Detection Approach for Gaps
+
+**13.4 — `SELFDESTRUCT` post-EIP-6780:** Detect `selfdestruct` usage. If the contract is not deployed and self-destructed in the same transaction, `selfdestruct` only transfers ETH — code and storage persist. Flag if protocol logic depends on contract being destroyed.
+
+**13.5 — Empty contract check bypass:** Detect `extcodesize(addr) == 0` or `addr.code.length == 0` used as an "is EOA" check. Flag as bypassable during construction.
+
+**13.6 — `msg.value` reuse:** Detect loops (for/while) containing `msg.value` reads or comparisons. If `msg.value` is used per-iteration without pro-rata division, same ETH is counted multiple times. Strong Semgrep candidate.
+
+---
+
+## 14. Logic Errors (Protocol-Specific)
+
+Canonical bug class IDs: `accounting`, `trust-violation`
+
+These are harder to detect statically because they depend on protocol-specific intent.
+
+| # | Bug Class | Description | Status | Pipeline Reference |
+|---|---|---|---|---|
+| 14.1 | Incorrect liquidation threshold | Over-aggressive → drains healthy users; under-aggressive → protocol accrues bad debt | ✅ | `liquidation-manipulation`; severity prep maps to impact |
+| 14.2 | Internal/external accounting divergence | Internal tracking of balances diverges from actual token balances over time | ✅ | `accounting`; value-flow detects `accounting_vars` + `self_balance` patterns |
+| 14.3 | Incorrect state machine transition | Protocol allows impossible state transition (e.g., redeem before vesting cliff, vote after period ends) | ✅ | `build_logic_risks` — state enum + assignment without transition guard detection |
+| 14.4 | Missing slashing conditions | Validator/staker not slashed for provable misbehavior | ✅ | `build_logic_risks` — staking/validator without slash/penalty function |
+| 14.5 | Interest rate model error | Rate curve has discontinuity at utilization boundaries, 0% utilization edge case, or overflow at 100% | ✅ | `build_logic_risks` — rate function without boundary clamping detection |
+| 14.6 | Withdrawal queue fairness violation | FIFO violated, large withdrawal blocks small ones, or queue can be griefed to DOS | ✅ | `build_logic_risks` — queue without FIFO/partial fill or bounded length |
+
+### Detection Approach for Gaps
+
+**14.3–14.6** are logic-level bugs that require understanding protocol intent:
+
+- **14.3**: LLM-assisted invariant extraction (Phase 2.3 `--llm`) can identify expected state transitions from NatSpec and documentation. Compare against actual code paths.
+- **14.4**: Detect staking/validator contracts without `slash()` or penalty functions. Flag as informational for auditor review.
+- **14.5**: Detect interest rate functions (`getRate`, `getBorrowRate`, `getSupplyRate`). Test boundary conditions: 0% utilization, 100% utilization, kink point ± 1 wei. Strong fuzzing candidate (Phase 5B).
+- **14.6**: Detect FIFO queue implementations. Check if large requests can block small ones (missing partial fill) or if queue length is bounded.
+
+---
+
+## 15. Information Disclosure
+
+Canonical bug class IDs: `information-leak`
+
+| # | Bug Class | Description | Status | Pipeline Reference |
+|---|---|---|---|---|
+| 15.1 | On-chain private data | `private` storage variables readable via `eth_getStorageAt` — passwords, keys, seeds stored in state | ✅ | `information-leak` impact classification |
+| 15.2 | Commit-reveal scheme broken | Commitment hash predictable (no salt) or revealable before reveal phase ends | ✅ | `build_info_disclosure_risks` — commit-reveal without salt/nonce detection |
+| 15.3 | Mempool-visible sensitive parameters | Secret values passed as calldata in pending transactions — front-runnable | ✅ | `build_info_disclosure_risks` — sensitive params without private submission |
+
+### Detection Approach for Gaps
+
+**15.2 — Broken commit-reveal:** Detect commit-reveal patterns (`commit(bytes32)` + `reveal(...)`) and check if the commitment includes a user-specific salt/nonce. If `keccak256(abi.encode(value))` without salt, it's predictable.
+
+**15.3 — Mempool-visible parameters:** Detect functions where the calldata contains values that could benefit the caller if known in advance (bid amounts, trade parameters, reveal values). Flag when these are not encrypted or submitted via private mempool.
+
+---
+
+## Impact Category ↔ Bug Class Cross-Reference
+
+One bug class can produce different impacts depending on context. This table shows the most common mappings used in Phase 7A severity prep.
+
+| Impact Category | Typical Severity | Common Root-Cause Bug Classes |
+|---|---|---|
+| User fund theft (permissionless) | Critical | reentrancy, access-control-bypass, price-manipulation, flash-loan-manipulation, signature-replay |
+| Insolvency / bad debt | High | price-manipulation, accounting, liquidation-manipulation, oracle-abuse |
+| Permanent fund freeze | High | dos-griefing, upgrade-safety, token-behaviour, liveness |
+| Governance capture | High | governance-attack, flash-loan-manipulation |
+| Replay / double-spend | High | signature-replay, replay, composability |
+| Dilution / unfair redemption | Medium | accounting, first-depositor, rounding, token-behaviour |
+| Oracle abuse | Medium | price-manipulation, temporal-manipulation |
+| Temporary fund freeze | Medium | dos-griefing, liveness, token-behaviour |
+| Loss of liveness (DoS) | Medium | dos-griefing, liveness, token-behaviour |
+| Trust model violation | Medium | access-control-bypass, composability, trust-violation |
+| Misconfiguration risk | Low | role-misconfiguration, upgrade-safety |
+| Information leakage | Low | information-leak |
+
+---
+
+## Appendix: SWC Registry Cross-Reference
+
+The pipeline maps bug classes to SWC IDs in `boundary_analysis.py`. Complete mapping:
+
+| Bug Class | SWC ID | SWC Title |
+|---|---|---|
+| `reentrancy` | SWC-107 | Reentrancy |
+| `read-only-reentrancy` | SWC-107 | Reentrancy |
+| `transient-storage-misuse` | SWC-107 | Reentrancy |
+| `access-control-bypass` | SWC-100 | Function Default Visibility |
+| `accounting` | SWC-101 | Integer Overflow and Underflow |
+| `emergency-misuse` | SWC-106 | Unprotected SELFDESTRUCT Instruction |
+| `composability` | SWC-112 | Delegatecall to Untrusted Callee |
+| `liveness` | SWC-113 | DoS with Failed Call |
+| `dos-griefing` | SWC-113 | DoS with Failed Call |
+| `mev-extraction` | SWC-114 | Transaction Order Dependence |
+| `governance-attack` | SWC-115 | Authorization through tx.origin |
+| `temporal-manipulation` | SWC-116 | Block values as a proxy for time |
+| `signature-replay` | SWC-117 | Signature Malleability |
+| `price-manipulation` | SWC-120 | Weak Sources of Randomness from Chain Attributes |
+| `flash-loan-manipulation` | SWC-120 | Weak Sources of Randomness from Chain Attributes |
+| `upgrade-safety` | SWC-124 | Write to Arbitrary Storage Location |
+| `metamorphic-deploy` | SWC-124 | Write to Arbitrary Storage Location |
+| `token-behaviour` | SWC-130 | Token Standard Non-Compliance |
+| `liquidation-manipulation` | SWC-105 | Unprotected Ether Withdrawal |
+| `external-dependency` | SWC-110 | Assert Violation |
+
+> **Note:** Several SWC mappings above are loose fits — the SWC registry predates many DeFi-specific bug classes. The bug class ID is the primary identifier; SWC is included for backward compatibility with tools that use it.

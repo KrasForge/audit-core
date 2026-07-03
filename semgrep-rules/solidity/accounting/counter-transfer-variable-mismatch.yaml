@@ -1,0 +1,95 @@
+rules:
+  # ── F-010 pattern: principal vs. actual amount confusion ─────────────
+  #
+  # A storage counter is decremented by variable A, but the actual
+  # transfer uses a DIFFERENT variable B.  When B > A (e.g. principal +
+  # accrued interest), the counter under-decrements and drifts above
+  # the real balance.
+  #
+  # Real-world example (emergencyClaimCLAaveForEpoch):
+  #   uint256 amount = (userPrincipal * claimable) / principalRemaining;
+  #   totalCollateralLenderCT -= userPrincipal;   // decrements principal
+  #   wstETH.transfer(user, amount);              // transfers amount > principal
+  #
+  # Bug-class: 3.8 — Principal vs. actual amount confusion
+
+  - id: counter-decrement-transfer-mismatch
+    patterns:
+      - pattern: |
+          ...
+          $COUNTER -= $VAR_A;
+          ...
+          $TOKEN.transfer($ADDR, $VAR_B);
+          ...
+      - pattern-not: |
+          ...
+          $COUNTER -= $VAR;
+          ...
+          $TOKEN.transfer($ADDR, $VAR);
+          ...
+    message: >-
+      Storage counter decremented by `$VAR_A` but transfer sends `$VAR_B`.
+      If `$VAR_B` includes accrued interest or fees, the counter
+      under-decrements and future reads see an inflated value.
+      [bug-class 3.8]
+    languages: [solidity]
+    severity: WARNING
+    metadata:
+      category: security
+      subcategory: accounting
+      bug-class: "3.8"
+      confidence: MEDIUM
+
+  - id: counter-decrement-safetransfer-mismatch
+    patterns:
+      - pattern: |
+          ...
+          $COUNTER -= $VAR_A;
+          ...
+          $TOKEN.safeTransfer($ADDR, $VAR_B);
+          ...
+      - pattern-not: |
+          ...
+          $COUNTER -= $VAR;
+          ...
+          $TOKEN.safeTransfer($ADDR, $VAR);
+          ...
+    message: >-
+      Storage counter decremented by `$VAR_A` but safeTransfer sends
+      `$VAR_B`. If B includes accrued interest or fees, the counter
+      under-decrements and drifts above real balance.
+      [bug-class 3.8]
+    languages: [solidity]
+    severity: WARNING
+    metadata:
+      category: security
+      subcategory: accounting
+      bug-class: "3.8"
+      confidence: MEDIUM
+
+  # Reverse order: transfer first, then decrement by different variable
+  - id: transfer-then-counter-decrement-mismatch
+    patterns:
+      - pattern: |
+          ...
+          $TOKEN.transfer($ADDR, $VAR_B);
+          ...
+          $COUNTER -= $VAR_A;
+          ...
+      - pattern-not: |
+          ...
+          $TOKEN.transfer($ADDR, $VAR);
+          ...
+          $COUNTER -= $VAR;
+          ...
+    message: >-
+      Transfer sends `$VAR_B` but the counter is decremented by `$VAR_A`.
+      If these differ (e.g. principal vs actual amount with interest),
+      the counter drifts from reality. [bug-class 3.8]
+    languages: [solidity]
+    severity: WARNING
+    metadata:
+      category: security
+      subcategory: accounting
+      bug-class: "3.8"
+      confidence: MEDIUM

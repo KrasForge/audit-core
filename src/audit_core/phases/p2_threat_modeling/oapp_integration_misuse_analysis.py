@@ -1,0 +1,771 @@
+"""Phase 2.8 — OApp Integration Misuse Analysis.
+
+Detect integration misuse by OApps / application-layer consumers of a
+messaging protocol.  Generate misuse hypotheses, hostile integration harness
+ideas, and protocol-assumption checks for OApp-style contracts.
+"""
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import asdict
+from pathlib import Path
+from typing import Callable
+
+from audit_core.models import (
+    HostileOAppProfile,
+    IntegrationSurface,
+    MisuseScenario,
+    OAppIntegrationInput,
+    OAppIntegrationReport,
+    ProtocolAssumption,
+)
+
+PHASE = "2.8"
+
+_logger = logging.getLogger(__name__)
+
+
+def _log(msg: str) -> None:
+    _logger.info("[oapp-misuse] %s", msg)
+
+
+# ── Hook registry ────────────────────────────────────────────────────
+
+_HookFactory = Callable[[str], list[IntegrationSurface]]
+_HOOK_REGISTRIES: dict[str, _HookFactory] = {}
+
+
+def register_hook_registry(protocol: str, factory: _HookFactory) -> None:
+    """Register a protocol-specific hook factory."""
+    _HOOK_REGISTRIES[protocol.lower()] = factory
+
+
+def get_hook_registry(protocol: str) -> _HookFactory | None:
+    return _HOOK_REGISTRIES.get(protocol.lower())
+
+
+def list_hook_registries() -> list[str]:
+    return sorted(_HOOK_REGISTRIES)
+
+
+def _layerzero_hooks(protocol: str) -> list[IntegrationSurface]:
+    return [
+        IntegrationSurface(
+            name="lzReceive", hookType="receive", module="Endpoint",
+            description="Main receive entry point called by Endpoint",
+            callerRestriction="Endpoint only", canRevert=True, mutatesState=True,
+        ),
+        IntegrationSurface(
+            name="lzCompose", hookType="compose", module="Endpoint",
+            description="Compose hook for multi-step message delivery",
+            callerRestriction="Endpoint only", canRevert=True, mutatesState=True,
+        ),
+        IntegrationSurface(
+            name="lzReceiveAlert", hookType="inspector", module="MessageLib",
+            description="Pre-hook message inspector",
+            callerRestriction="MessageLib", canRevert=True, mutatesState=False,
+        ),
+        IntegrationSurface(
+            name="setPeer", hookType="config", module="OApp",
+            description="Set trusted peer / remote mapping",
+            callerRestriction="owner", canRevert=False, mutatesState=True,
+        ),
+        IntegrationSurface(
+            name="setDelegate", hookType="config", module="OApp",
+            description="Set delegate address for config",
+            callerRestriction="owner", canRevert=False, mutatesState=True,
+        ),
+    ]
+
+
+def _generic_hooks(protocol: str) -> list[IntegrationSurface]:
+    return [
+        IntegrationSurface(
+            name="onReceive", hookType="receive", module="Endpoint",
+            description="Generic receive hook",
+            callerRestriction="Endpoint only", canRevert=True, mutatesState=True,
+        ),
+    ]
+
+
+register_hook_registry("layerzero", _layerzero_hooks)
+register_hook_registry("generic", _generic_hooks)
+
+
+# ── Default surfaces ─────────────────────────────────────────────────
+
+_DEFAULT_SURFACES: list[IntegrationSurface] = [
+    IntegrationSurface(
+        name="receive", hookType="receive", module="Endpoint",
+        description="Primary receive callback invoked by protocol",
+        callerRestriction="Endpoint only", canRevert=True, mutatesState=True,
+    ),
+]
+
+
+# ── Scenario generators ──────────────────────────────────────────────
+
+_ScenarioGen = Callable[
+    [list[IntegrationSurface], OAppIntegrationInput],
+    list[MisuseScenario],
+]
+_SCENARIO_GENERATORS: list[_ScenarioGen] = []
+
+
+def _register_gen(fn: _ScenarioGen) -> _ScenarioGen:
+    _SCENARIO_GENERATORS.append(fn)
+    return fn
+
+
+@_register_gen
+def _gen_receiver_revert(
+    surfaces: list[IntegrationSurface],
+    inp: OAppIntegrationInput,
+) -> list[MisuseScenario]:
+    """Receiver hook reverts, blocking message delivery."""
+    recv = [s for s in surfaces if s.hookType == "receive"]
+    out: list[MisuseScenario] = []
+    for s in recv:
+        safe = inp.annotations.get(f"{s.name}:revert-safe", "").lower() in (
+            "true", "yes", "handled",
+        )
+        if safe:
+            continue
+        out.append(MisuseScenario(
+            id=f"receiver-revert-{s.name}",
+            title=f"Receiver revert in {s.name}",
+            targetHook=s.name,
+            violatedAssumption="Receive hook always succeeds",
+            category="receiver-revert",
+            severity="high",
+            protocolConsequence="Message stuck in endpoint; channel may block",
+            oappConsequence="Incoming message never applied; user funds may be locked",
+            preconditions=["OApp receive hook reverts unconditionally or conditionally"],
+            recommendedHarness=(
+                f"Deploy hostile OApp that reverts in {s.name}; "
+                "send message and assert protocol handles gracefully"
+            ),
+            mitigationNote="Protocol should offer retry / clear mechanism or non-blocking delivery",
+            faultClass="dangerous-integration-assumption",
+        ))
+    return out
+
+
+@_register_gen
+def _gen_receiver_partial_mutation(
+    surfaces: list[IntegrationSurface],
+    inp: OAppIntegrationInput,
+) -> list[MisuseScenario]:
+    """Receiver partially mutates state then reverts."""
+    recv = [s for s in surfaces if s.hookType == "receive" and s.mutatesState]
+    if not recv:
+        return []
+    return [MisuseScenario(
+        id="receiver-partial-mutation",
+        title="Receiver partially mutates state then fails",
+        targetHook=recv[0].name,
+        violatedAssumption="State changes are atomic with message delivery",
+        category="partial-mutation",
+        severity="critical",
+        protocolConsequence="Protocol marks message delivered but OApp state is inconsistent",
+        oappConsequence="Partial state leads to incorrect balances or stuck logic",
+        preconditions=["OApp performs multiple state writes before reverting",
+                       "Protocol uses try/catch around receive"],
+        recommendedHarness=(
+            "Deploy OApp that writes storage A, then reverts; "
+            "check if storage A persists despite revert"
+        ),
+        mitigationNote="Use checks-effects-interactions or aggregate state changes",
+        faultClass="application-bug",
+    )]
+
+
+@_register_gen
+def _gen_compose_misbehave(
+    surfaces: list[IntegrationSurface],
+    inp: OAppIntegrationInput,
+) -> list[MisuseScenario]:
+    """Compose hook misbehaves."""
+    if not inp.hasComposeHook:
+        return []
+    return [MisuseScenario(
+        id="compose-misbehave",
+        title="Compose hook misbehaves or reverts",
+        targetHook="lzCompose",
+        violatedAssumption="Compose hook executes correctly after initial receive",
+        category="compose-failure",
+        severity="high",
+        protocolConsequence="Composed message stuck; may require manual intervention",
+        oappConsequence="Multi-step workflow halted; downstream effects lost",
+        preconditions=["OApp registers compose hook",
+                       "Compose callback reverts or consumes excessive gas"],
+        recommendedHarness=(
+            "Deploy OApp with compose that reverts / infinite-loops; "
+            "verify protocol isolates failure"
+        ),
+        mitigationNote="Protocol should allow retry of compose step independently",
+        faultClass="dangerous-integration-assumption",
+    )]
+
+
+@_register_gen
+def _gen_inspector_reject(
+    surfaces: list[IntegrationSurface],
+    inp: OAppIntegrationInput,
+) -> list[MisuseScenario]:
+    """Message inspector rejects unexpectedly."""
+    if not inp.hasMessageInspector:
+        return []
+    return [MisuseScenario(
+        id="inspector-unexpected-reject",
+        title="Message inspector rejects valid message",
+        targetHook="messageInspector",
+        violatedAssumption="Inspector only rejects truly malicious messages",
+        category="inspector-reject",
+        severity="high",
+        protocolConsequence="Valid messages censored or delayed",
+        oappConsequence="Legitimate traffic blocked; potential DDoS of service",
+        preconditions=["OApp configures message inspector",
+                       "Inspector logic has false-positive path"],
+        recommendedHarness=(
+            "Deploy inspector that rejects based on payload length; "
+            "send valid message matching rejection criteria"
+        ),
+        mitigationNote="Inspectors should be tested against full payload corpus",
+        faultClass="dangerous-integration-assumption",
+    )]
+
+
+@_register_gen
+def _gen_ordering_misuse(
+    surfaces: list[IntegrationSurface],
+    inp: OAppIntegrationInput,
+) -> list[MisuseScenario]:
+    """OApp assumes stronger ordering than protocol provides."""
+    if not inp.hasOrderedNonce:
+        return []
+    return [MisuseScenario(
+        id="ordering-assumption-misuse",
+        title="OApp assumes stronger ordering than protocol provides",
+        targetHook="receive",
+        violatedAssumption="Messages delivered in strict nonce order",
+        category="ordering-misuse",
+        severity="high",
+        protocolConsequence="Out-of-order delivery may violate OApp invariants",
+        oappConsequence="State machine corruption, double-counting, or skipped operations",
+        preconditions=["OApp sets ordered nonce flag",
+                       "Protocol delivers with best-effort ordering or allows skip"],
+        recommendedHarness=(
+            "Send messages 1,2,3; deliver 1,3 (skip 2); "
+            "verify OApp handles gap correctly"
+        ),
+        mitigationNote="OApp must handle gaps or protocol must guarantee strict order",
+        faultClass="dangerous-integration-assumption",
+    )]
+
+
+@_register_gen
+def _gen_identity_trust(
+    surfaces: list[IntegrationSurface],
+    inp: OAppIntegrationInput,
+) -> list[MisuseScenario]:
+    """OApp trusts sender identity incorrectly."""
+    if not inp.hasTrustedPeerMapping:
+        return []
+    return [MisuseScenario(
+        id="identity-trust-misuse",
+        title="OApp trusts cross-chain identity incorrectly",
+        targetHook="receive",
+        violatedAssumption="msg.sender on source chain maps to trusted peer on dest",
+        category="identity-trust",
+        severity="critical",
+        protocolConsequence="Spoofed origin can bypass OApp access control",
+        oappConsequence="Unauthorized actions executed as trusted peer",
+        preconditions=["OApp uses trusted peer mapping",
+                       "Peer mapping not validated end-to-end"],
+        recommendedHarness=(
+            "Deploy OApp with peer mapping; send message from "
+            "non-peer address; verify rejection"
+        ),
+        mitigationNote="Validate sender === trustedPeer[srcEid] in every receive path",
+        faultClass="application-bug",
+    )]
+
+
+@_register_gen
+def _gen_clear_retry_replay(
+    surfaces: list[IntegrationSurface],
+    inp: OAppIntegrationInput,
+) -> list[MisuseScenario]:
+    """OApp mishandles clear / retry / replay surfaces."""
+    if not inp.hasRetryMechanism:
+        return []
+    return [MisuseScenario(
+        id="clear-retry-replay-misuse",
+        title="OApp mishandles clear / retry / replay",
+        targetHook="receive",
+        violatedAssumption="Clear/retry is idempotent and cannot double-apply effects",
+        category="replay-misuse",
+        severity="critical",
+        protocolConsequence="Message replayed or re-executed",
+        oappConsequence="Double-mint, double-transfer, or state corruption",
+        preconditions=["Protocol exposes retry/clear API",
+                       "OApp does not guard against re-execution"],
+        recommendedHarness=(
+            "Deliver message; call clear; re-deliver same message; "
+            "assert OApp rejects or is idempotent"
+        ),
+        mitigationNote="OApp must track processed message GUIDs or nonces",
+        faultClass="application-bug",
+    )]
+
+
+@_register_gen
+def _gen_decimal_conversion(
+    surfaces: list[IntegrationSurface],
+    inp: OAppIntegrationInput,
+) -> list[MisuseScenario]:
+    """OApp loses value under decimal conversion."""
+    if not inp.hasDecimalConversion:
+        return []
+    return [MisuseScenario(
+        id="decimal-conversion-loss",
+        title="Value loss under decimal conversion / dust removal",
+        targetHook="send/receive",
+        violatedAssumption="Token amount is preserved exactly across chains",
+        category="decimal-conversion",
+        severity="high",
+        protocolConsequence="Dust amount trapped in protocol or silently dropped",
+        oappConsequence="User receives less than expected; accumulated dust is unrecoverable",
+        preconditions=["Source and dest tokens have different decimals",
+                       "OApp performs decimal normalization"],
+        recommendedHarness=(
+            "Send amount with trailing precision (e.g. 1.000000001 on 18-dec chain "
+            "to 6-dec chain); verify dust handling"
+        ),
+        mitigationNote=(
+            "Implement explicit dust accounting; emit event for truncated amounts; "
+            "consider value-conservation invariant: amountSent >= amountReceived + dust"
+        ),
+        faultClass="dangerous-integration-assumption",
+    )]
+
+
+@_register_gen
+def _gen_refund_handling(
+    surfaces: list[IntegrationSurface],
+    inp: OAppIntegrationInput,
+) -> list[MisuseScenario]:
+    """Refund address handling misuse."""
+    if not inp.hasRefundHandling:
+        return []
+    return [MisuseScenario(
+        id="refund-address-misuse",
+        title="Refund address set to contract that cannot receive",
+        targetHook="send",
+        violatedAssumption="Refund address can always receive native token",
+        category="refund-handling",
+        severity="medium",
+        protocolConsequence="Excess fees locked in protocol",
+        oappConsequence="User loses refund amount",
+        preconditions=["OApp sets refund address",
+                       "Refund target is a contract without receive/fallback"],
+        recommendedHarness=(
+            "Set refund address to contract without receive(); "
+            "send message with excess fee; verify refund path"
+        ),
+        mitigationNote="Validate refund address can receive, or use pull-based refund pattern",
+        faultClass="application-bug",
+    )]
+
+
+@_register_gen
+def _gen_delegate_config_misuse(
+    surfaces: list[IntegrationSurface],
+    inp: OAppIntegrationInput,
+) -> list[MisuseScenario]:
+    """Delegate config allows untrusted party to change critical settings."""
+    if not inp.hasDelegateConfig:
+        return []
+    return [MisuseScenario(
+        id="delegate-config-misuse",
+        title="Delegate can modify critical OApp config",
+        targetHook="setDelegate",
+        violatedAssumption="Only owner can modify security-critical config",
+        category="delegate-misuse",
+        severity="high",
+        protocolConsequence="DVN/executor config changed by delegate",
+        oappConsequence="Security downgrade without owner awareness",
+        preconditions=["OApp sets a delegate",
+                       "Delegate can call setConfig-style functions"],
+        recommendedHarness=(
+            "Set delegate to hostile address; have delegate change DVN config; "
+            "verify OApp detects or blocks"
+        ),
+        mitigationNote="Restrict delegate permissions to non-security-critical config",
+        faultClass="dangerous-integration-assumption",
+    )]
+
+
+# ── Assumption extraction ────────────────────────────────────────────
+
+
+def _extract_assumptions(
+    scenarios: list[MisuseScenario],
+    surfaces: list[IntegrationSurface],
+) -> list[ProtocolAssumption]:
+    """Extract protocol assumptions from generated scenarios."""
+    assumptions: list[ProtocolAssumption] = []
+    seen: set[str] = set()
+    for sc in scenarios:
+        key = sc.violatedAssumption
+        if key in seen or not key:
+            continue
+        seen.add(key)
+        check_type = "protocol-assumption-check"
+        if sc.faultClass == "application-bug":
+            check_type = "application-assumption-check"
+        assumptions.append(ProtocolAssumption(
+            id=f"assumption-{sc.id}",
+            assumption=sc.violatedAssumption,
+            surface=sc.targetHook,
+            violationImpact=sc.protocolConsequence,
+            checkType=check_type,
+            invariant=sc.recommendedHarness,
+        ))
+    return assumptions
+
+
+# ── Hostile OApp profiles ────────────────────────────────────────────
+
+
+def _generate_hostile_profiles(
+    scenarios: list[MisuseScenario],
+) -> list[HostileOAppProfile]:
+    """Generate reusable hostile mock OApp profiles from scenarios."""
+    profiles: list[HostileOAppProfile] = []
+    # Group by category
+    categories: dict[str, list[MisuseScenario]] = {}
+    for sc in scenarios:
+        categories.setdefault(sc.category, []).append(sc)
+
+    _PROFILE_TEMPLATES: dict[str, tuple[str, str, str]] = {
+        "receiver-revert": (
+            "RevertingReceiver",
+            "OApp that always reverts in receive hook",
+            "revert('hostile') in receive callback",
+        ),
+        "partial-mutation": (
+            "PartialMutator",
+            "OApp that writes state then reverts",
+            "write storage slot A; revert()",
+        ),
+        "compose-failure": (
+            "FailingComposer",
+            "OApp with compose hook that fails",
+            "revert or infinite loop in compose callback",
+        ),
+        "inspector-reject": (
+            "OverzealousInspector",
+            "Message inspector that rejects valid messages",
+            "reject if payload.length > 0",
+        ),
+        "ordering-misuse": (
+            "OrderDependentOApp",
+            "OApp that assumes strict message ordering",
+            "require(nonce == lastNonce + 1) in receive",
+        ),
+        "identity-trust": (
+            "OpenPeerOApp",
+            "OApp that accepts messages from any peer",
+            "skip peer validation in receive",
+        ),
+        "replay-misuse": (
+            "ReplayableReceiver",
+            "OApp that does not guard against re-execution",
+            "no GUID/nonce tracking in receive",
+        ),
+        "decimal-conversion": (
+            "PrecisionLossOFT",
+            "OFT that silently drops dust on decimal conversion",
+            "truncate amount without dust accounting",
+        ),
+        "refund-handling": (
+            "BrokenRefundOApp",
+            "OApp that sets refund to non-payable contract",
+            "set refund = address(this) without receive()",
+        ),
+        "delegate-misuse": (
+            "HostileDelegate",
+            "Delegate that changes security config",
+            "call setConfig to downgrade DVN set",
+        ),
+    }
+
+    for cat, scs in categories.items():
+        tmpl = _PROFILE_TEMPLATES.get(cat)
+        if not tmpl:
+            continue
+        name, desc, behaviour = tmpl
+        profiles.append(HostileOAppProfile(
+            id=f"hostile-{cat}",
+            name=name,
+            description=desc,
+            behaviour=behaviour,
+            targetHooks=[sc.targetHook for sc in scs],
+        ))
+
+    return profiles
+
+
+# ── Value-conservation invariants ────────────────────────────────────
+
+
+def _value_conservation_invariants(inp: OAppIntegrationInput) -> list[ProtocolAssumption]:
+    """Generate value-conservation invariant suggestions for OFT-like integrations."""
+    if not inp.hasDecimalConversion:
+        return []
+    return [
+        ProtocolAssumption(
+            id="value-conservation-send-receive",
+            assumption="amountSent >= amountReceived + dust on every transfer",
+            surface="send/receive",
+            violationImpact="Value created or destroyed across chains",
+            checkType="protocol-assumption-check",
+            invariant="assert amountSent == amountReceived + dustAccounted",
+        ),
+        ProtocolAssumption(
+            id="value-conservation-dust-recovery",
+            assumption="Dust amount is recoverable or explicitly accounted",
+            surface="send",
+            violationImpact="Small amounts permanently locked in protocol",
+            checkType="protocol-assumption-check",
+            invariant="assert dust(amount, srcDec, dstDec) is emitted or refunded",
+        ),
+    ]
+
+
+# ── Risk scoring ─────────────────────────────────────────────────────
+
+
+def compute_risk_summary(scenarios: list[MisuseScenario]) -> str:
+    if not scenarios:
+        return "low — no OApp integration misuse scenarios detected"
+    severities = [s.severity.lower() for s in scenarios]
+    if "critical" in severities:
+        n = severities.count("critical")
+        return f"critical — {n} critical OApp misuse scenario(s) detected"
+    if "high" in severities:
+        n = severities.count("high")
+        return f"high — {n} high-severity OApp misuse scenario(s) detected"
+    n = len(scenarios)
+    return f"medium — {n} OApp misuse scenario(s) detected"
+
+
+# ── Validation ───────────────────────────────────────────────────────
+
+
+def _validate_input(inp: OAppIntegrationInput) -> list[str]:
+    errors: list[str] = []
+    seen: set[str] = set()
+    for s in inp.surfaces:
+        if not s.name:
+            errors.append("Surface with empty name")
+        elif s.name in seen:
+            errors.append(f"Duplicate surface name: {s.name}")
+        else:
+            seen.add(s.name)
+    return errors
+
+
+# ── Markdown rendering ───────────────────────────────────────────────
+
+
+def _render_markdown(report: OAppIntegrationReport) -> str:
+    lines: list[str] = []
+    lines.append("# OApp Integration Misuse Analysis")
+    lines.append("")
+
+    # ── Hook inventory
+    lines.append("## Hook Inventory")
+    lines.append("")
+    if report.surfaces:
+        lines.append("| Hook | Type | Module | Caller | Can Revert | Mutates |")
+        lines.append("|------|------|--------|--------|------------|---------|")
+        for s in report.surfaces:
+            lines.append(
+                f"| {s.name} | {s.hookType} | {s.module} "
+                f"| {s.callerRestriction} | {s.canRevert} | {s.mutatesState} |"
+            )
+    else:
+        lines.append("No integration surfaces provided.")
+    lines.append("")
+
+    # ── Assumption matrix
+    lines.append("## Integration Assumption Matrix")
+    lines.append("")
+    if report.assumptions:
+        lines.append("| ID | Assumption | Surface | Check Type | Impact |")
+        lines.append("|----|-----------|---------|------------|--------|")
+        for a in report.assumptions:
+            lines.append(
+                f"| {a.id} | {a.assumption} | {a.surface} "
+                f"| {a.checkType} | {a.violationImpact} |"
+            )
+    else:
+        lines.append("No assumptions extracted.")
+    lines.append("")
+
+    # ── Hostile OApp scenario table
+    lines.append("## Hostile OApp Scenarios")
+    lines.append("")
+    if report.scenarios:
+        for sc in report.scenarios:
+            sev_tag = f"[{sc.severity.upper()}]"
+            lines.append(f"### {sev_tag} {sc.title}")
+            lines.append("")
+            lines.append(f"**ID:** `{sc.id}`  ")
+            lines.append(f"**Target hook:** {sc.targetHook}  ")
+            lines.append(f"**Category:** {sc.category}  ")
+            lines.append(f"**Fault class:** {sc.faultClass}")
+            lines.append("")
+            lines.append(f"**Violated assumption:** {sc.violatedAssumption}")
+            lines.append("")
+            lines.append(f"**Protocol consequence:** {sc.protocolConsequence}  ")
+            lines.append(f"**OApp consequence:** {sc.oappConsequence}")
+            lines.append("")
+            if sc.preconditions:
+                lines.append("**Preconditions:**")
+                for p in sc.preconditions:
+                    lines.append(f"- {p}")
+                lines.append("")
+            lines.append(f"**Recommended harness:** {sc.recommendedHarness}")
+            lines.append("")
+            lines.append(f"**Mitigation:** {sc.mitigationNote}")
+            lines.append("")
+    else:
+        lines.append("No hostile OApp scenarios detected.")
+        lines.append("")
+
+    # ── Outcome summary
+    lines.append("## Likely Outcomes")
+    lines.append("")
+    outcome_cats = {
+        "loss": ["decimal-conversion", "refund-handling"],
+        "stuck-message": ["receiver-revert", "compose-failure", "inspector-reject"],
+        "censorship": ["inspector-reject", "ordering-misuse"],
+        "duplication": ["replay-misuse"],
+    }
+    for outcome, cats in outcome_cats.items():
+        matching = [sc for sc in report.scenarios if sc.category in cats]
+        if matching:
+            lines.append(f"**{outcome.title()}:** {len(matching)} scenario(s)")
+            for sc in matching:
+                lines.append(f"- {sc.title} ({sc.severity})")
+            lines.append("")
+
+    # ── Best dynamic harness candidates
+    lines.append("## Best Dynamic Harness Candidates")
+    lines.append("")
+    if report.hostileProfiles:
+        for hp in report.hostileProfiles:
+            lines.append(f"### {hp.name}")
+            lines.append(f"- **Description:** {hp.description}")
+            lines.append(f"- **Behaviour:** {hp.behaviour}")
+            lines.append(f"- **Target hooks:** {', '.join(hp.targetHooks)}")
+            lines.append("")
+    else:
+        lines.append("No hostile profiles generated.")
+        lines.append("")
+
+    # ── Validation errors
+    if report.validationErrors:
+        lines.append("## Validation Errors")
+        lines.append("")
+        for err in report.validationErrors:
+            lines.append(f"- {err}")
+        lines.append("")
+
+    # ── Risk summary
+    lines.append("---")
+    lines.append(f"**Risk summary:** {report.riskSummary}")
+    lines.append("")
+
+    return "\n".join(lines)
+
+
+# ── Main entry point ─────────────────────────────────────────────────
+
+
+def analyze_oapp_integration_misuse(
+    inp: OAppIntegrationInput,
+    *,
+    output_dir: Path | None = None,
+) -> OAppIntegrationReport:
+    """Analyse OApp integration surfaces for misuse scenarios.
+
+    Parameters
+    ----------
+    inp:
+        Integration surfaces, feature flags, and annotations.
+    output_dir:
+        Optional directory to write artefacts to.
+    """
+    _log(f"Analysing OApp integration misuse (surfaces={len(inp.surfaces)}, "
+         f"protocol={inp.protocol!r})")
+
+    # Validate
+    errors = _validate_input(inp)
+
+    # Resolve surfaces: user-supplied + protocol registry + defaults
+    surfaces = list(inp.surfaces)
+    if inp.protocol:
+        factory = get_hook_registry(inp.protocol)
+        if factory:
+            registry_surfaces = factory(inp.protocol)
+            existing_names = {s.name for s in surfaces}
+            for rs in registry_surfaces:
+                if rs.name not in existing_names:
+                    surfaces.append(rs)
+    if not surfaces:
+        surfaces = list(_DEFAULT_SURFACES)
+
+    # Generate scenarios
+    scenarios: list[MisuseScenario] = []
+    for gen in _SCENARIO_GENERATORS:
+        scenarios.extend(gen(surfaces, inp))
+
+    # Extract assumptions
+    assumptions = _extract_assumptions(scenarios, surfaces)
+    assumptions.extend(_value_conservation_invariants(inp))
+
+    # Generate hostile profiles
+    profiles = _generate_hostile_profiles(scenarios)
+
+    # Risk summary
+    risk = compute_risk_summary(scenarios)
+
+    report = OAppIntegrationReport(
+        surfaces=surfaces,
+        scenarios=scenarios,
+        hostileProfiles=profiles,
+        assumptions=assumptions,
+        validationErrors=errors,
+        riskSummary=risk,
+        notes=inp.notes,
+    )
+
+    # Write artefacts
+    if output_dir:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        raw_path = output_dir / "oapp-integration-misuse.json"
+        raw_path.write_text(json.dumps(report.to_dict(), indent=2))
+        _log(f"Wrote {raw_path}")
+
+        md = _render_markdown(report)
+        md_path = output_dir / "oapp-integration-misuse.md"
+        md_path.write_text(md)
+        _log(f"Wrote {md_path}")
+
+    return report

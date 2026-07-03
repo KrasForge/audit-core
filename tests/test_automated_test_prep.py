@@ -10,8 +10,10 @@ from audit_core.phases.p5_dynamic_analysis.automated_test_prep import (
     _detect_framework,
     _extract_erc4626_targets,
     _extract_vendored_diffs,
+    _is_sep41,
     generate_erc4626_scaffold,
     parse_ape_test_json,
+    parse_cargo_test_output,
     parse_forge_test_json,
     parse_hardhat_test_json,
     parse_invcon_plus_output,
@@ -442,6 +444,213 @@ class TestRunAutomatedTestPrep:
 
     def test_erc4626_scaffolds(self, tmp_path):
         fp = {"ercsDetected": ["ERC-4626"], "category": "Vault"}
+        result = run_automated_test_prep(
+            tmp_path, {}, fp, {}, output_dir=tmp_path, skip_tools=True,
+        )
+        assert len(result.differentialScaffolds) == 1
+
+
+# ── Soroban: framework detection ─────────────────────────────────────────
+
+class TestDetectFrameworkSoroban:
+    def test_soroban_cargo_toml(self, tmp_path):
+        (tmp_path / "Cargo.toml").write_text(
+            '[dependencies]\nsoroban-sdk = "20"\n'
+        )
+        assert _detect_framework(tmp_path, {}) == "soroban"
+
+    def test_generic_cargo_toml(self, tmp_path):
+        (tmp_path / "Cargo.toml").write_text(
+            '[dependencies]\nserde = "1"\n'
+        )
+        assert _detect_framework(tmp_path, {}) == "cargo"
+
+    def test_soroban_overrides_foundry(self, tmp_path):
+        # When only Cargo.toml with soroban-sdk is present (no foundry.toml), soroban wins
+        (tmp_path / "Cargo.toml").write_text("[dependencies]\nsoroban-sdk = \"20\"\n")
+        assert _detect_framework(tmp_path, {}) == "soroban"
+
+
+# ── Soroban: cargo test output parser ─────────────────────────────────────
+
+class TestParseCargoTestOutput:
+    def test_empty(self):
+        result = parse_cargo_test_output("")
+        assert result.totalTests == 0
+
+    def test_single_pass(self):
+        raw = "test token::tests::test_transfer ... ok\ntest result: ok. 1 passed; 0 failed"
+        result = parse_cargo_test_output(raw)
+        assert result.passed == 1
+        assert result.failed == 0
+        assert result.framework == "soroban"
+
+    def test_single_fail(self):
+        raw = "test token::tests::test_overflow ... FAILED\ntest result: FAILED. 0 passed; 1 failed"
+        result = parse_cargo_test_output(raw)
+        assert result.failed == 1
+        assert result.passed == 0
+        assert "token::tests::test_overflow" in result.failedTests
+
+    def test_ignored_counted_as_skipped(self):
+        raw = "test token::tests::test_noop ... ignored\ntest result: ok. 0 passed; 0 failed; 1 ignored\n"
+        result = parse_cargo_test_output(raw)
+        assert result.skipped == 1
+        assert result.passed == 0
+
+    def test_mixed(self):
+        raw = (
+            "test a::test_one ... ok\n"
+            "test a::test_two ... FAILED\n"
+            "test a::test_skip ... ignored\n"
+            "test result: FAILED. 1 passed; 1 failed; 1 ignored"
+        )
+        result = parse_cargo_test_output(raw)
+        assert result.totalTests == 3
+        assert result.passed == 1
+        assert result.failed == 1
+        assert result.skipped == 1
+
+    def test_summary_only_fallback(self):
+        raw = "test result: ok. 5 passed; 0 failed; 2 ignored"
+        result = parse_cargo_test_output(raw)
+        assert result.totalTests == 7
+        assert result.passed == 5
+
+
+# ── Soroban: run_existing_test_suite cargo dispatch ───────────────────────
+
+class TestRunExistingTestSuiteSoroban:
+    def _completed(self, stdout="", rc=0):
+        m = type("CP", (), {})()
+        m.stdout = stdout
+        m.stderr = ""
+        m.returncode = rc
+        return m
+
+    @patch("audit_core.phases.p5_dynamic_analysis.automated_test_prep.which")
+    @patch("audit_core.phases.p5_dynamic_analysis.automated_test_prep.run")
+    def test_cargo_dispatch_soroban(self, mock_run, mock_which, tmp_path):
+        (tmp_path / "Cargo.toml").write_text("[dependencies]\nsoroban-sdk = \"20\"\n")
+        cargo_out = (
+            "test tests::test_ok ... ok\n"
+            "test result: ok. 1 passed; 0 failed"
+        )
+        mock_which.return_value = "/usr/bin/cargo"
+        mock_run.return_value = self._completed(stdout=cargo_out)
+        result = run_existing_test_suite(tmp_path, {})
+        assert result.framework == "soroban"
+        assert result.totalTests == 1
+        assert result.passed == 1
+
+    def test_cargo_dispatch_no_cargo_binary(self, tmp_path):
+        (tmp_path / "Cargo.toml").write_text("[dependencies]\nsoroban-sdk = \"20\"\n")
+        with patch(
+            "audit_core.phases.p5_dynamic_analysis.automated_test_prep.which",
+            return_value=None,
+        ):
+            result = run_existing_test_suite(tmp_path, {})
+        # Falls back gracefully — no tests, no crash
+        assert result.totalTests == 0
+
+
+# ── Soroban: invariant discovery (Kani) ──────────────────────────────────
+
+class TestRunInvariantDiscoverySoroban:
+    def _completed(self, stdout="", rc=0):
+        m = type("CP", (), {})()
+        m.stdout = stdout
+        m.stderr = ""
+        m.returncode = rc
+        return m
+
+    @patch("audit_core.phases.p5_dynamic_analysis.automated_test_prep.which")
+    @patch("audit_core.phases.p5_dynamic_analysis.automated_test_prep.run")
+    def test_kani_dispatch(self, mock_run, mock_which, tmp_path):
+        (tmp_path / "Cargo.toml").write_text("[dependencies]\nsoroban-sdk = \"20\"\n")
+        kani_json = json.dumps([
+            {"property": "kani::invariant::transfer_preserves_supply", "status": "satisfied"},
+            {"property": "kani::invariant::no_reentrancy", "status": "violated"},
+        ])
+        fp = {"framework": "soroban"}
+        mock_which.return_value = "/usr/bin/kani"
+        mock_run.return_value = self._completed(stdout=kani_json)
+        invs = run_invariant_discovery(tmp_path, fp, {})
+        assert len(invs) == 2
+        sources = {i.source for i in invs}
+        assert "kani" in sources
+
+    def test_kani_not_available(self, tmp_path):
+        (tmp_path / "Cargo.toml").write_text("[dependencies]\nsoroban-sdk = \"20\"\n")
+        fp = {"framework": "soroban"}
+        with patch(
+            "audit_core.phases.p5_dynamic_analysis.automated_test_prep.which",
+            return_value=None,
+        ):
+            invs = run_invariant_discovery(tmp_path, fp, {})
+        assert invs == []
+
+    @patch("audit_core.phases.p5_dynamic_analysis.automated_test_prep.which")
+    @patch("audit_core.phases.p5_dynamic_analysis.automated_test_prep.run")
+    def test_kani_non_array_json_ignored(self, mock_run, mock_which, tmp_path):
+        (tmp_path / "Cargo.toml").write_text("[dependencies]\nsoroban-sdk = \"20\"\n")
+        fp = {"framework": "soroban"}
+        mock_which.return_value = "/usr/bin/kani"
+        mock_run.return_value = self._completed(stdout='{"error": "build failed"}')
+        invs = run_invariant_discovery(tmp_path, fp, {})
+        assert invs == []
+
+
+# ── Soroban: SEP-41 scaffold helpers ─────────────────────────────────────
+
+class TestSep41Helpers:
+    def test_is_sep41_true(self):
+        assert _is_sep41({"ercsDetected": ["SEP-41"]}) is True
+
+    def test_is_sep41_no_hyphen(self):
+        assert _is_sep41({"ercsDetected": ["SEP41"]}) is True
+
+    def test_is_sep41_false(self):
+        assert _is_sep41({"ercsDetected": ["ERC-20"]}) is False
+
+    def test_is_sep41_empty(self):
+        assert _is_sep41({}) is False
+
+    def test_is_sep41_none(self):
+        assert _is_sep41({"ercsDetected": None}) is False
+
+
+# ── Soroban: differential scaffold generation ────────────────────────────
+
+class TestDifferentialScaffoldSoroban:
+    def test_sep41_scaffold_generated(self, tmp_path):
+        fp = {"framework": "soroban", "ercsDetected": ["SEP-41"]}
+        scaffolds = run_differential_scaffold_generation(tmp_path, fp, {}, output_dir=tmp_path)
+        assert len(scaffolds) == 1
+        assert scaffolds[0].scaffoldPath.endswith(".rs")
+
+    def test_sep41_scaffold_file_written(self, tmp_path):
+        fp = {"framework": "soroban", "ercsDetected": ["SEP-41"]}
+        run_differential_scaffold_generation(tmp_path, fp, {}, output_dir=tmp_path)
+        rs_files = list(tmp_path.rglob("*.rs"))
+        assert len(rs_files) == 1
+        content = rs_files[0].read_text()
+        assert "transfer" in content or "total_supply" in content
+
+    def test_soroban_no_sep41_no_scaffold(self, tmp_path):
+        fp = {"framework": "soroban", "ercsDetected": ["SEP-20"]}
+        scaffolds = run_differential_scaffold_generation(tmp_path, fp, {}, output_dir=tmp_path)
+        assert scaffolds == []
+
+    def test_evm_path_unchanged(self, tmp_path):
+        fp = {"ercsDetected": ["ERC-4626"], "category": "Vault"}
+        scaffolds = run_differential_scaffold_generation(tmp_path, fp, {}, output_dir=tmp_path)
+        assert len(scaffolds) == 1
+        path = scaffolds[0].scaffoldPath
+        assert path.endswith(".sol") or path.endswith(".t.sol") or path.endswith(".json")
+
+    def test_orchestrator_sep41(self, tmp_path):
+        fp = {"framework": "soroban", "ercsDetected": ["SEP-41"]}
         result = run_automated_test_prep(
             tmp_path, {}, fp, {}, output_dir=tmp_path, skip_tools=True,
         )

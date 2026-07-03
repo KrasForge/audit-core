@@ -631,3 +631,269 @@ class TestRunFPClassificationWithThreatModel:
         )
         assert len(result.suspicious) == 1
         assert len(result.dismissed) == 0
+
+
+# ── Soroban / Rust FP classification ──────────────────────────────────────
+
+
+class TestExtractContextSoroban:
+    def test_is_soroban_flag(self):
+        ctx = extract_context({"framework": "soroban"}, {})
+        assert ctx["is_soroban"] is True
+
+    def test_not_soroban(self):
+        ctx = extract_context({"framework": "solidity"}, {})
+        assert ctx["is_soroban"] is False
+
+    def test_no_framework(self):
+        ctx = extract_context({}, {})
+        assert ctx["is_soroban"] is False
+
+
+class TestClassifyStaticFPSoroban:
+    def test_needless_pass_by_value_env(self):
+        result = classify_static_fp(
+            "clippy::needless_pass_by_value", "lib.rs",
+            "env passed by value", is_soroban=True,
+        )
+        assert result is not None
+        assert "Soroban convention" in result
+
+    def test_too_many_arguments(self):
+        result = classify_static_fp(
+            "clippy::too_many_arguments", "lib.rs",
+            "function has 8 args", is_soroban=True,
+        )
+        assert result is not None
+        assert "entry point" in result.lower()
+
+    def test_dead_code_underscore(self):
+        result = classify_static_fp(
+            "dead_code", "lib.rs", "unused fn", is_soroban=True,
+        )
+        assert result is not None
+        assert "informational" in result.lower()
+
+    def test_module_name_repetitions(self):
+        result = classify_static_fp(
+            "clippy::module_name_repetitions", "token/src/token.rs",
+            "item name starts with module name", is_soroban=True,
+        )
+        assert result is not None
+        assert "style" in result.lower()
+
+    def test_unused_variables(self):
+        result = classify_static_fp(
+            "unused_variables", "lib.rs", "unused var x", is_soroban=True,
+        )
+        assert result is not None
+
+    def test_soroban_rules_not_used_for_solidity(self):
+        """Soroban-specific rules should NOT fire when is_soroban=False."""
+        result = classify_static_fp(
+            "clippy::needless_pass_by_value", "lib.rs",
+            "env passed by value", is_soroban=False,
+        )
+        assert result is None
+
+    def test_solidity_rules_not_used_for_soroban(self):
+        """Solidity-specific rules should NOT fire when is_soroban=True."""
+        result = classify_static_fp(
+            "solc-version", "Vault.sol", "pragma issue", is_soroban=True,
+        )
+        assert result is None
+
+    def test_no_match_soroban(self):
+        result = classify_static_fp(
+            "unguarded-write", "lib.rs",
+            "storage write without auth", is_soroban=True,
+        )
+        assert result is None
+
+
+class TestClassifyContextFPSoroban:
+    def _ctx(self, **overrides):
+        base = {
+            "authModel": "soroban-auth",
+            "upgradeModel": "none",
+            "compositionModel": "",
+            "has_access_control": True,
+            "is_upgradeable": False,
+            "actor_names": {"admin"},
+            "uses_transient_storage": False,
+            "has_loop_bounds": False,
+            "is_l2": False,
+            "is_soroban": True,
+        }
+        base.update(overrides)
+        return base
+
+    def test_require_auth_guard_dismisses(self):
+        ctx = self._ctx()
+        result = classify_context_fp(
+            "missing-auth", "lib.rs",
+            "missing access control — require_auth called", ctx,
+        )
+        assert result is not None
+        assert "require_auth" in result
+
+    def test_require_auth_no_match_without_keyword(self):
+        ctx = self._ctx()
+        result = classify_context_fp(
+            "missing-auth", "lib.rs",
+            "missing access control", ctx,
+        )
+        # Without "require_auth" in combined, the Soroban-specific rule shouldn't fire
+        # (but the generic actor-based rule might fire for "admin" actor)
+        # What matters is the function doesn't crash
+        assert result is None or "require_auth" not in (result or "")
+
+    def test_checked_arithmetic_dismisses(self):
+        ctx = self._ctx()
+        result = classify_context_fp(
+            "integer-overflow", "math.rs",
+            "possible overflow in checked addition", ctx,
+        )
+        assert result is not None
+        assert "checked arithmetic" in result
+
+    def test_panic_with_guard_dismisses(self):
+        ctx = self._ctx()
+        result = classify_context_fp(
+            "unwrap-usage", "lib.rs",
+            "unwrap on value with require guard", ctx,
+        )
+        assert result is not None
+        assert "guard" in result.lower()
+
+    def test_panic_without_guard_no_dismiss(self):
+        ctx = self._ctx()
+        result = classify_context_fp(
+            "unwrap-usage", "lib.rs",
+            "unwrap on optional value", ctx,
+        )
+        assert result is None
+
+    def test_soroban_rules_not_for_solidity(self):
+        ctx = self._ctx(is_soroban=False)
+        result = classify_context_fp(
+            "integer-overflow", "Math.sol",
+            "possible overflow in checked addition", ctx,
+        )
+        # Soroban checked-arithmetic rule shouldn't fire for Solidity
+        assert result is None
+
+
+class TestIsTestFileSoroban:
+    def test_rust_test_suffix(self):
+        assert is_test_file("contracts/src/token_test.rs") is True
+
+    def test_rust_tests_dir(self):
+        assert is_test_file("tests/integration.rs") is True
+
+    def test_rust_test_prefix(self):
+        assert is_test_file("test_helpers.rs") is True
+
+    def test_rust_source_not_test(self):
+        assert is_test_file("contracts/src/lib.rs") is False
+
+
+class TestRunFPClassificationSoroban:
+    def test_soroban_static_fp_dismissed(self, tmp_path):
+        """Soroban static FP rules dismiss Clippy style findings."""
+        triage = _triage_dict(suspicious=[
+            _suspicious(
+                detector="clippy::needless_pass_by_value",
+                file="contracts/src/lib.rs",
+                reason="env passed by value",
+            ),
+        ])
+        fp = {"framework": "soroban"}
+        result = run_fp_classification(
+            triage, fp, {}, output_dir=tmp_path,
+        )
+        assert len(result.dismissed) == 1
+        assert len(result.suspicious) == 0
+        assert "Soroban" in result.dismissed[0].dismissalReason
+
+    def test_soroban_context_fp_require_auth(self, tmp_path):
+        """Soroban context rule: require_auth-guarded function is FP."""
+        triage = _triage_dict(suspicious=[
+            _suspicious(
+                detector="missing-auth",
+                file="contracts/src/lib.rs",
+                reason="missing access control — require_auth present",
+            ),
+        ])
+        fp = {"framework": "soroban"}
+        actors = {"authModel": "soroban-auth", "actors": [{"name": "admin"}]}
+        result = run_fp_classification(
+            triage, fp, actors, output_dir=tmp_path,
+        )
+        assert len(result.dismissed) == 1
+        assert "require_auth" in result.dismissed[0].dismissalReason
+
+    def test_soroban_real_finding_not_dismissed(self, tmp_path):
+        """Real Soroban findings should NOT be dismissed."""
+        triage = _triage_dict(suspicious=[
+            _suspicious(
+                detector="unguarded-write",
+                file="contracts/src/lib.rs",
+                reason="storage write without authorization check",
+            ),
+        ])
+        fp = {"framework": "soroban"}
+        result = run_fp_classification(
+            triage, fp, {}, output_dir=tmp_path,
+        )
+        assert len(result.suspicious) == 1
+        assert len(result.dismissed) == 0
+
+    def test_soroban_test_file_dismissed(self, tmp_path):
+        """Test files still get dismissed for Soroban projects."""
+        triage = _triage_dict(suspicious=[
+            _suspicious(
+                detector="unguarded-write",
+                file="tests/test_token.rs",
+                reason="storage write in test",
+            ),
+        ])
+        fp = {"framework": "soroban"}
+        result = run_fp_classification(
+            triage, fp, {}, output_dir=tmp_path,
+        )
+        assert len(result.dismissed) == 1
+        assert "test" in result.dismissed[0].dismissalReason.lower()
+
+    def test_soroban_checked_arithmetic_dismissed(self, tmp_path):
+        """Soroban context: checked arithmetic overflow is FP."""
+        triage = _triage_dict(suspicious=[
+            _suspicious(
+                detector="integer-overflow",
+                file="contracts/src/math.rs",
+                reason="possible overflow in checked calculation",
+            ),
+        ])
+        fp = {"framework": "soroban"}
+        result = run_fp_classification(
+            triage, fp, {}, output_dir=tmp_path,
+        )
+        assert len(result.dismissed) == 1
+        assert "checked" in result.dismissed[0].dismissalReason.lower()
+
+    def test_solidity_not_affected_by_soroban_rules(self, tmp_path):
+        """Solidity findings should NOT hit Soroban-specific rules."""
+        triage = _triage_dict(suspicious=[
+            _suspicious(
+                detector="clippy::needless_pass_by_value",
+                file="contracts/src/lib.rs",
+                reason="env passed by value",
+            ),
+        ])
+        fp = {"framework": "solidity"}
+        result = run_fp_classification(
+            triage, fp, {}, output_dir=tmp_path,
+        )
+        # Solidity rule set doesn't have clippy rules → not dismissed
+        assert len(result.suspicious) == 1
+        assert len(result.dismissed) == 0

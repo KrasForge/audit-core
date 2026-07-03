@@ -94,5 +94,17 @@
     }
   ],
   "attackTrees": [],
+  "externalStateDependencies": [
+    {
+      "file": "",
+      "function": "",
+      "externalCall": "",
+      "dependencyType": "",
+      "inTxManipulable": false,
+      "validationFound": false,
+      "risk": "",
+      "note": ""
+    }
+  ],
   "notes": ""
 }

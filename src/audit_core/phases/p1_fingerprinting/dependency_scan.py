@@ -525,6 +525,18 @@ def run_dependency_scan(
     """
     Execute Pass 4 Dependency Scan and return list of Dependencies.
     """
+    # Detect Soroban from scope or fingerprint
+    fw = (scope.get("target", {}).get("framework") or "").lower()
+    if not fw:
+        fw = (fingerprint.get("framework") or "").lower()
+    is_soroban = "soroban" in fw
+
+    if is_soroban:
+        return _run_soroban_dependency_scan(
+            repo, scope, provenance,
+            output_dir=output_dir, skip_tools=skip_tools,
+        )
+
     source_root = _find_source_root(repo)
     _log(f"source root: {source_root.relative_to(repo)}")
 
@@ -591,5 +603,260 @@ def run_dependency_scan(
                 for v in vendored
             ),
         )
+
+    return deps
+
+
+# ── Soroban / Rust dependency definitions ──────────────────────────────────
+
+_SOROBAN_DEP_DEFS: list[_DepDef] = [
+    # ── Soroban core ─────────────────────────────────────────────────────
+    _DepDef(
+        name="soroban-sdk",
+        type="framework",
+        pattern=re.compile(r'\bsoroban[_-]sdk\b'),
+        bugFamilies=[
+            "Authorization bypass (require_auth missing)",
+            "Storage type misuse (persistent vs temporary vs instance)",
+            "Panic/unwrap in contract code (DoS)",
+            "Integer overflow in unchecked arithmetic",
+        ],
+    ),
+    _DepDef(
+        name="soroban-token-sdk",
+        type="token",
+        pattern=re.compile(r'\bsoroban[_-]token[_-]sdk\b'),
+        bugFamilies=[
+            "Token interface non-compliance (SEP-41)",
+            "Missing authorization on mint/burn",
+            "Allowance race condition",
+        ],
+    ),
+    # ── Stellar primitives ───────────────────────────────────────────────
+    _DepDef(
+        name="stellar-strkey",
+        type="crypto",
+        pattern=re.compile(r'\bstellar[_-]strkey\b'),
+        bugFamilies=[
+            "Address encoding/decoding errors",
+            "Key type confusion (ed25519 vs contract)",
+        ],
+    ),
+    _DepDef(
+        name="stellar-xdr",
+        type="serialization",
+        pattern=re.compile(r'\bstellar[_-]xdr\b'),
+        bugFamilies=[
+            "XDR deserialization panics",
+            "Malformed transaction handling",
+        ],
+    ),
+    # ── Bridge / Messaging ───────────────────────────────────────────────
+    _DepDef(
+        name="LayerZero (Soroban)",
+        type="bridge",
+        pattern=re.compile(r'\b(layerzero|lz[_-]|endpoint[_-]v2|oapp|message[_-]lib)\b', re.IGNORECASE),
+        bugFamilies=[
+            "Message replay",
+            "Endpoint misconfiguration",
+            "Gas limit manipulation",
+            "Cross-chain state sync failure",
+            "Blocked message queue",
+        ],
+    ),
+    # ── Crypto / Auth ────────────────────────────────────────────────────
+    _DepDef(
+        name="ed25519-dalek",
+        type="crypto",
+        pattern=re.compile(r'\bed25519[_-]dalek\b'),
+        bugFamilies=[
+            "Signature malleability",
+            "Batch verification assumptions",
+        ],
+    ),
+    _DepDef(
+        name="sha2 / sha3",
+        type="crypto",
+        pattern=re.compile(r'\b(sha2|sha3|digest)\b'),
+        bugFamilies=[
+            "Hash collision assumptions",
+            "Incorrect digest length",
+        ],
+    ),
+    # ── Serialization ────────────────────────────────────────────────────
+    _DepDef(
+        name="serde",
+        type="serialization",
+        pattern=re.compile(r'\bserde\b'),
+        bugFamilies=[
+            "Deserialization of untrusted data",
+            "Field omission in derived impls",
+        ],
+    ),
+    # ── Rust numeric / math ──────────────────────────────────────────────
+    _DepDef(
+        name="num / num-integer",
+        type="math",
+        pattern=re.compile(r'\b(num[_-]integer|num[_-]traits|num[_-]bigint)\b'),
+        bugFamilies=[
+            "BigInt allocation exhaustion",
+            "Division-by-zero not checked",
+        ],
+    ),
+    _DepDef(
+        name="ethnum / uint",
+        type="math",
+        pattern=re.compile(r'\b(ethnum|uint|primitive[_-]types)\b'),
+        bugFamilies=[
+            "Truncation on type conversion",
+            "Unchecked arithmetic",
+        ],
+    ),
+]
+
+# ── Cargo.toml dependency extraction ────────────────────────────────────────
+
+_CARGO_DEP_SECTION = re.compile(
+    r"^\[(?:dependencies|dev-dependencies|build-dependencies)(?:\.[^\]]+)?\]",
+    re.MULTILINE,
+)
+
+_CARGO_DEP_LINE = re.compile(
+    r'^(\w[\w-]*)\s*=', re.MULTILINE,
+)
+
+
+def _parse_cargo_deps(cargo_text: str) -> list[str]:
+    """Extract dependency names from Cargo.toml text (non-dev only)."""
+    deps: list[str] = []
+    in_deps = False
+    in_dev = False
+    for line in cargo_text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("["):
+            section = stripped.lower()
+            in_deps = "dependencies" in section and "dev-" not in section and "build-" not in section
+            in_dev = "dev-dependencies" in section
+            continue
+        if in_deps and not in_dev:
+            m = _CARGO_DEP_LINE.match(stripped)
+            if m:
+                deps.append(m.group(1))
+    return deps
+
+
+def _scan_cargo_deps(repo: Path) -> list[str]:
+    """Collect all dependency names from Cargo.toml files in the repo."""
+    all_deps: list[str] = []
+    for cargo in repo.rglob("Cargo.toml"):
+        if "target" in cargo.relative_to(repo).parts:
+            continue
+        try:
+            text = cargo.read_text(errors="replace")
+        except OSError:
+            continue
+        all_deps.extend(_parse_cargo_deps(text))
+    return sorted(set(all_deps))
+
+
+def _scan_rs_source_deps(repo: Path) -> list[str]:
+    """Scan .rs files for Soroban dependency usage patterns."""
+    found: list[str] = []
+    for rs_file in repo.rglob("*.rs"):
+        parts = rs_file.relative_to(repo).parts
+        if "target" in parts:
+            continue
+        try:
+            text = rs_file.read_text(errors="replace")
+        except OSError:
+            continue
+        rel = str(rs_file.relative_to(repo))
+        for dep_def in _SOROBAN_DEP_DEFS:
+            if dep_def.pattern.search(text):
+                entry = f"{dep_def.name}|{rel}"
+                if entry not in found:
+                    found.append(entry)
+    return found
+
+
+def _run_cargo_audit(repo: Path, output_dir: Path | None) -> None:
+    """Run ``cargo audit`` for known CVEs in Rust dependencies."""
+    if not which("cargo-audit") and not which("cargo"):
+        _log("cargo-audit not found — skipping")
+        return
+    _log("cargo audit")
+    r = run(["cargo", "audit", "--json"], cwd=repo, timeout=120)
+    raw = (r.stdout or "") + (r.stderr or "")
+    if raw.strip():
+        save_raw(output_dir, "cargo-audit", raw)
+
+
+def _run_soroban_dependency_scan(
+    repo: Path,
+    scope: dict,
+    provenance: dict,
+    *,
+    output_dir: Path | None = None,
+    skip_tools: bool = False,
+) -> list[Dependency]:
+    """Execute dependency scan for Soroban/Rust projects."""
+    _log("soroban dependency scan")
+
+    # Parse Cargo.toml dependencies
+    cargo_dep_names = _scan_cargo_deps(repo)
+    _log(f"cargo dependencies: {len(cargo_dep_names)}")
+
+    # Match against known Soroban dep definitions
+    dep_map: dict[str, Dependency] = {}
+
+    # Seed from scope.json
+    for sd in scope.get("dependencies", []):
+        name = sd.get("name", "")
+        if name:
+            dep_map[name] = Dependency(
+                name=name,
+                type=sd.get("type", ""),
+                bugFamilies=list(sd.get("bugFamilies", [])),
+            )
+
+    # Match Cargo.toml names against known defs
+    for dep_name in cargo_dep_names:
+        for dep_def in _SOROBAN_DEP_DEFS:
+            if dep_def.pattern.search(dep_name):
+                if dep_def.name not in dep_map:
+                    dep_map[dep_def.name] = Dependency(
+                        name=dep_def.name,
+                        type=dep_def.type,
+                        bugFamilies=list(dep_def.bugFamilies),
+                    )
+                break
+
+    # Scan .rs source files for usage patterns
+    rs_deps = _scan_rs_source_deps(repo)
+    for entry in rs_deps:
+        dep_name, file_path = entry.split("|", 1)
+        if dep_name not in dep_map:
+            dep_def = next((d for d in _SOROBAN_DEP_DEFS if d.name == dep_name), None)
+            if dep_def:
+                dep_map[dep_name] = Dependency(
+                    name=dep_name,
+                    type=dep_def.type,
+                    bugFamilies=list(dep_def.bugFamilies),
+                )
+        if dep_name in dep_map:
+            if file_path not in dep_map[dep_name].files:
+                dep_map[dep_name].files.append(file_path)
+
+    deps = sorted(dep_map.values(), key=lambda d: d.name)
+
+    _log(f"soroban dependencies found: {[d.name for d in deps]}")
+    _log(f"total bug families activated: {sum(len(d.bugFamilies) for d in deps)}")
+
+    # Save cargo dep listing
+    save_raw(output_dir, "cargo-dependencies", "\n".join(cargo_dep_names))
+
+    # Cargo audit
+    if not skip_tools:
+        _run_cargo_audit(repo, output_dir)
 
     return deps

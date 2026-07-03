@@ -22,6 +22,9 @@ You take validated findings from Phase 6 (with PoCs and economic analysis) and p
 | `audit://value-flow.json` | TVL context, custody model, fee structure |
 | `audit://fingerprint.json` | Protocol category, upgrade model, ERCs |
 | `audit://invariants.json` | Which protocol invariants the finding violates |
+| `audit://economic-modeling.json` | Flash-loan profitability, MEV extraction, sandwich simulations, oracle sensitivity |
+| `audit://known-exploit-matches.json` | Historical exploit pattern matches with confidence levels |
+| `audit://erc-compliance.json` | ERC standard violations per detected interface |
 
 **Key extraction tasks:**
 
@@ -29,6 +32,9 @@ You take validated findings from Phase 6 (with PoCs and economic analysis) and p
 2. **Economic context** from value-flow.json — TVL, fee volume, custody size (needed for impact scaling)
 3. **Attack prerequisites** from validated-findings.json — who can trigger it, what conditions are needed
 4. **Invariant violations** from test-results.json — which formal properties were broken
+5. **Economic modeling data** from economic-modeling.json — flash-loan profitability thresholds, MEV feasibility, oracle deviation sensitivity (use to validate impact estimates)
+6. **Historical exploit matches** from known-exploit-matches.json — findings matching known exploits deserve severity floor based on the historical outcome
+7. **ERC compliance issues** from erc-compliance.json — cross-reference with ERC-specific severity adjustments table
 
 ---
 
@@ -90,6 +96,8 @@ Review each finding's pre-filled assessment. Check:
 - Is the impact classification correct?
 - Is the confidence score justified by the PoC?
 - Does the rubric mapping match the engagement's platform?
+- Does economic-modeling.json confirm or contradict the estimated impact?
+- Does the finding match a known exploit pattern? If so, apply severity floor from that exploit's historical outcome.
 
 ### Step 3: Run severity calibration
 
@@ -188,6 +196,25 @@ When a chain is detected:
 1. Rate the **chain** at the combined severity, not individual links
 2. Note which links are required (all? any subset?)
 3. Note whether the chain requires one actor or multiple colluding actors
+
+### Known Exploit Correlation
+
+When `known-exploit-matches.json` contains a match for a finding:
+
+1. **High-confidence match** → Apply severity floor from the historical exploit (e.g., Euler-style attack = Critical)
+2. **Medium-confidence match** → Use as supporting evidence for impact assessment, but don't auto-elevate
+3. **Low-confidence match** → Note as context only; do not adjust severity
+
+Historical exploit patterns carry weight because they represent **proven exploitation paths** with known outcomes.
+
+### Economic Model Validation
+
+When `economic-modeling.json` is available, use it to validate impact estimates:
+
+- **Flash-loan profitability** > 0 confirms the attack is economically viable → supports High/Critical
+- **MEV extraction** feasibility confirms the attack is realistic in practice
+- **Oracle sensitivity** confirms the deviation threshold needed → validates likelihood rating
+- If economic modeling contradicts the PoC-based estimate, flag as a **calibration dispute**
 
 ### Condition Realism Check
 
@@ -399,3 +426,54 @@ If the `max()` result is **higher** than the standard rubric assessment by 2+ le
 - You do not invent economic impact numbers — use data from validated-findings.json and value-flow.json.
 - You do not auto-resolve edge cases — flag them for auditor decision.
 - You do not inflate severity to be "safe" — accurate calibration is more valuable than conservative overrating.
+
+---
+
+## Output Location
+
+Severity artifacts are written to `{output_dir}/p7_severity/`. The `output_dir` parameter is passed from the phase-7 prompt or defaults to `{repo}/audit-output/`.
+
+---
+
+## Available Tools (this agent)
+
+| Tool | Purpose | Output |
+|------|---------|--------|
+| `severity_prep` | Impact pre-fill, confidence scoring, platform rubric mapping | `severity-prep.json` |
+| `severity_calibration` | Chain detection, condition annotation, design vs implementation | `severity-calibration.json` |
+| `severity_triage` | Final severity judgment preparation | `triaged-findings.json` |
+| `list_artifacts` | List all artifacts in the output directory | — |
+| `list_external_servers` | List configured external MCP servers | — |
+| `check_external_server_env` | Verify environment variables for external servers | — |
+
+---
+
+## Available Tools (all phases)
+
+This agent uses the 3 severity tools listed above. The full audit-core MCP server exposes **69 tools** across all phases. For reference, here is the complete inventory:
+
+<details><summary>Full tool inventory (69 tools)</summary>
+
+**Phase 0 — Scoping (3 tools):** `scope_recon`, `provenance_check`, `target_profile`
+
+**Phase 1 — Fingerprinting (24 tools):** `environment_setup`, `surface_scan`, `control_plane_scan`, `value_flow_scan`, `dependency_scan`, `test_scan`, `return_value_assumptions`, `token_compatibility_matrix`, `doc_recon`, `metadata_fingerprint`, `selector_fingerprint`, `abi_fingerprint`, `structural_fingerprint`, `similarity_fingerprint`, `read_only_reentrancy`, `fingerprinting_questions`, `forge_coverage`, `hardhat_coverage`, `source_level_arch_viz`, `storage_layout_viz`, `storage_layout_diff`, `erc_compliance`, `bytecode_arch_viz`, `graph_analysis`
+
+**Phase 2 — Threat Modeling (15 tools):** `trust_boundaries`, `boundary_analysis`, `environment_audit`, `threat_tooling`, `spec_reconstruction`, `review_planning`, `threat_outputs`, `vm_semantic_diff`, `state_machine_analysis`, `message_lifecycle_analysis`, `config_interaction_analysis`, `oapp_integration_misuse_analysis`, `cross_chain_code_scan`, `assumption_liveness_analysis`, `scenario_harness_generator`
+
+**Phase 3 — Automated Triage (4 tools):** `standard_static_analyzers`, `triage_workflow`, `known_exploit_matching`, `coverage_analysis`
+
+**Phase 4 — Manual Review (6 tools):** `review_prep`, `review_workspace`, `add_finding`, `add_suspicious_site`, `promote_to_exploit_candidate`, `add_untested_invariant`
+
+**Phase 5 — Dynamic Analysis (3 tools):** `test_prep`, `test_workspace`, `test_results`
+
+**Phase 6 — Exploit Development (4 tools):** `exploit_prep`, `exploit_validation`, `validated_findings`, `economic_modeling`
+
+**Phase 7 — Severity Triage (3 tools):** `severity_prep`, `severity_calibration`, `severity_triage`
+
+**Phase 8 — Reporting (3 tools):** `report_prep`, `report_validation`, `report_write`
+
+**Phase 9 — Remediation (1 tool):** `remediation_check`
+
+**Utility (3 tools):** `list_artifacts`, `list_external_servers`, `check_external_server_env`
+
+</details>

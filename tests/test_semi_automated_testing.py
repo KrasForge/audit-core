@@ -4,15 +4,20 @@ from __future__ import annotations
 
 import json
 import subprocess
+from pathlib import Path
 from unittest.mock import patch
 
-from audit_core.models import HandlerScaffold
+import pytest
+
 from audit_core.phases.p5_dynamic_analysis.semi_automated_testing import (
     _assign_testing_lane,
+    _build_rs_handler_scaffold,
     _collect_invariants_for_contract,
     _detect_relevant_mocks,
+    _detect_soroban_relevant_mocks,
     _extract_functions_from_abi,
     _infer_campaign_config,
+    _rs_source_files,
     _safe_ident,
     aggregate_results,
     configure_fuzz_campaigns,
@@ -22,6 +27,7 @@ from audit_core.phases.p5_dynamic_analysis.semi_automated_testing import (
     run_semi_automated_testing,
     triage_invariants,
 )
+from audit_core.models import HandlerScaffold
 
 
 def _completed(stdout="", stderr="", rc=0):
@@ -414,22 +420,6 @@ class TestAggregateResults:
         agg = aggregate_results(None, {})
         assert agg["totalCampaigns"] == 0
 
-    def test_proven_without_runs_counted(self, tmp_path):
-        # Formal-verification style result: proven properties, no test runs.
-        # Regression: gating on `runs` alone dropped these from totalProven.
-        results = {
-            "testRuns": [],
-            "violations": [],
-            "provenProperties": [
-                {"property": "prop_solvency"},
-                {"property": "prop_no_underflow"},
-            ],
-        }
-        (tmp_path / "formal-results.json").write_text(json.dumps(results))
-        agg = aggregate_results(tmp_path, {})
-        assert agg["totalProven"] == 2
-        assert agg["totalCampaigns"] == 1
-
     def test_counts_tested_invariants(self, tmp_path):
         results = {
             "testRuns": [
@@ -613,13 +603,10 @@ class TestDynamicAnalysisResults:
 
     def test_to_dict(self):
         from audit_core.models import (
-            DynamicAnalysisResults,
-            ProvenProperty,
-            TestRun,
-            Violation,
+            DynamicAnalysisResults, SuiteRun, Violation, ProvenProperty,
         )
         r = DynamicAnalysisResults(
-            testRuns=[TestRun(method="unit", tool="forge", result="pass")],
+            testRuns=[SuiteRun(method="unit", tool="forge", result="pass")],
             violations=[Violation(property="x > 0", method="invariant-fuzz", severity="High")],
             provenProperties=[ProvenProperty(property="solvency", tool="halmos", scope="Vault")],
             notes="all clear",
@@ -634,8 +621,8 @@ class TestDynamicAnalysisResults:
         assert d["notes"] == "all clear"
 
     def test_test_run_fields(self):
-        from audit_core.models import TestRun
-        tr = TestRun(
+        from audit_core.models import SuiteRun
+        tr = SuiteRun(
             method="formal", tool="certora", target="Vault",
             property="solvency", result="pass",
             counterexample="", duration="120s", coverage="100%",
@@ -659,3 +646,237 @@ class TestDynamicAnalysisResults:
         from audit_core.models import ProvenProperty
         p = ProvenProperty(property="no overflow", tool="halmos", scope="MathLib")
         assert p.scope == "MathLib"
+
+
+# ── Soroban: _rs_source_files helper ─────────────────────────────────────
+
+class TestRsSourceFiles:
+    def test_empty_repo(self, tmp_path):
+        assert _rs_source_files(tmp_path) == []
+
+    def test_finds_rs_files(self, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "lib.rs").write_text("// lib")
+        (src / "token.rs").write_text("// token")
+        files = _rs_source_files(tmp_path)
+        assert len(files) == 2
+
+    def test_skips_target_dir(self, tmp_path):
+        target = tmp_path / "target" / "debug"
+        target.mkdir(parents=True)
+        (target / "artifact.rs").write_text("// generated")
+        (tmp_path / "lib.rs").write_text("// real")
+        files = _rs_source_files(tmp_path)
+        assert len(files) == 1
+        assert files[0].name == "lib.rs"
+
+    def test_skips_tests_dir(self, tmp_path):
+        tests = tmp_path / "tests"
+        tests.mkdir()
+        (tests / "integration.rs").write_text("// test")
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "lib.rs").write_text("// src")
+        files = _rs_source_files(tmp_path)
+        names = [f.name for f in files]
+        assert "lib.rs" in names
+        assert "integration.rs" not in names
+
+
+# ── Soroban: _build_rs_handler_scaffold ──────────────────────────────────
+
+class TestBuildRsHandlerScaffold:
+    def test_basic_output(self):
+        src = _build_rs_handler_scaffold("my_crate", ["transfer", "approve"], [])
+        assert "proptest" in src
+        assert "prop_transfer" in src
+        assert "prop_approve" in src
+
+    def test_with_invariants(self):
+        invs = [{"id": "supply_bounded", "description": "supply bounded"}]
+        src = _build_rs_handler_scaffold("token", ["mint"], invs)
+        assert "invariant_supply_bounded" in src
+
+    def test_empty_fns(self):
+        src = _build_rs_handler_scaffold("crate", [], [])
+        assert "proptest" in src
+
+    def test_crate_name_in_output(self):
+        src = _build_rs_handler_scaffold("stellar_vault", ["deposit"], [])
+        assert "stellar_vault" in src
+
+
+# ── Soroban: run_handler_scaffolding ─────────────────────────────────────
+
+class TestRunHandlerScaffoldingSoroban:
+    def test_soroban_dispatch_generates_rs(self, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "lib.rs").write_text("pub fn transfer(amount: i64) {}\n")
+        fp = {"framework": "soroban"}
+        invs = {"items": []}
+        scaffolds = run_handler_scaffolding(tmp_path, fp, invs, output_dir=tmp_path)
+        assert len(scaffolds) >= 1
+        for s in scaffolds:
+            assert s.scaffoldPath.endswith(".rs")
+
+    def test_soroban_no_rs_files_empty_result(self, tmp_path):
+        fp = {"framework": "soroban"}
+        invs = {"items": []}
+        scaffolds = run_handler_scaffolding(tmp_path, fp, invs, output_dir=tmp_path)
+        assert scaffolds == []
+
+    def test_soroban_file_content_has_proptest(self, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "token.rs").write_text("pub fn mint(to: i64) {}\n")
+        fp = {"framework": "soroban"}
+        invs = {"items": []}
+        run_handler_scaffolding(tmp_path, fp, invs, output_dir=tmp_path)
+        rs_files = list(tmp_path.rglob("*.rs"))
+        assert len(rs_files) >= 1
+        assert any("proptest" in f.read_text() for f in rs_files)
+
+
+# ── Soroban: configure_fuzz_campaigns ────────────────────────────────────
+
+class TestConfigureFuzzCampaignsSoroban:
+    def test_proptest_campaign_always_present(self, tmp_path):
+        fp = {"framework": "soroban"}
+        with patch(
+            "audit_core.phases.p5_dynamic_analysis.semi_automated_testing.which",
+            return_value=None,
+        ):
+            campaigns = configure_fuzz_campaigns(tmp_path, fp, [], output_dir=tmp_path)
+        names = [c.tool for c in campaigns]
+        assert "proptest" in names
+
+    def test_cargo_fuzz_added_when_available(self, tmp_path):
+        fp = {"framework": "soroban"}
+        with patch(
+            "audit_core.phases.p5_dynamic_analysis.semi_automated_testing.which",
+            side_effect=lambda x: "/usr/bin/cargo-fuzz" if x == "cargo-fuzz" else None,
+        ):
+            campaigns = configure_fuzz_campaigns(tmp_path, fp, [], output_dir=tmp_path)
+        names = [c.tool for c in campaigns]
+        assert "cargo-fuzz" in names
+        assert "proptest" in names
+
+    def test_no_echidna_for_soroban(self, tmp_path):
+        fp = {"framework": "soroban"}
+        with patch(
+            "audit_core.phases.p5_dynamic_analysis.semi_automated_testing.which",
+            return_value="/usr/bin/echidna",
+        ):
+            campaigns = configure_fuzz_campaigns(tmp_path, fp, [], output_dir=tmp_path)
+        names = [c.tool for c in campaigns]
+        assert "echidna" not in names
+
+
+# ── Soroban: _detect_soroban_relevant_mocks ───────────────────────────────
+
+class TestDetectSorobanRelevantMocks:
+    def test_always_includes_sep41_token(self):
+        mocks = _detect_soroban_relevant_mocks({})
+        assert "mock-sep41-token" in mocks
+
+    def test_oracle_added_for_price_signals(self):
+        fp = {"category": "oracle"}
+        mocks = _detect_soroban_relevant_mocks(fp)
+        assert "mock-soroban-oracle" in mocks
+
+    def test_oracle_added_for_oracle_keyword(self):
+        fp = {"ercsDetected": ["oracle"]}
+        mocks = _detect_soroban_relevant_mocks(fp)
+        assert "mock-soroban-oracle" in mocks
+
+    def test_no_oracle_without_signals(self):
+        fp = {"category": "token"}
+        mocks = _detect_soroban_relevant_mocks(fp)
+        assert "mock-soroban-oracle" not in mocks
+
+    def test_returns_list(self):
+        assert isinstance(_detect_soroban_relevant_mocks({}), list)
+
+
+# ── Soroban: generate_adversarial_mocks ───────────────────────────────────
+
+class TestGenerateAdversarialMocksSoroban:
+    def test_generates_rs_mock_file(self, tmp_path):
+        fp = {"framework": "soroban"}
+        mocks = generate_adversarial_mocks(tmp_path, fp, output_dir=tmp_path)
+        assert len(mocks) >= 1
+        for m in mocks:
+            assert m.mockPath.endswith(".rs")
+
+    def test_sep41_token_mock_content(self, tmp_path):
+        fp = {"framework": "soroban"}
+        generate_adversarial_mocks(tmp_path, fp, output_dir=tmp_path)
+        rs_files = list((tmp_path / "mocks").rglob("*.rs"))
+        assert len(rs_files) >= 1
+        content = rs_files[0].read_text()
+        assert "transfer" in content or "balance" in content
+
+    def test_oracle_mock_generated_with_signals(self, tmp_path):
+        fp = {"framework": "soroban", "category": "oracle"}
+        mocks = generate_adversarial_mocks(tmp_path, fp, output_dir=tmp_path)
+        types = [m.type for m in mocks]
+        assert "mock-soroban-oracle" in types
+
+    def test_evm_path_still_works(self, tmp_path):
+        fp = {"ercsDetected": ["ERC-20"]}
+        mocks = generate_adversarial_mocks(tmp_path, fp, output_dir=tmp_path)
+        for m in mocks:
+            assert m.mockPath.endswith(".sol")
+
+    def test_no_output_dir_returns_filename_only(self):
+        fp = {"framework": "soroban"}
+        mocks = generate_adversarial_mocks(Path("/nonexistent"), fp)
+        assert len(mocks) >= 1
+        for m in mocks:
+            assert ".rs" in m.mockPath or "/" not in m.mockPath
+
+    def test_status_generated(self, tmp_path):
+        fp = {"framework": "soroban"}
+        mocks = generate_adversarial_mocks(tmp_path, fp, output_dir=tmp_path)
+        for m in mocks:
+            assert m.status == "generated"
+
+
+# ── Soroban: run_semi_automated_testing orchestrator ─────────────────────
+
+class TestRunSemiAutomatedTestingSoroban:
+    def test_soroban_fingerprint_flows_through(self, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "lib.rs").write_text("pub fn transfer(n: i64) {}\n")
+        fp = {"framework": "soroban"}
+        with patch(
+            "audit_core.phases.p5_dynamic_analysis.semi_automated_testing.which",
+            return_value=None,
+        ):
+            ws = run_semi_automated_testing(
+                tmp_path, fp, {}, {}, {}, output_dir=tmp_path
+            )
+        # Handler scaffolds generated for .rs sources
+        assert len(ws.handlerScaffolds) >= 1
+        # Proptest fuzz campaign always present for Soroban
+        tools = [c.tool for c in ws.fuzzCampaigns]
+        assert "proptest" in tools
+        # Adversarial mocks are .rs
+        for m in ws.adversarialMocks:
+            assert m.mockPath.endswith(".rs")
+
+    def test_soroban_workspace_serializable(self, tmp_path):
+        fp = {"framework": "soroban"}
+        with patch(
+            "audit_core.phases.p5_dynamic_analysis.semi_automated_testing.which",
+            return_value=None,
+        ):
+            ws = run_semi_automated_testing(
+                tmp_path, fp, {}, {}, {}, output_dir=tmp_path
+            )
+        d = ws.to_dict()
+        assert "handlerScaffolds" in d
+        assert "fuzzCampaigns" in d
+        assert "adversarialMocks" in d

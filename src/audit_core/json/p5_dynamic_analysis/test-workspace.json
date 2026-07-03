@@ -11,5 +11,6 @@
   "fuzzCampaigns": [],
   "adversarialMocks": [],
   "triagedInvariants": [],
+  "invariantHarnesses": [],
   "aggregatedResults": {}
 }

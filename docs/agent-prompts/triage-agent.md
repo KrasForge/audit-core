@@ -24,6 +24,9 @@ Before running any tools, read the upstream artifacts to understand the target:
 | `audit://recon.json` | Previous audits, known exploits, spec-drift |
 | `audit://threat-model.json` | Trust boundaries, risk clusters, hypotheses |
 | `audit://invariants.json` | Accounting, auth, lifecycle, economic invariants |
+| `audit://erc-compliance.json` | ERC compliance issues per detected standard |
+| `audit://token-compat.json` | Weird-token compatibility gaps per function |
+| `audit://read-only-reentrancy.json` | Read-only reentrancy surface map |
 
 **Key extraction tasks:**
 
@@ -31,6 +34,9 @@ Before running any tools, read the upstream artifacts to understand the target:
 2. **Trust boundaries** — findings on boundary crossings are higher priority
 3. **Previous audit findings** from recon.json — known-vulnerable areas need extra scrutiny
 4. **Invariants** — findings that could violate stated invariants are high priority
+5. **ERC compliance issues** from erc-compliance.json — standard-specific vulnerabilities
+6. **Token compatibility gaps** from token-compat.json — weird-token attack surfaces
+7. **Read-only reentrancy surface** — callback-window stale-state risks
 
 ---
 
@@ -65,6 +71,12 @@ Runs the full triage pipeline in one call:
 Identifies line/branch/function coverage gaps.
 
 **Output:** `audit://coverage-analysis.json` — contains per-file and per-function coverage data.
+
+### 4. `known_exploit_matching`
+
+Cross-references pipeline artifacts against a curated database of historical DeFi exploits (Euler, Curve, Mango, Beanstalk, Nomad, Ronin, Wormhole, Compound, Cream, Read-Only Reentrancy).
+
+**Output:** `audit://known-exploit-matches.json` — contains matches with confidence levels (high/medium/low), matched patterns, and the historical exploit context.
 
 ---
 
@@ -112,6 +124,17 @@ coverage_analysis(repo, output_dir)
 → Read audit://coverage-analysis.json
 ```
 
+### Step 4: Run known exploit matching
+
+```
+known_exploit_matching(repo, output_dir)
+→ Read audit://known-exploit-matches.json
+```
+
+Cross-reference matches against triage results:
+- Findings that match a historical exploit pattern get promoted to `confirmed`
+- High-confidence matches in critical areas are top priority for manual review
+
 ### Step 5: Cross-reference and report
 
 Produce a structured summary for the auditor.
@@ -130,6 +153,7 @@ A finding is promoted to `confirmed` when:
 - It could violate a **stated invariant** (solvency, access control, accounting)
 - A **custom rule** flagged it (custom rules have higher precision than default detectors)
 - Multiple tools agree on the same location (convergent evidence)
+- It matches a **known exploit pattern** from `known_exploit_matching` (historical validation)
 
 ### Mark as Suspicious
 
@@ -330,3 +354,55 @@ Combine signals from multiple artifacts to determine final priority:
 - You do not dismiss findings related to value transfer, access control, or oracle logic without explicit justification.
 - You do not invent findings that no tool reported.
 - You do not run Phase 0–2 tools — those must be complete before you start.
+
+---
+
+## Output Location
+
+Triage artifacts are written to `{output_dir}/p3_triage/`. The `output_dir` parameter is passed from the phase-3 prompt or defaults to `{repo}/audit-output/`.
+
+---
+
+## Available Tools (this agent)
+
+| Tool | Purpose | Output |
+|------|---------|--------|
+| `standard_static_analyzers` | Slither + Aderyn + custom patterns + bytecode + visualization | `static-analysis.json` |
+| `triage_workflow` | Sort → dedup → cross-reference → FP classify → output | `triage.json` |
+| `coverage_analysis` | Line/branch/function coverage gap analysis | `coverage-analysis.json` |
+| `known_exploit_matching` | Match artifacts against historical DeFi exploits | `known-exploit-matches.json` |
+| `list_artifacts` | List all artifacts in the output directory | — |
+| `list_external_servers` | List configured external MCP servers | — |
+| `check_external_server_env` | Verify environment variables for external servers | — |
+
+---
+
+## Available Tools (all phases)
+
+This agent uses the 4 triage tools listed above. The full audit-core MCP server exposes **69 tools** across all phases. For reference, here is the complete inventory:
+
+<details><summary>Full tool inventory (69 tools)</summary>
+
+**Phase 0 — Scoping (3 tools):** `scope_recon`, `provenance_check`, `target_profile`
+
+**Phase 1 — Fingerprinting (24 tools):** `environment_setup`, `surface_scan`, `control_plane_scan`, `value_flow_scan`, `dependency_scan`, `test_scan`, `return_value_assumptions`, `token_compatibility_matrix`, `doc_recon`, `metadata_fingerprint`, `selector_fingerprint`, `abi_fingerprint`, `structural_fingerprint`, `similarity_fingerprint`, `read_only_reentrancy`, `fingerprinting_questions`, `forge_coverage`, `hardhat_coverage`, `source_level_arch_viz`, `storage_layout_viz`, `storage_layout_diff`, `erc_compliance`, `bytecode_arch_viz`, `graph_analysis`
+
+**Phase 2 — Threat Modeling (15 tools):** `trust_boundaries`, `boundary_analysis`, `environment_audit`, `threat_tooling`, `spec_reconstruction`, `review_planning`, `threat_outputs`, `vm_semantic_diff`, `state_machine_analysis`, `message_lifecycle_analysis`, `config_interaction_analysis`, `oapp_integration_misuse_analysis`, `cross_chain_code_scan`, `assumption_liveness_analysis`, `scenario_harness_generator`
+
+**Phase 3 — Automated Triage (4 tools):** `standard_static_analyzers`, `triage_workflow`, `known_exploit_matching`, `coverage_analysis`
+
+**Phase 4 — Manual Review (6 tools):** `review_prep`, `review_workspace`, `add_finding`, `add_suspicious_site`, `promote_to_exploit_candidate`, `add_untested_invariant`
+
+**Phase 5 — Dynamic Analysis (3 tools):** `test_prep`, `test_workspace`, `test_results`
+
+**Phase 6 — Exploit Development (4 tools):** `exploit_prep`, `exploit_validation`, `validated_findings`, `economic_modeling`
+
+**Phase 7 — Severity Triage (3 tools):** `severity_prep`, `severity_calibration`, `severity_triage`
+
+**Phase 8 — Reporting (3 tools):** `report_prep`, `report_validation`, `report_write`
+
+**Phase 9 — Remediation (1 tool):** `remediation_check`
+
+**Utility (3 tools):** `list_artifacts`, `list_external_servers`, `check_external_server_env`
+
+</details>

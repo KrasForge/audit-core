@@ -1,8 +1,671 @@
-"""Tests for Phase 1.4 — The 20 Fingerprinting Questions."""
-
 from __future__ import annotations
 
+class TestGovernanceVoting:
+    def test_snapshot_at_creation(self, tmp_path):
+        f = _write_sol(tmp_path, "Gov.sol", """
+            uint256 public snapshot = block.number;
+        """)
+        scan = _scan_file(f, "src/Gov.sol")
+        assert scan.gov_snapshot_at_creation
+        risks = build_governance_risks([scan])
+        assert any("snapshot at creation" in r.pattern for r in risks)
+
+    def test_snapshot_future(self, tmp_path):
+        f = _write_sol(tmp_path, "Gov.sol", """
+            uint256 public snapshotBlock;
+        """)
+        scan = _scan_file(f, "src/Gov.sol")
+        assert scan.gov_snapshot_future
+        risks = build_governance_risks([scan])
+        assert any("snapshot at future block" in r.pattern for r in risks)
+
+    def test_quorum_totalsupply(self, tmp_path):
+        f = _write_sol(tmp_path, "Gov.sol", """
+            uint256 public quorum = totalSupply();
+        """)
+        scan = _scan_file(f, "src/Gov.sol")
+        assert scan.gov_quorum_totalsupply
+        risks = build_governance_risks([scan])
+        assert any("Quorum based on totalSupply" in r.pattern for r in risks)
+
+    def test_quorum_snapshot(self, tmp_path):
+        f = _write_sol(tmp_path, "Gov.sol", """
+            uint256 public quorum = snapshotTotalSupply;
+        """)
+        scan = _scan_file(f, "src/Gov.sol")
+        assert scan.gov_quorum_snapshot
+        risks = build_governance_risks([scan])
+        assert any("Quorum based on snapshot" in r.pattern for r in risks)
+
+    def test_execute_no_timelock(self, tmp_path):
+        f = _write_sol(tmp_path, "Gov.sol", """
+            function executeProposal(address target) public {}
+        """)
+        scan = _scan_file(f, "src/Gov.sol")
+        assert scan.gov_has_execute
+        assert not scan.gov_has_timelock
+        risks = build_governance_risks([scan])
+        assert any("without timelock" in r.pattern for r in risks)
+
+    def test_execute_with_timelock(self, tmp_path):
+        f = _write_sol(tmp_path, "Gov.sol", """
+            function execute(uint256 proposalId) public {}
+            TimelockController public timelock;
+        """)
+        scan = _scan_file(f, "src/Gov.sol")
+        assert scan.gov_has_execute
+        assert scan.gov_has_timelock
+        risks = build_governance_risks([scan])
+        assert any("with timelock" in r.pattern for r in risks)
+        assert not any("without timelock" in r.pattern for r in risks)
+
+    def test_delegate_and_direct(self, tmp_path):
+        f = _write_sol(tmp_path, "Gov.sol", """
+            function delegate(address to) public {}
+            function castVote(uint256 proposalId) public {}
+        """)
+        scan = _scan_file(f, "src/Gov.sol")
+        assert scan.gov_has_delegate
+        assert scan.gov_has_vote
+        risks = build_governance_risks([scan])
+        assert any("double-count" in r.pattern for r in risks)
+
+    def test_vote_only_no_double_count(self, tmp_path):
+        f = _write_sol(tmp_path, "Gov.sol", """
+            function castVote(uint256 proposalId) public {}
+        """)
+        scan = _scan_file(f, "src/Gov.sol")
+        assert scan.gov_has_vote
+        assert not scan.gov_has_delegate
+        risks = build_governance_risks([scan])
+        assert not any("double-count" in r.pattern for r in risks)
+
+    def test_cross_chain_vote(self, tmp_path):
+        f = _write_sol(tmp_path, "Gov.sol", """
+            function crossChainVote(bytes calldata data) public {}
+        """)
+
+        scan = _scan_file(f, "src/Gov.sol")
+        assert scan.gov_cross_chain_vote
+        risks = build_governance_risks([scan])
+        assert any("Cross-chain vote aggregation" in r.pattern for r in risks)
+
+
+class TestBridgeRisks:
+    def test_receiver_no_src_check(self, tmp_path):
+        """11.3: Bridge receiver without source chain verification."""
+        f = _write_sol(tmp_path, "Bridge.sol", """
+            function _lzReceive(bytes calldata payload) internal {}
+        """)
+        scan = _scan_file(f, "src/Bridge.sol")
+        assert scan.bridge_has_receiver
+        assert not scan.bridge_has_src_check
+        risks = build_bridge_risks([scan])
+        assert any("without source chain" in r.pattern for r in risks)
+
+    def test_receiver_with_src_check(self, tmp_path):
+        """11.3: Bridge receiver with proper source verification."""
+        f = _write_sol(tmp_path, "Bridge.sol", """
+            function _lzReceive(bytes calldata payload) internal {
+                require(isTrustedRemote(srcChainId, _srcAddress));
+            }
+        """)
+        scan = _scan_file(f, "src/Bridge.sol")
+        assert scan.bridge_has_receiver
+        assert scan.bridge_has_src_check
+        risks = build_bridge_risks([scan])
+        assert any("with source chain verification" in r.pattern for r in risks)
+        assert not any("without source chain" in r.pattern for r in risks)
+
+    def test_nonce_no_retry(self, tmp_path):
+        """11.5: Sequential nonce without non-blocking/retry pattern."""
+        f = _write_sol(tmp_path, "Bridge.sol", """
+            mapping(uint16 => uint64) public inboundNonce;
+            function receive(uint16 srcChain, uint64 nonce) external {
+                require(nonce == inboundNonce[srcChain] + 1);
+                inboundNonce[srcChain]++;
+            }
+        """)
+        scan = _scan_file(f, "src/Bridge.sol")
+        assert scan.bridge_has_nonce_seq
+        assert not scan.bridge_has_nonblocking
+        risks = build_bridge_risks([scan])
+        assert any("message drop risk" in r.pattern for r in risks)
+
+    def test_nonce_with_retry(self, tmp_path):
+        """11.5: Sequential nonce with non-blocking/retry mitigation."""
+        f = _write_sol(tmp_path, "Bridge.sol", """
+            mapping(uint16 => uint64) public inboundNonce;
+            mapping(bytes32 => bytes) public failedMessages;
+            function nonblockingLzReceive(uint16 srcChain, bytes calldata payload) external {
+                inboundNonce[srcChain]++;
+            }
+            function retryMessage(bytes32 key) external {}
+        """)
+        scan = _scan_file(f, "src/Bridge.sol")
+        assert scan.bridge_has_nonce_seq
+        assert scan.bridge_has_nonblocking
+        risks = build_bridge_risks([scan])
+        assert any("non-blocking/retry" in r.pattern for r in risks)
+        assert not any("message drop risk" in r.pattern for r in risks)
+
+    def test_no_bridge_no_risks(self, tmp_path):
+        """Non-bridge contract should produce no bridge risks."""
+        f = _write_sol(tmp_path, "Token.sol", """
+            function transfer(address to, uint256 amount) public {}
+        """)
+        scan = _scan_file(f, "src/Token.sol")
+        assert not scan.bridge_has_receiver
+        risks = build_bridge_risks([scan])
+        assert len(risks) == 0
+
+
+class TestFlashLoanRisks:
+    def test_flash_mint_with_supply_invariant(self, tmp_path):
+        """12.2: Flash mint + totalSupply invariant = inflation risk."""
+        f1 = _write_sol(tmp_path, "FlashLender.sol", """
+            function flashMint(address token, uint256 amount) external {}
+            function maxFlashLoan(address token) external view returns (uint256) {}
+        """)
+        f2 = _write_sol(tmp_path, "Vault.sol", """
+            require(totalSupply() > minQuorum);
+        """)
+        s1 = _scan_file(f1, "src/FlashLender.sol")
+        s2 = _scan_file(f2, "src/Vault.sol")
+        assert s1.flash_has_mint
+        assert s2.flash_has_supply_invariant
+        risks = build_flash_loan_risks([s1, s2])
+        assert any("inflation manipulation" in r.pattern for r in risks)
+
+    def test_flash_mint_no_invariant(self, tmp_path):
+        """12.2: Flash mint present but no totalSupply invariant."""
+        f = _write_sol(tmp_path, "FlashLender.sol", """
+            function flashLoan(address receiver, uint256 amount) external {}
+        """)
+        scan = _scan_file(f, "src/FlashLender.sol")
+        assert scan.flash_has_mint
+        assert not scan.flash_has_supply_invariant
+        risks = build_flash_loan_risks([scan])
+        assert any("capability present" in r.pattern for r in risks)
+        assert not any("inflation" in r.pattern for r in risks)
+
+    def test_flash_fee_zero(self, tmp_path):
+        """12.4: Flash fee returns zero — no-cost flash loan."""
+        f = _write_sol(tmp_path, "FlashLender.sol", """
+            function flashFee(address token, uint256 amount) external view returns (uint256) {
+                return 0;
+            }
+        """)
+        scan = _scan_file(f, "src/FlashLender.sol")
+        assert scan.flash_fee_zero
+        risks = build_flash_loan_risks([scan])
+        assert any("fee returns zero" in r.pattern for r in risks)
+
+    def test_flash_fee_nonzero(self, tmp_path):
+        """12.4: Flash fee present and non-zero."""
+        f = _write_sol(tmp_path, "FlashLender.sol", """
+            function flashFee(address token, uint256 amount) external view returns (uint256) {
+                return amount * 9 / 10000;
+            }
+        """)
+        scan = _scan_file(f, "src/FlashLender.sol")
+        assert scan.flash_has_fee_func
+        assert not scan.flash_fee_zero
+        risks = build_flash_loan_risks([scan])
+        assert any("non-zero" in r.pattern for r in risks)
+        assert not any("fee returns zero" in r.pattern for r in risks)
+
+    def test_no_flash_no_risks(self, tmp_path):
+        """Non-flash-loan contract produces no flash loan risks."""
+        f = _write_sol(tmp_path, "Token.sol", """
+            function transfer(address to, uint256 amount) public {}
+        """)
+        scan = _scan_file(f, "src/Token.sol")
+        assert not scan.flash_has_mint
+        risks = build_flash_loan_risks([scan])
+        assert len(risks) == 0
+
+
+class TestEvmLevelRisks:
+    def test_selfdestruct(self, tmp_path):
+        """13.4: Detect selfdestruct usage (deprecated post-EIP-6780)."""
+        f = _write_sol(tmp_path, "Killable.sol", """
+            function destroy() public {
+                selfdestruct(payable(owner));
+            }
+        """)
+        scan = _scan_file(f, "src/Killable.sol")
+        assert scan.evm_has_selfdestruct
+        risks = build_evm_risks([scan])
+        assert any("selfdestruct" in r.pattern and "EIP-6780" in r.pattern for r in risks)
+
+    def test_no_selfdestruct(self, tmp_path):
+        """13.4: No selfdestruct — no risk."""
+        f = _write_sol(tmp_path, "Safe.sol", """
+            function withdraw() public { payable(owner).transfer(address(this).balance); }
+        """)
+        scan = _scan_file(f, "src/Safe.sol")
+        assert not scan.evm_has_selfdestruct
+        risks = build_evm_risks([scan])
+        assert not any("selfdestruct" in r.pattern for r in risks)
+
+    def test_extcodesize_check(self, tmp_path):
+        """13.5: Detect extcodesize == 0 as EOA check (bypassable)."""
+        f = _write_sol(tmp_path, "Guard.sol", """
+            modifier onlyEOA(address a) {
+                uint256 size;
+                assembly { size := extcodesize(a) }
+                require(extcodesize(a) == 0, "no contracts");
+                _;
+            }
+        """)
+        scan = _scan_file(f, "src/Guard.sol")
+        assert scan.evm_extcodesize_check
+        risks = build_evm_risks([scan])
+        assert any("bypassable in constructor" in r.pattern for r in risks)
+
+    def test_code_length_check(self, tmp_path):
+        """13.5: Detect addr.code.length == 0 variant."""
+        f = _write_sol(tmp_path, "Guard2.sol", """
+            require(msg.sender.code.length == 0, "no contracts");
+        """)
+        scan = _scan_file(f, "src/Guard2.sol")
+        assert scan.evm_extcodesize_check
+
+    def test_isContract_check(self, tmp_path):
+        """13.5: Detect isContract() call."""
+        f = _write_sol(tmp_path, "Guard3.sol", """
+            require(!Address.isContract(msg.sender));
+        """)
+        scan = _scan_file(f, "src/Guard3.sol")
+        assert scan.evm_extcodesize_check
+
+    def test_msg_value_in_loop(self, tmp_path):
+        """13.6: Detect msg.value reuse inside a loop."""
+        f = _write_sol(tmp_path, "Batch.sol", """
+            function batchMint(uint256 count) external payable {
+                for (uint256 i = 0; i < count; i++) {
+                    require(msg.value >= price);
+                    _mint(msg.sender, i);
+                }
+            }
+        """)
+        scan = _scan_file(f, "src/Batch.sol")
+        assert scan.evm_msg_value_in_loop
+        risks = build_evm_risks([scan])
+        assert any("msg.value" in r.pattern and "loop" in r.pattern for r in risks)
+
+    def test_msg_value_outside_loop(self, tmp_path):
+        """13.6: msg.value outside loop — no risk."""
+        f = _write_sol(tmp_path, "Single.sol", """
+            function mint() external payable {
+                require(msg.value >= price);
+                _mint(msg.sender, 1);
+            }
+        """)
+        scan = _scan_file(f, "src/Single.sol")
+        assert not scan.evm_msg_value_in_loop
+        risks = build_evm_risks([scan])
+        assert not any("msg.value" in r.pattern for r in risks)
+
+    def test_no_evm_issues(self, tmp_path):
+        """Clean contract produces no EVM-level risks."""
+        f = _write_sol(tmp_path, "Token.sol", """
+            function transfer(address to, uint256 amount) public {}
+        """)
+        scan = _scan_file(f, "src/Token.sol")
+        risks = build_evm_risks([scan])
+        assert len(risks) == 0
+
+
+class TestLogicRisks:
+    def test_state_machine_no_guard(self, tmp_path):
+        """14.3: State enum + assignment without transition guard."""
+        f = _write_sol(tmp_path, "Auction.sol", """
+            enum Status { Open, Closed, Settled }
+            Status public status;
+            function close() external {
+                status = Status.Closed;
+            }
+        """)
+        scan = _scan_file(f, "src/Auction.sol")
+        assert scan.logic_has_state_enum
+        assert scan.logic_has_state_assign
+        assert not scan.logic_has_state_guard
+        risks = build_logic_risks([scan])
+        assert any("without guards" in r.pattern for r in risks)
+
+    def test_state_machine_with_guard(self, tmp_path):
+        """14.3: State enum + assignment with proper guard."""
+        f = _write_sol(tmp_path, "Auction.sol", """
+            enum Status { Open, Closed, Settled }
+            Status public status;
+            function close() external {
+                require(status == Status.Open);
+                status = Status.Closed;
+            }
+        """)
+        scan = _scan_file(f, "src/Auction.sol")
+        assert scan.logic_has_state_enum
+        assert scan.logic_has_state_assign
+        assert scan.logic_has_state_guard
+        risks = build_logic_risks([scan])
+        assert any("guards present" in r.pattern for r in risks)
+        assert not any("without guards" in r.pattern for r in risks)
+
+    def test_staking_no_slash(self, tmp_path):
+        """14.4: Staking contract without slash function."""
+        f = _write_sol(tmp_path, "Staking.sol", """
+            function stake(uint256 amount) external {
+                balances[msg.sender] += amount;
+            }
+        """)
+        scan = _scan_file(f, "src/Staking.sol")
+        assert scan.logic_has_staking
+        assert not scan.logic_has_slash
+        risks = build_logic_risks([scan])
+        assert any("without slash" in r.pattern for r in risks)
+
+    def test_staking_with_slash(self, tmp_path):
+        """14.4: Staking contract with slash mechanism."""
+        f = _write_sol(tmp_path, "Staking.sol", """
+            function stake(uint256 amount) external {
+                balances[msg.sender] += amount;
+            }
+            function slash(address validator, uint256 amount) external onlyOwner {}
+        """)
+        scan = _scan_file(f, "src/Staking.sol")
+        assert scan.logic_has_staking
+        assert scan.logic_has_slash
+        risks = build_logic_risks([scan])
+        assert any("slash mechanism present" in r.pattern for r in risks)
+        assert not any("without slash" in r.pattern for r in risks)
+
+    def test_rate_model_no_clamp(self, tmp_path):
+        """14.5: Rate model without boundary clamping."""
+        f = _write_sol(tmp_path, "RateModel.sol", """
+            function getBorrowRate(uint256 cash, uint256 borrows) external view returns (uint256) {
+                uint256 utilization = borrows * 1e18 / (cash + borrows);
+                return baseRate + utilization * multiplier;
+            }
+        """)
+        scan = _scan_file(f, "src/RateModel.sol")
+        assert scan.logic_has_rate_func
+        assert not scan.logic_has_rate_clamp
+        risks = build_logic_risks([scan])
+        assert any("without boundary clamping" in r.pattern for r in risks)
+
+    def test_rate_model_with_clamp(self, tmp_path):
+        """14.5: Rate model with boundary clamping."""
+        f = _write_sol(tmp_path, "RateModel.sol", """
+            function getBorrowRate(uint256 cash, uint256 borrows) external view returns (uint256) {
+                uint256 utilization = borrows * 1e18 / (cash + borrows);
+                uint256 rate = baseRate + utilization * multiplier;
+                return Math.min(rate, maxRate);
+            }
+        """)
+        scan = _scan_file(f, "src/RateModel.sol")
+        assert scan.logic_has_rate_func
+        assert scan.logic_has_rate_clamp
+        risks = build_logic_risks([scan])
+        assert any("with boundary clamping" in r.pattern for r in risks)
+        assert not any("without boundary clamping" in r.pattern for r in risks)
+
+    def test_withdrawal_queue_no_fifo(self, tmp_path):
+        """14.6: Withdrawal queue without FIFO enforcement."""
+        f = _write_sol(tmp_path, "Vault.sol", """
+            function requestWithdraw(uint256 amount) external {
+                withdrawalQueue.push(Request(msg.sender, amount));
+            }
+        """)
+        scan = _scan_file(f, "src/Vault.sol")
+        assert scan.logic_has_withdrawal_queue
+        assert not scan.logic_has_queue_fifo
+        risks = build_logic_risks([scan])
+        assert any("without FIFO" in r.pattern for r in risks)
+
+    def test_withdrawal_queue_with_fifo(self, tmp_path):
+        """14.6: Withdrawal queue with FIFO enforcement."""
+        f = _write_sol(tmp_path, "Vault.sol", """
+            function requestWithdraw(uint256 amount) external {
+                withdrawalQueue.push(Request(msg.sender, amount));
+            }
+            function processQueue() external {
+                Request memory r = firstInQueue();
+                partialFill(r);
+            }
+        """)
+        scan = _scan_file(f, "src/Vault.sol")
+        assert scan.logic_has_withdrawal_queue
+        assert scan.logic_has_queue_fifo
+        risks = build_logic_risks([scan])
+        assert not any("without FIFO" in r.pattern for r in risks)
+
+    def test_withdrawal_queue_unbounded(self, tmp_path):
+        """14.6: Withdrawal queue without bounded length."""
+        f = _write_sol(tmp_path, "Vault.sol", """
+            function requestWithdraw(uint256 amount) external {
+                withdrawalQueue.push(Request(msg.sender, amount));
+            }
+        """)
+        scan = _scan_file(f, "src/Vault.sol")
+        assert scan.logic_has_withdrawal_queue
+        assert not scan.logic_has_queue_bounded
+        risks = build_logic_risks([scan])
+        assert any("without bounded length" in r.pattern for r in risks)
+
+    def test_no_logic_issues(self, tmp_path):
+        """Clean contract produces no logic risks."""
+        f = _write_sol(tmp_path, "Token.sol", """
+            function transfer(address to, uint256 amount) public {}
+        """)
+        scan = _scan_file(f, "src/Token.sol")
+        risks = build_logic_risks([scan])
+        assert len(risks) == 0
+
+
+class TestInfoDisclosureRisks:
+    def test_commit_reveal_no_salt(self, tmp_path):
+        """15.2: Commit-reveal without salt — predictable."""
+        f = _write_sol(tmp_path, "Auction.sol", """
+            mapping(address => bytes32) public commitments;
+            function commitBid(bytes32 hash) external {
+                commitments[msg.sender] = hash;
+            }
+            function revealBid(uint256 amount) external {
+                require(keccak256(abi.encode(amount)) == commitments[msg.sender]);
+            }
+        """)
+        scan = _scan_file(f, "src/Auction.sol")
+        assert scan.info_has_commit
+        assert scan.info_has_reveal
+        assert not scan.info_has_commit_salt
+        risks = build_info_disclosure_risks([scan])
+        assert any("without salt" in r.pattern for r in risks)
+
+    def test_commit_reveal_with_salt(self, tmp_path):
+        """15.2: Commit-reveal with salt — secure."""
+        f = _write_sol(tmp_path, "Auction.sol", """
+            mapping(address => bytes32) public commitments;
+            function commitBid(bytes32 hash) external {
+                commitments[msg.sender] = hash;
+            }
+            function revealBid(uint256 amount, bytes32 salt) external {
+                require(keccak256(abi.encode(amount, salt)) == commitments[msg.sender]);
+            }
+        """)
+        scan = _scan_file(f, "src/Auction.sol")
+        assert scan.info_has_commit
+        assert scan.info_has_reveal
+        assert scan.info_has_commit_salt
+        risks = build_info_disclosure_risks([scan])
+        assert any("salt/nonce present" in r.pattern for r in risks)
+        assert not any("without salt" in r.pattern for r in risks)
+
+    def test_sensitive_param_no_private(self, tmp_path):
+        """15.3: Bid function with visible calldata — front-runnable."""
+        f = _write_sol(tmp_path, "Auction.sol", """
+            function placeBid(uint256 amount) external payable {
+                bids[msg.sender] = amount;
+            }
+        """)
+        scan = _scan_file(f, "src/Auction.sol")
+        assert scan.info_has_sensitive_param
+        assert not scan.info_has_private_submit
+        risks = build_info_disclosure_risks([scan])
+        assert any("front-runnable" in r.pattern for r in risks)
+
+    def test_sensitive_param_with_private(self, tmp_path):
+        """15.3: Bid with sealed/encrypted submission."""
+        f = _write_sol(tmp_path, "Auction.sol", """
+            function placeBid(uint256 amount) external payable {
+                sealedBid[msg.sender] = amount;
+            }
+        """)
+        scan = _scan_file(f, "src/Auction.sol")
+        assert scan.info_has_sensitive_param
+        assert scan.info_has_private_submit
+        risks = build_info_disclosure_risks([scan])
+        assert any("private/encrypted" in r.pattern for r in risks)
+        assert not any("front-runnable" in r.pattern for r in risks)
+
+    def test_no_info_disclosure(self, tmp_path):
+        """Clean contract produces no info disclosure risks."""
+        f = _write_sol(tmp_path, "Token.sol", """
+            function transfer(address to, uint256 amount) public {}
+        """)
+        scan = _scan_file(f, "src/Token.sol")
+        risks = build_info_disclosure_risks([scan])
+        assert len(risks) == 0
+
+
+class TestUpgradeProxyRisks:
+    def test_transparent_no_admin(self, tmp_path):
+        """7.4: Transparent proxy without ProxyAdmin — selector clash risk."""
+        f = _write_sol(tmp_path, "Proxy.sol", """
+            import "@openzeppelin/contracts/proxy/transparent/TransparentUpgradeableProxy.sol";
+            contract MyProxy is TransparentUpgradeableProxy {
+                constructor(address impl, address adm, bytes memory data)
+                    TransparentUpgradeableProxy(impl, adm, data) {}
+            }
+        """)
+        scan = _scan_file(f, "src/Proxy.sol")
+        assert scan.proxy_has_transparent
+        assert not scan.proxy_has_admin_isolated
+        risks = build_upgrade_proxy_risks([scan])
+        assert any("selector clash" in r.pattern for r in risks)
+
+    def test_transparent_with_admin(self, tmp_path):
+        """7.4: Transparent proxy with ProxyAdmin — mitigated."""
+        f = _write_sol(tmp_path, "Proxy.sol", """
+            import "@openzeppelin/contracts/proxy/transparent/TransparentUpgradeableProxy.sol";
+            import "@openzeppelin/contracts/proxy/transparent/ProxyAdmin.sol";
+            contract MyProxy is TransparentUpgradeableProxy {
+                ProxyAdmin public admin;
+            }
+        """)
+        scan = _scan_file(f, "src/Proxy.sol")
+        assert scan.proxy_has_transparent
+        assert scan.proxy_has_admin_isolated
+        risks = build_upgrade_proxy_risks([scan])
+        assert any("ProxyAdmin isolation present" in r.pattern for r in risks)
+        assert not any("selector clash" in r.pattern for r in risks)
+
+    def test_beacon_no_staged(self, tmp_path):
+        """7.5: Beacon proxy without staged rollout — shared vuln."""
+        f = _write_sol(tmp_path, "Factory.sol", """
+            import "@openzeppelin/contracts/proxy/beacon/BeaconProxy.sol";
+            import "@openzeppelin/contracts/proxy/beacon/UpgradeableBeacon.sol";
+            contract Factory {
+                UpgradeableBeacon public beacon;
+                function deploy() external returns (address) {
+                    return address(new BeaconProxy(address(beacon), ""));
+                }
+            }
+        """)
+        scan = _scan_file(f, "src/Factory.sol")
+        assert scan.proxy_has_beacon
+        assert not scan.proxy_has_beacon_staged
+        risks = build_upgrade_proxy_risks([scan])
+        assert any("shared upgrade risk" in r.pattern for r in risks)
+
+    def test_beacon_with_staged(self, tmp_path):
+        """7.5: Beacon proxy with canary — mitigated."""
+        f = _write_sol(tmp_path, "Factory.sol", """
+            import "@openzeppelin/contracts/proxy/beacon/BeaconProxy.sol";
+            UpgradeableBeacon public beacon;
+            UpgradeableBeacon public canary;
+            function stagedUpgrade(address newImpl) external {
+                canary.upgradeTo(newImpl);
+            }
+        """)
+        scan = _scan_file(f, "src/Factory.sol")
+        assert scan.proxy_has_beacon
+        assert scan.proxy_has_beacon_staged
+        risks = build_upgrade_proxy_risks([scan])
+        assert any("staged/canary" in r.pattern for r in risks)
+        assert not any("shared upgrade risk" in r.pattern for r in risks)
+
+    def test_immutable_in_upgradeable(self, tmp_path):
+        """7.7: Immutable variable in upgradeable contract — lost on upgrade."""
+        f = _write_sol(tmp_path, "Vault.sol", """
+            import "@openzeppelin/contracts-upgradeable/proxy/utils/Initializable.sol";
+            contract Vault is Initializable {
+                address public immutable WETH;
+                constructor(address _weth) { WETH = _weth; }
+                function initialize() external initializer {}
+            }
+        """)
+        scan = _scan_file(f, "src/Vault.sol")
+        assert scan.proxy_has_immutable_var
+        assert scan.proxy_has_upgradeable
+        risks = build_upgrade_proxy_risks([scan])
+        assert any("lost on upgrade" in r.pattern for r in risks)
+
+    def test_immutable_no_proxy(self, tmp_path):
+        """7.7: Immutable in non-upgradeable contract — no risk."""
+        f = _write_sol(tmp_path, "Token.sol", """
+            contract Token {
+                address public immutable OWNER;
+                constructor() { OWNER = msg.sender; }
+            }
+        """)
+        scan = _scan_file(f, "src/Token.sol")
+        assert scan.proxy_has_immutable_var
+        assert not scan.proxy_has_upgradeable
+        risks = build_upgrade_proxy_risks([scan])
+        assert len(risks) == 0
+
+    def test_upgradeable_no_immutable(self, tmp_path):
+        """7.7: Upgradeable without immutable — no risk."""
+        f = _write_sol(tmp_path, "Vault.sol", """
+            import "@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol";
+            contract Vault is UUPSUpgradeable {
+                function _authorizeUpgrade(address) internal override onlyOwner {}
+            }
+        """)
+        scan = _scan_file(f, "src/Vault.sol")
+        assert not scan.proxy_has_immutable_var
+        assert scan.proxy_has_upgradeable
+        risks = build_upgrade_proxy_risks([scan])
+        assert not any("lost on upgrade" in r.pattern for r in risks)
+
+    def test_clean_contract(self, tmp_path):
+        """No proxy patterns — no risks."""
+        f = _write_sol(tmp_path, "Token.sol", """
+            contract Token {
+                function transfer(address to, uint256 amount) public {}
+            }
+        """)
+        scan = _scan_file(f, "src/Token.sol")
+        risks = build_upgrade_proxy_risks([scan])
+        assert len(risks) == 0
+
+
+import json
 from pathlib import Path
+
+import pytest
 
 from audit_core.models import (
     AsyncBoundary,
@@ -26,7 +689,15 @@ from audit_core.phases.p1_fingerprinting.fingerprinting_questions import (
     derive_invariants,
     detect_gaps,
     run_fingerprinting_questions,
+    build_governance_risks,
+    build_bridge_risks,
+    build_flash_loan_risks,
+    build_evm_risks,
+    build_logic_risks,
+    build_info_disclosure_risks,
+    build_upgrade_proxy_risks,
 )
+
 
 # ── helpers ────────────────────────────────────────────────────────────────
 
@@ -398,6 +1069,21 @@ class TestEncodingRisks:
         assert any("EIP-712" in p for p in patterns)
         assert any("multicall" in p for p in patterns)
 
+    def test_encode_packed_dynamic_collision(self, tmp_path):
+        f = _write_sol(tmp_path, "Hash.sol", """
+            bytes32 h = keccak256(abi.encodePacked(a, b));
+            bytes32 h2 = keccak256(abi.encodePacked(s1, s2)); // string, string
+            bytes32 h3 = keccak256(abi.encodePacked(arr1, arr2)); // bytes[], bytes[]
+        """)
+        scan = _scan_file(f, "src/Hash.sol")
+        assert scan.encode_packed >= 3
+        assert scan.encode_packed_dynamic_collision
+
+        scans = [scan]
+        risks = build_encoding_risks(scans)
+        patterns = {r.pattern for r in risks}
+        assert any("SWC-133" in p for p in patterns)
+
 
 # ── Gap detection ────────────────────────────────────────────────────────
 
@@ -705,3 +1391,323 @@ class TestRunFingerprintingQuestions:
         assert len(result.encodingRisks) >= 5
         # Q20: attack surface
         assert len(result.attackSurface) >= 1
+
+
+# ── Regex refinement tests ────────────────────────────────────────────────
+
+
+class TestGovTimelockRegexRefinement:
+    """Verify GOV_TIMELOCK_REF doesn't match bare comments, but catches
+    real structural references like variable decls and function args."""
+
+    def test_timelock_variable_decl(self, tmp_path):
+        f = _write_sol(tmp_path, "Gov.sol", """
+            function execute(uint256 id) public {}
+            address public _timelock = address(0);
+        """)
+        scan = _scan_file(f, "src/Gov.sol")
+        assert scan.gov_has_timelock
+
+    def test_timelock_controller_import(self, tmp_path):
+        f = _write_sol(tmp_path, "Gov.sol", """
+            function executeProposal(uint256 id) public {}
+            TimelockController _tc;
+        """)
+        scan = _scan_file(f, "src/Gov.sol")
+        assert scan.gov_has_timelock
+
+    def test_timelock_delay_check(self, tmp_path):
+        f = _write_sol(tmp_path, "Gov.sol", """
+            function execute(uint256 id) public {}
+            require(delay >= MIN_DELAY, "too short");
+        """)
+        scan = _scan_file(f, "src/Gov.sol")
+        assert scan.gov_has_timelock
+
+    def test_eta_comparison(self, tmp_path):
+        f = _write_sol(tmp_path, "Gov.sol", """
+            function execute(uint256 id) public {}
+            require(eta <= block.timestamp);
+        """)
+        scan = _scan_file(f, "src/Gov.sol")
+        assert scan.gov_has_timelock
+
+    def test_timelock_function_call(self, tmp_path):
+        f = _write_sol(tmp_path, "Gov.sol", """
+            function execute(uint256 id) public {}
+            timelock.schedule(target, value, data, predecessor, salt, delay);
+        """)
+        scan = _scan_file(f, "src/Gov.sol")
+        assert scan.gov_has_timelock
+
+    def test_no_timelock_just_execute(self, tmp_path):
+        """Execute function without any timelock reference → should flag."""
+        f = _write_sol(tmp_path, "Gov.sol", """
+            function executeProposal(address target) public {
+                target.call(abi.encodeWithSignature("run()"));
+            }
+        """)
+        scan = _scan_file(f, "src/Gov.sol")
+        assert scan.gov_has_execute
+        assert not scan.gov_has_timelock
+
+
+class TestRateClampRegexRefinement:
+    """Verify LOGIC_RATE_CLAMP matches rate-specific clamping, not unrelated
+    comparisons that happen to be near 'rate' textually."""
+
+    def test_math_min_rate(self, tmp_path):
+        """Math.min wrapping a rate variable → positive."""
+        f = _write_sol(tmp_path, "Rate.sol", """
+            function getBorrowRate(uint256 cash, uint256 borrows) external view returns (uint256) {
+                return Math.min(rate, maxRate);
+            }
+        """)
+        scan = _scan_file(f, "src/Rate.sol")
+        assert scan.logic_has_rate_func
+        assert scan.logic_has_rate_clamp
+
+    def test_rate_gte_comparison(self, tmp_path):
+        """rate >= 0 → clamping boundary check."""
+        f = _write_sol(tmp_path, "Rate.sol", """
+            function getBorrowRate(uint256 u) external view returns (uint256) {
+                uint256 rate = baseRate + u * slope;
+                require(rate >= 0);
+                return rate;
+            }
+        """)
+        scan = _scan_file(f, "src/Rate.sol")
+        assert scan.logic_has_rate_func
+        assert scan.logic_has_rate_clamp
+
+    def test_rate_lte_max(self, tmp_path):
+        """rate <= MAX_RATE → boundary clamp."""
+        f = _write_sol(tmp_path, "Rate.sol", """
+            function getBorrowRate(uint256 u) external view returns (uint256) {
+                uint256 rate = baseRate + u * slope;
+                require(rate <= MAX_RATE);
+                return rate;
+            }
+        """)
+        scan = _scan_file(f, "src/Rate.sol")
+        assert scan.logic_has_rate_func
+        assert scan.logic_has_rate_clamp
+
+    def test_utilization_capped(self, tmp_path):
+        """utilization inside Math.max → positive."""
+        f = _write_sol(tmp_path, "Rate.sol", """
+            function getSupplyRate(uint256 u) external view returns (uint256) {
+                return max(utilization, MIN_UTIL);
+            }
+        """)
+        scan = _scan_file(f, "src/Rate.sol")
+        assert scan.logic_has_rate_func
+        assert scan.logic_has_rate_clamp
+
+    def test_no_clamp_just_rate_calc(self, tmp_path):
+        """Pure rate computation without any min/max/comparison → no clamp."""
+        f = _write_sol(tmp_path, "Rate.sol", """
+            function getBorrowRate(uint256 cash, uint256 borrows) external view returns (uint256) {
+                uint256 utilization = borrows * 1e18 / (cash + borrows);
+                return baseRate + utilization * multiplier;
+            }
+        """)
+        scan = _scan_file(f, "src/Rate.sol")
+        assert scan.logic_has_rate_func
+        assert not scan.logic_has_rate_clamp
+
+
+class TestMsgValueLoopRegexRefinement:
+    """Verify EVM_MSG_VALUE_IN_LOOP handles nested braces and doesn't
+    match msg.value *outside* the loop body."""
+
+    def test_msg_value_after_nested_if(self, tmp_path):
+        """msg.value after a nested if block but still inside the loop."""
+        f = _write_sol(tmp_path, "Batch.sol", """
+            function batchBuy(uint256 count) external payable {
+                for (uint256 i = 0; i < count; i++) {
+                    if (i > 0) {
+                        doSomething();
+                    }
+                    require(msg.value >= price * count);
+                }
+            }
+        """)
+        scan = _scan_file(f, "src/Batch.sol")
+        assert scan.evm_msg_value_in_loop
+
+    def test_msg_value_in_nested_block(self, tmp_path):
+        """msg.value inside a nested if inside the loop."""
+        f = _write_sol(tmp_path, "Batch.sol", """
+            function batchMint(uint256 count) external payable {
+                for (uint256 i = 0; i < count; i++) {
+                    if (items[i].price > 0) {
+                        require(msg.value >= items[i].price);
+                    }
+                    _mint(msg.sender, i);
+                }
+            }
+        """)
+        scan = _scan_file(f, "src/Batch.sol")
+        assert scan.evm_msg_value_in_loop
+
+    def test_while_loop_msg_value(self, tmp_path):
+        """while loop containing msg.value."""
+        f = _write_sol(tmp_path, "Batch.sol", """
+            function processQueue() external payable {
+                uint256 i = 0;
+                while (i < queue.length) {
+                    if (queue[i].active) {
+                        _process(queue[i], msg.value);
+                    }
+                    i++;
+                }
+            }
+        """)
+        scan = _scan_file(f, "src/Batch.sol")
+        assert scan.evm_msg_value_in_loop
+
+    def test_msg_value_only_before_loop(self, tmp_path):
+        """msg.value checked before loop — no risk."""
+        f = _write_sol(tmp_path, "Batch.sol", """
+            function batchMint(uint256 count) external payable {
+                require(msg.value >= price * count);
+                for (uint256 i = 0; i < count; i++) {
+                    _mint(msg.sender, i);
+                }
+            }
+        """)
+        scan = _scan_file(f, "src/Batch.sol")
+        assert not scan.evm_msg_value_in_loop
+
+
+# ── Edge-case hardening ──────────────────────────────────────────────────
+
+
+class TestEdgeCaseHardening:
+    """Verify build_*_risks & synthesis functions handle empty lists,
+    None values, and malformed input without crashing."""
+
+    def test_build_governance_risks_empty(self):
+        assert build_governance_risks([]) == []
+
+    def test_build_bridge_risks_empty(self):
+        assert build_bridge_risks([]) == []
+
+    def test_build_flash_loan_risks_empty(self):
+        assert build_flash_loan_risks([]) == []
+
+    def test_build_evm_risks_empty(self):
+        assert build_evm_risks([]) == []
+
+    def test_build_logic_risks_empty(self):
+        assert build_logic_risks([]) == []
+
+    def test_build_info_disclosure_risks_empty(self):
+        assert build_info_disclosure_risks([]) == []
+
+    def test_build_upgrade_proxy_risks_empty(self):
+        assert build_upgrade_proxy_risks([]) == []
+
+    def test_build_encoding_risks_empty(self):
+        assert build_encoding_risks([]) == []
+
+    def test_build_async_boundaries_empty(self):
+        assert build_async_boundaries([]) == []
+
+    def test_build_lifecycle_empty(self):
+        assert build_lifecycle([]) == []
+
+    def test_build_timing_deps_empty(self):
+        assert build_timing_deps([]) == []
+
+    def test_build_error_handling_empty(self):
+        assert build_error_handling([]) == []
+
+    def test_derive_invariants_empty(self):
+        assert derive_invariants([], {}, {}) == []
+
+    def test_detect_gaps_empty(self):
+        gaps = detect_gaps({}, {}, {})
+        # Everything empty → all gaps should fire
+        assert len(gaps) > 0
+        assert any("Q1" in g for g in gaps)
+
+    def test_count_answered_empty(self):
+        result = count_answered(
+            {}, {}, {},
+            AttackSurface(),
+        )
+        assert result == 0
+
+    def test_build_attack_surface_summary_empty(self):
+        entries = build_attack_surface_summary([], {}, {}, {})
+        assert entries == []
+
+    def test_detect_gaps_all_present(self):
+        """Fully populated inputs → no gaps."""
+        fingerprint = {
+            "category": "lending",
+            "compositionModel": "aave",
+            "upgradeModel": "UUPS",
+            "unusualPatterns": ["something"],
+        }
+        actors = {
+            "trustBoundaries": ["admin-user"],
+            "authModel": "RBAC",
+        }
+        value_flow = {
+            "valueCustody": {"direct": ["src/Vault.sol"]},
+            "accountingModel": "ERC-4626",
+            "tokenSurface": {"erc20s": ["USDC"]},
+            "mevExposure": {"sandwichTargets": ["swap"]},
+            "roundingStrategy": {"direction": "down"},
+            "economicParams": {"feeRates": ["0.3%"]},
+        }
+        gaps = detect_gaps(fingerprint, actors, value_flow)
+        assert gaps == []
+
+    def test_count_answered_full(self):
+        """All 20 questions answered → count = 20."""
+        fingerprint = {
+            "category": "lending",
+            "compositionModel": "aave",
+            "upgradeModel": "UUPS",
+            "unusualPatterns": ["something"],
+            "dependencies": [{"name": "openzeppelin"}],
+        }
+        actors = {
+            "trustBoundaries": ["admin-user"],
+            "authModel": "RBAC",
+        }
+        value_flow = {
+            "valueCustody": {"direct": ["Vault.sol"]},
+            "accountingModel": "ERC-4626",
+            "tokenSurface": {"erc20s": ["USDC"]},
+            "mevExposure": {"sandwichTargets": ["swap"]},
+            "roundingStrategy": {"direction": "down"},
+            "economicParams": {"feeRates": ["0.3%"]},
+        }
+        surface = AttackSurface(
+            dependencies=[Dependency(name="oz", type="lib")],
+            asyncBoundaries=[AsyncBoundary(pattern="queue", files=["f"])],
+            lifecycle=[LifecycleState(state="init", entryFunctions=["i"])],
+            timingDeps=[TimingDependency(pattern="ts", files=["f"])],
+            invariants=["inv1"],
+            errorHandling=[ErrorHandlingIssue(pattern="catch", files=["f"])],
+            encodingRisks=[EncodingRisk(pattern="enc", files=["f"])],
+            attackSurface=[AttackSurfaceEntry(target="t", priority="high", rationale="r")],
+        )
+        result = count_answered(fingerprint, actors, value_flow, surface)
+        assert result == 20
+
+    def test_run_fingerprinting_questions_empty_repo(self, tmp_path):
+        """Empty repo → returns valid AttackSurface with zero-length lists."""
+        src = tmp_path / "src"
+        src.mkdir()
+        result = run_fingerprinting_questions(
+            tmp_path, {}, {}, {}, {},
+        )
+        assert isinstance(result, AttackSurface)
+        assert result.questionsAnswered == 0
+        assert len(result.gaps) > 0

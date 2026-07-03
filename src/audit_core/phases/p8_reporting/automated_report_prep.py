@@ -403,7 +403,7 @@ def generate_report_drafts_llm(
     attackScenario/recommendation fields.  Returns the number of findings
     successfully enriched.
     """
-    from audit_core.llm import available, complete_json
+    from audit_core.llm import available, complete_json, model_for_task
 
     if not available():
         _log("LLM backend not available, skipping report draft generation")
@@ -456,7 +456,10 @@ def generate_report_drafts_llm(
     user_prompt = "\n\n".join(user_parts)
 
     try:
-        result = complete_json(_REPORT_DRAFT_LLM_SYSTEM, user_prompt)
+        result = complete_json(
+            _REPORT_DRAFT_LLM_SYSTEM, user_prompt,
+            model=model_for_task("report_drafts"),
+        )
     except Exception:
         _log("LLM report draft generation failed")
         return 0

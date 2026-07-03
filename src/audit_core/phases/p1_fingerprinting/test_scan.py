@@ -12,7 +12,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from audit_core.models import TestCoverage, TestScan
+from audit_core.models import SuiteCoverage, SuiteScan
 from audit_core.phases.p1_fingerprinting.forge_coverage import (
     parse_lcov_to_records,
     records_to_test_coverage,
@@ -134,9 +134,9 @@ _COV_LINE = re.compile(
 
 def _parse_forge_coverage(
     output: str,
-) -> tuple[TestCoverage, list[str], list[str]]:
-    """Parse ``forge coverage`` table → (TestCoverage, zeroCov, lowBranch)."""
-    cov = TestCoverage()
+) -> tuple[SuiteCoverage, list[str], list[str]]:
+    """Parse ``forge coverage`` table → (SuiteCoverage, zeroCov, lowBranch)."""
+    cov = SuiteCoverage()
     zero_cov: list[str] = []
     low_branch: list[str] = []
 
@@ -321,9 +321,17 @@ def run_test_scan(
     *,
     output_dir: Path | None = None,
     skip_tools: bool = False,
-) -> TestScan:
-    """Phase 1.2.5 — scan test files and coverage → TestScan."""
+) -> SuiteScan:
+    """Phase 1.2.5 — scan test files and coverage → SuiteScan."""
     _log("starting test scan")
+
+    # ── Soroban dispatch ────────────────────────────────────────────────
+    framework = environment.get("framework", "")
+    if framework == "soroban":
+        return _run_soroban_test_scan(
+            repo, scope, fingerprint,
+            output_dir=output_dir, skip_tools=skip_tools,
+        )
 
     # ── discover test files ─────────────────────────────────────────────
     test_files = _find_test_files(repo)
@@ -384,7 +392,7 @@ def run_test_scan(
     save_raw(output_dir, "test-actors", "\n".join(actor_lines))
 
     # ── forge coverage ──────────────────────────────────────────────────
-    cov = TestCoverage()
+    cov = SuiteCoverage()
     zero_cov: list[str] = []
     if not skip_tools and which("forge"):
         # Primary: LCOV structured output
@@ -438,7 +446,7 @@ def run_test_scan(
         save_raw(output_dir, "formal-specs", "\n".join(formal_specs))
 
     # ── build result ────────────────────────────────────────────────────
-    ts = TestScan(
+    ts = SuiteScan(
         testCount=total_tests,
         revertTestCount=total_reverts,
         invariantTestCount=total_invariants,
@@ -456,5 +464,165 @@ def run_test_scan(
     _log(
         f"done: {total_tests} tests, {total_reverts} revert, "
         f"{total_invariants} invariant, adversarial={adversarial}"
+    )
+    return ts
+
+
+# ── Soroban / Rust test scanning ───────────────────────────────────────────
+
+_RS_TEST_FUNC = re.compile(r"#\[test\]\s*(?:#\[.*\]\s*)*fn\s+(\w+)")
+_RS_TOKIO_TEST = re.compile(r"#\[tokio::test\]\s*(?:#\[.*\]\s*)*fn\s+(\w+)")
+_RS_SHOULD_PANIC = re.compile(r"#\[should_panic")
+_RS_EXPECTED_ERR = re.compile(r"(unwrap_err|is_err|assert!.*Err|expect_err)")
+_RS_CFG_TEST = re.compile(r"#\[cfg\(test\)\]")
+_RS_PROPTEST = re.compile(r"\bproptest!\b|#\[proptest\]")
+
+_RS_CATEGORY_PATTERNS: dict[str, re.Pattern] = {
+    "overflow": re.compile(r"(overflow|underflow|wrapping|saturating)", re.IGNORECASE),
+    "auth": re.compile(r"(require_auth|auth|unauthorized|forbidden)", re.IGNORECASE),
+    "reentrancy": re.compile(r"(reentrancy|reentrant)", re.IGNORECASE),
+    "rounding": re.compile(r"(rounding|precision|truncat)", re.IGNORECASE),
+    "upgrade": re.compile(r"(upgrade|wasm_update|update_current_contract)", re.IGNORECASE),
+    "panic": re.compile(r"(panic|should_panic|unwrap)", re.IGNORECASE),
+    "cross-contract": re.compile(r"(invoke_contract|cross[_-]contract|inter[_-]contract)", re.IGNORECASE),
+}
+
+
+@dataclass
+class _RsTestFileScan:
+    path: str
+    test_names: list[str] = field(default_factory=list)
+    error_test_count: int = 0
+    should_panic_count: int = 0
+    has_proptest: bool = False
+    categories: list[str] = field(default_factory=list)
+
+
+def _scan_rs_test_file(fpath: Path, rel: str) -> _RsTestFileScan:
+    """Extract test metadata from a single Rust test file."""
+    try:
+        content = fpath.read_text(errors="replace")
+    except OSError:
+        return _RsTestFileScan(path=rel)
+
+    test_names = _RS_TEST_FUNC.findall(content) + _RS_TOKIO_TEST.findall(content)
+    error_tests = len(_RS_EXPECTED_ERR.findall(content))
+    should_panics = len(_RS_SHOULD_PANIC.findall(content))
+    has_proptest = bool(_RS_PROPTEST.search(content))
+
+    categories: list[str] = []
+    for cat, pat in _RS_CATEGORY_PATTERNS.items():
+        if pat.search(content):
+            categories.append(cat)
+
+    return _RsTestFileScan(
+        path=rel,
+        test_names=test_names,
+        error_test_count=error_tests,
+        should_panic_count=should_panics,
+        has_proptest=has_proptest,
+        categories=categories,
+    )
+
+
+def _find_rs_test_files(repo: Path) -> list[Path]:
+    """Collect Rust test files from test directories and inline test modules."""
+    files: list[Path] = []
+    # Test directories
+    for name in ("test", "tests", "t"):
+        d = repo / name
+        if d.is_dir():
+            files.extend(d.rglob("*.rs"))
+    # Files containing #[cfg(test)] in source directories
+    for rs_file in repo.rglob("*.rs"):
+        parts = rs_file.relative_to(repo).parts
+        if "target" in parts:
+            continue
+        if rs_file in files:
+            continue
+        try:
+            text = rs_file.read_text(errors="replace")
+        except OSError:
+            continue
+        if _RS_CFG_TEST.search(text) or _RS_TEST_FUNC.search(text):
+            files.append(rs_file)
+    return sorted(set(files))
+
+
+def _run_soroban_test_scan(
+    repo: Path,
+    scope: dict,
+    fingerprint: dict,
+    *,
+    output_dir: Path | None = None,
+    skip_tools: bool = False,
+) -> SuiteScan:
+    """Execute test scan for Soroban/Rust projects."""
+    _log("soroban test scan")
+
+    test_files = _find_rs_test_files(repo)
+    _log(f"found {len(test_files)} Rust test files")
+
+    scans: list[_RsTestFileScan] = []
+    for fpath in test_files:
+        try:
+            rel = str(fpath.relative_to(repo))
+        except ValueError:
+            rel = fpath.name
+        scans.append(_scan_rs_test_file(fpath, rel))
+
+    total_tests = sum(len(s.test_names) for s in scans)
+    total_errors = sum(s.error_test_count for s in scans)
+    total_panics = sum(s.should_panic_count for s in scans)
+    has_proptest = any(s.has_proptest for s in scans)
+
+    all_categories: list[str] = []
+    for s in scans:
+        all_categories.extend(s.categories)
+    unique_categories = sorted(set(all_categories))
+
+    adversarial = total_errors > 0 or total_panics > 0 or has_proptest
+
+    # Save raw
+    test_func_lines = [
+        f"{s.path}: {name}" for s in scans for name in s.test_names
+    ]
+    save_raw(output_dir, "rust-test-functions", "\n".join(test_func_lines))
+
+    # Coverage via cargo-tarpaulin
+    cov = SuiteCoverage()
+    if not skip_tools and which("cargo"):
+        _log("running cargo tarpaulin for coverage")
+        result = run(
+            ["cargo", "tarpaulin", "--out", "json", "--output-dir",
+             str(output_dir or repo)],
+            cwd=repo, timeout=600,
+        )
+        raw = (result.stdout or "") + (result.stderr or "")
+        save_raw(output_dir, "cargo-tarpaulin", raw)
+        # Parse tarpaulin summary from stdout
+        cov_match = re.search(r"(\d+\.?\d*)% coverage", raw)
+        if cov_match:
+            cov.linePercent = float(cov_match.group(1))
+            _log(f"coverage: {cov.linePercent}%")
+    else:
+        _log("skipping cargo coverage")
+
+    ts = SuiteScan(
+        testCount=total_tests,
+        revertTestCount=total_errors,
+        invariantTestCount=0,
+        forkTestCount=0,
+        testActors=[],
+        categoriesTested=unique_categories,
+        adversarialTestsExist=adversarial,
+        testCoverage=cov,
+        untestedPaths=[],
+        formalSpecs=["proptest property-based tests"] if has_proptest else [],
+    )
+
+    _log(
+        f"done: {total_tests} tests, {total_errors} error tests, "
+        f"{total_panics} should_panic, adversarial={adversarial}"
     )
     return ts

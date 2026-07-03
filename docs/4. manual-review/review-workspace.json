@@ -80,5 +80,55 @@
     }
   ],
 
+  "crossContractAccounting": {
+    "flows": [
+      {
+        "chain": [],
+        "contracts": [],
+        "tokenTransfers": [
+          {
+            "contract": "",
+            "function": "",
+            "transferType": "transfer | transferFrom | mint | burn | invoke",
+            "amountTracked": false,
+            "file": "",
+            "line": 0
+          }
+        ],
+        "feePoints": [],
+        "roundingSites": [],
+        "conservationStatus": "verified | unverified | suspicious",
+        "risk": "low | medium | high",
+        "note": ""
+      }
+    ],
+    "invariantLinks": [
+      {
+        "contractA": "",
+        "contractB": "",
+        "variableA": "",
+        "variableB": "",
+        "relationship": "must-equal | must-not-exceed | derived-from",
+        "verified": false,
+        "note": ""
+      }
+    ],
+    "callbackHazards": [
+      {
+        "chain": [],
+        "callbackPoint": "",
+        "staleVariable": "",
+        "contract": "",
+        "risk": "medium | high",
+        "note": ""
+      }
+    ],
+    "feePropagationRisks": [],
+    "roundingPropagationRisks": [],
+    "totalFlowsAnalyzed": 0,
+    "suspiciousFlows": 0,
+    "notes": ""
+  },
+
   "notes": ""
 }

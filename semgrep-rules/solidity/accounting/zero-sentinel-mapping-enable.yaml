@@ -1,0 +1,99 @@
+rules:
+  # ── F-008 pattern: enable mapping at zero / sentinel key ────────────
+  #
+  # A function enables or allows a mapping entry (setting a boolean or
+  # flag to true) but does not guard against key == 0.  Slot 0 in a
+  # mapping is the default / uninitialised state, so enabling it
+  # creates ghost entries.
+  #
+  # Real-world example (Whitechain Bridge enableMapping):
+  #   function enableMapping(uint256 mapId) external onlyRole(ADMIN_ROLE) {
+  #       mappings[mapId].isAllowed = true;
+  #       // mapId == 0 enables the uninitialised zero-slot
+  #   }
+  #
+  # Bug-class: 14.11 — Zero-key sentinel collision in mapping
+
+  - id: enable-mapping-no-zero-guard-uint
+    patterns:
+      - pattern: |
+          function $FUNC(uint256 $ID, ...) ... {
+              ...
+              $MAP[$ID].$FIELD = true;
+              ...
+          }
+      - metavariable-regex:
+          metavariable: $FUNC
+          regex: ^(enable|activate|allow|register|add|create)\w*$
+      - pattern-not: |
+          function $FUNC(uint256 $ID, ...) ... {
+              ...
+              require($ID != 0, ...);
+              ...
+          }
+      - pattern-not: |
+          function $FUNC(uint256 $ID, ...) ... {
+              ...
+              require($ID > 0, ...);
+              ...
+          }
+      - pattern-not: |
+          function $FUNC(uint256 $ID, ...) ... {
+              ...
+              if ($ID == 0) revert ...;
+              ...
+          }
+    message: >-
+      `$FUNC` enables a mapping entry keyed by `$ID` without checking
+      `$ID != 0`.  Slot 0 in a Solidity mapping is the default
+      uninitialised value; enabling it can create ghost entries or
+      allow uninitialized struct data to become active.
+      [bug-class 14.11]
+    languages: [solidity]
+    severity: WARNING
+    metadata:
+      category: security
+      subcategory: accounting
+      bug-class: "14.11"
+      confidence: MEDIUM
+
+  - id: enable-mapping-no-zero-guard-bool
+    patterns:
+      - pattern: |
+          function $FUNC(uint256 $ID, ...) ... {
+              ...
+              $MAP[$ID] = true;
+              ...
+          }
+      - metavariable-regex:
+          metavariable: $FUNC
+          regex: ^(enable|activate|allow|register|add|create|whitelist|permit)\w*$
+      - pattern-not: |
+          function $FUNC(uint256 $ID, ...) ... {
+              ...
+              require($ID != 0, ...);
+              ...
+          }
+      - pattern-not: |
+          function $FUNC(uint256 $ID, ...) ... {
+              ...
+              require($ID > 0, ...);
+              ...
+          }
+      - pattern-not: |
+          function $FUNC(uint256 $ID, ...) ... {
+              ...
+              if ($ID == 0) revert ...;
+              ...
+          }
+    message: >-
+      `$FUNC` sets a boolean mapping to true for key `$ID` without
+      checking `$ID != 0`.  This enables the uninitialised zero-slot.
+      [bug-class 14.11]
+    languages: [solidity]
+    severity: WARNING
+    metadata:
+      category: security
+      subcategory: accounting
+      bug-class: "14.11"
+      confidence: MEDIUM

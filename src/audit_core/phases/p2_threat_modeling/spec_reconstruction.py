@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import re
 from audit_core.models import (
     FlowSpec,
     InvariantEntry,
@@ -332,6 +333,381 @@ def _match_flow_specs(
     return matched
 
 
+# ── Soroban flow-spec generation ───────────────────────────────────────────
+
+_SOROBAN_FLOW_SPECS: dict[str, FlowSpec] = {
+    "transfer": FlowSpec(
+        flow="transfer",
+        preconditions=["require_auth(&from)", "amount > 0", "from balance >= amount"],
+        stateTransitions=["balance[from] -= amount", "balance[to] += amount"],
+        postconditions=["total supply unchanged", "no negative balances"],
+        events=["transfer event emitted"],
+        assetMovements=["token: from → to"],
+        actorPermissions=["from (authorised via require_auth)"],
+        edgeCases=["transfer(0)", "transfer to self", "transfer entire balance", "expired auth"],
+    ),
+    "mint": FlowSpec(
+        flow="mint",
+        preconditions=["require_auth(&admin)", "amount > 0"],
+        stateTransitions=["balance[to] += amount", "total_supply += amount"],
+        postconditions=["total_supply == sum(balances)"],
+        events=["mint event emitted"],
+        assetMovements=["token: protocol → to"],
+        actorPermissions=["admin"],
+        edgeCases=["mint(0)", "overflow on total supply", "mint to zero address"],
+    ),
+    "burn": FlowSpec(
+        flow="burn",
+        preconditions=["require_auth(&from)", "from balance >= amount"],
+        stateTransitions=["balance[from] -= amount", "total_supply -= amount"],
+        postconditions=["total_supply == sum(balances)"],
+        events=["burn event emitted"],
+        assetMovements=["token: from → burn"],
+        actorPermissions=["from (authorised)"],
+        edgeCases=["burn(0)", "burn more than balance", "burn entire supply"],
+    ),
+    "approve": FlowSpec(
+        flow="approve",
+        preconditions=["require_auth(&from)", "expiration_ledger > current ledger"],
+        stateTransitions=["allowance[from][spender] = amount", "expiration set"],
+        postconditions=["allowance reflects new value"],
+        events=["approve event emitted"],
+        assetMovements=[],
+        actorPermissions=["from (authorised)"],
+        edgeCases=["approve(0)", "re-approve without revoking", "expired allowance used"],
+    ),
+    "cross_contract_invoke": FlowSpec(
+        flow="cross-contract invoke",
+        preconditions=["target contract exists", "caller authorised"],
+        stateTransitions=["target contract state changed per invoked function"],
+        postconditions=["caller state consistent after invoke returns"],
+        events=["contract-specific events"],
+        assetMovements=["depends on target contract"],
+        actorPermissions=["caller contract"],
+        edgeCases=["re-entrancy via callback", "target contract panic", "resource exhaustion",
+                    "incorrect auth forwarding"],
+    ),
+    "wasm_upgrade": FlowSpec(
+        flow="WASM upgrade",
+        preconditions=["require_auth(&admin)", "new WASM hash valid"],
+        stateTransitions=["contract WASM bytecode replaced"],
+        postconditions=["storage layout compatible", "admin key unchanged"],
+        events=["upgrade event (if implemented)"],
+        assetMovements=[],
+        actorPermissions=["admin / governance"],
+        edgeCases=["upgrade to broken WASM", "storage migration needed", "admin key change during upgrade"],
+    ),
+    "storage_extend_ttl": FlowSpec(
+        flow="storage TTL extend",
+        preconditions=["entry exists", "caller authorised (if gated)"],
+        stateTransitions=["entry TTL extended to new ledger"],
+        postconditions=["entry not expired before new TTL"],
+        events=[],
+        assetMovements=[],
+        actorPermissions=["permissionless or owner"],
+        edgeCases=["extend already-expired entry", "excessive TTL cost", "extend non-existent key"],
+    ),
+    "set_admin": FlowSpec(
+        flow="set admin",
+        preconditions=["require_auth(&current_admin)"],
+        stateTransitions=["admin address updated"],
+        postconditions=["only new admin can call admin functions"],
+        events=["admin changed event (if implemented)"],
+        assetMovements=[],
+        actorPermissions=["current admin"],
+        edgeCases=["set admin to zero/invalid address", "two-step vs immediate transfer"],
+    ),
+    "initialize": FlowSpec(
+        flow="initialize",
+        preconditions=["contract not already initialised"],
+        stateTransitions=["admin set", "initial parameters stored"],
+        postconditions=["initialise cannot be called again"],
+        events=["initialise event (if implemented)"],
+        assetMovements=[],
+        actorPermissions=["deployer / permissionless (one-shot)"],
+        edgeCases=["re-initialisation", "front-running initialise", "missing parameter validation"],
+    ),
+    "bridge_receive": FlowSpec(
+        flow="bridge receive (Soroban)",
+        preconditions=["message source is valid endpoint", "message not already processed", "payload verified"],
+        stateTransitions=["message marked processed", "target state updated"],
+        postconditions=["message cannot be replayed", "source chain verified"],
+        events=["message received event"],
+        assetMovements=["bridged token: bridge → recipient"],
+        actorPermissions=["bridge relayer or permissionless"],
+        edgeCases=["replay attack", "message ordering", "gas/resource limit on destination",
+                    "cross-chain auth spoofing"],
+    ),
+}
+
+
+def _match_soroban_flow_specs(
+    entry_points: list[str],
+    category: str,
+) -> list[FlowSpec]:
+    """Match Soroban entry points against Soroban flow-spec templates."""
+    matched: list[FlowSpec] = []
+    seen: set[str] = set()
+
+    for ep in entry_points:
+        ep_lower = ep.lower().replace("_", "")
+        for flow_key, spec in _SOROBAN_FLOW_SPECS.items():
+            if flow_key.replace("_", "") in ep_lower and flow_key not in seen:
+                seen.add(flow_key)
+                matched.append(FlowSpec(
+                    flow=spec.flow,
+                    preconditions=list(spec.preconditions),
+                    stateTransitions=list(spec.stateTransitions),
+                    postconditions=list(spec.postconditions),
+                    events=list(spec.events),
+                    assetMovements=list(spec.assetMovements),
+                    actorPermissions=list(spec.actorPermissions),
+                    edgeCases=list(spec.edgeCases),
+                ))
+
+    # Category-driven defaults
+    cat_lower = category.lower()
+    if "token" in cat_lower or "sep-41" in cat_lower or "sep41" in cat_lower:
+        for key in ("transfer", "mint", "burn", "approve"):
+            if key not in seen:
+                seen.add(key)
+                matched.append(_SOROBAN_FLOW_SPECS[key])
+    if "bridge" in cat_lower:
+        if "bridge_receive" not in seen:
+            seen.add("bridge_receive")
+            matched.append(_SOROBAN_FLOW_SPECS["bridge_receive"])
+
+    return matched
+
+
+# ── Soroban spec-drift detection ───────────────────────────────────────────
+
+def _detect_soroban_spec_drift(
+    threat_model: dict,
+    fingerprint: dict,
+    actors: dict,
+) -> list[SpecDriftFinding]:
+    """Detect Soroban-specific spec-drift patterns."""
+    findings: list[SpecDriftFinding] = []
+
+    # WASM upgrade without admin actor
+    upgrade_model = (fingerprint.get("upgradeModel") or "").lower()
+    if upgrade_model and upgrade_model != "none":
+        actor_names = [a.get("name", "").lower() for a in actors.get("actors", [])]
+        if not any("admin" in n or "upgrade" in n or "owner" in n for n in actor_names):
+            findings.append(SpecDriftFinding(
+                layer="actors vs fingerprint",
+                expected="Upgrade admin actor defined for WASM upgrade",
+                actual="No upgrade/admin actor found despite upgradeable contract",
+                severity="high",
+            ))
+
+    # Missing require_auth in entry points
+    attack_surface = fingerprint.get("attackSurface", [])
+    if not attack_surface:
+        attack_surface = threat_model.get("attackSurface", {}).get("attackSurface", [])
+    for item in (attack_surface if isinstance(attack_surface, list) else []):
+        target = item.get("target", "") if isinstance(item, dict) else ""
+        auth_note = item.get("authRequired", "") if isinstance(item, dict) else ""
+        if target and isinstance(auth_note, str) and "none" in auth_note.lower():
+            if any(kw in target.lower() for kw in ("admin", "set_", "upgrade", "pause", "init")):
+                findings.append(SpecDriftFinding(
+                    layer="attack surface vs auth",
+                    expected=f"require_auth for privileged function '{target}'",
+                    actual="No auth requirement documented",
+                    severity="high",
+                ))
+
+    # Unenforced assumptions
+    env_assumptions = threat_model.get("environmentAssumptions", [])
+    for ea in (env_assumptions if isinstance(env_assumptions, list) else []):
+        if isinstance(ea, dict) and not ea.get("enforcedInCode"):
+            findings.append(SpecDriftFinding(
+                layer="assumption vs code",
+                expected=ea.get("assumption", ""),
+                actual="Not enforced in code",
+                severity="medium",
+            ))
+
+    return findings
+
+
+# ── Soroban invariant extraction ───────────────────────────────────────────
+
+def _extract_soroban_invariants(
+    fingerprint: dict,
+    actors: dict,
+    threat_model: dict,
+) -> Invariants:
+    """Extract invariants from Soroban-specific artefacts."""
+    accounting: list[InvariantEntry] = []
+    authorization: list[InvariantEntry] = []
+    lifecycle: list[InvariantEntry] = []
+    economic: list[InvariantEntry] = []
+
+    category = fingerprint.get("category", "").lower()
+
+    # Token accounting invariants
+    if "token" in category or "sep-41" in category or "sep41" in category:
+        accounting.extend([
+            InvariantEntry(
+                id="acc-soroban-supply",
+                description="total_supply == sum(balance[addr]) for all addresses",
+                category="accounting",
+                related=["transfer", "mint", "burn"],
+            ),
+            InvariantEntry(
+                id="acc-soroban-no-negative",
+                description="balance[addr] >= 0 for all addresses",
+                category="accounting",
+                related=["transfer", "burn"],
+            ),
+            InvariantEntry(
+                id="acc-soroban-transfer-conservation",
+                description="transfer: balance[from] + balance[to] is conserved",
+                category="accounting",
+                related=["transfer"],
+            ),
+        ])
+
+    # Authorization invariants from actors
+    for actor in actors.get("actors", []):
+        name = actor.get("name", "")
+        powers = actor.get("powers", [])
+        for power in powers[:3]:
+            authorization.append(InvariantEntry(
+                id=f"auth-soroban-{name.lower().replace(' ', '-')}",
+                description=f"Only {name} can {power} (enforced via require_auth)",
+                category="authorization",
+                related=[name, power],
+            ))
+
+    # require_auth invariant
+    authorization.append(InvariantEntry(
+        id="auth-soroban-require-auth",
+        description="All state-mutating functions call require_auth for the appropriate actor",
+        category="authorization",
+        related=["require_auth"],
+    ))
+
+    # Upgrade authorization
+    upgrade_model = (fingerprint.get("upgradeModel") or "").lower()
+    if upgrade_model and upgrade_model != "none":
+        authorization.append(InvariantEntry(
+            id="auth-soroban-upgrade",
+            description="Only authorised admin can invoke WASM upgrade",
+            category="authorization",
+            related=["upgrade", "env.deployer()"],
+        ))
+
+    # Storage TTL lifecycle
+    lifecycle.append(InvariantEntry(
+        id="lc-soroban-ttl-persistent",
+        description="Persistent storage entries have TTL extended before critical access",
+        category="lifecycle",
+        related=["extend_ttl", "persistent"],
+    ))
+    lifecycle.append(InvariantEntry(
+        id="lc-soroban-ttl-temporary",
+        description="Temporary storage entries expire predictably and code handles missing entries",
+        category="lifecycle",
+        related=["temporary", "try_get", "has"],
+    ))
+
+    # Initialisation lifecycle
+    lifecycle.append(InvariantEntry(
+        id="lc-soroban-init-once",
+        description="initialize() can only be called once (guarded by storage flag)",
+        category="lifecycle",
+        related=["initialize"],
+    ))
+
+    # State machine lifecycle from trust boundaries
+    for ab in (threat_model.get("trustBoundaries", []) if isinstance(threat_model.get("trustBoundaries"), list) else []):
+        name = ab.get("name", "") if isinstance(ab, dict) else str(ab)
+        if any(kw in name.lower() for kw in ("queue", "epoch", "settlement", "lifecycle")):
+            lifecycle.append(InvariantEntry(
+                id=f"lc-soroban-{name[:20].lower().replace(' ', '-')}",
+                description=f"State transitions in '{name}' only move forward",
+                category="lifecycle",
+                related=[name],
+            ))
+
+    if "bridge" in category:
+        lifecycle.append(InvariantEntry(
+            id="lc-soroban-bridge-replay",
+            description="A bridge message cannot be processed twice",
+            category="lifecycle",
+            related=["bridge", "receive"],
+        ))
+
+    # Economic invariants
+    economic.append(InvariantEntry(
+        id="econ-soroban-resource-bound",
+        description="All contract calls complete within Soroban resource limits (CPU, memory, ledger I/O)",
+        category="economic",
+        related=["resource_limits"],
+    ))
+
+    if "token" in category:
+        economic.append(InvariantEntry(
+            id="econ-soroban-decimal-consistency",
+            description="Token decimals are consistent across all arithmetic operations",
+            category="economic",
+            related=["decimals", "transfer", "mint"],
+        ))
+
+    return Invariants(
+        accounting=accounting,
+        authorization=authorization,
+        lifecycle=lifecycle,
+        economic=economic,
+    )
+
+
+# ── Soroban source helpers ─────────────────────────────────────────────────
+
+_RS_SOURCE_DIRS = ("contracts", "crates", "src", "programs")
+
+
+def _find_rs_source_root(repo: Path) -> Path:
+    """Return the first directory containing .rs files."""
+    for d in _RS_SOURCE_DIRS:
+        candidate = repo / d
+        if candidate.is_dir() and any(candidate.rglob("*.rs")):
+            return candidate
+    return repo
+
+
+def _collect_rs_source_files(root: Path) -> list[Path]:
+    """Collect .rs files excluding target/ directories."""
+    return [
+        p for p in sorted(root.rglob("*.rs"))
+        if "target" not in p.parts
+    ]
+
+
+def _collect_rs_sources(repo: Path, *, max_chars: int = 120_000) -> str:
+    """Concatenate in-scope Rust source for the LLM prompt."""
+    source_root = _find_rs_source_root(repo)
+
+    parts: list[str] = []
+    total = 0
+    for rs in _collect_rs_source_files(source_root):
+        try:
+            text = rs.read_text(errors="replace")
+        except OSError:
+            continue
+        # Strip test modules
+        text = re.sub(r"#\[cfg\(test\)\]\s*mod\s+\w+\s*\{.*", "", text, flags=re.DOTALL)
+        header = f"// ── {rs.relative_to(repo)} ──\n"
+        if total + len(header) + len(text) > max_chars:
+            break
+        parts.append(header + text)
+        total += len(header) + len(text)
+    return "\n\n".join(parts)
+
+
 # ── spec-drift detection ───────────────────────────────────────────────────
 
 def _detect_spec_drift(
@@ -626,6 +1002,32 @@ high-value invariants that, if violated, would cause fund loss.  Do NOT \
 duplicate invariants already provided.  Do NOT include markdown fences.\
 """
 
+_SOROBAN_INVARIANT_SYSTEM = """\
+You are a smart-contract security researcher.  Given Soroban (Rust) source \
+code, a protocol fingerprint, and existing invariants, extract **implicit \
+invariants** from the code.  Focus on properties that are assumed but never \
+tested:
+  - balance-sheet identities (sum of parts equals total)
+  - require_auth enforcement (only X can call Y)
+  - storage TTL lifecycle (entries not silently expired)
+  - state machine ordering (state A always before state B)
+  - resource bounds (CPU, memory, ledger I/O within limits)
+  - cross-contract call trust (return values validated)
+  - panic/unwrap safety (no DoS via unexpected panic)
+
+Return a JSON object with four arrays — "accounting", "authorization", \
+"lifecycle", "economic".  Each element has:
+  "id" — short kebab-case identifier (e.g. "acc-total-supply")
+  "description" — one-sentence property in Rust pseudo-code or natural \
+language
+  "category" — one of "accounting", "authorization", "lifecycle", "economic"
+  "related" — list of 1-4 function/variable names this invariant relates to
+
+Return between 5 and 40 invariants depending on code complexity.  Prioritise \
+high-value invariants that, if violated, would cause fund loss or DoS.  \
+Do NOT duplicate invariants already provided.  Do NOT include markdown fences.\
+"""
+
 
 def _collect_sources(repo: Path, *, max_chars: int = 120_000) -> str:
     """Concatenate in-scope Solidity source for the LLM prompt."""
@@ -659,22 +1061,33 @@ def extract_invariants_llm(
     existing_invariants: Invariants,
     *,
     output_dir: Path | None = None,
+    framework: str = "",
 ) -> Invariants:
     """Extract invariants via LLM, deduplicating against existing ones.
 
     Returns an ``Invariants`` instance containing **only the new** entries.
     On failure, returns an empty ``Invariants`` (graceful degradation).
     """
-    from audit_core.llm import available, complete_json
+    from audit_core.llm import available, complete_json, model_for_task
+
+    is_soroban = framework.lower() == "soroban"
 
     if not available():
         _log("LLM backend not available, skipping invariant extraction")
         return Invariants()
 
-    source_text = _collect_sources(repo)
-    if not source_text:
-        _log("no Solidity sources found for LLM invariant extraction")
-        return Invariants()
+    if is_soroban:
+        source_text = _collect_rs_sources(repo)
+        if not source_text:
+            _log("no Rust sources found for LLM invariant extraction")
+            return Invariants()
+    else:
+        source_text = _collect_sources(repo)
+        if not source_text:
+            _log("no Solidity sources found for LLM invariant extraction")
+            return Invariants()
+
+    system_prompt = _SOROBAN_INVARIANT_SYSTEM if is_soroban else _INVARIANT_SYSTEM
 
     # Collect existing IDs + descriptions for dedup
     existing_ids: set[str] = set()
@@ -686,7 +1099,8 @@ def extract_invariants_llm(
             existing_descs.add(inv.description.lower())
 
     # Build user prompt
-    user_parts = [f"## Solidity Source\n\n{source_text}"]
+    source_label = "Rust (Soroban)" if is_soroban else "Solidity"
+    user_parts = [f"## {source_label} Source\n\n{source_text}"]
 
     if fingerprint:
         user_parts.append(
@@ -712,7 +1126,7 @@ def extract_invariants_llm(
 
     try:
         raw = complete_json(
-            _INVARIANT_SYSTEM,
+            system_prompt,
             user_prompt,
             schema={
                 "type": "object",
@@ -723,6 +1137,7 @@ def extract_invariants_llm(
                     "economic": {"type": "array", "items": {"type": "object"}},
                 },
             },
+            model=model_for_task("invariant_extraction"),
         )
     except RuntimeError as exc:
         _log(f"LLM invariant extraction failed: {exc}")
@@ -809,6 +1224,8 @@ def run_spec_reconstruction(
     """
     _log("starting spec reconstruction")
 
+    framework = (fingerprint.get("framework") or "").lower()
+    is_soroban = framework == "soroban"
     category = fingerprint.get("category", "")
 
     # Collect entry point names
@@ -817,18 +1234,24 @@ def run_spec_reconstruction(
         target = item.get("target", "")
         if target:
             ep_names.append(target)
-    for af in fingerprint.get("abiFingerprints", []):
-        for entry in af.get("recoveredABI", []):
-            name = entry.get("name", "")
-            if name:
-                ep_names.append(name)
+    if not is_soroban:
+        for af in fingerprint.get("abiFingerprints", []):
+            for entry in af.get("recoveredABI", []):
+                name = entry.get("name", "")
+                if name:
+                    ep_names.append(name)
 
-    flow_specs = _match_flow_specs(ep_names, category)
-    drift_findings = _detect_spec_drift(existing_tm, fingerprint, actors, value_flow)
-    invariants = _extract_invariants(fingerprint, value_flow, actors, existing_tm)
+    if is_soroban:
+        flow_specs = _match_soroban_flow_specs(ep_names, category)
+        drift_findings = _detect_soroban_spec_drift(existing_tm, fingerprint, actors)
+        invariants = _extract_soroban_invariants(fingerprint, actors, existing_tm)
+    else:
+        flow_specs = _match_flow_specs(ep_names, category)
+        drift_findings = _detect_spec_drift(existing_tm, fingerprint, actors, value_flow)
+        invariants = _extract_invariants(fingerprint, value_flow, actors, existing_tm)
 
-    # Scribble docgen and Bulloak BTT spec-coverage checks
-    if not skip_tools:
+    # Scribble docgen and Bulloak BTT spec-coverage checks (Solidity only)
+    if not skip_tools and not is_soroban:
         tool_dir = output_dir / "spec-tools" if output_dir else repo / "spec-tools"
         tool_dir.mkdir(parents=True, exist_ok=True)
 
@@ -844,6 +1267,7 @@ def run_spec_reconstruction(
         tool_dir.mkdir(parents=True, exist_ok=True)
         llm_inv = extract_invariants_llm(
             repo, fingerprint, invariants, output_dir=tool_dir,
+            framework=framework,
         )
         invariants.accounting.extend(llm_inv.accounting)
         invariants.authorization.extend(llm_inv.authorization)

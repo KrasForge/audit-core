@@ -2,12 +2,16 @@
 Phase 5B — Semi-Automated Testing
 
 Tool-assisted test preparation with auditor triage:
-  5B.1 — Invariant Handler Scaffolding  (fuzz-utils / slither-prop / chimera)
-  5B.2 — Fuzzing Campaign Orchestration  (echidna / medusa / foundry)
-  5B.3 — Adversarial Mock Generation    (fee-on-transfer / rebasing / stale-oracle …)
+  5B.1 — Invariant Handler Scaffolding  (fuzz-utils / slither-prop / chimera
+                                         / proptest harnesses for Soroban)
+  5B.2 — Fuzzing Campaign Orchestration  (echidna / medusa / foundry
+                                          / cargo-fuzz / proptest for Soroban)
+  5B.3 — Adversarial Mock Generation    (fee-on-transfer / rebasing / stale-oracle
+                                         / mock SEP-41 / mock oracle for Soroban)
   5B.4 — Invariant Triage               (classify candidates → test-worthy / dup / n/a)
   5B.5 — Result Aggregation             (collect 5C test outputs)
 
+Pass ``fingerprint={"framework": "soroban"}`` to activate Soroban paths.
 → writes ``test-workspace.json``
 """
 
@@ -22,7 +26,7 @@ from audit_core.models import (
     AdversarialMock,
     FuzzCampaign,
     HandlerScaffold,
-    TestWorkspace,
+    SuiteWorkspace,
     TriagedInvariant,
 )
 from audit_core.runner import log, run, save_raw, which
@@ -32,6 +36,50 @@ PHASE = "5B"
 
 def _log(msg: str) -> None:
     log(PHASE, msg)
+
+
+def _rs_source_files(repo: Path) -> list[Path]:
+    """Return non-test ``.rs`` files, excluding ``target/``, ``tests/``, ``test/``."""
+    result = []
+    skip = {"target", "tests", "test"}
+    for p in sorted(repo.rglob("*.rs")):
+        if any(part in skip for part in p.parts):
+            continue
+        result.append(p)
+    return result
+
+
+# ── Rust / proptest handler scaffold template ────────────────────────────
+
+_HANDLER_TEMPLATE_RS = textwrap.dedent("""\
+    // Auto-generated proptest handler scaffold for {crate_name}
+    #[cfg(test)]
+    mod proptest_handlers_{safe_name} {{
+        use proptest::prelude::*;
+        use soroban_sdk::{{testutils::{{Address as _, Ledger}}, Address, Env}};
+
+    {handler_fns}
+    {invariant_checks}
+    }}
+""")
+
+_HANDLER_FN_TEMPLATE_RS = textwrap.dedent("""\
+        proptest! {{
+            #[test]
+            fn prop_{fn_name}(amount in 1_i128..1_000_000_i128) {{
+                // TODO: instantiate env and call {fn_name} with `amount`
+            }}
+        }}
+""")
+
+_INVARIANT_CHECK_TEMPLATE_RS = textwrap.dedent("""\
+        #[test]
+        fn invariant_{inv_name}() {{
+            // {inv_description}
+            // TODO: implement Soroban invariant assertion
+        }}
+""")
+
 
 
 # ── 5B.1  Invariant Handler Scaffolding ─────────────────────────────────
@@ -173,6 +221,32 @@ def _collect_invariants_for_contract(
     return matched if matched else all_invs
 
 
+def _build_rs_handler_scaffold(
+    crate_name: str,
+    fn_names: list[str],
+    invariants: list[dict],
+) -> str:
+    """Build a proptest handler scaffold string for a Soroban crate."""
+    safe_name = _safe_ident(crate_name)
+    handler_blocks = [
+        _HANDLER_FN_TEMPLATE_RS.format(fn_name=_safe_ident(fn), safe_name=safe_name)
+        for fn in fn_names
+    ]
+    inv_blocks = [
+        _INVARIANT_CHECK_TEMPLATE_RS.format(
+            inv_name=_safe_ident(inv.get("id", "") or inv.get("description", "")[:30]),
+            inv_description=inv.get("description", ""),
+        )
+        for inv in invariants
+    ]
+    return _HANDLER_TEMPLATE_RS.format(
+        crate_name=crate_name,
+        safe_name=safe_name,
+        handler_fns="\n".join(handler_blocks),
+        invariant_checks="\n".join(inv_blocks),
+    )
+
+
 def run_handler_scaffolding(
     repo: Path,
     fingerprint: dict,
@@ -181,8 +255,57 @@ def run_handler_scaffolding(
     output_dir: Path | None = None,
     skip_tools: bool = False,
 ) -> list[HandlerScaffold]:
-    """5B.1 — Generate handler scaffolds from ABI + invariants."""
+    """5B.1 — Generate handler scaffolds from ABI + invariants.
+
+    For Soroban repos, generates Rust proptest harnesses by scanning ``.rs``
+    files for ``pub fn`` entries.  For EVM repos, generates Solidity handler
+    scaffolds from ABI entries.
+    """
+    fp = fingerprint or {}
+    is_soroban = (fp.get("framework") or "").lower() == "soroban"
     scaffolds: list[HandlerScaffold] = []
+
+    if is_soroban:
+        fn_re = re.compile(r"^\s*pub fn\s+(\w+)", re.MULTILINE)
+        crates_seen: dict[str, list[str]] = {}  # crate_name → [fn_names]
+
+        for rs in _rs_source_files(repo):
+            try:
+                text = rs.read_text(errors="replace")
+            except OSError:
+                continue
+            parts = rs.parts
+            crate_name = parts[-2] if len(parts) >= 2 else rs.stem
+            fn_names = fn_re.findall(text)
+            if fn_names:
+                crates_seen.setdefault(crate_name, []).extend(fn_names)
+
+        for crate_name, fn_names in crates_seen.items():
+            invs = _collect_invariants_for_contract(crate_name, invariants_json)
+            inv_descs = [inv.get("description", "") or inv.get("id", "") for inv in invs]
+            scaffold_code = _build_rs_handler_scaffold(crate_name, fn_names, invs)
+            filename = f"handler_{_safe_ident(crate_name)}_proptest.rs"
+
+            if output_dir:
+                scaffold_dir = output_dir / "handlers"
+                scaffold_dir.mkdir(parents=True, exist_ok=True)
+                scaffold_path = scaffold_dir / filename
+                scaffold_path.write_text(scaffold_code)
+                _log(f"wrote Rust proptest scaffold: {filename}")
+                path_str = str(scaffold_path)
+            else:
+                path_str = filename
+
+            scaffolds.append(HandlerScaffold(
+                contract=crate_name,
+                functions=fn_names[:20],  # cap to keep model concise
+                invariants=inv_descs,
+                scaffoldPath=path_str,
+                status="generated",
+            ))
+
+        _log(f"generated {len(scaffolds)} Rust handler scaffolds (Soroban)")
+        return scaffolds
 
     top_risk = fingerprint.get("topRiskContracts") or []
 
@@ -238,6 +361,130 @@ def run_handler_scaffolding(
 
     _log(f"generated {len(scaffolds)} handler scaffolds")
     return scaffolds
+
+
+# ── 5B.1b  Foundry Invariant Harness Generation ────────────────────────
+
+_INVARIANT_HARNESS_TEMPLATE = textwrap.dedent("""\
+    // SPDX-License-Identifier: MIT
+    // Auto-generated Foundry invariant harness for {contract}
+    pragma solidity ^0.8.0;
+
+    import "forge-std/Test.sol";
+    import "forge-std/StdInvariant.sol";
+
+    contract InvariantTest_{safe_name} is StdInvariant, Test {{
+        // ── Target ──
+        // {contract}
+
+        function setUp() public {{
+            // TODO: deploy target contract and configure
+            // targetContract(address(target));
+    {target_selectors}
+        }}
+
+    {invariant_functions}
+    }}
+""")
+
+_INVARIANT_FN_TEMPLATE = textwrap.dedent("""\
+        function invariant_{inv_id}() public view {{
+            // {description}
+            // Category: {category}
+            // Confidence: {confidence}
+            // TODO: implement assertion
+        }}
+""")
+
+
+def generate_invariant_harness(
+    contract_name: str,
+    invariants: list[dict],
+    handler_selectors: list[str] | None = None,
+) -> str:
+    """Generate a Foundry ``InvariantTest`` contract for *contract_name*."""
+    safe_name = _safe_ident(contract_name)
+
+    # Build targetSelectors block
+    selector_lines: list[str] = []
+    if handler_selectors:
+        for sel in handler_selectors[:20]:
+            safe_sel = _safe_ident(sel)
+            selector_lines.append(
+                f"            // targetSelector(FuzzSelector(address(handler), handler.{safe_sel}.selector));"
+            )
+
+    inv_blocks: list[str] = []
+    for inv in invariants:
+        iid = inv.get("id", "") or inv.get("description", "")[:30]
+        inv_blocks.append(_INVARIANT_FN_TEMPLATE.format(
+            inv_id=_safe_ident(iid),
+            description=inv.get("description", ""),
+            category=inv.get("category", "unknown"),
+            confidence=inv.get("confidence", "unknown"),
+        ))
+
+    return _INVARIANT_HARNESS_TEMPLATE.format(
+        contract=contract_name,
+        safe_name=safe_name,
+        target_selectors="\n".join(selector_lines) if selector_lines else "            // (no selectors specified)",
+        invariant_functions="\n".join(inv_blocks) if inv_blocks else "        // (no invariants specified)",
+    )
+
+
+def run_invariant_harness_generation(
+    repo: Path,
+    fingerprint: dict,
+    invariants_json: dict,
+    handler_scaffolds: list[HandlerScaffold],
+    *,
+    output_dir: Path | None = None,
+) -> list[str]:
+    """5B.1b — Generate Foundry invariant test harnesses.
+
+    Reads invariants and handler scaffolds to produce ``InvariantTest``
+    contracts with ``targetContracts`` and ``targetSelectors``.
+
+    Returns a list of file paths to generated harnesses.
+    """
+    _log("generating Foundry invariant harnesses")
+
+    fp = fingerprint or {}
+    if (fp.get("framework") or "").lower() == "soroban":
+        _log("skipping — Soroban repos use proptest, not Foundry invariants")
+        return []
+
+    harness_paths: list[str] = []
+    seen_contracts: set[str] = set()
+
+    for scaffold in handler_scaffolds:
+        contract_name = scaffold.contract
+        if contract_name in seen_contracts:
+            continue
+        seen_contracts.add(contract_name)
+
+        invs = _collect_invariants_for_contract(contract_name, invariants_json)
+        if not invs:
+            continue
+
+        handler_fns = scaffold.functions[:20]
+        code = generate_invariant_harness(contract_name, invs, handler_fns)
+
+        safe_name = _safe_ident(contract_name)
+        filename = f"InvariantTest_{safe_name}.t.sol"
+
+        if output_dir:
+            harness_dir = output_dir / "invariant-harnesses"
+            harness_dir.mkdir(parents=True, exist_ok=True)
+            path = harness_dir / filename
+            path.write_text(code)
+            _log(f"wrote invariant harness: {filename}")
+            harness_paths.append(str(path))
+        else:
+            harness_paths.append(filename)
+
+    _log(f"generated {len(harness_paths)} invariant harnesses")
+    return harness_paths
 
 
 # ── 5B.2  Fuzzing Campaign Orchestration ────────────────────────────────
@@ -304,6 +551,34 @@ def configure_fuzz_campaigns(
     if fuzz_targets:
         targets = targets + fuzz_targets
         _log(f"added {len(fuzz_targets)} fuzz targets from findings")
+
+    fp = fingerprint or {}
+    is_soroban = (fp.get("framework") or "").lower() == "soroban"
+
+    if is_soroban:
+        # cargo-fuzz campaign
+        if not skip_tools and which("cargo-fuzz"):
+            cargo_fuzz_cfg: dict = {"targets": targets, "testLimit": inferred.get("testLimit", 50000)}
+            campaigns.append(FuzzCampaign(
+                tool="cargo-fuzz",
+                config=cargo_fuzz_cfg,
+                targets=targets,
+                status="configured",
+                resultsPath="",
+            ))
+            _log("configured cargo-fuzz campaign")
+
+        # proptest campaign (always available if proptest crate referenced)
+        proptest_cfg: dict = {"cases": inferred.get("testLimit", 50000)}
+        campaigns.append(FuzzCampaign(
+            tool="proptest",
+            config=proptest_cfg,
+            targets=targets,
+            status="configured",
+            resultsPath="",
+        ))
+        _log(f"configured {len(campaigns)} Soroban fuzz campaigns")
+        return campaigns
 
     # Echidna campaign
     if not skip_tools and which("echidna"):
@@ -603,6 +878,130 @@ _MOCK_TRIGGERS: list[tuple[str, list[str]]] = [
     ("reverting-recipient", ["transfer", "ETH", "native"]),
 ]
 
+# ── Soroban adversarial mock templates ──────────────────────────────────
+
+_SOROBAN_MOCK_TEMPLATES: dict[str, str] = {
+    "mock-sep41-token": textwrap.dedent("""\
+        // Auto-generated: Mock SEP-41 token for Soroban adversarial testing
+        use soroban_sdk::{contract, contractimpl, contracttype, symbol_short, Address, Env};
+
+        #[contracttype]
+        pub enum DataKey {{
+            Balance(Address),
+            Allowance(Address, Address),
+            TotalSupply,
+        }}
+
+        #[contract]
+        pub struct MockSep41Token;
+
+        #[contractimpl]
+        impl MockSep41Token {{
+            pub fn initialize(env: Env, initial_supply: i128) {{
+                env.storage().persistent().set(&DataKey::TotalSupply, &initial_supply);
+            }}
+
+            pub fn balance(env: Env, addr: Address) -> i128 {{
+                env.storage().persistent().get(&DataKey::Balance(addr)).unwrap_or(0)
+            }}
+
+            pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {{
+                from.require_auth();
+                let from_bal: i128 = Self::balance(env.clone(), from.clone());
+                assert!(from_bal >= amount, "insufficient balance");
+                env.storage().persistent().set(&DataKey::Balance(from), &(from_bal - amount));
+                let to_bal: i128 = Self::balance(env.clone(), to.clone());
+                env.storage().persistent().set(&DataKey::Balance(to), &(to_bal + amount));
+            }}
+
+            /// Adversarial variant: transfer with configurable fee (SEP-41 fee-on-transfer)
+            pub fn transfer_with_fee(env: Env, from: Address, to: Address, amount: i128, fee_bps: i128) {{
+                from.require_auth();
+                let fee = amount * fee_bps / 10_000;
+                let net = amount - fee;
+                let from_bal: i128 = Self::balance(env.clone(), from.clone());
+                assert!(from_bal >= amount, "insufficient balance");
+                env.storage().persistent().set(&DataKey::Balance(from), &(from_bal - amount));
+                let to_bal: i128 = Self::balance(env.clone(), to.clone());
+                env.storage().persistent().set(&DataKey::Balance(to), &(to_bal + net));
+            }}
+        }}
+    """),
+
+    "mock-soroban-oracle": textwrap.dedent("""\
+        // Auto-generated: Mock oracle for Soroban adversarial testing
+        use soroban_sdk::{{contract, contractimpl, contracttype, Address, Env}};
+
+        #[contracttype]
+        pub enum OracleKey {{
+            Price(Address),
+            LastUpdate,
+        }}
+
+        #[contract]
+        pub struct MockSorobanOracle;
+
+        #[contractimpl]
+        impl MockSorobanOracle {{
+            pub fn set_price(env: Env, admin: Address, asset: Address, price: i128) {{
+                admin.require_auth();
+                env.storage().persistent().set(&OracleKey::Price(asset), &price);
+                env.storage().persistent().set(
+                    &OracleKey::LastUpdate,
+                    &env.ledger().timestamp(),
+                );
+            }}
+
+            pub fn get_price(env: Env, asset: Address) -> i128 {{
+                env.storage().persistent().get(&OracleKey::Price(asset)).unwrap_or(0)
+            }}
+
+            /// Adversarial: return stale price (simulate oracle outage)
+            pub fn set_stale_price(env: Env, admin: Address, asset: Address, price: i128) {{
+                admin.require_auth();
+                env.storage().persistent().set(&OracleKey::Price(asset), &price);
+                // Intentionally do not update LastUpdate timestamp
+            }}
+        }}
+    """),
+}
+
+# Soroban mock trigger conditions
+_SOROBAN_MOCK_TRIGGERS: list[tuple[str, list[str]]] = [
+    ("mock-sep41-token", ["SEP-41", "SEP41", "sep41", "token"]),
+    ("mock-soroban-oracle", ["oracle", "price", "pricefeed", "oracle-updater"]),
+]
+
+
+def _detect_soroban_relevant_mocks(fingerprint: dict) -> list[str]:
+    """Determine which Soroban adversarial mocks are relevant."""
+    relevant: list[str] = []
+    dep_signals: set[str] = set()
+
+    for dep in fingerprint.get("dependencies") or []:
+        if isinstance(dep, dict):
+            dep_signals.add(dep.get("type", "").lower())
+            dep_signals.add(dep.get("name", "").lower())
+
+    for erc in fingerprint.get("ercsDetected") or []:
+        dep_signals.add(erc.lower())
+
+    category = (fingerprint.get("category") or "").lower()
+    dep_signals.add(category)
+
+    for mock_type, keywords in _SOROBAN_MOCK_TRIGGERS:
+        for kw in keywords:
+            if kw.lower() in dep_signals:
+                if mock_type not in relevant:
+                    relevant.append(mock_type)
+                break
+
+    # Always include mock-sep41-token for Soroban (most contracts interact with tokens)
+    if "mock-sep41-token" not in relevant:
+        relevant.insert(0, "mock-sep41-token")
+
+    return relevant
+
 
 def _detect_relevant_mocks(fingerprint: dict) -> list[str]:
     """Determine which adversarial mocks are relevant based on fingerprint."""
@@ -645,8 +1044,49 @@ def generate_adversarial_mocks(
     output_dir: Path | None = None,
 ) -> list[AdversarialMock]:
     """5B.3 — Generate adversarial mock contracts based on fingerprint."""
+    fp = fingerprint or {}
+    is_soroban = (fp.get("framework") or "").lower() == "soroban"
     mocks: list[AdversarialMock] = []
-    relevant = _detect_relevant_mocks(fingerprint)
+
+    if is_soroban:
+        relevant = _detect_soroban_relevant_mocks(fp)
+        for mock_type in relevant:
+            template = _SOROBAN_MOCK_TEMPLATES.get(mock_type, "")
+            if not template:
+                continue
+
+            safe_type = _safe_ident(mock_type)
+            filename = f"{safe_type}.rs"
+
+            if output_dir:
+                mock_dir = output_dir / "mocks"
+                mock_dir.mkdir(parents=True, exist_ok=True)
+                mock_path = mock_dir / filename
+                mock_path.write_text(template)
+                _log(f"wrote Soroban adversarial mock: {filename}")
+                path_str = str(mock_path)
+            else:
+                path_str = filename
+
+            wired_to: list[str] = []
+            for dep in fp.get("dependencies") or []:
+                if isinstance(dep, dict):
+                    files = dep.get("files") or []
+                    wired_to.extend(files[:3])
+
+            mocks.append(
+                AdversarialMock(
+                    type=mock_type,
+                    mockPath=path_str,
+                    wiredTo=wired_to,
+                    status="generated",
+                )
+            )
+
+        _log(f"generated {len(mocks)} Soroban adversarial mocks")
+        return mocks
+
+    relevant = _detect_relevant_mocks(fp)
 
     for mock_type in relevant:
         template = _MOCK_TEMPLATES.get(mock_type, "")
@@ -667,8 +1107,8 @@ def generate_adversarial_mocks(
             path_str = filename
 
         # Determine which protocol contracts this mock wires to
-        wired_to: list[str] = []
-        for dep in fingerprint.get("dependencies") or []:
+        wired_to = []
+        for dep in fp.get("dependencies") or []:
             if isinstance(dep, dict):
                 files = dep.get("files") or []
                 wired_to.extend(files[:3])  # limit per dep
@@ -905,7 +1345,7 @@ def run_semi_automated_testing(
     *,
     output_dir: Path | None = None,
     skip_tools: bool = False,
-) -> TestWorkspace:
+) -> SuiteWorkspace:
     """Phase 5B orchestrator — run all semi-automated testing modules."""
     _log("starting semi-automated testing")
 
@@ -915,6 +1355,13 @@ def run_semi_automated_testing(
         repo, fingerprint, invariants_json,
         output_dir=output_dir,
         skip_tools=skip_tools,
+    )
+
+    # 5B.1b
+    _log("── 5B.1b Foundry Invariant Harness Generation ──")
+    invariant_harnesses = run_invariant_harness_generation(
+        repo, fingerprint, invariants_json, handler_scaffolds,
+        output_dir=output_dir,
     )
 
     # 5B.2
@@ -941,11 +1388,12 @@ def run_semi_automated_testing(
     _log("── 5B.5 Result Aggregation ──")
     aggregated = aggregate_results(output_dir, test_prep)
 
-    workspace = TestWorkspace(
+    workspace = SuiteWorkspace(
         handlerScaffolds=handler_scaffolds,
         fuzzCampaigns=fuzz_campaigns,
         adversarialMocks=adversarial_mocks,
         triagedInvariants=triaged,
+        invariantHarnesses=invariant_harnesses,
         aggregatedResults=aggregated,
     )
 

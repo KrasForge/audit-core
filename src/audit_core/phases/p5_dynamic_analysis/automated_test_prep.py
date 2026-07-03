@@ -2,10 +2,14 @@
 Phase 5A — Automated Test Prep
 
 Runs three unattended modules:
-  5A.1 — Existing Test Suite Execution  (forge test / npx hardhat test / ape test)
-  5A.2 — Automated Invariant Discovery  (trace2inv / invcon-plus / invsol)
-  5A.3 — Differential Test Scaffold Gen (ERC-4626 preview-vs-execution stubs)
+  5A.1 — Existing Test Suite Execution  (forge test / npx hardhat test / ape test
+                                         / cargo test for Soroban)
+  5A.2 — Automated Invariant Discovery  (trace2inv / invcon-plus / invsol
+                                         / kani for Soroban)
+  5A.3 — Differential Test Scaffold Gen (ERC-4626 preview-vs-execution stubs
+                                         / SEP-41 token differential for Soroban)
 
+Pass ``fingerprint={"framework": "soroban"}`` to activate Soroban paths.
 → writes ``test-prep.json``
 """
 
@@ -20,7 +24,7 @@ from audit_core.models import (
     DifferentialScaffold,
     DiscoveredInvariant,
     ExistingSuiteResults,
-    TestPrep,
+    SuitePrep,
 )
 from audit_core.runner import log, run, save_raw, which
 
@@ -35,7 +39,11 @@ def _log(msg: str) -> None:
 
 
 def _detect_framework(repo: Path, scope: dict) -> str:
-    """Detect the test framework from scope.json or filesystem heuristics."""
+    """Detect the test framework from scope.json or filesystem heuristics.
+
+    Returns ``"soroban"`` when a ``Cargo.toml`` containing ``soroban-sdk``
+    is found; ``"cargo"`` for generic Rust crates without soroban-sdk.
+    """
     framework = (scope.get("target") or {}).get("framework", "").lower()
     if framework:
         return framework
@@ -46,6 +54,15 @@ def _detect_framework(repo: Path, scope: dict) -> str:
         return "hardhat"
     if (repo / "ape-config.yaml").exists():
         return "ape"
+    cargo_toml = repo / "Cargo.toml"
+    if cargo_toml.exists():
+        try:
+            content = cargo_toml.read_text(errors="replace")
+        except OSError:
+            content = ""
+        if "soroban-sdk" in content:
+            return "soroban"
+        return "cargo"
     return ""
 
 
@@ -148,6 +165,47 @@ def parse_ape_test_json(raw: str) -> ExistingSuiteResults:
     return results
 
 
+def parse_cargo_test_output(raw: str) -> ExistingSuiteResults:
+    """Parse ``cargo test`` text output into *ExistingSuiteResults*.
+
+    Handles the standard cargo test output format::
+
+        test token::tests::test_transfer ... ok
+        test token::tests::test_auth ... FAILED
+        test result: FAILED. 1 passed; 1 failed; 0 ignored; ...
+    """
+    results = ExistingSuiteResults(framework="soroban")
+    if not raw or not raw.strip():
+        return results
+
+    # Parse individual test lines
+    test_re = re.compile(r"^test (.+?) \.\.\.\s+(ok|FAILED|ignored)$", re.MULTILINE)
+    for m in test_re.finditer(raw):
+        name, status = m.group(1).strip(), m.group(2)
+        results.totalTests += 1
+        if status == "ok":
+            results.passed += 1
+        elif status == "FAILED":
+            results.failed += 1
+            results.failedTests.append(name)
+        else:
+            results.skipped += 1
+
+    # Fall back to summary line when individual lines aren't present
+    if results.totalTests == 0:
+        m = re.search(
+            r"test result:.*?(\d+) passed.*?(\d+) failed.*?(\d+) ignored",
+            raw,
+        )
+        if m:
+            results.passed = int(m.group(1))
+            results.failed = int(m.group(2))
+            results.skipped = int(m.group(3))
+            results.totalTests = results.passed + results.failed + results.skipped
+
+    return results
+
+
 def run_existing_test_suite(
     repo: Path,
     scope: dict,
@@ -185,6 +243,14 @@ def run_existing_test_suite(
         combined = (result.stdout or "") + "\n" + (result.stderr or "")
         save_raw(output_dir, "ape-test", combined)
         return parse_ape_test_json(combined)
+
+    if framework in ("soroban", "cargo") and which("cargo"):
+        cmd = ["cargo", "test", "--all", "--", "--test-output", "immediate"]
+        _log(f"running: {' '.join(cmd)}")
+        result = run(cmd, cwd=repo, timeout=300)
+        combined = (result.stdout or "") + "\n" + (result.stderr or "")
+        save_raw(output_dir, "cargo-test", combined)
+        return parse_cargo_test_output(combined)
 
     _log(f"framework {framework} detected but tool not on PATH")
     return ExistingSuiteResults(framework=framework)
@@ -320,6 +386,30 @@ def run_invariant_discovery(
             all_invariants.extend(invs)
             _log(f"invsol: {len(invs)} invariants")
 
+    # Soroban: Kani model checker (source-level formal verification)
+    fp = fingerprint or {}
+    is_soroban = (fp.get("framework") or "").lower() == "soroban"
+    if is_soroban and which("kani"):
+        cmd = ["kani", "--output-format", "json"]
+        _log("running: kani on Rust source")
+        result = run(cmd, cwd=repo, timeout=300)
+        save_raw(output_dir, "kani", result.stdout or "")
+        try:
+            kani_data = json.loads(result.stdout or "")
+            items = kani_data if isinstance(kani_data, list) else kani_data.get("results", [])
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                all_invariants.append(DiscoveredInvariant(
+                    source="kani",
+                    property=item.get("property", "") or item.get("description", ""),
+                    confidence="high" if item.get("status") == "SATISFIED" else "medium",
+                    category=item.get("category", "formal"),
+                ))
+        except (json.JSONDecodeError, TypeError):
+            pass
+        _log(f"kani: {len(all_invariants)} total invariants now")
+
     return all_invariants
 
 
@@ -387,6 +477,71 @@ _ERC4626_SCAFFOLD = textwrap.dedent("""\
     }}
 """)
 
+# ── SEP-41 Soroban token differential scaffold ───────────────────────────
+
+_SEP41_SCAFFOLD = textwrap.dedent("""\
+    // Auto-generated: SEP-41 token differential tests for {crate_name}
+    // Run with: cargo test
+    #[cfg(test)]
+    mod sep41_diff_tests_{safe_name} {{
+        use super::*;
+        use soroban_sdk::{{testutils::{{Address as _, Ledger}}, Address, Env}};
+
+        /// Verify transfer(from, to, amount) is consistent with balance changes.
+        #[test]
+        fn test_transfer_balance_invariant() {{
+            let env = Env::default();
+            env.mock_all_auths();
+            let from = Address::generate(&env);
+            let to = Address::generate(&env);
+            // TODO: initialise contract and fund `from` with tokens
+            let amount: i128 = 1_000_000;
+            // let client = {crate_name}Client::new(&env, &contract_id);
+            // let before_from = client.balance(&from);
+            // let before_to = client.balance(&to);
+            // client.transfer(&from, &to, &amount);
+            // assert_eq!(client.balance(&from), before_from - amount);
+            // assert_eq!(client.balance(&to), before_to + amount);
+        }}
+
+        /// Verify approve + transfer_from respects allowance.
+        #[test]
+        fn test_approve_transfer_from_invariant() {{
+            let env = Env::default();
+            env.mock_all_auths();
+            let owner = Address::generate(&env);
+            let spender = Address::generate(&env);
+            let amount: i128 = 500_000;
+            let expiry: u32 = 100;
+            // let client = {crate_name}Client::new(&env, &contract_id);
+            // client.approve(&owner, &spender, &amount, &expiry);
+            // assert_eq!(client.allowance(&owner, &spender), amount);
+            // client.transfer_from(&spender, &owner, &spender, &(amount / 2));
+            // assert_eq!(client.allowance(&owner, &spender), amount / 2);
+        }}
+
+        /// Verify total_supply == sum of all balances after mint + burn ops.
+        #[test]
+        fn test_total_supply_conservation() {{
+            let env = Env::default();
+            env.mock_all_auths();
+            // let client = {crate_name}Client::new(&env, &contract_id);
+            // let supply_before = client.total_supply();
+            // let mint_amount: i128 = 1_000;
+            // client.mint(&admin, &mint_amount);
+            // assert_eq!(client.total_supply(), supply_before + mint_amount);
+        }}
+    }}
+""")
+
+
+def _is_sep41(fingerprint: dict) -> bool:
+    """Return True if the fingerprint indicates an SEP-41 / Soroban token."""
+    return any(
+        s in (fingerprint.get("ercsDetected") or [])
+        for s in ("SEP-41", "SEP41", "sep-41", "sep41")
+    )
+
 
 def _extract_erc4626_targets(fingerprint: dict) -> list[str]:
     """Extract contract names that implement ERC-4626 from fingerprint data."""
@@ -435,15 +590,153 @@ def generate_erc4626_scaffold(
     )
 
 
+# ── Titanoboa fork-state scaffold for address-only targets ────────────────
+
+_BOA_FORK_SCAFFOLD = textwrap.dedent("""\
+    # Auto-generated: Titanoboa fork-state test scaffold
+    # Prerequisites: pip install titanoboa
+    # Usage: FORK_URL=https://mainnet.infura.io/v3/KEY python {filename}
+    import os
+    import boa
+
+    # Fork the network at the latest block
+    FORK_URL = os.environ.get("FORK_URL", "")
+    if not FORK_URL:
+        raise EnvironmentError("Set FORK_URL to an RPC endpoint (e.g. Infura/Alchemy)")
+
+    boa.set_network_env(FORK_URL)
+
+    # Load each in-scope contract directly from Etherscan (requires ETHERSCAN_API_KEY)
+{contract_lines}
+
+    def test_basics():
+        \"\"\"Sanity-check all fetched contracts.\"\"\"
+        contracts = [{contract_vars}]
+        for c in contracts:
+            print(f"  {{type(c).__name__}} @ {{c.address}}")
+
+    if __name__ == "__main__":
+        test_basics()
+        print("Titanoboa fork scaffold OK")
+""")
+
+
+def _scope_boa_addresses(scope: dict) -> list[dict]:
+    """Extract address entries from scope.json chains[] for Boa scaffold."""
+    entries: list[dict] = []
+    for chain in scope.get("chains", []):
+        chain_id = chain.get("chainId", 0)
+        addrs = chain.get("addresses", {})
+        if isinstance(addrs, dict):
+            for name, addr in addrs.items():
+                if isinstance(addr, str) and addr:
+                    entries.append({"name": name, "address": addr, "chainId": chain_id})
+        elif isinstance(addrs, list):
+            for addr in addrs:
+                if isinstance(addr, str) and addr:
+                    entries.append({"name": addr[:8], "address": addr, "chainId": chain_id})
+    return entries
+
+
+def generate_boa_fork_scaffold(entries: list[dict]) -> str:
+    """Return Python source for a ``boa.from_etherscan`` fork scaffold."""
+    contract_lines = []
+    var_names = []
+    for e in entries:
+        safe_var = re.sub(r"[^a-zA-Z0-9_]", "_", e["name"]) or "contract_0"
+        line = f"    {safe_var} = boa.from_etherscan(\"{e['address']}\")"
+        contract_lines.append(line)
+        var_names.append(safe_var)
+
+    filename = "boa_fork_scaffold.py"
+    return _BOA_FORK_SCAFFOLD.format(
+        filename=filename,
+        contract_lines="\n".join(contract_lines) if contract_lines else "    pass  # add addresses",
+        contract_vars=", ".join(var_names),
+    )
+
+
 def run_differential_scaffold_generation(
     repo: Path,
     fingerprint: dict,
     provenance: dict,
     *,
     output_dir: Path | None = None,
+    scope: dict | None = None,
 ) -> list[DifferentialScaffold]:
-    """5A.3 — Generate differential test scaffolds from fingerprint/provenance."""
+    """5A.3 — Generate differential test scaffolds from fingerprint/provenance.
+
+    For Soroban repos with SEP-41 tokens, generates a Rust ``#[test]``
+    scaffold covering transfer/approve invariants.  For EVM repos, generates
+    ERC-4626 preview-vs-execution Solidity scaffolds.
+
+    For address-only engagements (no local ``.sol`` files), also generates a
+    ``boa_fork_scaffold.py`` using ``boa.from_etherscan`` for each in-scope
+    address so that analysts can immediately run fork-state property tests.
+    """
     scaffolds: list[DifferentialScaffold] = []
+    fp = fingerprint or {}
+    is_soroban = (fp.get("framework") or "").lower() == "soroban"
+
+    # ── Titanoboa fork scaffold for address-only (EVM) engagements ──────
+    if not is_soroban and scope:
+        has_sol = any(True for _ in repo.rglob("*.sol"))
+        boa_entries = _scope_boa_addresses(scope)
+        if not has_sol and boa_entries:
+            scaffold_code = generate_boa_fork_scaffold(boa_entries)
+            scaffold_filename = "boa_fork_scaffold.py"
+            if output_dir:
+                scaffold_dir = output_dir / "scaffolds"
+                scaffold_dir.mkdir(parents=True, exist_ok=True)
+                scaffold_path = scaffold_dir / scaffold_filename
+                scaffold_path.write_text(scaffold_code)
+                _log(f"wrote Titanoboa fork scaffold: {scaffold_filename}")
+            else:
+                scaffold_path = Path(scaffold_filename)
+            scaffolds.append(DifferentialScaffold(
+                target=", ".join(e["address"] for e in boa_entries),
+                previewFn="boa.from_etherscan (fork-state load)",
+                executionFn="property tests against live state",
+                scaffoldPath=str(scaffold_path),
+            ))
+
+    if is_soroban:
+        # SEP-41 differential scaffold (one per detected SEP-41 token)
+        if _is_sep41(fp):
+            crate_name = fp.get("category", "token") or "token"
+            safe_name = re.sub(r"[^a-zA-Z0-9_]", "_", crate_name)
+            scaffold_code = _SEP41_SCAFFOLD.format(
+                crate_name=crate_name,
+                safe_name=safe_name,
+            )
+            scaffold_filename = f"sep41_diff_{safe_name}.rs"
+            if output_dir:
+                scaffold_dir = output_dir / "scaffolds"
+                scaffold_dir.mkdir(parents=True, exist_ok=True)
+                scaffold_path = scaffold_dir / scaffold_filename
+                scaffold_path.write_text(scaffold_code)
+                _log(f"wrote SEP-41 differential scaffold: {scaffold_filename}")
+            else:
+                scaffold_path = Path(scaffold_filename)
+            scaffolds.append(DifferentialScaffold(
+                target=crate_name,
+                previewFn="balance/allowance (read)",
+                executionFn="transfer/transfer_from/approve",
+                scaffoldPath=str(scaffold_path),
+            ))
+
+        # Vendored dep diff targets still apply
+        for dep in _extract_vendored_diffs(provenance):
+            name = dep.get("name", "") or dep.get("package", "")
+            scaffolds.append(DifferentialScaffold(
+                target=name,
+                previewFn=dep.get("originalPath", ""),
+                executionFn=dep.get("modifiedPath", ""),
+                scaffoldPath="",
+            ))
+            _log(f"vendored diff target: {name}")
+
+        return scaffolds
 
     # ERC-4626 preview-vs-execution scaffolds
     erc4626_targets = _extract_erc4626_targets(fingerprint)
@@ -499,7 +792,7 @@ def run_automated_test_prep(
     *,
     output_dir: Path | None = None,
     skip_tools: bool = False,
-) -> TestPrep:
+) -> SuitePrep:
     """Phase 5A orchestrator — run all automated test prep modules."""
     _log("starting automated test prep")
 
@@ -523,11 +816,11 @@ def run_automated_test_prep(
     # 5A.3
     _log("── 5A.3 Differential Test Scaffold Generation ──")
     scaffolds = run_differential_scaffold_generation(
-        repo, fingerprint, provenance, output_dir=output_dir
+        repo, fingerprint, provenance, output_dir=output_dir, scope=scope,
     )
     _log(f"generated {len(scaffolds)} differential scaffolds")
 
-    prep = TestPrep(
+    prep = SuitePrep(
         existingSuiteResults=suite_results,
         discoveredInvariants=invariants,
         differentialScaffolds=scaffolds,

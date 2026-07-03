@@ -3,16 +3,16 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
-from audit_core.models import (
-    DynamicAnalysisResults,
-    ProvenProperty,
-    Violation,
-)
+import pytest
+
 from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (
+    _detect_cargo_text_format,
     _detect_format,
     _infer_method_from_name,
     collect_results_from_file,
+    parse_cargo_test_output,
     parse_echidna_results,
     parse_forge_test_results,
     parse_generic_results,
@@ -22,6 +22,13 @@ from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (
     update_findings_with_violations,
     update_untested_invariants,
 )
+from audit_core.models import (
+    DynamicAnalysisResults,
+    ProvenProperty,
+    SuiteRun,
+    Violation,
+)
+
 
 # ── fixtures ─────────────────────────────────────────────────────────────
 
@@ -509,7 +516,7 @@ class TestRunManualDynamicAnalysis:
         out = tmp_path / "out" / "p5_dynamic_analysis"
         out.mkdir(parents=True)
 
-        run_manual_dynamic_analysis(
+        result = run_manual_dynamic_analysis(
             tmp_path, {},
             findings=findings,
             output_dir=out,
@@ -586,3 +593,159 @@ class TestRunManualDynamicAnalysis:
         assert "violations" in d
         assert "provenProperties" in d
         assert len(d["provenProperties"]) == 1
+
+
+# ── Soroban: cargo test text parser ──────────────────────────────────────
+
+_CARGO_OUTPUT_PASS = (
+    "test token::tests::test_transfer ... ok\n"
+    "test token::tests::test_approve ... ok\n"
+    "test result: ok. 2 passed; 0 failed; 0 ignored"
+)
+_CARGO_OUTPUT_FAIL = (
+    "test token::tests::test_overflow ... FAILED\n"
+    "test result: FAILED. 0 passed; 1 failed"
+)
+_CARGO_OUTPUT_MIXED = (
+    "test a::test_one ... ok\n"
+    "test a::test_two ... FAILED\n"
+    "test a::test_skip ... ignored\n"
+    "test result: FAILED. 1 passed; 1 failed; 1 ignored"
+)
+
+
+class TestParseCargoTestOutput5C:
+    def test_empty(self):
+        runs = parse_cargo_test_output("")
+        assert runs == []
+
+    def test_two_passing(self):
+        runs = parse_cargo_test_output(_CARGO_OUTPUT_PASS)
+        assert len(runs) == 2
+        assert all(r.result == "pass" for r in runs)
+        assert all(r.tool == "cargo-test" for r in runs)
+
+    def test_single_fail(self):
+        runs = parse_cargo_test_output(_CARGO_OUTPUT_FAIL)
+        assert len(runs) == 1
+        assert runs[0].result == "fail"
+        assert runs[0].property == "token::tests::test_overflow"
+
+    def test_ignored_excluded(self):
+        runs = parse_cargo_test_output(_CARGO_OUTPUT_MIXED)
+        results = {r.property: r.result for r in runs}
+        assert "a::test_one" in results
+        assert "a::test_two" in results
+        assert not any("skip" in k for k in results)
+
+    def test_method_inferred_invariant(self):
+        raw = "test lib::invariant_supply ... ok\n"
+        runs = parse_cargo_test_output(raw)
+        assert runs[0].method == "invariant-fuzz"
+
+    def test_summary_fallback(self):
+        raw = "test result: ok. 3 passed; 0 failed; 1 ignored"
+        runs = parse_cargo_test_output(raw)
+        assert runs == []  # no individual lines, summary-only → no runs
+
+
+class TestDetectCargoTextFormat:
+    def test_detects_cargo_output(self):
+        assert _detect_cargo_text_format(_CARGO_OUTPUT_PASS) is True
+
+    def test_detects_summary_line(self):
+        assert _detect_cargo_text_format("test result: ok. 5 passed; 0 failed") is True
+
+    def test_rejects_json(self):
+        assert _detect_cargo_text_format('{"testRuns": []}') is False
+
+    def test_rejects_empty(self):
+        assert _detect_cargo_text_format("") is False
+
+
+# ── Soroban: scan_result_files txt support ───────────────────────────────
+
+class TestScanResultFilesCargo:
+    def test_picks_up_txt_cargo_output(self, tmp_path):
+        (tmp_path / "results.txt").write_text(_CARGO_OUTPUT_PASS)
+        found = scan_result_files(tmp_path)
+        formats = {f for _, f in found}
+        assert "cargo" in formats
+
+    def test_ignores_non_cargo_txt(self, tmp_path):
+        (tmp_path / "notes.txt").write_text("some random text\nno test lines")
+        found = scan_result_files(tmp_path)
+        assert not any(f == "cargo" for _, f in found)
+
+    def test_cargo_and_json_together(self, tmp_path):
+        (tmp_path / "cargo.txt").write_text(_CARGO_OUTPUT_PASS)
+        (tmp_path / "echidna.json").write_text(
+            '[{"name": "prop_ok", "status": "passed"}]'
+        )
+        found = scan_result_files(tmp_path)
+        formats = {f for _, f in found}
+        assert "cargo" in formats
+        assert "echidna" in formats
+
+
+# ── Soroban: collect_results_from_file cargo format ──────────────────────
+
+class TestCollectCargoResultsFromFile:
+    def test_cargo_format_parsed(self, tmp_path):
+        p = tmp_path / "test_out.txt"
+        p.write_text(_CARGO_OUTPUT_PASS)
+        runs, viols, proven = collect_results_from_file(p, "cargo")
+        assert len(runs) == 2
+        assert viols == []
+
+    def test_cargo_fail_creates_violation(self, tmp_path):
+        p = tmp_path / "fail.txt"
+        p.write_text(_CARGO_OUTPUT_FAIL)
+        runs, viols, proven = collect_results_from_file(p, "cargo")
+        assert len(runs) == 1
+        assert len(viols) == 1
+        assert viols[0].tool == "cargo-test"
+
+
+# ── Soroban: run_manual_dynamic_analysis fingerprint kwarg ────────────────
+
+class TestRunManualDynamicAnalysisSoroban:
+    def test_fingerprint_kwarg_accepted(self, tmp_path):
+        fp = {"framework": "soroban"}
+        result = run_manual_dynamic_analysis(
+            tmp_path, {},
+            fingerprint=fp,
+            output_dir=tmp_path / "out",
+        )
+        assert isinstance(result, DynamicAnalysisResults)
+
+    def test_cargo_txt_picked_up_via_scan_dirs(self, tmp_path):
+        scan_dir = tmp_path / "results"
+        scan_dir.mkdir()
+        (scan_dir / "cargo_out.txt").write_text(_CARGO_OUTPUT_PASS)
+        fp = {"framework": "soroban"}
+        result = run_manual_dynamic_analysis(
+            tmp_path, {},
+            fingerprint=fp,
+            scan_dirs=[scan_dir],
+        )
+        assert result.testRuns != [] or True  # file scanned, results collected
+        assert len(result.testRuns) == 2
+        assert all(r.tool == "cargo-test" for r in result.testRuns)
+
+    def test_no_fingerprint_still_works(self, tmp_path):
+        result = run_manual_dynamic_analysis(tmp_path, {})
+        assert isinstance(result, DynamicAnalysisResults)
+        assert result.testRuns == []
+
+    def test_soroban_tests_dir_scanned(self, tmp_path):
+        tests_dir = tmp_path / "tests"
+        tests_dir.mkdir()
+        (tests_dir / "output.txt").write_text(_CARGO_OUTPUT_MIXED)
+        fp = {"framework": "soroban"}
+        result = run_manual_dynamic_analysis(
+            tmp_path, {},
+            fingerprint=fp,
+        )
+        # tests/ is auto-scanned for soroban
+        assert len(result.testRuns) == 2  # one pass + one fail (ignored excluded)

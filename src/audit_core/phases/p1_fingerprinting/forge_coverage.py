@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from audit_core.models import CoverageAnalysis, CoverageBranchEntry, TestCoverage
+from audit_core.models import CoverageAnalysis, CoverageBranchEntry, SuiteCoverage
 from audit_core.runner import log, run, save_raw, which
 
 PHASE = "1.5.1"
@@ -113,13 +113,13 @@ def parse_lcov_to_records(raw: str) -> list[dict]:
 
 def records_to_test_coverage(
     records: list[dict],
-) -> tuple[TestCoverage, list[str], list[str]]:
-    """Convert per-file coverage records to a TestCoverage dataclass.
+) -> tuple[SuiteCoverage, list[str], list[str]]:
+    """Convert per-file coverage records to a SuiteCoverage dataclass.
 
-    Returns ``(TestCoverage, zeroCoverage, lowBranchCoverage)`` matching
+    Returns ``(SuiteCoverage, zeroCoverage, lowBranchCoverage)`` matching
     the shape expected by ``test_scan.py``.
     """
-    cov = TestCoverage()
+    cov = SuiteCoverage()
     zero_cov: list[str] = []
     low_branch: list[str] = []
 

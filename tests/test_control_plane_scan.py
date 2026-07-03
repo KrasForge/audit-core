@@ -360,3 +360,205 @@ contract Protocol {
     names = [a.name for a in result.actors]
     assert "keeper" in names or "admin" in names
     assert "AccessControl" in result.authModel
+
+
+# ── 2.6 role misconfiguration tests ────────────────────────────────────────
+
+
+def test_scan_file_role_setup_in_init(tmp_path):
+    sol = tmp_path / "Token.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+
+contract Token {
+    bytes32 public constant MINTER_ROLE = keccak256("MINTER_ROLE");
+
+    function initialize(address admin) external {
+        _grantRole(MINTER_ROLE, admin);
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "Token.sol")
+    assert result.role_setup_in_init is True
+    assert result.default_admin_role_assigned is False
+
+
+def test_scan_file_default_admin_assigned(tmp_path):
+    sol = tmp_path / "Token.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+
+contract Token {
+    function initialize(address admin) external {
+        _grantRole(DEFAULT_ADMIN_ROLE, admin);
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "Token.sol")
+    assert result.role_setup_in_init is True
+    assert result.default_admin_role_assigned is True
+
+
+def test_trust_boundary_role_misconfig():
+    from audit_core.models import Actor
+    from audit_core.phases.p1_fingerprinting.control_plane_scan import _FileScanResult
+
+    results = [
+        _FileScanResult(
+            role_mgmt_present=True,
+            role_setup_in_init=True,
+            default_admin_role_assigned=False,
+        )
+    ]
+    actors = [Actor(name="admin")]
+    boundaries = _detect_trust_boundaries(results, actors)
+    assert any("role misconfiguration" in b for b in boundaries)
+
+
+def test_trust_boundary_no_role_misconfig_when_assigned():
+    from audit_core.models import Actor
+    from audit_core.phases.p1_fingerprinting.control_plane_scan import _FileScanResult
+
+    results = [
+        _FileScanResult(
+            role_mgmt_present=True,
+            role_setup_in_init=True,
+            default_admin_role_assigned=True,
+        )
+    ]
+    actors = [Actor(name="admin")]
+    boundaries = _detect_trust_boundaries(results, actors)
+    assert not any("role misconfiguration" in b for b in boundaries)
+
+
+# ── 2.7 timelock bypass tests ──────────────────────────────────────────────
+
+
+def test_scan_file_timelock_zero_delay(tmp_path):
+    sol = tmp_path / "Governance.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+
+contract Governance {
+    uint256 public MINIMUM_DELAY = 0;
+    TimelockController public timelock;
+
+    function setDelay(uint256 d) external onlyOwner {}
+}
+"""
+    )
+    result = _scan_file(sol, "Governance.sol")
+    assert result.timelock_present is True
+    assert len(result.timelock_bypass_risks) > 0
+
+
+def test_trust_boundary_timelock_bypass():
+    from audit_core.models import Actor
+    from audit_core.phases.p1_fingerprinting.control_plane_scan import _FileScanResult
+
+    results = [
+        _FileScanResult(
+            timelock_present=True,
+            timelock_bypass_risks=["MINIMUM_DELAY = 0"],
+        )
+    ]
+    actors = [Actor(name="governor")]
+    boundaries = _detect_trust_boundaries(results, actors)
+    assert any("timelock bypass" in b for b in boundaries)
+
+
+# ── 2.8 ecrecover zero-address tests ──────────────────────────────────────
+
+
+def test_scan_file_ecrecover_no_zero_check(tmp_path):
+    sol = tmp_path / "Auth.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+
+contract Auth {
+    function verify(bytes32 hash, uint8 v, bytes32 r, bytes32 s) external view returns (address) {
+        address recovered = ecrecover(hash, v, r, s);
+        return recovered;
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "Auth.sol")
+    assert result.ecrecover_used is True
+    assert result.ecrecover_zero_checked is False
+
+
+def test_scan_file_ecrecover_with_zero_check(tmp_path):
+    sol = tmp_path / "Auth.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+
+contract Auth {
+    function verify(bytes32 hash, uint8 v, bytes32 r, bytes32 s) external view returns (address) {
+        address recovered = ecrecover(hash, v, r, s);
+        require(recovered != address(0), "invalid sig");
+        return recovered;
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "Auth.sol")
+    assert result.ecrecover_used is True
+    assert result.ecrecover_zero_checked is True
+
+
+def test_scan_file_ecrecover_with_ecdsa_library(tmp_path):
+    sol = tmp_path / "Auth.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+import "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+
+contract Auth {
+    function verify(bytes32 hash, bytes memory sig) external view returns (address) {
+        address signer = ECDSA.recover(hash, sig);
+        return signer;
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "Auth.sol")
+    # ECDSA.recover is a safe wrapper — no raw ecrecover used, no flag raised
+    assert result.ecrecover_used is False
+
+
+def test_trust_boundary_ecrecover_no_zero_check():
+    from audit_core.models import Actor
+    from audit_core.phases.p1_fingerprinting.control_plane_scan import _FileScanResult
+
+    results = [
+        _FileScanResult(
+            ecrecover_used=True,
+            ecrecover_zero_checked=False,
+        )
+    ]
+    actors = []
+    boundaries = _detect_trust_boundaries(results, actors)
+    assert any("ecrecover" in b for b in boundaries)
+
+
+def test_trust_boundary_ecrecover_with_zero_check():
+    from audit_core.models import Actor
+    from audit_core.phases.p1_fingerprinting.control_plane_scan import _FileScanResult
+
+    results = [
+        _FileScanResult(
+            ecrecover_used=True,
+            ecrecover_zero_checked=True,
+        )
+    ]
+    actors = []
+    boundaries = _detect_trust_boundaries(results, actors)
+    assert not any("ecrecover" in b for b in boundaries)
