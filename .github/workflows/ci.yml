@@ -26,6 +26,8 @@ jobs:
           pip install -e ".[dev]"
       - name: ruff check
         run: ruff check .
+      - name: mypy
+        run: mypy
 
   test:
     name: test (py${{ matrix.python-version }})

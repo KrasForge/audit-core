@@ -394,8 +394,8 @@ def run_boundary_analysis(
     for i, c in enumerate(clusters, 1):
         lines.append(f"  {i}. {c.name}: {c.description}")
     lines.append("")
-    for bc in top_bug_classes:
-        lines.append(f"  [{bc.bugClass}] {bc.rationale}")
+    for bug in top_bug_classes:
+        lines.append(f"  [{bug.bugClass}] {bug.rationale}")
     save_raw(output_dir, "boundary-analysis", "\n".join(lines))
 
     _log("done")

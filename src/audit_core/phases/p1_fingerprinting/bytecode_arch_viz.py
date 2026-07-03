@@ -365,9 +365,9 @@ def run_bytecode_arch_viz(
             if decomp_e:
                 decompilations.append(decomp_e)
 
-            entry = run_ethersplay_disasm(repo, viz_dir, addr, bytecode_file)
-            if entry:
-                decompilations.append(entry)
+            disasm_entry = run_ethersplay_disasm(repo, viz_dir, addr, bytecode_file)
+            if disasm_entry:
+                decompilations.append(disasm_entry)
     elif skip_tools:
         _log("skip-tools: all external tools skipped")
     else:
@@ -393,7 +393,8 @@ def run_bytecode_arch_viz(
         f"Decompilations generated: {len(decompilations)}",
         "",
     ]
-    for label, items in [("CFGs", cfgs), ("Decompilations", decompilations)]:
+    sections: list[tuple[str, list]] = [("CFGs", cfgs), ("Decompilations", decompilations)]
+    for label, items in sections:
         lines.append(f"--- {label} ---")
         for e in items:
             lines.append(f"  [{e.tool}] {e.address} → {e.path} ({e.format})")

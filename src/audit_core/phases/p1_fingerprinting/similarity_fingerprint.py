@@ -575,14 +575,14 @@ def run_similarity_fingerprint(
     # ── source-code clones ──────────────────────────────────────────────
     sol_sources = _find_solidity_sources(repo)
     source_hashes: dict[str, list[str]] = {}  # hash → [file_path]
-    for sf in sol_sources:
+    for src_path in sol_sources:
         try:
-            text = sf.read_text(errors="replace")
+            text = src_path.read_text(errors="replace")
         except OSError:
             continue
         h = source_hash(text)
         if h:
-            source_hashes.setdefault(h, []).append(str(sf))
+            source_hashes.setdefault(h, []).append(str(src_path))
 
     source_clone_groups = [
         paths for paths in source_hashes.values() if len(paths) > 1

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 
 def render(artifact_name: str, data: dict) -> str:
     """Return Markdown for *artifact_name*, or ``""`` if no renderer exists."""
@@ -1409,7 +1411,7 @@ def _render_remediation(d: dict) -> str:
 # Renderer registry
 # ---------------------------------------------------------------------------
 
-_RENDERERS: dict[str, object] = {
+_RENDERERS: dict[str, Callable[[dict], str]] = {
     # Phase 0
     "scope.json": _render_scope,
     "provenance.json": _render_provenance,

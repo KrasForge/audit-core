@@ -210,7 +210,7 @@ def prepare_diff_targets(
     for dep in vendored:
         if not isinstance(dep, dict):
             continue
-        ref = dep.get("reference", dep.get("repo", ""))
+        ref = dep.get("reference") or dep.get("repo") or ""
         modified = dep.get("modified", dep.get("modifiedFiles", []))
         if isinstance(modified, list):
             mod_files = modified
@@ -462,7 +462,7 @@ def _infer_relevant_objectives(
     for hyp in (threat_model or {}).get("hypotheses", []):
         if not isinstance(hyp, dict):
             continue
-        desc = hyp.get("description", hyp.get("hypothesis", "")).lower()
+        desc = (hyp.get("description") or hyp.get("hypothesis") or "").lower()
         if contract_name.lower() not in desc:
             continue
         for cat_key, obj_set in _CATEGORY_TO_OBJECTIVES.items():
