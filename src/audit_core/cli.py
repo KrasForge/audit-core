@@ -2301,6 +2301,30 @@ def _cmd_custom_pattern_matching(args: argparse.Namespace) -> None:
     _emit(sa_path, merged, markdown=getattr(args, "markdown", False))
 
 
+def _cmd_rounding_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.rounding_scan import (
+        fold_into_static_analysis,
+        scan_repo,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    sa_path = output_dir / "p3_automated_triage" / "static-analysis.json"
+    existing: dict | None = None
+    if sa_path.is_file():
+        try:
+            existing = json.loads(sa_path.read_text())
+        except (json.JSONDecodeError, OSError):
+            existing = None
+
+    data = fold_into_static_analysis(existing, scan_repo(repo))
+    _emit(sa_path, data, markdown=getattr(args, "markdown", False))
+
+
 def _cmd_coverage_analysis(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.coverage_analysis import (
         run_coverage_analysis,
@@ -4142,6 +4166,18 @@ def main() -> None:
         help="Comma-separated list of custom slither detector names",
     )
     p_cpm.set_defaults(func=_cmd_custom_pattern_matching)
+
+    # ── 3.1.3 rounding-scan ──────────────────────────────────────────
+    p_rs = sub.add_parser(
+        "rounding-scan",
+        help="Phase 3.1.3 — rounding / precision-direction findings → static-analysis.json",
+    )
+    p_rs.add_argument("repo", type=Path, help="Path to the target repository")
+    p_rs.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_rs.set_defaults(func=_cmd_rounding_scan)
 
     # ── 3.3 coverage-analysis ────────────────────────────────────────
     p_cov = sub.add_parser(

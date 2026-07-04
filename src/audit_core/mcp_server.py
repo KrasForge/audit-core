@@ -1272,6 +1272,29 @@ async def standard_static_analyzers(
 
 
 @mcp.tool()
+async def rounding_scan(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 3.1.3 — Rounding / precision-direction findings.
+
+    Flags caller-favourable rounding and known-bad precision shapes, folding them
+    into static-analysis.json so they run through the triage and severity flow.
+    """
+    from audit_core.phases.p3_automated_triage.rounding_scan import (
+        fold_into_static_analysis,
+        scan_repo,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    sa_path = o / "p3_automated_triage" / "static-analysis.json"
+    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
+    data = fold_into_static_analysis(existing, scan_repo(r))
+    return await _write_and_return(sa_path, data, ctx)
+
+
+@mcp.tool()
 async def triage_workflow(
     repo: str,
     output_dir: str | None = None,

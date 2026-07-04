@@ -82,7 +82,7 @@ def test_all_tools_registered() -> None:
         "cross_chain_code_scan",
         "assumption_liveness_analysis",
         "scenario_harness_generator",
-        "standard_static_analyzers", "triage_workflow",
+        "standard_static_analyzers", "rounding_scan", "triage_workflow",
         "known_exploit_matching", "coverage_analysis",
         "review_prep", "review_workspace",
         "add_finding", "add_suspicious_site",
