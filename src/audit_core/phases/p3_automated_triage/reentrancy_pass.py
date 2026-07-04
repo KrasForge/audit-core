@@ -14,7 +14,14 @@ protocol calling the getter mid-callback consumes a stale value.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+from audit_core.models import (
+    StaticAnalysis,
+    StaticAnalysisFinding,
+    StaticAnalysisRun,
+)
 
 # An external call that can hand control to an attacker before state settles.
 _EXTERNAL_CALL_RE = re.compile(
@@ -293,3 +300,62 @@ def run_reentrancy_pass(
     """Run both reentrancy detectors, consuming graph facts when available."""
     return (find_read_only_reentrancy(sources, facts)
             + find_cross_function_reentrancy(sources, facts))
+
+
+# -- static-analysis output --------------------------------------------------
+
+_DASP = "DASP-1 Reentrancy"
+_DETECTOR = {
+    "read-only": "read-only-reentrancy",
+    "cross-function": "cross-function-reentrancy",
+}
+
+
+def scan_findings(
+    sources: list[tuple[str, str]], facts: GraphFacts | None = None,
+) -> list[StaticAnalysisFinding]:
+    """Reentrancy findings as StaticAnalysisFindings with path and at-risk var."""
+    out: list[StaticAnalysisFinding] = []
+    for f in run_reentrancy_pass(sources, facts):
+        out.append(StaticAnalysisFinding(
+            detector=_DETECTOR.get(f.kind, "reentrancy"),
+            severity="high",
+            file=f.file,
+            line=f.line,
+            description=(
+                f"[{_DASP}] {f.detail}; at-risk state {f.state_var}; "
+                f"reentry path {f.function} to {f.sibling}"
+            ),
+            confidence="medium",
+        ))
+    return out
+
+
+def build_run(findings: list[StaticAnalysisFinding]) -> StaticAnalysisRun:
+    """Wrap reentrancy findings in a static-analysis run."""
+    return StaticAnalysisRun(
+        tool="reentrancy-scan",
+        command="audit-core reentrancy",
+        pathFilters=[],
+        findings=findings,
+    )
+
+
+def scan_repo(
+    repo: Path, facts: GraphFacts | None = None,
+) -> list[StaticAnalysisFinding]:
+    """Scan a repo's in-scope Solidity for reentrancy findings."""
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+
+    return scan_findings(gather_sources(Path(repo)), facts)
+
+
+def fold_into_static_analysis(
+    existing: dict | None, findings: list[StaticAnalysisFinding],
+) -> dict:
+    """Append a reentrancy-scan run to a static-analysis artefact dict."""
+    data = dict(existing) if existing else StaticAnalysis().to_dict()
+    runs = list(data.get("runs") or [])
+    runs.append(asdict(build_run(findings)))
+    data["runs"] = runs
+    return data
