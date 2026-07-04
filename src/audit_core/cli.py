@@ -3293,6 +3293,10 @@ def main() -> None:
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
+    p_fd.add_argument(
+        "--markdown", action="store_true",
+        help="Also write a Markdown review queue alongside the JSON",
+    )
     p_fd.set_defaults(func=_cmd_fork_delta)
 
     # ── 1.2.4 dependency-scan ──────────────────────────────────────────
