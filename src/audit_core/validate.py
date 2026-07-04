@@ -166,6 +166,33 @@ def _check_invariants(output_dir: Path) -> list[ValidationIssue]:
                         "expected a {name: address} object",
                     ))
 
+    # fork-delta.forks[] must be objects with a "forkBase"; each changedHunk an
+    # object with a "kind"; reviewOrder[] must be string locators.
+    fd = art("p1_fingerprinting", "fork-delta.json")
+    if isinstance(fd, dict):
+        for i, fork in enumerate(fd.get("forks") or []):
+            if not isinstance(fork, dict) or "forkBase" not in fork:
+                issues.append(ValidationIssue(
+                    "error", "p1_fingerprinting/fork-delta.json",
+                    f"forks[{i}]",
+                    "expected an object with a 'forkBase' key",
+                ))
+                continue
+            for j, hunk in enumerate(fork.get("changedHunks") or []):
+                if not isinstance(hunk, dict) or "kind" not in hunk:
+                    issues.append(ValidationIssue(
+                        "error", "p1_fingerprinting/fork-delta.json",
+                        f"forks[{i}].changedHunks[{j}]",
+                        "expected an object with a 'kind' key",
+                    ))
+        for i, loc in enumerate(fd.get("reviewOrder") or []):
+            if not isinstance(loc, str):
+                issues.append(ValidationIssue(
+                    "error", "p1_fingerprinting/fork-delta.json",
+                    f"reviewOrder[{i}]",
+                    f"expected a string locator, got {_category(loc)}",
+                ))
+
     # validated-findings.findings[].poc must be an object (PoCInfo), not a str.
     vf = art("p6_exploit_development", "validated-findings.json")
     if isinstance(vf, dict):
