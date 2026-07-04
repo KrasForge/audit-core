@@ -98,6 +98,43 @@ monotonicity, AMM constant-product, lending health factor) so `gen-invariants`
 emits real assertions instead of stubs, catching accounting bugs under the
 fuzzer.
 
+## Second wave
+
+Five more families extend the portfolio into bug classes the first wave did not
+reach. Same discipline: source-level Phase 3 passes that fold findings into
+`static-analysis.json`.
+
+### P. Gas and griefing depth
+
+A fixed 2300-gas stipend send (`address.transfer` / `address.send`) that breaks
+for smart-contract recipients after the gas-cost repricings, and an unbounded
+returndata copy (`bytes memory` captured from a low-level call) that a callee can
+inflate to grief the caller. Complements the DoS family.
+
+### S. Input validation
+
+An address parameter assigned to a privileged state variable with no
+`!= address(0)` guard (a zero owner or feed bricks the contract), and an
+unbounded `type(uint256).max` approval that leaves an infinite allowance
+outstanding.
+
+### T. NFT safety
+
+An ERC721 `_safeMint` / `_safeTransfer` that runs the receiver hook before the
+state update (reentrancy), and an ERC1155 batch function whose `ids` and
+`amounts` arrays are used without a length-equality check.
+
+### U. Emergency and pausability
+
+A `Pausable` contract that can be paused but has no reachable unpause (funds
+freeze forever), and a reachable `renounceOwnership` that can permanently brick
+owner-gated operations.
+
+### V. Compiler and pragma
+
+A floating pragma (`^` / `>=`) that lets the contract compile under an unintended
+compiler, and a pre-0.8 pragma that lacks built-in overflow checks.
+
 ## Conventions
 
 Every family follows the established discipline: real detectors with golden
