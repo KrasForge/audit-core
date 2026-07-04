@@ -37,6 +37,33 @@ FIXTURES: dict[str, str] = {
     "reent-eth-send": "(bool ok,) = msg.sender.call{value: amount}(\"\");",
     "reent-erc721-hook": "nft.safeTransferFrom(address(this), to, tokenId);",
     "reent-erc777-hook": "function tokensReceived(address o, address f, address t, uint a, bytes calldata u, bytes calldata d) external {",
+    # dos
+    "dos-unbounded-loop": "for (uint i; i < recipients.length; i++) payable(recipients[i]).transfer(1);",
+    "dos-push-payment": "payable(winners[i]).transfer(prize);",
+    "dos-array-shift": "queue.pop();",
+    # mev
+    "mev-missing-slippage": "router.swapExactTokensForTokens(amountIn, 0, path, to, block.timestamp);",
+    "mev-deadline-now": "swap(amountIn, minOut, path, deadline);",
+    "mev-liquidation-order": "liquidate(user, collateral, debt);",
+    # low-level-calls
+    "ll-unchecked-call": "to.call{value: amount}(\"\");",
+    "ll-unchecked-send": "payable(to).send(amount);",
+    "ll-arbitrary-call": "(bool ok,) = target.call(data);",
+    "ll-return-bomb": "returndatacopy(0, 0, returndatasize())",
+    # randomness
+    "rng-block-entropy": "uint r = uint(block.prevrandao) % n;",
+    "rng-blockhash": "uint r = uint(blockhash(block.number - 1)) % n;",
+    "rng-timestamp-random": "uint r = block.timestamp % 6;",
+    "rng-blocknumber-clock": "uint deadlineBlock = block.number * 12;",
+    # governance
+    "gov-live-balance-vote": "uint256 weight = token.balanceOf(msg.sender);",
+    "gov-double-execution": "Proposal storage p = proposals[proposalId];",
+    "gov-quorum-manipulation": "require(forVotes >= quorum(snapshot), \"quorum\");",
+    # cross-chain
+    "xc-untrusted-remote": "function _lzReceive(Origin calldata origin, bytes calldata message) internal override {",
+    "xc-blocking-receive": "function _blockingLzReceive(uint16 c, bytes memory payload) internal {",
+    "xc-message-replay": "usedNonces[nonce] = true;",
+    "xc-decimals-mismatch": "uint8 sd = sharedDecimals();",
 }
 
 # A representative fingerprint per category.
@@ -49,4 +76,10 @@ CATEGORY_FINGERPRINTS: dict[str, dict] = {
     "proxy": {"category": "proxy"},
     "arithmetic": {"category": "arithmetic"},
     "reentrancy": {"category": "reentrancy"},
+    "dos": {"category": "dos"},
+    "mev": {"category": "mev"},
+    "low-level-calls": {"category": "low-level-calls"},
+    "randomness": {"category": "randomness"},
+    "governance": {"category": "governance"},
+    "cross-chain": {"category": "cross-chain"},
 }

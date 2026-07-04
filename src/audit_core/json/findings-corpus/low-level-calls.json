@@ -1,0 +1,58 @@
+[
+  {
+    "id": "ll-unchecked-call",
+    "category": "low-level-calls",
+    "erc": "",
+    "pattern": "unchecked-call",
+    "title": "Low-level call success value ignored",
+    "preconditions": [
+      "a .call return is not captured or checked",
+      "a failed call is silently ignored"
+    ],
+    "smell": "\\.call\\{",
+    "severityPrior": "medium",
+    "example": "https://swcregistry.io/docs/SWC-104"
+  },
+  {
+    "id": "ll-unchecked-send",
+    "category": "low-level-calls",
+    "erc": "",
+    "pattern": "unchecked-send",
+    "title": "send return value ignored",
+    "preconditions": [
+      "a .send return is discarded",
+      "a failed send does not revert"
+    ],
+    "smell": "\\.send\\s*\\(",
+    "severityPrior": "medium",
+    "example": "https://swcregistry.io/docs/SWC-104"
+  },
+  {
+    "id": "ll-arbitrary-call",
+    "category": "low-level-calls",
+    "erc": "",
+    "pattern": "arbitrary-call",
+    "title": "Low-level call to a caller-controlled target",
+    "preconditions": [
+      "the call target is a function parameter",
+      "the contract calls any address as itself"
+    ],
+    "smell": "target\\.call\\s*\\(",
+    "severityPrior": "high",
+    "example": "https://swcregistry.io/docs/SWC-112"
+  },
+  {
+    "id": "ll-return-bomb",
+    "category": "low-level-calls",
+    "erc": "",
+    "pattern": "return-bomb",
+    "title": "Unbounded returndata copy (return bomb)",
+    "preconditions": [
+      "returndata is copied without a size bound",
+      "a callee can return huge data to exhaust gas"
+    ],
+    "smell": "returndatacopy",
+    "severityPrior": "low",
+    "example": "https://github.com/nomad-xyz/ExcessivelySafeCall"
+  }
+]

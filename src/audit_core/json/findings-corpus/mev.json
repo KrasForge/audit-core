@@ -1,0 +1,44 @@
+[
+  {
+    "id": "mev-missing-slippage",
+    "category": "mev",
+    "erc": "",
+    "pattern": "slippage",
+    "title": "Swap with no minimum-out is sandwichable",
+    "preconditions": [
+      "a swap passes 0 or no amountOutMin",
+      "the trade accepts any output"
+    ],
+    "smell": "swapExact\\w+\\s*\\(",
+    "severityPrior": "high",
+    "example": "https://docs.uniswap.org/contracts/v2/guides/smart-contract-integration/trading-from-a-smart-contract"
+  },
+  {
+    "id": "mev-deadline-now",
+    "category": "mev",
+    "erc": "",
+    "pattern": "deadline",
+    "title": "Deadline equal to block.timestamp gives no protection",
+    "preconditions": [
+      "a swap deadline is block.timestamp",
+      "the proposer sets block.timestamp"
+    ],
+    "smell": "deadline",
+    "severityPrior": "medium",
+    "example": "https://docs.uniswap.org/contracts/v2/reference/smart-contracts/router-02"
+  },
+  {
+    "id": "mev-liquidation-order",
+    "category": "mev",
+    "erc": "",
+    "pattern": "ordering",
+    "title": "Unprotected liquidation ordering is front-runnable",
+    "preconditions": [
+      "liquidation reward depends on ordering",
+      "no protection against reordering"
+    ],
+    "smell": "liquidat\\w*\\s*\\(",
+    "severityPrior": "medium",
+    "example": "https://docs.aave.com/developers/guides/liquidations"
+  }
+]

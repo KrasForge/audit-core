@@ -1,0 +1,44 @@
+[
+  {
+    "id": "dos-unbounded-loop",
+    "category": "dos",
+    "erc": "",
+    "pattern": "unbounded-loop",
+    "title": "Loop over a user-growable array can exceed the gas limit",
+    "preconditions": [
+      "a loop is bound by a state array length",
+      "any caller can grow the array"
+    ],
+    "smell": "for\\b.*\\.length",
+    "severityPrior": "high",
+    "example": "https://swcregistry.io/docs/SWC-128"
+  },
+  {
+    "id": "dos-push-payment",
+    "category": "dos",
+    "erc": "",
+    "pattern": "push-payment",
+    "title": "Push payment in a loop bricks on one bad recipient",
+    "preconditions": [
+      "value is pushed to each element in a loop",
+      "a reverting recipient blocks the batch"
+    ],
+    "smell": "\\.transfer\\s*\\(",
+    "severityPrior": "high",
+    "example": "https://swcregistry.io/docs/SWC-113"
+  },
+  {
+    "id": "dos-array-shift",
+    "category": "dos",
+    "erc": "",
+    "pattern": "array-shift",
+    "title": "Array-shift removal grows unbounded in cost",
+    "preconditions": [
+      "removal shifts elements or pops in a loop",
+      "the array can grow without bound"
+    ],
+    "smell": "\\.pop\\s*\\(\\s*\\)",
+    "severityPrior": "low",
+    "example": "https://docs.soliditylang.org/en/latest/types.html#array-members"
+  }
+]

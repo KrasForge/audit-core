@@ -1,0 +1,58 @@
+[
+  {
+    "id": "rng-block-entropy",
+    "category": "randomness",
+    "erc": "",
+    "pattern": "prevrandao",
+    "title": "block.prevrandao / difficulty used as randomness",
+    "preconditions": [
+      "a random value seeds from block entropy",
+      "the value is proposer-influenced"
+    ],
+    "smell": "block\\.prevrandao",
+    "severityPrior": "high",
+    "example": "https://swcregistry.io/docs/SWC-120"
+  },
+  {
+    "id": "rng-blockhash",
+    "category": "randomness",
+    "erc": "",
+    "pattern": "blockhash",
+    "title": "blockhash used as a randomness source",
+    "preconditions": [
+      "blockhash feeds a random draw",
+      "recent blockhashes are predictable"
+    ],
+    "smell": "blockhash\\s*\\(",
+    "severityPrior": "high",
+    "example": "https://swcregistry.io/docs/SWC-120"
+  },
+  {
+    "id": "rng-timestamp-random",
+    "category": "randomness",
+    "erc": "",
+    "pattern": "timestamp-random",
+    "title": "block.timestamp used as randomness",
+    "preconditions": [
+      "a draw reduces block.timestamp with %",
+      "the proposer nudges the timestamp"
+    ],
+    "smell": "block\\.timestamp\\s*%",
+    "severityPrior": "high",
+    "example": "https://swcregistry.io/docs/SWC-120"
+  },
+  {
+    "id": "rng-blocknumber-clock",
+    "category": "randomness",
+    "erc": "",
+    "pattern": "blocknumber-clock",
+    "title": "block.number used as a wall-clock",
+    "preconditions": [
+      "block.number is scaled into seconds",
+      "block time is not fixed across chains"
+    ],
+    "smell": "block\\.number\\s*[*/]",
+    "severityPrior": "medium",
+    "example": "https://ethereum.org/en/developers/docs/blocks/"
+  }
+]
