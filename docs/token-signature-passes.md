@@ -29,10 +29,12 @@ Unsafe assumptions about ERC20 tokens.
   (`1e18`, `10 ** 18`, `1e6`, `10 ** 6`). A token with different decimals (USDC
   is 6, some are 0 or 2) skews the math; read `decimals()` instead.
 
-## Signature-replay pass
+## Signature-safety pass
 
-Replay gaps in EIP-712 / ecrecover authorisation. A signature-verifying function
-(one that calls `ecrecover`) is flagged for each missing protection:
+Replay gaps and other ecrecover / EIP-712 mistakes. A signature-verifying
+function (one that calls `ecrecover`) is flagged for each missing protection.
+
+Replay gaps:
 
 - `missing-chainid`: no chain id anywhere in the file (checked file-wide, since
   the chain id usually lives in a DOMAIN_SEPARATOR built elsewhere), so the
@@ -42,12 +44,28 @@ Replay gaps in EIP-712 / ecrecover authorisation. A signature-verifying function
 - `missing-deadline`: the function has no deadline or expiry, so validity is
   unbounded.
 
+Beyond replay:
+
+- `unchecked-ecrecover`: the recovered signer is neither compared to an expected
+  address nor checked against `address(0)`. A malformed signature makes
+  `ecrecover` return `address(0)`, so an unchecked result can bypass
+  authorisation (for example when it is looked up in a mapping or compared to an
+  uninitialised, zero-valued signer). A direct `ecrecover(...) == x`, an
+  assigned-then-compared result (`address rec = ecrecover(...); require(rec ==
+  owner)`), an `address(0)` guard, or using OpenZeppelin `ECDSA.recover` (which
+  contains no raw `ecrecover`) all stay quiet.
+- `cached-domain-separator`: a `DOMAIN_SEPARATOR` cached as `immutable` /
+  `constant` with no rebuild when `block.chainid` changes (no
+  `_domainSeparatorV4` and no chainid re-check). After a chain split the cached
+  separator carries the old chain id, so signatures break on one side and replay
+  across both. Rebuild it when the chain id differs, as OZ EIP712 does.
+
 ## Commands
 
 | Command | Purpose |
 |---|---|
 | `audit-core token-scan <repo>` | Unsafe token assumptions into `static-analysis.json`. |
-| `audit-core signature-scan <repo>` | Signature-replay gaps into `static-analysis.json`. |
+| `audit-core signature-scan <repo>` | Signature-safety gaps into `static-analysis.json`. |
 | MCP `token_scan` / `signature_scan` | Same, returning the merged artefact. |
 
 ## Output
@@ -56,10 +74,11 @@ Findings are `StaticAnalysisFinding`s appended to `static-analysis.json` as a
 `token-scan` or `signature-scan` run. Token findings are tagged DASP-4 (unchecked
 return), DASP-9 (token integration), and DASP-1 (reentrancy, for the ERC777
 hook); `unchecked-transfer` uses the promotion-eligible detector name the triage
-pipeline already treats as high signal. Signature findings are high severity and
-tagged `signature-replay`. Each
-description carries a one-line rationale, so they run through the triage and
-severity pipeline like any other static-analysis run.
+pipeline already treats as high signal. The three replay shapes are tagged
+`signature-replay` (high); the two safety-beyond-replay shapes are tagged
+`signature-safety` (`unchecked-ecrecover` high, `cached-domain-separator`
+medium). Each description carries a one-line rationale, so they run through the
+triage and severity pipeline like any other static-analysis run.
 
 ## Testing
 
