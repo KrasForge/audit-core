@@ -193,6 +193,36 @@ def _check_invariants(output_dir: Path) -> list[ValidationIssue]:
                     f"expected a string locator, got {_category(loc)}",
                 ))
 
+    # checklist.items[] must be objects with a valid "severity"; counts an object.
+    cl = art("p2_threat_modeling", "checklist.json")
+    if isinstance(cl, dict):
+        for i, item in enumerate(cl.get("items") or []):
+            if not isinstance(item, dict) or "severity" not in item:
+                issues.append(ValidationIssue(
+                    "error", "p2_threat_modeling/checklist.json",
+                    f"items[{i}]",
+                    "expected an object with a 'severity' key",
+                ))
+                continue
+            sev = item.get("severity")
+            if sev not in _VALID_SEVERITIES:
+                issues.append(ValidationIssue(
+                    "error", "p2_threat_modeling/checklist.json",
+                    f"items[{i}].severity",
+                    f"invalid severity {sev!r}",
+                ))
+            if item.get("sites") is not None and not isinstance(item["sites"], list):
+                issues.append(ValidationIssue(
+                    "warning", "p2_threat_modeling/checklist.json",
+                    f"items[{i}].sites", "expected an array of sites",
+                ))
+        counts = cl.get("counts")
+        if counts is not None and not isinstance(counts, dict):
+            issues.append(ValidationIssue(
+                "error", "p2_threat_modeling/checklist.json", "counts",
+                "expected an object of severity -> count",
+            ))
+
     # validated-findings.findings[].poc must be an object (PoCInfo), not a str.
     vf = art("p6_exploit_development", "validated-findings.json")
     if isinstance(vf, dict):
