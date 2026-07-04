@@ -9,10 +9,7 @@ from unittest.mock import patch
 from unittest.mock import patch as mock_patch
 
 from audit_core.models import (
-    CrossContractGap,
     ReentrancyLockScope,
-    SharedStateConflict,
-    SorobanAuthScope,
     StaticAnalysis,
     StaticAnalysisFinding,
     StaticAnalysisRun,
@@ -48,12 +45,9 @@ from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
     _strip_comments,
     generate_semgrep_rules_llm,
     run_aderyn,
-    run_cargo_audit,
-    run_cargo_clippy,
     run_mythril,
     run_semgrep,
     run_semgrep_custom,
-    run_semgrep_rust,
     run_slither,
     run_solhint,
     run_standard_static_analyzers,

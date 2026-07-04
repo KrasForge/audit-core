@@ -441,11 +441,8 @@ contract Full {
 # ── Soroban / Rust tests ───────────────────────────────────────────────────
 
 from audit_core.phases.p4_manual_review.automated_review_prep import (  # noqa: E402
-    _auth_rs,
     _cargo_audit,
-    _gas_rs,
     _rs_source_files,
-    _scan_transfer_rs,
     _wasm_upgrade_check,
 )
 
@@ -547,7 +544,6 @@ class TestCargoAudit:
             }
         })
         _write(tmp_path / "Cargo.lock", "[package]\nname = \"openssl\"")
-        import subprocess
         with patch("subprocess.run") as mock_run:
             mock_run.return_value = type("R", (), {
                 "returncode": 1,

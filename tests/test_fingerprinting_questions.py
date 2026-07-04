@@ -663,10 +663,8 @@ class TestUpgradeProxyRisks:
         assert len(risks) == 0
 
 
-import json
 from pathlib import Path
 
-import pytest
 
 from audit_core.models import (
     AsyncBoundary,

@@ -5,13 +5,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import pytest
 
 from audit_core.models import (
-    CandidateInterface,
-    DetectedSelector,
     ErcComplianceDiff,
-    SelectorFingerprint,
 )
 from audit_core.phases.p1_fingerprinting.selector_fingerprint import (
     _ERC20_SELECTORS,
@@ -29,7 +25,6 @@ from audit_core.phases.p1_fingerprinting.selector_fingerprint import (
     _detect_ercs_in_source,
     _extract_addresses,
     _extract_function_body,
-    _find_foundry_artifacts,
     _has_return_bool,
     _strip_comments,
     extract_selectors_from_bytecode,

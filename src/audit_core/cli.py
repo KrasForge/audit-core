@@ -158,7 +158,6 @@ def _write_etherscan_source(data: dict, src_dir: Path) -> list[str]:
 
 def _cmd_init_address(args: argparse.Namespace) -> None:
     """Bootstrap a working directory from an on-chain contract address."""
-    import os
     import re
 
     from audit_core.runner import run as _run_proc
@@ -1714,7 +1713,6 @@ def _cmd_threat_outputs(args: argparse.Namespace) -> None:
 
 def _cmd_vm_semantic_diff(args: argparse.Namespace) -> None:
     from audit_core.phases.p2_threat_modeling.vm_semantic_diff import (
-        build_vm_semantic_diff,
         build_vm_semantic_diff_from_names,
     )
 

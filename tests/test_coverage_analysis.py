@@ -528,7 +528,6 @@ class TestHappyPathThresholds:
 # ═══════════════════════════════════════════════════════════════════════════
 
 from audit_core.phases.p3_automated_triage.coverage_analysis import (
-    SOROBAN_SENSITIVE_PATTERNS,
     _find_rs_source_root,
     _in_scope_rs_files,
     _matches_soroban_sensitive_pattern,

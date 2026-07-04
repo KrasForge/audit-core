@@ -29,10 +29,6 @@ from slither.detectors.abstract_detector import (
 )
 from slither.slithir.operations import (
     Assignment,
-    Binary,
-    BinaryType,
-    InternalCall,
-    SolidityCall,
 )
 
 if TYPE_CHECKING:

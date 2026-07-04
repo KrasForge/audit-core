@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import pytest
 
-from audit_core.models import RiskCluster, ThreatModel
+from audit_core.models import ThreatModel
 from audit_core.phases.p2_threat_modeling.threat_tooling import (
     _annotate_defenses,
     _build_boundary_tree,

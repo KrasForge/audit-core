@@ -2,11 +2,8 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 
-import pytest
 
-from audit_core.models import SuiteCoverage, SuiteScan
 from audit_core.phases.p1_fingerprinting.test_scan import (
     _CATEGORY_PATTERNS,
     _FORK_USAGE,
