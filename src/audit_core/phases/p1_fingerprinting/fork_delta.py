@@ -17,12 +17,14 @@ this registry and extract the delta.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from functools import lru_cache
 from importlib import resources
 from pathlib import Path
 
 from audit_core.keccak import function_selector
+from audit_core.phases.p1_fingerprinting.similarity_fingerprint import source_hash
 
 
 def registry_root() -> Path:
@@ -128,3 +130,149 @@ def load_fork_bases() -> tuple[ForkBase, ...]:
 def fork_base_index() -> dict[str, ForkBase]:
     """Map of ``name@version`` to :class:`ForkBase`."""
     return {b.key: b for b in load_fork_bases()}
+
+
+# -- base identification -----------------------------------------------------
+
+# Minimum fraction of a base's selectors that must appear in a contract, and the
+# minimum absolute overlap, before we call it a fork of that base. Tuned so a
+# copied-and-modified base (the case that matters) matches while an incidental
+# ERC20-shaped contract does not latch onto a large base.
+_MIN_COVERAGE = 0.6
+_MIN_MATCHED = 3
+
+_TYPE_ALIASES = {"uint": "uint256", "int": "int256", "byte": "bytes1"}
+
+_FUNC_RE = re.compile(r"function\s+(\w+)\s*\(([^)]*)\)([^{;]*)", re.DOTALL)
+_DECL_RE = re.compile(r"\b(?:abstract\s+contract|contract|library|interface)\s+(\w+)")
+
+
+@dataclass(frozen=True)
+class ForkMatch:
+    """A contract identified as a fork of a specific registry base contract."""
+
+    contract: str
+    fork_base: str
+    version: str
+    base_contract: str
+    confidence: float
+    matched_selectors: int
+    base_selectors: int
+
+    def to_dict(self) -> dict:
+        return {
+            "contract": self.contract,
+            "forkBase": self.fork_base,
+            "version": self.version,
+            "baseContract": self.base_contract,
+            "confidence": self.confidence,
+            "matchedSelectors": self.matched_selectors,
+            "baseSelectors": self.base_selectors,
+        }
+
+
+def _canonical_type(token: str) -> str:
+    """Normalise a Solidity parameter type token to its ABI form."""
+    token = token.strip()
+    for alias, full in _TYPE_ALIASES.items():
+        if token == alias:
+            return full
+        if token.startswith(alias + "["):
+            return full + token[len(alias):]
+    return token
+
+
+def _canonical_params(params: str) -> str:
+    """Canonicalise a parameter list to its ABI signature form.
+
+    Strips names and data locations and normalises type aliases (``uint`` to
+    ``uint256``, etc.) so the derived selector matches the on-chain one. This is
+    a heuristic over elementary types, which is what fork bases are built from.
+    """
+    out: list[str] = []
+    for raw in params.split(","):
+        p = raw.strip()
+        if not p:
+            continue
+        token = p.split()[0]
+        out.append(_canonical_type(token))
+    return ",".join(out)
+
+
+def extract_selectors(source_text: str) -> tuple[str, ...]:
+    """Derive the selector set of the external/public functions in a source."""
+    out: list[str] = []
+    for m in _FUNC_RE.finditer(source_text):
+        name, params, mods = m.group(1), m.group(2), m.group(3)
+        if "external" not in mods and "public" not in mods:
+            continue
+        sel = function_selector(f"{name}({_canonical_params(params)})")
+        if sel not in out:
+            out.append(sel)
+    return tuple(out)
+
+
+def _contract_name(source_text: str, fallback: str) -> str:
+    m = _DECL_RE.search(source_text)
+    return m.group(1) if m else fallback
+
+
+def match_contract(
+    name: str, selectors: tuple[str, ...], src_hash: str = "",
+) -> ForkMatch | None:
+    """Best fork-base match for a contract's selector set, or None.
+
+    Matching is per base contract: coverage is the fraction of a base contract's
+    selectors present in the target, so a plain ERC20 fork matches the ERC20 base
+    contract without being diluted by other contracts bundled under the same
+    base. An exact normalised-source-hash match wins outright (confidence 1.0);
+    otherwise the base contract with the highest coverage is chosen, with the
+    overlap count breaking ties, subject to the coverage and overlap floors.
+    """
+    target = set(selectors)
+    best: ForkMatch | None = None
+    for base in load_fork_bases():
+        for c in base.contracts:
+            if src_hash and c.source_hash and c.source_hash == src_hash:
+                return ForkMatch(
+                    contract=name, fork_base=base.name, version=base.version,
+                    base_contract=c.name, confidence=1.0,
+                    matched_selectors=len(c.selectors),
+                    base_selectors=len(c.selectors),
+                )
+            base_sels = set(c.selectors)
+            if not base_sels:
+                continue
+            matched = len(target & base_sels)
+            coverage = matched / len(base_sels)
+            if coverage < _MIN_COVERAGE or matched < _MIN_MATCHED:
+                continue
+            cand = ForkMatch(
+                contract=name, fork_base=base.name, version=base.version,
+                base_contract=c.name, confidence=round(coverage, 4),
+                matched_selectors=matched, base_selectors=len(base_sels),
+            )
+            if best is None or (cand.confidence, cand.matched_selectors) > (
+                best.confidence, best.matched_selectors
+            ):
+                best = cand
+    return best
+
+
+def identify_forks(sources: list[tuple[str, str]]) -> list[ForkMatch]:
+    """Identify the fork base (if any) for each source file.
+
+    *sources* is a list of ``(path, text)``. Files are matched at file level:
+    the selector set of a copied-and-modified base file is compared against the
+    registry. Returns one :class:`ForkMatch` per file that matches a base.
+    """
+    matches: list[ForkMatch] = []
+    for path, text in sources:
+        selectors = extract_selectors(text)
+        if not selectors:
+            continue
+        name = _contract_name(text, Path(path).stem)
+        m = match_contract(name, selectors, source_hash(text))
+        if m is not None:
+            matches.append(m)
+    return matches
