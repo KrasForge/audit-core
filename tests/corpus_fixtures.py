@@ -17,6 +17,26 @@ FIXTURES: dict[str, str] = {
     "signature-missing-nonce": "address signer = ecrecover(digest, v, r, s);",
     "spot-price-manipulation": "(uint r0, uint r1,) = pair.getReserves();",
     "stale-oracle-answer": "(, int price,,,) = feed.latestRoundData();",
+    # access-control
+    "ac-unprotected-initializer": "function initialize(address owner) external { _owner = owner; }",
+    "ac-tx-origin-auth": "require(tx.origin == owner, \"not owner\");",
+    "ac-reachable-selfdestruct": "selfdestruct(payable(msg.sender));",
+    "ac-missing-two-step-ownership": "transferOwnership(newOwner);",
+    # proxy
+    "px-uninitialized-implementation": "function initialize() external initializer { __Ownable_init(); }",
+    "px-arbitrary-delegatecall": "(bool ok,) = target.delegatecall(data);",
+    "px-storage-collision": "contract Vault is Initializable, OwnableUpgradeable {",
+    "px-unsafe-upgrade-auth": "function _authorizeUpgrade(address) internal override {}",
+    # arithmetic
+    "arith-unsafe-downcast": "uint128 small = uint128(bigValue);",
+    "arith-unchecked-block": "unchecked { balance -= amount; }",
+    "arith-divide-before-multiply": "uint r = amount / total * reward;",
+    "arith-precision-loss": "uint scaled = amount * 1e18 / price;",
+    "arith-modulo-bias": "uint idx = seed % 100;",
+    # reentrancy
+    "reent-eth-send": "(bool ok,) = msg.sender.call{value: amount}(\"\");",
+    "reent-erc721-hook": "nft.safeTransferFrom(address(this), to, tokenId);",
+    "reent-erc777-hook": "function tokensReceived(address o, address f, address t, uint a, bytes calldata u, bytes calldata d) external {",
 }
 
 # A representative fingerprint per category.
@@ -25,4 +45,8 @@ CATEGORY_FINGERPRINTS: dict[str, dict] = {
     "token-integration": {"ercsDetected": ["ERC20"]},
     "oracle": {"category": "oracle"},
     "signature": {"ercsDetected": ["EIP-712"]},
+    "access-control": {"category": "access-control"},
+    "proxy": {"category": "proxy"},
+    "arithmetic": {"category": "arithmetic"},
+    "reentrancy": {"category": "reentrancy"},
 }

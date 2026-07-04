@@ -1,0 +1,58 @@
+[
+  {
+    "id": "px-uninitialized-implementation",
+    "category": "proxy",
+    "erc": "",
+    "pattern": "disable-initializers",
+    "title": "Upgradeable implementation left initializable",
+    "preconditions": [
+      "contract is Initializable / uses initializer",
+      "constructor does not call _disableInitializers"
+    ],
+    "smell": "\\binitializer\\b",
+    "severityPrior": "high",
+    "example": "https://docs.openzeppelin.com/upgrades-plugins/writing-upgradeable"
+  },
+  {
+    "id": "px-arbitrary-delegatecall",
+    "category": "proxy",
+    "erc": "",
+    "pattern": "delegatecall",
+    "title": "delegatecall to a caller-controlled target",
+    "preconditions": [
+      "delegatecall receiver is not this or an immutable",
+      "caller can choose the target"
+    ],
+    "smell": "\\.delegatecall\\s*\\(",
+    "severityPrior": "high",
+    "example": "https://swcregistry.io/docs/SWC-112"
+  },
+  {
+    "id": "px-storage-collision",
+    "category": "proxy",
+    "erc": "",
+    "pattern": "storage-gap",
+    "title": "Upgradeable contract with state and no storage gap",
+    "preconditions": [
+      "contract is upgradeable and declares state",
+      "no __gap reserved for later versions"
+    ],
+    "smell": "\\bInitializable\\b",
+    "severityPrior": "medium",
+    "example": "https://docs.openzeppelin.com/contracts/5.x/upgradeable#storage_gaps"
+  },
+  {
+    "id": "px-unsafe-upgrade-auth",
+    "category": "proxy",
+    "erc": "",
+    "pattern": "upgrade-auth",
+    "title": "UUPS upgrade authorization missing or weak",
+    "preconditions": [
+      "_authorizeUpgrade is overridden",
+      "the override omits an owner/role check"
+    ],
+    "smell": "_authorizeUpgrade",
+    "severityPrior": "high",
+    "example": "https://docs.openzeppelin.com/contracts/5.x/api/proxy#UUPSUpgradeable"
+  }
+]

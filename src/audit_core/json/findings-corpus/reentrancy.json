@@ -1,0 +1,44 @@
+[
+  {
+    "id": "reent-eth-send",
+    "category": "reentrancy",
+    "erc": "",
+    "pattern": "eth-call",
+    "title": "State updated after an external ETH send",
+    "preconditions": [
+      "an external call forwards value",
+      "state changes occur after the call"
+    ],
+    "smell": "\\.call\\{value",
+    "severityPrior": "high",
+    "example": "https://swcregistry.io/docs/SWC-107"
+  },
+  {
+    "id": "reent-erc721-hook",
+    "category": "reentrancy",
+    "erc": "ERC721",
+    "pattern": "safe-transfer-hook",
+    "title": "ERC721 safeTransfer hook enables reentrancy",
+    "preconditions": [
+      "safeTransferFrom / safeMint calls a receiver hook",
+      "state is not settled before the transfer"
+    ],
+    "smell": "safeTransferFrom\\s*\\(",
+    "severityPrior": "medium",
+    "example": "https://swcregistry.io/docs/SWC-107"
+  },
+  {
+    "id": "reent-erc777-hook",
+    "category": "reentrancy",
+    "erc": "ERC777",
+    "pattern": "tokens-received-hook",
+    "title": "ERC777 tokensReceived hook enables reentrancy",
+    "preconditions": [
+      "the token calls tokensReceived on transfer",
+      "the callee can reenter mid-transfer"
+    ],
+    "smell": "tokensReceived\\b",
+    "severityPrior": "medium",
+    "example": "https://docs.openzeppelin.com/contracts/5.x/api/token/erc777"
+  }
+]
