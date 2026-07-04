@@ -260,6 +260,40 @@ owned account and breaks when it is a contract.
   account-abstraction account) cannot authorize, and any flow gated on the
   signature silently excludes them.
 
+## Seventh wave
+
+The Tier B classes from the coverage audit: real but lower-yield than Tier A,
+because a modern compiler already warns on one, and the others are niche or
+higher false-positive. They are shipped at low confidence, as review prompts
+rather than confident defects.
+
+### AF. Identifier and name safety
+
+- `state-variable-shadowing`: a function or constructor parameter that shares a
+  name with a state variable. The parameter shadows the storage slot, so an
+  assignment inside the body updates the local and silently leaves state
+  unchanged. Solidity warns on this, so it is reported at low confidence and
+  aimed at code where the warning was ignored.
+- `confusable-homoglyph`: a token that mixes Latin letters with Cyrillic or Greek
+  letters (for example a Cyrillic "a" inside an otherwise Latin word). Because
+  Solidity identifiers are ASCII, the surface is mostly string literals and
+  comments, where a homoglyph can forge a role string or mislead a reviewer.
+
+### AG. Latent context hazards
+
+Two hazards that are correct in isolation but wrong in a specific runtime context.
+
+- `immutable-in-upgradeable`: an `immutable` state variable declared in a contract
+  that also shows upgradeable signals (an `initializer`, an `Initializable` /
+  `UUPSUpgradeable` base). An immutable is written by the constructor into the
+  implementation's bytecode, but a proxy delegatecalls into that implementation
+  and never runs its constructor in the proxy's context, so every proxy reads the
+  implementation's value (often zero) rather than its own.
+- `tx-gasprice-dependence`: `tx.gasprice` used in a comparison or branch that
+  gates logic. The sender chooses the gas price, and under EIP-1559 the effective
+  value is decoupled further, so any refund or reward computed from it is
+  gameable.
+
 ## Conventions
 
 Every family follows the established discipline: real detectors with golden
