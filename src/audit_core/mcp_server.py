@@ -848,6 +848,28 @@ async def review_planning(
 
 
 @mcp.tool()
+async def checklist(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 2 — Historical-findings checklist localised to the code.
+
+    Matches the offline findings corpus against the fingerprint and greps each
+    pattern's smell, producing a severity-ranked checklist of the specific sites
+    to inspect so nothing well-known is missed.
+    """
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.phases.p2_threat_modeling.findings_corpus import build_checklist
+
+    r, o = _resolve(repo, output_dir)
+    fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    data = build_checklist(fp, gather_sources(r))
+    return await _write_and_return(
+        o / "p2_threat_modeling" / "checklist.json", data, ctx)
+
+
+@mcp.tool()
 async def boundary_analysis(
     repo: str,
     output_dir: str | None = None,

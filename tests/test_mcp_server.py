@@ -73,6 +73,7 @@ def test_all_tools_registered() -> None:
         "read_only_reentrancy",
         "trust_boundaries", "threat_tooling", "spec_reconstruction",
         "review_planning",
+        "checklist",
         "boundary_analysis", "environment_audit", "threat_outputs",
         "vm_semantic_diff",
         "state_machine_analysis",

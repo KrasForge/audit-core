@@ -1564,6 +1564,27 @@ def _cmd_threat_tooling(args: argparse.Namespace) -> None:
     _emit(tm_path, out, markdown=getattr(args, "markdown", False))
 
 
+def _cmd_checklist(args: argparse.Namespace) -> None:
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.phases.p2_threat_modeling.findings_corpus import build_checklist
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    fingerprint = _load_json(
+        args.fingerprint,
+        output_dir / "p1_fingerprinting" / "fingerprint.json",
+        None,
+        "fingerprint.json",
+    )
+    data = build_checklist(fingerprint, gather_sources(repo))
+    out_path = output_dir / "p2_threat_modeling" / "checklist.json"
+    _emit(out_path, data, markdown=getattr(args, "markdown", False))
+
+
 def _cmd_review_planning(args: argparse.Namespace) -> None:
     from audit_core.phases.p2_threat_modeling.review_planning import (
         run_review_planning,
@@ -3744,6 +3765,24 @@ def main() -> None:
         help="Enable LLM-assisted threat hypothesis generation (requires LLM_BACKEND env var)",
     )
     p_tt.set_defaults(func=_cmd_threat_tooling)
+
+    # ── 2.2.1 checklist ───────────────────────────────────────────────
+    p_cl = sub.add_parser(
+        "checklist",
+        aliases=["cl"],
+        help="Phase 2 — historical-findings checklist → checklist.json",
+    )
+    p_cl.add_argument("repo", type=Path, help="Path to the target repository")
+    p_cl.add_argument("--fingerprint", type=Path, default=None)
+    p_cl.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_cl.add_argument(
+        "--markdown", action="store_true",
+        help="Also write a Markdown checklist alongside the JSON",
+    )
+    p_cl.set_defaults(func=_cmd_checklist)
 
     # ── 2.2 review-planning ───────────────────────────────────────────
     p_rp = sub.add_parser(
