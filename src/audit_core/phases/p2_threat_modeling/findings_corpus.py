@@ -116,3 +116,105 @@ def load_corpus() -> tuple[CorpusPattern, ...]:
                 seen.add(entry["id"])
                 patterns.append(_parse(entry))
     return tuple(sorted(patterns, key=lambda p: p.id))
+
+
+# -- matching against the fingerprint + smell greps --------------------------
+
+
+@dataclass(frozen=True)
+class CorpusSite:
+    """A concrete code site where a pattern's smell was found."""
+
+    file: str
+    line: int
+    snippet: str
+
+    def to_dict(self) -> dict:
+        return {"file": self.file, "line": self.line, "snippet": self.snippet}
+
+
+@dataclass(frozen=True)
+class CorpusMatch:
+    """A corpus pattern selected for a run, with where it was localised."""
+
+    pattern: CorpusPattern
+    reason: str      # fingerprint | smell | both
+    sites: tuple[CorpusSite, ...]
+
+    def to_dict(self) -> dict:
+        d = self.pattern.to_dict()
+        d["reason"] = self.reason
+        d["sites"] = [s.to_dict() for s in self.sites]
+        return d
+
+
+def _as_set(value: object) -> set[str]:
+    """Normalise a str or list fingerprint field to a lowercased string set."""
+    if isinstance(value, str):
+        return {value.lower()} if value else set()
+    if isinstance(value, list):
+        return {str(v).lower() for v in value if isinstance(v, (str, int))}
+    return set()
+
+
+def _fingerprint_axes(fingerprint: dict) -> tuple[set[str], set[str], set[str]]:
+    cats = (_as_set(fingerprint.get("category"))
+            | _as_set(fingerprint.get("categories"))
+            | _as_set(fingerprint.get("protocolType")))
+    ercs = (_as_set(fingerprint.get("ercsDetected"))
+            | _as_set(fingerprint.get("ercs"))
+            | _as_set(fingerprint.get("standards")))
+    unusual = (_as_set(fingerprint.get("unusualPatterns"))
+               | _as_set(fingerprint.get("patterns")))
+    return cats, ercs, unusual
+
+
+def _is_relevant(pattern: CorpusPattern, axes: tuple[set[str], set[str], set[str]]) -> bool:
+    cats, ercs, unusual = axes
+    cat = pattern.category.lower()
+    if any(cat in c or c in cat for c in cats):
+        return True
+    if pattern.erc and pattern.erc.lower() in ercs:
+        return True
+    if pattern.pattern.lower() in unusual or pattern.id.lower() in unusual:
+        return True
+    return False
+
+
+def _grep_smell(
+    smell: str, sources: list[tuple[str, str]], cap: int = 25,
+) -> tuple[CorpusSite, ...]:
+    try:
+        rx = re.compile(smell)
+    except re.error:
+        return ()
+    sites: list[CorpusSite] = []
+    for path, text in sources:
+        for i, line in enumerate(text.splitlines(), 1):
+            if rx.search(line):
+                sites.append(CorpusSite(path, i, line.strip()[:120]))
+                if len(sites) >= cap:
+                    return tuple(sites)
+    return tuple(sites)
+
+
+def match_corpus(
+    fingerprint: dict, sources: list[tuple[str, str]],
+) -> list[CorpusMatch]:
+    """Select corpus patterns for a run and localise their smells.
+
+    A pattern is selected when it is relevant to the fingerprint (its category,
+    ERC, or unusual-pattern axis) or when its smell greps to a concrete site, so
+    a known fingerprint pulls in the expected patterns while unrelated ones stay
+    out. Each match carries the sites its smell localised to.
+    """
+    axes = _fingerprint_axes(fingerprint)
+    matches: list[CorpusMatch] = []
+    for pattern in load_corpus():
+        relevant = _is_relevant(pattern, axes)
+        sites = _grep_smell(pattern.smell, sources)
+        if not relevant and not sites:
+            continue
+        reason = "both" if relevant and sites else ("fingerprint" if relevant else "smell")
+        matches.append(CorpusMatch(pattern, reason, sites))
+    return matches
