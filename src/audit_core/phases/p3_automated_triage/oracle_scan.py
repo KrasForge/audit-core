@@ -81,3 +81,40 @@ def find_stale_oracle(sources: list[tuple[str, str]]) -> list[OracleIssue]:
                 "price is used",
             ))
     return issues
+
+
+# -- spot-price manipulation -------------------------------------------------
+
+_SPOT_RE = re.compile(r"\.getReserves\s*\(")
+_TWAP_GUARD_RE = re.compile(
+    r"consult|twap|cumulativelast|price0cumulative|price1cumulative|observe|"
+    r"latestRoundData", re.IGNORECASE)
+_PRICE_NAME_RE = re.compile(r"price|rate|quote|value|worth", re.IGNORECASE)
+
+
+def find_spot_price(sources: list[tuple[str, str]]) -> list[OracleIssue]:
+    """Flag a price derived from live AMM reserves or pool balances, no TWAP."""
+    issues: list[OracleIssue] = []
+    for path, text in sources:
+        for name, body, line in _func_bodies(text):
+            if _TWAP_GUARD_RE.search(body):
+                continue
+            if _SPOT_RE.search(body):
+                issues.append(OracleIssue(
+                    "spot-price", path, line, f"function {name}",
+                    "price derived from live getReserves without a TWAP or external "
+                    "oracle; flash-loan manipulable",
+                ))
+            elif (_PRICE_NAME_RE.search(name) and body.count("balanceOf(") >= 2
+                  and "/" in body):
+                issues.append(OracleIssue(
+                    "spot-price", path, line, f"function {name}",
+                    "price derived from live pool balances without a TWAP or "
+                    "external oracle; flash-loan manipulable",
+                ))
+    return issues
+
+
+def find_oracle_issues(sources: list[tuple[str, str]]) -> list[OracleIssue]:
+    """Both oracle detectors combined."""
+    return find_stale_oracle(sources) + find_spot_price(sources)
