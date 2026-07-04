@@ -2437,6 +2437,15 @@ def _cmd_randomness_scan(args: argparse.Namespace) -> None:
     _fold_scan_into_static_analysis(args, scan_repo(repo), "randomness-scan")
 
 
+def _cmd_vault_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.vault_scan import scan_repo
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(args, scan_repo(repo), "vault-scan")
+
+
 def _cmd_token_scan(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.token_signature_scan import (
         scan_repo_tokens,
@@ -4523,6 +4532,18 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_rng.set_defaults(func=_cmd_randomness_scan)
+
+    # ── 3.1.15 vault-scan ────────────────────────────────────────────
+    p_vt = sub.add_parser(
+        "vault-scan",
+        help="Phase 3.1.15 — ERC4626 vault safety (inflation, rounding) → static-analysis.json",
+    )
+    p_vt.add_argument("repo", type=Path, help="Path to the target repository")
+    p_vt.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_vt.set_defaults(func=_cmd_vault_scan)
 
     # ── 3.1.5 token-scan ─────────────────────────────────────────────
     p_tk = sub.add_parser(
