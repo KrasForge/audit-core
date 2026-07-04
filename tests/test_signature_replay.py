@@ -59,7 +59,8 @@ def test_no_signature_function_quiet():
 
 
 def test_partial_flags_only_missing():
-    # has a nonce and deadline but no chainid anywhere
+    # has a nonce and deadline but no chainid anywhere; rec is also never
+    # compared, so the unchecked-ecrecover safety shape fires too
     src = """
     contract T {
         mapping(address => uint256) public nonces;
@@ -70,7 +71,7 @@ def test_partial_flags_only_missing():
         }
     }
     """
-    assert _shapes(src) == {"missing-chainid"}
+    assert _shapes(src) == {"missing-chainid", "unchecked-ecrecover"}
 
 
 def test_issue_to_dict_shape():
