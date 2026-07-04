@@ -23,6 +23,41 @@ field, an invalid severity, an uncompilable smell, or a duplicate id, so a bad
 corpus fails loudly rather than silently dropping patterns. The corpus is meant
 to grow: it gets more valuable with every distilled finding added.
 
+## Families
+
+The corpus spans the same bug classes as the detector portfolio, so a matched
+pattern points at the same code a dedicated pass would flag:
+
+- `oracle`: spot-price manipulation, stale answers, L2 sequencer uptime,
+  price-decimals mismatch, single-source feeds.
+- `token-integration`: fee-on-transfer, missing-return, rebasing, approve race,
+  ERC777 reentrancy, hardcoded decimals.
+- `signature`: missing chain id, missing nonce, ECDSA malleability, cached
+  domain separator, EIP-1271.
+- `defi-vault`: first-depositor inflation, share rounding, donation attack,
+  preview rounding direction.
+- `access-control`: unprotected initializer, tx.origin auth, reachable
+  selfdestruct, missing two-step ownership.
+- `proxy`: uninitialized implementation, arbitrary delegatecall, storage-layout
+  collision, unsafe upgrade authorisation.
+- `arithmetic`: unsafe downcast, unchecked block, divide-before-multiply,
+  precision loss, modulo bias.
+- `reentrancy`: ETH-send reentrancy, ERC721 hook, ERC777 hook.
+- `dos`: unbounded loop, push-payment, array-shift removal.
+- `mev`: missing slippage, deadline equal to block.timestamp, liquidation
+  ordering.
+- `low-level-calls`: unchecked call, unchecked send, arbitrary-target call,
+  return bomb.
+- `randomness`: block entropy, blockhash, timestamp modulo, block-number clock.
+- `governance`: live-balance voting, proposal double-execution, quorum
+  manipulation.
+- `cross-chain`: untrusted remote, blocking receive, message replay, decimals
+  mismatch.
+
+The families cover the full detector portfolio so each surfaces another bug class
+in the localised checklist; the set is grown toward the 60-to-100 distilled
+pattern range.
+
 ## Supported inputs
 
 - The run's `fingerprint.json` (category, ERCs detected, unusual patterns).

@@ -1,0 +1,44 @@
+[
+  {
+    "id": "oracle-l2-sequencer",
+    "category": "oracle",
+    "erc": "",
+    "pattern": "l2-sequencer",
+    "title": "L2 price feed used without a sequencer-uptime check",
+    "preconditions": [
+      "a price is read on an L2",
+      "the sequencer-uptime feed is not checked"
+    ],
+    "smell": "sequencer",
+    "severityPrior": "medium",
+    "example": "https://docs.chain.link/data-feeds/l2-sequencer-feeds"
+  },
+  {
+    "id": "oracle-decimals-mismatch",
+    "category": "oracle",
+    "erc": "",
+    "pattern": "price-decimals",
+    "title": "Feed decimals assumed rather than read",
+    "preconditions": [
+      "a price is used without reading feed.decimals()",
+      "feeds differ in decimals"
+    ],
+    "smell": "\\.decimals\\s*\\(\\s*\\)",
+    "severityPrior": "low",
+    "example": "https://docs.chain.link/data-feeds/api-reference"
+  },
+  {
+    "id": "oracle-single-source",
+    "category": "oracle",
+    "erc": "",
+    "pattern": "single-source",
+    "title": "Single price source with no fallback or TWAP",
+    "preconditions": [
+      "one feed provides the price",
+      "no fallback / TWAP if it is stale or wrong"
+    ],
+    "smell": "AggregatorV3Interface",
+    "severityPrior": "medium",
+    "example": "https://docs.chain.link/data-feeds"
+  }
+]

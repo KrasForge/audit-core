@@ -1,0 +1,44 @@
+[
+  {
+    "id": "sig-ecdsa-malleability",
+    "category": "signature",
+    "erc": "",
+    "pattern": "malleability",
+    "title": "ecrecover result unchecked or signature malleable",
+    "preconditions": [
+      "ecrecover output is not compared or zero-checked",
+      "s / v are not restricted"
+    ],
+    "smell": "ecrecover\\s*\\(",
+    "severityPrior": "medium",
+    "example": "https://swcregistry.io/docs/SWC-117"
+  },
+  {
+    "id": "sig-cached-domain-separator",
+    "category": "signature",
+    "erc": "EIP-712",
+    "pattern": "domain-separator",
+    "title": "Cached DOMAIN_SEPARATOR stale after a fork",
+    "preconditions": [
+      "DOMAIN_SEPARATOR is cached as immutable",
+      "it is not rebuilt when block.chainid changes"
+    ],
+    "smell": "DOMAIN_SEPARATOR",
+    "severityPrior": "medium",
+    "example": "https://eips.ethereum.org/EIPS/eip-2612"
+  },
+  {
+    "id": "sig-eip1271",
+    "category": "signature",
+    "erc": "EIP-1271",
+    "pattern": "eip1271",
+    "title": "EIP-1271 contract signatures not handled",
+    "preconditions": [
+      "signature checks assume an EOA signer",
+      "smart-contract wallets use isValidSignature"
+    ],
+    "smell": "isValidSignature\\s*\\(",
+    "severityPrior": "low",
+    "example": "https://eips.ethereum.org/EIPS/eip-1271"
+  }
+]
