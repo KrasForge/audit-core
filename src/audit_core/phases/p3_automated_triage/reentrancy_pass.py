@@ -122,12 +122,63 @@ def _functions(text: str) -> list[_Func]:
     return funcs
 
 
-def _writes_after_external_call(func: _Func, state_vars: set[str]) -> set[str]:
-    """State vars written after the first external call in a function body."""
+@dataclass(frozen=True)
+class GraphFacts:
+    """Call-graph facts distilled from graph-analysis.json."""
+
+    external_call_functions: frozenset[str]
+    value_transfer_functions: frozenset[str]
+    sinks: frozenset[str]
+
+
+def _short(name: str) -> str:
+    return name.split(".")[-1].split("(")[0].strip()
+
+
+def graph_facts_from_artefact(graph_analysis: dict) -> GraphFacts:
+    """Extract the external-call, value-transfer, and sink function sets.
+
+    Function names are reduced to their short form so they match source-derived
+    names regardless of contract qualification.
+    """
+    cg = graph_analysis.get("callGraph", {}) or {}
+    ext = {
+        _short(e.get("fromFunction", "")) for e in cg.get("externalCalls", []) or []
+        if e.get("fromFunction")
+    }
+    sinks = {
+        _short(s.get("function", "")) for s in cg.get("sinks", []) or []
+        if s.get("function")
+    }
+    vt: set[str] = set()
+    for c in cg.get("cycles", []) or []:
+        if c.get("involvesValueTransfer"):
+            vt.update(_short(n) for n in c.get("nodes", []) or [])
+    return GraphFacts(frozenset(ext), frozenset(vt), frozenset(sinks))
+
+
+def _makes_external_call(func: _Func, facts: GraphFacts | None) -> bool:
+    """Whether a function makes an external call, per the graph or the source."""
+    if facts is not None:
+        return _short(func.name) in facts.external_call_functions
+    return bool(_EXTERNAL_CALL_RE.search(func.body))
+
+
+def _writes_after_external_call(
+    func: _Func, state_vars: set[str], facts: GraphFacts | None,
+) -> set[str]:
+    """State vars written after the first external call in a function body.
+
+    When graph facts confirm the call but the source scan cannot pinpoint it, the
+    whole body is treated as after the call.
+    """
     call = _EXTERNAL_CALL_RE.search(func.body)
-    if not call:
+    if call:
+        tail = func.body[call.end():]
+    elif facts is not None and _short(func.name) in facts.external_call_functions:
+        tail = func.body
+    else:
         return set()
-    tail = func.body[call.end():]
     dirty: set[str] = set()
     for var in state_vars:
         if re.search(rf"\b{re.escape(var)}\b\s*(?:\[[^\]]*\])?\s*(?:=(?!=)|[-+*/]=)", tail):
@@ -139,8 +190,14 @@ def _is_view(func: _Func) -> bool:
     return "view" in func.mods or "pure" in func.mods
 
 
-def find_read_only_reentrancy(sources: list[tuple[str, str]]) -> list[ReentrancyFinding]:
-    """Flag view getters exposing state a sibling dirties after an external call."""
+def find_read_only_reentrancy(
+    sources: list[tuple[str, str]], facts: GraphFacts | None = None,
+) -> list[ReentrancyFinding]:
+    """Flag view getters exposing state a sibling dirties after an external call.
+
+    When *facts* is given, the external-call set comes from the call graph rather
+    than a source re-scan.
+    """
     findings: list[ReentrancyFinding] = []
     for path, text in sources:
         state_vars = _state_vars(text)
@@ -153,7 +210,7 @@ def find_read_only_reentrancy(sources: list[tuple[str, str]]) -> list[Reentrancy
         for f in funcs:
             if _is_view(f):
                 continue
-            for var in _writes_after_external_call(f, state_vars):
+            for var in _writes_after_external_call(f, state_vars, facts):
                 dirty.setdefault(var, f.name)
 
         for f in funcs:
@@ -189,13 +246,14 @@ def _writes(body: str, var: str) -> bool:
 
 
 def find_cross_function_reentrancy(
-    sources: list[tuple[str, str]],
+    sources: list[tuple[str, str]], facts: GraphFacts | None = None,
 ) -> list[ReentrancyFinding]:
     """Flag an external-call function sharing mutable state with an unguarded pair.
 
     When a reachable function makes an external call and writes a state var, and
     another reachable function also writes that var, an attacker can reenter the
-    second during the first's callback unless both share a reentrancy lock.
+    second during the first's callback unless both share a reentrancy lock. When
+    *facts* is given, the external-call set comes from the call graph.
     """
     findings: list[ReentrancyFinding] = []
     for path, text in sources:
@@ -207,7 +265,7 @@ def find_cross_function_reentrancy(
 
         seen: set[tuple[str, str, str]] = set()
         for a in reachable:
-            if not _EXTERNAL_CALL_RE.search(a.body):
+            if not _makes_external_call(a, facts):
                 continue
             a_writes = {v for v in state_vars if _writes(a.body, v)}
             for var in sorted(a_writes):
@@ -227,3 +285,11 @@ def find_cross_function_reentrancy(
                                 f"with {b.name} without a shared reentrancy lock"),
                     ))
     return findings
+
+
+def run_reentrancy_pass(
+    sources: list[tuple[str, str]], facts: GraphFacts | None = None,
+) -> list[ReentrancyFinding]:
+    """Run both reentrancy detectors, consuming graph facts when available."""
+    return (find_read_only_reentrancy(sources, facts)
+            + find_cross_function_reentrancy(sources, facts))
