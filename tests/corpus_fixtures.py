@@ -64,14 +64,29 @@ FIXTURES: dict[str, str] = {
     "xc-blocking-receive": "function _blockingLzReceive(uint16 c, bytes memory payload) internal {",
     "xc-message-replay": "usedNonces[nonce] = true;",
     "xc-decimals-mismatch": "uint8 sd = sharedDecimals();",
+    # token-integration depth
+    "token-approve-race": "token.approve(spender, amount);",
+    "token-erc777-reentrancy": "IERC777 t = IERC777(token);",
+    "token-hardcoded-decimals": "uint s = amount * 10 ** 18 / price;",
+    # oracle depth
+    "oracle-l2-sequencer": "(, int up,,,) = sequencerUptimeFeed.latestRoundData();",
+    "oracle-decimals-mismatch": "uint8 d = feed.decimals();",
+    "oracle-single-source": "AggregatorV3Interface feed = AggregatorV3Interface(f);",
+    # signature depth
+    "sig-ecdsa-malleability": "address signer = ecrecover(digest, v, r, s);",
+    "sig-cached-domain-separator": "bytes32 public immutable DOMAIN_SEPARATOR;",
+    "sig-eip1271": "bytes4 magic = IERC1271(signer).isValidSignature(hash, sig);",
+    # defi-vault depth
+    "vault-inflation-attack": "shares = assets * totalSupply() / totalAssets();",
+    "vault-preview-direction": "function previewMint(uint256 shares) public view returns (uint256) {",
 }
 
 # A representative fingerprint per category.
 CATEGORY_FINGERPRINTS: dict[str, dict] = {
     "defi-vault": {"category": "defi-vault", "ercsDetected": ["ERC4626"]},
-    "token-integration": {"ercsDetected": ["ERC20"]},
+    "token-integration": {"category": "token-integration", "ercsDetected": ["ERC20"]},
     "oracle": {"category": "oracle"},
-    "signature": {"ercsDetected": ["EIP-712"]},
+    "signature": {"category": "signature", "ercsDetected": ["EIP-712"]},
     "access-control": {"category": "access-control"},
     "proxy": {"category": "proxy"},
     "arithmetic": {"category": "arithmetic"},

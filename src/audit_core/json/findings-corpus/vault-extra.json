@@ -1,0 +1,30 @@
+[
+  {
+    "id": "vault-inflation-attack",
+    "category": "defi-vault",
+    "erc": "ERC4626",
+    "pattern": "inflation",
+    "title": "First-depositor inflation via direct donation",
+    "preconditions": [
+      "shares divide by totalAssets with no virtual offset",
+      "an attacker donates to inflate the price"
+    ],
+    "smell": "totalSupply\\(\\)\\s*/\\s*totalAssets",
+    "severityPrior": "high",
+    "example": "https://docs.openzeppelin.com/contracts/5.x/erc4626"
+  },
+  {
+    "id": "vault-preview-direction",
+    "category": "defi-vault",
+    "erc": "ERC4626",
+    "pattern": "preview-rounding",
+    "title": "Preview rounds the wrong direction",
+    "preconditions": [
+      "previewMint / previewWithdraw round down",
+      "ERC4626 requires rounding in the vault's favour"
+    ],
+    "smell": "previewMint\\s*\\(|previewWithdraw\\s*\\(",
+    "severityPrior": "medium",
+    "example": "https://eips.ethereum.org/EIPS/eip-4626"
+  }
+]

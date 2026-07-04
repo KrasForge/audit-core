@@ -1,0 +1,44 @@
+[
+  {
+    "id": "token-approve-race",
+    "category": "token-integration",
+    "erc": "ERC20",
+    "pattern": "approve-race",
+    "title": "Raw approve is front-runnable and reverts on some tokens",
+    "preconditions": [
+      "a non-zero approve is not reset to zero first",
+      "USDT reverts and the allowance can be raced"
+    ],
+    "smell": "\\.approve\\s*\\(",
+    "severityPrior": "medium",
+    "example": "https://github.com/d-xo/weird-erc20#approval-race-protections"
+  },
+  {
+    "id": "token-erc777-reentrancy",
+    "category": "token-integration",
+    "erc": "ERC777",
+    "pattern": "erc777",
+    "title": "ERC777-compatible token can reenter on transfer",
+    "preconditions": [
+      "the token has receiver hooks",
+      "state is exposed during the transfer"
+    ],
+    "smell": "IERC777\\b|ERC777\\b",
+    "severityPrior": "medium",
+    "example": "https://github.com/d-xo/weird-erc20#erc-777"
+  },
+  {
+    "id": "token-hardcoded-decimals",
+    "category": "token-integration",
+    "erc": "ERC20",
+    "pattern": "decimals",
+    "title": "Token math hardcodes 18 decimals",
+    "preconditions": [
+      "amounts are scaled by 10 ** 18",
+      "USDC and others use different decimals"
+    ],
+    "smell": "10\\s*\\*\\*\\s*18",
+    "severityPrior": "low",
+    "example": "https://github.com/d-xo/weird-erc20#low-decimals"
+  }
+]
