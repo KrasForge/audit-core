@@ -21,13 +21,26 @@ _CONSUMED_RE = re.compile(
 _LINE_COMMENT_RE = re.compile(r"//.*$")
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 _CREDIT_RE = re.compile(r"\+=\s*\w")
+# Raw ERC20 approve (not the SafeERC20 wrappers, which contain no ".approve").
+_APPROVE_RE = re.compile(r"\.approve\s*\(")
+_SAFE_APPROVE_RE = re.compile(
+    r"safeApprove|forceApprove|safeIncreaseAllowance|safeDecreaseAllowance")
+_ZERO_APPROVE_RE = re.compile(r"\.approve\s*\([^;]*,\s*0\s*\)")
+# ERC777 receiver hooks / the ERC1820 registry that powers them.
+_ERC777_RE = re.compile(
+    r"\btokensReceived\b|\btokensToSend\b|\bIERC777\b|\bERC777\b|ERC1820")
+# A hardcoded 18- or 6-decimal scale.
+_DECIMALS_SCALE_RE = re.compile(
+    r"\b1e18\b|\b1e6\b|10\s*\*\*\s*18\b|10\s*\*\*\s*6\b")
+_TOKEN_OP_RE = re.compile(r"\btransferFrom\s*\(|\btransfer\s*\(|\bbalanceOf\s*\(")
 
 
 @dataclass(frozen=True)
 class TokenIssue:
     """An unsafe token assumption."""
 
-    shape: str      # unchecked-transfer | fee-on-transfer
+    shape: str      # unchecked-transfer | fee-on-transfer | unsafe-approve
+    #                 | erc777-reentrancy | hardcoded-decimals
     file: str
     line: int
     snippet: str
@@ -85,7 +98,40 @@ def find_token_issues(sources: list[tuple[str, str]]) -> list[TokenIssue]:
                 "fails silently, use SafeERC20",
             ))
 
-        # 2. Fee-on-transfer / rebasing: credit the stated amount without
+        # 2. Raw approve (per line): missing-return silent failure, USDT's
+        #    non-zero-to-non-zero revert, and the approval front-running race.
+        for i, raw in enumerate(text.splitlines(), 1):
+            line = _strip_comment(raw)
+            if (not _APPROVE_RE.search(line) or _SAFE_APPROVE_RE.search(line)
+                    or _ZERO_APPROVE_RE.search(line)):
+                continue
+            issues.append(TokenIssue(
+                "unsafe-approve", path, i, line.strip()[:120],
+                "raw approve to a non-zero amount; missing-return tokens fail "
+                "silently, USDT reverts on a non-zero-to-non-zero approve, and the "
+                "allowance can be front-run; use forceApprove or safeIncreaseAllowance",
+            ))
+
+        # 3. ERC777 receiver hooks: transfers can reenter via tokensReceived.
+        hook = _ERC777_RE.search(text)
+        if hook:
+            issues.append(TokenIssue(
+                "erc777-reentrancy", path, _line_of(text, hook.start()),
+                hook.group(0), "ERC777 receiver hooks (tokensReceived/tokensToSend) "
+                "run during a transfer and can reenter; guard state changes and treat "
+                "ERC777-compatible tokens as a reentrancy vector",
+            ))
+
+        # 4. Hardcoded decimals: token math that assumes 18 (or 6) decimals.
+        for name, body, line_no in _func_bodies(text):
+            if _TOKEN_OP_RE.search(body) and _DECIMALS_SCALE_RE.search(body):
+                issues.append(TokenIssue(
+                    "hardcoded-decimals", path, line_no, f"function {name}",
+                    "moves tokens while hardcoding an 18- or 6-decimal scale; a token "
+                    "with different decimals (USDC is 6) skews the math, read decimals()",
+                ))
+
+        # 5. Fee-on-transfer / rebasing: credit the stated amount without
         #    measuring the received balance delta.
         for name, body, line_no in _func_bodies(text):
             if ("transferFrom(" in body and "balanceOf(" not in body
@@ -96,3 +142,7 @@ def find_token_issues(sources: list[tuple[str, str]]) -> list[TokenIssue]:
                     "balanceOf before/after; fee-on-transfer or rebasing tokens skew it",
                 ))
     return issues
+
+
+def _line_of(text: str, pos: int) -> int:
+    return text.count("\n", 0, pos) + 1
