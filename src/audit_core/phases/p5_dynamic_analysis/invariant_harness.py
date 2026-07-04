@@ -342,3 +342,105 @@ def fold_into_test_workspace(existing: dict | None, manifest: dict) -> dict:
     harnesses.extend(manifest["generatedFiles"])
     data["invariantHarnesses"] = harnesses
     return data
+
+
+# -- artefact extraction + orchestration -------------------------------------
+
+_SRC_FUNC_RE = re.compile(r"function\s+(\w+)\s*\(([^)]*)\)([^{;]*)", re.DOTALL)
+_DECL_RE = re.compile(
+    r"\b(?:abstract\s+contract|contract|library|interface)\s+(\w+)")
+_INV_CATEGORIES = ("accounting", "authorization", "lifecycle", "economic")
+
+
+def extract_entry_points(source_text: str) -> list[EntryPoint]:
+    """Extract external/public functions of a contract as entry points."""
+    eps: list[EntryPoint] = []
+    for m in _SRC_FUNC_RE.finditer(source_text):
+        name, params, mods = m.group(1), m.group(2), m.group(3)
+        if "external" not in mods and "public" not in mods:
+            continue
+        if "view" in mods:
+            mut = "view"
+        elif "pure" in mods:
+            mut = "pure"
+        elif "payable" in mods:
+            mut = "payable"
+        else:
+            mut = "nonpayable"
+        types = tuple(
+            p.strip().split()[0] for p in params.split(",") if p.strip()
+        )
+        eps.append(EntryPoint(name, types, mut))
+    return eps
+
+
+def _primary_contract(source_text: str, fallback: str) -> str:
+    m = _DECL_RE.search(source_text)
+    return m.group(1) if m else fallback
+
+
+def invariants_from_artefacts(data: dict) -> list[Invariant]:
+    """Map an invariants.json artefact to :class:`Invariant` objects."""
+    invs: list[Invariant] = []
+    buckets = list(_INV_CATEGORIES) + ["invariants"]
+    for cat in buckets:
+        for i, entry in enumerate(data.get(cat) or []):
+            if isinstance(entry, str):
+                invs.append(Invariant(f"{cat}_{i}", "", entry))
+            elif isinstance(entry, dict):
+                ident = (entry.get("id") or entry.get("name")
+                         or entry.get("property") or f"{cat}_{i}")
+                expr = (entry.get("expression") or entry.get("solidity")
+                        or entry.get("check") or "")
+                desc = (entry.get("description") or entry.get("property")
+                        or entry.get("statement") or "")
+                invs.append(Invariant(str(ident), str(expr), str(desc)))
+    return invs
+
+
+def generate_from_repo(
+    repo: Path,
+    sources: list[tuple[str, str]],
+    invariants_data: dict | None = None,
+    target_name: str | None = None,
+) -> dict:
+    """Pick a target, extract its entry points and invariants, write the suite.
+
+    The target is the named contract if given, else the source with the most
+    state-changing entry points. Returns the write manifest, or an empty manifest
+    when no suitable target is found.
+    """
+    best: tuple[str, str, list[EntryPoint]] | None = None
+    best_count = -1
+    for path, text in sources:
+        eps = extract_entry_points(text)
+        contract = _primary_contract(text, Path(path).stem)
+        if target_name and contract != target_name:
+            continue
+        state_changing = sum(
+            1 for e in eps if e.mutability not in ("view", "pure"))
+        if state_changing > best_count:
+            best_count, best = state_changing, (path, text, eps)
+
+    if best is None or best_count <= 0:
+        return {"contract": "", "functions": [], "invariants": [],
+                "generatedFiles": [], "scaffoldPath": "", "status": "no-target"}
+
+    path, text, eps = best
+    contract = _primary_contract(text, Path(path).stem)
+    invariants = invariants_from_artefacts(invariants_data or {})
+    return write_harness(repo, contract, path, eps, invariants)
+
+
+def fold_into_test_results(existing: dict | None, result: dict) -> dict:
+    """Append a run's testRuns and violations to a test-results.json dict."""
+    from audit_core.models import DynamicAnalysisResults
+
+    data = dict(existing) if existing else DynamicAnalysisResults().to_dict()
+    runs = list(data.get("testRuns") or [])
+    runs.extend(result.get("testRuns") or [])
+    data["testRuns"] = runs
+    viols = list(data.get("violations") or [])
+    viols.extend(result.get("violations") or [])
+    data["violations"] = viols
+    return data

@@ -1708,6 +1708,47 @@ async def test_workspace(
 
 
 @mcp.tool()
+async def gen_invariants(
+    repo: str,
+    output_dir: str | None = None,
+    target: str | None = None,
+    run_forge: bool = False,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 5B — Generate a runnable Foundry invariant suite for the protocol.
+
+    Writes Handler.sol and Invariants.t.sol under test/audit-core/ and records
+    them in test-workspace.json. With run_forge, runs the suite and folds any
+    violations into test-results.json.
+    """
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
+        fold_into_test_results,
+        fold_into_test_workspace,
+        generate_from_repo,
+        run_invariants,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p5 = o / "p5_dynamic_analysis"
+    inv = _upstream(o, "p2_threat_modeling", "invariants.json")
+    manifest = generate_from_repo(r, gather_sources(r), inv, target)
+
+    tw_path = p5 / "test-workspace.json"
+    existing_tw = _upstream(o, "p5_dynamic_analysis", "test-workspace.json")
+    tw = fold_into_test_workspace(existing_tw or None, manifest)
+    await _write_and_return(tw_path, tw, ctx)
+
+    if run_forge:
+        result = run_invariants(r, skip_tools=skip_tools)
+        existing_tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
+        tr = fold_into_test_results(existing_tr or None, result)
+        return await _write_and_return(p5 / "test-results.json", tr, ctx)
+    return manifest
+
+
+@mcp.tool()
 async def test_results(
     repo: str,
     output_dir: str | None = None,
