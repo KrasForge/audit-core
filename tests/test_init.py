@@ -80,6 +80,7 @@ _TEMPLATE_MODEL_MAP: dict[tuple[str, str], type] = {
 # Templates without a backing model (human-populated P4C, schemaless P3 cov)
 _NO_MODEL = {
     ("p1_fingerprinting", "fork-delta.json"),
+    ("p2_threat_modeling", "checklist.json"),
     ("p3_automated_triage", "coverage-analysis.json"),
     ("p4_manual_review", "findings.json"),
     ("p4_manual_review", "suspicious-sites.json"),
