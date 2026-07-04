@@ -243,6 +243,29 @@ async def value_flow_scan(
 
 
 @mcp.tool()
+async def fork_delta(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 1 — Identify forks of canonical upstreams and diff the delta.
+
+    Emits a prioritised review queue of the modified hunks, since most findings
+    in a fork live in the modifications rather than the audited-to-death base.
+    """
+    from audit_core.phases.p1_fingerprinting.fork_delta import (
+        boost_files_from_artefacts,
+        gather_sources,
+        run_fork_delta,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p1 = o / "p1_fingerprinting"
+    artefact = run_fork_delta(gather_sources(r), boost_files_from_artefacts(o))
+    return await _write_and_return(p1 / "fork-delta.json", artefact, ctx)
+
+
+@mcp.tool()
 async def dependency_scan(
     repo: str,
     output_dir: str | None = None,

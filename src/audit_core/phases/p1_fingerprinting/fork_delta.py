@@ -576,3 +576,60 @@ def run_fork_delta(
 
     scored_all.sort(key=lambda s: (-s.score, s.hunk.file, s.hunk.start_line))
     return {"forks": forks, "reviewOrder": review_order(scored_all)}
+
+
+_SKIP_DIRS = {"lib", "node_modules", "out", ".git", "test", "tests", "mocks"}
+
+
+def gather_sources(repo: Path) -> list[tuple[str, str]]:
+    """Read the in-scope Solidity sources of a repo as ``(relpath, text)``.
+
+    Scans ``src/`` and ``contracts/`` and skips vendored libraries and test
+    directories, so the analysis matches the audited code rather than the
+    upstream libraries it depends on.
+    """
+    out: list[tuple[str, str]] = []
+    for d in ("src", "contracts"):
+        base = repo / d
+        if not base.is_dir():
+            continue
+        for p in sorted(base.rglob("*.sol")):
+            if _SKIP_DIRS & set(p.parts):
+                continue
+            try:
+                out.append((str(p.relative_to(repo)), p.read_text(errors="replace")))
+            except OSError:
+                continue
+    return out
+
+
+def _collect_sol_strings(node: object, out: set[str]) -> None:
+    if isinstance(node, str):
+        if node.endswith(".sol"):
+            out.add(node)
+    elif isinstance(node, dict):
+        for v in node.values():
+            _collect_sol_strings(v, out)
+    elif isinstance(node, list):
+        for v in node:
+            _collect_sol_strings(v, out)
+
+
+def boost_files_from_artefacts(output_dir: Path) -> frozenset[str]:
+    """Files the value-flow / actors artefacts flag as value-moving or privileged.
+
+    Best-effort and shape-agnostic: any ``.sol`` path anywhere in those artefacts
+    nudges its hunks up the review order, so a change in a value-moving file
+    outranks an equally-shaped change elsewhere.
+    """
+    files: set[str] = set()
+    for name in ("value-flow.json", "actors.json"):
+        path = output_dir / "p1_fingerprinting" / name
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        _collect_sol_strings(data, files)
+    return frozenset(files)
