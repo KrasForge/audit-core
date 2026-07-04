@@ -62,6 +62,7 @@ def test_all_tools_registered() -> None:
         "value_flow_scan", "dependency_scan", "test_scan", "doc_recon",
         "metadata_fingerprint", "selector_fingerprint", "abi_fingerprint",
         "structural_fingerprint", "similarity_fingerprint",
+        "fork_delta",
         "fingerprinting_questions",
         "forge_coverage", "hardhat_coverage",
         "source_level_arch_viz", "storage_layout_viz", "storage_layout_diff",

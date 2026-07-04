@@ -534,6 +534,30 @@ def _cmd_value_flow_scan(args: argparse.Namespace) -> None:
     _emit(out_path, vf.to_dict(), markdown=getattr(args, "markdown", False))
 
 
+def _cmd_fork_delta(args: argparse.Namespace) -> None:
+    from audit_core.phases.p1_fingerprinting.fork_delta import (
+        boost_files_from_artefacts,
+        gather_sources,
+        run_fork_delta,
+    )
+
+    repo = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+
+    output_dir = args.output_dir
+    if output_dir is None:
+        output_dir = repo / DEFAULT_OUTPUT_DIR
+    output_dir = output_dir.resolve()
+
+    sources = gather_sources(repo)
+    boost = boost_files_from_artefacts(output_dir)
+    artefact = run_fork_delta(sources, boost)
+
+    out_path = output_dir / "p1_fingerprinting" / "fork-delta.json"
+    _emit(out_path, artefact, markdown=getattr(args, "markdown", False))
+
+
 def _cmd_dependency_scan(args: argparse.Namespace) -> None:
     from audit_core.phases.p1_fingerprinting.dependency_scan import (
         run_dependency_scan,
@@ -3257,6 +3281,19 @@ def main() -> None:
         help="Skip external tools (slither call-graph)",
     )
     p_vf.set_defaults(func=_cmd_value_flow_scan)
+
+    # ── 1.3.6 fork-delta ────────────────────────────────────────────────
+    p_fd = sub.add_parser(
+        "fork-delta",
+        aliases=["fd"],
+        help="Phase 1 — diff forks against canonical upstreams → fork-delta.json",
+    )
+    p_fd.add_argument("repo", type=Path, help="Path to the target repository")
+    p_fd.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_fd.set_defaults(func=_cmd_fork_delta)
 
     # ── 1.2.4 dependency-scan ──────────────────────────────────────────
     p_ds = sub.add_parser(
