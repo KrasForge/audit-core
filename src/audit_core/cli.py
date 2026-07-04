@@ -2635,6 +2635,21 @@ def _cmd_scan_all(args: argparse.Namespace) -> None:
     _emit(sa_path, fold_into_static_analysis(existing, scan_repo(repo)))
 
 
+def _cmd_detector_benchmark(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.detector_benchmark import (
+        format_report,
+        run_benchmark,
+    )
+
+    result = run_benchmark()
+    print(format_report(result))
+    if args.output_dir:
+        out = args.output_dir.resolve() / "detector-benchmark.json"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(result.to_dict(), indent=2))
+        print(f"\nwrote {out}")
+
+
 def _cmd_token_scan(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.token_signature_scan import (
         scan_repo_tokens,
@@ -4961,6 +4976,17 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_ch.set_defaults(func=_cmd_context_hazard_scan)
+
+    # ── 3.4 detector-benchmark ───────────────────────────────────────
+    p_db = sub.add_parser(
+        "detector-benchmark",
+        help="Phase 3.4 — precision / recall of every source-level detector over the labeled corpus",
+    )
+    p_db.add_argument(
+        "--output-dir", type=Path, default=None,
+        help="Write detector-benchmark.json to this directory",
+    )
+    p_db.set_defaults(func=_cmd_detector_benchmark)
 
     # ── 3.1.5 token-scan ─────────────────────────────────────────────
     p_tk = sub.add_parser(
