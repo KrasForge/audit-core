@@ -2536,6 +2536,28 @@ def _cmd_encoding_scan(args: argparse.Namespace) -> None:
     _fold_scan_into_static_analysis(args, scan_repo(repo), "encoding-scan")
 
 
+def _cmd_scan_all(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.scan_all import (
+        fold_into_static_analysis,
+        scan_repo,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    sa_path = output_dir / "p3_automated_triage" / "static-analysis.json"
+    existing: dict | None = None
+    if sa_path.is_file():
+        try:
+            existing = json.loads(sa_path.read_text())
+        except (json.JSONDecodeError, OSError):
+            existing = None
+    _emit(sa_path, fold_into_static_analysis(existing, scan_repo(repo)))
+
+
 def _cmd_token_scan(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.token_signature_scan import (
         scan_repo_tokens,
@@ -4754,6 +4776,18 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_en.set_defaults(func=_cmd_encoding_scan)
+
+    # ── 3.1.26 scan-all ──────────────────────────────────────────────
+    p_all = sub.add_parser(
+        "scan-all",
+        help="Phase 3.1.26 — run every source-level detector pass → static-analysis.json",
+    )
+    p_all.add_argument("repo", type=Path, help="Path to the target repository")
+    p_all.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_all.set_defaults(func=_cmd_scan_all)
 
     # ── 3.1.5 token-scan ─────────────────────────────────────────────
     p_tk = sub.add_parser(
