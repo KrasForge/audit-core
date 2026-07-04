@@ -136,3 +136,50 @@ def find_access_issues(sources: list[tuple[str, str]]) -> list[AccessIssue]:
                         "unprotected-setter", path, f.line, f"function {f.name}",
                         f"writes privileged state ({var}) with no caller check"))
     return issues
+
+
+# -- static-analysis output --------------------------------------------------
+
+from dataclasses import asdict  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+from audit_core.models import (  # noqa: E402
+    StaticAnalysis,
+    StaticAnalysisFinding,
+    StaticAnalysisRun,
+)
+
+_DASP = "DASP-2 Access Control"
+_META = {
+    "unprotected-initializer": ("high", "medium"),
+    "tx-origin-auth": ("medium", "high"),
+    "unprotected-setter": ("high", "medium"),
+}
+
+
+def scan_findings(sources: list[tuple[str, str]]) -> list[StaticAnalysisFinding]:
+    out: list[StaticAnalysisFinding] = []
+    for issue in find_access_issues(sources):
+        sev, conf = _META.get(issue.shape, ("medium", "medium"))
+        out.append(StaticAnalysisFinding(
+            detector=issue.shape, severity=sev, file=issue.file, line=issue.line,
+            description=f"[{_DASP}] {issue.rationale}", confidence=conf))
+    return out
+
+
+def scan_repo(repo: Path) -> list[StaticAnalysisFinding]:
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+
+    return scan_findings(gather_sources(Path(repo)))
+
+
+def fold_into_static_analysis(
+    existing: dict | None, findings: list[StaticAnalysisFinding],
+) -> dict:
+    data = dict(existing) if existing else StaticAnalysis().to_dict()
+    runs = list(data.get("runs") or [])
+    runs.append(asdict(StaticAnalysisRun(
+        tool="access-scan", command="audit-core access-scan",
+        pathFilters=[], findings=findings)))
+    data["runs"] = runs
+    return data

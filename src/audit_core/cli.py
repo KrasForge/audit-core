@@ -2383,6 +2383,15 @@ def _cmd_arithmetic_scan(args: argparse.Namespace) -> None:
     _fold_scan_into_static_analysis(args, scan_repo(repo), "arithmetic-scan")
 
 
+def _cmd_access_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.access_scan import scan_repo
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(args, scan_repo(repo), "access-scan")
+
+
 def _cmd_token_scan(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.token_signature_scan import (
         scan_repo_tokens,
@@ -4397,6 +4406,18 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_ar.set_defaults(func=_cmd_arithmetic_scan)
+
+    # ── 3.1.9 access-scan ────────────────────────────────────────────
+    p_ac = sub.add_parser(
+        "access-scan",
+        help="Phase 3.1.9 — access control / privilege → static-analysis.json",
+    )
+    p_ac.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ac.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ac.set_defaults(func=_cmd_access_scan)
 
     # ── 3.1.5 token-scan ─────────────────────────────────────────────
     p_tk = sub.add_parser(
