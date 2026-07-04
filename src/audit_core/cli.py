@@ -2410,6 +2410,15 @@ def _cmd_dos_scan(args: argparse.Namespace) -> None:
     _fold_scan_into_static_analysis(args, scan_repo(repo), "dos-scan")
 
 
+def _cmd_mev_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.mev_scan import scan_repo
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(args, scan_repo(repo), "mev-scan")
+
+
 def _cmd_token_scan(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.token_signature_scan import (
         scan_repo_tokens,
@@ -4460,6 +4469,18 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_ds.set_defaults(func=_cmd_dos_scan)
+
+    # ── 3.1.12 mev-scan ──────────────────────────────────────────────
+    p_mv = sub.add_parser(
+        "mev-scan",
+        help="Phase 3.1.12 — MEV / ordering (slippage, deadline) → static-analysis.json",
+    )
+    p_mv.add_argument("repo", type=Path, help="Path to the target repository")
+    p_mv.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_mv.set_defaults(func=_cmd_mev_scan)
 
     # ── 3.1.5 token-scan ─────────────────────────────────────────────
     p_tk = sub.add_parser(
