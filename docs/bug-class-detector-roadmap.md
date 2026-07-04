@@ -1,0 +1,106 @@
+# Bug-class Detector Expansion Roadmap
+
+A portfolio of themed detector families that widen the range of bugs the audit
+pipeline can find. Each family is offline-first (no paid APIs, no new hard
+dependencies) and composes with the existing 10-phase pipeline: most are
+source-level Phase 3 passes that fold findings into `static-analysis.json` with a
+DASP tag and confidence, exactly like the rounding, reentrancy, and token passes.
+A few extend an existing pass, the historical-findings corpus, or the invariant
+harness.
+
+The goal is bug diversity: cover the high-frequency contest and audit bug classes
+that no dedicated offline detector reaches today.
+
+## A. Oracle and price manipulation
+
+Stale Chainlink answers (no `updatedAt` / `answeredInRound` / min-answer / L2
+sequencer-uptime checks), spot prices derived from AMM reserves or `balanceOf`,
+single-source feeds with no TWAP, and price-decimals mismatches.
+
+## B. Arithmetic and precision safety
+
+Unsafe downcasting and truncation (`uint256` to `uint128`/`uint64`), decimals
+scaling mismatches across tokens, signed/unsigned confusion, arithmetic inside
+`unchecked` blocks, and off-by-one bound errors. Complements the rounding pass.
+
+## C. Access control and privilege
+
+Unprotected `initialize()` (no `initializer` modifier), privileged setters with
+no caller check, `tx.origin` authorisation, missing two-step ownership transfer,
+and functions that are more visible than their role warrants.
+
+## D. Upgradeability and proxy safety
+
+Missing `_disableInitializers` or a constructor in an upgradeable contract, a
+missing storage gap or a storage-layout collision, `delegatecall` to an arbitrary
+target, reinitialization, and `selfdestruct` in an implementation.
+
+## E. Denial of service and griefing
+
+Unbounded loops over a user-growable array, transfers or external calls inside a
+loop (push-payment DoS), array-shift removal DoS, gas griefing, and a revert path
+that bricks a shared flow.
+
+## F. MEV and ordering
+
+Missing slippage protection (`amountOutMin == 0`), a deadline equal to
+`block.timestamp` or absent, sandwichable operations without a minimum-out, and
+unprotected liquidation ordering.
+
+## G. Weird-ERC20 full matrix
+
+Rebasing, double-entrypoint (proxied) tokens, blocklists, ERC777 reentrant hooks,
+low and high decimals, silent-failing transfers, revert-on-zero-transfer,
+upgradeable tokens, and the approve race. Extends the token-assumption pass.
+
+## H. Signature safety beyond replay
+
+ECDSA malleability (`ecrecover` result not zero-checked, `s`/`v` not restricted),
+permit front-running, EIP-1271 handling, and domain-separator rebuild on a fork.
+Extends the signature-replay pass.
+
+## I. Low-level call safety
+
+Unchecked `.call` return values, return-data-size assumptions (return bombs), the
+63/64 gas-forwarding rule, and raw calls to a user-controlled target.
+
+## J. Randomness and time dependence
+
+`block.timestamp` / `blockhash` / `block.prevrandao` used for randomness,
+timestamp-gated critical logic, and block number used as a clock.
+
+## K. ERC4626 vault suite
+
+Donation and inflation attacks, deposit/withdraw asymmetry, hook reentrancy,
+fee-on-transfer tokens in the deposit path, and preview/convert rounding
+direction. Vault-specific, complements the rounding and reentrancy passes.
+
+## L. Governance and flash-loan
+
+Voting power read from live `balanceOf` rather than a snapshot, missing timelock
+on privileged operations, proposal double-execution, and quorum manipulation.
+
+## M. Cross-chain, bridge, and LayerZero OFT
+
+Message replay / missing nonce tracking, trusted-remote or peer misconfiguration,
+source-to-destination decimals mismatch, and unhandled failed messages that
+strand funds.
+
+## N. Historical-findings corpus expansion
+
+Grow the corpus toward 60-100 distilled patterns across all the families above,
+so each new pattern surfaces another bug class in the localised checklist.
+
+## O. Invariant library
+
+Protocol-type invariant templates (ERC20 supply conservation, ERC4626 share
+monotonicity, AMM constant-product, lending health factor) so `gen-invariants`
+emits real assertions instead of stubs, catching accounting bugs under the
+fuzzer.
+
+## Conventions
+
+Every family follows the established discipline: real detectors with golden
+good/bad fixtures, findings folded into the triage flow with a DASP tag and
+confidence, a standalone CLI command and MCP tool, and a feature doc. The full
+test suite stays green on each change.
