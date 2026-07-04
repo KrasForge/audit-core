@@ -1,0 +1,154 @@
+"""Phase 3 - ERC4626 vault-safety pass.
+
+Tokenised vaults have their own bug class. Two are cheap to flag from source: a
+custom share price (`totalSupply` over `totalAssets`) with no donation mitigation
+(the first depositor inflates the price by donating directly and steals later
+deposits), and a `previewMint` / `previewWithdraw` that rounds down when ERC4626
+requires rounding up (a caller mints or withdraws slightly cheaply, draining the
+vault over many calls). Scoped to ERC4626-like files, folds into triage.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+_VAULT_RE = re.compile(r"\bI?ERC4626\b")
+_CONVERT_RE = re.compile(r"convertTo(?:Shares|Assets)\s*\(")
+_TOTAL_ASSETS_RE = re.compile(r"totalAssets\s*\(")
+_FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
+
+# A share price built from totalSupply / totalAssets (raw division or mulDiv).
+_SHARE_MATH_RE = re.compile(
+    r"totalSupply\s*\(\s*\)[^;]*/[^;]*totalAssets\s*\(\s*\)"
+    r"|totalAssets\s*\(\s*\)[^;]*/[^;]*totalSupply\s*\(\s*\)"
+    r"|mulDiv\s*\([^;]*totalSupply[^;]*totalAssets"
+    r"|mulDiv\s*\([^;]*totalAssets[^;]*totalSupply")
+_MITIGATION_RE = re.compile(
+    r"_decimalsOffset|decimalsOffset|virtualShares|virtualAssets|deadShares|"
+    r"MINIMUM_LIQUIDITY|_mint\s*\(\s*address\s*\(\s*0|10\s*\*\*\s*_?[dD]ecimals")
+# Rounding up, which previewMint / previewWithdraw must do.
+_ROUND_UP_RE = re.compile(
+    r"mulDivUp|ceilDiv|Rounding\.Up|Rounding\.Ceil|\+\s*\w+\s*-\s*1|roundUp")
+
+
+@dataclass(frozen=True)
+class VaultIssue:
+    """An ERC4626 vault-safety exposure."""
+
+    shape: str      # inflation-attack | preview-rounding
+    file: str
+    line: int
+    snippet: str
+    rationale: str
+
+    def to_dict(self) -> dict:
+        return {
+            "shape": self.shape,
+            "file": self.file,
+            "line": self.line,
+            "snippet": self.snippet,
+            "rationale": self.rationale,
+        }
+
+
+def _line_of(text: str, pos: int) -> int:
+    return text.count("\n", 0, pos) + 1
+
+
+def _is_vault(text: str) -> bool:
+    return bool(_VAULT_RE.search(text)
+                or (_TOTAL_ASSETS_RE.search(text) and _CONVERT_RE.search(text)))
+
+
+def _func_bodies(text: str) -> list[tuple[str, str, int]]:
+    out: list[tuple[str, str, int]] = []
+    for m in _FUNC_RE.finditer(text):
+        brace = text.find("{", m.end())
+        semi = text.find(";", m.end())
+        if brace == -1 or (semi != -1 and semi < brace):
+            continue
+        depth, j = 0, brace
+        while j < len(text):
+            if text[j] == "{":
+                depth += 1
+            elif text[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        out.append((m.group(1), text[brace:j + 1], text.count("\n", 0, m.start()) + 1))
+    return out
+
+
+def find_vault_issues(sources: list[tuple[str, str]]) -> list[VaultIssue]:
+    """Flag inflation-attack share math and wrong preview rounding in vaults."""
+    issues: list[VaultIssue] = []
+    for path, text in sources:
+        if not _is_vault(text):
+            continue
+
+        share = _SHARE_MATH_RE.search(text)
+        if share and not _MITIGATION_RE.search(text):
+            issues.append(VaultIssue(
+                "inflation-attack", path, _line_of(text, share.start()),
+                share.group(0).strip()[:80], "share price computed from "
+                "totalSupply/totalAssets with no donation mitigation (virtual "
+                "shares, decimals offset, or a seeded dead deposit); the first "
+                "depositor can inflate the price and steal later deposits"))
+
+        for name, body, line in _func_bodies(text):
+            if name in ("previewMint", "previewWithdraw") and "/" in body \
+                    and not _ROUND_UP_RE.search(body):
+                issues.append(VaultIssue(
+                    "preview-rounding", path, line, f"function {name}",
+                    f"{name} divides without rounding up; ERC4626 requires "
+                    "mint/withdraw previews to round in the vault's favour, "
+                    "rounding down lets a caller mint or withdraw slightly cheaply"))
+    return issues
+
+
+# -- static-analysis output --------------------------------------------------
+
+from dataclasses import asdict  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+from audit_core.models import (  # noqa: E402
+    StaticAnalysis,
+    StaticAnalysisFinding,
+    StaticAnalysisRun,
+)
+
+_TAG = "erc4626-vault"
+_META = {
+    "inflation-attack": ("high", "medium"),
+    "preview-rounding": ("medium", "low"),
+}
+
+
+def scan_findings(sources: list[tuple[str, str]]) -> list[StaticAnalysisFinding]:
+    out: list[StaticAnalysisFinding] = []
+    for issue in find_vault_issues(sources):
+        sev, conf = _META.get(issue.shape, ("medium", "medium"))
+        out.append(StaticAnalysisFinding(
+            detector=issue.shape, severity=sev, file=issue.file, line=issue.line,
+            description=f"[{_TAG}] {issue.rationale}", confidence=conf))
+    return out
+
+
+def scan_repo(repo: Path) -> list[StaticAnalysisFinding]:
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+
+    return scan_findings(gather_sources(Path(repo)))
+
+
+def fold_into_static_analysis(
+    existing: dict | None, findings: list[StaticAnalysisFinding],
+) -> dict:
+    data = dict(existing) if existing else StaticAnalysis().to_dict()
+    runs = list(data.get("runs") or [])
+    runs.append(asdict(StaticAnalysisRun(
+        tool="vault-scan", command="audit-core vault-scan",
+        pathFilters=[], findings=findings)))
+    data["runs"] = runs
+    return data
