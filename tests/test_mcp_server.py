@@ -14,8 +14,6 @@ from audit_core.mcp_server import (
     _EXTERNAL_SERVERS,
     _resolve,
     _write_and_return,
-    check_external_server_env,
-    list_external_servers,
     mcp,
     read_artifact,
 )

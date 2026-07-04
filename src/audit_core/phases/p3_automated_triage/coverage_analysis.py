@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import asdict
 from pathlib import Path
 
 from audit_core.phases.p1_fingerprinting.forge_coverage import (

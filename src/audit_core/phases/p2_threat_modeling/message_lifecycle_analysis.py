@@ -6,7 +6,6 @@ from collections.abc import Callable
 from pathlib import Path
 
 from audit_core.models import (
-    ChannelDescriptor,
     EdgeCaseScenario,
     MessageLifecycleInput,
     MessageLifecycleReport,

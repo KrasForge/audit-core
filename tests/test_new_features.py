@@ -4,10 +4,8 @@ and graph centrality scoring."""
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
-import pytest
 
 # ── Feature 3: Storage Layout Diff ──────────────────────────────────────
 
@@ -396,7 +394,6 @@ class TestInvariantHarnessGeneration:
         assert "InvariantTest_Vault" in content
 
     def test_soroban_skips_harness_gen(self, tmp_path):
-        from audit_core.models import HandlerScaffold
         from audit_core.phases.p5_dynamic_analysis.semi_automated_testing import (
             run_invariant_harness_generation,
         )

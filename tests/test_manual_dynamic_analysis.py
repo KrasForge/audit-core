@@ -3,14 +3,11 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
-import pytest
 
 from audit_core.models import (
     DynamicAnalysisResults,
     ProvenProperty,
-    SuiteRun,
     Violation,
 )
 from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (

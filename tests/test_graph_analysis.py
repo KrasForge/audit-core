@@ -10,7 +10,6 @@ import pytest
 from audit_core.models import (
     CallGraphFacts,
     GraphAnalysis,
-    HookInventoryEntry,
     InheritanceGraphFacts,
     ReadOnlyReentrancyDirtyWindow,
     ReadOnlyReentrancyEntry,

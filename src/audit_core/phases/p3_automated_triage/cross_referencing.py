@@ -12,7 +12,6 @@ leads when a cross-reference matches.
 from __future__ import annotations
 
 import re
-from dataclasses import asdict
 from pathlib import Path
 
 from audit_core.models import (
@@ -100,7 +99,6 @@ def run_slither_printers(
       - ``unguarded_writes``: list of ``{"function", "file"}``
       - ``high_complexity``:  list of ``{"function", "file"}``
     """
-    from pathlib import Path as _P
 
     from audit_core.runner import run, which
     from audit_core.runner import save_raw as _save

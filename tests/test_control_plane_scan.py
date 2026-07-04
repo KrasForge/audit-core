@@ -535,7 +535,6 @@ contract Auth {
 
 
 def test_trust_boundary_ecrecover_no_zero_check():
-    from audit_core.models import Actor
     from audit_core.phases.p1_fingerprinting.control_plane_scan import _FileScanResult
 
     results = [
@@ -550,7 +549,6 @@ def test_trust_boundary_ecrecover_no_zero_check():
 
 
 def test_trust_boundary_ecrecover_with_zero_check():
-    from audit_core.models import Actor
     from audit_core.phases.p1_fingerprinting.control_plane_scan import _FileScanResult
 
     results = [

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from audit_core.models import EnvironmentAssumption, ExternalStateDependency, ThreatModel
+from audit_core.models import EnvironmentAssumption, ThreatModel
 from audit_core.phases.p2_threat_modeling.environment_audit import (
     _assumptions_from_actors,
     _assumptions_from_attack_surface,
