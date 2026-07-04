@@ -1,0 +1,102 @@
+"""Golden fixtures for the oracle answer-validation detectors (sixth wave AD)."""
+
+from __future__ import annotations
+
+from audit_core.phases.p3_automated_triage.oracle_guard_scan import (
+    find_oracle_guard_issues,
+)
+
+# Sequencer feed present, no min/max bound: only the bounds shape fires.
+BOUNDS_ONLY = """
+contract C {
+    AggregatorV3Interface feed;
+    AggregatorV2V3Interface sequencerUptimeFeed;
+    function price() external view returns (int256) {
+        (, int256 answer,,,) = feed.latestRoundData();
+        require(_sequencerOk(), "seq down");
+        return answer;
+    }
+    function _sequencerOk() internal view returns (bool) { return true; }
+}
+"""
+
+# min/max bound present, no sequencer feed: only the sequencer shape fires.
+SEQ_ONLY = """
+contract C {
+    AggregatorV3Interface feed;
+    int256 public minAnswer;
+    int256 public maxAnswer;
+    function price() external view returns (int256) {
+        (, int256 answer,,,) = feed.latestRoundData();
+        require(answer > minAnswer && answer < maxAnswer, "out of bounds");
+        return answer;
+    }
+}
+"""
+
+# Neither guard: both shapes fire.
+NEITHER = """
+contract C {
+    AggregatorV3Interface feed;
+    function price() external view returns (int256) {
+        (, int256 answer,,,) = feed.latestRoundData();
+        return answer;
+    }
+}
+"""
+
+# Both guards present: quiet.
+CLEAN = """
+contract C {
+    AggregatorV3Interface feed;
+    AggregatorV2V3Interface sequencerUptimeFeed;
+    int256 public minAnswer;
+    int256 public maxAnswer;
+    function price() external view returns (int256) {
+        (, int256 answer,,,) = feed.latestRoundData();
+        require(_sequencerOk(), "seq");
+        require(answer >= minAnswer && answer <= maxAnswer, "bounds");
+        return answer;
+    }
+    function _sequencerOk() internal view returns (bool) { return true; }
+}
+"""
+
+# No Chainlink read at all: quiet.
+NO_ORACLE = """
+contract C {
+    function f() external pure returns (uint256) {
+        return 1;
+    }
+}
+"""
+
+
+def _shapes(src: str) -> set[str]:
+    return {i.shape for i in find_oracle_guard_issues([("C.sol", src)])}
+
+
+def test_bounds_only():
+    assert _shapes(BOUNDS_ONLY) == {"unchecked-chainlink-bounds"}
+
+
+def test_sequencer_only():
+    assert _shapes(SEQ_ONLY) == {"missing-sequencer-uptime"}
+
+
+def test_neither_guard_flags_both():
+    assert _shapes(NEITHER) == {
+        "unchecked-chainlink-bounds", "missing-sequencer-uptime"}
+
+
+def test_both_guards_quiet():
+    assert _shapes(CLEAN) == set()
+
+
+def test_no_oracle_quiet():
+    assert _shapes(NO_ORACLE) == set()
+
+
+def test_read_site_line_reported():
+    issues = find_oracle_guard_issues([("C.sol", NEITHER)])
+    assert {i.line for i in issues} == {5}  # the latestRoundData line
