@@ -398,17 +398,45 @@ def invariants_from_artefacts(data: dict) -> list[Invariant]:
     return invs
 
 
+def _augment_with_library(
+    invariants: list[Invariant], source_text: str,
+) -> list[Invariant]:
+    """Append protocol-type library invariants not already present.
+
+    Deduplicated by both expression and id, so a library template that an
+    artefact already supplied is not emitted twice.
+    """
+    from audit_core.phases.p5_dynamic_analysis.invariant_library import (
+        library_invariants,
+    )
+
+    seen_expr = {i.expression.strip() for i in invariants if i.expression.strip()}
+    seen_ids = {i.id for i in invariants}
+    merged = list(invariants)
+    for inv in library_invariants(source_text):
+        if inv.expression.strip() in seen_expr or inv.id in seen_ids:
+            continue
+        seen_expr.add(inv.expression.strip())
+        seen_ids.add(inv.id)
+        merged.append(inv)
+    return merged
+
+
 def generate_from_repo(
     repo: Path,
     sources: list[tuple[str, str]],
     invariants_data: dict | None = None,
     target_name: str | None = None,
+    seed_library: bool = True,
 ) -> dict:
     """Pick a target, extract its entry points and invariants, write the suite.
 
     The target is the named contract if given, else the source with the most
-    state-changing entry points. Returns the write manifest, or an empty manifest
-    when no suitable target is found.
+    state-changing entry points. When *seed_library* is set, protocol-type
+    invariant templates (ERC20, ERC4626, AMM, lending) detected from the target's
+    source are appended to any artefact-supplied invariants, so the suite carries
+    real assertions even without an ``invariants.json``. Returns the write
+    manifest, or an empty manifest when no suitable target is found.
     """
     best: tuple[str, str, list[EntryPoint]] | None = None
     best_count = -1
@@ -429,6 +457,8 @@ def generate_from_repo(
     path, text, eps = best
     contract = _primary_contract(text, Path(path).stem)
     invariants = invariants_from_artefacts(invariants_data or {})
+    if seed_library:
+        invariants = _augment_with_library(invariants, text)
     return write_harness(repo, contract, path, eps, invariants)
 
 
