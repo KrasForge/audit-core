@@ -223,6 +223,43 @@ A leading byte-order mark is legitimate and not flagged, and ordinary non-ASCII
 text (an accented letter in a UI string) is left alone: only the specific
 dangerous code points match.
 
+## Sixth wave
+
+Two families drawn from a grep-verified audit of what the earlier waves, the
+corpus, the pattern-rule catalog and the tool wrappers do not touch (Tier A of
+that review): the classes that survived as genuinely uncovered, useful and
+detectable.
+
+### AD. Oracle answer validation
+
+The oracle pass already flags a stale feed and a spot-price read; these are the
+two validations it does not cover:
+
+- `unchecked-chainlink-bounds`: a Chainlink read (`latestRoundData`,
+  `latestAnswer`, `getRoundData`) whose answer is consumed with no `minAnswer` /
+  `maxAnswer` bound comparison anywhere in the file. A feed pinned to its
+  aggregator's circuit-breaker bound returns a wrong-but-not-stale price, so a
+  read that only checks staleness still trusts a bad value.
+- `missing-sequencer-uptime`: a Chainlink read with no sequencer-uptime feed
+  reference in the file. On an L2, a price consumed while the sequencer is down
+  (or within its grace period) is unreliable; this is reported at low confidence
+  because an L1-only deployment does not need the check.
+
+### AE. Smart-contract-account assumptions
+
+One root bug in two shapes: code that assumes the counterparty is an externally
+owned account and breaks when it is a contract.
+
+- `unsafe-erc721-transfer`: an NFT moved with `transferFrom` (an `IERC721(...)`
+  cast, or a call whose token-id argument is named as such) instead of
+  `safeTransferFrom`. The unsafe variant does not invoke the receiver hook, so an
+  NFT sent to a contract that cannot handle it is locked forever.
+- `missing-erc1271-support`: signature-based authorization that validates only
+  through `ecrecover`, with no `isValidSignature` / EIP-1271 path in the file.
+  `ecrecover` returns an EOA, so a smart-contract wallet (Safe, an
+  account-abstraction account) cannot authorize, and any flow gated on the
+  signature silently excludes them.
+
 ## Conventions
 
 Every family follows the established discipline: real detectors with golden
