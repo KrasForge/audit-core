@@ -2604,6 +2604,15 @@ def _cmd_identifier_scan(args: argparse.Namespace) -> None:
     _fold_scan_into_static_analysis(args, scan_repo(repo), "identifier-scan")
 
 
+def _cmd_context_hazard_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.context_hazard_scan import scan_repo
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(args, scan_repo(repo), "context-hazard-scan")
+
+
 def _cmd_scan_all(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.scan_all import (
         fold_into_static_analysis,
@@ -4940,6 +4949,18 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_id.set_defaults(func=_cmd_identifier_scan)
+
+    # ── 3.1.34 context-hazard-scan ───────────────────────────────────
+    p_ch = sub.add_parser(
+        "context-hazard-scan",
+        help="Phase 3.1.34 — latent context hazards (immutable in upgradeable, tx.gasprice logic) → static-analysis.json",
+    )
+    p_ch.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ch.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ch.set_defaults(func=_cmd_context_hazard_scan)
 
     # ── 3.1.5 token-scan ─────────────────────────────────────────────
     p_tk = sub.add_parser(
