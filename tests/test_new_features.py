@@ -9,7 +9,6 @@ from pathlib import Path
 
 import pytest
 
-
 # ── Feature 3: Storage Layout Diff ──────────────────────────────────────
 
 

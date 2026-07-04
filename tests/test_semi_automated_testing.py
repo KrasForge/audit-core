@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import pytest
 
+from audit_core.models import HandlerScaffold
 from audit_core.phases.p5_dynamic_analysis.semi_automated_testing import (
     _assign_testing_lane,
     _build_rs_handler_scaffold,
@@ -27,7 +28,6 @@ from audit_core.phases.p5_dynamic_analysis.semi_automated_testing import (
     run_semi_automated_testing,
     triage_invariants,
 )
-from audit_core.models import HandlerScaffold
 
 
 def _completed(stdout="", stderr="", rc=0):
@@ -603,7 +603,10 @@ class TestDynamicAnalysisResults:
 
     def test_to_dict(self):
         from audit_core.models import (
-            DynamicAnalysisResults, SuiteRun, Violation, ProvenProperty,
+            DynamicAnalysisResults,
+            ProvenProperty,
+            SuiteRun,
+            Violation,
         )
         r = DynamicAnalysisResults(
             testRuns=[SuiteRun(method="unit", tool="forge", result="pass")],

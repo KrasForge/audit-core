@@ -7,6 +7,12 @@ from pathlib import Path
 
 import pytest
 
+from audit_core.models import (
+    DynamicAnalysisResults,
+    ProvenProperty,
+    SuiteRun,
+    Violation,
+)
 from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (
     _detect_cargo_text_format,
     _detect_format,
@@ -22,13 +28,6 @@ from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (
     update_findings_with_violations,
     update_untested_invariants,
 )
-from audit_core.models import (
-    DynamicAnalysisResults,
-    ProvenProperty,
-    SuiteRun,
-    Violation,
-)
-
 
 # ── fixtures ─────────────────────────────────────────────────────────────
 

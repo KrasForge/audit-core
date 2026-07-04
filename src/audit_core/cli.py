@@ -160,6 +160,7 @@ def _cmd_init_address(args: argparse.Namespace) -> None:
     """Bootstrap a working directory from an on-chain contract address."""
     import os
     import re
+
     from audit_core.runner import run as _run_proc
 
     address = args.address.strip()
@@ -559,10 +560,11 @@ def _cmd_fork_delta(args: argparse.Namespace) -> None:
 
 
 def _cmd_dependency_scan(args: argparse.Namespace) -> None:
+    from dataclasses import asdict
+
     from audit_core.phases.p1_fingerprinting.dependency_scan import (
         run_dependency_scan,
     )
-    from dataclasses import asdict
 
     repo = args.repo.resolve()
     if not repo.is_dir():
@@ -617,8 +619,9 @@ def _cmd_dependency_scan(args: argparse.Namespace) -> None:
 
 
 def _cmd_test_scan(args: argparse.Namespace) -> None:
-    from audit_core.phases.p1_fingerprinting.test_scan import run_test_scan
     from dataclasses import asdict
+
+    from audit_core.phases.p1_fingerprinting.test_scan import run_test_scan
 
     repo = args.repo.resolve()
     if not repo.is_dir():
@@ -673,10 +676,11 @@ def _cmd_test_scan(args: argparse.Namespace) -> None:
 
 
 def _cmd_metadata_fingerprint(args: argparse.Namespace) -> None:
+    from dataclasses import asdict
+
     from audit_core.phases.p1_fingerprinting.metadata_fingerprint import (
         run_metadata_fingerprint,
     )
-    from dataclasses import asdict
 
     repo = args.repo.resolve()
     if not repo.is_dir():
@@ -723,11 +727,12 @@ def _cmd_metadata_fingerprint(args: argparse.Namespace) -> None:
 
 
 def _cmd_selector_fingerprint(args: argparse.Namespace) -> None:
+    from dataclasses import asdict
+
     from audit_core.phases.p1_fingerprinting.selector_fingerprint import (
         run_selector_fingerprint,
         scan_erc_compliance_diff,
     )
-    from dataclasses import asdict
 
     repo = args.repo.resolve()
     if not repo.is_dir():
@@ -785,10 +790,11 @@ def _cmd_selector_fingerprint(args: argparse.Namespace) -> None:
 
 
 def _cmd_abi_fingerprint(args: argparse.Namespace) -> None:
+    from dataclasses import asdict
+
     from audit_core.phases.p1_fingerprinting.abi_fingerprint import (
         run_abi_fingerprint,
     )
-    from dataclasses import asdict
 
     repo = args.repo.resolve()
     if not repo.is_dir():
@@ -843,10 +849,11 @@ def _cmd_abi_fingerprint(args: argparse.Namespace) -> None:
 
 
 def _cmd_structural_fingerprint(args: argparse.Namespace) -> None:
+    from dataclasses import asdict
+
     from audit_core.phases.p1_fingerprinting.structural_fingerprint import (
         run_structural_fingerprint,
     )
-    from dataclasses import asdict
 
     repo = args.repo.resolve()
     if not repo.is_dir():
@@ -1731,12 +1738,12 @@ def _cmd_vm_semantic_diff(args: argparse.Namespace) -> None:
 
 
 def _cmd_message_lifecycle(args: argparse.Namespace) -> None:
-    from audit_core.phases.p2_threat_modeling.message_lifecycle_analysis import (
-        analyze_message_lifecycle,
-    )
     from audit_core.models import (
         ChannelDescriptor,
         MessageLifecycleInput,
+    )
+    from audit_core.phases.p2_threat_modeling.message_lifecycle_analysis import (
+        analyze_message_lifecycle,
     )
 
     repo: Path = args.repo.resolve()
@@ -1777,10 +1784,10 @@ def _cmd_message_lifecycle(args: argparse.Namespace) -> None:
 
 
 def _cmd_config_interaction(args: argparse.Namespace) -> None:
+    from audit_core.models import ConfigInteractionInput, ConfigSurface
     from audit_core.phases.p2_threat_modeling.config_interaction_analysis import (
         analyze_config_interactions,
     )
-    from audit_core.models import ConfigInteractionInput, ConfigSurface
 
     repo: Path = args.repo.resolve()
     output_dir = (
@@ -1820,10 +1827,10 @@ def _cmd_config_interaction(args: argparse.Namespace) -> None:
 
 
 def _cmd_oapp_integration_misuse(args: argparse.Namespace) -> None:
+    from audit_core.models import OAppIntegrationInput
     from audit_core.phases.p2_threat_modeling.oapp_integration_misuse_analysis import (
         analyze_oapp_integration_misuse,
     )
-    from audit_core.models import OAppIntegrationInput
 
     repo: Path = args.repo.resolve()
     output_dir = (
@@ -1864,10 +1871,10 @@ def _cmd_oapp_integration_misuse(args: argparse.Namespace) -> None:
 
 
 def _cmd_assumption_liveness(args: argparse.Namespace) -> None:
+    from audit_core.models import AssumptionLivenessInput
     from audit_core.phases.p2_threat_modeling.assumption_liveness_analysis import (
         analyze_assumption_liveness,
     )
-    from audit_core.models import AssumptionLivenessInput
 
     repo: Path = args.repo.resolve()
     output_dir = (
@@ -1912,10 +1919,10 @@ def _cmd_assumption_liveness(args: argparse.Namespace) -> None:
 
 
 def _cmd_scenario_harness(args: argparse.Namespace) -> None:
+    from audit_core.models import ScenarioHarnessInput
     from audit_core.phases.p2_threat_modeling.scenario_harness_generator import (
         generate_scenario_harnesses,
     )
-    from audit_core.models import ScenarioHarnessInput
 
     repo: Path = args.repo.resolve()
     output_dir = (

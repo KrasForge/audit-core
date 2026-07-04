@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from audit_core.models import SuiteCoverage, SuiteScan
 from audit_core.phases.p1_fingerprinting.test_scan import (
     _CATEGORY_PATTERNS,
     _FORK_USAGE,
@@ -13,15 +14,13 @@ from audit_core.phases.p1_fingerprinting.test_scan import (
     _MAKE_ADDR,
     _REVERT_TEST,
     _TEST_FUNC,
-    _TestFileScan,
     _determine_untested,
     _find_test_files,
     _parse_forge_coverage,
     _scan_test_file,
+    _TestFileScan,
     run_test_scan,
 )
-from audit_core.models import SuiteCoverage, SuiteScan
-
 
 # ── pattern matching tests ──────────────────────────────────────────────────
 

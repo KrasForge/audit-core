@@ -5,14 +5,13 @@ Detects framework, builds, runs tests, collects coverage → environment.json
 """
 
 from __future__ import annotations
-from audit_core.models import Optimizer
 
 import json
 import os
 import re
 from pathlib import Path
 
-from audit_core.models import Environment
+from audit_core.models import Environment, Optimizer
 from audit_core.runner import log, run, save_raw, which
 
 PHASE = "1.1"

@@ -6,6 +6,13 @@ from pathlib import Path
 
 import pytest
 
+from audit_core.models import (
+    ApprovalExposureEntry,
+    ReturnValueAssumption,
+    TokenCompatibilityCheck,
+    TokenCompatibilityEntry,
+    ValueFlow,
+)
 from audit_core.phases.p1_fingerprinting.value_flow_scan import (
     ACCOUNTING_VAR_PATTERN,
     AGGREGATOR_DECL_PATTERN,
@@ -17,8 +24,8 @@ from audit_core.phases.p1_fingerprinting.value_flow_scan import (
     DECIMALS_CALL_PATTERN,
     DEVIATION_CHECK_PATTERN,
     DIVISION_ZERO_RISK_PATTERN,
-    ETH_TRANSFER_PATTERN,
     ERC4626_PATTERN,
+    ETH_TRANSFER_PATTERN,
     FEE_ON_TRANSFER_PATTERN,
     FEE_PATTERN,
     FLASH_MINT_PATTERN,
@@ -41,31 +48,23 @@ from audit_core.phases.p1_fingerprinting.value_flow_scan import (
     UPGRADEABLE_TOKEN_PATTERN,
     USELESS_DEADLINE_PATTERN,
     VALUE_MOVE_PATTERN,
-    _FileScanResult,
+    _build_approval_exposure,
     _build_fee_extraction,
     _build_mev_exposure,
     _build_oracle_risks,
     _build_return_value_assumptions,
     _build_rounding_strategy,
+    _build_token_compatibility_matrix,
     _build_token_surface,
     _build_value_custody,
     _detect_accounting_model,
+    _FileScanResult,
+    _scan_approval_exposure,
     _scan_file,
     _scan_return_value_assumptions,
     _scan_token_compatibility,
-    _build_token_compatibility_matrix,
-    _scan_approval_exposure,
-    _build_approval_exposure,
     run_value_flow_scan,
 )
-from audit_core.models import (
-    ApprovalExposureEntry,
-    ReturnValueAssumption,
-    TokenCompatibilityCheck,
-    TokenCompatibilityEntry,
-    ValueFlow,
-)
-
 
 # ── regex tests ─────────────────────────────────────────────────────────────
 

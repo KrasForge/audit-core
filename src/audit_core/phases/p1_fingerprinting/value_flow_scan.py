@@ -777,7 +777,7 @@ def _scan_token_compatibility(
 
 
 def _build_token_compatibility_matrix(
-    results: list["_FileScanResult"],
+    results: list[_FileScanResult],
 ) -> list[TokenCompatibilityEntry]:
     """F3: Aggregate token-compatibility entries across all scanned files."""
     out: list[TokenCompatibilityEntry] = []
@@ -918,7 +918,7 @@ def _scan_approval_exposure(
 
 
 def _build_approval_exposure(
-    results: list["_FileScanResult"],
+    results: list[_FileScanResult],
 ) -> list[ApprovalExposureEntry]:
     """F4: Aggregate approval-exposure entries across all scanned files."""
     out: list[ApprovalExposureEntry] = []
@@ -1024,7 +1024,7 @@ def _scan_signature_semantics(
 
 
 def _build_signature_semantics(
-    results: list["_FileScanResult"],
+    results: list[_FileScanResult],
 ) -> SignatureSemantics:
     """F5: Aggregate signature semantic findings into structured output."""
     ecrecover: list[SignatureSemanticEntry] = []

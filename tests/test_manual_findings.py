@@ -23,7 +23,6 @@ from audit_core.phases.p4_manual_review.manual_findings import (
     promote_to_exploit_candidate,
 )
 
-
 # ── model defaults ──────────────────────────────────────────────────────
 
 

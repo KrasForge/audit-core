@@ -10,18 +10,18 @@ import pytest
 from audit_core.models import (
     ChannelDescriptor,
     EdgeCaseScenario,
-    MsgLifecycleState,
     MessageLifecycleInput,
     MessageLifecycleReport,
+    MsgLifecycleState,
+    MsgTransition,
     PacketField,
     ReplayClass,
-    MsgTransition,
 )
 from audit_core.phases.p2_threat_modeling.message_lifecycle_analysis import (
-    REPLAY_CATEGORIES,
     _DEFAULT_REPLAY_CLASSES,
     _DEFAULT_STATES,
     _DEFAULT_TRANSITIONS,
+    REPLAY_CATEGORIES,
     _build_state_index,
     _build_transition_map,
     _compute_risk_summary,
@@ -35,7 +35,6 @@ from audit_core.phases.p2_threat_modeling.message_lifecycle_analysis import (
     register_protocol_lifecycle,
     validate_packet_fields,
 )
-
 
 # ═══════════════════════════════════════════════════════════════════════
 #  Fixtures

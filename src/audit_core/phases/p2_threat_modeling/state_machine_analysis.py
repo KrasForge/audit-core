@@ -646,10 +646,10 @@ def _analyze_cross_contract_coupling(
 def _generate_mermaid(sm: StateMachine) -> str:
     """Generate a Mermaid stateDiagram-v2 for a single state machine."""
     lines = [
-        f"---",
+        "---",
         f"title: {sm.contract}.{sm.enumName}",
-        f"---",
-        f"stateDiagram-v2",
+        "---",
+        "stateDiagram-v2",
     ]
 
     if sm.entryState:

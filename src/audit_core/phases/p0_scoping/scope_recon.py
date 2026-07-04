@@ -20,8 +20,8 @@ from audit_core.models import (
     EngagementMeta,
     KnownIssueEntry,
     PreviousAuditEntry,
-    ScopeArtefact,
     ScopeActor,
+    ScopeArtefact,
     ScopeDependency,
     TargetRepo,
 )

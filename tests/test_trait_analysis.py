@@ -24,7 +24,6 @@ from audit_core.phases.p1_fingerprinting.graph_analysis import (
     run_trait_analysis,
 )
 
-
 # ── Fixtures ───────────────────────────────────────────────────────────────
 
 MINIMAL = """\

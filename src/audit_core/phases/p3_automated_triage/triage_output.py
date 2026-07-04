@@ -419,41 +419,40 @@ def run_phase3_synthesis(
     dict
         The full Phase 3 synthesis artifact.
     """
-    import json
     import datetime
+    import json
 
     _log("starting phase 3 synthesis")
 
     # ── cross_referencing helpers ────────────────────────────────────
-    from audit_core.phases.p3_automated_triage.cross_referencing import (
-        cross_ref_custody_with_triage,
-        find_invariants_threatened_by_triage,
-        find_uncovered_risk_clusters,
-        score_attack_tree_leaf_coverage,
-        synthesize_review_priority_queue,
-        find_unvalidated_hypotheses,
-        correlate_spec_drift_with_triage,
-        build_audit_synopsis,
-    )
-
     # ── bytecode synthesis helpers ───────────────────────────────────
     from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
         cross_ref_bytecode_with_triage,
-        find_metamorphic_custody_risk,
         find_dangerous_opcode_in_custody,
-        find_upgrade_diff_risks,
-        score_high_entropy_contracts,
-        find_transient_storage_risks,
         find_dead_code_in_custody,
+        find_metamorphic_custody_risk,
+        find_transient_storage_risks,
+        find_upgrade_diff_risks,
         score_gas_cliff_functions,
+        score_high_entropy_contracts,
+    )
+    from audit_core.phases.p3_automated_triage.coverage_analysis import (
+        find_uncovered_custody_contracts,
+    )
+    from audit_core.phases.p3_automated_triage.cross_referencing import (
+        build_audit_synopsis,
+        correlate_spec_drift_with_triage,
+        cross_ref_custody_with_triage,
+        find_invariants_threatened_by_triage,
+        find_uncovered_risk_clusters,
+        find_unvalidated_hypotheses,
+        score_attack_tree_leaf_coverage,
+        synthesize_review_priority_queue,
     )
 
     # ── known exploit + coverage helpers ────────────────────────────
     from audit_core.phases.p3_automated_triage.known_exploit_matcher import (
         prioritize_exploit_matches,
-    )
-    from audit_core.phases.p3_automated_triage.coverage_analysis import (
-        find_uncovered_custody_contracts,
     )
 
     # ── run cross_referencing synthesis ─────────────────────────────
@@ -500,14 +499,14 @@ def run_phase3_synthesis(
     if graph_analysis:
         _log("running graph synthesis")
         from audit_core.phases.p1_fingerprinting.graph_analysis import (
-            cross_ref_cfg_hotspots_with_triage,
-            find_hook_custody_risks,
-            find_tainted_flows_to_custody,
-            find_ro_reentrancy_with_triage,
-            score_external_call_cycles,
-            find_unprotected_fan_in_with_custody,
             correlate_taint_flows_with_triage,
+            cross_ref_cfg_hotspots_with_triage,
             find_dead_code_in_security_context,
+            find_hook_custody_risks,
+            find_ro_reentrancy_with_triage,
+            find_tainted_flows_to_custody,
+            find_unprotected_fan_in_with_custody,
+            score_external_call_cycles,
         )
         cfg_hotspots = cross_ref_cfg_hotspots_with_triage(graph_analysis, triage)
         hook_custody_risks = find_hook_custody_risks(graph_analysis, value_flow)

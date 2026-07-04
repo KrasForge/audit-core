@@ -10,9 +10,9 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
-from typing import Callable
 
 from audit_core.models import (
     AssumptionLedgerRow,
@@ -803,7 +803,7 @@ def _render_markdown(report: AssumptionLivenessReport) -> str:
     lines.append("## Permissionless vs Privileged Recovery Map\n")
     perm_scenarios = [s for s in report.scenarios if s.recoveryPath.permissionless]
     priv_scenarios = [s for s in report.scenarios if not s.recoveryPath.permissionless]
-    lines.append(f"| Type | Count | Scenarios |")
+    lines.append("| Type | Count | Scenarios |")
     lines.append("|---|---|---|")
     lines.append(f"| Permissionless | {len(perm_scenarios)} | "
                  f"{', '.join(s.id for s in perm_scenarios) or 'none'} |")

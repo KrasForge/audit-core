@@ -15,8 +15,8 @@ from audit_core.models import (
     ProtocolAssumption,
 )
 from audit_core.phases.p2_threat_modeling.oapp_integration_misuse_analysis import (
-    PHASE,
     _SCENARIO_GENERATORS,
+    PHASE,
     _extract_assumptions,
     _generate_hostile_profiles,
     _render_markdown,
@@ -28,7 +28,6 @@ from audit_core.phases.p2_threat_modeling.oapp_integration_misuse_analysis impor
     list_hook_registries,
     register_hook_registry,
 )
-
 
 # ── Fixtures ─────────────────────────────────────────────────────────
 

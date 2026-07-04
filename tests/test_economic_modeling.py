@@ -30,7 +30,6 @@ from audit_core.phases.p6_exploit_development.economic_modeling import (
     scaffold_radcad_simulation,
 )
 
-
 # ── Shared sample data ────────────────────────────────────────────────────────
 
 SCOPE_WITH_TVL = {

@@ -17,8 +17,8 @@ from audit_core.models import (
     SuspiciousTransition,
 )
 from audit_core.phases.p2_threat_modeling.config_interaction_analysis import (
-    PHASE,
     _SCENARIO_GENERATORS,
+    PHASE,
     _render_markdown,
     _setter_trusted,
     _validate_input,
@@ -31,7 +31,6 @@ from audit_core.phases.p2_threat_modeling.config_interaction_analysis import (
     resolve_config,
     trace_message_config,
 )
-
 
 # ── Fixtures ─────────────────────────────────────────────────────────
 

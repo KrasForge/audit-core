@@ -1,12 +1,13 @@
 """Tests for Phase 3.1.2 — Custom Pattern Matching."""
 
 from __future__ import annotations
-import pytest
 
 import json
 import subprocess
 from pathlib import Path
 from unittest.mock import patch
+
+import pytest
 
 from audit_core.models import (
     StaticAnalysis,

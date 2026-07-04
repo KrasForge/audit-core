@@ -190,7 +190,7 @@ def prioritise_review_targets(
         elif _matches_sensitive_pattern(f):
             targets.append({
                 "file": f,
-                "reason": f"zero coverage + sensitive pattern in filename",
+                "reason": "zero coverage + sensitive pattern in filename",
                 "priority": "critical",
             })
         else:

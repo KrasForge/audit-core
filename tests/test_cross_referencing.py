@@ -1,9 +1,9 @@
 """Tests for Phase 3.2.2 — Cross-Referencing."""
 
 from __future__ import annotations
-from pathlib import Path
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -1040,11 +1040,12 @@ class TestRunCrossReferencingInvariants:
 
 # ── Soroban / Rust helpers ─────────────────────────────────────────────────
 
+from unittest.mock import patch
+
 from audit_core.phases.p3_automated_triage.cross_referencing import (
     _in_scope_rs_files,
     scan_soroban_unguarded_writes,
 )
-from unittest.mock import patch
 
 
 def _write_rs(base, rel, content):

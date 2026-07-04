@@ -101,7 +101,9 @@ def run_slither_printers(
       - ``high_complexity``:  list of ``{"function", "file"}``
     """
     from pathlib import Path as _P
-    from audit_core.runner import run, save_raw as _save, which
+
+    from audit_core.runner import run, which
+    from audit_core.runner import save_raw as _save
 
     result_data: dict = {"unguarded_writes": [], "high_complexity": []}
 

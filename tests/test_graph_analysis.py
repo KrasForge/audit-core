@@ -7,9 +7,23 @@ from pathlib import Path
 
 import pytest
 
+from audit_core.models import (
+    CallGraphFacts,
+    GraphAnalysis,
+    HookInventoryEntry,
+    InheritanceGraphFacts,
+    ReadOnlyReentrancyDirtyWindow,
+    ReadOnlyReentrancyEntry,
+)
 from audit_core.phases.p1_fingerprinting.graph_analysis import (
-    build_adjacency,
+    _collect_sol_files,
+    _extract_brace_block,
+    _parse_contract_functions,
+    _scan_hook_inventory,
+    _scan_read_only_reentrancy,
+    _strip_comments,
     bfs_reachable,
+    build_adjacency,
     compute_degrees,
     cross_reference,
     cyclomatic_complexity,
@@ -31,22 +45,7 @@ from audit_core.phases.p1_fingerprinting.graph_analysis import (
     parse_mermaid_sequence,
     run_graph_analysis,
     tarjan_scc,
-    _collect_sol_files,
-    _extract_brace_block,
-    _parse_contract_functions,
-    _scan_hook_inventory,
-    _scan_read_only_reentrancy,
-    _strip_comments,
 )
-from audit_core.models import (
-    CallGraphFacts,
-    GraphAnalysis,
-    HookInventoryEntry,
-    InheritanceGraphFacts,
-    ReadOnlyReentrancyDirtyWindow,
-    ReadOnlyReentrancyEntry,
-)
-
 
 # ── DOT test data ─────────────────────────────────────────────────────────
 
@@ -1016,6 +1015,7 @@ class TestMCPGraphAnalysis:
 
     def test_mcp_tool_produces_json(self, tmp_path):
         import asyncio
+
         from audit_core.mcp_server import graph_analysis
 
         repo, out = self._setup_repo(tmp_path)
@@ -1031,6 +1031,7 @@ class TestMCPGraphAnalysis:
 
     def test_mcp_tool_writes_markdown(self, tmp_path):
         import asyncio
+
         from audit_core.mcp_server import graph_analysis
 
         repo, out = self._setup_repo(tmp_path)
@@ -1042,6 +1043,7 @@ class TestMCPGraphAnalysis:
 
     def test_mcp_tool_empty_viz(self, tmp_path):
         import asyncio
+
         from audit_core.mcp_server import graph_analysis
 
         repo, out = self._setup_repo(tmp_path)
@@ -1061,6 +1063,7 @@ class TestCLIGraphAnalysis:
     def test_ga_alias_help(self):
         import sys
         from unittest.mock import patch as mpatch
+
         from audit_core.cli import main
 
         with mpatch.object(sys, "argv", ["audit-core", "ga", "--help"]):
@@ -1071,6 +1074,7 @@ class TestCLIGraphAnalysis:
     def test_graph_analysis_full_name_help(self):
         import sys
         from unittest.mock import patch as mpatch
+
         from audit_core.cli import main
 
         with mpatch.object(sys, "argv", ["audit-core", "graph-analysis", "--help"]):
@@ -1573,6 +1577,7 @@ class TestMCPGraphAnalysisReentrancy:
 
     def test_mcp_includes_reentrancy(self, tmp_path):
         import asyncio
+
         from audit_core.mcp_server import graph_analysis
 
         repo, out = self._setup_repo(tmp_path)
@@ -1582,6 +1587,7 @@ class TestMCPGraphAnalysisReentrancy:
 
     def test_mcp_reentrancy_in_json(self, tmp_path):
         import asyncio
+
         from audit_core.mcp_server import graph_analysis
 
         repo, out = self._setup_repo(tmp_path)
@@ -1837,6 +1843,7 @@ class TestHookInventoryIntegration:
 
     def test_mcp_includes_hooks(self, tmp_path):
         import asyncio
+
         from audit_core.mcp_server import graph_analysis
 
         repo, p1, viz, scope = self._setup(tmp_path)

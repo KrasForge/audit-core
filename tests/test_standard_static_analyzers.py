@@ -1,9 +1,9 @@
 """Tests for Phase 3.1.1 — Standard Static Analyzers."""
 
 from __future__ import annotations
-from dataclasses import asdict
 
 import json
+from dataclasses import asdict
 from pathlib import Path
 from unittest.mock import patch
 from unittest.mock import patch as mock_patch
@@ -20,15 +20,24 @@ from audit_core.models import (
 from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
     TOOL_NAMES,
     _build_filter_paths,
-    _collect_sources,
-    _collect_soroban_sources,
-    _find_rs_source_root,
     _collect_rs_source_files,
+    _collect_soroban_sources,
+    _collect_sources,
+    _detect_lock_scope,
+    _detect_lock_type,
+    _detect_tstore_try_catch,
+    _detect_unguarded_external_calls,
+    _detect_upgradeable_lock_risk,
+    _extract_contract_blocks,
+    _find_cross_contract_gaps,
+    _find_rs_source_root,
+    _find_shared_state_conflicts,
     _in_scope_rs_files,
     _in_scope_sol_files,
     _parse_aderyn_json,
     _parse_cargo_audit_json,
     _parse_cargo_clippy_json,
+    _parse_functions,
     _parse_mythril_json,
     _parse_semgrep_json,
     _parse_slither_json,
@@ -36,6 +45,7 @@ from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
     _parse_solhint_text,
     _parse_soroban_functions,
     _parse_wake_text,
+    _strip_comments,
     generate_semgrep_rules_llm,
     run_aderyn,
     run_cargo_audit,
@@ -50,16 +60,6 @@ from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
     run_wake,
     scan_reentrancy_lock_scope,
     scan_soroban_auth_scope,
-    _detect_lock_type,
-    _detect_lock_scope,
-    _extract_contract_blocks,
-    _find_cross_contract_gaps,
-    _find_shared_state_conflicts,
-    _parse_functions,
-    _strip_comments,
-    _detect_tstore_try_catch,
-    _detect_upgradeable_lock_risk,
-    _detect_unguarded_external_calls,
 )
 
 
