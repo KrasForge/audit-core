@@ -194,6 +194,35 @@ gas-cost repricing, and a `gasleft()` reading used in a comparison that gates
 control flow (a caller sets the supplied gas precisely, so the branch is
 attacker-controlled and interacts with the 63/64 forwarding rule).
 
+## Fifth wave
+
+One family, chosen after auditing the existing coverage rather than guessing: the
+first four waves plus the corpus, the pattern-rule catalog, and the external-tool
+wrappers already reach the common logic-bug classes (division-before-multiplication,
+hardcoded decimals, timelock, first-depositor, and so on are all covered), so this
+wave targets a class with verified zero coverage anywhere in the tree.
+
+### AC. Unicode source safety (Trojan Source)
+
+Two source-integrity exposures that live in bytes a reviewer's screen does not
+render, so no logic-level detector can see them:
+
+- `bidi-control-character`: a Unicode bidirectional control character (CVE-2021-42574,
+  "Trojan Source"). An override such as U+202E RIGHT-TO-LEFT OVERRIDE, or one of
+  the isolates U+2066 to U+2069, reorders how a line renders versus how the
+  compiler reads it, so a reviewer can approve code that behaves differently from
+  what they saw. The published attack hides the character in a comment or string
+  literal, so the whole file is scanned.
+- `invisible-character`: a zero-width or otherwise invisible character (zero-width
+  space / joiner / non-joiner, word joiner, a no-break space masquerading as a
+  normal space, a byte-order mark inside the file body, line / paragraph
+  separators). These hide code from a reader and from grep, or forge confusable
+  identifiers and whitespace.
+
+A leading byte-order mark is legitimate and not flagged, and ordinary non-ASCII
+text (an accented letter in a UI string) is left alone: only the specific
+dangerous code points match.
+
 ## Conventions
 
 Every family follows the established discipline: real detectors with golden
