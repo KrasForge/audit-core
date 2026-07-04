@@ -2595,6 +2595,15 @@ def _cmd_account_compat_scan(args: argparse.Namespace) -> None:
     _fold_scan_into_static_analysis(args, scan_repo(repo), "account-compat-scan")
 
 
+def _cmd_identifier_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.identifier_scan import scan_repo
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(args, scan_repo(repo), "identifier-scan")
+
+
 def _cmd_scan_all(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.scan_all import (
         fold_into_static_analysis,
@@ -4919,6 +4928,18 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_ac.set_defaults(func=_cmd_account_compat_scan)
+
+    # ── 3.1.33 identifier-scan ───────────────────────────────────────
+    p_id = sub.add_parser(
+        "identifier-scan",
+        help="Phase 3.1.33 — identifier / name safety (state-var shadowing, homoglyphs) → static-analysis.json",
+    )
+    p_id.add_argument("repo", type=Path, help="Path to the target repository")
+    p_id.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_id.set_defaults(func=_cmd_identifier_scan)
 
     # ── 3.1.5 token-scan ─────────────────────────────────────────────
     p_tk = sub.add_parser(
