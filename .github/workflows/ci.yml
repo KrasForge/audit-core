@@ -24,15 +24,12 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
-      # Advisory for now: main's Soroban code predates ruff/mypy and still has
-      # violations. Kept non-blocking so the signal is visible without failing
-      # the build; flip continue-on-error off once that code is cleaned up.
+      # Blocking: the tree is clean (ruff and mypy both report zero). A new
+      # violation should fail the build rather than accrue silently.
       - name: ruff check
         run: ruff check .
-        continue-on-error: true
       - name: mypy
         run: mypy
-        continue-on-error: true
 
   test:
     name: test (py${{ matrix.python-version }})
