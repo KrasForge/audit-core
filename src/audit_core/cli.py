@@ -2446,6 +2446,15 @@ def _cmd_vault_scan(args: argparse.Namespace) -> None:
     _fold_scan_into_static_analysis(args, scan_repo(repo), "vault-scan")
 
 
+def _cmd_governance_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.governance_scan import scan_repo
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(args, scan_repo(repo), "governance-scan")
+
+
 def _cmd_token_scan(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.token_signature_scan import (
         scan_repo_tokens,
@@ -4544,6 +4553,18 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_vt.set_defaults(func=_cmd_vault_scan)
+
+    # ── 3.1.16 governance-scan ───────────────────────────────────────
+    p_gv = sub.add_parser(
+        "governance-scan",
+        help="Phase 3.1.16 — governance / flash-loan safety → static-analysis.json",
+    )
+    p_gv.add_argument("repo", type=Path, help="Path to the target repository")
+    p_gv.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_gv.set_defaults(func=_cmd_governance_scan)
 
     # ── 3.1.5 token-scan ─────────────────────────────────────────────
     p_tk = sub.add_parser(
