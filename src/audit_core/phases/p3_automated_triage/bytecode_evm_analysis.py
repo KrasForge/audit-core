@@ -1242,13 +1242,10 @@ def _extract_dispatcher_selectors(opcodes: list[int], raw_bc: bytes) -> list[dic
     """
     entries: list[dict] = []
     seen_selectors: set[str] = set()
-    i = 0
-    limit = min(len(opcodes), _DISPATCHER_SCAN_LIMIT)
 
     # State for tracking callvalue presence in current branch
     last_callvalue_pc = -1
     last_selector: str | None = None
-    pending_pc: int = 0  # approximate PC corresponding to opcodes[i]
 
     # Build an approx PC → opcode index map for PUSH-skipped bytes
     # We need the *actual* byte positions to correlate PUSH4 immediates
@@ -1256,9 +1253,6 @@ def _extract_dispatcher_selectors(opcodes: list[int], raw_bc: bytes) -> list[dic
         bc = raw_bc
     except Exception:  # noqa: BLE001
         return entries
-
-    byte_i = 0  # byte index into bc
-    op_i = 0    # index into our opcode list
 
     # Rebuild selector scan directly from bytes (more reliable than opcode list)
     byte_pos = 0
@@ -1276,7 +1270,6 @@ def _extract_dispatcher_selectors(opcodes: list[int], raw_bc: bytes) -> list[dic
             sel_bytes = bc[byte_pos + 1: byte_pos + 5]
             sel_hex = sel_bytes.hex()
             last_selector = sel_hex
-            pending_pc = byte_pos
 
         if op in (0x14, 0x10, 0x11) and last_selector:  # EQ / LT / GT after selector
             pass  # sel is still being matched
@@ -1434,7 +1427,6 @@ def run_dispatcher_topology_analysis(
                 ))
 
         # Global auth gate heuristic: CALLER opcode appears before any JUMPDEST
-        opset = set(opcodes)
         caller_idx = next(
             (j for j, op in enumerate(opcodes) if op == 0x33), -1
         )  # CALLER
@@ -2569,8 +2561,8 @@ def cross_ref_bytecode_with_triage(
 
     # Collect non-informational bytecode findings per label
     bytecode_by_label: dict[str, list[dict]] = {}
-    for run in static_analysis.get("runs", []):
-        for f in run.get("findings", []):
+    for sa_run in static_analysis.get("runs", []):
+        for f in sa_run.get("findings", []):
             if f.get("severity") == "Informational":
                 continue
             lbl = f.get("file", "")
@@ -2633,8 +2625,8 @@ def find_metamorphic_custody_risk(
     results: list[dict] = []
     seen: set[tuple[str, str]] = set()
 
-    for run in static_analysis.get("runs", []):
-        for f in run.get("findings", []):
+    for sa_run in static_analysis.get("runs", []):
+        for f in sa_run.get("findings", []):
             if f.get("detector") not in _METAMORPHIC_DETECTORS:
                 continue
             label = f.get("file", "")
@@ -2683,9 +2675,9 @@ def find_dangerous_opcode_in_custody(
     results: list[dict] = []
     seen: set[tuple[str, str, str]] = set()
 
-    for run in static_analysis.get("runs", []):
-        tool = run.get("tool", "")
-        for f in run.get("findings", []):
+    for sa_run in static_analysis.get("runs", []):
+        tool = sa_run.get("tool", "")
+        for f in sa_run.get("findings", []):
             if f.get("detector") not in _DANGEROUS_OPCODE_DETECTORS:
                 continue
             label = f.get("file", "")
@@ -2736,8 +2728,8 @@ def find_upgrade_diff_risks(
             triage_by_label.setdefault(lbl, []).append(lead)
 
     upgrade_by_label: dict[str, list[dict]] = {}
-    for run in static_analysis.get("runs", []):
-        for f in run.get("findings", []):
+    for sa_run in static_analysis.get("runs", []):
+        for f in sa_run.get("findings", []):
             if f.get("detector") not in _UPGRADE_RISK_DETECTORS:
                 continue
             lbl = f.get("file", "")
@@ -2798,8 +2790,8 @@ def score_high_entropy_contracts(
     _ENTROPY_THRESHOLD = 5.5
 
     results: list[dict] = []
-    for run in static_analysis.get("runs", []):
-        for f in run.get("findings", []):
+    for sa_run in static_analysis.get("runs", []):
+        for f in sa_run.get("findings", []):
             if f.get("detector") != "opcode-frequency":
                 continue
             label = f.get("file", "")
@@ -2852,8 +2844,8 @@ def find_transient_storage_risks(
             triage_by_label.setdefault(lbl, []).append(lead)
 
     transient_by_label: dict[str, list[dict]] = {}
-    for run in static_analysis.get("runs", []):
-        for f in run.get("findings", []):
+    for sa_run in static_analysis.get("runs", []):
+        for f in sa_run.get("findings", []):
             if f.get("detector") not in _TRANSIENT_RISK_DETECTORS:
                 continue
             lbl = f.get("file", "")
@@ -2925,8 +2917,8 @@ def find_dead_code_in_custody(
     results: list[dict] = []
     seen: set[str] = set()
 
-    for run in static_analysis.get("runs", []):
-        for f in run.get("findings", []):
+    for sa_run in static_analysis.get("runs", []):
+        for f in sa_run.get("findings", []):
             if f.get("detector") not in _DEAD_CODE_DETECTORS:
                 continue
             label = f.get("file", "")
@@ -2978,8 +2970,8 @@ def score_gas_cliff_functions(
             rq_names.add(name.lower())
 
     results: list[dict] = []
-    for run in static_analysis.get("runs", []):
-        for f in run.get("findings", []):
+    for sa_run in static_analysis.get("runs", []):
+        for f in sa_run.get("findings", []):
             if f.get("detector") != "function-gas-high":
                 continue
             label = f.get("file", "")

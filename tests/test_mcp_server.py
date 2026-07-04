@@ -278,7 +278,7 @@ def test_provenance_check_tool(tmp_path: Path) -> None:
 def test_tool_writes_output_to_custom_dir(tmp_path: Path) -> None:
     out = tmp_path / "custom-out"
     loop = asyncio.new_event_loop()
-    result = loop.run_until_complete(
+    loop.run_until_complete(
         mcp.call_tool("scope_recon", {
             "repo": str(tmp_path),
             "output_dir": str(out),

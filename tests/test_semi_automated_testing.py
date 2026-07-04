@@ -7,7 +7,6 @@ import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
-
 from audit_core.models import HandlerScaffold
 from audit_core.phases.p5_dynamic_analysis.semi_automated_testing import (
     _assign_testing_lane,

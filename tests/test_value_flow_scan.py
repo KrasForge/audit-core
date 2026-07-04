@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-
-
 from audit_core.models import (
     ApprovalExposureEntry,
     ReturnValueAssumption,

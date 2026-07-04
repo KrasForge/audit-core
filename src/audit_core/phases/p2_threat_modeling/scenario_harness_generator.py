@@ -79,8 +79,6 @@ def _gen_from_liveness_scenarios(
             category = sc.get("category", "")
             if inp.focusCategories and category not in inp.focusCategories:
                 continue
-            rp = sc.get("recoveryPath", {})
-            steps = rp.get("steps", []) if isinstance(rp, dict) else []
             tests = sc.get("recommendedTests", [])
             harnesses.append(HarnessScenario(
                 id=f"H-{sid}",
@@ -240,7 +238,6 @@ def _gen_from_state_machine(
         risks = art.get("risks", [])
         if not isinstance(risks, list):
             continue
-        machines = art.get("machines", [])
         for i, risk in enumerate(risks):
             if not isinstance(risk, dict):
                 continue

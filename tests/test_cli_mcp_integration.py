@@ -35,13 +35,13 @@ from audit_core.cli import (
 
 def _ns(**kw) -> argparse.Namespace:
     """Build a minimal argparse.Namespace with common-flag defaults."""
-    defaults = dict(
-        input_file=None,
-        output_format="both",
-        framework=None,
-        strict=False,
-        skip_markdown=False,
-    )
+    defaults = {
+        "input_file": None,
+        "output_format": "both",
+        "framework": None,
+        "strict": False,
+        "skip_markdown": False,
+    }
     defaults.update(kw)
     return argparse.Namespace(**defaults)
 
@@ -262,7 +262,7 @@ class TestConfigInteraction:
             analyze_config_interactions,
         )
         inp = ConfigInteractionInput(protocol="layerzero", eras=["v1"])
-        result = analyze_config_interactions(inp, output_dir=tmp_path)
+        analyze_config_interactions(inp, output_dir=tmp_path)
         assert (tmp_path / "config-interactions.json").exists()
 
 
@@ -301,7 +301,7 @@ class TestOappIntegrationMisuse:
             analyze_oapp_integration_misuse,
         )
         inp = OAppIntegrationInput(protocol="layerzero", hasComposeHook=True)
-        result = analyze_oapp_integration_misuse(inp, output_dir=tmp_path)
+        analyze_oapp_integration_misuse(inp, output_dir=tmp_path)
         assert (tmp_path / "oapp-integration-misuse.json").exists()
 
 
@@ -354,7 +354,7 @@ class TestAssumptionLiveness:
         inp = AssumptionLivenessInput(
             feeAssumptions=["Gas fee stays under 50 gwei"],
         )
-        result = analyze_assumption_liveness(inp, output_dir=tmp_path)
+        analyze_assumption_liveness(inp, output_dir=tmp_path)
         assert (tmp_path / "assumption-liveness.json").exists()
         assert (tmp_path / "assumption-liveness.md").exists()
 
@@ -470,7 +470,7 @@ class TestScenarioHarness:
             priorArtifacts=[str(art)],
             framework="hardhat",
         )
-        result = generate_scenario_harnesses(inp, output_dir=out)
+        generate_scenario_harnesses(inp, output_dir=out)
         assert (out / "scenario-harnesses.json").exists()
         assert (out / "scenario-harnesses.md").exists()
         loaded = json.loads((out / "scenario-harnesses.json").read_text())

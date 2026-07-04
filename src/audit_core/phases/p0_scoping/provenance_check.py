@@ -247,7 +247,7 @@ def verify_deployed_bytecode(
                 f"No rpcUrl for chain '{chain.get('name', '')}' — "
                 "add rpcUrl to scope.json chains[] for bytecode verification"
             )
-        for label, addr in addrs.items():
+        for _label, addr in addrs.items():
             result = run(
                 ["cast", "code", addr, "--rpc-url", rpc],
                 cwd=repo, timeout=30,

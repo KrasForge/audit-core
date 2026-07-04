@@ -164,7 +164,7 @@ def run_slither_printers(
 
 # ── Soroban enrichment (replaces Slither printers for Rust repos) ──────────
 
-import re as _re
+import re as _re  # noqa: E402
 
 _RE_RS_PUB_FN = _re.compile(
     r"pub\s+fn\s+(\w+)\s*\(([^)]*)\)", _re.MULTILINE,
@@ -1478,12 +1478,6 @@ def build_audit_synopsis(
     hypo_rate = validated_count / len(hypotheses) if hypotheses else 0.0
 
     # Invariants threatened
-    all_inv: list[dict] = (
-        invariants.get("accounting", []) +
-        invariants.get("authorization", []) +
-        invariants.get("lifecycle", []) +
-        invariants.get("economic", [])
-    )
     threatened = find_invariants_threatened_by_triage(invariants, triage)
 
     # Top priority entry points (top 5)

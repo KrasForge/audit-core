@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-
 from audit_core.models import (
     AttackProfitabilityReport,
     EconomicModelingReport,
@@ -479,7 +478,7 @@ def test_radcad_to_dict():
 
 
 def test_radcad_tvl_in_script(tmp_path):
-    report = scaffold_radcad_simulation(
+    scaffold_radcad_simulation(
         FINGERPRINT_MINIMAL, VALUE_FLOW_MEV, SCOPE_WITH_TVL, output_dir=tmp_path
     )
     script = (tmp_path / "radcad_simulation" / "radcad_simulation.py").read_text()
@@ -542,7 +541,7 @@ def test_orchestrator_to_dict():
 
 
 def test_orchestrator_with_output_dir(tmp_path):
-    report = run_economic_modeling(
+    run_economic_modeling(
         repo=tmp_path,
         exploit_prep=EXPLOIT_PREP_CANDIDATES,
         value_flow=VALUE_FLOW_MEV,

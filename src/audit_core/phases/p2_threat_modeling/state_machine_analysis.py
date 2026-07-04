@@ -235,7 +235,6 @@ def _extract_transitions(
         except OSError:
             continue
         rel = str(fpath.relative_to(repo))
-        lines = text.split("\n")
 
         # Build function ranges: [(start, end, name, header_text)]
         func_ranges: list[tuple[int, int, str, str]] = []

@@ -511,7 +511,6 @@ def run_custom_pattern_matching(
                     detectors.append(det)
                     _log(f"auto-added slither plugin detector: {det} (via {a['category']})")
     else:
-        plugin_dets = {d for dets in CATEGORY_SLITHER_DETECTORS.values() for d in dets}
         needed = {d for a in activated for d in CATEGORY_SLITHER_DETECTORS.get(a["category"], [])}
         if needed:
             _log(f"slither-audit-core plugin not installed — skipping: {', '.join(needed)}")

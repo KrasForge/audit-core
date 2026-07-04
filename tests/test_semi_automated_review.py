@@ -751,10 +751,6 @@ pub fn calc(amount: i128, shares: i128) -> i128 {
 }
 """)
         result = _extract_rs_accounting(tmp_path, None, None)
-        found_rounding = any(
-            eq for eq in result
-            if any("rounding" in (v.role or "") for v in eq.variables)
-        )
         # Not all repos will have rounding — just verify no crash
         assert isinstance(result, list)
 

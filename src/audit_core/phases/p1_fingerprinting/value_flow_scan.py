@@ -550,8 +550,6 @@ def _scan_return_value_assumptions(
                 # Is SafeERC20 imported and used for this token?
                 if has_safe_erc20 and method in ("transfer", "transferFrom", "approve"):
                     continue
-                # Discarded return value
-                call_text = f"{receiver}.{method}("
                 # Capture the full call fragment (truncated)
                 call_frag = stripped[:120]
                 results.append(ReturnValueAssumption(
@@ -856,7 +854,6 @@ def _scan_approval_exposure(
         stripped = line.strip()
         for m in _APPROVAL_CALL_PATTERN.finditer(stripped):
             token = m.group(1).strip()
-            method = m.group(2)
             spender = m.group(3).strip()
             amount_raw = (m.group(4) or "").strip()
 

@@ -649,7 +649,7 @@ class TestRunStateMachineAnalysis:
     def test_output_dir(self, basic_repo: Path, tmp_path: Path):
         out = tmp_path / "output"
         out.mkdir()
-        report = run_state_machine_analysis(basic_repo, output_dir=out)
+        run_state_machine_analysis(basic_repo, output_dir=out)
         raw = out / "raw" / "state-machine-analysis.txt"
         assert raw.exists()
         content = raw.read_text()
