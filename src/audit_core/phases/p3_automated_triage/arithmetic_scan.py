@@ -59,3 +59,49 @@ def find_unsafe_downcast(sources: list[tuple[str, str]]) -> list[ArithmeticIssue
 
 def find_arithmetic_issues(sources: list[tuple[str, str]]) -> list[ArithmeticIssue]:
     return find_unsafe_downcast(sources)
+
+
+# -- static-analysis output --------------------------------------------------
+
+from dataclasses import asdict  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+from audit_core.models import (  # noqa: E402
+    StaticAnalysis,
+    StaticAnalysisFinding,
+    StaticAnalysisRun,
+)
+
+_DASP = "DASP-3 Arithmetic"
+
+
+def scan_findings(sources: list[tuple[str, str]]) -> list[StaticAnalysisFinding]:
+    out: list[StaticAnalysisFinding] = []
+    for issue in find_arithmetic_issues(sources):
+        out.append(StaticAnalysisFinding(
+            detector=issue.shape, severity="medium", file=issue.file,
+            line=issue.line, description=f"[{_DASP}] {issue.rationale}",
+            confidence="medium"))
+    return out
+
+
+def build_run(findings: list[StaticAnalysisFinding]) -> StaticAnalysisRun:
+    return StaticAnalysisRun(
+        tool="arithmetic-scan", command="audit-core arithmetic-scan",
+        pathFilters=[], findings=findings)
+
+
+def scan_repo(repo: Path) -> list[StaticAnalysisFinding]:
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+
+    return scan_findings(gather_sources(Path(repo)))
+
+
+def fold_into_static_analysis(
+    existing: dict | None, findings: list[StaticAnalysisFinding],
+) -> dict:
+    data = dict(existing) if existing else StaticAnalysis().to_dict()
+    runs = list(data.get("runs") or [])
+    runs.append(asdict(build_run(findings)))
+    data["runs"] = runs
+    return data
