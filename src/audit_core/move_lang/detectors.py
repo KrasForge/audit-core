@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from audit_core.move_lang.findings import Finding
 
@@ -30,6 +30,10 @@ class DetectorContext:
     package_dir: Path
     chain: str = "generic"  # aptos | sui | generic
     sources: list[SourceFile] = field(default_factory=list)
+    # Per-instance parse cache (keyed by kind); tied to this object's lifetime
+    # to avoid id() reuse aliasing across ephemeral contexts.
+    _parse_cache: dict[str, Any] = field(
+        default_factory=dict, init=False, repr=False, compare=False)
 
     @classmethod
     def from_sources(

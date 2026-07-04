@@ -11,8 +11,6 @@ import re
 from audit_core.cosmwasm import source
 from audit_core.cosmwasm.detectors import DetectorContext
 
-_ARMS_CACHE: dict[int, list[source.ExecuteArm]] = {}
-
 # Authorization markers common to CosmWasm access checks.
 AUTH = re.compile(
     r"info\.sender|ensure!|ensure_eq!|assert_admin|assert_owner|only_owner|"
@@ -21,14 +19,14 @@ AUTH = re.compile(
 
 
 def execute_arms(ctx: DetectorContext) -> list[source.ExecuteArm]:
-    key = id(ctx)
-    if key not in _ARMS_CACHE:
-        _ARMS_CACHE[key] = source.execute_arms(ctx.sources)
-    return _ARMS_CACHE[key]
+    cache = ctx._parse_cache
+    if "execute_arms" not in cache:
+        cache["execute_arms"] = source.execute_arms(ctx.sources)
+    return cache["execute_arms"]
 
 
 def clear_cache(ctx: DetectorContext) -> None:
-    _ARMS_CACHE.pop(id(ctx), None)
+    ctx._parse_cache.clear()
 
 
 def fn_body(text: str, name: str) -> tuple[str, int] | None:

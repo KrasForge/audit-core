@@ -12,8 +12,6 @@ import re
 from audit_core.ink import source
 from audit_core.ink.detectors import DetectorContext
 
-_ENTRY_CACHE: dict[int, list[source.InkFn]] = {}
-
 # A #[ink(message)] function header, for body extraction.
 MESSAGE_FN = re.compile(
     r"#\[ink\(message(?P<flags>[^\]]*)\)\]\s*(?:pub\s+)?fn\s+(?P<name>\w+)\s*"
@@ -22,14 +20,14 @@ MESSAGE_FN = re.compile(
 
 
 def entry_points(ctx: DetectorContext) -> list[source.InkFn]:
-    key = id(ctx)
-    if key not in _ENTRY_CACHE:
-        _ENTRY_CACHE[key] = source.parse_entry_points(ctx.sources)
-    return _ENTRY_CACHE[key]
+    cache = ctx._parse_cache
+    if "entry_points" not in cache:
+        cache["entry_points"] = source.parse_entry_points(ctx.sources)
+    return cache["entry_points"]
 
 
 def clear_cache(ctx: DetectorContext) -> None:
-    _ENTRY_CACHE.pop(id(ctx), None)
+    ctx._parse_cache.clear()
 
 
 def body_end(text: str, brace_pos: int) -> int:
