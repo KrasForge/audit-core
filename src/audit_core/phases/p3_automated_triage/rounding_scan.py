@@ -216,3 +216,112 @@ def classify_rounding(source_text: str, file: str = "") -> list[RoundingIssue]:
         if rationale:
             issues.append(RoundingIssue(site, fn, credits, rationale))
     return issues
+
+
+# -- known-bad precision shapes ----------------------------------------------
+
+# Division before multiplication: `a / b * c` loses precision the mul cannot
+# recover. The `/` operand must start with a word char so `a / (b * c)` (a single
+# division) is not mistaken for it.
+_DIVMUL_RE = re.compile(r"/\s*[A-Za-z0-9_.\[\]]+\s*\*")
+_UNCHECKED_RE = re.compile(r"\bunchecked\s*\{")
+_SUB_RE = re.compile(r"[\w)\]]\s*-\s*[\w(]")
+# A first-deposit branch (share price is undefined when supply is zero).
+_ZERO_SUPPLY_RE = re.compile(
+    r"\b(?:totalSupply|_totalSupply|totalShares|supply)\s*(?:\(\s*\))?\s*==\s*0")
+# Mitigations that neutralise first-depositor inflation.
+_INFLATION_GUARD_RE = re.compile(
+    r"MINIMUM_LIQUIDITY|_?decimalsOffset|virtualShares|virtual_shares|"
+    r"deadShares|DEAD_SHARES|_decimalsOffset")
+
+
+@dataclass(frozen=True)
+class PrecisionIssue:
+    """A known-bad precision or rounding shape."""
+
+    shape: str      # div-before-mul | unchecked-sub-after-div
+                    # | first-depositor-inflation | round-trip-conversion
+    file: str
+    line: int
+    snippet: str
+    rationale: str
+
+    def to_dict(self) -> dict:
+        return {
+            "shape": self.shape,
+            "file": self.file,
+            "line": self.line,
+            "snippet": self.snippet,
+            "rationale": self.rationale,
+        }
+
+
+def _line_of(text: str, pos: int) -> int:
+    return text.count("\n", 0, pos) + 1
+
+
+def _match_brace(text: str, open_brace: int) -> int:
+    depth, j = 0, open_brace
+    while j < len(text):
+        if text[j] == "{":
+            depth += 1
+        elif text[j] == "}":
+            depth -= 1
+            if depth == 0:
+                return j
+        j += 1
+    return len(text)
+
+
+def find_precision_shapes(source_text: str, file: str = "") -> list[PrecisionIssue]:
+    """Detect the well-known precision-loss shapes Slither does not report."""
+    issues: list[PrecisionIssue] = []
+
+    # 1. Division before multiplication (per line, comments stripped).
+    for i, raw in enumerate(source_text.splitlines(), 1):
+        line = _strip_comment(raw)
+        if line.lstrip().startswith(("import", "pragma")):
+            continue
+        m = _DIVMUL_RE.search(line)
+        if m:
+            issues.append(PrecisionIssue(
+                "div-before-mul", file, i, line.strip()[:120],
+                "division before multiplication loses precision; multiply first",
+            ))
+
+    # 2. Unchecked subtraction mixed with division (underflow / precision).
+    for m in _UNCHECKED_RE.finditer(source_text):
+        end = _match_brace(source_text, m.end() - 1)
+        block = source_text[m.end():end]
+        if _DIV_RE.search(block) and _SUB_RE.search(block):
+            issues.append(PrecisionIssue(
+                "unchecked-sub-after-div", file, _line_of(source_text, m.start()),
+                source_text[m.start():m.start() + 80].replace("\n", " ").strip(),
+                "unchecked block mixes division and subtraction; a rounded-down "
+                "quotient can underflow or skew the subtraction",
+            ))
+
+    # 3. First-depositor inflation: a zero-supply branch with no mitigation.
+    if not _INFLATION_GUARD_RE.search(source_text):
+        zm = _ZERO_SUPPLY_RE.search(source_text)
+        if zm:
+            issues.append(PrecisionIssue(
+                "first-depositor-inflation", file, _line_of(source_text, zm.start()),
+                source_text[zm.start():zm.start() + 80].replace("\n", " ").strip(),
+                "zero-supply first-deposit branch without a minimum-shares or "
+                "offset mitigation invites share-price inflation",
+            ))
+
+    # 4. Round-trip conversion within one function can gain on rounding.
+    for start, end_line, name in _function_spans(source_text):
+        lines = source_text.splitlines()
+        body = "\n".join(lines[start - 1:end_line])
+        if "convertToShares(" in body and "convertToAssets(" in body:
+            issues.append(PrecisionIssue(
+                "round-trip-conversion", file, start,
+                f"function {name}",
+                "assets to shares to assets round trip in one function can gain "
+                "on rounding; compare against the input bound",
+            ))
+
+    return issues
