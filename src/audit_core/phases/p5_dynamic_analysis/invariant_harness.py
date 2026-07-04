@@ -13,6 +13,9 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
+
+from audit_core.runner import run, which
 
 _UINT_RE = re.compile(r"^uint\d*$")
 _BYTESN_RE = re.compile(r"^bytes([1-9]|[12][0-9]|3[0-2])$")
@@ -214,3 +217,72 @@ def _setup_wiring(handlers: list[str], deal_eth: str) -> list[str]:
             "FuzzSelector({addr: address(handler), selectors: selectors}));")
     lines.append("        targetContract(address(handler));")
     return lines
+
+
+# -- run integration ---------------------------------------------------------
+
+_FAIL_RE = re.compile(
+    r"\[FAIL[.:]?\s*(?:Reason:\s*)?(?P<reason>[^\]]*)\]\s*(?P<name>\w+)\s*\(")
+_HARNESS_GLOB = "test/audit-core/*"
+
+
+def parse_invariant_failures(text: str) -> list[dict]:
+    """Extract failing invariants / tests from ``forge test`` output."""
+    seen: set[str] = set()
+    out: list[dict] = []
+    for m in _FAIL_RE.finditer(text):
+        name = m.group("name")
+        if name in seen:
+            continue
+        seen.add(name)
+        out.append({"name": name, "reason": m.group("reason").strip()})
+    return out
+
+
+def _to_violations(failures: list[dict]) -> list[dict]:
+    return [
+        {
+            "property": f["name"],
+            "method": "invariant",
+            "tool": "forge",
+            "counterexample": f["reason"],
+            "severity": "high",
+            "findingId": "",
+        }
+        for f in failures
+    ]
+
+
+def run_invariants(
+    repo: Path, *, skip_tools: bool = False, timeout: int = 1800,
+) -> dict:
+    """Run the generated invariant suite with ``forge test`` and ingest failures.
+
+    Skips gracefully when Foundry is absent; the parser is covered directly so a
+    seeded violation is caught without the toolchain present.
+    """
+    repo = Path(repo)
+    result: dict = {
+        "tool": "forge test (invariant)", "ran": False, "ok": False,
+        "skippedReason": "", "violations": [], "testRuns": [],
+    }
+    if skip_tools:
+        result["skippedReason"] = "skipped (--skip-tools)"
+        return result
+    if not which("forge"):
+        result["skippedReason"] = "forge not found on PATH"
+        return result
+
+    proc = run(["forge", "test", "--match-path", _HARNESS_GLOB],
+               cwd=repo, timeout=timeout)
+    text = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    failures = parse_invariant_failures(text)
+    result["ran"] = True
+    result["ok"] = proc.returncode == 0 and not failures
+    result["violations"] = _to_violations(failures)
+    result["testRuns"] = [{
+        "method": "invariant", "tool": "forge", "target": "Invariants",
+        "property": "", "result": "pass" if result["ok"] else "fail",
+        "counterexample": "", "duration": "", "coverage": "", "notes": "",
+    }]
+    return result
