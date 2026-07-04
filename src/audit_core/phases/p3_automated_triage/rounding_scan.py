@@ -109,3 +109,110 @@ def find_rounding_sites(source_text: str, file: str = "") -> list[RoundingSite]:
                 expression=expr[:120],
             ))
     return sites
+
+
+# -- who benefits ------------------------------------------------------------
+
+# Rounding should favour the protocol, never the caller. A value the caller
+# *receives* must round down; a value the caller *owes* must round up. When the
+# enclosing function credits the caller (it pays out) but rounds up, or charges
+# the caller (protocol income) but rounds down, the caller gains and it is a bug.
+#
+# Protocol keywords are checked first, so "mintFee" or "withdrawFee" classify as
+# protocol income rather than as a caller payout.
+_PROTOCOL_CREDIT = (
+    "fee", "debt", "collateral", "borrow", "owed", "cost", "penalty",
+    "interest", "premium", "previewmint", "converttoshares",
+)
+_CALLER_CREDIT = (
+    "mint", "withdraw", "redeem", "claim", "payout", "reward", "quote",
+    "amountout", "getamountout", "previewredeem", "converttoassets",
+)
+
+_FUNC_DECL_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
+
+
+@dataclass(frozen=True)
+class RoundingIssue:
+    """A caller-favourable rounding site, with the beneficiary and rationale."""
+
+    site: RoundingSite
+    function: str
+    credits: str      # caller | protocol
+    rationale: str
+
+    def to_dict(self) -> dict:
+        d = self.site.to_dict()
+        d["function"] = self.function
+        d["credits"] = self.credits
+        d["rationale"] = self.rationale
+        return d
+
+
+def _function_spans(text: str) -> list[tuple[int, int, str]]:
+    """(start_line, end_line, name) for every function body via brace matching."""
+    spans: list[tuple[int, int, str]] = []
+    for m in _FUNC_DECL_RE.finditer(text):
+        brace = text.find("{", m.end())
+        semi = text.find(";", m.end())
+        if brace == -1 or (semi != -1 and semi < brace):
+            continue  # interface / abstract declaration, no body
+        depth, j = 0, brace
+        while j < len(text):
+            if text[j] == "{":
+                depth += 1
+            elif text[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        spans.append((
+            text.count("\n", 0, brace) + 1, text.count("\n", 0, j) + 1, m.group(1),
+        ))
+    return spans
+
+
+def _enclosing_function(spans: list[tuple[int, int, str]], line: int) -> str:
+    """Name of the innermost function span containing *line*, or ""."""
+    best: tuple[int, int, str] | None = None
+    for span in spans:
+        if span[0] <= line <= span[1] and (best is None or span[0] > best[0]):
+            best = span
+    return best[2] if best else ""
+
+
+def classify_function(name: str) -> str:
+    """Who a function's computed value credits: caller, protocol, or unknown."""
+    low = name.lower()
+    if any(k in low for k in _PROTOCOL_CREDIT):
+        return "protocol"
+    if any(k in low for k in _CALLER_CREDIT):
+        return "caller"
+    return "unknown"
+
+
+def _flag(credits: str, direction: str) -> str:
+    """Rationale if this (beneficiary, direction) pair favours the caller, else ""."""
+    if credits == "caller" and direction == "ceil":
+        return "rounds up a value credited to the caller, so the caller gains dust"
+    if credits == "protocol" and direction == "floor":
+        return "rounds down a value owed to the protocol, so the caller underpays"
+    return ""
+
+
+def classify_rounding(source_text: str, file: str = "") -> list[RoundingIssue]:
+    """Return the caller-favourable rounding sites in a source.
+
+    Each site is attributed to its enclosing function; the function's name
+    decides whether its value credits the caller or the protocol, and that plus
+    the rounding direction decides whether the caller unfairly gains.
+    """
+    spans = _function_spans(source_text)
+    issues: list[RoundingIssue] = []
+    for site in find_rounding_sites(source_text, file):
+        fn = _enclosing_function(spans, site.line)
+        credits = classify_function(fn)
+        rationale = _flag(credits, site.direction)
+        if rationale:
+            issues.append(RoundingIssue(site, fn, credits, rationale))
+    return issues
