@@ -2500,6 +2500,15 @@ def _cmd_emergency_scan(args: argparse.Namespace) -> None:
     _fold_scan_into_static_analysis(args, scan_repo(repo), "emergency-scan")
 
 
+def _cmd_pragma_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.pragma_scan import scan_repo
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(args, scan_repo(repo), "pragma-scan")
+
+
 def _cmd_token_scan(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.token_signature_scan import (
         scan_repo_tokens,
@@ -4670,6 +4679,18 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_em.set_defaults(func=_cmd_emergency_scan)
+
+    # ── 3.1.22 pragma-scan ───────────────────────────────────────────
+    p_pr = sub.add_parser(
+        "pragma-scan",
+        help="Phase 3.1.22 — compiler / pragma safety → static-analysis.json",
+    )
+    p_pr.add_argument("repo", type=Path, help="Path to the target repository")
+    p_pr.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_pr.set_defaults(func=_cmd_pragma_scan)
 
     # ── 3.1.5 token-scan ─────────────────────────────────────────────
     p_tk = sub.add_parser(
