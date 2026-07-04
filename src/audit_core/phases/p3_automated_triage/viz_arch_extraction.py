@@ -14,8 +14,8 @@ from pathlib import Path
 
 from audit_core.models import (
     CfgEntry,
-    DfgEntry,
     DecompilationEntry,
+    DfgEntry,
     StorageMapEntry,
     VisualizationEntry,
     Visualizations,
@@ -64,8 +64,8 @@ def _has_tool(entries: list, tool: str) -> bool:
 
 
 def run_soroban_cargo_tree(
-    repo: "Path",
-    output_dir: "Path",
+    repo: Path,
+    output_dir: Path,
 ) -> str | None:
     """Run ``cargo tree`` to describe the crate dependency structure.
 
@@ -92,8 +92,8 @@ def run_soroban_cargo_tree(
 
 
 def run_soroban_call_graph(
-    repo: "Path",
-    output_dir: "Path",
+    repo: Path,
+    output_dir: Path,
 ) -> list[VisualizationEntry]:
     """Generate a Mermaid call graph for a Soroban repository.
 
@@ -149,8 +149,8 @@ def run_soroban_call_graph(
 
 
 def run_soroban_trait_diagram(
-    repo: "Path",
-    output_dir: "Path",
+    repo: Path,
+    output_dir: Path,
 ) -> VisualizationEntry | None:
     """Generate a Mermaid trait/impl diagram for a Soroban repository.
 

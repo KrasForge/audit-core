@@ -33,7 +33,6 @@ from audit_core.phases.p2_threat_modeling.vm_semantic_diff import (
     register_framework_profile,
 )
 
-
 # ── Model tests ────────────────────────────────────────────────────────
 
 

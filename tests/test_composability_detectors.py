@@ -12,7 +12,6 @@ from audit_core.phases.p1_fingerprinting.composability_detectors import (
     run_token_compatibility_matrix,
 )
 
-
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------

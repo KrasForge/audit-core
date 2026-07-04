@@ -18,12 +18,12 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING
 
+from slither.core.declarations import Function
+from slither.core.variables.state_variable import StateVariable
 from slither.detectors.abstract_detector import (
     AbstractDetector,
     DetectorClassification,
 )
-from slither.core.declarations import Function
-from slither.core.variables.state_variable import StateVariable
 
 if TYPE_CHECKING:
     from slither.core.declarations import Contract

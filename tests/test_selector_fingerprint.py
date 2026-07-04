@@ -7,6 +7,12 @@ from pathlib import Path
 
 import pytest
 
+from audit_core.models import (
+    CandidateInterface,
+    DetectedSelector,
+    ErcComplianceDiff,
+    SelectorFingerprint,
+)
 from audit_core.phases.p1_fingerprinting.selector_fingerprint import (
     _ERC20_SELECTORS,
     _ERC721_SELECTORS,
@@ -16,10 +22,10 @@ from audit_core.phases.p1_fingerprinting.selector_fingerprint import (
     _PROXY_SELECTORS,
     _check_erc20,
     _check_erc165,
-    _check_erc2612,
-    _check_erc4626,
     _check_erc721,
     _check_erc1155,
+    _check_erc2612,
+    _check_erc4626,
     _detect_ercs_in_source,
     _extract_addresses,
     _extract_function_body,
@@ -33,13 +39,6 @@ from audit_core.phases.p1_fingerprinting.selector_fingerprint import (
     run_selector_fingerprint,
     scan_erc_compliance_diff,
 )
-from audit_core.models import (
-    CandidateInterface,
-    DetectedSelector,
-    ErcComplianceDiff,
-    SelectorFingerprint,
-)
-
 
 # ── EVM bytecode test vectors ──────────────────────────────────────────────
 # Minimal dispatch tables with PUSH4 <selector> patterns.
@@ -1030,8 +1029,9 @@ contract OkToken is ERC20 {
 class TestErcComplianceDiffMcp:
     def test_mcp_selector_fingerprint_includes_diff(self, tmp_path):
         """MCP tool wiring populates ercComplianceDiff in fingerprint.json."""
-        from audit_core.mcp_server import selector_fingerprint as mcp_fn
         from unittest.mock import patch
+
+        from audit_core.mcp_server import selector_fingerprint as mcp_fn
 
         src_dir = tmp_path / "src"
         src_dir.mkdir()

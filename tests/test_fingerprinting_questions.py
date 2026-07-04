@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+
 class TestGovernanceVoting:
     def test_snapshot_at_creation(self, tmp_path):
         f = _write_sol(tmp_path, "Gov.sol", """
@@ -681,23 +682,22 @@ from audit_core.phases.p1_fingerprinting.fingerprinting_questions import (
     _scan_file,
     build_async_boundaries,
     build_attack_surface_summary,
+    build_bridge_risks,
     build_encoding_risks,
     build_error_handling,
+    build_evm_risks,
+    build_flash_loan_risks,
+    build_governance_risks,
+    build_info_disclosure_risks,
     build_lifecycle,
+    build_logic_risks,
     build_timing_deps,
+    build_upgrade_proxy_risks,
     count_answered,
     derive_invariants,
     detect_gaps,
     run_fingerprinting_questions,
-    build_governance_risks,
-    build_bridge_risks,
-    build_flash_loan_risks,
-    build_evm_risks,
-    build_logic_risks,
-    build_info_disclosure_risks,
-    build_upgrade_proxy_risks,
 )
-
 
 # ── helpers ────────────────────────────────────────────────────────────────
 

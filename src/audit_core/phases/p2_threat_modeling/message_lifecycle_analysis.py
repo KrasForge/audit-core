@@ -2,18 +2,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
 
 from audit_core.models import (
     ChannelDescriptor,
     EdgeCaseScenario,
-    MsgLifecycleState,
     MessageLifecycleInput,
     MessageLifecycleReport,
+    MsgLifecycleState,
+    MsgTransition,
     PacketField,
     ReplayClass,
-    MsgTransition,
 )
 from audit_core.runner import log, save_raw
 

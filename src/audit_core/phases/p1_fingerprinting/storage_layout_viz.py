@@ -13,7 +13,12 @@ import json
 import re
 from pathlib import Path
 
-from audit_core.models import StorageMapEntry, StorageLayoutDiffReport, StorageSlotDiff, Visualizations
+from audit_core.models import (
+    StorageLayoutDiffReport,
+    StorageMapEntry,
+    StorageSlotDiff,
+    Visualizations,
+)
 from audit_core.runner import log, run, save_raw, which
 
 PHASE = "1.7.2"

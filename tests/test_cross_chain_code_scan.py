@@ -22,8 +22,8 @@ from audit_core.phases.p2_threat_modeling.cross_chain_code_scan import (
     _detect_missing_peer_check,
     _detect_unbounded_retry,
     _detect_unguarded_config_setter,
-    _detect_unsafe_decode,
     _detect_unprotected_value_path,
+    _detect_unsafe_decode,
     _extract_ga_chains,
     _extract_ga_value_cycles,
     build_config_input_from_scan,
@@ -34,7 +34,6 @@ from audit_core.phases.p2_threat_modeling.cross_chain_code_scan import (
     scan_message_patterns,
     scan_oapp_features,
 )
-
 
 # ═══════════════════════════════════════════════════════════════════════
 #  Helpers

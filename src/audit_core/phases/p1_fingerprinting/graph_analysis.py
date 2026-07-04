@@ -43,8 +43,8 @@ from audit_core.models import (
     GraphExternalCall,
     HookInventoryEntry,
     InheritanceGraphFacts,
-    InterfaceCompletenessEntry,
     InteractionChain,
+    InterfaceCompletenessEntry,
     MermaidClassDiagram,
     MultiParentEntry,
     OverrideDepthEntry,
@@ -310,7 +310,7 @@ def compute_centrality_scores(
             reverse_adj[tgt].append(src)
 
     # ── Brandes betweenness (directed, unweighted) ─────────────────────
-    betweenness: dict[str, float] = {node: 0.0 for node in degrees}
+    betweenness: dict[str, float] = dict.fromkeys(degrees, 0.0)
     all_nodes = sorted(degrees.keys())
 
     # Sample sources for large graphs to keep runtime manageable
@@ -325,9 +325,9 @@ def compute_centrality_scores(
         # BFS from s
         stack: list[str] = []
         pred: dict[str, list[str]] = {node: [] for node in all_nodes}
-        sigma: dict[str, int] = {node: 0 for node in all_nodes}
+        sigma: dict[str, int] = dict.fromkeys(all_nodes, 0)
         sigma[s] = 1
-        dist: dict[str, int] = {node: -1 for node in all_nodes}
+        dist: dict[str, int] = dict.fromkeys(all_nodes, -1)
         dist[s] = 0
         queue: deque[str] = deque([s])
 
@@ -342,7 +342,7 @@ def compute_centrality_scores(
                     sigma[w] += sigma[v]
                     pred[w].append(v)
 
-        delta: dict[str, float] = {node: 0.0 for node in all_nodes}
+        delta: dict[str, float] = dict.fromkeys(all_nodes, 0.0)
         while stack:
             w = stack.pop()
             for v in pred[w]:

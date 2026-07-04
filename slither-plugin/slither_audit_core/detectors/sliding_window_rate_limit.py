@@ -20,20 +20,20 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING
 
+from slither.core.declarations import Function
+from slither.core.declarations.solidity_variables import SolidityVariable
+from slither.core.variables.state_variable import StateVariable
 from slither.detectors.abstract_detector import (
     AbstractDetector,
     DetectorClassification,
 )
-from slither.core.declarations import Function
-from slither.core.variables.state_variable import StateVariable
 from slither.slithir.operations import (
     Assignment,
     Binary,
     BinaryType,
-    SolidityCall,
     InternalCall,
+    SolidityCall,
 )
-from slither.core.declarations.solidity_variables import SolidityVariable
 
 if TYPE_CHECKING:
     from slither.core.declarations import Contract
@@ -89,7 +89,7 @@ class SlidingWindowRateLimit(AbstractDetector):
             results.extend(self._check_contract(contract))
         return results
 
-    def _check_contract(self, contract: "Contract") -> list:
+    def _check_contract(self, contract: Contract) -> list:
         results = []
 
         # Step 1: Find state vars that look like rate-limit components

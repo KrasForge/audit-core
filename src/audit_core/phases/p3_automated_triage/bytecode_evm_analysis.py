@@ -1427,7 +1427,7 @@ def run_dispatcher_topology_analysis(
                     file=label,
                     line=0,
                     description=(
-                        f"Selector collision detected: "
+                        "Selector collision detected: "
                         + "; ".join(f"{a}=={b}" for a, b in collisions[:5])
                     ),
                     confidence="High",

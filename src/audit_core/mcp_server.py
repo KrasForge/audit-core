@@ -998,12 +998,12 @@ async def message_lifecycle_analysis(
 ) -> dict:
     """Phase 2.6 — Message lifecycle analysis: replay, ordering, and duplication edge cases."""
     from audit_core.models import ChannelDescriptor, MessageLifecycleInput
-    from audit_core.phases.p2_threat_modeling.message_lifecycle_analysis import (
-        analyze_message_lifecycle,
-    )
     from audit_core.phases.p2_threat_modeling.cross_chain_code_scan import (
         build_message_input_from_scan,
         scan_cross_chain_code,
+    )
+    from audit_core.phases.p2_threat_modeling.message_lifecycle_analysis import (
+        analyze_message_lifecycle,
     )
 
     r, o = _resolve(repo, output_dir)
@@ -1100,12 +1100,12 @@ async def oapp_integration_misuse_analysis(
 ) -> dict:
     """Phase 2.8 — OApp integration misuse: hostile OApp scenarios, assumption checks, harness ideas."""
     from audit_core.models import OAppIntegrationInput
-    from audit_core.phases.p2_threat_modeling.oapp_integration_misuse_analysis import (
-        analyze_oapp_integration_misuse,
-    )
     from audit_core.phases.p2_threat_modeling.cross_chain_code_scan import (
         build_oapp_input_from_scan,
         scan_cross_chain_code,
+    )
+    from audit_core.phases.p2_threat_modeling.oapp_integration_misuse_analysis import (
+        analyze_oapp_integration_misuse,
     )
 
     r, o = _resolve(repo, output_dir)

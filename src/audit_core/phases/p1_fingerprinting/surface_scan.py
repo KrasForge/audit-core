@@ -419,7 +419,7 @@ def _scan_soroban_content(source_files: list[Path]) -> tuple[
     list[str],   # upgrade patterns
 ]:
     """Scan Rust/Soroban source files for protocol category signals."""
-    bucket_hits: dict[str, int] = {b: 0 for b in SOROBAN_BUCKET_SIGNALS}
+    bucket_hits: dict[str, int] = dict.fromkeys(SOROBAN_BUCKET_SIGNALS, 0)
     unsafe_found = False
     upgrade_matches: list[str] = []
 

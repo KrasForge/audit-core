@@ -634,7 +634,7 @@ def run_manual_dynamic_analysis(
             findings_path = output_dir.parent / "p4_manual_review" / "findings.json"
             if findings_path.parent.is_dir():
                 findings_path.write_text(json.dumps(findings, indent=2) + "\n")
-                _log(f"wrote updated findings.json")
+                _log("wrote updated findings.json")
 
     # ── Feedback: update untested-invariants.json ───────────────────
     if untested_invariants is not None:

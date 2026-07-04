@@ -11,8 +11,8 @@ from audit_core.models import (
 )
 from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
     TOOL_NAMES,
-    _build_notes,
     _build_jumpdest_reachability,
+    _build_notes,
     _clean_hex,
     _collect_bytecodes,
     _disassemble_opcodes,

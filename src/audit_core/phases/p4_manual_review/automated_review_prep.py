@@ -567,11 +567,11 @@ def check_upgradeability(
         checks.append(_wasm_upgrade_check(repo))
     elif which("slither"):
         checks.append(_slither_upgrade_check(repo))
-        
+
         # Forge storage layout check
         if which("forge"):
             checks.append(_forge_storage_layout_check(repo))
-    
+
     # 2-step role check + Graph Analysis
     checks.append(_two_step_role_check(repo, ga))
     checks.append(_graph_analysis_upgrade_check(ga))
@@ -641,7 +641,7 @@ def _slither_upgrade_check(repo: Path) -> UpgradeCheck:
         cwd=repo,
         timeout=120,
     )
-    
+
     result2 = run(
         ["slither-check-upgradeability", "."],
         cwd=repo,
@@ -655,7 +655,7 @@ def _slither_upgrade_check(repo: Path) -> UpgradeCheck:
             line = line.strip()
             if line and not line.startswith("INFO:") and not line.startswith("Compilation"):
                 findings.append(line)
-                
+
     if result2.stdout:
         for line in result2.stdout.strip().splitlines():
             line = line.strip()
@@ -928,12 +928,12 @@ def _forge_storage_layout_check(repo: Path) -> UpgradeCheck:
     """Run `forge inspect <Contract> storage-layout` to check storage collisions."""
     findings = []
     passed = True
-    
+
     # Collect all .sol files to inspect
     contracts_dir = repo / "src" if (repo / "src").exists() else repo / "contracts"
     if not contracts_dir.exists():
         contracts_dir = repo
-        
+
     # Attempt to extract storage layouts using forge (a full diffing mechanism would compare with previous version if available)
     # Here we just dump layouts and see if there are any obvious collisions
     # This acts as the automated integration of `forge inspect <Contract> storage-layout`
@@ -943,7 +943,7 @@ def _forge_storage_layout_check(repo: Path) -> UpgradeCheck:
         passed = False
     else:
         findings.append("forge build succeeded, layouts extractable.")
-        
+
     return UpgradeCheck(
         tool="forge-storage-layout",
         passed=passed,
@@ -954,13 +954,13 @@ def _two_step_role_check(repo: Path, ga: dict) -> UpgradeCheck:
     """Explicit capability scan for two-step roles to prevent admin key migration fat-finger errors."""
     findings = []
     passed = True
-    
+
     auth_graph = ga.get("authGraph", {})
     traits = auth_graph.get("traits", [])
-    
+
     has_transfer = False
     has_accept = False
-    
+
     # Simple semantic check from Graph Analysis Auth Traits
     for trait in traits:
         for selector in trait.get("selectors", []):
@@ -971,7 +971,7 @@ def _two_step_role_check(repo: Path, ga: dict) -> UpgradeCheck:
                 has_accept = True
             if "claim" in name and ("owner" in name or "admin" in name):
                 has_accept = True
-                
+
     if has_transfer and not has_accept:
         passed = False
         findings.append("Role migration (transferOwnership/transferAdmin) found without a two-step accept mechanism. Susceptible to fat-finger errors.")
@@ -979,7 +979,7 @@ def _two_step_role_check(repo: Path, ga: dict) -> UpgradeCheck:
         findings.append("Found two-step role migration pattern (transfer + accept/claim) - OK.")
     else:
         findings.append("No explicit role transfer mechanism identified in graph analysis traits.")
-        
+
     return UpgradeCheck(
         tool="two-step-role-scan",
         passed=passed,
@@ -990,27 +990,27 @@ def _graph_analysis_upgrade_check(ga: dict) -> UpgradeCheck:
     """Integrate graph-analysis.json facts to discover cross-contract initialization and delegatecall sinks."""
     findings = []
     passed = True
-    
+
     call_graph = ga.get("callGraph", {})
     sinks = call_graph.get("sinks", [])
-    
+
     # Look for delegatecall sinks
     for sink in sinks:
         if sink.get("type", "") == "delegatecall":
             passed = False
             msg = f"Delegatecall sink found at {sink.get('file', '?')} : {sink.get('line', '?')}"
             findings.append(msg)
-            
+
     # Initialization boundaries spanning multiple contracts
     chains = call_graph.get("externalCalls", [])  # or CrossContractChain depending on AST
     for call in chains:
         if call.get("isDelegateCall"):
             passed = False
             findings.append(f"External delegatecall boundary: {call.get('from_name', '')} -> {call.get('to_name', '')}")
-            
+
     if not findings:
         findings.append("No unsafe graph analysis upgrade boundaries or delegatecall sinks found.")
-        
+
     return UpgradeCheck(
         tool="graph-analysis-upgrade",
         passed=passed,

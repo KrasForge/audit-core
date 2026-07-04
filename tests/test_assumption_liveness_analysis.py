@@ -15,8 +15,8 @@ from audit_core.models import (
     RecoveryPath,
 )
 from audit_core.phases.p2_threat_modeling.assumption_liveness_analysis import (
-    PHASE,
     _SCENARIO_GENERATORS,
+    PHASE,
     _classify_dependency,
     _classify_detectability,
     _classify_impact,
@@ -28,7 +28,6 @@ from audit_core.phases.p2_threat_modeling.assumption_liveness_analysis import (
     compute_risk_summary,
     import_assumptions_from_artifacts,
 )
-
 
 # ── Fixtures ─────────────────────────────────────────────────────────
 

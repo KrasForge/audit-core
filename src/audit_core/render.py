@@ -2147,7 +2147,7 @@ def _render_economic_modeling(d: dict) -> str:
         parts.append(f"- **Step {step.get('step', '')}:** {step.get('trigger', '')} → bad debt: {step.get('badDebtUsd', '')}")
     mitigations = casc.get("mitigations", [])
     if mitigations:
-        parts.append(f"\n**Mitigations:**")
+        parts.append("\n**Mitigations:**")
         parts.extend(f"  - {m}" for m in mitigations)
 
     # 6D.3 Governance Attack Cost

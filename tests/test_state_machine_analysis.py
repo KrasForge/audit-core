@@ -31,7 +31,6 @@ from audit_core.phases.p2_threat_modeling.state_machine_analysis import (
     run_state_machine_analysis,
 )
 
-
 # ── Fixtures ───────────────────────────────────────────────────────────────
 
 _BASIC_CONTRACT = """\
