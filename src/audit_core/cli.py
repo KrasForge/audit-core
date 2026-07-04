@@ -2419,6 +2419,15 @@ def _cmd_mev_scan(args: argparse.Namespace) -> None:
     _fold_scan_into_static_analysis(args, scan_repo(repo), "mev-scan")
 
 
+def _cmd_lowlevel_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.lowlevel_scan import scan_repo
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(args, scan_repo(repo), "lowlevel-scan")
+
+
 def _cmd_token_scan(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.token_signature_scan import (
         scan_repo_tokens,
@@ -4481,6 +4490,18 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_mv.set_defaults(func=_cmd_mev_scan)
+
+    # ── 3.1.13 lowlevel-scan ─────────────────────────────────────────
+    p_ll = sub.add_parser(
+        "lowlevel-scan",
+        help="Phase 3.1.13 — low-level call safety (unchecked, arbitrary) → static-analysis.json",
+    )
+    p_ll.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ll.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ll.set_defaults(func=_cmd_lowlevel_scan)
 
     # ── 3.1.5 token-scan ─────────────────────────────────────────────
     p_tk = sub.add_parser(
