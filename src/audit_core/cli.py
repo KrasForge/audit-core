@@ -2346,6 +2346,47 @@ def _cmd_rounding_scan(args: argparse.Namespace) -> None:
     _emit(sa_path, data, markdown=getattr(args, "markdown", False))
 
 
+def _fold_scan_into_static_analysis(args: argparse.Namespace, findings, tool: str) -> None:
+    from audit_core.phases.p3_automated_triage.token_signature_scan import (
+        fold_into_static_analysis,
+    )
+
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else args.repo.resolve()
+        / DEFAULT_OUTPUT_DIR
+    )
+    sa_path = output_dir / "p3_automated_triage" / "static-analysis.json"
+    existing: dict | None = None
+    if sa_path.is_file():
+        try:
+            existing = json.loads(sa_path.read_text())
+        except (json.JSONDecodeError, OSError):
+            existing = None
+    _emit(sa_path, fold_into_static_analysis(existing, findings, tool))
+
+
+def _cmd_token_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.token_signature_scan import (
+        scan_repo_tokens,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(args, scan_repo_tokens(repo), "token-scan")
+
+
+def _cmd_signature_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.token_signature_scan import (
+        scan_repo_signatures,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(args, scan_repo_signatures(repo), "signature-scan")
+
+
 def _cmd_reentrancy(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.reentrancy_pass import (
         fold_into_static_analysis,
@@ -4314,6 +4355,30 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_re.set_defaults(func=_cmd_reentrancy)
+
+    # ── 3.1.5 token-scan ─────────────────────────────────────────────
+    p_tk = sub.add_parser(
+        "token-scan",
+        help="Phase 3.1.5 — unsafe token assumptions → static-analysis.json",
+    )
+    p_tk.add_argument("repo", type=Path, help="Path to the target repository")
+    p_tk.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_tk.set_defaults(func=_cmd_token_scan)
+
+    # ── 3.1.6 signature-scan ─────────────────────────────────────────
+    p_sg = sub.add_parser(
+        "signature-scan",
+        help="Phase 3.1.6 — EIP-712 signature replay → static-analysis.json",
+    )
+    p_sg.add_argument("repo", type=Path, help="Path to the target repository")
+    p_sg.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_sg.set_defaults(func=_cmd_signature_scan)
 
     # ── 3.3 coverage-analysis ────────────────────────────────────────
     p_cov = sub.add_parser(
