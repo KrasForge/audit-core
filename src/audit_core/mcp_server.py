@@ -1650,6 +1650,25 @@ async def storage_scan(
 
 
 @mcp.tool()
+async def encoding_scan(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 3.1.25 — Encoding / assembly safety (encodePacked collision, code-size EOA gate)."""
+    from audit_core.phases.p3_automated_triage.encoding_scan import (
+        fold_into_static_analysis,
+        scan_repo,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    sa_path = o / "p3_automated_triage" / "static-analysis.json"
+    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
+    data = fold_into_static_analysis(existing, scan_repo(r))
+    return await _write_and_return(sa_path, data, ctx)
+
+
+@mcp.tool()
 async def access_scan(
     repo: str,
     output_dir: str | None = None,
