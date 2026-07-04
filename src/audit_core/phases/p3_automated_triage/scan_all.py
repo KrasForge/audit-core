@@ -48,6 +48,7 @@ _PASSES: tuple[tuple[str, str, str], ...] = (
     ("unicode-scan", "unicode_scan", "scan_findings"),
     ("oracle-guard-scan", "oracle_guard_scan", "scan_findings"),
     ("account-compat-scan", "account_compat_scan", "scan_findings"),
+    ("identifier-scan", "identifier_scan", "scan_findings"),
     ("rounding-scan", "rounding_scan", "scan_findings"),
     ("token-scan", "token_signature_scan", "token_findings"),
     ("signature-scan", "token_signature_scan", "signature_findings"),
