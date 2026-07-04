@@ -160,6 +160,40 @@ types make the packed encoding ambiguous and two different inputs hash the same
 `isContract` gate used to block contracts, which a caller bypasses from within
 its constructor.
 
+## Fourth wave
+
+Three more families reach EVM bug classes the earlier waves left uncovered: the
+single most common real-world token integration mistake, the forced-ether
+accounting assumption, and gas parameters baked into the source.
+
+### Z. ERC20 return-value safety
+
+A bare `token.transfer(to, amount)` / `token.transferFrom(from, to, amount)`
+statement whose boolean return is discarded (a non-reverting non-standard token,
+for example one that returns `false` on failure, silently fails and the caller
+believes the transfer succeeded), and the same discarded return on a bare
+`token.approve(spender, amount)`. The safe forms wrap the call in `require(...)`,
+assign the result, or route through `SafeERC20`. ETH sends (`payable(x).transfer`)
+are not flagged; only two-argument (transfer) and three-argument (transferFrom)
+ERC20 calls are.
+
+### AA. Balance assumption and forced ether
+
+`address(this).balance` used in an accounting comparison or arithmetic (an
+attacker can force ether in with `selfdestruct` and inflate the balance past any
+internally tracked amount), and a strict `==` / `!=` equality against
+`address(this).balance` or a `balanceOf(...)` reading (a single forced send or
+donation breaks the exact-match check). Internal accounting should track credited
+amounts in state rather than trusting the live balance.
+
+### AB. Gas parameter and gas dependence
+
+A low-level call that forwards a hardcoded gas literal (`call{gas: 100000}(...)`
+or the legacy `.gas(100000)(...)`), which breaks the callee after an opcode
+gas-cost repricing, and a `gasleft()` reading used in a comparison that gates
+control flow (a caller sets the supplied gas precisely, so the branch is
+attacker-controlled and interacts with the 63/64 forwarding rule).
+
 ## Conventions
 
 Every family follows the established discipline: real detectors with golden
