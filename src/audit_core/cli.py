@@ -2365,6 +2365,15 @@ def _fold_scan_into_static_analysis(args: argparse.Namespace, findings, tool: st
     _emit(sa_path, fold_into_static_analysis(existing, findings, tool))
 
 
+def _cmd_oracle_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.oracle_scan import scan_repo
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(args, scan_repo(repo), "oracle-scan")
+
+
 def _cmd_token_scan(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.token_signature_scan import (
         scan_repo_tokens,
@@ -4355,6 +4364,18 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_re.set_defaults(func=_cmd_reentrancy)
+
+    # ── 3.1.7 oracle-scan ────────────────────────────────────────────
+    p_or = sub.add_parser(
+        "oracle-scan",
+        help="Phase 3.1.7 — stale oracle / spot-price manipulation → static-analysis.json",
+    )
+    p_or.add_argument("repo", type=Path, help="Path to the target repository")
+    p_or.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_or.set_defaults(func=_cmd_oracle_scan)
 
     # ── 3.1.5 token-scan ─────────────────────────────────────────────
     p_tk = sub.add_parser(
