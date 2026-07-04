@@ -37,6 +37,27 @@ Two files under `<repo>/test/audit-core/`:
   invariant that carries a Solidity expression is asserted; expressionless
   invariants become clearly-marked TODO stubs so the suite stays compilable.
 
+## Invariant template library
+
+So the suite carries real assertions even without an `invariants.json`, the
+generator seeds protocol-type invariant templates detected from the target's own
+source (`invariant_library.library_invariants`). Each template is a Solidity bool
+expression over standard getters, and detection is gated on the getters actually
+present in the target, so every emitted expression compiles:
+
+| Protocol | Detected by | Invariant |
+|---|---|---|
+| ERC20 | `ERC20`, or `totalSupply` + `balanceOf` | `balanceOf(address(this)) <= totalSupply()` (no balance exceeds supply) |
+| ERC4626 | `ERC4626` / `convertToAssets` / `convertToShares` | `convertToAssets(totalSupply()) <= totalAssets()` (share solvency) and `convertToShares(convertToAssets(1e18)) <= 1e18` (a round trip creates no value) |
+| AMM | `reserve0` + `reserve1` + `kLast` | `reserve0() * reserve1() >= kLast()` (the constant product only grows) |
+| Lending | `totalBorrows` / `totalBorrow` + `totalSupply` / `getCash` | `totalBorrows() <= totalSupply()` (borrows do not exceed supplied principal) |
+
+A vault, being an ERC20, gets both the ERC4626 and the ERC20 invariants. The
+library invariants are appended to any artefact-supplied invariants and
+deduplicated by both expression and id, so a template an `invariants.json`
+already provides is not emitted twice. Seeding can be turned off with
+`seed_library=False` on `generate_from_repo`.
+
 ## Running and ingestion
 
 With `--run`, the suite is executed with `forge test` when Foundry is present.
