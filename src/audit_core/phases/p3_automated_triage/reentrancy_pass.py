@@ -168,3 +168,62 @@ def find_read_only_reentrancy(sources: list[tuple[str, str]]) -> list[Reentrancy
                                 "writes after an external call"),
                     ))
     return findings
+
+
+# -- cross-function reentrancy ------------------------------------------------
+
+_GUARD_RE = re.compile(r"nonreentrant|noreentrant", re.IGNORECASE)
+
+
+def _is_reachable(func: _Func) -> bool:
+    return "external" in func.mods or "public" in func.mods
+
+
+def _is_guarded(func: _Func) -> bool:
+    return bool(_GUARD_RE.search(func.mods))
+
+
+def _writes(body: str, var: str) -> bool:
+    return bool(re.search(
+        rf"\b{re.escape(var)}\b\s*(?:\[[^\]]*\])?\s*(?:=(?!=)|[-+*/]=)", body))
+
+
+def find_cross_function_reentrancy(
+    sources: list[tuple[str, str]],
+) -> list[ReentrancyFinding]:
+    """Flag an external-call function sharing mutable state with an unguarded pair.
+
+    When a reachable function makes an external call and writes a state var, and
+    another reachable function also writes that var, an attacker can reenter the
+    second during the first's callback unless both share a reentrancy lock.
+    """
+    findings: list[ReentrancyFinding] = []
+    for path, text in sources:
+        state_vars = _state_vars(text)
+        if not state_vars:
+            continue
+        funcs = _functions(text)
+        reachable = [f for f in funcs if _is_reachable(f) and not _is_view(f)]
+
+        seen: set[tuple[str, str, str]] = set()
+        for a in reachable:
+            if not _EXTERNAL_CALL_RE.search(a.body):
+                continue
+            a_writes = {v for v in state_vars if _writes(a.body, v)}
+            for var in sorted(a_writes):
+                for b in reachable:
+                    if b.name == a.name or not _writes(b.body, var):
+                        continue
+                    if _is_guarded(a) and _is_guarded(b):
+                        continue  # shared reentrancy lock
+                    key = (a.name, b.name, var)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    findings.append(ReentrancyFinding(
+                        kind="cross-function", file=path, line=a.line,
+                        function=a.name, state_var=var, sibling=b.name,
+                        detail=(f"{a.name} makes an external call and shares {var} "
+                                f"with {b.name} without a shared reentrancy lock"),
+                    ))
+    return findings
