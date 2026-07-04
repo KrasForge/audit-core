@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from pathlib import Path
 
 from audit_core.models import (
@@ -1033,7 +1034,7 @@ def _check_erc1155(contract: str, src: str) -> list[ErcComplianceDiff]:
     return diffs
 
 
-_ERC_CHECKERS: dict[str, callable] = {
+_ERC_CHECKERS: dict[str, Callable[..., list]] = {
     "ERC-20": _check_erc20,
     "ERC-4626": _check_erc4626,
     "ERC-2612": _check_erc2612,

@@ -193,14 +193,14 @@ def parse_cargo_test_output(raw: str) -> ExistingSuiteResults:
 
     # Fall back to summary line when individual lines aren't present
     if results.totalTests == 0:
-        m = re.search(
+        summary = re.search(
             r"test result:.*?(\d+) passed.*?(\d+) failed.*?(\d+) ignored",
             raw,
         )
-        if m:
-            results.passed = int(m.group(1))
-            results.failed = int(m.group(2))
-            results.skipped = int(m.group(3))
+        if summary:
+            results.passed = int(summary.group(1))
+            results.failed = int(summary.group(2))
+            results.skipped = int(summary.group(3))
             results.totalTests = results.passed + results.failed + results.skipped
 
     return results

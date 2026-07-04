@@ -660,15 +660,15 @@ def _run_soroban_arch_viz(
     # cargo-call-stack (optional)
     if not skip_tools and which("cargo-call-stack"):
         _log("running cargo-call-stack")
-        result = run(
+        proc = run(
             ["cargo-call-stack", "--all-targets"],
             cwd=repo, timeout=120,
         )
-        raw = (result.stdout or "") + (result.stderr or "")
+        raw = (proc.stdout or "") + (proc.stderr or "")
         save_raw(output_dir, "cargo-call-stack", raw)
-        if result.returncode == 0 and result.stdout:
+        if proc.returncode == 0 and proc.stdout:
             out_path = viz_dir / "cargo-call-stack.dot"
-            out_path.write_text(result.stdout)
+            out_path.write_text(proc.stdout)
             call_graphs.append(VisualizationEntry(
                 tool="cargo-call-stack",
                 scope="all-targets",
