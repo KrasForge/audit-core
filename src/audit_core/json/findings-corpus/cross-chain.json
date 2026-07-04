@@ -1,0 +1,58 @@
+[
+  {
+    "id": "xc-untrusted-remote",
+    "category": "cross-chain",
+    "erc": "",
+    "pattern": "untrusted-remote",
+    "title": "Cross-chain receive with no trusted-remote check",
+    "preconditions": [
+      "a receive handler acts on a payload",
+      "the source peer / trusted remote is not verified"
+    ],
+    "smell": "_lzReceive\\b|lzReceive\\b",
+    "severityPrior": "high",
+    "example": "https://docs.layerzero.network/v2/developers/evm/oapp/overview"
+  },
+  {
+    "id": "xc-blocking-receive",
+    "category": "cross-chain",
+    "erc": "",
+    "pattern": "blocking-receive",
+    "title": "Blocking receive strands the channel on one failure",
+    "preconditions": [
+      "a blocking lzReceive executes inline",
+      "no nonblocking queue or excessivelySafeCall"
+    ],
+    "smell": "_blockingLzReceive",
+    "severityPrior": "medium",
+    "example": "https://github.com/nomad-xyz/ExcessivelySafeCall"
+  },
+  {
+    "id": "xc-message-replay",
+    "category": "cross-chain",
+    "erc": "",
+    "pattern": "message-replay",
+    "title": "Cross-chain message replay (no nonce tracking)",
+    "preconditions": [
+      "a message is processed without consuming a nonce",
+      "a delivered message can be replayed"
+    ],
+    "smell": "nonce",
+    "severityPrior": "high",
+    "example": "https://swcregistry.io/docs/SWC-121"
+  },
+  {
+    "id": "xc-decimals-mismatch",
+    "category": "cross-chain",
+    "erc": "",
+    "pattern": "decimals-mismatch",
+    "title": "OFT source/destination decimals mismatch",
+    "preconditions": [
+      "cross-chain amount conversion assumes matching decimals",
+      "shared decimals are not enforced"
+    ],
+    "smell": "sharedDecimals\\s*\\(",
+    "severityPrior": "medium",
+    "example": "https://docs.layerzero.network/v2/developers/evm/oft/quickstart"
+  }
+]

@@ -1,0 +1,44 @@
+[
+  {
+    "id": "gov-live-balance-vote",
+    "category": "governance",
+    "erc": "",
+    "pattern": "live-balance-vote",
+    "title": "Voting power read from a live balance",
+    "preconditions": [
+      "voting weight comes from balanceOf at vote time",
+      "no past snapshot is used"
+    ],
+    "smell": "balanceOf\\s*\\(",
+    "severityPrior": "high",
+    "example": "https://docs.openzeppelin.com/contracts/5.x/api/governance#Votes"
+  },
+  {
+    "id": "gov-double-execution",
+    "category": "governance",
+    "erc": "",
+    "pattern": "double-execution",
+    "title": "Proposal can be executed more than once",
+    "preconditions": [
+      "execute runs proposal actions",
+      "no executed flag prevents re-execution"
+    ],
+    "smell": "proposals\\s*\\[",
+    "severityPrior": "high",
+    "example": "https://docs.openzeppelin.com/contracts/5.x/api/governance#Governor"
+  },
+  {
+    "id": "gov-quorum-manipulation",
+    "category": "governance",
+    "erc": "",
+    "pattern": "quorum",
+    "title": "Quorum computed from a manipulable supply",
+    "preconditions": [
+      "quorum is a fraction of a live total supply",
+      "the supply can be flash-inflated"
+    ],
+    "smell": "quorum",
+    "severityPrior": "medium",
+    "example": "https://docs.openzeppelin.com/contracts/5.x/api/governance#GovernorVotesQuorumFraction"
+  }
+]
