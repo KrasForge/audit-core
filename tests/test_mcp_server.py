@@ -84,7 +84,7 @@ def test_all_tools_registered() -> None:
         "assumption_liveness_analysis",
         "scenario_harness_generator",
         "standard_static_analyzers", "rounding_scan", "reentrancy",
-        "oracle_scan", "arithmetic_scan", "access_scan",
+        "oracle_scan", "arithmetic_scan", "access_scan", "proxy_scan",
         "token_scan", "signature_scan",
         "triage_workflow",
         "known_exploit_matching", "coverage_analysis",
