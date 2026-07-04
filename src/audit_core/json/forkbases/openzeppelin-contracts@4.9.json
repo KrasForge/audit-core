@@ -1,0 +1,55 @@
+{
+  "name": "openzeppelin-contracts",
+  "version": "4.9",
+  "sourceUrl": "https://github.com/OpenZeppelin/openzeppelin-contracts",
+  "contracts": [
+    {
+      "name": "ERC20",
+      "signatures": [
+        "name()",
+        "symbol()",
+        "decimals()",
+        "totalSupply()",
+        "balanceOf(address)",
+        "transfer(address,uint256)",
+        "allowance(address,address)",
+        "approve(address,uint256)",
+        "transferFrom(address,address,uint256)",
+        "increaseAllowance(address,uint256)",
+        "decreaseAllowance(address,uint256)"
+      ],
+      "sourceHash": ""
+    },
+    {
+      "name": "Ownable",
+      "signatures": [
+        "owner()",
+        "renounceOwnership()",
+        "transferOwnership(address)"
+      ],
+      "sourceHash": ""
+    },
+    {
+      "name": "ERC4626",
+      "signatures": [
+        "asset()",
+        "totalAssets()",
+        "convertToShares(uint256)",
+        "convertToAssets(uint256)",
+        "maxDeposit(address)",
+        "previewDeposit(uint256)",
+        "deposit(uint256,address)",
+        "maxMint(address)",
+        "previewMint(uint256)",
+        "mint(uint256,address)",
+        "maxWithdraw(address)",
+        "previewWithdraw(uint256)",
+        "withdraw(uint256,address,address)",
+        "maxRedeem(address)",
+        "previewRedeem(uint256)",
+        "redeem(uint256,address,address)"
+      ],
+      "sourceHash": ""
+    }
+  ]
+}
