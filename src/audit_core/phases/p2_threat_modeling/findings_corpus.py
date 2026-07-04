@@ -218,3 +218,40 @@ def match_corpus(
         reason = "both" if relevant and sites else ("fingerprint" if relevant else "smell")
         matches.append(CorpusMatch(pattern, reason, sites))
     return matches
+
+
+# -- checklist artefact ------------------------------------------------------
+
+_SEV_ORDER = {"high": 0, "medium": 1, "low": 2, "info": 3}
+
+
+def build_checklist(fingerprint: dict, sources: list[tuple[str, str]]) -> dict:
+    """Assemble the ``checklist.json`` artefact for a run.
+
+    Matches the corpus against the fingerprint and localises each pattern, then
+    emits a checklist ordered by severity (high first) with the specific sites to
+    inspect and per-severity counts.
+    """
+    matches = match_corpus(fingerprint, sources)
+    matches.sort(key=lambda m: (
+        _SEV_ORDER.get(m.pattern.severity_prior, 4), m.pattern.id,
+    ))
+
+    items: list[dict] = []
+    counts = {"high": 0, "medium": 0, "low": 0, "info": 0}
+    for m in matches:
+        p = m.pattern
+        counts[p.severity_prior] = counts.get(p.severity_prior, 0) + 1
+        items.append({
+            "id": p.id,
+            "title": p.title,
+            "severity": p.severity_prior,
+            "category": p.category,
+            "erc": p.erc,
+            "pattern": p.pattern,
+            "preconditions": list(p.preconditions),
+            "example": p.example,
+            "reason": m.reason,
+            "sites": [s.to_dict() for s in m.sites],
+        })
+    return {"items": items, "counts": counts}

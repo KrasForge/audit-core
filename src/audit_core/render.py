@@ -2296,6 +2296,39 @@ def _render_fork_delta(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_checklist(d: dict) -> str:
+    parts: list[str] = [_h1("Protocol-Specific Review Checklist")]
+    items = d.get("items", []) or []
+    if not items:
+        parts.append("\n_No historical-findings patterns matched this run._")
+        return "\n".join(parts)
+
+    counts = d.get("counts", {}) or {}
+    parts.append(
+        f"**{len(items)} items** "
+        f"(High: {counts.get('high', 0)}, Medium: {counts.get('medium', 0)}, "
+        f"Low: {counts.get('low', 0)}, Info: {counts.get('info', 0)})"
+    )
+
+    for sev in ("high", "medium", "low", "info"):
+        group = [it for it in items if it.get("severity") == sev]
+        if not group:
+            continue
+        parts.append(_h2(f"{sev.upper()} ({len(group)})"))
+        for it in group:
+            sites = it.get("sites", []) or []
+            loc = ""
+            if sites:
+                s = sites[0]
+                loc = f" - {s.get('file', '')}:{s.get('line', '')}"
+                if len(sites) > 1:
+                    loc += f" (+{len(sites) - 1} more)"
+            parts.append(f"- [ ] {it.get('title', '')}{loc}")
+            for pre in it.get("preconditions", []) or []:
+                parts.append(f"    - {pre}")
+    return "\n".join(parts)
+
+
 _RENDERERS: dict[str, Callable[[dict], str]] = {
     # Phase 0
     "scope.json": _render_scope,
@@ -2317,6 +2350,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "read-only-reentrancy.json": _render_read_only_reentrancy,
     # Phase 2
     "threat-model.json": _render_threat_model,
+    "checklist.json": _render_checklist,
     "invariants.json": _render_invariants,
     "vm-semantic-diff.json": _render_vm_semantic_diff,
     "message-lifecycle.json": _render_message_lifecycle,
