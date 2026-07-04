@@ -85,7 +85,7 @@ def test_all_tools_registered() -> None:
         "scenario_harness_generator",
         "standard_static_analyzers", "rounding_scan", "reentrancy",
         "oracle_scan", "arithmetic_scan", "access_scan", "proxy_scan",
-        "dos_scan", "mev_scan", "lowlevel_scan", "randomness_scan",
+        "dos_scan", "mev_scan", "lowlevel_scan", "randomness_scan", "vault_scan",
         "token_scan", "signature_scan",
         "triage_workflow",
         "known_exploit_matching", "coverage_analysis",
