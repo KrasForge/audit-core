@@ -18,6 +18,10 @@ _UINT_RE = re.compile(r"^uint\d*$")
 _BYTESN_RE = re.compile(r"^bytes([1-9]|[12][0-9]|3[0-2])$")
 _MAX_UINT_BOUND = "1e24"
 
+# The actor set is shared between the handler (who it pranks as) and the suite
+# setUp (who gets funded), so the two stay in sync.
+_ACTORS = ("0xA11CE", "0xB0B", "0xCAFE")
+
 
 @dataclass(frozen=True)
 class EntryPoint:
@@ -91,9 +95,7 @@ def generate_handler(
         "",
         f"    constructor({target_contract} _target) {{",
         "        target = _target;",
-        "        actors.push(address(0xA11CE));",
-        "        actors.push(address(0xB0B));",
-        "        actors.push(address(0xCAFE));",
+        *[f"        actors.push(address({a}));" for a in _ACTORS],
         "    }",
     ]
     for ep in state_changing:
@@ -149,21 +151,37 @@ def _invariant_function(inv: Invariant, seen: set[str]) -> list[str]:
 
 
 def generate_invariants(
-    target_contract: str, import_path: str, invariants: list[Invariant],
+    target_contract: str,
+    import_path: str,
+    invariants: list[Invariant],
+    entry_points: list[EntryPoint] | None = None,
+    deal_eth: str = "100 ether",
 ) -> str:
     """Emit ``Invariants.t.sol`` asserting the discovered invariants.
 
-    Provides a minimal setUp that deploys the target, wires the handler as the
-    fuzz target, and asserts each invariant that carries a Solidity expression;
-    expressionless invariants become clearly-marked stubs.
+    The setUp deploys the target, wires the handler as the fuzz target, funds the
+    shared actor set, and (when *entry_points* are given) restricts the fuzzer to
+    the handler's state-changing selectors with ``targetSelector``. Each
+    invariant that carries a Solidity expression is asserted; expressionless ones
+    become clearly-marked stubs.
     """
+    handlers = [
+        ep.name for ep in (entry_points or [])
+        if ep.mutability not in ("view", "pure")
+    ]
+    imports = [
+        'import {Test} from "forge-std/Test.sol";',
+        f'import {{{target_contract}}} from "{import_path}";',
+        'import {Handler} from "./Handler.sol";',
+    ]
+    if handlers:
+        imports.insert(
+            1, 'import {FuzzSelector} from "forge-std/StdInvariant.sol";')
     lines = [
         "// SPDX-License-Identifier: UNLICENSED",
         "pragma solidity ^0.8.13;",
         "",
-        'import {Test} from "forge-std/Test.sol";',
-        f'import {{{target_contract}}} from "{import_path}";',
-        'import {Handler} from "./Handler.sol";',
+        *imports,
         "",
         "contract Invariants is Test {",
         f"    {target_contract} internal target;",
@@ -172,12 +190,27 @@ def generate_invariants(
         "    function setUp() public virtual {",
         f"        target = new {target_contract}();",
         "        handler = new Handler(target);",
-        "        targetContract(address(handler));",
-        "    }",
     ]
+    lines += _setup_wiring(handlers, deal_eth)
+    lines.append("    }")
+
     seen: set[str] = set()
     for inv in invariants:
         lines.append("")
         lines += _invariant_function(inv, seen)
     lines.append("}")
     return "\n".join(lines) + "\n"
+
+
+def _setup_wiring(handlers: list[str], deal_eth: str) -> list[str]:
+    """Realistic fuzz setup: fund actors and restrict the fuzzed selectors."""
+    lines = [f"        vm.deal(address({a}), {deal_eth});" for a in _ACTORS]
+    if handlers:
+        lines.append(f"        bytes4[] memory selectors = new bytes4[]({len(handlers)});")
+        for i, name in enumerate(handlers):
+            lines.append(f"        selectors[{i}] = Handler.h_{name}.selector;")
+        lines.append(
+            "        targetSelector("
+            "FuzzSelector({addr: address(handler), selectors: selectors}));")
+    lines.append("        targetContract(address(handler));")
+    return lines
