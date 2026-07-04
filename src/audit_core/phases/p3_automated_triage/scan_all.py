@@ -1,0 +1,85 @@
+"""Phase 3 - Aggregate scan runner.
+
+Runs every source-level detector pass in one shot: the repo's Solidity is
+gathered once and fed to each pass's uniform findings entry point, and every
+pass contributes one named ``StaticAnalysisRun`` to a single
+``static-analysis.json``. Reentrancy graph analysis and the external
+static-analyzer wrappers are run separately, not here.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict
+from importlib import import_module
+from pathlib import Path
+
+from audit_core.models import (
+    StaticAnalysis,
+    StaticAnalysisFinding,
+    StaticAnalysisRun,
+)
+
+_BASE = "audit_core.phases.p3_automated_triage."
+
+# (run tool name, module, findings function). Order is stable and deterministic.
+_PASSES: tuple[tuple[str, str, str], ...] = (
+    ("oracle-scan", "oracle_scan", "scan_findings"),
+    ("arithmetic-scan", "arithmetic_scan", "scan_findings"),
+    ("access-scan", "access_scan", "scan_findings"),
+    ("proxy-scan", "proxy_scan", "scan_findings"),
+    ("dos-scan", "dos_scan", "scan_findings"),
+    ("mev-scan", "mev_scan", "scan_findings"),
+    ("lowlevel-scan", "lowlevel_scan", "scan_findings"),
+    ("randomness-scan", "randomness_scan", "scan_findings"),
+    ("vault-scan", "vault_scan", "scan_findings"),
+    ("governance-scan", "governance_scan", "scan_findings"),
+    ("bridge-scan", "bridge_scan", "scan_findings"),
+    ("gas-scan", "gas_scan", "scan_findings"),
+    ("validation-scan", "validation_scan", "scan_findings"),
+    ("nft-scan", "nft_scan", "scan_findings"),
+    ("emergency-scan", "emergency_scan", "scan_findings"),
+    ("pragma-scan", "pragma_scan", "scan_findings"),
+    ("ethvalue-scan", "ethvalue_scan", "scan_findings"),
+    ("storage-scan", "storage_scan", "scan_findings"),
+    ("encoding-scan", "encoding_scan", "scan_findings"),
+    ("rounding-scan", "rounding_scan", "scan_findings"),
+    ("token-scan", "token_signature_scan", "token_findings"),
+    ("signature-scan", "token_signature_scan", "signature_findings"),
+)
+
+
+def registered_tools() -> list[str]:
+    """The run tool names produced by an aggregate scan, in order."""
+    return [tool for tool, _mod, _fn in _PASSES]
+
+
+def run_findings(
+    sources: list[tuple[str, str]],
+) -> list[tuple[str, list[StaticAnalysisFinding]]]:
+    """Run every registered pass over pre-gathered sources."""
+    results: list[tuple[str, list[StaticAnalysisFinding]]] = []
+    for tool, mod, fn in _PASSES:
+        func = getattr(import_module(_BASE + mod), fn)
+        results.append((tool, func(sources)))
+    return results
+
+
+def scan_repo(repo: Path) -> list[tuple[str, list[StaticAnalysisFinding]]]:
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+
+    return run_findings(gather_sources(Path(repo)))
+
+
+def fold_into_static_analysis(
+    existing: dict | None,
+    results: list[tuple[str, list[StaticAnalysisFinding]]],
+) -> dict:
+    """Append one run per pass to a static-analysis artefact dict."""
+    data = dict(existing) if existing else StaticAnalysis().to_dict()
+    runs = list(data.get("runs") or [])
+    for tool, findings in results:
+        runs.append(asdict(StaticAnalysisRun(
+            tool=tool, command=f"audit-core {tool}",
+            pathFilters=[], findings=findings)))
+    data["runs"] = runs
+    return data
