@@ -16,6 +16,7 @@ this registry and extract the delta.
 
 from __future__ import annotations
 
+import difflib
 import json
 import re
 from dataclasses import dataclass
@@ -276,3 +277,120 @@ def identify_forks(sources: list[tuple[str, str]]) -> list[ForkMatch]:
         if m is not None:
             matches.append(m)
     return matches
+
+
+# -- delta extraction --------------------------------------------------------
+
+_NUM_RE = re.compile(r"\b0x[0-9a-fA-F]+\b|\b\d[\d_]*\b")
+_LINE_COMMENT_RE = re.compile(r"//.*$")
+
+
+@dataclass(frozen=True)
+class ForkHunk:
+    """A contiguous change between a fork file and its canonical base."""
+
+    file: str
+    start_line: int   # 1-based line in the fork file
+    end_line: int
+    kind: str         # added | removed | modified-logic | modified-constant
+    snippet: str
+
+    def to_dict(self) -> dict:
+        return {
+            "file": self.file,
+            "startLine": self.start_line,
+            "endLine": self.end_line,
+            "kind": self.kind,
+            "snippet": self.snippet,
+        }
+
+
+def sources_root() -> Path:
+    """Directory holding vendored canonical base-source snapshots."""
+    return registry_root() / "sources"
+
+
+def base_source(base_name: str, version: str, contract: str) -> str | None:
+    """Return the vendored canonical source for a base contract, if shipped.
+
+    Snapshots live under ``json/forkbases/sources/<name>@<version>/<Contract>.sol``.
+    The registry grows over time, so a missing snapshot returns None and the
+    caller skips the diff gracefully.
+    """
+    path = sources_root() / f"{base_name}@{version}" / f"{contract}.sol"
+    try:
+        return path.read_text() if path.is_file() else None
+    except OSError:
+        return None
+
+
+def _blank_block_comments(text: str) -> str:
+    """Blank the contents of block comments while preserving line numbering."""
+    def repl(m: re.Match[str]) -> str:
+        return re.sub(r"[^\n]", " ", m.group(0))
+    return re.sub(r"/\*.*?\*/", repl, text, flags=re.DOTALL)
+
+
+def _prep(text: str) -> tuple[list[str], list[str]]:
+    """Return (original lines, normalised lines) for line-level diffing.
+
+    Normalisation strips comments and collapses whitespace so formatting and
+    comment changes do not register as hunks, while original lines are retained
+    for snippets and line numbering.
+    """
+    orig = _blank_block_comments(text).splitlines()
+    norm = [
+        re.sub(r"\s+", " ", _LINE_COMMENT_RE.sub("", line)).strip()
+        for line in orig
+    ]
+    return orig, norm
+
+
+def _classify_replace(base_block: list[str], fork_block: list[str]) -> str:
+    """modified-constant when only numeric/hex literals changed, else -logic."""
+    base_masked = _NUM_RE.sub("N", " ".join(base_block))
+    fork_masked = _NUM_RE.sub("N", " ".join(fork_block))
+    return "modified-constant" if base_masked == fork_masked else "modified-logic"
+
+
+def _snippet(lines: list[str]) -> str:
+    text = " ".join(line.strip() for line in lines if line.strip())
+    return text[:200]
+
+
+def diff_sources(base_text: str, fork_text: str, file: str) -> list[ForkHunk]:
+    """Extract classified hunks between a canonical base and a fork file.
+
+    The comparison is over normalised lines, so a whitespace- or comment-only
+    change produces no hunk. Each opcode becomes a hunk classified as added,
+    removed, modified-logic, or modified-constant, reported against fork line
+    numbers (base line numbers for pure removals).
+    """
+    base_orig, base_norm = _prep(base_text)
+    fork_orig, fork_norm = _prep(fork_text)
+    hunks: list[ForkHunk] = []
+
+    matcher = difflib.SequenceMatcher(a=base_norm, b=fork_norm, autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        base_block = base_norm[i1:i2]
+        fork_block = fork_norm[j1:j2]
+        # Skip blocks that are only blank/comment lines on both sides.
+        if not any(base_block) and not any(fork_block):
+            continue
+
+        if tag == "insert":
+            kind, snippet = "added", _snippet(fork_orig[j1:j2])
+            start, end = j1 + 1, max(j1 + 1, j2)
+        elif tag == "delete":
+            kind, snippet = "removed", _snippet(base_orig[i1:i2])
+            start, end = j1 + 1, j1 + 1
+        else:  # replace
+            kind = _classify_replace(base_block, fork_block)
+            snippet = _snippet(fork_orig[j1:j2])
+            start, end = j1 + 1, max(j1 + 1, j2)
+        hunks.append(ForkHunk(
+            file=file, start_line=start, end_line=end, kind=kind, snippet=snippet,
+        ))
+    return hunks

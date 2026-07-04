@@ -22,6 +22,7 @@ audit-core-mcp = "audit_core.mcp_server:main"
 packages = ["src/audit_core"]
 artifacts = [
   "src/audit_core/json/**/*.json",
+  "src/audit_core/json/forkbases/sources/**/*.sol",
   "src/audit_core/solana/templates/**/*.json",
   "src/audit_core/move_lang/templates/**/*.json",
   "src/audit_core/cairo/templates/**/*.json",
