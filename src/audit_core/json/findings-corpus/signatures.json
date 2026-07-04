@@ -1,0 +1,30 @@
+[
+  {
+    "id": "eip712-missing-chainid",
+    "category": "signature",
+    "erc": "EIP-712",
+    "pattern": "domain-separator",
+    "title": "EIP-712 digest omits chainId (cross-chain replay)",
+    "preconditions": [
+      "a signed digest is built without the chain id",
+      "the same signature is replayable on a forked chain"
+    ],
+    "smell": "abi\\.encode(?:Packed)?\\(",
+    "severityPrior": "high",
+    "example": "https://eips.ethereum.org/EIPS/eip-712"
+  },
+  {
+    "id": "signature-missing-nonce",
+    "category": "signature",
+    "erc": "EIP-712",
+    "pattern": "replay-protection",
+    "title": "Signed message has no nonce (replay)",
+    "preconditions": [
+      "ecrecover authorises an action from a signature",
+      "no per-signer nonce is consumed"
+    ],
+    "smell": "ecrecover\\(",
+    "severityPrior": "high",
+    "example": "https://solodit.xyz/"
+  }
+]

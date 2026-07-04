@@ -1,0 +1,44 @@
+[
+  {
+    "id": "first-depositor-inflation",
+    "category": "defi-vault",
+    "erc": "ERC4626",
+    "pattern": "share-math",
+    "title": "First-depositor share-price inflation",
+    "preconditions": [
+      "ERC4626-style vault mints shares from a totalSupply==0 branch",
+      "no dead shares, virtual shares, or decimals offset mitigation"
+    ],
+    "smell": "totalSupply\\s*==\\s*0",
+    "severityPrior": "high",
+    "example": "https://github.com/OpenZeppelin/openzeppelin-contracts/security/advisories"
+  },
+  {
+    "id": "vault-share-rounding",
+    "category": "defi-vault",
+    "erc": "ERC4626",
+    "pattern": "share-math",
+    "title": "Share/asset conversion rounds in the caller's favour",
+    "preconditions": [
+      "convertToShares / convertToAssets on deposit or withdraw paths",
+      "rounding direction not pinned against the caller"
+    ],
+    "smell": "convertTo(?:Shares|Assets)\\(",
+    "severityPrior": "medium",
+    "example": "https://docs.openzeppelin.com/contracts/4.x/erc4626"
+  },
+  {
+    "id": "vault-donation-attack",
+    "category": "defi-vault",
+    "erc": "ERC4626",
+    "pattern": "balance-accounting",
+    "title": "Direct-donation manipulation of totalAssets",
+    "preconditions": [
+      "totalAssets reads token.balanceOf(address(this)) directly",
+      "an attacker can transfer tokens in to skew the share price"
+    ],
+    "smell": "balanceOf\\(address\\(this\\)\\)",
+    "severityPrior": "high",
+    "example": "https://mixbytes.io/blog/overview-of-the-inflation-attack"
+  }
+]
