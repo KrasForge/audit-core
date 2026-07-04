@@ -394,3 +394,88 @@ def diff_sources(base_text: str, fork_text: str, file: str) -> list[ForkHunk]:
             file=file, start_line=start, end_line=end, kind=kind, snippet=snippet,
         ))
     return hunks
+
+
+# -- risk ranking ------------------------------------------------------------
+
+# What a changed hunk touches, most dangerous first. A fork's bug almost always
+# lives where the modification moves value, changes who may act, alters math, or
+# reaches an external contract.
+_RISK_WEIGHTS = {"value": 4.0, "external-call": 3.0, "auth": 3.0, "math": 2.0}
+
+_RISK_PATTERNS = {
+    "value": re.compile(
+        r"\.transfer\(|\.transferFrom\(|\.send\(|\.call\s*\{[^}]*value|"
+        r"safeTransfer|_mint\(|_burn\(|selfdestruct", re.IGNORECASE),
+    "external-call": re.compile(
+        r"\.call\(|\.call\s*\{|\.delegatecall|\.staticcall", re.IGNORECASE),
+    "auth": re.compile(
+        r"onlyowner|msg\.sender|_checkowner|hasrole|accesscontrol|"
+        r"require\s*\([^)]*sender|\bowner\(\)", re.IGNORECASE),
+    "math": re.compile(
+        r"[-+*/%]|muldiv|unchecked|\.add\(|\.sub\(|\.mul\(|\.div\(", re.IGNORECASE),
+}
+
+_KIND_WEIGHTS = {
+    "modified-logic": 1.0, "added": 1.0, "removed": 0.5, "modified-constant": 0.5,
+}
+
+
+@dataclass(frozen=True)
+class ScoredHunk:
+    """A hunk with its risk tags and score, for review ordering."""
+
+    hunk: ForkHunk
+    score: float
+    risk_tags: tuple[str, ...]
+
+    def to_dict(self) -> dict:
+        d = self.hunk.to_dict()
+        d["score"] = self.score
+        d["riskTags"] = list(self.risk_tags)
+        return d
+
+
+def risk_tags(text: str) -> tuple[str, ...]:
+    """Risk categories a snippet touches, in canonical severity order."""
+    stripped = _LINE_COMMENT_RE.sub("", text)
+    return tuple(
+        tag for tag in _RISK_WEIGHTS if _RISK_PATTERNS[tag].search(stripped)
+    )
+
+
+def score_hunk(
+    hunk: ForkHunk, boost_files: frozenset[str] = frozenset(),
+) -> tuple[float, tuple[str, ...]]:
+    """Score a hunk by what it touches, plus a small change-kind base weight.
+
+    *boost_files* is the set of files an upstream artefact (value-flow, actors)
+    flagged as value-moving or privileged; a hunk in one is nudged up. This lets
+    the CLI stage fold in run artefacts without this function knowing their shape.
+    """
+    tags = risk_tags(hunk.snippet)
+    score = sum(_RISK_WEIGHTS[t] for t in tags)
+    score += _KIND_WEIGHTS.get(hunk.kind, 1.0)
+    if hunk.file in boost_files:
+        score += 2.0
+    return score, tags
+
+
+def rank_hunks(
+    hunks: list[ForkHunk], boost_files: frozenset[str] = frozenset(),
+) -> list[ScoredHunk]:
+    """Score and order hunks, highest risk first (file/line break ties)."""
+    scored = [
+        ScoredHunk(h, round(s, 2), t)
+        for h in hunks
+        for s, t in [score_hunk(h, boost_files)]
+    ]
+    scored.sort(key=lambda s: (-s.score, s.hunk.file, s.hunk.start_line))
+    return scored
+
+
+def review_order(scored: list[ScoredHunk]) -> list[str]:
+    """The prioritised review queue as ``file:start-end`` locators."""
+    return [
+        f"{s.hunk.file}:{s.hunk.start_line}-{s.hunk.end_line}" for s in scored
+    ]
