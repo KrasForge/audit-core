@@ -30,11 +30,23 @@ def test_token_findings_have_dasp_and_confidence():
     assert f.confidence in {"high", "medium", "low"}
 
 
+_REPLAY_SHAPES = {"missing-chainid", "missing-nonce", "missing-deadline"}
+
+
 def test_signature_findings_high_severity_and_tag():
     findings = signature_findings([("T.sol", SIG_SRC)])
-    assert findings
-    assert all(f.severity == "high" for f in findings)
-    assert all("signature-replay" in f.description for f in findings)
+    replay = [f for f in findings if f.detector in _REPLAY_SHAPES]
+    assert replay
+    assert all(f.severity == "high" for f in replay)
+    assert all("signature-replay" in f.description for f in replay)
+
+
+def test_signature_safety_shapes_carry_own_tag():
+    findings = signature_findings([("T.sol", SIG_SRC)])
+    safety = {f.detector: f for f in findings if "signature-safety" in f.description}
+    # SIG_SRC recovers a signer and never compares it
+    assert "unchecked-ecrecover" in safety
+    assert safety["unchecked-ecrecover"].confidence == "high"
 
 
 def test_new_weird_erc20_shapes_carry_meta():

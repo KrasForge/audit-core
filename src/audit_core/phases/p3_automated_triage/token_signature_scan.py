@@ -35,6 +35,12 @@ _TOKEN_META = {
         "hardcoded-decimals", "low", "low", "DASP-9 Token integration"),
 }
 _SIG_TAG = "signature-replay"
+# shape -> (tag, severity, confidence). The three replay shapes keep the replay
+# tag; the safety-beyond-replay shapes carry their own tag.
+_SIG_META = {
+    "unchecked-ecrecover": ("signature-safety", "high", "high"),
+    "cached-domain-separator": ("signature-safety", "medium", "medium"),
+}
 
 
 def token_findings(sources: list[tuple[str, str]]) -> list[StaticAnalysisFinding]:
@@ -51,9 +57,10 @@ def token_findings(sources: list[tuple[str, str]]) -> list[StaticAnalysisFinding
 def signature_findings(sources: list[tuple[str, str]]) -> list[StaticAnalysisFinding]:
     out: list[StaticAnalysisFinding] = []
     for issue in find_signature_issues(sources):
+        tag, sev, conf = _SIG_META.get(issue.shape, (_SIG_TAG, "high", "medium"))
         out.append(StaticAnalysisFinding(
-            detector=issue.shape, severity="high", file=issue.file, line=issue.line,
-            description=f"[{_SIG_TAG}] {issue.rationale}", confidence="medium"))
+            detector=issue.shape, severity=sev, file=issue.file, line=issue.line,
+            description=f"[{tag}] {issue.rationale}", confidence=conf))
     return out
 
 
