@@ -23,24 +23,19 @@ SYSVAR_NAMES = frozenset({
     "epoch_schedule", "stake_history", "recent_blockhashes", "fees",
 })
 
-_STRUCT_CACHE: dict[int, list[source.AccountsStruct]] = {}
-_IX_CACHE: dict[int, list[source.InstructionFn]] = {}
-
-
 def structs(ctx: DetectorContext) -> list[source.AccountsStruct]:
-    key = id(ctx)
-    if key not in _STRUCT_CACHE:
-        _STRUCT_CACHE[key] = source.parse_accounts_structs(ctx.sources)
-    return _STRUCT_CACHE[key]
+    cache = ctx._parse_cache
+    if "structs" not in cache:
+        cache["structs"] = source.parse_accounts_structs(ctx.sources)
+    return cache["structs"]
 
 
 def instructions(ctx: DetectorContext) -> list[source.InstructionFn]:
-    key = id(ctx)
-    if key not in _IX_CACHE:
-        _IX_CACHE[key] = source.parse_instructions(ctx.sources)
-    return _IX_CACHE[key]
+    cache = ctx._parse_cache
+    if "instructions" not in cache:
+        cache["instructions"] = source.parse_instructions(ctx.sources)
+    return cache["instructions"]
 
 
 def clear_cache(ctx: DetectorContext) -> None:
-    _STRUCT_CACHE.pop(id(ctx), None)
-    _IX_CACHE.pop(id(ctx), None)
+    ctx._parse_cache.clear()

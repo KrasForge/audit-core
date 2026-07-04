@@ -5,24 +5,20 @@ from __future__ import annotations
 from audit_core.cairo import source
 from audit_core.cairo.detectors import DetectorContext
 
-_FUNC_CACHE: dict[int, list[source.CairoFunction]] = {}
-_CONTRACT_CACHE: dict[int, list[source.CairoContract]] = {}
-
 
 def functions(ctx: DetectorContext) -> list[source.CairoFunction]:
-    key = id(ctx)
-    if key not in _FUNC_CACHE:
-        _FUNC_CACHE[key] = source.parse_functions(ctx.sources)
-    return _FUNC_CACHE[key]
+    cache = ctx._parse_cache
+    if "functions" not in cache:
+        cache["functions"] = source.parse_functions(ctx.sources)
+    return cache["functions"]
 
 
 def contracts(ctx: DetectorContext) -> list[source.CairoContract]:
-    key = id(ctx)
-    if key not in _CONTRACT_CACHE:
-        _CONTRACT_CACHE[key] = source.parse_contracts(ctx.sources)
-    return _CONTRACT_CACHE[key]
+    cache = ctx._parse_cache
+    if "contracts" not in cache:
+        cache["contracts"] = source.parse_contracts(ctx.sources)
+    return cache["contracts"]
 
 
 def clear_cache(ctx: DetectorContext) -> None:
-    _FUNC_CACHE.pop(id(ctx), None)
-    _CONTRACT_CACHE.pop(id(ctx), None)
+    ctx._parse_cache.clear()

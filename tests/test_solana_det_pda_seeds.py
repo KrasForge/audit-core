@@ -72,3 +72,17 @@ def test_flags_caller_supplied_bump():
 
 def test_quiet_on_stored_bump():
     assert DETECTOR.run(_ctx(GOOD_BUMP)) == []
+
+
+def test_no_cross_context_cache_aliasing():
+    # Regression: the parse cache was keyed by id(ctx), so a garbage-collected
+    # context's id could be reused by a new context with different sources,
+    # returning stale structs. Each ephemeral context must reflect its own
+    # sources; run many alternating contexts to shake out id reuse.
+    for i in range(60):
+        src = STATIC_SEEDS if i % 2 == 0 else DYNAMIC_SEEDS
+        findings = DETECTOR.run(_ctx(src))
+        if i % 2 == 0:
+            assert any("static seeds" in f.message for f in findings), i
+        else:
+            assert findings == [], i

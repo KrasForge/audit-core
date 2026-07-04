@@ -16,7 +16,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from audit_core.solana.findings import Finding
 
@@ -45,6 +45,10 @@ class DetectorContext:
     program_dir: Path
     idl: object | None = None
     sources: list[SourceFile] = field(default_factory=list)
+    # Per-instance parse cache (keyed by kind), so the ten detectors parse the
+    # source once. Tied to this object's lifetime to avoid id() reuse aliasing.
+    _parse_cache: dict[str, Any] = field(
+        default_factory=dict, init=False, repr=False, compare=False)
 
     @classmethod
     def from_sources(
