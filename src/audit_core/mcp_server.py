@@ -1840,6 +1840,24 @@ async def scan_all(
 
 
 @mcp.tool()
+async def detector_benchmark(
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 3.4 — Precision / recall of every source-level detector over the built-in labeled corpus."""
+    from audit_core.phases.p3_automated_triage.detector_benchmark import (
+        run_benchmark,
+    )
+
+    result = run_benchmark().to_dict()
+    if output_dir is not None:
+        out = Path(output_dir).expanduser().resolve() / "detector-benchmark.json"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(result, indent=2))
+    return result
+
+
+@mcp.tool()
 async def access_scan(
     repo: str,
     output_dir: str | None = None,
