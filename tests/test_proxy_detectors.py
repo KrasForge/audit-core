@@ -84,6 +84,46 @@ class TestArbitraryDelegatecall:
             "contract C { function f() external {} }")
 
 
+class TestUpgradeAuthorization:
+    def test_empty_body_flags(self):
+        src = """
+        contract V is UUPSUpgradeable {
+            function _authorizeUpgrade(address) internal override {}
+        }
+        """
+        assert "unprotected-upgrade-authorization" in _shapes(src)
+
+    def test_modifier_guard_is_quiet(self):
+        src = """
+        contract V is UUPSUpgradeable {
+            function _authorizeUpgrade(address) internal override onlyOwner {}
+        }
+        """
+        assert "unprotected-upgrade-authorization" not in _shapes(src)
+
+    def test_body_require_guard_is_quiet(self):
+        src = """
+        contract V is UUPSUpgradeable {
+            function _authorizeUpgrade(address newImpl) internal override {
+                require(msg.sender == admin, "not admin");
+            }
+        }
+        """
+        assert "unprotected-upgrade-authorization" not in _shapes(src)
+
+    def test_abstract_declaration_is_quiet(self):
+        src = """
+        abstract contract Base {
+            function _authorizeUpgrade(address) internal virtual;
+        }
+        """
+        assert "unprotected-upgrade-authorization" not in _shapes(src)
+
+    def test_no_authorize_upgrade_quiet(self):
+        assert "unprotected-upgrade-authorization" not in _shapes(
+            "contract C { function f() external {} }")
+
+
 def test_to_dict_shape():
     src = "contract V is Initializable { uint256 x; function initialize() external initializer {} }"
     d = find_proxy_issues([("P.sol", src)])[0].to_dict()

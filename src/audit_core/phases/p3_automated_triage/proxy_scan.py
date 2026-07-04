@@ -21,13 +21,23 @@ _DELEGATECALL_RE = re.compile(r"(\w+)\s*\.\s*delegatecall\s*\(")
 _STATE_VAR_RE = re.compile(
     r"^\s*(?:mapping\s*\(|address\b|uint\d*\b|int\d*\b|bool\b|bytes\d*\b|string\b)"
     r"[^;{}()]*\b\w+\s*(?:=|;)", re.MULTILINE)
+# A concrete _authorizeUpgrade override (UUPS): captures the modifier / return
+# section between the parameter list and the opening brace. An abstract
+# declaration ending in `;` has no `{` and does not match.
+_AUTHORIZE_UPGRADE_RE = re.compile(
+    r"function\s+_authorizeUpgrade\s*\([^)]*\)([^{;]*)\{")
+# An access guard, in the modifier section or the body.
+_UPGRADE_GUARD_RE = re.compile(
+    r"onlyOwner|only\w*Owner|onlyRole|onlyGovernance|onlyGovernor|onlyAdmin"
+    r"|onlyAuthorized|onlyProxy|onlyGuardian|require\s*\(|_checkOwner|_checkRole"
+    r"|hasRole|msg\s*\.\s*sender|_msgSender\s*\(\s*\)|owner\s*\(\s*\)")
 
 
 @dataclass(frozen=True)
 class ProxyIssue:
     """An upgradeability / proxy-safety exposure."""
 
-    shape: str      # missing-disable-initializers | arbitrary-delegatecall | missing-storage-gap
+    shape: str      # missing-disable-initializers | arbitrary-delegatecall | missing-storage-gap | unprotected-upgrade-authorization
     file: str
     line: int
     snippet: str
@@ -45,6 +55,19 @@ class ProxyIssue:
 
 def _line_of(text: str, pos: int) -> int:
     return text.count("\n", 0, pos) + 1
+
+
+def _brace_body(text: str, open_brace: int) -> str:
+    """Text between the brace at ``open_brace`` and its matching close brace."""
+    depth = 0
+    for i in range(open_brace, len(text)):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_brace + 1:i]
+    return text[open_brace + 1:]
 
 
 def find_proxy_issues(sources: list[tuple[str, str]]) -> list[ProxyIssue]:
@@ -65,6 +88,19 @@ def find_proxy_issues(sources: list[tuple[str, str]]) -> list[ProxyIssue]:
                 "missing-storage-gap", path, _line_of(text, upgradeable.start()),
                 "upgradeable contract", "upgradeable contract with state and no "
                 "__gap; a later version can collide storage"))
+
+        for m in _AUTHORIZE_UPGRADE_RE.finditer(text):
+            modifiers = m.group(1)
+            body = _brace_body(text, m.end() - 1)
+            if (not _UPGRADE_GUARD_RE.search(modifiers)
+                    and not _UPGRADE_GUARD_RE.search(body)):
+                issues.append(ProxyIssue(
+                    "unprotected-upgrade-authorization", path,
+                    _line_of(text, m.start()), "function _authorizeUpgrade(...)",
+                    "_authorizeUpgrade has no access control (empty or unguarded "
+                    "body); in a UUPS proxy anyone can upgrade to arbitrary code "
+                    "and seize the contract, guard it with onlyOwner or an "
+                    "equivalent check"))
 
         immutable_targets = set(_IMMUTABLE_ADDR_RE.findall(text))
         for m in _DELEGATECALL_RE.finditer(text):
@@ -95,6 +131,7 @@ _META = {
     "missing-disable-initializers": ("high", "medium"),
     "arbitrary-delegatecall": ("high", "medium"),
     "missing-storage-gap": ("medium", "low"),
+    "unprotected-upgrade-authorization": ("high", "medium"),
 }
 
 
