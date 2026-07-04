@@ -1,0 +1,72 @@
+[
+  {
+    "id": "arith-unsafe-downcast",
+    "category": "arithmetic",
+    "erc": "",
+    "pattern": "downcast",
+    "title": "Unsafe downcast silently truncates",
+    "preconditions": [
+      "a wider integer is cast to a narrower one",
+      "no SafeCast / bounds check"
+    ],
+    "smell": "uint128\\s*\\(",
+    "severityPrior": "medium",
+    "example": "https://docs.openzeppelin.com/contracts/5.x/api/utils#SafeCast"
+  },
+  {
+    "id": "arith-unchecked-block",
+    "category": "arithmetic",
+    "erc": "",
+    "pattern": "unchecked",
+    "title": "Arithmetic in an unchecked block can wrap",
+    "preconditions": [
+      "math runs inside an unchecked block",
+      "inputs are not proven bounded"
+    ],
+    "smell": "unchecked\\s*\\{",
+    "severityPrior": "medium",
+    "example": "https://docs.soliditylang.org/en/latest/control-structures.html#checked-or-unchecked-arithmetic"
+  },
+  {
+    "id": "arith-divide-before-multiply",
+    "category": "arithmetic",
+    "erc": "",
+    "pattern": "precision-order",
+    "title": "Division before multiplication loses precision",
+    "preconditions": [
+      "a quotient is multiplied afterwards",
+      "the division truncates first"
+    ],
+    "smell": "/\\s*\\w+\\s*\\*",
+    "severityPrior": "medium",
+    "example": "https://docs.soliditylang.org/en/latest/security-considerations.html"
+  },
+  {
+    "id": "arith-precision-loss",
+    "category": "arithmetic",
+    "erc": "",
+    "pattern": "wad-scaling",
+    "title": "Fixed-point scaling assumes 18 decimals",
+    "preconditions": [
+      "a value is scaled by 1e18",
+      "token decimals may differ"
+    ],
+    "smell": "\\*\\s*1e18\\s*/",
+    "severityPrior": "low",
+    "example": "https://github.com/d-xo/weird-erc20#low-decimals"
+  },
+  {
+    "id": "arith-modulo-bias",
+    "category": "arithmetic",
+    "erc": "",
+    "pattern": "modulo",
+    "title": "Modulo over a non-uniform range biases the result",
+    "preconditions": [
+      "a value is reduced with %",
+      "the source range is not a multiple of the modulus"
+    ],
+    "smell": "%\\s*\\d",
+    "severityPrior": "low",
+    "example": "https://en.wikipedia.org/wiki/Modulo_bias"
+  }
+]

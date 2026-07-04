@@ -1,0 +1,58 @@
+[
+  {
+    "id": "ac-unprotected-initializer",
+    "category": "access-control",
+    "erc": "",
+    "pattern": "unprotected-init",
+    "title": "Initializer callable by anyone (no initializer guard)",
+    "preconditions": [
+      "an initialize function sets ownership/config",
+      "no initializer modifier or already-initialized guard"
+    ],
+    "smell": "function\\s+initialize",
+    "severityPrior": "high",
+    "example": "https://swcregistry.io/docs/SWC-118"
+  },
+  {
+    "id": "ac-tx-origin-auth",
+    "category": "access-control",
+    "erc": "",
+    "pattern": "tx-origin",
+    "title": "tx.origin used for authorization (phishable)",
+    "preconditions": [
+      "authorization compares tx.origin",
+      "a phished user's call passes the check"
+    ],
+    "smell": "tx\\.origin",
+    "severityPrior": "medium",
+    "example": "https://swcregistry.io/docs/SWC-115"
+  },
+  {
+    "id": "ac-reachable-selfdestruct",
+    "category": "access-control",
+    "erc": "",
+    "pattern": "selfdestruct",
+    "title": "selfdestruct reachable without adequate protection",
+    "preconditions": [
+      "selfdestruct is present in application logic",
+      "the guarding role is weak or missing"
+    ],
+    "smell": "selfdestruct\\s*\\(",
+    "severityPrior": "high",
+    "example": "https://swcregistry.io/docs/SWC-106"
+  },
+  {
+    "id": "ac-missing-two-step-ownership",
+    "category": "access-control",
+    "erc": "",
+    "pattern": "ownership-transfer",
+    "title": "One-step ownership transfer can strand control",
+    "preconditions": [
+      "transferOwnership assigns the new owner directly",
+      "no accept step by the incoming owner"
+    ],
+    "smell": "transferOwnership\\s*\\(",
+    "severityPrior": "low",
+    "example": "https://docs.openzeppelin.com/contracts/5.x/api/access#Ownable2Step"
+  }
+]
