@@ -2527,6 +2527,15 @@ def _cmd_storage_scan(args: argparse.Namespace) -> None:
     _fold_scan_into_static_analysis(args, scan_repo(repo), "storage-scan")
 
 
+def _cmd_encoding_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.encoding_scan import scan_repo
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(args, scan_repo(repo), "encoding-scan")
+
+
 def _cmd_token_scan(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.token_signature_scan import (
         scan_repo_tokens,
@@ -4733,6 +4742,18 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_st.set_defaults(func=_cmd_storage_scan)
+
+    # ── 3.1.25 encoding-scan ─────────────────────────────────────────
+    p_en = sub.add_parser(
+        "encoding-scan",
+        help="Phase 3.1.25 — encoding / assembly safety → static-analysis.json",
+    )
+    p_en.add_argument("repo", type=Path, help="Path to the target repository")
+    p_en.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_en.set_defaults(func=_cmd_encoding_scan)
 
     # ── 3.1.5 token-scan ─────────────────────────────────────────────
     p_tk = sub.add_parser(
