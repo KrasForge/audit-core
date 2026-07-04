@@ -101,3 +101,83 @@ def generate_handler(
         lines += _handler_function(ep)
     lines.append("}")
     return "\n".join(lines) + "\n"
+
+
+# -- invariant suite generation ----------------------------------------------
+
+
+@dataclass(frozen=True)
+class Invariant:
+    """A discovered invariant to assert under the fuzzer."""
+
+    id: str
+    expression: str = ""   # a Solidity bool expression, e.g. "t.a() >= t.b()"
+    description: str = ""
+
+
+def _ident(name: str) -> str:
+    """Sanitise an invariant id into a valid Solidity identifier suffix."""
+    ident = re.sub(r"\W", "_", name).strip("_")
+    return ident or "unnamed"
+
+
+def _invariant_function(inv: Invariant, seen: set[str]) -> list[str]:
+    ident = _ident(inv.id)
+    base = ident
+    n = 1
+    while ident in seen:
+        n += 1
+        ident = f"{base}_{n}"
+    seen.add(ident)
+
+    desc = inv.description.replace("\n", " ").strip()
+    if inv.expression.strip():
+        lines = [f"    function invariant_{ident}() public view {{"]
+        if desc:
+            lines.append(f"        // {desc}")
+        lines.append(f'        assertTrue({inv.expression}, "{inv.id}");')
+        lines.append("    }")
+    else:
+        # No machine-checkable expression yet: emit a stub so the reviewer fills
+        # it in, keeping the suite compilable.
+        lines = [
+            f"    function invariant_{ident}() public view {{",
+            f"        // TODO: encode invariant: {desc or inv.id}",
+            "    }",
+        ]
+    return lines
+
+
+def generate_invariants(
+    target_contract: str, import_path: str, invariants: list[Invariant],
+) -> str:
+    """Emit ``Invariants.t.sol`` asserting the discovered invariants.
+
+    Provides a minimal setUp that deploys the target, wires the handler as the
+    fuzz target, and asserts each invariant that carries a Solidity expression;
+    expressionless invariants become clearly-marked stubs.
+    """
+    lines = [
+        "// SPDX-License-Identifier: UNLICENSED",
+        "pragma solidity ^0.8.13;",
+        "",
+        'import {Test} from "forge-std/Test.sol";',
+        f'import {{{target_contract}}} from "{import_path}";',
+        'import {Handler} from "./Handler.sol";',
+        "",
+        "contract Invariants is Test {",
+        f"    {target_contract} internal target;",
+        "    Handler internal handler;",
+        "",
+        "    function setUp() public virtual {",
+        f"        target = new {target_contract}();",
+        "        handler = new Handler(target);",
+        "        targetContract(address(handler));",
+        "    }",
+    ]
+    seen: set[str] = set()
+    for inv in invariants:
+        lines.append("")
+        lines += _invariant_function(inv, seen)
+    lines.append("}")
+    return "\n".join(lines) + "\n"
