@@ -286,3 +286,59 @@ def run_invariants(
         "counterexample": "", "duration": "", "coverage": "", "notes": "",
     }]
     return result
+
+
+# -- file manifest -----------------------------------------------------------
+
+_HANDLER_REL = "test/audit-core/Handler.sol"
+_SUITE_REL = "test/audit-core/Invariants.t.sol"
+
+
+def write_harness(
+    repo: Path,
+    target_contract: str,
+    import_path: str,
+    entry_points: list[EntryPoint],
+    invariants: list[Invariant],
+) -> dict:
+    """Write ``Handler.sol`` and ``Invariants.t.sol`` under ``test/audit-core/``.
+
+    Returns a manifest recording the target, the driven functions, the asserted
+    invariants, and the generated file paths (relative to the repo).
+    """
+    repo = Path(repo)
+    (repo / "test" / "audit-core").mkdir(parents=True, exist_ok=True)
+    (repo / _HANDLER_REL).write_text(
+        generate_handler(target_contract, import_path, entry_points))
+    (repo / _SUITE_REL).write_text(
+        generate_invariants(target_contract, import_path, invariants, entry_points))
+    return {
+        "contract": target_contract,
+        "functions": [
+            ep.name for ep in entry_points if ep.mutability not in ("view", "pure")
+        ],
+        "invariants": [inv.id for inv in invariants],
+        "generatedFiles": [_HANDLER_REL, _SUITE_REL],
+        "scaffoldPath": _SUITE_REL,
+        "status": "generated",
+    }
+
+
+def fold_into_test_workspace(existing: dict | None, manifest: dict) -> dict:
+    """Record a generated harness in a ``test-workspace.json`` artefact dict."""
+    from audit_core.models import SuiteWorkspace
+
+    data = dict(existing) if existing else SuiteWorkspace().to_dict()
+    scaffolds = list(data.get("handlerScaffolds") or [])
+    scaffolds.append({
+        "contract": manifest["contract"],
+        "functions": manifest["functions"],
+        "invariants": manifest["invariants"],
+        "scaffoldPath": manifest["scaffoldPath"],
+        "status": "generated",
+    })
+    data["handlerScaffolds"] = scaffolds
+    harnesses = list(data.get("invariantHarnesses") or [])
+    harnesses.extend(manifest["generatedFiles"])
+    data["invariantHarnesses"] = harnesses
+    return data
