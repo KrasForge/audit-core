@@ -1612,6 +1612,25 @@ async def pragma_scan(
 
 
 @mcp.tool()
+async def ethvalue_scan(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 3.1.23 — ETH value accounting (msg.value in loop, locked ether)."""
+    from audit_core.phases.p3_automated_triage.ethvalue_scan import (
+        fold_into_static_analysis,
+        scan_repo,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    sa_path = o / "p3_automated_triage" / "static-analysis.json"
+    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
+    data = fold_into_static_analysis(existing, scan_repo(r))
+    return await _write_and_return(sa_path, data, ctx)
+
+
+@mcp.tool()
 async def access_scan(
     repo: str,
     output_dir: str | None = None,
