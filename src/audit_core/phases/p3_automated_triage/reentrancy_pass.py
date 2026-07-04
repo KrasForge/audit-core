@@ -1,0 +1,170 @@
+"""Phase 3 - Read-only and cross-function reentrancy pass.
+
+The classic blind spot Slither misses: view functions read mid-callback by other
+protocols (read-only reentrancy), and cross-function reentrancy via shared state
+with a lock on one entry point but not its pair. This pass is a source-level
+analysis (regex plus brace-matched function bodies) that reuses the call-graph
+notion of an external-call-then-state-write to flag both classes.
+
+This file adds the read-only reentrancy detector: a view getter that exposes
+state which a sibling function writes after an external call, so an integrating
+protocol calling the getter mid-callback consumes a stale value.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+# An external call that can hand control to an attacker before state settles.
+_EXTERNAL_CALL_RE = re.compile(
+    r"\.call\s*[({]|\.delegatecall|\.staticcall|\.transfer\s*\(|\.send\s*\(|"
+    r"safeTransfer(?:From)?\s*\(")
+
+_FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(", re.MULTILINE)
+
+_SKIP_DECL = (
+    "using", "event", "error", "modifier", "function", "struct", "enum",
+    "import", "pragma", "constructor", "return", "emit", "if", "for", "while",
+    "require", "assembly", "mapping",
+)
+_STATEVAR_RE = re.compile(
+    r"^(?:mapping\s*\(.*\)|[A-Za-z_][\w.\[\]]*)\s+"
+    r"(?:(?:public|private|internal|constant|immutable|override)\s+)*"
+    r"(?P<name>\w+)\s*(?:=.*)?;$")
+
+
+@dataclass(frozen=True)
+class ReentrancyFinding:
+    """A read-only or cross-function reentrancy exposure."""
+
+    kind: str          # read-only | cross-function
+    file: str
+    line: int
+    function: str
+    state_var: str
+    sibling: str
+    detail: str
+
+    def to_dict(self) -> dict:
+        return {
+            "kind": self.kind,
+            "file": self.file,
+            "line": self.line,
+            "function": self.function,
+            "stateVar": self.state_var,
+            "sibling": self.sibling,
+            "detail": self.detail,
+        }
+
+
+@dataclass(frozen=True)
+class _Func:
+    name: str
+    mods: str          # tokens between ) and { (visibility, mutability, modifiers)
+    body: str
+    line: int
+
+
+def _state_vars(text: str) -> set[str]:
+    """Best-effort set of contract-level state variable names (depth 1)."""
+    names: set[str] = set()
+    depth = 0
+    for line in text.splitlines():
+        stripped = line.strip()
+        if depth == 1 and stripped and not stripped.startswith(_SKIP_DECL):
+            m = _STATEVAR_RE.match(stripped)
+            if m:
+                names.add(m.group("name"))
+        # mapping state vars (handled separately, still at depth 1)
+        if depth == 1 and stripped.startswith("mapping"):
+            mm = re.match(r"mapping\s*\(.*\)\s+(?:public\s+|private\s+|internal\s+)*"
+                          r"(\w+)\s*;", stripped)
+            if mm:
+                names.add(mm.group(1))
+        depth += line.count("{") - line.count("}")
+    return names
+
+
+def _functions(text: str) -> list[_Func]:
+    funcs: list[_Func] = []
+    for m in _FUNC_RE.finditer(text):
+        paren = text.find("(", m.end() - 1)
+        # match parameter parens
+        depth, j = 0, paren
+        while j < len(text):
+            if text[j] == "(":
+                depth += 1
+            elif text[j] == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        brace = text.find("{", j)
+        semi = text.find(";", j)
+        if brace == -1 or (semi != -1 and semi < brace):
+            continue
+        mods = text[j + 1:brace]
+        # match body braces
+        depth, k = 0, brace
+        while k < len(text):
+            if text[k] == "{":
+                depth += 1
+            elif text[k] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            k += 1
+        funcs.append(_Func(
+            name=m.group(1), mods=mods, body=text[brace:k + 1],
+            line=text.count("\n", 0, m.start()) + 1,
+        ))
+    return funcs
+
+
+def _writes_after_external_call(func: _Func, state_vars: set[str]) -> set[str]:
+    """State vars written after the first external call in a function body."""
+    call = _EXTERNAL_CALL_RE.search(func.body)
+    if not call:
+        return set()
+    tail = func.body[call.end():]
+    dirty: set[str] = set()
+    for var in state_vars:
+        if re.search(rf"\b{re.escape(var)}\b\s*(?:\[[^\]]*\])?\s*(?:=(?!=)|[-+*/]=)", tail):
+            dirty.add(var)
+    return dirty
+
+
+def _is_view(func: _Func) -> bool:
+    return "view" in func.mods or "pure" in func.mods
+
+
+def find_read_only_reentrancy(sources: list[tuple[str, str]]) -> list[ReentrancyFinding]:
+    """Flag view getters exposing state a sibling dirties after an external call."""
+    findings: list[ReentrancyFinding] = []
+    for path, text in sources:
+        state_vars = _state_vars(text)
+        if not state_vars:
+            continue
+        funcs = _functions(text)
+
+        # var -> the sibling function that writes it after an external call
+        dirty: dict[str, str] = {}
+        for f in funcs:
+            if _is_view(f):
+                continue
+            for var in _writes_after_external_call(f, state_vars):
+                dirty.setdefault(var, f.name)
+
+        for f in funcs:
+            if not _is_view(f):
+                continue
+            for var in sorted(state_vars):
+                if var in dirty and re.search(rf"\b{re.escape(var)}\b", f.body):
+                    findings.append(ReentrancyFinding(
+                        kind="read-only", file=path, line=f.line,
+                        function=f.name, state_var=var, sibling=dirty[var],
+                        detail=(f"view {f.name} exposes {var}, which {dirty[var]} "
+                                "writes after an external call"),
+                    ))
+    return findings
