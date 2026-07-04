@@ -296,7 +296,7 @@ def extract_auth_surface(
         _log(f"found {len(entries)} auth-surface entries (Soroban)")
         return entries
 
-    entries: list[AuthEntry] = []
+    entries = []
     dirs = _sol_dirs(repo)
 
     if not skip_tools and which("slither"):

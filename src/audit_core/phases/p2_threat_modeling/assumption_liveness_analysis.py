@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import asdict
 from pathlib import Path
 
@@ -203,7 +203,7 @@ def _infer_who_pays(stmt: str, permissionless: bool) -> str:
 
 
 def import_assumptions_from_artifacts(
-    artifact_paths: list[str | Path],
+    artifact_paths: Sequence[str | Path],
 ) -> list[str]:
     """Extract assumption strings from prior audit phase JSON artefacts.
 

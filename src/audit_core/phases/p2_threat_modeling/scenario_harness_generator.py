@@ -114,7 +114,7 @@ def _gen_from_oapp_misuse(
         for sc in scenarios:
             if not isinstance(sc, dict):
                 continue
-            sid = sc.get("id", sc.get("title", "oapp-unknown"))
+            sid = str(sc.get("id", sc.get("title", "oapp-unknown")))
             title = sc.get("title", sid)
             severity = sc.get("severity", "medium")
             harnesses.append(HarnessScenario(
@@ -149,7 +149,7 @@ def _gen_from_config_interactions(
         for i, conflict in enumerate(conflicts):
             if not isinstance(conflict, dict):
                 continue
-            desc = conflict.get("description", conflict.get("conflict", f"conflict-{i}"))
+            desc = str(conflict.get("description", conflict.get("conflict", f"conflict-{i}")))
             severity = conflict.get("severity", "medium")
             harnesses.append(HarnessScenario(
                 id=f"H-cfg-{i}",
@@ -181,7 +181,7 @@ def _gen_from_message_lifecycle(
         for i, edge in enumerate(edges):
             if not isinstance(edge, dict):
                 continue
-            desc = edge.get("description", edge.get("title", f"edge-{i}"))
+            desc = str(edge.get("description", edge.get("title", f"edge-{i}")))
             severity = edge.get("severity", "medium")
             harnesses.append(HarnessScenario(
                 id=f"H-msg-{i}",
@@ -213,7 +213,7 @@ def _gen_from_vm_diff(
         for i, diff in enumerate(diffs):
             if not isinstance(diff, dict):
                 continue
-            desc = diff.get("description", diff.get("mismatch", f"diff-{i}"))
+            desc = str(diff.get("description", diff.get("mismatch", f"diff-{i}")))
             severity = diff.get("severity", "medium")
             harnesses.append(HarnessScenario(
                 id=f"H-vm-{i}",

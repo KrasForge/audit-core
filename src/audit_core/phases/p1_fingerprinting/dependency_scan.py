@@ -836,12 +836,12 @@ def _run_soroban_dependency_scan(
     for entry in rs_deps:
         dep_name, file_path = entry.split("|", 1)
         if dep_name not in dep_map:
-            dep_def = next((d for d in _SOROBAN_DEP_DEFS if d.name == dep_name), None)
-            if dep_def:
+            rs_def = next((d for d in _SOROBAN_DEP_DEFS if d.name == dep_name), None)
+            if rs_def:
                 dep_map[dep_name] = Dependency(
                     name=dep_name,
-                    type=dep_def.type,
-                    bugFamilies=list(dep_def.bugFamilies),
+                    type=rs_def.type,
+                    bugFamilies=list(rs_def.bugFamilies),
                 )
         if dep_name in dep_map:
             if file_path not in dep_map[dep_name].files:

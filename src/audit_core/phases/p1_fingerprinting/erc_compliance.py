@@ -11,6 +11,7 @@ ERC-1155 batch invariants, etc.).
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from pathlib import Path
 
 from audit_core.models import ErcComplianceCheck, ErcComplianceMatrix
@@ -265,7 +266,7 @@ def _check_erc1155_batch(source: str, contract: str) -> list[ErcComplianceCheck]
     return checks
 
 
-_CHECK_DISPATCHERS: dict[str, callable] = {
+_CHECK_DISPATCHERS: dict[str, Callable[..., list]] = {
     "ERC-4626": _check_erc4626_rounding,
     "ERC-2612": _check_erc2612_replay,
     "ERC-4337": _check_erc4337_validation,
