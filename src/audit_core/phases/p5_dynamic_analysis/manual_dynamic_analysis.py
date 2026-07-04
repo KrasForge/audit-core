@@ -55,7 +55,7 @@ def parse_forge_test_results(raw: str) -> list[SuiteRun]:
         return []
 
     runs: list[SuiteRun] = []
-    for filepath, suites in data.items():
+    for _filepath, suites in data.items():
         if not isinstance(suites, dict):
             continue
         for suite_name, suite in suites.items():

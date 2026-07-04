@@ -509,7 +509,7 @@ class TestMarkdownRendering:
 
 class TestOutputArtefacts:
     def test_saves_raw_markdown(self, tmp_path):
-        report = build_vm_semantic_diff_from_names(
+        build_vm_semantic_diff_from_names(
             "evm", "soroban", output_dir=tmp_path,
         )
         raw_file = tmp_path / "raw" / "vm-semantic-diff.txt"

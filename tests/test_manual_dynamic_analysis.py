@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 
-
 from audit_core.models import (
     DynamicAnalysisResults,
     ProvenProperty,
@@ -512,7 +511,7 @@ class TestRunManualDynamicAnalysis:
         out = tmp_path / "out" / "p5_dynamic_analysis"
         out.mkdir(parents=True)
 
-        result = run_manual_dynamic_analysis(
+        run_manual_dynamic_analysis(
             tmp_path, {},
             findings=findings,
             output_dir=out,

@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-
 from audit_core.models import (
     ErcComplianceDiff,
 )
@@ -1412,7 +1411,7 @@ class TestCheckErc2612Deep:
         assert ecr_diffs[0].risk == "critical"
 
     def test_ecrecover_present_ok(self):
-        diffs = _check_erc2612("Good.sol", ERC2612_PERMIT_SOL)
+        _check_erc2612("Good.sol", ERC2612_PERMIT_SOL)
         # Compliant permit has ecrecover comment; the check looks for ecrecover keyword
         # In the fixture, the body doesn't have ecrecover (it has a comment)
         # so this might flag — that's intentional, the checker needs actual ecrecover

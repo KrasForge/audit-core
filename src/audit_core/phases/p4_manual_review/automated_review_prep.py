@@ -334,9 +334,6 @@ def _auth_rs(repo: Path) -> list[AuthEntry]:
                 # Collect up to 40 lines of the function body
                 body = "\n".join(lines[i: i + 40])
                 has_auth = bool(_RS_REQUIRE_AUTH_RE.search(body))
-                # Detect Address params (candidates for require_auth)
-                param_text = m.group(2)
-                addr_params = re.findall(r"(\w+)\s*:\s*Address\b", param_text)
                 # Build modifiers: list auth calls found or empty if none
                 modifiers = ["require_auth"] if has_auth else []
                 # State vars written: a simple heuristic
@@ -739,7 +736,6 @@ def _gas_rs(repo: Path) -> list[GasPattern]:
     """Pure-Python Rust/Soroban DoS pattern scanner."""
     results: list[GasPattern] = []
     compiled = [(re.compile(p), lbl) for p, lbl in _RS_GAS_PATTERNS]
-    fn_re = re.compile(r"pub(?:\s+\w+)?\s+fn\s+(\w+)\s*\(")
 
     for rs in _rs_source_files(repo):
         try:
@@ -751,11 +747,7 @@ def _gas_rs(repo: Path) -> list[GasPattern]:
         except ValueError:
             rel = rs.name
 
-        current_fn = ""
         for i, line in enumerate(text.splitlines(), 1):
-            fm = fn_re.search(line)
-            if fm:
-                current_fn = fm.group(1)
             for regex, label in compiled:
                 if regex.search(line):
                     results.append(GasPattern(

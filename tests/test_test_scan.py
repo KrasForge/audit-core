@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-
-
 from audit_core.phases.p1_fingerprinting.test_scan import (
     _CATEGORY_PATTERNS,
     _FORK_USAGE,

@@ -48,9 +48,9 @@ def _git_contributor_count(repo: Path) -> int:
     )
     if result.returncode != 0 or not result.stdout:
         return 0
-    return len(set(
+    return len({
         line.strip() for line in result.stdout.strip().splitlines() if line.strip()
-    ))
+    })
 
 
 _TODO_PATTERN = re.compile(

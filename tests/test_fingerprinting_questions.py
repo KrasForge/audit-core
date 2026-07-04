@@ -665,7 +665,6 @@ class TestUpgradeProxyRisks:
 
 from pathlib import Path
 
-
 from audit_core.models import (
     AsyncBoundary,
     AttackSurface,

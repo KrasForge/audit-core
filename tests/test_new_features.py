@@ -6,7 +6,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-
 # ── Feature 3: Storage Layout Diff ──────────────────────────────────────
 
 

@@ -1332,7 +1332,7 @@ class TestSorobanAttackTrees:
         """Soroban should always get auth, cross-contract, storage, resource."""
         fp = {"framework": "soroban"}
         trees = build_attack_trees(fp, {})
-        ids = set(t.id for t in trees)
+        ids = {t.id for t in trees}
         expected = {
             "soroban-auth-bypass",
             "soroban-cross-contract-exploit",

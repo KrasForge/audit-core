@@ -2985,8 +2985,8 @@ def run_graph_analysis(
         all_dfg_text += content + "\n"
         # Count lines for metadata
         dep_lines = [
-            l for l in content.splitlines()
-            if "->" in l or "dependent on" in l.lower()
+            ln for ln in content.splitlines()
+            if "->" in ln or "dependent on" in ln.lower()
         ]
         parsed_graphs.append(ParsedGraphMeta(
             source=rel_path,
@@ -3263,7 +3263,7 @@ def cross_ref_cfg_hotspots_with_triage(
             "cyclomaticComplexity": hs.get("cyclomaticComplexity", 0),
             "loops": hs.get("loops", 0),
             "hasHookCallback": hs.get("hasHookCallback", False),
-            "triageDetectors": sorted({l.get("detector", "") for l in matching}),
+            "triageDetectors": sorted({d.get("detector", "") for d in matching}),
             "triageFindings": matching[:10],
             "confirmedLeadsCount": len(matching),
         })
@@ -3429,7 +3429,7 @@ def find_ro_reentrancy_with_triage(
             "readsSlots": entry.get("readsSlots", []),
             "dirtyDuring": entry.get("dirtyDuring", {}),
             "triageFindings": matching[:10],
-            "triageDetectors": sorted({l.get("detector", "") for l in matching}),
+            "triageDetectors": sorted({d.get("detector", "") for d in matching}),
         })
 
     results.sort(key=lambda x: _GRAPH_SEV_ORDER.get(x["risk"], 0), reverse=True)
@@ -3579,8 +3579,8 @@ def correlate_taint_flows_with_triage(
             if t_stem == c_stem or t_stem in c_stem or c_stem in t_stem:
                 # Prefer function-level match
                 fn_matches = [
-                    l for l in t_findings
-                    if fn_stem and fn_stem in l.get("file", "").lower()
+                    tf for tf in t_findings
+                    if fn_stem and fn_stem in tf.get("file", "").lower()
                 ]
                 matching.extend(fn_matches if fn_matches else t_findings)
 
@@ -3591,7 +3591,7 @@ def correlate_taint_flows_with_triage(
             "taintSource": tf.get("taintSource"),
             "valueFlowType": tf.get("valueFlowType"),
             "risk": risk,
-            "triageDetectors": sorted({l.get("detector", "") for l in matching}),
+            "triageDetectors": sorted({d.get("detector", "") for d in matching}),
             "triageFindings": matching[:10],
             "corroborationCount": len(matching),
         })
@@ -3657,7 +3657,7 @@ def find_dead_code_in_security_context(
             "unreachableBlocks": dh.get("unreachableBlocks", 0),
             "securityContext": ctx,
             "riskLevel": risk,
-            "triageDetectors": sorted({l.get("detector", "") for l in matching}),
+            "triageDetectors": sorted({d.get("detector", "") for d in matching}),
             "triageFindings": matching[:10],
         })
 
