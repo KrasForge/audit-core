@@ -14,7 +14,14 @@ site's direction (floor, ceil, or unknown).
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+from audit_core.models import (
+    StaticAnalysis,
+    StaticAnalysisFinding,
+    StaticAnalysisRun,
+)
 
 # A division operator: a "/" that is not part of "//", "/*", "*/", or "/=".
 _DIV_RE = re.compile(r"(?<![/*])/(?![/*=])")
@@ -325,3 +332,79 @@ def find_precision_shapes(source_text: str, file: str = "") -> list[PrecisionIss
             ))
 
     return issues
+
+
+# -- static-analysis output --------------------------------------------------
+
+# Rounding and precision bugs are DASP-3 (Arithmetic). Severity and confidence
+# are tuned so the high-signal shapes promote and the noisier ones are demoted
+# rather than dropped, per the roadmap.
+_DASP = "DASP-3 Arithmetic"
+_SHAPE_META = {
+    "div-before-mul": ("divide-before-multiply", "medium", "high"),
+    "unchecked-sub-after-div": ("unchecked-sub-after-div", "medium", "low"),
+    "first-depositor-inflation": ("first-depositor-inflation", "high", "medium"),
+    "round-trip-conversion": ("round-trip-conversion", "medium", "low"),
+}
+
+
+def scan_findings(sources: list[tuple[str, str]]) -> list[StaticAnalysisFinding]:
+    """Rounding and precision findings for a set of ``(path, text)`` sources."""
+    out: list[StaticAnalysisFinding] = []
+    for path, text in sources:
+        for issue in classify_rounding(text, path):
+            out.append(StaticAnalysisFinding(
+                detector="rounding-direction",
+                severity="medium",
+                file=issue.site.file,
+                line=issue.site.line,
+                description=(
+                    f"[{_DASP}] {issue.rationale} "
+                    f"(function {issue.function}, credits {issue.credits})"
+                ),
+                confidence="medium",
+            ))
+        for shape in find_precision_shapes(text, path):
+            detector, severity, confidence = _SHAPE_META.get(
+                shape.shape, (shape.shape, "medium", "low"))
+            out.append(StaticAnalysisFinding(
+                detector=detector,
+                severity=severity,
+                file=shape.file,
+                line=shape.line,
+                description=f"[{_DASP}] {shape.rationale}",
+                confidence=confidence,
+            ))
+    return out
+
+
+def build_run(findings: list[StaticAnalysisFinding]) -> StaticAnalysisRun:
+    """Wrap rounding findings in a static-analysis run."""
+    return StaticAnalysisRun(
+        tool="rounding-scan",
+        command="audit-core rounding-scan",
+        pathFilters=[],
+        findings=findings,
+    )
+
+
+def scan_repo(repo: Path) -> list[StaticAnalysisFinding]:
+    """Scan a repo's in-scope Solidity for rounding and precision findings."""
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+
+    return scan_findings(gather_sources(Path(repo)))
+
+
+def fold_into_static_analysis(
+    existing: dict | None, findings: list[StaticAnalysisFinding],
+) -> dict:
+    """Append a rounding-scan run to a static-analysis artefact dict.
+
+    The findings carry a DASP tag, severity, and confidence, so they flow through
+    the existing triage and severity pipeline like any other static-analysis run.
+    """
+    data = dict(existing) if existing else StaticAnalysis().to_dict()
+    runs = list(data.get("runs") or [])
+    runs.append(asdict(build_run(findings)))
+    data["runs"] = runs
+    return data
