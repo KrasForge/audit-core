@@ -88,7 +88,7 @@ def test_all_tools_registered() -> None:
         "review_prep", "review_workspace",
         "add_finding", "add_suspicious_site",
         "promote_to_exploit_candidate", "add_untested_invariant",
-        "test_prep", "test_workspace", "test_results",
+        "test_prep", "test_workspace", "gen_invariants", "test_results",
         "exploit_prep", "exploit_validation", "validated_findings",
         "economic_modeling",
         "severity_prep", "severity_calibration", "severity_triage",

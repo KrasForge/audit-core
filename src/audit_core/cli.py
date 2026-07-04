@@ -2480,6 +2480,53 @@ def _cmd_test_workspace(args: argparse.Namespace) -> None:
     _emit(tw_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
+def _cmd_gen_invariants(args: argparse.Namespace) -> None:
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
+        fold_into_test_results,
+        fold_into_test_workspace,
+        generate_from_repo,
+        run_invariants,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p5_dir = output_dir / "p5_dynamic_analysis"
+
+    invariants_data = _load_json(
+        args.invariants,
+        output_dir / "p2_threat_modeling" / "invariants.json",
+        None,
+        "invariants.json",
+    )
+    manifest = generate_from_repo(
+        repo, gather_sources(repo), invariants_data, args.target)
+
+    tw_path = p5_dir / "test-workspace.json"
+    existing_tw = None
+    if tw_path.is_file():
+        try:
+            existing_tw = json.loads(tw_path.read_text())
+        except (json.JSONDecodeError, OSError):
+            existing_tw = None
+    _emit(tw_path, fold_into_test_workspace(existing_tw, manifest))
+
+    if args.run:
+        result = run_invariants(repo, skip_tools=args.skip_tools)
+        tr_path = p5_dir / "test-results.json"
+        existing_tr = None
+        if tr_path.is_file():
+            try:
+                existing_tr = json.loads(tr_path.read_text())
+            except (json.JSONDecodeError, OSError):
+                existing_tr = None
+        _emit(tr_path, fold_into_test_results(existing_tr, result))
+
+
 def _cmd_test_results(args: argparse.Namespace) -> None:
     from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (
         run_manual_dynamic_analysis,
@@ -4256,6 +4303,25 @@ def main() -> None:
         help="Skip external tools (forge, hardhat, ape, trace2inv, …)",
     )
     p_tp.set_defaults(func=_cmd_test_prep)
+
+    # ── 5B gen-invariants ────────────────────────────────────────────
+    p_gi = sub.add_parser(
+        "gen-invariants",
+        help="Phase 5B — generate a runnable Foundry invariant suite",
+    )
+    p_gi.add_argument("repo", type=Path, help="Path to the target repository")
+    p_gi.add_argument("--invariants", type=Path, default=None)
+    p_gi.add_argument("--target", type=str, default=None, help="Target contract name")
+    p_gi.add_argument(
+        "--run", action="store_true",
+        help="Run the suite with forge test and ingest violations",
+    )
+    p_gi.add_argument("--skip-tools", action="store_true", help="Do not invoke forge")
+    p_gi.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_gi.set_defaults(func=_cmd_gen_invariants)
 
     # ── 5B test-workspace ────────────────────────────────────────────
     p_tw = sub.add_parser(
