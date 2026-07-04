@@ -2518,6 +2518,15 @@ def _cmd_ethvalue_scan(args: argparse.Namespace) -> None:
     _fold_scan_into_static_analysis(args, scan_repo(repo), "ethvalue-scan")
 
 
+def _cmd_storage_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.storage_scan import scan_repo
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(args, scan_repo(repo), "storage-scan")
+
+
 def _cmd_token_scan(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.token_signature_scan import (
         scan_repo_tokens,
@@ -4712,6 +4721,18 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_ev.set_defaults(func=_cmd_ethvalue_scan)
+
+    # ── 3.1.24 storage-scan ──────────────────────────────────────────
+    p_st = sub.add_parser(
+        "storage-scan",
+        help="Phase 3.1.24 — storage / memory safety → static-analysis.json",
+    )
+    p_st.add_argument("repo", type=Path, help="Path to the target repository")
+    p_st.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_st.set_defaults(func=_cmd_storage_scan)
 
     # ── 3.1.5 token-scan ─────────────────────────────────────────────
     p_tk = sub.add_parser(

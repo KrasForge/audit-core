@@ -87,7 +87,7 @@ def test_all_tools_registered() -> None:
         "oracle_scan", "arithmetic_scan", "access_scan", "proxy_scan",
         "dos_scan", "mev_scan", "lowlevel_scan", "randomness_scan", "vault_scan",
         "governance_scan", "bridge_scan", "gas_scan", "validation_scan", "nft_scan",
-        "emergency_scan", "pragma_scan", "ethvalue_scan",
+        "emergency_scan", "pragma_scan", "ethvalue_scan", "storage_scan",
         "token_scan", "signature_scan",
         "triage_workflow",
         "known_exploit_matching", "coverage_analysis",
