@@ -2550,6 +2550,15 @@ def _cmd_erc20_scan(args: argparse.Namespace) -> None:
     _fold_scan_into_static_analysis(args, scan_repo(repo), "erc20-scan")
 
 
+def _cmd_balance_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.balance_scan import scan_repo
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(args, scan_repo(repo), "balance-scan")
+
+
 def _cmd_scan_all(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.scan_all import (
         fold_into_static_analysis,
@@ -4814,6 +4823,18 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_erc.set_defaults(func=_cmd_erc20_scan)
+
+    # ── 3.1.28 balance-scan ──────────────────────────────────────────
+    p_bal = sub.add_parser(
+        "balance-scan",
+        help="Phase 3.1.28 — balance assumption / forced ether → static-analysis.json",
+    )
+    p_bal.add_argument("repo", type=Path, help="Path to the target repository")
+    p_bal.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_bal.set_defaults(func=_cmd_balance_scan)
 
     # ── 3.1.5 token-scan ─────────────────────────────────────────────
     p_tk = sub.add_parser(
