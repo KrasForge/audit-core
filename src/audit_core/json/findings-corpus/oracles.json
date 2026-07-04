@@ -1,0 +1,30 @@
+[
+  {
+    "id": "spot-price-manipulation",
+    "category": "oracle",
+    "erc": "",
+    "pattern": "spot-price",
+    "title": "Spot reserves used as a price (flash-loan manipulable)",
+    "preconditions": [
+      "a price is derived from getReserves or a live pool balance",
+      "no TWAP or external oracle guards the quote"
+    ],
+    "smell": "getReserves\\(",
+    "severityPrior": "high",
+    "example": "https://github.com/Uniswap/v2-periphery/blob/master/contracts/libraries/UniswapV2OracleLibrary.sol"
+  },
+  {
+    "id": "stale-oracle-answer",
+    "category": "oracle",
+    "erc": "",
+    "pattern": "chainlink-staleness",
+    "title": "Chainlink answer used without staleness / round checks",
+    "preconditions": [
+      "latestRoundData is consumed for a price",
+      "updatedAt / answeredInRound / positive-answer checks are missing"
+    ],
+    "smell": "latestRoundData\\(",
+    "severityPrior": "medium",
+    "example": "https://docs.chain.link/data-feeds/historical-data"
+  }
+]
