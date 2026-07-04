@@ -2473,6 +2473,15 @@ def _cmd_gas_scan(args: argparse.Namespace) -> None:
     _fold_scan_into_static_analysis(args, scan_repo(repo), "gas-scan")
 
 
+def _cmd_validation_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.validation_scan import scan_repo
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(args, scan_repo(repo), "validation-scan")
+
+
 def _cmd_token_scan(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.token_signature_scan import (
         scan_repo_tokens,
@@ -4607,6 +4616,18 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_gs.set_defaults(func=_cmd_gas_scan)
+
+    # ── 3.1.19 validation-scan ───────────────────────────────────────
+    p_vs = sub.add_parser(
+        "validation-scan",
+        help="Phase 3.1.19 — input validation (zero-address, approvals) → static-analysis.json",
+    )
+    p_vs.add_argument("repo", type=Path, help="Path to the target repository")
+    p_vs.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_vs.set_defaults(func=_cmd_validation_scan)
 
     # ── 3.1.5 token-scan ─────────────────────────────────────────────
     p_tk = sub.add_parser(
