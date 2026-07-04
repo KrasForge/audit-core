@@ -2455,6 +2455,15 @@ def _cmd_governance_scan(args: argparse.Namespace) -> None:
     _fold_scan_into_static_analysis(args, scan_repo(repo), "governance-scan")
 
 
+def _cmd_bridge_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.bridge_scan import scan_repo
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(args, scan_repo(repo), "bridge-scan")
+
+
 def _cmd_token_scan(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.token_signature_scan import (
         scan_repo_tokens,
@@ -4565,6 +4574,18 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_gv.set_defaults(func=_cmd_governance_scan)
+
+    # ── 3.1.17 bridge-scan ───────────────────────────────────────────
+    p_br = sub.add_parser(
+        "bridge-scan",
+        help="Phase 3.1.17 — cross-chain / bridge safety → static-analysis.json",
+    )
+    p_br.add_argument("repo", type=Path, help="Path to the target repository")
+    p_br.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_br.set_defaults(func=_cmd_bridge_scan)
 
     # ── 3.1.5 token-scan ─────────────────────────────────────────────
     p_tk = sub.add_parser(
