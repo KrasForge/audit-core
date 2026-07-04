@@ -1,0 +1,73 @@
+{
+  "name": "uniswap-v2-core",
+  "version": "1.0.0",
+  "sourceUrl": "https://github.com/Uniswap/v2-core",
+  "contracts": [
+    {
+      "name": "UniswapV2Pair",
+      "signatures": [
+        "MINIMUM_LIQUIDITY()",
+        "factory()",
+        "token0()",
+        "token1()",
+        "getReserves()",
+        "price0CumulativeLast()",
+        "price1CumulativeLast()",
+        "kLast()",
+        "mint(address)",
+        "burn(address)",
+        "swap(uint256,uint256,address,bytes)",
+        "skim(address)",
+        "sync()",
+        "initialize(address,address)",
+        "name()",
+        "symbol()",
+        "decimals()",
+        "totalSupply()",
+        "balanceOf(address)",
+        "allowance(address,address)",
+        "approve(address,uint256)",
+        "transfer(address,uint256)",
+        "transferFrom(address,address,uint256)",
+        "DOMAIN_SEPARATOR()",
+        "PERMIT_TYPEHASH()",
+        "nonces(address)",
+        "permit(address,address,uint256,uint256,uint8,bytes32,bytes32)"
+      ],
+      "sourceHash": ""
+    },
+    {
+      "name": "UniswapV2Factory",
+      "signatures": [
+        "feeTo()",
+        "feeToSetter()",
+        "getPair(address,address)",
+        "allPairs(uint256)",
+        "allPairsLength()",
+        "createPair(address,address)",
+        "setFeeTo(address)",
+        "setFeeToSetter(address)"
+      ],
+      "sourceHash": ""
+    },
+    {
+      "name": "UniswapV2ERC20",
+      "signatures": [
+        "name()",
+        "symbol()",
+        "decimals()",
+        "totalSupply()",
+        "balanceOf(address)",
+        "allowance(address,address)",
+        "DOMAIN_SEPARATOR()",
+        "PERMIT_TYPEHASH()",
+        "nonces(address)",
+        "approve(address,uint256)",
+        "transfer(address,uint256)",
+        "transferFrom(address,address,uint256)",
+        "permit(address,address,uint256,uint256,uint8,bytes32,bytes32)"
+      ],
+      "sourceHash": ""
+    }
+  ]
+}
