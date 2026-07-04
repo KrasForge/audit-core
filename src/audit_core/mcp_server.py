@@ -1317,6 +1317,35 @@ async def rounding_scan(
 
 
 @mcp.tool()
+async def reentrancy(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 3.1.4 — Read-only and cross-function reentrancy.
+
+    Flags view getters exposing state dirtied mid-callback and unguarded
+    cross-function shared-state writes, folding findings into static-analysis.json.
+    Consumes graph-analysis.json call-graph facts when present.
+    """
+    from audit_core.phases.p3_automated_triage.reentrancy_pass import (
+        fold_into_static_analysis,
+        graph_facts_from_artefact,
+        scan_repo,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    graph = _upstream(o, "p1_fingerprinting", "graph-analysis.json")
+    facts = graph_facts_from_artefact(graph) if graph else None
+    if facts is not None and not facts.external_call_functions:
+        facts = None
+    sa_path = o / "p3_automated_triage" / "static-analysis.json"
+    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
+    data = fold_into_static_analysis(existing, scan_repo(r, facts))
+    return await _write_and_return(sa_path, data, ctx)
+
+
+@mcp.tool()
 async def triage_workflow(
     repo: str,
     output_dir: str | None = None,
