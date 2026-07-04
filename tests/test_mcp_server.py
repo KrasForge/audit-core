@@ -88,7 +88,7 @@ def test_all_tools_registered() -> None:
         "emergency_scan", "pragma_scan", "ethvalue_scan", "storage_scan",
         "encoding_scan", "erc20_scan", "balance_scan", "gasparam_scan",
         "unicode_scan", "oracle_guard_scan", "account_compat_scan",
-        "identifier_scan", "scan_all",
+        "identifier_scan", "context_hazard_scan", "scan_all",
         "token_scan", "signature_scan",
         "triage_workflow",
         "known_exploit_matching", "coverage_analysis",
