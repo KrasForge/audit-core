@@ -2401,6 +2401,15 @@ def _cmd_proxy_scan(args: argparse.Namespace) -> None:
     _fold_scan_into_static_analysis(args, scan_repo(repo), "proxy-scan")
 
 
+def _cmd_dos_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.dos_scan import scan_repo
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(args, scan_repo(repo), "dos-scan")
+
+
 def _cmd_token_scan(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.token_signature_scan import (
         scan_repo_tokens,
@@ -4439,6 +4448,18 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_px.set_defaults(func=_cmd_proxy_scan)
+
+    # ── 3.1.11 dos-scan ──────────────────────────────────────────────
+    p_ds = sub.add_parser(
+        "dos-scan",
+        help="Phase 3.1.11 — denial-of-service / griefing → static-analysis.json",
+    )
+    p_ds.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ds.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ds.set_defaults(func=_cmd_dos_scan)
 
     # ── 3.1.5 token-scan ─────────────────────────────────────────────
     p_tk = sub.add_parser(
