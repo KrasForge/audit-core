@@ -2247,6 +2247,55 @@ def _render_economic_modeling(d: dict) -> str:
 # Renderer registry
 # ---------------------------------------------------------------------------
 
+def _render_fork_delta(d: dict) -> str:
+    parts: list[str] = [_h1("Fork-Delta Review Queue")]
+    forks = d.get("forks", []) or []
+    if not forks:
+        parts.append("\n_No forks of known upstreams identified._")
+        return "\n".join(parts)
+
+    parts.append(f"**Forks identified:** {len(forks)}")
+
+    frows: list[list[str]] = []
+    for f in forks:
+        frows.append([
+            f.get("contract", ""),
+            f"{f.get('forkBase', '')}@{f.get('version', '')}",
+            f.get("baseContract", ""),
+            str(f.get("confidence", "")),
+            f"{f.get('matchedSelectors', '')}/{f.get('baseSelectors', '')}",
+            "yes" if f.get("snapshotAvailable") else "no",
+        ])
+    parts.append(_h2("Identified Forks"))
+    parts.append(_table(
+        ["Contract", "Base", "Base Contract", "Confidence", "Selectors", "Snapshot"],
+        frows,
+    ))
+
+    hunks = [h for f in forks for h in (f.get("changedHunks") or [])]
+    hunks.sort(key=lambda h: (
+        -float(h.get("score", 0) or 0), h.get("file", ""), h.get("startLine", 0),
+    ))
+    parts.append(_h2("Prioritised Review Queue"))
+    if hunks:
+        rows: list[list[str]] = []
+        for h in hunks:
+            loc = f"{h.get('file', '')}:{h.get('startLine', '')}-{h.get('endLine', '')}"
+            rows.append([
+                loc,
+                h.get("kind", ""),
+                ", ".join(h.get("riskTags", []) or []),
+                str(h.get("score", "")),
+            ])
+        parts.append(_table(["Location", "Kind", "Risk Tags", "Score"], rows))
+    else:
+        parts.append(
+            "\n_Forks identified but no vendored base snapshot to diff against; "
+            "add a base snapshot to populate the queue._"
+        )
+    return "\n".join(parts)
+
+
 _RENDERERS: dict[str, Callable[[dict], str]] = {
     # Phase 0
     "scope.json": _render_scope,
@@ -2261,6 +2310,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "recon.json": _render_recon,
     "visualizations.json": _render_visualizations,
     "graph-analysis.json": _render_graph_analysis,
+    "fork-delta.json": _render_fork_delta,
     # Phase 1 — composability detectors
     "composability-assumptions.json": _render_composability_assumptions,
     "token-compatibility.json": _render_token_compatibility,
