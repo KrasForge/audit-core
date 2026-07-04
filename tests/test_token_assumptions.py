@@ -58,6 +58,58 @@ class TestFeeOnTransfer:
         assert _shapes(src) == set()
 
 
+class TestUnsafeApprove:
+    def test_raw_nonzero_approve_flags(self):
+        assert "unsafe-approve" in _shapes(
+            "function f() external { IERC20(t).approve(spender, amount); }")
+
+    def test_safe_approve_is_quiet(self):
+        assert "unsafe-approve" not in _shapes(
+            "function f() external { IERC20(t).forceApprove(spender, amount); }")
+
+    def test_safe_increase_allowance_is_quiet(self):
+        assert "unsafe-approve" not in _shapes(
+            "function f() external { IERC20(t).safeIncreaseAllowance(spender, x); }")
+
+    def test_zero_reset_is_quiet(self):
+        assert "unsafe-approve" not in _shapes(
+            "function f() external { IERC20(t).approve(spender, 0); }")
+
+
+class TestErc777:
+    def test_tokens_received_hook_flags(self):
+        src = """
+        contract Vault {
+            function tokensReceived(address, address, address, uint256, bytes calldata, bytes calldata)
+                external { balances[msg.sender] += 1; }
+        }
+        """
+        assert "erc777-reentrancy" in _shapes(src)
+
+    def test_plain_erc20_is_quiet(self):
+        assert "erc777-reentrancy" not in _shapes(
+            "function f() external { IERC20(t).safeTransfer(to, amount); }")
+
+
+class TestHardcodedDecimals:
+    def test_scale_with_token_op_flags(self):
+        src = """
+        function price(uint256 amount) external {
+            uint256 scaled = amount * 1e18 / IERC20(t).balanceOf(address(this));
+            IERC20(t).safeTransfer(msg.sender, scaled);
+        }
+        """
+        assert "hardcoded-decimals" in _shapes(src)
+
+    def test_scale_without_token_op_is_quiet(self):
+        src = """
+        function ratio(uint256 a, uint256 b) external pure returns (uint256) {
+            return a * 1e18 / b;
+        }
+        """
+        assert "hardcoded-decimals" not in _shapes(src)
+
+
 def test_issue_to_dict_shape():
     issue = find_token_issues([("T.sol", "function f() external { IERC20(t).transfer(a, b); }")])[0]
     assert set(issue.to_dict()) == {"shape", "file", "line", "snippet", "rationale"}
