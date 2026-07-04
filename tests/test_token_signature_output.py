@@ -37,6 +37,25 @@ def test_signature_findings_high_severity_and_tag():
     assert all("signature-replay" in f.description for f in findings)
 
 
+def test_new_weird_erc20_shapes_carry_meta():
+    src = """
+    contract W {
+        function f() external { IERC20(t).approve(spender, amount); }
+        function tokensReceived(address, address, address, uint256, bytes calldata, bytes calldata)
+            external { credited[msg.sender] += 1; }
+        function price(uint256 a) external {
+            uint256 s = a * 1e18 / IERC20(t).balanceOf(address(this));
+            IERC20(t).safeTransfer(msg.sender, s);
+        }
+    }
+    """
+    by_detector = {f.detector: f for f in token_findings([("W.sol", src)])}
+    assert "DASP-9" in by_detector["unsafe-approve"].description
+    assert by_detector["unsafe-approve"].confidence == "medium"
+    assert "DASP-1" in by_detector["erc777-reentrancy"].description
+    assert by_detector["hardcoded-decimals"].severity == "low"
+
+
 def test_no_arrows_in_descriptions():
     for f in token_findings([("T.sol", TOKEN_SRC)]) + signature_findings([("T.sol", SIG_SRC)]):
         assert "->" not in f.description

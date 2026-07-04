@@ -27,6 +27,12 @@ _TOKEN_META = {
         "unchecked-transfer", "medium", "high", "DASP-4 Unchecked return values"),
     "fee-on-transfer": (
         "fee-on-transfer", "medium", "medium", "DASP-9 Token integration"),
+    "unsafe-approve": (
+        "unsafe-approve", "medium", "medium", "DASP-9 Token integration"),
+    "erc777-reentrancy": (
+        "erc777-reentrancy", "medium", "low", "DASP-1 Reentrancy"),
+    "hardcoded-decimals": (
+        "hardcoded-decimals", "low", "low", "DASP-9 Token integration"),
 }
 _SIG_TAG = "signature-replay"
 
