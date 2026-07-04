@@ -2346,6 +2346,43 @@ def _cmd_rounding_scan(args: argparse.Namespace) -> None:
     _emit(sa_path, data, markdown=getattr(args, "markdown", False))
 
 
+def _cmd_reentrancy(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.reentrancy_pass import (
+        fold_into_static_analysis,
+        graph_facts_from_artefact,
+        scan_repo,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+
+    graph = _load_json(
+        args.graph_analysis,
+        output_dir / "p1_fingerprinting" / "graph-analysis.json",
+        None,
+        "graph-analysis.json",
+    )
+    facts = graph_facts_from_artefact(graph) if graph else None
+    # Fall back to the source scan when the graph carries no external-call facts.
+    if facts is not None and not facts.external_call_functions:
+        facts = None
+
+    sa_path = output_dir / "p3_automated_triage" / "static-analysis.json"
+    existing: dict | None = None
+    if sa_path.is_file():
+        try:
+            existing = json.loads(sa_path.read_text())
+        except (json.JSONDecodeError, OSError):
+            existing = None
+
+    data = fold_into_static_analysis(existing, scan_repo(repo, facts))
+    _emit(sa_path, data, markdown=getattr(args, "markdown", False))
+
+
 def _cmd_coverage_analysis(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.coverage_analysis import (
         run_coverage_analysis,
@@ -4264,6 +4301,19 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_rs.set_defaults(func=_cmd_rounding_scan)
+
+    # ── 3.1.4 reentrancy ─────────────────────────────────────────────
+    p_re = sub.add_parser(
+        "reentrancy",
+        help="Phase 3.1.4 — read-only / cross-function reentrancy → static-analysis.json",
+    )
+    p_re.add_argument("repo", type=Path, help="Path to the target repository")
+    p_re.add_argument("--graph-analysis", type=Path, default=None, dest="graph_analysis")
+    p_re.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_re.set_defaults(func=_cmd_reentrancy)
 
     # ── 3.3 coverage-analysis ────────────────────────────────────────
     p_cov = sub.add_parser(
