@@ -135,6 +135,31 @@ owner-gated operations.
 A floating pragma (`^` / `>=`) that lets the contract compile under an unintended
 compiler, and a pre-0.8 pragma that lacks built-in overflow checks.
 
+## Third wave
+
+Three more families reach EVM bug classes the first two waves did not touch.
+
+### W. ETH value accounting
+
+`msg.value` read inside a loop (a `payable` batch or multicall reuses the same
+value on every iteration, so one deposit is credited many times), and locked
+ether (a contract that accepts ETH through a `payable` function or `receive` /
+`fallback` but exposes no path to send ETH back out).
+
+### X. Storage and memory safety
+
+`delete` applied to a mapping variable (a silent no-op that leaves every entry in
+place), and an uninitialized storage pointer (a struct-typed `storage` local
+declared with no initializer, which aliases slot zero and corrupts state).
+
+### Y. Encoding and assembly
+
+`keccak256(abi.encodePacked(...))` over two or more arguments, where dynamic
+types make the packed encoding ambiguous and two different inputs hash the same
+(breaking signature and Merkle checks), and an `extcodesize` / `code.length` /
+`isContract` gate used to block contracts, which a caller bypasses from within
+its constructor.
+
 ## Conventions
 
 Every family follows the established discipline: real detectors with golden
