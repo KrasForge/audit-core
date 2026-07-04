@@ -118,3 +118,48 @@ def find_spot_price(sources: list[tuple[str, str]]) -> list[OracleIssue]:
 def find_oracle_issues(sources: list[tuple[str, str]]) -> list[OracleIssue]:
     """Both oracle detectors combined."""
     return find_stale_oracle(sources) + find_spot_price(sources)
+
+
+# -- static-analysis output --------------------------------------------------
+
+from dataclasses import asdict  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+from audit_core.models import (  # noqa: E402
+    StaticAnalysis,
+    StaticAnalysisFinding,
+    StaticAnalysisRun,
+)
+
+_DASP = "oracle-manipulation"
+
+
+def scan_findings(sources: list[tuple[str, str]]) -> list[StaticAnalysisFinding]:
+    out: list[StaticAnalysisFinding] = []
+    for issue in find_oracle_issues(sources):
+        out.append(StaticAnalysisFinding(
+            detector=issue.shape, severity="high", file=issue.file, line=issue.line,
+            description=f"[{_DASP}] {issue.rationale}", confidence="medium"))
+    return out
+
+
+def build_run(findings: list[StaticAnalysisFinding]) -> StaticAnalysisRun:
+    return StaticAnalysisRun(
+        tool="oracle-scan", command="audit-core oracle-scan",
+        pathFilters=[], findings=findings)
+
+
+def scan_repo(repo: Path) -> list[StaticAnalysisFinding]:
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+
+    return scan_findings(gather_sources(Path(repo)))
+
+
+def fold_into_static_analysis(
+    existing: dict | None, findings: list[StaticAnalysisFinding],
+) -> dict:
+    data = dict(existing) if existing else StaticAnalysis().to_dict()
+    runs = list(data.get("runs") or [])
+    runs.append(asdict(build_run(findings)))
+    data["runs"] = runs
+    return data
