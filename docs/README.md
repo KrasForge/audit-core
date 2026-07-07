@@ -1,0 +1,181 @@
+# audit-core documentation
+
+End-to-end smart contract security automation. This directory holds both the
+**reference methodology** (a numbered, phase-by-phase operator vault) and the
+**feature docs** for every shipped detector, scanner, and integration.
+
+```
+scope → fingerprint → threat-model → triage → review → fuzz → exploit → severity → report → remediate
+```
+
+New here? Start with the [pipeline overview](pipeline.md) for the data-flow
+picture, then the [complete workflow reference](smart-contract-audit-workflow.md)
+for the end-to-end methodology.
+
+---
+
+## Start here
+
+| Doc | What it covers |
+|---|---|
+| [Pipeline overview](pipeline.md) | The 10-phase JSON pipeline and how artefacts flow between phases |
+| [Complete workflow & tooling reference](smart-contract-audit-workflow.md) | Full manual audit methodology with per-phase tooling |
+| [Domain-pack architecture](domain-pack-architecture.md) | How the core engine separates from pluggable per-ecosystem packs |
+
+## Methodology vault (per phase)
+
+The numbered directories are a standalone operator reference — each phase has an
+index plus deep-dives on individual techniques and tools.
+
+| Phase | Index |
+|---|---|
+| 0 — Intake, scoping & target selection | [0. scoping](0.%20scoping/0.%20scoping.md) |
+| 1 — Environment setup & repo fingerprinting | [1. fingerprinting](1.%20fingerprinting/1.%20fingerprinting.md) |
+| 2 — Threat modeling & review planning | [2. threat-modeling](2.%20threat-modeling/2.%20threat-modeling.md) |
+| 3 — Automated triage | [3. automated-triage](3.%20automated-triage/3.%20automated-triage.md) |
+| 4 — Manual review | [4. manual-review](4.%20manual-review/4.%20manual-review.md) |
+| 5 — Dynamic analysis | [5. dynamic-analysis](5.%20dynamic-analysis/5.%20dynamic-analysis.md) |
+| 6 — Exploit development | [6. exploit-development](6.%20exploit-development/6.%20exploit-development.md) |
+| 7 — Severity triage | [7. severity-triage](7.%20severity-triage/7.%20severity-triage.md) |
+| 8 — Reporting | [8. reporting](8.%20reporting/8.%20reporting.md) |
+| 9 — Remediation | [9. remediation](9.%20remediation/9.%20remediation.md) |
+
+## Agent prompts
+
+Prompts that drive the pipeline as LLM-agent workflows, one per phase plus
+orchestrators. See [agent-prompts/](agent-prompts/) — `start-audit`,
+`audit-orchestrator`, `phase-0-scoping` … `phase-9-remediation`, plus
+[Soroban variants](agent-prompts/soroban/).
+
+---
+
+## Detector passes
+
+Source-level Phase 3 passes that fold findings into `static-analysis.json` and
+flow through triage and severity. Each has a standalone `*-scan` command; run
+them all at once with [`scan-all`](scan-all.md).
+
+### Access, privilege & governance
+| Doc | Command | Flags |
+|---|---|---|
+| [Access control](access-control.md) | `access-scan` | Unprotected initializers/setters, `tx.origin` auth |
+| [Emergency stop](emergency-stop.md) | `emergency-scan` | Pausability and emergency-stop gaps |
+| [Governance & flash-loan](governance-safety.md) | `governance-scan` | Governance manipulation, flash-loan-assisted voting |
+
+### Reentrancy
+| Doc | Command | Flags |
+|---|---|---|
+| [Read-only & cross-function reentrancy](reentrancy-pass.md) | `reentrancy` | View-read-mid-callback and cross-function lock gaps |
+
+### Arithmetic & accounting
+| Doc | Command | Flags |
+|---|---|---|
+| [Arithmetic & precision](arithmetic-safety.md) | `arithmetic-scan` | Overflow, precision loss, unchecked math |
+| [Rounding & precision-direction](rounding-analyzer.md) | `rounding-scan` | Rounding direction favoring the wrong party |
+| [ETH value-accounting](eth-accounting.md) | `ethvalue-scan` | `msg.value` accounting and ETH custody errors |
+| [Balance-assumption & forced ether](balance-safety.md) | `balance-scan` | `address(this).balance` assumptions, forced-ether |
+
+### Oracles & pricing
+| Doc | Command | Flags |
+|---|---|---|
+| [Oracle safety](oracle-safety.md) | `oracle-scan` | Stale feeds, spot-price / AMM-reserve reads |
+| [Oracle answer-validation](oracle-validation.md) | `oracle-guard-scan` | Missing bound checks, L2 sequencer-uptime checks |
+
+### Tokens & standards
+| Doc | Command | Flags |
+|---|---|---|
+| [ERC20 return-value safety](erc20-safety.md) | `erc20-scan` | Unchecked transfer return values |
+| [ERC4626 vault](erc4626-vault.md) | `vault-scan` | Vault inflation / share-price manipulation |
+| [NFT safety](nft-safety.md) | `nft-scan` | ERC721/1155 callback and mint hazards |
+| [Token-assumption & signature-replay](token-signature-passes.md) | `token-scan` | Fee-on-transfer / rebasing assumptions, signature replay |
+| [Smart-contract-account compatibility](account-compatibility.md) | `account-compat-scan` | EOA-only assumptions that break smart accounts |
+
+### Upgradeability & storage
+| Doc | Command | Flags |
+|---|---|---|
+| [Upgradeability & proxy](proxy-safety.md) | `proxy-scan` | Storage-collision, unprotected `_authorizeUpgrade` |
+| [Storage & memory safety](storage-safety.md) | `storage-scan` | Storage layout and memory-safety hazards |
+
+### MEV, DoS & gas
+| Doc | Command | Flags |
+|---|---|---|
+| [MEV & ordering](mev-safety.md) | `mev-scan` | Sandwich/ordering exposure |
+| [Denial-of-service & griefing](dos-safety.md) | `dos-scan` | Unbounded loops, external-call DoS |
+| [Gas & griefing-depth](gas-griefing.md) | `gas-scan` | Gas-griefing and call-depth issues |
+| [Gas-parameter dependence](gas-parameter-safety.md) | `gasparam-scan` | `gasleft()` / `tx.gasprice` dependence |
+
+### Low-level, encoding & compiler
+| Doc | Command | Flags |
+|---|---|---|
+| [Low-level call safety](lowlevel-call-safety.md) | `lowlevel-scan` | Unchecked low-level calls, delegatecall hazards |
+| [Encoding & assembly safety](encoding-safety.md) | `encoding-scan` | `abi.encodePacked` collisions, unsafe assembly |
+| [Compiler & pragma](compiler-safety.md) | `pragma-scan` | Floating/vulnerable pragmas, compiler bugs |
+| [Input validation](input-validation.md) | `validation-scan` | Missing zero-address / bounds validation |
+
+### Cross-chain, timing & source integrity
+| Doc | Command | Flags |
+|---|---|---|
+| [Cross-chain, bridge & LayerZero OFT](cross-chain-safety.md) | `bridge-scan` | Bridge and OFT message-handling hazards |
+| [Randomness & time-dependence](randomness-time.md) | `randomness-scan` | `block.timestamp` / weak-randomness dependence |
+| [Latent context hazards](deployment-context.md) | `context-hazard-scan` | Immutable-in-upgradeable, deployment-context assumptions |
+| [Unicode source safety](unicode-safety.md) | `unicode-scan` | Trojan-Source / bidi control characters |
+| [Identifier & name safety](identifier-safety.md) | `identifier-scan` | State-variable shadowing, confusable homoglyphs |
+
+## Aggregate, harnesses & measurement
+| Doc | Command | What it does |
+|---|---|---|
+| [Aggregate scan](scan-all.md) | `scan-all` | Runs every source-level pass in one invocation |
+| [Fork-delta analysis](fork-delta.md) | `fork-delta` | Identifies the upstream fork and diffs against it |
+| [Invariant fuzz harness](invariant-harness.md) | `gen-invariants` | Generates a runnable per-protocol Foundry invariant harness |
+| [Historical-findings corpus & checklist](findings-corpus.md) | `checklist` | Turns a labeled findings corpus into a targeted checklist |
+| [Detector benchmark](detector-benchmark.md) | `detector-benchmark` | Precision/recall of the detectors over a labeled corpus |
+
+## Bug-class taxonomy
+
+The canonical enumeration of bug classes and their pipeline coverage lives in
+[bug classes/](bug%20classes/) — see the [taxonomy overview](bug%20classes/bug-class-taxonomy.md)
+and the 15 numbered class files (reentrancy, access control, arithmetic, oracle,
+MEV, token standards, upgrade/proxy, DoS, signature/crypto, governance,
+cross-chain, flash-loan/composability, EVM-level, logic errors, information
+disclosure).
+
+---
+
+## MCP & AI integration
+
+| Doc | What it covers |
+|---|---|
+| [MCP servers](mcp-servers.md) | External MCP servers for data fetching and knowledge retrieval, per phase |
+| [audit-core as an MCP server](mcp-pipeline.md) | Exposing the pipeline itself over MCP to LLM agents |
+| [AI tools](ai-tools.md) | Optional LLM/AI integration points across the pipeline |
+
+## Multi-ecosystem (beyond EVM)
+
+Framework-aware analysis for non-EVM ecosystems. See the
+[domain-pack architecture](domain-pack-architecture.md) for how packs plug in.
+
+| Pack | Doc |
+|---|---|
+| Solana / Anchor | [solana-pack.md](solana-pack.md) |
+| Move (Aptos / Sui) | [move-pack.md](move-pack.md) |
+| Cairo / Starknet | [cairo-pack.md](cairo-pack.md) |
+| CosmWasm | [cosmwasm-pack.md](cosmwasm-pack.md) |
+| ink! | [ink-pack.md](ink-pack.md) |
+
+## Roadmaps
+
+Planning docs — future work, not yet-shipped features.
+
+| Roadmap | Scope |
+|---|---|
+| [Bug-class detector expansion](bug-class-detector-roadmap.md) | Themed detector families to widen bug coverage |
+| [Composability bug detection](composability-detection-roadmap.md) | DeFi composability detectors |
+| [LLM integration](llm-integration-roadmap.md) | Direct LLM-API integration phases |
+| [Multi-ecosystem](multi-ecosystem-roadmap.md) | Extending audit-core beyond EVM |
+| [Competitive edge](competitive-edge-roadmap.md) | Features aimed at audit-contest performance |
+
+## Templates
+
+- [Fingerprint output template](templates/fingerprint%20output%20template.md)
+</content>
+</invoke>

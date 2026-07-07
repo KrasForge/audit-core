@@ -315,4 +315,4 @@ python -m audit_core.mcp_server --help
 
 Once configured, these MCP servers will be available to audit-core through the MCP tooling interface. The audit-core pipeline automatically detects and uses available MCP servers based on the routing decisions documented in the tables above.
 
-For detailed setup instructions, see [add-audit-core-mcp.md](add-audit-core-mcp.md).
+For detailed setup instructions, see [mcp-pipeline.md](mcp-pipeline.md).

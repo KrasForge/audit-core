@@ -1,4 +1,4 @@
-  # Smart Contract Audit JSON Pipeline
+# Smart Contract Audit JSON Pipeline
 
 ```mermaid
 graph TD

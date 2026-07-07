@@ -3,7 +3,10 @@
 Two high-frequency, high-severity bug classes Slither does not flag: a Chainlink
 answer consumed without staleness and validity checks, and a price derived from
 live AMM reserves or a pool balance (flash-loan manipulable). This Phase 3
-source-level pass flags both and folds findings into the triage flow.
+source-level pass flags both and folds findings into the triage flow. It runs as
+part of [`scan-all`](scan-all.md); the complementary
+[oracle answer-validation pass](oracle-validation.md) adds the Chainlink bound
+and L2 sequencer-uptime checks this pass does not cover.
 
 ## Detectors
 

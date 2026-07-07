@@ -306,8 +306,8 @@ The agent does what the auditor currently does manually: read intermediate artif
 ### Phase 1: Minimal Server ✅
 
 ```
-src/audit_core/mcp_server.py  (~1400 lines)
-├── 45 tools (one per pipeline step, composite where it improves agent UX)
+src/audit_core/mcp_server.py  (~3550 lines)
+├── 104 tools (one per pipeline step, composite where it improves agent UX)
 ├── 35 resources via audit://{artifact} URI template
 ├── 2 utility tools (list_external_servers, check_external_server_env)
 ├── 8 external MCP server definitions (GitHub, Etherscan, fetch, EVM, DDG, Alchemy, Dune, SQLite)
