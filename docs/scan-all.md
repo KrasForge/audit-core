@@ -35,6 +35,8 @@ commands and heavier setup. Run those separately when needed.
 
 Running an individual `*-scan` still works and is the right choice when you only
 care about one bug class; `scan-all` is the convenience wrapper for a full sweep.
+Each pass has its own doc — see the detector-pass tables in the
+[documentation index](README.md#detector-passes).
 
 ## Output
 

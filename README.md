@@ -14,13 +14,11 @@ It wraps 30+ industry tools (Slither, Aderyn, Mythril, Semgrep, Foundry, Echidna
 
 **Key capabilities:**
 
-- **58 CLI subcommands** covering the full audit lifecycle, each with a short alias
-- **53 MCP tools** exposing the same pipeline to LLM agents (Copilot, Claude, custom)
+- **107 CLI subcommands** covering the full audit lifecycle, each with a short alias
+- **106 MCP tools** exposing the same pipeline to LLM agents (Copilot, Claude, custom)
 - **Multi-framework** — EVM/Solidity and Soroban/Stellar Rust, with framework-aware fingerprinting, visualization, and analysis
 - **Graph analysis** — DOT and Mermaid parsers (call graphs, inheritance, sequence diagrams, flowcharts, classDiagrams), structural fact extraction, cross-referencing, trait hierarchy analysis
-- **Composability detection** — read-only reentrancy maps, hook/callback inventory, token compatibility matrix, approval exposure graphs, ERC compliance diffs, reentrancy lock scope analysis
-| ERC compliance diff | Behavioral non-compliance beyond selector presence (rounding, events, return types) |
-| Reentrancy lock scope analysis | Cross-function/cross-contract lock gaps, TSTORE bypass patterns |
+- **Composability detection** — read-only reentrancy maps, hook/callback inventory, token compatibility matrix, approval exposure graphs, ERC compliance diffs (behavioral non-compliance beyond selector presence), reentrancy lock scope analysis (cross-function/cross-contract lock gaps, TSTORE bypass patterns)
 
 ## External Tools
 
@@ -119,6 +117,10 @@ pytest -x -q            # stop on first failure
 ```
 
 ## Documentation
+
+Start at the **[documentation index](docs/README.md)** — it catalogs every
+detector pass, the numbered methodology vault, agent prompts, domain packs, and
+roadmaps. Highlights:
 
 - [Pipeline overview](docs/pipeline.md) — full data-flow diagram
 - [Audit workflow](docs/smart-contract-audit-workflow.md) — end-to-end methodology

@@ -1,9 +1,9 @@
 # Oracle answer-validation pass
 
-The oracle pass already flags a stale feed and a raw spot-price read. This pass
-covers the two Chainlink validations it does not: a missing bound check and a
-missing L2 sequencer-uptime check. A Phase 3 source-level pass that folds findings
-into the triage flow.
+The [oracle safety pass](oracle-safety.md) already flags a stale feed and a raw
+spot-price read. This pass covers the two Chainlink validations it does not: a
+missing bound check and a missing L2 sequencer-uptime check. A Phase 3
+source-level pass that folds findings into the triage flow.
 
 ## Detectors
 

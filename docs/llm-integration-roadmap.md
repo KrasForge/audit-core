@@ -14,7 +14,7 @@ Phases where direct LLM API calls add value beyond what the VS Code Copilot orch
 └──────────────┬────────────────────────────────┘
                │ MCP protocol (stdio)
 ┌──────────────▼────────────────────────────────┐
-│  audit-core MCP server (47 tools)             │
+│  audit-core MCP server (106 tools)            │
 │  Deterministic pipeline — no LLM calls inside │
 └───────────────────────────────────────────────┘
 ```
