@@ -218,4 +218,290 @@ pub struct Update<'info> {
 }
 """,
     },
+    "oracle-validation": {
+        "bad": """
+use anchor_lang::prelude::*;
+pub fn settle(ctx: Context<Settle>) -> Result<()> {
+    let feed = load_price_feed_from_account_info(&ctx.accounts.pyth)?;
+    let price = feed.get_price_unchecked();
+    Ok(())
+}
+""",
+        "good": """
+use anchor_lang::prelude::*;
+pub fn settle(ctx: Context<Settle>) -> Result<()> {
+    let feed = load_price_feed_from_account_info(&ctx.accounts.pyth)?;
+    let price = feed.get_price_no_older_than(&clock, MAX_AGE)?;
+    require!(price.conf < MAX_CONF, Err::Conf);
+    Ok(())
+}
+""",
+    },
+    "arithmetic-cast": {
+        "bad": """
+use anchor_lang::prelude::*;
+pub fn scale(ctx: Context<Scale>, amount: u64) -> Result<()> {
+    let small = amount as u32;
+    ctx.accounts.state.units = small;
+    Ok(())
+}
+""",
+        "good": """
+use anchor_lang::prelude::*;
+pub fn scale(ctx: Context<Scale>, amount: u64) -> Result<()> {
+    let small = u32::try_from(amount).map_err(|_| Err::Overflow)?;
+    ctx.accounts.state.units = small;
+    Ok(())
+}
+""",
+    },
+    "access-control": {
+        "bad": """
+use anchor_lang::prelude::*;
+#[derive(Accounts)]
+pub struct SetConfig<'info> {
+    #[account(mut)]
+    pub config: Account<'info, Config>,
+    /// CHECK: no authorization gate (bug)
+    pub caller: UncheckedAccount<'info>,
+}
+""",
+        "good": """
+use anchor_lang::prelude::*;
+#[derive(Accounts)]
+pub struct SetConfig<'info> {
+    #[account(mut, has_one = admin)]
+    pub config: Account<'info, Config>,
+    pub admin: Signer<'info>,
+}
+""",
+    },
+    "upgrade-authority": {
+        "bad": """
+use anchor_lang::prelude::*;
+pub fn migrate(ctx: Context<Migrate>) -> Result<()> {
+    let cfg = ConfigV2::deserialize(&mut &ctx.accounts.config.data.borrow()[..])?;
+    ctx.accounts.config.set_inner(cfg);
+    Ok(())
+}
+""",
+        "good": """
+use anchor_lang::prelude::*;
+pub fn migrate(ctx: Context<Migrate>) -> Result<()> {
+    require!(ctx.accounts.config.version == 1, Err::Version);
+    ctx.accounts.config.version = 2;
+    Ok(())
+}
+""",
+    },
+    "reentrancy": {
+        "bad": """
+use anchor_lang::prelude::*;
+pub fn withdraw(ctx: Context<Withdraw>, amount: u64) -> Result<()> {
+    invoke(&transfer_ix, &accts)?;
+    ctx.accounts.vault.balance = ctx.accounts.vault.balance - amount;
+    Ok(())
+}
+""",
+        "good": """
+use anchor_lang::prelude::*;
+pub fn withdraw(ctx: Context<Withdraw>, amount: u64) -> Result<()> {
+    ctx.accounts.vault.balance = ctx.accounts.vault.balance - amount;
+    invoke(&transfer_ix, &accts)?;
+    Ok(())
+}
+""",
+    },
+    "dos-griefing": {
+        "bad": """
+use anchor_lang::prelude::*;
+pub fn distribute(ctx: Context<Distribute>) -> Result<()> {
+    for acc in ctx.remaining_accounts.iter() {
+        pay(acc)?;
+    }
+    Ok(())
+}
+""",
+        "good": """
+use anchor_lang::prelude::*;
+pub fn distribute(ctx: Context<Distribute>) -> Result<()> {
+    require!(ctx.remaining_accounts.len() <= MAX_RECIPIENTS, Err::TooMany);
+    for acc in ctx.remaining_accounts.iter() {
+        pay(acc)?;
+    }
+    Ok(())
+}
+""",
+    },
+    "rounding-direction": {
+        "bad": """
+use anchor_lang::prelude::*;
+pub fn mint_shares(ctx: Context<Mint>, amount: u64) -> Result<()> {
+    let shares = amount / ctx.accounts.vault.price;
+    ctx.accounts.user.shares = shares;
+    Ok(())
+}
+""",
+        "good": """
+use anchor_lang::prelude::*;
+pub fn mint_shares(ctx: Context<Mint>, amount: u64) -> Result<()> {
+    let shares = amount.div_ceil(ctx.accounts.vault.price);
+    ctx.accounts.user.shares = shares;
+    Ok(())
+}
+""",
+    },
+    "vault-share-accounting": {
+        "bad": """
+use anchor_lang::prelude::*;
+pub fn deposit(ctx: Context<Deposit>, amount: u64) -> Result<()> {
+    let shares = amount * ctx.accounts.vault.total_shares / ctx.accounts.vault.total_assets;
+    ctx.accounts.user.shares = shares;
+    Ok(())
+}
+""",
+        "good": """
+use anchor_lang::prelude::*;
+pub fn deposit(ctx: Context<Deposit>, amount: u64) -> Result<()> {
+    let shares = if ctx.accounts.vault.total_shares == 0 {
+        amount
+    } else {
+        amount * ctx.accounts.vault.total_shares / ctx.accounts.vault.total_assets
+    };
+    ctx.accounts.user.shares = shares;
+    Ok(())
+}
+""",
+    },
+    "signature-safety": {
+        "bad": """
+use anchor_lang::prelude::*;
+pub fn claim(ctx: Context<Claim>, sig: [u8; 64]) -> Result<()> {
+    let ix = load_instruction_at_checked(0, &ctx.accounts.ix_sysvar)?;
+    verify_signature(&ix, &sig)?;
+    Ok(())
+}
+""",
+        "good": """
+use anchor_lang::prelude::*;
+pub fn claim(ctx: Context<Claim>, sig: [u8; 64], nonce: u64) -> Result<()> {
+    require!(!ctx.accounts.state.used_nonces.contains(&nonce), Err::Replay);
+    verify_signature(&sig)?;
+    ctx.accounts.state.used_nonces.push(nonce);
+    Ok(())
+}
+""",
+    },
+    "token-compatibility": {
+        "bad": """
+use anchor_lang::prelude::*;
+pub fn quote(ctx: Context<Quote>, ui_amount: u64) -> Result<()> {
+    let base = ui_amount * 1_000_000_000;
+    ctx.accounts.state.base = base;
+    Ok(())
+}
+""",
+        "good": """
+use anchor_lang::prelude::*;
+pub fn quote(ctx: Context<Quote>, ui_amount: u64) -> Result<()> {
+    let factor = 10u64.pow(ctx.accounts.mint.decimals as u32);
+    let base = ui_amount.checked_mul(factor).unwrap();
+    ctx.accounts.state.base = base;
+    Ok(())
+}
+""",
+    },
+    "input-validation": {
+        "bad": """
+use anchor_lang::prelude::*;
+pub fn route(ctx: Context<Route>) -> Result<()> {
+    let target = &ctx.remaining_accounts[0];
+    settle(target)?;
+    Ok(())
+}
+""",
+        "good": """
+use anchor_lang::prelude::*;
+pub fn route(ctx: Context<Route>) -> Result<()> {
+    let target = ctx.remaining_accounts.get(0).ok_or(Err::Missing)?;
+    require_keys_eq!(*target.owner, expected::ID);
+    settle(target)?;
+    Ok(())
+}
+""",
+    },
+    "emergency-pause": {
+        "bad": """
+use anchor_lang::prelude::*;
+pub fn withdraw(ctx: Context<Withdraw>, amount: u64) -> Result<()> {
+    transfer(&ctx, amount)?;
+    Ok(())
+}
+""",
+        "good": """
+use anchor_lang::prelude::*;
+pub fn withdraw(ctx: Context<Withdraw>, amount: u64) -> Result<()> {
+    require!(!ctx.accounts.config.paused, Err::Paused);
+    transfer(&ctx, amount)?;
+    Ok(())
+}
+""",
+    },
+    "native-value-accounting": {
+        "bad": """
+use anchor_lang::prelude::*;
+pub fn redeem(ctx: Context<Redeem>, amount: u64) -> Result<()> {
+    require!(ctx.accounts.vault.to_account_info().lamports() >= amount, Err::Short);
+    Ok(())
+}
+""",
+        "good": """
+use anchor_lang::prelude::*;
+pub fn redeem(ctx: Context<Redeem>, amount: u64) -> Result<()> {
+    require!(ctx.accounts.vault.tracked_balance >= amount, Err::Short);
+    ctx.accounts.vault.tracked_balance -= amount;
+    Ok(())
+}
+""",
+    },
+    "mev-ordering": {
+        "bad": """
+use anchor_lang::prelude::*;
+#[program]
+pub mod amm {
+    use super::*;
+    pub fn swap(ctx: Context<Swap>, amount_in: u64) -> Result<()> {
+        Ok(())
+    }
+}
+""",
+        "good": """
+use anchor_lang::prelude::*;
+#[program]
+pub mod amm {
+    use super::*;
+    pub fn swap(ctx: Context<Swap>, amount_in: u64, min_amount_out: u64) -> Result<()> {
+        Ok(())
+    }
+}
+""",
+    },
+    "governance-flashloan": {
+        "bad": """
+use anchor_lang::prelude::*;
+pub fn cast_vote(ctx: Context<CastVote>, choice: u8) -> Result<()> {
+    let weight = ctx.accounts.token_account.amount;
+    ctx.accounts.proposal.tally[choice as usize] += weight;
+    Ok(())
+}
+""",
+        "good": """
+use anchor_lang::prelude::*;
+pub fn cast_vote(ctx: Context<CastVote>, choice: u8) -> Result<()> {
+    let weight = ctx.accounts.escrow.locked_amount;
+    ctx.accounts.proposal.tally[choice as usize] += weight;
+    Ok(())
+}
+""",
+    },
 }
