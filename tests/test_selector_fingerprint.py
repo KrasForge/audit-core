@@ -20,7 +20,11 @@ from audit_core.phases.p1_fingerprinting.selector_fingerprint import (
     _check_erc721,
     _check_erc1155,
     _check_erc2612,
+    _check_erc2771,
     _check_erc4626,
+    _check_erc6909,
+    _check_erc7540,
+    _check_erc7683,
     _detect_ercs_in_source,
     _extract_addresses,
     _extract_function_body,
@@ -1592,3 +1596,176 @@ class TestScanErcComplianceDiffBehavioral:
         diffs = scan_erc_compliance_diff(tmp_path, {})
         ecr_diffs = [d for d in diffs if "ecrecover" in d.issue]
         assert len(ecr_diffs) >= 1
+
+
+# ── Emerging-standard fixtures (ERC-7540 / 6909 / 7683 / 2771) ─────────────
+
+ERC7540_GOOD_SOL = """
+pragma solidity ^0.8.0;
+// ERC-7540 async vault
+contract AsyncVault {
+    mapping(address => bool) public isOperator;
+    function setOperator(address op, bool ok) external { isOperator[msg.sender] = ok; }
+    function requestDeposit(uint256 assets, address controller, address owner) external {
+        require(msg.sender == owner || isOperator[owner], "not authorized");
+    }
+    function pendingDepositRequest(uint256 id, address c) external view returns (uint256) {}
+    function claimableDepositRequest(uint256 id, address c) external view returns (uint256) {}
+}
+"""
+
+ERC7540_BAD_SOL = """
+pragma solidity ^0.8.0;
+contract BadAsyncVault {
+    function requestDeposit(uint256 assets, address controller, address owner) external {
+        // no authorization, no operator model
+        _pending[controller] += assets;
+    }
+    mapping(address => uint256) _pending;
+}
+"""
+
+ERC6909_GOOD_SOL = """
+pragma solidity ^0.8.0;
+contract MultiToken {
+    mapping(address => mapping(address => bool)) public isOperator;
+    mapping(address => mapping(address => mapping(uint256 => uint256))) public allowance;
+    function setOperator(address op, bool ok) external {}
+    function transferFrom(address from, address to, uint256 id, uint256 amount) external {
+        if (!isOperator[from][msg.sender]) {
+            allowance[from][msg.sender][id] -= amount;
+        }
+    }
+}
+"""
+
+ERC6909_BAD_SOL = """
+pragma solidity ^0.8.0;
+contract BadMultiToken {
+    function setOperator(address op, bool ok) external {}
+    function transferFrom(address from, address to, uint256 id, uint256 amount) external {
+        _balances[from][id] -= amount;
+        _balances[to][id] += amount;
+    }
+    mapping(address => mapping(uint256 => uint256)) _balances;
+}
+"""
+
+ERC7683_GOOD_SOL = """
+pragma solidity ^0.8.0;
+struct OnchainCrossChainOrder { uint32 fillDeadline; bytes32 orderDataType; }
+contract Settler {
+    function open(OnchainCrossChainOrder calldata order) external {
+        require(block.timestamp <= order.fillDeadline, "expired");
+    }
+    function openFor(bytes calldata order, bytes calldata sig, bytes calldata o) external {
+        uint256 nonce = _nonce++;
+    }
+    uint256 _nonce;
+}
+"""
+
+ERC7683_BAD_SOL = """
+pragma solidity ^0.8.0;
+contract BadSettler {
+    function open(bytes calldata order) external {}
+    function openFor(bytes calldata order, bytes calldata sig, bytes calldata o) external {}
+    // no fillDeadline, no nonce
+    struct CrossChainOrder { uint256 x; }
+}
+"""
+
+ERC2771_GOOD_SOL = """
+pragma solidity ^0.8.0;
+contract Forwarded {
+    address public immutable trustedForwarder;
+    constructor(address f) { trustedForwarder = f; }
+    function isTrustedForwarder(address f) public view returns (bool) { return f == trustedForwarder; }
+    function _msgSender() internal view returns (address) {
+        if (isTrustedForwarder(msg.sender)) { return address(0); }
+        return msg.sender;
+    }
+}
+"""
+
+ERC2771_BAD_SOL = """
+pragma solidity ^0.8.0;
+contract BadForwarded {
+    function _msgSender() internal view returns (address) {
+        return address(0); // trusts appended sender with no forwarder check
+    }
+    function admin() external {
+        require(msg.sender == owner, "not owner");
+    }
+    address owner;
+}
+"""
+
+
+class TestDetectEmergingErcs:
+    def test_erc7540(self):
+        assert "ERC-7540" in _detect_ercs_in_source(ERC7540_GOOD_SOL)
+
+    def test_erc6909(self):
+        assert "ERC-6909" in _detect_ercs_in_source(ERC6909_GOOD_SOL)
+
+    def test_erc7683(self):
+        assert "ERC-7683" in _detect_ercs_in_source(ERC7683_GOOD_SOL)
+
+    def test_erc2771(self):
+        assert "ERC-2771" in _detect_ercs_in_source(ERC2771_GOOD_SOL)
+
+
+class TestCheckErc7540:
+    def test_compliant(self):
+        assert _check_erc7540("AsyncVault.sol", ERC7540_GOOD_SOL) == []
+
+    def test_missing_auth_and_pending(self):
+        diffs = _check_erc7540("BadAsyncVault.sol", ERC7540_BAD_SOL)
+        issues = {d.issue for d in diffs}
+        assert any("no operator/controller authorization" in i for i in issues)
+        assert any("no pendingDepositRequest" in i for i in issues)
+        assert any(d.risk == "high" for d in diffs)
+
+
+class TestCheckErc6909:
+    def test_compliant(self):
+        assert _check_erc6909("MultiToken.sol", ERC6909_GOOD_SOL) == []
+
+    def test_no_authorization(self):
+        diffs = _check_erc6909("BadMultiToken.sol", ERC6909_BAD_SOL)
+        assert len(diffs) == 1
+        assert diffs[0].risk == "high"
+        assert "neither" in diffs[0].issue
+
+
+class TestCheckErc7683:
+    def test_compliant(self):
+        assert _check_erc7683("Settler.sol", ERC7683_GOOD_SOL) == []
+
+    def test_missing_deadline_and_nonce(self):
+        diffs = _check_erc7683("BadSettler.sol", ERC7683_BAD_SOL)
+        issues = {d.issue for d in diffs}
+        assert any("deadline" in i for i in issues)
+        assert any("nonce" in i for i in issues)
+        assert all(d.risk == "high" for d in diffs)
+
+
+class TestCheckErc2771:
+    def test_compliant(self):
+        assert _check_erc2771("Forwarded.sol", ERC2771_GOOD_SOL) == []
+
+    def test_missing_forwarder_validation(self):
+        diffs = _check_erc2771("BadForwarded.sol", ERC2771_BAD_SOL)
+        issues = {d.issue for d in diffs}
+        assert any("without trusted-forwarder validation" in i for i in issues)
+        assert any("raw msg.sender used for authorization" in i for i in issues)
+
+
+class TestScanEmergingComplianceIntegration:
+    def test_scan_picks_up_async_vault(self, tmp_path):
+        src_dir = tmp_path / "src"
+        src_dir.mkdir()
+        (src_dir / "BadAsyncVault.sol").write_text(ERC7540_BAD_SOL)
+        diffs = scan_erc_compliance_diff(tmp_path, {})
+        assert any(d.standard == "ERC-7540" for d in diffs)

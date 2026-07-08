@@ -497,3 +497,27 @@ Features 2 and 6 are highest leverage — they catch the vulnerability classes b
 | 6 — Hook & Callback Inventory | 1.7.5 or 1.7.6 | source files, call graph, value-flow, trust boundaries | `graph-analysis.json` |
 | 7 — ERC Compliance Diff | 1.3.2 or 1.3.6 | source files, selector fingerprint | `fingerprint.json` |
 | 8 — Reentrancy Lock Scope | 3.1 or 1.2.2 | source files, `graph-analysis.json`, storage layout | `static-analysis.json` |
+
+---
+
+## Wave 2 — Emerging & cross-cutting features (9–12)
+
+Follow-on features tracked as GitHub issues #527–#530. Numbering continues from
+Features 1–8 above.
+
+## Feature 11 — Emerging-standard composability surfaces ✅
+
+**Phase:** 1.3.2 (selector / ERC-compliance diff)
+**Output:** `fingerprint.json → ercComplianceDiff`
+
+The ERC-compliance diff (Feature 7) now covers four newer composability-heavy
+standards in addition to ERC-20/4626/2612/721/1155/165. Implemented in
+`selector_fingerprint.py` via per-standard checkers registered in `_ERC_CHECKERS`
+and detected by `_detect_ercs_in_source`:
+
+| Standard | Behavioral checks | Risk |
+|---|---|---|
+| ERC-7540 (async vault) | request/claim without operator/controller authorization; missing `pendingDepositRequest`/`pendingRedeemRequest` accounting | high / medium |
+| ERC-6909 (multi-token) | `transferFrom` honoring neither per-id allowance nor operator; operator-only without allowance consumption | high / medium |
+| ERC-7683 (cross-chain intents) | order flow with no `fillDeadline`/`openDeadline`; gasless `openFor`/`resolveFor` without a bound nonce (replay) | high |
+| ERC-2771 (meta-tx) | `_msgSender()`/forwarding without `isTrustedForwarder` validation; raw `msg.sender` used for auth in a 2771 context | high / medium |
