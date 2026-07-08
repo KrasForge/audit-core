@@ -77,6 +77,9 @@ class ScopeArtefact:
     previousAudits: list[PreviousAuditEntry] = field(default_factory=list)
     knownIssues: list[KnownIssueEntry] = field(default_factory=list)
     assumptions: list[str] = field(default_factory=list)
+    # Populated by a diff-aware run (--since/--until): records the base/head refs
+    # and the changed files that inScope was narrowed to. Empty for a full audit.
+    diffScope: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return asdict(self)

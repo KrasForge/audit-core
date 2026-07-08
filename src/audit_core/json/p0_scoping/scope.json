@@ -55,5 +55,6 @@
       "note": ""
     }
   ],
-  "assumptions": []
+  "assumptions": [],
+  "diffScope": {}
 }
