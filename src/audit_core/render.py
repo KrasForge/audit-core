@@ -2391,3 +2391,155 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     # Phase 9
     "remediation.json": _render_remediation,
 }
+
+
+# ---------------------------------------------------------------------------
+# HTML rendering (client-ready report deliverable)
+# ---------------------------------------------------------------------------
+
+_SEVERITY_ORDER = ["critical", "high", "medium", "low", "informational"]
+_SEVERITY_COLORS = {
+    "critical": "#8b0000",
+    "high": "#c0392b",
+    "medium": "#d68910",
+    "low": "#2874a6",
+    "informational": "#616a6b",
+}
+
+_HTML_CSS = """
+:root { color-scheme: light dark; }
+* { box-sizing: border-box; }
+body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  line-height: 1.55; margin: 0; padding: 2rem; max-width: 60rem; margin: 0 auto;
+  color: #1a1a1a; background: #fff; }
+h1 { font-size: 1.9rem; margin: 0 0 0.25rem; }
+h2 { font-size: 1.3rem; margin: 2rem 0 0.75rem; border-bottom: 1px solid #ddd; padding-bottom: 0.3rem; }
+.meta { color: #555; font-size: 0.9rem; margin-bottom: 1.5rem; }
+.meta span { margin-right: 1.25rem; }
+.summary { display: flex; flex-wrap: wrap; gap: 0.5rem; margin: 1rem 0 0; }
+.pill { color: #fff; border-radius: 999px; padding: 0.2rem 0.75rem; font-size: 0.85rem; font-weight: 600; }
+.card { border: 1px solid #e0e0e0; border-left-width: 6px; border-radius: 6px;
+  padding: 1rem 1.25rem; margin: 1rem 0; }
+.card h3 { margin: 0 0 0.5rem; font-size: 1.1rem; }
+.badge { display: inline-block; color: #fff; border-radius: 4px; padding: 0.1rem 0.5rem;
+  font-size: 0.75rem; font-weight: 700; text-transform: uppercase; margin-right: 0.5rem; }
+.field { margin: 0.4rem 0; }
+.field b { color: #333; }
+pre { background: #f5f5f5; border-radius: 4px; padding: 0.75rem; overflow-x: auto; font-size: 0.85rem; }
+code { background: #f0f0f0; border-radius: 3px; padding: 0.05rem 0.3rem; font-size: 0.9em; }
+@media (prefers-color-scheme: dark) {
+  body { color: #e6e6e6; background: #161616; }
+  h2 { border-color: #333; } .meta { color: #aaa; } .field b { color: #ddd; }
+  .card { border-color: #333; } pre, code { background: #222; }
+}
+"""
+
+
+def _esc(value: object) -> str:
+    from html import escape
+
+    return escape(str(value if value is not None else ""))
+
+
+def _severity_key(sev: str) -> str:
+    s = (sev or "").strip().lower()
+    return s if s in _SEVERITY_COLORS else "informational"
+
+
+def _render_report_html(d: dict) -> str:
+    findings = d.get("findings", []) or []
+    meta = d.get("meta", {}) or {}
+
+    parts: list[str] = []
+    parts.append(f"<h1>{_esc(meta.get('scope') or 'Audit Report')}</h1>")
+
+    meta_bits = []
+    for label, key in (("Auditor", "auditor"), ("Platform", "platform"),
+                       ("Date", "date"), ("Commit", "commitHash")):
+        if meta.get(key):
+            meta_bits.append(f"<span><b>{label}:</b> {_esc(meta[key])}</span>")
+    if meta_bits:
+        parts.append(f"<div class='meta'>{''.join(meta_bits)}</div>")
+
+    # Severity distribution pills.
+    counts: dict[str, int] = {}
+    for f in findings:
+        counts[_severity_key(f.get("severity", ""))] = (
+            counts.get(_severity_key(f.get("severity", "")), 0) + 1
+        )
+    if counts:
+        pills = []
+        for sev in _SEVERITY_ORDER:
+            if counts.get(sev):
+                color = _SEVERITY_COLORS[sev]
+                pills.append(
+                    f"<span class='pill' style='background:{color}'>"
+                    f"{counts[sev]} {sev}</span>"
+                )
+        parts.append(f"<div class='summary'>{''.join(pills)}</div>")
+
+    if d.get("executiveSummary"):
+        parts.append("<h2>Executive Summary</h2>")
+        parts.append(f"<p>{_esc(d['executiveSummary'])}</p>")
+
+    if d.get("systemOverview"):
+        parts.append("<h2>System Overview</h2>")
+        parts.append(f"<p>{_esc(d['systemOverview'])}</p>")
+
+    if findings:
+        parts.append(f"<h2>Findings ({len(findings)})</h2>")
+        for f in findings:
+            sev = _severity_key(f.get("severity", ""))
+            color = _SEVERITY_COLORS[sev]
+            parts.append(f"<div class='card' style='border-left-color:{color}'>")
+            parts.append(
+                f"<h3><span class='badge' style='background:{color}'>"
+                f"{_esc(f.get('severity', '?'))}</span>"
+                f"{_esc(f.get('title', ''))} "
+                f"<code>{_esc(f.get('id', ''))}</code></h3>"
+            )
+            for label, key in (("Confidence", "confidence"),
+                               ("Root Cause", "rootCause"),
+                               ("Attack Scenario", "attackScenario"),
+                               ("Impact", "impact"),
+                               ("Recommendation", "recommendation")):
+                if f.get(key):
+                    parts.append(
+                        f"<div class='field'><b>{label}:</b> {_esc(f[key])}</div>"
+                    )
+            if f.get("affectedCode"):
+                parts.append(
+                    f"<div class='field'><b>Affected Code:</b> "
+                    f"<code>{_esc(f['affectedCode'])}</code></div>"
+                )
+            if f.get("poc"):
+                parts.append(f"<pre>{_esc(f['poc'])}</pre>")
+            parts.append("</div>")
+
+    info = d.get("informationals", []) or []
+    if info:
+        parts.append(f"<h2>Informationals ({len(info)})</h2>")
+        parts.append("<ul>" + "".join(f"<li>{_esc(i)}</li>" for i in info) + "</ul>")
+
+    body = "\n".join(parts)
+    title = _esc(meta.get("scope") or "Audit Report")
+    return (
+        "<!doctype html>\n<html lang='en'>\n<head>\n"
+        "<meta charset='utf-8'>\n"
+        "<meta name='viewport' content='width=device-width, initial-scale=1'>\n"
+        f"<title>{title}</title>\n<style>{_HTML_CSS}</style>\n"
+        f"</head>\n<body>\n{body}\n</body>\n</html>\n"
+    )
+
+
+_HTML_RENDERERS: dict[str, Callable[[dict], str]] = {
+    "report.json": _render_report_html,
+}
+
+
+def render_html(artifact_name: str, data: dict) -> str:
+    """Return a self-contained HTML document for *artifact_name*, or ``""``."""
+    fn = _HTML_RENDERERS.get(artifact_name)
+    if fn is None:
+        return ""
+    return fn(data)

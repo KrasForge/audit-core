@@ -3314,7 +3314,14 @@ def _cmd_report_write(args: argparse.Namespace) -> None:
 
     rw_path = p8_dir / "report.json"
     rw_path.parent.mkdir(parents=True, exist_ok=True)
-    _emit(rw_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+    report_data = result.to_dict()
+    _emit(rw_path, report_data, markdown=getattr(args, "markdown", False))
+    if getattr(args, "html", False):
+        from audit_core.render import render_html
+
+        html = render_html("report.json", report_data)
+        if html:
+            rw_path.with_suffix(".html").write_text(html)
 
 
 def _cmd_review_prep(args: argparse.Namespace) -> None:
@@ -5280,6 +5287,10 @@ def main() -> None:
     p_rw.add_argument("--scope", type=Path, default=None)
     p_rw.add_argument("--fingerprint", type=Path, default=None)
     p_rw.add_argument("--threat-model", type=Path, default=None, dest="threat_model")
+    p_rw.add_argument(
+        "--html", action="store_true",
+        help="Also write a self-contained report.html next to report.json",
+    )
     p_rw.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
