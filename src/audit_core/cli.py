@@ -3693,6 +3693,64 @@ def _cmd_remediation_check(args: argparse.Namespace) -> None:
     _emit(out_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
+def _cmd_monitoring_setup(args: argparse.Namespace) -> None:
+    from audit_core.phases.p10_monitoring.monitoring_setup import (
+        run_monitoring_setup,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p1_dir = output_dir / "p1_fingerprinting"
+    p2_dir = output_dir / "p2_threat_modeling"
+    p8_dir = output_dir / "p8_reporting"
+    p9_dir = output_dir / "p9_remediation"
+    p10_dir = output_dir / "p10_monitoring"
+
+    remediation = _load_json(
+        args.remediation, p9_dir / "remediation.json", None, "remediation.json",
+    )
+    report = _load_json(
+        args.report, p8_dir / "report.json", None, "report.json",
+    )
+    actors = _load_json(None, p1_dir / "actors.json", repo / "actors.json", "actors.json")
+    value_flow = _load_json(
+        None, p1_dir / "value-flow.json", repo / "value-flow.json", "value-flow.json",
+    )
+    invariants = _load_json(
+        None, p2_dir / "invariants.json", repo / "invariants.json", "invariants.json",
+    )
+    recon = _load_json(None, p1_dir / "recon.json", repo / "recon.json", "recon.json")
+    scope = _load_json(
+        args.scope, output_dir / "p0_scoping" / "scope.json",
+        repo / "scope.json", "scope.json",
+    )
+    fingerprint = _load_json(
+        None, p1_dir / "fingerprint.json", repo / "fingerprint.json", "fingerprint.json",
+    )
+
+    result = run_monitoring_setup(
+        repo,
+        remediation=remediation,
+        report=report,
+        actors=actors,
+        value_flow=value_flow,
+        invariants=invariants,
+        recon=recon,
+        scope=scope,
+        fingerprint=fingerprint,
+        output_dir=p10_dir,
+    )
+
+    out_path = p10_dir / "monitoring.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(out_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="audit-core",
@@ -5705,6 +5763,22 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_rc.set_defaults(func=_cmd_remediation_check)
+
+    # ── 10 monitoring-setup ──────────────────────────────────────────
+    p_mon = sub.add_parser(
+        "monitoring-setup",
+        aliases=["monitoring", "ms"],
+        help="Phase 10 — derive post-deployment monitoring plan → monitoring.json",
+    )
+    p_mon.add_argument("repo", type=Path, help="Path to the target repository")
+    p_mon.add_argument("--remediation", type=Path, default=None)
+    p_mon.add_argument("--report", type=Path, default=None)
+    p_mon.add_argument("--scope", type=Path, default=None)
+    p_mon.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_mon.set_defaults(func=_cmd_monitoring_setup)
 
     # ── Solana pack (seamed; no EVM phase handler is touched) ────────────
     from audit_core.solana.cli import register as _register_solana

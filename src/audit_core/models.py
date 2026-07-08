@@ -3641,3 +3641,87 @@ class EconomicModelingReport:
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+
+# ── monitoring.json (Phase 10) ──────────────────────────────────────────────
+
+@dataclass
+class Monitor:
+    id: str = ""
+    type: str = ""  # privileged-action | value-movement | oracle-deviation | invariant | failed-tx | upgrade
+    tool: str = ""  # Forta | Tenderly | OZ Defender/Sentinel | custom-watcher | Chainlink
+    trigger: str = ""
+    threshold: str = ""
+    severity: str = ""  # critical | high | medium | low
+    owner: str = ""
+    runbookLink: str = ""
+
+
+@dataclass
+class MonitoringPlan:
+    owner: str = ""
+    onCallRotation: str = ""
+    coverageSource: str = "remediation.operationalReadiness.monitoring"
+    monitors: list[Monitor] = field(default_factory=list)
+
+
+@dataclass
+class IncidentResponse:
+    pauseDrillDate: str = ""
+    pauseTimeToExecuteSeconds: int = 0
+    escalationTree: list[str] = field(default_factory=list)
+    warRoomChannel: str = ""
+    onChainResponsePlaybook: str = ""
+    lastPostIncidentReview: str = ""
+
+
+@dataclass
+class DiffTrigger:
+    trigger: str = ""  # upgrade | new-deployment | param-change | dependency-bump
+    action: str = ""  # re-scope | diff-aware-audit | full-reaudit | no-op
+    reAuditPhase: str = ""
+
+
+@dataclass
+class ContinuousAudit:
+    watchedContracts: list[str] = field(default_factory=list)
+    diffTriggers: list[DiffTrigger] = field(default_factory=list)
+    lastDiffReviewed: str = ""
+    reAuditScope: str = ""
+
+
+@dataclass
+class PayoutTiers:
+    critical: str = ""
+    high: str = ""
+    medium: str = ""
+    low: str = ""
+
+
+@dataclass
+class TriageSLA:
+    acknowledge: str = ""
+    validate: str = ""
+    payout: str = ""
+
+
+@dataclass
+class BugBounty:
+    platform: str = ""  # Immunefi | HackerOne | self-hosted
+    scope: list[str] = field(default_factory=list)
+    payoutTiers: PayoutTiers = field(default_factory=PayoutTiers)
+    triageSLA: TriageSLA = field(default_factory=TriageSLA)
+    dedupSource: str = "report.json + remediation.json"
+    submissionsTriaged: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Monitoring:
+    monitoringPlan: MonitoringPlan = field(default_factory=MonitoringPlan)
+    incidentResponse: IncidentResponse = field(default_factory=IncidentResponse)
+    continuousAudit: ContinuousAudit = field(default_factory=ContinuousAudit)
+    bugBounty: BugBounty = field(default_factory=BugBounty)
+    status: str = "monitoring-active"  # monitoring-active | incident-open | re-audit-triggered | decommissioned
+
+    def to_dict(self) -> dict:
+        return asdict(self)
