@@ -193,16 +193,27 @@ def _query_sourcify(
 
 
 def _sourcify_match_status(sourcify_data: dict) -> str:
-    """Extract match status from Sourcify response."""
-    # Sourcify check-by-addresses returns: [{address, chainIds: [{chainId, status}]}]
+    """Extract match status from Sourcify response.
+
+    Handles both shapes the API returns: the older
+    ``chainIds: [{chainId, status}]`` (list of objects) and the current
+    ``chainIds: ["1", "5"]`` (list of chain-id strings, with the match status
+    at the top level). A string entry must not be treated as an object.
+    """
     chain_ids = sourcify_data.get("chainIds", [])
     if not chain_ids:
         status = sourcify_data.get("status", "")
         return status if isinstance(status, str) else ""
     for entry in chain_ids:
-        status = entry.get("status", "")
-        if status:
-            return status
+        if isinstance(entry, dict):
+            status = entry.get("status", "")
+            if status:
+                return status
+        elif isinstance(entry, str):
+            # chainIds is a list of chain-id strings; status lives at the top level.
+            top = sourcify_data.get("status", "")
+            if isinstance(top, str) and top:
+                return top
     return ""
 
 

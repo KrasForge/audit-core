@@ -302,6 +302,19 @@ class TestDetectFormat:
         data = json.loads(MEDUSA_JSON)
         assert _detect_format(data) == "medusa"
 
+    def test_medusa_top_level_list(self):
+        # Medusa can emit a top-level array too; its call `sequence`
+        # counterexample must classify as medusa, not echidna.
+        data = [
+            {"name": "invariant_ok", "status": "passed"},
+            {
+                "name": "invariant_broken",
+                "status": "failed",
+                "counterexample": {"sequence": ["flashLoan", "swap", "repay"]},
+            },
+        ]
+        assert _detect_format(data) == "medusa"
+
     def test_generic(self):
         data = json.loads(GENERIC_JSON)
         assert _detect_format(data) == "generic"

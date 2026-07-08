@@ -347,10 +347,17 @@ def _detect_format(data: dict | list) -> str:
             return "generic"
         if "propertyTests" in data:
             return "medusa"
-    # Array of property-test entries → echidna
+    # Array of property-test entries → echidna or medusa. Both tools emit a
+    # top-level array of {name, status, counterexample}, so disambiguate before
+    # defaulting to echidna: medusa's serialized output carries its own
+    # indicators, and its counterexamples are call `sequence` objects (a quoted
+    # "sequence" key), whereas echidna's are flat call lists.
     if isinstance(data, list) and data:
         sample = data[0] if isinstance(data[0], dict) else {}
         if "name" in sample and "status" in sample:
+            blob = json.dumps(data)[:2000].lower()
+            if any(ind in blob for ind in _MEDUSA_INDICATORS) or '"sequence"' in blob:
+                return "medusa"
             return "echidna"
     # Also handle {"tests": [...]} wrapper for echidna
     if isinstance(data, dict) and "tests" in data:

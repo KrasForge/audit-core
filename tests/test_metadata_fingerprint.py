@@ -359,6 +359,16 @@ class TestSourcifyMatch:
         data = {"chainIds": []}
         assert _sourcify_match_status(data) == ""
 
+    def test_chain_ids_string_list(self):
+        # Current Sourcify shape: chainIds is a list of chain-id strings and the
+        # match status lives at the top level. Must not AttributeError.
+        data = {"status": "perfect", "chainIds": ["1", "5"]}
+        assert _sourcify_match_status(data) == "perfect"
+
+    def test_chain_ids_string_list_no_top_status(self):
+        data = {"chainIds": ["1"]}
+        assert _sourcify_match_status(data) == ""
+
 
 # ── full orchestration ──────────────────────────────────────────────────────
 
