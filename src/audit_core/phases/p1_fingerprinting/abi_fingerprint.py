@@ -18,6 +18,7 @@ import json
 import re
 from pathlib import Path
 
+from audit_core.keccak import function_selector, keccak256
 from audit_core.models import AbiEntry, AbiFingerprint
 from audit_core.runner import log, run, save_raw, which
 
@@ -118,16 +119,27 @@ def abi_to_entries(abi: list[dict], source: str) -> list[AbiEntry]:
         ]
         mutability = item.get("stateMutability", "")
 
-        # Build text signature for selector computation
-        if typ == "function" and name:
+        # Build the canonical text signature. Indexed params still count toward
+        # an event's canonical signature, so all input types are included.
+        sig_text = ""
+        topic0 = ""
+        if name and typ in ("function", "event", "error"):
             param_types = ",".join(inp.get("type", "") for inp in item.get("inputs", []))
-            sig_text = f"{name}({param_types})"
-        else:
-            sig_text = ""
+            canonical = f"{name}({param_types})"
+            if typ == "function":
+                # Preserved historical behaviour: functions store the signature
+                # text here (replaced by the real 4-byte selector elsewhere).
+                sig_text = canonical
+            elif typ == "event":
+                # topic0 = keccak256(eventSignature), full 32 bytes.
+                topic0 = keccak256(canonical.encode("utf-8")).hex()
+            else:  # error → 4-byte selector, same derivation as functions.
+                sig_text = function_selector(canonical)
 
         entries.append(
             AbiEntry(
-                selector=sig_text,  # will be replaced by actual 4-byte if available
+                selector=sig_text,
+                topic0=topic0,
                 name=name,
                 type=typ,
                 inputs=inputs,
