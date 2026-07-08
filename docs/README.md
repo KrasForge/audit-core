@@ -5,7 +5,7 @@ End-to-end smart contract security automation. This directory holds both the
 **feature docs** for every shipped detector, scanner, and integration.
 
 ```
-scope → fingerprint → threat-model → triage → review → fuzz → exploit → severity → report → remediate
+scope → fingerprint → threat-model → triage → review → fuzz → exploit → severity → report → remediate → monitor
 ```
 
 New here? Start with the [pipeline overview](pipeline.md) for the data-flow
@@ -18,7 +18,7 @@ for the end-to-end methodology.
 
 | Doc | What it covers |
 |---|---|
-| [Pipeline overview](pipeline.md) | The 10-phase JSON pipeline and how artefacts flow between phases |
+| [Pipeline overview](pipeline.md) | The 11-phase JSON pipeline and how artefacts flow between phases |
 | [Complete workflow & tooling reference](smart-contract-audit-workflow.md) | Full manual audit methodology with per-phase tooling |
 | [Domain-pack architecture](domain-pack-architecture.md) | How the core engine separates from pluggable per-ecosystem packs |
 
@@ -39,12 +39,13 @@ index plus deep-dives on individual techniques and tools.
 | 7 — Severity triage | [7. severity-triage](7.%20severity-triage/7.%20severity-triage.md) |
 | 8 — Reporting | [8. reporting](8.%20reporting/8.%20reporting.md) |
 | 9 — Remediation | [9. remediation](9.%20remediation/9.%20remediation.md) |
+| 10 — Post-deployment monitoring & continuous audit | [10. monitoring](10.%20monitoring/10.%20monitoring.md) |
 
 ## Agent prompts
 
 Prompts that drive the pipeline as LLM-agent workflows, one per phase plus
 orchestrators. See [agent-prompts/](agent-prompts/) — `start-audit`,
-`audit-orchestrator`, `phase-0-scoping` … `phase-9-remediation`, plus
+`audit-orchestrator`, `phase-0-scoping` … `phase-10-monitoring`, plus
 [Soroban variants](agent-prompts/soroban/).
 
 ---

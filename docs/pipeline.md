@@ -56,6 +56,10 @@ graph TD
         S9_1[remediation.json]
     end
 
+    subgraph "Phase 10 — Monitoring"
+        S10_1[monitoring.json]
+    end
+
     %% Phase 0 → Phase 1
     S0_1 --> S1_1
     S0_2 --> S1_6
@@ -109,6 +113,9 @@ graph TD
 
     %% Phase 8 → Phase 9
     S8_1 --> S9_1
+
+    %% Phase 9 → Phase 10
+    S9_1 --> S10_1
 ```
 
 ## Per-Phase Internal Pipelines
@@ -127,3 +134,4 @@ Each phase has a detailed internal pipeline diagram showing subphase data flow:
 | 7 — Severity Triage | [pipeline-phase7.md](7.%20severity-triage/pipeline-phase7.md) |
 | 8 — Reporting | [pipeline-phase8.md](8.%20reporting/pipeline-phase8.md) |
 | 9 — Remediation | [pipeline-phase9.md](9.%20remediation/pipeline-phase9.md) |
+| 10 — Monitoring | [pipeline-phase10.md](10.%20monitoring/pipeline-phase10.md) |

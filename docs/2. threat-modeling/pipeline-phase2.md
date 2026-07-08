@@ -20,8 +20,14 @@ graph TD
         S2_1_2["2.1.2 Boundary Analysis<br/><small>+ flash loan, read-only reentr, DoS</small>"]
         S2_1_3["2.1.3 Environment Assumptions<br/><small>+ chainChecks, EIP-1153, PUSH0</small>"]
         S2_1_4["2.1.4 Tooling Selection"]
+        S2_1_5["2.1.5 STRIDE for Contracts"]
+        S2_1_6["2.1.6 Attack-Tree Construction"]
+        S2_1_7["2.1.7 Adversary-Capability Taxonomy"]
         S2_1_1 --> S2_1_2 --> S2_1_3
         S2_1_4 -.->|supports| S2_1_1
+        S2_1_5 -.->|per-element lens| S2_1_2
+        S2_1_6 -.->|top-down goals| S2_1_2
+        S2_1_7 -.->|weakest actor / capital| S2_1_1
     end
 
     subgraph "2.2 Review Planning"

@@ -83,6 +83,10 @@ graph TD
             C8["5C.8 Adversarial Harnesses"]
             C9["5C.9 Invariant-Driven Workflow"]
         end
+        subgraph "Test-Quality & Scalability"
+            C10["5C.10 Mutation Testing"]
+            C11["5C.11 Dynamic Gas / DoS Testing"]
+        end
     end
 
     tw --> C1
@@ -93,6 +97,8 @@ graph TD
     tw --> C6
     tw --> C7
     tw --> C8
+    tw --> C10
+    tw --> C11
 
     %% Phase inputs routed directly to lanes that need them
     findings --> C1
@@ -108,6 +114,11 @@ graph TD
     tm --> C7
     ec --> C8
     tm --> C8
+    fp --> C10
+    tm --> C10
+    fp --> C11
+    findings --> C11
+    tm --> C11
 
     %% All lanes feed 5C.9 aggregation
     C1 --> C9
@@ -118,6 +129,8 @@ graph TD
     C6 --> C9
     C7 --> C9
     C8 --> C9
+    C10 --> C9
+    C11 --> C9
 
     %% 5C.9 feeds back to 5B.5
     C9 --> B5
