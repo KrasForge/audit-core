@@ -230,12 +230,25 @@ class TestAbiToEntries:
         entries = abi_to_entries(SAMPLE_ABI, "test")
         evt = next(e for e in entries if e.name == "Transfer")
         assert evt.type == "event"
+        # topic0 = keccak256("Transfer(address,address,uint256)"), full 32 bytes.
+        assert evt.topic0 == (
+            "ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+        )
+        assert evt.selector == ""
 
     def test_error_entry(self):
         entries = abi_to_entries(SAMPLE_ABI, "test")
         err = next(e for e in entries if e.name == "InsufficientBalance")
         assert err.type == "error"
         assert len(err.inputs) == 2
+        # 4-byte selector = keccak256("InsufficientBalance(uint256,uint256)")[:4].
+        assert err.selector == "cf479181"
+        assert err.topic0 == ""
+
+    def test_function_has_no_topic0(self):
+        entries = abi_to_entries(SAMPLE_ABI, "test")
+        transfer = next(e for e in entries if e.name == "transfer")
+        assert transfer.topic0 == ""
 
     def test_receive_entry(self):
         entries = abi_to_entries(SAMPLE_ABI, "test")

@@ -245,6 +245,7 @@ class SelectorFingerprint:
 @dataclass
 class AbiEntry:
     selector: str = ""
+    topic0: str = ""  # 32-byte event topic0 hash (events only)
     name: str = ""
     type: str = ""
     inputs: list[dict] = field(default_factory=list)
