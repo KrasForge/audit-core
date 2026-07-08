@@ -7,6 +7,8 @@ import json
 import sys
 from pathlib import Path
 
+from audit_core.config import CONFIG_NAME, load_config
+from audit_core.config import output_dir as _config_output_dir
 from audit_core.render import render as _render_md
 
 DEFAULT_OUTPUT_DIR = "audit-output"
@@ -98,6 +100,11 @@ def _cmd_init(args: argparse.Namespace) -> None:
 
     out = init_output(args.output, force=args.force)
     print(out)
+
+
+def _cmd_config(args: argparse.Namespace) -> None:
+    cfg = load_config(Path.cwd(), getattr(args, "config_path", None))
+    print(json.dumps(cfg, indent=2))
 
 
 def _cmd_validate(args: argparse.Namespace) -> None:
@@ -3582,6 +3589,10 @@ def main() -> None:
         "--markdown", "--md", action="store_true",
         help="Write a human-readable Markdown summary next to each JSON artifact",
     )
+    parser.add_argument(
+        "--config", type=Path, default=None, dest="config_path",
+        help=f"Config file path (default: ./{CONFIG_NAME} if present)",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     # ── init ────────────────────────────────────────────────────────────
@@ -3631,6 +3642,13 @@ def main() -> None:
         help=f"Audit output directory (default: ./{DEFAULT_OUTPUT_DIR})",
     )
     p_sarif.set_defaults(func=_cmd_sarif)
+
+    p_cfg = sub.add_parser(
+        "config",
+        aliases=["cfg"],
+        help=f"Show the resolved {CONFIG_NAME} config as JSON",
+    )
+    p_cfg.set_defaults(func=_cmd_config)
 
     # ── init-address ─────────────────────────────────────────────────────
     p_ia = sub.add_parser(
@@ -5525,6 +5543,25 @@ def main() -> None:
     from audit_core.cosmwasm.cli import register as _register_cosmwasm
 
     _register_cosmwasm(sub)
+
+    # Apply .audit-core.toml defaults across subcommands. Precedence is
+    # CLI flag > config file > built-in default: argparse only falls back to a
+    # default when the flag is absent, so overriding the default here lets an
+    # explicit CLI value still win. The config path is pre-scanned from argv
+    # because it is a parent-parser flag consumed before the subcommand.
+    config_path: Path | None = None
+    argv = sys.argv[1:]
+    if "--config" in argv:
+        idx = argv.index("--config")
+        if idx + 1 < len(argv):
+            config_path = Path(argv[idx + 1])
+    config = load_config(Path.cwd(), config_path)
+    cfg_output = _config_output_dir(config)
+    if cfg_output:
+        for subparser in sub.choices.values():
+            for action in subparser._actions:
+                if action.dest in ("output_dir", "output"):
+                    action.default = Path(cfg_output)
 
     args = parser.parse_args()
     args.func(args)
