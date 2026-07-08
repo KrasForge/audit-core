@@ -138,6 +138,27 @@ def _cmd_sarif(args: argparse.Namespace) -> None:
     print(path)
 
 
+def _cmd_run(args: argparse.Namespace) -> None:
+    from audit_core.run_pipeline import format_summary, run_pipeline
+
+    repo = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    summary = run_pipeline(
+        repo, output_dir,
+        frm=args.from_phase, to=args.to_phase, only=args.only_phase,
+        skip_tools=args.skip_tools, keep_going=args.keep_going,
+    )
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "run-summary.json").write_text(json.dumps(summary, indent=2))
+    print(format_summary(summary))
+    if summary["failed"] and not args.keep_going:
+        sys.exit(1)
+
+
 def _write_etherscan_source(data: dict, src_dir: Path) -> list[str]:
     """Write Etherscan-verified source files into *src_dir*.
 
@@ -3649,6 +3670,38 @@ def main() -> None:
         help=f"Show the resolved {CONFIG_NAME} config as JSON",
     )
     p_cfg.set_defaults(func=_cmd_config)
+
+    p_run = sub.add_parser(
+        "run",
+        aliases=["all"],
+        help="Run the automated pipeline (phases 0→3) end to end",
+    )
+    p_run.add_argument("repo", type=Path, help="Path to the target repository")
+    p_run.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_run.add_argument(
+        "--from", type=int, default=0, dest="from_phase", choices=[0, 1, 2, 3],
+        help="First phase to run (default: 0)",
+    )
+    p_run.add_argument(
+        "--to", type=int, default=3, dest="to_phase", choices=[0, 1, 2, 3],
+        help="Last phase to run (default: 3 — the automated sweep stops here)",
+    )
+    p_run.add_argument(
+        "--only", type=int, default=None, dest="only_phase", choices=[0, 1, 2, 3],
+        help="Run only this phase (overrides --from/--to)",
+    )
+    p_run.add_argument(
+        "--skip-tools", action="store_true",
+        help="Skip external tool invocations in each phase",
+    )
+    p_run.add_argument(
+        "--keep-going", action="store_true",
+        help="Continue past a failed phase instead of aborting",
+    )
+    p_run.set_defaults(func=_cmd_run)
 
     # ── init-address ─────────────────────────────────────────────────────
     p_ia = sub.add_parser(
