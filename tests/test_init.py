@@ -19,6 +19,7 @@ from audit_core.models import (
     ExploitValidation,
     Fingerprint,
     Invariants,
+    Monitoring,
     Provenance,
     Recon,
     Remediation,
@@ -75,6 +76,7 @@ _TEMPLATE_MODEL_MAP: dict[tuple[str, str], type] = {
     ("p8_reporting", "report-validation.json"): ReportValidation,
     ("p8_reporting", "report.json"): Report,
     ("p9_remediation", "remediation.json"): Remediation,
+    ("p10_monitoring", "monitoring.json"): Monitoring,
 }
 
 # Templates without a backing model (human-populated P4C, schemaless P3 cov)

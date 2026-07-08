@@ -1,0 +1,74 @@
+"""Tests for Phase 10 — monitoring setup (#531)."""
+
+from __future__ import annotations
+
+from audit_core.models import Monitoring
+from audit_core.phases.p10_monitoring.monitoring_setup import (
+    run_monitoring_setup,
+)
+
+
+def test_empty_inputs(tmp_path):
+    mon = run_monitoring_setup(tmp_path)
+    assert isinstance(mon, Monitoring)
+    assert mon.status == "monitoring-active"
+    # Default diff triggers always present.
+    assert len(mon.continuousAudit.diffTriggers) == 4
+    assert mon.monitoringPlan.monitors == []
+
+
+def test_derives_monitors_from_artifacts(tmp_path):
+    actors = {"actors": [
+        {"name": "Owner", "trustLevel": "privileged", "powers": ["setFee", "pause"]},
+        {"name": "User", "trustLevel": "untrusted", "powers": []},
+    ]}
+    value_flow = {
+        "valueCustody": {"direct": ["Vault.sol"]},
+        "feeExtractionPoints": ["Vault.withdraw"],
+        "oracleRisks": {"twapShortWindows": ["Pool.sol"]},
+    }
+    invariants = {"accounting": [{"description": "totalAssets == sum(balances)"}]}
+    remediation = {"operationalReadiness": {
+        "emergencyProcedures": "pause() guarded by 2/3 multisig",
+        "monitoring": ["watch for large withdrawals"],
+    }}
+    recon = {"activeBountyProgram": True}
+    scope = {"scope": {"inScope": ["src/Vault.sol", "src/Pool.sol"]}}
+
+    mon = run_monitoring_setup(
+        tmp_path,
+        actors=actors,
+        value_flow=value_flow,
+        invariants=invariants,
+        remediation=remediation,
+        recon=recon,
+        scope=scope,
+    )
+    types = {m.type for m in mon.monitoringPlan.monitors}
+    assert "privileged-action" in types      # from Owner
+    assert "value-movement" in types         # from custody + fees
+    assert "oracle-deviation" in types       # from oracle risks
+    assert "invariant" in types              # from invariants + remediation rec
+
+    # Only the privileged actor produced a privileged-action monitor.
+    priv = [m for m in mon.monitoringPlan.monitors if m.type == "privileged-action"]
+    assert len(priv) == 1
+    assert priv[0].owner == "Owner"
+
+    # IR playbook + watched contracts + bounty derived.
+    assert "multisig" in mon.incidentResponse.onChainResponsePlaybook
+    assert "src/Vault.sol" in mon.continuousAudit.watchedContracts
+    assert mon.bugBounty.platform == "Immunefi"
+    assert "src/Pool.sol" in mon.bugBounty.scope
+
+
+def test_to_dict_matches_schema_keys(tmp_path):
+    d = run_monitoring_setup(tmp_path).to_dict()
+    assert set(d.keys()) == {
+        "monitoringPlan", "incidentResponse", "continuousAudit",
+        "bugBounty", "status",
+    }
+    assert set(d["bugBounty"].keys()) >= {
+        "platform", "scope", "payoutTiers", "triageSLA", "dedupSource",
+        "submissionsTriaged",
+    }

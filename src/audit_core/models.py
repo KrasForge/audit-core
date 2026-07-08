@@ -410,6 +410,21 @@ class ErcComplianceDiff:
 
 
 @dataclass
+class IntegrationHazard:
+    """A version-specific known-dangerous integration pattern for an external
+    protocol the target composes with."""
+    protocol: str = ""
+    version: str = ""
+    file: str = ""
+    line: int = 0
+    hazard: str = ""
+    requiredGuard: str = ""
+    guardFound: bool = False
+    risk: str = ""  # critical | high | medium | low
+    note: str = ""
+
+
+@dataclass
 class Fingerprint:
     protocol: str = ""
     category: str = ""
@@ -597,6 +612,19 @@ class ApprovalExposureEntry:
 
 
 @dataclass
+class Permit2Entry:
+    file: str = ""
+    line: int = 0
+    kind: str = ""  # approve-permit2 | allowance-transfer | signature-transfer | permit
+    token: str = ""
+    spender: str = ""
+    amount: str = ""
+    expiration: str = ""
+    risk: str = ""  # critical | high | medium | low
+    note: str = ""
+
+
+@dataclass
 class SignatureSemanticEntry:
     file: str = ""
     line: int = 0
@@ -631,6 +659,7 @@ class ValueFlow:
         default_factory=list
     )
     approvalExposure: list[ApprovalExposureEntry] = field(default_factory=list)
+    permit2Usage: list[Permit2Entry] = field(default_factory=list)
     signatureSemantics: SignatureSemantics = field(default_factory=SignatureSemantics)
 
     def to_dict(self) -> dict:
@@ -1437,6 +1466,11 @@ class ExternalStateDependency:
     dependencyType: str = ""
     inTxManipulable: bool = False
     validationFound: bool = False
+    # Temporal axis: "in-tx" (spot/flash-loan manipulable), "cross-block"
+    # (needs multi-block protection: TWAP / commit-reveal / staleness), or
+    # "validated" (a multi-block/staleness guard was found near the call site).
+    temporalWindow: str = ""
+    multiBlockProtected: bool = False
     risk: str = ""
     note: str = ""
 
@@ -3604,6 +3638,90 @@ class EconomicModelingReport:
         default_factory=RadCadSimulationReport
     )
     notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── monitoring.json (Phase 10) ──────────────────────────────────────────────
+
+@dataclass
+class Monitor:
+    id: str = ""
+    type: str = ""  # privileged-action | value-movement | oracle-deviation | invariant | failed-tx | upgrade
+    tool: str = ""  # Forta | Tenderly | OZ Defender/Sentinel | custom-watcher | Chainlink
+    trigger: str = ""
+    threshold: str = ""
+    severity: str = ""  # critical | high | medium | low
+    owner: str = ""
+    runbookLink: str = ""
+
+
+@dataclass
+class MonitoringPlan:
+    owner: str = ""
+    onCallRotation: str = ""
+    coverageSource: str = "remediation.operationalReadiness.monitoring"
+    monitors: list[Monitor] = field(default_factory=list)
+
+
+@dataclass
+class IncidentResponse:
+    pauseDrillDate: str = ""
+    pauseTimeToExecuteSeconds: int = 0
+    escalationTree: list[str] = field(default_factory=list)
+    warRoomChannel: str = ""
+    onChainResponsePlaybook: str = ""
+    lastPostIncidentReview: str = ""
+
+
+@dataclass
+class DiffTrigger:
+    trigger: str = ""  # upgrade | new-deployment | param-change | dependency-bump
+    action: str = ""  # re-scope | diff-aware-audit | full-reaudit | no-op
+    reAuditPhase: str = ""
+
+
+@dataclass
+class ContinuousAudit:
+    watchedContracts: list[str] = field(default_factory=list)
+    diffTriggers: list[DiffTrigger] = field(default_factory=list)
+    lastDiffReviewed: str = ""
+    reAuditScope: str = ""
+
+
+@dataclass
+class PayoutTiers:
+    critical: str = ""
+    high: str = ""
+    medium: str = ""
+    low: str = ""
+
+
+@dataclass
+class TriageSLA:
+    acknowledge: str = ""
+    validate: str = ""
+    payout: str = ""
+
+
+@dataclass
+class BugBounty:
+    platform: str = ""  # Immunefi | HackerOne | self-hosted
+    scope: list[str] = field(default_factory=list)
+    payoutTiers: PayoutTiers = field(default_factory=PayoutTiers)
+    triageSLA: TriageSLA = field(default_factory=TriageSLA)
+    dedupSource: str = "report.json + remediation.json"
+    submissionsTriaged: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Monitoring:
+    monitoringPlan: MonitoringPlan = field(default_factory=MonitoringPlan)
+    incidentResponse: IncidentResponse = field(default_factory=IncidentResponse)
+    continuousAudit: ContinuousAudit = field(default_factory=ContinuousAudit)
+    bugBounty: BugBounty = field(default_factory=BugBounty)
+    status: str = "monitoring-active"  # monitoring-active | incident-open | re-audit-triggered | decommissioned
 
     def to_dict(self) -> dict:
         return asdict(self)

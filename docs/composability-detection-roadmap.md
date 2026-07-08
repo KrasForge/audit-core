@@ -497,3 +497,90 @@ Features 2 and 6 are highest leverage — they catch the vulnerability classes b
 | 6 — Hook & Callback Inventory | 1.7.5 or 1.7.6 | source files, call graph, value-flow, trust boundaries | `graph-analysis.json` |
 | 7 — ERC Compliance Diff | 1.3.2 or 1.3.6 | source files, selector fingerprint | `fingerprint.json` |
 | 8 — Reentrancy Lock Scope | 3.1 or 1.2.2 | source files, `graph-analysis.json`, storage layout | `static-analysis.json` |
+
+---
+
+## Wave 2 — Emerging & cross-cutting features (9–12)
+
+Follow-on features tracked as GitHub issues #527–#530. Numbering continues from
+Features 1–8 above.
+
+## Feature 11 — Emerging-standard composability surfaces ✅
+
+**Phase:** 1.3.2 (selector / ERC-compliance diff)
+**Output:** `fingerprint.json → ercComplianceDiff`
+
+The ERC-compliance diff (Feature 7) now covers four newer composability-heavy
+standards in addition to ERC-20/4626/2612/721/1155/165. Implemented in
+`selector_fingerprint.py` via per-standard checkers registered in `_ERC_CHECKERS`
+and detected by `_detect_ercs_in_source`:
+
+| Standard | Behavioral checks | Risk |
+|---|---|---|
+| ERC-7540 (async vault) | request/claim without operator/controller authorization; missing `pendingDepositRequest`/`pendingRedeemRequest` accounting | high / medium |
+| ERC-6909 (multi-token) | `transferFrom` honoring neither per-id allowance nor operator; operator-only without allowance consumption | high / medium |
+| ERC-7683 (cross-chain intents) | order flow with no `fillDeadline`/`openDeadline`; gasless `openFor`/`resolveFor` without a bound nonce (replay) | high |
+| ERC-2771 (meta-tx) | `_msgSender()`/forwarding without `isTrustedForwarder` validation; raw `msg.sender` used for auth in a 2771 context | high / medium |
+
+## Feature 9 — Permit2 approval & signature-transfer detection ✅
+
+**Phase:** 1.2.6 (value-flow / composability)
+**Command:** `permit2-scan` (alias `permit2`) → `permit2-usage.json`; also folded into `value-flow.json → permit2Usage`
+**Output:** `Permit2Entry[]`
+
+Extends the approval-exposure model (Feature 4) with Permit2's two transfer
+paths. Implemented in `value_flow_scan.py::_scan_permit2_usage`, exposed as a
+standalone runner in `composability_detectors.py::run_permit2_scan`, and wired
+into the value-flow scan, CLI, and MCP server.
+
+| Detected | Flag | Risk |
+|---|---|---|
+| `token.approve(PERMIT2, …)` | Permit2 intermediary allowance granted (review downstream spenders) | low |
+| `IAllowanceTransfer.approve(token, spender, amount, expiration)` | unbounded (`type(uint160).max`) / non-expiring allowance; upgradeable spender | medium / high |
+| `permitTransferFrom` / `permitWitnessTransferFrom` | SignatureTransfer without a visible deadline/nonce check (replay); witness scope-confusion | high / medium |
+
+## Feature 12 — Cross-block manipulability + integration version packs ✅
+
+**Phase:** 2.1.3 (external-state dependencies) + 1.2.6 (integration packs)
+
+**Part A — temporal manipulability axis.** `ExternalStateDependency` now carries
+`temporalWindow` (`in-tx` | `cross-block` | `validated`) and `multiBlockProtected`.
+`environment_audit.py` classifies each external read and flags cross-block-manipulable
+reads that lack multi-block protection (TWAP / commit-reveal / staleness). Guard
+detection via `_MULTIBLOCK_PATTERNS` / `_has_multiblock_protection`.
+
+**Part B — integration version packs.** `integration_version_packs.py` detects the
+external protocols+versions the target composes with and emits version-specific
+hazards (`integration-hazards.json`, `IntegrationHazard[]`). Command
+`integration-packs-scan` (alias `integration-packs`) + MCP tool.
+
+| Protocol | Version | Example hazard |
+|---|---|---|
+| Uniswap | v2 | `getReserves()` priced spot (sandwichable) |
+| Uniswap | v3 | `slot0()` spot price; `uniswapV3SwapCallback` caller not verified |
+| Uniswap | v4 | `unlockCallback`/hook not gated to PoolManager |
+| Aave | v2 / v3 | `executeOperation` flash-loan callback without initiator/pool check |
+| Balancer | v2 | pool read without read-only-reentrancy guard |
+| Morpho | blue | callback caller not restricted to Morpho |
+| Compound | v2 | `exchangeRateStored()` read without accrual |
+
+## Feature 10 — Aggregate `composability-scan` command ✅
+
+**Phase:** 1.2.6
+**Command:** `composability-scan` (alias `composability`) → `composability.json`; MCP tool `composability_scan`
+
+Umbrella runner (`composability_detectors.py::run_composability_scan`) that
+executes every composability detector in one shot and writes a consolidated
+artifact with a rolled-up summary:
+
+- return-value assumptions (Feature 1)
+- token-compatibility matrix (Feature 3)
+- read-only reentrancy (Feature 2)
+- Permit2 usage (Feature 9)
+- integration version packs (Feature 12)
+- ERC-compliance diff (Features 7 + 11)
+- reentrancy-lock-scope (Feature 8)
+
+Each detector still ships as its own standalone command; `composability-scan`
+is the "run everything" convenience, analogous to [`scan-all`](scan-all.md) for
+the source-level detector passes.

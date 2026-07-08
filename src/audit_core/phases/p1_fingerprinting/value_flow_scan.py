@@ -13,6 +13,7 @@ from pathlib import Path
 
 from audit_core.models import (
     ApprovalExposureEntry,
+    Permit2Entry,
     EconomicParams,
     MevExposure,
     OracleRisks,
@@ -929,6 +930,170 @@ def _build_approval_exposure(
     return out[:200]  # cap to avoid noise
 
 
+# ── F4b: Permit2 approval & signature-transfer exposure ────────────────────
+
+# Canonical Permit2 deployment address (same on every chain).
+_PERMIT2_ADDRESS = "0x000000000022d473030f116ddee9f6b43ac78ba3"
+
+# Marks a file as using Permit2 at all.
+_PERMIT2_CONTEXT_PATTERN = re.compile(
+    r"\bPermit2\b|\bIAllowanceTransfer\b|\bISignatureTransfer\b"
+    r"|\bpermitTransferFrom\b|\bpermitWitnessTransferFrom\b"
+    r"|" + re.escape(_PERMIT2_ADDRESS),
+    re.IGNORECASE,
+)
+
+# token.approve(PERMIT2, amount)  — granting the Permit2 intermediary allowance.
+_APPROVE_PERMIT2_PATTERN = re.compile(
+    r"(\w+)\.(?:approve|safeApprove|forceApprove)\s*\(\s*"
+    r"(PERMIT2|permit2|" + re.escape(_PERMIT2_ADDRESS) + r"|address\s*\(\s*PERMIT2\s*\))"
+    r"\s*,\s*([^)]+)\)",
+    re.IGNORECASE,
+)
+
+# IAllowanceTransfer.approve(token, spender, amount, expiration)  (4 args)
+_PERMIT2_ALLOWANCE_APPROVE_PATTERN = re.compile(
+    r"\.approve\s*\(\s*([^,]+),\s*([^,]+),\s*([^,]+),\s*([^)]+)\)",
+)
+
+# SignatureTransfer entry points.
+_PERMIT2_SIGTRANSFER_PATTERN = re.compile(
+    r"\.(permitTransferFrom|permitWitnessTransferFrom)\s*\(",
+)
+
+# uint160 / uint48 max (Permit2 amount / expiration sentinels).
+_UINT160_MAX_PATTERN = re.compile(
+    r"type\s*\(\s*uint160\s*\)\s*\.max|MAX_UINT160", re.IGNORECASE,
+)
+_UINT48_MAX_PATTERN = re.compile(
+    r"type\s*\(\s*uint48\s*\)\s*\.max|MAX_UINT48", re.IGNORECASE,
+)
+
+
+def _scan_permit2_usage(text: str, rel_path: str) -> list[Permit2Entry]:
+    """Scan source for Permit2 allowance-transfer / signature-transfer usage.
+
+    Permit2 is a canonical intermediary that holds token allowances and
+    performs signature-gated transfers. Composability hazards:
+      * unbounded / non-expiring Permit2 allowances (esp. to upgradeable spenders)
+      * SignatureTransfer consumed without a visible deadline / nonce check (replay)
+    """
+    cleaned = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+    cleaned = re.sub(r"//[^\n]*", "", cleaned)
+
+    if not _PERMIT2_CONTEXT_PATTERN.search(cleaned):
+        return []
+
+    entries: list[Permit2Entry] = []
+    file_has_upgradeable = bool(UPGRADEABLE_TOKEN_PATTERN.search(cleaned))
+    lines = cleaned.splitlines()
+
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+
+        # 1. token.approve(PERMIT2, amount) — granting Permit2 the allowance
+        m = _APPROVE_PERMIT2_PATTERN.search(stripped)
+        if m:
+            token = m.group(1).strip()
+            amount = m.group(3).strip()
+            is_inf = bool(_INFINITE_AMOUNT_PATTERN.search(amount))
+            entries.append(Permit2Entry(
+                file=rel_path, line=i + 1, kind="approve-permit2",
+                token=token, spender="Permit2",
+                amount="type(uint256).max" if is_inf else amount,
+                expiration="",
+                risk="low",
+                note=(
+                    "token approved to the canonical Permit2 intermediary — "
+                    "review the downstream Permit2 allowances granted to spenders"
+                ),
+            ))
+            continue
+
+        # 2. IAllowanceTransfer.approve(token, spender, amount, expiration)
+        am = _PERMIT2_ALLOWANCE_APPROVE_PATTERN.search(stripped)
+        if am and _PERMIT2_CONTEXT_PATTERN.search(cleaned):
+            token = am.group(1).strip()
+            spender = am.group(2).strip()
+            amount = am.group(3).strip()
+            expiration = am.group(4).strip()
+            unbounded = bool(_UINT160_MAX_PATTERN.search(amount))
+            non_expiring = (
+                bool(_UINT48_MAX_PATTERN.search(expiration))
+                or expiration.strip() == "0"
+            )
+            spender_upgradeable = file_has_upgradeable or bool(
+                _UPGRADEABLE_SPENDER_PATTERN.search(spender)
+            )
+            if unbounded and spender_upgradeable:
+                risk, note = "high", (
+                    f"unbounded Permit2 allowance to upgradeable {spender}"
+                )
+            elif unbounded:
+                risk, note = "medium", (
+                    f"unbounded Permit2 allowance to {spender}"
+                )
+            elif non_expiring:
+                risk, note = "medium", (
+                    f"non-expiring Permit2 allowance to {spender}"
+                )
+            else:
+                risk, note = "low", f"bounded Permit2 allowance to {spender}"
+            entries.append(Permit2Entry(
+                file=rel_path, line=i + 1, kind="allowance-transfer",
+                token=token, spender=spender, amount=amount,
+                expiration=expiration, risk=risk, note=note,
+            ))
+            continue
+
+        # 3. SignatureTransfer permitTransferFrom / permitWitnessTransferFrom
+        sm = _PERMIT2_SIGTRANSFER_PATTERN.search(stripped)
+        if sm:
+            kind_fn = sm.group(1)
+            # Look at a window around the call for deadline / nonce handling.
+            window = "\n".join(lines[max(0, i - 8): i + 9])
+            has_deadline = bool(re.search(r"\bdeadline\b", window))
+            has_nonce = bool(re.search(r"\bnonce\b", window))
+            witness = kind_fn == "permitWitnessTransferFrom"
+            if not has_deadline or not has_nonce:
+                risk = "high"
+                note = (
+                    f"{kind_fn} without a visible deadline/nonce check — "
+                    "signature replay risk"
+                )
+            elif witness:
+                risk = "medium"
+                note = (
+                    "permitWitnessTransferFrom — verify witnessTypeString binds "
+                    "the intended scope (scope-confusion risk)"
+                )
+            else:
+                risk = "low"
+                note = f"{kind_fn} with deadline + nonce handling"
+            entries.append(Permit2Entry(
+                file=rel_path, line=i + 1, kind="signature-transfer",
+                token="", spender="", amount="", expiration="",
+                risk=risk, note=note,
+            ))
+
+    return entries
+
+
+def _build_permit2_usage(
+    results: list[_FileScanResult],
+) -> list[Permit2Entry]:
+    """Aggregate Permit2 usage entries across all scanned files."""
+    out: list[Permit2Entry] = []
+    seen: set[tuple[str, int, str]] = set()
+    for r in results:
+        for entry in r.permit2_usage:
+            key = (entry.file, entry.line, entry.kind)
+            if key not in seen:
+                seen.add(key)
+                out.append(entry)
+    return out[:200]
+
+
 def _scan_signature_semantics(
     text: str, rel_path: str,
 ) -> list[SignatureSemanticEntry]:
@@ -1144,6 +1309,10 @@ class _FileScanResult:
     )
     # F4: Approval exposure
     approval_exposure: list[ApprovalExposureEntry] = field(
+        default_factory=list,
+    )
+    # F4b: Permit2 usage
+    permit2_usage: list[Permit2Entry] = field(
         default_factory=list,
     )
     # F5: Signature semantics
@@ -1402,6 +1571,9 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
 
     # F4: Approval exposure
     result.approval_exposure = _scan_approval_exposure(text, rel)
+
+    # F4b: Permit2 usage
+    result.permit2_usage = _scan_permit2_usage(text, rel)
 
     # F5: Signature / Permit / Intent semantics
     result.signature_entries = _scan_signature_semantics(text, rel)
@@ -2188,6 +2360,7 @@ def run_value_flow_scan(
     return_value_assumptions = _build_return_value_assumptions(scan_results)
     token_compat_matrix = _build_token_compatibility_matrix(scan_results)
     approval_exposure = _build_approval_exposure(scan_results)
+    permit2_usage = _build_permit2_usage(scan_results)
     sig_semantics = _build_signature_semantics(scan_results)
 
     _log(f"direct custody: {len(value_custody.direct)} contracts")
@@ -2218,5 +2391,6 @@ def run_value_flow_scan(
         returnValueAssumptions=return_value_assumptions,
         tokenCompatibilityMatrix=token_compat_matrix,
         approvalExposure=approval_exposure,
+        permit2Usage=permit2_usage,
         signatureSemantics=sig_semantics,
     )

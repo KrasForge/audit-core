@@ -21,6 +21,7 @@ PHASE_DIRS = [
     "p7_severity_triage",
     "p8_reporting",
     "p9_remediation",
+    "p10_monitoring",
 ]
 
 

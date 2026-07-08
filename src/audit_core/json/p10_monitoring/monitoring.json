@@ -1,0 +1,57 @@
+{
+  "monitoringPlan": {
+    "owner": "",
+    "onCallRotation": "",
+    "coverageSource": "remediation.operationalReadiness.monitoring",
+    "monitors": [
+      {
+        "id": "",
+        "type": "",
+        "tool": "",
+        "trigger": "",
+        "threshold": "",
+        "severity": "",
+        "owner": "",
+        "runbookLink": ""
+      }
+    ]
+  },
+  "incidentResponse": {
+    "pauseDrillDate": "",
+    "pauseTimeToExecuteSeconds": 0,
+    "escalationTree": [],
+    "warRoomChannel": "",
+    "onChainResponsePlaybook": "",
+    "lastPostIncidentReview": ""
+  },
+  "continuousAudit": {
+    "watchedContracts": [],
+    "diffTriggers": [
+      {
+        "trigger": "",
+        "action": "",
+        "reAuditPhase": ""
+      }
+    ],
+    "lastDiffReviewed": "",
+    "reAuditScope": ""
+  },
+  "bugBounty": {
+    "platform": "",
+    "scope": [],
+    "payoutTiers": {
+      "critical": "",
+      "high": "",
+      "medium": "",
+      "low": ""
+    },
+    "triageSLA": {
+      "acknowledge": "",
+      "validate": "",
+      "payout": ""
+    },
+    "dedupSource": "report.json + remediation.json",
+    "submissionsTriaged": []
+  },
+  "status": "monitoring-active"
+}

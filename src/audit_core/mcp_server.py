@@ -788,6 +788,85 @@ async def read_only_reentrancy(
     )
 
 
+@mcp.tool()
+async def permit2_scan(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 1.2.6 — Permit2 allowance / signature-transfer exposure.
+
+    Flags unbounded or non-expiring Permit2 allowances (especially to
+    upgradeable spenders) and SignatureTransfer sites lacking a visible
+    deadline/nonce check (replay risk).
+    """
+    from audit_core.phases.p1_fingerprinting.composability_detectors import (
+        run_permit2_scan,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p1 = o / "p1_fingerprinting"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    result = run_permit2_scan(r, scope, output_dir=p1)
+    return await _write_and_return(
+        p1 / "permit2-usage.json", result, ctx,
+    )
+
+
+@mcp.tool()
+async def integration_packs_scan(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 1.2.6 — Version-specific integration hazards.
+
+    Detects the external protocols/versions the target composes with
+    (Uniswap v2/v3/v4, Aave v2/v3, Balancer v2, Morpho, Compound v2) and
+    flags version-specific known-dangerous integration patterns.
+    """
+    from audit_core.phases.p1_fingerprinting.integration_version_packs import (
+        run_integration_packs_scan,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p1 = o / "p1_fingerprinting"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    result = run_integration_packs_scan(r, scope, output_dir=p1)
+    return await _write_and_return(
+        p1 / "integration-hazards.json", result, ctx,
+    )
+
+
+@mcp.tool()
+async def composability_scan(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 1.2.6 — Aggregate composability scan.
+
+    Runs every composability detector in one shot (return-value assumptions,
+    token-compatibility matrix, read-only reentrancy, Permit2 usage, integration
+    version packs, ERC-compliance diff, reentrancy-lock-scope) and writes a
+    consolidated ``composability.json`` with a rolled-up summary.
+    """
+    from audit_core.phases.p1_fingerprinting.composability_detectors import (
+        run_composability_scan,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p1 = o / "p1_fingerprinting"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    fingerprint = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    result = run_composability_scan(
+        r, scope, output_dir=p1, fingerprint=fingerprint,
+    )
+    return await _write_and_return(
+        p1 / "composability.json", result, ctx,
+    )
+
+
 # ── Phase 2 Tools ──────────────────────────────────────────────────────
 
 
@@ -2753,6 +2832,42 @@ async def remediation_check(
     return await _write_and_return(p9 / "remediation.json", result.to_dict(), ctx)
 
 
+# ── Phase 10 Tool ──────────────────────────────────────────────────────
+
+
+@mcp.tool()
+async def monitoring_setup(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 10 — Post-deployment monitoring, incident response & continuous audit.
+
+    Derives an initial auditor-owned monitoring plan (alert monitors, IR
+    skeleton, continuous/re-audit loop, bug-bounty record) from the terminal
+    remediation artifact and upstream context.
+    """
+    from audit_core.phases.p10_monitoring.monitoring_setup import (
+        run_monitoring_setup,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p10 = o / "p10_monitoring"
+    result = run_monitoring_setup(
+        r,
+        remediation=_upstream(o, "p9_remediation", "remediation.json"),
+        report=_upstream(o, "p8_reporting", "report.json"),
+        actors=_upstream(o, "p1_fingerprinting", "actors.json"),
+        value_flow=_upstream(o, "p1_fingerprinting", "value-flow.json"),
+        invariants=_upstream(o, "p2_threat_modeling", "invariants.json"),
+        recon=_upstream(o, "p1_fingerprinting", "recon.json"),
+        scope=_upstream(o, "p0_scoping", "scope.json"),
+        fingerprint=_upstream(o, "p1_fingerprinting", "fingerprint.json"),
+        output_dir=p10,
+    )
+    return await _write_and_return(p10 / "monitoring.json", result.to_dict(), ctx)
+
+
 # ── Discoverability ────────────────────────────────────────────────────
 
 
@@ -2823,6 +2938,7 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "report-validation.json": ("p8_reporting", "Report validation: hardening, completeness, compliance, disputes"),
     "report.json": ("p8_reporting", "Report: final audit report with executive summary and findings"),
     "remediation.json": ("p9_remediation", "Remediation: fixes, deployment, readiness, knowledge"),
+    "monitoring.json": ("p10_monitoring", "Monitoring: alert monitors, incident response, continuous re-audit, bug bounty"),
     "target-profile.json": ("p0_scoping", "Target profile: protocol type, objectives, competitive edge"),
 }
 

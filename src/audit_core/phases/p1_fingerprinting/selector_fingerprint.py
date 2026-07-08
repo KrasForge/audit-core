@@ -412,6 +412,28 @@ def _detect_ercs_in_source(src: str) -> set[str]:
         ercs.add("ERC-165")
     elif re.search(r"\bfunction\s+supportsInterface\b", src):
         ercs.add("ERC-165")
+    # ERC-7540 (async ERC-4626 vault)
+    if re.search(r"\b(?:erc7540|ierc7540|erc-7540)\b", low):
+        ercs.add("ERC-7540")
+    elif re.search(r"\bfunction\s+request(Deposit|Redeem)\b", src):
+        ercs.add("ERC-7540")
+    # ERC-6909 (minimal multi-token)
+    if re.search(r"\b(?:erc6909|ierc6909|erc-6909)\b", low):
+        ercs.add("ERC-6909")
+    elif re.search(r"\bfunction\s+setOperator\b", src) and re.search(
+        r"\bfunction\s+transferFrom\b", src,
+    ) and re.search(r"\buint256\s+id\b", src):
+        ercs.add("ERC-6909")
+    # ERC-7683 (cross-chain intents)
+    if re.search(r"\b(?:erc7683|ierc7683|erc-7683)\b", low):
+        ercs.add("ERC-7683")
+    elif re.search(r"\bCrossChainOrder\b|\bfillDeadline\b", src):
+        ercs.add("ERC-7683")
+    # ERC-2771 (meta-tx / trusted forwarder)
+    if re.search(r"\b(?:erc2771|erc-2771)\b", low):
+        ercs.add("ERC-2771")
+    elif re.search(r"\bERC2771Context\b|\btrustedForwarder\b", src):
+        ercs.add("ERC-2771")
     return ercs
 
 
@@ -1034,6 +1056,196 @@ def _check_erc1155(contract: str, src: str) -> list[ErcComplianceDiff]:
     return diffs
 
 
+def _check_erc7540(contract: str, src: str) -> list[ErcComplianceDiff]:
+    """Check ERC-7540 (async ERC-4626 vault) behavioral compliance.
+
+    Async vaults split deposit/redeem into a request step and a later
+    claim step. The composability hazards are missing pending/claimable
+    accounting and missing operator authorization on the request/claim path
+    (anyone claiming or front-running another controller's request).
+    """
+    src = _strip_comments(src)
+    diffs: list[ErcComplianceDiff] = []
+
+    has_req_deposit = bool(re.search(r"\bfunction\s+requestDeposit\b", src))
+    has_req_redeem = bool(re.search(r"\bfunction\s+requestRedeem\b", src))
+    if not (has_req_deposit or has_req_redeem):
+        return diffs
+
+    # Pending-request accounting must exist for the claimable lifecycle.
+    if has_req_deposit and not re.search(r"\bpendingDepositRequest\b", src):
+        diffs.append(ErcComplianceDiff(
+            contract=contract,
+            standard="ERC-7540",
+            function="pendingDepositRequest(uint256,address)",
+            issue="requestDeposit present but no pendingDepositRequest accounting",
+            specRequirement="MUST expose pending/claimable request state (EIP-7540)",
+            composabilityImpact="composing routers cannot tell when a request is claimable; funds stuck or double-claimed",
+            risk="medium",
+        ))
+    if has_req_redeem and not re.search(r"\bpendingRedeemRequest\b", src):
+        diffs.append(ErcComplianceDiff(
+            contract=contract,
+            standard="ERC-7540",
+            function="pendingRedeemRequest(uint256,address)",
+            issue="requestRedeem present but no pendingRedeemRequest accounting",
+            specRequirement="MUST expose pending/claimable request state (EIP-7540)",
+            composabilityImpact="composing protocols cannot tell when a redeem is claimable",
+            risk="medium",
+        ))
+
+    # Operator model: request/claim on behalf of a controller must be gated
+    # by an operator/controller authorization check.
+    has_operator = bool(re.search(r"\b(setOperator|isOperator)\b", src))
+    for fn in ("requestDeposit", "requestRedeem"):
+        body = _extract_function_body(src, fn)
+        if not body:
+            continue
+        gates_owner = re.search(
+            r"\b(msg\.sender\s*==\s*owner|owner\s*==\s*msg\.sender"
+            r"|isOperator|_checkOperator|require\s*\(\s*controller)\b",
+            body,
+        )
+        if not has_operator and not gates_owner:
+            diffs.append(ErcComplianceDiff(
+                contract=contract,
+                standard="ERC-7540",
+                function=f"{fn}(uint256,address,address)",
+                issue=f"{fn} has no operator/controller authorization",
+                specRequirement="request MUST be authorized by owner or an approved operator (EIP-7540)",
+                composabilityImpact="anyone can open or front-run another controller's async request",
+                risk="high",
+            ))
+
+    return diffs
+
+
+def _check_erc6909(contract: str, src: str) -> list[ErcComplianceDiff]:
+    """Check ERC-6909 (minimal multi-token) behavioral compliance.
+
+    ERC-6909 carries a per-id allowance plus an operator model. The classic
+    composability bug is a transferFrom that honors neither, or that confuses
+    operator approval with per-id allowance.
+    """
+    src = _strip_comments(src)
+    diffs: list[ErcComplianceDiff] = []
+
+    body = _extract_function_body(src, "transferFrom")
+    if body is None:
+        return diffs
+
+    honors_allowance = bool(re.search(r"\ballowance\b", body))
+    honors_operator = bool(re.search(r"\b(isOperator|operator)\b", body))
+    if not honors_allowance and not honors_operator:
+        diffs.append(ErcComplianceDiff(
+            contract=contract,
+            standard="ERC-6909",
+            function="transferFrom(address,address,uint256,uint256)",
+            issue="transferFrom checks neither per-id allowance nor operator approval",
+            specRequirement="MUST decrement per-id allowance unless caller isOperator (EIP-6909)",
+            composabilityImpact="unauthorized transfers of any id; approval model bypassed",
+            risk="high",
+        ))
+    elif honors_operator and not honors_allowance:
+        diffs.append(ErcComplianceDiff(
+            contract=contract,
+            standard="ERC-6909",
+            function="transferFrom(address,address,uint256,uint256)",
+            issue="transferFrom honors operator but never consumes per-id allowance",
+            specRequirement="MUST decrement per-id allowance for non-operator callers (EIP-6909)",
+            composabilityImpact="a bounded per-id approval is treated as unlimited",
+            risk="medium",
+        ))
+
+    return diffs
+
+
+def _check_erc7683(contract: str, src: str) -> list[ErcComplianceDiff]:
+    """Check ERC-7683 (cross-chain intents) behavioral compliance.
+
+    Cross-chain orders must bind a fill deadline and, for gasless (signed)
+    orders opened on behalf of a user, a nonce to prevent replay by fillers.
+    """
+    src = _strip_comments(src)
+    diffs: list[ErcComplianceDiff] = []
+
+    has_open = bool(re.search(r"\bfunction\s+open(For)?\b", src))
+    has_resolve = bool(re.search(r"\bfunction\s+resolve(For)?\b", src))
+    if not (has_open or has_resolve or re.search(r"\bCrossChainOrder\b", src)):
+        return diffs
+
+    if not re.search(r"\bfillDeadline\b|\bopenDeadline\b", src):
+        diffs.append(ErcComplianceDiff(
+            contract=contract,
+            standard="ERC-7683",
+            function="open(OnchainCrossChainOrder)",
+            issue="cross-chain order flow has no fill/open deadline",
+            specRequirement="orders MUST carry fillDeadline / openDeadline (EIP-7683)",
+            composabilityImpact="fillers can settle stale orders; origin/destination settlement drift",
+            risk="high",
+        ))
+
+    if re.search(r"\bfunction\s+openFor\b|\bfunction\s+resolveFor\b", src):
+        for fn in ("openFor", "resolveFor"):
+            body = _extract_function_body(src, fn)
+            if body and not re.search(r"\bnonce\b", body):
+                diffs.append(ErcComplianceDiff(
+                    contract=contract,
+                    standard="ERC-7683",
+                    function=f"{fn}(GaslessCrossChainOrder,bytes,bytes)",
+                    issue=f"{fn} (gasless signed order) does not bind a nonce",
+                    specRequirement="gasless orders MUST bind a nonce to prevent replay (EIP-7683)",
+                    composabilityImpact="a signed cross-chain order can be replayed by a filler",
+                    risk="high",
+                ))
+
+    return diffs
+
+
+def _check_erc2771(contract: str, src: str) -> list[ErcComplianceDiff]:
+    """Check ERC-2771 (meta-transaction / trusted forwarder) compliance.
+
+    A contract that resolves the sender through a forwarder must validate the
+    forwarder, and must not mix raw ``msg.sender`` into access control while
+    also honoring ``_msgSender()`` (sender-spoofing when composed).
+    """
+    src = _strip_comments(src)
+    diffs: list[ErcComplianceDiff] = []
+
+    uses_2771 = bool(re.search(
+        r"\bERC2771Context\b|\b_msgSender\b|\btrustedForwarder\b", src,
+    ))
+    if not uses_2771:
+        return diffs
+
+    if not re.search(r"\bisTrustedForwarder\b|\btrustedForwarder\b", src):
+        diffs.append(ErcComplianceDiff(
+            contract=contract,
+            standard="ERC-2771",
+            function="_msgSender()",
+            issue="meta-tx sender resolution without trusted-forwarder validation",
+            specRequirement="MUST verify the caller is a trusted forwarder before trusting appended sender (EIP-2771)",
+            composabilityImpact="any caller can spoof _msgSender() and impersonate arbitrary users",
+            risk="high",
+        ))
+
+    # Raw msg.sender used for authorization while ERC-2771 is in play.
+    if re.search(r"\b_msgSender\b", src) and re.search(
+        r"require\s*\(\s*msg\.sender\s*==|if\s*\(\s*msg\.sender\s*==", src,
+    ):
+        diffs.append(ErcComplianceDiff(
+            contract=contract,
+            standard="ERC-2771",
+            function="(access control)",
+            issue="raw msg.sender used for authorization in an ERC-2771 context",
+            specRequirement="SHOULD use _msgSender() consistently for authorization (EIP-2771)",
+            composabilityImpact="forwarded calls bypass or mismatch the intended caller identity",
+            risk="medium",
+        ))
+
+    return diffs
+
+
 _ERC_CHECKERS: dict[str, Callable[..., list]] = {
     "ERC-20": _check_erc20,
     "ERC-4626": _check_erc4626,
@@ -1041,6 +1253,10 @@ _ERC_CHECKERS: dict[str, Callable[..., list]] = {
     "ERC-165": _check_erc165,
     "ERC-721": _check_erc721,
     "ERC-1155": _check_erc1155,
+    "ERC-7540": _check_erc7540,
+    "ERC-6909": _check_erc6909,
+    "ERC-7683": _check_erc7683,
+    "ERC-2771": _check_erc2771,
 }
 
 

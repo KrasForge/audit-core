@@ -60,3 +60,12 @@ The set of passes is fixed at the source-level detectors; a new pass is included
 by adding it to the registry. Because every pass runs, `scan-all` surfaces the
 lower-confidence detectors too, so the merged output is broader and noisier than
 a single targeted scan; triage and the severity pipeline rank the findings.
+
+## Composability aggregate
+
+The [composability detectors](composability-detection-roadmap.md) have their own
+aggregate runner, [`composability-scan`](composability-detection-roadmap.md#feature-10--aggregate-composability-scan-command--),
+which runs return-value assumptions, token-compatibility, read-only reentrancy,
+Permit2 usage, integration version packs, ERC-compliance diff, and
+reentrancy-lock-scope into one `composability.json`. It is separate from
+`scan-all` (which covers the source-level detector passes above).

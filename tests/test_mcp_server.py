@@ -68,7 +68,8 @@ def test_all_tools_registered() -> None:
         "bytecode_arch_viz",
         "graph_analysis",
         "return_value_assumptions", "token_compatibility_matrix",
-        "read_only_reentrancy",
+        "read_only_reentrancy", "permit2_scan", "integration_packs_scan",
+        "composability_scan",
         "trust_boundaries", "threat_tooling", "spec_reconstruction",
         "review_planning",
         "checklist",
@@ -102,6 +103,7 @@ def test_all_tools_registered() -> None:
         "severity_prep", "severity_calibration", "severity_triage",
         "report_prep", "report_validation", "report_write",
         "remediation_check",
+        "monitoring_setup",
         "list_artifacts",
         "list_external_servers", "check_external_server_env",
         "tools_report",
@@ -131,10 +133,11 @@ def test_artifact_map_completeness() -> None:
     assert "p3-visualizations.json" in _ARTIFACT_MAP
     assert "target-profile.json" in _ARTIFACT_MAP
     assert "remediation.json" in _ARTIFACT_MAP
+    assert "monitoring.json" in _ARTIFACT_MAP
     assert "report-prep.json" in _ARTIFACT_MAP
     assert "report-validation.json" in _ARTIFACT_MAP
     assert "report.json" in _ARTIFACT_MAP
-    assert len(_ARTIFACT_MAP) == 45
+    assert len(_ARTIFACT_MAP) == 46
 
 
 def test_read_artifact_unknown() -> None:
@@ -599,7 +602,7 @@ def test_list_artifacts_tool(tmp_path: Path) -> None:
         loop.close()
         data = json.loads(result[0].text)
         assert "artifacts" in data
-        assert len(data["artifacts"]) == 45
+        assert len(data["artifacts"]) == 46
         # All should show exists=False on empty dir
         assert all(a["exists"] is False for a in data["artifacts"])
         # Check structure

@@ -17,6 +17,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from audit_core.models import (
+    Permit2Entry,
     ReadOnlyReentrancyEntry,
     ReturnValueAssumption,
     TokenCompatibilityEntry,
@@ -228,6 +229,141 @@ def run_read_only_reentrancy_scan(
         },
     }
     return data
+
+
+# ---------------------------------------------------------------------------
+# 4. Permit2 Approval & Signature-Transfer Exposure
+# ---------------------------------------------------------------------------
+
+
+def run_permit2_scan(
+    repo: Path,
+    scope: dict,
+    *,
+    output_dir: Path | None = None,
+) -> dict:
+    """Scan for Permit2 allowance-transfer / signature-transfer usage.
+
+    Returns a dict ready for JSON serialisation::
+
+        {"permit2Usage": [...], "summary": {...}}
+    """
+    from audit_core.phases.p1_fingerprinting.value_flow_scan import (
+        _collect_source_files,
+        _scan_permit2_usage,
+    )
+
+    _log("starting Permit2 usage scan")
+
+    source_files = _collect_source_files(repo)
+    in_scope: list[str] = scope.get("inScope", [])
+    out_scope: list[str] = scope.get("outOfScope", [])
+
+    all_entries: list[Permit2Entry] = []
+    for f in source_files:
+        rel = str(f.relative_to(repo))
+        if in_scope and not any(rel.startswith(s) for s in in_scope):
+            continue
+        if any(rel.startswith(s) for s in out_scope):
+            continue
+        try:
+            text = f.read_text(errors="replace")
+        except OSError:
+            continue
+        all_entries.extend(_scan_permit2_usage(text, rel))
+
+    seen: set[tuple[str, int, str]] = set()
+    unique: list[Permit2Entry] = []
+    for e in all_entries:
+        key = (e.file, e.line, e.kind)
+        if key not in seen:
+            seen.add(key)
+            unique.append(e)
+
+    _log(f"found {len(unique)} Permit2 usage sites")
+
+    data = {
+        "permit2Usage": [asdict(e) for e in unique[:200]],
+        "summary": {
+            "total": len(unique),
+            "high": sum(1 for e in unique if e.risk == "high"),
+            "medium": sum(1 for e in unique if e.risk == "medium"),
+            "low": sum(1 for e in unique if e.risk == "low"),
+            "byKind": _count_by(unique, "kind"),
+        },
+    }
+    return data
+
+
+# ---------------------------------------------------------------------------
+# Aggregate — run every composability detector in one shot
+# ---------------------------------------------------------------------------
+
+
+def run_composability_scan(
+    repo: Path,
+    scope: dict,
+    *,
+    output_dir: Path | None = None,
+    fingerprint: dict | None = None,
+) -> dict:
+    """Run all composability detectors and return a consolidated artifact.
+
+    Aggregates the source-level composability passes (return-value assumptions,
+    token-compatibility matrix, read-only reentrancy, Permit2 usage, integration
+    version packs), the ERC-compliance diff, and reentrancy-lock-scope into one
+    ``composability.json``-shaped dict with a rolled-up summary.
+    """
+    from audit_core.phases.p1_fingerprinting.integration_version_packs import (
+        run_integration_packs_scan,
+    )
+    from audit_core.phases.p1_fingerprinting.selector_fingerprint import (
+        scan_erc_compliance_diff,
+    )
+    from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+        scan_reentrancy_lock_scope,
+    )
+
+    _log("running aggregate composability scan")
+
+    rva = run_return_value_assumptions(repo, scope, output_dir=output_dir)
+    tcm = run_token_compatibility_matrix(repo, scope, output_dir=output_dir)
+    ror = run_read_only_reentrancy_scan(repo, scope, output_dir=output_dir)
+    permit2 = run_permit2_scan(repo, scope, output_dir=output_dir)
+    integrations = run_integration_packs_scan(repo, scope, output_dir=output_dir)
+    erc_diff = [asdict(d) for d in scan_erc_compliance_diff(repo, fingerprint or {})]
+    lock_scope = asdict(scan_reentrancy_lock_scope(repo, scope))
+
+    def _sev(entries: list[dict], field: str, *vals: str) -> int:
+        return sum(1 for e in entries if e.get(field) in vals)
+
+    erc_high = _sev(erc_diff, "risk", "critical", "high")
+    critical = (
+        ror["summary"].get("critical", 0)
+        + permit2["summary"].get("high", 0)
+        + integrations["summary"].get("critical", 0)
+        + _sev(erc_diff, "risk", "critical")
+    )
+
+    return {
+        "returnValueAssumptions": rva,
+        "tokenCompatibilityMatrix": tcm,
+        "readOnlyReentrancy": ror,
+        "permit2Usage": permit2,
+        "integrationHazards": integrations,
+        "ercComplianceDiff": erc_diff,
+        "reentrancyLockScope": lock_scope,
+        "summary": {
+            "returnValueAssumptions": rva["summary"].get("total", 0),
+            "tokenCompatibilityGaps": tcm["summary"].get("functionsAnalysed", 0),
+            "readOnlyReentrancy": ror["summary"].get("total", 0),
+            "permit2Usage": permit2["summary"].get("total", 0),
+            "integrationHazards": integrations["summary"].get("total", 0),
+            "ercComplianceIssues": len(erc_diff),
+            "ercComplianceHighOrCritical": erc_high,
+            "highestSeverityCount": critical,
+        },
+    }
 
 
 # ---------------------------------------------------------------------------

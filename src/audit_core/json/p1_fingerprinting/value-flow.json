@@ -44,6 +44,7 @@
   "returnValueAssumptions": [],
   "tokenCompatibilityMatrix": [],
   "approvalExposure": [],
+  "permit2Usage": [],
   "signatureSemantics": {
     "ecrecoverSites": [],
     "erc1271Sites": [],

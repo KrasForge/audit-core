@@ -8,7 +8,7 @@ End-to-end smart contract security automation — from scoping to post-deploymen
 
 ## What It Does
 
-`audit-core` is a 10-phase pipeline that automates the mechanical work of a smart contract audit. Point it at a repo and it produces structured JSON artefacts at every stage: scope definition, codebase fingerprinting, threat modeling, static analysis triage, manual review prep, dynamic analysis orchestration, exploit development, severity calibration, report generation, and remediation tracking.
+`audit-core` is an 11-phase pipeline that automates the mechanical work of a smart contract audit. Point it at a repo and it produces structured JSON artefacts at every stage: scope definition, codebase fingerprinting, threat modeling, static analysis triage, manual review prep, dynamic analysis orchestration, exploit development, severity calibration, report generation, remediation tracking, and post-deployment monitoring.
 
 It wraps 30+ industry tools (Slither, Aderyn, Mythril, Semgrep, Foundry, Echidna, Medusa, Heimdall, sol2uml, Surya, cargo-call-stack, Kani, …) behind a single CLI, normalizing their output into a unified data model. Every tool is optional — subcommands degrade gracefully when a binary is missing.
 
@@ -63,7 +63,8 @@ audit-output/
 ├── p7_severity_triage/  severity-prep.json, severity-calibration.json,
 │                        triaged-findings.json
 ├── p8_reporting/        report-prep.json, report-validation.json, report.json
-└── p9_remediation/      remediation.json
+├── p9_remediation/      remediation.json
+└── p10_monitoring/      monitoring.json
 ```
 
 ## Data Model
@@ -71,7 +72,7 @@ audit-output/
 All artefacts are backed by typed Python dataclasses in [`src/audit_core/models.py`](src/audit_core/models.py).
 
 <details>
-<summary><strong>Full model reference</strong> (30 models)</summary>
+<summary><strong>Full model reference</strong> (31 models)</summary>
 
 | Model | Artefact | Description |
 |---|---|---|
@@ -106,6 +107,7 @@ All artefacts are backed by typed Python dataclasses in [`src/audit_core/models.
 | `ReportValidation` | `report-validation.json` | Hardening flags, completeness, packaging, compliance |
 | `Report` | `report.json` | Executive summary, polished findings, platform format |
 | `Remediation` | `remediation.json` | Fixes, deployment, operational readiness, knowledge capture |
+| `Monitoring` | `monitoring.json` | Alert monitors, incident response, continuous re-audit, bug bounty |
 
 </details>
 
