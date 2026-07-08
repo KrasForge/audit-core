@@ -851,6 +851,40 @@ _RISK_NOTES: dict[str, str] = {
 }
 
 
+# Multi-block protection: guards that defeat cross-block / single-block
+# manipulation (time-weighted reads, staleness bounds, commit-reveal, delays).
+_MULTIBLOCK_PATTERNS: list[re.Pattern[str]] = [
+    re.compile(r"\btwap\b", re.IGNORECASE),
+    re.compile(r"\bobserve\b"),
+    re.compile(r"\bconsult\b"),
+    re.compile(r"\bsecondsAgo\b"),
+    re.compile(r"\bupdatedAt\b"),
+    re.compile(r"\bheartbeat\b", re.IGNORECASE),
+    re.compile(r"\bmaxAge\b|\bmaxDelay\b|\bstalePeriod\b", re.IGNORECASE),
+    re.compile(r"\bcommit\w*\b.*\breveal\w*\b", re.IGNORECASE | re.DOTALL),
+    re.compile(r"\bblock\.number\b"),
+]
+
+
+def _has_multiblock_protection(lines: list[str], line_idx: int) -> bool:
+    """Whether a multi-block / staleness guard appears near the call site."""
+    start = max(0, line_idx - 15)
+    end = min(len(lines), line_idx + 16)
+    window = "\n".join(lines[start:end])
+    return any(p.search(window) for p in _MULTIBLOCK_PATTERNS)
+
+
+def _classify_temporal(
+    method: str, validated: bool, multiblock: bool,
+) -> str:
+    """Classify the temporal manipulation window of an external read."""
+    if validated or multiblock:
+        return "validated"
+    if method in _IN_TX_MANIPULABLE:
+        return "in-tx"
+    return "cross-block"
+
+
 def _extract_function_name(lines: list[str], line_idx: int) -> str:
     """Walk backwards from *line_idx* to find the enclosing ``function`` declaration."""
     for i in range(line_idx, -1, -1):
@@ -933,6 +967,8 @@ def _scan_external_state_dependencies(
 
                 validated = _has_validation(lines, line_idx)
                 manipulable = method in _IN_TX_MANIPULABLE
+                multiblock = _has_multiblock_protection(lines, line_idx)
+                temporal = _classify_temporal(method, validated, multiblock)
                 risk = _classify_risk(method, validated)
 
                 note_parts: list[str] = [_RISK_NOTES.get(dep_type, "")]
@@ -940,6 +976,11 @@ def _scan_external_state_dependencies(
                     note_parts.append("validation pattern found near call site")
                 if not validated and manipulable:
                     note_parts.append("no validation detected")
+                if temporal == "cross-block" and not multiblock:
+                    note_parts.append(
+                        "cross-block manipulable — add multi-block protection "
+                        "(TWAP / commit-reveal / staleness bound)"
+                    )
 
                 results.append(ExternalStateDependency(
                     file=rel,
@@ -948,6 +989,8 @@ def _scan_external_state_dependencies(
                     dependencyType=dep_type,
                     inTxManipulable=manipulable,
                     validationFound=validated,
+                    temporalWindow=temporal,
+                    multiBlockProtected=multiblock,
                     risk=risk,
                     note=" — ".join(p for p in note_parts if p),
                 ))

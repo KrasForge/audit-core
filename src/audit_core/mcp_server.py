@@ -813,6 +813,31 @@ async def permit2_scan(
     )
 
 
+@mcp.tool()
+async def integration_packs_scan(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 1.2.6 — Version-specific integration hazards.
+
+    Detects the external protocols/versions the target composes with
+    (Uniswap v2/v3/v4, Aave v2/v3, Balancer v2, Morpho, Compound v2) and
+    flags version-specific known-dangerous integration patterns.
+    """
+    from audit_core.phases.p1_fingerprinting.integration_version_packs import (
+        run_integration_packs_scan,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p1 = o / "p1_fingerprinting"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    result = run_integration_packs_scan(r, scope, output_dir=p1)
+    return await _write_and_return(
+        p1 / "integration-hazards.json", result, ctx,
+    )
+
+
 # ── Phase 2 Tools ──────────────────────────────────────────────────────
 
 

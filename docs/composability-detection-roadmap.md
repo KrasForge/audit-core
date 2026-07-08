@@ -538,3 +538,28 @@ into the value-flow scan, CLI, and MCP server.
 | `token.approve(PERMIT2, …)` | Permit2 intermediary allowance granted (review downstream spenders) | low |
 | `IAllowanceTransfer.approve(token, spender, amount, expiration)` | unbounded (`type(uint160).max`) / non-expiring allowance; upgradeable spender | medium / high |
 | `permitTransferFrom` / `permitWitnessTransferFrom` | SignatureTransfer without a visible deadline/nonce check (replay); witness scope-confusion | high / medium |
+
+## Feature 12 — Cross-block manipulability + integration version packs ✅
+
+**Phase:** 2.1.3 (external-state dependencies) + 1.2.6 (integration packs)
+
+**Part A — temporal manipulability axis.** `ExternalStateDependency` now carries
+`temporalWindow` (`in-tx` | `cross-block` | `validated`) and `multiBlockProtected`.
+`environment_audit.py` classifies each external read and flags cross-block-manipulable
+reads that lack multi-block protection (TWAP / commit-reveal / staleness). Guard
+detection via `_MULTIBLOCK_PATTERNS` / `_has_multiblock_protection`.
+
+**Part B — integration version packs.** `integration_version_packs.py` detects the
+external protocols+versions the target composes with and emits version-specific
+hazards (`integration-hazards.json`, `IntegrationHazard[]`). Command
+`integration-packs-scan` (alias `integration-packs`) + MCP tool.
+
+| Protocol | Version | Example hazard |
+|---|---|---|
+| Uniswap | v2 | `getReserves()` priced spot (sandwichable) |
+| Uniswap | v3 | `slot0()` spot price; `uniswapV3SwapCallback` caller not verified |
+| Uniswap | v4 | `unlockCallback`/hook not gated to PoolManager |
+| Aave | v2 / v3 | `executeOperation` flash-loan callback without initiator/pool check |
+| Balancer | v2 | pool read without read-only-reentrancy guard |
+| Morpho | blue | callback caller not restricted to Morpho |
+| Compound | v2 | `exchangeRateStored()` read without accrual |

@@ -410,6 +410,21 @@ class ErcComplianceDiff:
 
 
 @dataclass
+class IntegrationHazard:
+    """A version-specific known-dangerous integration pattern for an external
+    protocol the target composes with."""
+    protocol: str = ""
+    version: str = ""
+    file: str = ""
+    line: int = 0
+    hazard: str = ""
+    requiredGuard: str = ""
+    guardFound: bool = False
+    risk: str = ""  # critical | high | medium | low
+    note: str = ""
+
+
+@dataclass
 class Fingerprint:
     protocol: str = ""
     category: str = ""
@@ -1451,6 +1466,11 @@ class ExternalStateDependency:
     dependencyType: str = ""
     inTxManipulable: bool = False
     validationFound: bool = False
+    # Temporal axis: "in-tx" (spot/flash-loan manipulable), "cross-block"
+    # (needs multi-block protection: TWAP / commit-reveal / staleness), or
+    # "validated" (a multi-block/staleness guard was found near the call site).
+    temporalWindow: str = ""
+    multiBlockProtected: bool = False
     risk: str = ""
     note: str = ""
 
