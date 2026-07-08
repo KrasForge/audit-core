@@ -5805,6 +5805,11 @@ def main() -> None:
 
     _register_cosmwasm(sub)
 
+    # ── rust_wasm pack (seamed) ──────────────────────────────────────────
+    from audit_core.rust_wasm.cli import register as _register_rust_wasm
+
+    _register_rust_wasm(sub)
+
     # Apply .audit-core.toml defaults across subcommands. Precedence is
     # CLI flag > config file > built-in default: argparse only falls back to a
     # default when the flag is absent, so overriding the default here lets an

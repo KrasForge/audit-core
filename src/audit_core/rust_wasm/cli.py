@@ -1,0 +1,73 @@
+"""rust_wasm pack command registration.
+
+The pack exposes a single ``register(subparsers)`` entry point that the main CLI
+calls once. All rust_wasm subcommands are added here so the main ``cli.py`` need
+only reference the pack by name, keeping the seam intact.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+_DEFAULT_OUTPUT_DIR = "audit-output"
+RUST_WASM_DIR = "rust_wasm"
+
+
+def _cmd_rust_wasm_detect(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.rust_wasm.checks import run_findings
+    from audit_core.rust_wasm.detectors import DetectorContext
+    from audit_core.rust_wasm.source import load_program
+
+    program = args.program.resolve()
+    if not program.is_dir():
+        sys.exit(f"error: {program} is not a directory")
+
+    sources = load_program(program)
+    ctx = DetectorContext.from_sources(
+        program, [(sf.path, sf.text) for sf in sources]
+    )
+    payload = run_findings(ctx)
+
+    output_dir = args.output_dir or (program / _DEFAULT_OUTPUT_DIR)
+    out_path = (output_dir / RUST_WASM_DIR / "findings.json").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(payload, indent=2))
+    print(json.dumps(payload, indent=2))
+
+
+def _cmd_rust_wasm_taxonomy(args: argparse.Namespace) -> None:
+    from audit_core.rust_wasm.taxonomy import CATEGORIES, ids
+
+    rows = [CATEGORIES[i] for i in ids()]
+    if getattr(args, "json", False):
+        print(json.dumps([c.__dict__ for c in rows], indent=2))
+        return
+    for c in rows:
+        print(f"{c.id:26} {c.default_severity:6} {c.title}")
+
+
+def register(sub: argparse._SubParsersAction) -> None:
+    """Add the rust_wasm pack subcommands to *sub*."""
+    p_det = sub.add_parser(
+        "rust-wasm-detect",
+        help="Run the rust_wasm static detectors over a program into findings.json",
+    )
+    p_det.add_argument(
+        "program", type=Path, help="Path to the Rust/Wasm contract or workspace"
+    )
+    p_det.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_det.set_defaults(func=_cmd_rust_wasm_detect)
+
+    p_tax = sub.add_parser(
+        "rust-wasm-taxonomy",
+        help="List the rust_wasm vulnerability taxonomy",
+    )
+    p_tax.add_argument("--json", action="store_true", help="Emit as JSON")
+    p_tax.set_defaults(func=_cmd_rust_wasm_taxonomy)
