@@ -112,6 +112,15 @@ def _cmd_validate(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+def _cmd_tools(args: argparse.Namespace) -> None:
+    from audit_core.tools_report import format_report, report_dict
+
+    if getattr(args, "json", False):
+        print(json.dumps(report_dict(), indent=2))
+    else:
+        print(format_report())
+
+
 def _write_etherscan_source(data: dict, src_dir: Path) -> list[str]:
     """Write Etherscan-verified source files into *src_dir*.
 
@@ -3579,6 +3588,16 @@ def main() -> None:
         help=f"Audit output directory (default: ./{DEFAULT_OUTPUT_DIR})",
     )
     p_val.set_defaults(func=_cmd_validate)
+
+    p_tools = sub.add_parser(
+        "tools",
+        aliases=["doctor"],
+        help="Report which optional external tools are installed on PATH",
+    )
+    p_tools.add_argument(
+        "--json", action="store_true", help="Emit JSON instead of a table"
+    )
+    p_tools.set_defaults(func=_cmd_tools)
 
     # ── init-address ─────────────────────────────────────────────────────
     p_ia = sub.add_parser(
