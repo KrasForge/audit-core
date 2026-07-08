@@ -1296,6 +1296,34 @@ def _cmd_read_only_reentrancy(args: argparse.Namespace) -> None:
     _emit(out_path, result, markdown=getattr(args, "markdown", False))
 
 
+def _cmd_permit2_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p1_fingerprinting.composability_detectors import (
+        run_permit2_scan,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    fp_dir = output_dir / "p1_fingerprinting"
+
+    scope = _load_json(
+        args.scope,
+        output_dir / "p0_scoping" / "scope.json",
+        repo / "scope.json",
+        "scope.json",
+    )
+
+    result = run_permit2_scan(repo, scope, output_dir=fp_dir)
+
+    out_path = fp_dir / "permit2-usage.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(out_path, result, markdown=getattr(args, "markdown", False))
+
+
 def _cmd_hardhat_coverage(args: argparse.Namespace) -> None:
     from audit_core.phases.p1_fingerprinting.hardhat_coverage import (
         run_hardhat_coverage,
@@ -4226,6 +4254,20 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_ror.set_defaults(func=_cmd_read_only_reentrancy)
+
+    # ── 1.2.6c permit2-scan ────────────────────────────────────────────
+    p_p2 = sub.add_parser(
+        "permit2-scan",
+        aliases=["permit2"],
+        help="Phase 1.2.6 — Permit2 allowance/signature-transfer exposure → permit2-usage.json",
+    )
+    p_p2.add_argument("repo", type=Path, help="Path to the target repository")
+    p_p2.add_argument("--scope", type=Path, default=None)
+    p_p2.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_p2.set_defaults(func=_cmd_permit2_scan)
 
     # ── 2.1.1 trust-boundaries ─────────────────────────────────────────
     p_tb = sub.add_parser(

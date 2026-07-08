@@ -17,6 +17,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from audit_core.models import (
+    Permit2Entry,
     ReadOnlyReentrancyEntry,
     ReturnValueAssumption,
     TokenCompatibilityEntry,
@@ -225,6 +226,70 @@ def run_read_only_reentrancy_scan(
             "mutatingFunctions": list(
                 {e.dirtyDuring.mutatingFunction for e in findings}
             ),
+        },
+    }
+    return data
+
+
+# ---------------------------------------------------------------------------
+# 4. Permit2 Approval & Signature-Transfer Exposure
+# ---------------------------------------------------------------------------
+
+
+def run_permit2_scan(
+    repo: Path,
+    scope: dict,
+    *,
+    output_dir: Path | None = None,
+) -> dict:
+    """Scan for Permit2 allowance-transfer / signature-transfer usage.
+
+    Returns a dict ready for JSON serialisation::
+
+        {"permit2Usage": [...], "summary": {...}}
+    """
+    from audit_core.phases.p1_fingerprinting.value_flow_scan import (
+        _collect_source_files,
+        _scan_permit2_usage,
+    )
+
+    _log("starting Permit2 usage scan")
+
+    source_files = _collect_source_files(repo)
+    in_scope: list[str] = scope.get("inScope", [])
+    out_scope: list[str] = scope.get("outOfScope", [])
+
+    all_entries: list[Permit2Entry] = []
+    for f in source_files:
+        rel = str(f.relative_to(repo))
+        if in_scope and not any(rel.startswith(s) for s in in_scope):
+            continue
+        if any(rel.startswith(s) for s in out_scope):
+            continue
+        try:
+            text = f.read_text(errors="replace")
+        except OSError:
+            continue
+        all_entries.extend(_scan_permit2_usage(text, rel))
+
+    seen: set[tuple[str, int, str]] = set()
+    unique: list[Permit2Entry] = []
+    for e in all_entries:
+        key = (e.file, e.line, e.kind)
+        if key not in seen:
+            seen.add(key)
+            unique.append(e)
+
+    _log(f"found {len(unique)} Permit2 usage sites")
+
+    data = {
+        "permit2Usage": [asdict(e) for e in unique[:200]],
+        "summary": {
+            "total": len(unique),
+            "high": sum(1 for e in unique if e.risk == "high"),
+            "medium": sum(1 for e in unique if e.risk == "medium"),
+            "low": sum(1 for e in unique if e.risk == "low"),
+            "byKind": _count_by(unique, "kind"),
         },
     }
     return data

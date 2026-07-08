@@ -788,6 +788,31 @@ async def read_only_reentrancy(
     )
 
 
+@mcp.tool()
+async def permit2_scan(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 1.2.6 — Permit2 allowance / signature-transfer exposure.
+
+    Flags unbounded or non-expiring Permit2 allowances (especially to
+    upgradeable spenders) and SignatureTransfer sites lacking a visible
+    deadline/nonce check (replay risk).
+    """
+    from audit_core.phases.p1_fingerprinting.composability_detectors import (
+        run_permit2_scan,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p1 = o / "p1_fingerprinting"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    result = run_permit2_scan(r, scope, output_dir=p1)
+    return await _write_and_return(
+        p1 / "permit2-usage.json", result, ctx,
+    )
+
+
 # ── Phase 2 Tools ──────────────────────────────────────────────────────
 
 

@@ -521,3 +521,20 @@ and detected by `_detect_ercs_in_source`:
 | ERC-6909 (multi-token) | `transferFrom` honoring neither per-id allowance nor operator; operator-only without allowance consumption | high / medium |
 | ERC-7683 (cross-chain intents) | order flow with no `fillDeadline`/`openDeadline`; gasless `openFor`/`resolveFor` without a bound nonce (replay) | high |
 | ERC-2771 (meta-tx) | `_msgSender()`/forwarding without `isTrustedForwarder` validation; raw `msg.sender` used for auth in a 2771 context | high / medium |
+
+## Feature 9 — Permit2 approval & signature-transfer detection ✅
+
+**Phase:** 1.2.6 (value-flow / composability)
+**Command:** `permit2-scan` (alias `permit2`) → `permit2-usage.json`; also folded into `value-flow.json → permit2Usage`
+**Output:** `Permit2Entry[]`
+
+Extends the approval-exposure model (Feature 4) with Permit2's two transfer
+paths. Implemented in `value_flow_scan.py::_scan_permit2_usage`, exposed as a
+standalone runner in `composability_detectors.py::run_permit2_scan`, and wired
+into the value-flow scan, CLI, and MCP server.
+
+| Detected | Flag | Risk |
+|---|---|---|
+| `token.approve(PERMIT2, …)` | Permit2 intermediary allowance granted (review downstream spenders) | low |
+| `IAllowanceTransfer.approve(token, spender, amount, expiration)` | unbounded (`type(uint160).max`) / non-expiring allowance; upgradeable spender | medium / high |
+| `permitTransferFrom` / `permitWitnessTransferFrom` | SignatureTransfer without a visible deadline/nonce check (replay); witness scope-confusion | high / medium |

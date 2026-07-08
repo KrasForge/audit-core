@@ -597,6 +597,19 @@ class ApprovalExposureEntry:
 
 
 @dataclass
+class Permit2Entry:
+    file: str = ""
+    line: int = 0
+    kind: str = ""  # approve-permit2 | allowance-transfer | signature-transfer | permit
+    token: str = ""
+    spender: str = ""
+    amount: str = ""
+    expiration: str = ""
+    risk: str = ""  # critical | high | medium | low
+    note: str = ""
+
+
+@dataclass
 class SignatureSemanticEntry:
     file: str = ""
     line: int = 0
@@ -631,6 +644,7 @@ class ValueFlow:
         default_factory=list
     )
     approvalExposure: list[ApprovalExposureEntry] = field(default_factory=list)
+    permit2Usage: list[Permit2Entry] = field(default_factory=list)
     signatureSemantics: SignatureSemantics = field(default_factory=SignatureSemantics)
 
     def to_dict(self) -> dict:
