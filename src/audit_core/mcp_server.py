@@ -3526,6 +3526,20 @@ def check_external_server_env(name: str | None = None) -> dict:
     return results
 
 
+@mcp.tool()
+def tools_report() -> dict:
+    """Report which optional external tools are installed on PATH.
+
+    The framework orchestrates ~40 optional analysis tools that degrade
+    gracefully when missing; this reports availability grouped by pipeline
+    phase and category, so an agent knows how much of each phase will run.
+    Distinct from ``check_external_server_env`` (which checks MCP-server env).
+    """
+    from audit_core.tools_report import report_dict
+
+    return report_dict()
+
+
 # ── Entrypoint ─────────────────────────────────────────────────────────
 
 
