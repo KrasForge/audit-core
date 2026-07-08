@@ -1352,6 +1352,42 @@ def _cmd_integration_packs_scan(args: argparse.Namespace) -> None:
     _emit(out_path, result, markdown=getattr(args, "markdown", False))
 
 
+def _cmd_composability_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p1_fingerprinting.composability_detectors import (
+        run_composability_scan,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    fp_dir = output_dir / "p1_fingerprinting"
+
+    scope = _load_json(
+        args.scope,
+        output_dir / "p0_scoping" / "scope.json",
+        repo / "scope.json",
+        "scope.json",
+    )
+    fingerprint = _load_json(
+        None,
+        fp_dir / "fingerprint.json",
+        repo / "fingerprint.json",
+        "fingerprint.json",
+    )
+
+    result = run_composability_scan(
+        repo, scope, output_dir=fp_dir, fingerprint=fingerprint,
+    )
+
+    out_path = fp_dir / "composability.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(out_path, result, markdown=getattr(args, "markdown", False))
+
+
 def _cmd_hardhat_coverage(args: argparse.Namespace) -> None:
     from audit_core.phases.p1_fingerprinting.hardhat_coverage import (
         run_hardhat_coverage,
@@ -4310,6 +4346,20 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_ivp.set_defaults(func=_cmd_integration_packs_scan)
+
+    # ── 1.2.6e composability-scan (aggregate) ──────────────────────────
+    p_cba = sub.add_parser(
+        "composability-scan",
+        aliases=["composability"],
+        help="Phase 1.2.6 — aggregate all composability detectors → composability.json",
+    )
+    p_cba.add_argument("repo", type=Path, help="Path to the target repository")
+    p_cba.add_argument("--scope", type=Path, default=None)
+    p_cba.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_cba.set_defaults(func=_cmd_composability_scan)
 
     # ── 2.1.1 trust-boundaries ─────────────────────────────────────────
     p_tb = sub.add_parser(

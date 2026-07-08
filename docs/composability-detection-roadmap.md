@@ -563,3 +563,24 @@ hazards (`integration-hazards.json`, `IntegrationHazard[]`). Command
 | Balancer | v2 | pool read without read-only-reentrancy guard |
 | Morpho | blue | callback caller not restricted to Morpho |
 | Compound | v2 | `exchangeRateStored()` read without accrual |
+
+## Feature 10 — Aggregate `composability-scan` command ✅
+
+**Phase:** 1.2.6
+**Command:** `composability-scan` (alias `composability`) → `composability.json`; MCP tool `composability_scan`
+
+Umbrella runner (`composability_detectors.py::run_composability_scan`) that
+executes every composability detector in one shot and writes a consolidated
+artifact with a rolled-up summary:
+
+- return-value assumptions (Feature 1)
+- token-compatibility matrix (Feature 3)
+- read-only reentrancy (Feature 2)
+- Permit2 usage (Feature 9)
+- integration version packs (Feature 12)
+- ERC-compliance diff (Features 7 + 11)
+- reentrancy-lock-scope (Feature 8)
+
+Each detector still ships as its own standalone command; `composability-scan`
+is the "run everything" convenience, analogous to [`scan-all`](scan-all.md) for
+the source-level detector passes.

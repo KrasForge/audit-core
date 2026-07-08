@@ -296,6 +296,77 @@ def run_permit2_scan(
 
 
 # ---------------------------------------------------------------------------
+# Aggregate — run every composability detector in one shot
+# ---------------------------------------------------------------------------
+
+
+def run_composability_scan(
+    repo: Path,
+    scope: dict,
+    *,
+    output_dir: Path | None = None,
+    fingerprint: dict | None = None,
+) -> dict:
+    """Run all composability detectors and return a consolidated artifact.
+
+    Aggregates the source-level composability passes (return-value assumptions,
+    token-compatibility matrix, read-only reentrancy, Permit2 usage, integration
+    version packs), the ERC-compliance diff, and reentrancy-lock-scope into one
+    ``composability.json``-shaped dict with a rolled-up summary.
+    """
+    from audit_core.phases.p1_fingerprinting.integration_version_packs import (
+        run_integration_packs_scan,
+    )
+    from audit_core.phases.p1_fingerprinting.selector_fingerprint import (
+        scan_erc_compliance_diff,
+    )
+    from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+        scan_reentrancy_lock_scope,
+    )
+
+    _log("running aggregate composability scan")
+
+    rva = run_return_value_assumptions(repo, scope, output_dir=output_dir)
+    tcm = run_token_compatibility_matrix(repo, scope, output_dir=output_dir)
+    ror = run_read_only_reentrancy_scan(repo, scope, output_dir=output_dir)
+    permit2 = run_permit2_scan(repo, scope, output_dir=output_dir)
+    integrations = run_integration_packs_scan(repo, scope, output_dir=output_dir)
+    erc_diff = [asdict(d) for d in scan_erc_compliance_diff(repo, fingerprint or {})]
+    lock_scope = asdict(scan_reentrancy_lock_scope(repo, scope))
+
+    def _sev(entries: list[dict], field: str, *vals: str) -> int:
+        return sum(1 for e in entries if e.get(field) in vals)
+
+    erc_high = _sev(erc_diff, "risk", "critical", "high")
+    critical = (
+        ror["summary"].get("critical", 0)
+        + permit2["summary"].get("high", 0)
+        + integrations["summary"].get("critical", 0)
+        + _sev(erc_diff, "risk", "critical")
+    )
+
+    return {
+        "returnValueAssumptions": rva,
+        "tokenCompatibilityMatrix": tcm,
+        "readOnlyReentrancy": ror,
+        "permit2Usage": permit2,
+        "integrationHazards": integrations,
+        "ercComplianceDiff": erc_diff,
+        "reentrancyLockScope": lock_scope,
+        "summary": {
+            "returnValueAssumptions": rva["summary"].get("total", 0),
+            "tokenCompatibilityGaps": tcm["summary"].get("functionsAnalysed", 0),
+            "readOnlyReentrancy": ror["summary"].get("total", 0),
+            "permit2Usage": permit2["summary"].get("total", 0),
+            "integrationHazards": integrations["summary"].get("total", 0),
+            "ercComplianceIssues": len(erc_diff),
+            "ercComplianceHighOrCritical": erc_high,
+            "highestSeverityCount": critical,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 

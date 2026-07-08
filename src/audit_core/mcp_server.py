@@ -838,6 +838,35 @@ async def integration_packs_scan(
     )
 
 
+@mcp.tool()
+async def composability_scan(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 1.2.6 — Aggregate composability scan.
+
+    Runs every composability detector in one shot (return-value assumptions,
+    token-compatibility matrix, read-only reentrancy, Permit2 usage, integration
+    version packs, ERC-compliance diff, reentrancy-lock-scope) and writes a
+    consolidated ``composability.json`` with a rolled-up summary.
+    """
+    from audit_core.phases.p1_fingerprinting.composability_detectors import (
+        run_composability_scan,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p1 = o / "p1_fingerprinting"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    fingerprint = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    result = run_composability_scan(
+        r, scope, output_dir=p1, fingerprint=fingerprint,
+    )
+    return await _write_and_return(
+        p1 / "composability.json", result, ctx,
+    )
+
+
 # ── Phase 2 Tools ──────────────────────────────────────────────────────
 
 
