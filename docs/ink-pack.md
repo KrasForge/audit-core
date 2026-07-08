@@ -70,6 +70,21 @@ with stdlib blake2b and it matches cargo-contract's metadata selectors.
 | missing-access-control | privileged #[ink(message)] with no caller/owner check |
 | storage-exhaustion | iterating an unbounded storage collection / uncapped growth |
 | unchecked-call-result | cross-contract call result discarded via let _ = ... |
+| oracle-validation | oracle/price read with no staleness or confidence check |
+| arithmetic-precision | narrowing integer cast (as u8/u16/u32/u64) that may truncate |
+| caller-authorization | value-moving message with no caller authorization check |
+| upgrade-authority | set_code_hash reachable with no owner/admin gate |
+| external-call-ordering | balances updated after a native transfer (interaction before effect) |
+| dos-griefing | fallible external effect inside a loop traps the whole tx |
+| rounding-direction | division with no rounding-direction guard (may favor the user) |
+| vault-share-accounting | shares derived from the raw vault balance (inflation attack) |
+| signature-safety | signature verified without nonce/domain binding (replayable) |
+| token-compatibility | hardcoded token decimals (non-18-decimal PSP22 mis-scaled) |
+| input-validation | AccountId parameter stored without a zero-address check |
+| emergency-pause | withdrawal gated by a pause switch (pause can brick exits) |
+| native-value-accounting | payable message ignores transferred_value() (unaccounted funds) |
+| mev-ordering | swap with no min-output/slippage bound or deadline |
+| governance-flashloan | voting power from spot balance rather than a snapshot/lock |
 
 Findings from the detectors, cargo-audit, and the drink! run all share one
 `Finding` shape and fold into the same triage flow. Because ink! tooling is
