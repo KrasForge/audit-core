@@ -64,6 +64,21 @@ Behind a `ToolSpec` visible to `move-doctor`:
 | public-entry-exposure | entry mutating state with no authorization | both |
 | sui-object-ownership | shared object that also has the store ability | sui |
 | economic-invariant | value returned with a hot-potato receipt | both |
+| oracle-validation | price feed read with no staleness/confidence check | both |
+| precision-loss | mul-then-div on native ints without widening to u128 | both |
+| access-control | public(friend)/package mutating privileged state with no auth | both |
+| upgrade-authority | module publish/upgrade reachable without authorization | aptos |
+| reentrancy | borrowed state updated after an external call | both |
+| dos-griefing | loop bound by a dynamic vector length with no cap | both |
+| rounding-direction | conversion divides with no explicit rounding direction | both |
+| vault-share-accounting | share mint with no empty-vault (inflation) branch | both |
+| signature-safety | signature verify with no nonce/domain binding | both |
+| token-compatibility | hardcoded decimals / Coin-standard assumption | both |
+| input-validation | entry numeric input used without range/zero check | both |
+| emergency-pause | withdrawal path gated by a pause flag (freeze risk) | both |
+| native-value-accounting | Coin/Balance taken by value and never reconciled | both |
+| mev-ordering | swap with no min-out (slippage) or deadline | both |
+| witness-ownership | one-time-witness accepted without is_one_time_witness | sui |
 
 Findings from the detectors, the wrapped tools, the Prover, and the fuzz path
 all share one `Finding` shape and fold into the same triage flow.
