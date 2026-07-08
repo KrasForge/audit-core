@@ -112,6 +112,21 @@ check and always implement the timeout and ack paths.
 | ibc-handling | high | receive with no replay guard, or send with no timeout / ack path |
 | funds-accounting | high | `BankMsg` payout not checked against a recorded balance |
 | integer-overflow | medium | unchecked amount arithmetic (release overflow-checks off) |
+| oracle-validation | high | oracle price used with no staleness / confidence check |
+| precision-arithmetic | medium | truncating `as u../as i..` cast on an amount (precision loss) |
+| access-control | high | execute variant moves value / privileged msg with no sender check |
+| upgrade-authority | medium | `migrate()` never calls `set_contract_version` (state unmigrated) |
+| submsg-reply-safety | high | SubMsg reply id unhandled, or `reply()` not dispatching on `msg.id` |
+| dos-griefing | medium | storage load / query inside a loop over caller-supplied data |
+| rounding-direction | medium | share/payout division with no explicit rounding direction |
+| vault-share-accounting | high | shares from a raw balance or with no first-deposit guard |
+| signature-safety | high | signature verify with no nonce / domain binding (replayable) |
+| token-compatibility | medium | hardcoded token decimals / power-of-ten scaling |
+| input-validation | medium | `Addr::unchecked` on untrusted input (no `addr_validate`) |
+| emergency-pause | medium | withdraw / exit path gated on a pause flag (can trap funds) |
+| native-value-accounting | high | `info.funds` consumed with no denom/amount reconciliation |
+| mev-ordering | medium | swap with no slippage bound (`min_out`/`max_spread`) or deadline |
+| governance-flashloan | high | voting power from a spot balance with no snapshot / height binding |
 
 Findings from the detectors, cargo-audit, cosmwasm-check, and the cw-multi-test
 run all share one `Finding` shape and fold into the same triage flow. The
