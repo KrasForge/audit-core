@@ -119,6 +119,31 @@ def load_config(repo: str, config_path: str | None = None) -> dict:
     return _load(Path(repo), Path(config_path) if config_path else None)
 
 
+@mcp.tool()
+def run_pipeline(
+    repo: str,
+    output_dir: str | None = None,
+    skip_tools: bool = True,
+    keep_going: bool = True,
+    from_phase: int = 0,
+    to_phase: int = 3,
+) -> dict:
+    """Run the automated pipeline (phases 0→3) end to end and return a summary.
+
+    Executes each phase's orchestrator in dependency order, threading artefacts
+    through ``audit-output/`` and validating between phase groups. Phases 4–9
+    are manual/semi-automated and excluded. Returns per-step ok/failed status,
+    validation results, and phase coverage.
+    """
+    from audit_core.run_pipeline import run_pipeline as _run
+
+    r, o = _resolve(repo, output_dir)
+    return _run(
+        r, o, frm=from_phase, to=to_phase,
+        skip_tools=skip_tools, keep_going=keep_going,
+    )
+
+
 # ── Phase 0 Tools ──────────────────────────────────────────────────────
 
 

@@ -1,0 +1,178 @@
+"""One-command pipeline runner (``audit-core run``).
+
+Runs the fully-automated phases (0 → 3) in dependency order, threading each
+artefact into the next via disk (each step's CLI handler already knows its
+``p<n>_*/`` path), and running ``validate`` between phase groups so a bad
+artefact can't silently poison downstream. Phases 4–9 are manual /
+semi-automated and are intentionally left out of the default sweep.
+
+Each step is executed as a subprocess of the CLI, which reuses every handler's
+existing wiring and isolates failures.
+"""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+from audit_core.validate import validate_audit_output
+
+# Ordered automated sweep. (phase, subcommand). Phase 3 finishes with the
+# aggregate detector sweep + triage.
+PIPELINE: list[tuple[int, str]] = [
+    # Phase 0 — scoping
+    (0, "scope-recon"),
+    (0, "provenance-check"),
+    (0, "target-profile"),
+    # Phase 1 — fingerprinting
+    (1, "environment-setup"),
+    (1, "surface-scan"),
+    (1, "control-plane-scan"),
+    (1, "value-flow-scan"),
+    (1, "dependency-scan"),
+    (1, "test-scan"),
+    (1, "metadata-fingerprint"),
+    (1, "selector-fingerprint"),
+    (1, "abi-fingerprint"),
+    (1, "structural-fingerprint"),
+    (1, "similarity-fingerprint"),
+    (1, "fingerprinting-questions"),
+    (1, "doc-recon"),
+    (1, "graph-analysis"),
+    # Phase 2 — threat modeling
+    (2, "trust-boundaries"),
+    (2, "boundary-analysis"),
+    (2, "environment-audit"),
+    (2, "threat-tooling"),
+    (2, "review-planning"),
+    (2, "spec-reconstruction"),
+    (2, "threat-outputs"),
+    # Phase 3 — automated triage
+    (3, "standard-static-analyzers"),
+    (3, "scan-all"),
+    (3, "triage-workflow"),
+    (3, "coverage-analysis"),
+    (3, "triage-output"),
+]
+
+# Subcommands that accept ``--skip-tools`` (others degrade gracefully anyway).
+_SKIP_TOOLS_CMDS = {
+    "scope-recon", "provenance-check", "surface-scan", "control-plane-scan",
+    "value-flow-scan", "dependency-scan", "test-scan", "metadata-fingerprint",
+    "selector-fingerprint", "abi-fingerprint", "structural-fingerprint",
+    "similarity-fingerprint", "doc-recon", "environment-audit", "threat-tooling",
+    "review-planning", "spec-reconstruction", "standard-static-analyzers",
+    "coverage-analysis",
+}
+
+
+def select_steps(
+    frm: int = 0, to: int = 3, only: int | None = None
+) -> list[tuple[int, str]]:
+    """The ordered steps to run, filtered by phase selection."""
+    if only is not None:
+        return [(p, c) for (p, c) in PIPELINE if p == only]
+    return [(p, c) for (p, c) in PIPELINE if frm <= p <= to]
+
+
+def _run_step(
+    repo: Path, output_dir: Path, cmd: str, skip_tools: bool
+) -> tuple[bool, str]:
+    argv = [
+        sys.executable, "-m", "audit_core.cli", cmd,
+        str(repo), "--output-dir", str(output_dir),
+    ]
+    if skip_tools and cmd in _SKIP_TOOLS_CMDS:
+        argv.append("--skip-tools")
+    proc = subprocess.run(argv, capture_output=True, text=True)
+    if proc.returncode == 0:
+        return True, ""
+    err = (proc.stderr.strip() or proc.stdout.strip())[-500:]
+    return False, err
+
+
+def run_pipeline(
+    repo: Path,
+    output_dir: Path,
+    *,
+    frm: int = 0,
+    to: int = 3,
+    only: int | None = None,
+    skip_tools: bool = False,
+    keep_going: bool = False,
+    validate_between: bool = True,
+) -> dict:
+    """Run the automated sweep and return a structured run summary."""
+    repo = Path(repo).resolve()
+    output_dir = Path(output_dir).resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    steps = select_steps(frm, to, only)
+    summary: dict = {
+        "repo": str(repo),
+        "outputDir": str(output_dir),
+        "steps": [],
+        "validations": [],
+        "toolsSkipped": skip_tools,
+        "aborted": False,
+    }
+
+    last_phase: int | None = None
+    for phase, cmd in steps:
+        if validate_between and last_phase is not None and phase != last_phase:
+            summary["validations"].append(_validation_record(output_dir, last_phase))
+        ok, err = _run_step(repo, output_dir, cmd, skip_tools)
+        summary["steps"].append(
+            {"phase": phase, "command": cmd, "ok": ok, "error": err}
+        )
+        last_phase = phase
+        if not ok and not keep_going:
+            summary["aborted"] = True
+            summary["abortedAt"] = cmd
+            break
+
+    if last_phase is not None:
+        summary["validations"].append(_validation_record(output_dir, last_phase))
+
+    ran = summary["steps"]
+    summary["phasesRun"] = sorted({s["phase"] for s in ran})
+    summary["ok"] = sum(1 for s in ran if s["ok"])
+    summary["failed"] = sum(1 for s in ran if not s["ok"])
+    return summary
+
+
+def _validation_record(output_dir: Path, after_phase: int) -> dict:
+    result = validate_audit_output(output_dir)
+    return {
+        "afterPhase": after_phase,
+        "errorCount": result.get("errorCount", 0),
+        "warningCount": result.get("warningCount", 0),
+    }
+
+
+def format_summary(summary: dict) -> str:
+    """Human-readable run summary."""
+    lines: list[str] = []
+    lines.append(f"Pipeline run — {summary['repo']}")
+    lines.append(f"Output: {summary['outputDir']}")
+    lines.append("")
+    for s in summary["steps"]:
+        mark = "✓" if s["ok"] else "✗"
+        line = f"  {mark} [p{s['phase']}] {s['command']}"
+        if not s["ok"]:
+            line += f"  — {s['error'].splitlines()[-1] if s['error'] else 'failed'}"
+        lines.append(line)
+    lines.append("")
+    for v in summary["validations"]:
+        lines.append(
+            f"  validate after phase {v['afterPhase']}: "
+            f"{v['errorCount']} errors, {v['warningCount']} warnings"
+        )
+    lines.append("")
+    status = "ABORTED" if summary["aborted"] else "done"
+    lines.append(
+        f"{status}: {summary['ok']} ok, {summary['failed']} failed "
+        f"across phases {summary['phasesRun']}"
+    )
+    return "\n".join(lines)
