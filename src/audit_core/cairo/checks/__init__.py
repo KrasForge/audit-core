@@ -8,13 +8,28 @@ from __future__ import annotations
 
 from audit_core.cairo.checks import (  # noqa: F401
     _common,
+    access_control,
     account_abstraction,
+    arithmetic_precision,
+    dos_griefing,
+    emergency_pause,
     felt_overflow,
+    governance_flashloan,
+    input_validation,
     l1_handler_auth,
     library_call,
     message_replay,
+    mev_ordering,
+    native_value_accounting,
+    oracle_validation,
     reentrancy,
+    reentrancy_callback,
+    rounding_direction,
+    signature_safety,
     storage_collision,
+    token_compatibility,
+    upgrade_authority,
+    vault_share_accounting,
 )
 from audit_core.cairo.detectors import DetectorContext, all_detectors, run_all
 from audit_core.cairo.findings import Finding

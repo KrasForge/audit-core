@@ -68,6 +68,21 @@ Behind a `ToolSpec` visible to `cairo-doctor`:
 | storage-collision | manual storage access or duplicate storage var names |
 | reentrancy | state write after an external call_contract with no guard |
 | library-call-upgrade | replace_class / library_call on a caller-supplied class hash with no auth |
+| oracle-validation | Pragma/Empiric oracle price consumed with no staleness/confidence check |
+| arithmetic-precision | u256/felt252 division with no proof the divisor is non-zero |
+| access-control | external fn mutating privileged storage with no caller/ownership check |
+| upgrade-authority | replace_class callable with no owner gate (code + storage-layout swap) |
+| reentrancy-callback | state update after a callback into an external contract with no guard |
+| dos-griefing | loop over an attacker-growable length that can exceed the step limit |
+| rounding-direction | share/amount mul-div with no explicit rounding direction |
+| vault-share-accounting | shares derived from the vault's raw token balance (inflation attack) |
+| signature-safety | ECDSA signature verified with no nonce or domain/chain-id binding |
+| token-compatibility | hardcoded 18-decimal scaling instead of reading token decimals() |
+| input-validation | external address parameter stored with no zero-address check |
+| emergency-pause | withdrawal path gated behind a pause flag (pausing bricks exits) |
+| native-value-accounting | ETH/STRK pulled in with no internal accounting (trapped funds) |
+| mev-ordering | swap with no min-out slippage bound or deadline |
+| governance-flashloan | voting weight from a spot balance rather than a snapshot/lock |
 
 Findings from the detectors, the wrapped tools, and the snforge run all share
 one `Finding` shape and fold into the same triage flow.
