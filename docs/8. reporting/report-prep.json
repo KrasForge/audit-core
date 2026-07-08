@@ -27,9 +27,15 @@
       "attackScenario": "",
       "impact": "",
       "poc": "",
-      "recommendation": ""
+      "recommendation": "",
+      "cwe": "",
+      "swc": ""
     }
   ],
   "platformTemplate": "",
-  "submissionPreSort": []
+  "submissionPreSort": [],
+  "sarifExport": {
+    "path": "audit-output/report.sarif",
+    "sarifVersion": "2.1.0"
+  }
 }

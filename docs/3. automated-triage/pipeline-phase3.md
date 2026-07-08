@@ -28,13 +28,15 @@ graph TD
         S3_1_4 -.->|architecture views| sa
     end
 
-    subgraph "3.2 Triage Protocol"
+    subgraph "3.2 Triage Protocol (Tiers 3B + 3C)"
         S3_2["3.2 Triage Protocol"]
-        S3_2_1["3.2.1 Triage Workflow<br/>(DASP-10 + DeFi categories)"]
-        S3_2_2["3.2.2 Cross-Referencing<br/>(+ hypothesis & invariant matching)"]
-        S3_2_3["3.2.3 False Positive Classification<br/>(+ transient-storage, L2, loop-bound)"]
-        S3_2_4["3.2.4 Triage Output"]
+        S3_2_1["3B: 3.2.1 Triage Workflow<br/>(SARIF correlation + dedup<br/>+ severity normalization<br/>+ taint/reachability)"]
+        S3_2_5["3B: 3.2.5 Symbolic-Execution Triage<br/>(counterexample / timeout /<br/>unreachable disposition)"]
+        S3_2_2["3B: 3.2.2 Cross-Referencing<br/>(+ hypothesis & invariant matching)"]
+        S3_2_3["3C: 3.2.3 False Positive Classification<br/>(taint/reachability confirm-vs-dismiss)"]
+        S3_2_4["3C: 3.2.4 Triage Output"]
         tri["triage.json"]
+        S3_2_5 --> S3_2_1
         S3_2_1 --> S3_2_2 --> S3_2_3 --> S3_2_4
         S3_2_4 --> tri
     end

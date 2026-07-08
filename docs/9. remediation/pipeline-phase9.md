@@ -24,7 +24,8 @@ graph TD
 
     subgraph "9.3 Operational Readiness"
         S9_3["9.3 Operational Readiness"]
-        S9_3_or["Monitoring setup<br/>Incident response plan<br/>Circuit breakers<br/>Key management"]
+        S9_3_or["Monitoring setup<br/>Circuit breakers<br/>Key management"]
+        S9_3_ir["Incident Response Runbook<br/>(authored in Phase 10.1)"]
     end
 
     subgraph "9.4 Knowledge Capture"
@@ -65,10 +66,26 @@ graph TD
     S9_5 -.->|scanner updates| tm
 
     subgraph "Final Outputs"
-        out_rem["remediation.json<br/>(final deliverable)"]
+        out_rem["remediation.json<br/>(engagement deliverable)"]
         out_kc["Updated knowledge base<br/>(feeds future Phase 0)"]
     end
 
     rem --> out_rem
     S9_4 --> out_kc
+
+    %% Continues into Phase 10 — Monitoring
+    subgraph "Continues → Phase 10 — Monitoring"
+        P10["Phase 10 — Post-Deployment Monitoring,<br/>Incident Response & Continuous Audit<br/>→ monitoring.json"]
+    end
+
+    out_rem -->|remediation.json| P10
+    S9_3_ir -.->|runbook operated in| P10
+
+    %% Dangling IR-runbook reference now resolves to the Phase 10.1 doc
+    click S9_3_ir "../10.%20monitoring/10.1%20incident-response%20runbook.md" "Phase 10.1 — Incident-Response Runbook"
+    click P10 "../10.%20monitoring/10.%20monitoring.md" "Phase 10 — Monitoring"
 ```
+
+---
+
+**Pipeline continuation:** Phase 9 no longer terminates the audit. `remediation.json` flows into **[Phase 10 — Post-Deployment Monitoring, Incident Response & Continuous Audit](../10.%20monitoring/pipeline-phase10.md)**, which produces `monitoring.json`. The incident-response runbook referenced by the 9.3 node above is authored in [Phase 10.1](../10.%20monitoring/10.1%20incident-response%20runbook.md).

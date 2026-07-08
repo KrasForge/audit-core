@@ -16,6 +16,8 @@
       "title": "",
       "severity": "critical | high | medium | low | informational",
       "confidence": "high | medium | low",
+      "cwe": "",
+      "swc": "",
       "affectedCode": "",
       "rootCause": "",
       "attackScenario": "",
@@ -23,8 +25,15 @@
       "poc": "",
       "recommendation": "",
       "platformNotes": "",
+      "status": "open | acknowledged | fixed",
       "disputeStatus": "none | disputed | resolved",
-      "disputeNotes": ""
+      "disputeNotes": "",
+      "disclosure": {
+        "track": "coordinated | embargoed | private-live | platform",
+        "embargoUntil": "",
+        "safeHarbor": "",
+        "contactLog": []
+      }
     }
   ],
   "informationals": [],

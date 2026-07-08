@@ -96,6 +96,8 @@ graph TD
             C2["4C.2 Accounting Review"]
             C3["4C.3 Authorization Review"]
             C4["4C.4 External Dependency Review"]
+            C15["4C.15 Business-Logic / Spec-Conformance"]
+            C16["4C.16 Reentrancy / External-Call"]
         end
         subgraph "Structural Lanes"
             C5["4C.5 Economic / Game-Theoretic"]
@@ -110,6 +112,8 @@ graph TD
             C12["4C.12 MEV / Sequencing"]
             C13["4C.13 Gas / DoS / Scalability"]
             C14["4C.14 Coverage-Gap Review"]
+            C17["4C.17 Oracle Manipulation"]
+            C18["4C.18 Signature / Replay"]
         end
     end
 
@@ -127,6 +131,10 @@ graph TD
     rw --> C12
     rw --> C13
     rw --> C14
+    rw --> C15
+    rw --> C16
+    rw --> C17
+    rw --> C18
 
     %% Phase inputs routed directly to lanes that need them
     vf --> C1
@@ -139,6 +147,14 @@ graph TD
     as --> C8
     fp --> C12
     fp --> C13
+    tm --> C15
+    inv --> C15
+    vf --> C16
+    tri --> C16
+    fp --> C17
+    tri --> C17
+    tri --> C18
+    as --> C18
 
     subgraph "Phase 4 Outputs"
         findings["findings.json"]
@@ -161,6 +177,10 @@ graph TD
     C12 --> findings
     C13 --> findings
     C14 --> findings
+    C15 --> findings
+    C16 --> findings
+    C17 --> findings
+    C18 --> findings
 
     C14 --> ss
     C14 --> ec
