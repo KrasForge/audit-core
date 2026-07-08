@@ -1,7 +1,7 @@
 {
   "meta": {
-    "populatedBy": ["1.4"],
-    "consumedBy": ["2.1", "2.2", "2.3"]
+    "populatedBy": ["1.4", "1.6.7"],
+    "consumedBy": ["2.1", "2.2", "2.3", "4.11"]
   },
   "actors": [
     {
@@ -12,6 +12,19 @@
       "timelocked": false,
       "timelockDelay": "",
       "type": ""
+    }
+  ],
+  "offChainActors": [
+    {
+      "name": "",
+      "type": "",
+      "onChainFoothold": "",
+      "permissioned": false,
+      "trustLevel": "",
+      "liveness": "",
+      "signerKey": null,
+      "failureMode": "",
+      "evidence": []
     }
   ],
   "trustBoundaries": [],

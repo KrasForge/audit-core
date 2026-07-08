@@ -36,5 +36,29 @@
     "todoFixmeHack": []
   },
   "activeBountyProgram": false,
+  "disclosureHistory": {
+    "programs": [
+      {
+        "platform": "",
+        "url": "",
+        "maxBounty": "",
+        "scope": [],
+        "outOfScope": [],
+        "knownIssuesRef": ""
+      }
+    ],
+    "knownIssues": [
+      {
+        "source": "",
+        "title": "",
+        "severity": "",
+        "location": "",
+        "status": "",
+        "matchesCandidate": []
+      }
+    ],
+    "securityContact": "",
+    "pastIncidents": []
+  },
   "notes": ""
 }
