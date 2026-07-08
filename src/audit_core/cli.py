@@ -282,6 +282,12 @@ def _cmd_scope_recon(args: argparse.Namespace) -> None:
         skip_tools=args.skip_tools,
     )
 
+    since = getattr(args, "since", None)
+    if since:
+        from audit_core.gitdiff import apply_diff_scope
+
+        apply_diff_scope(scope, repo, since, getattr(args, "until", None))
+
     out_path = output_dir / "p0_scoping" / "scope.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(out_path, scope.to_dict(), markdown=getattr(args, "markdown", False))
@@ -3622,6 +3628,15 @@ def main() -> None:
     p_sr0.add_argument(
         "--skip-tools", action="store_true",
         help="Skip external tools",
+    )
+    p_sr0.add_argument(
+        "--since", default=None,
+        help="Diff-aware audit: narrow scope to Solidity files changed since "
+             "this git ref (e.g. a base commit/tag/branch)",
+    )
+    p_sr0.add_argument(
+        "--until", default=None,
+        help="Optional end ref for the diff range (default: working tree)",
     )
     p_sr0.set_defaults(func=_cmd_scope_recon)
 
