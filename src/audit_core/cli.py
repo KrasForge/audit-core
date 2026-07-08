@@ -121,6 +121,16 @@ def _cmd_tools(args: argparse.Namespace) -> None:
         print(format_report())
 
 
+def _cmd_sarif(args: argparse.Namespace) -> None:
+    from audit_core.sarif import write_sarif
+
+    out = args.output.resolve()
+    if not out.is_dir():
+        sys.exit(f"error: {out} is not a directory (run 'audit-core init' first?)")
+    path = write_sarif(out)
+    print(path)
+
+
 def _write_etherscan_source(data: dict, src_dir: Path) -> list[str]:
     """Write Etherscan-verified source files into *src_dir*.
 
@@ -3611,6 +3621,16 @@ def main() -> None:
         "--json", action="store_true", help="Emit JSON instead of a table"
     )
     p_tools.set_defaults(func=_cmd_tools)
+
+    p_sarif = sub.add_parser(
+        "sarif",
+        help="Export findings as SARIF 2.1.0 to <output>/findings.sarif",
+    )
+    p_sarif.add_argument(
+        "output", type=Path, nargs="?", default=Path(DEFAULT_OUTPUT_DIR),
+        help=f"Audit output directory (default: ./{DEFAULT_OUTPUT_DIR})",
+    )
+    p_sarif.set_defaults(func=_cmd_sarif)
 
     # ── init-address ─────────────────────────────────────────────────────
     p_ia = sub.add_parser(

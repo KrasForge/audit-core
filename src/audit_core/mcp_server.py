@@ -90,6 +90,22 @@ def validate(output_dir: str) -> dict:
     return validate_audit_output(Path(output_dir).resolve())
 
 
+@mcp.tool()
+def export_sarif(output_dir: str) -> dict:
+    """Export findings as SARIF 2.1.0 and return the document.
+
+    Reads ``static-analysis.json`` (and ``triaged-findings.json`` as a
+    location-less fallback) from *output_dir*, writes
+    ``<output_dir>/findings.sarif``, and returns the SARIF document — ready for
+    GitHub code scanning, VS Code, or CI annotations.
+    """
+    from audit_core.sarif import build_sarif, write_sarif
+
+    out = Path(output_dir).resolve()
+    write_sarif(out)
+    return build_sarif(out)
+
+
 # ── Phase 0 Tools ──────────────────────────────────────────────────────
 
 
