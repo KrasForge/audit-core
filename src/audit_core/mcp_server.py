@@ -106,6 +106,19 @@ def export_sarif(output_dir: str) -> dict:
     return build_sarif(out)
 
 
+@mcp.tool()
+def load_config(repo: str, config_path: str | None = None) -> dict:
+    """Load the ``.audit-core.toml`` project config for *repo*.
+
+    Returns the parsed config dict (empty if there is no file), so an agent can
+    honour per-project defaults (output dir, coverage thresholds, tool
+    allow/deny lists). Precedence when applied is CLI flag > config > default.
+    """
+    from audit_core.config import load_config as _load
+
+    return _load(Path(repo), Path(config_path) if config_path else None)
+
+
 # ── Phase 0 Tools ──────────────────────────────────────────────────────
 
 
