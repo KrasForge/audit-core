@@ -1,9 +1,9 @@
 # audit-core
 
-End-to-end smart contract security automation — from scoping to remediation.
+End-to-end smart contract security automation — from scoping to post-deployment monitoring.
 
 ```
-  scope → fingerprint → threat-model → triage → review → fuzz → exploit → severity → report → remediate
+  scope → fingerprint → threat-model → triage → review → fuzz → exploit → severity → report → remediate → monitor
 ```
 
 ## What It Does
