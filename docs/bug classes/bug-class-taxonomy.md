@@ -446,6 +446,36 @@ Canonical bug class IDs: `information-leak`
 
 ---
 
+## 16. ZK / Circuit Verifier
+
+Canonical bug class IDs: `zk-underconstrained`, `zk-proof-forgery`
+
+Bugs rooted in zero-knowledge circuits and their on-chain verifiers. Circuit
+tooling (Picus, Ecne, circomspect, halo2-analyzer, simbolik under 5.7.5–5.7.9)
+is mapped to these classes by the Phase-5 ZK circuit-analysis lane (5.12); the
+on-chain verifier half is reviewed in the Phase-4 crypto-primitives lane (4.19).
+
+| # | Bug Class | Description | Status | Pipeline Reference |
+|---|---|---|---|---|
+| 16.1 | Under-constrained signals | A missing or too-weak constraint lets a prover satisfy the circuit for a statement that should be invalid — the core soundness bug that forges a "valid" proof | ✅ | Picus / Ecne under-constraint detection (5.12) |
+| 16.2 | Nondeterministic / aliased witness | A signal is not uniquely determined, so multiple distinct witnesses satisfy one public input → alternate / malleable proofs | ✅ | Picus determinism check (5.12) |
+| 16.3 | Missing range / bit-decomposition check | A value used as N-bit is never range-constrained, so an out-of-range field element wraps modulo the prime and bypasses a bound | ✅ | circomspect lint / Ecne (5.12) |
+| 16.4 | Unbound public input | A public input is not committed in the constraint system, or not bound to on-chain context (chainId, contract, nullifier) — the proof is reusable or forgeable | ❌ | Manual / LLM — crypto-primitives lane (4.19) |
+| 16.5 | Proof malleability / replay | No nullifier consumed and no domain binding, so a valid proof is replayed across txs or chains | ❌ | Manual / LLM — crypto-primitives lane (4.19) |
+| 16.6 | Verifier-key / trusted-setup mismatch | The deployed verifying key is wrong, tampered, or not the one the circuit was compiled against; ceremony parameters unverified | ❌ | Manual — deployment verification (9.2) |
+| 16.7 | Fiat–Shamir weakness | The transcript omits a public value, letting a prover grind or choose challenges (weak Fiat–Shamir) | ❌ | Manual / LLM |
+| 16.8 | On-chain verifier integration | `verifyProof` return value ignored, wrong public-input array length/ordering, or precompile gas assumptions — a false proof is treated as valid | ❌ | Manual / LLM — crypto-primitives lane (4.19) |
+
+### Detection Approach for Gaps
+
+**16.1–16.3 — Circuit soundness (tool-assisted):** Picus / Ecne prove each output signal is uniquely determined (under-constrained / nondeterministic signals); circomspect lints range checks and signal assignments. A free signal is a soundness hole. See 5.12.
+
+**16.4–16.5, 16.8 — Public-input binding & integration:** Confirm every value the statement depends on is a committed public input, each proof consumes a nullifier and binds a domain, and the contract reverts on `verifyProof == false` with the exact public-input ordering. Auditor/LLM-driven in the 4.19 lane.
+
+**16.6–16.7 — Key / transcript:** Cross-check the on-chain verifying key against the circuit build and ceremony transcript (9.2); verify the Fiat–Shamir challenge includes all public inputs.
+
+---
+
 ## Impact Category ↔ Bug Class Cross-Reference
 
 One bug class can produce different impacts depending on context. This table shows the most common mappings used in Phase 7A severity prep.
