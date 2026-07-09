@@ -11,6 +11,7 @@ from audit_core.rust_wasm.checks import (  # noqa: F401
     _common,
     access_control,
     arithmetic,
+    division_by_zero,
     dos_griefing,
     emergency_pause,
     governance_flashloan,
@@ -18,13 +19,18 @@ from audit_core.rust_wasm.checks import (  # noqa: F401
     mev_ordering,
     native_value,
     oracle_validation,
+    precision_loss,
     reentrancy,
     rounding_direction,
     signature_safety,
+    storage_growth,
     token_compatibility,
     unchecked_call,
+    unsafe_code,
     upgrade_authority,
     vault_shares,
+    weak_randomness,
+    zero_address,
 )
 from audit_core.rust_wasm.detectors import DetectorContext, all_detectors, run_all
 from audit_core.rust_wasm.findings import Finding

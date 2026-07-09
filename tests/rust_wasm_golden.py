@@ -256,4 +256,93 @@ pub fn payout(&mut self, to: AccountId, amount: Balance) {
 }
 """,
     },
+    "weak-randomness": {
+        "bad": """
+pub fn pick_winner(&mut self, players: Vec<Address>) -> Address {
+    let seed = self.env().block_timestamp();
+    let idx = (seed as usize) % players.len();
+    let winner = players[idx];
+    winner
+}
+""",
+        "good": """
+pub fn pick_winner(&mut self, players: Vec<Address>, vrf_proof: Vec<u8>) -> Address {
+    let seed = self.verify_vrf(&vrf_proof);
+    let idx = (seed as usize) % players.len();
+    let winner = players[idx];
+    winner
+}
+""",
+    },
+    "precision-loss": {
+        "bad": """
+pub fn scale_down(&self, amount: u128) -> u64 {
+    amount as u64
+}
+""",
+        "good": """
+pub fn scale_down(&self, amount: u128) -> u64 {
+    u64::try_from(amount).expect("amount overflow")
+}
+""",
+    },
+    "storage-growth": {
+        "bad": """
+pub fn register(&mut self, entry: Address) {
+    self.entries.push(entry);
+}
+""",
+        "good": """
+pub fn register(&mut self, entry: Address) {
+    require(self.entries.len() < MAX_ENTRIES, "registry full");
+    self.entries.push(entry);
+}
+""",
+    },
+    "zero-address": {
+        "bad": """
+pub fn set_admin(&mut self, new_admin: Address) {
+    require(self.caller() == self.admin, "unauthorized");
+    self.admin = new_admin;
+}
+""",
+        "good": """
+pub fn set_admin(&mut self, new_admin: Address) {
+    require(self.caller() == self.admin, "unauthorized");
+    require(new_admin != Address::zero(), "zero address");
+    self.admin = new_admin;
+}
+""",
+    },
+    "unsafe-code": {
+        "bad": """
+pub fn read_raw(&self, ptr: *const u8, len: usize) -> Vec<u8> {
+    unsafe {
+        std::slice::from_raw_parts(ptr, len).to_vec()
+    }
+}
+""",
+        "good": """
+pub fn read_raw(&self, ptr: *const u8, len: usize) -> Vec<u8> {
+    // SAFETY: ptr is derived from a Vec of len elements allocated by this
+    // contract and never freed before this call.
+    unsafe {
+        std::slice::from_raw_parts(ptr, len).to_vec()
+    }
+}
+""",
+    },
+    "division-by-zero": {
+        "bad": """
+pub fn price_per_share(&self, total_value: u128, total_shares: u128) -> u128 {
+    total_value / total_shares
+}
+""",
+        "good": """
+pub fn price_per_share(&self, total_value: u128, total_shares: u128) -> u128 {
+    require(total_shares > 0, "no shares");
+    total_value / total_shares
+}
+""",
+    },
 }
