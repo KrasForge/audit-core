@@ -24,6 +24,7 @@ a single `register()` call. Trail of Bits maintains real Cairo analyzers
 | `cairo-init [output]` | Scaffold the `cairo/` output tree with blank artefact templates. |
 | `cairo-fingerprint <contract>` | Parse ABI + source into `fingerprint.json` (class hash, selectors, functions, l1_handlers, storage vars, events). |
 | `cairo-detect <contract>` | Run the static detectors into `findings.json`. |
+| `cairo-threat-model <contract>` | Build the p2 threat model (actors, trust boundaries, invariants, assumptions) into `threat-model.json`. |
 | `cairo-doctor` | Report which pack tools are available on PATH. |
 | `cairo-build <contract>` | Build with scarb (Sierra/CASM, ABI). |
 | `cairo-caracal <contract>` | Run Caracal (Cairo 1) static analysis. |
@@ -43,6 +44,8 @@ Written under `<output>/cairo/`:
 - `fingerprint.json` - class hash, contracts, functions and selectors,
   external functions, l1_handlers, events, structs, storage vars.
 - `findings.json` - detector findings with per-severity counts.
+- `threat-model.json` - p2 threat model: actors, trust boundaries, invariants,
+  and environment assumptions (see below).
 - Tool artefacts: `caracal.json`, `amarna.json`, `dynamic.json`.
 
 These are registered with the `validate` engine (a clean tree passes; corrupted
@@ -86,6 +89,54 @@ Behind a `ToolSpec` visible to `cairo-doctor`:
 
 Findings from the detectors, the wrapped tools, and the snforge run all share
 one `Finding` shape and fold into the same triage flow.
+
+## Threat modeling (p2)
+
+`cairo-threat-model <contract>` builds a Starknet-specific p2 threat model into
+`threat-model.json`. It is seeded from the fingerprint (`fingerprint.py` /
+`abi.py`) plus a source scan (`source.py`), and every trust boundary and
+invariant is tied to a taxonomy id so the model lines up with the detectors that
+later probe it. The artefact has four parts.
+
+**Actors** — the Starknet principals, keyed off the identity primitive that
+names each:
+
+- `caller` (untrusted) — every entry point is reachable by an arbitrary
+  `get_caller_address`.
+- `owner/admin` (trusted) — the principal behind `assert_only_owner` /
+  `stored owner == get_caller_address`, seeded when an ownership guard or a
+  privileged entry point is present.
+- `l1-sender` (semi-trusted) — the L1 contract whose message drives an
+  `#[l1_handler]` (its `from_address`), seeded when l1_handlers exist.
+- `aa-validator` (semi-trusted) — the account-abstraction `__validate__` /
+  `__execute__` gate.
+
+**Trust boundaries** — where an untrusted value crosses in, each carrying its
+taxonomy `category`:
+
+- class-hash call (`library_call` / `call_contract`) → `library-call-upgrade`.
+- L1<->L2 messaging → `l1l2-message-replay`.
+- upgrade path (`replace_class`) → `upgrade-authority`.
+- oracle (Pragma / Empiric) → `oracle-validation`.
+
+**Invariants** — the four core Starknet properties, each tied to a taxonomy id
+and carrying an `applies` flag that records whether the contract exhibits the
+relevant surface:
+
+- `felt-arith-bounds` (`felt-overflow`) — value math stays in u256 bounds; no
+  felt252 wrap; range-checked casts.
+- `storage-layout-stable` (`storage-collision`) — storage layout survives a
+  `replace_class` upgrade.
+- `message-nonce-monotonic` (`l1l2-message-replay`) — each L1->L2 message is
+  consumed exactly once; the replay nonce advances monotonically.
+- `no-unauthorized-replace-class` (`upgrade-authority`) — `replace_class` is
+  only reachable behind an owner / upgrader gate.
+
+**Assumptions** — the environment / trust assumptions implied by the detected
+boundaries (trusted L1 bridge, honest fresh oracle, authorized upgrader,
+uncompromised owner key, signature-verifying `__validate__`), plus the
+always-present assumption that the sequencer does not censor or reorder
+adversarially.
 
 ## Gotchas
 
