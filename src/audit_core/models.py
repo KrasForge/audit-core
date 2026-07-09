@@ -2190,6 +2190,76 @@ class DynamicAnalysisResults:
         return asdict(self)
 
 
+# ── Phase 5.10 — Mutation Testing ────────────────────────────────────────
+
+
+@dataclass
+class Mutant:
+    """One generated mutant and its verdict against the test suite."""
+
+    id: str = ""
+    file: str = ""
+    line: int = 0
+    operator: str = ""       # AOR | ROR | LOR | guard-removal | literal-flip
+    original: str = ""
+    mutated: str = ""
+    snippet: str = ""
+    # candidate (planned, not yet run) | killed | survived | timeout | uncovered
+    status: str = "candidate"
+
+
+@dataclass
+class MutationSurvivor:
+    """A mutant the suite failed to catch — a concrete test-adequacy gap."""
+
+    id: str = ""
+    file: str = ""
+    line: int = 0
+    operator: str = ""
+    snippet: str = ""
+    reason: str = ""
+
+
+@dataclass
+class FileMutationSummary:
+    file: str = ""
+    mutants: int = 0
+    survived: int = 0
+
+
+@dataclass
+class TruncatedFile:
+    """A file whose mutant generation hit the per-file cap (no silent drops)."""
+
+    file: str = ""
+    generated: int = 0
+    dropped: int = 0
+
+
+@dataclass
+class MutationResults:
+    engine: str = ""
+    engineAvailable: bool = False
+    toolInvoked: bool = False
+    status: str = "planned"          # planned | run
+    filesAnalyzed: int = 0
+    operators: list[str] = field(default_factory=list)
+    totalMutants: int = 0
+    killed: int = 0
+    survived: int = 0
+    timeout: int = 0
+    uncovered: int = 0
+    mutationScore: float | None = None
+    mutants: list[Mutant] = field(default_factory=list)
+    survivors: list[MutationSurvivor] = field(default_factory=list)
+    byFile: list[FileMutationSummary] = field(default_factory=list)
+    truncatedFiles: list[TruncatedFile] = field(default_factory=list)
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
 # ── Phase 6A — Automated Exploit Prep ────────────────────────────────────
 
 

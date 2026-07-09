@@ -43,6 +43,7 @@ class TestRegistry:
             "findings.json", "suspicious-sites.json",
             "exploit-candidates.json", "untested-invariants.json",
             "test-prep.json", "test-workspace.json", "test-results.json",
+            "mutation-results.json",
             "exploit-prep.json", "exploit-validation.json", "validated-findings.json",
             "economic-modeling.json",
             "severity-prep.json", "severity-calibration.json", "triaged-findings.json",

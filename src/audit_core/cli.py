@@ -3386,6 +3386,33 @@ def _print_formal_verify_table(summary: dict) -> None:
     )
 
 
+def _cmd_mutation_test(args: argparse.Namespace) -> None:
+    from audit_core.phases.p5_dynamic_analysis.mutation_testing import (
+        run_mutation_testing,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    scope = _load_json(
+        args.scope, output_dir / "p0_scoping" / "scope.json", None, "scope.json",
+    )
+    result = run_mutation_testing(
+        repo,
+        scope=scope or None,
+        output_dir=output_dir,
+        skip_tools=args.skip_tools,
+        max_per_file=args.max_per_file,
+    )
+    p5_dir = output_dir / "p5_dynamic_analysis"
+    p5_dir.mkdir(parents=True, exist_ok=True)
+    _emit(
+        p5_dir / "mutation-results.json", result,
+        markdown=getattr(args, "markdown", False),
+    )
+
+
 def _cmd_test_results(args: argparse.Namespace) -> None:
     from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (
         run_manual_dynamic_analysis,
@@ -6260,6 +6287,32 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_fv.set_defaults(func=_cmd_formal_verify)
+
+    # ── 5.10 mutation-test ───────────────────────────────────────────
+    p_mt = sub.add_parser(
+        "mutation-test",
+        aliases=["mt"],
+        help="Phase 5.10 — mutation testing (test-suite adequacy) → "
+             "mutation-results.json",
+    )
+    p_mt.add_argument("repo", type=Path, help="Path to the target repository")
+    p_mt.add_argument("--scope", type=Path, default=None)
+    p_mt.add_argument(
+        "--max-per-file", type=int, default=40, dest="max_per_file",
+        help="Cap on candidate mutants generated per file (default: 40)",
+    )
+    p_mt.add_argument(
+        "--skip-tools", action="store_true",
+        help="Do not invoke a mutation engine; emit the static plan only",
+    )
+    p_mt.add_argument(
+        "--markdown", action="store_true", help="Also write a Markdown sibling",
+    )
+    p_mt.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_mt.set_defaults(func=_cmd_mutation_test)
 
     # ── 5B test-workspace ────────────────────────────────────────────
     p_tw = sub.add_parser(

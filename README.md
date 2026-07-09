@@ -59,7 +59,8 @@ audit-output/
 ├── p4_manual_review/    review-prep.json, review-workspace.json, findings.json,
 │                        suspicious-sites.json, exploit-candidates.json,
 │                        untested-invariants.json
-├── p5_dynamic_analysis/ test-prep.json, test-workspace.json, test-results.json
+├── p5_dynamic_analysis/ test-prep.json, test-workspace.json, test-results.json,
+│                        mutation-results.json
 ├── p6_exploit_development/ exploit-prep.json, exploit-validation.json,
 │                           validated-findings.json
 ├── p7_severity_triage/  severity-prep.json, severity-calibration.json,

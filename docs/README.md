@@ -142,6 +142,7 @@ state) are covered by the `standard_static_analyzers` reentrancy-lock scan; see
 | [Aggregate scan](scan-all.md) | `scan-all` | Runs every source-level pass in one invocation |
 | [Fork-delta analysis](fork-delta.md) | `fork-delta` | Identifies the upstream fork and diffs against it |
 | [Invariant fuzz harness](invariant-harness.md) | `gen-invariants` | Generates a runnable per-protocol Foundry invariant harness |
+| [Mutation testing](mutation-testing.md) | `mutation-test` | Seeds mutants to measure test-suite adequacy (survivors + mutation score) |
 | [Historical-findings corpus & checklist](findings-corpus.md) | `checklist` | Turns a labeled findings corpus into a targeted checklist |
 | [Detector benchmark](detector-benchmark.md) | `detector-benchmark` | Precision/recall of the detectors over a labeled corpus |
 

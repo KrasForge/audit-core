@@ -1,0 +1,53 @@
+{
+  "engine": "",
+  "engineAvailable": false,
+  "toolInvoked": false,
+  "status": "planned | run",
+  "filesAnalyzed": 0,
+  "operators": [
+    ""
+  ],
+  "totalMutants": 0,
+  "killed": 0,
+  "survived": 0,
+  "timeout": 0,
+  "uncovered": 0,
+  "mutationScore": 0,
+  "mutants": [
+    {
+      "id": "",
+      "file": "",
+      "line": 0,
+      "operator": "",
+      "original": "",
+      "mutated": "",
+      "snippet": "",
+      "status": "candidate | killed | survived | timeout | uncovered"
+    }
+  ],
+  "survivors": [
+    {
+      "id": "",
+      "file": "",
+      "line": 0,
+      "operator": "",
+      "snippet": "",
+      "reason": ""
+    }
+  ],
+  "byFile": [
+    {
+      "file": "",
+      "mutants": 0,
+      "survived": 0
+    }
+  ],
+  "truncatedFiles": [
+    {
+      "file": "",
+      "generated": 0,
+      "dropped": 0
+    }
+  ],
+  "notes": ""
+}
