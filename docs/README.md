@@ -87,6 +87,7 @@ them all at once with [`scan-all`](scan-all.md).
 |---|---|---|
 | [ERC20 return-value safety](erc20-safety.md) | `erc20-scan` | Unchecked transfer return values |
 | [ERC4626 vault](erc4626-vault.md) | `vault-scan` | Vault inflation / share-price manipulation |
+| [ERC7540 async vault](erc7540-async-vault.md) | `async-vault-scan` | Async request/claim double-claim, controller auth, request-vs-claim pricing |
 | [NFT safety](nft-safety.md) | `nft-scan` | ERC721/1155 callback and mint hazards |
 | [Token-assumption & signature-replay](token-signature-passes.md) | `token-scan` | Fee-on-transfer / rebasing assumptions, signature replay |
 | [Smart-contract-account compatibility](account-compatibility.md) | `account-compat-scan` | EOA-only assumptions that break smart accounts |
@@ -121,6 +122,17 @@ them all at once with [`scan-all`](scan-all.md).
 | [Latent context hazards](deployment-context.md) | `context-hazard-scan` | Immutable-in-upgradeable, deployment-context assumptions |
 | [Unicode source safety](unicode-safety.md) | `unicode-scan` | Trojan-Source / bidi control characters |
 | [Identifier & name safety](identifier-safety.md) | `identifier-scan` | State-variable shadowing, confusable homoglyphs |
+
+### Modern EVM (hooks, account abstraction & transient storage)
+| Doc | Command | Flags |
+|---|---|---|
+| [Uniswap V4 hook safety](univ4-hook.md) | `hook-scan` | Callback auth, unsettled flash-accounting deltas, permission-bit mismatch, hook reentrancy |
+| [EIP-7702 delegated-EOA safety](eip7702-safety.md) | `eip7702-scan` | Broken is-EOA checks, re-delegation storage collisions, unprotected delegation init |
+| [ERC-4337 account abstraction](erc4337-aa.md) | `aa-scan` | Paymaster drain, missing EntryPoint checks, validation storage-access rules, initCode front-running |
+
+Transient-storage accounting hazards (EIP-1153 dangling/stale/gated transient
+state) are covered by the `standard_static_analyzers` reentrancy-lock scan; see
+[reentrancy & external-call review](4.%20manual-review/4C/4.16%20reentrancy%20and%20external-call%20review.md).
 
 ## Aggregate, harnesses & measurement
 | Doc | Command | What it does |

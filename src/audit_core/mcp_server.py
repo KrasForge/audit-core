@@ -1821,6 +1821,82 @@ async def context_hazard_scan(
 
 
 @mcp.tool()
+async def hook_scan(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 3.1.35 — Uniswap V4 / singleton-AMM hook safety (callback auth, unsettled deltas, permission mismatch)."""
+    from audit_core.phases.p3_automated_triage.hook_scan import (
+        fold_into_static_analysis,
+        scan_repo,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    sa_path = o / "p3_automated_triage" / "static-analysis.json"
+    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
+    data = fold_into_static_analysis(existing, scan_repo(r))
+    return await _write_and_return(sa_path, data, ctx)
+
+
+@mcp.tool()
+async def eip7702_scan(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 3.1.36 — EIP-7702 delegated-EOA safety (broken is-EOA checks, storage collisions, unprotected init)."""
+    from audit_core.phases.p3_automated_triage.eip7702_scan import (
+        fold_into_static_analysis,
+        scan_repo,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    sa_path = o / "p3_automated_triage" / "static-analysis.json"
+    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
+    data = fold_into_static_analysis(existing, scan_repo(r))
+    return await _write_and_return(sa_path, data, ctx)
+
+
+@mcp.tool()
+async def aa_scan(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 3.1.37 — ERC-4337 account-abstraction depth (paymaster drain, EntryPoint checks, validation rules)."""
+    from audit_core.phases.p3_automated_triage.aa_scan import (
+        fold_into_static_analysis,
+        scan_repo,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    sa_path = o / "p3_automated_triage" / "static-analysis.json"
+    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
+    data = fold_into_static_analysis(existing, scan_repo(r))
+    return await _write_and_return(sa_path, data, ctx)
+
+
+@mcp.tool()
+async def async_vault_scan(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 3.1.38 — ERC-7540 async-vault safety (double-claim, controller auth, request-vs-claim pricing)."""
+    from audit_core.phases.p3_automated_triage.async_vault_scan import (
+        fold_into_static_analysis,
+        scan_repo,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    sa_path = o / "p3_automated_triage" / "static-analysis.json"
+    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
+    data = fold_into_static_analysis(existing, scan_repo(r))
+    return await _write_and_return(sa_path, data, ctx)
+
+
+@mcp.tool()
 async def identifier_scan(
     repo: str,
     output_dir: str | None = None,

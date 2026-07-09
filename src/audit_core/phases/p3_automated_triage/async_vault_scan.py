@@ -1,0 +1,219 @@
+"""Phase 3 - ERC-7540 async-vault safety pass.
+
+ERC-7540 extends ERC-4626 with a request/fulfil/claim lifecycle: a user calls
+``requestDeposit`` / ``requestRedeem``, an operator later fulfils it, and the
+user finally claims via ``deposit`` / ``redeem``. That asynchronous split adds a
+bug class ERC-4626 vaults do not have, and several instances are cheap to flag:
+
+* a claim path that pays out from ``claimableDepositRequest`` /
+  ``claimableRedeemRequest`` without zeroing it — the same request is claimed
+  twice (double-claim);
+* ``requestRedeem`` / ``requestDeposit`` / claim functions that take a
+  ``controller`` / ``owner`` operand but never check the caller is that owner or
+  an approved operator (``isOperator``);
+* a fulfil/claim path that moves value from *pending* to *claimable* without
+  decrementing the pending amount, corrupting the accounting;
+* a claim that prices shares/assets with the *live* rate (``convertToShares`` /
+  ``totalAssets``) instead of a rate fixed at request time, opening a
+  manipulation window between request and claim.
+
+Scoped to ERC-7540-like files. Heuristic, folds into triage. This is separate
+from and does not touch the ERC-4626 ``vault_scan`` pass.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+_ASYNC_RE = re.compile(
+    r"ERC-?7540|IERC7540|requestDeposit|requestRedeem|claimableDepositRequest"
+    r"|claimableRedeemRequest|pendingDepositRequest|pendingRedeemRequest")
+_FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
+
+_CLAIMABLE_RE = re.compile(r"\bclaimable\w*\b|claimableDepositRequest"
+                           r"|claimableRedeemRequest")
+_PENDING_RE = re.compile(r"\bpending\w*\b|pendingDepositRequest"
+                         r"|pendingRedeemRequest")
+_PAYOUT_RE = re.compile(
+    r"\b_mint\s*\(|\.transfer\s*\(|\.safeTransfer\s*\(|_withdraw\s*\(|_burn\s*\(")
+# Zeroing / decrement of a claimable balance.
+_RESET_CLAIMABLE_RE = re.compile(
+    r"claimable\w*\s*\[[^\]]*\]\s*(?:=\s*0|-=|=\s*claimable\w*\[[^\]]*\]\s*-)"
+    r"|delete\s+\w*claimable|claimable\w*\s*=\s*0|\bclaimable\w*\s*-=")
+_RESET_PENDING_RE = re.compile(
+    r"pending\w*\s*\[[^\]]*\]\s*(?:=\s*0|-=)|delete\s+\w*pending"
+    r"|pending\w*\s*=\s*0|\bpending\w*\s*-=")
+# Operator / owner authorization.
+_AUTH_RE = re.compile(
+    r"isOperator|msg\.sender\s*==\s*(?:owner|controller|_owner|_controller)"
+    r"|require\s*\(\s*(?:controller|owner|msg\.sender)"
+    r"|_spendAllowance|onlyOwner|_checkOperator|authorized")
+_OWNER_PARAM_RE = re.compile(r"\b(?:address\s+(?:controller|owner|receiver)"
+                             r"|controller|owner)\b")
+# Live pricing during a claim.
+_LIVE_PRICE_RE = re.compile(
+    r"convertToShares\s*\(|convertToAssets\s*\(|totalAssets\s*\(\s*\)"
+    r"|totalSupply\s*\(\s*\)")
+
+
+@dataclass(frozen=True)
+class AsyncVaultIssue:
+    """An ERC-7540 async-vault safety exposure."""
+
+    shape: str  # double-claim | unauthorized-controller
+    #             | pending-claimable-accounting | price-at-claim
+    file: str
+    line: int
+    snippet: str
+    rationale: str
+
+    def to_dict(self) -> dict:
+        return {
+            "shape": self.shape,
+            "file": self.file,
+            "line": self.line,
+            "snippet": self.snippet,
+            "rationale": self.rationale,
+        }
+
+
+def _line_of(text: str, pos: int) -> int:
+    return text.count("\n", 0, pos) + 1
+
+
+def _func_bodies(text: str) -> list[tuple[str, str, int]]:
+    out: list[tuple[str, str, int]] = []
+    for m in _FUNC_RE.finditer(text):
+        brace = text.find("{", m.end())
+        semi = text.find(";", m.end())
+        if brace == -1 or (semi != -1 and semi < brace):
+            continue
+        depth, j = 0, brace
+        while j < len(text):
+            if text[j] == "{":
+                depth += 1
+            elif text[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        sig = text[m.start():brace]
+        out.append((m.group(1), sig + text[brace:j + 1],
+                    text.count("\n", 0, m.start()) + 1))
+    return out
+
+
+_CLAIM_FNS = ("deposit", "mint", "redeem", "withdraw", "claimDeposit",
+              "claimRedeem", "claim")
+_REQUEST_FNS = ("requestDeposit", "requestRedeem")
+
+
+def find_async_vault_issues(
+    sources: list[tuple[str, str]],
+) -> list[AsyncVaultIssue]:
+    """Flag ERC-7540 async-vault hazards."""
+    issues: list[AsyncVaultIssue] = []
+    for path, text in sources:
+        if not _ASYNC_RE.search(text):
+            continue
+
+        for name, body, line in _func_bodies(text):
+            # 1. Claim pays out from claimable without zeroing it.
+            if name in _CLAIM_FNS and _CLAIMABLE_RE.search(body) \
+                    and _PAYOUT_RE.search(body) \
+                    and not _RESET_CLAIMABLE_RE.search(body):
+                issues.append(AsyncVaultIssue(
+                    "double-claim", path, line, f"function {name}",
+                    f"{name} pays out from a claimable request balance but "
+                    "never zeroes or decrements it; the same fulfilled request "
+                    "can be claimed repeatedly to drain the vault"))
+
+            # 2. Request / claim on behalf of an owner with no authorization.
+            if (name in _REQUEST_FNS or name in _CLAIM_FNS) \
+                    and _OWNER_PARAM_RE.search(body) \
+                    and not _AUTH_RE.search(body):
+                issues.append(AsyncVaultIssue(
+                    "unauthorized-controller", path, line,
+                    f"function {name}",
+                    f"{name} acts on a controller/owner operand without checking "
+                    "the caller is that owner or an approved operator "
+                    "(isOperator); anyone can request or claim on another "
+                    "account's behalf"))
+
+            # 3. Pending not decremented when moved to claimable.
+            if _CLAIMABLE_RE.search(body) and _PENDING_RE.search(body) \
+                    and re.search(r"claimable\w*[^;\n]*\+=|claimable\w*\s*\[[^\]]*\]"
+                                  r"\s*=", body) \
+                    and not _RESET_PENDING_RE.search(body):
+                mp = _PENDING_RE.search(body)
+                issues.append(AsyncVaultIssue(
+                    "pending-claimable-accounting", path,
+                    line + body.count("\n", 0, mp.start()),
+                    f"function {name}",
+                    f"{name} moves value into claimable but does not decrement "
+                    "the pending balance; pending and claimable double-count the "
+                    "same request, inflating what can be withdrawn"))
+
+            # 4. Claim priced with the live rate, not the request-time rate.
+            if name in ("deposit", "mint", "redeem", "withdraw") \
+                    and _CLAIMABLE_RE.search(body) \
+                    and _LIVE_PRICE_RE.search(body):
+                ml = _LIVE_PRICE_RE.search(body)
+                issues.append(AsyncVaultIssue(
+                    "price-at-claim", path,
+                    line + body.count("\n", 0, ml.start()),
+                    ml.group(0).strip(),
+                    f"{name} converts a claimable request at the live rate "
+                    f"({ml.group(0).strip()}) instead of the rate fixed when the "
+                    "request was made; the price can be manipulated in the "
+                    "window between request and claim"))
+    return issues
+
+
+# -- static-analysis output --------------------------------------------------
+
+from dataclasses import asdict  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+from audit_core.models import (  # noqa: E402
+    StaticAnalysis,
+    StaticAnalysisFinding,
+    StaticAnalysisRun,
+)
+
+_TAG = "erc7540-async-vault"
+_META = {
+    "double-claim": ("high", "medium"),
+    "unauthorized-controller": ("high", "medium"),
+    "pending-claimable-accounting": ("medium", "low"),
+    "price-at-claim": ("medium", "medium"),
+}
+
+
+def scan_findings(sources: list[tuple[str, str]]) -> list[StaticAnalysisFinding]:
+    out: list[StaticAnalysisFinding] = []
+    for issue in find_async_vault_issues(sources):
+        sev, conf = _META.get(issue.shape, ("medium", "medium"))
+        out.append(StaticAnalysisFinding(
+            detector=issue.shape, severity=sev, file=issue.file, line=issue.line,
+            description=f"[{_TAG}] {issue.rationale}", confidence=conf))
+    return out
+
+
+def scan_repo(repo: Path) -> list[StaticAnalysisFinding]:
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+
+    return scan_findings(gather_sources(Path(repo)))
+
+
+def fold_into_static_analysis(
+    existing: dict | None, findings: list[StaticAnalysisFinding],
+) -> dict:
+    data = dict(existing) if existing else StaticAnalysis().to_dict()
+    runs = list(data.get("runs") or [])
+    runs.append(asdict(StaticAnalysisRun(
+        tool="async-vault-scan", command="audit-core async-vault-scan",
+        pathFilters=[], findings=findings)))
+    data["runs"] = runs
+    return data

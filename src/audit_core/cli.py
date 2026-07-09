@@ -2758,6 +2758,42 @@ def _cmd_context_hazard_scan(args: argparse.Namespace) -> None:
     _fold_scan_into_static_analysis(args, scan_repo(repo), "context-hazard-scan")
 
 
+def _cmd_hook_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.hook_scan import scan_repo
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(args, scan_repo(repo), "hook-scan")
+
+
+def _cmd_eip7702_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.eip7702_scan import scan_repo
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(args, scan_repo(repo), "eip7702-scan")
+
+
+def _cmd_aa_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.aa_scan import scan_repo
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(args, scan_repo(repo), "aa-scan")
+
+
+def _cmd_async_vault_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.async_vault_scan import scan_repo
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(args, scan_repo(repo), "async-vault-scan")
+
+
 def _cmd_scan_all(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.scan_all import (
         fold_into_static_analysis,
@@ -5300,6 +5336,54 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_ch.set_defaults(func=_cmd_context_hazard_scan)
+
+    # ── 3.1.35 hook-scan ─────────────────────────────────────────────
+    p_hk = sub.add_parser(
+        "hook-scan",
+        help="Phase 3.1.35 — Uniswap V4 / singleton-AMM hook safety → static-analysis.json",
+    )
+    p_hk.add_argument("repo", type=Path, help="Path to the target repository")
+    p_hk.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_hk.set_defaults(func=_cmd_hook_scan)
+
+    # ── 3.1.36 eip7702-scan ──────────────────────────────────────────
+    p_72 = sub.add_parser(
+        "eip7702-scan",
+        help="Phase 3.1.36 — EIP-7702 delegated-EOA safety → static-analysis.json",
+    )
+    p_72.add_argument("repo", type=Path, help="Path to the target repository")
+    p_72.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_72.set_defaults(func=_cmd_eip7702_scan)
+
+    # ── 3.1.37 aa-scan ───────────────────────────────────────────────
+    p_aa = sub.add_parser(
+        "aa-scan",
+        help="Phase 3.1.37 — ERC-4337 account-abstraction depth → static-analysis.json",
+    )
+    p_aa.add_argument("repo", type=Path, help="Path to the target repository")
+    p_aa.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_aa.set_defaults(func=_cmd_aa_scan)
+
+    # ── 3.1.38 async-vault-scan ──────────────────────────────────────
+    p_av = sub.add_parser(
+        "async-vault-scan",
+        help="Phase 3.1.38 — ERC-7540 async-vault safety → static-analysis.json",
+    )
+    p_av.add_argument("repo", type=Path, help="Path to the target repository")
+    p_av.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_av.set_defaults(func=_cmd_async_vault_scan)
 
     # ── 3.4 detector-benchmark ───────────────────────────────────────
     p_db = sub.add_parser(

@@ -20,8 +20,10 @@ from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
     _collect_rs_source_files,
     _collect_soroban_sources,
     _collect_sources,
+    _detect_dangling_transient,
     _detect_lock_scope,
     _detect_lock_type,
+    _detect_transient_accounting,
     _detect_tstore_try_catch,
     _detect_unguarded_external_calls,
     _detect_upgradeable_lock_risk,
@@ -2079,6 +2081,143 @@ class TestScanReentrancyLockScopeVulns:
         assert "lockVulnerabilities" in d
         assert len(d["lockVulnerabilities"]) >= 1
         assert d["lockVulnerabilities"][0]["pattern"] == "TSTORE-try-catch-bypass"
+
+
+# ── Transient-storage accounting fixtures (#547) ───────────────────────────
+
+DANGLING_TRANSIENT_SOL = """\
+pragma solidity ^0.8.24;
+contract Accounting {
+    mapping(address => uint256) public balances;
+    function swap(uint256 x) external {
+        assembly { tstore(1, 100) }
+        balances[msg.sender] = x;
+    }
+}
+"""
+
+CLEARED_TRANSIENT_SOL = """\
+pragma solidity ^0.8.24;
+contract Accounting {
+    mapping(address => uint256) public balances;
+    function swap(uint256 x) external {
+        assembly { tstore(1, 100) }
+        balances[msg.sender] = x;
+        assembly { tstore(1, 0) }
+    }
+}
+"""
+
+STALE_TRANSIENT_SOL = """\
+pragma solidity ^0.8.24;
+contract Accounting {
+    uint256 public total;
+    function withdraw(uint256 amt) external {
+        (bool s, ) = msg.sender.call{value: amt}("");
+        uint256 v;
+        assembly { v := tload(2) }
+        total = v;
+    }
+}
+"""
+
+TRANSIENT_GATED_SOL = """\
+pragma solidity ^0.8.24;
+contract Accounting {
+    function pull(uint256 amt) external {
+        uint256 ok;
+        assembly { ok := tload(3) }
+        require(ok == 1, "not allowed");
+        (bool s, ) = msg.sender.call{value: amt}("");
+    }
+}
+"""
+
+
+class TestDetectDanglingTransient:
+    def test_uncleared_transient_flagged(self):
+        src = _strip_comments(DANGLING_TRANSIENT_SOL)
+        cname, cbody = _extract_contract_blocks(src)[0]
+        vulns = _detect_dangling_transient(cname, cbody)
+        assert len(vulns) == 1
+        assert vulns[0].pattern == "dangling-transient-state"
+        assert vulns[0].risk == "medium"
+
+    def test_cleared_transient_clean(self):
+        src = _strip_comments(CLEARED_TRANSIENT_SOL)
+        cname, cbody = _extract_contract_blocks(src)[0]
+        vulns = _detect_dangling_transient(cname, cbody)
+        assert len(vulns) == 0
+
+    def test_lock_pattern_clean(self):
+        """The set-and-clear reentrancy lock is not dangling."""
+        src = _strip_comments(TSTORE_SOL)
+        cname, cbody = _extract_contract_blocks(src)[0]
+        vulns = _detect_dangling_transient(cname, cbody)
+        assert len(vulns) == 0
+
+    def test_no_transient_clean(self):
+        src = _strip_comments(GUARDED_EXTERNAL_CALL_SOL)
+        cname, cbody = _extract_contract_blocks(src)[0]
+        vulns = _detect_dangling_transient(cname, cbody)
+        assert len(vulns) == 0
+
+
+class TestDetectTransientAccounting:
+    def _fns(self, sol: str):
+        src = _strip_comments(sol)
+        cname, cbody = _extract_contract_blocks(src)[0]
+        fns = _parse_functions(cbody)
+        for fn in fns:
+            fn["contract"] = cname
+        return cname, fns
+
+    def test_stale_read_after_call_flagged(self):
+        cname, fns = self._fns(STALE_TRANSIENT_SOL)
+        vulns = _detect_transient_accounting(cname, fns)
+        assert len(vulns) == 1
+        assert vulns[0].pattern == "stale-transient-read"
+        assert "withdraw()" in vulns[0].function
+
+    def test_gated_decision_flagged(self):
+        cname, fns = self._fns(TRANSIENT_GATED_SOL)
+        vulns = _detect_transient_accounting(cname, fns)
+        assert len(vulns) == 1
+        assert vulns[0].pattern == "transient-gated-decision"
+        assert vulns[0].risk == "high"
+
+    def test_no_transient_clean(self):
+        cname, fns = self._fns(GUARDED_EXTERNAL_CALL_SOL)
+        vulns = _detect_transient_accounting(cname, fns)
+        assert len(vulns) == 0
+
+
+class TestTransientAccountingInScan:
+    def test_dangling_transient_in_scan(self, tmp_path: Path):
+        _write(tmp_path / "src" / "Dangling.sol", DANGLING_TRANSIENT_SOL)
+        result = scan_reentrancy_lock_scope(tmp_path, {"files": ["src/Dangling.sol"]})
+        patterns = {v.pattern for v in result.lockVulnerabilities}
+        assert "dangling-transient-state" in patterns
+
+    def test_stale_transient_in_scan(self, tmp_path: Path):
+        _write(tmp_path / "src" / "Stale.sol", STALE_TRANSIENT_SOL)
+        result = scan_reentrancy_lock_scope(tmp_path, {"files": ["src/Stale.sol"]})
+        patterns = {v.pattern for v in result.lockVulnerabilities}
+        assert "stale-transient-read" in patterns
+
+    def test_gated_transient_in_scan(self, tmp_path: Path):
+        _write(tmp_path / "src" / "Gated.sol", TRANSIENT_GATED_SOL)
+        result = scan_reentrancy_lock_scope(tmp_path, {"files": ["src/Gated.sol"]})
+        patterns = {v.pattern for v in result.lockVulnerabilities}
+        assert "transient-gated-decision" in patterns
+
+    def test_cleared_transient_clean_scan(self, tmp_path: Path):
+        _write(tmp_path / "src" / "Cleared.sol", CLEARED_TRANSIENT_SOL)
+        result = scan_reentrancy_lock_scope(tmp_path, {"files": ["src/Cleared.sol"]})
+        patterns = {v.pattern for v in result.lockVulnerabilities}
+        assert "dangling-transient-state" not in patterns
+        assert "stale-transient-read" not in patterns
+        assert "transient-gated-decision" not in patterns
 
 
 class TestReentrancyVulnsRender:

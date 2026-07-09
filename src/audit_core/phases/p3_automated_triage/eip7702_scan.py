@@ -1,0 +1,197 @@
+"""Phase 3 - EIP-7702 delegated-EOA safety pass.
+
+EIP-7702 lets an externally-owned account install code (a delegation to a
+contract) while keeping its address and nonce. That breaks two assumptions
+contracts have relied on for years and adds a couple of fresh ones:
+
+* "is this address an EOA?" checks — ``tx.origin == msg.sender``,
+  ``extcodesize(a) == 0``, ``a.code.length == 0``, ``isContract(a)`` — no
+  longer distinguish humans from contracts, because a 7702 EOA has code and can
+  re-enter or make arbitrary calls;
+* a delegation target is shared storage: re-delegating an EOA to a new
+  implementation reuses the same storage slots, so a target that writes fixed
+  (non-namespaced) slots collides with whatever the previous delegate stored;
+* the delegated account's initialiser / authorization is front-runnable — if
+  ``initialize`` has no caller check, an attacker can claim a freshly-delegated
+  account.
+
+Scoped to files that either reference 7702 delegation or contain the classic
+EOA-detection idioms. Heuristic, folds into triage.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+# Classic "is this an EOA" idioms — all broken by 7702.
+_TXORIGIN_RE = re.compile(r"tx\.origin\s*==\s*msg\.sender")
+_EXTCODESIZE_RE = re.compile(r"\bextcodesize\s*\(")
+_CODELEN_RE = re.compile(r"\.code\.length\s*==\s*0|\.code\.length\s*>\s*0"
+                         r"|0\s*==\s*\w+\.code\.length")
+_ISCONTRACT_RE = re.compile(r"\bisContract\s*\(")
+
+# 7702 / delegation scope markers.
+_DELEGATION_RE = re.compile(
+    r"7702|EIP-?7702|0xef0100|SET_CODE_TX|delegat(?:e|ion)|authoriz(?:e|ation)"
+    r"|setCode|delegateDesignation", re.IGNORECASE)
+
+_FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
+_INIT_NAMES = ("initialize", "init", "setup", "__init", "reinitialize")
+# Access control on an initialiser.
+_INIT_GUARD_RE = re.compile(
+    r"onlyOwner|onlyAdmin|initializer\b|reinitializer|require\s*\(\s*msg\.sender"
+    r"|_checkOwner|onlyRole|_disableInitializers|msg\.sender\s*==")
+# Namespaced-storage markers that make a delegate re-delegation-safe.
+_NAMESPACED_RE = re.compile(
+    r"erc7201|ERC-?7201|keccak256\s*\(|\.slot\s*:?=\s*[A-Za-z_]"
+    r"|StorageSlot|namespace|DiamondStorage|struct\s+\w*Storage\b")
+# Plain state-variable declarations (fixed low slots).
+_STATE_VAR_RE = re.compile(
+    r"^\s*(?:mapping\s*\([^)]*\)|uint\d*|int\d*|address|bool|bytes\d*)\s+"
+    r"(?:public|private|internal|external\s+)?\s*\w+\s*(?:=|;)",
+    re.MULTILINE)
+
+
+@dataclass(frozen=True)
+class Eip7702Issue:
+    """An EIP-7702 delegated-EOA safety exposure."""
+
+    shape: str  # broken-eoa-check | unprotected-delegation-init
+    #             | redelegation-storage-collision | eoa-noncall-assumption
+    file: str
+    line: int
+    snippet: str
+    rationale: str
+
+    def to_dict(self) -> dict:
+        return {
+            "shape": self.shape,
+            "file": self.file,
+            "line": self.line,
+            "snippet": self.snippet,
+            "rationale": self.rationale,
+        }
+
+
+def _line_of(text: str, pos: int) -> int:
+    return text.count("\n", 0, pos) + 1
+
+
+def _func_bodies(text: str) -> list[tuple[str, str, int]]:
+    out: list[tuple[str, str, int]] = []
+    for m in _FUNC_RE.finditer(text):
+        brace = text.find("{", m.end())
+        semi = text.find(";", m.end())
+        if brace == -1 or (semi != -1 and semi < brace):
+            continue
+        depth, j = 0, brace
+        while j < len(text):
+            if text[j] == "{":
+                depth += 1
+            elif text[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        sig = text[m.start():brace]
+        out.append((m.group(1), sig + text[brace:j + 1],
+                    text.count("\n", 0, m.start()) + 1))
+    return out
+
+
+def find_eip7702_issues(sources: list[tuple[str, str]]) -> list[Eip7702Issue]:
+    """Flag EIP-7702 delegated-EOA hazards."""
+    issues: list[Eip7702Issue] = []
+    for path, text in sources:
+        is_delegation = bool(_DELEGATION_RE.search(text))
+
+        # 1. Broken is-EOA checks (all four idioms).
+        for rx, label in (
+            (_TXORIGIN_RE, "tx.origin == msg.sender"),
+            (_EXTCODESIZE_RE, "extcodesize(a)"),
+            (_CODELEN_RE, "a.code.length == 0"),
+            (_ISCONTRACT_RE, "isContract(a)"),
+        ):
+            m = rx.search(text)
+            if m:
+                issues.append(Eip7702Issue(
+                    "broken-eoa-check", path, _line_of(text, m.start()),
+                    m.group(0).strip()[:80],
+                    f"`{label}` used to distinguish an EOA from a contract; an "
+                    "EIP-7702 account has code and still reports as a direct "
+                    "caller, so this check no longer proves the caller is a "
+                    "plain EOA (and such accounts can re-enter or make calls)"))
+
+        if not is_delegation:
+            continue
+
+        # 2. Unprotected delegation initialiser (front-runnable).
+        for name, body, line in _func_bodies(text):
+            if any(name.lower().startswith(n) for n in _INIT_NAMES) \
+                    and not _INIT_GUARD_RE.search(body):
+                issues.append(Eip7702Issue(
+                    "unprotected-delegation-init", path, line,
+                    f"function {name}",
+                    f"{name} initialises a delegated account with no caller "
+                    "check; after an EOA delegates, an attacker can front-run "
+                    "the owner and call the initialiser to seize the account"))
+
+        # 3. Re-delegation storage collision (non-namespaced fixed slots).
+        if _STATE_VAR_RE.search(text) and not _NAMESPACED_RE.search(text):
+            m = _STATE_VAR_RE.search(text)
+            issues.append(Eip7702Issue(
+                "redelegation-storage-collision", path,
+                _line_of(text, m.start()), m.group(0).strip()[:80],
+                "delegation target writes fixed (non-namespaced) storage "
+                "slots; re-delegating the EOA to a different implementation "
+                "reuses the same slots, so leftover state from a prior delegate "
+                "collides — use ERC-7201 namespaced storage"))
+    return issues
+
+
+# -- static-analysis output --------------------------------------------------
+
+from dataclasses import asdict  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+from audit_core.models import (  # noqa: E402
+    StaticAnalysis,
+    StaticAnalysisFinding,
+    StaticAnalysisRun,
+)
+
+_TAG = "eip7702"
+_META = {
+    "broken-eoa-check": ("medium", "medium"),
+    "unprotected-delegation-init": ("high", "medium"),
+    "redelegation-storage-collision": ("medium", "low"),
+}
+
+
+def scan_findings(sources: list[tuple[str, str]]) -> list[StaticAnalysisFinding]:
+    out: list[StaticAnalysisFinding] = []
+    for issue in find_eip7702_issues(sources):
+        sev, conf = _META.get(issue.shape, ("medium", "medium"))
+        out.append(StaticAnalysisFinding(
+            detector=issue.shape, severity=sev, file=issue.file, line=issue.line,
+            description=f"[{_TAG}] {issue.rationale}", confidence=conf))
+    return out
+
+
+def scan_repo(repo: Path) -> list[StaticAnalysisFinding]:
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+
+    return scan_findings(gather_sources(Path(repo)))
+
+
+def fold_into_static_analysis(
+    existing: dict | None, findings: list[StaticAnalysisFinding],
+) -> dict:
+    data = dict(existing) if existing else StaticAnalysis().to_dict()
+    runs = list(data.get("runs") or [])
+    runs.append(asdict(StaticAnalysisRun(
+        tool="eip7702-scan", command="audit-core eip7702-scan",
+        pathFilters=[], findings=findings)))
+    data["runs"] = runs
+    return data
