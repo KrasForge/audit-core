@@ -27,11 +27,43 @@ share the `audit-core` entry point.
 | Command | Purpose |
 |---|---|
 | `rust-wasm-detect <program>` | Run the static detectors over the contract into `rust_wasm/findings.json`. |
+| `rust-wasm-threat-model <program>` | Build the p2 threat model into `rust_wasm/threat-model.json`. |
 | `rust-wasm-taxonomy` | List the vulnerability taxonomy (`--json` for JSON). |
 
 `rust-wasm-detect` accepts `--output-dir` (default `<program>/audit-output`) and
 writes `findings.json` with `findings`, `detectorsRun`, `toolsRun`, and severity
 `counts`.
+
+## Threat modeling (p2)
+
+`rust-wasm-threat-model <program>` runs `run_threat_model()`
+(`src/audit_core/rust_wasm/threat_model.py`) and writes
+`rust_wasm/threat-model.json` (default `<program>/audit-output`, override with
+`--output-dir`). Like the detectors, the model is heuristic: it is seeded from
+the recovered `fn` model in `source.py` and every "present"/evidence signal is a
+lead, not ground truth. The artefact shape is defined by the blank template in
+`src/audit_core/rust_wasm/templates/threat-model.json` and scaffolded by
+`init_rust_wasm_output` (`artefacts.py`).
+
+The output has four sections, each tied back to the pack taxonomy so it carries
+the same stable category ids the detectors emit:
+
+- **`actors`** — who can act on the contract: the exported-entrypoint caller
+  (untrusted, `access-control`), the contract owner/admin (`access-control`),
+  and the code-replacement authority (`upgrade-authority`). Each lists the
+  relevant entrypoint `powers`.
+- **`trustBoundaries`** — where control/data crosses into attacker-influenced
+  territory: host imports / env calls (`input-validation`), cross-contract calls
+  (`reentrancy`), the code-replacement/upgrade path (`upgrade-authority`), and
+  external token interfaces (`token-compatibility`). Each carries a `present`
+  flag and source `evidence`.
+- **`invariants`** — balance/value conservation (`native-value-accounting`),
+  state-mutation ordering vs. external calls (`reentrancy`), arithmetic bounds
+  (`arithmetic-overflow`), and bounded iteration / recoverable panics
+  (`dos-griefing`). Severity and rationale are reused from the taxonomy.
+- **`assumptions`** — environmental assumptions (release-build overflow checks,
+  attacker-influenced host/env inputs, ungated exported entrypoints, re-entrant
+  callbacks) with a best-effort `enforcedInCode` flag.
 
 ## Taxonomy and detectors
 
