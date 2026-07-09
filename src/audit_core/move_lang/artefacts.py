@@ -17,6 +17,7 @@ ARTEFACTS = (
     "fingerprint.json",
     "findings.json",
     "threat-model.json",
+    "move-prover.json",
     "exploit-prep.json",
 )
 
