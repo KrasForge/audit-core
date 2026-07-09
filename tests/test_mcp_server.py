@@ -101,6 +101,7 @@ def test_all_tools_registered() -> None:
         "add_finding", "add_suspicious_site",
         "promote_to_exploit_candidate", "add_untested_invariant",
         "test_prep", "test_workspace", "gen_invariants", "halmos_check",
+        "certora_prep",
         "test_results",
         "exploit_prep", "exploit_validation", "validated_findings",
         "economic_modeling",
