@@ -206,6 +206,123 @@ async def target_profile(
     return await _write_and_return(p0 / "target-profile.json", result.to_dict(), ctx)
 
 
+@mcp.tool()
+async def effort_estimate(
+    repo: str,
+    output_dir: str | None = None,
+    auditors: int = 1,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 0.5 — nSLOC × complexity staffing model → effort-estimate.json.
+
+    Segments in-scope code, scores each for complexity, and gates the estimate
+    against the engagement window. Uses fingerprint.json nSLOC when available.
+    """
+    from audit_core.phases.p0_scoping.effort_estimation import (
+        run_effort_estimate,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p0 = o / "p0_scoping"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    fingerprint = _upstream(o, "p1_fingerprinting", "fingerprint.json") or None
+    result = run_effort_estimate(
+        r, scope, fingerprint, auditors=max(1, auditors), output_dir=p0,
+    )
+    return await _write_and_return(p0 / "effort-estimate.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
+async def deployment_set(
+    repo: str,
+    output_dir: str | None = None,
+    rpc: str = "",
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 0.6 — Enumerate proxies, factories, and instances → deployment-set.json.
+
+    Offline: parses broadcast/deploy artifacts and source proxy/factory shapes.
+    On-chain probing (proxy→impl resolution) runs only when ``rpc`` is supplied.
+    """
+    from audit_core.phases.p0_scoping.deployment_enumeration import (
+        run_deployment_set,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p0 = o / "p0_scoping"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    intake = _upstream(o, "p0_scoping", "intake.json") or None
+    result = run_deployment_set(r, scope, intake, rpc=rpc, output_dir=p0)
+    return await _write_and_return(p0 / "deployment-set.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
+async def sbom(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 0.7 — Lockfile & remapping ingestion → sbom.json.
+
+    Resolves what the compiler actually pulls in, records pinned versions, and
+    flags unpinned dependencies and known-buggy compiler pins.
+    """
+    from audit_core.phases.p0_scoping.sbom_ingestion import run_sbom
+
+    r, o = _resolve(repo, output_dir)
+    p0 = o / "p0_scoping"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    provenance = _upstream(o, "p0_scoping", "provenance.json") or None
+    result = run_sbom(r, scope, provenance, output_dir=p0)
+    return await _write_and_return(p0 / "sbom.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
+async def engagement_terms(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 0.8 — Rules-of-engagement capture + RoE gate → engagement-terms.json.
+
+    Builds the structured RoE scaffold seeded from scope and computes the gate
+    that blocks live/privileged access until terms are signed.
+    """
+    from audit_core.phases.p0_scoping.rules_of_engagement import (
+        run_engagement_terms,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p0 = o / "p0_scoping"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    effort = _upstream(o, "p0_scoping", "effort-estimate.json") or None
+    intake = _upstream(o, "p0_scoping", "intake.json") or None
+    result = run_engagement_terms(scope, None, effort, intake, output_dir=p0)
+    return await _write_and_return(
+        p0 / "engagement-terms.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
+async def intake(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 0.9 — Kickoff questionnaire + documentation-readiness gate → intake.json.
+
+    Seeds the questionnaire from scope and scores repo readiness (spec, tests,
+    locked commit, signed terms) to decide whether the engagement may start.
+    """
+    from audit_core.phases.p0_scoping.intake_readiness import run_intake
+
+    r, o = _resolve(repo, output_dir)
+    p0 = o / "p0_scoping"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    terms = _upstream(o, "p0_scoping", "engagement-terms.json") or None
+    result = run_intake(r, scope, terms, output_dir=p0)
+    return await _write_and_return(p0 / "intake.json", result.to_dict(), ctx)
+
+
 # ── Phase 1 Tools ──────────────────────────────────────────────────────
 
 

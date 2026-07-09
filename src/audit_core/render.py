@@ -208,6 +208,202 @@ def _render_target_profile(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_effort_estimate(d: dict) -> str:
+    parts: list[str] = [_h1("Effort Estimate")]
+    parts.append(_kv("nSLOC total",
+                     f"{d.get('nslocTotal', 0)} ({d.get('nslocSource', '')})")
+                 or "")
+    parts.append(_kv("Review days (person)", d.get("reviewDaysTotal")) or "")
+    parts.append(_kv("Auditor-days total", d.get("auditorDaysTotal")) or "")
+    parts.append(_kv("Calendar days needed",
+                     f"{d.get('calendarDaysNeeded', 0)} "
+                     f"at {d.get('auditors', 1)} auditor(s)") or "")
+    parts.append(_kv("Window days", d.get("windowDays")) or "")
+    gate = d.get("coverageGate", "unknown")
+    parts.append(f"**Coverage gate:** {gate.upper()}")
+
+    segments = d.get("segments", [])
+    if segments:
+        parts.append(_h2("Segments"))
+        parts.append(_table(
+            ["Segment", "nSLOC", "Tier", "×", "Auditor-days", "Factors"],
+            [[s.get("name", ""), s.get("nsloc", 0), s.get("complexityTier", ""),
+              s.get("multiplier", 1.0), s.get("auditorDays", 0.0),
+              ", ".join(s.get("factors", []))] for s in segments]))
+
+    levers = d.get("levers", [])
+    if levers:
+        parts.append(_h2("Levers"))
+        parts.append(_list_items(levers))
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
+def _render_deployment_set(d: dict) -> str:
+    parts: list[str] = [_h1("Deployment Set")]
+    parts.append(f"**On-chain probed:** {'Yes' if d.get('onchainProbed') else 'No'}")
+
+    for chain in d.get("chains", []):
+        insts = chain.get("instances", [])
+        parts.append(_h2(f"Chain: {chain.get('name', 'unknown')} "
+                         f"({len(insts)} instance(s))"))
+        if insts:
+            parts.append(_table(
+                ["Address", "Kind", "Label", "Source"],
+                [[_code(i.get("address", "")), i.get("kind", ""),
+                  i.get("label", ""), i.get("source", "")] for i in insts]))
+
+    pairs = d.get("proxyImplementationPairs", [])
+    if pairs:
+        parts.append(_h2("Proxy → Implementation Pairs"))
+        parts.append(_table(
+            ["Proxy", "Implementation", "Type", "Source"],
+            [[_code(p.get("proxy", "")), _code(p.get("implementation", "")),
+              p.get("proxyType", ""), p.get("source", "")] for p in pairs]))
+
+    factories = d.get("factories", [])
+    if factories:
+        parts.append(_h2("Factories"))
+        parts.append(_table(
+            ["Address", "Child event", "Child count", "Source"],
+            [[_code(f.get("address", "")), f.get("childEvent", ""),
+              f.get("childCount", -1), f.get("source", "")]
+             for f in factories]))
+
+    unresolved = d.get("unresolved", [])
+    if unresolved:
+        parts.append(_h2(f"Unresolved ({len(unresolved)})"))
+        parts.append(_list_items(unresolved))
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
+def _render_sbom(d: dict) -> str:
+    parts: list[str] = [_h1("SBOM — Dependency Manifest")]
+    lockfiles = d.get("lockfiles", [])
+    parts.append(_kv("Lockfiles", ", ".join(lockfiles) if lockfiles else "none")
+                 or "")
+    compiler = d.get("compiler", "")
+    if compiler:
+        pinned = "pinned" if d.get("compilerPinned") else "UNPINNED"
+        parts.append(f"**Compiler:** {_code(compiler)} ({pinned})")
+
+    remaps = d.get("remappings", [])
+    if remaps:
+        parts.append(_h2("Remappings"))
+        parts.append(_table(
+            ["Prefix", "Target", "Submodule"],
+            [[_code(r.get("prefix", "")), _code(r.get("target", "")),
+              "Yes" if r.get("resolvesToSubmodule") else "No"] for r in remaps]))
+
+    direct = d.get("directDependencies", [])
+    if direct:
+        parts.append(_h2(f"Direct Dependencies ({len(direct)})"))
+        parts.append(_table(
+            ["Name", "Version", "Source"],
+            [[dp.get("name", ""), _code(dp.get("version", "")),
+              dp.get("source", "")] for dp in direct]))
+
+    subs = d.get("submodules", [])
+    if subs:
+        parts.append(_h2(f"Submodules ({len(subs)})"))
+        parts.append(_table(
+            ["Name", "Pinned commit", "Path"],
+            [[s.get("name", ""), _code(s.get("version", "")),
+              _code(s.get("resolvedPath", ""))] for s in subs]))
+
+    unpinned = d.get("unpinned", [])
+    if unpinned:
+        parts.append(_h2(f"⚠ Unpinned ({len(unpinned)})"))
+        parts.append(_table(
+            ["Name", "Declared", "Reason", "Source"],
+            [[u.get("name", ""), _code(u.get("declared", "")),
+              u.get("reason", ""), u.get("source", "")] for u in unpinned]))
+
+    advisories = d.get("advisoriesMatched", [])
+    if advisories:
+        parts.append(_h2(f"Advisories Matched ({len(advisories)})"))
+        parts.append(_table(
+            ["Dependency", "Version", "Severity", "Advisory"],
+            [[a.get("dependency", ""), _code(a.get("version", "")),
+              a.get("severity", ""), a.get("advisory", "")]
+             for a in advisories]))
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
+def _render_engagement_terms(d: dict) -> str:
+    parts: list[str] = [_h1("Rules of Engagement")]
+    gate = d.get("roeGate", "fail")
+    parts.append(f"**RoE gate:** {gate.upper()}")
+    parts.append(f"**Signed before technical work:** "
+                 f"{'Yes' if d.get('signedBeforeTechnicalWork') else 'No'}")
+
+    nda = d.get("nda", {})
+    parts.append(_h2("NDA"))
+    parts.append(f"**Signed:** {'Yes' if nda.get('signed') else 'No'}  "
+                 f"**Retention:** {nda.get('retention', '') or '—'}  "
+                 f"**Subcontractors:** "
+                 f"{'Yes' if nda.get('coversSubcontractors') else 'No'}")
+
+    disc = d.get("disclosure", {})
+    parts.append(_h2("Disclosure"))
+    parts.append(f"**Policy:** {disc.get('policy', '') or '—'}  "
+                 f"**Embargo:** {disc.get('embargoDays', 0)}d  "
+                 f"**Security contact:** {disc.get('securityContact', '') or '—'}")
+
+    testing = d.get("testing", {})
+    parts.append(_h2("Testing Permissions"))
+    parts.append(_table(
+        ["Permission", "Value"],
+        [["Mainnet writes", "Yes" if testing.get("mainnetWritesPermitted") else "No"],
+         ["Testnet", "Yes" if testing.get("testnetPermitted") else "No"],
+         ["Fork-only", "Yes" if testing.get("forkTestingOnly") else "No"],
+         ["Live-exploit repro",
+          "Yes" if testing.get("liveExploitReproduction") else "No"]]))
+
+    gaps = d.get("blockingGaps", [])
+    if gaps:
+        parts.append(_h2(f"⚠ Blocking Gaps ({len(gaps)})"))
+        parts.append(_list_items(gaps))
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
+def _render_intake(d: dict) -> str:
+    parts: list[str] = [_h1("Client Intake & Readiness")]
+    dr = d.get("documentationReadiness", {})
+    gate = dr.get("gate", "fail")
+    parts.append(f"**Readiness gate:** {gate.upper()}")
+
+    items = dr.get("items", [])
+    if items:
+        parts.append(_h2("Readiness Checklist"))
+        parts.append(_table(
+            ["Item", "Pass", "Blocking", "Detail"],
+            [[i.get("item", ""), "✓" if i.get("passed") else "✗",
+              "yes" if i.get("blocking") else "no", i.get("detail", "")]
+             for i in items]))
+
+    gaps = dr.get("blockingGaps", [])
+    if gaps:
+        parts.append(_h2(f"⚠ Blocking Gaps ({len(gaps)})"))
+        parts.append(_list_items(gaps))
+
+    q = d.get("questionnaire", {})
+    if q:
+        parts.append(_h2("Kickoff Questionnaire"))
+        for key in ("client", "commit", "protocolTypes", "deploymentTargets",
+                    "coreInvariants", "specAvailable", "natspecCoverage"):
+            if key in q:
+                val = q[key]
+                if isinstance(val, list):
+                    val = ", ".join(str(v) for v in val) or "—"
+                parts.append(_kv(key, val or "—") or f"**{key}:** —")
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
 # ---------------------------------------------------------------------------
 # Phase 1
 # ---------------------------------------------------------------------------
@@ -2347,6 +2543,11 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "scope.json": _render_scope,
     "provenance.json": _render_provenance,
     "target-profile.json": _render_target_profile,
+    "effort-estimate.json": _render_effort_estimate,
+    "deployment-set.json": _render_deployment_set,
+    "sbom.json": _render_sbom,
+    "engagement-terms.json": _render_engagement_terms,
+    "intake.json": _render_intake,
     # Phase 1
     "environment.json": _render_environment,
     "fingerprint.json": _render_fingerprint,

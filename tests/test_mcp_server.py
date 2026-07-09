@@ -56,6 +56,8 @@ def test_all_tools_registered() -> None:
     expected = [
         "validate", "export_sarif", "load_config", "run_pipeline",
         "scope_recon", "provenance_check", "target_profile",
+        "effort_estimate", "deployment_set", "sbom",
+        "engagement_terms", "intake",
         "environment_setup", "surface_scan", "control_plane_scan",
         "value_flow_scan", "dependency_scan", "test_scan", "doc_recon",
         "metadata_fingerprint", "selector_fingerprint", "abi_fingerprint",

@@ -14,8 +14,8 @@ It wraps 30+ industry tools (Slither, Aderyn, Mythril, Semgrep, Foundry, Echidna
 
 **Key capabilities:**
 
-- **107 CLI subcommands** covering the full audit lifecycle, each with a short alias
-- **106 MCP tools** exposing the same pipeline to LLM agents (Copilot, Claude, custom)
+- **112 CLI subcommands** covering the full audit lifecycle, each with a short alias
+- **111 MCP tools** exposing the same pipeline to LLM agents (Copilot, Claude, custom)
 - **Multi-framework** — EVM/Solidity and Soroban/Stellar Rust, with framework-aware fingerprinting, visualization, and analysis
 - **Graph analysis** — DOT and Mermaid parsers (call graphs, inheritance, sequence diagrams, flowcharts, classDiagrams), structural fact extraction, cross-referencing, trait hierarchy analysis
 - **Composability detection** — read-only reentrancy maps, hook/callback inventory, token compatibility matrix, approval exposure graphs, ERC compliance diffs (behavioral non-compliance beyond selector presence), reentrancy lock scope analysis (cross-function/cross-contract lock gaps, TSTORE bypass patterns)
@@ -47,7 +47,9 @@ mcp-etherscan, mcp-github, mcp-fetch, mcp-evm, mcp-duckduckgo, mcp-alchemy, mcp-
 
 ```
 audit-output/
-├── p0_scoping/          scope.json, provenance.json, target-profile.json
+├── p0_scoping/          scope.json, provenance.json, target-profile.json,
+│                        effort-estimate.json, deployment-set.json, sbom.json,
+│                        engagement-terms.json, intake.json
 ├── p1_fingerprinting/   environment.json, fingerprint.json, actors.json,
 │                        value-flow.json, attack-surface.json, recon.json,
 │                        visualizations.json, graph-analysis.json, raw/
@@ -72,13 +74,18 @@ audit-output/
 All artefacts are backed by typed Python dataclasses in [`src/audit_core/models.py`](src/audit_core/models.py).
 
 <details>
-<summary><strong>Full model reference</strong> (31 models)</summary>
+<summary><strong>Full model reference</strong> (36 models)</summary>
 
 | Model | Artefact | Description |
 |---|---|---|
 | `ScopeArtefact` | `scope.json` | Engagement metadata, target repo, in-scope files, actors, dependencies |
 | `Provenance` | `provenance.json` | Commit verification, submodules, vendored deps, build reproducibility |
 | `TargetProfile` | `target-profile.json` | Protocol type, priority objectives, selection criteria |
+| `EffortEstimate` | `effort-estimate.json` | nSLOC × complexity staffing model, per-segment days, coverage gate |
+| `DeploymentSet` | `deployment-set.json` | Proxy→impl pairs, factories, per-chain instances, unresolved addresses |
+| `Sbom` | `sbom.json` | Lockfiles, remappings, pinned/unpinned deps, compiler, advisories |
+| `EngagementTerms` | `engagement-terms.json` | NDA, disclosure, safe harbor, testing permissions, RoE gate |
+| `Intake` | `intake.json` | Kickoff questionnaire, documentation-readiness gate |
 | `Environment` | `environment.json` | Compiler, build, test results, coverage |
 | `Fingerprint` | `fingerprint.json` | Protocol category, scope, ERCs, dependencies, test scan, bytecode fingerprints |
 | `Actors` | `actors.json` | Privileged roles, trust boundaries, auth model |
