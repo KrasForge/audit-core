@@ -181,6 +181,44 @@ def _cmd_cairo_snforge_gen(args: argparse.Namespace) -> None:
         print(p)
 
 
+def _cmd_cairo_prove(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.cairo.artefacts import CAIRO_DIR
+    from audit_core.cairo.dynamic.prover import run_prover
+    from audit_core.cairo.threat_model import run_threat_model
+
+    contract = args.contract.resolve()
+    if not contract.is_dir():
+        sys.exit(f"error: {contract} is not a directory")
+
+    output_dir = args.output_dir or (contract / _DEFAULT_OUTPUT_DIR)
+
+    # Prefer the pack's already-built threat-model.json invariants; fall back to
+    # a fresh threat-model run when the artefact is absent or unreadable.
+    invariants: list | None = None
+    tm_path = (output_dir / CAIRO_DIR / "threat-model.json").resolve()
+    if tm_path.is_file():
+        try:
+            tm = json.loads(tm_path.read_text())
+        except (OSError, ValueError):
+            tm = None
+        if isinstance(tm, dict) and isinstance(tm.get("invariants"), list):
+            invariants = tm["invariants"]
+    if invariants is None:
+        invariants = list(run_threat_model(contract).get("invariants") or [])
+
+    payload = run_prover(
+        contract, invariants=invariants, output_dir=output_dir,
+        skip_tools=args.skip_tools,
+    )
+
+    out_path = (output_dir / CAIRO_DIR / "cairo-prover.json").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(payload, indent=2))
+    print(json.dumps(payload, indent=2))
+
+
 def _cmd_cairo_dynamic(args: argparse.Namespace) -> None:
     import sys
 
@@ -325,6 +363,21 @@ def register(sub: argparse._SubParsersAction) -> None:
         help=f"Audit output directory (default: <contract>/{_DEFAULT_OUTPUT_DIR})",
     )
     p_xg.set_defaults(func=_cmd_cairo_exploit_gen)
+
+    p_prove = sub.add_parser(
+        "cairo-prove",
+        help="Generate + run snforge property harnesses for the p2 invariants "
+             "into cairo-prover.json",
+    )
+    p_prove.add_argument("contract", type=Path, help="Path to the Cairo contract / package")
+    p_prove.add_argument(
+        "--skip-tools", action="store_true", help="Generate harnesses but do not invoke snforge",
+    )
+    p_prove.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <contract>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_prove.set_defaults(func=_cmd_cairo_prove)
 
     p_dyn = sub.add_parser(
         "cairo-dynamic",

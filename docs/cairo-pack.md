@@ -31,6 +31,7 @@ a single `register()` call. Trail of Bits maintains real Cairo analyzers
 | `cairo-amarna <contract>` | Run amarna (Cairo 0) static analysis. |
 | `cairo-snforge-gen <contract>` | Generate a snforge fuzz + invariant harness from the ABI. |
 | `cairo-exploit-gen <contract>` | Scaffold a starknet-foundry exploit PoC per finding category into `exploit-prep.json` (see below). |
+| `cairo-prove <contract>` | Generate snforge property harnesses for the p2 invariants and run them into `cairo-prover.json` (see below). |
 | `cairo-dynamic <contract>` | Run snforge + Caracal; fold results into `dynamic.json`. |
 | `cairo-taxonomy` | List the vulnerability taxonomy. |
 
@@ -50,6 +51,9 @@ Written under `<output>/cairo/`:
 - `exploit-prep.json` - p6 exploit scaffolding: one PoC candidate per finding
   category plus per-severity counts (see below). The generated snforge stubs
   land under `<output>/cairo/exploits/`.
+- `cairo-prover.json` - p5 formal / bounded-verification: one snforge property
+  harness per p2 invariant plus execution status (see below). The generated
+  harnesses land under `<output>/cairo/prover/`.
 - Tool artefacts: `caracal.json`, `amarna.json`, `dynamic.json`.
 
 These are registered with the `validate` engine (a clean tree passes; corrupted
@@ -175,6 +179,42 @@ Each PoC candidate carries its representative site (the highest-severity finding
 in the group), every flagged site as an inline comment, the chosen attack
 strategy, and the relative path to its stub. The artefact is registered with the
 `validate` engine alongside the other pack outputs.
+
+## Formal verification (p5)
+
+`cairo-prove <contract>` closes the loop on the p2 threat model: it turns the
+Cairo/Starknet **invariants** into runnable **property harnesses** that a formal
+/ bounded-verification backend can discharge. It reads the `invariants` list
+from `<output>/cairo/threat-model.json` (running `cairo-threat-model` on the fly
+when the artefact is absent), and emits one **starknet-foundry (`snforge`)**
+`#[test]` / `#[fuzzer]` property per invariant into `<output>/cairo/prover/`.
+Invariants whose `applies` flag is `false` (a structurally-irrelevant invariant,
+e.g. `storage-layout-stable` on a contract with no `replace_class`) are skipped.
+
+Each harness is a Cairo skeleton whose body `assert`s the invariant, with
+`// TODO` fill-ins for the deployment and the concrete check — so `snforge test`
+has a structured starting point. The property is tied to the taxonomy:
+
+- `felt-arith-bounds` → a `#[fuzzer]` property that value math stays within
+  u256 / felt252 bounds (no field-prime wrap, range-checked casts).
+- `storage-layout-stable` → storage layout survives a `replace_class` upgrade
+  (no storage var moves address or changes type).
+- `message-nonce-monotonic` → an L1->L2 message replay nonce advances
+  monotonically, so a delivered message cannot be replayed.
+- `no-unauthorized-replace-class` → `replace_class` stays behind an owner /
+  upgrader authorization gate.
+
+Unknown invariant ids fall back by category, then to a generic
+"encode the invariant as a bounded property" stub.
+
+Execution is wrapped with graceful degradation, exactly like the other
+tool-backed commands: `cairo-prove` detects `snforge` on `PATH` (via
+`shutil.which`) and, when it is absent or `--skip-tools` is passed, still writes
+the harnesses and returns `cairo-prover.json` with `"available": false` and a
+`skippedReason` instead of failing. When the backend runs, failing properties
+are folded back into the payload's `findings` as `cairo.prover` findings. The
+`cairo-prover` tool is visible to `cairo-doctor`, and the artefact is registered
+with the `validate` engine alongside the other pack outputs.
 
 ## Gotchas
 
