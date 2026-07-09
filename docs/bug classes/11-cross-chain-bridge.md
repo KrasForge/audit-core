@@ -14,6 +14,10 @@ Rule categories: `bridge`, `cross-chain`
 | 11.6 | Chain-specific EVM divergence | `PUSH0` unavailable, different gas costs, missing opcodes across L2s | ✅ | Trust boundaries `push0Risk`, `gasModelRisks`, `targetChains` |
 | 11.7 | Deposit credited before source finality | Destination (or L1) credits a deposit / mints before the source chain finalizes; a reorg reverts the source deposit while the credit stands → double-spend / unbacked mint | ✅ | `build_bridge_risks` / trust boundaries; review `4.6 lifecycle state review`; assumption audit (2.1.3) |
 | 11.8 | Reorg-sensitive state assumptions | Logic keyed on `blockhash` / `block.number` / recent-block ordering, or deposit↔withdraw ordering, that a chain or sequencer reorg can invert with no finality (confirmation-depth) gate | ✅ | Trust boundaries reorg/finality; review `4.6`; assumption audit (2.1.3) |
+| 11.9 | Intent filler-data validation (ERC-7683) | Filler-supplied `fillDeadline` / `originData` used without validating against the resolved order → the filler dictates settlement terms | ✅ | `intent-scan` (`erc7683-intents.md`) |
+| 11.10 | Intent settlement attestation binding | Settlement trusts a cross-chain oracle / attestation with no source or replay binding (nonce, orderId, chainId) → forged or replayed fill | ✅ | `intent-scan` — settlement source/replay binding |
+| 11.11 | Missing intent deadline enforcement | `fillDeadline` / `openDeadline` expiry not enforced → a stale order is filled or a fill is accepted after expiry | ✅ | `intent-scan` — deadline enforcement |
+| 11.12 | Intent repayment address unchecked | Repayment / settlement address taken from filler input with no check → funds routed to an attacker | ✅ | `intent-scan` — repayment address validation |
 
 ## Detection Approach for Gaps
 
@@ -24,3 +28,5 @@ Rule categories: `bridge`, `cross-chain`
 **11.7 — Deposit before finality:** Enumerated in the 2.1.3 assumption audit (finality / reorg-depth) and reviewed in 4.6. Flag paths that credit or mint on a source event without waiting a safe confirmation depth — a source reorg then reverts the deposit while the credit persists.
 
 **11.8 — Reorg-sensitive state:** Flag logic keyed on `blockhash` / `block.number`, recent-block ordering, or deposit↔withdraw ordering with no finality gate. On an L2 / sequencer or L1 reorg the ordering can invert; model it as a first-class assumption in 2.1.3.
+
+**11.9–11.12 — ERC-7683 intents (`intent-scan`):** Flags filler-supplied order data used without validation against the resolved order, settlement that trusts a cross-chain attestation with no source/replay binding, missing fill/open deadline enforcement, and repayment addresses taken from filler input.
