@@ -17,6 +17,7 @@ from pathlib import Path
 
 from audit_core.models import (
     ConfidenceScore,
+    DuplicateLikelihood,
     PlatformRubric,
     SeverityPrep,
     SeverityPrepFinding,
@@ -276,23 +277,187 @@ def score_confidence(
 
 
 # ── 7A.4  Platform Rubric Lookup ────────────────────────────────────────
+#
+# Data-driven per-platform rubric engine.  Every adjustment records a
+# human-readable rule string so the suggestion is explainable and testable.
+# Generic caps run first (shared by all platforms), then a per-platform rule
+# function refines the result.
 
 _PLATFORM_ALIASES: dict[str, str] = {
     "code4rena": "code4rena",
     "c4": "code4rena",
-    "cantina": "code4rena",
+    "cantina": "cantina",
+    "codehawks": "codehawks",
     "sherlock": "sherlock",
     "immunefi": "immunefi",
     "private": "private",
 }
 
-# Simplified rubric mapping: (access_level, scope) → severity adjustments
+# Concise per-platform summary, used as the rubric note when no adjustment
+# rule fires (otherwise the applied rules themselves are the note).
 _RUBRIC_NOTES: dict[str, str] = {
-    "code4rena": "Code4rena: permissionless theft = Critical/High; privileged actor findings check threat model; DoS typically Medium",
-    "sherlock": "Sherlock: strict Medium definition — must have concrete impact with realistic conditions; Low threshold higher than C4",
-    "immunefi": "Immunefi: impact-first — lead with dollar amount at risk; fork PoC required for Critical/High",
+    "code4rena": "Code4rena: assets-at-risk test — direct theft/insolvency = Critical/High; non-fund-loss single-user issues cap at Medium; low-confidence non-fund-loss = QA",
+    "cantina": "Cantina: assets-at-risk rubric — direct theft/insolvency = Critical/High; non-fund-loss single-user issues cap at Medium; low-confidence non-fund-loss = QA",
+    "codehawks": "CodeHawks: assets-at-risk rubric — direct theft/insolvency = Critical/High; non-fund-loss single-user issues cap at Medium; low-confidence non-fund-loss = QA",
+    "sherlock": "Sherlock: strict Medium definition — findings requiring external conditions capped at Medium; low-confidence Medium goes Low",
+    "immunefi": "Immunefi: impact-first — scaled by funds-at-risk; runnable PoC required for Critical/High",
     "private": "Private: map to client rubric; include remediation priority; informational notes expected",
 }
+
+# Impact categories that represent fund loss / direct value at risk.
+_FUND_LOSS_IMPACTS = (
+    "theft", "insolvency", "freeze", "dilution", "redemption", "bad debt",
+)
+# Impact categories that represent *direct* theft / insolvency.
+_DIRECT_LOSS_IMPACTS = ("theft", "insolvency")
+
+
+def _has_fund_loss(impact_category: str) -> bool:
+    ic = (impact_category or "").lower()
+    return any(kw in ic for kw in _FUND_LOSS_IMPACTS)
+
+
+def _is_direct_loss(impact_category: str) -> bool:
+    ic = (impact_category or "").lower()
+    return any(kw in ic for kw in _DIRECT_LOSS_IMPACTS)
+
+
+def _rubric_context(
+    sev: str,
+    access_level: str,
+    scope: str,
+    confidence: str,
+    has_poc: bool,
+    impact_category: str,
+) -> dict:
+    """Bundle the signals every rubric rule reads."""
+    return {
+        "severity": sev,
+        "accessLevel": access_level,
+        "scope": scope,
+        "confidence": confidence,
+        "hasPoc": has_poc,
+        "impactCategory": impact_category,
+        "hasFundLoss": _has_fund_loss(impact_category),
+        "isDirectLoss": _is_direct_loss(impact_category),
+    }
+
+
+def _apply_generic_caps(sev: str, ctx: dict) -> tuple[str, list[str]]:
+    """Generic caps shared by every platform. Returns (severity, rules)."""
+    rules: list[str] = []
+    if ctx["confidence"] == "low" and sev in ("Critical", "High"):
+        rules.append(f"Low confidence caps {sev} at Medium")
+        sev = "Medium"
+    if ctx["accessLevel"] == "privileged" and sev in ("Critical", "High"):
+        rules.append(f"Privileged access caps {sev} at Medium")
+        sev = "Medium"
+    if ctx["scope"] == "single-user" and sev == "Critical":
+        rules.append("Single-user scope caps Critical at High")
+        sev = "High"
+    return sev, rules
+
+
+def _rubric_code4rena(sev: str, ctx: dict) -> tuple[str, list[str]]:
+    """Code4rena assets-at-risk rubric."""
+    rules: list[str] = []
+    if (not ctx["isDirectLoss"] and ctx["scope"] == "single-user"
+            and sev in ("Critical", "High")):
+        rules.append("Code4rena: no direct theft/insolvency and single-user scope caps at Medium")
+        sev = "Medium"
+    if ctx["confidence"] == "low" and not ctx["hasFundLoss"] and sev in ("Medium", "Low"):
+        rules.append("Code4rena: low-confidence non-fund-loss issue drops to QA (Low)")
+        sev = "Low"
+    return sev, rules
+
+
+def _rubric_cantina(sev: str, ctx: dict) -> tuple[str, list[str]]:
+    """Cantina assets-at-risk rubric (own entry, not aliased to Code4rena)."""
+    rules: list[str] = []
+    if (not ctx["isDirectLoss"] and ctx["scope"] == "single-user"
+            and sev in ("Critical", "High")):
+        rules.append("Cantina: no direct theft/insolvency and single-user scope caps at Medium")
+        sev = "Medium"
+    if ctx["confidence"] == "low" and not ctx["hasFundLoss"] and sev in ("Medium", "Low"):
+        rules.append("Cantina: low-confidence non-fund-loss issue drops to QA (Low)")
+        sev = "Low"
+    return sev, rules
+
+
+def _rubric_codehawks(sev: str, ctx: dict) -> tuple[str, list[str]]:
+    """CodeHawks assets-at-risk rubric (own entry)."""
+    rules: list[str] = []
+    if (not ctx["isDirectLoss"] and ctx["scope"] == "single-user"
+            and sev in ("Critical", "High")):
+        rules.append("CodeHawks: no direct theft/insolvency and single-user scope caps at Medium")
+        sev = "Medium"
+    if ctx["confidence"] == "low" and not ctx["hasFundLoss"] and sev in ("Medium", "Low"):
+        rules.append("CodeHawks: low-confidence non-fund-loss issue drops to QA (Low)")
+        sev = "Low"
+    return sev, rules
+
+
+def _rubric_sherlock(sev: str, ctx: dict) -> tuple[str, list[str]]:
+    """Sherlock strict-threshold rubric."""
+    rules: list[str] = []
+    if ctx["accessLevel"] == "conditional" and sev in ("Critical", "High"):
+        rules.append("Sherlock: requires external conditions, capped at Medium")
+        sev = "Medium"
+    if sev == "Medium" and ctx["confidence"] == "low":
+        rules.append("Sherlock: strict Medium threshold, low-confidence Medium goes Low")
+        sev = "Low"
+    return sev, rules
+
+
+def _rubric_immunefi(sev: str, ctx: dict) -> tuple[str, list[str]]:
+    """Immunefi impact-first rubric — PoC required for Critical/High."""
+    rules: list[str] = []
+    if not ctx["hasPoc"] and sev in ("Critical", "High"):
+        rules.append(f"Immunefi: no runnable PoC caps {sev} at Medium")
+        sev = "Medium"
+    return sev, rules
+
+
+def _rubric_private(sev: str, ctx: dict) -> tuple[str, list[str]]:
+    """Private engagement — map to client rubric, no severity change."""
+    return sev, ["Private: mapped to client rubric; informational, no severity change"]
+
+
+# Per-platform rule table. Each entry: (severity, ctx) → (severity, rules).
+PLATFORM_RULES: dict[str, object] = {
+    "code4rena": _rubric_code4rena,
+    "cantina": _rubric_cantina,
+    "codehawks": _rubric_codehawks,
+    "sherlock": _rubric_sherlock,
+    "immunefi": _rubric_immunefi,
+    "private": _rubric_private,
+}
+
+
+def apply_platform_rubric(
+    typical_sev: str,
+    access_level: str,
+    scope: str,
+    confidence: str,
+    has_poc: bool,
+    impact_category: str,
+    platform: str,
+) -> tuple[str, list[str]]:
+    """Run the data-driven rubric engine.
+
+    Applies generic caps first, then the platform-specific rule function.
+    Returns ``(adjusted_severity, applied_rules)``.
+    """
+    ctx = _rubric_context(
+        typical_sev, access_level, scope, confidence, has_poc, impact_category,
+    )
+    sev, rules = _apply_generic_caps(typical_sev, ctx)
+    ctx["severity"] = sev
+    rule_fn = PLATFORM_RULES.get(platform)
+    if rule_fn is not None:
+        sev, platform_rules = rule_fn(sev, ctx)
+        rules.extend(platform_rules)
+    return sev, rules
 
 
 def _map_platform_severity(
@@ -302,27 +467,17 @@ def _map_platform_severity(
     confidence: str,
     platform: str,
 ) -> str:
-    """Map finding attributes to a platform-adjusted severity suggestion."""
-    sev = typical_sev
+    """Backward-compatible thin wrapper over :func:`apply_platform_rubric`.
 
-    # Confidence cap: low confidence should not exceed Medium
-    if confidence == "low" and sev in ("Critical", "High"):
-        sev = "Medium"
-
-    # Access adjustment
-    if access_level == "privileged" and sev in ("Critical", "High"):
-        sev = "Medium"
-
-    # Scope adjustment
-    if scope == "single-user" and sev == "Critical":
-        sev = "High"
-
-    # Platform-specific adjustments
-    if platform == "sherlock":
-        # Sherlock is stricter on Medium — conditional findings may go Low
-        if sev == "Medium" and confidence == "low":
-            sev = "Low"
-
+    Kept for callers/tests that only need the generic + platform-threshold
+    behaviour.  Supplies neutral impact/PoC context (a runnable PoC and a
+    direct-fund-loss impact) so only the generic caps and platform *threshold*
+    rules fire, matching the historical mapping.
+    """
+    sev, _rules = apply_platform_rubric(
+        typical_sev, access_level, scope, confidence,
+        has_poc=True, impact_category="theft", platform=platform,
+    )
     return sev
 
 
@@ -333,22 +488,140 @@ def lookup_platform_rubric(
     """7A.4 — Look up platform severity definitions and map findings."""
     platform_raw = (scope.get("platform") or "").lower().strip()
     platform = _PLATFORM_ALIASES.get(platform_raw, "")
-    rubric_notes = _RUBRIC_NOTES.get(platform, "")
+    base_note = _RUBRIC_NOTES.get(platform, "")
 
     for spf in prep_findings:
         confidence = spf.confidenceScore.autoConfidence
-        suggested = _map_platform_severity(
+        has_poc = spf.confidenceScore.hasPoc
+        suggested, applied = apply_platform_rubric(
             spf.typicalSeverity, spf.accessLevel, spf.scope,
-            confidence, platform,
+            confidence, has_poc, spf.impactCategory, platform,
         )
+        notes = "; ".join(applied) if applied else base_note
 
         spf.platformRubric = PlatformRubric(
             platform=platform or platform_raw,
             suggestedSeverity=suggested,
-            rubricNotes=rubric_notes,
+            rubricNotes=notes,
+            appliedRules=applied,
         )
 
     _log(f"looked up rubric for platform '{platform or platform_raw}': {len(prep_findings)} findings")
+
+
+# ── 7A.5  Duplicate-Likelihood Scoring ──────────────────────────────────
+
+
+def _dup_tokens(text: str) -> set[str]:
+    """Split text into meaningful (len > 3) lowercase tokens."""
+    tokens: set[str] = set()
+    for tok in re.split(r"[^a-zA-Z0-9_]+", (text or "").lower()):
+        if len(tok) > 3:
+            tokens.add(tok)
+    return tokens
+
+
+def _jaccard(a: set[str], b: set[str]) -> float:
+    if not a or not b:
+        return 0.0
+    union = len(a | b)
+    return len(a & b) / union if union else 0.0
+
+
+def _dup_similarity(
+    cls_a: str, tokens_a: set[str], cls_b: str, tokens_b: set[str],
+) -> float:
+    """Weighted blend of classification equality and token Jaccard overlap."""
+    cls_match = 1.0 if cls_a and cls_b and cls_a == cls_b else 0.0
+    return 0.5 * cls_match + 0.5 * _jaccard(tokens_a, tokens_b)
+
+
+def _finding_dup_signals(finding: dict) -> tuple[str, set[str]]:
+    """Extract (classification, token-set) used for duplicate scoring."""
+    cls = (finding.get("classification") or
+           finding.get("suggestedClassification") or "").lower().strip()
+    text = " ".join([
+        finding.get("title") or "",
+        finding.get("affectedCode") or finding.get("affectedFunction") or "",
+        " ".join(finding.get("tags") or []),
+    ])
+    return cls, _dup_tokens(text)
+
+
+def score_duplicate_likelihood(
+    prep_findings: list[SeverityPrepFinding],
+    findings: list[dict],
+    corpus: list[dict],
+) -> None:
+    """7A.5 — Score each finding's likelihood of being a known duplicate.
+
+    Compares every finding against the historical *corpus* and against the
+    other in-scope findings, keeping the strongest match. Mutates in-place.
+    """
+    corpus = corpus or []
+    finding_map: dict[str, dict] = {}
+    for f in findings:
+        fid = f.get("id") or f.get("candidateId") or ""
+        if fid:
+            finding_map[fid] = f
+
+    for spf in prep_findings:
+        orig = finding_map.get(spf.findingId, {})
+        my_cls = (orig.get("classification") or
+                  orig.get("suggestedClassification") or "").lower().strip()
+        my_text = " ".join([
+            spf.title or orig.get("title") or "",
+            orig.get("affectedCode") or orig.get("affectedFunction") or "",
+        ])
+        my_tokens = _dup_tokens(my_text)
+
+        best_score = 0.0
+        best_match = ""
+        best_source = ""
+
+        # (a) historical findings corpus
+        for entry in corpus:
+            e_cls = (entry.get("classification") or "").lower().strip()
+            e_tokens = _dup_tokens(" ".join([
+                entry.get("title") or "",
+                entry.get("affectedCode") or "",
+                " ".join(entry.get("tags") or []),
+            ]))
+            score = _dup_similarity(my_cls, my_tokens, e_cls, e_tokens)
+            if score > best_score:
+                best_score = score
+                best_match = entry.get("title") or entry.get("id") or ""
+                best_source = "findings-corpus"
+
+        # (b) other in-scope findings
+        for other in findings:
+            oid = other.get("id") or other.get("candidateId") or ""
+            if oid == spf.findingId:
+                continue
+            o_cls, o_tokens = _finding_dup_signals(other)
+            score = _dup_similarity(my_cls, my_tokens, o_cls, o_tokens)
+            if score > best_score:
+                best_score = score
+                best_match = other.get("title") or oid
+                best_source = "in-scope-finding"
+
+        if best_score >= 0.6:
+            band = "high"
+        elif best_score >= 0.35:
+            band = "medium"
+        elif best_score >= 0.15:
+            band = "low"
+        else:
+            band = "none"
+
+        spf.duplicateLikelihood = DuplicateLikelihood(
+            score=round(best_score, 3),
+            band=band,
+            closestMatch=best_match,
+            matchSource=best_source,
+        )
+
+    _log(f"scored duplicate likelihood for {len(prep_findings)} findings")
 
 
 # ── Orchestrator ─────────────────────────────────────────────────────────
@@ -362,9 +635,12 @@ def run_automated_severity_prep(
     threat_model: dict,
     *,
     output_dir: Path | None = None,
+    corpus: list[dict] | None = None,
 ) -> SeverityPrep:
     """Phase 7A orchestrator — run all automated severity prep modules."""
     _log("starting automated severity prep")
+
+    corpus = corpus or []
 
     # Extract finding list from validated-findings.json
     findings: list[dict] = []
@@ -393,6 +669,10 @@ def run_automated_severity_prep(
     # 7A.3
     _log("── 7A.3 Confidence Auto-Score ──")
     score_confidence(prep_findings, findings)
+
+    # 7A.5
+    _log("── 7A.5 Duplicate-Likelihood Scoring ──")
+    score_duplicate_likelihood(prep_findings, findings, corpus)
 
     # 7A.4
     _log("── 7A.4 Platform Rubric Lookup ──")
