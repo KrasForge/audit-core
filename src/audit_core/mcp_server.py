@@ -2594,6 +2594,37 @@ async def gen_invariants(
 
 
 @mcp.tool()
+async def halmos_check(
+    repo: str,
+    output_dir: str | None = None,
+    target: str | None = None,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 5B — Generate and run Halmos symbolic property tests for the protocol.
+
+    Writes HalmosChecks.t.sol (check_* functions asserting each invariant under
+    symbolic input) under test/audit-core/, runs halmos, and folds any
+    counterexamples into violations and proved functions into provenProperties in
+    test-results.json. Degrades gracefully when halmos is absent.
+    """
+    from audit_core.phases.p5_dynamic_analysis.halmos_harness import (
+        fold_into_test_results,
+        run_halmos,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p5 = o / "p5_dynamic_analysis"
+    inv = _upstream(o, "p2_threat_modeling", "invariants.json")
+    result = run_halmos(
+        r, invariants_data=inv or None, target_name=target, skip_tools=skip_tools,
+    )
+    existing_tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
+    tr = fold_into_test_results(existing_tr or None, result)
+    return await _write_and_return(p5 / "test-results.json", tr, ctx)
+
+
+@mcp.tool()
 async def test_results(
     repo: str,
     output_dir: str | None = None,
