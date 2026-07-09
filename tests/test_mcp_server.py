@@ -104,6 +104,7 @@ def test_all_tools_registered() -> None:
         "certora_prep",
         "scribble_arm",
         "smtcheck",
+        "formal_verify",
         "test_results",
         "exploit_prep", "exploit_validation", "validated_findings",
         "economic_modeling",
