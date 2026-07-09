@@ -160,6 +160,28 @@ _CATEGORIES: tuple[Category, ...] = (
         "evicted permanently on TTL lapse (unlike persistent state, which can be "
         "restored from archival), so accounting can silently reset.",
     ),
+    Category(
+        "mev-ordering",
+        "MEV / ordering / slippage",
+        "medium",
+        "A swap or trade executes without a minimum-output / slippage bound or a "
+        "deadline, so it can be sandwiched or filled at a stale price.",
+    ),
+    Category(
+        "governance-flashloan",
+        "Governance / flash-loan voting",
+        "high",
+        "Voting power is read from a spot token balance rather than a snapshot / "
+        "lock at a past ledger, so power can be borrowed via a flash loan, used "
+        "to vote, and repaid in the same transaction.",
+    ),
+    Category(
+        "native-value-accounting",
+        "Native / token value accounting",
+        "high",
+        "A contract takes custody of tokens through a deposit-shaped entrypoint "
+        "but exposes no withdrawal path, so the funds are trapped.",
+    ),
 )
 
 CATEGORIES: dict[str, Category] = {c.id: c for c in _CATEGORIES}

@@ -142,6 +142,7 @@ state) are covered by the `standard_static_analyzers` reentrancy-lock scan; see
 | [Aggregate scan](scan-all.md) | `scan-all` | Runs every source-level pass in one invocation |
 | [Fork-delta analysis](fork-delta.md) | `fork-delta` | Identifies the upstream fork and diffs against it |
 | [Invariant fuzz harness](invariant-harness.md) | `gen-invariants` | Generates a runnable per-protocol Foundry invariant harness |
+| [Mutation testing](mutation-testing.md) | `mutation-test` | Seeds mutants to measure test-suite adequacy (survivors + mutation score) |
 | [Historical-findings corpus & checklist](findings-corpus.md) | `checklist` | Turns a labeled findings corpus into a targeted checklist |
 | [Detector benchmark](detector-benchmark.md) | `detector-benchmark` | Precision/recall of the detectors over a labeled corpus |
 
@@ -176,6 +177,9 @@ Framework-aware analysis for non-EVM ecosystems. See the
 | Cairo / Starknet | [cairo-pack.md](cairo-pack.md) |
 | CosmWasm | [cosmwasm-pack.md](cosmwasm-pack.md) |
 | ink! | [ink-pack.md](ink-pack.md) |
+| Soroban / Stellar | [soroban-pack.md](soroban-pack.md) |
+| Arbitrum Stylus | [stylus-pack.md](stylus-pack.md) |
+| Rust/WASM (shared base) | [rust-wasm-pack.md](rust-wasm-pack.md) |
 
 ## Roadmaps
 

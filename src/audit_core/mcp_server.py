@@ -2884,6 +2884,42 @@ async def formal_verify(
 
 
 @mcp.tool()
+async def mutation_test(
+    repo: str,
+    output_dir: str | None = None,
+    max_per_file: int = 40,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 5.10 — Mutation testing: measure test-suite adequacy.
+
+    Seeds mutants across the in-scope Solidity — arithmetic/relational/logical
+    operator swaps, require/assert guard removal, and boolean-literal flips — and
+    reports the mutation plan (where the suite must have assertions). When a
+    mutation engine (vertigo / gambit / universalmutator) is on PATH and
+    skip_tools is false, it runs the engine and folds any per-mutant verdicts
+    (from a mutation-verdicts.json interchange file) into a mutation score;
+    surviving mutants are concrete test-adequacy gaps. Degrades gracefully with
+    no engine (status "planned"). Writes p5_dynamic_analysis/mutation-results.json.
+    """
+    from audit_core.phases.p5_dynamic_analysis.mutation_testing import (
+        run_mutation_testing,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p5 = o / "p5_dynamic_analysis"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    result = run_mutation_testing(
+        r,
+        scope=scope or None,
+        output_dir=o,
+        skip_tools=skip_tools,
+        max_per_file=max_per_file,
+    )
+    return await _write_and_return(p5 / "mutation-results.json", result, ctx)
+
+
+@mcp.tool()
 async def test_results(
     repo: str,
     output_dir: str | None = None,
@@ -3019,6 +3055,37 @@ async def economic_modeling(
     scope = _upstream(o, "p0_scoping", "scope.json")
     result = run_economic_modeling(r, ep, vf, fp, tm, scope, output_dir=p6)
     return await _write_and_return(p6 / "economic-modeling.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
+async def exploit_chains(
+    repo: str,
+    output_dir: str | None = None,
+    framework: str = "foundry",
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 6.7 — Chained / multi-step exploit construction.
+
+    Constructs ranked multi-step attack chains from validated-findings.json:
+    findings become nodes, edges are shared code tokens or known
+    capability→impact pairs (e.g. access-control → theft), each connected
+    component of size >= 2 is a chain ordered enabler → pivot → extractor, with a
+    combined severity (Critical when it reaches theft/insolvency) and a single
+    multi-step Foundry PoC scaffold per chain. Independent findings never chain.
+    Writes p6_exploit_development/exploit-chains.json (+ chain-poc-scaffolds/).
+    """
+    from audit_core.phases.p6_exploit_development.chained_exploit import (
+        run_chained_exploit,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p6 = o / "p6_exploit_development"
+    validated = _upstream(o, "p6_exploit_development", "validated-findings.json")
+    candidates = _upstream(o, "p6_exploit_development", "exploit-prep.json")
+    result = run_chained_exploit(
+        validated, candidates=candidates or None, output_dir=o, framework=framework,
+    )
+    return await _write_and_return(p6 / "exploit-chains.json", result, ctx)
 
 
 # ── Phase 7 Tools ──────────────────────────────────────────────────────
@@ -3500,7 +3567,9 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "test-prep.json": ("p5_dynamic_analysis", "Test prep: suite results, invariants, scaffolds"),
     "test-workspace.json": ("p5_dynamic_analysis", "Test workspace: fuzz campaigns, mocks"),
     "test-results.json": ("p5_dynamic_analysis", "Test results: run outcomes, violations, coverage"),
+    "mutation-results.json": ("p5_dynamic_analysis", "Mutation testing: plan, survivors, score"),
     "exploit-prep.json": ("p6_exploit_development", "Exploit prep: candidates with economics"),
+    "exploit-chains.json": ("p6_exploit_development", "Chained exploits: ranked multi-step attack chains"),
     "exploit-validation.json": ("p6_exploit_development", "Exploit validation: checklists, incentives"),
     "validated-findings.json": ("p6_exploit_development", "Validated findings: proven/discarded with PoCs and economics"),
     "economic-modeling.json": ("p6_exploit_development", "Economic modeling: profitability, cascade, governance cost, MEV, emission, ERC properties, radCAD"),

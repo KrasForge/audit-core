@@ -1,0 +1,353 @@
+"""Phase 5.10 — mutation testing.
+
+Mutation testing measures *test-suite adequacy*: it seeds small faults
+("mutants") into the contract source, runs the suite against each, and reports
+which mutants **survive** — i.e. bugs the tests would not catch. A surviving
+mutant is a concrete, localised test gap; the mutation score (killed / total
+run) is a single adequacy number.
+
+This pass is offline-first. It always produces the **mutation plan** — the set
+of candidate mutants a proper engine would generate — by a light structural scan
+of the in-scope Solidity, so an auditor sees exactly where the suite must have
+assertions even with no tool installed. When a mutation engine (`vertigo` /
+`vertigo-rs`, `gambit`, or `universalmutator`) is on ``PATH`` and ``skip_tools``
+is false, the pass invokes it and folds any per-mutant verdicts it emits (via a
+``mutation-verdicts.json`` interchange file in the output dir) into a real
+mutation score. Absent an engine, the plan stands on its own and the score is
+left unset.
+
+Mutation operators applied by the static planner:
+
+- ``AOR``          arithmetic-operator replacement (``+``↔``-``, ``*``↔``/``)
+- ``ROR``          relational-operator replacement (``>``↔``<``, ``==``↔``!=``…)
+- ``LOR``          logical-operator replacement (``&&``↔``||``)
+- ``guard-removal``  deletion of a ``require(...)`` / ``assert(...)`` guard
+- ``literal-flip``   boolean-literal flip (``true``↔``false``)
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+from audit_core import runner
+from audit_core.models import (
+    FileMutationSummary,
+    Mutant,
+    MutationResults,
+    MutationSurvivor,
+    TruncatedFile,
+)
+
+PHASE = "mutation-test"
+
+# Engine binary → tool name, in preference order.
+_ENGINES: tuple[tuple[str, str], ...] = (
+    ("vertigo-rs", "vertigo-rs"),
+    ("vertigo", "vertigo"),
+    ("gambit", "gambit"),
+    ("mutate", "universalmutator"),
+)
+
+_OPERATORS = ["AOR", "ROR", "LOR", "guard-removal", "literal-flip"]
+
+# Per-file mutant cap so a large file cannot swamp the plan; the drop count is
+# always reported (never a silent truncation).
+_DEFAULT_MAX_PER_FILE = 40
+
+# ── Static mutation-plan generation ──────────────────────────────────────
+
+# Arithmetic binary operators (spaced, to avoid ++, +=, //, /*, unary -).
+_AOR = {"+": "-", "-": "+", "*": "/", "/": "*"}
+_AOR_RE = re.compile(r"(?<=[\w\)\]])\s([+\-*/])\s(?=[\w\(])")
+
+# Relational operators, longest first so >= is tried before >.
+_ROR = [
+    ("==", "!="),
+    ("!=", "=="),
+    (">=", "<="),
+    ("<=", ">="),
+    (">", "<"),
+    ("<", ">"),
+]
+
+_LOR = {"&&": "||", "||": "&&"}
+
+_GUARD_RE = re.compile(r"^\s*(require|assert)\s*\(")
+_BOOL_RE = re.compile(r"\b(true|false)\b")
+
+# Lines we never mutate: comments, pragmas, imports, blank.
+_SKIP_LINE_RE = re.compile(r"^\s*(//|/\*|\*|pragma\b|import\b|@|$)")
+
+
+def _snippet(line: str) -> str:
+    return line.strip()[:160]
+
+
+def _mutants_for_line(rel: str, lineno: int, line: str) -> list[Mutant]:
+    """Every candidate mutant for one source line (deterministic order)."""
+    out: list[Mutant] = []
+    if _SKIP_LINE_RE.match(line):
+        return out
+    stripped_snip = _snippet(line)
+
+    # guard-removal: drop a whole require/assert guard.
+    if _GUARD_RE.match(line):
+        out.append(Mutant(
+            file=rel, line=lineno, operator="guard-removal",
+            original=stripped_snip, mutated="// <removed>",
+            snippet=stripped_snip,
+        ))
+        # A guard line is not also arithmetic-mutated; return early.
+        return out
+
+    # AOR: first spaced arithmetic operator on the line.
+    m = _AOR_RE.search(line)
+    if m:
+        op = m.group(1)
+        out.append(Mutant(
+            file=rel, line=lineno, operator="AOR",
+            original=op, mutated=_AOR[op], snippet=stripped_snip,
+        ))
+
+    # ROR: first relational operator on the line.
+    for op, rep in _ROR:
+        idx = line.find(op)
+        if idx != -1:
+            # Skip '=' inside '==' being seen as part of assignment etc. is
+            # avoided because ROR list already handles multi-char first.
+            out.append(Mutant(
+                file=rel, line=lineno, operator="ROR",
+                original=op, mutated=rep, snippet=stripped_snip,
+            ))
+            break
+
+    # LOR: first logical operator.
+    for op, rep in _LOR.items():
+        if op in line:
+            out.append(Mutant(
+                file=rel, line=lineno, operator="LOR",
+                original=op, mutated=rep, snippet=stripped_snip,
+            ))
+            break
+
+    # literal-flip: first boolean literal.
+    bm = _BOOL_RE.search(line)
+    if bm:
+        lit = bm.group(1)
+        out.append(Mutant(
+            file=rel, line=lineno, operator="literal-flip",
+            original=lit, mutated="false" if lit == "true" else "true",
+            snippet=stripped_snip,
+        ))
+
+    return out
+
+
+def _in_scope_sol_files(repo: Path, scope: dict | None) -> list[str]:
+    """In-scope .sol files relative to *repo* (skips test/lib/node_modules)."""
+    scope = scope or {}
+    in_scope: list[str] = scope.get("inScope", []) or []
+    out_scope: list[str] = scope.get("outOfScope", []) or []
+    files: list[str] = []
+    for p in repo.rglob("*.sol"):
+        rel = str(p.relative_to(repo))
+        if any(seg in rel for seg in ("test/", "tests/", "lib/", "node_modules/", "mock")):
+            continue
+        if out_scope and any(o in rel for o in out_scope):
+            continue
+        if in_scope and not any(s in rel for s in in_scope):
+            continue
+        files.append(rel)
+    return sorted(files)
+
+
+def _generate_plan(
+    repo: Path, sol_files: list[str], max_per_file: int,
+) -> tuple[list[Mutant], list[TruncatedFile]]:
+    """Generate candidate mutants for every in-scope file, capped per file."""
+    mutants: list[Mutant] = []
+    truncated: list[TruncatedFile] = []
+    counter = 0
+    for rel in sol_files:
+        try:
+            text = (repo / rel).read_text(errors="replace")
+        except OSError:
+            continue
+        file_mutants: list[Mutant] = []
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            file_mutants.extend(_mutants_for_line(rel, lineno, line))
+        generated = len(file_mutants)
+        if generated > max_per_file:
+            truncated.append(TruncatedFile(
+                file=rel, generated=generated, dropped=generated - max_per_file,
+            ))
+            file_mutants = file_mutants[:max_per_file]
+        for mut in file_mutants:
+            counter += 1
+            mut.id = f"M{counter:04d}"
+            mutants.append(mut)
+    return mutants, truncated
+
+
+# ── Engine detection & verdict folding ───────────────────────────────────
+
+
+def _detect_engine() -> tuple[str, bool]:
+    """Return (engine-name, available) for the first engine found on PATH."""
+    for binary, name in _ENGINES:
+        if runner.which(binary):
+            return name, True
+    return "", False
+
+
+def _load_verdicts(output_dir: Path | None) -> dict[str, str]:
+    """Load a ``mutation-verdicts.json`` interchange file, if present.
+
+    Shape: ``[{"id"|"file"+"line", "status": killed|survived|timeout|uncovered}]``.
+    Keyed for lookup by mutant id and by ``file:line`` so an engine adapter can
+    address mutants either way.
+    """
+    if output_dir is None:
+        return {}
+    vpath = output_dir / "p5_dynamic_analysis" / "mutation-verdicts.json"
+    if not vpath.is_file():
+        return {}
+    try:
+        raw = json.loads(vpath.read_text(errors="replace"))
+    except (json.JSONDecodeError, ValueError, OSError):
+        return {}
+    entries = raw.get("verdicts") if isinstance(raw, dict) else raw
+    verdicts: dict[str, str] = {}
+    for e in entries or []:
+        if not isinstance(e, dict):
+            continue
+        status = e.get("status")
+        if status not in ("killed", "survived", "timeout", "uncovered"):
+            continue
+        if e.get("id"):
+            verdicts[str(e["id"])] = status
+        if e.get("file") and e.get("line") is not None:
+            verdicts[f"{e['file']}:{e['line']}"] = status
+    return verdicts
+
+
+def _apply_verdicts(mutants: list[Mutant], verdicts: dict[str, str]) -> int:
+    """Stamp each mutant with its verdict (by id or file:line). Returns the
+    number of mutants that received one."""
+    applied = 0
+    for mut in mutants:
+        status = verdicts.get(mut.id) or verdicts.get(f"{mut.file}:{mut.line}")
+        if status:
+            mut.status = status
+            applied += 1
+    return applied
+
+
+def _summarise(mutants: list[Mutant]) -> tuple[dict[str, int], list[FileMutationSummary]]:
+    """Aggregate verdict counts and a per-file (mutants, survived) breakdown."""
+    counts = {"killed": 0, "survived": 0, "timeout": 0, "uncovered": 0}
+    by_file: dict[str, list[int]] = {}
+    for mut in mutants:
+        if mut.status in counts:
+            counts[mut.status] += 1
+        agg = by_file.setdefault(mut.file, [0, 0])
+        agg[0] += 1
+        if mut.status == "survived":
+            agg[1] += 1
+    summaries = [
+        FileMutationSummary(file=f, mutants=c[0], survived=c[1])
+        for f, c in sorted(by_file.items())
+    ]
+    return counts, summaries
+
+
+def run_mutation_testing(
+    repo: Path,
+    *,
+    scope: dict | None = None,
+    output_dir: Path | None = None,
+    skip_tools: bool = False,
+    max_per_file: int = _DEFAULT_MAX_PER_FILE,
+) -> dict:
+    """Build the mutation plan and, when an engine is available, a score.
+
+    Returns a ``MutationResults`` payload as a dict. Degrades gracefully with no
+    engine (status ``planned``) and never invokes tools when *skip_tools*.
+    """
+    sol_files = _in_scope_sol_files(repo, scope)
+    mutants, truncated = _generate_plan(repo, sol_files, max_per_file)
+
+    engine, available = _detect_engine()
+    tool_invoked = False
+    status = "planned"
+
+    if available and not skip_tools and runner.which("forge"):
+        # Best-effort: let the engine run its campaign; it (or a CI adapter)
+        # drops per-mutant verdicts into mutation-verdicts.json, which we fold
+        # in below. A failure here never aborts the plan.
+        try:
+            runner.run([engine, "run"], cwd=repo, timeout=1800)
+        except Exception:  # noqa: BLE001 — engine failure must not break the plan
+            pass
+        tool_invoked = True
+
+    verdicts = _load_verdicts(output_dir)
+    if verdicts and _apply_verdicts(mutants, verdicts) > 0:
+        status = "run"
+
+    counts, by_file = _summarise(mutants)
+    survivors = [
+        MutationSurvivor(
+            id=m.id, file=m.file, line=m.line, operator=m.operator,
+            snippet=m.snippet,
+            reason="mutant not caught by the suite (test-adequacy gap)",
+        )
+        for m in mutants if m.status == "survived"
+    ]
+
+    scored = counts["killed"] + counts["survived"]
+    score: float | None = (
+        round(counts["killed"] / scored, 4) if status == "run" and scored else None
+    )
+
+    if status == "run":
+        notes = (
+            f"{engine} run over {len(sol_files)} file(s): "
+            f"{counts['killed']} killed, {counts['survived']} survived"
+            + (f", mutation score {score:.1%}" if score is not None else "")
+        )
+    elif available:
+        notes = (
+            f"{engine} available but no verdicts produced; showing the static "
+            f"mutation plan ({len(mutants)} candidate mutants). Drop per-mutant "
+            f"verdicts in p5_dynamic_analysis/mutation-verdicts.json to score."
+        )
+    else:
+        notes = (
+            f"no mutation engine on PATH; static mutation plan only "
+            f"({len(mutants)} candidate mutants across {len(sol_files)} file(s)). "
+            f"Install vertigo / gambit / universalmutator to score the suite."
+        )
+
+    result = MutationResults(
+        engine=engine,
+        engineAvailable=available,
+        toolInvoked=tool_invoked,
+        status=status,
+        filesAnalyzed=len(sol_files),
+        operators=list(_OPERATORS),
+        totalMutants=len(mutants),
+        killed=counts["killed"],
+        survived=counts["survived"],
+        timeout=counts["timeout"],
+        uncovered=counts["uncovered"],
+        mutationScore=score,
+        mutants=mutants,
+        survivors=survivors,
+        byFile=by_file,
+        truncatedFiles=truncated,
+        notes=notes,
+    )
+    return result.to_dict()

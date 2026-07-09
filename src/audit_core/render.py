@@ -1703,6 +1703,53 @@ def _render_test_results(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_mutation_results(d: dict) -> str:
+    parts: list[str] = [_h1("Mutation Testing")]
+
+    status = d.get("status", "planned")
+    engine = d.get("engine") or "none"
+    score = d.get("mutationScore")
+    score_str = f"{score:.1%}" if isinstance(score, (int, float)) else "—"
+    parts.append(
+        f"**Status:** {status} | **Engine:** {engine} | "
+        f"**Files:** {d.get('filesAnalyzed', 0)} | "
+        f"**Mutants:** {d.get('totalMutants', 0)} | "
+        f"**Killed:** {d.get('killed', 0)} | **Survived:** {d.get('survived', 0)} | "
+        f"**Score:** {score_str}"
+    )
+
+    survivors = d.get("survivors", [])
+    if survivors:
+        parts.append(_h2(f"Surviving Mutants ({len(survivors)}) — test-adequacy gaps"))
+        parts.append(_table(
+            ["ID", "File", "Line", "Operator", "Snippet"],
+            [[s.get("id", ""), s.get("file", ""), str(s.get("line", "")),
+              s.get("operator", ""), _code(s.get("snippet", ""))]
+             for s in survivors],
+        ))
+
+    by_file = d.get("byFile", [])
+    if by_file:
+        parts.append(_h2("Mutants by File"))
+        parts.append(_table(
+            ["File", "Mutants", "Survived"],
+            [[b.get("file", ""), str(b.get("mutants", 0)), str(b.get("survived", 0))]
+             for b in by_file],
+        ))
+
+    truncated = d.get("truncatedFiles", [])
+    if truncated:
+        parts.append(_h2("Truncated Files (per-file cap reached)"))
+        parts.append(_table(
+            ["File", "Generated", "Dropped"],
+            [[t.get("file", ""), str(t.get("generated", 0)), str(t.get("dropped", 0))]
+             for t in truncated],
+        ))
+
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
 # ---------------------------------------------------------------------------
 # Phase 6
 # ---------------------------------------------------------------------------
@@ -2452,6 +2499,34 @@ def _render_economic_modeling(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_exploit_chains(d: dict) -> str:
+    chains = d.get("chains", [])
+    parts: list[str] = [_h1("Chained / Multi-step Exploits")]
+    parts.append(f"**Chains constructed:** {len(chains)}")
+
+    for chain in chains:
+        parts.append(_h2(
+            f"{chain.get('id', '')} — {chain.get('title', '')} "
+            f"[{chain.get('combinedSeverity', '')}]"
+        ))
+        if chain.get("combinedImpact"):
+            parts.append(f"**Combined impact:** {chain['combinedImpact']}")
+        if chain.get("rationale"):
+            parts.append(f"_{chain['rationale']}_")
+        steps = chain.get("steps", [])
+        parts.append(_table(
+            ["#", "Role", "Finding", "Classification", "Precondition", "Postcondition"],
+            [[str(s.get("order", "")), s.get("role", ""), s.get("findingId", ""),
+              s.get("classification", ""), s.get("precondition", ""),
+              s.get("postcondition", "")] for s in steps],
+        ))
+        if chain.get("pocScaffoldPath"):
+            parts.append(f"**PoC scaffold:** `{chain['pocScaffoldPath']}`")
+
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
 # ---------------------------------------------------------------------------
 # Renderer registry
 # ---------------------------------------------------------------------------
@@ -2589,11 +2664,13 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "test-prep.json": _render_test_prep,
     "test-workspace.json": _render_test_workspace,
     "test-results.json": _render_test_results,
+    "mutation-results.json": _render_mutation_results,
     # Phase 6
     "exploit-prep.json": _render_exploit_prep,
     "exploit-validation.json": _render_exploit_validation,
     "validated-findings.json": _render_validated_findings,
     "economic-modeling.json": _render_economic_modeling,
+    "exploit-chains.json": _render_exploit_chains,
     # Phase 7
     "severity-prep.json": _render_severity_prep,
     "severity-calibration.json": _render_severity_calibration,

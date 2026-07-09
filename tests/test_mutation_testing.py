@@ -1,0 +1,252 @@
+"""Tests for the Phase 5.10 mutation-testing pass."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+from audit_core.phases.p5_dynamic_analysis import mutation_testing as mt
+from audit_core.phases.p5_dynamic_analysis.mutation_testing import (
+    _apply_verdicts,
+    _load_verdicts,
+    run_mutation_testing,
+)
+from audit_core.render import render
+
+_CONTRACT = """\
+pragma solidity ^0.8.0;
+
+contract C {
+    function f(uint a, uint b) public pure returns (uint) {
+        require(a > 0);
+        uint c = a + b;
+        bool ok = a == b;
+        bool z = ok && true;
+        if (a >= b) { return c; }
+        return c;
+    }
+}
+"""
+
+
+def _repo(tmp_path: Path, rel: str = "src/C.sol", body: str = _CONTRACT) -> Path:
+    p = tmp_path / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(body)
+    return tmp_path
+
+
+def _no_tools(monkeypatch) -> None:
+    monkeypatch.setattr(mt.runner, "which", lambda name: False)
+
+
+# ── static plan generation ───────────────────────────────────────────────
+
+
+def test_plan_generates_each_operator(tmp_path, monkeypatch):
+    _no_tools(monkeypatch)
+    repo = _repo(tmp_path)
+    res = run_mutation_testing(repo, skip_tools=True)
+
+    assert res["status"] == "planned"
+    assert res["engineAvailable"] is False
+    assert res["mutationScore"] is None
+    ops = {m["operator"] for m in res["mutants"]}
+    assert ops == {"AOR", "ROR", "LOR", "guard-removal", "literal-flip"}
+    assert res["totalMutants"] == 6
+    assert res["filesAnalyzed"] == 1
+
+
+def test_guard_line_yields_only_guard_removal(tmp_path, monkeypatch):
+    _no_tools(monkeypatch)
+    repo = _repo(tmp_path, body=(
+        "contract C {\n"
+        "    function f(uint a) public pure {\n"
+        "        require(a > 0);\n"
+        "    }\n}\n"
+    ))
+    res = run_mutation_testing(repo, skip_tools=True)
+    # The `a > 0` inside the guard must not also produce a ROR mutant.
+    assert [m["operator"] for m in res["mutants"]] == ["guard-removal"]
+
+
+def test_aor_swaps_operator(tmp_path, monkeypatch):
+    _no_tools(monkeypatch)
+    repo = _repo(tmp_path, body=(
+        "contract C {\n"
+        "    function f(uint a, uint b) public pure returns (uint) {\n"
+        "        return a + b;\n"
+        "    }\n}\n"
+    ))
+    res = run_mutation_testing(repo, skip_tools=True)
+    aor = [m for m in res["mutants"] if m["operator"] == "AOR"]
+    assert aor and aor[0]["original"] == "+" and aor[0]["mutated"] == "-"
+
+
+def test_skips_out_of_source_dirs(tmp_path, monkeypatch):
+    _no_tools(monkeypatch)
+    _repo(tmp_path, rel="src/C.sol")
+    _repo(tmp_path, rel="test/CTest.sol")
+    _repo(tmp_path, rel="lib/Dep.sol")
+    res = run_mutation_testing(tmp_path, skip_tools=True)
+    assert res["filesAnalyzed"] == 1  # only src/C.sol
+
+
+def test_scope_filter_applies(tmp_path, monkeypatch):
+    _no_tools(monkeypatch)
+    _repo(tmp_path, rel="src/A.sol")
+    _repo(tmp_path, rel="src/B.sol")
+    res = run_mutation_testing(
+        tmp_path, scope={"inScope": ["src/A.sol"]}, skip_tools=True,
+    )
+    assert res["filesAnalyzed"] == 1
+    assert all(m["file"] == "src/A.sol" for m in res["mutants"])
+
+
+def test_per_file_cap_reports_truncation(tmp_path, monkeypatch):
+    _no_tools(monkeypatch)
+    lines = "\n".join(f"        uint x{i} = a + b;" for i in range(6))
+    body = (
+        "contract C {\n"
+        "    function f(uint a, uint b) public pure {\n"
+        f"{lines}\n"
+        "    }\n}\n"
+    )
+    repo = _repo(tmp_path, body=body)
+    res = run_mutation_testing(repo, skip_tools=True, max_per_file=3)
+    assert res["totalMutants"] == 3
+    assert res["truncatedFiles"] == [
+        {"file": "src/C.sol", "generated": 6, "dropped": 3}
+    ]
+
+
+def test_mutant_ids_are_unique_and_stable(tmp_path, monkeypatch):
+    _no_tools(monkeypatch)
+    repo = _repo(tmp_path)
+    ids = [m["id"] for m in run_mutation_testing(repo, skip_tools=True)["mutants"]]
+    assert ids == sorted(set(ids))
+    assert ids[0] == "M0001"
+
+
+# ── verdict folding ──────────────────────────────────────────────────────
+
+
+def test_apply_verdicts_by_id_and_location():
+    from audit_core.models import Mutant
+
+    muts = [
+        Mutant(id="M0001", file="src/C.sol", line=5),
+        Mutant(id="M0002", file="src/C.sol", line=6),
+    ]
+    applied = _apply_verdicts(muts, {"M0001": "killed", "src/C.sol:6": "survived"})
+    assert applied == 2
+    assert muts[0].status == "killed"
+    assert muts[1].status == "survived"
+
+
+def test_load_verdicts_reads_interchange_file(tmp_path):
+    p5 = tmp_path / "p5_dynamic_analysis"
+    p5.mkdir(parents=True)
+    (p5 / "mutation-verdicts.json").write_text(json.dumps({
+        "verdicts": [
+            {"id": "M0001", "status": "killed"},
+            {"file": "src/C.sol", "line": 6, "status": "survived"},
+            {"id": "M0003", "status": "bogus"},  # invalid status dropped
+        ]
+    }))
+    v = _load_verdicts(tmp_path)
+    assert v["M0001"] == "killed"
+    assert v["src/C.sol:6"] == "survived"
+    assert "M0003" not in v
+
+
+def test_run_folds_verdicts_into_score(tmp_path, monkeypatch):
+    repo = _repo(tmp_path)
+    out = repo  # output dir == repo root for the test
+    # engine + forge "present"; the engine subprocess is a no-op.
+    monkeypatch.setattr(mt.runner, "which", lambda name: True)
+    monkeypatch.setattr(mt.runner, "run", lambda *a, **k: None)
+
+    # Pre-seed verdicts for the first three generated mutant ids.
+    p5 = out / "p5_dynamic_analysis"
+    p5.mkdir(parents=True)
+    (p5 / "mutation-verdicts.json").write_text(json.dumps({
+        "verdicts": [
+            {"id": "M0001", "status": "killed"},
+            {"id": "M0002", "status": "killed"},
+            {"id": "M0003", "status": "survived"},
+        ]
+    }))
+
+    res = run_mutation_testing(repo, output_dir=out, skip_tools=False)
+    assert res["status"] == "run"
+    assert res["toolInvoked"] is True
+    assert res["killed"] == 2 and res["survived"] == 1
+    assert res["mutationScore"] == 0.6667
+    assert len(res["survivors"]) == 1
+    assert res["survivors"][0]["id"] == "M0003"
+
+
+def test_skip_tools_never_invokes_engine(tmp_path, monkeypatch):
+    repo = _repo(tmp_path)
+    calls: list = []
+    monkeypatch.setattr(mt.runner, "which", lambda name: True)
+    monkeypatch.setattr(mt.runner, "run", lambda *a, **k: calls.append(a))
+    res = run_mutation_testing(repo, skip_tools=True)
+    assert calls == []
+    assert res["toolInvoked"] is False
+
+
+# ── render ───────────────────────────────────────────────────────────────
+
+
+def test_render_markdown(tmp_path, monkeypatch):
+    _no_tools(monkeypatch)
+    res = run_mutation_testing(_repo(tmp_path), skip_tools=True)
+    md = render("mutation-results.json", res)
+    assert "# Mutation Testing" in md
+    assert "Mutants by File" in md
+
+
+# ── CLI wiring ───────────────────────────────────────────────────────────
+
+
+def test_cli_mutation_test(tmp_path, monkeypatch, capsys):
+    from audit_core.cli import main
+
+    repo = _repo(tmp_path)
+    out = tmp_path / "out"
+    monkeypatch.setattr(mt.runner, "which", lambda name: False)
+    monkeypatch.setattr(
+        sys, "argv",
+        ["audit-core", "mutation-test", str(repo), "--output-dir", str(out),
+         "--skip-tools", "--markdown"],
+    )
+    main()
+    artefact = out / "p5_dynamic_analysis" / "mutation-results.json"
+    assert artefact.is_file()
+    data = json.loads(artefact.read_text())
+    assert data["totalMutants"] == 6
+    assert (out / "p5_dynamic_analysis" / "mutation-results.md").is_file()
+
+
+# ── validate ─────────────────────────────────────────────────────────────
+
+
+def test_artefact_passes_validate(tmp_path, monkeypatch):
+    from audit_core.validate import validate_audit_output
+
+    _no_tools(monkeypatch)
+    out = tmp_path / "out"
+    p5 = out / "p5_dynamic_analysis"
+    p5.mkdir(parents=True)
+    res = run_mutation_testing(_repo(tmp_path), skip_tools=True)
+    (p5 / "mutation-results.json").write_text(json.dumps(res, indent=2))
+
+    report = validate_audit_output(out)
+    bad = [
+        i for i in report["issues"]
+        if i["artefact"].endswith("mutation-results.json") and i["severity"] == "error"
+    ]
+    assert bad == []
