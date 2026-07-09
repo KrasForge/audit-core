@@ -3329,6 +3329,42 @@ async def report_write(
     return await _write_and_return(p8 / "report.json", result.to_dict(), ctx)
 
 
+@mcp.tool()
+async def disclosure(
+    repo: str,
+    output_dir: str | None = None,
+    report_date: str = "",
+    today: str = "",
+    vendor_ack_days: int = 3,
+    fix_days: int = 30,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 8.6 — Disclosure & embargo plan.
+
+    Builds a responsible-disclosure plan from triaged-findings.json and the
+    engagement's disclosure terms: per-finding embargo windows (scaled by
+    severity, or from the engagement's embargoDays), a coordinated-disclosure
+    timeline (report → vendor-ack → fix-deployed → public-release), the parties
+    to notify, and a public-release gate that stays CLOSED until the embargo
+    elapses. Dates are inputs (report_date, today), so the plan is deterministic.
+    Writes p8_reporting/disclosure.json.
+    """
+    from audit_core.phases.p8_reporting.disclosure_embargo import (
+        run_disclosure_embargo,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p8 = o / "p8_reporting"
+    triaged = _upstream(o, "p7_severity_triage", "triaged-findings.json")
+    terms = _upstream(o, "p0_scoping", "engagement-terms.json")
+    result = run_disclosure_embargo(
+        triaged or None, terms or None,
+        report_date=report_date, today=today,
+        vendor_ack_days=vendor_ack_days, fix_days=fix_days,
+    )
+    return await _write_and_return(p8 / "disclosure.json", result, ctx)
+
+
 # ── Phase 9 Tool ───────────────────────────────────────────────────────
 
 
@@ -3644,6 +3680,7 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "report-prep.json": ("p8_reporting", "Report prep: finding IDs, write-ups, template"),
     "report-validation.json": ("p8_reporting", "Report validation: hardening, completeness, compliance, disputes"),
     "report.json": ("p8_reporting", "Report: final audit report with executive summary and findings"),
+    "disclosure.json": ("p8_reporting", "Disclosure & embargo: timeline, per-finding embargo, public-release gate"),
     "remediation.json": ("p9_remediation", "Remediation: fixes, deployment, readiness, knowledge, statuses, sign-off"),
     "remediation-review.json": ("p9_remediation", "Remediation review: fix-diff classification, regression risk, incomplete fixes"),
     "monitoring.json": ("p10_monitoring", "Monitoring: alert monitors, incident response, continuous re-audit, bug bounty, scaffolds"),

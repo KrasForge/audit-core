@@ -49,6 +49,7 @@ class TestRegistry:
             "economic-modeling.json", "exploit-chains.json",
             "severity-prep.json", "severity-calibration.json", "triaged-findings.json",
             "report-prep.json", "report-validation.json", "report.json",
+            "disclosure.json",
             "remediation.json",
         }
         assert set(_RENDERERS.keys()) == expected

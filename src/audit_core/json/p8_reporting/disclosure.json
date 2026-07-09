@@ -1,0 +1,26 @@
+{
+  "policy": "coordinated | immediate | embargoed",
+  "reportDate": "",
+  "parties": [],
+  "timeline": [
+    {
+      "day": 0,
+      "date": "",
+      "milestone": "report-delivered | vendor-ack | fix-deployed | public-release",
+      "party": "",
+      "note": ""
+    }
+  ],
+  "embargoes": [
+    {
+      "findingId": "",
+      "severity": "",
+      "embargoDays": 0,
+      "publicOn": ""
+    }
+  ],
+  "maxEmbargoDays": 0,
+  "readyForPublic": false,
+  "gateRationale": "",
+  "notes": ""
+}

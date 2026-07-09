@@ -2068,6 +2068,43 @@ def _render_report_validation(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_disclosure(d: dict) -> str:
+    parts: list[str] = [_h1("Disclosure & Embargo Plan")]
+    gate = "OPEN ✓" if d.get("readyForPublic") else "CLOSED ✗"
+    parts.append(
+        f"**Policy:** {d.get('policy', '')} | "
+        f"**Report date:** {d.get('reportDate') or '—'} | "
+        f"**Max embargo:** {d.get('maxEmbargoDays', 0)}d | "
+        f"**Public release:** {gate}"
+    )
+    if d.get("gateRationale"):
+        parts.append(f"_{d['gateRationale']}_")
+    if d.get("parties"):
+        parts.append(f"**Parties:** {', '.join(d['parties'])}")
+
+    timeline = d.get("timeline", [])
+    if timeline:
+        parts.append(_h2("Coordinated-disclosure timeline"))
+        parts.append(_table(
+            ["Day", "Date", "Milestone", "Party", "Note"],
+            [[str(t.get("day", "")), t.get("date", ""), t.get("milestone", ""),
+              t.get("party", ""), t.get("note", "")] for t in timeline],
+        ))
+
+    embargoes = d.get("embargoes", [])
+    if embargoes:
+        parts.append(_h2(f"Per-finding embargo ({len(embargoes)})"))
+        parts.append(_table(
+            ["Finding", "Severity", "Embargo (days)", "Public on"],
+            [[e.get("findingId", ""), e.get("severity", ""),
+              str(e.get("embargoDays", "")), e.get("publicOn", "")]
+             for e in embargoes],
+        ))
+
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
 def _render_report(d: dict) -> str:
     parts: list[str] = [_h1("Audit Report")]
 
@@ -2739,6 +2776,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "report-prep.json": _render_report_prep,
     "report-validation.json": _render_report_validation,
     "report.json": _render_report,
+    "disclosure.json": _render_disclosure,
     # Phase 9
     "remediation.json": _render_remediation,
 }

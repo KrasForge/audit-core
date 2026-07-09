@@ -3894,6 +3894,41 @@ def _cmd_report_validation(args: argparse.Namespace) -> None:
     _emit(rv_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
+def _cmd_disclosure(args: argparse.Namespace) -> None:
+    from audit_core.phases.p8_reporting.disclosure_embargo import (
+        run_disclosure_embargo,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p0_dir = output_dir / "p0_scoping"
+    p7_dir = output_dir / "p7_severity_triage"
+    p8_dir = output_dir / "p8_reporting"
+
+    triaged = _load_json(
+        args.triaged_findings, p7_dir / "triaged-findings.json",
+        None, "triaged-findings.json",
+    )
+    terms = _load_json(
+        args.engagement_terms, p0_dir / "engagement-terms.json",
+        None, "engagement-terms.json",
+    )
+    result = run_disclosure_embargo(
+        triaged or None,
+        terms or None,
+        report_date=args.report_date or "",
+        today=args.today or "",
+        vendor_ack_days=args.vendor_ack_days,
+        fix_days=args.fix_days,
+    )
+
+    out_path = p8_dir / "disclosure.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(out_path, result, markdown=getattr(args, "markdown", False))
+
+
 def _cmd_report_write(args: argparse.Namespace) -> None:
     from audit_core.phases.p8_reporting.manual_report_writing import (
         run_manual_report_writing,
@@ -6683,6 +6718,40 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_rw.set_defaults(func=_cmd_report_write)
+
+    # ── 8.6 disclosure ───────────────────────────────────────────────
+    p_disc = sub.add_parser(
+        "disclosure",
+        aliases=["disc"],
+        help="Phase 8.6 — disclosure & embargo plan → disclosure.json",
+    )
+    p_disc.add_argument("repo", type=Path, help="Path to the target repository")
+    p_disc.add_argument("--triaged-findings", type=Path, default=None, dest="triaged_findings")
+    p_disc.add_argument("--engagement-terms", type=Path, default=None, dest="engagement_terms")
+    p_disc.add_argument(
+        "--report-date", type=str, default=None, dest="report_date",
+        help="ISO date the report is delivered (day 0); enables absolute dates",
+    )
+    p_disc.add_argument(
+        "--today", type=str, default=None,
+        help="ISO date to evaluate the public-release gate against",
+    )
+    p_disc.add_argument(
+        "--vendor-ack-days", type=int, default=3, dest="vendor_ack_days",
+        help="Days from delivery to vendor acknowledgement (default: 3)",
+    )
+    p_disc.add_argument(
+        "--fix-days", type=int, default=30, dest="fix_days",
+        help="Days from delivery to fix deployment (default: 30)",
+    )
+    p_disc.add_argument(
+        "--markdown", action="store_true", help="Also write a Markdown sibling",
+    )
+    p_disc.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_disc.set_defaults(func=_cmd_disclosure)
 
     # ── 4A review-prep ───────────────────────────────────────────────
     p_rwp = sub.add_parser(

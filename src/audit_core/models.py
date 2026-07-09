@@ -3150,6 +3150,42 @@ class UntestedInvariants:
         return asdict(self)
 
 
+# ── Phase 8.6 — Disclosure & Embargo ─────────────────────────────────────
+
+
+@dataclass
+class DisclosureTimelineEntry:
+    day: int = 0             # relative day offset from report delivery (day 0)
+    date: str = ""           # ISO date if a report date was supplied
+    milestone: str = ""      # report-delivered | vendor-ack | fix-deployed | public-release
+    party: str = ""
+    note: str = ""
+
+
+@dataclass
+class FindingEmbargo:
+    findingId: str = ""
+    severity: str = ""
+    embargoDays: int = 0
+    publicOn: str = ""       # ISO date if a report date was supplied
+
+
+@dataclass
+class DisclosurePlan:
+    policy: str = "coordinated"      # coordinated | immediate | embargoed
+    reportDate: str = ""
+    parties: list[str] = field(default_factory=list)
+    timeline: list[DisclosureTimelineEntry] = field(default_factory=list)
+    embargoes: list[FindingEmbargo] = field(default_factory=list)
+    maxEmbargoDays: int = 0
+    readyForPublic: bool = False
+    gateRationale: str = ""
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
 # ── Phase 9A — Automated Remediation Prep ────────────────────────────────
 
 

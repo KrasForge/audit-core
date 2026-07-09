@@ -65,7 +65,8 @@ audit-output/
 │                           validated-findings.json, exploit-chains.json
 ├── p7_severity_triage/  severity-prep.json, severity-calibration.json,
 │                        triaged-findings.json
-├── p8_reporting/        report-prep.json, report-validation.json, report.json
+├── p8_reporting/        report-prep.json, report-validation.json, report.json,
+│                        disclosure.json
 ├── p9_remediation/      remediation.json
 └── p10_monitoring/      monitoring.json
 ```
