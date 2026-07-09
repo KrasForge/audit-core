@@ -13,6 +13,7 @@ Runs four unattended modules:
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from pathlib import Path
 
 from audit_core.models import (
@@ -424,7 +425,7 @@ def _rubric_private(sev: str, ctx: dict) -> tuple[str, list[str]]:
 
 
 # Per-platform rule table. Each entry: (severity, ctx) → (severity, rules).
-PLATFORM_RULES: dict[str, object] = {
+PLATFORM_RULES: dict[str, Callable[[str, dict], tuple[str, list[str]]]] = {
     "code4rena": _rubric_code4rena,
     "cantina": _rubric_cantina,
     "codehawks": _rubric_codehawks,

@@ -39,11 +39,11 @@ class UnvalidatedRemainingAccounts:
         findings: list[Finding] = []
         for sf in ctx.sources:
             text = sf.text
-            if not (_ITER.search(text) and _CPI.search(text)):
+            m = _ITER.search(text)
+            if m is None or not _CPI.search(text):
                 continue
             if _VALIDATION.search(text):
                 continue
-            m = _ITER.search(text)
             findings.append(Finding(
                 detector=self.id,
                 category=self.category,
