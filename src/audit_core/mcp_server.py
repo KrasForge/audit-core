@@ -2659,6 +2659,40 @@ async def certora_prep(
 
 
 @mcp.tool()
+async def scribble_arm(
+    repo: str,
+    output_dir: str | None = None,
+    target: str | None = None,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 5B — Derive Scribble annotations and run scribble --arm.
+
+    Derives contract-level #invariant, #if_succeeds and #if_updated annotations
+    from the discovered invariants, writes an annotated copy of the busiest
+    in-scope contract under scribble/, then runs scribble --arm to produce the
+    instrumented contract the existing Foundry/Echidna harness can run against.
+    Folds the arm's testRun and an instrumentation note into test-results.json.
+    Degrades gracefully (available: false) when scribble is absent or skip_tools
+    is set; the annotated source is still written.
+    """
+    from audit_core.phases.p5_dynamic_analysis.scribble_instrument import (
+        fold_into_test_results,
+        run_scribble,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p5 = o / "p5_dynamic_analysis"
+    inv = _upstream(o, "p2_threat_modeling", "invariants.json")
+    result = run_scribble(
+        r, invariants_data=inv or None, target_name=target, skip_tools=skip_tools,
+    )
+    existing_tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
+    tr = fold_into_test_results(existing_tr or None, result)
+    return await _write_and_return(p5 / "test-results.json", tr, ctx)
+
+
+@mcp.tool()
 async def test_results(
     repo: str,
     output_dir: str | None = None,
