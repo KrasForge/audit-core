@@ -30,9 +30,10 @@ class TokenCompatibility:
     def run(self, ctx: DetectorContext) -> list[Finding]:
         findings: list[Finding] = []
         for fn in _common.function_spans(ctx):
-            if not _HARDCODED.search(fn.body):
+            code = "\n".join(_common.strip_literals(ln) for ln in fn.body.splitlines())
+            if not _HARDCODED.search(code):
                 continue
-            if _DYNAMIC_DECIMALS.search(fn.body):
+            if _DYNAMIC_DECIMALS.search(code):
                 continue
             findings.append(Finding(
                 detector=self.id,

@@ -23,6 +23,25 @@ def contracts(ctx: DetectorContext) -> list[source.CairoContract]:
     return cache["contracts"]
 
 
+_STRING_LITERAL = re.compile(r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'")
+
+
+def strip_literals(line: str) -> str:
+    """Blank string / short-string-literal contents and drop a trailing ``//``.
+
+    A line-scanning detector that looks for an amount-like word plus a ``/``
+    division / narrow cast / hardcoded decimal must not treat the prose inside a
+    Cairo string (``"..."``) or short-string (``'ETH/USD'``) literal, or a
+    trailing comment, as code. Real code never lives inside a literal, so
+    blanking the contents is safe; callers still report the original line.
+    """
+    line = _STRING_LITERAL.sub("''", line)
+    idx = line.find("//")
+    if idx != -1:
+        line = line[:idx]
+    return line
+
+
 def clear_cache(ctx: DetectorContext) -> None:
     ctx._parse_cache.clear()
 

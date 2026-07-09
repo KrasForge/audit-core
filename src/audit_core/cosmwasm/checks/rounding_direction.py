@@ -34,11 +34,12 @@ class RoundingDirection:
         findings: list[Finding] = []
         for sf in ctx.sources:
             for name, body, line in _common.iter_functions(sf.text):
-                if not _CONTEXT.search(name) and not _CONTEXT.search(body):
+                code = "\n".join(_common.strip_literals(ln) for ln in body.splitlines())
+                if not _CONTEXT.search(name) and not _CONTEXT.search(code):
                     continue
-                if not _DIVIDE.search(body):
+                if not _DIVIDE.search(code):
                     continue
-                if _ROUND.search(body):
+                if _ROUND.search(code):
                     continue
                 findings.append(Finding(
                     detector=self.id,

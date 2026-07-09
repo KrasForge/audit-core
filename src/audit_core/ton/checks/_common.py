@@ -55,6 +55,25 @@ AMOUNT_HINT = re.compile(
     re.IGNORECASE,
 )
 
+_STRING_LITERAL = re.compile(r'"(?:\\.|[^"\\])*"')
+
+
+def strip_literals(line: str) -> str:
+    """Blank string-literal contents and drop any trailing ``//``/``;;`` comment.
+
+    A line-scanning detector that looks for an amount-like word plus an
+    arithmetic operator / ``/`` / narrow width / hardcoded decimal must not treat
+    the prose inside a string literal or a trailing comment as code: a panic
+    message ("must be non-negative") or an oracle pair id ("ETH/USD") is not
+    arithmetic. Real code never lives inside a string, so blanking the contents
+    is safe; callers still report the original line/context.
+    """
+    line = _STRING_LITERAL.sub('""', line)
+    cuts = [idx for idx in (line.find("//"), line.find(";;")) if idx != -1]
+    if cuts:
+        line = line[: min(cuts)]
+    return line
+
 
 def functions(ctx: DetectorContext) -> list[source.TonFn]:
     cache = ctx._parse_cache

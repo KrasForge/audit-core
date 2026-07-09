@@ -34,9 +34,10 @@ class TokenCompatibility:
                 line = raw.strip()
                 if line.startswith(("//", ";;")):
                     continue
-                if _DYNAMIC.search(line):
+                code = _common.strip_literals(line)
+                if _DYNAMIC.search(code):
                     continue
-                if not _HARDCODED.search(line):
+                if not _HARDCODED.search(code):
                     continue
                 findings.append(Finding(
                     detector=self.id,

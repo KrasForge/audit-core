@@ -37,9 +37,10 @@ class RoundingDirection:
             for m, body in _common.iter_functions(sf.text):
                 if not _CONV_NAME.search(m.group("name")):
                     continue
-                if _ROUNDED.search(body):
+                code = "\n".join(_common.strip_literals(ln) for ln in body.splitlines())
+                if _ROUNDED.search(code):
                     continue
-                if not _BARE_DIV.search(body):
+                if not _BARE_DIV.search(code):
                     continue
                 findings.append(Finding(
                     detector=self.id,

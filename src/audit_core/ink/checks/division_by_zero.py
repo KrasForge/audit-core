@@ -50,10 +50,11 @@ class DivisionByZero:
                     stripped = raw.strip()
                     if stripped.startswith("//"):
                         continue
-                    dm = _DIVISION.search(stripped)
+                    code = _common.strip_literals(stripped)
+                    dm = _DIVISION.search(code)
                     if not dm:
                         continue
-                    if not _AMOUNT_HINT.search(stripped):
+                    if not _AMOUNT_HINT.search(code):
                         continue
                     denom = dm.group("denom")
                     if denom.isupper():

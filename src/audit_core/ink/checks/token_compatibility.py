@@ -34,7 +34,8 @@ class TokenCompatibility:
             for m in _common.MESSAGE_FN.finditer(text):
                 brace = m.end() - 1
                 body = text[brace + 1:_common.body_end(text, brace)]
-                if not _HARDCODED.search(body) or _DYNAMIC.search(body):
+                code = "\n".join(_common.strip_literals(ln) for ln in body.splitlines())
+                if not _HARDCODED.search(code) or _DYNAMIC.search(code):
                     continue
                 findings.append(Finding(
                     detector=self.id,

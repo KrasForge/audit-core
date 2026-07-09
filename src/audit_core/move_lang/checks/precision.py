@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 
+from audit_core.move_lang.checks import _common
 from audit_core.move_lang.detectors import DetectorContext, register
 from audit_core.move_lang.findings import Finding
 
@@ -31,9 +32,10 @@ class PrecisionLoss:
                 stripped = line.strip()
                 if stripped.startswith("//"):
                     continue
-                if "u128" in line or "u256" in line:
+                code = _common.strip_literals(line)
+                if "u128" in code or "u256" in code:
                     continue  # already widened
-                if _MUL_DIV.search(line):
+                if _MUL_DIV.search(code):
                     findings.append(Finding(
                         detector=self.id,
                         category=self.category,

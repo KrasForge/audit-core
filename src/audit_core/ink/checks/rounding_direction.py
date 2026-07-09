@@ -32,7 +32,8 @@ class RoundingDirection:
             for m in _common.MESSAGE_FN.finditer(text):
                 brace = m.end() - 1
                 body = text[brace + 1:_common.body_end(text, brace)]
-                if not _DIV.search(body) or _CEIL.search(body):
+                code = "\n".join(_common.strip_literals(ln) for ln in body.splitlines())
+                if not _DIV.search(code) or _CEIL.search(code):
                     continue
                 findings.append(Finding(
                     detector=self.id,

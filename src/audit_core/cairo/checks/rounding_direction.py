@@ -32,11 +32,12 @@ class RoundingDirection:
     def run(self, ctx: DetectorContext) -> list[Finding]:
         findings: list[Finding] = []
         for fn in _common.function_spans(ctx):
-            if not _MULDIV.search(fn.body):
+            code = "\n".join(_common.strip_literals(ln) for ln in fn.body.splitlines())
+            if not _MULDIV.search(code):
                 continue
-            if not (_CONTEXT.search(fn.body) or _CONTEXT.search(fn.name)):
+            if not (_CONTEXT.search(code) or _CONTEXT.search(fn.name)):
                 continue
-            if _EXPLICIT_ROUND.search(fn.body):
+            if _EXPLICIT_ROUND.search(code):
                 continue
             findings.append(Finding(
                 detector=self.id,

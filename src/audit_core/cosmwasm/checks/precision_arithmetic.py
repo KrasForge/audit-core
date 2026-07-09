@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 
+from audit_core.cosmwasm.checks import _common
 from audit_core.cosmwasm.detectors import DetectorContext, register
 from audit_core.cosmwasm.findings import Finding
 
@@ -28,9 +29,10 @@ class PrecisionArithmetic:
         findings: list[Finding] = []
         for sf in ctx.sources:
             for i, raw in enumerate(sf.text.splitlines(), start=1):
-                if not _CAST.search(raw):
+                code = _common.strip_literals(raw)
+                if not _CAST.search(code):
                     continue
-                if _CHECKED.search(raw):
+                if _CHECKED.search(code):
                     continue
                 findings.append(Finding(
                     detector=self.id,

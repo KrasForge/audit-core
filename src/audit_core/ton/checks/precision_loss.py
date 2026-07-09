@@ -54,12 +54,13 @@ class PrecisionLoss:
             for i, raw in enumerate(sf.text.splitlines(), start=1):
                 if _is_noise(raw):
                     continue
-                if _COINS_HINT.search(raw):
+                code = _common.strip_literals(raw)
+                if _COINS_HINT.search(code):
                     continue
-                if not _common.AMOUNT_HINT.search(raw):
+                if not _common.AMOUNT_HINT.search(code):
                     continue
 
-                m = _FUNC_NARROW_STORE.search(raw)
+                m = _FUNC_NARROW_STORE.search(code)
                 if m and int(m.group("width")) <= _NARROW_WIDTH:
                     findings.append(Finding(
                         detector=self.id,
@@ -77,7 +78,7 @@ class PrecisionLoss:
                     ))
                     continue
 
-                m = _FUNC_NARROW_LOAD.search(raw)
+                m = _FUNC_NARROW_LOAD.search(code)
                 if m and int(m.group("width")) <= _NARROW_WIDTH:
                     findings.append(Finding(
                         detector=self.id,
@@ -95,7 +96,7 @@ class PrecisionLoss:
                     ))
                     continue
 
-                m = _TACT_NARROW_FIELD.search(raw)
+                m = _TACT_NARROW_FIELD.search(code)
                 if m:
                     findings.append(Finding(
                         detector=self.id,
