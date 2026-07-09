@@ -26,6 +26,11 @@ share the `audit-core` entry point.
 
 | Command | Purpose |
 |---|---|
+| `rust-wasm-init [output]` | Scaffold the pack output tree with blank artefact templates under `rust_wasm/`. |
+| `rust-wasm-fingerprint <program>` | Detect the Wasm framework(s), exported functions, entrypoints, and crates into `rust_wasm/fingerprint.json`. |
+| `rust-wasm-doctor` | Report which pack tools (cargo, cargo-audit, cargo-kani) are available on PATH (`--json`). |
+| `rust-wasm-build <program>` | Build the contract Wasm (`cargo build --target wasm32-unknown-unknown`) into `rust_wasm/build.json` (skips gracefully without cargo). |
+| `rust-wasm-cargo-audit <program>` | Scan crate dependencies against the RustSec advisory DB into `rust_wasm/cargo-audit.json`. |
 | `rust-wasm-detect <program>` | Run the static detectors over the contract into `rust_wasm/findings.json`. |
 | `rust-wasm-threat-model <program>` | Build the p2 threat model into `rust_wasm/threat-model.json`. |
 | `rust-wasm-exploit-gen <program>` | Generate p6 exploit-PoC scaffolds from `findings.json` into `rust_wasm/exploit-prep.json` (+ Rust test stubs under `rust_wasm/exploits/`). |
@@ -43,18 +48,23 @@ so a whole pack audit can be produced with one command. It runs, in order:
 
 1. **init** — scaffold the blank artefact templates into `<out>/rust_wasm/`
    (via `init_rust_wasm_output`).
-2. **threat-model** (p2) — `run_threat_model`, writing `threat-model.json` and
+2. **fingerprint** (p1) — `run_fingerprint`, detecting the Wasm framework(s),
+   exported functions, entrypoints, and crates into `fingerprint.json`.
+3. **threat-model** (p2) — `run_threat_model`, writing `threat-model.json` and
    feeding its `invariants` forward to the prover step.
-3. **detect** (findings) — the detector source scan (`run_findings`), writing
-   `findings.json`. rust_wasm has no fingerprint command, so this source scan
-   stands in for a fingerprint stage.
-4. **exploit-gen** (p6) — `run_exploit_gen`, writing `exploit-prep.json` (+ Rust
+4. **detect** (findings) — the detector source scan (`run_findings`), writing
+   `findings.json`.
+5. **build** (p1) — `run_build` reports the contract Wasm; tool invocation is
+   **skipped by default** for a fast run and degrades gracefully without cargo.
+6. **cargo-audit** — `run_cargo_audit` folds RustSec advisories over the crate
+   dependencies into `cargo-audit.json` (skipped by default).
+7. **exploit-gen** (p6) — `run_exploit_gen`, writing `exploit-prep.json` (+ Rust
    test stubs under `rust_wasm/exploits/`).
-5. **rust-wasm-kani** (p5) — `run_kani` with the p2 invariants. Tool invocation
+8. **rust-wasm-kani** (p5) — `run_kani` with the p2 invariants. Tool invocation
    is **skipped by default** (`--skip-tools`) for a fast one-command run; the
    harnesses are still written and the step degrades gracefully when the
    `cargo-kani` binary is absent.
-6. **bridge** — folds `findings.json` through
+9. **bridge** — folds `findings.json` through
    `audit_core.pack_bridge.bridge_findings` into a `validated-findings.json`
    compatible with the engine's p7 severity-triage seam.
 

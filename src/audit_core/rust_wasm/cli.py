@@ -15,6 +15,80 @@ _DEFAULT_OUTPUT_DIR = "audit-output"
 RUST_WASM_DIR = "rust_wasm"
 
 
+def _cmd_rust_wasm_init(args: argparse.Namespace) -> None:
+    from audit_core.rust_wasm.artefacts import init_rust_wasm_output
+
+    out = init_rust_wasm_output(args.output, force=args.force)
+    print(out)
+
+
+def _cmd_rust_wasm_fingerprint(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.rust_wasm.fingerprint import run_fingerprint
+
+    program = args.program.resolve()
+    if not program.is_dir():
+        sys.exit(f"error: {program} is not a directory")
+    fp = run_fingerprint(program)
+
+    output_dir = args.output_dir or (program / _DEFAULT_OUTPUT_DIR)
+    out_path = (output_dir / RUST_WASM_DIR / "fingerprint.json").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(fp, indent=2))
+    print(json.dumps(fp, indent=2))
+
+
+def _cmd_rust_wasm_doctor(args: argparse.Namespace) -> None:
+    import audit_core.rust_wasm.integrations.build  # noqa: F401  (registers ToolSpecs)
+    import audit_core.rust_wasm.integrations.cargo_audit  # noqa: F401
+    from audit_core.rust_wasm.toolspec import doctor
+
+    report = doctor()
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2))
+        return
+    for t in report:
+        mark = "ok " if t["available"] else "MISSING"
+        print(f"[{mark}] {t['name']:16} ({t['binary']}) - {t['purpose']}")
+        if not t["available"] and t["installHint"]:
+            print(f"          install: {t['installHint']}")
+
+
+def _cmd_rust_wasm_build(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.rust_wasm.integrations.build import run_build
+
+    program = args.program.resolve()
+    if not program.is_dir():
+        sys.exit(f"error: {program} is not a directory")
+    result = run_build(program, skip_tools=args.skip_tools)
+
+    output_dir = args.output_dir or (program / _DEFAULT_OUTPUT_DIR)
+    out_path = (output_dir / RUST_WASM_DIR / "build.json").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(result, indent=2))
+    print(json.dumps(result, indent=2))
+
+
+def _cmd_rust_wasm_cargo_audit(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.rust_wasm.integrations.cargo_audit import run_cargo_audit
+
+    program = args.program.resolve()
+    if not program.is_dir():
+        sys.exit(f"error: {program} is not a directory")
+    result = run_cargo_audit(program, skip_tools=args.skip_tools)
+
+    output_dir = args.output_dir or (program / _DEFAULT_OUTPUT_DIR)
+    out_path = (output_dir / RUST_WASM_DIR / "cargo-audit.json").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(result, indent=2))
+    print(json.dumps(result, indent=2))
+
+
 def _cmd_rust_wasm_detect(args: argparse.Namespace) -> None:
     import sys
 
@@ -107,12 +181,13 @@ def _cmd_rust_wasm_kani(args: argparse.Namespace) -> None:
 
 
 def _cmd_rust_wasm_run(args: argparse.Namespace) -> None:
-    """One-command pipeline: init → threat-model → detect → exploit-gen → kani.
+    """One-command pipeline: init → fingerprint → threat-model → detect → build →
+    cargo-audit → exploit-gen → kani → bridge.
 
     Each step is isolated in its own try/except so a failure is logged and the
     pipeline continues. All artefacts land under ``<output_dir>/rust_wasm/``.
-    rust_wasm has no fingerprint command, so the pipeline runs the detector
-    source scan (``run_findings``) in place of a fingerprint step.
+    Tool-invoking steps (build, cargo-audit, kani) skip external tools by default
+    for a fast one-command run and degrade gracefully when a binary is absent.
     """
     import sys
 
@@ -146,6 +221,16 @@ def _cmd_rust_wasm_run(args: argparse.Namespace) -> None:
         errors.append(f"init: {exc}")
         print(f"[rust-wasm-run] init failed: {exc}", file=sys.stderr)
 
+    # 1b. fingerprint — framework detection + exported functions + crates.
+    try:
+        _step("fingerprint")
+        from audit_core.rust_wasm.fingerprint import run_fingerprint
+
+        _write("fingerprint.json", run_fingerprint(program))
+    except Exception as exc:  # noqa: BLE001 — log and continue
+        errors.append(f"fingerprint: {exc}")
+        print(f"[rust-wasm-run] fingerprint failed: {exc}", file=sys.stderr)
+
     # 2. threat-model (p2)
     invariants: list[dict] = []
     try:
@@ -176,6 +261,26 @@ def _cmd_rust_wasm_run(args: argparse.Namespace) -> None:
     except Exception as exc:  # noqa: BLE001 — log and continue
         errors.append(f"detect: {exc}")
         print(f"[rust-wasm-run] detect failed: {exc}", file=sys.stderr)
+
+    # 3b. build — report the contract Wasm (tool invocation skipped by default).
+    try:
+        _step("build")
+        from audit_core.rust_wasm.integrations.build import run_build
+
+        _write("build.json", run_build(program, skip_tools=skip_tools))
+    except Exception as exc:  # noqa: BLE001 — log and continue
+        errors.append(f"build: {exc}")
+        print(f"[rust-wasm-run] build failed: {exc}", file=sys.stderr)
+
+    # 3c. cargo-audit — RustSec advisories over the crate dependencies.
+    try:
+        _step("cargo-audit")
+        from audit_core.rust_wasm.integrations.cargo_audit import run_cargo_audit
+
+        _write("cargo-audit.json", run_cargo_audit(program, skip_tools=skip_tools))
+    except Exception as exc:  # noqa: BLE001 — log and continue
+        errors.append(f"cargo-audit: {exc}")
+        print(f"[rust-wasm-run] cargo-audit failed: {exc}", file=sys.stderr)
 
     # 4. exploit-gen (p6)
     try:
@@ -246,6 +351,73 @@ def _cmd_rust_wasm_taxonomy(args: argparse.Namespace) -> None:
 
 def register(sub: argparse._SubParsersAction) -> None:
     """Add the rust_wasm pack subcommands to *sub*."""
+    p_init = sub.add_parser(
+        "rust-wasm-init",
+        help="Scaffold the rust_wasm pack output tree with blank artefact templates",
+    )
+    p_init.add_argument(
+        "output", type=Path, nargs="?", default=Path(_DEFAULT_OUTPUT_DIR),
+        help=f"Audit output directory (default: ./{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_init.add_argument("--force", action="store_true", help="Overwrite existing files")
+    p_init.set_defaults(func=_cmd_rust_wasm_init)
+
+    p_fp = sub.add_parser(
+        "rust-wasm-fingerprint",
+        help="Fingerprint a Rust/Wasm contract (framework detection, exported "
+             "functions, crates) into fingerprint.json",
+    )
+    p_fp.add_argument(
+        "program", type=Path, help="Path to the Rust/Wasm contract or workspace"
+    )
+    p_fp.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_fp.set_defaults(func=_cmd_rust_wasm_fingerprint)
+
+    p_doc = sub.add_parser(
+        "rust-wasm-doctor",
+        help="Report which rust_wasm pack tools are available on PATH",
+    )
+    p_doc.add_argument("--json", action="store_true", help="Emit as JSON")
+    p_doc.set_defaults(func=_cmd_rust_wasm_doctor)
+
+    p_build = sub.add_parser(
+        "rust-wasm-build",
+        help="Build the contract Wasm (cargo build --target wasm32-unknown-unknown) "
+             "into build.json",
+    )
+    p_build.add_argument(
+        "program", type=Path, help="Path to the Rust/Wasm contract or workspace"
+    )
+    p_build.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_build.add_argument(
+        "--skip-tools", action="store_true",
+        help="Do not invoke cargo; only report existing artefacts",
+    )
+    p_build.set_defaults(func=_cmd_rust_wasm_build)
+
+    p_ca = sub.add_parser(
+        "rust-wasm-cargo-audit",
+        help="Scan the contract crate dependencies against the RustSec advisory "
+             "DB into cargo-audit.json",
+    )
+    p_ca.add_argument(
+        "program", type=Path, help="Path to the Rust/Wasm contract or workspace"
+    )
+    p_ca.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_ca.add_argument(
+        "--skip-tools", action="store_true", help="Do not invoke cargo-audit"
+    )
+    p_ca.set_defaults(func=_cmd_rust_wasm_cargo_audit)
+
     p_det = sub.add_parser(
         "rust-wasm-detect",
         help="Run the rust_wasm static detectors over a program into findings.json",
