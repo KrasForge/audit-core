@@ -83,6 +83,7 @@ TOOLS: list[ToolSpec] = [
     ToolSpec("Kontrol", "kontrol", "Formal verification", ("p2",)),
     ToolSpec("Kani", "kani", "Formal verification", ("p5",)),
     ToolSpec("Scribble", "scribble", "Formal verification", ("p2",)),
+    ToolSpec("solc SMTChecker", "solc", "Formal verification", ("p3", "p5")),
     # ── Metrics ──────────────────────────────────────────────────────────
     ToolSpec("tokei", "tokei", "Metrics", ("p1",)),
     ToolSpec("cloc", "cloc", "Metrics", ("p1",)),
