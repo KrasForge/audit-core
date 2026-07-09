@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 from pathlib import Path
 
 from audit_core.models import (
@@ -43,12 +44,14 @@ def verify_fixes(
     *,
     fix_branch: str = "",
     base_branch: str = "",
+    validated_findings: dict | None = None,
     skip_tools: bool = False,
 ) -> list[FixVerification]:
     """9A.1 — Verify each reported finding has a corresponding fix.
 
     Cross-references finding IDs against git log commit messages and
-    diff hunks to determine fix status.
+    diff hunks to determine fix status. When ``validated_findings`` carries
+    proven PoCs, each one is re-executed against the patched code (#708).
     """
     finding_list = findings.get("findings", [])
     if not finding_list:
@@ -57,6 +60,7 @@ def verify_fixes(
 
     # Collect fix commits
     fix_commits = _collect_fix_commits(repo, fix_branch, base_branch)
+    poc_map = _poc_map(validated_findings or {})
 
     verifications: list[FixVerification] = []
     for f in finding_list:
@@ -65,11 +69,56 @@ def verify_fixes(
         fid = f.get("id", f.get("findingId", ""))
         if not fid:
             continue
-        v = _verify_single_fix(repo, fid, f, fix_commits, skip_tools=skip_tools)
+        v = _verify_single_fix(
+            repo, fid, f, fix_commits,
+            poc=poc_map.get(fid),
+            skip_tools=skip_tools,
+        )
         verifications.append(v)
 
     _log(f"verified {len(verifications)} fixes")
     return verifications
+
+
+def _poc_map(validated_findings: dict) -> dict[str, dict]:
+    """Map findingId → PoCInfo-shaped dict from validated findings."""
+    out: dict[str, dict] = {}
+    for e in validated_findings.get("findings") or []:
+        if not isinstance(e, dict):
+            continue
+        fid = e.get("id") or e.get("findingId") or ""
+        poc = e.get("poc")
+        if fid and isinstance(poc, dict):
+            out[fid] = poc
+    return out
+
+
+def reexecute_poc(
+    repo: Path,
+    poc: dict,
+    *,
+    skip_tools: bool = False,
+) -> str:
+    """#708 — re-execute a validated PoC against the patched code.
+
+    In this pipeline a PoC test PASSES (exit 0) while the exploit still
+    works; a correct fix should make it revert. Returns one of
+    ``exploit-still-works`` / ``exploit-neutralised`` / ``not-runnable``.
+    """
+    command = (poc.get("command") or "").strip()
+    if skip_tools or not command:
+        return "not-runnable"
+    try:
+        parts = shlex.split(command)
+    except ValueError:
+        return "not-runnable"
+    if not parts or not which(parts[0]):
+        return "not-runnable"
+    try:
+        result = run(parts, cwd=repo, timeout=180)
+    except Exception:
+        return "not-runnable"
+    return "exploit-still-works" if result.returncode == 0 else "exploit-neutralised"
 
 
 def _collect_fix_commits(
@@ -111,6 +160,7 @@ def _verify_single_fix(
     finding: dict,
     fix_commits: list[dict],
     *,
+    poc: dict | None = None,
     skip_tools: bool = False,
 ) -> FixVerification:
     """Check if a fix commit exists for the given finding ID."""
@@ -141,6 +191,10 @@ def _verify_single_fix(
             changed = result.stdout.strip().splitlines()
             if any(target_file in f for f in changed):
                 v.rootCauseAddressed = True
+
+    # #708 — re-execute the validated PoC against the patched code.
+    if poc:
+        v.pocResult = reexecute_poc(repo, poc, skip_tools=skip_tools)
 
     # Re-run tests if forge is available
     if not skip_tools and which("forge") and (repo / "foundry.toml").exists():
@@ -364,6 +418,7 @@ def run_automated_remediation(
     deployment_info: dict | None = None,
     test_results: dict | None = None,
     triage_results: dict | None = None,
+    validated_findings: dict | None = None,
     fix_branch: str = "",
     base_branch: str = "",
     output_dir: Path | None = None,
@@ -387,6 +442,7 @@ def run_automated_remediation(
         repo, findings,
         fix_branch=fix_branch,
         base_branch=base_branch,
+        validated_findings=validated_findings,
         skip_tools=skip_tools,
     )
     if rem.fixes and output_dir:

@@ -72,6 +72,36 @@ def _touched_files(diff_text: str) -> list[str]:
     return files
 
 
+_HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+
+def _added_line_numbers(diff_text: str) -> dict[str, set[int]]:
+    """Map each touched file → new-file line numbers of its ``+`` lines."""
+    result: dict[str, set[int]] = {}
+    current: str | None = None
+    lineno = 0
+    for line in diff_text.splitlines():
+        m = re.match(r"^\+\+\+ b/(.+)$", line)
+        if m:
+            current = m.group(1).strip()
+            if current == "/dev/null":
+                current = None
+            lineno = 0
+            continue
+        hunk = _HUNK_RE.match(line)
+        if hunk:
+            lineno = int(hunk.group(1))
+            continue
+        if current is None or line.startswith(("+++", "---")):
+            continue
+        if line.startswith("+"):
+            result.setdefault(current, set()).add(lineno)
+            lineno += 1
+        elif not line.startswith("-"):
+            lineno += 1
+    return result
+
+
 # ── 9B.1  Fix-Diff Review ──────────────────────────────────────────────
 
 _ACCESS_RE = re.compile(
@@ -240,6 +270,51 @@ def scan_fix_induced(diff_text: str) -> list[str]:
     return hits
 
 
+def diff_scoped_rescan(repo: Path, diff_text: str) -> list[str]:
+    """9B.6 (#709) — run the real detectors, scoped to the fix diff's added lines.
+
+    Only Solidity files touched by *diff_text* are scanned (using their current
+    post-fix content), and findings are kept when they land on a line the diff
+    added. Degrades to ``[]`` on any error so a detector fault never crashes the
+    review.
+    """
+    touched = [f for f in _touched_files(diff_text) if f.endswith(".sol")]
+    if not touched:
+        return []
+
+    sources: list[tuple[str, str]] = []
+    for rel in touched:
+        try:
+            sources.append((rel, (repo / rel).read_text(errors="replace")))
+        except OSError:
+            continue
+    if not sources:
+        return []
+
+    added = _added_line_numbers(diff_text)
+    touched_set = set(touched)
+
+    try:
+        from audit_core.phases.p3_automated_triage.scan_all import run_findings
+
+        results = run_findings(sources)
+    except Exception:
+        return []
+
+    hits: list[str] = []
+    for _tool, findings in results:
+        for f in findings:
+            if f.file not in touched_set:
+                continue
+            file_added = added.get(f.file)
+            if file_added and f.line not in file_added:
+                continue
+            hits.append(
+                f"{f.detector} {f.file}:{f.line} {f.description}"[:200]
+            )
+    return hits
+
+
 # ── 9B.5  Fix-vs-Mitigation Classification ─────────────────────────────
 
 
@@ -300,6 +375,7 @@ def review_single_fix(
     review.incompleteFix = bool(review.incompleteFixLocations)
 
     review.fixInducedHits = scan_fix_induced(diff_text)
+    review.diffScopedFindings = diff_scoped_rescan(repo, diff_text)
     review.classification = classify_fix_vs_mitigation(
         review.fixCategory, diff_text,
     )
@@ -368,6 +444,10 @@ def run_semi_automated_remediation(
         for hit in review.fixInducedHits:
             result.regressionRiskNotes.append(
                 f"{fid}: fix-induced hazard '{hit}'"
+            )
+        for hit in review.diffScopedFindings:
+            result.regressionRiskNotes.append(
+                f"{fid}: fix-diff detector hit — {hit}"
             )
         if review.incompleteFix:
             result.incompleteFixes.append(
