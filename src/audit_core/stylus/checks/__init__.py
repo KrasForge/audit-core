@@ -10,6 +10,7 @@ from __future__ import annotations
 from audit_core.stylus.checks import (  # noqa: F401
     _common,
     access_control,
+    division_by_zero,
     dos_griefing,
     emergency_pause,
     governance_flashloan,
@@ -18,16 +19,20 @@ from audit_core.stylus.checks import (  # noqa: F401
     msg_value_in_nonpayable,
     native_value,
     oracle_validation,
+    precision_loss,
     reentrancy,
     reentrancy_reentrant_flag,
     rounding_direction,
     signature_safety,
+    storage_growth,
     storage_layout_collision,
     token_compatibility,
     unchecked_arithmetic,
     unchecked_interop_call,
     upgrade_authority,
     vault_shares,
+    weak_randomness,
+    zero_address,
 )
 from audit_core.stylus.detectors import DetectorContext, all_detectors, run_all
 from audit_core.stylus.findings import Finding

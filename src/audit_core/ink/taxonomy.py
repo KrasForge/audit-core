@@ -163,6 +163,29 @@ _CATEGORIES: tuple[Category, ...] = (
         "set_allow_reentry(true), re-enabling reentrancy that ink! disables by "
         "default and re-opening the contract to reentrant calls.",
     ),
+    Category(
+        "weak-randomness",
+        "Weak / manipulable randomness",
+        "high",
+        "A randomness-driven decision (winner pick, shuffle, lottery draw) is "
+        "seeded from a manipulable block value (block_timestamp/block_number) "
+        "with no VRF/commit-reveal marker.",
+    ),
+    Category(
+        "zero-address",
+        "Unvalidated identity assignment (zero-address)",
+        "high",
+        "A caller-supplied value is assigned straight into an owner/admin/"
+        "beneficiary/recipient/treasury/guardian storage slot with no zero/"
+        "default-AccountId check.",
+    ),
+    Category(
+        "division-by-zero",
+        "Division by zero",
+        "medium",
+        "An amount-like division has no checked_div / non-zero guard in the "
+        "enclosing message; a degenerate (zero) denominator traps the call.",
+    ),
 )
 
 CATEGORIES: dict[str, Category] = {c.id: c for c in _CATEGORIES}

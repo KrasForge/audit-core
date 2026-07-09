@@ -10,6 +10,7 @@ from __future__ import annotations
 from audit_core.sway.checks import (  # noqa: F401
     _common,
     access_control,
+    division_by_zero,
     dos_griefing,
     emergency_pause,
     governance_flashloan,
@@ -18,16 +19,20 @@ from audit_core.sway.checks import (  # noqa: F401
     missing_storage_attr,
     native_value_accounting,
     oracle_validation,
+    precision_loss,
     predicate_auth,
     reentrancy,
     rounding_direction,
     signature_safety,
+    storage_growth,
     token_compatibility,
     unchecked_arithmetic,
     unchecked_msg_asset,
     unchecked_transfer,
     upgrade_authority,
     vault_shares,
+    weak_randomness,
+    zero_address,
 )
 from audit_core.sway.detectors import DetectorContext, all_detectors, run_all
 from audit_core.sway.findings import Finding

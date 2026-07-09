@@ -93,10 +93,10 @@ class TestDetectorRegistry:
             "stylus.msg-value-nonpayable",
         } <= ids
 
-    def test_registry_has_nineteen_detectors(self):
+    def test_registry_has_twenty_four_detectors(self):
         import audit_core.stylus.checks  # noqa: F401
 
-        assert len(all_detectors()) == 19
+        assert len(all_detectors()) == 24
 
     def test_run_findings_shape_on_quiet_source(self, tmp_path):
         # A non-contract source triggers no findings, but every detector still runs.

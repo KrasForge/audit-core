@@ -182,6 +182,40 @@ _CATEGORIES: tuple[Category, ...] = (
         "A contract takes custody of tokens through a deposit-shaped entrypoint "
         "but exposes no withdrawal path, so the funds are trapped.",
     ),
+    Category(
+        "weak-randomness",
+        "Weak / manipulable randomness",
+        "high",
+        "A randomness-driven decision (winner pick, shuffle, lottery draw) is "
+        "seeded from a ledger-level entropy source (timestamp or sequence "
+        "number) with no VRF / commit-reveal marker, so the outcome can be "
+        "predicted or nudged.",
+    ),
+    Category(
+        "precision-loss",
+        "Precision loss via truncating cast",
+        "medium",
+        "A narrowing 'as uN'/'as iN' cast truncates an amount-like i128 value "
+        "with no checked try_from/try_into, silently dropping the high bits "
+        "instead of surfacing the overflow.",
+    ),
+    Category(
+        "storage-growth",
+        "Unbounded persistent storage growth",
+        "medium",
+        "An exported function appends one caller-controlled element to a "
+        "persistent Vec/collection per call with no size cap, so the "
+        "collection grows without bound across calls until a later read "
+        "exceeds the resource budget.",
+    ),
+    Category(
+        "division-by-zero",
+        "Division by an unguarded amount",
+        "medium",
+        "Amount-like division runs with no checked_div / non-zero guard in "
+        "the enclosing function, so a degenerate (zero) denominator traps "
+        "the call.",
+    ),
 )
 
 CATEGORIES: dict[str, Category] = {c.id: c for c in _CATEGORIES}

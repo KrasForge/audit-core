@@ -169,6 +169,43 @@ _CATEGORIES: tuple[Category, ...] = (
         "reverts any nonzero-value call before the body runs, so the value "
         "branch is dead code or a missing #[payable] bug.",
     ),
+    Category(
+        "weak-randomness",
+        "Weak / manipulable randomness",
+        "high",
+        "A randomness-driven decision (winner/shuffle/lottery pick) is seeded "
+        "from a manipulable block value (timestamp/number/hash) with no "
+        "VRF/commit-reveal.",
+    ),
+    Category(
+        "precision-loss",
+        "Precision loss via truncating cast",
+        "medium",
+        "A truncating 'as uN'/'as iN' cast on an amount-like value is used "
+        "instead of a checked try_from/try_into.",
+    ),
+    Category(
+        "storage-growth",
+        "Unbounded storage growth",
+        "medium",
+        "An exported method grows a persistent storage collection by one "
+        "caller-controlled element per call with no size cap.",
+    ),
+    Category(
+        "zero-address",
+        "Unvalidated identity assignment (zero-address)",
+        "high",
+        "A caller-supplied value is assigned straight into an owner/admin/"
+        "beneficiary/recipient/treasury/guardian storage slot with no zero/"
+        "default-address check.",
+    ),
+    Category(
+        "division-by-zero",
+        "Division by an unguarded amount-like value",
+        "medium",
+        "An amount-like division runs with no checked_div/non-zero guard in "
+        "the enclosing function.",
+    ),
 )
 
 CATEGORIES: dict[str, Category] = {c.id: c for c in _CATEGORIES}

@@ -178,7 +178,12 @@ Detectors emit findings tagged with a stable taxonomy category id
 (`sway.<category>`). Each detector is heuristic (regex / light structural scan
 over the recovered methods) and treats hits as leads. The first block brings
 the pack to parity with the common Rust-family detector core (shared with the
-rust_wasm/Stylus/Soroban packs); the second block is Sway-specific.
+rust_wasm/Stylus/Soroban packs); the second block is Sway-specific; the third
+block (`weak-randomness`, `precision-loss`, `storage-growth`, `zero-address`,
+`division-by-zero`) ports the broadly-applicable concepts the rust_wasm pack
+added in #732, adapted to Sway's own idiom (`std::block::height()`/
+`std::block::timestamp()`, `storage.x.push(...)`, `Identity`/`ZERO_B256`,
+FuelVM's integer-division trap).
 
 | Category | Detector |
 |---|---|
@@ -201,6 +206,11 @@ rust_wasm/Stylus/Soroban packs); the second block is Sway-specific.
 | unchecked-msg-asset | flags a function that reads `msg_amount()` without checking `msg_asset_id()` |
 | predicate-auth | flags a predicate `main()` with no signature/owner/`b256` check |
 | unchecked-transfer | flags a `transfer`/`force_transfer_to_contract` call with no precondition check |
+| weak-randomness | flags a randomness-driven decision seeded from a block-level value with no VRF/commit-reveal |
+| precision-loss | flags a truncating `as uN` cast on an amount-like value with no checked conversion |
+| storage-growth | flags a `StorageVec` grown by one caller-controlled element per call with no size cap |
+| zero-address | flags a caller-supplied value written into an owner/admin/... storage slot with no zero-identity check |
+| division-by-zero | flags amount-like division with no non-zero guard on the denominator |
 
 ### Detector table
 
@@ -225,6 +235,11 @@ rust_wasm/Stylus/Soroban packs); the second block is Sway-specific.
 | `sway.unchecked-msg-asset` | unchecked-msg-asset | high | A function reads `msg_amount()` with no `msg_asset_id()` reference anywhere in the body. |
 | `sway.predicate-auth` | predicate-auth | high | A predicate `main()` with no `ec_recover`/`B512`/`b256`/`owner`/`signature` reference. |
 | `sway.unchecked-transfer` | unchecked-transfer | medium | A `transfer(`/`force_transfer_to_contract(` call with no `require()`/`assert()` earlier in the function. |
+| `sway.weak-randomness` | weak-randomness | high | A randomness-driven decision (`pick_winner`, `shuffle`, `lottery`, ...) seeded from `std::block::height()`/`std::block::timestamp()` with no VRF/commit-reveal marker. |
+| `sway.precision-loss` | precision-loss | medium | A narrowing `as u8`/`u16`/`u32`/`u64`/`u256` cast on an amount-like value with no checked `try_from`/`TryFrom` conversion or bounds `require`/`assert` around the cast. |
+| `sway.storage-growth` | storage-growth | medium | An exported method growing a `StorageVec` (`storage.x.push(...)`) with no size cap check anywhere in the function. |
+| `sway.zero-address` | zero-address | high | A caller-supplied value written into an owner/admin/beneficiary/recipient/treasury/guardian storage slot (`storage.x.write(...)`) with no zero-identity check. |
+| `sway.division-by-zero` | division-by-zero | medium | Amount-like `/` division with no `require`/`assert`/`checked_div`-style non-zero guard on the denominator anywhere in the function. |
 
 ## Tools
 

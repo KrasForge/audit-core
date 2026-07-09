@@ -763,4 +763,179 @@ impl Wallet for Contract {
 }
 """,
     },
+    "weak-randomness": {
+        "bad": """
+contract;
+
+abi Lottery {
+    fn pick_winner(players: Vec<Identity>) -> Identity;
+}
+
+impl Lottery for Contract {
+    fn pick_winner(players: Vec<Identity>) -> Identity {
+        let seed = height();
+        let idx = seed % players.len();
+        players.get(idx).unwrap()
+    }
+}
+""",
+        "good": """
+contract;
+
+abi Lottery {
+    fn pick_winner(players: Vec<Identity>, vrf_proof: b256) -> Identity;
+}
+
+impl Lottery for Contract {
+    fn pick_winner(players: Vec<Identity>, vrf_proof: b256) -> Identity {
+        let seed = verify_vrf(vrf_proof);
+        let idx = seed % players.len();
+        players.get(idx).unwrap()
+    }
+}
+""",
+    },
+    "precision-loss": {
+        "bad": """
+contract;
+
+abi Vault {
+    fn settle(balance: u64) -> u32;
+}
+
+impl Vault for Contract {
+    fn settle(balance: u64) -> u32 {
+        let amount32 = balance as u32;
+        amount32
+    }
+}
+""",
+        "good": """
+contract;
+
+abi Vault {
+    fn settle(balance: u64) -> u32;
+}
+
+impl Vault for Contract {
+    fn settle(balance: u64) -> u32 {
+        let amount32 = u32::try_from(balance).unwrap();
+        amount32
+    }
+}
+""",
+    },
+    "storage-growth": {
+        "bad": """
+contract;
+
+abi Registry {
+    #[storage(write)]
+    fn register(entry: Identity);
+}
+
+storage {
+    entries: StorageVec<Identity> = StorageVec {},
+}
+
+impl Registry for Contract {
+    #[storage(write)]
+    fn register(entry: Identity) {
+        storage.entries.push(entry);
+    }
+}
+""",
+        "good": """
+contract;
+
+abi Registry {
+    #[storage(read, write)]
+    fn register(entry: Identity);
+}
+
+storage {
+    entries: StorageVec<Identity> = StorageVec {},
+}
+
+impl Registry for Contract {
+    #[storage(read, write)]
+    fn register(entry: Identity) {
+        require(storage.entries.len() < 100, "registry full");
+        storage.entries.push(entry);
+    }
+}
+""",
+    },
+    "zero-address": {
+        "bad": """
+contract;
+
+abi Admin {
+    #[storage(write)]
+    fn set_owner(new_owner: Identity);
+}
+
+storage {
+    owner: Identity = Identity::Address(Address::from(ZERO_B256)),
+}
+
+impl Admin for Contract {
+    #[storage(write)]
+    fn set_owner(new_owner: Identity) {
+        require(msg_sender().unwrap() == storage.owner.read(), "not owner");
+        storage.owner.write(new_owner);
+    }
+}
+""",
+        "good": """
+contract;
+
+abi Admin {
+    #[storage(read, write)]
+    fn set_owner(new_owner: Identity);
+}
+
+storage {
+    owner: Identity = Identity::Address(Address::from(ZERO_B256)),
+}
+
+impl Admin for Contract {
+    #[storage(read, write)]
+    fn set_owner(new_owner: Identity) {
+        require(msg_sender().unwrap() == storage.owner.read(), "not owner");
+        require(new_owner != Identity::Address(Address::from(ZERO_B256)), "zero owner");
+        storage.owner.write(new_owner);
+    }
+}
+""",
+    },
+    "division-by-zero": {
+        "bad": """
+contract;
+
+abi Vault {
+    fn price_per_share(total_value: u64, total_shares: u64) -> u64;
+}
+
+impl Vault for Contract {
+    fn price_per_share(total_value: u64, total_shares: u64) -> u64 {
+        total_value / total_shares
+    }
+}
+""",
+        "good": """
+contract;
+
+abi Vault {
+    fn price_per_share(total_value: u64, total_shares: u64) -> u64;
+}
+
+impl Vault for Contract {
+    fn price_per_share(total_value: u64, total_shares: u64) -> u64 {
+        require(total_shares > 0, "no shares");
+        total_value / total_shares
+    }
+}
+""",
+    },
 }
