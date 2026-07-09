@@ -3198,6 +3198,38 @@ def _cmd_scribble_arm(args: argparse.Namespace) -> None:
     _emit(tr_path, fold_into_test_results(existing_tr, result))
 
 
+def _cmd_smtcheck(args: argparse.Namespace) -> None:
+    from audit_core.phases.p5_dynamic_analysis.smtchecker import (
+        fold_into_test_results,
+        run_smtchecker,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p5_dir = output_dir / "p5_dynamic_analysis"
+
+    result = run_smtchecker(
+        repo,
+        output_dir=p5_dir,
+        engine=args.engine,
+        timeout=args.timeout,
+        skip_tools=args.skip_tools,
+    )
+
+    tr_path = p5_dir / "test-results.json"
+    existing_tr = None
+    if tr_path.is_file():
+        try:
+            existing_tr = json.loads(tr_path.read_text())
+        except (json.JSONDecodeError, OSError):
+            existing_tr = None
+    _emit(tr_path, fold_into_test_results(existing_tr, result))
+
+
 def _cmd_test_results(args: argparse.Namespace) -> None:
     from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (
         run_manual_dynamic_analysis,
@@ -5910,6 +5942,26 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_sa.set_defaults(func=_cmd_scribble_arm)
+
+    # ── 5B smtcheck ──────────────────────────────────────────────────
+    p_smt = sub.add_parser(
+        "smtcheck",
+        help="Phase 5B — run solc's built-in SMTChecker (CHC/BMC) over the sources",
+    )
+    p_smt.add_argument("repo", type=Path, help="Path to the target repository")
+    p_smt.add_argument(
+        "--engine", choices=["chc", "bmc"], default="chc",
+        help="SMTChecker engine (default: chc)")
+    p_smt.add_argument(
+        "--timeout", type=int, default=0,
+        help="Per-query model-checker timeout in ms (0 = none)")
+    p_smt.add_argument(
+        "--skip-tools", action="store_true", help="Do not invoke solc")
+    p_smt.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_smt.set_defaults(func=_cmd_smtcheck)
 
     # ── 5B test-workspace ────────────────────────────────────────────
     p_tw = sub.add_parser(

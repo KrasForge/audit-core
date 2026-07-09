@@ -2693,6 +2693,40 @@ async def scribble_arm(
 
 
 @mcp.tool()
+async def smtcheck(
+    repo: str,
+    output_dir: str | None = None,
+    engine: str = "chc",
+    timeout: int = 0,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 5B — Run solc's built-in SMTChecker (CHC/BMC) over the sources.
+
+    Gathers the in-scope Solidity sources, feeds them to solc via Standard-JSON
+    with the model checker enabled for the chosen engine (chc or bmc) over the
+    built-in safety targets (assert, overflow, underflow, divByZero, outOfBounds,
+    ...), then folds SMTChecker warnings into violations and every warning-free
+    target into provenProperties in test-results.json. No external dependency is
+    needed. Degrades gracefully (available: false) when solc is absent, was built
+    without an SMT solver (no z3), or skip_tools is set.
+    """
+    from audit_core.phases.p5_dynamic_analysis.smtchecker import (
+        fold_into_test_results,
+        run_smtchecker,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p5 = o / "p5_dynamic_analysis"
+    result = run_smtchecker(
+        r, output_dir=p5, engine=engine, timeout=timeout, skip_tools=skip_tools,
+    )
+    existing_tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
+    tr = fold_into_test_results(existing_tr or None, result)
+    return await _write_and_return(p5 / "test-results.json", tr, ctx)
+
+
+@mcp.tool()
 async def test_results(
     repo: str,
     output_dir: str | None = None,

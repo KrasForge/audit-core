@@ -103,6 +103,7 @@ def test_all_tools_registered() -> None:
         "test_prep", "test_workspace", "gen_invariants", "halmos_check",
         "certora_prep",
         "scribble_arm",
+        "smtcheck",
         "test_results",
         "exploit_prep", "exploit_validation", "validated_findings",
         "economic_modeling",
