@@ -271,12 +271,15 @@ Rule categories: `signature`
 | 9.6 | Hash collision with `abi.encodePacked` | Dynamic types packed without length prefix → attacker crafts different inputs with same hash (SWC-133) | ✅ | Pattern scan: `abi.encodePacked` with multiple dynamic types (SWC-133) |
 | 9.7 | Weak randomness | `block.timestamp`, `block.prevrandao`, `blockhash` used as randomness source | ✅ | `temporal-manipulation` (SWC-116) |
 | 9.8 | Merkle proof / tree verification | Second-preimage (leaf vs internal-node) confusion from unprefixed hashing, sorted-pair vs positional assumptions, missing per-leaf nullifier → proof replay, `processMultiProof` flag/leaf forgery, and stale / not-yet-active / expired-root acceptance | ✅ | Pattern scan (`custom_pattern_matching.py` "Merkle leaf collision"), `encoding_scan.py`; deeper checks in the `4.19` cryptographic-primitives review lane |
+| 9.9 | EIP-1271 contract-signature validation | `isValidSignature` must return the magic value `0x1626ba7e` only for valid signatures; bugs include no replay/nonce binding, trusting a signer the wallet can mutate mid-flight, mishandling ERC-2098 compact sigs, and mixing EOA `ecrecover` with the ERC-1271 path so a contract signs as another account | ✅ | Review `4.18 signature and replay review`; `account-compat-scan` (`account-compatibility.md`); crypto-primitives lane `4.19` |
 
 ### Detection Approach for Gaps
 
 **9.6 — `abi.encodePacked` collision:** Detect `keccak256(abi.encodePacked(...))` where two or more adjacent parameters are dynamic types (`string`, `bytes`, `T[]`). Semgrep rule: match `abi.encodePacked` calls with ≥2 dynamic-type arguments. Suggest replacing with `abi.encode`.
 
 **9.8 — Merkle proof verification:** `custom_pattern_matching.py` flags leaf/internal-node hash-domain collisions ("Merkle leaf collision"). Sorted-pair vs positional mismatch, replay from a missing per-leaf nullifier, and `processMultiProof` forgery are auditor/LLM-driven in the `4.19` cryptographic-primitives lane.
+
+**9.9 — EIP-1271 contract-signature validation:** Review-driven (`4.18` + the `4.19` crypto-primitives lane); `account-compat-scan` catches EOA-only assumptions that break smart-contract signers. Verify `isValidSignature` returns `0x1626ba7e` strictly, consumes a nonce / binds a domain, and does not trust a rotatable signer.
 
 ---
 
