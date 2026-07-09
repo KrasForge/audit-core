@@ -30,6 +30,7 @@ share the `audit-core` entry point.
 |---|---|
 | `soroban-init [output]` | Scaffold the `soroban/` output tree with blank artefact templates. |
 | `soroban-fingerprint <program>` | Scan source into `fingerprint.json` (contracts, exported functions, storage tiers, auth usage, `soroban-sdk` version, events, upgradeability). |
+| `soroban-threat-model <program>` | Build the p2 threat model (actors, trust boundaries, invariants, assumptions) into `threat-model.json`. |
 | `soroban-detect <program>` | Run the static detectors into `findings.json`. |
 | `soroban-taxonomy` | List the Soroban vulnerability taxonomy. |
 | `soroban-doctor` | Report which pack tools are available on PATH. |
@@ -43,12 +44,52 @@ Written under `<output>/soroban/`:
   functions (with per-function `hasEnv` / `requiresAuth`), storage tiers used,
   `require_auth` usage, `soroban-sdk` version, events, upgradeability flags,
   cross-contract call count, crate dependencies.
+- `threat-model.json` - actors, trust boundaries, invariants, assumptions (see
+  the Threat modeling section).
 - `findings.json` - detector findings with per-severity counts (`findings`,
   `detectorsRun`, `toolsRun`, `counts`).
 
 These share the seamed-pack `findings.json` shape validated by the shared
 `_check_pack` engine (bad severity, non-object finding entries, container swaps
 are flagged).
+
+## Threat modeling (p2)
+
+`soroban-threat-model <program>` produces `threat-model.json`, the Soroban
+manifestation of the EVM phase-2 threat-modeling outputs. It is seeded from the
+fingerprint (recovered `#[contractimpl]` functions, `require_auth` sites,
+storage tiers, the upgrade flag, and cross-contract calls) plus a light
+raw-source scan, so it degrades gracefully and needs no external tools. Every
+trust boundary and invariant carries a `soroban/taxonomy.py` `category` id and
+its `severity` is taken from that category (a single source of truth with the
+detector that would falsify it). The artefact has four sections:
+
+- **Actors** - the parties that hold privilege in Soroban's authorization
+  model: authorized `Address` callers (the `require_auth` / `require_auth_for_args`
+  principals), the contract admin (when admin / owner state is present), the
+  Wasm upgrade authority (when `update_current_contract_wasm` is reachable), and
+  custom-account `__check_auth` signers (when the contract implements
+  account abstraction).
+- **Trust boundaries** - external code / data the contract crosses, each tied to
+  a taxonomy id with a `present` flag from the fingerprint: cross-contract
+  invocations and the SEP-41 token contract (`unsafe-cross-contract`), the
+  instance / persistent / temporary storage tiers and their TTL / archival
+  semantics (`storage-ttl-archival`), the Wasm upgrade path (`upgrade-authority`),
+  and - when detected - an oracle price source (`unsafe-cross-contract`).
+- **Invariants** - the properties an exploit must break, each
+  `{"id", "statement", "category", "severity", "applies"}` where `category` is a
+  taxonomy id and `applies` is a fingerprint-driven relevance flag: token value
+  conservation and i128 arithmetic bounds (`unchecked-arithmetic`),
+  auth-on-every-mutation (`missing-require-auth`), storage-entry liveness / TTL
+  (`storage-ttl-archival`), admin-gated configuration (`admin-access-control`),
+  and no unauthorized Wasm upgrade (`upgrade-authority`).
+- **Assumptions** - the environment assumptions the invariants rely on
+  (`require_auth` semantics, storage TTL bumping, release-build overflow checks,
+  and - conditionally - the upgrade gate), each with a best-effort
+  `enforcedInCode` flag.
+
+The artefact is validated by the shared seamed-pack `_check_pack` shape engine
+against `templates/threat-model.json`.
 
 ## Taxonomy
 

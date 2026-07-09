@@ -20,6 +20,7 @@ SOROBAN_DIR = "soroban"
 ARTEFACTS = (
     "scope.json",
     "fingerprint.json",
+    "threat-model.json",
     "findings.json",
 )
 
