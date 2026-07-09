@@ -153,10 +153,10 @@ state) are covered by the `standard_static_analyzers` reentrancy-lock scan; see
 
 The canonical enumeration of bug classes and their pipeline coverage lives in
 [bug classes/](bug%20classes/) — see the [taxonomy overview](bug%20classes/bug-class-taxonomy.md)
-and the 16 numbered class files (reentrancy, access control, arithmetic, oracle,
+and the 17 numbered class files (reentrancy, access control, arithmetic, oracle,
 MEV, token standards, upgrade/proxy, DoS, signature/crypto, governance,
 cross-chain, flash-loan/composability, EVM-level, logic errors, information
-disclosure, ZK/circuit).
+disclosure, ZK/circuit, account abstraction).
 
 ---
 
