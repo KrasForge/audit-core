@@ -1,0 +1,286 @@
+"""Tests for the Scribble annotation instrumentation (#676)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+from audit_core.cli import main
+from audit_core.phases.p5_dynamic_analysis import scribble_instrument as si
+from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
+    EntryPoint,
+    Invariant,
+)
+
+VAULT = """
+pragma solidity ^0.8.19;
+contract Vault {
+    uint256 public totalSupply;
+    mapping(address => uint256) public balances;
+
+    function deposit(uint256 assets, address receiver) public returns (uint256) {}
+    function withdraw(uint256 assets) external returns (uint256) {}
+    function totalAssets() public view returns (uint256) {}
+}
+"""
+
+ARM_OUTPUT = """
+Found 2 annotations.
+Instrumented 2 annotations in Vault.sol
+"""
+
+ERR_OUTPUT = """
+error: could not parse annotation on line 5
+"""
+
+
+def _repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "Vault.sol").write_text(VAULT)
+    return repo
+
+
+def _with_invariants(out: Path) -> None:
+    d = out / "p2_threat_modeling"
+    d.mkdir(parents=True)
+    (d / "invariants.json").write_text(json.dumps({
+        "accounting": [{"id": "solvency",
+                        "expression": "target.totalAssets() >= 0",
+                        "description": "assets non-negative"}],
+        "authorization": [], "lifecycle": [], "economic": [],
+    }))
+
+
+# ── annotation generation ──────────────────────────────────────────────
+
+
+class TestGenerateAnnotations:
+    def test_global_invariant_becomes_contract_invariant(self):
+        invs = [Invariant("solvency", "target.totalAssets() >= 0", "solvent")]
+        eps = [EntryPoint("totalAssets", (), "view")]
+        man = si.generate_annotations(invs, eps, "Vault")
+        ann = man["annotations"][0]
+        assert ann["kind"] == "invariant"
+        assert ann["target"] == "Vault"
+        # the "target." handle is stripped for the in-contract annotation.
+        assert ann["text"] == '/// #invariant {:msg "solvency"} totalAssets() >= 0;'
+        assert man["count"] == 1 and man["todoCount"] == 0
+
+    def test_function_scoped_invariant_becomes_if_succeeds(self):
+        invs = [Invariant("deposit_mints", "a == b", "deposit mints shares")]
+        eps = [EntryPoint("deposit", ("uint256",), "nonpayable")]
+        man = si.generate_annotations(invs, eps, "Vault")
+        ann = man["annotations"][0]
+        assert ann["kind"] == "if_succeeds"
+        assert ann["target"] == "deposit"
+        assert ann["text"].startswith("/// #if_succeeds")
+
+    def test_statevar_scoped_invariant_becomes_if_updated(self):
+        invs = [Invariant("supply_cap", "totalSupply <= 1000", "totalSupply capped")]
+        man = si.generate_annotations(invs, [], "Vault", ["totalSupply"])
+        ann = man["annotations"][0]
+        assert ann["kind"] == "if_updated"
+        assert ann["target"] == "totalSupply"
+        assert ann["text"].startswith("/// #if_updated")
+
+    def test_expressionless_invariant_becomes_todo(self):
+        invs = [Invariant("mystery", "", "hard to encode")]
+        man = si.generate_annotations(invs, [], "Vault")
+        ann = man["annotations"][0]
+        assert ann["kind"] == "todo"
+        assert ann["text"] == "// TODO: Scribble annotation for 'mystery': hard to encode"
+        assert man["count"] == 0 and man["todoCount"] == 1
+
+    def test_extract_state_vars(self):
+        names = si.extract_state_vars(VAULT)
+        assert "totalSupply" in names
+        assert "balances" in names
+
+
+# ── source rendering ───────────────────────────────────────────────────
+
+
+class TestRenderAnnotatedSource:
+    def test_contract_invariant_inserted_above_contract(self):
+        man = si.generate_annotations(
+            [Invariant("solvency", "target.totalAssets() >= 0", "s")],
+            [EntryPoint("totalAssets", (), "view")], "Vault")
+        out = si.render_annotated_source(VAULT, man)
+        lines = out.splitlines()
+        idx = next(i for i, ln in enumerate(lines) if ln.startswith("contract Vault"))
+        assert lines[idx - 1].strip().startswith("/// #invariant")
+
+    def test_if_succeeds_inserted_above_function(self):
+        man = si.generate_annotations(
+            [Invariant("deposit_ok", "a == b", "deposit works")],
+            [EntryPoint("deposit", ("uint256",), "nonpayable")], "Vault")
+        out = si.render_annotated_source(VAULT, man)
+        lines = out.splitlines()
+        idx = next(
+            i for i, ln in enumerate(lines) if ln.strip().startswith("function deposit"))
+        assert lines[idx - 1].strip().startswith("/// #if_succeeds")
+        # indentation is preserved from the function line.
+        assert lines[idx - 1].startswith("    ///")
+
+    def test_if_updated_inserted_above_state_var(self):
+        man = si.generate_annotations(
+            [Invariant("supply_cap", "totalSupply <= 1000", "totalSupply capped")],
+            [], "Vault", ["totalSupply"])
+        out = si.render_annotated_source(VAULT, man)
+        lines = out.splitlines()
+        idx = next(
+            i for i, ln in enumerate(lines) if "uint256 public totalSupply" in ln)
+        assert lines[idx - 1].strip().startswith("/// #if_updated")
+
+    def test_missing_anchor_is_skipped(self):
+        man = {
+            "contract": "Nope",
+            "annotations": [
+                {"kind": "if_succeeds", "target": "ghost", "id": "x", "expr": "a",
+                 "text": "/// #if_succeeds a;"}],
+        }
+        # unresolved anchor leaves the source unchanged rather than corrupting it.
+        assert si.render_annotated_source(VAULT, man) == VAULT
+
+
+# ── parse ──────────────────────────────────────────────────────────────
+
+
+class TestParse:
+    def test_parses_instrumented_count(self):
+        parsed = si.parse_scribble_output(ARM_OUTPUT)
+        assert parsed["instrumented"] == 2 and parsed["errors"] == []
+
+    def test_captures_errors(self):
+        parsed = si.parse_scribble_output(ERR_OUTPUT)
+        assert parsed["errors"]
+
+
+# ── run integration ────────────────────────────────────────────────────
+
+
+class TestRun:
+    def test_skip_tools_writes_annotations_but_does_not_arm(self, tmp_path):
+        repo = _repo(tmp_path)
+        res = si.run_scribble(
+            repo, invariants=[Invariant("cap", "totalSupply <= 1", "cap")],
+            skip_tools=True)
+        assert res["available"] is False and res["ran"] is False
+        assert res["skippedReason"] == "skipped (--skip-tools)"
+        annotated = repo / "scribble" / "Vault.sol"
+        assert annotated.is_file()
+        assert "/// #" in annotated.read_text()
+
+    def test_graceful_without_binary(self, tmp_path, monkeypatch):
+        repo = _repo(tmp_path)
+        monkeypatch.setattr(si.shutil, "which", lambda name: None)
+        res = si.run_scribble(repo)
+        assert res["available"] is False and res["ran"] is False
+        assert "not found" in res["skippedReason"]
+        assert (repo / "scribble" / "Vault.sol").is_file()
+
+    def test_arm_success_produces_instrumented_manifest(self, tmp_path, monkeypatch):
+        repo = _repo(tmp_path)
+
+        class _Proc:
+            returncode = 0
+            stdout = ARM_OUTPUT
+            stderr = ""
+
+        monkeypatch.setattr(si.shutil, "which", lambda name: "/usr/bin/scribble")
+        monkeypatch.setattr(si, "run", lambda *a, **k: _Proc())
+        res = si.run_scribble(
+            repo, invariants=[Invariant("cap", "totalSupply <= 1", "cap")])
+        assert res["available"] is True and res["ran"] is True and res["ok"] is True
+        assert "scribble/Vault.sol" in res["instrumentedFiles"]
+        assert res["annotationCount"] >= 1
+        assert res["testRuns"][0]["tool"] == "scribble"
+        assert res["testRuns"][0]["result"] == "pass"
+
+    def test_arm_error_marks_not_ok(self, tmp_path, monkeypatch):
+        repo = _repo(tmp_path)
+
+        class _Proc:
+            returncode = 1
+            stdout = ERR_OUTPUT
+            stderr = ""
+
+        monkeypatch.setattr(si.shutil, "which", lambda name: "/usr/bin/scribble")
+        monkeypatch.setattr(si, "run", lambda *a, **k: _Proc())
+        res = si.run_scribble(repo)
+        assert res["ran"] is True and res["ok"] is False
+
+    def test_no_target_degrades(self, tmp_path):
+        repo = tmp_path / "empty"
+        repo.mkdir()
+        res = si.run_scribble(repo)
+        assert res["skippedReason"] == "no suitable target contract found"
+
+    def test_explicit_invariants_override(self, tmp_path):
+        repo = _repo(tmp_path)
+        res = si.run_scribble(
+            repo, invariants=[Invariant("cap", "totalSupply <= 1", "cap")],
+            seed_library=False, skip_tools=True)
+        ids = [a["id"] for a in res["annotations"]]
+        assert ids == ["cap"]
+
+
+# ── CLI end-to-end ─────────────────────────────────────────────────────
+
+
+def test_cli_folds_scribble_into_test_results(tmp_path, monkeypatch):
+    repo = _repo(tmp_path)
+    out = tmp_path / "out"
+    _with_invariants(out)
+
+    class _Proc:
+        returncode = 0
+        stdout = ARM_OUTPUT
+        stderr = ""
+
+    monkeypatch.setattr(si.shutil, "which", lambda name: "/usr/bin/scribble")
+    monkeypatch.setattr(si, "run", lambda *a, **k: _Proc())
+    monkeypatch.setattr(
+        sys, "argv",
+        ["audit-core", "scribble-arm", str(repo), "--output-dir", str(out)],
+    )
+    main()
+    assert (repo / "scribble" / "Vault.sol").is_file()
+    tr = json.loads((out / "p5_dynamic_analysis" / "test-results.json").read_text())
+    assert any(r["tool"] == "scribble" for r in tr["testRuns"])
+    assert "scribble" in (tr.get("notes") or "")
+
+
+def test_cli_skip_tools_writes_annotations(tmp_path, monkeypatch):
+    repo = _repo(tmp_path)
+    out = tmp_path / "out"
+    _with_invariants(out)
+    monkeypatch.setattr(
+        sys, "argv",
+        ["audit-core", "scribble-arm", str(repo),
+         "--output-dir", str(out), "--skip-tools"],
+    )
+    main()
+    assert (repo / "scribble" / "Vault.sol").is_file()
+
+
+def test_mcp_tool_folds_results(tmp_path, monkeypatch):
+    from audit_core.mcp_server import scribble_arm
+
+    repo = _repo(tmp_path)
+    out = tmp_path / "out"
+    _with_invariants(out)
+
+    class _Proc:
+        returncode = 0
+        stdout = ARM_OUTPUT
+        stderr = ""
+
+    monkeypatch.setattr(si.shutil, "which", lambda name: "/usr/bin/scribble")
+    monkeypatch.setattr(si, "run", lambda *a, **k: _Proc())
+    tr = asyncio.run(scribble_arm(str(repo), str(out)))
+    assert any(r["tool"] == "scribble" for r in tr["testRuns"])
+    assert (repo / "scribble" / "Vault.sol").is_file()

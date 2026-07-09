@@ -102,6 +102,7 @@ def test_all_tools_registered() -> None:
         "promote_to_exploit_candidate", "add_untested_invariant",
         "test_prep", "test_workspace", "gen_invariants", "halmos_check",
         "certora_prep",
+        "scribble_arm",
         "test_results",
         "exploit_prep", "exploit_validation", "validated_findings",
         "economic_modeling",

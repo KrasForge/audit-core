@@ -1,0 +1,417 @@
+"""Phase 5 - Scribble annotation instrumentation.
+
+Fuzzing (see :mod:`invariant_harness`), symbolic execution (see
+:mod:`halmos_harness`) and the Certora Prover (see :mod:`certora_spec`) each
+express the protocol's invariants in a tool-specific harness or spec that runs
+*alongside* the contract. Scribble instead embeds the properties **inside** the
+Solidity source as ``///`` NatSpec annotations and rewrites the contract so every
+annotation becomes an inline runtime check. The armed contract then breaks the
+moment a property is violated under the *existing* Foundry/Echidna harness -- no
+separate driver required.
+
+This module derives Scribble annotations from the discovered invariants
+(``invariants_from_artefacts`` plus the p2 threat-model invariants, seeded with
+protocol-type library invariants): contract-level ``#invariant`` for global
+invariants, ``#if_succeeds`` post-conditions on state-changing entry points, and
+``#if_updated`` for state-variable-scoped ones, with a plain ``// TODO`` note
+where no machine-checkable expression could be inferred. It renders the
+annotations into an annotated copy of the source, then wraps ``scribble --arm``
+with graceful degradation: the annotated source is always written, but the
+instrumentation only runs when the ``scribble`` binary is on ``PATH``.
+"""
+
+from __future__ import annotations
+
+import re
+import shutil
+from pathlib import Path
+
+from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
+    EntryPoint,
+    Invariant,
+    _augment_with_library,
+    _primary_contract,
+    extract_entry_points,
+    invariants_from_artefacts,
+)
+from audit_core.runner import run
+
+_WORKSPACE_REL_DIR = "scribble"
+
+# A contract-level state variable declaration: a type token (or a mapping /
+# array type) followed by optional visibility/mutability keywords, the variable
+# name, and a terminating ``;`` (or an initialiser). Best-effort -- local
+# declarations inside function bodies can match too, but only names referenced
+# by a discovered invariant are ever consumed, so stray matches are harmless.
+_STATE_VAR_RE = re.compile(
+    r"^[ \t]*"
+    r"(?:mapping\s*\([^;{}]*\)(?:\s*\[[^\]]*\])*"
+    r"|[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*(?:\[[^\]]*\])*)"
+    r"\s+(?:public\s+|private\s+|internal\s+|constant\s+|immutable\s+"
+    r"|override\s+|payable\s+)*"
+    r"(?P<name>[A-Za-z_]\w*)\s*(?:=[^;]*)?;",
+    re.MULTILINE,
+)
+
+
+# -- annotation generation ---------------------------------------------------
+
+
+def _scribble_expression(expr: str) -> str:
+    """Best-effort rewrite of a Solidity assertion into a Scribble expression.
+
+    Discovered invariant expressions are written against a Solidity harness
+    handle (``target.totalAssets()``); a Scribble annotation lives *inside* the
+    contract, so members are referenced bare. We strip a leading ``target.`` /
+    ``t.`` handle so common expressions land as valid Scribble, leaving anything
+    more exotic for the reviewer.
+    """
+    return re.sub(r"\b(?:target|t)\.", "", expr).strip()
+
+
+def extract_state_vars(source_text: str) -> list[str]:
+    """Extract contract-level state-variable names from Solidity source.
+
+    Best-effort regex scan used to scope ``#if_updated`` annotations; returns the
+    declared names in source order, de-duplicated.
+    """
+    names: list[str] = []
+    seen: set[str] = set()
+    for m in _STATE_VAR_RE.finditer(source_text):
+        name = m.group("name")
+        # Solidity keywords that can look like a declaration tail.
+        if name in ("memory", "storage", "calldata", "returns"):
+            continue
+        if name in seen:
+            continue
+        seen.add(name)
+        names.append(name)
+    return names
+
+
+def _annotation_text(kind: str, ident: str, expr: str) -> str:
+    """Render one ``///`` Scribble annotation line for *kind*/*expr*."""
+    tag = '{:msg "' + ident + '"}'
+    return f"/// #{kind} {tag} {expr};"
+
+
+def _classify(
+    inv: Invariant,
+    state_changing: set[str],
+    state_vars: set[str],
+) -> tuple[str, str]:
+    """Pick the Scribble annotation kind + target for a discovered invariant.
+
+    An invariant whose id/description names a state-changing entry point becomes
+    an ``#if_succeeds`` post-condition on that function; one that names a state
+    variable becomes an ``#if_updated`` check on that variable; everything else
+    is a contract-level ``#invariant``. Returns ``(kind, target)`` where *target*
+    is the function/variable name, or ``""`` for the contract scope.
+    """
+    haystack = f"{inv.id} {inv.description}".lower()
+    for name in sorted(state_changing, key=len, reverse=True):
+        if re.search(rf"\b{re.escape(name.lower())}\b", haystack):
+            return "if_succeeds", name
+    for var in sorted(state_vars, key=len, reverse=True):
+        if re.search(rf"\b{re.escape(var.lower())}\b", haystack):
+            return "if_updated", var
+    return "invariant", ""
+
+
+def generate_annotations(
+    invariants: list[Invariant],
+    entry_points: list[EntryPoint],
+    contract: str,
+    state_vars: list[str] | None = None,
+) -> dict:
+    """Derive a manifest of Scribble annotations from the discovered invariants.
+
+    Each invariant carrying a machine-checkable expression becomes a
+    contract-level ``#invariant``, an ``#if_succeeds`` post-condition on a
+    state-changing entry point, or an ``#if_updated`` state-variable check,
+    depending on what its id/description references. Expressionless invariants
+    become plain ``// TODO`` notes anchored to the contract, so the reviewer can
+    still see what was intended. The returned manifest is consumed by
+    :func:`render_annotated_source`.
+    """
+    sc_names = {
+        ep.name for ep in entry_points if ep.mutability not in ("view", "pure")
+    }
+    svars = set(state_vars or [])
+
+    annotations: list[dict] = []
+    armed = 0
+    todo = 0
+    for inv in invariants:
+        expr = _scribble_expression(inv.expression)
+        if not expr:
+            desc = inv.description.replace("\n", " ").strip() or inv.id
+            annotations.append({
+                "kind": "todo",
+                "target": contract,
+                "id": inv.id,
+                "expr": "",
+                "text": f"// TODO: Scribble annotation for '{inv.id}': {desc}",
+            })
+            todo += 1
+            continue
+        kind, target = _classify(inv, sc_names, svars)
+        annotations.append({
+            "kind": kind,
+            "target": target or contract,
+            "id": inv.id,
+            "expr": expr,
+            "text": _annotation_text(kind, inv.id, expr),
+        })
+        armed += 1
+
+    return {
+        "contract": contract,
+        "annotations": annotations,
+        "count": armed,
+        "todoCount": todo,
+        "invariants": [inv.id for inv in invariants],
+    }
+
+
+# -- source rendering --------------------------------------------------------
+
+
+def _insert_above(text: str, pattern: str, lines: list[str]) -> str:
+    """Insert *lines* (with matched indentation) above the first *pattern* hit."""
+    rx = re.compile(pattern, re.MULTILINE)
+    m = rx.search(text)
+    if m is None:
+        return text
+    indent = m.groupdict().get("indent") or ""
+    block = "".join(f"{indent}{line}\n" for line in lines)
+    return text[: m.start()] + block + text[m.start():]
+
+
+def _statevar_pattern(var: str) -> str:
+    return (
+        r"^(?P<indent>[ \t]*)"
+        r"(?:mapping\s*\([^;{}]*\)(?:\s*\[[^\]]*\])*"
+        r"|[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*(?:\[[^\]]*\])*)"
+        r"\s+(?:public\s+|private\s+|internal\s+|constant\s+|immutable\s+"
+        r"|override\s+|payable\s+)*"
+        rf"{re.escape(var)}\s*(?:=[^;]*)?;"
+    )
+
+
+def render_annotated_source(source_text: str, annotations: dict) -> str:
+    """Insert the ``///`` Scribble annotations above the relevant declarations.
+
+    Contract-level ``#invariant`` / ``// TODO`` lines go above the ``contract``
+    declaration; ``#if_succeeds`` lines above their ``function`` declaration; and
+    ``#if_updated`` lines above their state-variable declaration. Insertion is
+    best-effort by regex: an annotation whose anchor cannot be located is
+    silently skipped rather than corrupting the source.
+    """
+    contract = annotations.get("contract", "")
+    contract_lines: list[str] = []
+    func_map: dict[str, list[str]] = {}
+    var_map: dict[str, list[str]] = {}
+    for ann in annotations.get("annotations", []):
+        kind = ann["kind"]
+        text = ann["text"]
+        if kind in ("invariant", "todo"):
+            contract_lines.append(text)
+        elif kind == "if_succeeds":
+            func_map.setdefault(ann["target"], []).append(text)
+        elif kind == "if_updated":
+            var_map.setdefault(ann["target"], []).append(text)
+
+    out = source_text
+    for name, lines in func_map.items():
+        out = _insert_above(
+            out, rf"^(?P<indent>[ \t]*)function\s+{re.escape(name)}\b", lines)
+    for name, lines in var_map.items():
+        out = _insert_above(out, _statevar_pattern(name), lines)
+    if contract_lines:
+        out = _insert_above(
+            out,
+            rf"^(?P<indent>[ \t]*)(?:abstract\s+)?contract\s+"
+            rf"{re.escape(contract)}\b",
+            contract_lines,
+        )
+    return out
+
+
+# -- run integration ---------------------------------------------------------
+
+_INSTRUMENTED_RE = re.compile(
+    r"[Ii]nstrumented\s+(?P<count>\d+)\s+annotation", re.IGNORECASE)
+_ERROR_RE = re.compile(r"^\s*(?:error|Error|ERROR)\b.*", re.MULTILINE)
+
+
+def parse_scribble_output(text: str) -> dict:
+    """Extract the armed-annotation count and any errors from ``scribble`` output.
+
+    Returns ``{"instrumented": int, "errors": [...lines]}``. The count is taken
+    from a ``Instrumented N annotations`` line when present (0 otherwise); error
+    lines are captured so a failed arm can be surfaced.
+    """
+    instrumented = 0
+    m = _INSTRUMENTED_RE.search(text)
+    if m:
+        instrumented = int(m.group("count"))
+    errors = [line.strip() for line in _ERROR_RE.findall(text) if line.strip()]
+    return {"instrumented": instrumented, "errors": errors}
+
+
+def _select_target(
+    sources: list[tuple[str, str]], target_name: str | None,
+) -> tuple[str, str, list[EntryPoint]] | None:
+    """Pick the source with the most state-changing entry points (or a named one)."""
+    best: tuple[str, str, list[EntryPoint]] | None = None
+    best_count = -1
+    for path, text in sources:
+        eps = extract_entry_points(text)
+        contract = _primary_contract(text, Path(path).stem)
+        if target_name and contract != target_name:
+            continue
+        state_changing = sum(
+            1 for e in eps if e.mutability not in ("view", "pure"))
+        if state_changing > best_count:
+            best_count, best = state_changing, (path, text, eps)
+    if best is None or best_count <= 0:
+        return None
+    return best
+
+
+def write_annotated_source(
+    repo: Path, contract: str, annotated: str,
+) -> str:
+    """Write the annotated Solidity under ``scribble/`` and return its rel path."""
+    repo = Path(repo)
+    rel = f"{_WORKSPACE_REL_DIR}/{contract}.sol"
+    (repo / _WORKSPACE_REL_DIR).mkdir(parents=True, exist_ok=True)
+    (repo / rel).write_text(annotated)
+    return rel
+
+
+def _arm_test_run(contract: str, ok: bool, ran: bool, parsed: dict) -> dict:
+    return {
+        "method": "instrumentation",
+        "tool": "scribble",
+        "target": contract,
+        "property": "",
+        "result": "pass" if (ran and ok) else "skip",
+        "counterexample": "",
+        "duration": "",
+        "coverage": "",
+        "notes": (
+            f"armed {parsed.get('instrumented', 0)} annotation(s)"
+            if ran else "annotations written; scribble --arm not run"
+        ),
+    }
+
+
+def run_scribble(
+    repo: Path,
+    *,
+    invariants: list[Invariant] | None = None,
+    invariants_data: dict | None = None,
+    target_name: str | None = None,
+    seed_library: bool = True,
+    output_dir: Path | None = None,
+    skip_tools: bool = False,
+    timeout: int = 1800,
+) -> dict:
+    """Derive Scribble annotations, render an annotated source, and arm it.
+
+    Picks the busiest in-scope contract, derives contract/function/state-var
+    Scribble annotations from the supplied invariants (seeded with protocol-type
+    library invariants when *seed_library* is set), writes an annotated copy of
+    the source under ``scribble/``, then runs ``scribble --arm`` to produce the
+    instrumented contract the existing Foundry/Echidna harness can run against.
+    The annotated source is always written; the arm degrades gracefully
+    (``available: false``) when *skip_tools* is set or the ``scribble`` binary is
+    absent.
+    """
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+
+    repo = Path(repo)
+    result: dict = {
+        "tool": "scribble", "available": False, "ran": False, "ok": False,
+        "skippedReason": "", "contract": "", "annotationCount": 0,
+        "todoCount": 0, "generatedFiles": [], "instrumentedFiles": [],
+        "annotations": [], "testRuns": [],
+    }
+
+    selected = _select_target(gather_sources(repo), target_name)
+    if selected is None:
+        result["skippedReason"] = "no suitable target contract found"
+        return result
+
+    path, text, eps = selected
+    contract = _primary_contract(text, Path(path).stem)
+    invs = list(invariants) if invariants is not None else invariants_from_artefacts(
+        invariants_data or {})
+    if seed_library:
+        invs = _augment_with_library(invs, text)
+
+    state_vars = extract_state_vars(text)
+    manifest = generate_annotations(invs, eps, contract, state_vars)
+    annotated = render_annotated_source(text, manifest)
+    rel = write_annotated_source(repo, contract, annotated)
+
+    result["contract"] = contract
+    result["annotationCount"] = manifest["count"]
+    result["todoCount"] = manifest["todoCount"]
+    result["annotations"] = manifest["annotations"]
+    result["generatedFiles"] = [rel]
+
+    if skip_tools:
+        result["skippedReason"] = "skipped (--skip-tools)"
+        result["testRuns"] = [_arm_test_run(contract, False, False, {})]
+        return result
+    if shutil.which("scribble") is None:
+        result["skippedReason"] = "scribble not found on PATH"
+        result["testRuns"] = [_arm_test_run(contract, False, False, {})]
+        return result
+
+    result["available"] = True
+    proc = run(["scribble", "--arm", rel], cwd=repo, timeout=timeout)
+    out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    parsed = parse_scribble_output(out)
+    result["ran"] = True
+    result["ok"] = proc.returncode == 0 and not parsed["errors"]
+    result["instrumentedFiles"] = _instrumented_manifest(repo)
+    result["testRuns"] = [_arm_test_run(contract, result["ok"], True, parsed)]
+    return result
+
+
+def _instrumented_manifest(repo: Path) -> list[str]:
+    """List the Solidity files scribble armed under ``scribble/`` (rel paths)."""
+    ws = Path(repo) / _WORKSPACE_REL_DIR
+    if not ws.is_dir():
+        return []
+    return sorted(
+        str(p.relative_to(repo)) for p in ws.glob("*.sol")
+    )
+
+
+# -- folding -----------------------------------------------------------------
+
+
+def fold_into_test_results(existing: dict | None, result: dict) -> dict:
+    """Append a Scribble arm's testRun and record the instrumentation in notes."""
+    from audit_core.models import DynamicAnalysisResults
+
+    data = dict(existing) if existing else DynamicAnalysisResults().to_dict()
+    runs = list(data.get("testRuns") or [])
+    runs.extend(result.get("testRuns") or [])
+    data["testRuns"] = runs
+
+    contract = result.get("contract") or ""
+    files = result.get("instrumentedFiles") or result.get("generatedFiles") or []
+    note = (
+        f"scribble: {result.get('annotationCount', 0)} annotation(s) on "
+        f"{contract} -> {', '.join(files)}"
+    ) if contract else ""
+    if note:
+        existing_note = (data.get("notes") or "").strip()
+        data["notes"] = f"{existing_note}\n{note}".strip() if existing_note else note
+    return data
