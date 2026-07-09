@@ -4,13 +4,23 @@ Importing this package registers every detector with the pack registry (each
 module calls ``register`` at import time). :func:`run_findings` builds the
 findings artefact payload for a context.
 
-The scaffold ships no concrete detectors yet (only shared helpers in
-``_common``); the registry is intentionally empty until the detector follow-up.
+Each concrete detector module calls ``register`` at import time, so importing
+this package wires the whole Soroban detector suite into the pack registry.
 """
 
 from __future__ import annotations
 
-from audit_core.soroban.checks import _common  # noqa: F401
+from audit_core.soroban.checks import (  # noqa: F401
+    _common,
+    admin_access_control,
+    input_validation,
+    missing_require_auth,
+    storage_ttl,
+    unchecked_arithmetic,
+    unsafe_cross_contract,
+    unsafe_storage_key,
+    upgrade_authority,
+)
 from audit_core.soroban.detectors import DetectorContext, all_detectors, run_all
 from audit_core.soroban.findings import Finding
 

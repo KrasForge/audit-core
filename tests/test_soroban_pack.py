@@ -63,15 +63,23 @@ class TestArtefacts:
 
 
 class TestDetectorRegistry:
-    def test_registry_starts_empty(self):
-        # The scaffold ships no concrete detectors yet.
-        assert all_detectors() == []
+    def test_concrete_detectors_registered(self):
+        # Importing the checks package registers the concrete detector suite.
+        import audit_core.soroban.checks  # noqa: F401
 
-    def test_run_findings_shape_with_zero_detectors(self, tmp_path):
+        ids = {d.id for d in all_detectors()}
+        assert {
+            "soroban.missing-require-auth",
+            "soroban.upgrade-authority",
+            "soroban.unsafe-cross-contract",
+        } <= ids
+
+    def test_run_findings_shape_on_quiet_source(self, tmp_path):
+        # A non-contract source triggers no findings, but every detector still runs.
         ctx = DetectorContext.from_sources(tmp_path, [("lib.rs", "fn main() {}")])
         payload = run_findings(ctx)
         assert payload["findings"] == []
-        assert payload["detectorsRun"] == []
+        assert payload["detectorsRun"] == [d.id for d in all_detectors()]
         assert payload["toolsRun"] == []
         assert payload["counts"] == {"high": 0, "medium": 0, "low": 0, "info": 0}
 

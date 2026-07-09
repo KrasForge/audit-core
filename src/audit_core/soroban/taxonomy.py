@@ -83,6 +83,14 @@ _CATEGORIES: tuple[Category, ...] = (
         "Externally supplied arguments (amounts, addresses, indices) are used "
         "without bounds, non-zero, or self-transfer validation.",
     ),
+    Category(
+        "unsafe-storage-key",
+        "Unsafe / colliding storage key",
+        "medium",
+        "A storage entry is keyed by a raw attacker-influenceable value (a bare "
+        "integer / Symbol argument) rather than a typed DataKey enum, so keys "
+        "from different namespaces can collide and overwrite each other.",
+    ),
 )
 
 CATEGORIES: dict[str, Category] = {c.id: c for c in _CATEGORIES}
