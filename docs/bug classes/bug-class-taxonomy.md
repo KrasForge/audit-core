@@ -598,6 +598,29 @@ reviewer reads differ from the code that compiles. Backed by `unicode-scan` and
 
 ---
 
+## 21. Restaking / LST-LRT
+
+Canonical bug class IDs: `restaking-accounting`
+
+Bugs specific to restaking and liquid-(re)staking-token protocols (EigenLayer-style
+strategy / delegation managers, LSTs, LRTs): an exchange rate, a withdrawal queue, a
+slashing mechanism, and a delegation graph, each with a recurring accounting bug.
+Backed by `restaking-scan` (`restaking-pack.md`); manual side in 4.2 accounting review.
+
+| # | Bug Class | Description | Status | Pipeline Reference |
+|---|---|---|---|---|
+| 21.1 | Exchange-rate donation | The LST/LRT exchange rate is built from a raw balance ratio with no donation mitigation (virtual shares/offset) → a donation inflates the rate and steals from the next depositor | ✅ | `restaking-scan` `exchange-rate-donation` (`restaking-pack.md`) |
+| 21.2 | Withdrawal-queue double-completion | `completeQueuedWithdrawal` / claim pays out a queued withdrawal without marking it processed → the same withdrawal is completed more than once, draining the strategy | ✅ | `restaking-scan` `withdrawal-queue-accounting` |
+| 21.3 | Slashing rounding leak | A `slash` path computes the loss by raw division with no explicit rounding direction → rounding under slashing leaks value from the pool | ✅ | `restaking-scan` `slashing-accounting` |
+| 21.4 | Delegation share-math rounding | An `undelegate` / share-removal path converts delegated shares to underlying with a raw division and no rounding guard → drift on every delegation exit | ✅ | `restaking-scan` `delegation-share-math` |
+| 21.5 | Collateral depeg mispricing | A dependent protocol values an LST/LRT via `getRate` with no depeg / deviation guard → a collateral depeg is priced at par and under-collateralized debt looks solvent | ✅ | `restaking-scan` `collateral-depeg` |
+
+### Detection Approach for Gaps
+
+**21.1–21.5 — Restaking (`restaking-scan`):** Flags an exchange rate built from a raw ratio with no donation mitigation, a withdrawal-queue claim that never marks the request processed, `slash` / `undelegate` share math that divides without a rounding direction, and an LST priced via `getRate` with no depeg guard. Pairs with the Phase-5 restaking invariant templates and the 4.2 accounting review.
+
+---
+
 ## Impact Category ↔ Bug Class Cross-Reference
 
 One bug class can produce different impacts depending on context. This table shows the most common mappings used in Phase 7A severity prep.
