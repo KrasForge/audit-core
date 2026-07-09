@@ -368,6 +368,9 @@ Rule categories: `bridge`, `cross-chain`
 | 11.10 | Intent settlement attestation binding | Settlement trusts a cross-chain oracle / attestation with no source or replay binding (nonce, orderId, chainId) → forged or replayed fill | ✅ | `intent-scan` — settlement source/replay binding |
 | 11.11 | Missing intent deadline enforcement | `fillDeadline` / `openDeadline` expiry not enforced → a stale order is filled or a fill is accepted after expiry | ✅ | `intent-scan` — deadline enforcement |
 | 11.12 | Intent repayment address unchecked | Repayment / settlement address taken from filler input with no check → funds routed to an attacker | ✅ | `intent-scan` — repayment address validation |
+| 11.13 | LayerZero-v2 DVN / executor trust | The OApp endpoint config trusts the default or a single DVN/executor with no required-DVN threshold, or `_lzReceive` doesn't verify the configured security stack → a compromised DVN forges a message | ❌ | Manual; `bridge-scan` covers OFT message-handling |
+| 11.14 | lzCompose reentrancy / ordering | A `lzCompose` composed-message path re-enters the receiver or assumes ordered composition delivery → state corruption | ❌ | Manual — review `4.16` reentrancy |
+| 11.15 | CCIP config / sender allowlist | A CCIP receiver ignores the rate-limiter / risk-management-network config, or trusts `any2EvmMessage.sender` / `sourceChainSelector` without an allowlist → an unauthorized or unthrottled cross-chain call | ❌ | Manual; `bridge-scan` (partial) |
 
 ### Detection Approach for Gaps
 
@@ -380,6 +383,8 @@ Rule categories: `bridge`, `cross-chain`
 **11.8 — Reorg-sensitive state:** Flag logic keyed on `blockhash` / `block.number`, recent-block ordering, or deposit↔withdraw ordering with no finality gate. Model reorg depth as a first-class assumption in 2.1.3.
 
 **11.9–11.12 — ERC-7683 intents (`intent-scan`):** Flags filler-supplied order data used without validation, settlement trusting a cross-chain attestation with no source/replay binding, missing deadline enforcement, and unchecked repayment addresses.
+
+**11.13–11.15 — LayerZero-v2 / CCIP messaging stacks:** `bridge-scan` covers generic OFT message-handling; the stack-specific trust config is manual. LayerZero v2: require a DVN threshold (not just the default DVN) and non-reentrant `lzCompose`. CCIP: enforce a sender / `sourceChainSelector` allowlist and honor the rate limiter / RMN.
 
 ---
 
