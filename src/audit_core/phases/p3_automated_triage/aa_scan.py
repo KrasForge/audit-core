@@ -149,6 +149,7 @@ def find_aa_issues(sources: list[tuple[str, str]]) -> list[AaIssue]:
             if name == "validateUserOp" and _AGGREGATOR_RE.search(body) \
                     and not _SIG_BIND_RE.search(body):
                 ma = _AGGREGATOR_RE.search(body)
+                assert ma is not None  # guarded by the search() in the if above
                 issues.append(AaIssue(
                     "aggregator-unchecked", path,
                     line + body.count("\n", 0, ma.start()),
@@ -164,6 +165,7 @@ def find_aa_issues(sources: list[tuple[str, str]]) -> list[AaIssue]:
                 if name == "createAccount" and _CREATE2_RE.search(body) \
                         and not _SIG_BIND_RE.search(body):
                     mc = _CREATE2_RE.search(body)
+                    assert mc is not None  # guarded by the search() in the if above
                     issues.append(AaIssue(
                         "initcode-frontrun", path,
                         line + body.count("\n", 0, mc.start()),

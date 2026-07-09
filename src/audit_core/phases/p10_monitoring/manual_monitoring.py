@@ -39,7 +39,8 @@ def _log(msg: str) -> None:
 
 
 def _pick(cls: type, d: dict) -> dict:
-    return {k: v for k, v in d.items() if k in cls.__dataclass_fields__}
+    fields = getattr(cls, "__dataclass_fields__", {})
+    return {k: v for k, v in d.items() if k in fields}
 
 
 # ── reconstruction ─────────────────────────────────────────────────────

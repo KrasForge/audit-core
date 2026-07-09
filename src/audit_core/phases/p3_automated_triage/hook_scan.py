@@ -135,6 +135,7 @@ def find_hook_issues(sources: list[tuple[str, str]]) -> list[HookIssue]:
             if is_callback and _DELTA_OP_RE.search(body) \
                     and not _SETTLE_RE.search(body):
                 op = _DELTA_OP_RE.search(body)
+                assert op is not None  # guarded by the search() in the if above
                 issues.append(HookIssue(
                     "unsettled-delta", path,
                     line + body.count("\n", 0, op.start()),
@@ -157,6 +158,7 @@ def find_hook_issues(sources: list[tuple[str, str]]) -> list[HookIssue]:
             if name in _HOOK_FN_NAMES and _MANAGER_CALL_RE.search(body) \
                     and _DELTA_OP_RE.search(body):
                 mc = _MANAGER_CALL_RE.search(body)
+                assert mc is not None  # guarded by the search() in the if above
                 issues.append(HookIssue(
                     "hook-reentrancy", path,
                     line + body.count("\n", 0, mc.start()),

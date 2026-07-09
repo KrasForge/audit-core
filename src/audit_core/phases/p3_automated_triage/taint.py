@@ -624,9 +624,9 @@ class TaintEngine:
                     entries.append((fn, {source.pattern}))
             elif source.kind == "call_return":
                 seeds: set[str] = set()
-                for names, rhs in _assignments(fn.body):
+                for asg_names, rhs in _assignments(fn.body):
                     if re.search(source.pattern, rhs):
-                        seeds.update(n for n in names if n)
+                        seeds.update(n for n in asg_names if n)
                 if seeds:
                     entries.append((fn, seeds))
         return entries

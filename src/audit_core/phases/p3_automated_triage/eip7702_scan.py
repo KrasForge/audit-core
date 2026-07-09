@@ -140,6 +140,7 @@ def find_eip7702_issues(sources: list[tuple[str, str]]) -> list[Eip7702Issue]:
         # 3. Re-delegation storage collision (non-namespaced fixed slots).
         if _STATE_VAR_RE.search(text) and not _NAMESPACED_RE.search(text):
             m = _STATE_VAR_RE.search(text)
+            assert m is not None  # guarded by the search() in the if above
             issues.append(Eip7702Issue(
                 "redelegation-storage-collision", path,
                 _line_of(text, m.start()), m.group(0).strip()[:80],

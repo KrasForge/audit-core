@@ -147,6 +147,7 @@ def find_async_vault_issues(
                                   r"\s*=", body) \
                     and not _RESET_PENDING_RE.search(body):
                 mp = _PENDING_RE.search(body)
+                assert mp is not None  # guarded by the search() in the if above
                 issues.append(AsyncVaultIssue(
                     "pending-claimable-accounting", path,
                     line + body.count("\n", 0, mp.start()),
@@ -160,6 +161,7 @@ def find_async_vault_issues(
                     and _CLAIMABLE_RE.search(body) \
                     and _LIVE_PRICE_RE.search(body):
                 ml = _LIVE_PRICE_RE.search(body)
+                assert ml is not None  # guarded by the search() in the if above
                 issues.append(AsyncVaultIssue(
                     "price-at-claim", path,
                     line + body.count("\n", 0, ml.start()),
