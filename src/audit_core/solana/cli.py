@@ -68,6 +68,25 @@ def _cmd_solana_detect(args: argparse.Namespace) -> None:
     print(json.dumps(payload, indent=2))
 
 
+def _cmd_solana_exploit_gen(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.solana.artefacts import SOLANA_DIR
+    from audit_core.solana.exploit import run_exploit_gen
+
+    program = args.program.resolve()
+    if not program.is_dir():
+        sys.exit(f"error: {program} is not a directory")
+
+    output_dir = args.output_dir or (program / _DEFAULT_OUTPUT_DIR)
+    payload = run_exploit_gen(program, idl_path=args.idl, output_dir=output_dir)
+
+    out_path = (output_dir / SOLANA_DIR / "exploit-prep.json").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(payload, indent=2))
+    print(json.dumps(payload, indent=2))
+
+
 def _cmd_solana_threat_model(args: argparse.Namespace) -> None:
     import sys
 
@@ -268,6 +287,18 @@ def register(sub: argparse._SubParsersAction) -> None:
         help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
     )
     p_tm.set_defaults(func=_cmd_solana_threat_model)
+
+    p_exp = sub.add_parser(
+        "solana-exploit-gen",
+        help="Generate Anchor/TS exploit PoC stubs from findings into exploit-prep.json",
+    )
+    p_exp.add_argument("program", type=Path, help="Path to the Solana program / workspace")
+    p_exp.add_argument("--idl", type=Path, default=None, help="Explicit Anchor IDL path")
+    p_exp.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_exp.set_defaults(func=_cmd_solana_exploit_gen)
 
     p_doc = sub.add_parser(
         "solana-doctor",

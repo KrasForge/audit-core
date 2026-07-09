@@ -27,6 +27,7 @@ share the `audit-core` entry point.
 | `solana-fingerprint <program>` | Parse IDL + source into `fingerprint.json` (program id, instructions, accounts, PDAs, constraints, discriminators, crates). |
 | `solana-detect <program>` | Run the static detectors into `findings.json`. |
 | `solana-threat-model <program>` | Build the p2 threat model (actors, trust boundaries, invariants, assumptions) into `threat-model.json`. |
+| `solana-exploit-gen <program>` | Turn findings into Anchor/TS exploit PoC stubs (`solana/exploits/*.ts`) and an `exploit-prep.json` manifest. |
 | `solana-doctor` | Report which pack tools are available on PATH. |
 | `solana-build <program>` | Build with `anchor build` / `cargo build-sbf`; capture IDL and `.so`. |
 | `solana-cargo-audit <program>` | Run cargo-audit; fold RustSec advisories into findings. |
@@ -49,6 +50,8 @@ Written under `<output>/solana/`:
 - `threat-model.json` - p2 threat model: actors, trust boundaries, invariants,
   environment assumptions (see below).
 - `findings.json` - detector findings with per-severity counts.
+- `exploit-prep.json` - p6 exploit-PoC candidates and the paths of the Anchor/TS
+  stubs generated under `solana/exploits/` (see below).
 - Tool artefacts: `cargo-audit.json`, `sec3-xray.json`, `soteria.json`,
   `dynamic.json`.
 
@@ -136,6 +139,39 @@ programs and needs no external tools. The artefact has four sections:
 
 This mirrors the EVM p2 `threat-model.json` shape so the same downstream triage
 consumes both ecosystems.
+
+## Exploit development (p6)
+
+`solana-exploit-gen <program>` produces `exploit-prep.json`, the Solana
+manifestation of the EVM phase-6 automated exploit prep (which turns findings
+into Foundry test skeletons). It ingests the pack's detector findings and, for
+each distinct taxonomy category present, emits a runnable **Anchor / TypeScript**
+proof-of-concept test *stub* under `solana/exploits/`.
+
+- **Findings source** - the `findings` array is read from
+  `<output>/solana/findings.json` when that artefact exists, and otherwise
+  recomputed by running the static detectors, so the step works standalone
+  (`solana-detect` first is optional but recommended). A caller can also pass a
+  findings list directly.
+- **Candidates** - findings are collapsed to one candidate per category, keyed
+  off the highest-severity instance; `findingCount` keeps the tally. Each
+  candidate records its `id` (`SOL-EXP-NNN`), category/severity, the
+  representative detector, source location and instruction, an exploit
+  `classification`, and the relative `stub` path.
+- **Stubs** - each stub is keyed off the finding category via a playbook table:
+  e.g. `missing-signer-check` scaffolds a call to the guarded instruction
+  *without* the required signer, and `vault-share-accounting` scaffolds the
+  first-depositor / share-inflation sequence. Categories without a tailored
+  playbook fall back to a generic scaffold seeded from the taxonomy summary, so
+  every category yields a usable starting point. The stubs are deliberately not
+  runnable end-to-end - they `assert.fail` until the clearly-marked `// TODO`
+  fill-ins (state setup, attack steps, exploit assertion) are completed, exactly
+  like the EVM PoC skeletons. A `solana-program-test` / LiteSVM harness can be
+  dropped in the same directory for a Rust-side reproduction.
+
+The `exploit-prep.json` payload carries fingerprint provenance
+(`program` / `framework` / `programId`), the `harness` id (`anchor-ts`), the
+candidate list, the `generated` stub paths, and per-severity `counts`.
 
 ## Engine vs. Solana-pack boundary (seam note)
 
