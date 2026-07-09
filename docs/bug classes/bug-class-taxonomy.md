@@ -219,6 +219,8 @@ Rule categories: `evm-edge`
 | 7.6 | Diamond storage collision | Multiple facets write to same storage namespace without layout separation | ✅ | Graph analysis `diamondUpgradeRisks` |
 | 7.7 | Immutable variable loss on upgrade | `immutable` values baked into bytecode are lost when proxy points to new implementation | ✅ | `build_upgrade_proxy_risks` — immutable vars + upgradeable pattern co-occurrence |
 | 7.8 | `delegatecall` to self-destructible target | Target calls `selfdestruct` → proxy bricked (pre-Dencun) or state-reset (post-Dencun) | ✅ | `metamorphic-deploy` |
+| 7.9 | Implementation left initializable (missing `_disableInitializers`) | An upgradeable contract's constructor omits `_disableInitializers()`, so the logic contract itself is initializable by anyone; on UUPS the attacker then `upgradeToAndCall`s into a malicious / `selfdestruct` implementation | ✅ | `proxy-scan` (`proxy-safety.md`); review `4.7 upgradeability review`; Slither `unprotected-upgrade` |
+| 7.10 | Missing storage `__gap` in upgradeable base | An inherited upgradeable base reserves no trailing `uint256[…] __gap`; appending state to the base in a later version shifts every child contract's storage slots → layout corruption on upgrade | ✅ | Storage-layout viz (1.7.2); review `4.7 upgradeability review` |
 
 ### Detection Approach for Gaps
 
@@ -227,6 +229,10 @@ Rule categories: `evm-edge`
 **7.5 — Beacon proxy risk:** Detect `BeaconProxy` usage. Flag when beacon controls multiple proxies with no staged rollout mechanism. This is an operational risk more than a code bug — flag for auditor review.
 
 **7.7 — Immutable loss on upgrade:** Detect `immutable` variable declarations in implementation contracts that sit behind proxies. Cross-reference `upgradeModel` from fingerprint. Immutable values set in the implementation constructor are baked into the implementation bytecode, not the proxy — on upgrade they reset to the new implementation's constructor values.
+
+**7.9 — Missing `_disableInitializers`:** Flag `Initializable` / UUPS contracts whose constructor does not call `_disableInitializers()`. The implementation stays initializable; combined with the UUPS `_authorizeUpgrade` path this lets an attacker brick or hijack every proxy pointing at it.
+
+**7.10 — Missing storage `__gap`:** Flag upgradeable base contracts (inherited by others) that declare state but reserve no trailing `uint256[N] __gap`. Any state appended to the base in a later version then overlaps the child's slots — silent storage corruption on upgrade.
 
 ---
 
