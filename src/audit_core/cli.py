@@ -3513,9 +3513,26 @@ def _cmd_severity_prep(args: argparse.Namespace) -> None:
         args.threat_model, p2_dir / "threat-model.json", None, "threat-model.json",
     )
 
+    # Historical findings corpus for duplicate-likelihood scoring (7A.5).
+    corpus: list[dict] = []
+    try:
+        from audit_core.phases.p2_threat_modeling.findings_corpus import load_corpus
+
+        corpus = [
+            {
+                "id": p.id,
+                "title": p.title,
+                "classification": p.category,
+                "affectedCode": p.pattern,
+            }
+            for p in load_corpus()
+        ]
+    except Exception:  # corpus is optional — degrade gracefully
+        corpus = []
+
     result = run_automated_severity_prep(
         repo, validated_findings, test_results, scope, threat_model,
-        output_dir=p7_dir,
+        output_dir=p7_dir, corpus=corpus,
     )
 
     sp_path = p7_dir / "severity-prep.json"
@@ -3943,6 +3960,7 @@ def _cmd_remediation_check(args: argparse.Namespace) -> None:
     )
     p4_dir = output_dir / "p4_manual_review"
     p5_dir = output_dir / "p5_dynamic_analysis"
+    p6_dir = output_dir / "p6_exploit_development"
     p7_dir = output_dir / "p7_severity_triage"
     p9_dir = output_dir / "p9_remediation"
 
@@ -3958,6 +3976,10 @@ def _cmd_remediation_check(args: argparse.Namespace) -> None:
         args.triage, p7_dir / "triaged-findings.json",
         None, "triaged-findings.json",
     )
+    validated_findings = _load_json(
+        getattr(args, "validated_findings", None),
+        p6_dir / "validated-findings.json", None, "validated-findings.json",
+    )
     deployment_info: dict = {}
     if args.deployment_info and args.deployment_info.exists():
         try:
@@ -3971,6 +3993,7 @@ def _cmd_remediation_check(args: argparse.Namespace) -> None:
         deployment_info=deployment_info,
         test_results=test_results,
         triage_results=triage,
+        validated_findings=validated_findings,
         fix_branch=args.fix_branch or "",
         base_branch=args.base_branch or "",
         output_dir=p9_dir,
@@ -4131,6 +4154,7 @@ def _cmd_monitor_scaffold(args: argparse.Namespace) -> None:
     )
     p0_dir = output_dir / "p0_scoping"
     p2_dir = output_dir / "p2_threat_modeling"
+    p8_dir = output_dir / "p8_reporting"
     p10_dir = output_dir / "p10_monitoring"
 
     monitoring = _load_json(
@@ -4142,10 +4166,13 @@ def _cmd_monitor_scaffold(args: argparse.Namespace) -> None:
     scope = _load_json(
         args.scope, p0_dir / "scope.json", repo / "scope.json", "scope.json",
     )
+    report = _load_json(
+        getattr(args, "report", None), p8_dir / "report.json", None, "report.json",
+    )
 
     scaffolds, workflow = run_semi_automated_monitoring(
         repo, monitoring,
-        invariants=invariants, scope=scope, output_dir=p10_dir,
+        invariants=invariants, scope=scope, report=report, output_dir=p10_dir,
     )
 
     # Fold the emitted scaffolds + re-audit workflow back into monitoring.json.
@@ -6422,6 +6449,9 @@ def main() -> None:
     p_rc.add_argument("--findings", type=Path, default=None)
     p_rc.add_argument("--test-results", type=Path, default=None, dest="test_results")
     p_rc.add_argument("--triage", type=Path, default=None)
+    p_rc.add_argument(
+        "--validated-findings", type=Path, default=None, dest="validated_findings",
+    )
     p_rc.add_argument("--deployment-info", type=Path, default=None, dest="deployment_info")
     p_rc.add_argument("--fix-branch", type=str, default=None, dest="fix_branch")
     p_rc.add_argument("--base-branch", type=str, default=None, dest="base_branch")
@@ -6477,6 +6507,7 @@ def main() -> None:
     p_msc.add_argument("--monitoring", type=Path, default=None)
     p_msc.add_argument("--invariants", type=Path, default=None)
     p_msc.add_argument("--scope", type=Path, default=None)
+    p_msc.add_argument("--report", type=Path, default=None)
     p_msc.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
