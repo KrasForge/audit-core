@@ -159,6 +159,64 @@ contract C {
 }
 """, "fixed-gas-stipend"),
 
+    _c("intent_fill_unvalidated", """
+struct OrderData { address token; uint256 amount; uint32 fillDeadline; }
+contract S is IDestinationSettler {
+    mapping(bytes32 => bytes) public stored;
+    function fill(bytes32 orderId, bytes calldata originData, bytes calldata fillerData) external {
+        stored[orderId] = originData;
+    }
+}
+""", "unvalidated-filler-data", "missing-deadline-enforcement"),
+
+    _c("intent_settle_oracle", """
+contract OS is IOriginSettler {
+    mapping(bytes32 => bytes) public orderData;
+    function settle(bytes32 orderId, bytes calldata attestation) external {
+        settlementOracle.verify(attestation);
+        orderData[orderId] = attestation;
+    }
+}
+""", "unbound-settlement-oracle"),
+
+    _c("intent_filler_repayment", """
+contract RS is IDestinationSettler {
+    function fillOrder(bytes32 orderId, bytes calldata originData, bytes calldata fillerData) external {
+        address repayment = abi.decode(fillerData, (address));
+        IERC20(settlementToken).safeTransfer(repayment, amount);
+    }
+}
+""", "filler-controlled-repayment", "unvalidated-filler-data"),
+
+    _c("modular_install_unguarded", """
+contract A {
+    mapping(bytes4 => address) public modules;
+    function installModule(uint256 moduleTypeId, address module, bytes calldata initData) external {
+        IModule(module).onInstall(initData);
+    }
+}
+""", "unguarded-module-install", "missing-module-type-check"),
+
+    _c("modular_selector_bypass", """
+contract R is IERC7579Account {
+    mapping(bytes4 => address) internal validators;
+    function validate(bytes32 h, bytes calldata sig) external returns (uint256) {
+        address v = validators[msg.sig];
+        return IValidator(v).validate(h, sig);
+    }
+}
+""", "validator-selector-bypass"),
+
+    _c("modular_module_storage", """
+contract HookModule is IHook {
+    uint256 internal totalCalls;
+    mapping(address => uint256) internal counts;
+    function onInstall(bytes calldata data) external { totalCalls = 0; }
+    function onUninstall(bytes calldata data) external {}
+    function preCheck(address sender, uint256 value, bytes calldata d) external returns (bytes memory) { counts[sender]++; }
+}
+""", "unnamespaced-module-storage"),
+
     # -- negatives: cases labeled so a detector must NOT over-fire on the
     #    shape they target (some carry unrelated real issues, labeled too) ---
     _c("clean_checked_transfer", """
@@ -200,5 +258,33 @@ contract C {
     _c("clean_pinned_pragma", """
 pragma solidity 0.8.20;
 contract C {}
+"""),
+
+    _c("clean_intent_settler", """
+contract SafeSettler is IDestinationSettler {
+    mapping(bytes32 => bool) public filled;
+    uint32 public fillDeadline;
+    function fill(bytes32 orderId, bytes calldata originData) external {
+        require(keccak256(originData) == orderId, "bad order");
+        require(block.timestamp <= fillDeadline, "expired");
+        require(!filled[orderId], "filled");
+        filled[orderId] = true;
+    }
+}
+"""),
+
+    _c("clean_modular_account", """
+contract SafeAccount {
+    mapping(bytes4 => address) private _validators;
+    address public owner;
+    modifier onlyEntryPointOrSelf() { require(msg.sender == owner, "no"); _; }
+    function installModule(uint256 moduleTypeId, address module, bytes calldata initData)
+        external onlyEntryPointOrSelf
+    {
+        require(moduleTypeId == 1, "type");
+        require(IERC165(module).supportsInterface(0x01ffc9a7), "iface");
+        _validators[bytes4(initData)] = module;
+    }
+}
 """),
 ]

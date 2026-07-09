@@ -58,6 +58,8 @@ _PASSES: tuple[tuple[str, str, str], ...] = (
     ("aa-scan", "aa_scan", "scan_findings"),
     ("async-vault-scan", "async_vault_scan", "scan_findings"),
     ("restaking-scan", "restaking_scan", "scan_findings"),
+    ("intent-scan", "intent_scan", "scan_findings"),
+    ("modular-account-scan", "modular_account_scan", "scan_findings"),
 )
 
 

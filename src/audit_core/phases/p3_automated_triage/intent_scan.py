@@ -1,0 +1,228 @@
+"""Phase 3 - ERC-7683 cross-chain intent settlement safety pass.
+
+ERC-7683 standardises cross-chain *intents*: a user signs an order on an origin
+chain, a permissionless *filler* fulfils it on the destination chain, and a
+settlement layer (often backed by a cross-chain oracle / attestation) repays the
+filler on the origin chain. The order/intent surface — ``open`` / ``resolve`` /
+``fill`` / ``fillOrder``, the ``OrderData`` / ``ResolvedCrossChainOrder`` structs,
+and the settler / filler / oracle roles — adds a family of settlement bugs that
+are cheap to flag from source:
+
+* a ``fill`` that consumes filler-supplied ``originData`` / ``fillerData`` without
+  validating it against the resolved order — the filler controls those bytes, so
+  an unchecked decode lets it settle terms the user never signed;
+* settlement that trusts a cross-chain oracle / attestation with no source or
+  replay binding (``nonce`` / ``orderId`` / ``chainId`` / a consumed-order map),
+  so a valid attestation can be replayed or bound to the wrong order;
+* an order flow that models a ``fillDeadline`` / ``openDeadline`` but never
+  enforces its expiry, so a stale order stays fillable forever;
+* a repayment / settlement address taken straight from filler input with no
+  check, letting the filler redirect funds.
+
+Scoped to files that reference the ERC-7683 order/settlement surface. Heuristic,
+folds into triage.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+# ERC-7683 order / settlement scope markers.
+_INTENT_RE = re.compile(
+    r"ERC-?7683|CrossChainOrder|ResolvedCrossChainOrder|GaslessCrossChainOrder"
+    r"|OnchainCrossChainOrder|OrderData\b|originData|fillerData|fillDeadline"
+    r"|openDeadline|orderDataType|IOriginSettler|IDestinationSettler")
+
+_FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
+
+# Settlement-flow entry points.
+_FILL_FN = ("fill", "fillOrder", "fillOrderOutputs")
+_SETTLE_FN = ("settle", "settleOrders", "finalize", "finalizeOrder", "handle",
+              "receiveMessage")
+_OPEN_FN = ("open", "openFor", "resolve", "resolveFor")
+
+# Order-validation markers: a fill that carries any of these binds the filler
+# bytes to the resolved order rather than trusting them blindly.
+_ORDER_VALIDATION_RE = re.compile(
+    r"require\s*\(|revert\b|keccak256|resolvedOrder|_resolve\b|\bresolve\s*\("
+    r"|orderId\s*==|==\s*orderId|verifyOrder|_validateOrder|_checkOrder")
+
+# Replay / source binding on a settlement: a consumed-order map, a nonce, or a
+# chain/order id check.
+_REPLAY_BIND_RE = re.compile(
+    r"filled\s*\[|processed\s*\[|used\s*\[|consumed\s*\[|seen\s*\[|executed\s*\["
+    r"|settled\s*\[|\bnonce\b|chainId|require\s*\(\s*!|_markUsed|_consume")
+
+# A cross-chain oracle / attestation the settlement trusts.
+_ORACLE_RE = re.compile(
+    r"oracle|attestation|\battest\b|\bproof\b|\bverify\b|isValidated"
+    r"|settlementOracle|IOracle", re.IGNORECASE)
+
+# Filler-supplied input.
+_FILLER_INPUT_RE = re.compile(r"fillerData|originData")
+
+# A value / token payout.
+_VALUE_OUT_RE = re.compile(
+    r"\.transfer\s*\(|safeTransfer\s*\(|\.call\s*\{\s*value|sendValue\s*\(")
+
+# Deadline enforcement (either the field name or a timestamp comparison).
+_DEADLINE_RE = re.compile(r"[Dd]eadline|block\.timestamp")
+
+
+@dataclass(frozen=True)
+class IntentIssue:
+    """An ERC-7683 cross-chain intent settlement exposure."""
+
+    shape: str  # unvalidated-filler-data | unbound-settlement-oracle
+    #             | missing-deadline-enforcement | filler-controlled-repayment
+    file: str
+    line: int
+    snippet: str
+    rationale: str
+
+    def to_dict(self) -> dict:
+        return {
+            "shape": self.shape,
+            "file": self.file,
+            "line": self.line,
+            "snippet": self.snippet,
+            "rationale": self.rationale,
+        }
+
+
+def _line_of(text: str, pos: int) -> int:
+    return text.count("\n", 0, pos) + 1
+
+
+def _func_bodies(text: str) -> list[tuple[str, str, int]]:
+    out: list[tuple[str, str, int]] = []
+    for m in _FUNC_RE.finditer(text):
+        brace = text.find("{", m.end())
+        semi = text.find(";", m.end())
+        if brace == -1 or (semi != -1 and semi < brace):
+            continue
+        depth, j = 0, brace
+        while j < len(text):
+            if text[j] == "{":
+                depth += 1
+            elif text[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        sig = text[m.start():brace]
+        out.append((m.group(1), sig + text[brace:j + 1],
+                    text.count("\n", 0, m.start()) + 1))
+    return out
+
+
+def find_intent_issues(sources: list[tuple[str, str]]) -> list[IntentIssue]:
+    """Flag ERC-7683 cross-chain intent settlement hazards in intent files."""
+    issues: list[IntentIssue] = []
+    for path, text in sources:
+        if not _INTENT_RE.search(text):
+            continue
+        models_deadline = bool(re.search(r"fillDeadline|openDeadline", text))
+
+        for name, body, line in _func_bodies(text):
+            is_fill = name in _FILL_FN
+            is_settle = name in _SETTLE_FN
+            is_open = name in _OPEN_FN
+
+            # 1. fill consumes filler-supplied bytes with no order validation.
+            if is_fill and _FILLER_INPUT_RE.search(body) \
+                    and not _ORDER_VALIDATION_RE.search(body):
+                issues.append(IntentIssue(
+                    "unvalidated-filler-data", path, line, f"function {name}",
+                    f"{name} consumes filler-supplied originData/fillerData "
+                    "without validating it against the resolved order; the filler "
+                    "controls those bytes, so it can settle terms the user never "
+                    "signed — bind the decoded data to the resolved order "
+                    "(keccak/orderId) before acting on it"))
+
+            # 2. settlement trusts an oracle/attestation with no replay binding.
+            if is_settle and _ORACLE_RE.search(body) \
+                    and not _REPLAY_BIND_RE.search(body):
+                mo = _ORACLE_RE.search(body)
+                assert mo is not None  # guarded by the search() in the if above
+                issues.append(IntentIssue(
+                    "unbound-settlement-oracle", path,
+                    line + body.count("\n", 0, mo.start()), mo.group(0).strip(),
+                    f"{name} trusts a cross-chain oracle/attestation with no "
+                    "source or replay binding (nonce / orderId / chainId / a "
+                    "consumed-order map); a valid attestation can be replayed or "
+                    "bound to the wrong order"))
+
+            # 3. fill/open flow models a deadline it never enforces.
+            if (is_fill or is_open) and models_deadline \
+                    and _FILLER_INPUT_RE.search(body) \
+                    and not _DEADLINE_RE.search(body):
+                issues.append(IntentIssue(
+                    "missing-deadline-enforcement", path, line, f"function {name}",
+                    f"{name} settles an order whose model carries a "
+                    "fillDeadline/openDeadline, but the function never enforces "
+                    "expiry; a stale order stays fillable forever — require "
+                    "block.timestamp <= the order deadline"))
+
+            # 4. repayment address taken from filler input with no check.
+            if (is_fill or is_settle) and _FILLER_INPUT_RE.search(body) \
+                    and _VALUE_OUT_RE.search(body) and "require" not in body:
+                mv = _VALUE_OUT_RE.search(body)
+                assert mv is not None  # guarded by the search() in the if above
+                issues.append(IntentIssue(
+                    "filler-controlled-repayment", path,
+                    line + body.count("\n", 0, mv.start()), mv.group(0).strip(),
+                    f"{name} pays out to an address derived from filler-supplied "
+                    "input with no validation; the filler can redirect the "
+                    "repayment/settlement — take the recipient from the resolved "
+                    "order and check it"))
+    return issues
+
+
+# -- static-analysis output --------------------------------------------------
+
+from dataclasses import asdict  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+from audit_core.models import (  # noqa: E402
+    StaticAnalysis,
+    StaticAnalysisFinding,
+    StaticAnalysisRun,
+)
+
+_TAG = "erc7683-intent"
+_META = {
+    "unvalidated-filler-data": ("high", "medium"),
+    "unbound-settlement-oracle": ("high", "medium"),
+    "missing-deadline-enforcement": ("medium", "medium"),
+    "filler-controlled-repayment": ("high", "low"),
+}
+
+
+def scan_findings(sources: list[tuple[str, str]]) -> list[StaticAnalysisFinding]:
+    out: list[StaticAnalysisFinding] = []
+    for issue in find_intent_issues(sources):
+        sev, conf = _META.get(issue.shape, ("medium", "medium"))
+        out.append(StaticAnalysisFinding(
+            detector=issue.shape, severity=sev, file=issue.file, line=issue.line,
+            description=f"[{_TAG}] {issue.rationale}", confidence=conf))
+    return out
+
+
+def scan_repo(repo: Path) -> list[StaticAnalysisFinding]:
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+
+    return scan_findings(gather_sources(Path(repo)))
+
+
+def fold_into_static_analysis(
+    existing: dict | None, findings: list[StaticAnalysisFinding],
+) -> dict:
+    data = dict(existing) if existing else StaticAnalysis().to_dict()
+    runs = list(data.get("runs") or [])
+    runs.append(asdict(StaticAnalysisRun(
+        tool="intent-scan", command="audit-core intent-scan",
+        pathFilters=[], findings=findings)))
+    data["runs"] = runs
+    return data
