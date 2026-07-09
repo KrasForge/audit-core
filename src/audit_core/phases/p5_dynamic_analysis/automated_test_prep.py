@@ -781,6 +781,81 @@ def run_differential_scaffold_generation(
     return scaffolds
 
 
+# ── 5A.4  LLM Fuzz-Handler Synthesis (fuzz-utils-llm) ────────────────────
+
+_FUZZ_LLM_SYSTEM = (
+    "You are a smart-contract fuzzing expert. Given a protocol's discovered "
+    "invariants and fingerprint, propose additional concrete fuzz handlers and "
+    "invariant properties a Foundry/Echidna campaign should assert — richer than "
+    "template scaffolds. Prefer accounting-conservation, monotonicity, and "
+    "authorization properties with realistic bound/seed hints. Respond with JSON "
+    '{"handlers": [{"property": str, "category": str, "confidence": '
+    '"high|medium|low"}]}.'
+)
+
+
+def enrich_fuzz_handlers_llm(
+    prep: SuitePrep,
+    fingerprint: dict,
+    *,
+    output_dir: Path | None = None,
+) -> int:
+    """5A.4 — synthesize richer fuzz handlers/invariants via LLM.
+
+    Appends LLM-proposed properties to ``prep.discoveredInvariants`` tagged
+    ``source="llm"``. Returns the number added; a no-op (0) when no backend is
+    configured or the call fails, leaving the template-discovered set intact.
+    """
+    from audit_core.llm import available, complete_json, model_for_task
+
+    if not available():
+        _log("LLM backend not available, skipping fuzz-handler synthesis")
+        return 0
+
+    fp_summary = {
+        k: fingerprint[k]
+        for k in ("category", "type", "standards", "patterns", "name")
+        if k in fingerprint
+    }
+    existing = [
+        {"property": i.property, "category": i.category}
+        for i in prep.discoveredInvariants
+    ]
+    user_prompt = (
+        "## Fingerprint\n\n```json\n" + json.dumps(fp_summary, indent=2) + "\n```\n\n"
+        "## Already-discovered invariants\n\n```json\n"
+        + json.dumps(existing, indent=2)[:8000] + "\n```"
+    )
+
+    try:
+        result = complete_json(
+            _FUZZ_LLM_SYSTEM, user_prompt,
+            model=model_for_task("poc_scaffolding"),
+        )
+    except Exception:  # noqa: BLE001 — LLM failure must degrade gracefully
+        _log("LLM fuzz-handler synthesis failed")
+        return 0
+
+    added = 0
+    for h in result.get("handlers", []):
+        if not isinstance(h, dict):
+            continue
+        prop = h.get("property") or h.get("handler")
+        if not prop:
+            continue
+        prep.discoveredInvariants.append(DiscoveredInvariant(
+            source="llm",
+            property=str(prop)[:400],
+            confidence=str(h.get("confidence", "medium")),
+            category=str(h.get("category", "fuzz-handler")),
+        ))
+        added += 1
+
+    if output_dir:
+        save_raw(output_dir, "llm-fuzz-handlers", json.dumps(result, indent=2))
+    return added
+
+
 # ── Orchestrator ─────────────────────────────────────────────────────────
 
 
@@ -792,8 +867,14 @@ def run_automated_test_prep(
     *,
     output_dir: Path | None = None,
     skip_tools: bool = False,
+    llm: bool = False,
 ) -> SuitePrep:
-    """Phase 5A orchestrator — run all automated test prep modules."""
+    """Phase 5A orchestrator — run all automated test prep modules.
+
+    When *llm* is set and an LLM backend is configured, the 5A.4 fuzz-utils-llm
+    step synthesizes richer fuzz handler / invariant candidates on top of the
+    template-discovered ones (tagged ``source: "llm"``); it is a no-op otherwise.
+    """
     _log("starting automated test prep")
 
     # 5A.1
@@ -825,6 +906,12 @@ def run_automated_test_prep(
         discoveredInvariants=invariants,
         differentialScaffolds=scaffolds,
     )
+
+    # 5A.4 — optional LLM fuzz-handler synthesis (fuzz-utils-llm).
+    if llm:
+        _log("── 5A.4 LLM Fuzz-Handler Synthesis ──")
+        added = enrich_fuzz_handlers_llm(prep, fingerprint, output_dir=output_dir)
+        _log(f"LLM added {added} fuzz handler/invariant candidate(s)")
 
     if output_dir:
         save_raw(output_dir, "test-prep-summary", json.dumps(prep.to_dict(), indent=2))

@@ -108,12 +108,15 @@ def test_all_tools_registered() -> None:
         "smtcheck",
         "formal_verify",
         "mutation_test",
+        "gas_dos_test",
+        "async_composition",
         "test_results",
         "exploit_prep", "exploit_validation", "validated_findings",
         "economic_modeling", "exploit_chains",
         "pack_bridge",
         "severity_prep", "severity_calibration", "severity_triage",
         "report_prep", "report_validation", "report_write",
+        "disclosure",
         "remediation_check", "remediation_review", "remediation_finalize",
         "monitoring_setup", "monitor_scaffold", "monitor_finalize",
         "scope_conflicts", "scope_signoff",
@@ -151,8 +154,11 @@ def test_artifact_map_completeness() -> None:
     assert "report-validation.json" in _ARTIFACT_MAP
     assert "report.json" in _ARTIFACT_MAP
     assert "mutation-results.json" in _ARTIFACT_MAP
+    assert "gas-dos.json" in _ARTIFACT_MAP
     assert "exploit-chains.json" in _ARTIFACT_MAP
-    assert len(_ARTIFACT_MAP) == 51
+    assert "async-composition.json" in _ARTIFACT_MAP
+    assert "disclosure.json" in _ARTIFACT_MAP
+    assert len(_ARTIFACT_MAP) == 54
 
 
 def test_read_artifact_unknown() -> None:
@@ -617,7 +623,7 @@ def test_list_artifacts_tool(tmp_path: Path) -> None:
         loop.close()
         data = json.loads(result[0].text)
         assert "artifacts" in data
-        assert len(data["artifacts"]) == 51
+        assert len(data["artifacts"]) == 54
         # All should show exists=False on empty dir
         assert all(a["exists"] is False for a in data["artifacts"])
         # Check structure

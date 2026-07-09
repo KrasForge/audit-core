@@ -3079,6 +3079,7 @@ def _cmd_test_prep(args: argparse.Namespace) -> None:
         repo, scope, fingerprint, provenance,
         output_dir=p5_dir,
         skip_tools=args.skip_tools,
+        llm=getattr(args, "llm", False),
     )
 
     tp_path = p5_dir / "test-prep.json"
@@ -3409,6 +3410,33 @@ def _cmd_mutation_test(args: argparse.Namespace) -> None:
     p5_dir.mkdir(parents=True, exist_ok=True)
     _emit(
         p5_dir / "mutation-results.json", result,
+        markdown=getattr(args, "markdown", False),
+    )
+
+
+def _cmd_gas_dos_test(args: argparse.Namespace) -> None:
+    from audit_core.phases.p5_dynamic_analysis.gas_dos_testing import (
+        run_gas_dos_testing,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    scope = _load_json(
+        args.scope, output_dir / "p0_scoping" / "scope.json", None, "scope.json",
+    )
+    result = run_gas_dos_testing(
+        repo,
+        scope=scope or None,
+        output_dir=output_dir,
+        skip_tools=args.skip_tools,
+        block_gas_limit=args.block_gas_limit,
+    )
+    p5_dir = output_dir / "p5_dynamic_analysis"
+    p5_dir.mkdir(parents=True, exist_ok=True)
+    _emit(
+        p5_dir / "gas-dos.json", result,
         markdown=getattr(args, "markdown", False),
     )
 
@@ -3860,11 +3888,47 @@ def _cmd_report_validation(args: argparse.Namespace) -> None:
     result = run_semi_automated_report_validation(
         repo, report_prep, triaged_findings, scope, threat_model,
         output_dir=p8_dir,
+        llm=getattr(args, "llm", False),
     )
 
     rv_path = p8_dir / "report-validation.json"
     rv_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(rv_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+
+
+def _cmd_disclosure(args: argparse.Namespace) -> None:
+    from audit_core.phases.p8_reporting.disclosure_embargo import (
+        run_disclosure_embargo,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p0_dir = output_dir / "p0_scoping"
+    p7_dir = output_dir / "p7_severity_triage"
+    p8_dir = output_dir / "p8_reporting"
+
+    triaged = _load_json(
+        args.triaged_findings, p7_dir / "triaged-findings.json",
+        None, "triaged-findings.json",
+    )
+    terms = _load_json(
+        args.engagement_terms, p0_dir / "engagement-terms.json",
+        None, "engagement-terms.json",
+    )
+    result = run_disclosure_embargo(
+        triaged or None,
+        terms or None,
+        report_date=args.report_date or "",
+        today=args.today or "",
+        vendor_ack_days=args.vendor_ack_days,
+        fix_days=args.fix_days,
+    )
+
+    out_path = p8_dir / "disclosure.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(out_path, result, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_report_write(args: argparse.Namespace) -> None:
@@ -3957,6 +4021,32 @@ def _cmd_review_prep(args: argparse.Namespace) -> None:
     out_path = p4_dir / "review-prep.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(out_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+
+
+def _cmd_async_composition(args: argparse.Namespace) -> None:
+    from audit_core.phases.p4_manual_review.async_composition_review import (
+        run_async_composition_review,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p1 = output_dir / "p1_fingerprinting"
+    p2 = output_dir / "p2_threat_modeling"
+    p4 = output_dir / "p4_manual_review"
+
+    atk = _load_json(
+        args.attack_surface, p1 / "attack-surface.json", None, "attack-surface.json",
+    )
+    tm = _load_json(
+        args.threat_model, p2 / "threat-model.json", None, "threat-model.json",
+    )
+    result = run_async_composition_review(atk or None, threat_model=tm or None)
+
+    out_path = p4 / "async-composition.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(out_path, result, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_review_workspace(args: argparse.Namespace) -> None:
@@ -6206,6 +6296,10 @@ def main() -> None:
         "--skip-tools", action="store_true",
         help="Skip external tools (forge, hardhat, ape, trace2inv, …)",
     )
+    p_tp.add_argument(
+        "--llm", action="store_true",
+        help="Enable LLM fuzz-handler synthesis (5A.4; requires LLM_BACKEND env var)",
+    )
     p_tp.set_defaults(func=_cmd_test_prep)
 
     # ── 5B gen-invariants ────────────────────────────────────────────
@@ -6344,6 +6438,31 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_mt.set_defaults(func=_cmd_mutation_test)
+
+    # ── 5.11 gas-dos-test ────────────────────────────────────────────
+    p_gdt = sub.add_parser(
+        "gas-dos-test",
+        aliases=["gdt"],
+        help="Phase 5.11 — dynamic gas & DoS testing → gas-dos.json",
+    )
+    p_gdt.add_argument("repo", type=Path, help="Path to the target repository")
+    p_gdt.add_argument("--scope", type=Path, default=None)
+    p_gdt.add_argument(
+        "--block-gas-limit", type=int, default=30_000_000, dest="block_gas_limit",
+        help="Block gas limit used to project the DoS threshold (default: 30M)",
+    )
+    p_gdt.add_argument(
+        "--skip-tools", action="store_true",
+        help="Do not invoke forge; emit the static hotspot plan + harness only",
+    )
+    p_gdt.add_argument(
+        "--markdown", action="store_true", help="Also write a Markdown sibling",
+    )
+    p_gdt.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_gdt.set_defaults(func=_cmd_gas_dos_test)
 
     # ── 5B test-workspace ────────────────────────────────────────────
     p_tw = sub.add_parser(
@@ -6580,6 +6699,10 @@ def main() -> None:
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
+    p_rv.add_argument(
+        "--llm", action="store_true",
+        help="Enable LLM dispute defense (8B.6; requires LLM_BACKEND env var)",
+    )
     p_rv.set_defaults(func=_cmd_report_validation)
 
     # ── 8C report-write ──────────────────────────────────────────────
@@ -6605,6 +6728,40 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_rw.set_defaults(func=_cmd_report_write)
+
+    # ── 8.6 disclosure ───────────────────────────────────────────────
+    p_disc = sub.add_parser(
+        "disclosure",
+        aliases=["disc"],
+        help="Phase 8.6 — disclosure & embargo plan → disclosure.json",
+    )
+    p_disc.add_argument("repo", type=Path, help="Path to the target repository")
+    p_disc.add_argument("--triaged-findings", type=Path, default=None, dest="triaged_findings")
+    p_disc.add_argument("--engagement-terms", type=Path, default=None, dest="engagement_terms")
+    p_disc.add_argument(
+        "--report-date", type=str, default=None, dest="report_date",
+        help="ISO date the report is delivered (day 0); enables absolute dates",
+    )
+    p_disc.add_argument(
+        "--today", type=str, default=None,
+        help="ISO date to evaluate the public-release gate against",
+    )
+    p_disc.add_argument(
+        "--vendor-ack-days", type=int, default=3, dest="vendor_ack_days",
+        help="Days from delivery to vendor acknowledgement (default: 3)",
+    )
+    p_disc.add_argument(
+        "--fix-days", type=int, default=30, dest="fix_days",
+        help="Days from delivery to fix deployment (default: 30)",
+    )
+    p_disc.add_argument(
+        "--markdown", action="store_true", help="Also write a Markdown sibling",
+    )
+    p_disc.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_disc.set_defaults(func=_cmd_disclosure)
 
     # ── 4A review-prep ───────────────────────────────────────────────
     p_rwp = sub.add_parser(
@@ -6649,6 +6806,24 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_rws.set_defaults(func=_cmd_review_workspace)
+
+    # ── 4.8 async-composition ────────────────────────────────────────
+    p_ac = sub.add_parser(
+        "async-composition",
+        aliases=["ac"],
+        help="Phase 4.8 — async-composition review lane → async-composition.json",
+    )
+    p_ac.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ac.add_argument("--attack-surface", type=Path, default=None, dest="attack_surface")
+    p_ac.add_argument("--threat-model", type=Path, default=None, dest="threat_model")
+    p_ac.add_argument(
+        "--markdown", action="store_true", help="Also write a Markdown sibling",
+    )
+    p_ac.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ac.set_defaults(func=_cmd_async_composition)
 
     # ── 4C add-finding ───────────────────────────────────────────────
     p_af = sub.add_parser(
@@ -6944,6 +7119,11 @@ def main() -> None:
     from audit_core.stylus.cli import register as _register_stylus
 
     _register_stylus(sub)
+
+    # ── Fuel / Sway pack (seamed) ────────────────────────────────────────
+    from audit_core.sway.cli import register as _register_sway
+
+    _register_sway(sub)
 
     # Apply .audit-core.toml defaults across subcommands. Precedence is
     # CLI flag > config file > built-in default: argparse only falls back to a

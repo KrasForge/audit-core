@@ -2459,6 +2459,33 @@ async def review_workspace(
     return await _write_and_return(p4 / "review-workspace.json", result.to_dict(), ctx)
 
 
+@mcp.tool()
+async def async_composition(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 4.8 — Async-composition review lane.
+
+    Turns the upstream async signals (attack-surface.json async boundaries +
+    lifecycle) into a ranked manual-review lane: each async / cross-message
+    boundary gets its lifecycle phase, the composition hazard it invites
+    (reentrancy / ordering / stale-read / double-claim), the invariant that must
+    hold across the async gap, and a reviewer prompt. Writes
+    p4_manual_review/async-composition.json.
+    """
+    from audit_core.phases.p4_manual_review.async_composition_review import (
+        run_async_composition_review,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p4 = o / "p4_manual_review"
+    atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
+    tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
+    result = run_async_composition_review(atk or None, threat_model=tm or None)
+    return await _write_and_return(p4 / "async-composition.json", result, ctx)
+
+
 # ── Phase 4C Tools (Human-in-the-Loop Findings Collection) ────────────
 
 
@@ -2625,9 +2652,14 @@ async def test_prep(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    llm: bool = False,
     ctx: Context | None = None,
 ) -> dict:
-    """Phase 5A — Test prep: existing suite analysis, invariant discovery, differential scaffolds."""
+    """Phase 5A — Test prep: existing suite analysis, invariant discovery, differential scaffolds.
+
+    With llm=true and an LLM backend configured, the 5A.4 fuzz-utils-llm step
+    synthesizes richer fuzz handler / invariant candidates (tagged source=llm).
+    """
     from audit_core.phases.p5_dynamic_analysis.automated_test_prep import (
         run_automated_test_prep,
     )
@@ -2638,7 +2670,7 @@ async def test_prep(
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     prov = _upstream(o, "p0_scoping", "provenance.json")
     result = run_automated_test_prep(
-        r, scope, fp, prov, output_dir=p5, skip_tools=skip_tools,
+        r, scope, fp, prov, output_dir=p5, skip_tools=skip_tools, llm=llm,
     )
     return await _write_and_return(p5 / "test-prep.json", result.to_dict(), ctx)
 
@@ -2917,6 +2949,42 @@ async def mutation_test(
         max_per_file=max_per_file,
     )
     return await _write_and_return(p5 / "mutation-results.json", result, ctx)
+
+
+@mcp.tool()
+async def gas_dos_test(
+    repo: str,
+    output_dir: str | None = None,
+    block_gas_limit: int = 30_000_000,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 5.11 — Dynamic gas & DoS testing.
+
+    Statically finds gas-scaling / DoS hotspots in the in-scope Solidity —
+    unbounded loops over caller-growable collections, external calls inside loops
+    (push-payment DoS), per-iteration storage writes, and uncapped array growth —
+    classified by growth class and ranked. Scaffolds a Foundry gas-scaling
+    harness, and when a gas-curves.json interchange file is present folds the
+    measured curves into a projected DoS threshold (input size at which gas
+    crosses a fraction of the block limit). Degrades gracefully with no forge.
+    Writes p5_dynamic_analysis/gas-dos.json.
+    """
+    from audit_core.phases.p5_dynamic_analysis.gas_dos_testing import (
+        run_gas_dos_testing,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p5 = o / "p5_dynamic_analysis"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    result = run_gas_dos_testing(
+        r,
+        scope=scope or None,
+        output_dir=o,
+        skip_tools=skip_tools,
+        block_gas_limit=block_gas_limit,
+    )
+    return await _write_and_return(p5 / "gas-dos.json", result, ctx)
 
 
 @mcp.tool()
@@ -3221,9 +3289,14 @@ async def report_prep(
 async def report_validation(
     repo: str,
     output_dir: str | None = None,
+    llm: bool = False,
     ctx: Context | None = None,
 ) -> dict:
-    """Phase 8B — Report validation: hardening checks, completeness, packaging, compliance, disputes."""
+    """Phase 8B — Report validation: hardening checks, completeness, packaging, compliance, disputes.
+
+    With llm=true and an LLM backend configured, the 8B.6 llm-dispute-defense
+    step drafts a finding-specific rebuttal for each dispute.
+    """
     from audit_core.phases.p8_reporting.semi_automated_report_validation import (
         run_semi_automated_report_validation,
     )
@@ -3235,7 +3308,7 @@ async def report_validation(
     scope = _upstream(o, "p0_scoping", "scope.json")
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
     result = run_semi_automated_report_validation(
-        r, rp, triaged, scope, tm, output_dir=p8,
+        r, rp, triaged, scope, tm, output_dir=p8, llm=llm,
     )
     return await _write_and_return(p8 / "report-validation.json", result.to_dict(), ctx)
 
@@ -3264,6 +3337,42 @@ async def report_write(
         r, rp, rv, triaged, vf, scope, fp, tm, output_dir=p8,
     )
     return await _write_and_return(p8 / "report.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
+async def disclosure(
+    repo: str,
+    output_dir: str | None = None,
+    report_date: str = "",
+    today: str = "",
+    vendor_ack_days: int = 3,
+    fix_days: int = 30,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 8.6 — Disclosure & embargo plan.
+
+    Builds a responsible-disclosure plan from triaged-findings.json and the
+    engagement's disclosure terms: per-finding embargo windows (scaled by
+    severity, or from the engagement's embargoDays), a coordinated-disclosure
+    timeline (report → vendor-ack → fix-deployed → public-release), the parties
+    to notify, and a public-release gate that stays CLOSED until the embargo
+    elapses. Dates are inputs (report_date, today), so the plan is deterministic.
+    Writes p8_reporting/disclosure.json.
+    """
+    from audit_core.phases.p8_reporting.disclosure_embargo import (
+        run_disclosure_embargo,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p8 = o / "p8_reporting"
+    triaged = _upstream(o, "p7_severity_triage", "triaged-findings.json")
+    terms = _upstream(o, "p0_scoping", "engagement-terms.json")
+    result = run_disclosure_embargo(
+        triaged or None, terms or None,
+        report_date=report_date, today=today,
+        vendor_ack_days=vendor_ack_days, fix_days=fix_days,
+    )
+    return await _write_and_return(p8 / "disclosure.json", result, ctx)
 
 
 # ── Phase 9 Tool ───────────────────────────────────────────────────────
@@ -3560,6 +3669,7 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "p3-visualizations.json": ("p3_automated_triage", "Visualizations: CFGs, storage maps, decompilations (Phase 3)", "visualizations.json"),
     "review-prep.json": ("p4_manual_review", "Review prep: transfer sites, auth, CVEs, gas patterns"),
     "review-workspace.json": ("p4_manual_review", "Review workspace: accounting, diff targets, MEV, fuzz scaffolds"),
+    "async-composition.json": ("p4_manual_review", "Async-composition review lane: boundaries, hazards, invariants"),
     "findings.json": ("p4_manual_review", "Findings: all findings from 14 manual review lanes"),
     "suspicious-sites.json": ("p4_manual_review", "Suspicious sites: not yet confirmed, manual triage"),
     "exploit-candidates.json": ("p4_manual_review", "Exploit candidates: ready for Phase 6 PoC construction"),
@@ -3568,6 +3678,7 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "test-workspace.json": ("p5_dynamic_analysis", "Test workspace: fuzz campaigns, mocks"),
     "test-results.json": ("p5_dynamic_analysis", "Test results: run outcomes, violations, coverage"),
     "mutation-results.json": ("p5_dynamic_analysis", "Mutation testing: plan, survivors, score"),
+    "gas-dos.json": ("p5_dynamic_analysis", "Gas/DoS testing: hotspots, gas curves, thresholds"),
     "exploit-prep.json": ("p6_exploit_development", "Exploit prep: candidates with economics"),
     "exploit-chains.json": ("p6_exploit_development", "Chained exploits: ranked multi-step attack chains"),
     "exploit-validation.json": ("p6_exploit_development", "Exploit validation: checklists, incentives"),
@@ -3579,6 +3690,7 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "report-prep.json": ("p8_reporting", "Report prep: finding IDs, write-ups, template"),
     "report-validation.json": ("p8_reporting", "Report validation: hardening, completeness, compliance, disputes"),
     "report.json": ("p8_reporting", "Report: final audit report with executive summary and findings"),
+    "disclosure.json": ("p8_reporting", "Disclosure & embargo: timeline, per-finding embargo, public-release gate"),
     "remediation.json": ("p9_remediation", "Remediation: fixes, deployment, readiness, knowledge, statuses, sign-off"),
     "remediation-review.json": ("p9_remediation", "Remediation review: fix-diff classification, regression risk, incomplete fixes"),
     "monitoring.json": ("p10_monitoring", "Monitoring: alert monitors, incident response, continuous re-audit, bug bounty, scaffolds"),

@@ -42,12 +42,14 @@ class TestRegistry:
             "review-prep.json", "review-workspace.json",
             "findings.json", "suspicious-sites.json",
             "exploit-candidates.json", "untested-invariants.json",
+            "async-composition.json",
             "test-prep.json", "test-workspace.json", "test-results.json",
-            "mutation-results.json",
+            "mutation-results.json", "gas-dos.json",
             "exploit-prep.json", "exploit-validation.json", "validated-findings.json",
             "economic-modeling.json", "exploit-chains.json",
             "severity-prep.json", "severity-calibration.json", "triaged-findings.json",
             "report-prep.json", "report-validation.json", "report.json",
+            "disclosure.json",
             "remediation.json",
         }
         assert set(_RENDERERS.keys()) == expected

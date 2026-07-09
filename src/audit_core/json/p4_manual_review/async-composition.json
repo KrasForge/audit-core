@@ -1,0 +1,16 @@
+{
+  "items": [
+    {
+      "id": "",
+      "site": "",
+      "files": [],
+      "lifecyclePhase": "request | pending | claim | settle | callback | unknown",
+      "hazard": "reentrancy | ordering | stale-read | double-claim",
+      "invariant": "",
+      "reviewerPrompt": "",
+      "severity": ""
+    }
+  ],
+  "boundaryCount": 0,
+  "notes": ""
+}

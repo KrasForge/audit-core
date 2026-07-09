@@ -1750,6 +1750,43 @@ def _render_mutation_results(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_gas_dos(d: dict) -> str:
+    parts: list[str] = [_h1("Dynamic Gas & DoS Testing")]
+    hotspots = d.get("hotspots", [])
+    scaling = d.get("scalingResults", [])
+    parts.append(
+        f"**Status:** {d.get('status', 'planned')} | "
+        f"**Files:** {d.get('filesAnalyzed', 0)} | "
+        f"**Hotspots:** {len(hotspots)} | "
+        f"**Block gas limit:** {d.get('blockGasLimit', 0)}"
+    )
+
+    if hotspots:
+        parts.append(_h2(f"Gas / DoS Hotspots ({len(hotspots)})"))
+        parts.append(_table(
+            ["ID", "Sev", "Kind", "Growth", "File:Line", "Function"],
+            [[h.get("id", ""), h.get("severity", ""), h.get("kind", ""),
+              h.get("growthClass", ""),
+              f"{h.get('file', '')}:{h.get('line', '')}", h.get("function", "")]
+             for h in hotspots],
+        ))
+
+    crossed = [s for s in scaling if s.get("crossesLimitAt")]
+    if crossed:
+        parts.append(_h2(f"Measured DoS thresholds ({len(crossed)})"))
+        parts.append(_table(
+            ["Hotspot", "Function", "Crosses gate at input size"],
+            [[s.get("hotspotId", ""), s.get("function", ""),
+              str(s.get("crossesLimitAt", ""))] for s in crossed],
+        ))
+
+    if d.get("harnessScaffoldPath"):
+        parts.append(f"**Gas-scaling harness:** `{d['harnessScaffoldPath']}`")
+
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
 # ---------------------------------------------------------------------------
 # Phase 6
 # ---------------------------------------------------------------------------
@@ -2031,6 +2068,43 @@ def _render_report_validation(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_disclosure(d: dict) -> str:
+    parts: list[str] = [_h1("Disclosure & Embargo Plan")]
+    gate = "OPEN ✓" if d.get("readyForPublic") else "CLOSED ✗"
+    parts.append(
+        f"**Policy:** {d.get('policy', '')} | "
+        f"**Report date:** {d.get('reportDate') or '—'} | "
+        f"**Max embargo:** {d.get('maxEmbargoDays', 0)}d | "
+        f"**Public release:** {gate}"
+    )
+    if d.get("gateRationale"):
+        parts.append(f"_{d['gateRationale']}_")
+    if d.get("parties"):
+        parts.append(f"**Parties:** {', '.join(d['parties'])}")
+
+    timeline = d.get("timeline", [])
+    if timeline:
+        parts.append(_h2("Coordinated-disclosure timeline"))
+        parts.append(_table(
+            ["Day", "Date", "Milestone", "Party", "Note"],
+            [[str(t.get("day", "")), t.get("date", ""), t.get("milestone", ""),
+              t.get("party", ""), t.get("note", "")] for t in timeline],
+        ))
+
+    embargoes = d.get("embargoes", [])
+    if embargoes:
+        parts.append(_h2(f"Per-finding embargo ({len(embargoes)})"))
+        parts.append(_table(
+            ["Finding", "Severity", "Embargo (days)", "Public on"],
+            [[e.get("findingId", ""), e.get("severity", ""),
+              str(e.get("embargoDays", "")), e.get("publicOn", "")]
+             for e in embargoes],
+        ))
+
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
 def _render_report(d: dict) -> str:
     parts: list[str] = [_h1("Audit Report")]
 
@@ -2235,6 +2309,27 @@ def _render_untested_invariants(d: dict) -> str:
         ))
     else:
         parts.append("_No untested invariants recorded yet._")
+    return "\n".join(parts)
+
+
+def _render_async_composition(d: dict) -> str:
+    items = d.get("items", [])
+    parts: list[str] = [_h1("Async-Composition Review")]
+    parts.append(
+        f"**Boundaries:** {d.get('boundaryCount', 0)} | "
+        f"**Review items:** {len(items)}"
+    )
+    if items:
+        parts.append(_table(
+            ["ID", "Sev", "Hazard", "Phase", "Site", "Files"],
+            [[i.get("id", ""), i.get("severity", ""), i.get("hazard", ""),
+              i.get("lifecyclePhase", ""), _code(i.get("site", "")),
+              ", ".join(i.get("files", [])[:3])] for i in items],
+        ))
+        parts.append(_h2("Reviewer prompts"))
+        for i in items:
+            parts.append(f"- **{i.get('id', '')}** — {i.get('reviewerPrompt', '')}")
+    parts.append(_notes(d))
     return "\n".join(parts)
 
 
@@ -2656,6 +2751,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     # Phase 4
     "review-prep.json": _render_review_prep,
     "review-workspace.json": _render_review_workspace,
+    "async-composition.json": _render_async_composition,
     "findings.json": _render_findings,
     "suspicious-sites.json": _render_suspicious_sites,
     "exploit-candidates.json": _render_exploit_candidates,
@@ -2665,6 +2761,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "test-workspace.json": _render_test_workspace,
     "test-results.json": _render_test_results,
     "mutation-results.json": _render_mutation_results,
+    "gas-dos.json": _render_gas_dos,
     # Phase 6
     "exploit-prep.json": _render_exploit_prep,
     "exploit-validation.json": _render_exploit_validation,
@@ -2679,6 +2776,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "report-prep.json": _render_report_prep,
     "report-validation.json": _render_report_validation,
     "report.json": _render_report,
+    "disclosure.json": _render_disclosure,
     # Phase 9
     "remediation.json": _render_remediation,
 }

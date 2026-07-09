@@ -139,6 +139,52 @@ _CATEGORIES: tuple[Category, ...] = (
         "its Result discarded (let _ = ...), so a failed call is silently "
         "swallowed and the contract proceeds as if it succeeded.",
     ),
+    Category(
+        "weak-randomness",
+        "Weak / manipulable randomness",
+        "high",
+        "A randomness-driven decision (winner pick, shuffle, lottery draw) is "
+        "derived from a block-level value (timestamp, block number, blockhash) "
+        "with no VRF or commit-reveal, letting it be observed or nudged before "
+        "the transaction lands.",
+    ),
+    Category(
+        "precision-loss",
+        "Precision loss via truncating cast",
+        "medium",
+        "A narrowing 'as uN'/'as iN' cast on an amount-like value silently "
+        "drops the high bits instead of using a checked try_from/try_into.",
+    ),
+    Category(
+        "storage-growth",
+        "Unbounded storage growth",
+        "medium",
+        "An exported function grows a persistent collection by one "
+        "caller-controlled element per call with no size cap, bricking a later "
+        "read/iteration over it once it grows large enough.",
+    ),
+    Category(
+        "zero-address",
+        "Unvalidated identity assignment",
+        "high",
+        "A caller-supplied value is assigned straight into an "
+        "owner/admin/beneficiary/recipient/treasury/guardian slot with no "
+        "zero/default check, permanently bricking access or misrouting funds.",
+    ),
+    Category(
+        "unsafe-code",
+        "Undocumented unsafe block",
+        "medium",
+        "An 'unsafe' block (raw pointer deref, transmute, FFI) carries no "
+        "'// SAFETY:' comment documenting the invariant it relies on.",
+    ),
+    Category(
+        "division-by-zero",
+        "Division by an unguarded amount-like value",
+        "medium",
+        "An amount-like division has no checked_div / non-zero guard in the "
+        "enclosing function, so a degenerate (zero) denominator traps the call.",
+    ),
 )
 
 CATEGORIES: dict[str, Category] = {c.id: c for c in _CATEGORIES}

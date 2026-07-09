@@ -167,6 +167,12 @@ scan over the recovered functions) and treats hits as leads.
 | mev-ordering | flags a swap with no min-output/slippage bound or deadline |
 | governance-flashloan | flags voting power read from a spot balance, not a snapshot/lock |
 | unchecked-call-result | flags a fallible external call whose `Result` is discarded (`let _ = ...`) |
+| weak-randomness | flags a randomness-driven decision (winner/shuffle/lottery) seeded from a block timestamp/number/hash with no VRF/commit-reveal |
+| precision-loss | flags a truncating `as uN`/`as iN` cast on an amount-like value instead of a checked `try_from`/`try_into` |
+| storage-growth | flags an exported fn that grows a persistent collection (`push`) with no size cap |
+| zero-address | flags an owner/admin/beneficiary/recipient/treasury/guardian field assigned from a parameter with no zero/default-address check |
+| unsafe-code | flags an `unsafe { }` block with no preceding `// SAFETY:` justification comment |
+| division-by-zero | flags amount-like division with no `checked_div`/non-zero guard in the enclosing function |
 
 ## Formal verification — Kani (p5)
 

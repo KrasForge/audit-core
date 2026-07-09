@@ -2053,6 +2053,35 @@ class KnownExploitReport:
         return asdict(self)
 
 
+# ── Phase 4.8 — Async-Composition Review Lane ────────────────────────────
+
+
+@dataclass
+class AsyncReviewItem:
+    """One async/cross-message boundary to inspect during manual review."""
+
+    id: str = ""
+    site: str = ""                # the async pattern / boundary
+    files: list[str] = field(default_factory=list)
+    # request | pending | claim | settle | callback | unknown
+    lifecyclePhase: str = ""
+    # reentrancy | ordering | stale-read | double-claim
+    hazard: str = ""
+    invariant: str = ""           # what must hold across the async gap
+    reviewerPrompt: str = ""
+    severity: str = "medium"
+
+
+@dataclass
+class AsyncCompositionReview:
+    items: list[AsyncReviewItem] = field(default_factory=list)
+    boundaryCount: int = 0
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
 # ── Phase 5A — Automated Test Prep ───────────────────────────────────────
 
 
@@ -2254,6 +2283,58 @@ class MutationResults:
     survivors: list[MutationSurvivor] = field(default_factory=list)
     byFile: list[FileMutationSummary] = field(default_factory=list)
     truncatedFiles: list[TruncatedFile] = field(default_factory=list)
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Phase 5.11 — Dynamic Gas & DoS Testing ───────────────────────────────
+
+
+@dataclass
+class GasHotspot:
+    """A gas-scaling / DoS-prone site found by the static scan."""
+
+    id: str = ""
+    file: str = ""
+    line: int = 0
+    # unbounded-loop | external-call-in-loop | storage-write-in-loop |
+    # unbounded-growth
+    kind: str = ""
+    growthClass: str = ""    # O(n)-user | O(n)-bounded | O(1)
+    function: str = ""
+    snippet: str = ""
+    severity: str = "medium"
+    rationale: str = ""
+
+
+@dataclass
+class GasCurvePoint:
+    inputSize: int = 0
+    gasUsed: int = 0
+
+
+@dataclass
+class GasScalingResult:
+    """Measured gas curve for a hotspot (folded in when a harness ran)."""
+
+    hotspotId: str = ""
+    function: str = ""
+    curve: list[GasCurvePoint] = field(default_factory=list)
+    crossesLimitAt: int = 0   # input size where gas exceeds the gate, 0 if never
+    blockGasLimit: int = 0
+
+
+@dataclass
+class GasDosResults:
+    status: str = "planned"          # planned | run
+    toolInvoked: bool = False
+    filesAnalyzed: int = 0
+    blockGasLimit: int = 0
+    hotspots: list[GasHotspot] = field(default_factory=list)
+    scalingResults: list[GasScalingResult] = field(default_factory=list)
+    harnessScaffoldPath: str = ""
     notes: str = ""
 
     def to_dict(self) -> dict:
@@ -3064,6 +3145,42 @@ class UntestedInvariant:
 @dataclass
 class UntestedInvariants:
     invariants: list[UntestedInvariant] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Phase 8.6 — Disclosure & Embargo ─────────────────────────────────────
+
+
+@dataclass
+class DisclosureTimelineEntry:
+    day: int = 0             # relative day offset from report delivery (day 0)
+    date: str = ""           # ISO date if a report date was supplied
+    milestone: str = ""      # report-delivered | vendor-ack | fix-deployed | public-release
+    party: str = ""
+    note: str = ""
+
+
+@dataclass
+class FindingEmbargo:
+    findingId: str = ""
+    severity: str = ""
+    embargoDays: int = 0
+    publicOn: str = ""       # ISO date if a report date was supplied
+
+
+@dataclass
+class DisclosurePlan:
+    policy: str = "coordinated"      # coordinated | immediate | embargoed
+    reportDate: str = ""
+    parties: list[str] = field(default_factory=list)
+    timeline: list[DisclosureTimelineEntry] = field(default_factory=list)
+    embargoes: list[FindingEmbargo] = field(default_factory=list)
+    maxEmbargoDays: int = 0
+    readyForPublic: bool = False
+    gateRationale: str = ""
+    notes: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
