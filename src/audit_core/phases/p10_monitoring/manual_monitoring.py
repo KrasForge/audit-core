@@ -21,6 +21,8 @@ from audit_core.models import (
     ContinuousAudit,
     DiffTrigger,
     IncidentResponse,
+    InvariantCoverage,
+    InvariantCoverageMatrix,
     Monitor,
     Monitoring,
     MonitoringPlan,
@@ -86,6 +88,16 @@ def _monitoring_from_dict(d: dict) -> Monitoring:
         if isinstance(bb.get("triageSLA"), dict):
             bounty.triageSLA = TriageSLA(**_pick(TriageSLA, bb["triageSLA"]))
         mon.bugBounty = bounty
+    ic = d.get("invariantCoverage") or {}
+    if isinstance(ic, dict):
+        cov = InvariantCoverageMatrix(**_pick(InvariantCoverageMatrix, {
+            k: v for k, v in ic.items() if k != "entries"
+        }))
+        cov.entries = [
+            InvariantCoverage(**_pick(InvariantCoverage, e))
+            for e in (ic.get("entries") or []) if isinstance(e, dict)
+        ]
+        mon.invariantCoverage = cov
     mon.scaffolds = [
         MonitorScaffold(**_pick(MonitorScaffold, s))
         for s in (d.get("scaffolds") or []) if isinstance(s, dict)
@@ -187,6 +199,13 @@ def run_manual_monitoring(
         ir.escalationTree = list(escalation_tree)
     elif not ir.escalationTree:
         ir.escalationTree = ["on-call", "security-lead", "protocol-multisig"]
+    if not ir.responsePlaybooks:
+        playbooks = [
+            s.path for s in mon.scaffolds
+            if s.type == "incident-runbook" and s.path
+        ]
+        if playbooks:
+            ir.responsePlaybooks = playbooks
 
     # 10C.3 — bug-bounty scope + payout tiers, deduped against report findings.
     bb = mon.bugBounty

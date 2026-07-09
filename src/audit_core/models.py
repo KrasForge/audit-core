@@ -2147,6 +2147,15 @@ class PlatformRubric:
     platform: str = ""
     suggestedSeverity: str = ""
     rubricNotes: str = ""
+    appliedRules: list[str] = field(default_factory=list)
+
+
+@dataclass
+class DuplicateLikelihood:
+    score: float = 0.0
+    band: str = ""  # high | medium | low | none
+    closestMatch: str = ""
+    matchSource: str = ""  # findings-corpus | in-scope-finding
 
 
 @dataclass
@@ -2160,6 +2169,9 @@ class SeverityPrepFinding:
     triagePreFill: TriagePreFill = field(default_factory=TriagePreFill)
     confidenceScore: ConfidenceScore = field(default_factory=ConfidenceScore)
     platformRubric: PlatformRubric = field(default_factory=PlatformRubric)
+    duplicateLikelihood: DuplicateLikelihood = field(
+        default_factory=DuplicateLikelihood,
+    )
 
 
 @dataclass
@@ -2178,6 +2190,7 @@ class ChainDetection:
     isChained: bool = False
     chainedWith: list[str] = field(default_factory=list)
     chainedSeverity: str = ""
+    chainRationale: str = ""
 
 
 @dataclass
@@ -2389,6 +2402,19 @@ class ReportFinding:
 
 
 @dataclass
+class TraceLink:
+    findingId: str = ""          # report / assigned id
+    title: str = ""
+    sourcePhase: str = ""        # upstream phase the finding originated in
+    sourceId: str = ""           # id in the upstream artifact
+    pocFile: str = ""            # PoC that proved it (from validated-findings)
+    pocCommand: str = ""
+    invariantViolated: str = ""
+    # join key into p10 monitoring.invariantCoverage → the watching monitor
+    monitorRef: str = ""
+
+
+@dataclass
 class Report:
     meta: ReportMeta = field(default_factory=ReportMeta)
     executiveSummary: str = ""
@@ -2397,6 +2423,8 @@ class Report:
     informationals: list[str] = field(default_factory=list)
     submissionOrder: list[str] = field(default_factory=list)
     platformFormat: str = ""
+    # 8C.6 — finding→PoC→invariant(→monitor) traceability
+    traceability: list[TraceLink] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -2765,6 +2793,8 @@ class FixDiffReview:
     incompleteFix: bool = False
     incompleteFixLocations: list[str] = field(default_factory=list)
     fixInducedHits: list[str] = field(default_factory=list)
+    # 9B.6 — findings from a real detector run scoped to the fix diff's added lines
+    diffScopedFindings: list[str] = field(default_factory=list)
     classification: str = ""  # fix | mitigation
     notes: str = ""
 
@@ -3803,6 +3833,10 @@ class IncidentResponse:
     warRoomChannel: str = ""
     onChainResponsePlaybook: str = ""
     lastPostIncidentReview: str = ""
+    # 10.1 — derived pause-path detection (does an on-chain emergency stop exist?)
+    pausePathExists: bool = False
+    pausePaths: list[str] = field(default_factory=list)
+    responsePlaybooks: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -3857,6 +3891,26 @@ class BugBounty:
 
 
 @dataclass
+class InvariantCoverage:
+    invariantId: str = ""
+    description: str = ""
+    bucket: str = ""  # accounting | authorization | lifecycle | economic
+    # monitored | unmonitored | unmonitorable-offchain
+    status: str = ""
+    monitorId: str = ""
+    reason: str = ""
+
+
+@dataclass
+class InvariantCoverageMatrix:
+    entries: list[InvariantCoverage] = field(default_factory=list)
+    total: int = 0
+    monitored: int = 0
+    unmonitored: int = 0
+    unmonitorableOffchain: int = 0
+
+
+@dataclass
 class MonitorScaffold:
     id: str = ""
     # forta-detector | defender-sentinel | invariant-watcher |
@@ -3874,6 +3928,10 @@ class Monitoring:
     incidentResponse: IncidentResponse = field(default_factory=IncidentResponse)
     continuousAudit: ContinuousAudit = field(default_factory=ContinuousAudit)
     bugBounty: BugBounty = field(default_factory=BugBounty)
+    # 10.5 — invariant→monitor coverage matrix (which p2 invariants are watched)
+    invariantCoverage: InvariantCoverageMatrix = field(
+        default_factory=InvariantCoverageMatrix,
+    )
     # 10B — emitted runnable monitoring scaffolds
     scaffolds: list[MonitorScaffold] = field(default_factory=list)
     status: str = "monitoring-active"  # monitoring-active | incident-open | re-audit-triggered | decommissioned

@@ -104,6 +104,142 @@ def _extract_code_tokens(finding: dict) -> set[str]:
     return tokens
 
 
+# ── Chained-severity math ────────────────────────────────────────────────
+
+# Classifications whose exploitation touches shared protocol state / funds.
+_FUND_STATE_CLASSIFICATIONS = frozenset({
+    "theft", "insolvency", "permanent-freeze", "temporary-freeze",
+    "dilution", "unfair-redemption", "oracle-abuse",
+    "governance-capture", "replay",
+})
+_FUND_STATE_KEYWORDS = (
+    "fund", "steal", "drain", "asset", "collateral", "balance",
+    "share", "theft", "insolven",
+)
+# Classifications that, when permissionless, mean direct fund loss.
+_PERMISSIONLESS_LOSS_CLASSIFICATIONS = frozenset({"theft", "insolvency", "replay"})
+
+
+def _norm_severity(sev: str) -> str:
+    """Normalise a severity string to canonical ladder casing."""
+    s = (sev or "").strip()
+    for key in _SEVERITY_RANK:
+        if key.lower() == s.lower():
+            return key
+    return s
+
+
+def _finding_severity(finding: dict) -> str:
+    return _norm_severity(finding.get("severity") or finding.get("typicalSeverity") or "Medium")
+
+
+def _finding_classification(finding: dict) -> str:
+    return (finding.get("classification") or
+            finding.get("suggestedClassification") or "").lower().strip()
+
+
+def _touches_funds_or_state(finding: dict) -> bool:
+    if _finding_classification(finding) in _FUND_STATE_CLASSIFICATIONS:
+        return True
+    text = " ".join([
+        finding.get("impact") or "",
+        finding.get("rootCause") or "",
+        finding.get("title") or "",
+    ]).lower()
+    return any(kw in text for kw in _FUND_STATE_KEYWORDS)
+
+
+def _is_conditional_or_privileged(finding: dict) -> bool:
+    access = (finding.get("accessLevel") or "").lower()
+    if access in ("privileged", "conditional"):
+        return True
+    actor = (finding.get("requiredActor") or finding.get("actor") or "").lower()
+    if any(kw in actor for kw in ("admin", "owner", "governance", "operator", "keeper")):
+        return True
+    cond = finding.get("conditions") or finding.get("preconditions") or ""
+    if isinstance(cond, list):
+        cond = " ".join(str(c) for c in cond)
+    return bool(str(cond).strip())
+
+
+def _is_permissionless_loss(finding: dict) -> bool:
+    if _finding_classification(finding) not in _PERMISSIONLESS_LOSS_CLASSIFICATIONS:
+        return False
+    access = (finding.get("accessLevel") or "").lower()
+    if access in ("privileged", "conditional"):
+        return False
+    actor = (finding.get("requiredActor") or finding.get("actor") or "").lower()
+    if any(kw in actor for kw in ("attacker", "anyone", "user", "permissionless")):
+        return True
+    # Theft/insolvency with no privileged gate defaults to permissionless.
+    return access in ("", "permissionless")
+
+
+def compute_chain_severity(
+    base_finding: dict,
+    chained_findings: list[dict],
+) -> tuple[str, str]:
+    """Compute a combined severity for an exploit chain.
+
+    Escalation ladder: Low < Medium < High < Critical.
+
+    * Start from the base finding's severity (or ``typicalSeverity``).
+    * Escalate one step when the chain contains >= 2 Medium+ findings that
+      touch shared state / funds.
+    * Escalate straight to Critical when the chain turns a
+      conditional/privileged issue into permissionless fund loss.
+    * No escalation for a lone finding or an all-Low/informational chain.
+
+    Returns ``(combined_severity, rationale)`` — the rationale names the
+    constituent ids and explains the decision.
+    """
+    base_id = base_finding.get("id") or base_finding.get("candidateId") or "base"
+    base_sev = _finding_severity(base_finding)
+
+    if not chained_findings:
+        return base_sev, f"{base_id}: standalone finding — no chain escalation"
+
+    constituents = [base_finding, *chained_findings]
+    ids = [f.get("id") or f.get("candidateId") or "?" for f in constituents]
+    id_list = ", ".join(ids)
+
+    ranks = [_SEVERITY_RANK.get(_finding_severity(f), 2) for f in constituents]
+    max_rank = max(ranks)
+    max_sev = _RANK_TO_SEVERITY.get(max_rank, base_sev)
+
+    # All-Low / informational chains do not escalate.
+    if max_rank <= 1:
+        return max_sev, (
+            f"chain [{id_list}]: constituents are Low/informational — no escalation"
+        )
+
+    # Chain turns a conditional/privileged issue into permissionless fund loss.
+    if (any(_is_conditional_or_privileged(f) for f in constituents)
+            and any(_is_permissionless_loss(f) for f in constituents)):
+        return "Critical", (
+            f"chain [{id_list}]: a conditional/privileged issue combines with "
+            f"permissionless fund loss — escalated to Critical"
+        )
+
+    medium_plus = [
+        f for f in constituents
+        if _SEVERITY_RANK.get(_finding_severity(f), 2) >= 2
+    ]
+    touches = any(_touches_funds_or_state(f) for f in constituents)
+
+    if len(medium_plus) >= 2 and touches:
+        new_rank = min(max_rank + 1, 4)
+        new_sev = _RANK_TO_SEVERITY.get(new_rank, "Critical")
+        return new_sev, (
+            f"chain [{id_list}]: {len(medium_plus)} Medium+ findings touch shared "
+            f"state/funds — escalated {max_sev}→{new_sev}"
+        )
+
+    return max_sev, (
+        f"chain [{id_list}]: no escalation criteria met — severity held at {max_sev}"
+    )
+
+
 def detect_chains(
     calibration_findings: list[SeverityCalibrationFinding],
     findings: list[dict],
@@ -136,6 +272,11 @@ def detect_chains(
         if fid:
             classifications[fid] = cls
 
+    # Suggested severity per finding (used to build chain-severity inputs).
+    cf_sev_map: dict[str, str] = {
+        c.findingId: c.severitySuggestion for c in calibration_findings
+    }
+
     # Detect chains for each finding
     for cf in calibration_findings:
         my_tokens = code_tokens.get(cf.findingId, set())
@@ -164,22 +305,28 @@ def detect_chains(
                     chained_with.append(other_cf.findingId)
 
         if chained_with:
-            # Chained severity: take the highest individual severity and raise one level
-            sev_ranks = [_SEVERITY_RANK.get(cf.severitySuggestion, 2)]
-            for cid in chained_with:
-                # Look up the calibration finding for the chain partner
-                for other_cf in calibration_findings:
-                    if other_cf.findingId == cid:
-                        sev_ranks.append(_SEVERITY_RANK.get(other_cf.severitySuggestion, 2))
-                        break
-            max_rank = max(sev_ranks)
-            chained_rank = min(max_rank + 1, 4)
-            chained_sev = _RANK_TO_SEVERITY.get(chained_rank, "Critical")
+            # Build finding dicts carrying the suggested severity, then run the
+            # chained-severity math to get the combined severity + rationale.
+            base_dict = {
+                **finding_map.get(cf.findingId, {}),
+                "id": cf.findingId,
+                "severity": cf.severitySuggestion,
+            }
+            chained_dicts = [
+                {
+                    **finding_map.get(cid, {}),
+                    "id": cid,
+                    "severity": cf_sev_map.get(cid, "Medium"),
+                }
+                for cid in chained_with
+            ]
+            chained_sev, rationale = compute_chain_severity(base_dict, chained_dicts)
 
             cf.chainDetection = ChainDetection(
                 isChained=True,
                 chainedWith=chained_with,
                 chainedSeverity=chained_sev,
+                chainRationale=rationale,
             )
 
     chained_count = sum(1 for cf in calibration_findings if cf.chainDetection.isChained)

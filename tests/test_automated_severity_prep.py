@@ -529,14 +529,15 @@ class TestLookupPlatformRubric:
         lookup_platform_rubric([spf], {"platform": "c4"})
         assert spf.platformRubric.platform == "code4rena"
 
-    def test_cantina_alias(self):
+    def test_cantina_distinct_platform(self):
+        # Cantina is its own platform now (no longer aliased to code4rena).
         spf = SeverityPrepFinding(
             findingId="F-1", typicalSeverity="High",
             accessLevel="permissionless", scope="protocol-wide",
             confidenceScore=ConfidenceScore(autoConfidence="high"),
         )
         lookup_platform_rubric([spf], {"platform": "cantina"})
-        assert spf.platformRubric.platform == "code4rena"
+        assert spf.platformRubric.platform == "cantina"
 
     def test_unknown_platform(self):
         spf = SeverityPrepFinding(

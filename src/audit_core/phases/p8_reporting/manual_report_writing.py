@@ -7,6 +7,7 @@ Auditor-driven report assembly using 8A prep and 8B validation:
   8C.3 — Platform-Specific Formatting         (adapt format per platform)
   8C.4 — Submission Ordering                  (timing-aware ordering)
   8C.5 — Dispute Annotation                   (pre-attach dispute material)
+  8C.6 — Traceability                         (finding→PoC→invariant→monitor)
 
 → writes ``report.json``
 """
@@ -20,6 +21,7 @@ from audit_core.models import (
     Report,
     ReportFinding,
     ReportMeta,
+    TraceLink,
 )
 from audit_core.runner import log, save_raw
 
@@ -28,6 +30,82 @@ PHASE = "8C"
 
 def _log(msg: str) -> None:
     log(PHASE, msg)
+
+
+# ── 8C.6  Traceability ──────────────────────────────────────────────────
+
+
+def _norm_title(text: str) -> str:
+    """Normalise a finding title for fuzzy matching across artifacts."""
+    return "".join(ch for ch in (text or "").lower() if ch.isalnum())
+
+
+def _index_findings(artifact: dict) -> tuple[dict, dict]:
+    """Return (by-id, by-normalised-title) maps for an artifact's findings."""
+    by_id: dict[str, dict] = {}
+    by_title: dict[str, dict] = {}
+    for f in (artifact.get("findings") or []):
+        if not isinstance(f, dict):
+            continue
+        fid = f.get("id") or f.get("findingId") or ""
+        if fid:
+            by_id.setdefault(fid, f)
+        title = _norm_title(f.get("title", ""))
+        if title:
+            by_title.setdefault(title, f)
+    return by_id, by_title
+
+
+def build_traceability(
+    findings: list[ReportFinding],
+    report_prep: dict,
+    triaged_findings: dict,
+    validated_findings: dict,
+) -> list[TraceLink]:
+    """8C.6 — link each report finding back to its PoC / invariant / source id.
+
+    The forward finding→monitor direction closes via p10's ``invariantCoverage``
+    (invariant→monitor): ``monitorRef`` carries the violated-invariant description
+    used as the join key.
+    """
+    v_by_id, v_by_title = _index_findings(validated_findings or {})
+    t_by_id, t_by_title = _index_findings(triaged_findings or {})
+
+    # assigned report id → upstream source finding id
+    assigned_to_src: dict[str, str] = {}
+    for m in (report_prep.get("findingIds") or []):
+        if isinstance(m, dict) and m.get("assignedId"):
+            assigned_to_src[m["assignedId"]] = m.get("findingId", "")
+
+    links: list[TraceLink] = []
+    for f in findings:
+        title_key = _norm_title(f.title)
+        src_id = assigned_to_src.get(f.id, "") or f.id
+        v = v_by_id.get(src_id) or v_by_title.get(title_key) or {}
+        tr = t_by_id.get(src_id) or t_by_title.get(title_key) or {}
+
+        poc = v.get("poc") or {}
+        if isinstance(poc, str):
+            poc_file, poc_cmd = poc, ""
+        else:
+            poc_file = poc.get("file", "")
+            poc_cmd = poc.get("command", "")
+
+        invariant = v.get("invariantViolated", "") or tr.get("invariantViolated", "")
+        source_phase = tr.get("sourcePhase", "") or v.get("sourcePhase", "")
+        source_id = tr.get("sourceId", "") or v.get("sourceId", "") or src_id
+
+        links.append(TraceLink(
+            findingId=f.id,
+            title=f.title,
+            sourcePhase=source_phase,
+            sourceId=source_id,
+            pocFile=poc_file,
+            pocCommand=poc_cmd,
+            invariantViolated=invariant,
+            monitorRef=invariant,
+        ))
+    return links
 
 
 # ── 8C.1  Executive Summary & System Overview ───────────────────────────
@@ -373,6 +451,12 @@ def run_manual_report_writing(
     # Extract informationals
     informationals = _extract_informationals(validated_findings, triaged_findings)
 
+    # 8C.6
+    _log("── 8C.6 Traceability ──")
+    traceability = build_traceability(
+        findings, report_prep, triaged_findings, validated_findings,
+    )
+
     result = Report(
         meta=meta,
         executiveSummary=exec_summary,
@@ -381,6 +465,7 @@ def run_manual_report_writing(
         informationals=informationals,
         submissionOrder=submission_order,
         platformFormat=platform_format,
+        traceability=traceability,
     )
 
     if output_dir:
