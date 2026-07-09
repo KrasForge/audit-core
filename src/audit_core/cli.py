@@ -7257,6 +7257,16 @@ def main() -> None:
 
     _register_sway(sub)
 
+    # ── TON pack (seamed) ────────────────────────────────────────────────
+    from audit_core.ton.cli import register as _register_ton
+
+    _register_ton(sub)
+
+    # ── Cardano / Aiken pack (seamed) ────────────────────────────────────
+    from audit_core.cardano.cli import register as _register_cardano
+
+    _register_cardano(sub)
+
     # Apply .audit-core.toml defaults across subcommands. Precedence is
     # CLI flag > config file > built-in default: argparse only falls back to a
     # default when the flag is absent, so overriding the default here lets an

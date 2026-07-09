@@ -181,6 +181,8 @@ Framework-aware analysis for non-EVM ecosystems. See the
 | Soroban / Stellar | [soroban-pack.md](soroban-pack.md) |
 | Arbitrum Stylus | [stylus-pack.md](stylus-pack.md) |
 | Fuel / Sway | [sway-pack.md](sway-pack.md) |
+| TON (FunC / Tact) | [ton-pack.md](ton-pack.md) |
+| Cardano / Aiken | [cardano-pack.md](cardano-pack.md) |
 | Rust/WASM (shared base) | [rust-wasm-pack.md](rust-wasm-pack.md) |
 
 ## Roadmaps
