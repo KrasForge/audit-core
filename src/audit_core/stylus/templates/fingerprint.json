@@ -1,0 +1,16 @@
+{
+  "protocol": "",
+  "framework": "",
+  "isStylus": false,
+  "entrypoints": [],
+  "storageStructs": [],
+  "functionCount": 0,
+  "exportedCount": 0,
+  "functions": [],
+  "reentrantFeatureEnabled": false,
+  "upgradeable": false,
+  "crossContractCalls": 0,
+  "stylusSdkVersion": "",
+  "crates": [],
+  "notes": ""
+}

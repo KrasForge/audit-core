@@ -6940,6 +6940,11 @@ def main() -> None:
 
     _register_rust_wasm(sub)
 
+    # ── Arbitrum Stylus pack (seamed) ────────────────────────────────────
+    from audit_core.stylus.cli import register as _register_stylus
+
+    _register_stylus(sub)
+
     # Apply .audit-core.toml defaults across subcommands. Precedence is
     # CLI flag > config file > built-in default: argparse only falls back to a
     # default when the flag is absent, so overriding the default here lets an

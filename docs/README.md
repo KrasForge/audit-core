@@ -177,6 +177,9 @@ Framework-aware analysis for non-EVM ecosystems. See the
 | Cairo / Starknet | [cairo-pack.md](cairo-pack.md) |
 | CosmWasm | [cosmwasm-pack.md](cosmwasm-pack.md) |
 | ink! | [ink-pack.md](ink-pack.md) |
+| Soroban / Stellar | [soroban-pack.md](soroban-pack.md) |
+| Arbitrum Stylus | [stylus-pack.md](stylus-pack.md) |
+| Rust/WASM (shared base) | [rust-wasm-pack.md](rust-wasm-pack.md) |
 
 ## Roadmaps
 
