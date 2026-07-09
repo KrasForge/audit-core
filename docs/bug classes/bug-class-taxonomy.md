@@ -30,25 +30,29 @@ A single bug class can produce different impact categories depending on context.
 | Category | Total | Tracked | Gaps |
 |---|---|---|---|
 | 1. Reentrancy | 7 | 7 | 0 |
-| 2. Access Control | 8 | 8 | 0 |
-| 3. Arithmetic & Precision | 7 | 7 | 0 |
-| 4. Oracle & Price Manipulation | 8 | 8 | 0 |
+| 2. Access Control | 9 | 9 | 0 |
+| 3. Arithmetic & Precision | 10 | 10 | 0 |
+| 4. Oracle & Price Manipulation | 10 | 10 | 0 |
 | 5. MEV & Transaction Ordering | 6 | 6 | 0 |
-| 6. Token Standard Issues | 11 | 11 | 0 |
-| 7. Upgrade & Proxy | 7 | 7 | 0 |
+| 6. Token Standard Issues | 12 | 12 | 0 |
+| 7. Upgrade & Proxy | 10 | 10 | 0 |
 | 8. Denial of Service / Griefing | 8 | 8 | 0 |
-| 9. Signature & Cryptography | 7 | 7 | 0 |
+| 9. Signature & Cryptography | 9 | 9 | 0 |
 | 10. Governance & Voting | 5 | 5 | 0 |
-| 11. Cross-Chain / Bridge | 6 | 6 | 0 |
-| 12. Flash Loan & Composability | 4 | 4 | 0 |
+| 11. Cross-Chain / Bridge | 8 | 8 | 0 |
+| 12. Flash Loan & Composability | 5 | 5 | 0 |
 | 13. EVM-Level / Low-Level | 6 | 6 | 0 |
-| 14. Logic Errors (Protocol-Specific) | 6 | 6 | 0 |
+| 14. Logic Errors (Protocol-Specific) | 11 | 11 | 0 |
 | 15. Information Disclosure | 3 | 3 | 0 |
-| **Total** | **100** | **100** | **0** |
+| 16. ZK / Circuit Verifier | 8 | 3 | 5 |
+| 17. Account Abstraction (ERC-4337) | 5 | 4 | 1 |
+| **Total** | **132** | **126** | **6** |
+
+> Counts are the real bug-class rows in each class file; class 14 additionally carries one reserved placeholder (14.8) that is not counted. The 6 open gaps are the ZK/circuit (16.4–16.8) and account-abstraction (17.5) rows that have no dedicated detector yet and rely on the manual review lanes ([4.19](../4.%20manual-review/4C/4.19%20cryptographic%20primitives%20review.md), [5.12](../5.%20dynamic-analysis/5C/5.12%20zk%20circuit%20analysis.md)).
 
 Legend:
-- ✅ Tracked — the pipeline has explicit detection, classification, or pattern matching for this bug class
-- ❌ Gap — not explicitly tracked by any phase; relies on manual auditor recognition or LLM-assisted reasoning
+- ✅ Tracked — the pipeline has an explicit detector, classification, pattern-match, **or a structured review / assumption lane** for this bug class
+- ❌ Gap — no structured coverage; relies on manual auditor recognition or LLM-assisted reasoning
 
 ---
 
@@ -416,6 +420,12 @@ These are harder to detect statically because they depend on protocol-specific i
 | 14.4 | Missing slashing conditions | Validator/staker not slashed for provable misbehavior | ✅ | `build_logic_risks` — staking/validator without slash/penalty function |
 | 14.5 | Interest rate model error | Rate curve has discontinuity at utilization boundaries, 0% utilization edge case, or overflow at 100% | ✅ | `build_logic_risks` — rate function without boundary clamping detection |
 | 14.6 | Withdrawal queue fairness violation | FIFO violated, large withdrawal blocks small ones, or queue can be griefed to DOS | ✅ | `build_logic_risks` — queue without FIFO/partial fill or bounded length |
+| 14.7 | Dual-path state conflict | Emergency and normal paths write overlapping state without shared boolean guard → ghost entries / double-spend | ✅ | `emergency` rule category; Semgrep `emergency-no-completion-guard`; Slither `audit-core-dual-path-conflict` |
+| 14.8 | *(reserved)* | | | |
+| 14.9 | One-sided conditional storage update | If-without-else updates a storage counter (increment, decrement, or assign) — diverges over time | ✅ | `accounting` rule category; Semgrep `one-sided-conditional-storage-update` |
+| 14.10 | Mint-without-burn lifecycle asymmetry | Contract mints tokens but has no corresponding burn path — supply grows unboundedly | ✅ | `accounting` rule category; Semgrep `mint-without-burn` |
+| 14.11 | Zero-key sentinel collision in mapping | Mapping enable/register function doesn't guard against key==0 — activates uninitialised zero-slot | ✅ | `accounting` rule category; Semgrep `zero-sentinel-mapping-enable` |
+| 14.12 | Sliding-window rate-limit boundary bypass | Rate-limit counter hard-reset to zero at window boundary — attacker extracts ~2x limit around reset | ✅ | `bridge` rule category; Slither `audit-core-sliding-window-rate-limit` |
 
 ### Detection Approach for Gaps
 
