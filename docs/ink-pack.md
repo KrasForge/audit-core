@@ -159,3 +159,10 @@ Findings from the detectors, cargo-audit, and the drink! run all share one
 thin, the detectors carry more of the weight here than in the other packs, and
 `Mapping` (not `Vec`) is the recommended pattern the storage-exhaustion detector
 nudges toward.
+
+## Formal verification — Kani (p5)
+
+`audit-core ink-kani <contract>` generates Kani proof harnesses from the p2
+`threat-model.json` invariants into `ink/kani.json` (+ harnesses under
+`ink/kani/`) via the shared `audit_core.rust_wasm.kani` generator. See
+[rust-wasm-pack.md](rust-wasm-pack.md) for the full description.

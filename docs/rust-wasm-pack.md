@@ -124,6 +124,39 @@ scan over the recovered functions) and treats hits as leads.
 | mev-ordering | flags a swap with no min-output/slippage bound or deadline |
 | governance-flashloan | flags voting power read from a spot balance, not a snapshot/lock |
 
+## Formal verification — Kani (p5)
+
+[Kani](https://model-checking.github.io/kani/) is a bit-precise bounded model
+checker for Rust. The shared module `audit_core.rust_wasm.kani` turns the p2
+threat-model **invariants** into `#[kani::proof]` harness skeletons and wraps
+`cargo kani` execution, so every Rust-family pack (rust_wasm, Solana, CosmWasm,
+ink!) gets the same p5 formal layer.
+
+```
+audit-core rust-wasm-kani <program> [--skip-tools] [--output-dir DIR]
+```
+
+The command reads the pack's `threat-model.json` invariants (regenerating them
+via the pack's threat model when the artefact is absent), then for each
+invariant:
+
+- classifies it into one of four proof-harness kinds —
+  `arithmetic-no-overflow`, `balance-conservation`, `monotonic-supply`, or
+  `no-panic-on-valid-input` — from its id / category / statement;
+- emits a `#[kani::proof]` harness under `<out>/rust_wasm/kani/<id>.rs` with
+  `// TODO(<pack>)` fill-ins where the contract-specific state construction goes;
+- records the harness and any `VERIFICATION:- FAILED` results in
+  `<out>/rust_wasm/kani.json`.
+
+The harnesses are **scaffolds**, not machine-checked proofs: a real proof needs
+the contract's own state setup wired in at the `// TODO` markers. When the
+`cargo-kani` binary is not on `PATH` (detected via `shutil.which`) the harnesses
+are still written and the run degrades gracefully with `"available": false`
+rather than failing. `--skip-tools` skips invocation entirely.
+
+The generator is shared: `solana-kani`, `cosmwasm-kani`, and `ink-kani` call the
+same `run_kani(..., pack=...)` and write `<out>/<pack>/kani.json`.
+
 ## Testing
 
 - `tests/rust_wasm_golden.py` holds a `good`/`bad` fixture pair per detector.

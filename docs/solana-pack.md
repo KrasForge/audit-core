@@ -205,3 +205,10 @@ Shared with the other Rust-family packs (CosmWasm, ink!), not EVM:
 The acceptance test for the eventual pack refactor is that adding ecosystems
 after Solana touches zero engine files. The lists above are what "engine" and
 "pack" resolve to for this first non-EVM example.
+
+## Formal verification — Kani (p5)
+
+`audit-core solana-kani <program>` generates Kani proof harnesses from the p2
+`threat-model.json` invariants into `solana/kani.json` (+ harnesses under
+`solana/kani/`) via the shared `audit_core.rust_wasm.kani` generator. See
+[rust-wasm-pack.md](rust-wasm-pack.md) for the full description.

@@ -224,6 +224,38 @@ def _cmd_solana_dynamic(args: argparse.Namespace) -> None:
     print(json.dumps(result, indent=2))
 
 
+def _cmd_solana_kani(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.rust_wasm.kani import run_kani
+    from audit_core.solana.artefacts import SOLANA_DIR
+    from audit_core.solana.threat_model import run_threat_model
+
+    program = args.program.resolve()
+    if not program.is_dir():
+        sys.exit(f"error: {program} is not a directory")
+
+    output_dir = args.output_dir or (program / _DEFAULT_OUTPUT_DIR)
+    tm_path = (output_dir / SOLANA_DIR / "threat-model.json").resolve()
+    invariants: list[dict] = []
+    if tm_path.is_file():
+        try:
+            invariants = json.loads(tm_path.read_text()).get("invariants", [])
+        except (json.JSONDecodeError, ValueError):
+            invariants = []
+    if not invariants:
+        invariants = run_threat_model(program, idl_path=args.idl).get("invariants", [])
+
+    payload = run_kani(
+        program,
+        invariants=invariants,
+        output_dir=output_dir,
+        skip_tools=args.skip_tools,
+        pack=SOLANA_DIR,
+    )
+    print(json.dumps(payload, indent=2))
+
+
 def _cmd_solana_taxonomy(args: argparse.Namespace) -> None:
     from audit_core.solana.taxonomy import CATEGORIES, ids
 
@@ -382,6 +414,20 @@ def register(sub: argparse._SubParsersAction) -> None:
         help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
     )
     p_dyn.set_defaults(func=_cmd_solana_dynamic)
+
+    p_kani = sub.add_parser(
+        "solana-kani",
+        help="Generate Kani (p5) proof harnesses from the p2 invariants and run "
+             "cargo kani into solana/kani.json (+ harnesses under solana/kani/)",
+    )
+    p_kani.add_argument("program", type=Path, help="Path to the Solana program / workspace")
+    p_kani.add_argument("--idl", type=Path, default=None, help="Explicit Anchor IDL path")
+    p_kani.add_argument("--skip-tools", action="store_true", help="Do not invoke cargo kani")
+    p_kani.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_kani.set_defaults(func=_cmd_solana_kani)
 
     p_tax = sub.add_parser(
         "solana-taxonomy",
