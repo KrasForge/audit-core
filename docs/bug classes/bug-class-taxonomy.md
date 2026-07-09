@@ -32,23 +32,26 @@ A single bug class can produce different impact categories depending on context.
 | 1. Reentrancy | 7 | 7 | 0 |
 | 2. Access Control | 9 | 9 | 0 |
 | 3. Arithmetic & Precision | 10 | 10 | 0 |
-| 4. Oracle & Price Manipulation | 10 | 10 | 0 |
+| 4. Oracle & Price Manipulation | 14 | 10 | 4 |
 | 5. MEV & Transaction Ordering | 6 | 6 | 0 |
 | 6. Token Standard Issues | 12 | 12 | 0 |
 | 7. Upgrade & Proxy | 10 | 10 | 0 |
 | 8. Denial of Service / Griefing | 8 | 8 | 0 |
 | 9. Signature & Cryptography | 9 | 9 | 0 |
 | 10. Governance & Voting | 5 | 5 | 0 |
-| 11. Cross-Chain / Bridge | 8 | 8 | 0 |
+| 11. Cross-Chain / Bridge | 12 | 12 | 0 |
 | 12. Flash Loan & Composability | 5 | 5 | 0 |
 | 13. EVM-Level / Low-Level | 6 | 6 | 0 |
 | 14. Logic Errors (Protocol-Specific) | 11 | 11 | 0 |
 | 15. Information Disclosure | 3 | 3 | 0 |
 | 16. ZK / Circuit Verifier | 8 | 3 | 5 |
-| 17. Account Abstraction (ERC-4337) | 5 | 4 | 1 |
-| **Total** | **132** | **126** | **6** |
+| 17. Account Abstraction (ERC-4337) | 9 | 8 | 1 |
+| 18. EIP-7702 Delegated EOA | 5 | 5 | 0 |
+| 19. Compiler & Pragma Safety | 4 | 4 | 0 |
+| 20. Source Integrity | 5 | 5 | 0 |
+| **Total** | **158** | **148** | **10** |
 
-> Counts are the real bug-class rows in each class file; class 14 additionally carries one reserved placeholder (14.8) that is not counted. The 6 open gaps are the ZK/circuit (16.4–16.8) and account-abstraction (17.5) rows that have no dedicated detector yet and rely on the manual review lanes ([4.19](../4.%20manual-review/4C/4.19%20cryptographic%20primitives%20review.md), [5.12](../5.%20dynamic-analysis/5C/5.12%20zk%20circuit%20analysis.md)).
+> Counts are the real bug-class rows in each class file; class 14 additionally carries one reserved placeholder (14.8) that is not counted. The 10 open gaps are the pull-oracle (4.11–4.14), ZK/circuit (16.4–16.8), and account-abstraction aggregator (17.5) rows that have no dedicated detector yet and rely on the manual review lanes ([4.17](../4.%20manual-review/4C/4.17%20oracle%20manipulation%20review.md), [4.19](../4.%20manual-review/4C/4.19%20cryptographic%20primitives%20review.md), [5.12](../5.%20dynamic-analysis/5C/5.12%20zk%20circuit%20analysis.md)).
 
 Legend:
 - ✅ Tracked — the pipeline has an explicit detector, classification, pattern-match, **or a structured review / assumption lane** for this bug class
