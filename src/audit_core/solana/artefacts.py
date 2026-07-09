@@ -17,7 +17,7 @@ from pathlib import Path
 SOLANA_DIR = "solana"
 
 # Artefact file names, in pipeline order.
-ARTEFACTS = ("scope.json", "fingerprint.json", "findings.json")
+ARTEFACTS = ("scope.json", "fingerprint.json", "threat-model.json", "findings.json")
 
 
 def templates_root() -> Path:
