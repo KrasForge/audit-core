@@ -143,6 +143,10 @@ Rule categories: `oracle`
 | 4.8 | Donation attack on price observation | Donating tokens to inflate `totalAssets` / deflate share price used as oracle by composing protocol | ✅ | `erc4626` category; `donation-attack` in boundary analysis |
 | 4.9 | Oracle min/max-answer floor | Chainlink aggregators clamp the reported price to `minAnswer`/`maxAnswer`; when a listed asset trades below the floor the feed keeps returning `minAnswer`, so collapsing collateral is valued far above its real worth (LUNA → Venus / Blizz) | ✅ | `oracle_guard_scan.py` (`oracle-guard-scan`); doc `oracle-validation.md`; review `4.17` |
 | 4.10 | Deprecated `latestAnswer()` / `latestRound()` | Reading price through the deprecated `latestAnswer()` / `latestRound()` API returns no round metadata (`updatedAt`, `answeredInRound`), so the staleness (4.2) and round-completeness (4.7) guards cannot be applied at all | ✅ | `oracle_guard_scan.py` (`oracle-scan`); review `4.17` |
+| 4.11 | Pull-oracle confidence interval ignored | A pull oracle's price (Pyth) is consumed without checking its confidence band `conf`, or via `getPriceUnsafe`, so a wide / uncertain price is treated as exact | ❌ | Manual — review `4.17` pull-oracle sub-section |
+| 4.12 | Non-atomic pull update-then-read | `updatePriceFeeds` and the price read are separate steps, so a stale or attacker-chosen update is consumed (or the update is skipped) | ❌ | Manual — review `4.17` pull-oracle sub-section |
+| 4.13 | Pull-oracle update-fee griefing | `updatePriceFeeds` fee / refund handling lets an attacker grief updates or force a stale read by making the update revert | ❌ | Manual — review `4.17` pull-oracle sub-section |
+| 4.14 | Pull-oracle exponent / publisher trust | Signed `expo` scaling mis-applied, or the per-publisher trust set (RedStone signers, API3 dAPI mapping) is unbounded / unverified | ❌ | Manual — review `4.17` pull-oracle sub-section |
 
 ### Detection Approach for Gaps
 
@@ -157,6 +161,8 @@ Rule categories: `oracle`
 **4.9 — Oracle min/max-answer floor:** `oracle_guard_scan.py` flags feed consumers that never compare the answer against the feed's `minAnswer` / `maxAnswer` bounds. Exploitable whenever a listed collateral can trade below `minAnswer` — the protocol reads the clamped floor instead of the true price.
 
 **4.10 — Deprecated `latestAnswer()`:** Flag `latestAnswer()` / `latestRound()` calls; they carry no `updatedAt` / `answeredInRound`, so neither staleness (4.2) nor round-completeness (4.7) can be checked. Recommend `latestRoundData()`.
+
+**4.11–4.14 — Pull-based oracles (Pyth / RedStone / API3):** No dedicated detector yet — reviewed in the `4.17` pull-oracle sub-section. Check the confidence band, update-and-read atomicity with a bounded age, update-fee griefing, and signed `expo` / publisher-trust handling.
 
 ---
 
