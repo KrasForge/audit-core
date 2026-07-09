@@ -434,6 +434,17 @@ def _detect_ercs_in_source(src: str) -> set[str]:
         ercs.add("ERC-2771")
     elif re.search(r"\bERC2771Context\b|\btrustedForwarder\b", src):
         ercs.add("ERC-2771")
+    # Restaking / LST-LRT domain (not an ERC, but a recognised domain pack).
+    # EigenLayer-style strategy/delegation managers, a withdrawal queue, operator
+    # or AVS registration, or a liquid-(re)staking exchange rate.
+    if re.search(
+        r"EigenLayer|IStrategyManager|IDelegationManager|DelegationManager"
+        r"|\bdelegateTo\b|queueWithdrawal|completeQueuedWithdrawal"
+        r"|sharesToUnderlying|underlyingToShares|operatorShares|delegatedShares"
+        r"|registerOperator|\bAVS\b|EigenPod|LiquidRestaking|\bLRT\b"
+        r"|totalPooledEther|getPooledEthByShares|stEthPerToken", src,
+    ):
+        ercs.add("Restaking")
     return ercs
 
 

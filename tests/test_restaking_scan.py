@@ -1,0 +1,262 @@
+"""Golden fixtures and wiring tests for the restaking / LST-LRT pass (#546)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+from audit_core.cli import main
+from audit_core.phases.p3_automated_triage.restaking_scan import (
+    find_restaking_issues,
+)
+
+# Bad: LST/LRT exchange rate from pooled underlying / total shares, no mitigation.
+RATE_BAD = """
+contract LRT is IStrategyManager {
+    function sharesToUnderlying(uint256 shares) public view returns (uint256) {
+        return shares * totalUnderlying() / totalShares();
+    }
+}
+"""
+
+# Good: same rate, but with a virtual-shares donation mitigation.
+RATE_GOOD = """
+contract LRTSafe is IStrategyManager {
+    uint256 constant virtualShares = 1e3;
+    function sharesToUnderlying(uint256 shares) public view returns (uint256) {
+        return shares * totalUnderlying() / (totalShares() + virtualShares);
+    }
+}
+"""
+
+# Bad: completeQueuedWithdrawal pays out without marking the request processed.
+QUEUE_BAD = """
+contract Withdrawals is IDelegationManager {
+    struct Withdrawal { address staker; uint256 amount; }
+    mapping(bytes32 => Withdrawal) public queuedWithdrawals;
+    function completeQueuedWithdrawal(bytes32 root) external {
+        Withdrawal memory w = queuedWithdrawals[root];
+        token.safeTransfer(w.staker, w.amount);
+    }
+}
+"""
+
+# Good: request marked completed and deleted, guarded against replay.
+QUEUE_GOOD = """
+contract WithdrawalsSafe is IDelegationManager {
+    struct Withdrawal { address staker; uint256 amount; }
+    mapping(bytes32 => Withdrawal) public queuedWithdrawals;
+    mapping(bytes32 => bool) public withdrawalCompleted;
+    function completeQueuedWithdrawal(bytes32 root) external {
+        require(!withdrawalCompleted[root]);
+        Withdrawal memory w = queuedWithdrawals[root];
+        withdrawalCompleted[root] = true;
+        delete queuedWithdrawals[root];
+        token.safeTransfer(w.staker, w.amount);
+    }
+}
+"""
+
+# Bad: slash loss computed by raw division, no explicit rounding.
+SLASH_BAD = """
+contract Slasher is IStrategyManager {
+    mapping(address => uint256) public operatorShares;
+    function slash(address operator, uint256 bips) external {
+        uint256 loss = operatorShares[operator] * bips / 10000;
+        operatorShares[operator] -= loss;
+    }
+}
+"""
+
+# Good: slash uses mulDiv with an explicit rounding direction and socialises.
+SLASH_GOOD = """
+contract SlasherSafe is IStrategyManager {
+    mapping(address => uint256) public operatorShares;
+    uint256 public totalUnderlying;
+    function slash(address operator, uint256 bips) external {
+        uint256 loss = Math.mulDiv(operatorShares[operator], bips, 10000, Math.Rounding.Ceil);
+        operatorShares[operator] -= loss;
+        totalUnderlying -= loss;
+    }
+}
+"""
+
+# Bad: undelegate converts shares to underlying with a raw division.
+DELEGATION_BAD = """
+contract Delegation is IDelegationManager {
+    mapping(address => uint256) public delegatedShares;
+    function undelegate(address staker) external returns (uint256 tokens) {
+        uint256 shares = delegatedShares[staker];
+        tokens = shares * exchangeRate() / 1e18;
+        payable(staker).transfer(tokens);
+    }
+}
+"""
+
+# Good: undelegate uses mulDiv with an explicit rounding direction.
+DELEGATION_GOOD = """
+contract DelegationSafe is IDelegationManager {
+    mapping(address => uint256) public delegatedShares;
+    function undelegate(address staker) external returns (uint256 tokens) {
+        uint256 shares = delegatedShares[staker];
+        tokens = Math.mulDiv(shares, exchangeRate(), 1e18, Math.Rounding.Floor);
+    }
+}
+"""
+
+# Bad: LST collateral valued off a live rate with no depeg guard.
+DEPEG_BAD = """
+contract LendingWithLST {
+    IWstETH wstETH;
+    function collateralValue(uint256 amount) public view returns (uint256) {
+        return amount * wstETH.stEthPerToken() / 1e18;
+    }
+}
+"""
+
+# Good: rate is bounded by a depeg guard before use.
+DEPEG_GOOD = """
+contract LendingSafe {
+    IWstETH wstETH;
+    uint256 minRate;
+    uint256 maxRate;
+    function collateralValue(uint256 amount) public view returns (uint256) {
+        uint256 rate = wstETH.stEthPerToken();
+        require(rate >= minRate && rate <= maxRate, "depeg");
+        return amount * rate / 1e18;
+    }
+}
+"""
+
+# Not a restaking file: out of scope, ignored.
+NOT_RESTAKING = """
+contract Plain {
+    function foo(uint256 a) external returns (uint256) { return a * 2; }
+}
+"""
+
+
+def _shapes(src: str) -> set[str]:
+    return {i.shape for i in find_restaking_issues([("R.sol", src)])}
+
+
+def test_exchange_rate_donation_flagged():
+    assert "exchange-rate-donation" in _shapes(RATE_BAD)
+
+
+def test_exchange_rate_mitigation_quiet():
+    assert "exchange-rate-donation" not in _shapes(RATE_GOOD)
+
+
+def test_withdrawal_queue_accounting_flagged():
+    assert "withdrawal-queue-accounting" in _shapes(QUEUE_BAD)
+
+
+def test_withdrawal_queue_marked_quiet():
+    assert _shapes(QUEUE_GOOD) == set()
+
+
+def test_slashing_accounting_flagged():
+    assert "slashing-accounting" in _shapes(SLASH_BAD)
+
+
+def test_slashing_rounded_quiet():
+    assert _shapes(SLASH_GOOD) == set()
+
+
+def test_delegation_share_math_flagged():
+    assert "delegation-share-math" in _shapes(DELEGATION_BAD)
+
+
+def test_delegation_rounded_quiet():
+    assert _shapes(DELEGATION_GOOD) == set()
+
+
+def test_collateral_depeg_flagged():
+    assert "collateral-depeg" in _shapes(DEPEG_BAD)
+
+
+def test_collateral_depeg_guarded_quiet():
+    assert _shapes(DEPEG_GOOD) == set()
+
+
+def test_non_restaking_ignored():
+    assert _shapes(NOT_RESTAKING) == set()
+
+
+# ── fingerprint recognition (p1) ──────────────────────────────────────
+
+
+def test_fingerprint_recognises_restaking_domain():
+    from audit_core.phases.p1_fingerprinting.selector_fingerprint import (
+        _detect_ercs_in_source,
+    )
+
+    assert "Restaking" in _detect_ercs_in_source(QUEUE_BAD)
+    assert "Restaking" in _detect_ercs_in_source(RATE_BAD)
+    assert "Restaking" not in _detect_ercs_in_source(NOT_RESTAKING)
+
+
+# ── invariant templates (p5) ──────────────────────────────────────────
+
+RESTAKING_TARGET = """
+contract LRTPool {
+    function totalShares() public view returns (uint256) { return _s; }
+    function totalUnderlying() public view returns (uint256) { return _u; }
+    function sharesToUnderlying(uint256 shares) public view returns (uint256) { return shares; }
+    function underlyingToShares(uint256 amt) public view returns (uint256) { return amt; }
+    function totalQueuedWithdrawals() public view returns (uint256) { return _q; }
+    function getRate() public view returns (uint256) { return _r; }
+}
+"""
+
+
+def test_restaking_invariant_templates():
+    from audit_core.phases.p5_dynamic_analysis.invariant_library import (
+        library_invariants,
+    )
+
+    invs = library_invariants(RESTAKING_TARGET)
+    ids = {i.id for i in invs}
+    assert "restaking_shares_underlying_conservation" in ids
+    assert "restaking_no_free_unstake" in ids
+    assert "restaking_withdrawal_queue_nonneg" in ids
+    assert "restaking_exchange_rate_positive" in ids
+    for inv in invs:
+        assert inv.expression.strip()
+        assert "target." in inv.expression
+
+
+# ── CLI / MCP wiring ──────────────────────────────────────────────────
+
+
+def _repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "Withdrawals.sol").write_text(QUEUE_BAD)
+    return repo
+
+
+def test_cli_writes_static_analysis(tmp_path, monkeypatch):
+    repo = _repo(tmp_path)
+    out = tmp_path / "out"
+    monkeypatch.setattr(
+        sys, "argv",
+        ["audit-core", "restaking-scan", str(repo), "--output-dir", str(out)])
+    main()
+    sa = json.loads(
+        (out / "p3_automated_triage" / "static-analysis.json").read_text())
+    run = next(r for r in sa["runs"] if r["tool"] == "restaking-scan")
+    assert any(
+        f["detector"] == "withdrawal-queue-accounting" for f in run["findings"])
+
+
+def test_mcp_tool_folds(tmp_path):
+    from audit_core.mcp_server import restaking_scan
+
+    repo = _repo(tmp_path)
+    out = tmp_path / "out"
+    payload = asyncio.run(restaking_scan(str(repo), str(out)))
+    assert any(r["tool"] == "restaking-scan" for r in payload["runs"])

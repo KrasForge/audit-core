@@ -91,6 +91,7 @@ def test_all_tools_registered() -> None:
         "unicode_scan", "oracle_guard_scan", "account_compat_scan",
         "identifier_scan", "context_hazard_scan",
         "hook_scan", "eip7702_scan", "aa_scan", "async_vault_scan",
+        "restaking_scan",
         "scan_all",
         "detector_benchmark",
         "token_scan", "signature_scan",

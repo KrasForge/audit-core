@@ -2794,6 +2794,15 @@ def _cmd_async_vault_scan(args: argparse.Namespace) -> None:
     _fold_scan_into_static_analysis(args, scan_repo(repo), "async-vault-scan")
 
 
+def _cmd_restaking_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.restaking_scan import scan_repo
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(args, scan_repo(repo), "restaking-scan")
+
+
 def _cmd_scan_all(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.scan_all import (
         fold_into_static_analysis,
@@ -5384,6 +5393,18 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_av.set_defaults(func=_cmd_async_vault_scan)
+
+    # ── 3.1.39 restaking-scan ────────────────────────────────────────
+    p_rs = sub.add_parser(
+        "restaking-scan",
+        help="Phase 3.1.39 — restaking / LST-LRT safety → static-analysis.json",
+    )
+    p_rs.add_argument("repo", type=Path, help="Path to the target repository")
+    p_rs.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_rs.set_defaults(func=_cmd_restaking_scan)
 
     # ── 3.4 detector-benchmark ───────────────────────────────────────
     p_db = sub.add_parser(

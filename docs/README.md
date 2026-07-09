@@ -88,6 +88,7 @@ them all at once with [`scan-all`](scan-all.md).
 | [ERC20 return-value safety](erc20-safety.md) | `erc20-scan` | Unchecked transfer return values |
 | [ERC4626 vault](erc4626-vault.md) | `vault-scan` | Vault inflation / share-price manipulation |
 | [ERC7540 async vault](erc7540-async-vault.md) | `async-vault-scan` | Async request/claim double-claim, controller auth, request-vs-claim pricing |
+| [Restaking / LST-LRT](restaking-pack.md) | `restaking-scan` | Withdrawal-queue accounting, exchange-rate donation, slashing rounding, delegation share math, collateral depeg |
 | [NFT safety](nft-safety.md) | `nft-scan` | ERC721/1155 callback and mint hazards |
 | [Token-assumption & signature-replay](token-signature-passes.md) | `token-scan` | Fee-on-transfer / rebasing assumptions, signature replay |
 | [Smart-contract-account compatibility](account-compatibility.md) | `account-compat-scan` | EOA-only assumptions that break smart accounts |

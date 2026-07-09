@@ -57,6 +57,7 @@ _PASSES: tuple[tuple[str, str, str], ...] = (
     ("eip7702-scan", "eip7702_scan", "scan_findings"),
     ("aa-scan", "aa_scan", "scan_findings"),
     ("async-vault-scan", "async_vault_scan", "scan_findings"),
+    ("restaking-scan", "restaking_scan", "scan_findings"),
 )
 
 
