@@ -33,6 +33,7 @@ share the `audit-core` entry point.
 | `soroban-threat-model <program>` | Build the p2 threat model (actors, trust boundaries, invariants, assumptions) into `threat-model.json`. |
 | `soroban-detect <program>` | Run the static detectors into `findings.json`. |
 | `soroban-exploit-gen <program>` | Generate per-category Soroban `testutils` exploit PoC stubs into `exploits/` and an `exploit-prep.json` index. |
+| `soroban-kani <program>` | Generate Kani (p5) proof harnesses from the p2 invariants and run `cargo kani` into `kani.json` (+ harnesses under `kani/`). |
 | `soroban-taxonomy` | List the Soroban vulnerability taxonomy. |
 | `soroban-doctor` | Report which pack tools are available on PATH. |
 
@@ -52,6 +53,9 @@ Written under `<output>/soroban/`:
 - `exploit-prep.json` - the p6 exploit-PoC index (`protocol`, `framework`,
   `candidates`, `generated`, `counts`), with the generated stubs under
   `exploits/` (see the Exploit development section).
+- `kani.json` - the p5 Kani prover index (`tool`, `pack`, `available`, `ran`,
+  `ok`, `skippedReason`, `harnessDir`, `harnesses`, `findings`), with the
+  generated proof harnesses under `kani/` (see the Formal verification section).
 
 These share the seamed-pack `findings.json` shape validated by the shared
 `_check_pack` engine (bad severity, non-object finding entries, container swaps
@@ -160,6 +164,37 @@ fills in the TODOs. The `exploit-prep.json` payload carries `protocol`,
 `framework` (`soroban-test`), the `candidates` (each with its category, taxonomy
 title, severity, and generated `stub` path), the `generated` file list, and
 per-severity `counts`. It shares the seamed-pack shape validated by `_check_pack`.
+
+## Formal verification - Kani (p5)
+
+`soroban-kani <program>` turns the p2 threat-model *invariants* into
+[Kani](https://model-checking.github.io/kani/) bounded-model-checking proof
+harnesses and runs `cargo kani` over them. It reuses the shared Rust-family
+generator (`audit_core.rust_wasm.kani`) that Solana, CosmWasm, and ink! also
+consume, so the pack carries no Kani-specific logic of its own: it reads the
+`invariants` from `soroban/threat-model.json` (regenerating them via
+`soroban-threat-model` when the artefact is absent) and calls the shared
+`run_kani(..., pack="soroban")`.
+
+Each invariant is classified into one of four harness kinds -
+`arithmetic-no-overflow`, `balance-conservation`, `monotonic-supply`,
+`no-panic-on-valid-input` - by matching keywords across its id, category, and
+statement, then rendered as a `#[kani::proof]` skeleton with `// TODO(soroban)`
+fill-ins for the contract-specific state construction. The harnesses are p5
+scaffolds: a real proof needs the contract's own state wired in where the TODO
+markers sit.
+
+Outputs, written under `<output>/soroban/`:
+
+- `kani.json` - the run index: whether `cargo-kani` was `available`, whether it
+  `ran`/`ok`, a `skippedReason`, the `harnessDir`, the per-invariant `harnesses`
+  (id, kind, fn name, file), and any `findings`. A failed Kani verification
+  becomes a `soroban.kani` `formal-verification` finding.
+- `kani/*.rs` - one generated proof harness per invariant.
+
+Like the other wrapped tools it degrades gracefully: when the `cargo-kani`
+binary is absent (or `--skip-tools` is passed) the harnesses are still written
+and `kani.json` records `available: false` rather than hard-failing the run.
 
 ## Tools
 
