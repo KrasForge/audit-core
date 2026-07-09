@@ -7,6 +7,13 @@ predicate) that is deliberately defensive across every one of the sway pack's
 Unlike ``tests/sway_golden.py`` (one minimal snippet per category, safe only
 on *its own* axis), these are meant to run clean through the *full* detector
 registry -- see ``tests/test_pack_precision.py``.
+
+The later entries (``_RISK_ENGINE``, ``_SNAPSHOT_GOV``) exist to make a
+risky-but-guarded *shape* positively present so a detector's SAFE path is
+actually traversed rather than merely quiet by absence: an explicitly
+zero-guarded division (division-by-zero), a bounds-fenced narrowing ``as u32``
+cast (precision-loss), and a spot ``balance_of`` read bound to a per-proposal
+snapshot checkpoint (governance-flashloan).
 """
 
 from __future__ import annotations
@@ -357,3 +364,167 @@ fn main(signature: B512, expected_owner: b256) -> bool {
 }
 """,
 ]
+
+# ------------------------------------------------------------------
+# 5. Risk/interest engine: pure pricing + owner-gated config. Exercises the
+#    division-by-zero SAFE path with an *actual* guarded division
+#    (``require(total_shares > 0)`` plus ``checked_div`` / ``mul_div``, which
+#    the earlier entries only ever expressed via ``mul_div`` with no literal
+#    ``/`` or ``checked_div`` in scope) and the precision-loss SAFE path with a
+#    narrowing ``as u32`` cast fenced by an explicit bounds ``require`` on the
+#    preceding line (the earlier entries only used ``u32::try_from`` and so
+#    never traversed the "bounds guard around a raw cast" branch).
+# ------------------------------------------------------------------
+_RISK_ENGINE = """
+contract;
+
+abi RiskEngine {
+    #[storage(read, write)]
+    fn set_rate(new_rate: u64);
+    #[storage(read, write)]
+    fn set_owner(new_owner: Identity);
+    #[storage(read)]
+    fn price_per_share(total_value: u64, total_shares: u64) -> u64;
+    #[storage(read)]
+    fn health_factor(collateral: u64, debt: u64) -> u64;
+    fn to_u32_amount(amount: u64) -> u32;
+    fn utilization(borrowed: u64, supplied: u64) -> u64;
+}
+
+storage {
+    rate_bps: u64 = 0,
+    owner: Identity = Identity::Address(Address::from(ZERO_B256)),
+}
+
+impl RiskEngine for Contract {
+    #[storage(read, write)]
+    fn set_rate(new_rate: u64) {
+        require(msg_sender().unwrap() == storage.owner.read(), "not owner");
+        require(new_rate <= 10000, "rate too high");
+        storage.rate_bps.write(new_rate);
+    }
+
+    #[storage(read, write)]
+    fn set_owner(new_owner: Identity) {
+        require(msg_sender().unwrap() == storage.owner.read(), "not owner");
+        require(new_owner != Identity::Address(Address::from(ZERO_B256)), "zero owner");
+        storage.owner.write(new_owner);
+    }
+
+    #[storage(read)]
+    fn price_per_share(total_value: u64, total_shares: u64) -> u64 {
+        require(total_shares > 0, "no shares");
+        total_value.checked_div(total_shares).unwrap()
+    }
+
+    #[storage(read)]
+    fn health_factor(collateral: u64, debt: u64) -> u64 {
+        require(debt > 0, "no debt");
+        mul_div(collateral, 10000, debt)
+    }
+
+    fn to_u32_amount(amount: u64) -> u32 {
+        require(amount <= 4_294_967_295, "amount exceeds u32");
+        let narrowed = amount as u32;
+        narrowed
+    }
+
+    fn utilization(borrowed: u64, supplied: u64) -> u64 {
+        require(supplied > 0, "no liquidity");
+        borrowed.checked_mul(10000).unwrap().checked_div(supplied).unwrap()
+    }
+}
+"""
+
+# ------------------------------------------------------------------
+# 6. Snapshot governance: a ``voting_power`` view derives power from a spot
+#    ``balance_of(...)`` read against a votes registry, but bound to a
+#    per-proposal ``snapshot_block`` checkpoint -- exercising the
+#    governance-flashloan SAFE path (spot-balance read *present* yet
+#    snapshot-bound, so the flash-loan skip branch is genuinely traversed; the
+#    earlier governance entry tallies off a ``locked_balances`` map and so
+#    never presents the spot-balance shape at all). The ballot itself
+#    (``cast_vote``) tallies off locally-recorded snapshot power with dedup and
+#    checked math, and the read-then-return view keeps the external ``abi``
+#    call clear of any post-call storage write (checks-effects-interactions).
+# ------------------------------------------------------------------
+_SNAPSHOT_GOV = """
+contract;
+
+const QUORUM: u64 = 1000;
+
+abi SnapshotGov {
+    #[storage(read, write)]
+    fn cast_vote(voter: Identity, proposal: u64);
+    #[storage(read)]
+    fn voting_power(voter: Identity, proposal: u64) -> u64;
+    #[storage(read, write)]
+    fn create_snapshot(proposal: u64, checkpoint_block: u64);
+    #[storage(read, write)]
+    fn record_power(proposal: u64, voter: Identity, power: u64);
+    #[storage(read, write)]
+    fn propose(description_hash: b256);
+    #[storage(read, write)]
+    fn set_admin(new_admin: Identity);
+}
+
+storage {
+    votes: StorageMap<u64, u64> = StorageMap {},
+    proposals: StorageVec<b256> = StorageVec {},
+    snapshot_block: StorageMap<u64, u64> = StorageMap {},
+    snapshot_power: StorageMap<(u64, Identity), u64> = StorageMap {},
+    has_voted: StorageMap<(u64, Identity), bool> = StorageMap {},
+    votes_registry: ContractId = ContractId::from(ZERO_B256),
+    admin: Identity = Identity::Address(Address::from(ZERO_B256)),
+}
+
+impl SnapshotGov for Contract {
+    #[storage(read, write)]
+    fn cast_vote(voter: Identity, proposal: u64) {
+        require(msg_sender().unwrap() == voter, "not voter");
+        require(!storage.has_voted.get((proposal, voter)).try_read().unwrap_or(false), "already voted");
+        let power = storage.snapshot_power.get((proposal, voter)).try_read().unwrap_or(0);
+        require(power >= QUORUM, "insufficient power");
+        storage.has_voted.insert((proposal, voter), true);
+        let tally = storage.votes.get(proposal).try_read().unwrap_or(0);
+        storage.votes.insert(proposal, tally.checked_add(power).unwrap());
+    }
+
+    #[storage(read)]
+    fn voting_power(voter: Identity, proposal: u64) -> u64 {
+        let checkpoint = storage.snapshot_block.get(proposal).try_read().unwrap_or(0);
+        require(checkpoint > 0, "no snapshot");
+        abi(SnapshotVotes, storage.votes_registry.read()).balance_of(voter)
+    }
+
+    #[storage(read, write)]
+    fn create_snapshot(proposal: u64, checkpoint_block: u64) {
+        require(msg_sender().unwrap() == storage.admin.read(), "not admin");
+        require(checkpoint_block <= height(), "future block");
+        storage.snapshot_block.insert(proposal, checkpoint_block);
+    }
+
+    #[storage(read, write)]
+    fn record_power(proposal: u64, voter: Identity, power: u64) {
+        require(msg_sender().unwrap() == storage.admin.read(), "not admin");
+        require(power > 0, "zero power");
+        storage.snapshot_power.insert((proposal, voter), power);
+    }
+
+    #[storage(read, write)]
+    fn propose(description_hash: b256) {
+        require(msg_sender().unwrap() == storage.admin.read(), "not admin");
+        require(storage.proposals.len() < 500, "too many proposals");
+        storage.proposals.push(description_hash);
+    }
+
+    #[storage(read, write)]
+    fn set_admin(new_admin: Identity) {
+        require(msg_sender().unwrap() == storage.admin.read(), "not admin");
+        require(new_admin != Identity::Address(Address::from(ZERO_B256)), "zero admin");
+        storage.admin.write(new_admin);
+    }
+}
+"""
+
+CLEAN += [_RISK_ENGINE, _SNAPSHOT_GOV]

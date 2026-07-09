@@ -28,6 +28,22 @@ multiply-before-divide; a ``> 0`` divisor guard), a validity-range check for
 deadline-shaped datum fields, and -- for the oracle-reading lending validator --
 both a trusted-source (payment-credential) pin and a validity-range staleness
 check on the reference input.
+
+Beyond those, three further validators make previously-quiet risky *shapes*
+present-but-guarded so the corresponding SAFE paths are genuinely traversed:
+a liquidity pool that settles a swap with an explicit ``>= min_receive``
+slippage floor (mev-ordering) and redeems shares through a genuine
+``numerator / total_shares`` division that is divisor-guarded (``> 0``),
+ceil-rounded (``+ total_shares - 1``) and multiply-before-divide
+(division-by-zero / rounding-direction / precision-loss); a treasury whose
+``spend`` rotates a trusted ``admin_credential`` under a signer check
+(upgrade-authority) and whose ``withdraw`` handler gates the script's staking
+rewards behind ``must_be_signed_by`` (staking-control); and a commit-reveal
+lottery that soft-casts a raw ``Data`` redeemer (redeemer-datum-confusion),
+bounds its datum-sourced ``players`` list before iterating it
+(unbounded-datum), binds a ``verify_ed25519_signature`` reveal to a
+validity-range deadline (signature-safety), and fixes the draw by a committed
+hash rather than the grindable slot it also reads (weak-randomness).
 """
 
 from __future__ import annotations
@@ -199,4 +215,162 @@ validator badge(issuer: ByteArray) {
 }
 """
 
-CLEAN: list[str] = [_VAULT, _VESTING, _LENDING, _BADGE_MINT]
+# A constant-product-style liquidity pool: a permissionless swap enforces the
+# trader's own minimum-received (slippage) floor, and a share redemption routes
+# through a divisor-guarded, ceil-rounded, multiply-before-divide helper. Safe
+# on mev-ordering (an explicit `>= min_receive` bound), division-by-zero
+# (`expect total_shares > 0` before the `/`), rounding-direction (the
+# `+ total_shares - 1` ceil correction) and precision-loss (multiply first,
+# divide last), on top of the same double-satisfaction / dos / output-address /
+# continuing-datum / value-conservation guards as the vault. No privileged
+# principal, so no signer check is owed (a pool swap/redeem is permissionless).
+_LIQUIDITY_POOL = """
+use aiken/collection/list
+use cardano/assets
+use cardano/transaction.{Transaction, OutputReference, InlineDatum}
+
+pub type PoolDatum {
+  trader: ByteArray,
+  min_receive: Int,
+  total_shares: Int,
+}
+
+pub type PoolRedeemer {
+  Swap
+  Redeem(Int)
+}
+
+validator liquidity_pool {
+  spend(datum: Option<PoolDatum>, redeemer: PoolRedeemer, own_ref: OutputReference, self: Transaction) {
+    expect Some(d) = datum
+    // exactly one script input spends the pool credential: no double satisfaction
+    let own_input = find_input(self.inputs, own_ref)
+    let script_inputs = list.filter(self.inputs, fn(i) { i.output.address == own_input.output.address })
+    expect list.length(script_inputs) == 1
+    // the transaction output list is bounded: no execution-unit griefing
+    expect list.length(self.outputs) <= 8
+    // the payout output is pinned to the trader address and carries the next datum
+    expect Some(out) = list.find(self.outputs, fn(o) { o.address == d.trader })
+    expect InlineDatum(raw_next) = out.datum
+    expect next: PoolDatum = raw_next
+    expect next.trader == d.trader
+    when redeemer is {
+      Swap -> {
+        // enforce the trader-specified minimum received amount (slippage bound)
+        expect d.min_receive > 0
+        assets.lovelace_of(out.value) >= d.min_receive
+      }
+      Redeem(shares) -> {
+        expect shares > 0
+        expect shares <= d.total_shares
+        let owed = redeem_amount(shares, assets.lovelace_of(out.value), d.total_shares)
+        owed >= 0
+      }
+    }
+  }
+}
+
+fn redeem_amount(shares: Int, total_assets: Int, total_shares: Int) -> Int {
+  // a non-zero share supply guards the division; round up so the pool keeps the dust
+  expect shares >= 0
+  expect total_assets >= 0
+  expect total_shares > 0
+  let numerator = shares * total_assets + total_shares - 1
+  numerator / total_shares
+}
+"""
+
+# A treasury/config validator with two authority-bearing purposes: the `spend`
+# handler rotates the trusted `admin_credential` (the hand-rolled Cardano
+# "upgrade" pattern) only under the current admin's signature, and the
+# `withdraw` handler gates the script's staking-reward withdrawal behind the
+# configured operator's signature. Safe on upgrade-authority and staking-control
+# (each non-spend/authority path carries a `must_be_signed_by`), and on
+# missing-signer-check for both principals.
+_TREASURY = """
+use cardano/transaction.{Transaction, OutputReference}
+use cardano/address.{Credential}
+
+pub type ConfigDatum {
+  admin_credential: ByteArray,
+}
+
+pub type ConfigRedeemer {
+  RotateAdmin(ByteArray)
+}
+
+validator treasury(operator: ByteArray) {
+  spend(datum: Option<ConfigDatum>, redeemer: ConfigRedeemer, own_ref: OutputReference, self: Transaction) {
+    expect Some(d) = datum
+    expect RotateAdmin(new_admin_credential) = redeemer
+    // rotating the trusted admin credential is gated by the current admin's signature
+    expect must_be_signed_by(self, d.admin_credential)
+    new_admin_credential != #""
+  }
+
+  withdraw(redeemer: ConfigRedeemer, credential: Credential, self: Transaction) {
+    // only the configured operator may withdraw this script's staking rewards
+    must_be_signed_by(self, operator)
+  }
+}
+"""
+
+# A commit-reveal lottery: the winning seed is committed ahead of time and only
+# revealed (with a salt) at draw time, so the outcome cannot be ground even
+# though the handler also reads the manipulable validity-range slot. The raw
+# `Data` redeemer is soft-cast to a concrete type before any field use
+# (redeemer-datum-confusion), the datum-sourced `players` list is length-bounded
+# before it is iterated (unbounded-datum), the organizer's raw signature over
+# the reveal is bound to a validity-range deadline so it cannot be replayed
+# (signature-safety), and that same deadline is enforced against
+# self.validity_range (unbounded-validity-range). Safe on weak-randomness via
+# the commit-reveal marker present alongside the manipulable source.
+_LOTTERY = """
+use aiken/collection/list
+use cardano/transaction.{Transaction, OutputReference}
+
+pub type LotteryDatum {
+  organizer: ByteArray,
+  commitment: ByteArray,
+  players: List<ByteArray>,
+  close_deadline: Int,
+}
+
+pub type LotteryRedeemer {
+  RevealWinner(ByteArray, ByteArray, ByteArray)
+}
+
+validator lottery {
+  spend(datum: Option<LotteryDatum>, redeemer: Data, own_ref: OutputReference, self: Transaction) {
+    expect Some(d) = datum
+    // the raw redeemer is soft-cast to its concrete shape before any field use
+    expect reveal: LotteryRedeemer = redeemer
+    expect RevealWinner(salt, revealed, sig) = reveal
+    // the player set is bounded AND each entry validated: no ex-unit exhaustion
+    expect list.length(d.players) <= 100
+    expect list.all(d.players, fn(p) { p != #"" })
+    let player_count = list.length(d.players)
+    expect player_count > 0
+    // commit-reveal: the winning seed was committed ahead of time, revealed with a salt
+    expect commit_hash(salt, revealed) == d.commitment
+    // the organizer's signature over the reveal is bound to a deadline enforced
+    // against the transaction clock, so it cannot be replayed after the draw closes
+    let before_close = interval_start(self.validity_range) <= d.close_deadline
+    expect before_close
+    expect verify_ed25519_signature(d.organizer, revealed, sig)
+    // the outcome is fixed by the committed reveal, not grindable via the slot
+    let winner_index = draw_from(revealed) % player_count
+    winner_index >= 0
+  }
+}
+"""
+
+CLEAN: list[str] = [
+    _VAULT,
+    _VESTING,
+    _LENDING,
+    _BADGE_MINT,
+    _LIQUIDITY_POOL,
+    _TREASURY,
+    _LOTTERY,
+]

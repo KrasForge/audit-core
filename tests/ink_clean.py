@@ -6,9 +6,214 @@ ink! detector categories simultaneously: checked/saturating arithmetic,
 checks-effects-interactions ordering, owner/caller gating, oracle staleness,
 zero-address guards, bounded storage growth, etc. See
 ``tests/test_pack_precision.py`` for how this corpus is exercised.
+
+The later contracts additionally exercise detector SAFE paths whose *risky*
+shape the earlier ones never present: a bounded, effect-free loop over a
+caller-supplied ``Vec`` (dos-griefing / storage-exhaustion), a literal-``/``
+ceil division guarded by a non-zero denominator (rounding-direction /
+division-by-zero), and a ``build_call(...).invoke()`` / ``*Ref`` call that keeps
+checks-effects-interactions ordering, never enables ``ALLOW_REENTRY``, and
+propagates the call ``Result`` (allow-reentry-flag / cross-contract-reentrancy /
+unchecked-call-result).
 """
 
 from __future__ import annotations
+
+# Batch distributor: a bounded, effect-free loop (dos-griefing safe — no
+# fallible effect inside the loop) over a caller-supplied Vec capped by
+# MAX_BATCH, with Mapping-only storage (storage-exhaustion safe) and a
+# pull-based single-claim payout.
+_DISTRIBUTOR = """
+#[ink::contract]
+mod distributor {
+    use ink::prelude::vec::Vec;
+    use ink::storage::Mapping;
+
+    const MAX_BATCH: usize = 256;
+
+    #[ink(storage)]
+    pub struct Distributor {
+        owner: AccountId,
+        credited: Mapping<AccountId, Balance>,
+        total_credited: Balance,
+    }
+
+    impl Distributor {
+        #[ink(constructor)]
+        pub fn new() -> Self {
+            Self {
+                owner: Self::env().caller(),
+                credited: Mapping::default(),
+                total_credited: 0,
+            }
+        }
+
+        #[ink(message, payable)]
+        pub fn fund(&mut self) {
+            let value = self.env().transferred_value();
+            let caller = self.env().caller();
+            let prior = self.credited.get(caller).unwrap_or(0);
+            self.credited.insert(caller, &prior.saturating_add(value));
+            self.total_credited = self.total_credited.saturating_add(value);
+        }
+
+        #[ink(message)]
+        pub fn credit_batch(&mut self, recipients: Vec<AccountId>, amounts: Vec<Balance>) {
+            assert!(self.env().caller() == self.owner, "not owner");
+            assert!(recipients.len() == amounts.len(), "length mismatch");
+            assert!(recipients.len() <= MAX_BATCH, "batch too large");
+            let mut running = self.total_credited;
+            for i in 0..recipients.len() {
+                let who = recipients[i];
+                let amount = amounts[i];
+                let prior = self.credited.get(who).unwrap_or(0);
+                self.credited.insert(who, &prior.saturating_add(amount));
+                running = running.saturating_add(amount);
+            }
+            self.total_credited = running;
+        }
+
+        #[ink(message)]
+        pub fn claim_one(&mut self, who: AccountId) {
+            assert!(who != AccountId::from([0u8; 32]), "zero address");
+            let caller = self.env().caller();
+            assert!(caller == who, "not claimant");
+            let amount = self.credited.get(who).unwrap_or(0);
+            self.credited.insert(who, &0);
+            self.total_credited = self.total_credited.saturating_sub(amount);
+            self.env().transfer(who, amount).unwrap();
+        }
+    }
+}
+"""
+
+# Pool: a literal-`/` ceil division (rounding-direction safe — has the `- 1)`
+# round-up marker) guarded by a non-zero denominator (division-by-zero safe),
+# a first-deposit share guard, decimals-aware scaling via u32::from(self.decimals)
+# (token-compatibility safe), and a treasury zero-address check.
+_POOL = """
+#[ink::contract]
+mod pool {
+    use ink::storage::Mapping;
+
+    #[ink(storage)]
+    pub struct Pool {
+        owner: AccountId,
+        treasury: AccountId,
+        decimals: u8,
+        total_assets: Balance,
+        total_shares: Balance,
+        shares: Mapping<AccountId, Balance>,
+    }
+
+    impl Pool {
+        #[ink(constructor)]
+        pub fn new(treasury: AccountId, decimals: u8) -> Self {
+            Self {
+                owner: Self::env().caller(),
+                treasury,
+                decimals,
+                total_assets: 0,
+                total_shares: 0,
+                shares: Mapping::default(),
+            }
+        }
+
+        #[ink(message)]
+        pub fn set_treasury(&mut self, treasury: AccountId) {
+            assert!(self.env().caller() == self.owner, "not owner");
+            assert!(treasury != AccountId::from([0u8; 32]), "zero address");
+            self.treasury = treasury;
+        }
+
+        #[ink(message, payable)]
+        pub fn deposit(&mut self) -> Balance {
+            let value = self.env().transferred_value();
+            assert!(value > 0, "zero amount");
+            let caller = self.env().caller();
+            let minted = if self.total_shares == 0 {
+                value
+            } else {
+                value.saturating_mul(self.total_shares).checked_div(self.total_assets).unwrap_or(0)
+            };
+            self.total_assets = self.total_assets.saturating_add(value);
+            self.total_shares = self.total_shares.saturating_add(minted);
+            let prior = self.shares.get(caller).unwrap_or(0);
+            self.shares.insert(caller, &prior.saturating_add(minted));
+            minted
+        }
+
+        #[ink(message)]
+        pub fn shares_for(&self, amount: Balance) -> Balance {
+            let denom = self.total_assets;
+            assert!(denom > 0, "no assets");
+            let numerator = amount.saturating_mul(self.total_shares);
+            // ceil division so truncation never shortchanges the pool
+            let minted = (numerator.saturating_add(denom) - 1) / denom;
+            minted
+        }
+
+        #[ink(message)]
+        pub fn to_base_units(&self, amount: Balance) -> Balance {
+            amount.saturating_mul(10u128.pow(u32::from(self.decimals)))
+        }
+    }
+}
+"""
+
+# Forwarder: checks-effects-interactions ordering before a cross-contract call
+# (cross-contract-reentrancy safe — no storage write after the call),
+# ALLOW_REENTRY never enabled (allow-reentry-flag safe), and the call Result
+# propagated with `?` / returned rather than discarded (unchecked-call-result
+# safe).
+_FORWARDER = """
+#[ink::contract]
+mod forwarder {
+    use ink::storage::Mapping;
+
+    #[ink(storage)]
+    pub struct Forwarder {
+        owner: AccountId,
+        callee: CalleeRef,
+        processed: Mapping<u64, bool>,
+        last_id: u64,
+    }
+
+    impl Forwarder {
+        #[ink(constructor)]
+        pub fn new(callee: CalleeRef) -> Self {
+            Self {
+                owner: Self::env().caller(),
+                callee,
+                processed: Mapping::default(),
+                last_id: 0,
+            }
+        }
+
+        #[ink(message)]
+        pub fn forward(&mut self, id: u64) -> Result<(), Error> {
+            assert!(self.env().caller() == self.owner, "not owner");
+            assert!(!self.processed.get(id).unwrap_or(false), "already processed");
+            // effects first, interaction last (checks-effects-interactions)
+            self.processed.insert(id, &true);
+            self.last_id = id;
+            let callee: CalleeRef = self.callee.clone();
+            callee.receive(id)?;
+            Ok(())
+        }
+
+        #[ink(message)]
+        pub fn forward_raw(&mut self, target: AccountId) -> Result<(), Error> {
+            assert!(self.env().caller() == self.owner, "not owner");
+            let result = build_call::<DefaultEnvironment>()
+                .call(target)
+                .returns::<Result<(), Error>>()
+                .invoke();
+            result
+        }
+    }
+}
+"""
 
 CLEAN: list[str] = [
     # 1. Vault: deposit/withdraw share accounting.
@@ -331,4 +536,10 @@ mod registry {
     }
 }
 """,
+    # 5. Batch distributor: bounded, effect-free loop + Mapping-only storage.
+    _DISTRIBUTOR,
+    # 6. Pool: literal-`/` ceil division guarded by a non-zero denominator.
+    _POOL,
+    # 7. Forwarder: CEI-ordered cross-contract call, no ALLOW_REENTRY, Result kept.
+    _FORWARDER,
 ]

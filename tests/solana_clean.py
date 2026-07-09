@@ -10,6 +10,14 @@ protocol-favoring rounding, replay-protected signatures, decimal-aware token
 scaling, slippage-protected swaps, escrow-locked governance weight, a pause
 gate on value-moving handlers, and ``close = recipient`` account closes.
 
+Later additions deepen the "risky shape present but guarded" coverage so each
+detector's safe path is genuinely traversed: an address-pinned CPI target driven
+through ``invoke_signed`` with checks-effects-interactions ordering
+(arbitrary-cpi / reentrancy), an off-chain attestation verified through the
+address-checked instructions sysvar with a nonce replay guard (sysvar-spoofing /
+signature-safety), and a staking pool that iterates a length-capped on-chain
+reward-tier table (dos-griefing over ``ctx.accounts.*.iter()``).
+
 See tests/test_pack_precision.py, which runs the full solana detector
 registry over each of these and asserts zero findings.
 """
@@ -726,4 +734,641 @@ pub enum RegistryError {
 }
 """
 
-CLEAN: list[str] = [_VAULT, _AMM, _GOVERNANCE, _REGISTRY]
+_ROUTER = """
+use anchor_lang::prelude::*;
+use anchor_lang::solana_program::instruction::{AccountMeta, Instruction};
+use anchor_lang::solana_program::program::invoke_signed;
+
+declare_id!("Rout111111111111111111111111111111111111111");
+
+#[program]
+pub mod adapter_router {
+    use super::*;
+
+    pub fn initialize(ctx: Context<Initialize>, adapter: Pubkey) -> Result<()> {
+        let config = &mut ctx.accounts.config;
+        config.admin = ctx.accounts.admin.key();
+        config.adapter = adapter;
+        config.total_forwarded = 0;
+        config.paused = false;
+        config.bump = ctx.bumps.config;
+        config.authority_bump = ctx.bumps.vault_authority;
+        Ok(())
+    }
+
+    pub fn set_adapter(ctx: Context<AdminConfig>, adapter: Pubkey) -> Result<()> {
+        ctx.accounts.config.adapter = adapter;
+        Ok(())
+    }
+
+    pub fn set_paused(ctx: Context<AdminConfig>, paused: bool) -> Result<()> {
+        ctx.accounts.config.paused = paused;
+        Ok(())
+    }
+
+    pub fn forward(ctx: Context<Forward>, amount: u64, tag: u8) -> Result<()> {
+        require!(!ctx.accounts.config.paused, RouterError::Paused);
+        require!(amount > 0, RouterError::ZeroAmount);
+
+        // Pin the CPI target to the admin-configured adapter program id so a
+        // caller cannot redirect the invocation to a program they control.
+        require_keys_eq!(
+            ctx.accounts.adapter_program.key(),
+            ctx.accounts.config.adapter,
+            RouterError::UnknownAdapter
+        );
+
+        // Effects before interactions (checks-effects-interactions): record the
+        // running total *before* handing control to the external adapter, so a
+        // re-entrant callback observes already-finalized state.
+        ctx.accounts.config.total_forwarded = ctx
+            .accounts
+            .config
+            .total_forwarded
+            .checked_add(amount)
+            .unwrap();
+
+        let mut data = Vec::with_capacity(9);
+        data.push(tag);
+        data.extend_from_slice(&amount.to_le_bytes());
+        let ix = Instruction {
+            program_id: ctx.accounts.adapter_program.key(),
+            accounts: vec![
+                AccountMeta::new(ctx.accounts.vault_authority.key(), true),
+                AccountMeta::new(ctx.accounts.beneficiary.key(), false),
+            ],
+            data,
+        };
+        let authority_seeds: &[&[u8]] = &[
+            b"vault_authority",
+            ctx.accounts.config.to_account_info().key.as_ref(),
+            &[ctx.accounts.config.authority_bump],
+        ];
+        invoke_signed(
+            &ix,
+            &[
+                ctx.accounts.vault_authority.to_account_info(),
+                ctx.accounts.beneficiary.to_account_info(),
+                ctx.accounts.adapter_program.to_account_info(),
+            ],
+            &[authority_seeds],
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct Initialize<'info> {
+    #[account(
+        init,
+        payer = admin,
+        space = RouterConfig::LEN,
+        seeds = [b"config", admin.key().as_ref()],
+        bump,
+    )]
+    pub config: Account<'info, RouterConfig>,
+    /// CHECK: program-derived signing authority; address fixed by its PDA seeds.
+    #[account(seeds = [b"vault_authority", config.key().as_ref()], bump)]
+    pub vault_authority: UncheckedAccount<'info>,
+    #[account(mut)]
+    pub admin: Signer<'info>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct AdminConfig<'info> {
+    #[account(
+        mut,
+        has_one = admin,
+        seeds = [b"config", admin.key().as_ref()],
+        bump = config.bump,
+    )]
+    pub config: Account<'info, RouterConfig>,
+    pub admin: Signer<'info>,
+}
+
+#[derive(Accounts)]
+pub struct Forward<'info> {
+    #[account(
+        mut,
+        seeds = [b"config", config.admin.as_ref()],
+        bump = config.bump,
+    )]
+    pub config: Account<'info, RouterConfig>,
+    /// CHECK: program-derived signing authority validated by its PDA seeds.
+    #[account(
+        mut,
+        seeds = [b"vault_authority", config.key().as_ref()],
+        bump = config.authority_bump,
+    )]
+    pub vault_authority: UncheckedAccount<'info>,
+    #[account(mut)]
+    pub beneficiary: SystemAccount<'info>,
+    /// CHECK: CPI target pinned to the admin-configured adapter id via address.
+    #[account(address = config.adapter)]
+    pub adapter_program: UncheckedAccount<'info>,
+    pub caller: Signer<'info>,
+}
+
+#[account]
+pub struct RouterConfig {
+    pub admin: Pubkey,
+    pub adapter: Pubkey,
+    pub total_forwarded: u64,
+    pub paused: bool,
+    pub bump: u8,
+    pub authority_bump: u8,
+}
+
+impl RouterConfig {
+    pub const LEN: usize = 8 + 32 + 32 + 8 + 1 + 1 + 1;
+}
+
+#[error_code]
+pub enum RouterError {
+    #[msg("router is paused")]
+    Paused,
+    #[msg("amount must be greater than zero")]
+    ZeroAmount,
+    #[msg("CPI target is not the configured adapter")]
+    UnknownAdapter,
+}
+"""
+
+_ATTESTATION = """
+use anchor_lang::prelude::*;
+use anchor_lang::solana_program::sysvar::instructions::{
+    load_instruction_at_checked, ID as INSTRUCTIONS_ID,
+};
+
+declare_id!("Attes11111111111111111111111111111111111111");
+
+const ED25519_PROGRAM_ID: Pubkey = anchor_lang::solana_program::ed25519_program::ID;
+const MAX_USED_NONCES: usize = 64;
+
+#[program]
+pub mod attestation {
+    use super::*;
+
+    pub fn initialize(ctx: Context<Initialize>) -> Result<()> {
+        let registry = &mut ctx.accounts.registry;
+        registry.authority = ctx.accounts.authority.key();
+        registry.attested_total = 0;
+        registry.used_nonces = Vec::new();
+        registry.bump = ctx.bumps.registry;
+        Ok(())
+    }
+
+    pub fn record_attestation(
+        ctx: Context<RecordAttestation>,
+        nonce: u64,
+        weight: u64,
+    ) -> Result<()> {
+        // Replay guard: a given signed attestation (bound to `nonce`) may be
+        // consumed at most once, so a captured signature cannot be re-submitted.
+        require!(
+            !ctx.accounts.registry.used_nonces.contains(&nonce),
+            AttestError::ReplayedNonce
+        );
+        require!(
+            ctx.accounts.registry.used_nonces.len() < MAX_USED_NONCES,
+            AttestError::NonceLogFull
+        );
+
+        // Confirm an ed25519 signature-verification instruction ran immediately
+        // before us, reading it from the address-pinned instructions sysvar
+        // rather than trusting a caller-supplied account.
+        let sig_ix = load_instruction_at_checked(0, &ctx.accounts.instructions)?;
+        require_keys_eq!(
+            sig_ix.program_id,
+            ED25519_PROGRAM_ID,
+            AttestError::MissingSigVerify
+        );
+
+        ctx.accounts.registry.used_nonces.push(nonce);
+        ctx.accounts.registry.attested_total = ctx
+            .accounts
+            .registry
+            .attested_total
+            .checked_add(weight)
+            .unwrap();
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct Initialize<'info> {
+    #[account(
+        init,
+        payer = authority,
+        space = AttestRegistry::LEN,
+        seeds = [b"registry", authority.key().as_ref()],
+        bump,
+    )]
+    pub registry: Account<'info, AttestRegistry>,
+    #[account(mut)]
+    pub authority: Signer<'info>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct RecordAttestation<'info> {
+    #[account(
+        mut,
+        has_one = authority,
+        seeds = [b"registry", authority.key().as_ref()],
+        bump = registry.bump,
+    )]
+    pub registry: Account<'info, AttestRegistry>,
+    /// CHECK: instructions sysvar, pinned by its canonical address below.
+    #[account(address = INSTRUCTIONS_ID)]
+    pub instructions: UncheckedAccount<'info>,
+    pub authority: Signer<'info>,
+}
+
+#[account]
+pub struct AttestRegistry {
+    pub authority: Pubkey,
+    pub attested_total: u64,
+    pub used_nonces: Vec<u64>,
+    pub bump: u8,
+}
+
+impl AttestRegistry {
+    pub const LEN: usize = 8 + 32 + 8 + 4 + 8 * MAX_USED_NONCES + 1;
+}
+
+#[error_code]
+pub enum AttestError {
+    #[msg("attestation nonce has already been consumed")]
+    ReplayedNonce,
+    #[msg("nonce log is full")]
+    NonceLogFull,
+    #[msg("no ed25519 signature verification precedes this instruction")]
+    MissingSigVerify,
+}
+"""
+
+_STAKING = """
+use anchor_lang::prelude::*;
+use anchor_spl::token::{self, Mint, Token, TokenAccount};
+
+declare_id!("Stak111111111111111111111111111111111111111");
+
+const MAX_TIERS: usize = 8;
+const BPS_DENOMINATOR: u64 = 10_000;
+
+#[program]
+pub mod staking {
+    use super::*;
+
+    pub fn initialize(ctx: Context<Initialize>, fee_bps: u64) -> Result<()> {
+        require!(fee_bps <= BPS_DENOMINATOR, StakeError::BadRate);
+        let pool = &mut ctx.accounts.pool;
+        pool.authority = ctx.accounts.authority.key();
+        pool.stake_mint = ctx.accounts.stake_mint.key();
+        pool.total_staked = 0;
+        pool.fee_bps = fee_bps;
+        pool.reward_tiers = Vec::new();
+        pool.paused = false;
+        pool.bump = ctx.bumps.pool;
+        Ok(())
+    }
+
+    pub fn add_tier(ctx: Context<AdminPool>, min_duration: i64, rate_bps: u64) -> Result<()> {
+        require!(
+            ctx.accounts.pool.reward_tiers.len() < MAX_TIERS,
+            StakeError::TooManyTiers
+        );
+        require!(rate_bps <= BPS_DENOMINATOR, StakeError::BadRate);
+        ctx.accounts
+            .pool
+            .reward_tiers
+            .push(RewardTier { min_duration, rate_bps });
+        Ok(())
+    }
+
+    pub fn open_position(ctx: Context<OpenPosition>) -> Result<()> {
+        let position = &mut ctx.accounts.position;
+        position.owner = ctx.accounts.owner.key();
+        position.pool = ctx.accounts.pool.key();
+        position.amount = 0;
+        position.staked_at = 0;
+        position.reward_debt = 0;
+        position.bump = ctx.bumps.position;
+        Ok(())
+    }
+
+    pub fn stake(ctx: Context<Stake>, amount: u64) -> Result<()> {
+        require!(!ctx.accounts.pool.paused, StakeError::Paused);
+        require!(amount > 0, StakeError::ZeroAmount);
+        let clock = Clock::get()?;
+        ctx.accounts.position.staked_at = clock.unix_timestamp;
+        ctx.accounts.position.amount = ctx
+            .accounts
+            .position
+            .amount
+            .checked_add(amount)
+            .unwrap();
+        ctx.accounts.pool.total_staked = ctx
+            .accounts
+            .pool
+            .total_staked
+            .checked_add(amount)
+            .unwrap();
+        token::transfer(ctx.accounts.stake_ctx(), amount)?;
+        Ok(())
+    }
+
+    pub fn unstake(ctx: Context<Unstake>, amount: u64) -> Result<()> {
+        require!(!ctx.accounts.pool.paused, StakeError::Paused);
+        require!(
+            amount > 0 && amount <= ctx.accounts.position.amount,
+            StakeError::BadAmount
+        );
+        ctx.accounts.position.amount = ctx
+            .accounts
+            .position
+            .amount
+            .checked_sub(amount)
+            .unwrap();
+        ctx.accounts.pool.total_staked = ctx
+            .accounts
+            .pool
+            .total_staked
+            .checked_sub(amount)
+            .unwrap();
+
+        let signer_seeds: &[&[u8]] = &[
+            b"pool",
+            ctx.accounts.stake_mint.key().as_ref(),
+            &[ctx.accounts.pool.bump],
+        ];
+        token::transfer(
+            ctx.accounts.unstake_ctx().with_signer(&[signer_seeds]),
+            amount,
+        )?;
+        Ok(())
+    }
+
+    pub fn claim_rewards(ctx: Context<ClaimRewards>) -> Result<()> {
+        require!(!ctx.accounts.pool.paused, StakeError::Paused);
+        require!(
+            ctx.accounts.pool.reward_tiers.len() <= MAX_TIERS,
+            StakeError::TooManyTiers
+        );
+        let clock = Clock::get()?;
+        let elapsed = clock
+            .unix_timestamp
+            .checked_sub(ctx.accounts.position.staked_at)
+            .unwrap();
+
+        // Bounded iteration over an on-chain, size-capped tier table (<= MAX_TIERS):
+        // the table is admin-append-only and length-checked, so no caller can grow
+        // it to blow the compute budget for everyone.
+        let mut rate_bps: u64 = 0;
+        for tier in ctx.accounts.pool.reward_tiers.iter() {
+            if elapsed >= tier.min_duration {
+                rate_bps = rate_bps.max(tier.rate_bps);
+            }
+        }
+
+        // Decimals-aware scaling: derive the factor from mint.decimals instead of
+        // hardcoding 10^9, so non-9-decimal SPL / Token-2022 mints are handled.
+        let factor = 10u64.pow(u32::from(ctx.accounts.stake_mint.decimals));
+        let gross = ctx
+            .accounts
+            .position
+            .amount
+            .checked_mul(rate_bps)
+            .unwrap()
+            .checked_div(BPS_DENOMINATOR)
+            .unwrap();
+        // Round the protocol fee *up* (a debit against the user) and pay out the
+        // remainder, so rounding always favors the pool.
+        let fee = gross
+            .checked_mul(ctx.accounts.pool.fee_bps)
+            .unwrap()
+            .div_ceil(BPS_DENOMINATOR);
+        let net = gross.checked_sub(fee).unwrap();
+        let scaled = net.checked_mul(factor).unwrap();
+
+        ctx.accounts.position.reward_debt = ctx
+            .accounts
+            .position
+            .reward_debt
+            .checked_add(scaled)
+            .unwrap();
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct Initialize<'info> {
+    #[account(
+        init,
+        payer = authority,
+        space = StakePool::LEN,
+        seeds = [b"pool", stake_mint.key().as_ref()],
+        bump,
+    )]
+    pub pool: Account<'info, StakePool>,
+    pub stake_mint: Account<'info, Mint>,
+    #[account(mut)]
+    pub authority: Signer<'info>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct AdminPool<'info> {
+    #[account(
+        mut,
+        has_one = authority,
+        seeds = [b"pool", stake_mint.key().as_ref()],
+        bump = pool.bump,
+    )]
+    pub pool: Account<'info, StakePool>,
+    pub stake_mint: Account<'info, Mint>,
+    pub authority: Signer<'info>,
+}
+
+#[derive(Accounts)]
+pub struct OpenPosition<'info> {
+    #[account(
+        seeds = [b"pool", stake_mint.key().as_ref()],
+        bump = pool.bump,
+    )]
+    pub pool: Account<'info, StakePool>,
+    #[account(
+        init,
+        payer = owner,
+        space = StakePosition::LEN,
+        seeds = [b"position", owner.key().as_ref(), pool.key().as_ref()],
+        bump,
+    )]
+    pub position: Account<'info, StakePosition>,
+    pub stake_mint: Account<'info, Mint>,
+    #[account(mut)]
+    pub owner: Signer<'info>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct Stake<'info> {
+    #[account(
+        mut,
+        seeds = [b"pool", stake_mint.key().as_ref()],
+        bump = pool.bump,
+    )]
+    pub pool: Account<'info, StakePool>,
+    #[account(
+        mut,
+        has_one = owner,
+        seeds = [b"position", owner.key().as_ref(), pool.key().as_ref()],
+        bump = position.bump,
+    )]
+    pub position: Account<'info, StakePosition>,
+    pub stake_mint: Account<'info, Mint>,
+    #[account(
+        mut,
+        constraint = stake_from.owner == owner.key(),
+        constraint = stake_from.key() != pool_vault.key(),
+    )]
+    pub stake_from: Account<'info, TokenAccount>,
+    #[account(
+        mut,
+        seeds = [b"vault", pool.key().as_ref()],
+        bump,
+        token::mint = stake_mint,
+        token::authority = pool,
+    )]
+    pub pool_vault: Account<'info, TokenAccount>,
+    pub owner: Signer<'info>,
+    pub token_program: Program<'info, Token>,
+}
+
+impl<'info> Stake<'info> {
+    pub fn stake_ctx(&self) -> CpiContext<'_, '_, '_, 'info, token::Transfer<'info>> {
+        let cpi_accounts = token::Transfer {
+            from: self.stake_from.to_account_info(),
+            to: self.pool_vault.to_account_info(),
+            authority: self.owner.to_account_info(),
+        };
+        CpiContext::new(self.token_program.to_account_info(), cpi_accounts)
+    }
+}
+
+#[derive(Accounts)]
+pub struct Unstake<'info> {
+    #[account(
+        mut,
+        seeds = [b"pool", stake_mint.key().as_ref()],
+        bump = pool.bump,
+    )]
+    pub pool: Account<'info, StakePool>,
+    #[account(
+        mut,
+        has_one = owner,
+        seeds = [b"position", owner.key().as_ref(), pool.key().as_ref()],
+        bump = position.bump,
+    )]
+    pub position: Account<'info, StakePosition>,
+    pub stake_mint: Account<'info, Mint>,
+    #[account(
+        mut,
+        seeds = [b"vault", pool.key().as_ref()],
+        bump,
+        token::mint = stake_mint,
+        token::authority = pool,
+    )]
+    pub pool_vault: Account<'info, TokenAccount>,
+    #[account(
+        mut,
+        constraint = stake_to.owner == owner.key(),
+        constraint = stake_to.key() != pool_vault.key(),
+    )]
+    pub stake_to: Account<'info, TokenAccount>,
+    pub owner: Signer<'info>,
+    pub token_program: Program<'info, Token>,
+}
+
+impl<'info> Unstake<'info> {
+    pub fn unstake_ctx(&self) -> CpiContext<'_, '_, '_, 'info, token::Transfer<'info>> {
+        let cpi_accounts = token::Transfer {
+            from: self.pool_vault.to_account_info(),
+            to: self.stake_to.to_account_info(),
+            authority: self.pool.to_account_info(),
+        };
+        CpiContext::new(self.token_program.to_account_info(), cpi_accounts)
+    }
+}
+
+#[derive(Accounts)]
+pub struct ClaimRewards<'info> {
+    #[account(
+        seeds = [b"pool", stake_mint.key().as_ref()],
+        bump = pool.bump,
+    )]
+    pub pool: Account<'info, StakePool>,
+    #[account(
+        mut,
+        has_one = owner,
+        seeds = [b"position", owner.key().as_ref(), pool.key().as_ref()],
+        bump = position.bump,
+    )]
+    pub position: Account<'info, StakePosition>,
+    pub stake_mint: Account<'info, Mint>,
+    pub owner: Signer<'info>,
+}
+
+#[account]
+pub struct StakePool {
+    pub authority: Pubkey,
+    pub stake_mint: Pubkey,
+    pub total_staked: u64,
+    pub fee_bps: u64,
+    pub reward_tiers: Vec<RewardTier>,
+    pub paused: bool,
+    pub bump: u8,
+}
+
+impl StakePool {
+    pub const LEN: usize = 8 + 32 + 32 + 8 + 8 + 4 + 16 * MAX_TIERS + 1 + 1;
+}
+
+#[derive(AnchorSerialize, AnchorDeserialize, Clone)]
+pub struct RewardTier {
+    pub min_duration: i64,
+    pub rate_bps: u64,
+}
+
+#[account]
+pub struct StakePosition {
+    pub owner: Pubkey,
+    pub pool: Pubkey,
+    pub amount: u64,
+    pub staked_at: i64,
+    pub reward_debt: u64,
+    pub bump: u8,
+}
+
+impl StakePosition {
+    pub const LEN: usize = 8 + 32 + 32 + 8 + 8 + 8 + 1;
+}
+
+#[error_code]
+pub enum StakeError {
+    #[msg("staking pool is paused")]
+    Paused,
+    #[msg("amount must be greater than zero")]
+    ZeroAmount,
+    #[msg("amount exceeds the staked position")]
+    BadAmount,
+    #[msg("reward rate exceeds the denominator")]
+    BadRate,
+    #[msg("too many reward tiers")]
+    TooManyTiers,
+}
+"""
+
+CLEAN: list[str] = [_VAULT, _AMM, _GOVERNANCE, _REGISTRY, _ROUTER, _ATTESTATION, _STAKING]
