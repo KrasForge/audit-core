@@ -1,0 +1,296 @@
+"""Tests for the EVM formal-verify aggregator (#698).
+
+The four ``run_*`` callables are monkeypatched in the aggregator's namespace to
+return canned result dicts, so no real solc/halmos/certora/scribble binary is
+needed.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+
+from audit_core.cli import main
+from audit_core.phases.p5_dynamic_analysis import formal_verify as fv
+
+# ── canned per-tool results ────────────────────────────────────────────
+
+
+def _halmos_result() -> dict:
+    return {
+        "tool": "halmos", "available": True, "ran": True, "ok": False,
+        "skippedReason": "",
+        "provenProperties": [
+            {"property": "check_supply", "tool": "halmos", "scope": "symbolic"},
+            {"property": "shared_prop", "tool": "halmos", "scope": "symbolic"},
+        ],
+        "violations": [
+            {"property": "check_solvency", "tool": "halmos", "method": "symbolic",
+             "counterexample": "x=1"},
+        ],
+        "testRuns": [
+            {"method": "symbolic", "tool": "halmos", "property": "check_supply",
+             "result": "pass"},
+        ],
+    }
+
+
+def _certora_result() -> dict:
+    return {
+        "tool": "certora", "available": True, "ran": True, "ok": True,
+        "skippedReason": "",
+        "provenProperties": [
+            {"property": "shared_prop", "tool": "certora", "scope": "formal"},
+            {"property": "rule_x", "tool": "certora", "scope": "formal"},
+        ],
+        "violations": [],
+        "testRuns": [
+            {"method": "formal", "tool": "certora", "property": "rule_x",
+             "result": "pass"},
+        ],
+    }
+
+
+def _smtcheck_result() -> dict:
+    return {
+        "tool": "smtcheck", "available": True, "ran": True, "ok": False,
+        "skippedReason": "",
+        "provenProperties": [
+            {"property": "overflow", "tool": "smtchecker", "scope": "formal",
+             "engine": "chc"},
+        ],
+        "violations": [
+            # same name as halmos' violation but a different file: NOT a dupe.
+            {"property": "check_solvency", "tool": "smtchecker", "method": "formal",
+             "file": "src/Bad.sol", "line": 5},
+        ],
+        "testRuns": [],
+    }
+
+
+def _scribble_result() -> dict:
+    return {
+        "tool": "scribble", "available": False, "ran": False, "ok": False,
+        "skippedReason": "scribble not found on PATH",
+        "testRuns": [
+            {"method": "instrumentation", "tool": "scribble", "result": "skip"},
+        ],
+    }
+
+
+def _patch_all(monkeypatch) -> None:
+    monkeypatch.setattr(fv, "run_halmos", lambda *a, **k: _halmos_result())
+    monkeypatch.setattr(fv, "run_certora", lambda *a, **k: _certora_result())
+    monkeypatch.setattr(fv, "run_scribble", lambda *a, **k: _scribble_result())
+    monkeypatch.setattr(fv, "run_smtchecker", lambda *a, **k: _smtcheck_result())
+
+
+# ── merge / dedupe ─────────────────────────────────────────────────────
+
+
+def test_registry_covers_four_tools() -> None:
+    assert set(fv.TOOLS) == {"halmos", "certora", "scribble", "smtcheck"}
+
+
+def test_merges_and_dedupes(monkeypatch, tmp_path) -> None:
+    _patch_all(monkeypatch)
+    summary = fv.run_formal_verify(tmp_path)
+
+    # provenProperties deduped by property name: shared_prop collapses to one.
+    proven_names = sorted(_proven_key(p) for p in summary["provenProperties"])
+    assert proven_names == ["check_supply", "overflow", "rule_x", "shared_prop"]
+    assert summary["counts"]["proven"] == 4
+
+    # violations merged; same name + different file are both kept.
+    assert summary["counts"]["violations"] == 2
+    files = {v.get("file", "") for v in summary["violations"]}
+    assert files == {"", "src/Bad.sol"}
+
+    # per-tool availability + counts.
+    assert summary["available"] == ["halmos", "certora", "smtcheck"]
+    assert summary["counts"]["toolsRun"] == 3
+    rows = {r["tool"]: r for r in summary["tools"]}
+    assert rows["halmos"]["provenCount"] == 2
+    assert rows["halmos"]["violationCount"] == 1
+    assert rows["scribble"]["available"] is False
+    assert rows["scribble"]["ran"] is False
+    assert "not found" in rows["scribble"]["skippedReason"]
+
+
+def _proven_key(p: dict) -> str:
+    return str(p.get("property") or p.get("target") or "")
+
+
+def test_same_name_same_file_violation_deduped(monkeypatch, tmp_path) -> None:
+    def _dup(*a, **k):
+        return {
+            "tool": "halmos", "available": True, "ran": True, "ok": False,
+            "violations": [
+                {"property": "v", "file": "a.sol"},
+                {"property": "v", "file": "a.sol"},
+            ],
+            "provenProperties": [],
+        }
+
+    monkeypatch.setattr(fv, "run_halmos", _dup)
+    summary = fv.run_formal_verify(tmp_path, tools=["halmos"])
+    assert summary["counts"]["violations"] == 1
+
+
+def test_tools_filter(monkeypatch, tmp_path) -> None:
+    _patch_all(monkeypatch)
+    summary = fv.run_formal_verify(tmp_path, tools=["halmos", "smtcheck"])
+    assert [r["tool"] for r in summary["tools"]] == ["halmos", "smtcheck"]
+    assert summary["available"] == ["halmos", "smtcheck"]
+
+
+def test_tools_filter_is_case_insensitive(monkeypatch, tmp_path) -> None:
+    _patch_all(monkeypatch)
+    summary = fv.run_formal_verify(tmp_path, tools=["HALMOS", " certora "])
+    assert [r["tool"] for r in summary["tools"]] == ["halmos", "certora"]
+
+
+def test_all_unavailable(monkeypatch, tmp_path) -> None:
+    def _unavail(name):
+        return lambda *a, **k: {
+            "tool": name, "available": False, "ran": False, "ok": False,
+            "skippedReason": "not found", "violations": [], "provenProperties": [],
+        }
+
+    monkeypatch.setattr(fv, "run_halmos", _unavail("halmos"))
+    monkeypatch.setattr(fv, "run_certora", _unavail("certora"))
+    monkeypatch.setattr(fv, "run_scribble", _unavail("scribble"))
+    monkeypatch.setattr(fv, "run_smtchecker", _unavail("smtcheck"))
+    summary = fv.run_formal_verify(tmp_path)
+    assert summary["available"] == []
+    assert summary["counts"] == {"proven": 0, "violations": 0, "toolsRun": 0}
+
+
+def test_skip_tools_path(monkeypatch, tmp_path) -> None:
+    seen: dict[str, bool] = {}
+
+    def _skip(name):
+        def _run(*a, **k):
+            seen[name] = k.get("skip_tools", False)
+            return {
+                "tool": name, "available": False, "ran": False, "ok": False,
+                "skippedReason": "skipped (--skip-tools)",
+                "violations": [], "provenProperties": [],
+            }
+        return _run
+
+    monkeypatch.setattr(fv, "run_halmos", _skip("halmos"))
+    monkeypatch.setattr(fv, "run_certora", _skip("certora"))
+    monkeypatch.setattr(fv, "run_scribble", _skip("scribble"))
+    monkeypatch.setattr(fv, "run_smtchecker", _skip("smtcheck"))
+    fv.run_formal_verify(tmp_path, skip_tools=True)
+    assert seen == {"halmos": True, "certora": True, "scribble": True, "smtcheck": True}
+
+
+def test_raising_tool_is_caught(monkeypatch, tmp_path) -> None:
+    def _boom(*a, **k):
+        raise RuntimeError("engine exploded")
+
+    monkeypatch.setattr(fv, "run_halmos", _boom)
+    monkeypatch.setattr(fv, "run_certora", lambda *a, **k: _certora_result())
+    monkeypatch.setattr(fv, "run_scribble", lambda *a, **k: _scribble_result())
+    monkeypatch.setattr(fv, "run_smtchecker", lambda *a, **k: _smtcheck_result())
+    summary = fv.run_formal_verify(tmp_path)
+    row = {r["tool"]: r for r in summary["tools"]}["halmos"]
+    assert row["available"] is False and row["ok"] is False
+    assert "RuntimeError" in row["skippedReason"]
+    assert "engine exploded" in row["skippedReason"]
+    # the other tools still ran.
+    assert summary["counts"]["toolsRun"] == 2
+
+
+# ── artefacts ──────────────────────────────────────────────────────────
+
+
+def test_writes_artefacts_and_folds(monkeypatch, tmp_path) -> None:
+    _patch_all(monkeypatch)
+    out = tmp_path / "out"
+    fv.run_formal_verify(tmp_path, output_dir=out)
+
+    p5 = out / "p5_dynamic_analysis"
+    summary = json.loads((p5 / "formal-verification.json").read_text())
+    assert summary["counts"]["proven"] == 4
+
+    tr = json.loads((p5 / "test-results.json").read_text())
+    # every tool's proven properties + violations folded in.
+    assert any(p["property"] == "check_supply" for p in tr["provenProperties"])
+    assert any(p["property"] == "overflow" for p in tr["provenProperties"])
+    assert any(v["property"] == "check_solvency" for v in tr["violations"])
+
+
+def test_folds_into_existing_test_results(monkeypatch, tmp_path) -> None:
+    _patch_all(monkeypatch)
+    out = tmp_path / "out"
+    p5 = out / "p5_dynamic_analysis"
+    p5.mkdir(parents=True)
+    (p5 / "test-results.json").write_text(json.dumps({
+        "testRuns": [{"tool": "manual", "result": "pass"}],
+        "violations": [{"property": "pre_existing"}],
+        "provenProperties": [{"property": "pre_existing_proof"}],
+    }))
+    fv.run_formal_verify(tmp_path, output_dir=out)
+    tr = json.loads((p5 / "test-results.json").read_text())
+    assert any(v["property"] == "pre_existing" for v in tr["violations"])
+    assert any(v["property"] == "check_solvency" for v in tr["violations"])
+
+
+# ── CLI end-to-end ─────────────────────────────────────────────────────
+
+
+def test_cli_end_to_end(monkeypatch, tmp_path, capsys) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    out = tmp_path / "out"
+    _patch_all(monkeypatch)
+    monkeypatch.setattr(
+        sys, "argv",
+        ["audit-core", "formal-verify", str(repo), "--output-dir", str(out)],
+    )
+    main()
+    summary = json.loads(
+        (out / "p5_dynamic_analysis" / "formal-verification.json").read_text())
+    assert summary["counts"]["proven"] == 4
+    err = capsys.readouterr().err
+    assert "halmos" in err and "scribble" in err
+
+
+def test_cli_tools_filter(monkeypatch, tmp_path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    out = tmp_path / "out"
+    _patch_all(monkeypatch)
+    monkeypatch.setattr(
+        sys, "argv",
+        ["audit-core", "formal-verify", str(repo),
+         "--output-dir", str(out), "--tools", "halmos,certora"],
+    )
+    main()
+    summary = json.loads(
+        (out / "p5_dynamic_analysis" / "formal-verification.json").read_text())
+    assert [r["tool"] for r in summary["tools"]] == ["halmos", "certora"]
+
+
+# ── MCP tool ───────────────────────────────────────────────────────────
+
+
+def test_mcp_tool(monkeypatch, tmp_path) -> None:
+    from audit_core.mcp_server import formal_verify as mcp_formal_verify
+    from audit_core.phases.p5_dynamic_analysis import formal_verify as fvmod
+
+    monkeypatch.setattr(fvmod, "run_halmos", lambda *a, **k: _halmos_result())
+    monkeypatch.setattr(fvmod, "run_certora", lambda *a, **k: _certora_result())
+    monkeypatch.setattr(fvmod, "run_scribble", lambda *a, **k: _scribble_result())
+    monkeypatch.setattr(fvmod, "run_smtchecker", lambda *a, **k: _smtcheck_result())
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    out = tmp_path / "out"
+    summary = asyncio.run(mcp_formal_verify(str(repo), output_dir=str(out)))
+    assert summary["counts"]["proven"] == 4
+    assert (out / "p5_dynamic_analysis" / "formal-verification.json").is_file()

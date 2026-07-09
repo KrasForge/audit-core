@@ -3230,6 +3230,67 @@ def _cmd_smtcheck(args: argparse.Namespace) -> None:
     _emit(tr_path, fold_into_test_results(existing_tr, result))
 
 
+def _cmd_formal_verify(args: argparse.Namespace) -> None:
+    from audit_core.phases.p5_dynamic_analysis.formal_verify import run_formal_verify
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+
+    tools = (
+        [t.strip() for t in args.tools.split(",") if t.strip()]
+        if args.tools else None
+    )
+    invariants_data = _load_json(
+        args.invariants,
+        output_dir / "p2_threat_modeling" / "invariants.json",
+        None,
+        "invariants.json",
+    )
+    summary = run_formal_verify(
+        repo,
+        tools=tools,
+        invariants_data=invariants_data or None,
+        engine=args.engine,
+        output_dir=output_dir,
+        skip_tools=args.skip_tools,
+    )
+
+    _print_formal_verify_table(summary)
+    p5_dir = output_dir / "p5_dynamic_analysis"
+    _emit(p5_dir / "formal-verification.json", summary)
+
+
+def _print_formal_verify_table(summary: dict) -> None:
+    """Print a per-tool availability + proven/violation-count table to stderr."""
+    rows = summary.get("tools") or []
+    header = f"{'tool':<10} {'available':<10} {'ran':<5} {'ok':<4} " \
+             f"{'proven':<7} {'violations':<11} reason"
+    print(header, file=sys.stderr)
+    print("-" * len(header), file=sys.stderr)
+    for row in rows:
+        print(
+            f"{str(row.get('tool', '')):<10} "
+            f"{('yes' if row.get('available') else 'no'):<10} "
+            f"{('yes' if row.get('ran') else 'no'):<5} "
+            f"{('yes' if row.get('ok') else 'no'):<4} "
+            f"{int(row.get('provenCount', 0)):<7} "
+            f"{int(row.get('violationCount', 0)):<11} "
+            f"{str(row.get('skippedReason', ''))}",
+            file=sys.stderr,
+        )
+    counts = summary.get("counts") or {}
+    print(
+        f"total: {counts.get('proven', 0)} proven, "
+        f"{counts.get('violations', 0)} violation(s) across "
+        f"{counts.get('toolsRun', 0)} tool(s) run",
+        file=sys.stderr,
+    )
+
+
 def _cmd_test_results(args: argparse.Namespace) -> None:
     from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (
         run_manual_dynamic_analysis,
@@ -5962,6 +6023,30 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_smt.set_defaults(func=_cmd_smtcheck)
+
+    # ── 5B formal-verify ─────────────────────────────────────────────
+    p_fv = sub.add_parser(
+        "formal-verify",
+        help="Phase 5B — run the available EVM formal tools and merge one verdict",
+    )
+    p_fv.add_argument("repo", type=Path, help="Path to the target repository")
+    p_fv.add_argument(
+        "--tools", type=str, default=None,
+        help="Comma-separated tool filter (halmos,certora,scribble,smtcheck); "
+             "default: all",
+    )
+    p_fv.add_argument(
+        "--engine", choices=["chc", "bmc"], default="chc",
+        help="SMTChecker engine (default: chc)")
+    p_fv.add_argument("--invariants", type=Path, default=None)
+    p_fv.add_argument(
+        "--skip-tools", action="store_true",
+        help="Do not invoke any external binary")
+    p_fv.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_fv.set_defaults(func=_cmd_formal_verify)
 
     # ── 5B test-workspace ────────────────────────────────────────────
     p_tw = sub.add_parser(

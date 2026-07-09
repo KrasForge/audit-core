@@ -2727,6 +2727,46 @@ async def smtcheck(
 
 
 @mcp.tool()
+async def formal_verify(
+    repo: str,
+    output_dir: str | None = None,
+    tools: str | None = None,
+    engine: str = "chc",
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 5B — Run the available EVM formal tools and merge one verdict.
+
+    Runs whichever of the four EVM formal tools are available — Halmos, the
+    Certora Prover, Scribble and solc's SMTChecker — over the protocol, loading
+    the shared invariants once. tools is an optional comma-separated name filter
+    (halmos,certora,scribble,smtcheck); engine picks the SMTChecker engine (chc
+    or bmc). Each tool's result is folded into test-results.json and a merged
+    formal-verification.json summary (deduped provenProperties + violations,
+    per-tool availability and proven/violation counts) is written under
+    p5_dynamic_analysis/. A tool that raises or is absent degrades gracefully;
+    one broken engine never fails the run.
+    """
+    from audit_core.phases.p5_dynamic_analysis.formal_verify import run_formal_verify
+
+    r, o = _resolve(repo, output_dir)
+    p5 = o / "p5_dynamic_analysis"
+    inv = _upstream(o, "p2_threat_modeling", "invariants.json")
+    tool_list = (
+        [t.strip() for t in tools.split(",") if t.strip()] if tools else None
+    )
+    summary = run_formal_verify(
+        r,
+        tools=tool_list,
+        invariants_data=inv or None,
+        engine=engine,
+        output_dir=o,
+        skip_tools=skip_tools,
+    )
+    return await _write_and_return(p5 / "formal-verification.json", summary, ctx)
+
+
+@mcp.tool()
 async def test_results(
     repo: str,
     output_dir: str | None = None,
