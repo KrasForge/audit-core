@@ -203,6 +203,242 @@ class TargetProfile:
         return asdict(self)
 
 
+# ── Phase 0.5 — effort-estimate.json ───────────────────────────────────────
+
+
+@dataclass
+class EffortSegment:
+    name: str = ""
+    nsloc: int = 0
+    # trivial | standard | complex | very-complex
+    complexityTier: str = "standard"
+    multiplier: float = 1.0
+    auditorDays: float = 0.0
+    # signals that drove the multiplier (e.g. "inline-assembly", "cross-chain")
+    factors: list[str] = field(default_factory=list)
+
+
+@dataclass
+class EffortEstimate:
+    nslocTotal: int = 0
+    nslocSource: str = ""  # pre-scan | fingerprint
+    segments: list[EffortSegment] = field(default_factory=list)
+    baselineNslocPerDay: int = 500
+    reviewDaysTotal: float = 0.0  # pure review, sum of segment auditor-days
+    auditors: int = 1
+    auditorDaysTotal: float = 0.0  # review + setup/write-up/PoC overhead
+    calendarDaysNeeded: float = 0.0  # auditorDaysTotal / auditors
+    windowDays: int = 0  # from engagement start/end dates
+    coverageGate: str = "unknown"  # pass | fail | unknown
+    levers: list[str] = field(default_factory=list)
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Phase 0.6 — deployment-set.json ────────────────────────────────────────
+
+
+@dataclass
+class ContractInstance:
+    address: str = ""
+    chain: str = ""
+    # singleton | proxy | implementation | factory | beacon | diamond | clone
+    kind: str = "unknown"
+    # deploy-script | broadcast | deployments-json | onchain | intake
+    source: str = ""
+    label: str = ""
+
+
+@dataclass
+class ProxyImplPair:
+    proxy: str = ""
+    implementation: str = ""
+    chain: str = ""
+    # erc1967 | transparent | uups | beacon | minimal-proxy | diamond
+    proxyType: str = ""
+    source: str = ""
+
+
+@dataclass
+class FactoryEntry:
+    address: str = ""
+    chain: str = ""
+    childEvent: str = ""  # e.g. InstanceDeployed(address)
+    childCount: int = -1  # -1 = not enumerated (offline / no RPC)
+    source: str = ""
+
+
+@dataclass
+class DeploymentChain:
+    name: str = ""
+    chainId: int = 0
+    instances: list[ContractInstance] = field(default_factory=list)
+
+
+@dataclass
+class DeploymentSet:
+    chains: list[DeploymentChain] = field(default_factory=list)
+    proxyImplementationPairs: list[ProxyImplPair] = field(default_factory=list)
+    factories: list[FactoryEntry] = field(default_factory=list)
+    # addresses/patterns found but not fully classified (need on-chain lookup)
+    unresolved: list[str] = field(default_factory=list)
+    onchainProbed: bool = False
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Phase 0.7 — sbom.json ──────────────────────────────────────────────────
+
+
+@dataclass
+class DependencyPin:
+    name: str = ""
+    version: str = ""  # exact version or commit SHA
+    source: str = ""  # npm | yarn | pnpm | submodule | soldeer | vendored
+    integrity: str = ""
+    resolvedPath: str = ""  # concrete path for remapped/vendored deps
+
+
+@dataclass
+class Remapping:
+    prefix: str = ""  # @openzeppelin/
+    target: str = ""  # lib/openzeppelin-contracts/contracts/
+    resolvesToSubmodule: bool = False
+
+
+@dataclass
+class UnpinnedDep:
+    name: str = ""
+    declared: str = ""  # ^5.0.0 / branch name / (none)
+    # caret-range | tilde-range | branch-submodule | no-lockfile | wildcard
+    reason: str = ""
+    source: str = ""
+
+
+@dataclass
+class AdvisoryMatch:
+    dependency: str = ""
+    version: str = ""
+    advisory: str = ""
+    severity: str = ""
+    note: str = ""
+
+
+@dataclass
+class Sbom:
+    lockfiles: list[str] = field(default_factory=list)
+    remappings: list[Remapping] = field(default_factory=list)
+    directDependencies: list[DependencyPin] = field(default_factory=list)
+    transitiveDependencies: list[DependencyPin] = field(default_factory=list)
+    submodules: list[DependencyPin] = field(default_factory=list)
+    compiler: str = ""  # pinned solc version, if resolvable
+    compilerPinned: bool = False
+    compilerKnownBugs: list[str] = field(default_factory=list)
+    unpinned: list[UnpinnedDep] = field(default_factory=list)
+    advisoriesMatched: list[AdvisoryMatch] = field(default_factory=list)
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Phase 0.8 — engagement-terms.json ──────────────────────────────────────
+
+
+@dataclass
+class NdaTerms:
+    signed: bool = False
+    effectiveDate: str = ""
+    term: str = ""
+    coversSubcontractors: bool = False
+    retention: str = ""  # none | anon | full
+
+
+@dataclass
+class DisclosureTerms:
+    policy: str = ""  # coordinated | immediate | embargoed
+    embargoDays: int = 0
+    publicationRights: str = ""  # auditor | client | mutual
+    securityContact: str = ""
+
+
+@dataclass
+class SafeHarborTerms:
+    exists: bool = False
+    reference: str = ""
+    scopeMatchesEngagement: bool = False
+
+
+@dataclass
+class TestingPermissions:
+    mainnetWritesPermitted: bool = False
+    testnetPermitted: bool = False
+    forkTestingOnly: bool = False
+    liveExploitReproduction: bool = False
+    rateLimitClause: str = ""
+
+
+@dataclass
+class InfraAccess:
+    archiveRpc: bool = False
+    explorerApiKey: bool = False
+    repoAccess: str = ""  # read | write
+    privilegedTestnetKeys: bool = False
+    outOfBandChannel: str = ""
+
+
+@dataclass
+class EngagementTerms:
+    nda: NdaTerms = field(default_factory=NdaTerms)
+    disclosure: DisclosureTerms = field(default_factory=DisclosureTerms)
+    safeHarbor: SafeHarborTerms = field(default_factory=SafeHarborTerms)
+    testing: TestingPermissions = field(default_factory=TestingPermissions)
+    infraAccess: InfraAccess = field(default_factory=InfraAccess)
+    authorizedContacts: list[str] = field(default_factory=list)
+    escalationPath: str = ""
+    signedBeforeTechnicalWork: bool = False
+    roeGate: str = "fail"  # pass | fail
+    blockingGaps: list[str] = field(default_factory=list)
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Phase 0.9 — intake.json ────────────────────────────────────────────────
+
+
+@dataclass
+class ReadinessItem:
+    item: str = ""
+    passed: bool = False
+    blocking: bool = False
+    detail: str = ""
+
+
+@dataclass
+class DocumentationReadiness:
+    items: list[ReadinessItem] = field(default_factory=list)
+    gate: str = "fail"  # pass | fail
+    blockingGaps: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Intake:
+    questionnaire: dict = field(default_factory=dict)
+    documentationReadiness: DocumentationReadiness = field(
+        default_factory=DocumentationReadiness,
+    )
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
 # ── environment.json ────────────────────────────────────────────────────────
 
 @dataclass
