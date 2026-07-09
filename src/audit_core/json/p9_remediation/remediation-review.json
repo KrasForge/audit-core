@@ -1,0 +1,23 @@
+{
+  "reviews": [
+    {
+      "findingId": "",
+      "fixCategory": "",
+      "filesTouched": [],
+      "suspicious": false,
+      "suspiciousReasons": [],
+      "newExternalCalls": [],
+      "newStorageVars": [],
+      "newPrivilegedPaths": [],
+      "storageLayoutSafe": true,
+      "incompleteFix": false,
+      "incompleteFixLocations": [],
+      "fixInducedHits": [],
+      "classification": "",
+      "notes": ""
+    }
+  ],
+  "regressionRiskNotes": [],
+  "incompleteFixes": [],
+  "notes": ""
+}

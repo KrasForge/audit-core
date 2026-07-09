@@ -2963,6 +2963,171 @@ async def monitoring_setup(
     return await _write_and_return(p10 / "monitoring.json", result.to_dict(), ctx)
 
 
+@mcp.tool()
+async def remediation_review(
+    repo: str,
+    output_dir: str | None = None,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 9B — Semi-automated fix-diff review: classify fixes, regression risk, incomplete fixes."""
+    from audit_core.phases.p9_remediation.semi_automated_remediation import (
+        run_semi_automated_remediation,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p9 = o / "p9_remediation"
+    remediation = _upstream(o, "p9_remediation", "remediation.json")
+    findings = _upstream(o, "p4_manual_review", "findings.json")
+    if not findings.get("findings"):
+        findings = _upstream(o, "p7_severity_triage", "triaged-findings.json")
+    triage = _upstream(o, "p7_severity_triage", "triaged-findings.json")
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    result = run_semi_automated_remediation(
+        r, remediation,
+        findings=findings, triage=triage, scope=scope,
+        output_dir=p9, skip_tools=skip_tools,
+    )
+    return await _write_and_return(
+        p9 / "remediation-review.json", result.to_dict(), ctx,
+    )
+
+
+@mcp.tool()
+async def remediation_finalize(
+    repo: str,
+    output_dir: str | None = None,
+    auditor: str = "",
+    date: str = "",
+    commit_range: str = "",
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 9C — Finalise remediation: per-finding status, residual risk, sign-off → remediation.json."""
+    from audit_core.phases.p9_remediation.manual_remediation import (
+        run_manual_remediation,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p9 = o / "p9_remediation"
+    remediation = _upstream(o, "p9_remediation", "remediation.json")
+    review = _upstream(o, "p9_remediation", "remediation-review.json")
+    findings = _upstream(o, "p4_manual_review", "findings.json")
+    if not findings.get("findings"):
+        findings = _upstream(o, "p7_severity_triage", "triaged-findings.json")
+    result = run_manual_remediation(
+        r, remediation, review,
+        findings=findings,
+        auditor=auditor, date=date, verified_commit_range=commit_range,
+        output_dir=p9,
+    )
+    return await _write_and_return(p9 / "remediation.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
+async def monitor_scaffold(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 10B — Emit runnable monitoring scaffolds (Forta / Defender / Tenderly / CI) under scaffolds/."""
+    from audit_core.phases.p10_monitoring.semi_automated_monitoring import (
+        run_semi_automated_monitoring,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p10 = o / "p10_monitoring"
+    monitoring = _upstream(o, "p10_monitoring", "monitoring.json")
+    invariants = _upstream(o, "p2_threat_modeling", "invariants.json")
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    scaffolds, workflow = run_semi_automated_monitoring(
+        r, monitoring, invariants=invariants, scope=scope, output_dir=p10,
+    )
+    monitoring = monitoring or {}
+    monitoring["scaffolds"] = [asdict(s) for s in scaffolds]
+    ca = monitoring.get("continuousAudit")
+    if not isinstance(ca, dict):
+        ca = {}
+    ca["reAuditWorkflow"] = asdict(workflow)
+    monitoring["continuousAudit"] = ca
+    return await _write_and_return(p10 / "monitoring.json", monitoring, ctx)
+
+
+@mcp.tool()
+async def monitor_finalize(
+    repo: str,
+    output_dir: str | None = None,
+    owner: str = "",
+    on_call: str = "",
+    war_room: str = "",
+    pause_drill_date: str = "",
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 10C — Populate ownership, incident response, bug bounty, thresholds → monitoring.json."""
+    from audit_core.phases.p10_monitoring.manual_monitoring import (
+        run_manual_monitoring,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p10 = o / "p10_monitoring"
+    monitoring = _upstream(o, "p10_monitoring", "monitoring.json")
+    report = _upstream(o, "p8_reporting", "report.json")
+    result = run_manual_monitoring(
+        r, monitoring,
+        report=report,
+        owner=owner, on_call=on_call, war_room=war_room,
+        pause_drill_date=pause_drill_date,
+        output_dir=p10,
+    )
+    return await _write_and_return(p10 / "monitoring.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
+async def scope_conflicts(
+    repo: str,
+    output_dir: str | None = None,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 0B — Semi-automated scope reconciliation: out-of-scope conflicts, dependency scope."""
+    from audit_core.phases.p0_scoping.semi_automated_scoping import (
+        run_semi_automated_scoping,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p0 = o / "p0_scoping"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    result = run_semi_automated_scoping(
+        r, scope, output_dir=p0, skip_tools=skip_tools,
+    )
+    return await _write_and_return(p0 / "scope-conflicts.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
+async def scope_signoff(
+    repo: str,
+    output_dir: str | None = None,
+    client: str = "",
+    auditor: str = "",
+    date: str = "",
+    commit: str = "",
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 0C — Client scope sign-off record: agreed in-scope set, out-of-scope acknowledgements."""
+    from audit_core.phases.p0_scoping.manual_scoping import run_manual_scoping
+
+    r, o = _resolve(repo, output_dir)
+    p0 = o / "p0_scoping"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    conflicts = _upstream(o, "p0_scoping", "scope-conflicts.json")
+    result = run_manual_scoping(
+        r, scope,
+        conflicts=conflicts,
+        client=client, auditor=auditor, date=date, commit=commit,
+        output_dir=p0,
+    )
+    return await _write_and_return(p0 / "scope-signoff.json", result.to_dict(), ctx)
+
+
 # ── Discoverability ────────────────────────────────────────────────────
 
 
@@ -3032,9 +3197,12 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "report-prep.json": ("p8_reporting", "Report prep: finding IDs, write-ups, template"),
     "report-validation.json": ("p8_reporting", "Report validation: hardening, completeness, compliance, disputes"),
     "report.json": ("p8_reporting", "Report: final audit report with executive summary and findings"),
-    "remediation.json": ("p9_remediation", "Remediation: fixes, deployment, readiness, knowledge"),
-    "monitoring.json": ("p10_monitoring", "Monitoring: alert monitors, incident response, continuous re-audit, bug bounty"),
+    "remediation.json": ("p9_remediation", "Remediation: fixes, deployment, readiness, knowledge, statuses, sign-off"),
+    "remediation-review.json": ("p9_remediation", "Remediation review: fix-diff classification, regression risk, incomplete fixes"),
+    "monitoring.json": ("p10_monitoring", "Monitoring: alert monitors, incident response, continuous re-audit, bug bounty, scaffolds"),
     "target-profile.json": ("p0_scoping", "Target profile: protocol type, objectives, competitive edge"),
+    "scope-conflicts.json": ("p0_scoping", "Scope conflicts: out-of-scope references, dependency reconciliation, boundary suggestions"),
+    "scope-signoff.json": ("p0_scoping", "Scope sign-off: agreed in-scope set, out-of-scope acknowledgements, assumptions"),
 }
 
 

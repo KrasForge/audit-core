@@ -1,0 +1,341 @@
+"""
+Phase 10B — Semi-Automated Monitoring Scaffolding.
+
+Turns the abstract monitors derived in 10A into REAL, runnable artefacts an
+operator can deploy, written under ``<output_dir>/scaffolds/``:
+  10B.1 — Forta detector stubs        (value-movement / oracle-deviation)
+  10B.2 — OZ Defender Sentinel        (privileged-action: config JSON + autotask)
+  10B.3 — Runtime invariant watchers  (from p2 invariants; ties to p5 harness)
+  10B.4 — Tenderly alert rules        (threshold / failed-tx JSON)
+  10B.5 — Re-audit CI workflow        (GitHub Action running diff-aware-audit)
+
+→ writes scaffold files + folds ``MonitorScaffold`` records into monitoring.json
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+from audit_core.models import MonitorScaffold, ReAuditWorkflow
+from audit_core.runner import log
+
+PHASE = "10B"
+
+
+def _log(msg: str) -> None:
+    log(PHASE, msg)
+
+
+def _ident(text: str) -> str:
+    ident = re.sub(r"\W", "_", text or "").strip("_")
+    return ident or "monitor"
+
+
+# ── 10B.1  Forta detector stubs ────────────────────────────────────────
+
+
+def forta_value_movement_agent(monitor: dict) -> str:
+    threshold = monitor.get("threshold", "") or "configured per-tx cap"
+    return (
+        "const { Finding, FindingSeverity, FindingType, ethers } = "
+        'require("forta-agent");\n\n'
+        "// Forta detector — value movement\n"
+        f"// trigger: {monitor.get('trigger', '')}\n"
+        f"// threshold: {threshold}\n"
+        "const THRESHOLD = ethers.BigNumber.from(process.env.VALUE_THRESHOLD || "
+        '"0");\n\n'
+        "async function handleTransaction(txEvent) {\n"
+        "  const findings = [];\n"
+        "  for (const transfer of txEvent.filterLog([])) {\n"
+        "    // TODO: decode custody outflow / withdrawal amount\n"
+        "    const amount = ethers.BigNumber.from(0);\n"
+        "    if (amount.gt(THRESHOLD)) {\n"
+        "      findings.push(Finding.fromObject({\n"
+        '        name: "Large value movement",\n'
+        f'        alertId: "{_ident(monitor.get("id", "VALUE"))}",\n'
+        "        severity: FindingSeverity.High,\n"
+        "        type: FindingType.Suspicious,\n"
+        "        metadata: { amount: amount.toString() },\n"
+        "      }));\n"
+        "    }\n"
+        "  }\n"
+        "  return findings;\n"
+        "}\n\n"
+        "module.exports = { handleTransaction };\n"
+    )
+
+
+def forta_oracle_deviation_agent(monitor: dict) -> str:
+    return (
+        "const { Finding, FindingSeverity, FindingType } = "
+        'require("forta-agent");\n\n'
+        "// Forta detector — oracle deviation / staleness\n"
+        f"// trigger: {monitor.get('trigger', '')}\n"
+        f"// threshold: {monitor.get('threshold', 'deviation > X% or staleness > heartbeat')}\n"
+        "const MAX_DEVIATION_BPS = parseInt(process.env.MAX_DEVIATION_BPS || "
+        '"100", 10);\n'
+        "const MAX_STALENESS = parseInt(process.env.MAX_STALENESS || "
+        '"3600", 10);\n\n'
+        "async function handleBlock(blockEvent) {\n"
+        "  const findings = [];\n"
+        "  // TODO: read oracle answer + updatedAt, compare to reference\n"
+        "  return findings;\n"
+        "}\n\n"
+        "module.exports = { handleBlock };\n"
+    )
+
+
+# ── 10B.2  OZ Defender Sentinel ────────────────────────────────────────
+
+
+def defender_sentinel_config(monitor: dict, addresses: list[str]) -> dict:
+    return {
+        "type": "BLOCK",
+        "name": f"privileged-action-{_ident(monitor.get('id', ''))}",
+        "paused": False,
+        "network": "mainnet",
+        "addresses": addresses or ["0xYOUR_CONTRACT"],
+        "conditions": {
+            "function": {"signatures": []},
+            "event": {"signatures": []},
+        },
+        "notes": monitor.get("trigger", ""),
+        "autotaskCondition": None,
+        "autotaskTrigger": "privileged-action-autotask",
+        "alertThreshold": {"amount": 1, "windowSeconds": 0},
+    }
+
+
+def defender_autotask(monitor: dict) -> str:
+    return (
+        "// OZ Defender autotask — privileged action alert\n"
+        f"// trigger: {monitor.get('trigger', '')}\n"
+        "exports.handler = async function (event) {\n"
+        "  const matches = (event.request && event.request.body &&\n"
+        "    event.request.body.matchReasons) || [];\n"
+        "  // TODO: enrich + route to war-room channel (Slack/PagerDuty)\n"
+        "  return { matched: matches.length };\n"
+        "};\n"
+    )
+
+
+# ── 10B.3  Runtime invariant watchers ──────────────────────────────────
+
+
+def invariant_watcher(monitor: dict, expression: str) -> str:
+    desc = monitor.get("trigger", "") or monitor.get("id", "")
+    expr = expression or "// TODO: encode invariant as an on-chain read"
+    return (
+        "// Runtime invariant watcher (poll on each block)\n"
+        f"// invariant: {desc}\n"
+        "// Ties the p5 invariant harness to live monitoring: assert the same\n"
+        "// property against live contract state.\n"
+        "async function checkInvariant(provider, contract) {\n"
+        f"  // {expr}\n"
+        "  const holds = true; // TODO: evaluate invariant\n"
+        "  if (!holds) {\n"
+        '    throw new Error("INVARIANT BROKEN: ' + str(desc).replace('"', "'") + '");\n'
+        "  }\n"
+        "  return holds;\n"
+        "}\n\n"
+        "module.exports = { checkInvariant };\n"
+    )
+
+
+# ── 10B.4  Tenderly alert rules ────────────────────────────────────────
+
+
+def tenderly_alert_rule(monitor: dict) -> dict:
+    is_failed_tx = monitor.get("type") == "failed-tx"
+    return {
+        "name": f"tenderly-{_ident(monitor.get('id', ''))}",
+        "description": monitor.get("trigger", ""),
+        "enabled": True,
+        "trigger": {
+            "type": "failed_transaction" if is_failed_tx else "threshold",
+            "threshold": monitor.get("threshold", ""),
+        },
+        "delivery": {"channels": ["email", "webhook"]},
+        "severity": monitor.get("severity", "high"),
+    }
+
+
+# ── 10B.5  Re-audit CI workflow ────────────────────────────────────────
+
+
+def reaudit_workflow_yaml(
+    watched: list[str], diff_triggers: list[dict],
+) -> str:
+    paths = "\n".join(f'      - "{c}"' for c in watched) or '      - "src/**"'
+    actions = ", ".join(
+        f"{t.get('trigger', '')}→{t.get('action', '')}"
+        for t in diff_triggers
+    )
+    return (
+        "name: re-audit\n"
+        "on:\n"
+        "  push:\n"
+        "    paths:\n"
+        f"{paths}\n"
+        "  schedule:\n"
+        '    - cron: "0 6 * * 1"\n'
+        "jobs:\n"
+        "  diff-aware-audit:\n"
+        "    runs-on: ubuntu-latest\n"
+        f"    # diff triggers: {actions}\n"
+        "    steps:\n"
+        "      - uses: actions/checkout@v4\n"
+        "        with:\n"
+        "          fetch-depth: 0\n"
+        "      - name: Run diff-aware audit\n"
+        "        run: |\n"
+        "          audit-core run . --from 0 --to 3 --skip-tools\n"
+    )
+
+
+# ── orchestrator ───────────────────────────────────────────────────────
+
+
+def _invariant_expressions(invariants: dict) -> list[str]:
+    out: list[str] = []
+    for bucket in ("accounting", "authorization", "lifecycle", "economic"):
+        for inv in invariants.get(bucket, []) or []:
+            if isinstance(inv, dict):
+                out.append(
+                    inv.get("expression")
+                    or inv.get("description")
+                    or inv.get("property", "")
+                )
+            elif isinstance(inv, str):
+                out.append(inv)
+    return out
+
+
+def _write(scaffold_dir: Path | None, rel: str, content: str) -> str:
+    """Write *content* to ``scaffold_dir/rel`` (if given). Return recorded path."""
+    if scaffold_dir is not None:
+        path = scaffold_dir / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+    return f"scaffolds/{rel}"
+
+
+def run_semi_automated_monitoring(
+    repo: Path,
+    monitoring: dict,
+    *,
+    invariants: dict | None = None,
+    scope: dict | None = None,
+    output_dir: Path | None = None,
+) -> tuple[list[MonitorScaffold], ReAuditWorkflow]:
+    """Phase 10B — emit runnable monitoring scaffolds from a 10A plan."""
+    _log("generating monitoring scaffolds")
+
+    invariants = invariants or {}
+    scope = scope or {}
+    scaffold_dir = (output_dir / "scaffolds") if output_dir else None
+
+    plan = monitoring.get("monitoringPlan", {}) if isinstance(monitoring, dict) else {}
+    monitors = plan.get("monitors", []) or []
+    continuous = monitoring.get("continuousAudit", {}) if isinstance(monitoring, dict) else {}
+    watched = continuous.get("watchedContracts", []) or []
+    diff_triggers = continuous.get("diffTriggers", []) or []
+
+    scaffolds: list[MonitorScaffold] = []
+    inv_exprs = _invariant_expressions(invariants)
+    inv_idx = 0
+
+    for mon in monitors:
+        if not isinstance(mon, dict):
+            continue
+        mid = mon.get("id", "")
+        mtype = mon.get("type", "")
+
+        if mtype == "value-movement":
+            rel = f"forta/value_movement_{_ident(mid)}.js"
+            path = _write(scaffold_dir, rel, forta_value_movement_agent(mon))
+            scaffolds.append(MonitorScaffold(
+                id=f"S-{mid}", type="forta-detector", tool="Forta",
+                path=path, description="Value-movement Forta detector",
+                sourceMonitorId=mid,
+            ))
+        elif mtype == "oracle-deviation":
+            rel = f"forta/oracle_deviation_{_ident(mid)}.js"
+            path = _write(scaffold_dir, rel, forta_oracle_deviation_agent(mon))
+            scaffolds.append(MonitorScaffold(
+                id=f"S-{mid}", type="forta-detector", tool="Forta",
+                path=path, description="Oracle-deviation Forta detector",
+                sourceMonitorId=mid,
+            ))
+        elif mtype == "privileged-action":
+            cfg_rel = f"defender/sentinel_{_ident(mid)}.json"
+            cfg = defender_sentinel_config(mon, watched)
+            cfg_path = _write(scaffold_dir, cfg_rel, json.dumps(cfg, indent=2))
+            scaffolds.append(MonitorScaffold(
+                id=f"S-{mid}-cfg", type="defender-sentinel", tool="OZ Defender",
+                path=cfg_path, description="Sentinel config (privileged action)",
+                sourceMonitorId=mid,
+            ))
+            at_rel = f"defender/autotask_{_ident(mid)}.js"
+            at_path = _write(scaffold_dir, at_rel, defender_autotask(mon))
+            scaffolds.append(MonitorScaffold(
+                id=f"S-{mid}-autotask", type="defender-sentinel",
+                tool="OZ Defender", path=at_path,
+                description="Sentinel autotask (privileged action)",
+                sourceMonitorId=mid,
+            ))
+        elif mtype == "invariant":
+            expr = inv_exprs[inv_idx] if inv_idx < len(inv_exprs) else ""
+            inv_idx += 1
+            rel = f"invariants/watch_{_ident(mid)}.js"
+            path = _write(scaffold_dir, rel, invariant_watcher(mon, expr))
+            scaffolds.append(MonitorScaffold(
+                id=f"S-{mid}", type="invariant-watcher", tool="custom-watcher",
+                path=path, description="Runtime invariant watcher",
+                sourceMonitorId=mid,
+            ))
+        elif mtype in ("failed-tx", "threshold"):
+            rel = f"tenderly/alert_{_ident(mid)}.json"
+            path = _write(
+                scaffold_dir, rel, json.dumps(tenderly_alert_rule(mon), indent=2),
+            )
+            scaffolds.append(MonitorScaffold(
+                id=f"S-{mid}", type="tenderly-alert", tool="Tenderly",
+                path=path, description="Tenderly alert rule",
+                sourceMonitorId=mid,
+            ))
+
+    # A Tenderly failed-tx rule is always useful even without an explicit monitor.
+    if not any(s.type == "tenderly-alert" for s in scaffolds):
+        rel = "tenderly/alert_failed_tx.json"
+        failed = {"id": "failed-tx", "type": "failed-tx",
+                  "trigger": "reverted transaction on watched contract",
+                  "threshold": "any", "severity": "medium"}
+        path = _write(scaffold_dir, rel, json.dumps(tenderly_alert_rule(failed), indent=2))
+        scaffolds.append(MonitorScaffold(
+            id="S-failed-tx", type="tenderly-alert", tool="Tenderly",
+            path=path, description="Tenderly failed-tx alert rule",
+        ))
+
+    # 10B.5 — re-audit CI workflow wiring the DiffTrigger data.
+    wf_path = _write(
+        scaffold_dir, "ci/re-audit.yml",
+        reaudit_workflow_yaml(watched, diff_triggers),
+    )
+    scaffolds.append(MonitorScaffold(
+        id="S-reaudit-ci", type="reaudit-ci", tool="GitHub Actions",
+        path=wf_path, description="Diff-aware re-audit CI workflow",
+    ))
+    workflow = ReAuditWorkflow(
+        name="re-audit",
+        trigger="watched-contract-change",
+        action="diff-aware-audit",
+        path=wf_path,
+        watchedContracts=list(watched),
+        schedule="0 6 * * 1",
+    )
+
+    _log(f"emitted {len(scaffolds)} scaffolds")
+    return scaffolds, workflow

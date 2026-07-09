@@ -1,0 +1,287 @@
+"""
+Phase 9C — Manual Remediation Finalisation
+
+Finalises ``remediation.json`` from the 9A verification and 9B review:
+  9C.1 — Per-finding status         (fixed / partial / mitigated / acknowledged / disputed)
+  9C.2 — Fix-review verdict         (accept / reject + note)
+  9C.3 — Residual-risk register     (what is knowingly left open)
+  9C.4 — Fix-review letter section  (feeds a p8 report addendum)
+  9C.5 — Sign-off record            (auditor, date, verified commit range)
+
+→ rewrites ``remediation.json`` with ``statuses``, ``residualRisks``,
+  ``review``, and ``signoff`` populated.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from audit_core.models import (
+    DeploymentVerification,
+    FixDiffReview,
+    FixVerification,
+    KnowledgeCaptured,
+    OperationalReadiness,
+    Remediation,
+    RemediationReview,
+    RemediationSignoff,
+    RemediationStatus,
+    ResidualRisk,
+    ScannerHealth,
+)
+from audit_core.runner import log, save_raw
+
+PHASE = "9C"
+
+
+def _log(msg: str) -> None:
+    log(PHASE, msg)
+
+
+# ── reconstruction ─────────────────────────────────────────────────────
+
+
+def _remediation_from_dict(d: dict) -> Remediation:
+    """Rebuild a :class:`Remediation` from a 9A/9B artefact dict."""
+    rem = Remediation()
+    rem.fixes = [
+        FixVerification(**{
+            k: v for k, v in f.items()
+            if k in FixVerification.__dataclass_fields__
+        })
+        for f in (d.get("fixes") or []) if isinstance(f, dict)
+    ]
+    dep = d.get("deployment") or {}
+    if isinstance(dep, dict):
+        rem.deployment = DeploymentVerification(**{
+            k: v for k, v in dep.items()
+            if k in DeploymentVerification.__dataclass_fields__
+        })
+    op = d.get("operationalReadiness") or {}
+    if isinstance(op, dict):
+        rem.operationalReadiness = OperationalReadiness(**{
+            k: v for k, v in op.items()
+            if k in OperationalReadiness.__dataclass_fields__
+        })
+    kc = d.get("knowledgeCaptured") or {}
+    if isinstance(kc, dict):
+        rem.knowledgeCaptured = KnowledgeCaptured(**{
+            k: v for k, v in kc.items()
+            if k in KnowledgeCaptured.__dataclass_fields__
+        })
+    sh = d.get("scannerHealth") or {}
+    if isinstance(sh, dict):
+        rem.scannerHealth = ScannerHealth(**{
+            k: v for k, v in sh.items()
+            if k in ScannerHealth.__dataclass_fields__
+        })
+    return rem
+
+
+def _review_from_dict(d: dict) -> RemediationReview:
+    review = RemediationReview(
+        regressionRiskNotes=list(d.get("regressionRiskNotes") or []),
+        incompleteFixes=list(d.get("incompleteFixes") or []),
+        notes=d.get("notes", ""),
+    )
+    review.reviews = [
+        FixDiffReview(**{
+            k: v for k, v in r.items()
+            if k in FixDiffReview.__dataclass_fields__
+        })
+        for r in (d.get("reviews") or []) if isinstance(r, dict)
+    ]
+    return review
+
+
+# ── 9C.1 / 9C.2  status + verdict ──────────────────────────────────────
+
+
+def _fix_status_map(remediation: dict) -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    for f in remediation.get("fixes") or []:
+        if isinstance(f, dict):
+            out[f.get("findingId", "")] = f
+    return out
+
+
+def derive_statuses(
+    remediation: dict,
+    review: RemediationReview,
+    findings: dict,
+    overrides: dict | None = None,
+) -> list[RemediationStatus]:
+    """9C.1/9C.2 — per-finding status + accept/reject verdict."""
+    overrides = overrides or {}
+    fixes = _fix_status_map(remediation)
+    review_map = {r.findingId: r for r in review.reviews}
+
+    finding_meta: dict[str, dict] = {}
+    for e in findings.get("findings") or []:
+        if isinstance(e, dict):
+            fid = e.get("id") or e.get("findingId") or ""
+            if fid:
+                finding_meta[fid] = e
+
+    ids: list[str] = []
+    for fid in list(fixes) + list(review_map):
+        if fid and fid not in ids:
+            ids.append(fid)
+
+    statuses: list[RemediationStatus] = []
+    for fid in ids:
+        fix = fixes.get(fid, {})
+        rv = review_map.get(fid)
+
+        if fid in overrides:
+            statuses.append(RemediationStatus(
+                findingId=fid,
+                status=overrides[fid].get("status", ""),
+                verdict=overrides[fid].get("verdict", ""),
+                note=overrides[fid].get("note", ""),
+            ))
+            continue
+
+        # status
+        if rv is not None and rv.classification == "mitigation":
+            status = "mitigated"
+        elif rv is not None and rv.incompleteFix:
+            status = "partial"
+        elif fix.get("status") == "no-fix-found":
+            status = "acknowledged"
+        elif fix.get("rootCauseAddressed") and fix.get("status") == "fix-identified":
+            status = "fixed"
+        elif fix.get("status") == "fix-identified":
+            status = "partial"
+        else:
+            status = "acknowledged"
+
+        # verdict + note
+        note = ""
+        if rv is not None and rv.suspicious:
+            verdict = "reject"
+            note = "; ".join(rv.suspiciousReasons)
+        elif not rv or not rv.storageLayoutSafe:
+            verdict = "reject" if (rv and not rv.storageLayoutSafe) else "accept"
+            if rv and not rv.storageLayoutSafe:
+                note = "storage layout may be unsafe for proxy"
+        else:
+            verdict = "accept"
+
+        statuses.append(RemediationStatus(
+            findingId=fid, status=status, verdict=verdict, note=note,
+        ))
+    return statuses
+
+
+# ── 9C.3  residual-risk register ───────────────────────────────────────
+
+
+def derive_residual_risks(
+    statuses: list[RemediationStatus],
+    findings: dict,
+) -> list[ResidualRisk]:
+    """9C.3 — everything not cleanly fixed becomes a tracked residual risk."""
+    finding_meta: dict[str, dict] = {}
+    for e in findings.get("findings") or []:
+        if isinstance(e, dict):
+            fid = e.get("id") or e.get("findingId") or ""
+            if fid:
+                finding_meta[fid] = e
+
+    residual: list[ResidualRisk] = []
+    for st in statuses:
+        if st.status == "fixed" and st.verdict == "accept":
+            continue
+        meta = finding_meta.get(st.findingId, {})
+        residual.append(ResidualRisk(
+            findingId=st.findingId,
+            description=meta.get("title", "") or meta.get("description", ""),
+            severity=meta.get("severity", ""),
+            owner=meta.get("owner", ""),
+            mitigation=st.note or st.status,
+        ))
+    return residual
+
+
+# ── 9C.4  fix-review letter ────────────────────────────────────────────
+
+
+def build_fix_review_letter(
+    statuses: list[RemediationStatus],
+    residual: list[ResidualRisk],
+) -> str:
+    """9C.4 — a short prose section for a p8 report addendum."""
+    if not statuses:
+        return "No fixes were submitted for review."
+    counts: dict[str, int] = {}
+    for st in statuses:
+        counts[st.status] = counts.get(st.status, 0) + 1
+    summary = ", ".join(f"{n} {k}" for k, n in sorted(counts.items()))
+    lines = [
+        f"Fix review covered {len(statuses)} finding(s): {summary}.",
+    ]
+    rejected = [st.findingId for st in statuses if st.verdict == "reject"]
+    if rejected:
+        lines.append(
+            f"The following fixes were rejected and require rework: "
+            f"{', '.join(rejected)}."
+        )
+    if residual:
+        lines.append(
+            f"{len(residual)} residual risk(s) remain and are tracked in the "
+            f"residual-risk register."
+        )
+    return " ".join(lines)
+
+
+# ── orchestrator ───────────────────────────────────────────────────────
+
+
+def run_manual_remediation(
+    repo: Path,
+    remediation: dict,
+    remediation_review: dict,
+    *,
+    findings: dict | None = None,
+    auditor: str = "",
+    date: str = "",
+    verified_commit_range: str = "",
+    status_overrides: dict | None = None,
+    output_dir: Path | None = None,
+) -> Remediation:
+    """Phase 9C — finalise remediation.json from 9A + 9B artefacts."""
+    _log("finalising remediation")
+
+    findings = findings or {}
+    rem = _remediation_from_dict(remediation)
+    review = _review_from_dict(remediation_review)
+    rem.review = review
+
+    rem.statuses = derive_statuses(
+        remediation, review, findings, overrides=status_overrides,
+    )
+    rem.residualRisks = derive_residual_risks(rem.statuses, findings)
+
+    letter = build_fix_review_letter(rem.statuses, rem.residualRisks)
+    rem.signoff = RemediationSignoff(
+        auditor=auditor,
+        date=date,
+        verifiedCommitRange=verified_commit_range,
+        fixReviewLetter=letter,
+        signed=bool(auditor),
+    )
+
+    if output_dir:
+        save_raw(
+            output_dir, "remediation-final-summary",
+            json.dumps(rem.to_dict(), indent=2),
+        )
+
+    _log(
+        f"finalised: {len(rem.statuses)} statuses, "
+        f"{len(rem.residualRisks)} residual risks, "
+        f"signed={rem.signoff.signed}"
+    )
+    return rem

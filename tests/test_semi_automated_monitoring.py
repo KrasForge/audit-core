@@ -1,0 +1,82 @@
+"""Tests for Phase 10B — Semi-Automated Monitoring Scaffolding (#540)."""
+
+from __future__ import annotations
+
+from audit_core.models import MonitorScaffold, ReAuditWorkflow
+from audit_core.phases.p10_monitoring.automated_monitoring import (
+    run_automated_monitoring,
+)
+from audit_core.phases.p10_monitoring.semi_automated_monitoring import (
+    reaudit_workflow_yaml,
+    run_semi_automated_monitoring,
+)
+
+
+def _plan(tmp_path):
+    return run_automated_monitoring(
+        tmp_path,
+        actors={"actors": [
+            {"name": "Owner", "trustLevel": "privileged", "powers": ["pause"]},
+        ]},
+        value_flow={"valueCustody": {"direct": ["V.sol"]},
+                    "oracleRisks": {"twapShortWindows": ["P.sol"]}},
+        invariants={"accounting": [{"description": "x == y"}]},
+        scope={"inScope": ["src/V.sol"]},
+    ).to_dict()
+
+
+def test_emits_all_scaffold_types(tmp_path):
+    monitoring = _plan(tmp_path)
+    scaffolds, workflow = run_semi_automated_monitoring(
+        tmp_path, monitoring,
+        invariants={"accounting": [{"description": "x == y"}]},
+        output_dir=tmp_path,
+    )
+    types = {s.type for s in scaffolds}
+    assert "forta-detector" in types      # value-movement + oracle
+    assert "defender-sentinel" in types   # privileged-action
+    assert "invariant-watcher" in types
+    assert "tenderly-alert" in types
+    assert "reaudit-ci" in types
+    assert isinstance(workflow, ReAuditWorkflow)
+    assert all(isinstance(s, MonitorScaffold) for s in scaffolds)
+
+
+def test_writes_real_files(tmp_path):
+    monitoring = _plan(tmp_path)
+    scaffolds, _ = run_semi_automated_monitoring(
+        tmp_path, monitoring, output_dir=tmp_path,
+    )
+    scaffold_dir = tmp_path / "scaffolds"
+    assert scaffold_dir.is_dir()
+    for s in scaffolds:
+        # recorded path is relative to the phase dir
+        assert s.path.startswith("scaffolds/")
+        assert (tmp_path / s.path).is_file()
+
+
+def test_reaudit_workflow_wires_diff_triggers():
+    yaml = reaudit_workflow_yaml(
+        ["src/V.sol"],
+        [{"trigger": "upgrade", "action": "diff-aware-audit"}],
+    )
+    assert "diff-aware-audit" in yaml
+    assert "src/V.sol" in yaml
+    assert "cron" in yaml
+
+
+def test_no_output_dir_records_paths(tmp_path):
+    monitoring = _plan(tmp_path)
+    scaffolds, _ = run_semi_automated_monitoring(tmp_path, monitoring)
+    # Paths recorded even when nothing written.
+    assert scaffolds
+    assert not (tmp_path / "scaffolds").exists()
+
+
+def test_empty_plan_still_emits_ci_and_tenderly(tmp_path):
+    scaffolds, workflow = run_semi_automated_monitoring(
+        tmp_path, {}, output_dir=tmp_path,
+    )
+    types = {s.type for s in scaffolds}
+    assert "reaudit-ci" in types
+    assert "tenderly-alert" in types  # default failed-tx rule

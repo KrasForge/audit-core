@@ -1,0 +1,219 @@
+"""
+Phase 10C — Manual Monitoring Finalisation.
+
+Populates the always-empty, human-owned fields of ``monitoring.json``:
+  10C.1 — Ownership          (owner / on-call / runbook links per monitor)
+  10C.2 — Incident response  (pause-drill date, escalation tree, war-room channel)
+  10C.3 — Bug bounty         (scope + payout tiers, deduped against report.json)
+  10C.4 — Threshold calib.   (replace generic "> X%" placeholders with values)
+
+→ rewrites ``monitoring.json`` with manual fields + 10B scaffolds folded in.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+from audit_core.models import (
+    BugBounty,
+    ContinuousAudit,
+    DiffTrigger,
+    IncidentResponse,
+    Monitor,
+    Monitoring,
+    MonitoringPlan,
+    MonitorScaffold,
+    PayoutTiers,
+    ReAuditWorkflow,
+    TriageSLA,
+)
+from audit_core.runner import log, save_raw
+
+PHASE = "10C"
+
+
+def _log(msg: str) -> None:
+    log(PHASE, msg)
+
+
+def _pick(cls: type, d: dict) -> dict:
+    return {k: v for k, v in d.items() if k in cls.__dataclass_fields__}
+
+
+# ── reconstruction ─────────────────────────────────────────────────────
+
+
+def _monitoring_from_dict(d: dict) -> Monitoring:
+    mon = Monitoring()
+    plan = d.get("monitoringPlan") or {}
+    if isinstance(plan, dict):
+        mp = MonitoringPlan(**_pick(MonitoringPlan, {
+            k: v for k, v in plan.items() if k != "monitors"
+        }))
+        mp.monitors = [
+            Monitor(**_pick(Monitor, m))
+            for m in (plan.get("monitors") or []) if isinstance(m, dict)
+        ]
+        mon.monitoringPlan = mp
+    ir = d.get("incidentResponse") or {}
+    if isinstance(ir, dict):
+        mon.incidentResponse = IncidentResponse(**_pick(IncidentResponse, ir))
+    ca = d.get("continuousAudit") or {}
+    if isinstance(ca, dict):
+        cont = ContinuousAudit(**_pick(ContinuousAudit, {
+            k: v for k, v in ca.items()
+            if k not in ("diffTriggers", "reAuditWorkflow")
+        }))
+        cont.diffTriggers = [
+            DiffTrigger(**_pick(DiffTrigger, t))
+            for t in (ca.get("diffTriggers") or []) if isinstance(t, dict)
+        ]
+        raw = ca.get("reAuditWorkflow") or {}
+        if isinstance(raw, dict):
+            cont.reAuditWorkflow = ReAuditWorkflow(**_pick(ReAuditWorkflow, raw))
+        mon.continuousAudit = cont
+    bb = d.get("bugBounty") or {}
+    if isinstance(bb, dict):
+        bounty = BugBounty(**_pick(BugBounty, {
+            k: v for k, v in bb.items()
+            if k not in ("payoutTiers", "triageSLA")
+        }))
+        if isinstance(bb.get("payoutTiers"), dict):
+            bounty.payoutTiers = PayoutTiers(**_pick(PayoutTiers, bb["payoutTiers"]))
+        if isinstance(bb.get("triageSLA"), dict):
+            bounty.triageSLA = TriageSLA(**_pick(TriageSLA, bb["triageSLA"]))
+        mon.bugBounty = bounty
+    mon.scaffolds = [
+        MonitorScaffold(**_pick(MonitorScaffold, s))
+        for s in (d.get("scaffolds") or []) if isinstance(s, dict)
+    ]
+    mon.status = d.get("status", mon.status)
+    return mon
+
+
+# ── 10C.4  Threshold calibration ───────────────────────────────────────
+
+_DEFAULT_THRESHOLDS: dict[str, str] = {
+    "value-movement": "> 50000 USD per tx or > 250000 USD per day",
+    "oracle-deviation": "deviation > 2% or staleness > heartbeat",
+    "privileged-action": "any invocation",
+    "invariant": "invariant == false",
+    "failed-tx": "> 3 reverts per 100 blocks",
+}
+
+_PLACEHOLDER_RE = re.compile(r">\s*X\s*%|deviation\s*>\s*X%|>\s*X\b", re.IGNORECASE)
+
+
+def calibrate_thresholds(monitors: list[Monitor]) -> int:
+    """10C.4 — replace generic placeholders with concrete thresholds."""
+    changed = 0
+    for m in monitors:
+        th = m.threshold or ""
+        if not th or _PLACEHOLDER_RE.search(th):
+            default = _DEFAULT_THRESHOLDS.get(m.type, "")
+            if default and default != th:
+                m.threshold = default
+                changed += 1
+    return changed
+
+
+# ── 10C.3  Bug-bounty scope dedupe ─────────────────────────────────────
+
+
+def _report_finding_files(report: dict) -> set[str]:
+    files: set[str] = set()
+    for f in report.get("findings") or []:
+        if isinstance(f, dict):
+            loc = f.get("file") or f.get("location") or ""
+            if loc:
+                files.add(loc.split(":")[0])
+    return files
+
+
+# ── orchestrator ───────────────────────────────────────────────────────
+
+
+def run_manual_monitoring(
+    repo: Path,
+    monitoring: dict,
+    *,
+    report: dict | None = None,
+    scaffolds: list | None = None,
+    re_audit_workflow: dict | None = None,
+    owner: str = "",
+    on_call: str = "",
+    war_room: str = "",
+    pause_drill_date: str = "",
+    escalation_tree: list[str] | None = None,
+    runbook_base: str = "",
+    output_dir: Path | None = None,
+) -> Monitoring:
+    """Phase 10C — populate human-owned monitoring fields → Monitoring."""
+    _log("finalising monitoring plan")
+
+    report = report or {}
+    mon = _monitoring_from_dict(monitoring)
+
+    # Fold in 10B scaffolds / workflow if supplied.
+    if scaffolds is not None:
+        mon.scaffolds = [
+            s if isinstance(s, MonitorScaffold)
+            else MonitorScaffold(**_pick(MonitorScaffold, s))
+            for s in scaffolds
+        ]
+    if re_audit_workflow is not None and isinstance(re_audit_workflow, dict):
+        mon.continuousAudit.reAuditWorkflow = ReAuditWorkflow(
+            **_pick(ReAuditWorkflow, re_audit_workflow),
+        )
+
+    # 10C.1 — ownership / on-call / runbook links.
+    mon.monitoringPlan.owner = owner or mon.monitoringPlan.owner
+    mon.monitoringPlan.onCallRotation = on_call or mon.monitoringPlan.onCallRotation
+    for m in mon.monitoringPlan.monitors:
+        if owner and not m.owner:
+            m.owner = owner
+        if not m.runbookLink:
+            base = runbook_base.rstrip("/") if runbook_base else "runbooks"
+            m.runbookLink = f"{base}/{(m.id or m.type or 'monitor').lower()}.md"
+
+    # 10C.2 — incident-response playbook.
+    ir = mon.incidentResponse
+    ir.pauseDrillDate = pause_drill_date or ir.pauseDrillDate
+    ir.warRoomChannel = war_room or ir.warRoomChannel or "#war-room"
+    if escalation_tree:
+        ir.escalationTree = list(escalation_tree)
+    elif not ir.escalationTree:
+        ir.escalationTree = ["on-call", "security-lead", "protocol-multisig"]
+
+    # 10C.3 — bug-bounty scope + payout tiers, deduped against report findings.
+    bb = mon.bugBounty
+    if not bb.platform:
+        bb.platform = "Immunefi"
+    report_files = _report_finding_files(report)
+    bb.scope = [c for c in bb.scope if c.split(":")[0] not in report_files]
+    if bb.payoutTiers == PayoutTiers():
+        bb.payoutTiers = PayoutTiers(
+            critical="$100k+", high="$25k–$100k",
+            medium="$5k–$25k", low="$1k–$5k",
+        )
+    if bb.triageSLA == TriageSLA():
+        bb.triageSLA = TriageSLA(
+            acknowledge="24h", validate="72h", payout="30d",
+        )
+
+    # 10C.4 — threshold calibration.
+    calibrated = calibrate_thresholds(mon.monitoringPlan.monitors)
+
+    if output_dir:
+        save_raw(
+            output_dir, "monitoring-final-summary",
+            json.dumps(mon.to_dict(), indent=2),
+        )
+
+    _log(
+        f"finalised: {len(mon.monitoringPlan.monitors)} monitors, "
+        f"{len(mon.scaffolds)} scaffolds, {calibrated} thresholds calibrated"
+    )
+    return mon

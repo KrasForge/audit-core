@@ -105,8 +105,9 @@ def test_all_tools_registered() -> None:
         "economic_modeling",
         "severity_prep", "severity_calibration", "severity_triage",
         "report_prep", "report_validation", "report_write",
-        "remediation_check",
-        "monitoring_setup",
+        "remediation_check", "remediation_review", "remediation_finalize",
+        "monitoring_setup", "monitor_scaffold", "monitor_finalize",
+        "scope_conflicts", "scope_signoff",
         "list_artifacts",
         "list_external_servers", "check_external_server_env",
         "tools_report",
@@ -140,7 +141,7 @@ def test_artifact_map_completeness() -> None:
     assert "report-prep.json" in _ARTIFACT_MAP
     assert "report-validation.json" in _ARTIFACT_MAP
     assert "report.json" in _ARTIFACT_MAP
-    assert len(_ARTIFACT_MAP) == 46
+    assert len(_ARTIFACT_MAP) == 49
 
 
 def test_read_artifact_unknown() -> None:
@@ -605,7 +606,7 @@ def test_list_artifacts_tool(tmp_path: Path) -> None:
         loop.close()
         data = json.loads(result[0].text)
         assert "artifacts" in data
-        assert len(data["artifacts"]) == 46
+        assert len(data["artifacts"]) == 49
         # All should show exists=False on empty dir
         assert all(a["exists"] is False for a in data["artifacts"])
         # Check structure

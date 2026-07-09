@@ -85,6 +85,67 @@ class ScopeArtefact:
         return asdict(self)
 
 
+# ── Phase 0B — scope-conflicts.json (semi-automated) ───────────────────────
+
+
+@dataclass
+class ScopeConflict:
+    referencedFile: str = ""
+    referencedBy: list[str] = field(default_factory=list)
+    # out-of-scope-referenced | boundary-suggestion
+    kind: str = ""
+    suggestion: str = ""
+    note: str = ""
+
+
+@dataclass
+class DependencyScopeReconciliation:
+    name: str = ""
+    path: str = ""
+    type: str = ""  # vendored | submodule | npm | cargo
+    currentScope: str = ""  # in-scope | out-of-scope | unlisted
+    recommendation: str = ""  # include | exclude | review
+    reason: str = ""
+
+
+@dataclass
+class ScopeConflicts:
+    outOfScopeReferenced: list[ScopeConflict] = field(default_factory=list)
+    dependencyReconciliation: list[DependencyScopeReconciliation] = field(
+        default_factory=list,
+    )
+    boundarySuggestions: list[ScopeConflict] = field(default_factory=list)
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Phase 0C — scope-signoff.json (manual) ─────────────────────────────────
+
+
+@dataclass
+class OutOfScopeAck:
+    item: str = ""
+    reason: str = ""
+    assumption: str = ""
+
+
+@dataclass
+class ScopeSignoff:
+    client: str = ""
+    auditor: str = ""
+    date: str = ""
+    commit: str = ""
+    agreedInScope: list[str] = field(default_factory=list)
+    outOfScopeAcknowledgements: list[OutOfScopeAck] = field(default_factory=list)
+    assumptions: list[str] = field(default_factory=list)
+    signed: bool = False
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
 # ── Phase 0 — provenance.json ──────────────────────────────────────────────
 
 
@@ -2686,6 +2747,69 @@ class ScannerHealth:
     falsePositiveRate: str = ""
 
 
+# ── Phase 9B — Semi-Automated Remediation Review ─────────────────────────
+
+
+@dataclass
+class FixDiffReview:
+    findingId: str = ""
+    # guard-added | logic-rewrite | access-tightened | removal | unknown
+    fixCategory: str = ""
+    filesTouched: list[str] = field(default_factory=list)
+    suspicious: bool = False
+    suspiciousReasons: list[str] = field(default_factory=list)
+    newExternalCalls: list[str] = field(default_factory=list)
+    newStorageVars: list[str] = field(default_factory=list)
+    newPrivilegedPaths: list[str] = field(default_factory=list)
+    storageLayoutSafe: bool = True
+    incompleteFix: bool = False
+    incompleteFixLocations: list[str] = field(default_factory=list)
+    fixInducedHits: list[str] = field(default_factory=list)
+    classification: str = ""  # fix | mitigation
+    notes: str = ""
+
+
+@dataclass
+class RemediationReview:
+    reviews: list[FixDiffReview] = field(default_factory=list)
+    regressionRiskNotes: list[str] = field(default_factory=list)
+    incompleteFixes: list[str] = field(default_factory=list)
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Phase 9C — Manual Remediation finalisation ───────────────────────────
+
+
+@dataclass
+class RemediationStatus:
+    findingId: str = ""
+    # fixed | partial | mitigated | acknowledged | disputed
+    status: str = ""
+    verdict: str = ""  # accept | reject
+    note: str = ""
+
+
+@dataclass
+class ResidualRisk:
+    findingId: str = ""
+    description: str = ""
+    severity: str = ""
+    owner: str = ""
+    mitigation: str = ""
+
+
+@dataclass
+class RemediationSignoff:
+    auditor: str = ""
+    date: str = ""
+    verifiedCommitRange: str = ""
+    fixReviewLetter: str = ""
+    signed: bool = False
+
+
 @dataclass
 class Remediation:
     fixes: list[FixVerification] = field(default_factory=list)
@@ -2699,6 +2823,12 @@ class Remediation:
         default_factory=KnowledgeCaptured,
     )
     scannerHealth: ScannerHealth = field(default_factory=ScannerHealth)
+    # 9B — semi-automated fix-diff review
+    review: RemediationReview = field(default_factory=RemediationReview)
+    # 9C — manual finalisation
+    statuses: list[RemediationStatus] = field(default_factory=list)
+    residualRisks: list[ResidualRisk] = field(default_factory=list)
+    signoff: RemediationSignoff = field(default_factory=RemediationSignoff)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -3683,9 +3813,20 @@ class DiffTrigger:
 
 
 @dataclass
+class ReAuditWorkflow:
+    name: str = ""
+    trigger: str = ""  # watched-contract-change | schedule
+    action: str = ""   # diff-aware-audit
+    path: str = ""      # emitted CI workflow file, relative to repo
+    watchedContracts: list[str] = field(default_factory=list)
+    schedule: str = ""
+
+
+@dataclass
 class ContinuousAudit:
     watchedContracts: list[str] = field(default_factory=list)
     diffTriggers: list[DiffTrigger] = field(default_factory=list)
+    reAuditWorkflow: ReAuditWorkflow = field(default_factory=ReAuditWorkflow)
     lastDiffReviewed: str = ""
     reAuditScope: str = ""
 
@@ -3716,11 +3857,25 @@ class BugBounty:
 
 
 @dataclass
+class MonitorScaffold:
+    id: str = ""
+    # forta-detector | defender-sentinel | invariant-watcher |
+    # tenderly-alert | reaudit-ci
+    type: str = ""
+    tool: str = ""  # Forta | OZ Defender | Tenderly | custom-watcher | GitHub Actions
+    path: str = ""  # emitted file, relative to repo
+    description: str = ""
+    sourceMonitorId: str = ""
+
+
+@dataclass
 class Monitoring:
     monitoringPlan: MonitoringPlan = field(default_factory=MonitoringPlan)
     incidentResponse: IncidentResponse = field(default_factory=IncidentResponse)
     continuousAudit: ContinuousAudit = field(default_factory=ContinuousAudit)
     bugBounty: BugBounty = field(default_factory=BugBounty)
+    # 10B — emitted runnable monitoring scaffolds
+    scaffolds: list[MonitorScaffold] = field(default_factory=list)
     status: str = "monitoring-active"  # monitoring-active | incident-open | re-audit-triggered | decommissioned
 
     def to_dict(self) -> dict:

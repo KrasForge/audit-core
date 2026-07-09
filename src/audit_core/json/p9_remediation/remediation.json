@@ -3,20 +3,20 @@
     {
       "findingId": "",
       "commitHash": "",
-      "status": "verified | incomplete | new-issue-introduced | not-fixed",
-      "rootCauseAddressed": true,
-      "pocResult": "now-reverts | still-passes | n/a",
-      "regressionResult": "all-pass | new-failures",
+      "status": "",
+      "rootCauseAddressed": false,
+      "pocResult": "",
+      "regressionResult": "",
       "storageLayoutSafe": true,
       "notes": ""
     }
   ],
   "deployment": {
-    "bytecodeMatch": true,
-    "commitMatch": true,
+    "bytecodeMatch": false,
+    "commitMatch": false,
     "proxyWiring": "",
-    "initializerCalled": true,
-    "parametersCorrect": true,
+    "initializerCalled": false,
+    "parametersCorrect": false,
     "verificationLinks": []
   },
   "operationalReadiness": {
@@ -39,5 +39,52 @@
     "newRulesAdded": 0,
     "hitRate": "",
     "falsePositiveRate": ""
+  },
+  "review": {
+    "reviews": [
+      {
+        "findingId": "",
+        "fixCategory": "",
+        "filesTouched": [],
+        "suspicious": false,
+        "suspiciousReasons": [],
+        "newExternalCalls": [],
+        "newStorageVars": [],
+        "newPrivilegedPaths": [],
+        "storageLayoutSafe": true,
+        "incompleteFix": false,
+        "incompleteFixLocations": [],
+        "fixInducedHits": [],
+        "classification": "",
+        "notes": ""
+      }
+    ],
+    "regressionRiskNotes": [],
+    "incompleteFixes": [],
+    "notes": ""
+  },
+  "statuses": [
+    {
+      "findingId": "",
+      "status": "",
+      "verdict": "",
+      "note": ""
+    }
+  ],
+  "residualRisks": [
+    {
+      "findingId": "",
+      "description": "",
+      "severity": "",
+      "owner": "",
+      "mitigation": ""
+    }
+  ],
+  "signoff": {
+    "auditor": "",
+    "date": "",
+    "verifiedCommitRange": "",
+    "fixReviewLetter": "",
+    "signed": false
   }
 }

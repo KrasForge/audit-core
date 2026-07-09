@@ -1,0 +1,31 @@
+{
+  "outOfScopeReferenced": [
+    {
+      "referencedFile": "",
+      "referencedBy": [],
+      "kind": "",
+      "suggestion": "",
+      "note": ""
+    }
+  ],
+  "dependencyReconciliation": [
+    {
+      "name": "",
+      "path": "",
+      "type": "",
+      "currentScope": "",
+      "recommendation": "",
+      "reason": ""
+    }
+  ],
+  "boundarySuggestions": [
+    {
+      "referencedFile": "",
+      "referencedBy": [],
+      "kind": "",
+      "suggestion": "",
+      "note": ""
+    }
+  ],
+  "notes": ""
+}
