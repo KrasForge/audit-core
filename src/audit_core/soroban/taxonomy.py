@@ -152,6 +152,14 @@ _CATEGORIES: tuple[Category, ...] = (
         "A custom signature is verified (ed25519 / secp256k1) without binding a "
         "nonce, ledger, or expiration, so the signature can be replayed.",
     ),
+    Category(
+        "temporary-storage-critical",
+        "Critical state in temporary storage",
+        "high",
+        "Balance / amount-like state is written to temporary() storage, which is "
+        "evicted permanently on TTL lapse (unlike persistent state, which can be "
+        "restored from archival), so accounting can silently reset.",
+    ),
 )
 
 CATEGORIES: dict[str, Category] = {c.id: c for c in _CATEGORIES}

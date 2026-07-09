@@ -22,6 +22,7 @@ from audit_core.soroban.checks import (  # noqa: F401
     rounding_direction,
     signature_safety,
     storage_ttl,
+    temporary_storage,
     token_compatibility,
     unchecked_arithmetic,
     unsafe_cross_contract,

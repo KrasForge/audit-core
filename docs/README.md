@@ -21,6 +21,7 @@ for the end-to-end methodology.
 | [Pipeline overview](pipeline.md) | The 11-phase JSON pipeline and how artefacts flow between phases |
 | [Complete workflow & tooling reference](smart-contract-audit-workflow.md) | Full manual audit methodology with per-phase tooling |
 | [Domain-pack architecture](domain-pack-architecture.md) | How the core engine separates from pluggable per-ecosystem packs |
+| [Framework-specific bug classes](framework-specific-bug-classes.md) | The shared common core vs. each framework's own bug classes (EVM, Solana, Cairo, Move, CosmWasm, ink!, Soroban) |
 
 ## Methodology vault (per phase)
 

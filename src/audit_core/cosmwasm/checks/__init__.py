@@ -28,6 +28,7 @@ from audit_core.cosmwasm.checks import (  # noqa: F401
     submsg_reply_safety,
     token_compatibility,
     unbounded_iteration,
+    unchecked_address,
     upgrade_authority,
     vault_share_accounting,
 )

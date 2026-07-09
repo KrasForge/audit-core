@@ -400,4 +400,20 @@ pub fn cast_vote(deps: DepsMut, info: MessageInfo, proposal_id: u64) -> Result<R
 }
 """,
     },
+    "unchecked-address": {
+        "bad": """
+pub fn set_owner(deps: DepsMut, msg: ExecuteMsg) -> Result<Response, ContractError> {
+    let owner = Addr::unchecked(msg.new_owner);
+    CONFIG.save(deps.storage, &Config { owner })?;
+    Ok(Response::default())
+}
+""",
+        "good": """
+pub fn set_owner(deps: DepsMut, msg: ExecuteMsg) -> Result<Response, ContractError> {
+    let owner = deps.api.addr_validate(&msg.new_owner)?;
+    CONFIG.save(deps.storage, &Config { owner })?;
+    Ok(Response::default())
+}
+""",
+    },
 }

@@ -26,6 +26,7 @@ from audit_core.solana.checks import (  # noqa: F401
     oracle_validation,
     pda_seeds,
     reentrancy,
+    remaining_accounts,
     rent_revival,
     rounding_direction,
     signature_safety,

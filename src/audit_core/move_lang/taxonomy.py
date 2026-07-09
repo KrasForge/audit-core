@@ -178,6 +178,15 @@ _CATEGORIES: tuple[Category, ...] = (
         "or a Sui object is transferred outside its intended owner.",
         chain="sui",
     ),
+    Category(
+        "randomness-undergasing",
+        "Randomness in public entry (undergasing)",
+        "high",
+        "An Aptos public entry function reads aptos_framework::randomness without "
+        "the #[randomness] gate, so a caller can compose the call and abort on "
+        "unfavourable outcomes (test-and-abort / undergasing).",
+        chain="aptos",
+    ),
 )
 
 CATEGORIES: dict[str, Category] = {c.id: c for c in _CATEGORIES}

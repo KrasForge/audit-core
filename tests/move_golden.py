@@ -429,4 +429,26 @@ module ex::registry {
 }
 """,
     },
+    "randomness-undergasing": {
+        "chain": "aptos",
+        "bad": """
+module 0xA::lottery {
+    use aptos_framework::randomness;
+    public entry fun draw(user: &signer) {
+        let winner = randomness::u64_range(0, 100);
+        settle(user, winner);
+    }
+}
+""",
+        "good": """
+module 0xA::lottery {
+    use aptos_framework::randomness;
+    #[randomness]
+    entry fun draw(user: &signer) {
+        let winner = randomness::u64_range(0, 100);
+        settle(user, winner);
+    }
+}
+""",
+    },
 }

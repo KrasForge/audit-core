@@ -175,6 +175,14 @@ _CATEGORIES: tuple[Category, ...] = (
         "Voting weight is taken from a spot balance rather than a "
         "snapshot/lock, so a flash loan can swing a vote.",
     ),
+    Category(
+        "unchecked-syscall-result",
+        "Unchecked syscall result",
+        "medium",
+        "A low-level Starknet syscall (call_contract / library_call / deploy / "
+        "send_message_to_l1) has its SyscallResult discarded (let _ = ...), so a "
+        "failed syscall is silently swallowed.",
+    ),
 )
 
 CATEGORIES: dict[str, Category] = {c.id: c for c in _CATEGORIES}
