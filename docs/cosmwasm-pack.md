@@ -26,6 +26,7 @@ with the Solana and ink! packs.
 | `cosmwasm-init [output]` | Scaffold the `cosmwasm/` output tree with blank artefact templates. |
 | `cosmwasm-fingerprint <contract>` | Parse message schemas plus the entry-point scan into `fingerprint.json`. |
 | `cosmwasm-detect <contract>` | Run the static detectors into `findings.json`. |
+| `cosmwasm-threat-model <contract>` | Seed the p2 threat model (actors, trust boundaries, invariants, assumptions) into `threat-model.json`. |
 | `cosmwasm-doctor` | Report which pack tools are available on PATH. |
 | `cosmwasm-build <contract>` | Build the contract to Wasm (wasm32-unknown-unknown). |
 | `cosmwasm-check <contract>` | Validate the compiled Wasm with cosmwasm-check into `cosmwasm-check.json`. |
@@ -46,6 +47,8 @@ Written under `<output>/cosmwasm/`:
   InstantiateMsg fields, the entry-point set (with the risk-bearing ones and IBC
   flagged), and crate dependencies.
 - `findings.json` - detector findings with per-severity counts.
+- `threat-model.json` - the p2 threat model: actors, trust boundaries,
+  invariants, and environment assumptions (see below).
 - Tool artefacts: `cosmwasm-check.json`, `cargo-audit.json`, `multitest.json`.
 
 These are registered with the `validate` engine (a clean tree passes; corrupted
@@ -100,6 +103,46 @@ flags a receive path with no replay guard (no sequence or commitment check) and
 a contract that sends packets but never handles timeout or ack, since an
 unhandled timeout strands escrowed funds. Guard receives with a processed-set
 check and always implement the timeout and ack paths.
+
+## Threat modeling (p2)
+
+`cosmwasm-threat-model <contract>` seeds a CosmWasm-specific p2 threat model into
+`threat-model.json`, mirroring the EVM p2 shape (`actors`, `trustBoundaries`,
+`invariants`) and adding the environment `assumptions` the review holds the
+contract to. It is source-only — it reuses the fingerprint (entry-point set,
+message surface from the schema, IBC flag) plus a light source scan, so it runs
+with no toolchain. Every emitted item carries a `present` flag reflecting whether
+*this* contract actually exercises the surface, so the artefact doubles as a
+scoped review checklist.
+
+The CosmWasm manifestation it encodes:
+
+- Actors: `info.sender` (the arbitrary, untrusted external caller — authorization
+  is re-derived per message), the contract admin, the migrate authority (whoever
+  holds the chain-level admin address can swap the code id via `migrate`), and
+  IBC counterparties (remote chains and permissionless relayers). Each actor's
+  `powers` are seeded from the actual message surface (the ExecuteMsg variants,
+  the risk-bearing and IBC entry points).
+- Trust boundaries, each tied to a taxonomy category: the SubMsg / `reply`
+  dispatch seam (`submsg-reply-safety`), cw20 vs native `info.funds`
+  (`funds-accounting`), the `migrate` entry point (`migrate-auth`), the IBC
+  packet handlers (`ibc-handling`), and oracle queries (`oracle-validation`).
+- Invariants, each tied to the taxonomy: funds conservation — `info.funds`
+  reconciles with internal accounting (`funds-accounting` /
+  `native-value-accounting`); reply-id handling completeness — every dispatched
+  reply id is handled and no state is carried unguarded across the dispatch
+  boundary (`submsg-reply-safety` / `reply-reentrancy`); admin-gated state
+  transitions (`missing-admin-auth` / `access-control` / `migrate-auth`); and no
+  unbounded iteration over a caller-growable map (`unbounded-iteration` /
+  `dos-griefing`).
+
+The `assumptions` list captures what is *not* enforced in code — the admin key
+custody, the VM's commit-at-handler-boundary model, permissionless IBC relayers,
+oracle freshness, and the cw2 version guard on `migrate` — each with its
+`breakageConsequence`, so the same `enforcedInCode=False` entries the EVM triage
+flow reasons over are available here too. The threat-model boundaries and
+invariants point back at the detector categories below, so a `present` boundary
+maps directly to the detectors that should have covered it.
 
 ## Taxonomy and detectors
 
