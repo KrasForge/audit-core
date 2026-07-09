@@ -32,7 +32,7 @@ over a Blueprint project's `package.json`).
 | `ton-taxonomy` | List the TON vulnerability taxonomy. |
 | `ton-doctor` | Report which pack tools are available on PATH. |
 
-## Detectors (19)
+## Detectors (24)
 
 The common-core set adapted to TVM idioms — `access-control`,
 `input-validation`, `oracle-validation`, `signature-safety`,
@@ -47,6 +47,17 @@ The common-core set adapted to TVM idioms — `access-control`,
 | `ton.unchecked-sender` | a state change / value send in `recv_internal` with no `sender_address` check. |
 | `ton.improper-message-mode` | a `send_raw_message` mode literal that ignores fees / errors. |
 | `ton.replay-seqno` | `recv_external` handling that `accept_message`s with no seqno / nonce check (replayable). |
+
+Plus five detectors adapted from the rust_wasm/Sway `#732`/`#736` parity sets
+to TVM/FunC/Tact idioms:
+
+| Detector | Flags |
+|---|---|
+| `ton.weak-randomness` | a winner/lottery/prize decision seeded from `rand`/`randomize`/`random`/`now()`/`cur_lt()` with no VRF/commit-reveal; TON's PRNG seed and transaction ordering are validator-controlled. |
+| `ton.precision-loss` | a coin/amount value serialized with a narrow fixed bit width (`store_uint`/`load_uint`, or Tact's `Int as uintN`) instead of the `Coins` wire type. |
+| `ton.storage-growth` | a message handler grows a persistent dict/map collection by one caller-controlled entry per call with no size cap. |
+| `ton.division-by-zero` | coin/amount division with no non-zero guard on the denominator in scope. |
+| `ton.unchecked-return` | a dict-getter's (`udict_get?`/`idict_get?`) found-flag is discarded or never checked. |
 
 ## Artefacts
 

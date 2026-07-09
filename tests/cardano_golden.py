@@ -464,4 +464,150 @@ validator claim_all {
 }
 """,
     },
+    "division-by-zero": {
+        "bad": """
+fn price_per_share(total_value: Int, total_shares: Int) -> Int {
+  total_value / total_shares
+}
+""",
+        "good": """
+fn price_per_share(total_value: Int, total_shares: Int) -> Int {
+  expect total_shares > 0
+  total_value / total_shares
+}
+""",
+    },
+    "precision-loss": {
+        "bad": """
+fn compute_share(amount: Int, total: Int, rate: Int) -> Int {
+  amount / total * rate
+}
+""",
+        "good": """
+fn compute_share(amount: Int, total: Int, rate: Int) -> Int {
+  amount * rate / total
+}
+""",
+    },
+    "missing-value-conservation": {
+        "bad": """
+use aiken/collection/list
+use cardano/transaction.{Transaction, OutputReference}
+
+pub type Datum {
+  seller: ByteArray,
+  amount: Int,
+}
+
+pub type Redeemer {
+  Claim
+}
+
+validator escrow {
+  spend(datum: Option<Datum>, redeemer: Redeemer, own_ref: OutputReference, self: Transaction) {
+    expect Some(d) = datum
+    let amount = d.amount
+    expect Some(out) = list.find(self.outputs, fn(o) { o.address == d.seller })
+    out.address == d.seller && amount > 0
+  }
+}
+""",
+        "good": """
+use aiken/collection/list
+use cardano/assets
+use cardano/transaction.{Transaction, OutputReference}
+
+pub type Datum {
+  seller: ByteArray,
+  amount: Int,
+}
+
+pub type Redeemer {
+  Claim
+}
+
+validator escrow {
+  spend(datum: Option<Datum>, redeemer: Redeemer, own_ref: OutputReference, self: Transaction) {
+    expect Some(d) = datum
+    expect Some(out) = list.find(self.outputs, fn(o) { o.address == d.seller })
+    expect assets.lovelace_of(out.value) >= d.amount
+    out.address == d.seller
+  }
+}
+""",
+    },
+    "reference-input-trust": {
+        "bad": """
+use aiken/collection/list
+use cardano/transaction.{Transaction, OutputReference}
+
+pub type Datum {
+  loan_amount: Int,
+}
+
+pub type Redeemer {
+  Liquidate
+}
+
+validator lending {
+  spend(datum: Option<Datum>, redeemer: Redeemer, own_ref: OutputReference, self: Transaction) {
+    expect Some(ref_input) = list.find(self.reference_inputs, fn(_i) { True })
+    let price = ref_input.output.datum
+    price != #""
+  }
+}
+""",
+        "good": """
+use aiken/collection/list
+use cardano/transaction.{Transaction, OutputReference}
+
+pub type Datum {
+  loan_amount: Int,
+}
+
+pub type Redeemer {
+  Liquidate
+}
+
+validator lending {
+  spend(datum: Option<Datum>, redeemer: Redeemer, own_ref: OutputReference, self: Transaction) {
+    expect Some(ref_input) =
+      list.find(self.reference_inputs, fn(i) { i.output.address.payment_credential == oracle_credential })
+    let price = ref_input.output.datum
+    price != #""
+  }
+}
+""",
+    },
+    "redeemer-datum-confusion": {
+        "bad": """
+use cardano/transaction.{Transaction, OutputReference}
+
+validator claim {
+  spend(datum: Data, redeemer: Data, own_ref: OutputReference, self: Transaction) {
+    let is_valid = redeemer == datum
+    is_valid
+  }
+}
+""",
+        "good": """
+use cardano/transaction.{Transaction, OutputReference}
+
+pub type ClaimDatum {
+  owner: ByteArray,
+}
+
+pub type ClaimRedeemer {
+  owner: ByteArray,
+}
+
+validator claim {
+  spend(datum: Data, redeemer: Data, own_ref: OutputReference, self: Transaction) {
+    expect claim_datum: ClaimDatum = datum
+    expect claim_redeemer: ClaimRedeemer = redeemer
+    claim_datum.owner == claim_redeemer.owner
+  }
+}
+""",
+    },
 }
