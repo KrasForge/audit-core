@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from audit_core import chains
 from audit_core.models import (
     ConfirmedLead,
     DismissedItem,
@@ -30,6 +31,19 @@ PHASE = "3.2.3"
 
 def _log(msg: str) -> None:
     log(PHASE, msg)
+
+
+# L2 keyword floor: the historically hardcoded tuple that must keep matching.
+# starknet is not an EVM chain in the registry but must stay flagged; mantle
+# is in the registry too but we keep it here to be explicit about the floor.
+_LEGACY_L2_KEYWORDS = (
+    "arbitrum", "optimism", "base", "zksync", "scroll",
+    "linea", "polygon-zkevm", "starknet", "mantle",
+)
+
+# Effective L2 keyword set: the central chain registry's L2 names UNIONed with
+# the legacy floor, so no chain that used to be flagged stops being flagged.
+_L2_KEYWORDS: frozenset[str] = chains.l2_names() | frozenset(_LEGACY_L2_KEYWORDS)
 
 
 # ── FP pattern rules ──────────────────────────────────────────────────────
@@ -119,12 +133,10 @@ def _is_l2_target(fingerprint: dict) -> bool:
         return True
     if chain_checks.get("push0Support") is False:
         return True  # explicit push0 incompatibility suggests L2 awareness
-    chains = fingerprint.get("chains", [])
-    l2_keywords = ("arbitrum", "optimism", "base", "zksync", "scroll",
-                   "linea", "polygon-zkevm", "starknet", "mantle")
-    for ch in chains:
+    fp_chains = fingerprint.get("chains", [])
+    for ch in fp_chains:
         name = ch.get("name", ch) if isinstance(ch, dict) else str(ch)
-        if any(kw in name.lower() for kw in l2_keywords):
+        if any(kw in name.lower() for kw in _L2_KEYWORDS):
             return True
     return False
 
