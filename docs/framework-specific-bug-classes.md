@@ -76,6 +76,7 @@ VMs. Taxonomy: `src/audit_core/solana/taxonomy.py`.
 | `duplicate-mutable-accounts` | medium | An instruction accepts the **same account in two mutable positions** without a distinctness check. |
 | `sysvar-spoofing` | medium | A sysvar (clock, rent, instructions) is accepted without checking it is the **canonical address**. |
 | `missing-constraint` | medium | A relationship that should be enforced with Anchor's `has_one` / `constraint` is **not validated**. |
+| `unvalidated-remaining-accounts` | high | `remaining_accounts` are supplied **outside `#[derive(Accounts)]`** (no owner/key checks); iterating them into a CPI/transfer without validation lets an attacker inject arbitrary accounts. |
 
 _(Solana also carries `arithmetic-cast` — narrowing-cast precision loss — as a
 specialization of the common arithmetic class.)_
@@ -97,6 +98,7 @@ messaging are the source of its unique classes. Taxonomy:
 | `storage-collision` | medium | Manual storage addressing or component/mixin overlap makes two **storage vars share an address**. |
 | `library-call-upgrade` | high | `library_call` or `replace_class` uses an **attacker-influenced class hash**, allowing an upgrade hijack. |
 | `reentrancy-callback` | high | State updated after a **token-receiver hook / `on_*` callback** into an external contract with no reentrancy guard. |
+| `unchecked-syscall-result` | medium | A low-level `*_syscall` **`SyscallResult` is discarded** (`let _ = ...`), silently swallowing a failed call_contract / library_call / deploy / send_message_to_l1. |
 
 ---
 
@@ -114,6 +116,7 @@ model create classes with no EVM analog. Taxonomy:
 | `public-entry-exposure` | high | A **`public entry`** function exposes a privileged operation without an adequate authorization check. |
 | `sui-object-ownership` | high | **Shared vs. owned object** confusion, an unintended `public_transfer`, or a wrapped-object escape. |
 | `witness-ownership` | high | A public function accepts a **one-time-witness** type without verifying it, or a Sui object escapes its intended owner. |
+| `randomness-undergasing` | high | (Aptos) A **`public entry fun`** reads `aptos_framework::randomness` without the `#[randomness]` gate — vulnerable to test-and-abort / undergasing. |
 
 ---
 
@@ -132,6 +135,7 @@ IBC — is the root of its specific classes. Taxonomy:
 | `ibc-handling` | high | An **IBC** entrypoint has replayable packets or missing timeout / ack handling. |
 | `funds-accounting` | high | Attached **`info.funds`** or `BankMsg` amounts are mishandled (over/under-payment, missing validation). |
 | `submsg-reply-safety` | high | A **`SubMsg` reply id** is dispatched but not handled, or `reply()` does not dispatch on `msg.id`. |
+| `unchecked-address` | high | A user-supplied address is wrapped with **`Addr::unchecked`** instead of `deps.api.addr_validate`, skipping bech32 validation / normalization. |
 
 ---
 
@@ -147,6 +151,7 @@ cross-contract `Ref` calls drive its specific classes. Taxonomy:
 | `external-call-ordering` | high | A message sends native value via **`env().transfer`** and only *afterwards* updates balances (CEI violation). |
 | `storage-exhaustion` | medium | **Unbounded storage growth** or iteration over an unbounded collection can trap the contract. |
 | `cross-contract-reentrancy` | high | State written after an external **cross-contract call** with no reentrancy guard. |
+| `allow-reentry-flag` | high | A cross-contract call sets **`CallFlags::ALLOW_REENTRY`** / `set_allow_reentry(true)`, re-enabling the reentrancy ink! disables by default. |
 
 _(ink! shares `unchecked-call-result` with the Rust/Wasm common core.)_
 
@@ -164,6 +169,7 @@ typed `DataKey` storage keys are the root of its specific classes. Taxonomy:
 | `storage-ttl-archival` | medium | Storage written without extending its **time-to-live**, so an entry can expire / archive and read back as absent. |
 | `unsafe-cross-contract` | high | A cross-contract call targets a **caller-controlled / unvalidated contract id**, or trusts its return value. |
 | `unsafe-storage-key` | medium | A storage entry is keyed by a **raw scalar** instead of a typed **`DataKey`** enum, so keys from different namespaces collide. |
+| `temporary-storage-critical` | high | Balance/amount-like state is written to **`temporary()`** storage, which is evicted **permanently** on TTL lapse (unlike persistent state), so accounting can silently reset. |
 
 ---
 
@@ -172,10 +178,10 @@ typed `DataKey` storage keys are the root of its specific classes. Taxonomy:
 | Framework | Specific classes | Model that creates them |
 |---|:-:|---|
 | EVM / Solidity | 17 (see docs) | proxies, EIPs, ERCs, EVM opcodes |
-| Solana | 9 | caller-supplied account model |
-| Cairo / Starknet | 7 | felt252 field, native AA, L1↔L2 |
-| Move (Aptos/Sui) | 6 | resources, capabilities, objects |
-| CosmWasm | 7 | actor/sub-message model, IBC |
-| ink! | 4 | message dispatch, native transfer |
-| Soroban | 4 | require_auth, TTL storage, DataKey |
+| Solana | 10 | caller-supplied account model |
+| Cairo / Starknet | 8 | felt252 field, native AA, L1↔L2, syscalls |
+| Move (Aptos/Sui) | 7 | resources, capabilities, objects, randomness |
+| CosmWasm | 8 | actor/sub-message model, IBC, addresses |
+| ink! | 5 | message dispatch, native transfer, call flags |
+| Soroban | 5 | require_auth, tiered TTL storage, DataKey |
 | rust_wasm | 0 | framework-agnostic (common core only) |
