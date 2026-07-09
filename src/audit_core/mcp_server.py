@@ -3037,6 +3037,38 @@ async def gas_dos_test(
 
 
 @mcp.tool()
+async def fork_test(
+    repo: str,
+    output_dir: str | None = None,
+    rpc_url: str = "",
+    fork_block: int = 0,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 5.2 — Fork testing.
+
+    Scaffolds a mainnet-fork test harness seeded from the engagement's on-chain
+    context (scope addresses, deployment set, value-flow integrations) and
+    enumerates fork scenarios (oracle-staleness, liquidation-at-real-price,
+    proxy-upgrade, integration-drift). Deterministic — RPC URL and block are
+    inputs; no live calls. Writes p5_dynamic_analysis/fork-testing.json.
+    """
+    from audit_core.phases.p5_dynamic_analysis.fork_testing import run_fork_testing
+
+    r, o = _resolve(repo, output_dir)
+    p5 = o / "p5_dynamic_analysis"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    dset = _upstream(o, "p0_scoping", "deployment-set.json")
+    vf = _upstream(o, "p1_fingerprinting", "value-flow.json")
+    result = run_fork_testing(
+        scope or None, deployment_set=dset or None, value_flow=vf or None,
+        output_dir=o, repo=r, skip_tools=skip_tools,
+        rpc_url=rpc_url, block_number=fork_block,
+    )
+    return await _write_and_return(p5 / "fork-testing.json", result, ctx)
+
+
+@mcp.tool()
 async def test_results(
     repo: str,
     output_dir: str | None = None,
@@ -3730,6 +3762,7 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "test-results.json": ("p5_dynamic_analysis", "Test results: run outcomes, violations, coverage"),
     "mutation-results.json": ("p5_dynamic_analysis", "Mutation testing: plan, survivors, score"),
     "gas-dos.json": ("p5_dynamic_analysis", "Gas/DoS testing: hotspots, gas curves, thresholds"),
+    "fork-testing.json": ("p5_dynamic_analysis", "Fork testing: bound addresses, scenarios, harness"),
     "exploit-prep.json": ("p6_exploit_development", "Exploit prep: candidates with economics"),
     "exploit-chains.json": ("p6_exploit_development", "Chained exploits: ranked multi-step attack chains"),
     "exploit-validation.json": ("p6_exploit_development", "Exploit validation: checklists, incentives"),

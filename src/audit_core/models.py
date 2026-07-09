@@ -2392,6 +2392,41 @@ class GasDosResults:
         return asdict(self)
 
 
+# ── Phase 5.2 — Fork Testing ─────────────────────────────────────────────
+
+
+@dataclass
+class BoundAddress:
+    name: str = ""
+    address: str = ""
+    chain: str = ""
+    role: str = ""       # oracle | router | token | proxy | impl | integration
+
+
+@dataclass
+class ForkScenario:
+    id: str = ""
+    # oracle-staleness | liquidation-at-real-price | integration-drift | proxy-upgrade
+    kind: str = ""
+    target: str = ""
+    description: str = ""
+
+
+@dataclass
+class ForkTesting:
+    status: str = "planned"          # planned | run
+    rpcRequired: bool = True
+    toolInvoked: bool = False
+    chains: list[str] = field(default_factory=list)
+    boundAddresses: list[BoundAddress] = field(default_factory=list)
+    scenarios: list[ForkScenario] = field(default_factory=list)
+    harnessScaffoldPath: str = ""
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
 # ── Phase 6A — Automated Exploit Prep ────────────────────────────────────
 
 

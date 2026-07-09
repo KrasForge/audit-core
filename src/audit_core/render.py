@@ -1787,6 +1787,36 @@ def _render_gas_dos(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_fork_testing(d: dict) -> str:
+    parts: list[str] = [_h1("Fork Testing")]
+    scenarios = d.get("scenarios", [])
+    bound = d.get("boundAddresses", [])
+    parts.append(
+        f"**Status:** {d.get('status', 'planned')} | "
+        f"**Chains:** {', '.join(d.get('chains', [])) or '—'} | "
+        f"**Scenarios:** {len(scenarios)} | **Bound addresses:** {len(bound)} | "
+        f"**RPC required:** {d.get('rpcRequired', True)}"
+    )
+    if scenarios:
+        parts.append(_h2(f"Fork scenarios ({len(scenarios)})"))
+        parts.append(_table(
+            ["ID", "Kind", "Target", "Description"],
+            [[s.get("id", ""), s.get("kind", ""), s.get("target", ""),
+              s.get("description", "")] for s in scenarios],
+        ))
+    if bound:
+        parts.append(_h2(f"Bound addresses ({len(bound)})"))
+        parts.append(_table(
+            ["Name", "Role", "Chain", "Address"],
+            [[b.get("name", ""), b.get("role", ""), b.get("chain", ""),
+              _code(b.get("address", ""))] for b in bound],
+        ))
+    if d.get("harnessScaffoldPath"):
+        parts.append(f"**Fork harness:** `{d['harnessScaffoldPath']}`")
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
 # ---------------------------------------------------------------------------
 # Phase 6
 # ---------------------------------------------------------------------------
@@ -2801,6 +2831,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "test-results.json": _render_test_results,
     "mutation-results.json": _render_mutation_results,
     "gas-dos.json": _render_gas_dos,
+    "fork-testing.json": _render_fork_testing,
     # Phase 6
     "exploit-prep.json": _render_exploit_prep,
     "exploit-validation.json": _render_exploit_validation,

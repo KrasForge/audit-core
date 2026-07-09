@@ -1,0 +1,229 @@
+"""Phase 5.2 — fork testing.
+
+Integration bugs — a protocol that behaves correctly against mocks but breaks
+against the *real* oracle, router, or token on mainnet — only surface when the
+suite runs against forked on-chain state. The pipeline otherwise leans on the
+target's own suite; this pass scaffolds a dedicated **mainnet-fork harness**
+seeded from the engagement's on-chain context (scope addresses, deployment set,
+value-flow integrations) and enumerates the fork scenarios worth running.
+
+Offline-first and deterministic: RPC URL and block number are inputs, and the
+pass makes no live calls. It emits the scenario plan + a Foundry fork-test
+scaffold; a `fork-results.json` interchange file (if present) flips status to
+`run`.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+from audit_core import runner
+from audit_core.models import BoundAddress, ForkScenario, ForkTesting
+
+PHASE = "fork-test"
+
+_ROLE_HINTS: list[tuple[tuple[str, ...], str]] = [
+    (("oracle", "feed", "aggregator", "price", "chainlink"), "oracle"),
+    (("router", "swap", "pool", "pair", "amm", "uniswap"), "router"),
+    (("token", "erc20", "weth", "usdc", "dai", "asset"), "token"),
+    (("proxy",), "proxy"),
+    (("impl", "implementation", "logic"), "impl"),
+]
+
+
+def _role(name: str) -> str:
+    low = name.lower()
+    for keywords, role in _ROLE_HINTS:
+        if any(k in low for k in keywords):
+            return role
+    return "integration"
+
+
+def _bound_addresses(scope: dict, deployment_set: dict | None) -> list[BoundAddress]:
+    out: list[BoundAddress] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add(name: str, addr: str, chain: str) -> None:
+        if not addr or (name, addr) in seen:
+            return
+        seen.add((name, addr))
+        out.append(BoundAddress(name=name, address=addr, chain=chain, role=_role(name)))
+
+    for ch in scope.get("chains") or []:
+        if not isinstance(ch, dict):
+            continue
+        chain = str(ch.get("name", "")) or str(ch.get("chainId", ""))
+        addresses = ch.get("addresses") or {}
+        if isinstance(addresses, dict):
+            for name, addr in addresses.items():
+                _add(str(name), str(addr), chain)
+
+    # deployment-set proxy→impl pairs, if the artefact is present.
+    for pair in (deployment_set or {}).get("proxies") or []:
+        if isinstance(pair, dict):
+            _add(pair.get("name", "proxy") or "proxy", str(pair.get("proxy", "")),
+                 str(pair.get("chain", "")))
+            _add((pair.get("name", "impl") or "impl") + "-impl",
+                 str(pair.get("implementation", "")), str(pair.get("chain", "")))
+    return out
+
+
+def _scenarios(value_flow: dict, bound: list[BoundAddress]) -> list[ForkScenario]:
+    scenarios: list[ForkScenario] = []
+    text = json.dumps(value_flow).lower()
+    roles = {b.role for b in bound}
+
+    if "oracle" in roles or value_flow.get("oracleRisks"):
+        target = next((b.name for b in bound if b.role == "oracle"), "the price oracle")
+        scenarios.append(ForkScenario(
+            kind="oracle-staleness", target=target,
+            description=(
+                "read the live oracle at the fork block; assert the protocol "
+                "rejects a stale/deviating answer instead of acting on it"
+            ),
+        ))
+    if any(k in text for k in ("liquidat", "collateral", "health", "borrow", "debt")):
+        scenarios.append(ForkScenario(
+            kind="liquidation-at-real-price", target="the lending market",
+            description=(
+                "drive a position to the real liquidation threshold at forked "
+                "prices; assert liquidation math and bad-debt handling hold"
+            ),
+        ))
+    if "proxy" in roles:
+        scenarios.append(ForkScenario(
+            kind="proxy-upgrade", target="the proxy",
+            description=(
+                "fork the live proxy and exercise an upgrade to the audited "
+                "implementation; assert storage layout survives"
+            ),
+        ))
+    # Always exercise external-integration drift when there are bound integrations.
+    integrations = [b for b in bound if b.role in ("router", "token", "integration")]
+    if integrations:
+        scenarios.append(ForkScenario(
+            kind="integration-drift", target=", ".join(b.name for b in integrations[:5]),
+            description=(
+                "call the real external integrations at the fork block; assert "
+                "behaviour matches the mocks the unit suite used"
+            ),
+        ))
+    for i, sc in enumerate(scenarios, start=1):
+        sc.id = f"FT{i:03d}"
+    return scenarios
+
+
+def _harness(bound: list[BoundAddress], scenarios: list[ForkScenario], block: int) -> str:
+    lines = [
+        "// SPDX-License-Identifier: MIT",
+        "// Auto-generated mainnet-fork harness (Phase 5.2).",
+        "// Set FORK_RPC_URL in the environment; pass --fork-block or edit BLOCK.",
+        "pragma solidity ^0.8.0;",
+        "",
+        'import "forge-std/Test.sol";',
+        "",
+        "contract ForkHarness is Test {",
+        f"    uint256 internal constant BLOCK = {block if block > 0 else 0};",
+        "    uint256 internal forkId;",
+        "",
+    ]
+    for b in bound:
+        ident = re.sub(r"[^A-Za-z0-9_]", "_", b.name).upper() or "TARGET"
+        addr = b.address if b.address.startswith("0x") else "address(0)"
+        lines.append(f"    address internal constant {ident} = {addr}; // {b.role}")
+    lines += [
+        "",
+        "    function setUp() public {",
+        '        string memory url = vm.envOr("FORK_RPC_URL", string(""));',
+        "        if (bytes(url).length == 0) return; // no RPC: harness is a no-op",
+        "        forkId = BLOCK == 0 ? vm.createSelectFork(url)",
+        "                            : vm.createSelectFork(url, BLOCK);",
+        "        // TODO: deploy the audited contracts against forked state",
+        "    }",
+    ]
+    for sc in scenarios:
+        ident = re.sub(r"[^A-Za-z0-9_]", "_", sc.kind)
+        lines += [
+            "",
+            f"    // {sc.id} {sc.kind} — {sc.target}",
+            f"    function test_fork_{ident}_{sc.id}() public {{",
+            f"        // {sc.description}",
+            "        // TODO: exercise the scenario against forked state and assert",
+            "    }",
+        ]
+    lines += ["}", ""]
+    return "\n".join(lines)
+
+
+def run_fork_testing(
+    scope: dict | None,
+    *,
+    deployment_set: dict | None = None,
+    value_flow: dict | None = None,
+    output_dir: Path | None = None,
+    repo: Path | None = None,
+    skip_tools: bool = False,
+    rpc_url: str = "",
+    block_number: int = 0,
+) -> dict:
+    """Scaffold a mainnet-fork harness and enumerate fork scenarios.
+
+    Returns a ``ForkTesting`` payload. Deterministic — no live calls; RPC and
+    block are inputs. Degrades gracefully with no forge / no addresses.
+    """
+    scope = scope or {}
+    value_flow = value_flow or {}
+
+    bound = _bound_addresses(scope, deployment_set)
+    scenarios = _scenarios(value_flow, bound)
+    chains = [
+        str(c.get("name", "")) for c in (scope.get("chains") or [])
+        if isinstance(c, dict) and c.get("name")
+    ]
+
+    harness_path = ""
+    if output_dir is not None and scenarios:
+        hdir = output_dir / "p5_dynamic_analysis" / "fork-harness"
+        hdir.mkdir(parents=True, exist_ok=True)
+        hpath = hdir / "ForkHarness.t.sol"
+        hpath.write_text(_harness(bound, scenarios, block_number))
+        harness_path = str(hpath)
+
+    tool_invoked = False
+    if not skip_tools and repo is not None and runner.which("forge") and scenarios:
+        try:
+            runner.run(["forge", "build"], cwd=repo, timeout=600)
+        except Exception:  # noqa: BLE001 — tool failure must not break the plan
+            pass
+        tool_invoked = True
+
+    # A fork-results interchange file (produced by a CI fork run) flips to "run".
+    status = "planned"
+    if output_dir is not None:
+        results = output_dir / "p5_dynamic_analysis" / "fork-results.json"
+        if results.is_file():
+            status = "run"
+
+    rpc_required = not rpc_url
+    notes = (
+        f"{len(scenarios)} fork scenario(s) across {len(chains) or 1} chain(s), "
+        f"{len(bound)} bound address(es)"
+    )
+    if not bound:
+        notes += "; no on-chain addresses in scope — scenarios derive from value-flow signals"
+    if rpc_required:
+        notes += "; set FORK_RPC_URL to run the harness"
+
+    result = ForkTesting(
+        status=status,
+        rpcRequired=rpc_required,
+        toolInvoked=tool_invoked,
+        chains=chains,
+        boundAddresses=bound,
+        scenarios=scenarios,
+        harnessScaffoldPath=harness_path,
+        notes=notes,
+    )
+    return result.to_dict()

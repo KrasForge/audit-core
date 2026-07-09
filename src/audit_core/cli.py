@@ -3441,6 +3441,35 @@ def _cmd_gas_dos_test(args: argparse.Namespace) -> None:
     )
 
 
+def _cmd_fork_test(args: argparse.Namespace) -> None:
+    from audit_core.phases.p5_dynamic_analysis.fork_testing import run_fork_testing
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p0 = output_dir / "p0_scoping"
+    p1 = output_dir / "p1_fingerprinting"
+    scope = _load_json(args.scope, p0 / "scope.json", repo / "scope.json", "scope.json")
+    dset = _load_json(
+        args.deployment_set, p0 / "deployment-set.json", None, "deployment-set.json",
+    )
+    vf = _load_json(args.value_flow, p1 / "value-flow.json", None, "value-flow.json")
+    result = run_fork_testing(
+        scope or None,
+        deployment_set=dset or None,
+        value_flow=vf or None,
+        output_dir=output_dir,
+        repo=repo,
+        skip_tools=args.skip_tools,
+        rpc_url=args.rpc_url or "",
+        block_number=args.fork_block,
+    )
+    p5_dir = output_dir / "p5_dynamic_analysis"
+    p5_dir.mkdir(parents=True, exist_ok=True)
+    _emit(p5_dir / "fork-testing.json", result, markdown=getattr(args, "markdown", False))
+
+
 def _cmd_test_results(args: argparse.Namespace) -> None:
     from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (
         run_manual_dynamic_analysis,
@@ -6505,6 +6534,35 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_gdt.set_defaults(func=_cmd_gas_dos_test)
+
+    # ── 5.2 fork-test ────────────────────────────────────────────────
+    p_ft = sub.add_parser(
+        "fork-test",
+        aliases=["ft"],
+        help="Phase 5.2 — mainnet-fork test harness + scenarios → fork-testing.json",
+    )
+    p_ft.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ft.add_argument("--scope", type=Path, default=None)
+    p_ft.add_argument("--deployment-set", type=Path, default=None, dest="deployment_set")
+    p_ft.add_argument("--value-flow", type=Path, default=None, dest="value_flow")
+    p_ft.add_argument(
+        "--rpc-url", type=str, default=None, dest="rpc_url",
+        help="Fork RPC URL (recorded in the plan; the harness reads FORK_RPC_URL at runtime)",
+    )
+    p_ft.add_argument(
+        "--fork-block", type=int, default=0, dest="fork_block",
+        help="Fork block number (0 = latest)",
+    )
+    p_ft.add_argument(
+        "--skip-tools", action="store_true",
+        help="Do not invoke forge; emit the scenario plan + harness only",
+    )
+    p_ft.add_argument("--markdown", action="store_true", help="Also write a Markdown sibling")
+    p_ft.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ft.set_defaults(func=_cmd_fork_test)
 
     # ── 5B test-workspace ────────────────────────────────────────────
     p_tw = sub.add_parser(
