@@ -338,12 +338,18 @@ Rule categories: `bridge`, `cross-chain`
 | 11.4 | Relayer censorship / liveness | Relayer doesn't relay message, no fallback escalation path | ✅ | `liveness`; trust boundaries detects relayer actor |
 | 11.5 | Nonce gap / message dropping | Gap in nonce sequence causes stuck state on destination chain | ✅ | `build_bridge_risks` — sequential nonce without retry/non-blocking detection |
 | 11.6 | Chain-specific EVM divergence | `PUSH0` unavailable, different gas costs, missing opcodes across L2s | ✅ | Trust boundaries `push0Risk`, `gasModelRisks`, `targetChains` |
+| 11.7 | Deposit credited before source finality | Destination (or L1) credits a deposit / mints before the source chain finalizes; a reorg reverts the source deposit while the credit stands → double-spend / unbacked mint | ✅ | `build_bridge_risks` / trust boundaries; review `4.6 lifecycle state review`; assumption audit (2.1.3) |
+| 11.8 | Reorg-sensitive state assumptions | Logic keyed on `blockhash` / `block.number` / recent-block ordering, or deposit↔withdraw ordering, that a chain or sequencer reorg can invert with no finality (confirmation-depth) gate | ✅ | Trust boundaries reorg/finality; review `4.6`; assumption audit (2.1.3) |
 
 ### Detection Approach for Gaps
 
 **11.3 — Source chain spoofing:** Detect bridge receiver contracts (`_lzReceive`, `_nonblockingLzReceive`, `onMessageReceived`, `handleReceiveMessage`). Check if they validate `srcChainId` and `srcAddress`/`sender` parameters.
 
 **11.5 — Nonce gap:** Detect bridge implementations that use sequential nonces (`nonce++`) and check if the receiver enforces nonce ordering. If gap → stuck state, flag.
+
+**11.7 — Deposit before finality:** Enumerated in the 2.1.3 assumption audit (finality / reorg-depth) and reviewed in 4.6. Flag paths that credit or mint on a source event without a safe confirmation depth.
+
+**11.8 — Reorg-sensitive state:** Flag logic keyed on `blockhash` / `block.number`, recent-block ordering, or deposit↔withdraw ordering with no finality gate. Model reorg depth as a first-class assumption in 2.1.3.
 
 ---
 
