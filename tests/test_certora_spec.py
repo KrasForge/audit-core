@@ -1,0 +1,268 @@
+"""Tests for the Certora CVL spec scaffolding + prover run (#675)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+from audit_core.cli import main
+from audit_core.phases.p5_dynamic_analysis import certora_spec as cs
+from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
+    EntryPoint,
+    Invariant,
+)
+
+VAULT = """
+pragma solidity ^0.8.19;
+contract Vault {
+    function deposit(uint256 assets, address receiver) public returns (uint256) {}
+    function withdraw(uint256 assets) external returns (uint256) {}
+    function totalAssets() public view returns (uint256) {}
+}
+"""
+
+FAIL_OUTPUT = """
+Certora Prover verification results
+  solvency: SUCCESS
+  no_free_withdraw: VIOLATED
+"""
+
+PASS_OUTPUT = """
+[SUCCESS] solvency
+"""
+
+
+def _repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "Vault.sol").write_text(VAULT)
+    return repo
+
+
+def _with_invariants(out: Path) -> None:
+    d = out / "p2_threat_modeling"
+    d.mkdir(parents=True)
+    (d / "invariants.json").write_text(json.dumps({
+        "accounting": [{"id": "solvency",
+                        "expression": "target.totalAssets() >= 0",
+                        "description": "assets non-negative"}],
+        "authorization": [], "lifecycle": [], "economic": [],
+    }))
+
+
+def _with_fingerprint(out: Path) -> None:
+    d = out / "p1_fingerprinting"
+    d.mkdir(parents=True)
+    (d / "fingerprint.json").write_text(json.dumps({
+        "compiler": {"versions": ["0.8.19"]},
+    }))
+
+
+# ── spec generation ────────────────────────────────────────────────────
+
+
+class TestGenerateSpec:
+    def test_invariant_with_expression_becomes_cvl_invariant(self):
+        invs = [Invariant("solvency", "target.totalAssets() >= 0", "solvent")]
+        eps = [EntryPoint("totalAssets", (), "view")]
+        spec = cs.generate_cvl_spec(invs, "Vault", eps)
+        assert "invariant solvency()" in spec
+        # the "target." handle is stripped for CVL surface syntax.
+        assert "totalAssets() >= 0;" in spec
+        assert "target.totalAssets" not in spec
+        # zero-arg view getter is declared envfree.
+        assert "function totalAssets() external returns (uint256) envfree" in spec
+
+    def test_expressionless_invariant_becomes_rule_stub(self):
+        invs = [Invariant("mystery", "", "hard to encode")]
+        spec = cs.generate_cvl_spec(invs, "Vault")
+        assert "rule mystery()" in spec
+        assert "// TODO: encode invariant: hard to encode" in spec
+
+    def test_duplicate_ids_are_disambiguated(self):
+        invs = [Invariant("dup", "a == b", ""), Invariant("dup", "c == d", "")]
+        spec = cs.generate_cvl_spec(invs, "Vault")
+        assert "invariant dup()" in spec
+        assert "invariant dup_2()" in spec
+
+
+# ── conf generation ────────────────────────────────────────────────────
+
+
+class TestGenerateConf:
+    def test_conf_binds_contract_to_spec(self, tmp_path):
+        conf = cs.generate_certora_conf(
+            tmp_path, "Vault", "0.8.19", source_rel="src/Vault.sol")
+        assert conf["files"] == ["src/Vault.sol"]
+        assert conf["verify"] == "Vault:certora/specs/Vault.spec"
+        assert conf["solc"] == "solc8.19"
+        assert "Vault" in conf["msg"]
+
+    def test_solc_binary_mapping(self):
+        assert cs._solc_binary("0.8.19") == "solc8.19"
+        assert cs._solc_binary("0.7.6") == "solc7.6"
+        assert cs._solc_binary("") == ""
+
+    def test_solc_from_fingerprint(self):
+        assert cs._solc_from_fingerprint(
+            {"compiler": {"versions": ["0.8.19"]}}) == "0.8.19"
+        assert cs._solc_from_fingerprint(None) == ""
+        assert cs._solc_from_fingerprint({}) == ""
+
+
+# ── parse ──────────────────────────────────────────────────────────────
+
+
+class TestParse:
+    def test_parses_proven_and_violation(self):
+        parsed = cs.parse_certora_output(FAIL_OUTPUT)
+        assert parsed["proven"] == ["solvency"]
+        assert parsed["violations"][0]["name"] == "no_free_withdraw"
+
+    def test_bracket_style_pass(self):
+        parsed = cs.parse_certora_output(PASS_OUTPUT)
+        assert parsed["proven"] == ["solvency"]
+        assert parsed["violations"] == []
+
+
+# ── run integration ────────────────────────────────────────────────────
+
+
+class TestRun:
+    def test_skip_tools_writes_scaffold_but_does_not_run(self, tmp_path):
+        repo = _repo(tmp_path)
+        res = cs.run_certora(repo, skip_tools=True)
+        assert res["available"] is False and res["ran"] is False
+        assert res["skippedReason"] == "skipped (--skip-tools)"
+        assert (repo / "certora" / "specs" / "Vault.spec").is_file()
+        assert (repo / "certora" / "Vault.conf").is_file()
+
+    def test_graceful_without_binary(self, tmp_path, monkeypatch):
+        repo = _repo(tmp_path)
+        monkeypatch.setattr(cs.shutil, "which", lambda name: None)
+        monkeypatch.setenv("CERTORAKEY", "secret")
+        res = cs.run_certora(repo)
+        assert res["available"] is False and res["ran"] is False
+        assert "not found" in res["skippedReason"]
+        assert (repo / "certora" / "specs" / "Vault.spec").is_file()
+
+    def test_graceful_without_certorakey(self, tmp_path, monkeypatch):
+        repo = _repo(tmp_path)
+        monkeypatch.setattr(cs.shutil, "which", lambda name: "/usr/bin/certoraRun")
+        monkeypatch.delenv("CERTORAKEY", raising=False)
+        res = cs.run_certora(repo)
+        assert res["available"] is False and res["ran"] is False
+        assert "CERTORAKEY" in res["skippedReason"]
+        # scaffold is written even when the key is missing.
+        assert (repo / "certora" / "specs" / "Vault.spec").is_file()
+
+    def test_violation_folds_when_present(self, tmp_path, monkeypatch):
+        repo = _repo(tmp_path)
+
+        class _Proc:
+            returncode = 1
+            stdout = FAIL_OUTPUT
+            stderr = ""
+
+        monkeypatch.setattr(cs.shutil, "which", lambda name: "/usr/bin/certoraRun")
+        monkeypatch.setenv("CERTORAKEY", "secret")
+        monkeypatch.setattr(cs, "run", lambda *a, **k: _Proc())
+        res = cs.run_certora(repo)
+        assert res["available"] is True and res["ran"] is True and res["ok"] is False
+        assert res["violations"][0]["property"] == "no_free_withdraw"
+        assert res["violations"][0]["tool"] == "certora"
+        assert res["violations"][0]["method"] == "formal"
+        assert res["provenProperties"][0]["property"] == "solvency"
+
+    def test_pass_becomes_proven_property(self, tmp_path, monkeypatch):
+        repo = _repo(tmp_path)
+
+        class _Proc:
+            returncode = 0
+            stdout = PASS_OUTPUT
+            stderr = ""
+
+        monkeypatch.setattr(cs.shutil, "which", lambda name: "/usr/bin/certoraRun")
+        monkeypatch.setenv("CERTORAKEY", "secret")
+        monkeypatch.setattr(cs, "run", lambda *a, **k: _Proc())
+        res = cs.run_certora(repo)
+        assert res["ok"] is True and res["violations"] == []
+        assert res["provenProperties"][0]["property"] == "solvency"
+        assert res["provenProperties"][0]["tool"] == "certora"
+        assert res["testRuns"][0]["result"] == "pass"
+
+    def test_no_target_degrades(self, tmp_path):
+        repo = tmp_path / "empty"
+        repo.mkdir()
+        res = cs.run_certora(repo)
+        assert res["skippedReason"] == "no suitable target contract found"
+
+    def test_solc_from_fingerprint_reaches_conf(self, tmp_path):
+        repo = _repo(tmp_path)
+        res = cs.run_certora(
+            repo, skip_tools=True, fingerprint={"compiler": {"versions": ["0.8.19"]}})
+        conf = json.loads((repo / res["confPath"]).read_text())
+        assert conf["solc"] == "solc8.19"
+
+
+# ── CLI end-to-end ─────────────────────────────────────────────────────
+
+
+def test_cli_folds_violation_into_test_results(tmp_path, monkeypatch):
+    repo = _repo(tmp_path)
+    out = tmp_path / "out"
+    _with_invariants(out)
+    _with_fingerprint(out)
+
+    class _Proc:
+        returncode = 1
+        stdout = FAIL_OUTPUT
+        stderr = ""
+
+    monkeypatch.setattr(cs.shutil, "which", lambda name: "/usr/bin/certoraRun")
+    monkeypatch.setenv("CERTORAKEY", "secret")
+    monkeypatch.setattr(cs, "run", lambda *a, **k: _Proc())
+    monkeypatch.setattr(
+        sys, "argv",
+        ["audit-core", "certora-prep", str(repo), "--output-dir", str(out)],
+    )
+    main()
+    assert (repo / "certora" / "specs" / "Vault.spec").is_file()
+    tr = json.loads((out / "p5_dynamic_analysis" / "test-results.json").read_text())
+    assert any(v["property"] == "no_free_withdraw" for v in tr["violations"])
+    assert any(p["property"] == "solvency" for p in tr["provenProperties"])
+
+
+def test_cli_skip_tools_writes_scaffold(tmp_path, monkeypatch):
+    repo = _repo(tmp_path)
+    out = tmp_path / "out"
+    _with_invariants(out)
+    monkeypatch.setattr(
+        sys, "argv",
+        ["audit-core", "certora-prep", str(repo),
+         "--output-dir", str(out), "--skip-tools"],
+    )
+    main()
+    assert (repo / "certora" / "Vault.conf").is_file()
+
+
+def test_mcp_tool_folds_results(tmp_path, monkeypatch):
+    from audit_core.mcp_server import certora_prep
+
+    repo = _repo(tmp_path)
+    out = tmp_path / "out"
+    _with_invariants(out)
+
+    class _Proc:
+        returncode = 0
+        stdout = PASS_OUTPUT
+        stderr = ""
+
+    monkeypatch.setattr(cs.shutil, "which", lambda name: "/usr/bin/certoraRun")
+    monkeypatch.setenv("CERTORAKEY", "secret")
+    monkeypatch.setattr(cs, "run", lambda *a, **k: _Proc())
+    tr = asyncio.run(certora_prep(str(repo), str(out)))
+    assert any(p["property"] == "solvency" for p in tr["provenProperties"])
+    assert (repo / "certora" / "specs" / "Vault.spec").is_file()

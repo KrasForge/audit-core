@@ -3117,6 +3117,50 @@ def _cmd_halmos_check(args: argparse.Namespace) -> None:
     _emit(tr_path, fold_into_test_results(existing_tr, result))
 
 
+def _cmd_certora_prep(args: argparse.Namespace) -> None:
+    from audit_core.phases.p5_dynamic_analysis.certora_spec import (
+        fold_into_test_results,
+        run_certora,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p5_dir = output_dir / "p5_dynamic_analysis"
+
+    invariants_data = _load_json(
+        args.invariants,
+        output_dir / "p2_threat_modeling" / "invariants.json",
+        None,
+        "invariants.json",
+    )
+    fingerprint = _load_json(
+        getattr(args, "fingerprint", None),
+        output_dir / "p1_fingerprinting" / "fingerprint.json",
+        None,
+        "fingerprint.json",
+    )
+    result = run_certora(
+        repo,
+        invariants_data=invariants_data or None,
+        fingerprint=fingerprint or None,
+        target_name=args.target,
+        skip_tools=args.skip_tools,
+    )
+
+    tr_path = p5_dir / "test-results.json"
+    existing_tr = None
+    if tr_path.is_file():
+        try:
+            existing_tr = json.loads(tr_path.read_text())
+        except (json.JSONDecodeError, OSError):
+            existing_tr = None
+    _emit(tr_path, fold_into_test_results(existing_tr, result))
+
+
 def _cmd_test_results(args: argparse.Namespace) -> None:
     from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (
         run_manual_dynamic_analysis,
@@ -5796,6 +5840,23 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_hc.set_defaults(func=_cmd_halmos_check)
+
+    # ── 5B certora-prep ──────────────────────────────────────────────
+    p_cp = sub.add_parser(
+        "certora-prep",
+        help="Phase 5B — scaffold + run Certora CVL prover verification",
+    )
+    p_cp.add_argument("repo", type=Path, help="Path to the target repository")
+    p_cp.add_argument("--invariants", type=Path, default=None)
+    p_cp.add_argument("--fingerprint", type=Path, default=None)
+    p_cp.add_argument("--target", type=str, default=None, help="Target contract name")
+    p_cp.add_argument(
+        "--skip-tools", action="store_true", help="Do not invoke certoraRun")
+    p_cp.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_cp.set_defaults(func=_cmd_certora_prep)
 
     # ── 5B test-workspace ────────────────────────────────────────────
     p_tw = sub.add_parser(

@@ -2625,6 +2625,40 @@ async def halmos_check(
 
 
 @mcp.tool()
+async def certora_prep(
+    repo: str,
+    output_dir: str | None = None,
+    target: str | None = None,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 5B — Scaffold a Certora CVL spec + conf and run the prover.
+
+    Writes <Contract>.spec (rule/invariant blocks derived from the discovered
+    invariants) and <Contract>.conf under certora/, then runs certoraRun and
+    folds violated rules into violations and proven rules into provenProperties
+    in test-results.json. Degrades gracefully (available: false) when certoraRun
+    is absent or no CERTORAKEY is set; the scaffold is still written.
+    """
+    from audit_core.phases.p5_dynamic_analysis.certora_spec import (
+        fold_into_test_results,
+        run_certora,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p5 = o / "p5_dynamic_analysis"
+    inv = _upstream(o, "p2_threat_modeling", "invariants.json")
+    fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    result = run_certora(
+        r, invariants_data=inv or None, fingerprint=fp or None,
+        target_name=target, skip_tools=skip_tools,
+    )
+    existing_tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
+    tr = fold_into_test_results(existing_tr or None, result)
+    return await _write_and_return(p5 / "test-results.json", tr, ctx)
+
+
+@mcp.tool()
 async def test_results(
     repo: str,
     output_dir: str | None = None,

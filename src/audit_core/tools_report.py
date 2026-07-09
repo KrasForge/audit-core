@@ -79,6 +79,7 @@ TOOLS: list[ToolSpec] = [
     ToolSpec("Trace2Inv", "trace2inv", "Dynamic", ("p5",)),
     # ── Formal verification ──────────────────────────────────────────────
     ToolSpec("Halmos", "halmos", "Formal verification", ("p2", "p5")),
+    ToolSpec("Certora", "certoraRun", "Formal verification", ("p5",)),
     ToolSpec("Kontrol", "kontrol", "Formal verification", ("p2",)),
     ToolSpec("Kani", "kani", "Formal verification", ("p5",)),
     ToolSpec("Scribble", "scribble", "Formal verification", ("p2",)),
