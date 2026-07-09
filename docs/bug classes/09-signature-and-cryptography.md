@@ -13,7 +13,10 @@ Rule categories: `signature`
 | 9.5 | `ecrecover` returns `address(0)` | Invalid signature → `ecrecover` returns zero address → passes `require(signer == address(0))` check if signer slot is unset | ✅ | Partially covered via `signature-replay` SWC mapping |
 | 9.6 | Hash collision with `abi.encodePacked` | Dynamic types packed without length prefix → attacker crafts different inputs with same hash (SWC-133) | ✅ | Pattern scan: `abi.encodePacked` with multiple dynamic types (SWC-133) |
 | 9.7 | Weak randomness | `block.timestamp`, `block.prevrandao`, `blockhash` used as randomness source | ✅ | `temporal-manipulation` (SWC-116) |
+| 9.8 | Merkle proof / tree verification | Second-preimage (leaf vs internal-node) confusion from unprefixed hashing, sorted-pair vs positional assumptions, missing per-leaf nullifier → proof replay, `processMultiProof` flag/leaf forgery, and stale / not-yet-active / expired-root acceptance | ✅ | Pattern scan (`custom_pattern_matching.py` "Merkle leaf collision"), `encoding_scan.py`; deeper checks in the `4.19` cryptographic-primitives review lane |
 
 ## Detection Approach for Gaps
 
 **9.6 — `abi.encodePacked` collision:** Now detected via pattern scan for `abi.encodePacked` calls with multiple dynamic-type arguments (e.g., `string`, `bytes`, `T[]`). Suggest replacing with `abi.encode` for safety (SWC-133).
+
+**9.8 — Merkle proof verification:** `custom_pattern_matching.py` flags leaf/internal-node hash-domain collisions ("Merkle leaf collision"). The remaining shapes — sorted-pair vs positional construction mismatch, a proof reusable because no per-leaf nullifier is consumed, and `processMultiProof` forgery via attacker-chosen flags/leaves — are auditor/LLM-driven in the `4.19` cryptographic-primitives lane. Prefer domain-separated leaf hashing (`keccak256(bytes.concat(keccak256(abi.encode(leaf))))`) and a consumed nullifier per claim.
