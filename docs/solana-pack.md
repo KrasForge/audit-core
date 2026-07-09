@@ -26,6 +26,7 @@ share the `audit-core` entry point.
 | `solana-init [output]` | Scaffold the `solana/` output tree with blank artefact templates. |
 | `solana-fingerprint <program>` | Parse IDL + source into `fingerprint.json` (program id, instructions, accounts, PDAs, constraints, discriminators, crates). |
 | `solana-detect <program>` | Run the static detectors into `findings.json`. |
+| `solana-threat-model <program>` | Build the p2 threat model (actors, trust boundaries, invariants, assumptions) into `threat-model.json`. |
 | `solana-doctor` | Report which pack tools are available on PATH. |
 | `solana-build <program>` | Build with `anchor build` / `cargo build-sbf`; capture IDL and `.so`. |
 | `solana-cargo-audit <program>` | Run cargo-audit; fold RustSec advisories into findings. |
@@ -45,6 +46,8 @@ Written under `<output>/solana/`:
 - `scope.json` - protocol, cluster, program ids, in/out of scope.
 - `fingerprint.json` - program id, instructions, accounts, types, PDAs,
   constraints, instruction/account discriminators, crate dependencies.
+- `threat-model.json` - p2 threat model: actors, trust boundaries, invariants,
+  environment assumptions (see below).
 - `findings.json` - detector findings with per-severity counts.
 - Tool artefacts: `cargo-audit.json`, `sec3-xray.json`, `soteria.json`,
   `dynamic.json`.
@@ -97,6 +100,42 @@ The pack registers ten Solana bug classes and one static detector for each:
 
 Findings from the static detectors, the wrapped tools, and dynamic analysis all
 share one `Finding` shape and fold into the same triage flow.
+
+## Threat modeling (p2)
+
+`solana-threat-model <program>` produces `threat-model.json`, the Solana
+manifestation of the EVM phase-2 threat-modeling outputs. It is seeded from the
+fingerprint (the parsed `#[derive(Accounts)]` structs, instructions, PDAs, and
+crates) plus a light raw-source scan, so it degrades gracefully on native
+programs and needs no external tools. The artefact has four sections:
+
+- **Actors** - the parties that hold privilege in the account model:
+  transaction signers (one per `Signer` / `is_signer` slot), the fee payer,
+  PDA authorities (recovered from `has_one` / constraint links), the program
+  upgrade authority, and - when SPL / Token-2022 usage is detected - the mint
+  and freeze authorities.
+- **Trust boundaries** - external code / data the program trusts: CPI target
+  program ids (`cpi-targets`, seeded from `Program<>` slots and `invoke`
+  sites), sysvars, `remaining_accounts`, the SPL / Token-2022 token program,
+  and Pyth / Switchboard oracle programs. Boundaries beyond `cpi-targets` are
+  emitted only when the fingerprint / source shows the program crosses them.
+- **Invariants** - the properties an exploit must break, each
+  `{"id", "statement", "category", "severity"}` with the `category` a
+  `solana/taxonomy.py` id and the `severity` taken from that category (single
+  source of truth with the detector that would falsify it). The core set is
+  lamport conservation across an instruction (`native-value-accounting`),
+  account-owner integrity (`missing-owner-check`), discriminator / type
+  soundness (`account-type-confusion`), PDA-derivation determinism
+  (`pda-seed-handling`), no duplicate-mutable aliasing
+  (`duplicate-mutable-accounts`), and vault supply = Σ balances
+  (`vault-share-accounting`); oracle-freshness and Token-2022 invariants are
+  added when those boundaries are present.
+- **Assumptions** - the environment assumptions the invariants rely on (signer
+  verification, owner checks, canonical bumps, and - conditionally - token
+  program identity and oracle freshness).
+
+This mirrors the EVM p2 `threat-model.json` shape so the same downstream triage
+consumes both ecosystems.
 
 ## Engine vs. Solana-pack boundary (seam note)
 

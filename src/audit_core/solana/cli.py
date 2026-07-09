@@ -68,6 +68,25 @@ def _cmd_solana_detect(args: argparse.Namespace) -> None:
     print(json.dumps(payload, indent=2))
 
 
+def _cmd_solana_threat_model(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.solana.artefacts import SOLANA_DIR
+    from audit_core.solana.threat_model import run_threat_model
+
+    program = args.program.resolve()
+    if not program.is_dir():
+        sys.exit(f"error: {program} is not a directory")
+
+    tm = run_threat_model(program, idl_path=args.idl)
+
+    output_dir = args.output_dir or (program / _DEFAULT_OUTPUT_DIR)
+    out_path = (output_dir / SOLANA_DIR / "threat-model.json").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(tm, indent=2))
+    print(json.dumps(tm, indent=2))
+
+
 def _cmd_solana_doctor(args: argparse.Namespace) -> None:
     import audit_core.solana.integrations  # noqa: F401  (registers ToolSpecs)
     from audit_core.solana.toolspec import doctor
@@ -237,6 +256,18 @@ def register(sub: argparse._SubParsersAction) -> None:
         help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
     )
     p_det.set_defaults(func=_cmd_solana_detect)
+
+    p_tm = sub.add_parser(
+        "solana-threat-model",
+        help="Build the p2 threat model (actors, trust boundaries, invariants) into threat-model.json",
+    )
+    p_tm.add_argument("program", type=Path, help="Path to the Solana program / workspace")
+    p_tm.add_argument("--idl", type=Path, default=None, help="Explicit Anchor IDL path")
+    p_tm.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_tm.set_defaults(func=_cmd_solana_threat_model)
 
     p_doc = sub.add_parser(
         "solana-doctor",
