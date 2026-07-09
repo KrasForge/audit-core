@@ -138,6 +138,7 @@ Rule categories: `oracle`
 | 4.7 | Oracle round completeness | Not checking `answeredInRound >= roundId` on `latestRoundData()` | ✅ | Value-flow `oracleRisks.roundCompletenessGaps`; boundary analysis `round completeness` |
 | 4.8 | Donation attack on price observation | Donating tokens to inflate `totalAssets` / deflate share price used as oracle by composing protocol | ✅ | `erc4626` category; `donation-attack` in boundary analysis |
 | 4.9 | Oracle min/max-answer floor | Chainlink aggregators clamp the reported price to `minAnswer`/`maxAnswer`; when a listed asset trades below the floor the feed keeps returning `minAnswer`, so collapsing collateral is valued far above its real worth (LUNA → Venus / Blizz) | ✅ | `oracle_guard_scan.py` (`oracle-guard-scan`); doc `oracle-validation.md`; review `4.17` |
+| 4.10 | Deprecated `latestAnswer()` / `latestRound()` | Reading price through the deprecated `latestAnswer()` / `latestRound()` API returns no round metadata (`updatedAt`, `answeredInRound`), so the staleness (4.2) and round-completeness (4.7) guards cannot be applied at all | ✅ | `oracle_guard_scan.py` (`oracle-scan`); review `4.17` |
 
 ### Detection Approach for Gaps
 
@@ -150,6 +151,8 @@ Rule categories: `oracle`
 **4.7 — Round completeness:** Pattern match `latestRoundData()` destructuring where `answeredInRound` is not compared against `roundId`. Simple Semgrep rule.
 
 **4.9 — Oracle min/max-answer floor:** `oracle_guard_scan.py` flags feed consumers that never compare the answer against the feed's `minAnswer` / `maxAnswer` bounds. Exploitable whenever a listed collateral can trade below `minAnswer` — the protocol reads the clamped floor instead of the true price.
+
+**4.10 — Deprecated `latestAnswer()`:** Flag `latestAnswer()` / `latestRound()` calls; they carry no `updatedAt` / `answeredInRound`, so neither staleness (4.2) nor round-completeness (4.7) can be checked. Recommend `latestRoundData()`.
 
 ---
 
