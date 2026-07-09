@@ -1,0 +1,365 @@
+"""Tests for the Phase 0 expansion — subphases 0.5–0.9.
+
+0.5 effort estimation, 0.6 deployment enumeration, 0.7 SBOM ingestion,
+0.8 rules of engagement, 0.9 client-intake readiness.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from audit_core.models import (
+    DeploymentSet,
+    EffortEstimate,
+    EngagementTerms,
+    Intake,
+    Sbom,
+)
+from audit_core.phases.p0_scoping.deployment_enumeration import (
+    detect_source_shapes,
+    enumerate_deployment_artifacts,
+    run_deployment_set,
+)
+from audit_core.phases.p0_scoping.effort_estimation import (
+    build_segments,
+    count_nsloc,
+    run_effort_estimate,
+)
+from audit_core.phases.p0_scoping.intake_readiness import (
+    build_questionnaire,
+    compute_readiness,
+    run_intake,
+)
+from audit_core.phases.p0_scoping.rules_of_engagement import (
+    compute_roe_gate,
+    run_engagement_terms,
+)
+from audit_core.phases.p0_scoping.sbom_ingestion import (
+    detect_compiler,
+    find_lockfiles,
+    parse_package_json,
+    parse_remappings,
+    parse_submodules,
+    run_sbom,
+)
+from audit_core.render import render
+
+
+def _write(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
+
+
+# ── models ──────────────────────────────────────────────────────────────────
+
+
+def test_new_model_defaults_and_to_dict() -> None:
+    for cls in (EffortEstimate, DeploymentSet, Sbom, EngagementTerms, Intake):
+        obj = cls()
+        d = obj.to_dict()
+        assert isinstance(d, dict)
+    assert EffortEstimate().baselineNslocPerDay == 500
+    assert EffortEstimate().coverageGate == "unknown"
+    assert EngagementTerms().roeGate == "fail"
+    assert Intake().documentationReadiness.gate == "fail"
+
+
+# ── 0.5 effort estimation ───────────────────────────────────────────────────
+
+
+def test_count_nsloc_excludes_comments_and_blanks(tmp_path: Path) -> None:
+    _write(tmp_path / "A.sol", """
+        // a comment
+        pragma solidity 0.8.20;
+
+        /* block
+           comment */
+        contract A { uint256 x; }
+    """)
+    assert count_nsloc([tmp_path / "A.sol"]) == 2  # pragma + contract line
+
+
+def test_effort_complexity_multiplier_and_tier(tmp_path: Path) -> None:
+    _write(tmp_path / "src" / "Math.sol",
+           "contract M { function f() external { uint256 y = mulDiv(a,b,c); } }")
+    scope = {"target": {"framework": "foundry"}, "inScope": ["src/Math.sol"]}
+    segs = build_segments(tmp_path, scope)
+    assert len(segs) == 1
+    assert "advanced-math" in segs[0].factors
+    assert segs[0].multiplier == 2.0
+    assert segs[0].complexityTier == "complex"
+
+
+def test_effort_assembly_and_zk_take_highest(tmp_path: Path) -> None:
+    _write(tmp_path / "src" / "Z.sol",
+           "contract Z { function v() external { verify_proof(); "
+           "assembly { mstore(0,1) } } }")
+    scope = {"inScope": ["src/Z.sol"]}
+    segs = build_segments(tmp_path, scope)
+    # ZK (×3.0) beats assembly (×2.0)
+    assert segs[0].multiplier == 3.0
+    assert segs[0].complexityTier == "very-complex"
+    assert "novel-crypto-zk" in segs[0].factors
+
+
+def test_effort_coverage_gate_pass(tmp_path: Path) -> None:
+    _write(tmp_path / "src" / "S.sol", "contract S { uint256 x; }")
+    scope = {
+        "inScope": ["src/S.sol"],
+        "engagement": {"startDate": "2026-07-01", "endDate": "2026-07-30"},
+    }
+    est = run_effort_estimate(tmp_path, scope)
+    assert est.windowDays == 29
+    assert est.coverageGate == "pass"
+    assert est.nslocSource == "pre-scan"
+
+
+def test_effort_coverage_gate_fail_emits_levers(tmp_path: Path) -> None:
+    # Large, complex code in a 1-day window → fail.
+    body = "\n".join(f"uint256 v{i} = mulDiv(a,b,c);" for i in range(600))
+    _write(tmp_path / "src" / "Big.sol",
+           f"contract Big {{ function f() external {{ {body} }} }}")
+    scope = {
+        "inScope": ["src/Big.sol"],
+        "engagement": {"startDate": "2026-07-01", "endDate": "2026-07-02"},
+    }
+    est = run_effort_estimate(tmp_path, scope)
+    assert est.coverageGate == "fail"
+    assert est.levers
+
+
+def test_effort_unknown_gate_without_window(tmp_path: Path) -> None:
+    _write(tmp_path / "src" / "S.sol", "contract S { uint256 x; }")
+    est = run_effort_estimate(tmp_path, {"inScope": ["src/S.sol"]})
+    assert est.coverageGate == "unknown"
+
+
+def test_effort_uses_fingerprint_nsloc_and_flags_divergence(tmp_path: Path) -> None:
+    _write(tmp_path / "src" / "S.sol", "contract S { uint256 x; }")
+    scope = {"inScope": ["src/S.sol"]}
+    fingerprint = {"scope": {"nsloc": 5000}}  # far above the 1-line pre-scan
+    est = run_effort_estimate(tmp_path, scope, fingerprint)
+    assert est.nslocSource == "fingerprint"
+    assert est.nslocTotal == 5000
+    assert any("diverges" in lever for lever in est.levers)
+
+
+# ── 0.7 SBOM ingestion ──────────────────────────────────────────────────────
+
+
+def test_find_lockfiles(tmp_path: Path) -> None:
+    _write(tmp_path / "package-lock.json", "{}")
+    _write(tmp_path / ".gitmodules", "")
+    found = find_lockfiles(tmp_path)
+    assert "package-lock.json" in found
+    assert ".gitmodules" in found
+
+
+def test_parse_remappings_flags_submodule(tmp_path: Path) -> None:
+    _write(tmp_path / "remappings.txt",
+           "@openzeppelin/=lib/openzeppelin-contracts/contracts/\n"
+           "# comment\n")
+    remaps = parse_remappings(tmp_path)
+    assert len(remaps) == 1
+    assert remaps[0].prefix == "@openzeppelin/"
+    assert remaps[0].resolvesToSubmodule is True
+
+
+def test_parse_package_json_detects_ranges(tmp_path: Path) -> None:
+    _write(tmp_path / "package.json",
+           '{"dependencies":{"a":"^5.0.0","b":"~1.2.3","c":"1.0.0"}}')
+    direct, unpinned = parse_package_json(tmp_path)
+    assert {d.name for d in direct} == {"a", "b", "c"}
+    reasons = {u.name: u.reason for u in unpinned}
+    assert reasons == {"a": "caret-range", "b": "tilde-range"}
+
+
+def test_parse_submodules_branch_is_unpinned(tmp_path: Path) -> None:
+    _write(tmp_path / ".gitmodules",
+           '[submodule "lib/oz"]\n\tpath = lib/oz\n\tbranch = master\n')
+    pins, unpinned = parse_submodules(tmp_path)
+    assert any(p.resolvedPath == "lib/oz" for p in pins)
+    assert any(u.reason == "branch-submodule" for u in unpinned)
+
+
+def test_detect_compiler_pinned_foundry(tmp_path: Path) -> None:
+    _write(tmp_path / "foundry.toml", '[profile.default]\nsolc = "0.8.24"\n')
+    version, pinned = detect_compiler(tmp_path)
+    assert version == "0.8.24"
+    assert pinned is True
+
+
+def test_detect_compiler_unpinned_pragma(tmp_path: Path) -> None:
+    _write(tmp_path / "src" / "A.sol", "pragma solidity ^0.8.0;\ncontract A {}")
+    version, pinned = detect_compiler(tmp_path)
+    assert pinned is False
+
+
+def test_sbom_no_lockfile_flagged(tmp_path: Path) -> None:
+    _write(tmp_path / "src" / "A.sol", "pragma solidity =0.8.24;\ncontract A {}")
+    sbom = run_sbom(tmp_path, {})
+    assert any(u.reason == "no-lockfile" for u in sbom.unpinned)
+
+
+def test_sbom_known_compiler_bug_matched(tmp_path: Path) -> None:
+    _write(tmp_path / "foundry.toml", '[profile.default]\nsolc = "0.8.20"\n')
+    _write(tmp_path / "package-lock.json", "{}")
+    sbom = run_sbom(tmp_path, {})
+    assert sbom.compiler == "0.8.20"
+    assert sbom.compilerKnownBugs
+    assert any(a.dependency == "solc" for a in sbom.advisoriesMatched)
+
+
+# ── 0.6 deployment enumeration ──────────────────────────────────────────────
+
+
+def test_detect_source_shapes_proxy_and_factory(tmp_path: Path) -> None:
+    _write(tmp_path / "src" / "Proxy.sol",
+           "contract P is UUPSUpgradeable { function _authorizeUpgrade(address) "
+           "internal {} }")
+    _write(tmp_path / "src" / "Factory.sol",
+           "contract F { event InstanceDeployed(address a); "
+           "function createVault() external { emit InstanceDeployed(address(0)); } }")
+    scope = {"inScope": ["src/Proxy.sol", "src/Factory.sol"]}
+    proxy_types, factories = detect_source_shapes(tmp_path, scope)
+    assert "uups" in proxy_types
+    assert factories
+    assert any("InstanceDeployed" in f.childEvent for f in factories)
+
+
+def test_enumerate_broadcast_artifacts(tmp_path: Path) -> None:
+    _write(tmp_path / "broadcast" / "Deploy.s.sol" / "1" / "run-latest.json",
+           '{"chain":1,"transactions":[{"contractName":"Vault",'
+           '"contractAddress":"0x1111111111111111111111111111111111111111"}]}')
+    insts = enumerate_deployment_artifacts(tmp_path)
+    assert len(insts) == 1
+    assert insts[0].label == "Vault"
+    assert insts[0].source == "broadcast"
+
+
+def test_deployment_set_offline_lists_unresolved(tmp_path: Path) -> None:
+    _write(tmp_path / "broadcast" / "D.s.sol" / "1" / "run-latest.json",
+           '{"chain":1,"transactions":[{"contractName":"V",'
+           '"contractAddress":"0x1111111111111111111111111111111111111111"}]}')
+    scope = {"chains": [{"name": "ethereum"}]}
+    dset = run_deployment_set(tmp_path, scope)  # no rpc → offline
+    assert dset.onchainProbed is False
+    assert dset.unresolved
+    # Broadcast chainId 1 groups under the canonical "ethereum" chain.
+    assert any(c.name == "ethereum" and c.instances for c in dset.chains)
+
+
+def test_deployment_set_scope_addresses_grouped(tmp_path: Path) -> None:
+    scope = {"chains": [{"name": "base", "addresses": {
+        "vault": "0x2222222222222222222222222222222222222222"}}]}
+    dset = run_deployment_set(tmp_path, scope)
+    base = next(c for c in dset.chains if c.name == "base")
+    assert any(i.source == "intake" for i in base.instances)
+
+
+# ── 0.8 rules of engagement ─────────────────────────────────────────────────
+
+
+def test_roe_gate_fails_when_unsigned() -> None:
+    gate, gaps = compute_roe_gate(EngagementTerms())
+    assert gate == "fail"
+    assert any("not signed" in g for g in gaps)
+
+
+def test_roe_gate_passes_when_captured() -> None:
+    terms = EngagementTerms(signedBeforeTechnicalWork=True)
+    terms.nda.signed = True
+    terms.disclosure.policy = "coordinated"
+    terms.disclosure.securityContact = "sec@acme.io"
+    gate, gaps = compute_roe_gate(terms)
+    assert gate == "pass"
+    assert gaps == []
+
+
+def test_roe_mainnet_writes_require_safe_harbor() -> None:
+    terms = EngagementTerms(signedBeforeTechnicalWork=True, escalationPath="signal")
+    terms.nda.signed = True
+    terms.disclosure.policy = "coordinated"
+    terms.disclosure.securityContact = "sec@acme.io"
+    terms.testing.mainnetWritesPermitted = True  # no safe harbor
+    gate, gaps = compute_roe_gate(terms)
+    assert gate == "fail"
+    assert any("safe harbor" in g for g in gaps)
+
+
+def test_run_engagement_terms_merges_input() -> None:
+    scope = {"engagement": {"client": "Acme"}}
+    terms_input = {
+        "signedBeforeTechnicalWork": True,
+        "nda": {"signed": True},
+        "disclosure": {"policy": "coordinated", "securityContact": "s@a.io"},
+    }
+    terms = run_engagement_terms(scope, terms_input)
+    assert terms.nda.signed is True
+    assert terms.disclosure.policy == "coordinated"
+    assert terms.roeGate == "pass"
+
+
+# ── 0.9 client intake ───────────────────────────────────────────────────────
+
+
+def test_build_questionnaire_seeds_from_scope() -> None:
+    scope = {
+        "target": {"commit": "abc123"},
+        "inScope": ["src/A.sol"],
+        "chains": [{"name": "ethereum"}],
+        "actors": [{"name": "admin", "trustLevel": "trusted"}],
+    }
+    q = build_questionnaire(scope)
+    assert q["commit"] == "abc123"
+    assert q["deploymentTargets"] == ["ethereum"]
+    assert "admin" in q["trustedActors"]
+
+
+def test_readiness_gate_blocks_on_missing_tests_and_terms(tmp_path: Path) -> None:
+    _write(tmp_path / "src" / "A.sol",
+           "/// @notice x\npragma solidity 0.8.20;\ncontract A {}")
+    scope = {"target": {"commit": "a" * 40}, "inScope": ["src/A.sol"]}
+    dr = compute_readiness(tmp_path, scope, terms=None)
+    assert dr.gate == "fail"
+    gaps = " ".join(dr.blockingGaps)
+    assert "runnable tests" in gaps
+    assert "signed terms" in gaps
+
+
+def test_readiness_gate_passes_when_ready(tmp_path: Path) -> None:
+    _write(tmp_path / "src" / "A.sol",
+           "/// @notice documented\npragma solidity 0.8.20;\ncontract A {}")
+    _write(tmp_path / "foundry.toml", "[profile.default]\n")
+    _write(tmp_path / "test" / "A.t.sol", "contract T {}")
+    _write(tmp_path / "script" / "D.s.sol", "contract D {}")
+    _write(tmp_path / "docs" / "spec.md", "# Spec")
+    scope = {"target": {"commit": "b" * 40}, "inScope": ["src/A.sol"]}
+    terms = {"signedBeforeTechnicalWork": True}
+    dr = compute_readiness(tmp_path, scope, terms)
+    assert dr.gate == "pass"
+    assert dr.blockingGaps == []
+
+
+def test_run_intake_fail_sets_note(tmp_path: Path) -> None:
+    _write(tmp_path / "src" / "A.sol", "contract A {}")
+    intake = run_intake(tmp_path, {"inScope": ["src/A.sol"]})
+    assert intake.documentationReadiness.gate == "fail"
+    assert "readiness gate FAIL" in intake.notes
+
+
+# ── renderers ───────────────────────────────────────────────────────────────
+
+
+def test_all_new_renderers_produce_markdown() -> None:
+    samples = {
+        "effort-estimate.json": EffortEstimate(nslocTotal=100).to_dict(),
+        "deployment-set.json": DeploymentSet().to_dict(),
+        "sbom.json": Sbom(compiler="0.8.24", compilerPinned=True).to_dict(),
+        "engagement-terms.json": EngagementTerms().to_dict(),
+        "intake.json": Intake().to_dict(),
+    }
+    for name, data in samples.items():
+        md = render(name, data)
+        assert md.startswith("#"), name
+        assert len(md) > 20, name

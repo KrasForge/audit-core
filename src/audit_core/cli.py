@@ -412,6 +412,101 @@ def _cmd_target_profile(args: argparse.Namespace) -> None:
     _emit(out_path, profile.to_dict(), markdown=getattr(args, "markdown", False))
 
 
+def _p0_dir(args: argparse.Namespace) -> tuple[Path, Path]:
+    """Resolve (repo, p0_scoping output dir) for Phase 0 subcommands."""
+    repo = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = args.output_dir or repo / DEFAULT_OUTPUT_DIR
+    return repo, output_dir.resolve() / "p0_scoping"
+
+
+def _p0_load(args: argparse.Namespace, explicit: Path | None,
+             filename: str, label: str) -> dict:
+    """Load a Phase 0 artefact from an explicit path, the p0 dir, or repo root."""
+    repo, p0 = _p0_dir(args)
+    return _load_json(explicit, p0 / filename, repo / filename, label)
+
+
+def _cmd_effort_estimate(args: argparse.Namespace) -> None:
+    from audit_core.phases.p0_scoping.effort_estimation import (
+        run_effort_estimate,
+    )
+
+    repo, p0 = _p0_dir(args)
+    scope = _p0_load(args, args.scope, "scope.json", "scope.json")
+    fingerprint = _load_json(
+        args.fingerprint,
+        p0.parent / "p1_fingerprinting" / "fingerprint.json",
+        None, "fingerprint.json") or None
+    est = run_effort_estimate(
+        repo, scope, fingerprint,
+        auditors=max(1, args.auditors), output_dir=p0)
+    out_path = p0 / "effort-estimate.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(out_path, est.to_dict(), markdown=getattr(args, "markdown", False))
+
+
+def _cmd_sbom(args: argparse.Namespace) -> None:
+    from audit_core.phases.p0_scoping.sbom_ingestion import run_sbom
+
+    repo, p0 = _p0_dir(args)
+    scope = _p0_load(args, args.scope, "scope.json", "scope.json")
+    provenance = _p0_load(args, args.provenance, "provenance.json",
+                          "provenance.json")
+    sbom = run_sbom(repo, scope, provenance, output_dir=p0)
+    out_path = p0 / "sbom.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(out_path, sbom.to_dict(), markdown=getattr(args, "markdown", False))
+
+
+def _cmd_deployment_set(args: argparse.Namespace) -> None:
+    from audit_core.phases.p0_scoping.deployment_enumeration import (
+        run_deployment_set,
+    )
+
+    repo, p0 = _p0_dir(args)
+    scope = _p0_load(args, args.scope, "scope.json", "scope.json")
+    intake = _p0_load(args, None, "intake.json", "intake.json")
+    dset = run_deployment_set(
+        repo, scope, intake, rpc=args.rpc or "", output_dir=p0)
+    out_path = p0 / "deployment-set.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(out_path, dset.to_dict(), markdown=getattr(args, "markdown", False))
+
+
+def _cmd_engagement_terms(args: argparse.Namespace) -> None:
+    from audit_core.phases.p0_scoping.rules_of_engagement import (
+        run_engagement_terms,
+    )
+
+    _, p0 = _p0_dir(args)
+    scope = _p0_load(args, args.scope, "scope.json", "scope.json")
+    terms_input = _load_json(args.input_file, Path("/nonexistent"), None,
+                             "engagement-terms input") if args.input_file else {}
+    effort = _p0_load(args, None, "effort-estimate.json", "effort-estimate.json")
+    intake = _p0_load(args, None, "intake.json", "intake.json")
+    terms = run_engagement_terms(
+        scope, terms_input or None, effort or None, intake or None,
+        output_dir=p0)
+    out_path = p0 / "engagement-terms.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(out_path, terms.to_dict(), markdown=getattr(args, "markdown", False))
+
+
+def _cmd_intake(args: argparse.Namespace) -> None:
+    from audit_core.phases.p0_scoping.intake_readiness import run_intake
+
+    repo, p0 = _p0_dir(args)
+    scope = _p0_load(args, args.scope, "scope.json", "scope.json")
+    terms = _p0_load(args, args.terms, "engagement-terms.json",
+                     "engagement-terms.json")
+    intake = run_intake(repo, scope, terms or None, output_dir=p0)
+    out_path = p0 / "intake.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(out_path, intake.to_dict(), markdown=getattr(args, "markdown", False))
+
+
 def _cmd_environment_setup(args: argparse.Namespace) -> None:
     from audit_core.phases.p1_fingerprinting.environment_setup import (
         run_environment_setup,
@@ -4471,6 +4566,97 @@ def main() -> None:
         help="Override auto-detected protocol type (e.g. vault, lending, bridge)",
     )
     p_tp.set_defaults(func=_cmd_target_profile)
+
+    # ── 0.5 effort-estimate ─────────────────────────────────────────────
+    p_ee = sub.add_parser(
+        "effort-estimate",
+        aliases=["ee"],
+        help="Phase 0.5 — nSLOC × complexity staffing model → effort-estimate.json",
+    )
+    p_ee.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ee.add_argument("--scope", type=Path, default=None)
+    p_ee.add_argument(
+        "--fingerprint", type=Path, default=None,
+        help="fingerprint.json (uses its authoritative nSLOC when present)",
+    )
+    p_ee.add_argument(
+        "--auditors", type=int, default=1,
+        help="Number of auditors the calendar estimate is divided across",
+    )
+    p_ee.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ee.set_defaults(func=_cmd_effort_estimate)
+
+    # ── 0.6 deployment-set ──────────────────────────────────────────────
+    p_ds = sub.add_parser(
+        "deployment-set",
+        aliases=["dset"],
+        help="Phase 0.6 — enumerate proxies/factories/instances → deployment-set.json",
+    )
+    p_ds.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ds.add_argument("--scope", type=Path, default=None)
+    p_ds.add_argument(
+        "--rpc", default=None,
+        help="RPC URL for on-chain probing (cast); offline if omitted",
+    )
+    p_ds.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ds.set_defaults(func=_cmd_deployment_set)
+
+    # ── 0.7 sbom ────────────────────────────────────────────────────────
+    p_sb = sub.add_parser(
+        "sbom",
+        aliases=["sb"],
+        help="Phase 0.7 — lockfile/remapping ingestion → sbom.json",
+    )
+    p_sb.add_argument("repo", type=Path, help="Path to the target repository")
+    p_sb.add_argument("--scope", type=Path, default=None)
+    p_sb.add_argument("--provenance", type=Path, default=None)
+    p_sb.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_sb.set_defaults(func=_cmd_sbom)
+
+    # ── 0.8 engagement-terms ────────────────────────────────────────────
+    p_et = sub.add_parser(
+        "engagement-terms",
+        aliases=["roe"],
+        help="Phase 0.8 — rules-of-engagement capture + RoE gate → engagement-terms.json",
+    )
+    p_et.add_argument("repo", type=Path, help="Path to the target repository")
+    p_et.add_argument("--scope", type=Path, default=None)
+    p_et.add_argument(
+        "--input", type=Path, default=None, dest="input_file",
+        help="JSON of captured RoE answers to merge into the scaffold",
+    )
+    p_et.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_et.set_defaults(func=_cmd_engagement_terms)
+
+    # ── 0.9 intake ──────────────────────────────────────────────────────
+    p_in = sub.add_parser(
+        "intake",
+        aliases=["ik"],
+        help="Phase 0.9 — kickoff questionnaire + readiness gate → intake.json",
+    )
+    p_in.add_argument("repo", type=Path, help="Path to the target repository")
+    p_in.add_argument("--scope", type=Path, default=None)
+    p_in.add_argument(
+        "--terms", type=Path, default=None,
+        help="engagement-terms.json (readiness gate blocks on unsigned terms)",
+    )
+    p_in.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_in.set_defaults(func=_cmd_intake)
 
     # ── 1.1 environment-setup ───────────────────────────────────────────
     p_env = sub.add_parser(
