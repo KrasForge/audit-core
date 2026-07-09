@@ -25,6 +25,7 @@ EVM phases and attached to the CLI with a single `register()` call.
 | `move-analyze <package>` | Run move-analyzer diagnostics. |
 | `move-prove <package> [--gen-specs]` | Generate Move Prover specs or run the prover. |
 | `move-fuzz <package> --chain aptos/sui` | Run the test harness; ingest failures. |
+| `move-threat-model <package>` | Build the p2 threat model into `threat-model.json`. |
 | `move-taxonomy` | List the vulnerability taxonomy. |
 
 Every tool-backed command accepts `--skip-tools` and degrades gracefully when a
@@ -38,6 +39,8 @@ Written under `<output>/move/`:
 - `fingerprint.json` - modules, function signatures, structs and abilities,
   Aptos resources and acquires edges, Sui objects and their ownership.
 - `findings.json` - detector findings with per-severity counts.
+- `threat-model.json` - p2 threat model: actors, trust boundaries, invariants,
+  and environment assumptions (see below).
 - Tool artefacts: `move-analyzer.json`, `prover.json`, `specs.spec.move`,
   `fuzz.json`.
 
@@ -82,6 +85,37 @@ Behind a `ToolSpec` visible to `move-doctor`:
 
 Findings from the detectors, the wrapped tools, the Prover, and the fuzz path
 all share one `Finding` shape and fold into the same triage flow.
+
+## Threat modeling (p2)
+
+`move-threat-model <package>` writes `threat-model.json`, the Move-native
+counterpart of the EVM p2 threat-modeling outputs. It is seeded from the same
+source scan as `fingerprint.json` (modules, functions, structs and abilities,
+resources / acquires edges, Sui objects and their ownership) and tied back to
+the taxonomy: every trust boundary and invariant carries a `category` id plus
+its default severity, so a reader walks straight from a boundary into the
+matching detector class.
+
+The artefact has four sections:
+
+- **actors** - the `signer` (authority proven by `&signer`), capability holders
+  (`AdminCap` / `TreasuryCap` / …), the module publisher / upgrade authority
+  (Aptos `code::publish` / Sui `UpgradeCap`), and Sui object owners. Each actor
+  lists the concrete powers found in the package.
+- **trustBoundaries** - `public(friend)` / `entry` exposure, Sui shared vs.
+  owned objects, one-time witnesses, and the module-publish / upgrade policy.
+  Each records what crosses it (`exposedVia`) and its taxonomy `category`.
+- **invariants** - resource conservation (no implicit copy / drop), acquires
+  correctness (Aptos), Coin/Balance value conservation, capability non-leak, and
+  Sui object ownership integrity. Each carries a stable `id`, a `category`, and
+  `evidence` pulled from the fingerprint.
+- **assumptions** - environment assumptions (trusted upgrade key, guarded global
+  storage, guarded shared objects, non-copyable capabilities) with the
+  consequence of each being broken.
+
+Chain detection routes the content (Aptos-only invariants like acquires
+correctness vs. Sui-only boundaries like one-time witnesses); `--chain`
+overrides it.
 
 ## Aptos vs. Sui
 
