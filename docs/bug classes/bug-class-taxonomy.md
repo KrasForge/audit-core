@@ -476,6 +476,30 @@ on-chain verifier half is reviewed in the Phase-4 crypto-primitives lane (4.19).
 
 ---
 
+## 17. Account Abstraction (ERC-4337)
+
+Canonical bug class IDs: `aa-paymaster-drain`, `aa-validation`
+
+Bugs specific to the ERC-4337 stack (smart accounts, paymasters, EntryPoint,
+bundlers, aggregators), already backed by the `aa-scan` detector
+(`erc4337-aa.md`). EIP-7702 delegated-EOA hazards are separate (`eip7702-scan`).
+
+| # | Bug Class | Description | Status | Pipeline Reference |
+|---|---|---|---|---|
+| 17.1 | Paymaster drain / unbounded sponsorship | A paymaster sponsors UserOps without limiting who or what it pays for, or misprices `postOp`, so an attacker drains its EntryPoint deposit | ✅ | `aa-scan` (`erc4337-aa.md`) — paymaster drain |
+| 17.2 | Missing EntryPoint / sender checks | `validateUserOp` / `validatePaymasterUserOp` / `postOp` / `execute` are not gated to the canonical EntryPoint, so anyone can call them directly | ✅ | `aa-scan` — missing EntryPoint checks |
+| 17.3 | Validation storage-access violation | `validateUserOp` touches storage/opcodes the bundler forbids (ERC-7562 rules), making the UserOp unbundleable or the account grief-DoS-able | ✅ | `aa-scan` — validation storage-access rules |
+| 17.4 | initCode / factory front-running | The counterfactual account address is squatted, or initCode deploys an attacker-controlled account before the user's first UserOp | ✅ | `aa-scan` — initCode front-running |
+| 17.5 | Aggregator trust | The account trusts a signature aggregator that is never validated, or aggregated-signature verification is missing/incorrect | ❌ | Manual / LLM — crypto-primitives lane (4.19) |
+
+### Detection Approach for Gaps
+
+**17.1–17.4 — `aa-scan`:** Flags a paymaster that sponsors without a spend/allowlist bound, account/paymaster entrypoints not gated to the EntryPoint, `validateUserOp` that violates bundler storage-access rules, and front-runnable factory/initCode paths.
+
+**17.5 — Aggregator trust:** Confirm the account only accepts an aggregator it validates and that aggregated-signature verification checks every UserOp in the batch. Auditor/LLM-driven in the 4.19 lane.
+
+---
+
 ## Impact Category ↔ Bug Class Cross-Reference
 
 One bug class can produce different impacts depending on context. This table shows the most common mappings used in Phase 7A severity prep.
