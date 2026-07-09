@@ -16,7 +16,7 @@ It wraps 30+ industry tools (Slither, Aderyn, Mythril, Semgrep, Foundry, Echidna
 
 - **119 CLI subcommands** covering the full audit lifecycle, each with a short alias
 - **111 MCP tools** exposing the same pipeline to LLM agents (Copilot, Claude, custom)
-- **Multi-framework** — EVM/Solidity plus pluggable ecosystem packs (Solana, Cairo, Move, CosmWasm, ink!, Soroban/Stellar, Arbitrum Stylus, Fuel/Sway), with framework-aware fingerprinting, visualization, and analysis
+- **Multi-framework** — EVM/Solidity plus pluggable ecosystem packs (Solana, Cairo, Move, CosmWasm, ink!, Soroban/Stellar, Arbitrum Stylus, Fuel/Sway, TON, Cardano/Aiken), with framework-aware fingerprinting, visualization, and analysis
 - **Graph analysis** — DOT and Mermaid parsers (call graphs, inheritance, sequence diagrams, flowcharts, classDiagrams), structural fact extraction, cross-referencing, trait hierarchy analysis
 - **Composability detection** — read-only reentrancy maps, hook/callback inventory, token compatibility matrix, approval exposure graphs, ERC compliance diffs (behavioral non-compliance beyond selector presence), reentrancy lock scope analysis (cross-function/cross-contract lock gaps, TSTORE bypass patterns)
 
@@ -58,9 +58,10 @@ audit-output/
 │                        coverage-analysis.json, visualizations.json
 ├── p4_manual_review/    review-prep.json, review-workspace.json, findings.json,
 │                        suspicious-sites.json, exploit-candidates.json,
-│                        untested-invariants.json, async-composition.json
+│                        untested-invariants.json, async-composition.json,
+│                        lifecycle-review.json, business-logic-review.json
 ├── p5_dynamic_analysis/ test-prep.json, test-workspace.json, test-results.json,
-│                        mutation-results.json, gas-dos.json
+│                        mutation-results.json, gas-dos.json, fork-testing.json
 ├── p6_exploit_development/ exploit-prep.json, exploit-validation.json,
 │                           validated-findings.json, exploit-chains.json
 ├── p7_severity_triage/  severity-prep.json, severity-calibration.json,

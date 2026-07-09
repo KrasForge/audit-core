@@ -1,0 +1,27 @@
+{
+  "protocol": "",
+  "framework": "",
+  "isAiken": false,
+  "compilerVersion": "",
+  "plutusVersion": "",
+  "validators": [],
+  "validatorCount": 0,
+  "handlerCount": 0,
+  "purposeCounts": {
+    "spend": 0,
+    "mint": 0,
+    "withdraw": 0,
+    "publish": 0,
+    "vote": 0
+  },
+  "libraryFunctionCount": 0,
+  "types": [],
+  "datumTypes": [],
+  "redeemerTypes": [],
+  "validatorModules": [],
+  "libraryModules": [],
+  "imports": [],
+  "importCount": 0,
+  "dependencies": [],
+  "notes": ""
+}

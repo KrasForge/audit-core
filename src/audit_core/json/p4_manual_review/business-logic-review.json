@@ -1,0 +1,16 @@
+{
+  "items": [
+    {
+      "id": "",
+      "spec": "",
+      "category": "",
+      "status": "enforced | unenforced | drift | unknown",
+      "enforcedAt": [],
+      "reviewerPrompt": "",
+      "severity": ""
+    }
+  ],
+  "invariantCount": 0,
+  "driftCount": 0,
+  "notes": ""
+}

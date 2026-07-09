@@ -16,6 +16,13 @@ The ordered automated sweep: scoping (0) → fingerprinting (1) → threat model
 sweep and triage. Each step is executed as a CLI subprocess, reusing that
 handler's existing wiring and isolating failures.
 
+Fingerprinting (1) also runs the offline composability/integration passes
+(`fork-delta`, `return-value-assumptions`, `token-compatibility-matrix`,
+`read-only-reentrancy`, `permit2-scan`, `integration-packs-scan`,
+`composability-scan`), and threat modeling (2) runs the extended analyses
+(`cross-chain-code-scan`, `config-interaction`, `assumption-liveness`,
+`state-machine-analysis`, `checklist`) once the threat model exists.
+
 ## Commands
 
 | Command | Purpose |

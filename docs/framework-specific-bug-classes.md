@@ -186,4 +186,6 @@ typed `DataKey` storage keys are the root of its specific classes. Taxonomy:
 | Soroban | 5 | require_auth, tiered TTL storage, DataKey |
 | Arbitrum Stylus | 4 | reentrancy off-by-default, Solidity interop, sol_storage! layout, #[payable] router |
 | Fuel / Sway | 4 | `#[storage]` attributes, native-asset `msg_asset_id`, predicate auth, forc build |
+| TON | 4 | message bounces, `recv_internal` sender, send-mode flags, external-message seqno replay |
+| Cardano / Aiken | 8 | eUTXO validators, datum/redeemer, value-preservation, double-satisfaction, mint policies |
 | rust_wasm | 0 | framework-agnostic (common core only) |

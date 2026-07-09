@@ -1787,6 +1787,36 @@ def _render_gas_dos(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_fork_testing(d: dict) -> str:
+    parts: list[str] = [_h1("Fork Testing")]
+    scenarios = d.get("scenarios", [])
+    bound = d.get("boundAddresses", [])
+    parts.append(
+        f"**Status:** {d.get('status', 'planned')} | "
+        f"**Chains:** {', '.join(d.get('chains', [])) or '—'} | "
+        f"**Scenarios:** {len(scenarios)} | **Bound addresses:** {len(bound)} | "
+        f"**RPC required:** {d.get('rpcRequired', True)}"
+    )
+    if scenarios:
+        parts.append(_h2(f"Fork scenarios ({len(scenarios)})"))
+        parts.append(_table(
+            ["ID", "Kind", "Target", "Description"],
+            [[s.get("id", ""), s.get("kind", ""), s.get("target", ""),
+              s.get("description", "")] for s in scenarios],
+        ))
+    if bound:
+        parts.append(_h2(f"Bound addresses ({len(bound)})"))
+        parts.append(_table(
+            ["Name", "Role", "Chain", "Address"],
+            [[b.get("name", ""), b.get("role", ""), b.get("chain", ""),
+              _code(b.get("address", ""))] for b in bound],
+        ))
+    if d.get("harnessScaffoldPath"):
+        parts.append(f"**Fork harness:** `{d['harnessScaffoldPath']}`")
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
 # ---------------------------------------------------------------------------
 # Phase 6
 # ---------------------------------------------------------------------------
@@ -2333,6 +2363,43 @@ def _render_async_composition(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_lifecycle_review(d: dict) -> str:
+    items = d.get("items", [])
+    parts: list[str] = [_h1("Lifecycle-State Review")]
+    parts.append(f"**States:** {d.get('stateCount', 0)} | **Review items:** {len(items)}")
+    if items:
+        parts.append(_table(
+            ["ID", "Sev", "State", "Hazard", "Enter", "Exit"],
+            [[i.get("id", ""), i.get("severity", ""), i.get("state", ""),
+              i.get("hazard", ""), ", ".join(i.get("entryFunctions", [])[:3]),
+              ", ".join(i.get("exitFunctions", [])[:3])] for i in items],
+        ))
+        parts.append(_h2("Reviewer prompts"))
+        for i in items:
+            parts.append(f"- **{i.get('id', '')}** — {i.get('reviewerPrompt', '')}")
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
+def _render_business_logic_review(d: dict) -> str:
+    items = d.get("items", [])
+    parts: list[str] = [_h1("Business-Logic / Spec-Conformance Review")]
+    parts.append(
+        f"**Invariants:** {d.get('invariantCount', 0)} | "
+        f"**Spec-drift gaps:** {d.get('driftCount', 0)} | "
+        f"**Review items:** {len(items)}"
+    )
+    if items:
+        parts.append(_table(
+            ["ID", "Sev", "Status", "Category", "Spec", "Enforced at"],
+            [[i.get("id", ""), i.get("severity", ""), i.get("status", ""),
+              i.get("category", ""), i.get("spec", "")[:60],
+              ", ".join(i.get("enforcedAt", [])[:3])] for i in items],
+        ))
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
 # ---------------------------------------------------------------------------
 # Composability detector renderers
 # ---------------------------------------------------------------------------
@@ -2752,6 +2819,8 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "review-prep.json": _render_review_prep,
     "review-workspace.json": _render_review_workspace,
     "async-composition.json": _render_async_composition,
+    "lifecycle-review.json": _render_lifecycle_review,
+    "business-logic-review.json": _render_business_logic_review,
     "findings.json": _render_findings,
     "suspicious-sites.json": _render_suspicious_sites,
     "exploit-candidates.json": _render_exploit_candidates,
@@ -2762,6 +2831,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "test-results.json": _render_test_results,
     "mutation-results.json": _render_mutation_results,
     "gas-dos.json": _render_gas_dos,
+    "fork-testing.json": _render_fork_testing,
     # Phase 6
     "exploit-prep.json": _render_exploit_prep,
     "exploit-validation.json": _render_exploit_validation,

@@ -355,4 +355,56 @@ pub fn forward(&mut self, to: AccountId) {
 }
 """,
     },
+    "weak-randomness": {
+        "bad": """
+#[ink(message)]
+pub fn pick_winner(&mut self, players: Vec<AccountId>) -> AccountId {
+    let seed = self.env().block_timestamp();
+    let index = (seed as usize) % players.len();
+    let winner = players[index];
+    winner
+}
+""",
+        "good": """
+#[ink(message)]
+pub fn pick_winner(&mut self, players: Vec<AccountId>, revealed_seed: u64) -> AccountId {
+    let fallback = self.env().block_timestamp();
+    let seed = if revealed_seed != 0 { revealed_seed } else { fallback };
+    // seed sourced via commit_reveal scheme when available
+    let index = (seed as usize) % players.len();
+    let winner = players[index];
+    winner
+}
+""",
+    },
+    "zero-address": {
+        "bad": """
+#[ink(message)]
+pub fn set_guardian(&mut self, new_guardian: AccountId) {
+    self.guardian = new_guardian;
+}
+""",
+        "good": """
+#[ink(message)]
+pub fn set_guardian(&mut self, new_guardian: AccountId) {
+    assert!(new_guardian != AccountId::from([0u8; 32]), "zero address");
+    self.guardian = new_guardian;
+}
+""",
+    },
+    "division-by-zero": {
+        "bad": """
+#[ink(message)]
+pub fn price_per_share(&self, total_value: Balance, total_shares: Balance) -> Balance {
+    total_value / total_shares
+}
+""",
+        "good": """
+#[ink(message)]
+pub fn price_per_share(&self, total_value: Balance, total_shares: Balance) -> Balance {
+    assert!(total_shares > 0, "no shares");
+    total_value / total_shares
+}
+""",
+    },
 }

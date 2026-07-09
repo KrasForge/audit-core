@@ -1,0 +1,24 @@
+{
+  "status": "planned | run",
+  "rpcRequired": true,
+  "toolInvoked": false,
+  "chains": [],
+  "boundAddresses": [
+    {
+      "name": "",
+      "address": "",
+      "chain": "",
+      "role": "oracle | router | token | proxy | impl | integration"
+    }
+  ],
+  "scenarios": [
+    {
+      "id": "",
+      "kind": "oracle-staleness | liquidation-at-real-price | integration-drift | proxy-upgrade",
+      "target": "",
+      "description": ""
+    }
+  ],
+  "harnessScaffoldPath": "",
+  "notes": ""
+}

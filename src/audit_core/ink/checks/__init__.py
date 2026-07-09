@@ -12,6 +12,7 @@ from audit_core.ink.checks import (  # noqa: F401
     allow_reentry,
     arithmetic_precision,
     caller_authorization,
+    division_by_zero,
     dos_griefing,
     emergency_pause,
     external_call_ordering,
@@ -29,6 +30,8 @@ from audit_core.ink.checks import (  # noqa: F401
     unchecked_call,
     upgrade_authority,
     vault_accounting,
+    weak_randomness,
+    zero_address,
 )
 from audit_core.ink.detectors import DetectorContext, all_detectors, run_all
 from audit_core.ink.findings import Finding

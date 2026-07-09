@@ -167,6 +167,41 @@ _CATEGORIES: tuple[Category, ...] = (
         "precondition check earlier in the function, so its amount is "
         "effectively unvalidated.",
     ),
+    Category(
+        "weak-randomness",
+        "Weak / manipulable randomness",
+        "high",
+        "A randomness-driven decision (winner/shuffle/lottery pick) is seeded "
+        "from a block-level value (height/timestamp) with no VRF/commit-reveal.",
+    ),
+    Category(
+        "precision-loss",
+        "Precision loss via truncating cast",
+        "medium",
+        "A narrowing 'as uN' cast truncates an amount-like value with no "
+        "checked try_from conversion or bounds check.",
+    ),
+    Category(
+        "storage-growth",
+        "Unbounded storage growth",
+        "medium",
+        "An exported method grows a StorageVec by one caller-controlled "
+        "element per call with no size cap.",
+    ),
+    Category(
+        "zero-address",
+        "Unvalidated identity assignment (zero-address)",
+        "high",
+        "A caller-supplied value is written into an owner/admin/beneficiary/"
+        "recipient/treasury/guardian storage slot with no zero-identity check.",
+    ),
+    Category(
+        "division-by-zero",
+        "Division by an unguarded amount-like value",
+        "medium",
+        "An amount-like division runs with no non-zero guard on the "
+        "denominator, so a degenerate (zero) value traps the call.",
+    ),
 )
 
 CATEGORIES: dict[str, Category] = {c.id: c for c in _CATEGORIES}

@@ -3441,6 +3441,35 @@ def _cmd_gas_dos_test(args: argparse.Namespace) -> None:
     )
 
 
+def _cmd_fork_test(args: argparse.Namespace) -> None:
+    from audit_core.phases.p5_dynamic_analysis.fork_testing import run_fork_testing
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p0 = output_dir / "p0_scoping"
+    p1 = output_dir / "p1_fingerprinting"
+    scope = _load_json(args.scope, p0 / "scope.json", repo / "scope.json", "scope.json")
+    dset = _load_json(
+        args.deployment_set, p0 / "deployment-set.json", None, "deployment-set.json",
+    )
+    vf = _load_json(args.value_flow, p1 / "value-flow.json", None, "value-flow.json")
+    result = run_fork_testing(
+        scope or None,
+        deployment_set=dset or None,
+        value_flow=vf or None,
+        output_dir=output_dir,
+        repo=repo,
+        skip_tools=args.skip_tools,
+        rpc_url=args.rpc_url or "",
+        block_number=args.fork_block,
+    )
+    p5_dir = output_dir / "p5_dynamic_analysis"
+    p5_dir.mkdir(parents=True, exist_ok=True)
+    _emit(p5_dir / "fork-testing.json", result, markdown=getattr(args, "markdown", False))
+
+
 def _cmd_test_results(args: argparse.Namespace) -> None:
     from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (
         run_manual_dynamic_analysis,
@@ -4045,6 +4074,48 @@ def _cmd_async_composition(args: argparse.Namespace) -> None:
     result = run_async_composition_review(atk or None, threat_model=tm or None)
 
     out_path = p4 / "async-composition.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(out_path, result, markdown=getattr(args, "markdown", False))
+
+
+def _cmd_lifecycle_review(args: argparse.Namespace) -> None:
+    from audit_core.phases.p4_manual_review.lifecycle_review import (
+        run_lifecycle_review,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p1 = output_dir / "p1_fingerprinting"
+    p4 = output_dir / "p4_manual_review"
+    atk = _load_json(
+        args.attack_surface, p1 / "attack-surface.json", None, "attack-surface.json",
+    )
+    result = run_lifecycle_review(atk or None)
+    out_path = p4 / "lifecycle-review.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(out_path, result, markdown=getattr(args, "markdown", False))
+
+
+def _cmd_business_logic_review(args: argparse.Namespace) -> None:
+    from audit_core.phases.p4_manual_review.business_logic_review import (
+        run_business_logic_review,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p1 = output_dir / "p1_fingerprinting"
+    p2 = output_dir / "p2_threat_modeling"
+    p4 = output_dir / "p4_manual_review"
+    inv = _load_json(
+        args.invariants, p2 / "invariants.json", None, "invariants.json",
+    )
+    recon = _load_json(args.recon, p1 / "recon.json", None, "recon.json")
+    result = run_business_logic_review(inv or None, recon=recon or None)
+    out_path = p4 / "business-logic-review.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(out_path, result, markdown=getattr(args, "markdown", False))
 
@@ -6464,6 +6535,35 @@ def main() -> None:
     )
     p_gdt.set_defaults(func=_cmd_gas_dos_test)
 
+    # ── 5.2 fork-test ────────────────────────────────────────────────
+    p_ft = sub.add_parser(
+        "fork-test",
+        aliases=["ft"],
+        help="Phase 5.2 — mainnet-fork test harness + scenarios → fork-testing.json",
+    )
+    p_ft.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ft.add_argument("--scope", type=Path, default=None)
+    p_ft.add_argument("--deployment-set", type=Path, default=None, dest="deployment_set")
+    p_ft.add_argument("--value-flow", type=Path, default=None, dest="value_flow")
+    p_ft.add_argument(
+        "--rpc-url", type=str, default=None, dest="rpc_url",
+        help="Fork RPC URL (recorded in the plan; the harness reads FORK_RPC_URL at runtime)",
+    )
+    p_ft.add_argument(
+        "--fork-block", type=int, default=0, dest="fork_block",
+        help="Fork block number (0 = latest)",
+    )
+    p_ft.add_argument(
+        "--skip-tools", action="store_true",
+        help="Do not invoke forge; emit the scenario plan + harness only",
+    )
+    p_ft.add_argument("--markdown", action="store_true", help="Also write a Markdown sibling")
+    p_ft.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ft.set_defaults(func=_cmd_fork_test)
+
     # ── 5B test-workspace ────────────────────────────────────────────
     p_tw = sub.add_parser(
         "test-workspace",
@@ -6825,6 +6925,38 @@ def main() -> None:
     )
     p_ac.set_defaults(func=_cmd_async_composition)
 
+    # ── 4.6 lifecycle-review ─────────────────────────────────────────
+    p_lcr = sub.add_parser(
+        "lifecycle-review",
+        aliases=["lcr"],
+        help="Phase 4.6 — lifecycle-state review lane → lifecycle-review.json",
+    )
+    p_lcr.add_argument("repo", type=Path, help="Path to the target repository")
+    p_lcr.add_argument("--attack-surface", type=Path, default=None, dest="attack_surface")
+    p_lcr.add_argument("--markdown", action="store_true", help="Also write a Markdown sibling")
+    p_lcr.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_lcr.set_defaults(func=_cmd_lifecycle_review)
+
+    # ── 4.15 business-logic-review ───────────────────────────────────
+    p_blr = sub.add_parser(
+        "business-logic-review",
+        aliases=["blr"],
+        help="Phase 4.15 — business-logic / spec-conformance review → "
+             "business-logic-review.json",
+    )
+    p_blr.add_argument("repo", type=Path, help="Path to the target repository")
+    p_blr.add_argument("--invariants", type=Path, default=None)
+    p_blr.add_argument("--recon", type=Path, default=None)
+    p_blr.add_argument("--markdown", action="store_true", help="Also write a Markdown sibling")
+    p_blr.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_blr.set_defaults(func=_cmd_business_logic_review)
+
     # ── 4C add-finding ───────────────────────────────────────────────
     p_af = sub.add_parser(
         "add-finding",
@@ -7124,6 +7256,16 @@ def main() -> None:
     from audit_core.sway.cli import register as _register_sway
 
     _register_sway(sub)
+
+    # ── TON pack (seamed) ────────────────────────────────────────────────
+    from audit_core.ton.cli import register as _register_ton
+
+    _register_ton(sub)
+
+    # ── Cardano / Aiken pack (seamed) ────────────────────────────────────
+    from audit_core.cardano.cli import register as _register_cardano
+
+    _register_cardano(sub)
 
     # Apply .audit-core.toml defaults across subcommands. Precedence is
     # CLI flag > config file > built-in default: argparse only falls back to a

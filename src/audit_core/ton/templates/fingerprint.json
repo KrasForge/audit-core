@@ -1,0 +1,17 @@
+{
+  "protocol": "",
+  "framework": "",
+  "isFunc": false,
+  "isTact": false,
+  "contracts": [],
+  "entryPoints": [],
+  "getMethods": [],
+  "functionCount": 0,
+  "messageOpcodes": [],
+  "upgradeable": false,
+  "projectMarkers": {
+    "blueprint": false,
+    "toncli": false
+  },
+  "notes": ""
+}

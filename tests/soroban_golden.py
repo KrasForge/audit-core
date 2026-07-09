@@ -562,4 +562,119 @@ impl Vault {
 }
 """,
     },
+    "weak-randomness": {
+        "bad": """
+use soroban_sdk::{contract, contractimpl, Address, Env, Vec};
+#[contract]
+pub struct Lottery;
+#[contractimpl]
+impl Lottery {
+    pub fn pick_winner(env: Env, players: Vec<Address>) -> Address {
+        let seed = env.ledger().timestamp();
+        let idx = (seed as u32) % players.len();
+        let winner = players.get(idx).unwrap();
+        winner
+    }
+}
+""",
+        "good": """
+use soroban_sdk::{contract, contractimpl, Address, Env, Vec};
+#[contract]
+pub struct Lottery;
+#[contractimpl]
+impl Lottery {
+    pub fn pick_winner(env: Env, players: Vec<Address>, commit_reveal_seed: u32) -> Address {
+        let seed = env.ledger().timestamp() as u32 ^ commit_reveal_seed;
+        let idx = seed % players.len();
+        let winner = players.get(idx).unwrap();
+        winner
+    }
+}
+""",
+    },
+    "precision-loss": {
+        "bad": """
+use soroban_sdk::{contract, contractimpl, Env};
+#[contract]
+pub struct Payout;
+#[contractimpl]
+impl Payout {
+    pub fn scale_down(env: Env, amount: i128) -> u64 {
+        let scaled = amount as u64;
+        scaled
+    }
+}
+""",
+        "good": """
+use soroban_sdk::{contract, contractimpl, Env};
+#[contract]
+pub struct Payout;
+#[contractimpl]
+impl Payout {
+    pub fn scale_down(env: Env, amount: i128) -> u64 {
+        let scaled: u64 = amount.try_into().expect("amount overflow");
+        scaled
+    }
+}
+""",
+    },
+    "storage-growth": {
+        "bad": """
+use soroban_sdk::{contract, contractimpl, Address, Env, Vec};
+#[contract]
+pub struct Waitlist;
+#[contractimpl]
+impl Waitlist {
+    pub fn join(env: Env, who: Address) {
+        let mut entries: Vec<Address> = env.storage().persistent()
+            .get(&DataKey::Entries).unwrap_or(Vec::new(&env));
+        entries.push_back(who);
+        env.storage().persistent().set(&DataKey::Entries, &entries);
+    }
+}
+""",
+        "good": """
+use soroban_sdk::{contract, contractimpl, Address, Env, Vec};
+#[contract]
+pub struct Waitlist;
+#[contractimpl]
+impl Waitlist {
+    pub fn join(env: Env, who: Address) {
+        let mut entries: Vec<Address> = env.storage().persistent()
+            .get(&DataKey::Entries).unwrap_or(Vec::new(&env));
+        if entries.len() >= 500 { panic!("waitlist full"); }
+        entries.push_back(who);
+        env.storage().persistent().set(&DataKey::Entries, &entries);
+    }
+}
+""",
+    },
+    "division-by-zero": {
+        "bad": """
+use soroban_sdk::{contract, contractimpl, Env};
+#[contract]
+pub struct Vault;
+#[contractimpl]
+impl Vault {
+    pub fn price_per_share(env: Env, total_assets: i128, total_shares: i128) -> i128 {
+        total_assets / total_shares
+    }
+}
+""",
+        "good": """
+use soroban_sdk::{contract, contractimpl, Env};
+#[contract]
+pub struct Vault;
+#[contractimpl]
+impl Vault {
+    pub fn price_per_share(env: Env, total_assets: i128, total_shares: i128) -> i128 {
+        if total_shares > 0 {
+            total_assets / total_shares
+        } else {
+            panic!("no shares");
+        }
+    }
+}
+""",
+    },
 }

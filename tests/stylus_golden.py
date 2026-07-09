@@ -646,4 +646,169 @@ impl Vault {
 }
 """,
     },
+    "weak-randomness": {
+        "bad": """
+use stylus_sdk::{prelude::*, block, alloy_primitives::Address};
+#[storage]
+#[entrypoint]
+pub struct Lottery {
+    players: StorageVec<StorageAddress>,
+}
+#[public]
+impl Lottery {
+    pub fn pick_winner(&mut self, players: Vec<Address>) -> Address {
+        let seed = block::timestamp();
+        let idx = (seed as usize) % players.len();
+        let winner = players[idx];
+        winner
+    }
+}
+""",
+        "good": """
+use stylus_sdk::{prelude::*, alloy_primitives::Address};
+#[storage]
+#[entrypoint]
+pub struct Lottery {
+    players: StorageVec<StorageAddress>,
+}
+#[public]
+impl Lottery {
+    pub fn pick_winner(&mut self, players: Vec<Address>, vrf_proof: Vec<u8>) -> Address {
+        let seed = self.verify_vrf(&vrf_proof);
+        let idx = (seed as usize) % players.len();
+        let winner = players[idx];
+        winner
+    }
+}
+""",
+    },
+    "precision-loss": {
+        "bad": """
+use stylus_sdk::prelude::*;
+#[storage]
+#[entrypoint]
+pub struct Vault {
+    balance: StorageU256,
+}
+#[public]
+impl Vault {
+    pub fn scale_down(&self, amount: u128) -> u64 {
+        amount as u64
+    }
+}
+""",
+        "good": """
+use stylus_sdk::prelude::*;
+#[storage]
+#[entrypoint]
+pub struct Vault {
+    balance: StorageU256,
+}
+#[public]
+impl Vault {
+    pub fn scale_down(&self, amount: u128) -> u64 {
+        u64::try_from(amount).expect("amount overflow")
+    }
+}
+""",
+    },
+    "storage-growth": {
+        "bad": """
+use stylus_sdk::{prelude::*, alloy_primitives::Address};
+#[storage]
+#[entrypoint]
+pub struct Registry {
+    entries: StorageVec<StorageAddress>,
+}
+#[public]
+impl Registry {
+    pub fn register(&mut self, entry: Address) {
+        self.entries.push(entry);
+    }
+}
+""",
+        "good": """
+use stylus_sdk::{prelude::*, alloy_primitives::Address};
+#[storage]
+#[entrypoint]
+pub struct Registry {
+    entries: StorageVec<StorageAddress>,
+}
+#[public]
+impl Registry {
+    pub fn register(&mut self, entry: Address) {
+        assert!(self.entries.len() < MAX_ENTRIES, "registry full");
+        self.entries.push(entry);
+    }
+}
+""",
+    },
+    "zero-address": {
+        "bad": """
+use stylus_sdk::{prelude::*, msg, alloy_primitives::Address};
+#[storage]
+#[entrypoint]
+pub struct Vault {
+    owner: StorageAddress,
+}
+#[public]
+impl Vault {
+    pub fn set_owner(&mut self, new_owner: Address) {
+        if msg::sender() != self.owner.get() {
+            panic!("not owner");
+        }
+        self.owner.set(new_owner);
+    }
+}
+""",
+        "good": """
+use stylus_sdk::{prelude::*, msg, alloy_primitives::Address};
+#[storage]
+#[entrypoint]
+pub struct Vault {
+    owner: StorageAddress,
+}
+#[public]
+impl Vault {
+    pub fn set_owner(&mut self, new_owner: Address) {
+        if msg::sender() != self.owner.get() {
+            panic!("not owner");
+        }
+        assert!(new_owner != Address::ZERO, "zero address");
+        self.owner.set(new_owner);
+    }
+}
+""",
+    },
+    "division-by-zero": {
+        "bad": """
+use stylus_sdk::{prelude::*, alloy_primitives::U256};
+#[storage]
+#[entrypoint]
+pub struct Vault {
+    total_shares: StorageU256,
+}
+#[public]
+impl Vault {
+    pub fn price_per_share(&self, total_value: U256, total_shares: U256) -> U256 {
+        total_value / total_shares
+    }
+}
+""",
+        "good": """
+use stylus_sdk::{prelude::*, alloy_primitives::U256};
+#[storage]
+#[entrypoint]
+pub struct Vault {
+    total_shares: StorageU256,
+}
+#[public]
+impl Vault {
+    pub fn price_per_share(&self, total_value: U256, total_shares: U256) -> U256 {
+        assert!(total_shares > U256::ZERO, "no shares");
+        total_value / total_shares
+    }
+}
+""",
+    },
 }

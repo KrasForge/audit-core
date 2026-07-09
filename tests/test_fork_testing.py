@@ -1,0 +1,138 @@
+"""Tests for the Phase 5.2 fork-testing pass."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+from audit_core.phases.p5_dynamic_analysis import fork_testing as ft
+from audit_core.phases.p5_dynamic_analysis.fork_testing import run_fork_testing
+from audit_core.render import render
+
+_SCOPE = {
+    "chains": [{
+        "name": "ethereum", "chainId": 1,
+        "addresses": {
+            "ChainlinkFeed": "0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419",
+            "UniswapRouter": "0x7a250d5630B4cF539739dF2C5dAcb4c659F2488D",
+            "USDC": "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
+        },
+    }],
+}
+_VALUE_FLOW = {"oracleRisks": [{"feed": "ETH/USD"}],
+               "accountingModel": "over-collateralized lending with liquidations"}
+
+
+def _no_forge(monkeypatch):
+    monkeypatch.setattr(ft.runner, "which", lambda name: False)
+
+
+def test_binds_addresses_with_roles(monkeypatch):
+    _no_forge(monkeypatch)
+    res = run_fork_testing(_SCOPE, value_flow=_VALUE_FLOW, skip_tools=True)
+    by_name = {b["name"]: b for b in res["boundAddresses"]}
+    assert by_name["ChainlinkFeed"]["role"] == "oracle"
+    assert by_name["UniswapRouter"]["role"] == "router"
+    assert by_name["USDC"]["role"] == "token"
+    assert res["chains"] == ["ethereum"]
+
+
+def test_scenarios_from_signals(monkeypatch):
+    _no_forge(monkeypatch)
+    res = run_fork_testing(_SCOPE, value_flow=_VALUE_FLOW, skip_tools=True)
+    kinds = {s["kind"] for s in res["scenarios"]}
+    assert "oracle-staleness" in kinds          # oracle role + oracleRisks
+    assert "liquidation-at-real-price" in kinds  # accountingModel mentions liquidations
+    assert "integration-drift" in kinds          # router/token integrations
+    assert all(s["id"].startswith("FT") for s in res["scenarios"])
+
+
+def test_harness_scaffold_written(tmp_path, monkeypatch):
+    _no_forge(monkeypatch)
+    out = tmp_path / "out"
+    res = run_fork_testing(_SCOPE, value_flow=_VALUE_FLOW, output_dir=out, skip_tools=True,
+                           block_number=19000000)
+    path = Path(res["harnessScaffoldPath"])
+    assert path.is_file()
+    code = path.read_text()
+    assert "createSelectFork" in code and "19000000" in code
+    assert "CHAINLINKFEED" in code
+
+
+def test_rpc_required_flag(monkeypatch):
+    _no_forge(monkeypatch)
+    assert run_fork_testing(_SCOPE, skip_tools=True)["rpcRequired"] is True
+    assert run_fork_testing(_SCOPE, skip_tools=True, rpc_url="http://rpc")["rpcRequired"] is False
+
+
+def test_no_addresses_still_derives_scenarios(monkeypatch):
+    _no_forge(monkeypatch)
+    res = run_fork_testing({"chains": []}, value_flow=_VALUE_FLOW, skip_tools=True)
+    assert res["boundAddresses"] == []
+    # liquidation scenario still comes from the value-flow signal.
+    assert any(s["kind"] == "liquidation-at-real-price" for s in res["scenarios"])
+    assert "value-flow" in res["notes"]
+
+
+def test_run_status_when_results_present(tmp_path, monkeypatch):
+    _no_forge(monkeypatch)
+    out = tmp_path / "out"
+    (out / "p5_dynamic_analysis").mkdir(parents=True)
+    (out / "p5_dynamic_analysis" / "fork-results.json").write_text("{}")
+    res = run_fork_testing(_SCOPE, value_flow=_VALUE_FLOW, output_dir=out, skip_tools=True)
+    assert res["status"] == "run"
+
+
+def test_skip_tools_never_invokes_forge(tmp_path, monkeypatch):
+    calls: list = []
+    monkeypatch.setattr(ft.runner, "which", lambda name: True)
+    monkeypatch.setattr(ft.runner, "run", lambda *a, **k: calls.append(a))
+    run_fork_testing(_SCOPE, value_flow=_VALUE_FLOW, repo=tmp_path, skip_tools=True)
+    assert calls == []
+
+
+def test_render_markdown(monkeypatch):
+    _no_forge(monkeypatch)
+    md = render("fork-testing.json", run_fork_testing(_SCOPE, value_flow=_VALUE_FLOW, skip_tools=True))
+    assert "# Fork Testing" in md
+    assert "Fork scenarios" in md
+
+
+def test_cli_fork_test(tmp_path, monkeypatch):
+    from audit_core.cli import main
+
+    out = tmp_path / "out"
+    (out / "p0_scoping").mkdir(parents=True)
+    (out / "p1_fingerprinting").mkdir(parents=True)
+    (out / "p0_scoping" / "scope.json").write_text(json.dumps(_SCOPE))
+    (out / "p1_fingerprinting" / "value-flow.json").write_text(json.dumps(_VALUE_FLOW))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setattr(ft.runner, "which", lambda name: False)
+    monkeypatch.setattr(
+        sys, "argv",
+        ["audit-core", "fork-test", str(repo), "--output-dir", str(out),
+         "--skip-tools", "--markdown"],
+    )
+    main()
+    artefact = out / "p5_dynamic_analysis" / "fork-testing.json"
+    assert artefact.is_file()
+    data = json.loads(artefact.read_text())
+    assert data["scenarios"]
+    assert (out / "p5_dynamic_analysis" / "fork-testing.md").is_file()
+
+
+def test_artefact_passes_validate(tmp_path, monkeypatch):
+    from audit_core.validate import validate_audit_output
+
+    _no_forge(monkeypatch)
+    out = tmp_path / "out"
+    p5 = out / "p5_dynamic_analysis"
+    p5.mkdir(parents=True)
+    res = run_fork_testing(_SCOPE, value_flow=_VALUE_FLOW, output_dir=out, skip_tools=True)
+    (p5 / "fork-testing.json").write_text(json.dumps(res, indent=2))
+    report = validate_audit_output(out)
+    bad = [i for i in report["issues"]
+           if i["artefact"].endswith("fork-testing.json") and i["severity"] == "error"]
+    assert bad == []

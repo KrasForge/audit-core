@@ -188,6 +188,10 @@ is registered with the `validate` engine like the other pack artefacts.
 | native-value-accounting | payable message ignores transferred_value() (unaccounted funds) |
 | mev-ordering | swap with no min-output/slippage bound or deadline |
 | governance-flashloan | voting power from spot balance rather than a snapshot/lock |
+| allow-reentry-flag | cross-contract call sets CallFlags::ALLOW_REENTRY |
+| weak-randomness | randomness-driven decision seeded from a manipulable block value |
+| zero-address | caller-supplied value assigned into a privileged slot with no zero-address check |
+| division-by-zero | amount-like division with no checked_div / non-zero guard |
 
 Findings from the detectors, cargo-audit, and the drink! run all share one
 `Finding` shape and fold into the same triage flow. Because ink! tooling is

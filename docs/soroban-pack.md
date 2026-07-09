@@ -130,6 +130,10 @@ the second brings the pack to parity with the common Rust-family detector core
 | mev-ordering | medium | Swap/trade with no minimum-output / slippage bound or deadline (sandwichable). |
 | governance-flashloan | high | Voting power read from a spot token balance rather than a snapshot / lock (flash-loan governance). |
 | native-value-accounting | high | Deposit-shaped custody entrypoint with no withdrawal path, so funds are trapped. |
+| weak-randomness | high | Randomness-driven decision seeded from ledger timestamp/sequence with no VRF / commit-reveal marker. |
+| precision-loss | medium | Truncating `as uN`/`as iN` cast on an amount-like `i128` value with no checked `try_from`/`try_into`. |
+| storage-growth | medium | Exported function appends one caller-controlled element to a persistent collection per call with no size cap. |
+| division-by-zero | medium | Amount-like division with no `checked_div` / non-zero guard in the enclosing function. |
 
 ## Detectors
 
@@ -159,6 +163,10 @@ regex match is guarded so a hit is a lead, not a verdict.
 | `soroban.mev-ordering` | mev-ordering | medium | A swap-shaped function (`swap`/`trade`/`exchange`) with no `min_out`/slippage bound or deadline. |
 | `soroban.governance-flashloan` | governance-flashloan | high | A vote-shaped function deriving power from a spot `.balance(&...)` read with no snapshot/lock. |
 | `soroban.native-value-accounting` | native-value-accounting | high | A deposit-shaped function that transfers tokens into the contract while it exposes no withdrawal path. |
+| `soroban.weak-randomness` | weak-randomness | high | A winner/shuffle/lottery-shaped function seeded from `env.ledger().timestamp()`/`.sequence()` with no VRF/commit-reveal marker. |
+| `soroban.precision-loss` | precision-loss | medium | A truncating `as uN`/`as iN` cast on an amount-like value with no checked `try_from`/`try_into`. |
+| `soroban.storage-growth` | storage-growth | medium | A `push_back`/`push_front` onto a persistent-backed collection with no `.len()`/`MAX_`/limit cap check. |
+| `soroban.division-by-zero` | division-by-zero | medium | Amount-like `/` division with no `checked_div`/non-zero guard anywhere in the function. |
 
 ## Exploit development (p6)
 

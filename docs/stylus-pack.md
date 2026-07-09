@@ -203,6 +203,11 @@ Stylus-specific.
 | unchecked-interop-call | flags a raw `call`/`delegate_call`/`RawCall` whose result is discarded (`let _ = ...`) |
 | storage-layout-collision | flags a `#[storage]`/`sol_storage!` struct combined with a manual upgrade/proxy signal |
 | msg-value-nonpayable | flags a method reading `msg::value()` that is not marked `#[payable]` |
+| weak-randomness | flags a randomness-driven decision seeded from a manipulable block value with no VRF/commit-reveal |
+| precision-loss | flags a truncating `as uN`/`as iN` cast on an amount-like value instead of a checked `try_from`/`try_into` |
+| storage-growth | flags an exported method that grows a persistent storage collection by one caller-controlled element per call with no size cap |
+| zero-address | flags a caller-supplied value assigned straight into an owner/admin/beneficiary/recipient/treasury/guardian storage slot with no zero/default-address check |
+| division-by-zero | flags amount-like division with no `checked_div`/non-zero guard in the enclosing function |
 
 ### Detector table
 
@@ -227,6 +232,11 @@ Stylus-specific.
 | `stylus.unchecked-interop-call` | unchecked-interop-call | medium | A `call`/`delegate_call`/`static_call`/`RawCall` result discarded via `let _ = ...`. |
 | `stylus.storage-layout-collision` | storage-layout-collision | medium | A `#[storage]`/`sol_storage!` struct combined with an upgrade/proxy signal (`upgrade_to`, `set_implementation`, `migrate`, ...) anywhere in the source. |
 | `stylus.msg-value-nonpayable` | msg-value-nonpayable | medium | A method reading `msg::value()` that carries no `#[payable]` attribute. |
+| `stylus.weak-randomness` | weak-randomness | high | A randomness-driven decision (winner/shuffle/lottery pick) derived from a manipulable block value (`block::timestamp()`/`block::number()`/blockhash) with no VRF/commit-reveal marker. |
+| `stylus.precision-loss` | precision-loss | medium | A truncating `as uN`/`as iN` cast on an amount-like value instead of a checked `try_from`/`try_into`. |
+| `stylus.storage-growth` | storage-growth | medium | An exported method grows a persistent storage collection (`self.field.push(...)`) by one caller-controlled element per call with no size cap. |
+| `stylus.zero-address` | zero-address | high | A caller-supplied value assigned straight into an owner/admin/beneficiary/recipient/treasury/guardian storage slot (`self.owner.set(...)`) with no zero/default-address check. |
+| `stylus.division-by-zero` | division-by-zero | medium | Amount-like division with no `checked_div`/non-zero guard anywhere in the enclosing function. |
 
 ## Formal verification — Kani (p5)
 

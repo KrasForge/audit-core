@@ -13,6 +13,7 @@ from __future__ import annotations
 from audit_core.soroban.checks import (  # noqa: F401
     _common,
     admin_access_control,
+    division_by_zero,
     dos_griefing,
     emergency_pause,
     governance_flashloan,
@@ -21,9 +22,11 @@ from audit_core.soroban.checks import (  # noqa: F401
     missing_require_auth,
     native_value_accounting,
     oracle_validation,
+    precision_loss,
     reentrancy,
     rounding_direction,
     signature_safety,
+    storage_growth,
     storage_ttl,
     temporary_storage,
     token_compatibility,
@@ -32,6 +35,7 @@ from audit_core.soroban.checks import (  # noqa: F401
     unsafe_storage_key,
     upgrade_authority,
     vault_shares,
+    weak_randomness,
 )
 from audit_core.soroban.detectors import DetectorContext, all_detectors, run_all
 from audit_core.soroban.findings import Finding
