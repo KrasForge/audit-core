@@ -31,6 +31,10 @@ class ChainProfile:
         sequencer_uptime: Whether the chain has a centralized sequencer whose
                           uptime is a documented assumption (L2 sequencer
                           feeds / grace periods).
+        parallel_execution: Whether the chain executes transactions in
+                          parallel (optimistic / deterministic parallelism),
+                          which changes tx-ordering / MEV and state-contention
+                          assumptions.  Defaults to ``False``.
         eips:             Notable supported EIPs (e.g. ``"push0"``,
                           ``"eip1153"``, ``"eip1559"``, ``"eip4844"``).
         explorer:         Block explorer base URL (optional).
@@ -44,6 +48,7 @@ class ChainProfile:
     stack: str
     gas_default: str
     sequencer_uptime: bool = False
+    parallel_execution: bool = False
     eips: frozenset[str] = frozenset()
     explorer: str = ""
     rpc: str = ""
@@ -193,6 +198,49 @@ CHAINS: dict[str, ChainProfile] = {
         gas_default="~0.5 gwei",
         explorer="https://zkevm.polygonscan.com",
         aliases=("zkevm",),
+    ),
+    # Parallel-execution, EVM-equivalent L1.  chain_id 143 is mainnet;
+    # 10143 is Monad testnet (see docs/chains.md).  Marked parallel_execution
+    # because optimistic parallel execution changes tx-ordering / MEV and
+    # state-contention assumptions relative to a serial-EVM L1.
+    "monad": ChainProfile(
+        name="monad",
+        chain_id=143,
+        l2=False,
+        stack="l1",
+        gas_default="~1 gwei",
+        parallel_execution=True,
+        eips=frozenset({"push0", "eip1153", "eip1559", "eip4844"}),
+        explorer="https://explorer.monad.xyz",
+        aliases=("monad-testnet",),
+    ),
+    # Real-time OP-stack L2.  chain_id 6342 is the MegaETH testnet;
+    # mainnet is TBD (see docs/chains.md).
+    "megaeth": ChainProfile(
+        name="megaeth",
+        chain_id=6342,
+        l2=True,
+        stack="op-stack",
+        gas_default="~0.001 gwei",
+        sequencer_uptime=True,
+        eips=frozenset({"push0", "eip1153", "eip1559", "eip4844"}),
+        explorer="https://megaexplorer.xyz",
+        aliases=("mega-eth", "megaeth-testnet"),
+    ),
+    # Ink Chain (Kraken) — OP-stack L2.  chain_id 57073 is mainnet; testnet
+    # Ink Sepolia is 763373 (see docs/chains.md).  NOTE: the registry is
+    # EVM-only, so the key "ink" here is the EVM L2 and is unrelated to the
+    # ink! Substrate language pack under ``src/audit_core/ink/``.
+    "ink": ChainProfile(
+        name="ink",
+        chain_id=57073,
+        l2=True,
+        stack="op-stack",
+        gas_default="~0.001 gwei",
+        sequencer_uptime=True,
+        eips=frozenset({"push0", "eip1559"}),
+        explorer="https://explorer.inkonchain.com",
+        aliases=("ink-chain", "inkchain"),
     ),
 }
 
