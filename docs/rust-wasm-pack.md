@@ -28,6 +28,7 @@ share the `audit-core` entry point.
 |---|---|
 | `rust-wasm-detect <program>` | Run the static detectors over the contract into `rust_wasm/findings.json`. |
 | `rust-wasm-threat-model <program>` | Build the p2 threat model into `rust_wasm/threat-model.json`. |
+| `rust-wasm-exploit-gen <program>` | Generate p6 exploit-PoC scaffolds from `findings.json` into `rust_wasm/exploit-prep.json` (+ Rust test stubs under `rust_wasm/exploits/`). |
 | `rust-wasm-taxonomy` | List the vulnerability taxonomy (`--json` for JSON). |
 
 `rust-wasm-detect` accepts `--output-dir` (default `<program>/audit-output`) and
@@ -64,6 +65,40 @@ the same stable category ids the detectors emit:
 - **`assumptions`** — environmental assumptions (release-build overflow checks,
   attacker-influenced host/env inputs, ungated exported entrypoints, re-entrant
   callbacks) with a best-effort `enforcedInCode` flag.
+
+## Exploit development (p6)
+
+`rust-wasm-exploit-gen <program>` runs `run_exploit_gen()`
+(`src/audit_core/rust_wasm/exploit.py`), the non-EVM analogue of the EVM phase 6
+automated exploit prep (`automated_exploit_prep.py`). It reads the pack
+`findings.json` and, for every finding, emits a **generic Rust integration-test
+stub** that instantiates the contract, exercises the vulnerable exported
+entrypoint, and asserts the exploit for the finding's taxonomy category — a
+missing caller check for `access-control`, an unchecked wrap for
+`arithmetic-overflow`, trapped funds for `native-value-accounting`, and so on.
+Every stub is a `#[test]` skeleton with `// TODO` fill-ins; it compiles and
+*fails* as shipped (via a placeholder `assert!(false, ...)`) so an unfilled PoC
+never reads as proven.
+
+The command writes:
+
+- `rust_wasm/exploit-prep.json` — the payload (`candidates`, severity `counts`,
+  `scaffoldsGenerated`, `exploitsDir`). Each candidate carries its `id`
+  (`EXP-NNN`), taxonomy `category`/`categoryTitle`/`severity`, the source
+  `detector`/`file`/`line`/`entrypoint`, the exploit `hypothesis`, the impact
+  `assertion`, and the `scaffoldPath`.
+- `rust_wasm/exploits/exploit_NNN_<category>.rs` — one runnable Rust
+  integration-test stub per finding. Drop them under the target crate's `tests/`
+  directory, wire the imports to the contract under test, and fill in the
+  `// TODO` markers to complete the proof of concept.
+
+Output goes under `<program>/audit-output` by default; override with
+`--output-dir` (the same directory `rust-wasm-detect` writes `findings.json`
+into, which is where `run_exploit_gen` reads it from when no findings list is
+passed). The artefact shape is defined by the blank template in
+`src/audit_core/rust_wasm/templates/exploit-prep.json` and scaffolded by
+`init_rust_wasm_output` (`artefacts.py`). Like the rest of the pack the
+generation is heuristic: the stubs are scaffolds, not working exploits.
 
 ## Taxonomy and detectors
 

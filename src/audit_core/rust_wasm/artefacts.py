@@ -17,7 +17,7 @@ from pathlib import Path
 RUST_WASM_DIR = "rust_wasm"
 
 # Artefact file names, in pipeline order.
-ARTEFACTS = ("findings.json", "threat-model.json")
+ARTEFACTS = ("findings.json", "threat-model.json", "exploit-prep.json")
 
 
 def templates_root() -> Path:
