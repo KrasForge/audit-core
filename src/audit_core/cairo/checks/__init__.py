@@ -28,6 +28,7 @@ from audit_core.cairo.checks import (  # noqa: F401
     signature_safety,
     storage_collision,
     token_compatibility,
+    unchecked_syscall,
     upgrade_authority,
     vault_share_accounting,
 )

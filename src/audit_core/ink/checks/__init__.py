@@ -9,6 +9,7 @@ from __future__ import annotations
 from audit_core.ink.checks import (  # noqa: F401
     _common,
     access_control,
+    allow_reentry,
     arithmetic_precision,
     caller_authorization,
     dos_griefing,

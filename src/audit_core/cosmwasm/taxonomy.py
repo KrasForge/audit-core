@@ -168,6 +168,14 @@ _CATEGORIES: tuple[Category, ...] = (
         "Voting power is read from a spot balance with no snapshot / height "
         "binding, enabling flash-loan voting.",
     ),
+    Category(
+        "unchecked-address",
+        "Unvalidated address (Addr::unchecked)",
+        "high",
+        "A user-supplied address is wrapped with Addr::unchecked instead of "
+        "deps.api.addr_validate, skipping bech32 validation / normalization so a "
+        "malformed or unnormalized address can be stored as an authority.",
+    ),
 )
 
 CATEGORIES: dict[str, Category] = {c.id: c for c in _CATEGORIES}

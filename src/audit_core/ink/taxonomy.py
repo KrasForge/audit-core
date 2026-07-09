@@ -155,6 +155,14 @@ _CATEGORIES: tuple[Category, ...] = (
         "Voting power read from a spot balance rather than a snapshot/lock is "
         "exploitable with a flash loan.",
     ),
+    Category(
+        "allow-reentry-flag",
+        "CallFlags::ALLOW_REENTRY enabled",
+        "high",
+        "A cross-contract call sets CallFlags::ALLOW_REENTRY / "
+        "set_allow_reentry(true), re-enabling reentrancy that ink! disables by "
+        "default and re-opening the contract to reentrant calls.",
+    ),
 )
 
 CATEGORIES: dict[str, Category] = {c.id: c for c in _CATEGORIES}

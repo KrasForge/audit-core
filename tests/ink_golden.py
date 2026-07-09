@@ -336,4 +336,23 @@ pub fn vote(&mut self, proposal: u32) {
 }
 """,
     },
+    "allow-reentry-flag": {
+        "bad": """
+#[ink(message)]
+pub fn forward(&mut self, to: AccountId) {
+    build_call::<DefaultEnvironment>()
+        .call(to)
+        .call_flags(CallFlags::ALLOW_REENTRY)
+        .invoke();
+}
+""",
+        "good": """
+#[ink(message)]
+pub fn forward(&mut self, to: AccountId) {
+    build_call::<DefaultEnvironment>()
+        .call(to)
+        .invoke();
+}
+""",
+    },
 }

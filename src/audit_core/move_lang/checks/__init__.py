@@ -21,6 +21,7 @@ from audit_core.move_lang.checks import (  # noqa: F401
     oracle,
     precision,
     public_entry,
+    randomness,
     reentrancy,
     resource_leak,
     rounding,

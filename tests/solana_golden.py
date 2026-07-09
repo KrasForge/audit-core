@@ -504,4 +504,27 @@ pub fn cast_vote(ctx: Context<CastVote>, choice: u8) -> Result<()> {
 }
 """,
     },
+    "unvalidated-remaining-accounts": {
+        "bad": """
+use anchor_lang::prelude::*;
+pub fn distribute(ctx: Context<Distribute>, amount: u64) -> Result<()> {
+    for acc in ctx.remaining_accounts.iter() {
+        let ix = system_instruction::transfer(ctx.accounts.vault.key, acc.key, amount);
+        invoke(&ix, &[ctx.accounts.vault.to_account_info(), acc.clone()])?;
+    }
+    Ok(())
+}
+""",
+        "good": """
+use anchor_lang::prelude::*;
+pub fn distribute(ctx: Context<Distribute>, amount: u64) -> Result<()> {
+    for acc in ctx.remaining_accounts.iter() {
+        require_keys_eq!(*acc.owner, spl_token::ID);
+        let ix = system_instruction::transfer(ctx.accounts.vault.key, acc.key, amount);
+        invoke(&ix, &[ctx.accounts.vault.to_account_info(), acc.clone()])?;
+    }
+    Ok(())
+}
+""",
+    },
 }

@@ -204,6 +204,14 @@ _CATEGORIES: tuple[Category, ...] = (
         "Voting power is read from a spot token balance rather than a snapshot "
         "or locked stake, making it flash-loanable.",
     ),
+    Category(
+        "unvalidated-remaining-accounts",
+        "Unvalidated remaining_accounts",
+        "high",
+        "remaining_accounts are supplied outside #[derive(Accounts)] and get no "
+        "owner/key/constraint checks; iterating them into a CPI or transfer "
+        "without validation lets an attacker inject arbitrary accounts.",
+    ),
 )
 
 CATEGORIES: dict[str, Category] = {c.id: c for c in _CATEGORIES}

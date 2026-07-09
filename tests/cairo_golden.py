@@ -351,4 +351,18 @@ fn cast_vote(ref self: ContractState, proposal: u32, support: bool) {
 }
 """,
     },
+    "unchecked-syscall-result": {
+        "bad": """
+fn forward(ref self: ContractState, target: ContractAddress, selector: felt252, data: Span<felt252>) {
+    let _ = call_contract_syscall(target, selector, data);
+    self.forwarded.write(true);
+}
+""",
+        "good": """
+fn forward(ref self: ContractState, target: ContractAddress, selector: felt252, data: Span<felt252>) {
+    call_contract_syscall(target, selector, data).unwrap_syscall();
+    self.forwarded.write(true);
+}
+""",
+    },
 }
