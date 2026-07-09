@@ -28,10 +28,43 @@ EVM phases and attached to the CLI with a single `register()` call.
 | `move-threat-model <package>` | Build the p2 threat model into `threat-model.json`. |
 | `move-prover <package>` | p5 formal layer: invariant-driven Move Prover specs into `move-prover.json` (see below). |
 | `move-exploit-gen <package>` | Turn `findings.json` into Move exploit-PoC scaffolds and `exploit-prep.json`. |
+| `move-run <package>` | One-command pipeline that chains the phases below (see below). |
 | `move-taxonomy` | List the vulnerability taxonomy. |
 
 Every tool-backed command accepts `--skip-tools` and degrades gracefully when a
 binary is absent.
+
+## One-command run (`move-run`)
+
+`move-run <package>` drives the whole pack end-to-end in one invocation, so you
+do not have to run each phase command by hand:
+
+```
+audit-core move-run <package> [--chain aptos/sui] [--output-dir DIR] [--skip-tools] [--bridge]
+```
+
+It runs, in order:
+
+1. `init` - scaffold the `move/` output tree.
+2. `fingerprint` - write `fingerprint.json`.
+3. `threat-model` - write `threat-model.json`.
+4. `detect` - write `findings.json`.
+5. `exploit-gen` - write `exploit-prep.json` (reads `findings.json`).
+6. `move-prover` - the p5 formal layer, reusing the `threat-model.json`
+   invariants, into `move-prover.json`.
+7. `bridge` (only with `--bridge`) - fold `findings.json` into
+   `validated-findings.json` via the shared `pack_bridge`, so pack findings flow
+   into the reused p7→p10 engine pipeline.
+
+Each step is isolated: a failing step is logged to stderr and the run continues,
+so one missing tool never aborts the pipeline. External toolchains are skipped by
+default (`--skip-tools` is on for `move-run`, and the prover degrades gracefully
+when its binary is absent).
+
+All artefacts are written under `<output-dir>/move/` (default
+`<package>/audit-output/move/`). A `run-summary.json` is written and printed with
+the steps completed/failed, the artefacts on disk, finding counts by severity,
+and which pack tools are available on PATH.
 
 ## Artefacts
 

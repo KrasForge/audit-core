@@ -106,6 +106,133 @@ def _cmd_rust_wasm_kani(args: argparse.Namespace) -> None:
     print(json.dumps(payload, indent=2))
 
 
+def _cmd_rust_wasm_run(args: argparse.Namespace) -> None:
+    """One-command pipeline: init → threat-model → detect → exploit-gen → kani.
+
+    Each step is isolated in its own try/except so a failure is logged and the
+    pipeline continues. All artefacts land under ``<output_dir>/rust_wasm/``.
+    rust_wasm has no fingerprint command, so the pipeline runs the detector
+    source scan (``run_findings``) in place of a fingerprint step.
+    """
+    import sys
+
+    program = args.program.resolve()
+    if not program.is_dir():
+        sys.exit(f"error: {program} is not a directory")
+
+    output_dir = (args.output_dir or (program / _DEFAULT_OUTPUT_DIR)).resolve()
+    pack_out = (output_dir / RUST_WASM_DIR).resolve()
+    skip_tools = bool(getattr(args, "skip_tools", True))
+
+    written: list[str] = []
+    errors: list[str] = []
+
+    def _step(name: str) -> None:
+        print(f"[rust-wasm-run] {name}", file=sys.stderr)
+
+    def _write(name: str, payload: object) -> None:
+        out_path = pack_out / name
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(payload, indent=2))
+        written.append(name)
+
+    # 1. init — scaffold blank artefact templates into the output tree.
+    try:
+        _step("init")
+        from audit_core.rust_wasm.artefacts import init_rust_wasm_output
+
+        init_rust_wasm_output(output_dir)
+    except Exception as exc:  # noqa: BLE001 — log and continue
+        errors.append(f"init: {exc}")
+        print(f"[rust-wasm-run] init failed: {exc}", file=sys.stderr)
+
+    # 2. threat-model (p2)
+    invariants: list[dict] = []
+    try:
+        _step("threat-model")
+        from audit_core.rust_wasm.threat_model import run_threat_model
+
+        tm_payload = run_threat_model(program)
+        invariants = tm_payload.get("invariants", [])
+        _write("threat-model.json", tm_payload)
+    except Exception as exc:  # noqa: BLE001 — log and continue
+        errors.append(f"threat-model: {exc}")
+        print(f"[rust-wasm-run] threat-model failed: {exc}", file=sys.stderr)
+
+    # 3. detect (findings source scan)
+    findings_payload: dict = {}
+    try:
+        _step("detect")
+        from audit_core.rust_wasm.checks import run_findings
+        from audit_core.rust_wasm.detectors import DetectorContext
+        from audit_core.rust_wasm.source import load_program
+
+        sources = load_program(program)
+        ctx = DetectorContext.from_sources(
+            program, [(sf.path, sf.text) for sf in sources]
+        )
+        findings_payload = run_findings(ctx)
+        _write("findings.json", findings_payload)
+    except Exception as exc:  # noqa: BLE001 — log and continue
+        errors.append(f"detect: {exc}")
+        print(f"[rust-wasm-run] detect failed: {exc}", file=sys.stderr)
+
+    # 4. exploit-gen (p6)
+    try:
+        _step("exploit-gen")
+        from audit_core.rust_wasm.exploit import run_exploit_gen
+
+        exp_payload = run_exploit_gen(program, output_dir=output_dir)
+        _write("exploit-prep.json", exp_payload)
+    except Exception as exc:  # noqa: BLE001 — log and continue
+        errors.append(f"exploit-gen: {exc}")
+        print(f"[rust-wasm-run] exploit-gen failed: {exc}", file=sys.stderr)
+
+    # 5. kani prover (p5) — skipped by default for a fast one-command run.
+    tools_available = False
+    try:
+        _step("rust-wasm-kani")
+        from audit_core.rust_wasm.kani import run_kani
+
+        kani_payload = run_kani(
+            program,
+            invariants=invariants,
+            output_dir=output_dir,
+            skip_tools=skip_tools,
+            pack=RUST_WASM_DIR,
+        )
+        tools_available = bool(kani_payload.get("available", False))
+        if (pack_out / "kani.json").is_file():
+            written.append("kani.json")
+    except Exception as exc:  # noqa: BLE001 — log and continue
+        errors.append(f"rust-wasm-kani: {exc}")
+        print(f"[rust-wasm-run] rust-wasm-kani failed: {exc}", file=sys.stderr)
+
+    # 6. bridge findings into the engine's validated-findings shape (p7 seam).
+    try:
+        _step("bridge")
+        from audit_core.pack_bridge import bridge_findings
+
+        bridged = bridge_findings(findings_payload, pack=RUST_WASM_DIR)
+        _write("validated-findings.json", bridged)
+    except Exception as exc:  # noqa: BLE001 — log and continue
+        errors.append(f"bridge: {exc}")
+        print(f"[rust-wasm-run] bridge failed: {exc}", file=sys.stderr)
+
+    counts = findings_payload.get("counts", {}) if isinstance(findings_payload, dict) else {}
+    summary = {
+        "pack": RUST_WASM_DIR,
+        "program": str(program),
+        "outputDir": str(pack_out),
+        "artefacts": sorted(set(written)),
+        "findingCounts": counts,
+        "toolsAvailable": {"kani": tools_available},
+        "errors": errors,
+    }
+    _write("run-summary.json", summary)
+    print(json.dumps(summary, indent=2))
+
+
 def _cmd_rust_wasm_taxonomy(args: argparse.Namespace) -> None:
     from audit_core.rust_wasm.taxonomy import CATEGORIES, ids
 
@@ -183,6 +310,26 @@ def register(sub: argparse._SubParsersAction) -> None:
         help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
     )
     p_kani.set_defaults(func=_cmd_rust_wasm_kani)
+
+    p_run = sub.add_parser(
+        "rust-wasm-run",
+        help=(
+            "One-command pipeline: init → threat-model → detect → exploit-gen → "
+            "kani → bridge, writing all artefacts under rust_wasm/"
+        ),
+    )
+    p_run.add_argument(
+        "program", type=Path, help="Path to the Rust/Wasm contract or workspace"
+    )
+    p_run.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_run.add_argument(
+        "--skip-tools", dest="skip_tools", action="store_true", default=True,
+        help="Skip invoking cargo kani (default: skipped for a fast run)",
+    )
+    p_run.set_defaults(func=_cmd_rust_wasm_run)
 
     p_tax = sub.add_parser(
         "rust-wasm-taxonomy",

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections.abc import Callable
 from pathlib import Path
 
 _DEFAULT_OUTPUT_DIR = "audit-output"
@@ -232,6 +233,146 @@ def _cmd_move_exploit_gen(args: argparse.Namespace) -> None:
     print(json.dumps(result, indent=2))
 
 
+def _cmd_move_run(args: argparse.Namespace) -> None:
+    """One-command pipeline: init → fingerprint → threat-model → detect →
+    exploit-gen → move-prover (p5) → optional findings bridge.
+
+    Every step is isolated in try/except so a single tool/step failure logs and
+    the pipeline continues; a run summary is printed at the end.
+    """
+    import sys
+
+    from audit_core.move_lang.artefacts import MOVE_DIR, init_move_output
+    from audit_core.move_lang.exploit import run_exploit_gen
+    from audit_core.move_lang.fingerprint import run_fingerprint
+    from audit_core.move_lang.prover import run_prover
+    from audit_core.move_lang.threat_model import run_threat_model
+
+    package = args.package.resolve()
+    if not package.is_dir():
+        sys.exit(f"error: {package} is not a directory")
+
+    chain = args.chain
+    skip_tools = args.skip_tools
+    output_dir = args.output_dir or (package / _DEFAULT_OUTPUT_DIR)
+    move_out = (output_dir / MOVE_DIR).resolve()
+
+    completed: list[str] = []
+    failed: list[str] = []
+
+    def _step(name: str, fn: Callable[[], None]) -> None:
+        try:
+            fn()
+            completed.append(name)
+        except Exception as exc:  # noqa: BLE001 - one failing step must not abort the run
+            failed.append(name)
+            print(f"[move-run] step '{name}' failed: {exc}", file=sys.stderr)
+
+    def _init() -> None:
+        init_move_output(output_dir, force=True)
+
+    def _fingerprint() -> None:
+        fp = run_fingerprint(package)
+        (move_out / "fingerprint.json").write_text(json.dumps(fp, indent=2))
+
+    def _threat_model() -> None:
+        tm = run_threat_model(package, chain=chain)
+        (move_out / "threat-model.json").write_text(json.dumps(tm, indent=2))
+
+    def _detect() -> None:
+        from audit_core.move_lang.checks import run_findings
+        from audit_core.move_lang.detectors import DetectorContext
+        from audit_core.move_lang.source import detect_chain, load_package
+
+        sources = load_package(package)
+        resolved = chain or detect_chain(sources)
+        ctx = DetectorContext.from_sources(
+            package, [(sf.path, sf.text) for sf in sources], resolved
+        )
+        payload = run_findings(ctx)
+        (move_out / "findings.json").write_text(json.dumps(payload, indent=2))
+
+    def _exploit_gen() -> None:
+        result = run_exploit_gen(
+            package, findings=None, output_dir=move_out, chain=chain
+        )
+        (move_out / "exploit-prep.json").write_text(json.dumps(result, indent=2))
+
+    def _prover() -> None:
+        invariants = None
+        tm_path = move_out / "threat-model.json"
+        if tm_path.is_file():
+            try:
+                loaded = json.loads(tm_path.read_text()).get("invariants")
+                if isinstance(loaded, list):
+                    invariants = loaded
+            except (OSError, ValueError):
+                invariants = None
+        if invariants is None:
+            invariants = run_threat_model(package, chain=chain).get("invariants", [])
+        result = run_prover(
+            package, invariants=invariants, output_dir=move_out,
+            skip_tools=skip_tools,
+        )
+        (move_out / "move-prover.json").write_text(json.dumps(result, indent=2))
+
+    def _bridge() -> None:
+        from audit_core.pack_bridge import bridge_findings
+
+        findings_path = move_out / "findings.json"
+        if not findings_path.is_file():
+            return
+        payload = json.loads(findings_path.read_text())
+        bridged = bridge_findings(payload, pack="move")
+        (move_out / "validated-findings.json").write_text(json.dumps(bridged, indent=2))
+
+    move_out.mkdir(parents=True, exist_ok=True)
+    _step("init", _init)
+    _step("fingerprint", _fingerprint)
+    _step("threat-model", _threat_model)
+    _step("detect", _detect)
+    _step("exploit-gen", _exploit_gen)
+    _step("move-prover", _prover)
+    if args.bridge:
+        _step("bridge", _bridge)
+
+    # ── summary ────────────────────────────────────────────────────────────
+    counts = {"high": 0, "medium": 0, "low": 0, "info": 0}
+    findings_path = move_out / "findings.json"
+    if findings_path.is_file():
+        try:
+            fc = json.loads(findings_path.read_text()).get("counts")
+            if isinstance(fc, dict):
+                counts = {k: int(fc.get(k, 0)) for k in counts}
+        except (OSError, ValueError):
+            pass
+
+    tools_available: list[str] = []
+    try:
+        import audit_core.move_lang.integrations  # noqa: F401  (registers ToolSpecs)
+        from audit_core.move_lang.toolspec import doctor
+
+        tools_available = [t["name"] for t in doctor() if t.get("available")]
+    except Exception as exc:  # noqa: BLE001 - summary must never crash the run
+        print(f"[move-run] tool probe failed: {exc}", file=sys.stderr)
+
+    artefacts_written = sorted(
+        p.name for p in move_out.glob("*.json") if p.is_file()
+    )
+
+    summary = {
+        "package": str(package),
+        "outputDir": str(move_out),
+        "stepsCompleted": completed,
+        "stepsFailed": failed,
+        "artefacts": artefacts_written,
+        "findingCounts": counts,
+        "toolsAvailable": tools_available,
+    }
+    (move_out / "run-summary.json").write_text(json.dumps(summary, indent=2))
+    print(json.dumps(summary, indent=2))
+
+
 def _cmd_move_taxonomy(args: argparse.Namespace) -> None:
     from audit_core.move_lang.taxonomy import CATEGORIES, ids
 
@@ -384,6 +525,27 @@ def register(sub: argparse._SubParsersAction) -> None:
         help=f"Audit output directory (default: <package>/{_DEFAULT_OUTPUT_DIR})",
     )
     p_exp.set_defaults(func=_cmd_move_exploit_gen)
+
+    p_run = sub.add_parser(
+        "move-run",
+        help="One-command Move pipeline: init → fingerprint → threat-model → "
+        "detect → exploit-gen → move-prover (+ optional findings bridge)",
+    )
+    p_run.add_argument("package", type=Path, help="Path to the Move package")
+    p_run.add_argument("--chain", default=None, help="Force target chain (aptos/sui)")
+    p_run.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <package>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_run.add_argument(
+        "--skip-tools", action="store_true",
+        help="Do not invoke external toolchains (e.g. the Move prover binary)",
+    )
+    p_run.add_argument(
+        "--bridge", action="store_true",
+        help="Also fold findings.json into validated-findings.json via pack_bridge",
+    )
+    p_run.set_defaults(func=_cmd_move_run, skip_tools=True)
 
     p_tax = sub.add_parser(
         "move-taxonomy",

@@ -30,10 +30,45 @@ overflow analysis, crate fingerprinting) with the Solana and CosmWasm packs.
 | `ink-drink <contract>` | Run the drink! tests; ingest violations into `drink.json`. |
 | `ink-threat-model <contract>` | Build the p2 threat model (actors, trust boundaries, invariants, assumptions) into `threat-model.json`. |
 | `ink-exploit-gen <contract>` | Scaffold p6 exploit PoC `#[ink::test]` stubs from `findings.json` into `exploit-prep.json`. |
+| `ink-run <contract>` | Run the whole pipeline (fingerprint -> threat-model -> detect -> exploit-gen -> Kani prover -> bridge) with one command. |
 | `ink-taxonomy` | List the vulnerability taxonomy. |
 
 Every tool-backed command accepts `--skip-tools` and degrades gracefully when a
 binary is absent.
+
+## One-command run (`ink-run`)
+
+`ink-run <contract>` drives the full ink! pack pipeline end to end and writes
+every artefact under `<output>/ink/`, so a single invocation produces the same
+tree the individual subcommands would:
+
+```
+ink-run <contract> [--metadata <path>] [--output-dir <dir>] [--skip-tools] [--no-bridge]
+```
+
+It runs these stages in order, reusing the exact functions behind the standalone
+subcommands:
+
+1. **init** - scaffold the `ink/` output tree (`init_ink_output`).
+2. **fingerprint** - `run_fingerprint` -> `fingerprint.json`.
+3. **threat-model** - `run_threat_model` -> `threat-model.json`.
+4. **detect** - `run_findings` -> `findings.json`.
+5. **exploit-gen** - `run_exploit_gen` -> `exploit-prep.json` (+ `exploits/` stubs).
+6. **Kani prover** - `run_kani`, seeded with the p2 invariants -> `kani.json`
+   (+ `kani/` harnesses).
+7. **bridge** (unless `--no-bridge`) - fold `findings.json` into
+   `validated-findings.json` via `audit_core.pack_bridge.bridge_findings`, so
+   pack findings flow through the reused p7 -> p10 pipeline.
+
+Each stage is isolated: a failure is logged to stderr and the pipeline continues
+with the next stage, so one broken step never aborts the whole run. The prover
+step is hermetic by default (`--skip-tools` is on), so `ink-run` never invokes
+`cargo kani` unless you opt in; when the `cargo-kani` binary is absent the run
+still writes the harnesses and reports `available: false`.
+
+A run prints a human summary (artefacts written, finding counts by severity,
+whether the Kani binary is available, and any failed steps) followed by a
+machine-readable JSON trailer with the same fields.
 
 ## Artefacts
 

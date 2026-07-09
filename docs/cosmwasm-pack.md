@@ -35,9 +35,39 @@ with the Solana and ink! packs.
 | `cosmwasm-multitest-gen <contract>` | Generate a cw-multi-test scenario plus invariant harness from the schema. |
 | `cosmwasm-multitest <contract>` | Run the cw-multi-test tests; ingest violations into `multitest.json`. |
 | `cosmwasm-taxonomy` | List the vulnerability taxonomy. |
+| `cosmwasm-run <contract>` | One-command pipeline: init → fingerprint → threat-model → detect → exploit-gen → kani, then bridge findings. |
 
 Every tool-backed command accepts `--skip-tools` and degrades gracefully when a
 binary is absent.
+
+## One-command run (`cosmwasm-run`)
+
+`cosmwasm-run <contract> [--output-dir DIR] [--skip-tools]` drives the whole pack
+in a single command, reusing the same functions the individual subcommands call.
+It runs these steps in order, each isolated in its own `try`/`except` so one
+failing step is logged and the pipeline continues:
+
+1. **init** - scaffold the `cosmwasm/` output tree (`init_cosmwasm_output`).
+2. **fingerprint** - `run_fingerprint` → `fingerprint.json`.
+3. **threat-model** - `run_threat_model` → `threat-model.json`.
+4. **detect** - the static detectors (`run_findings`) → `findings.json`.
+5. **exploit-gen** - `run_exploit_gen` reads `findings.json` and writes
+   `exploit-prep.json` plus the cw-multi-test PoC stubs under `exploits/`.
+6. **cosmwasm-kani** - the p5 prover (`run_kani`, the same function the standalone
+   `cosmwasm-kani` command uses). To keep the one-command run CI-safe the prover
+   never requires the `cargo-kani` binary: harnesses are generated and `run_kani`
+   degrades gracefully to `{"available": false}` when the binary is absent
+   (`kani.json`). Passing `--skip-tools` skips this step outright. Use the
+   standalone `cosmwasm-kani` command (without `--skip-tools`) to actually invoke
+   `cargo kani`.
+7. **bridge** - fold `findings.json` through `audit_core.pack_bridge.bridge_findings`
+   into `validated-findings.json` so pack findings flow into the engine's
+   p7→p10 severity → report → remediation → monitoring pipeline.
+
+All artefacts are written under `<output-dir>/cosmwasm/` (default
+`<contract>/audit-output/cosmwasm/`). A summary is printed at the end listing the
+steps that ran, the artefacts written, finding counts by severity, whether the
+Kani prover was available, and which pack tools are on `PATH`.
 
 ## Artefacts
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections.abc import Callable
 from pathlib import Path
 
 _DEFAULT_OUTPUT_DIR = "audit-output"
@@ -136,6 +137,149 @@ def _cmd_soroban_kani(args: argparse.Namespace) -> None:
     print(json.dumps(payload, indent=2))
 
 
+def _cmd_soroban_run(args: argparse.Namespace) -> None:
+    """Run the whole Soroban pack pipeline with one command.
+
+    Executes the pack phases in order (init → fingerprint → threat-model →
+    detect → exploit-gen → kani prover → findings bridge). Each step is isolated
+    in a try/except so a failure is logged to stderr and the pipeline continues;
+    a partial run still writes whatever artefacts succeeded. All outputs land
+    under ``<output-dir>/soroban/``.
+    """
+    import sys
+
+    from audit_core.soroban.artefacts import SOROBAN_DIR, init_soroban_output
+
+    program = args.program.resolve()
+    if not program.is_dir():
+        sys.exit(f"error: {program} is not a directory")
+
+    output_dir = (args.output_dir or (program / _DEFAULT_OUTPUT_DIR)).resolve()
+    soroban_out = (output_dir / SOROBAN_DIR).resolve()
+
+    artefacts: list[str] = []
+    counts: dict[str, int] = {}
+    errors: list[str] = []
+
+    def _step(name: str, fn: Callable[[], None]) -> None:
+        try:
+            fn()
+        except Exception as exc:  # noqa: BLE001 - each step must not abort the run
+            msg = f"{name}: {type(exc).__name__}: {exc}"
+            errors.append(msg)
+            print(f"[soroban-run] step failed: {msg}", file=sys.stderr)
+
+    def _write(name: str, payload: object) -> None:
+        out_path = (soroban_out / name).resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(payload, indent=2))
+        artefacts.append(name)
+
+    # 1. init — scaffold the output tree with blank templates.
+    def _init() -> None:
+        init_soroban_output(output_dir, force=args.force)
+
+    _step("init", _init)
+
+    # 2. fingerprint.
+    def _fingerprint() -> None:
+        from audit_core.soroban.fingerprint import run_fingerprint
+
+        _write("fingerprint.json", run_fingerprint(program))
+
+    _step("fingerprint", _fingerprint)
+
+    # 3. threat-model.
+    def _threat_model() -> None:
+        from audit_core.soroban.threat_model import run_threat_model
+
+        _write("threat-model.json", run_threat_model(program))
+
+    _step("threat-model", _threat_model)
+
+    # 4. detect (findings).
+    def _detect() -> None:
+        from audit_core.soroban.checks import run_findings
+        from audit_core.soroban.detectors import DetectorContext
+        from audit_core.soroban.source import load_contract
+
+        sources = load_contract(program)
+        ctx = DetectorContext.from_sources(
+            program, [(sf.path, sf.text) for sf in sources]
+        )
+        payload = run_findings(ctx)
+        counts.update(payload.get("counts", {}))
+        _write("findings.json", payload)
+
+    _step("detect", _detect)
+
+    # 5. exploit-gen.
+    def _exploit_gen() -> None:
+        from audit_core.soroban.exploit import run_exploit_gen
+
+        payload = run_exploit_gen(program, output_dir=output_dir)
+        _write("exploit-prep.json", payload)
+
+    _step("exploit-gen", _exploit_gen)
+
+    # 6. Kani prover — defaults to harness-only (skip external cargo kani).
+    def _kani() -> None:
+        from audit_core.rust_wasm.kani import run_kani
+        from audit_core.soroban.threat_model import run_threat_model
+
+        tm_path = (soroban_out / "threat-model.json").resolve()
+        invariants: list[dict] = []
+        if tm_path.is_file():
+            try:
+                invariants = json.loads(tm_path.read_text()).get("invariants", [])
+            except (json.JSONDecodeError, ValueError):
+                invariants = []
+        if not invariants:
+            invariants = run_threat_model(program).get("invariants", [])
+        run_kani(
+            program,
+            invariants=invariants,
+            output_dir=output_dir,
+            skip_tools=args.skip_tools,
+            pack=SOROBAN_DIR,
+        )
+        artefacts.append("kani.json")
+
+    _step("kani", _kani)
+
+    # 7. bridge findings into the engine's validated-findings shape (optional).
+    def _bridge() -> None:
+        from audit_core.pack_bridge import bridge_findings
+
+        findings_path = (soroban_out / "findings.json").resolve()
+        if not findings_path.is_file():
+            return
+        findings_json = json.loads(findings_path.read_text())
+        _write("validated-findings.json", bridge_findings(findings_json, pack=SOROBAN_DIR))
+
+    _step("bridge", _bridge)
+
+    # ── summary ────────────────────────────────────────────────────────────
+    available: list[str] = []
+
+    def _tools() -> None:
+        from audit_core.soroban.toolspec import doctor
+
+        available.extend(t["name"] for t in doctor() if t.get("available"))
+
+    _step("doctor", _tools)
+
+    summary = {
+        "program": str(program),
+        "outputDir": str(soroban_out),
+        "artefacts": sorted(set(artefacts)),
+        "counts": counts,
+        "toolsAvailable": available,
+        "errors": errors,
+    }
+    print(json.dumps(summary, indent=2))
+
+
 def _cmd_soroban_taxonomy(args: argparse.Namespace) -> None:
     from audit_core.soroban.taxonomy import CATEGORIES, ids
 
@@ -234,6 +378,24 @@ def register(sub: argparse._SubParsersAction) -> None:
         help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
     )
     p_kani.set_defaults(func=_cmd_soroban_kani)
+
+    p_run = sub.add_parser(
+        "soroban-run",
+        help="Run the whole Soroban pack pipeline (init → fingerprint → "
+             "threat-model → detect → exploit-gen → kani → bridge) with one command",
+    )
+    p_run.add_argument("program", type=Path, help="Path to the Soroban contract / workspace")
+    p_run.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_run.add_argument(
+        "--skip-tools", action=argparse.BooleanOptionalAction, default=True,
+        help="Skip external tool invocation (cargo kani) in the prover step "
+             "(default: skip; pass --no-skip-tools to invoke tools)",
+    )
+    p_run.add_argument("--force", action="store_true", help="Overwrite existing artefacts")
+    p_run.set_defaults(func=_cmd_soroban_run)
 
     p_tax = sub.add_parser(
         "soroban-taxonomy",

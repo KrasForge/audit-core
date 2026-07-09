@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 from pathlib import Path
 
 _DEFAULT_OUTPUT_DIR = "audit-output"
+
+_log = logging.getLogger(__name__)
 
 
 def _cmd_cairo_init(args: argparse.Namespace) -> None:
@@ -248,6 +251,136 @@ def _cmd_cairo_taxonomy(args: argparse.Namespace) -> None:
         print(f"{c.id:24} {c.default_severity:6} {c.title}")
 
 
+def _cmd_cairo_run(args: argparse.Namespace) -> None:
+    """One-command Cairo pipeline: init → fingerprint → threat-model → detect →
+    exploit-gen → prover → findings bridge.
+
+    Every step is isolated in its own ``try/except`` so a failure in one stage
+    is logged and the pipeline continues, mirroring the individual subcommands
+    and reusing the exact same functions they call.
+    """
+    import sys
+
+    from audit_core.cairo.artefacts import CAIRO_DIR, init_cairo_output
+
+    contract = args.contract.resolve()
+    if not contract.is_dir():
+        sys.exit(f"error: {contract} is not a directory")
+
+    output_dir = (args.output_dir or (contract / _DEFAULT_OUTPUT_DIR)).resolve()
+    cairo_out = (output_dir / CAIRO_DIR).resolve()
+
+    artefacts_written: list[str] = []
+    findings_payload: dict | None = None
+    invariants: list | None = None
+    prover_payload: dict | None = None
+
+    def _write(name: str, payload: dict) -> None:
+        out_path = cairo_out / name
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(payload, indent=2))
+        artefacts_written.append(name)
+
+    # 1. init — scaffold the output tree.
+    try:
+        init_cairo_output(output_dir)
+    except Exception as exc:  # noqa: BLE001 - log + continue
+        _log.warning("cairo-run: init failed: %s", exc)
+
+    # 2. fingerprint.
+    try:
+        from audit_core.cairo.fingerprint import run_fingerprint
+
+        _write("fingerprint.json", run_fingerprint(contract, abi_path=args.abi))
+    except Exception as exc:  # noqa: BLE001 - log + continue
+        _log.warning("cairo-run: fingerprint failed: %s", exc)
+
+    # 3. threat model.
+    try:
+        from audit_core.cairo.threat_model import run_threat_model
+
+        tm = run_threat_model(contract, abi_path=args.abi)
+        _write("threat-model.json", tm)
+        if isinstance(tm.get("invariants"), list):
+            invariants = tm["invariants"]
+    except Exception as exc:  # noqa: BLE001 - log + continue
+        _log.warning("cairo-run: threat-model failed: %s", exc)
+
+    # 4. detect — static findings.
+    try:
+        from audit_core.cairo.checks import run_findings
+        from audit_core.cairo.detectors import DetectorContext
+        from audit_core.cairo.source import detect_edition, load_contract
+
+        sources = load_contract(contract)
+        edition = detect_edition(sources)
+        ctx = DetectorContext.from_sources(
+            contract, [(sf.path, sf.text) for sf in sources], edition
+        )
+        findings_payload = run_findings(ctx)
+        _write("findings.json", findings_payload)
+    except Exception as exc:  # noqa: BLE001 - log + continue
+        _log.warning("cairo-run: detect failed: %s", exc)
+
+    # 5. exploit generation (reads findings.json from disk).
+    try:
+        from audit_core.cairo.exploit import run_exploit_gen
+
+        payload = run_exploit_gen(contract, output_dir=output_dir, abi_path=args.abi)
+        _write("exploit-prep.json", payload)
+    except Exception as exc:  # noqa: BLE001 - log + continue
+        _log.warning("cairo-run: exploit-gen failed: %s", exc)
+
+    # 6. prover (cairo-prove). Stays tool-light in the one-command runner:
+    # skip_tools defaults to True so snforge is never shelled out; passing
+    # --skip-tools keeps that behaviour explicit.
+    skip_prover_tools = True
+    if args.skip_tools:
+        _log.debug("cairo-run: --skip-tools set; prover runs harness-only")
+    try:
+        from audit_core.cairo.dynamic.prover import run_prover
+        from audit_core.cairo.threat_model import run_threat_model
+
+        prover_invariants = invariants
+        if prover_invariants is None:
+            prover_invariants = list(run_threat_model(contract).get("invariants") or [])
+        prover_payload = run_prover(
+            contract, invariants=prover_invariants, output_dir=output_dir,
+            skip_tools=skip_prover_tools,
+        )
+        _write("cairo-prover.json", prover_payload)
+    except Exception as exc:  # noqa: BLE001 - log + continue
+        _log.warning("cairo-run: prover failed: %s", exc)
+
+    # 7. bridge the pack findings into the engine validated-findings shape.
+    try:
+        from audit_core.pack_bridge import bridge_findings
+
+        if findings_payload is not None:
+            bridged = bridge_findings(findings_payload, pack="cairo")
+            _write("validated-findings.json", bridged)
+    except Exception as exc:  # noqa: BLE001 - log + continue
+        _log.warning("cairo-run: findings bridge failed: %s", exc)
+
+    # ── summary ─────────────────────────────────────────────────────────────
+    counts = (findings_payload or {}).get("counts") or {}
+    tools_available: list[str] = []
+    if isinstance(prover_payload, dict) and prover_payload.get("available"):
+        tools_available.append("snforge")
+
+    print(f"cairo-run: {contract}")
+    print(f"  output: {cairo_out}")
+    print(f"  artefacts ({len(artefacts_written)}): {', '.join(artefacts_written) or '-'}")
+    if counts:
+        by_sev = ", ".join(f"{sev}={counts.get(sev, 0)}" for sev in
+                           ("critical", "high", "medium", "low", "info")
+                           if sev in counts)
+        print(f"  findings: {by_sev}")
+    else:
+        print("  findings: none")
+    print(f"  tools available: {', '.join(tools_available) or 'none'}")
+
+
 def register(sub: argparse._SubParsersAction) -> None:
     """Add the Cairo pack subcommands to *sub*."""
     p_init = sub.add_parser(
@@ -390,6 +523,23 @@ def register(sub: argparse._SubParsersAction) -> None:
         help=f"Audit output directory (default: <contract>/{_DEFAULT_OUTPUT_DIR})",
     )
     p_dyn.set_defaults(func=_cmd_cairo_dynamic)
+
+    p_run = sub.add_parser(
+        "cairo-run",
+        help="One-command Cairo pipeline: init → fingerprint → threat-model → "
+             "detect → exploit-gen → cairo-prove → findings bridge",
+    )
+    p_run.add_argument("contract", type=Path, help="Path to the Cairo contract / package")
+    p_run.add_argument("--abi", type=Path, default=None, help="Explicit ABI JSON path")
+    p_run.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <contract>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_run.add_argument(
+        "--skip-tools", action="store_true",
+        help="Keep the pipeline tool-light; do not invoke external toolchains",
+    )
+    p_run.set_defaults(func=_cmd_cairo_run)
 
     p_tax = sub.add_parser(
         "cairo-taxonomy",

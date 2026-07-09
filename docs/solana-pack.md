@@ -36,6 +36,7 @@ share the `audit-core` entry point.
 | `solana-trident-gen <program>` | Generate a Trident invariant-fuzz harness from the IDL. |
 | `solana-dynamic <program> --tool anchor/trident` | Run dynamic analysis; ingest violations into `dynamic.json`. |
 | `solana-taxonomy` | List the vulnerability taxonomy. |
+| `solana-run <program>` | Run the whole pack pipeline in one command (see below). |
 
 Every tool-backed command accepts `--skip-tools` and degrades gracefully when a
 binary is absent, so a run never hard-fails on a missing dependency.
@@ -103,6 +104,33 @@ The pack registers ten Solana bug classes and one static detector for each:
 
 Findings from the static detectors, the wrapped tools, and dynamic analysis all
 share one `Finding` shape and fold into the same triage flow.
+
+## One-command run (`solana-run`)
+
+`audit-core solana-run <program> [--idl PATH] [--output-dir DIR] [--skip-tools]`
+runs the entire Solana pack pipeline over a program in a single invocation,
+reusing the exact same underlying functions as the individual subcommands. In
+order it:
+
+1. initialises the `<output>/solana/` output tree (blank artefact templates),
+2. fingerprints the program → `fingerprint.json`,
+3. builds the p2 threat model → `threat-model.json`,
+4. runs the static detectors → `findings.json`,
+5. generates the p6 exploit-PoC stubs → `exploit-prep.json` (+ `solana/exploits/`),
+6. runs the Kani prover from the p2 invariants → `kani.json` (+ `solana/kani/`),
+7. bridges the findings into the engine → `p6_exploit_development/validated-findings.json`.
+
+Each step is wrapped independently: a failure in one phase is logged and the
+pipeline continues, so one command always produces the full artefact set it can.
+The output directory is resolved the same way as every other command
+(`<program>/audit-output` by default, overridable with `--output-dir`) and all
+pack artefacts are written under `<output>/solana/`.
+
+Tool-backed steps degrade gracefully: `--skip-tools` is on by default so the run
+is source-only and never hard-fails on a missing binary (e.g. `cargo kani`); the
+Kani harnesses are still written even when the prover is absent. On completion it
+prints a summary: the artefacts written, finding counts by severity, and which
+pack tools are available on PATH (as reported by `solana-doctor`).
 
 ## Threat modeling (p2)
 
