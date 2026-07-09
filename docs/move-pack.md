@@ -26,6 +26,7 @@ EVM phases and attached to the CLI with a single `register()` call.
 | `move-prove <package> [--gen-specs]` | Generate Move Prover specs or run the prover. |
 | `move-fuzz <package> --chain aptos/sui` | Run the test harness; ingest failures. |
 | `move-threat-model <package>` | Build the p2 threat model into `threat-model.json`. |
+| `move-exploit-gen <package>` | Turn `findings.json` into Move exploit-PoC scaffolds and `exploit-prep.json`. |
 | `move-taxonomy` | List the vulnerability taxonomy. |
 
 Every tool-backed command accepts `--skip-tools` and degrades gracefully when a
@@ -41,6 +42,8 @@ Written under `<output>/move/`:
 - `findings.json` - detector findings with per-severity counts.
 - `threat-model.json` - p2 threat model: actors, trust boundaries, invariants,
   and environment assumptions (see below).
+- `exploit-prep.json` - p6 exploit-PoC candidates, one per finding, plus the
+  `exploits/` Move unit-test stubs they point at (see below).
 - Tool artefacts: `move-analyzer.json`, `prover.json`, `specs.spec.move`,
   `fuzz.json`.
 
@@ -116,6 +119,33 @@ The artefact has four sections:
 Chain detection routes the content (Aptos-only invariants like acquires
 correctness vs. Sui-only boundaries like one-time witnesses); `--chain`
 overrides it.
+
+## Exploit development (p6)
+
+`move-exploit-gen <package>` reads `findings.json` and, for every finding, emits
+a runnable Move **unit test** that constructs the vulnerable module state and
+asserts the exploit, with `// TODO` fill-ins for the auditor. It is the
+Move-native counterpart of the EVM p6 automated exploit prep (which produces
+Foundry / Hardhat scaffolds); here the scaffold is an idiomatic Move test.
+
+- **Test shape follows the chain.** On Aptos each stub is a `#[test_only]`
+  module with a `#[test]` function; on Sui the same is wrapped around a
+  `sui::test_scenario` flow so owned / shared objects thread through
+  transactions (`begin` / `next_tx` / `end`). Chain detection picks the shape;
+  `--chain` overrides it.
+- **Attack body is templated per category.** Each finding's `category` selects a
+  playbook keyed on the taxonomy — capability leak, missing `acquires` /
+  resource duplication, `public entry` over-exposure, Sui object escape, the
+  economic / flash-loan flow, and the rest — so the stub already sketches the
+  right setup, attack steps, and assertion. DoS / pause stubs are marked
+  `#[expected_failure]` (the exploit is that the victim's call aborts).
+
+The `exploit-prep.json` payload carries protocol / chain context, `counts`
+(`total`, `byCategory`, `byChain`), and one `candidates` record per finding
+(`id` `MEXP-NNN`, `category`, `severity`, `strategy`, `test`, and the
+`scaffoldPath` under `exploits/`). The stubs land in `<output>/move/exploits/`.
+Pass `--findings <path>` to point at a specific `findings.json`; by default it is
+read from `<output-dir>/move/findings.json`.
 
 ## Aptos vs. Sui
 

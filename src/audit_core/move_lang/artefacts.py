@@ -12,7 +12,13 @@ from importlib import resources
 from pathlib import Path
 
 MOVE_DIR = "move"
-ARTEFACTS = ("scope.json", "fingerprint.json", "findings.json", "threat-model.json")
+ARTEFACTS = (
+    "scope.json",
+    "fingerprint.json",
+    "findings.json",
+    "threat-model.json",
+    "exploit-prep.json",
+)
 
 
 def templates_root() -> Path:
