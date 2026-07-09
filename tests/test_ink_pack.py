@@ -44,7 +44,16 @@ class TestArtefacts:
 
 
 class TestDetectorRegistry:
-    def test_register_run(self, tmp_path):
+    def test_register_run(self, tmp_path, monkeypatch):
+        # Registering into the module-global registry would otherwise leak
+        # this fake detector into every other test in the session (e.g. the
+        # cross-pack precision benchmark, which runs the full live
+        # registry). Patch in a throwaway copy so registration here is
+        # invisible outside this test.
+        import audit_core.ink.detectors as detectors_mod
+
+        monkeypatch.setattr(detectors_mod, "_REGISTRY", dict(detectors_mod._REGISTRY))
+
         class _Fake:
             id = "fake-ink-detector"
             category = "integer-overflow"

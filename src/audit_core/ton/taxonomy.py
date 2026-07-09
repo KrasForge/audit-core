@@ -173,6 +173,44 @@ _CATEGORIES: tuple[Category, ...] = (
         "check beforehand, so any external message is accepted and can be "
         "replayed or forged.",
     ),
+    Category(
+        "weak-randomness",
+        "Weak / manipulable randomness",
+        "high",
+        "A randomness-driven decision (winner/lottery/prize pick) is seeded "
+        "from rand()/randomize()/now()/cur_lt() with no VRF/commit-reveal; "
+        "TON's PRNG seed and transaction ordering are validator-controlled.",
+    ),
+    Category(
+        "precision-loss",
+        "Precision loss via a narrow-width coin/amount store",
+        "medium",
+        "A coin/amount value is serialized with a narrow fixed bit width "
+        "(store_uint/load_uint or Tact's 'Int as uintN') instead of the "
+        "Coins wire type, capping or truncating the value it can hold.",
+    ),
+    Category(
+        "storage-growth",
+        "Unbounded storage growth",
+        "medium",
+        "A message handler grows a persistent dict/map collection by one "
+        "caller-controlled entry per call with no size cap.",
+    ),
+    Category(
+        "division-by-zero",
+        "Division by an unguarded coin/amount value",
+        "medium",
+        "A coin/amount division runs with no non-zero guard on the "
+        "denominator, so a degenerate (zero) value throws the transaction.",
+    ),
+    Category(
+        "unchecked-return",
+        "Unchecked dict-lookup return",
+        "medium",
+        "A dict-getter's (udict_get?/idict_get?) found-flag is discarded or "
+        "never checked, so a failed lookup's default value can be used as "
+        "if it were found.",
+    ),
 )
 
 CATEGORIES: dict[str, Category] = {c.id: c for c in _CATEGORIES}

@@ -6,6 +6,7 @@ import json
 
 from audit_core.cosmwasm import artefacts, taxonomy
 from audit_core.cosmwasm.detectors import (
+    _REGISTRY,
     DetectorContext,
     all_detectors,
     register,
@@ -54,9 +55,15 @@ class TestDetectorRegistry:
 
         det = _Fake()
         register(det)
-        ctx = DetectorContext.from_sources(tmp_path, [("contract.rs", "// x")])
-        assert any(f.detector == "fake-cw-detector" for f in run_all(ctx))
-        assert det in all_detectors()
+        try:
+            ctx = DetectorContext.from_sources(tmp_path, [("contract.rs", "// x")])
+            assert any(f.detector == "fake-cw-detector" for f in run_all(ctx))
+            assert det in all_detectors()
+        finally:
+            # The registry is process-global; deregister so this test doesn't
+            # pollute other tests that run the full detector registry in the
+            # same pytest session (e.g. tests/test_pack_precision.py).
+            _REGISTRY.pop("fake-cw-detector", None)
 
 
 class TestCli:

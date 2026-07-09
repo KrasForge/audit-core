@@ -136,6 +136,45 @@ _CATEGORIES: tuple[Category, ...] = (
         "with no upper bound, letting an attacker grow the transaction until "
         "the validator exceeds its execution-unit budget.",
     ),
+    Category(
+        "division-by-zero",
+        "Division by an unguarded amount-like value",
+        "medium",
+        "An amount-like division runs with no non-zero guard on the "
+        "denominator, so a degenerate (zero) value aborts validation.",
+    ),
+    Category(
+        "precision-loss",
+        "Precision loss via divide-before-multiply",
+        "medium",
+        "A division on amount-like operands runs immediately before a "
+        "multiplication, truncating precision that ordering the operations "
+        "multiply-then-divide would have kept.",
+    ),
+    Category(
+        "missing-value-conservation",
+        "Missing value-conservation check",
+        "high",
+        "A spend/mint handler inspects outputs/mint structurally but never "
+        "reads a specific value quantity off them, so a payout, deposit, or "
+        "minted amount is not actually conserved.",
+    ),
+    Category(
+        "reference-input-trust",
+        "Unpinned reference-input trust",
+        "high",
+        "A handler reads a reference input's datum with no check that the "
+        "reference input comes from the expected script/address, so a "
+        "fabricated reference input can supply an attacker-chosen datum.",
+    ),
+    Category(
+        "redeemer-datum-confusion",
+        "Redeemer/datum type confusion via raw Data",
+        "medium",
+        "A handler uses a raw untyped Data parameter with no expect-cast to "
+        "a concrete type before use, so a mismatched datum/redeemer shape "
+        "is not caught.",
+    ),
 )
 
 CATEGORIES: dict[str, Category] = {c.id: c for c in _CATEGORIES}

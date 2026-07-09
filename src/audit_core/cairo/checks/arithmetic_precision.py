@@ -22,6 +22,9 @@ _DIVISION = re.compile(r"\w\s*(?<![/])/(?![/])\s*\w")
 _ZERO_GUARD = re.compile(
     r"(?i)!=\s*0|is_zero|is_non_zero|assert_not_zero|>\s*0|nonzero|non_zero"
 )
+# a Cairo short-string literal, e.g. a Pragma pair id like 'ETH/USD' -- its
+# slash is not division and must not feed the _DIVISION scan.
+_STRING_LITERAL = re.compile(r"'[^'\n]*'")
 
 
 class ArithmeticPrecision:
@@ -31,10 +34,12 @@ class ArithmeticPrecision:
     def run(self, ctx: DetectorContext) -> list[Finding]:
         findings: list[Finding] = []
         for fn in _common.function_spans(ctx):
-            # ignore `//` comment lines when looking for real division.
+            # ignore `//` comment lines and short-string literal contents (a
+            # pair id like 'ETH/USD' is not division) when looking for real division.
             body = "\n".join(
                 ln for ln in fn.body.splitlines() if not ln.strip().startswith("//")
             )
+            body = _STRING_LITERAL.sub("''", body)
             if not _DIVISION.search(body):
                 continue
             if _ZERO_GUARD.search(body):

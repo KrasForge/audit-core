@@ -3,7 +3,11 @@
 A signature verified without binding a nonce, domain, chain id, or deadline can
 be replayed (or, for malleable schemes, forged into a second valid form). We
 flag signature recovery/verification with no replay/domain binding in the same
-method.
+method. A predicate's ``tx_id()`` (the hash of the transaction being
+evaluated) also counts as a binding: predicates are stateless and carry no
+storage to check a nonce against, but a signature verified over ``tx_id()``
+is inherently scoped to one transaction and cannot be replayed against a
+different one.
 """
 
 from __future__ import annotations
@@ -22,7 +26,7 @@ _SIG_VERIFY = re.compile(
 )
 _BINDING = re.compile(
     r"\bnonce\b|\bdomain\b|domain_separator|chain_id|\bdeadline\b|\breplay\b|"
-    r"used_signatures|consumed",
+    r"used_signatures|consumed|\btx_id\b",
     re.IGNORECASE,
 )
 

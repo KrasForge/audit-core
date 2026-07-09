@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 from audit_core.cairo import artefacts, taxonomy
+from audit_core.cairo import detectors as detectors_module
 from audit_core.cairo.detectors import (
     DetectorContext,
     all_detectors,
@@ -54,10 +55,16 @@ class TestDetectorRegistry:
 
         det = _Fake()
         register(det)
-        ctx = DetectorContext.from_sources(tmp_path, [("c.cairo", "mod x {}")], "cairo1")
-        assert ctx.edition == "cairo1"
-        assert any(f.detector == "fake-cairo-detector" for f in run_all(ctx))
-        assert det in all_detectors()
+        try:
+            ctx = DetectorContext.from_sources(tmp_path, [("c.cairo", "mod x {}")], "cairo1")
+            assert ctx.edition == "cairo1"
+            assert any(f.detector == "fake-cairo-detector" for f in run_all(ctx))
+            assert det in all_detectors()
+        finally:
+            # `register()` mutates the module-level registry with no unregister
+            # API; without this the fake detector leaks into every other test
+            # in the session (it fires unconditionally on any contract).
+            detectors_module._REGISTRY.pop(det.id, None)
 
 
 class TestCli:

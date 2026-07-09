@@ -374,4 +374,90 @@ contract Vault {
 }
 """,
     },
+    "weak-randomness": {
+        "file": "main.fc",
+        "bad": """
+int pick_winner(int players_count) {
+    int seed = now();
+    int idx = seed % players_count;
+    return idx;
+}
+""",
+        "good": """
+int pick_winner(int players_count, int vrf_proof) {
+    int seed = verify_vrf(vrf_proof);
+    int idx = seed % players_count;
+    return idx;
+}
+""",
+    },
+    "precision-loss": {
+        "file": "main.fc",
+        "bad": """
+() save_amount(int amount) impure {
+    builder b = begin_cell();
+    b~store_uint(amount, 32);
+}
+""",
+        "good": """
+() save_amount(int amount) impure {
+    builder b = begin_cell();
+    b~store_coins(amount);
+}
+""",
+    },
+    "storage-growth": {
+        "file": "main.tact",
+        "bad": """
+contract Registry {
+    entries: map<Int, Int>;
+
+    receive("register") {
+        self.entries.set(1, 1);
+    }
+}
+""",
+        "good": """
+contract Registry {
+    entries: map<Int, Int>;
+    count: Int;
+
+    receive("register") {
+        require(self.count < 1000, "registry full");
+        self.entries.set(1, 1);
+        self.count += 1;
+    }
+}
+""",
+    },
+    "division-by-zero": {
+        "file": "main.fc",
+        "bad": """
+int price_per_share(int total_value, int total_shares) {
+    return total_value / total_shares;
+}
+""",
+        "good": """
+int price_per_share(int total_value, int total_shares) {
+    throw_unless(500, total_shares > 0);
+    return total_value / total_shares;
+}
+""",
+    },
+    "unchecked-return": {
+        "file": "main.fc",
+        "bad": """
+(int, int) balances_get(cell balances, int key) {
+    (int amount, int found) = balances.udict_get?(256, key);
+    return (amount, 1);
+}
+""",
+        "good": """
+(int, int) balances_get(cell balances, int key) {
+    (int amount, int found) = balances.udict_get?(256, key);
+    throw_unless(404, found);
+    return (amount, 1);
+}
+""",
+    },
 }
