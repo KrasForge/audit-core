@@ -30,6 +30,7 @@ a single `register()` call. Trail of Bits maintains real Cairo analyzers
 | `cairo-caracal <contract>` | Run Caracal (Cairo 1) static analysis. |
 | `cairo-amarna <contract>` | Run amarna (Cairo 0) static analysis. |
 | `cairo-snforge-gen <contract>` | Generate a snforge fuzz + invariant harness from the ABI. |
+| `cairo-exploit-gen <contract>` | Scaffold a starknet-foundry exploit PoC per finding category into `exploit-prep.json` (see below). |
 | `cairo-dynamic <contract>` | Run snforge + Caracal; fold results into `dynamic.json`. |
 | `cairo-taxonomy` | List the vulnerability taxonomy. |
 
@@ -46,6 +47,9 @@ Written under `<output>/cairo/`:
 - `findings.json` - detector findings with per-severity counts.
 - `threat-model.json` - p2 threat model: actors, trust boundaries, invariants,
   and environment assumptions (see below).
+- `exploit-prep.json` - p6 exploit scaffolding: one PoC candidate per finding
+  category plus per-severity counts (see below). The generated snforge stubs
+  land under `<output>/cairo/exploits/`.
 - Tool artefacts: `caracal.json`, `amarna.json`, `dynamic.json`.
 
 These are registered with the `validate` engine (a clean tree passes; corrupted
@@ -137,6 +141,40 @@ boundaries (trusted L1 bridge, honest fresh oracle, authorized upgrader,
 uncompromised owner key, signature-verifying `__validate__`), plus the
 always-present assumption that the sequencer does not censor or reorder
 adversarially.
+
+## Exploit development (p6)
+
+`cairo-exploit-gen <contract>` turns the pack's detector findings into runnable
+proof-of-concept scaffolds, mirroring the EVM `p6_exploit_development` phase. It
+reads `findings.json` (from `<output>/cairo/`, or runs the detectors when the
+artefact is absent), groups the findings by taxonomy category, and emits one
+**starknet-foundry (`snforge`)** test stub per category into
+`<output>/cairo/exploits/`. The `exploit-prep.json` summary records the
+candidates and per-severity counts.
+
+Each stub is a compiling Cairo skeleton that `declare`s and `deploy`s the
+contract, impersonates an attacker with `start_cheat_caller_address`, drives the
+vulnerable entrypoint, and leaves the exploit assertion as a `// TODO` — so
+`snforge test` has a structured starting point. The attack narrative is
+category-specific and tied to the taxonomy, e.g.:
+
+- `upgrade-authority` → unauthorized `replace_class` from a non-owner caller.
+- `library-call-upgrade` → class-hash hijack via `library_call` / `replace_class`.
+- `l1l2-message-replay` → deliver the same L1->L2 message twice and assert the
+  double-credit.
+- `l1-handler-auth` → invoke an `#[l1_handler]` with a spoofed `from_address`.
+- `access-control` → call a privileged entrypoint with no `get_caller_address`
+  guard from an arbitrary address.
+- `account-abstraction` → `__validate__` accepting an invalid signature.
+- `reentrancy` / `reentrancy-callback`, `oracle-validation`, `vault-share-accounting`,
+  `governance-flashloan`, and the remaining taxonomy ids each get a tailored
+  recipe; unmapped categories fall back to a generic "drive the flagged
+  entrypoint" stub.
+
+Each PoC candidate carries its representative site (the highest-severity finding
+in the group), every flagged site as an inline comment, the chosen attack
+strategy, and the relative path to its stub. The artefact is registered with the
+`validate` engine alongside the other pack outputs.
 
 ## Gotchas
 

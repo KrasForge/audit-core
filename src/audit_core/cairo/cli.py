@@ -144,6 +144,25 @@ def _cmd_cairo_threat_model(args: argparse.Namespace) -> None:
     print(json.dumps(tm, indent=2))
 
 
+def _cmd_cairo_exploit_gen(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.cairo.artefacts import CAIRO_DIR
+    from audit_core.cairo.exploit import run_exploit_gen
+
+    contract = args.contract.resolve()
+    if not contract.is_dir():
+        sys.exit(f"error: {contract} is not a directory")
+
+    output_dir = args.output_dir or (contract / _DEFAULT_OUTPUT_DIR)
+    payload = run_exploit_gen(contract, output_dir=output_dir, abi_path=args.abi)
+
+    out_path = (output_dir / CAIRO_DIR / "exploit-prep.json").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(payload, indent=2))
+    print(json.dumps(payload, indent=2))
+
+
 def _cmd_cairo_snforge_gen(args: argparse.Namespace) -> None:
     import sys
 
@@ -294,6 +313,18 @@ def register(sub: argparse._SubParsersAction) -> None:
         help="Harness output dir (default: <contract>/tests)",
     )
     p_sg.set_defaults(func=_cmd_cairo_snforge_gen)
+
+    p_xg = sub.add_parser(
+        "cairo-exploit-gen",
+        help="Scaffold snforge exploit PoCs from findings.json into exploit-prep.json",
+    )
+    p_xg.add_argument("contract", type=Path, help="Path to the Cairo contract / package")
+    p_xg.add_argument("--abi", type=Path, default=None, help="Explicit ABI JSON path")
+    p_xg.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <contract>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_xg.set_defaults(func=_cmd_cairo_exploit_gen)
 
     p_dyn = sub.add_parser(
         "cairo-dynamic",
