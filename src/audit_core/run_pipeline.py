@@ -41,6 +41,14 @@ PIPELINE: list[tuple[int, str]] = [
     (1, "fingerprinting-questions"),
     (1, "doc-recon"),
     (1, "graph-analysis"),
+    # Phase 1 — composability & integration surface (offline, run after graph/value-flow)
+    (1, "fork-delta"),
+    (1, "return-value-assumptions"),
+    (1, "token-compatibility-matrix"),
+    (1, "read-only-reentrancy"),
+    (1, "permit2-scan"),
+    (1, "integration-packs-scan"),
+    (1, "composability-scan"),
     # Phase 2 — threat modeling
     (2, "trust-boundaries"),
     (2, "boundary-analysis"),
@@ -49,6 +57,12 @@ PIPELINE: list[tuple[int, str]] = [
     (2, "review-planning"),
     (2, "spec-reconstruction"),
     (2, "threat-outputs"),
+    # Phase 2 — extended analyses (offline, run after the threat model exists)
+    (2, "cross-chain-code-scan"),
+    (2, "config-interaction"),
+    (2, "assumption-liveness"),
+    (2, "state-machine-analysis"),
+    (2, "checklist"),
     # Phase 3 — automated triage
     (3, "standard-static-analyzers"),
     (3, "scan-all"),
