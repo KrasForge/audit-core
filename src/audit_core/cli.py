@@ -6500,6 +6500,11 @@ def main() -> None:
 
     _register_solana(sub)
 
+    # ── Soroban / Stellar pack (seamed) ──────────────────────────────────
+    from audit_core.soroban.cli import register as _register_soroban
+
+    _register_soroban(sub)
+
     # ── Move pack (seamed) ───────────────────────────────────────────────
     from audit_core.move_lang.cli import register as _register_move
 
