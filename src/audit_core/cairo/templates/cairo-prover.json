@@ -1,0 +1,13 @@
+{
+  "protocol": "",
+  "network": "",
+  "framework": "",
+  "backend": "",
+  "available": false,
+  "ran": false,
+  "ok": false,
+  "skippedReason": "",
+  "harnesses": [],
+  "harnessesGenerated": 0,
+  "findings": []
+}
