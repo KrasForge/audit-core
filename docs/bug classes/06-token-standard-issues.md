@@ -18,6 +18,10 @@ Rule categories: `token`
 | 6.10 | Multiple entry-point tokens | Tokens with two addresses (legacy proxy pattern, e.g., old SNX/sETH) → double-counting | ✅ | Value-flow `tokenSurface.multiEntryPointRisks`; boundary analysis `multi-entry` |
 | 6.11 | Flash-mintable tokens | Token supply inflatable within a single tx → breaks supply-based invariants | ✅ | Value-flow `tokenSurface.flashMintRisks`; boundary analysis `flash mint` |
 | 6.12 | Revert-on-zero-value transfer | Some tokens (e.g. LEND) revert on a `transfer`/`transferFrom` of `0` instead of succeeding; a flow that legitimately moves zero — fee sweep, zero-amount settlement, full-withdrawal remainder — then reverts and bricks the operation | ✅ | `token` category; adversarial mocks (revert-on-zero template); value-flow `tokenSurface` |
+| 6.13 | Async-vault double-claim (ERC-7540) | A claim (`deposit`/`mint`/`redeem`/`withdraw`) pays out from a `claimableDepositRequest`/`claimableRedeemRequest` balance without zeroing or decrementing it → the same fulfilled request is claimed repeatedly | ✅ | `async-vault-scan` `double-claim` (`erc7540-async-vault.md`) |
+| 6.14 | Async-vault controller authorization | A `requestDeposit` / `requestRedeem` / claim acts on a `controller` / `owner` operand without checking the caller is that controller or an approved operator | ✅ | `async-vault-scan` `unauthorized-controller` |
+| 6.15 | Async pending/claimable double-count | A fulfil/claim moves value into `claimable` without decrementing the matching `pending` → pending and claimable double-count the same request | ✅ | `async-vault-scan` `pending-claimable-accounting` |
+| 6.16 | Async price-at-claim manipulation | A claim converts the request at the *live* rate (`convertToShares`/`totalAssets`) instead of a rate fixed at request time → a manipulation window between request and claim | ✅ | `async-vault-scan` `price-at-claim` |
 
 ## Detection Approach for Gaps
 
@@ -32,3 +36,5 @@ Rule categories: `token`
 **6.11 — Flash-mintable tokens:** Detect `flashMint` or `ERC3156FlashLender` in token contracts. Flag protocols that use `totalSupply()` as an invariant when interacting with flash-mintable tokens.
 
 **6.12 — Revert-on-zero-value transfer:** Flag protocol paths that can call `transfer` / `transferFrom` with a possibly-zero amount (fee splits, remainder sweeps, batch settlements) without a `amount == 0` guard. Exercise with a revert-on-zero adversarial mock (Phase 5B): the token reverts on the zero leg and the whole operation fails.
+
+**6.13–6.16 — ERC-7540 async vaults (`async-vault-scan`):** Flags a claim that doesn't zero the claimable balance (double-claim), a request/claim acting on a `controller` without an operator check, `claimable` incremented without decrementing `pending`, and conversion at the live rate instead of the request-time rate. Because value moves through distinct pending → claimable buckets over time, any accounting slip lets a user extract more than they deposited.
