@@ -130,9 +130,74 @@ def test_seeded_chains_present() -> None:
     expected = {
         "ethereum", "arbitrum", "optimism", "base", "polygon", "bsc",
         "avalanche", "zksync", "scroll", "linea", "blast", "mantle",
-        "polygon-zkevm",
+        "polygon-zkevm", "monad", "megaeth", "ink",
     }
     assert expected <= set(CHAINS)
+
+
+# ── issue #695: Monad, MegaETH, Ink Chain ──────────────────────────────────
+
+
+def test_monad_resolves_by_name_alias_and_id() -> None:
+    profile = chains.resolve("monad")
+    assert profile is not None
+    assert profile.name == "monad"
+    assert profile.chain_id == 143
+    assert chains.resolve("monad-testnet") is profile
+    assert chains.resolve(143) is profile
+
+
+def test_monad_is_l1_with_parallel_execution() -> None:
+    profile = chains.resolve("monad")
+    assert profile is not None
+    assert profile.l2 is False
+    assert profile.stack == "l1"
+    assert profile.parallel_execution is True
+    assert chains.is_l2("monad") is False
+    assert chains.needs_sequencer_uptime("monad") is False
+    assert "monad" not in chains.l2_names()
+    assert chains.gas_default("monad") == "~1 gwei"
+
+
+def test_megaeth_resolves_and_is_l2_sequencer() -> None:
+    profile = chains.resolve("megaeth")
+    assert profile is not None
+    assert profile.name == "megaeth"
+    assert profile.chain_id == 6342
+    assert chains.resolve("mega-eth") is profile
+    assert chains.resolve("megaeth-testnet") is profile
+    assert chains.resolve(6342) is profile
+    assert profile.l2 is True
+    assert profile.stack == "op-stack"
+    assert chains.is_l2("megaeth") is True
+    assert chains.needs_sequencer_uptime("megaeth") is True
+    assert chains.gas_default("megaeth") == "~0.001 gwei"
+    assert "megaeth" in chains.l2_names()
+
+
+def test_ink_resolves_and_is_l2_sequencer() -> None:
+    profile = chains.resolve("ink")
+    assert profile is not None
+    assert profile.name == "ink"
+    assert profile.chain_id == 57073
+    assert chains.resolve("ink-chain") is profile
+    assert chains.resolve("inkchain") is profile
+    assert chains.resolve(57073) is profile
+    assert profile.l2 is True
+    assert profile.stack == "op-stack"
+    assert chains.is_l2("ink") is True
+    assert chains.needs_sequencer_uptime("ink") is True
+    assert chains.gas_default("ink") == "~0.001 gwei"
+    assert "ink" in chains.l2_names()
+    assert "ink-chain" in chains.l2_names()
+
+
+def test_parallel_execution_defaults_false_for_existing_chains() -> None:
+    # New optional field must not affect existing entries.
+    for key in ("ethereum", "arbitrum", "optimism", "base", "ink", "megaeth"):
+        profile = chains.resolve(key)
+        assert profile is not None
+        assert profile.parallel_execution is False
 
 
 # ── legacy parity: registry defaults must match old _DEFAULT_GAS ────────────

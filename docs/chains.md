@@ -23,6 +23,7 @@ class ChainProfile:
     stack: str                      # "l1" | "op-stack" | "arbitrum-nitro" | "zk" | "other"
     gas_default: str                # human-readable default gas price, e.g. "~30 gwei"
     sequencer_uptime: bool = False  # centralized-sequencer uptime assumption?
+    parallel_execution: bool = False  # parallel tx execution? (tx-ordering / MEV / state-contention)
     eips: frozenset[str] = frozenset()   # e.g. {"push0", "eip1153", "eip1559", "eip4844"}
     explorer: str = ""              # block-explorer base URL
     rpc: str = ""                   # public RPC endpoint
@@ -32,7 +33,28 @@ class ChainProfile:
 Profiles live in `CHAINS: dict[str, ChainProfile]`, keyed by canonical
 lowercase name. Seeded chains: `ethereum` (`mainnet` alias), `arbitrum`,
 `optimism`, `base`, `polygon`, `bsc`, `avalanche`, `zksync`, `scroll`,
-`linea`, `blast`, `mantle`, `polygon-zkevm`.
+`linea`, `blast`, `mantle`, `polygon-zkevm`, `monad`, `megaeth`, `ink`.
+
+## Recently added chains (issue #695)
+
+| Chain | Key | chain_id | l2 | stack | Notes |
+| --- | --- | --- | --- | --- | --- |
+| Monad | `monad` | 143 (mainnet) | No | `l1` | Parallel-execution, EVM-equivalent L1. `parallel_execution=True`. Alias `monad-testnet` — the registry keys one id per chain, so `monad-testnet` resolves to the same profile (mainnet id 143); the Monad **testnet** chain id is **10143**. |
+| MegaETH | `megaeth` | 6342 (testnet) | Yes | `op-stack` | Real-time L2, `sequencer_uptime=True`. chain_id 6342 is the **testnet**; mainnet id is **TBD**. Aliases `mega-eth`, `megaeth-testnet`. |
+| Ink Chain | `ink` | 57073 (mainnet) | Yes | `op-stack` | Kraken's OP-stack L2, `sequencer_uptime=True`. Testnet **Ink Sepolia** is **763373**. Aliases `ink-chain`, `inkchain`. |
+
+**Monad** carries the `parallel_execution=True` flag: because transactions
+execute in parallel, tx-ordering / MEV and state-contention assumptions differ
+from a serial-EVM L1. The flag is a lightweight, opt-in signal on the profile
+(default `False`, so every existing chain is unaffected).
+
+### Ink Chain (`ink`) vs. ink! — disambiguation
+
+The registry is **EVM-only**. The key `ink` here is **Ink Chain**, Kraken's
+EVM OP-stack L2 (chain_id 57073). It is **not** related to **ink!**, the
+Substrate / WASM smart-contract language whose support pack lives under
+`src/audit_core/ink/`. They share a name by coincidence only; resolving
+`chains.resolve("ink")` always returns the EVM L2 profile.
 
 ## Public API
 
