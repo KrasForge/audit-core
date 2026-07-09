@@ -131,6 +131,8 @@ them all at once with [`scan-all`](scan-all.md).
 | [Uniswap V4 hook safety](univ4-hook.md) | `hook-scan` | Callback auth, unsettled flash-accounting deltas, permission-bit mismatch, hook reentrancy |
 | [EIP-7702 delegated-EOA safety](eip7702-safety.md) | `eip7702-scan` | Broken is-EOA checks, re-delegation storage collisions, unprotected delegation init |
 | [ERC-4337 account abstraction](erc4337-aa.md) | `aa-scan` | Paymaster drain, missing EntryPoint checks, validation storage-access rules, initCode front-running |
+| [ERC-7683 cross-chain intents](erc7683-intents.md) | `intent-scan` | Unvalidated filler data, unbound settlement oracle, missing deadline enforcement, filler-controlled repayment |
+| [ERC-6900 / ERC-7579 modular accounts](modular-account.md) | `modular-account-scan` | Unguarded module install, missing module-type check, validator selector bypass, unnamespaced module storage |
 
 Transient-storage accounting hazards (EIP-1153 dangling/stale/gated transient
 state) are covered by the `standard_static_analyzers` reentrancy-lock scan; see

@@ -2898,6 +2898,24 @@ def _cmd_restaking_scan(args: argparse.Namespace) -> None:
     _fold_scan_into_static_analysis(args, scan_repo(repo), "restaking-scan")
 
 
+def _cmd_intent_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.intent_scan import scan_repo
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(args, scan_repo(repo), "intent-scan")
+
+
+def _cmd_modular_account_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.modular_account_scan import scan_repo
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(args, scan_repo(repo), "modular-account-scan")
+
+
 def _cmd_scan_all(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.scan_all import (
         fold_into_static_analysis,
@@ -6294,6 +6312,30 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_rs.set_defaults(func=_cmd_restaking_scan)
+
+    # ── 3.1.40 intent-scan ───────────────────────────────────────────
+    p_in = sub.add_parser(
+        "intent-scan",
+        help="Phase 3.1.40 — ERC-7683 cross-chain intent settlement safety → static-analysis.json",
+    )
+    p_in.add_argument("repo", type=Path, help="Path to the target repository")
+    p_in.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_in.set_defaults(func=_cmd_intent_scan)
+
+    # ── 3.1.41 modular-account-scan ──────────────────────────────────
+    p_ma = sub.add_parser(
+        "modular-account-scan",
+        help="Phase 3.1.41 — ERC-6900 / ERC-7579 modular smart-account safety → static-analysis.json",
+    )
+    p_ma.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ma.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ma.set_defaults(func=_cmd_modular_account_scan)
 
     # ── 3.4 detector-benchmark ───────────────────────────────────────
     p_db = sub.add_parser(
