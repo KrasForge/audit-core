@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 
+from audit_core.solana.checks import _common
 from audit_core.solana.detectors import DetectorContext, register
 from audit_core.solana.findings import Finding
 
@@ -36,7 +37,7 @@ class TokenCompatibility:
             for i, line in enumerate(sf.lines, start=1):
                 if line.strip().startswith("//"):
                     continue
-                if _HARDCODED.search(line):
+                if _HARDCODED.search(_common.strip_literals(line)):
                     findings.append(Finding(
                         detector=self.id,
                         category=self.category,

@@ -62,6 +62,25 @@ DEADLINE_HINT = re.compile(
 # the first generic/path segment, which is all the detectors need.
 _PARAM_RE = re.compile(r"(?P<name>\w+)\s*:\s*(?P<ty>[\w.]+(?:<[^>]*>)?)")
 
+_STRING_LITERAL = re.compile(r'"(?:\\.|[^"\\])*"')
+
+
+def strip_literals(line: str) -> str:
+    """Blank string-literal contents and drop any trailing ``//`` comment.
+
+    A line-scanning detector that looks for an amount-like word plus an
+    arithmetic operator / ``/`` / narrow width must not treat the prose inside a
+    string literal or a trailing comment as code: a trace message or an oracle
+    pair id like "ETH/USD" is not arithmetic. Real code never lives inside a
+    string, so blanking the contents is safe; callers still report the original
+    line/context.
+    """
+    line = _STRING_LITERAL.sub('""', line)
+    idx = line.find("//")
+    if idx != -1:
+        line = line[:idx]
+    return line
+
 
 def params(fn: source.AikenFn) -> list[tuple[str, str]]:
     """Return ``(name, type)`` pairs parsed from *fn*'s parameter list."""

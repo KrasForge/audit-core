@@ -101,10 +101,10 @@ class TestDetectorRegistry:
             "cardano.unchecked-mint",
         } <= ids
 
-    def test_registry_has_eighteen_detectors(self):
+    def test_registry_has_twenty_three_detectors(self):
         import audit_core.cardano.checks  # noqa: F401
 
-        assert len(all_detectors()) == 18
+        assert len(all_detectors()) == 23
 
     def test_run_findings_shape_on_quiet_source(self, tmp_path):
         # A non-program source triggers no findings, but every detector still runs.

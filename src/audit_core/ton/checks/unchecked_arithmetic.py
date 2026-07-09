@@ -40,11 +40,12 @@ class UncheckedArithmetic:
             for i, raw in enumerate(sf.text.splitlines(), start=1):
                 if _is_noise(raw):
                     continue
-                if _GUARDED.search(raw):
+                code = _common.strip_literals(raw)
+                if _GUARDED.search(code):
                     continue
-                if not _common.AMOUNT_HINT.search(raw):
+                if not _common.AMOUNT_HINT.search(code):
                     continue
-                m = _ARITH.search(raw) or _ASSIGN_ARITH.search(raw)
+                m = _ARITH.search(code) or _ASSIGN_ARITH.search(code)
                 if not m:
                     continue
                 findings.append(Finding(

@@ -14,6 +14,26 @@ from audit_core.move_lang.detectors import DetectorContext
 # A capability type: a struct whose name reads like a capability handle.
 CAP_NAME = re.compile(r"\b\w*(Cap|Capability|AdminCap|OwnerCap|MintCap|TreasuryCap)\b")
 
+_STRING_LITERAL = re.compile(r'"(?:\\.|[^"\\])*"')
+
+
+def strip_literals(line: str) -> str:
+    """Blank string-literal contents and drop any trailing ``//`` comment.
+
+    A line-scanning detector that looks for an amount-like word plus an
+    arithmetic operator / ``/`` / narrow cast / hardcoded decimal must not treat
+    the prose inside a string literal or a trailing comment as code (a Move
+    ``abort`` message or an oracle pair id like "ETH/USD" is not arithmetic).
+    Real code never lives inside a string, so blanking is safe; callers still
+    report the original line.
+    """
+    line = _STRING_LITERAL.sub('""', line)
+    idx = line.find("//")
+    if idx != -1:
+        line = line[:idx]
+    return line
+
+
 def functions(ctx: DetectorContext) -> list[source.MoveFunction]:
     cache = ctx._parse_cache
     if "functions" not in cache:

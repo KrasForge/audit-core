@@ -610,4 +610,216 @@ validator claim {
 }
 """,
     },
+    "mev-ordering": {
+        "bad": """
+use aiken/collection/list
+use cardano/assets
+use cardano/transaction.{Transaction, OutputReference}
+
+pub type Datum {
+  trader: ByteArray,
+  amount_out: Int,
+}
+
+pub type Redeemer {
+  Swap
+}
+
+validator dex_swap {
+  spend(datum: Option<Datum>, redeemer: Redeemer, own_ref: OutputReference, self: Transaction) {
+    expect Some(d) = datum
+    expect Some(out) = list.find(self.outputs, fn(o) { o.address == d.trader })
+    assets.lovelace_of(out.value) > 0
+  }
+}
+""",
+        "good": """
+use aiken/collection/list
+use cardano/assets
+use cardano/transaction.{Transaction, OutputReference}
+
+pub type Datum {
+  trader: ByteArray,
+  min_receive: Int,
+}
+
+pub type Redeemer {
+  Swap
+}
+
+validator dex_swap {
+  spend(datum: Option<Datum>, redeemer: Redeemer, own_ref: OutputReference, self: Transaction) {
+    expect Some(d) = datum
+    expect Some(out) = list.find(self.outputs, fn(o) { o.address == d.trader })
+    // enforce the trader-specified minimum received amount (slippage bound)
+    assets.lovelace_of(out.value) >= d.min_receive
+  }
+}
+""",
+    },
+    "weak-randomness": {
+        "bad": """
+use cardano/transaction.{Transaction, OutputReference}
+
+pub type Datum {
+  players: List<ByteArray>,
+}
+
+pub type Redeemer {
+  DrawWinner
+}
+
+validator lottery {
+  spend(datum: Option<Datum>, redeemer: Redeemer, own_ref: OutputReference, self: Transaction) {
+    expect Some(d) = datum
+    let seed = interval_start(self.validity_range)
+    let winner_index = seed % 10
+    winner_index >= 0
+  }
+}
+""",
+        "good": """
+use cardano/transaction.{Transaction, OutputReference}
+
+pub type Datum {
+  commitment: ByteArray,
+}
+
+pub type Redeemer {
+  RevealWinner(ByteArray, ByteArray)
+}
+
+validator lottery {
+  spend(datum: Option<Datum>, redeemer: Redeemer, own_ref: OutputReference, self: Transaction) {
+    expect Some(d) = datum
+    expect RevealWinner(salt, revealed) = redeemer
+    // commit-reveal: the seed was committed ahead of time and is revealed here
+    expect commit_hash(salt, revealed) == d.commitment
+    let winner_index = draw_from(revealed) % 10
+    winner_index >= 0
+  }
+}
+""",
+    },
+    "signature-safety": {
+        "bad": """
+use cardano/transaction.{Transaction, OutputReference}
+
+pub type Datum {
+  pubkey: ByteArray,
+}
+
+pub type Redeemer {
+  Authorize(ByteArray, ByteArray)
+}
+
+validator gate {
+  spend(datum: Option<Datum>, redeemer: Redeemer, own_ref: OutputReference, self: Transaction) {
+    expect Some(d) = datum
+    expect Authorize(message, sig) = redeemer
+    verify_ed25519_signature(d.pubkey, message, sig)
+  }
+}
+""",
+        "good": """
+use cardano/transaction.{Transaction, OutputReference}
+
+pub type Datum {
+  pubkey: ByteArray,
+  deadline: Int,
+}
+
+pub type Redeemer {
+  Authorize(ByteArray, ByteArray)
+}
+
+validator gate {
+  spend(datum: Option<Datum>, redeemer: Redeemer, own_ref: OutputReference, self: Transaction) {
+    expect Some(d) = datum
+    expect Authorize(message, sig) = redeemer
+    // the signed message is bound to a deadline enforced against the tx clock
+    let before_deadline = interval_start(self.validity_range) <= d.deadline
+    before_deadline && verify_ed25519_signature(d.pubkey, message, sig)
+  }
+}
+""",
+    },
+    "staking-control": {
+        "bad": """
+use cardano/transaction.{Transaction}
+use cardano/address.{Credential}
+
+pub type Redeemer {
+  WithdrawRewards
+}
+
+validator staking {
+  withdraw(redeemer: Redeemer, credential: Credential, self: Transaction) {
+    True
+  }
+}
+""",
+        "good": """
+use cardano/transaction.{Transaction}
+use cardano/address.{Credential}
+
+pub type Redeemer {
+  WithdrawRewards
+}
+
+validator staking(owner: ByteArray) {
+  withdraw(redeemer: Redeemer, credential: Credential, self: Transaction) {
+    // only the operator may withdraw this script's staking rewards
+    must_be_signed_by(self, owner)
+  }
+}
+""",
+    },
+    "output-address-check": {
+        "bad": """
+use aiken/collection/list
+use cardano/assets
+use cardano/transaction.{Transaction, OutputReference}
+
+pub type Datum {
+  recipient: ByteArray,
+  amount: Int,
+}
+
+pub type Redeemer {
+  Payout
+}
+
+validator payout {
+  spend(datum: Option<Datum>, redeemer: Redeemer, own_ref: OutputReference, self: Transaction) {
+    expect Some(d) = datum
+    expect Some(out) = list.find(self.outputs, fn(o) { assets.lovelace_of(o.value) >= d.amount })
+    assets.lovelace_of(out.value) >= d.amount
+  }
+}
+""",
+        "good": """
+use aiken/collection/list
+use cardano/assets
+use cardano/transaction.{Transaction, OutputReference}
+
+pub type Datum {
+  recipient: ByteArray,
+  amount: Int,
+}
+
+pub type Redeemer {
+  Payout
+}
+
+validator payout {
+  spend(datum: Option<Datum>, redeemer: Redeemer, own_ref: OutputReference, self: Transaction) {
+    expect Some(d) = datum
+    // the payout output is pinned to the recorded recipient address
+    expect Some(out) = list.find(self.outputs, fn(o) { o.address == d.recipient })
+    assets.lovelace_of(out.value) >= d.amount
+  }
+}
+""",
+    },
 }

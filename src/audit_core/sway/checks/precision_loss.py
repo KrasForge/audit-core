@@ -40,14 +40,15 @@ class PrecisionLoss:
                 line = raw.strip()
                 if line.startswith("//"):
                     continue
-                if not _CAST.search(line):
+                code = _common.strip_literals(line)
+                if not _CAST.search(code):
                     continue
-                if not _common.AMOUNT_HINT.search(line):
+                if not _common.AMOUNT_HINT.search(code):
                     continue
-                if _CHECKED_CONVERSION.search(line):
+                if _CHECKED_CONVERSION.search(code):
                     continue
-                prev_line = lines[i - 1].strip() if i > 0 else ""
-                if _BOUNDS_GUARD.search(line) or _BOUNDS_GUARD.search(prev_line):
+                prev_line = _common.strip_literals(lines[i - 1].strip()) if i > 0 else ""
+                if _BOUNDS_GUARD.search(code) or _BOUNDS_GUARD.search(prev_line):
                     continue
                 findings.append(Finding(
                     detector=self.id,

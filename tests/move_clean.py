@@ -7,6 +7,14 @@ half of ``tests/move_golden.py`` (single-axis, per-detector fixtures); this
 file combines them into coherent, multi-axis contracts so the full detector
 registry (``all_detectors()``) can be run over each one and assert zero
 findings -- see ``tests/test_pack_precision.py``.
+
+Contracts 5-7 (#747) deliberately make the *risky* shape PRESENT so each
+detector's SAFE path is genuinely traversed rather than skipped for want of the
+shape: a hot-potato flash-loan flow (economic-invariant) with a bare-``Coin``
+merge (native-value-accounting), a staking vault whose literal ``* /`` share
+math is closed by an empty-vault guard (vault-share-accounting) and widened to
+u128 (precision-loss), and a Sui coin vault whose one-time witness is validated
+inside a public, non-``init`` function (witness-ownership's checked branch).
 """
 
 from __future__ import annotations
@@ -163,6 +171,127 @@ module 0xA::dex {
     public fun collect(fee: coin::Coin<AptosCoin>) acquires Treasury {
         let t = borrow_global_mut<Treasury>(@0xA);
         coin::merge(&mut t.coin, fee);
+    }
+}
+""",
+    # 5. Aptos flash-loan lending: economic-invariant (a real hot-potato
+    #    FlashReceipt -- a struct with NO abilities -- is PRESENT, so the
+    #    detector's flash-loan loop actually runs instead of early-returning;
+    #    it stays quiet because no function returns value AND the receipt
+    #    together), native-value-accounting (a *bare* Coin<AptosCoin> taken by
+    #    value is always merged back into the reserve -- the earlier `coin::Coin`
+    #    spelling never reached this detector's Coin-parameter path),
+    #    resource-leak (acquires matches every borrow_global_mut), reentrancy
+    #    (borrowed state is written before the external coin:: interaction).
+    """
+module 0xA::lending {
+    struct Reserve has key { funds: Coin<AptosCoin>, borrowed: u64 }
+    struct FlashReceipt { amount: u64 }
+
+    public fun borrow(amount: u64): Coin<AptosCoin> acquires Reserve {
+        assert!(amount > 0, 1);
+        let reserve = borrow_global_mut<Reserve>(@0xA);
+        reserve.borrowed = reserve.borrowed + amount;
+        coin::extract(&mut reserve.funds, amount)
+    }
+
+    public fun open(amount: u64): FlashReceipt {
+        FlashReceipt { amount }
+    }
+
+    public fun repay(payment: Coin<AptosCoin>, receipt: FlashReceipt) acquires Reserve {
+        let FlashReceipt { amount } = receipt;
+        let reserve = borrow_global_mut<Reserve>(@0xA);
+        reserve.borrowed = reserve.borrowed - amount;
+        coin::merge(&mut reserve.funds, payment);
+    }
+}
+""",
+    # 6. Aptos staking vault: vault-share-accounting (the raw `amount * shares /
+    #    assets` share math is literally PRESENT -- so the detector's share-math
+    #    branch actually runs -- and is closed by the empty-vault
+    #    `total_shares == 0` guard; the earlier vault used mul_div_floor, whose
+    #    absence of a bare `* /` never reached this branch), precision-loss (the
+    #    same mul-div line widens each operand to u128 before the multiply, so
+    #    the u128 skip is genuinely taken), access-control (public(friend) gated
+    #    by an AdminCap parameter), public-entry-exposure / input-validation
+    #    (the entry asserts its amount before touching global state), reentrancy
+    #    (all state is written before coin::transfer). Pool balances are held as
+    #    u128 throughout so the widened math never needs a narrowing `as u64`.
+    """
+module 0xA::staking {
+    struct AdminCap has key { id: address }
+    struct Pool has key {
+        total_shares: u128,
+        total_assets: u128,
+        reward_rate: u64,
+    }
+
+    public entry fun stake(user: &signer, amount: u64) acquires Pool {
+        assert!(amount > 0, 1);
+        let pool = borrow_global_mut<Pool>(@0xA);
+        let shares = if (pool.total_shares == 0) {
+            (amount as u128)
+        } else {
+            (amount as u128) * pool.total_shares / pool.total_assets
+        };
+        pool.total_shares = pool.total_shares + shares;
+        pool.total_assets = pool.total_assets + (amount as u128);
+        coin::transfer(user, amount);
+    }
+
+    public(friend) fun set_reward_rate(_cap: &AdminCap, rate: u64) acquires Pool {
+        let pool = borrow_global_mut<Pool>(@0xA);
+        pool.reward_rate = rate;
+    }
+
+    public fun total_value(): u128 acquires Pool {
+        borrow_global<Pool>(@0xA).total_assets
+    }
+}
+""",
+    # 7. Sui coin vault: witness-ownership (a one-time-witness type reaches a
+    #    PUBLIC, non-`init` function `finalize` that validates it with
+    #    is_one_time_witness -- the detector's real checked-safe branch, which
+    #    an init-only fixture skips before ever reaching), sui-object-ownership
+    #    (the shared Registry and the wrapped Vault both keep `key` only, never
+    #    `store`, so neither can be wrapped out of shared state),
+    #    generic-type-confusion (the phantom-typed `open<T>` produces a
+    #    Vault<T> only against a witness of T), native-value-accounting (a bare
+    #    Coin<T> is joined into the vault's Balance, never inspected and
+    #    dropped).
+    """
+module ex::coin_vault {
+    use sui::types;
+    use sui::transfer;
+    use sui::object;
+    use sui::balance;
+    use sui::coin;
+
+    struct COIN_VAULT has drop {}
+
+    struct SETUP_PROOF has drop {}
+
+    struct Registry has key { id: UID, vaults: u64 }
+
+    struct Vault<phantom T> has key { id: UID, funds: Balance<T> }
+
+    fun init(otw: COIN_VAULT, ctx: &mut TxContext) {
+        assert!(types::is_one_time_witness(&otw), 0);
+        transfer::share_object(Registry { id: object::new(ctx), vaults: 0 });
+    }
+
+    public fun finalize(proof: SETUP_PROOF, reg: &mut Registry) {
+        assert!(types::is_one_time_witness(&proof), 0);
+        reg.vaults = reg.vaults + 1;
+    }
+
+    public fun open<T>(_witness: T, ctx: &mut TxContext): Vault<T> {
+        Vault { id: object::new(ctx), funds: balance::zero<T>() }
+    }
+
+    public fun fund<T>(vault: &mut Vault<T>, payment: Coin<T>) {
+        balance::join(&mut vault.funds, coin::into_balance(payment));
     }
 }
 """,

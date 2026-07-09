@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import re
 
+from audit_core.soroban.checks import _common
 from audit_core.soroban.detectors import DetectorContext, register
 from audit_core.soroban.findings import Finding
 
@@ -44,11 +45,12 @@ class PrecisionLoss:
                 line = raw.strip()
                 if line.startswith("//"):
                     continue
-                if not _CAST.search(line):
+                code = _common.strip_literals(line)
+                if not _CAST.search(code):
                     continue
-                if not _AMOUNT_HINT.search(line):
+                if not _AMOUNT_HINT.search(code):
                     continue
-                if _CHECKED.search(line):
+                if _CHECKED.search(code):
                     continue
                 findings.append(Finding(
                     detector=self.id,

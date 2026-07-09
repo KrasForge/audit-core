@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 
+from audit_core.move_lang.checks import _common
 from audit_core.move_lang.detectors import DetectorContext, register
 from audit_core.move_lang.findings import Finding
 
@@ -33,7 +34,8 @@ class TokenCompatibility:
                 stripped = line.strip()
                 if stripped.startswith("//"):
                     continue
-                if _DECIMAL_LIT.search(line) or _HARDCODED_POW.search(line):
+                code = _common.strip_literals(line)
+                if _DECIMAL_LIT.search(code) or _HARDCODED_POW.search(code):
                     findings.append(Finding(
                         detector=self.id,
                         category=self.category,

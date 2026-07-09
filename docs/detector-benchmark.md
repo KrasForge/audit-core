@@ -57,6 +57,16 @@ is corpus-agnostic. Because the labels are curated by hand, precision on this se
 set reflects cross-talk between detectors rather than field precision on
 production code, which a larger labeled corpus would measure.
 
+## Cross-pass clean-corpus floor
+
+This benchmark scores individual shapes over a labeled corpus. The companion
+[per-pack precision benchmark](pack-precision.md) adds the breadth guard for the
+EVM side too: `tests/test_evm_precision.py` runs the full `scan_all` pass set over
+a corpus of fully-defensive Solidity contracts (`tests/evm_clean.py`) and asserts
+zero findings, so a contract that is safe on *every* axis at once trips nothing.
+A pass tightened to clear a false positive there must still keep full recall here
+(`test_seed_corpus_full_recall`).
+
 ## Testing
 
 Tests cover the metric math on a synthetic corpus, a false-negative case, the seed

@@ -12,6 +12,19 @@ Shapes:
   * ``L1L2Bridge``      -- an L1<->L2 messaging bridge with an upgrade path.
   * ``AmmGovernor``     -- an AMM swap + oracle read + on-chain governance.
   * ``AccountRegistry`` -- a Starknet account (__validate__) + meta-tx relay.
+
+The later shapes deepen the corpus (#747) by making a previously-absent *risky*
+shape PRESENT but GUARDED, so the detector's safe path is genuinely traversed
+rather than skipped for lack of the shape:
+  * ``StakingDistributor`` -- a bounded batch loop that actually iterates a
+    growable ``Vec::len()`` (dos-griefing safe path: unbounded length + a
+    ``count <= MAX`` batch guard).
+  * ``SnapshotGovernor``   -- vote weight read via a ``balance_of``-style call
+    but taken at a proposal snapshot (governance-flashloan safe path: spot
+    balance shape present + snapshot binding).
+  * ``AssetRouter``        -- decimal scaling that hardcodes an 18-decimal unit
+    only as a fast path alongside a dynamic ``decimals()`` read
+    (token-compatibility safe path: hardcoded scale present + dynamic decimals).
 """
 
 from __future__ import annotations
@@ -221,4 +234,181 @@ mod AccountRegistry {
 }
 """
 
-CLEAN: list[str] = [_VAULT, _BRIDGE, _AMM_GOVERNOR, _ACCOUNT_REGISTRY]
+_STAKING_DISTRIBUTOR = """
+#[starknet::contract]
+mod StakingDistributor {
+    #[storage]
+    struct Storage {
+        owner: ContractAddress,
+        reward_token: ContractAddress,
+        reward_per_token: u256,
+        stakers: Vec<ContractAddress>,
+        staked: LegacyMap<ContractAddress, u256>,
+        accrued: LegacyMap<ContractAddress, u256>,
+        total_staked: u256,
+    }
+
+    fn set_owner(ref self: ContractState, new_owner: ContractAddress) {
+        assert(get_caller_address() == self.owner.read(), 'not owner');
+        assert(!new_owner.is_zero(), 'zero addr');
+        self.owner.write(new_owner);
+    }
+
+    fn set_reward_token(ref self: ContractState, reward_token: ContractAddress) {
+        assert(get_caller_address() == self.owner.read(), 'not owner');
+        assert(!reward_token.is_zero(), 'zero addr');
+        self.reward_token.write(reward_token);
+    }
+
+    fn set_reward_per_token(ref self: ContractState, rate: u256) {
+        assert(get_caller_address() == self.owner.read(), 'not owner');
+        self.reward_per_token.write(rate);
+    }
+
+    fn stake(ref self: ContractState, amount: u256) {
+        let caller = get_caller_address();
+        self.staked.write(caller, self.staked.read(caller) + amount);
+        self.total_staked.write(self.total_staked.read() + amount);
+        self.stakers.append().write(caller);
+        let token = IERC20Dispatcher { contract_address: self.reward_token.read() };
+        token.transfer_from(caller, get_contract_address(), amount);
+    }
+
+    fn distribute_rewards(ref self: ContractState, start: u64, count: u64) {
+        assert(get_caller_address() == self.owner.read(), 'not owner');
+        assert(count <= 100, 'batch too large');
+        let n = self.stakers.len();
+        let end = if start + count < n { start + count } else { n };
+        let rate = self.reward_per_token.read();
+        let mut i = start;
+        loop {
+            if i >= end { break; }
+            let who = self.stakers.at(i).read();
+            let owed = self.staked.read(who) * rate;
+            self.accrued.write(who, self.accrued.read(who) + owed);
+            i += 1;
+        };
+    }
+
+    fn claim(ref self: ContractState) {
+        let caller = get_caller_address();
+        let amount = self.accrued.read(caller);
+        self.accrued.write(caller, 0);
+        let token = IERC20Dispatcher { contract_address: self.reward_token.read() };
+        token.transfer(caller, amount);
+    }
+}
+"""
+
+_SNAPSHOT_GOVERNOR = """
+#[starknet::contract]
+mod SnapshotGovernor {
+    #[storage]
+    struct Storage {
+        owner: ContractAddress,
+        gov_token: ContractAddress,
+        proposal_count: u32,
+        snapshot_block: LegacyMap<u32, u64>,
+        proposal_deadline: LegacyMap<u32, u64>,
+        votes_for: LegacyMap<u32, u256>,
+        has_voted: LegacyMap<(u32, ContractAddress), bool>,
+    }
+
+    fn set_owner(ref self: ContractState, new_owner: ContractAddress) {
+        assert(get_caller_address() == self.owner.read(), 'not owner');
+        assert(!new_owner.is_zero(), 'zero addr');
+        self.owner.write(new_owner);
+    }
+
+    fn create_proposal(ref self: ContractState, snapshot: u64, deadline: u64) -> u32 {
+        assert(get_caller_address() == self.owner.read(), 'not owner');
+        let id = self.proposal_count.read();
+        self.snapshot_block.write(id, snapshot);
+        self.proposal_deadline.write(id, deadline);
+        self.proposal_count.write(id + 1);
+        id
+    }
+
+    fn cast_vote(ref self: ContractState, proposal: u32, support: bool) {
+        let voter = get_caller_address();
+        assert(!self.has_voted.read((proposal, voter)), 'already voted');
+        assert(get_block_timestamp() <= self.proposal_deadline.read(proposal), 'closed');
+        let snap = self.snapshot_block.read(proposal);
+        let weight = self.past_balance_of(voter, snap);
+        self.has_voted.write((proposal, voter), true);
+        if support {
+            self.votes_for.write(proposal, self.votes_for.read(proposal) + weight);
+        }
+    }
+
+    fn past_balance_of(self: @ContractState, voter: ContractAddress, snap: u64) -> u256 {
+        let token = IVotesDispatcher { contract_address: self.gov_token.read() };
+        token.get_past_votes(voter, snap)
+    }
+}
+"""
+
+_ASSET_ROUTER = """
+#[starknet::contract]
+mod AssetRouter {
+    #[storage]
+    struct Storage {
+        owner: ContractAddress,
+        asset: ContractAddress,
+        oracle: ContractAddress,
+        balances: LegacyMap<ContractAddress, u256>,
+    }
+
+    fn set_owner(ref self: ContractState, new_owner: ContractAddress) {
+        assert(get_caller_address() == self.owner.read(), 'not owner');
+        assert(!new_owner.is_zero(), 'zero addr');
+        self.owner.write(new_owner);
+    }
+
+    fn set_asset(ref self: ContractState, asset: ContractAddress) {
+        assert(get_caller_address() == self.owner.read(), 'not owner');
+        assert(!asset.is_zero(), 'zero addr');
+        self.asset.write(asset);
+    }
+
+    fn to_base_units(self: @ContractState, amount: u256) -> u256 {
+        let token = IERC20Dispatcher { contract_address: self.asset.read() };
+        let decimals = token.decimals();
+        let unit = if decimals == 18 {
+            1000000000000000000_u256
+        } else {
+            pow(10_u256, decimals.into())
+        };
+        amount * unit
+    }
+
+    fn deposit(ref self: ContractState, amount: u256) {
+        let caller = get_caller_address();
+        self.balances.write(caller, self.balances.read(caller) + amount);
+        let token = IERC20Dispatcher { contract_address: self.asset.read() };
+        token.transfer_from(caller, get_contract_address(), amount);
+    }
+
+    fn oracle_price(self: @ContractState) -> u256 {
+        let oracle = IPragmaABIDispatcher { contract_address: self.oracle.read() };
+        let output = oracle.get_data_median(DataType::SpotEntry('BTC/USD'));
+        assert(get_block_timestamp() - output.last_updated_timestamp < 3600, 'stale');
+        output.price.into()
+    }
+
+    fn upgrade(ref self: ContractState, new_class: ClassHash) {
+        assert(get_caller_address() == self.owner.read(), 'not owner');
+        replace_class_syscall(new_class).unwrap_syscall();
+    }
+}
+"""
+
+CLEAN: list[str] = [
+    _VAULT,
+    _BRIDGE,
+    _AMM_GOVERNOR,
+    _ACCOUNT_REGISTRY,
+    _STAKING_DISTRIBUTOR,
+    _SNAPSHOT_GOVERNOR,
+    _ASSET_ROUTER,
+]

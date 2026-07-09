@@ -60,6 +60,27 @@ ink!, Rust/WASM, Soroban, Stylus, Sway, TON (FunC/Tact) and Cardano/Aiken. Each
 pack's context builder mirrors its real `from_sources` seam, including TON's
 per-file FunC-vs-Tact parser selection.
 
+## The EVM `scan-all` side has the same floor
+
+The EVM source-level passes get the identical all-axes-clean guard, one layer up
+from the [`detector-benchmark`](detector-benchmark.md). The labeled
+`detector-benchmark` corpus proves precision and recall per shape, but every
+"clean" case there is deliberately minimal and single-axis. `tests/evm_clean.py`
+(`CLEAN: list[str]`) instead holds a handful of fully-defensive, idiomatic
+Solidity contracts -- a token vault, an oracle-priced lending market, a
+staking-rewards contract, a snapshot governor with a timelock, an
+inflation-safe ERC4626 wrapper, and an upgradeable EIP-712 signature escrow --
+each written to be safe on every axis the ~35 `scan_all` passes check at once
+(access control, checked/SafeCast arithmetic, full Chainlink oracle validation,
+bounded loops, CEI + reentrancy guards, SafeERC20, slippage/deadline swaps,
+storage gaps + `_disableInitializers`, ERC4626 virtual-shares inflation guards,
+chain-id-bound EIP-712 signatures with a consumed nonce, and an EIP-1271 path).
+`tests/test_evm_precision.py` runs the full `scan_all` pass set over each and
+asserts **zero** findings, with a per-pass summary, a vacuous-corpus guard, and a
+positive control (an unsafe companion still trips several passes). The same
+fix-the-contract-before-the-detector rule applies, and any pass tightened must
+keep its `detector-benchmark` labels green (`test_seed_corpus_full_recall`).
+
 ## The rule when a clean contract trips a detector
 
 1. **Prefer fixing the contract.** A firing usually means the "clean" contract

@@ -45,9 +45,10 @@ class RoundingDirection:
                 line = raw.strip()
                 if line.startswith("//"):
                     continue
-                if not _DIVISION.search(line):
+                code = _common.strip_literals(line)
+                if not _DIVISION.search(code):
                     continue
-                if not _AMOUNT_HINT.search(line):
+                if not _AMOUNT_HINT.search(code):
                     continue
                 findings.append(Finding(
                     detector=self.id,

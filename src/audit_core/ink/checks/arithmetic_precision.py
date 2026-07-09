@@ -31,8 +31,9 @@ class ArithmeticPrecision:
             for m in _common.MESSAGE_FN.finditer(text):
                 brace = m.end() - 1
                 body = text[brace + 1:_common.body_end(text, brace)]
-                cast = _NARROWING_CAST.search(body)
-                if not cast or _CHECKED_CONV.search(body):
+                code = "\n".join(_common.strip_literals(ln) for ln in body.splitlines())
+                cast = _NARROWING_CAST.search(code)
+                if not cast or _CHECKED_CONV.search(code):
                     continue
                 findings.append(Finding(
                     detector=self.id,

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 
+from audit_core.move_lang.checks import _common
 from audit_core.move_lang.detectors import DetectorContext, register
 from audit_core.move_lang.findings import Finding
 
@@ -34,7 +35,8 @@ class ArithmeticOverflow:
                 stripped = line.strip()
                 if stripped.startswith("//"):
                     continue
-                if _DIV_BEFORE_MUL.search(line):
+                code = _common.strip_literals(line)
+                if _DIV_BEFORE_MUL.search(code):
                     findings.append(Finding(
                         detector=self.id,
                         category=self.category,
@@ -44,7 +46,7 @@ class ArithmeticOverflow:
                         file=sf.path,
                         line=i,
                     ))
-                if _NARROW_CAST.search(line) or (_U64_CAST.search(line) and wide_in_file):
+                if _NARROW_CAST.search(code) or (_U64_CAST.search(code) and wide_in_file):
                     findings.append(Finding(
                         detector=self.id,
                         category=self.category,

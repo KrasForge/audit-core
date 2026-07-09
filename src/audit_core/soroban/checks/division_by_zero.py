@@ -49,10 +49,11 @@ class DivisionByZero:
                 line = raw.strip()
                 if line.startswith("//"):
                     continue
-                m = _DIVISION.search(line)
+                code = _common.strip_literals(line)
+                m = _DIVISION.search(code)
                 if not m:
                     continue
-                if not _AMOUNT_HINT.search(line):
+                if not _AMOUNT_HINT.search(code):
                     continue
                 denom = m.group("denom")
                 if denom.isupper():

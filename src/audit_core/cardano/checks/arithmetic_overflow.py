@@ -50,9 +50,10 @@ class ArithmeticOverflow:
             for i, raw in enumerate(fn.body.splitlines()):
                 if _is_noise(raw):
                     continue
-                if not _common.AMOUNT_HINT.search(raw):
+                code = _common.strip_literals(raw)
+                if not _common.AMOUNT_HINT.search(code):
                     continue
-                m = _ARITH.search(raw)
+                m = _ARITH.search(code)
                 if not m:
                     continue
                 findings.append(Finding(
