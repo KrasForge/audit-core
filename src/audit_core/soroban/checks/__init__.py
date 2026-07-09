@@ -13,13 +13,21 @@ from __future__ import annotations
 from audit_core.soroban.checks import (  # noqa: F401
     _common,
     admin_access_control,
+    dos_griefing,
+    emergency_pause,
     input_validation,
     missing_require_auth,
+    oracle_validation,
+    reentrancy,
+    rounding_direction,
+    signature_safety,
     storage_ttl,
+    token_compatibility,
     unchecked_arithmetic,
     unsafe_cross_contract,
     unsafe_storage_key,
     upgrade_authority,
+    vault_shares,
 )
 from audit_core.soroban.detectors import DetectorContext, all_detectors, run_all
 from audit_core.soroban.findings import Finding

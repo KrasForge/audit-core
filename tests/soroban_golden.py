@@ -221,4 +221,227 @@ impl Registry {
 }
 """,
     },
+    "reentrancy": {
+        "bad": """
+use soroban_sdk::{contract, contractimpl, token, Address, Env};
+#[contract]
+pub struct Vault;
+#[contractimpl]
+impl Vault {
+    pub fn withdraw(env: Env, to: Address, amount: i128) {
+        to.require_auth();
+        let client = token::Client::new(&env, &to);
+        client.transfer(&env.current_contract_address(), &to, &amount);
+        env.storage().persistent().set(&to, &amount);
+    }
+}
+""",
+        "good": """
+use soroban_sdk::{contract, contractimpl, token, Address, Env};
+#[contract]
+pub struct Vault;
+#[contractimpl]
+impl Vault {
+    pub fn withdraw(env: Env, to: Address, amount: i128) {
+        to.require_auth();
+        env.storage().persistent().set(&to, &amount);
+        let client = token::Client::new(&env, &to);
+        client.transfer(&env.current_contract_address(), &to, &amount);
+    }
+}
+""",
+    },
+    "oracle-validation": {
+        "bad": """
+use soroban_sdk::{contract, contractimpl, Address, Env};
+#[contract]
+pub struct Lender;
+#[contractimpl]
+impl Lender {
+    pub fn liquidate(env: Env, oracle: Address) -> i128 {
+        let client = OracleClient::new(&env, &oracle);
+        let data = client.lastprice(&env);
+        data.price * 2
+    }
+}
+""",
+        "good": """
+use soroban_sdk::{contract, contractimpl, Address, Env};
+#[contract]
+pub struct Lender;
+#[contractimpl]
+impl Lender {
+    pub fn liquidate(env: Env, oracle: Address) -> i128 {
+        let client = OracleClient::new(&env, &oracle);
+        let data = client.lastprice(&env);
+        if data.timestamp + 300 < env.ledger().timestamp() { panic!("stale"); }
+        data.price * 2
+    }
+}
+""",
+    },
+    "rounding-direction": {
+        "bad": """
+use soroban_sdk::{contract, contractimpl};
+#[contract]
+pub struct Vault;
+#[contractimpl]
+impl Vault {
+    pub fn preview_redeem(shares: i128, total_assets: i128, total_shares: i128) -> i128 {
+        shares * total_assets / total_shares
+    }
+}
+""",
+        "good": """
+use soroban_sdk::{contract, contractimpl};
+#[contract]
+pub struct Vault;
+#[contractimpl]
+impl Vault {
+    pub fn preview_redeem(shares: i128, total_assets: i128, total_shares: i128) -> i128 {
+        mul_div(shares, total_assets, total_shares)
+    }
+}
+""",
+    },
+    "vault-share-accounting": {
+        "bad": """
+use soroban_sdk::{contract, contractimpl, Address, Env};
+#[contract]
+pub struct Vault;
+#[contractimpl]
+impl Vault {
+    pub fn deposit(env: Env, token: Address, amount: i128) -> i128 {
+        let bal = TokenClient::new(&env, &token).balance(&env.current_contract_address());
+        let shares = amount * 1000 / bal;
+        shares
+    }
+}
+""",
+        "good": """
+use soroban_sdk::{contract, contractimpl, Address, Env};
+#[contract]
+pub struct Vault;
+#[contractimpl]
+impl Vault {
+    pub fn deposit(env: Env, token: Address, amount: i128) -> i128 {
+        let bal = TokenClient::new(&env, &token).balance(&env.current_contract_address());
+        let shares = if bal == 0 { amount } else { amount * 1000 / bal };
+        shares
+    }
+}
+""",
+    },
+    "token-compatibility": {
+        "bad": """
+use soroban_sdk::{contract, contractimpl};
+#[contract]
+pub struct Pricer;
+#[contractimpl]
+impl Pricer {
+    pub fn normalize(amount: i128) -> i128 {
+        amount * 10i128.pow(7)
+    }
+}
+""",
+        "good": """
+use soroban_sdk::{contract, contractimpl, Address, Env};
+#[contract]
+pub struct Pricer;
+#[contractimpl]
+impl Pricer {
+    pub fn normalize(env: Env, token: Address, amount: i128) -> i128 {
+        let d = TokenClient::new(&env, &token).decimals();
+        amount * 10i128.pow(d)
+    }
+}
+""",
+    },
+    "dos-griefing": {
+        "bad": """
+use soroban_sdk::{contract, contractimpl, Address, Env, Vec};
+#[contract]
+pub struct Airdrop;
+#[contractimpl]
+impl Airdrop {
+    pub fn batch(env: Env, recipients: Vec<Address>) {
+        for r in recipients.iter() {
+            env.storage().persistent().set(&r, &0i128);
+        }
+    }
+}
+""",
+        "good": """
+use soroban_sdk::{contract, contractimpl, Address, Env, Vec};
+#[contract]
+pub struct Airdrop;
+#[contractimpl]
+impl Airdrop {
+    pub fn batch(env: Env, recipients: Vec<Address>) {
+        if recipients.len() > 100 { panic!("too many"); }
+        for r in recipients.iter() {
+            env.storage().persistent().set(&r, &0i128);
+        }
+    }
+}
+""",
+    },
+    "emergency-pause": {
+        "bad": """
+use soroban_sdk::{contract, contractimpl, token, Address, Env};
+#[contract]
+pub struct Vault;
+#[contractimpl]
+impl Vault {
+    pub fn withdraw(env: Env, to: Address, amount: i128) {
+        to.require_auth();
+        let client = token::Client::new(&env, &to);
+        client.transfer(&env.current_contract_address(), &to, &amount);
+    }
+}
+""",
+        "good": """
+use soroban_sdk::{contract, contractimpl, token, Address, Env, Symbol};
+#[contract]
+pub struct Vault;
+#[contractimpl]
+impl Vault {
+    pub fn withdraw(env: Env, to: Address, amount: i128) {
+        to.require_auth();
+        let paused: bool = env.storage().instance()
+            .get(&Symbol::new(&env, "PAUSED")).unwrap_or(false);
+        if paused { panic!("paused"); }
+        let client = token::Client::new(&env, &to);
+        client.transfer(&env.current_contract_address(), &to, &amount);
+    }
+}
+""",
+    },
+    "signature-safety": {
+        "bad": """
+use soroban_sdk::{contract, contractimpl, Bytes, BytesN, Env};
+#[contract]
+pub struct Claimer;
+#[contractimpl]
+impl Claimer {
+    pub fn claim(env: Env, msg: Bytes, sig: BytesN<64>, pk: BytesN<32>) {
+        env.crypto().ed25519_verify(&pk, &msg, &sig);
+        env.storage().persistent().set(&pk, &true);
+    }
+}
+""",
+        "good": """
+use soroban_sdk::{contract, contractimpl, Bytes, BytesN, Env};
+#[contract]
+pub struct Claimer;
+#[contractimpl]
+impl Claimer {
+    pub fn claim(env: Env, msg: Bytes, sig: BytesN<64>, pk: BytesN<32>, nonce: u64) {
+        env.crypto().ed25519_verify(&pk, &msg, &sig);
+        if env.storage().persistent().has(&nonce) { panic!("replay"); }
+        env.storage().persistent().set(&nonce, &true);
+    }
+}
+""",
+    },
 }

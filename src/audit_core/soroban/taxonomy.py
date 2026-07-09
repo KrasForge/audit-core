@@ -91,6 +91,67 @@ _CATEGORIES: tuple[Category, ...] = (
         "integer / Symbol argument) rather than a typed DataKey enum, so keys "
         "from different namespaces can collide and overwrite each other.",
     ),
+    Category(
+        "reentrancy",
+        "Cross-contract reentrancy",
+        "high",
+        "A contract updates its storage after invoking another contract (a token "
+        "transfer or cross-contract call), so the callee can re-enter with stale "
+        "state; checks-effects-interactions is violated.",
+    ),
+    Category(
+        "oracle-validation",
+        "Oracle / price-feed validation",
+        "high",
+        "A price or oracle read (e.g. a Reflector feed) is consumed without a "
+        "staleness / timestamp / confidence check, so a stale or manipulated "
+        "price can be acted on.",
+    ),
+    Category(
+        "rounding-direction",
+        "Rounding / precision direction",
+        "medium",
+        "Integer division on amount-like values runs with no explicit rounding "
+        "direction, so truncation can favour the user and be farmed (share/asset "
+        "conversions, fees).",
+    ),
+    Category(
+        "vault-share-accounting",
+        "Vault / share accounting",
+        "high",
+        "Share amounts are derived from a raw token balance rather than a tracked "
+        "total, exposing the vault to the first-depositor / inflation attack when "
+        "no minimum-liquidity or first-deposit guard is present.",
+    ),
+    Category(
+        "token-compatibility",
+        "Token compatibility",
+        "medium",
+        "Token decimals or scaling factors are hardcoded instead of read from the "
+        "token contract, so a token with different precision is mispriced.",
+    ),
+    Category(
+        "dos-griefing",
+        "Denial of service / griefing",
+        "medium",
+        "An entrypoint iterates over a caller-controlled collection with no upper "
+        "bound, so an attacker can grow the input until the call exceeds the "
+        "resource budget and bricks the entrypoint for everyone.",
+    ),
+    Category(
+        "emergency-pause",
+        "Emergency pause / liveness",
+        "medium",
+        "A contract moves funds but ships no pause / guardian / circuit-breaker "
+        "mechanism, so it cannot be stopped while an exploit is in progress.",
+    ),
+    Category(
+        "signature-safety",
+        "Signature safety / replay",
+        "high",
+        "A custom signature is verified (ed25519 / secp256k1) without binding a "
+        "nonce, ledger, or expiration, so the signature can be replayed.",
+    ),
 )
 
 CATEGORIES: dict[str, Category] = {c.id: c for c in _CATEGORIES}
