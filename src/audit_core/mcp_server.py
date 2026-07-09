@@ -3057,6 +3057,37 @@ async def economic_modeling(
     return await _write_and_return(p6 / "economic-modeling.json", result.to_dict(), ctx)
 
 
+@mcp.tool()
+async def exploit_chains(
+    repo: str,
+    output_dir: str | None = None,
+    framework: str = "foundry",
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 6.7 — Chained / multi-step exploit construction.
+
+    Constructs ranked multi-step attack chains from validated-findings.json:
+    findings become nodes, edges are shared code tokens or known
+    capability→impact pairs (e.g. access-control → theft), each connected
+    component of size >= 2 is a chain ordered enabler → pivot → extractor, with a
+    combined severity (Critical when it reaches theft/insolvency) and a single
+    multi-step Foundry PoC scaffold per chain. Independent findings never chain.
+    Writes p6_exploit_development/exploit-chains.json (+ chain-poc-scaffolds/).
+    """
+    from audit_core.phases.p6_exploit_development.chained_exploit import (
+        run_chained_exploit,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p6 = o / "p6_exploit_development"
+    validated = _upstream(o, "p6_exploit_development", "validated-findings.json")
+    candidates = _upstream(o, "p6_exploit_development", "exploit-prep.json")
+    result = run_chained_exploit(
+        validated, candidates=candidates or None, output_dir=o, framework=framework,
+    )
+    return await _write_and_return(p6 / "exploit-chains.json", result, ctx)
+
+
 # ── Phase 7 Tools ──────────────────────────────────────────────────────
 
 
@@ -3538,6 +3569,7 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "test-results.json": ("p5_dynamic_analysis", "Test results: run outcomes, violations, coverage"),
     "mutation-results.json": ("p5_dynamic_analysis", "Mutation testing: plan, survivors, score"),
     "exploit-prep.json": ("p6_exploit_development", "Exploit prep: candidates with economics"),
+    "exploit-chains.json": ("p6_exploit_development", "Chained exploits: ranked multi-step attack chains"),
     "exploit-validation.json": ("p6_exploit_development", "Exploit validation: checklists, incentives"),
     "validated-findings.json": ("p6_exploit_development", "Validated findings: proven/discarded with PoCs and economics"),
     "economic-modeling.json": ("p6_exploit_development", "Economic modeling: profitability, cascade, governance cost, MEV, emission, ERC properties, radCAD"),

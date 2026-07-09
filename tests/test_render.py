@@ -45,7 +45,7 @@ class TestRegistry:
             "test-prep.json", "test-workspace.json", "test-results.json",
             "mutation-results.json",
             "exploit-prep.json", "exploit-validation.json", "validated-findings.json",
-            "economic-modeling.json",
+            "economic-modeling.json", "exploit-chains.json",
             "severity-prep.json", "severity-calibration.json", "triaged-findings.json",
             "report-prep.json", "report-validation.json", "report.json",
             "remediation.json",

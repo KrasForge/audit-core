@@ -2499,6 +2499,34 @@ def _render_economic_modeling(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_exploit_chains(d: dict) -> str:
+    chains = d.get("chains", [])
+    parts: list[str] = [_h1("Chained / Multi-step Exploits")]
+    parts.append(f"**Chains constructed:** {len(chains)}")
+
+    for chain in chains:
+        parts.append(_h2(
+            f"{chain.get('id', '')} — {chain.get('title', '')} "
+            f"[{chain.get('combinedSeverity', '')}]"
+        ))
+        if chain.get("combinedImpact"):
+            parts.append(f"**Combined impact:** {chain['combinedImpact']}")
+        if chain.get("rationale"):
+            parts.append(f"_{chain['rationale']}_")
+        steps = chain.get("steps", [])
+        parts.append(_table(
+            ["#", "Role", "Finding", "Classification", "Precondition", "Postcondition"],
+            [[str(s.get("order", "")), s.get("role", ""), s.get("findingId", ""),
+              s.get("classification", ""), s.get("precondition", ""),
+              s.get("postcondition", "")] for s in steps],
+        ))
+        if chain.get("pocScaffoldPath"):
+            parts.append(f"**PoC scaffold:** `{chain['pocScaffoldPath']}`")
+
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
 # ---------------------------------------------------------------------------
 # Renderer registry
 # ---------------------------------------------------------------------------
@@ -2642,6 +2670,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "exploit-validation.json": _render_exploit_validation,
     "validated-findings.json": _render_validated_findings,
     "economic-modeling.json": _render_economic_modeling,
+    "exploit-chains.json": _render_exploit_chains,
     # Phase 7
     "severity-prep.json": _render_severity_prep,
     "severity-calibration.json": _render_severity_calibration,

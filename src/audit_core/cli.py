@@ -3573,6 +3573,37 @@ def _cmd_validated_findings(args: argparse.Namespace) -> None:
     _emit(vf_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
+def _cmd_exploit_chains(args: argparse.Namespace) -> None:
+    from audit_core.phases.p6_exploit_development.chained_exploit import (
+        run_chained_exploit,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p6_dir = output_dir / "p6_exploit_development"
+
+    validated = _load_json(
+        args.validated_findings, p6_dir / "validated-findings.json",
+        None, "validated-findings.json",
+    )
+    candidates = _load_json(
+        args.exploit_prep, p6_dir / "exploit-prep.json", None, "exploit-prep.json",
+    )
+
+    result = run_chained_exploit(
+        validated,
+        candidates=candidates or None,
+        output_dir=output_dir,
+        framework=args.framework,
+    )
+
+    out_path = p6_dir / "exploit-chains.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(out_path, result, markdown=getattr(args, "markdown", False))
+
+
 def _cmd_pack_bridge(args: argparse.Namespace) -> None:
     """Findings bridge — normalise a pack's findings.json into validated-findings.json."""
     from audit_core.pack_bridge import bridge_findings
@@ -6416,6 +6447,30 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_vf.set_defaults(func=_cmd_validated_findings)
+
+    # ── 6.7 exploit-chains ───────────────────────────────────────────────
+    p_xc = sub.add_parser(
+        "exploit-chains",
+        aliases=["xc"],
+        help="Phase 6.7 — construct multi-step exploit chains → exploit-chains.json",
+    )
+    p_xc.add_argument("repo", type=Path, help="Path to the target repository")
+    p_xc.add_argument(
+        "--validated-findings", type=Path, default=None, dest="validated_findings",
+    )
+    p_xc.add_argument("--exploit-prep", type=Path, default=None, dest="exploit_prep")
+    p_xc.add_argument(
+        "--framework", choices=["foundry", "hardhat"], default="foundry",
+        help="PoC scaffold framework (default: foundry)",
+    )
+    p_xc.add_argument(
+        "--markdown", action="store_true", help="Also write a Markdown sibling",
+    )
+    p_xc.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_xc.set_defaults(func=_cmd_exploit_chains)
 
     # ── pack-bridge (findings bridge) ────────────────────────────────
     p_pb = sub.add_parser(

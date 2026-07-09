@@ -2426,6 +2426,46 @@ class ValidatedFindings:
         return asdict(self)
 
 
+# ── Phase 6.7 — Chained / Multi-step Exploit Construction ────────────────
+
+
+@dataclass
+class ChainStep:
+    """One ordered step in a multi-step exploit chain."""
+
+    order: int = 0
+    findingId: str = ""
+    title: str = ""
+    role: str = ""            # enabler | pivot | extractor
+    classification: str = ""
+    action: str = ""
+    precondition: str = ""
+    postcondition: str = ""
+    callSequence: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ExploitChain:
+    """A ranked, ordered attack chain composed from >= 2 findings."""
+
+    id: str = ""
+    title: str = ""
+    steps: list[ChainStep] = field(default_factory=list)
+    combinedSeverity: str = ""
+    combinedImpact: str = ""
+    rationale: str = ""
+    pocScaffoldPath: str = ""
+
+
+@dataclass
+class ExploitChains:
+    chains: list[ExploitChain] = field(default_factory=list)
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
 # ── Phase 7A — Automated Severity Prep ───────────────────────────────────
 
 
