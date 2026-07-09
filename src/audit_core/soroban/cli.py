@@ -67,6 +67,42 @@ def _cmd_soroban_detect(args: argparse.Namespace) -> None:
     print(json.dumps(payload, indent=2))
 
 
+def _cmd_soroban_build(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.soroban.artefacts import SOROBAN_DIR
+    from audit_core.soroban.integrations.build import run_build
+
+    program = args.program.resolve()
+    if not program.is_dir():
+        sys.exit(f"error: {program} is not a directory")
+    result = run_build(program, skip_tools=args.skip_tools)
+
+    output_dir = args.output_dir or (program / _DEFAULT_OUTPUT_DIR)
+    out_path = (output_dir / SOROBAN_DIR / "build.json").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(result, indent=2))
+    print(json.dumps(result, indent=2))
+
+
+def _cmd_soroban_cargo_audit(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.soroban.artefacts import SOROBAN_DIR
+    from audit_core.soroban.integrations.cargo_audit import run_cargo_audit
+
+    program = args.program.resolve()
+    if not program.is_dir():
+        sys.exit(f"error: {program} is not a directory")
+    result = run_cargo_audit(program, skip_tools=args.skip_tools)
+
+    output_dir = args.output_dir or (program / _DEFAULT_OUTPUT_DIR)
+    out_path = (output_dir / SOROBAN_DIR / "cargo-audit.json").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(result, indent=2))
+    print(json.dumps(result, indent=2))
+
+
 def _cmd_soroban_threat_model(args: argparse.Namespace) -> None:
     import sys
 
@@ -213,6 +249,22 @@ def _cmd_soroban_run(args: argparse.Namespace) -> None:
 
     _step("detect", _detect)
 
+    # 4b. build — report the contract Wasm (tool invocation skipped by default).
+    def _build() -> None:
+        from audit_core.soroban.integrations.build import run_build
+
+        _write("build.json", run_build(program, skip_tools=args.skip_tools))
+
+    _step("build", _build)
+
+    # 4c. cargo-audit — RustSec advisories over the crate dependencies.
+    def _cargo_audit() -> None:
+        from audit_core.soroban.integrations.cargo_audit import run_cargo_audit
+
+        _write("cargo-audit.json", run_cargo_audit(program, skip_tools=args.skip_tools))
+
+    _step("cargo-audit", _cargo_audit)
+
     # 5. exploit-gen.
     def _exploit_gen() -> None:
         from audit_core.soroban.exploit import run_exploit_gen
@@ -343,6 +395,38 @@ def register(sub: argparse._SubParsersAction) -> None:
         help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
     )
     p_det.set_defaults(func=_cmd_soroban_detect)
+
+    p_build = sub.add_parser(
+        "soroban-build",
+        help="Build the Soroban contract Wasm (stellar contract build / cargo) "
+             "into build.json",
+    )
+    p_build.add_argument("program", type=Path, help="Path to the Soroban contract / workspace")
+    p_build.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_build.add_argument(
+        "--skip-tools", action="store_true",
+        help="Do not invoke the build toolchain; only report existing artefacts",
+    )
+    p_build.set_defaults(func=_cmd_soroban_build)
+
+    p_ca = sub.add_parser(
+        "soroban-cargo-audit",
+        help="Scan the contract crate dependencies against the RustSec advisory "
+             "DB into cargo-audit.json",
+    )
+    p_ca.add_argument("program", type=Path, help="Path to the Soroban contract / workspace")
+    p_ca.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_ca.add_argument(
+        "--skip-tools", action="store_true",
+        help="Do not invoke cargo-audit",
+    )
+    p_ca.set_defaults(func=_cmd_soroban_cargo_audit)
 
     p_tm = sub.add_parser(
         "soroban-threat-model",
