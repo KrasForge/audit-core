@@ -2333,6 +2333,43 @@ def _render_async_composition(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_lifecycle_review(d: dict) -> str:
+    items = d.get("items", [])
+    parts: list[str] = [_h1("Lifecycle-State Review")]
+    parts.append(f"**States:** {d.get('stateCount', 0)} | **Review items:** {len(items)}")
+    if items:
+        parts.append(_table(
+            ["ID", "Sev", "State", "Hazard", "Enter", "Exit"],
+            [[i.get("id", ""), i.get("severity", ""), i.get("state", ""),
+              i.get("hazard", ""), ", ".join(i.get("entryFunctions", [])[:3]),
+              ", ".join(i.get("exitFunctions", [])[:3])] for i in items],
+        ))
+        parts.append(_h2("Reviewer prompts"))
+        for i in items:
+            parts.append(f"- **{i.get('id', '')}** — {i.get('reviewerPrompt', '')}")
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
+def _render_business_logic_review(d: dict) -> str:
+    items = d.get("items", [])
+    parts: list[str] = [_h1("Business-Logic / Spec-Conformance Review")]
+    parts.append(
+        f"**Invariants:** {d.get('invariantCount', 0)} | "
+        f"**Spec-drift gaps:** {d.get('driftCount', 0)} | "
+        f"**Review items:** {len(items)}"
+    )
+    if items:
+        parts.append(_table(
+            ["ID", "Sev", "Status", "Category", "Spec", "Enforced at"],
+            [[i.get("id", ""), i.get("severity", ""), i.get("status", ""),
+              i.get("category", ""), i.get("spec", "")[:60],
+              ", ".join(i.get("enforcedAt", [])[:3])] for i in items],
+        ))
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
 # ---------------------------------------------------------------------------
 # Composability detector renderers
 # ---------------------------------------------------------------------------
@@ -2752,6 +2789,8 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "review-prep.json": _render_review_prep,
     "review-workspace.json": _render_review_workspace,
     "async-composition.json": _render_async_composition,
+    "lifecycle-review.json": _render_lifecycle_review,
+    "business-logic-review.json": _render_business_logic_review,
     "findings.json": _render_findings,
     "suspicious-sites.json": _render_suspicious_sites,
     "exploit-candidates.json": _render_exploit_candidates,

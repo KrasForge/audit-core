@@ -4049,6 +4049,48 @@ def _cmd_async_composition(args: argparse.Namespace) -> None:
     _emit(out_path, result, markdown=getattr(args, "markdown", False))
 
 
+def _cmd_lifecycle_review(args: argparse.Namespace) -> None:
+    from audit_core.phases.p4_manual_review.lifecycle_review import (
+        run_lifecycle_review,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p1 = output_dir / "p1_fingerprinting"
+    p4 = output_dir / "p4_manual_review"
+    atk = _load_json(
+        args.attack_surface, p1 / "attack-surface.json", None, "attack-surface.json",
+    )
+    result = run_lifecycle_review(atk or None)
+    out_path = p4 / "lifecycle-review.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(out_path, result, markdown=getattr(args, "markdown", False))
+
+
+def _cmd_business_logic_review(args: argparse.Namespace) -> None:
+    from audit_core.phases.p4_manual_review.business_logic_review import (
+        run_business_logic_review,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p1 = output_dir / "p1_fingerprinting"
+    p2 = output_dir / "p2_threat_modeling"
+    p4 = output_dir / "p4_manual_review"
+    inv = _load_json(
+        args.invariants, p2 / "invariants.json", None, "invariants.json",
+    )
+    recon = _load_json(args.recon, p1 / "recon.json", None, "recon.json")
+    result = run_business_logic_review(inv or None, recon=recon or None)
+    out_path = p4 / "business-logic-review.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(out_path, result, markdown=getattr(args, "markdown", False))
+
+
 def _cmd_review_workspace(args: argparse.Namespace) -> None:
     from audit_core.phases.p4_manual_review.semi_automated_review import (
         run_semi_automated_review,
@@ -6824,6 +6866,38 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_ac.set_defaults(func=_cmd_async_composition)
+
+    # ── 4.6 lifecycle-review ─────────────────────────────────────────
+    p_lcr = sub.add_parser(
+        "lifecycle-review",
+        aliases=["lcr"],
+        help="Phase 4.6 — lifecycle-state review lane → lifecycle-review.json",
+    )
+    p_lcr.add_argument("repo", type=Path, help="Path to the target repository")
+    p_lcr.add_argument("--attack-surface", type=Path, default=None, dest="attack_surface")
+    p_lcr.add_argument("--markdown", action="store_true", help="Also write a Markdown sibling")
+    p_lcr.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_lcr.set_defaults(func=_cmd_lifecycle_review)
+
+    # ── 4.15 business-logic-review ───────────────────────────────────
+    p_blr = sub.add_parser(
+        "business-logic-review",
+        aliases=["blr"],
+        help="Phase 4.15 — business-logic / spec-conformance review → "
+             "business-logic-review.json",
+    )
+    p_blr.add_argument("repo", type=Path, help="Path to the target repository")
+    p_blr.add_argument("--invariants", type=Path, default=None)
+    p_blr.add_argument("--recon", type=Path, default=None)
+    p_blr.add_argument("--markdown", action="store_true", help="Also write a Markdown sibling")
+    p_blr.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_blr.set_defaults(func=_cmd_business_logic_review)
 
     # ── 4C add-finding ───────────────────────────────────────────────
     p_af = sub.add_parser(

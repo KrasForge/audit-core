@@ -110,6 +110,8 @@ def test_all_tools_registered() -> None:
         "mutation_test",
         "gas_dos_test",
         "async_composition",
+        "lifecycle_review",
+        "business_logic_review",
         "test_results",
         "exploit_prep", "exploit_validation", "validated_findings",
         "economic_modeling", "exploit_chains",
@@ -158,7 +160,9 @@ def test_artifact_map_completeness() -> None:
     assert "exploit-chains.json" in _ARTIFACT_MAP
     assert "async-composition.json" in _ARTIFACT_MAP
     assert "disclosure.json" in _ARTIFACT_MAP
-    assert len(_ARTIFACT_MAP) == 54
+    assert "lifecycle-review.json" in _ARTIFACT_MAP
+    assert "business-logic-review.json" in _ARTIFACT_MAP
+    assert len(_ARTIFACT_MAP) == 56
 
 
 def test_read_artifact_unknown() -> None:
@@ -623,7 +627,7 @@ def test_list_artifacts_tool(tmp_path: Path) -> None:
         loop.close()
         data = json.loads(result[0].text)
         assert "artifacts" in data
-        assert len(data["artifacts"]) == 54
+        assert len(data["artifacts"]) == 56
         # All should show exists=False on empty dir
         assert all(a["exists"] is False for a in data["artifacts"])
         # Check structure

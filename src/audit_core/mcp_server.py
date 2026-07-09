@@ -2486,6 +2486,55 @@ async def async_composition(
     return await _write_and_return(p4 / "async-composition.json", result, ctx)
 
 
+@mcp.tool()
+async def lifecycle_review(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 4.6 — Lifecycle-state review lane.
+
+    Turns the fingerprinted lifecycle states (attack-surface.json lifecycle[])
+    into a ranked review lane: each state's entry/exit functions, its hazard
+    (no-exit / stuck, unreachable-state, transition-guard), the invariant that
+    must hold, and a reviewer prompt. Writes p4_manual_review/lifecycle-review.json.
+    """
+    from audit_core.phases.p4_manual_review.lifecycle_review import (
+        run_lifecycle_review,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p4 = o / "p4_manual_review"
+    atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
+    result = run_lifecycle_review(atk or None)
+    return await _write_and_return(p4 / "lifecycle-review.json", result, ctx)
+
+
+@mcp.tool()
+async def business_logic_review(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 4.15 — Business-logic / spec-conformance review lane.
+
+    Maps every documented invariant (invariants.json) and spec-vs-code drift
+    signal (recon.json specDrift[]) to the review action that confirms the code
+    upholds it, surfacing spec claims with no enforcement. Writes
+    p4_manual_review/business-logic-review.json.
+    """
+    from audit_core.phases.p4_manual_review.business_logic_review import (
+        run_business_logic_review,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p4 = o / "p4_manual_review"
+    inv = _upstream(o, "p2_threat_modeling", "invariants.json")
+    recon = _upstream(o, "p1_fingerprinting", "recon.json")
+    result = run_business_logic_review(inv or None, recon=recon or None)
+    return await _write_and_return(p4 / "business-logic-review.json", result, ctx)
+
+
 # ── Phase 4C Tools (Human-in-the-Loop Findings Collection) ────────────
 
 
@@ -3670,6 +3719,8 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "review-prep.json": ("p4_manual_review", "Review prep: transfer sites, auth, CVEs, gas patterns"),
     "review-workspace.json": ("p4_manual_review", "Review workspace: accounting, diff targets, MEV, fuzz scaffolds"),
     "async-composition.json": ("p4_manual_review", "Async-composition review lane: boundaries, hazards, invariants"),
+    "lifecycle-review.json": ("p4_manual_review", "Lifecycle-state review lane: states, hazards, invariants"),
+    "business-logic-review.json": ("p4_manual_review", "Business-logic / spec-conformance review lane"),
     "findings.json": ("p4_manual_review", "Findings: all findings from 14 manual review lanes"),
     "suspicious-sites.json": ("p4_manual_review", "Suspicious sites: not yet confirmed, manual triage"),
     "exploit-candidates.json": ("p4_manual_review", "Exploit candidates: ready for Phase 6 PoC construction"),

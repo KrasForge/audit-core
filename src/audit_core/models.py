@@ -2082,6 +2082,57 @@ class AsyncCompositionReview:
         return asdict(self)
 
 
+# ── Phase 4.6 — Lifecycle-State Review ───────────────────────────────────
+
+
+@dataclass
+class LifecycleReviewItem:
+    id: str = ""
+    state: str = ""
+    entryFunctions: list[str] = field(default_factory=list)
+    exitFunctions: list[str] = field(default_factory=list)
+    # no-exit | unreachable-state | transition-guard
+    hazard: str = ""
+    invariant: str = ""
+    reviewerPrompt: str = ""
+    severity: str = "medium"
+
+
+@dataclass
+class LifecycleReview:
+    items: list[LifecycleReviewItem] = field(default_factory=list)
+    stateCount: int = 0
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Phase 4.15 — Business-Logic / Spec-Conformance Review ────────────────
+
+
+@dataclass
+class SpecConformanceItem:
+    id: str = ""
+    spec: str = ""                # the invariant / documented claim
+    category: str = ""
+    status: str = ""              # enforced | unenforced | drift | unknown
+    enforcedAt: list[str] = field(default_factory=list)
+    reviewerPrompt: str = ""
+    severity: str = "medium"
+
+
+@dataclass
+class BusinessLogicReview:
+    items: list[SpecConformanceItem] = field(default_factory=list)
+    invariantCount: int = 0
+    driftCount: int = 0
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
 # ── Phase 5A — Automated Test Prep ───────────────────────────────────────
 
 

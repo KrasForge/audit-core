@@ -1,0 +1,16 @@
+{
+  "items": [
+    {
+      "id": "",
+      "state": "",
+      "entryFunctions": [],
+      "exitFunctions": [],
+      "hazard": "no-exit | unreachable-state | transition-guard",
+      "invariant": "",
+      "reviewerPrompt": "",
+      "severity": ""
+    }
+  ],
+  "stateCount": 0,
+  "notes": ""
+}

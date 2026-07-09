@@ -58,7 +58,8 @@ audit-output/
 │                        coverage-analysis.json, visualizations.json
 ├── p4_manual_review/    review-prep.json, review-workspace.json, findings.json,
 │                        suspicious-sites.json, exploit-candidates.json,
-│                        untested-invariants.json, async-composition.json
+│                        untested-invariants.json, async-composition.json,
+│                        lifecycle-review.json, business-logic-review.json
 ├── p5_dynamic_analysis/ test-prep.json, test-workspace.json, test-results.json,
 │                        mutation-results.json, gas-dos.json
 ├── p6_exploit_development/ exploit-prep.json, exploit-validation.json,
