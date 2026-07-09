@@ -227,6 +227,161 @@ def _cmd_cw_kani(args: argparse.Namespace) -> None:
     print(json.dumps(payload, indent=2))
 
 
+def _cmd_cw_run(args: argparse.Namespace) -> None:
+    """One-command CosmWasm pipeline: init → fingerprint → threat-model →
+    detect → exploit-gen → kani prover, then optionally bridge findings.
+
+    Every stage is isolated in its own try/except so a single failing step is
+    logged and the pipeline continues; a summary is printed at the end.
+    """
+    import sys
+
+    from audit_core.cosmwasm.artefacts import COSMWASM_DIR, init_cosmwasm_output
+    from audit_core.cosmwasm.checks import run_findings
+    from audit_core.cosmwasm.detectors import DetectorContext
+    from audit_core.cosmwasm.exploit import run_exploit_gen
+    from audit_core.cosmwasm.fingerprint import run_fingerprint
+    from audit_core.cosmwasm.source import load_contract
+    from audit_core.cosmwasm.threat_model import run_threat_model
+    from audit_core.rust_wasm.kani import run_kani
+
+    contract = args.contract.resolve()
+    if not contract.is_dir():
+        sys.exit(f"error: {contract} is not a directory")
+
+    output_dir = (args.output_dir or (contract / _DEFAULT_OUTPUT_DIR)).resolve()
+    pack_dir = (output_dir / COSMWASM_DIR).resolve()
+    pack_dir.mkdir(parents=True, exist_ok=True)
+
+    steps_ok: list[str] = []
+    steps_failed: list[str] = []
+    artefacts_written: list[str] = []
+    findings_payload: dict = {}
+
+    def _write(name: str, payload: dict) -> None:
+        path = pack_dir / name
+        path.write_text(json.dumps(payload, indent=2))
+        artefacts_written.append(str(path))
+
+    # 1. init
+    try:
+        init_cosmwasm_output(output_dir, force=False)
+        steps_ok.append("init")
+    except Exception as exc:  # noqa: BLE001 - log and continue
+        steps_failed.append("init")
+        print(f"[cosmwasm-run] step 'init' failed: {exc}")
+
+    # 2. fingerprint
+    try:
+        _write("fingerprint.json", run_fingerprint(contract))
+        steps_ok.append("fingerprint")
+    except Exception as exc:  # noqa: BLE001
+        steps_failed.append("fingerprint")
+        print(f"[cosmwasm-run] step 'fingerprint' failed: {exc}")
+
+    # 3. threat-model
+    try:
+        _write("threat-model.json", run_threat_model(contract))
+        steps_ok.append("threat-model")
+    except Exception as exc:  # noqa: BLE001
+        steps_failed.append("threat-model")
+        print(f"[cosmwasm-run] step 'threat-model' failed: {exc}")
+
+    # 4. detect (findings)
+    try:
+        sources = load_contract(contract)
+        ctx = DetectorContext.from_sources(
+            contract, [(sf.path, sf.text) for sf in sources]
+        )
+        findings_payload = run_findings(ctx)
+        _write("findings.json", findings_payload)
+        steps_ok.append("detect")
+    except Exception as exc:  # noqa: BLE001
+        steps_failed.append("detect")
+        print(f"[cosmwasm-run] step 'detect' failed: {exc}")
+
+    # 5. exploit-gen (reads findings.json from disk)
+    try:
+        result = run_exploit_gen(contract, output_dir=output_dir)
+        _write("exploit-prep.json", result)
+        steps_ok.append("exploit-gen")
+    except Exception as exc:  # noqa: BLE001
+        steps_failed.append("exploit-gen")
+        print(f"[cosmwasm-run] step 'exploit-gen' failed: {exc}")
+
+    # 6. cosmwasm-kani prover — reuse run_kani (the standalone handler's fn).
+    # The one-command run keeps the prover CI-safe: external toolchains are
+    # skipped by default (skip_tools=True) so a missing cargo-kani binary never
+    # breaks the run; harnesses are still generated and run_kani degrades
+    # gracefully. --skip-tools skips the prover step outright. Use the standalone
+    # `cosmwasm-kani` command (without --skip-tools) to actually invoke cargo kani.
+    kani_available = False
+    if args.skip_tools:
+        steps_ok.append("cosmwasm-kani (skipped)")
+    else:
+        try:
+            tm_path = pack_dir / "threat-model.json"
+            invariants: list[dict] = []
+            if tm_path.is_file():
+                try:
+                    invariants = json.loads(tm_path.read_text()).get("invariants", [])
+                except (json.JSONDecodeError, ValueError):
+                    invariants = []
+            if not invariants:
+                invariants = run_threat_model(contract).get("invariants", [])
+            kani_payload = run_kani(
+                contract,
+                invariants=invariants,
+                output_dir=output_dir,
+                skip_tools=True,
+                pack=COSMWASM_DIR,
+            )
+            kani_available = bool(kani_payload.get("available"))
+            artefacts_written.append(str(pack_dir / "kani.json"))
+            steps_ok.append("cosmwasm-kani")
+        except Exception as exc:  # noqa: BLE001
+            steps_failed.append("cosmwasm-kani")
+            print(f"[cosmwasm-run] step 'cosmwasm-kani' failed: {exc}")
+
+    # 7. bridge findings into the engine's validated-findings model
+    try:
+        if findings_payload:
+            from audit_core.pack_bridge import bridge_findings
+
+            bridged = bridge_findings(findings_payload, pack=COSMWASM_DIR)
+            _write("validated-findings.json", bridged)
+            steps_ok.append("bridge")
+    except Exception as exc:  # noqa: BLE001
+        steps_failed.append("bridge")
+        print(f"[cosmwasm-run] step 'bridge' failed: {exc}")
+
+    # ── summary ────────────────────────────────────────────────────────────
+    import audit_core.cosmwasm.integrations  # noqa: F401  (registers ToolSpecs)
+    from audit_core.cosmwasm.toolspec import doctor
+
+    counts = dict(findings_payload.get("counts") or {})
+    tools = doctor()
+
+    print("\ncosmwasm-run summary")
+    print(f"  contract:    {contract}")
+    print(f"  output:      {pack_dir}")
+    print(f"  steps ok:    {', '.join(steps_ok) or '(none)'}")
+    if steps_failed:
+        print(f"  steps FAILED: {', '.join(steps_failed)}")
+    print("  artefacts:")
+    for path in artefacts_written:
+        print(f"    - {path}")
+    print("  findings by severity:")
+    for sev in ("critical", "high", "medium", "low", "info"):
+        if sev in counts:
+            print(f"    {sev:8} {counts[sev]}")
+    print(f"  kani prover available: {kani_available}")
+    print("  tools available:")
+    for tool in tools:
+        mark = "ok " if tool["available"] else "MISSING"
+        print(f"    [{mark}] {tool['name']}")
+
+
 def _cmd_cw_taxonomy(args: argparse.Namespace) -> None:
     from audit_core.cosmwasm.taxonomy import CATEGORIES, ids
 
@@ -376,6 +531,22 @@ def register(sub: argparse._SubParsersAction) -> None:
         help=f"Audit output directory (default: <contract>/{_DEFAULT_OUTPUT_DIR})",
     )
     p_kani.set_defaults(func=_cmd_cw_kani)
+
+    p_run = sub.add_parser(
+        "cosmwasm-run",
+        help="Run the whole CosmWasm pack pipeline (init → fingerprint → "
+             "threat-model → detect → exploit-gen → kani) in one command",
+    )
+    p_run.add_argument("contract", type=Path, help="Path to the CosmWasm contract / crate")
+    p_run.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <contract>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_run.add_argument(
+        "--skip-tools", action="store_true",
+        help="Do not invoke external toolchains (e.g. cargo kani) during the run",
+    )
+    p_run.set_defaults(func=_cmd_cw_run)
 
     p_tax = sub.add_parser(
         "cosmwasm-taxonomy",

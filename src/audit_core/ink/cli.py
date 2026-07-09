@@ -219,6 +219,144 @@ def _cmd_ink_kani(args: argparse.Namespace) -> None:
     print(json.dumps(payload, indent=2))
 
 
+def _cmd_ink_run(args: argparse.Namespace) -> None:
+    """Run the whole ink! pack pipeline over a contract with one command.
+
+    Each step is isolated in its own ``try``/``except`` so a failure in one
+    stage is logged and the pipeline continues with the next stage. Artefacts
+    are written under ``<output-dir>/ink/`` exactly as the individual
+    subcommands write them, and a human summary is printed at the end.
+    """
+    import sys
+
+    from audit_core.ink.artefacts import INK_DIR, init_ink_output
+    from audit_core.ink.checks import run_findings
+    from audit_core.ink.detectors import DetectorContext
+    from audit_core.ink.exploit import run_exploit_gen
+    from audit_core.ink.fingerprint import run_fingerprint
+    from audit_core.ink.source import load_contract
+    from audit_core.ink.threat_model import run_threat_model
+    from audit_core.rust_wasm.kani import run_kani
+
+    contract = args.contract.resolve()
+    if not contract.is_dir():
+        sys.exit(f"error: {contract} is not a directory")
+
+    output_dir = (args.output_dir or (contract / _DEFAULT_OUTPUT_DIR)).resolve()
+    ink_out = output_dir / INK_DIR
+
+    written: list[str] = []
+    errors: list[str] = []
+    findings_payload: dict = {}
+    kani_payload: dict = {}
+
+    def _write(name: str, payload: dict) -> None:
+        out_path = ink_out / name
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(payload, indent=2))
+        written.append(name)
+
+    def _step(label: str, fn: object) -> None:
+        try:
+            fn()  # type: ignore[operator]
+        except Exception as exc:  # noqa: BLE001  (log + continue by design)
+            errors.append(f"{label}: {exc}")
+            print(f"[ink-run] step '{label}' failed: {exc}", file=sys.stderr)
+
+    def _init() -> None:
+        init_ink_output(output_dir)
+
+    def _fingerprint() -> None:
+        _write("fingerprint.json", run_fingerprint(contract, metadata_path=args.metadata))
+
+    def _threat_model() -> None:
+        _write(
+            "threat-model.json",
+            run_threat_model(contract, metadata_path=args.metadata),
+        )
+
+    def _detect() -> None:
+        nonlocal findings_payload
+        sources = load_contract(contract)
+        ctx = DetectorContext.from_sources(
+            contract, [(sf.path, sf.text) for sf in sources],
+        )
+        findings_payload = run_findings(ctx)
+        _write("findings.json", findings_payload)
+
+    def _exploit() -> None:
+        payload = run_exploit_gen(
+            contract,
+            findings_payload or None,
+            metadata_path=args.metadata,
+            output_dir=output_dir,
+        )
+        _write("exploit-prep.json", payload)
+
+    def _prover() -> None:
+        nonlocal kani_payload
+        invariants: list[dict] = []
+        tm_path = ink_out / "threat-model.json"
+        if tm_path.is_file():
+            try:
+                invariants = json.loads(tm_path.read_text()).get("invariants", [])
+            except (json.JSONDecodeError, ValueError):
+                invariants = []
+        kani_payload = run_kani(
+            contract,
+            invariants=invariants,
+            output_dir=output_dir,
+            skip_tools=args.skip_tools,
+            pack=INK_DIR,
+        )
+        written.append("kani.json")
+
+    def _bridge() -> None:
+        from audit_core.pack_bridge import bridge_findings
+
+        _write(
+            "validated-findings.json",
+            bridge_findings(findings_payload, pack=INK_DIR),
+        )
+
+    _step("init", _init)
+    _step("fingerprint", _fingerprint)
+    _step("threat-model", _threat_model)
+    _step("detect", _detect)
+    _step("exploit-gen", _exploit)
+    _step("ink-kani", _prover)
+    if not args.no_bridge:
+        _step("bridge", _bridge)
+
+    counts = findings_payload.get("counts", {}) if findings_payload else {}
+    kani_available = bool(kani_payload.get("available"))
+
+    print("ink-run summary")
+    print(f"  contract:   {contract}")
+    print(f"  output:     {ink_out}")
+    print(f"  artefacts:  {', '.join(written) if written else '(none)'}")
+    print(
+        "  findings:   "
+        + ", ".join(f"{sev}={counts.get(sev, 0)}"
+                    for sev in ("high", "medium", "low", "info"))
+    )
+    print(f"  kani binary: {'available' if kani_available else 'missing'}"
+          f"{' (skipped)' if args.skip_tools else ''}")
+    if errors:
+        print(f"  steps failed: {len(errors)}")
+        for err in errors:
+            print(f"    - {err}")
+
+    print(json.dumps({
+        "contract": str(contract),
+        "outputDir": str(ink_out),
+        "artefacts": written,
+        "counts": counts,
+        "kaniAvailable": kani_available,
+        "errors": errors,
+    }, indent=2))
+
+
 def _cmd_ink_taxonomy(args: argparse.Namespace) -> None:
     from audit_core.ink.taxonomy import CATEGORIES, ids
 
@@ -360,6 +498,28 @@ def register(sub: argparse._SubParsersAction) -> None:
         help=f"Audit output directory (default: <contract>/{_DEFAULT_OUTPUT_DIR})",
     )
     p_kani.set_defaults(func=_cmd_ink_kani)
+
+    p_run = sub.add_parser(
+        "ink-run",
+        help="Run the whole ink! pack pipeline (fingerprint -> threat-model -> "
+             "detect -> exploit-gen -> kani prover -> bridge) with one command",
+    )
+    p_run.add_argument("contract", type=Path, help="Path to the ink! contract / crate")
+    p_run.add_argument("--metadata", type=Path, default=None, help="Explicit .contract path")
+    p_run.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <contract>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_run.add_argument(
+        "--skip-tools", dest="skip_tools", action="store_true", default=True,
+        help="Skip external prover tools (cargo kani); on by default for a "
+             "fast, hermetic run",
+    )
+    p_run.add_argument(
+        "--no-bridge", action="store_true",
+        help="Do not fold findings into validated-findings.json via the pack bridge",
+    )
+    p_run.set_defaults(func=_cmd_ink_run)
 
     p_tax = sub.add_parser(
         "ink-taxonomy",

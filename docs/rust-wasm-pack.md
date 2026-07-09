@@ -29,11 +29,44 @@ share the `audit-core` entry point.
 | `rust-wasm-detect <program>` | Run the static detectors over the contract into `rust_wasm/findings.json`. |
 | `rust-wasm-threat-model <program>` | Build the p2 threat model into `rust_wasm/threat-model.json`. |
 | `rust-wasm-exploit-gen <program>` | Generate p6 exploit-PoC scaffolds from `findings.json` into `rust_wasm/exploit-prep.json` (+ Rust test stubs under `rust_wasm/exploits/`). |
+| `rust-wasm-run <program>` | One-command pipeline that runs every stage and writes all artefacts under `rust_wasm/`. |
 | `rust-wasm-taxonomy` | List the vulnerability taxonomy (`--json` for JSON). |
 
 `rust-wasm-detect` accepts `--output-dir` (default `<program>/audit-output`) and
 writes `findings.json` with `findings`, `detectorsRun`, `toolsRun`, and severity
 `counts`.
+
+## One-command run (`rust-wasm-run`)
+
+`rust-wasm-run <program>` chains the individual stages into a single invocation
+so a whole pack audit can be produced with one command. It runs, in order:
+
+1. **init** — scaffold the blank artefact templates into `<out>/rust_wasm/`
+   (via `init_rust_wasm_output`).
+2. **threat-model** (p2) — `run_threat_model`, writing `threat-model.json` and
+   feeding its `invariants` forward to the prover step.
+3. **detect** (findings) — the detector source scan (`run_findings`), writing
+   `findings.json`. rust_wasm has no fingerprint command, so this source scan
+   stands in for a fingerprint stage.
+4. **exploit-gen** (p6) — `run_exploit_gen`, writing `exploit-prep.json` (+ Rust
+   test stubs under `rust_wasm/exploits/`).
+5. **rust-wasm-kani** (p5) — `run_kani` with the p2 invariants. Tool invocation
+   is **skipped by default** (`--skip-tools`) for a fast one-command run; the
+   harnesses are still written and the step degrades gracefully when the
+   `cargo-kani` binary is absent.
+6. **bridge** — folds `findings.json` through
+   `audit_core.pack_bridge.bridge_findings` into a `validated-findings.json`
+   compatible with the engine's p7 severity-triage seam.
+
+Each step is isolated: a failure is logged to stderr and the pipeline continues
+to the next stage. All artefacts land under `<output_dir>/rust_wasm/`
+(`--output-dir` defaults to `<program>/audit-output`). A machine-readable
+`run-summary.json` is written (and echoed to stdout) with the artefacts produced,
+finding counts by severity, tool availability, and any per-step errors.
+
+```
+audit-core rust-wasm-run ./contract --output-dir ./audit-output
+```
 
 ## Threat modeling (p2)
 

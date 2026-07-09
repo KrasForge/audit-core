@@ -34,6 +34,7 @@ share the `audit-core` entry point.
 | `soroban-detect <program>` | Run the static detectors into `findings.json`. |
 | `soroban-exploit-gen <program>` | Generate per-category Soroban `testutils` exploit PoC stubs into `exploits/` and an `exploit-prep.json` index. |
 | `soroban-kani <program>` | Generate Kani (p5) proof harnesses from the p2 invariants and run `cargo kani` into `kani.json` (+ harnesses under `kani/`). |
+| `soroban-run <program>` | Run the whole pipeline (fingerprint → threat-model → detect → exploit-gen → Kani prover → findings bridge) with one command. |
 | `soroban-taxonomy` | List the Soroban vulnerability taxonomy. |
 | `soroban-doctor` | Report which pack tools are available on PATH. |
 
@@ -206,6 +207,46 @@ Wrapped external tools, each behind a `ToolSpec` visible to `soroban-doctor`:
 
 Each degrades gracefully when the binary is absent, so a run never hard-fails on
 a missing dependency.
+
+## One-command run (`soroban-run`)
+
+`soroban-run <program>` chains the individual pack commands into a single
+pipeline so a whole Soroban audit's automated artefacts can be produced in one
+invocation. It runs the phases in dependency order:
+
+1. **init** - scaffold `<output>/soroban/` with the blank artefact templates
+   (`--force` overwrites existing files).
+2. **fingerprint** - `fingerprint.json`.
+3. **threat-model** - `threat-model.json`.
+4. **detect** - `findings.json` (the static detector suite).
+5. **exploit-gen** - `exploit-prep.json` (+ stubs under `exploits/`).
+6. **Kani prover** - `kani.json` (+ harnesses under `kani/`), reusing the shared
+   `run_kani`. It defaults to harness-only generation (external `cargo kani` is
+   skipped); pass `--no-skip-tools` to actually invoke the prover.
+7. **bridge** - when `findings.json` exists, fold it through
+   `audit_core.pack_bridge.bridge_findings` into `validated-findings.json`, the
+   engine-consumable shape that flows into the reused p7 → p10 pipeline.
+
+Every step is isolated: a failing phase is logged to stderr and the pipeline
+continues, so a partial run still writes whatever artefacts succeeded. All
+outputs land under `<output-dir>/soroban/` (default `<program>/audit-output`,
+overridable with `--output-dir`).
+
+On completion a JSON **summary** is printed to stdout with the `program`, the
+resolved `outputDir`, the `artefacts` written, the finding `counts` by severity,
+the `toolsAvailable` on PATH, and any per-step `errors`.
+
+```console
+$ audit-core soroban-run ./my-contract
+{
+  "program": ".../my-contract",
+  "outputDir": ".../my-contract/audit-output/soroban",
+  "artefacts": ["exploit-prep.json", "findings.json", "fingerprint.json", ...],
+  "counts": {"high": 2, "medium": 1, "low": 0, "info": 0},
+  "toolsAvailable": ["cargo"],
+  "errors": []
+}
+```
 
 ## Engine vs. Soroban-pack boundary (seam note)
 

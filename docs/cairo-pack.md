@@ -33,6 +33,7 @@ a single `register()` call. Trail of Bits maintains real Cairo analyzers
 | `cairo-exploit-gen <contract>` | Scaffold a starknet-foundry exploit PoC per finding category into `exploit-prep.json` (see below). |
 | `cairo-prove <contract>` | Generate snforge property harnesses for the p2 invariants and run them into `cairo-prover.json` (see below). |
 | `cairo-dynamic <contract>` | Run snforge + Caracal; fold results into `dynamic.json`. |
+| `cairo-run <contract>` | One-command pipeline: init → fingerprint → threat-model → detect → exploit-gen → cairo-prove → findings bridge (see below). |
 | `cairo-taxonomy` | List the vulnerability taxonomy. |
 
 Every tool-backed command accepts `--skip-tools` and degrades gracefully when a
@@ -215,6 +216,41 @@ the harnesses and returns `cairo-prover.json` with `"available": false` and a
 are folded back into the payload's `findings` as `cairo.prover` findings. The
 `cairo-prover` tool is visible to `cairo-doctor`, and the artefact is registered
 with the `validate` engine alongside the other pack outputs.
+
+## One-command run (`cairo-run`)
+
+`cairo-run <contract>` chains the individual Cairo subcommands into a single
+pipeline so a whole-pack pass is one invocation. It reuses the exact same
+functions the standalone commands call — nothing is duplicated — and runs the
+stages in order:
+
+1. **init** — scaffold the `<output>/cairo/` output tree.
+2. **fingerprint** — `fingerprint.json`.
+3. **threat-model** — `threat-model.json` (its `invariants` feed the prover).
+4. **detect** — `findings.json` from the static detectors.
+5. **exploit-gen** — `exploit-prep.json` plus the snforge stubs under
+   `<output>/cairo/exploits/`.
+6. **cairo-prove** — property harnesses under `<output>/cairo/prover/` and
+   `cairo-prover.json`. The runner stays tool-light: it generates the harnesses
+   but does not shell out to `snforge`, so it needs no external toolchain.
+7. **findings bridge** — folds `findings.json` into a
+   `validated-findings.json` (via `audit_core.pack_bridge.bridge_findings`,
+   `pack="cairo"`) so pack findings flow into the reused engine severity/report
+   pipeline.
+
+Each stage is isolated: a failure in one is logged and the pipeline continues
+to the next, so a partial toolchain or an unfingerprintable contract still
+produces every artefact it can. All artefacts are written under
+`<output>/cairo/`; `--output-dir` overrides the default
+(`<contract>/audit-output`), `--abi` supplies an explicit ABI, and
+`--skip-tools` keeps the run tool-light.
+
+When it finishes it prints a summary: the artefacts written, the detector
+finding counts by severity, and which external tools were available.
+
+```
+cairo-run <contract> [--abi ABI] [--output-dir DIR] [--skip-tools]
+```
 
 ## Gotchas
 
