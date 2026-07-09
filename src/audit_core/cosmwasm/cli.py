@@ -137,6 +137,25 @@ def _cmd_cw_threat_model(args: argparse.Namespace) -> None:
     print(json.dumps(result, indent=2))
 
 
+def _cmd_cw_exploit_gen(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.cosmwasm.artefacts import COSMWASM_DIR
+    from audit_core.cosmwasm.exploit import run_exploit_gen
+
+    contract = args.contract.resolve()
+    if not contract.is_dir():
+        sys.exit(f"error: {contract} is not a directory")
+
+    output_dir = args.output_dir or (contract / _DEFAULT_OUTPUT_DIR)
+    result = run_exploit_gen(contract, output_dir=output_dir)
+
+    out_path = (output_dir / COSMWASM_DIR / "exploit-prep.json").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(result, indent=2))
+    print(json.dumps(result, indent=2))
+
+
 def _cmd_cw_multitest_gen(args: argparse.Namespace) -> None:
     import sys
 
@@ -276,6 +295,18 @@ def register(sub: argparse._SubParsersAction) -> None:
         help=f"Audit output directory (default: <contract>/{_DEFAULT_OUTPUT_DIR})",
     )
     p_tm.set_defaults(func=_cmd_cw_threat_model)
+
+    p_xg = sub.add_parser(
+        "cosmwasm-exploit-gen",
+        help="Turn findings.json into runnable cw-multi-test exploit PoC stubs "
+             "and seed exploit-prep.json",
+    )
+    p_xg.add_argument("contract", type=Path, help="Path to the CosmWasm contract / crate")
+    p_xg.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <contract>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_xg.set_defaults(func=_cmd_cw_exploit_gen)
 
     p_mg = sub.add_parser(
         "cosmwasm-multitest-gen",

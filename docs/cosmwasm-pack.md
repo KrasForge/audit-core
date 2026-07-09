@@ -27,6 +27,7 @@ with the Solana and ink! packs.
 | `cosmwasm-fingerprint <contract>` | Parse message schemas plus the entry-point scan into `fingerprint.json`. |
 | `cosmwasm-detect <contract>` | Run the static detectors into `findings.json`. |
 | `cosmwasm-threat-model <contract>` | Seed the p2 threat model (actors, trust boundaries, invariants, assumptions) into `threat-model.json`. |
+| `cosmwasm-exploit-gen <contract>` | Turn `findings.json` into runnable cw-multi-test exploit PoC stubs; seed `exploit-prep.json`. |
 | `cosmwasm-doctor` | Report which pack tools are available on PATH. |
 | `cosmwasm-build <contract>` | Build the contract to Wasm (wasm32-unknown-unknown). |
 | `cosmwasm-check <contract>` | Validate the compiled Wasm with cosmwasm-check into `cosmwasm-check.json`. |
@@ -49,6 +50,9 @@ Written under `<output>/cosmwasm/`:
 - `findings.json` - detector findings with per-severity counts.
 - `threat-model.json` - the p2 threat model: actors, trust boundaries,
   invariants, and environment assumptions (see below).
+- `exploit-prep.json` - the p6 exploit candidates (one per finding category),
+  each pointing at a generated cw-multi-test PoC stub under `exploits/` (see
+  below).
 - Tool artefacts: `cosmwasm-check.json`, `cargo-audit.json`, `multitest.json`.
 
 These are registered with the `validate` engine (a clean tree passes; corrupted
@@ -143,6 +147,41 @@ oracle freshness, and the cw2 version guard on `migrate` — each with its
 flow reasons over are available here too. The threat-model boundaries and
 invariants point back at the detector categories below, so a `present` boundary
 maps directly to the detectors that should have covered it.
+
+## Exploit development (p6)
+
+`cosmwasm-exploit-gen <contract>` mirrors the EVM p6 automated exploit prep: it
+ingests the pack `findings.json` and turns each finding into a runnable
+proof-of-concept. Where the EVM flow emits Foundry test skeletons, the CosmWasm
+target is a `cw-multi-test` *integration* test — the same harness the
+`cosmwasm-multitest` command drives — so a filled-in stub runs under `cargo
+test` with no extra scaffolding. It is source-only and reuses the fingerprint
+for the ExecuteMsg surface, so it needs no toolchain.
+
+The command groups the findings by taxonomy category and writes one stub per
+category under `<output>/cosmwasm/exploits/exploit_<category>.rs`. Each stub:
+
+- stores the contract's code and instantiates it as `owner` with a realistic
+  `InstantiateMsg` (marked `// TODO`);
+- executes the vulnerable `ExecuteMsg` variant — seeded from the finding's
+  handler or the fingerprint's variants — from an `attacker` address; and
+- asserts the exploit succeeds, so the test *passes on the vulnerable contract*
+  and fails once the fix lands.
+
+The attack step and the assertion are seeded per category, so the stub already
+spells out *what* to prove: a missing sender-auth arm succeeding for a non-admin
+(`missing-admin-auth` / `access-control`), value credited with no
+`must_pay`/`one_coin` reconciliation (`funds-accounting` /
+`native-value-accounting`), a SubMsg whose reply id has no arm in `reply()`
+(`submsg-reply-safety` / `reply-reentrancy`), a `migrate` that runs with no cw2
+name/version gate (`migrate-auth` / `upgrade-authority`), and so on across the
+taxonomy. Only the message shapes are left to fill in.
+
+`exploit-prep.json` records the candidate list — one entry per category with its
+`id` (`CWX-NNN`), `classification`, `severity`, the target `ExecuteMsg`, the
+`attack`/`assertion` prose, and the `pocPath` — plus per-severity `counts` and
+the `categoriesCovered`, so it folds into the same triage flow as the EVM
+`exploit-prep.json`.
 
 ## Taxonomy and detectors
 
