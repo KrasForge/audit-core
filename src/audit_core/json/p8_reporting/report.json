@@ -29,5 +29,17 @@
   ],
   "informationals": [],
   "submissionOrder": [],
-  "platformFormat": ""
+  "platformFormat": "",
+  "traceability": [
+    {
+      "findingId": "H-01",
+      "title": "",
+      "sourcePhase": "p6_exploit_development",
+      "sourceId": "",
+      "pocFile": "",
+      "pocCommand": "",
+      "invariantViolated": "",
+      "monitorRef": ""
+    }
+  ]
 }

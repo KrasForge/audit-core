@@ -1835,6 +1835,19 @@ def _render_report(d: dict) -> str:
         parts.append(_h2(f"Informationals ({len(info)})"))
         parts.append(_list_items(info))
 
+    trace = d.get("traceability", [])
+    if trace:
+        parts.append(_h2("Traceability"))
+        parts.append(_table(
+            ["Finding", "Source", "PoC", "Invariant / Monitor"],
+            [[
+                f"{t.get('findingId', '')} {t.get('title', '')}".strip(),
+                " ".join(x for x in (t.get("sourcePhase", ""), t.get("sourceId", "")) if x),
+                t.get("pocFile", "") or t.get("pocCommand", ""),
+                t.get("invariantViolated", ""),
+            ] for t in trace],
+        ))
+
     return "\n".join(parts)
 
 
@@ -2427,10 +2440,14 @@ h2 { font-size: 1.3rem; margin: 2rem 0 0.75rem; border-bottom: 1px solid #ddd; p
 .field b { color: #333; }
 pre { background: #f5f5f5; border-radius: 4px; padding: 0.75rem; overflow-x: auto; font-size: 0.85rem; }
 code { background: #f0f0f0; border-radius: 3px; padding: 0.05rem 0.3rem; font-size: 0.9em; }
+table.trace { border-collapse: collapse; width: 100%; font-size: 0.85rem; }
+table.trace th, table.trace td { border: 1px solid #ddd; padding: 0.4rem 0.6rem; text-align: left; vertical-align: top; }
+table.trace th { background: #f5f5f5; }
 @media (prefers-color-scheme: dark) {
   body { color: #e6e6e6; background: #161616; }
   h2 { border-color: #333; } .meta { color: #aaa; } .field b { color: #ddd; }
   .card { border-color: #333; } pre, code { background: #222; }
+  table.trace th, table.trace td { border-color: #333; } table.trace th { background: #222; }
 }
 """
 
@@ -2520,6 +2537,31 @@ def _render_report_html(d: dict) -> str:
     if info:
         parts.append(f"<h2>Informationals ({len(info)})</h2>")
         parts.append("<ul>" + "".join(f"<li>{_esc(i)}</li>" for i in info) + "</ul>")
+
+    trace = d.get("traceability", []) or []
+    if trace:
+        parts.append("<h2>Traceability</h2>")
+        rows = [
+            "<tr><th>Finding</th><th>Source</th><th>PoC</th>"
+            "<th>Invariant / Monitor</th></tr>"
+        ]
+        for t in trace:
+            src = " ".join(
+                x for x in (t.get("sourcePhase", ""), t.get("sourceId", "")) if x
+            )
+            label = f"{t.get('findingId', '')} {t.get('title', '')}".strip()
+            poc = t.get("pocFile", "") or t.get("pocCommand", "")
+            rows.append(
+                "<tr>"
+                f"<td>{_esc(label)}</td>"
+                f"<td>{_esc(src)}</td>"
+                f"<td>{_esc(poc)}</td>"
+                f"<td>{_esc(t.get('invariantViolated', ''))}</td>"
+                "</tr>"
+            )
+        parts.append(
+            "<table class='trace'>" + "".join(rows) + "</table>"
+        )
 
     body = "\n".join(parts)
     title = _esc(meta.get("scope") or "Audit Report")
