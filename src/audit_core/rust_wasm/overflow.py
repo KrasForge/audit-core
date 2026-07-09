@@ -27,6 +27,20 @@ _GUARDED = re.compile(r"\.(checked_|saturating_|wrapping_|overflowing_)\w+")
 _ARITH = re.compile(r"[A-Za-z0-9_.\)\]]\s*([+\-*])\s*[A-Za-z0-9_.\(]")
 _ASSIGN_ARITH = re.compile(r"([+\-*])=")
 
+# String literals and trailing line comments contain prose (e.g. a panic message
+# "must be non-negative", an oracle pair "ETH/USD") whose punctuation and
+# amount-like words otherwise cause phantom arithmetic hits. They are stripped
+# before the operator scan — real arithmetic never lives inside a string.
+_STRING = re.compile(r'"(?:\\.|[^"\\])*"')
+_LINE_COMMENT = re.compile(r"//.*$")
+
+
+def _strip_literals(line: str) -> str:
+    """Blank out string-literal contents and any trailing ``//`` comment so the
+    arithmetic/amount-hint scan sees only code."""
+    line = _LINE_COMMENT.sub("", line)
+    return _STRING.sub('""', line)
+
 
 @dataclass(frozen=True)
 class OverflowFinding:
@@ -62,11 +76,12 @@ def scan_unchecked_arithmetic(path: str, text: str) -> list[OverflowFinding]:
     for i, raw in enumerate(text.splitlines(), start=1):
         if _is_noise(raw):
             continue
-        if _GUARDED.search(raw):
+        code = _strip_literals(raw)
+        if _GUARDED.search(code):
             continue
-        if not _AMOUNT_HINT.search(raw):
+        if not _AMOUNT_HINT.search(code):
             continue
-        m = _ARITH.search(raw) or _ASSIGN_ARITH.search(raw)
+        m = _ARITH.search(code) or _ASSIGN_ARITH.search(code)
         if m:
             out.append(OverflowFinding(path, i, raw.strip()[:200], m.group(1)))
     return out

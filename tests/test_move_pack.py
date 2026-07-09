@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 from audit_core.move_lang import artefacts, taxonomy
+from audit_core.move_lang import detectors as detectors_module
 from audit_core.move_lang.detectors import (
     DetectorContext,
     all_detectors,
@@ -54,11 +55,19 @@ class TestDetectorRegistry:
                 return [Finding(self.id, self.category, "high", 0.5, "hi")]
 
         det = _Fake()
-        register(det)
-        ctx = DetectorContext.from_sources(tmp_path, [("m.move", "module x {}")], "aptos")
-        assert ctx.chain == "aptos"
-        assert any(f.detector == "fake-move-detector" for f in run_all(ctx))
-        assert det in all_detectors()
+        try:
+            register(det)
+            ctx = DetectorContext.from_sources(tmp_path, [("m.move", "module x {}")], "aptos")
+            assert ctx.chain == "aptos"
+            assert any(f.detector == "fake-move-detector" for f in run_all(ctx))
+            assert det in all_detectors()
+        finally:
+            # register() has no unregister counterpart; the registry is a
+            # module-level singleton shared by the whole test session, so a
+            # fake detector left behind here would leak into every later
+            # test that calls all_detectors()/run_all() (e.g. the
+            # cross-detector precision benchmark in test_pack_precision.py).
+            detectors_module._REGISTRY.pop(det.id, None)
 
 
 class TestCli:

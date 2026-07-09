@@ -185,6 +185,9 @@ Framework-aware analysis for non-EVM ecosystems. See the
 | Cardano / Aiken | [cardano-pack.md](cardano-pack.md) |
 | Rust/WASM (shared base) | [rust-wasm-pack.md](rust-wasm-pack.md) |
 
+Pack detector quality is held to a cross-detector false-positive floor by the
+[per-pack precision benchmark](pack-precision.md).
+
 ## Roadmaps
 
 Planning docs — future work, not yet-shipped features.
