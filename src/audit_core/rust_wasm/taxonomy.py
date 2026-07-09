@@ -131,6 +131,14 @@ _CATEGORIES: tuple[Category, ...] = (
         "Voting power is read from a spot balance rather than a snapshot or "
         "lock, enabling flash-loan governance attacks.",
     ),
+    Category(
+        "unchecked-call-result",
+        "Unchecked external-call result",
+        "medium",
+        "A fallible external / cross-contract call (transfer, invoke, send) has "
+        "its Result discarded (let _ = ...), so a failed call is silently "
+        "swallowed and the contract proceeds as if it succeeded.",
+    ),
 )
 
 CATEGORIES: dict[str, Category] = {c.id: c for c in _CATEGORIES}
