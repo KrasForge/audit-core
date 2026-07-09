@@ -3080,6 +3080,43 @@ def _cmd_gen_invariants(args: argparse.Namespace) -> None:
         _emit(tr_path, fold_into_test_results(existing_tr, result))
 
 
+def _cmd_halmos_check(args: argparse.Namespace) -> None:
+    from audit_core.phases.p5_dynamic_analysis.halmos_harness import (
+        fold_into_test_results,
+        run_halmos,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p5_dir = output_dir / "p5_dynamic_analysis"
+
+    invariants_data = _load_json(
+        args.invariants,
+        output_dir / "p2_threat_modeling" / "invariants.json",
+        None,
+        "invariants.json",
+    )
+    result = run_halmos(
+        repo,
+        invariants_data=invariants_data or None,
+        target_name=args.target,
+        skip_tools=args.skip_tools,
+    )
+
+    tr_path = p5_dir / "test-results.json"
+    existing_tr = None
+    if tr_path.is_file():
+        try:
+            existing_tr = json.loads(tr_path.read_text())
+        except (json.JSONDecodeError, OSError):
+            existing_tr = None
+    _emit(tr_path, fold_into_test_results(existing_tr, result))
+
+
 def _cmd_test_results(args: argparse.Namespace) -> None:
     from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (
         run_manual_dynamic_analysis,
@@ -5744,6 +5781,21 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_gi.set_defaults(func=_cmd_gen_invariants)
+
+    # ── 5B halmos-check ──────────────────────────────────────────────
+    p_hc = sub.add_parser(
+        "halmos-check",
+        help="Phase 5B — generate + run Halmos symbolic property tests",
+    )
+    p_hc.add_argument("repo", type=Path, help="Path to the target repository")
+    p_hc.add_argument("--invariants", type=Path, default=None)
+    p_hc.add_argument("--target", type=str, default=None, help="Target contract name")
+    p_hc.add_argument("--skip-tools", action="store_true", help="Do not invoke halmos")
+    p_hc.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_hc.set_defaults(func=_cmd_halmos_check)
 
     # ── 5B test-workspace ────────────────────────────────────────────
     p_tw = sub.add_parser(
