@@ -75,6 +75,37 @@ def _cmd_rust_wasm_exploit_gen(args: argparse.Namespace) -> None:
     print(json.dumps(payload, indent=2))
 
 
+def _cmd_rust_wasm_kani(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.rust_wasm.kani import run_kani
+    from audit_core.rust_wasm.threat_model import run_threat_model
+
+    program = args.program.resolve()
+    if not program.is_dir():
+        sys.exit(f"error: {program} is not a directory")
+
+    output_dir = args.output_dir or (program / _DEFAULT_OUTPUT_DIR)
+    tm_path = (output_dir / RUST_WASM_DIR / "threat-model.json").resolve()
+    invariants: list[dict] = []
+    if tm_path.is_file():
+        try:
+            invariants = json.loads(tm_path.read_text()).get("invariants", [])
+        except (json.JSONDecodeError, ValueError):
+            invariants = []
+    if not invariants:
+        invariants = run_threat_model(program).get("invariants", [])
+
+    payload = run_kani(
+        program,
+        invariants=invariants,
+        output_dir=output_dir,
+        skip_tools=args.skip_tools,
+        pack=RUST_WASM_DIR,
+    )
+    print(json.dumps(payload, indent=2))
+
+
 def _cmd_rust_wasm_taxonomy(args: argparse.Namespace) -> None:
     from audit_core.rust_wasm.taxonomy import CATEGORIES, ids
 
@@ -133,6 +164,25 @@ def register(sub: argparse._SubParsersAction) -> None:
         help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
     )
     p_exp.set_defaults(func=_cmd_rust_wasm_exploit_gen)
+
+    p_kani = sub.add_parser(
+        "rust-wasm-kani",
+        help=(
+            "Generate Kani (p5) proof harnesses from the p2 invariants and run "
+            "cargo kani into rust_wasm/kani.json (+ harnesses under rust_wasm/kani/)"
+        ),
+    )
+    p_kani.add_argument(
+        "program", type=Path, help="Path to the Rust/Wasm contract or workspace"
+    )
+    p_kani.add_argument(
+        "--skip-tools", action="store_true", help="Do not invoke cargo kani"
+    )
+    p_kani.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_kani.set_defaults(func=_cmd_rust_wasm_kani)
 
     p_tax = sub.add_parser(
         "rust-wasm-taxonomy",

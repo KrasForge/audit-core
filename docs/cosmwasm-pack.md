@@ -218,3 +218,10 @@ overflow analysis. Because the actor model pushes cross-contract logic into
 sub-messages and replies, the reply-reentrancy and funds-accounting detectors
 carry more of the weight here than a naive port of an EVM reentrancy check
 would.
+
+## Formal verification — Kani (p5)
+
+`audit-core cosmwasm-kani <contract>` generates Kani proof harnesses from the p2
+`threat-model.json` invariants into `cosmwasm/kani.json` (+ harnesses under
+`cosmwasm/kani/`) via the shared `audit_core.rust_wasm.kani` generator. See
+[rust-wasm-pack.md](rust-wasm-pack.md) for the full description.

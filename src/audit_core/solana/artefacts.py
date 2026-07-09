@@ -23,6 +23,7 @@ ARTEFACTS = (
     "threat-model.json",
     "findings.json",
     "exploit-prep.json",
+    "kani.json",
 )
 
 

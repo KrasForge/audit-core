@@ -1,0 +1,11 @@
+{
+  "tool": "cargo kani",
+  "pack": "",
+  "available": false,
+  "ran": false,
+  "ok": false,
+  "skippedReason": "",
+  "harnessDir": "",
+  "harnesses": [],
+  "findings": []
+}
