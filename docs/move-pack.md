@@ -23,9 +23,10 @@ EVM phases and attached to the CLI with a single `register()` call.
 | `move-doctor` | Report which pack tools are available on PATH. |
 | `move-build <package> --chain aptos/sui [--test]` | Compile or test the package. |
 | `move-analyze <package>` | Run move-analyzer diagnostics. |
-| `move-prove <package> [--gen-specs]` | Generate Move Prover specs or run the prover. |
+| `move-prove <package> [--gen-specs]` | Generate Move Prover specs or run the dynamic prover. |
 | `move-fuzz <package> --chain aptos/sui` | Run the test harness; ingest failures. |
 | `move-threat-model <package>` | Build the p2 threat model into `threat-model.json`. |
+| `move-prover <package>` | p5 formal layer: invariant-driven Move Prover specs into `move-prover.json` (see below). |
 | `move-exploit-gen <package>` | Turn `findings.json` into Move exploit-PoC scaffolds and `exploit-prep.json`. |
 | `move-taxonomy` | List the vulnerability taxonomy. |
 
@@ -44,6 +45,9 @@ Written under `<output>/move/`:
   and environment assumptions (see below).
 - `exploit-prep.json` - p6 exploit-PoC candidates, one per finding, plus the
   `exploits/` Move unit-test stubs they point at (see below).
+- `move-prover.json` - p5 formal-verification result (availability, per-invariant
+  summary, prover findings), plus the `prover/specs.spec.move` scaffold it points
+  at (see below).
 - Tool artefacts: `move-analyzer.json`, `prover.json`, `specs.spec.move`,
   `fuzz.json`.
 
@@ -58,6 +62,7 @@ Behind a `ToolSpec` visible to `move-doctor`:
 - `move-analyzer` - language-server diagnostics.
 - `move-prover` (via `aptos move prove`) - formal verification, the pack's
   headline step.
+- `move-prove` (via `move prove`) - the p5 invariant-driven formal layer.
 
 ## Taxonomy and detectors
 
@@ -119,6 +124,35 @@ The artefact has four sections:
 Chain detection routes the content (Aptos-only invariants like acquires
 correctness vs. Sui-only boundaries like one-time witnesses); `--chain`
 overrides it.
+
+## Formal verification — Move Prover (p5)
+
+`move-prover <package>` is the invariant-driven formal layer. It reads the p2
+`threat-model.json` invariants (regenerating them via the threat-model builder
+when the artefact is absent) and, for each one, emits a Move `spec schema` with
+`requires` / `aborts_if` / `ensures` `// TODO` fill-ins tailored to the invariant
+family — resource conservation, Coin/Balance value conservation, `acquires`
+correctness, capability non-leak, and Sui object-ownership integrity. The
+scaffold is written to `move/prover/specs.spec.move`, ready for the auditor to
+bind to concrete module functions and discharge with `move prove`.
+
+This is distinct from the dynamic prover path (`move-prove`, which scaffolds
+specs from a package's public functions and folds violations into
+`prover.json`): the p5 layer is driven by the *invariants* the threat model
+already identified, so the two are complementary.
+
+- **Graceful degradation.** The `move prove` toolchain is detected via
+  `shutil.which`; when it is absent the run returns `{"available": false, …}`
+  with a `skippedReason` rather than failing, and the spec scaffold is still
+  written so the work is not lost. `move-doctor` lists the `move-prove` tool.
+- **Artefact.** `move-prover.json` records `available` / `ran` / `ok` /
+  `proven`, the per-invariant summary (`id`, `category`, `chain`, `schema`),
+  the `specPath`, any prover-reported violations folded into `findings`, and
+  `counts` (`total` / `proven` / `violated`). Violations parsed from prover
+  output become `move.prover` findings.
+
+`--skip-tools` writes the scaffold and payload without invoking the prover;
+`--chain` forces Aptos/Sui when the threat model must be regenerated.
 
 ## Exploit development (p6)
 

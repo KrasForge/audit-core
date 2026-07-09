@@ -171,6 +171,41 @@ def _cmd_move_threat_model(args: argparse.Namespace) -> None:
     print(json.dumps(result, indent=2))
 
 
+def _cmd_move_prover(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.move_lang.artefacts import MOVE_DIR
+    from audit_core.move_lang.prover import run_prover
+    from audit_core.move_lang.threat_model import run_threat_model
+
+    package = args.package.resolve()
+    if not package.is_dir():
+        sys.exit(f"error: {package} is not a directory")
+
+    output_dir = args.output_dir or (package / _DEFAULT_OUTPUT_DIR)
+    move_out = (output_dir / MOVE_DIR).resolve()
+    move_out.mkdir(parents=True, exist_ok=True)
+
+    # Prefer the pack's already-built threat-model invariants; regenerate if absent.
+    invariants = None
+    tm_path = move_out / "threat-model.json"
+    if tm_path.is_file():
+        try:
+            loaded = json.loads(tm_path.read_text()).get("invariants")
+            if isinstance(loaded, list):
+                invariants = loaded
+        except (OSError, ValueError):
+            invariants = None
+    if invariants is None:
+        invariants = run_threat_model(package, chain=args.chain).get("invariants", [])
+
+    result = run_prover(
+        package, invariants=invariants, output_dir=move_out,
+        skip_tools=args.skip_tools,
+    )
+    print(json.dumps(result, indent=2))
+
+
 def _cmd_move_exploit_gen(args: argparse.Namespace) -> None:
     import sys
 
@@ -317,6 +352,22 @@ def register(sub: argparse._SubParsersAction) -> None:
         help=f"Audit output directory (default: <package>/{_DEFAULT_OUTPUT_DIR})",
     )
     p_tm.set_defaults(func=_cmd_move_threat_model)
+
+    p_prover = sub.add_parser(
+        "move-prover",
+        help="Formal verification (p5): generate invariant-driven Move Prover "
+        "specs and run `move prove` into move-prover.json",
+    )
+    p_prover.add_argument("package", type=Path, help="Path to the Move package")
+    p_prover.add_argument("--chain", default=None, help="Force target chain (aptos/sui)")
+    p_prover.add_argument(
+        "--skip-tools", action="store_true", help="Do not invoke the prover",
+    )
+    p_prover.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <package>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_prover.set_defaults(func=_cmd_move_prover)
 
     p_exp = sub.add_parser(
         "move-exploit-gen",

@@ -1,0 +1,19 @@
+{
+  "protocol": "",
+  "framework": "",
+  "tool": "",
+  "available": false,
+  "ran": false,
+  "ok": false,
+  "skippedReason": "",
+  "proven": false,
+  "invariants": [],
+  "specPath": "",
+  "findings": [],
+  "counts": {
+    "total": 0,
+    "proven": 0,
+    "violated": 0
+  },
+  "notes": ""
+}
