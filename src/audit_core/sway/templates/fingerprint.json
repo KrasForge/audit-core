@@ -1,0 +1,18 @@
+{
+  "protocol": "",
+  "framework": "",
+  "isSway": false,
+  "programKind": "",
+  "abis": [],
+  "storageFields": [],
+  "configurable": [],
+  "functionCount": 0,
+  "exportedCount": 0,
+  "functions": [],
+  "upgradeable": false,
+  "crossContractCalls": 0,
+  "swayStdVersion": "",
+  "fuelsSdkVersion": "",
+  "forcDependencies": [],
+  "notes": ""
+}

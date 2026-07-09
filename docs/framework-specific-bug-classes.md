@@ -185,4 +185,5 @@ typed `DataKey` storage keys are the root of its specific classes. Taxonomy:
 | ink! | 5 | message dispatch, native transfer, call flags |
 | Soroban | 5 | require_auth, tiered TTL storage, DataKey |
 | Arbitrum Stylus | 4 | reentrancy off-by-default, Solidity interop, sol_storage! layout, #[payable] router |
+| Fuel / Sway | 4 | `#[storage]` attributes, native-asset `msg_asset_id`, predicate auth, forc build |
 | rust_wasm | 0 | framework-agnostic (common core only) |

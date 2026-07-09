@@ -7120,6 +7120,11 @@ def main() -> None:
 
     _register_stylus(sub)
 
+    # ── Fuel / Sway pack (seamed) ────────────────────────────────────────
+    from audit_core.sway.cli import register as _register_sway
+
+    _register_sway(sub)
+
     # Apply .audit-core.toml defaults across subcommands. Precedence is
     # CLI flag > config file > built-in default: argparse only falls back to a
     # default when the flag is absent, so overriding the default here lets an

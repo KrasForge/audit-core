@@ -16,7 +16,7 @@ It wraps 30+ industry tools (Slither, Aderyn, Mythril, Semgrep, Foundry, Echidna
 
 - **119 CLI subcommands** covering the full audit lifecycle, each with a short alias
 - **111 MCP tools** exposing the same pipeline to LLM agents (Copilot, Claude, custom)
-- **Multi-framework** — EVM/Solidity plus pluggable ecosystem packs (Solana, Cairo, Move, CosmWasm, ink!, Soroban/Stellar, Arbitrum Stylus), with framework-aware fingerprinting, visualization, and analysis
+- **Multi-framework** — EVM/Solidity plus pluggable ecosystem packs (Solana, Cairo, Move, CosmWasm, ink!, Soroban/Stellar, Arbitrum Stylus, Fuel/Sway), with framework-aware fingerprinting, visualization, and analysis
 - **Graph analysis** — DOT and Mermaid parsers (call graphs, inheritance, sequence diagrams, flowcharts, classDiagrams), structural fact extraction, cross-referencing, trait hierarchy analysis
 - **Composability detection** — read-only reentrancy maps, hook/callback inventory, token compatibility matrix, approval exposure graphs, ERC compliance diffs (behavioral non-compliance beyond selector presence), reentrancy lock scope analysis (cross-function/cross-contract lock gaps, TSTORE bypass patterns)
 
