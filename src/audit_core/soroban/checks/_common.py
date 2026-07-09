@@ -8,6 +8,8 @@ each re-scan the source.
 
 from __future__ import annotations
 
+import re
+
 from audit_core.soroban import source
 from audit_core.soroban.detectors import DetectorContext
 
@@ -15,6 +17,15 @@ from audit_core.soroban.detectors import DetectorContext
 ADMIN_NAMES = frozenset({
     "admin", "owner", "authority", "governance", "manager", "operator",
 })
+
+# One `name: [&][mut] Type` binding in a Rust parameter list. Type capture stops
+# at the first generic / path segment, which is all the detectors need.
+_PARAM_RE = re.compile(r"(?P<name>\w+)\s*:\s*(?:&\s*)?(?:mut\s+)?(?P<ty>[\w:]+)")
+
+
+def params(fn: source.ContractFn) -> list[tuple[str, str]]:
+    """Return ``(name, type)`` pairs parsed from *fn*'s parameter list."""
+    return [(m.group("name"), m.group("ty")) for m in _PARAM_RE.finditer(fn.params)]
 
 
 def impls(ctx: DetectorContext) -> list[source.ContractImpl]:

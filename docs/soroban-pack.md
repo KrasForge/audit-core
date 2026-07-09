@@ -9,9 +9,9 @@ templates. It is deliberately seamed from the EVM phases so it can later move
 behind the domain-pack interface without a rewrite (see
 `domain-pack-architecture.md` and `multi-ecosystem-roadmap.md`).
 
-This is the pack **scaffold**: it fingerprints, runs an (empty) detect pass, and
-validates. The concrete static detectors are a follow-up — the detector registry
-starts empty on purpose.
+The pack fingerprints, runs the static detector suite, and validates. The
+concrete detectors reason over the parsed `#[contractimpl]` model (see the
+Detectors section below).
 
 ## Supported inputs
 
@@ -30,7 +30,7 @@ share the `audit-core` entry point.
 |---|---|
 | `soroban-init [output]` | Scaffold the `soroban/` output tree with blank artefact templates. |
 | `soroban-fingerprint <program>` | Scan source into `fingerprint.json` (contracts, exported functions, storage tiers, auth usage, `soroban-sdk` version, events, upgradeability). |
-| `soroban-detect <program>` | Run the static detectors into `findings.json` (empty until the detector follow-up lands). |
+| `soroban-detect <program>` | Run the static detectors into `findings.json`. |
 | `soroban-taxonomy` | List the Soroban vulnerability taxonomy. |
 | `soroban-doctor` | Report which pack tools are available on PATH. |
 
@@ -64,6 +64,25 @@ reference these ids so findings carry a stable category tag.
 | upgrade-authority | high | `update_current_contract_wasm` reachable without an auth gate, or an unversioned migration. |
 | admin-access-control | high | Privileged function with no admin identity check. |
 | input-validation | medium | External arguments used without bounds / non-zero / self-transfer validation. |
+| unsafe-storage-key | medium | Storage keyed on a raw attacker-influenceable scalar rather than a typed `DataKey`, so keys can collide. |
+
+## Detectors
+
+Each detector registers itself on import of `audit_core.soroban.checks`; the
+suite runs behind `soroban-detect`. Detectors are heuristic and read the parsed
+`#[contractimpl]` model (functions, params, bodies, `require_auth` sites); every
+regex match is guarded so a hit is a lead, not a verdict.
+
+| Detector id | Category | Severity | Flags |
+|---|---|---|---|
+| `soroban.missing-require-auth` | missing-require-auth | high | An exported function that writes storage / moves value with no `require_auth` on the acting address. |
+| `soroban.storage-ttl-archival` | storage-ttl-archival | medium | Persistent/temporary storage `set`/`get` in a function with no `extend_ttl`, so the entry can expire and read as absent. |
+| `soroban.unchecked-arithmetic` | unchecked-arithmetic | medium (low if release `overflow-checks` on) | Raw `+`/`-`/`*` on amount-like `i128` values without `checked_`/`saturating_` math. |
+| `soroban.unsafe-cross-contract` | unsafe-cross-contract | high | A `Client::new` / `invoke_contract` call targeting a caller-supplied `Address` argument with no validation. |
+| `soroban.upgrade-authority` | upgrade-authority | high | `update_current_contract_wasm` reachable in a function with no `require_auth` gate. |
+| `soroban.admin-access-control` | admin-access-control | high | A privileged setter (`set_*`, `pause`/`unpause`, ...) mutating admin state with no auth / admin-identity check. |
+| `soroban.input-validation` | input-validation | low | An amount-like integer argument used with no zero / range check. |
+| `soroban.unsafe-storage-key` | unsafe-storage-key | medium | Storage keyed on a raw non-`Address` argument rather than a typed `DataKey`, inviting key collisions. |
 
 ## Tools
 
