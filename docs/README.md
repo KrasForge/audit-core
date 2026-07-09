@@ -143,6 +143,7 @@ state) are covered by the `standard_static_analyzers` reentrancy-lock scan; see
 | [Fork-delta analysis](fork-delta.md) | `fork-delta` | Identifies the upstream fork and diffs against it |
 | [Invariant fuzz harness](invariant-harness.md) | `gen-invariants` | Generates a runnable per-protocol Foundry invariant harness |
 | [Mutation testing](mutation-testing.md) | `mutation-test` | Seeds mutants to measure test-suite adequacy (survivors + mutation score) |
+| [Dynamic gas & DoS testing](gas-dos-testing.md) | `gas-dos-test` | Finds gas-scaling / DoS hotspots and projects the block-limit threshold |
 | [Historical-findings corpus & checklist](findings-corpus.md) | `checklist` | Turns a labeled findings corpus into a targeted checklist |
 | [Detector benchmark](detector-benchmark.md) | `detector-benchmark` | Precision/recall of the detectors over a labeled corpus |
 

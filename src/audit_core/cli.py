@@ -3413,6 +3413,33 @@ def _cmd_mutation_test(args: argparse.Namespace) -> None:
     )
 
 
+def _cmd_gas_dos_test(args: argparse.Namespace) -> None:
+    from audit_core.phases.p5_dynamic_analysis.gas_dos_testing import (
+        run_gas_dos_testing,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    scope = _load_json(
+        args.scope, output_dir / "p0_scoping" / "scope.json", None, "scope.json",
+    )
+    result = run_gas_dos_testing(
+        repo,
+        scope=scope or None,
+        output_dir=output_dir,
+        skip_tools=args.skip_tools,
+        block_gas_limit=args.block_gas_limit,
+    )
+    p5_dir = output_dir / "p5_dynamic_analysis"
+    p5_dir.mkdir(parents=True, exist_ok=True)
+    _emit(
+        p5_dir / "gas-dos.json", result,
+        markdown=getattr(args, "markdown", False),
+    )
+
+
 def _cmd_test_results(args: argparse.Namespace) -> None:
     from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (
         run_manual_dynamic_analysis,
@@ -6344,6 +6371,31 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_mt.set_defaults(func=_cmd_mutation_test)
+
+    # ── 5.11 gas-dos-test ────────────────────────────────────────────
+    p_gdt = sub.add_parser(
+        "gas-dos-test",
+        aliases=["gdt"],
+        help="Phase 5.11 — dynamic gas & DoS testing → gas-dos.json",
+    )
+    p_gdt.add_argument("repo", type=Path, help="Path to the target repository")
+    p_gdt.add_argument("--scope", type=Path, default=None)
+    p_gdt.add_argument(
+        "--block-gas-limit", type=int, default=30_000_000, dest="block_gas_limit",
+        help="Block gas limit used to project the DoS threshold (default: 30M)",
+    )
+    p_gdt.add_argument(
+        "--skip-tools", action="store_true",
+        help="Do not invoke forge; emit the static hotspot plan + harness only",
+    )
+    p_gdt.add_argument(
+        "--markdown", action="store_true", help="Also write a Markdown sibling",
+    )
+    p_gdt.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_gdt.set_defaults(func=_cmd_gas_dos_test)
 
     # ── 5B test-workspace ────────────────────────────────────────────
     p_tw = sub.add_parser(

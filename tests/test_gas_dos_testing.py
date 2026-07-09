@@ -1,0 +1,171 @@
+"""Tests for the Phase 5.11 dynamic gas & DoS testing pass."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+from audit_core.phases.p5_dynamic_analysis import gas_dos_testing as gdt
+from audit_core.phases.p5_dynamic_analysis.gas_dos_testing import run_gas_dos_testing
+from audit_core.render import render
+
+_EXTERNAL_CALL_IN_LOOP = """\
+pragma solidity ^0.8.0;
+contract Payouts {
+    address[] public recipients;
+    function addRecipient(address r) external { recipients.push(r); }
+    function payAll() external {
+        for (uint256 i = 0; i < recipients.length; i++) {
+            payable(recipients[i]).transfer(1 ether);
+        }
+    }
+}
+"""
+
+
+def _repo(tmp_path: Path, body: str = _EXTERNAL_CALL_IN_LOOP, rel: str = "src/P.sol") -> Path:
+    p = tmp_path / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(body)
+    return tmp_path
+
+
+def _no_tools(monkeypatch) -> None:
+    monkeypatch.setattr(gdt.runner, "which", lambda name: False)
+
+
+def test_external_call_in_loop_is_high(tmp_path, monkeypatch):
+    _no_tools(monkeypatch)
+    res = run_gas_dos_testing(_repo(tmp_path), skip_tools=True)
+    kinds = {h["kind"] for h in res["hotspots"]}
+    assert "external-call-in-loop" in kinds
+    call_hot = next(h for h in res["hotspots"] if h["kind"] == "external-call-in-loop")
+    assert call_hot["severity"] == "high"
+    assert call_hot["growthClass"] == "O(n)-user"  # recipients is caller-growable
+    assert call_hot["function"] == "payAll"
+
+
+def test_uncapped_growth_flagged(tmp_path, monkeypatch):
+    _no_tools(monkeypatch)
+    res = run_gas_dos_testing(_repo(tmp_path), skip_tools=True)
+    assert any(h["kind"] == "unbounded-growth" for h in res["hotspots"])
+
+
+def test_storage_write_in_loop_medium(tmp_path, monkeypatch):
+    _no_tools(monkeypatch)
+    body = (
+        "pragma solidity ^0.8.0;\n"
+        "contract S {\n"
+        "    uint256[] public data;\n"
+        "    function fill(uint256 n) external {\n"
+        "        for (uint256 i = 0; i < n; i++) {\n"
+        "            data[i] = i;\n"
+        "        }\n"
+        "    }\n}\n"
+    )
+    res = run_gas_dos_testing(_repo(tmp_path, body=body), skip_tools=True)
+    kinds = {h["kind"] for h in res["hotspots"]}
+    assert "storage-write-in-loop" in kinds
+
+
+def test_bounded_loop_not_flagged(tmp_path, monkeypatch):
+    _no_tools(monkeypatch)
+    body = (
+        "pragma solidity ^0.8.0;\n"
+        "contract B {\n"
+        "    function sum() external pure returns (uint256 s) {\n"
+        "        for (uint256 i = 0; i < 8; i++) { s += i; }\n"
+        "    }\n}\n"
+    )
+    res = run_gas_dos_testing(_repo(tmp_path, body=body), skip_tools=True)
+    # A constant-bound loop with no external call / storage write is not a hotspot.
+    assert res["hotspots"] == []
+    assert res["status"] == "planned"
+
+
+def test_harness_scaffold_written(tmp_path, monkeypatch):
+    _no_tools(monkeypatch)
+    out = tmp_path / "out"
+    res = run_gas_dos_testing(_repo(tmp_path), output_dir=out, skip_tools=True)
+    path = Path(res["harnessScaffoldPath"])
+    assert path.is_file()
+    code = path.read_text()
+    assert "GasScaling" in code and "gasleft()" in code
+
+
+def test_curve_fold_projects_threshold(tmp_path, monkeypatch):
+    _no_tools(monkeypatch)
+    out = tmp_path / "out"
+    p5 = out / "p5_dynamic_analysis"
+    p5.mkdir(parents=True)
+    (p5 / "gas-curves.json").write_text(json.dumps({
+        "curves": [{
+            "hotspotId": "G0001", "function": "payAll",
+            "points": [
+                {"inputSize": 1, "gasUsed": 40000},
+                {"inputSize": 256, "gasUsed": 9000000},
+                {"inputSize": 1024, "gasUsed": 20000000},
+            ],
+        }]
+    }))
+    res = run_gas_dos_testing(
+        _repo(tmp_path), output_dir=out, skip_tools=True, block_gas_limit=30_000_000,
+    )
+    assert res["status"] == "run"
+    sr = res["scalingResults"][0]
+    # gate = 15M; first point >= 15M is inputSize 1024.
+    assert sr["crossesLimitAt"] == 1024
+
+
+def test_skip_tools_never_invokes_forge(tmp_path, monkeypatch):
+    calls: list = []
+    monkeypatch.setattr(gdt.runner, "which", lambda name: True)
+    monkeypatch.setattr(gdt.runner, "run", lambda *a, **k: calls.append(a))
+    res = run_gas_dos_testing(_repo(tmp_path), skip_tools=True)
+    assert calls == []
+    assert res["toolInvoked"] is False
+
+
+def test_render_markdown(tmp_path, monkeypatch):
+    _no_tools(monkeypatch)
+    res = run_gas_dos_testing(_repo(tmp_path), skip_tools=True)
+    md = render("gas-dos.json", res)
+    assert "# Dynamic Gas & DoS Testing" in md
+    assert "Hotspots" in md
+
+
+def test_cli_gas_dos_test(tmp_path, monkeypatch):
+    from audit_core.cli import main
+
+    repo = _repo(tmp_path)
+    out = tmp_path / "out"
+    monkeypatch.setattr(gdt.runner, "which", lambda name: False)
+    monkeypatch.setattr(
+        sys, "argv",
+        ["audit-core", "gas-dos-test", str(repo), "--output-dir", str(out),
+         "--skip-tools", "--markdown"],
+    )
+    main()
+    artefact = out / "p5_dynamic_analysis" / "gas-dos.json"
+    assert artefact.is_file()
+    data = json.loads(artefact.read_text())
+    assert any(h["kind"] == "external-call-in-loop" for h in data["hotspots"])
+    assert (out / "p5_dynamic_analysis" / "gas-dos.md").is_file()
+
+
+def test_artefact_passes_validate(tmp_path, monkeypatch):
+    from audit_core.validate import validate_audit_output
+
+    _no_tools(monkeypatch)
+    out = tmp_path / "out"
+    p5 = out / "p5_dynamic_analysis"
+    p5.mkdir(parents=True)
+    res = run_gas_dos_testing(_repo(tmp_path), output_dir=out, skip_tools=True)
+    (p5 / "gas-dos.json").write_text(json.dumps(res, indent=2))
+    report = validate_audit_output(out)
+    bad = [
+        i for i in report["issues"]
+        if i["artefact"].endswith("gas-dos.json") and i["severity"] == "error"
+    ]
+    assert bad == []

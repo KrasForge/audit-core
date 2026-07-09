@@ -1750,6 +1750,43 @@ def _render_mutation_results(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_gas_dos(d: dict) -> str:
+    parts: list[str] = [_h1("Dynamic Gas & DoS Testing")]
+    hotspots = d.get("hotspots", [])
+    scaling = d.get("scalingResults", [])
+    parts.append(
+        f"**Status:** {d.get('status', 'planned')} | "
+        f"**Files:** {d.get('filesAnalyzed', 0)} | "
+        f"**Hotspots:** {len(hotspots)} | "
+        f"**Block gas limit:** {d.get('blockGasLimit', 0)}"
+    )
+
+    if hotspots:
+        parts.append(_h2(f"Gas / DoS Hotspots ({len(hotspots)})"))
+        parts.append(_table(
+            ["ID", "Sev", "Kind", "Growth", "File:Line", "Function"],
+            [[h.get("id", ""), h.get("severity", ""), h.get("kind", ""),
+              h.get("growthClass", ""),
+              f"{h.get('file', '')}:{h.get('line', '')}", h.get("function", "")]
+             for h in hotspots],
+        ))
+
+    crossed = [s for s in scaling if s.get("crossesLimitAt")]
+    if crossed:
+        parts.append(_h2(f"Measured DoS thresholds ({len(crossed)})"))
+        parts.append(_table(
+            ["Hotspot", "Function", "Crosses gate at input size"],
+            [[s.get("hotspotId", ""), s.get("function", ""),
+              str(s.get("crossesLimitAt", ""))] for s in crossed],
+        ))
+
+    if d.get("harnessScaffoldPath"):
+        parts.append(f"**Gas-scaling harness:** `{d['harnessScaffoldPath']}`")
+
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
 # ---------------------------------------------------------------------------
 # Phase 6
 # ---------------------------------------------------------------------------
@@ -2665,6 +2702,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "test-workspace.json": _render_test_workspace,
     "test-results.json": _render_test_results,
     "mutation-results.json": _render_mutation_results,
+    "gas-dos.json": _render_gas_dos,
     # Phase 6
     "exploit-prep.json": _render_exploit_prep,
     "exploit-validation.json": _render_exploit_validation,

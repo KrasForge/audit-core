@@ -2260,6 +2260,58 @@ class MutationResults:
         return asdict(self)
 
 
+# ── Phase 5.11 — Dynamic Gas & DoS Testing ───────────────────────────────
+
+
+@dataclass
+class GasHotspot:
+    """A gas-scaling / DoS-prone site found by the static scan."""
+
+    id: str = ""
+    file: str = ""
+    line: int = 0
+    # unbounded-loop | external-call-in-loop | storage-write-in-loop |
+    # unbounded-growth
+    kind: str = ""
+    growthClass: str = ""    # O(n)-user | O(n)-bounded | O(1)
+    function: str = ""
+    snippet: str = ""
+    severity: str = "medium"
+    rationale: str = ""
+
+
+@dataclass
+class GasCurvePoint:
+    inputSize: int = 0
+    gasUsed: int = 0
+
+
+@dataclass
+class GasScalingResult:
+    """Measured gas curve for a hotspot (folded in when a harness ran)."""
+
+    hotspotId: str = ""
+    function: str = ""
+    curve: list[GasCurvePoint] = field(default_factory=list)
+    crossesLimitAt: int = 0   # input size where gas exceeds the gate, 0 if never
+    blockGasLimit: int = 0
+
+
+@dataclass
+class GasDosResults:
+    status: str = "planned"          # planned | run
+    toolInvoked: bool = False
+    filesAnalyzed: int = 0
+    blockGasLimit: int = 0
+    hotspots: list[GasHotspot] = field(default_factory=list)
+    scalingResults: list[GasScalingResult] = field(default_factory=list)
+    harnessScaffoldPath: str = ""
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
 # ── Phase 6A — Automated Exploit Prep ────────────────────────────────────
 
 

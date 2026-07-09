@@ -1,0 +1,35 @@
+{
+  "status": "planned | run",
+  "toolInvoked": false,
+  "filesAnalyzed": 0,
+  "blockGasLimit": 0,
+  "hotspots": [
+    {
+      "id": "",
+      "file": "",
+      "line": 0,
+      "kind": "unbounded-loop | external-call-in-loop | storage-write-in-loop | unbounded-growth",
+      "growthClass": "O(n)-user | O(n)-bounded | O(1)",
+      "function": "",
+      "snippet": "",
+      "severity": "",
+      "rationale": ""
+    }
+  ],
+  "scalingResults": [
+    {
+      "hotspotId": "",
+      "function": "",
+      "curve": [
+        {
+          "inputSize": 0,
+          "gasUsed": 0
+        }
+      ],
+      "crossesLimitAt": 0,
+      "blockGasLimit": 0
+    }
+  ],
+  "harnessScaffoldPath": "",
+  "notes": ""
+}

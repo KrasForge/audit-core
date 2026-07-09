@@ -60,7 +60,7 @@ audit-output/
 │                        suspicious-sites.json, exploit-candidates.json,
 │                        untested-invariants.json
 ├── p5_dynamic_analysis/ test-prep.json, test-workspace.json, test-results.json,
-│                        mutation-results.json
+│                        mutation-results.json, gas-dos.json
 ├── p6_exploit_development/ exploit-prep.json, exploit-validation.json,
 │                           validated-findings.json, exploit-chains.json
 ├── p7_severity_triage/  severity-prep.json, severity-calibration.json,

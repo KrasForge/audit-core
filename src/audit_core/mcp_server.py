@@ -2920,6 +2920,42 @@ async def mutation_test(
 
 
 @mcp.tool()
+async def gas_dos_test(
+    repo: str,
+    output_dir: str | None = None,
+    block_gas_limit: int = 30_000_000,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 5.11 — Dynamic gas & DoS testing.
+
+    Statically finds gas-scaling / DoS hotspots in the in-scope Solidity —
+    unbounded loops over caller-growable collections, external calls inside loops
+    (push-payment DoS), per-iteration storage writes, and uncapped array growth —
+    classified by growth class and ranked. Scaffolds a Foundry gas-scaling
+    harness, and when a gas-curves.json interchange file is present folds the
+    measured curves into a projected DoS threshold (input size at which gas
+    crosses a fraction of the block limit). Degrades gracefully with no forge.
+    Writes p5_dynamic_analysis/gas-dos.json.
+    """
+    from audit_core.phases.p5_dynamic_analysis.gas_dos_testing import (
+        run_gas_dos_testing,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p5 = o / "p5_dynamic_analysis"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    result = run_gas_dos_testing(
+        r,
+        scope=scope or None,
+        output_dir=o,
+        skip_tools=skip_tools,
+        block_gas_limit=block_gas_limit,
+    )
+    return await _write_and_return(p5 / "gas-dos.json", result, ctx)
+
+
+@mcp.tool()
 async def test_results(
     repo: str,
     output_dir: str | None = None,
@@ -3568,6 +3604,7 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "test-workspace.json": ("p5_dynamic_analysis", "Test workspace: fuzz campaigns, mocks"),
     "test-results.json": ("p5_dynamic_analysis", "Test results: run outcomes, violations, coverage"),
     "mutation-results.json": ("p5_dynamic_analysis", "Mutation testing: plan, survivors, score"),
+    "gas-dos.json": ("p5_dynamic_analysis", "Gas/DoS testing: hotspots, gas curves, thresholds"),
     "exploit-prep.json": ("p6_exploit_development", "Exploit prep: candidates with economics"),
     "exploit-chains.json": ("p6_exploit_development", "Chained exploits: ranked multi-step attack chains"),
     "exploit-validation.json": ("p6_exploit_development", "Exploit validation: checklists, incentives"),
