@@ -3079,6 +3079,7 @@ def _cmd_test_prep(args: argparse.Namespace) -> None:
         repo, scope, fingerprint, provenance,
         output_dir=p5_dir,
         skip_tools=args.skip_tools,
+        llm=getattr(args, "llm", False),
     )
 
     tp_path = p5_dir / "test-prep.json"
@@ -3887,6 +3888,7 @@ def _cmd_report_validation(args: argparse.Namespace) -> None:
     result = run_semi_automated_report_validation(
         repo, report_prep, triaged_findings, scope, threat_model,
         output_dir=p8_dir,
+        llm=getattr(args, "llm", False),
     )
 
     rv_path = p8_dir / "report-validation.json"
@@ -6294,6 +6296,10 @@ def main() -> None:
         "--skip-tools", action="store_true",
         help="Skip external tools (forge, hardhat, ape, trace2inv, …)",
     )
+    p_tp.add_argument(
+        "--llm", action="store_true",
+        help="Enable LLM fuzz-handler synthesis (5A.4; requires LLM_BACKEND env var)",
+    )
     p_tp.set_defaults(func=_cmd_test_prep)
 
     # ── 5B gen-invariants ────────────────────────────────────────────
@@ -6692,6 +6698,10 @@ def main() -> None:
     p_rv.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_rv.add_argument(
+        "--llm", action="store_true",
+        help="Enable LLM dispute defense (8B.6; requires LLM_BACKEND env var)",
     )
     p_rv.set_defaults(func=_cmd_report_validation)
 

@@ -512,6 +512,84 @@ def prepare_dispute_material(
     return results
 
 
+# ── 8B.6  LLM Dispute Defense (llm-dispute-defense) ──────────────────────
+
+_DISPUTE_LLM_SYSTEM = (
+    "You are a senior smart-contract auditor defending your findings against a "
+    "judge's dispute. For each finding, draft a concise, structured rebuttal: "
+    "why the severity holds, the precedent (a comparable known finding/class), "
+    "and the concrete PoC/impact pointer that settles it. Be factual and "
+    "specific. Respond with JSON {\"defenses\": [{\"assignedId\": str, "
+    "\"rebuttal\": str}]}."
+)
+
+
+def enrich_disputes_llm(
+    pre_filled: list[dict],
+    disputes: list[DisputePrep],
+    *,
+    output_dir: Path | None = None,
+) -> int:
+    """8B.6 — draft finding-specific dispute rebuttals via LLM.
+
+    Appends an LLM-drafted rebuttal (prefixed ``[llm]``) to each matching
+    ``DisputePrep.rebuttalTemplates``. Returns the number drafted; a no-op (0)
+    when no backend is configured or the call fails.
+    """
+    from audit_core.llm import available, complete_json, model_for_task
+
+    if not available():
+        _log("LLM backend not available, skipping dispute defense")
+        return 0
+    if not disputes:
+        return 0
+
+    pf_by_id = {
+        pf.get("assignedId") or pf.get("id"): pf
+        for pf in pre_filled if isinstance(pf, dict)
+    }
+    findings_block = []
+    for d in disputes:
+        pf = pf_by_id.get(d.assignedId, {})
+        findings_block.append({
+            "assignedId": d.assignedId,
+            "title": pf.get("title", ""),
+            "severity": pf.get("severity", ""),
+            "impact": pf.get("impact", ""),
+            "rootCause": pf.get("rootCause", ""),
+            "counterarguments": d.likelyCounterarguments,
+        })
+
+    user_prompt = (
+        "## Findings under dispute\n\n```json\n"
+        + json.dumps(findings_block, indent=2)[:12000] + "\n```"
+    )
+
+    try:
+        result = complete_json(
+            _DISPUTE_LLM_SYSTEM, user_prompt,
+            model=model_for_task("report_drafts"),
+        )
+    except Exception:  # noqa: BLE001 — LLM failure must degrade gracefully
+        _log("LLM dispute defense failed")
+        return 0
+
+    by_id = {d.assignedId: d for d in disputes}
+    drafted = 0
+    for df in result.get("defenses", []):
+        if not isinstance(df, dict):
+            continue
+        target = by_id.get(str(df.get("assignedId", "")))
+        rebuttal = df.get("rebuttal")
+        if target is not None and rebuttal:
+            target.rebuttalTemplates.append(f"[llm] {str(rebuttal)[:600]}")
+            drafted += 1
+
+    if output_dir:
+        save_raw(output_dir, "llm-dispute-defense", json.dumps(result, indent=2))
+    return drafted
+
+
 # ── Orchestrator ─────────────────────────────────────────────────────────
 
 
@@ -523,8 +601,14 @@ def run_semi_automated_report_validation(
     threat_model: dict | None = None,
     *,
     output_dir: Path | None = None,
+    llm: bool = False,
 ) -> ReportValidation:
-    """Phase 8B orchestrator — run all semi-automated report validation."""
+    """Phase 8B orchestrator — run all semi-automated report validation.
+
+    When *llm* is set and a backend is configured, the 8B.6 llm-dispute-defense
+    step drafts a finding-specific rebuttal for each dispute on top of the
+    template counterarguments; it is a no-op otherwise.
+    """
     _log("starting semi-automated report validation")
 
     pre_filled: list[dict] = report_prep.get("preFilled") or []
@@ -548,6 +632,12 @@ def run_semi_automated_report_validation(
     # 8B.5
     _log("── 8B.5 Dispute Pre-Preparation ──")
     disputes = prepare_dispute_material(pre_filled, triaged_findings, threat_model or {})
+
+    # 8B.6 — optional LLM dispute defense (llm-dispute-defense).
+    if llm:
+        _log("── 8B.6 LLM Dispute Defense ──")
+        drafted = enrich_disputes_llm(pre_filled, disputes, output_dir=output_dir)
+        _log(f"LLM drafted {drafted} finding-specific rebuttal(s)")
 
     result = ReportValidation(
         hardeningFlags=hardening,

@@ -2652,9 +2652,14 @@ async def test_prep(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    llm: bool = False,
     ctx: Context | None = None,
 ) -> dict:
-    """Phase 5A — Test prep: existing suite analysis, invariant discovery, differential scaffolds."""
+    """Phase 5A — Test prep: existing suite analysis, invariant discovery, differential scaffolds.
+
+    With llm=true and an LLM backend configured, the 5A.4 fuzz-utils-llm step
+    synthesizes richer fuzz handler / invariant candidates (tagged source=llm).
+    """
     from audit_core.phases.p5_dynamic_analysis.automated_test_prep import (
         run_automated_test_prep,
     )
@@ -2665,7 +2670,7 @@ async def test_prep(
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     prov = _upstream(o, "p0_scoping", "provenance.json")
     result = run_automated_test_prep(
-        r, scope, fp, prov, output_dir=p5, skip_tools=skip_tools,
+        r, scope, fp, prov, output_dir=p5, skip_tools=skip_tools, llm=llm,
     )
     return await _write_and_return(p5 / "test-prep.json", result.to_dict(), ctx)
 
@@ -3284,9 +3289,14 @@ async def report_prep(
 async def report_validation(
     repo: str,
     output_dir: str | None = None,
+    llm: bool = False,
     ctx: Context | None = None,
 ) -> dict:
-    """Phase 8B — Report validation: hardening checks, completeness, packaging, compliance, disputes."""
+    """Phase 8B — Report validation: hardening checks, completeness, packaging, compliance, disputes.
+
+    With llm=true and an LLM backend configured, the 8B.6 llm-dispute-defense
+    step drafts a finding-specific rebuttal for each dispute.
+    """
     from audit_core.phases.p8_reporting.semi_automated_report_validation import (
         run_semi_automated_report_validation,
     )
@@ -3298,7 +3308,7 @@ async def report_validation(
     scope = _upstream(o, "p0_scoping", "scope.json")
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
     result = run_semi_automated_report_validation(
-        r, rp, triaged, scope, tm, output_dir=p8,
+        r, rp, triaged, scope, tm, output_dir=p8, llm=llm,
     )
     return await _write_and_return(p8 / "report-validation.json", result.to_dict(), ctx)
 
