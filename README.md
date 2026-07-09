@@ -14,7 +14,7 @@ It wraps 30+ industry tools (Slither, Aderyn, Mythril, Semgrep, Foundry, Echidna
 
 **Key capabilities:**
 
-- **112 CLI subcommands** covering the full audit lifecycle, each with a short alias
+- **119 CLI subcommands** covering the full audit lifecycle, each with a short alias
 - **111 MCP tools** exposing the same pipeline to LLM agents (Copilot, Claude, custom)
 - **Multi-framework** — EVM/Solidity and Soroban/Stellar Rust, with framework-aware fingerprinting, visualization, and analysis
 - **Graph analysis** — DOT and Mermaid parsers (call graphs, inheritance, sequence diagrams, flowcharts, classDiagrams), structural fact extraction, cross-referencing, trait hierarchy analysis

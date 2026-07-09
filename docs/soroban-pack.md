@@ -30,11 +30,13 @@ share the `audit-core` entry point.
 |---|---|
 | `soroban-init [output]` | Scaffold the `soroban/` output tree with blank artefact templates. |
 | `soroban-fingerprint <program>` | Scan source into `fingerprint.json` (contracts, exported functions, storage tiers, auth usage, `soroban-sdk` version, events, upgradeability). |
+| `soroban-build <program>` | Build the contract Wasm (`stellar contract build` / `cargo build --target wasm32-unknown-unknown`) into `build.json` (skips gracefully without the toolchain). |
+| `soroban-cargo-audit <program>` | Scan crate dependencies against the RustSec advisory DB into `cargo-audit.json`. |
 | `soroban-threat-model <program>` | Build the p2 threat model (actors, trust boundaries, invariants, assumptions) into `threat-model.json`. |
 | `soroban-detect <program>` | Run the static detectors into `findings.json`. |
 | `soroban-exploit-gen <program>` | Generate per-category Soroban `testutils` exploit PoC stubs into `exploits/` and an `exploit-prep.json` index. |
 | `soroban-kani <program>` | Generate Kani (p5) proof harnesses from the p2 invariants and run `cargo kani` into `kani.json` (+ harnesses under `kani/`). |
-| `soroban-run <program>` | Run the whole pipeline (fingerprint → threat-model → detect → exploit-gen → Kani prover → findings bridge) with one command. |
+| `soroban-run <program>` | Run the whole pipeline (fingerprint → build → cargo-audit → threat-model → detect → exploit-gen → Kani prover → findings bridge) with one command. |
 | `soroban-taxonomy` | List the Soroban vulnerability taxonomy. |
 | `soroban-doctor` | Report which pack tools are available on PATH. |
 
