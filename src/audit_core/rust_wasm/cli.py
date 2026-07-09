@@ -39,6 +39,24 @@ def _cmd_rust_wasm_detect(args: argparse.Namespace) -> None:
     print(json.dumps(payload, indent=2))
 
 
+def _cmd_rust_wasm_threat_model(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.rust_wasm.threat_model import run_threat_model
+
+    program = args.program.resolve()
+    if not program.is_dir():
+        sys.exit(f"error: {program} is not a directory")
+
+    payload = run_threat_model(program)
+
+    output_dir = args.output_dir or (program / _DEFAULT_OUTPUT_DIR)
+    out_path = (output_dir / RUST_WASM_DIR / "threat-model.json").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(payload, indent=2))
+    print(json.dumps(payload, indent=2))
+
+
 def _cmd_rust_wasm_taxonomy(args: argparse.Namespace) -> None:
     from audit_core.rust_wasm.taxonomy import CATEGORIES, ids
 
@@ -64,6 +82,22 @@ def register(sub: argparse._SubParsersAction) -> None:
         help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
     )
     p_det.set_defaults(func=_cmd_rust_wasm_detect)
+
+    p_tm = sub.add_parser(
+        "rust-wasm-threat-model",
+        help=(
+            "Build the rust_wasm p2 threat model over a program into "
+            "threat-model.json"
+        ),
+    )
+    p_tm.add_argument(
+        "program", type=Path, help="Path to the Rust/Wasm contract or workspace"
+    )
+    p_tm.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_tm.set_defaults(func=_cmd_rust_wasm_threat_model)
 
     p_tax = sub.add_parser(
         "rust-wasm-taxonomy",
