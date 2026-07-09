@@ -28,6 +28,7 @@ overflow analysis, crate fingerprinting) with the Solana and CosmWasm packs.
 | `ink-cargo-audit <contract>` | Run cargo-audit; fold RustSec advisories into findings. |
 | `ink-drink-gen <contract>` | Generate a drink! scenario + invariant harness from the metadata. |
 | `ink-drink <contract>` | Run the drink! tests; ingest violations into `drink.json`. |
+| `ink-threat-model <contract>` | Build the p2 threat model (actors, trust boundaries, invariants, assumptions) into `threat-model.json`. |
 | `ink-taxonomy` | List the vulnerability taxonomy. |
 
 Every tool-backed command accepts `--skip-tools` and degrades gracefully when a
@@ -41,6 +42,8 @@ Written under `<output>/ink/`:
 - `fingerprint.json` - code hash, messages and constructors with blake2
   selectors, events, crate dependencies.
 - `findings.json` - detector findings with per-severity counts.
+- `threat-model.json` - p2 actors, trust boundaries, invariants, and
+  environment assumptions (see below).
 - Tool artefacts: `cargo-audit.json`, `drink.json`.
 
 These are registered with the `validate` engine (a clean tree passes; corrupted
@@ -60,6 +63,37 @@ An ink! message or constructor selector is the first four bytes of
 `blake2b-256` over the message identifier (a trait message is namespaced as
 `Trait::message`). It is not the 4-byte EVM keccak selector; the pack derives it
 with stdlib blake2b and it matches cargo-contract's metadata selectors.
+
+## Threat modeling (p2)
+
+`ink-threat-model <contract>` builds the p2 threat model into
+`<output>/ink/threat-model.json`. It is *seeded* from the pack's own analysis
+primitives — the fingerprint (messages, selectors, payability), the `.contract`
+metadata model, and the heuristic source scan — and every trust boundary,
+invariant, and assumption is tied to an ink! taxonomy category id, so each names
+the detector class that guards it. `run_threat_model(program_dir)` returns:
+
+- **actors** - the `self.env().caller()` (untrusted external caller, always
+  present), the **contract owner** (surfaced when a privileged owner/admin write
+  or an owner check is found), and the **code-upgrade authority** (surfaced when
+  `set_code_hash` is reachable). Each actor lists the messages it can drive.
+- **trustBoundaries** - the four ink! boundaries, each flagged `present` with the
+  message sites that cross it and the taxonomy category / severity it maps to:
+  cross-contract calls (`cross-contract-reentrancy`), `set_code_hash` upgrades
+  (`upgrade-authority`), `#[ink(payable)]` / `env().transfer` value transfer
+  (`native-value-accounting`), and PSP22 token calls (`token-compatibility`).
+- **invariants** - four canonical properties with a `relevant` flag tracking
+  whether the contract exercises the feature: balance conservation, storage
+  key/layout integrity across `set_code_hash`, reentrancy-safe (checks-effects-
+  interactions) state ordering, and no panic-trap of a whole message where the
+  error is recoverable.
+- **assumptions** - environment assumptions (`enforcedInCode: false`) such as
+  release overflow-checks staying on, `set_code_hash` migrations preserving the
+  storage layout, cross-contract callees being untrusted, and PSP22 tokens
+  honoring the standard semantics.
+
+The artefact is registered with the `validate` engine (a fresh `ink-init` tree
+passes; a corrupted shape flags), sharing the seamed-pack shape check.
 
 ## Taxonomy and detectors
 

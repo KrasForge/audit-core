@@ -148,6 +148,24 @@ def _cmd_ink_drink(args: argparse.Namespace) -> None:
     print(json.dumps(result, indent=2))
 
 
+def _cmd_ink_threat_model(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.ink.artefacts import INK_DIR
+    from audit_core.ink.threat_model import run_threat_model
+
+    contract = args.contract.resolve()
+    if not contract.is_dir():
+        sys.exit(f"error: {contract} is not a directory")
+    tm = run_threat_model(contract, metadata_path=args.metadata)
+
+    output_dir = args.output_dir or (contract / _DEFAULT_OUTPUT_DIR)
+    out_path = (output_dir / INK_DIR / "threat-model.json").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(tm, indent=2))
+    print(json.dumps(tm, indent=2))
+
+
 def _cmd_ink_taxonomy(args: argparse.Namespace) -> None:
     from audit_core.ink.taxonomy import CATEGORIES, ids
 
@@ -249,6 +267,19 @@ def register(sub: argparse._SubParsersAction) -> None:
         help=f"Audit output directory (default: <contract>/{_DEFAULT_OUTPUT_DIR})",
     )
     p_drink.set_defaults(func=_cmd_ink_drink)
+
+    p_tm = sub.add_parser(
+        "ink-threat-model",
+        help="Build the ink! p2 threat model (actors, trust boundaries, "
+             "invariants) into threat-model.json",
+    )
+    p_tm.add_argument("contract", type=Path, help="Path to the ink! contract / crate")
+    p_tm.add_argument("--metadata", type=Path, default=None, help="Explicit .contract path")
+    p_tm.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <contract>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_tm.set_defaults(func=_cmd_ink_threat_model)
 
     p_tax = sub.add_parser(
         "ink-taxonomy",
