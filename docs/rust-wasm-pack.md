@@ -166,6 +166,7 @@ scan over the recovered functions) and treats hits as leads.
 | native-value-accounting | flags a contract that accepts native value with no withdrawal path |
 | mev-ordering | flags a swap with no min-output/slippage bound or deadline |
 | governance-flashloan | flags voting power read from a spot balance, not a snapshot/lock |
+| unchecked-call-result | flags a fallible external call whose `Result` is discarded (`let _ = ...`) |
 
 ## Formal verification — Kani (p5)
 
