@@ -470,4 +470,96 @@ impl Vault {
 }
 """,
     },
+    "mev-ordering": {
+        "bad": """
+use soroban_sdk::{contract, contractimpl, Address, Env};
+#[contract]
+pub struct Amm;
+#[contractimpl]
+impl Amm {
+    pub fn swap(env: Env, to: Address, amount_in: i128) -> i128 {
+        to.require_auth();
+        let out = amount_in * 997 / 1000;
+        out
+    }
+}
+""",
+        "good": """
+use soroban_sdk::{contract, contractimpl, Address, Env};
+#[contract]
+pub struct Amm;
+#[contractimpl]
+impl Amm {
+    pub fn swap(env: Env, to: Address, amount_in: i128, min_out: i128) -> i128 {
+        to.require_auth();
+        let out = amount_in * 997 / 1000;
+        if out < min_out { panic!("slippage"); }
+        out
+    }
+}
+""",
+    },
+    "governance-flashloan": {
+        "bad": """
+use soroban_sdk::{contract, contractimpl, Address, Env};
+#[contract]
+pub struct Gov;
+#[contractimpl]
+impl Gov {
+    pub fn vote(env: Env, voter: Address, token: Address, proposal: u32) {
+        voter.require_auth();
+        let power = TokenClient::new(&env, &token).balance(&voter);
+        env.storage().persistent().set(&proposal, &power);
+    }
+}
+""",
+        "good": """
+use soroban_sdk::{contract, contractimpl, Address, Env};
+#[contract]
+pub struct Gov;
+#[contractimpl]
+impl Gov {
+    pub fn vote(env: Env, voter: Address, proposal: u32, ledger: u32) {
+        voter.require_auth();
+        let power = VotesClient::new(&env, &voter).balance_at(&voter, &ledger);
+        env.storage().persistent().set(&proposal, &power);
+    }
+}
+""",
+    },
+    "native-value-accounting": {
+        "bad": """
+use soroban_sdk::{contract, contractimpl, token, Address, Env};
+#[contract]
+pub struct Vault;
+#[contractimpl]
+impl Vault {
+    pub fn deposit(env: Env, from: Address, token: Address, amount: i128) {
+        from.require_auth();
+        let client = token::Client::new(&env, &token);
+        client.transfer(&from, &env.current_contract_address(), &amount);
+        env.storage().persistent().set(&from, &amount);
+    }
+}
+""",
+        "good": """
+use soroban_sdk::{contract, contractimpl, token, Address, Env};
+#[contract]
+pub struct Vault;
+#[contractimpl]
+impl Vault {
+    pub fn deposit(env: Env, from: Address, token: Address, amount: i128) {
+        from.require_auth();
+        let client = token::Client::new(&env, &token);
+        client.transfer(&from, &env.current_contract_address(), &amount);
+        env.storage().persistent().set(&from, &amount);
+    }
+    pub fn withdraw(env: Env, to: Address, token: Address, amount: i128) {
+        to.require_auth();
+        let client = token::Client::new(&env, &token);
+        client.transfer(&env.current_contract_address(), &to, &amount);
+    }
+}
+""",
+    },
 }

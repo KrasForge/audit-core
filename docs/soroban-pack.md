@@ -127,6 +127,9 @@ the second brings the pack to parity with the common Rust-family detector core
 | dos-griefing | medium | Loop over a caller-controlled collection with no length bound. |
 | emergency-pause | medium | Fund-moving contract with no pause / guardian / circuit-breaker mechanism. |
 | signature-safety | high | Custom `ed25519`/`secp256k1` signature verified without nonce / ledger / expiration binding (replay). |
+| mev-ordering | medium | Swap/trade with no minimum-output / slippage bound or deadline (sandwichable). |
+| governance-flashloan | high | Voting power read from a spot token balance rather than a snapshot / lock (flash-loan governance). |
+| native-value-accounting | high | Deposit-shaped custody entrypoint with no withdrawal path, so funds are trapped. |
 
 ## Detectors
 
@@ -153,6 +156,9 @@ regex match is guarded so a hit is a lead, not a verdict.
 | `soroban.dos-griefing` | dos-griefing | medium | A `for`/`while`/`.iter()` loop with no `.len()` / `.take()` / limit bound. |
 | `soroban.emergency-pause` | emergency-pause | medium | A fund-moving function with no pause/guardian marker anywhere in the source. |
 | `soroban.signature-safety` | signature-safety | high | `ed25519_verify`/`secp256k1_verify` with no nonce/ledger/expiration binding. |
+| `soroban.mev-ordering` | mev-ordering | medium | A swap-shaped function (`swap`/`trade`/`exchange`) with no `min_out`/slippage bound or deadline. |
+| `soroban.governance-flashloan` | governance-flashloan | high | A vote-shaped function deriving power from a spot `.balance(&...)` read with no snapshot/lock. |
+| `soroban.native-value-accounting` | native-value-accounting | high | A deposit-shaped function that transfers tokens into the contract while it exposes no withdrawal path. |
 
 ## Exploit development (p6)
 

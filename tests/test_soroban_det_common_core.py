@@ -12,6 +12,9 @@ from pathlib import Path
 
 from audit_core.soroban.checks.dos_griefing import DETECTOR as DOS
 from audit_core.soroban.checks.emergency_pause import DETECTOR as PAUSE
+from audit_core.soroban.checks.governance_flashloan import DETECTOR as GOV
+from audit_core.soroban.checks.mev_ordering import DETECTOR as MEV
+from audit_core.soroban.checks.native_value_accounting import DETECTOR as NATIVE
 from audit_core.soroban.checks.oracle_validation import DETECTOR as ORACLE
 from audit_core.soroban.checks.reentrancy import DETECTOR as REENTRANCY
 from audit_core.soroban.checks.rounding_direction import DETECTOR as ROUNDING
@@ -123,3 +126,67 @@ def test_signature_safety_quiet_with_nonce() -> None:
     )
     ctx = DetectorContext.from_sources(Path("."), [("lib.rs", src)])
     assert SIG.run(ctx) == []
+
+
+def test_mev_flags_unprotected_swap() -> None:
+    f = MEV.run(_ctx("        let out = swap_exact(amount);\n        let _ = out;"))
+    assert f and f[0].severity == "medium" and f[0].confidence == 0.45
+
+
+def test_mev_quiet_with_min_out() -> None:
+    assert MEV.run(_ctx(
+        "        let min_out = amount / 2;\n"
+        "        let out = swap_exact(amount);\n"
+        "        assert!(out >= min_out);"
+    )) == []
+
+
+def test_governance_flags_spot_balance_vote() -> None:
+    f = GOV.run(_ctx(
+        "        let power = TokenClient::new(&env, &a).balance(&a);\n"
+        "        cast_vote(power);"
+    ))
+    assert f and f[0].severity == "high" and f[0].confidence == 0.5
+
+
+def test_governance_quiet_with_snapshot() -> None:
+    assert GOV.run(_ctx(
+        "        let power = VotesClient::new(&env, &a).balance_at(&a, &10u32);\n"
+        "        cast_vote(power);"
+    )) == []
+
+
+def _contract(*fns: str) -> DetectorContext:
+    """Build a contractimpl from whole `pub fn ...` definitions."""
+    body = "\n".join(fns)
+    src = (
+        "use soroban_sdk::{contract, contractimpl, token, Address, Env};\n"
+        f"#[contract]\npub struct C;\n#[contractimpl]\nimpl C {{\n{body}\n}}\n"
+    )
+    return DetectorContext.from_sources(Path("."), [("lib.rs", src)])
+
+
+_DEPOSIT_FN = (
+    "    pub fn deposit(env: Env, from: Address, t: Address, amount: i128) {\n"
+    "        from.require_auth();\n"
+    "        token::Client::new(&env, &t)"
+    ".transfer(&from, &env.current_contract_address(), &amount);\n"
+    "    }"
+)
+
+
+def test_native_value_flags_deposit_without_withdraw() -> None:
+    f = NATIVE.run(_contract(_DEPOSIT_FN))
+    assert f and f[0].severity == "high" and f[0].confidence == 0.45
+    assert "deposit" in f[0].context
+
+
+def test_native_value_quiet_with_withdraw() -> None:
+    withdraw_fn = (
+        "    pub fn withdraw(env: Env, to: Address, t: Address, amount: i128) {\n"
+        "        to.require_auth();\n"
+        "        token::Client::new(&env, &t)"
+        ".transfer(&env.current_contract_address(), &to, &amount);\n"
+        "    }"
+    )
+    assert NATIVE.run(_contract(_DEPOSIT_FN, withdraw_fn)) == []
