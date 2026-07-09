@@ -2735,6 +2735,29 @@ async def economic_modeling(
 
 
 @mcp.tool()
+async def pack_bridge(
+    pack: str,
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Findings bridge — normalise a pack's findings.json into validated-findings.json.
+
+    Reads ``<out>/<pack>/findings.json`` (the flat Finding records a non-EVM pack
+    emits) and writes a ``validated-findings.json`` the p7 severity-prep consumes,
+    so pack findings flow through the reused p7 → p10 pipeline. Preserves pack and
+    detector provenance and maps severity/confidence/category/taxonomy title.
+    """
+    from audit_core.pack_bridge import bridge_findings
+
+    _, o = _resolve(repo, output_dir)
+    findings_json = _upstream(o, pack, "findings.json")
+    payload = bridge_findings(findings_json, pack=pack)
+    vf_path = o / "p6_exploit_development" / "validated-findings.json"
+    return await _write_and_return(vf_path, payload, ctx)
+
+
+@mcp.tool()
 async def severity_prep(
     repo: str,
     output_dir: str | None = None,
