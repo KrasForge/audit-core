@@ -1,0 +1,7 @@
+{
+  "tool": "cargo build",
+  "ran": false,
+  "ok": false,
+  "skippedReason": "",
+  "wasm": []
+}
