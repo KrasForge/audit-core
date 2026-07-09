@@ -29,6 +29,7 @@ overflow analysis, crate fingerprinting) with the Solana and CosmWasm packs.
 | `ink-drink-gen <contract>` | Generate a drink! scenario + invariant harness from the metadata. |
 | `ink-drink <contract>` | Run the drink! tests; ingest violations into `drink.json`. |
 | `ink-threat-model <contract>` | Build the p2 threat model (actors, trust boundaries, invariants, assumptions) into `threat-model.json`. |
+| `ink-exploit-gen <contract>` | Scaffold p6 exploit PoC `#[ink::test]` stubs from `findings.json` into `exploit-prep.json`. |
 | `ink-taxonomy` | List the vulnerability taxonomy. |
 
 Every tool-backed command accepts `--skip-tools` and degrades gracefully when a
@@ -44,6 +45,9 @@ Written under `<output>/ink/`:
 - `findings.json` - detector findings with per-severity counts.
 - `threat-model.json` - p2 actors, trust boundaries, invariants, and
   environment assumptions (see below).
+- `exploit-prep.json` - p6 exploit-PoC candidates, one per (category, vulnerable
+  message) named in `findings.json`, each pointing at a generated stub under
+  `exploits/` (see below).
 - Tool artefacts: `cargo-audit.json`, `drink.json`.
 
 These are registered with the `validate` engine (a clean tree passes; corrupted
@@ -94,6 +98,36 @@ the detector class that guards it. `run_threat_model(program_dir)` returns:
 
 The artefact is registered with the `validate` engine (a fresh `ink-init` tree
 passes; a corrupted shape flags), sharing the seamed-pack shape check.
+
+## Exploit development (p6)
+
+`ink-exploit-gen <contract>` is the ink! parity of the EVM
+`p6_exploit_development` phase: it turns a static detector finding into a
+*runnable* proof-of-concept. Where the EVM phase emits Foundry test skeletons,
+this emits **ink! off-chain / e2e test** stubs. `run_exploit_gen(program_dir)`
+reads the pack `findings.json` (or an explicit `findings` dict) and, for every
+distinct (category, vulnerable `#[ink(message)]`) it names, writes an off-chain
+`#[ink::test]` stub under `<output>/ink/exploits/`:
+
+- each stub constructs the contract in the ink! test environment (seeding the
+  storage struct and constructor from the fingerprint), sets the caller to an
+  unprivileged attacker (`accounts.eve`), drives the vulnerable message, and
+  asserts the exploit — with `// TODO` fill-ins for the concrete state and
+  assertion;
+- the attack strategy and assertion are drawn from a per-category playbook, so
+  a `caller-authorization` finding scaffolds a missing-caller-auth transfer, an
+  `upgrade-authority` finding scaffolds an unauthenticated `set_code_hash`
+  takeover, a `cross-contract-reentrancy` finding scaffolds a re-entrant callee,
+  and a `native-value-accounting` finding scaffolds a trapped-value check (every
+  other taxonomy category gets a tailored line too);
+- a trailing commented `#[ink_e2e::test]` block shows how to promote the stub to
+  an on-chain reproduction against a live substrate node.
+
+The returned dict is the `exploit-prep.json` artefact: `protocol`, `contract`,
+`chain`, `framework`, the `candidates` list (id, category, severity, the
+vulnerable message and its source location, detector, strategy, assertion, and
+the relative `scaffold` path), per-severity `counts`, and `scaffoldsWritten`. It
+is registered with the `validate` engine like the other pack artefacts.
 
 ## Taxonomy and detectors
 
