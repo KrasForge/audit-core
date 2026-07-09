@@ -2275,6 +2275,27 @@ def _render_untested_invariants(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_async_composition(d: dict) -> str:
+    items = d.get("items", [])
+    parts: list[str] = [_h1("Async-Composition Review")]
+    parts.append(
+        f"**Boundaries:** {d.get('boundaryCount', 0)} | "
+        f"**Review items:** {len(items)}"
+    )
+    if items:
+        parts.append(_table(
+            ["ID", "Sev", "Hazard", "Phase", "Site", "Files"],
+            [[i.get("id", ""), i.get("severity", ""), i.get("hazard", ""),
+              i.get("lifecyclePhase", ""), _code(i.get("site", "")),
+              ", ".join(i.get("files", [])[:3])] for i in items],
+        ))
+        parts.append(_h2("Reviewer prompts"))
+        for i in items:
+            parts.append(f"- **{i.get('id', '')}** — {i.get('reviewerPrompt', '')}")
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
 # ---------------------------------------------------------------------------
 # Composability detector renderers
 # ---------------------------------------------------------------------------
@@ -2693,6 +2714,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     # Phase 4
     "review-prep.json": _render_review_prep,
     "review-workspace.json": _render_review_workspace,
+    "async-composition.json": _render_async_composition,
     "findings.json": _render_findings,
     "suspicious-sites.json": _render_suspicious_sites,
     "exploit-candidates.json": _render_exploit_candidates,

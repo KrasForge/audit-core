@@ -2459,6 +2459,33 @@ async def review_workspace(
     return await _write_and_return(p4 / "review-workspace.json", result.to_dict(), ctx)
 
 
+@mcp.tool()
+async def async_composition(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 4.8 — Async-composition review lane.
+
+    Turns the upstream async signals (attack-surface.json async boundaries +
+    lifecycle) into a ranked manual-review lane: each async / cross-message
+    boundary gets its lifecycle phase, the composition hazard it invites
+    (reentrancy / ordering / stale-read / double-claim), the invariant that must
+    hold across the async gap, and a reviewer prompt. Writes
+    p4_manual_review/async-composition.json.
+    """
+    from audit_core.phases.p4_manual_review.async_composition_review import (
+        run_async_composition_review,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p4 = o / "p4_manual_review"
+    atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
+    tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
+    result = run_async_composition_review(atk or None, threat_model=tm or None)
+    return await _write_and_return(p4 / "async-composition.json", result, ctx)
+
+
 # ── Phase 4C Tools (Human-in-the-Loop Findings Collection) ────────────
 
 
@@ -3596,6 +3623,7 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "p3-visualizations.json": ("p3_automated_triage", "Visualizations: CFGs, storage maps, decompilations (Phase 3)", "visualizations.json"),
     "review-prep.json": ("p4_manual_review", "Review prep: transfer sites, auth, CVEs, gas patterns"),
     "review-workspace.json": ("p4_manual_review", "Review workspace: accounting, diff targets, MEV, fuzz scaffolds"),
+    "async-composition.json": ("p4_manual_review", "Async-composition review lane: boundaries, hazards, invariants"),
     "findings.json": ("p4_manual_review", "Findings: all findings from 14 manual review lanes"),
     "suspicious-sites.json": ("p4_manual_review", "Suspicious sites: not yet confirmed, manual triage"),
     "exploit-candidates.json": ("p4_manual_review", "Exploit candidates: ready for Phase 6 PoC construction"),

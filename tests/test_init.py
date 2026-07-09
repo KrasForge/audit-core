@@ -12,6 +12,7 @@ import pytest
 from audit_core.init import PHASE_DIRS, _templates_root, init_output
 from audit_core.models import (
     Actors,
+    AsyncCompositionReview,
     AttackSurface,
     DynamicAnalysisResults,
     Environment,
@@ -69,6 +70,7 @@ _TEMPLATE_MODEL_MAP: dict[tuple[str, str], type] = {
     ("p3_automated_triage", "visualizations.json"): Visualizations,
     ("p4_manual_review", "review-prep.json"): ReviewPrep,
     ("p4_manual_review", "review-workspace.json"): ReviewWorkspace,
+    ("p4_manual_review", "async-composition.json"): AsyncCompositionReview,
     ("p5_dynamic_analysis", "test-prep.json"): SuitePrep,
     ("p5_dynamic_analysis", "test-workspace.json"): SuiteWorkspace,
     ("p5_dynamic_analysis", "test-results.json"): DynamicAnalysisResults,

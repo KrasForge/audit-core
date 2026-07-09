@@ -3986,6 +3986,32 @@ def _cmd_review_prep(args: argparse.Namespace) -> None:
     _emit(out_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
+def _cmd_async_composition(args: argparse.Namespace) -> None:
+    from audit_core.phases.p4_manual_review.async_composition_review import (
+        run_async_composition_review,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p1 = output_dir / "p1_fingerprinting"
+    p2 = output_dir / "p2_threat_modeling"
+    p4 = output_dir / "p4_manual_review"
+
+    atk = _load_json(
+        args.attack_surface, p1 / "attack-surface.json", None, "attack-surface.json",
+    )
+    tm = _load_json(
+        args.threat_model, p2 / "threat-model.json", None, "threat-model.json",
+    )
+    result = run_async_composition_review(atk or None, threat_model=tm or None)
+
+    out_path = p4 / "async-composition.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(out_path, result, markdown=getattr(args, "markdown", False))
+
+
 def _cmd_review_workspace(args: argparse.Namespace) -> None:
     from audit_core.phases.p4_manual_review.semi_automated_review import (
         run_semi_automated_review,
@@ -6701,6 +6727,24 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_rws.set_defaults(func=_cmd_review_workspace)
+
+    # ── 4.8 async-composition ────────────────────────────────────────
+    p_ac = sub.add_parser(
+        "async-composition",
+        aliases=["ac"],
+        help="Phase 4.8 — async-composition review lane → async-composition.json",
+    )
+    p_ac.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ac.add_argument("--attack-surface", type=Path, default=None, dest="attack_surface")
+    p_ac.add_argument("--threat-model", type=Path, default=None, dest="threat_model")
+    p_ac.add_argument(
+        "--markdown", action="store_true", help="Also write a Markdown sibling",
+    )
+    p_ac.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ac.set_defaults(func=_cmd_async_composition)
 
     # ── 4C add-finding ───────────────────────────────────────────────
     p_af = sub.add_parser(

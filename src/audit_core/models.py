@@ -2053,6 +2053,35 @@ class KnownExploitReport:
         return asdict(self)
 
 
+# ── Phase 4.8 — Async-Composition Review Lane ────────────────────────────
+
+
+@dataclass
+class AsyncReviewItem:
+    """One async/cross-message boundary to inspect during manual review."""
+
+    id: str = ""
+    site: str = ""                # the async pattern / boundary
+    files: list[str] = field(default_factory=list)
+    # request | pending | claim | settle | callback | unknown
+    lifecyclePhase: str = ""
+    # reentrancy | ordering | stale-read | double-claim
+    hazard: str = ""
+    invariant: str = ""           # what must hold across the async gap
+    reviewerPrompt: str = ""
+    severity: str = "medium"
+
+
+@dataclass
+class AsyncCompositionReview:
+    items: list[AsyncReviewItem] = field(default_factory=list)
+    boundaryCount: int = 0
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
 # ── Phase 5A — Automated Test Prep ───────────────────────────────────────
 
 
