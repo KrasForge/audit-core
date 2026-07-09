@@ -9,10 +9,10 @@ from __future__ import annotations
 
 import re
 
+from audit_core.rust_wasm import source
 from audit_core.rust_wasm.checks import _common
 from audit_core.rust_wasm.detectors import DetectorContext, register
 from audit_core.rust_wasm.findings import Finding
-from audit_core.rust_wasm import source
 
 _CATEGORY = "emergency-pause"
 

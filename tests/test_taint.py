@@ -7,7 +7,6 @@ source kind, negative (no-path) cases, and a realistic two-hop Solidity snippet.
 
 from __future__ import annotations
 
-from audit_core.phases.p3_automated_triage import taint as T
 from audit_core.phases.p3_automated_triage.taint import (
     Sink,
     TaintEngine,
@@ -24,7 +23,6 @@ from audit_core.phases.p3_automated_triage.taint import (
     reaches_any,
     state_write_sink,
 )
-
 
 # ── source model ────────────────────────────────────────────────────────────
 

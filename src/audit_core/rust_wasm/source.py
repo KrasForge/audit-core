@@ -14,7 +14,7 @@ framework-agnostic and text-oriented.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 from audit_core.rust_wasm.detectors import SourceFile
