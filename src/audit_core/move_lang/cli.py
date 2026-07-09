@@ -171,6 +171,32 @@ def _cmd_move_threat_model(args: argparse.Namespace) -> None:
     print(json.dumps(result, indent=2))
 
 
+def _cmd_move_exploit_gen(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.move_lang.artefacts import MOVE_DIR
+    from audit_core.move_lang.exploit import run_exploit_gen
+
+    package = args.package.resolve()
+    if not package.is_dir():
+        sys.exit(f"error: {package} is not a directory")
+
+    output_dir = args.output_dir or (package / _DEFAULT_OUTPUT_DIR)
+    move_out = (output_dir / MOVE_DIR).resolve()
+    move_out.mkdir(parents=True, exist_ok=True)
+
+    findings = None
+    if args.findings is not None:
+        findings = json.loads(args.findings.read_text())
+
+    result = run_exploit_gen(
+        package, findings=findings, output_dir=move_out, chain=args.chain
+    )
+    out_path = move_out / "exploit-prep.json"
+    out_path.write_text(json.dumps(result, indent=2))
+    print(json.dumps(result, indent=2))
+
+
 def _cmd_move_taxonomy(args: argparse.Namespace) -> None:
     from audit_core.move_lang.taxonomy import CATEGORIES, ids
 
@@ -291,6 +317,22 @@ def register(sub: argparse._SubParsersAction) -> None:
         help=f"Audit output directory (default: <package>/{_DEFAULT_OUTPUT_DIR})",
     )
     p_tm.set_defaults(func=_cmd_move_threat_model)
+
+    p_exp = sub.add_parser(
+        "move-exploit-gen",
+        help="Generate Move exploit-PoC scaffolds from findings.json into exploit-prep.json",
+    )
+    p_exp.add_argument("package", type=Path, help="Path to the Move package")
+    p_exp.add_argument("--chain", default=None, help="Force target chain (aptos/sui)")
+    p_exp.add_argument(
+        "--findings", type=Path, default=None,
+        help="Path to findings.json (default: <output-dir>/move/findings.json)",
+    )
+    p_exp.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <package>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_exp.set_defaults(func=_cmd_move_exploit_gen)
 
     p_tax = sub.add_parser(
         "move-taxonomy",
