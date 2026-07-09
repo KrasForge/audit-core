@@ -175,6 +175,47 @@ _CATEGORIES: tuple[Category, ...] = (
         "a concrete type before use, so a mismatched datum/redeemer shape "
         "is not caught.",
     ),
+    Category(
+        "mev-ordering",
+        "MEV / missing slippage bound",
+        "high",
+        "A swap/order/trade validator settles a payout with no minimum-received "
+        "/ slippage bound, so the trade can be sandwiched or reordered by a "
+        "block producer to extract value from the trader.",
+    ),
+    Category(
+        "weak-randomness",
+        "Weak / manipulable randomness",
+        "high",
+        "A lottery/raffle/draw validator derives its outcome from a "
+        "transaction-manipulable on-chain source (validity range, slot, "
+        "own_ref, tx hash) with no commit-reveal or VRF, so the author can "
+        "grind the result.",
+    ),
+    Category(
+        "signature-safety",
+        "Replayable signature (no freshness binding)",
+        "high",
+        "A raw ed25519/schnorr signature is verified with no nonce/counter/"
+        "deadline/validity-range binding, so the same signature can be "
+        "replayed to re-authorize the action in another transaction.",
+    ),
+    Category(
+        "staking-control",
+        "Unchecked staking / governance purpose",
+        "high",
+        "A non-spend purpose handler (withdraw/publish/vote) is trivially "
+        "permissive, letting anyone withdraw rewards, (de)register or delegate "
+        "the stake credential, or cast the script's governance vote.",
+    ),
+    Category(
+        "output-address-check",
+        "Value-checked but address-unchecked output",
+        "high",
+        "A spend handler constrains a continuing/payout output's value but "
+        "never checks its destination address / payment credential, so the "
+        "funds can be redirected to an attacker-chosen address.",
+    ),
 )
 
 CATEGORIES: dict[str, Category] = {c.id: c for c in _CATEGORIES}

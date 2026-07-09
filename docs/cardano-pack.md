@@ -30,7 +30,7 @@ is a self-contained, seamed module tree under `src/audit_core/cardano/`.
 | `cardano-taxonomy` | List the Cardano vulnerability taxonomy. |
 | `cardano-doctor` | Report which pack tools are available on PATH. |
 
-## Detectors (18)
+## Detectors (23)
 
 eUTXO-specific and broadly-applicable classes:
 
@@ -57,6 +57,17 @@ no mutable contract storage, no wall-clock randomness on Cardano):
 | `cardano.missing-value-conservation` | a `spend`/`mint` handler that inspects outputs/mint structurally but never reads a specific value quantity off them, so an amount is not actually conserved. |
 | `cardano.reference-input-trust` | a handler reads a reference input's datum with no check that the reference input comes from the expected script/address. |
 | `cardano.redeemer-datum-confusion` | a handler uses a raw untyped `Data` parameter with no `expect`-cast to a concrete type before use. |
+
+Plus five detectors adapting further well-known bug classes to the Aiken/eUTXO
+model (`#745`):
+
+| Detector | Flags |
+|---|---|
+| `cardano.mev-ordering` | a swap/order/trade validator that settles a payout with no minimum-received / slippage bound (`>=` against the out amount), so the trade can be sandwiched or reordered. |
+| `cardano.weak-randomness` | a lottery/raffle/draw validator that derives its outcome from a transaction-manipulable source (`validity_range`/slot/`own_ref`/tx hash) with no commit-reveal or VRF. |
+| `cardano.signature-safety` | a raw `verify_ed25519_signature` / `verify_schnorr_signature` verification with no nonce/counter/deadline/validity-range binding, so the signature is replayable. |
+| `cardano.staking-control` | a trivially-permissive non-spend purpose handler (`withdraw`/`publish`/`vote`), letting anyone withdraw rewards, (de)register/delegate the stake credential, or cast the script's vote. |
+| `cardano.output-address-check` | a `spend` handler that constrains a continuing/payout output's value but never checks its destination address / payment credential, so funds can be redirected. |
 
 ## Artefacts
 
