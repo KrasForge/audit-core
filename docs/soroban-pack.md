@@ -32,6 +32,7 @@ share the `audit-core` entry point.
 | `soroban-fingerprint <program>` | Scan source into `fingerprint.json` (contracts, exported functions, storage tiers, auth usage, `soroban-sdk` version, events, upgradeability). |
 | `soroban-threat-model <program>` | Build the p2 threat model (actors, trust boundaries, invariants, assumptions) into `threat-model.json`. |
 | `soroban-detect <program>` | Run the static detectors into `findings.json`. |
+| `soroban-exploit-gen <program>` | Generate per-category Soroban `testutils` exploit PoC stubs into `exploits/` and an `exploit-prep.json` index. |
 | `soroban-taxonomy` | List the Soroban vulnerability taxonomy. |
 | `soroban-doctor` | Report which pack tools are available on PATH. |
 
@@ -48,6 +49,9 @@ Written under `<output>/soroban/`:
   the Threat modeling section).
 - `findings.json` - detector findings with per-severity counts (`findings`,
   `detectorsRun`, `toolsRun`, `counts`).
+- `exploit-prep.json` - the p6 exploit-PoC index (`protocol`, `framework`,
+  `candidates`, `generated`, `counts`), with the generated stubs under
+  `exploits/` (see the Exploit development section).
 
 These share the seamed-pack `findings.json` shape validated by the shared
 `_check_pack` engine (bad severity, non-object finding entries, container swaps
@@ -124,6 +128,38 @@ regex match is guarded so a hit is a lead, not a verdict.
 | `soroban.admin-access-control` | admin-access-control | high | A privileged setter (`set_*`, `pause`/`unpause`, ...) mutating admin state with no auth / admin-identity check. |
 | `soroban.input-validation` | input-validation | low | An amount-like integer argument used with no zero / range check. |
 | `soroban.unsafe-storage-key` | unsafe-storage-key | medium | Storage keyed on a raw non-`Address` argument rather than a typed `DataKey`, inviting key collisions. |
+
+## Exploit development (p6)
+
+`soroban-exploit-gen <program>` is the Soroban manifestation of the EVM
+phase-6 automated exploit prep (which emits Foundry test skeletons). It reads
+the pack `findings.json` (or an explicit findings list, else it recomputes via
+the detectors), groups the findings by taxonomy `category`, and emits one
+runnable **Soroban test** stub per category under `<output>/soroban/exploits/`
+plus an `exploit-prep.json` index.
+
+Each stub is built on `soroban_sdk::testutils`: it stands up an `Env::default()`,
+registers the contract under test (`env.register_contract(None, Contract)`),
+builds its generated `Client`, and — for the authorization-gap categories —
+leaves `env.mock_all_auths()` toggled **OFF** so a call that should require
+`require_auth` succeeds without a signature, which *is* the exploit. The
+per-category playbook keys the setup / attack / assertion `// TODO` fill-ins:
+
+- `missing-require-auth` - call the state mutator with NO auth mocked and assert
+  it still succeeds.
+- `upgrade-authority` - drive an unauthorized `update_current_contract_wasm` from
+  a non-authority caller.
+- `admin-access-control` - call a privileged setter from a non-admin address.
+- `storage-ttl-archival` - advance the ledger past an entry's TTL and read the
+  archived / expired entry back as absent.
+- `unchecked-arithmetic` - overflow an unchecked `i128` amount past its bound.
+- any other category - a generic scaffold seeded from the taxonomy summary.
+
+The stubs are scaffolds, not working exploits: each `panic!`s until the auditor
+fills in the TODOs. The `exploit-prep.json` payload carries `protocol`,
+`framework` (`soroban-test`), the `candidates` (each with its category, taxonomy
+title, severity, and generated `stub` path), the `generated` file list, and
+per-severity `counts`. It shares the seamed-pack shape validated by `_check_pack`.
 
 ## Tools
 
