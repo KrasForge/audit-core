@@ -153,6 +153,24 @@ def _cmd_move_fuzz(args: argparse.Namespace) -> None:
     print(json.dumps(result, indent=2))
 
 
+def _cmd_move_threat_model(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.move_lang.artefacts import MOVE_DIR
+    from audit_core.move_lang.threat_model import run_threat_model
+
+    package = args.package.resolve()
+    if not package.is_dir():
+        sys.exit(f"error: {package} is not a directory")
+    result = run_threat_model(package, chain=args.chain)
+
+    output_dir = args.output_dir or (package / _DEFAULT_OUTPUT_DIR)
+    out_path = (output_dir / MOVE_DIR / "threat-model.json").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(result, indent=2))
+    print(json.dumps(result, indent=2))
+
+
 def _cmd_move_taxonomy(args: argparse.Namespace) -> None:
     from audit_core.move_lang.taxonomy import CATEGORIES, ids
 
@@ -261,6 +279,18 @@ def register(sub: argparse._SubParsersAction) -> None:
         help=f"Audit output directory (default: <package>/{_DEFAULT_OUTPUT_DIR})",
     )
     p_fuzz.set_defaults(func=_cmd_move_fuzz)
+
+    p_tm = sub.add_parser(
+        "move-threat-model",
+        help="Build the Move (Aptos/Sui) p2 threat model into threat-model.json",
+    )
+    p_tm.add_argument("package", type=Path, help="Path to the Move package")
+    p_tm.add_argument("--chain", default=None, help="Force target chain (aptos/sui)")
+    p_tm.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <package>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_tm.set_defaults(func=_cmd_move_threat_model)
 
     p_tax = sub.add_parser(
         "move-taxonomy",
