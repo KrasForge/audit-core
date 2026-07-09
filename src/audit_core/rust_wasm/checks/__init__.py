@@ -22,6 +22,7 @@ from audit_core.rust_wasm.checks import (  # noqa: F401
     rounding_direction,
     signature_safety,
     token_compatibility,
+    unchecked_call,
     upgrade_authority,
     vault_shares,
 )

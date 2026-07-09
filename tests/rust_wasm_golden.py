@@ -242,4 +242,18 @@ pub fn cast_vote(&mut self, proposal: u64, support: bool) {
 }
 """,
     },
+    "unchecked-call-result": {
+        "bad": """
+pub fn payout(&mut self, to: AccountId, amount: Balance) {
+    let _ = self.token.transfer(to, amount);
+    self.paid.insert(to, &amount);
+}
+""",
+        "good": """
+pub fn payout(&mut self, to: AccountId, amount: Balance) {
+    self.token.transfer(to, amount).expect("transfer failed");
+    self.paid.insert(to, &amount);
+}
+""",
+    },
 }

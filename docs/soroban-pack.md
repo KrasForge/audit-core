@@ -104,8 +104,10 @@ against `templates/threat-model.json`.
 
 ## Taxonomy
 
-The scaffold registers this starter set of Soroban bug classes; detectors will
-reference these ids so findings carry a stable category tag.
+The pack registers this set of Soroban bug classes; detectors reference these
+ids so findings carry a stable category tag. The first block is Soroban-specific;
+the second brings the pack to parity with the common Rust-family detector core
+(shared with the ink!/CosmWasm/rust_wasm packs), tuned for soroban_sdk idioms.
 
 | Category | Severity | Summary |
 |---|---|---|
@@ -117,6 +119,14 @@ reference these ids so findings carry a stable category tag.
 | admin-access-control | high | Privileged function with no admin identity check. |
 | input-validation | medium | External arguments used without bounds / non-zero / self-transfer validation. |
 | unsafe-storage-key | medium | Storage keyed on a raw attacker-influenceable scalar rather than a typed `DataKey`, so keys can collide. |
+| reentrancy | high | Storage written after a token transfer / cross-contract invoke (checks-effects-interactions violated). |
+| oracle-validation | high | Price/oracle feed read (e.g. Reflector `lastprice`) with no staleness / confidence check. |
+| rounding-direction | medium | Amount-like integer division with no explicit rounding direction; truncation can favour the user. |
+| vault-share-accounting | high | Shares derived from a raw token balance with no first-depositor / inflation guard. |
+| token-compatibility | medium | Hardcoded token decimals / scalar instead of reading `decimals()`. |
+| dos-griefing | medium | Loop over a caller-controlled collection with no length bound. |
+| emergency-pause | medium | Fund-moving contract with no pause / guardian / circuit-breaker mechanism. |
+| signature-safety | high | Custom `ed25519`/`secp256k1` signature verified without nonce / ledger / expiration binding (replay). |
 
 ## Detectors
 
@@ -135,6 +145,14 @@ regex match is guarded so a hit is a lead, not a verdict.
 | `soroban.admin-access-control` | admin-access-control | high | A privileged setter (`set_*`, `pause`/`unpause`, ...) mutating admin state with no auth / admin-identity check. |
 | `soroban.input-validation` | input-validation | low | An amount-like integer argument used with no zero / range check. |
 | `soroban.unsafe-storage-key` | unsafe-storage-key | medium | Storage keyed on a raw non-`Address` argument rather than a typed `DataKey`, inviting key collisions. |
+| `soroban.reentrancy` | reentrancy | high | A storage write following a token `transfer` / `invoke_contract` in the same function. |
+| `soroban.oracle-validation` | oracle-validation | high | A `lastprice`/`get_price` read in a function with no `timestamp`/staleness guard. |
+| `soroban.rounding-direction` | rounding-direction | medium | Amount-like `/` division with no `mul_div`/`div_ceil`/rounding correction. |
+| `soroban.vault-share-accounting` | vault-share-accounting | high | Share math reading a raw `.balance(&...)` with no first-deposit (`== 0`) guard. |
+| `soroban.token-compatibility` | token-compatibility | medium | Hardcoded `pow(n)` / `decimals = n` scaling instead of a dynamic `.decimals()` read. |
+| `soroban.dos-griefing` | dos-griefing | medium | A `for`/`while`/`.iter()` loop with no `.len()` / `.take()` / limit bound. |
+| `soroban.emergency-pause` | emergency-pause | medium | A fund-moving function with no pause/guardian marker anywhere in the source. |
+| `soroban.signature-safety` | signature-safety | high | `ed25519_verify`/`secp256k1_verify` with no nonce/ledger/expiration binding. |
 
 ## Exploit development (p6)
 
