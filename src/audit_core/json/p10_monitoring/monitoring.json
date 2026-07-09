@@ -22,7 +22,10 @@
     "escalationTree": [],
     "warRoomChannel": "",
     "onChainResponsePlaybook": "",
-    "lastPostIncidentReview": ""
+    "lastPostIncidentReview": "",
+    "pausePathExists": false,
+    "pausePaths": [],
+    "responsePlaybooks": []
   },
   "continuousAudit": {
     "watchedContracts": [],
@@ -60,6 +63,22 @@
     },
     "dedupSource": "report.json + remediation.json",
     "submissionsTriaged": []
+  },
+  "invariantCoverage": {
+    "entries": [
+      {
+        "invariantId": "",
+        "description": "",
+        "bucket": "",
+        "status": "",
+        "monitorId": "",
+        "reason": ""
+      }
+    ],
+    "total": 0,
+    "monitored": 0,
+    "unmonitored": 0,
+    "unmonitorableOffchain": 0
   },
   "scaffolds": [
     {

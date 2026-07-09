@@ -19,6 +19,7 @@ import re
 from pathlib import Path
 
 from audit_core.models import MonitorScaffold, ReAuditWorkflow
+from audit_core.phases.p10_monitoring.automated_monitoring import bounty_scope_markdown
 from audit_core.runner import log
 
 PHASE = "10B"
@@ -195,6 +196,75 @@ def reaudit_workflow_yaml(
     )
 
 
+# ── 10B.6  Incident-response runbook scaffolds ─────────────────────────
+
+_INCIDENT_RUNBOOKS: dict[str, tuple[str, str]] = {
+    "pause": (
+        "Emergency Pause",
+        "pause the protocol / affected module to stop the bleed",
+    ),
+    "upgrade": (
+        "Emergency Upgrade / Patch",
+        "ship a hot-fix implementation behind the proxy / timelock",
+    ),
+    "rescue": (
+        "Fund Rescue / Sweep",
+        "move at-risk custody to a safe multisig before an attacker can",
+    ),
+}
+
+
+def incident_runbook_markdown(kind: str, monitoring: dict) -> str:
+    title, intent = _INCIDENT_RUNBOOKS.get(kind, (kind.title(), ""))
+    ir = monitoring.get("incidentResponse", {}) if isinstance(monitoring, dict) else {}
+    escalation = ir.get("escalationTree", []) or ["on-call", "security-lead", "protocol-multisig"]
+    war_room = ir.get("warRoomChannel", "") or "#war-room"
+    pause_paths = ir.get("pausePaths", []) or []
+
+    lines = [
+        f"# On-Chain Response Runbook — {title}",
+        "",
+        f"> Intent: {intent}",
+        "",
+        "## Preconditions",
+        "",
+        f"- War room: `{war_room}`",
+        f"- Escalation: {' → '.join(escalation)}",
+    ]
+    if kind == "pause" and pause_paths:
+        lines.append("- Known pause paths:")
+        lines.extend(f"  - `{p}`" for p in pause_paths)
+    lines.extend([
+        "",
+        "## Response Steps",
+        "",
+        "1. Declare incident in the war room and page the escalation chain.",
+        "2. Assemble and simulate the response transaction (fork / Tenderly):",
+        "",
+        "   ```pseudo-tx",
+        f"   // {title.lower()} — fill in target + calldata",
+        "   to:       <TARGET_CONTRACT>",
+        f"   function: {_runbook_function(kind)}",
+        "   args:     []",
+        "   signer:   <PROTOCOL_MULTISIG>",
+        "   ```",
+        "",
+        "3. Collect multisig signatures / queue via timelock as required.",
+        "4. Broadcast, confirm on-chain effect, and announce status.",
+        "5. Open a post-incident review and file follow-up remediation.",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def _runbook_function(kind: str) -> str:
+    return {
+        "pause": "pause()",
+        "upgrade": "upgradeTo(newImplementation)",
+        "rescue": "sweep(token, safe)",
+    }.get(kind, "emergencyAction()")
+
+
 # ── orchestrator ───────────────────────────────────────────────────────
 
 
@@ -228,6 +298,7 @@ def run_semi_automated_monitoring(
     *,
     invariants: dict | None = None,
     scope: dict | None = None,
+    report: dict | None = None,
     output_dir: Path | None = None,
 ) -> tuple[list[MonitorScaffold], ReAuditWorkflow]:
     """Phase 10B — emit runnable monitoring scaffolds from a 10A plan."""
@@ -235,6 +306,7 @@ def run_semi_automated_monitoring(
 
     invariants = invariants or {}
     scope = scope or {}
+    report = report or {}
     scaffold_dir = (output_dir / "scaffolds") if output_dir else None
 
     plan = monitoring.get("monitoringPlan", {}) if isinstance(monitoring, dict) else {}
@@ -318,6 +390,25 @@ def run_semi_automated_monitoring(
             id="S-failed-tx", type="tenderly-alert", tool="Tenderly",
             path=path, description="Tenderly failed-tx alert rule",
         ))
+
+    # 10B.6 — on-chain incident-response runbook scaffolds (pause/upgrade/rescue).
+    for kind in ("pause", "upgrade", "rescue"):
+        rel = f"incident/{kind}_runbook.md"
+        path = _write(scaffold_dir, rel, incident_runbook_markdown(kind, monitoring))
+        scaffolds.append(MonitorScaffold(
+            id=f"S-incident-{kind}", type="incident-runbook", tool="runbook",
+            path=path, description=f"On-chain {kind} response runbook",
+        ))
+
+    # 10B.7 — bug-bounty scope + reward markdown (Immunefi style).
+    bounty = monitoring.get("bugBounty", {}) if isinstance(monitoring, dict) else {}
+    bounty_path = _write(
+        scaffold_dir, "bounty/scope.md", bounty_scope_markdown(bounty, scope),
+    )
+    scaffolds.append(MonitorScaffold(
+        id="S-bounty-scope", type="bounty-scope", tool="markdown",
+        path=bounty_path, description="Bug-bounty scope + payout table",
+    ))
 
     # 10B.5 — re-audit CI workflow wiring the DiffTrigger data.
     wf_path = _write(

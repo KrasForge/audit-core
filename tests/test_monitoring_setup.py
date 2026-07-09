@@ -66,7 +66,7 @@ def test_to_dict_matches_schema_keys(tmp_path):
     d = run_monitoring_setup(tmp_path).to_dict()
     assert set(d.keys()) == {
         "monitoringPlan", "incidentResponse", "continuousAudit",
-        "bugBounty", "scaffolds", "status",
+        "bugBounty", "invariantCoverage", "scaffolds", "status",
     }
     assert set(d["bugBounty"].keys()) >= {
         "platform", "scope", "payoutTiers", "triageSLA", "dedupSource",

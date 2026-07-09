@@ -14,6 +14,7 @@ Output: ``monitoring.json`` (``Monitoring`` model).
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from audit_core.models import (
@@ -21,6 +22,8 @@ from audit_core.models import (
     ContinuousAudit,
     DiffTrigger,
     IncidentResponse,
+    InvariantCoverage,
+    InvariantCoverageMatrix,
     Monitor,
     Monitoring,
     MonitoringPlan,
@@ -34,6 +37,13 @@ PHASE = "10A"
 
 def _log(msg: str) -> None:
     log(PHASE, msg)
+
+
+def _attr(obj, key: str, default=""):
+    """Read *key* from a dataclass instance or a plain dict."""
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
 
 
 def _derive_monitors(
@@ -122,6 +132,261 @@ def _derive_monitors(
     return monitors
 
 
+# ── 10.5  invariant → monitor coverage matrix ──────────────────────────
+
+_OFFCHAIN_KEYWORDS = (
+    "documentation", "docs", "social", "governance vote", "legal", "audit",
+    "off-chain", "offchain", "process", "communication", "disclosed",
+)
+_ONCHAIN_TOKENS = (
+    "==", "!=", "<=", ">=", "<", ">", "balance", "total", "supply", "sum",
+    "must", "never", "always", "invariant",
+    # authorization / access-control invariants are on-chain observable too
+    "only", "owner", "admin", "role", "caller", "msg.sender", "auth",
+    "access", "pause", "mint", "burn", "withdraw", "deposit", "allowance",
+)
+_FUNC_TOKEN_RE = re.compile(r"\w+\s*\(")
+
+
+def _is_unmonitorable_offchain(text: str) -> bool:
+    """Conservative heuristic: default to monitorable, flag only clear off-chain."""
+    low = text.lower()
+    if any(k in low for k in _OFFCHAIN_KEYWORDS):
+        return True
+    if any(tok in low for tok in _ONCHAIN_TOKENS):
+        return False
+    if _FUNC_TOKEN_RE.search(text):
+        return False
+    # Default to monitorable — only clear off-chain signals flag as unmonitorable.
+    return False
+
+
+def build_invariant_coverage(invariants: dict, monitors: list) -> InvariantCoverageMatrix:
+    """10.5 — map each extracted invariant to its live monitor (or lack thereof)."""
+    inv_entries: list[tuple[str, object]] = []
+    for bucket in ("accounting", "authorization", "lifecycle", "economic"):
+        for inv in (invariants.get(bucket, []) or []):
+            inv_entries.append((bucket, inv))
+
+    inv_monitors = [m for m in (monitors or []) if _attr(m, "type") == "invariant"]
+    n_from_inv = min(5, len(inv_entries), len(inv_monitors))
+
+    entries: list[InvariantCoverage] = []
+    for idx, (bucket, inv) in enumerate(inv_entries):
+        if isinstance(inv, dict):
+            desc = inv.get("description") or inv.get("expression") or inv.get("property", "")
+            expr = inv.get("expression", "")
+            inv_id = inv.get("id") or f"INV-{idx + 1}"
+        else:
+            desc = str(inv)
+            expr = ""
+            inv_id = f"INV-{idx + 1}"
+        text = f"{desc} {expr}".strip()
+
+        cov = InvariantCoverage(invariantId=inv_id, description=desc, bucket=bucket)
+        if _is_unmonitorable_offchain(text):
+            cov.status = "unmonitorable-offchain"
+            cov.reason = "no on-chain-evaluable signal (off-chain / documentary concern)"
+        elif idx < n_from_inv:
+            cov.status = "monitored"
+            cov.monitorId = _attr(inv_monitors[idx], "id")
+        else:
+            cov.status = "unmonitored"
+            cov.reason = "no monitor derived (coverage cap reached)"
+        entries.append(cov)
+
+    return InvariantCoverageMatrix(
+        entries=entries,
+        total=len(entries),
+        monitored=sum(1 for e in entries if e.status == "monitored"),
+        unmonitored=sum(1 for e in entries if e.status == "unmonitored"),
+        unmonitorableOffchain=sum(
+            1 for e in entries if e.status == "unmonitorable-offchain"
+        ),
+    )
+
+
+# ── 10.1  incident-response runbook derivation ─────────────────────────
+
+_PAUSE_RE = re.compile(
+    r"Pausable|_pause\s*\(|\bpause\s*\(|whenNotPaused|emergencyWithdraw|circuitBreaker"
+)
+
+
+def detect_pause_paths(repo: Path, remediation: dict) -> tuple[bool, list[str]]:
+    """Scan Solidity sources (+ remediation text) for an on-chain emergency stop."""
+    paths: list[str] = []
+    for sub in ("src", "contracts"):
+        base = repo / sub
+        if not base.is_dir():
+            continue
+        for sol in sorted(base.rglob("*.sol")):
+            try:
+                text = sol.read_text(errors="ignore")
+            except OSError:
+                continue
+            if _PAUSE_RE.search(text):
+                try:
+                    rel = sol.relative_to(repo).as_posix()
+                except ValueError:
+                    rel = sol.name
+                if rel not in paths:
+                    paths.append(rel)
+            if len(paths) >= 5:
+                break
+        if len(paths) >= 5:
+            break
+
+    op = remediation.get("operationalReadiness", {}) if isinstance(remediation, dict) else {}
+    emerg = op.get("emergencyProcedures", "") if isinstance(op, dict) else ""
+    if isinstance(emerg, str) and _PAUSE_RE.search(emerg):
+        note = "remediation.operationalReadiness.emergencyProcedures"
+        if note not in paths and len(paths) < 5:
+            paths.append(note)
+
+    return bool(paths), paths[:5]
+
+
+def _escalation_rank(name: str) -> int:
+    n = name.lower()
+    if any(k in n for k in ("multisig", "governance", "gov", "owner", "admin", "timelock")):
+        return 3
+    if any(k in n for k in ("security", "guardian")):
+        return 2
+    return 1  # operator / keeper / relayer / other privileged roles
+
+
+def build_escalation_tree(actors: dict) -> list[str]:
+    """Derive an ordered escalation chain from privileged actors (low → high trust)."""
+    actor_list = actors.get("actors", []) if isinstance(actors, dict) else []
+    if not actor_list:
+        return ["on-call", "security-lead", "protocol-multisig"]
+
+    roles: list[tuple[int, str]] = []
+    seen: set[str] = set()
+    has_multisig = False
+    for a in actor_list:
+        if not isinstance(a, dict):
+            continue
+        privileged = a.get("powers") or a.get("trustLevel", "").lower() in (
+            "privileged", "admin", "trusted", "owner",
+        )
+        if not privileged:
+            continue
+        name = (a.get("name") or "").strip()
+        if not name or name.lower() in seen:
+            continue
+        seen.add(name.lower())
+        rank = _escalation_rank(name)
+        if rank == 3:
+            has_multisig = True
+        roles.append((rank, name))
+
+    roles.sort(key=lambda r: r[0])
+    chain = ["on-call", "security-lead"]
+    for _, name in roles:
+        if name not in chain:
+            chain.append(name)
+    if not has_multisig and "protocol-multisig" not in chain:
+        chain.append("protocol-multisig")
+    return chain
+
+
+# ── 10.4  bug-bounty payout tiers ──────────────────────────────────────
+
+
+def _parse_usd(val) -> float | None:
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    if not isinstance(val, str):
+        return None
+    m = re.search(r"\d[\d,]*(?:\.\d+)?", val)
+    if not m:
+        return None
+    try:
+        return float(m.group(0).replace(",", ""))
+    except ValueError:
+        return None
+
+
+def _fmt_usd(amount: float) -> str:
+    return f"${int(round(amount)):,}"
+
+
+def derive_payout_tiers(scope: dict, report: dict) -> PayoutTiers:
+    """10.4 — scale payout tiers from TVL / value-at-risk, else static defaults."""
+    tvl: float | None = None
+    if isinstance(scope, dict):
+        for key in ("tvl", "valueAtRisk"):
+            if scope.get(key) is not None:
+                tvl = _parse_usd(scope.get(key))
+                if tvl is not None:
+                    break
+        if tvl is None:
+            inner = scope.get("scope", {})
+            if isinstance(inner, dict):
+                tvl = _parse_usd(inner.get("tvl"))
+
+    if not tvl or tvl <= 0:
+        return PayoutTiers(
+            critical="$100k+", high="$25k–$100k",
+            medium="$5k–$25k", low="$1k–$5k",
+        )
+
+    low_v = max(tvl * 0.001, 1000)
+    med_v = max(tvl * 0.005, low_v)
+    high_v = max(tvl * 0.02, med_v)
+    crit_v = max(min(tvl * 0.10, 1_000_000), high_v)
+    return PayoutTiers(
+        critical=f"{_fmt_usd(high_v)}–{_fmt_usd(crit_v)}",
+        high=f"{_fmt_usd(med_v)}–{_fmt_usd(high_v)}",
+        medium=f"{_fmt_usd(low_v)}–{_fmt_usd(med_v)}",
+        low=f"{_fmt_usd(1000)}–{_fmt_usd(low_v)}",
+    )
+
+
+def bounty_scope_markdown(bounty, scope: dict) -> str:
+    """Immunefi-style scope + reward table markdown for a bug-bounty record."""
+    scope_items = _attr(bounty, "scope", []) or []
+    platform = _attr(bounty, "platform", "") or "Immunefi"
+    tiers = _attr(bounty, "payoutTiers", None)
+
+    def _tier(key: str) -> str:
+        return _attr(tiers, key, "") if tiers is not None else ""
+
+    lines = [
+        f"# Bug Bounty — Scope & Rewards ({platform})",
+        "",
+        "## In-Scope Contracts",
+        "",
+    ]
+    if scope_items:
+        lines.extend(f"- `{c}`" for c in scope_items)
+    else:
+        lines.append("- _TBD: list deployed in-scope contracts_")
+    lines.extend([
+        "",
+        "## Severity → Payout",
+        "",
+        "| Severity | Reward |",
+        "| --- | --- |",
+        f"| Critical | {_tier('critical')} |",
+        f"| High | {_tier('high')} |",
+        f"| Medium | {_tier('medium')} |",
+        f"| Low | {_tier('low')} |",
+        "",
+        "## Out of Scope",
+        "",
+        "- Findings already disclosed in the audit report / remediation.",
+        "- Off-chain infrastructure, third-party dependencies, social engineering.",
+        "- Theoretical issues without a concrete on-chain exploit path.",
+        "",
+    ])
+    return "\n".join(lines)
+
+
 def _derive_watched_contracts(scope: dict, fingerprint: dict) -> list[str]:
     contracts: list[str] = []
     sc = scope.get("scope", scope) if isinstance(scope, dict) else {}
@@ -184,10 +449,19 @@ def run_monitoring_setup(
         monitors=_derive_monitors(actors, value_flow, invariants, remediation),
     )
 
+    # 10.5 — invariant → monitor coverage matrix.
+    mon.invariantCoverage = build_invariant_coverage(
+        invariants, mon.monitoringPlan.monitors,
+    )
+
     # 10.1 — Incident-response skeleton (seed from operational readiness).
     op = remediation.get("operationalReadiness", {}) if isinstance(remediation, dict) else {}
+    pause_exists, pause_paths = detect_pause_paths(repo, remediation)
     mon.incidentResponse = IncidentResponse(
         onChainResponsePlaybook=op.get("emergencyProcedures", ""),
+        pausePathExists=pause_exists,
+        pausePaths=pause_paths,
+        escalationTree=build_escalation_tree(actors),
     )
 
     # 10.3 — Continuous / re-audit loop.
@@ -208,12 +482,13 @@ def run_monitoring_setup(
     mon.bugBounty = BugBounty(
         platform=platform,
         scope=bounty_scope,
-        payoutTiers=PayoutTiers(),
+        payoutTiers=derive_payout_tiers(scope, report),
         triageSLA=TriageSLA(),
     )
 
     _log(
         f"monitors={len(mon.monitoringPlan.monitors)} "
+        f"coverage={mon.invariantCoverage.monitored}/{mon.invariantCoverage.total} "
         f"watched={len(mon.continuousAudit.watchedContracts)} "
         f"bounty={'active' if active else 'none'}"
     )
