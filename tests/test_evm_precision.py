@@ -26,6 +26,31 @@ from audit_core.phases.p3_automated_triage.scan_all import (
     run_findings,
 )
 from tests.evm_clean import CLEAN
+from tests.test_evm_corpus_recall import CASES, exercised_shapes
+
+# The curated high-value passes the clean corpus must positively EXERCISE: for
+# each, the recall table (tests/test_evm_corpus_recall.py) carries a case whose
+# guard, when mutated away, re-arms the pass -- proof the corpus traverses that
+# pass's risky-but-guarded safe path rather than merely avoiding it. "reentrancy"
+# is a shape (nft-scan's erc721-safemint-reentrancy detector), not its own tool.
+REQUIRED: frozenset[str] = frozenset({
+    "oracle-guard-scan", "oracle-scan", "access-scan", "arithmetic-scan",
+    "reentrancy", "vault-scan", "dos-scan", "lowlevel-scan", "mev-scan",
+    "proxy-scan", "token-scan", "randomness-scan", "bridge-scan", "hook-scan",
+    "eip7702-scan", "aa-scan", "intent-scan", "modular-account-scan", "gas-scan",
+    "validation-scan", "storage-scan", "emergency-scan", "governance-scan",
+    "nft-scan", "ethvalue-scan", "balance-scan", "restaking-scan",
+    "async-vault-scan", "rounding-scan", "account-compat-scan",
+})
+
+# Passes intentionally left UNEXERCISED: their only trigger is a contrived
+# lexical byte shape that has no place in a realistic, idiomatic contract, so
+# adding it to the clean corpus would be artificial. They keep full recall via
+# their own detector-benchmark seeds; the cross-pass precision corpus just does
+# not carry their (dangerous) trigger bytes.
+#   * unicode-scan   -- bidirectional-control / invisible Unicode code points
+#   * identifier-scan -- Latin/Cyrillic homoglyphs and shadowing warnings
+UNEXERCISED: frozenset[str] = frozenset({"unicode-scan", "identifier-scan"})
 
 # Escape hatch (kept empty on purpose): (contract-index, detector-shape) pairs
 # that are a legitimate low-confidence lead which genuinely cannot be removed
@@ -125,3 +150,54 @@ def test_precision_summary(capsys: pytest.CaptureFixture[str]) -> None:
     print("\n".join(lines))
 
     assert grand_total == 0
+
+
+def test_corpus_exercises_required_passes(capsys: pytest.CaptureFixture[str]) -> None:
+    """The zero-findings floor proves precision; this proves *coverage*.
+
+    A pass is "exercised" when the recall table has a case for it that fires on
+    its mutated-unsafe variant (so the corpus genuinely traverses that pass's
+    safe path). Assert the exercised set covers every REQUIRED high-value pass,
+    print any gap so it is visible, and pin the intentionally-unexercised lexical
+    passes so the exception stays explicit."""
+    exercised = exercised_shapes()
+
+    missing = sorted(REQUIRED - exercised)
+    extra = sorted(exercised - REQUIRED)
+    lines = [
+        f"evm-coverage: {len(exercised)}/{len(REQUIRED)} REQUIRED passes exercised "
+        f"by {len(CASES)} recall cases",
+    ]
+    if missing:
+        lines.append(f"  MISSING (required, not exercised): {missing}")
+    if extra:
+        lines.append(f"  bonus (exercised beyond required): {extra}")
+    print("\n".join(lines))
+
+    assert not missing, (
+        f"REQUIRED passes with no firing recall case (gap in the clean corpus): "
+        f"{missing}"
+    )
+
+    # The lexical passes must stay out of the exercised set: they are covered by
+    # their own detector-benchmark seeds, not this cross-pass corpus.
+    tools = set(registered_tools())
+    assert UNEXERCISED <= tools, (
+        f"UNEXERCISED names must be real scan_all tools: {sorted(UNEXERCISED - tools)}"
+    )
+    leaked = sorted(UNEXERCISED & exercised)
+    assert not leaked, f"lexical passes unexpectedly exercised: {leaked}"
+
+
+def test_required_passes_are_real_tools() -> None:
+    """Every REQUIRED entry is a real scan_all tool, except the "reentrancy"
+    shape (raised by nft-scan). Guards against a typo silently weakening the
+    coverage floor."""
+    tools = set(registered_tools())
+    unknown = sorted(REQUIRED - tools - {"reentrancy"})
+    assert not unknown, f"REQUIRED references non-existent passes: {unknown}"
+    # Every REQUIRED pass is backed by at least one recall case shape.
+    case_shapes = {c.shape for c in CASES}
+    assert REQUIRED <= case_shapes, (
+        f"REQUIRED passes with no recall case at all: {sorted(REQUIRED - case_shapes)}"
+    )
