@@ -9,16 +9,31 @@ from __future__ import annotations
 
 from audit_core.solana.checks import (  # noqa: F401
     _common,
+    access_control,
     account_cosplay,
     arbitrary_cpi,
+    arithmetic_cast,
+    dos_griefing,
     duplicate_mutable,
+    emergency_pause,
+    governance_flashloan,
+    input_validation,
+    mev_ordering,
     missing_constraint,
     missing_owner,
     missing_signer,
+    native_value_accounting,
+    oracle_validation,
     pda_seeds,
+    reentrancy,
     rent_revival,
+    rounding_direction,
+    signature_safety,
     sysvar_spoofing,
+    token_compatibility,
     unchecked_math,
+    upgrade_authority,
+    vault_share_accounting,
 )
 from audit_core.solana.detectors import DetectorContext, all_detectors, run_all
 from audit_core.solana.findings import Finding

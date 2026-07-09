@@ -29,6 +29,29 @@ def clear_cache(ctx: DetectorContext) -> None:
     ctx._parse_cache.clear()
 
 
+_FN_RE = re.compile(r"pub\s+fn\s+(?P<name>\w+)\s*(?:<[^>]*>)?\s*\([^)]*\)[^{]*\{")
+
+
+def _brace_end(text: str, brace_pos: int) -> int:
+    depth = 0
+    for i in range(brace_pos, len(text)):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+    return len(text)
+
+
+def iter_functions(text: str):
+    """Yield ``(name, body, start_line)`` for each ``pub fn`` in *text*."""
+    for m in _FN_RE.finditer(text):
+        brace = m.end() - 1
+        body = text[brace + 1:_brace_end(text, brace)]
+        yield m.group("name"), body, text.count("\n", 0, m.start()) + 1
+
+
 def fn_body(text: str, name: str) -> tuple[str, int] | None:
     """Return the (body, start-line) of ``pub fn <name>(...) { ... }``."""
     m = re.search(rf"pub\s+fn\s+{re.escape(name)}\s*(?:<[^>]*>)?\s*\([^)]*\)[^{{]*\{{", text)

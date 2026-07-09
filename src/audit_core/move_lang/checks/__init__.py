@@ -8,13 +8,28 @@ from __future__ import annotations
 
 from audit_core.move_lang.checks import (  # noqa: F401
     _common,
+    access_control,
     arithmetic,
     capability_leak,
+    dos_griefing,
     economic,
+    emergency_pause,
     generic_confusion,
+    input_validation,
+    mev_ordering,
+    native_value,
+    oracle,
+    precision,
     public_entry,
+    reentrancy,
     resource_leak,
+    rounding,
+    signature_safety,
     sui_ownership,
+    token_compat,
+    upgrade_authority,
+    vault_accounting,
+    witness_ownership,
 )
 from audit_core.move_lang.detectors import DetectorContext, all_detectors, run_all
 from audit_core.move_lang.findings import Finding

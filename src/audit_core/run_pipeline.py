@@ -25,6 +25,7 @@ PIPELINE: list[tuple[int, str]] = [
     (0, "scope-recon"),
     (0, "provenance-check"),
     (0, "target-profile"),
+    (0, "scope-conflicts"),
     # Phase 1 — fingerprinting
     (1, "environment-setup"),
     (1, "surface-scan"),
@@ -58,7 +59,7 @@ PIPELINE: list[tuple[int, str]] = [
 
 # Subcommands that accept ``--skip-tools`` (others degrade gracefully anyway).
 _SKIP_TOOLS_CMDS = {
-    "scope-recon", "provenance-check", "surface-scan", "control-plane-scan",
+    "scope-recon", "scope-conflicts", "provenance-check", "surface-scan", "control-plane-scan",
     "value-flow-scan", "dependency-scan", "test-scan", "metadata-fingerprint",
     "selector-fingerprint", "abi-fingerprint", "structural-fingerprint",
     "similarity-fingerprint", "doc-recon", "environment-audit", "threat-tooling",

@@ -79,6 +79,21 @@ The pack registers ten Solana bug classes and one static detector for each:
 | sysvar-spoofing | flags a raw sysvar with no address check |
 | unchecked-math | flags unguarded amount arithmetic (shared overflow scan) |
 | missing-constraint | flags a mutable account not linked to its signer |
+| oracle-validation | flags a Pyth/Switchboard price read with no staleness/confidence check |
+| arithmetic-cast | flags a lossy `as` numeric cast on an amount-like value |
+| access-control | flags a state-mutating account set with no authorization gate |
+| upgrade-authority | flags a retained upgrade authority or an unversioned migration |
+| reentrancy | flags a state write after a CPI (checks-effects-interactions violation) |
+| dos-griefing | flags an unbounded loop over caller-supplied accounts |
+| rounding-direction | flags amount division with no explicit rounding direction |
+| vault-share-accounting | flags shares minted from a raw ratio (inflation attack) |
+| signature-safety | flags a signature verified without a nonce/replay guard |
+| token-compatibility | flags hardcoded decimals ignoring Token-2022 extensions |
+| input-validation | flags remaining_accounts indexed without a bounds/constraint check |
+| emergency-pause | flags a value-moving handler with no pause/guardian path |
+| native-value-accounting | flags raw lamports used as an invariant (force-fundable) |
+| mev-ordering | flags a swap handler with no min-out/slippage or deadline |
+| governance-flashloan | flags voting power read from a flash-loanable spot balance |
 
 Findings from the static detectors, the wrapped tools, and dynamic analysis all
 share one `Finding` shape and fold into the same triage flow.

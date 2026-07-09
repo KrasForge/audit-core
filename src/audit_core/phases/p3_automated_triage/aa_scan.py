@@ -1,0 +1,226 @@
+"""Phase 3 - ERC-4337 account-abstraction depth pass.
+
+Smart accounts and paymasters have a validation/execution split enforced by the
+``EntryPoint`` singleton, plus off-chain simulation rules (ERC-7562) that bound
+what validation may touch. Several mistakes are cheap to flag from source:
+
+* an account/paymaster entry point (``validateUserOp`` / ``validatePaymasterUserOp``
+  / ``execute`` / ``postOp``) that does not restrict the caller to the
+  ``EntryPoint`` (``_requireFromEntryPoint`` / ``msg.sender == entryPoint``) —
+  anyone can call it directly and drain the account or bypass validation;
+* a paymaster that sponsors a user-op with no spend limit / allowlist, letting
+  any user drain its deposit and stake;
+* validation code that reads banned environment state (``block.timestamp``,
+  ``block.number``, ``blockhash``, ``gasleft``) — a storage-access-rule
+  violation that gets the paymaster/account throttled or the op dropped;
+* an account factory whose CREATE2 salt is not bound to a signature, so the
+  counterfactual address can be squatted / front-run;
+* an unchecked signature aggregator returned from validation.
+
+Scoped to 4337 files (those referencing EntryPoint / UserOperation /
+validateUserOp / IPaymaster / IAccount). Heuristic, folds into triage. This is
+the deep suite; the lighter ``erc_compliance`` check is left untouched.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+_AA_RE = re.compile(
+    r"ERC-?4337|\bEntryPoint\b|UserOperation|PackedUserOperation|validateUserOp"
+    r"|validatePaymasterUserOp|IPaymaster|IAccount\b|BaseAccount"
+    r"|_requireFromEntryPoint|IAggregator")
+_FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
+
+# Caller-is-EntryPoint guard.
+_ENTRYPOINT_GUARD_RE = re.compile(
+    r"_requireFromEntryPoint|msg\.sender\s*==\s*(?:address\s*\(\s*)?(?:entryPoint|"
+    r"_?entryPoint|ENTRY_POINT|_entryPoint\(\))"
+    r"|onlyEntryPoint|require\s*\(\s*msg\.sender\s*==")
+_ENTRY_FN_NAMES = (
+    "validateUserOp", "validatePaymasterUserOp", "postOp", "executeUserOp",
+    "execute", "executeBatch")
+# A spend/allowlist/limit gate inside a paymaster validation body.
+_SPONSOR_GATE_RE = re.compile(
+    r"require\s*\(|allowlist|allowList|whitelist|isAllowed|sponsor(?:ed|ship)?"
+    r"|maxCost\s*<=|<=\s*maxCost|limit|budget|>\s*|<\s*|revert\b")
+# Banned environment reads during validation (ERC-7562).
+_BANNED_ENV_RE = re.compile(
+    r"block\.timestamp|block\.number|block\.prevrandao|block\.coinbase"
+    r"|\bblockhash\s*\(|\bgasleft\s*\(|block\.difficulty|block\.basefee")
+# CREATE2 deployment in a factory.
+_CREATE2_RE = re.compile(r"\bcreate2\b|Create2\.|new\s+\w+\{\s*salt")
+_SIG_BIND_RE = re.compile(
+    r"require\s*\(|ecrecover|isValidSignature|SignatureChecker|_validateSignature")
+# Aggregator handling.
+_AGGREGATOR_RE = re.compile(r"\bIAggregator\b|\baggregator\b|aggregateSignatures")
+
+
+@dataclass(frozen=True)
+class AaIssue:
+    """An ERC-4337 account-abstraction exposure."""
+
+    shape: str  # missing-entrypoint-check | paymaster-drain
+    #             | validation-storage-access | initcode-frontrun
+    #             | aggregator-unchecked
+    file: str
+    line: int
+    snippet: str
+    rationale: str
+
+    def to_dict(self) -> dict:
+        return {
+            "shape": self.shape,
+            "file": self.file,
+            "line": self.line,
+            "snippet": self.snippet,
+            "rationale": self.rationale,
+        }
+
+
+def _line_of(text: str, pos: int) -> int:
+    return text.count("\n", 0, pos) + 1
+
+
+def _func_bodies(text: str) -> list[tuple[str, str, int]]:
+    out: list[tuple[str, str, int]] = []
+    for m in _FUNC_RE.finditer(text):
+        brace = text.find("{", m.end())
+        semi = text.find(";", m.end())
+        if brace == -1 or (semi != -1 and semi < brace):
+            continue
+        depth, j = 0, brace
+        while j < len(text):
+            if text[j] == "{":
+                depth += 1
+            elif text[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        sig = text[m.start():brace]
+        out.append((m.group(1), sig + text[brace:j + 1],
+                    text.count("\n", 0, m.start()) + 1))
+    return out
+
+
+def find_aa_issues(sources: list[tuple[str, str]]) -> list[AaIssue]:
+    """Flag ERC-4337 account/paymaster hazards in AA files."""
+    issues: list[AaIssue] = []
+    for path, text in sources:
+        if not _AA_RE.search(text):
+            continue
+
+        for name, body, line in _func_bodies(text):
+            # 1. Entry point not restricted to the EntryPoint singleton.
+            if name in _ENTRY_FN_NAMES and not _ENTRYPOINT_GUARD_RE.search(body):
+                issues.append(AaIssue(
+                    "missing-entrypoint-check", path, line,
+                    f"function {name}",
+                    f"{name} does not restrict the caller to the EntryPoint "
+                    "(_requireFromEntryPoint / msg.sender == entryPoint); a "
+                    "direct caller can bypass validation, drain the account, or "
+                    "consume the paymaster deposit"))
+
+            # 2. Paymaster sponsors with no spend limit / allowlist.
+            if name == "validatePaymasterUserOp" \
+                    and not _SPONSOR_GATE_RE.search(body):
+                issues.append(AaIssue(
+                    "paymaster-drain", path, line, f"function {name}",
+                    f"{name} sponsors the user-op unconditionally — no spend "
+                    "limit, allowlist, or sponsorship check; any user can drain "
+                    "the paymaster's EntryPoint deposit and stake"))
+
+            # 3. Validation reads banned environment state.
+            if name in ("validateUserOp", "validatePaymasterUserOp"):
+                mb = _BANNED_ENV_RE.search(body)
+                if mb:
+                    issues.append(AaIssue(
+                        "validation-storage-access", path,
+                        line + body.count("\n", 0, mb.start()),
+                        mb.group(0).strip(),
+                        f"{name} reads environment state ({mb.group(0)}) during "
+                        "validation; ERC-7562 bans block/time/gas opcodes in the "
+                        "validation phase, so bundlers will throttle or drop the "
+                        "op"))
+
+            # 5. Aggregator returned from validation without a check.
+            if name == "validateUserOp" and _AGGREGATOR_RE.search(body) \
+                    and not _SIG_BIND_RE.search(body):
+                ma = _AGGREGATOR_RE.search(body)
+                assert ma is not None  # guarded by the search() in the if above
+                issues.append(AaIssue(
+                    "aggregator-unchecked", path,
+                    line + body.count("\n", 0, ma.start()),
+                    ma.group(0).strip(),
+                    f"{name} returns / uses a signature aggregator without "
+                    "validating the signature; a trusted aggregator must be "
+                    "pinned and its signatures verified or an attacker can "
+                    "supply a malicious aggregator"))
+
+        # 4. Account factory CREATE2 salt not bound to a signature.
+        if _CREATE2_RE.search(text) and re.search(r"\bcreateAccount\b", text):
+            for name, body, line in _func_bodies(text):
+                if name == "createAccount" and _CREATE2_RE.search(body) \
+                        and not _SIG_BIND_RE.search(body):
+                    mc = _CREATE2_RE.search(body)
+                    assert mc is not None  # guarded by the search() in the if above
+                    issues.append(AaIssue(
+                        "initcode-frontrun", path,
+                        line + body.count("\n", 0, mc.start()),
+                        mc.group(0).strip(),
+                        "createAccount deploys with a CREATE2 salt not bound to "
+                        "a validated signature; the counterfactual account "
+                        "address can be squatted or the initCode front-run to "
+                        "seize the account"))
+    return issues
+
+
+# -- static-analysis output --------------------------------------------------
+
+from dataclasses import asdict  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+from audit_core.models import (  # noqa: E402
+    StaticAnalysis,
+    StaticAnalysisFinding,
+    StaticAnalysisRun,
+)
+
+_TAG = "erc4337-aa"
+_META = {
+    "missing-entrypoint-check": ("high", "medium"),
+    "paymaster-drain": ("high", "low"),
+    "validation-storage-access": ("medium", "medium"),
+    "initcode-frontrun": ("medium", "low"),
+    "aggregator-unchecked": ("medium", "low"),
+}
+
+
+def scan_findings(sources: list[tuple[str, str]]) -> list[StaticAnalysisFinding]:
+    out: list[StaticAnalysisFinding] = []
+    for issue in find_aa_issues(sources):
+        sev, conf = _META.get(issue.shape, ("medium", "medium"))
+        out.append(StaticAnalysisFinding(
+            detector=issue.shape, severity=sev, file=issue.file, line=issue.line,
+            description=f"[{_TAG}] {issue.rationale}", confidence=conf))
+    return out
+
+
+def scan_repo(repo: Path) -> list[StaticAnalysisFinding]:
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+
+    return scan_findings(gather_sources(Path(repo)))
+
+
+def fold_into_static_analysis(
+    existing: dict | None, findings: list[StaticAnalysisFinding],
+) -> dict:
+    data = dict(existing) if existing else StaticAnalysis().to_dict()
+    runs = list(data.get("runs") or [])
+    runs.append(asdict(StaticAnalysisRun(
+        tool="aa-scan", command="audit-core aa-scan",
+        pathFilters=[], findings=findings)))
+    data["runs"] = runs
+    return data

@@ -30,3 +30,38 @@ def structs(ctx: DetectorContext) -> list[source.MoveStruct]:
 
 def clear_cache(ctx: DetectorContext) -> None:
     ctx._parse_cache.clear()
+
+
+# A function header plus its opening brace. Used by the body-scanning detectors
+# that need the raw text of a function body (auth checks, call ordering, loops).
+_FUN_START = re.compile(
+    r"(?P<mods>(?:(?:public(?:\s*\([^)]*\))?|entry|native|inline)\s+)*)"
+    r"fun\s+(?P<name>\w+)\s*(?:<[^>]*>)?\s*\((?P<params>[^)]*)\)(?P<header>[^{;]*)\{"
+)
+
+
+def _body_end(text: str, brace_pos: int) -> int:
+    depth = 0
+    for i in range(brace_pos, len(text)):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+    return len(text)
+
+
+def iter_functions(text: str):
+    """Yield ``(match, body)`` for every function definition in *text*.
+
+    ``match`` exposes the ``mods`` / ``name`` / ``params`` / ``header`` groups;
+    ``body`` is the brace-matched function body (excluding the outer braces).
+    """
+    for m in _FUN_START.finditer(text):
+        brace = m.end() - 1
+        yield m, text[brace + 1:_body_end(text, brace)]
+
+
+def line_of(text: str, index: int) -> int:
+    return text.count("\n", 0, index) + 1

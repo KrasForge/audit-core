@@ -13,6 +13,7 @@ invoked independently for quick composability-focused reviews.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
 
@@ -372,7 +373,7 @@ def run_composability_scan(
 
 
 def _count_by(
-    items: list[ReturnValueAssumption], attr: str,
+    items: Sequence[object], attr: str,
 ) -> dict[str, int]:
     counts: dict[str, int] = {}
     for item in items:

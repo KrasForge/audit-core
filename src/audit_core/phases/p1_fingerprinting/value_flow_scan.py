@@ -13,10 +13,10 @@ from pathlib import Path
 
 from audit_core.models import (
     ApprovalExposureEntry,
-    Permit2Entry,
     EconomicParams,
     MevExposure,
     OracleRisks,
+    Permit2Entry,
     ReturnValueAssumption,
     RoundingStrategy,
     SignatureSemanticEntry,

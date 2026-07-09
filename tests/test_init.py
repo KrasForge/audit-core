@@ -23,12 +23,15 @@ from audit_core.models import (
     Provenance,
     Recon,
     Remediation,
+    RemediationReview,
     Report,
     ReportPrep,
     ReportValidation,
     ReviewPrep,
     ReviewWorkspace,
     ScopeArtefact,
+    ScopeConflicts,
+    ScopeSignoff,
     SeverityCalibration,
     SeverityPrep,
     StaticAnalysis,
@@ -76,7 +79,10 @@ _TEMPLATE_MODEL_MAP: dict[tuple[str, str], type] = {
     ("p8_reporting", "report-validation.json"): ReportValidation,
     ("p8_reporting", "report.json"): Report,
     ("p9_remediation", "remediation.json"): Remediation,
+    ("p9_remediation", "remediation-review.json"): RemediationReview,
     ("p10_monitoring", "monitoring.json"): Monitoring,
+    ("p0_scoping", "scope-conflicts.json"): ScopeConflicts,
+    ("p0_scoping", "scope-signoff.json"): ScopeSignoff,
 }
 
 # Templates without a backing model (human-populated P4C, schemaless P3 cov)

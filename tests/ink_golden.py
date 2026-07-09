@@ -84,4 +84,256 @@ pub fn forward(&mut self) -> Result<(), Error> {
 }
 """,
     },
+    "oracle-validation": {
+        "bad": """
+#[ink(message)]
+pub fn collateral_value(&self, qty: Balance) -> Balance {
+    let price = self.oracle.get_price();
+    qty.saturating_mul(price)
+}
+""",
+        "good": """
+#[ink(message)]
+pub fn collateral_value(&self, qty: Balance) -> Balance {
+    let (price, updated_at) = self.oracle.get_price();
+    assert!(self.env().block_timestamp().saturating_sub(updated_at) < MAX_AGE, "stale");
+    qty.saturating_mul(price)
+}
+""",
+    },
+    "arithmetic-precision": {
+        "bad": """
+#[ink(message)]
+pub fn scale_down(&self, amount: u128) -> u64 {
+    (amount.saturating_mul(self.rate)) as u64
+}
+""",
+        "good": """
+#[ink(message)]
+pub fn scale_down(&self, amount: u128) -> u64 {
+    u64::try_from(amount.saturating_mul(self.rate)).unwrap_or(u64::MAX)
+}
+""",
+    },
+    "caller-authorization": {
+        "bad": """
+#[ink(message)]
+pub fn sweep(&mut self, to: AccountId) {
+    let bal = self.env().balance();
+    self.env().transfer(to, bal).unwrap();
+}
+""",
+        "good": """
+#[ink(message)]
+pub fn sweep(&mut self, to: AccountId) {
+    ensure!(self.env().caller() == self.owner, Error::NotOwner);
+    let bal = self.env().balance();
+    self.env().transfer(to, bal).unwrap();
+}
+""",
+    },
+    "upgrade-authority": {
+        "bad": """
+#[ink(message)]
+pub fn upgrade(&mut self, code_hash: Hash) {
+    self.env().set_code_hash(&code_hash).unwrap();
+}
+""",
+        "good": """
+#[ink(message)]
+pub fn upgrade(&mut self, code_hash: Hash) {
+    assert!(self.env().caller() == self.admin, "not admin");
+    self.env().set_code_hash(&code_hash).unwrap();
+}
+""",
+    },
+    "external-call-ordering": {
+        "bad": """
+#[ink(message)]
+pub fn claim(&mut self) {
+    let caller = self.env().caller();
+    let amount = self.pending.get(caller).unwrap_or(0);
+    self.env().transfer(caller, amount).unwrap();
+    self.pending.insert(caller, &0);
+}
+""",
+        "good": """
+#[ink(message)]
+pub fn claim(&mut self) {
+    let caller = self.env().caller();
+    let amount = self.pending.get(caller).unwrap_or(0);
+    self.pending.insert(caller, &0);
+    self.env().transfer(caller, amount).unwrap();
+}
+""",
+    },
+    "dos-griefing": {
+        "bad": """
+#[ink(message)]
+pub fn distribute(&mut self, recipients: Vec<AccountId>) {
+    for r in recipients.iter() {
+        self.env().transfer(*r, 100).unwrap();
+    }
+}
+""",
+        "good": """
+#[ink(message)]
+pub fn claim_one(&mut self, who: AccountId) {
+    let amount = self.pending.get(who).unwrap_or(0);
+    self.env().transfer(who, amount).unwrap();
+}
+""",
+    },
+    "rounding-direction": {
+        "bad": """
+#[ink(message)]
+pub fn shares_for(&self, amount: Balance) -> Balance {
+    amount.saturating_mul(self.total_shares) / self.total_assets
+}
+""",
+        "good": """
+#[ink(message)]
+pub fn shares_for(&self, amount: Balance) -> Balance {
+    let num = amount.saturating_mul(self.total_shares);
+    (num + self.total_assets - 1) / self.total_assets
+}
+""",
+    },
+    "vault-share-accounting": {
+        "bad": """
+#[ink(message, payable)]
+pub fn deposit(&mut self) -> Balance {
+    let total = self.env().balance();
+    let value = self.env().transferred_value();
+    let shares = value.saturating_mul(self.total_shares).saturating_div(total);
+    shares
+}
+""",
+        "good": """
+#[ink(message, payable)]
+pub fn deposit(&mut self) -> Balance {
+    let value = self.env().transferred_value();
+    let shares = if self.total_shares == 0 { value }
+        else { value.saturating_mul(self.total_shares).saturating_div(self.total_assets) };
+    self.total_assets = self.total_assets.saturating_add(value);
+    shares
+}
+""",
+    },
+    "signature-safety": {
+        "bad": """
+#[ink(message)]
+pub fn execute(&mut self, sig: [u8; 65], hash: [u8; 32]) {
+    let mut pk = [0u8; 33];
+    self.env().ecdsa_recover(&sig, &hash, &mut pk).unwrap();
+    self.act(pk);
+}
+""",
+        "good": """
+#[ink(message)]
+pub fn execute(&mut self, sig: [u8; 65], hash: [u8; 32], nonce: u64) {
+    assert!(nonce == self.nonce, "replay");
+    self.nonce = self.nonce.saturating_add(1);
+    let mut pk = [0u8; 33];
+    self.env().ecdsa_recover(&sig, &hash, &mut pk).unwrap();
+    self.act(pk);
+}
+""",
+    },
+    "token-compatibility": {
+        "bad": """
+#[ink(message)]
+pub fn to_base_units(&self, amount: Balance) -> Balance {
+    amount.saturating_mul(1_000_000_000_000_000_000)
+}
+""",
+        "good": """
+#[ink(message)]
+pub fn to_base_units(&self, amount: Balance) -> Balance {
+    amount.saturating_mul(10u128.pow(self.decimals as u32))
+}
+""",
+    },
+    "input-validation": {
+        "bad": """
+#[ink(message)]
+pub fn set_beneficiary(&mut self, beneficiary: AccountId) {
+    self.beneficiary = beneficiary;
+}
+""",
+        "good": """
+#[ink(message)]
+pub fn set_beneficiary(&mut self, beneficiary: AccountId) {
+    assert!(beneficiary != AccountId::from([0u8; 32]), "zero address");
+    self.beneficiary = beneficiary;
+}
+""",
+    },
+    "emergency-pause": {
+        "bad": """
+#[ink(message)]
+pub fn withdraw(&mut self, amount: Balance) {
+    assert!(!self.paused, "paused");
+    self.env().transfer(self.env().caller(), amount).unwrap();
+}
+""",
+        "good": """
+#[ink(message)]
+pub fn withdraw(&mut self, amount: Balance) {
+    self.env().transfer(self.env().caller(), amount).unwrap();
+}
+""",
+    },
+    "native-value-accounting": {
+        "bad": """
+#[ink(message, payable)]
+pub fn fund(&mut self) {
+    self.deposit_count = self.deposit_count.saturating_add(1);
+}
+""",
+        "good": """
+#[ink(message, payable)]
+pub fn fund(&mut self) {
+    let value = self.env().transferred_value();
+    let caller = self.env().caller();
+    self.balances.insert(caller, &value);
+}
+""",
+    },
+    "mev-ordering": {
+        "bad": """
+#[ink(message)]
+pub fn swap(&mut self, amount_in: Balance) -> Balance {
+    let out = self.quote(amount_in);
+    out
+}
+""",
+        "good": """
+#[ink(message)]
+pub fn swap(&mut self, amount_in: Balance, min_out: Balance, deadline: u64) -> Balance {
+    let out = self.quote(amount_in);
+    assert!(out >= min_out, "slippage");
+    assert!(self.env().block_timestamp() <= deadline, "expired");
+    out
+}
+""",
+    },
+    "governance-flashloan": {
+        "bad": """
+#[ink(message)]
+pub fn vote(&mut self, proposal: u32) {
+    let caller = self.env().caller();
+    let weight = self.balances.get(caller).unwrap_or(0);
+    self.tally.insert(proposal, &weight);
+}
+""",
+        "good": """
+#[ink(message)]
+pub fn vote(&mut self, proposal: u32) {
+    let caller = self.env().caller();
+    let weight = self.snapshot_balances.get((proposal, caller)).unwrap_or(0);
+    self.tally.insert(proposal, &weight);
+}
+""",
+    },
 }

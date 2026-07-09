@@ -73,6 +73,111 @@ _CATEGORIES: tuple[Category, ...] = (
         "An economic invariant can be broken within a single transaction "
         "(hot-potato / flash-loan-style flow).",
     ),
+    Category(
+        "oracle-validation",
+        "Oracle / price-feed validation",
+        "high",
+        "A price/oracle value is read without a staleness or confidence check, "
+        "or from a single source (e.g. Pyth get_price_unsafe).",
+    ),
+    Category(
+        "precision-loss",
+        "Precision / scaling in mul-div",
+        "medium",
+        "A multiply-then-divide on native-width integers without widening to "
+        "u128 risks overflow or silent precision loss.",
+    ),
+    Category(
+        "access-control",
+        "Access control & authorization",
+        "high",
+        "A public(friend)/package function mutates privileged state without a "
+        "signer or capability check.",
+    ),
+    Category(
+        "upgrade-authority",
+        "Upgrade / publish authority",
+        "high",
+        "A module-publish or upgrade-policy operation is reachable without an "
+        "authorization check.",
+    ),
+    Category(
+        "reentrancy",
+        "Reentrancy / effect ordering",
+        "high",
+        "Borrowed state is updated after an external call "
+        "(effects-after-interaction), or an acquires clause is missing.",
+    ),
+    Category(
+        "dos-griefing",
+        "DoS & griefing",
+        "medium",
+        "An unbounded loop or vector growth over caller-supplied data can "
+        "exhaust gas and brick the operation.",
+    ),
+    Category(
+        "rounding-direction",
+        "Rounding / precision direction",
+        "medium",
+        "A conversion divides with no explicit rounding direction and may round "
+        "in the user's favour.",
+    ),
+    Category(
+        "vault-share-accounting",
+        "Vault / share accounting",
+        "high",
+        "A share mint lacks an empty-vault branch (first-depositor / inflation "
+        "attack) or coin-vs-balance accounting is mismatched.",
+    ),
+    Category(
+        "signature-safety",
+        "Signature safety",
+        "high",
+        "An ed25519/multisig verification lacks a nonce or domain binding and is "
+        "replayable or malleable.",
+    ),
+    Category(
+        "token-compatibility",
+        "Asset / token compatibility",
+        "medium",
+        "Hardcoded decimals or Coin-standard assumptions break with "
+        "non-standard or differently-scaled coin types.",
+    ),
+    Category(
+        "input-validation",
+        "Input validation",
+        "medium",
+        "An entry parameter is used without range/zero validation.",
+    ),
+    Category(
+        "emergency-pause",
+        "Emergency / pause & liveness",
+        "medium",
+        "A withdrawal path is gated by a pause flag, letting a guardian freeze "
+        "user funds (or no pause/guardian exists at all).",
+    ),
+    Category(
+        "native-value-accounting",
+        "Native-asset value & resource leak",
+        "high",
+        "A Coin/Balance moved by value is not reconciled (deposited, merged, "
+        "transferred, or destroyed), leaking the asset.",
+    ),
+    Category(
+        "mev-ordering",
+        "MEV / ordering / slippage",
+        "high",
+        "A swap has no minimum-output (slippage) bound or deadline and is "
+        "exposed to sandwich/MEV ordering.",
+    ),
+    Category(
+        "witness-ownership",
+        "One-time-witness / object escape",
+        "high",
+        "A public function accepts a one-time-witness type without verifying it, "
+        "or a Sui object is transferred outside its intended owner.",
+        chain="sui",
+    ),
 )
 
 CATEGORIES: dict[str, Category] = {c.id: c for c in _CATEGORIES}

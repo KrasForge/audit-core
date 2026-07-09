@@ -53,6 +53,11 @@ _PASSES: tuple[tuple[str, str, str], ...] = (
     ("rounding-scan", "rounding_scan", "scan_findings"),
     ("token-scan", "token_signature_scan", "token_findings"),
     ("signature-scan", "token_signature_scan", "signature_findings"),
+    ("hook-scan", "hook_scan", "scan_findings"),
+    ("eip7702-scan", "eip7702_scan", "scan_findings"),
+    ("aa-scan", "aa_scan", "scan_findings"),
+    ("async-vault-scan", "async_vault_scan", "scan_findings"),
+    ("restaking-scan", "restaking_scan", "scan_findings"),
 )
 
 

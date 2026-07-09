@@ -33,6 +33,14 @@
         "reAuditPhase": ""
       }
     ],
+    "reAuditWorkflow": {
+      "name": "",
+      "trigger": "",
+      "action": "",
+      "path": "",
+      "watchedContracts": [],
+      "schedule": ""
+    },
     "lastDiffReviewed": "",
     "reAuditScope": ""
   },
@@ -53,5 +61,15 @@
     "dedupSource": "report.json + remediation.json",
     "submissionsTriaged": []
   },
+  "scaffolds": [
+    {
+      "id": "",
+      "type": "",
+      "tool": "",
+      "path": "",
+      "description": "",
+      "sourceMonitorId": ""
+    }
+  ],
   "status": "monitoring-active"
 }

@@ -9,10 +9,25 @@ from __future__ import annotations
 from audit_core.ink.checks import (  # noqa: F401
     _common,
     access_control,
+    arithmetic_precision,
+    caller_authorization,
+    dos_griefing,
+    emergency_pause,
+    external_call_ordering,
+    governance_flashloan,
+    input_validation,
     integer_overflow,
+    mev_ordering,
+    native_value_accounting,
+    oracle_validation,
     reentrancy,
+    rounding_direction,
+    signature_safety,
     storage_exhaustion,
+    token_compatibility,
     unchecked_call,
+    upgrade_authority,
+    vault_accounting,
 )
 from audit_core.ink.detectors import DetectorContext, all_detectors, run_all
 from audit_core.ink.findings import Finding

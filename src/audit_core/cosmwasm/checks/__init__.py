@@ -8,13 +8,28 @@ from __future__ import annotations
 
 from audit_core.cosmwasm.checks import (  # noqa: F401
     _common,
+    access_control,
+    dos_griefing,
+    emergency_pause,
     funds_accounting,
+    governance_flashloan,
     ibc_handling,
+    input_validation,
     integer_overflow,
+    mev_ordering,
     migrate_auth,
     missing_admin,
+    native_value_accounting,
+    oracle_validation,
+    precision_arithmetic,
     reply_reentrancy,
+    rounding_direction,
+    signature_safety,
+    submsg_reply_safety,
+    token_compatibility,
     unbounded_iteration,
+    upgrade_authority,
+    vault_share_accounting,
 )
 from audit_core.cosmwasm.detectors import DetectorContext, all_detectors, run_all
 from audit_core.cosmwasm.findings import Finding

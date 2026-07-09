@@ -137,4 +137,296 @@ module 0xA::pool {
 }
 """,
     },
+    "oracle-validation": {
+        "chain": "aptos",
+        "bad": """
+module 0xA::feed {
+    public fun spot(id: PriceId): u64 {
+        let p = pyth::get_price_unsafe(id);
+        price::get_price(&p)
+    }
+}
+""",
+        "good": """
+module 0xA::feed {
+    public fun spot(id: PriceId): u64 {
+        let p = pyth::get_price_no_older_than(id, 60);
+        price::get_price(&p)
+    }
+}
+""",
+    },
+    "precision-loss": {
+        "chain": "aptos",
+        "bad": """
+module 0xA::shares {
+    public fun to_shares(amount: u64, supply: u64, assets: u64): u64 {
+        amount * supply / assets
+    }
+}
+""",
+        "good": """
+module 0xA::shares {
+    public fun to_shares(amount: u64, supply: u64, assets: u64): u64 {
+        (((amount as u128) * (supply as u128)) / (assets as u128) as u64)
+    }
+}
+""",
+    },
+    "access-control": {
+        "chain": "aptos",
+        "bad": """
+module 0xA::treasury {
+    struct Vault has key { admin: address }
+    public(friend) fun set_admin(new_admin: address) acquires Vault {
+        let v = borrow_global_mut<Vault>(@0xA);
+        v.admin = new_admin;
+    }
+}
+""",
+        "good": """
+module 0xA::treasury {
+    struct Vault has key { admin: address }
+    public(friend) fun set_admin(cap: &AdminCap, new_admin: address) acquires Vault {
+        let v = borrow_global_mut<Vault>(@0xA);
+        v.admin = new_admin;
+    }
+}
+""",
+    },
+    "upgrade-authority": {
+        "chain": "aptos",
+        "bad": """
+module 0xA::upgrader {
+    use aptos_framework::code;
+    public entry fun upgrade(meta: vector<u8>, pkg: vector<u8>) {
+        code::publish_package_txn(meta, pkg);
+    }
+}
+""",
+        "good": """
+module 0xA::upgrader {
+    use aptos_framework::code;
+    public entry fun upgrade(admin: &signer, meta: vector<u8>, pkg: vector<u8>) {
+        assert!(signer::address_of(admin) == @0xA, 1);
+        code::publish_package_txn(meta, pkg);
+    }
+}
+""",
+    },
+    "reentrancy": {
+        "chain": "aptos",
+        "bad": """
+module 0xA::bank {
+    struct Bank has key { bal: u64 }
+    public fun withdraw(user: &signer, amount: u64) acquires Bank {
+        let bank = borrow_global_mut<Bank>(@0xA);
+        coin::transfer(user, amount);
+        bank.bal = bank.bal - amount;
+    }
+}
+""",
+        "good": """
+module 0xA::bank {
+    struct Bank has key { bal: u64 }
+    public fun withdraw(user: &signer, amount: u64) acquires Bank {
+        let bank = borrow_global_mut<Bank>(@0xA);
+        bank.bal = bank.bal - amount;
+        coin::transfer(user, amount);
+    }
+}
+""",
+    },
+    "dos-griefing": {
+        "chain": "aptos",
+        "bad": """
+module 0xA::airdrop {
+    public fun payout(recipients: vector<address>) {
+        let i = 0;
+        while (i < vector::length(&recipients)) {
+            send(*vector::borrow(&recipients, i));
+            i = i + 1;
+        }
+    }
+}
+""",
+        "good": """
+module 0xA::airdrop {
+    public fun payout(recipients: vector<address>) {
+        assert!(vector::length(&recipients) <= 100, 1);
+        let i = 0;
+        while (i < vector::length(&recipients)) {
+            send(*vector::borrow(&recipients, i));
+            i = i + 1;
+        }
+    }
+}
+""",
+    },
+    "rounding-direction": {
+        "chain": "aptos",
+        "bad": """
+module 0xA::vault {
+    public fun redeem(shares: u64, assets: u64, supply: u64): u64 {
+        shares * assets / supply
+    }
+}
+""",
+        "good": """
+module 0xA::vault {
+    public fun redeem(shares: u64, assets: u64, supply: u64): u64 {
+        math::mul_div_floor(shares, assets, supply)
+    }
+}
+""",
+    },
+    "vault-share-accounting": {
+        "chain": "aptos",
+        "bad": """
+module 0xA::vault {
+    public fun deposit(amount: u64, supply: u64, assets: u64): u64 {
+        amount * supply / assets
+    }
+}
+""",
+        "good": """
+module 0xA::vault {
+    public fun deposit(amount: u64, supply: u64, assets: u64): u64 {
+        if (supply == 0) { amount } else { amount * supply / assets }
+    }
+}
+""",
+    },
+    "signature-safety": {
+        "chain": "aptos",
+        "bad": """
+module 0xA::auth {
+    public fun claim(sig: vector<u8>, pk: vector<u8>, msg: vector<u8>) {
+        assert!(ed25519::signature_verify_strict(sig, pk, msg), 1);
+    }
+}
+""",
+        "good": """
+module 0xA::auth {
+    struct Used has key { seen: u64 }
+    public fun claim(sig: vector<u8>, pk: vector<u8>, msg: vector<u8>, nonce: u64) {
+        assert!(!is_used(nonce), 2);
+        assert!(ed25519::signature_verify_strict(sig, pk, msg), 1);
+    }
+}
+""",
+    },
+    "token-compatibility": {
+        "chain": "aptos",
+        "bad": """
+module 0xA::price {
+    public fun normalize(amount: u64): u64 {
+        amount / 1000000
+    }
+}
+""",
+        "good": """
+module 0xA::price {
+    public fun normalize<T>(amount: u64): u64 {
+        amount / math::pow(10, (coin::decimals<T>() as u64))
+    }
+}
+""",
+    },
+    "input-validation": {
+        "chain": "aptos",
+        "bad": """
+module 0xA::sale {
+    public entry fun buy(user: &signer, amount: u64) {
+        do_transfer(user, amount);
+    }
+}
+""",
+        "good": """
+module 0xA::sale {
+    public entry fun buy(user: &signer, amount: u64) {
+        assert!(amount > 0, 1);
+        do_transfer(user, amount);
+    }
+}
+""",
+    },
+    "emergency-pause": {
+        "chain": "aptos",
+        "bad": """
+module 0xA::vault {
+    struct State has key { paused: bool }
+    public entry fun withdraw(user: &signer, amount: u64) acquires State {
+        assert!(!borrow_global<State>(@0xA).paused, 1);
+        do_withdraw(user, amount);
+    }
+}
+""",
+        "good": """
+module 0xA::vault {
+    struct State has key { paused: bool }
+    public entry fun withdraw(user: &signer, amount: u64) acquires State {
+        do_withdraw(user, amount);
+    }
+}
+""",
+    },
+    "native-value-accounting": {
+        "chain": "aptos",
+        "bad": """
+module 0xA::pay {
+    public fun collect(fee: Coin<AptosCoin>) {
+        let amt = coin::value(&fee);
+        record(amt);
+    }
+}
+""",
+        "good": """
+module 0xA::pay {
+    public fun collect(fee: Coin<AptosCoin>) {
+        coin::merge(&mut treasury(), fee);
+    }
+}
+""",
+    },
+    "mev-ordering": {
+        "chain": "aptos",
+        "bad": """
+module 0xA::dex {
+    public entry fun swap(user: &signer, amount_in: u64) {
+        do_swap(user, amount_in);
+    }
+}
+""",
+        "good": """
+module 0xA::dex {
+    public entry fun swap(user: &signer, amount_in: u64, min_out: u64, deadline: u64) {
+        assert!(timestamp::now_seconds() <= deadline, 1);
+        do_swap(user, amount_in, min_out);
+    }
+}
+""",
+    },
+    "witness-ownership": {
+        "chain": "sui",
+        "bad": """
+module ex::registry {
+    use sui::transfer;
+    struct REGISTRY has drop {}
+    public fun create(witness: REGISTRY, ctx: &mut TxContext) {
+        transfer::share_object(make(witness, ctx));
+    }
+}
+""",
+        "good": """
+module ex::registry {
+    use sui::types;
+    struct REGISTRY has drop {}
+    public fun create(witness: REGISTRY, ctx: &mut TxContext) {
+        assert!(types::is_one_time_witness(&witness), 0);
+        transfer::share_object(make(witness, ctx));
+    }
+}
+""",
+    },
 }

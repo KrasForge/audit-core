@@ -2758,6 +2758,51 @@ def _cmd_context_hazard_scan(args: argparse.Namespace) -> None:
     _fold_scan_into_static_analysis(args, scan_repo(repo), "context-hazard-scan")
 
 
+def _cmd_hook_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.hook_scan import scan_repo
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(args, scan_repo(repo), "hook-scan")
+
+
+def _cmd_eip7702_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.eip7702_scan import scan_repo
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(args, scan_repo(repo), "eip7702-scan")
+
+
+def _cmd_aa_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.aa_scan import scan_repo
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(args, scan_repo(repo), "aa-scan")
+
+
+def _cmd_async_vault_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.async_vault_scan import scan_repo
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(args, scan_repo(repo), "async-vault-scan")
+
+
+def _cmd_restaking_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.restaking_scan import scan_repo
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(args, scan_repo(repo), "restaking-scan")
+
+
 def _cmd_scan_all(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.scan_all import (
         fold_into_static_analysis,
@@ -3747,6 +3792,219 @@ def _cmd_monitoring_setup(args: argparse.Namespace) -> None:
     )
 
     out_path = p10_dir / "monitoring.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(out_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+
+
+def _cmd_remediation_review(args: argparse.Namespace) -> None:
+    from audit_core.phases.p9_remediation.semi_automated_remediation import (
+        run_semi_automated_remediation,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p0_dir = output_dir / "p0_scoping"
+    p3_dir = output_dir / "p3_automated_triage"
+    p4_dir = output_dir / "p4_manual_review"
+    p7_dir = output_dir / "p7_severity_triage"
+    p9_dir = output_dir / "p9_remediation"
+
+    remediation = _load_json(
+        args.remediation, p9_dir / "remediation.json", None, "remediation.json",
+    )
+    findings = _load_json(
+        args.findings, p4_dir / "findings.json",
+        p7_dir / "triaged-findings.json", "findings.json",
+    )
+    triage = _load_json(
+        args.triage, p7_dir / "triaged-findings.json",
+        p3_dir / "triage.json", "triage.json",
+    )
+    scope = _load_json(
+        args.scope, p0_dir / "scope.json", repo / "scope.json", "scope.json",
+    )
+
+    result = run_semi_automated_remediation(
+        repo, remediation,
+        findings=findings, triage=triage, scope=scope,
+        output_dir=p9_dir, skip_tools=args.skip_tools,
+    )
+
+    out_path = p9_dir / "remediation-review.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(out_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+
+
+def _cmd_remediation_finalize(args: argparse.Namespace) -> None:
+    from audit_core.phases.p9_remediation.manual_remediation import (
+        run_manual_remediation,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p4_dir = output_dir / "p4_manual_review"
+    p7_dir = output_dir / "p7_severity_triage"
+    p9_dir = output_dir / "p9_remediation"
+
+    remediation = _load_json(
+        args.remediation, p9_dir / "remediation.json", None, "remediation.json",
+    )
+    review = _load_json(
+        args.review, p9_dir / "remediation-review.json",
+        None, "remediation-review.json",
+    )
+    findings = _load_json(
+        args.findings, p4_dir / "findings.json",
+        p7_dir / "triaged-findings.json", "findings.json",
+    )
+
+    result = run_manual_remediation(
+        repo, remediation, review,
+        findings=findings,
+        auditor=args.auditor or "",
+        date=args.date or "",
+        verified_commit_range=args.commit_range or "",
+        output_dir=p9_dir,
+    )
+
+    out_path = p9_dir / "remediation.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(out_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+
+
+def _cmd_monitor_scaffold(args: argparse.Namespace) -> None:
+    from audit_core.phases.p10_monitoring.semi_automated_monitoring import (
+        run_semi_automated_monitoring,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p0_dir = output_dir / "p0_scoping"
+    p2_dir = output_dir / "p2_threat_modeling"
+    p10_dir = output_dir / "p10_monitoring"
+
+    monitoring = _load_json(
+        args.monitoring, p10_dir / "monitoring.json", None, "monitoring.json",
+    )
+    invariants = _load_json(
+        args.invariants, p2_dir / "invariants.json", None, "invariants.json",
+    )
+    scope = _load_json(
+        args.scope, p0_dir / "scope.json", repo / "scope.json", "scope.json",
+    )
+
+    scaffolds, workflow = run_semi_automated_monitoring(
+        repo, monitoring,
+        invariants=invariants, scope=scope, output_dir=p10_dir,
+    )
+
+    # Fold the emitted scaffolds + re-audit workflow back into monitoring.json.
+    monitoring = monitoring or {}
+    monitoring["scaffolds"] = [s.__dict__ for s in scaffolds]
+    ca = monitoring.get("continuousAudit")
+    if not isinstance(ca, dict):
+        ca = {}
+    ca["reAuditWorkflow"] = workflow.__dict__
+    monitoring["continuousAudit"] = ca
+
+    out_path = p10_dir / "monitoring.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(out_path, monitoring, markdown=getattr(args, "markdown", False))
+
+
+def _cmd_monitor_finalize(args: argparse.Namespace) -> None:
+    from audit_core.phases.p10_monitoring.manual_monitoring import (
+        run_manual_monitoring,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p8_dir = output_dir / "p8_reporting"
+    p10_dir = output_dir / "p10_monitoring"
+
+    monitoring = _load_json(
+        args.monitoring, p10_dir / "monitoring.json", None, "monitoring.json",
+    )
+    report = _load_json(
+        args.report, p8_dir / "report.json", None, "report.json",
+    )
+
+    result = run_manual_monitoring(
+        repo, monitoring,
+        report=report,
+        owner=args.owner or "",
+        on_call=args.on_call or "",
+        war_room=args.war_room or "",
+        pause_drill_date=args.pause_drill_date or "",
+        runbook_base=args.runbook_base or "",
+        output_dir=p10_dir,
+    )
+
+    out_path = p10_dir / "monitoring.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(out_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+
+
+def _cmd_scope_conflicts(args: argparse.Namespace) -> None:
+    from audit_core.phases.p0_scoping.semi_automated_scoping import (
+        run_semi_automated_scoping,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p0_dir = output_dir / "p0_scoping"
+
+    scope = _load_json(
+        args.scope, p0_dir / "scope.json", repo / "scope.json", "scope.json",
+    )
+
+    result = run_semi_automated_scoping(
+        repo, scope, output_dir=p0_dir, skip_tools=args.skip_tools,
+    )
+
+    out_path = p0_dir / "scope-conflicts.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(out_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+
+
+def _cmd_scope_signoff(args: argparse.Namespace) -> None:
+    from audit_core.phases.p0_scoping.manual_scoping import run_manual_scoping
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p0_dir = output_dir / "p0_scoping"
+
+    scope = _load_json(
+        args.scope, p0_dir / "scope.json", repo / "scope.json", "scope.json",
+    )
+    conflicts = _load_json(
+        args.conflicts, p0_dir / "scope-conflicts.json",
+        None, "scope-conflicts.json",
+    )
+
+    result = run_manual_scoping(
+        repo, scope,
+        conflicts=conflicts,
+        client=args.client or "",
+        auditor=args.auditor or "",
+        date=args.date or "",
+        commit=args.commit or "",
+        output_dir=p0_dir,
+    )
+
+    out_path = p0_dir / "scope-signoff.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(out_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
@@ -5301,6 +5559,66 @@ def main() -> None:
     )
     p_ch.set_defaults(func=_cmd_context_hazard_scan)
 
+    # ── 3.1.35 hook-scan ─────────────────────────────────────────────
+    p_hk = sub.add_parser(
+        "hook-scan",
+        help="Phase 3.1.35 — Uniswap V4 / singleton-AMM hook safety → static-analysis.json",
+    )
+    p_hk.add_argument("repo", type=Path, help="Path to the target repository")
+    p_hk.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_hk.set_defaults(func=_cmd_hook_scan)
+
+    # ── 3.1.36 eip7702-scan ──────────────────────────────────────────
+    p_72 = sub.add_parser(
+        "eip7702-scan",
+        help="Phase 3.1.36 — EIP-7702 delegated-EOA safety → static-analysis.json",
+    )
+    p_72.add_argument("repo", type=Path, help="Path to the target repository")
+    p_72.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_72.set_defaults(func=_cmd_eip7702_scan)
+
+    # ── 3.1.37 aa-scan ───────────────────────────────────────────────
+    p_aa = sub.add_parser(
+        "aa-scan",
+        help="Phase 3.1.37 — ERC-4337 account-abstraction depth → static-analysis.json",
+    )
+    p_aa.add_argument("repo", type=Path, help="Path to the target repository")
+    p_aa.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_aa.set_defaults(func=_cmd_aa_scan)
+
+    # ── 3.1.38 async-vault-scan ──────────────────────────────────────
+    p_av = sub.add_parser(
+        "async-vault-scan",
+        help="Phase 3.1.38 — ERC-7540 async-vault safety → static-analysis.json",
+    )
+    p_av.add_argument("repo", type=Path, help="Path to the target repository")
+    p_av.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_av.set_defaults(func=_cmd_async_vault_scan)
+
+    # ── 3.1.39 restaking-scan ────────────────────────────────────────
+    p_rs = sub.add_parser(
+        "restaking-scan",
+        help="Phase 3.1.39 — restaking / LST-LRT safety → static-analysis.json",
+    )
+    p_rs.add_argument("repo", type=Path, help="Path to the target repository")
+    p_rs.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_rs.set_defaults(func=_cmd_restaking_scan)
+
     # ── 3.4 detector-benchmark ───────────────────────────────────────
     p_db = sub.add_parser(
         "detector-benchmark",
@@ -5780,6 +6098,135 @@ def main() -> None:
     )
     p_mon.set_defaults(func=_cmd_monitoring_setup)
 
+    # ── 10A monitor-derive (alias of monitoring-setup) ───────────────────
+    p_md = sub.add_parser(
+        "monitor-derive",
+        aliases=["md-mon"],
+        help="Phase 10A — derive abstract monitors → monitoring.json",
+    )
+    p_md.add_argument("repo", type=Path, help="Path to the target repository")
+    p_md.add_argument("--remediation", type=Path, default=None)
+    p_md.add_argument("--report", type=Path, default=None)
+    p_md.add_argument("--scope", type=Path, default=None)
+    p_md.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_md.set_defaults(func=_cmd_monitoring_setup)
+
+    # ── 10B monitor-scaffold ─────────────────────────────────────────────
+    p_msc = sub.add_parser(
+        "monitor-scaffold",
+        aliases=["mscaf"],
+        help="Phase 10B — emit runnable monitoring scaffolds → scaffolds/",
+    )
+    p_msc.add_argument("repo", type=Path, help="Path to the target repository")
+    p_msc.add_argument("--monitoring", type=Path, default=None)
+    p_msc.add_argument("--invariants", type=Path, default=None)
+    p_msc.add_argument("--scope", type=Path, default=None)
+    p_msc.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_msc.set_defaults(func=_cmd_monitor_scaffold)
+
+    # ── 10C monitor-finalize ─────────────────────────────────────────────
+    p_mfi = sub.add_parser(
+        "monitor-finalize",
+        aliases=["mfin"],
+        help="Phase 10C — populate ownership, IR, bounty, thresholds → monitoring.json",
+    )
+    p_mfi.add_argument("repo", type=Path, help="Path to the target repository")
+    p_mfi.add_argument("--monitoring", type=Path, default=None)
+    p_mfi.add_argument("--report", type=Path, default=None)
+    p_mfi.add_argument("--owner", type=str, default=None)
+    p_mfi.add_argument("--on-call", type=str, default=None, dest="on_call")
+    p_mfi.add_argument("--war-room", type=str, default=None, dest="war_room")
+    p_mfi.add_argument("--pause-drill-date", type=str, default=None, dest="pause_drill_date")
+    p_mfi.add_argument("--runbook-base", type=str, default=None, dest="runbook_base")
+    p_mfi.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_mfi.set_defaults(func=_cmd_monitor_finalize)
+
+    # ── 9B remediation-review ────────────────────────────────────────────
+    p_rr = sub.add_parser(
+        "remediation-review",
+        aliases=["rr"],
+        help="Phase 9B — semi-automated fix-diff review → remediation-review.json",
+    )
+    p_rr.add_argument("repo", type=Path, help="Path to the target repository")
+    p_rr.add_argument("--remediation", type=Path, default=None)
+    p_rr.add_argument("--findings", type=Path, default=None)
+    p_rr.add_argument("--triage", type=Path, default=None)
+    p_rr.add_argument("--scope", type=Path, default=None)
+    p_rr.add_argument(
+        "--skip-tools", action="store_true",
+        help="Skip external tool invocations",
+    )
+    p_rr.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_rr.set_defaults(func=_cmd_remediation_review)
+
+    # ── 9C remediation-finalize ──────────────────────────────────────────
+    p_rf = sub.add_parser(
+        "remediation-finalize",
+        aliases=["rfin"],
+        help="Phase 9C — finalise per-finding status, residual risk, sign-off → remediation.json",
+    )
+    p_rf.add_argument("repo", type=Path, help="Path to the target repository")
+    p_rf.add_argument("--remediation", type=Path, default=None)
+    p_rf.add_argument("--review", type=Path, default=None)
+    p_rf.add_argument("--findings", type=Path, default=None)
+    p_rf.add_argument("--auditor", type=str, default=None)
+    p_rf.add_argument("--date", type=str, default=None)
+    p_rf.add_argument("--commit-range", type=str, default=None, dest="commit_range")
+    p_rf.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_rf.set_defaults(func=_cmd_remediation_finalize)
+
+    # ── 0B scope-conflicts ───────────────────────────────────────────────
+    p_scf = sub.add_parser(
+        "scope-conflicts",
+        aliases=["scc"],
+        help="Phase 0B — semi-automated scope reconciliation → scope-conflicts.json",
+    )
+    p_scf.add_argument("repo", type=Path, help="Path to the target repository")
+    p_scf.add_argument("--scope", type=Path, default=None)
+    p_scf.add_argument(
+        "--skip-tools", action="store_true",
+        help="Skip external tool invocations",
+    )
+    p_scf.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_scf.set_defaults(func=_cmd_scope_conflicts)
+
+    # ── 0C scope-signoff ─────────────────────────────────────────────────
+    p_sso = sub.add_parser(
+        "scope-signoff",
+        aliases=["sso"],
+        help="Phase 0C — client scope sign-off record → scope-signoff.json",
+    )
+    p_sso.add_argument("repo", type=Path, help="Path to the target repository")
+    p_sso.add_argument("--scope", type=Path, default=None)
+    p_sso.add_argument("--conflicts", type=Path, default=None)
+    p_sso.add_argument("--client", type=str, default=None)
+    p_sso.add_argument("--auditor", type=str, default=None)
+    p_sso.add_argument("--date", type=str, default=None)
+    p_sso.add_argument("--commit", type=str, default=None)
+    p_sso.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_sso.set_defaults(func=_cmd_scope_signoff)
+
     # ── Solana pack (seamed; no EVM phase handler is touched) ────────────
     from audit_core.solana.cli import register as _register_solana
 
@@ -5804,6 +6251,11 @@ def main() -> None:
     from audit_core.cosmwasm.cli import register as _register_cosmwasm
 
     _register_cosmwasm(sub)
+
+    # ── rust_wasm pack (seamed) ──────────────────────────────────────────
+    from audit_core.rust_wasm.cli import register as _register_rust_wasm
+
+    _register_rust_wasm(sub)
 
     # Apply .audit-core.toml defaults across subcommands. Precedence is
     # CLI flag > config file > built-in default: argparse only falls back to a

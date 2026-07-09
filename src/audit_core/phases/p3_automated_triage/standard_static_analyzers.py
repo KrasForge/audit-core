@@ -1715,6 +1715,101 @@ def _detect_unguarded_external_calls(
     return vulns
 
 
+# ── transient-storage accounting checks (EIP-1153) ────────────────────────
+
+_RE_TSTORE_WRITE = re.compile(
+    r"\btstore\s*\(\s*([^,]+?)\s*,\s*([^)]+?)\)", re.IGNORECASE)
+_RE_TLOAD = re.compile(r"\btload\s*\(", re.IGNORECASE)
+_RE_DECISION = re.compile(r"\brequire\s*\(|\bif\s*\(")
+_ZERO_VALUES = frozenset({"0", "0x0", "0x00", "false"})
+
+
+def _detect_dangling_transient(
+    contract_name: str,
+    contract_body: str,
+) -> list[LockVulnerability]:
+    """Detect transient (TSTORE) slots written non-zero but never cleared.
+
+    EIP-1153 transient storage persists for the whole transaction, not just one
+    call, so a slot set during one call and not reset leaks into later calls in
+    the same transaction. A reentrancy lock that both sets ``tstore(slot, 1)``
+    and clears ``tstore(slot, 0)`` is fine; a slot only ever written non-zero is
+    dangling.
+    """
+    if not _RE_TSTORE_WRITE.search(contract_body):
+        return []
+
+    nonzero: dict[str, str] = {}
+    cleared: set[str] = set()
+    for m in _RE_TSTORE_WRITE.finditer(contract_body):
+        slot = m.group(1).strip()
+        val = m.group(2).strip()
+        if val in _ZERO_VALUES:
+            cleared.add(slot)
+        else:
+            nonzero.setdefault(slot, val)
+
+    vulns: list[LockVulnerability] = []
+    for slot in sorted(set(nonzero) - cleared):
+        vulns.append(LockVulnerability(
+            pattern="dangling-transient-state",
+            contract=contract_name,
+            function="",
+            risk="medium",
+            note=f"{contract_name} writes transient slot {slot} "
+            f"(tstore({slot}, {nonzero[slot]})) but never clears it to zero; "
+            "EIP-1153 transient storage survives the whole transaction, so the "
+            "value leaks into later calls in the same tx (dangling transient "
+            "state)",
+        ))
+    return vulns
+
+
+def _detect_transient_accounting(
+    contract_name: str,
+    functions: list[dict],
+) -> list[LockVulnerability]:
+    """Detect stale or attacker-mutable transient reads in a function body.
+
+    Two hazards: a ``tload`` performed *after* an external call reads a value a
+    re-entrant callback may have overwritten (stale read); a ``tload`` that
+    gates a ``require``/``if`` decision in a function that also makes an external
+    call lets a nested call mutate the transient value the decision depends on.
+    """
+    vulns: list[LockVulnerability] = []
+    for fn in functions:
+        body = fn["body"]
+        tloads = list(_RE_TLOAD.finditer(body))
+        if not tloads:
+            continue
+        ext = _RE_EXTERNAL_CALL.search(body)
+        if not ext:
+            continue
+        if any(t.start() > ext.start() for t in tloads):
+            vulns.append(LockVulnerability(
+                pattern="stale-transient-read",
+                contract=contract_name,
+                function=f"{fn['name']}()",
+                risk="medium",
+                note=f"{contract_name}.{fn['name']}() reads a transient value "
+                "(tload) after an external call; a re-entrant callback can "
+                "overwrite the transient slot earlier in the same tx, so the "
+                "read observes stale or attacker-chosen data",
+            ))
+        elif _RE_DECISION.search(body):
+            vulns.append(LockVulnerability(
+                pattern="transient-gated-decision",
+                contract=contract_name,
+                function=f"{fn['name']}()",
+                risk="high",
+                note=f"{contract_name}.{fn['name']}() gates a require/if "
+                "decision on a transient value (tload) while making an external "
+                "call; a nested call can mutate the transient slot within the "
+                "same tx and flip the accounting/authorization check",
+            ))
+    return vulns
+
+
 def scan_reentrancy_lock_scope(
     repo: Path,
     scope: dict,
@@ -1795,10 +1890,12 @@ def scan_reentrancy_lock_scope(
     # ── new behavioral checks ──────────────────────────────────────
     lock_vulns: list[LockVulnerability] = []
 
-    # TSTORE + try/catch bypass
+    # TSTORE + try/catch bypass, then transient-storage accounting hazards
     for cname, cbody in all_contracts:
         fns = contract_functions.get(cname, [])
         lock_vulns.extend(_detect_tstore_try_catch(cname, cbody, fns))
+        lock_vulns.extend(_detect_dangling_transient(cname, cbody))
+        lock_vulns.extend(_detect_transient_accounting(cname, fns))
 
     # Upgradeable contract + storage-based lock
     combined_src = "\n".join(all_sources)

@@ -1,0 +1,16 @@
+{
+  "client": "",
+  "auditor": "",
+  "date": "",
+  "commit": "",
+  "agreedInScope": [],
+  "outOfScopeAcknowledgements": [
+    {
+      "item": "",
+      "reason": "",
+      "assumption": ""
+    }
+  ],
+  "assumptions": [],
+  "signed": false
+}
