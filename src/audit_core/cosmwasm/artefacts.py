@@ -7,7 +7,7 @@ from importlib import resources
 from pathlib import Path
 
 COSMWASM_DIR = "cosmwasm"
-ARTEFACTS = ("scope.json", "fingerprint.json", "findings.json")
+ARTEFACTS = ("scope.json", "fingerprint.json", "findings.json", "threat-model.json")
 
 
 def templates_root() -> Path:

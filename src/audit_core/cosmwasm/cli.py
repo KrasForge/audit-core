@@ -119,6 +119,24 @@ def _cmd_cw_detect(args: argparse.Namespace) -> None:
     print(json.dumps(payload, indent=2))
 
 
+def _cmd_cw_threat_model(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.cosmwasm.artefacts import COSMWASM_DIR
+    from audit_core.cosmwasm.threat_model import run_threat_model
+
+    contract = args.contract.resolve()
+    if not contract.is_dir():
+        sys.exit(f"error: {contract} is not a directory")
+    result = run_threat_model(contract)
+
+    output_dir = args.output_dir or (contract / _DEFAULT_OUTPUT_DIR)
+    out_path = (output_dir / COSMWASM_DIR / "threat-model.json").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(result, indent=2))
+    print(json.dumps(result, indent=2))
+
+
 def _cmd_cw_multitest_gen(args: argparse.Namespace) -> None:
     import sys
 
@@ -246,6 +264,18 @@ def register(sub: argparse._SubParsersAction) -> None:
         help=f"Audit output directory (default: <contract>/{_DEFAULT_OUTPUT_DIR})",
     )
     p_det.set_defaults(func=_cmd_cw_detect)
+
+    p_tm = sub.add_parser(
+        "cosmwasm-threat-model",
+        help="Seed the p2 threat model (actors, trust boundaries, invariants) "
+             "into threat-model.json",
+    )
+    p_tm.add_argument("contract", type=Path, help="Path to the CosmWasm contract / crate")
+    p_tm.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <contract>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_tm.set_defaults(func=_cmd_cw_threat_model)
 
     p_mg = sub.add_parser(
         "cosmwasm-multitest-gen",
