@@ -103,6 +103,7 @@ def test_all_tools_registered() -> None:
         "test_prep", "test_workspace", "gen_invariants", "test_results",
         "exploit_prep", "exploit_validation", "validated_findings",
         "economic_modeling",
+        "pack_bridge",
         "severity_prep", "severity_calibration", "severity_triage",
         "report_prep", "report_validation", "report_write",
         "remediation_check", "remediation_review", "remediation_finalize",

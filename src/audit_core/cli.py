@@ -3240,6 +3240,39 @@ def _cmd_validated_findings(args: argparse.Namespace) -> None:
     _emit(vf_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
+def _cmd_pack_bridge(args: argparse.Namespace) -> None:
+    """Findings bridge — normalise a pack's findings.json into validated-findings.json."""
+    from audit_core.pack_bridge import bridge_findings
+
+    pack: str = args.pack
+    program: Path = args.program.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else program / DEFAULT_OUTPUT_DIR
+    )
+
+    findings_path = output_dir / pack / "findings.json"
+    findings_json = _load_json(None, findings_path, None, f"{pack}/findings.json")
+    if not findings_json:
+        print(
+            f"warning: no findings at {findings_path} — writing an empty payload",
+            file=sys.stderr,
+        )
+
+    payload = bridge_findings(findings_json, pack=pack)
+
+    # p7 severity-prep reads validated-findings.json from the p6 output dir.
+    p6_dir = output_dir / "p6_exploit_development"
+    vf_path = p6_dir / "validated-findings.json"
+    vf_path.parent.mkdir(parents=True, exist_ok=True)
+    vf_path.write_text(json.dumps(payload, indent=2))
+
+    counts = payload.get("counts", {})
+    summary = ", ".join(f"{k}={counts.get(k, 0)}" for k in ("critical", "high", "medium", "low", "info"))
+    print(f"pack-bridge: {pack} — {payload['findingCount']} finding(s) [{summary}]")
+    print(f"  read:  {findings_path}")
+    print(f"  wrote: {vf_path}")
+
+
 def _cmd_severity_prep(args: argparse.Namespace) -> None:
     from audit_core.phases.p7_severity_triage.automated_severity_prep import (
         run_automated_severity_prep,
@@ -5814,6 +5847,23 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_vf.set_defaults(func=_cmd_validated_findings)
+
+    # ── pack-bridge (findings bridge) ────────────────────────────────
+    p_pb = sub.add_parser(
+        "pack-bridge",
+        aliases=["pb"],
+        help="Bridge a pack's findings.json → validated-findings.json for p7",
+    )
+    p_pb.add_argument("pack", help="Pack name (e.g. solana) whose findings.json to bridge")
+    p_pb.add_argument(
+        "--program", type=Path, required=True,
+        help="Path to the analysed program/repository directory",
+    )
+    p_pb.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <program>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_pb.set_defaults(func=_cmd_pack_bridge)
 
     # ── 7A severity-prep ─────────────────────────────────────────────
     p_sp = sub.add_parser(
