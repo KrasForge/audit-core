@@ -2402,6 +2402,19 @@ class ReportFinding:
 
 
 @dataclass
+class TraceLink:
+    findingId: str = ""          # report / assigned id
+    title: str = ""
+    sourcePhase: str = ""        # upstream phase the finding originated in
+    sourceId: str = ""           # id in the upstream artifact
+    pocFile: str = ""            # PoC that proved it (from validated-findings)
+    pocCommand: str = ""
+    invariantViolated: str = ""
+    # join key into p10 monitoring.invariantCoverage → the watching monitor
+    monitorRef: str = ""
+
+
+@dataclass
 class Report:
     meta: ReportMeta = field(default_factory=ReportMeta)
     executiveSummary: str = ""
@@ -2410,6 +2423,8 @@ class Report:
     informationals: list[str] = field(default_factory=list)
     submissionOrder: list[str] = field(default_factory=list)
     platformFormat: str = ""
+    # 8C.6 — finding→PoC→invariant(→monitor) traceability
+    traceability: list[TraceLink] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)
