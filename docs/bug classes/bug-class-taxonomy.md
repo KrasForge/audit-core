@@ -193,6 +193,7 @@ Rule categories: `token`
 | 6.9 | Upgradeable tokens | Token implementation can change behavior post-deployment (USDC, USDT) | ✅ | Value-flow `tokenSurface.upgradeableTokenRisks`; boundary analysis `upgradeable token` |
 | 6.10 | Multiple entry-point tokens | Tokens with two addresses (legacy proxy pattern, e.g., old SNX/sETH) → double-counting | ✅ | Value-flow `tokenSurface.multiEntryPointRisks`; boundary analysis `multi-entry` |
 | 6.11 | Flash-mintable tokens | Token supply inflatable within a single tx → breaks supply-based invariants | ✅ | Value-flow `tokenSurface.flashMintRisks`; boundary analysis `flash mint` |
+| 6.12 | Revert-on-zero-value transfer | Some tokens (e.g. LEND) revert on a `transfer`/`transferFrom` of `0` instead of succeeding; a flow that legitimately moves zero — fee sweep, zero-amount settlement, full-withdrawal remainder — then reverts and bricks the operation | ✅ | `token` category; adversarial mocks (revert-on-zero template); value-flow `tokenSurface` |
 
 ### Detection Approach for Gaps
 
@@ -205,6 +206,8 @@ Rule categories: `token`
 **6.10 — Multiple entry-point tokens:** Detect when protocol interacts with known dual-address tokens, or when two different token variables point to the same underlying asset.
 
 **6.11 — Flash-mintable tokens:** Detect `flashMint` or `ERC3156FlashLender` in token contracts. Flag protocols that use `totalSupply()` as an invariant when interacting with flash-mintable tokens.
+
+**6.12 — Revert-on-zero-value transfer:** Flag protocol paths that can call `transfer` / `transferFrom` with a possibly-zero amount (fee splits, remainder sweeps, batch settlements) without a `amount == 0` guard. Exercise with a revert-on-zero adversarial mock (Phase 5B).
 
 ---
 
