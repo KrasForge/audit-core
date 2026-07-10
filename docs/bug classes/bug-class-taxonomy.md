@@ -40,7 +40,7 @@ A single bug class can produce different impact categories depending on context.
 | 9. Signature & Cryptography | 25 | 17 | 8 |
 | 10. Governance & Voting | 8 | 5 | 3 |
 | 11. Cross-Chain / Bridge | 20 | 17 | 3 |
-| 12. Flash Loan & Composability | 7 | 7 | 0 |
+| 12. Flash Loan & Composability | 10 | 10 | 0 |
 | 13. EVM-Level / Low-Level | 12 | 11 | 1 |
 | 14. Logic Errors (Protocol-Specific) | 15 | 13 | 2 |
 | 15. Information Disclosure | 3 | 3 | 0 |
@@ -55,7 +55,7 @@ A single bug class can produce different impact categories depending on context.
 | 24. Liquidation & Bad Debt | 8 | 8 | 0 |
 | 25. Perpetuals & Derivatives | 7 | 7 | 0 |
 | 26. RWA / Permissioned Tokens | 5 | 5 | 0 |
-| **Total** | **262** | **218** | **44** |
+| **Total** | **265** | **221** | **44** |
 
 > Counts are the real bug-class rows in each class file; class 14 additionally carries one reserved placeholder (14.8) that is not counted. The 44 open gaps have no dedicated static detector and rely on the manual review / modeling lanes: ERC-2771 + Safe modules (2.11–2.13), pull-oracle (4.11–4.14), emerging standards (6.17–6.19), Permit2 (9.10–9.12), EIP-712 encoding (9.13–9.15), P-256 / passkey (9.19–9.20), ve-checkpoint (10.6–10.8), LayerZero-v2/CCIP (11.13–11.15), payable-multicall (13.7), PSM + vault-strategy (14.14–14.15), ZK/circuit (16.4–16.8), account-abstraction aggregator (17.5), and the whole economic / game-theoretic class (22.1–22.11 — incentive bugs are not statically decidable). The liquidation (24), perpetuals (25), and RWA (26) classes are tracked-via-lane (4.23 / 4.24 / 4.25), not detector-backed. Lanes: [4.5](../4.%20manual-review/4C/4.5%20economic%20game-theoretic%20review.md), [4.17](../4.%20manual-review/4C/4.17%20oracle%20manipulation%20review.md), [4.18](../4.%20manual-review/4C/4.18%20signature%20and%20replay%20review.md), [4.19](../4.%20manual-review/4C/4.19%20cryptographic%20primitives%20review.md), [4.20](../4.%20manual-review/4C/4.20%20account%20abstraction%20and%20delegation%20review.md), [4.21](../4.%20manual-review/4C/4.21%20reward%20and%20emissions%20accounting%20review.md), [4.22](../4.%20manual-review/4C/4.22%20randomness%20and%20vrf%20review.md), [4.23](../4.%20manual-review/4C/4.23%20liquidation%20and%20bad-debt%20review.md), [4.24](../4.%20manual-review/4C/4.24%20perpetuals%20and%20derivatives%20review.md), [4.25](../4.%20manual-review/4C/4.25%20rwa%20and%20compliance%20review.md), [5.12](../5.%20dynamic-analysis/5C/5.12%20zk%20circuit%20analysis.md), [6.3](../6.%20exploit-development/6C/6.3%20incentive-to-exploit%20check.md).
 
@@ -442,6 +442,9 @@ Rule categories: `flash-loan`
 | 12.5 | Uniswap-v4 hook safety | A pool hook (`beforeSwap`/`afterSwap`/`beforeAddLiquidity`/…) runs attacker-influenced code inside the pool lifecycle: unauthenticated callbacks (no `onlyPoolManager`), unsettled flash-accounting deltas left open when the lock closes, hook-permission bits that don't match the implemented callbacks, and hook reentrancy into the PoolManager | ✅ | `hook-scan` (`univ4-hook.md`) — callback auth, unsettled deltas, permission-bit mismatch, hook reentrancy |
 | 12.6 | AMM fee-growth accounting | Concentrated-liquidity fee accounting relies on *intentional* wrapping subtraction (`feeGrowthInside = feeGrowthGlobal − feeGrowthBelow − feeGrowthAbove`); a fork that "fixes" the underflow with checked math, forgets to update `feeGrowthGlobal` / `tokensOwed` on a tick cross, or reads fees without settling first, corrupts fee accounting and lets a position over- or under-collect | ✅ | `defi-math` + `rounding-scan`; review `4.2 accounting`; boundary-fuzz (5B) |
 | 12.7 | Tick / liquidity-net math | A tick-crossing update applies the wrong sign to `liquidityNet`, violates tick spacing, leaves `sqrtPriceLimit` unenforced, or rounds `sqrtPrice`/`getAmount0/1Delta` in the pool's disfavor → mispriced swaps, stuck liquidity, or a drainable rounding edge | ✅ | `defi-math` + `rounding-scan`; review `4.2 accounting`; boundary-fuzz (5B) |
+| 12.8 | StableSwap invariant math | The Curve-style invariant `A·nⁿ·Σx + D = A·D·nⁿ + Dⁿ⁺¹/(nⁿ·Πx)` is solved for `D` / `y` by Newton iteration: a fork that lowers the iteration count or convergence epsilon, rounds `D`/`y` toward the caller, mishandles the imbalance fee, or lets the amplification `A` be ramped inside the swap tx → a mispriced swap or a drainable rounding edge. `get_virtual_price` read as an oracle is separately manipulable by imbalancing or donating to the pool (cross-ref 4.8, 1.4) | ✅ | `defi-math` + `rounding-scan`; review `4.26 AMM invariant / pool-math`; boundary-fuzz (5B) |
+| 12.9 | Weighted / stable-pool math (Balancer) | Weighted-pool `_calcOutGivenIn` / `_calcInGivenOut` rely on `pow`/`log` fixed-point approximations valid only inside bounded ratios (`MAX_IN_RATIO` / `MAX_OUT_RATIO`, Σweights = 1); a wrong weight normalization, an unbounded swap ratio, mis-scaled token decimals, or reading `getRate()` / BPT price mid-join/exit (the 2023 Balancer read-only-reentrancy class) → mispricing or a stale-rate read a composing protocol consumes | ✅ | `defi-math` + `rounding-scan`; review `4.26` (cross-ref read-only reentrancy 1.4) |
+| 12.10 | Solidly `x³y+y³x=k` stable curve | The Solidly / Velodrome / Aerodrome stable invariant `k = x³y + y³x` uses a Newton `_get_y` that can fail to converge or round adversely for very imbalanced or high-decimal pairs; a fork that crosses the stable and volatile (`xy=k`) branches, mis-scales `decimals`, or skims fees against the wrong `k` → mispriced swaps or leaked reserves. The reserve-ratio TWAP (`current` / `quote`) is separately manipulable as an oracle | ✅ | `defi-math` + `rounding-scan`; review `4.26`; boundary-fuzz (5B) |
 
 ### Detection Approach for Gaps
 
@@ -450,6 +453,8 @@ Rule categories: `flash-loan`
 **12.4 — Flash loan fee accounting:** Trace the flash loan callback flow: verify that `amount + fee` is collected on repayment and that the fee is properly accounted in protocol reserves. Detect `flashFee` override that returns 0.
 
 **12.5 — Uniswap-v4 hook safety:** `hook-scan` checks that hook callbacks gate on `msg.sender == poolManager`, that every taken delta is settled before the lock closes, that the hook address's permission bits match the callbacks it implements, and that hooks don't re-enter the PoolManager mid-lock.
+
+**12.8–12.10 — Non-constant-product AMM math:** `defi-math` / `rounding-scan` surface the fixed-point and rounding sites; the invariant semantics are auditor- and fuzz-driven in the `4.26` AMM-invariant lane and Phase 5B. Diff the pool math against the canonical upstream (Curve `StableSwap`, Balancer `WeightedMath`, Solidly `Pair`) with fork-delta (1.3.5), then boundary-fuzz the Newton solvers for convergence and rounding direction across imbalanced reserves, extreme amplification / weights, high-decimal and low-decimal token pairs, and single-sided joins/exits. Confirm any `get_virtual_price` / `getRate` / reserve-ratio value used as a price is not cheaply manipulable within a block (cross-ref 4.1, 4.8).
 
 ---
 
