@@ -1787,6 +1787,27 @@ def _render_gas_dos(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_incentive_sim(d: dict) -> str:
+    strategies = d.get("strategies", [])
+    parts: list[str] = [_h1("Incentive / Agent-Strategy Simulation (5D)")]
+    parts.append(
+        f"**Status:** {d.get('status', 'planned')} | "
+        f"**Protocol:** {d.get('protocolType', 'unknown')} | "
+        f"**Templates evaluated:** {d.get('templatesEvaluated', 0)} | "
+        f"**Strategies surfaced:** {len(strategies)}"
+    )
+    if strategies:
+        parts.append(_h2(f"Candidate class-22 strategies ({len(strategies)})"))
+        parts.append(_table(
+            ["Bug class", "Strategy", "Actor", "Honest", "Adversarial", "Gain"],
+            [[s.get("bugClass", ""), s.get("title", ""), s.get("actor", ""),
+              str(s.get("honestPayoff", "")), str(s.get("adversarialPayoff", "")),
+              str(s.get("profitDelta", ""))] for s in strategies],
+        ))
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
 def _render_fork_testing(d: dict) -> str:
     parts: list[str] = [_h1("Fork Testing")]
     scenarios = d.get("scenarios", [])
@@ -2831,6 +2852,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "test-results.json": _render_test_results,
     "mutation-results.json": _render_mutation_results,
     "gas-dos.json": _render_gas_dos,
+    "incentive-simulation.json": _render_incentive_sim,
     "fork-testing.json": _render_fork_testing,
     # Phase 6
     "exploit-prep.json": _render_exploit_prep,

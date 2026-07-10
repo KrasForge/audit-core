@@ -46,6 +46,7 @@ class TestRegistry:
             "business-logic-review.json",
             "test-prep.json", "test-workspace.json", "test-results.json",
             "mutation-results.json", "gas-dos.json", "fork-testing.json",
+            "incentive-simulation.json",
             "exploit-prep.json", "exploit-validation.json", "validated-findings.json",
             "economic-modeling.json", "exploit-chains.json",
             "severity-prep.json", "severity-calibration.json", "triaged-findings.json",

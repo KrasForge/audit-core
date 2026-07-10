@@ -3189,6 +3189,46 @@ async def gas_dos_test(
 
 
 @mcp.tool()
+async def incentive_sim(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 5D — incentive / agent-strategy simulation (bug class 22).
+
+    The offline analogue of the 4.5 economic tooling, and the only Phase-5 tier
+    that reaches class 22 (where the violation is a profit, not an assertion).
+    Searches the templated class-22 strategies (first-mover exit, reflexive
+    collateral, cost-of-corruption, reward gaming, unsustainable tokenomics)
+    against the target's fingerprint and threat model, and surfaces any where an
+    actor's best response beats the honest baseline. Surfaces candidates for the
+    4.5 review lane; does not prove severity. Writes
+    p5_dynamic_analysis/incentive-simulation.json and folds candidates into
+    test-results.json.
+    """
+    from audit_core.phases.p5_dynamic_analysis.incentive_simulation import (
+        fold_into_test_results,
+        run_incentive_simulation,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p5 = o / "p5_dynamic_analysis"
+    result = run_incentive_simulation(
+        r,
+        fingerprint=_upstream(o, "p1_fingerprinting", "fingerprint.json") or None,
+        actors=_upstream(o, "p1_fingerprinting", "actors.json") or None,
+        value_flow=_upstream(o, "p1_fingerprinting", "value-flow.json") or None,
+        invariants=_upstream(o, "p2_threat_modeling", "invariants.json") or None,
+        threat_model=_upstream(o, "p2_threat_modeling", "threat-model.json") or None,
+        output_dir=o,
+    )
+    await _write_and_return(p5 / "incentive-simulation.json", result, ctx)
+    existing_tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
+    tr = fold_into_test_results(existing_tr or None, result)
+    return await _write_and_return(p5 / "test-results.json", tr, ctx)
+
+
+@mcp.tool()
 async def fork_test(
     repo: str,
     output_dir: str | None = None,
@@ -3914,6 +3954,7 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "test-results.json": ("p5_dynamic_analysis", "Test results: run outcomes, violations, coverage"),
     "mutation-results.json": ("p5_dynamic_analysis", "Mutation testing: plan, survivors, score"),
     "gas-dos.json": ("p5_dynamic_analysis", "Gas/DoS testing: hotspots, gas curves, thresholds"),
+    "incentive-simulation.json": ("p5_dynamic_analysis", "Incentive / agent-strategy simulation (class 22): surfaced strategies"),
     "fork-testing.json": ("p5_dynamic_analysis", "Fork testing: bound addresses, scenarios, harness"),
     "exploit-prep.json": ("p6_exploit_development", "Exploit prep: candidates with economics"),
     "exploit-chains.json": ("p6_exploit_development", "Chained exploits: ranked multi-step attack chains"),

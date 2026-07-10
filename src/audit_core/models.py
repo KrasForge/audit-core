@@ -2392,6 +2392,43 @@ class GasDosResults:
         return asdict(self)
 
 
+# ── Phase 5D — Incentive / Agent-Strategy Simulation ─────────────────────
+
+
+@dataclass
+class ActionStep:
+    actor: str = ""
+    action: str = ""
+    note: str = ""
+
+
+@dataclass
+class IncentiveStrategy:
+    id: str = ""                     # template id, e.g. "first-mover-exit"
+    bugClass: str = ""               # class-22 row evidenced, e.g. "22.4"
+    title: str = ""
+    actor: str = ""
+    trace: list[ActionStep] = field(default_factory=list)
+    honestPayoff: float = 0.0
+    adversarialPayoff: float = 0.0
+    profitDelta: float = 0.0
+    honestIsDominant: bool = True
+    rationale: str = ""
+    confidence: str = "candidate"    # surfaced for 4.5 confirmation, not proven
+
+
+@dataclass
+class IncentiveSimResults:
+    status: str = "planned"          # planned | run
+    protocolType: str = ""
+    templatesEvaluated: int = 0
+    strategies: list[IncentiveStrategy] = field(default_factory=list)
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
 # ── Phase 5.2 — Fork Testing ─────────────────────────────────────────────
 
 
