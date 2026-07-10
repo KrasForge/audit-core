@@ -30,19 +30,19 @@ A single bug class can produce different impact categories depending on context.
 | Category | Total | Tracked | Gaps |
 |---|---|---|---|
 | 1. Reentrancy | 7 | 7 | 0 |
-| 2. Access Control | 11 | 10 | 1 |
+| 2. Access Control | 13 | 10 | 3 |
 | 3. Arithmetic & Precision | 10 | 10 | 0 |
 | 4. Oracle & Price Manipulation | 14 | 10 | 4 |
 | 5. MEV & Transaction Ordering | 6 | 6 | 0 |
 | 6. Token Standard Issues | 19 | 16 | 3 |
-| 7. Upgrade & Proxy | 10 | 10 | 0 |
+| 7. Upgrade & Proxy | 11 | 11 | 0 |
 | 8. Denial of Service / Griefing | 11 | 11 | 0 |
-| 9. Signature & Cryptography | 18 | 12 | 6 |
+| 9. Signature & Cryptography | 20 | 12 | 8 |
 | 10. Governance & Voting | 8 | 5 | 3 |
 | 11. Cross-Chain / Bridge | 18 | 15 | 3 |
 | 12. Flash Loan & Composability | 7 | 7 | 0 |
-| 13. EVM-Level / Low-Level | 10 | 9 | 1 |
-| 14. Logic Errors (Protocol-Specific) | 13 | 12 | 1 |
+| 13. EVM-Level / Low-Level | 12 | 11 | 1 |
+| 14. Logic Errors (Protocol-Specific) | 15 | 13 | 2 |
 | 15. Information Disclosure | 3 | 3 | 0 |
 | 16. ZK / Circuit Verifier | 8 | 3 | 5 |
 | 17. Account Abstraction (ERC-4337) | 9 | 8 | 1 |
@@ -54,9 +54,10 @@ A single bug class can produce different impact categories depending on context.
 | 23. Reward / Emissions Accounting | 7 | 7 | 0 |
 | 24. Liquidation & Bad Debt | 8 | 8 | 0 |
 | 25. Perpetuals & Derivatives | 7 | 7 | 0 |
-| **Total** | **234** | **195** | **39** |
+| 26. RWA / Permissioned Tokens | 5 | 5 | 0 |
+| **Total** | **248** | **204** | **44** |
 
-> Counts are the real bug-class rows in each class file; class 14 additionally carries one reserved placeholder (14.8) that is not counted. The 39 open gaps have no dedicated static detector and rely on the manual review / modeling lanes: ERC-2771 meta-tx (2.11), pull-oracle (4.11–4.14), emerging standards (6.17–6.19), Permit2 (9.10–9.12), EIP-712 encoding (9.13–9.15), ve-checkpoint (10.6–10.8), LayerZero-v2/CCIP (11.13–11.15), payable-multicall (13.7), PSM redemption (14.14), ZK/circuit (16.4–16.8), account-abstraction aggregator (17.5), and the whole economic / game-theoretic class (22.1–22.11 — incentive bugs are not statically decidable). The liquidation (24) and perpetuals (25) classes are tracked-via-lane (4.23 / 4.24), not detector-backed. Lanes: [4.5](../4.%20manual-review/4C/4.5%20economic%20game-theoretic%20review.md), [4.17](../4.%20manual-review/4C/4.17%20oracle%20manipulation%20review.md), [4.18](../4.%20manual-review/4C/4.18%20signature%20and%20replay%20review.md), [4.19](../4.%20manual-review/4C/4.19%20cryptographic%20primitives%20review.md), [4.20](../4.%20manual-review/4C/4.20%20account%20abstraction%20and%20delegation%20review.md), [4.21](../4.%20manual-review/4C/4.21%20reward%20and%20emissions%20accounting%20review.md), [4.22](../4.%20manual-review/4C/4.22%20randomness%20and%20vrf%20review.md), [4.23](../4.%20manual-review/4C/4.23%20liquidation%20and%20bad-debt%20review.md), [4.24](../4.%20manual-review/4C/4.24%20perpetuals%20and%20derivatives%20review.md), [5.12](../5.%20dynamic-analysis/5C/5.12%20zk%20circuit%20analysis.md), [6.3](../6.%20exploit-development/6C/6.3%20incentive-to-exploit%20check.md).
+> Counts are the real bug-class rows in each class file; class 14 additionally carries one reserved placeholder (14.8) that is not counted. The 44 open gaps have no dedicated static detector and rely on the manual review / modeling lanes: ERC-2771 + Safe modules (2.11–2.13), pull-oracle (4.11–4.14), emerging standards (6.17–6.19), Permit2 (9.10–9.12), EIP-712 encoding (9.13–9.15), P-256 / passkey (9.19–9.20), ve-checkpoint (10.6–10.8), LayerZero-v2/CCIP (11.13–11.15), payable-multicall (13.7), PSM + vault-strategy (14.14–14.15), ZK/circuit (16.4–16.8), account-abstraction aggregator (17.5), and the whole economic / game-theoretic class (22.1–22.11 — incentive bugs are not statically decidable). The liquidation (24), perpetuals (25), and RWA (26) classes are tracked-via-lane (4.23 / 4.24 / 4.25), not detector-backed. Lanes: [4.5](../4.%20manual-review/4C/4.5%20economic%20game-theoretic%20review.md), [4.17](../4.%20manual-review/4C/4.17%20oracle%20manipulation%20review.md), [4.18](../4.%20manual-review/4C/4.18%20signature%20and%20replay%20review.md), [4.19](../4.%20manual-review/4C/4.19%20cryptographic%20primitives%20review.md), [4.20](../4.%20manual-review/4C/4.20%20account%20abstraction%20and%20delegation%20review.md), [4.21](../4.%20manual-review/4C/4.21%20reward%20and%20emissions%20accounting%20review.md), [4.22](../4.%20manual-review/4C/4.22%20randomness%20and%20vrf%20review.md), [4.23](../4.%20manual-review/4C/4.23%20liquidation%20and%20bad-debt%20review.md), [4.24](../4.%20manual-review/4C/4.24%20perpetuals%20and%20derivatives%20review.md), [4.25](../4.%20manual-review/4C/4.25%20rwa%20and%20compliance%20review.md), [5.12](../5.%20dynamic-analysis/5C/5.12%20zk%20circuit%20analysis.md), [6.3](../6.%20exploit-development/6C/6.3%20incentive-to-exploit%20check.md).
 
 Legend:
 - ✅ Tracked — the pipeline has an explicit detector, classification, pattern-match, **or a structured review / assumption lane** for this bug class
@@ -101,6 +102,8 @@ Canonical bug class IDs: `access-control-bypass`, `upgrade-safety`
 | 2.9 | Two-step ownership / renounce-to-zero | Single-step `transferOwnership` hands control to a wrong/zero address with no accept step; `renounceOwnership` sets the owner to `address(0)`, permanently bricking every `onlyOwner` path | ✅ | Control-plane scan (1.2.2) flags single-step transfer and `renounceOwnership` exposure; review `4.3 authorization review` |
 | 2.10 | Missing input validation (zero-address / bounds) | A privileged setter or user-facing input accepts a zero address or an out-of-range value with no check → a critical address set to zero, bricking, or an unbounded parameter | ✅ | `validation-scan` (`input-validation.md`) |
 | 2.11 | Trusted-forwarder / ERC-2771 context spoofing | `_msgSender()` reads the last 20 bytes of calldata that a trusted forwarder appends; if the forwarder is over-trusted, attacker-controllable, or the is-trusted-forwarder gate is wrong, a caller spoofs an arbitrary `from`. Mixing the ERC-2771 sender with a raw `msg.sender` check, or mishandling `_msgData()` length, opens the same hole | ❌ | Manual — review `4.3 authorization review` |
+| 2.12 | Safe module over-privilege / unguarded install | A Safe module with `execTransactionFromModule` moves funds bypassing the owner threshold; `enableModule` reachable by a low-privilege path, an over-scoped module (e.g. Zodiac Roles mis-configured), or a module left enabled after its purpose ends → a standing bypass of the multisig | ❌ | Manual — review `4.3 authorization review` |
+| 2.13 | Transaction-guard bypass / brick | A Safe `guard` that checks the outer `execTransaction` but not inner calls of a delegatecall batch (guard bypass), or a malicious/buggy guard that reverts every transaction and permanently bricks the Safe (no removal path) | ❌ | Manual — review `4.3 authorization review` |
 
 ### Detection Approach for Gaps
 
@@ -261,6 +264,7 @@ Rule categories: `evm-edge`
 | 7.8 | `delegatecall` to self-destructible target | Target calls `selfdestruct` → proxy bricked (pre-Dencun) or state-reset (post-Dencun) | ✅ | `metamorphic-deploy` |
 | 7.9 | Implementation left initializable (missing `_disableInitializers`) | An upgradeable contract's constructor omits `_disableInitializers()`, so the logic contract itself is initializable by anyone; on UUPS the attacker then `upgradeToAndCall`s into a malicious / `selfdestruct` implementation | ✅ | `proxy-scan` (`proxy-safety.md`); review `4.7 upgradeability review`; Slither `unprotected-upgrade` |
 | 7.10 | Missing storage `__gap` in upgradeable base | An inherited upgradeable base reserves no trailing `uint256[…] __gap`; appending state to the base in a later version shifts every child contract's storage slots → layout corruption on upgrade | ✅ | Storage-layout viz (1.7.2); review `4.7 upgradeability review` |
+| 7.11 | ERC-7201 namespaced-storage misuse | The modern `erc7201:` namespaced-storage layout used with the wrong or duplicated namespace string, a namespace collision between two modules / facets, or an `erc7201:` struct mixed with sequential (non-namespaced) state → the computed storage slot overlaps another's on upgrade. Replaces `__gap` (7.10) and fails differently — a hash mismatch, not a shifted slot | ✅ | Storage-layout viz (1.7.2); review `4.7 upgradeability review` |
 
 ### Detection Approach for Gaps
 
@@ -330,6 +334,8 @@ Rule categories: `signature`
 | 9.16 | VRF fulfiller not gated | `rawFulfillRandomWords` / `fulfillRandomWords` isn't restricted to the VRF coordinator, or the returned `requestId` isn't matched to a live request → an attacker forges the randomness callback | ✅ | Review `4.22 randomness and vrf review`; `access-scan` (caller gate) |
 | 9.17 | VRF request→fulfill async-gap | State the outcome depends on (entrants, stake, price, balances) can change between the request and the callback, or the winning value is derivable at request time → the "random" result is influenced or predicted | ✅ | Review `4.22 randomness and vrf review` |
 | 9.18 | VRF re-request / re-roll & funding grief | An unfavourable fulfilment can be discarded and re-requested (no one-request-per-round commitment), or subscription/LINK funding can be starved to stall fulfilment and freeze the dependent flow | ✅ | Review `4.22 randomness and vrf review` |
+| 9.19 | P-256 / secp256r1 signature validation | Passkey / WebAuthn wallets verify on the secp256**r1** curve, not `ecrecover`'s secp256k1: a RIP-7212 precompile-vs-Solidity-fallback divergence, missing low-s / malleability handling on the r1 curve, an unvalidated public key (not-on-curve / point at infinity), or a fallback verifier that silently accepts an invalid signature | ❌ | Manual — review `4.19 cryptographic primitives` / `4.18` |
+| 9.20 | WebAuthn / passkey assertion verification | The `authenticatorData` / `clientDataJSON` fields aren't fully bound — challenge, origin, type (`webauthn.get`), and RP-ID hash — so a signed assertion is replayed or cross-bound to another action/origin; or the passkey public key is rotatable without invalidating outstanding sessions | ❌ | Manual — review `4.19 cryptographic primitives` / `4.18` |
 
 ### Detection Approach for Gaps
 
@@ -457,6 +463,8 @@ Rule categories: `evm-edge`
 | 13.8 | Uninitialized storage pointer | A struct-typed `storage` local declared with no initializer aliases slot 0, so writes through it corrupt whatever lives at the start of storage | ✅ | `storage-scan` (`storage-safety.md`) |
 | 13.9 | `delete` on a mapping is a no-op | `delete someMapping` (or `delete struct` containing a mapping) silently leaves every entry in place — the "reset" never happens | ✅ | `storage-scan` (`storage-safety.md`) |
 | 13.10 | `gasleft()`-gated control flow | A branch or require gated on a `gasleft()` reading is caller-controlled — the caller sets the supplied gas precisely, so the guarded path is attacker-selectable (interacts with the 63/64 forwarding rule) | ✅ | `gasparam-scan` (`gas-parameter-safety.md`) |
+| 13.11 | Assembly memory-safety violation | An inline `assembly` block writes past the free memory pointer, overlaps already-allocated memory, or is wrongly annotated `assembly ("memory-safe")` — so the `viaIR` optimizer's memory assumptions break and produce silent corruption that only appears under optimization | ✅ | `storage-scan` (`storage-safety.md`); `encoding-scan` |
+| 13.12 | Unbounded returndata / calldata copy in assembly | `returndatacopy` / `calldatacopy` with an attacker-controlled size copied into memory → out-of-gas or memory corruption (the low-level form of the return-bomb 8.3) | ✅ | `storage-scan`; `encoding-scan`; cross-ref 8.3 |
 
 ### Detection Approach for Gaps
 
@@ -490,6 +498,8 @@ These are harder to detect statically because they depend on protocol-specific i
 | 14.12 | Sliding-window rate-limit boundary bypass | Rate-limit counter hard-reset to zero at window boundary — attacker extracts ~2x limit around reset | ✅ | `bridge` rule category; Slither `audit-core-sliding-window-rate-limit` |
 | 14.13 | Vesting / streaming release math | A cliff not enforced, linear/stream release rounding, over-claim past `end`, or a revocation that leaves `claimable > allocated` (Sablier stream, Merkle vester, escrow) → a claimant draws more or sooner than the schedule allows | ✅ | `build_logic_risks` (state/transition); review `4.6 lifecycle state review` + `4.2 accounting` |
 | 14.14 | PSM / redemption-module accounting | A peg-stability / redemption module with asymmetric mint↔redeem fees, redemption honored at par during a depeg, or a redemption path that bypasses the intended cap/queue → arbitrage drains the reserve or the last redeemer is left short | ❌ | Manual — accounting `4.2` + economic `4.5` (cross-ref 14.6, 22.4/22.5) |
+| 14.15 | Strategy report / loss accounting | A vault `report()` books profit/loss wrong — unrealized gains counted as realized, a loss not socialized into the share price, or a strategy migration that mis-transfers `totalDebt` / double-counts assets → share price diverges from real backing (Yearn-v3-style multi-strategy vaults) | ❌ | Manual — accounting `4.2` (cross-ref class 3 ERC-4626, class 23) |
+| 14.16 | Profit-unlock / drip manipulation | Profit is unlocked linearly via locked shares to stop deposit-sandwiching, but the unlock-rate / locked-shares accounting is manipulable — a deposit right before a `report` captures already-earned profit, or the lock never releases and strands value | ✅ | `accumulation` category; review `4.21 reward and emissions accounting review` |
 
 ### Detection Approach for Gaps
 
@@ -792,6 +802,39 @@ funding as a reward-debt accumulator (settle-before-mutate, index-before-read, s
 convention), confirm which feed marks vs indexes and that the mark can't be cheaply
 manipulated, and seed the perp-solvency invariant (`oiLong + oiShort <= maxOI`; vault
 balance ≥ trader collateral + insurance fund) to surface PnL and fund-drain paths.
+
+---
+
+## 26. RWA / Permissioned Tokens
+
+Canonical bug class IDs: `rwa-compliance`, `permissioned-token`
+
+Tokenized real-world-asset / permissioned-token protocols (ERC-3643 / T-REX,
+ERC-1400/1404, on-chain identity registries) invert DeFi's free-transfer assumption:
+a transfer settles only if the compliance layer allows it, an agent can freeze or seize
+a balance, and holding is gated by an identity registry. That creates bugs inside the
+token (the compliance path is bypassable or brickable) and at every protocol that lists
+one (it assumes free transferability and breaks). Backed by the Phase-4.25 RWA /
+compliance review lane and the `token` category; the revert-on-transfer behaviour is the
+by-design cousin of the blocklist / pausable rows (6.7–6.8).
+
+| # | Bug Class | Description | Status | Pipeline Reference |
+|---|---|---|---|---|
+| 26.1 | Compliance-gated transfer revert | A permissioned token reverts `transfer` when the recipient isn't verified or is frozen; a protocol that holds / escrows / routes the token and assumes success bricks (funds stuck, liquidation blocked) — the by-design, protocol-wide version of blocklist (6.8) | ✅ | Review `4.25 rwa and compliance review`; `token` category (cross-ref 6.7–6.8) |
+| 26.2 | Forced transfer / clawback | An agent can move tokens from any holder (`forcedTransfer`), so a protocol-held balance can be seized out from under it, or internal accounting diverges from the real token balance | ✅ | Review `4.25`; `token` category |
+| 26.3 | Freeze / address recovery | An agent freezes an address or recovers a lost wallet to a new one; escrowed/staked funds become unmovable, or `recoveryAddress` re-issues balance and double-counts against internal shares | ✅ | Review `4.25` |
+| 26.4 | Identity registry / issuer trust | The identity/claim registry or its trusted issuers are unbounded or weakly controlled → a revoked identity still transacts, or a rogue issuer whitelists an attacker to receive restricted assets | ✅ | Review `4.25` |
+| 26.5 | Compliance-module bypass / ordering | Modular rules (max-holders, country restriction, lock-up, max-balance) bypassable via a path that skips `canTransfer`, or `mint`/`burn`/`transferFrom`/batch not gated by the same checks as `transfer` | ✅ | Review `4.25` |
+
+### Detection Approach for Gaps
+
+No open detection gaps — every row rides the 4.25 review lane, with the `token`
+category surfacing the revert-on-transfer surface. The highest-frequency finding is the
+*integration* hazard (26.1): a protocol that lists a permissioned token and assumes a
+transfer never reverts. Treat it like a protocol-wide blocklist (6.8). Confirm every
+balance-moving entry point routes through `canTransfer`, enumerate the agent's
+force/freeze/recover powers against protocol-held balances, and bound the identity
+registry's trusted issuers.
 
 ---
 

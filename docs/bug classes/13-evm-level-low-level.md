@@ -16,6 +16,8 @@ Rule categories: `evm-edge`
 | 13.8 | Uninitialized storage pointer | A struct-typed `storage` local declared with no initializer aliases slot 0, so writes through it corrupt whatever lives at the start of storage | ✅ | `storage-scan` (`storage-safety.md`) |
 | 13.9 | `delete` on a mapping is a no-op | `delete someMapping` (or `delete struct` containing a mapping) silently leaves every entry in place — the "reset" never happens | ✅ | `storage-scan` (`storage-safety.md`) |
 | 13.10 | `gasleft()`-gated control flow | A branch or require gated on a `gasleft()` reading is caller-controlled — the caller sets the supplied gas precisely, so the guarded path is attacker-selectable (interacts with the 63/64 forwarding rule) | ✅ | `gasparam-scan` (`gas-parameter-safety.md`) |
+| 13.11 | Assembly memory-safety violation | An inline `assembly` block writes past the free memory pointer, overlaps already-allocated memory, or is wrongly annotated `assembly ("memory-safe")` — so the `viaIR` optimizer's memory assumptions break and produce silent corruption that only appears under optimization | ✅ | `storage-scan` (`storage-safety.md`) — storage & memory-safety hazards; `encoding-scan` |
+| 13.12 | Unbounded returndata / calldata copy in assembly | `returndatacopy` / `calldatacopy` with an attacker-controlled size copied into memory → out-of-gas or memory corruption (the low-level form of the return-bomb 8.3) | ✅ | `storage-scan`; `encoding-scan`; cross-ref 8.3 |
 
 ## Detection Approach for Gaps
 
@@ -32,3 +34,5 @@ Rule categories: `evm-edge`
 **13.9 — `delete` on a mapping:** `storage-scan` flags `delete` applied to a mapping (or a struct containing one) — it is a silent no-op, so a "clear positions" / "reset" routine leaves every entry live. Enumerate and delete keys explicitly.
 
 **13.10 — `gasleft()`-gated control flow:** `gasparam-scan` flags a `gasleft()` reading used in a comparison that gates control flow. The caller controls the gas supplied, so the branch is attacker-selectable; combined with the 63/64 forwarding rule this is exploitable for griefing or logic bypass.
+
+**13.11–13.12 — Assembly memory safety:** `storage-scan` / `encoding-scan` surface inline-assembly memory hazards. Confirm any `assembly ("memory-safe")` annotation is actually true — the block must only touch scratch space (`0x00`–`0x3f`), memory it allocated by advancing the free memory pointer (`0x40`), or the zero slot — because `viaIR` relies on it. Flag `returndatacopy` / `calldatacopy` / `mstore` with a length the caller controls and no bound, and free-memory-pointer arithmetic that can overlap live memory. These bugs are optimizer-sensitive, so exercise them under `--via-ir` in Phase 5.
