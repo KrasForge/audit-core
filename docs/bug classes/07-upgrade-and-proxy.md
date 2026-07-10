@@ -16,6 +16,7 @@ Rule categories: `evm-edge`
 | 7.8 | `delegatecall` to self-destructible target | Target calls `selfdestruct` → proxy bricked (pre-Dencun) or state-reset (post-Dencun) | ✅ | `metamorphic-deploy` |
 | 7.9 | Implementation left initializable (missing `_disableInitializers`) | An upgradeable contract's constructor omits `_disableInitializers()`, so the logic contract itself is initializable by anyone; on UUPS the attacker then `upgradeToAndCall`s into a malicious / `selfdestruct` implementation | ✅ | `proxy-scan` (`proxy-safety.md`); review `4.7 upgradeability review`; Slither `unprotected-upgrade` |
 | 7.10 | Missing storage `__gap` in upgradeable base | An inherited upgradeable base reserves no trailing `uint256[…] __gap`; appending state to the base in a later version shifts every child contract's storage slots → layout corruption on upgrade | ✅ | Storage-layout viz (1.7.2); review `4.7 upgradeability review` |
+| 7.11 | ERC-7201 namespaced-storage misuse | The modern `erc7201:` namespaced-storage layout used with the wrong or duplicated namespace string, a namespace collision between two modules / facets, or an `erc7201:` struct mixed with sequential (non-namespaced) state → the computed storage slot overlaps another's on upgrade. The namespaced pattern replaces `__gap` (7.10) and fails differently — a hash mismatch, not a shifted slot | ✅ | Storage-layout viz (1.7.2); review `4.7 upgradeability review` |
 
 ## Detection Approach for Gaps
 
@@ -28,3 +29,5 @@ Rule categories: `evm-edge`
 **7.9 — Missing `_disableInitializers`:** Flag `Initializable` / UUPS contracts whose constructor does not call `_disableInitializers()`. The implementation stays initializable; an attacker initializes it directly, and on UUPS the `_authorizeUpgrade` path then lets them brick or hijack every proxy pointing at it.
 
 **7.10 — Missing storage `__gap`:** Flag upgradeable base contracts (inherited by others) that declare state but reserve no trailing `uint256[N] __gap`. Without the gap, any state appended to the base in a later version overlaps the child's slots — silent storage corruption on upgrade.
+
+**7.11 — ERC-7201 namespaced storage:** For contracts using the namespaced pattern (`@custom:storage-location erc7201:<id>`), confirm each namespace id is unique across the whole inheritance/facet set, that the `keccak256` slot derivation matches the annotation, and that no `erc7201:` struct coexists with sequential state in the same contract. The storage-layout viz (1.7.2) surfaces the computed base slots; the 4.7 lane confirms the namespace strings are distinct and stable across versions.
