@@ -545,7 +545,7 @@ def configure_fuzz_campaigns(
     fuzz_targets: list[str] = []
     for item in (findings or {}).get("items") or (findings or {}).get("findings") or []:
         if isinstance(item, dict) and item.get("needsFuzz"):
-            loc = item.get("location") or item.get("contract") or ""
+            loc = item.get("file") or item.get("location") or item.get("contract") or ""
             if loc and loc not in targets:
                 fuzz_targets.append(loc)
     if fuzz_targets:

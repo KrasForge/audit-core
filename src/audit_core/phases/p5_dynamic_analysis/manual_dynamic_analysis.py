@@ -489,10 +489,11 @@ def update_findings_with_violations(
 ) -> dict:
     """Promote violations to finding entries in findings.json.
 
-    Appends new entries to ``findings["items"]`` with a ``"dynamic"``
-    source tag.  Deduplicates by property name.
+    Appends new entries to ``findings["findings"]`` (the real top-level list
+    key; ``ManualFindings`` has no ``items``) with a ``"dynamic"`` source
+    tag.  Deduplicates by property name.
     """
-    items = findings.get("items") or []
+    items = findings.get("findings") or []
     existing = {
         (it.get("property", "") or it.get("title", "")).strip().lower()
         for it in items
@@ -514,7 +515,7 @@ def update_findings_with_violations(
             "counterexample": v.counterexample,
         })
 
-    findings["items"] = items
+    findings["findings"] = items
     return findings
 
 
@@ -525,9 +526,10 @@ def update_untested_invariants(
 ) -> dict:
     """Remove tested invariants, append newly proven properties.
 
-    ``untested`` is the deserialized ``untested-invariants.json``.
+    ``untested`` is the deserialized ``untested-invariants.json`` (its
+    top-level list key is ``invariants``, not ``items``).
     """
-    items = untested.get("items") or []
+    items = untested.get("invariants") or []
     tested_lower = {p.strip().lower() for p in tested_properties}
 
     # Remove invariants that were tested
@@ -545,7 +547,7 @@ def update_untested_invariants(
             "status": "proven",
         })
 
-    untested["items"] = remaining
+    untested["invariants"] = remaining
     return untested
 
 
