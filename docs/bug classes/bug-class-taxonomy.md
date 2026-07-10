@@ -56,9 +56,10 @@ A single bug class can produce different impact categories depending on context.
 | 25. Perpetuals & Derivatives | 7 | 7 | 0 |
 | 26. RWA / Permissioned Tokens | 5 | 5 | 0 |
 | 27. NFT Marketplace / Order Settlement | 6 | 6 | 0 |
-| **Total** | **273** | **227** | **46** |
+| 28. Auction & Mechanism Settlement | 6 | 6 | 0 |
+| **Total** | **279** | **233** | **46** |
 
-> Counts are the real bug-class rows in each class file; class 14 additionally carries one reserved placeholder (14.8) that is not counted. The 46 open gaps have no dedicated static detector and rely on the manual review / modeling lanes: ERC-2771 + Safe modules (2.11–2.13), pull-oracle (4.11–4.14), emerging standards (6.17–6.19), Permit2 (9.10–9.12), EIP-712 encoding (9.13–9.15), P-256 / passkey (9.19–9.20), BLS12-381 (9.26–9.27), ve-checkpoint (10.6–10.8), LayerZero-v2/CCIP (11.13–11.15), payable-multicall (13.7), PSM + vault-strategy (14.14–14.15), ZK/circuit (16.4–16.8), account-abstraction aggregator (17.5), and the whole economic / game-theoretic class (22.1–22.11 — incentive bugs are not statically decidable). The liquidation (24), perpetuals (25), RWA (26), and NFT-marketplace (27) classes are tracked-via-lane (4.23 / 4.24 / 4.25 / 4.27), not detector-backed. Lanes: [4.5](../4.%20manual-review/4C/4.5%20economic%20game-theoretic%20review.md), [4.17](../4.%20manual-review/4C/4.17%20oracle%20manipulation%20review.md), [4.18](../4.%20manual-review/4C/4.18%20signature%20and%20replay%20review.md), [4.19](../4.%20manual-review/4C/4.19%20cryptographic%20primitives%20review.md), [4.20](../4.%20manual-review/4C/4.20%20account%20abstraction%20and%20delegation%20review.md), [4.21](../4.%20manual-review/4C/4.21%20reward%20and%20emissions%20accounting%20review.md), [4.22](../4.%20manual-review/4C/4.22%20randomness%20and%20vrf%20review.md), [4.23](../4.%20manual-review/4C/4.23%20liquidation%20and%20bad-debt%20review.md), [4.24](../4.%20manual-review/4C/4.24%20perpetuals%20and%20derivatives%20review.md), [4.25](../4.%20manual-review/4C/4.25%20rwa%20and%20compliance%20review.md), [4.26](../4.%20manual-review/4C/4.26%20amm%20invariant%20and%20pool-math%20review.md), [4.27](../4.%20manual-review/4C/4.27%20nft%20marketplace%20and%20order-settlement%20review.md), [5.12](../5.%20dynamic-analysis/5C/5.12%20zk%20circuit%20analysis.md), [6.3](../6.%20exploit-development/6C/6.3%20incentive-to-exploit%20check.md).
+> Counts are the real bug-class rows in each class file; class 14 additionally carries one reserved placeholder (14.8) that is not counted. The 46 open gaps have no dedicated static detector and rely on the manual review / modeling lanes: ERC-2771 + Safe modules (2.11–2.13), pull-oracle (4.11–4.14), emerging standards (6.17–6.19), Permit2 (9.10–9.12), EIP-712 encoding (9.13–9.15), P-256 / passkey (9.19–9.20), BLS12-381 (9.26–9.27), ve-checkpoint (10.6–10.8), LayerZero-v2/CCIP (11.13–11.15), payable-multicall (13.7), PSM + vault-strategy (14.14–14.15), ZK/circuit (16.4–16.8), account-abstraction aggregator (17.5), and the whole economic / game-theoretic class (22.1–22.11 — incentive bugs are not statically decidable). The liquidation (24), perpetuals (25), RWA (26), NFT-marketplace (27), and auction (28) classes are tracked-via-lane (4.23 / 4.24 / 4.25 / 4.27 / 4.28), not detector-backed. Lanes: [4.5](../4.%20manual-review/4C/4.5%20economic%20game-theoretic%20review.md), [4.17](../4.%20manual-review/4C/4.17%20oracle%20manipulation%20review.md), [4.18](../4.%20manual-review/4C/4.18%20signature%20and%20replay%20review.md), [4.19](../4.%20manual-review/4C/4.19%20cryptographic%20primitives%20review.md), [4.20](../4.%20manual-review/4C/4.20%20account%20abstraction%20and%20delegation%20review.md), [4.21](../4.%20manual-review/4C/4.21%20reward%20and%20emissions%20accounting%20review.md), [4.22](../4.%20manual-review/4C/4.22%20randomness%20and%20vrf%20review.md), [4.23](../4.%20manual-review/4C/4.23%20liquidation%20and%20bad-debt%20review.md), [4.24](../4.%20manual-review/4C/4.24%20perpetuals%20and%20derivatives%20review.md), [4.25](../4.%20manual-review/4C/4.25%20rwa%20and%20compliance%20review.md), [4.26](../4.%20manual-review/4C/4.26%20amm%20invariant%20and%20pool-math%20review.md), [4.27](../4.%20manual-review/4C/4.27%20nft%20marketplace%20and%20order-settlement%20review.md), [4.28](../4.%20manual-review/4C/4.28%20auction%20and%20mechanism-settlement%20review.md), [5.12](../5.%20dynamic-analysis/5C/5.12%20zk%20circuit%20analysis.md), [6.3](../6.%20exploit-development/6C/6.3%20incentive-to-exploit%20check.md).
 
 Legend:
 - ✅ Tracked — the pipeline has an explicit detector, classification, pattern-match, **or a structured review / assumption lane** for this bug class
@@ -895,6 +896,56 @@ signed offer. Treat marketplace approvals (**27.3**) as standing powers — enum
 what a stale `setApprovalForAll` or conduit channel can move. Sanitize or reject
 untrusted input in an on-chain `tokenURI` (**27.5**), and boundary-test lazy-mint
 ownership resolution across burns and cap edges (**27.6**).
+
+---
+
+## 28. Auction & Mechanism Settlement
+
+Canonical bug class IDs: `auction-settlement`, `mechanism-settlement`
+
+On-chain auctions and settlement mechanisms (Dutch, English, sealed-bid /
+commit-reveal, and batch / uniform-price) carry accounting and finalization bugs
+unique to them. This is the *code-correctness* class — the mechanism is specified and
+the code implements it wrong — distinct from the auction / mechanism *gaming* row
+(22.9, an incentive failure), mirroring how liquidation (24) and perps (25) split code
+correctness from the economic class (22). Backed by the Phase-4.28 auction /
+mechanism-settlement review lane and the `accounting` / `rounding-scan` categories.
+
+| # | Bug Class | Description | Status | Pipeline Reference |
+|---|---|---|---|---|
+| 28.1 | Dutch-auction price-decay math | A descending-price auction computes the current price from a start / end price over an elapsed-time (or elapsed-block) ratio; wrong rounding, integer truncation, a decay that continues past `endTime`, or a `block.timestamp` step that lets a buyer snipe a stale price → the item clears above or below the intended curve (cross-ref Seaport ascending / descending amount math) | ✅ | Review `4.28`; `rounding-scan` (cross-ref 5.4) |
+| 28.2 | English-auction outbid & bond refund | An ascending auction refunds the previous top bid via a *push* transfer that can revert (a contract bidder or a blocklist token bricks the auction — use pull-over-push, cross-ref 8.2 / 6.8), doesn't return the outbid bond, or the minimum-increment check is bypassable → the auction stalls or a bid under-pays | ✅ | Review `4.28`; `dos-griefing` (cross-ref 8.2) |
+| 28.3 | Sealed-bid / commit-reveal settlement | A commit-reveal auction mis-handles unrevealed bids (deposit not slashed or wrongly refunded), depends on reveal order, or lets a bidder selectively withhold a losing reveal → the winner or clearing price is gamed, or an honest bidder's deposit is stuck (cross-ref 15.2 commit-reveal) | ✅ | Review `4.28` (cross-ref 15.2) |
+| 28.4 | Batch / uniform clearing-price | A batch auction computing a single uniform clearing price mis-sorts bids, mis-identifies the marginal clearing order or its partial fill, or mis-pro-rates an over-subscribed clearing tranche → wrong clearing price, over- or under-allocation, or leftover unsold reserve | ✅ | Review `4.28`; `accounting` (cross-ref class 3) |
+| 28.5 | Refund & proceeds accounting | Losing-bidder refunds, a winner's over-payment refund, and seller proceeds are mis-accounted — a losing bid can't be withdrawn, a refund is double-paid, or the contract over-collects and retains dust → funds stuck or leaked | ✅ | Review `4.28`; `accounting` (cross-ref 14.2) |
+| 28.6 | Anti-sniping extension & finalization | The soft-close / anti-sniping extension is mis-implemented (never triggers, or extends forever as a grief), a hard block-boundary end lets a last-block snipe, or `finalize` / `settle` is callable twice or before the end → double settlement or a manipulated close | ✅ | Review `4.28`; business-logic `4.15` (cross-ref 5.6) |
+
+### Detection Approach for Gaps
+
+No open detection gaps — every row rides the 4.28 review lane plus the `accounting`
+/ `rounding-scan` categories. This class is the *code-correctness* cousin of the
+auction / mechanism *gaming* row (22.9): here the intended mechanism is clear and the
+code implements it wrong.
+
+**28.1 — Decay math:** Re-derive the price-at-`t` formula and confirm rounding
+direction, the `t == 0` / `t >= duration` bounds, and that the price can't be sniped
+at a stale block timestamp.
+
+**28.2 / 28.5 — Refunds:** Every outbid / losing bidder must be repaid via pull, not a
+push that a reverting recipient can brick (8.2 / 6.8). Confirm refunds and seller
+proceeds reconcile exactly with what was bid (no double-refund, no retained dust).
+
+**28.3 — Commit-reveal:** Confirm unrevealed deposits are handled deterministically
+(slashed or refunded per spec), the outcome is independent of reveal order, and no
+bidder can selectively withhold a reveal to change the result (15.2).
+
+**28.4 — Clearing price:** Walk the sort, the marginal-order partial fill, and the
+pro-rata of an over-subscribed tranche; a uniform-price auction pays every winner the
+same clearing price and fully allocates the supply.
+
+**28.6 — Finalization:** Confirm the anti-sniping extension triggers exactly when
+intended and terminates, that a hard end can't be sniped in the last block (5.6), and
+that `finalize` / `settle` is idempotent and gated on the auction having ended.
 
 ---
 
