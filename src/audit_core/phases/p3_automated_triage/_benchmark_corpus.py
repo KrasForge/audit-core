@@ -244,7 +244,7 @@ contract C is UUPSUpgradeable {
 
     _c("clean_balance_sweep", """
 contract C {
-    function sweep(address payable to) external { to.transfer(address(this).balance); }
+    function sweep(address payable to) external onlyOwner { to.transfer(address(this).balance); }
 }
 """, "fixed-gas-stipend"),
 

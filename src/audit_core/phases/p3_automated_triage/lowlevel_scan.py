@@ -3,8 +3,15 @@
 Raw address calls carry two high-frequency bugs: a `.call` / `.delegatecall` /
 `.staticcall` / `.send` whose boolean success is discarded (a failed call is
 silently ignored), and a `.call` / `.staticcall` to a caller-controlled target
-(the contract can be made to call any address as itself). Source-level pass,
-folds into triage.
+(the contract can be made to call any address as itself).
+
+On top of that generic surface, the pass carries the two statically-detectable
+shapes of the aggregator / swap-router class (bug class 31): a router that makes
+an **arbitrary external call while holding standing approvals** — crafted
+calldata then moves a *third party's* approved balance (the recurring
+approval-drainer incident) — and a **permissionless balance sweep** that lets
+anyone drain funds another user left on the router. Source-level pass, folds into
+triage.
 """
 
 from __future__ import annotations
@@ -21,12 +28,46 @@ _CONSUMED_RE = re.compile(
 _LINE_COMMENT_RE = re.compile(r"//.*$")
 _IDENT_TAIL_RE = re.compile(r"(\w+)\s*$")
 
+# -- router / approval-exposure (class 31) -----------------------------------
+# The contract pulls funds it was approved for — it custodies third-party
+# allowances. Combined with an arbitrary external call, crafted calldata can move
+# a *different* user's approved balance (31.1 / 31.2).
+_APPROVAL_CUSTODY_RE = re.compile(
+    r"\.(?:safeTransferFrom|transferFrom)\s*\(|\bpermitTransferFrom\b"
+    r"|\bpermitWitnessTransferFrom\b|\bsetApprovalForAll\b")
+# A target / selector allow-list guard in the same function neutralises the drain.
+_ALLOWLIST_RE = re.compile(
+    r"allow(?:ed|list|List)|whitelist|whiteList|approvedTarget|isWhitelisted"
+    r"|onlyAllowed|_checkTarget|allowedSelector")
+# A sweep / rescue-style function name.
+_SWEEP_FN_RE = re.compile(
+    r"sweep|rescue|skim|salvage|reclaim|recoverERC20|recoverToken|recoverFunds"
+    r"|withdrawToken|withdrawStuck|withdrawERC20|collectDust", re.I)
+# The function is externally reachable.
+_EXTERNAL_RE = re.compile(r"\b(?:external|public)\b")
+# It moves value out (an ERC20 transfer or a native-value call).
+_TRANSFER_OUT_RE = re.compile(
+    r"\.(?:safeTransfer|transfer)\s*\(|\.call\s*\{\s*value\s*:|\.send\s*\(")
+# It reads the contract's *own* balance — the mark of a sweep, not a user payout.
+_SELF_BAL_RE = re.compile(
+    r"balanceOf\s*\(\s*address\s*\(\s*this\s*\)\s*\)"
+    r"|address\s*\(\s*this\s*\)\s*\.\s*balance")
+# An access-control gate on the sweep (modifier or in-body owner/role check).
+_ACCESS_CTRL_SIG_RE = re.compile(
+    r"\b(?:onlyOwner|onlyRole|onlyAdmin|onlyGovernance|onlyGov|onlyManager"
+    r"|onlyOperator|onlyKeeper|requiresAuth|restricted|authorized)\b")
+_ACCESS_CTRL_BODY_RE = re.compile(
+    r"require\s*\(\s*msg\.sender\s*==|_checkOwner\s*\(|_checkRole\s*\("
+    r"|hasRole\s*\(|owner\s*\(\s*\)\s*==\s*msg\.sender"
+    r"|msg\.sender\s*==\s*owner")
+
 
 @dataclass(frozen=True)
 class LowLevelIssue:
     """A low-level call-safety exposure."""
 
     shape: str      # unchecked-call | arbitrary-call
+    #                 | router-approval-arbitrary-call | router-permissionless-sweep
     file: str
     line: int
     snippet: str
@@ -44,7 +85,9 @@ class LowLevelIssue:
 
 @dataclass(frozen=True)
 class _Func:
+    name: str
     params: frozenset[str]
+    sig: str        # the signature text, `function name(...) external ...` up to `{`
     body: str
     start: int      # char offset of the function keyword
 
@@ -90,7 +133,8 @@ def _functions(text: str) -> list[_Func]:
             continue
         end = _match(text, brace, "{", "}")
         funcs.append(_Func(
-            _param_names(text[paren + 1:close]), text[brace:end + 1], m.start()))
+            m.group(1), _param_names(text[paren + 1:close]),
+            text[m.start():brace], text[brace:end + 1], m.start()))
     return funcs
 
 
@@ -117,9 +161,14 @@ def _receiver(body: str, dot_pos: int) -> str:
 
 
 def find_lowlevel_issues(sources: list[tuple[str, str]]) -> list[LowLevelIssue]:
-    """Flag unchecked low-level calls and calls to caller-controlled targets."""
+    """Flag unchecked low-level calls, calls to caller-controlled targets, and the
+    two statically-detectable router / approval-exposure shapes (class 31)."""
     issues: list[LowLevelIssue] = []
     for path, text in sources:
+        # A contract that pulls approved funds custodies third-party allowances;
+        # combined with an arbitrary call, crafted calldata drains them (31.1/31.2).
+        holds_approvals = bool(_APPROVAL_CUSTODY_RE.search(text))
+
         # 1. Unchecked return (per line).
         for i, raw in enumerate(text.splitlines(), 1):
             line = _strip_comment(raw)
@@ -129,20 +178,50 @@ def find_lowlevel_issues(sources: list[tuple[str, str]]) -> list[LowLevelIssue]:
                     "low-level call success value is discarded; a failed call is "
                     "silently ignored, capture and check the returned bool"))
 
-        # 2. Call to a caller-controlled target (per function).
+        # 2 & 3. Per-function: caller-controlled target, and permissionless sweep.
         for f in _functions(text):
-            if not f.params:
-                continue
-            for m in _TARGET_CALL_RE.finditer(f.body):
-                recv = _receiver(f.body, m.start())
-                if recv and recv in f.params:
+            # 2. Call to a caller-controlled target.
+            if f.params:
+                for m in _TARGET_CALL_RE.finditer(f.body):
+                    recv = _receiver(f.body, m.start())
+                    if not (recv and recv in f.params):
+                        continue
+                    ln = _line_of(text, f.start) + f.body.count("\n", 0, m.start())
                     issues.append(LowLevelIssue(
-                        "arbitrary-call", path,
-                        _line_of(text, f.start) + f.body.count("\n", 0, m.start()),
-                        m.group(0).strip(),
+                        "arbitrary-call", path, ln, m.group(0).strip(),
                         f"low-level call to a caller-controlled target ({recv}); the "
                         "contract can be made to call any address as itself, "
                         "allow-list the target or use a typed interface"))
+                    # 2b. Router escalation: the contract also holds standing
+                    #     approvals and the call has no target allow-list → crafted
+                    #     calldata can move a third party's approved balance.
+                    if holds_approvals and not _ALLOWLIST_RE.search(f.body):
+                        issues.append(LowLevelIssue(
+                            "router-approval-arbitrary-call", path, ln,
+                            m.group(0).strip(),
+                            f"router makes a call to a caller-controlled target "
+                            f"({recv}) while holding standing token approvals "
+                            "(transferFrom / Permit2) with no target allow-list; "
+                            "crafted calldata can move a *different* user's approved "
+                            "balance (the aggregator-drainer). Allow-list the target "
+                            "and selector, and never hold an approval you don't "
+                            "consume in the same call"))
+
+            # 3. Permissionless balance sweep: a sweep/rescue-named external
+            #    function that moves the contract's own balance out with no access
+            #    control → anyone drains funds left on the router (31.3).
+            if _SWEEP_FN_RE.search(f.name) and _EXTERNAL_RE.search(f.sig) \
+                    and _TRANSFER_OUT_RE.search(f.body) \
+                    and _SELF_BAL_RE.search(f.body) \
+                    and not _ACCESS_CTRL_SIG_RE.search(f.sig) \
+                    and not _ACCESS_CTRL_BODY_RE.search(f.body):
+                issues.append(LowLevelIssue(
+                    "router-permissionless-sweep", path, _line_of(text, f.start),
+                    f"function {f.name}",
+                    f"{f.name} sweeps the contract's own balance out with no access "
+                    "control; anyone can drain funds left on the router (a "
+                    "fee-on-transfer remainder, an over-pull, a failed refund). "
+                    "Owner-gate the sweep, or design every call to end zero-balance"))
     return issues
 
 
@@ -160,6 +239,8 @@ from audit_core.models import (  # noqa: E402
 _META = {
     "unchecked-call": ("medium", "high", "DASP-4 Unchecked return values"),
     "arbitrary-call": ("high", "medium", "low-level-call"),
+    "router-approval-arbitrary-call": ("high", "medium", "router-safety"),
+    "router-permissionless-sweep": ("medium", "medium", "router-safety"),
 }
 
 
