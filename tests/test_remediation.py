@@ -319,31 +319,24 @@ def test_scanner_health_empty() -> None:
 
 
 def test_scanner_health_computes_rates() -> None:
-    triage = {
-        "findings": [
-            {"id": "1", "status": "confirmed"},
-            {"id": "2", "status": "confirmed"},
-            {"id": "3", "status": "false-positive"},
-            {"id": "4", "status": "invalid"},
-            {"id": "5", "status": "pending"},
-        ],
+    # Hits are validated findings; false positives are discarded candidates.
+    validated = {
+        "findings": [{"id": "1"}, {"id": "2"}],
+        "discarded": [{"id": "3"}, {"id": "4"}],
     }
-    sh = compute_scanner_health(triage)
-    assert sh.totalRules == 5
-    assert "2/5" in sh.hitRate
-    assert "40%" in sh.hitRate
-    assert "2/5" in sh.falsePositiveRate
+    sh = compute_scanner_health({}, validated)
+    assert sh.totalRules == 4
+    assert "2/4" in sh.hitRate
+    assert "50%" in sh.hitRate
+    assert "2/4" in sh.falsePositiveRate
 
 
 def test_scanner_health_all_confirmed() -> None:
-    triage = {
-        "findings": [
-            {"id": "1", "status": "confirmed"},
-            {"id": "2", "status": "valid"},
-            {"id": "3", "status": "accepted"},
-        ],
+    validated = {
+        "findings": [{"id": "1"}, {"id": "2"}, {"id": "3"}],
+        "discarded": [],
     }
-    sh = compute_scanner_health(triage)
+    sh = compute_scanner_health({}, validated)
     assert "3/3" in sh.hitRate
     assert "100%" in sh.hitRate
     assert "0/3" in sh.falsePositiveRate
