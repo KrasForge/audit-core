@@ -86,7 +86,10 @@ def _poc_map(validated_findings: dict) -> dict[str, dict]:
     for e in validated_findings.get("findings") or []:
         if not isinstance(e, dict):
             continue
-        fid = e.get("id") or e.get("findingId") or ""
+        # Key by sourceId (== the p4 finding id the fix set is keyed by);
+        # the validated finding's own ``id`` is a separate CAND- id space, so
+        # keying on it makes the PoC re-run join always miss.
+        fid = e.get("sourceId") or e.get("id") or e.get("findingId") or ""
         poc = e.get("poc")
         if fid and isinstance(poc, dict):
             out[fid] = poc
@@ -376,33 +379,39 @@ def capture_knowledge(
 
 def compute_scanner_health(
     triage_results: dict,
+    validated_findings: dict | None = None,
 ) -> ScannerHealth:
-    """9A.5 — Compute scanner hit/FP rate from triage data."""
+    """9A.5 — Compute scanner hit/FP rate.
+
+    Hits are validated (proven) findings; false positives are discarded
+    candidates. ``TriagedFinding`` has no ``status`` field, so counting it
+    yields zero — partition validated-findings.json (``findings`` vs
+    ``discarded``) instead.
+    """
     sh = ScannerHealth()
-
-    findings = triage_results.get("findings", [])
-    if not findings:
-        return sh
-
-    total = len(findings)
-    sh.totalRules = total
+    vf = validated_findings or {}
 
     confirmed = sum(
-        1 for f in findings
-        if isinstance(f, dict) and f.get("status") in (
-            "confirmed", "valid", "accepted",
-        )
+        1 for f in (vf.get("findings") or []) if isinstance(f, dict)
     )
     false_pos = sum(
-        1 for f in findings
-        if isinstance(f, dict) and f.get("status") in (
-            "false-positive", "invalid", "rejected", "fp",
-        )
+        1 for d in (vf.get("discarded") or []) if isinstance(d, dict)
     )
+    total = confirmed + false_pos
+    if total == 0:
+        # No validated-findings partition available — record the triage lead
+        # count for visibility but leave the rates blank rather than a
+        # misleading 0%.
+        sh.totalRules = len(
+            triage_results.get("findings")
+            or triage_results.get("confirmedLeads")
+            or []
+        )
+        return sh
 
-    if total > 0:
-        sh.hitRate = f"{confirmed}/{total} ({100*confirmed//total}%)"
-        sh.falsePositiveRate = f"{false_pos}/{total} ({100*false_pos//total}%)"
+    sh.totalRules = total
+    sh.hitRate = f"{confirmed}/{total} ({100*confirmed//total}%)"
+    sh.falsePositiveRate = f"{false_pos}/{total} ({100*false_pos//total}%)"
 
     _log(f"scanner health: {sh.hitRate} hit rate, {sh.falsePositiveRate} FP rate")
     return sh
@@ -466,7 +475,9 @@ def run_automated_remediation(
     )
 
     # 9A.5
-    rem.scannerHealth = compute_scanner_health(triage_results or {})
+    rem.scannerHealth = compute_scanner_health(
+        triage_results or {}, validated_findings or {}
+    )
 
     _log("done")
     return rem
