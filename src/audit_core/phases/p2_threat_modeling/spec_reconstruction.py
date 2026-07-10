@@ -781,8 +781,10 @@ def _extract_invariants(
     value_flow: dict,
     actors: dict,
     threat_model: dict,
+    attack_surface: dict | None = None,
 ) -> Invariants:
     """Extract formal invariants from threat model and fingerprint data."""
+    attack_surface = attack_surface or {}
     accounting: list[InvariantEntry] = []
     authorization: list[InvariantEntry] = []
     lifecycle: list[InvariantEntry] = []
@@ -909,10 +911,14 @@ def _extract_invariants(
             related=["bridge", "receive", "finalize"],
         ))
 
-    # State machine completeness from attack-surface lifecycle states
-    lifecycle_states = threat_model.get("lifecycle", [])
+    # State machine completeness from attack-surface lifecycle states.
+    # The lifecycle states {state, entryFunctions, exitFunctions} live on
+    # attack-surface.json, not the threat model (which has no `lifecycle`
+    # key). The threat_model reads are kept only as defensive fallbacks.
+    lifecycle_states = attack_surface.get("lifecycle", [])
     if not lifecycle_states:
-        # Also check if passed as part of attack_surface data
+        lifecycle_states = threat_model.get("lifecycle", [])
+    if not lifecycle_states:
         lifecycle_states = threat_model.get("attackSurface", {}).get("lifecycle", [])
     for ls in (lifecycle_states if isinstance(lifecycle_states, list) else []):
         state = ls.get("state", "") if isinstance(ls, dict) else ""
@@ -1248,7 +1254,9 @@ def run_spec_reconstruction(
     else:
         flow_specs = _match_flow_specs(ep_names, category)
         drift_findings = _detect_spec_drift(existing_tm, fingerprint, actors, value_flow)
-        invariants = _extract_invariants(fingerprint, value_flow, actors, existing_tm)
+        invariants = _extract_invariants(
+            fingerprint, value_flow, actors, existing_tm, attack_surface
+        )
 
     # Scribble docgen and Bulloak BTT spec-coverage checks (Solidity only)
     if not skip_tools and not is_soroban:
