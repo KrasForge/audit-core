@@ -92,6 +92,7 @@ them all at once with [`scan-all`](scan-all.md).
 | [Restaking / LST-LRT](restaking-pack.md) | `restaking-scan` | Withdrawal-queue accounting, exchange-rate donation, slashing rounding, delegation share math, collateral depeg |
 | [NFT safety](nft-safety.md) | `nft-scan` | ERC721/1155 callback and mint hazards |
 | [Token-assumption & signature-replay](token-signature-passes.md) | `token-scan` | Fee-on-transfer / rebasing assumptions, signature replay |
+| [ERC-3009 transferWithAuthorization](erc3009-safety.md) | `erc3009-scan` | Front-runnable integrator submit, authorization nonce not consumed, validity window not enforced |
 | [Smart-contract-account compatibility](account-compatibility.md) | `account-compat-scan` | EOA-only assumptions that break smart accounts |
 
 ### Upgradeability & storage
@@ -129,7 +130,7 @@ them all at once with [`scan-all`](scan-all.md).
 | Doc | Command | Flags |
 |---|---|---|
 | [Uniswap V4 hook safety](univ4-hook.md) | `hook-scan` | Callback auth, unsettled flash-accounting deltas, permission-bit mismatch, hook reentrancy |
-| [EIP-7702 delegated-EOA safety](eip7702-safety.md) | `eip7702-scan` | Broken is-EOA checks, re-delegation storage collisions, unprotected delegation init |
+| [EIP-7702 delegated-EOA safety](eip7702-safety.md) | `eip7702-scan` | Broken is-EOA checks, re-delegation storage collisions, unprotected delegation init, ERC-7914 standing native allowance |
 | [ERC-4337 account abstraction](erc4337-aa.md) | `aa-scan` | Paymaster drain, missing EntryPoint checks, validation storage-access rules, initCode front-running |
 | [ERC-7683 cross-chain intents](erc7683-intents.md) | `intent-scan` | Unvalidated filler data, unbound settlement oracle, missing deadline enforcement, filler-controlled repayment |
 | [ERC-6900 / ERC-7579 modular accounts](modular-account.md) | `modular-account-scan` | Unguarded module install, missing module-type check, validator selector bypass, unnamespaced module storage |
