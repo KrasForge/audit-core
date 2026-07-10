@@ -35,11 +35,11 @@ A single bug class can produce different impact categories depending on context.
 | 4. Oracle & Price Manipulation | 14 | 10 | 4 |
 | 5. MEV & Transaction Ordering | 6 | 6 | 0 |
 | 6. Token Standard Issues | 20 | 17 | 3 |
-| 7. Upgrade & Proxy | 11 | 11 | 0 |
-| 8. Denial of Service / Griefing | 11 | 11 | 0 |
+| 7. Upgrade & Proxy | 12 | 12 | 0 |
+| 8. Denial of Service / Griefing | 12 | 12 | 0 |
 | 9. Signature & Cryptography | 27 | 17 | 10 |
 | 10. Governance & Voting | 8 | 5 | 3 |
-| 11. Cross-Chain / Bridge | 20 | 17 | 3 |
+| 11. Cross-Chain / Bridge | 21 | 18 | 3 |
 | 12. Flash Loan & Composability | 10 | 10 | 0 |
 | 13. EVM-Level / Low-Level | 12 | 11 | 1 |
 | 14. Logic Errors (Protocol-Specific) | 15 | 13 | 2 |
@@ -58,7 +58,7 @@ A single bug class can produce different impact categories depending on context.
 | 27. NFT Marketplace / Order Settlement | 6 | 6 | 0 |
 | 28. Auction & Mechanism Settlement | 6 | 6 | 0 |
 | 29. Bonding Curve / Launchpad / Token Sale | 5 | 5 | 0 |
-| **Total** | **286** | **240** | **46** |
+| **Total** | **289** | **243** | **46** |
 
 > Counts are the real bug-class rows in each class file; class 14 additionally carries one reserved placeholder (14.8) that is not counted. The 46 open gaps have no dedicated static detector and rely on the manual review / modeling lanes: ERC-2771 + Safe modules (2.11–2.13), pull-oracle (4.11–4.14), emerging standards (6.17–6.19), Permit2 (9.10–9.12), EIP-712 encoding (9.13–9.15), P-256 / passkey (9.19–9.20), BLS12-381 (9.26–9.27), ve-checkpoint (10.6–10.8), LayerZero-v2/CCIP (11.13–11.15), payable-multicall (13.7), PSM + vault-strategy (14.14–14.15), ZK/circuit (16.4–16.8), account-abstraction aggregator (17.5), and the whole economic / game-theoretic class (22.1–22.11 — incentive bugs are not statically decidable). The liquidation (24), perpetuals (25), RWA (26), NFT-marketplace (27), auction (28), and bonding-curve (29) classes are tracked-via-lane (4.23 / 4.24 / 4.25 / 4.27 / 4.28 / 4.29), not detector-backed. Lanes: [4.5](../4.%20manual-review/4C/4.5%20economic%20game-theoretic%20review.md), [4.17](../4.%20manual-review/4C/4.17%20oracle%20manipulation%20review.md), [4.18](../4.%20manual-review/4C/4.18%20signature%20and%20replay%20review.md), [4.19](../4.%20manual-review/4C/4.19%20cryptographic%20primitives%20review.md), [4.20](../4.%20manual-review/4C/4.20%20account%20abstraction%20and%20delegation%20review.md), [4.21](../4.%20manual-review/4C/4.21%20reward%20and%20emissions%20accounting%20review.md), [4.22](../4.%20manual-review/4C/4.22%20randomness%20and%20vrf%20review.md), [4.23](../4.%20manual-review/4C/4.23%20liquidation%20and%20bad-debt%20review.md), [4.24](../4.%20manual-review/4C/4.24%20perpetuals%20and%20derivatives%20review.md), [4.25](../4.%20manual-review/4C/4.25%20rwa%20and%20compliance%20review.md), [4.26](../4.%20manual-review/4C/4.26%20amm%20invariant%20and%20pool-math%20review.md), [4.27](../4.%20manual-review/4C/4.27%20nft%20marketplace%20and%20order-settlement%20review.md), [4.28](../4.%20manual-review/4C/4.28%20auction%20and%20mechanism-settlement%20review.md), [4.29](../4.%20manual-review/4C/4.29%20bonding%20curve%20and%20launchpad%20review.md), [5.12](../5.%20dynamic-analysis/5C/5.12%20zk%20circuit%20analysis.md), [6.3](../6.%20exploit-development/6C/6.3%20incentive-to-exploit%20check.md).
 
@@ -269,6 +269,7 @@ Rule categories: `evm-edge`
 | 7.9 | Implementation left initializable (missing `_disableInitializers`) | An upgradeable contract's constructor omits `_disableInitializers()`, so the logic contract itself is initializable by anyone; on UUPS the attacker then `upgradeToAndCall`s into a malicious / `selfdestruct` implementation | ✅ | `proxy-scan` (`proxy-safety.md`); review `4.7 upgradeability review`; Slither `unprotected-upgrade` |
 | 7.10 | Missing storage `__gap` in upgradeable base | An inherited upgradeable base reserves no trailing `uint256[…] __gap`; appending state to the base in a later version shifts every child contract's storage slots → layout corruption on upgrade | ✅ | Storage-layout viz (1.7.2); review `4.7 upgradeability review` |
 | 7.11 | ERC-7201 namespaced-storage misuse | The modern `erc7201:` namespaced-storage layout used with the wrong or duplicated namespace string, a namespace collision between two modules / facets, or an `erc7201:` struct mixed with sequential (non-namespaced) state → the computed storage slot overlaps another's on upgrade. Replaces `__gap` (7.10) and fails differently — a hash mismatch, not a shifted slot | ✅ | Storage-layout viz (1.7.2); review `4.7 upgradeability review` |
+| 7.12 | Upgrade state-migration logic | Beyond storage *layout* (7.1 / 7.10 / 7.11): the migration *logic* that runs on an upgrade — a reinitializer / `migrate()` that transforms old state to the new schema — is not atomic (a half-migrated state is observable or usable), not idempotent or re-run-guarded, not access-gated, or mis-maps old values → corrupted or partially-migrated state after the upgrade | ✅ | Review `4.7 upgradeability review`; `proxy-scan` (reinitializer gate) |
 
 ### Detection Approach for Gaps
 
@@ -281,6 +282,8 @@ Rule categories: `evm-edge`
 **7.9 — Missing `_disableInitializers`:** Flag `Initializable` / UUPS contracts whose constructor does not call `_disableInitializers()`. The implementation stays initializable; combined with the UUPS `_authorizeUpgrade` path this lets an attacker brick or hijack every proxy pointing at it.
 
 **7.10 — Missing storage `__gap`:** Flag upgradeable base contracts (inherited by others) that declare state but reserve no trailing `uint256[N] __gap`. Any state appended to the base in a later version then overlaps the child's slots — silent storage corruption on upgrade.
+
+**7.12 — State-migration logic:** Distinct from layout (7.1 / 7.10 / 7.11) — this is the code that *runs* on upgrade. Confirm the `reinitializer(n)` / `migrate()` is access-gated, runs exactly once (version-guarded, not re-runnable), and leaves no observable half-migrated state (no user-reachable function reads the new schema before migration completes). Diff the old→new field mapping for values dropped or mis-scaled during the transform.
 
 ---
 
@@ -303,12 +306,15 @@ Rule categories: `dos-griefing`
 | 8.9 | Swallowed / unhandled external-call failure | A `try/catch` whose `catch` ignores a critical failure, or an unchecked low-level `.call`, so the flow proceeds as if the call succeeded — a payout booked that never landed, a state transition on a reverted effect | ✅ | `lowlevel-scan` (`lowlevel-call-safety.md`); review `4.16 reentrancy and external-call review` |
 | 8.10 | Griefable `try/catch` via gas / returndata | The 63/64 gas rule (8.4) or a returndata bomb (8.3) makes the sub-call fail while the outer `try` continues, or exhausts the caller's remaining gas mid-`catch` — the callee grief-controls whether the outer flow observes success | ✅ | `dos-griefing` + `gas-scan` (`gas-griefing.md`); cross-ref 8.3 / 8.4 |
 | 8.11 | Locked ETH / no withdrawal path | A contract accepts ETH (`payable` / `receive` / `fallback`) but exposes no reachable path to send it back out → funds permanently frozen | ✅ | `ethvalue-scan` (`eth-accounting.md`) — locked-ether detection |
+| 8.12 | Keeper / automation liveness dependency | A time-critical action (liquidation, rebalance, oracle push, epoch roll, funding settle) is delegated to an off-chain keeper / automation (Chainlink Automation, Gelato, a bot); if the upkeep is unfunded, grief-reverted, or its trigger condition is mis-specified, the action never fires → stale state, missed liquidations, bad debt. The protocol exposes no permissionless fallback to perform the action itself | ✅ | Review `4.11 off-chain operator review` + `4.13`; cross-ref 22.1 / 24.3 |
 
 ### Detection Approach for Gaps
 
 **8.4 — Gas griefing (63/64 rule):** Detect low-level `.call()` sites followed by state changes that depend on the call succeeding. If exactly `gasleft() * 63/64` is forwarded and the remaining 1/64 is insufficient for the post-call code, the external call may succeed but the caller reverts.
 
 **8.7 — Storage slot griefing:** Detect mappings or arrays where the key/index is user-controlled and there's no minimum deposit/size check. Particularly relevant for withdrawal queues and position arrays.
+
+**8.12 — Keeper / automation dependency:** Enumerate every action the protocol relies on an off-chain keeper / automation to perform on time (liquidation, rebalance, oracle push, epoch / period roll, funding settlement). For each, ask what breaks if the keeper stalls, is unfunded, or is grief-reverted, and confirm a permissionless fallback exists so any actor can perform the action when the keeper doesn't (cross-ref the off-chain operator review 4.11, rational non-participation 22.1, liquidation-blocked 24.3).
 
 ---
 
@@ -417,6 +423,7 @@ Rule categories: `bridge`, `cross-chain`
 | 11.18 | Retryable-ticket / cross-domain failure & refund | An L1→L2 retryable whose auto-redeem fails with no manual-redeem path (funds stuck), an unset or attacker-set `refundAddress` / `excessFeeRefundAddress`, or a front-runnable redeem → the cross-domain message strands funds or is misrouted | ✅ | Trust boundaries; review `4.6 lifecycle state review`; assumption audit (2.1.3) |
 | 11.19 | xERC20 bridge mint with no rate limit | An ERC-7281 (xERC20) `mint` / `burn` reachable by a bridge without consuming a per-bridge rate limit (`mintingCurrentLimitOf` / `_useMinterLimits`) → one compromised or misconfigured bridge mints unbounded, unbacked supply | ✅ | `xerc20-scan` (`xerc20.md`) — `xerc20-mint-no-rate-limit` |
 | 11.20 | ERC-7802 crosschain mint/burn authorization | A `crosschainMint` / `crosschainBurn` (Superchain interop) not gated to the authorised token bridge / crosschain messenger → anyone mints or burns the token | ✅ | `xerc20-scan` — `erc7802-crosschain-unauthorized` |
+| 11.21 | Native-AA chain divergence (zkSync Era) | A contract ported to a chain with *native* account abstraction (zkSync Era): every account can be a smart account, so `tx.origin` / is-EOA assumptions break (18.x-style); `CREATE` / `CREATE2` address derivation uses a different formula, so precomputing a deployment address from an initcode keccak is wrong (it hashes the known bytecode instead); and some precompiles / opcodes differ → a factory / CREATE2 address mismatch, a broken is-EOA gate, or a precompile that behaves differently | ✅ | Trust boundaries `targetChains`; assumption audit (2.1.3); review `4.6` (cross-ref 11.6 / 13.5 / 19.3) |
 
 ### Detection Approach for Gaps
 
@@ -431,6 +438,8 @@ Rule categories: `bridge`, `cross-chain`
 **11.9–11.12 — ERC-7683 intents (`intent-scan`):** Flags filler-supplied order data used without validation, settlement trusting a cross-chain attestation with no source/replay binding, missing deadline enforcement, and unchecked repayment addresses.
 
 **11.13–11.15 — LayerZero-v2 / CCIP messaging stacks:** `bridge-scan` covers generic OFT message-handling; the stack-specific trust config is manual. LayerZero v2: require a DVN threshold (not just the default DVN) and non-reentrant `lzCompose`. CCIP: enforce a sender / `sourceChainSelector` allowlist and honor the rate limiter / RMN.
+
+**11.21 — Native-AA chain divergence (zkSync Era):** Lives in the 2.1.3 assumption audit (which target chains) and the 4.6 review, with trust-boundaries recording `targetChains`. On a native-AA chain confirm no path assumes `tx.origin` / `msg.sender` is an EOA (18.x), that any precomputed `CREATE2` address uses the chain's derivation (not `keccak(initcode)`) — a factory or counterfactual address will otherwise mismatch — and that the contract doesn't rely on a precompile / opcode that differs (cross-ref 11.6 EVM divergence, 13.5 extcodesize gate, 19.3 evmVersion).
 
 ---
 
