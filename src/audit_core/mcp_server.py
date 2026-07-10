@@ -2071,6 +2071,82 @@ async def modular_account_scan(
 
 
 @mcp.tool()
+async def tba_scan(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 3.1.42 — ERC-6551 token-bound-account safety (unauthorized execute, cached owner not following the NFT, signer validation without an owner check)."""
+    from audit_core.phases.p3_automated_triage.tba_scan import (
+        fold_into_static_analysis,
+        scan_repo,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    sa_path = o / "p3_automated_triage" / "static-analysis.json"
+    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
+    data = fold_into_static_analysis(existing, scan_repo(r))
+    return await _write_and_return(sa_path, data, ctx)
+
+
+@mcp.tool()
+async def account_sig_scan(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 3.1.43 — ERC-6492 / ERC-7739 smart-account signature validation (cross-account replay from missing account-domain binding, no ERC-6492 support for counterfactual signers)."""
+    from audit_core.phases.p3_automated_triage.account_sig_scan import (
+        fold_into_static_analysis,
+        scan_repo,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    sa_path = o / "p3_automated_triage" / "static-analysis.json"
+    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
+    data = fold_into_static_analysis(existing, scan_repo(r))
+    return await _write_and_return(sa_path, data, ctx)
+
+
+@mcp.tool()
+async def xerc20_scan(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 3.1.44 — ERC-7281 (xERC20) / ERC-7802 crosschain-token safety (mint/burn with no per-bridge rate limit, crosschainMint/Burn with no caller authorisation)."""
+    from audit_core.phases.p3_automated_triage.xerc20_scan import (
+        fold_into_static_analysis,
+        scan_repo,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    sa_path = o / "p3_automated_triage" / "static-analysis.json"
+    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
+    data = fold_into_static_analysis(existing, scan_repo(r))
+    return await _write_and_return(sa_path, data, ctx)
+
+
+@mcp.tool()
+async def aa_ext_scan(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 3.1.45 — ERC-7710/7715 / ERC-7484 / ERC-7674 smart-account & approval extensions (delegation with no caveat enforcement, module install with no registry attestation, transient approval live across an external call)."""
+    from audit_core.phases.p3_automated_triage.aa_ext_scan import (
+        fold_into_static_analysis,
+        scan_repo,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    sa_path = o / "p3_automated_triage" / "static-analysis.json"
+    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
+    data = fold_into_static_analysis(existing, scan_repo(r))
+    return await _write_and_return(sa_path, data, ctx)
+
+
+@mcp.tool()
 async def identifier_scan(
     repo: str,
     output_dir: str | None = None,
