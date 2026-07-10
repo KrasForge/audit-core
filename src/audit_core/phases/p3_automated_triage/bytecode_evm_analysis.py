@@ -2961,13 +2961,13 @@ def score_gas_cliff_functions(
     """
     review_queue: list[dict] = threat_model.get("reviewQueue", [])
 
+    # ReviewQueueEntry exposes a single ``entryPoint`` string (not
+    # ``entryPoints``/``name``/``contract``).
     rq_names: set[str] = set()
     for entry in review_queue:
-        for ep in entry.get("entryPoints", []):
+        ep = entry.get("entryPoint", "")
+        if ep:
             rq_names.add(ep.lower())
-        name = entry.get("name", entry.get("contract", ""))
-        if name:
-            rq_names.add(name.lower())
 
     results: list[dict] = []
     for sa_run in static_analysis.get("runs", []):
@@ -2984,8 +2984,8 @@ def score_gas_cliff_functions(
                 rq_match = next(
                     (
                         e for e in review_queue
-                        if sel.lower() in [ep.lower() for ep in e.get("entryPoints", [])]
-                        or label.lower() in e.get("contract", "").lower()
+                        if sel.lower() in e.get("entryPoint", "").lower()
+                        or (label and label.lower() in e.get("entryPoint", "").lower())
                     ),
                     None,
                 )
