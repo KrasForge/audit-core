@@ -269,7 +269,10 @@ def apply_platform_format(
     scope: dict,
 ) -> tuple[list[ReportFinding], str]:
     """8C.3 — Apply platform-specific formatting rules."""
-    platform = (scope.get("platform") or "").lower().strip()
+    platform = (
+        (scope.get("engagement") or {}).get("platform")
+        or scope.get("platform") or ""
+    ).lower().strip()
     fmt = _PLATFORM_FORMATS.get(platform, _DEFAULT_FORMAT)
 
     for f in findings:
