@@ -17,6 +17,7 @@ import json
 import re
 from pathlib import Path
 
+from audit_core.exploit_chaining import are_complementary
 from audit_core.models import (
     ChainDetection,
     ConditionAnnotation,
@@ -83,14 +84,11 @@ def suggest_severity(
 
 # ── 7B.2  Chain Detection ───────────────────────────────────────────────
 
-_COMPLEMENTARY_PAIRS: list[tuple[frozenset[str], str]] = [
-    (frozenset({"misconfiguration", "theft"}), "Config enables theft → escalate"),
-    (frozenset({"oracle-abuse", "theft"}), "Oracle abuse enables theft → escalate"),
-    (frozenset({"oracle-abuse", "insolvency"}), "Oracle abuse causes insolvency → escalate"),
-    (frozenset({"dos", "permanent-freeze"}), "DoS escalates to permanent freeze → escalate"),
-    (frozenset({"trust-violation", "theft"}), "Trust violation enables theft → escalate"),
-    (frozenset({"replay", "theft"}), "Replay enables theft → escalate"),
-]
+# The capability→impact pair table is shared with phase 6.7 via
+# ``audit_core.exploit_chaining.are_complementary`` so the two phases can never
+# disagree on what "chains". Chain detection here still uses this phase's own
+# (unfiltered) code-token extraction and severity math, which are calibrated and
+# tested independently.
 
 
 def _extract_code_tokens(finding: dict) -> set[str]:
@@ -292,13 +290,9 @@ def detect_chains(
             # Signal 1: Shared root function / contract
             shared_roots = bool(my_tokens and other_tokens and (my_tokens & other_tokens))
 
-            # Signal 2: Complementary classifications
-            complementary = False
-            pair = frozenset({my_cls, other_cls})
-            for comp_pair, _note in _COMPLEMENTARY_PAIRS:
-                if pair == comp_pair:
-                    complementary = True
-                    break
+            # Signal 2: Complementary classifications (shared capability→impact
+            # table with phase 6.7).
+            complementary = are_complementary(my_cls, other_cls)
 
             if shared_roots or complementary:
                 if other_cf.findingId not in chained_with:

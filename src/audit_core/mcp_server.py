@@ -3409,11 +3409,13 @@ async def exploit_chains(
 
     Constructs ranked multi-step attack chains from validated-findings.json:
     findings become nodes, edges are shared code tokens or known
-    capability→impact pairs (e.g. access-control → theft), each connected
-    component of size >= 2 is a chain ordered enabler → pivot → extractor, with a
-    combined severity (Critical when it reaches theft/insolvency) and a single
-    multi-step Foundry PoC scaffold per chain. Independent findings never chain.
-    Writes p6_exploit_development/exploit-chains.json (+ chain-poc-scaffolds/).
+    capability→impact pairs (e.g. access-control → theft). Each impact
+    (extractor) anchors one chain built from the findings that reach it, ordered
+    enabler → pivot → extractor, with a combined severity (Critical when it
+    reaches theft/insolvency) and a multi-step, fail-by-default PoC scaffold per
+    chain in the requested framework (foundry or hardhat). Independent findings
+    never chain. Writes p6_exploit_development/exploit-chains.json
+    (+ chain-poc-scaffolds/).
     """
     from audit_core.phases.p6_exploit_development.chained_exploit import (
         run_chained_exploit,
