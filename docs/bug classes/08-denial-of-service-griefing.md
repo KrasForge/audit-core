@@ -17,6 +17,7 @@ Rule categories: `dos-griefing`
 | 8.9 | Swallowed / unhandled external-call failure | A `try/catch` whose `catch` ignores a critical failure, or an unchecked low-level `.call`, so the flow proceeds as if the call succeeded — a payout booked that never landed, a state transition on a reverted effect | ✅ | `lowlevel-scan` (`lowlevel-call-safety.md`); review `4.16 reentrancy and external-call review` |
 | 8.10 | Griefable `try/catch` via gas / returndata | The 63/64 gas rule (8.4) or a returndata bomb (8.3) makes the sub-call fail while the outer `try` continues, or exhausts the caller's remaining gas mid-`catch` — the callee grief-controls whether the outer flow observes success | ✅ | `dos-griefing` + `gas-scan` (`gas-griefing.md`); cross-ref 8.3 / 8.4 |
 | 8.11 | Locked ETH / no withdrawal path | A contract accepts ETH (`payable` / `receive` / `fallback`) but exposes no reachable path to send it back out → funds permanently frozen | ✅ | `ethvalue-scan` (`eth-accounting.md`) — locked-ether detection |
+| 8.12 | Keeper / automation liveness dependency | A time-critical action (liquidation, rebalance, oracle push, epoch roll, funding settle) is delegated to an off-chain keeper / automation (Chainlink Automation, Gelato, a bot); if the upkeep is unfunded, grief-reverted, or its trigger condition is mis-specified, the action never fires → stale state, missed liquidations, bad debt. The protocol exposes no permissionless fallback to perform the action itself | ✅ | Review `4.11 off-chain operator review` + `4.13`; cross-ref 22.1 / 24.3 |
 
 ## Detection Approach for Gaps
 
@@ -29,3 +30,5 @@ Rule categories: `dos-griefing`
 **8.10 — Griefable `try/catch`:** A callee can force the sub-call to fail (return bomb, or by consuming the forwarded 63/64) while the outer `try` proceeds, or drain the caller's remaining 1/64 so post-`catch` logic reverts. Bound the forwarded gas, cap copied returndata (`ExcessivelySafeCall`), and treat a caught failure as a real failure — cross-ref 8.3 / 8.4.
 
 **8.11 — Locked ETH:** `ethvalue-scan` flags a contract that can receive ETH but exposes no `payable` withdrawal / sweep / refund path reachable by any actor, so credited ether is stranded.
+
+**8.12 — Keeper / automation dependency:** Enumerate every action the protocol relies on an off-chain keeper / automation to perform on time (liquidation, rebalance, oracle push, epoch / period roll, funding settlement). For each, ask what breaks if the keeper stalls, is unfunded, or is grief-reverted, and confirm a permissionless fallback exists so any actor can perform the action when the keeper doesn't (cross-ref the off-chain operator review 4.11, rational non-participation 22.1, liquidation-blocked 24.3).
