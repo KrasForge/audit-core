@@ -16,6 +16,20 @@ into the triage flow.
   own token approvals, self-impersonation, and forwarder abuse. A brace-matching
   function extractor supplies the parameter names, and a backward receiver scan
   resolves `to.call(...)`, `address(to).call(...)`, and `IFoo(to).call(...)`.
+- `router-approval-arbitrary-call`: the aggregator / swap-router drain (bug class
+  31.1 / 31.2). An `arbitrary-call` where the contract *also* holds standing token
+  approvals — it pulls funds with `transferFrom` / `safeTransferFrom` / a Permit2
+  `permitTransferFrom` — and the call has no target allow-list. Crafted calldata
+  can then name a token's `transferFrom` (or a malicious pool) and move a
+  *different* user's approved balance: the recurring approval-drainer incident. An
+  allow-list guard (`allowed…`, `whitelist`, `approvedTarget`, …) in the same
+  function suppresses it, leaving only the lower-severity `arbitrary-call` note.
+- `router-permissionless-sweep`: a `sweep` / `rescue` / `skim` / `recover`-family
+  external function that moves the contract's *own* balance
+  (`balanceOf(address(this))` / `address(this).balance`) out with no access-control
+  guard (bug class 31.3). Anyone can drain funds another user left on the router (a
+  fee-on-transfer remainder, an over-pull, a failed refund). An `onlyOwner` /
+  role / `msg.sender == owner` gate suppresses it.
 
 ## Why it matters
 
@@ -46,14 +60,19 @@ trusts this contract, including its own token allowances.
 
 `StaticAnalysisFinding`s: `unchecked-call` tagged `DASP-4 Unchecked return
 values` (medium severity, high confidence) and `arbitrary-call` tagged
-`low-level-call` (high severity, medium confidence), appended as a
-`lowlevel-scan` run so they flow through the triage and severity pipeline.
+`low-level-call` (high severity, medium confidence); the two router shapes
+(`router-approval-arbitrary-call`, high; `router-permissionless-sweep`, medium)
+are tagged `router-safety`. All are appended as a `lowlevel-scan` run so they flow
+through the triage and severity pipeline.
 
 ## Testing
 
 Golden fixtures cover a bare `.call`, a checked `.call`, a parameter target both
-direct and `address(...)`-wrapped, and a fixed immutable target that stays quiet.
-The CLI and MCP paths are covered end to end.
+direct and `address(...)`-wrapped, a fixed immutable target that stays quiet, an
+approval-holding router with an arbitrary call (flagged) versus an allow-listed
+one (quiet), and a permissionless versus owner-gated balance sweep. The CLI and
+MCP paths are covered end to end. The router shapes are validated zero-false-positive
+against the `evm_clean` cross-pass precision corpus.
 
 ## Limitations
 
