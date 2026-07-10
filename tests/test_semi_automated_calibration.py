@@ -340,6 +340,25 @@ class TestDetectChains:
         assert cfs[0].chainDetection.isChained is True
         assert cfs[1].chainDetection.isChained is True
 
+    def test_shared_pair_table_extends_detection(self):
+        """access-control → theft is in the canonical pair table (shared with
+        phase 6.7) but was absent from phase 7's old local list. With distinct
+        files (no shared token), only the complementary-pair signal can link
+        these — so this asserts the unified table is in effect."""
+        cfs = [
+            SeverityCalibrationFinding(findingId="F-1", severitySuggestion="Medium"),
+            SeverityCalibrationFinding(findingId="F-2", severitySuggestion="High"),
+        ]
+        findings = [
+            {"id": "F-1", "classification": "access-control",
+             "affectedCode": "src/Admin.sol:setOwner()"},
+            {"id": "F-2", "classification": "theft",
+             "affectedCode": "src/Vault.sol:withdraw()"},
+        ]
+        detect_chains(cfs, findings, [])
+        assert cfs[0].chainDetection.isChained is True
+        assert cfs[1].chainDetection.isChained is True
+
 
 # ── 7B.3  Condition Annotation ───────────────────────────────────────────
 

@@ -2649,6 +2649,7 @@ class ChainStep:
     precondition: str = ""
     postcondition: str = ""
     callSequence: list[str] = field(default_factory=list)
+    provenance: str = "validated"   # validated | candidate
 
 
 @dataclass

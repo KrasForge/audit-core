@@ -2700,7 +2700,10 @@ def _render_exploit_chains(d: dict) -> str:
         steps = chain.get("steps", [])
         parts.append(_table(
             ["#", "Role", "Finding", "Classification", "Precondition", "Postcondition"],
-            [[str(s.get("order", "")), s.get("role", ""), s.get("findingId", ""),
+            [[str(s.get("order", "")), s.get("role", ""),
+              s.get("findingId", "") + (
+                  " _(candidate)_" if s.get("provenance", "validated") != "validated"
+                  else ""),
               s.get("classification", ""), s.get("precondition", ""),
               s.get("postcondition", "")] for s in steps],
         ))
