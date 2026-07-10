@@ -50,9 +50,10 @@ A single bug class can produce different impact categories depending on context.
 | 19. Compiler & Pragma Safety | 4 | 4 | 0 |
 | 20. Source Integrity | 5 | 5 | 0 |
 | 21. Restaking / LST-LRT | 5 | 5 | 0 |
-| **Total** | **174** | **158** | **16** |
+| 22. Economic / Game-Theoretic | 11 | 0 | 11 |
+| **Total** | **185** | **158** | **27** |
 
-> Counts are the real bug-class rows in each class file; class 14 additionally carries one reserved placeholder (14.8) that is not counted. The 16 open gaps are the pull-oracle (4.11–4.14), Permit2 (9.10–9.12), LayerZero-v2/CCIP (11.13–11.15), ZK/circuit (16.4–16.8), and account-abstraction aggregator (17.5) rows that have no dedicated detector yet and rely on the manual review lanes ([4.17](../4.%20manual-review/4C/4.17%20oracle%20manipulation%20review.md), [4.18](../4.%20manual-review/4C/4.18%20signature%20and%20replay%20review.md), [4.19](../4.%20manual-review/4C/4.19%20cryptographic%20primitives%20review.md), [4.20](../4.%20manual-review/4C/4.20%20account%20abstraction%20and%20delegation%20review.md), [5.12](../5.%20dynamic-analysis/5C/5.12%20zk%20circuit%20analysis.md)).
+> Counts are the real bug-class rows in each class file; class 14 additionally carries one reserved placeholder (14.8) that is not counted. The 27 open gaps have no dedicated static detector and rely on the manual review / modeling lanes: pull-oracle (4.11–4.14), Permit2 (9.10–9.12), LayerZero-v2/CCIP (11.13–11.15), ZK/circuit (16.4–16.8), account-abstraction aggregator (17.5), and the whole economic / game-theoretic class (22.1–22.11 — incentive bugs are not statically decidable). Lanes: [4.5](../4.%20manual-review/4C/4.5%20economic%20game-theoretic%20review.md), [4.17](../4.%20manual-review/4C/4.17%20oracle%20manipulation%20review.md), [4.18](../4.%20manual-review/4C/4.18%20signature%20and%20replay%20review.md), [4.19](../4.%20manual-review/4C/4.19%20cryptographic%20primitives%20review.md), [4.20](../4.%20manual-review/4C/4.20%20account%20abstraction%20and%20delegation%20review.md), [5.12](../5.%20dynamic-analysis/5C/5.12%20zk%20circuit%20analysis.md), [6.3](../6.%20exploit-development/6C/6.3%20incentive-to-exploit%20check.md).
 
 Legend:
 - ✅ Tracked — the pipeline has an explicit detector, classification, pattern-match, **or a structured review / assumption lane** for this bug class
