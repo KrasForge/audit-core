@@ -49,7 +49,7 @@ A single bug class can produce different impact categories depending on context.
 | 18. EIP-7702 Delegated EOA | 6 | 6 | 0 |
 | 19. Compiler & Pragma Safety | 4 | 4 | 0 |
 | 20. Source Integrity | 5 | 5 | 0 |
-| 21. Restaking / LST-LRT | 5 | 5 | 0 |
+| 21. Restaking / LST-LRT | 7 | 7 | 0 |
 | 22. Economic / Game-Theoretic | 11 | 0 | 11 |
 | 23. Reward / Emissions Accounting | 7 | 7 | 0 |
 | 24. Liquidation & Bad Debt | 8 | 8 | 0 |
@@ -58,7 +58,7 @@ A single bug class can produce different impact categories depending on context.
 | 27. NFT Marketplace / Order Settlement | 6 | 6 | 0 |
 | 28. Auction & Mechanism Settlement | 6 | 6 | 0 |
 | 29. Bonding Curve / Launchpad / Token Sale | 5 | 5 | 0 |
-| **Total** | **284** | **238** | **46** |
+| **Total** | **286** | **240** | **46** |
 
 > Counts are the real bug-class rows in each class file; class 14 additionally carries one reserved placeholder (14.8) that is not counted. The 46 open gaps have no dedicated static detector and rely on the manual review / modeling lanes: ERC-2771 + Safe modules (2.11–2.13), pull-oracle (4.11–4.14), emerging standards (6.17–6.19), Permit2 (9.10–9.12), EIP-712 encoding (9.13–9.15), P-256 / passkey (9.19–9.20), BLS12-381 (9.26–9.27), ve-checkpoint (10.6–10.8), LayerZero-v2/CCIP (11.13–11.15), payable-multicall (13.7), PSM + vault-strategy (14.14–14.15), ZK/circuit (16.4–16.8), account-abstraction aggregator (17.5), and the whole economic / game-theoretic class (22.1–22.11 — incentive bugs are not statically decidable). The liquidation (24), perpetuals (25), RWA (26), NFT-marketplace (27), auction (28), and bonding-curve (29) classes are tracked-via-lane (4.23 / 4.24 / 4.25 / 4.27 / 4.28 / 4.29), not detector-backed. Lanes: [4.5](../4.%20manual-review/4C/4.5%20economic%20game-theoretic%20review.md), [4.17](../4.%20manual-review/4C/4.17%20oracle%20manipulation%20review.md), [4.18](../4.%20manual-review/4C/4.18%20signature%20and%20replay%20review.md), [4.19](../4.%20manual-review/4C/4.19%20cryptographic%20primitives%20review.md), [4.20](../4.%20manual-review/4C/4.20%20account%20abstraction%20and%20delegation%20review.md), [4.21](../4.%20manual-review/4C/4.21%20reward%20and%20emissions%20accounting%20review.md), [4.22](../4.%20manual-review/4C/4.22%20randomness%20and%20vrf%20review.md), [4.23](../4.%20manual-review/4C/4.23%20liquidation%20and%20bad-debt%20review.md), [4.24](../4.%20manual-review/4C/4.24%20perpetuals%20and%20derivatives%20review.md), [4.25](../4.%20manual-review/4C/4.25%20rwa%20and%20compliance%20review.md), [4.26](../4.%20manual-review/4C/4.26%20amm%20invariant%20and%20pool-math%20review.md), [4.27](../4.%20manual-review/4C/4.27%20nft%20marketplace%20and%20order-settlement%20review.md), [4.28](../4.%20manual-review/4C/4.28%20auction%20and%20mechanism-settlement%20review.md), [4.29](../4.%20manual-review/4C/4.29%20bonding%20curve%20and%20launchpad%20review.md), [5.12](../5.%20dynamic-analysis/5C/5.12%20zk%20circuit%20analysis.md), [6.3](../6.%20exploit-development/6C/6.3%20incentive-to-exploit%20check.md).
 
@@ -699,10 +699,14 @@ Backed by `restaking-scan` (`restaking-pack.md`); manual side in 4.2 accounting 
 | 21.3 | Slashing rounding leak | A `slash` path computes the loss by raw division with no explicit rounding direction → rounding under slashing leaks value from the pool | ✅ | `restaking-scan` `slashing-accounting` |
 | 21.4 | Delegation share-math rounding | An `undelegate` / share-removal path converts delegated shares to underlying with a raw division and no rounding guard → drift on every delegation exit | ✅ | `restaking-scan` `delegation-share-math` |
 | 21.5 | Collateral depeg mispricing | A dependent protocol values an LST/LRT via `getRate` with no depeg / deviation guard → a collateral depeg is priced at par and under-collateralized debt looks solvent | ✅ | `restaking-scan` `collateral-depeg` |
+| 21.6 | Deposit / withdrawal-credential front-run | A native-ETH staking pool that batches user ETH and calls the beacon `DepositContract` is front-runnable: an attacker who submits a deposit for the same validator pubkey with attacker-controlled withdrawal credentials before the pool's own `deposit` captures the 32 ETH (the historical Lido deposit-front-running class). Rooted in trusting an operator-supplied pubkey / credentials with no deposit-data-root / front-run guard | ✅ | Review `4.2 accounting`; assumption audit (2.1.3); `restaking-scan` (operator-key trust) |
+| 21.7 | Consensus-layer balance / rebase oracle | The LST rebase is driven by an oracle report of the pool's consensus-layer (beacon) validator balance and rewards; a missing sanity bound on the reported delta, a weak quorum / single reporter, or an unbounded per-report change → a wrong or manipulated report over- or under-states `totalPooledEther`, mis-pricing every share (cross-ref 4.4 multi-oracle, 21.5 depeg) | ✅ | Review `4.2 accounting` + `4.17` oracle; `restaking-scan` (exchange-rate) |
 
 ### Detection Approach for Gaps
 
 **21.1–21.5 — Restaking (`restaking-scan`):** Flags an exchange rate built from a raw ratio with no donation mitigation, a withdrawal-queue claim that never marks the request processed, `slash` / `undelegate` share math that divides without a rounding direction, and an LST priced via `getRate` with no depeg guard. Pairs with the Phase-5 restaking invariant templates and the 4.2 accounting review.
+
+**21.6–21.7 — Native-ETH staking pool:** The deposit-front-run (21.6) is an assumption-audit item (2.1.3) — confirm the pool commits the deposit-data-root and can't be front-run into attacker withdrawal credentials, and that operator-supplied validator keys are vetted (no duplicate / reused / invalid key). For the rebase oracle (21.7), confirm the consensus-layer balance report is quorum-gated and sanity-bounded per report (a max positive / negative delta), so a single or malicious reporter can't mis-state `totalPooledEther` and mis-price shares (cross-ref 4.4).
 
 ---
 
