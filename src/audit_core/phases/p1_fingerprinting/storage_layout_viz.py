@@ -54,8 +54,15 @@ def _is_upgradeable(fingerprint: dict) -> bool:
 
 
 def _scope_contracts(scope: dict) -> list[str]:
-    """Extract target contract names from scope.json."""
-    contracts = scope.get("target", {}).get("contracts", [])
+    """Extract target contract names from scope.json.
+
+    The in-scope contract paths live in the top-level ``inScope`` list;
+    ``TargetRepo`` has no ``contracts`` field. The remaining lookups are
+    defensive fallbacks for non-standard scope shapes.
+    """
+    contracts = scope.get("inScope") or []
+    if not contracts:
+        contracts = scope.get("target", {}).get("contracts", [])
     if not contracts:
         contracts = scope.get("scope", {}).get("contracts", [])
     if not contracts:
