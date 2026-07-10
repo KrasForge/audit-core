@@ -55,9 +55,10 @@ A single bug class can produce different impact categories depending on context.
 | 24. Liquidation & Bad Debt | 8 | 8 | 0 |
 | 25. Perpetuals & Derivatives | 7 | 7 | 0 |
 | 26. RWA / Permissioned Tokens | 5 | 5 | 0 |
-| **Total** | **267** | **221** | **46** |
+| 27. NFT Marketplace / Order Settlement | 6 | 6 | 0 |
+| **Total** | **273** | **227** | **46** |
 
-> Counts are the real bug-class rows in each class file; class 14 additionally carries one reserved placeholder (14.8) that is not counted. The 46 open gaps have no dedicated static detector and rely on the manual review / modeling lanes: ERC-2771 + Safe modules (2.11–2.13), pull-oracle (4.11–4.14), emerging standards (6.17–6.19), Permit2 (9.10–9.12), EIP-712 encoding (9.13–9.15), P-256 / passkey (9.19–9.20), BLS12-381 (9.26–9.27), ve-checkpoint (10.6–10.8), LayerZero-v2/CCIP (11.13–11.15), payable-multicall (13.7), PSM + vault-strategy (14.14–14.15), ZK/circuit (16.4–16.8), account-abstraction aggregator (17.5), and the whole economic / game-theoretic class (22.1–22.11 — incentive bugs are not statically decidable). The liquidation (24), perpetuals (25), and RWA (26) classes are tracked-via-lane (4.23 / 4.24 / 4.25), not detector-backed. Lanes: [4.5](../4.%20manual-review/4C/4.5%20economic%20game-theoretic%20review.md), [4.17](../4.%20manual-review/4C/4.17%20oracle%20manipulation%20review.md), [4.18](../4.%20manual-review/4C/4.18%20signature%20and%20replay%20review.md), [4.19](../4.%20manual-review/4C/4.19%20cryptographic%20primitives%20review.md), [4.20](../4.%20manual-review/4C/4.20%20account%20abstraction%20and%20delegation%20review.md), [4.21](../4.%20manual-review/4C/4.21%20reward%20and%20emissions%20accounting%20review.md), [4.22](../4.%20manual-review/4C/4.22%20randomness%20and%20vrf%20review.md), [4.23](../4.%20manual-review/4C/4.23%20liquidation%20and%20bad-debt%20review.md), [4.24](../4.%20manual-review/4C/4.24%20perpetuals%20and%20derivatives%20review.md), [4.25](../4.%20manual-review/4C/4.25%20rwa%20and%20compliance%20review.md), [5.12](../5.%20dynamic-analysis/5C/5.12%20zk%20circuit%20analysis.md), [6.3](../6.%20exploit-development/6C/6.3%20incentive-to-exploit%20check.md).
+> Counts are the real bug-class rows in each class file; class 14 additionally carries one reserved placeholder (14.8) that is not counted. The 46 open gaps have no dedicated static detector and rely on the manual review / modeling lanes: ERC-2771 + Safe modules (2.11–2.13), pull-oracle (4.11–4.14), emerging standards (6.17–6.19), Permit2 (9.10–9.12), EIP-712 encoding (9.13–9.15), P-256 / passkey (9.19–9.20), BLS12-381 (9.26–9.27), ve-checkpoint (10.6–10.8), LayerZero-v2/CCIP (11.13–11.15), payable-multicall (13.7), PSM + vault-strategy (14.14–14.15), ZK/circuit (16.4–16.8), account-abstraction aggregator (17.5), and the whole economic / game-theoretic class (22.1–22.11 — incentive bugs are not statically decidable). The liquidation (24), perpetuals (25), RWA (26), and NFT-marketplace (27) classes are tracked-via-lane (4.23 / 4.24 / 4.25 / 4.27), not detector-backed. Lanes: [4.5](../4.%20manual-review/4C/4.5%20economic%20game-theoretic%20review.md), [4.17](../4.%20manual-review/4C/4.17%20oracle%20manipulation%20review.md), [4.18](../4.%20manual-review/4C/4.18%20signature%20and%20replay%20review.md), [4.19](../4.%20manual-review/4C/4.19%20cryptographic%20primitives%20review.md), [4.20](../4.%20manual-review/4C/4.20%20account%20abstraction%20and%20delegation%20review.md), [4.21](../4.%20manual-review/4C/4.21%20reward%20and%20emissions%20accounting%20review.md), [4.22](../4.%20manual-review/4C/4.22%20randomness%20and%20vrf%20review.md), [4.23](../4.%20manual-review/4C/4.23%20liquidation%20and%20bad-debt%20review.md), [4.24](../4.%20manual-review/4C/4.24%20perpetuals%20and%20derivatives%20review.md), [4.25](../4.%20manual-review/4C/4.25%20rwa%20and%20compliance%20review.md), [4.26](../4.%20manual-review/4C/4.26%20amm%20invariant%20and%20pool-math%20review.md), [4.27](../4.%20manual-review/4C/4.27%20nft%20marketplace%20and%20order-settlement%20review.md), [5.12](../5.%20dynamic-analysis/5C/5.12%20zk%20circuit%20analysis.md), [6.3](../6.%20exploit-development/6C/6.3%20incentive-to-exploit%20check.md).
 
 Legend:
 - ✅ Tracked — the pipeline has an explicit detector, classification, pattern-match, **or a structured review / assumption lane** for this bug class
@@ -858,6 +859,42 @@ transfer never reverts. Treat it like a protocol-wide blocklist (6.8). Confirm e
 balance-moving entry point routes through `canTransfer`, enumerate the agent's
 force/freeze/recover powers against protocol-held balances, and bound the identity
 registry's trusted issuers.
+
+---
+
+## 27. NFT Marketplace / Order Settlement
+
+Canonical bug class IDs: `nft-marketplace`, `order-settlement`
+
+NFT marketplaces and order-settlement engines (Seaport, Blur, Wyvern, LooksRare,
+Reservoir, and their forks) settle a *signed off-chain order* against on-chain
+transfers — so their bugs live in order authentication, consideration matching,
+approval scope, and the fee / royalty path, not in the ERC-721/1155 token itself
+(callback reentrancy is 1.7; ERC-2981 / ERC-4907 metadata is 6.18 / 6.19). Backed by
+the Phase-4.27 NFT-marketplace / order-settlement review lane and the `token` /
+`signature` categories.
+
+| # | Bug Class | Description | Status | Pipeline Reference |
+|---|---|---|---|---|
+| 27.1 | Order signature replay / stale fill | A marketplace order is a signed off-chain message; the order hash isn't bound to a consumed nonce or a cancellation registry, a partially-fillable order doesn't track the filled fraction, or `cancel` / `incrementCounter` doesn't actually invalidate outstanding signatures → the same order fills more than intended, or a cancelled / expired order still settles | ✅ | Review `4.27`; `signature` category (cross-ref 9.1) |
+| 27.2 | Royalty / fee stripping | A sale routes through a path that skips the royalty / marketplace-fee hook (ERC-2981 is advisory metadata, 6.18), a zone / conduit / validator meant to enforce fees is bypassable, or the fee is computed on a manipulable price → creators / protocol lose fees, or fee accounting under- or over-charges | ✅ | Review `4.27` (cross-ref 6.18) |
+| 27.3 | Approval-scope / conduit abuse | A `setApprovalForAll` to the marketplace (or a Seaport conduit channel) is over-broad or left standing after a delisting; a malicious order, zone, or conduit moves an NFT the owner didn't intend, or a token approved for one listing is swept via another | ✅ | Review `4.27`; authorization review `4.3` |
+| 27.4 | Consideration / criteria-order mismatch | The matched consideration (payment recipients, amounts, items) isn't fully validated against the offer — a criteria / trait-based (collection) order accepts an item outside its Merkle criteria, the consideration is under-paid or mis-routed, or native-ETH vs WETH is confused → the seller is under-paid or the wrong item transfers | ✅ | Review `4.27`; crypto-primitives `4.19` (criteria Merkle proof, 9.8) |
+| 27.5 | On-chain metadata / tokenURI injection | A fully-on-chain NFT builds `tokenURI` SVG / JSON from unsanitized user input (name, attributes) → `data:` / HTML / script injection rendered by marketplaces and wallets; or a `tokenURI` that reverts or returns unbounded data griefs indexers and any on-chain consumer (return-bomb cousin, 8.3) | ✅ | Review `4.27` (cross-ref 8.3, 15) |
+| 27.6 | ERC-721A / lazy batch-mint accounting | ERC-721A-style lazy batch minting (ownership derived by scanning from `_startTokenId`) mishandles the start id, burned-token ownership resolution, or the per-address / per-tx mint cap → a mint that exceeds the cap, a wrong `ownerOf` after burns, or an unbounded ownership scan that DoSes a transfer | ✅ | Review `4.27`; `dos-griefing` (cross-ref 8.1) |
+
+### Detection Approach for Gaps
+
+No open detection gaps — every row rides the 4.27 review lane plus the `token` /
+`signature` categories. The highest-frequency finding is order authentication
+(**27.1**): reconstruct the order hash, confirm it binds a consumed nonce / counter
+and honours cancellation and expiry, and that partial fills track the filled amount.
+For **27.4**, walk the consideration matching for every order type (basic, standard,
+criteria, advanced) and confirm each item and recipient is validated against the
+signed offer. Treat marketplace approvals (**27.3**) as standing powers — enumerate
+what a stale `setApprovalForAll` or conduit channel can move. Sanitize or reject
+untrusted input in an on-chain `tokenURI` (**27.5**), and boundary-test lazy-mint
+ownership resolution across burns and cap edges (**27.6**).
 
 ---
 
