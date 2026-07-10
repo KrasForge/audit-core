@@ -133,6 +133,10 @@ them all at once with [`scan-all`](scan-all.md).
 | [ERC-4337 account abstraction](erc4337-aa.md) | `aa-scan` | Paymaster drain, missing EntryPoint checks, validation storage-access rules, initCode front-running |
 | [ERC-7683 cross-chain intents](erc7683-intents.md) | `intent-scan` | Unvalidated filler data, unbound settlement oracle, missing deadline enforcement, filler-controlled repayment |
 | [ERC-6900 / ERC-7579 modular accounts](modular-account.md) | `modular-account-scan` | Unguarded module install, missing module-type check, validator selector bypass, unnamespaced module storage |
+| [ERC-6551 token-bound accounts](erc6551-tba.md) | `tba-scan` | Unauthorized execute, cached owner not following the NFT, signer validation without an owner check |
+| [ERC-6492 / ERC-7739 smart-account signatures](smart-account-sig.md) | `account-sig-scan` | Cross-account 1271 replay (no account-domain binding), no ERC-6492 support for counterfactual signers |
+| [ERC-7281 / ERC-7802 crosschain tokens](xerc20.md) | `xerc20-scan` | Mint/burn with no per-bridge rate limit, `crosschainMint`/`Burn` with no caller authorisation |
+| [ERC-7710/7715 / 7484 / 7674 AA extensions](aa-extensions.md) | `aa-ext-scan` | Delegation with no caveat enforcement, module install with no registry attestation, transient approval live across a call |
 
 Transient-storage accounting hazards (EIP-1153 dangling/stale/gated transient
 state) are covered by the `standard_static_analyzers` reentrancy-lock scan; see

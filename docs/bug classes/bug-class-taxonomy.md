@@ -34,18 +34,18 @@ A single bug class can produce different impact categories depending on context.
 | 3. Arithmetic & Precision | 10 | 10 | 0 |
 | 4. Oracle & Price Manipulation | 14 | 10 | 4 |
 | 5. MEV & Transaction Ordering | 6 | 6 | 0 |
-| 6. Token Standard Issues | 19 | 16 | 3 |
+| 6. Token Standard Issues | 20 | 17 | 3 |
 | 7. Upgrade & Proxy | 11 | 11 | 0 |
 | 8. Denial of Service / Griefing | 11 | 11 | 0 |
-| 9. Signature & Cryptography | 20 | 12 | 8 |
+| 9. Signature & Cryptography | 22 | 14 | 8 |
 | 10. Governance & Voting | 8 | 5 | 3 |
-| 11. Cross-Chain / Bridge | 18 | 15 | 3 |
+| 11. Cross-Chain / Bridge | 20 | 17 | 3 |
 | 12. Flash Loan & Composability | 7 | 7 | 0 |
 | 13. EVM-Level / Low-Level | 12 | 11 | 1 |
 | 14. Logic Errors (Protocol-Specific) | 15 | 13 | 2 |
 | 15. Information Disclosure | 3 | 3 | 0 |
 | 16. ZK / Circuit Verifier | 8 | 3 | 5 |
-| 17. Account Abstraction (ERC-4337) | 9 | 8 | 1 |
+| 17. Account Abstraction (ERC-4337) | 14 | 13 | 1 |
 | 18. EIP-7702 Delegated EOA | 5 | 5 | 0 |
 | 19. Compiler & Pragma Safety | 4 | 4 | 0 |
 | 20. Source Integrity | 5 | 5 | 0 |
@@ -55,7 +55,7 @@ A single bug class can produce different impact categories depending on context.
 | 24. Liquidation & Bad Debt | 8 | 8 | 0 |
 | 25. Perpetuals & Derivatives | 7 | 7 | 0 |
 | 26. RWA / Permissioned Tokens | 5 | 5 | 0 |
-| **Total** | **248** | **204** | **44** |
+| **Total** | **258** | **214** | **44** |
 
 > Counts are the real bug-class rows in each class file; class 14 additionally carries one reserved placeholder (14.8) that is not counted. The 44 open gaps have no dedicated static detector and rely on the manual review / modeling lanes: ERC-2771 + Safe modules (2.11–2.13), pull-oracle (4.11–4.14), emerging standards (6.17–6.19), Permit2 (9.10–9.12), EIP-712 encoding (9.13–9.15), P-256 / passkey (9.19–9.20), ve-checkpoint (10.6–10.8), LayerZero-v2/CCIP (11.13–11.15), payable-multicall (13.7), PSM + vault-strategy (14.14–14.15), ZK/circuit (16.4–16.8), account-abstraction aggregator (17.5), and the whole economic / game-theoretic class (22.1–22.11 — incentive bugs are not statically decidable). The liquidation (24), perpetuals (25), and RWA (26) classes are tracked-via-lane (4.23 / 4.24 / 4.25), not detector-backed. Lanes: [4.5](../4.%20manual-review/4C/4.5%20economic%20game-theoretic%20review.md), [4.17](../4.%20manual-review/4C/4.17%20oracle%20manipulation%20review.md), [4.18](../4.%20manual-review/4C/4.18%20signature%20and%20replay%20review.md), [4.19](../4.%20manual-review/4C/4.19%20cryptographic%20primitives%20review.md), [4.20](../4.%20manual-review/4C/4.20%20account%20abstraction%20and%20delegation%20review.md), [4.21](../4.%20manual-review/4C/4.21%20reward%20and%20emissions%20accounting%20review.md), [4.22](../4.%20manual-review/4C/4.22%20randomness%20and%20vrf%20review.md), [4.23](../4.%20manual-review/4C/4.23%20liquidation%20and%20bad-debt%20review.md), [4.24](../4.%20manual-review/4C/4.24%20perpetuals%20and%20derivatives%20review.md), [4.25](../4.%20manual-review/4C/4.25%20rwa%20and%20compliance%20review.md), [5.12](../5.%20dynamic-analysis/5C/5.12%20zk%20circuit%20analysis.md), [6.3](../6.%20exploit-development/6C/6.3%20incentive-to-exploit%20check.md).
 
@@ -227,6 +227,7 @@ Rule categories: `token`
 | 6.17 | ERC-6909 operator / allowance model | The minimal multi-token standard (used by Uniswap v4 for claim tokens): an over-broad `setOperator(true)` grants transfer rights over *all* ids, or `transferFrom` confuses per-id `allowance` with operator approval → an unauthorized transfer of another holder's balance | ❌ | Manual — token / authorization review `4.3` |
 | 6.18 | ERC-2981 royalty assumed enforced | `royaltyInfo` is advisory metadata, not an on-chain transfer hook; code that assumes marketplaces enforce it, or that doesn't bound `royaltyAmount <= salePrice`, mis-handles or over-charges royalties | ❌ | Manual — token review |
 | 6.19 | ERC-4907 rental expiry | `userOf` / `setUser` expiry not honored (an expired renter keeps access to a gated function), or `setUser` lacks an owner/approved check → rental rights leak | ❌ | Manual — authorization review `4.3` |
+| 6.20 | ERC-7674 transient approval lifetime | An EIP-1153 transient (tx-scoped) approval set via `temporaryApprove` stays live until the end of the transaction; an approve-then-external-call in one function leaves the allowance spendable by a reentrant callee before it clears | ✅ | `aa-ext-scan` (`aa-extensions.md`) — transient-approval-live-callout |
 
 ### Detection Approach for Gaps
 
@@ -336,6 +337,8 @@ Rule categories: `signature`
 | 9.18 | VRF re-request / re-roll & funding grief | An unfavourable fulfilment can be discarded and re-requested (no one-request-per-round commitment), or subscription/LINK funding can be starved to stall fulfilment and freeze the dependent flow | ✅ | Review `4.22 randomness and vrf review` |
 | 9.19 | P-256 / secp256r1 signature validation | Passkey / WebAuthn wallets verify on the secp256**r1** curve, not `ecrecover`'s secp256k1: a RIP-7212 precompile-vs-Solidity-fallback divergence, missing low-s / malleability handling on the r1 curve, an unvalidated public key (not-on-curve / point at infinity), or a fallback verifier that silently accepts an invalid signature | ❌ | Manual — review `4.19 cryptographic primitives` / `4.18` |
 | 9.20 | WebAuthn / passkey assertion verification | The `authenticatorData` / `clientDataJSON` fields aren't fully bound — challenge, origin, type (`webauthn.get`), and RP-ID hash — so a signed assertion is replayed or cross-bound to another action/origin; or the passkey public key is rotatable without invalidating outstanding sessions | ❌ | Manual — review `4.19 cryptographic primitives` / `4.18` |
+| 9.21 | ERC-7739 cross-account signature replay | A smart-account ERC-1271 `isValidSignature` recovers over the raw hash without binding it to *this account* (its own EIP-712 domain / the nested `TypedDataSign`), so one signature is valid on every account that shares the signer | ✅ | `account-sig-scan` (`smart-account-sig.md`) — `sig-7739-cross-account-replay` |
+| 9.22 | ERC-6492 counterfactual-signer validation | A verifier validates a contract signature via ERC-1271 in a counterfactual-account context (EntryPoint / initCode) with no ERC-6492 support, so a signature from a not-yet-deployed smart account can't be validated (lockout) — or a naive unwrap deploys as a live side effect | ✅ | `account-sig-scan` — `sig-6492-counterfactual-unsupported` |
 
 ### Detection Approach for Gaps
 
@@ -402,6 +405,8 @@ Rule categories: `bridge`, `cross-chain`
 | 11.16 | L1→L2 address aliasing | An L1 contract's `msg.sender` seen on L2 is offset by `0x1111…1111` (Arbitrum/Optimism aliasing). A receiver that checks the *un-aliased* L1 address (or that applies the alias to an EOA) mis-authorizes the cross-domain caller — an access-control bypass or a message credited to the wrong sender | ✅ | Trust boundaries `targetChains`; assumption audit (2.1.3); review `4.6` |
 | 11.17 | L2 block-value semantics | `block.number` on Arbitrum is the *L1* block number, `block.timestamp` has L2-specific bounds/lag, and the sequencer controls ordering — using either as a clock, deadline, TWAP window, or randomness source breaks in ways an L1-tested contract never sees | ✅ | Trust boundaries `targetChains` / `gasModelRisks`; assumption audit (2.1.3); review `4.6` |
 | 11.18 | Retryable-ticket / cross-domain failure & refund | An L1→L2 retryable whose auto-redeem fails with no manual-redeem path (funds stuck), an unset or attacker-set `refundAddress` / `excessFeeRefundAddress`, or a front-runnable redeem → the cross-domain message strands funds or is misrouted | ✅ | Trust boundaries; review `4.6 lifecycle state review`; assumption audit (2.1.3) |
+| 11.19 | xERC20 bridge mint with no rate limit | An ERC-7281 (xERC20) `mint` / `burn` reachable by a bridge without consuming a per-bridge rate limit (`mintingCurrentLimitOf` / `_useMinterLimits`) → one compromised or misconfigured bridge mints unbounded, unbacked supply | ✅ | `xerc20-scan` (`xerc20.md`) — `xerc20-mint-no-rate-limit` |
+| 11.20 | ERC-7802 crosschain mint/burn authorization | A `crosschainMint` / `crosschainBurn` (Superchain interop) not gated to the authorised token bridge / crosschain messenger → anyone mints or burns the token | ✅ | `xerc20-scan` — `erc7802-crosschain-unauthorized` |
 
 ### Detection Approach for Gaps
 
@@ -580,6 +585,11 @@ EIP-7702 delegated-EOA hazards are separate (`eip7702-scan`).
 | 17.7 | Module type-confusion | `moduleTypeId` / interface not checked on install, so an execution module is installed as a validator (or vice-versa) | ✅ | `modular-account-scan` — module-type check |
 | 17.8 | Validation bypass via selector routing | Execution-module selector routing lets a call reach execution without passing the validation module | ✅ | `modular-account-scan` — validation/execution routing |
 | 17.9 | Unnamespaced module storage collision | ERC-7579 modules share the account's storage without namespacing → one module corrupts another's slots | ✅ | `modular-account-scan` — module storage isolation |
+| 17.10 | ERC-6551 token-bound account execute authority | An ERC-6551 account's `execute` / `executeCall` makes an arbitrary call or moves value without checking the caller is the current NFT owner / a valid signer → anyone drains the account | ✅ | `tba-scan` (`erc6551-tba.md`) — `tba-execute-unauthorized` |
+| 17.11 | ERC-6551 owner not derived from live NFT | The account's `owner()` reads a cached address instead of the live `IERC721(tokenContract).ownerOf(tokenId)`, so control doesn't follow the NFT on transfer — a former holder keeps control | ✅ | `tba-scan` — `tba-cached-owner` |
+| 17.12 | ERC-6551 signer validation without owner check | `isValidSigner` / `isValidSignature` returns its magic value without verifying the signer is the current token owner → a former owner keeps signing for the account | ✅ | `tba-scan` — `tba-signer-no-owner-check` |
+| 17.13 | ERC-7710/7715 delegation without caveat enforcement | A `redeemDelegation` executes without running the delegation's caveat enforcers (the scope the delegator granted) → the delegate acts beyond the intended permission | ✅ | `aa-ext-scan` (`aa-extensions.md`) — `erc7710-delegation-no-caveat` |
+| 17.14 | ERC-7484 module install without attestation | An `installModule` on an ERC-7579 account that trusts an ERC-7484 registry installs without querying it (`registry.check(module)`) → unvetted module code is installed | ✅ | `aa-ext-scan` — `erc7484-module-no-attestation` |
 
 ### Detection Approach for Gaps
 
