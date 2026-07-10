@@ -25,6 +25,7 @@ from audit_core.phases.p3_automated_triage.cross_referencing import (
     match_risk_cluster,
     match_top_risk_contract,
     run_cross_referencing,
+    score_attack_tree_leaf_coverage,
 )
 
 # ── helpers ────────────────────────────────────────────────────────────────
@@ -577,6 +578,64 @@ class TestMatchAttackTree:
             "oracle", "Price.sol", "flash loan oracle manipulation", trees,
         )
         assert "oracle" in result.lower()
+
+
+# ── score_attack_tree_leaf_coverage ────────────────────────────────────────
+
+
+class TestScoreAttackTreeLeafCoverage:
+    def _two_trees(self):
+        return [
+            {"id": "vault-exploit", "protocolType": "vault", "root": {
+                "goal": "Exploit vault", "type": "OR", "children": [
+                    {"goal": "First depositor inflation attack", "type": "LEAF",
+                     "children": []},
+                    {"goal": "Donate to manipulate share price", "type": "LEAF",
+                     "children": []},
+                ]}},
+            {"id": "bridge-exploit", "protocolType": "bridge", "root": {
+                "goal": "Exploit bridge", "type": "OR", "children": [
+                    {"goal": "Replay message on destination", "type": "LEAF",
+                     "children": []},
+                ]}},
+        ]
+
+    def test_distinct_trees_keyed_by_id_not_positional(self):
+        # Regression: previously keyed on a non-existent "name" field, so rows
+        # came out as opaque tree-0 / tree-1 labels.
+        triage = {"confirmedLeads": []}
+        cov = score_attack_tree_leaf_coverage(
+            {"attackTrees": self._two_trees()}, triage,
+        )
+        assert set(cov) == {"vault-exploit", "bridge-exploit"}
+        assert "tree-0" not in cov
+        assert cov["vault-exploit"]["totalLeaves"] == 2
+        assert cov["bridge-exploit"]["totalLeaves"] == 1
+
+    def test_covered_leaf_counted(self):
+        triage = {"confirmedLeads": [
+            {"reason": "first depositor inflation lets attacker steal funds",
+             "detector": "depositor-inflation"},
+        ]}
+        cov = score_attack_tree_leaf_coverage(
+            {"attackTrees": self._two_trees()}, triage,
+        )
+        assert cov["vault-exploit"]["covered"] == 1
+        assert cov["bridge-exploit"]["covered"] == 0
+
+    def test_nested_and_leaves_are_walked(self):
+        tree = {"id": "t", "protocolType": "p", "root": {
+            "goal": "root", "type": "OR", "children": [
+                {"goal": "multi-step goal", "type": "AND", "children": [
+                    {"goal": "step one alpha", "type": "LEAF", "children": []},
+                    {"goal": "step two bravo", "type": "LEAF", "children": []},
+                ]},
+            ]}}
+        cov = score_attack_tree_leaf_coverage(
+            {"attackTrees": [tree]}, {"confirmedLeads": []},
+        )
+        # the AND node is not a leaf; its two children are
+        assert cov["t"]["totalLeaves"] == 2
 
 
 # ── match_privilege_matrix ─────────────────────────────────────────────────

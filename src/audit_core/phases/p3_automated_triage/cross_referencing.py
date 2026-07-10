@@ -1172,12 +1172,7 @@ def score_attack_tree_leaf_coverage(threat_model: dict, triage: dict) -> dict:
     def _walk_leaves(node: dict) -> list[str]:
         children = node.get("children", [])
         if not children:
-            label = (
-                node.get("step", "")
-                or node.get("goal", "")
-                or node.get("label", "")
-                or node.get("name", "")
-            )
+            label = node.get("goal", "")
             return [label] if label else []
         leaves: list[str] = []
         for child in children:
@@ -1186,7 +1181,10 @@ def score_attack_tree_leaf_coverage(threat_model: dict, triage: dict) -> dict:
 
     result: dict = {}
     for tree in attack_trees:
-        name = tree.get("name", "")
+        # Key by the tree's id (fall back to protocolType), consistent with
+        # match_attack_tree. The AttackTree model has no "name" field, so an
+        # index fallback keeps distinct keys if both are somehow blank.
+        tree_id = tree.get("id") or tree.get("protocolType") or f"tree-{len(result)}"
         root = tree.get("root", tree)
         leaves = _walk_leaves(root)
 
@@ -1200,7 +1198,7 @@ def score_attack_tree_leaf_coverage(threat_model: dict, triage: dict) -> dict:
             else:
                 uncovered_leaves.append(leaf)
 
-        result[name or f"tree-{len(result)}"] = {
+        result[tree_id] = {
             "totalLeaves": len(leaves),
             "covered": len(covered_leaves),
             "uncoveredLeaves": uncovered_leaves,
