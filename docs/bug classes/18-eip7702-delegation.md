@@ -17,7 +17,10 @@ rest of the account-abstraction family in the Phase-4
 | 18.3 | Unprotected delegation init | The delegated account's initializer / setup is callable by anyone (no `_disableInitializers`-equivalent) → an attacker seizes the delegated EOA | ✅ | `eip7702-scan` — unprotected delegation init |
 | 18.4 | `tx.origin` / EOA assumptions under delegation | Logic assuming `tx.origin` is a plain EOA, or that an EOA cannot make a contract call, breaks once the EOA delegates to code | ✅ | `eip7702-scan`; `account-compat-scan` |
 | 18.5 | Delegate-target trust | The EOA delegates to an upgradeable / attacker-influenced implementation, or a shared delegate that many EOAs point at (shared-storage assumptions) | ✅ | `eip7702-scan` — delegate-target trust |
+| 18.6 | ERC-7914 standing native-ETH allowance | ERC-7914 lets a spender pull native ETH from a 7702-delegated EOA via a signed/standing allowance (`transferFromNative`). An unbounded or never-decremented native allowance lets the spender drain the account's entire ETH balance across calls — the native-ETH analogue of an infinite ERC-20 approval, but on the user's own EOA | ✅ | `eip7702-scan` — `erc7914-standing-native-allowance` |
 
 ## Detection Approach for Gaps
 
 **18.1–18.5 — EIP-7702 (`eip7702-scan`):** Flags is-EOA checks that a delegated EOA defeats (`extcodesize`/`code.length`/`tx.origin == msg.sender` as an EOA gate), storage slots reused across a re-delegation, delegation initializers callable by anyone, `tx.origin`/EOA-only assumptions, and trust in a mutable or shared delegate target. Treat a 7702 EOA as *code that can also originate a transaction* — neither purely an EOA nor a standard contract.
+
+**18.6 — ERC-7914 (`eip7702-scan`):** Flags a `transferFromNative` that pulls native ETH without decrementing a per-spender native allowance. Because a 7702 EOA can now grant a *standing* native-ETH allowance over its own balance, an unbounded or unconsumed allowance is drainable — bound it per spender and decrement on use, and treat the approve step as a phishing target (cf. the 7702 delegation-phishing vector).

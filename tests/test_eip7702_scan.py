@@ -52,6 +52,34 @@ contract Token {
 }
 """
 
+# Bad: ERC-7914 transferFromNative pulls native ETH without decrementing a
+# per-spender allowance — a standing/unbounded native allowance.
+BAD_7914 = """
+contract Native7914 {
+    mapping(address => mapping(address => uint256)) public nativeAllowance;
+    function transferFromNative(address from, address to, uint256 amount)
+        external returns (bool)
+    {
+        (bool ok, ) = to.call{value: amount}("");
+        return ok;
+    }
+}
+"""
+
+# Good: transferFromNative decrements the per-spender native allowance.
+GOOD_7914 = """
+contract Native7914Safe {
+    mapping(address => mapping(address => uint256)) public nativeAllowance;
+    function transferFromNative(address from, address to, uint256 amount)
+        external returns (bool)
+    {
+        nativeAllowance[from][msg.sender] -= amount;
+        (bool ok, ) = to.call{value: amount}("");
+        return ok;
+    }
+}
+"""
+
 
 def _shapes(src: str) -> set[str]:
     return {i.shape for i in find_eip7702_issues([("D.sol", src)])}
@@ -79,6 +107,14 @@ def test_good_delegate_quiet():
 
 def test_clean_contract_quiet():
     assert _shapes(CLEAN) == set()
+
+
+def test_erc7914_standing_native_allowance_flagged():
+    assert "erc7914-standing-native-allowance" in _shapes(BAD_7914)
+
+
+def test_erc7914_bounded_allowance_quiet():
+    assert "erc7914-standing-native-allowance" not in _shapes(GOOD_7914)
 
 
 def _repo(tmp_path: Path) -> Path:

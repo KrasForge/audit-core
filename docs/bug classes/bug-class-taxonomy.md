@@ -37,7 +37,7 @@ A single bug class can produce different impact categories depending on context.
 | 6. Token Standard Issues | 20 | 17 | 3 |
 | 7. Upgrade & Proxy | 11 | 11 | 0 |
 | 8. Denial of Service / Griefing | 11 | 11 | 0 |
-| 9. Signature & Cryptography | 22 | 14 | 8 |
+| 9. Signature & Cryptography | 25 | 17 | 8 |
 | 10. Governance & Voting | 8 | 5 | 3 |
 | 11. Cross-Chain / Bridge | 20 | 17 | 3 |
 | 12. Flash Loan & Composability | 7 | 7 | 0 |
@@ -46,7 +46,7 @@ A single bug class can produce different impact categories depending on context.
 | 15. Information Disclosure | 3 | 3 | 0 |
 | 16. ZK / Circuit Verifier | 8 | 3 | 5 |
 | 17. Account Abstraction (ERC-4337) | 14 | 13 | 1 |
-| 18. EIP-7702 Delegated EOA | 5 | 5 | 0 |
+| 18. EIP-7702 Delegated EOA | 6 | 6 | 0 |
 | 19. Compiler & Pragma Safety | 4 | 4 | 0 |
 | 20. Source Integrity | 5 | 5 | 0 |
 | 21. Restaking / LST-LRT | 5 | 5 | 0 |
@@ -55,7 +55,7 @@ A single bug class can produce different impact categories depending on context.
 | 24. Liquidation & Bad Debt | 8 | 8 | 0 |
 | 25. Perpetuals & Derivatives | 7 | 7 | 0 |
 | 26. RWA / Permissioned Tokens | 5 | 5 | 0 |
-| **Total** | **258** | **214** | **44** |
+| **Total** | **262** | **218** | **44** |
 
 > Counts are the real bug-class rows in each class file; class 14 additionally carries one reserved placeholder (14.8) that is not counted. The 44 open gaps have no dedicated static detector and rely on the manual review / modeling lanes: ERC-2771 + Safe modules (2.11–2.13), pull-oracle (4.11–4.14), emerging standards (6.17–6.19), Permit2 (9.10–9.12), EIP-712 encoding (9.13–9.15), P-256 / passkey (9.19–9.20), ve-checkpoint (10.6–10.8), LayerZero-v2/CCIP (11.13–11.15), payable-multicall (13.7), PSM + vault-strategy (14.14–14.15), ZK/circuit (16.4–16.8), account-abstraction aggregator (17.5), and the whole economic / game-theoretic class (22.1–22.11 — incentive bugs are not statically decidable). The liquidation (24), perpetuals (25), and RWA (26) classes are tracked-via-lane (4.23 / 4.24 / 4.25), not detector-backed. Lanes: [4.5](../4.%20manual-review/4C/4.5%20economic%20game-theoretic%20review.md), [4.17](../4.%20manual-review/4C/4.17%20oracle%20manipulation%20review.md), [4.18](../4.%20manual-review/4C/4.18%20signature%20and%20replay%20review.md), [4.19](../4.%20manual-review/4C/4.19%20cryptographic%20primitives%20review.md), [4.20](../4.%20manual-review/4C/4.20%20account%20abstraction%20and%20delegation%20review.md), [4.21](../4.%20manual-review/4C/4.21%20reward%20and%20emissions%20accounting%20review.md), [4.22](../4.%20manual-review/4C/4.22%20randomness%20and%20vrf%20review.md), [4.23](../4.%20manual-review/4C/4.23%20liquidation%20and%20bad-debt%20review.md), [4.24](../4.%20manual-review/4C/4.24%20perpetuals%20and%20derivatives%20review.md), [4.25](../4.%20manual-review/4C/4.25%20rwa%20and%20compliance%20review.md), [5.12](../5.%20dynamic-analysis/5C/5.12%20zk%20circuit%20analysis.md), [6.3](../6.%20exploit-development/6C/6.3%20incentive-to-exploit%20check.md).
 
@@ -339,6 +339,9 @@ Rule categories: `signature`
 | 9.20 | WebAuthn / passkey assertion verification | The `authenticatorData` / `clientDataJSON` fields aren't fully bound — challenge, origin, type (`webauthn.get`), and RP-ID hash — so a signed assertion is replayed or cross-bound to another action/origin; or the passkey public key is rotatable without invalidating outstanding sessions | ❌ | Manual — review `4.19 cryptographic primitives` / `4.18` |
 | 9.21 | ERC-7739 cross-account signature replay | A smart-account ERC-1271 `isValidSignature` recovers over the raw hash without binding it to *this account* (its own EIP-712 domain / the nested `TypedDataSign`), so one signature is valid on every account that shares the signer | ✅ | `account-sig-scan` (`smart-account-sig.md`) — `sig-7739-cross-account-replay` |
 | 9.22 | ERC-6492 counterfactual-signer validation | A verifier validates a contract signature via ERC-1271 in a counterfactual-account context (EntryPoint / initCode) with no ERC-6492 support, so a signature from a not-yet-deployed smart account can't be validated (lockout) — or a naive unwrap deploys as a live side effect | ✅ | `account-sig-scan` — `sig-6492-counterfactual-unsupported` |
+| 9.23 | ERC-3009 `transferWithAuthorization` front-run griefing | A signed ERC-3009 authorization is a bearer instrument anyone can relay; a protocol that submits a user's `transferWithAuthorization` is front-run by an attacker who relays it first, consuming the nonce, so the protocol's own call reverts (griefing DoS). `receiveWithAuthorization` (binds `msg.sender == to`) exists to close this | ✅ | `erc3009-scan` (`erc3009-safety.md`) — `erc3009-transferwithauth-frontrunnable` |
+| 9.24 | ERC-3009 authorization replay | An ERC-3009 implementation that doesn't record and reject a used `(authorizer, nonce)` pair → the signed authorization is replayable (the nonce is a random 32-byte value, not a sequential counter) | ✅ | `erc3009-scan` — `erc3009-auth-not-consumed` |
+| 9.25 | ERC-3009 validity window not enforced | An ERC-3009 implementation that never checks `validAfter` / `validBefore` against `block.timestamp` → the authorization is valid before it should be or forever after | ✅ | `erc3009-scan` — `erc3009-missing-validity-window` |
 
 ### Detection Approach for Gaps
 
@@ -617,6 +620,7 @@ Phase-4 account-abstraction & delegation lane (4.20). ERC-4337 accounts are clas
 | 18.3 | Unprotected delegation init | The delegated account's initializer / setup is callable by anyone (no `_disableInitializers`-equivalent) → an attacker seizes the delegated EOA | ✅ | `eip7702-scan` — unprotected delegation init |
 | 18.4 | `tx.origin` / EOA assumptions under delegation | Logic assuming `tx.origin` is a plain EOA, or that an EOA cannot make a contract call, breaks once the EOA delegates to code | ✅ | `eip7702-scan`; `account-compat-scan` |
 | 18.5 | Delegate-target trust | The EOA delegates to an upgradeable / attacker-influenced implementation, or a shared delegate that many EOAs point at (shared-storage assumptions) | ✅ | `eip7702-scan` — delegate-target trust |
+| 18.6 | ERC-7914 standing native-ETH allowance | ERC-7914 lets a spender pull native ETH from a 7702-delegated EOA via a signed/standing allowance (`transferFromNative`). An unbounded or never-decremented native allowance lets the spender drain the account's entire ETH balance across calls — the native-ETH analogue of an infinite ERC-20 approval, but on the user's own EOA | ✅ | `eip7702-scan` — `erc7914-standing-native-allowance` |
 
 ### Detection Approach for Gaps
 

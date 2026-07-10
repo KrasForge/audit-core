@@ -2952,6 +2952,15 @@ def _cmd_aa_ext_scan(args: argparse.Namespace) -> None:
     _fold_scan_into_static_analysis(args, scan_repo(repo), "aa-ext-scan")
 
 
+def _cmd_erc3009_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.erc3009_scan import scan_repo
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(args, scan_repo(repo), "erc3009-scan")
+
+
 def _cmd_scan_all(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.scan_all import (
         fold_into_static_analysis,
@@ -6420,6 +6429,18 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_ae.set_defaults(func=_cmd_aa_ext_scan)
+
+    # ── 3.1.46 erc3009-scan ──────────────────────────────────────────
+    p_e3 = sub.add_parser(
+        "erc3009-scan",
+        help="Phase 3.1.46 — ERC-3009 transferWithAuthorization safety → static-analysis.json",
+    )
+    p_e3.add_argument("repo", type=Path, help="Path to the target repository")
+    p_e3.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_e3.set_defaults(func=_cmd_erc3009_scan)
 
     # ── 3.4 detector-benchmark ───────────────────────────────────────
     p_db = sub.add_parser(
