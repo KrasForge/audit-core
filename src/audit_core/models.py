@@ -2413,6 +2413,9 @@ class IncentiveStrategy:
     adversarialPayoff: float = 0.0
     profitDelta: float = 0.0
     honestIsDominant: bool = True
+    actors: int = 1                  # actors modelled (N for the multi-agent games)
+    parameters: dict[str, float] = field(default_factory=dict)  # payoff signals used
+    assumption: str = ""             # break-even under which honest becomes dominant
     rationale: str = ""
     confidence: str = "candidate"    # surfaced for 4.5 confirmation, not proven
 

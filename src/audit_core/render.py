@@ -1799,8 +1799,9 @@ def _render_incentive_sim(d: dict) -> str:
     if strategies:
         parts.append(_h2(f"Candidate class-22 strategies ({len(strategies)})"))
         parts.append(_table(
-            ["Bug class", "Strategy", "Actor", "Honest", "Adversarial", "Gain"],
+            ["Bug class", "Strategy", "Actor", "N", "Honest", "Adversarial", "Gain"],
             [[s.get("bugClass", ""), s.get("title", ""), s.get("actor", ""),
+              str(s.get("actors", "")),
               str(s.get("honestPayoff", "")), str(s.get("adversarialPayoff", "")),
               str(s.get("profitDelta", ""))] for s in strategies],
         ))

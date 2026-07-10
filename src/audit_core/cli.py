@@ -3527,6 +3527,7 @@ def _cmd_incentive_sim(args: argparse.Namespace) -> None:
     p2 = output_dir / "p2_threat_modeling"
     fp = _load_json(
         args.fingerprint, p1 / "fingerprint.json", None, "fingerprint.json")
+    params = _load_json(args.params, args.params, None, "params.json") if args.params else None
     result = run_incentive_simulation(
         repo,
         fingerprint=fp or None,
@@ -3534,6 +3535,7 @@ def _cmd_incentive_sim(args: argparse.Namespace) -> None:
         value_flow=_load_json(None, p1 / "value-flow.json", None, "value-flow.json") or None,
         invariants=_load_json(None, p2 / "invariants.json", None, "invariants.json") or None,
         threat_model=_load_json(None, p2 / "threat-model.json", None, "threat-model.json") or None,
+        params=params or None,
         output_dir=output_dir,
     )
     p5_dir = output_dir / "p5_dynamic_analysis"
@@ -6744,6 +6746,11 @@ def main() -> None:
     )
     p_is.add_argument("repo", type=Path, help="Path to the target repository")
     p_is.add_argument("--fingerprint", type=Path, default=None)
+    p_is.add_argument(
+        "--params", type=Path, default=None,
+        help="JSON file of payoff-signal overrides (backingRatio, "
+             "securityBudgetRatio, rewardIntensity, reflexivity, nActors)",
+    )
     p_is.add_argument(
         "--markdown", action="store_true", help="Also write a Markdown sibling",
     )
