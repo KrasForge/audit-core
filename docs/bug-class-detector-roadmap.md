@@ -94,9 +94,13 @@ so each new pattern surfaces another bug class in the localised checklist.
 ## O. Invariant library
 
 Protocol-type invariant templates (ERC20 supply conservation, ERC4626 share
-monotonicity, AMM constant-product, lending health factor) so `gen-invariants`
+monotonicity, AMM constant-product, lending health factor, restaking
+share/underlying conservation, yield-tokenization SY-rate / accrual-index
+positivity, and a swap-router zero-leftover-balance property) so `gen-invariants`
 emits real assertions instead of stubs, catching accounting bugs under the
-fuzzer.
+fuzzer. Each family is keyed on the getters present in the target's source, so the
+emitted Solidity compiles and runs; all four backends (forge, Halmos, Certora,
+Scribble) pick them up through `_augment_with_library`.
 
 ## Second wave
 
