@@ -22,6 +22,9 @@ Rule categories: `token`
 | 6.14 | Async-vault controller authorization | A `requestDeposit` / `requestRedeem` / claim acts on a `controller` / `owner` operand without checking the caller is that controller or an approved operator | ✅ | `async-vault-scan` `unauthorized-controller` |
 | 6.15 | Async pending/claimable double-count | A fulfil/claim moves value into `claimable` without decrementing the matching `pending` → pending and claimable double-count the same request | ✅ | `async-vault-scan` `pending-claimable-accounting` |
 | 6.16 | Async price-at-claim manipulation | A claim converts the request at the *live* rate (`convertToShares`/`totalAssets`) instead of a rate fixed at request time → a manipulation window between request and claim | ✅ | `async-vault-scan` `price-at-claim` |
+| 6.17 | ERC-6909 operator / allowance model | The minimal multi-token standard (used by Uniswap v4 for claim tokens): an over-broad `setOperator(true)` grants transfer rights over *all* ids, or `transferFrom` confuses per-id `allowance` with operator approval → an unauthorized transfer of another holder's balance | ❌ | Manual — token / authorization review `4.3` |
+| 6.18 | ERC-2981 royalty assumed enforced | `royaltyInfo` is advisory metadata, not an on-chain transfer hook; code that assumes marketplaces enforce it, or that doesn't bound `royaltyAmount <= salePrice`, mis-handles or over-charges royalties | ❌ | Manual — token review |
+| 6.19 | ERC-4907 rental expiry | `userOf` / `setUser` expiry not honored (an expired renter keeps access to a gated function), or `setUser` lacks an owner/approved check → rental rights leak | ❌ | Manual — authorization review `4.3` |
 
 ## Detection Approach for Gaps
 
@@ -38,3 +41,5 @@ Rule categories: `token`
 **6.12 — Revert-on-zero-value transfer:** Flag protocol paths that can call `transfer` / `transferFrom` with a possibly-zero amount (fee splits, remainder sweeps, batch settlements) without a `amount == 0` guard. Exercise with a revert-on-zero adversarial mock (Phase 5B): the token reverts on the zero leg and the whole operation fails.
 
 **6.13–6.16 — ERC-7540 async vaults (`async-vault-scan`):** Flags a claim that doesn't zero the claimable balance (double-claim), a request/claim acting on a `controller` without an operator check, `claimable` incremented without decrementing `pending`, and conversion at the live rate instead of the request-time rate. Because value moves through distinct pending → claimable buckets over time, any accounting slip lets a user extract more than they deposited.
+
+**6.17–6.19 — Emerging standards (ERC-6909 / ERC-2981 / ERC-4907):** No dedicated scan yet — review-driven. For **ERC-6909**, confirm `setOperator` scope is intended (it grants over every id) and that `transferFrom` decrements the correct per-id allowance rather than silently relying on operator status. For **ERC-2981**, treat `royaltyInfo` as advisory: never assume enforcement, and bound the returned amount. For **ERC-4907**, confirm `userOf` returns `address(0)` once `expires` passes and that `setUser` is owner/approved-gated. These are `❌` gaps until a standard-specific detector exists.
