@@ -1,0 +1,137 @@
+"""Golden fixtures and wiring for the Phase-5D incentive-simulation engine."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+from audit_core.cli import main
+from audit_core.phases.p5_dynamic_analysis.incentive_simulation import (
+    fold_into_test_results,
+    run_incentive_simulation,
+)
+
+LENDING_FP = {"category": "lending"}
+BRIDGE_TM = {"topBugClasses": [{"bugClass": "22.7", "rationale": "trusted set"}]}
+
+
+def _ids(result: dict) -> set[str]:
+    return {s["id"] for s in result["strategies"]}
+
+
+def test_lending_surfaces_first_mover_exit(tmp_path):
+    r = run_incentive_simulation(tmp_path, fingerprint=LENDING_FP)
+    assert r["status"] == "run"
+    assert r["protocolType"] == "lending"
+    assert "first-mover-exit" in _ids(r)
+    s = next(x for x in r["strategies"] if x["id"] == "first-mover-exit")
+    assert s["bugClass"] == "22.4"
+    assert s["honestIsDominant"] is False
+    assert s["profitDelta"] > 0
+    assert s["adversarialPayoff"] > s["honestPayoff"]
+
+
+def test_threat_model_activates_corruption_budget(tmp_path):
+    # No fingerprint category, but the threat model flags a class-22 row.
+    r = run_incentive_simulation(tmp_path, threat_model=BRIDGE_TM)
+    assert "corruption-budget" in _ids(r)
+
+
+def test_value_flow_marker_activates(tmp_path):
+    r = run_incentive_simulation(
+        tmp_path, value_flow={"rewardRoutes": ["gauge emission sink"]})
+    assert "reward-gaming" in _ids(r)
+
+
+def test_no_inputs_is_planned_and_empty(tmp_path):
+    r = run_incentive_simulation(tmp_path)
+    assert r["status"] == "planned"
+    assert r["strategies"] == []
+    assert r["templatesEvaluated"] == 0
+
+
+def test_unrelated_category_surfaces_nothing(tmp_path):
+    r = run_incentive_simulation(tmp_path, fingerprint={"category": "nft-marketplace"})
+    assert r["status"] == "run"
+    assert r["strategies"] == []
+
+
+def test_every_strategy_names_a_class22_row_and_trace(tmp_path):
+    r = run_incentive_simulation(tmp_path, fingerprint={"category": "restaking"})
+    assert r["strategies"]
+    for s in r["strategies"]:
+        assert s["bugClass"].startswith("22.")
+        assert s["trace"] and s["trace"][0]["actor"]
+        assert s["confidence"] == "candidate"
+
+
+def test_fold_into_test_results_appends_adversarial_runs(tmp_path):
+    r = run_incentive_simulation(tmp_path, fingerprint=LENDING_FP)
+    folded = fold_into_test_results(None, r)
+    runs = [x for x in folded["testRuns"] if x["tool"] == "incentive-simulation"]
+    assert runs
+    assert runs[0]["method"] == "adversarial"
+    assert runs[0]["property"] == "22.4"
+    assert "lane: incentive-simulation" in runs[0]["notes"]
+
+
+def _seed_fingerprint(outdir: Path, category: str) -> None:
+    fp_dir = outdir / "p1_fingerprinting"
+    fp_dir.mkdir(parents=True)
+    (fp_dir / "fingerprint.json").write_text(json.dumps({"category": category}))
+
+
+def test_cli_writes_artifact(tmp_path, monkeypatch):
+    outdir = tmp_path / "out"
+    _seed_fingerprint(outdir, "lending")
+    monkeypatch.setattr(
+        sys, "argv",
+        ["audit-core", "incentive-sim", str(tmp_path), "--output-dir", str(outdir)])
+    main()
+    data = json.loads(
+        (outdir / "p5_dynamic_analysis" / "incentive-simulation.json").read_text())
+    assert data["protocolType"] == "lending"
+    assert any(s["id"] == "first-mover-exit" for s in data["strategies"])
+    # candidates are also folded into test-results.json
+    tr = json.loads(
+        (outdir / "p5_dynamic_analysis" / "test-results.json").read_text())
+    assert any(run["tool"] == "incentive-simulation" for run in tr["testRuns"])
+
+
+def test_mcp_tool_writes(tmp_path):
+    from audit_core.mcp_server import incentive_sim
+
+    outdir = tmp_path / "out"
+    _seed_fingerprint(outdir, "restaking")
+    asyncio.run(incentive_sim(str(tmp_path), str(outdir)))
+    data = json.loads(
+        (outdir / "p5_dynamic_analysis" / "incentive-simulation.json").read_text())
+    assert data["strategies"]
+
+
+def test_render_markdown():
+    from audit_core.render import render
+
+    r = run_incentive_simulation(Path("."), fingerprint=LENDING_FP)
+    md = render("incentive-simulation.json", r)
+    assert "Incentive / Agent-Strategy Simulation" in md
+    assert "22.4" in md
+
+
+def test_artefact_passes_validate(tmp_path):
+    from audit_core.validate import validate_audit_output
+
+    out = tmp_path / "out"
+    p5 = out / "p5_dynamic_analysis"
+    p5.mkdir(parents=True)
+    res = run_incentive_simulation(tmp_path, fingerprint=LENDING_FP)
+    (p5 / "incentive-simulation.json").write_text(json.dumps(res, indent=2))
+    report = validate_audit_output(out)
+    bad = [
+        i for i in report["issues"]
+        if i["artefact"].endswith("incentive-simulation.json")
+        and i["severity"] == "error"
+    ]
+    assert bad == []

@@ -1,0 +1,27 @@
+{
+  "status": "planned | run",
+  "protocolType": "",
+  "templatesEvaluated": 0,
+  "strategies": [
+    {
+      "id": "first-mover-exit | reflexive-collateral | corruption-budget | reward-gaming | tokenomics-solvency",
+      "bugClass": "22.4 | 22.5 | 22.7 | 22.10 | 22.11",
+      "title": "",
+      "actor": "",
+      "trace": [
+        {
+          "actor": "",
+          "action": "",
+          "note": ""
+        }
+      ],
+      "honestPayoff": 0.0,
+      "adversarialPayoff": 0.0,
+      "profitDelta": 0.0,
+      "honestIsDominant": false,
+      "rationale": "",
+      "confidence": "candidate"
+    }
+  ],
+  "notes": ""
+}

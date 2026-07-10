@@ -3513,6 +3513,40 @@ def _cmd_gas_dos_test(args: argparse.Namespace) -> None:
     )
 
 
+def _cmd_incentive_sim(args: argparse.Namespace) -> None:
+    from audit_core.phases.p5_dynamic_analysis.incentive_simulation import (
+        fold_into_test_results,
+        run_incentive_simulation,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p1 = output_dir / "p1_fingerprinting"
+    p2 = output_dir / "p2_threat_modeling"
+    fp = _load_json(
+        args.fingerprint, p1 / "fingerprint.json", None, "fingerprint.json")
+    result = run_incentive_simulation(
+        repo,
+        fingerprint=fp or None,
+        actors=_load_json(None, p1 / "actors.json", None, "actors.json") or None,
+        value_flow=_load_json(None, p1 / "value-flow.json", None, "value-flow.json") or None,
+        invariants=_load_json(None, p2 / "invariants.json", None, "invariants.json") or None,
+        threat_model=_load_json(None, p2 / "threat-model.json", None, "threat-model.json") or None,
+        output_dir=output_dir,
+    )
+    p5_dir = output_dir / "p5_dynamic_analysis"
+    p5_dir.mkdir(parents=True, exist_ok=True)
+    _emit(
+        p5_dir / "incentive-simulation.json", result,
+        markdown=getattr(args, "markdown", False),
+    )
+    tr_path = p5_dir / "test-results.json"
+    existing_tr = _load_json(None, tr_path, None, "test-results.json")
+    _emit(tr_path, fold_into_test_results(existing_tr or None, result))
+
+
 def _cmd_fork_test(args: argparse.Namespace) -> None:
     from audit_core.phases.p5_dynamic_analysis.fork_testing import run_fork_testing
 
@@ -6702,6 +6736,22 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_gdt.set_defaults(func=_cmd_gas_dos_test)
+
+    # ── 5D incentive-sim ─────────────────────────────────────────────
+    p_is = sub.add_parser(
+        "incentive-sim",
+        help="Phase 5D — incentive / agent-strategy simulation (bug class 22) → incentive-simulation.json",
+    )
+    p_is.add_argument("repo", type=Path, help="Path to the target repository")
+    p_is.add_argument("--fingerprint", type=Path, default=None)
+    p_is.add_argument(
+        "--markdown", action="store_true", help="Also write a Markdown sibling",
+    )
+    p_is.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_is.set_defaults(func=_cmd_incentive_sim)
 
     # ── 5.2 fork-test ────────────────────────────────────────────────
     p_ft = sub.add_parser(
