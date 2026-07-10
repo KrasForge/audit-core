@@ -60,6 +60,19 @@ _SCOPE_PROTOCOL_WIDE = frozenset({
 })
 
 
+def _has_real_poc(finding: dict) -> bool:
+    """True only if the finding carries an actual PoC.
+
+    ``ValidatedFinding.poc`` is a ``PoCInfo`` dataclass that serialises to a
+    non-empty dict ``{"file": "", "command": "", "expectedOutput": ""}`` even
+    when empty, so a bare ``bool(poc)`` is always True. Check the contents.
+    """
+    poc = finding.get("poc")
+    if isinstance(poc, dict):
+        return bool(poc.get("file") or poc.get("command"))
+    return bool(poc)
+
+
 def _infer_access_level(finding: dict) -> str:
     """Infer access level from finding metadata."""
     actor = (finding.get("requiredActor") or finding.get("actor") or "").lower()
@@ -171,8 +184,7 @@ def prefill_triage(
         spf.triagePreFill.permissionless = (spf.accessLevel == "permissionless")
 
         # Realistic — has PoC
-        poc = orig.get("poc") or ""
-        spf.triagePreFill.realistic = bool(poc)
+        spf.triagePreFill.realistic = _has_real_poc(orig)
 
         # Protocol-wide
         spf.triagePreFill.protocolWide = (
@@ -253,7 +265,7 @@ def score_confidence(
     for spf in prep_findings:
         orig = finding_map.get(spf.findingId, {})
 
-        has_poc = bool(orig.get("poc") or "")
+        has_poc = _has_real_poc(orig)
         root_cause_verified = bool(orig.get("rootCause") or "")
         impact_text = orig.get("impact") or ""
         impact_quantified = bool(_NUMERIC_PATTERN.search(impact_text))
@@ -487,7 +499,12 @@ def lookup_platform_rubric(
     scope: dict,
 ) -> None:
     """7A.4 — Look up platform severity definitions and map findings."""
-    platform_raw = (scope.get("platform") or "").lower().strip()
+    # Platform lives on EngagementMeta (scope["engagement"]["platform"]);
+    # the top-level read is a defensive fallback only.
+    platform_raw = (
+        (scope.get("engagement") or {}).get("platform")
+        or scope.get("platform") or ""
+    ).lower().strip()
     platform = _PLATFORM_ALIASES.get(platform_raw, "")
     base_note = _RUBRIC_NOTES.get(platform, "")
 
