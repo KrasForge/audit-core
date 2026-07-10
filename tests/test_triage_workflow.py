@@ -402,21 +402,21 @@ class TestRiskClusterMatching:
         assert _matches_risk_cluster({"detector": "x", "description": "y"}, []) == ""
 
     def test_name_match(self):
-        clusters = [{"name": "reentrancy", "keywords": []}]
+        clusters = [{"name": "reentrancy", "risks": []}]
         result = _matches_risk_cluster(
             {"detector": "reentrancy-eth", "description": "x"}, clusters
         )
         assert result == "reentrancy"
 
     def test_keyword_match(self):
-        clusters = [{"name": "Access Control", "keywords": ["unauthorized", "privilege"]}]
+        clusters = [{"name": "Access Control", "risks": ["unauthorized", "privilege"]}]
         result = _matches_risk_cluster(
             {"detector": "missing-auth", "description": "unauthorized access"}, clusters
         )
         assert result == "Access Control"
 
     def test_no_match(self):
-        clusters = [{"name": "reentrancy", "keywords": ["reentrant"]}]
+        clusters = [{"name": "reentrancy", "risks": ["reentrant"]}]
         result = _matches_risk_cluster(
             {"detector": "integer-overflow", "description": "overflow"}, clusters
         )
@@ -448,15 +448,16 @@ class TestCriticalFunction:
         assert _is_critical_function({"file": "x.sol"}, []) is False
 
     def test_match(self):
-        queue = [{"file": "src/Vault.sol", "function": "withdraw"}]
+        queue = [{"entryPoint": "src/Vault.sol"}]
         assert _is_critical_function({"file": "src/Vault.sol"}, queue) is True
 
     def test_contract_key(self):
-        queue = [{"contract": "Vault.sol"}]
+        # entryPoint of the form "Contract.func" matches by contract name.
+        queue = [{"entryPoint": "Vault.withdraw"}]
         assert _is_critical_function({"file": "src/Vault.sol"}, queue) is True
 
     def test_no_match(self):
-        queue = [{"file": "src/Other.sol"}]
+        queue = [{"entryPoint": "src/Other.sol"}]
         assert _is_critical_function({"file": "src/Vault.sol"}, queue) is False
 
 
@@ -498,7 +499,7 @@ class TestRunTriageWorkflow:
                 {"detector": "reentrancy-eth", "severity": "High", "file": "src/Vault.sol", "line": 42, "description": "reentrancy"},
             ])
         )
-        tm = {"riskClusters": [{"name": "reentrancy", "keywords": ["reentrant"]}]}
+        tm = {"riskClusters": [{"name": "reentrancy", "risks": ["reentrant"]}]}
         result = run_triage_workflow(sa, tm, {}, {}, output_dir=tmp_path)
         assert len(result.confirmedLeads) == 1
         assert result.confirmedLeads[0].matchesRiskCluster == "reentrancy"
@@ -509,7 +510,7 @@ class TestRunTriageWorkflow:
                 {"detector": "arbitrary-send", "severity": "High", "file": "src/Vault.sol", "line": 10, "description": "sends eth"},
             ])
         )
-        tm = {"reviewQueue": [{"file": "src/Vault.sol", "function": "withdraw"}]}
+        tm = {"reviewQueue": [{"entryPoint": "src/Vault.sol"}]}
         result = run_triage_workflow(sa, tm, {}, {}, output_dir=tmp_path)
         assert len(result.confirmedLeads) == 1
         assert "critical function" in result.confirmedLeads[0].reason

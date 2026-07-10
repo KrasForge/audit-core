@@ -286,12 +286,20 @@ def _matches_risk_cluster(finding: dict, risk_clusters: list[dict]) -> str:
 
     for rc in risk_clusters:
         name = rc.get("name", "")
-        keywords = rc.get("keywords", [])
-        # Match by name or keywords
-        if name.lower() in combined:
+        # RiskCluster has no ``keywords`` field; match against the real
+        # fields (name, description text, and the risks / relatedBoundaries
+        # lists).
+        if name and name.lower() in combined:
             return name
-        for kw in keywords:
-            if kw.lower() in combined:
+        terms: list[str] = []
+        if rc.get("description"):
+            terms.extend(str(rc["description"]).lower().split())
+        for key in ("risks", "relatedBoundaries"):
+            for item in rc.get(key) or []:
+                terms.append(str(item).lower())
+        for term in terms:
+            term = term.strip()
+            if len(term) > 3 and term in combined:
                 return name
 
     return ""
@@ -309,16 +317,54 @@ def _is_zero_coverage(finding: dict, zero_coverage_files: list[str]) -> bool:
 
 # ── review queue matching ────────────────────────────────────────────────
 
+def _entry_point_tokens(entry_point: str) -> list[str]:
+    """Reduce a ``ReviewQueueEntry.entryPoint`` to file/contract tokens.
+
+    ``entryPoint`` (the real field — ReviewQueueEntry has no ``file`` or
+    ``contract``) is heterogeneous: a file path, a ``Contract.func``
+    reference, a boundary name, a tagged string (``lifecycle:X``,
+    ``encoding-risk:Y``) or a ``f (pattern)`` annotation. Return the
+    matchable tokens (the path/name plus, for ``Contract.func``, the
+    contract name).
+    """
+    ep = (entry_point or "").strip()
+    if not ep:
+        return []
+    # Drop tag prefixes like "lifecycle:" / "encoding-risk:" (but keep paths).
+    if ":" in ep and "/" not in ep.split(":", 1)[0]:
+        ep = ep.split(":", 1)[1].strip()
+    # Drop trailing " (pattern)" annotations.
+    if " (" in ep:
+        ep = ep.split(" (", 1)[0].strip()
+    tokens = [ep]
+    # "Contract.func" -> also match the contract name.
+    if "." in ep and "/" not in ep:
+        tokens.append(ep.split(".", 1)[0])
+    return [t for t in tokens if t]
+
+
+def _review_queue_tokens(review_queue: list[dict]) -> set[str]:
+    """All matchable tokens for the entries on the review queue."""
+    toks: set[str] = set()
+    for entry in review_queue:
+        for tok in _entry_point_tokens(entry.get("entryPoint", "")):
+            toks.add(tok)
+    return toks
+
+
+def _matches_review_queue(file_path: str, rq_tokens: set[str]) -> bool:
+    """True if *file_path* corresponds to any review-queue entry token."""
+    if not file_path:
+        return False
+    return any(tok in file_path or file_path in tok for tok in rq_tokens)
+
+
 def _is_critical_function(finding: dict, review_queue: list[dict]) -> bool:
     """Check if the finding affects a function in the review queue."""
     if not review_queue:
         return False
     file_path = finding.get("file", "")
-    for entry in review_queue:
-        rq_file = entry.get("file", entry.get("contract", ""))
-        if rq_file and rq_file in file_path:
-            return True
-    return False
+    return _matches_review_queue(file_path, _review_queue_tokens(review_queue))
 
 
 # ── LLM-assisted triage reasoning ───────────────────────────────────────
@@ -549,12 +595,8 @@ def run_triage_workflow(
         or fingerprint.get("testCoverage", {}).get("zeroCoverage", [])
     )
 
-    # Files already on the review queue
-    rq_files = set()
-    for rq in review_queue:
-        f = rq.get("file", rq.get("contract", ""))
-        if f:
-            rq_files.add(f)
+    # Tokens (paths / contract names) already on the review queue.
+    rq_files = _review_queue_tokens(review_queue)
 
     # ── classify findings ───────────────────────────────────────────────
     confirmed: list[ConfirmedLead] = []
@@ -655,7 +697,7 @@ def run_triage_workflow(
             ))
 
         # Track extra review targets — files not on existing review queue
-        if file_path and file_path not in rq_files:
+        if file_path and not _matches_review_queue(file_path, rq_files):
             extra_targets.add(file_path)
 
     # Build extra review target entries
