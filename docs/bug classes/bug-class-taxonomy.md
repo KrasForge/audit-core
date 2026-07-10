@@ -36,12 +36,12 @@ A single bug class can produce different impact categories depending on context.
 | 5. MEV & Transaction Ordering | 6 | 6 | 0 |
 | 6. Token Standard Issues | 16 | 16 | 0 |
 | 7. Upgrade & Proxy | 10 | 10 | 0 |
-| 8. Denial of Service / Griefing | 8 | 8 | 0 |
-| 9. Signature & Cryptography | 12 | 9 | 3 |
-| 10. Governance & Voting | 5 | 5 | 0 |
+| 8. Denial of Service / Griefing | 11 | 11 | 0 |
+| 9. Signature & Cryptography | 18 | 12 | 6 |
+| 10. Governance & Voting | 8 | 5 | 3 |
 | 11. Cross-Chain / Bridge | 15 | 12 | 3 |
 | 12. Flash Loan & Composability | 5 | 5 | 0 |
-| 13. EVM-Level / Low-Level | 6 | 6 | 0 |
+| 13. EVM-Level / Low-Level | 10 | 9 | 1 |
 | 14. Logic Errors (Protocol-Specific) | 11 | 11 | 0 |
 | 15. Information Disclosure | 3 | 3 | 0 |
 | 16. ZK / Circuit Verifier | 8 | 3 | 5 |
@@ -51,9 +51,10 @@ A single bug class can produce different impact categories depending on context.
 | 20. Source Integrity | 5 | 5 | 0 |
 | 21. Restaking / LST-LRT | 5 | 5 | 0 |
 | 22. Economic / Game-Theoretic | 11 | 0 | 11 |
-| **Total** | **185** | **158** | **27** |
+| 23. Reward / Emissions Accounting | 7 | 7 | 0 |
+| **Total** | **208** | **174** | **34** |
 
-> Counts are the real bug-class rows in each class file; class 14 additionally carries one reserved placeholder (14.8) that is not counted. The 27 open gaps have no dedicated static detector and rely on the manual review / modeling lanes: pull-oracle (4.11–4.14), Permit2 (9.10–9.12), LayerZero-v2/CCIP (11.13–11.15), ZK/circuit (16.4–16.8), account-abstraction aggregator (17.5), and the whole economic / game-theoretic class (22.1–22.11 — incentive bugs are not statically decidable). Lanes: [4.5](../4.%20manual-review/4C/4.5%20economic%20game-theoretic%20review.md), [4.17](../4.%20manual-review/4C/4.17%20oracle%20manipulation%20review.md), [4.18](../4.%20manual-review/4C/4.18%20signature%20and%20replay%20review.md), [4.19](../4.%20manual-review/4C/4.19%20cryptographic%20primitives%20review.md), [4.20](../4.%20manual-review/4C/4.20%20account%20abstraction%20and%20delegation%20review.md), [5.12](../5.%20dynamic-analysis/5C/5.12%20zk%20circuit%20analysis.md), [6.3](../6.%20exploit-development/6C/6.3%20incentive-to-exploit%20check.md).
+> Counts are the real bug-class rows in each class file; class 14 additionally carries one reserved placeholder (14.8) that is not counted. The 34 open gaps have no dedicated static detector and rely on the manual review / modeling lanes: pull-oracle (4.11–4.14), Permit2 (9.10–9.12), EIP-712 encoding (9.13–9.15), ve-checkpoint (10.6–10.8), LayerZero-v2/CCIP (11.13–11.15), payable-multicall (13.7), ZK/circuit (16.4–16.8), account-abstraction aggregator (17.5), and the whole economic / game-theoretic class (22.1–22.11 — incentive bugs are not statically decidable). Lanes: [4.5](../4.%20manual-review/4C/4.5%20economic%20game-theoretic%20review.md), [4.17](../4.%20manual-review/4C/4.17%20oracle%20manipulation%20review.md), [4.18](../4.%20manual-review/4C/4.18%20signature%20and%20replay%20review.md), [4.19](../4.%20manual-review/4C/4.19%20cryptographic%20primitives%20review.md), [4.20](../4.%20manual-review/4C/4.20%20account%20abstraction%20and%20delegation%20review.md), [4.21](../4.%20manual-review/4C/4.21%20reward%20and%20emissions%20accounting%20review.md), [4.22](../4.%20manual-review/4C/4.22%20randomness%20and%20vrf%20review.md), [5.12](../5.%20dynamic-analysis/5C/5.12%20zk%20circuit%20analysis.md), [6.3](../6.%20exploit-development/6C/6.3%20incentive-to-exploit%20check.md).
 
 Legend:
 - ✅ Tracked — the pipeline has an explicit detector, classification, pattern-match, **or a structured review / assumption lane** for this bug class
@@ -668,6 +669,35 @@ The whole class is `❌` by nature — an incentive bug is not statically decida
 ### Detection Approach for Gaps
 
 **22.1–22.11 — Economic / game-theoretic:** None are statically detectable — they require reasoning about what a rational, self-interested actor does, not what the code permits. Enumerate each actor's payoff (2.1.7), model the divergence with the 4.5 tooling (Gauntlet/Chaos Labs for solvency cascades, cadCAD/TokenSPICE for custom mechanisms, Machinations for sink/source sustainability, Certora for liveness/liquidity), price the attack (6.3: profit-from-corruption vs cost-of-corruption), and reproduce on a fork. Prefer designs where honest behaviour is the dominant strategy (skin-in-the-game, slashing, commit-reveal, bonding, time-locks that outlast a bribe).
+
+---
+
+## 23. Reward / Emissions Accounting
+
+Canonical bug class IDs: `reward-accounting`
+
+Rule categories: `accumulation`, `accounting`
+
+The reward-debt / `accRewardPerShare` / `rewardPerTokenStored` pattern (MasterChef,
+Synthetix `StakingRewards`, and their forks) is one of the highest-frequency contest bug
+families. This is a *code-correctness* class, distinct from the incentive-design failures in
+class 22: the intended distribution is clear and the code computes it wrong. Backed by the
+`accumulation` / `accounting` rule categories, the Phase-4.21 reward review lane, and the
+Phase-5 reward-conservation invariant; cross-file cases ride in 4.2 accounting review.
+
+| # | Bug Class | Description | Status | Pipeline Reference |
+|---|---|---|---|---|
+| 23.1 | Claim before index update | `harvest` / claim reads a stale `accRewardPerShare` / `rewardPerToken` because the pool index is not updated (`updatePool` / `updateReward`) first → payout computed against an out-of-date index | ✅ | `accumulation` category; review `4.21` |
+| 23.2 | Stake change without settling pending | `deposit` / `withdraw` / `stake` mutates the user's `amount` (or `rewardDebt`) before paying or booking the pending reward → rewards lost, or a later claim over-credits against the new balance | ✅ | `accounting` category; review `4.21` |
+| 23.3 | `rewardDebt` not moved on share transfer | A transferable staking receipt / LP position moves shares without moving the matching `rewardDebt` / `userRewardPerTokenPaid` → the receiver double-claims the sender's accrued rewards | ✅ | `accounting` category; review `4.21` |
+| 23.4 | Distribution with zero total stake | `accRewardPerShare += reward * ACC / totalStaked` when the total is zero → division-by-zero revert, or reward stranded / mis-attributed to the first later staker | ✅ | Value-flow `DIVISION_ZERO_RISK_PATTERN`; review `4.21` |
+| 23.5 | Accumulator scaling precision loss | The `ACC_PRECISION` / `1e12` scale truncates on small stakes, low emission rate, or high-decimal tokens → per-update reward rounds to zero, or drifts over many updates | ✅ | `defi-math` + `accumulation` categories; `rounding-scan`; boundary-fuzz (5B) |
+| 23.6 | Rate / period change without checkpoint | A reward-rate / emission-schedule / `periodFinish` change applied without checkpointing accrual to the change block → the new rate is applied retroactively over the whole elapsed window | ✅ | Review `4.21`; business-logic `4.15` |
+| 23.7 | Reward over-distribution / conservation | Σ of all claimable rewards can exceed what was funded (unbacked `notifyRewardAmount`, claimant-favoring rounding, double-accrual) → last claimants DoS'd or the pool drained | ✅ | Phase-5 `reward_conservation` invariant; review `4.21` |
+
+### Detection Approach for Gaps
+
+No open detection gaps remain in this bug class — every row has a rule category, the 4.21 review lane, or an invariant template. The safe shape for 23.1–23.3 is *settle then mutate*: update the index, pay/book pending against the **old** balance, then change the balance and reset `rewardDebt`. 23.4 rides the existing division-by-zero pattern; 23.5 is boundary-fuzzed (5B); 23.6–23.7 are confirmed in 4.21 and by the Phase-5 `reward_conservation` invariant (Σ claimable ≤ funded).
 
 ---
 
