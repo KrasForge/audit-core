@@ -316,7 +316,10 @@ def check_platform_compliance(
     scope: dict,
 ) -> list[PlatformComplianceCheck]:
     """8B.4 — Validate per-platform requirements."""
-    platform = (scope.get("platform") or "").lower().strip()
+    platform = (
+        (scope.get("engagement") or {}).get("platform")
+        or scope.get("platform") or ""
+    ).lower().strip()
     requirements = _PLATFORM_REQUIREMENTS.get(platform, [])
 
     results: list[PlatformComplianceCheck] = []
@@ -327,7 +330,11 @@ def check_platform_compliance(
         issues: list[str] = []
 
         for field_key, msg in requirements:
-            val = (f.get(field_key) or "").strip()
+            raw = f.get(field_key)
+            if isinstance(raw, dict):
+                # poc is a PoCInfo dict; use its file/command as the value.
+                raw = raw.get("file") or raw.get("command") or ""
+            val = str(raw or "").strip()
             if not val:
                 # Some requirements only apply to High/Critical
                 if "High/Critical" in msg and sev not in ("high", "critical"):

@@ -53,7 +53,10 @@ def generate_report_skeleton(
     )
 
     # Platform
-    platform = (scope.get("platform") or "").strip()
+    platform = (
+        (scope.get("engagement") or {}).get("platform")
+        or scope.get("platform") or ""
+    ).strip()
 
     # Scope descriptor
     scope_desc = ""
@@ -227,7 +230,10 @@ _DEFAULT_TEMPLATE = "markdown-generic"
 
 def select_platform_template(scope: dict) -> str:
     """8A.4 — Select report format template based on platform."""
-    platform = (scope.get("platform") or "").lower().strip()
+    platform = (
+        (scope.get("engagement") or {}).get("platform")
+        or scope.get("platform") or ""
+    ).lower().strip()
     template = _PLATFORM_TEMPLATES.get(platform, "")
     if not template:
         template = _DEFAULT_TEMPLATE
