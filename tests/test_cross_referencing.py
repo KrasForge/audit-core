@@ -68,15 +68,15 @@ class TestMatchRiskCluster:
         assert match_risk_cluster("det", "f.sol", "r", []) == ""
 
     def test_name_match(self):
-        clusters = [{"name": "reentrancy", "keywords": []}]
+        clusters = [{"name": "reentrancy", "risks": []}]
         assert match_risk_cluster("reentrancy-eth", "f.sol", "", clusters) == "reentrancy"
 
     def test_keyword_match(self):
-        clusters = [{"name": "Access Control", "keywords": ["unauthorized"]}]
+        clusters = [{"name": "Access Control", "risks": ["unauthorized"]}]
         assert match_risk_cluster("missing-auth", "f.sol", "unauthorized", clusters) == "Access Control"
 
     def test_no_match(self):
-        clusters = [{"name": "reentrancy", "keywords": ["reentrant"]}]
+        clusters = [{"name": "reentrancy", "risks": ["reentrant"]}]
         assert match_risk_cluster("overflow", "f.sol", "overflow", clusters) == ""
 
 
@@ -109,15 +109,15 @@ class TestMatchCriticalFunction:
         assert match_critical_function("f.sol", []) is False
 
     def test_match_file_key(self):
-        rq = [{"file": "src/Vault.sol", "function": "withdraw"}]
+        rq = [{"entryPoint": "src/Vault.sol"}]
         assert match_critical_function("src/Vault.sol", rq) is True
 
     def test_match_contract_key(self):
-        rq = [{"contract": "Vault.sol"}]
+        rq = [{"entryPoint": "Vault.sol"}]
         assert match_critical_function("src/Vault.sol", rq) is True
 
     def test_no_match(self):
-        rq = [{"file": "src/Other.sol"}]
+        rq = [{"entryPoint": "src/Other.sol"}]
         assert match_critical_function("src/Vault.sol", rq) is False
 
 
@@ -252,9 +252,9 @@ class TestCrossReferenceItem:
     def test_full_match(self):
         r = cross_reference_item(
             "reentrancy-eth", "src/Vault.sol", "reentrancy in withdraw",
-            risk_clusters=[{"name": "reentrancy", "keywords": []}],
+            risk_clusters=[{"name": "reentrancy", "risks": []}],
             top_risk_contracts=[{"contract": "Vault.sol", "reason": "holds funds"}],
-            review_queue=[{"file": "src/Vault.sol"}],
+            review_queue=[{"entryPoint": "src/Vault.sol"}],
             zero_coverage_files=["src/Vault.sol"],
             custom_rules=[],
         )
@@ -307,7 +307,7 @@ class TestRunCrossReferencing:
         triage = _triage_dict(
             suspicious=[_suspicious(detector="reentrancy-eth", file="src/V.sol", reason="sus")],
         )
-        tm = {"riskClusters": [{"name": "reentrancy", "keywords": []}]}
+        tm = {"riskClusters": [{"name": "reentrancy", "risks": []}]}
         result = run_cross_referencing(triage, tm, {}, {}, output_dir=tmp_path)
         assert len(result.confirmedLeads) == 1
         assert result.confirmedLeads[0].matchesRiskCluster == "reentrancy"
@@ -327,7 +327,7 @@ class TestRunCrossReferencing:
         triage = _triage_dict(
             suspicious=[_suspicious(detector="x", file="src/Vault.sol")],
         )
-        tm = {"reviewQueue": [{"file": "src/Vault.sol"}]}
+        tm = {"reviewQueue": [{"entryPoint": "src/Vault.sol"}]}
         result = run_cross_referencing(triage, tm, {}, {}, output_dir=tmp_path)
         assert len(result.confirmedLeads) == 1
         assert "critical function" in result.confirmedLeads[0].reason
@@ -411,7 +411,7 @@ class TestRunCrossReferencing:
             suspicious=[_suspicious(detector="reentrancy-eth")],
             notes="initial triage",
         )
-        tm = {"riskClusters": [{"name": "reentrancy", "keywords": []}]}
+        tm = {"riskClusters": [{"name": "reentrancy", "risks": []}]}
         result = run_cross_referencing(triage, tm, {}, {}, output_dir=tmp_path)
         assert "promoted" in result.notes
         assert "initial triage" in result.notes
@@ -468,8 +468,8 @@ class TestRunCrossReferencing:
             dismissed=[_dismissed(detector="naming", reason="style")],
         )
         tm = {
-            "riskClusters": [{"name": "reentrancy", "keywords": []}],
-            "reviewQueue": [{"file": "src/V.sol"}],
+            "riskClusters": [{"name": "reentrancy", "risks": []}],
+            "reviewQueue": [{"entryPoint": "src/V.sol"}],
         }
         as_data = {"topRiskContracts": [{"contract": "V.sol", "reason": "holds funds"}]}
         result = run_cross_referencing(triage, tm, as_data, {}, output_dir=tmp_path)
@@ -859,7 +859,7 @@ class TestRunCrossReferencingRecon:
             ),
         ])
         tm = {
-            "riskClusters": [{"name": "reentrancy", "keywords": []}],
+            "riskClusters": [{"name": "reentrancy", "risks": []}],
             "reviewQueue": [],
             "hypotheses": [],
             "attackTrees": [

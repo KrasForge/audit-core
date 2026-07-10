@@ -261,11 +261,18 @@ def match_risk_cluster(
     combined = f"{detector} {reason} {file}".lower()
     for rc in risk_clusters:
         name = rc.get("name", "")
-        keywords = rc.get("keywords", [])
-        if name.lower() in combined:
+        if name and name.lower() in combined:
             return name
-        for kw in keywords:
-            if kw.lower() in combined:
+        # RiskCluster has no ``keywords``; match against the real fields.
+        terms: list[str] = []
+        if rc.get("description"):
+            terms.extend(str(rc["description"]).lower().split())
+        for key in ("risks", "relatedBoundaries"):
+            for item in rc.get(key) or []:
+                terms.append(str(item).lower())
+        for term in terms:
+            term = term.strip()
+            if len(term) > 3 and term in combined:
                 return name
     return ""
 
@@ -278,9 +285,10 @@ def match_top_risk_contract(
     if not top_risk_contracts:
         return ""
     for trc in top_risk_contracts:
-        contract = trc.get("contract", "")
+        # AttackSurfaceEntry uses target/rationale (not contract/reason).
+        contract = trc.get("target") or trc.get("contract", "")
         if contract and (contract in file or file in contract):
-            return trc.get("reason", "top-risk contract")
+            return trc.get("rationale") or trc.get("reason") or "top-risk contract"
     return ""
 
 
@@ -290,9 +298,15 @@ def match_critical_function(
 ) -> bool:
     """Return True if the file is in the review queue."""
     for entry in review_queue:
-        rq_file = entry.get("file", entry.get("contract", ""))
-        if rq_file and (rq_file in file or file in rq_file):
-            return True
+        # ReviewQueueEntry exposes ``entryPoint`` (a path, a Contract.func
+        # ref, or a tagged string) — not file/contract.
+        ep = entry.get("entryPoint", "")
+        candidates = [ep]
+        if "." in ep and "/" not in ep:
+            candidates.append(ep.split(".", 1)[0])
+        for cand in candidates:
+            if cand and (cand in file or file in cand):
+                return True
     return False
 
 
@@ -732,7 +746,13 @@ def run_cross_referencing(
     # ── gather context ──────────────────────────────────────────────────
     risk_clusters = threat_model.get("riskClusters", [])
     review_queue = threat_model.get("reviewQueue", [])
-    top_risk_contracts = attack_surface.get("topRiskContracts", [])
+    # attack-surface.json exposes the top-risk contracts under ``attackSurface``
+    # (AttackSurfaceEntry: target/priority/rationale), not ``topRiskContracts``.
+    top_risk_contracts = (
+        attack_surface.get("attackSurface")
+        or attack_surface.get("topRiskContracts")
+        or []
+    )
     zero_coverage = (
         attack_surface.get("testCoverage", {}).get("zeroCoverage", [])
         or fingerprint.get("testCoverage", {}).get("zeroCoverage", [])
@@ -921,8 +941,8 @@ def run_cross_referencing(
         ExtraReviewTarget(**e) for e in existing_extra
     ]
     for trc in top_risk_contracts:
-        contract = trc.get("contract", "")
-        trc_reason = trc.get("reason", "")
+        contract = trc.get("target") or trc.get("contract", "")
+        trc_reason = trc.get("rationale") or trc.get("reason", "")
         if contract and contract not in tracked_files:
             extra_review.append(ExtraReviewTarget(
                 file=contract,
@@ -1078,11 +1098,14 @@ def find_invariants_threatened_by_triage(
             "threateningFindings": [{"detector": str, "file": str, "line": int}]
         }
     """
-    accounting: list[dict] = invariants.get("accounting", [])
+    # Invariants has four buckets — check them all, not just accounting.
+    all_invariants: list[dict] = []
+    for _bucket in ("accounting", "authorization", "lifecycle", "economic"):
+        all_invariants.extend(invariants.get(_bucket) or [])
     confirmed: list[dict] = triage.get("confirmedLeads", [])
 
     results: list[dict] = []
-    for inv in accounting:
+    for inv in all_invariants:
         inv_id = inv.get("id", "")
         description = inv.get("description", "")
         category = inv.get("category", "")
