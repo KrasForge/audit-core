@@ -39,28 +39,29 @@ A single bug class can produce different impact categories depending on context.
 | 8. Denial of Service / Griefing | 12 | 12 | 0 |
 | 9. Signature & Cryptography | 27 | 17 | 10 |
 | 10. Governance & Voting | 8 | 5 | 3 |
-| 11. Cross-Chain / Bridge | 21 | 18 | 3 |
+| 11. Cross-Chain / Bridge | 23 | 18 | 5 |
 | 12. Flash Loan & Composability | 10 | 10 | 0 |
-| 13. EVM-Level / Low-Level | 12 | 11 | 1 |
+| 13. EVM-Level / Low-Level | 14 | 11 | 3 |
 | 14. Logic Errors (Protocol-Specific) | 15 | 13 | 2 |
 | 15. Information Disclosure | 3 | 3 | 0 |
 | 16. ZK / Circuit Verifier | 8 | 3 | 5 |
 | 17. Account Abstraction (ERC-4337) | 14 | 13 | 1 |
 | 18. EIP-7702 Delegated EOA | 6 | 6 | 0 |
-| 19. Compiler & Pragma Safety | 4 | 4 | 0 |
+| 19. Compiler & Pragma Safety | 5 | 4 | 1 |
 | 20. Source Integrity | 5 | 5 | 0 |
 | 21. Restaking / LST-LRT | 7 | 7 | 0 |
 | 22. Economic / Game-Theoretic | 11 | 0 | 11 |
-| 23. Reward / Emissions Accounting | 7 | 7 | 0 |
+| 23. Reward / Emissions Accounting | 8 | 7 | 1 |
 | 24. Liquidation & Bad Debt | 8 | 8 | 0 |
-| 25. Perpetuals & Derivatives | 7 | 7 | 0 |
+| 25. Perpetuals & Derivatives | 9 | 9 | 0 |
 | 26. RWA / Permissioned Tokens | 5 | 5 | 0 |
 | 27. NFT Marketplace / Order Settlement | 6 | 6 | 0 |
 | 28. Auction & Mechanism Settlement | 6 | 6 | 0 |
 | 29. Bonding Curve / Launchpad / Token Sale | 5 | 5 | 0 |
-| **Total** | **289** | **243** | **46** |
+| 30. Yield Tokenization / Rate Derivatives | 5 | 5 | 0 |
+| **Total** | **302** | **250** | **52** |
 
-> Counts are the real bug-class rows in each class file; class 14 additionally carries one reserved placeholder (14.8) that is not counted. The 46 open gaps have no dedicated static detector and rely on the manual review / modeling lanes: ERC-2771 + Safe modules (2.11–2.13), pull-oracle (4.11–4.14), emerging standards (6.17–6.19), Permit2 (9.10–9.12), EIP-712 encoding (9.13–9.15), P-256 / passkey (9.19–9.20), BLS12-381 (9.26–9.27), ve-checkpoint (10.6–10.8), LayerZero-v2/CCIP (11.13–11.15), payable-multicall (13.7), PSM + vault-strategy (14.14–14.15), ZK/circuit (16.4–16.8), account-abstraction aggregator (17.5), and the whole economic / game-theoretic class (22.1–22.11 — incentive bugs are not statically decidable). The liquidation (24), perpetuals (25), RWA (26), NFT-marketplace (27), auction (28), and bonding-curve (29) classes are tracked-via-lane (4.23 / 4.24 / 4.25 / 4.27 / 4.28 / 4.29), not detector-backed. Lanes: [4.5](../4.%20manual-review/4C/4.5%20economic%20game-theoretic%20review.md), [4.17](../4.%20manual-review/4C/4.17%20oracle%20manipulation%20review.md), [4.18](../4.%20manual-review/4C/4.18%20signature%20and%20replay%20review.md), [4.19](../4.%20manual-review/4C/4.19%20cryptographic%20primitives%20review.md), [4.20](../4.%20manual-review/4C/4.20%20account%20abstraction%20and%20delegation%20review.md), [4.21](../4.%20manual-review/4C/4.21%20reward%20and%20emissions%20accounting%20review.md), [4.22](../4.%20manual-review/4C/4.22%20randomness%20and%20vrf%20review.md), [4.23](../4.%20manual-review/4C/4.23%20liquidation%20and%20bad-debt%20review.md), [4.24](../4.%20manual-review/4C/4.24%20perpetuals%20and%20derivatives%20review.md), [4.25](../4.%20manual-review/4C/4.25%20rwa%20and%20compliance%20review.md), [4.26](../4.%20manual-review/4C/4.26%20amm%20invariant%20and%20pool-math%20review.md), [4.27](../4.%20manual-review/4C/4.27%20nft%20marketplace%20and%20order-settlement%20review.md), [4.28](../4.%20manual-review/4C/4.28%20auction%20and%20mechanism-settlement%20review.md), [4.29](../4.%20manual-review/4C/4.29%20bonding%20curve%20and%20launchpad%20review.md), [5.12](../5.%20dynamic-analysis/5C/5.12%20zk%20circuit%20analysis.md), [6.3](../6.%20exploit-development/6C/6.3%20incentive-to-exploit%20check.md).
+> Counts are the real bug-class rows in each class file; class 14 additionally carries one reserved placeholder (14.8) that is not counted. The 52 open gaps have no dedicated static detector and rely on the manual review / modeling lanes: ERC-2771 + Safe modules (2.11–2.13), pull-oracle (4.11–4.14), emerging standards (6.17–6.19), Permit2 (9.10–9.12), EIP-712 encoding (9.13–9.15), P-256 / passkey (9.19–9.20), BLS12-381 (9.26–9.27), ve-checkpoint (10.6–10.8), LayerZero-v2 / CCIP / Wormhole / Hyperlane (11.13–11.15, 11.22–11.23), payable-multicall (13.7), transient-storage failure modes (13.13–13.14), PSM + vault-strategy (14.14–14.15), ZK/circuit (16.4–16.8), account-abstraction aggregator (17.5), Vyper toolchain advisory (19.5), off-chain-attested reward settlement (23.8), and the whole economic / game-theoretic class (22.1–22.11 — incentive bugs are not statically decidable). The liquidation (24), perpetuals (25), RWA (26), NFT-marketplace (27), auction (28), bonding-curve (29), and yield-tokenization (30) classes are tracked-via-lane (4.23 / 4.24 / 4.25 / 4.27 / 4.28 / 4.29 / 4.30), not detector-backed. Lanes: [4.5](../4.%20manual-review/4C/4.5%20economic%20game-theoretic%20review.md), [4.17](../4.%20manual-review/4C/4.17%20oracle%20manipulation%20review.md), [4.18](../4.%20manual-review/4C/4.18%20signature%20and%20replay%20review.md), [4.19](../4.%20manual-review/4C/4.19%20cryptographic%20primitives%20review.md), [4.20](../4.%20manual-review/4C/4.20%20account%20abstraction%20and%20delegation%20review.md), [4.21](../4.%20manual-review/4C/4.21%20reward%20and%20emissions%20accounting%20review.md), [4.22](../4.%20manual-review/4C/4.22%20randomness%20and%20vrf%20review.md), [4.23](../4.%20manual-review/4C/4.23%20liquidation%20and%20bad-debt%20review.md), [4.24](../4.%20manual-review/4C/4.24%20perpetuals%20and%20derivatives%20review.md), [4.25](../4.%20manual-review/4C/4.25%20rwa%20and%20compliance%20review.md), [4.26](../4.%20manual-review/4C/4.26%20amm%20invariant%20and%20pool-math%20review.md), [4.27](../4.%20manual-review/4C/4.27%20nft%20marketplace%20and%20order-settlement%20review.md), [4.28](../4.%20manual-review/4C/4.28%20auction%20and%20mechanism-settlement%20review.md), [4.29](../4.%20manual-review/4C/4.29%20bonding%20curve%20and%20launchpad%20review.md), [4.30](../4.%20manual-review/4C/4.30%20yield%20tokenization%20and%20rate-derivative%20review.md), [5.12](../5.%20dynamic-analysis/5C/5.12%20zk%20circuit%20analysis.md), [6.3](../6.%20exploit-development/6C/6.3%20incentive-to-exploit%20check.md).
 
 Legend:
 - ✅ Tracked — the pipeline has an explicit detector, classification, pattern-match, **or a structured review / assumption lane** for this bug class
@@ -424,6 +425,8 @@ Rule categories: `bridge`, `cross-chain`
 | 11.19 | xERC20 bridge mint with no rate limit | An ERC-7281 (xERC20) `mint` / `burn` reachable by a bridge without consuming a per-bridge rate limit (`mintingCurrentLimitOf` / `_useMinterLimits`) → one compromised or misconfigured bridge mints unbounded, unbacked supply | ✅ | `xerc20-scan` (`xerc20.md`) — `xerc20-mint-no-rate-limit` |
 | 11.20 | ERC-7802 crosschain mint/burn authorization | A `crosschainMint` / `crosschainBurn` (Superchain interop) not gated to the authorised token bridge / crosschain messenger → anyone mints or burns the token | ✅ | `xerc20-scan` — `erc7802-crosschain-unauthorized` |
 | 11.21 | Native-AA chain divergence (zkSync Era) | A contract ported to a chain with *native* account abstraction (zkSync Era): every account can be a smart account, so `tx.origin` / is-EOA assumptions break (18.x-style); `CREATE` / `CREATE2` address derivation uses a different formula, so precomputing a deployment address from an initcode keccak is wrong (it hashes the known bytecode instead); and some precompiles / opcodes differ → a factory / CREATE2 address mismatch, a broken is-EOA gate, or a precompile that behaves differently | ✅ | Trust boundaries `targetChains`; assumption audit (2.1.3); review `4.6` (cross-ref 11.6 / 13.5 / 19.3) |
+| 11.22 | Wormhole VAA / guardian-set verification | A receiver that parses a Wormhole VAA without verifying it against the *current* guardian set (`parseAndVerifyVM`), doesn't allowlist `emitterChainId` / `emitterAddress`, or doesn't consume the VAA hash (replay protection) → a forged, wrong-emitter, or replayed message is accepted | ❌ | Manual; `bridge-scan` covers generic message-handling |
+| 11.23 | Hyperlane ISM / mailbox trust | A `handle(origin, sender, body)` recipient that relies on the default ISM without pinning the intended one, or doesn't validate `origin` / `sender` against an allowlist (and isn't gated to the local mailbox) → an unauthenticated cross-chain call is trusted | ❌ | Manual; `bridge-scan` (partial) |
 
 ### Detection Approach for Gaps
 
@@ -438,6 +441,8 @@ Rule categories: `bridge`, `cross-chain`
 **11.9–11.12 — ERC-7683 intents (`intent-scan`):** Flags filler-supplied order data used without validation, settlement trusting a cross-chain attestation with no source/replay binding, missing deadline enforcement, and unchecked repayment addresses.
 
 **11.13–11.15 — LayerZero-v2 / CCIP messaging stacks:** `bridge-scan` covers generic OFT message-handling; the stack-specific trust config is manual. LayerZero v2: require a DVN threshold (not just the default DVN) and non-reentrant `lzCompose`. CCIP: enforce a sender / `sourceChainSelector` allowlist and honor the rate limiter / RMN.
+
+**11.22–11.23 — Wormhole / Hyperlane messaging stacks:** Manual, mirroring 11.13–11.15. Wormhole: verify the VAA through the core bridge (`parseAndVerifyVM`) against the current guardian set, allowlist `emitterChainId` / `emitterAddress`, and consume the VAA hash so it can't be replayed. Hyperlane: gate `handle` to the local mailbox, pin the intended ISM instead of trusting the default, and allowlist `origin` / `sender`.
 
 **11.21 — Native-AA chain divergence (zkSync Era):** Lives in the 2.1.3 assumption audit (which target chains) and the 4.6 review, with trust-boundaries recording `targetChains`. On a native-AA chain confirm no path assumes `tx.origin` / `msg.sender` is an EOA (18.x), that any precomputed `CREATE2` address uses the chain's derivation (not `keccak(initcode)`) — a factory or counterfactual address will otherwise mismatch — and that the contract doesn't rely on a precompile / opcode that differs (cross-ref 11.6 EVM divergence, 13.5 extcodesize gate, 19.3 evmVersion).
 
@@ -494,6 +499,8 @@ Rule categories: `evm-edge`
 | 13.10 | `gasleft()`-gated control flow | A branch or require gated on a `gasleft()` reading is caller-controlled — the caller sets the supplied gas precisely, so the guarded path is attacker-selectable (interacts with the 63/64 forwarding rule) | ✅ | `gasparam-scan` (`gas-parameter-safety.md`) |
 | 13.11 | Assembly memory-safety violation | An inline `assembly` block writes past the free memory pointer, overlaps already-allocated memory, or is wrongly annotated `assembly ("memory-safe")` — so the `viaIR` optimizer's memory assumptions break and produce silent corruption that only appears under optimization | ✅ | `storage-scan` (`storage-safety.md`); `encoding-scan` |
 | 13.12 | Unbounded returndata / calldata copy in assembly | `returndatacopy` / `calldatacopy` with an attacker-controlled size copied into memory → out-of-gas or memory corruption (the low-level form of the return-bomb 8.3) | ✅ | `storage-scan`; `encoding-scan`; cross-ref 8.3 |
+| 13.13 | Transient reentrancy-guard not cleared (revert / cross-call) | A `TSTORE`-based reentrancy / flash-accounting lock not reset on an inner-call revert path, or checked/set across a nested frame the design assumed flat, leaves the guard stuck (bricks later calls) or bypassable within the tx — the transient-storage form of 1.x, distinct from generic persistence (13.3) | ❌ | Manual — review `4.16`; extends `transient-storage-misuse` (13.3) |
+| 13.14 | Transient approval / auth surviving intra-tx | A transient (`TSTORE`) allowance / callback-auth / "unlocked" flag set for one call and read by a *later* call in the same tx (or a bundled `multicall`) that the design assumed isolated → same-tx cross-contract authorization leakage; must be cleared at the end of the operation that set it (cross-ref 13.7, 9.1) | ❌ | Manual — review `4.16`; extends `transient-storage-misuse` (13.3) |
 
 ### Detection Approach for Gaps
 
@@ -502,6 +509,8 @@ Rule categories: `evm-edge`
 **13.5 — Empty contract check bypass:** Detect `extcodesize(addr) == 0` or `addr.code.length == 0` used as an "is EOA" check. Flag as bypassable during construction.
 
 **13.6 — `msg.value` reuse:** Detect loops (for/while) containing `msg.value` reads or comparisons. If `msg.value` is used per-iteration without pro-rata division, same ETH is counted multiple times. Strong Semgrep candidate.
+
+**13.13–13.14 — Transient-storage (EIP-1153) failure modes:** The generic persistence hazard is 13.3; these are the specific recurring shapes. 13.13: confirm every `TSTORE` lock is cleared on *all* exit paths (including an inner call's revert) and can't be re-entered across a nested frame (review 4.16 alongside the 1.x surface). 13.14: treat any transient allowance / auth / "unlocked" flag as live for the whole tx unless explicitly zeroed at the end of its operation — flag one set in one call and readable by a later call or a bundled `multicall` (cross-ref 13.7, 9.1).
 
 ---
 
@@ -663,10 +672,13 @@ unexpected version, or emitting opcodes the target chain lacks. Backed by
 | 19.2 | Known-buggy compiler version | The pinned solc version carries a known codegen bug (ABIEncoderV2 head-overflow, storage-array cleanup, inline-assembly optimizer bugs, `keccak` caching, etc.) | ✅ | `pragma-scan` — known-bad-version advisories |
 | 19.3 | `evmVersion` mismatch vs target chain | The compiled EVM version emits opcodes the target chain lacks (PUSH0, MCOPY, transient storage) or assumes gas semantics it doesn't have | ✅ | `pragma-scan`; trust boundaries `push0Risk` (see 11.6) |
 | 19.4 | Optimizer / `viaIR` behavioural reliance | Behaviour that depends on optimizer runs or `viaIR` — or breaks under them — e.g. code relying on a specific stack layout, or a check the optimizer elides | ✅ | `pragma-scan` — optimizer-settings review |
+| 19.5 | Vyper toolchain / known-bad-version advisory | A Vyper-compiled contract on a version with a known codegen bug — notably the `@nonreentrant` guard miscompilation in Vyper 0.2.15–0.3.0 that enabled the July 2023 Curve/Vyper exploit — so a source-correct guard is absent in bytecode. `pragma-scan` targets solc, so Vyper advisory checking is manual until a Vyper detector ships | ❌ | Manual — confirm the pinned Vyper version is advisory-clean and guards hold in bytecode (cross-ref class 1) |
 
 ### Detection Approach for Gaps
 
 **19.1–19.4 — Compiler & pragma (`pragma-scan`):** Flags floating / unpinned pragmas, pinned versions with known codegen advisories, `evmVersion` vs target-chain opcode mismatch, and reliance on optimizer / `viaIR` settings. Pin an exact, advisory-clean solc version and set `evmVersion` to one every target chain supports.
+
+**19.5 — Vyper toolchain advisory:** `pragma-scan` is solc-specific, so a Vyper target is checked manually against the published Vyper advisories. The load-bearing case is the `@nonreentrant(...)` guard miscompilation across 0.2.15–0.3.0 (multiple Curve pools drained, July 2023): the guard compiled but did not lock. Confirm the pinned Vyper version is advisory-clean and that reentrancy-sensitive paths hold under the emitted bytecode. A Vyper version-advisory detector is a `pragma-scan` follow-up.
 
 ---
 
@@ -772,10 +784,11 @@ Phase-5 reward-conservation invariant; cross-file cases ride in 4.2 accounting r
 | 23.5 | Accumulator scaling precision loss | The `ACC_PRECISION` / `1e12` scale truncates on small stakes, low emission rate, or high-decimal tokens → per-update reward rounds to zero, or drifts over many updates | ✅ | `defi-math` + `accumulation` categories; `rounding-scan`; boundary-fuzz (5B) |
 | 23.6 | Rate / period change without checkpoint | A reward-rate / emission-schedule / `periodFinish` change applied without checkpointing accrual to the change block → the new rate is applied retroactively over the whole elapsed window | ✅ | Review `4.21`; business-logic `4.15` |
 | 23.7 | Reward over-distribution / conservation | Σ of all claimable rewards can exceed what was funded (unbacked `notifyRewardAmount`, claimant-favoring rounding, double-accrual) → last claimants DoS'd or the pool drained | ✅ | Phase-5 `reward_conservation` invariant; review `4.21` |
+| 23.8 | Off-chain-attested / points reward settlement | An onchain claim pays out a reward/points balance *computed off-chain* and committed via a Merkle root / attestation: a root swappable to retroactively dilute or redirect, a claim not bound to the earner (claim-on-behalf redirection), no per-claim nullifier (replay across root updates), or an unclaimed-sweep that rugs late claimers → value redirected, replayed, or stranded. The code-correctness of settling an off-chain balance, distinct from points-farming incentives (22.10) | ❌ | Manual — review `4.21`; cross-ref 9.8 (Merkle proof), 22.10 |
 
 ### Detection Approach for Gaps
 
-No open detection gaps remain in this bug class — every row has a rule category, the 4.21 review lane, or an invariant template. The safe shape for 23.1–23.3 is *settle then mutate*: update the index, pay/book pending against the **old** balance, then change the balance and reset `rewardDebt`. 23.4 rides the existing division-by-zero pattern; 23.5 is boundary-fuzzed (5B); 23.6–23.7 are confirmed in 4.21 and by the Phase-5 `reward_conservation` invariant (Σ claimable ≤ funded).
+The on-chain-index rows (23.1–23.7) each have a rule category, the 4.21 review lane, or an invariant template; one review-driven row (23.8) covers off-chain-attested settlement. The safe shape for 23.1–23.3 is *settle then mutate*: update the index, pay/book pending against the **old** balance, then change the balance and reset `rewardDebt`. 23.4 rides the existing division-by-zero pattern; 23.5 is boundary-fuzzed (5B); 23.6–23.7 are confirmed in 4.21 and by the Phase-5 `reward_conservation` invariant (Σ claimable ≤ funded). 23.8: confirm the committed root can't retroactively change accrued balances, each claim is bound to and authorized by the earner, a per-claim nullifier blocks replay across root updates (9.8), and an unclaimed sweep can't seize a valid late claim; the incentive side is 22.10.
 
 ---
 
@@ -832,6 +845,8 @@ Phase-5 perp-solvency invariant.
 | 25.5 | ADL / socialized-loss accounting | Auto-deleverage picks the wrong counterparty/size, or a loss above the insurance fund isn't fully socialized → backstop / LP vault insolvency (cross-ref 22.4) | ✅ | Review `4.24` (cross-ref 22.4) |
 | 25.6 | Insurance-fund / backstop accounting | The fund is drained without limit, double-counted as reserve and payout, or never replenished → the last claim can't be paid | ✅ | Review `4.24`; Phase-5 perp-solvency invariant |
 | 25.7 | Margin / leverage health math | Cross- vs isolated-margin confusion, a wrong maintenance-margin / liquidation-price formula, or leverage ignoring unrealized PnL → mis-margined positions | ✅ | Review `4.24` (cross-ref class 24) |
+| 25.8 | Option exercise / assignment accounting | Early exercise not gated to a live, collateralized position; an exercise that doesn't debit the writer / credit the holder by the correct payoff; or assignment that selects the wrong writer, double-assigns, or lets a writer withdraw collateral ahead of an in-the-money holder → over-collection or mis-drawn collateral | ✅ | Review `4.24`; `accounting` + `rounding-scan` (cross-ref class 24) |
+| 25.9 | Settlement price / expiry & auto-exercise | Expiry settlement on a manipulable / stale settlement price, an off-by-one at the expiry boundary, or cash-settlement / auto-exercise rounding in the holder's favour → mis-settlement at expiry | ✅ | Review `4.24`; `oracle-scan` + `rounding-scan` (cross-ref class 4, 25.2) |
 
 ### Detection Approach for Gaps
 
@@ -840,7 +855,10 @@ accounting/rounding/oracle detector, or the Phase-5 perp-solvency invariant. Tre
 funding as a reward-debt accumulator (settle-before-mutate, index-before-read, sign
 convention), confirm which feed marks vs indexes and that the mark can't be cheaply
 manipulated, and seed the perp-solvency invariant (`oiLong + oiShort <= maxOI`; vault
-balance ≥ trader collateral + insurance fund) to surface PnL and fund-drain paths.
+balance ≥ trader collateral + insurance fund) to surface PnL and fund-drain paths. The
+option rows (25.8–25.9) ride 4.24 too: gate exercise to a collateralized position and
+credit/debit the exact payoff, and confirm the expiry settlement price can't be moved or
+read stale (class 4) with rounding against the holder.
 
 ---
 
@@ -1009,6 +1027,42 @@ front-runnable or mis-scaled; the pool math itself is reviewed under 12.9 / 4.26
 **29.5 — Caps:** Confirm per-address / global caps and vesting are enforced on every
 path (including multi-address sybil and reentrancy), and that the allowlist can't be
 bypassed (14.13, 22.6).
+
+---
+
+## 30. Yield Tokenization / Rate Derivatives
+
+Canonical bug class IDs: `yield-tokenization`, `rate-derivative`
+
+Yield-tokenization protocols (Pendle, Spectra, Napier, Element, Sense, Term, Notional) wrap a
+yield-bearing asset into a standardized-yield (SY / ERC-5115) token and split it into a
+principal token (PT, redeemable 1:1 at maturity) and a yield token (YT, which accrues yield
+until maturity), then price PT against SY on a time-decaying rate AMM. Their bugs live in the
+PT↔YT split accounting, the interest-accrual index, the maturity boundary, and the rate curve
+— distinct from a plain vault (class 6), a perp (class 25), or reward accounting (class 23),
+all cross-referenced. Backed by the Phase-4.30 review lane and the `defi-math` / `accounting`
+/ `rounding-scan` categories; PT-price reads share the oracle (class 4) and read-only
+reentrancy (1.4) surfaces.
+
+| # | Bug Class | Description | Status | Pipeline Reference |
+|---|---|---|---|---|
+| 30.1 | PT/YT split conservation | A `mint` splits SY into `PT + YT` and `redeem` recombines them; a rounding seam or asymmetric split/recombine lets `redeem(PT) + redeem(YT)` draw more underlying than deposited, or a PT redeemed without burning the matching YT → the wrapper leaks value on every round-trip | ✅ | Review `4.30`; `accounting` + `rounding-scan` (cross-ref 6.13–6.16, class 3) |
+| 30.2 | Interest-index accrual manipulation / staleness | YT yield accrues against an interest index (`pyIndexCurrent` / underlying exchange rate); an index read before update, taken from a manipulable source (donation / spot rate), or a stored `lastIndex` that can move backward → YT over/under-collects and PT backing drifts | ✅ | Review `4.30`; `accumulation` category (cross-ref 23.1, class 4) |
+| 30.3 | Maturity / expiry-boundary math | Before expiry YT accrues and PT trades at a discount; at/after expiry PT redeems 1:1 and YT is worthless. An off-by-one at expiry (`>=` vs `>`), YT yield claimable after expiry, PT redeemable before it, or accrual that keeps running post-maturity → value drawn on the wrong side | ✅ | Review `4.30`; lifecycle `4.6` (cross-ref 14.3, 14.13) |
+| 30.4 | Rate-AMM curve & PT-price-as-oracle | The PT↔SY AMM prices on a time-decaying implied-yield curve (rate anchor / scalar); a wrong or unbounded curve, a scalar that decays wrong near maturity, or decimals mis-scaling rounds against LPs, and PT price / implied yield read as an oracle is cheaply movable within a block | ✅ | Review `4.30`; `defi-math` + `rounding-scan` (cross-ref 12.8–12.10, class 4, 1.4) |
+| 30.5 | SY wrapper (ERC-5115) assumptions / negative yield | The SY `exchangeRate` / `deposit` / `redeem` assumes a monotonically rising, non-fee-on-transfer, non-rebasing underlying; a fee-on-transfer or rebasing underlying, a reward-harvest booked into the rate, or a *negative-yield* event (a slashed LST/LRT underlying) breaks PT backing or bricks redemption | ✅ | Review `4.30`; `accounting` (cross-ref 6.1–6.6, 21.5) |
+
+### Detection Approach for Gaps
+
+No open detection gaps — every row rides the 4.30 review lane plus the `defi-math` /
+`accounting` / `accumulation` / `rounding-scan` categories. Seed a Phase-5 invariant that a
+`mint`→`redeem` round-trip never nets more underlying than deposited and that PT/YT supplies
+move together (30.1); treat the accrual index as a reward-debt accumulator, updated before
+read and sourced from a non-manipulable rate (30.2, cross-ref 23.1 / class 4); walk the expiry
+boundary on both sides and fuzz it (30.3, 5B); boundary-fuzz the implied-rate curve near
+maturity and confirm any PT-price oracle read isn't cheaply movable or read mid-swap (30.4,
+1.4 / 4.17); and confirm the ERC-5115 wrapper survives a fee-on-transfer / rebasing / *falling*
+exchange rate without under-backing PT (30.5, class 6 / 21.5).
 
 ---
 

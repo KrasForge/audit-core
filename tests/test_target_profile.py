@@ -61,6 +61,18 @@ def test_detect_vault(tmp_path: Path) -> None:
     assert detect_protocol_type(tmp_path, scope) == "vault"
 
 
+def test_detect_yield_tokenization(tmp_path: Path) -> None:
+    _write(tmp_path / "src" / "PrincipalToken.sol", """
+        import {IStandardizedYield} from "./IStandardizedYield.sol";
+        contract PrincipalToken {
+            function pyIndexCurrent() external returns (uint256) {}
+            function mintPY(address receiver) external {}
+        }
+    """)
+    scope = {"target": {"framework": "foundry"}, "inScope": ["src/PrincipalToken.sol"]}
+    assert detect_protocol_type(tmp_path, scope) == "yield-tokenization"
+
+
 def test_detect_lending(tmp_path: Path) -> None:
     _write(tmp_path / "src" / "Pool.sol", """
         function borrow(address asset, uint256 amount) external {}
@@ -134,6 +146,10 @@ def test_map_objectives_vault() -> None:
 
 def test_map_objectives_bridge() -> None:
     assert map_priority_objectives("bridge") == [1, 2, 3, 11]
+
+
+def test_map_objectives_yield_tokenization() -> None:
+    assert map_priority_objectives("yield-tokenization") == [1, 3, 5, 7]
 
 
 def test_map_objectives_unknown() -> None:
