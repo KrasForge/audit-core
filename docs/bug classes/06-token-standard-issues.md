@@ -25,6 +25,7 @@ Rule categories: `token`
 | 6.17 | ERC-6909 operator / allowance model | The minimal multi-token standard (used by Uniswap v4 for claim tokens): an over-broad `setOperator(true)` grants transfer rights over *all* ids, or `transferFrom` confuses per-id `allowance` with operator approval → an unauthorized transfer of another holder's balance | ❌ | Manual — token / authorization review `4.3` |
 | 6.18 | ERC-2981 royalty assumed enforced | `royaltyInfo` is advisory metadata, not an on-chain transfer hook; code that assumes marketplaces enforce it, or that doesn't bound `royaltyAmount <= salePrice`, mis-handles or over-charges royalties | ❌ | Manual — token review |
 | 6.19 | ERC-4907 rental expiry | `userOf` / `setUser` expiry not honored (an expired renter keeps access to a gated function), or `setUser` lacks an owner/approved check → rental rights leak | ❌ | Manual — authorization review `4.3` |
+| 6.20 | ERC-7674 transient approval lifetime | An EIP-1153 transient (tx-scoped) approval set via `temporaryApprove` stays live until the end of the transaction; an approve-then-external-call in one function leaves the allowance spendable by a reentrant callee before it clears | ✅ | `aa-ext-scan` (`aa-extensions.md`) — transient-approval-live-callout |
 
 ## Detection Approach for Gaps
 

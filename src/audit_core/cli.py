@@ -2916,6 +2916,42 @@ def _cmd_modular_account_scan(args: argparse.Namespace) -> None:
     _fold_scan_into_static_analysis(args, scan_repo(repo), "modular-account-scan")
 
 
+def _cmd_tba_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.tba_scan import scan_repo
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(args, scan_repo(repo), "tba-scan")
+
+
+def _cmd_account_sig_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.account_sig_scan import scan_repo
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(args, scan_repo(repo), "account-sig-scan")
+
+
+def _cmd_xerc20_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.xerc20_scan import scan_repo
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(args, scan_repo(repo), "xerc20-scan")
+
+
+def _cmd_aa_ext_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.aa_ext_scan import scan_repo
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(args, scan_repo(repo), "aa-ext-scan")
+
+
 def _cmd_scan_all(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.scan_all import (
         fold_into_static_analysis,
@@ -6336,6 +6372,54 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_ma.set_defaults(func=_cmd_modular_account_scan)
+
+    # ── 3.1.42 tba-scan ──────────────────────────────────────────────
+    p_tba = sub.add_parser(
+        "tba-scan",
+        help="Phase 3.1.42 — ERC-6551 token-bound-account safety → static-analysis.json",
+    )
+    p_tba.add_argument("repo", type=Path, help="Path to the target repository")
+    p_tba.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_tba.set_defaults(func=_cmd_tba_scan)
+
+    # ── 3.1.43 account-sig-scan ──────────────────────────────────────
+    p_as = sub.add_parser(
+        "account-sig-scan",
+        help="Phase 3.1.43 — ERC-6492 / ERC-7739 smart-account signature validation → static-analysis.json",
+    )
+    p_as.add_argument("repo", type=Path, help="Path to the target repository")
+    p_as.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_as.set_defaults(func=_cmd_account_sig_scan)
+
+    # ── 3.1.44 xerc20-scan ───────────────────────────────────────────
+    p_xe = sub.add_parser(
+        "xerc20-scan",
+        help="Phase 3.1.44 — ERC-7281 (xERC20) / ERC-7802 crosschain-token safety → static-analysis.json",
+    )
+    p_xe.add_argument("repo", type=Path, help="Path to the target repository")
+    p_xe.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_xe.set_defaults(func=_cmd_xerc20_scan)
+
+    # ── 3.1.45 aa-ext-scan ───────────────────────────────────────────
+    p_ae = sub.add_parser(
+        "aa-ext-scan",
+        help="Phase 3.1.45 — ERC-7710/7715 / ERC-7484 / ERC-7674 smart-account & approval extensions → static-analysis.json",
+    )
+    p_ae.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ae.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ae.set_defaults(func=_cmd_aa_ext_scan)
 
     # ── 3.4 detector-benchmark ───────────────────────────────────────
     p_db = sub.add_parser(
