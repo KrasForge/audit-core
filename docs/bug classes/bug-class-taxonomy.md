@@ -61,9 +61,10 @@ A single bug class can produce different impact categories depending on context.
 | 30. Yield Tokenization / Rate Derivatives | 5 | 5 | 0 |
 | 31. Aggregator / Swap-Router Safety | 5 | 5 | 0 |
 | 32. Lending / Money-Market Accounting | 8 | 8 | 0 |
-| **Total** | **322** | **265** | **57** |
+| 33. Prediction Market / Conditional-Token Settlement | 6 | 6 | 0 |
+| **Total** | **328** | **271** | **57** |
 
-> Counts are the real bug-class rows in each class file; class 14 additionally carries one reserved placeholder (14.8) that is not counted. The 57 open gaps have no dedicated static detector and rely on the manual review / modeling lanes: ERC-2771 + Safe modules (2.11–2.13), pull-oracle (4.11–4.14), optimistic-oracle integration (4.15–4.16), emerging standards (6.17–6.19), Permit2 (9.10–9.12), EIP-712 encoding (9.13–9.15), P-256 / passkey (9.19–9.20), BLS12-381 (9.26–9.27), BN254 verifier (9.28–9.29), EIP-2612 permit front-run (9.30), ve-checkpoint (10.6–10.8), LayerZero-v2 / CCIP / Wormhole / Hyperlane (11.13–11.15, 11.22–11.23), payable-multicall (13.7), transient-storage failure modes (13.13–13.14), PSM + vault-strategy (14.14–14.15), ZK/circuit (16.4–16.8), account-abstraction aggregator (17.5), Vyper toolchain advisory (19.5), off-chain-attested reward settlement (23.8), and the whole economic / game-theoretic class (22.1–22.11 — incentive bugs are not statically decidable). The liquidation (24), perpetuals (25), RWA (26), NFT-marketplace (27), auction (28), bonding-curve (29), yield-tokenization (30), aggregator/router (31), and lending/money-market (32) classes are tracked-via-lane (4.23 / 4.24 / 4.25 / 4.27 / 4.28 / 4.29 / 4.30 / 4.31 / 4.32), not detector-backed. Lanes: [4.5](../4.%20manual-review/4C/4.5%20economic%20game-theoretic%20review.md), [4.17](../4.%20manual-review/4C/4.17%20oracle%20manipulation%20review.md), [4.18](../4.%20manual-review/4C/4.18%20signature%20and%20replay%20review.md), [4.19](../4.%20manual-review/4C/4.19%20cryptographic%20primitives%20review.md), [4.20](../4.%20manual-review/4C/4.20%20account%20abstraction%20and%20delegation%20review.md), [4.21](../4.%20manual-review/4C/4.21%20reward%20and%20emissions%20accounting%20review.md), [4.22](../4.%20manual-review/4C/4.22%20randomness%20and%20vrf%20review.md), [4.23](../4.%20manual-review/4C/4.23%20liquidation%20and%20bad-debt%20review.md), [4.24](../4.%20manual-review/4C/4.24%20perpetuals%20and%20derivatives%20review.md), [4.25](../4.%20manual-review/4C/4.25%20rwa%20and%20compliance%20review.md), [4.26](../4.%20manual-review/4C/4.26%20amm%20invariant%20and%20pool-math%20review.md), [4.27](../4.%20manual-review/4C/4.27%20nft%20marketplace%20and%20order-settlement%20review.md), [4.28](../4.%20manual-review/4C/4.28%20auction%20and%20mechanism-settlement%20review.md), [4.29](../4.%20manual-review/4C/4.29%20bonding%20curve%20and%20launchpad%20review.md), [4.30](../4.%20manual-review/4C/4.30%20yield%20tokenization%20and%20rate-derivative%20review.md), [4.31](../4.%20manual-review/4C/4.31%20aggregator%20router%20and%20approval-exposure%20review.md), [4.32](../4.%20manual-review/4C/4.32%20lending%20and%20money-market%20review.md), [5.12](../5.%20dynamic-analysis/5C/5.12%20zk%20circuit%20analysis.md), [6.3](../6.%20exploit-development/6C/6.3%20incentive-to-exploit%20check.md).
+> Counts are the real bug-class rows in each class file; class 14 additionally carries one reserved placeholder (14.8) that is not counted. The 57 open gaps have no dedicated static detector and rely on the manual review / modeling lanes: ERC-2771 + Safe modules (2.11–2.13), pull-oracle (4.11–4.14), optimistic-oracle integration (4.15–4.16), emerging standards (6.17–6.19), Permit2 (9.10–9.12), EIP-712 encoding (9.13–9.15), P-256 / passkey (9.19–9.20), BLS12-381 (9.26–9.27), BN254 verifier (9.28–9.29), EIP-2612 permit front-run (9.30), ve-checkpoint (10.6–10.8), LayerZero-v2 / CCIP / Wormhole / Hyperlane (11.13–11.15, 11.22–11.23), payable-multicall (13.7), transient-storage failure modes (13.13–13.14), PSM + vault-strategy (14.14–14.15), ZK/circuit (16.4–16.8), account-abstraction aggregator (17.5), Vyper toolchain advisory (19.5), off-chain-attested reward settlement (23.8), and the whole economic / game-theoretic class (22.1–22.11 — incentive bugs are not statically decidable). The liquidation (24), perpetuals (25), RWA (26), NFT-marketplace (27), auction (28), bonding-curve (29), yield-tokenization (30), aggregator/router (31), lending/money-market (32), and prediction-market/conditional-token (33) classes are tracked-via-lane (4.23 / 4.24 / 4.25 / 4.27 / 4.28 / 4.29 / 4.30 / 4.31 / 4.32 / 4.33), not detector-backed. Lanes: [4.5](../4.%20manual-review/4C/4.5%20economic%20game-theoretic%20review.md), [4.17](../4.%20manual-review/4C/4.17%20oracle%20manipulation%20review.md), [4.18](../4.%20manual-review/4C/4.18%20signature%20and%20replay%20review.md), [4.19](../4.%20manual-review/4C/4.19%20cryptographic%20primitives%20review.md), [4.20](../4.%20manual-review/4C/4.20%20account%20abstraction%20and%20delegation%20review.md), [4.21](../4.%20manual-review/4C/4.21%20reward%20and%20emissions%20accounting%20review.md), [4.22](../4.%20manual-review/4C/4.22%20randomness%20and%20vrf%20review.md), [4.23](../4.%20manual-review/4C/4.23%20liquidation%20and%20bad-debt%20review.md), [4.24](../4.%20manual-review/4C/4.24%20perpetuals%20and%20derivatives%20review.md), [4.25](../4.%20manual-review/4C/4.25%20rwa%20and%20compliance%20review.md), [4.26](../4.%20manual-review/4C/4.26%20amm%20invariant%20and%20pool-math%20review.md), [4.27](../4.%20manual-review/4C/4.27%20nft%20marketplace%20and%20order-settlement%20review.md), [4.28](../4.%20manual-review/4C/4.28%20auction%20and%20mechanism-settlement%20review.md), [4.29](../4.%20manual-review/4C/4.29%20bonding%20curve%20and%20launchpad%20review.md), [4.30](../4.%20manual-review/4C/4.30%20yield%20tokenization%20and%20rate-derivative%20review.md), [4.31](../4.%20manual-review/4C/4.31%20aggregator%20router%20and%20approval-exposure%20review.md), [4.32](../4.%20manual-review/4C/4.32%20lending%20and%20money-market%20review.md), [4.33](../4.%20manual-review/4C/4.33%20prediction%20market%20and%20conditional-token%20settlement%20review.md), [5.12](../5.%20dynamic-analysis/5C/5.12%20zk%20circuit%20analysis.md), [6.3](../6.%20exploit-development/6C/6.3%20incentive-to-exploit%20check.md).
 
 Legend:
 - ✅ Tracked — the pipeline has an explicit detector, classification, pattern-match, **or a structured review / assumption lane** for this bug class
@@ -1185,6 +1186,69 @@ take underlying that backs outstanding debt (cross-ref bad-debt socialization 24
 and treat the exchange-rate read during any callback as read-only-reentrancy (1.4). Confirm
 debt-share rounding never lets a repay over-clear debt or leave un-closeable dust, and that a debt
 floor stops sub-dust positions from accreting bad debt (24.8).
+
+---
+
+## 33. Prediction Market / Conditional-Token Settlement
+
+Canonical bug class IDs: `prediction-market`, `conditional-token`
+
+Rule categories: `accounting`, `defi-math`
+
+Prediction markets and conditional-token protocols (Polymarket, Azuro, Zeitgeist, Omen, and forks of
+the Gnosis Conditional Tokens Framework) lock collateral, split it into one ERC-1155 outcome token per
+outcome slot, let those tokens trade until the market resolves, then redeem them against an
+oracle-supplied payout vector. Their bugs live in the split / merge / redeem conservation, the payout
+arithmetic, the index-set partitions, and the nested-position derivation — the code-correctness of the
+settlement *mechanism*. Distinct from three surfaces it composes with and cross-references rather than
+duplicates: the oracle *resolution* that supplies the payout vector is class 4 (optimistic-oracle
+liveness / dispute at 4.15–4.16, which already names Polymarket); the ERC-1155 position-token mechanics
+(callback reentrancy 1.7, approval scope) are class 6 / class 1; and the market-maker math shares
+class 12. Backed by the Phase-4.33 prediction market & conditional-token settlement review lane and the
+`accounting` / `defi-math` / `rounding-scan` categories.
+
+| # | Bug Class | Description | Status | Pipeline Reference |
+|---|---|---|---|---|
+| 33.1 | Split / merge / redeem collateral conservation | `splitPosition` locks collateral (or a parent position) and mints one ERC-1155 outcome token per index set in the partition; `mergePositions` and `redeemPositions` are the inverses. The load-bearing invariant is that collateral in equals the outcome-token value out, and that a full-partition split→merge round-trips exactly. A rounding seam, an asymmetric split vs. merge, or a redeem that pays out more than the position backs → the framework leaks collateral on every round-trip | ✅ | Review `4.33`; `accounting` + `rounding-scan` (cross-ref 30.1 PT/YT split conservation, class 3) |
+| 33.2 | Partition / index-set validation | `splitPosition` / `mergePositions` take a `partition` of index sets over `outcomeSlotCount` outcomes; each index set must be non-empty, in range (`< 2**outcomeSlotCount`), and the partition disjoint. A malformed partition — overlapping index sets, a bit set beyond the outcome count, or a non-covering set treated as covering — double-mints outcome tokens or strands collateral → value created or frozen | ✅ | Review `4.33`; `validation-scan` (cross-ref 2.10 input validation) |
+| 33.3 | Payout-vector / `reportPayouts` accounting | Resolution sets a payout numerator per outcome with `payoutDenominator = Σ numerators`; `redeemPositions` pays `numerator / denominator` of the backing collateral. A zero denominator (never reported, or an all-zero payout) bricks redemption or divides by zero, a re-report that mutates an already-usable payout, or a `conditionId` not bound to the reporting oracle → mis-settlement or a redemption that can't complete. The *liveness / dispute* correctness of the oracle supplying the vector is 4.15–4.16; this row is the on-chain payout arithmetic that consumes it | ✅ | Review `4.33`; `accounting` + value-flow division-by-zero (cross-ref 4.15–4.16, 3.6) |
+| 33.4 | Nested / deep-position collateralization & `collectionId` derivation | Positions nest — a condition can be collateralized by another condition's outcome token — and the `collectionId` combines a parent collection with `(conditionId, indexSet)` via alt_bn128 elliptic-curve point addition so nesting is order-independent. A malformed or spoofed parent collection, an EC point that isn't validated (9.29), or a nesting the redemption path doesn't fully unwind → a deep position that isn't backed 1:1 or can't be redeemed | ✅ | Review `4.33` (cross-ref 9.29 BN254 point validation, class 13 low-level) |
+| 33.5 | Redemption lifecycle | `redeemPositions` must be gated on the condition being resolved (a payout vector reported), must burn the redeemed outcome tokens exactly once, and must credit the correct `indexSets` against the payout vector. Redeeming before resolution, redeeming the wrong index sets, double-redeeming (tokens not burned), or redeeming after transferring the position → collateral drawn twice or against an unresolved market | ✅ | Review `4.33`; `accounting` (cross-ref 14.3 state-machine transition, 1.7 ERC-1155 callback) |
+| 33.6 | Market-maker layer (LMSR / FPMM) | The AMM that quotes outcome-token prices — an LMSR cost function (`C = b·ln Σ exp(qᵢ/b)`, the `b` liquidity parameter) or a Fixed-Product Market Maker (`Π reserves = k` over outcome-token reserves) — carries its own bugs: LMSR cost / price rounding and overflow in the exponential, FPMM funding add / remove not proportional across outcomes, fee accrual mis-split, or buy / sell rounding in the trader's favor → mispriced shares or leaked funding | ✅ | Review `4.33`; `defi-math` + `rounding-scan` (cross-ref class 12 AMM math, 5.1 slippage) |
+
+### Detection Approach for Gaps
+
+No open detection gaps — every row rides the 4.33 review lane plus the `accounting` / `defi-math` /
+`rounding-scan` categories. The class is the code-correctness of the conditional-token settlement
+*mechanism*; the oracle *resolution* that feeds it is class 4 (4.15–4.16), the ERC-1155 token mechanics
+are 1.7 / class 6, and the market-maker math shares class 12.
+
+**33.1 — Conservation:** Seed a Phase-5 invariant that a full-partition `splitPosition` →
+`mergePositions` round-trips to exactly the deposited collateral and that Σ outcome-token backing never
+exceeds locked collateral. Diff any fork against the canonical `ConditionalTokens` split / merge / redeem
+for a changed rounding direction (cross-ref 30.1).
+
+**33.2 — Partitions:** Confirm every `splitPosition` / `mergePositions` rejects an index set that is
+zero, `>= 2**outcomeSlotCount`, or overlaps another in the same partition, and that a partition treated
+as the full set actually covers every outcome — a malformed partition is the double-mint /
+stranded-collateral entry point.
+
+**33.3 — Payouts:** Confirm `reportPayouts` binds the `conditionId` to the reporting oracle, that
+`payoutDenominator` can't be zero at redemption (all-zero payout or never-reported), and that a re-report
+can't mutate a payout already used to redeem. The oracle's own liveness / dispute handling is 4.15–4.16.
+
+**33.4 — Nested positions & `collectionId`:** Walk the `collectionId` combination (alt_bn128 point
+addition) for a spoofed or malformed parent collection and confirm every EC point is validated (9.29);
+confirm a deep (condition-on-condition) position redeems by fully unwinding each nesting level so it
+stays backed 1:1.
+
+**33.5 — Redemption:** Confirm `redeemPositions` is gated on resolution, burns exactly once, and credits
+the correct `indexSets`; treat a redemption during an ERC-1155 receiver callback as reentrancy (1.7) and
+a redeem-before-resolve as a state-machine violation (14.3).
+
+**33.6 — Market maker:** Boundary-fuzz the LMSR cost / price functions (overflow in the exponential,
+rounding direction) and the FPMM funding / fee math across imbalanced outcome reserves; confirm a
+buy→sell round-trip can't net a gain and that funding add / remove is proportional (class 12).
 
 ---
 
