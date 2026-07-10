@@ -139,7 +139,8 @@ def _report_finding_files(report: dict) -> set[str]:
     files: set[str] = set()
     for f in report.get("findings") or []:
         if isinstance(f, dict):
-            loc = f.get("file") or f.get("location") or ""
+            # ReportFinding's location field is affectedCode (no file/location).
+            loc = f.get("affectedCode") or f.get("file") or f.get("location") or ""
             if loc:
                 files.add(loc.split(":")[0])
     return files
