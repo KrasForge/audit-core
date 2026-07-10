@@ -80,3 +80,42 @@ def test_every_invariant_carries_an_expression():
 def test_instance_name_is_configurable():
     invs = library_invariants(ERC20, instance="vault")
     assert invs[0].expression.startswith("vault.")
+
+
+# -- yield-tokenization (class 30) & router (class 31) -----------------------
+
+YIELD_TOK = """
+contract PendleYT {
+    function exchangeRate() external view returns (uint256) { return _rate; }
+    function pyIndexStored() external view returns (uint256) { return _index; }
+    function redeemPY(address r) external returns (uint256) { return 0; }
+}
+"""
+
+ROUTER = """
+contract Router {
+    function swapExactTokensForTokens(
+        uint256 amountIn, uint256 minOut, address[] calldata path, address to
+    ) external returns (uint256[] memory) {}
+    function multicall(bytes[] calldata data) external {}
+}
+"""
+
+
+def test_yield_tokenization_emits_rate_and_index():
+    ids = _ids(YIELD_TOK)
+    assert "yield_sy_exchange_rate_positive" in ids
+    assert "yield_accrual_index_positive" in ids
+
+
+def test_router_emits_no_leftover_native():
+    assert _ids(ROUTER) == {"router_no_leftover_native"}
+
+
+def test_yield_and_router_expressions_reference_target():
+    for src in (YIELD_TOK, ROUTER):
+        invs = library_invariants(src)
+        assert invs
+        for inv in invs:
+            assert inv.expression.strip(), inv.id
+            assert "target" in inv.expression

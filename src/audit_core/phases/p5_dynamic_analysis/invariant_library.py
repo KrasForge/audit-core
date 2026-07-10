@@ -2,8 +2,9 @@
 
 A small library of machine-checkable invariant templates keyed by protocol type,
 so ``gen-invariants`` emits real fuzzable assertions (ERC20 supply conservation,
-ERC4626 share solvency, AMM constant-product, lending solvency) instead of
-review-me stubs. Each template is gated on the getters actually present in the
+ERC4626 share solvency, AMM constant-product, lending solvency, restaking
+share/underlying conservation, yield-tokenization rate/index positivity, and a
+swap-router zero-leftover-balance property) instead of review-me stubs. Each template is gated on the getters actually present in the
 target's source so the emitted Solidity expression compiles and runs under the
 fuzzer.
 """
@@ -44,6 +45,25 @@ def _is_restaking(s: str) -> bool:
             or _has(s, "totalUnderlying") or _has(s, "totalPooledEther")
             or _has(s, "getPooledEthByShares") or _has(s, "operatorShares")
             or _has(s, "delegatedShares"))
+
+
+def _is_yield_tokenization(s: str) -> bool:
+    # A Pendle-family yield-tokenization target (SY / PT / YT), recognised by a
+    # standard-specific marker rather than the generic vault getters.
+    return (_has(s, "pyIndexStored") or _has(s, "pyIndexCurrent")
+            or _has(s, "IPPrincipalToken") or _has(s, "IPYieldToken")
+            or _has(s, "StandardizedYield") or _has(s, "IStandardizedYield")
+            or _has(s, "pyIndex"))
+
+
+def _is_router(s: str) -> bool:
+    # A swap router / aggregator that custodies approvals and forwards to
+    # caller-chosen venues, as opposed to an AMM pool (which carries its own
+    # reserve invariants).
+    return (not _is_amm(s)) and (
+        _has(s, "ISwapRouter") or _has(s, "UniversalRouter")
+        or _has(s, "AggregationRouter") or _has(s, "swapExactTokensForTokens")
+        or _has(s, "exactInputSingle") or _has(s, "exactInput"))
 
 
 def _first_present(s: str, names: tuple[str, ...]) -> str | None:
@@ -142,5 +162,35 @@ def library_invariants(source_text: str, instance: str = "target") -> list[Invar
                 "the restaking exchange rate never collapses to zero (a rounding "
                 "or slashing-accounting bug that zeroes the rate is caught); "
                 "outside a slashing event the rate is monotonic"))
+
+    if _is_yield_tokenization(source_text):
+        # The standardized-yield exchange rate never collapses to zero — a
+        # fee-on-transfer, rebasing, or negative-yield underlying that zeroes it
+        # would under-back PT or brick redemption (30.5).
+        if _has(source_text, "exchangeRate"):
+            invs.append(Invariant(
+                "yield_sy_exchange_rate_positive",
+                f"{t}.exchangeRate() > 0",
+                "the standardized-yield exchange rate never collapses to zero, so "
+                "PT stays backed (a rebasing / fee / negative-yield bug is caught)"))
+        # The accrual (interest) index never collapses to zero — YT yield accrues
+        # against it, and a stored index driven to zero mis-accrues (30.2).
+        index = _first_present(
+            source_text, ("pyIndexStored", "lastIndex", "getIndex", "scalarRoot"))
+        if index:
+            invs.append(Invariant(
+                "yield_accrual_index_positive",
+                f"{t}.{index}() > 0",
+                "the yield accrual index never collapses to zero (a stored-index "
+                "manipulation or rounding bug that zeroes it mis-accrues YT yield)"))
+
+    if _is_router(source_text):
+        # A swap router should custody no funds at rest; leftover native ETH is
+        # sweepable by anyone (31.3), so every call must end zero-balance.
+        invs.append(Invariant(
+            "router_no_leftover_native",
+            f"address({t}).balance == 0",
+            "the router holds no native ETH at rest; a leftover balance is "
+            "sweepable by anyone, so every call must end zero-balance"))
 
     return invs
