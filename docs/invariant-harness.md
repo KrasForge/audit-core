@@ -51,6 +51,10 @@ present in the target, so every emitted expression compiles:
 | ERC4626 | `ERC4626` / `convertToAssets` / `convertToShares` | `convertToAssets(totalSupply()) <= totalAssets()` (share solvency) and `convertToShares(convertToAssets(1e18)) <= 1e18` (a round trip creates no value) |
 | AMM | `reserve0` + `reserve1` + `kLast` | `reserve0() * reserve1() >= kLast()` (the constant product only grows) |
 | Lending | `totalBorrows` / `totalBorrow` + `totalSupply` / `getCash` | `totalBorrows() <= totalSupply()` (borrows do not exceed supplied principal) |
+| Staking rewards | `accRewardPerShare` / `rewardPerTokenStored` + `rewardDebt` / `userRewardPerTokenPaid` | the reward index is monotonic non-decreasing across interactions (`rewardPerToken() >= _lastRewardPerToken`) — a decrease is a reward-accounting error — and `earned()` summed over holders `<= rewardsFunded` (conservation; see [bug class 23](bug%20classes/23-reward-emissions-accounting.md)) |
+| Governance / ve | `ERC20Votes` / `checkpoints` / `getPastVotes` / `getPastTotalSupply` | `getPastVotes(a, b) <= getPastTotalSupply(b)` (no account's snapshot power exceeds the snapshot supply) and checkpoint block numbers are strictly increasing (see [rows 10.6–10.8](bug%20classes/10-governance-and-voting.md)) |
+| Lending / liquidation | `totalCollateral` / `totalDebt` / `getAccountLiquidity` / `healthFactor` | aggregate collateral value `>=` aggregate debt (no protocol-level bad debt) and a liquidation never leaves the target *less* healthy than before (liquidation-monotonicity; see [class 24](bug%20classes/24-liquidation-and-bad-debt.md)) |
+| Perps / derivatives | `openInterestLong` / `openInterestShort` / `maxOpenInterest` + a vault/collateral getter | `openInterestLong() + openInterestShort() <= maxOpenInterest()` (caps hold) and `vaultBalance() >= traderCollateral() + insuranceFund()` (solvency; see [class 25](bug%20classes/25-perpetuals-derivatives.md)) |
 
 A vault, being an ERC20, gets both the ERC4626 and the ERC20 invariants. The
 library invariants are appended to any artefact-supplied invariants and
