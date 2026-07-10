@@ -785,11 +785,18 @@ _register("vault", "vault-exploit", _or("Exploit vault", [
     _leaf("Preview vs execution divergence", feasibility="medium"),
 ]))
 
-# Bridge
+# Bridge — several goals are genuinely multi-step (AND), not single bugs.
 _register("bridge", "bridge-exploit", _or("Exploit bridge", [
-    _leaf("Replay message on destination (missing nonce)", feasibility="high"),
+    _and("Replay a valid message on the destination (missing nonce)", [
+        _leaf("Capture a legitimate cross-chain message and its proof", feasibility="high"),
+        _leaf("Resubmit it before any nonce / dedup marks it consumed", feasibility="high"),
+    ]),
     _leaf("Spoof source chain sender (unchecked origin)", feasibility="high"),
-    _leaf("Mint on destination without burn on source", feasibility="high"),
+    _and("Mint on destination without a matching burn on source", [
+        _leaf("Forge or replay a deposit/burn event the source never emitted", feasibility="high"),
+        _leaf("Pass destination-side source / sender verification", feasibility="high"),
+        _leaf("Trigger the mint before the source settlement is reconciled", feasibility="medium"),
+    ]),
     _leaf("Stuck funds via failed message with no retry", feasibility="medium"),
     _leaf("Decimal mismatch between chains", feasibility="medium"),
 ]))
@@ -797,7 +804,11 @@ _register("bridge", "bridge-exploit", _or("Exploit bridge", [
 # Upgradeable system
 _register("upgradeable", "upgrade-exploit", _or("Exploit upgrade", [
     _leaf("Initialize implementation directly (uninitialized proxy)", feasibility="high"),
-    _leaf("Front-run upgrade with state manipulation", feasibility="medium"),
+    _and("Front-run an upgrade to exploit the new layout", [
+        _leaf("Observe the pending upgrade transaction in the mempool", feasibility="medium"),
+        _leaf("Insert a state-manipulating transaction ordered before it", feasibility="medium"),
+        _leaf("Exploit the shifted storage / new logic once the upgrade lands", feasibility="medium"),
+    ]),
     _leaf("Race between upgrade tx and reinitializer tx", feasibility="medium"),
     _leaf("Storage slot collision after upgrade (shifted layout)", feasibility="high"),
     _leaf("Upgrade to malicious implementation (missing access control)", feasibility="high"),
@@ -814,11 +825,19 @@ _register("zk", "zk-exploit", _or("Break privacy / soundness", [
 
 # Governance
 _register("governance", "governance-takeover", _or("Governance takeover", [
-    _leaf("Flash loan voting power (no snapshot)", feasibility="high"),
+    _and("Acquire majority voting power with a flash loan (no snapshot)", [
+        _leaf("Flash-borrow the governance token in-block", feasibility="high"),
+        _leaf("Cast the vote or create+queue a proposal in the same block", feasibility="high"),
+        _leaf("Repay the flash loan in the same transaction", feasibility="high"),
+    ]),
     _leaf("Timelock bypass (zero delay, direct execution)", feasibility="high"),
     _leaf("Proposal ID collision (overwrite legitimate proposal)", feasibility="medium"),
     _leaf("Cancel without authorization (grief governance)", feasibility="medium"),
-    _leaf("Self-upgrade bypass (governor upgrades itself without timelock)", feasibility="high"),
+    _and("Self-upgrade the governor bypassing the timelock", [
+        _leaf("Obtain a passing proposal (see flash-loan / low-quorum paths)", feasibility="medium"),
+        _leaf("Have the proposal call the governor's own upgrade entrypoint", feasibility="high"),
+        _leaf("Execute without the timelock delay guarding upgrades", feasibility="high"),
+    ]),
 ]))
 
 # Lending
@@ -977,19 +996,32 @@ def _annotate_defenses(
     trust_boundaries: list[dict],
     risk_clusters: list[dict],
 ) -> None:
-    """Mark leaf nodes as mitigated if a matching defense exists in boundaries."""
-    defenses_text = " ".join(
-        b.get("validation", "") + " " + b.get("name", "")
+    """Mark leaf nodes as mitigated when a matching boundary defense exists, and
+    record *which* boundary mitigates them (``mitigatedBy``) so shared defenses
+    can be promoted to invariants downstream.
+
+    Recurses into AND/OR sub-goals so leaves nested under a decomposed goal are
+    annotated too.
+    """
+    # Per-boundary text so the specific mitigating defense can be named — a leaf
+    # is mitigated by a single boundary, not by words scattered across many.
+    boundary_texts = [
+        (b.get("name", ""),
+         (b.get("validation", "") + " " + b.get("name", "")).lower())
         for b in trust_boundaries
-    ).lower()
+    ]
 
     for child in tree.children:
         if child.type == "LEAF":
-            # Check if any defense keyword matches this leaf's goal
             goal_words = {w for w in child.goal.lower().split() if len(w) > 3}
-            matched = sum(1 for w in goal_words if w in defenses_text)
-            if matched >= 2:
+            best_name, best_hits = "", 0
+            for name, text in boundary_texts:
+                hits = sum(1 for w in goal_words if w in text)
+                if hits > best_hits:
+                    best_name, best_hits = name, hits
+            if best_hits >= 2:
                 child.mitigated = True
+                child.mitigatedBy = best_name
         elif child.children:
             _annotate_defenses(child, trust_boundaries, risk_clusters)
 
@@ -1048,6 +1080,94 @@ def build_attack_trees(
 
     _log(f"built {len(trees)} attack trees")
     return trees
+
+
+# ── leaf → hypothesis / shared-defense → invariant derivation ────────────────
+# Keyword → Phase-5 test strategy for an unmitigated leaf. First match wins;
+# anything unmatched defaults to manual review.
+_LEAF_STRATEGY_KEYWORDS: list[tuple[tuple[str, ...], str]] = [
+    (("invariant", "supply", "conservation", "solvency", "accounting",
+      "balance", "reserve"), "invariant-test"),
+    (("circuit", "constraint", "proof", "under-constrained", "soundness",
+      "nullifier"), "symbolic"),
+    (("reentran", "rounding", "inflation", "slippage", "overflow", "sandwich",
+      "manipulat", "price"), "fuzz"),
+    (("auth", "access", "privileg", "admin", "owner", "upgrade", "initialize",
+      "timelock", "require_auth"), "manual-review"),
+]
+
+
+def _leaf_test_strategy(goal: str) -> str:
+    low = goal.lower()
+    for keywords, strategy in _LEAF_STRATEGY_KEYWORDS:
+        if any(k in low for k in keywords):
+            return strategy
+    return "manual-review"
+
+
+def _iter_leaves(node: AttackTreeNode):
+    """Yield every leaf (childless) node under *node*."""
+    if not node.children:
+        if node.goal:
+            yield node
+        return
+    for child in node.children:
+        yield from _iter_leaves(child)
+
+
+def derive_threat_hypotheses(trees: list[AttackTree]) -> list[Hypothesis]:
+    """Turn attack-tree structure into Phase-5-ready hypotheses.
+
+    Implements the derivation documented in *2.1.6 attack-tree construction*:
+
+    * every **unmitigated** leaf becomes a hypothesis to investigate, tagged
+      with the tree's protocol type and a mapped test strategy;
+    * a defense that mitigates **≥ 2** leaves is promoted to an
+      ``invariant-test`` hypothesis — the property whose failure would reopen
+      all the paths it currently closes.
+
+    Deduped by hypothesis text; order is deterministic.
+    """
+    hypotheses: list[Hypothesis] = []
+    seen: set[str] = set()
+    defense_leaves: dict[str, list[str]] = {}
+
+    for tree in trees:
+        cluster = tree.protocolType or tree.id
+        for leaf in _iter_leaves(tree.root):
+            if leaf.mitigated:
+                if leaf.mitigatedBy:
+                    defense_leaves.setdefault(leaf.mitigatedBy, []).append(leaf.goal)
+                continue
+            key = leaf.goal.strip().lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            hypotheses.append(Hypothesis(
+                hypothesis=leaf.goal,
+                riskCluster=cluster,
+                testStrategy=_leaf_test_strategy(leaf.goal),
+            ))
+
+    # Shared defense → invariant. Sorted for determinism.
+    for defense, leaves in sorted(defense_leaves.items()):
+        if len(leaves) < 2:
+            continue
+        text = (
+            f"Invariant: defense '{defense}' must hold on every path "
+            f"(mitigates: {'; '.join(dict.fromkeys(leaves))})"
+        )
+        key = text.strip().lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        hypotheses.append(Hypothesis(
+            hypothesis=text,
+            riskCluster="defense-in-depth",
+            testStrategy="invariant-test",
+        ))
+
+    return hypotheses
 
 
 # ── LLM-assisted hypothesis generation ──────────────────────────────────────
@@ -1362,6 +1482,22 @@ def run_threat_tooling(
     if attack_trees:
         result.attackTrees = attack_trees
 
+    # Derive Phase-5 hypotheses from tree structure (unmitigated leaves) and
+    # promote shared defenses to invariants — deterministic, no LLM required.
+    derived_count = 0
+    derived_hypotheses = derive_threat_hypotheses(attack_trees)
+    if derived_hypotheses:
+        def _htext(h: object) -> str:
+            if isinstance(h, dict):
+                return str(h.get("hypothesis", "")).strip().lower()
+            return str(getattr(h, "hypothesis", "")).strip().lower()
+        existing_h = result.hypotheses if isinstance(result.hypotheses, list) else []
+        seen_texts = {_htext(h) for h in existing_h}
+        fresh = [h for h in derived_hypotheses if _htext(h) not in seen_texts]
+        result.hypotheses = existing_h + fresh
+        derived_count = len(fresh)
+        _log(f"derived {derived_count} hypotheses from attack trees")
+
     # LLM-assisted hypothesis generation
     llm_hypotheses: list[Hypothesis] = []
     if llm:
@@ -1382,6 +1518,7 @@ def run_threat_tooling(
         "",
         f"New risk clusters from tools: {len(new_clusters)}",
         f"Attack trees generated: {len(attack_trees)}",
+        f"Hypotheses derived from attack trees: {derived_count}",
         f"LLM hypotheses generated: {len(llm_hypotheses)}",
         f"Active tools: {', '.join(active_tools) or '(none)'}",
         "",

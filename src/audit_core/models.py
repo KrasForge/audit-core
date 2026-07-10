@@ -1743,6 +1743,7 @@ class AttackTreeNode:
     description: str = ""
     feasibility: str = ""  # "high" | "medium" | "low" | ""
     mitigated: bool = False
+    mitigatedBy: str = ""  # name of the trust-boundary defense that mitigates this leaf
     children: list[AttackTreeNode] = field(default_factory=list)
 
 

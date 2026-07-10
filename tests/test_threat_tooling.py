@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import pytest
 
-from audit_core.models import ThreatModel
+from audit_core.models import AttackTree, AttackTreeNode, ThreatModel
 from audit_core.phases.p2_threat_modeling.threat_tooling import (
     _annotate_defenses,
     _build_boundary_tree,
@@ -19,7 +19,9 @@ from audit_core.phases.p2_threat_modeling.threat_tooling import (
     _detect_protocol_types,
     _find_rs_source_root,
     _find_source_root,
+    _iter_leaves,
     build_attack_trees,
+    derive_threat_hypotheses,
     generate_hypotheses_llm,
     run_cargo_audit_check,
     run_cargo_fuzz_check,
@@ -794,6 +796,136 @@ class TestBuildAttackTrees:
         first_leaf = vault_tree.root.children[0]
         # The first leaf is "First depositor inflation attack" — should be mitigated
         assert first_leaf.mitigated
+
+    def test_defense_annotation_records_mitigated_by(self):
+        fp = {"category": "Vault"}
+        tm = {"trustBoundaries": [
+            {"name": "inflation guard",
+             "validation": "first depositor inflation attack protection"},
+        ]}
+        trees = build_attack_trees(fp, tm)
+        vault_tree = [t for t in trees if t.id == "vault-exploit"][0]
+        first_leaf = vault_tree.root.children[0]
+        assert first_leaf.mitigated
+        assert first_leaf.mitigatedBy == "inflation guard"
+
+
+# ── AND decomposition (issue #885) ──────────────────────────────────────────
+
+
+class TestAndDecomposition:
+    def _and_children(self, tree):
+        return [c for c in tree.root.children if c.type == "AND"]
+
+    def test_bridge_has_and_subgoals(self):
+        trees = build_attack_trees({"category": "bridge"}, {})
+        bridge = [t for t in trees if t.id == "bridge-exploit"][0]
+        and_nodes = self._and_children(bridge)
+        assert and_nodes, "bridge tree should decompose multi-step goals with AND"
+        # each AND goal has ordered sub-steps
+        assert all(len(n.children) >= 2 for n in and_nodes)
+
+    def test_governance_has_and_subgoals(self):
+        trees = build_attack_trees({"category": "governance"}, {})
+        gov = [t for t in trees if t.id == "governance-takeover"][0]
+        assert self._and_children(gov)
+
+    def test_upgrade_has_and_subgoals(self):
+        trees = build_attack_trees({"upgradeModel": "UUPS"}, {})
+        upg = [t for t in trees if t.id == "upgrade-exploit"][0]
+        assert self._and_children(upg)
+
+    def test_nested_leaves_reachable(self):
+        trees = build_attack_trees({"category": "bridge"}, {})
+        bridge = [t for t in trees if t.id == "bridge-exploit"][0]
+        leaves = list(_iter_leaves(bridge.root))
+        # the AND sub-steps are leaves, so total exceeds the 5 top-level goals
+        assert len(leaves) > 5
+
+
+# ── leaf → hypothesis / shared-defense → invariant (issue #884) ──────────────
+
+
+class TestDeriveThreatHypotheses:
+    def test_unmitigated_leaves_become_hypotheses(self):
+        trees = build_attack_trees({"category": "Vault"}, {})
+        hyps = derive_threat_hypotheses(trees)
+        vault = [t for t in trees if t.id == "vault-exploit"][0]
+        leaf_goals = {leaf.goal for leaf in _iter_leaves(vault.root)}
+        hyp_texts = {h.hypothesis for h in hyps}
+        assert leaf_goals <= hyp_texts          # every unmitigated leaf represented
+        assert all(h.riskCluster for h in hyps)
+        assert all(h.testStrategy for h in hyps)
+
+    def test_mitigated_leaf_excluded(self):
+        tm = {"trustBoundaries": [
+            {"name": "inflation guard",
+             "validation": "first depositor inflation attack protection"},
+        ]}
+        trees = build_attack_trees({"category": "Vault"}, tm)
+        hyps = derive_threat_hypotheses(trees)
+        texts = {h.hypothesis for h in hyps}
+        assert "First depositor inflation attack" not in texts
+
+    def test_strategy_mapping(self):
+        trees = [AttackTree(id="t", protocolType="vault", root=AttackTreeNode(
+            goal="root", type="OR", children=[
+                AttackTreeNode(goal="Supply conservation broken by mint", type="LEAF"),
+                AttackTreeNode(goal="Under-constrained circuit accepts bad proof", type="LEAF"),
+                AttackTreeNode(goal="Reentrancy in withdraw callback", type="LEAF"),
+                AttackTreeNode(goal="Missing admin auth on setter", type="LEAF"),
+            ]))]
+        by_text = {h.hypothesis: h.testStrategy for h in derive_threat_hypotheses(trees)}
+        assert by_text["Supply conservation broken by mint"] == "invariant-test"
+        assert by_text["Under-constrained circuit accepts bad proof"] == "symbolic"
+        assert by_text["Reentrancy in withdraw callback"] == "fuzz"
+        assert by_text["Missing admin auth on setter"] == "manual-review"
+
+    def test_shared_defense_becomes_invariant(self):
+        # two leaves mitigated by the same defense → one invariant-test hypothesis
+        trees = [AttackTree(id="t", protocolType="vault", root=AttackTreeNode(
+            goal="root", type="OR", children=[
+                AttackTreeNode(goal="leaf A", type="LEAF", mitigated=True,
+                               mitigatedBy="reentrancy guard"),
+                AttackTreeNode(goal="leaf B", type="LEAF", mitigated=True,
+                               mitigatedBy="reentrancy guard"),
+            ]))]
+        hyps = derive_threat_hypotheses(trees)
+        inv = [h for h in hyps if h.testStrategy == "invariant-test"]
+        assert len(inv) == 1
+        assert "reentrancy guard" in inv[0].hypothesis
+        assert inv[0].riskCluster == "defense-in-depth"
+
+    def test_single_defense_no_invariant(self):
+        trees = [AttackTree(id="t", protocolType="vault", root=AttackTreeNode(
+            goal="root", type="OR", children=[
+                AttackTreeNode(goal="leaf A", type="LEAF", mitigated=True,
+                               mitigatedBy="lonely guard"),
+            ]))]
+        hyps = derive_threat_hypotheses(trees)
+        assert not [h for h in hyps if h.testStrategy == "invariant-test"]
+
+    def test_dedup(self):
+        trees = [
+            AttackTree(id="t1", protocolType="vault", root=AttackTreeNode(
+                goal="r", type="OR", children=[
+                    AttackTreeNode(goal="same goal", type="LEAF")])),
+            AttackTree(id="t2", protocolType="dex", root=AttackTreeNode(
+                goal="r", type="OR", children=[
+                    AttackTreeNode(goal="same goal", type="LEAF")])),
+        ]
+        hyps = derive_threat_hypotheses(trees)
+        assert sum(1 for h in hyps if h.hypothesis == "same goal") == 1
+
+
+class TestDerivedHypothesesWiring:
+    def test_run_threat_tooling_derives_hypotheses(self, tmp_path):
+        fp = {"category": "Vault"}
+        result = run_threat_tooling(
+            tmp_path, {}, {}, output_dir=tmp_path, skip_tools=True, fingerprint=fp,
+        )
+        assert result.hypotheses, "attack-tree leaves should seed hypotheses"
+        assert any("inflation" in h.hypothesis.lower() for h in result.hypotheses)
 
 
 # ── orchestrator attack tree integration ───────────────────────────────────
