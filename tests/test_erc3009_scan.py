@@ -1,0 +1,144 @@
+"""Golden fixtures and wiring tests for the ERC-3009 erc3009-scan pass."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+from audit_core.cli import main
+from audit_core.phases.p3_automated_triage.erc3009_scan import find_erc3009_issues
+
+# Bad: an integrator submits transferWithAuthorization with no try/catch —
+# front-runnable griefing.
+BAD_INTEGRATOR = """
+contract Vault {
+    function deposit(
+        address token, address from, uint256 value,
+        uint256 validAfter, uint256 validBefore, bytes32 nonce,
+        uint8 v, bytes32 r, bytes32 s
+    ) external {
+        IERC3009(token).transferWithAuthorization(
+            from, address(this), value, validAfter, validBefore, nonce, v, r, s);
+        _credit(from, value);
+    }
+}
+"""
+
+# Bad: an ERC-3009 implementation that neither consumes the nonce nor checks the
+# validity window.
+BAD_IMPL = """
+contract Token3009 {
+    function transferWithAuthorization(
+        address from, address to, uint256 value,
+        uint256 validAfter, uint256 validBefore, bytes32 nonce,
+        uint8 v, bytes32 r, bytes32 s
+    ) external {
+        address signer = ecrecover(_digest(from, to, value), v, r, s);
+        require(signer == from, "bad sig");
+        _transfer(from, to, value);
+    }
+}
+"""
+
+# Good integrator: uses receiveWithAuthorization (msg.sender-bound).
+GOOD_INTEGRATOR = """
+contract VaultSafe {
+    function deposit(
+        address token, address from, uint256 value,
+        uint256 validAfter, uint256 validBefore, bytes32 nonce,
+        uint8 v, bytes32 r, bytes32 s
+    ) external {
+        IERC3009(token).receiveWithAuthorization(
+            from, address(this), value, validAfter, validBefore, nonce, v, r, s);
+        _credit(from, value);
+    }
+}
+"""
+
+# Good implementation: consumes the nonce and enforces the window.
+GOOD_IMPL = """
+contract Token3009Safe {
+    mapping(address => mapping(bytes32 => bool)) public authorizationState;
+    function transferWithAuthorization(
+        address from, address to, uint256 value,
+        uint256 validAfter, uint256 validBefore, bytes32 nonce,
+        uint8 v, bytes32 r, bytes32 s
+    ) external {
+        require(block.timestamp > validAfter, "not yet valid");
+        require(block.timestamp < validBefore, "expired");
+        require(!authorizationState[from][nonce], "auth used");
+        authorizationState[from][nonce] = true;
+        address signer = ecrecover(_digest(from, to, value), v, r, s);
+        require(signer == from, "bad sig");
+        _transfer(from, to, value);
+    }
+}
+"""
+
+# Not an ERC-3009 contract at all.
+NOT_3009 = """
+contract Token {
+    function transfer(address to, uint256 a) external { bal[to] += a; }
+}
+"""
+
+
+def _shapes(src: str) -> set[str]:
+    return {i.shape for i in find_erc3009_issues([("C.sol", src)])}
+
+
+def test_transferwithauth_frontrunnable_flagged():
+    assert "erc3009-transferwithauth-frontrunnable" in _shapes(BAD_INTEGRATOR)
+
+
+def test_auth_not_consumed_flagged():
+    assert "erc3009-auth-not-consumed" in _shapes(BAD_IMPL)
+
+
+def test_missing_validity_window_flagged():
+    assert "erc3009-missing-validity-window" in _shapes(BAD_IMPL)
+
+
+def test_good_integrator_quiet():
+    assert _shapes(GOOD_INTEGRATOR) == set()
+
+
+def test_good_impl_quiet():
+    assert _shapes(GOOD_IMPL) == set()
+
+
+def test_non_3009_ignored():
+    assert _shapes(NOT_3009) == set()
+
+
+def _repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "Vault.sol").write_text(BAD_INTEGRATOR)
+    return repo
+
+
+def test_cli_writes_static_analysis(tmp_path, monkeypatch):
+    repo = _repo(tmp_path)
+    out = tmp_path / "out"
+    monkeypatch.setattr(
+        sys, "argv",
+        ["audit-core", "erc3009-scan", str(repo), "--output-dir", str(out)])
+    main()
+    sa = json.loads(
+        (out / "p3_automated_triage" / "static-analysis.json").read_text())
+    run = next(r for r in sa["runs"] if r["tool"] == "erc3009-scan")
+    assert any(
+        f["detector"] == "erc3009-transferwithauth-frontrunnable"
+        for f in run["findings"])
+
+
+def test_mcp_tool_folds(tmp_path):
+    from audit_core.mcp_server import erc3009_scan
+
+    repo = _repo(tmp_path)
+    out = tmp_path / "out"
+    payload = asyncio.run(erc3009_scan(str(repo), str(out)))
+    assert any(r["tool"] == "erc3009-scan" for r in payload["runs"])

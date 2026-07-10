@@ -52,13 +52,23 @@ _STATE_VAR_RE = re.compile(
     r"(?:public|private|internal|external\s+)?\s*\w+\s*(?:=|;)",
     re.MULTILINE)
 
+# ERC-7914 native-ETH allowance surface (pull native ETH from a 7702 EOA).
+_ERC7914_RE = re.compile(r"transferFromNative|approveNative|ERC-?7914"
+                         r"|nativeAllowance")
+# A per-spender native allowance actually being consumed / decremented.
+_NATIVE_SPEND_RE = re.compile(
+    r"nativeAllowance\s*\[[^\]]*\]\s*-=|_spendNativeAllowance"
+    r"|_useNativeAllowance|allowance\s*\[[^\]]*\]\s*-=|-=\s*amount"
+    r"|allowance\s*-\s*amount")
+
 
 @dataclass(frozen=True)
 class Eip7702Issue:
     """An EIP-7702 delegated-EOA safety exposure."""
 
     shape: str  # broken-eoa-check | unprotected-delegation-init
-    #             | redelegation-storage-collision | eoa-noncall-assumption
+    #             | redelegation-storage-collision
+    #             | erc7914-standing-native-allowance
     file: str
     line: int
     snippet: str
@@ -123,6 +133,20 @@ def find_eip7702_issues(sources: list[tuple[str, str]]) -> list[Eip7702Issue]:
                     "caller, so this check no longer proves the caller is a "
                     "plain EOA (and such accounts can re-enter or make calls)"))
 
+        # 4. ERC-7914 standing native-ETH allowance on a 7702-delegated EOA.
+        if _ERC7914_RE.search(text):
+            for name, body, line in _func_bodies(text):
+                if name == "transferFromNative" \
+                        and not _NATIVE_SPEND_RE.search(body):
+                    issues.append(Eip7702Issue(
+                        "erc7914-standing-native-allowance", path, line,
+                        f"function {name}",
+                        f"{name} (ERC-7914) pulls native ETH from a 7702-delegated "
+                        "EOA without decrementing a per-spender native allowance; a "
+                        "standing / unbounded allowance lets the spender drain the "
+                        "account's entire ETH balance across calls — decrement and "
+                        "bound the native allowance"))
+
         if not is_delegation:
             continue
 
@@ -167,6 +191,7 @@ _META = {
     "broken-eoa-check": ("medium", "medium"),
     "unprotected-delegation-init": ("high", "medium"),
     "redelegation-storage-collision": ("medium", "low"),
+    "erc7914-standing-native-allowance": ("high", "low"),
 }
 
 
