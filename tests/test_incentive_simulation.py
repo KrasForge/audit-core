@@ -135,3 +135,66 @@ def test_artefact_passes_validate(tmp_path):
         and i["severity"] == "error"
     ]
     assert bad == []
+
+
+# -- deepened engine: input-sensitivity, multi-agent, multi-step -------------
+
+
+def test_overcollateralized_backing_suppresses_first_mover(tmp_path):
+    # A fully / over-collateralized pool: exiting first no longer beats waiting.
+    r = run_incentive_simulation(
+        tmp_path, fingerprint=LENDING_FP, params={"backingRatio": 1.2})
+    assert r["templatesEvaluated"] >= 1  # the template was evaluated...
+    assert "first-mover-exit" not in _ids(r)  # ...but honest was dominant
+
+
+def test_single_actor_has_no_bank_run(tmp_path):
+    r = run_incentive_simulation(
+        tmp_path, fingerprint=LENDING_FP, params={"nActors": 1})
+    assert "first-mover-exit" not in _ids(r)
+
+
+def test_high_security_budget_suppresses_corruption(tmp_path):
+    r = run_incentive_simulation(
+        tmp_path, threat_model=BRIDGE_TM, params={"securityBudgetRatio": 1.0})
+    assert "corruption-budget" not in _ids(r)
+
+
+def test_reflexive_is_a_two_step_strategy(tmp_path):
+    r = run_incentive_simulation(tmp_path, fingerprint={"category": "algorithmic"})
+    s = next(x for x in r["strategies"] if x["id"] == "reflexive-collateral")
+    actions = [step["action"] for step in s["trace"]]
+    assert actions == ["short", "trigger-liquidation"]
+
+
+def test_low_reflexivity_suppresses_reflexive_only(tmp_path):
+    r = run_incentive_simulation(
+        tmp_path, fingerprint={"category": "algorithmic"},
+        params={"reflexivity": 0.0})
+    ids = _ids(r)
+    assert "reflexive-collateral" not in ids
+    assert "first-mover-exit" in ids  # unrelated template still surfaces
+
+
+def test_strategy_reports_params_actors_and_assumption(tmp_path):
+    r = run_incentive_simulation(tmp_path, fingerprint=LENDING_FP)
+    s = next(x for x in r["strategies"] if x["id"] == "first-mover-exit")
+    assert s["actors"] == 3
+    assert "backingRatio" in s["parameters"]
+    assert s["assumption"]
+
+
+def test_params_override_flows_through_cli(tmp_path, monkeypatch):
+    outdir = tmp_path / "out"
+    _seed_fingerprint(outdir, "lending")
+    params_file = tmp_path / "params.json"
+    params_file.write_text(json.dumps({"backingRatio": 1.5}))
+    monkeypatch.setattr(
+        sys, "argv",
+        ["audit-core", "incentive-sim", str(tmp_path),
+         "--output-dir", str(outdir), "--params", str(params_file)])
+    main()
+    data = json.loads(
+        (outdir / "p5_dynamic_analysis" / "incentive-simulation.json").read_text())
+    # over-collateralized: the run is not profitable, so nothing surfaces
+    assert data["strategies"] == []

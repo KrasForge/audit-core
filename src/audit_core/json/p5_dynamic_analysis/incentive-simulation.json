@@ -19,6 +19,9 @@
       "adversarialPayoff": 0.0,
       "profitDelta": 0.0,
       "honestIsDominant": false,
+      "actors": 1,
+      "parameters": {},
+      "assumption": "",
       "rationale": "",
       "confidence": "candidate"
     }

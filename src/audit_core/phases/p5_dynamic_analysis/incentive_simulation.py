@@ -6,17 +6,25 @@ Phase-5 tier that reaches bug class 22 (economic / game-theoretic), where the
 it. The engine models a small set of actors, each with a profit objective and a
 menu of protocol actions, and searches (greedy + bounded look-ahead) for a
 strategy where honest participation is *not* the dominant one. Each surfaced
-strategy names the class-22 row it evidences, the actor and action sequence, and
-the net profit versus the honest baseline.
+strategy names the class-22 row it evidences, the actor and action sequence, the
+number of actors modelled, the payoff parameters used, and the net profit versus
+the honest baseline.
+
+The payoffs are **parameterized**: each template reads scalar signals (backing
+ratio, security-budget ratio, reward intensity, actor count) from the fingerprint
+/ value-flow / invariants, overridable with an explicit ``params`` knob, and
+defaults that are adversarial-plausible for the target protocol type. The result
+is therefore *input-sensitive* — an over-collateralized or well-secured protocol
+correctly surfaces nothing (honest is the dominant strategy) rather than firing by
+category. Two templates model genuine dynamics: ``first-mover-exit`` is an N-actor
+bank run whose reserves deplete in exit order, and ``reflexive-collateral`` is a
+two-step ``short -> trigger`` strategy the bounded search has to discover.
 
 5D *surfaces candidate strategies; it does not prove severity* — every hit is
 handed to the 4.5 economic / game-theoretic review lane (and, where it needs
 on-chain economics, the 6.3 incentive-to-exploit check) for confirmation. The
 search is bounded: it covers the templated strategies below, not the full
-mechanism-design space.
-
-Offline-first and deterministic: templates carry adversarial-plausible default
-payoffs, so a matching protocol type surfaces the candidate; no paid API, no RNG.
+mechanism-design space. Offline and deterministic: no paid API, no RNG.
 """
 
 from __future__ import annotations
@@ -38,13 +46,19 @@ from audit_core.models import (
 PHASE = "incentive-sim"
 _HORIZON = 2  # bounded look-ahead depth for the best-response search
 
+# The scalar signals the payoffs read, with adversarial-plausible defaults. Any
+# of these can be supplied by an upstream artefact (fingerprint / value-flow /
+# invariants) or overridden explicitly via the ``params`` knob.
+_DEFAULTS: dict[str, float] = {
+    "backingRatio": 0.85,         # reserves / total claims; < 1 => a run can pay
+    "securityBudgetRatio": 0.40,  # cost-to-corrupt / profit; < 1 => corruptible
+    "rewardIntensity": 0.40,      # emissions farmable without real depth
+    "reflexivity": 1.0,           # self-collateral amplification (0 => not reflexive)
+    "nActors": 3.0,               # actors in the multi-agent games
+}
 
-# -- strategy templates ------------------------------------------------------
-#
-# Each template is a single-actor best-response game: a payoff over the actor's
-# action sequence, with a designated honest action as the baseline. The payoff
-# defaults are adversarial-plausible for the protocol type the template targets,
-# so a match surfaces the candidate for the 4.5 lane to confirm or refute.
+# A simulate function returns (honestPayoff, adversarialPayoff, best_action_seq).
+_Simulate = Callable[[dict[str, float], int], "tuple[float, float, tuple[str, ...]]"]
 
 
 @dataclass(frozen=True)
@@ -55,85 +69,11 @@ class _Template:
     actor: str
     categories: tuple[str, ...]   # fingerprint-category keywords that activate it
     markers: tuple[str, ...]      # value-flow keywords that activate it
-    actions: tuple[str, ...]      # the actor's action menu
-    honest: str                   # the honest (baseline) action
-    payoff: Callable[[tuple[str, ...]], float]
+    simulate: _Simulate
+    param_keys: tuple[str, ...]   # signals to report in `parameters`
+    assumption: str               # what would flip it to honest-dominant
     rationale: str
-
-
-def _first_mover(seq: tuple[str, ...]) -> float:
-    # Under partial backing, exiting first redeems at par while reserves last;
-    # waiting shares the shortfall pro-rata.
-    backing = 0.85
-    return 1.0 if seq[0] == "exit-now" else backing
-
-
-def _reflexive(seq: tuple[str, ...]) -> float:
-    # Shorting then triggering a liquidation / mint cascade on self-collateral
-    # profits from the amplified price drop; holding does not.
-    return 0.30 if seq[0] == "short-and-trigger" else 0.0
-
-
-def _corruption(seq: tuple[str, ...]) -> float:
-    # Cost-to-corrupt the trusted set vs profit-from-corruption (value guarded).
-    cost, profit = 0.40, 1.00
-    return (profit - cost) if seq[0] == "corrupt" else 0.0
-
-
-def _reward_gaming(seq: tuple[str, ...]) -> float:
-    # Wash-trading / JIT captures emissions without real depth; providing real
-    # depth earns only the honest fee yield.
-    return 0.40 if seq[0] == "wash-farm" else 0.05
-
-
-def _tokenomics(seq: tuple[str, ...]) -> float:
-    # Rewards funded by new inflows: an early cohort extracts, the last cohort
-    # cannot exit.
-    return 0.40 if seq[0] == "early-cohort-exit" else -0.40
-
-
-_TEMPLATES: tuple[_Template, ...] = (
-    _Template(
-        "first-mover-exit", "22.4", "First-mover exit under partial backing",
-        "depositor",
-        ("lend", "vault", "restak", "lst", "lrt", "stable", "algorithmic"),
-        ("withdrawal", "redeem", "queue"),
-        ("exit-now", "wait"), "wait", _first_mover,
-        "under partial backing / illiquidity the rational move is to exit first, "
-        "leaving the withdrawal queue / last-out insolvent (22.4)"),
-    _Template(
-        "reflexive-collateral", "22.5", "Reflexivity / death-spiral trigger",
-        "attacker",
-        ("stable", "algorithmic", "restak", "collateral"),
-        ("mint", "liquidat", "collateral"),
-        ("short-and-trigger", "hold"), "hold", _reflexive,
-        "the protocol's own token backs it, so a price drop triggers "
-        "liquidations / mints that drive the price further down (22.5)"),
-    _Template(
-        "corruption-budget", "22.7", "Cost-of-corruption < profit-from-corruption",
-        "briber",
-        ("bridge", "oracle", "governance", "restak", "ve"),
-        ("bribe", "quorum", "operator", "validator"),
-        ("corrupt", "abstain"), "abstain", _corruption,
-        "the cost to corrupt the trusted set (bribe operators / DVNs / voters, "
-        "rent quorum) is less than the profit extracted (22.7, cf. 22.2 / 22.3)"),
-    _Template(
-        "reward-gaming", "22.10", "Reward / fee gaming without real depth",
-        "farmer",
-        ("emission", "gauge", "points", "yield", "reward", "staking", "stake"),
-        ("reward", "emission", "gauge", "fee"),
-        ("wash-farm", "provide-real"), "provide-real", _reward_gaming,
-        "wash-trading / JIT liquidity / self-dealing farms rewards without real "
-        "depth (22.10, cf. class 23)"),
-    _Template(
-        "tokenomics-solvency", "22.11", "Unsustainable tokenomics / last-cohort insolvency",
-        "participant",
-        ("launchpad", "staking", "stake", "ponzi", "bonding", "sale"),
-        ("emission", "reward", "inflow"),
-        ("early-cohort-exit", "late-join"), "late-join", _tokenomics,
-        "rewards funded by inflows rather than yield; the last cohort cannot exit "
-        "(22.11)"),
-)
+    multi_actor: bool = False     # report the N-actor count, not a single actor
 
 
 def _search(
@@ -153,6 +93,135 @@ def _search(
     return best_payoff, best_seq
 
 
+# -- per-template simulations ------------------------------------------------
+
+
+def _sim_bank_run(s: dict[str, float], horizon: int) -> tuple[float, float, tuple[str, ...]]:
+    """N-actor bank run: reserves (``backing * N``) deplete in exit order. The
+    first out redeems a full claim while reserves last; everyone waiting shares
+    the shortfall pro-rata. Exiting first beats waiting only when the pool is
+    under-backed (``backing < 1``) and there is more than one claimant."""
+    n = max(1, int(s["nActors"]))
+    backing = s["backingRatio"]
+    reserves = backing * n
+    honest = min(1.0, reserves / n)     # pro-rata share, capped at the claim
+    adversarial = min(1.0, reserves)    # first out redeems the full claim
+    if n < 2:
+        adversarial = honest            # a single claimant cannot run on itself
+    return honest, adversarial, ("exit-now",)
+
+
+def _sim_reflexive(s: dict[str, float], horizon: int) -> tuple[float, float, tuple[str, ...]]:
+    """A two-step ``short -> trigger-liquidation`` strategy on self-referential
+    collateral; the profit requires *both* steps in order, so the bounded search
+    must discover the sequence. Scales with the reflexivity signal (0 => the
+    collateral is not self-referential and nothing surfaces)."""
+    r = s["reflexivity"]
+
+    def payoff(seq: tuple[str, ...]) -> float:
+        if seq == ("short", "trigger-liquidation"):
+            return 0.30 * r
+        if seq and seq[0] == "trigger-liquidation":
+            return 0.05 * r                     # a cascade with no position
+        return 0.0                               # hold, or short alone (unrealised)
+
+    honest = payoff(("hold",))
+    adv, seq = _search(("short", "trigger-liquidation", "hold"), payoff, horizon)
+    return honest, adv, seq
+
+
+def _sim_corruption(s: dict[str, float], horizon: int) -> tuple[float, float, tuple[str, ...]]:
+    """Corrupt the trusted set iff the cost to do so is less than the profit
+    extracted; ``securityBudgetRatio >= 1`` (security budget >= value guarded)
+    makes honesty dominant."""
+    cost = s["securityBudgetRatio"]
+
+    def payoff(seq: tuple[str, ...]) -> float:
+        return (1.0 - cost) if seq and seq[0] == "corrupt" else 0.0
+
+    honest = payoff(("abstain",))
+    adv, seq = _search(("corrupt", "abstain"), payoff, horizon)
+    return honest, adv, seq
+
+
+def _sim_reward(s: dict[str, float], horizon: int) -> tuple[float, float, tuple[str, ...]]:
+    """Wash-farm emissions vs earn the honest fee yield; a low reward intensity
+    (<= the honest yield) makes real provision dominant."""
+    intensity = s["rewardIntensity"]
+
+    def payoff(seq: tuple[str, ...]) -> float:
+        return intensity if seq and seq[0] == "wash-farm" else 0.05
+
+    honest = payoff(("provide-real",))
+    adv, seq = _search(("wash-farm", "provide-real"), payoff, horizon)
+    return honest, adv, seq
+
+
+def _sim_tokenomics(s: dict[str, float], horizon: int) -> tuple[float, float, tuple[str, ...]]:
+    """Inflow-funded rewards: the early cohort extracts, the last cohort cannot
+    exit — a structural negative-sum that only real yield would fix."""
+    def payoff(seq: tuple[str, ...]) -> float:
+        return 0.40 if seq and seq[0] == "early-cohort-exit" else -0.40
+
+    honest = payoff(("late-join",))
+    adv, seq = _search(("early-cohort-exit", "late-join"), payoff, horizon)
+    return honest, adv, seq
+
+
+_TEMPLATES: tuple[_Template, ...] = (
+    _Template(
+        "first-mover-exit", "22.4", "First-mover exit under partial backing",
+        "depositor",
+        ("lend", "vault", "restak", "lst", "lrt", "stable", "algorithmic"),
+        ("withdrawal", "redeem", "queue"),
+        _sim_bank_run, ("backingRatio", "nActors"),
+        "honest is dominant at backingRatio >= 1.0 (full backing) or with a single "
+        "claimant",
+        "under partial backing / illiquidity the rational move is to exit first, "
+        "leaving the withdrawal queue / last-out insolvent (22.4)",
+        multi_actor=True),
+    _Template(
+        "reflexive-collateral", "22.5", "Reflexivity / death-spiral trigger",
+        "attacker",
+        ("stable", "algorithmic", "restak", "collateral"),
+        ("mint", "liquidat", "collateral"),
+        _sim_reflexive, ("reflexivity",),
+        "honest is dominant when the collateral is not self-referential "
+        "(reflexivity -> 0)",
+        "the protocol's own token backs it, so a price drop triggers "
+        "liquidations / mints that drive the price further down (22.5)"),
+    _Template(
+        "corruption-budget", "22.7", "Cost-of-corruption < profit-from-corruption",
+        "briber",
+        ("bridge", "oracle", "governance", "restak", "ve"),
+        ("bribe", "quorum", "operator", "validator"),
+        _sim_corruption, ("securityBudgetRatio",),
+        "honest is dominant at securityBudgetRatio >= 1.0 (cost-to-corrupt >= "
+        "value guarded)",
+        "the cost to corrupt the trusted set (bribe operators / DVNs / voters, "
+        "rent quorum) is less than the profit extracted (22.7, cf. 22.2 / 22.3)"),
+    _Template(
+        "reward-gaming", "22.10", "Reward / fee gaming without real depth",
+        "farmer",
+        ("emission", "gauge", "points", "yield", "reward", "staking", "stake"),
+        ("reward", "emission", "gauge", "fee"),
+        _sim_reward, ("rewardIntensity",),
+        "honest is dominant when farmable reward <= the honest fee yield "
+        "(rewardIntensity <= 0.05)",
+        "wash-trading / JIT liquidity / self-dealing farms rewards without real "
+        "depth (22.10, cf. class 23)"),
+    _Template(
+        "tokenomics-solvency", "22.11", "Unsustainable tokenomics / last-cohort insolvency",
+        "participant",
+        ("launchpad", "staking", "stake", "ponzi", "bonding", "sale"),
+        ("emission", "reward", "inflow"),
+        _sim_tokenomics, (),
+        "honest is dominant only if rewards are funded by real yield, not inflows",
+        "rewards funded by inflows rather than yield; the last cohort cannot exit "
+        "(22.11)"),
+)
+
+
 def _class22_rows(threat_model: dict | None) -> set[str]:
     rows: set[str] = set()
     for bc in (threat_model or {}).get("topBugClasses", []) or []:
@@ -164,6 +233,27 @@ def _class22_rows(threat_model: dict | None) -> set[str]:
 
 def _value_flow_markers(value_flow: dict | None) -> str:
     return json.dumps(value_flow or {}).lower()
+
+
+def _signals(
+    fingerprint: dict | None,
+    value_flow: dict | None,
+    invariants: dict | None,
+    threat_model: dict | None,
+    params: dict | None,
+) -> dict[str, float]:
+    """Adversarial-plausible defaults, overlaid with any numeric signal an
+    upstream artefact carries, then the explicit ``params`` override."""
+    s = dict(_DEFAULTS)
+    for src in (fingerprint, value_flow, invariants, threat_model):
+        for k in _DEFAULTS:
+            v = (src or {}).get(k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                s[k] = float(v)
+    for k, v in (params or {}).items():
+        if k in _DEFAULTS and isinstance(v, (int, float)) and not isinstance(v, bool):
+            s[k] = float(v)
+    return s
 
 
 def _activates(
@@ -184,11 +274,13 @@ def run_incentive_simulation(
     value_flow: dict | None = None,
     invariants: dict | None = None,
     threat_model: dict | None = None,
+    params: dict | None = None,
     output_dir: Path | None = None,
     horizon: int = _HORIZON,
 ) -> dict:
-    """Search the templated class-22 strategies against the target's fingerprint,
-    surfacing any where honest participation is not the dominant strategy.
+    """Search the templated class-22 strategies against the target's fingerprint
+    and payoff signals, surfacing any where honest participation is not the
+    dominant strategy.
 
     Returns an ``IncentiveSimResults`` dict. ``status`` is ``"run"`` when a
     fingerprint was supplied (the search ran) and ``"planned"`` otherwise.
@@ -196,6 +288,7 @@ def run_incentive_simulation(
     protocol_type = str((fingerprint or {}).get("category", "")).lower()
     flagged = _class22_rows(threat_model)
     vf_text = _value_flow_markers(value_flow)
+    signals = _signals(fingerprint, value_flow, invariants, threat_model, params)
 
     strategies: list[IncentiveStrategy] = []
     evaluated = 0
@@ -203,25 +296,30 @@ def run_incentive_simulation(
         if not _activates(tmpl, protocol_type, flagged, vf_text):
             continue
         evaluated += 1
-        honest = tmpl.payoff((tmpl.honest,))
-        adv_payoff, adv_seq = _search(tmpl.actions, tmpl.payoff, horizon)
-        delta = adv_payoff - honest
+        honest, adversarial, seq = tmpl.simulate(signals, horizon)
+        delta = adversarial - honest
         if delta <= 0:
-            continue  # honest is dominant for this template — not a finding
+            continue  # honest is dominant under these parameters — not a finding
+        n = int(signals["nActors"]) if tmpl.multi_actor else 1
         strategies.append(IncentiveStrategy(
             id=tmpl.id, bugClass=tmpl.bug_class, title=tmpl.title, actor=tmpl.actor,
-            trace=[ActionStep(tmpl.actor, a, "") for a in adv_seq],
+            trace=[ActionStep(tmpl.actor, a, "") for a in seq],
             honestPayoff=round(honest, 4),
-            adversarialPayoff=round(adv_payoff, 4),
+            adversarialPayoff=round(adversarial, 4),
             profitDelta=round(delta, 4), honestIsDominant=False,
+            actors=n,
+            parameters={k: round(signals[k], 4) for k in tmpl.param_keys},
+            assumption=tmpl.assumption,
             rationale=tmpl.rationale, confidence="candidate"))
 
     status = "run" if fingerprint is not None else "planned"
     notes = (
         "Candidate class-22 strategies for the 4.5 economic / game-theoretic "
         "review lane; 5D surfaces strategies (a positive profit delta where the "
-        "protocol assumed non-positive), it does not prove severity. Confirm each "
-        "on a fork and price it in the 6.3 incentive-to-exploit check."
+        "protocol assumed non-positive), it does not prove severity. Each carries "
+        "the payoff parameters and the break-even assumption under which honest "
+        "becomes dominant — tune them via --params or the upstream artefacts. "
+        "Confirm each on a fork and price it in the 6.3 incentive-to-exploit check."
     )
     return IncentiveSimResults(
         status=status, protocolType=protocol_type or "unknown",
@@ -243,6 +341,7 @@ def fold_into_test_results(existing: dict | None, result: dict) -> dict:
             result="candidate", counterexample=seq,
             notes=(f"[lane: incentive-simulation] {s.get('title', '')} — honest "
                    f"{s.get('honestPayoff')} vs adversarial "
-                   f"{s.get('adversarialPayoff')} (delta {s.get('profitDelta')})"))))
+                   f"{s.get('adversarialPayoff')} (delta {s.get('profitDelta')}); "
+                   f"{s.get('assumption', '')}"))))
     data["testRuns"] = runs
     return data
