@@ -32,7 +32,7 @@ A single bug class can produce different impact categories depending on context.
 | 1. Reentrancy | 7 | 7 | 0 |
 | 2. Access Control | 13 | 10 | 3 |
 | 3. Arithmetic & Precision | 10 | 10 | 0 |
-| 4. Oracle & Price Manipulation | 14 | 10 | 4 |
+| 4. Oracle & Price Manipulation | 16 | 10 | 6 |
 | 5. MEV & Transaction Ordering | 6 | 6 | 0 |
 | 6. Token Standard Issues | 20 | 17 | 3 |
 | 7. Upgrade & Proxy | 12 | 12 | 0 |
@@ -52,16 +52,17 @@ A single bug class can produce different impact categories depending on context.
 | 21. Restaking / LST-LRT | 7 | 7 | 0 |
 | 22. Economic / Game-Theoretic | 11 | 0 | 11 |
 | 23. Reward / Emissions Accounting | 8 | 7 | 1 |
-| 24. Liquidation & Bad Debt | 8 | 8 | 0 |
+| 24. Liquidation & Bad Debt | 10 | 10 | 0 |
 | 25. Perpetuals & Derivatives | 9 | 9 | 0 |
 | 26. RWA / Permissioned Tokens | 5 | 5 | 0 |
 | 27. NFT Marketplace / Order Settlement | 6 | 6 | 0 |
 | 28. Auction & Mechanism Settlement | 6 | 6 | 0 |
 | 29. Bonding Curve / Launchpad / Token Sale | 5 | 5 | 0 |
 | 30. Yield Tokenization / Rate Derivatives | 5 | 5 | 0 |
-| **Total** | **302** | **250** | **52** |
+| 31. Aggregator / Swap-Router Safety | 5 | 5 | 0 |
+| **Total** | **311** | **257** | **54** |
 
-> Counts are the real bug-class rows in each class file; class 14 additionally carries one reserved placeholder (14.8) that is not counted. The 52 open gaps have no dedicated static detector and rely on the manual review / modeling lanes: ERC-2771 + Safe modules (2.11–2.13), pull-oracle (4.11–4.14), emerging standards (6.17–6.19), Permit2 (9.10–9.12), EIP-712 encoding (9.13–9.15), P-256 / passkey (9.19–9.20), BLS12-381 (9.26–9.27), ve-checkpoint (10.6–10.8), LayerZero-v2 / CCIP / Wormhole / Hyperlane (11.13–11.15, 11.22–11.23), payable-multicall (13.7), transient-storage failure modes (13.13–13.14), PSM + vault-strategy (14.14–14.15), ZK/circuit (16.4–16.8), account-abstraction aggregator (17.5), Vyper toolchain advisory (19.5), off-chain-attested reward settlement (23.8), and the whole economic / game-theoretic class (22.1–22.11 — incentive bugs are not statically decidable). The liquidation (24), perpetuals (25), RWA (26), NFT-marketplace (27), auction (28), bonding-curve (29), and yield-tokenization (30) classes are tracked-via-lane (4.23 / 4.24 / 4.25 / 4.27 / 4.28 / 4.29 / 4.30), not detector-backed. Lanes: [4.5](../4.%20manual-review/4C/4.5%20economic%20game-theoretic%20review.md), [4.17](../4.%20manual-review/4C/4.17%20oracle%20manipulation%20review.md), [4.18](../4.%20manual-review/4C/4.18%20signature%20and%20replay%20review.md), [4.19](../4.%20manual-review/4C/4.19%20cryptographic%20primitives%20review.md), [4.20](../4.%20manual-review/4C/4.20%20account%20abstraction%20and%20delegation%20review.md), [4.21](../4.%20manual-review/4C/4.21%20reward%20and%20emissions%20accounting%20review.md), [4.22](../4.%20manual-review/4C/4.22%20randomness%20and%20vrf%20review.md), [4.23](../4.%20manual-review/4C/4.23%20liquidation%20and%20bad-debt%20review.md), [4.24](../4.%20manual-review/4C/4.24%20perpetuals%20and%20derivatives%20review.md), [4.25](../4.%20manual-review/4C/4.25%20rwa%20and%20compliance%20review.md), [4.26](../4.%20manual-review/4C/4.26%20amm%20invariant%20and%20pool-math%20review.md), [4.27](../4.%20manual-review/4C/4.27%20nft%20marketplace%20and%20order-settlement%20review.md), [4.28](../4.%20manual-review/4C/4.28%20auction%20and%20mechanism-settlement%20review.md), [4.29](../4.%20manual-review/4C/4.29%20bonding%20curve%20and%20launchpad%20review.md), [4.30](../4.%20manual-review/4C/4.30%20yield%20tokenization%20and%20rate-derivative%20review.md), [5.12](../5.%20dynamic-analysis/5C/5.12%20zk%20circuit%20analysis.md), [6.3](../6.%20exploit-development/6C/6.3%20incentive-to-exploit%20check.md).
+> Counts are the real bug-class rows in each class file; class 14 additionally carries one reserved placeholder (14.8) that is not counted. The 54 open gaps have no dedicated static detector and rely on the manual review / modeling lanes: ERC-2771 + Safe modules (2.11–2.13), pull-oracle (4.11–4.14), optimistic-oracle integration (4.15–4.16), emerging standards (6.17–6.19), Permit2 (9.10–9.12), EIP-712 encoding (9.13–9.15), P-256 / passkey (9.19–9.20), BLS12-381 (9.26–9.27), ve-checkpoint (10.6–10.8), LayerZero-v2 / CCIP / Wormhole / Hyperlane (11.13–11.15, 11.22–11.23), payable-multicall (13.7), transient-storage failure modes (13.13–13.14), PSM + vault-strategy (14.14–14.15), ZK/circuit (16.4–16.8), account-abstraction aggregator (17.5), Vyper toolchain advisory (19.5), off-chain-attested reward settlement (23.8), and the whole economic / game-theoretic class (22.1–22.11 — incentive bugs are not statically decidable). The liquidation (24), perpetuals (25), RWA (26), NFT-marketplace (27), auction (28), bonding-curve (29), yield-tokenization (30), and aggregator/router (31) classes are tracked-via-lane (4.23 / 4.24 / 4.25 / 4.27 / 4.28 / 4.29 / 4.30 / 4.31), not detector-backed. Lanes: [4.5](../4.%20manual-review/4C/4.5%20economic%20game-theoretic%20review.md), [4.17](../4.%20manual-review/4C/4.17%20oracle%20manipulation%20review.md), [4.18](../4.%20manual-review/4C/4.18%20signature%20and%20replay%20review.md), [4.19](../4.%20manual-review/4C/4.19%20cryptographic%20primitives%20review.md), [4.20](../4.%20manual-review/4C/4.20%20account%20abstraction%20and%20delegation%20review.md), [4.21](../4.%20manual-review/4C/4.21%20reward%20and%20emissions%20accounting%20review.md), [4.22](../4.%20manual-review/4C/4.22%20randomness%20and%20vrf%20review.md), [4.23](../4.%20manual-review/4C/4.23%20liquidation%20and%20bad-debt%20review.md), [4.24](../4.%20manual-review/4C/4.24%20perpetuals%20and%20derivatives%20review.md), [4.25](../4.%20manual-review/4C/4.25%20rwa%20and%20compliance%20review.md), [4.26](../4.%20manual-review/4C/4.26%20amm%20invariant%20and%20pool-math%20review.md), [4.27](../4.%20manual-review/4C/4.27%20nft%20marketplace%20and%20order-settlement%20review.md), [4.28](../4.%20manual-review/4C/4.28%20auction%20and%20mechanism-settlement%20review.md), [4.29](../4.%20manual-review/4C/4.29%20bonding%20curve%20and%20launchpad%20review.md), [4.30](../4.%20manual-review/4C/4.30%20yield%20tokenization%20and%20rate-derivative%20review.md), [4.31](../4.%20manual-review/4C/4.31%20aggregator%20router%20and%20approval-exposure%20review.md), [5.12](../5.%20dynamic-analysis/5C/5.12%20zk%20circuit%20analysis.md), [6.3](../6.%20exploit-development/6C/6.3%20incentive-to-exploit%20check.md).
 
 Legend:
 - ✅ Tracked — the pipeline has an explicit detector, classification, pattern-match, **or a structured review / assumption lane** for this bug class
@@ -164,6 +165,8 @@ Rule categories: `oracle`
 | 4.12 | Non-atomic pull update-then-read | `updatePriceFeeds` and the price read are separate steps, so a stale or attacker-chosen update is consumed (or the update is skipped) | ❌ | Manual — review `4.17` pull-oracle sub-section |
 | 4.13 | Pull-oracle update-fee griefing | `updatePriceFeeds` fee / refund handling lets an attacker grief updates or force a stale read by making the update revert | ❌ | Manual — review `4.17` pull-oracle sub-section |
 | 4.14 | Pull-oracle exponent / publisher trust | Signed `expo` scaling mis-applied, or the per-publisher trust set (RedStone signers, API3 dAPI mapping) is unbounded / unverified | ❌ | Manual — review `4.17` pull-oracle sub-section |
+| 4.15 | Optimistic-oracle liveness / dispute handling | An assert-and-dispute oracle integration (UMA Optimistic Oracle / OOv3 — Polymarket, Across, Cozy) reads or settles before the liveness window closes, treats a *disputed* assertion as resolved, or mishandles the DVM-escalated outcome → a wrong or premature value settles | ❌ | Manual — review `4.17` (optimistic-oracle sub-section) |
+| 4.16 | Optimistic-oracle bond / dispute economics | The dispute bond is smaller than the profit from a false assertion (cost-to-dispute < profit), the bond/reward accounting is wrong, or the liveness window is griefable → an incorrect assertion goes unchallenged or resolution is delayed | ❌ | Manual — review `4.17` + economic `4.5` (cross-ref 22.7) |
 
 ### Detection Approach for Gaps
 
@@ -180,6 +183,8 @@ Rule categories: `oracle`
 **4.10 — Deprecated `latestAnswer()`:** Flag `latestAnswer()` / `latestRound()` calls; they carry no `updatedAt` / `answeredInRound`, so neither staleness (4.2) nor round-completeness (4.7) can be checked. Recommend `latestRoundData()`.
 
 **4.11–4.14 — Pull-based oracles (Pyth / RedStone / API3):** No dedicated detector yet — reviewed in the `4.17` pull-oracle sub-section. Check the confidence band, update-and-read atomicity with a bounded age, update-fee griefing, and signed `expo` / publisher-trust handling.
+
+**4.15–4.16 — Optimistic (assert-and-dispute) oracles (UMA-style):** A distinct oracle type — the value is asserted and only final once the liveness window passes undisputed (or the DVM resolves a dispute). Reviewed in the `4.17` optimistic-oracle sub-section: settle only after liveness with no open dispute, never treat a disputed assertion as resolved, size the bond so cost-to-dispute exceeds the profit from a false assertion (price it in 4.5, cross-ref 22.7), and confirm the liveness window can't be griefed into settling a wrong value.
 
 ---
 
@@ -812,6 +817,8 @@ oracle-driven rows cross-ref class 4 / 4.17 and MEV rows cross-ref class 5 / 4.1
 | 24.6 | Bad-debt socialization / insolvency accounting | A shortfall a liquidation can't cover is not socialized, double-counted, or written off wrong → last-out users insolvent or the loss lands on the wrong cohort | ✅ | Review `4.23` (cross-ref 22.4) |
 | 24.7 | Liquidation front-running / grief | The bonus is public MEV: a borrower self-liquidates or JIT-repays to dodge, a liquidator is grief-reverted, or the seizure is sandwiched | ✅ | `mev-extraction` / `mev-scan`; review `4.12` + `4.23` |
 | 24.8 | Dust / minimum-position bad debt | Positions below a gas-viable size are never worth liquidating, so they sit underwater and accumulate bad debt; no debt-floor enforcement | ✅ | Review `4.23`; Phase-5 lending-solvency invariant |
+| 24.9 | Continuous / soft-liquidation (LLAMMA) accounting | A soft-liquidation band AMM (crvUSD LLAMMA and similar) continuously converts collateral↔debt across a price band instead of a discrete liquidation: a mis-scaled band, a wrong conversion at a band boundary, an oracle-vs-AMM divergence the band doesn't track, or a de-liquidation path that credits the wrong amount → the borrower is over/under-liquidated or the loan de-pegs | ✅ | Review `4.23`; `rounding-scan` (cross-ref class 4, 12.6–12.10) |
+| 24.10 | Global settlement / emergency-shutdown accounting | The emergency-shutdown / global-settlement path (MakerDAO-style `end`) must value all debt and collateral at one frozen settlement price and honor claims in order; a wrong frozen price, a redemption that ignores outstanding debt or surplus/deficit, or an out-of-order path → over-redemption, stuck collateral, or a mis-allocated shortfall | ✅ | Review `4.23` (cross-ref 22.4, 14.7 dual-path) |
 
 ### Detection Approach for Gaps
 
@@ -820,7 +827,11 @@ oracle/MEV/rounding detector, or the Phase-5 solvency invariant. Liquidation
 correctness is protocol-specific, so the lane is manual-but-structured: walk the
 liquidation end-to-end (caller, health condition, close factor, bonus + rounding,
 partial-vs-whole), seed the solvency invariant (collateral ≥ debt; a liquidation
-never leaves the target less healthy), and fork-replay the concrete path.
+never leaves the target less healthy), and fork-replay the concrete path. Soft
+liquidation (24.9) is really pool math — fuzz the band boundaries (class 12) and
+confirm health tracks the oracle; global settlement (24.10) is a lifecycle (14.7) —
+value everything at one frozen price and honor redemptions in order so the last
+cohort isn't left short (22.4).
 
 ---
 
@@ -1063,6 +1074,40 @@ boundary on both sides and fuzz it (30.3, 5B); boundary-fuzz the implied-rate cu
 maturity and confirm any PT-price oracle read isn't cheaply movable or read mid-swap (30.4,
 1.4 / 4.17); and confirm the ERC-5115 wrapper survives a fee-on-transfer / rebasing / *falling*
 exchange rate without under-backing PT (30.5, class 6 / 21.5).
+
+---
+
+## 31. Aggregator / Swap-Router Safety
+
+Canonical bug class IDs: `router-safety`, `approval-exposure`
+
+DEX aggregators and swap routers (1inch, 0x, Paraswap, Odos, KyberSwap, the Uniswap Universal
+Router, and forks) pull user funds through standing `approve` / Permit2 allowances and forward
+them to caller-chosen venues. The recurring exploit is the *combination* of held approvals and
+arbitrary external-call execution: crafted calldata drains a third party's approved balance or
+sweeps funds left on the router. Distinct from the storage-corruption low-level rows (class 13)
+— the router logic is "correct", but the approval-plus-arbitrary-call surface is the bug.
+Backed by the Phase-4.31 review lane and the `lowlevel-scan` / `accounting` / `rounding-scan`
+categories; permit rows cross-ref class 9, slippage cross-refs class 5.
+
+| # | Bug Class | Description | Status | Pipeline Reference |
+|---|---|---|---|---|
+| 31.1 | Arbitrary external call against standing approvals | A router that executes a user-/caller-supplied `(target, calldata)` while holding `approve` / Permit2 allowances from other users: crafted calldata calls `transferFrom` (or a malicious pool) to move a *different* user's approved balance, or drains the router's held funds → third-party approval drain (the recurring aggregator-drainer incident) | ✅ | Review `4.31`; `lowlevel-scan` (cross-ref 13.1) |
+| 31.2 | Swap target / selector not allowlisted | The router forwards to a caller-chosen DEX / pool / callback / spender with no allowlist of targets or selectors, so an attacker routes through a malicious "pool" that keeps the input, or names the token itself as the target to invoke `transferFrom` → funds stolen mid-swap | ✅ | Review `4.31`; `lowlevel-scan` |
+| 31.3 | Leftover / dust balance sweepable | The router assumes zero balance between calls, but funds can be left on it (fee-on-transfer remainder, over-pull, failed refund); a permissionless `sweep` / `rescueTokens`, or a swap crediting the caller with the router's whole balance → anyone drains prior users' funds | ✅ | Review `4.31`; `accounting` (cross-ref 14.2) |
+| 31.4 | Permit / Permit2 pull front-running | The router pulls funds via a user-signed `permit` / Permit2 `permitTransferFrom` in calldata; the signature is front-runnable/replayable, or the pulled amount / spender isn't bound to the swap → funds are moved outside the intended route | ✅ | Review `4.31`; cross-ref 9.1, 9.10–9.12 |
+| 31.5 | Multi-hop min-out & fee-on-transfer accounting | Slippage / `amountOutMin` is checked only on the final leg (not against the true received amount), or a fee-on-transfer / rebasing token in a hop makes expected-vs-actual balance diverge → value leaks along the route or the min-out guard is bypassable | ✅ | Review `4.31`; `rounding-scan` + `accounting` (cross-ref 6.1–6.6, 5.5) |
+
+### Detection Approach for Gaps
+
+No open detection gaps — every row rides the 4.31 review lane plus the `lowlevel-scan` /
+`accounting` / `rounding-scan` categories. Enumerate every path where the router calls a
+caller-influenced address: the safe shapes are that the router never holds an approval it
+doesn't fully consume in the same call and that targets/selectors are allowlisted (31.1–31.2);
+that it ends every call zero-balance with any `sweep` owner-gated (31.3, cross-ref 14.2); that
+a permit pull is bound to the exact swap and non-replayable (31.4, cross-ref 9.1 / 9.10–9.12);
+and that slippage is enforced against the *actually received* amount, fee-on-transfer included
+(31.5, class 6 / 5.5).
 
 ---
 
