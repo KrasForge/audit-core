@@ -23,6 +23,8 @@ lane (4.23) and the Phase-5 lending-solvency invariant; oracle-driven rows cross
 | 24.6 | Bad-debt socialization / insolvency accounting | When a liquidation can't cover the debt, the shortfall is not socialized, is double-counted, or is silently written off wrong → the last-out users are left insolvent or the loss lands on the wrong cohort | ✅ | Review `4.23` (cross-ref 22.4 bank-run) |
 | 24.7 | Liquidation front-running / grief | The bonus is a public MEV opportunity: a borrower self-liquidates or JIT-repays to dodge, a liquidator is grief-reverted, or the seizure is sandwiched — first-come-first-served with no protection | ✅ | `mev-extraction` / `mev-scan`; review `4.12` + `4.23` |
 | 24.8 | Dust / minimum-position bad debt | Positions below a gas-viable size are never worth liquidating, so they sit underwater and accumulate bad debt; no minimum-position / debt-floor enforcement | ✅ | Review `4.23`; Phase-5 lending-solvency invariant |
+| 24.9 | Continuous / soft-liquidation (LLAMMA) accounting | A soft-liquidation AMM (crvUSD LLAMMA and similar) continuously converts collateral↔debt across a price band instead of a discrete liquidation: a mis-scaled band, a wrong conversion at a band boundary, an oracle-vs-AMM price divergence the band doesn't track, or a de-liquidation (recovery) path that credits the wrong amount → the borrower is over- or under-liquidated, or the loan de-pegs from its collateral | ✅ | Review `4.23`; `rounding-scan` (cross-ref class 4, 12.6–12.10 AMM math) |
+| 24.10 | Global settlement / emergency-shutdown accounting | The emergency-shutdown / global-settlement path (MakerDAO-style `end`, or an emergency close that lets every user redeem at a frozen price) must value all debt and collateral consistently at the settlement price and honor claims in the right order; a wrong frozen price, a redemption that ignores outstanding debt or the surplus/deficit, or a path reachable out of order → over-redemption, stuck collateral, or a mis-allocated shortfall | ✅ | Review `4.23` (cross-ref 22.4 bank-run, 14.7 dual-path state) |
 
 ## Detection Approach for Gaps
 
@@ -48,3 +50,16 @@ liquidates a genuinely-healthy position.
 collateral value ≥ aggregate debt; a liquidation never leaves the target *less*
 healthy) so the fuzzer surfaces bad-debt paths, and model the socialization / dust
 cases (who absorbs the shortfall, whether dust positions are floored) in 4.23.
+
+**24.9 — Soft / continuous liquidation:** A LLAMMA-style band AMM replaces the
+discrete liquidation with a continuous collateral↔debt conversion, so the "liquidation
+math" is really pool math (class 12): walk each band boundary, confirm the conversion and
+the loan health track the oracle price without a divergence an attacker can open, and that
+the de-liquidation (recovery) path credits exactly what soft-liquidation removed. Boundary-
+fuzz the band edges (5B).
+
+**24.10 — Global settlement:** Walk the emergency-shutdown / `end` path as its own
+lifecycle (14.7 dual-path): all debt and collateral are frozen and valued at one settlement
+price, redemptions honor outstanding debt and the surplus/deficit, and no step is reachable
+out of order (a redeem before the price is frozen, or twice). Confirm the last cohort can't
+be left short (22.4).
