@@ -401,81 +401,81 @@ class TestCollectResultsFromFile:
 
 class TestUpdateFindings:
     def test_adds_violations(self):
-        findings = {"items": []}
+        findings = {"findings": []}
         viols = [
             Violation(property="reentrancy in withdraw", method="invariant-fuzz", tool="echidna"),
         ]
         result = update_findings_with_violations(findings, viols)
-        assert len(result["items"]) == 1
-        item = result["items"][0]
+        assert len(result["findings"]) == 1
+        item = result["findings"][0]
         assert item["title"] == "reentrancy in withdraw"
         assert item["source"] == "dynamic"
         assert item["method"] == "invariant-fuzz"
 
     def test_deduplicates(self):
-        findings = {"items": [{"title": "Reentrancy in Withdraw", "source": "manual"}]}
+        findings = {"findings": [{"title": "Reentrancy in Withdraw", "source": "manual"}]}
         viols = [
             Violation(property="reentrancy in withdraw", method="fuzz", tool="echidna"),
         ]
         result = update_findings_with_violations(findings, viols)
-        assert len(result["items"]) == 1
+        assert len(result["findings"]) == 1
 
     def test_empty_violations(self):
-        findings = {"items": [{"title": "existing"}]}
+        findings = {"findings": [{"title": "existing"}]}
         result = update_findings_with_violations(findings, [])
-        assert len(result["items"]) == 1
+        assert len(result["findings"]) == 1
 
     def test_assigns_id(self):
-        findings = {"items": []}
+        findings = {"findings": []}
         viols = [Violation(property="bug1"), Violation(property="bug2")]
         result = update_findings_with_violations(findings, viols)
-        ids = [it["id"] for it in result["items"]]
+        ids = [it["id"] for it in result["findings"]]
         assert ids == ["DYN-001", "DYN-002"]
 
     def test_uses_findingId_if_set(self):
-        findings = {"items": []}
+        findings = {"findings": []}
         viols = [Violation(property="bug", findingId="CUSTOM-1")]
         result = update_findings_with_violations(findings, viols)
-        assert result["items"][0]["id"] == "CUSTOM-1"
+        assert result["findings"][0]["id"] == "CUSTOM-1"
 
     def test_preserves_existing(self):
-        findings = {"items": [{"title": "existing", "source": "manual"}]}
+        findings = {"findings": [{"title": "existing", "source": "manual"}]}
         viols = [Violation(property="new bug")]
         result = update_findings_with_violations(findings, viols)
-        assert len(result["items"]) == 2
-        assert result["items"][0]["title"] == "existing"
+        assert len(result["findings"]) == 2
+        assert result["findings"][0]["title"] == "existing"
 
 
 # ── update_untested_invariants ───────────────────────────────────────────
 
 class TestUpdateUntestedInvariants:
     def test_removes_tested(self):
-        untested = {"items": [
+        untested = {"invariants": [
             {"property": "balance >= 0"},
             {"property": "fee <= 100"},
         ]}
         tested = {"balance >= 0"}
         result = update_untested_invariants(untested, tested, [])
-        assert len(result["items"]) == 1
-        assert result["items"][0]["property"] == "fee <= 100"
+        assert len(result["invariants"]) == 1
+        assert result["invariants"][0]["property"] == "fee <= 100"
 
     def test_appends_proven(self):
-        untested = {"items": []}
+        untested = {"invariants": []}
         proven = [ProvenProperty(property="no overflow", tool="certora", scope="global")]
         result = update_untested_invariants(untested, set(), proven)
-        assert len(result["items"]) == 1
-        assert result["items"][0]["status"] == "proven"
-        assert result["items"][0]["property"] == "no overflow"
+        assert len(result["invariants"]) == 1
+        assert result["invariants"][0]["status"] == "proven"
+        assert result["invariants"][0]["property"] == "no overflow"
 
     def test_case_insensitive_removal(self):
-        untested = {"items": [{"property": "Balance >= 0"}]}
+        untested = {"invariants": [{"property": "Balance >= 0"}]}
         tested = {"balance >= 0"}
         result = update_untested_invariants(untested, tested, [])
-        assert len(result["items"]) == 0
+        assert len(result["invariants"]) == 0
 
     def test_empty(self):
-        result = update_untested_invariants({"items": []}, set(), [])
-        assert result["items"] == []
+        result = update_untested_invariants({"invariants": []}, set(), [])
+        assert result["invariants"] == []
 
 
 # ── orchestrator ─────────────────────────────────────────────────────────
@@ -520,7 +520,7 @@ class TestRunManualDynamicAnalysis:
         p4_dir = tmp_path / "out" / "p4_manual_review"
         p4_dir.mkdir(parents=True)
 
-        findings = {"items": []}
+        findings = {"findings": []}
         out = tmp_path / "out" / "p5_dynamic_analysis"
         out.mkdir(parents=True)
 
@@ -530,8 +530,8 @@ class TestRunManualDynamicAnalysis:
             output_dir=out,
             scan_dirs=[scan_dir],
         )
-        assert len(findings["items"]) == 1
-        assert findings["items"][0]["source"] == "dynamic"
+        assert len(findings["findings"]) == 1
+        assert findings["findings"][0]["source"] == "dynamic"
 
     def test_updates_untested_invariants(self, tmp_path):
         scan_dir = tmp_path / "results"
@@ -540,7 +540,7 @@ class TestRunManualDynamicAnalysis:
         p4_dir = tmp_path / "out" / "p4_manual_review"
         p4_dir.mkdir(parents=True)
 
-        untested = {"items": [
+        untested = {"invariants": [
             {"property": "prop_totalSupply_gte_balance"},
             {"property": "some_other_prop"},
         ]}
@@ -553,7 +553,7 @@ class TestRunManualDynamicAnalysis:
             output_dir=out,
             scan_dirs=[scan_dir],
         )
-        props = [it["property"] for it in untested["items"]]
+        props = [it["property"] for it in untested["invariants"]]
         assert "prop_totalSupply_gte_balance" not in props
         assert "some_other_prop" in props
 
