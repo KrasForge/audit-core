@@ -35,7 +35,7 @@ statically decidable. These rows are the review checklist, not detector output.
 **22.1–22.11 — Economic / game-theoretic:** None are statically detectable — they require reasoning about what a *rational, self-interested* actor does, not what the code permits. The workflow:
 
 1. **Enumerate the actors and their payoff** (Phase 2.1.7): for each role, what maximizes its profit? Where does that diverge from the behaviour the protocol needs?
-2. **Model the divergence** with the Phase-4.5 tooling — Gauntlet / Chaos Labs for liquidation and solvency cascades, cadCAD / TokenSPICE for custom mechanisms and emissions, Machinations for token sink/source sustainability, Certora for "no bad debt / withdrawals always possible" liveness properties.
+2. **Model the divergence** with the Phase-4.5 tooling — Gauntlet / Chaos Labs for liquidation and solvency cascades, cadCAD / TokenSPICE for custom mechanisms and emissions, Machinations for token sink/source sustainability, Certora for "no bad debt / withdrawals always possible" liveness properties. The offline, in-tree analogue is the [Phase-5D incentive / agent-strategy simulation](../5.%20dynamic-analysis/5D/5D.%20incentive%20and%20agent-strategy%20simulation.md) lane, which fuzzes *actor strategies* (rather than inputs) to surface a strategy where honest participation isn't dominant — templated for the recurring 22.4 / 22.5 / 22.7 / 22.10 / 22.11 shapes.
 3. **Price the attack** (Phase 6.3): does profit-from-corruption exceed cost-of-corruption, accounting for capital cost, slippage, and bribe cost? An incentive finding's severity is that spread.
 4. **Reproduce** the concrete path on a fork (Foundry / Tenderly) where the mechanism allows it.
 

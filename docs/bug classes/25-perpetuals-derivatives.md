@@ -22,6 +22,8 @@ reward-debt-shaped accumulator), and the Phase-5 perp-solvency invariant.
 | 25.5 | ADL / socialized-loss accounting | Auto-deleveraging picks the wrong counterparty or size, or a loss that exceeds the insurance fund isn't fully socialized → the backstop or the LP vault goes insolvent (cross-ref 22.4) | ✅ | Review `4.24` (cross-ref 22.4) |
 | 25.6 | Insurance-fund / backstop accounting | The insurance / backstop fund is drained without limit, double-counted as both reserve and payout, or never replenished from fees → the last claim can't be paid | ✅ | Review `4.24`; Phase-5 perp-solvency invariant |
 | 25.7 | Margin / leverage health math | Cross- vs isolated-margin confusion, a wrong maintenance-margin or liquidation-price formula, or leverage that ignores unrealized PnL → positions are mis-margined and either over-leveraged or wrongly liquidated | ✅ | Review `4.24` (cross-ref class 24) |
+| 25.8 | Option exercise / assignment accounting | American-style early exercise not gated to a live, fully-collateralized position; an exercise that doesn't debit the writer's collateral or credit the holder by the correct payoff; or assignment that selects the wrong writer, double-assigns, or lets a writer withdraw collateral out from under an in-the-money holder → a holder over-collects or a writer's collateral is mis-drawn | ✅ | Review `4.24`; `accounting` + `rounding-scan` (cross-ref class 24) |
+| 25.9 | Settlement price / expiry & auto-exercise | Expiry settlement uses a manipulable or stale settlement price (a single spot read at expiry), an off-by-one at the expiry boundary lets a matured option be exercised or blocks a valid one, or cash-settlement / auto-exercise rounds the payoff in the holder's favour → mis-settlement at expiry | ✅ | Review `4.24`; `oracle-scan` + `rounding-scan` (cross-ref class 4, 25.2) |
 
 ## Detection Approach for Gaps
 
@@ -43,3 +45,13 @@ math matches the intended cross/isolated model.
 (`oiLong + oiShort <= maxOpenInterest`; vault balance ≥ trader collateral +
 insurance fund) so the fuzzer surfaces unrealized-PnL-as-collateral and
 insurance-fund-drain paths, and model the ADL / socialized-loss selection in 4.24.
+
+**25.8–25.9 — Options exercise & settlement:** The class covers options as well as perps;
+these two rows are the option-specific surface. For **exercise / assignment**, confirm early
+exercise is gated to a live, collateralized position, that exercise debits the writer and
+credits the holder by the exact payoff (rounding against the holder), and that assignment
+selects a real writer without double-assigning or letting collateral be withdrawn ahead of
+an in-the-money holder. For **settlement**, confirm the expiry settlement price can't be
+cheaply moved or read stale (class-4 surface, `oracle-scan` + 4.17), walk the expiry
+timestamp for an off-by-one, and confirm cash-settlement / auto-exercise rounds against the
+holder.

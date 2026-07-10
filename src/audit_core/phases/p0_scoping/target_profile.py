@@ -30,6 +30,11 @@ _PROTOCOL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         r"|zk[_-]?proof|ZKP|merkle_?proof",
         re.IGNORECASE,
     )),
+    ("yield-tokenization", re.compile(
+        r"PrincipalToken|IPPrincipalToken|StandardizedYield|IStandardizedYield"
+        r"|ERC5115|ERC-5115|IPMarket|IPYieldToken|pyIndex|\bpendle\b",
+        re.IGNORECASE,
+    )),
     ("vault", re.compile(
         r"ERC4626|ERC-4626|IERC4626|convertToShares|convertToAssets"
         r"|totalAssets|maxDeposit|maxWithdraw|previewDeposit|previewRedeem",
@@ -60,6 +65,7 @@ _PROTOCOL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 # Maps protocol type → priority attacker objective IDs (from docs/0.3)
 _OBJECTIVE_MAP: dict[str, list[int]] = {
     "vault":        [1, 5, 6, 7],
+    "yield-tokenization": [1, 3, 5, 7],
     "lending":      [1, 5, 6, 11],
     "bridge":       [1, 2, 3, 11],
     "amm":          [1, 3, 7, 9],
