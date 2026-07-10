@@ -91,7 +91,8 @@ def _derive_monitors(
     if isinstance(orisks, dict) and any(
         orisks.get(k) for k in (
             "multiOracleNoDeviation", "twapShortWindows", "decimalMismatches",
-            "roundCompletenessGaps",
+            "roundCompletenessGaps", "timeStalenessGaps", "unvalidatedZeroPrice",
+            "l2GracePeriodMissing",
         )
     ):
         _add(
@@ -397,7 +398,8 @@ def _derive_watched_contracts(scope: dict, fingerprint: dict) -> list[str]:
     if not contracts and isinstance(fingerprint, dict):
         fp_scope = fingerprint.get("scope", {})
         if isinstance(fp_scope, dict):
-            contracts.extend(str(v) for v in fp_scope.get("inScope", []) or [])
+            # Fingerprint's Scope lists contracts under `contracts`, not inScope.
+            contracts.extend(str(v) for v in fp_scope.get("contracts", []) or [])
     # Deduplicate, preserve order.
     seen: set[str] = set()
     out: list[str] = []
