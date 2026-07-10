@@ -57,9 +57,10 @@ A single bug class can produce different impact categories depending on context.
 | 26. RWA / Permissioned Tokens | 5 | 5 | 0 |
 | 27. NFT Marketplace / Order Settlement | 6 | 6 | 0 |
 | 28. Auction & Mechanism Settlement | 6 | 6 | 0 |
-| **Total** | **279** | **233** | **46** |
+| 29. Bonding Curve / Launchpad / Token Sale | 5 | 5 | 0 |
+| **Total** | **284** | **238** | **46** |
 
-> Counts are the real bug-class rows in each class file; class 14 additionally carries one reserved placeholder (14.8) that is not counted. The 46 open gaps have no dedicated static detector and rely on the manual review / modeling lanes: ERC-2771 + Safe modules (2.11–2.13), pull-oracle (4.11–4.14), emerging standards (6.17–6.19), Permit2 (9.10–9.12), EIP-712 encoding (9.13–9.15), P-256 / passkey (9.19–9.20), BLS12-381 (9.26–9.27), ve-checkpoint (10.6–10.8), LayerZero-v2/CCIP (11.13–11.15), payable-multicall (13.7), PSM + vault-strategy (14.14–14.15), ZK/circuit (16.4–16.8), account-abstraction aggregator (17.5), and the whole economic / game-theoretic class (22.1–22.11 — incentive bugs are not statically decidable). The liquidation (24), perpetuals (25), RWA (26), NFT-marketplace (27), and auction (28) classes are tracked-via-lane (4.23 / 4.24 / 4.25 / 4.27 / 4.28), not detector-backed. Lanes: [4.5](../4.%20manual-review/4C/4.5%20economic%20game-theoretic%20review.md), [4.17](../4.%20manual-review/4C/4.17%20oracle%20manipulation%20review.md), [4.18](../4.%20manual-review/4C/4.18%20signature%20and%20replay%20review.md), [4.19](../4.%20manual-review/4C/4.19%20cryptographic%20primitives%20review.md), [4.20](../4.%20manual-review/4C/4.20%20account%20abstraction%20and%20delegation%20review.md), [4.21](../4.%20manual-review/4C/4.21%20reward%20and%20emissions%20accounting%20review.md), [4.22](../4.%20manual-review/4C/4.22%20randomness%20and%20vrf%20review.md), [4.23](../4.%20manual-review/4C/4.23%20liquidation%20and%20bad-debt%20review.md), [4.24](../4.%20manual-review/4C/4.24%20perpetuals%20and%20derivatives%20review.md), [4.25](../4.%20manual-review/4C/4.25%20rwa%20and%20compliance%20review.md), [4.26](../4.%20manual-review/4C/4.26%20amm%20invariant%20and%20pool-math%20review.md), [4.27](../4.%20manual-review/4C/4.27%20nft%20marketplace%20and%20order-settlement%20review.md), [4.28](../4.%20manual-review/4C/4.28%20auction%20and%20mechanism-settlement%20review.md), [5.12](../5.%20dynamic-analysis/5C/5.12%20zk%20circuit%20analysis.md), [6.3](../6.%20exploit-development/6C/6.3%20incentive-to-exploit%20check.md).
+> Counts are the real bug-class rows in each class file; class 14 additionally carries one reserved placeholder (14.8) that is not counted. The 46 open gaps have no dedicated static detector and rely on the manual review / modeling lanes: ERC-2771 + Safe modules (2.11–2.13), pull-oracle (4.11–4.14), emerging standards (6.17–6.19), Permit2 (9.10–9.12), EIP-712 encoding (9.13–9.15), P-256 / passkey (9.19–9.20), BLS12-381 (9.26–9.27), ve-checkpoint (10.6–10.8), LayerZero-v2/CCIP (11.13–11.15), payable-multicall (13.7), PSM + vault-strategy (14.14–14.15), ZK/circuit (16.4–16.8), account-abstraction aggregator (17.5), and the whole economic / game-theoretic class (22.1–22.11 — incentive bugs are not statically decidable). The liquidation (24), perpetuals (25), RWA (26), NFT-marketplace (27), auction (28), and bonding-curve (29) classes are tracked-via-lane (4.23 / 4.24 / 4.25 / 4.27 / 4.28 / 4.29), not detector-backed. Lanes: [4.5](../4.%20manual-review/4C/4.5%20economic%20game-theoretic%20review.md), [4.17](../4.%20manual-review/4C/4.17%20oracle%20manipulation%20review.md), [4.18](../4.%20manual-review/4C/4.18%20signature%20and%20replay%20review.md), [4.19](../4.%20manual-review/4C/4.19%20cryptographic%20primitives%20review.md), [4.20](../4.%20manual-review/4C/4.20%20account%20abstraction%20and%20delegation%20review.md), [4.21](../4.%20manual-review/4C/4.21%20reward%20and%20emissions%20accounting%20review.md), [4.22](../4.%20manual-review/4C/4.22%20randomness%20and%20vrf%20review.md), [4.23](../4.%20manual-review/4C/4.23%20liquidation%20and%20bad-debt%20review.md), [4.24](../4.%20manual-review/4C/4.24%20perpetuals%20and%20derivatives%20review.md), [4.25](../4.%20manual-review/4C/4.25%20rwa%20and%20compliance%20review.md), [4.26](../4.%20manual-review/4C/4.26%20amm%20invariant%20and%20pool-math%20review.md), [4.27](../4.%20manual-review/4C/4.27%20nft%20marketplace%20and%20order-settlement%20review.md), [4.28](../4.%20manual-review/4C/4.28%20auction%20and%20mechanism-settlement%20review.md), [4.29](../4.%20manual-review/4C/4.29%20bonding%20curve%20and%20launchpad%20review.md), [5.12](../5.%20dynamic-analysis/5C/5.12%20zk%20circuit%20analysis.md), [6.3](../6.%20exploit-development/6C/6.3%20incentive-to-exploit%20check.md).
 
 Legend:
 - ✅ Tracked — the pipeline has an explicit detector, classification, pattern-match, **or a structured review / assumption lane** for this bug class
@@ -946,6 +947,55 @@ same clearing price and fully allocates the supply.
 **28.6 — Finalization:** Confirm the anti-sniping extension triggers exactly when
 intended and terminates, that a hard end can't be sniped in the last block (5.6), and
 that `finalize` / `settle` is idempotent and gated on the auction having ended.
+
+---
+
+## 29. Bonding Curve / Launchpad / Token Sale
+
+Canonical bug class IDs: `bonding-curve`, `token-sale`
+
+Bonding-curve tokens, launchpads, and primary token sales (friend.tech / pump.fun-style
+curves, Balancer LBPs, fair launches, IDO / IEO sales) price a mint or sale from a curve
+or schedule and hold a reserve that must back every exit. Their bugs live in the curve
+integral, the reserve↔payout accounting, the graduation to an AMM, and cap / allocation
+enforcement — the *code-correctness* side of a primary market, distinct from the
+sustainability / ponzi incentive row (22.11) and the sybil-reward row (22.6). Backed by
+the Phase-4.29 review lane and the `defi-math` / `accounting` / `rounding-scan`
+categories; curve trades share the MEV surface (class 5).
+
+| # | Bug Class | Description | Status | Pipeline Reference |
+|---|---|---|---|---|
+| 29.1 | Bonding-curve integral / price math | A curve (linear / polynomial / exponential) prices a buy or sell as the integral over the supply range; a wrong integral, rounding that favours the trader, or buy↔sell asymmetry (a round-trip `buy` then `sell` nets a gain) → the curve mints cheap or leaks reserves on every trade | ✅ | Review `4.29`; `defi-math` + `rounding-scan` (cross-ref class 3) |
+| 29.2 | Reserve backing & graduation / migration | The reserve (collateral in) must always cover the sell-side payout; a curve where total sell payouts can exceed reserves, or a graduation / migration-to-AMM step (pump.fun "bonding complete") that mis-transfers the reserve / LP, is front-runnable, or lets someone withdraw before migration → an under-collateralized curve or stolen graduation liquidity | ✅ | Review `4.29`; `accounting` (cross-ref 14.2, 12.9) |
+| 29.3 | Launch sniping / sale front-running | The sale is sniped at open — a first-block buy captures the cheapest curve price then dumps on later buyers — or a curve trade with no slippage / min-out bound is sandwiched, or the sale parameters (price, cap, allowlist toggle) are front-runnable → early actors extract from later participants | ✅ | Review `4.29`; `mev-extraction` (cross-ref 5.1 / 5.2 / 5.5) |
+| 29.4 | LBP weight-shift / price-discovery gaming | A Liquidity Bootstrapping Pool whose weights shift over time (high→low) has a weight-update schedule that is manipulable, front-runnable, or mis-scaled, or the pool can be entered / exited at a stale weight → price discovery is gamed and the raise is under- or mis-priced | ✅ | Review `4.29` (cross-ref 12.9 weighted-pool math) |
+| 29.5 | Cap / allocation / vesting enforcement | Per-address or global sale caps, the allocation, or the post-sale vesting / claim aren't enforced consistently — a buyer exceeds the cap via multiple addresses or reentrancy, the allowlist is bypassable, or a claim draws more than allocated → over-allocation or over-claim | ✅ | Review `4.29`; business-logic `4.15` (cross-ref 14.13, 22.6) |
+
+### Detection Approach for Gaps
+
+No open detection gaps — every row rides the 4.29 review lane plus the `defi-math` /
+`accounting` / `rounding-scan` categories. This is the code-correctness side of a
+primary market, distinct from the incentive rows in class 22 (sustainability 22.11,
+sybil 22.6).
+
+**29.1 — Curve math:** Re-derive the buy and sell integrals and confirm a round-trip
+(`buy` then immediate `sell`) can never net a gain after fees; rounding favours the
+reserve, not the trader (cross-ref class 3).
+
+**29.2 — Reserve invariant:** Seed a Phase-5 invariant that the reserve balance always
+covers the sum of outstanding sell-side claims, and walk the graduation / migration
+path for a front-run or an early-exit that drains it.
+
+**29.3 — Launch fairness:** Confirm curve trades carry a slippage / min-out bound
+(5.5), and treat the open block as adversarial — a first-block snipe on the cheapest
+price is the recurring finding (5.2).
+
+**29.4 — LBP:** The weight schedule and any mid-sale weight update must not be
+front-runnable or mis-scaled; the pool math itself is reviewed under 12.9 / 4.26.
+
+**29.5 — Caps:** Confirm per-address / global caps and vesting are enforced on every
+path (including multi-address sybil and reentrancy), and that the allowlist can't be
+bypassed (14.13, 22.6).
 
 ---
 
