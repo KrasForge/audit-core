@@ -1,11 +1,16 @@
 """Phase 3 - Oracle and price-manipulation pass.
 
-Two high-frequency, high-severity bug classes Slither does not flag: a Chainlink
-answer consumed without staleness and validity checks, and a price derived from
-live AMM reserves or a pool balance (flash-loan manipulable). This source-level
-pass flags both.
+High-frequency, high-severity oracle bug classes Slither does not flag:
 
-This file adds the stale-Chainlink detector.
+* a Chainlink answer consumed without staleness / validity checks (`stale-oracle`);
+* a price derived from live AMM reserves or a pool balance, flash-loan
+  manipulable (`spot-price`);
+* a **pull-based** oracle (Pyth) read through `getPriceUnsafe` or without checking
+  the confidence band / bounding the age (`pull-oracle-*`, bug class 4.11-4.12);
+* an **optimistic** (assert-and-dispute / UMA) oracle whose assertion result is
+  read before it settles (`optimistic-oracle-unsettled-read`, bug class 4.15).
+
+Source-level pass, folds into triage.
 """
 
 from __future__ import annotations
@@ -27,7 +32,9 @@ _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 class OracleIssue:
     """An oracle-safety exposure."""
 
-    shape: str      # stale-oracle | spot-price
+    shape: str      # stale-oracle | spot-price | pull-oracle-unsafe-read
+    #                 | pull-oracle-confidence-ignored | pull-oracle-nonatomic-update
+    #                 | optimistic-oracle-unsettled-read
     file: str
     line: int
     snippet: str
@@ -115,9 +122,99 @@ def find_spot_price(sources: list[tuple[str, str]]) -> list[OracleIssue]:
     return issues
 
 
+# -- pull-based oracles (Pyth) — bug class 4.11-4.12 -------------------------
+
+# Scope: only files that integrate a pull oracle carry these shapes, so a
+# Chainlink-only or non-oracle contract can never trip them.
+_PULL_SCOPE_RE = re.compile(
+    r"\bIPyth\b|PythStructs|\bpyth\b|getPriceUnsafe|getEmaPrice|getPriceNoOlderThan"
+    r"|updatePriceFeeds", re.IGNORECASE)
+# The explicitly-unsafe reads (skip the publish-time staleness check entirely).
+_PYTH_UNSAFE_RE = re.compile(r"\bget(?:Ema)?PriceUnsafe\s*\(")
+# A plain price read (getPrice / getEmaPrice) — not the age-bounded NoOlderThan
+# variant and not the Unsafe variant (both carry their own suffix).
+_PYTH_READ_RE = re.compile(r"\bget(?:Ema)?Price\s*\(")
+# The confidence band being consulted.
+_PYTH_CONF_RE = re.compile(r"\.conf\b|\bconf\b")
+# The freshness guards: a same-tx update, or an age-bounded read.
+_PYTH_UPDATE_RE = re.compile(r"updatePriceFeeds\s*\(")
+_PYTH_BOUNDED_RE = re.compile(r"get(?:Ema)?PriceNoOlderThan\s*\(")
+
+
+def find_pull_oracle(sources: list[tuple[str, str]]) -> list[OracleIssue]:
+    """Flag Pyth pull-oracle reads that skip staleness / confidence / atomic update."""
+    issues: list[OracleIssue] = []
+    for path, text in sources:
+        if not _PULL_SCOPE_RE.search(text):
+            continue
+        file_updates = bool(_PYTH_UPDATE_RE.search(text)) or bool(
+            _PYTH_BOUNDED_RE.search(text))
+        for name, body, line in _func_bodies(text):
+            # 4.11 — an explicitly unsafe read.
+            if _PYTH_UNSAFE_RE.search(body):
+                issues.append(OracleIssue(
+                    "pull-oracle-unsafe-read", path, line, f"function {name}",
+                    "Pyth price read via getPriceUnsafe (or getEmaPriceUnsafe); it "
+                    "skips the publish-time staleness check, so an arbitrarily old "
+                    "price is accepted — use getPriceNoOlderThan with a bounded age",
+                ))
+            # 4.11 — a plain read whose confidence band is ignored.
+            elif _PYTH_READ_RE.search(body) and not _PYTH_CONF_RE.search(body):
+                issues.append(OracleIssue(
+                    "pull-oracle-confidence-ignored", path, line, f"function {name}",
+                    "Pyth price consumed without checking the confidence interval "
+                    "(price.conf); a wide / uncertain band is treated as an exact "
+                    "price — reject or scale by conf relative to price",
+                ))
+            # 4.12 — a read with no atomic update / age bound anywhere in the file.
+            if (_PYTH_UNSAFE_RE.search(body) or _PYTH_READ_RE.search(body)) \
+                    and not file_updates:
+                issues.append(OracleIssue(
+                    "pull-oracle-nonatomic-update", path, line, f"function {name}",
+                    "Pyth price read with no updatePriceFeeds in the same flow and no "
+                    "age-bounded getPriceNoOlderThan; the update-then-read is "
+                    "non-atomic, so a stale or attacker-chosen update is consumed",
+                ))
+    return issues
+
+
+# -- optimistic (assert-and-dispute) oracles (UMA) — bug class 4.15 ----------
+
+_OO_SCOPE_RE = re.compile(
+    r"OptimisticOracle|assertTruth\s*\(|getAssertionResult|assertionId"
+    r"|assertionResolvedCallback", re.IGNORECASE)
+_OO_READ_RE = re.compile(r"getAssertionResult\s*\(")
+# Signals that the code settles / waits for settlement before trusting the result.
+_OO_SETTLED_RE = re.compile(
+    r"settleAssertion\s*\(|settleAndGetAssertionResult\s*\(|\.settled\b"
+    r"|expirationTime|assertionResolvedCallback")
+
+
+def find_optimistic_oracle(sources: list[tuple[str, str]]) -> list[OracleIssue]:
+    """Flag a UMA assertion result read before it settles (or with no settlement)."""
+    issues: list[OracleIssue] = []
+    for path, text in sources:
+        if not _OO_SCOPE_RE.search(text):
+            continue
+        file_settles = bool(_OO_SETTLED_RE.search(text))
+        for name, body, line in _func_bodies(text):
+            if _OO_READ_RE.search(body) and not file_settles \
+                    and not _OO_SETTLED_RE.search(body):
+                issues.append(OracleIssue(
+                    "optimistic-oracle-unsettled-read", path, line,
+                    f"function {name}",
+                    "UMA optimistic-oracle assertion result read (getAssertionResult) "
+                    "with no settlement or liveness check anywhere; an unsettled or "
+                    "disputed assertion is treated as resolved — only trust it after "
+                    "the liveness window closes undisputed (settleAndGetAssertionResult)",
+                ))
+    return issues
+
+
 def find_oracle_issues(sources: list[tuple[str, str]]) -> list[OracleIssue]:
-    """Both oracle detectors combined."""
-    return find_stale_oracle(sources) + find_spot_price(sources)
+    """All oracle detectors combined."""
+    return (find_stale_oracle(sources) + find_spot_price(sources)
+            + find_pull_oracle(sources) + find_optimistic_oracle(sources))
 
 
 # -- static-analysis output --------------------------------------------------
@@ -132,14 +229,25 @@ from audit_core.models import (  # noqa: E402
 )
 
 _DASP = "oracle-manipulation"
+# Per-shape (severity, confidence). Chainlink / spot keep their original
+# high / medium; the pull and optimistic shapes are calibrated to their signal.
+_META = {
+    "stale-oracle": ("high", "medium"),
+    "spot-price": ("high", "medium"),
+    "pull-oracle-unsafe-read": ("high", "medium"),
+    "pull-oracle-confidence-ignored": ("medium", "medium"),
+    "pull-oracle-nonatomic-update": ("medium", "low"),
+    "optimistic-oracle-unsettled-read": ("medium", "low"),
+}
 
 
 def scan_findings(sources: list[tuple[str, str]]) -> list[StaticAnalysisFinding]:
     out: list[StaticAnalysisFinding] = []
     for issue in find_oracle_issues(sources):
+        sev, conf = _META.get(issue.shape, ("high", "medium"))
         out.append(StaticAnalysisFinding(
-            detector=issue.shape, severity="high", file=issue.file, line=issue.line,
-            description=f"[{_DASP}] {issue.rationale}", confidence="medium"))
+            detector=issue.shape, severity=sev, file=issue.file, line=issue.line,
+            description=f"[{_DASP}] {issue.rationale}", confidence=conf))
     return out
 
 

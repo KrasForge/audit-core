@@ -2961,6 +2961,15 @@ def _cmd_erc3009_scan(args: argparse.Namespace) -> None:
     _fold_scan_into_static_analysis(args, scan_repo(repo), "erc3009-scan")
 
 
+def _cmd_vyper_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.vyper_scan import scan_repo
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(args, scan_repo(repo), "vyper-scan")
+
+
 def _cmd_scan_all(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.scan_all import (
         fold_into_static_analysis,
@@ -6441,6 +6450,18 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_e3.set_defaults(func=_cmd_erc3009_scan)
+
+    # ── 3.1.47 vyper-scan ────────────────────────────────────────────
+    p_vy = sub.add_parser(
+        "vyper-scan",
+        help="Phase 3.1.47 — Vyper compiler version-advisory (@nonreentrant miscompilation) → static-analysis.json",
+    )
+    p_vy.add_argument("repo", type=Path, help="Path to the target repository")
+    p_vy.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_vy.set_defaults(func=_cmd_vyper_scan)
 
     # ── 3.4 detector-benchmark ───────────────────────────────────────
     p_db = sub.add_parser(
