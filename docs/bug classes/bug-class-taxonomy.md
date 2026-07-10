@@ -37,7 +37,7 @@ A single bug class can produce different impact categories depending on context.
 | 6. Token Standard Issues | 20 | 17 | 3 |
 | 7. Upgrade & Proxy | 12 | 12 | 0 |
 | 8. Denial of Service / Griefing | 12 | 12 | 0 |
-| 9. Signature & Cryptography | 27 | 17 | 10 |
+| 9. Signature & Cryptography | 30 | 17 | 13 |
 | 10. Governance & Voting | 8 | 5 | 3 |
 | 11. Cross-Chain / Bridge | 23 | 18 | 5 |
 | 12. Flash Loan & Composability | 10 | 10 | 0 |
@@ -60,9 +60,10 @@ A single bug class can produce different impact categories depending on context.
 | 29. Bonding Curve / Launchpad / Token Sale | 5 | 5 | 0 |
 | 30. Yield Tokenization / Rate Derivatives | 5 | 5 | 0 |
 | 31. Aggregator / Swap-Router Safety | 5 | 5 | 0 |
-| **Total** | **311** | **257** | **54** |
+| 32. Lending / Money-Market Accounting | 8 | 8 | 0 |
+| **Total** | **322** | **265** | **57** |
 
-> Counts are the real bug-class rows in each class file; class 14 additionally carries one reserved placeholder (14.8) that is not counted. The 54 open gaps have no dedicated static detector and rely on the manual review / modeling lanes: ERC-2771 + Safe modules (2.11–2.13), pull-oracle (4.11–4.14), optimistic-oracle integration (4.15–4.16), emerging standards (6.17–6.19), Permit2 (9.10–9.12), EIP-712 encoding (9.13–9.15), P-256 / passkey (9.19–9.20), BLS12-381 (9.26–9.27), ve-checkpoint (10.6–10.8), LayerZero-v2 / CCIP / Wormhole / Hyperlane (11.13–11.15, 11.22–11.23), payable-multicall (13.7), transient-storage failure modes (13.13–13.14), PSM + vault-strategy (14.14–14.15), ZK/circuit (16.4–16.8), account-abstraction aggregator (17.5), Vyper toolchain advisory (19.5), off-chain-attested reward settlement (23.8), and the whole economic / game-theoretic class (22.1–22.11 — incentive bugs are not statically decidable). The liquidation (24), perpetuals (25), RWA (26), NFT-marketplace (27), auction (28), bonding-curve (29), yield-tokenization (30), and aggregator/router (31) classes are tracked-via-lane (4.23 / 4.24 / 4.25 / 4.27 / 4.28 / 4.29 / 4.30 / 4.31), not detector-backed. Lanes: [4.5](../4.%20manual-review/4C/4.5%20economic%20game-theoretic%20review.md), [4.17](../4.%20manual-review/4C/4.17%20oracle%20manipulation%20review.md), [4.18](../4.%20manual-review/4C/4.18%20signature%20and%20replay%20review.md), [4.19](../4.%20manual-review/4C/4.19%20cryptographic%20primitives%20review.md), [4.20](../4.%20manual-review/4C/4.20%20account%20abstraction%20and%20delegation%20review.md), [4.21](../4.%20manual-review/4C/4.21%20reward%20and%20emissions%20accounting%20review.md), [4.22](../4.%20manual-review/4C/4.22%20randomness%20and%20vrf%20review.md), [4.23](../4.%20manual-review/4C/4.23%20liquidation%20and%20bad-debt%20review.md), [4.24](../4.%20manual-review/4C/4.24%20perpetuals%20and%20derivatives%20review.md), [4.25](../4.%20manual-review/4C/4.25%20rwa%20and%20compliance%20review.md), [4.26](../4.%20manual-review/4C/4.26%20amm%20invariant%20and%20pool-math%20review.md), [4.27](../4.%20manual-review/4C/4.27%20nft%20marketplace%20and%20order-settlement%20review.md), [4.28](../4.%20manual-review/4C/4.28%20auction%20and%20mechanism-settlement%20review.md), [4.29](../4.%20manual-review/4C/4.29%20bonding%20curve%20and%20launchpad%20review.md), [4.30](../4.%20manual-review/4C/4.30%20yield%20tokenization%20and%20rate-derivative%20review.md), [4.31](../4.%20manual-review/4C/4.31%20aggregator%20router%20and%20approval-exposure%20review.md), [5.12](../5.%20dynamic-analysis/5C/5.12%20zk%20circuit%20analysis.md), [6.3](../6.%20exploit-development/6C/6.3%20incentive-to-exploit%20check.md).
+> Counts are the real bug-class rows in each class file; class 14 additionally carries one reserved placeholder (14.8) that is not counted. The 57 open gaps have no dedicated static detector and rely on the manual review / modeling lanes: ERC-2771 + Safe modules (2.11–2.13), pull-oracle (4.11–4.14), optimistic-oracle integration (4.15–4.16), emerging standards (6.17–6.19), Permit2 (9.10–9.12), EIP-712 encoding (9.13–9.15), P-256 / passkey (9.19–9.20), BLS12-381 (9.26–9.27), BN254 verifier (9.28–9.29), EIP-2612 permit front-run (9.30), ve-checkpoint (10.6–10.8), LayerZero-v2 / CCIP / Wormhole / Hyperlane (11.13–11.15, 11.22–11.23), payable-multicall (13.7), transient-storage failure modes (13.13–13.14), PSM + vault-strategy (14.14–14.15), ZK/circuit (16.4–16.8), account-abstraction aggregator (17.5), Vyper toolchain advisory (19.5), off-chain-attested reward settlement (23.8), and the whole economic / game-theoretic class (22.1–22.11 — incentive bugs are not statically decidable). The liquidation (24), perpetuals (25), RWA (26), NFT-marketplace (27), auction (28), bonding-curve (29), yield-tokenization (30), aggregator/router (31), and lending/money-market (32) classes are tracked-via-lane (4.23 / 4.24 / 4.25 / 4.27 / 4.28 / 4.29 / 4.30 / 4.31 / 4.32), not detector-backed. Lanes: [4.5](../4.%20manual-review/4C/4.5%20economic%20game-theoretic%20review.md), [4.17](../4.%20manual-review/4C/4.17%20oracle%20manipulation%20review.md), [4.18](../4.%20manual-review/4C/4.18%20signature%20and%20replay%20review.md), [4.19](../4.%20manual-review/4C/4.19%20cryptographic%20primitives%20review.md), [4.20](../4.%20manual-review/4C/4.20%20account%20abstraction%20and%20delegation%20review.md), [4.21](../4.%20manual-review/4C/4.21%20reward%20and%20emissions%20accounting%20review.md), [4.22](../4.%20manual-review/4C/4.22%20randomness%20and%20vrf%20review.md), [4.23](../4.%20manual-review/4C/4.23%20liquidation%20and%20bad-debt%20review.md), [4.24](../4.%20manual-review/4C/4.24%20perpetuals%20and%20derivatives%20review.md), [4.25](../4.%20manual-review/4C/4.25%20rwa%20and%20compliance%20review.md), [4.26](../4.%20manual-review/4C/4.26%20amm%20invariant%20and%20pool-math%20review.md), [4.27](../4.%20manual-review/4C/4.27%20nft%20marketplace%20and%20order-settlement%20review.md), [4.28](../4.%20manual-review/4C/4.28%20auction%20and%20mechanism-settlement%20review.md), [4.29](../4.%20manual-review/4C/4.29%20bonding%20curve%20and%20launchpad%20review.md), [4.30](../4.%20manual-review/4C/4.30%20yield%20tokenization%20and%20rate-derivative%20review.md), [4.31](../4.%20manual-review/4C/4.31%20aggregator%20router%20and%20approval-exposure%20review.md), [4.32](../4.%20manual-review/4C/4.32%20lending%20and%20money-market%20review.md), [5.12](../5.%20dynamic-analysis/5C/5.12%20zk%20circuit%20analysis.md), [6.3](../6.%20exploit-development/6C/6.3%20incentive-to-exploit%20check.md).
 
 Legend:
 - ✅ Tracked — the pipeline has an explicit detector, classification, pattern-match, **or a structured review / assumption lane** for this bug class
@@ -359,6 +360,9 @@ Rule categories: `signature`
 | 9.25 | ERC-3009 validity window not enforced | An ERC-3009 implementation that never checks `validAfter` / `validBefore` against `block.timestamp` → the authorization is valid before it should be or forever after | ✅ | `erc3009-scan` — `erc3009-missing-validity-window` |
 | 9.26 | BLS12-381 aggregate-signature verification | A BLS verifier (EigenLayer-style AVS operator sets, some AA signature aggregators, on-chain drand / light-client proofs) checks the wrong pairing equation, accepts an aggregate without a proof-of-possession for each key (rogue-key attack — an attacker registers a key that cancels honest signers and forges an aggregate), reuses one message where distinct-message aggregation is required, or omits the domain-separation tag / `chainId` → a forged or replayed aggregate authorizes an action | ❌ | Manual — review `4.19 cryptographic primitives` |
 | 9.27 | BLS12-381 point & subgroup validation (EIP-2537) | A `G1`/`G2` public key or signature point is consumed with no subgroup check (`is_in_correct_subgroup`) or on-curve check, hash-to-curve is mis-applied (wrong DST, non-RFC-9380 map), or the EIP-2537 precompile inputs (field-element padding / encoding) are malformed → an invalid or small-subgroup point passes verification. The add/mul precompiles do *not* subgroup-check their inputs for you | ❌ | Manual — review `4.19 cryptographic primitives` |
+| 9.28 | BN254 / alt_bn128 SNARK-verifier soundness (EIP-197) | A Groth16 / PLONK on-chain verifier over the alt_bn128 (BN254) curve — the pairing curve of the EIP-196/197 precompiles (`ecAdd` 0x06, `ecMul` 0x07, `ecPairing` 0x08) and the curve of the overwhelming majority of *deployed* SNARK verifiers — checks the wrong pairing product, treats the `ecPairing` empty-input `true` (or a mis-sized input) as a valid proof, ignores the precompile success flag, or doesn't bind every public input into the verification (an omitted / unconstrained public signal) → a forged proof verifies. A distinct curve and precompile stack from BLS12-381 (9.26–9.27) and from `ecrecover` (secp256k1) | ❌ | Manual — review `4.19 cryptographic primitives`; cross-ref 16.8 (verifier integration) |
+| 9.29 | BN254 / alt_bn128 point & subgroup validation (EIP-196/197) | A `G1` / `G2` point (public input, proof element, or deserialized key) fed to the `ecAdd` / `ecMul` / `ecPairing` precompiles with no on-curve check, no prime-order-subgroup check where the point isn't already known prime-order (BN254 `G1` is prime-order, but `G2` and any externally supplied / deserialized point still need validating), a field element ≥ the base or scalar modulus, or malformed 32-byte-word input padding → an invalid or small-subgroup point is accepted. The precompiles do *not* subgroup-check their inputs for you | ❌ | Manual — review `4.19 cryptographic primitives`; cross-ref 9.27 (the EIP-2537 analog) |
+| 9.30 | EIP-2612 `permit` front-run griefing (DoS) | A signed EIP-2612 `permit` is a bearer authorization anyone can relay; a flow that calls `permit(...)` then acts on the resulting allowance in the same tx (a `permit`+`deposit` router, `permitAndCall`, a bundled `multicall`) is front-run by an attacker who submits the same `permit` first, consuming the owner's nonce, so the protocol's own `permit` reverts and the whole tx fails → repeatable griefing DoS. The mitigation is a `try/catch` around `permit` (or an allowance pre-check). Distinct from missing-deadline (9.4) and the ERC-3009 (9.23) / router (31.4) forms | ❌ | Manual — review `4.18 signature and replay review`; cross-ref 9.4, 9.23, 31.4 |
 
 ### Detection Approach for Gaps
 
@@ -371,6 +375,10 @@ Rule categories: `signature`
 **9.10–9.12 — Permit2 (Uniswap):** No dedicated detector — reviewed in `4.18` / `4.20`. Confirm SignatureTransfer consumes its unordered nonce and binds spender/amount/deadline, AllowanceTransfer honors `expiration`/`nonce` and avoids standing unlimited allowances, and any `witness` is bound to the intended action. Distinct from EIP-2612 permit (9.4).
 
 **9.26–9.27 — BLS12-381 (EIP-2537 / EigenLayer AVS):** A distinct curve and pairing stack from both `ecrecover` (secp256k1) and P-256 (9.19–9.20) — review-driven in `4.19`. Confirm the verifier checks the *correct* pairing equation and that every aggregated public key carries a proof-of-possession (or the scheme is otherwise rogue-key-safe), so an attacker can't register a key that cancels honest signers. Subgroup-check every `G1`/`G2` point (the EIP-2537 add/mul precompiles don't), reject not-on-curve and identity points, and confirm hash-to-curve uses the RFC-9380 map with the intended domain-separation tag. Bind the signed message to `chainId` / a domain tag so an aggregate can't be replayed across chains.
+
+**9.28–9.29 — BN254 / alt_bn128 (EIP-196/197):** The pairing curve of the *deployed* SNARK-verifier stack — a different curve from BLS12-381 (9.26–9.27, EIP-2537) and from `ecrecover` (secp256k1), review-driven in `4.19`. Confirm the verifier evaluates the *correct* pairing product and reverts on `ecPairing == 0`, never treats an empty or mis-sized precompile input (which returns `true`) as a valid proof, checks the precompile success flag, and binds every public input into the verification — an omitted or unconstrained public signal forges a proof (cross-ref the circuit-side soundness in class 16 and verifier integration 16.8). Validate that every `G1` / `G2` input is on-curve, subgroup-check `G2` and any deserialized point (the EIP-196/197 add / mul / pairing precompiles don't), and reject field elements ≥ the base / scalar modulus and malformed 32-byte-word padding.
+
+**9.30 — EIP-2612 permit front-run griefing:** A signed `permit` is relayable by anyone, so a `permit`-then-act flow is grief-revertible: an attacker relays the `permit` first, consumes the owner's nonce, and the protocol's own `permit` call reverts, failing the whole transaction. Review-driven in `4.18` — confirm any bundled `permit` is wrapped in `try/catch` (or gated on an allowance pre-check) so a front-run consumes the signature harmlessly instead of bricking the tx. Distinct from missing-deadline (9.4); the ERC-3009 analog (9.23) is detector-backed and the router-scoped form is 31.4.
 
 ---
 
@@ -1108,6 +1116,75 @@ that it ends every call zero-balance with any `sweep` owner-gated (31.3, cross-r
 a permit pull is bound to the exact swap and non-replayable (31.4, cross-ref 9.1 / 9.10–9.12);
 and that slippage is enforced against the *actually received* amount, fee-on-transfer included
 (31.5, class 6 / 5.5).
+
+---
+
+## 32. Lending / Money-Market Accounting
+
+Canonical bug class IDs: `lending-accounting`, `money-market`
+
+Rule categories: `accounting`, `accumulation`, `defi-math`
+
+Money markets (Aave, Compound, Morpho, Euler, Spark, Radiant, and their thousands of forks)
+take supplied collateral, mint a receipt claim against a per-market interest index, and let
+users borrow against that collateral up to a health limit. Their recurring bugs live in the
+*front-end accounting* — index accrual, the receipt-token exchange rate, borrow / supply caps,
+collateral-tier math, the utilization-driven rate model, and reserve accounting. This is the
+code-correctness side of a lending protocol, distinct from [class 24](24-liquidation-and-bad-debt.md),
+which is the *back-end* of the same protocol (the liquidation and bad-debt path): class 24 asks
+whether an unhealthy position is cleared correctly; this class asks whether the supply / borrow /
+accrue / redeem accounting that decides "healthy" is correct in the first place. Only 14.5
+(interest-rate-model boundary) touched this surface before. Backed by the Phase-4.32 lending /
+money-market review lane and the `accounting` / `accumulation` / `defi-math` / `rounding-scan`
+categories; exchange-rate donation cross-refs class 3, collateral valuation cross-refs class 4,
+and utilization manipulation cross-refs class 12.
+
+| # | Bug Class | Description | Status | Pipeline Reference |
+|---|---|---|---|---|
+| 32.1 | Interest-index accrual staleness / accrue-before-action | A money market accrues interest through a per-market index (`borrowIndex` / `liquidityIndex` / `exchangeRateStored`) that must be brought current *before* any action reads or writes a balance; a supply / borrow / repay / redeem / liquidate path that skips `accrueInterest` / `updateState`, accrues twice, or accrues against the wrong block / timestamp delta → stale balances, mis-charged interest, or a value leak. The market-scale form of the reward-debt "settle-before-mutate" shape (23.1) | ✅ | Review `4.32`; `accounting` + `accumulation` categories (cross-ref 23.1) |
+| 32.2 | Receipt-token exchange-rate rounding & first-depositor market donation | The supply receipt (cToken / aToken / share) exchange rate is `(cash + totalBorrows − reserves) / totalSupply`; built from a raw ratio with no virtual-shares / offset, a first depositor donates underlying to inflate the rate and steal from the next supplier — the ERC-4626 inflation attack (3.3) on a lending market — and mint / redeem rounding in the supplier's favor leaks reserves over time | ✅ | Review `4.32`; `erc4626` + `rounding-scan` (cross-ref 3.3, 3.2) |
+| 32.3 | Borrow / supply cap & debt-ceiling enforcement | Per-asset borrow caps, supply caps, or an isolation debt ceiling are missing, compared against a stale (pre-accrual) total, enforced on one entry path but not another (`borrow` vs an on-behalf / flash path vs `mint`), or off-by-one at the boundary → exposure past the intended cap, or a cap-bypass that grows unbacked debt | ✅ | Review `4.32`; business-logic `4.15` |
+| 32.4 | Collateral-tier / isolation-mode / e-mode LTV accounting | The LTV / liquidation-threshold *category* an asset sits in (Aave e-mode, isolation mode, siloed borrowing, per-collateral factors) is mis-classified, lets an isolated-mode borrower exceed its isolation ceiling or borrow a disallowed asset, applies the wrong tier's LTV, or isn't re-evaluated when the position's collateral mix changes → over-borrow against mis-weighted collateral | ✅ | Review `4.32` (cross-ref class 24, 4.17 oracle) |
+| 32.5 | Utilization / interest-rate-model manipulation | The kinked rate model (14.5) is driven by `utilization = borrows / (cash + borrows)`; a flash-loan-sized deposit or borrow moves utilization within a block to game a utilization-dependent rate, reward, or fee, or the model has a discontinuity / division-by-zero at 0 % and 100 % utilization or at the kink → mis-priced interest or a manipulable utilization-gated branch | ✅ | Review `4.32`; `defi-math` (cross-ref 14.5, class 12 flash-loan) |
+| 32.6 | Reserve-factor / protocol-fee & bad-debt-reserve accounting | The reserve factor skimmed from interest, the protocol fee, or the bad-debt / backstop reserve is double-counted as both reserve and lendable cash, computed on the wrong (pre- vs post-accrual) base, or a reserve withdrawal ignores outstanding debt → reserves overstated, cash lent that isn't there, or a shortfall the backstop can't cover | ✅ | Review `4.32`; `accounting` (cross-ref 24.6 bad-debt socialization) |
+| 32.7 | Same-block supply→borrow / collateral-toggle atomicity | Enabling an asset as collateral, supplying, and borrowing against it in one tx without re-checking health at each step, an `enterMarket` / `exitMarket` that doesn't re-price outstanding debt, or read-only-reentrancy (1.4) on the market's exchange rate during a callback → a borrow taken against collateral that is already committed, being withdrawn, or transiently mis-valued | ✅ | Review `4.32` (cross-ref 1.4 read-only reentrancy, class 24) |
+| 32.8 | Debt-share / interest-on-interest rounding & dust debt | Debt tracked as shares against a growing index rounds in the borrower's favor (a repay clears more debt than paid, or a 1-wei residual debt blocks closing the position), long-idle compounding accrues interest-on-interest wrong, or sub-dust debt / collateral is uneconomic to liquidate and sits as bad debt | ✅ | Review `4.32`; `rounding-scan` + `accounting` (cross-ref 24.8 dust bad debt) |
+
+### Detection Approach for Gaps
+
+No open detection gaps — every row rides the 4.32 review lane plus the `accounting` /
+`accumulation` / `defi-math` / `rounding-scan` categories. This is the code-correctness
+front-end of a money market, distinct from the liquidation / bad-debt back-end (class 24) and
+from the isolated interest-rate-model row (14.5).
+
+**32.1 — Index accrual:** Confirm every state-touching entry point (`supply`, `borrow`, `repay`,
+`redeem`, `liquidate`, `transfer` of the receipt token) accrues the market index *first*, exactly
+once, against the correct elapsed delta — the settle-before-mutate discipline of 23.1 at market
+scale.
+
+**32.2 — Exchange rate:** Seed a Phase-5 invariant that the exchange rate can't be moved by a raw
+`transfer` donation and that mint / redeem round toward the market; the first-depositor case is
+the ERC-4626 inflation attack (3.3) on a lending market — check for virtual shares / an initial
+burn / a seeded first deposit.
+
+**32.3–32.4 — Caps & tiers:** Enumerate every path that grows exposure (`borrow`, on-behalf
+borrow, flash-borrow, `mint`) and confirm each is bound by the same cap / ceiling, checked after
+accrual. Walk the collateral-tier classification (isolation / e-mode / siloed) and confirm the
+applied LTV and liquidation threshold match the asset's live category and are re-evaluated when
+the collateral mix changes (cross-ref oracle valuation 4.17).
+
+**32.5 — Utilization / rate:** Boundary-fuzz the rate model at 0 %, 100 %, and the kink (± 1 wei),
+and confirm a within-block deposit / borrow can't move a utilization-gated rate, reward, or fee
+for profit (class 12). Extends 14.5 from "discontinuity" to "manipulable input".
+
+**32.6 — Reserves:** Confirm the reserve factor / protocol fee is skimmed from interest on the
+correct base and is *not* also counted as lendable cash, and that a reserve withdrawal can never
+take underlying that backs outstanding debt (cross-ref bad-debt socialization 24.6).
+
+**32.7–32.8 — Atomicity & dust:** Re-check health after each step of a same-block supply→borrow
+and treat the exchange-rate read during any callback as read-only-reentrancy (1.4). Confirm
+debt-share rounding never lets a repay over-clear debt or leave un-closeable dust, and that a debt
+floor stops sub-dust positions from accreting bad debt (24.8).
 
 ---
 
