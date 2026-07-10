@@ -2793,11 +2793,17 @@ def analyze_dead_code_hotspots(
 
 
 def _extract_scope_contracts(scope: dict) -> set[str]:
-    """Pull contract names from scope.json."""
+    """Pull contract names from scope.json.
+
+    The in-scope contract paths live in the top-level ``inScope`` list
+    (``TargetRepo`` has no ``contracts`` field), e.g. ``"src/Vault.sol"``.
+    """
     contracts: set[str] = set()
-    target = scope.get("target", {})
-    for c in target.get("contracts", []):
-        if isinstance(c, str):
+    in_scope = scope.get("inScope")
+    if not isinstance(in_scope, list):
+        in_scope = []
+    for c in in_scope:
+        if isinstance(c, str) and c:
             # Could be a path like "src/Vault.sol" — extract stem
             name = Path(c).stem if "/" in c else c
             contracts.add(name)

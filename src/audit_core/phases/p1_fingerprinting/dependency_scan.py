@@ -451,14 +451,22 @@ def _build_dependencies(
     """Assemble dependency list from scan results, merging files per dep."""
     dep_map: dict[str, Dependency] = {}
 
-    # Seed from scope.json dependencies
+    # Seed from scope.json dependencies. ``ScopeDependency`` has no
+    # ``bugFamilies`` field, so resolve known bug families from the registry
+    # (_DEP_DEFS) at seed time — otherwise the merge guard below
+    # (``if dep_name not in dep_map``) blocks enrichment for any dep named in
+    # scope, permanently leaving its bug families empty.
     for sd in scope_deps:
         name = sd.get("name", "")
         if name:
+            dep_def = next((d for d in _DEP_DEFS if d.name == name), None)
+            bug_families = list(sd.get("bugFamilies") or [])
+            if not bug_families and dep_def:
+                bug_families = list(dep_def.bugFamilies)
             dep_map[name] = Dependency(
                 name=name,
-                type=sd.get("type", ""),
-                bugFamilies=list(sd.get("bugFamilies", [])),
+                type=sd.get("type", "") or (dep_def.type if dep_def else ""),
+                bugFamilies=bug_families,
             )
 
     # Build from scan results
