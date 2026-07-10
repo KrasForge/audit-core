@@ -240,7 +240,10 @@ def apply_platform_overrides(
         _PLATFORM_ALIASES,
     )
 
-    scope_platform_raw = (scope.get("platform") or "").lower().strip()
+    scope_platform_raw = (
+        (scope.get("engagement") or {}).get("platform")
+        or scope.get("platform") or ""
+    ).lower().strip()
     scope_platform = _PLATFORM_ALIASES.get(scope_platform_raw, scope_platform_raw)
 
     prep_map: dict[str, dict] = {}
