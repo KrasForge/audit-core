@@ -639,6 +639,37 @@ Backed by `restaking-scan` (`restaking-pack.md`); manual side in 4.2 accounting 
 
 ---
 
+## 22. Economic / Game-Theoretic
+
+Canonical bug class IDs: `incentive-misalignment`, `game-theoretic`
+
+Bugs where the code is correct but the incentives are wrong: a rational actor
+profits by deviating from the behaviour the protocol assumes. Not statically
+detectable — found by reasoning about incentives and by the Phase-4.5 economic /
+game-theoretic review (Gauntlet, Chaos Labs, cadCAD, TokenSPICE, Machinations),
+the Phase-6.3 incentive-to-exploit check, and the Phase-2.1.7 adversary taxonomy.
+The whole class is `❌` by nature — an incentive bug is not statically decidable.
+
+| # | Bug Class | Description | Status | Pipeline Reference |
+|---|---|---|---|---|
+| 22.1 | Incentive misalignment / rational deviation | The protocol assumes an actor does X (liquidate, report, participate, refill), but a rational actor profits by not doing it — honest behaviour is not the dominant strategy | ❌ | Model — review `4.5`; incentive check `6.3` |
+| 22.2 | Bribery / vote-buying | A briber pays less than the value extracted to buy votes, gauge weight, or an operator action — cross-ref governance (10) | ❌ | Model — review `4.5`; adversary taxonomy `2.1.7` |
+| 22.3 | Collusion / cartel | Parties the mechanism assumes are independent (validators, operators, LPs, oracle reporters, sequencers) collude to extract value, censor, or force an outcome | ❌ | Model — review `4.5`; adversary taxonomy `2.1.7` |
+| 22.4 | Bank run / first-mover exit | Under illiquidity or partial backing, the rational move is to exit first; the withdrawal queue / last-out is left insolvent | ❌ | Model — review `4.5`; Certora liveness/liquidity properties |
+| 22.5 | Reflexivity / death spiral | The protocol's own token backs or collateralizes it, so a price drop triggers liquidations / mints that drive the price further down — cross-ref oracle (4), restaking (21.5) | ❌ | Model — review `4.5` (depeg / cascade simulation) |
+| 22.6 | Sybil incentive gaming | Per-address rewards, airdrops, quadratic funding, or vote weight split across many identities to capture more than one actor should | ❌ | Model — review `4.5`; adversary taxonomy `2.1.7` |
+| 22.7 | Cost-of-corruption < profit-from-corruption | The cost to corrupt the trusted set (bribe validators / DVNs, acquire quorum, rent hash power) is less than the profit — the security budget is smaller than the value it guards | ❌ | Model — review `4.5`; adversary taxonomy `2.1.7` |
+| 22.8 | Principal-agent extraction | An operator / strategist / manager can act against the delegators or LPs whose funds they steward — cross-ref restaking (21) | ❌ | Model — review `4.5`; incentive check `6.3` |
+| 22.9 | Auction / mechanism gaming | Bid sniping, last-look, cornered or collusive auctions, Dutch-auction manipulation, MEV-auction gaming — cross-ref MEV (5) | ❌ | Model — review `4.5`; MEV review `4.12` |
+| 22.10 | Reward / fee gaming | Wash-trading for emissions, self-dealing to farm rewards, JIT liquidity capturing fees without real depth, gauge-weight / points farming | ❌ | Model — review `4.5` (emissions / rewards simulation) |
+| 22.11 | Unsustainable tokenomics (ponzi) | Rewards funded by new deposits rather than real yield; an APY that requires perpetual inflows; insufficient exit liquidity for the last cohort | ❌ | Model — review `4.5` (Machinations token sinks/sources) |
+
+### Detection Approach for Gaps
+
+**22.1–22.11 — Economic / game-theoretic:** None are statically detectable — they require reasoning about what a rational, self-interested actor does, not what the code permits. Enumerate each actor's payoff (2.1.7), model the divergence with the 4.5 tooling (Gauntlet/Chaos Labs for solvency cascades, cadCAD/TokenSPICE for custom mechanisms, Machinations for sink/source sustainability, Certora for liveness/liquidity), price the attack (6.3: profit-from-corruption vs cost-of-corruption), and reproduce on a fork. Prefer designs where honest behaviour is the dominant strategy (skin-in-the-game, slashing, commit-reveal, bonding, time-locks that outlast a bribe).
+
+---
+
 ## Impact Category ↔ Bug Class Cross-Reference
 
 One bug class can produce different impacts depending on context. This table shows the most common mappings used in Phase 7A severity prep.
