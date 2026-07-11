@@ -76,6 +76,22 @@ contract GoodSettler is IDestinationSettler {
 }
 """
 
+# Bad: the fill carries an unrelated require and a keccak, but never binds the
+# filler bytes to the resolved order (no resolve / orderId / order.* ). Those must
+# not be mistaken for order validation. (#1070)
+UNRELATED_GUARD = """
+contract Settler is IDestinationSettler {
+    function fill(bytes32 orderId, bytes calldata originData, bytes calldata fillerData)
+        external
+    {
+        require(msg.sender == tx.origin, "no contracts");
+        bytes32 h = keccak256(fillerData);
+        OrderData memory o = abi.decode(originData, (OrderData));
+        IERC20(o.settlementToken).transfer(o.recipient, o.amount);
+    }
+}
+"""
+
 # Not an intent/settlement contract at all.
 NOT_INTENT = """
 contract Token {
@@ -106,6 +122,14 @@ def test_filler_controlled_repayment_flagged():
 
 def test_good_settler_quiet():
     assert _shapes(GOOD) == set()
+
+
+def test_unrelated_require_keccak_not_order_binding():
+    # #1070: an unrelated require / keccak is not order validation; both the
+    # filler-data and repayment findings must still fire.
+    shapes = _shapes(UNRELATED_GUARD)
+    assert "unvalidated-filler-data" in shapes
+    assert "filler-controlled-repayment" in shapes
 
 
 def test_non_intent_ignored():
