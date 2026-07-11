@@ -107,6 +107,17 @@ def run_disclosure_embargo(
         ))
     embargoes.sort(key=lambda e: (-_SEV_RANK.get(e.severity, 2), e.findingId))
 
+    # Public release cannot precede the fix being deployed (except under an
+    # immediate-disclosure policy). (#1212)
+    public_release_day = (
+        max_embargo if policy == "immediate" else max(max_embargo, fix_days)
+    )
+    # publicationRights is an enum (auditor|client|mutual); map it to a real
+    # party instead of dropping the raw token into the timeline / parties. (#1212)
+    pub_party = {
+        "auditor": "auditor", "client": "vendor", "mutual": "auditor & vendor",
+    }.get(pub_rights, "auditor")
+
     # Coordinated-disclosure timeline.
     def _entry(day: int, milestone: str, party: str, note: str) -> DisclosureTimelineEntry:
         return DisclosureTimelineEntry(
@@ -123,12 +134,12 @@ def run_disclosure_embargo(
                "vendor acknowledges receipt and triages"),
         _entry(fix_days, "fix-deployed", "vendor",
                "fixes deployed and verified (Phase 9)"),
-        _entry(max_embargo, "public-release",
-               pub_rights or "auditor",
-               "embargo elapses; report may be published"),
+        _entry(public_release_day, "public-release", pub_party,
+               "embargo elapses; report may be published"
+               + (f" (publication rights: {pub_rights})" if pub_rights else "")),
     ]
 
-    parties = [p for p in (contact, "auditor", pub_rights) if p]
+    parties = [p for p in (contact, "auditor", pub_party) if p]
     parties = list(dict.fromkeys(parties))
 
     # Public-release gate.
@@ -140,11 +151,11 @@ def run_disclosure_embargo(
             "supply --report-date and --today to evaluate the public-release gate"
         )
     else:
-        public_release = rd + timedelta(days=max_embargo)
+        public_release = rd + timedelta(days=public_release_day)
         ready = td >= public_release
         rationale = (
             f"today {td.isoformat()} {'>=' if ready else '<'} public-release "
-            f"{public_release.isoformat()} (max embargo {max_embargo}d)"
+            f"{public_release.isoformat()} (release day {public_release_day}d)"
         )
 
     notes = (

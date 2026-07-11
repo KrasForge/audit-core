@@ -161,3 +161,22 @@ def test_artefact_passes_validate(tmp_path):
         if i["artefact"].endswith("disclosure.json") and i["severity"] == "error"
     ]
     assert bad == []
+
+
+def test_public_release_not_before_fix_deployed():
+    # #1212: a short embargo must not put public-release before fix-deployed.
+    terms = {"disclosure": {"policy": "coordinated", "embargoDays": 6}}
+    res = run_disclosure_embargo(_TRIAGED, terms, fix_days=30)
+    tl = {e["milestone"]: e["day"] for e in res["timeline"]}
+    assert tl["public-release"] >= tl["fix-deployed"]
+    assert tl["public-release"] == 30
+
+
+def test_publication_rights_enum_mapped_to_party():
+    # #1212: publicationRights (auditor|client|mutual) is an enum, not a party.
+    terms = {"disclosure": {"publicationRights": "mutual",
+                            "securityContact": "sec@vendor.io"}}
+    res = run_disclosure_embargo(_TRIAGED, terms)
+    assert "mutual" not in res["parties"]
+    pr = next(t for t in res["timeline"] if t["milestone"] == "public-release")
+    assert pr["party"] == "auditor & vendor"
