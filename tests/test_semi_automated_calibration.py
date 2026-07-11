@@ -659,6 +659,91 @@ class TestCheckCalibrationMistakes:
         check_calibration_mistakes([], [], [])  # should not crash
 
 
+# ── #1273  threat model informs calibration ──────────────────────────────
+
+class TestThreatModelInformsCalibration:
+    """calibration must READ the threaded p2 threat model, not just load it
+    (#1273). A finding that crosses a high-risk trust boundary or violates an
+    unenforced environment assumption gets a calibration warning naming it;
+    without the threat model no such warning is emitted."""
+
+    THREAT_MODEL = {
+        "environmentAssumptions": [
+            {
+                "assumption": "Oracle price freshness is validated before use",
+                "enforcedInCode": False,
+                "breakageConsequence": "Stale oracle price enables unfair liquidation",
+            },
+        ],
+        "trustBoundaries": [
+            {
+                "name": "Protocol ↔ oracle",
+                "crossingData": "Oracle provides external price data",
+                "riskLevel": "high",
+            },
+        ],
+    }
+
+    ORACLE_FINDING = {
+        "id": "F-1",
+        "classification": "oracle-abuse",
+        "title": "Stale oracle price used in liquidation",
+        "rootCause": "getPrice lacks a staleness check",
+        "impact": "users liquidated unfairly",
+    }
+
+    def _prep(self, fid="F-1"):
+        return [{"findingId": fid, "accessLevel": "permissionless",
+                 "confidenceScore": {"autoConfidence": "high"},
+                 "platformRubric": {"platform": "code4rena"}}]
+
+    def test_boundary_crossing_adds_warning(self):
+        cf = SeverityCalibrationFinding(findingId="F-1", severitySuggestion="Medium")
+        check_calibration_mistakes(
+            [cf], [self.ORACLE_FINDING], self._prep(), self.THREAT_MODEL,
+        )
+        threat_warnings = [w for w in cf.calibrationWarnings if w.startswith("Threat model:")]
+        assert threat_warnings
+        assert "trust boundary" in threat_warnings[0]
+        assert "assumption" in threat_warnings[0]
+
+    def test_no_warning_without_threat_model(self):
+        cf = SeverityCalibrationFinding(findingId="F-1", severitySuggestion="Medium")
+        check_calibration_mistakes([cf], [self.ORACLE_FINDING], self._prep(), {})
+        assert not any(w.startswith("Threat model:") for w in cf.calibrationWarnings)
+
+    def test_unrelated_finding_no_warning(self):
+        unrelated = {
+            "id": "F-2", "classification": "misconfiguration",
+            "title": "Missing zero-address check", "rootCause": "no validation",
+            "impact": "constructor bricked",
+        }
+        cf = SeverityCalibrationFinding(findingId="F-2", severitySuggestion="Medium")
+        check_calibration_mistakes([cf], [unrelated], self._prep("F-2"), self.THREAT_MODEL)
+        assert not any(w.startswith("Threat model:") for w in cf.calibrationWarnings)
+
+    def test_orchestrator_threads_threat_model(self, tmp_path: Path):
+        # End-to-end: the loaded-but-unused threat_model is now actually read.
+        prep = {"findings": [{
+            "findingId": "F-1",
+            "title": "Stale oracle price used in liquidation",
+            "accessLevel": "permissionless",
+            "platformRubric": {"suggestedSeverity": "Medium", "platform": "code4rena"},
+            "confidenceScore": {"autoConfidence": "high"},
+        }]}
+        validated = {"findings": [self.ORACLE_FINDING]}
+        with_tm = run_semi_automated_calibration(
+            tmp_path, prep, validated, self.THREAT_MODEL, {"platform": "code4rena"},
+        )
+        without_tm = run_semi_automated_calibration(
+            tmp_path, prep, validated, {}, {"platform": "code4rena"},
+        )
+        assert any(w.startswith("Threat model:")
+                   for w in with_tm.findings[0].calibrationWarnings)
+        assert not any(w.startswith("Threat model:")
+                       for w in without_tm.findings[0].calibrationWarnings)
+
+
 # ── Orchestrator ─────────────────────────────────────────────────────────
 
 class TestRunSemiAutomatedCalibration:
