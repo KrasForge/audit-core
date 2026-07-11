@@ -26,6 +26,10 @@ from audit_core.models import (
     ExistingSuiteResults,
     SuitePrep,
 )
+from audit_core.phases.p1_fingerprinting.forge_coverage import (
+    parse_forge_coverage,
+    records_to_test_coverage,
+)
 from audit_core.runner import log, run, save_raw, which
 
 PHASE = "5A"
@@ -234,6 +238,97 @@ def parse_cargo_test_output(raw: str) -> ExistingSuiteResults:
     return results
 
 
+# ── 5A.1  Coverage collection (feeds the 5B coverage-gap aggregation) ─────
+
+# Istanbul / solidity-coverage (`hardhat coverage`) summary row, e.g.
+#   " contracts/Vault.sol |  85.71 |  66.67 |  50.00 |  85.71 |  42,43 |"
+# columns: File | % Stmts | % Branch | % Funcs | % Lines | Uncovered Lines.
+# Separator/header rows never match — their metric cells carry no digits.
+_ISTANBUL_ROW = re.compile(
+    r"^\s*([^|]+?)\s*\|"
+    r"\s*([\d.]+)\s*\|"   # % statements
+    r"\s*([\d.]+)\s*\|"   # % branches
+    r"\s*([\d.]+)\s*\|"   # % functions
+    r"\s*([\d.]+)\s*\|",  # % lines
+    re.MULTILINE,
+)
+
+
+def parse_hardhat_coverage(raw: str) -> dict:
+    """Reduce ``hardhat coverage`` (solidity-coverage) table output to a summary.
+
+    Returns overall line/statement/branch/function percentages (from the
+    ``All files`` row) plus the per-file paths at 0% line coverage under
+    ``zeroCoverage``.  Empty dict when the table cannot be parsed.
+    """
+    overall: dict = {}
+    zero_cov: list[str] = []
+    for m in _ISTANBUL_ROW.finditer(raw):
+        name = m.group(1).strip()
+        stmt, branch, func, line = (float(m.group(i)) for i in (2, 3, 4, 5))
+        if name.lower().startswith("all files"):
+            overall = {
+                "line": line, "statement": stmt,
+                "branch": branch, "function": func,
+            }
+        elif name.endswith(".sol") and line == 0.0:
+            zero_cov.append(name)
+    if not overall and not zero_cov:
+        return {}
+    overall["zeroCoverage"] = zero_cov
+    return overall
+
+
+def _collect_coverage(
+    repo: Path,
+    framework: str,
+    *,
+    output_dir: Path | None = None,
+) -> dict:
+    """5A.1 — run the framework's coverage tool, reduce it to a summary dict.
+
+    doc 5A.1 mandates a coverage report whose zero-coverage entries feed the 5B
+    coverage-gap aggregation; without this ``ExistingSuiteResults.coverage``
+    stayed ``{}`` and that feed was always empty. Foundry uses
+    ``forge coverage --report summary`` and Hardhat ``npx hardhat coverage``.
+
+    Gated on tool availability: when the coverage tool (or a supported
+    framework) is unavailable this degrades to a flagged, empty dict
+    (``{"collected": False}``) carrying no numeric coverage — so 5B can tell
+    "no data" from a genuine 0% — and never crashes. (#1122)
+    """
+    if framework == "foundry" and which("forge"):
+        cmd = ["forge", "coverage", "--report", "summary"]
+        _log(f"running: {' '.join(cmd)}")
+        result = run(cmd, cwd=repo)
+        combined = (result.stdout or "") + "\n" + (result.stderr or "")
+        save_raw(output_dir, "forge-coverage", combined)
+        cov = records_to_test_coverage(parse_forge_coverage(result.stdout or ""))[0]
+        return {
+            "tool": "forge coverage",
+            "collected": True,
+            "line": cov.linePercent,
+            "statement": cov.statementPercent,
+            "branch": cov.branchPercent,
+            "function": cov.functionPercent,
+            "zeroCoverage": cov.zeroCoverage,
+            "lowBranchCoverage": cov.lowBranchCoverage,
+        }
+
+    if framework == "hardhat" and which("npx"):
+        cmd = ["npx", "hardhat", "coverage"]
+        _log(f"running: {' '.join(cmd)}")
+        result = run(cmd, cwd=repo)
+        combined = (result.stdout or "") + "\n" + (result.stderr or "")
+        save_raw(output_dir, "hardhat-coverage", combined)
+        summary = parse_hardhat_coverage(combined)
+        summary.update({"tool": "hardhat coverage", "collected": True})
+        return summary
+
+    _log(f"coverage tool unavailable for framework {framework or '(none)'}")
+    return {"tool": f"{framework or 'unknown'} coverage", "collected": False}
+
+
 def run_existing_test_suite(
     repo: Path,
     scope: dict,
@@ -241,47 +336,60 @@ def run_existing_test_suite(
     output_dir: Path | None = None,
     skip_tools: bool = False,
 ) -> ExistingSuiteResults:
-    """5A.1 — Run the project's own test suite, return structured results."""
+    """5A.1 — Run the project's own test suite, return structured results.
+
+    After the suite runs, the framework's coverage tool is invoked and the
+    reduced report attached to ``results.coverage`` (doc 5A.1) — its
+    zero-coverage entries feed the 5B coverage-gap aggregation. Coverage
+    collection gates on tool availability and degrades to a flagged, empty
+    dict when unavailable. (#1122)
+    """
     framework = _detect_framework(repo, scope)
     _log(f"detected framework: {framework or '(none)'}")
 
     if skip_tools or not framework:
         return ExistingSuiteResults(framework=framework)
 
+    results: ExistingSuiteResults | None = None
     if framework == "foundry" and which("forge"):
         cmd = ["forge", "test", "--json"]
         _log(f"running: {' '.join(cmd)}")
         result = run(cmd, cwd=repo)
         combined = (result.stdout or "") + "\n" + (result.stderr or "")
         save_raw(output_dir, "forge-test", combined)
-        return parse_forge_test_json(result.stdout or "")
+        results = parse_forge_test_json(result.stdout or "")
 
-    if framework == "hardhat" and which("npx"):
+    elif framework == "hardhat" and which("npx"):
         cmd = ["npx", "hardhat", "test", "--reporter", "json"]
         _log(f"running: {' '.join(cmd)}")
         result = run(cmd, cwd=repo)
         combined = (result.stdout or "") + "\n" + (result.stderr or "")
         save_raw(output_dir, "hardhat-test", combined)
-        return parse_hardhat_test_json(result.stdout or "")
+        results = parse_hardhat_test_json(result.stdout or "")
 
-    if framework == "ape" and which("ape"):
+    elif framework == "ape" and which("ape"):
         cmd = ["ape", "test", "-q"]
         _log(f"running: {' '.join(cmd)}")
         result = run(cmd, cwd=repo)
         combined = (result.stdout or "") + "\n" + (result.stderr or "")
         save_raw(output_dir, "ape-test", combined)
-        return parse_ape_test_json(combined)
+        results = parse_ape_test_json(combined)
 
-    if framework in ("soroban", "cargo") and which("cargo"):
+    elif framework in ("soroban", "cargo") and which("cargo"):
         cmd = ["cargo", "test", "--all", "--", "--test-output", "immediate"]
         _log(f"running: {' '.join(cmd)}")
         result = run(cmd, cwd=repo, timeout=300)
         combined = (result.stdout or "") + "\n" + (result.stderr or "")
         save_raw(output_dir, "cargo-test", combined)
-        return parse_cargo_test_output(combined)
+        results = parse_cargo_test_output(combined)
 
-    _log(f"framework {framework} detected but tool not on PATH")
-    return ExistingSuiteResults(framework=framework)
+    if results is None:
+        _log(f"framework {framework} detected but tool not on PATH")
+        return ExistingSuiteResults(framework=framework)
+
+    # Coverage report (doc 5A.1): zero-coverage entries feed 5B's gap agg.
+    results.coverage = _collect_coverage(repo, framework, output_dir=output_dir)
+    return results
 
 
 # ── 5A.2  Automated Invariant Discovery ─────────────────────────────────
