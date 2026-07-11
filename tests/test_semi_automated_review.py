@@ -857,6 +857,159 @@ contract V {
     assert "attackChecklist" in parsed
 
 
+# ── #1274: workspace consumes value-flow / target-profile / actors ──────────
+#
+# Regression lock-in: the p4B workspace loaded value-flow, target-profile, and
+# actors but every sink ignored them, so MEV/custody and off-chain-actor context
+# never reached the workspace. These tests pin the consumption and the clean
+# degrade when the inputs are absent.
+
+
+def test_map_offchain_actors_folds_in_actors_json(tmp_path: Path) -> None:
+    """Declared control-plane actors populate the off-chain-actor map even when
+    the source scan finds nothing (#1274)."""
+    actors = {
+        "actors": [
+            {"name": "keeper", "trustLevel": "assumed-honest", "powers": ["harvest"]},
+            {"name": "priceOracle", "trustLevel": "trusted-for-liveness"},
+            {"name": "relayer", "trustLevel": "untrusted"},
+            {"name": "Vault", "trustLevel": "n/a"},  # no off-chain role → skipped
+        ],
+    }
+    entries = map_offchain_actors(tmp_path, actors=actors)  # empty repo
+    by_role = {e.role: e for e in entries}
+    assert {"keeper", "oracle-updater", "relayer"} <= set(by_role)
+    # An on-chain-only contract is not misclassified as an off-chain actor.
+    assert "oracle-updater" in by_role  # priceOracle → oracle-updater
+    assert all(not e.pattern.startswith("Vault ") for e in entries)
+    # Artifact provenance + a trust assumption are carried.
+    assert by_role["keeper"].file == "actors.json"
+    assert by_role["keeper"].trustAssumption == _DEFAULT_TRUST["keeper"]
+    assert "assumed-honest" in by_role["keeper"].pattern
+
+
+def test_map_offchain_actors_absent_actors_clean_default(tmp_path: Path) -> None:
+    """No actors.json → source-scan-only behaviour, unchanged (#1274)."""
+    assert map_offchain_actors(tmp_path) == []
+    assert map_offchain_actors(tmp_path, actors=None) == []
+    assert map_offchain_actors(tmp_path, actors={"actors": []}) == []
+
+
+def test_map_offchain_actors_source_and_actors_combined(tmp_path: Path) -> None:
+    """Actors-derived entries are additive to the source scan (#1274)."""
+    _write(tmp_path / "src" / "Keeper.sol",
+           "contract Keeper { function harvest() external { /* keeper */ } }")
+    entries = map_offchain_actors(
+        tmp_path, actors={"actors": [{"name": "relayer", "trustLevel": "untrusted"}]})
+    sources = {e.file for e in entries}
+    assert "actors.json" in sources                    # from actors.json
+    assert any(f.endswith(".sol") for f in sources)    # from source scan
+
+
+def test_attack_checklist_target_profile_priority() -> None:
+    """target-profile priorityObjectives force-mark + annotate objectives (#1274)."""
+    # A reentrancy cluster would leave objective 8 (upgradeability) irrelevant …
+    checklist = generate_attack_checklist(
+        attack_surface={"topRiskContracts": [{"name": "Vault"}]},
+        threat_model={"riskClusters": [{"name": "reentrancy", "contracts": ["Vault"]}]},
+        target_profile={"priorityObjectives": ["8", "12"]},
+    )
+    by_obj = {c.objective: c for c in checklist}
+    # … but the target-profile prioritises it → relevant + annotated.
+    assert by_obj[8].relevant and by_obj[8].notes == "target-profile priority objective"
+    assert by_obj[12].relevant and by_obj[12].notes == "target-profile priority objective"
+    # A non-priority, non-threat objective keeps its computed (irrelevant) state.
+    assert by_obj[9].notes == "" and not by_obj[9].relevant
+
+
+def test_attack_checklist_absent_target_profile_clean_default() -> None:
+    """No target-profile → notes empty, relevance unchanged (#1274)."""
+    checklist = generate_attack_checklist(
+        attack_surface={"topRiskContracts": [{"name": "Vault"}]},
+    )
+    assert all(c.notes == "" for c in checklist)
+    assert all(c.relevant for c in checklist)  # no context → all relevant
+
+
+def test_cross_contract_accounting_consumes_value_flow_custody(tmp_path: Path) -> None:
+    """value-flow custody/fee points cross-reference onto flows (#1274)."""
+    _write(tmp_path / "src" / "Router.sol",
+           "contract Router { function swap(uint256 a) external {"
+           " IPool(pool).deposit(a);"
+           " IERC20(t).transferFrom(msg.sender,address(this),a);} }")
+    _write(tmp_path / "src" / "Pool.sol",
+           "contract Pool { function deposit(uint256 a) external {"
+           " IERC20(t).transfer(vault,a);} }")
+    ga = {"crossContractChains": [{"path": ["Router.swap", "Pool.deposit"],
+          "contractsCrossed": ["Router", "Pool"], "boundaryCount": 2,
+          "hasCallback": False}]}
+    report = analyze_cross_contract_accounting(
+        tmp_path, graph_analysis=ga,
+        value_flow={"valueCustody": {"direct": ["src/Pool.sol"]},
+                    "feeExtractionPoints": ["src/Router.sol: feeBps"]})
+    assert any("value-flow custody/fee point" in r and "Pool" in r
+               for r in report.feePropagationRisks)
+    # A flagged flow is escalated off the "low" floor.
+    assert report.flows[0].risk in ("medium", "high")
+
+
+def test_cross_contract_accounting_absent_value_flow_clean(tmp_path: Path) -> None:
+    """No value-flow → no custody cross-reference risks (#1274)."""
+    _write(tmp_path / "src" / "Router.sol",
+           "contract Router { function swap(uint256 a) external {"
+           " IPool(pool).deposit(a); IERC20(t).transfer(to,a);} }")
+    ga = {"crossContractChains": [{"path": ["Router.swap", "Pool.deposit"],
+          "contractsCrossed": ["Router", "Pool"], "boundaryCount": 2,
+          "hasCallback": False}]}
+    report = analyze_cross_contract_accounting(tmp_path, graph_analysis=ga)
+    assert not any("value-flow custody" in r for r in report.feePropagationRisks)
+
+
+def test_review_workspace_consumes_valueflow_targetprofile_actors(tmp_path: Path) -> None:
+    """Lock-in (#1274): value-flow / target-profile / actors threaded through the
+    orchestrator actually reach the workspace output; absent → clean defaults."""
+    _write(tmp_path / "src" / "Router.sol",
+           "contract Router { function swap(uint256 a) external {"
+           " IPool(pool).deposit(a);"
+           " IERC20(t).transferFrom(msg.sender,address(this),a);} }")
+    _write(tmp_path / "src" / "Pool.sol",
+           "contract Pool { function deposit(uint256 a) external {"
+           " IERC20(t).transfer(vault,a);} }")
+    ga = {"crossContractChains": [{"path": ["Router.swap", "Pool.deposit"],
+          "contractsCrossed": ["Router", "Pool"], "boundaryCount": 2,
+          "hasCallback": False}]}
+
+    ws = run_semi_automated_review(
+        tmp_path,
+        attack_surface={"topRiskContracts": [{"name": "Router"}]},
+        graph_analysis=ga,
+        actors={"actors": [{"name": "keeper", "trustLevel": "assumed-honest"}]},
+        value_flow={"valueCustody": {"direct": ["src/Pool.sol"]}},
+        target_profile={"priorityObjectives": ["8"]},
+        skip_tools=True,
+    )
+    # actors.json off-chain actor reached the off-chain-actor map.
+    assert any(a.file == "actors.json" and a.role == "keeper" for a in ws.offChainActors)
+    # target-profile priority annotated the attack checklist.
+    assert any(c.objective == 8 and c.notes == "target-profile priority objective"
+               for c in ws.attackChecklist)
+    # value-flow custody surfaced on the cross-contract accounting review.
+    assert any("value-flow custody/fee point" in r
+               for r in ws.crossContractAccounting.feePropagationRisks)
+
+    # Absent inputs → none of that context, clean defaults preserved.
+    ws0 = run_semi_automated_review(
+        tmp_path,
+        attack_surface={"topRiskContracts": [{"name": "Router"}]},
+        graph_analysis=ga,
+        skip_tools=True,
+    )
+    assert not any(a.file == "actors.json" for a in ws0.offChainActors)
+    assert all(c.notes == "" for c in ws0.attackChecklist)
+    assert not any("value-flow custody" in r
+                   for r in ws0.crossContractAccounting.feePropagationRisks)
+
+
 # ── Soroban / Rust tests ───────────────────────────────────────────────────
 
 from audit_core.phases.p4_manual_review.semi_automated_review import (  # noqa: E402
