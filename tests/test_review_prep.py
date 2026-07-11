@@ -207,6 +207,43 @@ contract Multi {
     assert by_func.get("withdraw") == "native-transfer"
 
 
+def test_scan_transfer_matches_external_and_internal_mint_burn(tmp_path: Path) -> None:
+    # #1101: mint/burn detection required the ``_mint``/``_burn`` underscore, so
+    # external value-creation calls (``IToken(a).mint(...)``) and Soroban-style
+    # one-line ``token.burn(...)`` sites were dropped. The pattern now also
+    # matches the bare ``.mint(``/``.burn(`` method-call form, while keeping the
+    # underscore form and not over-matching definitions or plain identifiers.
+    _write(tmp_path / "src" / "Minter.sol", """
+contract Minter {
+    function issue() external {
+        IToken(vault).mint(msg.sender, amount);
+        token.burn(from, amount);
+    }
+    function internalOps() external {
+        _mint(msg.sender, amount);
+        _burn(from, amount);
+    }
+    function mint(address to, uint256 amt) internal {
+        mintedTotal = mintedTotal + amt;
+    }
+}
+""")
+    sites = _scan_transfer_py(tmp_path, [tmp_path / "src"])
+    mint_snips = [s.snippet for s in sites if s.transferType == "mint"]
+    burn_snips = [s.snippet for s in sites if s.transferType == "burn"]
+
+    # Soroban-style / external (non-underscore) sites are now mapped …
+    assert any(s.startswith("IToken(vault).mint(") for s in mint_snips)
+    assert any(s.startswith("token.burn(") for s in burn_snips)
+    # … the existing internal ``_mint``/``_burn`` sites still match …
+    assert any(s.startswith("_mint(") for s in mint_snips)
+    assert any(s.startswith("_burn(") for s in burn_snips)
+    # … and exactly those two each: the ``function mint(...)`` definition and the
+    # ``mintedTotal`` identifier are not falsely matched.
+    assert len(mint_snips) == 2
+    assert len(burn_snips) == 2
+
+
 # ── 4A.2 auth surface ────────────────────────────────────────────────────
 
 

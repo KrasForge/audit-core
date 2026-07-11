@@ -68,9 +68,16 @@ _TRANSFER_PATTERNS: list[tuple[str, str]] = [
     (r"\bsafeTransferFrom\s*\(", "ERC20-safeTransferFrom"),
     (r"\.safeTransfer\s*\(", "ERC20-safeTransfer"),
     (r"\.transfer\s*\(\s*[^)]+,\s*[^)]+\)", "ERC20-transfer"),
-    (r"\b_mint\s*\(", "mint"),
+    # mint/burn: match the internal underscore form (``_mint``/``_burn``) *and*
+    # the bare method-call form (``.mint(``/``.burn(``). External value-creation
+    # calls such as ``IToken(a).mint(...)`` and the Soroban-style one-line
+    # ``token.burn(...)`` omit the underscore, so requiring ``\b_`` silently
+    # dropped every external/one-line mint & burn site. The leading dot keeps the
+    # non-underscore branch scoped to call-sites, so ``function mint(`` definitions
+    # and bare identifiers like ``mintedTotal`` are not falsely matched. (#1101)
+    (r"\b_mint\s*\(|\.mint\s*\(", "mint"),
     (r"\b_safeMint\s*\(", "safe-mint"),
-    (r"\b_burn\s*\(", "burn"),
+    (r"\b_burn\s*\(|\.burn\s*\(", "burn"),
 ]
 
 # Soroban/Rust transfer patterns
