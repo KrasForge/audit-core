@@ -302,12 +302,22 @@ class TestPrefillFindingTemplates:
         assert prefill_finding_templates([], []) == []
 
     def test_attack_scenario_fallback(self):
-        # Real TriagedFinding field is `conditions` (not `preconditions`,
-        # which only exists on ValidatedFinding).
+        # `conditions` (str) is the secondary carrier when assumptions is empty.
         findings = [{"findingId": "F-1", "title": "Bug", "conditions": "need stale oracle"}]
         mappings = [FindingIdMapping(findingId="F-1", assignedId="M-01", severity="Medium")]
         result = prefill_finding_templates(findings, mappings)
         assert result[0].attackScenario == "need stale oracle"
+
+    def test_attack_scenario_from_assumptions(self):
+        # #1272: 7C.1 carries the scenario/precondition content in `assumptions`
+        # (a list) — the primary carrier, ahead of `conditions`.
+        findings = [{"findingId": "F-1", "title": "Bug",
+                     "assumptions": ["oracle stale > 1h", "no circuit breaker"],
+                     "conditions": ""}]
+        mappings = [FindingIdMapping(findingId="F-1", assignedId="M-01", severity="Medium")]
+        result = prefill_finding_templates(findings, mappings)
+        assert "oracle stale" in result[0].attackScenario
+        assert "circuit breaker" in result[0].attackScenario
 
     def test_poc_dict_extracts_file(self):
         # TriagedFinding.poc is a TriagedPoCInfo dict {file,command,expectedOutput};

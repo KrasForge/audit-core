@@ -207,6 +207,15 @@ def prefill_finding_templates(
         poc = f.get("poc")
         poc_file = poc.get("file", "") if isinstance(poc, dict) else (poc or "")
 
+        # 7C.1 carries the scenario/precondition content in `assumptions` (a
+        # list); `conditions` (str) is a secondary carrier. Neither
+        # `attackScenario` nor `preconditions` exists on TriagedFinding.
+        assumptions = f.get("assumptions")
+        assumptions_text = (
+            "; ".join(str(a) for a in assumptions if a)
+            if isinstance(assumptions, list) else ""
+        )
+
         results.append(PreFilledFinding(
             assignedId=assigned_id,
             title=f.get("title", ""),
@@ -214,10 +223,10 @@ def prefill_finding_templates(
             confidence=confidence,
             affectedCode=f.get("affectedCode") or poc_file,
             rootCause=f.get("rootCause", ""),
-            # Real TriagedFinding field is `conditions`; `preconditions` only
-            # exists on ValidatedFinding. Keep attackScenario as a defensive
-            # first-choice for already-drafted inputs.
-            attackScenario=f.get("attackScenario") or f.get("conditions") or "",
+            attackScenario=(
+                f.get("attackScenario") or assumptions_text
+                or f.get("conditions") or ""
+            ),
             impact=f.get("impact", ""),
             poc=poc_file,
             # recommendation has no upstream source on TriagedFinding or
