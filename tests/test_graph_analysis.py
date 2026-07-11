@@ -509,6 +509,48 @@ def test_cross_contract_paths_bounded_on_dense_graph():
     assert isinstance(results, list)  # terminated (did not hang)
 
 
+def test_build_adjacency_dedups_edges():
+    # #938: duplicate (src, tgt) edges collapse (no double-counted fan-out).
+    adj = build_adjacency([("a", "b"), ("a", "b"), ("a", "c")])
+    assert adj["a"] == ["b", "c"]
+
+
+def test_mermaid_compact_and_labeled_edges():
+    # #940: compact `A-->B` and labeled `A -- t --> B` edges parse.
+    assert ("A", "B") in parse_mermaid_flowchart("A-->B")
+    assert ("A", "B") in parse_mermaid_flowchart("A -- text --> B")
+    assert ("A", "B") in parse_mermaid_flowchart("A --> B")
+
+
+def test_longest_path_dag_condenses_cycles():
+    # #936: with a cycle present the critical-path depth comes from the SCC
+    # condensation, not BFS shortest-depth (which was 0 for a cyclic graph).
+    adj = {"0": ["1", "2"], "1": ["0"], "2": ["3"], "3": []}
+    assert longest_path_dag(adj) >= 2
+
+
+def test_fan_in_callers_are_direct_predecessors():
+    # #939: callers = direct predecessors, so the list length matches fanIn (the
+    # old reachability-based population diverged).
+    from audit_core.models import CallGraphFacts, FanMetric, InheritanceGraphFacts
+    from audit_core.phases.p1_fingerprinting.graph_analysis import (
+        _FAN_IN_THRESHOLD,
+    )
+    tgt = "V.f"
+    callers = [f"C.g{i}" for i in range(_FAN_IN_THRESHOLD + 1)]
+    edges = [(c, tgt) for c in callers]
+    cf = CallGraphFacts(
+        fanMetrics=[FanMetric(function=tgt, fanIn=len(callers))]
+    )
+    xr = cross_reference(
+        cf, InheritanceGraphFacts(), {}, {}, {}, {}, set(), call_edges=edges,
+    )
+    unp = [u for u in xr.unprotectedHighFanIn if u.function == tgt]
+    assert unp
+    assert sorted(unp[0].callers) == sorted(callers)
+    assert len(unp[0].callers) == unp[0].fanIn
+
+
 # ── TestBfsReachable ──────────────────────────────────────────────────────
 
 
