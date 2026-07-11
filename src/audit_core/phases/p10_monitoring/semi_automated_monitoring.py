@@ -10,6 +10,12 @@ operator can deploy, written under ``<output_dir>/scaffolds/``:
   10B.5 — Re-audit CI workflow        (GitHub Action running diff-aware-audit)
 
 → writes scaffold files + folds ``MonitorScaffold`` records into monitoring.json
+
+Tier boundary: 10B *generates artefacts* only. Alert triage, on-call ownership
+(``monitoringPlan.owner``), and the bounty submission-triage log
+(``bugBounty.submissionsTriaged``) are auditor-judgment fields owned by 10C
+(:mod:`manual_monitoring`), not this module — the ``10. monitoring.md`` tier
+table previously mis-attributed them here. (#1252)
 """
 
 from __future__ import annotations
