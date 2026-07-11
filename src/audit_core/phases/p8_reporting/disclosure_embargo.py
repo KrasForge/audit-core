@@ -25,15 +25,24 @@ from audit_core.models import (
 PHASE = "disclosure"
 
 # Default embargo window (days) per severity, used when the engagement terms
-# don't specify one.
+# don't specify one. Per doc 8.6 §6.3 the window SHORTENS with severity: a
+# live-funds Critical discloses in hours-to-days (every hour public risk
+# grows), High ~30d, Medium the standard ~60–90d industry window, Low rides
+# the next release. Informational is non-sensitive → no embargo.
 _DEFAULT_EMBARGO = {
-    "critical": 90, "high": 90, "medium": 60, "low": 30, "info": 0,
+    "critical": 3, "high": 30, "medium": 75, "low": 90, "informational": 0,
 }
-_SEV_RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
+_SEV_RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1, "informational": 0}
+
+# "info" is a common spelling of the canonical "informational" severity
+# (p7 `_VALID_SEVERITIES`); normalise so it reaches the 0-day / rank-0 tier
+# instead of falling through to the "medium" default.
+_SEV_ALIASES = {"info": "informational"}
 
 
 def _norm_sev(sev: str) -> str:
     s = (sev or "").strip().lower()
+    s = _SEV_ALIASES.get(s, s)
     return s if s in _DEFAULT_EMBARGO else "medium"
 
 
@@ -45,12 +54,19 @@ def _parse_date(value: str) -> date | None:
 
 
 def _embargo_days(sev: str, terms_embargo: int) -> int:
-    """Embargo window for *sev*. When the terms set a base window, scale it by
-    severity; otherwise use the built-in defaults."""
+    """Embargo window (days) for *sev*.
+
+    Per doc 8.6 §6.3 the embargo shortens with severity. When the engagement
+    terms set a base window, treat it as the ceiling (the longest / Low tier)
+    and scale the per-severity schedule proportionally, so Critical stays
+    expedited and no finding is held longer than the agreed window; otherwise
+    use the built-in defaults.
+    """
+    base = _DEFAULT_EMBARGO[sev]
     if terms_embargo > 0:
-        scale = {"critical": 1.0, "high": 1.0, "medium": 2 / 3, "low": 1 / 3, "info": 0.0}
-        return int(round(terms_embargo * scale.get(sev, 2 / 3)))
-    return _DEFAULT_EMBARGO[sev]
+        ceil = _DEFAULT_EMBARGO["low"] or 1  # Low = longest default tier.
+        return int(round(base * terms_embargo / ceil))
+    return base
 
 
 def run_disclosure_embargo(
