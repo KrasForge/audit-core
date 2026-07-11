@@ -238,6 +238,36 @@ class Invariant:
     description: str = ""
 
 
+def _is_machine_checked(inv: Invariant) -> bool:
+    """True when *inv* compiles to a real assertion rather than a stub. (#1308)
+
+    An invariant is machine-checked exactly when it carries a formal Solidity
+    ``expression`` — that is the body :func:`_invariant_function` turns into an
+    ``assertTrue`` over ``target``. Prose-only invariants (no expression) become
+    non-asserting ``// TODO`` stubs and are descriptive-only.
+    """
+    return bool(inv.expression.strip())
+
+
+def invariant_coverage(invariants: list[Invariant]) -> dict:
+    """Machine-checked vs descriptive-only breakdown for reporting. (#1308)
+
+    Feeds p6/p8 and the coverage dashboard (#1296): ``machineChecked`` invariants
+    are actually asserted under the fuzzer; ``descriptiveOnly`` ones remain prose
+    stubs an auditor still has to encode.
+    """
+    checked = [inv.id for inv in invariants if _is_machine_checked(inv)]
+    descriptive = [inv.id for inv in invariants if not _is_machine_checked(inv)]
+    total = len(invariants)
+    return {
+        "total": total,
+        "machineCheckedCount": len(checked),
+        "descriptiveOnlyCount": len(descriptive),
+        "machineChecked": checked,
+        "descriptiveOnly": descriptive,
+    }
+
+
 def _ident(name: str) -> str:
     """Sanitise an invariant id into a valid Solidity identifier suffix."""
     ident = re.sub(r"\W", "_", name).strip("_")
@@ -432,12 +462,18 @@ def write_harness(
         generate_handler(target_contract, import_path, entry_points))
     (repo / _SUITE_REL).write_text(
         generate_invariants(target_contract, import_path, invariants, entry_points))
+    coverage = invariant_coverage(invariants)
     return {
         "contract": target_contract,
         "functions": [
             ep.name for ep in entry_points if ep.mutability not in ("view", "pure")
         ],
         "invariants": [inv.id for inv in invariants],
+        # Which invariants are actually asserted under the fuzzer vs prose-only
+        # stubs, so p6/p8 and the coverage dashboard can report it. (#1308)
+        "machineChecked": coverage["machineChecked"],
+        "descriptiveOnly": coverage["descriptiveOnly"],
+        "invariantCoverage": coverage,
         "generatedFiles": [_HANDLER_REL, _SUITE_REL],
         "scaffoldPath": _SUITE_REL,
         "status": "generated",
@@ -454,6 +490,10 @@ def fold_into_test_workspace(existing: dict | None, manifest: dict) -> dict:
         "contract": manifest["contract"],
         "functions": manifest["functions"],
         "invariants": manifest["invariants"],
+        # Carry the machine-checked / descriptive-only split into the workspace
+        # artefact so downstream phases can report verification coverage. (#1308)
+        "machineChecked": manifest.get("machineChecked", []),
+        "descriptiveOnly": manifest.get("descriptiveOnly", []),
         "scaffoldPath": manifest["scaffoldPath"],
         "status": "generated",
     })
@@ -556,6 +596,16 @@ def invariants_from_artefacts(data: dict) -> list[Invariant]:
                          or entry.get("property") or f"{cat}_{i}")
                 expr = (entry.get("expression") or entry.get("solidity")
                         or entry.get("check") or "")
+                # The Solidity suite can only assert a Solidity-surface
+                # expression. p2's first-class ``expression`` carries an
+                # ``expressionLang`` (default solidity); a Scribble/CVL expression
+                # is not compilable here, so ignore it (the reviewer stub stands,
+                # and the Scribble/Certora generators consume those bindings). A
+                # bare ``solidity``/``check`` key with no lang is assumed Solidity.
+                # (#1308)
+                lang = str(entry.get("expressionLang") or "solidity").lower()
+                if entry.get("expression") and lang not in ("solidity", ""):
+                    expr = ""
                 desc = (entry.get("description") or entry.get("property")
                         or entry.get("statement") or "")
                 # p2's InvariantEntry has no expression/solidity/check field: the

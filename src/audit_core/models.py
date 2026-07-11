@@ -1894,6 +1894,18 @@ class InvariantEntry:
     related: list[str] = field(default_factory=list)
     confidence: str = ""  # e.g. high | medium | low (LLM-derived); "" = deterministic
     source: str = ""  # provenance, e.g. "llm"; "" = deterministic extraction
+    # A formal, machine-checkable boolean expression over the deployed ``target``
+    # (e.g. ``target.totalAssets() >= target.totalDebt()``), populated at p2 and
+    # auditor-editable, that p5 compiles into a real ``assert``/``invariant`` body
+    # instead of a non-asserting ``// TODO`` stub. Empty when only prose is
+    # available (the auditor fills it in). Carrying this field first-class — rather
+    # than relying on a description that happens to be checkable (#1254) — is what
+    # lets p6/p8/coverage report machine-checked vs descriptive-only. (#1308)
+    expression: str = ""
+    # The surface syntax of ``expression``: ``solidity`` (default, asserted
+    # directly and rewritten by the Certora/Scribble generators), ``scribble`` or
+    # ``cvl``. Trailing/optional so existing artefacts stay valid. (#1308)
+    expressionLang: str = "solidity"
 
 
 @dataclass

@@ -25,6 +25,7 @@ from audit_core.phases.p2_threat_modeling.spec_reconstruction import (
     _extract_soroban_invariants,
     _match_flow_specs,
     _match_soroban_flow_specs,
+    _populate_invariant_expressions,
     _run_bulloak_check,
     _run_scribble_docgen,
     extract_invariants_llm,
@@ -266,6 +267,54 @@ class TestExtractInvariants:
             {}, {}, {}, {}, attack_surface=attack_surface
         )
         assert any(i.id == "lc-terminal-closed" for i in result.lifecycle)
+
+    def test_vault_share_solvency_carries_formal_expression(self):
+        # #1308: the ERC4626 share-solvency invariant ships a first-class,
+        # target-scoped `expression` so p5 asserts it instead of stubbing.
+        fp = {"ercsDetected": ["ERC-4626"], "category": "vault"}
+        result = _extract_invariants(fp, {}, {}, {})
+        acc3 = next(i for i in result.accounting if i.id == "acc-3")
+        assert acc3.expression == (
+            "target.convertToAssets(target.totalSupply()) "
+            "<= target.totalAssets()"
+        )
+        assert acc3.expressionLang == "solidity"
+
+
+# ── #1308: p2 populates the formal expression where derivable ───────────────
+
+
+class TestPopulateInvariantExpressions:
+    def test_checkable_description_is_promoted_to_expression(self):
+        # A description that is already a Solidity boolean over `target` must be
+        # promoted to the first-class `expression` field so p5 machine-checks it.
+        invs = Invariants(accounting=[InvariantEntry(
+            id="acc-x",
+            description="target.totalAssets() >= target.totalDebt()",
+            category="accounting",
+        )])
+        _populate_invariant_expressions(invs)
+        assert (invs.accounting[0].expression
+                == "target.totalAssets() >= target.totalDebt()")
+
+    def test_prose_description_leaves_expression_empty(self):
+        # Free-form prose references no in-scope symbol: expression stays "" so
+        # p5 emits a reviewer stub, never a fabricated assertion.
+        invs = Invariants(authorization=[InvariantEntry(
+            id="auth-x",
+            description="Only authorised admin can upgrade implementation",
+            category="authorization",
+        )])
+        _populate_invariant_expressions(invs)
+        assert invs.authorization[0].expression == ""
+
+    def test_existing_expression_is_preserved(self):
+        invs = Invariants(accounting=[InvariantEntry(
+            id="acc-y", description="prose only",
+            category="accounting", expression="target.a() > 0",
+        )])
+        _populate_invariant_expressions(invs)
+        assert invs.accounting[0].expression == "target.a() > 0"
 
 
 # ── orchestrator ────────────────────────────────────────────────────────────

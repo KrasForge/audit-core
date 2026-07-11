@@ -12,11 +12,15 @@ a prose description still stubs (it would not compile if asserted verbatim).
 from __future__ import annotations
 
 from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
+    EntryPoint,
+    Invariant,
     _default_value,
     extract_entry_points,
     generate_handler,
     generate_invariants,
+    invariant_coverage,
     invariants_from_artefacts,
+    write_harness,
 )
 
 
@@ -63,6 +67,62 @@ def test_explicit_expression_field_still_asserts():
     ]}
     s = _suite(artefact)
     assert 'assertTrue(target.a() > 0, "x");' in s
+
+
+# -- first-class formal expression carried p2 -> p5 (#1308) ------------------
+
+
+def test_formal_expression_asserts_and_is_machine_checked():
+    # An InvariantEntry-shaped dict carrying the first-class `expression` field
+    # (p2's #1308 output) must compile to a real assertTrue over target — not a
+    # TODO stub — and be counted as machine-checked, while the prose sibling with
+    # no expression stays a descriptive-only stub.
+    artefact = {"accounting": [
+        {"id": "acc-solvency", "category": "accounting",
+         "description": "shares are worth no more than assets held",
+         "expression": "target.totalAssets() >= target.totalDebt()",
+         "expressionLang": "solidity"},
+        {"id": "auth-only-admin", "category": "authorization",
+         "description": "Only admin can upgrade", "expression": ""},
+    ]}
+    invs = invariants_from_artefacts(artefact)
+    s = generate_invariants("Vault", "src/Vault.sol", invs)
+    assert 'assertTrue(target.totalAssets() >= target.totalDebt(), "acc-solvency");' in s
+    assert "// TODO: encode invariant: Only admin can upgrade" in s
+
+    cov = invariant_coverage(invs)
+    assert "acc-solvency" in cov["machineChecked"]
+    assert "auth-only-admin" in cov["descriptiveOnly"]
+    assert cov["machineCheckedCount"] == 1
+    assert cov["descriptiveOnlyCount"] == 1
+
+
+def test_non_solidity_expression_lang_is_not_asserted_in_solidity_suite():
+    # A CVL/Scribble expression is not compilable in the Solidity suite, so the
+    # first-class `expression` must be ignored there (the reviewer stub stands);
+    # the Certora/Scribble generators consume that binding instead.
+    artefact = {"invariants": [
+        {"id": "cvl-1", "description": "supply conserved",
+         "expression": "sum(balanceOf) == totalSupply", "expressionLang": "cvl"},
+    ]}
+    invs = invariants_from_artefacts(artefact)
+    s = generate_invariants("Vault", "src/Vault.sol", invs)
+    assert "assertTrue(" not in s
+    assert "// TODO: encode invariant: supply conserved" in s
+
+
+def test_manifest_reports_machine_checked_split(tmp_path):
+    # write_harness must surface the machine-checked vs descriptive-only split so
+    # p6/p8/coverage can report which invariants are actually verified.
+    eps = [EntryPoint("deposit", ("uint256",), "nonpayable")]
+    invs = [
+        Invariant("checked", "target.a() >= target.b()", "desc"),
+        Invariant("prose", "", "only admin"),
+    ]
+    manifest = write_harness(tmp_path, "Vault", "src/Vault.sol", eps, invs)
+    assert manifest["machineChecked"] == ["checked"]
+    assert manifest["descriptiveOnly"] == ["prose"]
+    assert manifest["invariantCoverage"]["machineCheckedCount"] == 1
 
 
 # -- interface / struct param defaults (#1117) -------------------------------

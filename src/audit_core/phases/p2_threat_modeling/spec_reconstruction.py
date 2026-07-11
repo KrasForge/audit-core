@@ -790,6 +790,54 @@ def _detect_spec_drift(
     return findings
 
 
+# ── formal-expression derivation (#1308) ───────────────────────────────────
+
+# A comparison / logical operator — the shape of a checkable boolean.
+_CHECKABLE_OP_RE = re.compile(r"==|!=|<=|>=|<|>|&&|\|\|")
+
+
+def _looks_checkable(text: str) -> bool:
+    """True when *text* is a Solidity boolean expression p5 can assert verbatim.
+
+    Mirrors the p5 harness gate (``invariant_harness._looks_checkable``): a
+    comparison/logical operator plus a reference to the deployed ``target``
+    instance, so the promoted assertion evaluates in the generated ``Invariants``
+    scope. Free-form prose ("Only admin can upgrade") references no in-scope
+    symbol and must stay ``expression == ""`` (a reviewer stub), never a
+    fabricated assertion that would not compile. (#1308)
+    """
+    e = text.strip()
+    return bool(_CHECKABLE_OP_RE.search(e)) and re.search(r"\btarget\b", e) is not None
+
+
+def _derive_expression(entry: InvariantEntry) -> str:
+    """Best-effort formal expression for *entry*, or ``""`` when only prose.
+
+    Conservative on purpose — it never invents an expression from prose. It
+    promotes a ``description`` that is *already* a checkable Solidity boolean over
+    ``target`` (the #1254 shape) to the first-class ``expression`` field so p5
+    asserts it and coverage counts it as machine-checked. Anything else is left
+    empty for the auditor to fill in. (#1308)
+    """
+    if entry.expression.strip():
+        return entry.expression
+    desc = entry.description.strip()
+    if _looks_checkable(desc):
+        return desc
+    return ""
+
+
+def _populate_invariant_expressions(invariants: Invariants) -> Invariants:
+    """Fill each entry's ``expression`` where derivable, in place. (#1308)"""
+    for bucket in (invariants.accounting, invariants.authorization,
+                   invariants.lifecycle, invariants.economic):
+        for entry in bucket:
+            expr = _derive_expression(entry)
+            if expr and not entry.expression.strip():
+                entry.expression = expr
+    return invariants
+
+
 # ── invariant extraction ───────────────────────────────────────────────────
 
 def _extract_invariants(
@@ -829,6 +877,14 @@ def _extract_invariants(
                 description="convertToAssets(totalSupply) <= totalAssets",
                 category="accounting",
                 related=["deposit", "redeem", "share-price"],
+                # ERC4626 share-solvency, written against the deployed ``target``
+                # so p5 asserts it directly (matches the library invariant, which
+                # p5 dedups by expression). The prose ``description`` stays
+                # human-readable; this is the machine-checkable form. (#1308)
+                expression=(
+                    "target.convertToAssets(target.totalSupply()) "
+                    "<= target.totalAssets()"
+                ),
             ),
             InvariantEntry(
                 id="acc-round-deposit",
@@ -1304,6 +1360,12 @@ def run_spec_reconstruction(
         invariants.authorization.extend(llm_inv.authorization)
         invariants.lifecycle.extend(llm_inv.lifecycle)
         invariants.economic.extend(llm_inv.economic)
+
+    # Populate the first-class formal ``expression`` field where derivable, so p5
+    # compiles real assertions and p6/p8/coverage can report machine-checked vs
+    # descriptive-only invariants. Runs after the LLM merge so LLM-supplied
+    # checkable descriptions are promoted too. (#1308)
+    _populate_invariant_expressions(invariants)
 
     _log(f"flow specs: {len(flow_specs)}, drift findings: {len(drift_findings)}")
     _log(f"invariants: accounting={len(invariants.accounting)}, "
