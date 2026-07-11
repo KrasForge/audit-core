@@ -667,6 +667,18 @@ class TestPriorPhaseImport:
         result = import_assumptions_from_artifacts([str(art)])
         assert result == []
 
+    def test_non_object_json_skipped(self, tmp_path):
+        # #1001: a valid JSON whose top level is a list/number/string must be
+        # skipped, not crash the graceful-degradation path with AttributeError.
+        arr = tmp_path / "arr.json"
+        arr.write_text(json.dumps(["A1", "A2"]))
+        num = tmp_path / "num.json"
+        num.write_text("42")
+        good = tmp_path / "good.json"
+        good.write_text(json.dumps({"assumptions": ["OK"]}))
+        result = import_assumptions_from_artifacts([str(arr), str(num), str(good)])
+        assert result == ["OK"]
+
     def test_integration_with_analyze(self, tmp_path):
         """Prior artifacts are imported into the analysis."""
         art = tmp_path / "prior.json"

@@ -502,18 +502,16 @@ def run_boundary_analysis(
     # Promote bug classes that appear across ≥ 2 boundaries
     top_bug_classes: list[BugClass] = []
     for bc, count in sorted(bug_class_counts.items(), key=lambda x: -x[1]):
+        # doc 2.1.2 promotes only bug classes recurring across >=2 boundaries;
+        # one-off classes dilute the "hunt these first" list. (#987)
+        if count < 2:
+            continue
         swc = _classify_swc(bc)
         swc_note = f" [{swc[0]}]" if swc else ""
-        if count >= 2:
-            top_bug_classes.append(BugClass(
-                bugClass=f"{bc}{swc_note}",
-                rationale=f"Appears across {count} trust boundaries",
-            ))
-        else:
-            top_bug_classes.append(BugClass(
-                bugClass=f"{bc}{swc_note}",
-                rationale="Identified from boundary analysis",
-            ))
+        top_bug_classes.append(BugClass(
+            bugClass=f"{bc}{swc_note}",
+            rationale=f"Appears across {count} trust boundaries",
+        ))
 
     _log(f"risk clusters: {len(clusters)}, top bug classes: {len(top_bug_classes)}")
 

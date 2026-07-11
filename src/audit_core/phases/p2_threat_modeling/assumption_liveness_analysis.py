@@ -226,6 +226,11 @@ def import_assumptions_from_artifacts(
         except (json.JSONDecodeError, OSError):
             _log(f"Cannot parse artifact: {path}")
             continue
+        if not isinstance(data, dict):
+            # A valid JSON whose top level is a list/number/string has no keys
+            # to read; skip it rather than crash on data.get(). (#1001)
+            _log(f"Artifact is not a JSON object, skipping: {path}")
+            continue
         for key in _KEYS:
             val = data.get(key)
             if isinstance(val, list):
