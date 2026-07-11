@@ -53,6 +53,7 @@ _DEFAULTS: dict[str, float] = {
     "securityBudgetRatio": 0.40,  # cost-to-corrupt / profit; < 1 => corruptible
     "rewardIntensity": 0.40,      # emissions farmable without real depth
     "reflexivity": 1.0,           # self-collateral amplification (0 => not reflexive)
+    "yieldCoverage": 0.60,        # real yield / promised rewards; < 1 => inflow-funded
     "nActors": 3.0,               # actors in the multi-agent games
 }
 
@@ -158,9 +159,18 @@ def _sim_reward(s: dict[str, float], horizon: int) -> tuple[float, float, tuple[
 
 def _sim_tokenomics(s: dict[str, float], horizon: int) -> tuple[float, float, tuple[str, ...]]:
     """Inflow-funded rewards: the early cohort extracts, the last cohort cannot
-    exit — a structural negative-sum that only real yield would fix."""
+    exit — a structural negative-sum that only real yield would fix. The size of
+    the gap is the inflow-funded shortfall ``1 - yieldCoverage`` (real yield /
+    promised rewards); when rewards are fully funded by real yield
+    (``yieldCoverage >= 1``) the shortfall is zero and honest (late-join) is
+    dominant, so nothing surfaces."""
+    gap = max(0.0, 1.0 - s["yieldCoverage"])
+
     def payoff(seq: tuple[str, ...]) -> float:
-        return 0.40 if seq and seq[0] == "early-cohort-exit" else -0.40
+        # the early cohort extracts the inflow-funded shortfall; the last cohort
+        # is left holding it. With real yield covering the rewards, gap == 0 and
+        # neither cohort can extract at the other's expense.
+        return gap if seq and seq[0] == "early-cohort-exit" else -gap
 
     honest = payoff(("late-join",))
     adv, seq = _search(("early-cohort-exit", "late-join"), payoff, horizon)
@@ -214,8 +224,9 @@ _TEMPLATES: tuple[_Template, ...] = (
         "participant",
         ("launchpad", "staking", "stake", "ponzi", "bonding", "sale"),
         ("emission", "reward", "inflow"),
-        _sim_tokenomics, (),
-        "honest is dominant only if rewards are funded by real yield, not inflows",
+        _sim_tokenomics, ("yieldCoverage",),
+        "honest is dominant at yieldCoverage >= 1.0 (rewards funded by real yield, "
+        "not inflows)",
         "rewards funded by inflows rather than yield; the last cohort cannot exit "
         "(22.11)"),
 )

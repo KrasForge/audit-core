@@ -220,6 +220,45 @@ def test_params_nactors_still_overrides_actors_json(tmp_path):
     assert "first-mover-exit" not in _ids(r)  # single actor → no bank run
 
 
+def test_real_yield_suppresses_tokenomics_solvency(tmp_path):
+    # A staking protocol whose rewards are fully funded by real yield: the
+    # early-cohort exit no longer extracts from the last cohort, so the
+    # tokenomics-solvency (22.11) candidate must NOT fire. Previously the payoff
+    # was hardcoded 0.40/-0.40 (profitDelta always 0.80), firing unconditionally
+    # on every staking protocol. (#1145)
+    r = run_incentive_simulation(
+        tmp_path, fingerprint={"category": "staking"},
+        params={"yieldCoverage": 1.0})
+    assert r["templatesEvaluated"] >= 1  # the template was evaluated...
+    assert "tokenomics-solvency" not in _ids(r)  # ...but honest was dominant
+
+
+def test_tokenomics_solvency_fires_when_inflow_funded(tmp_path):
+    # With a real inflow/yield signal indicating a solvency gap (rewards only
+    # partly funded by real yield), the candidate surfaces.
+    r = run_incentive_simulation(
+        tmp_path, fingerprint={"category": "staking"},
+        params={"yieldCoverage": 0.30})
+    assert "tokenomics-solvency" in _ids(r)
+
+
+def test_tokenomics_solvency_profit_is_driven_by_signal_not_constant(tmp_path):
+    # profitDelta must track the yieldCoverage signal, not be a constant 0.80.
+    high = run_incentive_simulation(
+        tmp_path, fingerprint={"category": "staking"},
+        params={"yieldCoverage": 0.30})
+    low = run_incentive_simulation(
+        tmp_path, fingerprint={"category": "staking"},
+        params={"yieldCoverage": 0.80})
+    s_high = next(x for x in high["strategies"] if x["id"] == "tokenomics-solvency")
+    s_low = next(x for x in low["strategies"] if x["id"] == "tokenomics-solvency")
+    # a larger inflow-funded gap (lower coverage) => a larger profit delta
+    assert s_high["profitDelta"] > s_low["profitDelta"]
+    # the signal is reported and drives the payoff (not the old constant 0.80)
+    assert s_high["parameters"]["yieldCoverage"] == 0.30
+    assert s_high["profitDelta"] == round(2 * (1.0 - 0.30), 4)
+
+
 def test_params_override_flows_through_cli(tmp_path, monkeypatch):
     outdir = tmp_path / "out"
     _seed_fingerprint(outdir, "lending")
