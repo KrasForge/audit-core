@@ -761,6 +761,50 @@ contract PriceConsumer {
     assert result.oracle_decimal_mismatch is False
 
 
+def test_scan_file_oracle_checks_bound_to_renamed_destructure(tmp_path):
+    # #948: staleness/zero-price checks bound to the actual destructured tuple
+    # (renamed vars) must be recognized — not require literal updatedAt/answer.
+    sol = tmp_path / "Feed.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract Feed {
+    AggregatorV3Interface public feed;
+    function price() external view returns (uint256) {
+        (, int256 assetPrice, , uint256 lastUpdate, ) = feed.latestRoundData();
+        require(assetPrice > 0, "bad price");
+        require(block.timestamp - lastUpdate < 3600, "stale");
+        return uint256(assetPrice);
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "Feed.sol")
+    assert result.has_oracle_staleness_check is True
+    assert result.has_oracle_zero_price_check is True
+
+
+def test_scan_file_oracle_missing_checks_still_flagged(tmp_path):
+    # #948: a genuinely unguarded feed (renamed vars, no comparisons) is still
+    # missing its checks — presence of the vars alone must not satisfy them.
+    sol = tmp_path / "Feed.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract Feed {
+    AggregatorV3Interface public feed;
+    function price() external view returns (uint256) {
+        (, int256 assetPrice, , uint256 lastUpdate, ) = feed.latestRoundData();
+        return uint256(assetPrice);
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "Feed.sol")
+    assert result.has_oracle_staleness_check is False
+    assert result.has_oracle_zero_price_check is False
+
+
 def test_build_oracle_risks_decimal_mismatch():
     results = [
         _FileScanResult(path="PriceConsumer.sol", oracle_decimal_mismatch=True),
