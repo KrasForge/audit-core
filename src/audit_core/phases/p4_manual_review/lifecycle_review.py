@@ -29,18 +29,41 @@ _DEFAULT_INVARIANT = {
         "every entry/exit transition checks the pre-state and caller authority, "
         "so a function cannot run in a state it does not belong to"
     ),
+    "terminal-state": (
+        "this is an intended end state; confirm the lack of an exit is by design "
+        "and no assets remain locked once it is reached"
+    ),
 }
 
 _SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2, "info": 3}
+
+# Names that denote a legitimate end state, where having no exit transition is
+# by design rather than a stuck-state bug. Word-start prefixes so "Closed" /
+# "Finalized" match but "Incomplete" does not. (#1106)
+_TERMINAL_STATE_RE = re.compile(
+    r"\b(clos|settl|terminat|final|complet|expir|cancel|redeem|matur|"
+    r"liquidat|withdrawn|burned|destroyed|ended|retired|archived)\w*",
+)
 
 
 def _words(text: str) -> set[str]:
     return {w.lower() for w in re.findall(r"[A-Z]?[a-z]{3,}", text)}
 
 
-def _classify(entry: list[str], exit_: list[str]) -> tuple[str, str]:
+def _is_terminal(name: str, explicit: bool) -> bool:
+    """Whether a state is an intended end state (no exit is expected)."""
+    return explicit or bool(_TERMINAL_STATE_RE.search(name.lower()))
+
+
+def _classify(
+    entry: list[str], exit_: list[str], *, terminal: bool = False,
+) -> tuple[str, str]:
     """Return (hazard, severity) from a state's entry/exit function sets."""
     if entry and not exit_:
+        # A terminal end state (closed/settled/…) legitimately has no exit, so
+        # don't force it to no-exit/high and inflate the stuck-state count. (#1106)
+        if terminal:
+            return "terminal-state", "info"
         return "no-exit", "high"          # can enter, never leave → stuck
     if exit_ and not entry:
         return "unreachable-state", "medium"
@@ -77,7 +100,8 @@ def run_lifecycle_review(attack_surface: dict | None) -> dict:
         exit_ = [f for f in (s.get("exitFunctions") or []) if isinstance(f, str)]
         if not entry and not exit_:
             continue
-        hazard, severity = _classify(entry, exit_)
+        terminal = _is_terminal(name, bool(s.get("terminal")))
+        hazard, severity = _classify(entry, exit_, terminal=terminal)
         invariant = _pick_invariant(hazard, name, upstream_inv)
         items.append(LifecycleReviewItem(
             state=name,
