@@ -1,0 +1,176 @@
+"""Tests for audit_core.redact — the secrets-redaction guard."""
+
+from __future__ import annotations
+
+from audit_core.redact import contains_secret, redact, redact_obj
+from audit_core.render import render, render_html
+
+MASK = "[REDACTED]"
+
+# A throwaway 64-hex value used purely as a private-key shape in tests.
+PRIVKEY = "0x" + "ab12cd34" * 8  # 64 hex chars, 0x-prefixed
+BARE_PRIVKEY = "de" * 32  # 64 hex chars, no prefix
+EVM_ADDRESS = "0x" + "1234567890" * 4  # 40 hex chars — an address, NOT a secret
+SELECTOR = "0xa9059cbb"  # 4-byte function selector — NOT a secret
+MNEMONIC = (
+    "legal winner thank year wave sausage worth useful legal winner thank yellow"
+)
+
+
+# ---------------------------------------------------------------------------
+# Things that MUST be masked
+# ---------------------------------------------------------------------------
+
+class TestMasksSecrets:
+    def test_hex_private_key_prefixed(self):
+        out = redact(f"deployer key {PRIVKEY} used for fork")
+        assert PRIVKEY not in out
+        assert MASK in out
+
+    def test_hex_private_key_bare(self):
+        out = redact(f"privateKey {BARE_PRIVKEY}")
+        assert BARE_PRIVKEY not in out
+        assert MASK in out
+
+    def test_mnemonic_masked(self):
+        out = redact(f"seed: {MNEMONIC}")
+        assert "sausage" not in out
+        assert MASK in out
+
+    def test_twentyfour_word_mnemonic_masked(self):
+        words = ("abandon " * 23 + "art").strip()
+        out = redact(words)
+        assert out == MASK
+
+    def test_apikey_in_rpc_url_infura(self):
+        url = "https://mainnet.infura.io/v3/9aa3d95b3bc440fa88ea12eaa4456161"
+        out = redact(f"rpc = {url}")
+        assert "9aa3d95b3bc440fa88ea12eaa4456161" not in out
+        assert "https://mainnet.infura.io/v3/" in out  # host/path kept
+        assert MASK in out
+
+    def test_apikey_query_param(self):
+        out = redact("https://rpc.example.com/eth?apikey=sk_live_abcdef123456")
+        assert "sk_live_abcdef123456" not in out
+        assert MASK in out
+
+    def test_bearer_token_masked(self):
+        out = redact("Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6")
+        assert "eyJhbGciOiJIUzI1NiIsInR5cCI6" not in out
+        assert MASK in out
+
+    def test_env_style_secret_assignment(self):
+        out = redact("ETHERSCAN_API_KEY=ABCD1234EFGH5678IJKL")
+        assert "ABCD1234EFGH5678IJKL" not in out
+        assert MASK in out
+
+    def test_aws_access_key(self):
+        out = redact("aws id AKIAIOSFODNN7EXAMPLE here")
+        assert "AKIAIOSFODNN7EXAMPLE" not in out
+        assert MASK in out
+
+    def test_pem_private_key_block(self):
+        pem = (
+            "-----BEGIN EC PRIVATE KEY-----\n"
+            "MHcCAQEEIABCDEF012345\n"
+            "-----END EC PRIVATE KEY-----"
+        )
+        out = redact(f"key follows\n{pem}\ndone")
+        assert "MHcCAQEEIABCDEF012345" not in out
+        assert MASK in out
+
+
+# ---------------------------------------------------------------------------
+# Things that MUST NOT be masked (guard against over-redaction)
+# ---------------------------------------------------------------------------
+
+class TestLeavesNormalContentIntact:
+    def test_evm_address_untouched(self):
+        text = f"The vault at {EVM_ADDRESS} holds funds."
+        assert redact(text) == text
+
+    def test_function_selector_untouched(self):
+        text = f"transfer selector is {SELECTOR}"
+        assert redact(text) == text
+
+    def test_short_hex_literal_untouched(self):
+        text = "constant MASK = 0xdeadbeef; uint256 x = 0x1f;"
+        assert redact(text) == text
+
+    def test_ordinary_prose_untouched(self):
+        text = (
+            "The withdraw function transfers the requested amount to the "
+            "caller after checking the balance and updating the ledger state."
+        )
+        assert redact(text) == text
+
+    def test_short_token_assignment_untouched(self):
+        # `token=DAI` is ordinary content, not a credential.
+        assert redact("swap token=DAI for token=WETH") == "swap token=DAI for token=WETH"
+
+    def test_empty_and_non_string(self):
+        assert redact("") == ""
+        assert redact(None) is None  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------------------
+# redact_obj recursion
+# ---------------------------------------------------------------------------
+
+class TestRedactObj:
+    def test_recurses_dict_and_list(self):
+        obj = {
+            "rpc": f"https://mainnet.infura.io/v3/{'a' * 32}",
+            "nested": {"key": PRIVKEY},
+            "list": ["ok", f"Bearer {'x' * 20}"],
+            "count": 7,
+            "flag": True,
+        }
+        out = redact_obj(obj)
+        assert MASK in out["nested"]["key"]
+        assert MASK in out["list"][1]
+        assert out["list"][0] == "ok"
+        assert out["count"] == 7  # non-strings untouched
+        assert out["flag"] is True
+        assert PRIVKEY not in out["nested"]["key"]
+
+    def test_preserves_tuple_and_keys(self):
+        out = redact_obj({"apikey": (PRIVKEY, "plain")})
+        assert isinstance(out["apikey"], tuple)
+        assert MASK in out["apikey"][0]
+        assert "apikey" in out  # keys preserved verbatim
+
+    def test_contains_secret_gate(self):
+        assert contains_secret(f"key {PRIVKEY}")
+        assert not contains_secret(f"address {EVM_ADDRESS}")
+
+
+# ---------------------------------------------------------------------------
+# The render path redacts
+# ---------------------------------------------------------------------------
+
+class TestRenderPathRedacts:
+    def test_markdown_render_redacts(self):
+        data = {
+            "target": {"repository": "acme", "commit": "abc"},
+            "notes": f"fork RPC https://mainnet.infura.io/v3/{'b' * 32}",
+        }
+        md = render("scope.json", data)
+        assert "b" * 32 not in md
+        assert MASK in md
+
+    def test_html_report_redacts_poc_key(self):
+        report = {
+            "meta": {"scope": "Vault"},
+            "findings": [
+                {
+                    "id": "C-01",
+                    "title": "Leaked key in PoC",
+                    "severity": "Critical",
+                    "poc": f"uint256 pk = {PRIVKEY};",
+                }
+            ],
+        }
+        html = render_html("report.json", report)
+        assert PRIVKEY not in html
+        assert MASK in html

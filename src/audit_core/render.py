@@ -4,13 +4,20 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
+from audit_core.redact import redact as _redact
+
 
 def render(artifact_name: str, data: dict) -> str:
-    """Return Markdown for *artifact_name*, or ``""`` if no renderer exists."""
+    """Return Markdown for *artifact_name*, or ``""`` if no renderer exists.
+
+    Output is passed through the secrets-redaction guard (:mod:`audit_core.redact`)
+    so credentials (RPC API keys, private keys, mnemonics, tokens) that leak into
+    an artifact never reach the human-readable, outward-facing render.
+    """
     fn = _RENDERERS.get(artifact_name)
     if fn is None:
         return ""
-    return fn(data)
+    return _redact(fn(data))
 
 
 # ---------------------------------------------------------------------------
@@ -3289,4 +3296,4 @@ def render_html(artifact_name: str, data: dict) -> str:
     fn = _HTML_RENDERERS.get(artifact_name)
     if fn is None:
         return ""
-    return fn(data)
+    return _redact(fn(data))
