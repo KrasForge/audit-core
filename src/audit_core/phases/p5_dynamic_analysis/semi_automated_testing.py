@@ -29,6 +29,9 @@ from audit_core.models import (
     SuiteWorkspace,
     TriagedInvariant,
 )
+from audit_core.phases.p4_manual_review.automated_review_prep import (
+    _resolve_is_soroban,
+)
 from audit_core.runner import log, run, save_raw, which
 
 PHASE = "5B"
@@ -149,6 +152,47 @@ def _safe_ident(name: str) -> str:
     return re.sub(r"[^a-zA-Z0-9_]", "_", name)
 
 
+def _sol_param(inp: dict, index: int) -> str:
+    """Render one ABI input as a Solidity parameter with a data location.
+
+    Solidity requires a ``memory``/``calldata`` data location on every
+    reference-type parameter — dynamic ``bytes``/``string``, any array, and
+    ``tuple``/struct. Value types (``uint*``, ``int*``, ``address``, ``bool``,
+    fixed ``bytesN``) take none. Emitting ``bytes data`` or ``uint256[] x``
+    without a location makes the generated ``.t.sol`` fail to compile
+    ("data location must be memory or calldata"); handlers are ``external`` so
+    the natural choice is ``calldata``. For tuples the concrete struct name is
+    recovered from ``internalType`` when present so the type is ``Order`` rather
+    than the un-compilable bare ``tuple``. (#1120)
+    """
+    abi_type = (inp.get("type") or "uint256").strip()
+    name = _safe_ident(inp.get("name", "") or f"arg{index}")
+    # Decide the data location from the raw ABI type, before the tuple's struct
+    # name is substituted in (a resolved "Order" no longer looks reference-typed).
+    needs_loc = _needs_data_location(abi_type)
+
+    if abi_type.startswith("tuple"):
+        internal = inp.get("internalType", "") or ""
+        m = re.match(r"struct\s+([\w.]+)", internal)
+        if m:
+            # preserve any array suffix, e.g. tuple[] → Order[]
+            abi_type = m.group(1).split(".")[-1] + abi_type[len("tuple"):]
+
+    if needs_loc:
+        return f"{abi_type} calldata {name}"
+    return f"{abi_type} {name}"
+
+
+def _needs_data_location(abi_type: str) -> bool:
+    """Whether a Solidity type needs a ``memory``/``calldata`` data location."""
+    t = abi_type.strip()
+    if t.endswith("]"):  # any array: uint256[], address[3], bytes32[] …
+        return True
+    if t in ("bytes", "string"):  # dynamic bytes/string (not fixed bytesN)
+        return True
+    return bool(t.startswith("tuple"))  # unresolved tuple/struct
+
+
 def generate_handler_scaffold(
     contract_name: str,
     abi: list[dict],
@@ -162,10 +206,7 @@ def generate_handler_scaffold(
         fn_name = _safe_ident(fn.get("name", "unknown"))
         fn_sig = _build_fn_sig(fn)
         inputs = fn.get("inputs") or []
-        params = ", ".join(
-            f"{inp.get('type', 'uint256')} {_safe_ident(inp.get('name', '') or f'arg{i}')}"
-            for i, inp in enumerate(inputs)
-        )
+        params = ", ".join(_sol_param(inp, i) for i, inp in enumerate(inputs))
         handler_blocks.append(
             _HANDLER_FN_TEMPLATE.format(fn_name=fn_name, fn_sig=fn_sig, params=params)
         )
@@ -254,15 +295,19 @@ def run_handler_scaffolding(
     *,
     output_dir: Path | None = None,
     skip_tools: bool = False,
+    attack_surface: dict | None = None,
+    environment: dict | None = None,
+    scope: dict | None = None,
 ) -> list[HandlerScaffold]:
     """5B.1 — Generate handler scaffolds from ABI + invariants.
 
     For Soroban repos, generates Rust proptest harnesses by scanning ``.rs``
     files for ``pub fn`` entries.  For EVM repos, generates Solidity handler
-    scaffolds from ABI entries.
+    scaffolds from the top-risk contracts on ``attack-surface.json``.  The
+    framework is resolved from ``environment``/``scope`` (where it actually
+    lives), falling back to ``fingerprint``.
     """
-    fp = fingerprint or {}
-    is_soroban = (fp.get("framework") or "").lower() == "soroban"
+    is_soroban = _resolve_is_soroban(fingerprint, environment, scope)
     scaffolds: list[HandlerScaffold] = []
 
     if is_soroban:
@@ -307,9 +352,30 @@ def run_handler_scaffolding(
         _log(f"generated {len(scaffolds)} Rust handler scaffolds (Soroban)")
         return scaffolds
 
-    top_risk = fingerprint.get("topRiskContracts") or []
+    # topRiskContracts is produced by P1 onto ``attack-surface.json`` (under
+    # ``attackSurface`` as AttackSurfaceEntry {target,priority,rationale}), not
+    # the fingerprint — reading it off the fingerprint always came back empty,
+    # so source-only/offline audits (no recovered on-chain ABI) got an empty
+    # handlerScaffolds, cascading to empty 5B.1b harnesses and 5B.2 targets. (#1119)
+    atk = attack_surface or {}
+    top_risk = list(
+        atk.get("attackSurface")
+        or atk.get("topRiskContracts")
+        or []
+    )
 
-    # Also try using abiFingerprints if no topRiskContracts
+    # Recovered on-chain ABIs (abiFingerprints) carry the function sets used to
+    # build handlers; index them by contract name/address so attack-surface
+    # entries — which hold only {target,priority,rationale} — can be enriched.
+    abi_by_name: dict[str, list] = {}
+    for abi_fp in fingerprint.get("abiFingerprints") or []:
+        if isinstance(abi_fp, dict) and abi_fp.get("recoveredABI"):
+            key = abi_fp.get("name") or abi_fp.get("address") or ""
+            if key:
+                abi_by_name[key] = abi_fp["recoveredABI"]
+
+    # With no attack surface, fall back to the recovered ABIs themselves as the
+    # contract set (on-chain-only audits).
     if not top_risk:
         for abi_fp in fingerprint.get("abiFingerprints") or []:
             if isinstance(abi_fp, dict) and abi_fp.get("recoveredABI"):
@@ -318,8 +384,18 @@ def run_handler_scaffolding(
     for contract in top_risk:
         if not isinstance(contract, dict):
             continue
-        name = contract.get("name", "") or contract.get("address", "") or "Unknown"
-        abi = contract.get("abi") or contract.get("recoveredABI") or []
+        name = (
+            contract.get("name", "")
+            or contract.get("target", "")
+            or contract.get("address", "")
+            or "Unknown"
+        )
+        abi = (
+            contract.get("abi")
+            or contract.get("recoveredABI")
+            or abi_by_name.get(name)
+            or []
+        )
         fn_sigs = [_build_fn_sig(fn) for fn in _extract_functions_from_abi(abi)]
 
         invs = _collect_invariants_for_contract(name, invariants_json)
@@ -405,11 +481,15 @@ def generate_invariant_harness(
     """Generate a Foundry ``InvariantTest`` contract for *contract_name*."""
     safe_name = _safe_ident(contract_name)
 
-    # Build targetSelectors block
+    # Build targetSelectors block. EVM handler scaffolds carry full function
+    # signatures ("approve(address spender, uint256 amount)"); ``handler.X.selector``
+    # needs the bare member name, so strip the parameter list before sanitising —
+    # otherwise the selector references a nonexistent member. (#1125)
     selector_lines: list[str] = []
     if handler_selectors:
         for sel in handler_selectors[:20]:
-            safe_sel = _safe_ident(sel)
+            bare = sel.split("(", 1)[0].strip()
+            safe_sel = _safe_ident(bare)
             selector_lines.append(
                 f"            // targetSelector(FuzzSelector(address(handler), handler.{safe_sel}.selector));"
             )
@@ -439,6 +519,8 @@ def run_invariant_harness_generation(
     handler_scaffolds: list[HandlerScaffold],
     *,
     output_dir: Path | None = None,
+    environment: dict | None = None,
+    scope: dict | None = None,
 ) -> list[str]:
     """5B.1b — Generate Foundry invariant test harnesses.
 
@@ -449,8 +531,7 @@ def run_invariant_harness_generation(
     """
     _log("generating Foundry invariant harnesses")
 
-    fp = fingerprint or {}
-    if (fp.get("framework") or "").lower() == "soroban":
+    if _resolve_is_soroban(fingerprint, environment, scope):
         _log("skipping — Soroban repos use proptest, not Foundry invariants")
         return []
 
@@ -507,11 +588,18 @@ _DEFAULT_MEDUSA_CONFIG = {
 }
 
 
-def _infer_campaign_config(fingerprint: dict) -> dict:
-    """Infer fuzzing campaign configuration from fingerprint data."""
+def _infer_campaign_config(
+    fingerprint: dict, attack_surface: dict | None = None
+) -> dict:
+    """Infer fuzzing campaign configuration from protocol characteristics.
+
+    ``compositionModel`` is a fingerprint field, but ``asyncBoundaries`` lives on
+    ``attack-surface.json`` — reading it off the fingerprint left the deep-campaign
+    config (seqLen 200 / testLimit 100k / time-advancement) permanently dormant. (#1127)
+    """
     config: dict = {}
     composition = fingerprint.get("compositionModel", "")
-    async_boundaries = fingerprint.get("asyncBoundaries") or []
+    async_boundaries = (attack_surface or {}).get("asyncBoundaries") or []
 
     if composition == "multi-contract":
         config["allContracts"] = True
@@ -535,10 +623,13 @@ def configure_fuzz_campaigns(
     *,
     output_dir: Path | None = None,
     skip_tools: bool = False,
+    attack_surface: dict | None = None,
+    environment: dict | None = None,
+    scope: dict | None = None,
 ) -> list[FuzzCampaign]:
     """5B.2 — Configure fuzzing campaigns based on protocol characteristics."""
     campaigns: list[FuzzCampaign] = []
-    inferred = _infer_campaign_config(fingerprint)
+    inferred = _infer_campaign_config(fingerprint, attack_surface)
     targets = [s.contract for s in handler_scaffolds]
 
     # Extract fuzz-worthy targets from findings.json
@@ -552,8 +643,7 @@ def configure_fuzz_campaigns(
         targets = targets + fuzz_targets
         _log(f"added {len(fuzz_targets)} fuzz targets from findings")
 
-    fp = fingerprint or {}
-    is_soroban = (fp.get("framework") or "").lower() == "soroban"
+    is_soroban = _resolve_is_soroban(fingerprint, environment, scope)
 
     if is_soroban:
         # cargo-fuzz campaign
@@ -1037,15 +1127,34 @@ def _detect_relevant_mocks(fingerprint: dict) -> list[str]:
     return relevant
 
 
+def _render_mock(template: str) -> str:
+    """Collapse ``.format``-style escaped braces to the literal source braces.
+
+    The mock templates were authored with ``{{``/``}}`` but are emitted verbatim
+    (no ``.format()`` call), so without this every generated mock shipped with
+    literal double braces and never compiled. ``replace`` is used rather than
+    ``template.format()`` because some templates also contain single-brace source
+    syntax (Rust ``use soroban_sdk::{...}`` imports) that ``.format()`` would
+    choke on. (#1115)
+    """
+    return template.replace("{{", "{").replace("}}", "}")
+
+
 def generate_adversarial_mocks(
     repo: Path,
     fingerprint: dict,
     *,
     output_dir: Path | None = None,
+    environment: dict | None = None,
+    scope: dict | None = None,
 ) -> list[AdversarialMock]:
-    """5B.3 — Generate adversarial mock contracts based on fingerprint."""
+    """5B.3 — Generate adversarial mock contracts based on fingerprint.
+
+    The Soroban/EVM choice is resolved from ``environment``/``scope`` (where the
+    framework actually lives), falling back to ``fingerprint``.
+    """
     fp = fingerprint or {}
-    is_soroban = (fp.get("framework") or "").lower() == "soroban"
+    is_soroban = _resolve_is_soroban(fingerprint, environment, scope)
     mocks: list[AdversarialMock] = []
 
     if is_soroban:
@@ -1054,6 +1163,7 @@ def generate_adversarial_mocks(
             template = _SOROBAN_MOCK_TEMPLATES.get(mock_type, "")
             if not template:
                 continue
+            code = _render_mock(template)
 
             safe_type = _safe_ident(mock_type)
             filename = f"{safe_type}.rs"
@@ -1062,7 +1172,7 @@ def generate_adversarial_mocks(
                 mock_dir = output_dir / "mocks"
                 mock_dir.mkdir(parents=True, exist_ok=True)
                 mock_path = mock_dir / filename
-                mock_path.write_text(template)
+                mock_path.write_text(code)
                 _log(f"wrote Soroban adversarial mock: {filename}")
                 path_str = str(mock_path)
             else:
@@ -1092,6 +1202,7 @@ def generate_adversarial_mocks(
         template = _MOCK_TEMPLATES.get(mock_type, "")
         if not template:
             continue
+        code = _render_mock(template)
 
         safe_type = _safe_ident(mock_type)
         filename = f"Mock_{safe_type}.sol"
@@ -1100,7 +1211,7 @@ def generate_adversarial_mocks(
             mock_dir = output_dir / "mocks"
             mock_dir.mkdir(parents=True, exist_ok=True)
             mock_path = mock_dir / filename
-            mock_path.write_text(template)
+            mock_path.write_text(code)
             _log(f"wrote adversarial mock: {filename}")
             path_str = str(mock_path)
         else:
@@ -1345,8 +1456,15 @@ def run_semi_automated_testing(
     *,
     output_dir: Path | None = None,
     skip_tools: bool = False,
+    attack_surface: dict | None = None,
+    environment: dict | None = None,
+    scope: dict | None = None,
 ) -> SuiteWorkspace:
-    """Phase 5B orchestrator — run all semi-automated testing modules."""
+    """Phase 5B orchestrator — run all semi-automated testing modules.
+
+    ``framework`` (Soroban vs EVM) is resolved from ``environment``/``scope``;
+    top-risk contracts and async boundaries come from ``attack_surface``.
+    """
     _log("starting semi-automated testing")
 
     # 5B.1
@@ -1355,6 +1473,9 @@ def run_semi_automated_testing(
         repo, fingerprint, invariants_json,
         output_dir=output_dir,
         skip_tools=skip_tools,
+        attack_surface=attack_surface,
+        environment=environment,
+        scope=scope,
     )
 
     # 5B.1b
@@ -1362,6 +1483,8 @@ def run_semi_automated_testing(
     invariant_harnesses = run_invariant_harness_generation(
         repo, fingerprint, invariants_json, handler_scaffolds,
         output_dir=output_dir,
+        environment=environment,
+        scope=scope,
     )
 
     # 5B.2
@@ -1371,6 +1494,9 @@ def run_semi_automated_testing(
         findings=findings,
         output_dir=output_dir,
         skip_tools=skip_tools,
+        attack_surface=attack_surface,
+        environment=environment,
+        scope=scope,
     )
 
     # 5B.3
@@ -1378,6 +1504,8 @@ def run_semi_automated_testing(
     adversarial_mocks = generate_adversarial_mocks(
         repo, fingerprint,
         output_dir=output_dir,
+        environment=environment,
+        scope=scope,
     )
 
     # 5B.4

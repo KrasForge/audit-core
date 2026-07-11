@@ -3210,12 +3210,26 @@ def _cmd_test_workspace(args: argparse.Namespace) -> None:
     findings = _load_json(
         args.findings, p4_dir / "findings.json", None, "findings.json",
     )
+    # framework lives on environment.json/scope.json; topRiskContracts and
+    # asyncBoundaries live on attack-surface.json — not the fingerprint (#1112/#1119/#1127)
+    environment = _load_json(
+        None, fp_dir / "environment.json", None, "environment.json",
+    )
+    scope = _load_json(
+        None, output_dir / "p0_scoping" / "scope.json", None, "scope.json",
+    )
+    attack_surface = _load_json(
+        None, fp_dir / "attack-surface.json", None, "attack-surface.json",
+    )
 
     result = run_semi_automated_testing(
         repo, fingerprint, test_prep, invariants_json, threat_model,
         findings=findings,
         output_dir=p5_dir,
         skip_tools=args.skip_tools,
+        attack_surface=attack_surface or None,
+        environment=environment or None,
+        scope=scope or None,
     )
 
     tw_path = p5_dir / "test-workspace.json"

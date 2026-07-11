@@ -22,6 +22,7 @@ from audit_core.phases.p5_dynamic_analysis.semi_automated_testing import (
     configure_fuzz_campaigns,
     generate_adversarial_mocks,
     generate_handler_scaffold,
+    generate_invariant_harness,
     run_handler_scaffolding,
     run_semi_automated_testing,
     triage_invariants,
@@ -90,6 +91,75 @@ class TestGenerateHandlerScaffold:
         code = generate_handler_scaffold("Vault", SAMPLE_ABI, [])
         assert "ghost_sumDeposits" in code
 
+    def test_reference_type_params_get_data_location(self):
+        # bytes/string/array params need memory/calldata or the .t.sol won't
+        # compile ("data location must be memory or calldata"). (#1120)
+        abi = [{
+            "type": "function", "name": "multicall", "stateMutability": "nonpayable",
+            "inputs": [
+                {"type": "bytes", "name": "data"},
+                {"type": "uint256[]", "name": "amounts"},
+                {"type": "string", "name": "note"},
+            ],
+            "outputs": [],
+        }]
+        code = generate_handler_scaffold("Router", abi, [])
+        assert "bytes calldata data" in code
+        assert "uint256[] calldata amounts" in code
+        assert "string calldata note" in code
+
+    def test_value_type_params_have_no_data_location(self):
+        # Value types (uint256, address, bytes32) must NOT get a data location.
+        abi = [{
+            "type": "function", "name": "poke", "stateMutability": "nonpayable",
+            "inputs": [
+                {"type": "uint256", "name": "x"},
+                {"type": "address", "name": "who"},
+                {"type": "bytes32", "name": "h"},
+            ],
+            "outputs": [],
+        }]
+        code = generate_handler_scaffold("V", abi, [])
+        assert "uint256 x" in code and "calldata" not in code.split("poke")[1].split(")")[0]
+        assert "address who" in code
+        assert "bytes32 h" in code  # fixed bytesN is a value type, no location
+
+    def test_tuple_param_resolves_struct_name(self):
+        # tuple params render the struct name from internalType with a location,
+        # not the un-compilable bare ``tuple``. (#1120)
+        abi = [{
+            "type": "function", "name": "fill", "stateMutability": "nonpayable",
+            "inputs": [
+                {"type": "tuple", "name": "order",
+                 "internalType": "struct Exchange.Order",
+                 "components": [{"type": "address", "name": "maker"}]},
+            ],
+            "outputs": [],
+        }]
+        code = generate_handler_scaffold("Exchange", abi, [])
+        assert "Order calldata order" in code
+
+
+class TestGenerateInvariantHarness:
+    def test_target_selector_uses_bare_function_name(self):
+        # EVM handler scaffolds carry full signatures; the selector line needs
+        # the bare member name (handler.approve.selector), not the whole
+        # sanitised signature (a nonexistent member). (#1125)
+        code = generate_invariant_harness(
+            "Vault",
+            [{"id": "INV-1", "description": "solvency"}],
+            handler_selectors=["approve(address spender, uint256 amount)"],
+        )
+        assert "handler.approve.selector" in code
+        assert "spender" not in code
+        assert "approve_address_spender" not in code
+
+    def test_bare_names_pass_through_unchanged(self):
+        code = generate_invariant_harness(
+            "Vault", [], handler_selectors=["deposit"],
+        )
+        assert "handler.deposit.selector" in code
+
 
 class TestCollectInvariants:
     def test_collects_from_all_categories(self):
@@ -156,17 +226,52 @@ class TestCollectInvariants:
 
 class TestRunHandlerScaffolding:
     def test_with_top_risk(self, tmp_path):
-        fp = {
+        # topRiskContracts lives on attack-surface.json, not the fingerprint (#1119)
+        atk = {
             "topRiskContracts": [
                 {"name": "Vault", "abi": SAMPLE_ABI},
             ],
         }
         result = run_handler_scaffolding(
-            tmp_path, fp, {}, output_dir=tmp_path, skip_tools=True,
+            tmp_path, {}, {}, output_dir=tmp_path, skip_tools=True,
+            attack_surface=atk,
         )
         assert len(result) == 1
         assert result[0].contract == "Vault"
         assert (tmp_path / "handlers").is_dir()
+
+    def test_attack_surface_entries_enriched_with_abi(self, tmp_path):
+        # Real attack-surface.json exposes contracts under ``attackSurface`` as
+        # {target, priority, rationale} (no ABI); the function set is recovered
+        # from the fingerprint's abiFingerprints, matched by name. (#1119)
+        atk = {"attackSurface": [{"target": "Vault", "priority": "high"}]}
+        fp = {"abiFingerprints": [{"name": "Vault", "recoveredABI": SAMPLE_ABI}]}
+        result = run_handler_scaffolding(
+            tmp_path, fp, {}, output_dir=tmp_path, skip_tools=True,
+            attack_surface=atk,
+        )
+        assert len(result) == 1
+        assert result[0].contract == "Vault"
+        # ABI-derived function signatures made it into the scaffold
+        assert any("deposit" in f for f in result[0].functions)
+
+    def test_source_only_audit_gets_scaffolds_without_abi(self, tmp_path):
+        # Offline/source-only audits have no recovered ABI; they must still get
+        # a (function-less) scaffold per top-risk contract rather than nothing. (#1119)
+        atk = {"attackSurface": [{"target": "Vault"}, {"target": "Pool"}]}
+        result = run_handler_scaffolding(
+            tmp_path, {}, {}, output_dir=tmp_path, skip_tools=True,
+            attack_surface=atk,
+        )
+        assert {s.contract for s in result} == {"Vault", "Pool"}
+
+    def test_top_risk_not_read_from_fingerprint(self, tmp_path):
+        # Guard against regressing to the buggy fingerprint read.
+        fp = {"topRiskContracts": [{"name": "Vault", "abi": SAMPLE_ABI}]}
+        result = run_handler_scaffolding(
+            tmp_path, fp, {}, output_dir=tmp_path, skip_tools=True,
+        )
+        assert result == []
 
     def test_with_abi_fingerprints(self, tmp_path):
         fp = {
@@ -195,10 +300,18 @@ class TestInferCampaignConfig:
         assert cfg["allContracts"] is True
 
     def test_async_boundaries(self):
-        fp = {"asyncBoundaries": [{"pattern": "queue"}]}
-        cfg = _infer_campaign_config(fp)
+        # asyncBoundaries lives on attack-surface.json, not the fingerprint (#1127)
+        atk = {"asyncBoundaries": [{"pattern": "queue"}]}
+        cfg = _infer_campaign_config({}, atk)
         assert cfg["seqLen"] == 200
         assert cfg["testLimit"] == 100000
+
+    def test_async_boundaries_not_read_from_fingerprint(self):
+        # Guard: async boundaries on the fingerprint must NOT trigger the deep
+        # campaign — the field is only honoured off the attack surface. (#1127)
+        cfg = _infer_campaign_config({"asyncBoundaries": [{"pattern": "queue"}]})
+        assert cfg["seqLen"] == 100
+        assert cfg["testLimit"] == 50000
 
     def test_simple(self):
         cfg = _infer_campaign_config({})
@@ -290,6 +403,18 @@ class TestGenerateAdversarialMocks:
         generate_adversarial_mocks(tmp_path, fp, output_dir=tmp_path)
         mock_files = list((tmp_path / "mocks").glob("*.sol"))
         assert len(mock_files) >= 1
+
+    def test_mocks_have_no_unrendered_braces(self, tmp_path):
+        # Templates use .format-style {{ }} but were emitted verbatim, so mocks
+        # shipped with literal double braces and never compiled. (#1115)
+        fp = {"dependencies": [{"type": "ERC-20", "name": "token"}]}
+        generate_adversarial_mocks(tmp_path, fp, output_dir=tmp_path)
+        sols = list((tmp_path / "mocks").glob("*.sol"))
+        assert sols
+        for f in sols:
+            text = f.read_text()
+            assert "{{" not in text and "}}" not in text
+            assert text.count("{") == text.count("}")  # balanced → compilable
 
 
 # ── Invariant triage ────────────────────────────────────────────────────
@@ -477,14 +602,14 @@ class TestRunSemiAutomatedTesting:
         assert "aggregatedResults" in d
 
     def test_with_erc20_deps(self, tmp_path):
-        fp = {
-            "dependencies": [{"type": "ERC-20", "name": "USDC"}],
-            "topRiskContracts": [{"name": "Pool", "abi": SAMPLE_ABI}],
-        }
+        fp = {"dependencies": [{"type": "ERC-20", "name": "USDC"}]}
+        # topRiskContracts is sourced from attack-surface.json (#1119)
+        atk = {"topRiskContracts": [{"name": "Pool", "abi": SAMPLE_ABI}]}
         invs = {"accounting": [{"id": "A1", "description": "solvency check"}]}
         result = run_semi_automated_testing(
             tmp_path, fp, {}, invs, {},
             output_dir=tmp_path, skip_tools=True,
+            attack_surface=atk,
         )
         assert len(result.handlerScaffolds) == 1
         assert len(result.adversarialMocks) >= 3
@@ -492,10 +617,11 @@ class TestRunSemiAutomatedTesting:
 
     def test_full_pipeline(self, tmp_path):
         fp = {
-            "topRiskContracts": [{"name": "Vault", "abi": SAMPLE_ABI}],
             "compositionModel": "multi-contract",
             "dependencies": [{"type": "oracle", "name": "chainlink"}],
         }
+        # topRiskContracts is sourced from attack-surface.json (#1119)
+        atk = {"topRiskContracts": [{"name": "Vault", "abi": SAMPLE_ABI}]}
         test_prep = {
             "discoveredInvariants": [
                 {"property": "bal >= 0", "confidence": "high", "category": "safety"},
@@ -508,6 +634,7 @@ class TestRunSemiAutomatedTesting:
         result = run_semi_automated_testing(
             tmp_path, fp, test_prep, invs, tm,
             output_dir=tmp_path, skip_tools=True,
+            attack_surface=atk,
         )
 
         # Handlers generated
@@ -721,6 +848,19 @@ class TestRunHandlerScaffoldingSoroban:
         for s in scaffolds:
             assert s.scaffoldPath.endswith(".rs")
 
+    def test_soroban_resolved_from_environment(self, tmp_path):
+        # framework lives on environment.json, not the fingerprint (#1112)
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "lib.rs").write_text("pub fn transfer(amount: i64) {}\n")
+        scaffolds = run_handler_scaffolding(
+            tmp_path, {}, {"items": []}, output_dir=tmp_path,
+            environment={"framework": "soroban"},
+        )
+        assert len(scaffolds) >= 1
+        for s in scaffolds:
+            assert s.scaffoldPath.endswith(".rs")
+
     def test_soroban_no_rs_files_empty_result(self, tmp_path):
         fp = {"framework": "soroban"}
         invs = {"items": []}
@@ -817,6 +957,30 @@ class TestGenerateAdversarialMocksSoroban:
         assert len(rs_files) >= 1
         content = rs_files[0].read_text()
         assert "transfer" in content or "balance" in content
+
+    def test_soroban_mocks_have_no_unrendered_braces(self, tmp_path):
+        # .format-escaped braces must be collapsed; the single-brace Rust import
+        # (use soroban_sdk::{...}) must survive — which is why replace() is used
+        # rather than .format(). (#1115)
+        fp = {"framework": "soroban"}
+        generate_adversarial_mocks(tmp_path, fp, output_dir=tmp_path)
+        rs_files = list((tmp_path / "mocks").rglob("*.rs"))
+        assert rs_files
+        for f in rs_files:
+            text = f.read_text()
+            assert "{{" not in text and "}}" not in text
+            assert "use soroban_sdk::{" in text  # single-brace import preserved
+
+    def test_soroban_resolved_from_environment(self, tmp_path):
+        # framework lives on environment.json, not the fingerprint — resolving
+        # it there (no fingerprint) must still pick the Soroban .rs path. (#1112)
+        mocks = generate_adversarial_mocks(
+            tmp_path, {}, output_dir=tmp_path,
+            environment={"framework": "soroban"},
+        )
+        assert len(mocks) >= 1
+        for m in mocks:
+            assert m.mockPath.endswith(".rs")
 
     def test_oracle_mock_generated_with_signals(self, tmp_path):
         fp = {"framework": "soroban", "category": "oracle"}
