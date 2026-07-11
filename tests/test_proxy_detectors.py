@@ -79,6 +79,50 @@ class TestArbitraryDelegatecall:
         """
         assert "arbitrary-delegatecall" not in _shapes(src)
 
+    def test_address_cast_target_flags(self):
+        # #1068: an `address(target).delegatecall` cast receiver.
+        src = """
+        contract Proxy {
+            function exec(address target, bytes calldata data) external {
+                (bool ok, ) = address(target).delegatecall(data);
+                require(ok);
+            }
+        }
+        """
+        assert "arbitrary-delegatecall" in _shapes(src)
+
+    def test_assembly_delegatecall_flags(self):
+        # #1068: the assembly `delegatecall(gas(), impl, …)` form — the norm for
+        # real proxies — must be detected.
+        src = """
+        contract Proxy {
+            fallback() external payable {
+                assembly {
+                    let impl := sload(0)
+                    calldatacopy(0, 0, calldatasize())
+                    let ok := delegatecall(gas(), impl, 0, calldatasize(), 0, 0)
+                    returndatacopy(0, 0, returndatasize())
+                    switch ok case 0 { revert(0, returndatasize()) }
+                    default { return(0, returndatasize()) }
+                }
+            }
+        }
+        """
+        assert "arbitrary-delegatecall" in _shapes(src)
+
+    def test_address_cast_immutable_is_quiet(self):
+        # The immutable-target exemption applies to the address-cast form too.
+        src = """
+        contract Proxy {
+            address immutable IMPL;
+            function exec(bytes calldata data) external {
+                (bool ok, ) = address(IMPL).delegatecall(data);
+                require(ok);
+            }
+        }
+        """
+        assert "arbitrary-delegatecall" not in _shapes(src)
+
     def test_no_delegatecall_quiet(self):
         assert "arbitrary-delegatecall" not in _shapes(
             "contract C { function f() external {} }")

@@ -16,7 +16,14 @@ _DISABLE_RE = re.compile(r"_disableInitializers\s*\(")
 _GAP_RE = re.compile(r"\b__gap\b")
 _IMMUTABLE_ADDR_RE = re.compile(
     r"\baddress\b[^;=]*\b(?:immutable|constant)\b[^;=]*\b(\w+)")
-_DELEGATECALL_RE = re.compile(r"(\w+)\s*\.\s*delegatecall\s*\(")
+# delegatecall as a member call, including an `address(impl)` cast receiver.
+_DELEGATECALL_MEMBER_RE = re.compile(
+    r"(?:address\s*\(\s*(\w+)\s*\)|(\w+))\s*\.\s*delegatecall\s*\(")
+# delegatecall as a raw assembly opcode — `delegatecall(gas(), impl, …)`, the
+# norm for real proxies. The target is the second argument; the match is anchored
+# so it is not preceded by `.` (that is the member form). (#1068)
+_DELEGATECALL_ASM_RE = re.compile(
+    r"(?<![.\w])delegatecall\s*\(\s*[^,()]*(?:\([^()]*\))?[^,()]*,\s*(\w+)")
 # A contract that declares at least one state variable (rough).
 _STATE_VAR_RE = re.compile(
     r"^\s*(?:mapping\s*\(|address\b|uint\d*\b|int\d*\b|bool\b|bytes\d*\b|string\b)"
@@ -55,6 +62,17 @@ class ProxyIssue:
 
 def _line_of(text: str, pos: int) -> int:
     return text.count("\n", 0, pos) + 1
+
+
+def _delegatecall_sites(text: str) -> list[tuple[int, str, str]]:
+    """(position, snippet, target) for every delegatecall — member call, an
+    `address(...)` cast receiver, or a raw assembly opcode."""
+    sites: list[tuple[int, str, str]] = []
+    for m in _DELEGATECALL_MEMBER_RE.finditer(text):
+        sites.append((m.start(), m.group(0).strip(), m.group(1) or m.group(2) or ""))
+    for m in _DELEGATECALL_ASM_RE.finditer(text):
+        sites.append((m.start(), "delegatecall(...)", m.group(1)))
+    return sorted(sites, key=lambda s: s[0])
 
 
 def _brace_body(text: str, open_brace: int) -> str:
@@ -103,13 +121,12 @@ def find_proxy_issues(sources: list[tuple[str, str]]) -> list[ProxyIssue]:
                     "equivalent check"))
 
         immutable_targets = set(_IMMUTABLE_ADDR_RE.findall(text))
-        for m in _DELEGATECALL_RE.finditer(text):
-            recv = m.group(1)
-            if recv == "this" or recv in immutable_targets:
+        for pos, snippet, target in _delegatecall_sites(text):
+            if target == "this" or target in immutable_targets:
                 continue
             issues.append(ProxyIssue(
-                "arbitrary-delegatecall", path, _line_of(text, m.start()),
-                m.group(0).strip(), f"delegatecall to a non-immutable target ({recv}); "
+                "arbitrary-delegatecall", path, _line_of(text, pos),
+                snippet, f"delegatecall to a non-immutable target ({target}); "
                 "if caller-controlled it executes arbitrary code in this contract's "
                 "storage"))
     return issues
