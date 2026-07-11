@@ -32,6 +32,27 @@ def test_calibrate_thresholds_replaces_placeholder():
     assert "X%" not in monitors[0].threshold
 
 
+def test_calibrate_thresholds_replaces_word_placeholder():
+    # #1244: the value-movement monitor ships "> configured per-tx and per-day
+    # cap" (no literal "X"); it must still be calibrated to a concrete value.
+    from audit_core.models import Monitor
+    monitors = [Monitor(id="M1", type="value-movement",
+                        threshold="> configured per-tx and per-day cap")]
+    changed = calibrate_thresholds(monitors)
+    assert changed == 1
+    assert "configured" not in monitors[0].threshold
+    assert any(c.isdigit() for c in monitors[0].threshold)
+
+
+def test_calibrate_thresholds_leaves_concrete_value():
+    # A concrete default (has numbers) is not re-flagged as a placeholder.
+    from audit_core.models import Monitor
+    monitors = [Monitor(id="M1", type="value-movement",
+                        threshold="> 50000 USD per tx or > 250000 USD per day")]
+    changed = calibrate_thresholds(monitors)
+    assert changed == 0
+
+
 def test_run_populates_manual_fields(tmp_path):
     monitoring = _plan(tmp_path)
     result = run_manual_monitoring(
