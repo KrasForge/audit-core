@@ -130,6 +130,21 @@ contract LendingSafe {
 }
 """
 
+# Bad: completeQueuedWithdrawal decrements a balance but never marks the queue
+# record processed — the bare `-=` must not be read as "done". (#1075)
+QUEUE_BAD_DECREMENT = """
+contract Withdrawals2 is IDelegationManager {
+    struct Withdrawal { address staker; uint256 amount; }
+    mapping(bytes32 => Withdrawal) public queuedWithdrawals;
+    mapping(address => uint256) public totalQueued;
+    function completeQueuedWithdrawal(bytes32 root) external {
+        Withdrawal memory w = queuedWithdrawals[root];
+        totalQueued[w.staker] -= w.amount;
+        token.safeTransfer(w.staker, w.amount);
+    }
+}
+"""
+
 # Not a restaking file: out of scope, ignored.
 NOT_RESTAKING = """
 contract Plain {
@@ -156,6 +171,11 @@ def test_withdrawal_queue_accounting_flagged():
 
 def test_withdrawal_queue_marked_quiet():
     assert _shapes(QUEUE_GOOD) == set()
+
+
+def test_bare_decrement_not_marked_done():
+    # #1075: a `-=` decrement is not a record-specific "done" marker.
+    assert "withdrawal-queue-accounting" in _shapes(QUEUE_BAD_DECREMENT)
 
 
 def test_slashing_accounting_flagged():

@@ -59,6 +59,21 @@ contract H is BaseHook {
 }
 """
 
+# Modern v4-periphery hook: BaseHook finalizes beforeSwap and the hook overrides
+# `_beforeSwap`; the beforeSwap permission bit must map to the `_` override. (#1073)
+MODERN_HOOK = """
+contract ModernHook is BaseHook {
+    function _beforeSwap(address, PoolKey calldata, IPoolManager.SwapParams calldata, bytes calldata)
+        internal override returns (bytes4, BeforeSwapDelta, uint24) {
+        require(msg.sender == address(poolManager));
+        return (BaseHook._beforeSwap.selector, toBeforeSwapDelta(0, 0), 0);
+    }
+    function getHookPermissions() public pure returns (Hooks.Permissions memory) {
+        return Hooks.Permissions({beforeSwap: true});
+    }
+}
+"""
+
 NOT_A_HOOK = """
 contract Token {
     function transfer(address to, uint256 a) external { bal[to] += a; }
@@ -88,6 +103,11 @@ def test_hook_reentrancy_flagged():
 
 def test_permission_mismatch_flagged():
     assert "permission-mismatch" in _shapes(PERMISSION_MISMATCH)
+
+
+def test_underscore_override_no_permission_mismatch():
+    # #1073: a `_beforeSwap` override satisfies the beforeSwap permission bit.
+    assert "permission-mismatch" not in _shapes(MODERN_HOOK)
 
 
 def test_good_hook_quiet():

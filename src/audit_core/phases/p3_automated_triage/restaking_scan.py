@@ -79,12 +79,14 @@ _WITHDRAWAL_REC_RE = re.compile(
 _PAYOUT_RE = re.compile(
     r"\b_mint\s*\(|\.transfer\s*\(|\.safeTransfer\s*\(|_withdraw\s*\(|_burn\s*\("
     r"|payable\s*\([^)]*\)\s*\.\s*(?:transfer|send)\s*\(")
-# Marking a queued withdrawal processed so it cannot be replayed.
+# Marking a queued withdrawal processed so it cannot be replayed. Restricted to
+# the record's own delete / flag / zeroing / pop / a replay guard — a bare `-=`
+# (any decrement, e.g. the payout itself) and a bare `require(arr[…])` are NOT
+# record-specific and used to suppress the finding on any decrement. (#1075)
 _MARK_DONE_RE = re.compile(
     r"delete\s+\w|completed?\w*\s*=\s*true|claimed\w*\s*=\s*true"
     r"|processed\w*\s*=\s*true|finalized\w*\s*=\s*true"
-    r"|\w+\s*\[[^\]]*\]\s*=\s*(?:0|false)|\.pop\s*\(|-=|require\s*\(\s*!\s*\w"
-    r"|require\s*\(\s*\w+\s*\[[^\]]*\]")
+    r"|\w+\s*\[[^\]]*\]\s*=\s*(?:0|false)|\.pop\s*\(|require\s*\(\s*!\s*\w")
 
 # -- collateral depeg ---------------------------------------------------------
 _LST_RATE_READ_RE = re.compile(

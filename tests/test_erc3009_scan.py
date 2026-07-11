@@ -77,6 +77,43 @@ contract Token3009Safe {
 }
 """
 
+# Bad integrator whose body mentions entryPoint / registry — the substring "try"
+# inside those words must not be mistaken for a real try/catch. (#1071)
+BAD_INTEGRATOR_ENTRYPOINT = """
+contract Relayer {
+    address public entryPoint;
+    address public registry;
+    function relay(
+        address token, address from, uint256 value,
+        uint256 validAfter, uint256 validBefore, bytes32 nonce,
+        uint8 v, bytes32 r, bytes32 s
+    ) external {
+        require(msg.sender == entryPoint, "only entryPoint");
+        IERC3009(token).transferWithAuthorization(
+            from, address(this), value, validAfter, validBefore, nonce, v, r, s);
+    }
+}
+"""
+
+# Good integrator that wraps the relay in a real try/catch.
+GOOD_INTEGRATOR_TRYCATCH = """
+contract VaultTry {
+    function deposit(
+        address token, address from, uint256 value,
+        uint256 validAfter, uint256 validBefore, bytes32 nonce,
+        uint8 v, bytes32 r, bytes32 s
+    ) external {
+        try IERC3009(token).transferWithAuthorization(
+            from, address(this), value, validAfter, validBefore, nonce, v, r, s
+        ) {
+            _credit(from, value);
+        } catch {
+            revert("relay failed");
+        }
+    }
+}
+"""
+
 # Not an ERC-3009 contract at all.
 NOT_3009 = """
 contract Token {
@@ -103,6 +140,18 @@ def test_missing_validity_window_flagged():
 
 def test_good_integrator_quiet():
     assert _shapes(GOOD_INTEGRATOR) == set()
+
+
+def test_entrypoint_substring_not_trycatch():
+    # #1071: "try" inside entryPoint/registry must not suppress the detector.
+    assert "erc3009-transferwithauth-frontrunnable" in _shapes(
+        BAD_INTEGRATOR_ENTRYPOINT)
+
+
+def test_real_trycatch_quiet():
+    # A genuine try/catch around the relay is not front-runnable griefing.
+    assert "erc3009-transferwithauth-frontrunnable" not in _shapes(
+        GOOD_INTEGRATOR_TRYCATCH)
 
 
 def test_good_impl_quiet():

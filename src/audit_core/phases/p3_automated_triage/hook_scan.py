@@ -172,8 +172,10 @@ def find_hook_issues(sources: list[tuple[str, str]]) -> list[HookIssue]:
         if perm_block is not None:
             block_text, block_line = perm_block
             for flag, fn in _PERMISSION_FLAGS.items():
+                # Modern v4-periphery hooks override the `_`-prefixed internal
+                # (BaseHook finalizes the public beforeSwap etc.), so accept it. (#1073)
                 if re.search(rf"\b{flag}\s*:\s*true\b", block_text) \
-                        and fn not in defined:
+                        and fn not in defined and f"_{fn}" not in defined:
                     issues.append(HookIssue(
                         "permission-mismatch", path, block_line,
                         f"{flag}: true",
