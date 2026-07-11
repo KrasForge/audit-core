@@ -1006,7 +1006,10 @@ async def trust_boundaries(
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
-    result = run_trust_boundaries(r, actors, fp, atk, tm, output_dir=p2)
+    env = _upstream(o, "p1_fingerprinting", "environment.json")
+    result = run_trust_boundaries(
+        r, actors, fp, atk, tm, environment=env, output_dir=p2,
+    )
     out = tm.copy()
     out.update(result.to_dict())
     return await _write_and_return(p2 / "threat-model.json", out, ctx)
