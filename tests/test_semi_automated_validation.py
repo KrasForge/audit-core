@@ -320,6 +320,14 @@ class TestValidateClassifications:
         assert count == 1
         assert candidates[0].suggestedClassification == "trust-violation"
 
+    def test_trusted_invalid_classification_reinferred(self):
+        # A trusted actor carrying an INVALID class is cleared and then
+        # re-inferred to trust-violation, not left blank. (#1164)
+        candidates = [_cand(classification="not-a-real-class", privilege="trusted")]
+        count = validate_classifications(candidates, {})
+        assert count == 1
+        assert candidates[0].suggestedClassification == "trust-violation"
+
     def test_all_valid_classifications(self):
         valid = [
             "theft", "insolvency", "permanent-freeze", "temporary-freeze",
