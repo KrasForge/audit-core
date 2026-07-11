@@ -594,6 +594,50 @@ class TestAggregateResults:
         agg = aggregate_results(tmp_path, {})
         assert agg["totalProven"] == 1
 
+    def test_coverage_delta_populated(self, tmp_path):
+        # 5C campaign run reports higher coverage than the 5A baseline (#1126).
+        results = {
+            "testRuns": [
+                {"method": "invariant-fuzz", "property": "p", "result": "pass",
+                 "coverage": "90%"},
+            ],
+            "violations": [],
+            "provenProperties": [],
+        }
+        (tmp_path / "campaign.json").write_text(json.dumps(results))
+        prep = {"existingSuiteResults": {"coverage": {"lines": 70.0}}}
+        agg = aggregate_results(tmp_path, prep)
+        assert agg["coverageDelta"] == {
+            "before": 70.0, "after": 90.0, "delta": 20.0,
+        }
+
+    def test_coverage_delta_zero_when_identical(self, tmp_path):
+        # Identical before/after coverage → explicit zero delta, not empty (#1126).
+        results = {
+            "testRuns": [
+                {"method": "unit", "property": "p", "result": "pass",
+                 "coverage": "80%"},
+            ],
+            "violations": [],
+            "provenProperties": [],
+        }
+        (tmp_path / "campaign.json").write_text(json.dumps(results))
+        prep = {"existingSuiteResults": {"coverage": {"overall": 80}}}
+        agg = aggregate_results(tmp_path, prep)
+        assert agg["coverageDelta"]["delta"] == 0.0
+        assert agg["coverageDelta"]  # populated, not the old always-empty bug
+
+    def test_coverage_delta_empty_when_no_data(self, tmp_path):
+        # No coverage on either side → genuinely empty, not fabricated.
+        results = {
+            "testRuns": [{"method": "unit", "property": "p", "result": "pass"}],
+            "violations": [],
+            "provenProperties": [],
+        }
+        (tmp_path / "campaign.json").write_text(json.dumps(results))
+        agg = aggregate_results(tmp_path, {})
+        assert agg["coverageDelta"] == {}
+
 
 # ── Orchestrator ─────────────────────────────────────────────────────────
 

@@ -1373,6 +1373,77 @@ def triage_invariants(
 # ── 5B.5  Result Aggregation ────────────────────────────────────────────
 
 
+def _parse_coverage_pct(value: object) -> float | None:
+    """Coerce a coverage value to a float percentage.
+
+    Accepts plain numbers (``72``, ``72.5``) or strings that embed a number
+    (``"72%"``, ``"72.5"``).  Returns ``None`` when no numeric coverage can be
+    extracted, so callers can distinguish "no data" from a genuine ``0``.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        m = re.search(r"-?\d+(?:\.\d+)?", value)
+        if m:
+            return float(m.group())
+    return None
+
+
+def _baseline_coverage_pct(coverage: object) -> float | None:
+    """Reduce a 5A baseline ``coverage`` dict to a single overall percentage.
+
+    Prefers an explicit overall/total/lines-style key; otherwise averages the
+    numeric metric values.  Returns ``None`` when the dict carries no numeric
+    coverage (the existing 5A parsers leave it empty unless a pre-formatted
+    test-prep supplies it).
+    """
+    if not isinstance(coverage, dict) or not coverage:
+        return None
+    for preferred in ("overall", "total", "lines", "line", "statements"):
+        for key, val in coverage.items():
+            if isinstance(key, str) and key.lower() == preferred:
+                pct = _parse_coverage_pct(val)
+                if pct is not None:
+                    return pct
+    nums = [
+        pct
+        for val in coverage.values()
+        if (pct := _parse_coverage_pct(val)) is not None
+    ]
+    if nums:
+        return sum(nums) / len(nums)
+    return None
+
+
+def _compute_coverage_delta(
+    existing_suite: dict,
+    run_coverages: list[float],
+) -> dict:
+    """Compute the coverage delta of 5C testing against the 5A baseline.
+
+    ``before`` is the existing suite's overall coverage (5A); ``after`` is the
+    highest coverage observed across the 5C campaign runs (coverage is
+    cumulative, so the campaign reaching the most reflects the post-campaign
+    state).  ``delta`` is ``after - before`` — the additional coverage 5C
+    achieved beyond the existing suite.  Degrades to ``{}`` only when neither
+    side reports any numeric coverage.
+    """
+    before = _baseline_coverage_pct((existing_suite or {}).get("coverage"))
+    after = max(run_coverages) if run_coverages else None
+    if before is None and after is None:
+        return {}
+    delta: dict = {}
+    if before is not None:
+        delta["before"] = round(before, 4)
+    if after is not None:
+        delta["after"] = round(after, 4)
+    if before is not None and after is not None:
+        delta["delta"] = round(after - before, 4)
+    return delta
+
+
 def aggregate_results(
     output_dir: Path | None,
     test_prep: dict,
@@ -1405,6 +1476,7 @@ def aggregate_results(
     # Scan for test result files using the 5C scanner
     detected = scan_result_files(output_dir)
     tested_props: set[str] = set()
+    run_coverages: list[float] = []
 
     for path, fmt in detected:
         runs, viols, proven = collect_results_from_file(path, fmt)
@@ -1419,6 +1491,9 @@ def aggregate_results(
             for r in runs:
                 if r.property:
                     tested_props.add(r.property.strip().lower())
+                pct = _parse_coverage_pct(getattr(r, "coverage", "") or "")
+                if pct is not None:
+                    run_coverages.append(pct)
 
     agg["testedInvariants"] = len(tested_props)
 
@@ -1437,14 +1512,19 @@ def aggregate_results(
         f"{agg['totalRuns']} runs, {agg['totalViolations']} violations, "
         f"{agg['totalProven']} proven"
     )
-    return _finalise_agg(agg, test_prep)
+    return _finalise_agg(agg, test_prep, run_coverages)
 
 
-def _finalise_agg(agg: dict, test_prep: dict) -> dict:
-    """Merge existing suite stats into aggregation dict."""
+def _finalise_agg(
+    agg: dict,
+    test_prep: dict,
+    run_coverages: list[float] | None = None,
+) -> dict:
+    """Merge existing suite stats and the coverage delta into ``agg``."""
     existing = test_prep.get("existingSuiteResults") or {}
     agg["existingSuitePassed"] = existing.get("passed", 0)
     agg["existingSuiteFailed"] = existing.get("failed", 0)
+    agg["coverageDelta"] = _compute_coverage_delta(existing, run_coverages or [])
     return agg
 
 
