@@ -270,6 +270,45 @@ def test_check_upgradeability_no_slither(tmp_path: Path) -> None:
     assert checks[1].tool == "graph-analysis-upgrade"
 
 
+def test_two_step_role_missing_accept_flagged(tmp_path: Path) -> None:
+    # #1269: read traitAnalysis.authGraph.entries[].node/authTraits (not the
+    # non-existent authGraph.traits[].selectors).
+    ga = {"traitAnalysis": {"authGraph": {"entries": [
+        {"node": "Vault.transferOwnership", "authTraits": ["onlyOwner"]},
+    ]}}}
+    with patch("audit_core.phases.p4_manual_review.automated_review_prep.which", return_value=None):
+        checks = check_upgradeability(tmp_path, skip_tools=False, graph_analysis=ga)
+    two_step = next(c for c in checks if c.tool == "two-step-role-scan")
+    assert two_step.passed is False
+    assert any("two-step" in f.lower() for f in two_step.findings)
+
+
+def test_two_step_role_with_accept_ok(tmp_path: Path) -> None:
+    ga = {"traitAnalysis": {"authGraph": {"entries": [
+        {"node": "Vault.transferOwnership", "authTraits": ["onlyOwner"]},
+        {"node": "Vault.acceptOwnership", "authTraits": ["onlyPendingOwner"]},
+    ]}}}
+    with patch("audit_core.phases.p4_manual_review.automated_review_prep.which", return_value=None):
+        checks = check_upgradeability(tmp_path, skip_tools=False, graph_analysis=ga)
+    two_step = next(c for c in checks if c.tool == "two-step-role-scan")
+    assert two_step.passed is True
+
+
+def test_graph_delegatecall_boundary_flagged(tmp_path: Path) -> None:
+    # #1269: delegatecall detection from externalCalls[].callType, using
+    # fromFunction/toFunction (not isDelegateCall/from_name/to_name).
+    ga = {"callGraph": {"externalCalls": [
+        {"fromFunction": "Proxy.fallback", "toFunction": "Impl.exec",
+         "callType": "delegatecall", "trustLevel": "untrusted"},
+    ]}}
+    with patch("audit_core.phases.p4_manual_review.automated_review_prep.which", return_value=None):
+        checks = check_upgradeability(tmp_path, skip_tools=False, graph_analysis=ga)
+    graph_check = next(c for c in checks if c.tool == "graph-analysis-upgrade")
+    assert graph_check.passed is False
+    assert any("delegatecall boundary" in f.lower()
+               and "Proxy.fallback" in f for f in graph_check.findings)
+
+
 # ── 4A.5 gas patterns ───────────────────────────────────────────────────
 
 

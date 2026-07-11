@@ -947,22 +947,25 @@ def _two_step_role_check(repo: Path, ga: dict) -> UpgradeCheck:
     findings = []
     passed = True
 
-    auth_graph = ga.get("authGraph", {})
-    traits = auth_graph.get("traits", [])
+    # authGraph is nested under traitAnalysis as AuthTraitGraph{entries,
+    # unprotectedStructs}; each entry is {node, authTraits, inherited, note}.
+    auth_graph = (ga.get("traitAnalysis") or {}).get("authGraph", {})
+    entries = auth_graph.get("entries", [])
 
     has_transfer = False
     has_accept = False
 
     # Simple semantic check from Graph Analysis Auth Traits
-    for trait in traits:
-        for selector in trait.get("selectors", []):
-            name = selector.get("name", "").lower()
-            if "transfer" in name and ("owner" in name or "admin" in name):
-                has_transfer = True
-            if "accept" in name and ("owner" in name or "admin" in name):
-                has_accept = True
-            if "claim" in name and ("owner" in name or "admin" in name):
-                has_accept = True
+    for entry in entries:
+        node = (entry.get("node") or "").lower()
+        traits_text = " ".join(entry.get("authTraits") or []).lower()
+        name = f"{node} {traits_text}"
+        if "transfer" in name and ("owner" in name or "admin" in name):
+            has_transfer = True
+        if "accept" in name and ("owner" in name or "admin" in name):
+            has_accept = True
+        if "claim" in name and ("owner" in name or "admin" in name):
+            has_accept = True
 
     if has_transfer and not has_accept:
         passed = False
@@ -984,21 +987,17 @@ def _graph_analysis_upgrade_check(ga: dict) -> UpgradeCheck:
     passed = True
 
     call_graph = ga.get("callGraph", {})
-    sinks = call_graph.get("sinks", [])
 
-    # Look for delegatecall sinks
-    for sink in sinks:
-        if sink.get("type", "") == "delegatecall":
+    # Delegatecall boundaries live on externalCalls (GraphExternalCall carries
+    # callType/fromFunction/toFunction); CallGraphSink is only {function,
+    # contract} and has no call type, so it can't flag delegatecalls.
+    for call in call_graph.get("externalCalls", []):
+        if (call.get("callType") or "").lower() == "delegatecall":
             passed = False
-            msg = f"Delegatecall sink found at {sink.get('file', '?')} : {sink.get('line', '?')}"
-            findings.append(msg)
-
-    # Initialization boundaries spanning multiple contracts
-    chains = call_graph.get("externalCalls", [])  # or CrossContractChain depending on AST
-    for call in chains:
-        if call.get("isDelegateCall"):
-            passed = False
-            findings.append(f"External delegatecall boundary: {call.get('from_name', '')} -> {call.get('to_name', '')}")
+            findings.append(
+                "External delegatecall boundary: "
+                f"{call.get('fromFunction', '')} -> {call.get('toFunction', '')}"
+            )
 
     if not findings:
         findings.append("No unsafe graph analysis upgrade boundaries or delegatecall sinks found.")
