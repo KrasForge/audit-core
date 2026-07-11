@@ -179,6 +179,19 @@ class TestParseForgeTestResults:
         runs = parse_forge_test_results(FORGE_JSON)
         assert all(r.target == "test/Vault.t.sol:VaultTest" for r in runs)
 
+    def test_carries_findingId_from_tagged_test(self, tmp_path):
+        # #1270: a finding-tagged forge test carries its finding id onto the run
+        # (and, via collect_results_from_file, onto the derived violation).
+        raw = json.dumps({"test/Vault.t.sol:VaultTest": {"test_results": {
+            "test_solvency()": {"status": "Failure", "findingId": "F-021"},
+        }}})
+        runs = parse_forge_test_results(raw)
+        assert runs[0].findingId == "F-021"
+        p = tmp_path / "forge_tagged.json"
+        p.write_text(raw)
+        _, viols, _ = collect_results_from_file(p, "forge")
+        assert viols[0].findingId == "F-021"
+
 
 # ── Echidna parser ───────────────────────────────────────────────────────
 
@@ -220,6 +233,17 @@ class TestParseEchidnaResults:
         assert len(runs) == 3
         assert len(viols) == 1
 
+    def test_carries_findingId_from_tagged_property(self):
+        # #1270: a finding-targeted harness tags the property with its finding
+        # id; the parser must carry it onto the run and the violation.
+        raw = json.dumps([
+            {"name": "prop_solvency", "status": "failed",
+             "counterexample": [], "findingId": "F-009"},
+        ])
+        runs, viols = parse_echidna_results(raw)
+        assert runs[0].findingId == "F-009"
+        assert viols[0].findingId == "F-009"
+
 
 # ── Medusa parser ────────────────────────────────────────────────────────
 
@@ -253,6 +277,16 @@ class TestParseMedusaResults:
         data = json.loads(MEDUSA_JSON)["propertyTests"]
         runs, viols = parse_medusa_results(json.dumps(data))
         assert len(runs) == 2
+
+    def test_carries_findingId_from_tagged_property(self):
+        # #1270: carry the finding id a harness tagged onto the property.
+        raw = json.dumps({"propertyTests": [
+            {"name": "invariant_noSandwich", "status": "failed",
+             "findingId": "F-013"},
+        ]})
+        runs, viols = parse_medusa_results(raw)
+        assert runs[0].findingId == "F-013"
+        assert viols[0].findingId == "F-013"
 
 
 # ── Generic parser ───────────────────────────────────────────────────────
@@ -445,6 +479,47 @@ class TestUpdateFindings:
         result = update_findings_with_violations(findings, viols)
         assert len(result["findings"]) == 2
         assert result["findings"][0]["title"] == "existing"
+
+    def test_matches_by_findingId_not_title(self):
+        # #1270 lock-in: a tool-derived violation carrying a findingId joins its
+        # finding by id even though the fuzzer's property name != the finding
+        # title. The finding is updated in place; no DYN-* orphan is created.
+        findings = {"findings": [
+            {"id": "F-007", "title": "Reentrancy in withdraw",
+             "severity": "high", "source": "manual"},
+        ]}
+        viols = [Violation(
+            property="prop_no_reentrancy", tool="echidna",
+            method="invariant-fuzz", counterexample="deposit->withdraw",
+            findingId="F-007",
+        )]
+        result = update_findings_with_violations(findings, viols)
+        assert len(result["findings"]) == 1  # no orphan appended
+        f = result["findings"][0]
+        assert f["id"] == "F-007"
+        assert f["dynamicallyConfirmed"] is True
+        assert f["dynamicConfirmation"]["tool"] == "echidna"
+        assert f["severity"] == "high"  # existing severity not downgraded
+        assert not any(it["id"].startswith("DYN-") for it in result["findings"])
+
+    def test_falls_back_to_title_when_no_id(self):
+        # A violation with no findingId still joins by property→title.
+        findings = {"findings": [
+            {"id": "F-001", "title": "Reentrancy in Withdraw", "source": "manual"},
+        ]}
+        viols = [Violation(property="reentrancy in withdraw", tool="echidna")]
+        result = update_findings_with_violations(findings, viols)
+        assert len(result["findings"]) == 1  # matched by title, not orphaned
+        assert result["findings"][0]["dynamicallyConfirmed"] is True
+
+    def test_unknown_findingId_and_title_orphans_carrying_id(self):
+        # A findingId that matches no finding (and no title match) still orphans,
+        # but the orphan keeps the violation's id rather than a DYN-* label.
+        findings = {"findings": [{"id": "F-001", "title": "existing"}]}
+        viols = [Violation(property="prop_x", findingId="GH-42", tool="medusa")]
+        result = update_findings_with_violations(findings, viols)
+        assert len(result["findings"]) == 2
+        assert result["findings"][1]["id"] == "GH-42"
 
 
 # ── update_untested_invariants ───────────────────────────────────────────

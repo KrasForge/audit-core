@@ -106,6 +106,9 @@ def parse_forge_test_results(raw: str) -> list[SuiteRun]:
                 duration=duration_str,
                 coverage="",
                 notes=f"gas={gas}" if gas else "",
+                # Preserve a finding id if a finding-targeted harness tagged the
+                # test, so a failing run's violation joins back by id (#1270).
+                findingId=str(t.get("findingId") or ""),
                 ))
     return runs
 
@@ -161,6 +164,10 @@ def parse_echidna_results(raw: str) -> tuple[list[SuiteRun], list[Violation]]:
         status = (entry.get("status") or "").lower()
         ce = entry.get("counterexample") or entry.get("reproducer") or ""
         ce_str = json.dumps(ce) if isinstance(ce, (dict, list)) else str(ce) if ce else ""
+        # Carry the originating finding id if a finding-targeted harness tagged
+        # the property, so a failed property joins back to its finding by id
+        # rather than orphaning as a DYN-* entry (#1270).
+        finding_id = str(entry.get("findingId") or "")
 
         result_str = "pass"
         if status in ("failed", "falsified"):
@@ -177,6 +184,7 @@ def parse_echidna_results(raw: str) -> tuple[list[SuiteRun], list[Violation]]:
             property=name,
             result=result_str,
             counterexample=ce_str,
+            findingId=finding_id,
         ))
 
         if result_str == "fail":
@@ -186,6 +194,7 @@ def parse_echidna_results(raw: str) -> tuple[list[SuiteRun], list[Violation]]:
                 tool="echidna",
                 counterexample=ce_str,
                 severity="",
+                findingId=finding_id,
             ))
 
     return runs, violations
@@ -225,6 +234,10 @@ def parse_medusa_results(raw: str) -> tuple[list[SuiteRun], list[Violation]]:
         status = (entry.get("status") or "").lower()
         ce = entry.get("counterexample") or entry.get("sequence") or ""
         ce_str = json.dumps(ce) if isinstance(ce, (dict, list)) else str(ce) if ce else ""
+        # Carry the originating finding id if a finding-targeted harness tagged
+        # the property, so a failed property joins back to its finding by id
+        # rather than orphaning as a DYN-* entry (#1270).
+        finding_id = str(entry.get("findingId") or "")
 
         result_str = "pass"
         if status in ("failed", "falsified"):
@@ -241,6 +254,7 @@ def parse_medusa_results(raw: str) -> tuple[list[SuiteRun], list[Violation]]:
             property=name,
             result=result_str,
             counterexample=ce_str,
+            findingId=finding_id,
         ))
 
         if result_str == "fail":
@@ -250,6 +264,7 @@ def parse_medusa_results(raw: str) -> tuple[list[SuiteRun], list[Violation]]:
                 tool="medusa",
                 counterexample=ce_str,
                 severity="",
+                findingId=finding_id,
             ))
 
     return runs, violations
@@ -454,7 +469,8 @@ def collect_results_from_file(
 
     if fmt == "forge":
         runs = parse_forge_test_results(raw)
-        # Extract violations from failed runs
+        # Extract violations from failed runs, carrying any finding id the run
+        # preserved so the violation can join back to its finding by id (#1270).
         for r in runs:
             if r.result == "fail":
                 viols.append(Violation(
@@ -463,6 +479,7 @@ def collect_results_from_file(
                     tool=r.tool,
                     counterexample=r.counterexample,
                     severity="",
+                    findingId=r.findingId,
                 ))
     elif fmt == "echidna":
         runs, viols = parse_echidna_results(raw)
@@ -483,6 +500,7 @@ def collect_results_from_file(
                     tool=r.tool,
                     counterexample=r.counterexample,
                     severity="",
+                    findingId=r.findingId,
                 ))
 
     return runs, viols, proven
@@ -491,37 +509,84 @@ def collect_results_from_file(
 # ── Feedback: update findings + untested invariants ─────────────────────
 
 
+def _mark_dynamically_confirmed(finding: dict, v: Violation) -> None:
+    """Tag *finding* (in place) as dynamically reproduced by violation *v*.
+
+    Records the corroborating tool/method/counterexample so a finding whose
+    exploit a fuzzer actually broke reflects that, and fills a missing severity
+    from the violation. Never downgrades an existing severity.
+    """
+    finding["dynamicallyConfirmed"] = True
+    finding["dynamicConfirmation"] = {
+        "tool": v.tool,
+        "method": v.method,
+        "counterexample": v.counterexample,
+    }
+    if v.severity and not str(finding.get("severity") or "").strip():
+        finding["severity"] = v.severity
+
+
 def update_findings_with_violations(
     findings: dict,
     violations: list[Violation],
 ) -> dict:
-    """Promote violations to finding entries in findings.json.
+    """Fold dynamic-analysis violations back into findings.json.
 
-    Appends new entries to ``findings["findings"]`` (the real top-level list
-    key; ``ManualFindings`` has no ``items``) with a ``"dynamic"`` source
-    tag.  Deduplicates by property name.
+    A tool-derived violation is joined to an existing finding by **id first**
+    (``v.findingId == finding["id"]``), then by property→title as a fallback
+    when the violation carries no id (or its id matches nothing). A matched
+    finding is updated in place — tagged ``dynamicallyConfirmed`` with the
+    corroborating tool/method/counterexample — instead of the violation
+    orphaning as a fresh ``DYN-*`` entry whose originating finding never learns
+    its exploit was reproduced (#1270). Only a violation matching no existing
+    finding is appended as a new ``"dynamic"``-source entry (id = its
+    ``findingId`` if set, else ``DYN-NNN``).
+
+    ``findings["findings"]`` is the real top-level list key (``ManualFindings``
+    has no ``items``).
     """
     items = findings.get("findings") or []
-    existing = {
-        (it.get("property", "") or it.get("title", "")).strip().lower()
+    by_id = {
+        str(it.get("id") or "").strip(): it
+        for it in items
+        if isinstance(it, dict) and str(it.get("id") or "").strip()
+    }
+    by_title = {
+        key: it
         for it in items
         if isinstance(it, dict)
+        and (key := (it.get("property", "") or it.get("title", "")).strip().lower())
     }
 
     for v in violations:
-        key = v.property.strip().lower()
-        if not key or key in existing:
+        fid = (v.findingId or "").strip()
+        title_key = v.property.strip().lower()
+
+        # Match by id first, then fall back to the property→title join.
+        target = by_id.get(fid) if fid else None
+        if target is None and title_key:
+            target = by_title.get(title_key)
+
+        if target is not None:
+            _mark_dynamically_confirmed(target, v)
             continue
-        existing.add(key)
-        items.append({
-            "id": v.findingId or f"DYN-{len(items) + 1:03d}",
+
+        # Orphan: no existing finding matched → append a new dynamic entry.
+        new_id = fid or f"DYN-{len(items) + 1:03d}"
+        entry = {
+            "id": new_id,
             "title": v.property,
             "source": "dynamic",
             "method": v.method,
             "tool": v.tool,
             "severity": v.severity or "undetermined",
             "counterexample": v.counterexample,
-        })
+            "dynamicallyConfirmed": True,
+        }
+        items.append(entry)
+        by_id[new_id] = entry
+        if title_key:
+            by_title[title_key] = entry
 
     findings["findings"] = items
     return findings
