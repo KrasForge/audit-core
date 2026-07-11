@@ -260,7 +260,43 @@ contract Admin {
     funcs = {e.function for e in entries}
     assert "setFee" in funcs
     assert "pause" in funcs
-    assert "open" not in funcs
+    # #1089: open() writes state (x) with no access modifier, so it is now
+    # surfaced as an unguarded writer (empty modifiers) rather than dropped.
+    assert "open" in funcs
+    open_entry = next(e for e in entries if e.function == "open")
+    assert open_entry.modifiers == []
+
+
+def test_auth_py_surfaces_unguarded_state_writers(tmp_path: Path) -> None:
+    # #1089: 4A.2's documented output is the set of unguarded state-writing
+    # functions, but _MODIFIER_RE only matched functions that already carry a
+    # modifier, so unguarded writers were never produced. An external/public
+    # state-writer with no modifier must now appear with empty modifiers, while
+    # a guarded writer and a view function must not be flagged as unguarded.
+    _write(tmp_path / "contracts" / "Vault.sol", """
+pragma solidity ^0.8.0;
+contract Vault {
+    uint256 public fee;
+    address public owner;
+
+    function setFee(uint256 f) external { fee = f; }
+    function setOwner(address o) external onlyOwner { owner = o; }
+    function getFee() external view returns (uint256) { return fee; }
+}
+""")
+    entries = _auth_py(tmp_path, [tmp_path / "contracts"])
+    by_func = {e.function: e for e in entries}
+
+    # unguarded external state-writer is surfaced with empty modifiers …
+    assert "setFee" in by_func
+    assert by_func["setFee"].modifiers == []
+    assert "fee" in by_func["setFee"].stateVarsWritten
+
+    # … a guarded writer keeps its modifier (so 4B does not treat it unguarded) …
+    assert by_func["setOwner"].modifiers == ["onlyOwner"]
+
+    # … and a view function is never surfaced as an unguarded state-writer.
+    assert "getFee" not in by_func
 
 
 def test_auth_py_no_files(tmp_path: Path) -> None:
