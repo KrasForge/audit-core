@@ -167,11 +167,21 @@ def _boundaries_from_fingerprint(fingerprint: dict) -> list[TrustBoundary]:
     return results
 
 
-def _boundaries_from_chain_checks(fingerprint: dict) -> list[TrustBoundary]:
-    """Extract boundaries from Phase 1 chainChecks and unusual patterns."""
+def _boundaries_from_chain_checks(
+    fingerprint: dict, environment: dict | None = None,
+) -> list[TrustBoundary]:
+    """Extract boundaries from Phase 1 chainChecks and unusual patterns.
+
+    ``chainChecks`` is a field of ``environment.json`` (the Environment model,
+    populated by 1.1.3), not the Fingerprint — reading it off the fingerprint
+    alone always came back empty in a real pipeline, so the push0 / sequencer /
+    multi-chain boundaries never fired. Read environment first, fall back to the
+    fingerprint (proven pattern, mirrors environment_audit._environment_assumptions
+    and the #962 framework fix). (#1268)
+    """
     results: list[TrustBoundary] = []
 
-    cc = fingerprint.get("chainChecks", {})
+    cc = (environment or {}).get("chainChecks") or fingerprint.get("chainChecks", {})
     if cc:
         if cc.get("push0Risk"):
             results.append(TrustBoundary(
@@ -426,7 +436,7 @@ def run_trust_boundaries(
             fingerprint, actors, attack_surface,
         ))
     else:
-        boundaries.extend(_boundaries_from_chain_checks(fingerprint))
+        boundaries.extend(_boundaries_from_chain_checks(fingerprint, environment))
 
     boundaries.extend(_boundaries_from_attack_surface(attack_surface))
     boundaries = _dedup_boundaries(boundaries)

@@ -498,6 +498,19 @@ class TestSorobanOrchestrator:
         names = [b.name.lower() for b in result.trustBoundaries]
         assert any("invoke" in n or "cross-contract" in n for n in names)
 
+    def test_chain_checks_read_from_environment(self, tmp_path):
+        # #1268: chainChecks lives on environment.json (Environment model), not
+        # the Fingerprint. A fingerprint with NO chainChecks must still produce
+        # the push0 boundary when environment supplies chainChecks — otherwise the
+        # chain-check boundaries never fire in a real pipeline.
+        fp: dict = {}  # fingerprint.json carries no chainChecks
+        result = run_trust_boundaries(
+            tmp_path, {}, fp, {}, {},
+            environment={"chainChecks": {"push0Risk": True}}, output_dir=tmp_path,
+        )
+        names = [b.name.lower() for b in result.trustBoundaries]
+        assert any("push0" in n or "evm" in n for n in names)
+
 
 # ── CLI ────────────────────────────────────────────────────────────────────
 
