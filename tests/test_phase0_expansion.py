@@ -26,6 +26,7 @@ from audit_core.phases.p0_scoping.effort_estimation import (
     run_effort_estimate,
 )
 from audit_core.phases.p0_scoping.intake_readiness import (
+    _has_runnable_tests,
     build_questionnaire,
     compute_readiness,
     run_intake,
@@ -300,6 +301,16 @@ def test_run_engagement_terms_merges_input() -> None:
     assert terms.roeGate == "pass"
 
 
+def test_run_engagement_terms_scalar_over_nested_dataclass_ignored() -> None:
+    # #897: malformed input placing a scalar where a nested dataclass lives must
+    # be ignored, not clobber the sub-structure — otherwise compute_roe_gate
+    # would throw AttributeError on terms.nda.signed.
+    terms = run_engagement_terms({}, {"nda": "yes", "disclosure": 123})
+    assert terms.nda.signed is False  # dataclass preserved, not the string
+    gate, _gaps = compute_roe_gate(terms)  # must not raise
+    assert gate == "fail"
+
+
 # ── 0.9 client intake ───────────────────────────────────────────────────────
 
 
@@ -339,6 +350,29 @@ def test_readiness_gate_passes_when_ready(tmp_path: Path) -> None:
     dr = compute_readiness(tmp_path, scope, terms)
     assert dr.gate == "pass"
     assert dr.blockingGaps == []
+
+
+def test_has_runnable_tests_soroban_integration_dir(tmp_path: Path) -> None:
+    # #890: a Soroban/Rust target with a cargo-test suite must count as having
+    # runnable tests — no foundry.toml / hardhat.config required.
+    _write(tmp_path / "Cargo.toml", "[package]\nname = \"c\"\n")
+    _write(tmp_path / "tests" / "integration.rs", "#[test]\nfn t() {}")
+    assert _has_runnable_tests(tmp_path) is True
+
+
+def test_has_runnable_tests_soroban_inline_unit(tmp_path: Path) -> None:
+    # #890: an inline #[cfg(test)] module in src/ also counts.
+    _write(tmp_path / "Cargo.toml", "[package]\nname = \"c\"\n")
+    _write(tmp_path / "src" / "lib.rs",
+           "pub fn f() {}\n#[cfg(test)]\nmod tests { #[test] fn t() {} }")
+    assert _has_runnable_tests(tmp_path) is True
+
+
+def test_has_runnable_tests_cargo_without_tests_is_false(tmp_path: Path) -> None:
+    # A Cargo project with no tests is still not runnable-test-ready.
+    _write(tmp_path / "Cargo.toml", "[package]\nname = \"c\"\n")
+    _write(tmp_path / "src" / "lib.rs", "pub fn f() {}")
+    assert _has_runnable_tests(tmp_path) is False
 
 
 def test_run_intake_fail_sets_note(tmp_path: Path) -> None:

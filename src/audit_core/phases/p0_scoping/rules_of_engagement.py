@@ -35,8 +35,15 @@ def _merge(obj: object, data: dict) -> None:
         if key not in valid:
             continue
         current = getattr(obj, key)
-        if is_dataclass(current) and isinstance(value, dict):
-            _merge(current, value)
+        if is_dataclass(current):
+            # A nested dataclass may only be merged from a dict. Refuse to
+            # clobber it with a scalar — malformed input (e.g. "nda": "yes")
+            # would otherwise replace the sub-structure with a string and make
+            # compute_roe_gate throw AttributeError on terms.nda.signed. (#897)
+            if isinstance(value, dict):
+                _merge(current, value)
+            else:
+                _log(f"ignoring scalar override for nested field '{key}'")
         else:
             setattr(obj, key, value)
 

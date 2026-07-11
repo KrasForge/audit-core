@@ -115,14 +115,41 @@ def _natspec_coverage(repo: Path, scope: dict) -> str:
 
 
 def _has_runnable_tests(repo: Path) -> bool:
-    has_config = (repo / "foundry.toml").is_file() or any(
+    # EVM: a Foundry/Hardhat config plus a discoverable test directory.
+    evm_config = (repo / "foundry.toml").is_file() or any(
         (repo / n).is_file() for n in
         ("hardhat.config.js", "hardhat.config.ts"))
-    has_tests = any(
+    evm_tests = any(
         (repo / d).is_dir() and any((repo / d).rglob(g))
         for d, g in (("test", "*.sol"), ("test", "*.ts"),
                      ("tests", "*.sol"), ("test", "*.js")))
-    return has_config and has_tests
+    if evm_config and evm_tests:
+        return True
+    # Rust / Soroban: a Cargo manifest plus a `cargo test` suite — either a
+    # top-level tests/ dir with .rs files or an inline #[test]/#[cfg(test)] in
+    # the crate sources. Phase 0 fully supports Soroban, so a passing cargo-test
+    # target must not fail the runnable-tests gate. (#890)
+    if (repo / "Cargo.toml").is_file() and _has_rust_tests(repo):
+        return True
+    return False
+
+
+def _has_rust_tests(repo: Path) -> bool:
+    """True when the repo has a Rust test suite (integration or inline unit)."""
+    tests_dir = repo / "tests"
+    if tests_dir.is_dir() and any(tests_dir.rglob("*.rs")):
+        return True
+    test_marker = re.compile(r"#\[\s*(?:cfg\(\s*test\s*\)|test)\s*\]")
+    search_root = repo / "src" if (repo / "src").is_dir() else repo
+    for rs in search_root.rglob("*.rs"):
+        if "target" in rs.parts:
+            continue
+        try:
+            if test_marker.search(rs.read_text(errors="replace")):
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def _has_deploy_scripts(repo: Path) -> bool:

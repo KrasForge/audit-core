@@ -8,6 +8,7 @@ from unittest.mock import patch
 from audit_core.models import Provenance, SubmoduleEntry, VendoredDep
 from audit_core.phases.p0_scoping.provenance_check import (
     _has_deployment_addresses,
+    _is_git_worktree,
     check_build_reproducible,
     check_vendored_deps,
     detect_generated_files,
@@ -190,6 +191,25 @@ def test_check_vendored_deps_no_lib(tmp_path: Path) -> None:
     assert deps == []
 
 
+def test_check_vendored_deps_submodule_inspected_from_within(tmp_path: Path) -> None:
+    # #896: a lib/ child that is its own work tree (.git present) is a submodule
+    # gitlink — `git diff` from the parent shows only the pointer, so it must be
+    # inspected from inside via `git status --porcelain`.
+    (tmp_path / "lib" / "oz").mkdir(parents=True)
+    (tmp_path / "lib" / "oz" / ".git").write_text("gitdir: ../../.git/modules/oz\n")
+    import subprocess
+    with patch("audit_core.phases.p0_scoping.provenance_check.run") as m:
+        m.return_value = subprocess.CompletedProcess(
+            [], 0, stdout=" M contracts/Foo.sol\n", stderr="",
+        )
+        deps = check_vendored_deps(tmp_path)
+    assert len(deps) == 1
+    assert deps[0].locallyModified is True
+    # inspected from *inside* the submodule with a content-level status command
+    assert m.call_args.args[0] == ["git", "status", "--porcelain"]
+    assert m.call_args.kwargs["cwd"] == tmp_path / "lib" / "oz"
+
+
 def test_check_vendored_deps_ignores_hidden(tmp_path: Path) -> None:
     (tmp_path / "lib" / ".git").mkdir(parents=True)
     (tmp_path / "lib" / "real").mkdir(parents=True)
@@ -238,6 +258,32 @@ def test_detect_generated_no_markers(tmp_path: Path) -> None:
     )
     files = detect_generated_files(tmp_path)
     assert files == []
+
+
+def test_detect_generated_scans_all_source_dirs(tmp_path: Path) -> None:
+    # #894: marker lives in contracts/ while src/ also exists — a scan that
+    # stopped after the first existing dir (src/) would miss it.
+    _write(tmp_path / "src" / "Plain.sol", "contract Plain {}")
+    _write(tmp_path / "contracts" / "Gen.sol", "// AUTO-GENERATED\ncontract G {}")
+    files = detect_generated_files(tmp_path)
+    assert any("Gen.sol" in f for f in files)
+
+
+def test_is_git_worktree_accepts_dir_and_file(tmp_path: Path) -> None:
+    # #893: `.git` is a directory in a normal clone but a gitdir-pointer *file*
+    # in a worktree/submodule checkout — both are git working trees.
+    clone = tmp_path / "clone"
+    (clone / ".git").mkdir(parents=True)
+    assert _is_git_worktree(clone) is True
+
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    (worktree / ".git").write_text("gitdir: /repo/.git/worktrees/wt\n")
+    assert _is_git_worktree(worktree) is True
+
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    assert _is_git_worktree(plain) is False
 
 
 def test_detect_generated_no_source(tmp_path: Path) -> None:
