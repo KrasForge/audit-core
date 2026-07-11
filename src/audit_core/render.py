@@ -2272,6 +2272,12 @@ def _render_remediation(d: dict) -> str:
         parts.append(f"- **Proxy Wiring:** {deploy.get('proxyWiring', '')}")
         parts.append(f"- **Initializer Called:** {'Yes' if deploy.get('initializerCalled') else 'No'}")
         parts.append(f"- **Parameters Correct:** {'Yes' if deploy.get('parametersCorrect') else 'No'}")
+        asserted = deploy.get("operatorAsserted", {})
+        if isinstance(asserted, dict) and asserted:
+            parts.append("- Operator-asserted (unverified):")
+            parts.append(_list_items(
+                [f"{k}: {v}" for k, v in asserted.items()],
+            ))
         links = deploy.get("verificationLinks", [])
         if links:
             parts.append("- Verification links:")

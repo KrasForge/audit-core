@@ -22,10 +22,12 @@ from unittest.mock import patch
 
 from audit_core.phases.p9_remediation.automated_remediation import (
     _check_bytecode_match,
+    verify_deployment,
     verify_fixes,
 )
 
 MODULE = "audit_core.phases.p9_remediation.automated_remediation.run"
+WHICH = "audit_core.phases.p9_remediation.automated_remediation.which"
 
 
 def _write_artifact(repo: Path, name: str, deployed_hex: str) -> None:
@@ -244,3 +246,69 @@ def test_no_referencing_commit_is_no_fix_found(tmp_path: Path) -> None:
     v = verify_fixes(tmp_path, _findings(), skip_tools=True)[0]
     assert v.status == "no-fix-found"
     assert v.rootCauseAddressed is False
+
+
+# ── #1223 — deployment flags must not echo operator input as verified ──────
+
+# ``verify_deployment`` used to copy proxyWiring/initializerCalled/
+# parametersCorrect verbatim from the operator-supplied ``deployment_info`` into
+# the verified-result fields, so a config asserting ``initializerCalled: true``
+# read as an on-chain-checked green result and the classic uninitialized-proxy
+# risk went undetected. The verified fields must now reflect only independent
+# evidence; unverified operator claims are recorded under ``operatorAsserted``.
+
+
+def test_operator_asserted_flags_not_reported_as_verified(tmp_path: Path) -> None:
+    """Operator flags alone (no on-chain evidence) are asserted, not verified."""
+    info = {
+        "proxyWiring": "UUPS",
+        "initializerCalled": True,
+        "parametersCorrect": True,
+    }
+    dv = verify_deployment(tmp_path, info, skip_tools=True)
+
+    # None of the verified-result fields may be promoted on operator input alone.
+    assert dv.initializerCalled is False
+    assert dv.parametersCorrect is False
+    assert dv.proxyWiring == ""
+    # The raw claims survive, but clearly quarantined as unverified.
+    assert dv.operatorAsserted == {
+        "proxyWiring": "UUPS",
+        "initializerCalled": True,
+        "parametersCorrect": True,
+    }
+
+
+def test_onchain_initializer_evidence_yields_verified(tmp_path: Path) -> None:
+    """A genuine on-chain ``initialized()(bool)`` → true promotes to verified.
+
+    Confirms the evidence path still yields a positive: with an RPC + proxy
+    address and ``cast call`` reporting ``true``, initializerCalled becomes a
+    verified ``True`` and is no longer merely operator-asserted.
+    """
+    info = {
+        "rpcUrl": "http://rpc",
+        "proxyAddress": "0xabc",
+        "initializerCalled": True,
+    }
+    with patch(MODULE, _cast_returning("true")), \
+            patch(WHICH, lambda _tool: "/usr/bin/cast"):
+        dv = verify_deployment(tmp_path, info, skip_tools=False)
+
+    assert dv.initializerCalled is True
+    assert "initializerCalled" not in dv.operatorAsserted
+
+
+def test_onchain_initializer_false_stays_unverified(tmp_path: Path) -> None:
+    """An on-chain read of ``false`` does not verify; the claim stays asserted."""
+    info = {
+        "rpcUrl": "http://rpc",
+        "proxyAddress": "0xabc",
+        "initializerCalled": True,
+    }
+    with patch(MODULE, _cast_returning("false")), \
+            patch(WHICH, lambda _tool: "/usr/bin/cast"):
+        dv = verify_deployment(tmp_path, info, skip_tools=False)
+
+    assert dv.initializerCalled is False
+    assert dv.operatorAsserted.get("initializerCalled") is True
