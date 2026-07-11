@@ -198,6 +198,37 @@ def test_run_storage_layout_flag_for_proxy(tmp_path, monkeypatch) -> None:
     assert any("storage" in n for n in rv.regressionRiskNotes)
 
 
+def _storage_add_diff(repo, commit, *, skip_tools=False):
+    return "+++ b/src/V.sol\n+    uint256 public added;\n"
+
+
+def test_run_storage_layout_flag_from_fingerprint(tmp_path, monkeypatch) -> None:
+    # #1226: with scope silent on upgradeModel, the fingerprint's detected value
+    # drives the proxy storage-layout check.
+    remediation = {"fixes": [{"findingId": "H-01", "commitHash": "abc"}]}
+    monkeypatch.setattr(
+        "audit_core.phases.p9_remediation.semi_automated_remediation._fix_diff",
+        _storage_add_diff,
+    )
+    rv = run_semi_automated_remediation(
+        tmp_path, remediation, scope={}, fingerprint={"upgradeModel": "transparent"},
+    )
+    assert rv.reviews[0].storageLayoutSafe is False
+
+
+def test_non_upgradeable_fingerprint_none_skips_storage_flag(tmp_path, monkeypatch) -> None:
+    # upgradeModel "none" means not upgradeable → the storage flag is not raised.
+    remediation = {"fixes": [{"findingId": "H-01", "commitHash": "abc"}]}
+    monkeypatch.setattr(
+        "audit_core.phases.p9_remediation.semi_automated_remediation._fix_diff",
+        _storage_add_diff,
+    )
+    rv = run_semi_automated_remediation(
+        tmp_path, remediation, scope={}, fingerprint={"upgradeModel": "none"},
+    )
+    assert rv.reviews[0].storageLayoutSafe is True
+
+
 def test_skip_tools_suppresses_git_show(tmp_path, monkeypatch) -> None:
     # #1275: --skip-tools must suppress git show + detector subprocesses in 9B.
     (tmp_path / ".git").mkdir()

@@ -478,6 +478,7 @@ def run_semi_automated_remediation(
     findings: dict | None = None,
     triage: dict | None = None,
     scope: dict | None = None,
+    fingerprint: dict | None = None,
     output_dir: Path | None = None,
     skip_tools: bool = False,
 ) -> RemediationReview:
@@ -488,9 +489,14 @@ def run_semi_automated_remediation(
     triage = triage or {}
     scope = scope or {}
 
+    # `upgradeModel` is auto-detected by P1 onto the fingerprint (TargetRepo has no
+    # such field, so the old `scope.target.upgradeModel` read was dead). When scope
+    # doesn't pin it, fall back to the fingerprint's detected value so a proxy's
+    # storage-layout check still fires. (#1226)
+    fp_model = (fingerprint or {}).get("upgradeModel", "")
     upgradeable = bool(
-        (scope.get("upgradeModel") or "")
-        or (scope.get("target", {}) or {}).get("upgradeModel")
+        (scope.get("upgradeModel") or "").strip()
+        or (fp_model.strip().lower() not in ("", "none"))
     )
 
     fmap = _finding_map(findings, triage)

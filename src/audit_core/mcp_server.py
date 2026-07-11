@@ -3830,9 +3830,11 @@ async def remediation_review(
         findings = _upstream(o, "p7_severity_triage", "triaged-findings.json")
     triage = _upstream(o, "p7_severity_triage", "triaged-findings.json")
     scope = _upstream(o, "p0_scoping", "scope.json")
+    fingerprint = _upstream(o, "p1_fingerprinting", "fingerprint.json")  # #1226
     result = run_semi_automated_remediation(
         r, remediation,
         findings=findings, triage=triage, scope=scope,
+        fingerprint=fingerprint or None,
         output_dir=p9, skip_tools=skip_tools,
     )
     return await _write_and_return(
