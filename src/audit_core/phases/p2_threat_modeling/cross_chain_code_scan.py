@@ -229,6 +229,14 @@ _RECEIVE_NO_AUTH_RE = re.compile(
 _EID_CHECK_RE = re.compile(
     r"\b(_srcEid|srcEid|_eid|sourceChainId|srcChainId)\b",
 )
+# A real source-chain check: the eid appears in a require/if/assert condition,
+# as a peers[]/trustedRemote[] index, or in an ==/!= comparison — not a bare
+# parameter occurrence (e.g. `setPeer(uint32 _eid, …)`).
+_EID_COMPARE_RE = re.compile(
+    r"(?:require|assert|if)\s*\([^)]*\b(?:_srcEid|srcEid|_eid|sourceChainId|srcChainId)\b"
+    r"|\b(?:peers|trustedRemote)\s*\[\s*(?:_srcEid|srcEid|_eid|sourceChainId|srcChainId)"
+    r"|\b(?:_srcEid|srcEid|_eid|sourceChainId|srcChainId)\b\s*[!=]=",
+)
 _PEER_CHECK_IN_RECEIVE_RE = re.compile(
     r"\b(peers\[|trustedRemote\[|_getPeerOrRevert|"
     r"require\s*\([^)]*peer|require\s*\([^)]*trustedRemote)\b",
@@ -506,7 +514,8 @@ def _detect_missing_peer_check(
             receive_contracts.setdefault(h.contract, h)
 
     for contract, hit in receive_contracts.items():
-        # Search the source file for peer checking patterns
+        # Search the RECEIVE handler's own body (not the whole file — the
+        # setPeer admin function's `peers[e]=p` would otherwise suppress this).
         for fpath in files:
             if fpath.stem != contract:
                 continue
@@ -514,7 +523,8 @@ def _detect_missing_peer_check(
                 text = fpath.read_text(errors="replace")
             except OSError:
                 continue
-            if _PEER_CHECK_IN_RECEIVE_RE.search(text):
+            body = _function_extent(text.splitlines(), hit.line - 1)
+            if _PEER_CHECK_IN_RECEIVE_RE.search(body):
                 break
         else:
             bugs.append(CrossChainBugCandidate(
@@ -608,7 +618,10 @@ def _detect_missing_eid_check(
                 text = fpath.read_text(errors="replace")
             except OSError:
                 continue
-            if _EID_CHECK_RE.search(text):
+            # Scope to the receive body and require an actual comparison, not a
+            # bare `_eid` parameter occurrence anywhere in the file.
+            body = _function_extent(text.splitlines(), hit.line - 1)
+            if _EID_COMPARE_RE.search(body):
                 break
         else:
             bugs.append(CrossChainBugCandidate(
