@@ -121,9 +121,11 @@ SAMPLE_VALIDATED_FINDINGS = {
     "findings": [],
     "discarded": [
         {
+            # DiscardedCandidate carries its substance in `reason`,
+            # not rootCause/impact (models.py: id/title/reason/…).
             "id": "D-001",
             "title": "Unused import in Token.sol",
-            "rootCause": "Dead code",
+            "reason": "Dead code — no security impact",
         },
     ],
 }
@@ -300,10 +302,22 @@ class TestPrefillFindingTemplates:
         assert prefill_finding_templates([], []) == []
 
     def test_attack_scenario_fallback(self):
-        findings = [{"findingId": "F-1", "title": "Bug", "preconditions": "need stale oracle"}]
+        # Real TriagedFinding field is `conditions` (not `preconditions`,
+        # which only exists on ValidatedFinding).
+        findings = [{"findingId": "F-1", "title": "Bug", "conditions": "need stale oracle"}]
         mappings = [FindingIdMapping(findingId="F-1", assignedId="M-01", severity="Medium")]
         result = prefill_finding_templates(findings, mappings)
         assert result[0].attackScenario == "need stale oracle"
+
+    def test_poc_dict_extracts_file(self):
+        # TriagedFinding.poc is a TriagedPoCInfo dict {file,command,expectedOutput};
+        # PreFilledFinding.poc/affectedCode are str → take poc.file.
+        findings = [{"findingId": "F-1", "title": "Bug",
+                      "poc": {"file": "test/Exploit.t.sol", "command": "forge test"}}]
+        mappings = [FindingIdMapping(findingId="F-1", assignedId="H-01", severity="High")]
+        result = prefill_finding_templates(findings, mappings)
+        assert result[0].poc == "test/Exploit.t.sol"
+        assert result[0].affectedCode == "test/Exploit.t.sol"
 
     def test_confidence_from_nested(self):
         findings = [{"findingId": "F-1", "title": "Bug",
@@ -383,6 +397,15 @@ class TestPresortSubmissions:
         order = presort_submissions(mappings, findings)
         assert "low-value-pattern" in order[0]
 
+    def test_non_zero_address_not_low_value(self):
+        # "zero address" must NOT match inside "non-zero address" (word boundary).
+        mappings = [FindingIdMapping(findingId="A", assignedId="H-01", severity="High",
+                                      title="Missing non-zero address validation")]
+        findings = [{"findingId": "A", "title": "Missing non-zero address validation",
+                      "rootCause": "the non-zero address check is absent"}]
+        order = presort_submissions(mappings, findings)
+        assert "low-value-pattern" not in order[0]
+
     def test_flags_duplicate(self):
         mappings = [
             FindingIdMapping(findingId="A", assignedId="H-01", severity="High",
@@ -461,12 +484,23 @@ class TestRunAutomatedReportPrep:
         assert assigned_ids <= mapping_ids
 
     def test_discarded_becomes_informational(self, tmp_path: Path):
+        validated = {
+            "findings": [],
+            "discarded": [
+                {"id": "D-001", "title": "Unused import",
+                 "reason": "Dead code — no security impact"},
+            ],
+        }
         result = run_automated_report_prep(
             tmp_path, {"findings": []}, {}, {}, {},
-            {}, SAMPLE_VALIDATED_FINDINGS,
+            {}, validated,
         )
         assert len(result.findingIds) == 1
         assert result.findingIds[0].severity == "Informational"
+        # `reason` must surface as the informational note's rootCause…
+        assert result.preFilled[0].rootCause == "Dead code — no security impact"
+        # …and the caller's input dict must NOT be mutated (no injected severity).
+        assert "severity" not in validated["discarded"][0]
 
     def test_empty_findings(self, tmp_path: Path):
         result = run_automated_report_prep(
@@ -713,8 +747,9 @@ class TestGenerateReportDraftsLLM:
 
         with mock_patch(f"{LLM}.available", return_value=True), \
              mock_patch(f"{LLM}.complete_json", side_effect=fake_json):
+            # Real Fingerprint keys: protocol/category/ercsDetected/…
             generate_report_drafts_llm(
-                tmp_path, [pf], {"type": "DeFi", "standards": ["ERC-20"]},
+                tmp_path, [pf], {"protocol": "DeFi", "ercsDetected": ["ERC-20"]},
             )
         assert len(calls) == 1
         assert "DeFi" in calls[0]
