@@ -1260,7 +1260,14 @@ def generate_semgrep_rules_llm(
             )
 
     if attack_surface:
-        entry_points = attack_surface.get("entryPoints", [])
+        # AttackSurface has no `entryPoints`; the entry-point-bearing entries
+        # live in `attackSurface` ({target, priority, rationale}). Keep
+        # entryPoints as a defensive fallback for reviewQueue-shaped inputs.
+        entry_points = (
+            attack_surface.get("attackSurface")
+            or attack_surface.get("entryPoints")
+            or []
+        )
         if entry_points:
             user_parts.append(
                 "## Entry Points\n\n```json\n"

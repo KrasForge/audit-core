@@ -1066,6 +1066,15 @@ class TestMatchHypothesis:
         hyps = [{"description": "oracle manipulation", "status": "open"}]
         assert match_hypothesis("x", "f.sol", "unrelated", hyps) == ""
 
+    def test_match_via_risk_cluster_keyword(self):
+        # #1282: keywords are derived from the riskCluster label (Hypothesis has
+        # no `keywords` field).
+        hyps = [{"hypothesis": "some vulnerability", "riskCluster": "reentrancy",
+                 "testStrategy": ""}]
+        result = match_hypothesis(
+            "balance-check", "src/V.sol", "reentrancy guard missing", hyps)
+        assert result == "some vulnerability"
+
 
 # ── run_cross_referencing with invariants ──────────────────────────────────
 

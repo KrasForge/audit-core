@@ -384,11 +384,16 @@ def match_hypothesis(
         return ""
     combined = f"{detector} {reason} {file}".lower()
     for hyp in hypotheses:
-        desc = hyp.get("description", hyp.get("hypothesis", ""))
-        keywords = hyp.get("keywords", [])
+        desc = hyp.get("description") or hyp.get("hypothesis", "")
+        # Hypothesis is {hypothesis, riskCluster, testStrategy} — there is no
+        # `keywords` field, so derive keywords from the riskCluster label.
+        keywords = [
+            t for t in re.split(r"\W+", str(hyp.get("riskCluster", "")).lower())
+            if len(t) > 4
+        ]
         # Match by keywords first
         for kw in keywords:
-            if kw.lower() in combined:
+            if kw in combined:
                 return desc
         # Fallback: match by description tokens
         if desc:

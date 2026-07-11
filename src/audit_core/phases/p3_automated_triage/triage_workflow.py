@@ -97,10 +97,12 @@ def classify_dasp10(detector: str) -> str:
 
 
 def ingest_sarif_runs(static_analysis: dict) -> list[dict]:
-    """Find any SARIF-format runs and re-parse them.
+    """Re-parse any raw SARIF blobs supplied via ``static_analysis["sarifFiles"]``.
 
-    Returns a list of extra finding dicts extracted from SARIF runs
-    that may have been stored in ``static_analysis["sarifFiles"]``.
+    ``sarifFiles`` is an optional injection point for raw SARIF documents; the
+    standard ``StaticAnalysis`` artifact instead carries pre-parsed ``runs``
+    (already ingested by the main flow), so this returns ``[]`` in the normal
+    pipeline and only produces extras when a caller supplies raw SARIF.
     """
     from audit_core.phases.p3_automated_triage.custom_pattern_matching import (
         parse_sarif,
