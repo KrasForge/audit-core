@@ -382,6 +382,16 @@ def test_detect_upgrade_no_src_dir(tmp_path: Path) -> None:
     assert _detect_upgrade_model(tmp_path) == ""
 
 
+def test_detect_upgrade_model_scans_all_source_dirs(tmp_path: Path) -> None:
+    # #894: a mixed Hardhat+Foundry repo keeps contracts under both src/ and
+    # contracts/. The UUPS marker lives only in contracts/, so a scan that
+    # stopped after the first existing dir (src/) would miss it.
+    _write(tmp_path / "src" / "Plain.sol", "contract Plain {}")
+    _write(tmp_path / "contracts" / "Proxy.sol",
+           "contract P is UUPSUpgradeable { function _authorizeUpgrade(address) internal {} }")
+    assert _detect_upgrade_model(tmp_path) == "UUPS"
+
+
 # ── orchestrator ────────────────────────────────────────────────────────────
 
 

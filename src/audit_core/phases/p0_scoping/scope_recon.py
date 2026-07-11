@@ -405,6 +405,18 @@ def _severity_from_id(issue_id: str) -> str:
 # ── orchestrator ────────────────────────────────────────────────────────────
 
 
+def _is_git_worktree(repo: Path) -> bool:
+    """True when *repo* is a git working tree.
+
+    ``.git`` is a directory in a normal clone but a *file* (a ``gitdir:``
+    pointer) in a git worktree or a submodule checkout — accept both, otherwise
+    such checkouts are misclassified as non-git and all git verification is
+    skipped. (#893)
+    """
+    dotgit = repo / ".git"
+    return dotgit.is_dir() or dotgit.is_file()
+
+
 def run_scope_recon(
     repo: Path,
     *,
@@ -424,7 +436,7 @@ def run_scope_recon(
     scope = ScopeArtefact()
 
     # ── git metadata ────────────────────────────────────────────────────
-    has_git = (repo / ".git").is_dir()
+    has_git = _is_git_worktree(repo)
     if has_git:
         commit = get_git_commit(repo)
         branch = get_git_branch(repo)
@@ -495,6 +507,9 @@ def _detect_upgrade_model(repo: Path) -> str:
         "Beacon": re.compile(r"BeaconProxy|UpgradeableBeacon", re.IGNORECASE),
         "Diamond": re.compile(r"DiamondCut|IDiamondCut|LibDiamond", re.IGNORECASE),
     }
+    # Scan every existing source dir — a mixed Hardhat+Foundry repo keeps
+    # contracts under both src/ and contracts/, so stopping after the first
+    # would miss upgrade patterns living in the other. (#894)
     for d in source_dirs:
         src = repo / d
         if not src.is_dir():
@@ -507,5 +522,4 @@ def _detect_upgrade_model(repo: Path) -> str:
             for model_name, pat in patterns.items():
                 if pat.search(text):
                     return model_name
-        break  # only process first found source dir
     return ""
