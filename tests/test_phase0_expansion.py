@@ -22,6 +22,7 @@ from audit_core.phases.p0_scoping.deployment_enumeration import (
 )
 from audit_core.phases.p0_scoping.effort_estimation import (
     build_segments,
+    compute_coverage,
     count_nsloc,
     run_effort_estimate,
 )
@@ -91,16 +92,51 @@ def test_effort_complexity_multiplier_and_tier(tmp_path: Path) -> None:
     assert segs[0].complexityTier == "complex"
 
 
-def test_effort_assembly_and_zk_take_highest(tmp_path: Path) -> None:
+def test_effort_factors_compose_multiplicatively_and_cap(tmp_path: Path) -> None:
+    # #889: factors compose multiplicatively (docs §5.3), not by max().
+    # assembly ×2.0 × zk ×3.0 = ×6.0, clamped to the ×4.0 cap.
     _write(tmp_path / "src" / "Z.sol",
            "contract Z { function v() external { verify_proof(); "
            "assembly { mstore(0,1) } } }")
     scope = {"inScope": ["src/Z.sol"]}
     segs = build_segments(tmp_path, scope)
-    # ZK (×3.0) beats assembly (×2.0)
-    assert segs[0].multiplier == 3.0
+    assert segs[0].multiplier == 4.0
     assert segs[0].complexityTier == "very-complex"
     assert "novel-crypto-zk" in segs[0].factors
+    assert "inline-assembly" in segs[0].factors
+
+
+def test_effort_forked_from_known_reduces_multiplier(tmp_path: Path) -> None:
+    # #889: target-profile reducing factors apply. advanced-math ×2.0 with a
+    # fork-from-audited ×0.6 → ×1.2 (was: fork discount never applied).
+    _write(tmp_path / "src" / "M.sol",
+           "contract M { function f() external { uint256 y = mulDiv(a,b,c); } }")
+    scope = {"inScope": ["src/M.sol"]}
+    tp = {"selection": {"forkedFromKnown": "aave-v3"}}
+    segs = build_segments(tmp_path, scope, tp)
+    assert "forked-from-audited" in segs[0].factors
+    assert segs[0].multiplier == 1.2
+
+
+def test_effort_reducing_factors_floor_at_half(tmp_path: Path) -> None:
+    # #889: reducing factors do not stack below ×0.5 (0.6 × 0.8 = 0.48 → 0.5).
+    _write(tmp_path / "src" / "S.sol", "contract S { uint256 x; }")
+    scope = {"inScope": ["src/S.sol"]}
+    tp = {"selection": {"forkedFromKnown": "x", "previousAuditsAvailable": True}}
+    segs = build_segments(tmp_path, scope, tp)
+    assert segs[0].multiplier == 0.5
+
+
+def test_effort_formula_matches_docs_5_5_worked_example() -> None:
+    # #888: docs §5.5 canonical FAIL example — 14.8 review-days, 2 auditors,
+    # 10 business-day window. The old model (÷0.7 overhead, ÷auditors, raw
+    # calendar days) wrongly PASSed this; §5.4 must FAIL it.
+    auditor_days, eff, calendar, usable, gate = compute_coverage(14.8, 2, 10)
+    assert auditor_days == 19.98        # 14.8 × 1.35  (docs round to 20.0)
+    assert eff == 0.85                  # parallel efficiency for 2 auditors
+    assert calendar == 11.75            # 19.98 / (2 × 0.85)  (docs round to 11.8)
+    assert usable == 8.0                # 10 × 0.80
+    assert gate == "fail"               # 11.75 > 8.0
 
 
 def test_effort_coverage_gate_pass(tmp_path: Path) -> None:

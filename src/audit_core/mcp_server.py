@@ -226,8 +226,10 @@ async def effort_estimate(
     p0 = o / "p0_scoping"
     scope = _upstream(o, "p0_scoping", "scope.json")
     fingerprint = _upstream(o, "p1_fingerprinting", "fingerprint.json") or None
+    target_profile = _upstream(o, "p0_scoping", "target-profile.json") or None
     result = run_effort_estimate(
-        r, scope, fingerprint, auditors=max(1, auditors), output_dir=p0,
+        r, scope, fingerprint, auditors=max(1, auditors),
+        target_profile=target_profile, output_dir=p0,
     )
     return await _write_and_return(p0 / "effort-estimate.json", result.to_dict(), ctx)
 

@@ -439,9 +439,13 @@ def _cmd_effort_estimate(args: argparse.Namespace) -> None:
         args.fingerprint,
         p0.parent / "p1_fingerprinting" / "fingerprint.json",
         None, "fingerprint.json") or None
+    target_profile = _load_json(
+        None, p0 / "target-profile.json", None, "target-profile.json") or None
     est = run_effort_estimate(
         repo, scope, fingerprint,
-        auditors=max(1, args.auditors), output_dir=p0)
+        auditors=max(1, args.auditors),
+        target_profile=target_profile,
+        output_dir=p0)
     out_path = p0 / "effort-estimate.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(out_path, est.to_dict(), markdown=getattr(args, "markdown", False))
