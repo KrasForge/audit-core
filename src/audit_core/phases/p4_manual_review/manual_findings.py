@@ -36,13 +36,30 @@ PHASE = "4C"
 
 
 def _load(path: Path) -> dict:
-    """Load a JSON file, returning ``{}`` on miss or decode error."""
-    if path.exists():
+    """Load a JSON file, returning ``{}`` only when it does not exist.
+
+    A *decode* error is NOT swallowed: findings.json is the auditor's work
+    product, and silently returning ``{}`` would make the next ``add_*`` rebuild
+    from empty and ``_save`` overwrite every prior confirmed finding. Instead
+    back the corrupt file up to ``<name>.corrupt`` and raise, so the loss is
+    visible and recoverable rather than silent. (#1082)
+    """
+    if not path.exists():
+        return {}
+    text = path.read_text()  # OSError propagates — never silently drop data
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        backup = path.with_name(path.name + ".corrupt")
         try:
-            return json.loads(path.read_text())
-        except (json.JSONDecodeError, OSError):
-            pass
-    return {}
+            backup.write_text(text)
+        except OSError:
+            backup = None  # type: ignore[assignment]
+        raise ValueError(
+            f"{path} is not valid JSON ({exc}); "
+            + (f"backed it up to {backup} and " if backup else "")
+            + "refusing to overwrite it. Restore or fix the file, then retry."
+        ) from exc
 
 
 def _save(path: Path, data: dict) -> None:
@@ -61,6 +78,18 @@ def _next_id(prefix: str, existing: list[dict]) -> str:
             except ValueError:
                 pass
     return f"{prefix}{max_n + 1:03d}"
+
+
+def _match_index(existing: list[dict], key_fields: tuple[str, ...], target: tuple) -> int | None:
+    """Index of the first entry whose ``key_fields`` equal ``target``, else None.
+
+    Used for idempotent upserts so an MCP retry or lane re-run updates the
+    existing record in place instead of appending a duplicate. (#1084)
+    """
+    for i, entry in enumerate(existing):
+        if tuple(entry.get(f) for f in key_fields) == target:
+            return i
+    return None
 
 
 # ── public API ──────────────────────────────────────────────────────────
@@ -89,7 +118,16 @@ def add_finding(
     raw = _load(path)
     existing = raw.get("findings", [])
 
-    fid = finding_id or _next_id("F-", existing)
+    # Idempotency: an explicit finding_id, or the same (file, line, title) site,
+    # updates the existing record in place instead of appending a duplicate.
+    idx = _match_index(existing, ("id",), (finding_id,)) if finding_id else None
+    if idx is None:
+        idx = _match_index(existing, ("file", "line", "title"), (file, line, title))
+    fid = (
+        finding_id
+        or (existing[idx].get("id") if idx is not None else "")
+        or _next_id("F-", existing)
+    )
     entry = Finding(
         id=fid,
         lane=lane,
@@ -107,12 +145,15 @@ def add_finding(
         needsFormal=needsFormal,
     )
 
-    # Rebuild typed model from existing data + new entry.
+    # Rebuild typed model from existing data, then upsert the new entry.
     findings_list = [
         Finding(**{k: e[k] for k in Finding.__dataclass_fields__ if k in e})
         for e in existing
     ]
-    findings_list.append(entry)
+    if idx is not None:
+        findings_list[idx] = entry
+    else:
+        findings_list.append(entry)
     result = ManualFindings(findings=findings_list, notes=raw.get("notes", ""))
     _save(path, result.to_dict())
     return result
@@ -144,11 +185,16 @@ def add_suspicious_site(
         riskCluster=riskCluster,
     )
 
+    # Idempotency: the same (file, function, reason) site updates in place. (#1084)
+    idx = _match_index(existing, ("file", "function", "reason"), (file, function, reason))
     sites_list = [
         SuspiciousSite(**{k: e[k] for k in SuspiciousSite.__dataclass_fields__ if k in e})
         for e in existing
     ]
-    sites_list.append(entry)
+    if idx is not None:
+        sites_list[idx] = entry
+    else:
+        sites_list.append(entry)
     result = SuspiciousSites(sites=sites_list)
     _save(path, result.to_dict())
     return result
@@ -178,13 +224,19 @@ def promote_to_exploit_candidate(
         readyForPoc=readyForPoc,
     )
 
+    # Idempotency: never promote the same findingId twice — update in place.
+    # (An empty findingId can't be deduped, so it always appends.) (#1084)
+    idx = _match_index(existing, ("findingId",), (findingId,)) if findingId else None
     cands_list = [
         ReviewExploitCandidate(
             **{k: e[k] for k in ReviewExploitCandidate.__dataclass_fields__ if k in e}
         )
         for e in existing
     ]
-    cands_list.append(entry)
+    if idx is not None:
+        cands_list[idx] = entry
+    else:
+        cands_list.append(entry)
     result = ReviewExploitCandidates(candidates=cands_list)
     _save(path, result.to_dict())
     return result
@@ -203,7 +255,16 @@ def add_untested_invariant(
     raw = _load(path)
     existing = raw.get("invariants", [])
 
-    iid = invariant_id or _next_id("UI-", existing)
+    # Idempotency: an explicit invariant_id, or the same (description, category),
+    # updates in place instead of appending a duplicate. (#1084)
+    idx = _match_index(existing, ("id",), (invariant_id,)) if invariant_id else None
+    if idx is None:
+        idx = _match_index(existing, ("description", "category"), (description, category))
+    iid = (
+        invariant_id
+        or (existing[idx].get("id") if idx is not None else "")
+        or _next_id("UI-", existing)
+    )
     entry = UntestedInvariant(
         id=iid,
         description=description,
@@ -217,7 +278,10 @@ def add_untested_invariant(
         )
         for e in existing
     ]
-    inv_list.append(entry)
+    if idx is not None:
+        inv_list[idx] = entry
+    else:
+        inv_list.append(entry)
     result = UntestedInvariants(invariants=inv_list)
     _save(path, result.to_dict())
     return result

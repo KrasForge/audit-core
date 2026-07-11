@@ -327,3 +327,62 @@ def test_add_untested_invariant_mcp_tool(tmp_path: Path) -> None:
     assert len(data["invariants"]) == 1
     assert data["invariants"][0]["id"] == "UI-001"
     assert (tmp_path / "audit-output" / "p4_manual_review" / "untested-invariants.json").exists()
+
+
+# ── #1082: corrupt findings.json must not silently overwrite ──────────────
+
+
+def test_load_corrupt_findings_raises_not_overwrites(tmp_path: Path) -> None:
+    import pytest
+
+    # A truncated / partially-written findings.json holds the auditor's work.
+    corrupt = tmp_path / "findings.json"
+    corrupt.write_text('{"findings": [{"id": "F-001", "title": "real work"')  # truncated
+    with pytest.raises(ValueError):
+        add_finding(tmp_path, title="New", severity="Low", description="x")
+    # The original bytes are preserved (not overwritten) and backed up.
+    assert corrupt.read_text().startswith('{"findings": [{"id": "F-001"')
+    assert (tmp_path / "findings.json.corrupt").exists()
+
+
+# ── #1084: idempotent add_* / promote_* ───────────────────────────────────
+
+
+def test_add_finding_idempotent_same_site(tmp_path: Path) -> None:
+    add_finding(tmp_path, title="Reentrancy", file="V.sol", line=10, severity="Low")
+    result = add_finding(tmp_path, title="Reentrancy", file="V.sol", line=10,
+                         severity="High", description="updated")
+    assert len(result.findings) == 1                # not appended twice
+    assert result.findings[0].id == "F-001"         # id reused
+    assert result.findings[0].severity == "High"    # fields updated in place
+
+
+def test_add_finding_explicit_id_upserts(tmp_path: Path) -> None:
+    add_finding(tmp_path, finding_id="F-042", title="A", severity="Low")
+    result = add_finding(tmp_path, finding_id="F-042", title="A", severity="Critical")
+    assert len(result.findings) == 1
+    assert result.findings[0].severity == "Critical"
+
+
+def test_promote_idempotent_same_finding(tmp_path: Path) -> None:
+    promote_to_exploit_candidate(tmp_path, findingId="F-001", title="X")
+    result = promote_to_exploit_candidate(tmp_path, findingId="F-001", title="X",
+                                          readyForPoc=True)
+    assert len(result.candidates) == 1              # not promoted twice
+    assert result.candidates[0].readyForPoc is True
+
+
+def test_add_suspicious_site_idempotent(tmp_path: Path) -> None:
+    add_suspicious_site(tmp_path, file="V.sol", function="f", reason="r")
+    result = add_suspicious_site(tmp_path, file="V.sol", function="f", reason="r",
+                                 severity="High")
+    assert len(result.sites) == 1
+    assert result.sites[0].severity == "High"
+
+
+def test_add_untested_invariant_idempotent(tmp_path: Path) -> None:
+    add_untested_invariant(tmp_path, description="a==b", category="accounting")
+    result = add_untested_invariant(tmp_path, description="a==b", category="accounting",
+                                    source="lane-4C.2")
+    assert len(result.invariants) == 1
+    assert result.invariants[0].source == "lane-4C.2"
