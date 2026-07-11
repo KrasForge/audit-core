@@ -527,6 +527,12 @@ def _render_value_flow(d: dict) -> str:
             v = tokens.get(k)
             if v:
                 parts.append(f"- **{k}:** {v}")
+        if tokens.get("hasReceive") or tokens.get("hasFallback"):
+            parts.append(
+                f"- **ETH entry points:** receive={tokens.get('hasReceive', False)} "
+                f"fallback={tokens.get('hasFallback', False)}")
+        for risk in tokens.get("forceSentEthRisks", []):
+            parts.append(f"- **Force-sent ETH:** {risk}")
 
     custody = d.get("custody", {})
     if custody:

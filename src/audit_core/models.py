@@ -806,6 +806,12 @@ class TokenSurface:
     upgradeableTokenRisks: list[str] = field(default_factory=list)
     multiEntryPointRisks: list[str] = field(default_factory=list)
     flashMintRisks: list[str] = field(default_factory=list)
+    # Additional value-flow scans (docs 1.2.3): address(this).balance used in
+    # accounting is force-feedable via selfdestruct/coinbase; receive()/fallback()
+    # presence determines whether ETH sends to this contract can be trapped.
+    forceSentEthRisks: list[str] = field(default_factory=list)
+    hasReceive: bool = False
+    hasFallback: bool = False
 
 
 @dataclass
