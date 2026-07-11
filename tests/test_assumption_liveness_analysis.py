@@ -263,6 +263,15 @@ class TestClassification:
     def test_impact_liveness(self):
         assert _classify_impact("Protocol halts and is stuck") == "liveness-failure"
 
+    def test_block_substring_not_liveness(self):
+        # #982: bare "block" must not mislabel timestamp/block-production/
+        # blocklisting assumptions as liveness-failure.
+        assert _classify_impact("block.timestamp is accurate") != "liveness-failure"
+        assert _classify_impact("Block production rate is stable") != "liveness-failure"
+        assert _classify_impact("blocklisting is applied to users") != "liveness-failure"
+        # A genuine "blocked" assumption is still liveness.
+        assert _classify_impact("user funds are blocked") == "liveness-failure"
+
     def test_impact_operational(self):
         assert _classify_impact("Requires manual operator intervention") == "operational-friction"
 

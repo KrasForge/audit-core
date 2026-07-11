@@ -44,8 +44,11 @@ _DEP_KEYWORDS: dict[str, list[str]] = {
 }
 
 _IMPACT_KEYWORDS: dict[str, list[str]] = {
-    "liveness-failure": ["stuck", "halt", "block", "freeze", "pause", "stop",
-                          "unavailable", "dead", "locked"],
+    # "blocked"/"blocks" (protocol is blocked) — NOT bare "block", which
+    # greedily matched "block.timestamp", "block production", and weird-erc20
+    # "blocklisting", mislabelling timestamp/MEV assumptions as liveness. (#982)
+    "liveness-failure": ["stuck", "halt", "blocked", "blocks", "freeze",
+                          "pause", "stop", "unavailable", "dead", "locked"],
     "operational-friction": ["manual", "operator", "admin", "governance",
                              "upgrade", "migrate"],
     "ux-degradation": ["delay", "slow", "wait", "retry", "confus", "unexpected"],
