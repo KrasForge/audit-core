@@ -3915,6 +3915,10 @@ async def monitor_finalize(
     on_call: str = "",
     war_room: str = "",
     pause_drill_date: str = "",
+    escalation: list[str] | None = None,
+    re_audit_workflow: dict | None = None,
+    re_audit_scope: str = "",
+    last_diff_reviewed: str = "",
     ctx: Context | None = None,
 ) -> dict:
     """Phase 10C — Populate ownership, incident response, bug bounty, thresholds → monitoring.json."""
@@ -3929,8 +3933,12 @@ async def monitor_finalize(
     result = run_manual_monitoring(
         r, monitoring,
         report=report,
+        re_audit_workflow=re_audit_workflow,
         owner=owner, on_call=on_call, war_room=war_room,
         pause_drill_date=pause_drill_date,
+        escalation_tree=escalation,
+        re_audit_scope=re_audit_scope,
+        last_diff_reviewed=last_diff_reviewed,
         output_dir=p10,
     )
     return await _write_and_return(p10 / "monitoring.json", result.to_dict(), ctx)

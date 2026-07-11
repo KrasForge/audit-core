@@ -97,3 +97,67 @@ def test_bounty_scope_dedupes_report_files(tmp_path):
 def test_schema_keys_include_scaffolds(tmp_path):
     result = run_manual_monitoring(tmp_path, _plan(tmp_path))
     assert "scaffolds" in result.to_dict()
+
+
+def test_no_platform_fabrication_when_blank(tmp_path):
+    # #1237: 10C no longer invents "Immunefi" when 10A found no active program.
+    monitoring = _plan(tmp_path)  # _plan passes no recon → platform ""
+    assert monitoring["bugBounty"]["platform"] == ""
+    result = run_manual_monitoring(tmp_path, monitoring, report={"findings": []})
+    assert result.bugBounty.platform == ""
+
+
+def test_re_audit_scope_flips_status(tmp_path):
+    # #1245: recording a re-audit scope stores the sign-off and flips the loop
+    # into its terminal re-audit-triggered state.
+    result = run_manual_monitoring(
+        tmp_path, _plan(tmp_path),
+        re_audit_scope="diff v1.2.0..v1.3.0",
+        last_diff_reviewed="abc123",
+    )
+    assert result.continuousAudit.reAuditScope == "diff v1.2.0..v1.3.0"
+    assert result.continuousAudit.lastDiffReviewed == "abc123"
+    assert result.status == "re-audit-triggered"
+
+
+def test_no_re_audit_scope_keeps_active_status(tmp_path):
+    result = run_manual_monitoring(tmp_path, _plan(tmp_path))
+    assert result.continuousAudit.reAuditScope == ""
+    assert result.status == "monitoring-active"
+
+
+def test_escalation_tree_hand_entry_overrides_default(tmp_path):
+    # #1246: the operator's concrete escalation tree overrides the generic default.
+    result = run_manual_monitoring(
+        tmp_path, _plan(tmp_path),
+        escalation_tree=["alice@oncall", "0xMultisig"],
+    )
+    assert result.incidentResponse.escalationTree == ["alice@oncall", "0xMultisig"]
+
+
+def test_cli_monitor_finalize_threads_manual_levers(tmp_path):
+    # #1246/#1245: the CLI entrypoint actually passes --escalation /
+    # --re-audit-workflow / --re-audit-scope through (previously unwired).
+    import argparse
+    import json as _json
+
+    from audit_core.cli import _cmd_monitor_finalize
+
+    args = argparse.Namespace(
+        repo=tmp_path, output_dir=tmp_path,
+        monitoring=None, report=None,
+        owner=None, on_call=None, war_room=None,
+        pause_drill_date=None, runbook_base=None,
+        escalation='["alice@oncall", "0xMultisig"]',
+        re_audit_workflow='{"name": "re-audit", "action": "diff-aware-audit"}',
+        re_audit_scope="diff v1..v2", last_diff_reviewed="abc123",
+        markdown=False,
+    )
+    _cmd_monitor_finalize(args)
+
+    out = _json.loads((tmp_path / "p10_monitoring" / "monitoring.json").read_text())
+    assert out["incidentResponse"]["escalationTree"] == ["alice@oncall", "0xMultisig"]
+    assert out["continuousAudit"]["reAuditScope"] == "diff v1..v2"
+    assert out["continuousAudit"]["lastDiffReviewed"] == "abc123"
+    assert out["continuousAudit"]["reAuditWorkflow"]["name"] == "re-audit"
+    assert out["status"] == "re-audit-triggered"

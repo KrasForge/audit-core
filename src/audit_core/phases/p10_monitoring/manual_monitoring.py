@@ -179,6 +179,8 @@ def run_manual_monitoring(
     pause_drill_date: str = "",
     escalation_tree: list[str] | None = None,
     runbook_base: str = "",
+    re_audit_scope: str = "",
+    last_diff_reviewed: str = "",
     output_dir: Path | None = None,
 ) -> Monitoring:
     """Phase 10C — populate human-owned monitoring fields → Monitoring."""
@@ -198,6 +200,17 @@ def run_manual_monitoring(
         mon.continuousAudit.reAuditWorkflow = ReAuditWorkflow(
             **_pick(ReAuditWorkflow, re_audit_workflow),
         )
+
+    # 10C.3.5 — re-audit sign-off (doc 10.3.2): record the operator's decision on
+    # which diff to re-audit and confirmation it was reviewed, then flip the
+    # continuous-audit loop into its terminal `re-audit-triggered` state so the
+    # loop has a state the operator can actually reach. Only transitions from the
+    # benign default — an open incident / decommissioned status is preserved. (#1245)
+    ca = mon.continuousAudit
+    ca.reAuditScope = re_audit_scope or ca.reAuditScope
+    ca.lastDiffReviewed = last_diff_reviewed or ca.lastDiffReviewed
+    if ca.reAuditScope and mon.status == "monitoring-active":
+        mon.status = "re-audit-triggered"
 
     # 10C.1 — ownership / on-call / runbook links.
     mon.monitoringPlan.owner = owner or mon.monitoringPlan.owner
@@ -226,9 +239,10 @@ def run_manual_monitoring(
             ir.responsePlaybooks = playbooks
 
     # 10C.3 — bug-bounty scope + payout tiers, deduped against report findings.
+    # Don't fabricate a platform: when 10A found no active program (platform=""),
+    # asserting "Immunefi" invents a bounty program the protocol doesn't run. The
+    # operator sets the real platform via the manual `bugBounty` entry. (#1237)
     bb = mon.bugBounty
-    if not bb.platform:
-        bb.platform = "Immunefi"
     report_files = _report_finding_files(report)
     bb.scope = [c for c in bb.scope if c.split(":")[0] not in report_files]
     if bb.payoutTiers == PayoutTiers():
