@@ -591,6 +591,27 @@ def cyclomatic_complexity(edges: int, nodes: int, components: int = 1) -> int:
     return edges - nodes + 2 * components
 
 
+def _num_weak_components(adj: dict[str, list[str]], nodes: set[str]) -> int:
+    """Number of weakly-connected components of *adj* over *nodes* (union-find)."""
+    if not nodes:
+        return 0
+    parent: dict[str, str] = {n: n for n in nodes}
+
+    def find(x: str) -> str:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for u, vs in adj.items():
+        for v in vs:
+            if u in parent and v in parent:
+                ru, rv = find(u), find(v)
+                if ru != rv:
+                    parent[ru] = rv
+    return len({find(n) for n in nodes})
+
+
 # ── Fact extraction ────────────────────────────────────────────────────────
 
 
@@ -904,32 +925,36 @@ def extract_cfg_facts(
             reachable = set()
         unreachable = n_nodes - len(reachable)
 
-        # Back-edges (loops): edge where target dominates source in BFS order
-        # Simplified: count edges where target appears before source in BFS
+        # Back-edges (loops): a DFS tree edge (u -> v) where v is an ancestor of
+        # u (v still on the DFS stack / "grey"). Counting BFS-order pairs
+        # miscounted cross-edges as loops and missed true back-edges. (#934)
         loops = 0
         if entry:
-            bfs_order: dict[str, int] = {}
-            queue: list[str] = [entry]
-            visited: set[str] = {entry}
-            idx = 0
-            while queue:
-                node = queue.pop(0)
-                bfs_order[node] = idx
-                idx += 1
-                for neighbor in adj.get(node, []):
-                    if neighbor not in visited:
-                        visited.add(neighbor)
-                        queue.append(neighbor)
-            for src, targets in adj.items():
-                for tgt in targets:
-                    if (
-                        tgt in bfs_order
-                        and src in bfs_order
-                        and bfs_order[tgt] <= bfs_order[src]
-                    ):
-                        loops += 1
+            grey: set[str] = {entry}
+            done_dfs: set[str] = set()
+            dfs: list[tuple[str, Iterator[str]]] = [
+                (entry, iter(adj.get(entry, [])))
+            ]
+            while dfs:
+                u, it = dfs[-1]
+                descended = False
+                for v in it:
+                    if v in grey:
+                        loops += 1  # back-edge to an ancestor on the stack
+                    elif v not in done_dfs:
+                        grey.add(v)
+                        dfs.append((v, iter(adj.get(v, []))))
+                        descended = True
+                        break
+                if descended:
+                    continue
+                grey.discard(u)
+                done_dfs.add(u)
+                dfs.pop()
 
-        cc = cyclomatic_complexity(n_edges, n_nodes)
+        # P = weakly-connected components (docs formula E - N + 2P). Dead blocks
+        # form extra components; hardcoding P=1 understated CC. (#935)
+        cc = cyclomatic_complexity(n_edges, n_nodes, _num_weak_components(adj, nodes))
 
         # Split function name into contract.function
         contract = _contract_of(func_name)

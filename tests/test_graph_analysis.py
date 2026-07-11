@@ -738,6 +738,25 @@ class TestExtractCfgFacts:
     def test_empty(self):
         assert extract_cfg_facts({}) == []
 
+    def test_loops_ignores_cross_edges(self):
+        # #934: an acyclic CFG with a BFS cross-edge must report loops == 0
+        # (0->1, 0->2, 1->3, 3->2 is a DAG).
+        facts = extract_cfg_facts(
+            {"C.f": [("0", "1"), ("0", "2"), ("1", "3"), ("3", "2")]})
+        assert facts[0].loops == 0
+
+    def test_loops_counts_real_back_edge(self):
+        # #934: a genuine cycle is one back-edge.
+        facts = extract_cfg_facts({"C.f": [("0", "1"), ("1", "2"), ("2", "0")]})
+        assert facts[0].loops == 1
+
+    def test_cyclomatic_counts_disconnected_components(self):
+        # #935: dead/disconnected blocks add components → CC = E - N + 2P uses
+        # the real P, not a hardcoded 1 (which would give 0 here).
+        facts = extract_cfg_facts({"C.f": [("0", "1"), ("2", "3")]})
+        # E=2, N=4, P=2 → 2 - 4 + 2*2 = 2  (P=1 would be 0)
+        assert facts[0].cyclomaticComplexity == 2
+
 
 # ── TestCrossReference ────────────────────────────────────────────────────
 
