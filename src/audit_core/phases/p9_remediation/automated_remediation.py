@@ -96,6 +96,21 @@ def _poc_map(validated_findings: dict) -> dict[str, dict]:
     return out
 
 
+# A non-zero exit means "the PoC did not pass", but that covers both a genuine
+# post-fix revert AND a tooling failure (compile error, removed/renamed test,
+# missing dependency). These signatures mark the latter, so a build break is
+# reported ``not-runnable`` rather than mistaken for a neutralised exploit.
+_POC_SETUP_ERROR_SIGNATURES = (
+    "compiler error", "compilation failed", "failed to compile",
+    "could not compile", "error: expected", "parsererror",
+    "no tests to run", "no tests match", "0 tests", "no test suites",
+    "command not found", "unknown command", "no such file",
+    "cannot find", "modulenotfounderror", "importerror",
+    "traceback (most recent call last)", "failed to resolve",
+    "error: failed to", "setup failed", "panic:",
+)
+
+
 def reexecute_poc(
     repo: Path,
     poc: dict,
@@ -107,6 +122,10 @@ def reexecute_poc(
     In this pipeline a PoC test PASSES (exit 0) while the exploit still
     works; a correct fix should make it revert. Returns one of
     ``exploit-still-works`` / ``exploit-neutralised`` / ``not-runnable``.
+
+    A non-zero exit is only read as ``exploit-neutralised`` when the test
+    actually ran and failed; a compile/setup failure (the test never ran)
+    returns ``not-runnable`` so a build break is not mistaken for a fix.
     """
     command = (poc.get("command") or "").strip()
     if skip_tools or not command:
@@ -121,7 +140,12 @@ def reexecute_poc(
         result = run(parts, cwd=repo, timeout=180)
     except Exception:
         return "not-runnable"
-    return "exploit-still-works" if result.returncode == 0 else "exploit-neutralised"
+    if result.returncode == 0:
+        return "exploit-still-works"
+    output = f"{getattr(result, 'stdout', '') or ''}\n{getattr(result, 'stderr', '') or ''}".lower()
+    if any(sig in output for sig in _POC_SETUP_ERROR_SIGNATURES):
+        return "not-runnable"
+    return "exploit-neutralised"
 
 
 def _collect_fix_commits(
