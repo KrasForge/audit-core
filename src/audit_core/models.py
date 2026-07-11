@@ -4657,6 +4657,12 @@ class Monitoring:
     )
     # 10B — emitted runnable monitoring scaffolds
     scaffolds: list[MonitorScaffold] = field(default_factory=list)
+    # 10.5 — closed finding→PoC→invariant→monitor traceability (doc 8C.6): p10
+    # resolves each report ``TraceLink.monitorRef`` (the invariant-description join
+    # key p8 emits) through ``invariantCoverage`` to the live monitor id, so a
+    # deployed monitor is linked back to the finding it guards. Empty when no
+    # traced finding resolves to a live monitor. (#1286)
+    findingTraceability: list[TraceLink] = field(default_factory=list)
     status: str = "monitoring-active"  # monitoring-active | incident-open | re-audit-triggered | decommissioned
 
     def to_dict(self) -> dict:

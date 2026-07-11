@@ -28,6 +28,7 @@ from audit_core.models import (
     Monitoring,
     MonitoringPlan,
     PayoutTiers,
+    TraceLink,
     TriageSLA,
 )
 from audit_core.runner import log
@@ -303,6 +304,69 @@ def build_invariant_coverage(invariants: dict, monitors: list) -> InvariantCover
             1 for e in entries if e.status == "unmonitorable-offchain"
         ),
     )
+
+
+def _norm_invariant(text: object) -> str:
+    """Normalise invariant text for a stable description join (case/whitespace)."""
+    return " ".join(str(text or "").split()).lower()
+
+
+def close_finding_traceability(
+    report: dict,
+    coverage: InvariantCoverageMatrix,
+) -> list[TraceLink]:
+    """10.5 — close the finding→PoC→invariant→monitor loop (doc 8C.6, #1286).
+
+    p8 writes each report finding's ``TraceLink.monitorRef`` as the violated
+    invariant's *description* — a documented join key that, until now, no p9/p10
+    code ever read back (the loop was write-only). Here p10 reads it: it resolves
+    that key through ``invariantCoverage`` (invariant → live ``monitorId``) and
+    emits a closed link whose ``monitorRef`` is the **real monitor id**, so a
+    deployed monitor is tied back to the finding it guards.
+
+    Degrades cleanly: no report / no ``traceability`` / no *monitored* matching
+    invariant → that finding contributes no link (empty list in the common case),
+    so no monitor id is ever fabricated for an unwatched finding.
+    """
+    links = (report or {}).get("traceability") or []
+    if not links or not isinstance(links, list):
+        return []
+
+    # Monitored invariants only: description (and id) → live monitor id.
+    by_desc: dict[str, str] = {}
+    by_id: dict[str, str] = {}
+    for e in coverage.entries:
+        mid = _attr(e, "monitorId")
+        if not mid:
+            continue
+        desc = _norm_invariant(_attr(e, "description"))
+        if desc:
+            by_desc.setdefault(desc, mid)
+        inv_id = _attr(e, "invariantId")
+        if inv_id:
+            by_id.setdefault(str(inv_id), mid)
+
+    closed: list[TraceLink] = []
+    for link in links:
+        if not isinstance(link, dict):
+            continue
+        # monitorRef is the documented join key (the invariant description);
+        # fall back to invariantViolated when a caller left monitorRef blank.
+        key = link.get("monitorRef") or link.get("invariantViolated") or ""
+        mid = by_id.get(str(key)) or by_desc.get(_norm_invariant(key))
+        if not mid:
+            continue
+        closed.append(TraceLink(
+            findingId=link.get("findingId", ""),
+            title=link.get("title", ""),
+            sourcePhase=link.get("sourcePhase", ""),
+            sourceId=link.get("sourceId", ""),
+            pocFile=link.get("pocFile", ""),
+            pocCommand=link.get("pocCommand", ""),
+            invariantViolated=link.get("invariantViolated", ""),
+            monitorRef=mid,  # resolved: real monitor id, not the invariant text
+        ))
+    return closed
 
 
 # ── 10.1  incident-response runbook derivation ─────────────────────────
@@ -608,6 +672,11 @@ def run_monitoring_setup(
     mon.invariantCoverage = build_invariant_coverage(
         invariants, mon.monitoringPlan.monitors,
     )
+
+    # 10.5 — close the finding→PoC→invariant→monitor loop: read each report
+    # TraceLink.monitorRef (the previously write-only invariant-description join
+    # key) and resolve it through the coverage matrix to a live monitor id. (#1286)
+    mon.findingTraceability = close_finding_traceability(report, mon.invariantCoverage)
 
     # 10.1 — Incident-response skeleton (seed from operational readiness).
     op = remediation.get("operationalReadiness", {}) if isinstance(remediation, dict) else {}

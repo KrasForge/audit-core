@@ -90,5 +90,17 @@
       "sourceMonitorId": ""
     }
   ],
+  "findingTraceability": [
+    {
+      "findingId": "",
+      "title": "",
+      "sourcePhase": "",
+      "sourceId": "",
+      "pocFile": "",
+      "pocCommand": "",
+      "invariantViolated": "",
+      "monitorRef": ""
+    }
+  ],
   "status": "monitoring-active"
 }
