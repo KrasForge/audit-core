@@ -145,8 +145,13 @@ def normalize_node(raw: str, contract_hint: str = "") -> tuple[str, str]:
     parameter lists and *full_signature* preserves them.
     """
     full = raw.strip()
-    # Strip parameter list for the normalized form
-    normalized = re.sub(r"\(.*\)$", "", full)
+    # Strip only the trailing argument list (a single balanced paren group at the
+    # end), then an interface-cast `(addr)` sitting before the method dot. A
+    # greedy `\(.*\)$` spanned BOTH paren groups of a Slither cast, collapsing
+    # `IERC20(token).transferFrom(address,uint256)` to bare `IERC20` (dotless,
+    # so it was dropped from externalCalls / cross-reference). (#927)
+    normalized = re.sub(r"\((?:[^()]|\([^()]*\))*\)$", "", full)
+    normalized = re.sub(r"\([^()]*\)(?=\.)", "", normalized).strip()
     # If bare function name (no dot), prepend contract hint
     if "." not in normalized and contract_hint:
         normalized = f"{contract_hint}.{normalized}"

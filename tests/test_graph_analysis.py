@@ -348,6 +348,21 @@ class TestNormalizeNode:
         assert norm == ""
         assert full == ""
 
+    def test_interface_cast_callee(self):
+        # #927: an interface-cast callee must keep its method, not collapse to
+        # the bare interface name (which is dotless → dropped downstream).
+        norm, full = normalize_node("IERC20(token).transferFrom(address,uint256)")
+        assert norm == "IERC20.transferFrom"
+        assert full == "IERC20(token).transferFrom(address,uint256)"
+
+    def test_interface_cast_no_args(self):
+        norm, _ = normalize_node("IERC20(token).balanceOf")
+        assert norm == "IERC20.balanceOf"
+
+    def test_nested_arg_types_stripped(self):
+        norm, _ = normalize_node("Vault.batch(uint256[],address)")
+        assert norm == "Vault.batch"
+
 
 # ── TestBuildAdjacency ────────────────────────────────────────────────────
 
