@@ -149,6 +149,25 @@ FUNC_WITH_MOD_PATTERN = re.compile(
     re.MULTILINE | re.DOTALL,
 )
 
+# Function guarded by onlyRole(<ROLE>) — capture the specific role argument so
+# powers attribute to that role, not a generic "role-based" bucket. (#941)
+FUNC_WITH_ROLE_PATTERN = re.compile(
+    r"function\s+(\w+)\s*\([^)]*\)[^{;]*?onlyRole\s*\(\s*(\w+)\s*\)",
+    re.MULTILINE | re.DOTALL,
+)
+
+# EVM upgrade authority — UUPS/proxy implementation-change surface. (#942)
+EVM_UPGRADE_PATTERN = re.compile(
+    r"\b(?:upgradeTo|upgradeToAndCall|_authorizeUpgrade|_upgradeToAndCall"
+    r"|UUPSUpgradeable)\b",
+)
+_UPGRADE_FUNC_RE = re.compile(r"upgradeto|_authorizeupgrade", re.IGNORECASE)
+
+
+def _role_to_actor(role_const: str) -> str:
+    """MINTER_ROLE → 'minter', DEFAULT_ADMIN_ROLE → 'default-admin'."""
+    return role_const.replace("_ROLE", "").replace("_", "-").lower()
+
 
 # ── per-file scan result ───────────────────────────────────────────────────
 
@@ -175,6 +194,8 @@ class _FileScanResult:
     ecrecover_zero_checked: bool = False
     ecrecover_unchecked: bool = False
     unprotected_setters: list[str] = field(default_factory=list)
+    role_guarded_functions: list[tuple[str, str]] = field(default_factory=list)  # (func, ROLE)
+    upgrade_present: bool = False
 
 
 def _enclosing_function_body(text: str, pos: int) -> str:
@@ -293,6 +314,14 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
     # Guarded functions (function name → modifier)
     for m in FUNC_WITH_MOD_PATTERN.finditer(text):
         result.guarded_functions.append((m.group(1), m.group(2)))
+
+    # Role-specific guarded functions: onlyRole(<ROLE>) → (func, ROLE) (#941)
+    for m in FUNC_WITH_ROLE_PATTERN.finditer(text):
+        result.role_guarded_functions.append((m.group(1), m.group(2)))
+
+    # EVM upgrade authority present? (#942)
+    if EVM_UPGRADE_PATTERN.search(text):
+        result.upgrade_present = True
 
     # Unprotected setters: a set*/update*/change* function with a body but no
     # recognised access-control modifier and no inline sender/role check. These
@@ -421,9 +450,30 @@ def _build_actors(
                     name=name, instant=True, type="role-discovered"
                 )
 
+    # Role-specific attribution: onlyRole(MINTER_ROLE) → the minter actor, not a
+    # generic "role-based" bucket. Handle these first so the generic onlyRole
+    # attribution below can skip them. (#941)
+    role_handled: set[tuple[str, str]] = set()
+    for res in scan_results:
+        for func_name, role_const in res.role_guarded_functions:
+            actor_name = _role_to_actor(role_const)
+            if not actor_name:
+                continue
+            if actor_name not in actor_map:
+                actor_map[actor_name] = Actor(
+                    name=actor_name, instant=True, type="role-discovered"
+                )
+            power = f"{func_name} ({res.path})"
+            if power not in actor_map[actor_name].powers:
+                actor_map[actor_name].powers.append(power)
+            role_handled.add((func_name, res.path))
+
     # Assign powers from guarded functions
     for res in scan_results:
         for func_name, mod in res.guarded_functions:
+            # onlyRole functions attributed to a specific role are already done.
+            if mod == "onlyRole" and (func_name, res.path) in role_handled:
+                continue
             actor_name = MODIFIER_ACTORS.get(mod, "")
             if actor_name and actor_name != "_pauser" and actor_name in actor_map:
                 power = f"{func_name} ({res.path})"
@@ -435,6 +485,28 @@ def _build_actors(
         # above, and a modifier-less setter is surfaced as an unprotected-setter
         # boundary in _detect_trust_boundaries, not silently owned by a
         # privileged actor that merely shares the file.
+
+    # EVM upgrade authority: attribute the implementation-upgrade power to the
+    # actor guarding the upgrade hook, or a generic upgrader if unguarded. (#942)
+    for res in scan_results:
+        if not res.upgrade_present:
+            continue
+        upgrade_actor = ""
+        for func_name, mod in res.guarded_functions:
+            if _UPGRADE_FUNC_RE.search(func_name):
+                a = MODIFIER_ACTORS.get(mod, "")
+                if a and a != "_pauser":
+                    upgrade_actor = a
+                    break
+        if not upgrade_actor:
+            upgrade_actor = "upgrader"
+        if upgrade_actor not in actor_map:
+            actor_map[upgrade_actor] = Actor(
+                name=upgrade_actor, instant=True, type="upgrade-discovered"
+            )
+        power = f"upgrade implementation ({res.path})"
+        if power not in actor_map[upgrade_actor].powers:
+            actor_map[upgrade_actor].powers.append(power)
 
     # Mark timelock presence
     has_timelock = any(r.timelock_present for r in scan_results)
@@ -526,6 +598,10 @@ def _detect_trust_boundaries(
     has_timelock = any(r.timelock_present for r in scan_results)
     if has_timelock:
         boundaries.append("timelock → protocol (delayed execution)")
+
+    # EVM upgrade authority (#942).
+    if any(r.upgrade_present for r in scan_results):
+        boundaries.append("upgrader → protocol (implementation upgrade)")
 
     has_create2 = any(r.create2_present for r in scan_results)
     if has_create2:

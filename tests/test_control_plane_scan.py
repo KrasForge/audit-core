@@ -169,6 +169,56 @@ contract Vault {
     assert "setFee" not in result.unprotected_setters
 
 
+def test_only_role_attributed_to_specific_role(tmp_path):
+    # #941: onlyRole(MINTER_ROLE) attributes to the minter actor, not a generic
+    # "role-based" bucket.
+    sol = tmp_path / "Token.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract Token {
+    bytes32 public constant MINTER_ROLE = keccak256("MINTER_ROLE");
+    function mint(address to, uint256 a) external onlyRole(MINTER_ROLE) {}
+    function burn(address f, uint256 a) external onlyRole(BURNER_ROLE) {}
+}
+"""
+    )
+    result = _scan_file(sol, "Token.sol")
+    assert ("mint", "MINTER_ROLE") in result.role_guarded_functions
+    actors = _build_actors([result], [])
+    minter = next((a for a in actors if a.name == "minter"), None)
+    assert minter is not None
+    assert any("mint" in p for p in minter.powers)
+    burner = next((a for a in actors if a.name == "burner"), None)
+    assert burner is not None and any("burn" in p for p in burner.powers)
+    # the generic role-based bucket must NOT carry these specific powers
+    role_based = next((a for a in actors if a.name == "role-based"), None)
+    if role_based is not None:
+        assert not any("mint" in p or "burn" in p for p in role_based.powers)
+
+
+def test_evm_upgrade_authority_detected(tmp_path):
+    # #942: a UUPS _authorizeUpgrade onlyOwner → owner gains an upgrade power and
+    # an upgrade trust boundary is emitted.
+    sol = tmp_path / "Proxy.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract Impl is UUPSUpgradeable {
+    function _authorizeUpgrade(address newImpl) internal override onlyOwner {}
+}
+"""
+    )
+    result = _scan_file(sol, "Proxy.sol")
+    assert result.upgrade_present is True
+    actors = _build_actors([result], [])
+    owner = next((a for a in actors if a.name == "owner"), None)
+    assert owner is not None
+    assert any("upgrade" in p for p in owner.powers)
+    boundaries = _detect_trust_boundaries([result], actors)
+    assert any("upgrade" in b for b in boundaries)
+
+
 def test_scan_file_access_control(tmp_path):
     sol = tmp_path / "Bridge.sol"
     sol.write_text(
