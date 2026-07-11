@@ -44,6 +44,27 @@ contract Pool {
 }
 """
 
+# Uniswap V3-core: pool.swap(recipient, zeroForOne, amountSpecified,
+# sqrtPriceLimitX96, data) — the 0 is the price limit, not a min-out. (#1067)
+V3_CORE_SWAP = """
+contract Trader {
+    IUniswapV3Pool pool;
+    function go(address recipient, int256 amount) external {
+        pool.swap(recipient, true, amount, 0, "");
+    }
+}
+"""
+
+# addLiquidity with 0 for both amountMin bounds — a real slippage hole.
+ADD_LIQ_ZERO = """
+contract LP {
+    IRouter router;
+    function go(address a, address b, uint256 da, uint256 db) external {
+        router.addLiquidity(a, b, da, db, 0, 0, msg.sender, block.timestamp);
+    }
+}
+"""
+
 
 def _shapes(src: str) -> set[str]:
     return {i.shape for i in find_mev_issues([("C.sol", src)])}
@@ -67,6 +88,16 @@ def test_safe_swap_clean():
 
 def test_function_definition_not_flagged():
     assert _shapes(DEFINITION_ONLY) == set()
+
+
+def test_v3_core_swap_price_limit_not_slippage():
+    # #1067: pool.swap's trailing 0 is sqrtPriceLimitX96, not a minimum-out.
+    assert "missing-slippage" not in _shapes(V3_CORE_SWAP)
+
+
+def test_add_liquidity_zero_min_flagged():
+    # The positional amountMin bounds are still checked for known signatures.
+    assert "missing-slippage" in _shapes(ADD_LIQ_ZERO)
 
 
 def test_line_reported():

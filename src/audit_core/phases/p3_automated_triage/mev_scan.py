@@ -20,6 +20,26 @@ _MIN_OUT_FIELD_RE = re.compile(
     r"\b(?:amountOutMinimum|amountOutMin|minAmountOut|minReturn|"
     r"minReturnAmount|minOut|minTokensOut)\s*:\s*0\b")
 _DEADLINE_FIELD_RE = re.compile(r"\bdeadline\s*:\s*block\.timestamp\b")
+# Known router / AMM signatures mapped to the positional index(es) of their
+# slippage / minimum-out bound. A bare literal 0 in another position — e.g.
+# Uniswap V3-core `pool.swap(recipient, zeroForOne, amt, 0, data)` where the 0 is
+# `sqrtPriceLimitX96` — is NOT a missing bound, so only these indices are checked
+# positionally; struct-style routers are covered by the named-field scan. (#1067)
+_MIN_OUT_ARG_INDEX: dict[str, tuple[int, ...]] = {
+    "swapExactTokensForTokens": (1,),
+    "swapExactTokensForETH": (1,),
+    "swapExactETHForTokens": (0,),
+    "swapExactTokensForTokensSupportingFeeOnTransferTokens": (1,),
+    "swapExactTokensForETHSupportingFeeOnTransferTokens": (1,),
+    "swapExactETHForTokensSupportingFeeOnTransferTokens": (0,),
+    "swapTokensForExactTokens": (1,),
+    "swapTokensForExactETH": (1,),
+    "addLiquidity": (4, 5),
+    "addLiquidityETH": (2, 3),
+    "removeLiquidity": (3, 4),
+    "removeLiquidityETH": (2, 3),
+    "removeLiquidityETHSupportingFeeOnTransferTokens": (2, 3),
+}
 
 
 @dataclass(frozen=True)
@@ -91,11 +111,12 @@ def find_mev_issues(sources: list[tuple[str, str]]) -> list[MevIssue]:
             arglist = _split_top_level(text[paren + 1:close])
             line = _line_of(text, m.start())
             name = m.group(1)
-            if any(a == "0" for a in arglist):
+            min_out_idxs = _MIN_OUT_ARG_INDEX.get(name, ())
+            if any(i < len(arglist) and arglist[i] == "0" for i in min_out_idxs):
                 issues.append(MevIssue(
                     "missing-slippage", path, line, f"{name}(...)",
-                    f"{name} passes 0 as a minimum-out amount; the trade accepts "
-                    "any output and is trivially sandwiched"))
+                    f"{name} passes 0 as its slippage / minimum-out bound; the "
+                    "trade accepts any output and is trivially sandwiched"))
             if any(a == "block.timestamp" for a in arglist):
                 issues.append(MevIssue(
                     "unprotected-deadline", path, line, f"{name}(...)",
