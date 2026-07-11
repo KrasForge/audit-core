@@ -1,0 +1,251 @@
+"""Cross-tier finding dedup/merge by code-locus fingerprint (#1305).
+
+The same underlying bug is often reported independently by static analysis
+(p3), manual review (p4) and dynamic analysis (p5), producing several finding
+records that describe *one* issue. The framework's historical dedup was
+title-only (the code-locus chaining in #1181/#1197 read ``affectedCode`` /
+``affectedFunction`` fields that never existed on the finding models), so real
+duplicates on the same function slipped through as separate findings — inflating
+counts and auditor effort.
+
+This module adds a real dedup/merge pass keyed on a **code-locus fingerprint**:
+
+    (normalized file) :: (normalized function) :: (normalized classification)
+
+Findings that share a fingerprint are merged into one canonical finding that
+carries the *union* of the tiers' evidence (static rule + manual note +
+dynamic PoC), preserving the strongest severity/confidence and recording the
+merged source ids in ``mergedFrom``. Crucially, **classification is part of the
+key** — two genuinely different bugs in the same function keep different
+classifications and therefore stay separate (no over-merge).
+
+Builds on the canonical identity from #1284 (``canonical_finding_id``). The
+merge is recorded in a simple ``mergedFrom[]`` field on the surviving record so
+this does not depend on the full lineage system (#1292).
+"""
+
+from __future__ import annotations
+
+import re
+
+from audit_core.exploit_chaining import severity_rank
+from audit_core.models import canonical_finding_id
+
+# Evidence fields unioned across a merge group. Ordered so the "strongest"
+# narrative fields (root cause, impact, PoC) are preserved from whichever tier
+# supplied them. A blank field on the survivor is back-filled from any sibling.
+_EVIDENCE_FIELDS: tuple[str, ...] = (
+    "rootCause",
+    "impact",
+    "attackScenario",
+    "recommendation",
+    "conditions",
+    "invariantViolated",
+)
+
+_CONFIDENCE_RANK: dict[str, int] = {"high": 3, "medium": 2, "low": 1}
+
+
+def _get(finding: dict, key: str) -> str:
+    """Read ``key`` off a finding dict as a stripped string."""
+    return str(finding.get(key) or "").strip()
+
+
+def _norm_classification(finding: dict) -> str:
+    """Normalize the bug-class token (classification / impactCategory)."""
+    raw = (
+        _get(finding, "classification")
+        or _get(finding, "impactCategory")
+        or _get(finding, "suggestedClassification")
+    )
+    token = raw.lower().strip()
+    # Collapse spaces / underscores to a single hyphen so "oracle abuse",
+    # "oracle_abuse" and "oracle-abuse" fingerprint identically.
+    token = re.sub(r"[\s_]+", "-", token)
+    return token
+
+
+def _split_affected(finding: dict) -> tuple[str, str]:
+    """Parse a combined ``file:function`` locus string.
+
+    Static/prefill records often carry the locus as one string, e.g.
+    ``"src/Vault.sol:deposit()"`` in ``affectedCode`` (or ``location`` /
+    ``affectedCode``). Returns ``(file, function)`` — either may be empty.
+    """
+    combined = (
+        _get(finding, "affectedCode")
+        or _get(finding, "location")
+        or _get(finding, "locus")
+    )
+    if not combined:
+        return "", ""
+    # Only treat a ":" as a file:function separator when the right side looks
+    # like a function reference (contains a paren or no path separator), never
+    # a "file.sol:12" line number.
+    if ":" in combined:
+        left, _, right = combined.partition(":")
+        right = right.strip()
+        if right and not right.split()[0].isdigit():
+            return left.strip(), right
+        return left.strip(), ""
+    return combined, ""
+
+
+def _norm_file(finding: dict) -> str:
+    """Normalized file component of the locus (basename, lowercased).
+
+    Different tiers disagree on how much path they report (absolute vs
+    repo-relative vs bare filename); the basename is the stable common
+    denominator. Falls back to parsing ``affectedCode`` / ``location`` and the
+    PoC file when there is no explicit ``file`` field.
+    """
+    raw = _get(finding, "file")
+    if not raw:
+        raw, _ = _split_affected(finding)
+    if not raw:
+        poc = finding.get("poc")
+        if isinstance(poc, dict):
+            raw = str(poc.get("file") or "").strip()
+    if not raw:
+        return ""
+    base = re.split(r"[\\/]", raw.strip())[-1]
+    return base.lower()
+
+
+def _norm_function(finding: dict) -> str:
+    """Normalized function/contract component of the locus."""
+    raw = _get(finding, "function")
+    if not raw:
+        _, raw = _split_affected(finding)
+    if not raw:
+        raw = _get(finding, "contract")
+    if not raw:
+        return ""
+    # Drop a trailing argument list and any parentheses, lowercase.
+    fn = raw.split("(")[0].strip()
+    return fn.lower()
+
+
+def locus_fingerprint(finding: dict) -> str:
+    """Stable code-locus key for a finding-shaped dict (#1305).
+
+    Combines the normalized ``file``, ``function`` and ``classification`` into
+    one key. Returns ``""`` when there is no usable code locus (neither file
+    nor function) — the caller must treat an empty fingerprint as *unmergeable*
+    so locus-less findings are never collapsed together.
+    """
+    file_ = _norm_file(finding)
+    function = _norm_function(finding)
+    if not file_ and not function:
+        return ""
+    classification = _norm_classification(finding)
+    return f"{file_}::{function}::{classification}"
+
+
+def _has_poc(finding: dict) -> bool:
+    """Whether a finding carries any PoC evidence (string or {file,...})."""
+    poc = finding.get("poc")
+    if isinstance(poc, dict):
+        return any(str(v).strip() for v in poc.values())
+    return bool(str(poc or "").strip())
+
+
+def _merge_rank(finding: dict) -> tuple[int, int, int]:
+    """Ranking used to pick the survivor of a merge group.
+
+    Prefer (1) a finding with a PoC — the strongest single piece of evidence,
+    (2) higher severity, (3) higher confidence. The survivor's non-evidence
+    scalar fields (title, ids, …) are kept; evidence is unioned in from the
+    rest.
+    """
+    conf = _CONFIDENCE_RANK.get(
+        (finding.get("confidence") or finding.get("autoConfidence") or "")
+        .strip().lower(),
+        0,
+    )
+    return (int(_has_poc(finding)), severity_rank(_get(finding, "severity")), conf)
+
+
+def _union_into(survivor: dict, other: dict) -> None:
+    """Fold ``other``'s evidence into ``survivor`` (survivor wins ties)."""
+    # Back-fill blank narrative evidence fields from the sibling tier.
+    for key in _EVIDENCE_FIELDS:
+        if not _get(survivor, key) and _get(other, key):
+            survivor[key] = other[key]
+
+    # PoC: a real PoC (dynamic tier) is the strongest evidence — adopt it if the
+    # survivor has none.
+    if not _has_poc(survivor) and _has_poc(other):
+        survivor["poc"] = other.get("poc")
+
+    # Strongest severity / confidence across the group.
+    if severity_rank(_get(other, "severity")) > severity_rank(_get(survivor, "severity")):
+        survivor["severity"] = other["severity"]
+    surv_conf = _CONFIDENCE_RANK.get(
+        (survivor.get("confidence") or survivor.get("autoConfidence") or "")
+        .strip().lower(), 0,
+    )
+    other_conf = _CONFIDENCE_RANK.get(
+        (other.get("confidence") or other.get("autoConfidence") or "")
+        .strip().lower(), 0,
+    )
+    if other_conf > surv_conf and _get(other, "confidence"):
+        survivor["confidence"] = other["confidence"]
+
+
+def merge_findings_by_locus(findings: list[dict]) -> list[dict]:
+    """Merge cross-tier duplicate findings by code-locus fingerprint (#1305).
+
+    Groups ``findings`` by :func:`locus_fingerprint` (file + function +
+    classification) and collapses each group to one canonical finding whose
+    evidence is the union of the group's members. The surviving record gains a
+    ``mergedFrom`` list naming every canonical source id that fed the merge
+    (present only when >1 finding merged — a lone finding is returned
+    unchanged, so ``mergedFrom`` stays absent and the record is byte-for-byte
+    the same object).
+
+    Findings with no usable code locus (empty fingerprint) and singleton groups
+    pass through untouched. Order is preserved by first appearance.
+    """
+    order: list[str] = []
+    groups: dict[str, list[dict]] = {}
+
+    for f in findings:
+        fp = locus_fingerprint(f)
+        if not fp:
+            # No locus → unmergeable; keep as its own record.
+            key = f"\x00solo\x00{id(f)}"
+            groups[key] = [f]
+            order.append(key)
+            continue
+        if fp not in groups:
+            groups[fp] = []
+            order.append(fp)
+        groups[fp].append(f)
+
+    result: list[dict] = []
+    for key in order:
+        members = groups[key]
+        if len(members) == 1:
+            result.append(members[0])
+            continue
+
+        # Deterministic survivor: strongest evidence, then first-seen order
+        # (``max`` keeps the first element on ties).
+        survivor_src = max(members, key=_merge_rank)
+        survivor = dict(survivor_src)
+        merged_ids: list[str] = []
+        for m in members:
+            cid = canonical_finding_id(m)
+            if cid and cid not in merged_ids:
+                merged_ids.append(cid)
+            if m is not survivor_src:
+                _union_into(survivor, m)
+
+        survivor["mergedFrom"] = merged_ids
+        result.append(survivor)
+
+    return result
+
+
+__all__ = ["locus_fingerprint", "merge_findings_by_locus"]

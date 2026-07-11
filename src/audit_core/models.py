@@ -3155,6 +3155,12 @@ class PreFilledFinding:
     # CWE/SWC tags (8A.6) without re-inferring from prose. Empty when the
     # upstream finding declared no classification. (#1208)
     classification: str = ""
+    # Source finding ids folded into this record by the cross-tier code-locus
+    # dedup/merge pass (#1305). Empty for a single-source finding; when two+
+    # tiers (static/manual/dynamic) reported the same locus+class it lists every
+    # merged source id so the report shows one finding carrying the union of the
+    # evidence. Trailing-optional — a lone finding is unchanged.
+    mergedFrom: list[str] = field(default_factory=list)
 
 
 @dataclass
