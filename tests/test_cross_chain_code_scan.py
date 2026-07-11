@@ -356,9 +356,23 @@ class TestDetectUnsafeDecode:
         hits = scan_message_patterns(vuln_repo)
         files = list((vuln_repo / "contracts").rglob("*.sol"))
         bugs = _detect_unsafe_decode(vuln_repo, hits, files)
-        # The fixture has abi.decode followed by no immediate validation
-        cats = [b.category for b in bugs]
-        assert "unsafe-decode" in cats or len(bugs) == 0  # regex may not match fixture layout
+        # #972: the balanced-paren regex now matches tuple-typed abi.decode
+        # (e.g. `abi.decode(message, (uint256))`).
+        assert any(b.category == "unsafe-decode" for b in bugs)
+
+
+class TestDetectUnguardedReceive:
+    def test_flags_unguarded_receive(self, vuln_repo: Path) -> None:
+        # #971: the previously-dead _RECEIVE_NO_AUTH_RE detector now runs — an
+        # external receive handler with no onlyEndpoint/router auth is flagged.
+        from audit_core.phases.p2_threat_modeling.cross_chain_code_scan import (
+            _detect_unguarded_receive,
+        )
+        hits = scan_message_patterns(vuln_repo)
+        files = list((vuln_repo / "contracts").rglob("*.sol"))
+        bugs = _detect_unguarded_receive(vuln_repo, hits, files)
+        assert any(b.category == "unguarded-receive" for b in bugs)
+        assert all(b.severity == "critical" for b in bugs)
 
 
 class TestDetectConfigNoGrace:

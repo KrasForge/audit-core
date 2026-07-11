@@ -231,8 +231,11 @@ _PEER_CHECK_IN_RECEIVE_RE = re.compile(
     r"\b(peers\[|trustedRemote\[|_getPeerOrRevert|"
     r"require\s*\([^)]*peer|require\s*\([^)]*trustedRemote)\b",
 )
+# Balanced-paren: `abi.decode(x, (T, U))` has an inner tuple paren, so a
+# `[^)]*` body stops early and a `);`-anchor never lines up. Match the full
+# balanced call instead.
 _UNSAFE_DECODE_RE = re.compile(
-    r"abi\.decode\s*\([^)]*\)\s*;(?!\s*(require|assert|if\s*\())",
+    r"abi\.decode\s*\((?:[^()]|\([^()]*\))*\)",
 )
 _COMPOSE_REVERT_RE = re.compile(
     r"\b(lzCompose|_lzCompose)\b[^}]*\brevert\b",
@@ -521,6 +524,54 @@ def _detect_missing_peer_check(
                     "sender can deliver messages to this contract"
                 ),
             ))
+
+    return bugs
+
+
+def _detect_unguarded_receive(
+    repo: Path,
+    msg_hits: list[MessagePatternHit],
+    files: list[Path],
+) -> list[CrossChainBugCandidate]:
+    """Detect message-receive handlers callable by anyone (no onlyEndpoint/…)."""
+    bugs: list[CrossChainBugCandidate] = []
+
+    receive_contracts: dict[str, MessagePatternHit] = {}
+    for h in msg_hits:
+        if h.pattern == "receive":
+            receive_contracts.setdefault(h.contract, h)
+
+    for contract, hit in receive_contracts.items():
+        for fpath in files:
+            if fpath.stem != contract:
+                continue
+            try:
+                text = fpath.read_text(errors="replace")
+            except OSError:
+                continue
+            m = _RECEIVE_NO_AUTH_RE.search(text)
+            if not m:
+                continue
+            line_num = text[:m.start()].count("\n") + 1
+            bugs.append(CrossChainBugCandidate(
+                id=f"unguarded-receive-{contract}-L{line_num}",
+                category="unguarded-receive",
+                severity="critical",
+                file=_rel(fpath, repo),
+                line=line_num,
+                contract=contract,
+                function=hit.function,
+                snippet=m.group(0).splitlines()[0].strip()[:200],
+                description=(
+                    f"Contract {contract} has a message-receive handler with "
+                    f"no endpoint/router authorization (callable by anyone)"
+                ),
+                hypothesis=(
+                    "Without onlyEndpoint/onlyRouter, any address can deliver "
+                    "forged cross-chain messages to this handler"
+                ),
+            ))
+            break  # one finding per contract
 
     return bugs
 
@@ -991,6 +1042,7 @@ def scan_cross_chain_code(
     bugs: list[CrossChainBugCandidate] = []
     bugs.extend(_detect_missing_nonce_check(repo, msg_hits, files))
     bugs.extend(_detect_missing_peer_check(repo, msg_hits, files))
+    bugs.extend(_detect_unguarded_receive(repo, msg_hits, files))
     bugs.extend(_detect_missing_eid_check(repo, msg_hits, files))
     bugs.extend(_detect_unsafe_decode(repo, msg_hits, files))
     bugs.extend(_detect_config_no_grace(config_hits))
