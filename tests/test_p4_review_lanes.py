@@ -55,6 +55,34 @@ def test_lifecycle_render():
     assert "# Lifecycle-State Review" in md
 
 
+def test_lifecycle_terminal_state_not_high():
+    # #1106: a legitimate terminal state (no exit by design) must not be forced
+    # to no-exit/high and inflate the stuck-state count.
+    surface = {"lifecycle": [
+        {"state": "Closed", "entryFunctions": ["close"], "exitFunctions": []},
+        {"state": "Locked", "entryFunctions": ["lock"], "exitFunctions": []},
+    ]}
+    res = run_lifecycle_review(surface)
+    by_state = {i["state"]: i for i in res["items"]}
+    assert by_state["Closed"]["hazard"] == "terminal-state"
+    assert by_state["Closed"]["severity"] == "info"
+    # ...but a genuine non-terminal entry-only state is still high.
+    assert by_state["Locked"]["hazard"] == "no-exit"
+    assert by_state["Locked"]["severity"] == "high"
+    assert "1 high" in res["notes"]
+
+
+def test_lifecycle_explicit_terminal_flag():
+    # An upstream `terminal: true` marks an otherwise non-terminal-named state.
+    surface = {"lifecycle": [
+        {"state": "Frozen", "entryFunctions": ["freeze"], "exitFunctions": [],
+         "terminal": True},
+    ]}
+    res = run_lifecycle_review(surface)
+    assert res["items"][0]["hazard"] == "terminal-state"
+    assert res["items"][0]["severity"] == "info"
+
+
 # ── 4.15 business-logic-review ───────────────────────────────────────────
 
 _INVARIANTS = {
