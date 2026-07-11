@@ -2935,9 +2935,17 @@ async def test_workspace(
     inv = _upstream(o, "p2_threat_modeling", "invariants.json")
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
     findings = _upstream(o, "p4_manual_review", "findings.json")
+    # framework lives on environment.json/scope.json; topRiskContracts and
+    # asyncBoundaries live on attack-surface.json — not the fingerprint (#1112/#1119/#1127)
+    env = _upstream(o, "p1_fingerprinting", "environment.json")
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
     result = run_semi_automated_testing(
         r, fp, tp, inv, tm, findings=findings,
         output_dir=p5, skip_tools=skip_tools,
+        attack_surface=atk or None,
+        environment=env or None,
+        scope=scope or None,
     )
     return await _write_and_return(p5 / "test-workspace.json", result.to_dict(), ctx)
 
