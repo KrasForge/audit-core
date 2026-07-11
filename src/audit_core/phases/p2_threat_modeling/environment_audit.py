@@ -794,6 +794,10 @@ def _assumptions_from_chain_checks(
 # ── external state dependency scanning ─────────────────────────────────────
 
 _EXT_CALL_RE = re.compile(r"(\b\w+)\.(\w+)\s*\(")
+# Interface-cast external read: IOracle(feed).latestRoundData() /
+# IERC20(token).balanceOf(x) — the `)` before the dot means _EXT_CALL_RE can't
+# see it, yet this is the most common oracle/token read form. (#981)
+_EXT_CALL_CAST_RE = re.compile(r"\b(\w+)\s*\(\s*[^()]*\)\s*\.\s*(\w+)\s*\(")
 
 _DEPENDENCY_METHODS: dict[str, str] = {
     # price-feed
@@ -956,7 +960,11 @@ def _scan_external_state_dependencies(
             if stripped.startswith("//") or stripped.startswith("*"):
                 continue
 
-            for m in _EXT_CALL_RE.finditer(line):
+            matches = [
+                *_EXT_CALL_RE.finditer(line),
+                *_EXT_CALL_CAST_RE.finditer(line),
+            ]
+            for m in matches:
                 receiver = m.group(1)
                 method = m.group(2)
 

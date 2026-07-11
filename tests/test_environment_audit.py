@@ -490,6 +490,25 @@ contract Swap {
         assert deps[0].dependencyType == "reserve-query"
         assert deps[0].risk == "critical"
 
+    def test_interface_cast_external_read(self, tmp_path):
+        # #981: inline interface casts IOracle(feed).method() / IERC20(t).m()
+        # are the most common oracle/token read form and must be detected.
+        self._write_sol(tmp_path, "Cast.sol", """
+contract Cast {
+    function price() external view returns (uint256) {
+        (, int256 a, , uint256 u, ) = IOracle(feed).latestRoundData();
+        uint256 b = IERC20(token).balanceOf(address(this));
+        return uint256(a) + b;
+    }
+}
+""")
+        deps = _scan_external_state_dependencies(tmp_path, {})
+        calls = {d.externalCall for d in deps}
+        types = {d.dependencyType for d in deps}
+        assert any("latestRoundData" in c for c in calls)
+        assert any("balanceOf" in c for c in calls)
+        assert "price-feed" in types and "balance-check" in types
+
     def test_vault_state(self, tmp_path):
         self._write_sol(tmp_path, "Strategy.sol", """
 contract Strategy {
