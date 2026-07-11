@@ -221,9 +221,14 @@ def _detect_engine() -> tuple[str, bool]:
 def _load_verdicts(output_dir: Path | None) -> dict[str, str]:
     """Load a ``mutation-verdicts.json`` interchange file, if present.
 
-    Shape: ``[{"id"|"file"+"line", "status": killed|survived|timeout|uncovered}]``.
-    Keyed for lookup by mutant id and by ``file:line`` so an engine adapter can
-    address mutants either way.
+    Shape: ``[{"id" | ("file"+"line"+"operator"),
+    "status": killed|survived|timeout|uncovered}]``. Keyed for lookup by mutant
+    id and by ``file:line:operator`` so an engine adapter can address each
+    mutant *uniquely*. A bare ``file:line`` is deliberately **not** a scoring
+    key: several mutants share one line (e.g. ROR + BOR on a single relation, or
+    guard-removal + ROR + BOR on ``require(a >= b)``), so a line-only verdict
+    would fold onto every mutant there and corrupt the killed/survived tally
+    (issue #1133). Location entries must carry their ``operator`` to be scored.
     """
     if output_dir is None:
         return {}
@@ -244,17 +249,22 @@ def _load_verdicts(output_dir: Path | None) -> dict[str, str]:
             continue
         if e.get("id"):
             verdicts[str(e["id"])] = status
-        if e.get("file") and e.get("line") is not None:
-            verdicts[f"{e['file']}:{e['line']}"] = status
+        if e.get("file") and e.get("line") is not None and e.get("operator"):
+            verdicts[f"{e['file']}:{e['line']}:{e['operator']}"] = status
     return verdicts
 
 
 def _apply_verdicts(mutants: list[Mutant], verdicts: dict[str, str]) -> int:
-    """Stamp each mutant with its verdict (by id or file:line). Returns the
-    number of mutants that received one."""
+    """Stamp each mutant with its verdict, addressed per-mutant by ``id`` or by
+    ``file:line:operator``. Each mutant is scored independently — line-only
+    folding is intentionally unsupported, since it would collapse every mutant
+    on a line to a single status (issue #1133). Returns the number of mutants
+    that received a verdict."""
     applied = 0
     for mut in mutants:
-        status = verdicts.get(mut.id) or verdicts.get(f"{mut.file}:{mut.line}")
+        status = verdicts.get(mut.id) or verdicts.get(
+            f"{mut.file}:{mut.line}:{mut.operator}"
+        )
         if status:
             mut.status = status
             applied += 1
