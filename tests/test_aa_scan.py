@@ -123,3 +123,31 @@ def test_mcp_tool_folds(tmp_path):
     out = tmp_path / "out"
     payload = asyncio.run(aa_scan(str(repo), str(out)))
     assert any(r["tool"] == "aa-scan" for r in payload["runs"])
+
+
+def test_verifying_paymaster_without_budget_flagged():
+    # #1024: a VerifyingPaymaster that recovers a signer via require(sig) but
+    # enforces no per-user budget must be flagged — a bare require( no longer
+    # counts as a spend gate.
+    vp = """contract VP {
+        function validatePaymasterUserOp(bytes calldata op, bytes32 h, uint256 maxCost)
+            external returns (bytes memory, uint256) {
+            address signer = ECDSA.recover(h, sig);
+            require(signer == verifyingSigner, "bad sig");
+            return ("", 0);
+        }
+    }"""
+    assert "paymaster-drain" in _shapes(vp)
+
+
+def test_owner_gate_is_not_entrypoint_check():
+    # #1072: a validateUserOp gated by require(msg.sender == owner) — not the
+    # EntryPoint — must still be flagged missing-entrypoint-check.
+    a = """contract A {
+        function validateUserOp(bytes calldata op, bytes32 h, uint256 m)
+            external returns (uint256) {
+            require(msg.sender == owner, "not owner");
+            return 0;
+        }
+    }"""
+    assert "missing-entrypoint-check" in _shapes(a)
