@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
-from audit_core.models import Monitoring
+from audit_core.models import (
+    FindingIdentity,
+    Monitoring,
+    TriagedFinding,
+    canonical_finding_id,
+)
 from audit_core.phases.p10_monitoring.monitoring_setup import (
     run_monitoring_setup,
 )
@@ -165,3 +170,64 @@ def test_finding_traceability_degrades_without_live_monitor(tmp_path):
     }]}
     assert run_monitoring_setup(tmp_path, report=report).findingTraceability == []
     assert run_monitoring_setup(tmp_path).findingTraceability == []
+
+
+def test_monitor_carries_canonical_finding_id(tmp_path):
+    # #1284: the monitor that guards a traced finding carries the canonical
+    # finding identity (report id + source id) on Monitor.findingId/sourceId, so
+    # a monitor→finding join keys on the carried field with NO reverse scan of
+    # findingTraceability and NO hand-rebuilt CAND→H map.
+    invariants = {"accounting": [{"description": "totalAssets == sum(balances)"}]}
+    report = {
+        "findings": [{"id": "H-01", "title": "drain", "severity": "high"}],
+        "traceability": [{
+            "findingId": "H-01",
+            "title": "drain",
+            "sourcePhase": "p4_manual_review",
+            "sourceId": "F-3",
+            "invariantViolated": "totalAssets == sum(balances)",
+            "monitorRef": "totalAssets == sum(balances)",
+        }],
+    }
+    mon = run_monitoring_setup(tmp_path, invariants=invariants, report=report)
+
+    # The guarding monitor is the one the closed link resolved monitorRef to.
+    link = mon.findingTraceability[0]
+    guarding = [m for m in mon.monitoringPlan.monitors if m.id == link.monitorRef]
+    assert len(guarding) == 1
+    m = guarding[0]
+
+    # Join keys on the carried canonical id directly — no reverse scan needed.
+    assert m.findingId == "H-01"
+    assert m.sourceId == "F-3"
+    # Survives serialisation for downstream (p-after) readers.
+    md = next(
+        x for x in mon.to_dict()["monitoringPlan"]["monitors"] if x["id"] == m.id
+    )
+    assert md["findingId"] == "H-01" and md["sourceId"] == "F-3"
+
+    # Monitors that guard no traced finding stay blank (no fabricated id).
+    others = [x for x in mon.monitoringPlan.monitors if x.id != link.monitorRef]
+    assert all(x.findingId == "" for x in others)
+
+
+def test_canonical_finding_id_precedence_and_legacy_fallback():
+    # #1284: one shared derivation replaces the scattered
+    # `findingId or id or candidateId` copies. Explicit upstream findingId wins.
+    assert canonical_finding_id(
+        {"findingId": "CAND-1", "id": "H-01", "candidateId": "X"},
+    ) == "CAND-1"
+    # A legacy record carrying only `id` (a p7 TriagedFinding: id == CAND) still
+    # resolves via fallback — no findingId needed.
+    assert canonical_finding_id(TriagedFinding(id="CAND-9", sourceId="F-2")) == "CAND-9"
+    # Bare source-only record falls back to the F- id.
+    assert canonical_finding_id({"sourceId": "F-7"}) == "F-7"
+    # Works on dataclass instances as well as dicts, and empty → "".
+    assert canonical_finding_id({}) == ""
+
+
+def test_finding_identity_canonical_id():
+    # #1284: the structured carrier picks the most-specific id-space present.
+    assert FindingIdentity(assignedId="H-01", candidateId="CAND-1", p4Id="F-1").canonicalId == "H-01"
+    assert FindingIdentity(candidateId="CAND-1", p4Id="F-1").canonicalId == "CAND-1"
+    assert FindingIdentity(p4Id="F-1").canonicalId == "F-1"

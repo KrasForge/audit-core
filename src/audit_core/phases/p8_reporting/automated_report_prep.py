@@ -26,6 +26,7 @@ from audit_core.models import (
     PreFilledFinding,
     ReportMeta,
     ReportPrep,
+    canonical_finding_id,
 )
 from audit_core.runner import log, save_raw
 
@@ -177,7 +178,7 @@ def assign_finding_ids(
         items.sort(key=_sort_key)
         prefix = _SEVERITY_PREFIX[sev]
         for idx, f in enumerate(items, start=1):
-            fid = f.get("findingId") or f.get("id") or f.get("candidateId") or ""
+            fid = canonical_finding_id(f)
             assigned = f"{prefix}-{idx:02d}"
             mappings.append(FindingIdMapping(
                 findingId=fid,
@@ -207,7 +208,7 @@ def prefill_finding_templates(
     results: list[PreFilledFinding] = []
 
     for f in triaged_findings:
-        fid = f.get("findingId") or f.get("id") or f.get("candidateId") or ""
+        fid = canonical_finding_id(f)
         mapping = id_to_assigned.get(fid)
         assigned_id = mapping.assignedId if mapping else ""
         sev = mapping.severity if mapping else (f.get("severity") or "")
@@ -339,7 +340,7 @@ def presort_submissions(
     # Build lookup
     finding_map: dict[str, dict] = {}
     for f in triaged_findings:
-        fid = f.get("findingId") or f.get("id") or f.get("candidateId") or ""
+        fid = canonical_finding_id(f)
         if fid:
             finding_map[fid] = f
 
