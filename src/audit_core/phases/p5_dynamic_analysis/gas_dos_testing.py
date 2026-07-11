@@ -15,6 +15,14 @@ auditor sees the DoS surface with no tool installed. It also scaffolds a Foundry
 the gas curve). When Foundry is present and a `gas-curves.json` interchange file
 is produced, the measured curves fold in and the projected DoS threshold (the
 input size at which gas crosses a fraction of the block limit) is reported.
+
+Doc 5.11 §11.2 makes gas *regression* the headline test-type: snapshot current
+per-function gas and diff it against a committed baseline, flagging unexplained
+increases. When a `gas-snapshot.json` (current) and a committed baseline
+(`.gas-snapshot` at the repo root, or a `gas-baseline.json` override) are both
+present, the per-function delta is computed and any growth beyond a tolerance is
+surfaced as a regression. With no baseline the first run simply records the
+current figures — no false regression.
 """
 
 from __future__ import annotations
@@ -28,6 +36,8 @@ from audit_core.models import (
     GasCurvePoint,
     GasDosResults,
     GasHotspot,
+    GasRegressionEntry,
+    GasRegressionReport,
     GasScalingResult,
 )
 
@@ -35,6 +45,12 @@ PHASE = "gas-dos-test"
 
 _DEFAULT_BLOCK_GAS_LIMIT = 30_000_000
 _DEFAULT_MAX_HOTSPOTS = 200
+# Allowed % gas increase before a delta is a regression. The doc's CI gate uses
+# `forge snapshot --check --tolerance 1` (1% wiggle for compiler nondeterminism).
+_DEFAULT_GAS_TOLERANCE_PCT = 1.0
+
+# A Foundry `.gas-snapshot` line: `Contract:test_foo() (gas: 12345)`.
+_SNAPSHOT_LINE_RE = re.compile(r"^(.*?)\s*\(gas:\s*(\d+)\)\s*$")
 
 _LOOP_RE = re.compile(r"\b(for|while)\s*\(")
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
@@ -296,6 +312,154 @@ def _load_curves(output_dir: Path | None, block_gas_limit: int) -> list[GasScali
     return out
 
 
+def _read_gas_figures(path: Path) -> dict[str, int]:
+    """Read per-function gas from a JSON interchange file.
+
+    Tolerant of three shapes: ``{"functions": {name: gas}}``,
+    ``{"entries": [{"function"|"test", "gasUsed"|"gas"}]}``, or a bare
+    ``{name: gas}`` mapping. Returns ``{}`` when absent or unreadable.
+    """
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(errors="replace"))
+    except (json.JSONDecodeError, ValueError, OSError):
+        return {}
+    figures: dict[str, int] = {}
+    if isinstance(raw, dict) and isinstance(raw.get("functions"), dict):
+        source: dict = raw["functions"]
+        for name, gas in source.items():
+            try:
+                figures[str(name)] = int(gas)
+            except (TypeError, ValueError):
+                continue
+        return figures
+    entries = raw.get("entries") if isinstance(raw, dict) else None
+    if isinstance(entries, list):
+        for e in entries:
+            if not isinstance(e, dict):
+                continue
+            name = e.get("function") or e.get("test")
+            gas = e.get("gasUsed", e.get("gas"))
+            if name is None or gas is None:
+                continue
+            try:
+                figures[str(name)] = int(gas)
+            except (TypeError, ValueError):
+                continue
+        return figures
+    if isinstance(raw, dict):
+        for name, gas in raw.items():
+            try:
+                figures[str(name)] = int(gas)
+            except (TypeError, ValueError):
+                continue
+    return figures
+
+
+def _parse_gas_snapshot(text: str) -> dict[str, int]:
+    """Parse a Foundry ``.gas-snapshot`` file (``Label (gas: N)`` per line)."""
+    figures: dict[str, int] = {}
+    for line in text.splitlines():
+        m = _SNAPSHOT_LINE_RE.match(line.strip())
+        if m:
+            figures[m.group(1).strip()] = int(m.group(2))
+    return figures
+
+
+def _load_gas_baseline(repo: Path, output_dir: Path | None) -> dict[str, int]:
+    """Load the committed regression baseline.
+
+    Prefers a JSON ``gas-baseline.json`` override under the output dir, then the
+    Foundry-native ``.gas-snapshot`` committed at the repo root (doc 5.11 §11.2's
+    regression reference). Returns ``{}`` when no baseline is provided.
+    """
+    if output_dir is not None:
+        figures = _read_gas_figures(
+            output_dir / "p5_dynamic_analysis" / "gas-baseline.json"
+        )
+        if figures:
+            return figures
+    snap = repo / ".gas-snapshot"
+    if snap.is_file():
+        try:
+            return _parse_gas_snapshot(snap.read_text(errors="replace"))
+        except OSError:
+            return {}
+    return {}
+
+
+def _compare_gas(
+    current: dict[str, int], baseline: dict[str, int], tolerance_pct: float,
+) -> tuple[list[GasRegressionEntry], int]:
+    """Diff *current* per-function gas against *baseline*.
+
+    A function is a regression when its gas grows by more than *tolerance_pct*.
+    Functions with no baseline entry are recorded (delta 0, never a regression) —
+    they are new measurements, not regressions.
+    """
+    entries: list[GasRegressionEntry] = []
+    regressions = 0
+    for fn in sorted(current):
+        cur = current[fn]
+        base = baseline.get(fn)
+        if base is None:
+            entries.append(GasRegressionEntry(function=fn, currentGas=cur))
+            continue
+        delta = cur - base
+        pct = (delta / base * 100.0) if base else 0.0
+        regressed = pct > tolerance_pct
+        if regressed:
+            regressions += 1
+        entries.append(GasRegressionEntry(
+            function=fn, baselineGas=base, currentGas=cur,
+            deltaGas=delta, deltaPct=round(pct, 2), regressed=regressed,
+        ))
+    return entries, regressions
+
+
+def _gas_regression(
+    repo: Path, output_dir: Path | None, tolerance_pct: float,
+) -> GasRegressionReport:
+    """Record current per-function gas and diff it against a committed baseline.
+
+    Degrades gracefully: no current snapshot -> ``none``; a current snapshot but
+    no baseline -> ``recorded`` (first run just records, no false regression);
+    both present -> ``compared`` with per-function deltas and regression flags.
+    """
+    current = (
+        _read_gas_figures(output_dir / "p5_dynamic_analysis" / "gas-snapshot.json")
+        if output_dir is not None else {}
+    )
+    if not current:
+        return GasRegressionReport(status="none", tolerancePct=tolerance_pct)
+
+    baseline = _load_gas_baseline(repo, output_dir)
+    if not baseline:
+        entries = [
+            GasRegressionEntry(function=fn, currentGas=current[fn])
+            for fn in sorted(current)
+        ]
+        return GasRegressionReport(
+            status="recorded", tolerancePct=tolerance_pct,
+            baselineFunctions=0, entries=entries, regressions=0,
+            notes=(
+                f"no committed baseline — recorded {len(entries)} function(s); "
+                "commit .gas-snapshot to gate future runs"
+            ),
+        )
+
+    entries, regressions = _compare_gas(current, baseline, tolerance_pct)
+    return GasRegressionReport(
+        status="compared", tolerancePct=tolerance_pct,
+        baselineFunctions=len(baseline), entries=entries, regressions=regressions,
+        notes=(
+            f"{regressions} gas regression(s) over {tolerance_pct:g}% across "
+            f"{len(entries)} function(s) vs the committed baseline"
+        ),
+    )
+
+
 def run_gas_dos_testing(
     repo: Path,
     *,
@@ -304,11 +468,18 @@ def run_gas_dos_testing(
     skip_tools: bool = False,
     block_gas_limit: int = _DEFAULT_BLOCK_GAS_LIMIT,
     max_hotspots: int = _DEFAULT_MAX_HOTSPOTS,
+    gas_regression_tolerance_pct: float = _DEFAULT_GAS_TOLERANCE_PCT,
 ) -> dict:
     """Scan for gas-scaling / DoS hotspots and scaffold a gas-scaling harness.
 
+    Also folds a **gas-regression diff** (doc 5.11 §11.2, test-type #1): a current
+    ``gas-snapshot.json`` is compared per-function against a committed baseline
+    (a ``.gas-snapshot`` at the repo root or a ``gas-baseline.json`` override),
+    flagging functions whose gas grew beyond *gas_regression_tolerance_pct*.
+
     Returns a ``GasDosResults`` payload. Degrades gracefully with no Foundry
-    (status ``planned``) and never invokes tools when *skip_tools*.
+    (status ``planned``), records without flagging when no baseline is provided,
+    and never invokes tools when *skip_tools*.
     """
     sol_files = _in_scope_sol_files(repo, scope)
     hotspots: list[GasHotspot] = []
@@ -342,7 +513,8 @@ def run_gas_dos_testing(
         tool_invoked = True
 
     scaling = _load_curves(output_dir, block_gas_limit)
-    status = "run" if scaling else "planned"
+    regression = _gas_regression(repo, output_dir, gas_regression_tolerance_pct)
+    status = "run" if (scaling or regression.status != "none") else "planned"
 
     high = sum(1 for h in hotspots if h.severity == "high")
     notes = (
@@ -351,13 +523,17 @@ def run_gas_dos_testing(
     )
     if dropped:
         notes += f"; {dropped} lower-severity hotspot(s) beyond the cap not shown"
-    if status == "run":
+    if scaling:
         crossed = [s for s in scaling if s.crossesLimitAt]
         notes += (
             f"; harness ran, {len(crossed)} hotspot(s) cross the gas gate"
         )
     elif not runner.which("forge"):
         notes += "; forge not on PATH — static plan + harness scaffold only"
+    if regression.status == "compared":
+        notes += f"; {regression.regressions} gas regression(s) vs baseline"
+    elif regression.status == "recorded":
+        notes += "; gas baseline recorded (first run)"
 
     result = GasDosResults(
         status=status,
@@ -366,6 +542,7 @@ def run_gas_dos_testing(
         blockGasLimit=block_gas_limit,
         hotspots=hotspots,
         scalingResults=scaling,
+        gasRegression=regression,
         harnessScaffoldPath=harness_path,
         notes=notes,
     )

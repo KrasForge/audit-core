@@ -3551,6 +3551,7 @@ def _cmd_gas_dos_test(args: argparse.Namespace) -> None:
         output_dir=output_dir,
         skip_tools=args.skip_tools,
         block_gas_limit=args.block_gas_limit,
+        gas_regression_tolerance_pct=args.gas_regression_tolerance_pct,
     )
     p5_dir = output_dir / "p5_dynamic_analysis"
     p5_dir.mkdir(parents=True, exist_ok=True)
@@ -6848,6 +6849,12 @@ def main() -> None:
     p_gdt.add_argument(
         "--block-gas-limit", type=int, default=30_000_000, dest="block_gas_limit",
         help="Block gas limit used to project the DoS threshold (default: 30M)",
+    )
+    p_gdt.add_argument(
+        "--gas-regression-tolerance", type=float, default=1.0,
+        dest="gas_regression_tolerance_pct",
+        help="Allowed %% gas increase vs the committed baseline before flagging "
+             "a regression (default: 1)",
     )
     p_gdt.add_argument(
         "--skip-tools", action="store_true",

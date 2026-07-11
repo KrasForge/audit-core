@@ -1790,6 +1790,22 @@ def _render_gas_dos(d: dict) -> str:
               str(s.get("crossesLimitAt", ""))] for s in crossed],
         ))
 
+    reg = d.get("gasRegression") or {}
+    if reg.get("status") and reg.get("status") != "none":
+        entries = reg.get("entries", [])
+        parts.append(_h2(
+            f"Gas Regression ({reg.get('status')} — {reg.get('regressions', 0)} "
+            f"regression(s) over {reg.get('tolerancePct', 0)}%)"
+        ))
+        if entries:
+            parts.append(_table(
+                ["Function", "Baseline", "Current", "Δ", "Δ%", "Regressed"],
+                [[e.get("function", ""), str(e.get("baselineGas", 0)),
+                  str(e.get("currentGas", 0)), str(e.get("deltaGas", 0)),
+                  str(e.get("deltaPct", 0)),
+                  "yes" if e.get("regressed") else ""] for e in entries],
+            ))
+
     if d.get("harnessScaffoldPath"):
         parts.append(f"**Gas-scaling harness:** `{d['harnessScaffoldPath']}`")
 

@@ -35,6 +35,11 @@ def _no_tools(monkeypatch) -> None:
     monkeypatch.setattr(gdt.runner, "which", lambda name: False)
 
 
+def _write_json(path: Path, obj) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(obj))
+
+
 def test_external_call_in_loop_is_high(tmp_path, monkeypatch):
     _no_tools(monkeypatch)
     res = run_gas_dos_testing(_repo(tmp_path), skip_tools=True)
@@ -151,6 +156,68 @@ def test_curve_fold_projects_threshold(tmp_path, monkeypatch):
     sr = res["scalingResults"][0]
     # gate = 15M; first point >= 15M is inputSize 1024.
     assert sr["crossesLimitAt"] == 1024
+
+
+def test_gas_regression_flags_increase_not_equal_or_decrease(tmp_path, monkeypatch):
+    # Lock-in for doc 5.11 §11.2 (test-type #1): a current per-function gas
+    # figure above the committed baseline (beyond tolerance) is a regression;
+    # equal or lower gas is not.
+    _no_tools(monkeypatch)
+    out = tmp_path / "out"
+    p5 = out / "p5_dynamic_analysis"
+    _write_json(p5 / "gas-snapshot.json", {"functions": {
+        "up": 50000, "flat": 40000, "down": 30000,
+    }})
+    _write_json(p5 / "gas-baseline.json", {"functions": {
+        "up": 40000, "flat": 40000, "down": 40000,
+    }})
+    res = run_gas_dos_testing(_repo(tmp_path), output_dir=out, skip_tools=True)
+    reg = res["gasRegression"]
+    assert reg["status"] == "compared"
+    by_fn = {e["function"]: e for e in reg["entries"]}
+    assert by_fn["up"]["regressed"], "gas increase over tolerance must be flagged"
+    assert not by_fn["flat"]["regressed"], "equal gas is not a regression"
+    assert not by_fn["down"]["regressed"], "lower gas is not a regression"
+    assert reg["regressions"] == 1
+    assert by_fn["up"]["deltaGas"] == 10000
+
+
+def test_gas_regression_no_baseline_records_without_false_positive(tmp_path, monkeypatch):
+    # No committed baseline: the first run records current gas and flags nothing.
+    _no_tools(monkeypatch)
+    out = tmp_path / "out"
+    _write_json(
+        out / "p5_dynamic_analysis" / "gas-snapshot.json",
+        {"functions": {"settle": 999999}},
+    )
+    res = run_gas_dos_testing(_repo(tmp_path), output_dir=out, skip_tools=True)
+    reg = res["gasRegression"]
+    assert reg["status"] == "recorded"
+    assert reg["regressions"] == 0
+    assert all(not e["regressed"] for e in reg["entries"])
+
+
+def test_gas_regression_none_when_no_snapshot(tmp_path, monkeypatch):
+    # No current snapshot at all: nothing to record or compare.
+    _no_tools(monkeypatch)
+    res = run_gas_dos_testing(_repo(tmp_path), skip_tools=True)
+    assert res["gasRegression"]["status"] == "none"
+    assert res["gasRegression"]["entries"] == []
+
+
+def test_gas_regression_reads_native_gas_snapshot_baseline(tmp_path, monkeypatch):
+    # The committed baseline can be Foundry's native `.gas-snapshot` at repo root.
+    _no_tools(monkeypatch)
+    repo = _repo(tmp_path)
+    (repo / ".gas-snapshot").write_text("PayoutsTest:test_pay() (gas: 40000)\n")
+    out = tmp_path / "out"
+    _write_json(
+        out / "p5_dynamic_analysis" / "gas-snapshot.json",
+        {"functions": {"PayoutsTest:test_pay()": 60000}},
+    )
+    reg = run_gas_dos_testing(repo, output_dir=out, skip_tools=True)["gasRegression"]
+    assert reg["status"] == "compared"
+    assert reg["regressions"] == 1
 
 
 def test_skip_tools_never_invokes_forge(tmp_path, monkeypatch):
