@@ -38,6 +38,24 @@ def test_binds_addresses_with_roles(monkeypatch):
     assert res["chains"] == ["ethereum"]
 
 
+def test_binds_deployment_set_proxy_pairs(monkeypatch):
+    # #1130: the deployment set emits proxyImplementationPairs (proxy /
+    # implementation / chain / proxyType), not `proxies` with a `name`.
+    _no_forge(monkeypatch)
+    ds = {"proxyImplementationPairs": [{
+        "proxy": "0x1111111111111111111111111111111111111111",
+        "implementation": "0x2222222222222222222222222222222222222222",
+        "chain": "ethereum", "proxyType": "UUPS", "source": "onchain",
+    }]}
+    res = run_fork_testing(_SCOPE, value_flow=_VALUE_FLOW, deployment_set=ds,
+                           skip_tools=True)
+    by_addr = {b["address"]: b for b in res["boundAddresses"]}
+    proxy = by_addr["0x1111111111111111111111111111111111111111"]
+    assert proxy["role"] == "proxy"          # so the proxy-upgrade scenario fires
+    assert "0x2222222222222222222222222222222222222222" in by_addr
+    assert "proxy-upgrade" in {s["kind"] for s in res["scenarios"]}
+
+
 def test_scenarios_from_signals(monkeypatch):
     _no_forge(monkeypatch)
     res = run_fork_testing(_SCOPE, value_flow=_VALUE_FLOW, skip_tools=True)

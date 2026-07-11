@@ -60,13 +60,21 @@ def _bound_addresses(scope: dict, deployment_set: dict | None) -> list[BoundAddr
             for name, addr in addresses.items():
                 _add(str(name), str(addr), chain)
 
-    # deployment-set proxy→impl pairs, if the artefact is present.
-    for pair in (deployment_set or {}).get("proxies") or []:
-        if isinstance(pair, dict):
-            _add(pair.get("name", "proxy") or "proxy", str(pair.get("proxy", "")),
-                 str(pair.get("chain", "")))
-            _add((pair.get("name", "impl") or "impl") + "-impl",
-                 str(pair.get("implementation", "")), str(pair.get("chain", "")))
+    # deployment-set proxy→impl pairs, if the artefact is present. The model
+    # emits ``proxyImplementationPairs`` (ProxyImplPair: proxy / implementation /
+    # chain / proxyType / source) — not ``proxies`` with a ``name``. Reading the
+    # wrong keys meant this loop never bound anything. (#1130)
+    for pair in (deployment_set or {}).get("proxyImplementationPairs") or []:
+        if not isinstance(pair, dict):
+            continue
+        chain = str(pair.get("chain", ""))
+        kind = str(pair.get("proxyType") or "").strip()
+        # Keep "proxy" in the name so _role() resolves to "proxy" and the
+        # proxy-upgrade fork scenario fires.
+        _add(f"{kind}-proxy" if kind else "proxy",
+             str(pair.get("proxy", "")), chain)
+        _add(f"{kind}-impl" if kind else "impl",
+             str(pair.get("implementation", "")), chain)
     return out
 
 
