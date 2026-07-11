@@ -115,10 +115,12 @@ PROXY_ABI = [
 
 # Bytecode with SSTORE, CALLVALUE, DELEGATECALL
 STATEFUL_BYTECODE = (
-    "608060405234801561001057600080fd5b5060"
-    "5534"  # SSTORE at 0x55, CALLVALUE at 0x34
-    "fa"    # STATICCALL at 0xfa
-    "00"
+    "34"      # CALLVALUE  → hasPayable
+    "6001"    # PUSH1 0x01
+    "6000"    # PUSH1 0x00
+    "55"      # SSTORE     → hasStateWrite (a real opcode, not PUSH data)
+    "fa"      # STATICCALL → hasStaticcall
+    "00"      # STOP
 )
 
 # EIP-1167 minimal proxy bytecode prefix
@@ -259,10 +261,23 @@ class TestAbiToEntries:
     def test_empty_abi(self):
         assert abi_to_entries([], "test") == []
 
-    def test_selector_as_signature(self):
+    def test_function_stores_real_selector(self):
+        # #911: functions must store the 4-byte selector (8 hex chars), not the
+        # canonical signature text — otherwise proxy detection never intersects
+        # the hex selector tables. keccak256("transfer(address,uint256)")[:4].
         entries = abi_to_entries(SAMPLE_ABI, "test")
         transfer = next(e for e in entries if e.name == "transfer")
-        assert transfer.selector == "transfer(address,uint256)"
+        assert transfer.selector == "a9059cbb"
+
+    def test_source_artifact_proxy_detected_via_real_selectors(self):
+        # #911: with real selectors, a source-artifact UUPS proxy is detected —
+        # it was always "none" while functions stored signature text.
+        abi = [{"type": "function", "name": "proxiableUUID", "inputs": [],
+                "outputs": [{"type": "bytes32"}], "stateMutability": "view"}]
+        entries = abi_to_entries(abi, "foundry-artifact")
+        sels = [e.selector for e in entries if e.selector]
+        assert "52d1902d" in sels  # keccak256("proxiableUUID()")[:4]
+        assert detect_proxy_pattern(sels) == "uups"
 
 
 # ── selectors to ABI entries ──────────────────────────────────────────────
@@ -377,6 +392,18 @@ class TestMutabilityInference:
         bytecode = "6080604052fa00"
         result = infer_mutability_from_bytecode(bytecode)
         assert result["hasStaticcall"] is True
+
+    def test_push_data_not_misread_as_opcode(self):
+        # #908: 0x55/0xf4/0xfa/0x34 bytes inside PUSH immediates are data, not
+        # opcodes — the old raw substring scan flagged them as
+        # SSTORE/DELEGATECALL/STATICCALL/CALLVALUE (false positives on nearly
+        # every real contract).
+        result = infer_mutability_from_bytecode("605500")  # PUSH1 0x55; STOP
+        assert result["hasStateWrite"] is False
+        result = infer_mutability_from_bytecode("60f460fa603400")  # PUSH1 f4/fa/34
+        assert result["hasDelegatecall"] is False
+        assert result["hasStaticcall"] is False
+        assert result["hasPayable"] is False
 
 
 # ── proxy pattern detection ──────────────────────────────────────────────
