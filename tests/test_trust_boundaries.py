@@ -102,6 +102,14 @@ class TestBoundariesFromActors:
         assert admin_b
         assert admin_b[0].riskLevel == "high"
 
+    def test_proxy_admin_maps_to_proxy_boundary(self):
+        # #1005: "ProxyAdmin" / "Proxy Admin" must map to the proxy boundary,
+        # not the generic admin one (most-specific key wins).
+        for nm in ("ProxyAdmin", "Proxy Admin", "proxy_admin"):
+            result = _boundaries_from_actors({"actors": [{"name": nm}]})
+            assert any("Proxy" in b.name for b in result), nm
+            assert not any("configuration" in b.name.lower() for b in result), nm
+
     def test_auth_model_creates_boundary(self):
         result = _boundaries_from_actors(_actors(auth_model="msg.sender + allowance"))
         assert any("user" in b.name.lower() or "accounting" in b.name.lower() for b in result)
@@ -178,6 +186,21 @@ class TestBoundariesFromFingerprint:
         result = _boundaries_from_fingerprint(_fingerprint(ercs=["ERC-1155"]))
         assert any("callback" in b.name.lower() for b in result)
         assert any("onERC1155Received" in b.crossingData for b in result)
+
+    def test_erc721_and_erc1155_distinct_boundaries(self):
+        # #1004: ERC-721 and ERC-1155 must not share a boundary name, else
+        # dedup drops the 1155 crossingData/assumptions.
+        from audit_core.phases.p2_threat_modeling.trust_boundaries import (
+            _dedup_boundaries,
+        )
+        result = _dedup_boundaries(
+            _boundaries_from_fingerprint(_fingerprint(ercs=["ERC-721", "ERC-1155"]))
+        )
+        cb = [b for b in result if "callback" in b.name.lower()]
+        names = {b.name for b in cb}
+        assert len(names) == 2
+        assert any("onERC721Received" in b.crossingData for b in cb)
+        assert any("onERC1155Received" in b.crossingData for b in cb)
 
 
 # ── _boundaries_from_attack_surface ────────────────────────────────────────
