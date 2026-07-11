@@ -8,20 +8,31 @@ failure mode. Emits ``deployment-set.json``.
 
 Offline-first: parses Foundry ``broadcast/`` run artifacts, ``deployments/``
 JSON, and deploy scripts for addresses and proxy/factory patterns, and detects
-proxy/factory shapes in source. On-chain probing (``cast implementation`` /
-``cast storage``) runs only when ``--rpc`` is supplied and ``cast`` is present.
+proxy/factory shapes in source. On-chain probing runs only when ``--rpc`` is
+supplied and ``cast`` is present, and covers the two headline 0.6 defenses:
+
+  * same-address probing across the chain registry (``cast code``) to surface
+    UNDECLARED chains a client omitted (the "missing chain" defense, step 1);
+  * factory / beacon / diamond *child* enumeration (``cast logs`` /
+    ``implementation()`` / ``facetAddresses()``, steps 4–5).
+
+Every on-chain call is gated on ``which("cast")`` and degrades to an empty
+no-op when cast or a per-chain RPC is absent, so offline runs are unchanged.
 """
 
 from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass, field
 from pathlib import Path
 
+from audit_core import chains as chain_registry
 from audit_core.models import (
     ContractInstance,
     DeploymentChain,
     DeploymentSet,
+    DiscoveredChain,
     FactoryEntry,
     ProxyImplPair,
 )
@@ -38,6 +49,11 @@ ERC1967_BEACON_SLOT = (
     "0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50")
 
 _ADDR_RE = re.compile(r"0x[a-fA-F0-9]{40}")
+
+# An ABI-encoded 32-byte word holding a left-padded address: 24 zero bytes
+# (48 hex zeros) followed by the 20-byte (40 hex) address. Used to pull created
+# addresses out of `cast logs` topics/data and `cast storage` slot words.
+_ADDR_WORD_RE = re.compile(r"0x0{24}([a-fA-F0-9]{40})")
 
 # Common EVM chain-id → canonical name, so broadcast artifacts (which record a
 # numeric chainId) group under the same chain the client named in scope.
@@ -172,38 +188,220 @@ def _cast_call(args: list[str], repo: Path) -> str:
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
+def _has_code(out: str) -> bool:
+    """Whether a ``cast code`` result reports non-empty deployed bytecode."""
+    out = (out or "").strip().lower()
+    return bool(out) and out != "0x"
+
+
+def _decode_addr(text: str) -> str:
+    """Extract a single lowercase address from a cast call/storage result.
+
+    Handles both an ABI-decoded ``0x<40hex>`` (``…(address)`` return) and a
+    raw left-padded 32-byte word (``cast storage`` slot value). Returns ``""``
+    when no non-zero address is present.
+    """
+    text = (text or "").strip()
+    m = _ADDR_WORD_RE.search(text)
+    cand = ("0x" + m.group(1)) if m else ""
+    if not cand:
+        m2 = _ADDR_RE.search(text)
+        cand = m2.group(0) if m2 else ""
+    cand = cand.lower()
+    return cand if cand and _valid_addr(cand) else ""
+
+
+def _addresses_from_logs(text: str) -> list[str]:
+    """Pull created-contract addresses out of a ``cast logs`` text dump.
+
+    Event-emitted addresses are ABI-encoded as left-padded 32-byte words in
+    topics/data, so we extract every such word. Deduped, order-preserving.
+    """
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in _ADDR_WORD_RE.finditer(text or ""):
+        addr = ("0x" + m.group(1)).lower()
+        if _valid_addr(addr) and addr not in seen:
+            seen.add(addr)
+            out.append(addr)
+    return out
+
+
+@dataclass
+class ProbeResult:
+    """On-chain probing output (doc 0.6 steps 1, 4–5).
+
+    ``pairs`` are the proxy→implementation pairs (as before); ``discovered``
+    are undeclared chains found via same-address probing; ``children`` are
+    factory/beacon/diamond child instances enumerated on-chain.
+    """
+
+    pairs: list[ProxyImplPair] = field(default_factory=list)
+    discovered: list[DiscoveredChain] = field(default_factory=list)
+    children: list[ContractInstance] = field(default_factory=list)
+
+
+def _probe_cross_chain(
+    seed_addrs: list[str],
+    declared: set[str],
+    chain_rpcs: dict[str, str],
+    repo: Path,
+) -> list[DiscoveredChain]:
+    """Same-address probing across chains → undeclared chains (doc 0.6 step 1).
+
+    For every seed/declared address, run ``cast code`` on each candidate chain
+    (any chain with a known RPC that is NOT in the declared scope). Non-empty
+    bytecode on an undeclared chain is the "missing chain" signal.
+    """
+    discovered: list[DiscoveredChain] = []
+    for chain_name, rpc in chain_rpcs.items():
+        if not rpc or chain_name in declared:
+            continue
+        profile = chain_registry.resolve(chain_name)
+        chain_id = profile.chain_id if profile else 0
+        for addr in seed_addrs:
+            code = _cast_call(["code", addr, "--rpc-url", rpc], repo)
+            if _has_code(code):
+                discovered.append(DiscoveredChain(
+                    chain=chain_name, chainId=chain_id, address=addr,
+                    source="onchain-crosschain"))
+    return discovered
+
+
+def _enumerate_factory_children(
+    factory: str, event: str, rpc: str, repo: Path,
+) -> list[str]:
+    """Enumerate a factory's child instances via ``cast logs`` (doc 0.6 step 4).
+
+    Filters logs to the factory address (optionally by its child-creation event
+    signature) and extracts the created-contract addresses ABI-encoded in the
+    log topics/data. Returns addresses other than the factory itself.
+    """
+    args = ["logs", "--address", factory, "--rpc-url", rpc]
+    # ``childEvent`` may carry the declared name+params e.g.
+    # ``InstanceDeployed(address)``; cast accepts it as the event signature and
+    # narrows the query by topic0. Fall back to an unfiltered address query.
+    ev = (event or "").strip()
+    if ev and "(" in ev:
+        args.append(ev)
+    out = _cast_call(args, repo)
+    factory_lc = factory.lower()
+    return [a for a in _addresses_from_logs(out) if a != factory_lc]
+
+
 def probe_onchain(
-    instances: list[ContractInstance], repo: Path, rpc: str,
-) -> list[ProxyImplPair]:
-    """Classify each address on-chain via cast, resolving proxy→impl pairs."""
-    pairs: list[ProxyImplPair] = []
+    instances: list[ContractInstance],
+    repo: Path,
+    rpc: str,
+    *,
+    factories: list[FactoryEntry] | None = None,
+    declared_chains: set[str] | None = None,
+    chain_rpcs: dict[str, str] | None = None,
+) -> ProbeResult:
+    """Classify addresses on-chain via cast; probe cross-chain; pull children.
+
+    Beyond proxy→impl classification this now performs the two documented 0.6
+    core capabilities (#891):
+      * same-address cross-chain probing (step 1) → ``result.discovered``,
+      * factory/beacon/diamond child enumeration (steps 4–5) →
+        ``result.children``.
+
+    Gated on ``which("cast")``; with cast absent it is a clean no-op returning
+    an empty :class:`ProbeResult`, so offline runs behave exactly as before.
+    """
+    result = ProbeResult()
     if not which("cast"):
         _log("cast not available — skipping on-chain probe")
-        return pairs
+        return result
+
+    factories = factories or []
+    declared = {c.lower() for c in (declared_chains or set())}
+    chain_rpcs = chain_rpcs or {}
+
     for inst in instances:
         impl = _cast_call(
             ["implementation", inst.address, "--rpc-url", rpc], repo)
         if impl and _valid_addr(impl):
             inst.kind = "proxy"
-            pairs.append(ProxyImplPair(
+            result.pairs.append(ProxyImplPair(
                 proxy=inst.address, implementation=impl.lower(),
-                proxyType="erc1967", source="onchain"))
+                proxyType="erc1967", source="onchain", chain=inst.chain))
             continue
         beacon = _cast_call(
             ["storage", inst.address, ERC1967_BEACON_SLOT, "--rpc-url", rpc],
             repo)
-        if beacon and int(beacon, 16) != 0:
+        beacon_addr = _decode_addr(beacon)
+        if beacon_addr:
             inst.kind = "beacon"
+            # Resolve the beacon's implementation() — the shared child impl.
+            impl_addr = _decode_addr(_cast_call(
+                ["call", beacon_addr, "implementation()(address)",
+                 "--rpc-url", rpc], repo))
+            if impl_addr:
+                result.children.append(ContractInstance(
+                    address=impl_addr, kind="implementation",
+                    source="onchain-beacon", label="beacon-impl",
+                    chain=inst.chain))
             continue
         facets = _cast_call(
             ["call", inst.address, "facetAddresses()(address[])",
              "--rpc-url", rpc], repo)
         if facets:
             inst.kind = "diamond"
-    return pairs
+            for facet in _addresses_from_logs(facets):
+                result.children.append(ContractInstance(
+                    address=facet, kind="implementation",
+                    source="onchain-diamond", label="facet",
+                    chain=inst.chain))
+
+    # Factory child enumeration (doc 0.6 step 4) for factories with an address.
+    for fac in factories:
+        addr = (fac.address or "").lower()
+        if not _valid_addr(addr):
+            continue
+        frpc = chain_rpcs.get(fac.chain, "") or rpc
+        child_addrs = _enumerate_factory_children(
+            addr, fac.childEvent, frpc, repo)
+        fac.childCount = len(child_addrs)
+        for c in child_addrs:
+            result.children.append(ContractInstance(
+                address=c, kind="clone", source="onchain-factory",
+                label="factory-child", chain=fac.chain))
+
+    # Same-address cross-chain probing (doc 0.6 step 1) — "missing chain".
+    seed_addrs: list[str] = []
+    seen_seed: set[str] = set()
+    for inst in instances:
+        a = (inst.address or "").lower()
+        if _valid_addr(a) and a not in seen_seed:
+            seen_seed.add(a)
+            seed_addrs.append(a)
+    result.discovered = _probe_cross_chain(
+        seed_addrs, declared, chain_rpcs, repo)
+
+    return result
 
 
 # ── orchestrator ────────────────────────────────────────────────────────────
+
+def _build_chain_rpcs(scope: dict, default_rpc: str) -> dict[str, str]:
+    """Map candidate-chain name → RPC url for cross-chain probing.
+
+    Draws RPCs from (in increasing precedence) the chain registry and any
+    ``scope.chains[].rpcUrl`` the client supplied. Returns an empty map when no
+    per-chain RPC is known, so cross-chain probing degrades to a no-op.
+    """
+    rpcs: dict[str, str] = {}
+    for name, profile in chain_registry.CHAINS.items():
+        if profile.rpc:
+            rpcs[name] = profile.rpc
+    for ch in scope.get("chains", []) or []:
+        name = (ch.get("name", "") or "").lower()
+        url = ch.get("rpcUrl", "") or ""
+        if name and isinstance(url, str) and url:
+            rpcs[name] = url
+    return rpcs
+
 
 def run_deployment_set(
     repo: Path,
@@ -244,7 +442,17 @@ def run_deployment_set(
         dset.notes = f"source proxy shapes: {', '.join(proxy_types)}"
 
     if rpc:
-        dset.proxyImplementationPairs = probe_onchain(instances, repo, rpc)
+        declared_chains = {c.lower() for c in chain_names}
+        chain_rpcs = _build_chain_rpcs(scope, rpc)
+        probe = probe_onchain(
+            instances, repo, rpc,
+            factories=factories,
+            declared_chains=declared_chains,
+            chain_rpcs=chain_rpcs,
+        )
+        dset.proxyImplementationPairs = probe.pairs
+        dset.discoveredChains = probe.discovered
+        dset.enumeratedChildren = probe.children
         dset.onchainProbed = True
     else:
         # Offline: flag every discovered address as needing classification,
@@ -271,6 +479,8 @@ def run_deployment_set(
         f"chains={len(dset.chains)}, instances={len(instances)}, "
         f"proxy-pairs={len(dset.proxyImplementationPairs)}, "
         f"factories={len(dset.factories)}, unresolved={len(dset.unresolved)}, "
+        f"discovered-chains={len(dset.discoveredChains)}, "
+        f"children={len(dset.enumeratedChildren)}, "
         f"onchain={dset.onchainProbed}"
     )
     return dset
