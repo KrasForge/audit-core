@@ -58,9 +58,15 @@ CALLBACK_TRIGGER_PATTERN = re.compile(
     re.MULTILINE,
 )
 
-# ETH transfer sites
+# ETH transfer sites. The bare `.transfer(` arm is restricted to a *single*
+# argument so it matches native `payable(x).transfer(amount)` but NOT ERC-20
+# `token.transfer(to, amount)` (two args) — otherwise every pure-ERC20 protocol
+# reports tokenSurface.nativeEth = true. (#921)
 ETH_TRANSFER_PATTERN = re.compile(
-    r"\.call\{value:|\.send\(|\.transfer\(", re.MULTILINE
+    r"\.call\{value:"
+    r"|\.send\("
+    r"|\.transfer\(\s*(?:[^(),]|\([^()]*\))*\)",  # 1-arg .transfer = native ETH
+    re.MULTILINE,
 )
 
 # Low-level calls
@@ -207,12 +213,14 @@ SLIPPAGE_PATTERN = re.compile(
     re.MULTILINE,
 )
 
-# 5.4 Useless deadline: deadline set to block.timestamp or type(uint256).max
+# 5.4 Useless deadline: deadline *set to* block.timestamp or type(uint256).max
+# (zero slack), or block.timestamp passed as the deadline arg of a swap call.
+# NOTE: no bare `deadline.*block.timestamp` arm — that matched valid expiry
+# enforcement like `require(deadline >= block.timestamp)`. (#949)
 USELESS_DEADLINE_PATTERN = re.compile(
     r"deadline\s*[:=]\s*block\.timestamp(?!\s*[+\-*/])"
     r"|deadline\s*[:=]\s*type\s*\(\s*uint256\s*\)\s*\.max"
-    r"|,\s*block\.timestamp\s*[,)]"  # trailing arg in swap call
-    r"|deadline.*block\.timestamp(?!\s*[+\-*/])",
+    r"|,\s*block\.timestamp\s*[,)]",  # block.timestamp passed as a swap deadline arg
     re.IGNORECASE,
 )
 
@@ -354,6 +362,19 @@ ECRECOVER_PATTERN = re.compile(
     r"\becrecover\s*\("
     r"|\bECDSA\.recover\s*\("
     r"|\bECDSA\.tryRecover\s*\("
+    r"|\bSignatureChecker\.isValidSignatureNow\s*\(",
+    re.MULTILINE,
+)
+
+# Raw builtin ecrecover only — this is the one that needs a caller-supplied
+# malleability / s-range guard.
+RAW_ECRECOVER_PATTERN = re.compile(r"\becrecover\s*\(", re.MULTILINE)
+
+# OpenZeppelin's ECDSA library / SignatureChecker enforce the s-range and v
+# malleability guard internally, so these are the *recommended-safe* API — they
+# must not be reported as the malleability vulnerability. (#905)
+OZ_ECDSA_PATTERN = re.compile(
+    r"\bECDSA\.(?:recover|tryRecover)\s*\("
     r"|\bSignatureChecker\.isValidSignatureNow\s*\(",
     re.MULTILINE,
 )
@@ -1116,14 +1137,23 @@ def _scan_signature_semantics(
     has_deadline = bool(SIG_DEADLINE_PATTERN.search(cleaned))
     has_replay = bool(REPLAY_PROTECTION_PATTERN.search(cleaned))
 
-    # Find line-level ecrecover / ECDSA.recover sites
+    # Find line-level signature-recovery sites. Only raw builtin `ecrecover`
+    # needs a caller-supplied malleability guard; OZ's ECDSA/SignatureChecker
+    # enforce it internally, so they are recorded as info, not high. (#905)
     for i, line in enumerate(lines):
-        if ECRECOVER_PATTERN.search(line):
+        if RAW_ECRECOVER_PATTERN.search(line):
             risk = "high" if not has_malleability else "medium"
             note = "raw ecrecover without malleability guard" if not has_malleability else "ecrecover with malleability guard present"
             entries.append(SignatureSemanticEntry(
                 file=rel_path, line=i + 1, category="ecrecover",
                 pattern=line.strip()[:120], risk=risk, note=note,
+            ))
+        elif OZ_ECDSA_PATTERN.search(line):
+            entries.append(SignatureSemanticEntry(
+                file=rel_path, line=i + 1, category="ecdsa-library",
+                pattern=line.strip()[:120], risk="info",
+                note="OpenZeppelin ECDSA/SignatureChecker "
+                     "(enforces s-range/v malleability guard internally)",
             ))
 
     # ERC-1271 sites
