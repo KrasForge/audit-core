@@ -343,6 +343,7 @@ def _parse_solhint_text(raw: str) -> list[StaticAnalysisFinding]:
 _SOLHINT_SEV_MAP: dict[int, str] = {
     1: "warning",
     2: "error",
+    3: "warning",
 }
 
 
@@ -363,7 +364,7 @@ def _parse_solhint_json(raw: str) -> list[StaticAnalysisFinding]:
             sev_num = msg.get("severity", 0)
             findings.append(StaticAnalysisFinding(
                 detector=msg.get("ruleId", ""),
-                severity=_SOLHINT_SEV_MAP.get(sev_num, str(sev_num)),
+                severity=_SOLHINT_SEV_MAP.get(sev_num, "warning"),
                 file=filepath,
                 line=msg.get("line", 0),
                 description=msg.get("message", "")[:500],
@@ -1537,21 +1538,27 @@ def _find_shared_state_conflicts(
     all_functions: list[dict],
 ) -> list[SharedStateConflict]:
     """Cross-reference guarded vs unguarded functions writing the same slots."""
-    # Build slot → {guarded_writers, unguarded_writers}
-    slot_map: dict[str, dict[str, list[str]]] = {}
+    # Key slots by (contract, var): a bare var name would merge same-named but
+    # distinct storage (`balances`, `owner`) across unrelated contracts into a
+    # false cross-function-reentrancy conflict. Only same-contract writers of the
+    # same slot are a real shared-state conflict. (#1031)
+    slot_map: dict[tuple[str, str], dict[str, list[str]]] = {}
     for fn in all_functions:
         for var in fn["state_writes"]:
-            entry = slot_map.setdefault(var, {"guarded": [], "unguarded": []})
+            entry = slot_map.setdefault((fn["contract"], var),
+                                        {"guarded": [], "unguarded": []})
             key = "guarded" if fn["guarded"] else "unguarded"
             sig = f"{fn['contract']}.{fn['name']}()"
             if sig not in entry[key]:
                 entry[key].append(sig)
 
     conflicts: list[SharedStateConflict] = []
-    for slot, writers in sorted(slot_map.items()):
+    for (_contract, slot), writers in sorted(slot_map.items()):
         if writers["guarded"] and writers["unguarded"]:
             ug = writers["unguarded"]
-            risk = "high" if len(ug) > 0 else "medium"
+            # A slot written both guarded and unguarded in the same contract is a
+            # genuine cross-function reentrancy exposure — always high.
+            risk = "high"
             note_parts = [
                 f"{fn} modifies {slot} without reentrancy guard"
                 for fn in ug

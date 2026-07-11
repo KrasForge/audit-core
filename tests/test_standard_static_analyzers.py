@@ -574,6 +574,13 @@ class TestParseSolhintJson:
         findings = _parse_solhint_json(json.dumps(data))
         assert len(findings[0].description) == 500
 
+    def test_severity_3_maps_to_warning_not_bare_digit(self):
+        # #1032: an unmapped numeric severity must never serialize as a digit.
+        data = [{"filePath": "a.sol", "messages": [
+            {"line": 1, "severity": 3, "message": "m", "ruleId": "r"}]}]
+        findings = _parse_solhint_json(json.dumps(data))
+        assert findings[0].severity == "warning"
+
 
 # ── mythril parser ─────────────────────────────────────────────────────────
 
@@ -1671,6 +1678,30 @@ class TestFindSharedStateConflicts:
         # No conflict: both are unguarded (no guarded writer to conflict with)
         conflicts = _find_shared_state_conflicts(funcs)
         assert len(conflicts) == 0
+
+    def test_no_cross_contract_merge(self):
+        # #1031: same-named vars in different contracts are distinct storage
+        # slots and must not merge into a false cross-function conflict.
+        funcs = [
+            {"contract": "A", "name": "deposit", "guarded": True,
+             "state_writes": ["balances"]},
+            {"contract": "B", "name": "withdraw", "guarded": False,
+             "state_writes": ["balances"]},
+        ]
+        assert _find_shared_state_conflicts(funcs) == []
+
+    def test_same_contract_still_conflicts(self):
+        # Same contract, same slot, guarded + unguarded → a real conflict.
+        funcs = [
+            {"contract": "V", "name": "deposit", "guarded": True,
+             "state_writes": ["balances"]},
+            {"contract": "V", "name": "rescue", "guarded": False,
+             "state_writes": ["balances"]},
+        ]
+        conflicts = _find_shared_state_conflicts(funcs)
+        assert len(conflicts) == 1
+        assert conflicts[0].slot == "balances"
+        assert conflicts[0].risk == "high"
 
 
 class TestFindCrossContractGaps:
