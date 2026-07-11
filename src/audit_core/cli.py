@@ -4332,9 +4332,24 @@ def _cmd_report_write(args: argparse.Namespace) -> None:
     if getattr(args, "html", False):
         from audit_core.render import render_html
 
-        html = render_html("report.json", report_data)
-        if html:
-            rw_path.with_suffix(".html").write_text(html)
+        # Optional client/auditor branding for themeable output (#1306).
+        theme: dict = {}
+        theme_path = getattr(args, "theme", None)
+        if theme_path is not None and theme_path.exists():
+            try:
+                theme = json.loads(theme_path.read_text())
+            except (json.JSONDecodeError, OSError) as exc:
+                print(f"warning: failed to read theme.json: {exc}", file=sys.stderr)
+        # Which audience-tailored view(s) to emit. "all" writes every view.
+        view = getattr(args, "view", "full") or "full"
+        views = ["full", "exec", "submission"] if view == "all" else [view]
+        for v in views:
+            html = render_html("report.json", report_data, theme=theme, view=v)
+            if not html:
+                continue
+            # full → report.html; other views → report.<view>.html
+            suffix = ".html" if v == "full" else f".{v}.html"
+            rw_path.with_suffix(suffix).write_text(html)
 
 
 def _cmd_review_prep(args: argparse.Namespace) -> None:
@@ -7406,6 +7421,16 @@ def main() -> None:
     p_rw.add_argument(
         "--html", action="store_true",
         help="Also write a self-contained report.html next to report.json",
+    )
+    p_rw.add_argument(
+        "--view", choices=["full", "exec", "submission", "all"], default="full",
+        help="Audience-tailored HTML view(s) to emit with --html: full technical "
+             "(default), exec summary, per-platform submission, or all",
+    )
+    p_rw.add_argument(
+        "--theme", type=Path, default=None,
+        help="Path to a theme.json (clientName/auditorName/primaryColor/logo) for "
+             "branded --html output",
     )
     p_rw.add_argument(
         "--output-dir", type=Path, default=None,

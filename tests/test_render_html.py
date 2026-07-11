@@ -78,3 +78,91 @@ class TestRenderHtml:
         html = render_html("report.json", {})
         assert html.startswith("<!doctype html>")
         assert "Audit Report" in html  # default title/heading
+
+
+REPORT_ORDERED = {
+    "meta": {"scope": "Vault protocol", "platform": "code4rena"},
+    "executiveSummary": "Summary prose.",
+    "systemOverview": "Overview prose.",
+    "submissionOrder": ["M-01", "C-01"],
+    "findings": [
+        {
+            "id": "C-01", "title": "Crit", "severity": "critical",
+            "impact": "steals funds", "recommendation": "fix it",
+            "affectedCode": "Vault.sol:10", "poc": "PROOF_OF_CONCEPT_CODE",
+        },
+        {
+            "id": "M-01", "title": "Med", "severity": "medium",
+            "impact": "minor", "recommendation": "note it",
+            "poc": "MED_POC_CODE",
+        },
+    ],
+    "traceability": [{"findingId": "C-01", "title": "Crit", "sourcePhase": "p4"}],
+    "informationals": ["info one"],
+}
+
+
+class TestReportViews:
+    def test_full_is_default_and_includes_poc_and_traceability(self):
+        html = render_html("report.json", REPORT_ORDERED)
+        assert "PROOF_OF_CONCEPT_CODE" in html
+        assert "Traceability" in html
+        # No view tag on the default full deliverable.
+        assert "class='viewtag'" not in html
+
+    def test_exec_view_condenses_and_drops_poc(self):
+        html = render_html("report.json", REPORT_ORDERED, view="exec")
+        assert "Executive Summary" in html
+        # Condensed: no PoC, no affected-code, no traceability table.
+        assert "PROOF_OF_CONCEPT_CODE" not in html
+        assert "Affected Code" not in html
+        assert "Traceability" not in html
+        assert "Executive Summary</span>" in html  # view tag rendered
+        # Findings still summarised by severity + impact.
+        assert "C-01" in html and "steals funds" in html
+
+    def test_submission_view_orders_findings_and_omits_prose(self):
+        html = render_html("report.json", REPORT_ORDERED, view="submission")
+        # submissionOrder places M-01 before C-01.
+        assert html.index("M-01") < html.index("C-01")
+        # Front-matter prose is dropped for the submission body.
+        assert "Overview prose." not in html
+        assert "Summary prose." not in html
+        # But full technical detail (PoC) is retained.
+        assert "PROOF_OF_CONCEPT_CODE" in html
+
+    def test_unknown_view_falls_back_to_full(self):
+        html = render_html("report.json", REPORT_ORDERED, view="bogus")
+        assert "PROOF_OF_CONCEPT_CODE" in html
+        assert "class='viewtag'" not in html
+
+
+class TestThemeing:
+    THEME = {
+        "clientName": "Acme DAO",
+        "auditorName": "KrasForge",
+        "primaryColor": "#ff0066",
+        "logo": "data:image/png;base64,AAAA",
+    }
+
+    def test_branding_header_and_accent(self):
+        html = render_html("report.json", REPORT, theme=self.THEME)
+        assert "Acme DAO" in html
+        assert "KrasForge" in html
+        assert "--accent: #ff0066;" in html
+        assert "data:image/png;base64,AAAA" in html
+
+    def test_external_logo_is_dropped_for_self_containment(self):
+        theme = dict(self.THEME, logo="https://evil.example/logo.png")
+        html = render_html("report.json", REPORT, theme=theme)
+        assert "evil.example" not in html
+        assert not re.search(r'src\s*=\s*["\']https?:', html)
+
+    def test_print_stylesheet_present(self):
+        html = render_html("report.json", REPORT)
+        assert "@media print" in html
+
+    def test_no_theme_omits_branding_header(self):
+        html = render_html("report.json", REPORT, theme={})
+        assert "class='brand'" not in html
+        assert not re.search(r'src\s*=\s*["\']https?:', html)

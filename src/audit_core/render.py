@@ -3136,13 +3136,21 @@ _SEVERITY_COLORS = {
 }
 
 _HTML_CSS = """
-:root { color-scheme: light dark; }
+:root { color-scheme: light dark; --accent: #2874a6; --accent-fg: #fff; }
 * { box-sizing: border-box; }
 body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   line-height: 1.55; margin: 0; padding: 2rem; max-width: 60rem; margin: 0 auto;
   color: #1a1a1a; background: #fff; }
 h1 { font-size: 1.9rem; margin: 0 0 0.25rem; }
-h2 { font-size: 1.3rem; margin: 2rem 0 0.75rem; border-bottom: 1px solid #ddd; padding-bottom: 0.3rem; }
+h2 { font-size: 1.3rem; margin: 2rem 0 0.75rem; border-bottom: 2px solid var(--accent); padding-bottom: 0.3rem; }
+.brand { display: flex; align-items: center; gap: 1rem; border-bottom: 3px solid var(--accent);
+  padding-bottom: 1rem; margin-bottom: 1.5rem; }
+.brand img { max-height: 3rem; max-width: 12rem; }
+.brand .who { font-size: 0.9rem; color: #555; }
+.brand .who b { color: var(--accent); }
+.viewtag { display: inline-block; background: var(--accent); color: var(--accent-fg);
+  border-radius: 4px; padding: 0.1rem 0.55rem; font-size: 0.7rem; font-weight: 700;
+  text-transform: uppercase; letter-spacing: 0.03em; vertical-align: middle; }
 .meta { color: #555; font-size: 0.9rem; margin-bottom: 1.5rem; }
 .meta span { margin-right: 1.25rem; }
 .summary { display: flex; flex-wrap: wrap; gap: 0.5rem; margin: 1rem 0 0; }
@@ -3159,13 +3167,29 @@ code { background: #f0f0f0; border-radius: 3px; padding: 0.05rem 0.3rem; font-si
 table.trace { border-collapse: collapse; width: 100%; font-size: 0.85rem; }
 table.trace th, table.trace td { border: 1px solid #ddd; padding: 0.4rem 0.6rem; text-align: left; vertical-align: top; }
 table.trace th { background: #f5f5f5; }
+footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid #ddd;
+  color: #888; font-size: 0.8rem; }
 @media (prefers-color-scheme: dark) {
   body { color: #e6e6e6; background: #161616; }
-  h2 { border-color: #333; } .meta { color: #aaa; } .field b { color: #ddd; }
+  h2 { } .meta { color: #aaa; } .field b { color: #ddd; } .brand .who { color: #aaa; }
   .card { border-color: #333; } pre, code { background: #222; }
   table.trace th, table.trace td { border-color: #333; } table.trace th { background: #222; }
+  footer { border-color: #333; color: #999; }
+}
+@media print {
+  body { max-width: none; padding: 0; color: #000; background: #fff; }
+  .card, pre, table.trace { page-break-inside: avoid; }
+  h2 { page-break-after: avoid; }
 }
 """
+
+# Report views: which sections each audience-tailored rendering includes. (#1306)
+#   full       — the complete technical deliverable (default; prior behaviour).
+#   exec       — executive summary for non-technical stakeholders: prose,
+#                severity distribution, and condensed findings (no PoC/code).
+#   submission — per-platform submission body: findings with full technical
+#                detail ordered by submissionOrder, minimal front-matter.
+_REPORT_VIEWS = ("full", "exec", "submission")
 
 
 def _esc(value: object) -> str:
@@ -3179,12 +3203,81 @@ def _severity_key(sev: str) -> str:
     return s if s in _SEVERITY_COLORS else "informational"
 
 
-def _render_report_html(d: dict) -> str:
+def _theme_css(theme: dict) -> str:
+    """Return a ``:root`` override block for the client/auditor *theme*, or ``""``.
+
+    Only colour tokens are emitted here; a logo (if any) is embedded in the
+    branding header. Any non-``data:`` logo URL is dropped by the caller so the
+    document stays fully self-contained.
+    """
+    overrides = []
+    accent = str(theme.get("primaryColor") or theme.get("accentColor") or "").strip()
+    if accent:
+        overrides.append(f"--accent: {accent};")
+    fg = str(theme.get("accentTextColor") or "").strip()
+    if fg:
+        overrides.append(f"--accent-fg: {fg};")
+    if not overrides:
+        return ""
+    return "\n:root { " + " ".join(overrides) + " }\n"
+
+
+def _brand_header(theme: dict) -> str:
+    """Return a branding header (logo + client/auditor names) or ``""``."""
+    logo = str(theme.get("logo") or "").strip()
+    client = str(theme.get("clientName") or "").strip()
+    auditor = str(theme.get("auditorName") or "").strip()
+    if not (logo.startswith("data:") or client or auditor):
+        return ""
+    bits = []
+    if logo.startswith("data:"):
+        bits.append(f"<img src='{_esc(logo)}' alt='logo'>")
+    who = []
+    if client:
+        who.append(f"<div>Prepared for <b>{_esc(client)}</b></div>")
+    if auditor:
+        who.append(f"<div>Prepared by <b>{_esc(auditor)}</b></div>")
+    if who:
+        bits.append(f"<div class='who'>{''.join(who)}</div>")
+    return f"<div class='brand'>{''.join(bits)}</div>"
+
+
+def _ordered_findings(findings: list, order: list) -> list:
+    """Return *findings* sequenced by the ids in *order* (unlisted appended)."""
+    if not order:
+        return list(findings)
+    by_id = {f.get("id"): f for f in findings if f.get("id")}
+    seen: set = set()
+    out = []
+    for fid in order:
+        f = by_id.get(fid)
+        if f is not None and id(f) not in seen:
+            out.append(f)
+            seen.add(id(f))
+    for f in findings:
+        if id(f) not in seen:
+            out.append(f)
+            seen.add(id(f))
+    return out
+
+
+def _render_report_html(d: dict, theme: dict | None = None, view: str = "full") -> str:
+    theme = theme or {}
+    view = view if view in _REPORT_VIEWS else "full"
     findings = d.get("findings", []) or []
     meta = d.get("meta", {}) or {}
 
     parts: list[str] = []
-    parts.append(f"<h1>{_esc(meta.get('scope') or 'Audit Report')}</h1>")
+    brand = _brand_header(theme)
+    if brand:
+        parts.append(brand)
+
+    title = _esc(meta.get("scope") or "Audit Report")
+    if view != "full":
+        tag = "Executive Summary" if view == "exec" else "Submission"
+        parts.append(f"<h1>{title} <span class='viewtag'>{tag}</span></h1>")
+    else:
+        parts.append(f"<h1>{title}</h1>")
 
     meta_bits = []
     for label, key in (("Auditor", "auditor"), ("Platform", "platform"),
@@ -3211,21 +3304,30 @@ def _render_report_html(d: dict) -> str:
                 )
         parts.append(f"<div class='summary'>{''.join(pills)}</div>")
 
-    cov_lines = _coverage_limitation_lines(d)
-    if cov_lines:
-        parts.append("<h2>Coverage &amp; Limitations</h2>")
-        parts.append("<ul>")
-        for line in cov_lines:
-            parts.append(f"<li>{_esc(line)}</li>")
-        parts.append("</ul>")
+    # Prose front-matter — omitted from the platform-submission body.
+    if view != "submission":
+        cov_lines = _coverage_limitation_lines(d)
+        if cov_lines:
+            parts.append("<h2>Coverage &amp; Limitations</h2>")
+            parts.append("<ul>")
+            for line in cov_lines:
+                parts.append(f"<li>{_esc(line)}</li>")
+            parts.append("</ul>")
 
-    if d.get("executiveSummary"):
-        parts.append("<h2>Executive Summary</h2>")
-        parts.append(f"<p>{_esc(d['executiveSummary'])}</p>")
+        if d.get("executiveSummary"):
+            parts.append("<h2>Executive Summary</h2>")
+            parts.append(f"<p>{_esc(d['executiveSummary'])}</p>")
 
-    if d.get("systemOverview"):
-        parts.append("<h2>System Overview</h2>")
-        parts.append(f"<p>{_esc(d['systemOverview'])}</p>")
+        if d.get("systemOverview"):
+            parts.append("<h2>System Overview</h2>")
+            parts.append(f"<p>{_esc(d['systemOverview'])}</p>")
+
+    # The exec view condenses findings (no PoC/affected-code); submission and
+    # full carry the complete technical detail. Submission honours the
+    # platform submissionOrder so findings paste in the expected sequence.
+    condensed = view == "exec"
+    if view == "submission":
+        findings = _ordered_findings(findings, d.get("submissionOrder", []) or [])
 
     if findings:
         parts.append(f"<h2>Findings ({len(findings)})</h2>")
@@ -3239,30 +3341,33 @@ def _render_report_html(d: dict) -> str:
                 f"{_esc(f.get('title', ''))} "
                 f"<code>{_esc(f.get('id', ''))}</code></h3>"
             )
-            for label, key in (("Confidence", "confidence"),
-                               ("Root Cause", "rootCause"),
-                               ("Attack Scenario", "attackScenario"),
-                               ("Impact", "impact"),
-                               ("Recommendation", "recommendation")):
+            fields = (("Impact", "impact"), ("Recommendation", "recommendation")) \
+                if condensed else \
+                (("Confidence", "confidence"), ("Root Cause", "rootCause"),
+                 ("Attack Scenario", "attackScenario"), ("Impact", "impact"),
+                 ("Recommendation", "recommendation"))
+            for label, key in fields:
                 if f.get(key):
                     parts.append(
                         f"<div class='field'><b>{label}:</b> {_esc(f[key])}</div>"
                     )
-            if f.get("affectedCode"):
+            if not condensed and f.get("affectedCode"):
                 parts.append(
                     f"<div class='field'><b>Affected Code:</b> "
                     f"<code>{_esc(f['affectedCode'])}</code></div>"
                 )
-            if f.get("poc"):
+            if not condensed and f.get("poc"):
                 parts.append(f"<pre>{_esc(f['poc'])}</pre>")
             parts.append("</div>")
 
     info = d.get("informationals", []) or []
-    if info:
+    if info and view != "submission":
         parts.append(f"<h2>Informationals ({len(info)})</h2>")
         parts.append("<ul>" + "".join(f"<li>{_esc(i)}</li>" for i in info) + "</ul>")
 
-    chains = d.get("chainedExploits", []) or []
+    # Chained exploits, token compatibility, and traceability are full-technical
+    # detail — omitted from the condensed exec view.
+    chains = (d.get("chainedExploits", []) or []) if view != "exec" else []
     if chains:
         parts.append(f"<h2>Chained Exploits ({len(chains)})</h2>")
         for chain in chains:
@@ -3306,7 +3411,7 @@ def _render_report_html(d: dict) -> str:
                 parts.append("<table>" + "".join(rows) + "</table>")
             parts.append("</div>")
 
-    token_compat = d.get("tokenCompatibility", {}) or {}
+    token_compat = (d.get("tokenCompatibility", {}) or {}) if view != "exec" else {}
     tc_sections = _token_compat_sections(token_compat) if token_compat else []
     if tc_sections:
         parts.append("<h2>Token &amp; Signature Compatibility</h2>")
@@ -3319,7 +3424,7 @@ def _render_report_html(d: dict) -> str:
             )
             parts.append(f"<table>{head}{body}</table>")
 
-    trace = d.get("traceability", []) or []
+    trace = (d.get("traceability", []) or []) if view == "full" else []
     if trace:
         parts.append("<h2>Traceability</h2>")
         rows = [
@@ -3344,25 +3449,46 @@ def _render_report_html(d: dict) -> str:
             "<table class='trace'>" + "".join(rows) + "</table>"
         )
 
+    auditor = str(theme.get("auditorName") or "").strip() or meta.get("auditor", "")
+    if auditor:
+        parts.append(f"<footer>Report generated by {_esc(auditor)}.</footer>")
+
     body = "\n".join(parts)
-    title = _esc(meta.get("scope") or "Audit Report")
+    doc_title = _esc(meta.get("scope") or "Audit Report")
+    css = _HTML_CSS + _theme_css(theme)
     return (
         "<!doctype html>\n<html lang='en'>\n<head>\n"
         "<meta charset='utf-8'>\n"
         "<meta name='viewport' content='width=device-width, initial-scale=1'>\n"
-        f"<title>{title}</title>\n<style>{_HTML_CSS}</style>\n"
+        f"<title>{doc_title}</title>\n<style>{css}</style>\n"
         f"</head>\n<body>\n{body}\n</body>\n</html>\n"
     )
 
 
-_HTML_RENDERERS: dict[str, Callable[[dict], str]] = {
+_HTML_RENDERERS: dict[str, Callable[..., str]] = {
     "report.json": _render_report_html,
 }
 
 
-def render_html(artifact_name: str, data: dict) -> str:
-    """Return a self-contained HTML document for *artifact_name*, or ``""``."""
+def render_html(
+    artifact_name: str,
+    data: dict,
+    *,
+    theme: dict | None = None,
+    view: str = "full",
+) -> str:
+    """Return a self-contained HTML document for *artifact_name*, or ``""``.
+
+    ``theme`` supplies client/auditor branding (``clientName``, ``auditorName``,
+    ``primaryColor``, ``accentTextColor``, and a self-contained ``data:`` URI
+    ``logo``); a non-``data:`` logo is dropped so the document stays offline.
+    ``view`` selects the audience-tailored rendering: ``"full"`` (default,
+    complete technical deliverable), ``"exec"`` (condensed executive summary),
+    or ``"submission"`` (per-platform submission body). The HTML carries a print
+    stylesheet, so any browser's "Print → Save as PDF" produces the PDF
+    deliverable without a runtime dependency. (#1306)
+    """
     fn = _HTML_RENDERERS.get(artifact_name)
     if fn is None:
         return ""
-    return _redact(fn(data))
+    return _redact(fn(data, theme=theme, view=view))
