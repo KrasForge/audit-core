@@ -256,6 +256,9 @@ def prefill_finding_templates(
             # id (present on TriagedFinding/ValidatedFinding). (#1281)
             findingId=fid,
             sourceId=f.get("sourceId", ""),
+            # Carry the vulnerability class so 8C can derive CWE/SWC tags
+            # (8A.6) without re-inferring from prose. (#1208)
+            classification=f.get("classification", ""),
         ))
 
     _log(f"pre-filled {len(results)} finding templates")
