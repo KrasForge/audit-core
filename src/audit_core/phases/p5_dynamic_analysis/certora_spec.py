@@ -262,6 +262,88 @@ def parse_certora_output(text: str) -> dict:
     return {"proven": proven, "violations": violations}
 
 
+def _verdict_status(verdict: object) -> str:
+    """Extract an uppercase status token from a JSON rule verdict.
+
+    Certora's machine-readable ``output.json`` records each rule's verdict either
+    as a bare status string (``"VIOLATED"``) or as an object carrying a
+    ``result``/``status``/``verdict`` field. Returns ``""`` when no status can be
+    read, which the caller treats as *not* clean.
+    """
+    if isinstance(verdict, str):
+        return verdict.strip().upper()
+    if isinstance(verdict, dict):
+        for key in ("result", "status", "verdict"):
+            val = verdict.get(key)
+            if isinstance(val, str):
+                return val.strip().upper()
+    return ""
+
+
+def _parse_certora_report_json(report: dict) -> dict | None:
+    """Parse Certora's machine-readable results report into proven/violations.
+
+    Reads the ``rules`` map (``name -> verdict``) from ``output.json``. Only a
+    verdict that is explicitly a PASS status counts as proven; every other
+    verdict — VIOLATED, ERROR, TIMEOUT, or anything unrecognised — is recorded
+    as a violation, so a VIOLATED rule can never be misread as clean (#1139).
+    Returns ``None`` when *report* doesn't look like a Certora results report so
+    the caller can fall back to console parsing.
+    """
+    rules = report.get("rules")
+    if not isinstance(rules, dict):
+        return None
+    proven: list[str] = []
+    violations: list[dict] = []
+    for name, verdict in rules.items():
+        status = _verdict_status(verdict)
+        if status in _STATUS_PASS:
+            proven.append(str(name))
+        else:
+            violations.append(
+                {"name": str(name), "counterexample": f"{name}: {status or 'UNKNOWN'}"})
+    return {"proven": proven, "violations": violations}
+
+
+def _find_certora_report(repo: Path) -> Path | None:
+    """Locate the machine-readable Certora results JSON written by a run.
+
+    ``certoraRun`` writes reports under ``.certora_internal/**/Reports/``; the
+    per-rule verdicts land in ``output.json``. The most recently modified match
+    wins (the newest run). Returns ``None`` when no report is present.
+    """
+    internal = repo / ".certora_internal"
+    if not internal.is_dir():
+        return None
+    reports = [p for p in internal.glob("**/output.json") if p.is_file()]
+    if not reports:
+        return None
+    return max(reports, key=lambda p: p.stat().st_mtime)
+
+
+def parse_certora_results(repo: Path, text: str) -> dict:
+    """Parse rule results, preferring Certora's JSON report over console text.
+
+    The console log is only a progress stream plus a report URL and may name no
+    verdicts at all, so a genuinely VIOLATED run could otherwise read as clean
+    (#1139). When ``.certora_internal`` holds a machine-readable ``output.json``
+    it is authoritative; otherwise we fall back to tolerant console parsing.
+    """
+    import json
+
+    report_path = _find_certora_report(Path(repo))
+    if report_path is not None:
+        try:
+            report = json.loads(report_path.read_text())
+        except (OSError, ValueError):
+            report = None
+        if isinstance(report, dict):
+            parsed = _parse_certora_report_json(report)
+            if parsed is not None:
+                return parsed
+    return parse_certora_output(text)
+
+
 def _to_violations(violations: list[dict]) -> list[dict]:
     return [
         {
@@ -420,12 +502,21 @@ def run_certora(
     result["available"] = True
     proc = run(["certoraRun", manifest["confPath"]], cwd=repo, timeout=timeout)
     out = (proc.stdout or "") + "\n" + (proc.stderr or "")
-    parsed = parse_certora_output(out)
+    parsed = parse_certora_results(repo, out)
     result["ran"] = True
-    result["ok"] = proc.returncode == 0 and not parsed["violations"]
     result["violations"] = _to_violations(parsed["violations"])
     result["provenProperties"] = _to_proven(parsed["proven"])
     result["testRuns"] = _to_test_runs(parsed, contract)
+    recognised = bool(parsed["proven"] or parsed["violations"])
+    # A returncode of 0 with no recognised verdicts is NOT a clean result:
+    # certoraRun's console output is a progress log + report URL that may name
+    # no rules, which would otherwise let a genuinely VIOLATED run read as clean
+    # (#1139). Require at least one recognised verdict and no violations.
+    result["ok"] = proc.returncode == 0 and not parsed["violations"] and recognised
+    if proc.returncode == 0 and not recognised:
+        result["skippedReason"] = (
+            "certoraRun exited 0 but emitted no parseable rule verdicts; "
+            "not treating as clean (inspect the Certora report)")
     return result
 
 

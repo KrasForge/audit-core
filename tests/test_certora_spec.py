@@ -180,6 +180,38 @@ class TestParse:
         assert parsed["violations"] == []
 
 
+# ── structured JSON report (#1139) ─────────────────────────────────────
+
+
+def _plant_report(repo: Path, rules: dict) -> None:
+    d = repo / ".certora_internal" / "latest" / "Reports"
+    d.mkdir(parents=True)
+    (d / "output.json").write_text(json.dumps({"rules": rules}))
+
+
+class TestStructuredReport:
+    def test_json_report_is_authoritative_over_clean_console(self, tmp_path):
+        # #1139: certoraRun's console is only a progress log + report URL; the
+        # machine-readable output.json is the source of truth. A VIOLATED verdict
+        # there must be reported even when the console names no failing rule.
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        _plant_report(
+            repo, {"solvency": "VERIFIED", "no_free_withdraw": "VIOLATED"})
+        parsed = cs.parse_certora_results(
+            repo, "Compiling...\nVerification report: https://prover/output/1\n")
+        assert parsed["proven"] == ["solvency"]
+        assert [v["name"] for v in parsed["violations"]] == ["no_free_withdraw"]
+
+    def test_unknown_json_verdict_is_not_read_as_clean(self):
+        # An unrecognised verdict defaults to a violation, never proven, so an
+        # ambiguous status can't be silently reported clean.
+        parsed = cs._parse_certora_report_json(
+            {"rules": {"weird": {"result": "SOMETHING_NEW"}}})
+        assert parsed["proven"] == []
+        assert parsed["violations"][0]["name"] == "weird"
+
+
 # ── run integration ────────────────────────────────────────────────────
 
 
@@ -245,6 +277,28 @@ class TestRun:
         assert res["provenProperties"][0]["property"] == "solvency"
         assert res["provenProperties"][0]["tool"] == "certora"
         assert res["testRuns"][0]["result"] == "pass"
+
+    def test_returncode_zero_with_no_verdicts_is_not_clean(
+            self, tmp_path, monkeypatch):
+        # #1139 core: certoraRun exits 0 and the console names no rule verdicts
+        # (just a progress log + report URL) — the console regexes match nothing.
+        # Previously violations==[] and returncode==0 made ok=True, so a run with
+        # genuinely VIOLATED rules read as clean. It must now be not-ok.
+        repo = _repo(tmp_path)
+
+        class _Proc:
+            returncode = 0
+            stdout = "Compiling contracts...\nVerification report: https://prover/1\n"
+            stderr = ""
+
+        monkeypatch.setattr(cs.shutil, "which", lambda name: "/usr/bin/certoraRun")
+        monkeypatch.setenv("CERTORAKEY", "secret")
+        monkeypatch.setattr(cs, "run", lambda *a, **k: _Proc())
+        res = cs.run_certora(repo)
+        assert res["ran"] is True
+        assert res["ok"] is False
+        assert res["violations"] == []
+        assert res["skippedReason"]
 
     def test_no_target_degrades(self, tmp_path):
         repo = tmp_path / "empty"
