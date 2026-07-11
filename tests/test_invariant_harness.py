@@ -96,8 +96,9 @@ def test_interface_and_struct_params_yield_compilable_defaults():
     assert "try target.rebalance(_p0) {} catch {}" in h
     assert "rebalance(0)" not in h
 
-    # primitives unchanged: fuzzed uint + pranked-actor address.
-    assert "try target.deposit(p0, actor) {} catch {}" in h
+    # primitives: fuzzed uint + address now drawn from the actor set (not pinned
+    # to the pranked caller), so cross-actor states are reachable. (#1144)
+    assert "try target.deposit(p0, actors[p1Seed % actors.length]) {} catch {}" in h
 
 
 def test_default_value_primitives_unchanged_interface_cast():
@@ -108,3 +109,39 @@ def test_default_value_primitives_unchanged_interface_cast():
     assert _default_value("address") == "actor"
     assert _default_value("bool") == "true"
     assert _default_value("IOracle") == "IOracle(address(0))"
+
+
+# -- address / bool params are fuzzed, not pinned (#1144) --------------------
+
+_ACTOR_BOOL_SOURCE = """\
+contract Token {
+    function transfer(address to, uint256 amt) external {}
+    function setApproval(address spender, bool ok) external {}
+}
+"""
+
+
+def test_address_and_bool_params_are_fuzzed_not_pinned():
+    # Non-uint params used to be pinned to constants: every address arg was the
+    # pranked caller (`actor`) and every bool was `true`, so cross-actor states
+    # (A -> B: approve/transfer/liquidate) and the false branch of a bool-gated
+    # path were unreachable, defeating the multi-actor design. The handler must
+    # now expose them as fuzzed inputs. (#1144)
+    eps = extract_entry_points(_ACTOR_BOOL_SOURCE)
+    h = generate_handler("Token", "src/Token.sol", eps)
+
+    # address param -> drawn from the shared actor set via its own fuzzed seed,
+    # never pinned to the pranked caller.
+    assert "uint256 p0Seed" in h
+    assert (
+        "try target.transfer(actors[p0Seed % actors.length], p1) {} catch {}" in h
+    )
+    assert "transfer(actor," not in h
+
+    # bool param -> a fuzzed handler input, never pinned to `true`.
+    assert "bool p1" in h
+    assert (
+        "try target.setApproval(actors[p0Seed % actors.length], p1) {} catch {}"
+        in h
+    )
+    assert "setApproval(actor, true)" not in h

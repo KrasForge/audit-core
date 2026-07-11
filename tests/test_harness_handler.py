@@ -37,12 +37,17 @@ def test_handler_pranks_an_actor():
     assert "actors[actorSeed % actors.length]" in h
 
 
-def test_handler_fills_address_param_with_actor():
+def test_handler_fuzzes_address_param_over_actor_set():
     h = _handler()
-    # deposit(uint256, address): the address arg is the pranked actor. The call
-    # is wrapped in try/catch so a precondition revert isn't a spurious
-    # invariant violation under fail_on_revert=true. (#1143)
-    assert "try target.deposit(p0, actor) {} catch {}" in h
+    # deposit(uint256, address): the address arg is drawn from the actor set via
+    # its own fuzzed seed, not pinned to the pranked caller, so cross-actor
+    # states (A -> B) are reachable. The call is wrapped in try/catch so a
+    # precondition revert isn't a spurious invariant violation under
+    # fail_on_revert=true. (#1144, #1143)
+    assert "uint256 p1Seed" in h
+    assert "try target.deposit(p0, actors[p1Seed % actors.length]) {} catch {}" in h
+    # no longer pinned to the pranked caller
+    assert "target.deposit(p0, actor)" not in h
 
 
 def test_handler_wraps_calls_in_try_catch():
@@ -50,7 +55,8 @@ def test_handler_wraps_calls_in_try_catch():
     # guarded so precondition reverts don't fail the invariant run. (#1143)
     h = _handler()
     assert "try target.deposit(" in h
-    assert "target.deposit(p0, actor);" not in h  # not the bare form
+    # not the bare (non-try) form
+    assert "target.deposit(p0, actors[p1Seed % actors.length]);" not in h
 
 
 def test_handler_imports_target_and_extends_test():
@@ -71,4 +77,8 @@ def test_non_fuzzable_types_get_defaults():
         "C", "src/C.sol",
         [EntryPoint("f", ("bool", "bytes32", "string", "address[]"), "nonpayable")],
     )
-    assert 'try target.f(true, bytes32(0), "", new address[](0)) {} catch {}' in h
+    # bytes32 / string / dynamic-array params have no fuzzed representation and
+    # keep their safe inline defaults; the leading bool is now a fuzzed input
+    # (p0), not pinned to `true`. (#1144)
+    assert 'try target.f(p0, bytes32(0), "", new address[](0)) {} catch {}' in h
+    assert "bool p0" in h
