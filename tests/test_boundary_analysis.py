@@ -210,7 +210,9 @@ class TestRunBoundaryAnalysis:
         ]}
         result = run_boundary_analysis(tmp_path, tm, {}, {}, {}, {}, output_dir=tmp_path)
         assert len(result.riskClusters) >= 2
-        assert len(result.topBugClasses) >= 1
+        # #987: each bug class appears on only one boundary, so none is promoted
+        # to topBugClasses (doc 2.1.2 requires recurrence across >=2 boundaries).
+        assert result.topBugClasses == []
 
     def test_bug_class_promotion(self, tmp_path):
         # Create boundaries that match the same bug class from multiple boundaries
