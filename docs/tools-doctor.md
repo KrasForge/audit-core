@@ -1,10 +1,12 @@
-# External-tool availability report (`tools` / `doctor`)
+# External-tool availability report (`tools`)
 
 The framework orchestrates ~40 *optional* external tools (Slither, Aderyn,
 Mythril, Foundry, Echidna, Medusa, Heimdall, sol2uml, …) that degrade
 gracefully when missing — so how much of each phase actually runs depends
-silently on what is installed. `tools` (alias `doctor`) makes that visible.
+silently on what is installed. `tools` makes that visible.
 It pairs with `validate`: one checks the artefacts, the other the environment.
+(The `doctor` command is a separate cross-artefact consistency linter — see
+[`doctor.md`](doctor.md).)
 
 ## What it does
 
@@ -20,7 +22,7 @@ the README "External Tools" table.
 
 | Command | Purpose |
 |---|---|
-| `audit-core tools` (alias `doctor`) | Print the ✓/✗ availability table |
+| `audit-core tools` | Print the ✓/✗ availability table |
 | `audit-core tools --json` | Emit the same data as JSON |
 | MCP `tools_report` | Structured report for an agent (distinct from `check_external_server_env`, which checks MCP-server env vars) |
 
