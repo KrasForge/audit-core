@@ -56,6 +56,30 @@ class TestFirstDepositorInflation:
         src = "function deposit(uint a) public { shares = a; }"
         assert "first-depositor-inflation" not in _shapes(src)
 
+    def test_sibling_mitigation_does_not_mask_unguarded_contract(self):
+        # #1064: a mitigated vault must not suppress the finding for an unguarded
+        # vault in the same file — the check is scoped per contract.
+        src = """
+        contract SafeVault {
+            uint256 private immutable _decimalsOffset = 6;
+            function deposit(uint assets) public returns (uint shares) {
+                shares = totalSupply == 0
+                    ? assets * 10 ** _decimalsOffset
+                    : assets * totalSupply / totalAssets;
+            }
+        }
+        contract UnsafeVault {
+            function deposit(uint assets) public returns (uint shares) {
+                shares = totalSupply == 0 ? assets : assets * totalSupply / totalAssets;
+            }
+        }
+        """
+        issues = find_precision_shapes(src, "V.sol")
+        inflation = [i for i in issues if i.shape == "first-depositor-inflation"]
+        assert len(inflation) == 1
+        # the surviving finding is the UnsafeVault branch, not SafeVault's
+        assert "_decimalsOffset" not in inflation[0].snippet
+
 
 class TestRoundTripConversion:
     def test_bad_flags(self):
