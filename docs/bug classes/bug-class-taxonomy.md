@@ -62,9 +62,12 @@ A single bug class can produce different impact categories depending on context.
 | 31. Aggregator / Swap-Router Safety | 5 | 5 | 0 |
 | 32. Lending / Money-Market Accounting | 8 | 8 | 0 |
 | 33. Prediction Market / Conditional-Token Settlement | 6 | 6 | 0 |
-| **Total** | **328** | **275** | **53** |
+| 34. Code Hygiene & Linting | 8 | 0 | 8 |
+| 35. Compiler Miscompilation Advisories (SOL-ID) | 10 | 0 | 10 |
+| 36. Process / Specification Defects | 6 | 0 | 6 |
+| **Total** | **352** | **275** | **77** |
 
-> Counts are the real bug-class rows in each class file; class 14 additionally carries one reserved placeholder (14.8) that is not counted. The 53 open gaps have no dedicated static detector and rely on the manual review / modeling lanes: ERC-2771 + Safe modules (2.11–2.13), pull-oracle fee / exponent (4.13–4.14), optimistic-oracle bond economics (4.16), emerging standards (6.17–6.19), Permit2 (9.10–9.12), EIP-712 encoding (9.13–9.15), P-256 / passkey (9.19–9.20), BLS12-381 (9.26–9.27), BN254 verifier (9.28–9.29), EIP-2612 permit front-run (9.30), ve-checkpoint (10.6–10.8), LayerZero-v2 / CCIP / Wormhole / Hyperlane (11.13–11.15, 11.22–11.23), payable-multicall (13.7), transient-storage failure modes (13.13–13.14), PSM + vault-strategy (14.14–14.15), ZK/circuit (16.4–16.8), account-abstraction aggregator (17.5), off-chain-attested reward settlement (23.8), and the whole economic / game-theoretic class (22.1–22.11 — incentive bugs are not statically decidable). The liquidation (24), perpetuals (25), RWA (26), NFT-marketplace (27), auction (28), bonding-curve (29), yield-tokenization (30), aggregator/router (31), lending/money-market (32), and prediction-market/conditional-token (33) classes are tracked-via-lane (4.23 / 4.24 / 4.25 / 4.27 / 4.28 / 4.29 / 4.30 / 4.31 / 4.32 / 4.33), not detector-backed. Lanes: [4.5](../4.%20manual-review/4C/4.5%20economic%20game-theoretic%20review.md), [4.17](../4.%20manual-review/4C/4.17%20oracle%20manipulation%20review.md), [4.18](../4.%20manual-review/4C/4.18%20signature%20and%20replay%20review.md), [4.19](../4.%20manual-review/4C/4.19%20cryptographic%20primitives%20review.md), [4.20](../4.%20manual-review/4C/4.20%20account%20abstraction%20and%20delegation%20review.md), [4.21](../4.%20manual-review/4C/4.21%20reward%20and%20emissions%20accounting%20review.md), [4.22](../4.%20manual-review/4C/4.22%20randomness%20and%20vrf%20review.md), [4.23](../4.%20manual-review/4C/4.23%20liquidation%20and%20bad-debt%20review.md), [4.24](../4.%20manual-review/4C/4.24%20perpetuals%20and%20derivatives%20review.md), [4.25](../4.%20manual-review/4C/4.25%20rwa%20and%20compliance%20review.md), [4.26](../4.%20manual-review/4C/4.26%20amm%20invariant%20and%20pool-math%20review.md), [4.27](../4.%20manual-review/4C/4.27%20nft%20marketplace%20and%20order-settlement%20review.md), [4.28](../4.%20manual-review/4C/4.28%20auction%20and%20mechanism-settlement%20review.md), [4.29](../4.%20manual-review/4C/4.29%20bonding%20curve%20and%20launchpad%20review.md), [4.30](../4.%20manual-review/4C/4.30%20yield%20tokenization%20and%20rate-derivative%20review.md), [4.31](../4.%20manual-review/4C/4.31%20aggregator%20router%20and%20approval-exposure%20review.md), [4.32](../4.%20manual-review/4C/4.32%20lending%20and%20money-market%20review.md), [4.33](../4.%20manual-review/4C/4.33%20prediction%20market%20and%20conditional-token%20settlement%20review.md), [5.12](../5.%20dynamic-analysis/5C/5.12%20zk%20circuit%20analysis.md), [6.3](../6.%20exploit-development/6C/6.3%20incentive-to-exploit%20check.md).
+> Counts are the real bug-class rows in each class file; class 14 additionally carries one reserved placeholder (14.8) that is not counted. The 53 open gaps have no dedicated static detector and rely on the manual review / modeling lanes: ERC-2771 + Safe modules (2.11–2.13), pull-oracle fee / exponent (4.13–4.14), optimistic-oracle bond economics (4.16), emerging standards (6.17–6.19), Permit2 (9.10–9.12), EIP-712 encoding (9.13–9.15), P-256 / passkey (9.19–9.20), BLS12-381 (9.26–9.27), BN254 verifier (9.28–9.29), EIP-2612 permit front-run (9.30), ve-checkpoint (10.6–10.8), LayerZero-v2 / CCIP / Wormhole / Hyperlane (11.13–11.15, 11.22–11.23), payable-multicall (13.7), transient-storage failure modes (13.13–13.14), PSM + vault-strategy (14.14–14.15), ZK/circuit (16.4–16.8), account-abstraction aggregator (17.5), off-chain-attested reward settlement (23.8), and the whole economic / game-theoretic class (22.1–22.11 — incentive bugs are not statically decidable). The liquidation (24), perpetuals (25), RWA (26), NFT-marketplace (27), auction (28), bonding-curve (29), yield-tokenization (30), aggregator/router (31), lending/money-market (32), and prediction-market/conditional-token (33) classes are tracked-via-lane (4.23 / 4.24 / 4.25 / 4.27 / 4.28 / 4.29 / 4.30 / 4.31 / 4.32 / 4.33), not detector-backed. Classes **34–36** are catalog-completeness entries added for parity with OWASP SCWE and EEA EthTrust v3; all 24 rows are **unimplemented** (❌) — no dedicated audit-core detector, classification, or structured review lane yet. Some overlap wrapped-tool output (Slither / Solhint / Aderyn for the code-hygiene tail) or existing pipeline phases (Phase 0 intake and Phase 2.3 spec reconstruction for the process/spec defects), but they carry no first-class audit-core coverage and are counted as gaps until a detector or lane is wired. Lanes: [4.5](../4.%20manual-review/4C/4.5%20economic%20game-theoretic%20review.md), [4.17](../4.%20manual-review/4C/4.17%20oracle%20manipulation%20review.md), [4.18](../4.%20manual-review/4C/4.18%20signature%20and%20replay%20review.md), [4.19](../4.%20manual-review/4C/4.19%20cryptographic%20primitives%20review.md), [4.20](../4.%20manual-review/4C/4.20%20account%20abstraction%20and%20delegation%20review.md), [4.21](../4.%20manual-review/4C/4.21%20reward%20and%20emissions%20accounting%20review.md), [4.22](../4.%20manual-review/4C/4.22%20randomness%20and%20vrf%20review.md), [4.23](../4.%20manual-review/4C/4.23%20liquidation%20and%20bad-debt%20review.md), [4.24](../4.%20manual-review/4C/4.24%20perpetuals%20and%20derivatives%20review.md), [4.25](../4.%20manual-review/4C/4.25%20rwa%20and%20compliance%20review.md), [4.26](../4.%20manual-review/4C/4.26%20amm%20invariant%20and%20pool-math%20review.md), [4.27](../4.%20manual-review/4C/4.27%20nft%20marketplace%20and%20order-settlement%20review.md), [4.28](../4.%20manual-review/4C/4.28%20auction%20and%20mechanism-settlement%20review.md), [4.29](../4.%20manual-review/4C/4.29%20bonding%20curve%20and%20launchpad%20review.md), [4.30](../4.%20manual-review/4C/4.30%20yield%20tokenization%20and%20rate-derivative%20review.md), [4.31](../4.%20manual-review/4C/4.31%20aggregator%20router%20and%20approval-exposure%20review.md), [4.32](../4.%20manual-review/4C/4.32%20lending%20and%20money-market%20review.md), [4.33](../4.%20manual-review/4C/4.33%20prediction%20market%20and%20conditional-token%20settlement%20review.md), [5.12](../5.%20dynamic-analysis/5C/5.12%20zk%20circuit%20analysis.md), [6.3](../6.%20exploit-development/6C/6.3%20incentive-to-exploit%20check.md).
 
 Legend:
 - ✅ Tracked — the pipeline has an explicit detector, classification, pattern-match, **or a structured review / assumption lane** for this bug class
@@ -1249,6 +1252,113 @@ a redeem-before-resolve as a state-machine violation (14.3).
 **33.6 — Market maker:** Boundary-fuzz the LMSR cost / price functions (overflow in the exponential,
 rounding direction) and the FPMM funding / fee math across imbalanced outcome reserves; confirm a
 buy→sell round-trip can't net a gain and that funding add / remove is proportional (class 12).
+
+---
+
+## 34. Code Hygiene & Linting
+
+Canonical bug class IDs: `code-hygiene` *(reserved — no detector wired)*
+
+Low-severity individually, but audit-relevant and heavily represented in real audit
+reports. These are **unimplemented as dedicated audit-core detectors** — the `Status`
+column is `❌` for every row. Several are partially surfaced by the wrapped Slither /
+Solhint / Aderyn passes normalized in Phase 3.1 (noted per row), but none has a
+first-class audit-core class, pattern-match, or review lane. Detailed writeup:
+[`34-code-hygiene-and-linting.md`](34-code-hygiene-and-linting.md).
+
+| # | Bug Class | Description | Status | Pipeline Reference |
+|---|---|---|---|---|
+| 34.1 | Misused custom errors (SCWE-152) | A custom error carries misleading data, leaks information, or is used where a `require` string / different revert behaviour was intended → wrong or uninformative revert semantics | ❌ | Unimplemented — no detector; partial via Solhint style lints |
+| 34.2 | Insecure / missing event emission (SCWE-063) | A state-changing or privileged action (owner change, param update, upgrade, mint) emits no event, or emits wrong / spoofable values → off-chain monitoring and incident response are blinded | ❌ | Unimplemented — no dedicated detector; partial via Slither `events-access` / `events-maths` |
+| 34.3 | Evaluation-order-dependent statements | Behaviour relies on the unspecified evaluation order of side-effecting sub-expressions in one statement (function-argument evaluation, `a() + b()`, multiple assignment) → result differs across compiler versions / settings (EthTrust [M] Explicitly Disambiguate Evaluation Order) | ❌ | Unimplemented — no detector or lane |
+| 34.4 | Dead / unreachable code / unused variables (SCWE-062, 007) | Unreachable branches, unused state/local variables, or unused return values → hidden intent, misleading review surface, wasted gas | ❌ | Unimplemented — no dedicated class; partial via Slither `dead-code` / `unused-state` / `unused-return` |
+| 34.5 | Unnamed function parameters (SCWE-093) | Parameters left unnamed in signatures / interfaces reduce legibility and can mask intent | ❌ | Unimplemented — no detector; partial via Solhint |
+| 34.6 | Hardcoded constants / magic numbers (SCWE-008) | Addresses, thresholds, or magic numbers hardcoded inline with no named constant → brittle, un-auditable, chain-specific values baked into logic | ❌ | Unimplemented — no dedicated detector |
+| 34.7 | Deprecated constructs (SCWE-009, 072) | Use of deprecated / removed language features (`suicide`, `throw`, `sha3`, `block.blockhash`, `callcode`, `var`, `years`) → compile failure on modern solc or surprising semantics | ❌ | Unimplemented — no dedicated class; partial via Slither `deprecated-standards` |
+| 34.8 | Assert on a reachable condition (SCWE-067) | `assert()` guards a condition an ordinary caller can trigger (input / state), so a Panic burns gas and signals a "should-never-happen" that can happen — `require` / custom error was intended | ❌ | Unimplemented — no dedicated class; partial via Slither and SMTChecker (`assert` targets) |
+
+### Detection Approach for Gaps
+
+All eight rows are unimplemented as first-class audit-core coverage. The near-term
+plan is to normalize the relevant wrapped-tool detectors (Slither `dead-code`,
+`unused-state`, `unused-return`, `events-access`, `events-maths`, `deprecated-standards`;
+Solhint style / naming rules; SMTChecker `assert` targets) into a `code-hygiene`
+rule category so these surface as audit-core findings, and to add dedicated
+pattern-matches for the two with no wrapped-tool backing — evaluation-order
+dependence (34.3) and magic-number / hardcoded-address inlining (34.6).
+
+---
+
+## 35. Compiler Miscompilation Advisories (SOL-ID)
+
+Canonical bug class IDs: `compiler-miscompilation` *(reserved — no detector wired)*
+
+Version-specific `solc` codegen bugs: source that is **correct** but is miscompiled
+under a named compiler-version range. Expands class 19.2 ("Known-buggy compiler
+version") from a family-level advisory into the specific EthTrust v3 SOL-ID matrix.
+Every row is **unimplemented** (❌) — `pragma-scan` today flags only the family, not
+the per-SOL-ID pattern + forbidden version range. Detailed writeup and the full
+version-range table: [`35-compiler-miscompilation-advisories.md`](35-compiler-miscompilation-advisories.md).
+
+| # | Advisory | Pattern → forbidden `solc` range | Status | Pipeline Reference |
+|---|---|---|---|---|
+| 35.1 | SOL-2023-3 | Yul `verbatim` + block deduplicator miscompilation — 0.8.5–0.8.22 | ❌ | Unimplemented — expands 19.2 (`pragma-scan` family-level only) |
+| 35.2 | SOL-2023-1 | `.selector` in a compound expression with side effects requires viaIR — 0.6.2–0.8.20 | ❌ | Unimplemented — expands 19.2 |
+| 35.3 | SOL-2022-7 | Storage writes lost before inline-assembly `return()` / `stop()` — 0.8.13–0.8.16 | ❌ | Unimplemented — expands 19.2 |
+| 35.4 | SOL-2022-6 | ABIEncoderV2 calldata tuple-tail corruption — 0.5.8–0.8.15 | ❌ | Unimplemented — expands 19.2 |
+| 35.5 | SOL-2022-5 | Non-32-byte-multiple `bytes` copy corrupted via `.push()` / assembly read — < 0.8.15 | ❌ | Unimplemented — expands 19.2 |
+| 35.6 | SOL-2022-4 | Yul optimizer discarding memory writes across assembly blocks — 0.8.13–0.8.14 | ❌ | Unimplemented — expands 19.2 |
+| 35.7 | SOL-2022-3 / -2 / -1 | Memory/calldata pointer-inheritance, nested-array encoding, literal `abi.encodeCall()` bugs | ❌ | Unimplemented — expands 19.2 |
+| 35.8 | SOL-2021-1 … -4 | keccak optimizer bug, ABI-decode memory bug, immutable signed-int assembly reads, short custom value types | ❌ | Unimplemented — expands 19.2 |
+| 35.9 | SOL-2016 … SOL-2020 series | Long tail of historical codegen / encoder bugs, storage-declaration defaults, zero-ether send, constructor-payment checks, `ecrecover` input validation (via EthTrust v1/v2 overriding requirements) | ❌ | Unimplemented — expands 19.2 |
+| 35.10 | Compiler floors | No `solc` < 0.8.0 without meeting legacy overriding requirements; no `solc` < 0.3 ever | ❌ | Unimplemented — expands 19.2 |
+
+### Detection Approach for Gaps
+
+All ten rows are unimplemented. The plan is to extend `pragma-scan` from a
+family-level "known-bad-version" advisory into a data-driven matrix: for each SOL-ID,
+match the triggering source pattern (e.g. `verbatim` usage, `.selector` in a
+side-effecting expression, non-32-multiple `bytes` `.push()`, inline-assembly
+`return`/`stop` after storage writes, ABIEncoderV2 calldata tuples) **and** intersect
+the pinned / resolved compiler version against that advisory's forbidden range,
+emitting a finding only when both hold. Treat this whole class as one label family
+(`compiler-miscompilation`) with the SOL-ID as the sub-key — findings are rare in
+contest data but appear in incident post-mortems.
+
+---
+
+## 36. Process / Specification Defects
+
+Canonical bug class IDs: `process-defect` *(reserved — no detector wired)*
+
+Certification-relevant defect types with no SCWE / OWASP code-bug equivalent — the
+machine-unauditable layer made explicit (EEA EthTrust v3 [Q]/[M] documentation
+requirements). Not code bugs, so **unimplemented** (❌) as detectors by nature; each is
+touched by an existing pipeline *phase* (Phase 0 intake documentation-readiness gate,
+Phase 2.3 spec reconstruction, the 4.15 spec-conformance review), but none is tracked
+as a first-class audit-core bug class. Detailed writeup:
+[`36-process-and-specification-defects.md`](36-process-and-specification-defects.md).
+
+| # | Defect Type | Description | Status | Pipeline Reference |
+|---|---|---|---|---|
+| 36.1 | No business-logic specification | No documented statement of what the contracts are intended to do — invariants can't be checked against intent (EthTrust [Q] Document Contract Logic) | ❌ | Unimplemented as a class; touched by Phase 0 intake gate + Phase 2.3 spec reconstruction |
+| 36.2 | No system-architecture documentation | Roles, trust assumptions, component interactions, and intended usage undocumented (EthTrust [Q] Document System Architecture) | ❌ | Unimplemented as a class; touched by Phase 1 actors / Phase 2 threat-model |
+| 36.3 | No threat-model documentation | No documented adversary model / threat assumptions (EthTrust [Q] Document Threat Models) | ❌ | Unimplemented as a class; touched by Phase 2.1 threat modeling |
+| 36.4 | Implementation diverges from documentation | Code behaviour contradicts the spec / NatSpec / docs that do exist (EthTrust [Q] Implement as Documented) | ❌ | Unimplemented as a class; touched by 4.15 spec-conformance review |
+| 36.5 | Undocumented dangerous-construct use | Assembly, `delegatecall`, oracles, randomness, overflow-capable math, or block-data use present without the documentation the construct warrants (EthTrust [M] Document Special Code Use) | ❌ | Unimplemented as a class; touched by 4.15 + the relevant construct scans |
+| 36.6 | Missing NatSpec on public interfaces | Public / external functions and events carry no NatSpec, so intent can't be compared to behaviour (EthTrust [Q] Annotate Code with NatSpec) | ❌ | Unimplemented as a class; touched by Phase 2.3 spec reconstruction |
+
+### Detection Approach for Gaps
+
+All six rows are unimplemented as bug classes. They are partly observable through
+existing phases — the Phase 0 intake documentation-readiness gate records whether a
+spec / architecture / threat model exists, Phase 2.3 reconstructs a spec when one is
+absent, and the 4.15 lane checks implementation-vs-documentation conformance. Wiring
+them as first-class `process-defect` entries would let the pipeline emit an explicit
+certification-style finding (e.g. "no threat-model documentation provided") rather
+than leaving it implicit in a phase gate. A lightweight near-term detector: flag
+public / external functions and events missing NatSpec (36.6), and surface the intake
+gate's missing-artifact flags (36.1–36.3) as findings.
 
 ---
 

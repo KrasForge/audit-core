@@ -17,6 +17,15 @@ source-level pass that folds findings into the triage flow.
 Both fire per pragma line, so a `pragma solidity ^0.7.6;` is reported as both
 floating and outdated.
 
+> **Unimplemented:** a per-version *miscompilation* matrix (the EthTrust SOL-ID
+> advisories — source that is correct but miscompiled under a named `solc` range,
+> e.g. SOL-2022-6 ABIEncoderV2 tuple-tail corruption on 0.5.8–0.8.15) is **not yet
+> detected**. `pragma-scan` currently flags only floating / pre-0.8 pragmas, not the
+> per-advisory pattern intersected with its forbidden version range. The planned
+> matrix and full SOL-ID list live in
+> [`bug classes/35-compiler-miscompilation-advisories.md`](bug%20classes/35-compiler-miscompilation-advisories.md)
+> (bug class 35, expanding 19.2).
+
 ## Why it matters
 
 A floating pragma means the bytecode that ships can differ from the bytecode that
