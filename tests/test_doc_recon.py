@@ -267,8 +267,12 @@ def test_run_doc_recon_no_git(tmp_path: Path) -> None:
     result = run_doc_recon(tmp_path, {}, {}, output_dir=tmp_path / "out")
     assert isinstance(result, Recon)
     assert result.specDriftSources.readme == "README.md"
-    # No .git, so gitHistory should be empty
+    # No .git → no git-derived history.
     assert result.gitHistory.contributorCount == 0
+    assert result.gitHistory.recentChanges == []
+    # ...but the TODO/FIXME/HACK source scan still runs on a source-snapshot
+    # delivery, so developer-flagged concerns are not silently missed. (#953)
+    assert any("TODO" in t for t in result.gitHistory.todoFixmeHack)
 
 
 def test_run_doc_recon_with_git(tmp_path: Path) -> None:

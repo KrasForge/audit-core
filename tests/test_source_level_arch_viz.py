@@ -171,15 +171,22 @@ class TestRunSlitherCallGraph:
     def test_success(self, mock_which, mock_run, tmp_path):
         out_dir = tmp_path / "viz"
         out_dir.mkdir()
-        # Simulate slither writing a .dot file in repo
-        dot = tmp_path / "all_contracts.dot"
-        dot.write_text("digraph { X -> Y }")
-        mock_run.return_value = _fake_run_ok("printed call-graph")
+
+        # Simulate slither writing a .dot file into cwd *during* the run.
+        def _side_effect(cmd, cwd, timeout):
+            (Path(cwd) / "all_contracts.call-graph.dot").write_text(
+                "digraph { X -> Y }"
+            )
+            return _fake_run_ok("printed call-graph")
+
+        mock_run.side_effect = _side_effect
 
         result = run_slither_call_graph(tmp_path, out_dir)
         assert result is not None
         assert result.tool == "slither"
         assert result.format == "dot"
+        # The produced dot is cleaned up from the repo root afterwards. (#955)
+        assert list(tmp_path.glob("*.dot")) == []
 
     @patch("audit_core.phases.p1_fingerprinting.source_level_arch_viz.run", return_value=_fake_run_empty())
     @patch("audit_core.phases.p1_fingerprinting.source_level_arch_viz.which", return_value=True)
@@ -187,12 +194,61 @@ class TestRunSlitherCallGraph:
         result = run_slither_call_graph(tmp_path, tmp_path)
         assert result is None
 
+    @patch("audit_core.phases.p1_fingerprinting.source_level_arch_viz.run")
+    @patch("audit_core.phases.p1_fingerprinting.source_level_arch_viz.which", return_value=True)
+    def test_preexisting_dot_not_collected(self, mock_which, mock_run, tmp_path):
+        # #955: a .dot already in the repo (not produced by this run) must not
+        # be picked up as this printer's output.
+        out_dir = tmp_path / "viz"
+        out_dir.mkdir()
+        (tmp_path / "stale.dot").write_text("digraph { STALE }")
+        mock_run.return_value = _fake_run_ok("printed call-graph")
+
+        result = run_slither_call_graph(tmp_path, out_dir)
+        assert result is None
+        # The pre-existing dot is left untouched (only produced dots are removed).
+        assert (tmp_path / "stale.dot").exists()
+
 
 class TestRunSlitherInheritanceGraph:
     @patch("audit_core.phases.p1_fingerprinting.source_level_arch_viz.which", return_value=False)
     def test_skip_when_not_installed(self, mock_which, tmp_path):
         result = run_slither_inheritance_graph(tmp_path, tmp_path)
         assert result is None
+
+    @patch("audit_core.phases.p1_fingerprinting.source_level_arch_viz.run")
+    @patch("audit_core.phases.p1_fingerprinting.source_level_arch_viz.which", return_value=True)
+    def test_inheritance_not_polluted_by_call_graph(
+        self, mock_which, mock_run, tmp_path,
+    ):
+        # #955: the call-graph printer's dots must not be re-collected into the
+        # inheritance graph.
+        out_dir = tmp_path / "viz"
+        out_dir.mkdir()
+
+        def _side_effect(cmd, cwd, timeout):
+            printer = cmd[cmd.index("--print") + 1]
+            if printer == "call-graph":
+                (Path(cwd) / "all_contracts.call-graph.dot").write_text(
+                    "digraph { CALLGRAPH }"
+                )
+            elif printer == "inheritance-graph":
+                (Path(cwd) / "inheritance-graph.dot").write_text(
+                    "digraph { INHERITANCE }"
+                )
+            return _fake_run_ok("ok")
+
+        mock_run.side_effect = _side_effect
+
+        cg = run_slither_call_graph(tmp_path, out_dir)
+        ih = run_slither_inheritance_graph(tmp_path, out_dir)
+        assert cg is not None and ih is not None
+
+        ih_content = (out_dir / "slither-inheritance-graph.dot").read_text()
+        assert "INHERITANCE" in ih_content
+        assert "CALLGRAPH" not in ih_content
+        # No stray dots left behind in the repo root.
+        assert list(tmp_path.glob("*.dot")) == []
 
 
 class TestRunSolgraph:
@@ -294,6 +350,21 @@ class TestRunSourceLevelArchViz:
         assert result.callGraphs == []
         assert result.inheritanceGraphs == []
         assert result.sequenceDiagrams == []
+
+    @patch(
+        "audit_core.phases.p1_fingerprinting.source_level_arch_viz._run_soroban_arch_viz"
+    )
+    def test_soroban_dispatch_case_insensitive(self, mock_soroban, tmp_path):
+        # #956: "Soroban" / "soroban-sdk" must route to the Rust toolchain,
+        # not fall through to the Solidity tools on a Rust repo.
+        mock_soroban.return_value = Visualizations()
+        for fw in ("soroban", "Soroban", "soroban-sdk"):
+            mock_soroban.reset_mock()
+            run_source_level_arch_viz(
+                tmp_path, scope={}, environment={"framework": fw},
+                fingerprint={}, existing_viz={}, output_dir=tmp_path / "o",
+            )
+            mock_soroban.assert_called_once()
 
     @patch("audit_core.phases.p1_fingerprinting.source_level_arch_viz.run_sol2seq", return_value=[])
     @patch("audit_core.phases.p1_fingerprinting.source_level_arch_viz.run_solgraph", return_value=[])
