@@ -301,6 +301,31 @@ class TestRunThreatTooling:
         result = run_threat_tooling(tmp_path, {}, existing, output_dir=tmp_path, skip_tools=True)
         assert result.protocol == "X"
 
+    def test_llm_hypotheses_deduped_and_merged(self, tmp_path):
+        # #994: the LLM gets the merged hypotheses (as dicts) and a regenerated
+        # duplicate is not appended twice.
+        from audit_core.models import Hypothesis
+        existing = {"hypotheses": [{"hypothesis": "First depositor inflation attack"}]}
+        dup = Hypothesis(hypothesis="First depositor inflation attack")
+        new = Hypothesis(hypothesis="Novel reentrancy in claim")
+        with patch(f"{MOD}.generate_hypotheses_llm", return_value=[dup, new]) as m:
+            result = run_threat_tooling(
+                tmp_path, {}, existing, output_dir=tmp_path,
+                skip_tools=True, llm=True,
+            )
+        texts = [
+            (h.get("hypothesis") if isinstance(h, dict) else h.hypothesis).lower()
+            for h in result.hypotheses
+        ]
+        assert texts.count("first depositor inflation attack") == 1  # deduped
+        assert any("novel reentrancy" in t for t in texts)  # new one kept
+        # The LLM was handed the merged existing hypotheses, normalised to dicts.
+        passed = m.call_args.args[3]
+        assert all(isinstance(x, dict) for x in passed)
+        assert any(
+            "first depositor" in str(x.get("hypothesis", "")).lower() for x in passed
+        )
+
     def test_saves_raw(self, tmp_path):
         run_threat_tooling(tmp_path, {}, {}, output_dir=tmp_path, skip_tools=True)
         raw_dir = tmp_path / "raw"
