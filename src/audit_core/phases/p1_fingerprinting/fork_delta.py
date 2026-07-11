@@ -420,7 +420,9 @@ def diff_sources(base_text: str, fork_text: str, file: str) -> list[ForkHunk]:
     The comparison is over normalised lines, so a whitespace- or comment-only
     change produces no hunk. Each opcode becomes a hunk classified as added,
     removed, modified-logic, or modified-constant, reported against fork line
-    numbers (base line numbers for pure removals).
+    numbers. A pure removal has no counterpart line in the fork, so it is
+    anchored to the fork-side position where the removed content used to be
+    (the fork line that now follows the deletion).
     """
     base_orig, base_norm = _prep(base_text)
     fork_orig, fork_norm = _prep(fork_text)
