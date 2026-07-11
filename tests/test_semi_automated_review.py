@@ -272,38 +272,50 @@ contract Simple {
 
 
 def test_prepare_diff_targets_with_vendored() -> None:
+    # #1091: VendoredDep is {path, locallyModified, diffSummary} — not
+    # reference/modifiedFiles/addedLines. Unmodified deps are filtered out, and
+    # files/line-counts are parsed from the git diffSummary.
     prov = {
         "vendoredDeps": [
-            {"reference": "openzeppelin/contracts@4.9.0", "modifiedFiles": ["ERC20.sol"]},
-            {"reference": "uniswap/v3-core@1.0.0", "modified": ["Pool.sol", "Factory.sol"]},
+            # git status --porcelain form (no line counts)
+            {"path": "lib/openzeppelin-contracts", "locallyModified": True,
+             "diffSummary": " M lib/openzeppelin-contracts/token/ERC20.sol"},
+            # git diff --stat form (files + insertions/deletions)
+            {"path": "lib/v3-core", "locallyModified": True,
+             "diffSummary": (" src/Pool.sol | 8 ++++----\n"
+                             " src/Factory.sol | 2 +-\n"
+                             " 2 files changed, 6 insertions(+), 4 deletions(-)")},
+            # unmodified dep — must NOT become a diff target
+            {"path": "lib/pinned", "locallyModified": False, "diffSummary": None},
         ]
     }
     targets = prepare_diff_targets(Path("/dummy"), provenance=prov)
-    assert len(targets) == 2
-    assert targets[0].reference == "openzeppelin/contracts@4.9.0"
-    assert targets[1].modifiedFiles == ["Pool.sol", "Factory.sol"]
-    # Gap 4: line counts estimated from modified file count
-    assert targets[0].addedLines == 1
-    assert targets[0].removedLines == 1
-    assert targets[1].addedLines == 2
-    assert targets[1].removedLines == 2
+    assert len(targets) == 2  # the pinned dep is filtered
+    assert targets[0].reference == "lib/openzeppelin-contracts"
+    assert targets[0].modifiedFiles == ["lib/openzeppelin-contracts/token/ERC20.sol"]
+    assert targets[1].modifiedFiles == ["src/Pool.sol", "src/Factory.sol"]
+    assert targets[1].addedLines == 6
+    assert targets[1].removedLines == 4
 
 
-def test_prepare_diff_targets_explicit_line_counts() -> None:
-    """Gap 4: explicit addedLines/removedLines from provenance."""
-    prov = {
-        "vendoredDeps": [
-            {
-                "reference": "oz@5.0.0",
-                "modifiedFiles": ["A.sol"],
-                "addedLines": 42,
-                "removedLines": 7,
-            },
-        ]
-    }
+def test_prepare_diff_targets_porcelain_no_counts_falls_back() -> None:
+    # A porcelain summary has no line counts → 0/0, and files come from it.
+    prov = {"vendoredDeps": [
+        {"path": "lib/dep", "locallyModified": True,
+         "diffSummary": "?? lib/dep/New.sol\n M lib/dep/Old.sol"},
+    ]}
     targets = prepare_diff_targets(Path("/dummy"), provenance=prov)
-    assert targets[0].addedLines == 42
-    assert targets[0].removedLines == 7
+    assert targets[0].reference == "lib/dep"
+    assert targets[0].modifiedFiles == ["lib/dep/New.sol", "lib/dep/Old.sol"]
+    assert targets[0].addedLines == 0
+    assert targets[0].removedLines == 0
+
+
+def test_prepare_diff_targets_skips_unmodified() -> None:
+    prov = {"vendoredDeps": [
+        {"path": "lib/a", "locallyModified": False, "diffSummary": None},
+    ]}
+    assert prepare_diff_targets(Path("/dummy"), provenance=prov) == []
 
 
 def test_prepare_diff_targets_empty() -> None:
