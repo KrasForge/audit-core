@@ -155,15 +155,17 @@ _NONCE_CHECK_RS = re.compile(
 _CONFIG_SETTER_SOL = re.compile(
     r"\bfunction\s+(set\w+|update\w+|configure\w+)\s*\(",
 )
+# Anchored on a `function` definition so interface declarations, `iface.setPeer(…)`
+# calls, and internal `_setPeer` calls don't yield false CRITICALs.
 _CONFIG_SURFACE_SOL = re.compile(
-    r"\b(setSendLibrary|setReceiveLibrary|setConfig|setDelegate|"
+    r"\bfunction\s+(setSendLibrary|setReceiveLibrary|setConfig|setDelegate|"
     r"setPeer|setEnforcedOptions|setDVN|setExecutor|"
     r"setTreasury|setFeeLib|setDefaultSendLibrary|"
     r"setDefaultReceiveLibrary|registerLibrary|"
     r"setUlnConfig|setSendConfig|setReceiveConfig|"
     r"setRelayer|setDailyLimit|setMaxDailyVolume|"
     r"setRequiredSignatures|setValidator|setBridge|"
-    r"setMinConfirmations|setGasLimit)\b",
+    r"setMinConfirmations|setGasLimit)\s*\(",
 )
 _GRACE_PERIOD_SOL = re.compile(
     r"\b(gracePeriod|grace_period|GRACE_PERIOD|timelock|"
@@ -315,6 +317,34 @@ def scan_message_patterns(
 #  Scanner: Config Surfaces
 # ---------------------------------------------------------------------------
 
+def _function_has_body(lines: list[str], idx0: int) -> bool:
+    """Whether the `function …` at 0-based line *idx0* opens a body ({) rather
+    than being an interface/abstract declaration (ends in ;)."""
+    window = " ".join(lines[idx0:idx0 + 4])
+    brace = window.find("{")
+    semi = window.find(";")
+    if brace == -1:
+        return False
+    return semi == -1 or brace < semi
+
+
+def _function_extent(lines: list[str], idx0: int) -> str:
+    """Joined text of the function starting at 0-based line *idx0*, from its
+    signature through its matching closing brace — so per-setter checks don't
+    leak into a neighbouring setter's body."""
+    out: list[str] = []
+    depth = 0
+    started = False
+    for j in range(idx0, min(len(lines), idx0 + 80)):
+        out.append(lines[j])
+        depth += lines[j].count("{") - lines[j].count("}")
+        if "{" in lines[j]:
+            started = True
+        if started and depth <= 0:
+            break
+    return "\n".join(out)
+
+
 def scan_config_surfaces(
     repo: Path,
     *,
@@ -333,50 +363,31 @@ def scan_config_surfaces(
             continue
         rel = _rel(fpath, repo)
         lines = text.splitlines()
-        has_grace = bool(_GRACE_PERIOD_SOL.search(text))
 
         for i, line in enumerate(lines, 1):
-            # Named config surfaces (LZ-specific)
-            m = _CONFIG_SURFACE_SOL.search(line)
-            if m:
-                name = m.group(1)
-                # Look for access control in surrounding context
-                ctx_start = max(0, i - 5)
-                ctx_end = min(len(lines), i + 10)
-                context = "\n".join(lines[ctx_start:ctx_end])
-                has_owner = bool(_OWNER_CHECK_SOL.search(context))
-                role = "owner" if has_owner else "anyone"
-
-                hits.append(ConfigSurfaceHit(
-                    file=rel,
-                    line=i,
-                    name=name,
-                    setter=name,
-                    setterRole=role,
-                    hasGracePeriod=has_grace,
-                    snippet=line.strip()[:200],
-                ))
+            m = _CONFIG_SURFACE_SOL.search(line) or _CONFIG_SETTER_SOL.search(line)
+            if not m:
+                continue
+            # Skip interface/abstract declarations (no body).
+            if not _function_has_body(lines, i - 1):
                 continue
 
-            # Generic config setters
-            m2 = _CONFIG_SETTER_SOL.search(line)
-            if m2:
-                name = m2.group(1)
-                ctx_start = max(0, i - 5)
-                ctx_end = min(len(lines), i + 10)
-                context = "\n".join(lines[ctx_start:ctx_end])
-                has_owner = bool(_OWNER_CHECK_SOL.search(context))
-                role = "owner" if has_owner else "anyone"
+            name = m.group(1)
+            # Access control + grace/timelock scoped to the setter's OWN
+            # signature+body — per-setter, not per-file (a timelock on one
+            # setter must not silence the config-no-grace finding for others).
+            extent = _function_extent(lines, i - 1)
+            role = "owner" if _OWNER_CHECK_SOL.search(extent) else "anyone"
 
-                hits.append(ConfigSurfaceHit(
-                    file=rel,
-                    line=i,
-                    name=name,
-                    setter=name,
-                    setterRole=role,
-                    hasGracePeriod=has_grace,
-                    snippet=line.strip()[:200],
-                ))
+            hits.append(ConfigSurfaceHit(
+                file=rel,
+                line=i,
+                name=name,
+                setter=name,
+                setterRole=role,
+                hasGracePeriod=bool(_GRACE_PERIOD_SOL.search(extent)),
+                snippet=line.strip()[:200],
+            ))
 
     _log(f"scanned {len(files)} files, found {len(hits)} config surfaces")
     return hits

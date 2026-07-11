@@ -269,6 +269,34 @@ class TestScanConfigSurfaces:
         hits = scan_config_surfaces(empty_repo)
         assert hits == []
 
+    def test_interface_declaration_not_flagged(self, tmp_path: Path) -> None:
+        # #974: an interface declaration (no body) must NOT produce a config
+        # surface (previously → CRITICAL false positive as "anyone").
+        _write_sol(tmp_path, "IFace.sol", (
+            "interface IFace {\n"
+            "    function setPeer(uint32 eid, bytes32 peer) external;\n"
+            "}\n"
+        ))
+        hits = scan_config_surfaces(tmp_path)
+        assert hits == []
+
+    def test_grace_period_is_per_setter(self, tmp_path: Path) -> None:
+        # #968: a timelock on one setter must not mark the others as graced.
+        _write_sol(tmp_path, "Cfg.sol", (
+            "contract Cfg {\n"
+            "    function setPeer(uint32 e, bytes32 p) external onlyOwner {\n"
+            "        require(block.timestamp >= peerDelay);\n"  # graced
+            "        peers[e] = p;\n"
+            "    }\n"
+            "    function setSendLibrary(address l) external onlyOwner {\n"
+            "        sendLib = l;\n"                             # NOT graced
+            "    }\n"
+            "}\n"
+        ))
+        hits = {h.name: h for h in scan_config_surfaces(tmp_path)}
+        assert hits["setPeer"].hasGracePeriod is True
+        assert hits["setSendLibrary"].hasGracePeriod is False
+
     def test_hit_has_snippet(self, lz_repo: Path) -> None:
         hits = scan_config_surfaces(lz_repo)
         for h in hits:
