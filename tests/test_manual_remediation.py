@@ -32,6 +32,46 @@ def test_derive_statuses_acknowledged() -> None:
     from audit_core.models import RemediationReview
     statuses = derive_statuses(remediation, RemediationReview(), {})
     assert statuses[0].status == "acknowledged"
+    # #1220: an unreviewed / no-fix finding must NOT auto-accept.
+    assert statuses[0].verdict == ""
+
+
+def test_derive_statuses_poc_still_works_not_fixed() -> None:
+    # #1220: rootCauseAddressed but the re-run PoC still lands → not fixed.
+    remediation = {"fixes": [{
+        "findingId": "H-01", "status": "fix-identified",
+        "rootCauseAddressed": True, "pocResult": "exploit-still-works",
+    }]}
+    from audit_core.models import RemediationReview
+    statuses = derive_statuses(remediation, RemediationReview(), {})
+    assert statuses[0].status == "partial"
+    assert statuses[0].verdict == "reject"
+    assert "exploit-still-works" in statuses[0].note
+
+
+def test_derive_statuses_regression_fail_not_fixed() -> None:
+    # #1220: PoC neutralised but the regression suite fails → not fixed.
+    remediation = {"fixes": [{
+        "findingId": "H-01", "status": "fix-identified",
+        "rootCauseAddressed": True, "pocResult": "exploit-neutralised",
+        "regressionResult": "fail",
+    }]}
+    from audit_core.models import RemediationReview
+    statuses = derive_statuses(remediation, RemediationReview(), {})
+    assert statuses[0].status == "partial"
+    assert statuses[0].verdict == "reject"
+
+
+def test_derive_statuses_poc_neutralised_is_fixed() -> None:
+    remediation = {"fixes": [{
+        "findingId": "H-01", "status": "fix-identified",
+        "rootCauseAddressed": True, "pocResult": "exploit-neutralised",
+        "regressionResult": "pass",
+    }]}
+    from audit_core.models import RemediationReview
+    statuses = derive_statuses(remediation, RemediationReview(), {})
+    assert statuses[0].status == "fixed"
+    assert statuses[0].verdict == "accept"
 
 
 def test_derive_residual_risks_skips_fixed() -> None:
@@ -46,6 +86,19 @@ def test_derive_residual_risks_skips_fixed() -> None:
     residual = derive_residual_risks(statuses, findings)
     assert len(residual) == 1
     assert residual[0].findingId == "M-01"
+
+
+def test_residual_risk_owner_from_scope_engagement() -> None:
+    # #1234: residual-risk owner comes from the engagement client, not a
+    # (nonexistent) finding.owner field.
+    remediation = {"fixes": [{"findingId": "H-01", "status": "no-fix-found"}]}
+    result = run_manual_remediation(
+        Path("/tmp/repo"), remediation, {},
+        findings={"findings": [{"id": "H-01", "title": "bug", "severity": "High",
+                                "owner": "ignored-finding-owner"}]},
+        scope={"engagement": {"client": "AcmeProtocol"}},
+    )
+    assert result.residualRisks[0].owner == "AcmeProtocol"
 
 
 def test_fix_review_letter() -> None:
