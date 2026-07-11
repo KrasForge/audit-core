@@ -125,6 +125,25 @@ contract GoodValidatorModule is IValidator {
 }
 """
 
+# Bad module: fixed-slot state vars plus a role keccak (keccak256("ADMIN")). A
+# bare keccak is not ERC-7201 namespaced storage, so `unnamespaced-module-storage`
+# must still fire — the role hash must not be mistaken for a namespace. (#1069)
+ROLE_KECCAK_MODULE = """
+contract RoleKeccakModule is IValidator {
+    uint256 public counter;
+    mapping(address => bool) public enabled;
+    bytes32 constant ADMIN_ROLE = keccak256("ADMIN");
+
+    function onInstall(bytes calldata data) external {
+        enabled[msg.sender] = true;
+    }
+
+    function isModuleType(uint256 moduleTypeId) external pure returns (bool) {
+        return moduleTypeId == 1;
+    }
+}
+"""
+
 NOT_MODULAR = """
 contract Token {
     function transfer(address to, uint256 a) external { bal[to] += a; }
@@ -150,6 +169,12 @@ def test_validator_selector_bypass_flagged():
 
 def test_unnamespaced_module_storage_flagged():
     assert "unnamespaced-module-storage" in _shapes(BAD_MODULE)
+
+
+def test_role_keccak_module_not_namespaced():
+    # A bare keccak256("ADMIN") role hash must not be mistaken for ERC-7201
+    # namespaced storage; the fixed-slot collision must still fire. (#1069)
+    assert "unnamespaced-module-storage" in _shapes(ROLE_KECCAK_MODULE)
 
 
 def test_good_account_quiet():

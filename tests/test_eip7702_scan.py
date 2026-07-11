@@ -23,13 +23,45 @@ contract Delegate7702 {
 }
 """
 
-# Good: guarded init, namespaced storage, real caller check.
+# Good: guarded init, namespaced storage, real caller check. The initialiser is
+# gated by a real caller check (msg.sender == address(this)) — an OZ
+# `initializer` modifier alone is NOT enough, it only blocks re-init. (#1025)
 GOOD = """
 contract Delegate7702Safe {
     /// @dev delegation target with ERC-7201 namespaced storage
+    /// @custom:storage-location erc7201:my.delegate.storage
     bytes32 private constant SLOT = keccak256("erc7201:my.delegate.storage");
-    function initialize(address _owner) external initializer {}
+    function initialize(address _owner) external initializer {
+        require(msg.sender == address(this), "only self");
+    }
     function auth() external { require(msg.sender == owner); }
+}
+"""
+
+# Bad: `initialize` is guarded ONLY by the OZ `initializer` modifier, which
+# blocks a second init but not the first attacker call — front-runnable after a
+# 7702 delegation. Must still fire `unprotected-delegation-init`. (#1025)
+INITIALIZER_ONLY = """
+contract Delegate7702InitOnly {
+    address owner;
+    function initialize(address _owner) external initializer { owner = _owner; }
+    function delegateThing() external {}
+}
+"""
+
+# Bad: fixed-slot state vars plus a role keccak (keccak256("ADMIN")) — a bare
+# keccak is not ERC-7201 namespaced storage, so `redelegation-storage-collision`
+# must still fire. (#1069)
+ROLE_KECCAK = """
+contract Delegate7702Roles {
+    address owner;
+    uint256 balance;
+    bytes32 constant ADMIN_ROLE = keccak256("ADMIN");
+    function delegateThing() external {}
+    function initialize(address o) external {
+        require(msg.sender == address(this));
+        owner = o;
+    }
 }
 """
 
@@ -103,6 +135,18 @@ def test_redelegation_storage_collision_flagged():
 
 def test_good_delegate_quiet():
     assert _shapes(GOOD) == set()
+
+
+def test_initializer_only_init_flagged():
+    # OZ `initializer` alone is not a caller check — the first call is still
+    # front-runnable after delegation. (#1025)
+    assert "unprotected-delegation-init" in _shapes(INITIALIZER_ONLY)
+
+
+def test_role_keccak_not_namespaced_storage():
+    # A bare keccak256("ADMIN") role hash must not be mistaken for ERC-7201
+    # namespaced storage; the fixed-slot collision must still fire. (#1069)
+    assert "redelegation-storage-collision" in _shapes(ROLE_KECCAK)
 
 
 def test_clean_contract_quiet():
