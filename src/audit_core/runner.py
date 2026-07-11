@@ -16,16 +16,36 @@ def run(
     timeout: int = 600,
     env: dict | None = None,
 ) -> subprocess.CompletedProcess:
-    """Run a subprocess, capture output, never raise on non-zero exit."""
+    """Run a subprocess, capture output, never raise on non-zero exit or timeout.
+
+    On timeout the child is killed and a ``CompletedProcess`` with return code
+    124 (the conventional timeout code) and any partial output is returned rather
+    than propagating ``TimeoutExpired`` — so one hanging tool degrades gracefully
+    (callers see a non-zero run and can fall back) instead of aborting the whole
+    phase. (#1060)
+    """
     merged_env = {**os.environ, **(env or {})}
-    return subprocess.run(
-        cmd,
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        env=merged_env,
-    )
+    try:
+        return subprocess.run(
+            cmd,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=merged_env,
+        )
+    except subprocess.TimeoutExpired as exc:
+        def _text(v: object) -> str:
+            if v is None:
+                return ""
+            return v.decode("utf-8", "replace") if isinstance(v, bytes) else str(v)
+
+        stderr = _text(exc.stderr)
+        note = f"[runner] `{cmd[0] if cmd else ''}` timed out after {timeout}s"
+        return subprocess.CompletedProcess(
+            cmd, returncode=124, stdout=_text(exc.stdout),
+            stderr=(stderr + "\n" + note) if stderr else note,
+        )
 
 
 def save_raw(output_dir: Path | None, name: str, content: str | None) -> None:
