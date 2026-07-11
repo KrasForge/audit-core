@@ -38,7 +38,8 @@ _CRITICAL_KEYWORDS: list[tuple[str, str]] = [
     ("finalize", "bridge receive/finalize"),
     ("retry", "bridge receive/finalize"),
     ("oracle", "oracle-dependent mutation"),
-    ("getprice", "oracle-dependent mutation"),
+    # getprice/getPrice is a HIGH valuation function per doc 2.2 (see
+    # _HIGH_KEYWORDS), not CRITICAL — only price *mutations* are critical. (#997)
     ("updateprice", "oracle-dependent mutation"),
     ("fee", "fee minting/share issuance"),
     ("issueshare", "fee minting/share issuance"),
@@ -47,7 +48,8 @@ _CRITICAL_KEYWORDS: list[tuple[str, str]] = [
     ("rescue", "rescue/sweep/emergency"),
     ("sweep", "rescue/sweep/emergency"),
     ("emergency", "rescue/sweep/emergency"),
-    ("pause", "rescue/sweep/emergency"),
+    # bare pause/unpause is HIGH per doc 2.2 (see _HIGH_KEYWORDS); an
+    # emergency-pause still matches "emergency" above and stays critical. (#997)
     ("delegatecall", "arbitrary external calls"),
     ("rebalance", "rebalancer/strategy"),
     ("harvest", "rebalancer/strategy"),
@@ -170,20 +172,27 @@ def _build_review_queue(
             accessControl=ep.get("accessControl", ""),
         ))
 
-    # Untested paths get elevated priority
+    # Untested paths get elevated priority and an "untested" label. If the path
+    # is already queued as an entry point (the common case — a critical entry
+    # point that is also untested), elevate/relabel that entry instead of
+    # dropping the boost. (#998)
+    existing_by_name = {e.entryPoint: e for e in queue}
     for path in untested_paths:
-        if path in seen:
+        priority, _ = _classify_entry_point(path)
+        priority = max(1, priority - 1)  # boost
+        existing = existing_by_name.get(path)
+        if existing is not None:
+            existing.priority = min(existing.priority, priority)
+            existing.accessControl = "untested"
             continue
         seen.add(path)
-
-        priority, tier = _classify_entry_point(path)
-        # Boost untested critical paths
-        priority = max(1, priority - 1) if priority > 1 else 1
-        queue.append(ReviewQueueEntry(
+        entry = ReviewQueueEntry(
             priority=priority,
             entryPoint=path,
             accessControl="untested",
-        ))
+        )
+        queue.append(entry)
+        existing_by_name[path] = entry
 
     # Risk-cluster related entries
     for rc in risk_clusters:

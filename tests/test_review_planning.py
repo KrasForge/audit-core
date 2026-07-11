@@ -46,9 +46,17 @@ class TestClassifyEntryPoint:
         p, _ = _classify_entry_point("upgradeTo")
         assert p == 1
 
-    def test_pause_is_critical(self):
-        p, _ = _classify_entry_point("pause")
-        assert p == 1
+    def test_pause_is_high_not_critical(self):
+        # #997: bare pause/unpause is HIGH per doc 2.2, not CRITICAL.
+        assert _classify_entry_point("pause")[0] == 2
+        assert _classify_entry_point("unpause")[0] == 2
+        # An emergency-pause is still critical (matches "emergency").
+        assert _classify_entry_point("emergencyPause")[0] == 1
+
+    def test_getprice_is_high_not_critical(self):
+        # #997: getPrice valuation is HIGH; only price mutations are critical.
+        assert _classify_entry_point("getPrice")[0] == 2
+        assert _classify_entry_point("updatePrice")[0] == 1
 
     def test_sweep_is_critical(self):
         p, _ = _classify_entry_point("sweep")
@@ -178,6 +186,16 @@ class TestBuildReviewQueue:
         # getBalance normally is p3, boosted by -1 → p2
         assert result[0].priority == 2
         assert result[0].accessControl == "untested"
+
+    def test_untested_path_elevates_existing_entry(self):
+        # #998: an untested path that is also an entry point must elevate and
+        # relabel the existing entry rather than being skipped.
+        eps = [{"entryPoint": "deposit", "accessControl": "public"}]
+        result = _build_review_queue(eps, [], ["deposit"])
+        deposit = [e for e in result if e.entryPoint == "deposit"]
+        assert len(deposit) == 1  # not duplicated
+        assert deposit[0].accessControl == "untested"  # relabeled
+        assert deposit[0].priority == 1  # critical, stays at top
 
     def test_risk_cluster_entries(self):
         clusters = [{"relatedBoundaries": ["Protocol ↔ oracle"]}]
