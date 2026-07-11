@@ -401,6 +401,40 @@ contract Dex {
     assert surfaces[0].missingProtection == "slippage"
 
 
+def test_detect_mev_isvaluechanging_derived_from_value_flow(tmp_path: Path) -> None:
+    # Regression #1102: isValueChanging must be cross-referenced against
+    # value-flow transfer sites, not hardcoded True. Same unprotected swap(),
+    # three value_flow contexts.
+    _write(tmp_path / "src" / "Router.sol", """
+contract Router {
+    function swap(address tokenIn, address tokenOut, uint amount) external {
+        pool.doTrade(tokenIn, tokenOut, amount);
+    }
+}
+""")
+
+    # swap is listed as a value-flow transfer site → value-changing.
+    changing = detect_mev_surfaces(
+        tmp_path, value_flow={"transferSites": [{"function": "swap"}]})
+    assert changing and changing[0].isValueChanging is True
+
+    # value_flow has transfer sites but swap is absent → not value-changing.
+    not_changing = detect_mev_surfaces(
+        tmp_path, value_flow={"transferSites": [{"function": "harvest"}]})
+    assert not_changing and not_changing[0].isValueChanging is False
+
+    # MEV target lists ("swap (path)") are also honoured as value movement.
+    via_mev = detect_mev_surfaces(
+        tmp_path,
+        value_flow={"mevExposure": {"sandwichTargets": ["swap (src/Router.sol)"]}})
+    assert via_mev and via_mev[0].isValueChanging is True
+
+    # No value_flow context → sensible fallback to the detector intent (True),
+    # preserving backwards-compatible behaviour for callers that omit value_flow.
+    fallback = detect_mev_surfaces(tmp_path)
+    assert fallback and fallback[0].isValueChanging is True
+
+
 # ── 4B.4 coverage-gap aggregation ───────────────────────────────────────
 
 

@@ -404,12 +404,56 @@ _SLIPPAGE_RE = re.compile(
 )
 
 
+def _value_flow_functions(value_flow: dict | None) -> set[str]:
+    """Collect function names that appear in value-flow transfer sites.
+
+    A MEV surface is "value-changing" when its function shows up in the P1
+    value-flow scan's transfer/flow sites or MEV target lists — that is the
+    cross-reference the ``isValueChanging`` flag is documented to carry.
+
+    Names are normalised to lowercase bare identifiers: the MEV target lists
+    store ``"swap (contracts/Pool.sol)"`` and some sites use ``"Contract.func"``,
+    so the trailing path annotation and any dotted prefix are stripped before
+    matching against the function names surfaced by ``_MEV_FUNC_RE``.
+    """
+    if not isinstance(value_flow, dict):
+        return set()
+
+    funcs: set[str] = set()
+
+    def _add(name: object) -> None:
+        if not isinstance(name, str):
+            return
+        token = name.split("(", 1)[0].strip()      # drop " (path/File.sol)"
+        token = token.rsplit(".", 1)[-1].strip()   # drop "Contract." prefix
+        if token:
+            funcs.add(token.lower())
+
+    # Structured transfer/flow sites carry an explicit ``function`` field.
+    for key in ("transferSites", "flowAnalysis"):
+        for entry in value_flow.get(key) or []:
+            if isinstance(entry, dict):
+                _add(entry.get("function"))
+            else:
+                _add(entry)
+
+    # MEV target lists are function-level and directly relevant here.
+    mev = value_flow.get("mevExposure") or {}
+    if isinstance(mev, dict):
+        for key in ("sandwichTargets", "frontrunTargets", "backrunTargets"):
+            for entry in mev.get(key) or []:
+                _add(entry)
+
+    return funcs
+
+
 def detect_mev_surfaces(
     repo: Path,
     review_prep: dict | None = None,
     fingerprint: dict | None = None,
     environment: dict | None = None,
     scope: dict | None = None,
+    value_flow: dict | None = None,
 ) -> list[MevSurface]:
     """4B.3 — Find value-changing functions missing slippage/deadline.
 
@@ -420,6 +464,13 @@ def detect_mev_surfaces(
     if _resolve_is_soroban(fingerprint, environment, scope):
         _log("MEV surface detection skipped (Soroban — no mempool)")
         return []
+
+    # Cross-reference detected functions against value-flow transfer sites so
+    # ``isValueChanging`` reflects real value movement. When no value_flow is
+    # threaded through (or it carries no transfer sites) we cannot cross-
+    # reference, so fall back to the detector's intent — ``_MEV_FUNC_RE`` only
+    # matches inherently value-moving verbs — preserving the previous behaviour.
+    vf_funcs = _value_flow_functions(value_flow)
 
     dirs = _sol_dirs(repo)
     surfaces: list[MevSurface] = []
@@ -454,12 +505,16 @@ def detect_mev_surfaces(
             elif has_deadline:
                 missing = "slippage"
 
+            is_value_changing = (
+                func_name.lower() in vf_funcs if vf_funcs else True
+            )
+
             surfaces.append(MevSurface(
                 function=func_name,
                 file=rel,
                 line=i,
                 missingProtection=missing,
-                isValueChanging=True,
+                isValueChanging=is_value_changing,
             ))
 
     _log(f"found {len(surfaces)} MEV surfaces")
@@ -1498,7 +1553,7 @@ def run_semi_automated_review(
     # 4B.3
     ws.mevSurfaces = detect_mev_surfaces(
         repo, review_prep=review_prep, fingerprint=fingerprint,
-        environment=environment, scope=scope,
+        environment=environment, scope=scope, value_flow=value_flow,
     )
 
     # 4B.4
