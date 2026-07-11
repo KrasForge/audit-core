@@ -1541,13 +1541,49 @@ contract Vault {
         # Safe wrappers should not be flagged
         assert all(r.returnHandling != "discarded" for r in results)
 
-    def test_safe_erc20_import_suppresses_raw_transfer(self):
-        """When SafeERC20 is imported, raw transfer() is suppressed."""
+    def test_raw_transfer_flagged_despite_file_safe_erc20(self):
+        # #902: a raw token.transfer() that BYPASSES the SafeERC20 wrapper is the
+        # actual bug — importing/using SafeERC20 elsewhere in the file must not
+        # suppress it (the old file-wide has_safe_erc20 gate did).
         src = """
 import {SafeERC20} from "openzeppelin/token/ERC20/utils/SafeERC20.sol";
 contract Vault {
+    using SafeERC20 for IERC20;
+    function safeWithdraw(uint256 a) external { token.safeTransfer(msg.sender, a); }
+    function rawWithdraw(uint256 amount) external {
+        token.transfer(msg.sender, amount);
+    }
+}
+"""
+        results = _scan_return_value_assumptions(src, "src/Vault.sol")
+        discarded = [r for r in results if r.returnHandling == "discarded"]
+        assert len(discarded) == 1
+        assert discarded[0].line == 7  # the raw transfer, not the safeTransfer
+
+    def test_return_check_bound_to_call_not_nearby_require(self):
+        # #903: a genuinely-unchecked transfer followed by an *unrelated* require
+        # must still be flagged (proximity ≠ binding).
+        src = """
+contract Vault {
     function withdraw(uint256 amount) external {
         token.transfer(msg.sender, amount);
+        require(amount > 0, "zero");
+    }
+}
+"""
+        results = _scan_return_value_assumptions(src, "src/Vault.sol")
+        discarded = [r for r in results if r.returnHandling == "discarded"]
+        assert len(discarded) == 1
+
+    def test_return_check_inline_and_captured_not_flagged(self):
+        # #903: legitimately-bound checks (inline wrap, captured-then-asserted)
+        # must NOT be flagged.
+        src = """
+contract Vault {
+    function a(uint256 x) external { require(token.transfer(msg.sender, x)); }
+    function b(uint256 x) external {
+        bool ok = token.transfer(msg.sender, x);
+        require(ok, "transfer failed");
     }
 }
 """
@@ -1982,6 +2018,20 @@ contract Vault {
         assert entries[0].pausable.safe is True
         assert entries[0].pausable.pattern == "try-catch"
 
+    def test_pausable_when_not_paused_alone_not_safe(self):
+        # #906: the protocol's own whenNotPaused pause is unrelated to surviving
+        # a pausable *token's* failed transfer — only try/catch marks it safe.
+        src = """
+contract Vault {
+    function withdraw(uint256 amount) external whenNotPaused {
+        token.transfer(msg.sender, amount);
+    }
+}
+"""
+        entries = _scan_token_compatibility(src, "src/Vault.sol")
+        assert len(entries) == 1
+        assert entries[0].pausable.safe is False
+
     def test_blocklist_safe_with_check(self):
         src = """
 contract Vault {
@@ -2288,6 +2338,23 @@ contract Strategy {
 """
         entries = _scan_approval_exposure(src, "src/Strategy.sol")
         assert len(entries) == 0
+
+    def test_revocation_bound_to_spender_not_proximity(self):
+        # #904: an unrelated revocation of a DIFFERENT spender nearby must not
+        # mark this infinite approval as revocable (proximity ≠ spender identity).
+        src = """
+contract Strategy {
+    function setup() external {
+        assetA.approve(spenderX, type(uint256).max);
+        assetB.approve(spenderY, 0);
+    }
+}
+"""
+        entries = _scan_approval_exposure(src, "src/Strategy.sol")
+        infinite = [e for e in entries if e.spender == "spenderX"]
+        assert len(infinite) == 1
+        assert infinite[0].revocationExists is False
+        assert infinite[0].risk == "high"
 
     def test_multiple_approvals(self):
         src = """
