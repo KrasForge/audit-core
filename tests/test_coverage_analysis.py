@@ -173,6 +173,25 @@ class TestClassifyLowBranch:
     def test_empty_records(self):
         assert classify_low_branch([]) == []
 
+    def test_no_branch_data_not_flagged(self):
+        # #1057: a branchless / no-branch-data file (branch 0.0, hasBranch False)
+        # must not be flagged low-branch.
+        records = [{"file": "Lib.sol", "line": 100.0, "function": 100.0,
+                    "branch": 0.0, "statement": 100.0, "hasBranch": False}]
+        assert classify_low_branch(records) == []
+
+    def test_brf_zero_not_flagged(self):
+        # An LCOV brf=0 (no branches found) is also treated as no branch data.
+        records = [{"file": "Lib.sol", "line": 100.0, "function": 100.0,
+                    "branch": 0.0, "statement": 100.0, "brf": 0}]
+        assert classify_low_branch(records) == []
+
+    def test_real_low_branch_still_flagged(self):
+        # #1057: a file that genuinely HAS branches at low coverage still fires.
+        records = [{"file": "Pool.sol", "line": 90.0, "function": 90.0,
+                    "branch": 20.0, "statement": 90.0, "hasBranch": True}]
+        assert len(classify_low_branch(records)) == 1
+
 
 # ── happy-path-only ───────────────────────────────────────────────────────
 
@@ -202,6 +221,15 @@ class TestHappyPathOnly:
             {"file": "a.sol", "line": 80.0, "statement": 80.0, "branch": 40.0, "function": 80.0},
         ]
         # statement == 80 is not > 80, so not detected
+        assert identify_happy_path_only(records) == []
+
+    def test_branchless_fully_tested_not_happy_path(self):
+        # #1057: a fully-tested branchless file (branch 0.0, hasBranch False) is
+        # not "happy-path-only" — it has no branches to miss.
+        records = [
+            {"file": "Lib.sol", "line": 100.0, "statement": 100.0,
+             "branch": 0.0, "function": 100.0, "hasBranch": False},
+        ]
         assert identify_happy_path_only(records) == []
 
     def test_empty(self):
@@ -536,9 +564,23 @@ from audit_core.phases.p3_automated_triage.coverage_analysis import (
     parse_tarpaulin_json,
     run_cargo_mutants,
     run_cargo_tarpaulin,
+    run_forge_snapshot,
 )
 
 MOD = "audit_core.phases.p3_automated_triage.coverage_analysis"
+
+
+class TestRunForgeSnapshot:
+    @patch(f"{MOD}.run")
+    def test_passes_json_flag(self, mock_run, tmp_path: Path):
+        # #1059: forge snapshot must run with --json — the text table folds the
+        # `[PASS]` prefix into the test name.
+        mock_run.return_value = _completed(
+            stdout=json.dumps({"testFoo()": 12345}), rc=0)
+        result = run_forge_snapshot(tmp_path, output_dir=tmp_path)
+        cmd = mock_run.call_args[0][0]
+        assert "--json" in cmd
+        assert result["totalTests"] == 1
 
 
 def _write(path: Path, content: str) -> None:
@@ -764,6 +806,27 @@ class TestParseCargoMutantsJson:
         score = compute_mutation_score(mutants)
         assert score["overallScore"] == pytest.approx(66.67, abs=0.01)
         assert len(score["files"]) == 1
+
+    def test_string_scenario_does_not_crash(self):
+        # #1058: a bare-string scenario (the baseline) must not raise.
+        raw = json.dumps({"outcomes": [
+            {"scenario": "Baseline", "summary": "Success"},
+        ]})
+        assert _parse_cargo_mutants_json(raw) == []
+
+    def test_baseline_and_unviable_excluded_from_denominator(self):
+        # #1058: baseline + Unviable mutants are not testable — they must not sit
+        # in the denominator and deflate the score.
+        raw = json.dumps({"outcomes": [
+            {"scenario": "Baseline", "summary": "Success"},
+            {"scenario": {"mutant": {"source_file": "src/lib.rs", "line": 5, "genre": "X"}}, "summary": "Unviable"},
+            {"scenario": {"mutant": {"source_file": "src/lib.rs", "line": 1, "genre": "A"}}, "summary": "CaughtMutant"},
+            {"scenario": {"mutant": {"source_file": "src/lib.rs", "line": 2, "genre": "B"}}, "summary": "Missed"},
+        ]})
+        result = _parse_cargo_mutants_json(raw)
+        assert len(result) == 2  # only the caught + missed mutants
+        score = compute_mutation_score(result)
+        assert score["overallScore"] == pytest.approx(50.0, abs=0.01)
 
 
 # ── run_cargo_tarpaulin (mocked) ──────────────────────────────────────────
