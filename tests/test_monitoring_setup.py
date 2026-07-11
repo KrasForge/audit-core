@@ -66,7 +66,8 @@ def test_to_dict_matches_schema_keys(tmp_path):
     d = run_monitoring_setup(tmp_path).to_dict()
     assert set(d.keys()) == {
         "monitoringPlan", "incidentResponse", "continuousAudit",
-        "bugBounty", "invariantCoverage", "scaffolds", "status",
+        "bugBounty", "invariantCoverage", "scaffolds", "findingTraceability",
+        "status",
     }
     assert set(d["bugBounty"].keys()) >= {
         "platform", "scope", "payoutTiers", "triageSLA", "dedupSource",
@@ -115,3 +116,52 @@ def test_absent_report_findings_is_clean_noop(tmp_path):
         mon = run_monitoring_setup(tmp_path, **kwargs)
         assert [m for m in mon.monitoringPlan.monitors
                 if m.type == "known-finding"] == []
+
+
+def test_finding_traceability_loop_closes_to_real_monitor(tmp_path):
+    # #1286: p10 reads each report TraceLink.monitorRef (the invariant-description
+    # join key p8 emits) and resolves it through invariantCoverage to the live
+    # monitor id — closing the finding→PoC→invariant→monitor loop that was
+    # write-only (p8 wrote monitorRef; no p9/p10 code ever read it).
+    invariants = {"accounting": [{"description": "totalAssets == sum(balances)"}]}
+    report = {
+        "findings": [{"id": "H-01", "title": "drain", "severity": "high"}],
+        "traceability": [{
+            "findingId": "H-01",
+            "title": "drain",
+            "sourcePhase": "p4_manual_review",
+            "sourceId": "F-3",
+            "pocFile": "test/Exploit.t.sol",
+            "invariantViolated": "totalAssets == sum(balances)",
+            # p8's join key is the invariant description, not a monitor id.
+            "monitorRef": "totalAssets == sum(balances)",
+        }],
+    }
+    mon = run_monitoring_setup(tmp_path, invariants=invariants, report=report)
+
+    # The invariant is monitored, so coverage carries a real live monitor id.
+    cov = mon.invariantCoverage.entries[0]
+    assert cov.status == "monitored"
+    real_id = cov.monitorId
+    assert real_id and any(m.id == real_id for m in mon.monitoringPlan.monitors)
+
+    # Loop closed: the finding's link now points at the real monitor id (not the
+    # invariant description), and it survives serialisation for downstream readers.
+    assert len(mon.findingTraceability) == 1
+    link = mon.findingTraceability[0]
+    assert link.findingId == "H-01"
+    assert link.monitorRef == real_id
+    assert link.monitorRef != "totalAssets == sum(balances)"
+    assert link.pocFile == "test/Exploit.t.sol"  # rest of the lineage preserved
+    assert mon.to_dict()["findingTraceability"][0]["monitorRef"] == real_id
+
+
+def test_finding_traceability_degrades_without_live_monitor(tmp_path):
+    # #1286: a traced finding whose invariant has no live monitor (or no report at
+    # all) yields no closed link — no monitor id is fabricated for an unwatched
+    # finding. Here there are no invariants, so nothing can resolve.
+    report = {"traceability": [{
+        "findingId": "H-01", "invariantViolated": "x == y", "monitorRef": "x == y",
+    }]}
+    assert run_monitoring_setup(tmp_path, report=report).findingTraceability == []
+    assert run_monitoring_setup(tmp_path).findingTraceability == []
