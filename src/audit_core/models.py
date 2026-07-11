@@ -1817,6 +1817,8 @@ class InvariantEntry:
     description: str = ""
     category: str = ""
     related: list[str] = field(default_factory=list)
+    confidence: str = ""  # e.g. high | medium | low (LLM-derived); "" = deterministic
+    source: str = ""  # provenance, e.g. "llm"; "" = deterministic extraction
 
 
 @dataclass
