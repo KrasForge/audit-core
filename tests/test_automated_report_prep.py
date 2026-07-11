@@ -817,3 +817,40 @@ class TestRunReportPrepLLM:
         # All preFilled entries should have the description field
         for pf in d["preFilled"]:
             assert "description" in pf
+
+
+# ── #1279 degradation provenance (p5 → p8 report surfacing) ────────────────
+
+
+class TestReportDegradationLimitations:
+    def test_degraded_empty_dynamic_adds_limitation(self):
+        # A degraded, empty test-results.json surfaces a Coverage & Limitations
+        # note in the report meta instead of reading absence as a clean pass.
+        meta = generate_report_skeleton(
+            {}, {}, {"violations": [], "provenProperties": [], "degraded": True},
+        )
+        assert meta.coverageLimitations
+        assert "Dynamic analysis did not run" in meta.coverageLimitations[0]
+
+    def test_clean_empty_dynamic_no_limitation(self):
+        # Runners ran, found nothing → no limitation note (unchanged behaviour).
+        meta = generate_report_skeleton(
+            {}, {}, {"violations": [], "provenProperties": [], "degraded": False},
+        )
+        assert meta.coverageLimitations == []
+
+    def test_degraded_but_proven_present_no_limitation(self):
+        meta = generate_report_skeleton(
+            {}, {},
+            {"violations": [], "provenProperties": [{"property": "p"}],
+             "degraded": True},
+        )
+        assert meta.coverageLimitations == []
+
+    def test_limitation_reaches_report_prep_meta(self, tmp_path):
+        prep = run_automated_report_prep(
+            tmp_path, {"findings": []}, {}, {}, {},
+            {"violations": [], "provenProperties": [], "degraded": True},
+            {},
+        )
+        assert prep.meta.coverageLimitations

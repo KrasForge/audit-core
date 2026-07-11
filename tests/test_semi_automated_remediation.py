@@ -251,3 +251,28 @@ def test_run_serialisable(tmp_path: Path) -> None:
     rv = run_semi_automated_remediation(tmp_path, remediation)
     text = json.dumps(rv.to_dict(), indent=2)
     assert "reviews" in json.loads(text)
+
+
+# ── #1279 degradation provenance (p9B) ─────────────────────────────────────
+
+
+def test_degraded_when_remediation_missing_or_empty() -> None:
+    # Missing/empty remediation.json → no fixes to review → degraded (unknown),
+    # not a "clean review".
+    rv = run_semi_automated_remediation(Path("/tmp"), {})
+    assert rv.reviews == []
+    assert rv.degraded is True
+    rv2 = run_semi_automated_remediation(Path("/tmp"), {"fixes": []})
+    assert rv2.degraded is True
+
+
+def test_not_degraded_when_fixes_present(tmp_path: Path) -> None:
+    # A remediation with fixes produces a real review → NOT degraded, reads as
+    # before.
+    remediation = {"fixes": [
+        {"findingId": "H-01", "commitHash": "", "status": "no-fix-found"},
+    ]}
+    rv = run_semi_automated_remediation(tmp_path, remediation)
+    assert len(rv.reviews) == 1
+    assert rv.degraded is False
+    assert rv.to_dict()["degraded"] is False

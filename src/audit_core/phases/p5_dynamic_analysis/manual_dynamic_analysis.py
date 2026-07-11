@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from shutil import which
 
 from audit_core.models import (
     DynamicAnalysisResults,
@@ -34,6 +35,18 @@ from audit_core.phases.p5_dynamic_analysis.automated_test_prep import _forge_gas
 from audit_core.runner import log, save_raw
 
 PHASE = "5C"
+
+#: Test-runner binaries whose absence (with `--skip-tools` or an empty result)
+#: means an empty test-results.json is degraded, not a clean pass. (#1279)
+_TEST_RUNNERS = ("forge", "medusa", "echidna", "halmos")
+_SOROBAN_RUNNERS = ("cargo",)
+
+
+def _no_test_runner(is_soroban: bool) -> bool:
+    """True when none of the expected test-runner binaries are on PATH."""
+    runners = _SOROBAN_RUNNERS if is_soroban else _TEST_RUNNERS
+    return not any(which(r) for r in runners)
+
 
 # Valid method values (from doc schema)
 _VALID_METHODS = frozenset({
@@ -758,6 +771,7 @@ def run_manual_dynamic_analysis(
     scan_dirs: list[Path] | None = None,
     environment: dict | None = None,
     scope: dict | None = None,
+    skip_tools: bool = False,
 ) -> DynamicAnalysisResults:
     """Phase 5C — collect results from auditor-driven testing lanes.
 
@@ -828,6 +842,22 @@ def run_manual_dynamic_analysis(
             f"Violations: {len(all_violations)}. Proven: {len(all_proven)}."
         ),
     )
+
+    # ── Degradation provenance (#1279) ───────────────────────────────
+    # Mark the artefact degraded when the test runners could not have produced
+    # a result — `--skip-tools`, or no runner binary present — AND nothing was
+    # collected. This lets p6/p8 treat the empty violations/provenProperties set
+    # as "unknown", not "nothing violated / nothing proven". A real run that
+    # collected results, or an environment with runners present, is not flagged.
+    collected_anything = bool(all_runs or all_violations or all_proven)
+    result.degraded = (
+        (skip_tools or _no_test_runner(is_soroban)) and not collected_anything
+    )
+    if result.degraded:
+        result.notes += (
+            " Test runners did not execute (skipped/absent) — empty results are "
+            "unknown, not a clean pass."
+        )
 
     # ── Feedback: update findings.json ──────────────────────────────
     if findings is not None and all_violations:

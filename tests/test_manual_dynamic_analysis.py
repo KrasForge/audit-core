@@ -1001,3 +1001,51 @@ class TestWorkspaceConsumedByOrchestrator:
         )
         # medusa campaign (no scanned run) is still carried forward.
         assert any(r.tool == "medusa" for r in result.testRuns)
+
+
+# ── #1279 degradation provenance (p5 producer) ─────────────────────────────
+
+import audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis as _mda
+
+
+class TestDegradationProvenance:
+    def test_skip_tools_empty_is_degraded(self, tmp_path, monkeypatch):
+        # `--skip-tools` with nothing collected → degraded (unknown), even if a
+        # runner happens to be on PATH.
+        monkeypatch.setattr(_mda, "which", lambda _t: "/usr/bin/forge")
+        result = run_manual_dynamic_analysis(
+            tmp_path, {}, output_dir=tmp_path / "out", skip_tools=True,
+        )
+        assert result.violations == []
+        assert result.degraded is True
+
+    def test_no_runner_present_empty_is_degraded(self, tmp_path, monkeypatch):
+        # No test-runner binary on PATH and nothing collected → degraded.
+        monkeypatch.setattr(_mda, "which", lambda _t: None)
+        result = run_manual_dynamic_analysis(
+            tmp_path, {}, output_dir=tmp_path / "out",
+        )
+        assert result.degraded is True
+
+    def test_runner_present_empty_reads_clean(self, tmp_path, monkeypatch):
+        # A runner IS present and the run simply found nothing → clean, NOT
+        # degraded — an empty result reads exactly as before.
+        monkeypatch.setattr(_mda, "which", lambda _t: "/usr/bin/forge")
+        result = run_manual_dynamic_analysis(
+            tmp_path, {}, output_dir=tmp_path / "out",
+        )
+        assert result.degraded is False
+
+    def test_collected_results_never_degraded(self, tmp_path, monkeypatch):
+        # If real results were collected, degraded is False regardless of PATH /
+        # skip_tools — absence-based degradation cannot apply.
+        monkeypatch.setattr(_mda, "which", lambda _t: None)
+        scan_dir = tmp_path / "results"
+        scan_dir.mkdir()
+        (scan_dir / "echidna-output.json").write_text(ECHIDNA_JSON)
+        result = run_manual_dynamic_analysis(
+            tmp_path, {}, output_dir=tmp_path / "out",
+            scan_dirs=[scan_dir], skip_tools=True,
+        )
+        assert result.violations
+        assert result.degraded is False

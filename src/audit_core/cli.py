@@ -3691,6 +3691,7 @@ def _cmd_test_results(args: argparse.Namespace) -> None:
         scan_dirs=scan_dirs or None,
         environment=env or None,
         scope=scope or None,
+        skip_tools=getattr(args, "skip_tools", False),
     )
 
     tr_path = p5_dir / "test-results.json"

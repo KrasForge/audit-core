@@ -32,5 +32,6 @@
   "notes": "",
   "mutationSummary": null,
   "gasDosSummary": null,
-  "forkSummary": null
+  "forkSummary": null,
+  "degraded": false
 }

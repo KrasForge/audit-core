@@ -335,7 +335,7 @@ def test_fold_into_test_results_absent_is_noop():
     assert mt.fold_into_test_results(None, {}) == {
         "testRuns": [], "violations": [], "provenProperties": [],
         "notes": "", "mutationSummary": None, "gasDosSummary": None,
-        "forkSummary": None,
+        "forkSummary": None, "degraded": False,
     }
     existing = {"testRuns": [{"tool": "x"}], "mutationSummary": None}
     assert mt.fold_into_test_results(existing, {}) == existing

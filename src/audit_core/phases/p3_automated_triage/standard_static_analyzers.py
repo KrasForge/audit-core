@@ -2308,6 +2308,8 @@ def run_standard_static_analyzers(
             reentrancyLockScope=reentrancy_lock_scope,
             sorobanAuthScope=soroban_auth_scope,
             notes=notes,
+            # No scanner ran → an empty finding set is "unknown", not clean. (#1279)
+            degraded=True,
         )
 
     if is_soroban:
@@ -2416,6 +2418,10 @@ def run_standard_static_analyzers(
         reentrancyLockScope=reentrancy_lock_scope,
         sorobanAuthScope=soroban_auth_scope,
         notes=notes,
+        # Degraded when not a single scanner executed successfully — no runs at
+        # all, or every run errored out (#1027 status). A clean run (a scanner
+        # ran and simply found nothing) keeps degraded=False. (#1279)
+        degraded=not any(r.status != "error" for r in runs),
     )
 
     # ── save summary ────────────────────────────────────────────────────
