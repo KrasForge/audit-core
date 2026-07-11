@@ -39,8 +39,10 @@ _NONCE_CONSUME_RE = re.compile(
     r"_authorizationStates|authorizationState|_markAuthorizationAsUsed"
     r"|usedAuthorizations|_authStates|_useCheckedNonce|nonces\s*\[")
 
-# The validity window being enforced (a check always uses block.timestamp).
-_VALIDITY_RE = re.compile(r"block\.timestamp")
+# The validity window being enforced. A check uses block.timestamp, or the
+# `now` alias — canonical USDC (FiatTokenV2, solc 0.6) uses `now`, so matching
+# only block.timestamp raised a false missing-validity-window on it. (#1076)
+_VALIDITY_RE = re.compile(r"block\.timestamp|\bnow\b")
 
 # A real try/catch around the relay. A substring test for "try" also matched
 # entryPoint / registry / retry / country, suppressing the detector in AA-adjacent

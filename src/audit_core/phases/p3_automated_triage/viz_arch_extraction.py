@@ -474,7 +474,6 @@ def run_viz_arch_extraction(
         f"CFGs: {len(cfgs)} total ({len(cfgs) - prev_cfg} new)",
         f"DFGs: {len(dfgs)} total ({len(dfgs) - prev_dfg} new)",
         f"Sequence diagrams: {len(sequence_diagrams)} (carried forward)",
-        f"CFGs: {len(cfgs)} total ({len(cfgs) - prev_cfg} new)",
         "",
     ]
     sections: list[tuple[str, list]] = [

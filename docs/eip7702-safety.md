@@ -19,6 +19,10 @@ contain the classic EOA-detection idioms, folds findings into triage.
   (non-namespaced) storage slots. Re-delegating the EOA to a different
   implementation reuses the same slots, so leftover state collides — ERC-7201
   namespaced storage avoids this.
+- `erc7914-standing-native-allowance`: a `transferFromNative` (ERC-7914) that
+  pulls native ETH from a 7702-delegated EOA without decrementing a per-spender
+  native allowance. A standing / unbounded allowance lets the spender drain the
+  account's entire ETH balance across calls; decrement and bound the allowance.
 
 ## Why it matters
 
@@ -44,8 +48,8 @@ use slot 0 corrupt each other across a re-delegation.
 ## Output
 
 `StaticAnalysisFinding`s tagged `eip7702`, appended as an `eip7702-scan` run.
-`unprotected-delegation-init` is high severity; the EOA-check and storage-collision
-findings medium.
+`unprotected-delegation-init` and `erc7914-standing-native-allowance` are high
+severity; the EOA-check and storage-collision findings medium.
 
 ## Limitations
 
