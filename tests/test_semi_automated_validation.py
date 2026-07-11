@@ -240,6 +240,51 @@ class TestCheckPocCompilation:
         results = check_poc_compilation([], tmp_path, skip_tools=True)
         assert results == []
 
+    def test_forge_build_targets_scaffold_not_repo(self, tmp_path, monkeypatch):
+        """#1147 lock-in: forge build must target each candidate's scaffold
+        (via --contracts), not compile the whole repo. Otherwise every
+        candidate gets the same meaningless whole-repo result."""
+        import audit_core.phases.p6_exploit_development.semi_automated_validation as mod
+
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        scaffold_dir = tmp_path / "poc-scaffolds"
+        scaffold_dir.mkdir()
+        s1 = scaffold_dir / "Exploit_C_1.t.sol"
+        s1.write_text("// c1")
+        s2 = scaffold_dir / "Exploit_C_2.t.sol"
+        s2.write_text("// c2")
+
+        calls: list[list[str]] = []
+
+        class _Proc:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        def _fake_run(cmd, cwd, timeout=600, env=None):
+            calls.append(list(cmd))
+            return _Proc()
+
+        monkeypatch.setattr(mod, "which", lambda name: True)
+        monkeypatch.setattr(mod, "run", _fake_run)
+
+        candidates = [
+            _cand(id="C-1", scaffold=str(s1)),
+            _cand(id="C-2", scaffold=str(s2)),
+        ]
+        results = check_poc_compilation(candidates, repo, skip_tools=False)
+
+        assert len(calls) == 2
+        # Each invocation must point --contracts at its own scaffold file,
+        # so the compile reflects the harness — not the whole repo.
+        assert "--contracts" in calls[0]
+        assert str(s1) in calls[0]
+        assert str(s2) in calls[1]
+        # Per-file attribution: the two builds target different scaffolds.
+        assert calls[0] != calls[1]
+        assert all(r.compiled for r in results)
+
 
 # ── Incentive Pre-Screen ─────────────────────────────────────────────────
 
