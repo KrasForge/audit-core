@@ -94,6 +94,39 @@ def test_bounty_scope_dedupes_report_files(tmp_path):
     assert "src/Safe.sol" in result.bugBounty.scope
 
 
+def test_submissions_triaged_seeded_from_report_findings(tmp_path):
+    # #1252: the bounty triage log is pre-seeded with the known-issue dedup
+    # baseline from report.json findings instead of staying silently empty.
+    monitoring = _plan(tmp_path)
+    report = {"findings": [
+        {"id": "H-02", "title": "share-price inflation on first deposit"},
+        {"id": "M-05", "title": "rounding in fee math"},
+    ]}
+    result = run_manual_monitoring(tmp_path, monitoring, report=report)
+    log = result.bugBounty.submissionsTriaged
+    assert len(log) == 2
+    assert any(e.startswith("H-02") for e in log)
+    assert all("known-reported" in e for e in log)
+
+
+def test_submissions_triaged_empty_without_findings(tmp_path):
+    # No findings → nothing to pre-seed; the log stays empty, not fabricated.
+    result = run_manual_monitoring(
+        tmp_path, _plan(tmp_path), report={"findings": []},
+    )
+    assert result.bugBounty.submissionsTriaged == []
+
+
+def test_submissions_triaged_preserves_operator_log(tmp_path):
+    # An already-populated log (operator-entered) is not overwritten by the seed.
+    monitoring = _plan(tmp_path)
+    monitoring["bugBounty"]["submissionsTriaged"] = ["SUB-1 — new (paid critical)"]
+    result = run_manual_monitoring(
+        tmp_path, monitoring, report={"findings": [{"id": "H-01"}]},
+    )
+    assert result.bugBounty.submissionsTriaged == ["SUB-1 — new (paid critical)"]
+
+
 def test_schema_keys_include_scaffolds(tmp_path):
     result = run_manual_monitoring(tmp_path, _plan(tmp_path))
     assert "scaffolds" in result.to_dict()

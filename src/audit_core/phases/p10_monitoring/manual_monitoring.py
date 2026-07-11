@@ -163,6 +163,35 @@ def _report_finding_files(report: dict) -> set[str]:
     return files
 
 
+def _seed_triage_log(report: dict) -> list[str]:
+    """Pre-seed the bounty triage log with the known-issue dedup baseline.
+
+    Every finding already in ``report.json`` is a known issue the program must
+    not pay out again as new (doc 10.4.4). Logging each up front as
+    ``known-reported`` gives the bounty program a populated dedup ledger at
+    stand-up instead of a silently-empty ``submissionsTriaged``, so the
+    documented triage-log deliverable actually exists.
+
+    Scope: this seeds the *baseline* from the audit report — the one dedup
+    source threaded into 10C. Live matching of incoming submissions and the
+    richer ``already-fixed`` outcome (which needs ``remediation.json``, not
+    passed here) are the bounty-dedup machinery tracked in #1235. (#1252)
+    """
+    log: list[str] = []
+    seen: set[str] = set()
+    for f in report.get("findings") or []:
+        if not isinstance(f, dict):
+            continue
+        fid = str(f.get("id") or f.get("title") or "").strip()
+        if not fid or fid in seen:
+            continue
+        seen.add(fid)
+        title = str(f.get("title") or "").strip()
+        label = f"{fid}: {title}" if title and title != fid else fid
+        log.append(f"{label} — known-reported (audit finding; dedup baseline)")
+    return log
+
+
 # ── orchestrator ───────────────────────────────────────────────────────
 
 
@@ -245,6 +274,11 @@ def run_manual_monitoring(
     bb = mon.bugBounty
     report_files = _report_finding_files(report)
     bb.scope = [c for c in bb.scope if c.split(":")[0] not in report_files]
+    # Seed the triaged-submission log with the known-issue dedup baseline from
+    # report.json so the documented deliverable isn't a silently-empty list. An
+    # operator-supplied log (already populated) is preserved. (#1252)
+    if not bb.submissionsTriaged:
+        bb.submissionsTriaged = _seed_triage_log(report)
     if bb.payoutTiers == PayoutTiers():
         bb.payoutTiers = PayoutTiers(
             critical="$100k+", high="$25k–$100k",
