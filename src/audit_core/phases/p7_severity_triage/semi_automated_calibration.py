@@ -17,7 +17,7 @@ import json
 import re
 from pathlib import Path
 
-from audit_core.exploit_chaining import are_complementary, rich_tokens
+from audit_core.exploit_chaining import are_complementary, rich_tokens, severity_rank
 from audit_core.models import (
     ChainDetection,
     ConditionAnnotation,
@@ -36,15 +36,23 @@ def _log(msg: str) -> None:
 
 # ── 7B.1  Severity Suggestion ───────────────────────────────────────────
 
+# Severity *rank ordering* is owned by ``audit_core.exploit_chaining`` — the
+# single source of truth shared with phase 6.7, whose docstring promises the two
+# phases "can never drift". 7B emits severities in title case ("Critical" …
+# "Informational"); rather than hardcode a parallel rank table that could drift
+# from the canonical ladder (#1174), we derive both the label→rank and
+# rank→label maps from ``severity_rank`` so any change to the canonical ordering
+# flows straight through. (The chained-severity escalation policy below is still
+# 7B's own — it only reads its ranks from here.)
+_TITLE_SEVERITIES: tuple[str, ...] = (
+    "Informational", "Low", "Medium", "High", "Critical",
+)
 _SEVERITY_RANK: dict[str, int] = {
-    "Critical": 4,
-    "High": 3,
-    "Medium": 2,
-    "Low": 1,
-    "Informational": 0,
+    label: severity_rank(label) for label in _TITLE_SEVERITIES
 }
-
-_RANK_TO_SEVERITY: dict[int, str] = {v: k for k, v in _SEVERITY_RANK.items()}
+_RANK_TO_SEVERITY: dict[int, str] = {
+    rank: label for label, rank in _SEVERITY_RANK.items()
+}
 
 
 def _clamp_severity(sev: str, *, floor: int = 0, ceiling: int = 4) -> str:
@@ -84,11 +92,13 @@ def suggest_severity(
 
 # ── 7B.2  Chain Detection ───────────────────────────────────────────────
 
-# Both the capability→impact pair table (``are_complementary``) AND the
-# code-token extraction (``rich_tokens``) are shared with phase 6.7 via
-# ``audit_core.exploit_chaining``, so the two phases can never disagree on what
-# "chains" — same fields, same STOPWORDS/numeric filter. The chained-severity
-# math below is this phase's own, calibrated and tested independently.
+# The capability→impact pair table (``are_complementary``), the code-token
+# extraction (``rich_tokens``) AND the severity rank ladder (``_SEVERITY_RANK``,
+# derived from the canonical ``severity_rank`` above) are all shared with phase
+# 6.7 via ``audit_core.exploit_chaining``, so the two phases can never disagree
+# on what "chains" or on how severities order (#1174). The chained-severity
+# *escalation policy* below is this phase's own, calibrated and tested
+# independently — but it reads its ranks from the canonical ladder, not a copy.
 
 
 def _extract_code_tokens(finding: dict) -> set[str]:
