@@ -1839,7 +1839,13 @@ class Invariants:
 @dataclass
 class StaticAnalysisFinding:
     detector: str = ""
+    # Canonical severity — one of Critical/High/Medium/Low/Informational (or ""
+    # when the tool emitted none). Every runner routes its native label through
+    # ``_normalize_severity`` so findings are comparable across tools. (#1030)
     severity: str = ""
+    # The tool's original, un-normalized severity label (e.g. semgrep "ERROR",
+    # wake "Warning", solhint "error"), retained for traceability. (#1030)
+    rawSeverity: str = ""
     file: str = ""
     line: int = 0
     description: str = ""
