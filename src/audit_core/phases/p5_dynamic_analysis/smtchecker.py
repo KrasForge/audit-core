@@ -229,6 +229,33 @@ def parse_smtchecker_output(text_or_json: str | dict) -> dict:
     return {"findings": findings}
 
 
+def _has_solc_error(text_or_json: str | dict) -> bool:
+    """Whether solc emitted a compile *error* (as opposed to SMTChecker warnings).
+
+    SMTChecker only reasons about code that actually compiled. If solc errored —
+    e.g. an unresolved ``import "@openzeppelin/…"`` because ``build_standard_json``
+    ships no remappings — the checker never ran, so an empty findings list is not
+    evidence of proof and must not be read as "everything proven". (#1118)
+    """
+    data: dict | None = None
+    if isinstance(text_or_json, dict):
+        data = text_or_json
+    elif isinstance(text_or_json, str):
+        try:
+            loaded = json.loads(text_or_json)
+            if isinstance(loaded, dict):
+                data = loaded
+        except (json.JSONDecodeError, ValueError):
+            data = None
+    if data is not None and isinstance(data.get("errors"), list):
+        return any(
+            isinstance(e, dict) and str(e.get("severity") or "").lower() == "error"
+            for e in data["errors"]
+        )
+    text = text_or_json if isinstance(text_or_json, str) else ""
+    return bool(re.search(r"^Error:", text, re.MULTILINE))
+
+
 def proven_targets(requested: list[str], findings: list[dict]) -> list[str]:
     """Requested safety targets that produced no SMTChecker warning.
 
@@ -392,8 +419,17 @@ def run_smtchecker(
         return result
 
     result["available"] = True
+    stdout_or_out = proc.stdout or out
+    # A compile error means SMTChecker never analysed the contract, so an empty
+    # findings list is not proof — bail instead of reporting every target proven.
+    if _has_solc_error(stdout_or_out):
+        result["skippedReason"] = (
+            "solc reported a compile error (SMTChecker did not run — likely "
+            "missing remappings/dependencies); no properties proven"
+        )
+        return result
     result["ran"] = True
-    parsed = parse_smtchecker_output(proc.stdout or out)
+    parsed = parse_smtchecker_output(stdout_or_out)
     findings = parsed["findings"]
     proven = proven_targets(targets, findings)
     result["findings"] = findings

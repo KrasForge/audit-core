@@ -199,6 +199,29 @@ class TestRun:
         assert all(p["engine"] == "bmc" for p in res["provenProperties"])
         assert res["testRuns"][0]["result"] == "pass"
 
+    def test_compile_error_not_reported_proven(self, tmp_path, monkeypatch):
+        # #1118: a solc *compile* error (e.g. unresolved import for lack of
+        # remappings) means SMTChecker never ran — it must not be read as
+        # "every target proven".
+        err_json = json.dumps({"errors": [
+            {"severity": "error", "errorCode": "6275",
+             "message": 'Source "@openzeppelin/contracts/token/ERC20.sol" not found',
+             "formattedMessage": "Error: Source not found."},
+        ]})
+
+        class _Proc:
+            returncode = 1
+            stdout = err_json
+            stderr = ""
+
+        monkeypatch.setattr(smt.shutil, "which", lambda name: "/usr/bin/solc")
+        monkeypatch.setattr(smt, "_run_solc", lambda *a, **k: _Proc())
+        res = smt.run_smtchecker(_repo(tmp_path))
+        assert res["ran"] is False
+        assert res["provenProperties"] == []
+        assert res["ok"] is False
+        assert "compile error" in res["skippedReason"]
+
     def test_standard_json_carries_all_sources(self, tmp_path):
         sj = smt.build_standard_json(
             [("src/A.sol", "contract A {}"), ("src/B.sol", "contract B {}")],
