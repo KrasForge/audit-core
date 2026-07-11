@@ -162,7 +162,12 @@ def compose_executive_summary(
     )
 
     # ── System overview from fingerprint + threat model ──
-    arch = fingerprint.get("architecture") or fingerprint.get("category") or ""
+    # Fingerprint has no `architecture` field; the architecture description
+    # lives in `category` (coarse label) + `compositionModel` (richer text).
+    arch = ", ".join(p for p in (
+        (fingerprint.get("category") or "").strip(),
+        (fingerprint.get("compositionModel") or "").strip(),
+    ) if p)
     trust = ""
     boundaries = threat_model.get("trustBoundaries") or []
     if boundaries:
