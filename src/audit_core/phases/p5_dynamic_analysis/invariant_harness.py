@@ -399,6 +399,23 @@ def _primary_contract(source_text: str, fallback: str) -> str:
     return m.group(1) if m else fallback
 
 
+_CHECKABLE_OP_RE = re.compile(r"==|!=|<=|>=|<|>|&&|\|\|")
+
+
+def _looks_checkable(text: str) -> bool:
+    """True when *text* is a Solidity boolean expression the suite can assert.
+
+    Requires a comparison/logical operator and a reference to the deployed
+    ``target`` instance, so the promoted assertion is evaluable in the generated
+    ``Invariants`` scope — the same shape the library invariants emit and the
+    only shape known to compile there. Free-form prose ("Only admin can
+    upgrade") references no in-scope symbol and stays a reviewer stub rather than
+    emitting an assertion that would not compile.
+    """
+    e = text.strip()
+    return bool(_CHECKABLE_OP_RE.search(e)) and re.search(r"\btarget\b", e) is not None
+
+
 def invariants_from_artefacts(data: dict) -> list[Invariant]:
     """Map an invariants.json artefact to :class:`Invariant` objects."""
     invs: list[Invariant] = []
@@ -414,6 +431,13 @@ def invariants_from_artefacts(data: dict) -> list[Invariant]:
                         or entry.get("check") or "")
                 desc = (entry.get("description") or entry.get("property")
                         or entry.get("statement") or "")
+                # p2's InvariantEntry has no expression/solidity/check field: the
+                # invariant text lives in `description`. When that description is
+                # already a checkable Solidity expression over `target`, assert
+                # it directly instead of shipping a non-asserting `// TODO` stub
+                # that can never fail (false formal-verification signal). (#1254)
+                if not str(expr).strip() and _looks_checkable(str(desc)):
+                    expr = desc
                 invs.append(Invariant(str(ident), str(expr), str(desc)))
     return invs
 
