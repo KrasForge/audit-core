@@ -70,12 +70,20 @@ def _boundaries_from_actors(actors: dict) -> list[TrustBoundary]:
 
     # Boundaries implied by actor types
     for actor in actors.get("actors", []):
-        name = (actor.get("name") or "").lower().replace(" ", "_")
+        # Normalise away separators so "Proxy Admin" / "proxy_admin" /
+        # "ProxyAdmin" all compare equal, and match the most-specific
+        # (longest) template first so "ProxyAdmin" maps to the proxy boundary
+        # rather than the generic "admin" one. (#1005)
+        name_norm = (actor.get("name") or "").lower().replace(" ", "").replace("_", "")
         trust = (actor.get("trustLevel") or "").lower()
         actor_name = actor.get("name", "")
 
-        for key, (boundary_name, crossing_data) in _ACTOR_BOUNDARY_TEMPLATES.items():
-            if key in name:
+        for key, (boundary_name, crossing_data) in sorted(
+            _ACTOR_BOUNDARY_TEMPLATES.items(),
+            key=lambda kv: len(kv[0].replace("_", "")),
+            reverse=True,
+        ):
+            if key.replace("_", "") in name_norm:
                 risk = "high" if actor.get("instant") else "medium"
                 if trust in ("untrusted", "external"):
                     risk = "high"
@@ -136,21 +144,21 @@ def _boundaries_from_fingerprint(fingerprint: dict) -> list[TrustBoundary]:
             ))
         if "777" in erc_lower or "1363" in erc_lower:
             results.append(TrustBoundary(
-                name="Protocol ↔ token callback",
+                name=f"Protocol ↔ {erc} token callback",
                 crossingData=f"{erc} token callbacks cross trust boundary",
                 assumptions=["Reentrancy guards protect callback paths"],
                 riskLevel="high",
             ))
         if "721" in erc_lower:
             results.append(TrustBoundary(
-                name="Protocol ↔ token callback",
+                name=f"Protocol ↔ {erc} token callback",
                 crossingData=f"{erc} onERC721Received callback crosses trust boundary (_safeMint, safeTransferFrom)",
                 assumptions=["Reentrancy guards protect callback paths"],
                 riskLevel="high",
             ))
         if "1155" in erc_lower:
             results.append(TrustBoundary(
-                name="Protocol ↔ token callback",
+                name=f"Protocol ↔ {erc} token callback",
                 crossingData=f"{erc} onERC1155Received callback crosses trust boundary (safeTransferFrom, safeBatchTransferFrom)",
                 assumptions=["Reentrancy guards protect callback paths"],
                 riskLevel="high",
