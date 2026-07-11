@@ -45,6 +45,25 @@ def test_value_flow_marker_activates(tmp_path):
     assert "reward-gaming" in _ids(r)
 
 
+def test_fee_only_in_value_flow_keys_does_not_activate_reward_gaming(tmp_path):
+    # feeExtractionPoints / feeRates are field NAMES present in every
+    # value-flow.json; matching the "fee" marker against the dumped keys fired
+    # a spurious reward-gaming candidate on every run. (#1141)
+    r = run_incentive_simulation(
+        tmp_path,
+        fingerprint={"category": "nft-marketplace"},  # neutral, no reward-gaming
+        value_flow={"feeExtractionPoints": ["contract-a"], "feeRates": {"tier1": 30}},
+    )
+    assert "reward-gaming" not in _ids(r)
+
+
+def test_value_flow_marker_matches_scalar_number_values(tmp_path):
+    # Numeric leaves still contribute, but keys never do.
+    r = run_incentive_simulation(
+        tmp_path, value_flow={"routes": ["gauge"]})
+    assert "reward-gaming" in _ids(r)
+
+
 def test_no_inputs_is_planned_and_empty(tmp_path):
     r = run_incentive_simulation(tmp_path)
     assert r["status"] == "planned"
@@ -182,6 +201,23 @@ def test_strategy_reports_params_actors_and_assumption(tmp_path):
     assert s["actors"] == 3
     assert "backingRatio" in s["parameters"]
     assert s["assumption"]
+
+
+def test_actor_count_derived_from_actors_json(tmp_path):
+    # actors.json (a documented 5D input) drives the N-actor bank-run count,
+    # not the hardcoded default of 3. (#1140)
+    actors = {"actors": [{"name": n} for n in ("a", "b", "c", "d", "e")]}
+    r = run_incentive_simulation(tmp_path, fingerprint=LENDING_FP, actors=actors)
+    s = next(x for x in r["strategies"] if x["id"] == "first-mover-exit")
+    assert s["actors"] == 5
+
+
+def test_params_nactors_still_overrides_actors_json(tmp_path):
+    # explicit --params keeps precedence over the actors.json-derived count.
+    actors = {"actors": [{"name": n} for n in ("a", "b", "c", "d", "e")]}
+    r = run_incentive_simulation(
+        tmp_path, fingerprint=LENDING_FP, actors=actors, params={"nActors": 1})
+    assert "first-mover-exit" not in _ids(r)  # single actor → no bank run
 
 
 def test_params_override_flows_through_cli(tmp_path, monkeypatch):
