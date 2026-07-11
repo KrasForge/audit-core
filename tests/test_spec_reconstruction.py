@@ -147,6 +147,16 @@ class TestDetectSpecDrift:
         # No upgrade/admin drift finding
         assert not any("upgrade" in f.expected.lower() and f.severity == "high" for f in result)
 
+    def test_upgrade_with_owner_actor_no_drift(self):
+        # #996: an Ownable+UUPS protocol whose upgrade actor is "Owner" must
+        # not get a false HIGH "no upgrade admin" finding.
+        fp = {"upgradeModel": "UUPS"}
+        actors = {"actors": [{"name": "Owner", "powers": ["upgradeTo"]}]}
+        result = _detect_spec_drift({}, fp, actors, {})
+        assert not any(
+            "upgrade" in f.expected.lower() and f.severity == "high" for f in result
+        )
+
     def test_fee_without_fee_actor(self):
         vf = {"feeExtractionPoints": ["collectFee()"]}
         actors = {"actors": [{"name": "owner", "powers": ["pause"]}]}
@@ -629,6 +639,26 @@ class TestExtractInvariantsLLM:
         )
         assert len(result.accounting) == 1
         assert result.accounting[0].id == "acc-new"
+
+    @mock_patch("audit_core.llm.complete_json", return_value={
+        "accounting": [
+            {"description": "totalAssets >= totalDebt"},
+            {"description": "sum(balanceOf) == totalSupply"},
+        ],
+        "authorization": [], "lifecycle": [], "economic": [],
+    })
+    @mock_patch("audit_core.llm.available", return_value=True)
+    def test_idless_entries_kept_and_tagged(self, mock_avail, mock_complete, tmp_path):
+        # #995: distinct id-less entries must all be kept (an empty id must not
+        # poison the dedup set). #1000: LLM entries carry source/confidence.
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "V.sol").write_text("contract V {}")
+        result = extract_invariants_llm(tmp_path, {}, Invariants(), output_dir=tmp_path)
+        assert len(result.accounting) == 2  # both id-less entries kept (#995)
+        assert len({i.id for i in result.accounting}) == 2  # distinct generated ids
+        assert all(i.source == "llm" for i in result.accounting)  # (#1000)
+        assert all(i.confidence for i in result.accounting)  # (#1000)
 
     @mock_patch("audit_core.llm.complete_json", return_value=[
         {"id": "a1", "description": "Flat accounting", "category": "accounting", "related": []},

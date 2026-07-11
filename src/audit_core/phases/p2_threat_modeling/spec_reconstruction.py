@@ -735,7 +735,12 @@ def _detect_spec_drift(
     if upgrade_model and upgrade_model.lower() != "none":
         # Check if actors mention upgrade control
         actor_names = [a.get("name", "").lower() for a in actors.get("actors", [])]
-        if not any("admin" in n or "proxy" in n or "upgrade" in n for n in actor_names):
+        # Include "owner": an Ownable+UUPS protocol's upgrade actor is the Owner,
+        # matching the Soroban twin at :497. (#996)
+        if not any(
+            "admin" in n or "proxy" in n or "upgrade" in n or "owner" in n
+            for n in actor_names
+        ):
             findings.append(SpecDriftFinding(
                 layer="actors vs fingerprint",
                 expected="Upgrade admin actor defined in actors.json",
@@ -1191,16 +1196,23 @@ def extract_invariants_llm(
             inv_id = item.get("id", "").strip()
             if not desc:
                 continue
-            # Dedup
-            if inv_id.lower() in existing_ids or desc.lower() in existing_descs:
+            # Dedup — only key on id when one is present; an empty id must not
+            # be added to seen (it would then drop every later id-less entry
+            # despite distinct descriptions). (#995)
+            if (inv_id and inv_id.lower() in existing_ids) or desc.lower() in existing_descs:
                 continue
             entries.append(InvariantEntry(
                 id=inv_id or f"llm-{category[:3]}-{len(entries) + 1}",
                 description=desc,
                 category=category,
                 related=item.get("related", []) if isinstance(item.get("related"), list) else [],
+                # Keep LLM-derived invariants distinguishable from deterministic
+                # ones, with a confidence, per doc 2.3.3. (#1000)
+                confidence=(item.get("confidence") or "medium"),
+                source="llm",
             ))
-            existing_ids.add(inv_id.lower())
+            if inv_id:
+                existing_ids.add(inv_id.lower())
             existing_descs.add(desc.lower())
         return entries
 
