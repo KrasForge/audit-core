@@ -83,6 +83,19 @@ def test_business_logic_maps_invariants_and_drift():
     assert "cliff" in res["items"][0]["reviewerPrompt"]
 
 
+def test_business_logic_preserves_critical_severity():
+    # #1283: a critical spec-drift finding must not be downgraded to high, and
+    # sorts ahead of a high one.
+    recon = {"specDrift": [
+        {"claim": "fees capped at 1%", "actual": "no cap enforced",
+         "severity": "critical", "location": "Fee.sol:12"},
+        {"claim": "pausable", "actual": "no pause path", "severity": "high"},
+    ]}
+    res = run_business_logic_review({}, recon=recon)
+    drift = [i for i in res["items"] if i["status"] == "drift"]
+    assert drift[0]["severity"] == "critical"
+
+
 def test_business_logic_invariant_item_shape():
     res = run_business_logic_review(_INVARIANTS)
     inv = next(i for i in res["items"] if i["category"] == "accounting")

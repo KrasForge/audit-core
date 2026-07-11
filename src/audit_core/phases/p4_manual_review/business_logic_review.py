@@ -14,8 +14,14 @@ from audit_core.models import BusinessLogicReview, SpecConformanceItem
 
 PHASE = "business-logic-review"
 
-_SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2, "info": 3}
-_VALID_SEV = {"high", "medium", "low", "info"}
+# Full 5-tier ladder — omitting critical/informational silently downgraded a
+# critical business-logic finding to the default and mis-sorted it. "info" is
+# kept as an alias for the canonical "informational".
+_SEVERITY_RANK = {
+    "critical": 0, "high": 1, "medium": 2, "low": 3,
+    "info": 4, "informational": 4,
+}
+_VALID_SEV = set(_SEVERITY_RANK)
 
 
 def _norm_sev(sev: str, default: str = "medium") -> str:
