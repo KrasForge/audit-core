@@ -20,12 +20,41 @@ _TRIAGED = {
 def test_default_embargo_per_severity():
     res = run_disclosure_embargo(_TRIAGED)
     by_id = {e["findingId"]: e for e in res["embargoes"]}
-    assert by_id["H-01"]["embargoDays"] == 90
-    assert by_id["M-01"]["embargoDays"] == 60
-    assert by_id["L-01"]["embargoDays"] == 30
+    # Doc §6.3: embargo shortens with severity (Critical fastest, not longest).
+    assert by_id["H-01"]["embargoDays"] == 30
+    assert by_id["M-01"]["embargoDays"] == 75
+    assert by_id["L-01"]["embargoDays"] == 90
     assert res["maxEmbargoDays"] == 90
     # Sorted most-severe first.
     assert res["embargoes"][0]["findingId"] == "H-01"
+
+
+def test_critical_disclosed_fastest():
+    # Regression for the inverted schedule: Critical must be the SHORTEST
+    # embargo, never the longest.
+    triaged = {"findings": [
+        {"id": "C-01", "severity": "Critical"},
+        {"id": "L-01", "severity": "Low"},
+    ]}
+    res = run_disclosure_embargo(triaged)
+    by_id = {e["findingId"]: e for e in res["embargoes"]}
+    assert by_id["C-01"]["embargoDays"] == 3
+    assert by_id["C-01"]["embargoDays"] < by_id["L-01"]["embargoDays"]
+
+
+def test_informational_maps_to_zero_not_medium():
+    # #1205: "informational" must reach the 0-day tier and keep its label,
+    # not fall through to the "medium" default (60d, mislabelled medium).
+    triaged = {"findings": [
+        {"id": "I-01", "severity": "informational"},
+        {"id": "I-02", "severity": "Informational"},
+        {"id": "I-03", "severity": "info"},
+    ]}
+    res = run_disclosure_embargo(triaged)
+    for e in res["embargoes"]:
+        assert e["embargoDays"] == 0, e
+        assert e["severity"] == "informational", e
+    assert res["maxEmbargoDays"] == 0
 
 
 def test_engagement_terms_embargo_scales():
@@ -34,9 +63,10 @@ def test_engagement_terms_embargo_scales():
                             "publicationRights": "auditor"}}
     res = run_disclosure_embargo(_TRIAGED, terms)
     by_id = {e["findingId"]: e for e in res["embargoes"]}
-    assert by_id["H-01"]["embargoDays"] == 30      # base
-    assert by_id["M-01"]["embargoDays"] == 20      # 2/3
-    assert by_id["L-01"]["embargoDays"] == 10      # 1/3
+    # Terms window is the ceiling (Low tier); higher severities scale faster.
+    assert by_id["H-01"]["embargoDays"] == 10      # 30 * 30/90
+    assert by_id["M-01"]["embargoDays"] == 25      # 75 * 30/90
+    assert by_id["L-01"]["embargoDays"] == 30      # ceiling
     assert "sec@vendor.io" in res["parties"]
 
 
@@ -44,10 +74,11 @@ def test_absolute_dates_and_gate_closed():
     res = run_disclosure_embargo(
         _TRIAGED, report_date="2026-01-01", today="2026-02-01",
     )
-    # public release is 2026-01-01 + 90d; today is well before it.
+    # Max embargo is the Low tier (90d) → public release 2026-04-01; today is
+    # well before it. High's own embargo is now 30d (2026-01-31).
     assert res["readyForPublic"] is False
     h = next(e for e in res["embargoes"] if e["findingId"] == "H-01")
-    assert h["publicOn"] == "2026-04-01"
+    assert h["publicOn"] == "2026-01-31"
     pr = next(t for t in res["timeline"] if t["milestone"] == "public-release")
     assert pr["date"] == "2026-04-01"
 
