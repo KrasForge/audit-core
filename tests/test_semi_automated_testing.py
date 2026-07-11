@@ -16,6 +16,7 @@ from audit_core.phases.p5_dynamic_analysis.semi_automated_testing import (
     _detect_soroban_relevant_mocks,
     _extract_functions_from_abi,
     _infer_campaign_config,
+    _invariant_match_key,
     _rs_source_files,
     _safe_ident,
     aggregate_results,
@@ -531,6 +532,29 @@ class TestTriageInvariants:
 
 # ── Result aggregation ──────────────────────────────────────────────────
 
+class TestInvariantMatchKey:
+    def test_harness_name_and_prose_share_key(self):
+        # The core of #1128: a harness function name and the invariant prose
+        # it verifies must normalize to the same key.
+        assert (
+            _invariant_match_key("invariant_TotalSupplyEqualsSumOfBalances")
+            == _invariant_match_key("Total supply equals sum of balances")
+        )
+
+    def test_strips_common_prefixes(self):
+        assert _invariant_match_key("echidna_no_underflow") == "nounderflow"
+        assert _invariant_match_key("prop_a") == "a"
+
+    def test_distinct_invariants_stay_distinct(self):
+        assert _invariant_match_key("sum == total") != _invariant_match_key(
+            "fees <= principal"
+        )
+
+    def test_blank_is_empty(self):
+        assert _invariant_match_key("") == ""
+        assert _invariant_match_key("   ") == ""
+
+
 class TestAggregateResults:
     def test_no_results(self, tmp_path):
         agg = aggregate_results(tmp_path, {})
@@ -582,6 +606,34 @@ class TestAggregateResults:
         }
         agg = aggregate_results(tmp_path, prep)
         assert agg["testedInvariants"] == 2
+        assert agg["untestedInvariants"] == 1
+
+    def test_untested_matched_by_normalized_key_not_prose(self, tmp_path):
+        # #1128: a fuzz run names its property by the harness function name,
+        # while the discovered invariant records the same property as prose.
+        # Exact-prose equality never linked them, so a tested invariant was
+        # miscounted as untested. Matching by normalized key fixes this: the
+        # verified invariant is not counted, the genuinely untested one is.
+        results = {
+            "testRuns": [
+                {"method": "invariant-fuzz",
+                 "property": "invariant_TotalSupplyEqualsSumOfBalances",
+                 "result": "pass"},
+            ],
+            "violations": [],
+            "provenProperties": [],
+        }
+        (tmp_path / "results.json").write_text(json.dumps(results))
+        prep = {
+            "discoveredInvariants": [
+                {"property": "Total supply equals sum of balances"},  # tested
+                {"property": "Fees never exceed principal"},          # untested
+            ]
+        }
+        agg = aggregate_results(tmp_path, prep)
+        assert agg["testedInvariants"] == 1
+        # Only the genuinely-untested invariant counts; the prose-vs-harness
+        # mismatch no longer inflates the untested set.
         assert agg["untestedInvariants"] == 1
 
     def test_counts_proven(self, tmp_path):
