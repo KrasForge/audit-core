@@ -272,6 +272,19 @@ def test_check_upgradeability_no_slither(tmp_path: Path) -> None:
     assert checks[1].tool == "graph-analysis-upgrade"
 
 
+def test_check_upgradeability_skips_when_no_upgrade_model(tmp_path: Path) -> None:
+    # #1099: doc 4A.4 runs only when upgradeModel != "none".
+    checks = check_upgradeability(tmp_path, fingerprint={"upgradeModel": "none"})
+    assert checks == []
+
+
+def test_check_upgradeability_runs_on_unknown_upgrade_model(tmp_path: Path) -> None:
+    # An empty/unknown upgradeModel still runs (only literal "none" skips).
+    with patch("audit_core.phases.p4_manual_review.automated_review_prep.which", return_value=None):
+        checks = check_upgradeability(tmp_path, fingerprint={})
+    assert len(checks) == 2
+
+
 def test_two_step_role_missing_accept_flagged(tmp_path: Path) -> None:
     # #1269: read traitAnalysis.authGraph.entries[].node/authTraits (not the
     # non-existent authGraph.traits[].selectors).
@@ -706,6 +719,22 @@ pub fn get_balance(env: Env) -> i128 { 0 }
 """)
         result = _wasm_upgrade_check(tmp_path)
         assert result.passed is True
+
+    def test_prior_function_auth_not_credited(self, tmp_path: Path) -> None:
+        # #1100: a require_auth in a NEIGHBOURING function within 40 lines must
+        # not be miscredited as guarding the (unguarded) upgrade function.
+        _write(tmp_path / "src" / "lib.rs", """
+pub fn set_admin(env: Env, admin: Address) {
+    admin.require_auth();
+    env.storage().instance().set(&KEY, &admin);
+}
+
+pub fn upgrade(env: Env, new_wasm: BytesN<32>) {
+    env.deployer().update_current_contract_wasm(new_wasm);
+}
+""")
+        result = _wasm_upgrade_check(tmp_path)
+        assert result.passed is False
 
 
 class TestScanGasPatternsRust:
