@@ -278,6 +278,54 @@ def match_risk_cluster(
     return ""
 
 
+# ── file / name matching helpers ───────────────────────────────────────────
+
+_SRC_EXT_RE = re.compile(r"\.(sol|rs|vy|cairo|move|fe|huff|yul)$", re.IGNORECASE)
+
+
+def _basename_stem(path: str) -> str:
+    """Lower-cased basename with any source-file extension stripped."""
+    base = path.replace("\\", "/").split("/")[-1].lower()
+    return _SRC_EXT_RE.sub("", base)
+
+
+def _file_ref_matches(a: str, b: str) -> bool:
+    """True when two file / contract references denote the same source unit.
+
+    Compares extension-stripped basenames for *equality*, so ``Token.sol`` no
+    longer substring-matches ``MyToken.sol`` while a bare contract name
+    (``Vault``) still matches its file (``src/Vault.sol``). (#1048)
+    """
+    if not a or not b:
+        return False
+    sa, sb = _basename_stem(a), _basename_stem(b)
+    return bool(sa) and sa == sb
+
+
+def _word_in(needle: str, haystack: str) -> bool:
+    """Whole-word containment — ``mint`` does not match ``mintable``. (#1048)"""
+    needle = needle.strip().lower()
+    if not needle:
+        return False
+    return re.search(rf"\b{re.escape(needle)}\b", haystack.lower()) is not None
+
+
+def _entry_point_stem(ep: str) -> str:
+    """Reduce a reviewQueue ``entryPoint`` to a comparable file stem.
+
+    ``entryPoint`` may be ``Contract.function``, a file path, ``File.sol``, or a
+    tagged string.  The old code did ``replace(".", "/").split("/")[-1]``, which
+    turned ``Vault.withdraw`` → ``withdraw`` and ``src/Vault.sol`` → ``sol``, so
+    it never matched the filename-stem index. (#1043)
+    """
+    base = ep.replace("\\", "/").split("/")[-1]
+    stripped = _SRC_EXT_RE.sub("", base)
+    if stripped == base and "." in stripped:
+        # No source extension → treat as Contract.func and keep the contract.
+        stripped = stripped.split(".", 1)[0]
+    return stripped.lower()
+
+
 def match_top_risk_contract(
     file: str,
     top_risk_contracts: list[dict],
@@ -288,7 +336,7 @@ def match_top_risk_contract(
     for trc in top_risk_contracts:
         # AttackSurfaceEntry uses target/rationale (not contract/reason).
         contract = trc.get("target") or trc.get("contract", "")
-        if contract and (contract in file or file in contract):
+        if contract and _file_ref_matches(contract, file):
             return trc.get("rationale") or trc.get("reason") or "top-risk contract"
     return ""
 
@@ -902,7 +950,7 @@ def run_cross_referencing(
         )
 
         # Check if finding is in an unguarded write function
-        in_unguarded = any(uf in s.file or s.file in uf for uf in unguarded_files)
+        in_unguarded = any(_file_ref_matches(uf, s.file) for uf in unguarded_files)
 
         # Hard promote: high-signal detectors with near-zero FP rate don't need
         # a threat-model cross-ref to justify manual review.
@@ -1127,7 +1175,7 @@ def cross_ref_custody_with_triage(value_flow: dict, triage: dict) -> list[dict]:
 def find_invariants_threatened_by_triage(
     invariants: dict, triage: dict
 ) -> list[dict]:
-    """Check each accounting/access invariant against confirmed triage leads.
+    """Check every invariant (all categories) against confirmed triage leads.
 
     For each invariant whose related functions overlap with a confirmed
     triage finding (by file or reason text), return the invariant along
@@ -1161,7 +1209,9 @@ def find_invariants_threatened_by_triage(
                 lead.get("reason", "") + " " + lead.get("matchesRiskCluster", "")
             ).lower()
             for func in related:
-                if func.lower() in lead_file or func.lower() in lead_reason:
+                # Whole-word match so related fn "mint" does not hit "mintable"
+                # (or a file like "Minting.sol"). (#1048)
+                if _word_in(func, lead_file) or _word_in(func, lead_reason):
                     threatening.append({
                         "detector": lead.get("detector", ""),
                         "file": lead.get("file", ""),
@@ -1301,17 +1351,16 @@ def synthesize_review_priority_queue(
     zero_cov: list[str] = coverage.get("zeroCoverage", [])
     kex_matches: list[dict] = kex.get("matches", [])
 
-    # Index: normalised file stem → list[confirmed lead]
+    # Index: extension-stripped basename stem → list[confirmed lead].  Keyed on
+    # the same stem an entryPoint resolves to, so "Vault.withdraw" reaches leads
+    # in "src/Vault.sol". (#1043)
     file_index: dict[str, list[dict]] = {}
     for lead in confirmed:
         f = lead.get("file", "")
         if f:
-            stem = f.replace("\\", "/").split("/")[-1].lower()
-            file_index.setdefault(stem, []).append(lead)
+            file_index.setdefault(_basename_stem(f), []).append(lead)
 
-    zero_cov_stems: set[str] = {
-        f.replace("\\", "/").split("/")[-1].lower() for f in zero_cov
-    }
+    zero_cov_stems: set[str] = {_basename_stem(f) for f in zero_cov}
 
     # High-confidence KEX keyword sets
     high_kex: list[set[str]] = []
@@ -1329,8 +1378,8 @@ def synthesize_review_priority_queue(
         boost: list[str] = []
 
         # Resolve stem — entryPoint may be "ContractName.function" or file path
-        ep_lower = ep.replace("\\", "/").replace(".", "/").split("/")[-1].lower()
-        ep_leads = file_index.get(ep_lower, [])
+        ep_stem = _entry_point_stem(ep)
+        ep_leads = file_index.get(ep_stem, [])
 
         # Confirmed lead boost
         if ep_leads:
@@ -1343,7 +1392,7 @@ def synthesize_review_priority_queue(
 
         # Coverage blindspot boost
         cov_bonus = 0
-        if ep_lower in zero_cov_stems:
+        if ep_stem in zero_cov_stems:
             cov_bonus = 2
             boost.append("+2 zero-coverage blindspot")
 

@@ -14,6 +14,7 @@ from audit_core.phases.p3_automated_triage.cross_referencing import (
     CrossRefResult,
     cross_reference_item,
     custom_rule_dismisses,
+    find_invariants_threatened_by_triage,
     is_zero_coverage,
     match_attack_tree,
     match_critical_function,
@@ -26,6 +27,7 @@ from audit_core.phases.p3_automated_triage.cross_referencing import (
     match_top_risk_contract,
     run_cross_referencing,
     score_attack_tree_leaf_coverage,
+    synthesize_review_priority_queue,
 )
 
 # ── helpers ────────────────────────────────────────────────────────────────
@@ -79,6 +81,20 @@ class TestMatchRiskCluster:
         clusters = [{"name": "reentrancy", "risks": ["reentrant"]}]
         assert match_risk_cluster("overflow", "f.sol", "overflow", clusters) == ""
 
+    def test_matches_without_keywords_field(self):
+        """RiskCluster has no `keywords` field; matching derives terms from the
+        real description / risks / relatedBoundaries fields (#1047)."""
+        clusters = [{
+            "name": "Oracle Manipulation",
+            "description": "Spot price oracle can be manipulated via flashloan",
+            "risks": ["flashloan"],
+            "relatedBoundaries": [],
+        }]
+        # No cluster-name substring in the finding, but a description/risk term is.
+        assert match_risk_cluster(
+            "arbitrary-send", "src/Feed.sol", "flashloan drains pool", clusters,
+        ) == "Oracle Manipulation"
+
 
 # ── match_top_risk_contract ────────────────────────────────────────────────
 
@@ -99,6 +115,16 @@ class TestMatchTopRiskContract:
         trc = [{"contract": "Vault.sol"}]
         result = match_top_risk_contract("src/Vault.sol", trc)
         assert result == "top-risk contract"
+
+    def test_substring_over_match_rejected(self):
+        """"Token.sol" must not match "MyToken.sol" (#1048)."""
+        trc = [{"target": "Token.sol", "rationale": "core token"}]
+        assert match_top_risk_contract("src/MyToken.sol", trc) == ""
+
+    def test_bare_contract_name_still_matches_file(self):
+        """A bare contract name still resolves to its file (#1048)."""
+        trc = [{"target": "Vault", "rationale": "holds funds"}]
+        assert match_top_risk_contract("src/Vault.sol", trc) == "holds funds"
 
 
 # ── match_critical_function ────────────────────────────────────────────────
@@ -1233,6 +1259,111 @@ class TestRunCrossReferencingInvariants:
         assert len(result.confirmedLeads) == 1
         # Invariant data was provided; enrichment depends on keyword overlap
         # At minimum, the function should not error
+
+
+# ── find_invariants_threatened_by_triage ───────────────────────────────────
+
+
+class TestFindInvariantsThreatened:
+    def test_non_accounting_category_checked(self):
+        """Every invariant category is checked, not just accounting (#1044)."""
+        invariants = {
+            "authorization": [
+                {"id": "AUTH-1", "description": "only owner can pause",
+                 "category": "authorization", "related": ["pause"]},
+            ],
+            "lifecycle": [
+                {"id": "LIFE-1", "description": "no re-init after deploy",
+                 "category": "lifecycle", "related": ["initialize"]},
+            ],
+        }
+        triage = {
+            "confirmedLeads": [
+                {"detector": "missing-auth", "file": "src/Pausable.sol",
+                 "line": 20, "reason": "pause lacks onlyOwner",
+                 "matchesRiskCluster": ""},
+                {"detector": "reinit", "file": "src/Proxy.sol", "line": 5,
+                 "reason": "initialize can be called twice",
+                 "matchesRiskCluster": ""},
+            ],
+        }
+        results = find_invariants_threatened_by_triage(invariants, triage)
+        ids = {r["invariantId"] for r in results}
+        assert ids == {"AUTH-1", "LIFE-1"}
+
+    def test_related_function_word_boundary(self):
+        """Related fn "mint" must not match "mintable"/"Minting.sol" (#1048)."""
+        invariants = {
+            "accounting": [
+                {"id": "ACC-1", "description": "supply only grows on mint",
+                 "category": "accounting", "related": ["mint"]},
+            ],
+        }
+        # Reason mentions "mintable" and file is "Minting.sol" — neither is a
+        # whole-word "mint" match.
+        triage = {
+            "confirmedLeads": [
+                {"detector": "x", "file": "src/Minting.sol", "line": 1,
+                 "reason": "token is mintable by anyone", "matchesRiskCluster": ""},
+            ],
+        }
+        assert find_invariants_threatened_by_triage(invariants, triage) == []
+
+        # A genuine whole-word "mint" reference is still matched.
+        triage2 = {
+            "confirmedLeads": [
+                {"detector": "x", "file": "src/Token.sol", "line": 1,
+                 "reason": "mint() has no cap", "matchesRiskCluster": ""},
+            ],
+        }
+        got = find_invariants_threatened_by_triage(invariants, triage2)
+        assert len(got) == 1 and got[0]["invariantId"] == "ACC-1"
+
+
+# ── synthesize_review_priority_queue ────────────────────────────────────────
+
+
+class TestSynthesizeReviewPriorityQueue:
+    def test_contract_dot_function_entrypoint_resolves_to_file(self):
+        """entryPoint "Vault.withdraw" must find leads in "src/Vault.sol" (#1043).
+
+        The old stem derivation produced "withdraw" (from Contract.func) and
+        "sol" (from a path), so the +2 confirmed-lead boost never fired.
+        """
+        tm = {"reviewQueue": [
+            {"entryPoint": "Vault.withdraw", "priority": 5, "accessControl": ""},
+        ]}
+        triage = {"confirmedLeads": [
+            {"detector": "reentrancy-eth", "file": "src/Vault.sol", "line": 12,
+             "reason": "reentrancy", "matchesRiskCluster": ""},
+        ]}
+        out = synthesize_review_priority_queue(tm, triage, {}, {})
+        assert len(out) == 1
+        entry = out[0]
+        assert entry["finalPriority"] == 7  # base 5 + 2 confirmed-lead boost
+        assert any("confirmed lead" in b for b in entry["boostReasons"])
+
+    def test_path_entrypoint_zero_coverage_boost(self):
+        """A path entryPoint gets the zero-coverage boost via its stem (#1043)."""
+        tm = {"reviewQueue": [
+            {"entryPoint": "src/Vault.sol", "priority": 3, "accessControl": ""},
+        ]}
+        coverage = {"zeroCoverage": ["contracts/Vault.sol"]}
+        out = synthesize_review_priority_queue(tm, triage={}, coverage=coverage, kex={})
+        assert out[0]["finalPriority"] == 5  # base 3 + 2 zero-coverage
+        assert any("zero-coverage" in b for b in out[0]["boostReasons"])
+
+    def test_unrelated_entrypoint_not_boosted(self):
+        """An entryPoint with no matching file gets no confirmed-lead boost."""
+        tm = {"reviewQueue": [
+            {"entryPoint": "Other.foo", "priority": 1, "accessControl": ""},
+        ]}
+        triage = {"confirmedLeads": [
+            {"detector": "x", "file": "src/Vault.sol", "line": 1, "reason": "r",
+             "matchesRiskCluster": ""},
+        ]}
+        out = synthesize_review_priority_queue(tm, triage, {}, {})
+        assert out[0]["finalPriority"] == 1
 
 
 # ── Soroban / Rust helpers ─────────────────────────────────────────────────
