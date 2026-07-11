@@ -10,6 +10,11 @@ Runs external threat-modeling and property-specification tools:
   - certora    (CVL formal spec scaffold)
   - forge      (invariant test scaffold)
 
+Also runs a deterministic STRIDE-per-boundary matrix (offline, no external
+binary): the six STRIDE elements × each trust boundary yield ``riskClusters``,
+and elements that recur across boundaries are promoted to ``topBugClasses``
+(doc 2.1.5).
+
 → raw outputs stored in ``threat-model/raw/``; risk reports feed
   ``threat-model.json  riskClusters[]``, ``topBugClasses[]``
 """
@@ -21,7 +26,14 @@ import re
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 
-from audit_core.models import AttackTree, AttackTreeNode, Hypothesis, RiskCluster, ThreatModel
+from audit_core.models import (
+    AttackTree,
+    AttackTreeNode,
+    BugClass,
+    Hypothesis,
+    RiskCluster,
+    ThreatModel,
+)
 from audit_core.runner import log, run, save_raw, which
 
 PHASE = "2.1.4"
@@ -39,6 +51,17 @@ def _hypothesis_text(h: object) -> str:
     if isinstance(h, dict):
         return str(h.get("hypothesis", "")).strip().lower()
     return str(getattr(h, "hypothesis", "")).strip().lower()
+
+
+def _bug_class_name(bc: object) -> str:
+    """Base bug-class name (without any ``[SWC-…]`` suffix), lower-cased.
+
+    Used to dedup ``topBugClasses`` merged from 2.1.2 boundary analysis and the
+    STRIDE matrix, so ``"price-manipulation [SWC-120]"`` and
+    ``"price-manipulation"`` collapse to one entry.
+    """
+    raw = bc.get("bugClass", "") if isinstance(bc, dict) else getattr(bc, "bugClass", "")
+    return str(raw).split(" [")[0].strip().lower()
 
 
 def _find_source_root(repo: Path) -> Path:
@@ -428,6 +451,173 @@ def run_stride_gpt(
 
     _log(f"stride-gpt produced {len(clusters)} threat clusters")
     return clusters
+
+
+# ── deterministic STRIDE-per-boundary matrix (offline, no external binary) ────
+
+# doc 2.1.5 — the six STRIDE elements, each translated to the recurring family
+# of Solidity bugs it surfaces.  STRIDE is applied as a *completeness matrix*
+# over the trust boundaries from 2.1.1: for every boundary we ask all six, and
+# each element whose loci show up in the boundary's text (name / crossingData /
+# validation / assumptions) becomes a candidate riskCluster.  An element that
+# recurs across >= 2 boundaries is promoted to ``topBugClasses[]``.  This runs
+# fully offline — it does not depend on the optional ``stride-gpt`` binary.
+#
+# Each entry: (element label, riskCluster category, bug class, framing, keywords)
+_STRIDE_MATRIX: list[tuple[str, str, str, str, tuple[str, ...]]] = [
+    (
+        "spoofing",
+        "spoofing / auth-bypass",
+        "signature-replay",
+        "Boundary trusts an identity it never verifies — tx.origin auth, "
+        "unbound ecrecover, replayable signatures, or a forged callback source",
+        (
+            "auth", "tx.origin", "signature", "signed", "ecrecover", "permit",
+            "eip-712", "eip712", "domain separator", "nonce", "callback",
+            "hook", "onerc", "receive", "bridge", "cross-chain", "lzreceive",
+            "ccipreceive", "relayer", "keeper", "sender", "msg.sender",
+            "identity", "user", "phish", "impersonat",
+        ),
+    ),
+    (
+        "tampering",
+        "tampering / unprotected-setter",
+        "price-manipulation",
+        "State or parameters that should be fixed can be moved — unprotected "
+        "setters, donation/price skew, delegatecall storage collision, or "
+        "unvalidated oracle input",
+        (
+            "set", "setter", "param", "config", "oracle", "price", "ratio",
+            "donation", "balance", "delegatecall", "storage", "reserve",
+            "totalassets", "totalsupply", "supply", "mint", "accounting",
+            "state", "value", "data", "token", "asset", "fee", "rate",
+            "collateral", "position", "implementation", "initialize",
+        ),
+    ),
+    (
+        "repudiation",
+        "repudiation / missing-events",
+        "missing-events",
+        "Privileged or state-changing action may not be attributable — missing "
+        "or under-parameterised events blind off-chain monitoring",
+        (
+            "event", "emit", "log", "admin", "owner", "privileged", "upgrade",
+            "pause", "sweep", "rescue", "grant", "role", "governance",
+            "timelock", "multisig", "parameter", "config",
+        ),
+    ),
+    (
+        "information-disclosure",
+        "info-disclosure / on-chain-secret",
+        "on-chain-secret",
+        "Design relies on secrecy of on-chain data — private vars, a weak "
+        "commit-reveal, or sealed bids exposed in the mempool",
+        (
+            "private", "secret", "commit", "reveal", "auction", "sealed",
+            "bid", "mempool", "hidden", "confidential", "seed", "randomness",
+            "rng", "whitelist", "threshold",
+        ),
+    ),
+    (
+        "denial-of-service",
+        "dos / griefing",
+        "unbounded-loop",
+        "A cheap action makes an expensive-to-others function unusable — "
+        "unbounded loops, reverting push payments, or storage-slot exhaustion",
+        (
+            "loop", "batch", "queue", "unbounded", "gas", "grief", "push",
+            "distribute", "payout", "refund", "settlement", "iterate",
+            "array", "liveness", "automation", "keeper", "revert",
+            "liquidat", "epoch",
+        ),
+    ),
+    (
+        "elevation-of-privilege",
+        "eop / privilege-escalation",
+        "access-control",
+        "An unprivileged actor gains privileged capability — delegatecall to "
+        "attacker logic, a reinit/unprotected initializer, or role escalation",
+        (
+            "delegatecall", "initialize", "initializer", "proxy",
+            "implementation", "upgrade", "beacon", "diamond", "facet", "role",
+            "grantrole", "admin", "owner", "privileged", "governance",
+            "multisig", "minter", "pauser", "escalat",
+        ),
+    ),
+]
+
+
+def _boundary_stride_text(boundary: dict | str) -> str:
+    """Searchable text for a trust boundary (name + crossingData + validation +
+    assumptions), lower-cased — mirrors 2.1.2's boundary matcher so the STRIDE
+    keywords see the same evidence the boundary questionnaire does."""
+    if not isinstance(boundary, dict):
+        return str(boundary).lower()
+    parts: list[str] = [str(boundary.get("name", ""))]
+    for key in ("crossingData", "validation", "assumptions"):
+        v = boundary.get(key)
+        if isinstance(v, list):
+            parts.append(" ".join(str(x) for x in v))
+        elif v:
+            parts.append(str(v))
+    return " ".join(parts).lower()
+
+
+def run_stride_matrix(
+    trust_boundaries: list[dict],
+) -> tuple[list[RiskCluster], list[BugClass]]:
+    """Deterministic STRIDE-per-boundary enumeration (doc 2.1.5).
+
+    Applies the six STRIDE elements as a completeness matrix over every trust
+    boundary — no ``stride-gpt`` binary and no LLM, so an offline default run
+    still produces STRIDE risk clusters.  Every element relevant to a boundary
+    becomes a candidate :class:`RiskCluster` named ``"<boundary> — <element>"``;
+    a bug class that recurs across >= 2 boundaries is promoted to a
+    :class:`BugClass` for ``topBugClasses[]``.
+
+    Returns ``(clusters, top_bug_classes)``.
+    """
+    clusters: list[RiskCluster] = []
+    # bug class → (element label, set of boundary names it fired on).  A class
+    # counts once per boundary even if several of its keywords hit.
+    bug_class_hits: dict[str, tuple[str, set[str]]] = {}
+
+    for boundary in trust_boundaries:
+        b_name = (
+            boundary.get("name", "") if isinstance(boundary, dict) else str(boundary)
+        )
+        text = _boundary_stride_text(boundary)
+        if not text.strip():
+            continue
+        for label, category, bug_class, framing, keywords in _STRIDE_MATRIX:
+            if not any(kw in text for kw in keywords):
+                continue  # empty cell — a defensible N/A for this boundary
+            clusters.append(RiskCluster(
+                name=f"{b_name} — {label}",
+                description=f"{framing} [{category}]",
+                risks=[category],
+                relatedBoundaries=[b_name],
+            ))
+            bug_class_hits.setdefault(bug_class, (label, set()))[1].add(b_name)
+
+    # Promote bug classes recurring across >= 2 boundaries (doc 2.1.5: "where
+    # the same element recurs across boundaries … promote to topBugClasses[]").
+    top_bug_classes: list[BugClass] = []
+    for bug_class, (label, names) in sorted(
+        bug_class_hits.items(), key=lambda kv: (-len(kv[1][1]), kv[0])
+    ):
+        if len(names) < 2:
+            continue
+        top_bug_classes.append(BugClass(
+            bugClass=bug_class,
+            rationale=f"STRIDE {label} recurs across {len(names)} trust boundaries",
+        ))
+
+    _log(
+        f"STRIDE matrix: {len(clusters)} clusters over {len(trust_boundaries)} "
+        f"boundaries, {len(top_bug_classes)} promoted bug classes"
+    )
+    return clusters, top_bug_classes
 
 
 def run_horus(
@@ -1690,6 +1880,15 @@ def run_threat_tooling(
     else:
         _log("skip-tools: all external tools skipped")
 
+    # Deterministic STRIDE-per-boundary matrix — offline, no stride-gpt binary
+    # or LLM (doc 2.1.5).  Runs regardless of skip_tools so an offline default
+    # run still yields STRIDE clusters and a promoted topBugClasses.
+    stride_boundaries = existing_tm.get("trustBoundaries", []) if isinstance(existing_tm, dict) else []
+    if not isinstance(stride_boundaries, list):
+        stride_boundaries = []
+    stride_matrix_clusters, stride_top_bug_classes = run_stride_matrix(stride_boundaries)
+    new_clusters.extend(stride_matrix_clusters)
+
     # Merge clusters into existing
     existing_clusters = existing_tm.get("riskClusters", [])
     if isinstance(existing_clusters, list):
@@ -1715,6 +1914,24 @@ def run_threat_tooling(
             val = existing_tm.get(key)
             if val is not None:
                 setattr(result, key, val)
+
+    # Promote recurring STRIDE elements into topBugClasses[] (doc 2.1.5),
+    # merging with any classes carried over from 2.1.2 boundary analysis and
+    # deduping by base bug-class name so an SWC-tagged 2.1.2 entry wins over a
+    # bare STRIDE duplicate.
+    if stride_top_bug_classes:
+        existing_bcs = result.topBugClasses if isinstance(result.topBugClasses, list) else []
+        seen = {_bug_class_name(bc) for bc in existing_bcs}
+        # topBugClasses is serialised as dicts here (same as the carried-over
+        # 2.1.2 entries above); route through an untyped list so the dict
+        # entries are accepted.
+        merged_bcs: list = list(existing_bcs)
+        merged_bcs += [
+            {"bugClass": bc.bugClass, "rationale": bc.rationale}
+            for bc in stride_top_bug_classes
+            if _bug_class_name(bc) not in seen
+        ]
+        result.topBugClasses = merged_bcs
 
     # Attack trees — build from fingerprint + accumulated threat model
     attack_trees = build_attack_trees(fp, result.to_dict())
@@ -1762,6 +1979,8 @@ def run_threat_tooling(
         "=== Phase 2.1.4 — Threat Modeling Tooling ===",
         "",
         f"New risk clusters from tools: {len(new_clusters)}",
+        f"STRIDE matrix clusters: {len(stride_matrix_clusters)}",
+        f"STRIDE-promoted top bug classes: {len(stride_top_bug_classes)}",
         f"Attack trees generated: {len(attack_trees)}",
         f"Hypotheses derived from attack trees: {derived_count}",
         f"LLM hypotheses generated: {len(llm_hypotheses)}",

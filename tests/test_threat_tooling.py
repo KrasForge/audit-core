@@ -39,6 +39,7 @@ from audit_core.phases.p2_threat_modeling.threat_tooling import (
     run_scribble,
     run_stellar_cli_check,
     run_stride_gpt,
+    run_stride_matrix,
     run_threagile,
     run_threat_tooling,
     run_threatspec,
@@ -379,6 +380,123 @@ class TestRunStrideGpt:
         (tmp_path / "README.md").write_text("# Protocol docs")
         run_stride_gpt(tmp_path, tmp_path)
         mock_run.assert_called_once()
+
+
+# ── run_stride_matrix (deterministic, offline) ──────────────────────────────
+
+
+class TestRunStrideMatrix:
+    # Realistic boundaries as emitted by 2.1.1 trust_boundaries.py.
+    _BOUNDARIES = [
+        {
+            "name": "Proxy ↔ implementation",
+            "crossingData": "Proxy admin controls implementation upgrades",
+            "assumptions": ["Implementation storage layout must be compatible"],
+        },
+        {
+            "name": "Governance ↔ protocol parameters",
+            "crossingData": "Governance proposals change protocol state",
+        },
+        {
+            "name": "User ↔ protocol accounting",
+            "crossingData": "Auth model: signature-based permit",
+        },
+    ]
+
+    def test_empty_input(self):
+        clusters, top = run_stride_matrix([])
+        assert clusters == []
+        assert top == []
+
+    def test_featureless_boundary_is_na(self):
+        # A boundary whose text matches no STRIDE locus yields no cells (a
+        # defensible N/A) — not spurious clusters.
+        clusters, top = run_stride_matrix([{"name": "a"}])
+        assert clusters == []
+        assert top == []
+
+    def test_stride_clusters_per_boundary(self):
+        # Offline run: every boundary gets >= 1 STRIDE cluster, each cluster is
+        # a "<boundary> — <stride-element>" candidate on a known STRIDE element.
+        clusters, _ = run_stride_matrix(self._BOUNDARIES)
+        assert clusters
+        elements = {
+            "spoofing", "tampering", "repudiation", "information-disclosure",
+            "denial-of-service", "elevation-of-privilege",
+        }
+        covered = {b for c in clusters for b in c.relatedBoundaries}
+        # STRIDE clusters produced for *every* boundary.
+        assert covered == {b["name"] for b in self._BOUNDARIES}
+        for c in clusters:
+            assert " — " in c.name
+            assert c.name.rsplit(" — ", 1)[1] in elements
+
+    def test_recurring_element_promoted_to_top_bug_class(self):
+        # elevation-of-privilege fires on all three boundaries (proxy/upgrade,
+        # governance, auth) → its bug class recurs → promoted to topBugClasses.
+        _, top = run_stride_matrix(self._BOUNDARIES)
+        assert top, "a recurring STRIDE element must promote to topBugClasses"
+        bug_classes = {bc.bugClass for bc in top}
+        assert "access-control" in bug_classes
+        eop = next(bc for bc in top if bc.bugClass == "access-control")
+        assert "elevation-of-privilege" in eop.rationale
+        assert "boundaries" in eop.rationale
+
+    def test_single_boundary_does_not_promote(self):
+        # One boundary can produce clusters but nothing recurs → no promotion.
+        _, top = run_stride_matrix([self._BOUNDARIES[0]])
+        assert top == []
+
+
+class TestStrideMatrixInOrchestrator:
+    _EXISTING = {
+        "trustBoundaries": [
+            {
+                "name": "Proxy ↔ implementation",
+                "crossingData": "Proxy admin controls implementation upgrades",
+            },
+            {
+                "name": "Governance ↔ protocol parameters",
+                "crossingData": "Governance proposals change protocol state",
+            },
+        ],
+    }
+
+    def test_offline_run_yields_stride_clusters_and_top_bug_classes(self, tmp_path):
+        # #977 lock-in: an offline default run (skip_tools, no stride-gpt binary)
+        # produces STRIDE clusters per boundary and a non-empty topBugClasses.
+        result = run_threat_tooling(
+            tmp_path, {}, self._EXISTING, output_dir=tmp_path, skip_tools=True,
+        )
+        names = [c["name"] for c in result.riskClusters]
+        assert any("elevation-of-privilege" in n for n in names)
+        assert result.topBugClasses, "topBugClasses must be computed, not left empty"
+        bug_classes = [
+            (bc["bugClass"] if isinstance(bc, dict) else bc.bugClass)
+            for bc in result.topBugClasses
+        ]
+        assert "access-control" in bug_classes
+
+    def test_merges_with_and_dedupes_existing_top_bug_classes(self, tmp_path):
+        # topBugClasses carried over from 2.1.2 are preserved and merged with the
+        # STRIDE-promoted ones (deduped by base bug-class name).
+        existing = dict(self._EXISTING)
+        existing["topBugClasses"] = [
+            {"bugClass": "reentrancy [SWC-107]", "rationale": "from 2.1.2"},
+            {"bugClass": "access-control [SWC-115]", "rationale": "from 2.1.2"},
+        ]
+        result = run_threat_tooling(
+            tmp_path, {}, existing, output_dir=tmp_path, skip_tools=True,
+        )
+        bug_classes = [
+            (bc["bugClass"] if isinstance(bc, dict) else bc.bugClass)
+            for bc in result.topBugClasses
+        ]
+        # carried-over 2.1.2 entries kept
+        assert any("reentrancy" in b for b in bug_classes)
+        # STRIDE's bare "access-control" deduped against the SWC-tagged 2.1.2 one
+        assert bug_classes.count("access-control") == 0
+        assert any(b.startswith("access-control") for b in bug_classes)
 
 
 # ── run_horus ──────────────────────────────────────────────────────────────
