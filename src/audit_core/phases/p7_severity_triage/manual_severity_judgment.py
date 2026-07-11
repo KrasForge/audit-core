@@ -283,9 +283,16 @@ def assign_severity(
             or "Medium"
         )
 
-        # Confidence from prep auto-score
+        # Confidence: prefer the calibrated band (#1301) that compounds
+        # detection × validation × economics; fall back to the coarse 7A.3
+        # signal-count auto-score, then to "medium".
+        calibrated = prep.get("confidence") or {}
         conf_data = prep.get("confidenceScore") or {}
-        confidence = conf_data.get("autoConfidence", "") or "medium"
+        confidence = (
+            calibrated.get("band", "")
+            or conf_data.get("autoConfidence", "")
+            or "medium"
+        )
 
         # Access from prep
         access = prep.get("accessLevel", "") or "permissionless"

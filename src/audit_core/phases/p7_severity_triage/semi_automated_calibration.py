@@ -529,7 +529,12 @@ def check_calibration_mistakes(
         cls = (orig.get("classification") or
                orig.get("suggestedClassification") or "").lower().strip()
         access = prep.get("accessLevel", "")
-        confidence = (prep.get("confidenceScore") or {}).get("autoConfidence", "")
+        # Prefer the calibrated band (#1301) that compounds detection ×
+        # validation × economics; fall back to the coarse 7A.3 auto-score.
+        confidence = (
+            (prep.get("confidence") or {}).get("band", "")
+            or (prep.get("confidenceScore") or {}).get("autoConfidence", "")
+        )
 
         # Privileged actor + Critical severity
         if access == "privileged" and sev in ("Critical", "High"):
