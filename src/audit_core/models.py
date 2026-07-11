@@ -3110,6 +3110,10 @@ class Report:
     # 8C.7 — p6.7 multi-step exploit chains folded in from exploit-chains.json
     # (raw ExploitChain dicts); empty when p6.7 produced no chains. (#1278)
     chainedExploits: list[dict] = field(default_factory=list)
+    # 8C.8 — p1's weird-ERC20 / token-compatibility analysis folded in from
+    # value-flow.json (compatibility matrix, approval/Permit2 exposure, signature
+    # semantics, return-value sites); empty when p1 found no such risks. (#1297)
+    tokenCompatibility: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return asdict(self)

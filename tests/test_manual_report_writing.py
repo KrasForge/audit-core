@@ -16,6 +16,7 @@ from audit_core.phases.p8_reporting.manual_report_writing import (
     apply_platform_format,
     build_chained_exploits,
     build_submission_order,
+    build_token_compatibility,
     compose_executive_summary,
     merge_report,
     polish_findings,
@@ -165,6 +166,71 @@ SAMPLE_EXPLOIT_CHAINS = {
         },
     ],
     "notes": "constructed 1 exploit chain(s) from 2 finding(s)",
+}
+
+# p1.2.3 value-flow.json payload — weird-ERC20 / token-compatibility analysis
+# that report-write folds into report.json's tokenCompatibility section. (#1297)
+SAMPLE_VALUE_FLOW = {
+    "tokenCompatibilityMatrix": [
+        {
+            "function": "deposit", "file": "src/Vault.sol",
+            "feeOnTransfer": {"safe": False, "pattern": "balance-diff not measured"},
+            "rebasing": {"safe": True, "pattern": ""},
+            "erc777Callback": {"safe": False, "pattern": "reentrant hook"},
+            "zeroDecimals": {"safe": True, "pattern": ""},
+            "noReturnTransfer": {"safe": False, "pattern": "raw transfer, no SafeERC20"},
+            "pausable": {"safe": True, "pattern": ""},
+            "blocklist": {"safe": True, "pattern": ""},
+        },
+    ],
+    "approvalExposure": [
+        {
+            "file": "src/Router.sol", "line": 88, "token": "USDC",
+            "spender": "0xRouter", "amount": "type(uint256).max",
+            "spenderUpgradeable": True, "revocationExists": False,
+            "risk": "high", "note": "infinite approval to upgradeable spender",
+        },
+    ],
+    "permit2Usage": [
+        {
+            "file": "src/Router.sol", "line": 120, "kind": "signature-transfer",
+            "token": "DAI", "spender": "0xRouter", "amount": "1000e18",
+            "expiration": "0", "risk": "medium", "note": "no expiration set",
+        },
+    ],
+    "signatureSemantics": {
+        "ecrecoverSites": [
+            {"file": "src/Sig.sol", "line": 42, "category": "ecrecover",
+             "pattern": "no s-value bound", "risk": "high", "note": "malleable"},
+        ],
+        "erc1271Sites": [],
+        "permitSites": [],
+        "malleabilityRisks": [],
+        "domainSeparatorIssues": [],
+        "replayRisks": [],
+    },
+    "returnValueAssumptions": [
+        {
+            "file": "src/Vault.sol", "line": 51, "externalCall": "token.transfer",
+            "returnHandling": "discarded", "risk": "high",
+            "note": "return value ignored",
+        },
+    ],
+    # a couple of unrelated value-flow fields that must NOT leak into the section
+    "accountingModel": "internal-shares",
+    "feeExtractionPoints": ["swap"],
+}
+
+# value-flow with no weird-ERC20 signal (mirrors the empty init template).
+SAMPLE_VALUE_FLOW_EMPTY = {
+    "tokenCompatibilityMatrix": [],
+    "approvalExposure": [],
+    "permit2Usage": [],
+    "signatureSemantics": {
+        "ecrecoverSites": [], "erc1271Sites": [], "permitSites": [],
+        "malleabilityRisks": [], "domainSeparatorIssues": [], "replayRisks": [],
+    },
+    "returnValueAssumptions": [],
 }
 
 SAMPLE_SCOPE_C4 = {"platform": "code4rena"}
@@ -552,6 +618,51 @@ class TestBuildChainedExploits:
         ]
 
 
+# ── 8C.8 — Token & Signature Compatibility (#1297) ──────────────────────
+
+
+class TestBuildTokenCompatibility:
+    def test_surfaces_populated_fields(self):
+        tc = build_token_compatibility(SAMPLE_VALUE_FLOW)
+        # all five weird-ERC20 / token-compat sub-analyses carried through verbatim
+        assert set(tc) == {
+            "tokenCompatibilityMatrix", "approvalExposure", "permit2Usage",
+            "signatureSemantics", "returnValueAssumptions",
+        }
+        assert tc["tokenCompatibilityMatrix"][0]["function"] == "deposit"
+        assert tc["approvalExposure"][0]["risk"] == "high"
+        assert tc["signatureSemantics"]["ecrecoverSites"][0]["pattern"] == "no s-value bound"
+
+    def test_ignores_unrelated_value_flow_fields(self):
+        # only the token-compat dimension is folded in, not the whole value-flow doc
+        tc = build_token_compatibility(SAMPLE_VALUE_FLOW)
+        assert "accountingModel" not in tc
+        assert "feeExtractionPoints" not in tc
+
+    def test_absent_payload_is_empty(self):
+        assert build_token_compatibility(None) == {}
+
+    def test_empty_payload_is_empty(self):
+        assert build_token_compatibility({}) == {}
+        # all-empty analysis (the init template shape) degrades to no section
+        assert build_token_compatibility(SAMPLE_VALUE_FLOW_EMPTY) == {}
+
+    def test_malformed_payload_degrades(self):
+        assert build_token_compatibility("oops") == {}
+        assert build_token_compatibility({"tokenCompatibilityMatrix": "nope"}) == {}
+        # signatureSemantics with only empty category lists is dropped
+        assert build_token_compatibility(
+            {"signatureSemantics": {"ecrecoverSites": []}}
+        ) == {}
+
+    def test_partial_payload_keeps_only_nonempty(self):
+        tc = build_token_compatibility({
+            "approvalExposure": [{"token": "USDC", "risk": "high"}],
+            "permit2Usage": [],
+        })
+        assert set(tc) == {"approvalExposure"}
+
+
 # ── Orchestrator Tests ───────────────────────────────────────────────────
 
 
@@ -728,6 +839,34 @@ class TestRunManualReportWriting:
         assert result.chainedExploits == []
         assert "chainedExploits" in result.to_dict()
 
+    def test_token_compatibility_surfaced(self):
+        # p1 value-flow weird-ERC20 analysis, when supplied, reaches report.json's
+        # tokenCompatibility section (#1297)
+        result = run_manual_report_writing(
+            Path("/tmp/repo"),
+            SAMPLE_REPORT_PREP, SAMPLE_REPORT_VALIDATION,
+            SAMPLE_TRIAGED_FINDINGS, SAMPLE_VALIDATED_FINDINGS,
+            SAMPLE_SCOPE_C4, SAMPLE_FINGERPRINT, SAMPLE_THREAT_MODEL,
+            value_flow=SAMPLE_VALUE_FLOW,
+        )
+        tc = result.tokenCompatibility
+        assert tc["tokenCompatibilityMatrix"][0]["function"] == "deposit"
+        assert tc["approvalExposure"][0]["risk"] == "high"
+        d = result.to_dict()
+        assert "tokenCompatibility" in d
+        assert d["tokenCompatibility"]["permit2Usage"][0]["kind"] == "signature-transfer"
+
+    def test_token_compatibility_absent_is_noop(self):
+        # No value-flow payload → empty section, never breaks the report (#1297)
+        result = run_manual_report_writing(
+            Path("/tmp/repo"),
+            SAMPLE_REPORT_PREP, SAMPLE_REPORT_VALIDATION,
+            SAMPLE_TRIAGED_FINDINGS, SAMPLE_VALIDATED_FINDINGS,
+            SAMPLE_SCOPE_C4, SAMPLE_FINGERPRINT, SAMPLE_THREAT_MODEL,
+        )
+        assert result.tokenCompatibility == {}
+        assert "tokenCompatibility" in result.to_dict()
+
 
 # ── CLI Integration Tests ────────────────────────────────────────────────
 
@@ -839,6 +978,64 @@ class TestCLIReportWrite:
         data2 = _run(out_without)
         assert data2["chainedExploits"] == []
         assert len(data2["findings"]) == 3
+
+    def test_cli_report_write_folds_token_compatibility(self, tmp_path):
+        # End-to-end: a p1 value-flow.json on disk surfaces its weird-ERC20 /
+        # token-compatibility analysis in report.json; absence is a clean no-op. (#1297)
+        import sys
+
+        from audit_core.cli import main as cli_main
+        from audit_core.render import render as render_md
+        from audit_core.render import render_html
+
+        def _run(out: Path) -> dict:
+            old_argv = sys.argv
+            sys.argv = ["audit-core", "report-write", str(out.parent / "repo"),
+                        "--output-dir", str(out)]
+            try:
+                cli_main()
+            except SystemExit:
+                pass
+            finally:
+                sys.argv = old_argv
+            return json.loads((out / "p8_reporting" / "report.json").read_text())
+
+        def _scaffold(out: Path) -> Path:
+            (out.parent / "repo").mkdir(parents=True, exist_ok=True)
+            for rel, payload in (
+                ("p0_scoping/scope.json", SAMPLE_SCOPE_C4),
+                ("p1_fingerprinting/fingerprint.json", SAMPLE_FINGERPRINT),
+                ("p2_threat_modeling/threat-model.json", SAMPLE_THREAT_MODEL),
+                ("p6_exploit_development/validated-findings.json", SAMPLE_VALIDATED_FINDINGS),
+                ("p7_severity_triage/triaged-findings.json", SAMPLE_TRIAGED_FINDINGS),
+                ("p8_reporting/report-prep.json", SAMPLE_REPORT_PREP),
+                ("p8_reporting/report-validation.json", SAMPLE_REPORT_VALIDATION),
+            ):
+                p = out / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(json.dumps(payload))
+            return out
+
+        # With value-flow.json present → token-compat analysis surfaced + rendered
+        out_with = _scaffold(tmp_path / "with")
+        (out_with / "p1_fingerprinting" / "value-flow.json").write_text(
+            json.dumps(SAMPLE_VALUE_FLOW)
+        )
+        data = _run(out_with)
+        assert data["tokenCompatibility"], "present value-flow.json must reach report.json"
+        assert data["tokenCompatibility"]["approvalExposure"][0]["risk"] == "high"
+        md = render_md("report.json", data)
+        assert "Token & Signature Compatibility" in md
+        assert "Weird-ERC20 Compatibility Matrix" in md
+        html = render_html("report.json", data)
+        assert "Token &amp; Signature Compatibility" in html
+
+        # Without value-flow.json → clean no-op (empty section, report intact)
+        out_without = _scaffold(tmp_path / "without")
+        data2 = _run(out_without)
+        assert data2["tokenCompatibility"] == {}
+        assert len(data2["findings"]) == 3
+        assert "Token & Signature Compatibility" not in render_md("report.json", data2)
 
 
 # ── MCP Integration Test ────────────────────────────────────────────────

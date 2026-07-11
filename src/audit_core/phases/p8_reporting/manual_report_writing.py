@@ -423,6 +423,50 @@ def build_chained_exploits(exploit_chains: dict | None) -> list[dict]:
     return surfaced
 
 
+# ── 8C.8  Token & Signature Compatibility ────────────────────────────────
+
+# value-flow.json fields that carry p1's weird-ERC20 / token-compatibility
+# analysis. Order is the section's render order.
+_TOKEN_COMPAT_FIELDS: tuple[str, ...] = (
+    "tokenCompatibilityMatrix",
+    "approvalExposure",
+    "permit2Usage",
+    "signatureSemantics",
+    "returnValueAssumptions",
+)
+
+
+def build_token_compatibility(value_flow: dict | None) -> dict:
+    """8C.8 — fold p1's weird-ERC20 / token-compatibility analysis into the report.
+
+    Phase 1.2.3's value-flow scan computes a token-compatibility matrix
+    (fee-on-transfer / rebasing / ERC-777 / zero-decimals / missing-SafeERC20
+    behaviors), approval and Permit2 exposure, signature-scheme risks (replay,
+    malleability, missing domain separators), and unchecked return-value sites into
+    ``value-flow.json`` — high-signal DeFi vuln classes — but no downstream phase
+    read them, so report writing dropped the whole dimension (#1276, #1297). Carry
+    the populated fields through verbatim so a "Token & Signature Compatibility"
+    section mirrors what p1 found. An absent, empty, or malformed payload degrades
+    to an empty dict (a clean no-op), so the section renders only on real signal.
+    """
+    if not isinstance(value_flow, dict):
+        return {}
+    out: dict = {}
+    for key in _TOKEN_COMPAT_FIELDS:
+        val = value_flow.get(key)
+        # list fields (matrix, exposure, permit2, return-values): keep if non-empty.
+        if isinstance(val, list) and val:
+            out[key] = val
+        # signatureSemantics is a dict of category→list: keep if any list is non-empty.
+        elif isinstance(val, dict) and any(
+            isinstance(v, list) and v for v in val.values()
+        ):
+            out[key] = val
+    if out:
+        _log(f"folded token-compatibility analysis into the report: {', '.join(out)}")
+    return out
+
+
 # ── Orchestrator ─────────────────────────────────────────────────────────
 
 
@@ -528,6 +572,7 @@ def run_manual_report_writing(
     threat_model: dict,
     *,
     exploit_chains: dict | None = None,
+    value_flow: dict | None = None,
     output_dir: Path | None = None,
 ) -> Report:
     """Phase 8C orchestrator — assemble the final report."""
@@ -568,6 +613,10 @@ def run_manual_report_writing(
     _log("── 8C.7 Chained Exploits ──")
     chained_exploits = build_chained_exploits(exploit_chains)
 
+    # 8C.8
+    _log("── 8C.8 Token & Signature Compatibility ──")
+    token_compatibility = build_token_compatibility(value_flow)
+
     result = Report(
         meta=meta,
         executiveSummary=exec_summary,
@@ -578,6 +627,7 @@ def run_manual_report_writing(
         platformFormat=platform_format,
         traceability=traceability,
         chainedExploits=chained_exploits,
+        tokenCompatibility=token_compatibility,
     )
 
     if output_dir:
