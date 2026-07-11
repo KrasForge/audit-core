@@ -44,6 +44,8 @@ EXPLOIT_PREP_CANDIDATES = {
             "title": "Steal funds via flash loan",
             "suggestedClassification": "theft",
             "privilegeFlag": "untrusted",
+            # flash-loan availability is pre-screened by 6A onto the candidate
+            "economicsTemplate": {"flashLoanAvailable": True},
         },
         {
             "id": "CAND-002",
@@ -208,10 +210,28 @@ def test_profitability_flash_loan_feasible():
     assert theft.flashLoanFeasible is True
 
 
-def test_profitability_trusted_no_flash_fee():
+def test_profitability_trusted_floors_severity():
+    # A privileged-only ("trusted") candidate must NOT be amplified by zeroing
+    # its cost; its economic severity is floored to negligible. (#1168)
     report = calculate_attack_profitability(EXPLOIT_PREP_CANDIDATES, VALUE_FLOW_MEV, SCOPE_WITH_TVL)
     gov = next(r for r in report.results if r.classification == "governance-capture")
-    assert "$0.00" in gov.costs.capitalCostUsd or "0" in gov.costs.capitalCostUsd
+    assert gov.economicSeverity == "negligible"
+
+
+def test_profitability_flash_loan_from_candidate_not_scope_deps():
+    # Flash-loan availability is read from the candidate's economicsTemplate,
+    # not scope.dependencies; a candidate without it is not flash-feasible. (#1167)
+    report = calculate_attack_profitability(EXPLOIT_PREP_CANDIDATES, VALUE_FLOW_MEV, SCOPE_WITH_TVL)
+    oracle = next(r for r in report.results if r.classification == "oracle-abuse")
+    assert oracle.flashLoanFeasible is False  # no economicsTemplate on that candidate
+
+
+def test_profitability_break_even_tvl_not_circular():
+    # min TVL solves net_profit(tvl)=0; it must exceed the fixed gas cost and not
+    # collapse to total_cost/extract_ratio. (#1171)
+    report = calculate_attack_profitability(EXPLOIT_PREP_CANDIDATES, VALUE_FLOW_MEV, SCOPE_WITH_TVL)
+    theft = next(r for r in report.results if r.classification == "theft")
+    assert theft.minimumTvlRequiredUsd not in ("", "unknown", "$0.00")
 
 
 def test_profitability_empty_candidates():
@@ -295,6 +315,17 @@ def test_governance_to_dict():
     assert "vectors" in d
 
 
+def test_governance_protocol_and_token_from_correct_artifacts():
+    # protocol name comes from fingerprint.protocol (not the nonexistent .name),
+    # and the governance token from scope.actors (not fingerprint.actors). (#1172)
+    scope = {"target": {"tvl": "$10M"}, "actors": [{"name": "GovToken"}]}
+    report = analyze_governance_attack_cost(
+        VALUE_FLOW_MEV, {"protocol": "AcmeDAO", "category": "governance"},
+        THREAT_MODEL_GOV, scope)
+    assert report.protocol == "AcmeDAO"
+    assert report.governanceToken == "GovToken"
+
+
 # ── analyze_mev_extraction ────────────────────────────────────────────────────
 
 def test_mev_type():
@@ -310,6 +341,19 @@ def test_mev_sandwich_detected():
 def test_mev_frontrun_detected():
     report = analyze_mev_extraction(VALUE_FLOW_MEV, FINGERPRINT_MINIMAL, SCOPE_WITH_TVL)
     assert len(report.frontrunOpportunities) == 1
+
+
+def test_mev_gas_scales_with_live_prices():
+    # gas cost derives from live ETH/gas prices, not a hardcoded $3000 / 30 gwei;
+    # a cheaper chain and a pricier chain must not report the same gas. (#1169)
+    cheap = analyze_mev_extraction(
+        VALUE_FLOW_MEV, FINGERPRINT_MINIMAL, SCOPE_WITH_TVL,
+        live_prices={"eth_price_usd": 100.0, "gas_price_gwei": 1.0})
+    dear = analyze_mev_extraction(
+        VALUE_FLOW_MEV, FINGERPRINT_MINIMAL, SCOPE_WITH_TVL,
+        live_prices={"eth_price_usd": 4000.0, "gas_price_gwei": 200.0})
+    assert (cheap.sandwichOpportunities[0].gasCostUsd
+            != dear.sandwichOpportunities[0].gasCostUsd)
 
 
 def test_mev_liquidation_in_backrun():
