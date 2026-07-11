@@ -21,6 +21,8 @@ from pathlib import Path
 from mcp.server.fastmcp import Context, FastMCP
 from pydantic import AnyUrl
 
+from audit_core.phase_inputs import load_phase_artifacts
+
 mcp = FastMCP(
     "audit-core",
     instructions=(
@@ -2611,44 +2613,35 @@ async def review_workspace(
 
     r, o = _resolve(repo, output_dir)
     p4 = o / "p4_manual_review"
-    rp = _upstream(o, "p4_manual_review", "review-prep.json")
-    vf = _upstream(o, "p1_fingerprinting", "value-flow.json")
-    inv = _upstream(o, "p2_threat_modeling", "invariants.json")
-    prov = _upstream(o, "p0_scoping", "provenance.json")
-    tp = _upstream(o, "p0_scoping", "target-profile.json")
-    tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
-    atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
-    tri = _upstream(o, "p3_automated_triage", "triage.json")
-    act = _upstream(o, "p1_fingerprinting", "actors.json")
-    cov = _upstream(o, "p3_automated_triage", "coverage-analysis.json")
-    ga = _upstream(o, "p1_fingerprinting", "graph-analysis.json")
-    cs = _upstream(o, "p2_threat_modeling", "cross-chain-code-scan.json")
-    fp = fingerprint or _upstream(o, "p1_fingerprinting", "fingerprint.json")
-    # framework lives on environment.json / scope.json, not the fingerprint (#1080);
-    # phase3-synthesis feeds 4B.4/4B.6 (else they take the raw-triage fallback) (#1081)
-    env = _upstream(o, "p1_fingerprinting", "environment.json")
-    scope = _upstream(o, "p0_scoping", "scope.json")
-    syn = _upstream(o, "p3_automated_triage", "phase3-synthesis.json")
+    # Assemble every upstream input from the shared PHASE_INPUTS spec so the CLI
+    # and MCP paths cannot drift (root fix for #1259/#1260/#1261/#1280). The
+    # framework lives on environment.json / scope.json, not the fingerprint
+    # (#1080); phase3-synthesis feeds 4B.4/4B.6 else they take the raw-triage
+    # fallback (#1081) — all declared once in phase_inputs.PHASE_INPUTS.
+    arts = load_phase_artifacts("review_workspace", o, reader=_load_json_file)
+    # The `fingerprint` tool argument, when supplied, overrides the on-disk
+    # fingerprint.json (drives the Soroban review path, #1259).
+    fp = fingerprint or arts["fingerprint"]
     result = run_semi_automated_review(
         r,
-        review_prep=rp,
-        value_flow=vf,
-        invariants=inv,
-        provenance=prov,
-        target_profile=tp,
-        threat_model=tm,
-        attack_surface=atk,
-        triage=tri,
-        actors=act,
-        coverage_analysis=cov,
-        graph_analysis=ga,
+        review_prep=arts["review_prep"],
+        value_flow=arts["value_flow"],
+        invariants=arts["invariants"],
+        provenance=arts["provenance"],
+        target_profile=arts["target_profile"],
+        threat_model=arts["threat_model"],
+        attack_surface=arts["attack_surface"],
+        triage=arts["triage"],
+        actors=arts["actors"],
+        coverage_analysis=arts["coverage_analysis"],
+        graph_analysis=arts["graph_analysis"],
         output_dir=p4,
         skip_tools=skip_tools,
         fingerprint=fp,
-        code_scan=cs,
-        phase3_synthesis=syn,
-        environment=env,
-        scope=scope,
+        code_scan=arts["code_scan"],
+        phase3_synthesis=arts["phase3_synthesis"],
+        environment=arts["environment"],
+        scope=arts["scope"],
     )
     return await _write_and_return(p4 / "review-workspace.json", result.to_dict(), ctx)
 
