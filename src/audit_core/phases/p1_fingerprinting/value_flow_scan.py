@@ -344,6 +344,64 @@ ORACLE_TRY_CATCH_PATTERN = re.compile(
     r"try\s+[a-zA-Z0-9_.]+\.latestRoundData\s*\(",
 )
 
+# Chainlink latestRoundData() returns
+# (roundId, answer, startedAt, updatedAt, answeredInRound). Capture the tuple so
+# staleness/zero-price checks can be bound to the *actual* destructured names
+# (which are often renamed, e.g. `assetPrice` / `lastUpdate`) rather than
+# requiring the literals answer/updatedAt/price. (#948)
+_LATEST_ROUND_DESTRUCTURE_RE = re.compile(
+    r"\(\s*([^()]*?)\)\s*=\s*[\w.]+\.latestRoundData\s*\(\s*\)",
+)
+
+
+def _latest_round_data_vars(text: str) -> tuple[set[str], set[str]]:
+    """Return (price_vars, updated_at_vars) destructured from latestRoundData().
+
+    Slot 1 of the Chainlink tuple is the answer/price and slot 3 is updatedAt;
+    empty slots (bare commas) are skipped, and any leading type is dropped so
+    ``int256 assetPrice`` yields ``assetPrice``.
+    """
+    price_vars: set[str] = set()
+    updated_vars: set[str] = set()
+    for m in _LATEST_ROUND_DESTRUCTURE_RE.finditer(text):
+        names = [
+            (p.split()[-1] if p.split() else "")
+            for p in m.group(1).split(",")
+        ]
+        if len(names) >= 4:
+            if names[1]:
+                price_vars.add(names[1])
+            if names[3]:
+                updated_vars.add(names[3])
+    return price_vars, updated_vars
+
+
+def _staleness_checked_for_vars(text: str, updated_vars: set[str]) -> bool:
+    """A destructured updatedAt var used in a block.timestamp freshness compare."""
+    for v in updated_vars:
+        ev = re.escape(v)
+        if re.search(
+            rf"block\.timestamp\s*-\s*{ev}\b"
+            rf"|\b{ev}\s*(?:<=|<|>|>=)\s*block\.timestamp"
+            rf"|block\.timestamp\s*-\s*[\w.]+\s*(?:<=|<|>|>=)\s*\b{ev}\b",
+            text,
+        ):
+            return True
+    return False
+
+
+def _zero_price_checked_for_vars(text: str, price_vars: set[str]) -> bool:
+    """A destructured price/answer var compared against zero."""
+    for v in price_vars:
+        ev = re.escape(v)
+        if re.search(
+            rf"\b{ev}\s*(?:>|>=|!=)\s*0\b"
+            rf"|\b0\s*(?:<|<=|!=)\s*{ev}\b",
+            text,
+        ):
+            return True
+    return False
+
 # Force-sent ETH: address(this).balance used in accounting
 SELF_BALANCE_ETH_PATTERN = re.compile(
     r"address\s*\(\s*this\s*\)\s*\.balance", re.MULTILINE
@@ -1591,12 +1649,16 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
         result.has_round_completeness_check = bool(
             ANSWERED_IN_ROUND_CHECK_PATTERN.search(text)
         )
+        # Bind the checks to the tuple actually destructured from
+        # latestRoundData() so renamed vars (e.g. assetPrice / lastUpdate) don't
+        # produce a false "missing check" on a correctly-guarded feed. (#948)
+        price_vars, updated_vars = _latest_round_data_vars(text)
         result.has_oracle_staleness_check = bool(
             ORACLE_STALENESS_PATTERN.search(text)
-        )
+        ) or _staleness_checked_for_vars(text, updated_vars)
         result.has_oracle_zero_price_check = bool(
             ORACLE_ZERO_PRICE_PATTERN.search(text)
-        )
+        ) or _zero_price_checked_for_vars(text, price_vars)
         result.has_l2_grace_period = bool(
             L2_SEQUENCER_GRACE_PATTERN.search(text)
         )
