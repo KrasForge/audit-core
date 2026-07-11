@@ -8,9 +8,33 @@ from audit_core.phases.p10_monitoring.automated_monitoring import (
 )
 from audit_core.phases.p10_monitoring.semi_automated_monitoring import (
     _monitor_expression,
+    _sentinel_targets,
+    defender_sentinel_config,
     reaudit_workflow_yaml,
     run_semi_automated_monitoring,
 )
+
+
+def test_sentinel_targets_from_scope_chains():
+    # #1242: real 0x addresses + network from scope.chains, not file paths.
+    scope = {"chains": [
+        {"name": "arbitrum", "chainId": 42161,
+         "addresses": {"Vault": "0xabc0000000000000000000000000000000000001"}},
+    ]}
+    addresses, network = _sentinel_targets(scope, {})
+    assert addresses == ["0xabc0000000000000000000000000000000000001"]
+    assert network == "arbitrum"
+
+
+def test_sentinel_config_placeholder_when_no_addresses():
+    # No known addresses → keep the placeholder and default network, never a
+    # Solidity file path.
+    addresses, network = _sentinel_targets({"inScope": ["src/Vault.sol"]}, {})
+    assert addresses == []
+    cfg = defender_sentinel_config({"id": "M1"}, addresses, network)
+    assert cfg["addresses"] == ["0xYOUR_CONTRACT"]
+    assert cfg["network"] == "mainnet"
+    assert "src/Vault.sol" not in cfg["addresses"]
 
 
 def test_monitor_expression_from_trigger():
