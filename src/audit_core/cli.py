@@ -3941,6 +3941,7 @@ def _cmd_severity_calibration(args: argparse.Namespace) -> None:
 
 def _cmd_severity_triage(args: argparse.Namespace) -> None:
     from audit_core.phases.p7_severity_triage.manual_severity_judgment import (
+        merge_triaged,
         run_manual_severity_judgment,
     )
 
@@ -3980,7 +3981,10 @@ def _cmd_severity_triage(args: argparse.Namespace) -> None:
 
     tf_path = p7_dir / "triaged-findings.json"
     tf_path.parent.mkdir(parents=True, exist_ok=True)
-    _emit(tf_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+    # merge over any existing file so a re-run preserves the auditor's edits (#1187)
+    existing_tf = _load_json(None, tf_path, None, "triaged-findings.json")
+    merged_tf = merge_triaged(existing_tf or None, result.to_dict())
+    _emit(tf_path, merged_tf, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_report_prep(args: argparse.Namespace) -> None:

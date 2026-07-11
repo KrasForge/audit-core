@@ -3579,6 +3579,7 @@ async def severity_triage(
 ) -> dict:
     """Phase 7C — Severity triage: final severity judgment → triaged-findings.json."""
     from audit_core.phases.p7_severity_triage.manual_severity_judgment import (
+        merge_triaged,
         run_manual_severity_judgment,
     )
 
@@ -3592,7 +3593,10 @@ async def severity_triage(
     result = run_manual_severity_judgment(
         r, sp, sc, vf, tm, scope, output_dir=p7,
     )
-    return await _write_and_return(p7 / "triaged-findings.json", result.to_dict(), ctx)
+    # merge over any existing file so a re-run preserves the auditor's edits (#1187)
+    existing_tf = _upstream(o, "p7_severity_triage", "triaged-findings.json")
+    merged_tf = merge_triaged(existing_tf or None, result.to_dict())
+    return await _write_and_return(p7 / "triaged-findings.json", merged_tf, ctx)
 
 
 # ── Phase 8 Tool ───────────────────────────────────────────────────────
