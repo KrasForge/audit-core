@@ -10,6 +10,7 @@ from audit_core.models import (
     StaticAnalysis,
 )
 from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
+    _WHATSABI_PACKAGE,
     TOOL_NAMES,
     _build_jumpdest_reachability,
     _build_notes,
@@ -33,6 +34,7 @@ from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
     run_mythril_bytecode,
     run_panoramix,
     run_transient_storage_analysis,
+    run_whatsabi,
     score_gas_cliff_functions,
 )
 
@@ -424,6 +426,98 @@ class TestRunPanoramix:
 
         assert result.findings == []
         m.assert_not_called()
+
+
+# ── whatsabi (Node shim) ───────────────────────────────────────────────────
+
+
+class TestRunWhatsabi:
+    _BC = [{"label": "Vault", "bytecode": "0x6060", "source": "scope"}]
+
+    def test_tool_error_not_recorded_as_clean(self, tmp_path: Path):
+        # #1036: WhatsABI has no CLI bin. When the toolchain cannot run the shim
+        # (here: Node cannot load WhatsABI), the run MUST be a distinct tool-error
+        # status — never a clean 0-finding run indistinguishable from "analysed,
+        # nothing found".
+        def fake_run(cmd, **kwargs):
+            if cmd[0] == "npm":  # install succeeds
+                return _FakeResult(stdout="added 15 packages", returncode=0)
+            # node shim: WhatsABI failed to load
+            return _FakeResult(
+                stderr="Error: Cannot find module '@shazow/whatsabi'",
+                returncode=1,
+            )
+
+        with patch(f"{_BMOD}.run", side_effect=fake_run):
+            result = run_whatsabi(self._BC, tmp_path, output_dir=tmp_path)
+
+        assert result.tool == "whatsabi"
+        assert result.status == "error"      # distinct from a clean run
+        assert result.findings == []         # ...but NOT recorded as 0 clean findings
+        assert result.returnCode == 1
+        assert "Cannot find module" in result.error
+
+    def test_npm_install_failure_is_error_not_clean(self, tmp_path: Path):
+        # If the package cannot even be installed, the run degrades to an error
+        # and the Node shim is never invoked.
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            return _FakeResult(stderr="ENETUNREACH", returncode=1)  # npm install fails
+
+        with patch(f"{_BMOD}.run", side_effect=fake_run):
+            result = run_whatsabi(self._BC, tmp_path, output_dir=tmp_path)
+
+        assert result.status == "error"
+        assert result.findings == []
+        assert all(c[0] == "npm" for c in calls)  # never reached `node`
+
+    def test_success_parses_abi_and_marks_ok(self, tmp_path: Path):
+        # abiFromBytecode entries carry no `name`, so the parser flags them as
+        # unresolved selectors — and a working run is status "ok" (not "error").
+        abi = {"abi": [{"type": "function", "selector": "0xa9059cbb"}]}
+
+        def fake_run(cmd, **kwargs):
+            if cmd[0] == "npm":
+                return _FakeResult(stdout="added", returncode=0)
+            assert cmd[0] == "node"  # driven via the shim, never `npx <lib>`
+            return _FakeResult(stdout=json.dumps(abi), returncode=0)
+
+        with patch(f"{_BMOD}.run", side_effect=fake_run):
+            result = run_whatsabi(self._BC, tmp_path, output_dir=tmp_path)
+
+        assert result.status == "ok"
+        assert result.returnCode == 0
+        detectors = [f.detector for f in result.findings]
+        assert "whatsabi-unresolved-selectors" in detectors
+
+    def test_not_invoked_as_a_cli(self, tmp_path: Path):
+        # Regression guard: WhatsABI must never be spawned as `npx @shazow/whatsabi`
+        # (it has no bin) — the invocation goes through `npm` + a `node` shim.
+        seen: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            seen.append(cmd)
+            if cmd[0] == "npm":
+                return _FakeResult(stdout="added", returncode=0)
+            return _FakeResult(stdout='{"abi": []}', returncode=0)
+
+        with patch(f"{_BMOD}.run", side_effect=fake_run):
+            run_whatsabi(self._BC, tmp_path, output_dir=tmp_path)
+
+        assert any(c[0] == "node" for c in seen)  # driven via a node shim
+        for c in seen:
+            if _WHATSABI_PACKAGE in c:
+                # the package is only ever installed, never executed as a CLI
+                assert c[0] == "npm"
+
+    def test_no_targets_is_noop_ok(self, tmp_path: Path):
+        with patch(f"{_BMOD}.run") as m:
+            result = run_whatsabi([], tmp_path, output_dir=tmp_path)
+        assert result.status == "ok"
+        assert result.findings == []
+        m.assert_not_called()  # no install / node when there is nothing to scan
 
 
 # ── _build_notes ───────────────────────────────────────────────────────────
