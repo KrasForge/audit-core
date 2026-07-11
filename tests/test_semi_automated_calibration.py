@@ -305,6 +305,22 @@ class TestDetectChains:
         # Both Medium → chained severity should be High (one rank up from max)
         assert cfs[0].chainDetection.chainedSeverity == "High"
 
+    def test_fund_word_in_text_does_not_escalate_without_fund_classification(self):
+        # #1184: a fund-word substring in title/impact must not drive escalation;
+        # only a fund/state classification does. Both members are non-fund classes.
+        cfs = [
+            SeverityCalibrationFinding(findingId="F-1", severitySuggestion="Medium"),
+            SeverityCalibrationFinding(findingId="F-2", severitySuggestion="Medium"),
+        ]
+        findings = [
+            {"id": "F-1", "classification": "misconfiguration",
+             "title": "share balance asset drift", "affectedCode": "src/Vault.sol"},
+            {"id": "F-2", "classification": "dos",
+             "title": "fund collateral handling", "affectedCode": "src/Vault.sol"},
+        ]
+        detect_chains(cfs, findings, [])
+        assert cfs[0].chainDetection.chainedSeverity == "Medium"  # held, not High
+
     def test_chained_severity_caps_at_critical(self):
         cfs = [
             SeverityCalibrationFinding(findingId="F-1", severitySuggestion="Critical"),

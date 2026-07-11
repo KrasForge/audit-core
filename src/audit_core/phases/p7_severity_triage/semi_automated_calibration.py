@@ -107,10 +107,6 @@ _FUND_STATE_CLASSIFICATIONS = frozenset({
     "dilution", "unfair-redemption", "oracle-abuse",
     "governance-capture", "replay",
 })
-_FUND_STATE_KEYWORDS = (
-    "fund", "steal", "drain", "asset", "collateral", "balance",
-    "share", "theft", "insolven",
-)
 # Classifications that, when permissionless, mean direct fund loss.
 _PERMISSIONLESS_LOSS_CLASSIFICATIONS = frozenset({"theft", "insolvency", "replay"})
 
@@ -134,14 +130,11 @@ def _finding_classification(finding: dict) -> str:
 
 
 def _touches_funds_or_state(finding: dict) -> bool:
-    if _finding_classification(finding) in _FUND_STATE_CLASSIFICATIONS:
-        return True
-    text = " ".join([
-        finding.get("impact") or "",
-        finding.get("rootCause") or "",
-        finding.get("title") or "",
-    ]).lower()
-    return any(kw in text for kw in _FUND_STATE_KEYWORDS)
+    # Gate on the classification only. The former free-text fallback matched
+    # "fund"/"share"/"asset"/"balance" as substrings of impact/rootCause/title,
+    # which is true for almost every DeFi finding, so any two Medium+ findings
+    # escalated a chain step. (#1184)
+    return _finding_classification(finding) in _FUND_STATE_CLASSIFICATIONS
 
 
 def _is_conditional_or_privileged(finding: dict) -> bool:
