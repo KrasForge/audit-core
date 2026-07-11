@@ -33,18 +33,23 @@ _AA_RE = re.compile(
     r"|_requireFromEntryPoint|IAggregator")
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 
-# Caller-is-EntryPoint guard.
+# Caller-is-EntryPoint guard. A bare require(msg.sender == …) against any address
+# is NOT an EntryPoint check — the comparison must reference the EntryPoint. (#1072)
 _ENTRYPOINT_GUARD_RE = re.compile(
-    r"_requireFromEntryPoint|msg\.sender\s*==\s*(?:address\s*\(\s*)?(?:entryPoint|"
-    r"_?entryPoint|ENTRY_POINT|_entryPoint\(\))"
-    r"|onlyEntryPoint|require\s*\(\s*msg\.sender\s*==")
+    r"_requireFromEntryPoint|onlyEntryPoint"
+    r"|msg\.sender\s*==\s*(?:address\s*\(\s*)?(?:entryPoint|"
+    r"_?entryPoint|ENTRY_POINT|_entryPoint\(\))")
 _ENTRY_FN_NAMES = (
     "validateUserOp", "validatePaymasterUserOp", "postOp", "executeUserOp",
     "execute", "executeBatch")
-# A spend/allowlist/limit gate inside a paymaster validation body.
+# A real per-user spend / allowlist / budget gate inside a paymaster validation
+# body. NOT a bare require( / > / < / revert — the canonical unbounded
+# VerifyingPaymaster always has a require(sig…)/validUntil> compare, so gating on
+# those suppressed the very case this detector targets. (#1024)
 _SPONSOR_GATE_RE = re.compile(
-    r"require\s*\(|allowlist|allowList|whitelist|isAllowed|sponsor(?:ed|ship)?"
-    r"|maxCost\s*<=|<=\s*maxCost|limit|budget|>\s*|<\s*|revert\b")
+    r"allowlist|allowList|whitelist|isAllowed|sponsor(?:ed|ship)?"
+    r"|maxCost\s*<=|<=\s*maxCost|\bbudget\b|\blimit\b|spendingCap|dailyLimit"
+    r"|perUser")
 # Banned environment reads during validation (ERC-7562).
 _BANNED_ENV_RE = re.compile(
     r"block\.timestamp|block\.number|block\.prevrandao|block\.coinbase"
