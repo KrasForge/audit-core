@@ -20,6 +20,10 @@ _STR_BYTES_PARAM_RE = re.compile(
 _ARRAY_PARAM_RE = re.compile(r"\b\w+\s*\[\s*\]\s*(?:memory|calldata|storage)?\s+(\w+)")
 _CODESIZE_RE = re.compile(r"\bextcodesize\s*\(|\.\s*code\s*\.\s*length|\bisContract\s*\(")
 _LINE_COMMENT_RE = re.compile(r"//.*$")
+# A dynamic-typed argument expression: a string literal, a `string` / dynamic
+# `bytes` value or cast. A fixed-width bytesNN (bytes32, ...) is NOT dynamic and
+# must not count toward a packed-encoding collision. (#1063)
+_DYNAMIC_EXPR_RE = re.compile(r'"|\bstring\b|\bbytes\b(?!\d)')
 
 
 @dataclass(frozen=True)
@@ -105,7 +109,7 @@ def _functions(text: str) -> list[_Func]:
 
 
 def _dynamic_arg(arg: str, dynamic: frozenset[str]) -> bool:
-    return ('"' in arg or "[" in arg or "bytes" in arg or "string" in arg
+    return (_DYNAMIC_EXPR_RE.search(arg) is not None or "[" in arg
             or arg in dynamic)
 
 
