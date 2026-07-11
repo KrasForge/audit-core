@@ -46,14 +46,25 @@ def _attr(obj, key: str, default=""):
     return getattr(obj, key, default)
 
 
+# Report findings worth a live-variant monitor: the exploitable severities an
+# operator watches for a re-occurrence of. Lower / informational findings are not
+# "attack vectors to expect a live variant of" (doc 10.1), so they are skipped.
+_LIVE_VARIANT_SEVERITIES = frozenset({"critical", "high", "medium"})
+# Bound the finding-derived monitors so the live plan stays actionable, mirroring
+# the invariant-monitor cap above.
+_FINDING_MONITOR_CAP = 10
+
+
 def _derive_monitors(
     actors: dict,
     value_flow: dict,
     invariants: dict,
     remediation: dict,
     fingerprint: dict | None = None,
+    report: dict | None = None,
 ) -> list[Monitor]:
     fingerprint = fingerprint or {}
+    report = report or {}
     monitors: list[Monitor] = []
 
     def _add(**kw) -> None:
@@ -148,6 +159,41 @@ def _derive_monitors(
                 threshold="",
                 severity="medium",
             )
+
+    # Known-finding monitors — each material audit finding is a proven attack
+    # vector to watch for a live variant of on-chain. Doc 10.1 lists report.json
+    # `findings[]` as the incident-response input ("known attack vectors to expect
+    # a live variant of"), and the 10.1.5 worked example places findings-derived
+    # monitors in `monitoringPlan.monitors[]`. Deduped by id (fallback title),
+    # restricted to material severities, and capped to keep the plan actionable.
+    # Absent report / findings → no monitors (clean no-op). This is the 10A-side
+    # consumption of the threaded report; the 10.4 bounty dedup / triage baseline
+    # is seeded separately in 10C (#1252). (#1241)
+    seen_findings: set[str] = set()
+    emitted = 0
+    for f in (report.get("findings") or []):
+        if emitted >= _FINDING_MONITOR_CAP:
+            break
+        if not isinstance(f, dict):
+            continue
+        sev = str(f.get("severity", "") or "").strip().lower()
+        if sev not in _LIVE_VARIANT_SEVERITIES:
+            continue
+        fid = str(f.get("id") or "").strip()
+        title = str(f.get("title") or "").strip()
+        key = fid or title
+        if not key or key in seen_findings:
+            continue
+        seen_findings.add(key)
+        label = f"{fid} ({title})" if fid and title else key
+        _add(
+            type="known-finding",
+            tool="custom-watcher",
+            trigger=f"live variant of known finding: {label}"[:200],
+            threshold="known attack pattern re-observed on-chain",
+            severity=sev,
+        )
+        emitted += 1
 
     return monitors
 
@@ -554,7 +600,7 @@ def run_monitoring_setup(
     # 10.2 — Live monitoring plan.
     mon.monitoringPlan = MonitoringPlan(
         monitors=_derive_monitors(
-            actors, value_flow, invariants, remediation, fingerprint,
+            actors, value_flow, invariants, remediation, fingerprint, report,
         ),
     )
 

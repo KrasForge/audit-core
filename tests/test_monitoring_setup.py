@@ -85,3 +85,33 @@ def test_triage_sla_populated_by_10a(tmp_path):
     mon = run_monitoring_setup(tmp_path, recon={"activeBountyProgram": True})
     assert mon.bugBounty.triageSLA.acknowledge == "24h"
     assert mon.bugBounty.triageSLA.validate == "72h"
+
+
+def test_report_findings_seed_known_finding_monitors(tmp_path):
+    # #1241: the threaded report.json is the documented 10.1 incident-response
+    # input ("known attack vectors to expect a live variant of"). 10A now reads
+    # it: each material finding becomes a known-finding monitor in the live plan.
+    report = {"findings": [
+        {"id": "C-01", "title": "price manipulation", "severity": "critical"},
+        {"id": "H-02", "title": "reentrancy on withdraw", "severity": "high"},
+        {"id": "L-09", "title": "missing event", "severity": "low"},  # skipped
+    ]}
+    mon = run_monitoring_setup(tmp_path, report=report)
+    kf = [m for m in mon.monitoringPlan.monitors if m.type == "known-finding"]
+    # Only the material (critical/high) findings seed monitors; low is skipped.
+    assert len(kf) == 2
+    triggers = " ".join(m.trigger for m in kf)
+    assert "C-01" in triggers and "H-02" in triggers
+    assert "L-09" not in triggers
+    # severity is carried through from the finding.
+    assert {m.severity for m in kf} == {"critical", "high"}
+
+
+def test_absent_report_findings_is_clean_noop(tmp_path):
+    # #1241: no report / empty findings → no known-finding monitors (no-op),
+    # so an absent report never fabricates a live-variant watcher.
+    for report in (None, {}, {"findings": []}):
+        kwargs = {} if report is None else {"report": report}
+        mon = run_monitoring_setup(tmp_path, **kwargs)
+        assert [m for m in mon.monitoringPlan.monitors
+                if m.type == "known-finding"] == []

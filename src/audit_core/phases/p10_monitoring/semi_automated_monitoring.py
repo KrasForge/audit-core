@@ -203,6 +203,45 @@ def invariant_watcher(monitor: dict, expression: str) -> str:
     )
 
 
+# ── 10B.3b  Known-finding live-variant watchers ────────────────────────
+
+
+def known_finding_watcher(monitor: dict) -> str:
+    """Runtime watcher for a live variant of a known audit finding.
+
+    Materialises a ``known-finding`` monitor — which 10A derives from
+    ``report.json`` ``findings[]`` per doc 10.1's incident-response input
+    ("known attack vectors to expect a live variant of") — into a runnable
+    Forta stub that fires when the previously-reported attack pattern recurs
+    on-chain, routing to the same 10.1 escalation. (#1241)
+    """
+    desc = monitor.get("trigger", "") or monitor.get("id", "")
+    return (
+        "const { Finding, FindingSeverity, FindingType } = "
+        'require("forta-agent");\n\n'
+        "// Known-finding live-variant watcher\n"
+        f"// {desc}\n"
+        "// Fires when a previously-reported attack pattern recurs on-chain,\n"
+        "// routing to the 10.1 incident-response escalation.\n"
+        "async function handleTransaction(txEvent) {\n"
+        "  const findings = [];\n"
+        "  // TODO: encode the known finding's attack signature and match it\n"
+        "  const recurred = false;\n"
+        "  if (recurred) {\n"
+        "    findings.push(Finding.fromObject({\n"
+        '      name: "Known-finding live variant",\n'
+        f'      alertId: "{_ident(monitor.get("id", "FINDING"))}",\n'
+        f"      severity: FindingSeverity.{_forta_severity(monitor)},\n"
+        "      type: FindingType.Exploit,\n"
+        "      metadata: {},\n"
+        "    }));\n"
+        "  }\n"
+        "  return findings;\n"
+        "}\n\n"
+        "module.exports = { handleTransaction };\n"
+    )
+
+
 # ── 10B.4  Tenderly alert rules ────────────────────────────────────────
 
 
@@ -472,6 +511,16 @@ def run_semi_automated_monitoring(
             scaffolds.append(MonitorScaffold(
                 id=f"S-{mid}", type="invariant-watcher", tool="custom-watcher",
                 path=path, description="Runtime invariant watcher",
+                sourceMonitorId=mid,
+            ))
+        elif mtype == "known-finding":
+            # Known audit finding (from report.json findings[], derived in 10A)
+            # → runnable live-variant watcher so a re-occurrence trips 10.1. (#1241)
+            rel = f"findings/known_finding_{_ident(mid)}.js"
+            path = _write(scaffold_dir, rel, known_finding_watcher(mon))
+            scaffolds.append(MonitorScaffold(
+                id=f"S-{mid}", type="known-finding-watcher", tool="custom-watcher",
+                path=path, description="Known-finding live-variant watcher",
                 sourceMonitorId=mid,
             ))
         elif mtype in ("failed-tx", "threshold"):

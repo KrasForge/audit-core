@@ -165,3 +165,41 @@ def test_10a_no_upgrade_monitor_when_not_upgradeable(tmp_path):
     for fp in ({}, {"upgradeModel": "none"}, {"upgradeModel": ""}):
         mon = run_automated_monitoring(tmp_path, fingerprint=fp)
         assert "upgrade" not in {m.type for m in mon.monitoringPlan.monitors}
+
+
+def test_known_finding_monitor_produces_watcher_scaffold(tmp_path):
+    # #1241: a 10A known-finding monitor (derived from report.json findings[])
+    # is materialised into a runnable live-variant watcher scaffold by 10B, so
+    # the threaded report is consumed end-to-end rather than left inert.
+    monitoring = {"monitoringPlan": {"monitors": [
+        {"id": "M9", "type": "known-finding", "severity": "high",
+         "trigger": "live variant of known finding: H-02 (reentrancy)"},
+    ]}}
+    scaffolds, _ = run_semi_automated_monitoring(
+        tmp_path, monitoring, output_dir=tmp_path,
+    )
+    kf = [s for s in scaffolds if s.sourceMonitorId == "M9"]
+    assert len(kf) == 1
+    assert kf[0].type == "known-finding-watcher"
+    written = (tmp_path / kf[0].path).read_text()
+    assert "FindingSeverity.High" in written
+    assert "H-02" in written
+
+
+def test_report_findings_flow_10a_to_10b_scaffold(tmp_path):
+    # #1241: end-to-end — a present report.json seeds a known-finding monitor in
+    # 10A that 10B turns into a watcher scaffold; an absent report is a no-op.
+    report = {"findings": [
+        {"id": "C-01", "title": "oracle manipulation", "severity": "critical"},
+    ]}
+    plan = run_automated_monitoring(tmp_path, report=report).to_dict()
+    scaffolds, _ = run_semi_automated_monitoring(
+        tmp_path, plan, report=report, output_dir=tmp_path,
+    )
+    assert any(s.type == "known-finding-watcher" for s in scaffolds)
+
+    empty_plan = run_automated_monitoring(tmp_path).to_dict()
+    empty_scaffolds, _ = run_semi_automated_monitoring(
+        tmp_path, empty_plan, output_dir=tmp_path,
+    )
+    assert not any(s.type == "known-finding-watcher" for s in empty_scaffolds)
