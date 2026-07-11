@@ -760,6 +760,11 @@ class Fingerprint:
     unusualPatterns: list[str] = field(default_factory=list)
     specialistModule: str = ""
     notes: str = ""
+    # Parsed solidity-metrics output (cyclomatic/complexity data). Doc 1.2.1.6
+    # feeds this into fingerprint.json so complexity-driven prioritization (Q20)
+    # has data to consume. Empty dict when the tool is absent or produced no
+    # parseable output (degraded run).
+    complexityMetrics: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return asdict(self)

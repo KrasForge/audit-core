@@ -587,6 +587,13 @@ def run_surface_scan(
 
             _run_sol2uml(source_root, output_dir)
             _run_forge_doc(repo, output_dir)
-            _run_solidity_metrics(source_root, output_dir)
+            # Carry the parsed cyclomatic/complexity metrics onto the
+            # Fingerprint (doc 1.2.1.6) instead of only saving raw output, so
+            # complexity-driven prioritization (Q20) can consume them from
+            # fingerprint.json. Stays empty on a degraded run (tool absent /
+            # unparseable output → None).
+            metrics = _run_solidity_metrics(source_root, output_dir)
+            if metrics:
+                fp.complexityMetrics = metrics
 
     return fp

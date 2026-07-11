@@ -168,6 +168,63 @@ def test_run_surface_scan_basic_repo(tmp_path: Path) -> None:
     assert isinstance(fp.to_dict(), dict)
 
 
+def test_surface_scan_populates_complexity_metrics(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """Parsed solidity-metrics output must reach Fingerprint.complexityMetrics
+    (doc 1.2.1.6) and serialize into fingerprint.json — regression for #917."""
+    _write(
+        tmp_path / "src" / "Vault.sol",
+        "pragma solidity ^0.8.0;\ncontract Vault { function f() external {} }\n",
+    )
+
+    import audit_core.phases.p1_fingerprinting.surface_scan as ss
+
+    fake_metrics = {
+        "total": {"cyclomatic": 7, "nsloc": 42},
+        "average": {"complexity": 2.5},
+    }
+    # Stub the shelled-out Solidity tools so the test is hermetic.
+    monkeypatch.setattr(ss, "_run_slither_summary", lambda repo: "")
+    monkeypatch.setattr(ss, "_run_sol2uml", lambda root, out: None)
+    monkeypatch.setattr(ss, "_run_forge_doc", lambda repo, out: None)
+    monkeypatch.setattr(ss, "_run_solidity_metrics", lambda root, out: fake_metrics)
+
+    fp = run_surface_scan(
+        tmp_path, {}, {}, output_dir=tmp_path / "out", skip_tools=False,
+    )
+    assert fp.complexityMetrics == fake_metrics
+    # Must survive serialization so it lands in fingerprint.json.
+    assert fp.to_dict()["complexityMetrics"] == fake_metrics
+
+
+def test_surface_scan_complexity_metrics_empty_when_degraded(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """complexityMetrics stays an empty dict when solidity-metrics yields
+    nothing (tool absent / unparseable → None) — the degraded path."""
+    _write(
+        tmp_path / "src" / "Vault.sol",
+        "pragma solidity ^0.8.0;\ncontract Vault {}\n",
+    )
+
+    import audit_core.phases.p1_fingerprinting.surface_scan as ss
+
+    monkeypatch.setattr(ss, "_run_slither_summary", lambda repo: "")
+    monkeypatch.setattr(ss, "_run_sol2uml", lambda root, out: None)
+    monkeypatch.setattr(ss, "_run_forge_doc", lambda repo, out: None)
+    monkeypatch.setattr(ss, "_run_solidity_metrics", lambda root, out: None)
+
+    fp = run_surface_scan(
+        tmp_path, {}, {}, output_dir=tmp_path / "out", skip_tools=False,
+    )
+    assert fp.complexityMetrics == {}
+
+    # And when tools are skipped entirely, the field defaults to empty too.
+    fp_skipped = run_surface_scan(tmp_path, {}, {}, skip_tools=True)
+    assert fp_skipped.complexityMetrics == {}
+
+
 # ── Soroban / Rust support ─────────────────────────────────────────────────
 
 
