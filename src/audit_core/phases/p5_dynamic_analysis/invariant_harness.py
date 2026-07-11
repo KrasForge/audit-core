@@ -177,9 +177,11 @@ def generate_invariants(
         f'import {{{target_contract}}} from "{import_path}";',
         'import {Handler} from "./Handler.sol";',
     ]
-    if handlers:
-        imports.insert(
-            1, 'import {FuzzSelector} from "forge-std/StdInvariant.sol";')
+    # NB: do NOT import FuzzSelector — it is a struct nested inside StdInvariant,
+    # not a file-level export, so `import {FuzzSelector} from ".../StdInvariant.sol"`
+    # fails to compile ("Declaration FuzzSelector not found"). The generated
+    # `contract Invariants is Test` inherits StdInvariant transitively (forge-std
+    # Test ⊃ StdInvariant), so FuzzSelector / targetSelector resolve already. (#1116)
     lines = [
         "// SPDX-License-Identifier: UNLICENSED",
         "pragma solidity ^0.8.13;",
