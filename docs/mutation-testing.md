@@ -35,12 +35,16 @@ it and folds any per-mutant verdicts into a real score. Verdicts are read from a
 
 ```json
 { "verdicts": [ { "id": "M0001", "status": "killed" },
-                { "file": "src/Vault.sol", "line": 88, "status": "survived" } ] }
+                { "file": "src/Vault.sol", "line": 88, "operator": "ROR",
+                  "status": "survived" } ] }
 ```
 
 `status` is one of `killed | survived | timeout | uncovered`; a mutant is
-addressed by its `id` or by `file:line`. Absent an engine the plan stands on its
-own and the score is left unset (`status: "planned"`).
+addressed by its `id` or by `file:line:operator`. The `operator` is required for
+location addressing — several mutants can share one line (e.g. ROR + BOR on a
+single relation), so a bare `file:line` would fold onto every mutant there and
+corrupt the score (issue #1133). Absent an engine the plan stands on its own and
+the score is left unset (`status: "planned"`).
 
 ## Output
 

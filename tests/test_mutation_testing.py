@@ -146,13 +146,27 @@ def test_apply_verdicts_by_id_and_location():
     from audit_core.models import Mutant
 
     muts = [
-        Mutant(id="M0001", file="src/C.sol", line=5),
-        Mutant(id="M0002", file="src/C.sol", line=6),
+        Mutant(id="M0001", file="src/C.sol", line=5, operator="ROR"),
+        Mutant(id="M0002", file="src/C.sol", line=6, operator="AOR"),
     ]
-    applied = _apply_verdicts(muts, {"M0001": "killed", "src/C.sol:6": "survived"})
+    # id addressing for the first, file:line:operator addressing for the second.
+    applied = _apply_verdicts(
+        muts, {"M0001": "killed", "src/C.sol:6:AOR": "survived"},
+    )
     assert applied == 2
     assert muts[0].status == "killed"
     assert muts[1].status == "survived"
+
+
+def test_apply_verdicts_ignores_bare_file_line():
+    """A line-only verdict must not stamp a mutant: it would fold onto every
+    mutant sharing the line (issue #1133). Only id / file:line:operator score."""
+    from audit_core.models import Mutant
+
+    muts = [Mutant(id="M0001", file="src/C.sol", line=6, operator="AOR")]
+    applied = _apply_verdicts(muts, {"src/C.sol:6": "survived"})
+    assert applied == 0
+    assert muts[0].status == "candidate"
 
 
 def test_load_verdicts_reads_interchange_file(tmp_path):
@@ -161,14 +175,54 @@ def test_load_verdicts_reads_interchange_file(tmp_path):
     (p5 / "mutation-verdicts.json").write_text(json.dumps({
         "verdicts": [
             {"id": "M0001", "status": "killed"},
-            {"file": "src/C.sol", "line": 6, "status": "survived"},
+            {"file": "src/C.sol", "line": 6, "operator": "AOR",
+             "status": "survived"},
+            {"file": "src/C.sol", "line": 7, "status": "killed"},  # no op → dropped
             {"id": "M0003", "status": "bogus"},  # invalid status dropped
         ]
     }))
     v = _load_verdicts(tmp_path)
     assert v["M0001"] == "killed"
-    assert v["src/C.sol:6"] == "survived"
+    assert v["src/C.sol:6:AOR"] == "survived"
+    assert "src/C.sol:7" not in v  # bare file:line is never a scoring key
     assert "M0003" not in v
+
+
+def test_same_line_mutants_scored_independently(tmp_path, monkeypatch):
+    """Lock-in for #1133: two mutants on the *same* file:line receive distinct
+    verdicts (addressed by operator) instead of one folded status.
+
+    `require(a >= b)` generates guard-removal + ROR + BOR all on line 3. Killing
+    the ROR while the BOR survives must count *both* — the score must reflect
+    1 killed / 1 survived (0.5), not collapse the line to a single verdict."""
+    body = (
+        "contract C {\n"
+        "    function f(uint a, uint b) public pure {\n"
+        "        require(a >= b);\n"
+        "    }\n}\n"
+    )
+    repo = _repo(tmp_path, body=body)
+    out = repo
+    monkeypatch.setattr(mt.runner, "which", lambda name: True)
+    monkeypatch.setattr(mt.runner, "run", lambda *a, **k: None)
+
+    p5 = out / "p5_dynamic_analysis"
+    p5.mkdir(parents=True)
+    (p5 / "mutation-verdicts.json").write_text(json.dumps({
+        "verdicts": [
+            {"file": "src/C.sol", "line": 3, "operator": "ROR", "status": "killed"},
+            {"file": "src/C.sol", "line": 3, "operator": "BOR", "status": "survived"},
+        ]
+    }))
+
+    res = run_mutation_testing(repo, output_dir=out, skip_tools=False)
+    assert res["status"] == "run"
+    assert res["killed"] == 1 and res["survived"] == 1
+    assert res["mutationScore"] == 0.5
+    # the two same-line mutants carry different statuses — not collapsed.
+    by_op = {m["operator"]: m["status"] for m in res["mutants"]}
+    assert by_op["ROR"] == "killed"
+    assert by_op["BOR"] == "survived"
 
 
 def test_run_folds_verdicts_into_score(tmp_path, monkeypatch):
