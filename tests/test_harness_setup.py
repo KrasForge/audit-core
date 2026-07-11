@@ -39,8 +39,13 @@ def test_target_selector_restricts_to_state_changing_handlers():
     assert "targetSelector(FuzzSelector({addr: address(handler), selectors: selectors}));" in suite
 
 
-def test_fuzzselector_imported_when_selectors_used():
-    assert 'import {FuzzSelector} from "forge-std/StdInvariant.sol";' in _suite()
+def test_fuzzselector_not_imported_as_file_export():
+    # #1116: FuzzSelector is a struct nested in StdInvariant, not a file-level
+    # export — importing it fails to compile. It must NOT be imported, but is
+    # still usable in the wiring via the Test ⊃ StdInvariant inheritance.
+    suite = _suite()
+    assert 'import {FuzzSelector} from "forge-std/StdInvariant.sol";' not in suite
+    assert "FuzzSelector({addr: address(handler)" in suite  # used via inheritance
 
 
 def test_still_wires_target_contract():
