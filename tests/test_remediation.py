@@ -141,7 +141,10 @@ def test_verify_single_fix_with_match() -> None:
         commits, skip_tools=True,
     )
     assert v.findingId == "H-01"
-    assert v.status == "fix-identified"
+    # The commit references H-01 but there is no verifiable substantive code
+    # change at the finding locus (fake hash, no diff), so per the #1221
+    # evidence gate this is "fix-referenced", not "fix-identified".
+    assert v.status == "fix-referenced"
     assert v.commitHash == "abc123"
 
 
@@ -150,7 +153,9 @@ def test_verify_single_fix_case_insensitive() -> None:
     v = _verify_single_fix(
         Path("/tmp"), "H-01", {}, commits, skip_tools=True,
     )
-    assert v.status == "fix-identified"
+    # Case-insensitive id match still references the commit; without a
+    # verifiable code change it resolves to "fix-referenced" (#1221).
+    assert v.status == "fix-referenced"
 
 
 def test_verify_fixes_multiple(tmp_path: Path) -> None:
@@ -169,7 +174,8 @@ def test_verify_fixes_multiple(tmp_path: Path) -> None:
         fixes = verify_fixes(tmp_path, findings, skip_tools=True)
     assert len(fixes) == 2
     statuses = {f.findingId: f.status for f in fixes}
-    assert statuses["H-01"] == "fix-identified"
+    # Commit references H-01 but carries no verifiable code change (#1221).
+    assert statuses["H-01"] == "fix-referenced"
     assert statuses["M-01"] == "no-fix-found"
 
 

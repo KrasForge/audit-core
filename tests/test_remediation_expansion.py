@@ -134,7 +134,9 @@ def test_verify_fixes_no_validated_findings_regression(tmp_path: Path) -> None:
     ):
         fixes = verify_fixes(tmp_path, findings, skip_tools=True)
     assert len(fixes) == 1
-    assert fixes[0].status == "fix-identified"
+    # A commit message that merely references the id, with no verifiable
+    # code change at the locus, is "fix-referenced" not "fix-identified" (#1221).
+    assert fixes[0].status == "fix-referenced"
     assert fixes[0].pocResult == ""
 
 
