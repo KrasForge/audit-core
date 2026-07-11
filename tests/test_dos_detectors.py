@@ -67,6 +67,54 @@ contract Escrow {
 """
 
 
+# #1065: the array length is cached in a local before the loop, so the loop
+# header (`i < len`) never names the state array — but it is still unbounded.
+CACHED_LENGTH = """
+contract Airdrop {
+    address[] public recipients;
+    mapping(address => uint256) public owed;
+
+    function payout() external {
+        uint256 len = recipients.length;
+        for (uint256 i = 0; i < len; i++) {
+            owed[recipients[i]] += 1;
+        }
+    }
+}
+"""
+
+# A cached *calldata* length is paid for by the caller, not griefable.
+CACHED_CALLDATA_LENGTH = """
+contract Safe {
+    function sum(uint256[] calldata xs) external pure returns (uint256 s) {
+        uint256 n = xs.length;
+        for (uint256 i = 0; i < n; i++) {
+            s += xs[i];
+        }
+    }
+}
+"""
+
+# A length cache in one function must not flag an unrelated loop in another.
+CACHE_IN_OTHER_FUNCTION = """
+contract Two {
+    address[] public queue;
+
+    function drain() external {
+        uint256 len = queue.length;
+        delete queue;
+        len;
+    }
+
+    function loop(uint256[] memory xs) external pure returns (uint256 s) {
+        for (uint256 len = 0; len < xs.length; len++) {
+            s += xs[len];
+        }
+    }
+}
+"""
+
+
 def _shapes(src: str) -> set[str]:
     return {i.shape for i in find_dos_issues([("C.sol", src)])}
 
@@ -92,6 +140,23 @@ def test_lowlevel_call_in_loop_flagged():
 def test_calldata_loop_not_flagged():
     # xs is a calldata parameter, not a growable state array
     assert "unbounded-loop" not in _shapes(BOUNDED_CALLDATA)
+
+
+def test_cached_length_state_loop_flagged():
+    # #1065: a loop bounded by a cached state-array length is still unbounded.
+    issues = find_dos_issues([("C.sol", CACHED_LENGTH)])
+    hits = [i for i in issues if i.shape == "unbounded-loop"]
+    assert hits and "recipients" in hits[0].snippet
+
+
+def test_cached_calldata_length_not_flagged():
+    # A cached calldata length is caller-paid, not griefable.
+    assert "unbounded-loop" not in _shapes(CACHED_CALLDATA_LENGTH)
+
+
+def test_length_cache_scoped_to_function():
+    # #1065: a cache in one function must not flag a loop in another.
+    assert "unbounded-loop" not in _shapes(CACHE_IN_OTHER_FUNCTION)
 
 
 def test_pull_payment_clean():
