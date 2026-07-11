@@ -31,6 +31,7 @@ from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
     run_mythril_bytecode,
     run_panoramix,
     run_transient_storage_analysis,
+    score_gas_cliff_functions,
 )
 
 
@@ -762,20 +763,14 @@ class TestRunDispatcherTopologyAnalysis:
         result = run_dispatcher_topology_analysis(bc, tmp_path, output_dir=tmp_path)
         assert result.findings == []
 
-    def test_selector_collision_detected(self, tmp_path: Path):
-        # Use the same selector twice — should trigger collision
+    def test_selector_collision_detector_removed(self, tmp_path: Path):
+        # #1035: selectors are deduped by `_extract_dispatcher_selectors`, so the
+        # equality-based collision detector could never fire (and distinct 4-byte
+        # selectors cannot collide in compiled bytecode). It was removed as dead.
         same_sel = "a9059cbb"
         bc_hex = _make_dispatcher_bc(same_sel) + _make_dispatcher_bc(same_sel)
-        # Manually craft a bytecode that has two identical PUSH4+EQ+JUMPI chains
-        # for the same selector (deduplication in extractor prevents double-report,
-        # collision detection is within the same scan window with different source)
-        # Instead, test collision by inserting two selectors with same hex in targets
-        # that are forced as two entries with same value
-        # This tests the detector path; actual triggering via real collision
         bc = [{"label": "Coll", "bytecode": bc_hex}]
         result = run_dispatcher_topology_analysis(bc, tmp_path, output_dir=tmp_path)
-        # The deduplication in _extract_dispatcher_selectors prevents duplicate
-        # entries, so no collision should be reported here
         detectors = [f.detector for f in result.findings]
         assert "dispatcher-selector-collision" not in detectors
 
@@ -847,21 +842,21 @@ class TestBuildJumpdestReachability:
     def test_no_jumpdests(self):
         # STOP
         bc = bytes([0x00])
-        reachable, all_jd = _build_jumpdest_reachability(bc)
+        reachable, all_jd, _ = _build_jumpdest_reachability(bc)
         assert all_jd == set()
 
     def test_reachable_jumpdest(self):
         # PUSH1 0x04 JUMP INVALID JUMPDEST STOP
         # 0x00: PUSH1  0x01: 0x04  0x02: JUMP  0x03: INVALID  0x04: JUMPDEST  0x05: STOP
         bc = bytes([0x60, 0x04, 0x56, 0xfe, 0x5b, 0x00])
-        reachable, all_jd = _build_jumpdest_reachability(bc)
+        reachable, all_jd, _ = _build_jumpdest_reachability(bc)
         assert 0x04 in all_jd
         assert 0x04 in reachable
 
     def test_unreachable_jumpdest(self):
         # STOP JUMPDEST STOP  — second JUMPDEST is never jumped to
         bc = bytes([0x00, 0x5b, 0x00])
-        reachable, all_jd = _build_jumpdest_reachability(bc)
+        reachable, all_jd, _ = _build_jumpdest_reachability(bc)
         assert 0x01 in all_jd
         # PC=0 is STOP → no fall-through to 0x01
         assert 0x01 not in reachable
@@ -901,6 +896,17 @@ class TestRunJumpdestDeadCodeAnalysis:
         result = run_jumpdest_dead_code_analysis(bc, tmp_path, output_dir=tmp_path)
         detectors = [f.detector for f in result.findings]
         assert "jumpdest-reachability" in detectors
+
+    def test_unresolved_jump_reported_incomplete_not_dead_code(self, tmp_path: Path):
+        # #1033: a stack-passed (unresolved) jump makes reachability incomplete,
+        # so an unreachable JUMPDEST is reported incomplete, not fabricated dead
+        # code. CALLER JUMP JUMPDEST STOP — the JUMP target is not a preceding PUSH.
+        bc_hex = bytes([0x33, 0x56, 0x5b, 0x00]).hex()
+        bc = [{"label": "T", "bytecode": bc_hex}]
+        result = run_jumpdest_dead_code_analysis(bc, tmp_path, output_dir=tmp_path)
+        detectors = [f.detector for f in result.findings]
+        assert "jumpdest-dead-code" not in detectors
+        assert "jumpdest-reachability-incomplete" in detectors
 
     def test_invalid_hex(self, tmp_path: Path):
         bc = [{"label": "T", "bytecode": "0xZZZZ"}]
@@ -1107,3 +1113,28 @@ class TestToolNamesExtended:
         assert "bytecode-upgrade-diff" in TOOL_NAMES
         assert "function-gas" in TOOL_NAMES
 
+
+
+class TestScoreGasCliffFunctions:
+    def test_parses_bare_hex_selector(self, tmp_path: Path):
+        # #1034: the producer writes bare 8-hex selectors (a9059cbb=120,000), not
+        # 0x-prefixed — they must still parse (only "(root)" survived before).
+        static_analysis = {"runs": [{"tool": "bytecode", "findings": [{
+            "detector": "function-gas-high",
+            "severity": "Medium",
+            "file": "Token",
+            "line": 0,
+            "description": (
+                "2 function(s) exceed 100,000 gas (worst-case estimate): "
+                "a9059cbb=120,000, (root)=55,000"
+            ),
+            "confidence": "Medium",
+        }]}]}
+        threat_model = {"reviewQueue": [{"entryPoint": "a9059cbb"}]}
+        results = score_gas_cliff_functions(static_analysis, threat_model)
+        selectors = {r["selector"] for r in results}
+        assert "a9059cbb" in selectors
+        assert "(root)" in selectors
+        named = next(r for r in results if r["selector"] == "a9059cbb")
+        assert named["worstCaseGas"] == 120000
+        assert named["inReviewQueue"] is True

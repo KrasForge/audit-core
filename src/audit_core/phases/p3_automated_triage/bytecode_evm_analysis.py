@@ -1406,25 +1406,10 @@ def run_dispatcher_topology_analysis(
                 confidence="Medium",
             ))
 
-        # Selector collision detection (birthday problem — 4 bytes)
-        if len(sel_hex_list) >= 2:
-            collisions: list[tuple[str, str]] = []
-            for idx_a in range(len(sel_hex_list)):
-                for idx_b in range(idx_a + 1, len(sel_hex_list)):
-                    if sel_hex_list[idx_a] == sel_hex_list[idx_b]:
-                        collisions.append((sel_hex_list[idx_a], sel_hex_list[idx_b]))
-            if collisions:
-                all_findings.append(StaticAnalysisFinding(
-                    detector="dispatcher-selector-collision",
-                    severity="High",
-                    file=label,
-                    line=0,
-                    description=(
-                        "Selector collision detected: "
-                        + "; ".join(f"{a}=={b}" for a, b in collisions[:5])
-                    ),
-                    confidence="High",
-                ))
+        # (A dispatcher selector-collision detector used to sit here, but
+        # `_extract_dispatcher_selectors` dedups selectors, so its equality check
+        # could never fire — and distinct 4-byte selectors cannot collide in
+        # compiled bytecode. Removed as dead. (#1035))
 
         # Global auth gate heuristic: CALLER opcode appears before any JUMPDEST
         caller_idx = next(
@@ -1603,7 +1588,7 @@ def run_transient_storage_analysis(
 
 # ── JUMPDEST reachability / dead-code detection (pure Python) ──────────────
 
-def _build_jumpdest_reachability(bc: bytes) -> tuple[set[int], set[int]]:
+def _build_jumpdest_reachability(bc: bytes) -> tuple[set[int], set[int], int]:
     """Static JUMPDEST reachability analysis via worklist.
 
     Returns ``(reachable_pcs, all_jumpdest_pcs)``.
@@ -1650,6 +1635,11 @@ def _build_jumpdest_reachability(bc: bytes) -> tuple[set[int], set[int]]:
     reachable: set[int] = set()
     visited: set[int] = set()
     worklist: list[int] = [0]
+    # JUMP/JUMPI whose target is not a statically-known JUMPDEST from the
+    # immediately-preceding PUSH — Solidity's internal-function returns push the
+    # target far from the consuming JUMP (stack-passed), so these are unresolved
+    # and the reachability set is incomplete. (#1033)
+    unresolved_jumps = 0
 
     while worklist:
         pc = worklist.pop()
@@ -1678,6 +1668,8 @@ def _build_jumpdest_reachability(bc: bytes) -> tuple[set[int], set[int]]:
             target = prev_push_val.get(pc)
             if target is not None and target in all_jd:
                 worklist.append(target)
+            else:
+                unresolved_jumps += 1  # stack-passed / computed target
             # No fall-through for JUMP
             continue
 
@@ -1685,6 +1677,8 @@ def _build_jumpdest_reachability(bc: bytes) -> tuple[set[int], set[int]]:
             target = prev_push_val.get(pc)
             if target is not None and target in all_jd:
                 worklist.append(target)
+            else:
+                unresolved_jumps += 1  # stack-passed / computed target
             worklist.append(next_pc)  # fall-through (condition false)
             continue
 
@@ -1697,7 +1691,7 @@ def _build_jumpdest_reachability(bc: bytes) -> tuple[set[int], set[int]]:
         # All other ops: fall through
         worklist.append(next_pc)
 
-    return reachable, all_jd
+    return reachable, all_jd, unresolved_jumps
 
 
 def run_jumpdest_dead_code_analysis(
@@ -1729,7 +1723,7 @@ def run_jumpdest_dead_code_analysis(
         except ValueError:
             continue
 
-        reachable, all_jd = _build_jumpdest_reachability(bc)
+        reachable, all_jd, unresolved = _build_jumpdest_reachability(bc)
 
         unreachable_jds = sorted(all_jd - reachable)
 
@@ -1761,7 +1755,25 @@ def run_jumpdest_dead_code_analysis(
             confidence="Medium",
         ))
 
-        if unreachable_jds:
+        if unreachable_jds and unresolved > 0:
+            # Reachability is incomplete: stack-passed return PCs (internal
+            # function calls) leave some jumps unresolved, so an "unreachable"
+            # JUMPDEST is not necessarily dead. Report the incompleteness rather
+            # than a fabricated dead-code / backdoor finding. (#1033)
+            all_findings.append(StaticAnalysisFinding(
+                detector="jumpdest-reachability-incomplete",
+                severity="Informational",
+                file=label,
+                line=0,
+                description=(
+                    f"reachability incomplete: {unresolved} dynamic jump(s) "
+                    "unresolved (stack-passed targets), so "
+                    f"{len(unreachable_jds)} JUMPDEST(s) could not be proven "
+                    "reachable — not necessarily dead code"
+                ),
+                confidence="Low",
+            ))
+        elif unreachable_jds:
             pcs_str = ", ".join(hex(p) for p in unreachable_jds[:20])
             severity = "Medium" if len(unreachable_jds) > 3 else "Low"
             all_findings.append(StaticAnalysisFinding(
@@ -1770,9 +1782,10 @@ def run_jumpdest_dead_code_analysis(
                 file=label,
                 line=0,
                 description=(
-                    f"{len(unreachable_jds)} unreachable JUMPDEST(s) detected — "
-                    "may indicate dead code, inline assembly backdoor, or "
-                    f"obfuscated entry point. PCs: {pcs_str}"
+                    f"{len(unreachable_jds)} unreachable JUMPDEST(s) detected "
+                    "(reachability complete — no unresolved jumps) — may indicate "
+                    "dead code, inline assembly backdoor, or obfuscated entry "
+                    f"point. PCs: {pcs_str}"
                     + (" …" if len(unreachable_jds) > 20 else "")
                 ),
                 confidence="Medium",
@@ -2215,7 +2228,7 @@ def run_function_gas_analysis(
             continue
 
         # Get JUMPDEST set
-        _, all_jd = _build_jumpdest_reachability(bc)
+        _, all_jd, _ = _build_jumpdest_reachability(bc)
 
         # Pre-build prev_push_map once per bytecode for gas path DFS
         prev_push_map = _build_prev_push_map(bc)
@@ -2976,8 +2989,12 @@ def score_gas_cliff_functions(
                 continue
             label = f.get("file", "")
             desc = f.get("description", "")
-            # Parse "selector=gas" pairs: e.g. "0xabc123=120,000" or "(root)=55,000"
-            pairs = re.findall(r"(0x[0-9a-fA-F]+|\(root\))=(\d[\d,]*)", desc)
+            # Parse "selector=gas" pairs. The producer writes bare 8-hex selectors
+            # (`a9059cbb=120,000`), not 0x-prefixed, so match a bare 4-byte
+            # selector too — else every named-function row failed to parse and only
+            # `(root)` survived. (#1034)
+            pairs = re.findall(
+                r"(0x[0-9a-fA-F]+|\b[0-9a-fA-F]{8}|\(root\))=(\d[\d,]*)", desc)
             for sel, gas_str in pairs:
                 gas = int(gas_str.replace(",", ""))
                 in_rq = sel.lower() in rq_names or label.lower() in rq_names
