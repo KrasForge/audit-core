@@ -3782,9 +3782,10 @@ async def remediation_finalize(
     findings = _upstream(o, "p4_manual_review", "findings.json")
     if not findings.get("findings"):
         findings = _upstream(o, "p7_severity_triage", "triaged-findings.json")
+    scope = _upstream(o, "p0_scoping", "scope.json")
     result = run_manual_remediation(
         r, remediation, review,
-        findings=findings,
+        findings=findings, scope=scope,
         auditor=auditor, date=date, verified_commit_range=commit_range,
         output_dir=p9,
     )

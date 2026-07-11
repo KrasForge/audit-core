@@ -117,13 +117,6 @@ def derive_statuses(
     fixes = _fix_status_map(remediation)
     review_map = {r.findingId: r for r in review.reviews}
 
-    finding_meta: dict[str, dict] = {}
-    for e in findings.get("findings") or []:
-        if isinstance(e, dict):
-            fid = e.get("id") or e.get("findingId") or ""
-            if fid:
-                finding_meta[fid] = e
-
     ids: list[str] = []
     for fid in list(fixes) + list(review_map):
         if fid and fid not in ids:
@@ -143,6 +136,14 @@ def derive_statuses(
             ))
             continue
 
+        # PoC re-run / regression signals — the phase-9 gate is "re-run each
+        # PoC; it must now revert" (9.md:66). A fix commit merely touching the
+        # finding's file is not verification.
+        poc = (fix.get("pocResult") or "").strip()
+        regression = (fix.get("regressionResult") or "").strip()
+        poc_refutes = poc == "exploit-still-works"
+        regression_fails = regression == "fail"
+
         # status
         if rv is not None and rv.classification == "mitigation":
             status = "mitigated"
@@ -150,24 +151,38 @@ def derive_statuses(
             status = "partial"
         elif fix.get("status") == "no-fix-found":
             status = "acknowledged"
-        elif fix.get("rootCauseAddressed") and fix.get("status") == "fix-identified":
+        elif poc_refutes or regression_fails:
+            # Re-run PoC still lands, or the fix breaks the suite → NOT fixed.
+            status = "partial"
+        elif (
+            fix.get("status") == "fix-identified"
+            and fix.get("rootCauseAddressed")
+        ):
             status = "fixed"
         elif fix.get("status") == "fix-identified":
             status = "partial"
         else:
             status = "acknowledged"
 
-        # verdict + note
+        # verdict + note — derived from status; never auto-accept an unreviewed
+        # or unresolved finding.
         note = ""
         if rv is not None and rv.suspicious:
             verdict = "reject"
             note = "; ".join(rv.suspiciousReasons)
-        elif not rv or not rv.storageLayoutSafe:
-            verdict = "reject" if (rv and not rv.storageLayoutSafe) else "accept"
-            if rv and not rv.storageLayoutSafe:
-                note = "storage layout may be unsafe for proxy"
-        else:
+        elif rv is not None and not rv.storageLayoutSafe:
+            verdict = "reject"
+            note = "storage layout may be unsafe for proxy"
+        elif status in ("fixed", "mitigated"):
             verdict = "accept"
+        elif status == "partial":
+            verdict = "reject"
+            if poc_refutes:
+                note = "re-run PoC still succeeds (exploit-still-works)"
+            elif regression_fails:
+                note = "regression suite fails after the fix"
+        else:  # acknowledged / unreviewed
+            verdict = ""
 
         statuses.append(RemediationStatus(
             findingId=fid, status=status, verdict=verdict, note=note,
@@ -181,8 +196,15 @@ def derive_statuses(
 def derive_residual_risks(
     statuses: list[RemediationStatus],
     findings: dict,
+    *,
+    owner: str = "",
 ) -> list[ResidualRisk]:
-    """9C.3 — everything not cleanly fixed becomes a tracked residual risk."""
+    """9C.3 — everything not cleanly fixed becomes a tracked residual risk.
+
+    *owner* — the party that owns the accepted risk going forward — comes from
+    the engagement metadata (the client), not from the finding (no finding
+    model carries an ``owner`` field).
+    """
     finding_meta: dict[str, dict] = {}
     for e in findings.get("findings") or []:
         if isinstance(e, dict):
@@ -199,7 +221,7 @@ def derive_residual_risks(
             findingId=st.findingId,
             description=meta.get("title", "") or meta.get("description", ""),
             severity=meta.get("severity", ""),
-            owner=meta.get("owner", ""),
+            owner=owner,
             mitigation=st.note or st.status,
         ))
     return residual
@@ -245,6 +267,7 @@ def run_manual_remediation(
     remediation_review: dict,
     *,
     findings: dict | None = None,
+    scope: dict | None = None,
     auditor: str = "",
     date: str = "",
     verified_commit_range: str = "",
@@ -259,10 +282,16 @@ def run_manual_remediation(
     review = _review_from_dict(remediation_review)
     rem.review = review
 
+    # Residual-risk owner: the client owns the accepted risk going forward.
+    engagement = (scope or {}).get("engagement") or {}
+    residual_owner = (engagement.get("client") or "").strip()
+
     rem.statuses = derive_statuses(
         remediation, review, findings, overrides=status_overrides,
     )
-    rem.residualRisks = derive_residual_risks(rem.statuses, findings)
+    rem.residualRisks = derive_residual_risks(
+        rem.statuses, findings, owner=residual_owner,
+    )
 
     letter = build_fix_review_letter(rem.statuses, rem.residualRisks)
     rem.signoff = RemediationSignoff(

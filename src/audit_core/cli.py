@@ -4551,6 +4551,7 @@ def _cmd_remediation_finalize(args: argparse.Namespace) -> None:
     output_dir = (
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
+    p0_dir = output_dir / "p0_scoping"
     p4_dir = output_dir / "p4_manual_review"
     p7_dir = output_dir / "p7_severity_triage"
     p9_dir = output_dir / "p9_remediation"
@@ -4566,10 +4567,14 @@ def _cmd_remediation_finalize(args: argparse.Namespace) -> None:
         args.findings, p4_dir / "findings.json",
         p7_dir / "triaged-findings.json", "findings.json",
     )
+    scope = _load_json(
+        getattr(args, "scope", None), p0_dir / "scope.json",
+        repo / "scope.json", "scope.json",
+    )
 
     result = run_manual_remediation(
         repo, remediation, review,
-        findings=findings,
+        findings=findings, scope=scope,
         auditor=args.auditor or "",
         date=args.date or "",
         verified_commit_range=args.commit_range or "",
