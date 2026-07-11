@@ -4454,6 +4454,7 @@ def _cmd_add_untested_invariant(args: argparse.Namespace) -> None:
 
 def _cmd_remediation_check(args: argparse.Namespace) -> None:
     from audit_core.phases.p9_remediation.automated_remediation import (
+        merge_remediation,
         run_automated_remediation,
     )
 
@@ -4505,7 +4506,10 @@ def _cmd_remediation_check(args: argparse.Namespace) -> None:
 
     out_path = p9_dir / "remediation.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    _emit(out_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+    # merge over any existing file so re-running 9A preserves 9B/9C fields (#1219)
+    existing_rem = _load_json(None, out_path, None, "remediation.json")
+    merged_rem = merge_remediation(existing_rem or None, result.to_dict())
+    _emit(out_path, merged_rem, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_monitoring_setup(args: argparse.Namespace) -> None:

@@ -3740,6 +3740,7 @@ async def remediation_check(
 ) -> dict:
     """Phase 9A — Remediation verification: fix verification, deployment, operational readiness."""
     from audit_core.phases.p9_remediation.automated_remediation import (
+        merge_remediation,
         run_automated_remediation,
     )
 
@@ -3767,7 +3768,10 @@ async def remediation_check(
         output_dir=p9,
         skip_tools=skip_tools,
     )
-    return await _write_and_return(p9 / "remediation.json", result.to_dict(), ctx)
+    # merge over any existing file so re-running 9A preserves 9B/9C fields (#1219)
+    existing_rem = _upstream(o, "p9_remediation", "remediation.json")
+    merged_rem = merge_remediation(existing_rem or None, result.to_dict())
+    return await _write_and_return(p9 / "remediation.json", merged_rem, ctx)
 
 
 # ── Phase 10 Tool ──────────────────────────────────────────────────────
