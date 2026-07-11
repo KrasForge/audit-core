@@ -65,7 +65,11 @@ def _handler_function(ep: EntryPoint) -> list[str]:
     body.append("vm.prank(actor);")
     args = [f"p{i}" if _is_fuzzable_uint(t) else _default_value(t)
             for i, t in enumerate(ep.param_types)]
-    body.append(f"target.{ep.name}({', '.join(args)});")
+    # Wrap the call in try/catch: under a `fail_on_revert = true` invariant
+    # config a precondition revert (onlyOwner hit by a pranked actor,
+    # withdraw > balance, …) would otherwise be ingested as a spurious
+    # high-severity invariant violation. Mirrors the Halmos harness. (#1143)
+    body.append(f"try target.{ep.name}({', '.join(args)}) {{}} catch {{}}")
 
     lines = [f"    function h_{ep.name}({', '.join(sig)}) public {{"]
     lines += [f"        {b}" for b in body]
