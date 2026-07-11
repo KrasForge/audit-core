@@ -346,7 +346,12 @@ class TestSelectPlatformTemplate:
         assert select_platform_template({"platform": "c4"}) == "markdown-c4"
 
     def test_cantina(self):
-        assert select_platform_template({"platform": "cantina"}) == "markdown-c4"
+        # Cantina has its own format, not C4's (#1209)
+        assert select_platform_template({"platform": "cantina"}) == "markdown-cantina"
+
+    def test_codehawks_and_hats(self):
+        assert select_platform_template({"platform": "codehawks"}) == "markdown-codehawks"
+        assert select_platform_template({"platform": "hats"}) == "markdown-hats"
 
     def test_sherlock(self):
         assert select_platform_template({"platform": "sherlock"}) == "markdown-sherlock"

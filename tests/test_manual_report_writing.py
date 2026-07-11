@@ -326,6 +326,20 @@ class TestApplyPlatformFormat:
         findings, _ = apply_platform_format(findings, SAMPLE_SCOPE_C4)
         assert "[C4]" in findings[0].platformNotes
 
+    def test_cantina_format_and_tag(self):
+        # Cantina maps to its own format and is tagged [Cantina], not [C4] (#1209)
+        findings = [ReportFinding(id="H-01", severity="Critical", poc="")]
+        findings, fmt = apply_platform_format(findings, {"platform": "cantina"})
+        assert fmt == "markdown-cantina"
+        assert "[Cantina]" in findings[0].platformNotes
+        assert "[C4]" not in findings[0].platformNotes
+
+    def test_codehawks_and_hats_formats(self):
+        for platform, expected in (("codehawks", "markdown-codehawks"),
+                                   ("hats", "markdown-hats")):
+            _, fmt = apply_platform_format(self._make_findings(), {"platform": platform})
+            assert fmt == expected
+
     def test_c4_has_poc_no_warning(self):
         findings = [ReportFinding(id="H-01", severity="High", poc="test()")]
         findings, _ = apply_platform_format(findings, SAMPLE_SCOPE_C4)
