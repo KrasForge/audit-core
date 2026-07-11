@@ -784,8 +784,10 @@ class TestComputeMutationScore:
         assert vault["killed"] == 1
 
     def test_empty(self):
+        # #1019: no mutants → unmeasured, not a fabricated 0% kill-rate.
         score = compute_mutation_score([])
-        assert score["overallScore"] == 0.0
+        assert score["overallScore"] is None
+        assert score["measured"] is False
         assert score["files"] == []
 
     def test_all_killed(self):
@@ -802,8 +804,10 @@ class TestRunGambit:
         assert len(result["files"]) == 2
 
     def test_empty_files(self, tmp_path: Path):
+        # #1019: no target files → nothing executed → unmeasured, not 0%.
         result = run_gambit(tmp_path, [], output_dir=tmp_path)
-        assert result["overallScore"] == 0.0
+        assert result["overallScore"] is None
+        assert result["measured"] is False
 
 
 SNAPSHOT_JSON = json.dumps({
