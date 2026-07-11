@@ -583,6 +583,102 @@ class TestP5Corroboration:
         assert f9.triagePreFill.realistic is True
 
 
+# ── #1273  threat model informs severity/confidence ─────────────────────
+
+class TestThreatModelInformsSeverity:
+    """severity-prep must READ the threaded p2 threat model, not just load it
+    (#1273). A finding that crosses a high-risk trust boundary or violates an
+    unenforced environment assumption has its confidence corroborated and answers
+    the 'violates assumptions?' triage question yes; without the threat model it
+    degrades unchanged."""
+
+    # realistic p2-shaped threat-model.json (cf. p2 environment_audit /
+    # trust_boundaries emitters): an unenforced assumption + a high-risk boundary
+    # on the oracle locus.
+    THREAT_MODEL = {
+        "environmentAssumptions": [
+            {
+                "assumption": "Oracle price freshness is validated before use",
+                "enforcedInCode": False,
+                "enforcementLocation": "",
+                "breakageConsequence": "Stale oracle price enables unfair liquidation",
+            },
+        ],
+        "trustBoundaries": [
+            {
+                "name": "Protocol ↔ oracle",
+                "crossingData": "Oracle provides external price data",
+                "riskLevel": "high",
+            },
+        ],
+        "topBugClasses": [
+            {"bugClass": "oracle manipulation", "rationale": "single price source"},
+        ],
+    }
+
+    # a finding on the oracle locus with exactly two intrinsic confidence signals
+    # (PoC + rootCause; impact is NOT numerically quantified).
+    ORACLE_FINDING = {
+        "id": "F-1",
+        "classification": "oracle-abuse",
+        "title": "Stale oracle price used in liquidation",
+        "rootCause": "getPrice lacks a staleness check",
+        "impact": "users liquidated unfairly",
+        "poc": "function test_stale() {}",
+    }
+
+    def test_confidence_lifted_by_threat_model(self):
+        # Two intrinsic signals → medium; threat corroboration adds one → high.
+        spf = SeverityPrepFinding(findingId="F-1")
+        score_confidence([spf], [self.ORACLE_FINDING], None, self.THREAT_MODEL)
+        assert spf.confidenceScore.autoConfidence == "high"
+
+    def test_confidence_unchanged_without_threat_model(self):
+        # No threat model → the finding stays at its intrinsic two-signal band.
+        spf = SeverityPrepFinding(findingId="F-1")
+        score_confidence([spf], [self.ORACLE_FINDING], None, {})
+        assert spf.confidenceScore.autoConfidence == "medium"
+
+    def test_violates_assumptions_set_by_threat_model(self):
+        # oracle-abuse is not a trust-violation classification, so the flag is set
+        # only because the finding maps to the unenforced assumption / boundary.
+        spf = SeverityPrepFinding(findingId="F-1", accessLevel="permissionless")
+        prefill_triage([spf], [self.ORACLE_FINDING], None, self.THREAT_MODEL)
+        assert spf.triagePreFill.violatesAssumptions is True
+
+    def test_violates_assumptions_unset_without_threat_model(self):
+        spf = SeverityPrepFinding(findingId="F-1", accessLevel="permissionless")
+        prefill_triage([spf], [self.ORACLE_FINDING], None, {})
+        assert spf.triagePreFill.violatesAssumptions is False
+
+    def test_unrelated_finding_not_matched(self):
+        # A finding on a different locus must not be swept up by the threat model.
+        unrelated = {
+            "id": "F-2", "classification": "misconfiguration",
+            "title": "Missing zero-address check in constructor",
+            "rootCause": "no validation", "impact": "constructor bricked", "poc": "",
+        }
+        spf = SeverityPrepFinding(findingId="F-2", accessLevel="permissionless")
+        prefill_triage([spf], [unrelated], None, self.THREAT_MODEL)
+        assert spf.triagePreFill.violatesAssumptions is False
+
+    def test_orchestrator_threads_threat_model(self, tmp_path: Path):
+        # End-to-end: the loaded-but-unused threat_model is now actually read, so
+        # the oracle finding's confidence is lifted through the orchestrator and
+        # degrades to the intrinsic band when the threat model is empty.
+        data = {"findings": [self.ORACLE_FINDING]}
+        with_tm = run_automated_severity_prep(
+            tmp_path, data, {}, {"platform": "code4rena"}, self.THREAT_MODEL,
+        )
+        without_tm = run_automated_severity_prep(
+            tmp_path, data, {}, {"platform": "code4rena"}, {},
+        )
+        assert with_tm.findings[0].confidenceScore.autoConfidence == "high"
+        assert without_tm.findings[0].confidenceScore.autoConfidence == "medium"
+        assert with_tm.findings[0].triagePreFill.violatesAssumptions is True
+        assert without_tm.findings[0].triagePreFill.violatesAssumptions is False
+
+
 # ── 7A.4  Platform Rubric Lookup ────────────────────────────────────────
 
 class TestLookupPlatformRubric:

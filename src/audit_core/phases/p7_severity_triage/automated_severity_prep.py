@@ -24,6 +24,10 @@ from audit_core.models import (
     SeverityPrep,
     SeverityPrepFinding,
 )
+from audit_core.phases.p7_severity_triage.threat_context import (
+    build_threat_context,
+    finding_threat_signals,
+)
 from audit_core.runner import log, save_raw
 
 PHASE = "7A"
@@ -208,6 +212,7 @@ def prefill_triage(
     prep_findings: list[SeverityPrepFinding],
     findings: list[dict],
     test_results: dict | None = None,
+    threat_model: dict | None = None,
 ) -> None:
     """7A.2 — Pre-populate triage question answers from finding metadata.
 
@@ -215,6 +220,13 @@ def prefill_triage(
     exploit p5 actually reproduced (``test_results`` violation tagged with its
     id) is realistic on objective evidence. When p5 did not run, we fall back to
     the intrinsic PoC signal rather than downgrading. (#1263)
+
+    ``violatesAssumptions`` additionally reads the p2 ``threat_model`` (loaded and
+    threaded here but historically never read, #1273): a finding that crosses a
+    high-risk trust boundary or violates an unenforced environment assumption
+    answers the "violates protocol assumptions?" triage question yes even when its
+    classification is not ``trust-violation``. Degrades to the classification-only
+    answer when the threat model is empty/absent.
     """
     # Build lookup for original finding data
     finding_map: dict[str, dict] = {}
@@ -224,6 +236,7 @@ def prefill_triage(
             finding_map[fid] = f
 
     reproduced_ids = _reproduced_finding_ids(test_results)
+    threat_ctx = build_threat_context(threat_model)
 
     for spf in prep_findings:
         orig = finding_map.get(spf.findingId, {})
@@ -257,9 +270,14 @@ def prefill_triage(
             classification in _THEFT_CLASSIFICATIONS
         )
 
-        # Violates assumptions
+        # Violates assumptions — a trust-violation classification, OR the threat
+        # model says this finding crosses a high-risk trust boundary / violates an
+        # unenforced environment assumption the protocol relies on. (#1273)
+        threat_sig = finding_threat_signals(orig, threat_ctx)
         spf.triagePreFill.violatesAssumptions = (
             classification in _TRUST_VIOLATION_CLASSIFICATIONS
+            or threat_sig.violates_assumption
+            or threat_sig.crosses_boundary
         )
 
         # Chainable — detect by title/rootCause similarity across findings
@@ -319,6 +337,7 @@ def score_confidence(
     prep_findings: list[SeverityPrepFinding],
     findings: list[dict],
     test_results: dict | None = None,
+    threat_model: dict | None = None,
 ) -> None:
     """7A.3 — Score finding confidence based on evidence signals.
 
@@ -326,6 +345,14 @@ def score_confidence(
     ``test_results`` violation tagged with its id) counts as PoC-backed even if
     its own PoC prose is empty, and a finding is not fabricated as PoC-backed on
     prose alone. Degrades to the intrinsic signal when p5 did not run. (#1263)
+
+    Confidence is additionally corroborated against the p2 ``threat_model``
+    (loaded and threaded here but historically never read, #1273): a finding the
+    threat model anticipated — it crosses a high-risk trust boundary, violates an
+    unenforced environment assumption, or matches a predicted top bug class —
+    carries one extra confidence signal, so threat context can lift an otherwise
+    under-scored finding a band. Degrades unchanged when the threat model is
+    empty/absent.
     """
     finding_map: dict[str, dict] = {}
     for f in findings:
@@ -334,6 +361,7 @@ def score_confidence(
             finding_map[fid] = f
 
     reproduced_ids = _reproduced_finding_ids(test_results)
+    threat_ctx = build_threat_context(threat_model)
 
     for spf in prep_findings:
         orig = finding_map.get(spf.findingId, {})
@@ -344,6 +372,10 @@ def score_confidence(
         impact_quantified = bool(_NUMERIC_PATTERN.search(impact_text))
 
         signals = sum([has_poc, root_cause_verified, impact_quantified])
+        # A threat-model-anticipated finding is objectively corroborated: count it
+        # as one more evidence signal (can only raise confidence, never lower it).
+        if finding_threat_signals(orig, threat_ctx).informed:
+            signals += 1
 
         if signals >= 3:
             confidence = "high"
@@ -853,13 +885,17 @@ def run_automated_severity_prep(
     _log("── 7A.1 Impact Categorisation ──")
     prep_findings = categorise_impact(findings)
 
-    # 7A.2 — corroborate `realistic` against p5 reproductions (test-results.json)
+    # 7A.2 — corroborate `realistic` against p5 reproductions (test-results.json);
+    # `violatesAssumptions` against the p2 threat model (trust boundaries /
+    # environment assumptions).
     _log("── 7A.2 Triage Pre-Fill ──")
-    prefill_triage(prep_findings, findings, test_results)
+    prefill_triage(prep_findings, findings, test_results, threat_model)
 
-    # 7A.3 — corroborate `hasPoc` against p5 reproductions (test-results.json)
+    # 7A.3 — corroborate `hasPoc` against p5 reproductions (test-results.json);
+    # confidence against the p2 threat model (anticipated boundary/assumption/bug
+    # class).
     _log("── 7A.3 Confidence Auto-Score ──")
-    score_confidence(prep_findings, findings, test_results)
+    score_confidence(prep_findings, findings, test_results, threat_model)
 
     # 7A.5
     _log("── 7A.5 Duplicate-Likelihood Scoring ──")

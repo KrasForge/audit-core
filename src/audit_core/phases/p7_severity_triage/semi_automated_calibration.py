@@ -25,6 +25,10 @@ from audit_core.models import (
     SeverityCalibration,
     SeverityCalibrationFinding,
 )
+from audit_core.phases.p7_severity_triage.threat_context import (
+    build_threat_context,
+    finding_threat_signals,
+)
 from audit_core.runner import log, save_raw
 
 PHASE = "7B"
@@ -490,8 +494,17 @@ def check_calibration_mistakes(
     calibration_findings: list[SeverityCalibrationFinding],
     findings: list[dict],
     prep_findings: list[dict],
+    threat_model: dict | None = None,
 ) -> None:
-    """7B.5 — Flag potential calibration mistakes. Mutates in-place."""
+    """7B.5 — Flag potential calibration mistakes. Mutates in-place.
+
+    Reads the p2 ``threat_model`` (loaded and threaded into 7B but historically
+    never read, #1273): a finding that crosses a high-risk trust boundary or
+    violates an unenforced environment assumption gets a calibration warning
+    naming it, so the missing boundary/assumption enforcement informs the final
+    severity. Degrades to the pre-#1273 warning set when the threat model is
+    empty/absent.
+    """
     finding_map: dict[str, dict] = {}
     for f in findings:
         fid = f.get("id") or f.get("candidateId") or ""
@@ -503,6 +516,8 @@ def check_calibration_mistakes(
         fid = pf.get("findingId", "")
         if fid:
             prep_map[fid] = pf
+
+    threat_ctx = build_threat_context(threat_model)
 
     for cf in calibration_findings:
         orig = finding_map.get(cf.findingId, {})
@@ -566,6 +581,17 @@ def check_calibration_mistakes(
         if cf.designVsImpl.isDesignIssue and sev in ("Critical", "High"):
             warnings.append(
                 "Design issue flagged — if documented and users warned, may be Informational"
+            )
+
+        # Threat model: a finding that crosses a high-risk trust boundary or
+        # violates an unenforced environment assumption breaks something the
+        # protocol relied on but does not enforce — calibrate severity to the
+        # missing enforcement rather than ignoring the threat context. (#1273)
+        threat_sig = finding_threat_signals(orig, threat_ctx)
+        if threat_sig.crosses_boundary or threat_sig.violates_assumption:
+            warnings.append(
+                "Threat model: " + "; ".join(threat_sig.reasons)
+                + " — calibrate severity to the unenforced boundary/assumption"
             )
 
         cf.calibrationWarnings = warnings
@@ -796,9 +822,12 @@ def run_semi_automated_calibration(
     _log("── 7B.4 Design vs Implementation ──")
     flag_design_vs_impl(calibration_findings, findings)
 
-    # 7B.5
+    # 7B.5 — also reads the p2 threat model (trust boundaries / environment
+    # assumptions) to flag findings that break an unenforced protocol assumption.
     _log("── 7B.5 Calibration Mistake Check ──")
-    check_calibration_mistakes(calibration_findings, findings, prep_findings)
+    check_calibration_mistakes(
+        calibration_findings, findings, prep_findings, threat_model,
+    )
 
     # 7B.6 — LLM severity calibration (optional)
     if llm:
