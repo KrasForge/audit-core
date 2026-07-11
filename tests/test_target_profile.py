@@ -73,6 +73,34 @@ def test_detect_yield_tokenization(tmp_path: Path) -> None:
     assert detect_protocol_type(tmp_path, scope) == "yield-tokenization"
 
 
+def test_detect_aggregator_router(tmp_path: Path) -> None:
+    _write(tmp_path / "src" / "Router.sol", """
+        import {IAggregationExecutor} from "./IAggregationExecutor.sol";
+        contract AggregationRouter {
+            struct SwapDescription { address srcToken; uint256 minReturnAmount; }
+            function unoswap(address srcToken, uint256 amount) external {}
+            function swap(IAggregationExecutor executor, SwapDescription calldata desc)
+                external returns (uint256) {}
+        }
+    """)
+    scope = {"target": {"framework": "foundry"}, "inScope": ["src/Router.sol"]}
+    assert detect_protocol_type(tmp_path, scope) == "aggregator-router"
+
+
+def test_detect_prediction_market(tmp_path: Path) -> None:
+    _write(tmp_path / "src" / "ConditionalTokens.sol", """
+        contract ConditionalTokens {
+            function splitPosition(bytes32 conditionId, uint256[] calldata partition) external {}
+            function mergePositions(bytes32 conditionId, uint256[] calldata partition) external {}
+            function redeemPositions(bytes32 conditionId, uint256[] calldata indexSets) external {}
+            function reportPayouts(bytes32 questionId, uint256[] calldata payouts) external {}
+        }
+    """)
+    scope = {"target": {"framework": "foundry"},
+             "inScope": ["src/ConditionalTokens.sol"]}
+    assert detect_protocol_type(tmp_path, scope) == "prediction-market"
+
+
 def test_detect_lending(tmp_path: Path) -> None:
     _write(tmp_path / "src" / "Pool.sol", """
         function borrow(address asset, uint256 amount) external {}
@@ -150,6 +178,14 @@ def test_map_objectives_bridge() -> None:
 
 def test_map_objectives_yield_tokenization() -> None:
     assert map_priority_objectives("yield-tokenization") == [1, 3, 5, 7]
+
+
+def test_map_objectives_aggregator_router() -> None:
+    assert map_priority_objectives("aggregator-router") == [1, 4, 7, 9]
+
+
+def test_map_objectives_prediction_market() -> None:
+    assert map_priority_objectives("prediction-market") == [1, 3, 5, 6]
 
 
 def test_map_objectives_unknown() -> None:
