@@ -13,6 +13,7 @@ invoked independently for quick composability-focused reviews.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
@@ -204,11 +205,15 @@ def run_read_only_reentrancy_scan(
     if in_scope or out_scope:
         filtered: list[ReadOnlyReentrancyEntry] = []
         for entry in findings:
-            # viewFunction is "Contract.func" — try matching against scope paths
-            # Since the scan works on contract names not file paths, keep all
-            # unless explicit out-of-scope contracts match
+            # viewFunction is "Contract.func"; entries carry a contract name,
+            # not a file path, so match the contract against the scope paths.
             func = entry.viewFunction
             contract = func.split(".")[0] if "." in func else func
+            # Inclusion filter (mirrors the sibling detectors): with a narrowed
+            # inScope, drop findings whose contract isn't named by any inScope
+            # path, so non-inScope files no longer leak into the artifact. (#944)
+            if in_scope and not any(contract in s for s in in_scope):
+                continue
             if out_scope and any(contract in s for s in out_scope):
                 continue
             filtered.append(entry)
@@ -356,7 +361,15 @@ def run_composability_scan(
         "reentrancyLockScope": lock_scope,
         "summary": {
             "returnValueAssumptions": rva["summary"].get("total", 0),
-            "tokenCompatibilityGaps": tcm["summary"].get("functionsAnalysed", 0),
+            # Only functions with ≥1 unsafe check are gaps; a fully
+            # token-safe protocol must report zero, not every analysed
+            # function. (functionsAnalysed and fullyCompatible are both
+            # computed over the full, non-truncated set.) (#945)
+            "tokenCompatibilityGaps": max(
+                0,
+                tcm["summary"].get("functionsAnalysed", 0)
+                - tcm["summary"].get("fullyCompatible", 0),
+            ),
             "readOnlyReentrancy": ror["summary"].get("total", 0),
             "permit2Usage": permit2["summary"].get("total", 0),
             "integrationHazards": integrations["summary"].get("total", 0),
@@ -497,12 +510,26 @@ def score_ro_reentrancy_exposure(
     _RO_RE_KEYWORDS = frozenset({
         "read-only reentrancy", "virtual price", "reentrancy",
     })
-    _HIGH_RISK_DEP_PREFIXES = frozenset({"curve", "balancer", "uniswap"})
+    _HIGH_RISK_DEP_PREFIXES = ("curve", "balancer", "uniswap")
+
+    def _dep_key(name: str) -> str:
+        """First alphanumeric token, lowercased.
+
+        ``uniswap-v3`` → ``uniswap``, ``@balancer-labs/v2`` → ``balancer``,
+        ``Curve Finance`` → ``curve`` — so a dependency can be prefix-matched
+        and correlated to a function by name.
+        """
+        for tok in re.split(r"[^a-z0-9]+", name.lower()):
+            if tok:
+                return tok
+        return ""
 
     view_entries: list[dict] = ro_reentrancy.get("readOnlyReentrancy", [])
     deps: list[dict] = attack_surface.get("dependencies", [])
 
-    # Find deps with read-only reentrancy / virtual price bug families
+    # Find deps with read-only reentrancy / virtual price bug families, or a
+    # high-risk protocol family. Prefix-match so "uniswap-v3" / "curve-fi"
+    # match despite the version suffix. (#907)
     risky_dep_names: list[str] = []
     for dep in deps:
         dep_name = dep.get("name", "")
@@ -511,9 +538,9 @@ def score_ro_reentrancy_exposure(
             any(kw in bf for kw in _RO_RE_KEYWORDS)
             for bf in bug_families
         )
-        first_word = dep_name.lower().split()[0] if dep_name.strip() else ""
-        is_high_risk = first_word in _HIGH_RISK_DEP_PREFIXES
-        if has_ror or is_high_risk:
+        key = _dep_key(dep_name)
+        is_high_risk = any(key.startswith(p) for p in _HIGH_RISK_DEP_PREFIXES)
+        if dep_name.strip() and (has_ror or is_high_risk):
             risky_dep_names.append(dep_name)
 
     _RISK_ORDER = {"critical": 0, "high": 1, "medium": 2}
@@ -521,9 +548,21 @@ def score_ro_reentrancy_exposure(
     for entry in view_entries:
         func = entry.get("viewFunction", "")
         slots = entry.get("readsSlots", [])
-        has_match = bool(risky_dep_names)
-        if has_match:
-            risk = "critical" if len(risky_dep_names) >= 2 else "high"
+        note = entry.get("note", "")
+        # Correlate risky deps to THIS function: match only when the dep's
+        # name-key appears in the function name, its read slots, or its note.
+        # An unrelated view is no longer stamped critical merely because a
+        # risky dependency exists somewhere else in the project. (#907)
+        haystack = " ".join([func, note, *slots]).lower()
+        matched = [
+            d for d in risky_dep_names
+            if (dk := _dep_key(d)) and dk in haystack
+        ]
+        has_match = bool(matched)
+        if len(matched) >= 2:
+            risk = "critical"
+        elif has_match:
+            risk = "high"
         else:
             risk = "medium"
 
@@ -531,7 +570,7 @@ def score_ro_reentrancy_exposure(
             "viewFunction": func,
             "readsSlots": slots,
             "hasExternalDepMatch": has_match,
-            "matchedDeps": risky_dep_names,
+            "matchedDeps": matched,
             "riskScore": risk,
         })
 
