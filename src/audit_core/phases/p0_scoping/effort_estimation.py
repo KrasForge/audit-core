@@ -13,7 +13,7 @@ paid APIs. Produces ``effort-estimate.json``.
 from __future__ import annotations
 
 import re
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 from audit_core.models import EffortEstimate, EffortSegment
@@ -25,11 +25,23 @@ PHASE = "0.5"
 # covers per day in a thorough multi-pass review (docs 0.5 §5.2).
 BASELINE_NSLOC_PER_DAY = 500
 
-# Fraction of a full engagement spent on pure code review (the rest is setup,
-# PoC development, and report writing). auditorDaysTotal = review / this.
-_REVIEW_FRACTION = 0.7
+# Overhead on top of pure review for report, PoC, QA, and client Q&A
+# (docs 0.5 §5.4): auditor_days = review_days × (1 + overhead). ≈0.35, raised
+# toward 0.5 for public-competition reporting / heavy PoC expectations.
+_DEFAULT_OVERHEAD = 0.35
+
+# Fraction of the engagement window that is usable review capacity — keep 20%
+# slack for the report and re-test (docs 0.5 §5.4).
+_USABLE_FRACTION = 0.80
+
+# Product of per-segment complexity multipliers is clamped to this band
+# (docs 0.5 §5.3): capped at ×4.0 (beyond this needs a specialist, not a bigger
+# number); reducing factors do not stack below ×0.5.
+_MULTIPLIER_CAP = 4.0
+_MULTIPLIER_FLOOR = 0.5
 
 # Complexity multipliers (docs 0.5 §5.3): signal → (multiplier, factor label).
+# Factors on the same segment compose *multiplicatively*, not by max().
 _COMPLEXITY_SIGNALS: list[tuple[re.Pattern[str], float, str]] = [
     (re.compile(r"\bassembly\s*(?:\(\s*\"memory-safe\"\s*\))?\s*\{"), 2.0,
      "inline-assembly"),
@@ -49,6 +61,10 @@ _COMPLEXITY_SIGNALS: list[tuple[re.Pattern[str], float, str]] = [
         r"UUPSUpgradeable|_authorizeUpgrade|TransparentUpgradeableProxy"
         r"|BeaconProxy|DiamondCut|delegatecall\b",
         re.IGNORECASE), 1.4, "upgradeable"),
+    (re.compile(
+        r"flashLoan|flashMint|IFlashLoanRecipient|onFlashLoan|beforeSwap"
+        r"|afterSwap|IHooks\b|_hook|adapter",
+        re.IGNORECASE), 1.5, "heavy-composition"),
 ]
 
 _TIER_BY_MULTIPLIER: list[tuple[float, str]] = [
@@ -110,8 +126,38 @@ def _segment_key(repo: Path, path: Path) -> str:
     return parts[0] if parts else "root"
 
 
-def build_segments(repo: Path, scope: dict) -> list[EffortSegment]:
-    """Split in-scope code into segments and score each for complexity."""
+def _codebase_factors(
+    target_profile: dict | None,
+) -> list[tuple[float, str]]:
+    """Codebase-wide reducing factors from target-profile (docs 0.5 §5.3).
+
+    Fork-from-audited and well-documented+prior-audits apply to every segment,
+    so they are collected once and multiplied into each segment's product.
+    """
+    tp = target_profile or {}
+    sel = tp.get("selection", {}) if isinstance(tp, dict) else {}
+    factors: list[tuple[float, str]] = []
+    if sel.get("forkedFromKnown"):
+        factors.append((0.6, "forked-from-audited"))
+    if sel.get("previousAuditsAvailable"):
+        factors.append((0.8, "well-documented-prior-audits"))
+    return factors
+
+
+def build_segments(
+    repo: Path, scope: dict, target_profile: dict | None = None,
+) -> list[EffortSegment]:
+    """Split in-scope code into segments and score each for complexity.
+
+    Complexity factors compose *multiplicatively* (docs 0.5 §5.3), clamped to
+    ``[×0.5, ×4.0]``: e.g. inline assembly (×2.0) on an advanced-math library
+    (×2.0) → ×4.0, not the old ``max()`` of ×2.0.
+    """
+    tp = target_profile or {}
+    sel = tp.get("selection", {}) if isinstance(tp, dict) else {}
+    zk_math = bool(sel.get("zkOrMathHeavy"))
+    global_factors = _codebase_factors(target_profile)
+
     by_segment: dict[str, list[Path]] = {}
     for f in _in_scope_files(repo, scope):
         p = f if isinstance(f, Path) else Path(f)
@@ -125,41 +171,117 @@ def build_segments(repo: Path, scope: dict) -> list[EffortSegment]:
         nsloc = count_nsloc(files)
         if nsloc == 0:
             continue
-        multiplier = 1.0
-        factors: list[str] = []
+        matched: list[tuple[float, str]] = []
+        seen: set[str] = set()
         for f in files:
             try:
                 text = f.read_text(errors="replace")
             except OSError:
                 continue
             for pat, mult, label in _COMPLEXITY_SIGNALS:
-                if label not in factors and pat.search(text):
-                    factors.append(label)
-                    multiplier = max(multiplier, mult)
-        auditor_days = round(nsloc * multiplier / BASELINE_NSLOC_PER_DAY, 2)
+                if label not in seen and pat.search(text):
+                    seen.add(label)
+                    matched.append((mult, label))
+        # target-profile hint: treat a math/ZK-heavy target as advanced-math
+        # when the source regex didn't already flag a math/crypto factor.
+        if zk_math and not (seen & {"advanced-math", "novel-crypto-zk"}):
+            matched.append((2.0, "advanced-math"))
+            seen.add("advanced-math")
+
+        multiplier = 1.0
+        for mult, _label in matched + global_factors:
+            multiplier *= mult
+        # Cap the product at ×4.0 and floor reducing factors at ×0.5 (§5.3).
+        multiplier = round(min(_MULTIPLIER_CAP, max(_MULTIPLIER_FLOOR, multiplier)), 4)
+
+        factors = [label for _, label in matched]
+        factors += [label for _, label in global_factors]
+        review_days = round(nsloc * multiplier / BASELINE_NSLOC_PER_DAY, 2)
         segments.append(EffortSegment(
             name=name,
             nsloc=nsloc,
             complexityTier=_tier_for(multiplier),
             multiplier=multiplier,
-            auditorDays=auditor_days,
+            auditorDays=review_days,
             factors=factors,
         ))
     return segments
 
 
-def _window_days(scope: dict) -> int:
-    """Calendar days between engagement start and end dates, if both present."""
+def _window_dates(scope: dict) -> tuple[date, date] | None:
     eng = scope.get("engagement", {})
     start, end = eng.get("startDate", ""), eng.get("endDate", "")
     if not start or not end:
-        return 0
+        return None
     try:
         d0 = date.fromisoformat(start[:10])
         d1 = date.fromisoformat(end[:10])
     except ValueError:
+        return None
+    return (d0, d1) if d1 >= d0 else None
+
+
+def _window_days(scope: dict) -> int:
+    """Calendar days between engagement start and end dates, if both present."""
+    dates = _window_dates(scope)
+    return (dates[1] - dates[0]).days if dates else 0
+
+
+def _business_days(scope: dict) -> int:
+    """Count weekdays (Mon–Fri) in the inclusive engagement window (docs §5.4).
+
+    The coverage gate is measured in usable *business* days, not raw calendar
+    days — a 10-calendar-day window spanning a weekend is not 10 review-days.
+    """
+    dates = _window_dates(scope)
+    if not dates:
         return 0
-    return max(0, (d1 - d0).days)
+    d0, d1 = dates
+    days, cur = 0, d0
+    while cur <= d1:
+        if cur.weekday() < 5:  # Mon–Fri
+            days += 1
+        cur += timedelta(days=1)
+    return days
+
+
+def _parallel_efficiency(auditors: int) -> float:
+    """Team parallel efficiency (docs 0.5 §5.4): coordination cost grows with
+    headcount — 1.0 solo, ≈0.85 for 2, ≈0.75 for 3+."""
+    if auditors <= 1:
+        return 1.0
+    if auditors == 2:
+        return 0.85
+    return 0.75
+
+
+def compute_coverage(
+    review_days: float,
+    auditors: int,
+    window_business_days: int,
+    *,
+    overhead: float = _DEFAULT_OVERHEAD,
+) -> tuple[float, float, float, float, str]:
+    """Docs 0.5 §5.4 coverage formula.
+
+    Returns ``(auditorDays, parallelEfficiency, calendarDays, usableCapacity,
+    gate)`` where::
+
+        auditor_days   = review_days × (1 + overhead)
+        calendar_days  = auditor_days / (auditors × parallel_efficiency)
+        usable         = window_business_days × 0.80
+        GATE           = calendar_days ≤ usable ? PASS : FAIL
+    """
+    auditors = max(1, auditors)
+    auditor_days = round(review_days * (1 + overhead), 2)
+    eff = _parallel_efficiency(auditors)
+    calendar_days = round(auditor_days / (auditors * eff), 2)
+    usable = round(window_business_days * _USABLE_FRACTION, 2)
+    if window_business_days <= 0:
+        gate = "unknown"
+    else:
+        gate = "pass" if calendar_days <= usable else "fail"
+    return auditor_days, eff, calendar_days, usable, gate
 
 
 def run_effort_estimate(
@@ -168,6 +290,8 @@ def run_effort_estimate(
     fingerprint: dict | None = None,
     *,
     auditors: int = 1,
+    overhead: float = _DEFAULT_OVERHEAD,
+    target_profile: dict | None = None,
     output_dir: Path | None = None,
 ) -> EffortEstimate:
     """Build effort-estimate.json from scope + optional fingerprint nSLOC.
@@ -183,12 +307,20 @@ def run_effort_estimate(
         ``scope.nsloc`` replaces the pre-scan count.
     auditors:
         Number of auditors the calendar estimate is divided across.
+    overhead:
+        Non-review overhead fraction (docs §5.4, ≈0.35; raise toward 0.5 for
+        public-competition reporting / heavy PoC expectations).
+    target_profile:
+        Parsed target-profile.json — its ``selection`` signals
+        (``forkedFromKnown``, ``previousAuditsAvailable``, ``zkOrMathHeavy``)
+        feed the per-segment complexity multipliers.
     """
     _log("starting effort estimate")
     est = EffortEstimate(baselineNslocPerDay=BASELINE_NSLOC_PER_DAY)
     est.auditors = max(1, auditors)
+    est.overheadFraction = overhead
 
-    est.segments = build_segments(repo, scope)
+    est.segments = build_segments(repo, scope, target_profile)
     prescan_nsloc = sum(s.nsloc for s in est.segments)
 
     fp_nsloc = 0
@@ -215,30 +347,37 @@ def run_effort_estimate(
         est.reviewDaysTotal = round(
             est.reviewDaysTotal * fp_nsloc / prescan_nsloc, 2)
 
-    est.auditorDaysTotal = round(est.reviewDaysTotal / _REVIEW_FRACTION, 2)
-    est.calendarDaysNeeded = round(est.auditorDaysTotal / est.auditors, 2)
-
     est.windowDays = _window_days(scope)
-    if est.windowDays <= 0:
-        est.coverageGate = "unknown"
+    est.windowBusinessDays = _business_days(scope)
+
+    # docs 0.5 §5.4: auditor-days = review × (1+overhead); calendar-days =
+    # auditor-days / (auditors × parallel-efficiency); usable = business-days ×
+    # 0.80; gate PASSes iff calendar-days ≤ usable capacity.
+    (est.auditorDaysTotal, est.parallelEfficiency, est.calendarDaysNeeded,
+     est.usableCapacityDays, est.coverageGate) = compute_coverage(
+        est.reviewDaysTotal, est.auditors, est.windowBusinessDays,
+        overhead=overhead,
+    )
+
+    if est.coverageGate == "unknown":
         est.levers.append(
             "no engagement window — set engagement.startDate/endDate to gate")
-    elif est.windowDays >= est.calendarDaysNeeded:
-        est.coverageGate = "pass"
-    else:
-        est.coverageGate = "fail"
-        shortfall = round(est.calendarDaysNeeded - est.windowDays, 2)
+    elif est.coverageGate == "fail":
+        shortfall = round(est.calendarDaysNeeded - est.usableCapacityDays, 2)
+        fit = est.calendarDaysNeeded / max(0.01, est.usableCapacityDays)
         est.levers.extend([
-            f"window short by ~{shortfall} calendar-days at {est.auditors} "
+            f"calendar-days ({est.calendarDaysNeeded}) exceed usable capacity "
+            f"({est.usableCapacityDays}) by ~{shortfall} at {est.auditors} "
             f"auditor(s)",
-            f"add auditors: ~{est.calendarDaysNeeded / max(1, est.windowDays):.1f}"
-            f"× current headcount fits the window",
+            f"add auditors: ~{fit:.1f}× current headcount fits the window",
             "or cut scope to the highest-value segments",
         ])
 
     _log(
         f"nSLOC={est.nslocTotal} ({est.nslocSource}), "
-        f"review={est.reviewDaysTotal}d, calendar={est.calendarDaysNeeded}d, "
-        f"window={est.windowDays}d, gate={est.coverageGate}"
+        f"review={est.reviewDaysTotal}d, auditor={est.auditorDaysTotal}d, "
+        f"calendar={est.calendarDaysNeeded}d, "
+        f"usable={est.usableCapacityDays}d ({est.windowBusinessDays} biz-days), "
+        f"gate={est.coverageGate}"
     )
     return est

@@ -224,11 +224,16 @@ class EffortEstimate:
     nslocSource: str = ""  # pre-scan | fingerprint
     segments: list[EffortSegment] = field(default_factory=list)
     baselineNslocPerDay: int = 500
-    reviewDaysTotal: float = 0.0  # pure review, sum of segment auditor-days
+    reviewDaysTotal: float = 0.0  # pure review, sum of segment review-days
+    overheadFraction: float = 0.35  # report/PoC/QA/client-Q&A slack (docs §5.4)
     auditors: int = 1
-    auditorDaysTotal: float = 0.0  # review + setup/write-up/PoC overhead
-    calendarDaysNeeded: float = 0.0  # auditorDaysTotal / auditors
-    windowDays: int = 0  # from engagement start/end dates
+    # parallel efficiency (docs §5.4): 1.0 solo, 0.85 for 2, 0.75 for 3+
+    parallelEfficiency: float = 1.0
+    auditorDaysTotal: float = 0.0  # review × (1 + overhead)
+    calendarDaysNeeded: float = 0.0  # auditorDaysTotal / (auditors × parallelEff)
+    windowDays: int = 0  # calendar days from engagement start/end dates
+    windowBusinessDays: int = 0  # weekdays in the engagement window (docs §5.4)
+    usableCapacityDays: float = 0.0  # windowBusinessDays × 0.80 (20% slack)
     coverageGate: str = "unknown"  # pass | fail | unknown
     levers: list[str] = field(default_factory=list)
     notes: str = ""

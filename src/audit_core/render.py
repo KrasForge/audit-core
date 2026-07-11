@@ -214,11 +214,15 @@ def _render_effort_estimate(d: dict) -> str:
                      f"{d.get('nslocTotal', 0)} ({d.get('nslocSource', '')})")
                  or "")
     parts.append(_kv("Review days (person)", d.get("reviewDaysTotal")) or "")
-    parts.append(_kv("Auditor-days total", d.get("auditorDaysTotal")) or "")
+    parts.append(_kv("Auditor-days total",
+                     f"{d.get('auditorDaysTotal', 0)} "
+                     f"(review × {1 + d.get('overheadFraction', 0.35):.2f})") or "")
     parts.append(_kv("Calendar days needed",
-                     f"{d.get('calendarDaysNeeded', 0)} "
-                     f"at {d.get('auditors', 1)} auditor(s)") or "")
-    parts.append(_kv("Window days", d.get("windowDays")) or "")
+                     f"{d.get('calendarDaysNeeded', 0)} at {d.get('auditors', 1)} "
+                     f"auditor(s) × {d.get('parallelEfficiency', 1.0)} eff.") or "")
+    parts.append(_kv("Usable capacity",
+                     f"{d.get('usableCapacityDays', 0)} "
+                     f"({d.get('windowBusinessDays', 0)} business-days × 0.80)") or "")
     gate = d.get("coverageGate", "unknown")
     parts.append(f"**Coverage gate:** {gate.upper()}")
 
