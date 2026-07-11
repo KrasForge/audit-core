@@ -125,7 +125,10 @@ def parse_hardhat_coverage_json(coverage_path: Path) -> list[dict]:
         f_hit = sum(1 for v in f_map.values() if v > 0) if f_total else 0
 
         s_pct = round(s_hit / s_total * 100, 2) if s_total else 0.0
-        b_pct = round(b_hit / b_total * 100, 2) if b_total else 0.0
+        # A branchless file is N/A (sentinel -1), not 0% branch coverage, so it
+        # is excluded from low-branch flagging rather than dragging the file
+        # down. (#925)
+        b_pct = round(b_hit / b_total * 100, 2) if b_total else -1.0
         f_pct = round(f_hit / f_total * 100, 2) if f_total else 0.0
         l_pct = s_pct  # Istanbul treats lines ≈ statements
 

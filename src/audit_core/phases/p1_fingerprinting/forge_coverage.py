@@ -96,7 +96,9 @@ def parse_lcov_to_records(raw: str) -> list[dict]:
 
         line_pct = round(lh / lf * 100, 2) if lf else 0.0
         func_pct = round(fnh / fnf * 100, 2) if fnf else 0.0
-        branch_pct = round(brh / brf * 100, 2) if brf else 0.0
+        # A branchless file (BRF:0) is N/A, not 0% — sentinel -1 so it is
+        # excluded from the branch aggregate/low-branch flag. (#925)
+        branch_pct = round(brh / brf * 100, 2) if brf else -1.0
         # Statement ≈ line for LCOV (no separate statement counter)
         stmt_pct = line_pct
 
@@ -106,6 +108,8 @@ def parse_lcov_to_records(raw: str) -> list[dict]:
             "statement": stmt_pct,
             "branch": branch_pct,
             "function": func_pct,
+            # raw counts for weighted aggregation
+            "lf": lf, "lh": lh, "brf": brf, "brh": brh, "fnf": fnf, "fnh": fnh,
         })
 
     return records
@@ -126,31 +130,38 @@ def records_to_test_coverage(
     if not records:
         return cov, zero_cov, low_branch
 
-    lines_pcts: list[float] = []
-    stmts_pcts: list[float] = []
-    branch_pcts: list[float] = []
-    func_pcts: list[float] = []
+    have_counts = all("lf" in r for r in records)
+    tot = {"lf": 0, "lh": 0, "brf": 0, "brh": 0, "fnf": 0, "fnh": 0}
 
     for r in records:
-        l_pct = r["line"]
-        s_pct = r["statement"]
-        b_pct = r["branch"]
-        f_pct = r["function"]
-
-        lines_pcts.append(l_pct)
-        stmts_pcts.append(s_pct)
-        branch_pcts.append(b_pct)
-        func_pcts.append(f_pct)
-
-        if l_pct == 0.0 and f_pct == 0.0:
+        if have_counts:
+            for k in tot:
+                tot[k] += r[k]
+        if r["line"] == 0.0 and r["function"] == 0.0:
             zero_cov.append(r["file"])
-        if b_pct < 50.0:
+        # low-branch only for files that actually have branches (brf > 0); a
+        # branchless file (branch sentinel -1) is N/A, not low. (#925)
+        has_branches = r.get("brf", 1 if r["branch"] >= 0 else 0) > 0
+        if has_branches and 0.0 <= r["branch"] < 50.0:
             low_branch.append(r["file"])
 
-    cov.linePercent = round(sum(lines_pcts) / len(lines_pcts), 2)
-    cov.statementPercent = round(sum(stmts_pcts) / len(stmts_pcts), 2)
-    cov.branchPercent = round(sum(branch_pcts) / len(branch_pcts), 2)
-    cov.functionPercent = round(sum(func_pcts) / len(func_pcts), 2)
+    if have_counts:
+        # Weighted aggregation by raw counts (matches forge's own Total).
+        cov.linePercent = round(tot["lh"] / tot["lf"] * 100, 2) if tot["lf"] else 0.0
+        cov.statementPercent = cov.linePercent
+        cov.branchPercent = round(tot["brh"] / tot["brf"] * 100, 2) if tot["brf"] else 0.0
+        cov.functionPercent = round(tot["fnh"] / tot["fnf"] * 100, 2) if tot["fnf"] else 0.0
+    else:
+        # No raw counts — unweighted average, but exclude branchless (sentinel
+        # < 0) files from the branch aggregate.
+        def _avg(key: str, filt: bool = False) -> float:
+            vals = [r[key] for r in records if not filt or r[key] >= 0]
+            return round(sum(vals) / len(vals), 2) if vals else 0.0
+        cov.linePercent = _avg("line")
+        cov.statementPercent = _avg("statement")
+        cov.branchPercent = _avg("branch", filt=True)
+        cov.functionPercent = _avg("function")
+
     cov.zeroCoverage = zero_cov
     cov.lowBranchCoverage = low_branch
 
@@ -173,7 +184,8 @@ def classify_low_branch(
     but not at pure zero (those go to zeroCoverage instead)."""
     entries: list[CoverageBranchEntry] = []
     for r in records:
-        if r["branch"] < threshold and not (r["line"] == 0.0 and r["function"] == 0.0):
+        # branchless files carry a -1 sentinel (N/A) and are not "low". (#925)
+        if 0.0 <= r["branch"] < threshold and not (r["line"] == 0.0 and r["function"] == 0.0):
             entries.append(CoverageBranchEntry(
                 contract=r["file"],
                 statement=r["statement"],
@@ -239,26 +251,23 @@ def find_untested_privileged_functions(
     Actors have ``powers`` lists like ``["setFee", "pause/unpause", "upgrade"]``.
     If the function name appears in a zero-coverage file, flag it.
     """
-    untested: list[str] = []
-    uncovered_set = set(zero_coverage)
-    low_branch_files = {e.contract for e in low_branch}
+    at_risk = set(zero_coverage) | {e.contract for e in low_branch}
+    if not at_risk:
+        return []
+    at_risk_bases = {a.rsplit("/", 1)[-1] for a in at_risk}
 
+    # Flag a privileged power only when ITS defining file (annotated in parens,
+    # e.g. "setFee (src/Vault.sol)") is in zero/low coverage — not every power
+    # whenever ANY file is at risk, which swamped the signal with false
+    # positives on fully-covered admin functions. Un-annotated powers can't be
+    # mapped and are left unflagged. (#926)
+    untested: list[str] = []
     for actor in actors.get("actors", []):
         for power in actor.get("powers", []):
-            # Power names are function names like "setFee", "pause/unpause"
-            untested.append(power)
-
-    if not untested:
-        return []
-
-    # If we have zero-coverage files, *any* privileged function is at risk
-    # Filter to only those whose files are in zero/low coverage
-    # Since we can't precisely map power→file without deeper analysis,
-    # flag all powers when zero-coverage files exist
-    if uncovered_set or low_branch_files:
-        return _unique(untested)
-
-    return []
+            m = re.search(r"\(([^()]*\.(?:sol|rs))\)", power)
+            if m and m.group(1).strip().rsplit("/", 1)[-1] in at_risk_bases:
+                untested.append(power)
+    return _unique(untested)
 
 
 def check_adversarial_tests(fingerprint: dict) -> bool:
