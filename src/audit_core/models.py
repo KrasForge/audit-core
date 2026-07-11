@@ -1164,9 +1164,27 @@ class ErcComplianceCheck:
 
 
 @dataclass
+class ErcConformance:
+    """Per-contract interface conformance summary for a detected standard.
+
+    Captures the selector/event conformance axes (which required functions and
+    events are present) plus behavioural deviations (e.g. USDT-style
+    no-return-bool ERC-20, missing ERC-721 receiver hook). (#916)
+    """
+    ercStandard: str = ""
+    contract: str = ""
+    conformant: bool = True
+    missingSelectors: list[str] = field(default_factory=list)
+    missingEvents: list[str] = field(default_factory=list)
+    deviations: list[str] = field(default_factory=list)
+    detail: str = ""
+
+
+@dataclass
 class ErcComplianceMatrix:
     detectedStandards: list[str] = field(default_factory=list)
     checks: list[ErcComplianceCheck] = field(default_factory=list)
+    ercConformance: list[ErcConformance] = field(default_factory=list)
     passCount: int = 0
     failCount: int = 0
     warningCount: int = 0

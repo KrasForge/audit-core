@@ -14,7 +14,7 @@ import re
 from collections.abc import Callable
 from pathlib import Path
 
-from audit_core.models import ErcComplianceCheck, ErcComplianceMatrix
+from audit_core.models import ErcComplianceCheck, ErcComplianceMatrix, ErcConformance
 from audit_core.runner import log, save_raw
 
 PHASE = "1-erc"
@@ -282,7 +282,179 @@ def _check_erc1155_batch(source: str, contract: str) -> list[ErcComplianceCheck]
     return checks
 
 
+# ── ERC-20 / ERC-721 conformance (selector + event + behaviour) ─────────
+#
+# ERC-20 and ERC-721 are detected by ``detect_standards`` but historically had
+# no checkers wired into ``_CHECK_DISPATCHERS`` — the two most common token
+# standards got zero conformance checking (a USDT-style no-return-bool transfer
+# was never flagged). (#916)
+
+
+def _fn_signatures(source: str, name: str) -> list[str]:
+    """Return the qualifier text after the params for each declaration of ``name``.
+
+    Matches both interface declarations (``… );``) and implementations
+    (``… ) { … }``), so a function that declares ``returns (bool)`` in either
+    form is recognised.
+    """
+    return [
+        m.group(1)
+        for m in re.finditer(
+            rf"\bfunction\s+{re.escape(name)}\s*\([^)]*\)([^{{;]*)[{{;]", source
+        )
+    ]
+
+
+def _fn_present(source: str, name: str) -> bool:
+    """True if the source declares or implements a function of this name."""
+    return bool(re.search(rf"\bfunction\s+{re.escape(name)}\s*\(", source))
+
+
+def _fn_returns_bool(source: str, name: str) -> bool:
+    """True if any declaration of ``name`` returns ``bool`` (EIP-20 requirement)."""
+    return any(
+        re.search(r"returns\s*\(\s*bool\b", sig) for sig in _fn_signatures(source, name)
+    )
+
+
+def _event_present(source: str, name: str) -> bool:
+    """True if the source declares (``event``) or emits (``emit``) an event."""
+    return bool(
+        re.search(rf"\bevent\s+{re.escape(name)}\b|\bemit\s+{re.escape(name)}\b", source)
+    )
+
+
+# Canonical interface: required function selectors + events per standard, used
+# for the selector/event conformance diff emitted in ``ercConformance[]``.
+_INTERFACE_SPEC: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "ERC-20": (
+        ("totalSupply", "balanceOf", "transfer", "transferFrom", "approve",
+         "allowance"),
+        ("Transfer", "Approval"),
+    ),
+    "ERC-721": (
+        ("balanceOf", "ownerOf", "safeTransferFrom", "transferFrom", "approve",
+         "setApprovalForAll", "getApproved", "isApprovedForAll",
+         "supportsInterface"),
+        ("Transfer", "Approval", "ApprovalForAll"),
+    ),
+}
+
+# Functions that EIP-20 requires to return bool. USDT & friends omit the
+# return value entirely — SafeERC20 wrappers then revert and raw callers
+# misread success. (docs "Common Deviation #2" / erc20-safety.md)
+_ERC20_BOOL_FUNCTIONS = ("transfer", "transferFrom", "approve")
+
+
+def _check_erc20_conformance(source: str, contract: str) -> list[ErcComplianceCheck]:
+    """Check ERC-20 behavioural conformance (no-return-bool / USDT-style)."""
+    checks: list[ErcComplianceCheck] = []
+
+    for fn in _ERC20_BOOL_FUNCTIONS:
+        if not _fn_present(source, fn):
+            continue
+        ok = _fn_returns_bool(source, fn)
+        checks.append(ErcComplianceCheck(
+            checkId=f"ERC20-RETBOOL-{fn.upper()}",
+            ercStandard="ERC-20",
+            requirement=f"{fn} MUST return bool (EIP-20)",
+            contract=contract,
+            function=fn,
+            status="pass" if ok else "fail",
+            detail="Returns bool" if ok
+                   else f"{fn} does not return bool (USDT-style) — "
+                        "SafeERC20 reverts, raw callers misread success",
+            severity="" if ok else "medium",
+        ))
+
+    return checks
+
+
+def _check_erc721_conformance(source: str, contract: str) -> list[ErcComplianceCheck]:
+    """Check ERC-721 receiver-hook + ERC-165 conformance."""
+    checks: list[ErcComplianceCheck] = []
+
+    # ERC-165 supportsInterface is mandatory for ERC-721 discovery.
+    has_supports = _fn_present(source, "supportsInterface")
+    checks.append(ErcComplianceCheck(
+        checkId="ERC721-ERC165-01",
+        ercStandard="ERC-721",
+        requirement="ERC-721 MUST implement ERC-165 supportsInterface(bytes4)",
+        contract=contract,
+        function="supportsInterface",
+        status="pass" if has_supports else "fail",
+        detail="supportsInterface found" if has_supports
+               else "No ERC-165 supportsInterface — wallets/marketplaces "
+                    "cannot detect ERC-721 support",
+        severity="" if has_supports else "medium",
+    ))
+
+    # safeTransferFrom MUST invoke the onERC721Received receiver hook.
+    if re.search(r"\bsafeTransferFrom\b", source):
+        has_hook = bool(re.search(
+            r"\bonERC721Received\b|_checkOnERC721Received", source,
+        ))
+        checks.append(ErcComplianceCheck(
+            checkId="ERC721-RECEIVER-01",
+            ercStandard="ERC-721",
+            requirement="safeTransferFrom MUST call onERC721Received on contract recipients",
+            contract=contract,
+            function="safeTransferFrom",
+            status="pass" if has_hook else "warning",
+            detail="onERC721Received receiver-hook check found" if has_hook
+                   else "No onERC721Received receiver-hook — tokens may lock "
+                        "in non-aware contracts (may be in parent)",
+            severity="" if has_hook else "medium",
+        ))
+
+    return checks
+
+
+def build_erc_conformance(
+    standard: str, source: str, contract: str,
+) -> ErcConformance | None:
+    """Compute the interface/selector/event conformance diff for a standard.
+
+    Only ERC-20 and ERC-721 have canonical interface specs here; returns
+    ``None`` for standards without one.
+    """
+    spec = _INTERFACE_SPEC.get(standard)
+    if spec is None:
+        return None
+    functions, events = spec
+
+    missing_selectors = [fn for fn in functions if not _fn_present(source, fn)]
+    missing_events = [ev for ev in events if not _event_present(source, ev)]
+
+    deviations: list[str] = []
+    if standard == "ERC-20":
+        for fn in _ERC20_BOOL_FUNCTIONS:
+            if _fn_present(source, fn) and not _fn_returns_bool(source, fn):
+                deviations.append(f"{fn} does not return bool (USDT-style)")
+    elif standard == "ERC-721":
+        if re.search(r"\bsafeTransferFrom\b", source) and not re.search(
+            r"\bonERC721Received\b|_checkOnERC721Received", source,
+        ):
+            deviations.append(
+                "safeTransferFrom does not call onERC721Received receiver hook"
+            )
+
+    conformant = not (missing_selectors or missing_events or deviations)
+    return ErcConformance(
+        ercStandard=standard,
+        contract=contract,
+        conformant=conformant,
+        missingSelectors=missing_selectors,
+        missingEvents=missing_events,
+        deviations=deviations,
+        detail="interface, selectors and events conform" if conformant
+               else "selector/event/behaviour deviations detected",
+    )
+
+
 _CHECK_DISPATCHERS: dict[str, Callable[..., list]] = {
+    "ERC-20": _check_erc20_conformance,
+    "ERC-721": _check_erc721_conformance,
     "ERC-4626": _check_erc4626_rounding,
     "ERC-2612": _check_erc2612_replay,
     "ERC-4337": _check_erc4337_validation,
@@ -335,6 +507,7 @@ def run_erc_compliance(
 
     all_standards: set[str] = set()
     all_checks: list[ErcComplianceCheck] = []
+    all_conformance: list[ErcConformance] = []
 
     for sol in sol_files:
         try:
@@ -352,6 +525,10 @@ def run_erc_compliance(
                 checks = checker(text, contract_name)
                 all_checks.extend(checks)
 
+            conformance = build_erc_conformance(std, text, contract_name)
+            if conformance is not None:
+                all_conformance.append(conformance)
+
     pass_count = sum(1 for c in all_checks if c.status == "pass")
     fail_count = sum(1 for c in all_checks if c.status == "fail")
     warn_count = sum(1 for c in all_checks if c.status == "warning")
@@ -359,10 +536,15 @@ def run_erc_compliance(
     result = ErcComplianceMatrix(
         detectedStandards=sorted(all_standards),
         checks=all_checks,
+        ercConformance=all_conformance,
         passCount=pass_count,
         failCount=fail_count,
         warningCount=warn_count,
-        notes=f"scanned {len(sol_files)} files, {len(all_standards)} standards detected",
+        notes=(
+            f"scanned {len(sol_files)} files, {len(all_standards)} standards detected; "
+            "docCoverage (doc↔code drift, 1B.3) deferred pending doc/NatSpec "
+            "parsing — see #916"
+        ),
     )
 
     if output_dir:
