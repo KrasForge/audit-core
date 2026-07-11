@@ -7,9 +7,11 @@ from audit_core.phases.p10_monitoring.automated_monitoring import (
     run_automated_monitoring,
 )
 from audit_core.phases.p10_monitoring.semi_automated_monitoring import (
+    _forta_severity,
     _monitor_expression,
     _sentinel_targets,
     defender_sentinel_config,
+    forta_value_movement_agent,
     reaudit_workflow_yaml,
     run_semi_automated_monitoring,
 )
@@ -117,3 +119,49 @@ def test_empty_plan_still_emits_ci_and_tenderly(tmp_path):
     types = {s.type for s in scaffolds}
     assert "reaudit-ci" in types
     assert "tenderly-alert" in types  # default failed-tx rule
+
+
+def test_forta_stub_severity_tracks_monitor(tmp_path):
+    # #1251: the emitted Forta stub reflects monitor.severity, not a hardcoded High.
+    assert _forta_severity({"severity": "critical"}) == "Critical"
+    assert _forta_severity({"severity": "medium"}) == "Medium"
+    assert _forta_severity({"severity": ""}) == "High"      # blank keeps prior default
+    assert _forta_severity({"severity": "bogus"}) == "High"  # unknown → default
+    # A critical value-movement monitor no longer understates to High in the stub.
+    stub = forta_value_movement_agent({"id": "M1", "severity": "critical"})
+    assert "FindingSeverity.Critical" in stub
+    assert "FindingSeverity.High" not in stub
+
+
+def test_upgrade_monitor_produces_scaffold(tmp_path):
+    # #1243: an upgrade-type monitor emits a Defender Sentinel scaffold (watching
+    # the EIP-1967 upgrade events) instead of being silently skipped.
+    monitoring = {"monitoringPlan": {"monitors": [
+        {"id": "M1", "type": "upgrade", "trigger": "proxy impl changed",
+         "severity": "high"},
+    ]}}
+    scaffolds, _ = run_semi_automated_monitoring(
+        tmp_path, monitoring, output_dir=tmp_path,
+    )
+    upgrade = [s for s in scaffolds if s.sourceMonitorId == "M1"]
+    assert len(upgrade) == 1
+    assert upgrade[0].type == "defender-sentinel"
+    written = (tmp_path / upgrade[0].path).read_text()
+    assert "Upgraded(address)" in written
+
+
+def test_10a_emits_upgrade_monitor_for_upgradeable_proxy(tmp_path):
+    # #1243: 10A derives an upgrade monitor when the fingerprint reports a proxy,
+    # so the 10B scaffold branch is reached end-to-end (not just latent).
+    mon = run_automated_monitoring(
+        tmp_path, fingerprint={"upgradeModel": "UUPS"},
+    )
+    types = {m.type for m in mon.monitoringPlan.monitors}
+    assert "upgrade" in types
+
+
+def test_10a_no_upgrade_monitor_when_not_upgradeable(tmp_path):
+    # upgradeModel "none"/absent → no upgrade monitor fabricated.
+    for fp in ({}, {"upgradeModel": "none"}, {"upgradeModel": ""}):
+        mon = run_automated_monitoring(tmp_path, fingerprint=fp)
+        assert "upgrade" not in {m.type for m in mon.monitoringPlan.monitors}

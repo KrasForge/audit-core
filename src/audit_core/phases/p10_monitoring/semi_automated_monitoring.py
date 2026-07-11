@@ -34,6 +34,25 @@ def _ident(text: str) -> str:
     return ident or "monitor"
 
 
+# Monitor severity label → Forta ``FindingSeverity`` member name. 10A stamps
+# value-movement monitors ``severity="critical"``; hardcoding High understated
+# that in the emitted stub. Unknown/blank labels keep the prior High default
+# rather than silently dropping to a lower tier. (#1251)
+_FORTA_SEVERITY = {
+    "critical": "Critical",
+    "high": "High",
+    "medium": "Medium",
+    "low": "Low",
+    "info": "Info",
+    "informational": "Info",
+}
+
+
+def _forta_severity(monitor: dict) -> str:
+    label = str(monitor.get("severity", "") or "").strip().lower()
+    return _FORTA_SEVERITY.get(label, "High")
+
+
 # ── 10B.1  Forta detector stubs ────────────────────────────────────────
 
 
@@ -56,7 +75,7 @@ def forta_value_movement_agent(monitor: dict) -> str:
         "      findings.push(Finding.fromObject({\n"
         '        name: "Large value movement",\n'
         f'        alertId: "{_ident(monitor.get("id", "VALUE"))}",\n'
-        "        severity: FindingSeverity.High,\n"
+        f"        severity: FindingSeverity.{_forta_severity(monitor)},\n"
         "        type: FindingType.Suspicious,\n"
         "        metadata: { amount: amount.toString() },\n"
         "      }));\n"
@@ -122,6 +141,37 @@ def defender_autotask(monitor: dict) -> str:
         "  return { matched: matches.length };\n"
         "};\n"
     )
+
+
+def defender_upgrade_config(
+    monitor: dict, addresses: list[str], network: str = "mainnet",
+) -> dict:
+    """OZ Defender Sentinel watching the EIP-1967 proxy upgrade events.
+
+    An ``upgrade`` monitor exists to trip the 10.3 re-audit loop the moment a
+    proxy's implementation changes, so the Sentinel matches the standard
+    ``Upgraded(address)`` / ``AdminChanged`` events rather than an arbitrary
+    privileged call. (#1243)
+    """
+    return {
+        "type": "BLOCK",
+        "name": f"upgrade-{_ident(monitor.get('id', ''))}",
+        "paused": False,
+        "network": network or "mainnet",
+        "addresses": addresses or ["0xYOUR_PROXY"],
+        "conditions": {
+            "function": {"signatures": []},
+            "event": {"signatures": [
+                {"signature": "Upgraded(address)"},
+                {"signature": "AdminChanged(address,address)"},
+            ]},
+        },
+        "notes": monitor.get("trigger", "")
+        or "proxy implementation changed — trigger re-audit",
+        "autotaskCondition": None,
+        "autotaskTrigger": "upgrade-reaudit-autotask",
+        "alertThreshold": {"amount": 1, "windowSeconds": 0},
+    }
 
 
 # ── 10B.3  Runtime invariant watchers ──────────────────────────────────
@@ -394,6 +444,19 @@ def run_semi_automated_monitoring(
                 id=f"S-{mid}-autotask", type="defender-sentinel",
                 tool="OZ Defender", path=at_path,
                 description="Sentinel autotask (privileged action)",
+                sourceMonitorId=mid,
+            ))
+        elif mtype == "upgrade":
+            # Proxy implementation-change watcher → feeds the 10.3 re-audit loop.
+            cfg_rel = f"defender/upgrade_{_ident(mid)}.json"
+            cfg = defender_upgrade_config(
+                mon, sentinel_addresses, sentinel_network,
+            )
+            cfg_path = _write(scaffold_dir, cfg_rel, json.dumps(cfg, indent=2))
+            scaffolds.append(MonitorScaffold(
+                id=f"S-{mid}", type="defender-sentinel", tool="OZ Defender",
+                path=cfg_path,
+                description="Sentinel config (proxy upgrade / impl change)",
                 sourceMonitorId=mid,
             ))
         elif mtype == "invariant":
