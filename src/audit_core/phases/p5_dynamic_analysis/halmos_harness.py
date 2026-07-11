@@ -57,7 +57,14 @@ def _symbolic_arg(t: str, label: str) -> str:
         return f'svm.createBytes(32, "{label}")'
     if _BYTESN_RE.match(t):
         n = t[len("bytes"):]
-        return f'svm.createBytes{n}("{label}")'
+        # Only createBytes4 and createBytes32 are real SymTest cheatcodes; for
+        # any other width (bytes8, bytes16, …) `createBytes{n}` is not a method
+        # and the whole harness fails to compile → zero symbolic results. Derive
+        # those widths by truncating a symbolic bytes32 (a valid narrowing cast
+        # that keeps the value symbolic). (#1137)
+        if n in ("4", "32"):
+            return f'svm.createBytes{n}("{label}")'
+        return f'bytes{n}(svm.createBytes32("{label}"))'
     return _default_value(t)
 
 
