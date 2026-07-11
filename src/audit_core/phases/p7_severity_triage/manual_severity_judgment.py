@@ -250,35 +250,79 @@ def resolve_chains(
     triaged: list[TriagedFinding],
     severity_calibration: dict,
 ) -> None:
-    """Apply chained severity from 7B chain detection. Mutates in-place."""
+    """Resolve 7B chain detection into escalated severity. Mutates in-place.
+
+    Per 7.4/4.1 a chain is *reported as a single finding with the chained
+    severity* while "both individual issues are also noted". 7B stamps every
+    constituent of a chain with its own ``isChained``/``chainedSeverity``
+    (see semi_automated_calibration), so escalating each one independently
+    double-counts the chain — a two-Medium chain surfaces as two separate
+    Highs, inflating the finding count and the High tally (#1185).
+
+    This records the dependency on every constituent (``chainedWith``, an
+    annotation that never moves severity) but raises the severity of only a
+    single representative per chain group, so a chain yields one escalated
+    finding, not one per member.
+    """
     cal_map: dict[str, dict] = {}
     for cf in severity_calibration.get("findings") or []:
         if isinstance(cf, dict):
             cal_map[cf.get("findingId", "")] = cf
 
+    def _chain(fid: str) -> dict:
+        return (cal_map.get(fid, {}) or {}).get("chainDetection") or {}
+
+    def _target(m: TriagedFinding) -> int:
+        return _SEVERITY_RANK.get(_norm_sev(_chain(m.id).get("chainedSeverity", "")), 2)
+
+    by_id: dict[str, TriagedFinding] = {tf.id: tf for tf in triaged}
+    order: dict[str, int] = {tf.id: i for i, tf in enumerate(triaged)}
+
+    # 1) Note the chain dependency on every constituent. This is annotation
+    #    only — it never changes severity, so it cannot double-count.
     chained_count = 0
     for tf in triaged:
-        cal = cal_map.get(tf.id, {})
-        chain_data = cal.get("chainDetection") or {}
-
-        if not chain_data.get("isChained", False):
+        if not _chain(tf.id).get("isChained", False):
             continue
-
-        chained_with = chain_data.get("chainedWith") or []
-        chained_sev = chain_data.get("chainedSeverity", "")
-
+        chained_with = _chain(tf.id).get("chainedWith") or []
         if chained_with:
             tf.chainedWith = chained_with
             chained_count += 1
 
-        # Apply chained severity if it's higher
-        if chained_sev:
-            current_rank = _SEVERITY_RANK.get(tf.severity.lower(), 2)
-            chained_rank = _SEVERITY_RANK.get(chained_sev.lower(), 2)
-            if chained_rank > current_rank:
-                tf.severity = _norm_sev(chained_sev)
+    # 2) Group the constituents present in this triaged set into chains
+    #    (connected components over ``chainedWith``), then escalate a single
+    #    representative per chain so the chain is counted once.
+    seen: set[str] = set()
+    chains = 0
+    for tf in triaged:
+        if tf.id in seen or not _chain(tf.id).get("isChained", False):
+            continue
 
-    _log(f"chain resolution: {chained_count} chained findings")
+        group: list[TriagedFinding] = []
+        stack = [tf.id]
+        while stack:
+            cur = stack.pop()
+            if cur in seen or cur not in by_id or not _chain(cur).get("isChained", False):
+                continue
+            seen.add(cur)
+            group.append(by_id[cur])
+            stack.extend(_chain(cur).get("chainedWith") or [])
+        chains += 1
+
+        # Representative = a constituent whose own chained severity actually
+        # raises it (the weakest link the chain lifts); pick the highest such
+        # target, ties broken by triaged order. Members already at/above their
+        # chained severity keep their individual (higher) severity.
+        escalatable = [
+            m for m in group
+            if _target(m) > _SEVERITY_RANK.get(_norm_sev(m.severity), 2)
+        ]
+        if not escalatable:
+            continue
+        rep = min(escalatable, key=lambda m: (-_target(m), order.get(m.id, 0)))
+        rep.severity = _norm_sev(_chain(rep.id).get("chainedSeverity", ""))
+
+    _log(f"chain resolution: {chained_count} chained findings in {chains} chains")
 
 
 # ── 7C.4  Platform Overrides ────────────────────────────────────────────
