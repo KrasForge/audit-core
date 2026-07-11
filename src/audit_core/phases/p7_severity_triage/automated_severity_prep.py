@@ -16,6 +16,7 @@ import re
 from collections.abc import Callable
 from pathlib import Path
 
+from audit_core.exploit_chaining import rich_tokens
 from audit_core.models import (
     ConfidenceScore,
     DuplicateLikelihood,
@@ -226,12 +227,11 @@ def _detect_chainable(
     code_refs: dict[str, set[str]] = {}
     for f in findings:
         fid = f.get("id") or f.get("candidateId") or ""
-        refs: set[str] = set()
-        affected = (f.get("affectedCode") or f.get("affectedFunction") or "").lower()
-        for token in re.split(r"[^a-zA-Z0-9_]+", affected):
-            if len(token) > 3:
-                refs.add(token)
-        code_refs[fid] = refs
+        # affectedCode / affectedFunction don't exist on ValidatedFinding, so the
+        # old extraction always came back empty and chaining degraded to title
+        # tokens. Use the shared rich_tokens (rootCause / invariantViolated /
+        # title / callSequence / …) — the same substrate 7B and 6.7 chain on. (#1181)
+        code_refs[fid] = rich_tokens(f)
 
     # For each finding, check if any other finding shares code references
     for spf in prep_findings:
@@ -248,7 +248,17 @@ def _detect_chainable(
 
 # ── 7A.3  Confidence Auto-Score ─────────────────────────────────────────
 
-_NUMERIC_PATTERN = re.compile(r"\d+|%")
+# A loss magnitude — a currency/percentage/unit-qualified number — not any bare
+# digit. `\d+|%` matched structural numbers like "ERC4626", "L42", "2-step",
+# falsely inflating the impact-quantified confidence signal. (#1190)
+_NUMERIC_PATTERN = re.compile(
+    r"\$[\d,]+"                                # a dollar amount: $5,000
+    r"|\b\d[\d,]*(?:\.\d+)?\s?%"               # a percentage: 50%, 3.5 %
+    r"|\b\d[\d,]*(?:\.\d+)?\s?"                # a number qualified by a unit:
+    r"(?:eth|weth|wei|gwei|ether|usdc|usdt|usd|dai|btc|bps|tokens?|shares?)\b"
+    r"|\bup to\b",
+    re.IGNORECASE,
+)
 
 
 def score_confidence(
@@ -587,8 +597,13 @@ def score_duplicate_likelihood(
         orig = finding_map.get(spf.findingId, {})
         my_cls = (orig.get("classification") or
                   orig.get("suggestedClassification") or "").lower().strip()
+        # affectedCode/affectedFunction don't exist on ValidatedFinding, so dedup
+        # degraded to title-only; include the code loci that do exist. (#1181)
         my_text = " ".join([
             spf.title or orig.get("title") or "",
+            orig.get("rootCause") or "",
+            orig.get("invariantViolated") or "",
+            " ".join(orig.get("callSequence") or []),
             orig.get("affectedCode") or orig.get("affectedFunction") or "",
         ])
         my_tokens = _dup_tokens(my_text)
