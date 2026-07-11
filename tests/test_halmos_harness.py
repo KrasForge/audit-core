@@ -78,6 +78,22 @@ class TestGenerate:
         assert "target.deposit(" in actions
         assert "target.totalAssets(" not in actions
 
+    def test_odd_width_bytesn_uses_truncated_bytes32(self):
+        # Only createBytes4/createBytes32 are real SymTest cheatcodes; other
+        # widths must derive from a symbolic bytes32 via a narrowing cast, or
+        # the harness won't compile. (#1137)
+        assert hh._symbolic_arg("bytes4", "l") == 'svm.createBytes4("l")'
+        assert hh._symbolic_arg("bytes32", "l") == 'svm.createBytes32("l")'
+        assert hh._symbolic_arg("bytes8", "l") == 'bytes8(svm.createBytes32("l"))'
+        assert hh._symbolic_arg("bytes16", "l") == 'bytes16(svm.createBytes32("l"))'
+
+    def test_bytesn_harness_emits_no_invalid_cheatcode(self):
+        eps = [EntryPoint("f", ("bytes8", "bytes16"), "nonpayable")]
+        src = hh.generate_halmos_tests([], eps, "V", "src/V.sol")
+        assert "createBytes8" not in src and "createBytes16" not in src
+        assert 'bytes8(svm.createBytes32("f_p0"))' in src
+        assert 'bytes16(svm.createBytes32("f_p1"))' in src
+
     def test_expressionless_invariant_becomes_todo_stub(self):
         invs = [Invariant("mystery", "", "hard to encode")]
         src = hh.generate_halmos_tests(invs, [], "Vault", "src/Vault.sol")
