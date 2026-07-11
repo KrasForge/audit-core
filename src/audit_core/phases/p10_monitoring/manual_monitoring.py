@@ -117,6 +117,23 @@ _DEFAULT_THRESHOLDS: dict[str, str] = {
 }
 
 _PLACEHOLDER_RE = re.compile(r">\s*X\s*%|deviation\s*>\s*X%|>\s*X\b", re.IGNORECASE)
+# Word-placeholders 10A emits, e.g. the value-movement monitor's
+# "> configured per-tx and per-day cap" (no literal "X" for _PLACEHOLDER_RE).
+_VAGUE_WORDS_RE = re.compile(
+    r"\b(configured|cap|tbd|placeholder|threshold)\b", re.IGNORECASE,
+)
+_HAS_NUMBER_RE = re.compile(r"\d")
+
+
+def _is_placeholder_threshold(th: str) -> bool:
+    """A threshold that hasn't been given a concrete value yet."""
+    if not th:
+        return True
+    if _PLACEHOLDER_RE.search(th):
+        return True
+    # A word-placeholder ("configured", "cap") with no concrete number — the
+    # calibrated defaults DO carry numbers, so they aren't re-flagged.
+    return bool(_VAGUE_WORDS_RE.search(th)) and not _HAS_NUMBER_RE.search(th)
 
 
 def calibrate_thresholds(monitors: list[Monitor]) -> int:
@@ -124,7 +141,7 @@ def calibrate_thresholds(monitors: list[Monitor]) -> int:
     changed = 0
     for m in monitors:
         th = m.threshold or ""
-        if not th or _PLACEHOLDER_RE.search(th):
+        if _is_placeholder_threshold(th):
             default = _DEFAULT_THRESHOLDS.get(m.type, "")
             if default and default != th:
                 m.threshold = default
