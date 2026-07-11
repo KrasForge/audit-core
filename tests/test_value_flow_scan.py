@@ -383,6 +383,45 @@ def test_build_token_surface():
     assert "permit" in ts.approvalPattern
 
 
+def test_build_token_surface_force_sent_eth_and_entry_points():
+    # #914: force-sent-ETH / receive / fallback are computed per file and must
+    # now be surfaced on the token surface (previously computed then dropped).
+    results = [
+        _FileScanResult(
+            path="Vault.sol",
+            force_sent_eth_risk=True,
+            has_receive=True,
+            has_fallback=False,
+        ),
+    ]
+    ts = _build_token_surface(results, {})
+    assert ts.hasReceive is True
+    assert ts.hasFallback is False
+    assert len(ts.forceSentEthRisks) == 1
+    assert "Vault.sol" in ts.forceSentEthRisks[0]
+
+
+def test_run_value_flow_scan_surfaces_force_sent_eth(tmp_path):
+    # #914: end-to-end — the force-sent-ETH accounting risk reaches the output.
+    (tmp_path / "Vault.sol").write_text(
+        """
+pragma solidity ^0.8.0;
+contract Vault {
+    uint256 public totalDeposits;
+    receive() external payable {}
+    function skim() external view returns (uint256) {
+        return address(this).balance - totalDeposits;
+    }
+}
+"""
+    )
+    result = run_value_flow_scan(
+        tmp_path, scope={}, fingerprint={}, environment={}, skip_tools=True,
+    )
+    assert result.tokenSurface.forceSentEthRisks
+    assert result.tokenSurface.hasReceive is True
+
+
 def test_build_token_surface_callback_triggers():
     results = [
         _FileScanResult(

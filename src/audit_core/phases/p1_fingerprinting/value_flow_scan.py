@@ -1783,7 +1783,22 @@ def _build_token_surface(
         upgradeableTokenRisks=_build_upgradeable_token_risks(results),
         multiEntryPointRisks=_build_multi_entry_point_risks(results),
         flashMintRisks=_build_flash_mint_risks(results),
+        forceSentEthRisks=_build_force_sent_eth_risks(results),
+        hasReceive=any(r.has_receive for r in results),
+        hasFallback=any(r.has_fallback for r in results),
     )
+
+
+def _build_force_sent_eth_risks(results: list[_FileScanResult]) -> list[str]:
+    """Additional value-flow scan (docs 1.2.3): address(this).balance used in
+    accounting can be force-fed via selfdestruct / coinbase / pre-funded CREATE2,
+    so the balance is externally manipulable. (#914)"""
+    out: list[str] = []
+    for r in results:
+        if r.force_sent_eth_risk:
+            out.append(f"{r.path}: address(this).balance in accounting — "
+                       f"force-feedable via selfdestruct/coinbase")
+    return _unique(out)
 
 
 def _build_pausable_risks(results: list[_FileScanResult]) -> list[str]:
