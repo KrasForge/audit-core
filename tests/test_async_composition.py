@@ -6,9 +6,26 @@ import json
 import sys
 
 from audit_core.phases.p4_manual_review.async_composition_review import (
+    _classify,
     run_async_composition_review,
 )
 from audit_core.render import render
+
+
+def test_classify_no_mid_word_substring_false_match():
+    # #1105: "already" contains the substring "read" but is not the word
+    # "read" — it must not be classified as stale-read.
+    assert _classify("already")[0] != "stale-read"
+    assert _classify("already") == ("ordering", "unknown", "medium")
+    # Concatenated keywords still match from the pattern head.
+    assert _classify("onFlashLoan")[0] == "reentrancy"
+    assert _classify("lzReceive")[0] == "reentrancy"
+    assert _classify("_afterTokenTransfer")[0] == "reentrancy"
+    # A word-prefix keyword still matches an inflected word (claim → Claimed),
+    # and the buried "read" in "already" no longer wins.
+    assert _classify("alreadyClaimed")[0] == "double-claim"
+    # A genuine stale-read word is still classified.
+    assert _classify("priceRead")[0] == "stale-read"
 
 _ATTACK_SURFACE = {
     "asyncBoundaries": [
