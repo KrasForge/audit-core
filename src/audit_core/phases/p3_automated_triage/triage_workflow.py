@@ -98,35 +98,6 @@ def classify_dasp10(detector: str) -> str:
     return "DASP-10: Unknown"
 
 
-# ── SARIF ingest ───────────────────────────────────────────────────────────
-
-
-def ingest_sarif_runs(static_analysis: dict) -> list[dict]:
-    """Re-parse any raw SARIF blobs supplied via ``static_analysis["sarifFiles"]``.
-
-    ``sarifFiles`` is an optional injection point for raw SARIF documents; the
-    standard ``StaticAnalysis`` artifact instead carries pre-parsed ``runs``
-    (already ingested by the main flow), so this returns ``[]`` in the normal
-    pipeline and only produces extras when a caller supplies raw SARIF.
-    """
-    from audit_core.phases.p3_automated_triage.custom_pattern_matching import (
-        parse_sarif,
-    )
-    extras: list[dict] = []
-    for sarif_raw in static_analysis.get("sarifFiles", []):
-        for finding in parse_sarif(sarif_raw):
-            extras.append({
-                "detector": finding.detector,
-                "severity": finding.severity,
-                "file": finding.file,
-                "line": finding.line,
-                "description": finding.description,
-                "confidence": finding.confidence,
-                "tool": "sarif-import",
-            })
-    return extras
-
-
 # ── severity ordering ─────────────────────────────────────────────────────
 
 _SEVERITY_ORDER: dict[str, int] = {
@@ -596,10 +567,13 @@ def run_triage_workflow(
     _log("starting triage workflow")
 
     # ── flatten & sort & dedup ──────────────────────────────────────────
+    # SARIF output (e.g. CodeQL) is parsed upstream in phase 3.1.2 via
+    # ``custom_pattern_matching.parse_sarif`` into ``StaticAnalysisRun.findings``,
+    # so it already arrives here as ``runs[].findings[]``. A former
+    # ``ingest_sarif_runs`` re-parse read ``static_analysis["sarifFiles"]`` — a
+    # key never written by any producer nor present on the ``StaticAnalysis``
+    # model — and was a dead path that always returned ``[]``. Removed. (#1055)
     raw = _flatten_findings(static_analysis)
-
-    # Ingest any SARIF runs stored alongside the static analysis
-    raw.extend(ingest_sarif_runs(static_analysis))
 
     _log(f"raw findings: {len(raw)}")
 
