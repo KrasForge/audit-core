@@ -4599,10 +4599,16 @@ def _cmd_remediation_review(args: argparse.Namespace) -> None:
     scope = _load_json(
         args.scope, p0_dir / "scope.json", repo / "scope.json", "scope.json",
     )
+    # upgradeModel is auto-detected onto the fingerprint (#1226)
+    fingerprint = _load_json(
+        None, output_dir / "p1_fingerprinting" / "fingerprint.json",
+        repo / "fingerprint.json", "fingerprint.json",
+    )
 
     result = run_semi_automated_remediation(
         repo, remediation,
         findings=findings, triage=triage, scope=scope,
+        fingerprint=fingerprint or None,
         output_dir=p9_dir, skip_tools=args.skip_tools,
     )
 
