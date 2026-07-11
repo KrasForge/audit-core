@@ -51,7 +51,9 @@ def _derive_monitors(
     value_flow: dict,
     invariants: dict,
     remediation: dict,
+    fingerprint: dict | None = None,
 ) -> list[Monitor]:
+    fingerprint = fingerprint or {}
     monitors: list[Monitor] = []
 
     def _add(**kw) -> None:
@@ -74,6 +76,20 @@ def _derive_monitors(
                 severity="high",
                 owner=a.get("name", ""),
             )
+
+    # Upgrade monitor for upgradeable proxies — watches the implementation slot so
+    # a code change trips the 10.3 re-audit loop (doc 10.2.2). Only emitted when the
+    # fingerprint reports an upgrade model, mirroring 9B's upgradeable check; without
+    # it an `upgrade` Monitor.type never reaches 10B's scaffold chain. (#1243)
+    upgrade_model = str(fingerprint.get("upgradeModel", "") or "").strip().lower()
+    if upgrade_model not in ("", "none"):
+        _add(
+            type="upgrade",
+            tool="OZ Defender/Sentinel",
+            trigger=f"proxy implementation changed ({upgrade_model}) — trigger re-audit",
+            threshold="any Upgraded(address) event",
+            severity="high",
+        )
 
     # Value-movement monitor when the protocol holds custody or extracts fees.
     vc = value_flow.get("valueCustody", {}) if isinstance(value_flow, dict) else {}
@@ -487,7 +503,9 @@ def run_monitoring_setup(
 
     # 10.2 — Live monitoring plan.
     mon.monitoringPlan = MonitoringPlan(
-        monitors=_derive_monitors(actors, value_flow, invariants, remediation),
+        monitors=_derive_monitors(
+            actors, value_flow, invariants, remediation, fingerprint,
+        ),
     )
 
     # 10.5 — invariant → monitor coverage matrix.
