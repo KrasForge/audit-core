@@ -2159,6 +2159,12 @@ def _render_disclosure(d: dict) -> str:
         parts.append(f"_{d['gateRationale']}_")
     if d.get("parties"):
         parts.append(f"**Parties:** {', '.join(d['parties'])}")
+    sh = d.get("safeHarbor") or {}
+    if sh.get("exists") or sh.get("reference"):
+        scope = "scope matches" if sh.get("scopeMatchesEngagement") else "scope unconfirmed"
+        parts.append(
+            f"**Safe harbor:** {sh.get('reference') or '—'} ({scope})"
+        )
 
     timeline = d.get("timeline", [])
     if timeline:
@@ -2173,9 +2179,10 @@ def _render_disclosure(d: dict) -> str:
     if embargoes:
         parts.append(_h2(f"Per-finding embargo ({len(embargoes)})"))
         parts.append(_table(
-            ["Finding", "Severity", "Embargo (days)", "Public on"],
-            [[e.get("findingId", ""), e.get("severity", ""),
-              str(e.get("embargoDays", "")), e.get("publicOn", "")]
+            ["Finding", "Severity", "Track", "Embargo (days)", "Public on", "Safe harbor"],
+            [[e.get("findingId", ""), e.get("severity", ""), e.get("track", ""),
+              str(e.get("embargoDays", "")), e.get("publicOn", ""),
+              e.get("safeHarbor", "")]
              for e in embargoes],
         ))
 
