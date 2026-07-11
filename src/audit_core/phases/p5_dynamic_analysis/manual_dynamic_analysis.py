@@ -27,6 +27,10 @@ from audit_core.models import (
     SuiteRun,
     Violation,
 )
+from audit_core.phases.p4_manual_review.automated_review_prep import (
+    _resolve_is_soroban,
+)
+from audit_core.phases.p5_dynamic_analysis.automated_test_prep import _forge_gas
 from audit_core.runner import log, save_raw
 
 PHASE = "5C"
@@ -55,49 +59,53 @@ def parse_forge_test_results(raw: str) -> list[SuiteRun]:
         return []
 
     runs: list[SuiteRun] = []
-    for _filepath, suites in data.items():
-        if not isinstance(suites, dict):
+    # forge --json is single-nested: {"path:Contract": {"test_results": {...},
+    # "duration":…, "warnings":…}}. The previous double loop consumed the suite
+    # id and iterated the suite's own fields, so test_results was never found
+    # and forge results silently vanished. (#1110)
+    for suite_id, suite in data.items():
+        if not isinstance(suite, dict):
             continue
-        for suite_name, suite in suites.items():
-            if not isinstance(suite, dict):
-                continue
-            test_results = suite.get("test_results") or {}
-            if isinstance(test_results, dict):
-                test_results = list(test_results.values())
-            if not isinstance(test_results, list):
-                continue
-            for t in test_results:
-                if not isinstance(t, dict):
-                    continue
-                name = t.get("test", "") or t.get("name", "")
-                status = t.get("status", "")
-                result_str = {
-                    "Success": "pass",
-                    "Failure": "fail",
-                }.get(status, "error")
+        test_results = suite.get("test_results") or {}
+        if isinstance(test_results, dict):
+            items = [
+                {**v, "test": v.get("test") or v.get("name") or k}
+                for k, v in test_results.items() if isinstance(v, dict)
+            ]
+        elif isinstance(test_results, list):
+            items = [t for t in test_results if isinstance(t, dict)]
+        else:
+            items = []
+        for t in items:
+            name = t.get("test", "") or t.get("name", "")
+            status = t.get("status", "")
+            result_str = {
+                "Success": "pass",
+                "Failure": "fail",
+            }.get(status, "error")
 
-                method = _infer_method_from_name(name)
-                gas = t.get("gas", "")
-                duration_ms = t.get("duration", "")
-                duration_str = f"{duration_ms}ms" if duration_ms else ""
+            method = _infer_method_from_name(name)
+            gas = _forge_gas(t)
+            duration_ms = t.get("duration", "")
+            duration_str = f"{duration_ms}ms" if duration_ms else ""
 
-                counterexample = ""
-                ce = t.get("counterexample") or t.get("decoded_logs") or ""
-                if ce:
-                    counterexample = (
-                        json.dumps(ce) if isinstance(ce, (dict, list)) else str(ce)
-                    )
+            counterexample = ""
+            ce = t.get("counterexample") or t.get("decoded_logs") or ""
+            if ce:
+                counterexample = (
+                    json.dumps(ce) if isinstance(ce, (dict, list)) else str(ce)
+                )
 
-                runs.append(SuiteRun(
-                    method=method,
-                    tool="forge",
-                    target=suite_name,
-                    property=name,
-                    result=result_str,
-                    counterexample=counterexample,
-                    duration=duration_str,
-                    coverage="",
-                    notes=f"gas={gas}" if gas else "",
+            runs.append(SuiteRun(
+                method=method,
+                tool="forge",
+                target=suite_id,
+                property=name,
+                result=result_str,
+                counterexample=counterexample,
+                duration=duration_str,
+                coverage="",
+                notes=f"gas={gas}" if gas else "",
                 ))
     return runs
 
@@ -563,6 +571,8 @@ def run_manual_dynamic_analysis(
     *,
     output_dir: Path | None = None,
     scan_dirs: list[Path] | None = None,
+    environment: dict | None = None,
+    scope: dict | None = None,
 ) -> DynamicAnalysisResults:
     """Phase 5C — collect results from auditor-driven testing lanes.
 
@@ -571,11 +581,11 @@ def run_manual_dynamic_analysis(
     and optionally updates ``findings.json`` and
     ``untested-invariants.json``.
 
-    *fingerprint* is optional; when present and ``framework == "soroban"``,
-    the scanner also looks for ``*.txt`` cargo test output files.
+    For Soroban repos the scanner also looks for ``*.txt`` cargo test output
+    files. The framework is resolved from ``environment``/``scope`` (where it
+    actually lives), falling back to ``fingerprint``.
     """
-    fp = fingerprint or {}
-    is_soroban = (fp.get("framework") or "").lower() == "soroban"
+    is_soroban = _resolve_is_soroban(fingerprint, environment, scope)
     _log("starting manual dynamic analysis result collection")
 
     all_runs: list[SuiteRun] = []

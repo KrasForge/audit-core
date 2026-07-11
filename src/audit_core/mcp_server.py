@@ -3317,12 +3317,17 @@ async def test_results(
     findings = _upstream(o, "p4_manual_review", "findings.json")
     untested = _upstream(o, "p4_manual_review", "untested-invariants.json")
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    # framework lives on environment.json / scope.json, not the fingerprint (#1113)
+    env = _upstream(o, "p1_fingerprinting", "environment.json")
+    scope = _upstream(o, "p0_scoping", "scope.json")
     result = run_manual_dynamic_analysis(
         r, tw,
         findings=findings or None,
         untested_invariants=untested or None,
         fingerprint=fp or None,
         output_dir=p5,
+        environment=env or None,
+        scope=scope or None,
     )
     return await _write_and_return(p5 / "test-results.json", result.to_dict(), ctx)
 
