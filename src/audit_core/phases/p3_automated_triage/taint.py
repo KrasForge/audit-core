@@ -71,7 +71,14 @@ _CALL_KEYWORDS = frozenset({
 # spirit with reentrancy_pass._EXTERNAL_CALL_RE but standalone.
 _EXTERNAL_CALL_RE = re.compile(
     r"\.call\s*[({]|\.delegatecall|\.staticcall|\.transfer\s*\(|\.send\s*\(|"
-    r"safeTransfer(?:From)?\s*\(|\.transferFrom\s*\(")
+    r"safeTransfer(?:From)?\s*\(|\.transferFrom\s*\(|"
+    # interface-cast external call: IManager(x).settle( — the ")" before the
+    # dot hides it from the low-level forms, yet it is the flagship taint sink
+    # (Uniswap V4 hook settle/take, pool.swap). (#1015)
+    r"\b[A-Za-z_]\w*\s*\([^()]*\)\s*\.\s*\w+\s*(?:\{[^}]*\})?\s*\(|"
+    # high-level member call on a variable receiver: manager.settle( / pool.swap(
+    r"\b(?!(?:msg|abi|block|tx|this|super|type|address|payable|bytes|string)\b)"
+    r"[a-z_]\w*\s*\.\s*[a-z_]\w*\s*(?:\{[^}]*\})?\s*\(")
 
 # Arithmetic operators applied between operands (not ``==`` / ``=>`` / ``!=``).
 _ARITH_RE = re.compile(r"[+\-*/%]|<<|>>")

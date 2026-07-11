@@ -359,3 +359,28 @@ def test_first_only_short_circuits():
     eng = TaintEngine([("B.sol", _INTER_TWO_HOP)])
     one = eng.reaches(param("amt"), external_call_sink(), first_only=True)
     assert len(one) == 1
+
+
+def test_interface_cast_external_call_sink():
+    # #1015: an interface-cast external call is a taint sink (Uniswap V4 hook
+    # settle/take, pool.swap) — previously missed as a false negative.
+    cast_src = """
+    contract Hook {
+        function afterSwap(uint256 amount) external {
+            IPoolManager(manager).settle(amount);
+        }
+    }
+    """
+    assert reaches_any([("H.sol", cast_src)], param("amount"), external_call_sink())
+
+
+def test_member_call_external_call_sink():
+    # #1015: a high-level member call on a variable receiver is a sink.
+    member_src = """
+    contract Router {
+        function route(uint256 amountIn) external {
+            pool.swap(amountIn, 0);
+        }
+    }
+    """
+    assert reaches_any([("R.sol", member_src)], param("amountIn"), external_call_sink())
