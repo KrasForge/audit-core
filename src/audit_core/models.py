@@ -2961,6 +2961,12 @@ class PreFilledFinding:
     impact: str = ""
     poc: str = ""
     recommendation: str = ""
+    # Upstream identity carried from the triaged finding so 8B/8C consumers
+    # join on a stable id instead of re-deriving the assignedId (H-01) →
+    # findingId (CAND-001) map via report-prep.findingIds — the ad-hoc
+    # re-derivation that 8B.5 forgot (root cause of #1201). (#1281)
+    findingId: str = ""
+    sourceId: str = ""
 
 
 @dataclass
@@ -3044,6 +3050,12 @@ class ReportFinding:
     platformNotes: str = ""
     disputeStatus: str = "none"
     disputeNotes: str = ""
+    # Upstream identity carried from PreFilledFinding so 8C.6 traceability
+    # joins on a stable id rather than re-deriving via report-prep.findingIds.
+    # `id` is the report id (H-01); `findingId` is the upstream candidate id
+    # (CAND-001); `sourceId` is the original source id (F-001). (#1281)
+    findingId: str = ""
+    sourceId: str = ""
 
 
 @dataclass

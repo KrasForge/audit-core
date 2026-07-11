@@ -80,7 +80,9 @@ def build_traceability(
     links: list[TraceLink] = []
     for f in findings:
         title_key = _norm_title(f.title)
-        src_id = assigned_to_src.get(f.id, "") or f.id
+        # Prefer the upstream findingId carried on the report finding (#1281);
+        # fall back to re-deriving via report-prep.findingIds (then the id).
+        src_id = f.findingId or assigned_to_src.get(f.id, "") or f.id
         v = v_by_id.get(src_id) or v_by_title.get(title_key) or {}
         tr = t_by_id.get(src_id) or t_by_title.get(title_key) or {}
 
@@ -93,7 +95,10 @@ def build_traceability(
 
         invariant = v.get("invariantViolated", "") or tr.get("invariantViolated", "")
         source_phase = tr.get("sourcePhase", "") or v.get("sourcePhase", "")
-        source_id = tr.get("sourceId", "") or v.get("sourceId", "") or src_id
+        # Prefer the sourceId carried on the report finding (#1281).
+        source_id = (
+            f.sourceId or tr.get("sourceId", "") or v.get("sourceId", "") or src_id
+        )
 
         links.append(TraceLink(
             findingId=f.id,
@@ -249,6 +254,10 @@ def polish_findings(
             platformNotes="; ".join(notes_parts) if notes_parts else "",
             disputeStatus="none",
             disputeNotes="",
+            # Carry the upstream identity forward so 8C.6 traceability joins on
+            # a stable id without re-deriving via report-prep.findingIds. (#1281)
+            findingId=f.get("findingId", ""),
+            sourceId=f.get("sourceId", ""),
         ))
 
     _log(f"polished {len(results)} findings")

@@ -56,6 +56,25 @@ def test_build_traceability_joins_poc_and_invariant() -> None:
     assert t.sourceId == "F-3"
 
 
+def test_build_traceability_joins_via_carried_finding_id() -> None:
+    # #1281: ReportFinding now carries the upstream findingId/sourceId, so 8C.6
+    # joins on the stable id WITHOUT re-deriving via report-prep.findingIds.
+    # No findingIds map is supplied and the report title is deliberately
+    # changed, so the id-based join is the only path that can resolve.
+    f = ReportFinding(
+        id="H-01",
+        title="Polished: attacker can drain the vault",  # differs from V-1's title
+        severity="High",
+        findingId="V-1",
+        sourceId="F-3",
+    )
+    links = build_traceability([f], {}, _TRIAGED, _VALIDATED)
+    t = links[0]
+    assert t.sourceId == "F-3"
+    assert t.pocFile == "test/Exploit.t.sol"
+    assert t.invariantViolated == "sum(balances) == totalAssets"
+
+
 def test_build_traceability_matches_by_title_without_id_mapping() -> None:
     # No findingIds mapping — fall back to normalised-title match.
     links = build_traceability([_finding()], {}, _TRIAGED, _VALIDATED)

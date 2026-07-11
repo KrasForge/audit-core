@@ -232,6 +232,12 @@ def prefill_finding_templates(
             # recommendation has no upstream source on TriagedFinding or
             # ValidatedFinding — 8C / the LLM writer owns this field.
             recommendation=f.get("recommendation", ""),
+            # Carry the upstream identity so 8B/8C join on a stable id without
+            # re-deriving the assignedId → findingId map (root cause of #1201).
+            # `fid` is the triaged/candidate id; `sourceId` the original source
+            # id (present on TriagedFinding/ValidatedFinding). (#1281)
+            findingId=fid,
+            sourceId=f.get("sourceId", ""),
         ))
 
     _log(f"pre-filled {len(results)} finding templates")

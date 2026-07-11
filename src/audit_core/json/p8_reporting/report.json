@@ -24,7 +24,9 @@
       "recommendation": "",
       "platformNotes": "",
       "disputeStatus": "none | disputed | resolved",
-      "disputeNotes": ""
+      "disputeNotes": "",
+      "findingId": "",
+      "sourceId": ""
     }
   ],
   "informationals": [],

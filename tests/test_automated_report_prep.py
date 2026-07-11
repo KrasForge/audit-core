@@ -335,6 +335,19 @@ class TestPrefillFindingTemplates:
         result = prefill_finding_templates(findings, [])
         assert result[0].confidence == "medium"
 
+    def test_carries_upstream_identity(self):
+        # #1281: PreFilledFinding must carry the upstream findingId (candidate
+        # id) and sourceId so 8B/8C join without re-deriving the assignedId →
+        # findingId map (the ad-hoc lookup 8B.5 forgot — root cause of #1201).
+        findings = [{"id": "VF-001", "sourceId": "F-001", "title": "Bug",
+                      "severity": "High"}]
+        mappings = [FindingIdMapping(findingId="VF-001", assignedId="H-01",
+                                     severity="High")]
+        pf = prefill_finding_templates(findings, mappings)[0]
+        assert pf.assignedId == "H-01"
+        assert pf.findingId == "VF-001"
+        assert pf.sourceId == "F-001"
+
 
 # ── 8A.4  Platform Template Selection ────────────────────────────────────
 
