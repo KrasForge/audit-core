@@ -883,6 +883,90 @@ class TestAndDecomposition:
         assert len(leaves) > 5
 
 
+# ── aggregate feasibility rollup (issue #1006) ──────────────────────────────
+
+
+class TestFeasibilityRollup:
+    """AND/OR internal nodes must carry aggregate feasibility (issue #1006).
+
+    AND = least-feasible link (min of children); OR = most-feasible branch
+    (max of children). Previously non-leaf nodes serialized with feasibility="".
+    """
+
+    def _tree(self):
+        from audit_core.phases.p2_threat_modeling.threat_tooling import (
+            _and,
+            _leaf,
+            _or,
+            _rollup_feasibility,
+        )
+
+        # OR over: a "high" leaf, and an AND whose weakest link is "low".
+        and_node = _and("multi-step", [
+            _leaf("easy step", feasibility="high"),
+            _leaf("hard step", feasibility="low"),
+            _leaf("mid step", feasibility="medium"),
+        ])
+        root = _or("root goal", [
+            _leaf("single bug", feasibility="high"),
+            and_node,
+        ])
+        _rollup_feasibility(root)
+        return root, and_node
+
+    def test_and_node_takes_min_child_feasibility(self):
+        _root, and_node = self._tree()
+        assert and_node.feasibility == "low"
+
+    def test_or_node_takes_max_child_feasibility(self):
+        root, _and_node = self._tree()
+        assert root.feasibility == "high"
+
+    def test_unknown_children_ignored(self):
+        from audit_core.phases.p2_threat_modeling.threat_tooling import (
+            _and,
+            _leaf,
+            _rollup_feasibility,
+        )
+
+        node = _and("mixed", [
+            _leaf("known", feasibility="medium"),
+            _leaf("unknown", feasibility=""),
+        ])
+        _rollup_feasibility(node)
+        # empty-feasibility children are ignored, not treated as lowest
+        assert node.feasibility == "medium"
+
+    def test_all_unknown_children_leave_empty(self):
+        from audit_core.phases.p2_threat_modeling.threat_tooling import (
+            _leaf,
+            _or,
+            _rollup_feasibility,
+        )
+
+        node = _or("all-unknown", [
+            _leaf("a", feasibility=""),
+            _leaf("b", feasibility=""),
+        ])
+        _rollup_feasibility(node)
+        assert node.feasibility == ""
+
+    def test_template_internal_nodes_scored(self):
+        # Built templates must have non-empty feasibility on every internal node.
+        trees = build_attack_trees({"category": "bridge"}, {})
+        bridge = [t for t in trees if t.id == "bridge-exploit"][0]
+
+        def _check(node):
+            if node.children:
+                assert node.feasibility in ("high", "medium", "low"), (
+                    f"internal node {node.goal!r} has no aggregate feasibility"
+                )
+                for c in node.children:
+                    _check(c)
+
+        _check(bridge.root)
+
+
 # ── leaf → hypothesis / shared-defense → invariant (issue #884) ──────────────
 
 
