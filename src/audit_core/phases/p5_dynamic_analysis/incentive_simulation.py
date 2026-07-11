@@ -29,7 +29,6 @@ mechanism-design space. Offline and deterministic: no paid API, no RNG.
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from itertools import product
@@ -232,7 +231,30 @@ def _class22_rows(threat_model: dict | None) -> set[str]:
 
 
 def _value_flow_markers(value_flow: dict | None) -> str:
-    return json.dumps(value_flow or {}).lower()
+    """Concatenate the scalar *values* of value-flow.json (not its field names).
+
+    Templates match economic markers ("fee", "gauge", …) against this text. A
+    plain ``json.dumps`` also stringifies the *keys* — ``feeExtractionPoints``,
+    ``feeRates`` — so the "fee" marker matched every value-flow.json and fired a
+    spurious reward-gaming candidate on every run. Walk the structure and keep
+    only string/number leaves. (#1141)
+    """
+    leaves: list[str] = []
+
+    def _walk(node: object) -> None:
+        if isinstance(node, dict):
+            for v in node.values():
+                _walk(v)
+        elif isinstance(node, (list, tuple)):
+            for v in node:
+                _walk(v)
+        elif isinstance(node, bool):
+            pass  # bools are not economic markers
+        elif isinstance(node, (str, int, float)):
+            leaves.append(str(node))
+
+    _walk(value_flow or {})
+    return " ".join(leaves).lower()
 
 
 def _signals(
@@ -241,6 +263,7 @@ def _signals(
     invariants: dict | None,
     threat_model: dict | None,
     params: dict | None,
+    actors: dict | None = None,
 ) -> dict[str, float]:
     """Adversarial-plausible defaults, overlaid with any numeric signal an
     upstream artefact carries, then the explicit ``params`` override."""
@@ -250,6 +273,11 @@ def _signals(
             v = (src or {}).get(k)
             if isinstance(v, (int, float)) and not isinstance(v, bool):
                 s[k] = float(v)
+    # actors.json (a documented 5D input) sets the N-actor count for the
+    # multi-agent games; without it every bank-run modelled the default N. (#1140)
+    actor_list = (actors or {}).get("actors") or []
+    if actor_list:
+        s["nActors"] = float(len(actor_list))
     for k, v in (params or {}).items():
         if k in _DEFAULTS and isinstance(v, (int, float)) and not isinstance(v, bool):
             s[k] = float(v)
@@ -288,7 +316,9 @@ def run_incentive_simulation(
     protocol_type = str((fingerprint or {}).get("category", "")).lower()
     flagged = _class22_rows(threat_model)
     vf_text = _value_flow_markers(value_flow)
-    signals = _signals(fingerprint, value_flow, invariants, threat_model, params)
+    signals = _signals(
+        fingerprint, value_flow, invariants, threat_model, params, actors,
+    )
 
     strategies: list[IncentiveStrategy] = []
     evaluated = 0
