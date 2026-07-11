@@ -15,6 +15,7 @@ from audit_core.models import (
     StaticAnalysisRun,
 )
 from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+    _RE_EXTERNAL_CALL,
     TOOL_NAMES,
     _build_filter_paths,
     _collect_rs_source_files,
@@ -317,7 +318,7 @@ class TestParseAderynJson:
                     {
                         "title": "Reentrancy",
                         "detector_name": "reentrancy",
-                        "instances": [{"src": "src/Vault.sol:42"}],
+                        "instances": [{"contract_path": "src/Vault.sol", "line_no": 42}],
                     }
                 ]
             }
@@ -336,7 +337,7 @@ class TestParseAderynJson:
                     {
                         "title": "Unused import",
                         "detector_name": "unused-import",
-                        "instances": [{"src": "src/Token.sol:10"}],
+                        "instances": [{"contract_path": "src/Token.sol", "line_no": 10}],
                     }
                 ]
             }
@@ -353,8 +354,8 @@ class TestParseAderynJson:
                         "title": "Bug",
                         "detector_name": "bug",
                         "instances": [
-                            {"src": "a.sol:1"},
-                            {"src": "b.sol:2"},
+                            {"contract_path": "a.sol", "line_no": 1},
+                            {"contract_path": "b.sol", "line_no": 2},
                         ],
                     }
                 ]
@@ -369,7 +370,7 @@ class TestParseAderynJson:
                 "issues": [
                     {
                         "title": "Bug",
-                        "instances": [{"src": "a.sol"}],
+                        "instances": [{"contract_path": "a.sol"}],
                     }
                 ]
             }
@@ -380,10 +381,10 @@ class TestParseAderynJson:
     def test_both_severities(self):
         data = {
             "high_issues": {"issues": [
-                {"title": "H1", "instances": [{"src": "a.sol:1"}]}
+                {"title": "H1", "instances": [{"contract_path": "a.sol", "line_no": 1}]}
             ]},
             "low_issues": {"issues": [
-                {"title": "L1", "instances": [{"src": "b.sol:2"}]}
+                {"title": "L1", "instances": [{"contract_path": "b.sol", "line_no": 2}]}
             ]},
         }
         findings = _parse_aderyn_json(json.dumps(data))
@@ -393,7 +394,7 @@ class TestParseAderynJson:
         data = {
             "high_issues": {
                 "issues": [
-                    {"title": "MyBug", "instances": [{"src": "a.sol:1"}]}
+                    {"title": "MyBug", "instances": [{"contract_path": "a.sol", "line_no": 1}]}
                 ]
             }
         }
@@ -729,7 +730,7 @@ class TestRunAderyn:
         report = json.dumps({
             "high_issues": {"issues": [
                 {"title": "Bug", "detector_name": "bug",
-                 "instances": [{"src": "a.sol:5"}]}
+                 "instances": [{"contract_path": "a.sol", "line_no": 5}]}
             ]}
         })
         report_file = tmp_path / "aderyn-report.json"
@@ -1996,6 +1997,56 @@ class TestDetectUpgradeableLockRisk:
         blocks = _extract_contract_blocks(src)
         vulns = _detect_upgradeable_lock_risk(blocks, src)
         assert len(vulns) == 0
+
+    def test_upgradeability_is_per_contract(self):
+        # #1013: one UUPS contract in the file must not flag a non-upgradeable
+        # locked contract elsewhere in the same sources.
+        src = _strip_comments("""
+contract Vault is UUPSUpgradeable {
+    bool private _locked;
+    function _authorizeUpgrade(address) internal {}
+    modifier lock() { require(!_locked); _locked = true; _; _locked = false; }
+}
+contract Plain {
+    bool private _locked;
+    modifier lock() { require(!_locked); _locked = true; _; _locked = false; }
+}
+""")
+        blocks = _extract_contract_blocks(src)
+        flagged = {v.contract for v in _detect_upgradeable_lock_risk(blocks, src)}
+        assert "Vault" in flagged
+        assert "Plain" not in flagged
+
+
+class TestExternalCallRegexInterfaceCast:
+    def test_matches_interface_cast_and_safe_transfer(self):
+        # #1012: interface-cast and SafeERC20 external calls must be detected.
+        assert _RE_EXTERNAL_CALL.search("IPool(pool).swap(a, b)")
+        assert _RE_EXTERNAL_CALL.search("token.safeTransfer(to, amt)")
+        # existing low-level forms still match
+        assert _RE_EXTERNAL_CALL.search("x.call{value: 1}(data)")
+        assert _RE_EXTERNAL_CALL.search("y.delegatecall(data)")
+        # a plain arithmetic expression is not an external call
+        assert not _RE_EXTERNAL_CALL.search("uint256 x = a + b;")
+
+
+class TestFrameworkFromEnvironment:
+    def test_environment_framework_drives_soroban(self, tmp_path):
+        # #1010: framework is read from environment, not the fingerprint.
+        from unittest.mock import patch
+        with patch(f"{MOD}.scan_soroban_auth_scope", return_value=[]) as m:
+            run_standard_static_analyzers(
+                tmp_path, {}, {}, {}, {},
+                environment={"framework": "soroban"},
+                output_dir=tmp_path, skip_tools=True,
+            )
+        assert m.called
+        # With no framework anywhere, the Soroban path must not run.
+        with patch(f"{MOD}.scan_soroban_auth_scope", return_value=[]) as m2:
+            run_standard_static_analyzers(
+                tmp_path, {}, {}, {}, {}, output_dir=tmp_path, skip_tools=True,
+            )
+        assert not m2.called
 
 
 class TestDetectUnguardedExternalCalls:

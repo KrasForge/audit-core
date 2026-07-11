@@ -1517,10 +1517,12 @@ async def standard_static_analyzers(
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
+    env = _upstream(o, "p1_fingerprinting", "environment.json")
 
     # 3.1.1 — Standard analyzers (Slither, Aderyn, Wake, …)
     result = run_standard_static_analyzers(
-        r, scope, fp, atk, tm, output_dir=p3, skip_tools=skip_tools, llm=llm,
+        r, scope, fp, atk, tm, environment=env,
+        output_dir=p3, skip_tools=skip_tools, llm=llm,
     )
 
     # 3.1.2 — Custom pattern matching (Semgrep categories, CodeQL, custom Slither)

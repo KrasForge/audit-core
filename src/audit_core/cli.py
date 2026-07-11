@@ -2517,9 +2517,13 @@ def _cmd_standard_static_analyzers(args: argparse.Namespace) -> None:
     threat_model = _load_json(
         args.threat_model, tm_dir / "threat-model.json", None, "threat-model.json",
     )
+    environment = _load_json(
+        None, fp_dir / "environment.json", None, "environment.json",
+    )
 
     result = run_standard_static_analyzers(
         repo, scope, fingerprint, attack_surface, threat_model,
+        environment=environment,
         output_dir=triage_dir,
         skip_tools=args.skip_tools,
         llm=getattr(args, "llm", False),

@@ -213,10 +213,15 @@ def _parse_aderyn_json(raw: str) -> list[StaticAnalysisFinding]:
             title = issue.get("title", "")
             detector = issue.get("detector_name", title)
             for inst in instances:
-                src = inst.get("src", "")
-                parts = src.split(":")
-                file_path = parts[0] if parts else ""
-                line_no = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+                # aderyn emits contract_path + line_no; `src` is a byte-offset
+                # source-map ("1234:20:0"), not "file:line", so splitting it
+                # produced garbage file/line locations. (#1011)
+                file_path = inst.get("contract_path", "")
+                line_raw = inst.get("line_no", 0)
+                try:
+                    line_no = int(line_raw)
+                except (TypeError, ValueError):
+                    line_no = 0
                 findings.append(StaticAnalysisFinding(
                     detector=detector,
                     severity=sev,
@@ -1212,7 +1217,7 @@ def generate_semgrep_rules_llm(
         _log("LLM backend not available, skipping custom rule generation")
         return None
 
-    is_soroban = framework.lower() == "soroban"
+    is_soroban = "soroban" in framework.lower()
 
     if is_soroban:
         source_text = _collect_soroban_sources(repo)
@@ -1610,7 +1615,15 @@ def _find_cross_contract_gaps(
 # ── new behavioral checks ────────────────────────────────────────────────
 
 _RE_EXTERNAL_CALL = re.compile(
-    r"\.call\s*[\({]|\.delegatecall\s*\(|\.transfer\s*\(|\.send\s*\(",
+    r"\.call\s*[\({]|\.delegatecall\s*\(|\.staticcall\s*\(|"
+    r"\.transfer\s*\(|\.send\s*\(|"
+    # interface-cast external call: IPool(addr).swap( — the ")" before the dot
+    # hides it from the plain-receiver patterns, yet it is the most common
+    # external-call / reentrancy vector. (#1012)
+    r"\b[A-Z]\w*\s*\([^()]*\)\s*\.\s*\w+\s*\(|"
+    # SafeERC20 helpers dispatch an external token call (token.safeTransfer…)
+    r"\.\s*(?:safeTransfer|safeTransferFrom|safeApprove|"
+    r"safeIncreaseAllowance|safeDecreaseAllowance)\s*\(",
 )
 
 _RE_TRY_CATCH = re.compile(
@@ -1671,11 +1684,12 @@ def _detect_upgradeable_lock_risk(
     lock (bool, _status), a new implementation can omit the lock entirely.
     TSTORE locks are safe since transient storage resets each transaction.
     """
-    if not _RE_UPGRADEABLE.search(all_sources):
-        return []
-
     vulns: list[LockVulnerability] = []
     for cname, cbody in contracts:
+        # Test upgradeability per-contract: one UUPS/Initializable contract in
+        # the repo must not flag every storage-locked contract as at risk. (#1013)
+        if not _RE_UPGRADEABLE.search(cbody):
+            continue
         lock = _detect_lock_type(cbody)
         if lock == "none":
             continue
@@ -2094,6 +2108,7 @@ def run_standard_static_analyzers(
     attack_surface: dict,
     threat_model: dict,
     *,
+    environment: dict | None = None,
     output_dir: Path | None = None,
     skip_tools: bool = False,
     llm: bool = False,
@@ -2105,8 +2120,18 @@ def run_standard_static_analyzers(
     """
     _log("starting standard static analysis")
 
-    framework = (fingerprint.get("framework") or "").lower()
-    is_soroban = framework == "soroban"
+    # Framework lives on Environment (detect_framework → environment.json), not
+    # the Fingerprint — reading it off the fingerprint always came back empty,
+    # so is_soroban was always False and the Rust/Soroban analyzers never ran.
+    # Read environment first, then fingerprint, then scope.target.framework;
+    # substring match, consistent with the P1 dispatchers. (#1010)
+    framework = (
+        (environment or {}).get("framework")
+        or fingerprint.get("framework")
+        or scope.get("target", {}).get("framework")
+        or ""
+    ).lower()
+    is_soroban = "soroban" in framework
 
     path_filters = _build_filter_paths(scope)
     sol_files = _in_scope_sol_files(repo, scope)
