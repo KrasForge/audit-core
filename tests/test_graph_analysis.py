@@ -348,6 +348,21 @@ class TestNormalizeNode:
         assert norm == ""
         assert full == ""
 
+    def test_interface_cast_callee(self):
+        # #927: an interface-cast callee must keep its method, not collapse to
+        # the bare interface name (which is dotless → dropped downstream).
+        norm, full = normalize_node("IERC20(token).transferFrom(address,uint256)")
+        assert norm == "IERC20.transferFrom"
+        assert full == "IERC20(token).transferFrom(address,uint256)"
+
+    def test_interface_cast_no_args(self):
+        norm, _ = normalize_node("IERC20(token).balanceOf")
+        assert norm == "IERC20.balanceOf"
+
+    def test_nested_arg_types_stripped(self):
+        norm, _ = normalize_node("Vault.batch(uint256[],address)")
+        assert norm == "Vault.batch"
+
 
 # ── TestBuildAdjacency ────────────────────────────────────────────────────
 
@@ -446,6 +461,52 @@ class TestTarjanSCC:
 
     def test_empty(self):
         assert tarjan_scc({}) == []
+
+    def test_deep_graph_no_recursion_error(self):
+        # #929: a call chain / SCC deeper than the recursion limit must not
+        # raise RecursionError (iterative Tarjan).
+        adj = {str(i): [str(i + 1)] for i in range(3000)}
+        adj["3000"] = ["0"]  # close into one giant SCC
+        sccs = tarjan_scc(adj)
+        assert len(sccs) == 1
+        assert len(sccs[0]) == 3001
+
+
+def test_centrality_deterministic_large_graph():
+    # #928: sampled betweenness on a >500-node graph must be idempotent.
+    from audit_core.phases.p1_fingerprinting.graph_analysis import (
+        compute_centrality_scores,
+    )
+    adj = {str(i): [str((i + 1) % 600), str((i * 7) % 600)] for i in range(600)}
+    assert compute_centrality_scores(adj) == compute_centrality_scores(adj)
+
+
+def test_privilege_escalation_cyclic_supertraits_no_hang():
+    # #930: cyclic supertrait edges must not infinite-recurse / crash.
+    from audit_core.models import MermaidClassDiagram, TraitHierarchyFacts
+    from audit_core.phases.p1_fingerprinting.graph_analysis import (
+        detect_privilege_escalation_paths,
+    )
+    diagram = MermaidClassDiagram(
+        traits=["A", "B"], structs=["S"], implEdges=[("S", "A")],
+    )
+    hierarchy = TraitHierarchyFacts(supertraits={"A": ["B"], "B": ["A"]})
+    assert isinstance(
+        detect_privilege_escalation_paths(diagram, hierarchy), list
+    )
+
+
+def test_cross_contract_paths_bounded_on_dense_graph():
+    # #931: a dense within-contract subgraph must not enumerate exponentially —
+    # the expansion cap makes this terminate promptly.
+    from audit_core.phases.p1_fingerprinting.graph_analysis import (
+        _find_cross_contract_paths,
+    )
+    nodes = [f"C.f{i}" for i in range(30)]
+    adj = {n: [m for m in nodes if m != n] for n in nodes}
+    results: list = []
+    _find_cross_contract_paths(adj, nodes[0], set(), results, max_expansions=5000)
+    assert isinstance(results, list)  # terminated (did not hang)
 
 
 # ── TestBfsReachable ──────────────────────────────────────────────────────
@@ -676,6 +737,25 @@ class TestExtractCfgFacts:
 
     def test_empty(self):
         assert extract_cfg_facts({}) == []
+
+    def test_loops_ignores_cross_edges(self):
+        # #934: an acyclic CFG with a BFS cross-edge must report loops == 0
+        # (0->1, 0->2, 1->3, 3->2 is a DAG).
+        facts = extract_cfg_facts(
+            {"C.f": [("0", "1"), ("0", "2"), ("1", "3"), ("3", "2")]})
+        assert facts[0].loops == 0
+
+    def test_loops_counts_real_back_edge(self):
+        # #934: a genuine cycle is one back-edge.
+        facts = extract_cfg_facts({"C.f": [("0", "1"), ("1", "2"), ("2", "0")]})
+        assert facts[0].loops == 1
+
+    def test_cyclomatic_counts_disconnected_components(self):
+        # #935: dead/disconnected blocks add components → CC = E - N + 2P uses
+        # the real P, not a hardcoded 1 (which would give 0 here).
+        facts = extract_cfg_facts({"C.f": [("0", "1"), ("2", "3")]})
+        # E=2, N=4, P=2 → 2 - 4 + 2*2 = 2  (P=1 would be 0)
+        assert facts[0].cyclomaticComplexity == 2
 
 
 # ── TestCrossReference ────────────────────────────────────────────────────

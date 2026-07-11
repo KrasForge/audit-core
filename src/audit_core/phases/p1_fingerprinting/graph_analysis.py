@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
+from collections.abc import Iterator
 from pathlib import Path
 
 from audit_core.models import (
@@ -145,8 +146,13 @@ def normalize_node(raw: str, contract_hint: str = "") -> tuple[str, str]:
     parameter lists and *full_signature* preserves them.
     """
     full = raw.strip()
-    # Strip parameter list for the normalized form
-    normalized = re.sub(r"\(.*\)$", "", full)
+    # Strip only the trailing argument list (a single balanced paren group at the
+    # end), then an interface-cast `(addr)` sitting before the method dot. A
+    # greedy `\(.*\)$` spanned BOTH paren groups of a Slither cast, collapsing
+    # `IERC20(token).transferFrom(address,uint256)` to bare `IERC20` (dotless,
+    # so it was dropped from externalCalls / cross-reference). (#927)
+    normalized = re.sub(r"\((?:[^()]|\([^()]*\))*\)$", "", full)
+    normalized = re.sub(r"\([^()]*\)(?=\.)", "", normalized).strip()
     # If bare function name (no dot), prepend contract hint
     if "." not in normalized and contract_hint:
         normalized = f"{contract_hint}.{normalized}"
@@ -313,11 +319,15 @@ def compute_centrality_scores(
     betweenness: dict[str, float] = dict.fromkeys(degrees, 0.0)
     all_nodes = sorted(degrees.keys())
 
-    # Sample sources for large graphs to keep runtime manageable
+    # Sample sources for large graphs to keep runtime manageable. Seed the RNG
+    # deterministically (from the node count) so re-running fingerprinting on the
+    # same repo yields identical centrality/rank — the docs guarantee idempotency
+    # and an unseeded random.sample broke it. (#928)
     import random
     sources = all_nodes
     if len(all_nodes) > 500:
-        sources = random.sample(all_nodes, min(200, len(all_nodes)))
+        rng = random.Random(len(all_nodes))
+        sources = rng.sample(all_nodes, min(200, len(all_nodes)))
 
     from collections import deque
 
@@ -399,43 +409,64 @@ def compute_centrality_scores(
 
 
 def tarjan_scc(adj: dict[str, list[str]]) -> list[list[str]]:
-    """Tarjan's SCC algorithm. Returns SCCs with >1 node or self-loops."""
-    index_counter = [0]
+    """Tarjan's SCC algorithm (iterative). Returns SCCs with >1 node or
+    self-loops.
+
+    Uses an explicit work stack rather than recursive DFS so a call chain / SCC
+    deeper than the recursion limit (~1000) does not raise RecursionError and
+    kill the whole graph-analysis phase on a large real codebase. (#929)
+    """
+    index_counter = 0
     stack: list[str] = []
     lowlink: dict[str, int] = {}
     index: dict[str, int] = {}
     on_stack: dict[str, bool] = {}
     sccs: list[list[str]] = []
 
-    def strongconnect(v: str) -> None:
-        index[v] = index_counter[0]
-        lowlink[v] = index_counter[0]
-        index_counter[0] += 1
-        stack.append(v)
-        on_stack[v] = True
+    for root in sorted(adj):
+        if root in index:
+            continue
+        # Each work-stack frame is (node, iterator over its out-neighbours).
+        index[root] = lowlink[root] = index_counter
+        index_counter += 1
+        stack.append(root)
+        on_stack[root] = True
+        work: list[tuple[str, Iterator[str]]] = [(root, iter(adj.get(root, [])))]
 
-        for w in adj.get(v, []):
-            if w not in index:
-                strongconnect(w)
-                lowlink[v] = min(lowlink[v], lowlink[w])
-            elif on_stack.get(w, False):
-                lowlink[v] = min(lowlink[v], index[w])
-
-        if lowlink[v] == index[v]:
-            scc: list[str] = []
-            while True:
-                w = stack.pop()
-                on_stack[w] = False
-                scc.append(w)
-                if w == v:
+        while work:
+            v, it = work[-1]
+            descended = False
+            for w in it:  # resumes where the iterator left off
+                if w not in index:
+                    index[w] = lowlink[w] = index_counter
+                    index_counter += 1
+                    stack.append(w)
+                    on_stack[w] = True
+                    work.append((w, iter(adj.get(w, []))))
+                    descended = True
                     break
-            # Keep SCCs with >1 node or self-loops
-            if len(scc) > 1 or (len(scc) == 1 and scc[0] in adj.get(scc[0], [])):
-                sccs.append(sorted(scc))
+                if on_stack.get(w, False):
+                    lowlink[v] = min(lowlink[v], index[w])
+            if descended:
+                continue
 
-    for v in sorted(adj):
-        if v not in index:
-            strongconnect(v)
+            # v's neighbours are exhausted — close it out.
+            work.pop()
+            if lowlink[v] == index[v]:
+                scc: list[str] = []
+                while True:
+                    w2 = stack.pop()
+                    on_stack[w2] = False
+                    scc.append(w2)
+                    if w2 == v:
+                        break
+                # Keep SCCs with >1 node or self-loops
+                if len(scc) > 1 or (len(scc) == 1 and scc[0] in adj.get(scc[0], [])):
+                    sccs.append(sorted(scc))
+            if work:  # propagate lowlink to the parent frame
+                parent = work[-1][0]
+                lowlink[parent] = min(lowlink[parent], lowlink[v])
+
     return sccs
 
 
@@ -560,6 +591,27 @@ def cyclomatic_complexity(edges: int, nodes: int, components: int = 1) -> int:
     return edges - nodes + 2 * components
 
 
+def _num_weak_components(adj: dict[str, list[str]], nodes: set[str]) -> int:
+    """Number of weakly-connected components of *adj* over *nodes* (union-find)."""
+    if not nodes:
+        return 0
+    parent: dict[str, str] = {n: n for n in nodes}
+
+    def find(x: str) -> str:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for u, vs in adj.items():
+        for v in vs:
+            if u in parent and v in parent:
+                ru, rv = find(u), find(v)
+                if ru != rv:
+                    parent[ru] = rv
+    return len({find(n) for n in nodes})
+
+
 # ── Fact extraction ────────────────────────────────────────────────────────
 
 
@@ -679,13 +731,26 @@ def _find_cross_contract_paths(
     results: list[CrossContractChain],
     *,
     max_depth: int = 20,
+    max_paths: int = 200,
+    max_expansions: int = 20000,
 ) -> None:
-    """DFS to find paths crossing ≥2 contract boundaries."""
+    """DFS to find paths crossing ≥2 contract boundaries.
+
+    Bounded: enumerating *all* simple paths is exponential on dense
+    within-contract subgraphs, so cap both the total chains recorded
+    (``max_paths``, shared across entry points via ``results``) and the node
+    expansions per entry point (``max_expansions``), stopping early with partial
+    output rather than hanging / OOMing. (#931)
+    """
     start_contract = _contract_of(start)
     stack: list[tuple[str, list[str], list[str], set[str]]] = [
         (start, [start], [start_contract] if start_contract else [], {start})
     ]
+    expansions = 0
     while stack:
+        if len(results) >= max_paths or expansions >= max_expansions:
+            return
+        expansions += 1
         node, path, contracts, visited = stack.pop()
         if len(path) > max_depth:
             continue
@@ -860,32 +925,36 @@ def extract_cfg_facts(
             reachable = set()
         unreachable = n_nodes - len(reachable)
 
-        # Back-edges (loops): edge where target dominates source in BFS order
-        # Simplified: count edges where target appears before source in BFS
+        # Back-edges (loops): a DFS tree edge (u -> v) where v is an ancestor of
+        # u (v still on the DFS stack / "grey"). Counting BFS-order pairs
+        # miscounted cross-edges as loops and missed true back-edges. (#934)
         loops = 0
         if entry:
-            bfs_order: dict[str, int] = {}
-            queue: list[str] = [entry]
-            visited: set[str] = {entry}
-            idx = 0
-            while queue:
-                node = queue.pop(0)
-                bfs_order[node] = idx
-                idx += 1
-                for neighbor in adj.get(node, []):
-                    if neighbor not in visited:
-                        visited.add(neighbor)
-                        queue.append(neighbor)
-            for src, targets in adj.items():
-                for tgt in targets:
-                    if (
-                        tgt in bfs_order
-                        and src in bfs_order
-                        and bfs_order[tgt] <= bfs_order[src]
-                    ):
-                        loops += 1
+            grey: set[str] = {entry}
+            done_dfs: set[str] = set()
+            dfs: list[tuple[str, Iterator[str]]] = [
+                (entry, iter(adj.get(entry, [])))
+            ]
+            while dfs:
+                u, it = dfs[-1]
+                descended = False
+                for v in it:
+                    if v in grey:
+                        loops += 1  # back-edge to an ancestor on the stack
+                    elif v not in done_dfs:
+                        grey.add(v)
+                        dfs.append((v, iter(adj.get(v, []))))
+                        descended = True
+                        break
+                if descended:
+                    continue
+                grey.discard(u)
+                done_dfs.add(u)
+                dfs.pop()
 
-        cc = cyclomatic_complexity(n_edges, n_nodes)
+        # P = weakly-connected components (docs formula E - N + 2P). Dead blocks
+        # form extra components; hardcoding P=1 understated CC. (#935)
+        cc = cyclomatic_complexity(n_edges, n_nodes, _num_weak_components(adj, nodes))
 
         # Split function name into contract.function
         contract = _contract_of(func_name)
@@ -2307,12 +2376,14 @@ def detect_privilege_escalation_paths(
     # Build resolved supertrait closure for each trait
     closure: dict[str, set[str]] = {}
 
-    def _resolve(trait: str) -> set[str]:
+    def _resolve(trait: str, visiting: frozenset[str] = frozenset()) -> set[str]:
         if trait in closure:
             return closure[trait]
+        if trait in visiting:
+            return {trait}  # cyclic supertrait edge — stop (#930)
         result: set[str] = {trait}
         for parent in hierarchy.supertraits.get(trait, []):
-            result |= _resolve(parent)
+            result |= _resolve(parent, visiting | {trait})
         closure[trait] = result
         return result
 
@@ -2439,12 +2510,14 @@ def analyze_upgrade_topology(
     # Resolve full supertrait closure
     closure: dict[str, set[str]] = {}
 
-    def _resolve(trait: str) -> set[str]:
+    def _resolve(trait: str, visiting: frozenset[str] = frozenset()) -> set[str]:
         if trait in closure:
             return closure[trait]
+        if trait in visiting:
+            return {trait}  # cyclic supertrait edge — stop (#930)
         result: set[str] = {trait}
         for parent in hierarchy.supertraits.get(trait, []):
-            result |= _resolve(parent)
+            result |= _resolve(parent, visiting | {trait})
         closure[trait] = result
         return result
 
