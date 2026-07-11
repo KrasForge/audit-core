@@ -77,8 +77,8 @@ def _gen_from_liveness_scenarios(
             title = sc.get("title", sid)
             severity = sc.get("severity", "medium")
             category = sc.get("category", "")
-            if inp.focusCategories and category not in inp.focusCategories:
-                continue
+            # focusCategories is applied centrally in
+            # generate_scenario_harnesses so it governs every generator. (#993)
             tests = sc.get("recommendedTests", [])
             harnesses.append(HarnessScenario(
                 id=f"H-{sid}",
@@ -105,7 +105,10 @@ def _gen_from_oapp_misuse(
     """Generate harnesses from OApp integration misuse scenarios."""
     harnesses: list[HarnessScenario] = []
     for art in artifacts:
-        scenarios = art.get("hostileScenarios", art.get("scenarios", []))
+        # Read only this generator's own key — no generic "scenarios" fallback,
+        # which made an assumption-liveness artifact (canonical key "scenarios")
+        # emit mislabeled H-oapp-* harnesses too. (#992)
+        scenarios = art.get("hostileScenarios", [])
         if not isinstance(scenarios, list):
             continue
         for sc in scenarios:
@@ -172,7 +175,9 @@ def _gen_from_message_lifecycle(
     """Generate harnesses from message lifecycle edge cases."""
     harnesses: list[HarnessScenario] = []
     for art in artifacts:
-        edges = art.get("edgeCases", art.get("scenarios", []))
+        # Only this generator's own key — no generic "scenarios" fallback that
+        # would re-emit an assumption-liveness artifact as H-msg-*. (#992)
+        edges = art.get("edgeCases", [])
         if not isinstance(edges, list):
             continue
         for i, edge in enumerate(edges):
@@ -396,6 +401,11 @@ def generate_scenario_harnesses(
     scenarios: list[HarnessScenario] = []
     for gen in _GENERATORS:
         scenarios.extend(gen(artifacts, inp))
+    # Apply the focus-category filter centrally so it governs all generators,
+    # not only liveness. (#993)
+    if inp.focusCategories:
+        focus = set(inp.focusCategories)
+        scenarios = [s for s in scenarios if s.category in focus]
     _log(f"Generated {len(scenarios)} harness scenarios")
 
     summary = f"{len(scenarios)} harness scenario(s) from {len(artifacts)} artifact(s)"

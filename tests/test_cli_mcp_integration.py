@@ -399,9 +399,39 @@ class TestScenarioHarness:
         result = generate_scenario_harnesses(inp)
         d = result.to_dict()
         assert isinstance(d, dict)
-        assert len(d["scenarios"]) >= 1
+        # #992: a single assumption-liveness scenario yields exactly one
+        # harness, not also mislabeled H-oapp-* / H-msg-* copies.
+        assert len(d["scenarios"]) == 1
         assert d["scenarios"][0]["id"] == "H-no-traffic-extended"
+        assert d["scenarios"][0]["sourcePhase"] == "assumption-liveness"
         assert d["scenarios"][0]["framework"] == "foundry"
+
+    def test_focus_categories_filters_all_generators(self, tmp_path):
+        # #993: focusCategories must govern every generator, not only liveness.
+        from audit_core.models import ScenarioHarnessInput
+        from audit_core.phases.p2_threat_modeling.scenario_harness_generator import (
+            generate_scenario_harnesses,
+        )
+        liveness = tmp_path / "assumption-liveness.json"
+        liveness.write_text(json.dumps({
+            "scenarios": [
+                {"id": "s1", "title": "keep me", "category": "low-traffic",
+                 "recommendedTests": ["t"]},
+            ],
+        }))
+        oapp = tmp_path / "oapp-integration-misuse.json"
+        oapp.write_text(json.dumps({
+            "hostileScenarios": [{"id": "o1", "title": "drop me"}],
+        }))
+        inp = ScenarioHarnessInput(
+            framework="foundry",
+            priorArtifacts=[str(liveness), str(oapp)],
+            focusCategories=["low-traffic"],
+        )
+        result = generate_scenario_harnesses(inp)
+        cats = {s.category for s in result.scenarios}
+        assert cats == {"low-traffic"}
+        assert not any(s.category == "oapp-misuse" for s in result.scenarios)
 
     def test_empty_input_validation(self):
         from audit_core.models import ScenarioHarnessInput
