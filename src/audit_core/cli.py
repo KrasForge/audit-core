@@ -1936,11 +1936,18 @@ def _cmd_threat_outputs(args: argparse.Namespace) -> None:
     existing_tm = _load_json(
         args.threat_model, tm_dir / "threat-model.json", None, "threat-model.json",
     )
+    # Parity with the MCP: feed state-machine-analysis.json so the FSM
+    # hypotheses reach the final threat model.
+    state_machine = _load_json(
+        getattr(args, "state_machine", None),
+        tm_dir / "state-machine-analysis.json", None, "state-machine-analysis.json",
+    )
 
     result = run_threat_outputs(
         repo, actors, existing_tm,
         output_dir=tm_dir,
         value_flow=value_flow,
+        state_machine=state_machine,
     )
 
     # Write final threat-model.json
