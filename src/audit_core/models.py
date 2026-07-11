@@ -2956,6 +2956,30 @@ class ConfidenceScore:
 
 
 @dataclass
+class CalibratedConfidence:
+    """Per-finding confidence that propagates and compounds across phases (#1301).
+
+    Computed by :mod:`audit_core.confidence` from three independent evidence
+    phases — detection (how many / what kind of detectors), validation (did p5
+    reproduce it — real test-results, not ``bool(poc)``), and economic
+    feasibility (profitable per p6) — composed into a calibrated ``[0, 1]``
+    ``value`` with a high | medium | low ``band``. ``detection`` / ``validation``
+    / ``economic`` expose the component breakdown; ``overridden`` marks an
+    auditor override; ``flaggedForReview`` marks a low-confidence finding the
+    report should route to review rather than ship. All fields trailing-optional.
+    """
+
+    value: float = 0.0
+    band: str = ""              # high | medium | low
+    detection: float = 0.0
+    validation: float = 0.0
+    economic: float = 0.0
+    overridden: bool = False
+    flaggedForReview: bool = False
+    rationale: list[str] = field(default_factory=list)
+
+
+@dataclass
 class PlatformRubric:
     platform: str = ""
     suggestedSeverity: str = ""
@@ -2985,6 +3009,10 @@ class SeverityPrepFinding:
     duplicateLikelihood: DuplicateLikelihood = field(
         default_factory=DuplicateLikelihood,
     )
+    # Calibrated confidence that compounds detection × validation × economics
+    # (#1301). Trailing-optional; attached by 7A.3 once the phase signals are
+    # available, and ranked / review-flagged by the report.
+    confidence: CalibratedConfidence = field(default_factory=CalibratedConfidence)
 
 
 @dataclass

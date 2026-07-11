@@ -371,9 +371,14 @@ def presort_submissions(
         entry = m.assignedId
         flags: list[str] = []
 
+        # Low calibrated confidence (#1301): route to review rather than ship.
+        f = finding_map.get(m.findingId, {})
+        conf = (f.get("confidence") or f.get("autoConfidence") or "").lower()
+        if conf == "low":
+            flags.append("low-confidence-review")
+
         # Check for low-value patterns
         title_lower = m.title.lower()
-        f = finding_map.get(m.findingId, {})
         root_lower = (f.get("rootCause") or "").lower()
         combined = f"{title_lower} {root_lower}"
         for rx in _LOW_VALUE_RES:

@@ -506,6 +506,41 @@ class TestScoreConfidence:
     def test_empty_list(self):
         score_confidence([], [])  # should not crash
 
+    def test_attaches_calibrated_confidence(self):
+        # #1301 — 7A.3 attaches a calibrated, propagating confidence alongside
+        # the coarse signal-count auto-score. A finding p5 reproduced AND p6
+        # found profitable outranks a lone detector hit; low-confidence findings
+        # are flagged for review.
+        strong = SeverityPrepFinding(findingId="F-strong")
+        weak = SeverityPrepFinding(findingId="F-weak")
+        findings = [
+            {
+                "id": "F-strong", "sourcePhase": "p3_automated_triage",
+                "economics": {"profitable": True, "notes": "flash-loan drain"},
+            },
+            {"id": "F-weak", "sourcePhase": "p3_automated_triage"},
+        ]
+        test_results = {
+            "violations": [{"property": "inv_solvent", "findingId": "F-strong"}],
+        }
+        score_confidence([strong, weak], findings, test_results)
+
+        assert strong.confidence.band == "high"
+        assert strong.confidence.value > weak.confidence.value
+        assert strong.confidence.detection > 0
+        assert strong.confidence.validation == 1.0
+        assert strong.confidence.economic > 0
+        assert weak.confidence.band == "low"
+        assert weak.confidence.flaggedForReview is True
+
+    def test_calibrated_override_on_finding_wins(self):
+        spf = SeverityPrepFinding(findingId="F-1")
+        score_confidence(
+            [spf], [{"id": "F-1", "confidenceOverride": 0.9}],
+        )
+        assert spf.confidence.overridden is True
+        assert spf.confidence.band == "high"
+
 
 # ── #1263  p5 reproduction corroborates hasPoc / realistic ───────────────
 

@@ -16,6 +16,7 @@ import re
 from collections.abc import Callable
 from pathlib import Path
 
+from audit_core.confidence import compute_confidence
 from audit_core.exploit_chaining import rich_tokens
 from audit_core.models import (
     ConfidenceScore,
@@ -363,6 +364,19 @@ def score_confidence(
     reproduced_ids = _reproduced_finding_ids(test_results)
     threat_ctx = build_threat_context(threat_model)
 
+    # p5 "ran" when test-results exist and were not a degraded/skipped run
+    # (#1279): only then does an *unreproduced* finding earn weak validation
+    # rather than the phase being treated as absent. (#1301)
+    p5_ran = bool(
+        isinstance(test_results, dict)
+        and not test_results.get("degraded")
+        and (
+            test_results.get("violations")
+            or test_results.get("testRuns")
+            or test_results.get("provenProperties")
+        )
+    )
+
     for spf in prep_findings:
         orig = finding_map.get(spf.findingId, {})
 
@@ -389,6 +403,18 @@ def score_confidence(
             rootCauseVerified=root_cause_verified,
             impactQuantified=impact_quantified,
             autoConfidence=confidence,
+        )
+
+        # #1301 — calibrated confidence that compounds detection × validation ×
+        # economics. Unlike the coarse signal-count band above it reflects the
+        # *accumulated* evidence: a finding p5 reproduced AND p6 found profitable
+        # outranks a lone detector hit, and one p5 ran against but could not
+        # reproduce is demoted. Degrades to available signals when a phase is
+        # absent; an auditor override (on the finding) wins.
+        spf.confidence = compute_confidence(
+            orig,
+            reproduced=spf.findingId in reproduced_ids,
+            p5_ran=p5_ran,
         )
 
     _log(f"scored confidence for {len(prep_findings)} findings")
