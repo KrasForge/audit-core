@@ -230,9 +230,10 @@ contract Vault {
         "audit_core.phases.p3_automated_triage.scan_all.run_findings",
         return_value=[("scan", [finding])],
     ):
-        hits = diff_scoped_rescan(tmp_path, _VAULT_DIFF)
+        hits, note = diff_scoped_rescan(tmp_path, _VAULT_DIFF)
     assert len(hits) == 1
     assert "lowlevel-call src/Vault.sol:10 unchecked low-level call" == hits[0]
+    assert note == ""
 
 
 def test_diff_scoped_rescan_filters_non_added_line(tmp_path: Path) -> None:
@@ -247,8 +248,9 @@ def test_diff_scoped_rescan_filters_non_added_line(tmp_path: Path) -> None:
         "audit_core.phases.p3_automated_triage.scan_all.run_findings",
         return_value=[("scan", [finding])],
     ):
-        hits = diff_scoped_rescan(tmp_path, _VAULT_DIFF)
+        hits, note = diff_scoped_rescan(tmp_path, _VAULT_DIFF)
     assert hits == []
+    assert note == ""
 
 
 def test_diff_scoped_rescan_no_solidity(tmp_path: Path) -> None:
@@ -260,14 +262,16 @@ def test_diff_scoped_rescan_no_solidity(tmp_path: Path) -> None:
         " hello\n"
         "+world\n"
     )
-    hits = diff_scoped_rescan(tmp_path, diff)
+    hits, note = diff_scoped_rescan(tmp_path, diff)
     assert hits == []
+    assert note == ""
 
 
 def test_diff_scoped_rescan_missing_file(tmp_path: Path) -> None:
     # File referenced by the diff does not exist → no sources → [].
-    hits = diff_scoped_rescan(tmp_path, _VAULT_DIFF)
+    hits, note = diff_scoped_rescan(tmp_path, _VAULT_DIFF)
     assert hits == []
+    assert note == ""
 
 
 def test_diff_scoped_rescan_degrades_on_error(tmp_path: Path) -> None:
@@ -276,8 +280,12 @@ def test_diff_scoped_rescan_degrades_on_error(tmp_path: Path) -> None:
         "audit_core.phases.p3_automated_triage.scan_all.run_findings",
         side_effect=RuntimeError("detector blew up"),
     ):
-        hits = diff_scoped_rescan(tmp_path, _VAULT_DIFF)
+        hits, note = diff_scoped_rescan(tmp_path, _VAULT_DIFF)
+    # A crashing detector must be distinguishable from a clean scan: no hits,
+    # but a non-empty degradation note.
     assert hits == []
+    assert "detector error" in note
+    assert "detector blew up" in note
 
 
 def test_diff_scoped_rescan_truncates(tmp_path: Path) -> None:
@@ -292,7 +300,7 @@ def test_diff_scoped_rescan_truncates(tmp_path: Path) -> None:
         "audit_core.phases.p3_automated_triage.scan_all.run_findings",
         return_value=[("scan", [finding])],
     ):
-        hits = diff_scoped_rescan(tmp_path, _VAULT_DIFF)
+        hits, _note = diff_scoped_rescan(tmp_path, _VAULT_DIFF)
     assert len(hits[0]) == 200
 
 

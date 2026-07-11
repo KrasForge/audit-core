@@ -102,6 +102,29 @@ def _added_line_numbers(diff_text: str) -> dict[str, set[int]]:
     return result
 
 
+def _removed_line_counts(diff_text: str) -> dict[str, int]:
+    """Map each touched file → count of its removed (``-``) lines.
+
+    Attributes removals to the file whose ``+++ b/`` header currently applies,
+    so "did *this* file lose lines" is answerable per-file (unlike the
+    diff-global :func:`_removed_lines`).
+    """
+    result: dict[str, int] = {}
+    current: str | None = None
+    for line in diff_text.splitlines():
+        m = re.match(r"^\+\+\+ b/(.+)$", line)
+        if m:
+            current = m.group(1).strip()
+            if current == "/dev/null":
+                current = None
+            continue
+        if current is None or line.startswith(("---", "+++")):
+            continue
+        if line.startswith("-"):
+            result[current] = result.get(current, 0) + 1
+    return result
+
+
 # ── 9B.1  Fix-Diff Review ──────────────────────────────────────────────
 
 _ACCESS_RE = re.compile(
@@ -149,12 +172,11 @@ def detect_suspicious(
     """9B.1 — flag fixes touching unrelated files or deleting tests."""
     reasons: list[str] = []
 
-    # Deleted tests: a test file with net removals.
-    removed = _removed_lines(diff_text)
+    # Deleted tests: a test file that itself has removed lines. (Adding a new
+    # test file — additions only — must not trip this.)
+    removed_counts = _removed_line_counts(diff_text)
     for f in files:
-        if _TEST_PATH_RE.search(f) and any(
-            _TEST_PATH_RE.search(f) for _ in removed
-        ) and removed:
+        if _TEST_PATH_RE.search(f) and removed_counts.get(f, 0) > 0:
             reasons.append(f"fix deletes lines in test file: {f}")
             break
 
@@ -212,32 +234,69 @@ def scan_regression(diff_text: str) -> tuple[list[str], list[str], list[str]]:
 # ── 9B.3  Incomplete-Fix Detection ─────────────────────────────────────
 
 
+def _entry_category(e: dict) -> str:
+    """Category/classification of a finding or triage entry, whatever the shape.
+
+    p4 ``Finding`` has none; ``TriagedFinding`` uses ``impactCategory``;
+    p3 ``ConfirmedLead`` / ``SuspiciousItem`` use ``category``.
+    """
+    return (
+        e.get("classification") or e.get("impactCategory")
+        or e.get("category") or ""
+    ).lower().strip()
+
+
+def _entry_location(e: dict) -> str:
+    """Source location of an entry: file/location, else the PoC file."""
+    loc = e.get("file") or e.get("location") or ""
+    if not loc:
+        poc = e.get("poc")
+        if isinstance(poc, dict):
+            loc = poc.get("file") or ""
+    return (loc or "").strip()
+
+
+def _triage_entries(triage: dict) -> list[dict]:
+    """Flatten every triage bucket shape into a list of dict entries.
+
+    Covers p7 ``triaged-findings.json`` (``findings``) and p3 ``triage.json``
+    (real buckets ``confirmedLeads`` / ``suspicious``).
+    """
+    entries: list[dict] = []
+    for key in ("findings", "confirmedLeads", "suspicious"):
+        for e in triage.get(key) or []:
+            if isinstance(e, dict):
+                entries.append(e)
+    return entries
+
+
 def detect_incomplete_fix(
     finding: dict, triage: dict, files_touched: list[str],
 ) -> list[str]:
     """9B.3 — same pattern still present elsewhere (cross-ref triage)."""
-    cls = (
-        finding.get("classification")
-        or finding.get("impactCategory")
-        or ""
-    ).lower().strip()
+    entries = _triage_entries(triage)
+
+    cls = _entry_category(finding)
+    if not cls:
+        # In the CLI path *finding* is a p4 Finding with no category; recover
+        # it from the triage entry that shares this finding's id.
+        fid = (finding.get("id") or finding.get("findingId") or "").strip()
+        if fid:
+            for e in entries:
+                if fid in (
+                    e.get("id"), e.get("findingId"), e.get("sourceId"),
+                ):
+                    cls = _entry_category(e)
+                    if cls:
+                        break
     if not cls:
         return []
 
     locations: list[str] = []
-    entries: list[dict] = []
-    for key in ("findings", "confirmed", "suspicious"):
-        for e in triage.get(key) or []:
-            if isinstance(e, dict):
-                entries.append(e)
-
     for e in entries:
-        e_cls = (
-            e.get("classification") or e.get("impactCategory") or ""
-        ).lower().strip()
-        if e_cls != cls:
+        if _entry_category(e) != cls:
             continue
-        loc = (e.get("file") or e.get("location") or "").strip()
+        loc = _entry_location(e)
         if not loc:
             continue
         base = loc.split(":")[0]
@@ -270,17 +329,19 @@ def scan_fix_induced(diff_text: str) -> list[str]:
     return hits
 
 
-def diff_scoped_rescan(repo: Path, diff_text: str) -> list[str]:
+def diff_scoped_rescan(repo: Path, diff_text: str) -> tuple[list[str], str]:
     """9B.6 (#709) — run the real detectors, scoped to the fix diff's added lines.
 
     Only Solidity files touched by *diff_text* are scanned (using their current
     post-fix content), and findings are kept when they land on a line the diff
-    added. Degrades to ``[]`` on any error so a detector fault never crashes the
-    review.
+    added. Returns ``(hits, degradation_note)``; *degradation_note* is
+    non-empty when a detector fault prevented the re-scan, so a crash is
+    distinguishable from a genuinely clean scan (a silent ``[]`` would read as
+    "nothing new introduced").
     """
     touched = [f for f in _touched_files(diff_text) if f.endswith(".sol")]
     if not touched:
-        return []
+        return [], ""
 
     sources: list[tuple[str, str]] = []
     for rel in touched:
@@ -289,17 +350,20 @@ def diff_scoped_rescan(repo: Path, diff_text: str) -> list[str]:
         except OSError:
             continue
     if not sources:
-        return []
+        return [], ""
 
     added = _added_line_numbers(diff_text)
     touched_set = set(touched)
 
     try:
         from audit_core.phases.p3_automated_triage.scan_all import run_findings
+    except ImportError as exc:
+        return [], f"diff-scoped rescan unavailable (import failed): {exc}"
 
+    try:
         results = run_findings(sources)
-    except Exception:
-        return []
+    except Exception as exc:
+        return [], f"diff-scoped rescan detector error: {exc}"
 
     hits: list[str] = []
     for _tool, findings in results:
@@ -312,7 +376,7 @@ def diff_scoped_rescan(repo: Path, diff_text: str) -> list[str]:
             hits.append(
                 f"{f.detector} {f.file}:{f.line} {f.description}"[:200]
             )
-    return hits
+    return hits, ""
 
 
 # ── 9B.5  Fix-vs-Mitigation Classification ─────────────────────────────
@@ -375,7 +439,11 @@ def review_single_fix(
     review.incompleteFix = bool(review.incompleteFixLocations)
 
     review.fixInducedHits = scan_fix_induced(diff_text)
-    review.diffScopedFindings = diff_scoped_rescan(repo, diff_text)
+    review.diffScopedFindings, rescan_note = diff_scoped_rescan(repo, diff_text)
+    if rescan_note:
+        review.notes = (
+            f"{review.notes}; {rescan_note}" if review.notes else rescan_note
+        )
     review.classification = classify_fix_vs_mitigation(
         review.fixCategory, diff_text,
     )
@@ -454,6 +522,8 @@ def run_semi_automated_remediation(
                 f"{fid}: same pattern still present at "
                 f"{', '.join(review.incompleteFixLocations[:3])}"
             )
+        if review.notes:
+            result.regressionRiskNotes.append(f"{fid}: {review.notes}")
 
     if output_dir:
         save_raw(
