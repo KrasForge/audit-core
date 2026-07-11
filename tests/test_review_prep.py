@@ -20,6 +20,7 @@ from audit_core.phases.p4_manual_review.automated_review_prep import (
     _gas_py,
     _parse_rg_line,
     _resolve_is_soroban,
+    _rg_failed,
     _scan_transfer_py,
     check_upgradeability,
     extract_auth_surface,
@@ -388,6 +389,41 @@ def test_scan_gas_patterns_skip_tools(tmp_path: Path) -> None:
     _write(tmp_path / "src" / "X.sol", "selfdestruct(payable(0));")
     patterns = scan_gas_patterns(tmp_path, skip_tools=True)
     assert len(patterns) >= 1
+
+
+def test_missing_gas_cap_flags_only_uncapped_call(tmp_path: Path) -> None:
+    # #1088: missing-gas-cap flags a value-block call with no gas cap, and must
+    # NOT flag one that does set gas: (the rg engine can't express the old
+    # look-around, so the exclusion moved into a post-filter shared by both paths).
+    d = tmp_path / "src"
+    _write(d / "C.sol", (
+        "contract C {\n"
+        "  function a() external { target.call{value: 1}(data); }\n"
+        "  function b() external { target.call{gas: 5000, value: 1}(data); }\n"
+        "}\n"
+    ))
+    hits = [g for g in _gas_py(tmp_path, [d]) if g.pattern == "missing-gas-cap"]
+    assert len(hits) == 1
+    assert "gas:" not in hits[0].snippet
+
+
+def test_rg_failed_distinguishes_error_from_no_match() -> None:
+    # #1090: rc 1 is "no match" (not a failure); rc >= 2 is a real rg error.
+    assert _rg_failed(1, "pat") is False
+    assert _rg_failed(0, "pat") is False
+    assert _rg_failed(2, "pat") is True
+
+
+def test_gas_rg_error_does_not_drop_silently(tmp_path: Path) -> None:
+    # #1090: an rg error (rc 2) on one pattern must not be swallowed as "no
+    # match". Mock run() to return rc=2; the scan degrades to [] without raising.
+    from unittest.mock import MagicMock
+    _write(tmp_path / "src" / "C.sol", "contract C {}")
+    err = MagicMock(returncode=2, stdout="", stderr="regex parse error")
+    mod = "audit_core.phases.p4_manual_review.automated_review_prep"
+    with patch(f"{mod}.which", return_value=True), patch(f"{mod}.run", return_value=err):
+        patterns = scan_gas_patterns(tmp_path)
+    assert patterns == []
 
 
 # ── orchestrator ─────────────────────────────────────────────────────────

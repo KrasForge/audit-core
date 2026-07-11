@@ -175,6 +175,20 @@ def _scan_transfer_rs(repo: Path) -> list[TransferSite]:
     return _dedup_sites(sites)
 
 
+def _rg_failed(returncode: int, pattern: str) -> bool:
+    """Whether a ripgrep invocation errored, as opposed to simply not matching.
+
+    rg exit codes: 0 = matches, 1 = no match, >=2 = error (bad regex, I/O).
+    Collapsing ``rc != 0`` into "no match" silently dropped a whole pattern's
+    findings whenever rg rejected the regex — e.g. a look-around the Rust engine
+    can't compile. Log and treat rc>=2 as a real failure. (#1090)
+    """
+    if returncode >= 2:
+        _log(f"rg failed (rc={returncode}) for pattern {pattern!r}")
+        return True
+    return False
+
+
 def _scan_transfer_rg(repo: Path, dirs: list[Path]) -> list[TransferSite]:
     """Use ripgrep for fast multi-pattern scan."""
     sites: list[TransferSite] = []
@@ -190,7 +204,9 @@ def _scan_transfer_rg(repo: Path, dirs: list[Path]) -> list[TransferSite]:
             cwd=repo,
             timeout=30,
         )
-        if result.returncode != 0 or not result.stdout:
+        if _rg_failed(result.returncode, pattern):
+            continue
+        if result.returncode == 1 or not result.stdout:
             continue
         for line in result.stdout.strip().splitlines():
             parsed = _parse_rg_line(line, ttype, repo)
@@ -698,7 +714,10 @@ def _slither_upgrade_check(repo: Path) -> UpgradeCheck:
 _GAS_PATTERNS: list[tuple[str, str]] = [
     # Doc-specified (4A.5)
     (r"\.length\b.*\bfor\b|for\b.*\.length\b", "unbounded-loop-over-length"),
-    (r"\.call\s*\{(?!.*gas\s*:)" , "missing-gas-cap"),
+    # NB: no look-around here — ripgrep's Rust regex engine rejects it (rc 2),
+    # which used to silently drop this pattern. Match any value-block call and
+    # drop the gas-capped ones in _gas_pattern_hit. (#1088)
+    (r"\.call\s*\{[^}]*\}", "missing-gas-cap"),
     (r"\bgasleft\s*\(\)", "gasleft-usage"),
     (r"for\b.*\.transfer\s*\(|for\b.*\.send\s*\(", "push-over-pull-payout"),
     (r"\.push\s*\(", "uncapped-array-push"),
@@ -715,6 +734,19 @@ _GAS_PATTERNS: list[tuple[str, str]] = [
     (r"mapping\s*\(.*=>.*\)\s*public", "public-mapping-potential-griefing"),
     (r"\[msg\.sender\]|\[tx\.origin\]|\[user\]|\[account\]", "user-indexed-storage-potential-griefing"),
 ]
+
+def _gas_pattern_hit(label: str, line: str) -> bool:
+    """Whether a matched line is a real hit for ``label``, or should be dropped.
+
+    ``missing-gas-cap`` now matches any ``.call{...}`` value block (the rg engine
+    can't express the "no gas:" look-around), so a call that DOES set a gas cap
+    on the same line is not actually missing one — drop it. Applied on both the
+    ripgrep and Python paths so they agree. (#1088)
+    """
+    if label == "missing-gas-cap" and re.search(r"gas\s*:", line):
+        return False
+    return True
+
 
 # Soroban/Rust DoS and panic patterns
 _RS_GAS_PATTERNS: list[tuple[str, str]] = [
@@ -799,11 +831,16 @@ def _gas_rg(repo: Path, dirs: list[Path]) -> list[GasPattern]:
             cwd=repo,
             timeout=30,
         )
-        if result.returncode != 0 or not result.stdout:
+        if _rg_failed(result.returncode, pattern):
+            continue
+        if result.returncode == 1 or not result.stdout:
             continue
         for line in result.stdout.strip().splitlines():
             m = re.match(r"^(.+?):(\d+):(.*)$", line)
             if not m:
+                continue
+            snippet = m.group(3).strip()
+            if not _gas_pattern_hit(label, snippet):
                 continue
             fpath = m.group(1)
             try:
@@ -814,7 +851,7 @@ def _gas_rg(repo: Path, dirs: list[Path]) -> list[GasPattern]:
                 file=fpath,
                 line=int(m.group(2)),
                 pattern=label,
-                snippet=m.group(3).strip(),
+                snippet=snippet,
             ))
     return results
 
@@ -834,7 +871,7 @@ def _gas_py(repo: Path, dirs: list[Path]) -> list[GasPattern]:
                 rel = sol.name
             for i, raw_line in enumerate(text.splitlines(), 1):
                 for regex, label in compiled:
-                    if regex.search(raw_line):
+                    if regex.search(raw_line) and _gas_pattern_hit(label, raw_line):
                         results.append(GasPattern(
                             file=rel,
                             line=i,
