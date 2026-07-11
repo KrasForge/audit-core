@@ -7,6 +7,7 @@ import subprocess
 from unittest.mock import patch
 
 from audit_core.phases.p5_dynamic_analysis.automated_test_prep import (
+    _collect_coverage,
     _detect_framework,
     _extract_erc4626_targets,
     _extract_vendored_diffs,
@@ -15,6 +16,7 @@ from audit_core.phases.p5_dynamic_analysis.automated_test_prep import (
     parse_ape_test_json,
     parse_cargo_test_output,
     parse_forge_test_json,
+    parse_hardhat_coverage,
     parse_hardhat_test_json,
     parse_invcon_plus_output,
     parse_invsol_output,
@@ -381,6 +383,96 @@ class TestRunExistingTestSuite:
         r = run_existing_test_suite(tmp_path, {}, output_dir=tmp_path)
         assert r.framework == "foundry"
         assert r.totalTests == 4
+
+
+# ── coverage collection (5A.1 → 5B coverage-gap feed) ────────────────────
+
+# `forge coverage --report summary` table — columns: File | Lines | Stmts |
+# Branches | Funcs. Header/separator/Total rows never match the .sol parser.
+FORGE_COVERAGE_SAMPLE = (
+    "| File            | % Lines        | % Statements   | % Branches    | % Funcs       |\n"
+    "|-----------------|----------------|----------------|---------------|---------------|\n"
+    "| src/Vault.sol   | 80.00% (8/10)  | 75.00% (6/8)   | 50.00% (2/4)  | 100.00% (2/2) |\n"
+    "| src/Unused.sol  | 0.00% (0/5)    | 0.00% (0/5)    | 0.00% (0/2)   | 0.00% (0/1)   |\n"
+    "| Total           | 53.33% (8/15)  | 46.15% (6/13)  | 33.33% (2/6)  | 66.67% (2/3)  |\n"
+)
+
+# `hardhat coverage` (solidity-coverage) istanbul table.
+HARDHAT_COVERAGE_SAMPLE = """\
+--------------|----------|----------|----------|----------|----------------|
+File          |  % Stmts | % Branch |  % Funcs |  % Lines |Uncovered Lines |
+--------------|----------|----------|----------|----------|----------------|
+ contracts/   |    75.00 |    50.00 |   100.00 |    80.00 |                |
+  Vault.sol   |    75.00 |    50.00 |   100.00 |    80.00 |             42 |
+  Unused.sol  |     0.00 |     0.00 |     0.00 |     0.00 |          1,2,3 |
+--------------|----------|----------|----------|----------|----------------|
+All files     |    46.15 |    33.33 |    66.67 |    53.33 |                |
+--------------|----------|----------|----------|----------|----------------|
+"""
+
+
+class TestCoverageCollection:
+    @patch("audit_core.phases.p5_dynamic_analysis.automated_test_prep.which")
+    @patch("audit_core.phases.p5_dynamic_analysis.automated_test_prep.run")
+    def test_collect_invokes_forge_coverage_when_available(
+        self, mock_run, mock_which, tmp_path
+    ):
+        # #1122: coverage must actually be run and populated (was never invoked,
+        # so results.coverage stayed {} and the 5B gap feed was always empty).
+        mock_which.return_value = True
+        mock_run.return_value = _completed(stdout=FORGE_COVERAGE_SAMPLE)
+        cov = _collect_coverage(tmp_path, "foundry", output_dir=tmp_path)
+        # assert the invocation/gating, not real forge
+        assert mock_run.call_args.args[0][:2] == ["forge", "coverage"]
+        assert cov["collected"] is True
+        assert cov["tool"] == "forge coverage"
+        # zero-coverage file surfaces for the 5B coverage-gap feed
+        assert "src/Unused.sol" in cov["zeroCoverage"]
+        # overall line pct is numeric so 5B's baseline reducer can consume it
+        assert isinstance(cov["line"], float)
+
+    @patch("audit_core.phases.p5_dynamic_analysis.automated_test_prep.run")
+    @patch(
+        "audit_core.phases.p5_dynamic_analysis.automated_test_prep.which",
+        return_value=False,
+    )
+    def test_collect_degrades_when_tool_absent(
+        self, mock_which, mock_run, tmp_path
+    ):
+        # Tool absent → flagged, empty (no numeric coverage), no subprocess,
+        # no crash. (#1122)
+        cov = _collect_coverage(tmp_path, "foundry", output_dir=tmp_path)
+        assert cov["collected"] is False
+        assert "line" not in cov
+        mock_run.assert_not_called()
+
+    @patch("audit_core.phases.p5_dynamic_analysis.automated_test_prep.which")
+    @patch("audit_core.phases.p5_dynamic_analysis.automated_test_prep.run")
+    def test_suite_run_attaches_coverage(self, mock_run, mock_which, tmp_path):
+        # End-to-end: run_existing_test_suite runs the suite AND attaches the
+        # coverage report onto results.coverage.
+        mock_which.return_value = True
+
+        def _dispatch(cmd, **kwargs):
+            if cmd[:2] == ["forge", "coverage"]:
+                return _completed(stdout=FORGE_COVERAGE_SAMPLE)
+            return _completed(stdout=FORGE_TEST_SAMPLE)
+
+        mock_run.side_effect = _dispatch
+        (tmp_path / "foundry.toml").touch()
+        r = run_existing_test_suite(tmp_path, {}, output_dir=tmp_path)
+        assert r.totalTests == 4  # suite parsing unchanged
+        assert r.coverage["collected"] is True
+        assert "src/Unused.sol" in r.coverage["zeroCoverage"]
+
+    def test_parse_hardhat_coverage_summary(self):
+        summary = parse_hardhat_coverage(HARDHAT_COVERAGE_SAMPLE)
+        assert summary["line"] == 53.33
+        assert summary["function"] == 66.67
+        assert "Unused.sol" in summary["zeroCoverage"]
+
+    def test_parse_hardhat_coverage_empty(self):
+        assert parse_hardhat_coverage("no coverage table here") == {}
 
 
 # ── run_invariant_discovery ──────────────────────────────────────────────
