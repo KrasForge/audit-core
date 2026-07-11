@@ -13,6 +13,7 @@ from audit_core.phases.p1_fingerprinting.similarity_fingerprint import (
     _find_foundry_artifacts,
     _find_hardhat_artifacts,
     _find_solidity_sources,
+    _write_etherscan_source_to_disk,
     bytecode_hash,
     canon_selector,
     normalise_bytecode,
@@ -24,7 +25,33 @@ from audit_core.phases.p1_fingerprinting.similarity_fingerprint import (
     source_hash,
     strip_0x,
     strip_cbor_metadata,
+    strip_constructor_args,
 )
+
+
+def test_write_etherscan_rejects_path_traversal(tmp_path):
+    # #932: an absolute or ../-containing path_key must not escape src/.
+    payload = json.dumps({
+        "language": "Solidity",
+        "sources": {
+            "Vault.sol": {"content": "contract Vault {}"},
+            "../evil_escape.sol": {"content": "PWNED"},
+        },
+    })
+    written = _write_etherscan_source_to_disk(tmp_path, "Vault", payload)
+    assert any(w.endswith("Vault.sol") for w in written)
+    assert not any("evil_escape" in w for w in written)
+    # the ../ key would land at tmp_path/evil_escape.sol (outside src/) — rejected
+    assert not (tmp_path / "evil_escape.sol").exists()
+
+
+def test_strip_constructor_args_trims_trailing_zero_words():
+    # #961: trailing all-zero 32-byte (constructor-arg) words are trimmed so a
+    # clone differing only in zero arg words still matches; real code is kept.
+    body = "6001600055"
+    assert strip_constructor_args("0x" + body + "00" * 32) == body
+    assert strip_constructor_args(body) == body  # no trailing zero word
+
 
 # ── bytecode normalisation tests ──────────────────────────────────────────
 
