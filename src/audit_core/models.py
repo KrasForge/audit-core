@@ -2286,6 +2286,11 @@ class SuiteRun:
     duration: str = ""
     coverage: str = ""
     notes: str = ""
+    # Originating p4 finding id, when the run was seeded from a finding-targeted
+    # harness/campaign. Lets a failing run join back to its finding by id and
+    # carries through to the derived Violation (#1270); read by p7 reproduction
+    # detection (testRuns[].findingId). Empty for untagged/tool-native output.
+    findingId: str = ""
 
 
 @dataclass
