@@ -1,19 +1,28 @@
-"""Lock-in tests for Phase 9A ``_check_bytecode_match`` (#1217).
+"""Lock-in tests for Phase 9A ``_check_bytecode_match`` (#1217) and for the
+fix-identification evidence gate (#1221).
 
-These guard the regression where the deployment bytecode check returned
-``True`` for *any* deployed contract with non-empty on-chain code, without ever
-comparing the on-chain bytecode against the audited build artefacts.
+The #1217 tests guard the regression where the deployment bytecode check
+returned ``True`` for *any* deployed contract with non-empty on-chain code,
+without ever comparing the on-chain bytecode against the audited build
+artefacts.
+
+The #1221 tests guard the regression where ``verify_fixes`` marked a finding
+``fix-identified`` + ``rootCauseAddressed`` from a commit-message mention plus a
+filename substring — so a comment- or whitespace-only edit that merely named the
+finding id read as a fix.
 """
 
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from audit_core.phases.p9_remediation.automated_remediation import (
     _check_bytecode_match,
+    verify_fixes,
 )
 
 MODULE = "audit_core.phases.p9_remediation.automated_remediation.run"
@@ -104,3 +113,134 @@ def test_cast_error_returns_false(tmp_path: Path) -> None:
 
     with patch(MODULE, _fail):
         assert _check_bytecode_match(tmp_path, info["addresses"], info) is False
+
+
+# ── #1221 — fix-identification requires real code-change evidence ──────────
+
+# A small contract whose withdraw() require() sits on line 8 (1-based). The
+# tests below make different kinds of commit against this locus and assert what
+# counts as a fix.
+_VAULT_SOL = """// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract Vault {
+    mapping(address => uint256) public balance;
+
+    function withdraw(uint256 amount) external {
+        require(amount <= balance[msg.sender], "insufficient");
+        balance[msg.sender] -= amount;
+        payable(msg.sender).transfer(amount);
+    }
+}
+"""
+
+_FINDING_LINE = 8  # the require() in withdraw()
+
+
+def _git(repo: Path, *args: str) -> None:
+    """Run a git command in *repo* with a throwaway committer identity."""
+    subprocess.run(
+        ["git", "-c", "user.email=t@example.com", "-c", "user.name=t", *args],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _init_repo(repo: Path) -> Path:
+    """Initialise a git repo containing ``src/Vault.sol`` with one commit."""
+    (repo / "src").mkdir(parents=True, exist_ok=True)
+    sol = repo / "src" / "Vault.sol"
+    sol.write_text(_VAULT_SOL)
+    _git(repo, "init")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "initial import")
+    return sol
+
+
+def _findings(line: int = _FINDING_LINE) -> dict:
+    return {"findings": [{"id": "F-1", "file": "src/Vault.sol", "line": line}]}
+
+
+def test_comment_only_mention_is_not_fix_identified(tmp_path: Path) -> None:
+    """A commit that names the finding but only adds a comment is not a fix."""
+    sol = _init_repo(tmp_path)
+    lines = sol.read_text().splitlines()
+    lines[5] = "    // F-1: reviewed withdraw, no change"  # was a blank line
+    sol.write_text("\n".join(lines) + "\n")
+    _git(tmp_path, "commit", "-am", "address F-1: annotate withdraw")
+
+    result = verify_fixes(tmp_path, _findings(), skip_tools=True)
+    assert len(result) == 1
+    v = result[0]
+    assert v.status == "fix-referenced"
+    assert v.status != "fix-identified"
+    assert v.rootCauseAddressed is False
+
+
+def test_whitespace_only_edit_is_not_fix_identified(tmp_path: Path) -> None:
+    """A commit that names the finding but only re-indents code is not a fix."""
+    sol = _init_repo(tmp_path)
+    lines = sol.read_text().splitlines()
+    # Same require() text, extra leading whitespace — behaviour is unchanged.
+    lines[_FINDING_LINE - 1] = (
+        '                require(amount <= balance[msg.sender], "insufficient");'
+    )
+    sol.write_text("\n".join(lines) + "\n")
+    _git(tmp_path, "commit", "-am", "style F-1: reindent withdraw")
+
+    v = verify_fixes(tmp_path, _findings(), skip_tools=True)[0]
+    assert v.status == "fix-referenced"
+    assert v.rootCauseAddressed is False
+
+
+def test_real_code_change_at_locus_is_fix_identified(tmp_path: Path) -> None:
+    """A substantive code change at the finding's line → fix + root cause."""
+    sol = _init_repo(tmp_path)
+    lines = sol.read_text().splitlines()
+    lines[_FINDING_LINE - 1] = (
+        '        require(amount > 0 && amount <= balance[msg.sender], "bad");'
+    )
+    sol.write_text("\n".join(lines) + "\n")
+    _git(tmp_path, "commit", "-am", "fix F-1: guard withdraw amount")
+
+    v = verify_fixes(tmp_path, _findings(), skip_tools=True)[0]
+    assert v.status == "fix-identified"
+    assert v.rootCauseAddressed is True
+
+
+def test_change_away_from_locus_is_not_root_cause(tmp_path: Path) -> None:
+    """A real change to the file but far from the finding line → not root cause.
+
+    Still ``fix-identified`` (a substantive change to the file exists), but
+    ``rootCauseAddressed`` stays False so downstream 9C treats it as partial
+    rather than fixed.
+    """
+    sol = _init_repo(tmp_path)
+    lines = sol.read_text().splitlines()
+    lines[_FINDING_LINE - 1] = (
+        '        require(amount > 0 && amount <= balance[msg.sender], "bad");'
+    )
+    sol.write_text("\n".join(lines) + "\n")
+    _git(tmp_path, "commit", "-am", "fix F-1 near top of file")
+
+    # Finding claims a locus far from the changed line 8.
+    v = verify_fixes(tmp_path, _findings(line=400), skip_tools=True)[0]
+    assert v.status == "fix-identified"
+    assert v.rootCauseAddressed is False
+
+
+def test_no_referencing_commit_is_no_fix_found(tmp_path: Path) -> None:
+    """A substantive change whose message never names the finding is no fix."""
+    sol = _init_repo(tmp_path)
+    lines = sol.read_text().splitlines()
+    lines[_FINDING_LINE - 1] = (
+        '        require(amount > 0 && amount <= balance[msg.sender], "bad");'
+    )
+    sol.write_text("\n".join(lines) + "\n")
+    _git(tmp_path, "commit", "-am", "refactor withdraw guard")
+
+    v = verify_fixes(tmp_path, _findings(), skip_tools=True)[0]
+    assert v.status == "no-fix-found"
+    assert v.rootCauseAddressed is False

@@ -181,6 +181,131 @@ def _collect_fix_commits(
     return commits
 
 
+# How far (in lines) a substantive diff hunk may sit from the reported finding
+# line and still count as touching its locus. A window absorbs the line drift a
+# fix commit introduces above the finding without letting an unrelated edit
+# elsewhere in the same file masquerade as addressing the root cause.
+_LOCUS_MARGIN = 10
+
+# A changed diff line that is blank or a Solidity/JS/shell-style comment carries
+# no behaviour; a diff made up entirely of such lines is not evidence of a fix.
+_COMMENT_PREFIXES = ("//", "/*", "*/", "*", "#")
+
+
+def _is_substantive_code(line: str) -> bool:
+    """Return ``True`` for a changed diff line that alters behaviour.
+
+    Whitespace-only and comment-only edits (the ``//``/``/* … */``/``#`` cases)
+    are treated as non-substantive so that a comment or reformatting commit is
+    not mistaken for a fix. (#1221)
+    """
+    s = line.strip()
+    if not s:
+        return False
+    return not s.startswith(_COMMENT_PREFIXES)
+
+
+def _diff_header_matches(header: str, target_file: str) -> bool:
+    """Whether a ``diff --git a/… b/…`` header refers to *target_file*.
+
+    Matches on a full path-suffix relationship rather than a bare substring, so
+    ``Vault.sol`` no longer matches ``MockVault.sol`` and ``src/Vault.sol`` no
+    longer matches ``src/VaultHelper.sol``. (#1221)
+    """
+    m = re.match(r"diff --git a/(.+?) b/(.+)$", header)
+    if not m:
+        return False
+    tf = target_file.strip().lstrip("./")
+    if not tf:
+        return False
+    for p in (m.group(1).strip(), m.group(2).strip()):
+        if p == tf or p.endswith("/" + tf) or tf.endswith("/" + p):
+            return True
+    return False
+
+
+def _substantive_change_to_file(
+    repo: Path,
+    commit_hash: str,
+    target_file: str,
+    target_line: int | None,
+) -> tuple[bool, bool]:
+    """Inspect *commit_hash*'s diff for a real code change to the finding.
+
+    Returns ``(has_substantive_change, covers_finding_line)`` where:
+
+    * ``has_substantive_change`` — the commit adds or removes at least one
+      non-comment, non-whitespace line in *target_file* (or, when *target_file*
+      is empty, anywhere in the commit).
+    * ``covers_finding_line`` — such a change sits within ``_LOCUS_MARGIN`` lines
+      of *target_line* on either the pre- or post-image side. Always ``False``
+      when *target_line* is unknown.
+
+    A bare commit-message mention, a comment/whitespace-only edit, or a touch of
+    an unrelated same-named file therefore yields ``(False, False)``. (#1221)
+    """
+    # ``-w`` (ignore all whitespace) means a pure re-indentation of a code line
+    # produces no hunk, so a whitespace-only edit cannot register as a change;
+    # comment-only edits are filtered separately by ``_is_substantive_code``.
+    result = run(
+        ["git", "diff-tree", "-p", "-w", "--no-commit-id", "-r", commit_hash],
+        cwd=repo,
+        timeout=15,
+    )
+    if result.returncode != 0 or not result.stdout:
+        return (False, False)
+
+    match_all = not target_file.strip()
+    in_target = match_all
+    old_ln = new_ln = 0
+    found = covered = False
+
+    for raw in result.stdout.splitlines():
+        if raw.startswith("diff --git"):
+            in_target = match_all or _diff_header_matches(raw, target_file)
+            continue
+        if not in_target:
+            continue
+        if raw.startswith("@@"):
+            m = re.search(r"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@", raw)
+            if m:
+                old_ln, new_ln = int(m.group(1)), int(m.group(2))
+            continue
+        if raw.startswith(("+++", "---", "\\")):
+            continue
+        marker = raw[:1]
+        if marker == "+":
+            if _is_substantive_code(raw[1:]):
+                found = True
+                if target_line is not None and abs(new_ln - target_line) <= _LOCUS_MARGIN:
+                    covered = True
+            new_ln += 1
+        elif marker == "-":
+            if _is_substantive_code(raw[1:]):
+                found = True
+                if target_line is not None and abs(old_ln - target_line) <= _LOCUS_MARGIN:
+                    covered = True
+            old_ln += 1
+        else:  # context line
+            old_ln += 1
+            new_ln += 1
+
+    return (found, covered)
+
+
+def _finding_line(finding: dict) -> int | None:
+    """Extract a 1-based source line from a finding, if it carries one."""
+    for key in ("line", "startLine", "lineStart"):
+        val = finding.get(key)
+        if isinstance(val, bool):
+            continue
+        if isinstance(val, int) and val > 0:
+            return val
+        if isinstance(val, str) and val.strip().isdigit():
+            return int(val.strip())
+    return None
+
+
 def _verify_single_fix(
     repo: Path,
     finding_id: str,
@@ -190,34 +315,66 @@ def _verify_single_fix(
     poc: dict | None = None,
     skip_tools: bool = False,
 ) -> FixVerification:
-    """Check if a fix commit exists for the given finding ID."""
-    v = FixVerification(findingId=finding_id)
+    """Check if a fix commit exists for the given finding ID.
 
-    # Search for commit referencing this finding ID
+    A commit whose message merely mentions the finding id is not, on its own,
+    evidence of a fix: the commit must also make a substantive (non-comment,
+    non-whitespace) code change to the finding's file before the finding is
+    marked ``fix-identified``, and that change must land at/near the reported
+    line before ``rootCauseAddressed`` is set. A commit that only references the
+    id (or touches the file with a comment/whitespace-only edit) is recorded as
+    ``fix-referenced`` so downstream 9C leaves it unresolved rather than
+    over-claiming a fix. (#1221)
+    """
+    v = FixVerification(findingId=finding_id)
+    target_file = finding.get("file", "")
+    target_line = _finding_line(finding)
+
+    # Commits whose message references this finding id — necessary but no
+    # longer sufficient on their own.
     fid_lower = finding_id.lower()
-    for c in fix_commits:
-        msg = c.get("message", "").lower()
-        if fid_lower in msg or finding_id in msg:
-            v.commitHash = c["hash"]
-            v.status = "fix-identified"
-            break
-    else:
+    referencing = [
+        c for c in fix_commits
+        if fid_lower in c.get("message", "").lower()
+    ]
+    if not referencing:
         v.status = "no-fix-found"
         return v
 
-    # Check diff for whether the root-cause file was touched
-    target_file = finding.get("file", "")
-    if target_file and v.commitHash:
-        result = run(
-            ["git", "diff-tree", "--no-commit-id", "--name-only",
-             "-r", v.commitHash],
-            cwd=repo,
-            timeout=10,
+    # Require actual code-change evidence at the finding's locus. Prefer a
+    # referencing commit whose substantive change also covers the reported line;
+    # fall back to any referencing commit with a substantive change to the file.
+    fix_commit: dict | None = None
+    root_cause_covered = False
+    for c in referencing:
+        substantive, covers = _substantive_change_to_file(
+            repo, c["hash"], target_file, target_line,
         )
-        if result.returncode == 0 and result.stdout:
-            changed = result.stdout.strip().splitlines()
-            if any(target_file in f for f in changed):
-                v.rootCauseAddressed = True
+        if not substantive:
+            continue
+        if fix_commit is None:
+            fix_commit = c
+            root_cause_covered = covers
+        if covers:
+            fix_commit = c
+            root_cause_covered = True
+            break
+
+    if fix_commit is not None:
+        v.commitHash = fix_commit["hash"]
+        v.status = "fix-identified"
+        v.rootCauseAddressed = root_cause_covered
+    else:
+        # A commit names the finding but makes no substantive change to its
+        # locus (e.g. a comment- or whitespace-only edit, or a touch of an
+        # unrelated same-named file). Record the reference without claiming a
+        # fix. (#1221)
+        v.commitHash = referencing[0]["hash"]
+        v.status = "fix-referenced"
+        v.notes = (
+            "commit references finding id but no substantive code change to "
+            f"{target_file or 'the finding locus'} was found"
+        )
 
     # #708 — re-execute the validated PoC against the patched code.
     if poc:
