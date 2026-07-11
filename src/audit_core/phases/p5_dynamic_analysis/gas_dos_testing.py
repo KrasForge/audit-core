@@ -51,6 +51,9 @@ _STATE_ARRAY = re.compile(
     r"^\s*[\w.\[\]]+\[\]\s+(?:public|private|internal)?\s*\w+\s*;", re.MULTILINE
 )
 _PUBLIC_FN = re.compile(r"\bfunction\s+\w+\s*\([^)]*\)[^{;]*\b(public|external)\b")
+# A dynamic-array parameter (`address[] calldata users`, `uint256[] memory ids`).
+# Fixed-size arrays (`uint256[8]`) are excluded — their `.length` is constant.
+_ARRAY_PARAM_RE = re.compile(r"[\w.]+\[\]\s*(?:calldata|memory|storage)?\s*(\w+)")
 
 
 def _line_of(text: str, index: int) -> int:
@@ -97,6 +100,24 @@ def _enclosing_function(text: str, index: int) -> str:
     for m in _FUNC_RE.finditer(text, 0, index):
         last = m.group(1)
     return last
+
+
+def _enclosing_array_params(text: str, index: int) -> set[str]:
+    """Names of the dynamic-array parameters of the function enclosing *index*.
+
+    Any caller can pass an arbitrarily large calldata/memory array, so a loop
+    bounded by such an array's ``.length`` is a caller-controlled bound (the
+    classic batch-array griefing DoS)."""
+    last = None
+    for m in _FUNC_RE.finditer(text, 0, index):
+        last = m
+    if last is None:
+        return set()
+    paren = text.find("(", last.start())
+    if paren == -1:
+        return set()
+    params = _paren_content(text, paren)
+    return {pm.group(1) for pm in _ARRAY_PARAM_RE.finditer(params)}
 
 
 def _paren_content(text: str, open_paren: int) -> str:
@@ -146,7 +167,11 @@ def _scan_file(rel: str, text: str) -> list[GasHotspot]:
         body, open_idx, _close = body_info
         line = _line_of(text, lm.start())
         fn = _enclosing_function(text, lm.start())
-        growth = _growth_class(condition, growable)
+        # A caller-supplied array param is user-growable for *this* loop: any
+        # caller can pass a huge array and push an unbounded loop past the gas
+        # limit (classic batch-array DoS).
+        loop_growable = growable | _enclosing_array_params(text, lm.start())
+        growth = _growth_class(condition, loop_growable)
         header_snip = text[lm.start():open_idx].strip()[:160]
 
         if _EXTERNAL_CALL.search(body):
