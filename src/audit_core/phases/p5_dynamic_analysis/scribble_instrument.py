@@ -62,11 +62,20 @@ def _scribble_expression(expr: str) -> str:
 
     Discovered invariant expressions are written against a Solidity harness
     handle (``target.totalAssets()``); a Scribble annotation lives *inside* the
-    contract, so members are referenced bare. We strip a leading ``target.`` /
-    ``t.`` handle so common expressions land as valid Scribble, leaving anything
-    more exotic for the reviewer.
+    contract, so members are referenced bare and the contract's own address is
+    ``address(this)``. Stripping only the ``target.``/``t.`` handle left
+    ``target`` undefined wherever it was not a member-access qualifier -- the
+    router invariant ``address(target).balance == 0`` survived, so ``scribble
+    --arm`` failed to compile the armed contract (#1138). We therefore resolve
+    ``address(target|t)`` to ``address(this)``, strip a leading ``target.`` /
+    ``t.`` handle so members land bare, and bind any residual bare ``target`` to
+    ``address(this)``. An existing ``address(this)`` is already valid in-contract
+    and is left untouched; anything more exotic is left for the reviewer.
     """
-    return re.sub(r"\b(?:target|t)\.", "", expr).strip()
+    s = re.sub(r"\baddress\(\s*(?:target|t)\s*\)", "address(this)", expr)
+    s = re.sub(r"\b(?:target|t)\.", "", s)
+    s = re.sub(r"\btarget\b", "address(this)", s)
+    return s.strip()
 
 
 def extract_state_vars(source_text: str) -> list[str]:

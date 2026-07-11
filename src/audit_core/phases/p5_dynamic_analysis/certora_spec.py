@@ -48,10 +48,25 @@ def _cvl_expression(expr: str) -> str:
 
     Discovered invariant expressions are written against a Solidity harness
     handle (``target.totalAssets()``); in a CVL invariant the contract methods
-    are referenced bare. We strip a leading ``target.``/``t.`` handle so common
-    expressions land as valid CVL, leaving anything more exotic for the reviewer.
+    are referenced bare and the contract under verification is ``currentContract``.
+    Stripping only the ``target.``/``t.`` handle left ``target`` undefined
+    wherever it was not a member-access qualifier -- the router invariant
+    ``address(target).balance == 0`` and an ``address(this)`` holder both
+    survived, producing an ill-typed CVL invariant (#1138). We therefore, in
+    order: map ``address(target|t|this).balance`` to CVL's native-balance idiom
+    ``nativeBalances[currentContract]``; resolve the contract's own address
+    ``address(target|t|this)`` to ``currentContract``; strip a leading
+    ``target.``/``t.`` handle so getter calls land bare; and bind any residual
+    bare ``target`` to ``currentContract``. Anything more exotic is left for the
+    reviewer.
     """
-    return re.sub(r"\b(?:target|t)\.", "", expr).strip()
+    s = re.sub(
+        r"\baddress\(\s*(?:target|t|this)\s*\)\s*\.\s*balance\b",
+        "nativeBalances[currentContract]", expr)
+    s = re.sub(r"\baddress\(\s*(?:target|t|this)\s*\)", "currentContract", s)
+    s = re.sub(r"\b(?:target|t)\.", "", s)
+    s = re.sub(r"\btarget\b", "currentContract", s)
+    return s.strip()
 
 
 def _spec_block(inv: Invariant, seen: set[str]) -> list[str]:
