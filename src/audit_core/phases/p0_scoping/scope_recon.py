@@ -68,19 +68,37 @@ def _is_soroban_project(repo: Path) -> bool:
     return False
 
 
+# Directory components that hold out-of-scope Solidity: vendored dependencies
+# (lib/), tests, mocks, and deploy scripts. Per methodology 0.5 §5.1 lib/ is
+# out of scope (it's picked up as dependencies, not in-scope source).
+_NON_SOURCE_DIRS = {
+    "lib", "test", "tests", "mock", "mocks", "script", "scripts",
+    "node_modules",
+}
+
+
 def detect_solidity_files(repo: Path) -> list[str]:
-    """List .sol files under common source directories, relative to repo."""
-    source_dirs = ["src", "contracts", "solidity", "protocol", "lib"]
+    """List in-scope .sol files under common source directories, relative to repo.
+
+    Excludes vendored deps (``lib/``) and test/mock/script directories.
+    """
+    source_dirs = ["src", "contracts", "solidity", "protocol"]
     files: list[str] = []
+    seen: set[str] = set()
     for d in source_dirs:
         src = repo / d
         if not src.is_dir():
             continue
         for sol in sorted(src.rglob("*.sol")):
             try:
-                files.append(str(sol.relative_to(repo)))
+                rel = str(sol.relative_to(repo))
             except ValueError:
-                files.append(sol.name)
+                rel = sol.name
+            if {p.lower() for p in Path(rel).parts} & _NON_SOURCE_DIRS:
+                continue
+            if rel not in seen:
+                files.append(rel)
+                seen.add(rel)
     return files
 
 
