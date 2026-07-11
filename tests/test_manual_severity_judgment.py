@@ -243,6 +243,27 @@ class TestAssignSeverity:
         triaged = assign_severity(prep, cal, vf)
         assert triaged[0].severity == "Medium"
 
+    def test_candidate_only_finding_included(self):
+        # #1186: a candidate promoted for investigation but not merged into
+        # findings[] must still reach the triaged output.
+        prep = {"findings": []}
+        vf = {
+            "findings": [{"id": "F-1", "title": "Real finding"}],
+            "candidates": [{"id": "C-9", "title": "Candidate-only"}],
+        }
+        triaged = assign_severity(prep, {"findings": []}, vf)
+        ids = {t.id for t in triaged}
+        assert "F-1" in ids
+        assert "C-9" in ids
+
+    def test_candidate_duplicate_of_finding_not_doubled(self):
+        vf = {
+            "findings": [{"id": "F-1", "title": "Finding"}],
+            "candidates": [{"id": "F-1", "title": "Same id"}],
+        }
+        triaged = assign_severity({"findings": []}, {"findings": []}, vf)
+        assert [t.id for t in triaged] == ["F-1"]
+
     def test_confidence_from_prep(self):
         triaged = assign_severity(
             SAMPLE_SEVERITY_PREP, SAMPLE_SEVERITY_CALIBRATION,
@@ -395,6 +416,14 @@ class TestValidateAssumptions:
             id="H-01", assumptions=["vault has TVL > 0"],
         )]
         validate_assumptions(triaged, SAMPLE_THREAT_MODEL)
+        assert triaged[0].conditions == ""
+
+    def test_untrusted_agreement_not_flagged(self):
+        # #1193: "trusted" ⊄ "untrusted" — an untrusted-tm + untrusted-finding
+        # pair agrees and must not be flagged a contradiction.
+        triaged = [TriagedFinding(id="H-03", assumptions=["caller is untrusted"])]
+        tm = {"assumptions": ["external callers are untrusted"]}
+        validate_assumptions(triaged, tm)
         assert triaged[0].conditions == ""
 
     def test_empty_assumptions(self):
