@@ -12,6 +12,9 @@ a prose description still stubs (it would not compile if asserted verbatim).
 from __future__ import annotations
 
 from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
+    _default_value,
+    extract_entry_points,
+    generate_handler,
     generate_invariants,
     invariants_from_artefacts,
 )
@@ -60,3 +63,48 @@ def test_explicit_expression_field_still_asserts():
     ]}
     s = _suite(artefact)
     assert 'assertTrue(target.a() > 0, "x");' in s
+
+
+# -- interface / struct param defaults (#1117) -------------------------------
+
+_SOURCE = """\
+contract Vault {
+    struct Rebalance { uint256 lo; uint256 hi; }
+
+    function setOracle(IOracle oracle) external {}
+    function rebalance(Rebalance memory params) external {}
+    function deposit(uint256 amt, address to) external {}
+}
+"""
+
+
+def test_interface_and_struct_params_yield_compilable_defaults():
+    # `_default_value` used to return a bare `0` for every non-value type, so an
+    # interface param compiled to `setOracle(0)` and a struct to `rebalance(0)`,
+    # neither of which compiles. An interface param must now cast the zero
+    # address to the interface type; a struct param must bind a zero-initialised
+    # memory local; and plain uint/address params must be unchanged. (#1117)
+    eps = extract_entry_points(_SOURCE)
+    h = generate_handler("Vault", "src/Vault.sol", eps)
+
+    # interface param -> cast default, never the uncompilable bare `0`.
+    assert "try target.setOracle(IOracle(address(0))) {} catch {}" in h
+    assert "setOracle(0)" not in h
+
+    # struct param -> zero-initialised memory local, never a bare `0`.
+    assert "Rebalance memory _p0;" in h
+    assert "try target.rebalance(_p0) {} catch {}" in h
+    assert "rebalance(0)" not in h
+
+    # primitives unchanged: fuzzed uint + pranked-actor address.
+    assert "try target.deposit(p0, actor) {} catch {}" in h
+
+
+def test_default_value_primitives_unchanged_interface_cast():
+    # Value-type defaults are untouched; only user-defined (Capitalised) type
+    # tokens gain the interface/contract cast.
+    assert _default_value("uint256") == "0"
+    assert _default_value("int256") == "0"
+    assert _default_value("address") == "actor"
+    assert _default_value("bool") == "true"
+    assert _default_value("IOracle") == "IOracle(address(0))"

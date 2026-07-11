@@ -19,6 +19,9 @@ from audit_core.runner import run, which
 
 _UINT_RE = re.compile(r"^uint\d*$")
 _BYTESN_RE = re.compile(r"^bytes([1-9]|[12][0-9]|3[0-2])$")
+# A user-defined type token (contract/interface/enum/struct name). By
+# convention these are Capitalised, unlike the value keywords (uint, address…).
+_USER_TYPE_RE = re.compile(r"^[A-Z]\w*$")
 _MAX_UINT_BOUND = "1e24"
 
 # The actor set is shared between the handler (who it pranks as) and the suite
@@ -37,6 +40,13 @@ class EntryPoint:
     # ``("address",)`` or ``("uint256", "uint256")``. Empty when the function
     # declares no return (or the source lacked an explicit returns clause).
     return_types: tuple[str, ...] = field(default_factory=tuple)
+    # Indices of parameters declared with an explicit data location
+    # (``memory``/``calldata``/``storage``) — i.e. reference types (struct,
+    # fixed/dynamic array, string, bytes). Solidity requires the keyword for
+    # these and never for value types, so it distinguishes a struct param
+    # (needs a zero-initialised local) from a same-looking contract/interface
+    # param (assignable from ``address(0)``). (#1117)
+    ref_params: tuple[int, ...] = field(default_factory=tuple)
 
 
 def _is_fuzzable_uint(t: str) -> bool:
@@ -57,7 +67,26 @@ def _default_value(t: str) -> str:
         return f"{t}(0)"
     if t.endswith("[]"):
         return f"new {t}(0)"
-    return "0"  # uint/int/enum/other value types
+    if _USER_TYPE_RE.match(t):
+        # A user-defined type token that is not a value keyword above. For an
+        # interface/contract param (``setOracle(IOracle)``) a bare ``0`` is not
+        # assignable, so the emitted ``setOracle(0)`` fails to compile; cast the
+        # zero address to the type instead — the ubiquitous compilable default.
+        # Struct params never reach here: the handler binds them to a
+        # zero-initialised memory local (a struct has no inline literal). (#1117)
+        return f"{t}(address(0))"
+    return "0"  # uint/int and other value types
+
+
+def _needs_zeroinit_local(t: str) -> bool:
+    """True for a reference-typed param with no inline default expression.
+
+    Structs and fixed-size arrays cannot be written as an inline literal, so the
+    handler declares a zero-initialised ``memory`` local for them. ``string``,
+    ``bytes`` and dynamic arrays are reference types too but do have inline
+    defaults (``""``, ``bytes("")``, ``new T[](0)``), so they stay inline.
+    """
+    return not (t in ("string", "bytes") or t.endswith("[]"))
 
 
 def _handler_function(ep: EntryPoint) -> list[str]:
@@ -66,9 +95,20 @@ def _handler_function(ep: EntryPoint) -> list[str]:
     body = ["address actor = actors[actorSeed % actors.length];"]
     for i, _t in fuzz:
         body.append(f"p{i} = bound(p{i}, 0, {_MAX_UINT_BOUND});")
+    ref = set(ep.ref_params)
+    args: list[str] = []
+    for i, t in enumerate(ep.param_types):
+        if _is_fuzzable_uint(t):
+            args.append(f"p{i}")
+        elif i in ref and _needs_zeroinit_local(t):
+            # Struct / fixed-array param: emitting `0` produced e.g. an
+            # uncompilable `rebalance(0)`. Bind a zero-initialised memory local
+            # and pass it instead. (#1117)
+            body.append(f"{t} memory _p{i};")
+            args.append(f"_p{i}")
+        else:
+            args.append(_default_value(t))
     body.append("vm.prank(actor);")
-    args = [f"p{i}" if _is_fuzzable_uint(t) else _default_value(t)
-            for i, t in enumerate(ep.param_types)]
     # Wrap the call in try/catch: under a `fail_on_revert = true` invariant
     # config a precondition revert (onlyOwner hit by a pranked actor,
     # withdraw > balance, …) would otherwise be ingested as a spurious
@@ -372,6 +412,23 @@ def _parse_types(decl: str) -> tuple[str, ...]:
     return tuple(p.strip().split()[0] for p in decl.split(",") if p.strip())
 
 
+_DATA_LOCATIONS = ("memory", "calldata", "storage")
+
+
+def _ref_param_indices(params_decl: str) -> tuple[int, ...]:
+    """Indices of parameters carrying a data-location keyword (reference types).
+
+    Aligns 1:1 with :func:`_parse_types` (both split on ``,`` and drop blanks).
+    Matches the keyword as a whole token so a param named ``memoryBuffer`` is
+    not misread as a reference type.
+    """
+    out: list[int] = []
+    for i, p in enumerate(x for x in params_decl.split(",") if x.strip()):
+        if any(loc in p.split() for loc in _DATA_LOCATIONS):
+            out.append(i)
+    return tuple(out)
+
+
 def extract_entry_points(source_text: str) -> list[EntryPoint]:
     """Extract external/public functions of a contract as entry points."""
     eps: list[EntryPoint] = []
@@ -390,7 +447,7 @@ def extract_entry_points(source_text: str) -> list[EntryPoint]:
         types = _parse_types(params)
         rm = _RETURNS_RE.search(mods)
         returns = _parse_types(rm.group(1)) if rm else ()
-        eps.append(EntryPoint(name, types, mut, returns))
+        eps.append(EntryPoint(name, types, mut, returns, _ref_param_indices(params)))
     return eps
 
 
