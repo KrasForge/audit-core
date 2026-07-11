@@ -715,6 +715,21 @@ class TestRunSlither:
             result = run_slither(tmp_path, [], output_dir=tmp_path)
 
         assert result.findings == []
+        assert result.returnCode == 0
+        assert result.status == "ok"
+
+    def test_tool_failure_recorded_not_clean(self, tmp_path: Path):
+        # #1027: a non-zero exit (e.g. a project that will not compile) is
+        # recorded as an error, distinct from a clean 0-finding run.
+        with patch("audit_core.phases.p3_automated_triage.standard_static_analyzers.run") as m:
+            m.return_value = _FakeResult(
+                stdout="", stderr="Error: compilation failed", returncode=1)
+            result = run_slither(tmp_path, [], output_dir=tmp_path)
+
+        assert result.findings == []
+        assert result.returnCode == 1
+        assert result.status == "error"
+        assert "compilation failed" in result.error
 
     def test_bad_output(self, tmp_path: Path):
         with patch("audit_core.phases.p3_automated_triage.standard_static_analyzers.run") as m:

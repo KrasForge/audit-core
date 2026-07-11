@@ -1850,6 +1850,12 @@ class StaticAnalysisRun:
     command: str = ""
     pathFilters: list[str] = field(default_factory=list)
     findings: list[StaticAnalysisFinding] = field(default_factory=list)
+    # Process exit code of the underlying tool (None = not recorded). A non-zero
+    # code means the tool errored (e.g. a project that will not compile), which is
+    # distinct from a clean run that simply found nothing. (#1027)
+    returnCode: int | None = None
+    status: str = "ok"     # ok | error
+    error: str = ""        # short failure detail when status == error
 
 
 @dataclass
