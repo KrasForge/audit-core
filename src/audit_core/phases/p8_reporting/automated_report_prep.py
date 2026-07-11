@@ -20,6 +20,7 @@ import re
 from datetime import date
 from pathlib import Path
 
+from audit_core.exploit_chaining import severity_rank
 from audit_core.models import (
     FindingIdMapping,
     PreFilledFinding,
@@ -276,14 +277,6 @@ def select_platform_template(scope: dict) -> str:
 
 # ── 8A.5  Submission Order Pre-Sort ─────────────────────────────────────
 
-_SEVERITY_RANK: dict[str, int] = {
-    "Critical": 0,
-    "High": 1,
-    "Medium": 2,
-    "Low": 3,
-    "Informational": 4,
-}
-
 _LOW_VALUE_PATTERNS = frozenset({
     "zero-address", "zero address", "address(0)",
     "missing event", "event emission",
@@ -336,7 +329,11 @@ def presort_submissions(
 
     # Sort mappings by severity rank then confidence
     def _sort_key(m: FindingIdMapping) -> tuple[int, int, str]:
-        sev_rank = _SEVERITY_RANK.get(m.severity, 5)
+        # Canonical ladder, normalised (case + info/informational tolerant): a
+        # title-case or lowercase severity can no longer miss the table and
+        # silently sort last. Negated because the canonical rank is descending
+        # (critical=4) while this pre-sort wants the most severe first.
+        sev_rank = -severity_rank(m.severity)
         f = finding_map.get(m.findingId, {})
         conf = (f.get("confidence") or f.get("autoConfidence") or "").lower()
         conf_rank = {"high": 0, "medium": 1, "low": 2}.get(conf, 3)

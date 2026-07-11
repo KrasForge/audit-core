@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 
+from audit_core.exploit_chaining import severity_rank
 from audit_core.models import (
     DisclosurePlan,
     DisclosureTimelineEntry,
@@ -36,7 +37,6 @@ PHASE = "disclosure"
 _DEFAULT_EMBARGO = {
     "critical": 3, "high": 30, "medium": 75, "low": 90, "informational": 0,
 }
-_SEV_RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1, "informational": 0}
 
 # "info" is a common spelling of the canonical "informational" severity
 # (p7 `_VALID_SEVERITIES`); normalise so it reaches the 0-day / rank-0 tier
@@ -165,7 +165,7 @@ def run_disclosure_embargo(
             embargoDays=days, publicOn=public_on,
             track=track, safeHarbor=finding_sh,
         ))
-    embargoes.sort(key=lambda e: (-_SEV_RANK.get(e.severity, 2), e.findingId))
+    embargoes.sort(key=lambda e: (-severity_rank(e.severity), e.findingId))
 
     # Public release cannot precede the fix being deployed (except under an
     # immediate-disclosure policy). (#1212)

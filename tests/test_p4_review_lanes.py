@@ -65,7 +65,7 @@ def test_lifecycle_terminal_state_not_high():
     res = run_lifecycle_review(surface)
     by_state = {i["state"]: i for i in res["items"]}
     assert by_state["Closed"]["hazard"] == "terminal-state"
-    assert by_state["Closed"]["severity"] == "info"
+    assert by_state["Closed"]["severity"] == "informational"
     # ...but a genuine non-terminal entry-only state is still high.
     assert by_state["Locked"]["hazard"] == "no-exit"
     assert by_state["Locked"]["severity"] == "high"
@@ -80,7 +80,7 @@ def test_lifecycle_explicit_terminal_flag():
     ]}
     res = run_lifecycle_review(surface)
     assert res["items"][0]["hazard"] == "terminal-state"
-    assert res["items"][0]["severity"] == "info"
+    assert res["items"][0]["severity"] == "informational"
 
 
 # ── 4.15 business-logic-review ───────────────────────────────────────────

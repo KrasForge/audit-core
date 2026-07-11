@@ -32,6 +32,7 @@ import re
 from pathlib import Path
 
 from audit_core import runner
+from audit_core.exploit_chaining import severity_rank
 from audit_core.models import (
     DynamicAnalysisResults,
     GasCurvePoint,
@@ -236,9 +237,6 @@ def _scan_file(rel: str, text: str) -> list[GasHotspot]:
                 ),
             ))
     return hotspots
-
-
-_SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2, "info": 3}
 
 
 def _harness(hotspots: list[GasHotspot]) -> str:
@@ -491,7 +489,7 @@ def run_gas_dos_testing(
             continue
         hotspots.extend(_scan_file(rel, text))
 
-    hotspots.sort(key=lambda h: (_SEVERITY_ORDER.get(h.severity, 3), h.file, h.line))
+    hotspots.sort(key=lambda h: (-severity_rank(h.severity), h.file, h.line))
     dropped = max(0, len(hotspots) - max_hotspots)
     hotspots = hotspots[:max_hotspots]
     for i, h in enumerate(hotspots, start=1):

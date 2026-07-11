@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from pathlib import Path
 
+from audit_core.exploit_chaining import severity_rank
 from audit_core.models import (
     EdgeCaseScenario,
     MessageLifecycleInput,
@@ -559,9 +560,6 @@ _DEFAULT_REPLAY_CLASSES: list[ReplayClass] = [
 #  Risk scoring
 # ---------------------------------------------------------------------------
 
-_SEVERITY_RANK = {"Critical": 4, "High": 3, "Medium": 2, "Low": 1, "Info": 0}
-
-
 def _compute_risk_summary(edge_cases: list[EdgeCaseScenario]) -> str:
     if not edge_cases:
         return "No edge cases detected — low messaging risk (heuristic)."
@@ -572,7 +570,7 @@ def _compute_risk_summary(edge_cases: list[EdgeCaseScenario]) -> str:
     crits = counts.get("Critical", 0)
     highs = counts.get("High", 0)
     level = "CRITICAL" if crits > 0 else ("HIGH" if highs > 0 else "MEDIUM")
-    parts = [f"{v} {k}" for k, v in sorted(counts.items(), key=lambda kv: -_SEVERITY_RANK.get(kv[0], 0))]
+    parts = [f"{v} {k}" for k, v in sorted(counts.items(), key=lambda kv: -severity_rank(kv[0]))]
     return (
         f"Heuristic risk: {level} — "
         f"{len(edge_cases)} edge case(s): {', '.join(parts)}. "
