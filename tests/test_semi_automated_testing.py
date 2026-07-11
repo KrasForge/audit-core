@@ -361,6 +361,26 @@ class TestConfigureFuzzCampaigns:
         tools = [c.tool for c in result]
         assert "foundry" in tools
 
+    @patch("audit_core.phases.p5_dynamic_analysis.semi_automated_testing.which")
+    def test_echidna_config_emits_3_to_5_senders(self, mock_which, tmp_path):
+        # multi-user accounting bugs need several actors; docs want 3-5. (#1129)
+        mock_which.side_effect = lambda n: n == "echidna"
+        result = configure_fuzz_campaigns(
+            tmp_path, {}, [HandlerScaffold(contract="Vault")], output_dir=tmp_path,
+        )
+        ech = next(c for c in result if c.tool == "echidna")
+        assert 3 <= len(ech.config["sender"]) <= 5
+
+    @patch("audit_core.phases.p5_dynamic_analysis.semi_automated_testing.which")
+    def test_foundry_config_disables_fail_on_revert(self, mock_which, tmp_path):
+        # precondition reverts must not read as invariant breaks. (#1129)
+        mock_which.side_effect = lambda n: n == "forge"
+        result = configure_fuzz_campaigns(
+            tmp_path, {}, [HandlerScaffold(contract="Vault")], output_dir=tmp_path,
+        )
+        foundry = next(c for c in result if c.tool == "foundry")
+        assert foundry.config["fail_on_revert"] is False
+
 
 # ── Adversarial mock generation ─────────────────────────────────────────
 
