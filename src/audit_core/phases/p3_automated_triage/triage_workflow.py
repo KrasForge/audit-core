@@ -143,39 +143,47 @@ def _severity_rank(severity: str) -> int:
 
 # ── root-cause correlation grouping ────────────────────────────────────────
 
+#: Line window for correlating findings within a file (doc Step 3 lineBucket).
+_LINE_BUCKET = 50
+
+
 def assign_correlation_groups(
     confirmed: list[ConfirmedLead],
     suspicious: list[SuspiciousItem],
 ) -> None:
-    """Assign ``correlationGroup`` to findings that share (file, DASP category).
+    """Assign ``correlationGroup`` to findings sharing
+    ``(normalizedFile, lineBucket, dasp10Category)`` that at least two
+    *independent* tools corroborate.
 
-    Findings in the same file with the same vulnerability category are
-    likely related to the same root cause (e.g. Slither ``reentrancy-eth``
-    and ``reentrancy-no-eth`` on ``Vault.sol``).  The group ID is
-    ``<file>:<DASP-category>``, allowing downstream phases to collapse
-    correlated findings.
+    Grouping only on ``(file, category)`` merged unrelated findings far apart in
+    one file (an L50 and an L900 reentrancy), and counting raw occurrences let two
+    hits from the *same* tool look like independent corroboration. The key now
+    carries a line bucket and a group forms only when ≥2 distinct tools agree.
+    The group ID is ``<file>:<lineBucket>:<DASP-category>``. (#1051)
 
     Mutates the input lists in-place.
     """
-    from collections import Counter
+    from collections import defaultdict
 
-    pair_counter: Counter[str] = Counter()
-    # Confirmed leads and suspicious items share the (file, category,
-    # correlationGroup) fields used below; type the merged view as their union.
     all_items: list[ConfirmedLead | SuspiciousItem] = [*confirmed, *suspicious]
-    # Count occurrences per (file, category)
-    for item in all_items:
-        cat = item.category
-        f = item.file
-        if cat and f and cat != "DASP-10: Unknown":
-            pair_counter[f"{f}:{cat}"] += 1
 
-    # Only assign groups where 2+ findings share the same (file, category)
-    multi_groups = {k for k, v in pair_counter.items() if v >= 2}
+    def _key(item: ConfirmedLead | SuspiciousItem) -> str | None:
+        if item.category and item.file and item.category != "DASP-10: Unknown":
+            return f"{item.file}:{item.line // _LINE_BUCKET}:{item.category}"
+        return None
+
+    # (file, lineBucket, category) → the distinct tools that reported it.
+    group_tools: dict[str, set[str]] = defaultdict(set)
+    for item in all_items:
+        key = _key(item)
+        if key is not None and item.tool:
+            group_tools[key].add(item.tool)
+
+    multi_groups = {k for k, tools in group_tools.items() if len(tools) >= 2}
 
     for item in all_items:
-        key = f"{item.file}:{item.category}"
-        if key in multi_groups:
+        key = _key(item)
+        if key is not None and key in multi_groups:
             item.correlationGroup = key
 
 
@@ -201,14 +209,19 @@ def sort_findings(findings: list[dict]) -> list[dict]:
 # ── deduplication ──────────────────────────────────────────────────────────
 
 def deduplicate_findings(findings: list[dict]) -> list[dict]:
-    """Deduplicate findings by (detector, file, line).
+    """Deduplicate findings by (file, line, DASP-10 category).
 
-    When multiple tools report the same root cause, keep the one
-    with the highest severity.
+    One root cause reported by several tools/detectors — Slither ``reentrancy-eth``
+    and Aderyn ``reentrancy`` at the same line — collapses to a single finding
+    (the highest-severity one) rather than surviving as cross-tool duplicates that
+    inflate counts. Findings with no DASP-10 category keep their detector in the
+    key so unrelated informational findings at the same line are not merged. (#1053)
     """
-    seen: dict[tuple[str, str, int], dict] = {}
+    seen: dict[tuple[str, int, str], dict] = {}
     for f in findings:
-        key = (f.get("detector", ""), f.get("file", ""), f.get("line", 0))
+        dasp = classify_dasp10(f.get("detector", ""))
+        category = dasp if dasp != "DASP-10: Unknown" else f.get("detector", "")
+        key = (f.get("file", ""), f.get("line", 0), category)
         if key in seen:
             existing = seen[key]
             if _severity_rank(f.get("severity", "")) < _severity_rank(
@@ -288,10 +301,14 @@ def _matches_risk_cluster(finding: dict, risk_clusters: list[dict]) -> str:
 
     for rc in risk_clusters:
         name = rc.get("name", "")
+        # A blank-named cluster must not match anything — otherwise a substring
+        # or term match would promote every finding to confirmedLeads. (#1054)
+        if not name:
+            continue
         # RiskCluster has no ``keywords`` field; match against the real
         # fields (name, description text, and the risks / relatedBoundaries
         # lists).
-        if name and name.lower() in combined:
+        if name.lower() in combined:
             return name
         terms: list[str] = []
         if rc.get("description"):
@@ -658,6 +675,7 @@ def run_triage_workflow(
                 matchesRiskCluster=cluster,
                 reason="; ".join(reason_parts),
                 category=dasp_category,
+                tool=f.get("tool", ""),
             ))
         elif sev_rank <= 1:
             # High/Medium without cluster match — suspicious
@@ -670,6 +688,7 @@ def run_triage_workflow(
                 line=f.get("line", 0),
                 reason=reason,
                 category=dasp_category,
+                tool=f.get("tool", ""),
             ))
         elif fp_reason:
             dismissed.append(DismissedItem(
@@ -696,6 +715,7 @@ def run_triage_workflow(
                 line=f.get("line", 0),
                 reason=reason,
                 category=dasp_category,
+                tool=f.get("tool", ""),
             ))
 
         # Track extra review targets — files not on existing review queue
