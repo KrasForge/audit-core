@@ -22,6 +22,7 @@ from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
     _parse_panoramix_output,
     _selectors_from_bytecode,
     _sstore_slots_from_bytecode,
+    _worst_case_gas_path,
     run_bytecode_evm_analysis,
     run_bytecode_upgrade_diff,
     run_dispatcher_topology_analysis,
@@ -738,6 +739,35 @@ class TestExtractDispatcherSelectors:
         sels = [e["selector"] for e in result]
         assert len(sels) == len(set(sels))
 
+    def test_push4_without_eq_not_a_selector(self):
+        # #1040: a bare PUSH4 (ERC-165 interface ID / magic constant) with no EQ
+        # is not a dispatcher selector.
+        sel = bytes.fromhex("01ffc9a7")
+        # PUSH4 sel PUSH2 0x0010 JUMPI  (no EQ between them)
+        bc = bytes([0x63]) + sel + bytes([0x61, 0x00, 0x10, 0x57]) + bytes([0x00] * 12)
+        result = _extract_dispatcher_selectors(_disassemble_opcodes(bc.hex()), bc)
+        assert [e["selector"] for e in result] == []
+
+    def test_payability_from_target_guard(self):
+        # #1037: a CALLVALUE/ISZERO guard at the branch target = non-payable.
+        sel = bytes.fromhex("a9059cbb")
+        core = bytes([0x63]) + sel + bytes([0x14, 0x61, 0x00, 0x0c, 0x57])  # → dest 0x0c
+        body = bytes([0x00, 0x00]) + bytes([0x5b, 0x34, 0x15, 0x60, 0x00, 0x80, 0xfd])
+        bc = core + body
+        result = _extract_dispatcher_selectors(_disassemble_opcodes(bc.hex()), bc)
+        entry = next(e for e in result if e["selector"] == "a9059cbb")
+        assert entry["payable"] is False
+
+    def test_payable_when_no_target_guard(self):
+        # #1037: no CALLVALUE guard at the target → payable.
+        sel = bytes.fromhex("a9059cbb")
+        core = bytes([0x63]) + sel + bytes([0x14, 0x61, 0x00, 0x0c, 0x57])
+        body = bytes([0x00, 0x00]) + bytes([0x5b, 0x60, 0x00, 0x35, 0x00])
+        bc = core + body
+        result = _extract_dispatcher_selectors(_disassemble_opcodes(bc.hex()), bc)
+        entry = next(e for e in result if e["selector"] == "a9059cbb")
+        assert entry["payable"] is True
+
 
 class TestRunDispatcherTopologyAnalysis:
     def _bc(self, selector_hex: str = "a9059cbb") -> list[dict]:
@@ -1138,3 +1168,20 @@ class TestScoreGasCliffFunctions:
         named = next(r for r in results if r["selector"] == "a9059cbb")
         assert named["worstCaseGas"] == 120000
         assert named["inReviewQueue"] is True
+
+
+class TestWorstCaseGasPath:
+    def test_loop_counted_once_not_blown_up(self):
+        # #1041: a back-edge (loop) is counted once, not re-traversed to the
+        # depth limit.  JUMPDEST PUSH1 0 JUMP  (jumps back to itself).
+        bc = bytes([0x5b, 0x60, 0x00, 0x56])
+        gas = _worst_case_gas_path(bc, 0, {0})
+        # One iteration ≈ JUMPDEST(1) + PUSH1(3) + JUMP(8); without the back-edge
+        # cut it would accumulate loop*depth gas.
+        assert gas < 100
+
+    def test_linear_path_accumulates(self):
+        # A straight-line block still accumulates opcode gas.
+        # PUSH1 0 PUSH1 0 ADD STOP
+        bc = bytes([0x60, 0x00, 0x60, 0x00, 0x01, 0x00])
+        assert _worst_case_gas_path(bc, 0, set()) > 0
