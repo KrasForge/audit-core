@@ -455,6 +455,46 @@ def test_aggregate_coverage_gaps_all_sources() -> None:
     assert len(gaps.unguardedStateWriters) == 1
 
 
+def test_aggregate_coverage_gaps_untested_clusters_cross_referenced() -> None:
+    """#1103: the raw-triage fallback lists ONLY clusters with no finding.
+
+    Previously every threat-model risk cluster was dumped into
+    untestedRiskClusters. A cluster a confirmed lead cross-references via
+    matchesRiskCluster must not be reported as untested; a cluster with no
+    matching finding must be.
+    """
+    gaps = aggregate_coverage_gaps(
+        triage={
+            "confirmedLeads": [
+                {"detector": "custom-oracle-detector",
+                 "matchesRiskCluster": "oracle-manipulation"},
+            ],
+            "suspicious": [],
+        },
+        threat_model={"riskClusters": [
+            {"name": "oracle-manipulation"},
+            {"name": "reentrancy"},
+        ]},
+    )
+    assert "oracle-manipulation" not in gaps.untestedRiskClusters  # covered
+    assert "reentrancy" in gaps.untestedRiskClusters               # uncovered
+    assert gaps.untestedRiskClusters == ["reentrancy"]
+
+
+def test_aggregate_coverage_gaps_untested_cluster_covered_by_suspicious() -> None:
+    """#1103: a suspicious finding whose DASP category matches a cluster keeps
+    that cluster out of untestedRiskClusters (suspicious findings count too)."""
+    gaps = aggregate_coverage_gaps(
+        triage={"suspicious": [{"detector": "d", "category": "reentrancy"}]},
+        threat_model={"riskClusters": [
+            {"name": "reentrancy in withdraw"},
+            {"name": "price oracle"},
+        ]},
+    )
+    assert "reentrancy in withdraw" not in gaps.untestedRiskClusters  # covered
+    assert "price oracle" in gaps.untestedRiskClusters               # uncovered
+
+
 def test_aggregate_coverage_gaps_uses_detector_not_detectorId() -> None:
     """Gap 6: uses 'detector' field, not 'detectorId'."""
     gaps = aggregate_coverage_gaps(
