@@ -20,6 +20,7 @@ from audit_core.phases.p2_threat_modeling.threat_tooling import (
     _find_rs_source_root,
     _find_source_root,
     _iter_leaves,
+    _weakest_actor,
     build_attack_trees,
     derive_threat_hypotheses,
     generate_hypotheses_llm,
@@ -1040,6 +1041,77 @@ class TestDeriveThreatHypotheses:
         ]
         hyps = derive_threat_hypotheses(trees)
         assert sum(1 for h in hyps if h.hypothesis == "same goal") == 1
+
+
+class TestHypothesisActorProfitabilityTagging:
+    """#999 — leaves→hypotheses are tagged with the weakest sufficient actor and
+    a profitability verdict, and feasibility is re-scored under flash-loan
+    capital (2.1.6/2.1.7)."""
+
+    def test_every_leaf_hypothesis_tagged(self):
+        # Each derived hypothesis carries a weakest-actor tag and a profitability
+        # verdict — previously both were absent (hardcoded template feasibility).
+        trees = build_attack_trees({"category": "Vault"}, {})
+        hyps = derive_threat_hypotheses(trees)
+        leaf_hyps = [h for h in hyps if h.testStrategy != "invariant-test"]
+        assert leaf_hyps
+        assert all(h.weakestActor for h in leaf_hyps)
+        assert all(
+            h.profitability in {"profitable", "capital-gated", "griefing", "unknown"}
+            for h in leaf_hyps
+        )
+
+    def test_weakest_sufficient_actor_classification(self):
+        # A permissionless bug is reachable by the weakest actor (anonymous EOA);
+        # a governance path needs a proposer; a *missing* admin guard stays
+        # anonymous (anyone reaches it — the guard is absent).
+        assert _weakest_actor("First depositor inflation attack") == "anonymous-eoa"
+        assert _weakest_actor(
+            "Acquire quorum-worth of voting power to pass proposal"
+        ) == "governance-proposer"
+        assert _weakest_actor("Missing admin auth on setter") == "anonymous-eoa"
+        assert _weakest_actor("Owner-only sweep of treasury") == "privileged-insider"
+
+    def test_capital_barrier_leaf_reflagged_when_flash_loanable(self):
+        # A low-feasibility leaf whose barrier is capital is re-scored HIGHER when
+        # that capital is flash-loanable (atomic, no snapshot). The same leaf with
+        # a snapshot — capital must be held across blocks — is NOT re-scored.
+        trees = [AttackTree(id="gov", protocolType="governance", root=AttackTreeNode(
+            goal="root", type="OR", children=[
+                AttackTreeNode(
+                    goal="Acquire majority voting power to drain treasury (no snapshot)",
+                    type="LEAF", feasibility="low"),
+                AttackTreeNode(
+                    goal="Acquire majority voting power to drain treasury "
+                         "(balance snapshot on proposal)",
+                    type="LEAF", feasibility="low"),
+            ]))]
+        by_text = {h.hypothesis: h for h in derive_threat_hypotheses(trees)}
+
+        flash = by_text[
+            "Acquire majority voting power to drain treasury (no snapshot)"
+        ]
+        snapshotted = by_text[
+            "Acquire majority voting power to drain treasury "
+            "(balance snapshot on proposal)"
+        ]
+        # Re-flagged: capital-as-barrier collapses under a flash loan.
+        assert flash.feasibility == "medium"        # low → medium
+        assert flash.profitability == "profitable"
+        assert flash.weakestActor == "governance-proposer"
+        # Snapshot defeats the flash loan → feasibility stays low, capital-gated.
+        assert snapshotted.feasibility == "low"
+        assert snapshotted.profitability == "capital-gated"
+
+    def test_non_capital_leaf_feasibility_preserved(self):
+        # A leaf with no capital barrier keeps its authored feasibility verbatim.
+        trees = [AttackTree(id="t", protocolType="vault", root=AttackTreeNode(
+            goal="root", type="OR", children=[
+                AttackTreeNode(goal="Reentrancy in withdraw callback",
+                               type="LEAF", feasibility="high"),
+            ]))]
+        h = derive_threat_hypotheses(trees)[0]
+        assert h.feasibility == "high"
 
 
 class TestDerivedHypothesesWiring:

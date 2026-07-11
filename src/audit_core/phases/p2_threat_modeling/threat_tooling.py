@@ -1168,6 +1168,176 @@ def _leaf_test_strategy(goal: str) -> str:
     return "manual-review"
 
 
+# ── weakest-sufficient-actor + profitability tagging (docs 2.1.6 / 2.1.7) ────
+# Every attack-tree leaf is tagged with the *weakest* external actor able to
+# reach it (the weakest sufficient actor sets the severity floor — 2.1.7 §34)
+# and a profitability verdict (``profit = value − cost`` — 2.1.7 §110). The
+# leaf feasibility is then re-scored assuming flash-loanable capital, since
+# flash loans collapse the "capital required" column to ~fee-only for atomic
+# attacks (2.1.6 §173: "re-score any AND chain that assumed capital was a
+# barrier"). Deterministic keyword heuristics, mirroring _leaf_test_strategy.
+
+# Adversary classes (2.1.7 §34), matched strongest-signal-first. A goal that
+# needs a position/role/ordering/dependency-control escalates to that class;
+# everything else is reachable by the permissionless *anonymous EOA* — the
+# baseline and *weakest* (highest-severity) actor.
+_ACTOR_KEYWORDS: list[tuple[tuple[str, ...], str]] = [
+    (("governance", "proposal", "propose", "quorum", "voting power", "vote ",
+      "delegat"), "governance-proposer"),
+    (("sequencer", "validator", "censor", "reorg", "prevrandao",
+      "block.timestamp", "liveness", "withhold"), "colluding-sequencer/validator"),
+    (("sandwich", "front-run", "frontrun", "front run", "back-run", "backrun",
+      "mempool"), "mev-searcher"),
+    (("oracle", "price feed", "external dependency", "bridge endpoint",
+      "decimal mismatch"), "malicious-dependency"),
+    # Needs a *position* + timing (2.1.7 class 2). First-deposit / donation /
+    # price-skew stay ANONYMOUS (2.1.7 §44) — only position-timing escalates.
+    (("liquidity provider", "jit", "epoch", "fee accrual", "loss socializ",
+      "exit-before-loss", "exit before loss"), "malicious-lp"),
+]
+# Insider-only signals: an admin/owner/keeper role is *required*, so the weakest
+# sufficient actor is a privileged insider — NOT the permissionless baseline.
+# A "missing"/"unchecked" guard means anyone reaches it, so it stays anonymous.
+_INSIDER_KEYWORDS: tuple[str, ...] = (
+    "onlyowner", "only owner", "owner-only", "admin", "privileg", "keeper",
+    "operator role", "require_auth", "governance role",
+)
+_MISSING_GUARD_KEYWORDS: tuple[str, ...] = (
+    "missing", "no ", "unchecked", "without", "absent", "uninitialized",
+    "un-initialized", "bypass",
+)
+_WEAKEST_ACTOR_DEFAULT = "anonymous-eoa"
+
+
+def _weakest_actor(goal: str) -> str:
+    """Weakest external actor class (2.1.7) that can reach *goal*.
+
+    Permissionless goals default to the anonymous EOA (the baseline threat and
+    the weakest/highest-severity actor); goals that genuinely require a
+    position, role, adversarial ordering, or dependency-control escalate.
+    """
+    low = goal.lower()
+    for keywords, actor in _ACTOR_KEYWORDS:
+        if any(k in low for k in keywords):
+            return actor
+    if any(k in low for k in _INSIDER_KEYWORDS) and not any(
+        n in low for n in _MISSING_GUARD_KEYWORDS
+    ):
+        return "privileged-insider"
+    return _WEAKEST_ACTOR_DEFAULT
+
+
+# Value-extraction vs griefing signals (2.1.7 §Economic modeling). A griefing
+# goal moves no protocol value to the attacker, so profit ≤ 0 for a rational
+# adversary even when the path is feasible.
+_VALUE_KEYWORDS: tuple[str, ...] = (
+    "drain", "steal", "seize", "mint", "inflation", "inflate", "over-borrow",
+    "over borrow", "borrow-without", "borrow without", "double-spend",
+    "double spend", "manipulat", "sandwich", "skew", "liquidat", "extract",
+    "profit", "treasury", "fee", "skim", "arbitrage", "front-run", "frontrun",
+    "back-run", "backrun", "rug", "underflow", "overflow", "donat",
+)
+_GRIEFING_KEYWORDS: tuple[str, ...] = (
+    "dos", "denial of service", "grief", "freeze", "stuck", "brick", "stall",
+    "censor", "cancel without", "revert",
+)
+
+# Capital-as-barrier: the leaf's feasibility assumes the attacker must front
+# significant capital (2.1.6 §168 "Large, must be locked").
+_CAPITAL_BARRIER_KEYWORDS: tuple[str, ...] = (
+    "capital", "large", "majority", "quorum", "voting power", "acquire",
+    "supply", "liquidity", "position size", "collateral", "stake", "borrow",
+    "reserve", "tvl", "whale", "utilization",
+)
+# Capital held *across blocks* cannot be flash-borrowed — a snapshot / checkpoint
+# / time-weight / lock forces the attacker to hold it, defeating atomic rental
+# (2.1.6 §173, 2.1.7 §114). A "no snapshot"/"missing checkpoint" note re-opens it.
+_CROSS_BLOCK_LOCK_KEYWORDS: tuple[str, ...] = (
+    "snapshot", "checkpoint", "twap", "time-weight", "time weighted",
+    "multi-block", "multi block", "cross-block", "cross block", "vote-escrow",
+    "vote escrow", "staleness", "multiple blocks", "multiple epochs",
+)
+_NO_LOCK_KEYWORDS: tuple[str, ...] = (
+    "no snapshot", "no checkpoint", "missing snapshot", "without snapshot",
+    "missing checkpoint", "no lock",
+)
+
+
+def _capital_is_flash_loanable(goal_low: str) -> bool:
+    """Whether a capital barrier in *goal_low* can be met with a flash loan.
+
+    Flash loans are atomic, so they only substitute for capital in a single-tx
+    attack. A snapshot / checkpoint / time-weighted / locked requirement forces
+    the attacker to hold capital across blocks and defeats the flash loan —
+    unless the goal notes that guard is absent (e.g. "no snapshot"). Absent any
+    cross-block lock, atomic capital is flash-loanable by default (2.1.7 §114
+    "Always re-evaluate assuming a flash loan").
+    """
+    if any(k in goal_low for k in _NO_LOCK_KEYWORDS):
+        return True
+    if any(k in goal_low for k in _CROSS_BLOCK_LOCK_KEYWORDS):
+        return False
+    return True
+
+
+def _bump_feasibility(feasibility: str) -> str:
+    """Raise *feasibility* one rank (low→medium→high); unknown/high unchanged."""
+    rank = _FEASIBILITY_RANK.get(feasibility)
+    if rank is None:
+        return feasibility
+    return _FEASIBILITY_ORDER[min(rank + 1, len(_FEASIBILITY_ORDER) - 1)]
+
+
+def _leaf_profitability(
+    goal: str, *, capital_barrier: bool, flash_loanable: bool
+) -> str:
+    """Profitability verdict for a leaf (2.1.7: ``profit = value − cost``).
+
+    * ``profitable`` — extracts value at ~fee/gas cost (flash-loanable capital
+      counts as ~zero cost).
+    * ``capital-gated`` — extracts value but needs capital that a flash loan
+      cannot supply (held across blocks); profitable only for a capital-rich
+      actor.
+    * ``griefing`` — no direct value extraction; profit ≤ 0 for a rational
+      attacker.
+    * ``unknown`` — no clear value or griefing signal.
+    """
+    low = goal.lower()
+    if any(k in low for k in _VALUE_KEYWORDS):
+        if capital_barrier and not flash_loanable:
+            return "capital-gated"
+        return "profitable"
+    if any(k in low for k in _GRIEFING_KEYWORDS):
+        return "griefing"
+    return "unknown"
+
+
+def _tag_leaf_hypothesis(leaf: AttackTreeNode) -> tuple[str, str, str]:
+    """Tag a leaf with (weakestActor, profitability, feasibility).
+
+    Feasibility starts from the leaf's authored/rolled-up score and is re-scored
+    upward when a capital-as-barrier leaf's capital is flash-loanable — the
+    failure mode in #999: a low-feasibility leaf that assumed capital was the
+    barrier is re-flagged when that capital can be flash-borrowed atomically.
+    """
+    goal_low = leaf.goal.lower()
+    capital_barrier = any(k in goal_low for k in _CAPITAL_BARRIER_KEYWORDS)
+    flash_loanable = capital_barrier and _capital_is_flash_loanable(goal_low)
+
+    feasibility = leaf.feasibility
+    if flash_loanable and feasibility in _FEASIBILITY_RANK and feasibility != "high":
+        # Capital column collapses to ~fee-only → the path is more feasible.
+        feasibility = _bump_feasibility(feasibility)
+
+    return (
+        _weakest_actor(leaf.goal),
+        _leaf_profitability(
+            leaf.goal, capital_barrier=capital_barrier, flash_loanable=flash_loanable
+        ),
+        feasibility,
+    )
+
+
 def _iter_leaves(node: AttackTreeNode):
     """Yield every leaf (childless) node under *node*."""
     if not node.children:
@@ -1184,7 +1354,9 @@ def derive_threat_hypotheses(trees: list[AttackTree]) -> list[Hypothesis]:
     Implements the derivation documented in *2.1.6 attack-tree construction*:
 
     * every **unmitigated** leaf becomes a hypothesis to investigate, tagged
-      with the tree's protocol type and a mapped test strategy;
+      with the tree's protocol type, a mapped test strategy, the **weakest
+      sufficient actor** able to reach it, and a **profitability verdict** — and
+      its feasibility is re-scored assuming flash-loanable capital (2.1.6/2.1.7);
     * a defense that mitigates **≥ 2** leaves is promoted to an
       ``invariant-test`` hypothesis — the property whose failure would reopen
       all the paths it currently closes.
@@ -1206,10 +1378,14 @@ def derive_threat_hypotheses(trees: list[AttackTree]) -> list[Hypothesis]:
             if key in seen:
                 continue
             seen.add(key)
+            weakest_actor, profitability, feasibility = _tag_leaf_hypothesis(leaf)
             hypotheses.append(Hypothesis(
                 hypothesis=leaf.goal,
                 riskCluster=cluster,
                 testStrategy=_leaf_test_strategy(leaf.goal),
+                weakestActor=weakest_actor,
+                profitability=profitability,
+                feasibility=feasibility,
             ))
 
     # Shared defense → invariant. Sorted for determinism.

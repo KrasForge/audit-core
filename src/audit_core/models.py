@@ -1748,6 +1748,15 @@ class Hypothesis:
     hypothesis: str = ""
     riskCluster: str = ""
     testStrategy: str = ""
+    # 2.1.6/2.1.7: an attack-tree leaf is tagged with the *weakest* external
+    # actor able to reach it (the weakest sufficient actor sets the severity
+    # floor) and a profitability verdict (profit = value − cost). ``feasibility``
+    # carries the leaf's score after it is re-evaluated assuming flash-loanable
+    # capital — flash loans collapse the "capital required" column to ~fee-only
+    # for atomic attacks. Empty for hypotheses not derived from a tree leaf.
+    weakestActor: str = ""
+    profitability: str = ""
+    feasibility: str = ""
 
 
 @dataclass
