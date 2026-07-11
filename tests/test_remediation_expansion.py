@@ -22,8 +22,9 @@ def _write(path: Path, content: str) -> None:
     path.write_text(content)
 
 
-def _result(returncode: int, stdout: str = "") -> object:
-    return type("R", (), {"returncode": returncode, "stdout": stdout})()
+def _result(returncode: int, stdout: str = "", stderr: str = "") -> object:
+    return type("R", (), {"returncode": returncode, "stdout": stdout,
+                          "stderr": stderr})()
 
 
 # ── #708 reexecute_poc ───────────────────────────────────────────────────
@@ -49,6 +50,44 @@ def test_reexecute_poc_exploit_neutralised() -> None:
     ), patch(
         "audit_core.phases.p9_remediation.automated_remediation.run",
         return_value=_result(1),
+    ):
+        assert reexecute_poc(Path("/tmp"), poc) == "exploit-neutralised"
+
+
+def test_reexecute_poc_compile_error_is_not_runnable() -> None:
+    # A non-zero exit from a post-fix compile break must NOT read as neutralised.
+    poc = {"command": "forge test --match-test testExploit"}
+    with patch(
+        "audit_core.phases.p9_remediation.automated_remediation.which",
+        return_value=True,
+    ), patch(
+        "audit_core.phases.p9_remediation.automated_remediation.run",
+        return_value=_result(1, stderr="Error: Compiler error: expected ';'"),
+    ):
+        assert reexecute_poc(Path("/tmp"), poc) == "not-runnable"
+
+
+def test_reexecute_poc_missing_test_is_not_runnable() -> None:
+    poc = {"command": "forge test --match-test testExploit"}
+    with patch(
+        "audit_core.phases.p9_remediation.automated_remediation.which",
+        return_value=True,
+    ), patch(
+        "audit_core.phases.p9_remediation.automated_remediation.run",
+        return_value=_result(1, stdout="No tests match the provided pattern"),
+    ):
+        assert reexecute_poc(Path("/tmp"), poc) == "not-runnable"
+
+
+def test_reexecute_poc_genuine_revert_still_neutralised() -> None:
+    # A real assertion/revert (test ran, failed) is still neutralised.
+    poc = {"command": "forge test --match-test testExploit"}
+    with patch(
+        "audit_core.phases.p9_remediation.automated_remediation.which",
+        return_value=True,
+    ), patch(
+        "audit_core.phases.p9_remediation.automated_remediation.run",
+        return_value=_result(1, stdout="[FAIL: revert: reentrancy guard] testExploit"),
     ):
         assert reexecute_poc(Path("/tmp"), poc) == "exploit-neutralised"
 
