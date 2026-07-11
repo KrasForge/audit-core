@@ -41,6 +41,7 @@ class CorpusPattern:
     pattern: str = ""
     preconditions: tuple[str, ...] = field(default_factory=tuple)
     example: str = ""
+    requires_fingerprint: bool = False
 
     def to_dict(self) -> dict:
         return {
@@ -86,6 +87,7 @@ def _parse(entry: dict) -> CorpusPattern:
         pattern=entry.get("pattern", ""),
         preconditions=tuple(entry.get("preconditions", []) or []),
         example=entry.get("example", ""),
+        requires_fingerprint=bool(entry.get("requiresFingerprint", False)),
     )
 
 
@@ -212,11 +214,19 @@ def match_corpus(
     ERC, or unusual-pattern axis) or when its smell greps to a concrete site, so
     a known fingerprint pulls in the expected patterns while unrelated ones stay
     out. Each match carries the sites its smell localised to.
+
+    Patterns flagged ``requiresFingerprint`` (the generic weird-ERC20 token
+    smells such as ``balanceOf(`` / ``transfer(``, which grep-hit nearly every
+    ERC20-touching contract) are never selected on a smell hit alone — they need
+    fingerprint relevance too, so they no longer emit on every unrelated run
+    (#988). They still select, with sites, for genuinely token-relevant runs.
     """
     axes = _fingerprint_axes(fingerprint)
     matches: list[CorpusMatch] = []
     for pattern in load_corpus():
         relevant = _is_relevant(pattern, axes)
+        if pattern.requires_fingerprint and not relevant:
+            continue
         sites = _grep_smell(pattern.smell, sources)
         if not relevant and not sites:
             continue
