@@ -143,15 +143,18 @@ SAMPLE_SCOPE_IMMUNEFI = {"platform": "immunefi"}
 SAMPLE_SCOPE_PRIVATE = {"platform": "private"}
 SAMPLE_SCOPE_UNKNOWN = {"platform": ""}
 
+# TriagedFinding.conditions is a str (not a list). These ids double as the
+# report assignedId so direct calls (no id_map) resolve via the aid fallback;
+# the id_map path is covered explicitly in TestPrepareDisputeMaterial.
 SAMPLE_TRIAGED_FINDINGS = {
     "findings": [
-        {"id": "H-01", "designVsImpl": "implementation", "conditions": []},
-        {"id": "M-01", "designVsImpl": "", "conditions": ["oracle liveness"]},
-        {"id": "L-02", "designVsImpl": "", "conditions": []},
-        {"id": "H-02", "designVsImpl": "design", "conditions": ["admin trust"]},
-        {"id": "M-02", "designVsImpl": "implementation", "conditions": ["oracle down"]},
-        {"id": "M-03", "designVsImpl": "", "conditions": []},
-        {"id": "H-03", "designVsImpl": "implementation", "conditions": []},
+        {"id": "H-01", "designVsImpl": "implementation", "conditions": ""},
+        {"id": "M-01", "designVsImpl": "", "conditions": "oracle liveness"},
+        {"id": "L-02", "designVsImpl": "", "conditions": ""},
+        {"id": "H-02", "designVsImpl": "design", "conditions": "admin trust"},
+        {"id": "M-02", "designVsImpl": "implementation", "conditions": "oracle down"},
+        {"id": "M-03", "designVsImpl": "", "conditions": ""},
+        {"id": "H-03", "designVsImpl": "implementation", "conditions": ""},
     ],
 }
 
@@ -203,6 +206,20 @@ class TestCheckHardening:
         flags = check_hardening([f])
         cats = [fl.category for fl in flags]
         assert "missing-code-link" in cats
+
+    def test_placeholder_poc_flagged(self):
+        # Doc 8B.1: a PoC that is only "see attached"/"see test" counts as missing.
+        for placeholder in ("see attached", "See Test.", "TBD"):
+            f = {**COMPLETE_FINDING, "poc": placeholder}
+            cats = [fl.category for fl in check_hardening([f])]
+            assert "missing-poc" in cats, placeholder
+
+    def test_vague_root_cause_nine_words(self):
+        # Doc 8B.1 threshold is <10 words; a weak 9-word root cause is vague.
+        f = {**COMPLETE_FINDING,
+             "rootCause": "there is an issue in the fee math here"}  # 9 words, "issue"
+        cats = [fl.category for fl in check_hardening([f])]
+        assert "vague-root-cause" in cats
 
     def test_weak_code_link(self):
         f = {**COMPLETE_FINDING, "affectedCode": "Vault"}
@@ -347,6 +364,20 @@ class TestDetectPackagingMistakes:
         mistakes = {w.mistake for w in warnings}
         assert "dangerous-recommendation" in mistakes
 
+    def test_unexplained_fix_flagged(self):
+        # Doc 8B.3: "add nonReentrant" without explaining why → dangerous.
+        f = {**COMPLETE_FINDING, "recommendation": "Add nonReentrant to withdraw()"}
+        mistakes = {w.mistake for w in detect_packaging_mistakes([f])}
+        assert "dangerous-recommendation" in mistakes
+
+    def test_explained_fix_not_flagged(self):
+        # Same fix, but with rationale → not flagged.
+        f = {**COMPLETE_FINDING,
+             "recommendation": "Add nonReentrant to withdraw() to prevent the "
+                               "reentrant callback from re-entering before state is settled"}
+        mistakes = {w.mistake for w in detect_packaging_mistakes([f])}
+        assert "dangerous-recommendation" not in mistakes
+
     def test_missing_code_links(self):
         f = {**COMPLETE_FINDING, "affectedCode": ""}
         warnings = detect_packaging_mistakes([f])
@@ -476,10 +507,62 @@ class TestPrepareDisputeMaterial:
 
     def test_design_vs_impl_triggers_design_pattern(self):
         f = {**COMPLETE_FINDING, "assignedId": "H-02"}
-        triaged = {"findings": [{"id": "H-02", "designVsImpl": "design", "conditions": []}]}
+        triaged = {"findings": [{"id": "H-02", "designVsImpl": "design", "conditions": ""}]}
         results = prepare_dispute_material([f], triaged)
         h02 = results[0]
         assert any("design" in c.lower() or "intended" in c.lower() for c in h02.likelyCounterarguments)
+
+    def test_triaged_cross_ref_resolved_via_id_map(self):
+        # #1201: PreFilledFinding carries assignedId (H-07); the triaged finding
+        # is keyed by its own id (VF-001). Only the id_map bridges them.
+        f = {**COMPLETE_FINDING, "assignedId": "H-07",
+             "title": "Fee rounding", "rootCause": "truncation",
+             "attackScenario": "", "impact": ""}
+        triaged = {"findings": [{"id": "VF-001", "designVsImpl": "design",
+                                 "conditions": ""}]}
+        # Without the map the cross-ref is dead → no design pattern.
+        no_map = prepare_dispute_material([f], triaged)[0]
+        assert not any("intended" in c.lower() for c in no_map.likelyCounterarguments)
+        # With the map, designVsImpl="design" enriches and fires the pattern.
+        mapped = prepare_dispute_material(
+            [f], triaged, id_map={"H-07": "VF-001"})[0]
+        assert any("design" in c.lower() or "intended" in c.lower()
+                   for c in mapped.likelyCounterarguments)
+
+    def test_conditions_str_not_char_split(self):
+        # #1202: conditions is a str; it must not be char-split into "r e q …".
+        f = {**COMPLETE_FINDING, "assignedId": "M-05",
+             "title": "x", "rootCause": "", "attackScenario": "", "impact": ""}
+        triaged = {"findings": [{"id": "VF-9", "designVsImpl": "",
+                                 "conditions": "requires trusted admin privilege"}]}
+        res = prepare_dispute_material([f], triaged, id_map={"M-05": "VF-9"})[0]
+        # "admin" (whole word from conditions) should fire privileged-actor.
+        assert any("admin" in c.lower() or "trust" in c.lower()
+                   for c in res.likelyCounterarguments)
+
+    def test_threat_model_environment_assumptions_read(self):
+        # #1203: reads environmentAssumptions/.assumption, not assumptions/.text.
+        f = {**COMPLETE_FINDING, "assignedId": "H-08",
+             "title": "Admin privilege escalation on vault",
+             "rootCause": "owner can drain", "attackScenario": "", "impact": ""}
+        tm = {"environmentAssumptions": [
+            {"assumption": "the admin multisig is fully trusted"}]}
+        res = prepare_dispute_material([f], {"findings": []}, threat_model=tm)[0]
+        assert any("admin" in c.lower() or "trust" in c.lower()
+                   for c in res.likelyCounterarguments)
+
+    def test_global_threat_text_does_not_overfire(self):
+        # #1204: a threat boundary unrelated to a finding must not inject
+        # privileged-actor rebuttals into a pure rounding bug.
+        rounding = {"assignedId": "M-06",
+                    "title": "Rounding loss in fee split",
+                    "rootCause": "integer truncation dividing fees",
+                    "attackScenario": "repeated tiny deposits", "impact": "0.1% drift"}
+        tm = {"trustBoundaries": [
+            {"name": "Owner/Admin", "validation": "onlyOwner privileged actor"}]}
+        res = prepare_dispute_material([rounding], {"findings": []}, threat_model=tm)[0]
+        assert not any("privileged" in c.lower() or "admin" in c.lower()
+                       for c in res.likelyCounterarguments)
 
     def test_multiple_triggers(self):
         # Admin + Oracle combined
