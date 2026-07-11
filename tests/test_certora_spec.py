@@ -12,6 +12,7 @@ from audit_core.phases.p5_dynamic_analysis import certora_spec as cs
 from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     EntryPoint,
     Invariant,
+    extract_entry_points,
 )
 
 VAULT = """
@@ -86,6 +87,58 @@ class TestGenerateSpec:
         spec = cs.generate_cvl_spec(invs, "Vault")
         assert "invariant dup()" in spec
         assert "invariant dup_2()" in spec
+
+    def test_getter_return_type_is_inferred_not_hardcoded_uint256(self):
+        # #1136: getters were all declared `returns (uint256)`; real ABI types
+        # (address/bool) must now be emitted so the methods block is well-typed.
+        eps = [
+            EntryPoint("owner", (), "view", ("address",)),
+            EntryPoint("paused", (), "view", ("bool",)),
+        ]
+        spec = cs.generate_cvl_spec([], "Vault", eps)
+        assert "function owner() external returns (address) envfree" in spec
+        assert "function paused() external returns (bool) envfree" in spec
+        assert "returns (uint256)" not in spec
+
+    def test_arg_taking_getter_is_declared_envfree(self):
+        # #1136: arg-taking getters (e.g. convertToAssets(uint256)) were dropped
+        # from the methods block, so bare invariant calls were undeclared. They
+        # must be declared with their params + return type and marked envfree.
+        eps = [EntryPoint("convertToAssets", ("uint256",), "view", ("uint256",))]
+        spec = cs.generate_cvl_spec([], "Vault", eps)
+        assert (
+            "function convertToAssets(uint256) external returns (uint256) envfree"
+            in spec
+        )
+
+    def test_pure_getter_envfree_without_env_todo(self):
+        # A pure getter provably cannot read env, so it is envfree with no
+        # "reads env" caveat; a view getter carries the confirm TODO.
+        eps = [
+            EntryPoint("previewDeposit", ("uint256",), "pure", ("uint256",)),
+            EntryPoint("balanceOf", ("address",), "view", ("uint256",)),
+        ]
+        spec = cs.generate_cvl_spec([], "Vault", eps)
+        pure_line = next(
+            ln for ln in spec.splitlines() if "previewDeposit" in ln)
+        view_line = next(ln for ln in spec.splitlines() if "balanceOf" in ln)
+        assert "envfree;" in pure_line and "block/msg env" not in pure_line
+        assert "envfree;" in view_line and "block/msg env" in view_line
+
+    def test_return_types_flow_from_source_to_spec(self):
+        # extract_entry_points parses the `returns (...)` clause from source, so
+        # the spec's methods block reflects the contract's real getter types.
+        src = """
+        contract Vault {
+            function asset() external view returns (address) {}
+            function totalAssets() public view returns (uint256) {}
+        }
+        """
+        eps = extract_entry_points(src)
+        by_name = {ep.name: ep for ep in eps}
+        assert by_name["asset"].return_types == ("address",)
+        spec = cs.generate_cvl_spec([], "Vault", eps)
+        assert "function asset() external returns (address) envfree" in spec
 
 
 # ── conf generation ────────────────────────────────────────────────────

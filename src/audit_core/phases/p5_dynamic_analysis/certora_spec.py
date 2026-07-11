@@ -83,20 +83,44 @@ def _spec_block(inv: Invariant, seen: set[str]) -> list[str]:
     ]
 
 
+def _cvl_return_clause(ep: EntryPoint) -> str:
+    """Render a getter's ``returns (...)`` clause from its parsed ABI types.
+
+    Falls back to ``uint256`` only when the source carried no explicit returns
+    clause (so the declaration stays well-formed); an ``address``/``bool`` getter
+    is now declared with its real type instead of the old hardcoded ``uint256``.
+    """
+    types = ep.return_types or ("uint256",)
+    return f"returns ({', '.join(types)})"
+
+
 def _methods_block(entry_points: list[EntryPoint]) -> list[str]:
-    """Declare view/pure getters ``envfree`` so invariants can call them bare."""
-    getters = [
-        ep for ep in entry_points
-        if ep.mutability in ("view", "pure") and not ep.param_types
-    ]
+    """Declare view/pure getters so invariants can call them.
+
+    Zero-arg *and* arg-taking getters are declared with their real return
+    types. ``pure`` getters are provably env-independent and marked ``envfree``.
+    ``view`` getters are marked ``envfree`` too (invariant expressions call them
+    bare, which requires it) but flagged with a TODO since a view function may
+    read ``block.*``/``msg.*``; drop ``envfree`` there if it does.
+    """
+    getters = [ep for ep in entry_points if ep.mutability in ("view", "pure")]
     if not getters:
         return []
     lines = ["methods {"]
     for ep in getters:
-        lines.append(
-            f"    function {ep.name}() external returns (uint256) envfree;"
-            f"  // TODO: confirm return type"
+        params = ", ".join(ep.param_types)
+        decl = (
+            f"    function {ep.name}({params}) external "
+            f"{_cvl_return_clause(ep)} envfree;"
         )
+        notes = []
+        if not ep.return_types:
+            notes.append("confirm return type")
+        if ep.mutability == "view":
+            notes.append("drop envfree if it reads block/msg env")
+        if notes:
+            decl += "  // TODO: " + "; ".join(notes)
+        lines.append(decl)
     lines.append("}")
     return lines
 
@@ -110,8 +134,9 @@ def generate_cvl_spec(
 
     Each invariant carrying an expression becomes a CVL ``invariant`` block; the
     rest become clearly-marked ``rule`` stubs with ``// TODO`` fill-ins. A
-    ``methods`` block declares the contract's zero-arg view getters ``envfree``
-    so invariant expressions can call them directly.
+    ``methods`` block declares the contract's view/pure getters with their real
+    ABI return types (``envfree`` so invariant expressions can call them
+    directly), covering both zero-arg and arg-taking getters.
     """
     eps = entry_points or []
     lines = [
