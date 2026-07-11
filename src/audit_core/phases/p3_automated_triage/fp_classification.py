@@ -192,7 +192,10 @@ def classify_static_fp(
 ) -> str | None:
     """Match against static FP rules.  Returns dismissal reason or None."""
     det_lower = detector.lower()
-    combined = f"{detector} {reason} {file}".lower()
+    # Match detector + description only — NOT the file path. Including `file`
+    # dismissed a High reentrancy in src/PriceView.sol via the ("reentrancy",
+    # "view") rule (the path contains "view"). (#1017)
+    combined = f"{detector} {reason}".lower()
 
     rules = _SOROBAN_STATIC_FP_RULES if is_soroban else _STATIC_FP_RULES
     for det_pattern, ctx_pattern, fp_reason in rules:
@@ -215,7 +218,10 @@ def classify_context_fp(
     Returns dismissal reason or None.
     """
     det_lower = detector.lower()
-    combined = f"{detector} {reason} {file}".lower()
+    # Match detector + description only — NOT the file path. A file/name hit
+    # (an actor named "vault" on Vault.sol, or "Ownable" in a path) is not
+    # proof that the flagged function is guarded. (#1016)
+    combined = f"{detector} {reason}".lower()
 
     # ── access-control findings in a project without access control ────
     # If there's no auth model defined, access-control detectors
@@ -237,7 +243,7 @@ def classify_context_fp(
                 return f"Access control finding with Ownable guard — auth model is '{auth}'"
 
     # ── upgrade-related findings in non-upgradeable contracts ──────────
-    if not context.get("is_upgradeable"):
+    if context.get("upgradeModel") and not context.get("is_upgradeable"):
         if _is_upgrade_detector(det_lower):
             return "Upgrade-related finding in non-upgradeable contract"
 
@@ -252,7 +258,7 @@ def classify_context_fp(
                 )
 
     # ── initializer findings in non-upgradeable contracts ─────────────
-    if not context.get("is_upgradeable"):
+    if context.get("upgradeModel") and not context.get("is_upgradeable"):
         if "initializ" in det_lower:
             return "Initializer finding in non-upgradeable contract — constructor suffices"
 
