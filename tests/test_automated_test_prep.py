@@ -333,6 +333,35 @@ class TestGenerateErc4626Scaffold:
         code = generate_erc4626_scaffold("My-Vault.v2")
         assert "DiffPreviewVsExecution_My_Vault_v2" in code
 
+    def test_each_preview_test_asserts_a_rounding_direction(self):
+        """Regression for #1121: every generated differential preview test must
+        carry a real directional assertion, so no preview test is assertion-free.
+
+        ERC-4626 rounding: deposit/redeem round DOWN (actual >= preview →
+        ``assertGe``); mint/withdraw round UP (actual <= preview → ``assertLe``).
+        """
+        code = generate_erc4626_scaffold("Vault")
+        expected = {
+            "test_diff_previewDeposit": "assertGe",
+            "test_diff_previewMint": "assertLe",
+            "test_diff_previewRedeem": "assertGe",
+            "test_diff_previewWithdraw": "assertLe",
+        }
+        for fn, assertion in expected.items():
+            marker = f"function {fn}("
+            assert marker in code, f"{fn} missing from scaffold"
+            seg = code.split(marker, 1)[1]
+            nxt = seg.find("function test_diff_")
+            body = seg if nxt == -1 else seg[:nxt]
+            # Directional assertion is present and actually compares preview vs
+            # the executed result — never an empty / no-op assert.
+            assert assertion in body, f"{fn} must assert {assertion} (rounding direction)"
+            assert "preview" in body and "actual" in body, f"{fn} asserts nothing"
+        # The old previewMint no-op placeholder must be gone, and exact-equality
+        # (direction-less) asserts must no longer be emitted.
+        assert "If we get here without revert" not in code
+        assert "assertEq" not in code
+
 
 class TestRunDifferentialScaffolds:
     def test_erc4626(self, tmp_path):

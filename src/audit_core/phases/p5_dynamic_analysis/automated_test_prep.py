@@ -603,7 +603,7 @@ _ERC4626_SCAFFOLD = textwrap.dedent("""\
 
     interface IERC4626 {{
         function deposit(uint256 assets, address receiver) external returns (uint256 shares);
-        function mint(uint256 shares, address receiver) external returns (uint256 shares_out);
+        function mint(uint256 shares, address receiver) external returns (uint256 assets);
         function withdraw(uint256 assets, address receiver, address owner) external returns (uint256 shares);
         function redeem(uint256 shares, address receiver, address owner) external returns (uint256 assets);
         function previewDeposit(uint256 assets) external view returns (uint256);
@@ -627,31 +627,39 @@ _ERC4626_SCAFFOLD = textwrap.dedent("""\
             uint256 preview = vault.previewDeposit(assets);
             token.approve(address(vault), assets);
             uint256 actual = vault.deposit(assets, address(this));
-            assertEq(preview, actual, "previewDeposit divergence");
+            // ERC-4626 previewDeposit rounds DOWN: deposit must mint no fewer
+            // shares than previewed, so actual >= preview.
+            assertGe(actual, preview, "previewDeposit must round down (actual >= preview)");
         }}
 
         function test_diff_previewMint(uint256 shares) public {{
             shares = bound(shares, 1, 1e24);
             uint256 preview = vault.previewMint(shares);
             token.approve(address(vault), preview);
-            // previewMint returns assets needed, mint returns shares minted
-            vault.mint(shares, address(this));
-            // If we get here without revert, previewMint was sufficient
+            // previewMint returns the assets needed; mint returns assets pulled.
+            uint256 actual = vault.mint(shares, address(this));
+            // ERC-4626 previewMint rounds UP: mint must consume no more assets
+            // than previewed, so actual <= preview.
+            assertLe(actual, preview, "previewMint must round up (actual <= preview)");
         }}
 
         function test_diff_previewRedeem(uint256 shares) public {{
             shares = bound(shares, 1, vault.balanceOf(address(this)));
             uint256 preview = vault.previewRedeem(shares);
             uint256 actual = vault.redeem(shares, address(this), address(this));
-            assertEq(preview, actual, "previewRedeem divergence");
+            // ERC-4626 previewRedeem rounds DOWN: redeem must return no fewer
+            // assets than previewed, so actual >= preview.
+            assertGe(actual, preview, "previewRedeem must round down (actual >= preview)");
         }}
 
         function test_diff_previewWithdraw(uint256 assets) public {{
             assets = bound(assets, 1, 1e24);
             uint256 preview = vault.previewWithdraw(assets);
-            // previewWithdraw returns shares needed
+            // previewWithdraw returns the shares needed; withdraw returns shares burned.
             uint256 actual = vault.withdraw(assets, address(this), address(this));
-            assertEq(preview, actual, "previewWithdraw divergence");
+            // ERC-4626 previewWithdraw rounds UP: withdraw must burn no more
+            // shares than previewed, so actual <= preview.
+            assertLe(actual, preview, "previewWithdraw must round up (actual <= preview)");
         }}
     }}
 """)
