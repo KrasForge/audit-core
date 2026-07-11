@@ -97,6 +97,14 @@ class TestClassifyStaticFP:
         assert r is not None
         assert "view" in r.lower()
 
+    def test_static_fp_ignores_file_path(self):
+        # #1017: a reentrancy finding in PriceView.sol must not be dismissed by
+        # the ("reentrancy","view") rule via the file path — detector+reason only.
+        r = classify_static_fp(
+            "reentrancy-eth", "src/PriceView.sol", "reentrancy in withdraw",
+        )
+        assert r is None
+
     def test_reentrancy_guard(self):
         r = classify_static_fp("reentrancy-eth", "src/V.sol", "has nonReentrant")
         assert r is not None
@@ -191,11 +199,31 @@ class TestClassifyContextFP:
         r = classify_context_fp("low-level-call", "src/V.sol", "unknown call target", ctx)
         assert r is None  # No "trusted" or "internal" in context
 
-    def test_initializer_not_upgradeable(self):
+    def test_initializer_unknown_upgrade_model_not_dismissed(self):
+        # #1018: an empty (unknown) upgradeModel must NOT count as
+        # non-upgradeable — a genuine unprotected-initializer on an
+        # un-fingerprinted proxy must not be dismissed.
         ctx = extract_context({"upgradeModel": ""}, {})
+        r = classify_context_fp("initializer-missing", "src/V.sol", "no initializer", ctx)
+        assert r is None
+
+    def test_initializer_known_non_upgradeable_dismissed(self):
+        ctx = extract_context({"upgradeModel": "none"}, {})
         r = classify_context_fp("initializer-missing", "src/V.sol", "no initializer", ctx)
         assert r is not None
         assert "non-upgradeable" in r
+
+    def test_context_fp_ignores_file_path(self):
+        # #1016: a missing-auth finding must not be dismissed just because an
+        # actor name (or "ownable") appears in the file path.
+        ctx = extract_context(
+            {"authModel": "ownable"},
+            {"actors": [{"name": "vault"}]},
+        )
+        r = classify_context_fp(
+            "missing-auth", "src/Vault.sol", "no access control on withdraw", ctx,
+        )
+        assert r is None
 
     def test_initializer_upgradeable(self):
         ctx = extract_context({"upgradeModel": "uups"}, {})
