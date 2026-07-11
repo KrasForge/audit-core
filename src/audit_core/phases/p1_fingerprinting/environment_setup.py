@@ -478,6 +478,125 @@ def _soroban_coverage(env: Environment, repo: Path) -> str:
     return combined
 
 
+# ── 1.1.3 L2 / chain-specific behavior check ────────────────────────────────
+
+# Chains whose VM does not implement PUSH0 — compiling for Shanghai+ and
+# deploying here bricks the bytecode (docs 1.1.3). Names are normalised (lower,
+# no separators) before lookup.
+_NO_PUSH0_CHAINS = {"zksync", "zksyncera", "polygonzkevm", "zkevm"}
+# EVM versions whose solc output includes the PUSH0 opcode (Shanghai onward).
+_PUSH0_EVM_VERSIONS = {"shanghai", "cancun", "prague", "osaka"}
+
+_BLOCK_PROP_RE = re.compile(
+    r"block\.(number|timestamp|basefee|difficulty|prevrandao|chainid|gaslimit"
+    r"|coinbase)"
+)
+_SEQUENCER_RE = re.compile(
+    r"sequencer|isSequencerUp|sequencerUptimeFeed|SEQUENCER_GRACE", re.IGNORECASE
+)
+_HARDCODED_ADDR_RE = re.compile(r"0x[0-9a-fA-F]{40}\b")
+_GAS_MODEL_RE = re.compile(
+    r"gasleft\s*\(\s*\)|tx\.gasprice|\.call\s*\{[^}]*\bgas\s*:"
+)
+
+
+def _norm_chain(name: str) -> str:
+    return name.lower().replace(" ", "").replace("-", "").replace("_", "")
+
+
+def _foundry_evm_version(repo: Path) -> str:
+    """Read ``evm_version`` from foundry.toml directly (no forge subprocess, so
+    it works offline and for hardhat-only repos)."""
+    toml = repo / "foundry.toml"
+    if not toml.is_file():
+        return ""
+    try:
+        text = toml.read_text(errors="replace")
+    except OSError:
+        return ""
+    m = re.search(r'(?m)^\s*evm_version\s*=\s*["\']([^"\']+)["\']', text)
+    return m.group(1) if m else ""
+
+
+def _solc_emits_push0(versions: list[str]) -> bool:
+    """solc >= 0.8.20 defaults to the shanghai target, which emits PUSH0."""
+    for v in versions:
+        m = re.search(r"(\d+)\.(\d+)\.(\d+)", v)
+        if m and tuple(int(x) for x in m.groups()) >= (0, 8, 20):
+            return True
+    return False
+
+
+def _evm_source_files(repo: Path, scope: dict) -> list[Path]:
+    in_scope = scope.get("inScope", [])
+    if in_scope:
+        return [
+            repo / f for f in in_scope
+            if str(f).endswith(".sol") and (repo / f).is_file()
+        ]
+    files: list[Path] = []
+    for d in ("src", "contracts", "solidity", "protocol"):
+        sub = repo / d
+        if sub.is_dir():
+            files.extend(sorted(sub.rglob("*.sol")))
+    return files
+
+
+def _chain_checks(env: Environment, repo: Path, scope: dict) -> None:
+    """Populate env.chainChecks — the 1.1.3 L2/chain-specific checklist.
+
+    Previously the field was never assigned, so Phase 2's L2/PUSH0/sequencer
+    analysis (which reads chainChecks) was permanently empty. (#913)
+    """
+    cc = env.chainChecks
+    chains = scope.get("chains", [])
+    cc.targetChains = [
+        c.get("name", "") if isinstance(c, dict) else str(c) for c in chains
+    ]
+    cc.targetChains = [c for c in cc.targetChains if c]
+
+    cc.evmVersion = _foundry_evm_version(repo)
+
+    block_props: dict[str, int] = {}
+    hardcoded: set[str] = set()
+    gas_risks: list[str] = []
+    for f in _evm_source_files(repo, scope):
+        try:
+            text = f.read_text(errors="replace")
+        except OSError:
+            continue
+        try:
+            rel = str(f.relative_to(repo))
+        except ValueError:
+            rel = f.name
+        for m in _BLOCK_PROP_RE.finditer(text):
+            block_props[m.group(1)] = block_props.get(m.group(1), 0) + 1
+        for m in _HARDCODED_ADDR_RE.finditer(text):
+            hardcoded.add(m.group(0))
+        if _SEQUENCER_RE.search(text):
+            cc.sequencerAware = True
+        if _GAS_MODEL_RE.search(text):
+            gas_risks.append(f"{rel}: gas-dependent logic (gasleft/tx.gasprice/call gas:)")
+
+    cc.blockPropertyUsage = [
+        f"block.{k} ({v} site{'s' if v != 1 else ''})"
+        for k, v in sorted(block_props.items())
+    ]
+    cc.hardcodedAddresses = sorted(hardcoded)[:50]
+    cc.gasModelRisks = list(dict.fromkeys(gas_risks))
+
+    # PUSH0 risk: compiling for a PUSH0-emitting EVM version while a target chain
+    # lacks PUSH0.
+    emits_push0 = (
+        cc.evmVersion.lower() in _PUSH0_EVM_VERSIONS
+        or (not cc.evmVersion and _solc_emits_push0(env.compilerVersions))
+    )
+    if emits_push0 and any(
+        _norm_chain(c) in _NO_PUSH0_CHAINS for c in cc.targetChains
+    ):
+        cc.push0Risk = True
+
+
 # ── orchestration ───────────────────────────────────────────────────────────
 
 def run_environment_setup(
@@ -603,5 +722,9 @@ def run_environment_setup(
         env.notes += (
             ".gitmodules present but provenance.json has no submodule entries.\n"
         )
+
+    # 1.1.3 L2 / chain-specific behavior check (EVM only). (#913)
+    if env.framework in ("foundry", "hardhat", "mixed"):
+        _chain_checks(env, repo, scope)
 
     return env

@@ -1763,9 +1763,13 @@ def _cmd_environment_audit(args: argparse.Namespace) -> None:
     existing_tm = _load_json(
         args.threat_model, tm_dir / "threat-model.json", None, "threat-model.json",
     )
+    environment = _load_json(
+        None, fp_dir / "environment.json", None, "environment.json",
+    ) or None
 
     result = run_environment_audit(
         repo, fingerprint, attack_surface, value_flow, actors, scope, existing_tm,
+        environment=environment,
         output_dir=tm_dir,
         skip_tools=args.skip_tools,
     )

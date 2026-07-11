@@ -168,6 +168,53 @@ def test_soroban_test_accumulates_multiple_binaries(tmp_path: Path) -> None:
     assert env.testResults.skipped == 2
 
 
+def test_chain_checks_populates_l2_signals(tmp_path: Path) -> None:
+    # #913: the 1.1.3 chain-checks pass populates env.chainChecks (previously
+    # never assigned → Phase 2 L2/PUSH0/sequencer analysis always empty).
+    from audit_core.phases.p1_fingerprinting.environment_setup import _chain_checks
+
+    _write(tmp_path / "foundry.toml",
+           '[profile.default]\nevm_version = "shanghai"\n')
+    _write(tmp_path / "src" / "Vault.sol", """
+pragma solidity 0.8.24;
+contract Vault {
+    address weth = 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2;
+    function f() external view returns (uint256) {
+        return block.timestamp + block.number + gasleft();
+    }
+    function seq() external { sequencerUptimeFeed.latestRoundData(); }
+}
+""")
+    scope = {
+        "chains": [{"name": "ethereum"}, {"name": "zkSync Era"}],
+        "inScope": ["src/Vault.sol"],
+    }
+    env = Environment(framework="foundry", compilerVersions=["0.8.24"])
+    _chain_checks(env, tmp_path, scope)
+    cc = env.chainChecks
+    assert cc.targetChains == ["ethereum", "zkSync Era"]
+    assert cc.evmVersion == "shanghai"
+    assert cc.push0Risk is True  # shanghai target + zkSync (no PUSH0)
+    assert any("block.timestamp" in b for b in cc.blockPropertyUsage)
+    assert any("block.number" in b for b in cc.blockPropertyUsage)
+    assert cc.sequencerAware is True
+    assert any("C02aaA39" in a for a in cc.hardcodedAddresses)
+    assert cc.gasModelRisks  # gasleft()
+
+
+def test_chain_checks_no_push0_risk_when_paris(tmp_path: Path) -> None:
+    # #913: pinning evm_version to paris (no PUSH0 emitted) clears push0Risk.
+    from audit_core.phases.p1_fingerprinting.environment_setup import _chain_checks
+
+    _write(tmp_path / "foundry.toml",
+           '[profile.default]\nevm_version = "paris"\n')
+    _write(tmp_path / "src" / "A.sol", "pragma solidity 0.8.24; contract A {}")
+    scope = {"chains": [{"name": "zkSync Era"}], "inScope": ["src/A.sol"]}
+    env = Environment(framework="foundry", compilerVersions=["0.8.24"])
+    _chain_checks(env, tmp_path, scope)
+    assert env.chainChecks.push0Risk is False
+
+
 def test_soroban_env_setup_no_cargo(tmp_path: Path) -> None:
     """When cargo is missing, notes should indicate it."""
     _write(tmp_path / "contracts" / "Cargo.toml", """\
