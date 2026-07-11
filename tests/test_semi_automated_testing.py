@@ -830,6 +830,48 @@ class TestFindingsWiring:
         assert "Pool" in all_targets
 
 
+# ── Suspicious-sites wiring into fuzz campaigns (S4_2 → S5, #1257) ───────
+
+
+class TestSuspiciousSitesWiring:
+    def test_suspicious_sites_added_as_fuzz_targets(self, tmp_path):
+        scaffolds = [HandlerScaffold(contract="Vault")]
+        suspicious = {"sites": [
+            {"file": "Router.sol", "function": "swap", "reason": "unchecked call"},
+            {"function": "sweep", "reason": "no file, use function"},
+            {"file": "Vault", "reason": "already a handler target"},  # dedup
+        ]}
+        result = configure_fuzz_campaigns(
+            tmp_path, {}, scaffolds, findings=None,
+            suspicious_sites=suspicious,
+            output_dir=tmp_path, skip_tools=True,
+        )
+        assert "Router.sol" in result[0].targets       # file wins
+        assert "sweep" in result[0].targets            # falls back to function
+        assert result[0].targets.count("Vault") == 1   # not double-added
+
+    def test_absent_suspicious_sites_is_noop(self, tmp_path):
+        scaffolds = [HandlerScaffold(contract="Vault")]
+        result = configure_fuzz_campaigns(
+            tmp_path, {}, scaffolds, suspicious_sites=None,
+            output_dir=tmp_path, skip_tools=True,
+        )
+        assert result[0].targets == ["Vault"]
+
+    def test_orchestrator_passes_suspicious_sites(self, tmp_path):
+        fp = {"topRiskContracts": [{"name": "Vault", "abi": SAMPLE_ABI}]}
+        suspicious = {"sites": [{"file": "Pool.sol", "reason": "reentrancy?"}]}
+        result = run_semi_automated_testing(
+            tmp_path, fp, {}, {}, {},
+            suspicious_sites=suspicious,
+            output_dir=tmp_path, skip_tools=True,
+        )
+        all_targets = []
+        for c in result.fuzzCampaigns:
+            all_targets.extend(c.targets)
+        assert "Pool.sol" in all_targets
+
+
 # ── DynamicAnalysisResults model ─────────────────────────────────────────
 
 
