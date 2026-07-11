@@ -435,6 +435,42 @@ contract Router {
     assert fallback and fallback[0].isValueChanging is True
 
 
+def test_detect_mev_neighbor_and_comment_do_not_suppress(tmp_path: Path) -> None:
+    # Regression #1094: slippage/deadline are matched over the function's OWN
+    # body with comments stripped, not a fixed 30-line window. So an in-body
+    # comment mentioning slippage/deadline AND a neighbouring function's
+    # minOut/deadline params (both within the old window) must no longer mask a
+    # genuinely unprotected swap — while a real in-body guard still suppresses.
+    _write(tmp_path / "src" / "Router.sol", """
+contract Router {
+    function swap(address tokenIn, address tokenOut, uint amount) external {
+        // add slippage + deadline protection later
+        pool.doTrade(tokenIn, tokenOut, amount);
+    }
+
+    /// @param minOut minimum output
+    /// @param deadline expiry timestamp
+    function swapExact(
+        address tokenIn,
+        uint amount,
+        uint minOut,
+        uint deadline
+    ) external {
+        require(block.timestamp <= deadline);
+        uint out = pool.exchange(tokenIn, amount);
+        require(out >= minOut);
+    }
+}
+""")
+    by_func = {s.function: s for s in detect_mev_surfaces(tmp_path)}
+    # Neighbour's minOut/deadline and the "add ... later" comment no longer
+    # suppress: the unprotected swap is still flagged as missing BOTH.
+    assert "swap" in by_func
+    assert by_func["swap"].missingProtection == "both"
+    # A genuine in-body guard (minOut + deadline) still suppresses the finding.
+    assert "swapExact" not in by_func
+
+
 # ── 4B.4 coverage-gap aggregation ───────────────────────────────────────
 
 
