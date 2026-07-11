@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import asdict, is_dataclass
 from pathlib import Path
 
 from audit_core.models import AttackTree, AttackTreeNode, Hypothesis, RiskCluster, ThreatModel
@@ -31,6 +32,13 @@ _RS_SOURCE_DIRS = ("contracts", "crates", "src", "programs")
 
 def _log(msg: str) -> None:
     log(PHASE, msg)
+
+
+def _hypothesis_text(h: object) -> str:
+    """Normalised hypothesis text for dedup, accepting dicts or dataclasses."""
+    if isinstance(h, dict):
+        return str(h.get("hypothesis", "")).strip().lower()
+    return str(getattr(h, "hypothesis", "")).strip().lower()
 
 
 def _find_source_root(repo: Path) -> Path:
@@ -1505,13 +1513,9 @@ def run_threat_tooling(
     derived_count = 0
     derived_hypotheses = derive_threat_hypotheses(attack_trees)
     if derived_hypotheses:
-        def _htext(h: object) -> str:
-            if isinstance(h, dict):
-                return str(h.get("hypothesis", "")).strip().lower()
-            return str(getattr(h, "hypothesis", "")).strip().lower()
         existing_h = result.hypotheses if isinstance(result.hypotheses, list) else []
-        seen_texts = {_htext(h) for h in existing_h}
-        fresh = [h for h in derived_hypotheses if _htext(h) not in seen_texts]
+        seen_texts = {_hypothesis_text(h) for h in existing_h}
+        fresh = [h for h in derived_hypotheses if _hypothesis_text(h) not in seen_texts]
         result.hypotheses = existing_h + fresh
         derived_count = len(fresh)
         _log(f"derived {derived_count} hypotheses from attack trees")
@@ -1520,14 +1524,24 @@ def run_threat_tooling(
     llm_hypotheses: list[Hypothesis] = []
     if llm:
         actors = existing_tm.get("actors", scope.get("actors", []))
+        existing_h = result.hypotheses if isinstance(result.hypotheses, list) else []
+        # Give the LLM the *merged* hypotheses (existing + tree-derived), not
+        # just existing_tm's, so it does not regenerate the tree-derived ones;
+        # normalise dataclasses to dicts so the prompt and the helper's own
+        # dedup both see the hypothesis text. (#994)
+        merged_h = [asdict(h) if is_dataclass(h) else h for h in existing_h]
         llm_hypotheses = generate_hypotheses_llm(
-            repo, fp, actors, existing_tm.get("hypotheses", []),
+            repo, fp, actors, merged_h,
             output_dir=tool_dir,
             framework=framework,
         )
         if llm_hypotheses:
-            existing_h = result.hypotheses if isinstance(result.hypotheses, list) else []
-            result.hypotheses = existing_h + llm_hypotheses
+            seen_h = {_hypothesis_text(h) for h in existing_h}
+            fresh_llm = [
+                h for h in llm_hypotheses if _hypothesis_text(h) not in seen_h
+            ]
+            result.hypotheses = existing_h + fresh_llm
+            llm_hypotheses = fresh_llm
 
     # Summary
     active_tools = [k for k, v in tool_outputs.items() if v]
