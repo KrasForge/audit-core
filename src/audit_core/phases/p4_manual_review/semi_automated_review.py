@@ -974,7 +974,17 @@ _OFFCHAIN_PATTERNS: list[tuple[str, str]] = [
     (r"\bkeeper\b", "keeper"),
     (r"\brelayer\b", "relayer"),
     (r"\bsigner\b", "signer"),
+    # 4B.7 signature-verification verbs imply an off-chain signer whose key
+    # material must be assumed compromisable (ecrecover / ERC-1271 / EIP-712).
+    (r"\becrecover\b|ECDSA\.recover|isValidSignature|EIP-?712", "signer"),
+    # operator / executor / resolver: privileged control-plane actors
+    # (doc 4B.7, 11.2).  Substring match catches modifiers like `onlyOperator`;
+    # the negative lookahead drops ERC-721/1155 `address operator` call params.
+    (r"(?:operator|executor|resolver)(?!\s*[,)])", "operator"),
     (r"\boracle\b.*\bupdate\b|\bupdate\b.*\boracle\b", "oracle-updater"),
+    # 4B.7 oracle-push verbs: a push-based updater even when the literal word
+    # "oracle" is absent (Chainlink-style submitAnswer/latestAnswer feeds).
+    (r"updatePrice|setPrice|reportPrice|submitAnswer|latestAnswer", "oracle-updater"),
     (r"\bbackend\b|\boffchain\b|\boff-chain\b", "backend"),
     (r"\bbot\b", "keeper"),
     (r"\bautomation\b|\bautomate\b", "keeper"),
@@ -997,6 +1007,7 @@ _DEFAULT_TRUST: dict[str, str] = {
     "relayer": "untrusted relay; verify signatures on-chain, check replay/expiry",
     "signer": "semi-trusted; assume key compromise is possible",
     "oracle-updater": "trusted for liveness, untrusted for value; validate bounds on-chain",
+    "operator": "privileged control-plane actor; bound/timelock setters and check liveness fallback if the operator disappears",
     "backend": "untrusted; all backend inputs must be verifiable on-chain",
     "sequencer": "trusted for ordering; validate inclusion proofs on-chain",
     "admin": "semi-trusted; require_auth must gate all admin entry points",

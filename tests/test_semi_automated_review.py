@@ -755,6 +755,37 @@ def test_default_trust_covers_all_roles() -> None:
         assert role in _DEFAULT_TRUST, f"missing default trust for role={role}"
 
 
+def test_map_offchain_actors_operator_signature_oracle_push(tmp_path: Path) -> None:
+    """4B.7 (#1092): operator modifiers, signature-verification verbs, and
+    oracle-push verbs are detected even with no literal 'signer'/'oracle'."""
+    _write(tmp_path / "app" / "src" / "Bridge.sol", """
+contract Bridge {
+    // access-gated entrypoints
+    modifier onlyOperator() { _; }
+    function push(uint256 p) external onlyOperator {}
+    function submitAnswer(uint256 answer) external {}
+    function isValidSignature(bytes32 h, bytes calldata s)
+        external view returns (bytes4) {}
+}
+""")
+    actors = map_offchain_actors(tmp_path / "app")
+    roles = {a.role for a in actors}
+    assert "operator" in roles         # onlyOperator (no literal "operator" word)
+    assert "oracle-updater" in roles   # submitAnswer (no literal "oracle")
+    assert "signer" in roles           # isValidSignature (no literal "signer")
+    assert all(a.trustAssumption for a in actors)
+
+    # Unrelated contract yields no off-chain actors (guard against over-matching).
+    _write(tmp_path / "clean" / "src" / "Counter.sol", """
+contract Counter {
+    uint256 public count;
+    function increment() external { count += 1; }
+    function get() external view returns (uint256) { return count; }
+}
+""")
+    assert map_offchain_actors(tmp_path / "clean") == []
+
+
 def test_map_offchain_actors_empty_repo(tmp_path: Path) -> None:
     actors = map_offchain_actors(tmp_path)
     assert actors == []
