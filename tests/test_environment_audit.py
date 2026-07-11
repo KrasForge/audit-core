@@ -19,6 +19,7 @@ from audit_core.phases.p2_threat_modeling.environment_audit import (
     _assumptions_from_weird_erc20,
     _classify_risk,
     _dedup_assumptions,
+    _detect_enforcement,
     _extract_function_name,
     _extract_rs_function_name,
     _has_rs_validation,
@@ -334,6 +335,113 @@ class TestRunEnvironmentAuditNewFeatures:
         )
         assumptions = [a.assumption for a in result.environmentAssumptions]
         assert len(assumptions) == len(set(assumptions))
+
+
+# ── _detect_enforcement (#978) ─────────────────────────────────────────────
+
+
+class TestDetectEnforcement:
+    def _write_sol(self, tmp_path: Path, name: str, content: str) -> None:
+        src = tmp_path / "src"
+        src.mkdir(exist_ok=True)
+        (src / name).write_text(content)
+
+    def test_guarded_assumption_marked_enforced_with_location(self, tmp_path):
+        # A permit() with a nonce + deadline check enforces the signature-replay
+        # assumption; the fee-on-transfer assumption has no matching guard.
+        self._write_sol(tmp_path, "Token.sol", """
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+contract Token {
+    mapping(address => uint256) public nonces;
+    function permit(address owner, uint256 deadline, uint8 v, bytes32 r, bytes32 s) external {
+        require(block.timestamp <= deadline, "expired");
+        uint256 nonce = nonces[owner]++;
+        address signer = ecrecover(keccak256(abi.encode(owner, nonce)), v, r, s);
+        require(signer == owner, "bad sig");
+    }
+}
+""")
+        guarded = EnvironmentAssumption(
+            assumption="Signatures include domain separator, deadline, and nonce to prevent replay",
+            enforcedInCode=False,
+            breakageConsequence="Signature replay across chains or past expiry",
+        )
+        unguarded = EnvironmentAssumption(
+            assumption="ERC-20 tokens do not charge fee on transfer",
+            enforcedInCode=False,
+            breakageConsequence="Accounting mismatch",
+        )
+        _detect_enforcement([guarded, unguarded], tmp_path, {}, is_soroban=False)
+
+        assert guarded.enforcedInCode is True
+        assert guarded.enforcementLocation
+        assert guarded.enforcementLocation.startswith("src/Token.sol:")
+
+        assert unguarded.enforcedInCode is False
+        assert unguarded.enforcementLocation == ""
+
+    def test_no_guard_stays_unenforced(self, tmp_path):
+        # Same assumption, but the source has no permit/nonce/deadline guard.
+        self._write_sol(tmp_path, "Plain.sol", """
+contract Plain {
+    function transfer(address to, uint256 amount) external { }
+}
+""")
+        a = EnvironmentAssumption(
+            assumption="Signatures include domain separator, deadline, and nonce to prevent replay",
+            enforcedInCode=False,
+            breakageConsequence="Signature replay across chains or past expiry",
+        )
+        _detect_enforcement([a], tmp_path, {}, is_soroban=False)
+        assert a.enforcedInCode is False
+        assert a.enforcementLocation == ""
+
+    def test_soroban_require_auth_enforcement(self, tmp_path):
+        d = tmp_path / "contracts" / "token" / "src"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "lib.rs").write_text("""
+impl Token {
+    pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
+        from.require_auth();
+        // move balances
+    }
+}
+""")
+        a = EnvironmentAssumption(
+            assumption="All token mutation functions call require_auth on the appropriate Address",
+            enforcedInCode=False,
+            breakageConsequence="Unauthorized transfers",
+        )
+        _detect_enforcement([a], tmp_path, {}, is_soroban=True)
+        assert a.enforcedInCode is True
+        assert a.enforcementLocation.endswith("lib.rs:3")
+
+    def test_orchestrator_sets_enforcement(self, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Token.sol").write_text("""
+contract Token {
+    mapping(address => uint256) public nonces;
+    function permit(address owner, uint256 deadline, uint8 v, bytes32 r, bytes32 s) external {
+        require(block.timestamp <= deadline);
+        uint256 n = nonces[owner]++;
+        ecrecover(bytes32(n), v, r, s);
+    }
+}
+""")
+        actors = {"authModel": "EIP-712 signature"}
+        result = run_environment_audit(
+            tmp_path, {"ercsDetected": ["ERC-20"]}, {}, {}, actors, {}, {},
+            output_dir=tmp_path, skip_tools=True,
+        )
+        sig = [a for a in result.environmentAssumptions
+               if "domain separator" in a.assumption.lower()]
+        assert sig and sig[0].enforcedInCode is True
+        assert sig[0].enforcementLocation.startswith("src/Token.sol:")
+        # Fee assumptions have no matching guard and stay unenforced.
+        assert all(not a.enforcedInCode for a in result.environmentAssumptions
+                   if "fee on transfer" in a.assumption.lower())
 
 
 # ── CLI ────────────────────────────────────────────────────────────────────
