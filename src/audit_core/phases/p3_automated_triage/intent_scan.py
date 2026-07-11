@@ -43,10 +43,13 @@ _SETTLE_FN = ("settle", "settleOrders", "finalize", "finalizeOrder", "handle",
 _OPEN_FN = ("open", "openFor", "resolve", "resolveFor")
 
 # Order-validation markers: a fill that carries any of these binds the filler
-# bytes to the resolved order rather than trusting them blindly.
+# bytes to the resolved order rather than trusting them blindly. A bare require /
+# revert / keccak is NOT order binding (an unrelated `require(msg.sender ==
+# filler)` must not count), so require a real order-binding token. (#1070)
 _ORDER_VALIDATION_RE = re.compile(
-    r"require\s*\(|revert\b|keccak256|resolvedOrder|_resolve\b|\bresolve\s*\("
-    r"|orderId\s*==|==\s*orderId|verifyOrder|_validateOrder|_checkOrder")
+    r"resolvedOrder|ResolvedCrossChainOrder|\b_?resolve\w*\s*\("
+    r"|orderId\s*==|==\s*orderId|verifyOrder|_validateOrder|_checkOrder"
+    r"|orderHash|originDataHash|ORDER_TYPEHASH|\border\s*\.")
 
 # Replay / source binding on a settlement: a consumed-order map, a nonce, or a
 # chain/order id check.
@@ -165,9 +168,11 @@ def find_intent_issues(sources: list[tuple[str, str]]) -> list[IntentIssue]:
                     "expiry; a stale order stays fillable forever — require "
                     "block.timestamp <= the order deadline"))
 
-            # 4. repayment address taken from filler input with no check.
+            # 4. repayment address taken from filler input with no order binding.
+            #    A bare require is not a recipient check — tie it to order binding.
             if (is_fill or is_settle) and _FILLER_INPUT_RE.search(body) \
-                    and _VALUE_OUT_RE.search(body) and "require" not in body:
+                    and _VALUE_OUT_RE.search(body) \
+                    and not _ORDER_VALIDATION_RE.search(body):
                 mv = _VALUE_OUT_RE.search(body)
                 assert mv is not None  # guarded by the search() in the if above
                 issues.append(IntentIssue(
