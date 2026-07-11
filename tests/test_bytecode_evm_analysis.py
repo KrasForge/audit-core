@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from unittest.mock import patch
 
@@ -19,15 +20,19 @@ from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
     _collect_bytecodes,
     _disassemble_opcodes,
     _extract_dispatcher_selectors,
+    _parse_ethersolve_output,
+    _parse_evm_cfg_output,
     _parse_heimdall_output,
     _parse_mythril_json,
     _parse_panoramix_output,
+    _resolve_ethersolve_jar,
     _selectors_from_bytecode,
     _sstore_slots_from_bytecode,
     _worst_case_gas_path,
     run_bytecode_evm_analysis,
     run_bytecode_upgrade_diff,
     run_dispatcher_topology_analysis,
+    run_ethersolve,
     run_function_gas_analysis,
     run_heimdall,
     run_jumpdest_dead_code_analysis,
@@ -1309,3 +1314,179 @@ class TestWorstCaseGasPath:
         # PUSH1 0 PUSH1 0 ADD STOP
         bc = bytes([0x60, 0x00, 0x60, 0x00, 0x01, 0x00])
         assert _worst_case_gas_path(bc, 0, set()) > 0
+
+
+# ── DOT CFG parsing: evm-cfg-builder + EtherSolve (#1038) ──────────────────
+#
+# Both tools emit the CFG as a DOT graph, not English prose. Detection must read
+# the graph's nodes/edges, not grep phrases like "unreachable block".
+
+# A block ("9") with no path from the entry ("0") → unreachable dead code.
+_DOT_UNREACHABLE = (
+    'digraph "" {\n'
+    '  0 [label="0x0: PUSH1 0x06\\l0x2: JUMP\\l"];\n'
+    '  6 [label="0x6: JUMPDEST\\l0x7: STOP\\l"];\n'
+    '  9 [label="0x9: JUMPDEST\\l0xa: SSTORE\\l0xb: STOP\\l"];\n'
+    '  0 -> 6;\n'
+    '}\n'
+)
+# Every block is reachable and every JUMP has a resolved successor edge → clean.
+_DOT_CLEAN = (
+    'digraph "" {\n'
+    '  0 [label="0x0: PUSH1 0x06\\l0x2: JUMP\\l"];\n'
+    '  6 [label="0x6: JUMPDEST\\l0x7: STOP\\l"];\n'
+    '  0 -> 6;\n'
+    '}\n'
+)
+# Block "10" ends in a computed (CALLER) JUMP with no out-edge → unresolved jump.
+_DOT_UNRESOLVED = (
+    'digraph "" {\n'
+    '  0 [label="0x0: PUSH1 0x0a\\l0x2: JUMP\\l"];\n'
+    '  10 [label="0xa: JUMPDEST\\l0xb: CALLER\\l0xc: JUMP\\l"];\n'
+    '  0 -> 10;\n'
+    '}\n'
+)
+
+
+class TestParseCfgDotGraphs:
+    def test_evm_cfg_flags_unreachable_block(self):
+        findings = _parse_evm_cfg_output(_DOT_UNREACHABLE, "Vault")
+        assert [f.detector for f in findings] == ["unreachable-code"]
+        assert "9" in findings[0].description  # the orphan block's offset
+
+    def test_evm_cfg_clean_graph_no_findings(self):
+        # A fully connected CFG is a clean scan, not an error and not dead code.
+        assert _parse_evm_cfg_output(_DOT_CLEAN, "Vault") == []
+
+    def test_ethersolve_flags_unresolved_jump(self):
+        findings = _parse_ethersolve_output(_DOT_UNRESOLVED, "Vault")
+        assert [f.detector for f in findings] == ["unresolved-jump"]
+        assert "10" in findings[0].description
+
+    def test_ethersolve_resolved_jump_no_findings(self):
+        # Every JUMP block has an out-edge → nothing unresolved.
+        assert _parse_ethersolve_output(_DOT_CLEAN, "Vault") == []
+
+    def test_jumpdest_terminal_block_not_unresolved(self):
+        # A JUMPDEST->STOP block has no out-edge but carries no JUMP token, so it
+        # must NOT be mistaken for an unresolved jump (JUMPDEST != JUMP).
+        dot = (
+            'digraph "" {\n'
+            '  0 [label="0x0: PUSH1 0x04\\l0x2: JUMP\\l"];\n'
+            '  4 [label="0x4: JUMPDEST\\l0x5: STOP\\l"];\n'
+            '  0 -> 4;\n'
+            '}\n'
+        )
+        assert _parse_ethersolve_output(dot, "Vault") == []
+
+    def test_english_prose_is_not_grepped(self):
+        # #1038 regression: the OLD parsers matched these exact phrases as prose.
+        # DOT-based detection must ignore prose entirely (no nodes/edges present).
+        prose = "WARNING: unreachable block at 0x9\nunresolved jump near 0xc\n"
+        assert _parse_evm_cfg_output(prose, "Vault") == []
+        assert _parse_ethersolve_output(prose, "Vault") == []
+
+
+class TestRunEthersolve:
+    _BC = [{"label": "Vault", "bytecode": "0x600a56", "source": "scope"}]
+    _JAR = "/opt/ethersolve/ethersolve.jar"
+
+    def test_invokes_via_java_jar_and_parses_dot(self, tmp_path: Path):
+        # #1038: EtherSolve is a JAR — it must be driven via `java -jar`, never a
+        # bare `ethersolve` binary, and its DOT output must be parsed.
+        seen: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            seen.append(cmd)
+            return _FakeResult(stdout=_DOT_UNRESOLVED, returncode=0)
+
+        with patch(f"{_BMOD}.run", side_effect=fake_run):
+            result = run_ethersolve(self._BC, tmp_path, self._JAR, output_dir=tmp_path)
+
+        assert seen, "ethersolve was never invoked"
+        cmd = seen[0]
+        assert cmd[:3] == ["java", "-jar", self._JAR]  # not a bare `ethersolve`
+        assert "-r" in cmd and "dot" in cmd
+        assert result.status == "ok"
+        assert [f.detector for f in result.findings] == ["unresolved-jump"]
+
+    def test_tool_error_is_distinct_from_clean(self, tmp_path: Path):
+        # java present but the JAR cannot run → a tool error, NOT a clean
+        # 0-finding scan (the #1027/#1036 status/error distinction).
+        def fake_run(cmd, **kwargs):
+            return _FakeResult(
+                stderr="Error: Could not find or load main class", returncode=1,
+            )
+
+        with patch(f"{_BMOD}.run", side_effect=fake_run):
+            result = run_ethersolve(self._BC, tmp_path, self._JAR, output_dir=tmp_path)
+
+        assert result.status == "error"
+        assert result.returnCode == 1
+        assert result.findings == []
+        assert "load main class" in result.error
+
+    def test_clean_run_is_ok_not_error(self, tmp_path: Path):
+        clean = 'digraph "" {\n  0 [label="0x0: STOP\\l"];\n}\n'
+        with patch(f"{_BMOD}.run", return_value=_FakeResult(stdout=clean, returncode=0)):
+            result = run_ethersolve(self._BC, tmp_path, self._JAR, output_dir=tmp_path)
+        assert result.status == "ok"       # analysed, nothing found
+        assert result.returnCode == 0
+        assert result.findings == []       # distinct from status="error"
+
+
+class TestResolveEthersolveJar:
+    def test_resolves_explicit_env_jar(self, tmp_path: Path):
+        jar = tmp_path / "ethersolve.jar"
+        jar.write_text("")  # only existence matters
+        with patch.dict(os.environ, {"ETHERSOLVE_JAR": str(jar)}):
+            assert _resolve_ethersolve_jar() == str(jar)
+
+    def test_none_when_env_missing_and_no_default_jar(self):
+        with patch.dict(os.environ, {"ETHERSOLVE_JAR": ""}), \
+             patch(f"{_BMOD}._ETHERSOLVE_JAR_CANDIDATES", ()):
+            assert _resolve_ethersolve_jar() is None
+
+
+class TestOrchestratorEthersolveGate:
+    _SCOPE = {"chains": [{"addresses": [{"address": "0xA", "bytecode": "0x600a56"}]}]}
+
+    def test_runs_via_java_jar_when_java_and_jar_present(self, tmp_path: Path):
+        jar = tmp_path / "ethersolve.jar"
+        jar.write_text("")
+        seen: list[list[str]] = []
+
+        def fake_which(name):
+            return name == "java"
+
+        def fake_run(cmd, **kwargs):
+            seen.append(cmd)
+            return _FakeResult(stdout='digraph "" {\n  0 [label="STOP"];\n}\n', returncode=0)
+
+        with patch(f"{_BMOD}.which", side_effect=fake_which), \
+             patch(f"{_BMOD}.run", side_effect=fake_run), \
+             patch.dict(os.environ, {"ETHERSOLVE_JAR": str(jar)}):
+            result = run_bytecode_evm_analysis(
+                tmp_path, self._SCOPE, {}, {}, output_dir=tmp_path,
+            )
+
+        assert "ethersolve" in {r.tool for r in result.runs}
+        assert any(c[:3] == ["java", "-jar", str(jar)] for c in seen)
+        assert all(c[0] != "ethersolve" for c in seen)  # never a bare binary
+
+    def test_skipped_not_clean_empty_when_no_jar(self, tmp_path: Path):
+        # java present but no JAR → ethersolve is UNAVAILABLE and skipped
+        # entirely; there must be no clean 0-finding ethersolve run masquerading
+        # as "analysed, nothing found".
+        def fake_which(name):
+            return name == "java"
+
+        with patch(f"{_BMOD}.which", side_effect=fake_which), \
+             patch(f"{_BMOD}.run", return_value=_FakeResult()), \
+             patch.dict(os.environ, {"ETHERSOLVE_JAR": ""}), \
+             patch(f"{_BMOD}._ETHERSOLVE_JAR_CANDIDATES", ()):
+            result = run_bytecode_evm_analysis(
+                tmp_path, self._SCOPE, {}, {}, output_dir=tmp_path,
+            )
+
+        assert "ethersolve" not in {r.tool for r in result.runs}

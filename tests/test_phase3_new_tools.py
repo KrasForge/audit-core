@@ -409,22 +409,54 @@ from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
     run_evm_cfg_builder,
 )
 
+# evm-cfg-builder and EtherSolve emit DOT CFGs; unreachable blocks / unresolved
+# jumps are read from the graph's nodes and edges, not by grepping English
+# phrases the tools never print. (#1038)
 
 class TestParseEvmCfgBuilder:
+    # Block "255" has no path from the entry "0" → unreachable dead code.
+    _DOT_ONE_UNREACHABLE = (
+        'digraph "" {\n'
+        '  0 [label="0x0: PUSH1 0x06\\l0x2: JUMP\\l"];\n'
+        '  6 [label="0x6: JUMPDEST\\l0x7: STOP\\l"];\n'
+        '  255 [label="0xff: JUMPDEST\\l0x100: STOP\\l"];\n'
+        '  0 -> 6;\n'
+        '}\n'
+    )
+
     def test_unreachable_block(self):
-        raw = "Block 0x00: PUSH1\nUnreachable block at 0xFF\nBlock 0x01: STOP"
-        findings = _parse_evm_cfg_output(raw, "Vault")
+        findings = _parse_evm_cfg_output(self._DOT_ONE_UNREACHABLE, "Vault")
         assert len(findings) == 1
         assert findings[0].detector == "unreachable-code"
         assert findings[0].severity == "Low"
 
     def test_no_unreachable(self):
-        assert _parse_evm_cfg_output("Block 0x00: PUSH1\nBlock 0x01: STOP", "Vault") == []
+        dot = (
+            'digraph "" {\n'
+            '  0 [label="0x0: PUSH1 0x06\\l0x2: JUMP\\l"];\n'
+            '  6 [label="0x6: JUMPDEST\\l0x7: STOP\\l"];\n'
+            '  0 -> 6;\n'
+            '}\n'
+        )
+        assert _parse_evm_cfg_output(dot, "Vault") == []
 
     def test_multiple_unreachable(self):
-        raw = "Unreachable basic block\nsome text\nunreachable code here"
-        findings = _parse_evm_cfg_output(raw, "Contract")
+        # Two orphan blocks (8, 12) with no path from the entry.
+        dot = (
+            'digraph "" {\n'
+            '  0 [label="0x0: PUSH1 0x04\\l0x2: JUMP\\l"];\n'
+            '  4 [label="0x4: JUMPDEST\\l0x5: STOP\\l"];\n'
+            '  8 [label="0x8: JUMPDEST\\l0x9: STOP\\l"];\n'
+            '  12 [label="0xc: JUMPDEST\\l0xd: STOP\\l"];\n'
+            '  0 -> 4;\n'
+            '}\n'
+        )
+        findings = _parse_evm_cfg_output(dot, "Contract")
         assert len(findings) == 2
+
+    def test_english_prose_not_matched(self):
+        # Regression: the OLD parser matched this phrase; DOT-based must not.
+        assert _parse_evm_cfg_output("Unreachable block at 0xFF\n", "Vault") == []
 
     def test_empty(self):
         assert _parse_evm_cfg_output("", "label") == []
@@ -432,8 +464,16 @@ class TestParseEvmCfgBuilder:
 
 class TestRunEvmCfgBuilder:
     def test_run(self, tmp_path: Path):
+        dot = (
+            'digraph "" {\n'
+            '  0 [label="0x0: PUSH1 0x06\\l0x2: JUMP\\l"];\n'
+            '  6 [label="0x6: JUMPDEST\\l0x7: STOP\\l"];\n'
+            '  9 [label="0x9: JUMPDEST\\l0xa: STOP\\l"];\n'
+            '  0 -> 6;\n'
+            '}\n'
+        )
         targets = [{"label": "Vault", "bytecode": "0x6060"}]
-        with patch(f"{BEA}.run", return_value=_completed(stdout="Unreachable block detected")):
+        with patch(f"{BEA}.run", return_value=_completed(stdout=dot)):
             result = run_evm_cfg_builder(targets, tmp_path, output_dir=tmp_path)
         assert result.tool == "evm-cfg-builder"
         assert len(result.findings) == 1
@@ -444,32 +484,58 @@ class TestRunEvmCfgBuilder:
 
 
 class TestParseEthersolve:
+    # Block "16" ends in a computed (CALLER) JUMP with no out-edge → unresolved.
+    _DOT_UNRESOLVED = (
+        'digraph "" {\n'
+        '  0 [label="0x0: PUSH1 0x10\\l0x2: JUMP\\l"];\n'
+        '  16 [label="0x10: JUMPDEST\\l0x11: CALLER\\l0x12: JUMP\\l"];\n'
+        '  0 -> 16;\n'
+        '}\n'
+    )
+
     def test_unresolved_jump(self):
-        raw = "Block 0x00\nUnresolved jump at 0x10\nBlock 0x01"
-        findings = _parse_ethersolve_output(raw, "Contract")
+        findings = _parse_ethersolve_output(self._DOT_UNRESOLVED, "Contract")
         assert len(findings) == 1
         assert findings[0].detector == "unresolved-jump"
         assert findings[0].severity == "Medium"
 
     def test_no_issues(self):
-        assert _parse_ethersolve_output("Block 0x00: resolved\n", "C") == []
+        dot = (
+            'digraph "" {\n'
+            '  0 [label="0x0: PUSH1 0x06\\l0x2: JUMP\\l"];\n'
+            '  6 [label="0x6: JUMPDEST\\l0x7: STOP\\l"];\n'
+            '  0 -> 6;\n'
+            '}\n'
+        )
+        assert _parse_ethersolve_output(dot, "C") == []
 
     def test_empty(self):
         assert _parse_ethersolve_output("", "label") == []
 
 
 class TestRunEthersolve:
+    _JAR = "/opt/ethersolve/ethersolve.jar"
+
     def test_run(self, tmp_path: Path):
+        dot = (
+            'digraph "" {\n'
+            '  0 [label="0x0: PUSH1 0x10\\l0x2: JUMP\\l"];\n'
+            '  16 [label="0x10: JUMPDEST\\l0x11: CALLER\\l0x12: JUMP\\l"];\n'
+            '  0 -> 16;\n'
+            '}\n'
+        )
         targets = [{"label": "Pool", "bytecode": "0x6060"}]
-        with patch(f"{BEA}.run", return_value=_completed(stdout="Unresolved jump found")):
-            result = run_ethersolve(targets, tmp_path, output_dir=tmp_path)
+        with patch(f"{BEA}.run", return_value=_completed(stdout=dot)) as m:
+            result = run_ethersolve(targets, tmp_path, self._JAR, output_dir=tmp_path)
         assert result.tool == "ethersolve"
         assert len(result.findings) == 1
+        # driven via `java -jar <jar>`, never a bare `ethersolve` binary (#1038)
+        assert m.call_args[0][0][:3] == ["java", "-jar", self._JAR]
 
     def test_empty_bytecode(self, tmp_path: Path):
         targets = [{"label": "Empty", "bytecode": ""}]
         with patch(f"{BEA}.run") as m:
-            result = run_ethersolve(targets, tmp_path, output_dir=tmp_path)
+            result = run_ethersolve(targets, tmp_path, self._JAR, output_dir=tmp_path)
         m.assert_not_called()
         assert result.findings == []
 

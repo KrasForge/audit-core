@@ -12,10 +12,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import tempfile
-from collections import Counter
+from collections import Counter, defaultdict
 from math import log2
 from pathlib import Path
 
@@ -343,28 +344,145 @@ TOOL_NAMES = ("heimdall", "mythril", "panoramix", "evm-cfg-builder", "ethersolve
               "bytecode-upgrade-diff", "function-gas")
 
 
-# ── evm-cfg-builder ──────────────────────────────────────────────────────
+# ── DOT control-flow-graph parsing (evm-cfg-builder + EtherSolve) ────────────
+#
+# Both tools emit the CFG as a Graphviz DOT graph, *not* English prose — so
+# unreachable blocks and unresolved jumps must be read from the graph's nodes
+# and edges. The old parsers grepped phrases like "unreachable block" /
+# "unresolved jump" that these tools never print, so they always found 0. (#1038)
 
-_CFG_UNREACHABLE_RE = re.compile(
-    r"unreachable\s+(?:block|code|basic[- ]block)",
-    re.IGNORECASE,
-)
+#: Graphviz statement keywords that are not real CFG blocks.
+_DOT_KEYWORDS = frozenset({
+    "node", "edge", "graph", "digraph", "subgraph", "strict", "rankdir",
+})
+#: A node statement:  <id> [ <attrs> ]   (id bare or quoted; offsets like 12/0x1a)
+_DOT_NODE_RE = re.compile(r'"?(?P<id>[\w.$:-]+)"?\s*\[(?P<attrs>[^\]]*)\]')
+#: An edge statement:  <from> -> <to>
+_DOT_EDGE_RE = re.compile(r'"?(?P<from>[\w.$:-]+)"?\s*->\s*"?(?P<to>[\w.$:-]+)"?')
+#: label="…"  — the opcode dump of a basic block (\l-separated inside the label)
+_DOT_LABEL_RE = re.compile(r'label\s*=\s*"(?P<label>(?:[^"\\]|\\.)*)"')
+#: JUMP / JUMPI as whole tokens — never JUMPDEST (no word boundary after "JUMP").
+_DOT_JUMP_RE = re.compile(r"\bJUMPI?\b")
+
+
+def _parse_dot_cfg(raw: str) -> tuple[dict[str, str], list[tuple[str, str]]]:
+    """Parse a DOT control-flow graph into ``(node_labels, edges)``.
+
+    ``node_labels`` maps each basic-block id to its ``label`` text (the block's
+    opcode dump); ``edges`` is the list of directed ``(from, to)`` block ids.
+    Only DOT node/edge syntax is interpreted — surrounding prose is ignored, and
+    Graphviz keyword statements (``node [...]`` defaults, ``digraph`` headers,
+    …) are skipped so they are never mistaken for real blocks.
+    """
+    node_labels: dict[str, str] = {}
+    edges: list[tuple[str, str]] = []
+
+    for stmt in re.split(r"[;\n]", raw):
+        if "->" in stmt:
+            m = _DOT_EDGE_RE.search(stmt)
+            if m:
+                src, dst = m.group("from"), m.group("to")
+                edges.append((src, dst))
+                node_labels.setdefault(src, "")
+                node_labels.setdefault(dst, "")
+            continue
+        nm = _DOT_NODE_RE.search(stmt)
+        if not nm:
+            continue
+        nid = nm.group("id")
+        if nid.lower() in _DOT_KEYWORDS:
+            continue
+        lm = _DOT_LABEL_RE.search(nm.group("attrs"))
+        label = lm.group("label") if lm else ""
+        # A re-declared node keeps its richest (non-empty) label.
+        if label or nid not in node_labels:
+            node_labels[nid] = label
+    return node_labels, edges
+
+
+def _block_offset(node_id: str) -> int:
+    """Best-effort integer offset for a block id (for entry pick / stable order)."""
+    try:
+        return int(node_id.strip('"'), 0)
+    except ValueError:
+        return -1
+
+
+def _unreachable_blocks(
+    node_labels: dict[str, str], edges: list[tuple[str, str]],
+) -> list[str]:
+    """Block ids the CFG entry cannot reach — i.e. dead code.
+
+    The entry is the block at the lowest offset (PC 0); any block not reachable
+    from it through directed edges is unreachable. When no block id is numeric
+    the entry cannot be identified, so we report nothing rather than risk
+    flagging the real entry.
+    """
+    if not node_labels:
+        return []
+    numeric = [n for n in node_labels if _block_offset(n) >= 0]
+    if not numeric:
+        return []
+    entry = min(numeric, key=_block_offset)
+    adj: dict[str, list[str]] = defaultdict(list)
+    for src, dst in edges:
+        adj[src].append(dst)
+    reached: set[str] = set()
+    stack = [entry]
+    while stack:
+        cur = stack.pop()
+        if cur in reached:
+            continue
+        reached.add(cur)
+        stack.extend(adj.get(cur, ()))
+    return sorted((n for n in node_labels if n not in reached), key=_block_offset)
+
+
+def _unresolved_jump_blocks(
+    node_labels: dict[str, str], edges: list[tuple[str, str]],
+) -> list[str]:
+    """Block ids that terminate in JUMP/JUMPI but have no resolved successor.
+
+    EtherSolve leaves a block disconnected (out-degree 0) when it cannot resolve
+    the jump destination, so a JUMP/JUMPI block with no out-edge is exactly an
+    unresolved jump. A JUMPDEST-only terminal block carries no JUMP token and is
+    never flagged.
+    """
+    has_outgoing = {src for src, _ in edges}
+    return sorted(
+        (
+            nid for nid, label in node_labels.items()
+            if nid not in has_outgoing and _DOT_JUMP_RE.search(label or "")
+        ),
+        key=_block_offset,
+    )
+
+
+def _block_snippet(label: str) -> str:
+    """Collapse a block's ``\\l``-separated opcode label into a short one-liner."""
+    return " ".join((label or "").replace("\\l", " ").split())[:120]
+
+
+# ── evm-cfg-builder ──────────────────────────────────────────────────────
 
 
 def _parse_evm_cfg_output(raw: str, label: str) -> list[StaticAnalysisFinding]:
-    """Parse evm-cfg-builder text output for unreachable code blocks."""
+    """Flag unreachable basic blocks from the evm-cfg-builder DOT graph."""
+    node_labels, edges = _parse_dot_cfg(raw)
     findings: list[StaticAnalysisFinding] = []
 
-    for m in _CFG_UNREACHABLE_RE.finditer(raw):
-        start = max(0, m.start() - 80)
-        end = min(len(raw), m.end() + 80)
-        context = raw[start:end].replace("\n", " ").strip()
+    for block in _unreachable_blocks(node_labels, edges):
+        snippet = _block_snippet(node_labels.get(block, ""))
+        detail = f" [{snippet}]" if snippet else ""
         findings.append(StaticAnalysisFinding(
             detector="unreachable-code",
             severity="Low",
             file=label,
             line=0,
-            description=f"Unreachable code block in bytecode: {context[:300]}",
+            description=(
+                f"Unreachable basic block at CFG offset {block} — "
+                f"dead code in bytecode{detail}"
+            ),
             confidence="Medium",
         ))
 
@@ -408,40 +526,85 @@ def run_evm_cfg_builder(
 
 # ── ethersolve ──────────────────────────────────────────────────────────────
 
-_ETHERSOLVE_UNRESOLVED_RE = re.compile(
-    r"unresolved\s+jump",
-    re.IGNORECASE,
-)
-
 
 def _parse_ethersolve_output(raw: str, label: str) -> list[StaticAnalysisFinding]:
-    """Parse ethersolve output for unresolved jumps."""
+    """Flag unresolved jumps from the EtherSolve DOT graph."""
+    node_labels, edges = _parse_dot_cfg(raw)
     findings: list[StaticAnalysisFinding] = []
 
-    for m in _ETHERSOLVE_UNRESOLVED_RE.finditer(raw):
-        start = max(0, m.start() - 80)
-        end = min(len(raw), m.end() + 80)
-        context = raw[start:end].replace("\n", " ").strip()
+    for block in _unresolved_jump_blocks(node_labels, edges):
+        snippet = _block_snippet(node_labels.get(block, ""))
+        detail = f" [{snippet}]" if snippet else ""
         findings.append(StaticAnalysisFinding(
             detector="unresolved-jump",
             severity="Medium",
             file=label,
             line=0,
-            description=f"Unresolved jump target in bytecode: {context[:300]}",
+            description=(
+                f"Unresolved jump at CFG block offset {block} — target could "
+                f"not be resolved (no successor edge){detail}"
+            ),
             confidence="Low",
         ))
 
     return findings
 
 
+#: Conventional locations to find the EtherSolve JAR when $ETHERSOLVE_JAR is unset.
+_ETHERSOLVE_JAR_CANDIDATES = (
+    "ethersolve.jar",
+    "/opt/ethersolve/ethersolve.jar",
+    "/usr/local/lib/ethersolve.jar",
+    "/usr/local/lib/ethersolve/ethersolve.jar",
+)
+
+
+def _resolve_ethersolve_jar() -> str | None:
+    """Resolve a runnable EtherSolve JAR path, or ``None`` when unavailable.
+
+    EtherSolve ships as a Java JAR (``java -jar ethersolve.jar``), not a binary
+    on PATH — so the old ``which("ethersolve")`` gate was always false and the
+    tool never ran (#1038). We honour ``$ETHERSOLVE_JAR`` first, then a few
+    conventional install locations, returning a path only when the file exists so
+    the orchestrator can gate the tool on ``java`` + a real JAR.
+    """
+    candidates: list[str] = []
+    env = os.environ.get("ETHERSOLVE_JAR", "").strip()
+    if env:
+        candidates.append(env)
+    candidates.extend(_ETHERSOLVE_JAR_CANDIDATES)
+    for cand in candidates:
+        if cand and Path(cand).is_file():
+            return cand
+    return None
+
+
 def run_ethersolve(
     bytecodes: list[dict],
     repo: Path,
+    jar_path: str,
     *,
     output_dir: Path | None = None,
 ) -> StaticAnalysisRun:
-    """Run ``ethersolve`` on bytecode targets."""
+    """Run EtherSolve (``java -jar ethersolve.jar``) on each bytecode target.
+
+    EtherSolve is a Java JAR, not a PATH binary, so it is driven through
+    ``java -jar`` — the old bare ``ethersolve`` invocation could never be found
+    by ``which`` and the tool never ran (#1038). A non-zero ``java`` exit marks
+    the run ``status="error"`` (a degraded run, distinct from a clean scan that
+    simply found nothing — the #1027/#1036 status/error distinction), so Phase
+    3.2 does not read a failed run as "analysed, nothing found".
+    """
     all_findings: list[StaticAnalysisFinding] = []
+    command = "java -jar <ethersolve.jar> -r <bytecode> -o dot"
+    status = "ok"
+    error = ""
+    return_code: int | None = 0
+
+    def _mark_error(detail: str, rc: int | None) -> None:
+        nonlocal status, error, return_code
+        if status != "error":  # first failure wins
+            status, error, return_code = "error", detail[:200], rc
 
     for target in bytecodes:
         label = target["label"]
@@ -449,23 +612,39 @@ def run_ethersolve(
         if not bc:
             continue
 
-        cmd = ["ethersolve", "-r", bc, "-o", "dot"]
-        _log(f"ethersolve {label}")
+        cmd = ["java", "-jar", jar_path, "-r", bc, "-o", "dot"]
+        _log(f"ethersolve (java -jar) {label}")
         result = run(cmd, cwd=repo, timeout=120)
 
         combined = (result.stdout or "") + "\n" + (result.stderr or "")
         safe_label = re.sub(r"[^a-zA-Z0-9_-]", "_", label)
         save_raw(output_dir, f"ethersolve-{safe_label}", combined)
 
-        all_findings.extend(_parse_ethersolve_output(combined, label))
+        if result.returncode not in (0, None):
+            # `java -jar` could not run EtherSolve for this target — a tool
+            # error, NOT a clean empty result.
+            _mark_error(
+                (result.stderr or "").strip()
+                or f"ethersolve (java -jar) exited {result.returncode}",
+                result.returncode,
+            )
+            continue
 
-    _log(f"ethersolve: {len(all_findings)} findings across {len(bytecodes)} targets")
+        all_findings.extend(_parse_ethersolve_output(result.stdout or "", label))
+
+    _log(
+        f"ethersolve: {len(all_findings)} findings across {len(bytecodes)} "
+        f"targets (status={status})"
+    )
 
     return StaticAnalysisRun(
         tool="ethersolve",
-        command="ethersolve -r <bytecode> -o dot",
+        command=command,
         pathFilters=[],
         findings=all_findings,
+        returnCode=return_code,
+        status=status,
+        error=error,
     )
 
 
@@ -2528,11 +2707,16 @@ def run_bytecode_evm_analysis(
     else:
         _log("evm-cfg-builder not found — skipping")
 
-    # ── EtherSolve ──────────────────────────────────────────────────────
-    if which("ethersolve"):
-        runs.append(run_ethersolve(bytecodes, repo, output_dir=output_dir))
+    # ── EtherSolve (Java JAR, driven via `java -jar`) ───────────────────
+    ethersolve_jar = _resolve_ethersolve_jar()
+    if which("java") and ethersolve_jar:
+        runs.append(run_ethersolve(
+            bytecodes, repo, ethersolve_jar, output_dir=output_dir,
+        ))
     else:
-        _log("ethersolve not found — skipping")
+        # Unavailable (no java or no JAR) → skip entirely. A skipped tool records
+        # no run at all, which is distinct from a clean 0-finding scan. (#1038)
+        _log("ethersolve unavailable (needs java + $ETHERSOLVE_JAR) — skipping")
 
     # ── WhatsABI (via npx) ──────────────────────────────────────────────
     if which("npx"):
