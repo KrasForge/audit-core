@@ -194,6 +194,72 @@ class TestErcCompliance:
         assert statuses.get("ERC4626-ROUND-01") == "pass"
         assert statuses.get("ERC4626-ROUND-02") == "pass"
 
+    def test_erc4626_rounding_check_detects_muldivup(self):
+        # #915: round-up via mulDivUp (solmate/solady) must fail, not just ceilDiv.
+        from audit_core.phases.p1_fingerprinting.erc_compliance import (
+            _check_erc4626_rounding,
+        )
+
+        source = """
+        function convertToShares(uint256 assets) public view returns (uint256) {
+            return assets.mulDivUp(totalSupply(), totalAssets());
+        }
+        """
+        checks = _check_erc4626_rounding(source, "TestVault")
+        statuses = {c.checkId: c.status for c in checks}
+        assert statuses.get("ERC4626-ROUND-01") == "fail"
+
+    def test_erc4626_rounding_check_detects_manual_ceil(self):
+        # #915: the manual `(a*b + denom - 1) / denom` ceil idiom must fail.
+        from audit_core.phases.p1_fingerprinting.erc_compliance import (
+            _check_erc4626_rounding,
+        )
+
+        source = """
+        function convertToAssets(uint256 shares) public view returns (uint256) {
+            return (shares * totalAssets() + totalSupply() - 1) / totalSupply();
+        }
+        """
+        checks = _check_erc4626_rounding(source, "TestVault")
+        statuses = {c.checkId: c.status for c in checks}
+        assert statuses.get("ERC4626-ROUND-02") == "fail"
+
+    def test_erc4337_magic_requires_validation_data(self):
+        # #900: validateUserOp with no validationData/SIG_VALIDATION must NOT pass
+        # just because a bare `0x` appears somewhere (it does in every file).
+        from audit_core.phases.p1_fingerprinting.erc_compliance import (
+            _check_erc4337_validation,
+        )
+
+        source = """
+        function validateUserOp(UserOperation calldata op, bytes32 h, uint256 f)
+            external returns (uint256)
+        {
+            bytes32 mask = 0xffff;
+            return 42;
+        }
+        """
+        checks = _check_erc4337_validation(source, "Wallet")
+        magic = next(c for c in checks if c.checkId == "ERC4337-VALIDATE-02")
+        assert magic.status == "warning"
+
+    def test_erc4337_magic_passes_with_validation_data(self):
+        # #900: a proper validationData return still passes.
+        from audit_core.phases.p1_fingerprinting.erc_compliance import (
+            _check_erc4337_validation,
+        )
+
+        source = """
+        function validateUserOp(UserOperation calldata op, bytes32 h, uint256 f)
+            external returns (uint256 validationData)
+        {
+            validationData = 0;
+        }
+        """
+        checks = _check_erc4337_validation(source, "Wallet")
+        magic = next(c for c in checks if c.checkId == "ERC4337-VALIDATE-02")
+        assert magic.status == "pass"
+
     def test_erc2612_nonce_check_fail(self):
         from audit_core.phases.p1_fingerprinting.erc_compliance import (
             _check_erc2612_replay,

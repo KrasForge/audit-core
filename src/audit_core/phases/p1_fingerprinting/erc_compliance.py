@@ -76,16 +76,30 @@ def detect_standards(source_text: str) -> list[str]:
 
 # ── Check definitions ───────────────────────────────────────────────────
 
+# Round-up idioms across common Solidity math libs (OZ Math, solmate/solady)
+# plus the manual "add denominator minus one" ceil. Matching only ceilDiv /
+# Rounding.Ceil missed mulDivUp / divUp / Rounding.Up / `+ denom - 1` — the exact
+# convertToShares-rounds-up bug ERC-4626 §3 targets. (#915)
+_ROUNDUP_IDIOMS = (
+    r"\bceilDiv\b"
+    r"|\bmulDivUp\b"
+    r"|\bdivUp\b"
+    r"|Rounding\.(?:Ceil|Up)\b"
+    r"|mulDiv[^;{}]*Rounding\.(?:Ceil|Up)"
+    # manual ceil: (a * b + denom - 1) / denom, where denom is a var or call().
+    r"|\+\s*[\w.]+(?:\(\s*\))?\s*-\s*1\b"
+)
+
+
 def _check_erc4626_rounding(source: str, contract: str) -> list[ErcComplianceCheck]:
     """Check ERC-4626 rounding direction compliance."""
     checks: list[ErcComplianceCheck] = []
 
     # convertToShares should round DOWN (favor vault)
     if re.search(r"\bconvertToShares\b", source):
-        # Look for Math.mulDiv with rounding up inside convertToShares
-        # or absence of explicit rounding
+        # Any round-up idiom inside convertToShares favours the depositor.
         has_roundup_in_shares = bool(re.search(
-            r"convertToShares[^}]*Math\.(ceilDiv|mulDiv[^)]*Rounding\.Ceil)",
+            rf"convertToShares[^}}]*(?:{_ROUNDUP_IDIOMS})",
             source, re.DOTALL,
         ))
         checks.append(ErcComplianceCheck(
@@ -103,7 +117,7 @@ def _check_erc4626_rounding(source: str, contract: str) -> list[ErcComplianceChe
     # convertToAssets should round DOWN (favor vault)
     if re.search(r"\bconvertToAssets\b", source):
         has_roundup_in_assets = bool(re.search(
-            r"convertToAssets[^}]*Math\.(ceilDiv|mulDiv[^)]*Rounding\.Ceil)",
+            rf"convertToAssets[^}}]*(?:{_ROUNDUP_IDIOMS})",
             source, re.DOTALL,
         ))
         checks.append(ErcComplianceCheck(
@@ -207,8 +221,10 @@ def _check_erc4337_validation(source: str, contract: str) -> list[ErcComplianceC
         severity="high" if has_forbidden else "",
     ))
 
-    # Must return correct magic value
-    has_magic = bool(re.search(r"0x[0-9a-fA-F]*|validationData|SIG_VALIDATION", source))
+    # Must return correct magic value. The old `0x[0-9a-fA-F]*` alternative
+    # matched the bare `0x` in essentially every file, so this could never fail —
+    # require the actual validationData / SIG_VALIDATION_* tokens. (#900)
+    has_magic = bool(re.search(r"validationData|SIG_VALIDATION", source))
     checks.append(ErcComplianceCheck(
         checkId="ERC4337-VALIDATE-02",
         ercStandard="ERC-4337",
