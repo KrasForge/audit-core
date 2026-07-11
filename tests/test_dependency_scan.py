@@ -9,7 +9,9 @@ from audit_core.phases.p1_fingerprinting.dependency_scan import (
     _build_dependencies,
     _collect_oz_imports,
     _FileScanResult,
+    _parse_semver,
     _scan_file,
+    _scan_lib_advisories,
     run_dependency_scan,
 )
 
@@ -438,3 +440,123 @@ def test_dependency_model_serialization():
     assert d["type"] == "oracle"
     assert d["files"] == ["Vault.sol"]
     assert d["bugFamilies"] == ["Staleness check missing"]
+
+
+# ── vendored lib/ submodule advisory tests (#919) ───────────────────────────
+
+
+def _vendor_oz(repo, version: str, *, dir_name: str = "openzeppelin-contracts"):
+    """Create a Foundry-style vendored OpenZeppelin submodule under lib/."""
+    lib = repo / "lib" / dir_name
+    lib.mkdir(parents=True)
+    (lib / "package.json").write_text(
+        f'{{"name": "@openzeppelin/contracts", "version": "{version}"}}'
+    )
+
+
+def test_parse_semver():
+    assert _parse_semver("4.8.0") == (4, 8, 0)
+    assert _parse_semver("v4.9.3") == (4, 9, 3)
+    assert _parse_semver("5.0") == (5, 0)
+    assert _parse_semver("") is None
+    assert _parse_semver(None) is None
+    assert _parse_semver("deadbeef") is None  # commit SHA → no version
+    # ordering that gates the advisory
+    assert _parse_semver("4.8.0") < (4, 9, 3)
+    assert not _parse_semver("4.9.3") < (4, 9, 3)
+    assert not _parse_semver("5.0.0") < (4, 9, 3)
+
+
+def test_lib_advisory_vulnerable_oz(tmp_path):
+    """Foundry repo (no package.json) with vendored OZ 4.8.0 → advisory."""
+    _vendor_oz(tmp_path, "4.8.0")
+    assert not (tmp_path / "package.json").exists()
+
+    hits = _scan_lib_advisories(tmp_path)
+    assert len(hits) == 1
+    hit = hits[0]
+    assert hit.package == "@openzeppelin/contracts"
+    assert hit.version == "4.8.0"
+    assert "4.9.3" in hit.advisory
+    assert hit.path == "lib/openzeppelin-contracts"
+
+
+def test_lib_advisory_safe_oz(tmp_path):
+    """A patched OZ version (>= 4.9.3) surfaces no advisory."""
+    _vendor_oz(tmp_path, "4.9.3")
+    assert _scan_lib_advisories(tmp_path) == []
+
+    # And a later major line is likewise clean.
+    (tmp_path / "lib" / "openzeppelin-contracts" / "package.json").write_text(
+        '{"name": "@openzeppelin/contracts", "version": "5.0.0"}'
+    )
+    assert _scan_lib_advisories(tmp_path) == []
+
+
+def test_lib_advisory_no_lib_dir(tmp_path):
+    """Degrades gracefully when there is no lib/ directory."""
+    assert _scan_lib_advisories(tmp_path) == []
+
+
+def test_lib_advisory_unknown_version_not_flagged(tmp_path):
+    """A submodule pin exposing no parseable version is not false-flagged."""
+    lib = tmp_path / "lib" / "openzeppelin-contracts"
+    lib.mkdir(parents=True)
+    # No package.json (bare submodule checkout) → version undetermined.
+    assert _scan_lib_advisories(tmp_path) == []
+
+
+def test_lib_advisory_solmate_version_independent(tmp_path):
+    """Solmate SafeTransferLib caveat fires on presence (no version gate)."""
+    lib = tmp_path / "lib" / "solmate"
+    lib.mkdir(parents=True)
+    (lib / "package.json").write_text('{"name": "solmate", "version": "6.8.0"}')
+
+    hits = _scan_lib_advisories(tmp_path)
+    assert len(hits) == 1
+    assert "SafeTransferLib" in hits[0].advisory
+
+
+def test_run_dependency_scan_foundry_lib_cve(tmp_path):
+    """End-to-end: a Foundry repo (no package.json) with a vulnerable vendored
+    OZ version surfaces a lib-advisories raw artifact; a safe one does not."""
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "Token.sol").write_text(
+        """
+pragma solidity ^0.8.0;
+contract Token { uint256 public total; }
+"""
+    )
+    _vendor_oz(tmp_path, "4.8.0")
+    out = tmp_path / "out"
+
+    run_dependency_scan(
+        tmp_path,
+        scope={},
+        fingerprint={},
+        provenance={},
+        output_dir=out,
+        skip_tools=False,  # exercise the CVE audit path (offline lib scan)
+    )
+
+    advisory_file = out / "raw" / "lib-advisories.txt"
+    assert advisory_file.exists()
+    body = advisory_file.read_text()
+    assert "@openzeppelin/contracts" in body
+    assert "4.9.3" in body
+
+    # Safe version → no advisory artifact written.
+    (tmp_path / "lib" / "openzeppelin-contracts" / "package.json").write_text(
+        '{"name": "@openzeppelin/contracts", "version": "4.9.3"}'
+    )
+    out2 = tmp_path / "out2"
+    run_dependency_scan(
+        tmp_path,
+        scope={},
+        fingerprint={},
+        provenance={},
+        output_dir=out2,
+        skip_tools=False,
+    )
+    assert not (out2 / "raw" / "lib-advisories.txt").exists()
