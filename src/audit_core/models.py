@@ -2637,6 +2637,11 @@ class ValidatedFinding:
     redTeamReason: str = ""
     sourcePhase: str = ""
     sourceId: str = ""
+    # Carried from the 6A ExploitCandidate so P7 can resolve the access level
+    # (privileged vs permissionless) — 7A reads these off the finding. (#1178)
+    requiredActor: str = ""
+    actorTrustLevel: str = ""
+    privilegeFlag: str = ""
 
 
 @dataclass
