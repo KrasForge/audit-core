@@ -44,5 +44,6 @@
       "monitorRef": ""
     }
   ],
-  "chainedExploits": []
+  "chainedExploits": [],
+  "tokenCompatibility": {}
 }

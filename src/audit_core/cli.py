@@ -4179,6 +4179,12 @@ def _cmd_report_write(args: argparse.Namespace) -> None:
         getattr(args, "exploit_chains", None), p6_dir / "exploit-chains.json",
         None, "exploit-chains.json",
     )
+    # p1.2.3 value-flow scan's weird-ERC20 / token-compatibility analysis; folded
+    # into report.json's tokenCompatibility section. Absent → clean no-op. (#1297)
+    value_flow = _load_json(
+        getattr(args, "value_flow", None), p1_dir / "value-flow.json",
+        None, "value-flow.json",
+    )
     scope = _load_json(
         args.scope, p0_dir / "scope.json", repo / "scope.json", "scope.json",
     )
@@ -4194,6 +4200,7 @@ def _cmd_report_write(args: argparse.Namespace) -> None:
         repo, report_prep, report_validation, triaged_findings,
         validated_findings, scope, fingerprint, threat_model,
         exploit_chains=exploit_chains,
+        value_flow=value_flow,
         output_dir=p8_dir,
     )
 

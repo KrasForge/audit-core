@@ -2190,6 +2190,89 @@ def _render_disclosure(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _token_compat_sections(
+    tc: dict,
+) -> list[tuple[str, list[str], list[list[str]]]]:
+    """Flatten a report's ``tokenCompatibility`` payload (p1's weird-ERC20 /
+    token-compatibility analysis, #1297) into ``(title, headers, rows)``
+    subsections shared by the markdown + HTML report renderers. Only sub-analyses
+    with rows are emitted, so an empty or partial payload yields fewer/no sections.
+    """
+    sections: list[tuple[str, list[str], list[list[str]]]] = []
+
+    matrix = tc.get("tokenCompatibilityMatrix") or []
+    if matrix:
+        rows: list[list[str]] = []
+        for e in matrix:
+            row = [e.get("function", ""), e.get("file", "")]
+            for key in ("feeOnTransfer", "rebasing", "erc777Callback",
+                        "zeroDecimals", "noReturnTransfer", "pausable", "blocklist"):
+                chk = e.get(key) or {}
+                pat = chk.get("pattern", "")
+                row.append(("Y" if chk.get("safe") else "N") + (f" ({pat})" if pat else ""))
+            rows.append(row)
+        sections.append((
+            "Weird-ERC20 Compatibility Matrix",
+            ["Function", "File", "Fee-on-Transfer", "Rebasing", "ERC-777",
+             "Zero Decimals", "No-Return", "Pausable", "Blocklist"],
+            rows,
+        ))
+
+    approvals = tc.get("approvalExposure") or []
+    if approvals:
+        sections.append((
+            "Approval Exposure",
+            ["File", "Line", "Token", "Spender", "Amount", "Upgradeable",
+             "Revocation", "Risk", "Note"],
+            [[a.get("file", ""), str(a.get("line", "")), a.get("token", ""),
+              a.get("spender", ""), a.get("amount", ""),
+              "Yes" if a.get("spenderUpgradeable") else "No",
+              "Yes" if a.get("revocationExists") else "No",
+              a.get("risk", ""), a.get("note", "")] for a in approvals],
+        ))
+
+    permit2 = tc.get("permit2Usage") or []
+    if permit2:
+        sections.append((
+            "Permit2 Usage",
+            ["File", "Line", "Kind", "Token", "Spender", "Amount", "Expiration",
+             "Risk", "Note"],
+            [[p.get("file", ""), str(p.get("line", "")), p.get("kind", ""),
+              p.get("token", ""), p.get("spender", ""), p.get("amount", ""),
+              p.get("expiration", ""), p.get("risk", ""), p.get("note", "")]
+             for p in permit2],
+        ))
+
+    sig = tc.get("signatureSemantics") or {}
+    sig_rows: list[list[str]] = []
+    if isinstance(sig, dict):
+        for category, entries in sig.items():
+            for e in (entries or []):
+                if isinstance(e, dict):
+                    sig_rows.append([
+                        category, e.get("file", ""), str(e.get("line", "")),
+                        e.get("pattern", ""), e.get("risk", ""), e.get("note", ""),
+                    ])
+    if sig_rows:
+        sections.append((
+            "Signature-Scheme Risks",
+            ["Category", "File", "Line", "Pattern", "Risk", "Note"],
+            sig_rows,
+        ))
+
+    returns = tc.get("returnValueAssumptions") or []
+    if returns:
+        sections.append((
+            "Unchecked Return-Value Sites",
+            ["File", "Line", "External Call", "Handling", "Risk", "Note"],
+            [[r.get("file", ""), str(r.get("line", "")), r.get("externalCall", ""),
+              r.get("returnHandling", ""), r.get("risk", ""), r.get("note", "")]
+             for r in returns],
+        ))
+
+    return sections
+
+
 def _render_report(d: dict) -> str:
     parts: list[str] = [_h1("Audit Report")]
 
@@ -2263,6 +2346,14 @@ def _render_report(d: dict) -> str:
                 ))
             if chain.get("pocScaffoldPath"):
                 parts.append(f"**PoC scaffold:** {_code(chain['pocScaffoldPath'])}")
+
+    token_compat = d.get("tokenCompatibility", {}) or {}
+    tc_sections = _token_compat_sections(token_compat) if token_compat else []
+    if tc_sections:
+        parts.append(_h2("Token & Signature Compatibility"))
+        for title, headers, rows in tc_sections:
+            parts.append(_h3(title))
+            parts.append(_table(headers, rows))
 
     trace = d.get("traceability", [])
     if trace:
@@ -3119,6 +3210,19 @@ def _render_report_html(d: dict) -> str:
                     )
                 parts.append("<table>" + "".join(rows) + "</table>")
             parts.append("</div>")
+
+    token_compat = d.get("tokenCompatibility", {}) or {}
+    tc_sections = _token_compat_sections(token_compat) if token_compat else []
+    if tc_sections:
+        parts.append("<h2>Token &amp; Signature Compatibility</h2>")
+        for tc_title, tc_headers, tc_rows in tc_sections:
+            parts.append(f"<h3>{_esc(tc_title)}</h3>")
+            head = "<tr>" + "".join(f"<th>{_esc(h)}</th>" for h in tc_headers) + "</tr>"
+            body = "".join(
+                "<tr>" + "".join(f"<td>{_esc(c)}</td>" for c in tc_row) + "</tr>"
+                for tc_row in tc_rows
+            )
+            parts.append(f"<table>{head}{body}</table>")
 
     trace = d.get("traceability", []) or []
     if trace:
