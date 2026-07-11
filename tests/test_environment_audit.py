@@ -1021,6 +1021,21 @@ impl Vault {
         assert any("push0" in a for a in assumptions)
         assert any("fee" in a for a in assumptions)
 
+    def test_chain_checks_read_from_environment_artifact(self, tmp_path):
+        # #913: chainChecks is a field of environment.json, not fingerprint.json.
+        # With it absent from the fingerprint, the environment artifact must
+        # still drive the PUSH0 / multi-chain assumptions.
+        fp = {"ercsDetected": ["ERC-20"]}  # NO chainChecks here
+        environment = {"chainChecks": {"push0Risk": True,
+                                       "targetChains": ["ethereum", "zksync"]}}
+        result = run_environment_audit(
+            tmp_path, fp, {}, {}, {}, {}, {},
+            environment=environment, output_dir=tmp_path, skip_tools=True,
+        )
+        assumptions = [a.assumption.lower() for a in result.environmentAssumptions]
+        assert any("push0" in a for a in assumptions)
+        assert any("identical evm opcode" in a for a in assumptions)
+
     def test_soroban_saves_raw(self, tmp_path):
         fp = {"framework": "soroban", "storagePatterns": {"persistent": 1}}
         run_environment_audit(tmp_path, fp, {}, {}, {}, {}, {}, output_dir=tmp_path, skip_tools=True)

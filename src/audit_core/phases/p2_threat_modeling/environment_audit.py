@@ -733,11 +733,18 @@ def _assumptions_from_scope(scope: dict) -> list[EnvironmentAssumption]:
     return results
 
 
-def _assumptions_from_chain_checks(fingerprint: dict) -> list[EnvironmentAssumption]:
-    """Generate assumptions from Phase 1 chainChecks and transient storage signals."""
+def _assumptions_from_chain_checks(
+    fingerprint: dict, environment: dict | None = None,
+) -> list[EnvironmentAssumption]:
+    """Generate assumptions from Phase 1 chainChecks and transient storage signals.
+
+    ``chainChecks`` is a field of ``environment.json`` (the Environment model),
+    not ``fingerprint.json`` — reading it off the fingerprint left this whole
+    body dead. Fall back to the fingerprint for older artifacts. (#913)
+    """
     results: list[EnvironmentAssumption] = []
 
-    cc = fingerprint.get("chainChecks", {})
+    cc = (environment or {}).get("chainChecks") or fingerprint.get("chainChecks", {})
     if cc:
         if cc.get("push0Risk"):
             results.append(EnvironmentAssumption(
@@ -1025,6 +1032,7 @@ def run_environment_audit(
     scope: dict,
     existing_tm: dict,
     *,
+    environment: dict | None = None,
     output_dir: Path | None = None,
     skip_tools: bool = False,
 ) -> ThreatModel:
@@ -1050,7 +1058,7 @@ def run_environment_audit(
         assumptions.extend(_assumptions_from_soroban_fingerprint(fingerprint))
         assumptions.extend(_assumptions_from_soroban_token(fingerprint))
     else:
-        assumptions.extend(_assumptions_from_chain_checks(fingerprint))
+        assumptions.extend(_assumptions_from_chain_checks(fingerprint, environment))
         # Weird-ERC20 checklist
         assumptions.extend(_assumptions_from_weird_erc20(fingerprint))
         # ERC-20 verifier tool

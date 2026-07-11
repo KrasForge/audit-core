@@ -1164,8 +1164,10 @@ async def environment_audit(
     actors = _upstream(o, "p1_fingerprinting", "actors.json")
     scope = _upstream(o, "p0_scoping", "scope.json")
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
+    environment = _upstream(o, "p1_fingerprinting", "environment.json") or None
     result = run_environment_audit(
         r, fp, atk, vf, actors, scope, tm,
+        environment=environment,
         output_dir=p2, skip_tools=skip_tools,
     )
     out = tm.copy()
