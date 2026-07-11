@@ -779,6 +779,70 @@ class TestPlatformLabelValidity:
         assert spf.platformRubric.suggestedSeverity == "invalid"
 
 
+# ── #1189  Cantina Likelihood × Impact grid ─────────────────────────────
+
+class TestCantinaLIGrid:
+    """Cantina grades severity off an explicit Likelihood × Impact grid (7.3.4),
+    not Code4rena's assets-at-risk tier collapse. (#1189)"""
+
+    def _grade(self, sev, access, scope, conf, impact="theft", poc=True):
+        label, _rules = apply_platform_rubric(
+            sev, access, scope, conf, poc, impact, "cantina",
+        )
+        return label
+
+    def test_grid_matches_published_table(self):
+        # The full 3×3 grid exactly as published in 7.3.4 / 7.1.3.
+        from audit_core.phases.p7_severity_triage.automated_severity_prep import (
+            _CANTINA_LI_GRID,
+        )
+        assert _CANTINA_LI_GRID == {
+            ("high", "high"): "Critical",
+            ("high", "medium"): "High",
+            ("high", "low"): "Medium",
+            ("medium", "high"): "High",
+            ("medium", "medium"): "Medium",
+            ("medium", "low"): "Low",
+            ("low", "high"): "Medium",
+            ("low", "medium"): "Low",
+            ("low", "low"): "Informational",
+        }
+
+    def test_permissionless_drain_is_critical(self):
+        # Worked example: High impact × High likelihood → Critical.
+        assert self._grade(
+            "Critical", "permissionless", "protocol-wide", "high",
+        ) == "Critical"
+
+    def test_trusted_actor_high_impact_is_medium(self):
+        # Doc rule: a trusted-actor precondition pushes Likelihood to Low;
+        # High impact × Low likelihood → Medium (not High).
+        assert self._grade(
+            "High", "privileged", "protocol-wide", "high", impact="permanent-freeze",
+        ) == "Medium"
+
+    def test_low_impact_low_likelihood_is_informational(self):
+        # Sub-Medium impact + trusted actor → Informational cell.
+        assert self._grade(
+            "Low", "privileged", "single-user", "high", impact="misconfiguration",
+        ) == "Informational"
+
+    def test_single_user_demotes_impact(self):
+        # A single-user (bounded) scope demotes High impact to the Medium band:
+        # Medium impact × High likelihood → High.
+        assert self._grade(
+            "Critical", "permissionless", "single-user", "high",
+        ) == "High"
+
+    def test_cantina_skips_generic_caps(self):
+        # Cantina grades purely via the grid — the C4-style low-confidence
+        # generic cap must not fire; a high-impact, permissionless, low-confidence
+        # finding reads Impact High × Likelihood Medium → High (not capped away).
+        assert self._grade(
+            "Critical", "permissionless", "protocol-wide", "low",
+        ) == "High"
+
+
 # ── Orchestrator ─────────────────────────────────────────────────────────
 
 class TestRunAutomatedSeverityPrep:

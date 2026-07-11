@@ -468,17 +468,78 @@ def _rubric_code4rena(sev: str, ctx: dict) -> tuple[str, list[str]]:
     return sev, rules
 
 
+# Cantina's Likelihood × Impact grid (7.3.4 / 7.1.3). Keyed
+# ``(likelihood, impact)`` with both axes in {"high","medium","low"}; the cell
+# is the reported severity. This is the exact published grid — Cantina makes it
+# the primary grading mechanism rather than a compressed tier list.
+_CANTINA_LI_GRID: dict[tuple[str, str], str] = {
+    ("high", "high"): "Critical",
+    ("high", "medium"): "High",
+    ("high", "low"): "Medium",
+    ("medium", "high"): "High",
+    ("medium", "medium"): "Medium",
+    ("medium", "low"): "Low",
+    ("low", "high"): "Medium",
+    ("low", "medium"): "Low",
+    ("low", "low"): "Informational",
+}
+
+
+def _cantina_impact_axis(ctx: dict) -> str:
+    """Grade Cantina's Impact axis (7.3.4).
+
+    ``typicalSeverity`` already encodes impact-in-isolation from the 7.1
+    impact-category table, so it seeds the axis: Critical/High impact → High,
+    Medium → Medium, sub-Medium → Low. A single-user (bounded) scope is
+    "constrained/partial value loss", which demotes an otherwise-High impact to
+    the Medium band.
+    """
+    sev = (ctx.get("severity") or "").strip().lower()
+    if sev in ("critical", "high"):
+        impact = "high"
+    elif sev == "medium":
+        impact = "medium"
+    else:
+        impact = "low"
+    if impact == "high" and ctx.get("scope") == "single-user":
+        impact = "medium"
+    return impact
+
+
+def _cantina_likelihood_axis(ctx: dict) -> str:
+    """Grade Cantina's Likelihood axis (7.3.4).
+
+    A trusted/privileged-actor precondition pushes likelihood to Low; a path
+    gated on a specific state/condition is Medium; a cheap, unprivileged path in
+    normal operation is High. Low auto-confidence in the exploit path demotes an
+    otherwise-High likelihood to Medium.
+    """
+    access = ctx.get("accessLevel") or ""
+    if access == "privileged":
+        return "low"
+    if access == "conditional":
+        return "medium"
+    # permissionless / normal operation
+    if ctx.get("confidence") == "low":
+        return "medium"
+    return "high"
+
+
 def _rubric_cantina(sev: str, ctx: dict) -> tuple[str, list[str]]:
-    """Cantina assets-at-risk rubric (own entry, not aliased to Code4rena)."""
-    rules: list[str] = []
-    if (not ctx["isDirectLoss"] and ctx["scope"] == "single-user"
-            and sev in ("Critical", "High")):
-        rules.append("Cantina: no direct theft/insolvency and single-user scope caps at Medium")
-        sev = "Medium"
-    if ctx["confidence"] == "low" and not ctx["hasFundLoss"] and sev in ("Medium", "Low"):
-        rules.append("Cantina: low-confidence non-fund-loss issue drops to QA (Low)")
-        sev = "Low"
-    return sev, rules
+    """Cantina Likelihood × Impact grid (7.3.4).
+
+    Cantina grades severity as the product of an Impact axis and a Likelihood
+    axis read off an explicit grid — not Code4rena's assets-at-risk tier
+    collapse. Grade the two axes independently, then read the cell where they
+    meet; that cell is the reported severity.
+    """
+    impact = _cantina_impact_axis(ctx)
+    likelihood = _cantina_likelihood_axis(ctx)
+    graded = _CANTINA_LI_GRID[(likelihood, impact)]
+    return graded, [
+        f"Cantina L×I grid (7.3.4): Impact {impact} × Likelihood {likelihood} "
+        f"→ {graded}"
+    ]
 
 
 def _rubric_codehawks(sev: str, ctx: dict) -> tuple[str, list[str]]:
@@ -565,9 +626,15 @@ def apply_platform_rubric(
     ctx = _rubric_context(
         typical_sev, access_level, scope, confidence, has_poc, impact_category,
     )
+    rule_fn = PLATFORM_RULES.get(platform)
+    # Cantina grades purely through its Likelihood × Impact grid (7.3.4). The
+    # generic caps are a Code4rena-style tier collapse that would double-count
+    # the same access/confidence signals the grid's Likelihood axis already
+    # reads, so Cantina bypasses them and grades straight off the grid.
+    if platform == "cantina" and rule_fn is not None:
+        return rule_fn(typical_sev, ctx)
     sev, rules = _apply_generic_caps(typical_sev, ctx)
     ctx["severity"] = sev
-    rule_fn = PLATFORM_RULES.get(platform)
     if rule_fn is not None:
         sev, platform_rules = rule_fn(sev, ctx)
         rules.extend(platform_rules)
