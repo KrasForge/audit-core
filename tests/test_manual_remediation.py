@@ -74,6 +74,63 @@ def test_derive_statuses_poc_neutralised_is_fixed() -> None:
     assert statuses[0].verdict == "accept"
 
 
+def test_derive_statuses_honours_documented_verified_status() -> None:
+    # #1230: an auditor hand-editing remediation.json per doc 9.5's *documented*
+    # schema writes status="verified" (the historical doc vocabulary). Before the
+    # reconciliation this hit the else branch and was silently demoted to
+    # "acknowledged" — a verified fix downgraded. It must now be honoured and map
+    # to "fixed", even without the separate rootCauseAddressed flag, since
+    # "verified" already asserts a complete, root-caused fix.
+    from audit_core.models import RemediationReview
+    remediation = {"fixes": [{"findingId": "H-01", "status": "verified"}]}
+    statuses = derive_statuses(remediation, RemediationReview(), {})
+    assert statuses[0].status == "fixed"
+    assert statuses[0].verdict == "accept"
+
+
+def test_derive_statuses_documented_vocabulary_mapped_not_demoted() -> None:
+    # #1230: the full documented fixes[].status vocabulary maps to the final
+    # enum instead of falling through to "acknowledged".
+    from audit_core.models import RemediationReview
+    cases = {
+        "verified": "fixed",
+        "incomplete": "partial",
+        "new-issue-introduced": "partial",
+        "not-fixed": "acknowledged",
+    }
+    for doc_status, expected in cases.items():
+        remediation = {"fixes": [{
+            "findingId": "H-01", "status": doc_status,
+            "rootCauseAddressed": True,
+        }]}
+        statuses = derive_statuses(remediation, RemediationReview(), {})
+        assert statuses[0].status == expected, (doc_status, statuses[0].status)
+
+
+def test_derive_statuses_documented_poc_still_passes_refutes() -> None:
+    # #1230: the documented pocResult spelling "still-passes" (== the code's
+    # "exploit-still-works") is recognised as a refutation, so a fix an auditor
+    # marked "verified" but whose re-run PoC still lands is caught, not accepted.
+    from audit_core.models import RemediationReview
+    remediation = {"fixes": [{
+        "findingId": "H-01", "status": "verified", "rootCauseAddressed": True,
+        "pocResult": "still-passes",
+    }]}
+    statuses = derive_statuses(remediation, RemediationReview(), {})
+    assert statuses[0].status == "partial"
+    assert statuses[0].verdict == "reject"
+
+
+def test_derive_statuses_fix_referenced_still_acknowledged() -> None:
+    # #1230 compat guard: the #1221 code vocabulary is untouched — a
+    # "fix-referenced" verdict (commit names the finding, no substantive change)
+    # is not in the legacy map and still resolves to "acknowledged".
+    from audit_core.models import RemediationReview
+    remediation = {"fixes": [{"findingId": "H-01", "status": "fix-referenced"}]}
+    statuses = derive_statuses(remediation, RemediationReview(), {})
+    assert statuses[0].status == "acknowledged"
+
+
 def test_derive_residual_risks_skips_fixed() -> None:
     from audit_core.models import RemediationStatus
     statuses = [

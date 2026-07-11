@@ -106,6 +106,38 @@ def _fix_status_map(remediation: dict) -> dict[str, dict]:
     return out
 
 
+# ── doc↔code enum compatibility (#1230) ────────────────────────────────
+#
+# doc 9.5 historically documented the fix-verification vocabulary as
+# ``verified | incomplete | new-issue-introduced | not-fixed`` (status) and
+# ``now-reverts | still-passes | n/a`` (pocResult), but 9A actually emits
+# ``fix-identified | fix-referenced | no-fix-found`` and
+# ``exploit-neutralised | exploit-still-works | not-runnable``. The doc has been
+# reconciled to the code values, but an auditor who hand-edited
+# ``remediation.json`` against the older doc must still be honoured — not
+# silently demoted to ``acknowledged`` when the documented spelling falls through
+# to the ``else`` branch below. Normalise the documented spellings to the code
+# vocabulary before deriving the per-finding status. Each status maps to
+# ``(code status, rootCauseAddressed)`` so the auditor's intent — ``verified``
+# ⇒ a complete, root-caused fix ⇒ ``fixed`` — is preserved regardless of the
+# separate ``rootCauseAddressed`` flag.
+_LEGACY_FIX_STATUS: dict[str, tuple[str, bool]] = {
+    "verified": ("fix-identified", True),
+    "incomplete": ("fix-identified", False),
+    "new-issue-introduced": ("fix-identified", False),
+    "not-fixed": ("no-fix-found", False),
+}
+
+# Documented pocResult spellings → the code vocabulary ``reexecute_poc`` emits,
+# so a documented ``still-passes`` is recognised as a refutation rather than
+# ignored. (#1230)
+_LEGACY_POC_RESULT: dict[str, str] = {
+    "now-reverts": "exploit-neutralised",
+    "still-passes": "exploit-still-works",
+    "n/a": "not-runnable",
+}
+
+
 def derive_statuses(
     remediation: dict,
     review: RemediationReview,
@@ -138,10 +170,21 @@ def derive_statuses(
             ))
             continue
 
+        # Normalise any legacy documented spellings (doc 9.5, pre-#1230) to the
+        # code vocabulary so a remediation.json hand-edited against the old doc
+        # is honoured, not demoted. Code values pass through unchanged. (#1230)
+        raw_status = (fix.get("status") or "").strip()
+        if raw_status in _LEGACY_FIX_STATUS:
+            fix_status, root_cause = _LEGACY_FIX_STATUS[raw_status]
+        else:
+            fix_status = raw_status
+            root_cause = bool(fix.get("rootCauseAddressed"))
+
         # PoC re-run / regression signals — the phase-9 gate is "re-run each
         # PoC; it must now revert" (9.md:66). A fix commit merely touching the
         # finding's file is not verification.
         poc = (fix.get("pocResult") or "").strip()
+        poc = _LEGACY_POC_RESULT.get(poc, poc)
         regression = (fix.get("regressionResult") or "").strip()
         poc_refutes = poc == "exploit-still-works"
         regression_fails = regression == "fail"
@@ -151,17 +194,14 @@ def derive_statuses(
             status = "mitigated"
         elif rv is not None and rv.incompleteFix:
             status = "partial"
-        elif fix.get("status") == "no-fix-found":
+        elif fix_status == "no-fix-found":
             status = "acknowledged"
         elif poc_refutes or regression_fails:
             # Re-run PoC still lands, or the fix breaks the suite → NOT fixed.
             status = "partial"
-        elif (
-            fix.get("status") == "fix-identified"
-            and fix.get("rootCauseAddressed")
-        ):
+        elif fix_status == "fix-identified" and root_cause:
             status = "fixed"
-        elif fix.get("status") == "fix-identified":
+        elif fix_status == "fix-identified":
             status = "partial"
         else:
             status = "acknowledged"

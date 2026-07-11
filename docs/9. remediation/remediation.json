@@ -3,12 +3,20 @@
     {
       "findingId": "",
       "commitHash": "",
-      "status": "verified | incomplete | new-issue-introduced | not-fixed",
+      "status": "fix-identified | fix-referenced | no-fix-found",
       "rootCauseAddressed": true,
-      "pocResult": "now-reverts | still-passes | n/a",
-      "regressionResult": "all-pass | new-failures",
+      "pocResult": "exploit-neutralised | exploit-still-works | not-runnable",
+      "regressionResult": "pass | fail",
       "storageLayoutSafe": true,
       "notes": ""
+    }
+  ],
+  "statuses": [
+    {
+      "findingId": "",
+      "status": "fixed | partial | mitigated | acknowledged | disputed",
+      "verdict": "accept | reject",
+      "note": ""
     }
   ],
   "deployment": {
