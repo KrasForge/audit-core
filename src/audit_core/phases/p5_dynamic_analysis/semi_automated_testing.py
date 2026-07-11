@@ -575,7 +575,9 @@ _DEFAULT_ECHIDNA_CONFIG = {
     "testLimit": 50000,
     "seqLen": 100,
     "deployer": "0x10000",
-    "sender": ["0x20000", "0x30000"],
+    # Multiple senders (docs want 3-5) so multi-user accounting bugs — where one
+    # actor's action must be exploitable by another — are reachable. (#1129)
+    "sender": ["0x20000", "0x30000", "0x40000", "0x50000"],
     "shrinkLimit": 5000,
 }
 
@@ -719,6 +721,9 @@ def configure_fuzz_campaigns(
         foundry_cfg = {
             "fuzzRuns": max(fuzz_runs, 256),
             "depth": inferred.get("seqLen", 100),
+            # docs warn against fail_on_revert=true (precondition reverts read as
+            # false invariant breaks); maps to foundry.toml [invariant]. (#1129)
+            "fail_on_revert": False,
         }
         campaigns.append(
             FuzzCampaign(
