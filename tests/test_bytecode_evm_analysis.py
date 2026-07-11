@@ -14,6 +14,7 @@ from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
     _build_jumpdest_reachability,
     _build_notes,
     _clean_hex,
+    _code_hex,
     _collect_bytecodes,
     _disassemble_opcodes,
     _extract_dispatcher_selectors,
@@ -59,6 +60,24 @@ class TestCleanHex:
 
     def test_empty(self):
         assert _clean_hex("") == ""
+
+
+# ── _code_hex (metadata strip before code walkers, #1039) ──────────────────
+
+
+class TestCodeHex:
+    def test_strips_cbor_metadata_footer(self):
+        # code "00" (STOP) + metadata "5b5b" (two 0x5b bytes) + 2-byte length
+        # "0002"; _strip_metadata reads the trailing length and removes both the
+        # metadata and the length bytes, leaving only the code.
+        assert _code_hex("005b5b0002") == "00"
+
+    def test_leaves_code_without_valid_footer(self):
+        # The trailing 2 bytes do not encode a valid interior length → unchanged.
+        assert _code_hex("6001600155") == "6001600155"
+
+    def test_strips_0x_prefix(self):
+        assert _code_hex("0x6001") == "6001"
 
 
 # ── _collect_bytecodes ────────────────────────────────────────────────────
@@ -919,6 +938,17 @@ class TestRunJumpdestDeadCodeAnalysis:
         result = run_jumpdest_dead_code_analysis(bc, tmp_path, output_dir=tmp_path)
         detectors = [f.detector for f in result.findings]
         assert "jumpdest-dead-code" in detectors
+
+    def test_metadata_jumpdest_not_phantom_dead_code(self, tmp_path: Path):
+        # #1039: a 0x5b that lives only in the trailing CBOR metadata footer must
+        # not be disassembled as a phantom unreachable JUMPDEST. Code is a single
+        # STOP; the two 0x5b bytes are metadata, and the "0002" length lets
+        # _code_hex strip them before reachability analysis.
+        bc_hex = "00" + "5b5b" + "0002"
+        bc = [{"label": "M", "bytecode": bc_hex}]
+        result = run_jumpdest_dead_code_analysis(bc, tmp_path, output_dir=tmp_path)
+        detectors = [f.detector for f in result.findings]
+        assert "jumpdest-dead-code" not in detectors
 
     def test_summary_finding_always_present_when_jumpdests_exist(self, tmp_path: Path):
         bc_hex = bytes([0x60, 0x04, 0x56, 0xfe, 0x5b, 0x00]).hex()

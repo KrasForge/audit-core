@@ -853,7 +853,7 @@ def run_opcode_frequency_analysis(
 
     for target in bytecodes:
         label = target["label"]
-        bc = target["bytecode"]
+        bc = _code_hex(target["bytecode"])
         if not bc:
             continue
 
@@ -994,6 +994,21 @@ def _strip_metadata(hex_bc: str) -> str:
     return bc
 
 
+def _code_hex(raw: str) -> str:
+    """Clean hex and strip the trailing CBOR metadata for the code walkers.
+
+    The opcode-frequency, dispatcher, jumpdest-reachability, transient-storage,
+    CREATE2 and gas walkers (plus upgrade-diff) all disassemble this hex and
+    correlate PCs.  Leaving the CBOR metadata footer attached made those bytes
+    disassemble as code — inflating opcode entropy and turning a stray ``0x5b``
+    in the footer into a phantom "unreachable JUMPDEST".  Stripping once here
+    keeps every derived view (the opcode list and the raw ``bytes``) consistent.
+    Bytecode-similarity hashing deliberately keeps the raw form and does not use
+    this. (#1039)
+    """
+    return _strip_metadata(raw)
+
+
 def run_bytecode_similarity(
     bytecodes: list[dict],
     repo: Path,
@@ -1105,7 +1120,7 @@ def run_create2_metamorphic_scan(
 
     for target in bytecodes:
         label = target["label"]
-        bc = target["bytecode"]
+        bc = _code_hex(target["bytecode"])
         if not bc:
             continue
 
@@ -1362,7 +1377,7 @@ def run_dispatcher_topology_analysis(
 
     for target in bytecodes:
         label = target["label"]
-        raw_hex = _clean_hex(target["bytecode"])
+        raw_hex = _code_hex(target["bytecode"])
         if not raw_hex or len(raw_hex) < _DISPATCHER_MIN_SIZE * 2:
             continue
 
@@ -1480,7 +1495,7 @@ def run_transient_storage_analysis(
 
     for target in bytecodes:
         label = target["label"]
-        raw_hex = _clean_hex(target["bytecode"])
+        raw_hex = _code_hex(target["bytecode"])
         if not raw_hex:
             continue
 
@@ -1729,7 +1744,7 @@ def run_jumpdest_dead_code_analysis(
 
     for target in bytecodes:
         label = target["label"]
-        raw_hex = _clean_hex(target["bytecode"])
+        raw_hex = _code_hex(target["bytecode"])
         if not raw_hex or len(raw_hex) < 2:
             continue
 
@@ -1941,8 +1956,8 @@ def run_bytecode_upgrade_diff(
         )
 
     for pair_label, old_t, new_t in pairs:
-        old_hex = _clean_hex(old_t.get("bytecode", ""))
-        new_hex = _clean_hex(new_t.get("bytecode", ""))
+        old_hex = _code_hex(old_t.get("bytecode", ""))
+        new_hex = _code_hex(new_t.get("bytecode", ""))
         if not old_hex or not new_hex:
             continue
 
@@ -2237,7 +2252,7 @@ def run_function_gas_analysis(
 
     for target in bytecodes:
         label = target["label"]
-        raw_hex = _clean_hex(target["bytecode"])
+        raw_hex = _code_hex(target["bytecode"])
         if not raw_hex or len(raw_hex) < 2:
             continue
 
