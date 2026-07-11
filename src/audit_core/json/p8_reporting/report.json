@@ -26,7 +26,10 @@
       "disputeStatus": "none | disputed | resolved",
       "disputeNotes": "",
       "findingId": "",
-      "sourceId": ""
+      "sourceId": "",
+      "cwe": "",
+      "swc": "",
+      "status": "open | confirmed | acknowledged"
     }
   ],
   "informationals": [],

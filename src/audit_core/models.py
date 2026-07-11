@@ -3104,6 +3104,10 @@ class PreFilledFinding:
     # re-derivation that 8B.5 forgot (root cause of #1201). (#1281)
     findingId: str = ""
     sourceId: str = ""
+    # Vulnerability class carried from the triaged finding so 8C can derive
+    # CWE/SWC tags (8A.6) without re-inferring from prose. Empty when the
+    # upstream finding declared no classification. (#1208)
+    classification: str = ""
 
 
 @dataclass
@@ -3193,6 +3197,14 @@ class ReportFinding:
     # (CAND-001); `sourceId` is the original source id (F-001). (#1281)
     findingId: str = ""
     sourceId: str = ""
+    # 8A.6 — CWE/SWC taxonomy tags derived from the finding's vulnerability
+    # class, and a per-finding disposition status (open/confirmed/acknowledged;
+    # default "open"). Empty CWE/SWC when the class is unknown. These make the
+    # documented 8A.6 tagging structurally present so a future SARIF exporter
+    # (8A.7, #1293) has data to serialise. (#1208)
+    cwe: str = ""
+    swc: str = ""
+    status: str = "open"
 
 
 @dataclass

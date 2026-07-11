@@ -389,6 +389,67 @@ class TestPolishFindings:
             assert f.disputeStatus == "none"
 
 
+# ── 8A.6 — CWE/SWC tagging + per-finding status (#1208) ─────────────────
+
+
+class TestCweSwcStatus:
+    """Lock-in for #1208: report findings carry CWE/SWC tags + status.
+
+    A finding of a known class (reentrancy) gets its CWE/SWC populated; an
+    unknown class defaults to empty; a carried status is preserved; and the
+    fields round-trip through JSON serialisation.
+    """
+
+    def test_known_class_from_explicit_classification(self):
+        prep = {"preFilled": [{
+            "assignedId": "H-01", "title": "Vault drain",
+            "classification": "reentrancy",
+        }]}
+        f = polish_findings(prep, {})[0]
+        assert f.swc == "SWC-107"
+        assert f.cwe == "CWE-841"
+
+    def test_known_class_from_title_keyword_fallback(self):
+        # No explicit classification — derived from the title/root-cause prose.
+        prep = {"preFilled": [{
+            "assignedId": "H-01",
+            "title": "Cross-function reentrancy in withdraw()",
+        }]}
+        f = polish_findings(prep, {})[0]
+        assert f.swc == "SWC-107"
+        assert f.cwe == "CWE-841"
+
+    def test_unknown_class_defaults_empty(self):
+        prep = {"preFilled": [{
+            "assignedId": "L-01", "title": "Missing NatSpec comment",
+            "classification": "documentation-nit",
+        }]}
+        f = polish_findings(prep, {})[0]
+        assert f.cwe == ""
+        assert f.swc == ""
+
+    def test_status_defaults_open(self):
+        prep = {"preFilled": [{"assignedId": "H-01", "title": "x"}]}
+        assert polish_findings(prep, {})[0].status == "open"
+
+    def test_status_carried_when_present(self):
+        prep = {"preFilled": [{
+            "assignedId": "H-01", "title": "x", "status": "confirmed",
+        }]}
+        assert polish_findings(prep, {})[0].status == "confirmed"
+
+    def test_serialization_round_trips(self):
+        f = ReportFinding(
+            id="H-01", title="Reentrancy", cwe="CWE-841", swc="SWC-107",
+            status="acknowledged",
+        )
+        payload = json.dumps(f.__dict__)
+        restored = ReportFinding(**json.loads(payload))
+        assert restored.cwe == "CWE-841"
+        assert restored.swc == "SWC-107"
+        assert restored.status == "acknowledged"
+
+
 # ── 8C.3 — Platform-Specific Formatting ─────────────────────────────────
 
 

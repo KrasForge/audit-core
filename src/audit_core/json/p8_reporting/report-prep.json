@@ -29,7 +29,8 @@
       "poc": "",
       "recommendation": "",
       "findingId": "",
-      "sourceId": ""
+      "sourceId": "",
+      "classification": ""
     }
   ],
   "platformTemplate": "",

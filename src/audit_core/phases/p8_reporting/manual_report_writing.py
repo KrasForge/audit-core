@@ -24,6 +24,7 @@ from audit_core.models import (
     ReportMeta,
     TraceLink,
 )
+from audit_core.phases.p8_reporting.cwe_swc import cwe_swc_for
 from audit_core.runner import log, save_raw
 
 PHASE = "8C"
@@ -241,6 +242,11 @@ def polish_findings(
         if missing:
             notes_parts.append(f"Missing fields: {', '.join(missing)}")
 
+        # 8A.6 — derive CWE/SWC tags from the finding's vulnerability class
+        # (falling back to title/root-cause keywords when the upstream class is
+        # absent), and carry a per-finding status (default "open"). (#1208)
+        cwe, swc = cwe_swc_for(f)
+
         results.append(ReportFinding(
             id=aid,
             title=f.get("title", ""),
@@ -259,6 +265,10 @@ def polish_findings(
             # a stable id without re-deriving via report-prep.findingIds. (#1281)
             findingId=f.get("findingId", ""),
             sourceId=f.get("sourceId", ""),
+            # 8A.6 CWE/SWC tags + per-finding status. (#1208)
+            cwe=cwe,
+            swc=swc,
+            status=f.get("status") or "open",
         ))
 
     _log(f"polished {len(results)} findings")
