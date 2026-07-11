@@ -260,7 +260,10 @@ def polish_findings(
 _PLATFORM_FORMATS: dict[str, str] = {
     "code4rena": "markdown-c4",
     "c4": "markdown-c4",
-    "cantina": "markdown-c4",
+    # Cantina/CodeHawks/Hats each have their own report format, not C4's. (#1209)
+    "cantina": "markdown-cantina",
+    "codehawks": "markdown-codehawks",
+    "hats": "markdown-hats",
     "sherlock": "markdown-sherlock",
     "immunefi": "impact-first-immunefi",
     "private": "pdf-private",
@@ -286,10 +289,12 @@ def apply_platform_format(
             notes.append(f.platformNotes)
 
         if platform in ("code4rena", "c4", "cantina"):
-            # C4/Cantina require inline PoC for High/Critical
+            # C4 and Cantina both require an inline PoC for High/Critical; tag the
+            # note with the actual platform, not always "[C4]". (#1209)
             sev = (f.severity or "").lower()
             if sev in ("critical", "high") and not f.poc:
-                notes.append("[C4] Missing required inline PoC for High/Critical")
+                tag = "Cantina" if platform == "cantina" else "C4"
+                notes.append(f"[{tag}] Missing required inline PoC for High/Critical")
         elif platform == "sherlock":
             if not f.attackScenario:
                 notes.append("[Sherlock] Missing required detailed attack scenario")

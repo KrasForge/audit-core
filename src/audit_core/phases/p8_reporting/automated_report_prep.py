@@ -243,7 +243,10 @@ def prefill_finding_templates(
 _PLATFORM_TEMPLATES: dict[str, str] = {
     "code4rena": "markdown-c4",
     "c4": "markdown-c4",
-    "cantina": "markdown-c4",
+    # Cantina/CodeHawks/Hats each have their own report format, not C4's. (#1209)
+    "cantina": "markdown-cantina",
+    "codehawks": "markdown-codehawks",
+    "hats": "markdown-hats",
     "sherlock": "markdown-sherlock",
     "immunefi": "impact-first-immunefi",
     "private": "pdf-private",
