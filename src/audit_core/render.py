@@ -274,6 +274,24 @@ def _render_deployment_set(d: dict) -> str:
               f.get("childCount", -1), f.get("source", "")]
              for f in factories]))
 
+    discovered = d.get("discoveredChains", [])
+    if discovered:
+        parts.append(_h2(f"Undeclared chains discovered ({len(discovered)})"))
+        parts.append(_table(
+            ["Chain", "Chain id", "Address", "Source"],
+            [[c.get("chain", ""), c.get("chainId", 0),
+              _code(c.get("address", "")), c.get("source", "")]
+             for c in discovered]))
+
+    children = d.get("enumeratedChildren", [])
+    if children:
+        parts.append(_h2(f"Enumerated children ({len(children)})"))
+        parts.append(_table(
+            ["Address", "Kind", "Chain", "Label", "Source"],
+            [[_code(c.get("address", "")), c.get("kind", ""),
+              c.get("chain", ""), c.get("label", ""), c.get("source", "")]
+             for c in children]))
+
     unresolved = d.get("unresolved", [])
     if unresolved:
         parts.append(_h2(f"Unresolved ({len(unresolved)})"))

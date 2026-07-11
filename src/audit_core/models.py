@@ -283,6 +283,21 @@ class DeploymentChain:
 
 
 @dataclass
+class DiscoveredChain:
+    """An UNDECLARED chain where a declared/seed address has live bytecode.
+
+    Produced by same-address cross-chain probing (doc 0.6 step 1): the phase's
+    headline "missing chain" defense — a contract the client never listed in
+    scope but which exists on-chain on another chain.
+    """
+
+    chain: str = ""  # canonical chain name (registry) or numeric id string
+    chainId: int = 0
+    address: str = ""
+    source: str = ""  # onchain-crosschain
+
+
+@dataclass
 class DeploymentSet:
     chains: list[DeploymentChain] = field(default_factory=list)
     proxyImplementationPairs: list[ProxyImplPair] = field(default_factory=list)
@@ -291,6 +306,14 @@ class DeploymentSet:
     unresolved: list[str] = field(default_factory=list)
     onchainProbed: bool = False
     notes: str = ""
+    # Same-address cross-chain probing results — declared/seed addresses found
+    # live on chains NOT declared in scope (doc 0.6 step 1). Default empty;
+    # populated only by an on-chain probe with per-chain RPCs. (#891)
+    discoveredChains: list[DiscoveredChain] = field(default_factory=list)
+    # Factory-/beacon-/diamond-child instances enumerated on-chain
+    # (doc 0.6 steps 4–5): beacon implementations, factory-spawned instances,
+    # diamond facets. Default empty; populated only by an on-chain probe. (#891)
+    enumeratedChildren: list[ContractInstance] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)
