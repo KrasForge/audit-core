@@ -38,6 +38,72 @@ def _log(msg: str) -> None:
 # ── 9A.1  Fix Verification ─────────────────────────────────────────────
 
 
+# Finding keys that carry a source locus. Report findings (doc 9.1's delivered
+# set) don't carry these, so they're back-filled from the upstream finding of the
+# same id to keep the locus-precise fix check working. (#1231/#1221)
+_LOCUS_KEYS = ("file", "line", "startLine", "lineStart")
+
+
+def _locus_index(*sources: dict) -> dict[str, dict]:
+    """Map finding id → the upstream finding dict that carries its source locus."""
+    out: dict[str, dict] = {}
+    for src in sources:
+        for e in (src or {}).get("findings") or []:
+            if not isinstance(e, dict):
+                continue
+            fid = e.get("id") or e.get("findingId") or ""
+            if fid and fid not in out:
+                out[fid] = e
+    return out
+
+
+def resolve_fix_set(
+    report: dict | None,
+    findings: dict | None,
+    triage: dict | None = None,
+) -> dict:
+    """Return the canonical 9A fix-verification set.
+
+    Doc 9.1 defines the fix input as the *delivered* ``report.json`` ``findings[]``
+    (the post-triage set actually reported), not the p4 pre-triage
+    ``findings.json``. Verifying over the delivered set means findings dropped or
+    merged during triage are no longer "verified", and the verified set is exactly
+    the delivered set. (#1231)
+
+    Report findings carry no source locus, so each is back-filled with the
+    ``file``/``line`` of the upstream finding of the same id — matched directly,
+    then via the report's ``traceability`` ``sourceId`` when the report re-assigned
+    ids — preserving the locus-precise fix check (#1221). When no delivered report
+    is present the raw upstream set is used unchanged.
+    """
+    report_findings = (report or {}).get("findings") or []
+    if not report_findings:
+        return findings or triage or {}
+
+    locus = _locus_index(findings or {}, triage or {})
+    # report finding id → upstream source id, from the report's own traceability
+    src_of: dict[str, str] = {}
+    for link in (report or {}).get("traceability") or []:
+        if isinstance(link, dict):
+            rid, sid = link.get("findingId", ""), link.get("sourceId", "")
+            if rid and sid:
+                src_of[rid] = sid
+
+    resolved: list[dict] = []
+    for f in report_findings:
+        if not isinstance(f, dict):
+            continue
+        merged = dict(f)
+        fid = f.get("id") or f.get("findingId") or ""
+        up = locus.get(fid) or locus.get(src_of.get(fid, ""))
+        if up:
+            for key in _LOCUS_KEYS:
+                if key not in merged and key in up:
+                    merged[key] = up[key]
+        resolved.append(merged)
+    return {"findings": resolved}
+
+
 def verify_fixes(
     repo: Path,
     findings: dict,
@@ -78,6 +144,30 @@ def verify_fixes(
 
     _log(f"verified {len(verifications)} fixes")
     return verifications
+
+
+def _apply_storage_layout_safe(
+    fixes: list[FixVerification],
+    prior_review: dict | None,
+) -> None:
+    """Set each fix's ``storageLayoutSafe`` from the 9B fix-diff review.
+
+    Doc 9.1 lists "storage layout preserved?" as a fix-verification field, but 9A
+    never set it (it stayed default ``True``). The 9B review computes real
+    storage-layout safety per fix (``review.reviews[].storageLayoutSafe``); when a
+    prior review is present on disk — the idempotent 9A re-run after 9B (#1219) —
+    copy its per-finding verdict onto the 9A verification. With no review yet the
+    safe default stands. (#1231)
+    """
+    reviews = (prior_review or {}).get("reviews") or []
+    verdict = {
+        r["findingId"]: bool(r["storageLayoutSafe"])
+        for r in reviews
+        if isinstance(r, dict) and r.get("findingId") and "storageLayoutSafe" in r
+    }
+    for v in fixes:
+        if v.findingId in verdict:
+            v.storageLayoutSafe = verdict[v.findingId]
 
 
 def _poc_map(validated_findings: dict) -> dict[str, dict]:
@@ -748,10 +838,12 @@ def run_automated_remediation(
     repo: Path,
     findings: dict,
     *,
+    report: dict | None = None,
     deployment_info: dict | None = None,
     test_results: dict | None = None,
     triage_results: dict | None = None,
     validated_findings: dict | None = None,
+    prior_review: dict | None = None,
     fix_branch: str = "",
     base_branch: str = "",
     output_dir: Path | None = None,
@@ -765,19 +857,30 @@ def run_automated_remediation(
       9A.3 — Operational Readiness
       9A.4 — Knowledge Capture
       9A.5 — Scanner Health
+
+    When ``report`` (the delivered ``report.json``) is provided its ``findings[]``
+    are the canonical fix set verified (doc 9.1); ``findings``/``triage`` then only
+    supply the source locus. ``prior_review`` (an existing 9B review on disk)
+    supplies each fix's ``storageLayoutSafe`` verdict. (#1231)
     """
     _log("starting automated remediation verification")
+
+    # doc 9.1: verify over the delivered report finding set when available,
+    # else fall back to the raw upstream findings unchanged. (#1231)
+    fix_set = resolve_fix_set(report, findings, triage_results)
 
     rem = Remediation()
 
     # 9A.1
     rem.fixes = verify_fixes(
-        repo, findings,
+        repo, fix_set,
         fix_branch=fix_branch,
         base_branch=base_branch,
         validated_findings=validated_findings,
         skip_tools=skip_tools,
     )
+    # storageLayoutSafe from the 9B review when a prior one exists (#1231)
+    _apply_storage_layout_safe(rem.fixes, prior_review)
     if rem.fixes and output_dir:
         save_raw(output_dir, "fix-verification", json.dumps(
             [f.__dict__ for f in rem.fixes], indent=2,
@@ -793,9 +896,9 @@ def run_automated_remediation(
         repo, skip_tools=skip_tools,
     )
 
-    # 9A.4
+    # 9A.4 — capture knowledge from the same delivered finding set
     rem.knowledgeCaptured = capture_knowledge(
-        findings, test_results or {},
+        fix_set, test_results or {},
     )
 
     # 9A.5

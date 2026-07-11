@@ -3749,6 +3749,9 @@ async def remediation_check(
     findings = _upstream(o, "p4_manual_review", "findings.json")
     if not findings.get("findings"):
         findings = _upstream(o, "p7_severity_triage", "triaged-findings.json")
+    # doc 9.1: the delivered report.json findings[] are the canonical fix set;
+    # the p4/p7 findings above only supply the source locus for it. (#1231)
+    report = _upstream(o, "p8_reporting", "report.json")
     test_results = _upstream(o, "p5_dynamic_analysis", "test-results.json")
     triage = _upstream(o, "p7_severity_triage", "triaged-findings.json")
     # Parity with the CLI: validated-findings.json carries the PoCs that
@@ -3757,19 +3760,23 @@ async def remediation_check(
     dep_info: dict | None = None
     if deployment_info:
         dep_info = json.loads(Path(deployment_info).read_text())
+    # Load any existing remediation up-front: its 9B review supplies the
+    # storageLayoutSafe evidence, and is merged back to preserve 9B/9C. (#1231/#1219)
+    existing_rem = _upstream(o, "p9_remediation", "remediation.json")
     result = run_automated_remediation(
         r, findings,
+        report=report,
         deployment_info=dep_info,
         test_results=test_results,
         triage_results=triage,
         validated_findings=validated,
+        prior_review=(existing_rem or {}).get("review"),
         fix_branch=fix_branch,
         base_branch=base_branch,
         output_dir=p9,
         skip_tools=skip_tools,
     )
     # merge over any existing file so re-running 9A preserves 9B/9C fields (#1219)
-    existing_rem = _upstream(o, "p9_remediation", "remediation.json")
     merged_rem = merge_remediation(existing_rem or None, result.to_dict())
     return await _write_and_return(p9 / "remediation.json", merged_rem, ctx)
 
