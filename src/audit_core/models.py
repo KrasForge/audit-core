@@ -2709,6 +2709,52 @@ def canonical_finding_id(record: object) -> str:
     )
 
 
+# ── Finding lineage / traceability (spans p3 → p10) ──────────────────────
+#
+# A finding is transformed, promoted, chained, re-scored and sometimes silently
+# dropped as it moves p3→p10, but historically there was no record of that
+# journey — and several transitions (candidate-only findings dropped at 7C
+# #1186, violations that never re-enter the stream #1253) lost it entirely.
+# ``LineageEvent`` records one transition; a finding accumulates a ``lineage``
+# list of them, keyed to the canonical identity from #1284. This is the trail
+# behind both the client-facing "finding journey" view and the audit-trail QA
+# lens (see :mod:`audit_core.lineage`). (#1292)
+
+
+@dataclass
+class LineageEvent:
+    """One recorded transition in a finding's lifecycle (#1292).
+
+    ``event`` is one of the canonical transition kinds (``detected``,
+    ``promoted``, ``validated``, ``severity-set``, ``chained``, ``dropped``,
+    ``reported``, ``remediated``, ``monitored``). ``fromState`` / ``toState``
+    capture the value that changed (a severity, a status, an id-space) and
+    ``reason`` records *why* — the field the QA lens checks for on the
+    transitions that must never happen silently (a drop, a severity change).
+    All fields are trailing-optional so a partial trail is still valid.
+    """
+
+    phase: str = ""
+    event: str = ""
+    fromState: str = ""
+    toState: str = ""
+    reason: str = ""
+    timestamp: str = ""
+
+    def to_dict(self) -> dict:
+        # Emit the issue's canonical JSON shape: ``from`` / ``to`` are Python
+        # keywords so the dataclass carries ``fromState`` / ``toState`` but the
+        # serialized trail uses the spec's short keys.
+        return {
+            "phase": self.phase,
+            "event": self.event,
+            "from": self.fromState,
+            "to": self.toState,
+            "reason": self.reason,
+            "timestamp": self.timestamp,
+        }
+
+
 # ── Phase 6A — Automated Exploit Prep ────────────────────────────────────
 
 
