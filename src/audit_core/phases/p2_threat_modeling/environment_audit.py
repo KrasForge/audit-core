@@ -1029,6 +1029,137 @@ def _dedup_assumptions(
     return result
 
 
+# ── in-code enforcement detection ──────────────────────────────────────────
+#
+# Procedure 2.1.3 requires each assumption to be resolved to enforced/unenforced
+# *with a location*. Generators default every assumption to ``enforcedInCode =
+# False``; this pass looks for a real guard in the scanned source that enforces a
+# specific assumption and, only when one is found, flips it to ``True`` and
+# records ``enforcementLocation``. It is deliberately conservative: an assumption
+# is marked enforced only when a distinctive *anchor* (the operation the
+# assumption is about) sits within a small line window of a matching *guard* (the
+# check that enforces it) in the same file. Anything unmatched stays unenforced —
+# we never fabricate enforcement. (#978)
+
+_ENFORCEMENT_WINDOW = 12
+
+# (assumption-text trigger substrings, anchor regex, guard regex)
+_ENFORCEMENT_PROBES: list[tuple[tuple[str, ...], re.Pattern[str], re.Pattern[str]]] = [
+    # Soroban: token mutation functions gated by require_auth.
+    (
+        ("call require_auth",),
+        re.compile(
+            r"\bfn\s+(?:transfer|transfer_from|mint|burn|burn_from|"
+            r"approve|clawback|set_admin)\b"
+        ),
+        re.compile(r"require_auth"),
+    ),
+    # Soroban: WASM upgrade guarded by an auth check.
+    (
+        ("wasm upgrade is auth-gated", "unauthorized contract replacement"),
+        re.compile(r"update_current_contract_wasm"),
+        re.compile(r"require_auth"),
+    ),
+    # EVM: signature replay protection (nonce + deadline near the recovery).
+    (
+        ("signatures include domain separator",),
+        re.compile(r"\becrecover\b|_hashTypedDataV4|\bpermit\b", re.IGNORECASE),
+        re.compile(r"\bnonces?\b|\bdeadline\b|_useNonce"),
+    ),
+    # EVM: initialiser cannot be re-called after upgrade.
+    (
+        ("initialiser cannot be re-called", "initializer cannot be re-called"),
+        re.compile(r"\bfunction\s+initiali[sz]e\b", re.IGNORECASE),
+        re.compile(r"\binitiali[sz]er\b|_disableInitializers|\binitiali[sz]ed\b"),
+    ),
+    # EVM: fee-on-transfer handled via a measured balance delta.
+    (
+        ("fee-on-transfer tokens are handled",),
+        re.compile(r"\.transferFrom\b|safeTransferFrom\b"),
+        re.compile(
+            r"balanceOf\s*\(\s*address\(this\)\)|balanceAfter|"
+            r"balanceBefore|amountReceived|received"
+        ),
+    ),
+]
+
+
+def _collect_enforcement_sources(
+    repo: Path, scope: dict, *, is_soroban: bool,
+) -> list[tuple[str, list[str]]]:
+    """Read the in-scope source files once as ``(relative_path, lines)`` pairs."""
+    if is_soroban:
+        candidates = _collect_rs_source_files(_find_rs_source_root(repo))
+    else:
+        candidates = sorted(_find_source_root(repo).rglob("*.sol"))
+
+    scope_files = scope.get("files", [])
+    scope_set = {f.lower() for f in scope_files} if scope_files else None
+
+    sources: list[tuple[str, list[str]]] = []
+    for f in candidates:
+        if scope_set and not any(s in str(f).lower() for s in scope_set):
+            continue
+        try:
+            content = f.read_text(errors="replace")
+        except OSError:
+            continue
+        try:
+            rel = str(f.relative_to(repo))
+        except ValueError:
+            rel = str(f)
+        sources.append((rel, content.splitlines()))
+    return sources
+
+
+def _find_enforcement(
+    anchor_re: re.Pattern[str],
+    guard_re: re.Pattern[str],
+    sources: list[tuple[str, list[str]]],
+) -> str | None:
+    """Return ``file:line`` of the first anchor with a guard in its window, else None."""
+    for rel, lines in sources:
+        for idx, line in enumerate(lines):
+            stripped = line.lstrip()
+            if stripped.startswith("//") or stripped.startswith("*"):
+                continue
+            if not anchor_re.search(line):
+                continue
+            start = max(0, idx - _ENFORCEMENT_WINDOW)
+            end = min(len(lines), idx + _ENFORCEMENT_WINDOW + 1)
+            window = "\n".join(lines[start:end])
+            if guard_re.search(window):
+                return f"{rel}:{idx + 1}"
+    return None
+
+
+def _detect_enforcement(
+    assumptions: list[EnvironmentAssumption],
+    repo: Path,
+    scope: dict,
+    *,
+    is_soroban: bool,
+) -> None:
+    """Flip assumptions to enforced in place when a matching in-code guard is found."""
+    if not assumptions:
+        return
+    sources = _collect_enforcement_sources(repo, scope, is_soroban=is_soroban)
+    if not sources:
+        return
+    for a in assumptions:
+        if a.enforcedInCode:
+            continue
+        subject = a.assumption.lower()
+        for triggers, anchor_re, guard_re in _ENFORCEMENT_PROBES:
+            if not any(t in subject for t in triggers):
+                continue
+            loc = _find_enforcement(anchor_re, guard_re, sources)
+            if loc:
+                a.enforcedInCode = True
+                a.enforcementLocation = loc
+                break
+
+
 # ── orchestrator ────────────────────────────────────────────────────────────
 
 def run_environment_audit(
@@ -1077,7 +1208,14 @@ def run_environment_audit(
 
     assumptions = _dedup_assumptions(assumptions)
 
-    _log(f"identified {len(assumptions)} environment assumptions")
+    # Resolve each assumption to enforced/unenforced with a location (2.1.3).
+    _detect_enforcement(assumptions, repo, scope, is_soroban=is_soroban)
+    enforced_count = sum(1 for a in assumptions if a.enforcedInCode)
+
+    _log(
+        f"identified {len(assumptions)} environment assumptions "
+        f"({enforced_count} enforced in code)"
+    )
 
     # External state dependency scan
     if is_soroban:
@@ -1109,10 +1247,10 @@ def run_environment_audit(
     ]
     for i, a in enumerate(assumptions, 1):
         enforced = "YES" if a.enforcedInCode else "NO"
-        lines.extend([
-            f"  {i}. [{enforced}] {a.assumption}",
-            f"     Breakage: {a.breakageConsequence}",
-        ])
+        lines.append(f"  {i}. [{enforced}] {a.assumption}")
+        if a.enforcedInCode and a.enforcementLocation:
+            lines.append(f"     Enforced at: {a.enforcementLocation}")
+        lines.append(f"     Breakage: {a.breakageConsequence}")
     if ext_deps:
         lines.append("")
         lines.append("--- External State Dependencies ---")
