@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from datetime import UTC
 from pathlib import Path
 
 from audit_core.config import CONFIG_NAME, load_config
@@ -172,6 +173,9 @@ def _cmd_sarif(args: argparse.Namespace) -> None:
 
 
 def _cmd_run(args: argparse.Namespace) -> None:
+    from datetime import datetime
+
+    from audit_core.manifest import build_manifest, write_manifest
     from audit_core.run_pipeline import format_summary, run_pipeline
 
     repo = args.repo.resolve()
@@ -180,16 +184,57 @@ def _cmd_run(args: argparse.Namespace) -> None:
     output_dir = (
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
+    started_at = datetime.now(UTC).replace(microsecond=0).isoformat()
     summary = run_pipeline(
         repo, output_dir,
         frm=args.from_phase, to=args.to_phase, only=args.only_phase,
         skip_tools=args.skip_tools, keep_going=args.keep_going,
     )
+    finished_at = datetime.now(UTC).replace(microsecond=0).isoformat()
     output_dir.mkdir(parents=True, exist_ok=True)
     (output_dir / "run-summary.json").write_text(json.dumps(summary, indent=2))
+    # Reproducible-run manifest: version, target commit, tool availability,
+    # per-phase artefact presence (#1299).
+    config = load_config(repo, getattr(args, "config_path", None))
+    manifest = build_manifest(
+        output_dir, repo,
+        config=config, run_summary=summary,
+        started_at=started_at, finished_at=finished_at,
+    )
+    write_manifest(output_dir, manifest)
     print(format_summary(summary))
     if summary["failed"] and not args.keep_going:
         sys.exit(1)
+
+
+def _cmd_manifest(args: argparse.Namespace) -> None:
+    from audit_core.manifest import build_manifest, format_manifest, write_manifest
+
+    out = args.output.resolve()
+    if not out.is_dir():
+        sys.exit(f"error: {out} is not a directory (run 'audit-core init' first?)")
+    repo = args.repo.resolve() if args.repo else None
+    # Reuse the recorded run-summary (if present) so a regenerated manifest keeps
+    # the original repo / phases / abort status.
+    run_summary: dict | None = None
+    summary_path = out / "run-summary.json"
+    if summary_path.is_file():
+        try:
+            loaded = json.loads(summary_path.read_text())
+            if isinstance(loaded, dict):
+                run_summary = loaded
+        except (json.JSONDecodeError, OSError):
+            run_summary = None
+    config = load_config(repo or Path.cwd(), getattr(args, "config_path", None))
+    manifest = build_manifest(
+        out, repo, config=config, run_summary=run_summary,
+    )
+    path = write_manifest(out, manifest)
+    if getattr(args, "json", False):
+        print(json.dumps(manifest.to_dict(), indent=2))
+    else:
+        print(format_manifest(manifest))
+        print(f"\nWrote {path}")
 
 
 def _write_etherscan_source(data: dict, src_dir: Path) -> list[str]:
@@ -5041,6 +5086,23 @@ def main() -> None:
         help="Continue past a failed phase instead of aborting",
     )
     p_run.set_defaults(func=_cmd_run)
+
+    p_manifest = sub.add_parser(
+        "manifest",
+        help="(Re)generate run-manifest.json for an audit-output directory",
+    )
+    p_manifest.add_argument(
+        "output", type=Path, nargs="?", default=Path(DEFAULT_OUTPUT_DIR),
+        help=f"Audit output directory (default: ./{DEFAULT_OUTPUT_DIR})",
+    )
+    p_manifest.add_argument(
+        "--repo", type=Path, default=None,
+        help="Target repository (for commit/branch/submodule capture)",
+    )
+    p_manifest.add_argument(
+        "--json", action="store_true", help="Emit the manifest JSON to stdout"
+    )
+    p_manifest.set_defaults(func=_cmd_manifest)
 
     # ── init-address ─────────────────────────────────────────────────────
     p_ia = sub.add_parser(
