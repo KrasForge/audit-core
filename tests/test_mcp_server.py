@@ -247,6 +247,40 @@ def test_scope_recon_tool(tmp_path: Path) -> None:
     assert out_path.exists()
 
 
+def test_triage_workflow_accepts_skip_tools_and_custom_rules(tmp_path: Path) -> None:
+    # #1280: MCP triage_workflow must accept skip_tools + custom_rules_path
+    # (cross-referencing parity with the CLI --custom-rules / --skip-tools).
+    rules = tmp_path / "rules.json"
+    _write(rules, json.dumps([{"pattern": "reentr", "action": "dismiss",
+                               "reason": "known"}]))
+    loop = asyncio.new_event_loop()
+    result = loop.run_until_complete(
+        mcp.call_tool("triage_workflow", {
+            "repo": str(tmp_path),
+            "skip_tools": True,
+            "custom_rules_path": str(rules),
+        }),
+    )
+    loop.close()
+    data = json.loads(result[0].text)
+    assert "confirmedLeads" in data
+    assert "suspicious" in data
+
+
+def test_severity_prep_tool_runs_with_corpus(tmp_path: Path) -> None:
+    # #1280: MCP severity_prep loads the historical corpus internally (parity
+    # with the CLI); it must run cleanly and emit the artifact.
+    loop = asyncio.new_event_loop()
+    result = loop.run_until_complete(
+        mcp.call_tool("severity_prep", {"repo": str(tmp_path)}),
+    )
+    loop.close()
+    data = json.loads(result[0].text)
+    assert "findings" in data
+    assert (tmp_path / "audit-output" / "p7_severity_triage"
+            / "severity-prep.json").exists()
+
+
 def test_review_prep_tool(tmp_path: Path) -> None:
     _write(tmp_path / "src" / "V.sol", """
 contract V {
