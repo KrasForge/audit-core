@@ -199,16 +199,27 @@ def prefill_finding_templates(
             or (f.get("confidenceScore") or {}).get("autoConfidence", "")
         )
 
+        # TriagedFinding carries its PoC location in poc.file (a
+        # TriagedPoCInfo dict {file,command,expectedOutput}); there is no
+        # affectedCode field, so the nearest real source is poc.file.
+        poc = f.get("poc")
+        poc_file = poc.get("file", "") if isinstance(poc, dict) else (poc or "")
+
         results.append(PreFilledFinding(
             assignedId=assigned_id,
             title=f.get("title", ""),
             severity=sev,
             confidence=confidence,
-            affectedCode=f.get("affectedCode", ""),
+            affectedCode=f.get("affectedCode") or poc_file,
             rootCause=f.get("rootCause", ""),
-            attackScenario=f.get("attackScenario") or f.get("preconditions") or "",
+            # Real TriagedFinding field is `conditions`; `preconditions` only
+            # exists on ValidatedFinding. Keep attackScenario as a defensive
+            # first-choice for already-drafted inputs.
+            attackScenario=f.get("attackScenario") or f.get("conditions") or "",
             impact=f.get("impact", ""),
-            poc=f.get("poc", ""),
+            poc=poc_file,
+            # recommendation has no upstream source on TriagedFinding or
+            # ValidatedFinding — 8C / the LLM writer owns this field.
             recommendation=f.get("recommendation", ""),
         ))
 
@@ -262,6 +273,25 @@ _LOW_VALUE_PATTERNS = frozenset({
 })
 
 
+def _phrase_boundary_re(phrase: str) -> re.Pattern[str]:
+    """Compile a phrase into a boundary-aware, case-insensitive matcher.
+
+    Bare substring containment mis-fires: ``"zero address"`` matches inside
+    ``"non-zero address"``. Requiring the phrase not be flanked by a word
+    character or hyphen (where it begins/ends with a word char) blocks the
+    ``non-`` / ``un-`` negation prefixes and mid-word matches.
+    """
+    body = re.escape(phrase)
+    prefix = r"(?<![\w-])" if phrase[:1].isalnum() else ""
+    suffix = r"(?![\w-])" if phrase[-1:].isalnum() else ""
+    return re.compile(prefix + body + suffix, re.IGNORECASE)
+
+
+_LOW_VALUE_RES: tuple[re.Pattern[str], ...] = tuple(
+    _phrase_boundary_re(p) for p in _LOW_VALUE_PATTERNS
+)
+
+
 def _title_similarity(a: str, b: str) -> float:
     """Simple word-overlap similarity between two titles."""
     words_a = set(re.split(r"\W+", a.lower())) - {"", "the", "a", "an", "in", "of", "to", "for", "is"}
@@ -304,8 +334,8 @@ def presort_submissions(
         f = finding_map.get(m.findingId, {})
         root_lower = (f.get("rootCause") or "").lower()
         combined = f"{title_lower} {root_lower}"
-        for pattern in _LOW_VALUE_PATTERNS:
-            if pattern in combined:
+        for rx in _LOW_VALUE_RES:
+            if rx.search(combined):
                 flags.append("low-value-pattern")
                 break
 
@@ -445,7 +475,10 @@ def generate_report_drafts_llm(
     if fingerprint:
         fp_summary = {
             k: fingerprint[k]
-            for k in ("type", "standards", "patterns", "name")
+            for k in (
+                "protocol", "category", "ercsDetected",
+                "compositionModel", "unusualPatterns",
+            )
             if k in fingerprint
         }
         if fp_summary:
@@ -534,9 +567,16 @@ def run_automated_report_prep(
             if did and not any(
                 (f.get("findingId") or f.get("id")) == did for f in findings
             ):
-                # Treat discarded as Informational
-                d.setdefault("severity", "Informational")
-                findings.append(d)
+                # Treat discarded as Informational. DiscardedCandidate carries
+                # its substance in `reason` (id/title/reason/sourcePhase/
+                # sourceId); surface it via rootCause so the note is not blank.
+                # Build a NEW dict — never mutate the caller's input.
+                reason = d.get("reason", "")
+                findings.append({
+                    **d,
+                    "severity": d.get("severity") or "Informational",
+                    "rootCause": d.get("rootCause") or reason,
+                })
 
     # 8A.1
     _log("── 8A.1 Report Skeleton Generation ──")
