@@ -20,6 +20,7 @@ import re
 from datetime import date
 from pathlib import Path
 
+from audit_core.dedup import merge_findings_by_locus
 from audit_core.exploit_chaining import severity_rank
 from audit_core.models import (
     FindingIdMapping,
@@ -259,6 +260,10 @@ def prefill_finding_templates(
             # Carry the vulnerability class so 8C can derive CWE/SWC tags
             # (8A.6) without re-inferring from prose. (#1208)
             classification=f.get("classification", ""),
+            # Carry the cross-tier merge provenance so the report shows one
+            # finding backed by the union of static/manual/dynamic evidence and
+            # never re-lists the collapsed duplicates. (#1305)
+            mergedFrom=list(f.get("mergedFrom") or []),
         ))
 
     _log(f"pre-filled {len(results)} finding templates")
@@ -619,6 +624,20 @@ def run_automated_report_prep(
                     "severity": d.get("severity") or "Informational",
                     "rootCause": d.get("rootCause") or reason,
                 })
+
+    # Cross-tier dedup/merge — collapse duplicate findings that the static
+    # (p3), manual (p4) and dynamic (p5) tiers reported for the same code locus
+    # + classification into one finding carrying the union of their evidence,
+    # before ids are assigned so counts and H-/M-/L- numbering reflect the true
+    # finding set. Different classifications on the same locus stay separate.
+    # (#1305)
+    pre_merge = len(findings)
+    findings = merge_findings_by_locus(findings)
+    if len(findings) != pre_merge:
+        _log(
+            f"── cross-tier dedup: {pre_merge} → {len(findings)} findings "
+            f"({pre_merge - len(findings)} merged) ──"
+        )
 
     # 8A.1
     _log("── 8A.1 Report Skeleton Generation ──")

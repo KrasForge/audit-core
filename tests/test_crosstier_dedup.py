@@ -1,0 +1,185 @@
+"""Lock-in tests for cross-tier finding dedup/merge by code-locus (#1305).
+
+The same bug reported by static (p3), manual (p4) and dynamic (p5) must collapse
+to ONE finding carrying the union of the evidence, while two genuinely different
+bug classes on the same function stay separate and a lone finding is untouched.
+"""
+
+from __future__ import annotations
+
+from audit_core.dedup import locus_fingerprint, merge_findings_by_locus
+from audit_core.phases.p8_reporting.automated_report_prep import (
+    run_automated_report_prep,
+)
+
+# ── code-locus fingerprint ────────────────────────────────────────────────
+
+
+def test_fingerprint_stable_across_tiers_same_locus():
+    # Static reports "src/Vault.sol", dynamic reports the bare basename; both
+    # name the same function + classification → identical fingerprint.
+    static = {
+        "file": "contracts/src/Vault.sol",
+        "function": "deposit",
+        "classification": "theft",
+    }
+    dynamic = {
+        "affectedCode": "Vault.sol:deposit()",
+        "classification": "theft",
+    }
+    assert locus_fingerprint(static) == locus_fingerprint(dynamic)
+
+
+def test_fingerprint_differs_by_classification():
+    a = {"file": "Vault.sol", "function": "deposit", "classification": "theft"}
+    b = {"file": "Vault.sol", "function": "deposit", "classification": "reentrancy"}
+    assert locus_fingerprint(a) != locus_fingerprint(b)
+
+
+def test_fingerprint_empty_when_no_locus():
+    assert locus_fingerprint({"classification": "theft"}) == ""
+    assert locus_fingerprint({"title": "something"}) == ""
+
+
+# ── merge behaviour ───────────────────────────────────────────────────────
+
+
+def test_same_locus_two_tiers_merge_and_union_evidence():
+    static = {
+        "id": "S-1",
+        "sourcePhase": "p3_automated_triage",
+        "title": "Reentrancy in withdraw",
+        "severity": "Medium",
+        "classification": "reentrancy",
+        "file": "src/Vault.sol",
+        "function": "withdraw",
+        "rootCause": "external call before state update",
+        "poc": "",
+    }
+    dynamic = {
+        "id": "D-1",
+        "sourcePhase": "p5_dynamic_analysis",
+        "title": "Reentrancy PoC",
+        "severity": "High",
+        "classification": "reentrancy",
+        "affectedCode": "Vault.sol:withdraw()",
+        "rootCause": "",
+        "poc": {"file": "test/Reentrancy.t.sol", "command": "forge test"},
+    }
+
+    merged = merge_findings_by_locus([static, dynamic])
+
+    assert len(merged) == 1
+    m = merged[0]
+    # mergedFrom lists BOTH source ids.
+    assert set(m["mergedFrom"]) == {"S-1", "D-1"}
+    # Evidence unioned: static's root cause AND dynamic's PoC both survive.
+    assert m["rootCause"] == "external call before state update"
+    assert isinstance(m["poc"], dict) and m["poc"]["file"] == "test/Reentrancy.t.sol"
+    # Strongest severity kept.
+    assert m["severity"] == "High"
+
+
+def test_different_classifications_same_function_stay_separate():
+    theft = {
+        "id": "F-1",
+        "title": "Theft in deposit",
+        "severity": "High",
+        "classification": "theft",
+        "file": "Vault.sol",
+        "function": "deposit",
+    }
+    rounding = {
+        "id": "F-2",
+        "title": "Rounding in deposit",
+        "severity": "Low",
+        "classification": "rounding",
+        "file": "Vault.sol",
+        "function": "deposit",
+    }
+
+    merged = merge_findings_by_locus([theft, rounding])
+
+    assert len(merged) == 2
+    # No over-merge: neither gains a mergedFrom.
+    assert all("mergedFrom" not in f for f in merged)
+
+
+def test_lone_finding_unchanged():
+    lone = {
+        "id": "F-9",
+        "title": "Unbounded loop",
+        "severity": "Low",
+        "classification": "dos",
+        "file": "Pool.sol",
+        "function": "sweep",
+    }
+    merged = merge_findings_by_locus([lone])
+    assert merged == [lone]
+    assert merged[0] is lone  # byte-for-byte same object, no mergedFrom
+    assert "mergedFrom" not in merged[0]
+
+
+def test_locusless_findings_never_collapse():
+    # Two findings with no code locus must NOT merge together (would over-merge
+    # every unlocated finding into one).
+    a = {"id": "A", "title": "a", "classification": "theft"}
+    b = {"id": "B", "title": "b", "classification": "theft"}
+    merged = merge_findings_by_locus([a, b])
+    assert len(merged) == 2
+
+
+# ── integration through 8A report prep ─────────────────────────────────────
+
+
+def test_report_prep_collapses_cross_tier_duplicates(tmp_path):
+    triaged = {
+        "findings": [
+            {
+                "findingId": "F-1",
+                "sourcePhase": "p3_automated_triage",
+                "title": "Reentrancy in withdraw",
+                "severity": "Medium",
+                "confidence": "medium",
+                "classification": "reentrancy",
+                "affectedCode": "src/Vault.sol:withdraw()",
+                "rootCause": "external call before state update",
+            },
+            {
+                "findingId": "F-2",
+                "sourcePhase": "p5_dynamic_analysis",
+                "title": "Reentrancy confirmed by fuzzer",
+                "severity": "High",
+                "confidence": "high",
+                "classification": "reentrancy",
+                "affectedCode": "src/Vault.sol:withdraw()",
+                "poc": {"file": "test/Reentrancy.t.sol", "command": "forge test"},
+            },
+            {
+                "findingId": "F-3",
+                "title": "Stale oracle price",
+                "severity": "Medium",
+                "confidence": "high",
+                "classification": "oracle-abuse",
+                "affectedCode": "src/PriceOracle.sol:getPrice()",
+            },
+        ],
+    }
+
+    prep = run_automated_report_prep(
+        tmp_path, triaged, {}, {}, {}, {}, {},
+    )
+
+    # Two distinct findings after the merge (reentrancy dup collapsed).
+    assert len(prep.preFilled) == 2
+
+    merged = [pf for pf in prep.preFilled if pf.mergedFrom]
+    assert len(merged) == 1
+    assert set(merged[0].mergedFrom) == {"F-1", "F-2"}
+    # Survivor kept the strongest severity → graded/assigned as High (H-01).
+    assert merged[0].severity == "High"
+    assert merged[0].assignedId.startswith("H")
+
+    # The distinct oracle finding is untouched (no merge provenance).
+    oracle = [pf for pf in prep.preFilled if pf.mergedFrom == []]
+    assert len(oracle) == 1
