@@ -54,7 +54,7 @@ def _git_contributor_count(repo: Path) -> int:
 
 
 _TODO_PATTERN = re.compile(
-    r"(TODO|FIXME|HACK|XXX|BUG|TEMP|WORKAROUND)\b", re.IGNORECASE,
+    r"(TODO|FIXME|HACK|XXX|BUG|TEMP|WORKAROUND|UNSAFE|DANGER)\b", re.IGNORECASE,
 )
 
 
