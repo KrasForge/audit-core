@@ -10,6 +10,7 @@ from audit_core.phases.p1_fingerprinting.composability_detectors import (
     run_read_only_reentrancy_scan,
     run_return_value_assumptions,
     run_token_compatibility_matrix,
+    score_ro_reentrancy_exposure,
 )
 
 # ---------------------------------------------------------------------------
@@ -402,3 +403,127 @@ class TestCLIIntegration:
         for cmd in ("return-value-assumptions", "token-compatibility-matrix",
                      "read-only-reentrancy"):
             assert cmd in output, f"CLI command '{cmd}' not found in --help"
+
+
+# ===========================================================================
+# Scope inclusion, correlation, and aggregate-summary regressions
+# ===========================================================================
+
+
+class TestReadOnlyReentrancyInScope:
+    """#944 — the read-only-reentrancy scan must apply the inScope inclusion
+    filter, not only the outOfScope exclusion filter."""
+
+    def _entries(self):
+        from audit_core.models import ReadOnlyReentrancyEntry
+        return [
+            ReadOnlyReentrancyEntry(viewFunction="Vault.price", risk="high"),
+            ReadOnlyReentrancyEntry(viewFunction="Other.peek", risk="high"),
+        ]
+
+    def test_narrowed_inscope_drops_other_contracts(self, tmp_path, monkeypatch):
+        from audit_core.phases.p1_fingerprinting import graph_analysis
+        entries = self._entries()
+        monkeypatch.setattr(
+            graph_analysis, "_scan_read_only_reentrancy",
+            lambda repo: list(entries),
+        )
+        res = run_read_only_reentrancy_scan(
+            tmp_path, {"inScope": ["src/Vault.sol"]},
+        )
+        fns = [f["viewFunction"] for f in res["readOnlyReentrancy"]]
+        # "Other.peek" is not named by any inScope path → excluded.
+        assert fns == ["Vault.price"]
+
+    def test_no_scope_keeps_all(self, tmp_path, monkeypatch):
+        from audit_core.phases.p1_fingerprinting import graph_analysis
+        entries = self._entries()
+        monkeypatch.setattr(
+            graph_analysis, "_scan_read_only_reentrancy",
+            lambda repo: list(entries),
+        )
+        res = run_read_only_reentrancy_scan(tmp_path, {})
+        assert res["summary"]["total"] == 2
+
+
+class TestScoreRoReentrancyExposure:
+    """#907 — per-function dep correlation + prefix matching."""
+
+    def _attack(self):
+        return {"dependencies": [
+            {"name": "uniswap-v3", "bugFamilies": []},
+            {"name": "curve-fi", "bugFamilies": []},
+        ]}
+
+    def test_versioned_prefix_matches(self):
+        # "curve-fi" / "uniswap-v3" are risky despite the version suffix.
+        ro = {"readOnlyReentrancy": [
+            {"viewFunction": "Pool.getCurvePrice", "readsSlots": ["curvePool"],
+             "note": ""},
+        ]}
+        out = score_ro_reentrancy_exposure(ro, self._attack())
+        assert out[0]["matchedDeps"] == ["curve-fi"]
+        assert out[0]["riskScore"] == "high"
+
+    def test_unrelated_view_not_stamped_critical(self):
+        # A view unrelated to any risky dep must stay medium with no matches,
+        # even though risky deps exist elsewhere in the project.
+        ro = {"readOnlyReentrancy": [
+            {"viewFunction": "Vault.totalAssets", "readsSlots": ["assets"],
+             "note": ""},
+        ]}
+        out = score_ro_reentrancy_exposure(ro, self._attack())
+        assert out[0]["matchedDeps"] == []
+        assert out[0]["hasExternalDepMatch"] is False
+        assert out[0]["riskScore"] == "medium"
+
+    def test_two_matched_deps_is_critical(self):
+        ro = {"readOnlyReentrancy": [
+            {"viewFunction": "Router.quote",
+             "readsSlots": ["curvePool", "uniswapPair"], "note": ""},
+        ]}
+        out = score_ro_reentrancy_exposure(ro, self._attack())
+        assert set(out[0]["matchedDeps"]) == {"curve-fi", "uniswap-v3"}
+        assert out[0]["riskScore"] == "critical"
+
+    def test_bug_family_dep_correlates_by_name(self):
+        # A non-prefix dep flagged via bugFamilies still correlates per-fn.
+        ro = {"readOnlyReentrancy": [
+            {"viewFunction": "Pool.peek", "readsSlots": ["notionalPrice"],
+             "note": "reads notional virtual price"},
+        ]}
+        attack = {"dependencies": [
+            {"name": "notional", "bugFamilies": ["read-only reentrancy"]},
+        ]}
+        out = score_ro_reentrancy_exposure(ro, attack)
+        assert out[0]["matchedDeps"] == ["notional"]
+        assert out[0]["riskScore"] == "high"
+
+
+class TestTokenCompatibilityGapsSummary:
+    """#945 — aggregate summary counts only functions with ≥1 unsafe check."""
+
+    def _run_with_tcm(self, tmp_path, monkeypatch, analysed, fully):
+        from audit_core.phases.p1_fingerprinting import composability_detectors as cd
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "A.sol").write_text("contract A {}")
+        fake = {
+            "tokenCompatibilityMatrix": [],
+            "summary": {
+                "functionsAnalysed": analysed,
+                "fullyCompatible": fully,
+                "unsafeCounts": {},
+            },
+        }
+        monkeypatch.setattr(
+            cd, "run_token_compatibility_matrix", lambda *a, **k: fake,
+        )
+        return cd.run_composability_scan(tmp_path, {})
+
+    def test_safe_functions_excluded_from_gaps(self, tmp_path, monkeypatch):
+        res = self._run_with_tcm(tmp_path, monkeypatch, analysed=4, fully=3)
+        assert res["summary"]["tokenCompatibilityGaps"] == 1
+
+    def test_fully_safe_protocol_reports_zero_gaps(self, tmp_path, monkeypatch):
+        res = self._run_with_tcm(tmp_path, monkeypatch, analysed=5, fully=5)
+        assert res["summary"]["tokenCompatibilityGaps"] == 0
