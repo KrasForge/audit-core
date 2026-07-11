@@ -19,6 +19,7 @@ from audit_core.phases.p4_manual_review.automated_review_prep import (
     _dedup_sites,
     _gas_py,
     _parse_rg_line,
+    _resolve_is_soroban,
     _scan_transfer_py,
     check_upgradeability,
     extract_auth_surface,
@@ -500,6 +501,44 @@ class TestRsSourceFiles:
         assert "foo.rs" not in names
         assert "test_foo.rs" not in names
         assert "foo_test.rs" not in names
+
+
+class TestResolveIsSoroban:
+    # #1077: framework lives on environment.json / scope.target, not the
+    # fingerprint — resolving it off the fingerprint alone always came back
+    # False and the Soroban 4A paths never ran.
+    def test_from_environment(self) -> None:
+        assert _resolve_is_soroban(None, {"framework": "soroban"}) is True
+
+    def test_from_scope_target(self) -> None:
+        assert _resolve_is_soroban(
+            None, None, {"target": {"framework": "Soroban"}}) is True
+
+    def test_from_fingerprint_still_works(self) -> None:
+        assert _resolve_is_soroban({"framework": "soroban"}) is True
+
+    def test_environment_wins_over_empty_fingerprint(self) -> None:
+        assert _resolve_is_soroban({}, {"framework": "soroban"}) is True
+
+    def test_none_is_evm(self) -> None:
+        assert _resolve_is_soroban(None, None, None) is False
+
+    def test_evm_framework(self) -> None:
+        assert _resolve_is_soroban(None, {"framework": "foundry"}) is False
+
+
+class TestSorobanPathFromEnvironment:
+    # #1077: the Soroban scan must activate when only environment/scope carry
+    # the framework (the realistic case — fingerprint has no framework field).
+    def test_transfer_sites_activate_from_environment(self, tmp_path: Path) -> None:
+        _write(tmp_path / "src" / "lib.rs", """
+pub fn do_transfer(env: &Env, amount: i128) {
+    token::Client::new(&env, &token_addr).transfer(&from, &to, &amount);
+}
+""")
+        result = scan_transfer_sites(
+            tmp_path, skip_tools=True, environment={"framework": "soroban"})
+        assert any(s.transferType == "SEP41-transfer" for s in result)
 
 
 class TestScanTransferSitesRust:
