@@ -3065,6 +3065,9 @@ class Report:
     platformFormat: str = ""
     # 8C.6 — finding→PoC→invariant(→monitor) traceability
     traceability: list[TraceLink] = field(default_factory=list)
+    # 8C.7 — p6.7 multi-step exploit chains folded in from exploit-chains.json
+    # (raw ExploitChain dicts); empty when p6.7 produced no chains. (#1278)
+    chainedExploits: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)

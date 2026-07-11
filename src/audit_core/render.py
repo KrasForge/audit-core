@@ -2237,6 +2237,33 @@ def _render_report(d: dict) -> str:
         parts.append(_h2(f"Informationals ({len(info)})"))
         parts.append(_list_items(info))
 
+    chains = d.get("chainedExploits", []) or []
+    if chains:
+        parts.append(_h2(f"Chained Exploits ({len(chains)})"))
+        for chain in chains:
+            parts.append(
+                f"\n### {chain.get('id', '')} — {chain.get('title', '')} "
+                f"[{chain.get('combinedSeverity', '')}]"
+            )
+            if chain.get("combinedImpact"):
+                parts.append(f"**Combined impact:** {chain['combinedImpact']}")
+            if chain.get("rationale"):
+                parts.append(f"_{chain['rationale']}_")
+            steps = chain.get("steps", []) or []
+            if steps:
+                parts.append(_table(
+                    ["#", "Role", "Finding", "Classification", "Precondition",
+                     "Postcondition"],
+                    [[str(s.get("order", "")), s.get("role", ""),
+                      s.get("findingId", "") + (
+                          " (candidate)"
+                          if s.get("provenance", "validated") != "validated" else ""),
+                      s.get("classification", ""), s.get("precondition", ""),
+                      s.get("postcondition", "")] for s in steps],
+                ))
+            if chain.get("pocScaffoldPath"):
+                parts.append(f"**PoC scaffold:** {_code(chain['pocScaffoldPath'])}")
+
     trace = d.get("traceability", [])
     if trace:
         parts.append(_h2("Traceability"))
@@ -3048,6 +3075,50 @@ def _render_report_html(d: dict) -> str:
     if info:
         parts.append(f"<h2>Informationals ({len(info)})</h2>")
         parts.append("<ul>" + "".join(f"<li>{_esc(i)}</li>" for i in info) + "</ul>")
+
+    chains = d.get("chainedExploits", []) or []
+    if chains:
+        parts.append(f"<h2>Chained Exploits ({len(chains)})</h2>")
+        for chain in chains:
+            sev = _severity_key(chain.get("combinedSeverity", ""))
+            color = _SEVERITY_COLORS[sev]
+            parts.append(f"<div class='card' style='border-left-color:{color}'>")
+            parts.append(
+                f"<h3><span class='badge' style='background:{color}'>"
+                f"{_esc(chain.get('combinedSeverity', '?'))}</span>"
+                f"{_esc(chain.get('title', ''))} "
+                f"<code>{_esc(chain.get('id', ''))}</code></h3>"
+            )
+            if chain.get("combinedImpact"):
+                parts.append(
+                    f"<div class='field'><b>Combined Impact:</b> "
+                    f"{_esc(chain['combinedImpact'])}</div>"
+                )
+            if chain.get("rationale"):
+                parts.append(
+                    f"<div class='field'><b>Rationale:</b> "
+                    f"{_esc(chain['rationale'])}</div>"
+                )
+            steps = chain.get("steps", []) or []
+            if steps:
+                rows = [
+                    "<tr><th>#</th><th>Role</th><th>Finding</th>"
+                    "<th>Classification</th><th>Postcondition</th></tr>"
+                ]
+                for s in steps:
+                    fid = s.get("findingId", "") + (
+                        " (candidate)"
+                        if s.get("provenance", "validated") != "validated" else ""
+                    )
+                    rows.append(
+                        f"<tr><td>{_esc(str(s.get('order', '')))}</td>"
+                        f"<td>{_esc(s.get('role', ''))}</td>"
+                        f"<td>{_esc(fid)}</td>"
+                        f"<td>{_esc(s.get('classification', ''))}</td>"
+                        f"<td>{_esc(s.get('postcondition', ''))}</td></tr>"
+                    )
+                parts.append("<table>" + "".join(rows) + "</table>")
+            parts.append("</div>")
 
     trace = d.get("traceability", []) or []
     if trace:

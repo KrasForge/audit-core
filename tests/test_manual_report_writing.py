@@ -14,6 +14,7 @@ from audit_core.phases.p8_reporting.manual_report_writing import (
     _extract_informationals,
     annotate_disputes,
     apply_platform_format,
+    build_chained_exploits,
     build_submission_order,
     compose_executive_summary,
     merge_report,
@@ -132,6 +133,38 @@ SAMPLE_VALIDATED_FINDINGS = {
         {"id": "D-01", "title": "Reentrancy in withdraw", "reason": "False positive: CEI pattern followed"},
         {"id": "D-02", "title": "Front-running risk", "discardReason": "Impact below threshold"},
     ],
+}
+
+# p6.7 exploit-chains.json payload — an enabler (Medium access-control) that
+# unlocks an extractor (theft), composing into a Critical chain. (#1278)
+SAMPLE_EXPLOIT_CHAINS = {
+    "chains": [
+        {
+            "id": "CHAIN-01",
+            "title": "access-control → theft",
+            "steps": [
+                {
+                    "order": 1, "findingId": "M-01", "title": "Stale oracle",
+                    "role": "enabler", "classification": "access-control",
+                    "action": "seize keeper role", "precondition": "attacker-reachable",
+                    "postcondition": "enabler achieved: control of price push",
+                    "callSequence": ["setKeeper(attacker)"], "provenance": "validated",
+                },
+                {
+                    "order": 2, "findingId": "H-01", "title": "Share inflation",
+                    "role": "extractor", "classification": "theft",
+                    "action": "drain vault", "precondition": "control of price push",
+                    "postcondition": "extractor achieved: vault drained",
+                    "callSequence": ["deposit()", "withdraw()"], "provenance": "validated",
+                },
+            ],
+            "combinedSeverity": "critical",
+            "combinedImpact": "extractor achieved: vault drained",
+            "rationale": "chain [M-01, H-01]: capability→impact chain reaching theft — Critical",
+            "pocScaffoldPath": "ExploitChain_CHAIN_01.sol",
+        },
+    ],
+    "notes": "constructed 1 exploit chain(s) from 2 finding(s)",
 }
 
 SAMPLE_SCOPE_C4 = {"platform": "code4rena"}
@@ -492,6 +525,33 @@ class TestExtractInformationals:
         assert "below threshold" in info[0]
 
 
+# ── 8C.7 — Chained Exploits (#1278) ─────────────────────────────────────
+
+
+class TestBuildChainedExploits:
+    def test_surfaces_chains(self):
+        chains = build_chained_exploits(SAMPLE_EXPLOIT_CHAINS)
+        assert len(chains) == 1
+        assert chains[0]["id"] == "CHAIN-01"
+        assert chains[0]["combinedSeverity"] == "critical"
+        # steps carried through verbatim so the composed narrative survives
+        assert [s["findingId"] for s in chains[0]["steps"]] == ["M-01", "H-01"]
+
+    def test_absent_payload_is_empty(self):
+        assert build_chained_exploits(None) == []
+
+    def test_empty_payload_is_empty(self):
+        assert build_chained_exploits({}) == []
+        assert build_chained_exploits({"chains": []}) == []
+
+    def test_malformed_payload_degrades(self):
+        assert build_chained_exploits({"chains": "oops"}) == []
+        # non-dict entries are dropped, dict entries kept
+        assert build_chained_exploits({"chains": [None, {"id": "CHAIN-01"}]}) == [
+            {"id": "CHAIN-01"}
+        ]
+
+
 # ── Orchestrator Tests ───────────────────────────────────────────────────
 
 
@@ -643,6 +703,31 @@ class TestRunManualReportWriting:
         )
         assert result.platformFormat == "markdown-sherlock"
 
+    def test_exploit_chains_surfaced(self):
+        # p6.7 chains, when supplied, reach report.json's chainedExploits (#1278)
+        result = run_manual_report_writing(
+            Path("/tmp/repo"),
+            SAMPLE_REPORT_PREP, SAMPLE_REPORT_VALIDATION,
+            SAMPLE_TRIAGED_FINDINGS, SAMPLE_VALIDATED_FINDINGS,
+            SAMPLE_SCOPE_C4, SAMPLE_FINGERPRINT, SAMPLE_THREAT_MODEL,
+            exploit_chains=SAMPLE_EXPLOIT_CHAINS,
+        )
+        assert len(result.chainedExploits) == 1
+        assert result.chainedExploits[0]["id"] == "CHAIN-01"
+        d = result.to_dict()
+        assert d["chainedExploits"][0]["combinedSeverity"] == "critical"
+
+    def test_exploit_chains_absent_is_noop(self):
+        # No exploit-chains payload → empty section, never breaks the report (#1278)
+        result = run_manual_report_writing(
+            Path("/tmp/repo"),
+            SAMPLE_REPORT_PREP, SAMPLE_REPORT_VALIDATION,
+            SAMPLE_TRIAGED_FINDINGS, SAMPLE_VALIDATED_FINDINGS,
+            SAMPLE_SCOPE_C4, SAMPLE_FINGERPRINT, SAMPLE_THREAT_MODEL,
+        )
+        assert result.chainedExploits == []
+        assert "chainedExploits" in result.to_dict()
+
 
 # ── CLI Integration Tests ────────────────────────────────────────────────
 
@@ -703,6 +788,57 @@ class TestCLIReportWrite:
         assert "executiveSummary" in data
         assert "findings" in data
         assert len(data["findings"]) == 3
+
+    def test_cli_report_write_folds_exploit_chains(self, tmp_path):
+        # End-to-end: a p6.7 exploit-chains.json on disk reaches report.json;
+        # its absence is a clean no-op. (#1278)
+        import sys
+
+        from audit_core.cli import main as cli_main
+
+        def _run(out: Path) -> dict:
+            old_argv = sys.argv
+            sys.argv = ["audit-core", "report-write", str(out.parent / "repo"),
+                        "--output-dir", str(out)]
+            try:
+                cli_main()
+            except SystemExit:
+                pass
+            finally:
+                sys.argv = old_argv
+            return json.loads((out / "p8_reporting" / "report.json").read_text())
+
+        def _scaffold(out: Path) -> Path:
+            (out.parent / "repo").mkdir(parents=True, exist_ok=True)
+            for rel, payload in (
+                ("p0_scoping/scope.json", SAMPLE_SCOPE_C4),
+                ("p1_fingerprinting/fingerprint.json", SAMPLE_FINGERPRINT),
+                ("p2_threat_modeling/threat-model.json", SAMPLE_THREAT_MODEL),
+                ("p6_exploit_development/validated-findings.json", SAMPLE_VALIDATED_FINDINGS),
+                ("p7_severity_triage/triaged-findings.json", SAMPLE_TRIAGED_FINDINGS),
+                ("p8_reporting/report-prep.json", SAMPLE_REPORT_PREP),
+                ("p8_reporting/report-validation.json", SAMPLE_REPORT_VALIDATION),
+            ):
+                p = out / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(json.dumps(payload))
+            return out
+
+        # With exploit-chains.json present → chain surfaced in report.json
+        out_with = _scaffold(tmp_path / "with")
+        (out_with / "p6_exploit_development" / "exploit-chains.json").write_text(
+            json.dumps(SAMPLE_EXPLOIT_CHAINS)
+        )
+        data = _run(out_with)
+        assert data["chainedExploits"], "present exploit-chains.json must reach report.json"
+        assert data["chainedExploits"][0]["id"] == "CHAIN-01"
+        assert data["chainedExploits"][0]["combinedSeverity"] == "critical"
+
+        # Without exploit-chains.json → clean no-op (empty section, report intact)
+        out_without = _scaffold(tmp_path / "without")
+        data2 = _run(out_without)
+        assert data2["chainedExploits"] == []
+        assert len(data2["findings"]) == 3
 
 
 # ── MCP Integration Test ────────────────────────────────────────────────

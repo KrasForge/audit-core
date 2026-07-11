@@ -392,6 +392,28 @@ def annotate_disputes(
     return findings
 
 
+# ── 8C.7  Chained Exploits ───────────────────────────────────────────────
+
+
+def build_chained_exploits(exploit_chains: dict | None) -> list[dict]:
+    """8C.7 — fold Phase 6.7's multi-step exploit chains into the report.
+
+    Phase 6.7 constructs ranked multi-step exploit chains into
+    ``exploit-chains.json`` — frequently the highest-severity narrative in an
+    audit (individually-medium findings that compose into a Critical) — but report
+    writing never loaded that artifact, so the composed-exploit story silently
+    never reached ``report.json`` (#1278). Carry each chain through verbatim so the
+    "Chained exploits" section mirrors what p6.7 built. An absent, empty, or
+    malformed payload degrades to an empty section (a clean no-op).
+    """
+    chains = (exploit_chains or {}).get("chains") or []
+    if not isinstance(chains, list):
+        return []
+    surfaced = [c for c in chains if isinstance(c, dict)]
+    _log(f"folded {len(surfaced)} exploit chain(s) into the report")
+    return surfaced
+
+
 # ── Orchestrator ─────────────────────────────────────────────────────────
 
 
@@ -496,6 +518,7 @@ def run_manual_report_writing(
     fingerprint: dict,
     threat_model: dict,
     *,
+    exploit_chains: dict | None = None,
     output_dir: Path | None = None,
 ) -> Report:
     """Phase 8C orchestrator — assemble the final report."""
@@ -532,6 +555,10 @@ def run_manual_report_writing(
         findings, report_prep, triaged_findings, validated_findings,
     )
 
+    # 8C.7
+    _log("── 8C.7 Chained Exploits ──")
+    chained_exploits = build_chained_exploits(exploit_chains)
+
     result = Report(
         meta=meta,
         executiveSummary=exec_summary,
@@ -541,6 +568,7 @@ def run_manual_report_writing(
         submissionOrder=submission_order,
         platformFormat=platform_format,
         traceability=traceability,
+        chainedExploits=chained_exploits,
     )
 
     if output_dir:
