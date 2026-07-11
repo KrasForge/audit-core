@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
+from collections.abc import Iterator
 from pathlib import Path
 
 from audit_core.models import (
@@ -318,11 +319,15 @@ def compute_centrality_scores(
     betweenness: dict[str, float] = dict.fromkeys(degrees, 0.0)
     all_nodes = sorted(degrees.keys())
 
-    # Sample sources for large graphs to keep runtime manageable
+    # Sample sources for large graphs to keep runtime manageable. Seed the RNG
+    # deterministically (from the node count) so re-running fingerprinting on the
+    # same repo yields identical centrality/rank — the docs guarantee idempotency
+    # and an unseeded random.sample broke it. (#928)
     import random
     sources = all_nodes
     if len(all_nodes) > 500:
-        sources = random.sample(all_nodes, min(200, len(all_nodes)))
+        rng = random.Random(len(all_nodes))
+        sources = rng.sample(all_nodes, min(200, len(all_nodes)))
 
     from collections import deque
 
@@ -404,43 +409,64 @@ def compute_centrality_scores(
 
 
 def tarjan_scc(adj: dict[str, list[str]]) -> list[list[str]]:
-    """Tarjan's SCC algorithm. Returns SCCs with >1 node or self-loops."""
-    index_counter = [0]
+    """Tarjan's SCC algorithm (iterative). Returns SCCs with >1 node or
+    self-loops.
+
+    Uses an explicit work stack rather than recursive DFS so a call chain / SCC
+    deeper than the recursion limit (~1000) does not raise RecursionError and
+    kill the whole graph-analysis phase on a large real codebase. (#929)
+    """
+    index_counter = 0
     stack: list[str] = []
     lowlink: dict[str, int] = {}
     index: dict[str, int] = {}
     on_stack: dict[str, bool] = {}
     sccs: list[list[str]] = []
 
-    def strongconnect(v: str) -> None:
-        index[v] = index_counter[0]
-        lowlink[v] = index_counter[0]
-        index_counter[0] += 1
-        stack.append(v)
-        on_stack[v] = True
+    for root in sorted(adj):
+        if root in index:
+            continue
+        # Each work-stack frame is (node, iterator over its out-neighbours).
+        index[root] = lowlink[root] = index_counter
+        index_counter += 1
+        stack.append(root)
+        on_stack[root] = True
+        work: list[tuple[str, Iterator[str]]] = [(root, iter(adj.get(root, [])))]
 
-        for w in adj.get(v, []):
-            if w not in index:
-                strongconnect(w)
-                lowlink[v] = min(lowlink[v], lowlink[w])
-            elif on_stack.get(w, False):
-                lowlink[v] = min(lowlink[v], index[w])
-
-        if lowlink[v] == index[v]:
-            scc: list[str] = []
-            while True:
-                w = stack.pop()
-                on_stack[w] = False
-                scc.append(w)
-                if w == v:
+        while work:
+            v, it = work[-1]
+            descended = False
+            for w in it:  # resumes where the iterator left off
+                if w not in index:
+                    index[w] = lowlink[w] = index_counter
+                    index_counter += 1
+                    stack.append(w)
+                    on_stack[w] = True
+                    work.append((w, iter(adj.get(w, []))))
+                    descended = True
                     break
-            # Keep SCCs with >1 node or self-loops
-            if len(scc) > 1 or (len(scc) == 1 and scc[0] in adj.get(scc[0], [])):
-                sccs.append(sorted(scc))
+                if on_stack.get(w, False):
+                    lowlink[v] = min(lowlink[v], index[w])
+            if descended:
+                continue
 
-    for v in sorted(adj):
-        if v not in index:
-            strongconnect(v)
+            # v's neighbours are exhausted — close it out.
+            work.pop()
+            if lowlink[v] == index[v]:
+                scc: list[str] = []
+                while True:
+                    w2 = stack.pop()
+                    on_stack[w2] = False
+                    scc.append(w2)
+                    if w2 == v:
+                        break
+                # Keep SCCs with >1 node or self-loops
+                if len(scc) > 1 or (len(scc) == 1 and scc[0] in adj.get(scc[0], [])):
+                    sccs.append(sorted(scc))
+            if work:  # propagate lowlink to the parent frame
+                parent = work[-1][0]
+                lowlink[parent] = min(lowlink[parent], lowlink[v])
+
     return sccs
 
 
@@ -684,13 +710,26 @@ def _find_cross_contract_paths(
     results: list[CrossContractChain],
     *,
     max_depth: int = 20,
+    max_paths: int = 200,
+    max_expansions: int = 20000,
 ) -> None:
-    """DFS to find paths crossing ≥2 contract boundaries."""
+    """DFS to find paths crossing ≥2 contract boundaries.
+
+    Bounded: enumerating *all* simple paths is exponential on dense
+    within-contract subgraphs, so cap both the total chains recorded
+    (``max_paths``, shared across entry points via ``results``) and the node
+    expansions per entry point (``max_expansions``), stopping early with partial
+    output rather than hanging / OOMing. (#931)
+    """
     start_contract = _contract_of(start)
     stack: list[tuple[str, list[str], list[str], set[str]]] = [
         (start, [start], [start_contract] if start_contract else [], {start})
     ]
+    expansions = 0
     while stack:
+        if len(results) >= max_paths or expansions >= max_expansions:
+            return
+        expansions += 1
         node, path, contracts, visited = stack.pop()
         if len(path) > max_depth:
             continue
@@ -2312,12 +2351,14 @@ def detect_privilege_escalation_paths(
     # Build resolved supertrait closure for each trait
     closure: dict[str, set[str]] = {}
 
-    def _resolve(trait: str) -> set[str]:
+    def _resolve(trait: str, visiting: frozenset[str] = frozenset()) -> set[str]:
         if trait in closure:
             return closure[trait]
+        if trait in visiting:
+            return {trait}  # cyclic supertrait edge — stop (#930)
         result: set[str] = {trait}
         for parent in hierarchy.supertraits.get(trait, []):
-            result |= _resolve(parent)
+            result |= _resolve(parent, visiting | {trait})
         closure[trait] = result
         return result
 
@@ -2444,12 +2485,14 @@ def analyze_upgrade_topology(
     # Resolve full supertrait closure
     closure: dict[str, set[str]] = {}
 
-    def _resolve(trait: str) -> set[str]:
+    def _resolve(trait: str, visiting: frozenset[str] = frozenset()) -> set[str]:
         if trait in closure:
             return closure[trait]
+        if trait in visiting:
+            return {trait}  # cyclic supertrait edge — stop (#930)
         result: set[str] = {trait}
         for parent in hierarchy.supertraits.get(trait, []):
-            result |= _resolve(parent)
+            result |= _resolve(parent, visiting | {trait})
         closure[trait] = result
         return result
 

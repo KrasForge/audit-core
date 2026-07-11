@@ -462,6 +462,52 @@ class TestTarjanSCC:
     def test_empty(self):
         assert tarjan_scc({}) == []
 
+    def test_deep_graph_no_recursion_error(self):
+        # #929: a call chain / SCC deeper than the recursion limit must not
+        # raise RecursionError (iterative Tarjan).
+        adj = {str(i): [str(i + 1)] for i in range(3000)}
+        adj["3000"] = ["0"]  # close into one giant SCC
+        sccs = tarjan_scc(adj)
+        assert len(sccs) == 1
+        assert len(sccs[0]) == 3001
+
+
+def test_centrality_deterministic_large_graph():
+    # #928: sampled betweenness on a >500-node graph must be idempotent.
+    from audit_core.phases.p1_fingerprinting.graph_analysis import (
+        compute_centrality_scores,
+    )
+    adj = {str(i): [str((i + 1) % 600), str((i * 7) % 600)] for i in range(600)}
+    assert compute_centrality_scores(adj) == compute_centrality_scores(adj)
+
+
+def test_privilege_escalation_cyclic_supertraits_no_hang():
+    # #930: cyclic supertrait edges must not infinite-recurse / crash.
+    from audit_core.models import MermaidClassDiagram, TraitHierarchyFacts
+    from audit_core.phases.p1_fingerprinting.graph_analysis import (
+        detect_privilege_escalation_paths,
+    )
+    diagram = MermaidClassDiagram(
+        traits=["A", "B"], structs=["S"], implEdges=[("S", "A")],
+    )
+    hierarchy = TraitHierarchyFacts(supertraits={"A": ["B"], "B": ["A"]})
+    assert isinstance(
+        detect_privilege_escalation_paths(diagram, hierarchy), list
+    )
+
+
+def test_cross_contract_paths_bounded_on_dense_graph():
+    # #931: a dense within-contract subgraph must not enumerate exponentially —
+    # the expansion cap makes this terminate promptly.
+    from audit_core.phases.p1_fingerprinting.graph_analysis import (
+        _find_cross_contract_paths,
+    )
+    nodes = [f"C.f{i}" for i in range(30)]
+    adj = {n: [m for m in nodes if m != n] for n in nodes}
+    results: list = []
+    _find_cross_contract_paths(adj, nodes[0], set(), results, max_expansions=5000)
+    assert isinstance(results, list)  # terminated (did not hang)
+
 
 # ── TestBfsReachable ──────────────────────────────────────────────────────
 
