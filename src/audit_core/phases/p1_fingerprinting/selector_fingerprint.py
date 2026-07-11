@@ -101,26 +101,29 @@ _KNOWN_INTERFACES: dict[str, dict[str, str]] = {
 
 # ── selector extraction from bytecode ──────────────────────────────────────
 
-# Solidity dispatch table: PUSH4 <selector> EQ → jump
-_PUSH4_PATTERN = re.compile(r"63([0-9a-f]{8})", re.IGNORECASE)
-
 
 def extract_selectors_from_bytecode(bytecode_hex: str) -> list[str]:
     """Extract 4-byte function selectors from raw bytecode.
 
-    Scans for PUSH4 instructions (0x63) which are used in the
-    dispatcher switch table. Returns deduplicated sorted selectors.
+    Disassembles the bytecode and collects PUSH4 (0x63) immediates. A raw hex
+    regex scan matched a 0x63 byte *inside* a PUSH constant or across a
+    non-byte-aligned boundary, emitting spurious selectors that polluted
+    detectedSelectors[] and deflated the 1.3.5 Jaccard similarity. Disassembly
+    is byte-aligned and skips PUSH operand bytes, so those false hits vanish.
+    (#909)
     """
-    raw = bytecode_hex.strip()
-    if raw.startswith("0x") or raw.startswith("0X"):
-        raw = raw[2:]
+    from audit_core.phases.p1_fingerprinting.structural_fingerprint import (
+        _OPCODE_PUSH4,
+        disassemble,
+    )
 
     selectors: set[str] = set()
-    for m in _PUSH4_PATTERN.finditer(raw):
-        sel = m.group(1).lower()
-        # Filter out obvious non-selectors (all zeros, all f's)
-        if sel not in ("00000000", "ffffffff"):
-            selectors.add(sel)
+    for _off, op, imm in disassemble(bytecode_hex):
+        if op == _OPCODE_PUSH4 and len(imm) == 4:
+            sel = imm.hex().lower()
+            # Filter out obvious non-selectors (all zeros, all f's)
+            if sel not in ("00000000", "ffffffff"):
+                selectors.add(sel)
 
     return sorted(selectors)
 

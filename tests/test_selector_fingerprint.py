@@ -91,6 +91,15 @@ class TestSelectorExtraction:
         assert "5c60da1b" in sels  # implementation()
         assert "3659cfe6" in sels  # upgradeTo
 
+    def test_extract_skips_push_constant_bytes(self):
+        # #909: a 0x63 byte inside a PUSH32 constant must NOT yield a spurious
+        # selector (byte-aligned disassembly skips PUSH operands); a real
+        # byte-aligned PUSH4 selector must still be emitted.
+        code = "63a9059cbb" + "7f" + "00" * 27 + "63deadbeef"
+        sels = extract_selectors_from_bytecode(code)
+        assert "a9059cbb" in sels          # real PUSH4
+        assert "deadbeef" not in sels      # inside the PUSH32 immediate
+
     def test_extract_empty(self):
         sels = extract_selectors_from_bytecode(EMPTY_BYTECODE)
         # 60806040 may partially match but 52 breaks it
