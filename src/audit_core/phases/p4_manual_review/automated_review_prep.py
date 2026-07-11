@@ -1130,15 +1130,118 @@ def _gas_py(repo: Path, dirs: list[Path]) -> list[GasPattern]:
 # ── orchestrator ────────────────────────────────────────────────────────
 
 
+_SRC_EXT_RE = re.compile(r"\.(sol|rs|vy|cairo|move|fe|huff)$", re.IGNORECASE)
+
+
+def _plan_stem(ref: str) -> str:
+    """Reduce a locator / entry point to a comparable file stem.
+
+    Mirrors the Phase 3 ``_entry_point_stem`` (#1043): ``src/Vault.sol`` →
+    ``vault``, ``Vault.withdraw`` → ``vault``, ``withdraw`` → ``withdraw``. Lets a
+    function-keyed review lead line up with a file-keyed ``reviewOrder`` locator.
+    """
+    base = ref.replace("\\", "/").split("/")[-1]
+    stripped = _SRC_EXT_RE.sub("", base)
+    if stripped == base and "." in stripped:
+        stripped = stripped.split(".", 1)[0]  # Contract.func → Contract
+    return stripped.lower()
+
+
+def _fork_rank_index(fork_delta: dict | None) -> dict[str, int]:
+    """Map each fork-changed file stem → its rank in ``fork-delta.reviewOrder``.
+
+    ``reviewOrder`` is a priority-ranked list of ``file:start-end`` locators
+    (highest-risk fork change first). The stem index lets a review lead be
+    matched to the earliest fork change that touches its file.
+    """
+    order = (fork_delta or {}).get("reviewOrder") or []
+    ranks: dict[str, int] = {}
+    for i, loc in enumerate(order):
+        if not isinstance(loc, str):
+            continue
+        file = loc.rsplit(":", 1)[0].strip()  # drop the ``:start-end`` suffix
+        stem = _plan_stem(file)
+        if stem and stem not in ranks:
+            ranks[stem] = i  # keep the earliest (highest-risk) rank
+    return ranks
+
+
+def _review_queue_order(threat_model: dict | None) -> dict[str, int]:
+    """Map each ``reviewQueue`` entry point → its position in the queue.
+
+    ``reviewQueue`` (threat-model.json) is pre-sorted by priority, so a smaller
+    index means the framework wants that entry point reviewed sooner.
+    """
+    queue = (threat_model or {}).get("reviewQueue") or []
+    order: dict[str, int] = {}
+    for entry in queue:
+        if not isinstance(entry, dict):
+            continue
+        ep = entry.get("entryPoint", "")
+        if ep and ep not in order:
+            order[ep] = len(order)
+    return order
+
+
+def _lead_fork_rank(lead: dict, fork_ranks: dict[str, int]) -> int | None:
+    """Earliest ``reviewOrder`` rank of a fork change touching this lead, else None."""
+    if not fork_ranks:
+        return None
+    refs = [lead.get("entryPoint", ""), *(lead.get("callChain") or [])]
+    ranks = [fork_ranks[s] for s in (_plan_stem(r) for r in refs if r) if s in fork_ranks]
+    return min(ranks) if ranks else None
+
+
+def _sequence_review_leads(
+    leads: list[dict],
+    fork_delta: dict | None,
+    threat_model: dict | None,
+) -> list[dict]:
+    """Sequence the review work queue by fork-delta / reviewQueue signals.
+
+    Ordering (stable — ties keep the incoming Phase-3 ``finalPriority`` order):
+      1. leads touching a fork-changed file first, ranked by ``reviewOrder``;
+      2. then by the entry point's position in threat-model ``reviewQueue``;
+      3. otherwise unchanged.
+
+    Every lead is annotated with ``forkChanged``. With neither signal present the
+    leads are returned in their original order (all ``forkChanged=False``), so
+    the phase degrades to the prior stable default.
+    """
+    fork_ranks = _fork_rank_index(fork_delta)
+    rq_order = _review_queue_order(threat_model)
+    rq_default = len(rq_order)  # entry points absent from the queue sort last
+
+    decorated: list[tuple[int, int, int, int, dict]] = []
+    for idx, lead in enumerate(leads):
+        fork_rank = _lead_fork_rank(lead, fork_ranks)
+        lead["forkChanged"] = fork_rank is not None
+        fork_bucket = 0 if fork_rank is not None else 1
+        rq_rank = rq_order.get(lead.get("entryPoint", ""), rq_default)
+        decorated.append((fork_bucket, fork_rank or 0, rq_rank, idx, lead))
+
+    decorated.sort(key=lambda t: t[:4])
+    return [t[4] for t in decorated]
+
+
 def _extract_synthesis_leads(
     phase3_synthesis: dict,
     top_n: int = 50,
+    *,
+    fork_delta: dict | None = None,
+    threat_model: dict | None = None,
 ) -> list[dict]:
     """Return the top-*top_n* entries from the synthesis review priority queue.
 
     Each entry preserves the synthesis fields (entryPoint, accessControl,
     finalPriority, boostReasons) so the Phase 4 reviewer has an ordered
     work queue ready to use.
+
+    The queue is then *sequenced* by two auditor-relevant signals the framework
+    already computes but that Phase 4 planning previously ignored:
+    ``fork-delta.json`` ``reviewOrder`` (fork-changed code first) and
+    ``threat-model.json`` ``reviewQueue`` (recommended review order). Absent
+    both, the Phase-3 ``finalPriority`` order is preserved. (#1287)
     """
     queue: list[dict] = phase3_synthesis.get("reviewPriorityQueue", [])
     # Already sorted descending by finalPriority from Phase 3 synthesis
@@ -1157,7 +1260,7 @@ def _extract_synthesis_leads(
             })
         if len(leads) >= top_n:
             break
-    return leads
+    return _sequence_review_leads(leads, fork_delta, threat_model)
 
 
 def run_automated_review_prep(
@@ -1168,6 +1271,8 @@ def run_automated_review_prep(
     fingerprint: dict | None = None,
     graph_analysis: dict | None = None,
     phase3_synthesis: dict | None = None,
+    fork_delta: dict | None = None,
+    threat_model: dict | None = None,
     environment: dict | None = None,
     scope: dict | None = None,
 ) -> ReviewPrep:
@@ -1179,12 +1284,15 @@ def run_automated_review_prep(
       4A.3 — Dependency CVE Scan
       4A.4 — Upgradeability Safety Check
       4A.5 — Gas / DoS Pattern Scan
-      4A.6 — Phase 3 Synthesis Bridge (top priority queue entries)
+      4A.6 — Phase 3 Synthesis Bridge (priority queue entries, sequenced by
+             fork-delta ``reviewOrder`` and threat-model ``reviewQueue``)
 
     Pass ``fingerprint={"framework": "soroban"}`` to activate Rust/Soroban
     code paths.  All other fingerprint values use the EVM/Solidity paths.
     When ``phase3_synthesis`` is provided the top-50 entries from the
-    synthesis ``reviewPriorityQueue`` are attached as ``synthesisLeads``.
+    synthesis ``reviewPriorityQueue`` are attached as ``synthesisLeads``,
+    sequenced fork-changed-first via ``fork_delta`` (``reviewOrder``) and the
+    ``threat_model`` ``reviewQueue`` (both optional; absent → Phase-3 order).
     """
     _log("starting automated review prep")
 
@@ -1225,10 +1333,16 @@ def run_automated_review_prep(
         environment=environment, scope=scope,
     )
 
-    # 4A.6 — Phase 3 synthesis bridge
+    # 4A.6 — Phase 3 synthesis bridge, sequenced by fork-delta / reviewQueue (#1287)
     if phase3_synthesis:
-        prep.synthesisLeads = _extract_synthesis_leads(phase3_synthesis)
-        _log(f"attached {len(prep.synthesisLeads)} synthesis leads from priority queue")
+        prep.synthesisLeads = _extract_synthesis_leads(
+            phase3_synthesis, fork_delta=fork_delta, threat_model=threat_model,
+        )
+        fork_n = sum(1 for x in prep.synthesisLeads if x.get("forkChanged"))
+        _log(
+            f"attached {len(prep.synthesisLeads)} synthesis leads from priority "
+            f"queue ({fork_n} touching fork-changed code)"
+        )
 
     _log("done")
     return prep

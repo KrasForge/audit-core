@@ -4212,10 +4212,18 @@ def _cmd_review_prep(args: argparse.Namespace) -> None:
     # framework lives on environment.json / scope.json, not the fingerprint (#1077)
     env_path = output_dir / "p1_fingerprinting" / "environment.json"
     scope_path = output_dir / "p0_scoping" / "scope.json"
+    # phase3-synthesis feeds the 4A.6 bridge (else synthesisLeads stay empty);
+    # fork-delta reviewOrder + threat-model reviewQueue sequence that plan (#1287)
+    syn_path = output_dir / "p3_automated_triage" / "phase3-synthesis.json"
+    fd_path = output_dir / "p1_fingerprinting" / "fork-delta.json"
+    tm_path = output_dir / "p2_threat_modeling" / "threat-model.json"
     fp = None
     ga = None
     env = None
     scope = None
+    syn = None
+    fd = None
+    tm = None
     if fp_path.exists():
         with open(fp_path) as f:
             fp = json.load(f)
@@ -4228,10 +4236,20 @@ def _cmd_review_prep(args: argparse.Namespace) -> None:
     if scope_path.exists():
         with open(scope_path) as f:
             scope = json.load(f)
+    if syn_path.exists():
+        with open(syn_path) as f:
+            syn = json.load(f)
+    if fd_path.exists():
+        with open(fd_path) as f:
+            fd = json.load(f)
+    if tm_path.exists():
+        with open(tm_path) as f:
+            tm = json.load(f)
 
     result = run_automated_review_prep(
         repo, output_dir=p4_dir, skip_tools=args.skip_tools, fingerprint=fp,
-        graph_analysis=ga, environment=env, scope=scope,
+        graph_analysis=ga, phase3_synthesis=syn, fork_delta=fd, threat_model=tm,
+        environment=env, scope=scope,
     )
 
     out_path = p4_dir / "review-prep.json"
