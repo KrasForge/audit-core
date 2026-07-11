@@ -537,10 +537,12 @@ contract Auth {
 def test_trust_boundary_ecrecover_no_zero_check():
     from audit_core.phases.p1_fingerprinting.control_plane_scan import _FileScanResult
 
+    # #901: the boundary now keys off the per-call-scoped ecrecover_unchecked
+    # flag (a call whose own function lacks an address(0) guard).
     results = [
         _FileScanResult(
             ecrecover_used=True,
-            ecrecover_zero_checked=False,
+            ecrecover_unchecked=True,
         )
     ]
     actors = []
@@ -555,8 +557,65 @@ def test_trust_boundary_ecrecover_with_zero_check():
         _FileScanResult(
             ecrecover_used=True,
             ecrecover_zero_checked=True,
+            ecrecover_unchecked=False,
         )
     ]
     actors = []
     boundaries = _detect_trust_boundaries(results, actors)
     assert not any("ecrecover" in b for b in boundaries)
+
+
+def test_ecrecover_zero_check_scoped_to_function(tmp_path):
+    # #901: an unrelated `!= address(0)` in another function must not suppress an
+    # unchecked ecrecover; a check in the SAME function must.
+    from audit_core.phases.p1_fingerprinting.control_plane_scan import _scan_file
+
+    unchecked = tmp_path / "Unchecked.sol"
+    unchecked.write_text(
+        """
+pragma solidity ^0.8.0;
+contract V {
+    function setOwner(address o) external { require(o != address(0)); owner = o; }
+    function verify(bytes32 h, uint8 v, bytes32 r, bytes32 s) external {
+        address signer = ecrecover(h, v, r, s);
+        balances[signer] += 1;
+    }
+}
+"""
+    )
+    res = _scan_file(unchecked, "Unchecked.sol")
+    assert res.ecrecover_unchecked is True
+
+    checked = tmp_path / "Checked.sol"
+    checked.write_text(
+        """
+pragma solidity ^0.8.0;
+contract V {
+    function verify(bytes32 h, uint8 v, bytes32 r, bytes32 s) external {
+        address signer = ecrecover(h, v, r, s);
+        require(signer != address(0), "bad sig");
+    }
+}
+"""
+    )
+    res2 = _scan_file(checked, "Checked.sol")
+    assert res2.ecrecover_unchecked is False
+
+
+def test_strip_cfg_test_modules_preserves_trailing_code():
+    # #943: code after an inline #[cfg(test)] module must survive (the greedy
+    # DOTALL `.*` deleted everything to EOF).
+    from audit_core.phases.p1_fingerprinting.control_plane_scan import (
+        _strip_cfg_test_modules,
+    )
+
+    text = (
+        "fn before() {}\n"
+        "#[cfg(test)]\nmod tests {\n    fn t() { let x = 1; }\n}\n"
+        "pub fn after_admin() { admin.require_auth(); }\n"
+    )
+    out = _strip_cfg_test_modules(text)
+    assert "before" in out
+    assert "after_admin" in out
+    assert "require_auth" in out
+    assert "fn t()" not in out
