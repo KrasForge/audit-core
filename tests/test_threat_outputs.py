@@ -6,9 +6,10 @@ import json
 
 import pytest
 
-from audit_core.models import ThreatModel
+from audit_core.models import PrivilegeMatrixEntry, ThreatModel
 from audit_core.phases.p2_threat_modeling.threat_outputs import (
     _build_privilege_matrix,
+    _generate_escalation_paths,
     _generate_hypotheses,
     run_threat_outputs,
 )
@@ -186,6 +187,66 @@ class TestGenerateHypotheses:
         clusters = [{"name": "X", "risks": ["a", "b", "c", "d"]}]
         result = _generate_hypotheses(clusters, [], [])
         assert len(result) == 2  # Only first 2 risks per cluster
+
+
+# ── _generate_escalation_paths ─────────────────────────────────────────────
+
+
+class TestGenerateEscalationPaths:
+    # #1007: the escalation-path generator must cover all 5 doc 2.4 §4.5
+    # patterns. Instant-steal / freeze-then-drain / drain-then-brick were
+    # present; "multi-actor combo" and "parameter cascading" were missing.
+
+    def test_multi_actor_combo_generated(self):
+        # A compromised instant keeper + a distinct timelocked admin combine to
+        # effective admin access once the timelock lapses.
+        pm = [
+            PrivilegeMatrixEntry(actor="Keeper", function="sweep",
+                                 instant=True, timelocked=False, canSteal=True),
+            PrivilegeMatrixEntry(actor="Admin", function="upgrade",
+                                 instant=False, timelocked=True,
+                                 canSteal=True, canFreeze=True, canBrick=True),
+        ]
+        combo = [h for h in _generate_escalation_paths(pm)
+                 if "multi-actor combo" in h.hypothesis]
+        assert combo
+        assert all(h.riskCluster == "privilege-escalation" for h in combo)
+        # crosses a trust boundary — names both distinct actors
+        assert any("Keeper" in h.hypothesis and "Admin" in h.hypothesis
+                   for h in combo)
+
+    def test_multi_actor_combo_requires_distinct_actors(self):
+        # A single timelocked actor with no distinct instant actor to pair with
+        # must NOT emit a multi-actor combo (that is same-actor territory).
+        pm = [
+            PrivilegeMatrixEntry(actor="Admin", function="upgrade",
+                                 timelocked=True, canSteal=True, canBrick=True),
+        ]
+        assert not [h for h in _generate_escalation_paths(pm)
+                    if "multi-actor combo" in h.hypothesis]
+
+    def test_parameter_cascading_generated(self):
+        # setOracle() feeds a downstream liquidation cascade → insolvency.
+        pm = [
+            PrivilegeMatrixEntry(actor="Admin", function="setOracle",
+                                 instant=True, canSteal=True),
+        ]
+        cascade = [h for h in _generate_escalation_paths(pm)
+                   if "parameter cascading" in h.hypothesis]
+        assert cascade
+        assert all(h.riskCluster == "privilege-escalation" for h in cascade)
+        assert any("liquidation cascade" in h.hypothesis for h in cascade)
+
+    def test_parameter_cascading_matches_price_setters(self):
+        # Robust to naming variants: setPriceFeed / updateOracle both cascade.
+        pm = [
+            PrivilegeMatrixEntry(actor="A", function="setPriceFeed"),
+            PrivilegeMatrixEntry(actor="B", function="updateOracle"),
+            PrivilegeMatrixEntry(actor="C", function="harvest"),
+        ]
+        cascade = [h for h in _generate_escalation_paths(pm)
+                   if "parameter cascading" in h.hypothesis]
+        assert len(cascade) == 2  # A and B cascade; harvest (C) does not
 
 
 # ── orchestrator ────────────────────────────────────────────────────────────
