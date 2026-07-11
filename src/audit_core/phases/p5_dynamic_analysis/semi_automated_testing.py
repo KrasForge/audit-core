@@ -628,8 +628,15 @@ def configure_fuzz_campaigns(
     attack_surface: dict | None = None,
     environment: dict | None = None,
     scope: dict | None = None,
+    suspicious_sites: dict | None = None,
 ) -> list[FuzzCampaign]:
-    """5B.2 — Configure fuzzing campaigns based on protocol characteristics."""
+    """5B.2 — Configure fuzzing campaigns based on protocol characteristics.
+
+    *suspicious_sites* is an optional Phase 4 ``suspicious-sites.json`` payload —
+    the "unconfirmed but worth fuzzing" set. Each site's file (or function)
+    becomes a fuzz target so p5 actually exercises them, wiring the previously
+    dead S4_2 → S5 edge. A no-op when absent/empty. (#1257)
+    """
     campaigns: list[FuzzCampaign] = []
     inferred = _infer_campaign_config(fingerprint, attack_surface)
     targets = [s.contract for s in handler_scaffolds]
@@ -644,6 +651,20 @@ def configure_fuzz_campaigns(
     if fuzz_targets:
         targets = targets + fuzz_targets
         _log(f"added {len(fuzz_targets)} fuzz targets from findings")
+
+    # Add Phase 4 suspicious sites (suspicious-sites.json) as fuzz targets so
+    # the auditor's unconfirmed-but-worth-fuzzing set is actually tested. Dedup
+    # against everything already targeted (handlers + findings). (#1257)
+    suspicious_targets: list[str] = []
+    for site in (suspicious_sites or {}).get("sites") or []:
+        if not isinstance(site, dict):
+            continue
+        loc = site.get("file") or site.get("function") or ""
+        if loc and loc not in targets and loc not in suspicious_targets:
+            suspicious_targets.append(loc)
+    if suspicious_targets:
+        targets = targets + suspicious_targets
+        _log(f"added {len(suspicious_targets)} fuzz targets from suspicious sites")
 
     is_soroban = _resolve_is_soroban(fingerprint, environment, scope)
 
@@ -1576,11 +1597,14 @@ def run_semi_automated_testing(
     attack_surface: dict | None = None,
     environment: dict | None = None,
     scope: dict | None = None,
+    suspicious_sites: dict | None = None,
 ) -> SuiteWorkspace:
     """Phase 5B orchestrator — run all semi-automated testing modules.
 
     ``framework`` (Soroban vs EVM) is resolved from ``environment``/``scope``;
     top-risk contracts and async boundaries come from ``attack_surface``.
+    ``suspicious_sites`` (Phase 4 ``suspicious-sites.json``) feeds the 5B.2 fuzz
+    campaigns as additional targets, wiring the S4_2 → S5 edge. (#1257)
     """
     _log("starting semi-automated testing")
 
@@ -1614,6 +1638,7 @@ def run_semi_automated_testing(
         attack_surface=attack_surface,
         environment=environment,
         scope=scope,
+        suspicious_sites=suspicious_sites,
     )
 
     # 5B.3

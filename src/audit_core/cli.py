@@ -3221,6 +3221,12 @@ def _cmd_test_workspace(args: argparse.Namespace) -> None:
     findings = _load_json(
         args.findings, p4_dir / "findings.json", None, "findings.json",
     )
+    # Phase 4 suspicious sites (suspicious-sites.json) — the unconfirmed-but-
+    # worth-fuzzing set; fed to 5B.2 as fuzz targets (S4_2 → S5 edge). Degrades
+    # to {} when absent. (#1257)
+    suspicious_sites = _load_json(
+        None, p4_dir / "suspicious-sites.json", None, "suspicious-sites.json",
+    )
     # framework lives on environment.json/scope.json; topRiskContracts and
     # asyncBoundaries live on attack-surface.json — not the fingerprint (#1112/#1119/#1127)
     environment = _load_json(
@@ -3241,6 +3247,7 @@ def _cmd_test_workspace(args: argparse.Namespace) -> None:
         attack_surface=attack_surface or None,
         environment=environment or None,
         scope=scope or None,
+        suspicious_sites=suspicious_sites or None,
     )
 
     tw_path = p5_dir / "test-workspace.json"
@@ -3696,6 +3703,13 @@ def _cmd_exploit_prep(args: argparse.Namespace) -> None:
         args.findings, output_dir / "p4_manual_review" / "findings.json",
         output_dir / "findings.json", "findings.json",
     )
+    # Phase 4 promotions (exploit-candidates.json) — honor the p4→p6 promotion
+    # edge so the reviewer's attackPath/readyForPoc annotations reach PoC
+    # construction; degrades to {} (no promotions) when absent. (#1257)
+    review_candidates = _load_json(
+        None, output_dir / "p4_manual_review" / "exploit-candidates.json",
+        None, "exploit-candidates.json",
+    )
     test_results = _load_json(
         args.test_results, p5_dir / "test-results.json", None, "test-results.json",
     )
@@ -3720,6 +3734,7 @@ def _cmd_exploit_prep(args: argparse.Namespace) -> None:
             args.fingerprint if hasattr(args, "fingerprint") and args.fingerprint else None,
             fp_dir / "fingerprint.json", None, "fingerprint.json",
         ),
+        review_candidates=review_candidates or None,
         llm=getattr(args, "llm", False),
     )
 

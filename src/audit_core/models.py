@@ -2594,6 +2594,13 @@ class ExploitCandidate:
     suggestedClassification: str = ""
     pocScaffoldPath: str = ""
     economicsTemplate: EconomicsTemplate = field(default_factory=EconomicsTemplate)
+    # Phase 4 → Phase 6 promotion annotations (from exploit-candidates.json).
+    # ``promoted`` marks a candidate the auditor explicitly promoted; the
+    # reviewer's ``attackPath`` / ``readyForPoc`` judgment rides along so it
+    # reaches PoC construction instead of being discarded (S4_3 → S6). (#1257)
+    attackPath: str = ""
+    readyForPoc: bool = False
+    promoted: bool = False
 
 
 @dataclass
