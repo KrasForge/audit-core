@@ -45,6 +45,27 @@ _PROTOCOL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         r"|CDP|debtToken|aToken|cToken|comptroller",
         re.IGNORECASE,
     )),
+    ("aggregator-router", re.compile(
+        # DEX aggregators / swap routers — bug class 31 (approval-exposure /
+        # arbitrary-call). 1inch, 0x, Paraswap, Odos, Uniswap Universal Router,
+        # Permit2-pull routers. Placed before "amm" so a router that also emits a
+        # bare swap( wins the tie on the more specific classification.
+        r"AggregationRouter|IAggregationRouter|IAggregationExecutor|AugustusSwapper"
+        r"|UniversalRouter|transformERC20|IZeroEx|unoswap|clipperSwap|SwapDescription"
+        r"|permitWitnessTransferFrom|IAllowanceTransfer|ISignatureTransfer"
+        r"|approvedTarget|allowedSelector",
+        re.IGNORECASE,
+    )),
+    ("prediction-market", re.compile(
+        # Prediction markets / Gnosis conditional-token forks — bug class 33.
+        # Polymarket, Azuro, Zeitgeist, Omen: split/merge/redeem, payout vectors,
+        # index-set partitions, FPMM/LMSR market makers.
+        r"ConditionalTokens|IConditionalTokens|splitPosition|mergePositions"
+        r"|redeemPositions|reportPayouts|prepareCondition|payoutNumerators"
+        r"|payoutDenominator|outcomeSlotCount|conditionId|collectionId"
+        r"|FixedProductMarketMaker|indexSet",
+        re.IGNORECASE,
+    )),
     ("amm", re.compile(
         r"UniswapV[234]|ISwapRouter|IPoolManager|beforeSwap|afterSwap"
         r"|getAmountOut|swap\(|addLiquidity|removeLiquidity|IHook",
@@ -69,6 +90,8 @@ _OBJECTIVE_MAP: dict[str, list[int]] = {
     "lending":      [1, 5, 6, 11],
     "bridge":       [1, 2, 3, 11],
     "amm":          [1, 3, 7, 9],
+    "aggregator-router": [1, 4, 7, 9],
+    "prediction-market": [1, 3, 5, 6],
     "governance":   [4, 6, 7, 8],
     "upgradeable":  [4, 8, 12],
     "zk":           [1, 5, 9, 11],
