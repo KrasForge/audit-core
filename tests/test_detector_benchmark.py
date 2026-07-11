@@ -45,6 +45,31 @@ def test_missing_label_counts_as_false_negative():
     assert next(s for s in r.shapes if s.shape == "weak-randomness").recall == 0.0
 
 
+def test_macro_precision_excludes_no_prediction_shapes():
+    # #1061: a labeled shape that never fires (tp+fp==0) carries a placeholder
+    # precision of 1.0. Averaging it in makes macro precision read perfect while
+    # the detector is dead, so it must be excluded from the macro average.
+    cases = [
+        # A real detection that is NOT expected → a false positive (precision 0).
+        BenchmarkCase("fp",
+                      "contract C { function f() external { t.transfer(a, b); } }",
+                      frozenset()),
+        # A labeled shape the source never triggers → pure miss, no prediction.
+        BenchmarkCase("dead", "contract C { function f() external {} }",
+                      frozenset({"weak-randomness"})),
+    ]
+    r = run_benchmark(cases)
+    # There is genuinely a no-prediction shape in the corpus...
+    assert any((s.tp + s.fp) == 0 for s in r.shapes)
+    # ...and macro precision averages only the shapes that predicted, so the
+    # dead shape's placeholder 1.0 does not inflate it.
+    predicting = [s for s in r.shapes if (s.tp + s.fp) > 0]
+    expected = sum(s.precision for s in predicting) / len(predicting)
+    assert abs(r.macro_precision - expected) < 1e-9
+    # The dead shape's 1.0 would have raised the average had it been included.
+    assert r.macro_precision < 1.0
+
+
 def test_seed_corpus_full_recall():
     # Every labeled positive is still detected: a detector regression fails here.
     r = run_benchmark()

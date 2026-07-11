@@ -121,6 +121,28 @@ contract Token {
 }
 """
 
+# Good implementation using the pre-0.7 `now` alias (canonical USDC /
+# FiatTokenV2, solc 0.6) for the validity window — must not raise
+# missing-validity-window. (#1076)
+GOOD_IMPL_NOW = """
+contract FiatTokenV2 {
+    mapping(address => mapping(bytes32 => bool)) public authorizationState;
+    function transferWithAuthorization(
+        address from, address to, uint256 value,
+        uint256 validAfter, uint256 validBefore, bytes32 nonce,
+        uint8 v, bytes32 r, bytes32 s
+    ) external {
+        require(now > validAfter, "not yet valid");
+        require(now < validBefore, "expired");
+        require(!authorizationState[from][nonce], "auth used");
+        authorizationState[from][nonce] = true;
+        address signer = ecrecover(_digest(from, to, value), v, r, s);
+        require(signer == from, "bad sig");
+        _transfer(from, to, value);
+    }
+}
+"""
+
 
 def _shapes(src: str) -> set[str]:
     return {i.shape for i in find_erc3009_issues([("C.sol", src)])}
@@ -136,6 +158,12 @@ def test_auth_not_consumed_flagged():
 
 def test_missing_validity_window_flagged():
     assert "erc3009-missing-validity-window" in _shapes(BAD_IMPL)
+
+
+def test_now_alias_satisfies_validity_window():
+    # #1076: USDC (FiatTokenV2, solc 0.6) enforces the window via the `now`
+    # alias, not block.timestamp — it must not be flagged as missing.
+    assert "erc3009-missing-validity-window" not in _shapes(GOOD_IMPL_NOW)
 
 
 def test_good_integrator_quiet():

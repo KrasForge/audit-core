@@ -129,8 +129,14 @@ def run_benchmark(cases: list[BenchmarkCase] | None = None) -> BenchmarkResult:
 
     micro_p = tot_tp / (tot_tp + tot_fp) if (tot_tp + tot_fp) else 1.0
     micro_r = tot_tp / (tot_tp + tot_fn) if (tot_tp + tot_fn) else 1.0
-    macro_p = sum(m.precision for m in metrics) / len(metrics) if metrics else 1.0
-    macro_r = sum(m.recall for m in metrics) / len(metrics) if metrics else 1.0
+    # A shape that made no prediction (tp+fp==0) has a placeholder precision of
+    # 1.0; averaging that in makes macro precision read perfect while the
+    # detector is effectively dead. Average only over shapes that predicted
+    # (and, symmetrically, over shapes that had positive labels for recall). (#1061)
+    p_shapes = [m for m in metrics if (m.tp + m.fp) > 0]
+    r_shapes = [m for m in metrics if (m.tp + m.fn) > 0]
+    macro_p = sum(m.precision for m in p_shapes) / len(p_shapes) if p_shapes else 1.0
+    macro_r = sum(m.recall for m in r_shapes) / len(r_shapes) if r_shapes else 1.0
 
     unexpected = sorted(
         (c.name, s) for c in corpus for s in detected[c.name] - c.expected)

@@ -56,6 +56,11 @@ _DASP_10: list[tuple[str, list[str]]] = [
     ("DASP-7: Front-Running", [
         "front-running", "sandwich", "mev",
     ]),
+    # NOTE (#1056): doc 3.2.1.2 lists `timestamp` under DASP-6, but a bare
+    # `timestamp` detector (e.g. Slither's "dangerous use of block.timestamp")
+    # is a time-manipulation finding, not a PRNG one — timestamp-seeded PRNGs
+    # surface via `weak-prng` (→ DASP-6) above. This DASP-8 mapping is therefore
+    # intentional; DASP-6 keeps the randomness-specific detectors.
     ("DASP-8: Time Manipulation", [
         "timestamp", "block-number", "block.timestamp",
     ]),
