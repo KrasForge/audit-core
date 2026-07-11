@@ -219,12 +219,17 @@ def test_detect_sol_files_empty(tmp_path: Path) -> None:
     assert files == []
 
 
-def test_detect_sol_files_with_lib(tmp_path: Path) -> None:
+def test_detect_sol_files_excludes_lib_and_tests(tmp_path: Path) -> None:
+    # #887: lib/ (vendored deps) and test/mock/script dirs are out of scope.
     _write(tmp_path / "src" / "A.sol", "// A")
     _write(tmp_path / "lib" / "oz" / "B.sol", "// B")
+    _write(tmp_path / "src" / "test" / "A.t.sol", "// test")
+    _write(tmp_path / "src" / "Testable.sol", "// not a test dir")
     files = detect_solidity_files(tmp_path)
     assert "src/A.sol" in files
-    assert "lib/oz/B.sol" in files
+    assert "src/Testable.sol" in files       # a component named test only
+    assert "lib/oz/B.sol" not in files
+    assert "src/test/A.t.sol" not in files
 
 
 # ── dependency detection ───────────────────────────────────────────────────
