@@ -2339,6 +2339,14 @@ class DynamicAnalysisResults:
     violations: list[Violation] = field(default_factory=list)
     provenProperties: list[ProvenProperty] = field(default_factory=list)
     notes: str = ""
+    # Compact evidence summaries folded in from the p5 lanes that write their own
+    # artefact but otherwise never reach p7/p8: mutation adequacy, gas/DoS
+    # hotspots, and fork-scenario outcomes. Each is None when the lane did not run
+    # or produced no evidence, so p7/p8 degrade cleanly to the intrinsic signals
+    # instead of crashing on absent data. (#1277)
+    mutationSummary: dict | None = None
+    gasDosSummary: dict | None = None
+    forkSummary: dict | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)

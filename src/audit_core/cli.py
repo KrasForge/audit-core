@@ -3515,6 +3515,7 @@ def _print_formal_verify_table(summary: dict) -> None:
 
 def _cmd_mutation_test(args: argparse.Namespace) -> None:
     from audit_core.phases.p5_dynamic_analysis.mutation_testing import (
+        fold_into_test_results,
         run_mutation_testing,
     )
 
@@ -3538,10 +3539,14 @@ def _cmd_mutation_test(args: argparse.Namespace) -> None:
         p5_dir / "mutation-results.json", result,
         markdown=getattr(args, "markdown", False),
     )
+    tr_path = p5_dir / "test-results.json"
+    existing_tr = _load_json(None, tr_path, None, "test-results.json")
+    _emit(tr_path, fold_into_test_results(existing_tr or None, result))
 
 
 def _cmd_gas_dos_test(args: argparse.Namespace) -> None:
     from audit_core.phases.p5_dynamic_analysis.gas_dos_testing import (
+        fold_into_test_results,
         run_gas_dos_testing,
     )
 
@@ -3566,6 +3571,9 @@ def _cmd_gas_dos_test(args: argparse.Namespace) -> None:
         p5_dir / "gas-dos.json", result,
         markdown=getattr(args, "markdown", False),
     )
+    tr_path = p5_dir / "test-results.json"
+    existing_tr = _load_json(None, tr_path, None, "test-results.json")
+    _emit(tr_path, fold_into_test_results(existing_tr or None, result))
 
 
 def _cmd_incentive_sim(args: argparse.Namespace) -> None:
@@ -3605,7 +3613,10 @@ def _cmd_incentive_sim(args: argparse.Namespace) -> None:
 
 
 def _cmd_fork_test(args: argparse.Namespace) -> None:
-    from audit_core.phases.p5_dynamic_analysis.fork_testing import run_fork_testing
+    from audit_core.phases.p5_dynamic_analysis.fork_testing import (
+        fold_into_test_results,
+        run_fork_testing,
+    )
 
     repo: Path = args.repo.resolve()
     output_dir = (
@@ -3631,6 +3642,9 @@ def _cmd_fork_test(args: argparse.Namespace) -> None:
     p5_dir = output_dir / "p5_dynamic_analysis"
     p5_dir.mkdir(parents=True, exist_ok=True)
     _emit(p5_dir / "fork-testing.json", result, markdown=getattr(args, "markdown", False))
+    tr_path = p5_dir / "test-results.json"
+    existing_tr = _load_json(None, tr_path, None, "test-results.json")
+    _emit(tr_path, fold_into_test_results(existing_tr or None, result))
 
 
 def _cmd_test_results(args: argparse.Namespace) -> None:

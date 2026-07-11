@@ -34,6 +34,7 @@ from pathlib import Path
 
 from audit_core import runner
 from audit_core.models import (
+    DynamicAnalysisResults,
     FileMutationSummary,
     Mutant,
     MutationResults,
@@ -377,3 +378,51 @@ def run_mutation_testing(
         notes=notes,
     )
     return result.to_dict()
+
+
+_MAX_FOLDED_SURVIVORS = 5
+
+
+def summarize_for_test_results(result: dict | None) -> dict | None:
+    """Compact mutation-adequacy summary for folding into ``test-results.json``.
+
+    Returns None when there is no mutation evidence (absent/empty result), so the
+    fold degrades to a clean no-op instead of injecting an empty block. (#1277)
+    """
+    if not result or not isinstance(result, dict):
+        return None
+    total = int(result.get("totalMutants") or 0)
+    survivors = [s for s in (result.get("survivors") or []) if isinstance(s, dict)]
+    if total == 0 and not survivors:
+        return None
+    return {
+        "engine": result.get("engine") or "",
+        "status": result.get("status") or "planned",
+        "mutationScore": result.get("mutationScore"),
+        "totalMutants": total,
+        "killed": int(result.get("killed") or 0),
+        "survived": int(result.get("survived") or 0),
+        "topSurvivors": [
+            {
+                "id": s.get("id") or "",
+                "file": s.get("file") or "",
+                "line": int(s.get("line") or 0),
+                "operator": s.get("operator") or "",
+                "snippet": s.get("snippet") or "",
+            }
+            for s in survivors[:_MAX_FOLDED_SURVIVORS]
+        ],
+    }
+
+
+def fold_into_test_results(existing: dict | None, result: dict) -> dict:
+    """Fold a compact mutation summary onto a ``test-results.json`` dict.
+
+    Sets ``mutationSummary`` (mutationScore + survivor evidence) so p7/p8 can read
+    mutation adequacy from the single artefact they already consume. No-op on
+    absent/empty mutation results. (#1277)"""
+    data = dict(existing) if existing else DynamicAnalysisResults().to_dict()
+    summary = summarize_for_test_results(result)
+    if summary is not None:
+        data["mutationSummary"] = summary
+    return data

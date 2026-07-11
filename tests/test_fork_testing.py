@@ -154,3 +154,44 @@ def test_artefact_passes_validate(tmp_path, monkeypatch):
     bad = [i for i in report["issues"]
            if i["artefact"].endswith("fork-testing.json") and i["severity"] == "error"]
     assert bad == []
+
+
+# ── fold into test-results (#1277) ───────────────────────────────────────
+
+
+def test_fold_into_test_results_sets_fork_summary(monkeypatch):
+    _no_forge(monkeypatch)
+    res = run_fork_testing(_SCOPE, value_flow=_VALUE_FLOW, skip_tools=True)
+    folded = ft.fold_into_test_results(None, res)
+    summary = folded["forkSummary"]
+    assert summary is not None
+    assert summary["scenarioCount"] == len(res["scenarios"])
+    assert summary["chains"] == ["ethereum"]
+    assert summary["reproduced"] is False  # skip-tools → planned, not reproduced
+
+
+def test_fold_into_test_results_absent_is_noop():
+    existing = {"testRuns": [], "forkSummary": None}
+    assert ft.fold_into_test_results(existing, {}) == existing
+
+
+def test_cli_fork_test_folds_into_test_results(tmp_path, monkeypatch):
+    from audit_core.cli import main
+
+    out = tmp_path / "out"
+    (out / "p0_scoping").mkdir(parents=True)
+    (out / "p1_fingerprinting").mkdir(parents=True)
+    (out / "p0_scoping" / "scope.json").write_text(json.dumps(_SCOPE))
+    (out / "p1_fingerprinting" / "value-flow.json").write_text(json.dumps(_VALUE_FLOW))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setattr(ft.runner, "which", lambda name: False)
+    monkeypatch.setattr(
+        sys, "argv",
+        ["audit-core", "fork-test", str(repo), "--output-dir", str(out),
+         "--skip-tools"],
+    )
+    main()
+    tr = json.loads(
+        (out / "p5_dynamic_analysis" / "test-results.json").read_text())
+    assert tr["forkSummary"]["scenarioCount"] >= 1

@@ -20,7 +20,12 @@ import re
 from pathlib import Path
 
 from audit_core import runner
-from audit_core.models import BoundAddress, ForkScenario, ForkTesting
+from audit_core.models import (
+    BoundAddress,
+    DynamicAnalysisResults,
+    ForkScenario,
+    ForkTesting,
+)
 
 PHASE = "fork-test"
 
@@ -235,3 +240,50 @@ def run_fork_testing(
         notes=notes,
     )
     return result.to_dict()
+
+
+_MAX_FOLDED_SCENARIOS = 8
+
+
+def summarize_for_test_results(result: dict | None) -> dict | None:
+    """Compact fork-testing summary for folding into ``test-results.json``.
+
+    Fork-scenario outcomes (the scenarios the harness exercised) plus the chains
+    they run against; ``reproduced`` is true once the lane actually ran (an RPC
+    was supplied and fork-results were produced). Returns None when there is no
+    fork evidence (absent/empty result) so the fold is a clean no-op. (#1277)
+    """
+    if not result or not isinstance(result, dict):
+        return None
+    scenarios = [s for s in (result.get("scenarios") or []) if isinstance(s, dict)]
+    if not scenarios:
+        return None
+    reproduced = (result.get("status") or "planned") == "run"
+    return {
+        "status": result.get("status") or "planned",
+        "reproduced": reproduced,
+        "chains": list(result.get("chains") or []),
+        "scenarioCount": len(scenarios),
+        "scenarios": [
+            {
+                "id": s.get("id") or "",
+                "kind": s.get("kind") or "",
+                "target": s.get("target") or "",
+                "description": s.get("description") or "",
+            }
+            for s in scenarios[:_MAX_FOLDED_SCENARIOS]
+        ],
+    }
+
+
+def fold_into_test_results(existing: dict | None, result: dict) -> dict:
+    """Fold a compact fork-scenario summary onto a ``test-results.json`` dict.
+
+    Sets ``forkSummary`` (scenario outcomes + whether they reproduced on a fork)
+    so p7/p8 can corroborate ``realistic`` from the artefact they already read.
+    No-op on absent/empty fork results. (#1277)"""
+    data = dict(existing) if existing else DynamicAnalysisResults().to_dict()
+    summary = summarize_for_test_results(result)
+    if summary is not None:
+        data["forkSummary"] = summary
+    return data
