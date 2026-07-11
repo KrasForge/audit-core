@@ -559,6 +559,126 @@ def update_untested_invariants(
     return untested
 
 
+# ── Carry the 5B semi-automated workspace forward ───────────────────────
+
+
+def _infer_method_from_tool(tool: str) -> str:
+    """Infer the testing method from a 5B fuzz-campaign tool name."""
+    t = tool.lower()
+    if "echidna" in t:
+        return "invariant-fuzz"
+    if "halmos" in t or "kontrol" in t:
+        return "formal"
+    return "stateful-fuzz"
+
+
+def carry_forward_workspace(
+    test_workspace: dict | None,
+    scanned_runs: list[SuiteRun],
+) -> tuple[list[SuiteRun], str]:
+    """Carry the 5B semi-automated workspace forward into the 5C result.
+
+    ``test-workspace.json`` (the ``SuiteWorkspace`` artefact) is the structured
+    B→C handoff: it records the 5B fuzz campaigns, generated invariant
+    harnesses / handler scaffolds and invariant triage. The orchestrator
+    otherwise rebuilds everything from filesystem scans, so a configured
+    campaign or a triaged-but-not-yet-executed invariant is silently dropped and
+    ``test-results.json`` looks identical whether the workspace is rich or
+    ``{}`` (#1262).
+
+    Emit a placeholder :class:`SuiteRun` — result ``"configured"`` /
+    ``"generated"`` / ``"pending"``, never a fabricated ``pass``/``fail`` — for
+    each campaign, harness scaffold and triaged invariant that the scan did not
+    already produce a real run for, so the 5B setup survives into the 5C output.
+    Runs whose tool/property the scan already collected are skipped so real
+    results are never shadowed. Returns ``(extra_runs, note_fragment)``; a
+    missing or empty workspace yields ``([], "")`` — a clean no-op.
+    """
+    if not test_workspace:
+        return [], ""
+
+    scanned_tools = {r.tool.strip().lower() for r in scanned_runs if r.tool}
+    scanned_props = {r.property.strip().lower() for r in scanned_runs if r.property}
+
+    extra: list[SuiteRun] = []
+
+    # Fuzz campaigns — carry configured campaigns whose tool the scan has not
+    # already produced real runs for.
+    n_campaigns = 0
+    for c in test_workspace.get("fuzzCampaigns") or []:
+        if not isinstance(c, dict):
+            continue
+        tool = str(c.get("tool") or "").strip()
+        if tool and tool.lower() in scanned_tools:
+            continue
+        targets = [t for t in (c.get("targets") or []) if isinstance(t, str)]
+        extra.append(SuiteRun(
+            method=_infer_method_from_tool(tool),
+            tool=tool,
+            target=", ".join(targets),
+            result=str(c.get("status") or "configured"),
+            notes=f"5B fuzz campaign; resultsPath={c.get('resultsPath', '')}",
+        ))
+        n_campaigns += 1
+
+    # Handler scaffolds — the generated invariant harnesses, one run per scaffold.
+    n_harnesses = 0
+    for s in test_workspace.get("handlerScaffolds") or []:
+        if not isinstance(s, dict):
+            continue
+        prop_str = ", ".join(
+            i for i in (s.get("invariants") or []) if isinstance(i, str)
+        )
+        if prop_str and prop_str.strip().lower() in scanned_props:
+            continue
+        extra.append(SuiteRun(
+            method="invariant-fuzz",
+            tool="foundry-invariant",
+            target=str(s.get("contract") or ""),
+            property=prop_str,
+            result=str(s.get("status") or "generated"),
+            notes=f"5B harness scaffold: {s.get('scaffoldPath', '')}",
+        ))
+        n_harnesses += 1
+
+    # Invariant triage — properties the auditor selected as test-worthy but that
+    # have no executed run yet; seed them as pending so the triage is preserved.
+    n_triaged = 0
+    for t in test_workspace.get("triagedInvariants") or []:
+        if not isinstance(t, dict):
+            continue
+        prop = str(t.get("property") or "").strip()
+        if not prop or prop.lower() in scanned_props:
+            continue
+        scanned_props.add(prop.lower())  # dedup within the triage list itself
+        extra.append(SuiteRun(
+            method="invariant-fuzz",
+            tool="triage",
+            property=prop,
+            result="pending",
+            notes=(
+                f"5B triage: verdict={t.get('verdict', 'test-worthy')}, "
+                f"source={t.get('source', '')}, "
+                f"assignedTo={t.get('assignedTo', '')}"
+            ),
+        ))
+        n_triaged += 1
+
+    if not extra:
+        return [], ""
+
+    harness_files = sum(
+        1 for h in (test_workspace.get("invariantHarnesses") or [])
+        if isinstance(h, str)
+    )
+    note = (
+        f" Carried forward from 5B workspace: {n_campaigns} fuzz campaign(s), "
+        f"{n_harnesses + harness_files} harness(es), {n_triaged} triaged "
+        f"invariant(s)."
+    )
+    return extra, note
+
+
 # ── Orchestrator ────────────────────────────────────────────────────────
 
 
@@ -667,6 +787,17 @@ def run_manual_dynamic_analysis(
                         json.dumps(untested_invariants, indent=2) + "\n"
                     )
                     _log("wrote updated untested-invariants.json")
+
+    # ── Carry the 5B semi-automated workspace forward (#1262) ───────
+    # The findings/untested feedback above intentionally runs on the real
+    # scanned runs only; carry-forward placeholders are added to the output
+    # artefact afterwards so a configured campaign or triaged invariant is not
+    # miscounted as "tested" while still surviving into test-results.json.
+    extra_runs, ws_note = carry_forward_workspace(test_workspace, all_runs)
+    if extra_runs:
+        result.testRuns.extend(extra_runs)
+        result.notes += ws_note
+        _log(f"carried forward {len(extra_runs)} entries from 5B test-workspace")
 
     # Save result
     if output_dir:

@@ -7,12 +7,14 @@ import json
 from audit_core.models import (
     DynamicAnalysisResults,
     ProvenProperty,
+    SuiteRun,
     Violation,
 )
 from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (
     _detect_cargo_text_format,
     _detect_format,
     _infer_method_from_name,
+    carry_forward_workspace,
     collect_results_from_file,
     parse_cargo_test_output,
     parse_echidna_results,
@@ -793,3 +795,134 @@ class TestRunManualDynamicAnalysisSoroban:
             environment={"framework": "foundry"},
         )
         assert result.testRuns == []
+
+
+# ── #1262: the 5B test-workspace must be consumed by 5C ──────────────────
+
+# A rich SuiteWorkspace-shaped test-workspace.json (the 5B handoff).
+POPULATED_WORKSPACE = {
+    "fuzzCampaigns": [
+        {"tool": "echidna", "config": {"testLimit": 50000},
+         "targets": ["Vault", "Router"], "status": "configured",
+         "resultsPath": "raw/echidna.json"},
+        {"tool": "medusa", "config": {}, "targets": ["Vault"],
+         "status": "configured", "resultsPath": ""},
+    ],
+    "handlerScaffolds": [
+        {"contract": "Vault", "functions": ["deposit", "withdraw"],
+         "invariants": ["inv_solvency"], "scaffoldPath": "test/VaultInvariant.t.sol",
+         "status": "generated"},
+    ],
+    "triagedInvariants": [
+        {"property": "inv_no_free_tokens", "source": "invariants.json",
+         "verdict": "test-worthy", "assignedTo": "5B.2"},
+        {"property": "inv_fee_bounds", "source": "invariants.json",
+         "verdict": "test-worthy", "assignedTo": ""},
+    ],
+    "invariantHarnesses": ["test/VaultHandler.sol", "test/VaultInvariant.t.sol"],
+    "aggregatedResults": {},
+}
+
+
+class TestCarryForwardWorkspaceHelper:
+    def test_empty_workspace_is_noop(self):
+        assert carry_forward_workspace({}, []) == ([], "")
+        assert carry_forward_workspace(None, []) == ([], "")
+
+    def test_populated_workspace_yields_runs(self):
+        runs, note = carry_forward_workspace(POPULATED_WORKSPACE, [])
+        # 2 campaigns + 1 scaffold + 2 triaged invariants = 5 carried runs
+        assert len(runs) == 5
+        assert all(isinstance(r, SuiteRun) for r in runs)
+        # Never a fabricated pass/fail verdict.
+        assert {r.result for r in runs} <= {"configured", "generated", "pending"}
+        assert "Carried forward from 5B workspace" in note
+
+    def test_carried_data_identifies_all_three_kinds(self):
+        runs, _ = carry_forward_workspace(POPULATED_WORKSPACE, [])
+        tools = {r.tool for r in runs}
+        assert "echidna" in tools        # fuzz campaign
+        assert "foundry-invariant" in tools  # harness scaffold
+        assert "triage" in tools         # invariant triage
+        props = {r.property for r in runs}
+        assert "inv_no_free_tokens" in props
+
+    def test_campaign_with_scanned_tool_is_not_shadowed(self):
+        # A real echidna run already collected from the filesystem scan → the
+        # configured echidna campaign must NOT be re-emitted as a placeholder.
+        scanned = [SuiteRun(tool="echidna", property="prop_x", result="pass")]
+        runs, _ = carry_forward_workspace(POPULATED_WORKSPACE, scanned)
+        echidna_placeholders = [
+            r for r in runs if r.tool == "echidna" and r.result == "configured"
+        ]
+        assert echidna_placeholders == []
+        # medusa (no scanned run) is still carried forward.
+        assert any(r.tool == "medusa" for r in runs)
+
+    def test_already_tested_invariant_is_not_carried(self):
+        scanned = [SuiteRun(tool="forge", property="inv_no_free_tokens",
+                            result="pass")]
+        runs, _ = carry_forward_workspace(POPULATED_WORKSPACE, scanned)
+        triaged = {r.property for r in runs if r.tool == "triage"}
+        assert "inv_no_free_tokens" not in triaged
+        assert "inv_fee_bounds" in triaged
+
+
+class TestWorkspaceConsumedByOrchestrator:
+    def test_populated_workspace_reflected_in_output(self, tmp_path):
+        # #1262 lock-in: with no result files on disk, the whole 5C output would
+        # be empty if the workspace were dropped. It must instead reflect the
+        # 5B fuzz campaigns, harnesses and invariant triage.
+        result = run_manual_dynamic_analysis(
+            tmp_path, POPULATED_WORKSPACE, output_dir=tmp_path / "out",
+        )
+        assert result.testRuns, "5B workspace was dropped — output is empty"
+        props = {r.property for r in result.testRuns}
+        assert "inv_no_free_tokens" in props
+        assert "inv_fee_bounds" in props
+        tools = {r.tool for r in result.testRuns}
+        assert {"echidna", "medusa", "foundry-invariant", "triage"} <= tools
+        assert "Carried forward from 5B workspace" in result.notes
+
+    def test_empty_workspace_clean_noop(self, tmp_path):
+        # Empty workspace with no scan results → identical to today's no-op.
+        result = run_manual_dynamic_analysis(
+            tmp_path, {}, output_dir=tmp_path / "out",
+        )
+        assert result.testRuns == []
+        assert "Carried forward" not in result.notes
+
+    def test_workspace_does_not_pollute_untested_invariants(self, tmp_path):
+        # A triaged-but-not-executed invariant must NOT be removed from
+        # untested-invariants.json (it was never actually tested).
+        p4_dir = tmp_path / "out" / "p4_manual_review"
+        p4_dir.mkdir(parents=True)
+        untested = {"invariants": [{"property": "inv_no_free_tokens"}]}
+        out = tmp_path / "out" / "p5_dynamic_analysis"
+        out.mkdir(parents=True)
+        run_manual_dynamic_analysis(
+            tmp_path, POPULATED_WORKSPACE,
+            untested_invariants=untested,
+            output_dir=out,
+        )
+        props = [it["property"] for it in untested["invariants"]]
+        assert "inv_no_free_tokens" in props
+
+    def test_real_results_still_collected_alongside_workspace(self, tmp_path):
+        scan_dir = tmp_path / "results"
+        scan_dir.mkdir()
+        (scan_dir / "echidna.json").write_text(ECHIDNA_JSON)
+        result = run_manual_dynamic_analysis(
+            tmp_path, POPULATED_WORKSPACE,
+            output_dir=tmp_path / "out",
+            scan_dirs=[scan_dir],
+        )
+        # 3 real echidna runs are present…
+        assert len([r for r in result.testRuns if r.tool == "echidna"]) >= 3
+        # …and the echidna campaign is not re-emitted as a configured placeholder.
+        assert not any(
+            r.tool == "echidna" and r.result == "configured"
+            for r in result.testRuns
+        )
+        # medusa campaign (no scanned run) is still carried forward.
+        assert any(r.tool == "medusa" for r in result.testRuns)
