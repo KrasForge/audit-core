@@ -30,6 +30,23 @@
       "blockGasLimit": 0
     }
   ],
+  "gasRegression": {
+    "status": "none | recorded | compared",
+    "tolerancePct": 0.0,
+    "baselineFunctions": 0,
+    "entries": [
+      {
+        "function": "",
+        "baselineGas": 0,
+        "currentGas": 0,
+        "deltaGas": 0,
+        "deltaPct": 0.0,
+        "regressed": false
+      }
+    ],
+    "regressions": 0,
+    "notes": ""
+  },
   "harnessScaffoldPath": "",
   "notes": ""
 }

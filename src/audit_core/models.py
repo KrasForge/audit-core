@@ -2410,6 +2410,35 @@ class GasScalingResult:
 
 
 @dataclass
+class GasRegressionEntry:
+    """One function's current gas diffed against a committed baseline."""
+
+    function: str = ""
+    baselineGas: int = 0
+    currentGas: int = 0
+    deltaGas: int = 0        # currentGas - baselineGas (negative = improvement)
+    deltaPct: float = 0.0    # delta as a percentage of the baseline
+    regressed: bool = False  # delta exceeds the tolerance
+
+
+@dataclass
+class GasRegressionReport:
+    """Gas-snapshot regression diff against a committed baseline (doc 5.11 §11.2).
+
+    ``status``: ``none`` (no current snapshot to compare), ``recorded`` (current
+    gas captured but no baseline yet — first run), ``compared`` (diffed against a
+    baseline).
+    """
+
+    status: str = "none"            # none | recorded | compared
+    tolerancePct: float = 0.0       # allowed % increase before flagging a regression
+    baselineFunctions: int = 0
+    entries: list[GasRegressionEntry] = field(default_factory=list)
+    regressions: int = 0            # entries with regressed=True
+    notes: str = ""
+
+
+@dataclass
 class GasDosResults:
     status: str = "planned"          # planned | run
     toolInvoked: bool = False
@@ -2417,6 +2446,7 @@ class GasDosResults:
     blockGasLimit: int = 0
     hotspots: list[GasHotspot] = field(default_factory=list)
     scalingResults: list[GasScalingResult] = field(default_factory=list)
+    gasRegression: GasRegressionReport = field(default_factory=GasRegressionReport)
     harnessScaffoldPath: str = ""
     notes: str = ""
 
