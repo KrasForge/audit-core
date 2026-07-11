@@ -78,6 +78,18 @@ class TestMatchBoundaryToPatterns:
         matches = _match_boundary_to_patterns("User ↔ protocol accounting")
         assert any("accounting" in m[2] for m in matches)
 
+    def test_matches_crossing_data_not_just_name(self):
+        # #973: a generic boundary name whose crossingData mentions a specific
+        # risk (twap) must still match the detector.
+        boundary = {
+            "name": "Protocol ↔ external",  # generic name, no keyword
+            "crossingData": ["price via twap oracle window"],
+        }
+        matches = _match_boundary_to_patterns(boundary)
+        assert any("price-manipulation" in m[2] for m in matches)
+        # The bare generic name alone matches nothing.
+        assert _match_boundary_to_patterns("Protocol ↔ external") == []
+
     def test_vault_boundary(self):
         matches = _match_boundary_to_patterns("Strategy / vault ↔ external position")
         assert any("composability" in m[2] for m in matches)
@@ -139,6 +151,26 @@ class TestClustersFromValueFlow:
         result = _clusters_from_value_flow(vf)
         assert len(result) == 1
         assert "fee" in result[0].name.lower()
+
+    def test_oracle_risks_surface_cluster(self):
+        # #973: previously-ignored value-flow risk lists now yield clusters.
+        vf = {"oracleRisks": {"twapShortWindows": ["getPrice()"],
+                              "hasOracleFallback": True}}
+        result = _clusters_from_value_flow(vf)
+        assert any("oracle" in c.name.lower() for c in result)
+        oc = next(c for c in result if "oracle" in c.name.lower())
+        assert "twapShortWindows" in oc.risks
+
+    def test_token_surface_risks_cluster(self):
+        vf = {"tokenSurface": {"feeOnTransfer": ["USDT"], "rebasing": ["stETH"]}}
+        result = _clusters_from_value_flow(vf)
+        assert any("token" in c.name.lower() for c in result)
+
+    def test_mev_timing_risks_cluster(self):
+        vf = {"mevExposure": {"uselessDeadlines": ["swap()"]}}
+        result = _clusters_from_value_flow(vf)
+        assert any("timing" in c.name.lower() or "deadline" in c.name.lower()
+                   for c in result)
 
 
 # ── _clusters_from_attack_surface ──────────────────────────────────────────

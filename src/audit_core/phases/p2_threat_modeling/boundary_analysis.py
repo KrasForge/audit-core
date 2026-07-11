@@ -337,6 +337,55 @@ def _clusters_from_value_flow(value_flow: dict) -> list[RiskCluster]:
             relatedBoundaries=["User ↔ protocol accounting"],
         ))
 
+    # The value-flow risk lists carry the real detector evidence (they were
+    # previously ignored, so oracle/token/timing detectors never fired).
+    oracle = value_flow.get("oracleRisks") or {}
+    oracle_signals = [
+        k for k in (
+            "twapShortWindows", "decimalMismatches", "multiOracleNoDeviation",
+            "roundCompletenessGaps", "timeStalenessGaps", "unvalidatedZeroPrice",
+            "l2GracePeriodMissing",
+        )
+        if oracle.get(k)
+    ]
+    if oracle_signals:
+        clusters.append(RiskCluster(
+            name="Oracle price manipulation",
+            description="Oracle reads without robust validation (TWAP window, "
+                        "staleness, decimals, round completeness) — price-"
+                        "manipulation surface",
+            risks=oracle_signals,
+            relatedBoundaries=["Protocol ↔ price oracle"],
+        ))
+
+    tokens = value_flow.get("tokenSurface") or {}
+    token_signals = [
+        k for k in (
+            "feeOnTransfer", "rebasing", "pausableRisks", "blocklistRisks",
+            "flashMintRisks", "upgradeableTokenRisks", "multiEntryPointRisks",
+        )
+        if tokens.get(k)
+    ]
+    if token_signals:
+        clusters.append(RiskCluster(
+            name="Non-standard token behaviour",
+            description="Fee-on-transfer / rebasing / pausable / blocklist / "
+                        "flash-mint tokens break naive transfer & accounting "
+                        "assumptions",
+            risks=token_signals,
+            relatedBoundaries=["Protocol ↔ external token"],
+        ))
+
+    mev_timing = [k for k in ("uselessDeadlines", "blockStuffingRisks") if mev.get(k)]
+    if mev_timing:
+        clusters.append(RiskCluster(
+            name="Timing / deadline manipulation",
+            description="Ineffective deadlines (block.timestamp / uint max) and "
+                        "block-stuffing surfaces give no MEV/timing protection",
+            risks=mev_timing,
+            relatedBoundaries=["User ↔ protocol swap"],
+        ))
+
     return clusters
 
 
@@ -365,14 +414,30 @@ def _clusters_from_attack_surface(attack_surface: dict) -> list[RiskCluster]:
     return clusters
 
 
+def _boundary_text(boundary: dict | str) -> str:
+    """Searchable text for a trust boundary: name + crossingData + validation +
+    assumptions (2.1.1 emits generic NAMES, so the specific detector keywords —
+    twap/ecrecover/answeredInRound/… — only ever appear in crossingData)."""
+    if not isinstance(boundary, dict):
+        return str(boundary).lower()
+    parts: list[str] = [str(boundary.get("name", ""))]
+    for key in ("crossingData", "validation", "assumptions"):
+        v = boundary.get(key)
+        if isinstance(v, list):
+            parts.append(" ".join(str(x) for x in v))
+        elif v:
+            parts.append(str(v))
+    return " ".join(parts).lower()
+
+
 def _match_boundary_to_patterns(
-    boundary_name: str,
+    boundary: dict | str,
 ) -> list[tuple[str, str, str]]:
     """Return (cluster_name, description, bug_class) for matching patterns."""
     matches: list[tuple[str, str, str]] = []
-    name_lower = boundary_name.lower()
+    text = _boundary_text(boundary)
     for keywords, cluster_name, desc, bug_class in _BOUNDARY_RISK_PATTERNS:
-        if any(kw in name_lower for kw in keywords):
+        if any(kw in text for kw in keywords):
             matches.append((cluster_name, desc, bug_class))
     return matches
 
@@ -406,7 +471,7 @@ def run_boundary_analysis(
     # Analyse each boundary
     for boundary in boundaries:
         b_name = boundary.get("name", "") if isinstance(boundary, dict) else str(boundary)
-        matches = _match_boundary_to_patterns(b_name)
+        matches = _match_boundary_to_patterns(boundary)
         for cluster_name, desc, bug_class in matches:
             # SWC classification
             swc = _classify_swc(bug_class)
