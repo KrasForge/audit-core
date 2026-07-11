@@ -216,6 +216,58 @@ def _has_transition(from_s: str, action: str, transitions: list[MsgTransition]) 
     return any(t.fromState == from_s and t.action == action for t in transitions)
 
 
+# ---------------------------------------------------------------------------
+#  Encoding / config evidence detection
+#
+#  The encoding (malformed / truncated / dual-encoding) and config-era
+#  hypotheses only apply when the scanned target actually exposes a wire
+#  encoding to decode or a configurable/versioned validation surface. Without
+#  such evidence these generators would fire on every run — even an empty
+#  channel — inflating heuristic risk to >=HIGH. Only the caller-supplied
+#  input is inspected here; the default lifecycle library we inject ourselves
+#  (states/transitions) is deliberately excluded so it cannot leak evidence.
+# ---------------------------------------------------------------------------
+
+_ENCODING_HINTS = (
+    "encode", "decode", "abi", "borsh", "xdr", "rlp",
+    "scale", "serial", "codec", "marshal", "payload hash", "payloadhash",
+)
+
+_CONFIG_HINTS = (
+    "config", "era", "version", "library", "sendlib", "receivelib",
+    "dvn", "setconfig", "governance", "upgrade",
+)
+
+
+def _has_encoding_evidence(inp: MessageLifecycleInput) -> bool:
+    """True when the input exposes a concrete wire encoding worth attacking."""
+    # Declared packet fields imply a serialised wire format to decode.
+    if inp.packetFields:
+        return True
+    # Documented payload-hash / encoding semantics.
+    if inp.payloadHashSemantics.strip():
+        return True
+    blob = f"{inp.notes} {inp.channel.notes}".lower()
+    return any(h in blob for h in _ENCODING_HINTS)
+
+
+def _has_config_evidence(inp: MessageLifecycleInput) -> bool:
+    """True when the input shows a versioned / configurable validation surface."""
+    if inp.channel.version.strip():
+        return True
+    blob = f"{inp.notes} {inp.channel.notes}".lower()
+    if any(h in blob for h in _CONFIG_HINTS):
+        return True
+    # Config-era transitions / states explicitly declared by the caller.
+    for t in inp.transitions:
+        if any(h in f"{t.action} {t.guard}".lower() for h in _CONFIG_HINTS):
+            return True
+    for s in inp.states:
+        if any(h in f"{s.name} {s.description}".lower() for h in _CONFIG_HINTS):
+            return True
+    return False
+
+
 @_register_edge_gen
 def _gen_verify_twice(
     inp: MessageLifecycleInput,
@@ -370,6 +422,8 @@ def _gen_config_change_mid_flight(
     transitions: list[MsgTransition],
     idx: dict[str, MsgLifecycleState],
 ) -> list[EdgeCaseScenario]:
+    if not _has_config_evidence(inp):
+        return []
     return [EdgeCaseScenario(
         id="", title="Config change mid-flight",
         preconditions=["Message M sent under config-era E1", "Config updated to era E2 before delivery"],
@@ -389,6 +443,8 @@ def _gen_malformed_encoding(
     transitions: list[MsgTransition],
     idx: dict[str, MsgLifecycleState],
 ) -> list[EdgeCaseScenario]:
+    if not _has_encoding_evidence(inp):
+        return []
     return [EdgeCaseScenario(
         id="", title="Malformed or ambiguous encoding",
         preconditions=["Packet uses ABI/Borsh/XDR encoding"],
@@ -408,6 +464,8 @@ def _gen_truncated_payload(
     transitions: list[MsgTransition],
     idx: dict[str, MsgLifecycleState],
 ) -> list[EdgeCaseScenario]:
+    if not _has_encoding_evidence(inp):
+        return []
     return [EdgeCaseScenario(
         id="", title="Truncated payload acceptance",
         preconditions=["Payload shorter than declared length"],
@@ -427,6 +485,8 @@ def _gen_dual_valid_encoding(
     transitions: list[MsgTransition],
     idx: dict[str, MsgLifecycleState],
 ) -> list[EdgeCaseScenario]:
+    if not _has_encoding_evidence(inp):
+        return []
     return [EdgeCaseScenario(
         id="", title="Dual-valid encodings for same logical message",
         preconditions=["Encoding format permits multiple valid serialisations of same data"],
