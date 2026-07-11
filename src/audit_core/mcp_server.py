@@ -3675,6 +3675,9 @@ async def remediation_check(
         findings = _upstream(o, "p7_severity_triage", "triaged-findings.json")
     test_results = _upstream(o, "p5_dynamic_analysis", "test-results.json")
     triage = _upstream(o, "p7_severity_triage", "triaged-findings.json")
+    # Parity with the CLI: validated-findings.json carries the PoCs that
+    # verify_fixes re-executes; without it the MCP path skips PoC re-run.
+    validated = _upstream(o, "p6_exploit_development", "validated-findings.json")
     dep_info: dict | None = None
     if deployment_info:
         dep_info = json.loads(Path(deployment_info).read_text())
@@ -3683,6 +3686,7 @@ async def remediation_check(
         deployment_info=dep_info,
         test_results=test_results,
         triage_results=triage,
+        validated_findings=validated,
         fix_branch=fix_branch,
         base_branch=base_branch,
         output_dir=p9,
