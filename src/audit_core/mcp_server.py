@@ -3847,9 +3847,13 @@ async def remediation_finalize(
     auditor: str = "",
     date: str = "",
     commit_range: str = "",
+    status_overrides: dict | None = None,
     ctx: Context | None = None,
 ) -> dict:
-    """Phase 9C — Finalise remediation: per-finding status, residual risk, sign-off → remediation.json."""
+    """Phase 9C — Finalise remediation: per-finding status, residual risk, sign-off → remediation.json.
+
+    status_overrides: optional {findingId: {status, verdict, note}} auditor overrides.
+    """
     from audit_core.phases.p9_remediation.manual_remediation import (
         run_manual_remediation,
     )
@@ -3866,6 +3870,7 @@ async def remediation_finalize(
         r, remediation, review,
         findings=findings, scope=scope,
         auditor=auditor, date=date, verified_commit_range=commit_range,
+        status_overrides=status_overrides or None,
         output_dir=p9,
     )
     return await _write_and_return(p9 / "remediation.json", result.to_dict(), ctx)
