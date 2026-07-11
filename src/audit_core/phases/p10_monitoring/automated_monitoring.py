@@ -368,20 +368,70 @@ def _fmt_usd(amount: float) -> str:
     return f"${int(round(amount)):,}"
 
 
-def derive_payout_tiers(scope: dict, report: dict) -> PayoutTiers:
-    """10.4 — scale payout tiers from TVL / value-at-risk, else static defaults."""
-    tvl: float | None = None
+def _resolve_tvl(scope: dict, report: dict) -> float | None:
+    """Resolve protocol value-at-risk (TVL) from the real artifact fields.
+
+    ``ScopeArtefact`` has no top-level ``tvl``/``valueAtRisk`` field (``valueAtRisk``
+    exists only as a bool on ``HookInventoryEntry``), so the previous flat
+    ``scope.get("tvl")`` / ``scope["scope"]["tvl"]`` lookups never resolved and the
+    whole scaling block was dead (#1238). The audit pipeline records value-at-risk
+    where p6's economic-modeling / exploit-prep read it — ``scope.target.tvl`` (the
+    ``scope.target.tvl`` family, #1159/#1165) or per-chain under
+    ``scope.chains[].tvl`` — and the economics summary carries it as a
+    ``tvlContext`` string (``EconomicsTemplate.tvlContext``). Read those real
+    sources; the flat lookups are kept only as a last-resort alias for an explicit
+    flat caller. Returns a positive USD float, or ``None`` when no TVL is available
+    (payout tiers then degrade to the static defaults).
+    """
+    if isinstance(scope, dict):
+        # 1. scope.target.tvl / totalValueLocked — the source p6 reads.
+        target = scope.get("target")
+        if isinstance(target, dict):
+            for key in ("tvl", "totalValueLocked"):
+                tvl = _parse_usd(target.get(key))
+                if tvl and tvl > 0:
+                    return tvl
+        # 2. Sum per-chain TVL across in-scope chains.
+        chains = scope.get("chains")
+        if isinstance(chains, list):
+            total = 0.0
+            for ch in chains:
+                if isinstance(ch, dict):
+                    v = _parse_usd(ch.get("tvl") or ch.get("totalValueLocked"))
+                    if v and v > 0:
+                        total += v
+            if total > 0:
+                return total
+
+    # 3. Economics-summary tvlContext (p6's downstream field name), from the
+    #    report or an economics block on scope.
+    for src in (report, scope):
+        if not isinstance(src, dict):
+            continue
+        econ = src.get("economics")
+        ctx = econ.get("tvlContext") if isinstance(econ, dict) else None
+        for cand in (ctx, src.get("tvlContext")):
+            tvl = _parse_usd(cand)
+            if tvl and tvl > 0:
+                return tvl
+
+    # 4. Legacy flat aliases — kept non-regressive for an explicit flat caller.
     if isinstance(scope, dict):
         for key in ("tvl", "valueAtRisk"):
-            if scope.get(key) is not None:
-                tvl = _parse_usd(scope.get(key))
-                if tvl is not None:
-                    break
-        if tvl is None:
-            inner = scope.get("scope", {})
-            if isinstance(inner, dict):
-                tvl = _parse_usd(inner.get("tvl"))
+            tvl = _parse_usd(scope.get(key))
+            if tvl and tvl > 0:
+                return tvl
+        inner = scope.get("scope")
+        if isinstance(inner, dict):
+            tvl = _parse_usd(inner.get("tvl"))
+            if tvl and tvl > 0:
+                return tvl
+    return None
 
+
+def derive_payout_tiers(scope: dict, report: dict) -> PayoutTiers:
+    """10.4 — scale payout tiers from TVL / value-at-risk, else static defaults."""
+    tvl = _resolve_tvl(scope, report)
     if not tvl or tvl <= 0:
         return PayoutTiers(
             critical="$100k+", high="$25k–$100k",
