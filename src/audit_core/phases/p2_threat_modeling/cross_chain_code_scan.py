@@ -39,15 +39,36 @@ def _log(msg: str) -> None:
 #  File helpers
 # ---------------------------------------------------------------------------
 
+_EXCLUDED_SOL_SEGMENTS = frozenset({
+    "lib", "node_modules", "test", "tests", "mock", "mocks",
+    "script", "scripts",
+})
+
+
 def _sol_files(repo: Path) -> list[Path]:
-    candidates = ["src", "contracts", "solidity", "protocol", "lib"]
+    # Do not scan vendored deps (lib/node_modules), mocks, or tests: cross-chain
+    # findings in out-of-scope third-party code are critical/high false
+    # positives (vendored LayerZero/OZ, Mock* contracts). (#990)
+    candidates = ["src", "contracts", "solidity", "protocol"]
     dirs = [repo / d for d in candidates if (repo / d).is_dir()]
     files: list[Path] = []
     for d in dirs:
         files.extend(sorted(d.rglob("*.sol")))
     # Also grab top-level .sol
     files.extend(sorted(repo.glob("*.sol")))
-    return list(dict.fromkeys(files))
+
+    result: list[Path] = []
+    for f in dict.fromkeys(files):
+        try:
+            rel_parts = {p.lower() for p in f.relative_to(repo).parts}
+        except ValueError:
+            rel_parts = {p.lower() for p in f.parts}
+        if rel_parts & _EXCLUDED_SOL_SEGMENTS:
+            continue
+        if f.name.endswith(".t.sol") or f.name.startswith(("Mock", "Test")):
+            continue
+        result.append(f)
+    return result
 
 
 def _rs_files(repo: Path) -> list[Path]:
@@ -86,8 +107,8 @@ _MSG_SEND_SOL = re.compile(
 # Solidity cross-chain message receiving
 _MSG_RECV_SOL = re.compile(
     r"\b(lzReceive|_lzReceive|onReceive|_blockingLzReceive|"
-    r"_nonblockingLzReceive|ccipReceive|handleReceive|"
-    r"handle\s*\(\s*uint32|onOFTReceived|_execute\s*\(|"
+    r"_nonblockingLzReceive|ccipReceive|handleReceiveMessage|handleReceive|"
+    r"handle\s*\(\s*uint32|onOFTReceived|_execute\s*\(|sgReceive|_credit|"
     r"receiveTokens|bridgeFrom|unlockTokens|onMessageReceived)\b",
 )
 # Nonce checking

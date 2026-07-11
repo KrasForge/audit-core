@@ -26,6 +26,7 @@ from audit_core.phases.p2_threat_modeling.cross_chain_code_scan import (
     _detect_unsafe_decode,
     _extract_ga_chains,
     _extract_ga_value_cycles,
+    _sol_files,
     build_config_input_from_scan,
     build_message_input_from_scan,
     build_oapp_input_from_scan,
@@ -202,12 +203,40 @@ def multi_repo(tmp_path: Path) -> Path:
 # ═══════════════════════════════════════════════════════════════════════
 
 
+class TestSolFileScope:
+    def test_excludes_lib_mocks_tests(self, tmp_path: Path) -> None:
+        # #990: vendored deps / mocks / tests must not be scanned.
+        for rel in ("src/Vault.sol", "lib/oz/ERC20.sol",
+                    "src/mocks/MockBridge.sol", "test/Vault.t.sol",
+                    "src/MockToken.sol"):
+            p = tmp_path / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("contract X {}")
+        scanned = {str(f.relative_to(tmp_path)) for f in _sol_files(tmp_path)}
+        assert scanned == {"src/Vault.sol"}
+
+
 class TestScanMessagePatterns:
     def test_detects_send_and_receive(self, lz_repo: Path) -> None:
         hits = scan_message_patterns(lz_repo)
         patterns = {h.pattern for h in hits}
         assert "send" in patterns
         assert "receive" in patterns
+
+    def test_detects_stargate_oft_receivers(self, tmp_path: Path) -> None:
+        # #1002: Stargate sgReceive / OFT _credit / handleReceiveMessage are
+        # receive entry points and must be detected.
+        repo = _write_sol(tmp_path, "OApp.sol", """
+contract OApp {
+    function sgReceive(uint16 a, bytes memory b) external {}
+    function _credit(address to, uint256 amt, uint32 eid) internal {}
+    function handleReceiveMessage(bytes calldata m) external {}
+}
+""")
+        recv = {h.function for h in scan_message_patterns(repo) if h.pattern == "receive"}
+        assert "sgReceive" in recv
+        assert "_credit" in recv
+        assert "handleReceiveMessage" in recv
 
     def test_detects_nonce_and_guid(self, lz_repo: Path) -> None:
         hits = scan_message_patterns(lz_repo)
