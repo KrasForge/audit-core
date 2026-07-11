@@ -192,6 +192,18 @@ def test_scan_hack_markers(tmp_path: Path) -> None:
     assert len(hits) == 3
 
 
+def test_scan_unsafe_danger_markers(tmp_path: Path) -> None:
+    # doc 1.6.4 mandates the high-signal UNSAFE|DANGER security markers.
+    _write(
+        tmp_path / "src" / "Risky.sol",
+        "// UNSAFE: skips allowance check\n// DANGER: unchecked delegatecall\n",
+    )
+    hits = _scan_todo_fixme_hack(tmp_path)
+    assert len(hits) == 2
+    assert any("UNSAFE" in h for h in hits)
+    assert any("DANGER" in h for h in hits)
+
+
 def test_scan_case_insensitive(tmp_path: Path) -> None:
     _write(tmp_path / "src" / "A.sol", "// todo: lowercase\n")
     hits = _scan_todo_fixme_hack(tmp_path)
