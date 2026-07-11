@@ -252,6 +252,54 @@ def test_profitability_to_dict():
     assert isinstance(d["results"], list)
 
 
+# ── #1149: extractable is bounded by exploitability, not TVL × class ratio ────
+
+SCOPE_HIGH_TVL = {
+    "target": {"tvl": "$500M", "chains": [{"name": "mainnet", "gasPrice": "30 gwei"}]},
+}
+
+EXPLOIT_PREP_EXPLOITABILITY = {
+    "candidates": [
+        {
+            # Same high-value class + same huge TVL as the reachable one, but no
+            # evidence an untrusted actor can reach it (privilegeFlag "unknown").
+            "id": "CAND-UNPROVEN",
+            "title": "High-value theft, attacker-reachability unproven",
+            "suggestedClassification": "theft",
+            "privilegeFlag": "unknown",
+        },
+        {
+            "id": "CAND-REACHABLE",
+            "title": "High-value theft reachable by an untrusted actor",
+            "suggestedClassification": "theft",
+            "privilegeFlag": "untrusted",
+        },
+    ]
+}
+
+
+def test_profitability_unproven_exploitability_not_critical():
+    # #1149: on a high-TVL target a candidate whose attacker-reachability is not
+    # evidenced (privilegeFlag "unknown") must NOT read "critical" purely from
+    # TVL × class ratio, and must not assert an extractable value ≈ TVL.
+    report = calculate_attack_profitability(
+        EXPLOIT_PREP_EXPLOITABILITY, VALUE_FLOW_EMPTY, SCOPE_HIGH_TVL)
+    unproven = next(r for r in report.results if r.candidateId == "CAND-UNPROVEN")
+    assert unproven.economicSeverity != "critical"
+    assert unproven.extractableValueUsd == "unknown"
+
+
+def test_profitability_reachable_exploitability_still_critical():
+    # #1149: a finding with real exploitability evidence (untrusted actor on a
+    # high-value class) still reads critical and asserts TVL-scaled extraction —
+    # identical TVL/class to the unproven candidate, so only the evidence differs.
+    report = calculate_attack_profitability(
+        EXPLOIT_PREP_EXPLOITABILITY, VALUE_FLOW_EMPTY, SCOPE_HIGH_TVL)
+    reachable = next(r for r in report.results if r.candidateId == "CAND-REACHABLE")
+    assert reachable.economicSeverity == "critical"
+    assert reachable.extractableValueUsd != "unknown"
+
+
 # ── model_liquidation_cascade ─────────────────────────────────────────────────
 
 def test_cascade_type():
