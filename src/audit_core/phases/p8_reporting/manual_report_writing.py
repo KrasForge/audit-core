@@ -419,6 +419,68 @@ def _extract_informationals(
     return informationals
 
 
+def _is_blank(v: object) -> bool:
+    return v is None or v == "" or v == [] or v == {}
+
+
+def _merge_report_finding(existing: dict, rebuilt: dict) -> dict:
+    """Overlay a rebuilt finding onto the auditor's on-disk record: a non-blank
+    existing value (the auditor's prose) wins; the rebuild fills only blanks and
+    any key it doesn't produce is preserved."""
+    merged = dict(rebuilt)
+    for k, v in existing.items():
+        if not _is_blank(v) or k not in merged:
+            merged[k] = v
+    return merged
+
+
+# Top-level prose the rebuild regenerates non-blank (so it isn't caught by the
+# "keys absent from the rebuild" rule); preserve the auditor's edits explicitly.
+_PRESERVE_TOP = ("executiveSummary", "systemOverview")
+
+
+def merge_report(existing: dict | None, rebuilt: dict) -> dict:
+    """Merge a freshly-rebuilt 8C report over an existing report.json.
+
+    8C regenerates the report from 8A/8B every run; a blind overwrite discarded
+    the auditor's hand-written executive summary, system overview, and per-finding
+    prose. This upserts findings by id (auditor edits preserved, rebuild fills
+    gaps), keeps findings present only on disk, preserves the auditor's narrative
+    prose and any extra top-level keys, and is idempotent with no upstream
+    change. (#1195)
+    """
+    if not existing:
+        return rebuilt
+    ex_by_id: dict = {}
+    for f in existing.get("findings") or []:
+        if isinstance(f, dict) and f.get("id"):
+            ex_by_id[f["id"]] = f
+
+    seen: set = set()
+    merged_findings: list = []
+    for rb in rebuilt.get("findings") or []:
+        fid = rb.get("id") if isinstance(rb, dict) else None
+        if fid and fid in ex_by_id:
+            merged_findings.append(_merge_report_finding(ex_by_id[fid], rb))
+            seen.add(fid)
+        else:
+            merged_findings.append(rb)
+    for fid, ex in ex_by_id.items():
+        if fid not in seen:
+            merged_findings.append(ex)
+
+    out = dict(rebuilt)
+    out["findings"] = merged_findings
+    for k in _PRESERVE_TOP:
+        ev = existing.get(k)
+        if isinstance(ev, str) and ev.strip():
+            out[k] = ev
+    for k, v in existing.items():
+        if k not in out:
+            out[k] = v
+    return out
+
+
 def run_manual_report_writing(
     repo: Path,
     report_prep: dict,

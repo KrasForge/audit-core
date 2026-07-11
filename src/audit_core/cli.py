@@ -4115,6 +4115,7 @@ def _cmd_disclosure(args: argparse.Namespace) -> None:
 
 def _cmd_report_write(args: argparse.Namespace) -> None:
     from audit_core.phases.p8_reporting.manual_report_writing import (
+        merge_report,
         run_manual_report_writing,
     )
 
@@ -4164,7 +4165,9 @@ def _cmd_report_write(args: argparse.Namespace) -> None:
 
     rw_path = p8_dir / "report.json"
     rw_path.parent.mkdir(parents=True, exist_ok=True)
-    report_data = result.to_dict()
+    # merge over any existing report.json so a re-run preserves auditor prose (#1195)
+    existing_rw = _load_json(None, rw_path, None, "report.json")
+    report_data = merge_report(existing_rw or None, result.to_dict())
     _emit(rw_path, report_data, markdown=getattr(args, "markdown", False))
     if getattr(args, "html", False):
         from audit_core.render import render_html

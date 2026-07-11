@@ -16,6 +16,7 @@ from audit_core.phases.p8_reporting.manual_report_writing import (
     apply_platform_format,
     build_submission_order,
     compose_executive_summary,
+    merge_report,
     polish_findings,
     run_manual_report_writing,
 )
@@ -701,3 +702,38 @@ class TestMCPReportWrite:
         for tool in mcp._tool_manager._tools.values():
             tool_names.append(tool.name)
         assert "report_write" in tool_names
+
+
+# ── merge_report: idempotent re-run preserves auditor prose (#1195) ────────
+
+
+class TestMergeReport:
+    def test_no_existing_returns_rebuilt(self):
+        rebuilt = {"findings": [{"id": "H-01", "title": "t"}]}
+        assert merge_report(None, rebuilt) == rebuilt
+
+    def test_preserves_executive_summary_and_finding_prose(self):
+        existing = {
+            "executiveSummary": "Hand-written summary by the auditor.",
+            "findings": [{"id": "H-01", "recommendation": "Use SafeERC20 everywhere."}],
+        }
+        rebuilt = {
+            "executiveSummary": "Auto-generated boilerplate.",
+            "findings": [{"id": "H-01", "recommendation": "TODO", "impact": "fresh"}],
+        }
+        merged = merge_report(existing, rebuilt)
+        assert merged["executiveSummary"] == "Hand-written summary by the auditor."
+        f = merged["findings"][0]
+        assert f["recommendation"] == "Use SafeERC20 everywhere."  # auditor prose wins
+        assert f["impact"] == "fresh"                              # rebuild fills blank
+
+    def test_keeps_existing_only_finding_and_adds_new(self):
+        existing = {"findings": [{"id": "X-99", "title": "auditor-added"}]}
+        rebuilt = {"findings": [{"id": "H-01", "title": "auto"}]}
+        ids = {f["id"] for f in merge_report(existing, rebuilt)["findings"]}
+        assert ids == {"H-01", "X-99"}
+
+    def test_idempotent_without_upstream_change(self):
+        rebuilt = {"executiveSummary": "s", "findings": [{"id": "H-01", "title": "t"}]}
+        once = merge_report(None, rebuilt)
+        assert merge_report(once, rebuilt) == once

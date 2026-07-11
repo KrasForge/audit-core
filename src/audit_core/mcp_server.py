@@ -3667,6 +3667,7 @@ async def report_write(
 ) -> dict:
     """Phase 8C — Report writing: exec summary, polished findings, platform format, disputes."""
     from audit_core.phases.p8_reporting.manual_report_writing import (
+        merge_report,
         run_manual_report_writing,
     )
 
@@ -3682,7 +3683,10 @@ async def report_write(
     result = run_manual_report_writing(
         r, rp, rv, triaged, vf, scope, fp, tm, output_dir=p8,
     )
-    return await _write_and_return(p8 / "report.json", result.to_dict(), ctx)
+    # merge over any existing report.json so a re-run preserves auditor prose (#1195)
+    existing_rw = _upstream(o, "p8_reporting", "report.json")
+    merged_rw = merge_report(existing_rw or None, result.to_dict())
+    return await _write_and_return(p8 / "report.json", merged_rw, ctx)
 
 
 @mcp.tool()
