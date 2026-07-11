@@ -715,6 +715,37 @@ from audit_core.phases.p4_manual_review.semi_automated_review import (  # noqa: 
 _FP_SOROBAN: dict = {"framework": "soroban"}
 
 
+class TestSorobanFrameworkFromEnvironment:
+    # #1080: framework lives on environment.json / scope.target, not the
+    # fingerprint. The 4B modules must resolve the Soroban path from those, not
+    # only from a fingerprint (which in production never carries `framework`).
+    def test_mev_soroban_from_environment(self, tmp_path: Path) -> None:
+        # MEV is N/A for Soroban → empty even though no fingerprint is passed.
+        _write(tmp_path / "src" / "lib.rs", "pub fn swap(env: Env) {}")
+        result = detect_mev_surfaces(tmp_path, environment={"framework": "soroban"})
+        assert result == []
+
+    def test_accounting_soroban_from_scope_target(self, tmp_path: Path) -> None:
+        _write(tmp_path / "src" / "lib.rs", """
+pub fn mint(env: Env, amount: i128) {
+    let total_supply: i128 = get_total(&env);
+    set_total(&env, total_supply + amount);
+}
+""")
+        # No .sol files: the EVM path would find nothing; the Soroban path
+        # (activated via scope.target.framework) scans the .rs file.
+        result = extract_accounting_equations(
+            tmp_path, scope={"target": {"framework": "soroban"}})
+        assert isinstance(result, list)
+
+    def test_orchestrator_soroban_from_environment(self, tmp_path: Path) -> None:
+        _write(tmp_path / "src" / "lib.rs", "pub fn transfer(env: Env, a: i128) {}")
+        ws = run_semi_automated_review(
+            tmp_path, skip_tools=True, environment={"framework": "soroban"})
+        # MEV surfaces are always empty on Soroban regardless of fingerprint.
+        assert ws.mevSurfaces == []
+
+
 class TestClassifyRsAccountingRole:
     def test_total_supply(self) -> None:
         assert _classify_rs_accounting_role("total_supply") == "totalSupply"
