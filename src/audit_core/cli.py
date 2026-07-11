@@ -130,6 +130,21 @@ def _cmd_validate(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+def _cmd_doctor(args: argparse.Namespace) -> None:
+    from audit_core.doctor import format_report, run_doctor
+
+    run = (getattr(args, "run_flag", None) or args.run).resolve()
+    if not run.is_dir():
+        sys.exit(f"error: {run} is not a directory (run 'audit-core init' first?)")
+    result = run_doctor(run)
+    if getattr(args, "json", False):
+        print(json.dumps(result, indent=2))
+    else:
+        print(format_report(result))
+    if result["redCount"]:
+        sys.exit(1)
+
+
 def _cmd_tools(args: argparse.Namespace) -> None:
     from audit_core.tools_report import format_report, report_dict
 
@@ -4955,9 +4970,26 @@ def main() -> None:
     )
     p_val.set_defaults(func=_cmd_validate)
 
+    p_doctor = sub.add_parser(
+        "doctor",
+        help="Cross-artefact consistency linter: contract, id-join, dead-output "
+             "and degraded-vs-clean checks across a run (exits non-zero on 🔴)",
+    )
+    p_doctor.add_argument(
+        "run", type=Path, nargs="?", default=Path(DEFAULT_OUTPUT_DIR),
+        help=f"Audit run directory (default: ./{DEFAULT_OUTPUT_DIR})",
+    )
+    p_doctor.add_argument(
+        "--run", type=Path, default=None, dest="run_flag",
+        help="Audit run directory (alternative to the positional argument)",
+    )
+    p_doctor.add_argument(
+        "--json", action="store_true", help="Emit JSON instead of a report"
+    )
+    p_doctor.set_defaults(func=_cmd_doctor)
+
     p_tools = sub.add_parser(
         "tools",
-        aliases=["doctor"],
         help="Report which optional external tools are installed on PATH",
     )
     p_tools.add_argument(

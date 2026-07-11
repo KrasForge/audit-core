@@ -1,0 +1,263 @@
+"""``audit-core doctor`` — a cross-artifact consistency linter.
+
+Where :mod:`audit_core.validate` checks that each artefact keeps the *shape* of
+its golden template, ``doctor`` checks that a run is internally *consistent
+across phases*: that producer→consumer contracts hold, that cross-phase
+id-joins actually resolve, that produced findings are read downstream, and that
+an empty artefact means "clean" rather than "a tool was skipped".
+
+It is the shipped, repeatable form of the cross-phase review: point it at a
+run and it answers "is this run internally consistent before I trust the
+report?". Problems are grouped by severity — 🔴 (blocking, exits non-zero so it
+can gate CI) and 🟡 (advisory) — and reported with the artefact they live on.
+
+The golden schemas under ``json/<phase>/*.json`` are treated as the canonical
+contract (same as :mod:`audit_core.validate`); the cross-phase joins encode the
+producer→consumer id links the pipeline relies on.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+from audit_core.validate import _load_json, _templates_root
+
+# Severity markers. Only RED problems make ``doctor`` exit non-zero.
+RED = "red"
+YELLOW = "yellow"
+
+_MARKER = {RED: "🔴", YELLOW: "🟡"}
+
+
+@dataclass
+class DoctorFinding:
+    """A single consistency problem found in a run."""
+
+    severity: str   # RED | YELLOW
+    check: str      # "contract" | "id-join" | "dead-output" | "degraded"
+    artefact: str   # e.g. "p6_exploit_development/validated-findings.json"
+    message: str
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class _Join:
+    """A cross-phase id-join: consumer.<ref> should resolve into producer.<id>.
+
+    Each join encodes a real producer→consumer link in the pipeline (a finding
+    threaded from manual review through exploitation, triage, reporting and
+    remediation). ``doctor`` checks the join actually resolves at runtime.
+    """
+
+    name: str
+    consumer: str        # "phase/artefact.json"
+    consumer_list: str   # top-level list field holding the referring items
+    ref_field: str       # per-item field holding the producer id
+    producer: str        # "phase/artefact.json"
+    producer_list: str   # top-level list field holding the produced items
+    id_field: str        # per-item field holding the id
+
+
+# The finding threaded down the pipeline: manual review → exploitation →
+# severity triage → report → remediation. Each hop is an id-join whose failure
+# to resolve (0% hit rate) crashed or silently emptied a phase in the review.
+_JOINS: tuple[_Join, ...] = (
+    _Join(
+        "exploitation→findings",
+        "p6_exploit_development/validated-findings.json", "findings", "sourceId",
+        "p4_manual_review/findings.json", "findings", "id",
+    ),
+    _Join(
+        "triage→exploitation",
+        "p7_severity_triage/triaged-findings.json", "findings", "sourceId",
+        "p6_exploit_development/validated-findings.json", "findings", "id",
+    ),
+    _Join(
+        "report→triage",
+        "p8_reporting/report.json", "findings", "sourceId",
+        "p7_severity_triage/triaged-findings.json", "findings", "id",
+    ),
+    _Join(
+        "remediation→report",
+        "p9_remediation/remediation.json", "fixes", "findingId",
+        "p8_reporting/report.json", "findings", "id",
+    ),
+)
+
+
+# Artefacts that carry a ``degraded`` flag and a primary payload list. When the
+# payload is empty and ``degraded`` is false the artefact is indistinguishable
+# from a clean pass even though a tool may simply have been skipped (#1279):
+# doctor surfaces that ambiguity instead of letting "unknown" read as "clean".
+_DEGRADED_ARTEFACTS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("p3_automated_triage/static-analysis.json", ("runs",)),
+    ("p3_automated_triage/triage.json", ("confirmedLeads", "suspicious", "dismissed")),
+    ("p5_dynamic_analysis/test-results.json", ("testRuns",)),
+    ("p9_remediation/remediation-review.json", ("reviews",)),
+)
+
+
+def _load_artefact(run_dir: Path, rel: str) -> object | None:
+    """Load ``run_dir/<rel>`` as JSON, or ``None`` if absent/unreadable."""
+    data, err = _load_json(run_dir / rel)
+    return None if err else data
+
+
+def _check_contracts(run_dir: Path) -> list[DoctorFinding]:
+    """Runtime counterpart of the schema test: every present artefact must keep
+    to its producer's golden schema.
+
+    A top-level key present in the run artefact but absent from the golden
+    template is undeclared output — a consumer that reads it would be reading a
+    key no contract covers, so it is flagged 🔴.
+    """
+    findings: list[DoctorFinding] = []
+    templates = _templates_root()
+    for phase_dir in sorted(templates.iterdir()):
+        if not phase_dir.is_dir():
+            continue
+        for tmpl in sorted(phase_dir.glob("*.json")):
+            rel = f"{phase_dir.name}/{tmpl.name}"
+            data = _load_artefact(run_dir, rel)
+            if not isinstance(data, dict):
+                continue
+            tmpl_data, _ = _load_json(tmpl)
+            if not isinstance(tmpl_data, dict):
+                continue
+            for key in data:
+                if key not in tmpl_data:
+                    findings.append(DoctorFinding(
+                        RED, "contract", rel,
+                        f"top-level key {key!r} is not in the golden schema "
+                        f"(undeclared output — no consumer contract covers it)",
+                    ))
+    return findings
+
+
+def _collect_ids(data: object, list_field: str, id_field: str) -> list[str]:
+    """Return the truthy string ids at ``data[list_field][*][id_field]``."""
+    if not isinstance(data, dict):
+        return []
+    items = data.get(list_field)
+    if not isinstance(items, list):
+        return []
+    out: list[str] = []
+    for item in items:
+        if isinstance(item, dict):
+            val = item.get(id_field)
+            if isinstance(val, str) and val:
+                out.append(val)
+    return out
+
+
+def _check_joins(run_dir: Path) -> list[DoctorFinding]:
+    """Cross-phase id-joins: a consumer that references producer ids must
+    resolve at least some of them.
+
+    * 0% hit rate on a non-empty consumer → 🔴 broken join (the phase is
+      threading ids that resolve to nothing).
+    * producer ids referenced by *no* present, non-empty consumer → 🟡 dead
+      output (produced but read by no downstream phase).
+    """
+    findings: list[DoctorFinding] = []
+    for join in _JOINS:
+        consumer = _load_artefact(run_dir, join.consumer)
+        producer = _load_artefact(run_dir, join.producer)
+        if consumer is None or producer is None:
+            continue  # a phase that has not run yet is not an inconsistency
+        refs = _collect_ids(consumer, join.consumer_list, join.ref_field)
+        producer_ids = _collect_ids(producer, join.producer_list, join.id_field)
+        if not producer_ids:
+            continue
+
+        if refs:
+            resolved = [r for r in refs if r in producer_ids]
+            if not resolved:
+                findings.append(DoctorFinding(
+                    RED, "id-join", join.consumer,
+                    f"{join.name}: {len(refs)} reference(s) via {join.ref_field!r} "
+                    f"resolve to none of the {len(producer_ids)} "
+                    f"{join.producer} id(s) (0% hit rate — broken join)",
+                ))
+                continue  # a fully-broken join subsumes the dead-output check
+
+            referenced = set(refs)
+            dead = [pid for pid in producer_ids if pid not in referenced]
+            if dead:
+                sample = ", ".join(dead[:5]) + (" …" if len(dead) > 5 else "")
+                findings.append(DoctorFinding(
+                    YELLOW, "dead-output", join.producer,
+                    f"{join.name}: {len(dead)}/{len(producer_ids)} produced id(s) "
+                    f"are read by no downstream phase ({sample})",
+                ))
+    return findings
+
+
+def _is_empty(data: dict, payload_fields: tuple[str, ...]) -> bool:
+    """True when every named payload field is empty/absent."""
+    return not any(data.get(field) for field in payload_fields)
+
+
+def _check_degraded(run_dir: Path) -> list[DoctorFinding]:
+    """Degraded-vs-clean: an empty artefact whose ``degraded`` flag is false is
+    ambiguous — it reads as a clean pass but may just be a skipped tool (#1279).
+    """
+    findings: list[DoctorFinding] = []
+    for rel, payload_fields in _DEGRADED_ARTEFACTS:
+        data = _load_artefact(run_dir, rel)
+        if not isinstance(data, dict):
+            continue
+        if "degraded" not in data:
+            continue
+        if _is_empty(data, payload_fields) and data.get("degraded") is False:
+            findings.append(DoctorFinding(
+                YELLOW, "degraded", rel,
+                "artefact is empty but degraded=false: cannot tell a clean pass "
+                "from a skipped tool — set degraded=true when a tool did not run",
+            ))
+    return findings
+
+
+def run_doctor(run_dir: Path) -> dict:
+    """Run every consistency check against ``run_dir``.
+
+    Returns a dict with ``findings`` (list of dicts), ``redCount`` and
+    ``yellowCount``.
+    """
+    findings: list[DoctorFinding] = []
+    findings += _check_contracts(run_dir)
+    findings += _check_joins(run_dir)
+    findings += _check_degraded(run_dir)
+    red = sum(1 for f in findings if f.severity == RED)
+    yellow = sum(1 for f in findings if f.severity == YELLOW)
+    return {
+        "findings": [f.to_dict() for f in findings],
+        "redCount": red,
+        "yellowCount": yellow,
+    }
+
+
+def format_report(result: dict) -> str:
+    """Human-readable, severity-grouped report for the CLI."""
+    findings = result["findings"]
+    if not findings:
+        return "No cross-artefact consistency problems found. ✓"
+
+    lines: list[str] = []
+    for sev in (RED, YELLOW):
+        group = [f for f in findings if f["severity"] == sev]
+        if not group:
+            continue
+        lines.append(f"{_MARKER[sev]}  ({len(group)}):")
+        for f in group:
+            lines.append(f"  [{f['check']}] {f['artefact']}")
+            lines.append(f"      {f['message']}")
+    lines.append("")
+    lines.append(
+        f"{result['redCount']} blocking (🔴), "
+        f"{result['yellowCount']} advisory (🟡)."
+    )
+    return "\n".join(lines)
