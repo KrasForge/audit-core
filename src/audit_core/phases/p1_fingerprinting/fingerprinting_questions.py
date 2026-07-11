@@ -796,6 +796,32 @@ _SOL_FP_UPGRADE = re.compile(
 )
 
 
+def _strip_cfg_test_modules(text: str) -> str:
+    """Remove ``#[cfg(test)] mod <name> { ... }`` blocks by brace-matching the
+    body, so non-test code *after* an inline test module is preserved rather than
+    deleted to EOF by a greedy ``.*`` (#943)."""
+    pattern = re.compile(r"#\[cfg\(test\)\]\s*mod\s+\w+\s*\{")
+    out: list[str] = []
+    pos = 0
+    for m in pattern.finditer(text):
+        if m.start() < pos:
+            continue  # inside a span already removed
+        out.append(text[pos:m.start()])
+        depth, i = 0, m.end() - 1  # i at the opening '{'
+        while i < len(text):
+            if text[i] == "{":
+                depth += 1
+            elif text[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    i += 1
+                    break
+            i += 1
+        pos = i
+    out.append(text[pos:])
+    return "".join(out)
+
+
 def _scan_rs_file(path: Path, rel: str) -> _FileScan:
     """Scan a Rust/Soroban source file, populating _FileScan for the builders."""
     result = _FileScan(path=rel)
@@ -804,10 +830,9 @@ def _scan_rs_file(path: Path, rel: str) -> _FileScan:
     except OSError:
         return result
 
-    # Strip test modules
-    text_no_tests = re.sub(
-        r"#\[cfg\(test\)\]\s*mod\s+\w+\s*\{.*", "", text, flags=re.DOTALL
-    )
+    # Strip test modules (brace-matched, so code after them survives — a greedy
+    # `.*` to EOF dropped real code following an inline #[cfg(test)] mod). (#943)
+    text_no_tests = _strip_cfg_test_modules(text)
     result.line_count = text_no_tests.count("\n") + 1
 
     # Q5: Async — cross-contract calls act as async boundary

@@ -163,6 +163,58 @@ class _FileScanResult:
     timelock_bypass_risks: list[str] = field(default_factory=list)
     ecrecover_used: bool = False
     ecrecover_zero_checked: bool = False
+    ecrecover_unchecked: bool = False
+
+
+def _enclosing_function_body(text: str, pos: int) -> str:
+    """Return the body text of the function enclosing character offset *pos*.
+
+    Used to scope a guard search to the function actually containing a call,
+    rather than the whole file. Falls back to a ±window slice when no function
+    boundary is found.
+    """
+    start = text.rfind("function", 0, pos)
+    if start == -1:
+        return text[max(0, pos - 400):pos + 400]
+    brace = text.find("{", start)
+    if brace == -1 or brace > pos:
+        return text[start:pos + 400]
+    depth, i = 0, brace
+    while i < len(text):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[brace:i + 1]
+        i += 1
+    return text[brace:]
+
+
+def _strip_cfg_test_modules(text: str) -> str:
+    """Remove ``#[cfg(test)] mod <name> { ... }`` blocks by brace-matching the
+    body, so non-test code *after* an inline test module is preserved rather than
+    deleted to EOF by a greedy ``.*`` (#943)."""
+    pattern = re.compile(r"#\[cfg\(test\)\]\s*mod\s+\w+\s*\{")
+    out: list[str] = []
+    pos = 0
+    for m in pattern.finditer(text):
+        if m.start() < pos:
+            continue  # inside a span already removed
+        out.append(text[pos:m.start()])
+        depth, i = 0, m.end() - 1  # i at the opening '{'
+        while i < len(text):
+            if text[i] == "{":
+                depth += 1
+            elif text[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    i += 1
+                    break
+            i += 1
+        pos = i
+    out.append(text[pos:])
+    return "".join(out)
 
 
 # ── source scanning ────────────────────────────────────────────────────────
@@ -257,11 +309,17 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
         if token not in result.timelock_bypass_risks:
             result.timelock_bypass_risks.append(token)
 
-    # ecrecover zero-address check
-    if ECRECOVER_PATTERN.search(text):
+    # ecrecover zero-address check — scope the guard to the function containing
+    # each ecrecover call, so an unrelated `!= address(0)` elsewhere or an
+    # ECDSA.recover mention in another function does not suppress a genuinely
+    # unchecked ecrecover. (#901)
+    for em in ECRECOVER_PATTERN.finditer(text):
         result.ecrecover_used = True
-        if ECRECOVER_ZERO_CHECK_PATTERN.search(text):
+        body = _enclosing_function_body(text, em.start())
+        if ECRECOVER_ZERO_CHECK_PATTERN.search(body):
             result.ecrecover_zero_checked = True
+        else:
+            result.ecrecover_unchecked = True
 
     return result
 
@@ -438,10 +496,9 @@ def _detect_trust_boundaries(
         bypass_details = [risk for r in scan_results for risk in r.timelock_bypass_risks]
         boundaries.append(f"timelock bypass risk → delay may be set to 0 ({', '.join(bypass_details)})")
 
-    # ecrecover zero-address (2.8): ecrecover used without zero check
-    has_ecrecover = any(r.ecrecover_used for r in scan_results)
-    has_zero_check = any(r.ecrecover_zero_checked for r in scan_results)
-    if has_ecrecover and not has_zero_check:
+    # ecrecover zero-address (2.8): flag when any ecrecover call's own function
+    # lacks an address(0) guard (per-call scoped, not file-global). (#901)
+    if any(r.ecrecover_unchecked for r in scan_results):
         boundaries.append("signature → ecrecover without address(0) check")
 
     return boundaries
@@ -644,8 +701,8 @@ def _scan_rs_file(path: Path, rel: str) -> _RsFileScanResult:
     except OSError:
         return result
 
-    # Strip #[cfg(test)] modules to avoid false positives
-    text = re.sub(r"#\[cfg\(test\)\]\s*mod\s+\w+\s*\{.*", "", text, flags=re.DOTALL)
+    # Strip #[cfg(test)] modules (brace-matched, so code after them survives).
+    text = _strip_cfg_test_modules(text)
 
     for m in SOROBAN_AUTH_PATTERN.finditer(text):
         result.auth_calls.append(m.group(1))
