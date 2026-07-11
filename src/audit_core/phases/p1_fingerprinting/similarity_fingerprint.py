@@ -75,19 +75,21 @@ def strip_cbor_metadata(bytecode_hex: str) -> str:
 
 
 def strip_constructor_args(bytecode_hex: str) -> str:
-    """Strip constructor arguments (trailing ABI-encoded data).
+    """Trim trailing ABI-encoded constructor-argument words.
 
-    After CBOR removal the code should end at the last STOP / INVALID /
-    RETURN / REVERT opcode.  Anything appended beyond the runtime code
-    section is constructor-immutable data.
+    Constructor args are appended after the code section as 32-byte-aligned
+    words; the zero-padded ones are trimmed here so a clone that differs only in
+    trailing (zero) argument words still matches on ``normHash``. Only trailing
+    all-zero 32-byte words are removed — never code — so this is safe.
 
-    This is a heuristic: we trim trailing 32-byte-aligned zero-padded
-    segments that look like ABI words.
+    NOTE: inline *immutables* (non-zero PUSH values baked into runtime code) are
+    not neutralised; masking those would require operand-level normalisation and
+    risks false matches, so it is deliberately out of scope. (#961)
     """
     raw = strip_0x(bytecode_hex)
-    # A full-pass heuristic: strip at the nearest 64-char boundary that
-    # is followed only by data-like hex (no opcodes detected).  For now
-    # we simply return the CBOR-stripped bytecode.
+    # Strip trailing all-zero 32-byte (64 hex char) words.
+    while len(raw) >= 64 and raw[-64:] == "0" * 64:
+        raw = raw[:-64]
     return raw
 
 
@@ -478,15 +480,21 @@ def _write_etherscan_source_to_disk(
         sources = obj.get("sources", {})
         if not isinstance(sources, dict):
             sources = {}
+        src_root = src_dir.resolve()
         for path_key, file_obj in sources.items():
             content = file_obj.get("content", "") if isinstance(file_obj, dict) else ""
             if not content:
                 continue
-            # Preserve directory structure under src/
-            dest = src_dir / path_key
+            # Preserve directory structure under src/, but confine the write:
+            # an absolute or ``../``-containing path_key from an adversarial
+            # verified-source payload would otherwise escape src/ and write an
+            # arbitrary file. (#932)
+            dest = (src_dir / path_key).resolve()
+            if not dest.is_relative_to(src_root):
+                continue
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_text(content, encoding="utf-8")
-            written.append(str(dest.relative_to(repo)))
+            written.append(str(dest.relative_to(repo.resolve())))
     else:
         # Plain source string — write as single file
         safe_name = contract_name.replace("/", "_").strip() or "Contract"
