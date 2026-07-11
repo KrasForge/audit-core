@@ -17,7 +17,8 @@
     "proxyWiring": "",
     "initializerCalled": false,
     "parametersCorrect": false,
-    "verificationLinks": []
+    "verificationLinks": [],
+    "operatorAsserted": {}
   },
   "operationalReadiness": {
     "keyManagement": "",

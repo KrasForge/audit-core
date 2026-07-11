@@ -3373,6 +3373,11 @@ class DeploymentVerification:
     initializerCalled: bool = False
     parametersCorrect: bool = False
     verificationLinks: list[str] = field(default_factory=list)
+    # Operator-supplied deployment claims that were NOT independently verified
+    # (key → asserted value). The bool/str result fields above carry only
+    # verified state; anything the operator merely asserted lives here so the
+    # deployment block cannot read all-green on unchecked input. (#1223)
+    operatorAsserted: dict[str, object] = field(default_factory=dict)
 
 
 @dataclass

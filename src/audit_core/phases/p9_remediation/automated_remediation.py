@@ -417,10 +417,33 @@ def verify_deployment(
                 expected_commit.lower(),
             )
 
-    # Check proxy wiring info
-    dv.proxyWiring = deployment_info.get("proxyWiring", "")
-    dv.initializerCalled = deployment_info.get("initializerCalled", False)
-    dv.parametersCorrect = deployment_info.get("parametersCorrect", False)
+    # Proxy wiring / initializer / parameter status.
+    #
+    # These were previously copied verbatim from the operator-supplied
+    # ``deployment_info`` into the verified-result fields, so an operator (or a
+    # mistaken config) writing ``initializerCalled: true`` produced a report
+    # asserting the initializer was checked on-chain when nothing was — the
+    # classic uninitialized-proxy risk read as green. We now populate a
+    # verified-result field only from independent evidence and record every
+    # unverified operator claim under ``operatorAsserted`` instead. (#1223)
+    asserted: dict[str, object] = {
+        key: deployment_info[key]
+        for key in ("proxyWiring", "initializerCalled", "parametersCorrect")
+        if key in deployment_info
+    }
+
+    # initializerCalled: verify on-chain (``cast call initialized()(bool)``,
+    # doc 9.2 §2.2) when an RPC and proxy address are available. Only a genuine
+    # affirmative on-chain read promotes it out of "operator-asserted".
+    if (
+        not skip_tools
+        and which("cast")
+        and _verify_initializer_called(repo, deployment_info)
+    ):
+        dv.initializerCalled = True
+        asserted.pop("initializerCalled", None)
+
+    dv.operatorAsserted = asserted
     dv.verificationLinks = deployment_info.get("verificationLinks", [])
 
     # Bytecode match check
@@ -432,6 +455,33 @@ def verify_deployment(
 
     _log("deployment verification complete")
     return dv
+
+
+def _verify_initializer_called(repo: Path, deployment_info: dict) -> bool:
+    """On-chain check that a proxy's initializer has actually run.
+
+    Calls a boolean accessor (default ``initialized()(bool)``, overridable via
+    ``deployment_info['initializerSig']``) against ``deployment_info['proxyAddress']``
+    with ``cast call`` (doc 9.2 §2.2). Returns ``True`` only when the call
+    succeeds and the contract reports itself initialised. A missing RPC/address,
+    an RPC/``cast`` error, or any non-affirmative result degrades to ``False``
+    (unverified) rather than echoing the operator's claim. (#1223)
+    """
+    rpc = deployment_info.get("rpcUrl", "")
+    addr = deployment_info.get("proxyAddress", "")
+    if not (isinstance(rpc, str) and rpc):
+        return False
+    if not (isinstance(addr, str) and addr.startswith("0x")):
+        return False
+    sig = deployment_info.get("initializerSig") or "initialized()(bool)"
+    result = run(
+        ["cast", "call", addr, str(sig), "--rpc-url", rpc],
+        cwd=repo,
+        timeout=30,
+    )
+    if result.returncode != 0 or not result.stdout:
+        return False
+    return result.stdout.strip().lower() == "true"
 
 
 def _expected_bytecode_map(repo: Path, deployment_info: dict) -> dict[str, str]:

@@ -183,7 +183,13 @@ def test_verify_deployment_empty() -> None:
     assert dv.commitMatch is False
 
 
-def test_verify_deployment_copies_fields() -> None:
+def test_verify_deployment_does_not_echo_operator_flags() -> None:
+    """Operator-supplied deployment flags are recorded as asserted, not verified.
+
+    Previously these were copied verbatim into the verified-result fields, so a
+    config writing ``initializerCalled: true`` read as an on-chain-checked green
+    result (#1223). They must now surface only under ``operatorAsserted``.
+    """
     info = {
         "proxyWiring": "transparent",
         "initializerCalled": True,
@@ -191,9 +197,17 @@ def test_verify_deployment_copies_fields() -> None:
         "verificationLinks": ["https://etherscan.io/address/0x123"],
     }
     dv = verify_deployment(Path("/tmp"), info, skip_tools=True)
-    assert dv.proxyWiring == "transparent"
-    assert dv.initializerCalled is True
-    assert dv.parametersCorrect is True
+    # Verified-result fields stay at their unverified defaults.
+    assert dv.proxyWiring == ""
+    assert dv.initializerCalled is False
+    assert dv.parametersCorrect is False
+    # The operator's raw claims are preserved but clearly labelled unverified.
+    assert dv.operatorAsserted == {
+        "proxyWiring": "transparent",
+        "initializerCalled": True,
+        "parametersCorrect": True,
+    }
+    # Verification links (evidence, not a self-asserted boolean) pass through.
     assert len(dv.verificationLinks) == 1
 
 
