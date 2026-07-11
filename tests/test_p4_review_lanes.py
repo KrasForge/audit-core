@@ -104,6 +104,32 @@ def test_business_logic_invariant_item_shape():
     assert "sum of balances" in inv["spec"]
 
 
+def test_business_logic_consumes_threat_model_drift():
+    # #1085: threat-model.specDriftFindings[] (layer/expected/actual/severity) is
+    # a documented drift source that used to be ignored.
+    tm = {"specDriftFindings": [
+        {"layer": "accounting", "expected": "rewards accrue per second",
+         "actual": "accrues per block", "severity": "medium"},
+    ]}
+    res = run_business_logic_review({}, threat_model=tm)
+    drift = [i for i in res["items"] if i["status"] == "drift"]
+    assert len(drift) == 1
+    assert "rewards accrue per second" in drift[0]["spec"]
+    assert "accounting layer" in drift[0]["reviewerPrompt"]
+    assert drift[0]["severity"] == "medium"
+
+
+def test_business_logic_dedupes_drift_across_sources():
+    # The same drift reported by both recon.specDrift and threat-model is kept once.
+    recon = {"specDrift": [{"claim": "linear vesting", "actual": "has a cliff",
+                            "severity": "high"}]}
+    tm = {"specDriftFindings": [{"expected": "Linear Vesting",
+                                 "actual": "cliff", "severity": "high"}]}
+    res = run_business_logic_review({}, recon=recon, threat_model=tm)
+    drift = [i for i in res["items"] if i["status"] == "drift"]
+    assert len(drift) == 1
+
+
 def test_business_logic_empty_is_quiet():
     res = run_business_logic_review({}, recon={})
     assert res["items"] == []

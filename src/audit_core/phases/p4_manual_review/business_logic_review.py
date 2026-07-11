@@ -80,21 +80,71 @@ def _drift_items(spec_drift: list) -> list[SpecConformanceItem]:
     return items
 
 
+def _threat_drift_items(spec_drift_findings: list) -> list[SpecConformanceItem]:
+    """Adapt threat-model ``specDriftFindings[]`` to conformance items.
+
+    ``SpecDriftFinding`` uses ``layer``/``expected``/``actual``/``severity``
+    (vs. recon ``specDrift``'s ``claim``/``actual``/``location``). Doc 4.15 names
+    ``threat-model.specDriftFindings[]`` as an input but the lane only read
+    ``recon.specDrift``, silently ignoring it. (#1085)
+    """
+    items: list[SpecConformanceItem] = []
+    for d in spec_drift_findings or []:
+        if not isinstance(d, dict):
+            continue
+        expected = str(d.get("expected", "")).strip()
+        if not expected:
+            continue
+        actual = str(d.get("actual", "")).strip()
+        layer = str(d.get("layer", "")).strip()
+        items.append(SpecConformanceItem(
+            spec=expected,
+            category="spec-drift",
+            status="drift",
+            enforcedAt=[layer] if layer else [],
+            reviewerPrompt=(
+                f"Docs claim \"{expected}\" but the code "
+                f"{actual or 'appears to differ'}"
+                + (f" ({layer} layer)" if layer else "")
+                + " — resolve the spec-vs-code gap"
+            ),
+            severity=_norm_sev(d.get("severity", ""), "high"),
+        ))
+    return items
+
+
 def run_business_logic_review(
     invariants: dict | None,
     *,
     recon: dict | None = None,
+    threat_model: dict | None = None,
 ) -> dict:
     """Build the business-logic / spec-conformance review lane.
 
-    Reads ``invariants.json`` (documented invariants) and ``recon.json``
-    ``specDrift[]``. Returns a ``BusinessLogicReview`` payload.
+    Reads ``invariants.json`` (documented invariants — the state-machine
+    invariants live under the ``lifecycle`` category), and spec-vs-code drift
+    from both ``recon.json`` ``specDrift[]`` and ``threat-model.json``
+    ``specDriftFindings[]``. Returns a ``BusinessLogicReview`` payload.
     """
     invariants = invariants or {}
     recon = recon or {}
+    threat_model = threat_model or {}
 
     inv_items = _invariant_items(invariants)
-    drift_items = _drift_items(recon.get("specDrift") or [])
+    drift_items = (
+        _drift_items(recon.get("specDrift") or [])
+        + _threat_drift_items(threat_model.get("specDriftFindings") or [])
+    )
+    # Both sources can report the same drift — keep the first per spec text.
+    seen: set[str] = set()
+    deduped: list[SpecConformanceItem] = []
+    for it in drift_items:
+        key = it.spec.strip().lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(it)
+    drift_items = deduped
     items = drift_items + inv_items  # drift (real gaps) first
 
     items.sort(key=lambda x: (

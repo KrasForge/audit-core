@@ -4256,7 +4256,11 @@ def _cmd_business_logic_review(args: argparse.Namespace) -> None:
         args.invariants, p2 / "invariants.json", None, "invariants.json",
     )
     recon = _load_json(args.recon, p1 / "recon.json", None, "recon.json")
-    result = run_business_logic_review(inv or None, recon=recon or None)
+    # threat-model.specDriftFindings[] is a documented drift source (#1085)
+    tm = _load_json(None, p2 / "threat-model.json", None, "threat-model.json")
+    result = run_business_logic_review(
+        inv or None, recon=recon or None, threat_model=tm or None,
+    )
     out_path = p4 / "business-logic-review.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(out_path, result, markdown=getattr(args, "markdown", False))

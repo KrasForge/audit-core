@@ -2711,7 +2711,11 @@ async def business_logic_review(
     p4 = o / "p4_manual_review"
     inv = _upstream(o, "p2_threat_modeling", "invariants.json")
     recon = _upstream(o, "p1_fingerprinting", "recon.json")
-    result = run_business_logic_review(inv or None, recon=recon or None)
+    # threat-model.specDriftFindings[] is a documented drift source (#1085)
+    tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
+    result = run_business_logic_review(
+        inv or None, recon=recon or None, threat_model=tm or None,
+    )
     return await _write_and_return(p4 / "business-logic-review.json", result, ctx)
 
 
