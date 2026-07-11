@@ -491,16 +491,6 @@ _MANIPULATION_SENSITIVE_METHODS: frozenset[str] = frozenset({
     "balanceOf",
 })
 
-# Return-value check: the line (or the next few lines) contain
-# require/if/assert/revert wrapping the call, or a bool capture that is checked.
-_RETURN_CHECK_PATTERN = re.compile(
-    r"\brequire\s*\(|"
-    r"\bif\s*\(\s*!|"
-    r"\bassert\s*\(|"
-    r"\brevert\b|"
-    r"\bbool\s+\w+\s*=",
-)
-
 # SafeERC20 wrappers — these already handle return-value checking.
 _SAFE_WRAPPER_PATTERN = re.compile(
     r"\bsafeTransfer\b|\bsafeTransferFrom\b|\bsafeApprove\b|\bforceApprove\b"
@@ -520,6 +510,43 @@ _CONTROL_FLOW_PATTERN = re.compile(
     r"\.\w+\s*\([^)]*\)\s*[?><!=]=?",
 )
 
+# A sensitive-method return counts as "checked" only when *bound* to the call:
+# the call wrapped inline in require/if/assert on its own line, or its captured
+# boolean checked shortly after — not merely because some unrelated require sits
+# within a couple of lines. (#903)
+_INLINE_RETURN_WRAP_PATTERN = re.compile(
+    r"\b(?:require|assert)\s*\([^;]*\.\w+\s*\("
+    r"|\bif\s*\(\s*!?[^;{]*\.\w+\s*\(",
+)
+_RETURN_CAPTURE_PATTERN = re.compile(
+    r"\b(?:bool\s+)?(\w+)\s*=\s*[\w.]+\.\w+\s*\(",
+)
+
+
+def _return_is_checked(stripped: str, lines: list[str], i: int) -> bool:
+    """True when a sensitive call's boolean return is actually bound to a check.
+
+    Either the call is wrapped inline (``require(token.transfer(...))`` /
+    ``if (!token.transfer(...))``), or its return is captured into a variable on
+    the same line that is then asserted/branched-on within the next few lines.
+    An unrelated ``require`` nearby does *not* count. (#903)
+    """
+    if _INLINE_RETURN_WRAP_PATTERN.search(stripped):
+        return True
+    cap = _RETURN_CAPTURE_PATTERN.search(stripped)
+    if cap:
+        var = re.escape(cap.group(1))
+        lookahead = "\n".join(lines[i + 1:min(i + 4, len(lines))])
+        if re.search(
+            rf"\b(?:require|assert)\s*\([^;]*\b{var}\b"
+            rf"|\bif\s*\(\s*!?\s*{var}\b"
+            rf"|\brevert\b[^;]*\b{var}\b"
+            rf"|\breturn\s+{var}\b",
+            lookahead,
+        ):
+            return True
+    return False
+
 
 def _scan_return_value_assumptions(
     text: str, rel_path: str,
@@ -527,7 +554,6 @@ def _scan_return_value_assumptions(
     """Scan source text for external call sites and classify return handling."""
     results: list[ReturnValueAssumption] = []
     lines = text.splitlines()
-    has_safe_erc20 = bool(_SAFE_WRAPPER_PATTERN.search(text))
 
     for i, line in enumerate(lines):
         stripped = line.strip()
@@ -555,10 +581,6 @@ def _scan_return_value_assumptions(
 
             # ── Classify return handling ───────────────────────────────
 
-            # Context: the line itself + up to 2 lines after
-            context_end = min(i + 3, len(lines))
-            context = "\n".join(lines[i:context_end])
-
             # 1. SafeERC20 wrapper in use — skip (already safe)
             if method in ("safeTransfer", "safeTransferFrom",
                           "safeApprove", "forceApprove"):
@@ -566,12 +588,13 @@ def _scan_return_value_assumptions(
 
             # 2. Check if return is discarded for sensitive methods
             if method in _RETURN_SENSITIVE_METHODS:
-                # Is the call wrapped in require/if/assert?
-                if _RETURN_CHECK_PATTERN.search(context):
-                    continue  # checked — fine
-                # Is SafeERC20 imported and used for this token?
-                if has_safe_erc20 and method in ("transfer", "transferFrom", "approve"):
-                    continue
+                # The return counts as checked only when bound to *this* call —
+                # not because SafeERC20 appears elsewhere in the file (#902) or
+                # an unrelated require sits within 2 lines (#903). A raw
+                # transfer/transferFrom/approve that bypasses the SafeERC20
+                # wrapper is exactly the bug this scan exists to catch.
+                if _return_is_checked(stripped, lines, i):
+                    continue  # bound check — fine
                 # Capture the full call fragment (truncated)
                 call_frag = stripped[:120]
                 results.append(ReturnValueAssumption(
@@ -745,17 +768,14 @@ def _scan_token_compatibility(
             tm = TOKEN_TRANSFER_PATTERN.search(body)
             no_return_pattern = f"raw: {tm.group(0)}" if tm else ""
 
-        # ── 6. pausable (try-catch or whenNotPaused) ─────────────────
+        # ── 6. pausable-token safety ─────────────────────────────────
+        # A protocol's *own* whenNotPaused modifier gates its own pause; it does
+        # nothing to survive a *pausable token's* failed transfer (USDC/USDT
+        # blocklist/pause). Only explicit failure handling (try/catch around the
+        # transfer) makes the code safe against token-side pause griefing. (#906)
         has_try_catch = bool(TRANSFER_TRY_CATCH_PATTERN.search(body))
-        has_when_not_paused = bool(
-            re.search(r"\bwhenNotPaused\b", qualifiers_text + " " + body)
-        )
-        pausable_safe = has_try_catch or has_when_not_paused
-        pausable_pattern = ""
-        if has_try_catch:
-            pausable_pattern = "try-catch"
-        elif has_when_not_paused:
-            pausable_pattern = "whenNotPaused"
+        pausable_safe = has_try_catch
+        pausable_pattern = "try-catch" if has_try_catch else ""
 
         # ── 7. blocklist (try-catch or alternative recipient) ────────
         has_blocklist_check = bool(BLOCKLIST_PATTERN.search(body))
@@ -833,12 +853,6 @@ _INFINITE_AMOUNT_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
-# Revocation patterns — approve(spender, 0) or safeApprove(spender, 0)
-_REVOCATION_PATTERN = re.compile(
-    r"\.(approve|safeApprove|forceApprove)\s*\([^,]+,\s*0\s*\)"
-    r"|\.(approve|safeApprove|forceApprove)\s*\([^,]+,\s*0\b",
-)
-
 # Upgradeable spender hints — proxy patterns on the spender variable
 _UPGRADEABLE_SPENDER_PATTERN = re.compile(
     r"proxy|[Uu]pgradeable|implementation"
@@ -859,17 +873,14 @@ def _scan_approval_exposure(
     # Check file-level upgradeability context
     file_has_upgradeable = bool(UPGRADEABLE_TOKEN_PATTERN.search(cleaned))
 
-    # Collect all spenders that have a revocation (approve(spender, 0))
+    # Collect the spenders that are actually revoked — a spender is revocable
+    # only when *its own* approve call resets to 0, bound by spender identity.
+    # Matching every approve within 200 chars before a `approve(x, 0)` wrongly
+    # marked an unrelated infinite approval as revocable. (#904)
     revocable_spenders: set[str] = set()
-    for rm in _REVOCATION_PATTERN.finditer(cleaned):
-        # Extract the spender from the revocation call context
-        # Look back to find the full call to get the spender arg
-        start = max(0, rm.start() - 200)
-        context = cleaned[start : rm.end()]
-        # Find the last approve-like call in context
-        for am in _APPROVAL_CALL_PATTERN.finditer(context):
-            spender = am.group(3).strip()
-            revocable_spenders.add(spender)
+    for am in _APPROVAL_CALL_PATTERN.finditer(cleaned):
+        if (am.group(4) or "").strip() == "0":
+            revocable_spenders.add(am.group(3).strip())
 
     lines = cleaned.splitlines()
     for i, line in enumerate(lines):
