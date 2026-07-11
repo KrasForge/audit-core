@@ -4640,6 +4640,11 @@ def _cmd_remediation_finalize(args: argparse.Namespace) -> None:
         getattr(args, "scope", None), p0_dir / "scope.json",
         repo / "scope.json", "scope.json",
     )
+    # optional auditor per-finding status overrides (the manual 9C lever) (#1228)
+    overrides = _load_json(
+        getattr(args, "status_overrides", None), p9_dir / "status-overrides.json",
+        None, "status-overrides.json",
+    )
 
     result = run_manual_remediation(
         repo, remediation, review,
@@ -4647,6 +4652,7 @@ def _cmd_remediation_finalize(args: argparse.Namespace) -> None:
         auditor=args.auditor or "",
         date=args.date or "",
         verified_commit_range=args.commit_range or "",
+        status_overrides=overrides or None,
         output_dir=p9_dir,
     )
 
@@ -7484,6 +7490,10 @@ def main() -> None:
     p_rf.add_argument("--auditor", type=str, default=None)
     p_rf.add_argument("--date", type=str, default=None)
     p_rf.add_argument("--commit-range", type=str, default=None, dest="commit_range")
+    p_rf.add_argument(
+        "--status-overrides", type=Path, default=None, dest="status_overrides",
+        help="JSON of {findingId: {status, verdict, note}} auditor overrides",
+    )
     p_rf.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",

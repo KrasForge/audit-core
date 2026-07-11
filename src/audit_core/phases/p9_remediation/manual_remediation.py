@@ -118,7 +118,9 @@ def derive_statuses(
     review_map = {r.findingId: r for r in review.reviews}
 
     ids: list[str] = []
-    for fid in list(fixes) + list(review_map):
+    # include override-only ids so a manual status for a finding not in the
+    # verified fixes / review set is still emitted, not dropped. (#1228)
+    for fid in list(fixes) + list(review_map) + list(overrides):
         if fid and fid not in ids:
             ids.append(fid)
 
@@ -294,12 +296,18 @@ def run_manual_remediation(
     )
 
     letter = build_fix_review_letter(rem.statuses, rem.residualRisks)
+    # Sign-off is not merely "an auditor name was supplied": a rejected fix or an
+    # open critical/high residual risk blocks engagement sign-off. (#1229)
+    has_reject = any((s.verdict or "").lower() == "reject" for s in rem.statuses)
+    open_high_risk = any(
+        (r.severity or "").lower() in ("critical", "high") for r in rem.residualRisks
+    )
     rem.signoff = RemediationSignoff(
         auditor=auditor,
         date=date,
         verifiedCommitRange=verified_commit_range,
         fixReviewLetter=letter,
-        signed=bool(auditor),
+        signed=bool(auditor) and not has_reject and not open_high_risk,
     )
 
     if output_dir:

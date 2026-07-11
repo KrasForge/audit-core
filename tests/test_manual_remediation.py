@@ -142,3 +142,29 @@ def test_run_finalise_serialisable(tmp_path: Path) -> None:
     assert "residualRisks" in parsed
     assert "signoff" in parsed
     assert "review" in parsed
+
+
+def test_override_only_id_is_emitted() -> None:
+    # #1228: an override for a finding not in fixes/review is still emitted.
+    from audit_core.models import RemediationReview
+    statuses = derive_statuses(
+        {}, RemediationReview(), {},
+        overrides={"X-99": {"status": "disputed", "verdict": "reject", "note": "n"}},
+    )
+    by_id = {s.findingId: s for s in statuses}
+    assert "X-99" in by_id
+    assert by_id["X-99"].status == "disputed"
+    assert by_id["X-99"].verdict == "reject"
+
+
+def test_signoff_blocked_by_reject(tmp_path: Path) -> None:
+    # #1229: a rejected fix blocks sign-off even with an auditor name supplied.
+    remediation = {"fixes": [{"findingId": "H-01", "status": "fix-identified"}]}
+    rv = run_semi_automated_remediation(tmp_path, remediation)
+    result = run_manual_remediation(
+        tmp_path, remediation, rv.to_dict(),
+        findings={"findings": [{"id": "H-01", "title": "bug", "severity": "High"}]},
+        auditor="alice",
+        status_overrides={"H-01": {"status": "disputed", "verdict": "reject"}},
+    )
+    assert result.signoff.signed is False
