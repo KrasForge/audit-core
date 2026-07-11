@@ -160,22 +160,44 @@ def test_detect_pause_paths_honors_remediation(tmp_path):
 # ── Feature C — bug-bounty payout tiers ────────────────────────────────
 
 
-def test_derive_payout_tiers_known_tvl_scaled():
-    tiers = derive_payout_tiers({"tvl": "$10,000,000"}, {})
+_STATIC_PAYOUT_DEFAULTS = PayoutTiers(
+    critical="$100k+", high="$25k–$100k", medium="$5k–$25k", low="$1k–$5k",
+)
+
+
+def test_derive_payout_tiers_scales_from_target_tvl():
+    # #1238: TVL lives at scope.target.tvl (the real source p6 reads), not a
+    # top-level scope.tvl — the old lookup never resolved against ScopeArtefact,
+    # leaving tiers permanently at the static defaults.
+    scope = {"target": {"repository": "acme/vault", "tvl": "$10,000,000"}}
+    tiers = derive_payout_tiers(scope, {})
     assert isinstance(tiers, PayoutTiers)
-    # 10% of TVL capped at $1,000,000.
+    # 10% of $10M TVL, capped at $1,000,000.
     assert "$1,000,000" in tiers.critical
-    # Distinct from the static default set.
-    assert tiers != PayoutTiers(
-        critical="$100k+", high="$25k–$100k", medium="$5k–$25k", low="$1k–$5k",
-    )
+    # Scaled tiers must differ from the static default set.
+    assert tiers != _STATIC_PAYOUT_DEFAULTS
+
+
+def test_derive_payout_tiers_scales_from_chain_tvl():
+    # #1238: per-chain value-at-risk under scope.chains[].tvl is summed across
+    # the in-scope chains (a real ScopeArtefact field).
+    scope = {"chains": [
+        {"name": "ethereum", "chainId": 1, "tvl": "$6,000,000"},
+        {"name": "arbitrum", "chainId": 42161, "tvl": "$4,000,000"},
+    ]}
+    tiers = derive_payout_tiers(scope, {})
+    # $6M + $4M = $10M summed; 10% capped at $1,000,000.
+    assert "$1,000,000" in tiers.critical
+    assert tiers != _STATIC_PAYOUT_DEFAULTS
 
 
 def test_derive_payout_tiers_unknown_defaults():
-    tiers = derive_payout_tiers({}, {})
-    assert tiers == PayoutTiers(
-        critical="$100k+", high="$25k–$100k", medium="$5k–$25k", low="$1k–$5k",
-    )
+    # A realistic ScopeArtefact carrying no TVL anywhere degrades to the static
+    # defaults rather than scaling off a phantom value.
+    scope = {"target": {"repository": "acme/vault", "commit": "abc"},
+             "chains": [{"name": "ethereum", "chainId": 1}]}
+    assert derive_payout_tiers(scope, {}) == _STATIC_PAYOUT_DEFAULTS
+    assert derive_payout_tiers({}, {}) == _STATIC_PAYOUT_DEFAULTS
 
 
 # ── integration ────────────────────────────────────────────────────────
