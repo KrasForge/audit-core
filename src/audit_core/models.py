@@ -1133,7 +1133,9 @@ class StorageLayoutDiffReport:
     contractsCompared: list[str] = field(default_factory=list)
     diffs: list[StorageSlotDiff] = field(default_factory=list)
     gapExhausted: list[str] = field(default_factory=list)
+    gapUndersized: list[str] = field(default_factory=list)
     newSlotCollisions: list[str] = field(default_factory=list)
+    namespaceCollisions: list[str] = field(default_factory=list)
     safe: bool = True
     notes: str = ""
 
