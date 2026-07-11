@@ -18,9 +18,9 @@ and answers 20 structured questions.  Populates or enriches:
 Questions whose data was already captured by prior passes are validated
 (gaps flagged).  New patterns for Q5, Q13, Q14, Q16–Q18, Q20 are scanned
 from source files.
+"""
 
 from __future__ import annotations
-"""
 
 import re
 from dataclasses import dataclass, field
@@ -317,8 +317,13 @@ LIFECYCLE_MIGRATION = re.compile(
     r"|emergencyWithdraw|emergencyExit)\b",
     re.MULTILINE,
 )
+# Q13: capture *any* enum declaration as a lifecycle candidate. Q13 expects
+# epoch/round (open→accepting→settled) and position (open→close→liquidate)
+# lifecycles whose enums are commonly named Phase/Round/Epoch/Mode, not just
+# *State*/*Status* — restricting to "stat" missed them and the 14.3
+# state-guard check. (#947)
 LIFECYCLE_STATE_VAR = re.compile(
-    r"\benum\s+\w*[Ss]tat(?:e|us)\w*\s*\{([^}]+)\}",
+    r"\benum\s+\w+\s*\{([^}]+)\}",
     re.MULTILINE,
 )
 
@@ -386,6 +391,48 @@ ENCODING_DECODE = re.compile(
 ENCODING_ENCODE_PACKED = re.compile(
     r"abi\.encodePacked\s*\(", re.MULTILINE,
 )
+# Q18 — resolve which identifiers were *declared* with an ABI-dynamic type
+# (string / bytes / T[]), so the encodePacked collision heuristic keys off real
+# types rather than argument-name prefixes. (#946)
+_DYN_STRING_BYTES_DECL = re.compile(
+    r"\b(?:string|bytes)\b(?!\d)"
+    r"(?:\s+(?:memory|calldata|storage|public|private|internal"
+    r"|external|constant|immutable))*"
+    r"\s+(\w+)",
+    re.MULTILINE,
+)
+_DYN_ARRAY_DECL = re.compile(
+    r"\b[A-Za-z_]\w*(?:\.\w+)?(?:\[[^\]]*\])*\[\]"
+    r"(?:\s+(?:memory|calldata|storage|public|private|internal|external))*"
+    r"\s+(\w+)",
+    re.MULTILINE,
+)
+_IDENT_HEAD = re.compile(r"\s*([A-Za-z_]\w*)")
+_ARG_INLINE_DYNAMIC = re.compile(r"\b(?:string|bytes)\b(?!\d)")
+
+
+def _split_top_level_args(args: str) -> list[str]:
+    """Split a comma-separated argument list on top-level commas only.
+
+    Commas inside nested calls / index expressions (``f(a, b)``, ``x[a, b]``)
+    are not separators.
+    """
+    parts: list[str] = []
+    depth = 0
+    cur: list[str] = []
+    for c in args:
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+        if c == "," and depth == 0:
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(c)
+    if cur:
+        parts.append("".join(cur))
+    return parts
 ENCODING_CALLDATA_SLICE = re.compile(
     r"msg\.data\[|calldataload|calldatacopy", re.MULTILINE,
 )
@@ -610,10 +657,15 @@ def _scan_file(path: Path, rel: str) -> _FileScan:
     # Count encodePacked and check for dynamic type collision risk
     encode_packed_matches = list(ENCODING_ENCODE_PACKED.finditer(text))
     result.encode_packed = len(encode_packed_matches)
-    # Heuristic: flag if any encodePacked call has >=2 dynamic types
+    # Resolve which identifiers were declared with an ABI-dynamic type so the
+    # collision heuristic keys off real types, not argument-name prefixes —
+    # abi.encodePacked(sender, spender) (two addresses) is not a collision. (#946)
+    dynamic_names = set(_DYN_STRING_BYTES_DECL.findall(text))
+    dynamic_names |= set(_DYN_ARRAY_DECL.findall(text))
+    # Flag if any encodePacked call has >=2 dynamic-type (SWC-133) arguments.
     result.encode_packed_dynamic_collision = False
     for m in encode_packed_matches:
-        # Try to extract argument list (simple heuristic, not full parser)
+        # Extract the argument list (balanced-paren scan, not a full parser).
         start = m.end()
         depth = 1
         args = ""
@@ -625,24 +677,26 @@ def _scan_file(path: Path, rel: str) -> _FileScan:
                 if depth == 0:
                     args = text[start:i]
                     break
-        # Check for multiple dynamic types by argument name
-        if args:
-            # Split on commas, strip whitespace
-            argnames = [a.strip() for a in args.split(',') if a.strip()]
-            # Heuristic: names like s1, s2, arr1, arr2, bytes, string, ...[]
-            dyn_count = 0
-            for a in argnames:
-                if (
-                    'string' in a
-                    or 'bytes' in a
-                    or a.endswith('[]')
-                    or a.startswith('s')  # s1, s2
-                    or a.startswith('arr')  # arr1, arr2
-                ):
-                    dyn_count += 1
-            if dyn_count >= 2:
-                result.encode_packed_dynamic_collision = True
-                break
+        if not args:
+            continue
+        dyn_count = 0
+        for a in _split_top_level_args(args):
+            a = a.strip()
+            if not a:
+                continue
+            head = _IDENT_HEAD.match(a)
+            ident = head.group(1) if head else ""
+            is_dynamic = (
+                '"' in a or "'" in a            # string / hex literal
+                or a.endswith('[]')             # inline array type
+                or bool(_ARG_INLINE_DYNAMIC.search(a))  # bytes(...)/string(...)
+                or ident in dynamic_names       # declared dynamic type
+            )
+            if is_dynamic:
+                dyn_count += 1
+        if dyn_count >= 2:
+            result.encode_packed_dynamic_collision = True
+            break
     result.calldata_slice = len(ENCODING_CALLDATA_SLICE.findall(text))
     result.has_merkle = bool(ENCODING_MERKLE.search(text))
     result.has_eip712 = bool(ENCODING_EIP712.search(text))
@@ -1374,8 +1428,15 @@ def derive_invariants(
 
 # ── Q17: build error handling ──────────────────────────────────────────────
 
-def build_error_handling(scans: list[_FileScan]) -> list[ErrorHandlingIssue]:
-    """Q17: Identify error handling patterns from scan results."""
+def build_error_handling(
+    scans: list[_FileScan], *, is_soroban: bool = False,
+) -> list[ErrorHandlingIssue]:
+    """Q17: Identify error handling patterns from scan results.
+
+    For Soroban/Rust targets the low-level-call and unchecked-return counters
+    track ``invoke_contract`` and ``.unwrap()`` respectively, so the emitted
+    labels are framework-aware rather than Solidity-worded. (#958)
+    """
     issues: list[ErrorHandlingIssue] = []
 
     empty_catch_files = [s.path for s in scans if s.empty_catches > 0]
@@ -1388,14 +1449,21 @@ def build_error_handling(scans: list[_FileScan]) -> list[ErrorHandlingIssue]:
     low_level_files = [s.path for s in scans if s.low_level_calls > 0]
     if low_level_files:
         issues.append(ErrorHandlingIssue(
-            pattern="low-level calls (.call/.delegatecall/.staticcall)",
+            pattern=(
+                "cross-contract calls (invoke_contract)" if is_soroban
+                else "low-level calls (.call/.delegatecall/.staticcall)"
+            ),
             files=_unique(low_level_files),
         ))
 
     unchecked_files = [s.path for s in scans if s.unchecked_returns > 0]
     if unchecked_files:
         issues.append(ErrorHandlingIssue(
-            pattern="unchecked .transfer/.send return values",
+            pattern=(
+                "unchecked .unwrap()/.expect() (panics on Err/None)"
+                if is_soroban
+                else "unchecked .transfer/.send return values"
+            ),
             files=_unique(unchecked_files),
         ))
 
@@ -1799,7 +1867,7 @@ def run_fingerprinting_questions(
     _log(f"Q16: {len(invariants)} derived invariants")
 
     # Q17: Error handling
-    error_handling = build_error_handling(scans)
+    error_handling = build_error_handling(scans, is_soroban=is_soroban)
     _log(f"Q17: {len(error_handling)} error handling patterns")
 
     # Q18: Encoding risks
