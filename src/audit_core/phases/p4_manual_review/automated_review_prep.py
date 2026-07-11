@@ -598,6 +598,13 @@ def check_upgradeability(
     if skip_tools:
         return []
 
+    # 4A.4 applies only to upgradeable targets; skip when the fingerprint
+    # explicitly declares no upgrade model. An empty/unknown model still runs,
+    # so graph-only callers that pass no fingerprint are unaffected. (#1099)
+    if str((fingerprint or {}).get("upgradeModel") or "").lower() == "none":
+        _log("upgradeModel=none — skipping 4A.4 upgrade checks")
+        return []
+
     ga = graph_analysis or {}
     is_soroban = _resolve_is_soroban(fingerprint, environment, scope)
 
@@ -643,15 +650,20 @@ def _wasm_upgrade_check(repo: Path) -> UpgradeCheck:
         for i, line in enumerate(lines):
             if not upgrade_re.search(line):
                 continue
-            # Look backward up to 60 lines for the enclosing pub fn
+            # Look backward up to 60 lines for the enclosing pub fn, keeping its
+            # start line so the auth window can't leak into a prior function.
             fn_name = ""
-            for bl in reversed(lines[max(0, i - 60): i + 1]):
+            fn_start = max(0, i - 40)
+            for off, bl in enumerate(reversed(lines[max(0, i - 60): i + 1])):
                 fm = fn_re.search(bl)
                 if fm:
                     fn_name = fm.group(1)
+                    fn_start = i - off  # absolute index of the enclosing fn line
                     break
-            # Look for require_auth within 40 lines of the upgrade call
-            window = "\n".join(lines[max(0, i - 40): i + 5])
+            # require_auth must appear inside the enclosing function, not in a
+            # neighbour up to 40 lines above — clamp the window to fn start so a
+            # prior function's guard is never miscredited. (#1100)
+            window = "\n".join(lines[fn_start: i + 5])
             guarded = bool(auth_re.search(window))
             if not guarded:
                 passed = False
