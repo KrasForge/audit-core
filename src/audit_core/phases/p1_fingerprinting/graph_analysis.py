@@ -209,9 +209,15 @@ def parse_mermaid_file(
 _MERMAID_FC_NODE = re.compile(
     r'^\s*(\w[\w.]*)\s*\["([^"]+)"\]', re.MULTILINE
 )
-# Edges: A --> B  or  A -->|label| B  or  A -- text --> B
+# Edges: A --> B  or  A-->B  or  A -->|label| B  or  A -- text --> B.
+# Surrounding whitespace is optional (compact `A-->B` was dropped by requiring
+# `\s+`), and the `-- text -->` labeled form is now matched. (#940)
 _MERMAID_FC_EDGE = re.compile(
-    r'^\s*(\w[\w.]*)\s+--+>(?:\|[^|]*\|)?\s*(\w[\w.]*)',
+    r'^\s*(\w[\w.]*)\s*'                # source node
+    r'(?:--\s*[^\s\->|][^\->|]*\s*)?'   # optional "-- label" (real text)
+    r'--+>'                            # arrow head
+    r'(?:\|[^|]*\|)?\s*'               # optional |label|
+    r'(\w[\w.]*)',                     # target node
     re.MULTILINE,
 )
 
@@ -253,10 +259,18 @@ def parse_mermaid_flowchart_file(path: Path) -> list[tuple[str, str]]:
 def build_adjacency(
     edges: list[tuple[str, str]],
 ) -> dict[str, list[str]]:
-    """Build an adjacency list from edge tuples."""
+    """Build an adjacency list from edge tuples.
+
+    De-duplicates ``(src, tgt)`` edges (preserving first-seen order) — multi-tool
+    merged call graphs repeat the same edge, which double-counted fan-in/out and
+    CFG edge totals. (#938)
+    """
     adj: dict[str, list[str]] = defaultdict(list)
+    seen: set[tuple[str, str]] = set()
     for src, tgt in edges:
-        adj[src].append(tgt)
+        if (src, tgt) not in seen:
+            seen.add((src, tgt))
+            adj[src].append(tgt)
         if tgt not in adj:
             adj[tgt]  # ensure target exists as key
     # Convert defaultdict to plain dict for predictable behavior
@@ -515,11 +529,30 @@ def longest_path_dag(adj: dict[str, list[str]]) -> int:
                 queue.append(neighbor)
 
     if len(order) != len(adj):
-        # Cycles present — fall back to BFS from entry points
-        entries = find_entry_points(adj)
-        if not entries:
-            return 0
-        return max(bfs_reachable(adj, e)[1] for e in entries)
+        # Cycles present — condense SCCs and take the longest path over the
+        # acyclic condensation. BFS shortest-depth understated it and a
+        # fully-cyclic graph returned 0. (#936)
+        sccs = tarjan_scc(adj)
+        comp: dict[str, int] = {}
+        for i, scc in enumerate(sccs):
+            for node in scc:
+                comp[node] = i
+        next_id = len(sccs)
+        for node in adj:
+            if node not in comp:
+                comp[node] = next_id
+                next_id += 1
+        cond: dict[str, list[str]] = defaultdict(list)
+        cond_seen: set[tuple[int, int]] = set()
+        for src, targets in adj.items():
+            for tgt in targets:
+                cs, ct = comp[src], comp[tgt]
+                if cs != ct and (cs, ct) not in cond_seen:
+                    cond_seen.add((cs, ct))
+                    cond[str(cs)].append(str(ct))
+        for c in set(comp.values()):
+            cond.setdefault(str(c), [])
+        return longest_path_dag(dict(cond))
 
     # DP longest path
     dist: dict[str, int] = dict.fromkeys(order, 0)
@@ -1201,8 +1234,20 @@ def cross_reference(
     value_flow: dict,
     fingerprint: dict,
     scope_contracts: set[str],
+    call_edges: list[tuple[str, str]] | None = None,
 ) -> CrossReferences:
     """Join graph facts against pipeline artifacts."""
+
+    # Direct predecessors per (normalized) function, for fan-in caller lists.
+    predecessors: dict[str, list[str]] = defaultdict(list)
+    if call_edges:
+        seen_pred: set[tuple[str, str]] = set()
+        for src, tgt in call_edges:
+            ns, _ = normalize_node(src)
+            nt, _ = normalize_node(tgt)
+            if (ns, nt) not in seen_pred:
+                seen_pred.add((ns, nt))
+                predecessors[nt].append(ns)
 
     # 1. Entry points × attack surface
     ep_coverage = _xref_entry_points(call_facts, attack_surface)
@@ -1214,7 +1259,7 @@ def cross_reference(
     val_cycles = _xref_value_cycles(call_facts, value_flow)
 
     # 4. Fan-in × auth model
-    unprotected = _xref_fan_in_auth(call_facts, fingerprint)
+    unprotected = _xref_fan_in_auth(call_facts, fingerprint, dict(predecessors))
 
     # 5. Diamond × upgrade model
     diamond_risks = _xref_diamond_upgrade(inheritance_facts, fingerprint)
@@ -1366,7 +1411,9 @@ def _xref_value_cycles(
 
 
 def _xref_fan_in_auth(
-    call_facts: CallGraphFacts, fingerprint: dict
+    call_facts: CallGraphFacts,
+    fingerprint: dict,
+    predecessors: dict[str, list[str]] | None = None,
 ) -> list[UnprotectedHighFanIn]:
     """Flag high-fan-in functions without access control."""
     auth = fingerprint.get("authModel", {})
@@ -1380,14 +1427,10 @@ def _xref_fan_in_auth(
         # Simple string — assume all have some auth
         return []
 
-    # Build caller map
-    caller_map: dict[str, list[str]] = defaultdict(list)
-    for fm in call_facts.fanMetrics:
-        if fm.fanIn >= _FAN_IN_THRESHOLD:
-            # Find callers from reachability data
-            for r in call_facts.reachability:
-                if fm.function in r.reachable:
-                    caller_map[fm.function].append(r.entryPoint)
+    # callers = the function's DIRECT predecessors in the call graph, so the list
+    # (and its length) matches fanIn. The old reachability-based population listed
+    # entry points that could *reach* the function, diverging from fanIn. (#939)
+    preds = predecessors or {}
 
     results: list[UnprotectedHighFanIn] = []
     for fm in call_facts.fanMetrics:
@@ -1399,7 +1442,7 @@ def _xref_fan_in_auth(
                 function=fm.function,
                 fanIn=fm.fanIn,
                 hasAccessControl=False,
-                callers=caller_map.get(fm.function, []),
+                callers=sorted(preds.get(fm.function, [])),
                 note=f"called from {fm.fanIn} functions without access control",
             ))
     return results
@@ -2921,6 +2964,15 @@ def run_graph_analysis(
             edges = parse_dot_file(path)
         else:
             edges = parse_mermaid_flowchart_file(path)
+        # Prefix bare (dotless) function nodes with a contract hint from the file
+        # name so solgraph-style call graphs aren't left dotless (which zeroed
+        # cross-contract detection). Already-qualified nodes are unchanged. (#937)
+        hint = Path(rel_path).name.split(".")[0]
+        if hint:
+            edges = [
+                (normalize_node(s, hint)[0], normalize_node(t, hint)[0])
+                for s, t in edges
+            ]
         all_call_edges.extend(edges)
         parsed_graphs.append(ParsedGraphMeta(
             source=rel_path,
@@ -3149,6 +3201,7 @@ def run_graph_analysis(
         value_flow,
         fingerprint,
         scope_contracts,
+        call_edges=all_call_edges,
     )
 
     # ── 6b. DFG × value-flow taint cross-reference ────────────────────
