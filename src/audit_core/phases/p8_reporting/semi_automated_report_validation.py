@@ -46,6 +46,13 @@ _AMBIGUOUS_PATTERNS = [
     "it seems", "appears to", "in some cases",
 ]
 
+# Doc 8B.1: a PoC that "contains only 'see attached' / 'see test'" counts as
+# missing — a placeholder pointer, not an actual proof.
+_PLACEHOLDER_POC = frozenset({
+    "see attached", "see test", "see tests", "see poc", "see the test",
+    "see attached test", "see the poc", "attached", "tbd", "todo", "n/a",
+})
+
 
 def check_hardening(pre_filled: list[dict]) -> list[HardeningFlag]:
     """8B.1 — Detect vague root cause, unquantified impact, missing PoC, etc."""
@@ -65,7 +72,8 @@ def check_hardening(pre_filled: list[dict]) -> list[HardeningFlag]:
             ))
         else:
             for pat in _VAGUE_ROOT_CAUSE_PATTERNS:
-                if pat in rc and len(rc.split()) < 8:
+                # Doc 8B.1: vague = empty, <10 words, or a weak phrase.
+                if pat in rc and len(rc.split()) < 10:
                     flags.append(HardeningFlag(
                         assignedId=aid,
                         flag=f"Root cause is vague: '{f.get('rootCause', '')}'",
@@ -84,14 +92,14 @@ def check_hardening(pre_filled: list[dict]) -> list[HardeningFlag]:
                 suggestion="Add concrete dollar/token amounts or percentages to quantify the impact",
             ))
 
-        # Missing PoC reference
+        # Missing PoC reference — empty or a bare "see attached"/"see test".
         poc_raw = f.get("poc") or ""
         poc = poc_raw if isinstance(poc_raw, str) else str(poc_raw.get("file", "")) if isinstance(poc_raw, dict) else ""
         poc = poc.strip()
-        if not poc:
+        if not poc or poc.lower().rstrip(".") in _PLACEHOLDER_POC:
             flags.append(HardeningFlag(
                 assignedId=aid,
-                flag="No PoC provided",
+                flag="No PoC provided" if not poc else f"PoC is a placeholder: '{poc}'",
                 category="missing-poc",
                 suggestion="Add inline PoC code or reference to test file",
             ))
@@ -186,6 +194,23 @@ _DANGEROUS_RECOMMENDATIONS = [
     "skip the require", "remove the modifier", "delete the assert",
 ]
 
+# Doc 8B.3: recommendations that blindly *add* a fix ("add nonReentrant",
+# "add require amount > 0") without explaining why it is the right fix.
+_UNEXPLAINED_FIX_PATTERNS = [
+    "add nonreentrant", "add a nonreentrant", "add reentrancyguard",
+    "add require", "add a require", "add the require",
+    "add onlyowner", "add the modifier", "add a modifier",
+    "add a check", "add validation", "use nonreentrant",
+]
+
+# Rationale markers — if present, the recommendation explains the fix and is
+# not a blind "add X".
+_RATIONALE_MARKERS = [
+    "because", "since", "to prevent", "so that", "which prevents",
+    "in order to", "this ensures", "otherwise", "to avoid", "to ensure",
+    "which stops", "prevents the", "guards against", "which guards",
+]
+
 
 def detect_packaging_mistakes(pre_filled: list[dict]) -> list[PackagingWarning]:
     """8B.3 — Detect 7 common packaging mistakes."""
@@ -250,16 +275,29 @@ def detect_packaging_mistakes(pre_filled: list[dict]) -> list[PackagingWarning]:
                 details="Title suggests multiple unrelated issues bundled together",
             ))
 
-        # 6. Dangerous recommendation
+        # 6. Dangerous recommendation — either removing a control, or blindly
+        #    adding a fix without explaining why (doc 8B.3).
         rec = (f.get("recommendation") or "").lower()
-        for pat in _DANGEROUS_RECOMMENDATIONS:
-            if pat in rec:
+        removal = next((p for p in _DANGEROUS_RECOMMENDATIONS if p in rec), "")
+        if removal:
+            warnings.append(PackagingWarning(
+                assignedId=aid,
+                mistake="dangerous-recommendation",
+                details=f"Recommendation suggests removing security controls: '{removal}'",
+            ))
+        else:
+            unexplained = next(
+                (p for p in _UNEXPLAINED_FIX_PATTERNS if p in rec), "",
+            )
+            if unexplained and not any(m in rec for m in _RATIONALE_MARKERS):
                 warnings.append(PackagingWarning(
                     assignedId=aid,
                     mistake="dangerous-recommendation",
-                    details=f"Recommendation suggests removing security controls: '{pat}'",
+                    details=(
+                        f"Recommendation adds a fix ('{unexplained}') without "
+                        "explaining why it is the correct remedy"
+                    ),
                 ))
-                break
 
         # 7. Missing code links
         code = (f.get("affectedCode") or "").strip()
@@ -440,29 +478,75 @@ _DISPUTE_PATTERNS: dict[str, dict[str, list[str]]] = {
 }
 
 
+def _threat_model_entries(threat_model: dict) -> list[str]:
+    """Flatten trust boundaries + environment assumptions to lowercased blobs.
+
+    TrustBoundary has no ``description``; its substance is in
+    ``crossingData`` / ``validation`` / ``assumptions``. ThreatModel exposes
+    ``environmentAssumptions`` (each an ``EnvironmentAssumption`` with an
+    ``.assumption`` field), not ``assumptions`` / ``.text``.
+    """
+    entries: list[str] = []
+    for tb in threat_model.get("trustBoundaries") or []:
+        if isinstance(tb, str):
+            entries.append(tb)
+        elif isinstance(tb, dict):
+            parts = [tb.get("name") or ""]
+            for key in ("crossingData", "validation", "assumptions"):
+                v = tb.get(key)
+                if isinstance(v, list):
+                    parts.append(" ".join(str(x) for x in v))
+                elif v:
+                    parts.append(str(v))
+            entries.append(" ".join(p for p in parts if p))
+    for a in threat_model.get("environmentAssumptions") or []:
+        if isinstance(a, str):
+            entries.append(a)
+        elif isinstance(a, dict):
+            entries.append(a.get("assumption") or "")
+    return [e.lower() for e in entries if e and e.strip()]
+
+
+def _relevant_threat_text(finding_text: str, entries: list[str]) -> str:
+    """Return only threat entries sharing a significant token with the finding.
+
+    Appending the audit-global threat model to every finding makes any trigger
+    word anywhere fire privileged-actor rebuttals on all findings. Scoping to
+    entries that share a ≥5-char token with the finding keeps dispute prep
+    per-finding instead of indiscriminate boilerplate.
+    """
+    ftoks = {w for w in re.split(r"\W+", finding_text) if len(w) >= 5}
+    if not ftoks:
+        return ""
+    hits = [
+        e for e in entries
+        if ftoks & {w for w in re.split(r"\W+", e) if len(w) >= 5}
+    ]
+    return " ".join(hits)
+
+
 def prepare_dispute_material(
     pre_filled: list[dict],
     triaged_findings: dict,
     threat_model: dict | None = None,
+    id_map: dict[str, str] | None = None,
 ) -> list[DisputePrep]:
-    """8B.5 — Pre-generate counterarguments and rebuttal templates."""
-    # Build lookup from triaged findings for extra context
+    """8B.5 — Pre-generate counterarguments and rebuttal templates.
+
+    *id_map* resolves a report ``assignedId`` (e.g. ``H-01``) back to the
+    triaged finding ``id`` (e.g. ``VF-001``) so the triaged cross-reference
+    actually resolves — ``PreFilledFinding`` drops the original id, so without
+    the map the two id spaces never meet.
+    """
+    # Build lookup from triaged findings keyed by their real id.
     triaged_map: dict[str, dict] = {}
     for f in triaged_findings.get("findings") or []:
-        fid = f.get("id") or f.get("assignedId") or f.get("findingId") or ""
+        fid = f.get("id") or f.get("findingId") or ""
         if fid:
             triaged_map[fid] = f
 
-    # Extract trust-boundary & assumption text from threat model
-    tm_text = ""
-    if threat_model:
-        for tb in threat_model.get("trustBoundaries") or []:
-            tm_text += " " + (tb if isinstance(tb, str) else (tb.get("name") or ""))
-            if isinstance(tb, dict):
-                tm_text += " " + (tb.get("description") or "")
-        for a in threat_model.get("assumptions") or []:
-            tm_text += " " + (a if isinstance(a, str) else (a.get("text") or ""))
-    tm_text = tm_text.lower()
+    id_map = id_map or {}
+    tm_entries = _threat_model_entries(threat_model) if threat_model else []
 
     results: list[DisputePrep] = []
 
@@ -477,13 +561,21 @@ def prepare_dispute_material(
             (f.get("impact") or ""),
         ]).lower()
 
-        # Also check triaged finding fields
-        triaged = triaged_map.get(aid, {})
+        # Also check triaged finding fields. Resolve assignedId → triaged id
+        # via the mapping (fall back to aid when the two id spaces coincide).
+        triaged = triaged_map.get(id_map.get(aid, aid), {})
         combined += " " + (triaged.get("designVsImpl") or "").lower()
-        combined += " " + " ".join(triaged.get("conditions") or []).lower()
+        # TriagedFinding.conditions is a str (tolerate a list defensively).
+        cond = triaged.get("conditions")
+        if isinstance(cond, list):
+            cond = " ".join(str(c) for c in cond)
+        combined += " " + (cond or "").lower()
 
-        # Include threat-model context for richer pattern matching
-        combined += " " + tm_text
+        # Include only the threat-model context relevant to THIS finding.
+        if tm_entries:
+            rel = _relevant_threat_text(combined, tm_entries)
+            if rel:
+                combined += " " + rel
 
         counterargs: list[str] = []
         rebuttals: list[str] = []
@@ -636,9 +728,17 @@ def run_semi_automated_report_validation(
     _log("── 8B.4 Platform Compliance Check ──")
     compliance = check_platform_compliance(pre_filled, scope)
 
-    # 8B.5
+    # 8B.5 — resolve report assignedId → triaged findingId so the triaged
+    # cross-reference (designVsImpl / conditions) actually joins.
     _log("── 8B.5 Dispute Pre-Preparation ──")
-    disputes = prepare_dispute_material(pre_filled, triaged_findings, threat_model or {})
+    id_map = {
+        m.get("assignedId", ""): m.get("findingId", "")
+        for m in (report_prep.get("findingIds") or [])
+        if isinstance(m, dict) and m.get("assignedId") and m.get("findingId")
+    }
+    disputes = prepare_dispute_material(
+        pre_filled, triaged_findings, threat_model or {}, id_map=id_map,
+    )
 
     # 8B.6 — optional LLM dispute defense (llm-dispute-defense).
     if llm:
