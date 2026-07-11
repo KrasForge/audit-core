@@ -8,7 +8,9 @@ location-less fallback when no static-analysis findings are present.
 
 from __future__ import annotations
 
+import hashlib
 import json
+from dataclasses import dataclass, field
 from pathlib import Path
 
 SARIF_VERSION = "2.1.0"
@@ -136,10 +138,146 @@ def build_sarif(output_dir: Path) -> dict:
     return findings_to_sarif(static_analysis, triaged)
 
 
-def write_sarif(output_dir: Path) -> Path:
-    """Build the SARIF doc and write it to ``<output_dir>/findings.sarif``."""
+def write_sarif(output_dir: Path, baseline: dict | None = None) -> Path:
+    """Build the SARIF doc and write it to ``<output_dir>/findings.sarif``.
+
+    When *baseline* is a prior SARIF document, the emitted doc is filtered to
+    only the results that are new relative to the baseline (see
+    :func:`apply_baseline`). When *baseline* is ``None`` (the default) the full
+    document is written, unchanged.
+    """
     sarif = build_sarif(output_dir)
+    if baseline is not None:
+        sarif = apply_baseline(sarif, baseline)
     out_path = output_dir / "findings.sarif"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(sarif, indent=2))
     return out_path
+
+
+# --------------------------------------------------------------------------- #
+# Baseline round-trip: ingest a prior SARIF as a known-issue baseline and diff
+# a freshly emitted document against it so re-audits surface only NEW findings.
+# --------------------------------------------------------------------------- #
+
+
+def _region_key(region: dict) -> tuple:
+    """A stable, order-independent key for a SARIF physicalLocation region.
+
+    Only the positional fields that identify *where* a finding sits are used;
+    snippet text and other decorations are ignored so cosmetic changes do not
+    perturb the fingerprint.
+    """
+    return (
+        region.get("startLine"),
+        region.get("startColumn"),
+        region.get("endLine"),
+        region.get("endColumn"),
+    )
+
+
+def result_fingerprint(result: dict) -> str:
+    """Compute a stable fingerprint for a single SARIF result.
+
+    The fingerprint is derived from the identity-bearing parts of a result:
+    ``ruleId`` + the physical location (file URI + region) + the message text.
+    It is deliberately independent of ``ruleIndex`` (a per-document array
+    offset) and of any presentation-only fields, so the same finding produces
+    the same fingerprint across separate audit runs.
+    """
+    rule_id = result.get("ruleId") or ""
+    message = ""
+    msg = result.get("message")
+    if isinstance(msg, dict):
+        message = msg.get("text") or ""
+
+    locations = []
+    for loc in result.get("locations", []) or []:
+        phys = (loc or {}).get("physicalLocation", {}) or {}
+        uri = (phys.get("artifactLocation", {}) or {}).get("uri") or ""
+        region = phys.get("region", {}) or {}
+        locations.append((uri, _region_key(region)))
+    locations.sort(key=repr)
+
+    payload = json.dumps(
+        {"ruleId": rule_id, "message": message, "locations": locations},
+        sort_keys=True,
+        ensure_ascii=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def iter_results(doc: dict | None) -> list[dict]:
+    """Flatten every result across every run of a SARIF document."""
+    results: list[dict] = []
+    for run in (doc or {}).get("runs", []) or []:
+        for res in run.get("results", []) or []:
+            results.append(res)
+    return results
+
+
+@dataclass(frozen=True)
+class SarifDiff:
+    """Partition of current-vs-baseline results by fingerprint identity.
+
+    * ``new`` — results present in the current doc but not in the baseline.
+    * ``fixed`` — results present in the baseline but absent from the current
+      doc (i.e. resolved since the baseline was captured).
+    * ``unchanged`` — results present in both (the current doc's copies).
+    """
+
+    new: list[dict] = field(default_factory=list)
+    fixed: list[dict] = field(default_factory=list)
+    unchanged: list[dict] = field(default_factory=list)
+
+
+def sarif_baseline_diff(current: dict | None, baseline: dict | None) -> SarifDiff:
+    """Diff a freshly emitted SARIF doc against a prior baseline document.
+
+    Results are matched by :func:`result_fingerprint`, so the comparison is
+    stable across audit runs and independent of result ordering or rule-array
+    layout. A missing/empty baseline classifies every current result as new.
+    """
+    baseline_results = iter_results(baseline)
+    baseline_prints = {result_fingerprint(r) for r in baseline_results}
+    current_results = iter_results(current)
+    current_prints = {result_fingerprint(r) for r in current_results}
+
+    new = [r for r in current_results
+           if result_fingerprint(r) not in baseline_prints]
+    unchanged = [r for r in current_results
+                 if result_fingerprint(r) in baseline_prints]
+    fixed = [r for r in baseline_results
+             if result_fingerprint(r) not in current_prints]
+    return SarifDiff(new=new, fixed=fixed, unchanged=unchanged)
+
+
+def apply_baseline(current: dict, baseline: dict | None) -> dict:
+    """Return a copy of *current* filtered to results new vs. *baseline*.
+
+    The run/tool/rules structure is preserved verbatim (so ``ruleIndex``
+    references stay valid and the document remains code-scanning-valid); only
+    the ``results`` arrays are filtered to fingerprints absent from the
+    baseline. Each surviving result is annotated with the SARIF-standard
+    ``baselineState: "new"`` property. When *baseline* is falsy the document is
+    returned unchanged.
+    """
+    if not baseline:
+        return current
+    baseline_prints = {result_fingerprint(r) for r in iter_results(baseline)}
+
+    runs = []
+    for run in current.get("runs", []) or []:
+        filtered = []
+        for res in run.get("results", []) or []:
+            if result_fingerprint(res) not in baseline_prints:
+                annotated = dict(res)
+                annotated["baselineState"] = "new"
+                filtered.append(annotated)
+        new_run = dict(run)
+        new_run["results"] = filtered
+        runs.append(new_run)
+
+    out = dict(current)
+    out["runs"] = runs
+    return out

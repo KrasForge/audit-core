@@ -140,12 +140,34 @@ def _cmd_tools(args: argparse.Namespace) -> None:
 
 
 def _cmd_sarif(args: argparse.Namespace) -> None:
-    from audit_core.sarif import write_sarif
+    from audit_core.sarif import build_sarif, sarif_baseline_diff, write_sarif
 
     out = args.output.resolve()
     if not out.is_dir():
         sys.exit(f"error: {out} is not a directory (run 'audit-core init' first?)")
-    path = write_sarif(out)
+
+    baseline: dict | None = None
+    baseline_path = getattr(args, "baseline", None)
+    if baseline_path is not None:
+        bp = baseline_path.resolve()
+        if not bp.is_file():
+            sys.exit(f"error: baseline {bp} is not a file")
+        try:
+            baseline = json.loads(bp.read_text())
+        except (json.JSONDecodeError, OSError) as exc:
+            sys.exit(f"error: failed to read baseline {bp}: {exc}")
+
+    if baseline is not None:
+        # Summarise new-vs-baseline before writing the filtered document, so a
+        # re-audit only surfaces NEW findings while still reporting fixed ones.
+        diff = sarif_baseline_diff(build_sarif(out), baseline)
+        print(
+            f"baseline diff: {len(diff.new)} new, {len(diff.fixed)} fixed, "
+            f"{len(diff.unchanged)} unchanged",
+            file=sys.stderr,
+        )
+
+    path = write_sarif(out, baseline=baseline)
     print(path)
 
 
@@ -4972,6 +4994,12 @@ def main() -> None:
     p_sarif.add_argument(
         "output", type=Path, nargs="?", default=Path(DEFAULT_OUTPUT_DIR),
         help=f"Audit output directory (default: ./{DEFAULT_OUTPUT_DIR})",
+    )
+    p_sarif.add_argument(
+        "--baseline", type=Path, default=None, metavar="OLD.SARIF",
+        help="Prior SARIF document; emit only findings new relative to it "
+             "(annotated baselineState=new) and print a new/fixed/unchanged "
+             "summary. Default (omitted): emit the full document.",
     )
     p_sarif.set_defaults(func=_cmd_sarif)
 

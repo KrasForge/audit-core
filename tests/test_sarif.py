@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import json
+import sys
 
 from audit_core.sarif import (
     SARIF_VERSION,
+    apply_baseline,
     build_sarif,
     findings_to_sarif,
+    result_fingerprint,
+    sarif_baseline_diff,
     write_sarif,
 )
 
@@ -142,3 +146,134 @@ class TestWriteBuild:
     def test_missing_artifacts(self, tmp_path):
         doc = build_sarif(tmp_path)
         assert doc["runs"][0]["results"] == []
+
+
+# A second static-analysis fixture that adds one new finding on top of the
+# three in STATIC_ANALYSIS (the extra "reentrancy" detector in Vault.sol).
+STATIC_ANALYSIS_PLUS = {
+    "runs": [
+        STATIC_ANALYSIS["runs"][0],
+        STATIC_ANALYSIS["runs"][1],
+        {
+            "tool": "reentrancy-scan",
+            "findings": [
+                {
+                    "detector": "reentrancy",
+                    "severity": "critical",
+                    "file": "src/Vault.sol",
+                    "line": 88,
+                    "description": "external call before state update",
+                },
+            ],
+        },
+    ]
+}
+
+
+class TestBaselineDiff:
+    def test_fingerprint_stable_and_identity_bearing(self):
+        # Same identity → same fingerprint even across independently built docs.
+        a = findings_to_sarif(STATIC_ANALYSIS)["runs"][0]["results"][0]
+        b = findings_to_sarif(STATIC_ANALYSIS)["runs"][0]["results"][0]
+        assert result_fingerprint(a) == result_fingerprint(b)
+        # Different rule/location → different fingerprint.
+        others = findings_to_sarif(STATIC_ANALYSIS)["runs"][0]["results"][1]
+        assert result_fingerprint(a) != result_fingerprint(others)
+
+    def test_current_equals_baseline_all_unchanged(self):
+        doc = findings_to_sarif(STATIC_ANALYSIS)
+        diff = sarif_baseline_diff(doc, doc)
+        assert diff.new == []
+        assert diff.fixed == []
+        assert len(diff.unchanged) == 3
+
+    def test_extra_result_is_new(self):
+        baseline = findings_to_sarif(STATIC_ANALYSIS)
+        current = findings_to_sarif(STATIC_ANALYSIS_PLUS)
+        diff = sarif_baseline_diff(current, baseline)
+        assert len(diff.new) == 1
+        assert diff.new[0]["ruleId"] == "reentrancy"
+        assert diff.fixed == []
+        assert len(diff.unchanged) == 3
+
+    def test_missing_result_is_fixed(self):
+        # Baseline has the extra finding; current does not → classified fixed.
+        baseline = findings_to_sarif(STATIC_ANALYSIS_PLUS)
+        current = findings_to_sarif(STATIC_ANALYSIS)
+        diff = sarif_baseline_diff(current, baseline)
+        assert diff.new == []
+        assert len(diff.fixed) == 1
+        assert diff.fixed[0]["ruleId"] == "reentrancy"
+        assert len(diff.unchanged) == 3
+
+    def test_empty_baseline_all_new(self):
+        current = findings_to_sarif(STATIC_ANALYSIS)
+        diff = sarif_baseline_diff(current, {})
+        assert len(diff.new) == 3
+        assert diff.unchanged == []
+
+    def test_apply_baseline_filters_to_new_and_annotates(self):
+        baseline = findings_to_sarif(STATIC_ANALYSIS)
+        current = findings_to_sarif(STATIC_ANALYSIS_PLUS)
+        filtered = apply_baseline(current, baseline)
+        results = filtered["runs"][0]["results"]
+        assert len(results) == 1
+        assert results[0]["ruleId"] == "reentrancy"
+        assert results[0]["baselineState"] == "new"
+        # Rules array is preserved so ruleIndex references stay valid.
+        rules = filtered["runs"][0]["tool"]["driver"]["rules"]
+        assert rules[results[0]["ruleIndex"]]["id"] == "reentrancy"
+
+    def test_apply_baseline_none_is_identity(self):
+        current = findings_to_sarif(STATIC_ANALYSIS)
+        assert apply_baseline(current, None) == current
+
+
+class TestSarifCliBaseline:
+    def _write_sa(self, out_dir, fixture):
+        sa_dir = out_dir / "p3_automated_triage"
+        sa_dir.mkdir(parents=True, exist_ok=True)
+        (sa_dir / "static-analysis.json").write_text(json.dumps(fixture))
+
+    def test_cli_baseline_end_to_end(self, tmp_path, monkeypatch, capsys):
+        from audit_core.cli import main
+
+        # 1) First audit: emit a baseline SARIF from the smaller fixture.
+        base_out = tmp_path / "base"
+        base_out.mkdir()
+        self._write_sa(base_out, STATIC_ANALYSIS)
+        monkeypatch.setattr(sys, "argv", ["audit-core", "sarif", str(base_out)])
+        main()
+        baseline_path = base_out / "findings.sarif"
+        assert baseline_path.exists()
+
+        # 2) Re-audit: bigger fixture, filtered against the baseline.
+        re_out = tmp_path / "reaudit"
+        re_out.mkdir()
+        self._write_sa(re_out, STATIC_ANALYSIS_PLUS)
+        monkeypatch.setattr(sys, "argv", [
+            "audit-core", "sarif", str(re_out),
+            "--baseline", str(baseline_path)])
+        main()
+
+        doc = json.loads((re_out / "findings.sarif").read_text())
+        results = doc["runs"][0]["results"]
+        assert len(results) == 1
+        assert results[0]["ruleId"] == "reentrancy"
+        assert results[0]["baselineState"] == "new"
+
+        err = capsys.readouterr().err
+        assert "1 new" in err and "0 fixed" in err and "3 unchanged" in err
+
+    def test_cli_no_baseline_is_full_document(self, tmp_path, monkeypatch):
+        from audit_core.cli import main
+
+        out = tmp_path / "full"
+        out.mkdir()
+        self._write_sa(out, STATIC_ANALYSIS_PLUS)
+        monkeypatch.setattr(sys, "argv", ["audit-core", "sarif", str(out)])
+        main()
+        doc = json.loads((out / "findings.sarif").read_text())
+        assert len(doc["runs"][0]["results"]) == 4
+        # Default path adds no baselineState annotation.
+        assert all("baselineState" not in r for r in doc["runs"][0]["results"])

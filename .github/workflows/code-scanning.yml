@@ -1,0 +1,56 @@
+# Run audit-core and publish its findings to GitHub code scanning.
+#
+# The audit produces a SARIF 2.1.0 document (audit-output/findings.sarif) via
+# `audit-core sarif`; github/codeql-action/upload-sarif then ingests it so
+# findings appear in the repo's Security tab and annotate pull requests.
+#
+# The upload itself is done by GitHub's action — audit-core only emits the
+# file. Point `sarif_file` at whatever path you write.
+name: Code scanning (audit-core SARIF)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  # Required for upload-sarif to write results into the Security tab.
+  security-events: write
+
+jobs:
+  audit:
+    name: audit-core → SARIF
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install audit-core
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+
+      # Run the automated sweep (phases 0→3) to populate static-analysis.json,
+      # then map the findings to SARIF. Adjust the target path as needed.
+      - name: Run audit
+        run: audit-core run . --output-dir audit-output --keep-going
+
+      - name: Export SARIF
+        run: audit-core sarif audit-output
+
+      # Optional re-audit baseline: if a prior findings.sarif is committed (or
+      # restored from cache/artifact) at .audit-baseline.sarif, pass it so only
+      # NEW findings are surfaced:
+      #   run: audit-core sarif audit-output --baseline .audit-baseline.sarif
+
+      - name: Upload SARIF to code scanning
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: audit-output/findings.sarif
+          category: audit-core
