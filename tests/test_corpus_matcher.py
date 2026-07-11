@@ -56,3 +56,14 @@ def test_localisation_reports_file_and_line():
 def test_match_to_dict_shape():
     d = match_corpus(VAULT_FP, [])[0].to_dict()
     assert "reason" in d and "sites" in d and "smell" in d
+
+
+def test_erc_axis_matches_hyphenated_form():
+    # #979: Phase-1 emits hyphenated ERC forms (ERC-4626); the corpus stores
+    # ERC4626. The ERC axis must match regardless of the hyphen.
+    non_hyphen = match_corpus({"category": "zzz", "ercsDetected": ["ERC4626"]}, [])
+    hyphen = match_corpus({"category": "zzz", "ercsDetected": ["ERC-4626"]}, [])
+    ids_non = {m.pattern.id for m in non_hyphen}
+    ids_hyph = {m.pattern.id for m in hyphen}
+    assert ids_hyph  # at least one ERC-4626 pattern selected via the erc axis
+    assert ids_non == ids_hyph

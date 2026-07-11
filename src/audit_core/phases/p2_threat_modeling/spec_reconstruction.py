@@ -86,12 +86,15 @@ def _check_scribble_spec_coverage(
     if not flow_specs:
         return findings
 
-    annotations_lower = " ".join(a.lower() for a in annotated_flows)
+    # Normalise separators on both sides so multiword flows ("reward claim")
+    # match annotations regardless of spacing / underscores / camelCase. (#983)
+    annotations_norm = " ".join(a.lower() for a in annotated_flows)
+    annotations_norm = annotations_norm.replace(" ", "").replace("_", "")
 
     for fs in flow_specs:
-        flow_lower = fs.flow.lower().replace("_", "")
+        flow_lower = fs.flow.lower().replace("_", "").replace(" ", "")
         # Check if there's any annotation mentioning this flow
-        if flow_lower not in annotations_lower:
+        if flow_lower not in annotations_norm:
             findings.append(SpecDriftFinding(
                 layer="scribble annotations vs flow specs",
                 expected=f"Scribble annotation for flow '{fs.flow}'",
@@ -301,7 +304,15 @@ def _match_flow_specs(
     for ep in entry_points:
         ep_lower = ep.lower().replace("_", "")
         for flow_key, spec in _FLOW_SPECS.items():
-            if flow_key.replace("_", "") in ep_lower and flow_key not in seen:
+            if flow_key in seen:
+                continue
+            key_stripped = flow_key.replace("_", "")
+            # Match the full key (e.g. governanceExecute) OR its terminal action
+            # verb as a fragment, so multiword flow keys (reward_claim,
+            # governance_execute, emergency_pause) match simple verb function
+            # names (claim / execute / pause). (#980)
+            action = flow_key.rsplit("_", 1)[-1]
+            if key_stripped in ep_lower or (len(action) >= 4 and action in ep_lower):
                 seen.add(flow_key)
                 matched.append(FlowSpec(
                     flow=spec.flow,

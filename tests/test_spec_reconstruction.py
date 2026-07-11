@@ -79,6 +79,17 @@ class TestMatchFlowSpecs:
         result = _match_flow_specs(["emergencyPause"], "")
         assert len(result) == 1
 
+    def test_multiword_flow_matches_simple_verb(self):
+        # #980: multiword flow keys must match simple verb function names, not
+        # only functions whose name contains the whole underscore-stripped key.
+        assert "reward claim" in [f.flow for f in _match_flow_specs(["claim"], "")]
+        assert "governance execute" in [
+            f.flow for f in _match_flow_specs(["execute"], "")
+        ]
+        assert "emergency pause" in [f.flow for f in _match_flow_specs(["pause"], "")]
+        # No spurious cross-match for an unrelated verb.
+        assert _match_flow_specs(["settle"], "") == []
+
     def test_no_duplicate_flows(self):
         result = _match_flow_specs(["deposit", "depositETH"], "")
         assert len(result) == 1
@@ -376,6 +387,13 @@ class TestCheckScribbleSpecCoverage:
         specs = [FlowSpec(flow="deposit")]
         result = _check_scribble_spec_coverage([], specs)
         assert all(f.severity == "low" for f in result)
+
+    def test_multiword_flow_no_spurious_drift(self):
+        # #983: a multiword flow ("reward claim") matched by a camelCase / spaced
+        # annotation must not emit a spurious "missing annotation" drift.
+        annotations = ["Vault.sol: #if_succeeds rewardClaim() updates balance"]
+        specs = [FlowSpec(flow="reward claim")]
+        assert _check_scribble_spec_coverage(annotations, specs) == []
 
 
 # ── _run_bulloak_check ────────────────────────────────────────────────────
