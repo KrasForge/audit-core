@@ -389,17 +389,41 @@ def prepare_diff_targets(
 
 # ── 4B.3  MEV Surface Detection ────────────────────────────────────────
 
+# A function name that inherently moves value. Matched against the signature
+# line; a body doing swaps via an interface cast (see _INTERFACE_SWAP_RE) is
+# caught separately.
 _MEV_FUNC_RE = re.compile(
     r"function\s+(\w*(?:swap|exchange|trade|redeem|withdraw|deposit|mint|liquidat)\w*)"
     r"\s*\(",
     re.IGNORECASE,
 )
 
+# Any function signature — used to bound a body so an interface-cast swap inside
+# a value-moving-but-not-swap-named function (harvest/rebalance/zap) is found.
+_FUNC_SIG_RE = re.compile(r"function\s+(\w+)\s*\(")
+
+# Swaps performed via an interface cast — e.g. ``IRouter(r).swapExactTokensForTokens(...)``,
+# ``ISwapRouter(r).exactInput(...)`` or ``pool.swap(...)`` — inside a function
+# whose own name isn't swap-like (harvest/rebalance/zap). Keyed on the member
+# call (leading ``.``), so a plain ``function swap(...)`` signature — which has
+# no preceding ``.`` — is not matched here and stays keyed by name (#1093).
+_INTERFACE_SWAP_RE = re.compile(
+    r"\.\s*(swap\w*|exactInput\w*|exactOutput\w*)\s*\(",
+    re.IGNORECASE,
+)
+
 # Slippage/min-output protection only. "deadline" is intentionally NOT here:
 # it is a distinct protection tracked separately via has_deadline, and folding
 # it in made every deadline-only function look slippage-protected.
+#
+# Includes Uniswap's canonical min-out / price-limit param names so a genuinely
+# protected router swap is not false-positive-flagged as unprotected (#1093):
+#   V2  amountOutMin / amountInMax
+#   V3  amountOutMinimum / amountInMaximum / sqrtPriceLimitX96
 _SLIPPAGE_RE = re.compile(
-    r"\b(minOut|minAmount|minReturn|maxSlippage|slippage)\b",
+    r"\b(minOut|minAmount|minReturn|maxSlippage|slippage"
+    r"|amountOutMin(?:imum)?|amountInMax(?:imum)?"
+    r"|sqrtPriceLimitX96|limitSqrtPrice)\b",
     re.IGNORECASE,
 )
 
@@ -523,17 +547,27 @@ def detect_mev_surfaces(
 
         lines = text.splitlines()
         for i, line in enumerate(lines, 1):
-            m = _MEV_FUNC_RE.search(line)
-            if not m:
+            sig = _FUNC_SIG_RE.search(line)
+            if not sig:
                 continue
 
-            func_name = m.group(1)
+            func_name = sig.group(1)
             # Scope slippage/deadline detection to THIS function's own extent and
             # drop comments first. A fixed 30-line look-ahead spilled into a
             # neighbouring function whose minOut/deadline param — or an in-body
             # comment like "// add slippage later" / a NatSpec "@param deadline"
             # — masked the missing-protection finding (false negative). (#1094)
             window = _strip_comments(_function_extent(lines, i - 1))
+
+            # A MEV surface is either a value-moving function BY NAME, or any
+            # function whose body performs a swap via an interface cast
+            # (harvest/rebalance/zap calling IRouter(r).swapXxx(...)) — the
+            # latter previously slipped through name-only keying (#1093).
+            name_is_swap = bool(_MEV_FUNC_RE.search(line))
+            cast_swap = bool(_INTERFACE_SWAP_RE.search(window))
+            if not (name_is_swap or cast_swap):
+                continue
+
             has_slippage = bool(_SLIPPAGE_RE.search(window))
             has_deadline = "deadline" in window.lower()
 

@@ -471,6 +471,50 @@ contract Router {
     assert "swapExact" not in by_func
 
 
+def test_detect_mev_canonical_slippage_not_flagged(tmp_path: Path) -> None:
+    # Regression #1093: Uniswap's canonical min-out / price-limit param names
+    # (amountOutMin, amountOutMinimum, sqrtPriceLimitX96) count as slippage
+    # protection, so a genuinely protected swap is not false-positive-flagged
+    # as missing slippage.
+    _write(tmp_path / "src" / "Router.sol", """
+contract Router {
+    function swapV2(address tokenIn, uint amount, uint amountOutMin, uint deadline) external {
+        require(block.timestamp <= deadline);
+        router.swapExactTokensForTokens(amount, amountOutMin, path, to, deadline);
+    }
+    function swapV3(uint amountOutMinimum, uint160 sqrtPriceLimitX96, uint deadline) external {
+        require(block.timestamp <= deadline);
+        pool.exactInputSingle(amountOutMinimum, sqrtPriceLimitX96);
+    }
+}
+""")
+    by_func = {s.function: s for s in detect_mev_surfaces(tmp_path)}
+    # amountOutMin(imum)/sqrtPriceLimitX96 + deadline => fully protected.
+    assert "swapV2" not in by_func
+    assert "swapV3" not in by_func
+
+
+def test_detect_mev_interface_cast_swap_in_harvest(tmp_path: Path) -> None:
+    # Regression #1093: a swap performed via an interface cast inside a function
+    # whose own name isn't swap-like (harvest/rebalance/zap) was missed by the
+    # name-only keying. It must now be detected as an unprotected MEV surface.
+    _write(tmp_path / "src" / "Vault.sol", """
+contract Vault {
+    function harvest() external {
+        IRouter(router).swapExactTokensForTokens(bal, 0, path, address(this), block.timestamp);
+    }
+    function rebalance(address r) external {
+        ISwapRouter(r).exactInput(params);
+    }
+}
+""")
+    by_func = {s.function: s for s in detect_mev_surfaces(tmp_path)}
+    # Interface-cast swaps with no min-out guard => detected, missing slippage.
+    assert "harvest" in by_func
+    assert by_func["harvest"].missingProtection == "both"
+    assert "rebalance" in by_func
+
+
 # ── 4B.4 coverage-gap aggregation ───────────────────────────────────────
 
 
