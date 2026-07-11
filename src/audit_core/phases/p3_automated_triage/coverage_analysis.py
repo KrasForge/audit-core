@@ -362,7 +362,14 @@ def classify_zero_coverage_functions(lcov_records: list[dict]) -> list[dict]:
 def _parse_gambit_json(raw: str) -> list[dict]:
     """Parse Gambit JSON output into mutant records.
 
-    Returns list of ``{"file", "line", "type", "killed"}`` dicts.
+    ``gambit mutate`` only *generates* mutants — it never runs the test suite —
+    so its JSON carries no ``killed`` key.  We therefore default the verdict to
+    ``None`` ("no verdict") rather than ``False``: defaulting to ``False`` made
+    every generated mutant look "survived" and fabricated a 0% kill-rate. (#1019)
+
+    Returns list of ``{"file", "line", "type", "killed"}`` dicts, where
+    ``killed`` is ``True``/``False`` when a verdict exists or ``None`` when the
+    mutant was generated but never executed.
     """
     records: list[dict] = []
     try:
@@ -376,7 +383,7 @@ def _parse_gambit_json(raw: str) -> list[dict]:
             "file": m.get("file", m.get("sourceroot", "")),
             "line": m.get("line", 0),
             "type": m.get("name", m.get("type", "")),
-            "killed": m.get("killed", False),
+            "killed": m.get("killed", None),
         })
 
     return records
@@ -385,32 +392,64 @@ def _parse_gambit_json(raw: str) -> list[dict]:
 def compute_mutation_score(mutants: list[dict]) -> dict:
     """Compute per-file mutation kill rates.
 
-    Returns ``{"overallScore": float, "files": [{"file", "total", "killed", "score"}]}``.
+    A mutant whose ``killed`` verdict is ``None`` was *generated but never
+    executed* (e.g. ``gambit mutate`` only produces mutants; it does not run the
+    suite).  Such mutants carry no verdict and are excluded from the denominator
+    — counting them as "survived" fabricates a 0% kill-rate for every repo.
+    When *no* mutant has a verdict, the score is reported as unmeasured
+    (``overallScore=None``, ``measured=False``) instead of ``0.0``. (#1019)
+
+    Returns ``{"overallScore": float|None, "measured": bool,
+    "mutantsGenerated": int,
+    "files": [{"file", "total", "killed", "score"}]}``.
     """
     from collections import defaultdict
-    per_file: dict[str, dict] = defaultdict(lambda: {"total": 0, "killed": 0})
+    per_file: dict[str, dict] = defaultdict(
+        lambda: {"total": 0, "measured": 0, "killed": 0})
     for m in mutants:
         f = m["file"]
         per_file[f]["total"] += 1
-        if m["killed"]:
+        killed = m.get("killed")
+        if killed is None:
+            continue  # generated but never executed — no verdict
+        per_file[f]["measured"] += 1
+        if killed:
             per_file[f]["killed"] += 1
 
     file_scores: list[dict] = []
-    total_all = 0
+    total_measured = 0
     killed_all = 0
+    total_all = 0
     for f, counts in sorted(per_file.items()):
-        score = (counts["killed"] / counts["total"] * 100) if counts["total"] else 0.0
+        measured = counts["measured"]
+        score = (counts["killed"] / measured * 100) if measured else None
         file_scores.append({
             "file": f,
             "total": counts["total"],
             "killed": counts["killed"],
-            "score": round(score, 2),
+            "score": round(score, 2) if score is not None else None,
         })
-        total_all += counts["total"]
+        total_measured += measured
         killed_all += counts["killed"]
+        total_all += counts["total"]
 
-    overall = (killed_all / total_all * 100) if total_all else 0.0
-    return {"overallScore": round(overall, 2), "files": file_scores}
+    if total_measured == 0:
+        # Mutants may have been generated, but none were executed — reporting
+        # 0% here would falsely flag every file as weakly tested.
+        return {
+            "overallScore": None,
+            "measured": False,
+            "mutantsGenerated": total_all,
+            "files": file_scores,
+        }
+
+    overall = killed_all / total_measured * 100
+    return {
+        "overallScore": round(overall, 2),
+        "measured": True,
+        "mutantsGenerated": total_all,
+        "files": file_scores,
+    }
 
 
 def run_gambit(
@@ -436,9 +475,20 @@ def run_gambit(
         safe_name = Path(sol).stem
         save_raw(output_dir, f"gambit-{safe_name}", combined)
 
-        all_mutants.extend(_parse_gambit_json(result.stdout or ""))
+        # gambit writes mutants to gambit_out/gambit_results.json, not stdout,
+        # so parsing stdout usually yields nothing. (#1019)
+        results_file = repo / "gambit_out" / "gambit_results.json"
+        raw = ""
+        if results_file.exists():
+            raw = results_file.read_text(errors="replace")
+        elif result.stdout:
+            raw = result.stdout
+        all_mutants.extend(_parse_gambit_json(raw))
 
-    _log(f"gambit: {len(all_mutants)} mutants across {len(targets)} files")
+    _log(
+        f"gambit: generated {len(all_mutants)} mutants across {len(targets)} "
+        "files (not executed — kill-rate unmeasured)"
+    )
 
     return compute_mutation_score(all_mutants)
 

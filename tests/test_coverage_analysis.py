@@ -560,6 +560,7 @@ from audit_core.phases.p3_automated_triage.coverage_analysis import (
     _in_scope_rs_files,
     _matches_soroban_sensitive_pattern,
     _parse_cargo_mutants_json,
+    _parse_gambit_json,
     compute_mutation_score,
     parse_tarpaulin_json,
     run_cargo_mutants,
@@ -827,6 +828,46 @@ class TestParseCargoMutantsJson:
         assert len(result) == 2  # only the caught + missed mutants
         score = compute_mutation_score(result)
         assert score["overallScore"] == pytest.approx(50.0, abs=0.01)
+
+
+# ── _parse_gambit_json + unmeasured mutation score (#1019) ─────────────────
+
+
+class TestGambitMutationScore:
+    def test_gambit_mutants_have_no_verdict(self):
+        # gambit mutate only generates mutants; its JSON has no "killed" key.
+        raw = json.dumps([
+            {"file": "C.sol", "line": 10, "name": "AOR"},
+            {"file": "C.sol", "line": 20, "name": "ROR"},
+        ])
+        mutants = _parse_gambit_json(raw)
+        assert len(mutants) == 2
+        assert all(m["killed"] is None for m in mutants)
+
+    def test_no_verdicts_reports_unmeasured_not_zero(self):
+        # #1019: mutants generated but never executed must not fabricate a 0%
+        # kill-rate — the score is reported as unmeasured instead.
+        mutants = _parse_gambit_json(json.dumps([
+            {"file": "C.sol", "line": 10, "name": "AOR"},
+            {"file": "C.sol", "line": 20, "name": "ROR"},
+        ]))
+        score = compute_mutation_score(mutants)
+        assert score["overallScore"] is None
+        assert score["measured"] is False
+        assert score["mutantsGenerated"] == 2
+
+    def test_mixed_verdicts_score_only_over_executed(self):
+        # A verdict-less mutant is excluded from the denominator; only executed
+        # mutants count toward the kill-rate.
+        mutants = [
+            {"file": "C.sol", "line": 1, "type": "A", "killed": True},
+            {"file": "C.sol", "line": 2, "type": "B", "killed": False},
+            {"file": "C.sol", "line": 3, "type": "C", "killed": None},
+        ]
+        score = compute_mutation_score(mutants)
+        assert score["measured"] is True
+        assert score["overallScore"] == pytest.approx(50.0, abs=0.01)  # 1 of 2
+        assert score["mutantsGenerated"] == 3
 
 
 # ── run_cargo_tarpaulin (mocked) ──────────────────────────────────────────
