@@ -51,6 +51,50 @@ contract C {
 """
 
 
+# #1066: the success bool is captured but never read — the classic unchecked
+# low-level call that `any = counts as consumed` used to miss.
+ASSIGNED_UNCHECKED = """
+contract C {
+    event Paid(address to);
+    function pay(address to) external {
+        (bool ok, ) = to.call{value: 1 ether}("");
+        emit Paid(to);
+    }
+}
+"""
+
+# The success slot is explicitly discarded.
+DISCARDED_SLOT = """
+contract C {
+    function pay(address to) external {
+        (, bytes memory ret) = to.call("");
+        ret;
+    }
+}
+"""
+
+# The success bool is returned to the caller — not swallowed.
+RETURN_OK = """
+contract C {
+    function pay(address to) external returns (bool) {
+        (bool ok, ) = to.call("");
+        return ok;
+    }
+}
+"""
+
+# The success bool is checked with `if (!ok) revert`.
+IF_REVERT = """
+contract C {
+    error Failed();
+    function pay(address to) external {
+        (bool ok, ) = to.call("");
+        if (!ok) revert Failed();
+    }
+}
+"""
+
+
 def _shapes(src: str) -> set[str]:
     return {i.shape for i in find_lowlevel_issues([("C.sol", src)])}
 
@@ -61,6 +105,23 @@ def test_unchecked_call_flagged():
 
 def test_checked_call_quiet_for_unchecked():
     assert "unchecked-call" not in _shapes(CHECKED)
+
+
+def test_assigned_but_unread_success_flagged():
+    # #1066: (bool ok,) = t.call(...) with no downstream read of ok is unchecked.
+    assert "unchecked-call" in _shapes(ASSIGNED_UNCHECKED)
+
+
+def test_discarded_success_slot_flagged():
+    assert "unchecked-call" in _shapes(DISCARDED_SLOT)
+
+
+def test_returned_success_quiet():
+    assert "unchecked-call" not in _shapes(RETURN_OK)
+
+
+def test_if_revert_success_quiet():
+    assert "unchecked-call" not in _shapes(IF_REVERT)
 
 
 def test_arbitrary_call_flagged():

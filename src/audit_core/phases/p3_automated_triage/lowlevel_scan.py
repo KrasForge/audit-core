@@ -22,9 +22,13 @@ from dataclasses import dataclass
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 _LOWLEVEL_RE = re.compile(r"\.(?:call|delegatecall|staticcall|send)\s*[({]")
 _TARGET_CALL_RE = re.compile(r"\.(?:call|staticcall)\s*[({]")
-# The success return is captured or checked on this line.
-_CONSUMED_RE = re.compile(
-    r"\brequire\s*\(|\bassert\s*\(|\bif\b|\bbool\b|\breturn\b|=(?![=])")
+# The call's boolean result is consumed directly on this line (no assignment):
+# used inside a require / assert / if / return / while.
+_DIRECT_CHECK_RE = re.compile(
+    r"\brequire\s*\(|\bassert\s*\(|\bif\b|\breturn\b|\bwhile\b")
+# A plain assignment `=` (not ==, !=, <=, >=, +=, ...). The call's success bool is
+# captured into a variable that must then actually be read downstream. (#1066)
+_ASSIGN_EQ_RE = re.compile(r"(?<![=!<>+\-*/%&|^])=(?![=])")
 _LINE_COMMENT_RE = re.compile(r"//.*$")
 _IDENT_TAIL_RE = re.compile(r"(\w+)\s*$")
 
@@ -160,6 +164,61 @@ def _receiver(body: str, dot_pos: int) -> str:
     return m.group(1) if m else ""
 
 
+def _success_var(lhs: str) -> str:
+    """The success-bool variable named by an assignment LHS, or "" when the
+    success slot is discarded (an empty first tuple element)."""
+    lhs = lhs.strip()
+    if lhs.startswith("("):
+        rp = lhs.rfind(")")
+        first = (lhs[1:rp] if rp != -1 else lhs[1:]).split(",")[0].strip()
+        if not first:
+            return ""      # `(, bytes memory data) = …` — success ignored
+        m = _IDENT_TAIL_RE.search(first)
+        return m.group(1) if m else ""
+    m = _IDENT_TAIL_RE.search(lhs)
+    return m.group(1) if m else ""
+
+
+def _captured_success_var(line: str, call_pos: int) -> str | None:
+    """The success variable an assignment on this line captures the call into, ""
+    if the success slot is discarded, or None when the call is not assigned."""
+    eq = -1
+    for m in _ASSIGN_EQ_RE.finditer(line[:call_pos]):
+        eq = m.start()
+    if eq == -1:
+        return None
+    return _success_var(line[:eq])
+
+
+def _enclosing_block_end(text: str, pos: int) -> int:
+    """Index of the closing brace of the innermost block enclosing *pos* — the
+    scope in which a variable declared just before *pos* is still visible."""
+    depth, i = 0, pos - 1
+    while i >= 0:
+        c = text[i]
+        if c == "}":
+            depth += 1
+        elif c == "{":
+            if depth == 0:
+                return _match(text, i, "{", "}")
+            depth -= 1
+        i -= 1
+    return len(text) - 1
+
+
+def _checked_downstream(text: str, call_pos: int, var: str) -> bool:
+    """Whether *var* (the captured success bool) is read in a branch / boolean /
+    return anywhere in its declaring block after the call."""
+    after = _LINE_COMMENT_RE.sub(
+        "", text[call_pos:_enclosing_block_end(text, call_pos) + 1])
+    v = re.escape(var)
+    return re.search(
+        rf"\b(?:require|assert|revert|return|if|while)\b[^;{{}}]*\b{v}\b"
+        rf"|\b{v}\b\s*(?:&&|\|\||==|!=|\?)"
+        rf"|(?:&&|\|\||==|!=|!)\s*{v}\b",
+        after) is not None
+
+
 def find_lowlevel_issues(sources: list[tuple[str, str]]) -> list[LowLevelIssue]:
     """Flag unchecked low-level calls, calls to caller-controlled targets, and the
     two statically-detectable router / approval-exposure shapes (class 31)."""
@@ -169,14 +228,29 @@ def find_lowlevel_issues(sources: list[tuple[str, str]]) -> list[LowLevelIssue]:
         # combined with an arbitrary call, crafted calldata drains them (31.1/31.2).
         holds_approvals = bool(_APPROVAL_CUSTODY_RE.search(text))
 
-        # 1. Unchecked return (per line).
-        for i, raw in enumerate(text.splitlines(), 1):
-            line = _strip_comment(raw)
-            if _LOWLEVEL_RE.search(line) and not _CONSUMED_RE.search(line):
+        # 1. Unchecked return: a discarded success bool, OR one captured into a
+        #    variable that is never read downstream (the classic (bool ok,) = …
+        #    call with no require(ok) — #1066).
+        for lm in _LOWLEVEL_RE.finditer(text):
+            call_off = lm.start()
+            ls = text.rfind("\n", 0, call_off) + 1
+            comment = text.find("//", ls)
+            if comment != -1 and comment < call_off:
+                continue  # the call sits inside a line comment
+            le = text.find("\n", call_off)
+            line = _strip_comment(text[ls:(le if le != -1 else len(text))])
+            var = _captured_success_var(line, call_off - ls)
+            if var is None:
+                consumed = bool(_DIRECT_CHECK_RE.search(line))
+            else:
+                consumed = var != "" and _checked_downstream(text, call_off, var)
+            if not consumed:
                 issues.append(LowLevelIssue(
-                    "unchecked-call", path, i, line.strip()[:120],
-                    "low-level call success value is discarded; a failed call is "
-                    "silently ignored, capture and check the returned bool"))
+                    "unchecked-call", path, _line_of(text, call_off),
+                    line.strip()[:120],
+                    "low-level call success value is discarded (assigned but never "
+                    "checked, or ignored); a failed call is silently ignored, "
+                    "capture and check the returned bool"))
 
         # 2 & 3. Per-function: caller-controlled target, and permissionless sweep.
         for f in _functions(text):
