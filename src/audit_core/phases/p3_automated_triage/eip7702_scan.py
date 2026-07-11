@@ -38,14 +38,21 @@ _DELEGATION_RE = re.compile(
 
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 _INIT_NAMES = ("initialize", "init", "setup", "__init", "reinitialize")
-# Access control on an initialiser.
+# Access control on an initialiser. OZ `initializer` / `reinitializer` only block
+# a *second* init — they do not stop the first attacker call, so an
+# `initialize()` guarded solely by them is still front-runnable after a 7702
+# delegation. Require a real caller/signature check (msg.sender == / onlyOwner /
+# onlyRole). (#1025)
 _INIT_GUARD_RE = re.compile(
-    r"onlyOwner|onlyAdmin|initializer\b|reinitializer|require\s*\(\s*msg\.sender"
+    r"onlyOwner|onlyAdmin|require\s*\(\s*msg\.sender"
     r"|_checkOwner|onlyRole|_disableInitializers|msg\.sender\s*==")
-# Namespaced-storage markers that make a delegate re-delegation-safe.
+# Namespaced-storage markers that make a delegate re-delegation-safe. A bare
+# keccak256( is NOT one — role hashes and mapping keys compute keccaks without
+# namespacing storage — so require an ERC-7201-shaped marker. (#1069)
 _NAMESPACED_RE = re.compile(
-    r"erc7201|ERC-?7201|keccak256\s*\(|\.slot\s*:?=\s*[A-Za-z_]"
-    r"|StorageSlot|namespace|DiamondStorage|struct\s+\w*Storage\b")
+    r"erc7201|ERC-?7201|\.slot\s*:?=\s*[A-Za-z_]"
+    r"|StorageSlot|namespace|DiamondStorage|struct\s+\w*Storage\b"
+    r"|custom:storage-location")
 # Plain state-variable declarations (fixed low slots).
 _STATE_VAR_RE = re.compile(
     r"^\s*(?:mapping\s*\([^)]*\)|uint\d*|int\d*|address|bool|bytes\d*)\s+"

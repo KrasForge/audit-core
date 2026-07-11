@@ -68,9 +68,11 @@ _STATE_VAR_RE = re.compile(
     r"^\s*(?:mapping\s*\([^)]*\)|uint\d*|int\d*|address|bool|bytes\d*)\s+"
     r"(?:public|private|internal|external\s+)?\s*\w+\s*(?:=|;)",
     re.MULTILINE)
-# Namespaced-storage markers that make a module's storage collision-safe.
+# Namespaced-storage markers that make a module's storage collision-safe. A bare
+# keccak256( is NOT one — role hashes and mapping keys compute keccaks without
+# namespacing storage — so require an ERC-7201-shaped marker. (#1069)
 _NAMESPACED_RE = re.compile(
-    r"erc7201|ERC-?7201|keccak256\s*\(|\.slot\s*:?=|StorageSlot|namespace"
+    r"erc7201|ERC-?7201|\.slot\s*:?=|StorageSlot|namespace"
     r"|struct\s+\w*Storage\b|custom:storage-location")
 
 _INSTALL_PREFIXES = ("install",)
