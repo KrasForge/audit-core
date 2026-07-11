@@ -60,12 +60,37 @@ _DEFAULT_INVARIANT = {
 _SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2, "info": 3}
 
 
+def _word_starts(pattern: str) -> set[int]:
+    """Offsets where a camelCase / snake_case word begins.
+
+    Index 0, any uppercase letter, and any position right after a non-alnum
+    separator start a word.  A keyword only counts when it matches at one of
+    these — so "read" no longer matches inside "al[read]y", while a keyword may
+    still match a word prefix ("claim" → "Claimed") and concatenated keywords
+    like "onflashloan"/"lzreceive" still match from the pattern head. (#1105)
+    """
+    starts = {0}
+    for i in range(1, len(pattern)):
+        if pattern[i].isupper() or not pattern[i - 1].isalnum():
+            starts.add(i)
+    return starts
+
+
 def _classify(pattern: str) -> tuple[str, str, str]:
-    """Return (hazard, lifecyclePhase, severity) for an async pattern."""
+    """Return (hazard, lifecyclePhase, severity) for an async pattern.
+
+    Keywords match only at camelCase/snake_case word boundaries so a substring
+    buried mid-word ("already" → "read") no longer triggers a false hazard.
+    """
     low = pattern.lower()
+    starts = _word_starts(pattern)
     for keywords, hazard, phase, severity in _HAZARD_RULES:
-        if any(k in low for k in keywords):
-            return hazard, phase, severity
+        for k in keywords:
+            start = 0
+            while (idx := low.find(k, start)) != -1:
+                if idx in starts:
+                    return hazard, phase, severity
+                start = idx + 1
     return "ordering", "unknown", "medium"
 
 
