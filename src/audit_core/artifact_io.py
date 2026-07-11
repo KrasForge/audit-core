@@ -1,0 +1,272 @@
+"""Typed, schema-validated artefact I/O.
+
+Every audit-output artefact has (a) a dataclass in :mod:`audit_core.models` and
+(b) a golden instance under ``audit_core/json/``.  The type information already
+exists; historically nothing *enforced* it at read time, so consumers reached
+for ``dict.get("plausibleButWrongKey")`` and degraded silently to the default
+instead of raising when a producer never wrote the key.
+
+This module closes that gap.  Instead of raw ``.get()`` on a plain dict, a
+consumer does::
+
+    from audit_core.artifact_io import load_artifact
+    from audit_core.models import ScopeArtefact
+
+    scope = load_artifact(path, ScopeArtefact)          # lenient
+    scope = load_artifact(path, ScopeArtefact, strict=True)  # raise on drift
+
+``load_artifact`` deserialises the JSON *through the dataclass*, so field access
+is attribute access checked against the model.  In strict mode an unknown key
+(present in the artefact but absent from the model — a producer typo or shape
+drift) raises :class:`ArtifactSchemaError`.  :func:`schema_report` returns the
+same information as structured data (unknown *and* missing keys) so callers can
+log a warning instead of raising.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import typing
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, TypeVar
+
+T = TypeVar("T")
+
+
+class ArtifactSchemaError(ValueError):
+    """Raised when an artefact's shape drifts from its dataclass model."""
+
+
+@dataclass
+class SchemaReport:
+    """Structured diff between a JSON artefact and its dataclass model.
+
+    ``unknown_keys`` are dotted paths present in the artefact but not on the
+    model (drift / typos on the *producer* side).  ``missing_keys`` are model
+    fields absent from the artefact (a key the producer never wrote — the exact
+    shape that makes a consumer's ``.get(key, default)`` degrade silently).
+    """
+
+    model: str
+    unknown_keys: list[str] = field(default_factory=list)
+    missing_keys: list[str] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        """True when the artefact matches the model with no drift."""
+        return not self.unknown_keys and not self.missing_keys
+
+    def summary(self) -> str:
+        parts = []
+        if self.unknown_keys:
+            parts.append(f"unknown keys {sorted(self.unknown_keys)}")
+        if self.missing_keys:
+            parts.append(f"missing keys {sorted(self.missing_keys)}")
+        detail = "; ".join(parts) if parts else "no drift"
+        return f"{self.model}: {detail}"
+
+
+# ── type introspection ──────────────────────────────────────────────────────
+
+
+def _dataclass_arg(tp: Any) -> type | None:
+    """Return the dataclass element type of ``tp`` (``X`` or ``list[X]``).
+
+    Handles bare dataclasses, ``list[Dataclass]`` and ``Optional[Dataclass]``;
+    returns ``None`` for scalars, ``dict``, ``list[str]`` and the like.
+    """
+    if isinstance(tp, type) and dataclasses.is_dataclass(tp):
+        return tp
+    origin = typing.get_origin(tp)
+    args = typing.get_args(tp)
+    if origin is list:
+        if args and isinstance(args[0], type) and dataclasses.is_dataclass(args[0]):
+            return args[0]
+        return None
+    if origin is typing.Union:  # Optional[Dataclass] / X | None
+        for a in args:
+            if isinstance(a, type) and dataclasses.is_dataclass(a):
+                return a
+    return None
+
+
+def _is_list_of_dataclass(tp: Any) -> bool:
+    return typing.get_origin(tp) is list and _dataclass_arg(tp) is not None
+
+
+def _hints(cls: type) -> dict[str, Any]:
+    """Resolved type hints for a dataclass (tolerant of forward refs)."""
+    try:
+        return typing.get_type_hints(cls)
+    except Exception:  # pragma: no cover - defensive, unresolved forward ref
+        return {f.name: f.type for f in dataclasses.fields(cls)}
+
+
+# ── deserialisation ─────────────────────────────────────────────────────────
+
+
+def from_dict(model: type[T], data: dict[str, Any]) -> T:
+    """Build a dataclass instance of ``model`` from ``data`` (lenient).
+
+    Nested dataclasses and ``list[Dataclass]`` fields are recursively
+    constructed.  Unknown keys are ignored (use :func:`schema_report` or
+    ``strict=True`` on :func:`load_artifact` to surface them).  Missing keys
+    fall back to the field's default.
+    """
+    if not dataclasses.is_dataclass(model):
+        raise TypeError(f"{model!r} is not a dataclass")
+    if not isinstance(data, dict):
+        raise ArtifactSchemaError(
+            f"expected a JSON object for {model.__name__}, got {type(data).__name__}"
+        )
+
+    hints = _hints(model)
+    field_names = {f.name for f in dataclasses.fields(model)}
+    kwargs: dict[str, Any] = {}
+    for name in field_names:
+        if name not in data:
+            continue
+        value = data[name]
+        tp = hints.get(name)
+        inner = _dataclass_arg(tp) if tp is not None else None
+        if inner is None:
+            kwargs[name] = value
+        elif _is_list_of_dataclass(tp):
+            kwargs[name] = [
+                from_dict(inner, v) if isinstance(v, dict) else v
+                for v in (value or [])
+            ]
+        elif isinstance(value, dict):
+            kwargs[name] = from_dict(inner, value)
+        else:
+            kwargs[name] = value
+    return model(**kwargs)  # type: ignore[return-value]
+
+
+# ── schema diffing ──────────────────────────────────────────────────────────
+
+
+def _model_key_paths(cls: type, prefix: str = "", _seen: frozenset = frozenset()) -> set[str]:
+    """Dotted key paths reachable on a dataclass model."""
+    if not dataclasses.is_dataclass(cls) or cls in _seen:
+        return set()
+    seen = _seen | {cls}
+    hints = _hints(cls)
+    keys: set[str] = set()
+    for f in dataclasses.fields(cls):
+        full = f"{prefix}.{f.name}" if prefix else f.name
+        keys.add(full)
+        inner = _dataclass_arg(hints.get(f.name, f.type))
+        if inner is not None:
+            keys |= _model_key_paths(inner, full, seen)
+    return keys
+
+
+def _data_key_paths(data: Any, prefix: str = "") -> set[str]:
+    """Dotted key paths present in a decoded JSON value."""
+    keys: set[str] = set()
+    if isinstance(data, dict):
+        for k, v in data.items():
+            full = f"{prefix}.{k}" if prefix else k
+            keys.add(full)
+            keys |= _data_key_paths(v, full)
+    elif isinstance(data, list):
+        for item in data:
+            if isinstance(item, dict):
+                keys |= _data_key_paths(item, prefix)
+    return keys
+
+
+def _unknown_paths(data: Any, model: type, prefix: str = "") -> set[str]:
+    """Object keys in ``data`` that the ``model`` dataclass does not declare.
+
+    Descends only into fields the model types as a dataclass (or
+    ``list[Dataclass]``); the interior of a scalar or opaque ``dict`` field is
+    treated as free-form and never flagged as drift.
+    """
+    if not isinstance(data, dict):
+        return set()
+    hints = _hints(model)
+    field_types = {f.name: hints.get(f.name, f.type) for f in dataclasses.fields(model)}
+    unknown: set[str] = set()
+    for k, v in data.items():
+        full = f"{prefix}.{k}" if prefix else k
+        if k not in field_types:
+            unknown.add(full)
+            continue
+        tp = field_types[k]
+        inner = _dataclass_arg(tp)
+        if inner is None:
+            continue
+        if _is_list_of_dataclass(tp) and isinstance(v, list):
+            for item in v:
+                unknown |= _unknown_paths(item, inner, full)
+        elif isinstance(v, dict):
+            unknown |= _unknown_paths(v, inner, full)
+    return unknown
+
+
+def schema_report(data: dict[str, Any], model: type) -> SchemaReport:
+    """Diff a decoded JSON artefact against its dataclass ``model``.
+
+    ``unknown_keys`` are object keys the model does not declare (drift / typos);
+    the interiors of opaque ``dict`` fields (e.g. ``chains[].addresses``) are
+    free-form and never flagged.  ``missing_keys`` are model field paths absent
+    from the artefact — the "producer never wrote it" shape.
+    """
+    if not dataclasses.is_dataclass(model):
+        raise TypeError(f"{model!r} is not a dataclass")
+    unknown = sorted(_unknown_paths(data, model))
+    missing = sorted(_model_key_paths(model) - _data_key_paths(data))
+    return SchemaReport(model=model.__name__, unknown_keys=unknown, missing_keys=missing)
+
+
+# ── public I/O ──────────────────────────────────────────────────────────────
+
+
+def loads_artifact(text: str, model: type[T], *, strict: bool = False) -> T:
+    """Deserialise a JSON *string* into ``model`` (see :func:`load_artifact`)."""
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as e:
+        raise ArtifactSchemaError(f"invalid JSON for {model.__name__}: {e}") from e
+    if strict:
+        report = schema_report(data, model)
+        if report.unknown_keys:
+            raise ArtifactSchemaError(
+                f"{model.__name__} artefact has unknown keys: {report.unknown_keys}"
+            )
+    return from_dict(model, data)
+
+
+def load_artifact(path: str | Path, model: type[T], *, strict: bool = False) -> T:
+    """Load ``path`` as a JSON artefact and deserialise it into ``model``.
+
+    In ``strict`` mode an unknown key (drift from the model) raises
+    :class:`ArtifactSchemaError` instead of being silently dropped.  Callers
+    that prefer a warning over a hard failure should use :func:`schema_report`.
+    """
+    p = Path(path)
+    try:
+        text = p.read_text()
+    except FileNotFoundError as e:
+        raise ArtifactSchemaError(f"artefact not found: {p}") from e
+    return loads_artifact(text, model, strict=strict)
+
+
+def dump_artifact(obj: Any, path: str | Path | None = None) -> dict[str, Any]:
+    """Serialise a dataclass artefact ``obj`` to a JSON-ready dict.
+
+    When ``path`` is given the dict is also written there as pretty JSON.
+    Returns the dict either way so callers can serialise it themselves.
+    """
+    if not dataclasses.is_dataclass(obj) or isinstance(obj, type):
+        raise TypeError(f"dump_artifact expects a dataclass instance, got {obj!r}")
+    data = dataclasses.asdict(obj)
+    if path is not None:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(data, indent=2) + "\n")
+    return data
