@@ -387,6 +387,16 @@ def run_existing_test_suite(
         _log(f"framework {framework} detected but tool not on PATH")
         return ExistingSuiteResults(framework=framework)
 
+    # A non-zero exit with zero parsed tests means the build/test tool errored —
+    # a compile failure (or hardhat's "Compiled…" preamble breaking json.loads) —
+    # rather than a clean run. Without this, 0 tests = 0 failed reads as a passing
+    # baseline: a false all-clear into 5B/5C. A non-zero exit *with* parsed tests
+    # is just a normal failing run (captured in `failed`), so it stays "ok".
+    # `result` is bound here: reaching this point means one branch above ran. (#1123)
+    if result.returncode != 0 and results.totalTests == 0:
+        results.status = "compile-failed"
+        _log(f"suite tool exited {result.returncode} with no parsed tests → compile-failed")
+
     # Coverage report (doc 5A.1): zero-coverage entries feed 5B's gap agg.
     results.coverage = _collect_coverage(repo, framework, output_dir=output_dir)
     return results
