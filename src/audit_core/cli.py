@@ -4260,6 +4260,12 @@ def _cmd_review_workspace(args: argparse.Namespace) -> None:
     tri = _load_json(args.triage, p3 / "triage.json", None, "triage.json")
     act = _load_json(args.actors, p1 / "actors.json", None, "actors.json")
     cov = _load_json(args.coverage_analysis, p3 / "coverage-analysis.json", None, "coverage-analysis.json")
+    # Parity with the MCP: graph-analysis (cross-contract accounting),
+    # fingerprint (drives the Soroban review path) and the cross-chain code
+    # scan are consumed by run_semi_automated_review.
+    ga = _load_json(getattr(args, "graph_analysis", None), p1 / "graph-analysis.json", None, "graph-analysis.json")
+    fp = _load_json(getattr(args, "fingerprint", None), p1 / "fingerprint.json", None, "fingerprint.json")
+    cs = _load_json(getattr(args, "code_scan", None), p2 / "cross-chain-code-scan.json", None, "cross-chain-code-scan.json")
 
     result = run_semi_automated_review(
         repo,
@@ -4273,6 +4279,9 @@ def _cmd_review_workspace(args: argparse.Namespace) -> None:
         triage=tri,
         actors=act,
         coverage_analysis=cov,
+        graph_analysis=ga,
+        fingerprint=fp,
+        code_scan=cs,
         output_dir=p4,
         skip_tools=args.skip_tools,
     )
