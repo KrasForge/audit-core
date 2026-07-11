@@ -17,7 +17,7 @@ import json
 import re
 from pathlib import Path
 
-from audit_core.exploit_chaining import are_complementary
+from audit_core.exploit_chaining import are_complementary, rich_tokens
 from audit_core.models import (
     ChainDetection,
     ConditionAnnotation,
@@ -84,22 +84,19 @@ def suggest_severity(
 
 # ── 7B.2  Chain Detection ───────────────────────────────────────────────
 
-# The capability→impact pair table is shared with phase 6.7 via
-# ``audit_core.exploit_chaining.are_complementary`` so the two phases can never
-# disagree on what "chains". Chain detection here still uses this phase's own
-# (unfiltered) code-token extraction and severity math, which are calibrated and
-# tested independently.
+# Both the capability→impact pair table (``are_complementary``) AND the
+# code-token extraction (``rich_tokens``) are shared with phase 6.7 via
+# ``audit_core.exploit_chaining``, so the two phases can never disagree on what
+# "chains" — same fields, same STOPWORDS/numeric filter. The chained-severity
+# math below is this phase's own, calibrated and tested independently.
 
 
 def _extract_code_tokens(finding: dict) -> set[str]:
-    """Extract meaningful code reference tokens from a finding."""
-    tokens: set[str] = set()
-    for key in ("affectedCode", "affectedFunction", "rootCause"):
-        text = (finding.get(key) or "").lower()
-        for tok in re.split(r"[^a-zA-Z0-9_]+", text):
-            if len(tok) > 3:
-                tokens.add(tok)
-    return tokens
+    """Meaningful code-reference tokens — delegates to the shared
+    ``exploit_chaining.rich_tokens`` (len>3, non-stopword, non-numeric) so 7B
+    chain detection agrees with p6.7 instead of chaining on stopword overlap
+    like ``transfer``/``balance``."""
+    return rich_tokens(finding)
 
 
 # ── Chained-severity math ────────────────────────────────────────────────
@@ -169,8 +166,9 @@ def _is_permissionless_loss(finding: dict) -> bool:
     actor = (finding.get("requiredActor") or finding.get("actor") or "").lower()
     if any(kw in actor for kw in ("attacker", "anyone", "user", "permissionless")):
         return True
-    # Theft/insolvency with no privileged gate defaults to permissionless.
-    return access in ("", "permissionless")
+    # Require a real permissionless signal — an empty/unknown access level must
+    # NOT default to permissionless (that over-escalates every theft/insolvency).
+    return access == "permissionless"
 
 
 def compute_chain_severity(
@@ -301,14 +299,19 @@ def detect_chains(
         if chained_with:
             # Build finding dicts carrying the suggested severity, then run the
             # chained-severity math to get the combined severity + rationale.
+            # accessLevel is computed in 7A prep, not on the validated finding,
+            # so join it from prep_map — otherwise every theft/insolvency looks
+            # permissionless and two Mediums escalate to Critical.
             base_dict = {
                 **finding_map.get(cf.findingId, {}),
+                "accessLevel": prep_map.get(cf.findingId, {}).get("accessLevel", ""),
                 "id": cf.findingId,
                 "severity": cf.severitySuggestion,
             }
             chained_dicts = [
                 {
                     **finding_map.get(cid, {}),
+                    "accessLevel": prep_map.get(cid, {}).get("accessLevel", ""),
                     "id": cid,
                     "severity": cf_sev_map.get(cid, "Medium"),
                 }
