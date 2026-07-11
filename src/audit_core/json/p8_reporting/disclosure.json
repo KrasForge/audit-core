@@ -16,11 +16,18 @@
       "findingId": "",
       "severity": "",
       "embargoDays": 0,
-      "publicOn": ""
+      "publicOn": "",
+      "track": "coordinated | embargoed | private-live",
+      "safeHarbor": ""
     }
   ],
   "maxEmbargoDays": 0,
   "readyForPublic": false,
   "gateRationale": "",
-  "notes": ""
+  "notes": "",
+  "safeHarbor": {
+    "exists": false,
+    "reference": "",
+    "scopeMatchesEngagement": false
+  }
 }

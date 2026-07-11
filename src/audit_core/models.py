@@ -3332,6 +3332,8 @@ class FindingEmbargo:
     severity: str = ""
     embargoDays: int = 0
     publicOn: str = ""       # ISO date if a report date was supplied
+    track: str = ""          # per-finding disclosure track: coordinated | embargoed | private-live (doc 8.6 §6.4)
+    safeHarbor: str = ""     # safe-harbor reference cited for private-live findings (doc 8.6 §6.4)
 
 
 @dataclass
@@ -3345,6 +3347,7 @@ class DisclosurePlan:
     readyForPublic: bool = False
     gateRationale: str = ""
     notes: str = ""
+    safeHarbor: SafeHarborTerms = field(default_factory=SafeHarborTerms)  # engagement safe-harbor terms surfaced per doc 8.6 §6.4
 
     def to_dict(self) -> dict:
         return asdict(self)

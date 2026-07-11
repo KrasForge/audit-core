@@ -7,8 +7,11 @@ public-release **gate** that stays closed until the embargo elapses.
 
 The plan is derived from `triaged-findings.json` (findings + severities) and the
 engagement's `engagement-terms.json` disclosure clause (policy, embargo days,
-publication rights, security contact). Dates are supplied as inputs (report
-date, "today") rather than read from the wall clock, so the pass is
+publication rights, security contact) plus its `safeHarbor` clause (§6.4). Each
+finding is assigned a disclosure **track** (coordinated / embargoed /
+private-live) — deployed / live-funds targets default to private-first
+(private-live) and cite the safe-harbor reference. Dates are supplied as inputs
+(report date, "today") rather than read from the wall clock, so the pass is
 deterministic and testable.
 """
 
@@ -20,6 +23,7 @@ from audit_core.models import (
     DisclosurePlan,
     DisclosureTimelineEntry,
     FindingEmbargo,
+    SafeHarborTerms,
 )
 
 PHASE = "disclosure"
@@ -51,6 +55,46 @@ def _parse_date(value: str) -> date | None:
         return date.fromisoformat(value.strip()) if value else None
     except (ValueError, AttributeError):
         return None
+
+
+# Per-finding disclosure tracks (doc 8.6 §6.4). "private-live" is the
+# private-first posture for a finding exploitable on a deployed / value-holding
+# target; "embargoed" is a coordinated hold with an agreed window; "coordinated"
+# is the default responsible-disclosure track (incl. platform channels).
+_TRACK_PRIVATE_LIVE = "private-live"
+_TRACK_EMBARGOED = "embargoed"
+_TRACK_COORDINATED = "coordinated"
+
+# Truthy status labels that mark a finding as sitting on deployed / live code.
+_DEPLOYED_STATUSES = {"deployed", "live", "production", "mainnet"}
+
+
+def _is_deployed(f: dict) -> bool:
+    """True when *f* is against a deployed / live target (doc 8.6 §6.4).
+
+    A finding on already-deployed, value-holding code is the highest-stakes,
+    private-first case. We accept an explicit boolean flag
+    (``deployed`` / ``onDeployedTarget`` / ``live``) or a deployed-ish
+    ``status`` string, since report.json findings carry that signal.
+    """
+    for key in ("deployed", "onDeployedTarget", "live"):
+        if bool(f.get(key)):
+            return True
+    return str(f.get("status", "")).strip().lower() in _DEPLOYED_STATUSES
+
+
+def _finding_track(f: dict, policy: str, terms_embargo: int) -> str:
+    """Choose the per-finding disclosure track (doc 8.6 §6.4).
+
+    Deployed / live targets default to private-live (private-first) regardless
+    of the engagement policy; otherwise an explicit embargo (policy or window)
+    yields the embargoed track, and everything else is coordinated.
+    """
+    if _is_deployed(f):
+        return _TRACK_PRIVATE_LIVE
+    if policy == _TRACK_EMBARGOED or terms_embargo > 0:
+        return _TRACK_EMBARGOED
+    return _TRACK_COORDINATED
 
 
 def _embargo_days(sev: str, terms_embargo: int) -> int:
@@ -90,6 +134,17 @@ def run_disclosure_embargo(
     security_contact = (terms.get("securityContact") or "").strip()
     pub_rights = (terms.get("publicationRights") or "").strip()
 
+    # Surface the engagement's safe-harbor terms (doc 8.6 §6.4). Whitehat action
+    # on a live contract should sit inside a defined safe harbor; the reference
+    # is cited on each private-live finding below.
+    sh = (engagement_terms or {}).get("safeHarbor") or {}
+    sh_reference = (sh.get("reference") or "").strip()
+    safe_harbor = SafeHarborTerms(
+        exists=bool(sh.get("exists")),
+        reference=sh_reference,
+        scopeMatchesEngagement=bool(sh.get("scopeMatchesEngagement")),
+    )
+
     rd = _parse_date(report_date)
 
     embargoes: list[FindingEmbargo] = []
@@ -101,9 +156,14 @@ def run_disclosure_embargo(
         days = 0 if policy == "immediate" else _embargo_days(sev, terms_embargo)
         max_embargo = max(max_embargo, days)
         public_on = (rd + timedelta(days=days)).isoformat() if rd else ""
+        track = _finding_track(f, policy, terms_embargo)
+        # Cite the safe-harbor reference only where it bites: private-live
+        # (deployed / live-funds) findings under §6.4.
+        finding_sh = sh_reference if track == _TRACK_PRIVATE_LIVE else ""
         embargoes.append(FindingEmbargo(
             findingId=str(f.get("id", "")), severity=sev,
             embargoDays=days, publicOn=public_on,
+            track=track, safeHarbor=finding_sh,
         ))
     embargoes.sort(key=lambda e: (-_SEV_RANK.get(e.severity, 2), e.findingId))
 
@@ -173,5 +233,12 @@ def run_disclosure_embargo(
         readyForPublic=ready,
         gateRationale=rationale,
         notes=notes,
+        safeHarbor=safe_harbor,
     )
+    # NOTE (#1207): each FindingEmbargo above now carries the per-finding
+    # disclosure primitives doc 8.6 mandates — chosen track, embargo window,
+    # public-on date, and (for private-live) the safe-harbor reference. Merging
+    # these into report.json.findings[].disclosure is a separate report-assembly
+    # step; do it where report.json is written and coordinate with the 8C
+    # overwrite fix (#1195) so the block is not clobbered.
     return plan.to_dict()

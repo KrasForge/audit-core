@@ -172,6 +172,40 @@ def test_public_release_not_before_fix_deployed():
     assert tl["public-release"] == 30
 
 
+def test_safe_harbor_terms_surfaced():
+    # #1207: the engagement's safeHarbor clause must be surfaced (not just the
+    # disclosure clause), so private-first live-funds handling can cite it.
+    terms = {
+        "disclosure": {"policy": "coordinated"},
+        "safeHarbor": {"exists": True, "reference": "SEAL Whitehat Safe Harbor",
+                       "scopeMatchesEngagement": True},
+    }
+    res = run_disclosure_embargo(_TRIAGED, terms)
+    assert res["safeHarbor"]["exists"] is True
+    assert res["safeHarbor"]["reference"] == "SEAL Whitehat Safe Harbor"
+    assert res["safeHarbor"]["scopeMatchesEngagement"] is True
+
+
+def test_per_finding_track_assigned():
+    # #1207: every finding gets a disclosure track; a deployed / live target
+    # defaults to private-live (private-first, doc 8.6 §6.4) and cites the
+    # safe-harbor reference, while non-deployed findings stay coordinated.
+    triaged = {"findings": [
+        {"id": "C-01", "severity": "Critical", "deployed": True},
+        {"id": "L-01", "severity": "Low"},
+    ]}
+    terms = {"safeHarbor": {"exists": True, "reference": "SEAL Whitehat Safe Harbor"}}
+    res = run_disclosure_embargo(triaged, terms)
+    by_id = {e["findingId"]: e for e in res["embargoes"]}
+    # A track is set on every finding.
+    assert all(e["track"] for e in res["embargoes"])
+    # Deployed/live → private-live, citing safe harbor; non-deployed → coordinated.
+    assert by_id["C-01"]["track"] == "private-live"
+    assert by_id["C-01"]["safeHarbor"] == "SEAL Whitehat Safe Harbor"
+    assert by_id["L-01"]["track"] == "coordinated"
+    assert by_id["L-01"]["safeHarbor"] == ""
+
+
 def test_publication_rights_enum_mapped_to_party():
     # #1212: publicationRights (auditor|client|mutual) is an enum, not a party.
     terms = {"disclosure": {"publicationRights": "mutual",
