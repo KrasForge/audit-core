@@ -206,7 +206,7 @@ class TestAssignSeverity:
             SAMPLE_VALIDATED_FINDINGS,
         )
         h01 = triaged[0]
-        assert h01.severity == "Critical"
+        assert h01.severity == "critical"
 
     def test_calibration_overrides_prep(self):
         """H-02: prep says High, calibration says Medium → Medium wins."""
@@ -215,7 +215,7 @@ class TestAssignSeverity:
             SAMPLE_VALIDATED_FINDINGS,
         )
         h02 = triaged[1]
-        assert h02.severity == "Medium"
+        assert h02.severity == "medium"
 
     def test_falls_back_to_rubric_when_no_calibration(self):
         cal = {"findings": []}
@@ -224,7 +224,7 @@ class TestAssignSeverity:
         )
         # H-01: no calibration → rubric suggestedSeverity = Critical
         h01 = triaged[0]
-        assert h01.severity == "Critical"
+        assert h01.severity == "critical"
 
     def test_falls_back_to_typical_when_no_rubric(self):
         prep = {"findings": [
@@ -234,14 +234,14 @@ class TestAssignSeverity:
         cal = {"findings": []}
         vf = {"findings": [{"id": "X-01", "title": "Test"}]}
         triaged = assign_severity(prep, cal, vf)
-        assert triaged[0].severity == "Low"
+        assert triaged[0].severity == "low"
 
     def test_default_severity_medium(self):
         prep = {"findings": [{"findingId": "X-01"}]}
         cal = {"findings": []}
         vf = {"findings": [{"id": "X-01", "title": "Test"}]}
         triaged = assign_severity(prep, cal, vf)
-        assert triaged[0].severity == "Medium"
+        assert triaged[0].severity == "medium"
 
     def test_candidate_only_finding_included(self):
         # #1186: a candidate promoted for investigation but not merged into
@@ -263,6 +263,30 @@ class TestAssignSeverity:
         }
         triaged = assign_severity({"findings": []}, {"findings": []}, vf)
         assert [t.id for t in triaged] == ["F-1"]
+
+    def test_severity_persisted_lowercase(self):
+        # #1191: Title-case input is normalised to lowercase on write.
+        prep = {"findings": [{"findingId": "X", "typicalSeverity": "High",
+                              "accessLevel": "permissionless", "scope": ""}]}
+        vf = {"findings": [{"id": "X", "title": "t"}]}
+        triaged = assign_severity(prep, {"findings": []}, vf)
+        assert triaged[0].severity == "high"
+
+    def test_impact_category_enum_from_prose(self):
+        # #1192: 7A's human-readable prose maps to the canonical enum.
+        prep = {"findings": [{"findingId": "X",
+                              "impactCategory": "User fund theft (permissionless)",
+                              "accessLevel": "permissionless", "scope": ""}]}
+        vf = {"findings": [{"id": "X", "title": "t"}]}  # no classification
+        triaged = assign_severity(prep, {"findings": []}, vf)
+        assert triaged[0].impactCategory == "theft"
+
+    def test_impact_category_prefers_classification_enum(self):
+        prep = {"findings": [{"findingId": "X", "impactCategory": "some prose"}]}
+        vf = {"findings": [{"id": "X", "title": "t",
+                            "classification": "oracle-abuse"}]}
+        triaged = assign_severity(prep, {"findings": []}, vf)
+        assert triaged[0].impactCategory == "oracle-abuse"
 
     def test_confidence_from_prep(self):
         triaged = assign_severity(
@@ -473,7 +497,7 @@ class TestResolveChains:
             },
         }]}
         resolve_chains(triaged, cal)
-        assert triaged[0].severity == "High"
+        assert triaged[0].severity == "high"
         assert triaged[0].chainedWith == ["H-01"]
 
     def test_no_escalation_when_already_higher(self):
@@ -496,6 +520,8 @@ class TestResolveChains:
             "chainDetection": {"isChained": False},
         }]}
         resolve_chains(triaged, cal)
+        # Non-chained findings are passed through untouched (assign_severity is
+        # the lowercase-normalisation boundary, not resolve_chains).
         assert triaged[0].severity == "Medium"
         assert triaged[0].chainedWith == []
 
@@ -536,7 +562,7 @@ class TestApplyPlatformOverrides:
             TriagedFinding(id="H-02", severity="High"),  # different from rubric Medium
         ]
         apply_platform_overrides(triaged, SAMPLE_SEVERITY_PREP, SAMPLE_SCOPE)
-        assert "rubric suggests Medium" in triaged[1].platformNotes
+        assert "rubric suggests medium" in triaged[1].platformNotes
 
     def test_no_difference_no_rubric_note(self):
         triaged = [TriagedFinding(id="H-01", severity="Critical")]
@@ -703,7 +729,7 @@ class TestRunManualSeverityJudgment:
         )
         h01 = result.findings[0]
         assert h01.id == "H-01"
-        assert h01.severity == "Critical"
+        assert h01.severity == "critical"
 
     def test_h02_design_issue(self, tmp_path: Path):
         result = run_manual_severity_judgment(
@@ -731,7 +757,7 @@ class TestRunManualSeverityJudgment:
         assert m01.id == "M-01"
         assert m01.chainedWith == ["H-01"]
         # Medium → chained severity High
-        assert m01.severity == "High"
+        assert m01.severity == "high"
 
     def test_assumption_contradiction(self, tmp_path: Path):
         result = run_manual_severity_judgment(

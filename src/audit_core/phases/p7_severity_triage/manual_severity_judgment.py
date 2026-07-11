@@ -39,6 +39,35 @@ _SEVERITY_RANK: dict[str, int] = {
 _TRUSTED_RE = re.compile(r"\btrusted\b", re.IGNORECASE)
 _UNTRUSTED_RE = re.compile(r"\buntrusted\b", re.IGNORECASE)
 
+# Canonical impact-category taxonomy (the 7.5 schema / platform-leaf enum).
+_IMPACT_ENUMS = (
+    "theft", "insolvency", "permanent-freeze", "temporary-freeze",
+    "dilution", "unfair-redemption", "governance-capture", "replay",
+    "oracle-abuse", "dos", "misconfiguration", "trust-violation",
+    "information-leak",
+)
+
+
+def _norm_sev(sev: str) -> str:
+    """Normalise a severity label to the canonical lowercase form."""
+    return (sev or "").strip().lower()
+
+
+def _impact_enum(classification: str, prose: str) -> str:
+    """Canonical impact-category enum.
+
+    Prefers the classification enum; otherwise extracts a known enum token from
+    7A's human-readable prose ("User fund theft (permissionless)" → "theft").
+    """
+    cls = (classification or "").strip().lower()
+    if cls in _IMPACT_ENUMS:
+        return cls
+    low = (prose or "").lower()
+    for e in _IMPACT_ENUMS:
+        if e in low or e.replace("-", " ") in low:
+            return e
+    return cls
+
 
 def _log(msg: str) -> None:
     log(PHASE, msg)
@@ -88,8 +117,10 @@ def assign_severity(
         prep = prep_map.get(fid, {})
         cal = cal_map.get(fid, {})
 
-        # Severity: prefer calibration suggestion, fall back to prep typical
-        severity = (
+        # Severity: prefer calibration suggestion, fall back to prep typical.
+        # Persist lowercase — the 7.5 schema, platform leaves and _SEVERITY_RANK
+        # are all lowercase, so a Title-case "Medium" silently fails consumers.
+        severity = _norm_sev(
             cal.get("severitySuggestion", "")
             or (prep.get("platformRubric") or {}).get("suggestedSeverity", "")
             or prep.get("typicalSeverity", "")
@@ -103,8 +134,11 @@ def assign_severity(
         # Access from prep
         access = prep.get("accessLevel", "") or "permissionless"
 
-        # Impact category from prep
-        impact_cat = prep.get("impactCategory", "") or vf.get("classification", "")
+        # Impact category — canonical enum, not 7A's human-readable prose.
+        impact_cat = _impact_enum(
+            vf.get("classification", "") or vf.get("suggestedClassification", ""),
+            prep.get("impactCategory", ""),
+        )
 
         # Scope from prep
         scope = prep.get("scope", "")
@@ -242,7 +276,7 @@ def resolve_chains(
             current_rank = _SEVERITY_RANK.get(tf.severity.lower(), 2)
             chained_rank = _SEVERITY_RANK.get(chained_sev.lower(), 2)
             if chained_rank > current_rank:
-                tf.severity = chained_sev
+                tf.severity = _norm_sev(chained_sev)
 
     _log(f"chain resolution: {chained_count} chained findings")
 
@@ -290,12 +324,12 @@ def apply_platform_overrides(
         elif platform:
             tf.platformNotes = rubric_notes or f"Platform: {platform}"
 
-        rubric_sev = rubric.get("suggestedSeverity", "")
-        if rubric_sev and rubric_sev != tf.severity:
+        rubric_sev = _norm_sev(rubric.get("suggestedSeverity", ""))
+        if rubric_sev and rubric_sev != _norm_sev(tf.severity):
             # Record but don't auto-override — auditor should review
             tf.platformNotes = (
                 (tf.platformNotes + "; " if tf.platformNotes else "")
-                + f"rubric suggests {rubric_sev} (current: {tf.severity})"
+                + f"rubric suggests {rubric_sev} (current: {_norm_sev(tf.severity)})"
             )
             overridden += 1
 
