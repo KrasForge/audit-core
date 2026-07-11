@@ -779,8 +779,43 @@ def _and(goal: str, children: list[AttackTreeNode], **kw: object) -> AttackTreeN
 
 _PROTOCOL_TEMPLATES: dict[str, tuple[str, AttackTreeNode]] = {}
 
+# Feasibility levels ordered from least- to most-feasible. Used to roll up
+# aggregate feasibility for AND/OR sub-goals. "" / unknown values are ignored.
+_FEASIBILITY_ORDER: tuple[str, ...] = ("low", "medium", "high")
+_FEASIBILITY_RANK: dict[str, int] = {v: i for i, v in enumerate(_FEASIBILITY_ORDER)}
+
+
+def _rollup_feasibility(node: AttackTreeNode) -> str:
+    """Propagate aggregate feasibility bottom-up through AND/OR sub-goals.
+
+    A leaf's feasibility is its own authored value. For an internal goal the
+    aggregate is derived from its children (rolled up first, depth-first):
+
+    * ``AND`` — the whole path is only as feasible as its *least*-feasible link,
+      so we take the minimum child feasibility.
+    * ``OR`` — the goal is reachable via its *most*-feasible branch, so we take
+      the maximum child feasibility.
+
+    Children with empty/unknown feasibility are ignored. If a node has no
+    children with a known feasibility, its own feasibility is left unchanged
+    (typically ``""``). Returns the node's resulting feasibility.
+    """
+    if not node.children:
+        return node.feasibility
+
+    ranks = [
+        _FEASIBILITY_RANK[f]
+        for f in (_rollup_feasibility(child) for child in node.children)
+        if f in _FEASIBILITY_RANK
+    ]
+    if ranks:
+        agg = min(ranks) if node.type == "AND" else max(ranks)
+        node.feasibility = _FEASIBILITY_ORDER[agg]
+    return node.feasibility
+
 
 def _register(proto_type: str, tree_id: str, root: AttackTreeNode) -> None:
+    _rollup_feasibility(root)
     _PROTOCOL_TEMPLATES[tree_id] = (proto_type, root)
 
 
@@ -1067,10 +1102,12 @@ def _build_boundary_tree(trust_boundaries: list[dict]) -> AttackTree | None:
         ))
     if not unmatched:
         return None
+    root = _or("Exploit trust boundary violations", unmatched)
+    _rollup_feasibility(root)
     return AttackTree(
         id="boundary-derived",
         protocolType="cross-cutting",
-        root=_or("Exploit trust boundary violations", unmatched),
+        root=root,
     )
 
 
