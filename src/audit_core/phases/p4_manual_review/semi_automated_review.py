@@ -524,6 +524,44 @@ def detect_mev_surfaces(
 # ── 4B.4  Coverage-Gap Aggregation ──────────────────────────────────────
 
 
+def _findings_cover_cluster(cluster_name: str, findings: list) -> bool:
+    """Return ``True`` when a confirmed/suspicious *finding* covers the cluster.
+
+    A cluster counts as *tested* when any finding references it: explicitly via
+    a confirmed lead's ``matchesRiskCluster``, by naming the cluster in its
+    ``reason``/``detector`` text, or by carrying a DASP ``category`` whose
+    keyword also appears in the cluster name (the category-keyword convention
+    used elsewhere in this module). Used by the raw-triage fallback of
+    :func:`aggregate_coverage_gaps` so only genuinely uncovered clusters land
+    in ``untestedRiskClusters`` (#1103).
+    """
+    cn = cluster_name.strip().lower()
+    if not cn:
+        return False
+    cluster_cats = {k for k in _CATEGORY_TO_OBJECTIVES if k and k in cn}
+    for finding in findings:
+        if not isinstance(finding, dict):
+            continue
+        # 1. Explicit cross-reference carried by confirmed leads.
+        matched = str(finding.get("matchesRiskCluster", "") or "").strip().lower()
+        if matched and matched == cn:
+            return True
+        category = str(finding.get("category", "") or "").lower()
+        text = " ".join([
+            category,
+            str(finding.get("reason", "") or ""),
+            str(finding.get("detector", "") or ""),
+        ]).lower()
+        # 2. Cluster named in the finding text.
+        if cn in text:
+            return True
+        # 3. Shared DASP category keyword (connects category-tagged findings —
+        #    e.g. suspicious items — to same-topic clusters).
+        if cluster_cats and any(cat_key in category for cat_key in cluster_cats):
+            return True
+    return False
+
+
 def aggregate_coverage_gaps(
     triage: dict | None = None,
     threat_model: dict | None = None,
@@ -583,10 +621,17 @@ def aggregate_coverage_gaps(
                     label = f"{label} [{cat}]"
                 gaps.unresolvedSuspicious.append(label)
 
-        # Risk clusters with no matching findings
+        # Risk clusters with no matching confirmed/suspicious finding. Before
+        # #1103 every threat-model cluster was dumped here unconditionally,
+        # contradicting the "clusters with no findings" contract and — because
+        # the CLI never threads synthesis — over-reporting on every run.
+        findings = list((triage or {}).get("confirmedLeads", [])) + list(
+            (triage or {}).get("suspicious", [])
+        )
         for cluster in (threat_model or {}).get("riskClusters", []):
             name = cluster.get("name", str(cluster)) if isinstance(cluster, dict) else str(cluster)
-            gaps.untestedRiskClusters.append(name)
+            if not _findings_cover_cluster(name, findings):
+                gaps.untestedRiskClusters.append(name)
 
     # Zero-coverage functions from Phase 3.3
     for fn in (coverage_analysis or {}).get("zeroCoverageFunctions", []):
