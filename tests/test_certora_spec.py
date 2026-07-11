@@ -141,6 +141,34 @@ class TestGenerateSpec:
         assert "function asset() external returns (address) envfree" in spec
 
 
+# ── expression rewrite (#1138) ─────────────────────────────────────────
+
+
+class TestCvlExpressionRewrite:
+    def test_router_balance_binds_to_native_currentcontract(self):
+        # #1138: `address(target).balance` survived the `target.` strip (the
+        # `target` is followed by `)`, not `.`), leaving `target` undefined and
+        # the CVL invariant ill-typed. It must resolve to CVL's native-balance
+        # idiom over the defined `currentContract` symbol.
+        out = cs._cvl_expression("address(target).balance == 0")
+        assert out == "nativeBalances[currentContract] == 0"
+        assert "target" not in out
+
+    def test_address_this_holder_binds_to_currentcontract(self):
+        # #1138: an `address(this)` holder in a seeded balance invariant has no
+        # meaning in CVL; it must bind to `currentContract`, the verified
+        # contract, while the `target.` getter handles are still stripped bare.
+        out = cs._cvl_expression(
+            "target.balanceOf(address(this)) <= target.totalSupply()")
+        assert out == "balanceOf(currentContract) <= totalSupply()"
+        assert "target" not in out and "address(this)" not in out
+
+    def test_plain_handle_strip_is_unchanged(self):
+        # The common case is untouched: a bare `target.` handle is still stripped.
+        assert cs._cvl_expression("target.totalAssets() >= 0") == \
+            "totalAssets() >= 0"
+
+
 # ── conf generation ────────────────────────────────────────────────────
 
 

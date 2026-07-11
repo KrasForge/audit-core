@@ -100,6 +100,28 @@ class TestGenerateAnnotations:
         assert "balances" in names
 
 
+# ── expression rewrite (#1138) ─────────────────────────────────────────
+
+
+class TestScribbleExpressionRewrite:
+    def test_router_balance_binds_to_address_this(self):
+        # #1138: `address(target).balance` survived the `target.` strip (the
+        # `target` is followed by `)`, not `.`), so `target` was undefined inside
+        # the armed contract and `scribble --arm` failed to compile. It must
+        # resolve to the contract's own address, `address(this)`.
+        out = si._scribble_expression("address(target).balance == 0")
+        assert out == "address(this).balance == 0"
+        assert "target" not in out
+
+    def test_existing_address_this_left_valid_and_handle_stripped(self):
+        # An existing `address(this)` is already valid in-contract and is left
+        # untouched; the `target.` getter handles are still stripped bare.
+        out = si._scribble_expression(
+            "target.balanceOf(address(this)) <= target.totalSupply()")
+        assert out == "balanceOf(address(this)) <= totalSupply()"
+        assert "target" not in out
+
+
 # ── source rendering ───────────────────────────────────────────────────
 
 
