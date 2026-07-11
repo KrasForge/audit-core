@@ -374,6 +374,47 @@ def test_governance_protocol_and_token_from_correct_artifacts():
     assert report.governanceToken == "GovToken"
 
 
+SCOPE_TIMELOCKED_GOV = {
+    "target": {"tvl": "$10M"},
+    "actors": [
+        {
+            "name": "GovTimelock",
+            "trustLevel": "governance",
+            "timelocked": True,
+            "timelockDelay": "48 hours",
+        }
+    ],
+}
+
+SCOPE_INSTANT_GOV = {
+    "target": {"tvl": "$10M"},
+    "actors": [
+        {"name": "GovToken", "trustLevel": "governance", "timelocked": False}
+    ],
+}
+
+
+def test_governance_timelock_blocks_flash_capture():
+    # #1170: a timelocked governance action cannot be captured in a single block,
+    # so GOV-001 must NOT be modeled as flash-loan-feasible and its feasibility is
+    # "infeasible"; the delay is parsed from the actor's timelockDelay into
+    # timelockSeconds. An otherwise-identical non-timelocked action still is.
+    timelocked = analyze_governance_attack_cost(
+        VALUE_FLOW_MEV, FINGERPRINT_LENDING, THREAT_MODEL_GOV, SCOPE_TIMELOCKED_GOV)
+    instant = analyze_governance_attack_cost(
+        VALUE_FLOW_MEV, FINGERPRINT_LENDING, THREAT_MODEL_GOV, SCOPE_INSTANT_GOV)
+
+    tl_gov001 = next(v for v in timelocked.vectors if v.vectorId == "GOV-001")
+    assert tl_gov001.flashLoanFeasible is False
+    assert tl_gov001.feasibility == "infeasible"
+    assert timelocked.timelockSeconds == 172800  # 48h parsed from timelockDelay
+
+    inst_gov001 = next(v for v in instant.vectors if v.vectorId == "GOV-001")
+    assert inst_gov001.flashLoanFeasible is True
+    assert inst_gov001.feasibility == "feasible"
+    assert instant.timelockSeconds == 0
+
+
 # ── analyze_mev_extraction ────────────────────────────────────────────────────
 
 def test_mev_type():
