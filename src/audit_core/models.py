@@ -2187,6 +2187,11 @@ class ExistingSuiteResults:
     coverage: dict = field(default_factory=dict)
     failedTests: list[str] = field(default_factory=list)
     gasReport: dict = field(default_factory=dict)
+    # Run health, distinct from the pass/fail outcome. "ok" = the suite executed
+    # and produced parseable results (even if some tests failed — those live in
+    # ``failed``); "compile-failed" = the build/test tool errored and yielded no
+    # results, so 0 failed must NOT be read as a clean baseline. (#1123)
+    status: str = "ok"
 
 
 @dataclass

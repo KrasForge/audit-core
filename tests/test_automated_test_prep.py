@@ -384,6 +384,42 @@ class TestRunExistingTestSuite:
         assert r.framework == "foundry"
         assert r.totalTests == 4
 
+    @patch("audit_core.phases.p5_dynamic_analysis.automated_test_prep.which")
+    @patch("audit_core.phases.p5_dynamic_analysis.automated_test_prep.run")
+    def test_compile_failure_is_distinct_from_clean(
+        self, mock_run, mock_which, tmp_path
+    ):
+        # #1123: a build/compile failure exits non-zero and parses to zero tests.
+        # That must surface as status="compile-failed" — NOT a clean 0-failed
+        # baseline, which would be a false all-clear into 5B/5C. (soroban/cargo
+        # path: a single run() call, no coverage subprocess.)
+        (tmp_path / "Cargo.toml").write_text('[dependencies]\nsoroban-sdk = "20"\n')
+        mock_which.return_value = True
+        mock_run.return_value = _completed(
+            stderr="error[E0433]: failed to resolve\n"
+                   "error: could not compile `vault` due to previous error",
+            rc=101,
+        )
+        r = run_existing_test_suite(tmp_path, {})
+        assert r.totalTests == 0
+        assert r.failed == 0                    # 0 failed …
+        assert r.status == "compile-failed"     # … but NOT read as clean
+
+    @patch("audit_core.phases.p5_dynamic_analysis.automated_test_prep.which")
+    @patch("audit_core.phases.p5_dynamic_analysis.automated_test_prep.run")
+    def test_zero_returncode_is_clean(self, mock_run, mock_which, tmp_path):
+        # A zero exit with parsed results is a clean baseline (status "ok"),
+        # not the compile-failed sentinel.
+        (tmp_path / "Cargo.toml").write_text('[dependencies]\nsoroban-sdk = "20"\n')
+        mock_which.return_value = True
+        mock_run.return_value = _completed(
+            stdout="test tests::t_ok ... ok\ntest result: ok. 1 passed; 0 failed",
+            rc=0,
+        )
+        r = run_existing_test_suite(tmp_path, {})
+        assert r.totalTests == 1
+        assert r.status == "ok"
+
 
 # ── coverage collection (5A.1 → 5B coverage-gap feed) ────────────────────
 
