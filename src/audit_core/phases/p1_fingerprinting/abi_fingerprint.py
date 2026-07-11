@@ -127,9 +127,10 @@ def abi_to_entries(abi: list[dict], source: str) -> list[AbiEntry]:
             param_types = ",".join(inp.get("type", "") for inp in item.get("inputs", []))
             canonical = f"{name}({param_types})"
             if typ == "function":
-                # Preserved historical behaviour: functions store the signature
-                # text here (replaced by the real 4-byte selector elsewhere).
-                sig_text = canonical
+                # Store the real 4-byte selector (8 hex chars) so proxy-pattern
+                # detection and recoveredABI intersect the hex selector tables —
+                # the canonical signature text never did. (#911)
+                sig_text = function_selector(canonical)
             elif typ == "event":
                 # topic0 = keccak256(eventSignature), full 32 bytes.
                 topic0 = keccak256(canonical.encode("utf-8")).hex()
@@ -214,44 +215,29 @@ def selectors_to_abi_entries(
 
 
 def infer_mutability_from_bytecode(bytecode_hex: str) -> dict:
-    """Infer a rough mutability summary from raw bytecode opcodes.
+    """Infer a rough mutability summary from bytecode opcodes.
 
-    Heuristics:
-      - SSTORE (0x55) present → state-changing functions exist
-      - CALL (0xf1) with non-zero value field → payable functions likely
-      - DELEGATECALL (0xf4) → proxy pattern
-      - STATICCALL (0xfa) → view calls exist
+    Iterates real opcodes via :func:`disassemble` (which skips PUSH immediate
+    data) rather than scanning raw bytes — otherwise a 0x55 / 0xf4 / 0xfa / 0x34
+    byte sitting *inside a PUSH constant* (present in nearly every contract) is
+    mistaken for an SSTORE / DELEGATECALL / STATICCALL / CALLVALUE opcode, so a
+    pure-view contract falsely reports state writes and a false delegatecall
+    flips proxy detection to "transparent". (#908)
 
     Returns {"hasStateWrite": bool, "hasPayable": bool,
              "hasDelegatecall": bool, "hasStaticcall": bool}.
     """
-    raw = bytecode_hex.strip()
-    if raw.startswith(("0x", "0X")):
-        raw = raw[2:]
+    from audit_core.phases.p1_fingerprinting.structural_fingerprint import (
+        disassemble,
+    )
 
-    # Convert to bytes for opcode scanning
-    try:
-        bytecode = bytes.fromhex(raw)
-    except ValueError:
-        return {
-            "hasStateWrite": False,
-            "hasPayable": False,
-            "hasDelegatecall": False,
-            "hasStaticcall": False,
-        }
-
-    has_sstore = b"\x55" in bytecode
-    has_delegatecall = b"\xf4" in bytecode
-    has_staticcall = b"\xfa" in bytecode
-
-    # CALLVALUE (0x34) followed by check → payable gate
-    has_callvalue = b"\x34" in bytecode
-
+    _SSTORE, _CALLVALUE, _DELEGATECALL, _STATICCALL = 0x55, 0x34, 0xF4, 0xFA
+    opcodes = {op for _off, op, _imm in disassemble(bytecode_hex)}
     return {
-        "hasStateWrite": has_sstore,
-        "hasPayable": has_callvalue,
-        "hasDelegatecall": has_delegatecall,
-        "hasStaticcall": has_staticcall,
+        "hasStateWrite": _SSTORE in opcodes,
+        "hasPayable": _CALLVALUE in opcodes,
+        "hasDelegatecall": _DELEGATECALL in opcodes,
+        "hasStaticcall": _STATICCALL in opcodes,
     }
 
 
