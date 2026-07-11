@@ -344,6 +344,69 @@ def test_profitability_mev_cost_reduces_net_profit():
     assert abs((net_clean - net_mev) - mev_cost) <= max(net_clean * 0.05, 1.0)
 
 
+# ── #1148: flash-loan fee is charged on the borrowed principal, not profit ────
+
+SCOPE_FLASH_TVL = {
+    "target": {"tvl": "$500M", "chains": [{"name": "mainnet", "gasPrice": "30 gwei"}]},
+}
+
+EXPLOIT_PREP_FLASH = {
+    "candidates": [
+        {
+            # High extraction (theft = 20% of TVL) — a large realised profit.
+            "id": "CAND-FLASH-HIGH",
+            "title": "Flash-loan theft, high extraction",
+            "suggestedClassification": "theft",
+            "privilegeFlag": "untrusted",
+            "economicsTemplate": {"flashLoanAvailable": True},
+        },
+        {
+            # Small extraction (mev = 5% of TVL) at the SAME pool depth: a large
+            # borrowed principal but a comparatively tiny realised profit.
+            "id": "CAND-FLASH-LOW",
+            "title": "Flash-loan attack, small extraction",
+            "suggestedClassification": "mev",
+            "privilegeFlag": "untrusted",
+            "economicsTemplate": {"flashLoanAvailable": True},
+        },
+    ]
+}
+
+
+def test_flash_fee_charged_on_borrowed_principal_not_profit():
+    # #1148: the flash-loan fee is feeRate × borrowed principal (≈ pool depth,
+    # proxied by TVL), NOT feeRate × extracted profit. On a $500M pool the fee is
+    # 0.05% × $500M = $250K regardless of how much profit the attack realises, so
+    # the canonical "$10M loan for $100 profit" fee is finally represented.
+    report = calculate_attack_profitability(
+        EXPLOIT_PREP_FLASH, VALUE_FLOW_EMPTY, SCOPE_FLASH_TVL)
+    fee_rate = 0.0005
+    tvl = 500_000_000.0
+    principal_fee = _parse_usd(_fmt_usd(fee_rate * tvl))  # 0.05% × $500M = $250K
+
+    high = next(r for r in report.results if r.candidateId == "CAND-FLASH-HIGH")
+    low = next(r for r in report.results if r.candidateId == "CAND-FLASH-LOW")
+    high_fee = _parse_usd(high.costs.flashLoanFeeUsd)
+    low_fee = _parse_usd(low.costs.flashLoanFeeUsd)
+
+    # Fee equals feeRate × principal (the borrowed pool depth ≈ TVL).
+    assert high_fee == principal_fee
+
+    # Fee tracks the principal, not the profit: both attacks borrow the same pool
+    # depth, so they pay the SAME flash-loan fee even though CAND-FLASH-HIGH
+    # extracts 4× the profit of CAND-FLASH-LOW (20% vs 5% of TVL). A fee charged
+    # on extracted profit would differ between them — hence a large principal
+    # with a tiny profit still pays a fee proportional to the principal.
+    assert high_fee == low_fee == principal_fee
+
+    # It is NOT the old buggy feeRate × extracted-profit: the principal ($500M) is
+    # larger than the extracted value (20% of TVL = $100M), so the correct fee is
+    # strictly larger than the understated profit-based fee (0.05% × $100M = $50K).
+    high_extractable = 0.20 * tvl
+    assert high_fee != _parse_usd(_fmt_usd(fee_rate * high_extractable))
+    assert high_fee > fee_rate * high_extractable
+
+
 # ── model_liquidation_cascade ─────────────────────────────────────────────────
 
 def test_cascade_type():
