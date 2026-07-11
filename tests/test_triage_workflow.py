@@ -769,14 +769,38 @@ class TestCorrelationGrouping:
     """Verify root-cause grouping assigns correlationGroup."""
 
     def test_two_findings_same_file_same_category_grouped(self):
+        # #1051: two INDEPENDENT tools flagging the same category within a line
+        # bucket correlate; the group id carries the line bucket.
         from audit_core.phases.p3_automated_triage.triage_workflow import (
             assign_correlation_groups,
         )
-        c1 = ConfirmedLead(detector="reentrancy-eth", file="src/V.sol", line=10, category="DASP-1: Reentrancy")
-        c2 = ConfirmedLead(detector="reentrancy-no-eth", file="src/V.sol", line=20, category="DASP-1: Reentrancy")
+        c1 = ConfirmedLead(detector="reentrancy-eth", file="src/V.sol", line=10, category="DASP-1: Reentrancy", tool="slither")
+        c2 = ConfirmedLead(detector="reentrancy", file="src/V.sol", line=20, category="DASP-1: Reentrancy", tool="aderyn")
         assign_correlation_groups([c1, c2], [])
-        assert c1.correlationGroup == "src/V.sol:DASP-1: Reentrancy"
+        assert c1.correlationGroup == "src/V.sol:0:DASP-1: Reentrancy"
         assert c2.correlationGroup == c1.correlationGroup
+
+    def test_same_tool_not_grouped(self):
+        # #1051: two hits from the SAME tool are not independent corroboration.
+        from audit_core.phases.p3_automated_triage.triage_workflow import (
+            assign_correlation_groups,
+        )
+        c1 = ConfirmedLead(detector="reentrancy-eth", file="src/V.sol", line=10, category="DASP-1: Reentrancy", tool="slither")
+        c2 = ConfirmedLead(detector="reentrancy-no-eth", file="src/V.sol", line=20, category="DASP-1: Reentrancy", tool="slither")
+        assign_correlation_groups([c1, c2], [])
+        assert c1.correlationGroup == ""
+        assert c2.correlationGroup == ""
+
+    def test_far_apart_lines_not_grouped(self):
+        # #1051: findings in different line buckets are not one root cause.
+        from audit_core.phases.p3_automated_triage.triage_workflow import (
+            assign_correlation_groups,
+        )
+        c1 = ConfirmedLead(detector="reentrancy-eth", file="src/V.sol", line=10, category="DASP-1: Reentrancy", tool="slither")
+        c2 = ConfirmedLead(detector="reentrancy", file="src/V.sol", line=900, category="DASP-1: Reentrancy", tool="aderyn")
+        assign_correlation_groups([c1, c2], [])
+        assert c1.correlationGroup == ""
+        assert c2.correlationGroup == ""
 
     def test_single_finding_not_grouped(self):
         from audit_core.phases.p3_automated_triage.triage_workflow import (
@@ -800,8 +824,8 @@ class TestCorrelationGrouping:
         from audit_core.phases.p3_automated_triage.triage_workflow import (
             assign_correlation_groups,
         )
-        c = ConfirmedLead(detector="reentrancy-eth", file="src/V.sol", line=10, category="DASP-1: Reentrancy")
-        s = SuspiciousItem(detector="reentrancy-no-eth", file="src/V.sol", line=20, category="DASP-1: Reentrancy")
+        c = ConfirmedLead(detector="reentrancy-eth", file="src/V.sol", line=10, category="DASP-1: Reentrancy", tool="slither")
+        s = SuspiciousItem(detector="reentrancy-no-eth", file="src/V.sol", line=20, category="DASP-1: Reentrancy", tool="aderyn")
         assign_correlation_groups([c], [s])
         assert c.correlationGroup == s.correlationGroup
         assert c.correlationGroup != ""
@@ -826,23 +850,40 @@ class TestCorrelationGrouping:
         assert c1.correlationGroup == ""
 
     def test_orchestrator_assigns_groups(self):
-        """End-to-end: run_triage_workflow assigns correlation groups."""
+        """End-to-end: run_triage_workflow correlates a category two independent
+        tools corroborate within a line bucket. (#1051)"""
+        sa = _static_analysis(
+            _run("slither", [
+                _finding(detector="reentrancy-eth", severity="High",
+                         file="src/V.sol", line=10),
+            ]),
+            _run("aderyn", [
+                _finding(detector="reentrancy", severity="High",
+                         file="src/V.sol", line=20),
+            ]),
+        )
+        tm = {
+            "riskClusters": [{"name": "reentrancy", "components": ["src/V.sol"]}],
+            "reviewQueue": [],
+        }
+        result = run_triage_workflow(sa, tm, {}, {})
+        grouped = [c for c in result.confirmedLeads if c.correlationGroup]
+        assert len(grouped) >= 2
+
+    def test_orchestrator_single_tool_not_grouped(self):
+        """#1051: two findings from the SAME tool are not correlated."""
         sa = _static_analysis(_run("slither", [
-            _finding(detector="reentrancy-eth", severity="High", file="src/V.sol", line=10),
-            _finding(detector="reentrancy-no-eth", severity="High", file="src/V.sol", line=20),
+            _finding(detector="reentrancy-eth", severity="High",
+                     file="src/V.sol", line=10),
+            _finding(detector="reentrancy-no-eth", severity="High",
+                     file="src/V.sol", line=20),
         ]))
         tm = {
             "riskClusters": [{"name": "reentrancy", "components": ["src/V.sol"]}],
             "reviewQueue": [],
         }
         result = run_triage_workflow(sa, tm, {}, {})
-        # Both should be confirmed (matches risk cluster)
-        grouped = [c for c in result.confirmedLeads if c.correlationGroup]
-        # If both map to same DASP category, they'll share a group
-        if len(result.confirmedLeads) >= 2:
-            cats = {c.category for c in result.confirmedLeads}
-            if len(cats) == 1 and "" not in cats:
-                assert len(grouped) >= 2
+        assert [c for c in result.confirmedLeads if c.correlationGroup] == []
 
 
 # ── _collect_sources (triage) ──────────────────────────────────────────────

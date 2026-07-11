@@ -2003,6 +2003,7 @@ class ConfirmedLead:
     category: str = ""
     correlationGroup: str = ""
     llmReasoning: str = ""
+    tool: str = ""   # reporting tool, for independent-corroboration checks (#1051)
 
 
 @dataclass
@@ -2015,6 +2016,7 @@ class SuspiciousItem:
     category: str = ""
     correlationGroup: str = ""
     llmReasoning: str = ""
+    tool: str = ""   # reporting tool, for independent-corroboration checks (#1051)
 
 
 @dataclass
