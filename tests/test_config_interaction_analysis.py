@@ -271,8 +271,14 @@ class TestSetterTrust:
     def test_annotation_untrusted(self):
         assert _setter_trusted("owner", {"owner": "untrusted"}) is False
 
-    def test_empty_role_default_trusted(self):
-        assert _setter_trusted("", {}) is True
+    def test_unrecognised_role_defaults_untrusted(self):
+        # #964: an unrecognised/empty role is a permissionless setter → untrusted.
+        assert _setter_trusted("", {}) is False
+        assert _setter_trusted("anyone", {}) is False
+        assert _setter_trusted("relayer", {}) is False
+        # Known privileged roles stay trusted.
+        assert _setter_trusted("owner", {}) is True
+        assert _setter_trusted("admin", {}) is True
 
 
 # ── Config graph building ────────────────────────────────────────────
