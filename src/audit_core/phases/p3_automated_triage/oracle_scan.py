@@ -20,8 +20,17 @@ from dataclasses import dataclass
 
 _LATEST_ROUND_RE = re.compile(r"\blatestRoundData\s*\(")
 # The fields / checks that make a Chainlink read safe.
+# A staleness guard requires an actual *comparison* of updatedAt / answeredInRound
+# (or a block.timestamp - updatedAt age check), not merely naming the tuple field —
+# the latter is the extremely common Chainlink-staleness bug. (#1020)
 _STALE_GUARD_RE = re.compile(
-    r"updatedAt|answeredInRound|heartbeat|staleness|sequencerUptime", re.IGNORECASE)
+    r"block\.timestamp\s*-\s*\w*updatedAt\w*"      # block.timestamp - updatedAt
+    r"|\w*updatedAt\w*\s*[<>]=?"                     # updatedAt <cmp>
+    r"|[<>]=?\s*\w*updatedAt\w*"                     # <cmp> updatedAt
+    r"|\w*answeredInRound\w*\s*[<>]=?"               # answeredInRound <cmp>
+    r"|[<>]=?\s*\w*answeredInRound\w*"               # <cmp> answeredInRound
+    r"|\bsequencerUptime\w*\s*[<>=!]=",             # sequencer-uptime comparison
+    re.IGNORECASE)
 _POSITIVE_ANSWER_RE = re.compile(
     r"require\s*\([^;]*\b(?:answer|price|latestAnswer|roundData)\w*\s*>\s*0|"
     r"require\s*\([^;]*\b\w*(?:answer|price)\w*\s*>=?\s*1")
@@ -147,9 +156,12 @@ def find_pull_oracle(sources: list[tuple[str, str]]) -> list[OracleIssue]:
     for path, text in sources:
         if not _PULL_SCOPE_RE.search(text):
             continue
-        file_updates = bool(_PYTH_UPDATE_RE.search(text)) or bool(
-            _PYTH_BOUNDED_RE.search(text))
         for name, body, line in _func_bodies(text):
+            # The update-then-read must be atomic *in the reading function's own
+            # flow*; a keeper updatePriceFeeds elsewhere in the file does not make
+            # an unrelated consumer's read atomic. (#1022)
+            body_updates = bool(_PYTH_UPDATE_RE.search(body)) or bool(
+                _PYTH_BOUNDED_RE.search(body))
             # 4.11 — an explicitly unsafe read.
             if _PYTH_UNSAFE_RE.search(body):
                 issues.append(OracleIssue(
@@ -168,7 +180,7 @@ def find_pull_oracle(sources: list[tuple[str, str]]) -> list[OracleIssue]:
                 ))
             # 4.12 — a read with no atomic update / age bound anywhere in the file.
             if (_PYTH_UNSAFE_RE.search(body) or _PYTH_READ_RE.search(body)) \
-                    and not file_updates:
+                    and not body_updates:
                 issues.append(OracleIssue(
                     "pull-oracle-nonatomic-update", path, line, f"function {name}",
                     "Pyth price read with no updatePriceFeeds in the same flow and no "
@@ -185,9 +197,12 @@ _OO_SCOPE_RE = re.compile(
     r"|assertionResolvedCallback", re.IGNORECASE)
 _OO_READ_RE = re.compile(r"getAssertionResult\s*\(")
 # Signals that the code settles / waits for settlement before trusting the result.
+# NB: assertionResolvedCallback is UMA's *mandatory* callback — every integration
+# implements it, so it is not a settlement signal and must not appear here, or the
+# unsettled-read check never fires. (#1021)
 _OO_SETTLED_RE = re.compile(
     r"settleAssertion\s*\(|settleAndGetAssertionResult\s*\(|\.settled\b"
-    r"|expirationTime|assertionResolvedCallback")
+    r"|expirationTime")
 
 
 def find_optimistic_oracle(sources: list[tuple[str, str]]) -> list[OracleIssue]:

@@ -113,3 +113,31 @@ def test_optimistic_unsettled_read_flagged():
 
 def test_optimistic_settled_quiet():
     assert _oo(OO_SETTLED) == set()
+
+
+def test_nonatomic_update_is_per_flow():
+    # #1022: a keeper updatePriceFeeds in one function must not silence an
+    # unrelated getPriceUnsafe consumer in another function.
+    src = """contract P {
+        function keep(bytes[] calldata d) external { pyth.updatePriceFeeds(d); }
+        function read() external view returns (int64) {
+            return pyth.getPriceUnsafe(id).price;
+        }
+    }"""
+    assert "pull-oracle-nonatomic-update" in {
+        i.shape for i in find_pull_oracle([("P.sol", src)])
+    }
+
+
+def test_uma_callback_is_not_a_settle_signal():
+    # #1021: assertionResolvedCallback is UMA's mandatory callback — a contract
+    # that implements it but never settles must still fire the unsettled-read.
+    src = """contract U {
+        function assertionResolvedCallback(bytes32 id, bool v) external {}
+        function read(bytes32 id) external view returns (bool) {
+            return oo.getAssertionResult(id);
+        }
+    }"""
+    assert "optimistic-oracle-unsettled-read" in {
+        i.shape for i in find_optimistic_oracle([("U.sol", src)])
+    }
