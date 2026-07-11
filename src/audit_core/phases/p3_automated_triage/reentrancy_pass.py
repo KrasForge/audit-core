@@ -24,9 +24,15 @@ from audit_core.models import (
 )
 
 # An external call that can hand control to an attacker before state settles.
+# Includes the interface-cast form `IVault(v).withdraw()` so the offline (no
+# call-graph) path matches the graph-backed one. (#1026)
 _EXTERNAL_CALL_RE = re.compile(
     r"\.call\s*[({]|\.delegatecall|\.staticcall|\.transfer\s*\(|\.send\s*\(|"
-    r"safeTransfer(?:From)?\s*\(")
+    r"safeTransfer(?:From)?\s*\(|"
+    r"\b[A-Z]\w*\s*\([^()]*\)\s*\.\s*\w+\s*\(")
+# Mutability keyword as a whole word — `mods` includes the returns(...) clause, so
+# a substring test misreads a mutating `returns (uint256 preview)` as view. (#1062)
+_VIEW_PURE_RE = re.compile(r"\bview\b|\bpure\b")
 
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(", re.MULTILINE)
 
@@ -194,7 +200,7 @@ def _writes_after_external_call(
 
 
 def _is_view(func: _Func) -> bool:
-    return "view" in func.mods or "pure" in func.mods
+    return bool(_VIEW_PURE_RE.search(func.mods))
 
 
 def find_read_only_reentrancy(
