@@ -46,7 +46,8 @@ def generate_report_skeleton(
 
     # Commit hash
     commit_hash = (
-        scope.get("commitHash")
+        (target.get("commit") if isinstance(target, dict) else "")
+        or scope.get("commitHash")
         or scope.get("commit")
         or (target.get("commitHash") if isinstance(target, dict) else "")
         or ""
@@ -62,7 +63,8 @@ def generate_report_skeleton(
     scope_desc = ""
     if isinstance(target, dict):
         scope_desc = (
-            target.get("name")
+            target.get("repository")
+            or target.get("name")
             or target.get("description")
             or target.get("repo")
             or ""
