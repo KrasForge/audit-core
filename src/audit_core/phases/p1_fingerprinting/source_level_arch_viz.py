@@ -168,40 +168,71 @@ def run_surya_inheritance(
     return None
 
 
-def run_slither_call_graph(
+def _run_slither_dot_printer(
     repo: Path,
     output_dir: Path,
+    printer: str,
+    dest_name: str,
+    raw_label: str,
 ) -> VisualizationEntry | None:
-    """Run ``slither . --print call-graph`` to produce a DOT call graph."""
+    """Run a slither ``--print`` DOT printer and collect only the .dot files
+    this invocation produces.
+
+    slither writes .dot files into the working directory; snapshotting the
+    pre-existing set and diffing after the run keeps one printer's output from
+    being re-collected by the next (e.g. call-graph dots polluting the
+    inheritance graph), and the produced dots are removed afterwards so they
+    do not linger in the target repo. (#955)
+    """
     if not which("slither"):
-        _log("slither not found, skipping call graph printer")
+        _log(f"slither not found, skipping {raw_label} printer")
         return None
 
+    before = set(repo.glob("*.dot"))
     result = run(
-        ["slither", ".", "--print", "call-graph"],
+        ["slither", ".", "--print", printer],
         cwd=repo,
         timeout=300,
     )
     combined = result.stdout + result.stderr
-    save_raw(output_dir, "slither-call-graph", combined)
+    save_raw(output_dir, raw_label, combined)
 
-    # Slither writes .dot files into the cwd
-    dot_files = list(repo.glob("*.dot"))
-    if dot_files:
-        dest = output_dir / "slither-call-graph.dot"
+    # Only the .dot files that appeared during this run belong to this printer.
+    new_dots = sorted(set(repo.glob("*.dot")) - before)
+    try:
+        if not new_dots:
+            _log(f"{raw_label} produced no .dot files")
+            return None
+        dest = output_dir / dest_name
         dest.parent.mkdir(parents=True, exist_ok=True)
-        # Combine all dot outputs
-        parts = [f.read_text() for f in dot_files]
+        parts = [f.read_text(errors="replace") for f in new_dots]
         dest.write_text("\n".join(parts))
-        _log(f"slither call graph: {len(dot_files)} dot files combined")
+        _log(f"{raw_label}: {len(new_dots)} dot files combined")
         return VisualizationEntry(
             tool="slither",
             scope=".",
             format="dot",
             path=str(dest.relative_to(output_dir)),
         )
-    _log("slither call graph produced no .dot files")
-    return None
+    finally:
+        # Remove this printer's dots so they neither linger in the target repo
+        # nor get re-collected by a subsequent printer.
+        for f in new_dots:
+            try:
+                f.unlink()
+            except OSError:
+                pass
+
+
+def run_slither_call_graph(
+    repo: Path,
+    output_dir: Path,
+) -> VisualizationEntry | None:
+    """Run ``slither . --print call-graph`` to produce a DOT call graph."""
+    return _run_slither_dot_printer(
+        repo, output_dir, "call-graph",
+        "slither-call-graph.dot", "slither-call-graph",
+    )
 
 
 def run_slither_inheritance_graph(
@@ -209,33 +240,10 @@ def run_slither_inheritance_graph(
     output_dir: Path,
 ) -> VisualizationEntry | None:
     """Run ``slither . --print inheritance-graph``."""
-    if not which("slither"):
-        _log("slither not found, skipping inheritance-graph printer")
-        return None
-
-    result = run(
-        ["slither", ".", "--print", "inheritance-graph"],
-        cwd=repo,
-        timeout=300,
+    return _run_slither_dot_printer(
+        repo, output_dir, "inheritance-graph",
+        "slither-inheritance-graph.dot", "slither-inheritance-graph",
     )
-    combined = result.stdout + result.stderr
-    save_raw(output_dir, "slither-inheritance-graph", combined)
-
-    dot_files = list(repo.glob("*.dot"))
-    if dot_files:
-        dest = output_dir / "slither-inheritance-graph.dot"
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        parts = [f.read_text() for f in dot_files]
-        dest.write_text("\n".join(parts))
-        _log(f"slither inheritance graph: {len(dot_files)} dot files")
-        return VisualizationEntry(
-            tool="slither",
-            scope=".",
-            format="dot",
-            path=str(dest.relative_to(output_dir)),
-        )
-    _log("slither inheritance graph produced no .dot files")
-    return None
 
 
 def run_solgraph(
@@ -727,9 +735,11 @@ def run_source_level_arch_viz(
     """
     _log("starting source-level architecture visualization")
 
-    # Soroban dispatch
+    # Soroban dispatch — substring/lowercase match, consistent with
+    # doc_recon / dependency_scan, so "Soroban" / "soroban-sdk" also route to
+    # the Rust toolchain instead of running Solidity tools on a Rust repo. (#956)
     framework = environment.get("framework", "")
-    if framework == "soroban":
+    if "soroban" in framework.lower():
         return _run_soroban_arch_viz(
             repo, scope, environment, existing_viz,
             output_dir=output_dir, skip_tools=skip_tools,

@@ -423,25 +423,25 @@ def run_doc_recon(
         framework = scope.get("target", {}).get("framework", "")
     is_soroban = "soroban" in framework.lower() if framework else False
 
+    # ── source markers (TODO/FIXME/HACK) ────────────────────────────────
+    # Independent of git presence: a target delivered as a source snapshot
+    # (no .git) must still surface developer-flagged concerns. (#953)
+    todos = (
+        _scan_todo_fixme_hack_rs(repo) if is_soroban
+        else _scan_todo_fixme_hack(repo)
+    )
+    save_raw(output_dir, "todo-fixme-hack", "\n".join(todos))
+
     # ── git history ─────────────────────────────────────────────────────
     has_git = (repo / ".git").is_dir()
+    recent: list[str] = []
+    contrib_count = 0
     if has_git:
         recent = _git_recent_changes(repo)
         contrib_count = _git_contributor_count(repo)
-        todos = (
-            _scan_todo_fixme_hack_rs(repo) if is_soroban
-            else _scan_todo_fixme_hack(repo)
-        )
-
-        recon.gitHistory = GitHistory(
-            recentChanges=recent,
-            contributorCount=contrib_count,
-            todoFixmeHack=todos,
-        )
 
         save_raw(output_dir, "git-recent-changes", "\n".join(recent))
         save_raw(output_dir, "git-contributors", f"count: {contrib_count}")
-        save_raw(output_dir, "todo-fixme-hack", "\n".join(todos))
 
         _log(
             f"git: {len(recent)} recent changes, "
@@ -453,7 +453,16 @@ def run_doc_recon(
         if not skip_tools:
             _run_git_cliff(repo, output_dir)
     else:
-        _log("no .git directory — skipping git analysis")
+        _log(
+            f"no .git directory — skipping git history "
+            f"({len(todos)} TODO/FIXME/HACK markers still scanned)"
+        )
+
+    recon.gitHistory = GitHistory(
+        recentChanges=recent,
+        contributorCount=contrib_count,
+        todoFixmeHack=todos,
+    )
 
     # ── spec-drift sources ──────────────────────────────────────────────
     recon.specDriftSources = _detect_spec_drift_sources(repo)
