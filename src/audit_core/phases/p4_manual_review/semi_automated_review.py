@@ -404,6 +404,42 @@ _SLIPPAGE_RE = re.compile(
 )
 
 
+def _strip_comments(text: str) -> str:
+    """Remove ``/* … */`` block comments (incl. NatSpec ``/** … */``) and ``//``
+    line comments so a commented-out or documentation mention of slippage /
+    deadline (e.g. ``// add slippage later`` or ``@param deadline``) is not
+    mistaken for real protection (#1094)."""
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+    text = re.sub(r"//[^\n]*", "", text)
+    return text
+
+
+def _function_extent(lines: list[str], idx0: int) -> str:
+    """Joined source of the function whose signature starts at 0-based line
+    *idx0*, from that signature through its matching closing brace (or the
+    ``;`` of a bodyless interface/abstract declaration).
+
+    Scoping the slippage/deadline search to a single function's own extent
+    stops a neighbouring function's ``minOut``/``deadline`` param — or any
+    protection text further down the file — from suppressing a
+    missing-protection finding on this function (#1094)."""
+    out: list[str] = []
+    depth = 0
+    started = False
+    for j in range(idx0, min(len(lines), idx0 + 80)):
+        out.append(lines[j])
+        depth += lines[j].count("{") - lines[j].count("}")
+        if "{" in lines[j]:
+            started = True
+        if started and depth <= 0:
+            break
+        # Bodyless declaration (interface/abstract): stop at its terminator so
+        # the extent stays the signature and never runs into the next function.
+        if not started and ";" in lines[j]:
+            break
+    return "\n".join(out)
+
+
 def _value_flow_functions(value_flow: dict | None) -> set[str]:
     """Collect function names that appear in value-flow transfer sites.
 
@@ -485,14 +521,19 @@ def detect_mev_surfaces(
         except ValueError:
             rel = sol.name
 
-        for i, line in enumerate(text.splitlines(), 1):
+        lines = text.splitlines()
+        for i, line in enumerate(lines, 1):
             m = _MEV_FUNC_RE.search(line)
             if not m:
                 continue
 
             func_name = m.group(1)
-            # Look ahead ~30 lines for slippage/deadline params
-            window = "\n".join(text.splitlines()[i - 1:i + 30])
+            # Scope slippage/deadline detection to THIS function's own extent and
+            # drop comments first. A fixed 30-line look-ahead spilled into a
+            # neighbouring function whose minOut/deadline param — or an in-body
+            # comment like "// add slippage later" / a NatSpec "@param deadline"
+            # — masked the missing-protection finding (false negative). (#1094)
+            window = _strip_comments(_function_extent(lines, i - 1))
             has_slippage = bool(_SLIPPAGE_RE.search(window))
             has_deadline = "deadline" in window.lower()
 
