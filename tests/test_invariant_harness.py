@@ -97,8 +97,13 @@ def test_interface_and_struct_params_yield_compilable_defaults():
     assert "rebalance(0)" not in h
 
     # primitives: fuzzed uint + address now drawn from the actor set (not pinned
-    # to the pranked caller), so cross-actor states are reachable. (#1144)
-    assert "try target.deposit(p0, actors[p1Seed % actors.length]) {} catch {}" in h
+    # to the pranked caller), so cross-actor states are reachable. (#1144) The
+    # deposit is a value-flow entry point, so it also bumps its ghost accumulator
+    # on success. (#1142)
+    assert (
+        "try target.deposit(p0, actors[p1Seed % actors.length]) "
+        "{ ghost_sumDeposits += p0; } catch {}" in h
+    )
 
 
 def test_default_value_primitives_unchanged_interface_cast():
@@ -145,3 +150,55 @@ def test_address_and_bool_params_are_fuzzed_not_pinned():
         in h
     )
     assert "setApproval(actor, true)" not in h
+
+
+# -- ghost accumulators for conservation invariants (#1142) ------------------
+
+_GHOST_SOURCE = """\
+contract Vault {
+    function deposit(uint256 assets, address to) external {}
+    function withdraw(uint256 assets, address to, address owner) external {}
+    function unstake(uint256 shares) external {}
+    function depositAll() external {}
+    function setFee(uint256 bps) external {}
+}
+"""
+
+
+def test_handler_emits_and_updates_ghost_accumulators():
+    # doc 5.3 §3.2 mandates ghost variables — protocol-untracked running totals
+    # (sum of deposits / withdrawals) — so conservation invariants have
+    # something to assert against. The handler used to emit none, so only
+    # getter-relational library invariants were checkable. It must now declare
+    # the accumulators and bump them on each successful value-flow call. (#1142)
+    eps = extract_entry_points(_GHOST_SOURCE)
+    h = generate_handler("Vault", "src/Vault.sol", eps)
+
+    # declared, and public so the suite can read handler.ghost_sumDeposits().
+    assert "uint256 public ghost_sumDeposits;" in h
+    assert "uint256 public ghost_sumWithdrawals;" in h
+
+    # deposit (inflow) accumulates its bounded amount, inside the try success
+    # block so a reverted call does not count toward the total.
+    assert (
+        "try target.deposit(p0, actors[p1Seed % actors.length]) "
+        "{ ghost_sumDeposits += p0; } catch {}" in h
+    )
+
+    # withdraw (outflow) accumulates into the withdrawals ghost.
+    assert (
+        "try target.withdraw(p0, actors[p1Seed % actors.length], "
+        "actors[p2Seed % actors.length]) { ghost_sumWithdrawals += p0; } catch {}"
+        in h
+    )
+
+    # "unstake" contains "stake" (an inflow keyword) but is an outflow: it must
+    # bump withdrawals, never deposits.
+    assert "try target.unstake(p0) { ghost_sumWithdrawals += p0; } catch {}" in h
+
+    # a value-flow name with no fuzzed uint amount has nothing to accumulate:
+    # the success block stays empty, no spurious ghost update.
+    assert "try target.depositAll() {} catch {}" in h
+
+    # a non-value-flow handler that does take a uint is not treated as a flow.
+    assert "try target.setFee(p0) {} catch {}" in h
