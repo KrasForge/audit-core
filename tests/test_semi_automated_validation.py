@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -21,6 +22,7 @@ from audit_core.phases.p6_exploit_development.semi_automated_validation import (
     generate_red_team_checklists,
     prescreen_incentives,
     run_semi_automated_validation,
+    simulate_with_tenderly,
     triage_candidates,
     validate_classifications,
 )
@@ -704,3 +706,88 @@ class TestRunSemiAutomatedValidation:
 
         for v in result.validatedCandidates:
             assert v.verdict in ("prove-worthy", "investigate", "discard")
+
+
+# ── Tenderly PoC Simulation ──────────────────────────────────────────────
+
+
+class TestSimulateWithTenderly:
+    _CREDS = {
+        "TENDERLY_ACCESS_KEY": "key",
+        "TENDERLY_ACCOUNT": "acct",
+        "TENDERLY_PROJECT": "proj",
+    }
+    _SCOPE = {
+        "chains": [{
+            "chainId": 1,
+            "addresses": {"target": "0x00000000000000000000000000000000000000ab"},
+        }],
+    }
+
+    def test_payload_uses_real_calldata_not_0x(self, monkeypatch):
+        # #1162 lock-in: the Tenderly simulation must send the candidate's real
+        # exploit calldata as `input`, not a hardcoded "0x" no-op. Only then
+        # does the returned tx.status ("success") reflect the actual exploit.
+        for k, v in self._CREDS.items():
+            monkeypatch.setenv(k, v)
+
+        cand = _cand(scaffold="Exploit_CAND_001.t.sol")
+        # The candidate carries concrete exploit calldata (attached by an
+        # enhanced prep step / auditor); models.py stays untouched.
+        cand.exploitCalldata = "0xdeadbeef"
+
+        mock_response = MagicMock()
+        mock_response.read.return_value = json.dumps({
+            "transaction": {"status": True, "gas_used": 4242},
+            "simulation": {"id": "sim-1"},
+        }).encode()
+        mock_response.__enter__ = lambda s: s
+        mock_response.__exit__ = MagicMock(return_value=False)
+
+        with patch(
+            "urllib.request.urlopen", return_value=mock_response,
+        ) as mock_urlopen:
+            results = simulate_with_tenderly([cand], self._SCOPE)
+
+        # The POSTed body carries the exploit calldata, never the "0x" no-op.
+        req = mock_urlopen.call_args[0][0]
+        body = json.loads(req.data)
+        assert body["input"] == "0xdeadbeef"
+        assert body["input"] != "0x"
+        # success now reflects the real transaction status.
+        assert results[0].success is True
+        assert results[0].gasUsed == 4242
+
+    def test_no_calldata_skipped_not_success(self, monkeypatch):
+        # #1162 lock-in: with credentials present but NO exploit calldata, the
+        # module must skip (success=False, no HTTP call) rather than POST a
+        # no-op "0x" tx and report a hollow "success". This is the exact bug
+        # path — a scaffold with no calldata previously fabricated success.
+        for k, v in self._CREDS.items():
+            monkeypatch.setenv(k, v)
+
+        cand = _cand(scaffold="Exploit_CAND_001.t.sol")  # no exploitCalldata
+
+        with patch("urllib.request.urlopen") as mock_urlopen:
+            results = simulate_with_tenderly([cand], self._SCOPE)
+
+        assert results[0].success is False
+        assert results[0].simulationUrl == ""
+        assert "calldata" in results[0].errorMessage.lower()
+        # No no-op transaction was ever sent.
+        mock_urlopen.assert_not_called()
+
+    def test_bare_0x_treated_as_no_calldata(self, monkeypatch):
+        # A bare "0x" carries no exploit payload — it is the no-op #1162
+        # rejects, so it must degrade to skipped, not simulate.
+        for k, v in self._CREDS.items():
+            monkeypatch.setenv(k, v)
+
+        cand = _cand(scaffold="Exploit_CAND_001.t.sol")
+        cand.exploitCalldata = "0x"
+
+        with patch("urllib.request.urlopen") as mock_urlopen:
+            results = simulate_with_tenderly([cand], self._SCOPE)
+
+        assert results[0].success is False
+        mock_urlopen.assert_not_called()
