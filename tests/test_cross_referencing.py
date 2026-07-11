@@ -380,6 +380,47 @@ class TestRunCrossReferencing:
         assert len(result.dismissed) == 1
         assert result.dismissed[0].dismissalReason == "pragma"
 
+    def test_custom_dismiss_rule_dismisses_suspicious(self, tmp_path):
+        """A custom "dismiss" rule actually moves an item to dismissed (#1046).
+
+        Previously "dismiss" only subtracted confidence, so the item stayed
+        suspicious (or was promoted if it also matched a cluster).  It must now
+        land in ``dismissed`` and never appear in confirmed/suspicious — even
+        when a risk cluster would otherwise promote it.
+        """
+        # reentrancy-eth is a high-signal detector that also matches the
+        # reentrancy risk cluster — it would definitely promote absent the
+        # dismiss rule, so this proves dismiss wins outright.
+        triage = _triage_dict(
+            suspicious=[_suspicious(detector="reentrancy-eth",
+                                    file="src/Mock.sol",
+                                    reason="reentrancy in test mock")],
+        )
+        tm = {"riskClusters": [{"name": "reentrancy", "components": ["src/Mock.sol"]}]}
+        rules = [{"pattern": "mock", "action": "dismiss",
+                  "reason": "test mock — out of scope"}]
+        result = run_cross_referencing(
+            triage, tm, {}, {}, custom_rules=rules, output_dir=tmp_path,
+        )
+        assert len(result.confirmedLeads) == 0
+        assert len(result.suspicious) == 0
+        assert len(result.dismissed) == 1
+        assert result.dismissed[0].dismissalReason == "test mock — out of scope"
+        assert result.dismissed[0].file == "src/Mock.sol"
+
+    def test_custom_dismiss_carried_with_existing(self, tmp_path):
+        """Newly dismissed items are merged with carried-forward dismissed."""
+        triage = _triage_dict(
+            suspicious=[_suspicious(detector="x", file="src/Mock.sol", reason="r")],
+            dismissed=[_dismissed(detector="solc-version", reason="pragma")],
+        )
+        rules = [{"pattern": "mock", "action": "dismiss", "reason": "mock file"}]
+        result = run_cross_referencing(
+            triage, {}, {}, {}, custom_rules=rules, output_dir=tmp_path,
+        )
+        reasons = {d.dismissalReason for d in result.dismissed}
+        assert reasons == {"pragma", "mock file"}
+
     def test_extra_review_top_risk_added(self, tmp_path):
         triage = _triage_dict()
         as_data = {"topRiskContracts": [{"contract": "NewContract.sol", "reason": "untested"}]}
@@ -579,6 +620,34 @@ class TestMatchAttackTree:
         )
         assert "oracle" in result.lower()
 
+    def test_default_typed_childless_leaf_matched(self):
+        """A childless node keeping the default type ("OR") is still a leaf.
+
+        Regression for #1045: ``_collect_leaves`` keyed on ``type == "LEAF"``,
+        so trees whose leaves never set that type produced zero matches while
+        coverage scoring (which treats any childless node as a leaf) counted
+        them — a silent, inconsistent dead spot.
+        """
+        trees = [{
+            "id": "t4",
+            "protocolType": "vault",
+            "root": {
+                "goal": "top",
+                "type": "OR",
+                "children": [
+                    # Default type, no explicit "LEAF" marker, no children.
+                    {"goal": "First depositor share inflation attack",
+                     "type": "OR"},
+                ],
+            },
+        }]
+        result = match_attack_tree(
+            "rounding", "Vault.sol",
+            "first depositor inflation via share rounding", trees,
+        )
+        assert "inflation" in result.lower()
+        assert "t4" in result
+
 
 # ── score_attack_tree_leaf_coverage ────────────────────────────────────────
 
@@ -721,6 +790,34 @@ class TestMatchReconExploit:
              "date": "", "url": ""},
         ]
         assert match_recon_exploit("overflow", "Math.sol", "overflow", exploits) == ""
+
+    def test_single_token_of_multiword_category_not_confirmed(self):
+        """One token out of a multi-word category is too weak to confirm (#1049).
+
+        "oracle" alone (from "oracle manipulation") must not auto-match a
+        finding that merely mentions oracles but has nothing to do with the
+        historical manipulation exploit.
+        """
+        exploits = [
+            {"protocol": "Mango Markets", "category": "oracle manipulation",
+             "relevance": "", "date": "", "url": ""},
+        ]
+        # Finding mentions "oracle" but not "manipulation" → only 1/2 tokens.
+        assert match_recon_exploit(
+            "unused-oracle-return", "Feed.sol", "oracle return value unused",
+            exploits,
+        ) == ""
+
+    def test_single_word_category_still_matches(self):
+        """A single-word category is a full-category match on one token (#1049)."""
+        exploits = [
+            {"protocol": "Euler", "category": "reentrancy", "relevance": "",
+             "date": "", "url": ""},
+        ]
+        result = match_recon_exploit(
+            "reentrancy-eth", "Vault.sol", "reentrancy on withdraw", exploits,
+        )
+        assert "Euler" in result
 
 
 # ── CrossRefResult with new fields ─────────────────────────────────────────
@@ -968,7 +1065,12 @@ class TestConfidenceScore:
         assert 0.0 < score < 1.0
 
     def test_confidence_preserved_in_enrichment(self, tmp_path):
-        """Confidence should propagate when cross_referencing enriches a lead."""
+        """A high upstream confidence must survive enrichment (#1042).
+
+        Cross-ref evidence can only *raise* confidence — an enriched confirmed
+        lead whose weak cross-ref score is below the upstream confidence must
+        keep the upstream value, not be overwritten downward.
+        """
         triage = _triage_dict(
             confirmed=[{
                 "detector": "reentrancy-eth",
@@ -978,7 +1080,7 @@ class TestConfidenceScore:
                 "reason": "high/medium finding",
                 "category": "DASP-1: Reentrancy",
                 "correlationGroup": "",
-                "confidence": 0.0,
+                "confidence": 0.9,
             }],
         )
         tm = {
@@ -992,13 +1094,13 @@ class TestConfidenceScore:
         )
         assert result.confirmedLeads
         c = result.confirmedLeads[0]
-        # Should have picked up confidence from cross-ref dimensions
-        assert c.confidence >= 0.0
+        # Upstream 0.9 must be preserved (weak cross-ref score < 0.9).
+        assert c.confidence >= 0.9
         # Category should be preserved
         assert c.category == "DASP-1: Reentrancy"
 
     def test_confidence_on_promoted_suspicious(self, tmp_path):
-        """Promoted suspicious items should get confidence via cross-ref."""
+        """A promoted suspicious item keeps its upstream confidence (#1042)."""
         triage = _triage_dict(
             suspicious=[{
                 "detector": "reentrancy-eth",
@@ -1007,7 +1109,7 @@ class TestConfidenceScore:
                 "reason": "high/medium finding",
                 "category": "DASP-1: Reentrancy",
                 "correlationGroup": "src/V.sol:DASP-1: Reentrancy",
-                "confidence": 0.0,
+                "confidence": 0.9,
             }],
         )
         tm = {
@@ -1018,11 +1120,38 @@ class TestConfidenceScore:
             triage, tm, {}, {},
             output_dir=tmp_path, skip_tools=True,
         )
-        # The suspicious item should be promoted to confirmed
-        if result.confirmedLeads:
-            c = result.confirmedLeads[0]
-            assert c.confidence >= 0.0
-            assert c.correlationGroup == "src/V.sol:DASP-1: Reentrancy"
+        # The suspicious item is promoted to confirmed and must not have its
+        # 0.9 confidence overwritten by the (weaker) cross-ref score.
+        assert result.confirmedLeads
+        c = result.confirmedLeads[0]
+        assert c.confidence >= 0.9
+        assert c.correlationGroup == "src/V.sol:DASP-1: Reentrancy"
+
+    def test_unpromoted_suspicious_confidence_not_dropped(self, tmp_path):
+        """A suspicious item matching no cross-ref keeps its confidence (#1042).
+
+        Regression: the remaining-suspicious path overwrote confidence with the
+        cross-ref score, silently dropping a 0.6 item to 0.0 when nothing matched.
+        """
+        triage = _triage_dict(
+            suspicious=[{
+                "detector": "timestamp",
+                "file": "src/Unrelated.sol",
+                "line": 3,
+                "reason": "block.timestamp used",
+                "category": "DASP-8: Time manipulation",
+                "correlationGroup": "",
+                "confidence": 0.6,
+            }],
+        )
+        # No threat-model context → nothing to promote or match against.
+        result = run_cross_referencing(
+            triage, {}, {}, {},
+            output_dir=tmp_path, skip_tools=True,
+        )
+        assert not result.confirmedLeads
+        assert len(result.suspicious) == 1
+        assert result.suspicious[0].confidence == 0.6
 
 
 # ── match_invariant ────────────────────────────────────────────────────────

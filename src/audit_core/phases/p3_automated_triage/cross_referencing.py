@@ -16,6 +16,7 @@ from pathlib import Path
 
 from audit_core.models import (
     ConfirmedLead,
+    DismissedItem,
     ExtraReviewTarget,
     SuspiciousItem,
     Triage,
@@ -439,11 +440,20 @@ def match_invariant(
 # ── attack tree leaf matching ──────────────────────────────────────────────
 
 def _collect_leaves(node: dict) -> list[dict]:
-    """Recursively collect all LEAF nodes from an attack tree node."""
+    """Recursively collect all leaf nodes from an attack tree node.
+
+    A leaf is any *childless* node — matching ``_walk_leaves`` used by
+    coverage scoring.  Keying on ``type == "LEAF"`` alone made attack-tree
+    promotion silently dead for trees whose leaves keep the default
+    ``type == "OR"`` while coverage still counted them (#1045).
+    """
+    if not node:
+        return []
+    children = node.get("children", [])
+    if not children:
+        return [node]
     leaves: list[dict] = []
-    if node.get("type") == "LEAF":
-        leaves.append(node)
-    for child in node.get("children", []):
+    for child in children:
         leaves.extend(_collect_leaves(child))
     return leaves
 
@@ -544,10 +554,15 @@ def match_recon_exploit(
         protocol = exploit.get("protocol", "")
         if not category:
             continue
-        # Match category keywords in the finding
+        # Match category keywords in the finding.  A single overlapping token
+        # from a multi-word category ("oracle" out of "oracle manipulation")
+        # is too weak to auto-confirm a lead, so require every token of a
+        # multi-word category to hit; a single-word category (its one token
+        # being the whole category) is already a full-category match. (#1049)
         cat_tokens = [t for t in category.split() if len(t) > 3]
         hits = sum(1 for t in cat_tokens if t in combined)
-        if hits >= 1:
+        min_hits = 2 if len(cat_tokens) >= 2 else 1
+        if cat_tokens and hits >= min_hits:
             return f"matches historical exploit on {protocol} ({category})"
         # Also check relevance field
         if relevance:
@@ -846,9 +861,25 @@ def run_cross_referencing(
     # ── re-evaluate suspicious items ────────────────────────────────────
     promoted: list[ConfirmedLead] = []
     remaining_suspicious: list[SuspiciousItem] = []
+    newly_dismissed: list[DismissedItem] = []
     promoted_count = 0
 
     for s in existing_suspicious:
+        # Custom "dismiss" rule wins outright.  A user who wrote an explicit
+        # dismiss rule for this pattern wants it suppressed entirely — ahead of
+        # any promotion, high-signal, or never-promote handling.  Previously
+        # "dismiss" only subtracted confidence and the item could still be
+        # promoted by a cluster match. (#1046)
+        dismiss_reason = custom_rule_dismisses(s.detector, s.file, s.reason, rules)
+        if dismiss_reason:
+            newly_dismissed.append(DismissedItem(
+                detector=s.detector,
+                file=s.file,
+                line=s.line,
+                dismissalReason=dismiss_reason,
+            ))
+            continue
+
         # Hard block: never promote informational reentrancy variants even
         # if they match a risk cluster.  Emitting an event (or any benign
         # state change) after an external call is not an exploitable desync.
@@ -901,7 +932,10 @@ def run_cross_referencing(
                 line=s.line,
                 matchesRiskCluster=xref.risk_cluster,
                 reason=promo_reason,
-                confidence=xref.confidence_score(),
+                # Never drop below the upstream confidence — cross-ref evidence
+                # can only raise it. An item with no matching cross-ref must not
+                # have its confidence overwritten to 0.0. (#1042)
+                confidence=max(s.confidence, xref.confidence_score()),
                 category=s.category,
                 correlationGroup=s.correlationGroup,
             ))
@@ -916,20 +950,26 @@ def run_cross_referencing(
                 file=s.file,
                 line=s.line,
                 reason=reason,
-                confidence=xref.confidence_score(),
+                # Preserve the upstream confidence; a suspicious item matching
+                # no cross-ref must not silently drop to 0.0. (#1042)
+                confidence=max(s.confidence, xref.confidence_score()),
                 category=s.category,
                 correlationGroup=s.correlationGroup,
             ))
 
-    _log(f"promoted {promoted_count} suspicious → confirmed")
+    _log(
+        f"promoted {promoted_count} suspicious → confirmed"
+        + (f", dismissed {len(newly_dismissed)} via custom rules"
+           if newly_dismissed else "")
+    )
 
     # ── merge confirmed lists ───────────────────────────────────────────
     all_confirmed = enriched_confirmed + promoted
 
-    # ── carry forward dismissed (no changes in this phase) ──────────────
+    # ── carry forward dismissed + newly dismissed by custom rules ───────
     all_dismissed = [
         _reconstruct_dismissed(d) for d in existing_dismissed
-    ]
+    ] + newly_dismissed
 
     # ── extra review targets: add top-risk contracts not yet tracked ────
     tracked_files = set()
@@ -991,8 +1031,6 @@ def run_cross_referencing(
 
 def _reconstruct_dismissed(d: dict):
     """Rebuild a DismissedItem from a dict (carry forward)."""
-    from audit_core.models import DismissedItem
-
     return DismissedItem(
         detector=d.get("detector", ""),
         file=d.get("file", ""),
