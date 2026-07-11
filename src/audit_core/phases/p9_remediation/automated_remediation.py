@@ -326,9 +326,8 @@ def assess_operational_readiness(
             r"Pausable|pause\s*\(|emergencyWithdraw|circuitBreaker",
             re.IGNORECASE,
         ),
-        "monitoring": re.compile(
-            r"emit\s+\w+\s*\(", re.IGNORECASE,
-        ),
+        # (event extraction is done by the inline `emit\s+(\w+)` below, which
+        # captures the event name; a separate capture-less pattern here was dead)
     }
 
     key_mgmt: list[str] = []
@@ -439,6 +438,35 @@ def compute_scanner_health(
 
     _log(f"scanner health: {sh.hitRate} hit rate, {sh.falsePositiveRate} FP rate")
     return sh
+
+
+# ── idempotent re-run: merge over the 9B/9C on-disk fields ────────────────
+
+# Keys written by 9B (review) and 9C (statuses/residualRisks/signoff) that 9A
+# does not own and must not clobber when re-run over an existing remediation.json.
+_PRESERVE_9BC = ("review", "statuses", "residualRisks", "signoff")
+
+
+def merge_remediation(existing: dict | None, rebuilt: dict) -> dict:
+    """Merge a freshly-rebuilt 9A remediation over an existing remediation.json.
+
+    9A (``remediation-check``) rebuilds the fix-verification / deployment report
+    from scratch; a blind overwrite discarded the 9B review and the auditor's 9C
+    statuses, residual risks, and sign-off written to the same file. 9A owns the
+    whole ``fixes``/``deployment`` set (no per-id merge needed), so this refreshes
+    those and preserves the 9B/9C fields (and any extra auditor keys) verbatim.
+    Idempotent with no upstream change. (#1219)
+    """
+    if not existing:
+        return rebuilt
+    out = dict(rebuilt)
+    for k in _PRESERVE_9BC:
+        if k in existing:
+            out[k] = existing[k]
+    for k, v in existing.items():
+        if k not in out:
+            out[k] = v
+    return out
 
 
 # ── orchestrator ────────────────────────────────────────────────────────

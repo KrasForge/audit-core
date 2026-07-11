@@ -20,6 +20,7 @@ from audit_core.phases.p9_remediation.automated_remediation import (
     assess_operational_readiness,
     capture_knowledge,
     compute_scanner_health,
+    merge_remediation,
     run_automated_remediation,
     verify_deployment,
     verify_fixes,
@@ -473,3 +474,33 @@ contract Gov is Ownable {
     assert len(result.knowledgeCaptured.invariantTemplates) == 1
     assert "Gov.sol" in result.operationalReadiness.keyManagement
     assert "Updated" in result.operationalReadiness.monitoring
+
+
+# ── merge_remediation: re-running 9A preserves 9B/9C fields (#1219) ─────────
+
+
+class TestMergeRemediation:
+    def test_no_existing_returns_rebuilt(self):
+        rebuilt = {"fixes": [{"findingId": "H-01", "status": "fix-identified"}]}
+        assert merge_remediation(None, rebuilt) == rebuilt
+
+    def test_preserves_9b_9c_fields_and_refreshes_fixes(self):
+        existing = {
+            "fixes": [{"findingId": "H-01", "status": "stale"}],
+            "review": {"reviews": [{"findingId": "H-01"}]},
+            "statuses": [{"findingId": "H-01", "status": "fixed", "verdict": "accept"}],
+            "residualRisks": [{"id": "R-1"}],
+            "signoff": {"auditor": "alice", "signed": True},
+        }
+        rebuilt = {"fixes": [{"findingId": "H-01", "status": "fix-identified"}]}
+        merged = merge_remediation(existing, rebuilt)
+        assert merged["fixes"] == rebuilt["fixes"]              # 9A refreshes fixes
+        assert merged["signoff"] == {"auditor": "alice", "signed": True}
+        assert merged["statuses"][0]["status"] == "fixed"
+        assert merged["review"]["reviews"][0]["findingId"] == "H-01"
+        assert merged["residualRisks"] == [{"id": "R-1"}]
+
+    def test_idempotent_without_upstream_change(self):
+        rebuilt = {"fixes": [{"findingId": "H-01"}], "signoff": {"signed": False}}
+        once = merge_remediation(None, rebuilt)
+        assert merge_remediation(once, rebuilt) == once
