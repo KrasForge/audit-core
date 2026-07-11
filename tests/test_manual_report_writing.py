@@ -140,8 +140,10 @@ SAMPLE_SCOPE_PRIVATE = {"platform": "private"}
 SAMPLE_SCOPE_UNKNOWN = {"platform": ""}
 
 SAMPLE_FINGERPRINT = {
-    "architecture": "ERC-4626 vault with lending pool",
+    # Fingerprint has no `architecture` field; real fields are category +
+    # compositionModel.
     "category": "DeFi",
+    "compositionModel": "ERC-4626 vault with lending pool",
     "dependencies": [
         {"name": "OpenZeppelin", "version": "4.9.0"},
         {"name": "Chainlink", "version": "0.8"},

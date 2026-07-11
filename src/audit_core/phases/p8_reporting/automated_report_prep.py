@@ -8,7 +8,9 @@ Fully automated, unattended pre-computation:
   8A.4 — Platform Template Selection   (rule-based template choice)
   8A.5 — Submission Order Pre-Sort     (severity + confidence ordering, duplicate flags)
 
-→ writes ``report-prep.json``
+→ returns a ``ReportPrep``; when an ``output_dir`` is given it saves a debug
+  copy to ``raw/report-prep-summary.txt``. The canonical ``report-prep.json``
+  artefact is written by the CLI / MCP caller.
 """
 
 from __future__ import annotations
@@ -551,7 +553,12 @@ def run_automated_report_prep(
     output_dir: Path | None = None,
     llm: bool = False,
 ) -> ReportPrep:
-    """Phase 8A orchestrator — run all automated report prep modules."""
+    """Phase 8A orchestrator — run all automated report prep modules.
+
+    ``threat_model`` is accepted as part of the documented 8A input set, but
+    the system-overview / trust-boundary / assumption enrichment it feeds is
+    realised in 8C (``manual_report_writing``); 8A itself does not consume it.
+    """
     _log("starting automated report prep")
 
     # Extract triaged findings list
