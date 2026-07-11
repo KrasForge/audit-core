@@ -17,6 +17,7 @@ from audit_core.phases.p2_threat_modeling.config_interaction_analysis import (
     analyze_config_interactions,
 )
 from audit_core.phases.p2_threat_modeling.cross_chain_code_scan import (
+    _detect_compose_ordering_review,
     _detect_compose_revert_risk,
     _detect_config_no_grace,
     _detect_cross_chain_relay_risk,
@@ -27,6 +28,7 @@ from audit_core.phases.p2_threat_modeling.cross_chain_code_scan import (
     _detect_unguarded_config_setter,
     _detect_unprotected_value_path,
     _detect_unsafe_decode,
+    _detect_weak_dvn_threshold,
     _extract_ga_chains,
     _extract_ga_value_cycles,
     _sol_files,
@@ -160,6 +162,71 @@ contract ComposeReverter {
         if (val > 1000) {
             revert("too much");
         }
+    }
+}
+"""
+
+
+# LayerZero-v2 ULN config with a SINGLE required DVN — the security stack is
+# below a safe verification threshold (bug class 11.13).
+WEAK_DVN_CONTRACT = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract WeakDvnOApp {
+    struct UlnConfig {
+        uint64 confirmations;
+        uint8 requiredDVNCount;
+        uint8 optionalDVNCount;
+        uint8 optionalDVNThreshold;
+        address[] requiredDVNs;
+        address[] optionalDVNs;
+    }
+
+    function setUlnConfig(address dvn) external onlyOwner {
+        UlnConfig memory cfg = UlnConfig({
+            confirmations: 15,
+            requiredDVNCount: 1,
+            optionalDVNCount: 0,
+            optionalDVNThreshold: 0,
+            requiredDVNs: new address[](1),
+            optionalDVNs: new address[](0)
+        });
+        endpoint.setConfig(cfg);
+    }
+}
+"""
+
+
+# Same ULN surface but with TWO required DVNs — a compliant threshold that must
+# NOT be flagged.
+COMPLIANT_DVN_CONTRACT = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract SecureDvnOApp {
+    struct UlnConfig {
+        uint64 confirmations;
+        uint8 requiredDVNCount;
+        uint8 optionalDVNCount;
+        uint8 optionalDVNThreshold;
+        address[] requiredDVNs;
+        address[] optionalDVNs;
+    }
+
+    function setUlnConfig(address dvnA, address dvnB) external onlyOwner {
+        address[] memory dvns = new address[](2);
+        dvns[0] = dvnA;
+        dvns[1] = dvnB;
+        UlnConfig memory cfg = UlnConfig({
+            confirmations: 15,
+            requiredDVNCount: 2,
+            optionalDVNCount: 0,
+            optionalDVNThreshold: 0,
+            requiredDVNs: dvns,
+            optionalDVNs: new address[](0)
+        });
+        endpoint.setConfig(cfg);
     }
 }
 """
@@ -630,6 +697,70 @@ class TestDetectUnboundedRetry:
     def test_no_retry_no_flag(self, empty_repo: Path) -> None:
         bugs = _detect_unbounded_retry(empty_repo, [], [])
         assert len(bugs) == 0
+
+
+class TestDetectWeakDvnThreshold:
+    def test_flags_single_required_dvn(self, tmp_path: Path) -> None:
+        # #1009 (11.13): a ULN config with requiredDVNCount == 1 collapses the
+        # security stack to a single point of trust and must be flagged.
+        repo = _write_sol(tmp_path, "WeakDvnOApp.sol", WEAK_DVN_CONTRACT)
+        files = list((repo / "contracts").rglob("*.sol"))
+        bugs = _detect_weak_dvn_threshold(repo, files)
+        assert len(bugs) == 1
+        assert bugs[0].category == "weak-dvn-threshold"
+        assert bugs[0].severity == "high"
+
+    def test_compliant_two_dvn_not_flagged(self, tmp_path: Path) -> None:
+        # A ULN config with requiredDVNCount == 2 (two independent DVNs) meets
+        # the threshold and must NOT be flagged.
+        repo = _write_sol(tmp_path, "SecureDvnOApp.sol", COMPLIANT_DVN_CONTRACT)
+        files = list((repo / "contracts").rglob("*.sol"))
+        bugs = _detect_weak_dvn_threshold(repo, files)
+        assert bugs == []
+
+    def test_no_dvn_config_no_flag(self, lz_repo: Path) -> None:
+        # A contract with no ULN/DVN config surface must not be flagged.
+        files = list((lz_repo / "contracts").rglob("*.sol"))
+        assert _detect_weak_dvn_threshold(lz_repo, files) == []
+
+
+class TestDetectComposeOrderingReview:
+    def test_marks_compose_path_for_review(self, compose_repo: Path) -> None:
+        # #1009 (11.14): an lzCompose handler is delivered as a separate message,
+        # so ordering/reentrancy — not just revert-blocking — must be surfaced.
+        # ComposeReverter's lzCompose has no reentrancy guard → medium.
+        oapp_hits = scan_oapp_features(compose_repo)
+        files = list((compose_repo / "contracts").rglob("*.sol"))
+        bugs = _detect_compose_ordering_review(compose_repo, oapp_hits, files)
+        assert len(bugs) == 1
+        assert bugs[0].category == "compose-ordering-review"
+        assert bugs[0].function == "lzCompose"
+        assert bugs[0].severity == "medium"
+
+    def test_no_compose_no_flag(self, empty_repo: Path) -> None:
+        assert _detect_compose_ordering_review(empty_repo, [], []) == []
+
+    def test_guarded_compose_is_low_review(self, tmp_path: Path) -> None:
+        # A compose handler WITH a reentrancy guard is a residual low-severity
+        # manual-review marker, not a medium reentrancy concern.
+        repo = _write_sol(tmp_path, "GuardedCompose.sol", (
+            "// SPDX-License-Identifier: MIT\n"
+            "pragma solidity ^0.8.0;\n"
+            "contract GuardedCompose {\n"
+            "    function lzCompose(address, bytes32, bytes calldata m, address,\n"
+            "        bytes calldata) external nonReentrant {\n"
+            "        (uint256 v) = abi.decode(m, (uint256));\n"
+            "        _process(v);\n"
+            "    }\n"
+            "    function _process(uint256 v) internal {}\n"
+            "}\n"
+        ))
+        oapp_hits = scan_oapp_features(repo)
+        files = list((repo / "contracts").rglob("*.sol"))
+        bugs = _detect_compose_ordering_review(repo, oapp_hits, files)
+        assert len(bugs) == 1
+        assert bugs[0].category == "compose-ordering-review"
+        assert bugs[0].severity == "low"
 
 
 # ═══════════════════════════════════════════════════════════════════════
