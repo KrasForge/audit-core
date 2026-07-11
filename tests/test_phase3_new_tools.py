@@ -262,10 +262,50 @@ SARIF_SAMPLE = json.dumps({
 })
 
 
+# CodeQL-style SARIF: results omit `level`, reference rules by index, and encode
+# severity in the rule's defaultConfiguration.level / security-severity. (#1029)
+SARIF_CODEQL_STYLE = json.dumps({
+    "runs": [{
+        "tool": {"driver": {"name": "codeql", "rules": [
+            {"id": "sol/tainted-path",
+             "defaultConfiguration": {"level": "error"},
+             "properties": {"security-severity": "9.3"}},
+            {"id": "sol/weak-hash",
+             "properties": {"security-severity": "5.0"}},
+        ]}},
+        "results": [
+            {"ruleIndex": 0, "message": {"text": "tainted path"},
+             "locations": [{"physicalLocation": {
+                 "artifactLocation": {"uri": "src/A.sol"},
+                 "region": {"startLine": 5}}}]},
+            {"ruleId": "sol/weak-hash", "ruleIndex": 1,
+             "message": {"text": "weak hash"},
+             "locations": [{"physicalLocation": {
+                 "artifactLocation": {"uri": "src/B.sol"},
+                 "region": {"startLine": 9}}}]},
+        ],
+    }]
+})
+
+
 class TestParseSarif:
     def test_parse_findings(self):
         findings = parse_sarif(SARIF_SAMPLE)
         assert len(findings) == 2
+
+    def test_ruleindex_resolves_id_and_default_level(self):
+        # #1029: no result level; resolve the rule by index and take its
+        # defaultConfiguration.level (error -> High), keeping the detector id.
+        findings = parse_sarif(SARIF_CODEQL_STYLE)
+        by_det = {f.detector: f for f in findings}
+        assert "sol/tainted-path" in by_det
+        assert by_det["sol/tainted-path"].severity == "High"
+
+    def test_security_severity_fallback(self):
+        # #1029: severity from security-severity when no level is present.
+        findings = parse_sarif(SARIF_CODEQL_STYLE)
+        by_det = {f.detector: f for f in findings}
+        assert by_det["sol/weak-hash"].severity == "Medium"
 
     def test_severity_mapping(self):
         findings = parse_sarif(SARIF_SAMPLE)
@@ -323,6 +363,34 @@ class TestRunCodeql:
              patch(f"{CPM}.run", return_value=_completed(rc=1)):
             result = run_codeql(tmp_path, output_dir=tmp_path)
         assert result.findings == []
+
+    def test_analyze_fails_not_recorded_clean(self, tmp_path: Path):
+        # #1028: a failed analyze (e.g. no queries) must not record a clean run.
+        sarif_path = tmp_path / "codeql-results.sarif"
+        sarif_path.write_text(SARIF_SAMPLE)  # even if a stale SARIF exists
+
+        def fake_run(cmd, **kwargs):
+            return _completed(rc=0 if "create" in cmd else 1)
+
+        with patch(f"{CPM}.which", return_value=True), \
+             patch(f"{CPM}.run", side_effect=fake_run):
+            result = run_codeql(tmp_path, output_dir=tmp_path)
+        assert result.findings == []
+
+    def test_analyze_passes_query_pack(self, tmp_path: Path):
+        # #1028: the analyze invocation must pass a query pack, else CodeQL runs
+        # no queries and always returns 0 findings.
+        captured: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            captured.append(cmd)
+            return _completed(rc=0)
+
+        with patch(f"{CPM}.which", return_value=True), \
+             patch(f"{CPM}.run", side_effect=fake_run):
+            run_codeql(tmp_path, output_dir=tmp_path)
+        analyze = next(c for c in captured if "analyze" in c)
+        assert any("queries" in a for a in analyze)
 
 
 # ============================================================================

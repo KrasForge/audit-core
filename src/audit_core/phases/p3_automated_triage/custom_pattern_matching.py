@@ -34,8 +34,43 @@ _SARIF_LEVEL_MAP: dict[str, str] = {
 }
 
 
+def _sarif_rules(sarif_run: dict) -> list[dict]:
+    """Rule metadata from the driver and any extension tool components."""
+    tool = sarif_run.get("tool", {}) or {}
+    rules = list(tool.get("driver", {}).get("rules", []) or [])
+    for ext in tool.get("extensions", []) or []:
+        rules.extend(ext.get("rules", []) or [])
+    return rules
+
+
+def _severity_from_score(props: dict | None) -> str | None:
+    """Map a SARIF ``security-severity`` (CVSS-like 0-10) to a severity band."""
+    if not props:
+        return None
+    raw = props.get("security-severity")
+    if raw is None:
+        return None
+    try:
+        score = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if score >= 7.0:
+        return "High"
+    if score >= 4.0:
+        return "Medium"
+    if score > 0:
+        return "Low"
+    return "Informational"
+
+
 def parse_sarif(raw: str) -> list[StaticAnalysisFinding]:
-    """Parse a SARIF JSON string into findings."""
+    """Parse a SARIF JSON string into findings.
+
+    Each result's rule is resolved by ``ruleId`` or ``ruleIndex``, and its severity
+    from the result ``level``, else the rule's ``defaultConfiguration.level``, else
+    the ``security-severity`` property. CodeQL routinely omits the result level and
+    encodes severity in ``security-severity``, and references rules by index. (#1029)
+    """
     findings: list[StaticAnalysisFinding] = []
     try:
         data = json.loads(raw)
@@ -46,9 +81,30 @@ def parse_sarif(raw: str) -> list[StaticAnalysisFinding]:
         tool_name = (
             sarif_run.get("tool", {}).get("driver", {}).get("name", "")
         )
+        rules = _sarif_rules(sarif_run)
         for result in sarif_run.get("results", []):
             rule_id = result.get("ruleId", "")
-            level = result.get("level", "warning")
+            idx = result.get("ruleIndex")
+            rule: dict = {}
+            if isinstance(idx, int) and 0 <= idx < len(rules):
+                rule = rules[idx] or {}
+            elif rule_id:
+                rule = next((r for r in rules if r.get("id") == rule_id), {}) or {}
+            if not rule_id:
+                rule_id = rule.get("id", "") or rule.get("name", "")
+
+            # Severity: result level, else rule default level, else security-severity.
+            level = result.get("level")
+            severity = _SARIF_LEVEL_MAP.get(level) if level else None
+            if severity is None:
+                dc_level = rule.get("defaultConfiguration", {}).get("level")
+                severity = _SARIF_LEVEL_MAP.get(dc_level) if dc_level else None
+            if severity is None:
+                severity = (_severity_from_score(rule.get("properties"))
+                            or _severity_from_score(result.get("properties")))
+            if severity is None:
+                severity = "Medium"
+
             message = result.get("message", {}).get("text", "")
             file_path = ""
             line_no = 0
@@ -59,7 +115,7 @@ def parse_sarif(raw: str) -> list[StaticAnalysisFinding]:
                 line_no = phys.get("region", {}).get("startLine", 0)
             findings.append(StaticAnalysisFinding(
                 detector=rule_id or tool_name,
-                severity=_SARIF_LEVEL_MAP.get(level, "Medium"),
+                severity=severity,
                 file=file_path,
                 line=line_no,
                 description=message[:500],
@@ -386,6 +442,7 @@ def run_codeql(
     repo: Path,
     *,
     output_dir: Path | None = None,
+    query_suite: str = "codeql/solidity-queries",
 ) -> StaticAnalysisRun:
     """Run CodeQL analysis and parse SARIF output."""
     db_dir = repo / "codeql-db"
@@ -407,15 +464,24 @@ def run_codeql(
             tool="codeql", command=" ".join(create_cmd), pathFilters=[], findings=[],
         )
 
-    # Analyze
+    # Analyze. A query suite/pack is REQUIRED — without it `database analyze`
+    # errors ("no queries") and writes no SARIF, which would otherwise be recorded
+    # as a clean 0-finding run. The analyze return code is checked too. (#1028)
     _log("codeql database analyze")
     analyze_cmd = [
         "codeql", "database", "analyze", str(db_dir),
+        query_suite,
         "--format=sarif-latest",
         f"--output={sarif_path}",
     ]
     result = run(analyze_cmd, cwd=repo, timeout=600)
     save_raw(output_dir, "codeql-analyze", (result.stdout or "") + "\n" + (result.stderr or ""))
+
+    if result.returncode != 0:
+        _log(f"codeql database analyze failed (exit {result.returncode})")
+        return StaticAnalysisRun(
+            tool="codeql", command=" ".join(analyze_cmd), pathFilters=[], findings=[],
+        )
 
     findings: list[StaticAnalysisFinding] = []
     if sarif_path.is_file():
