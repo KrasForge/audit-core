@@ -91,12 +91,14 @@ def forta_oracle_deviation_agent(monitor: dict) -> str:
 # ── 10B.2  OZ Defender Sentinel ────────────────────────────────────────
 
 
-def defender_sentinel_config(monitor: dict, addresses: list[str]) -> dict:
+def defender_sentinel_config(
+    monitor: dict, addresses: list[str], network: str = "mainnet",
+) -> dict:
     return {
         "type": "BLOCK",
         "name": f"privileged-action-{_ident(monitor.get('id', ''))}",
         "paused": False,
-        "network": "mainnet",
+        "network": network or "mainnet",
         "addresses": addresses or ["0xYOUR_CONTRACT"],
         "conditions": {
             "function": {"signatures": []},
@@ -294,6 +296,38 @@ def _write(scaffold_dir: Path | None, rel: str, content: str) -> str:
     return f"scaffolds/{rel}"
 
 
+def _sentinel_targets(scope: dict, report: dict) -> tuple[list[str], str]:
+    """On-chain ``0x…`` addresses + network for the Defender Sentinel config.
+
+    Sourced from ``scope.chains[].addresses`` (and the report's deployment
+    block if present) — NOT the watched-contracts list, which holds Solidity
+    file paths, not addresses. Falls back to the ``0xYOUR_CONTRACT`` placeholder
+    and ``mainnet`` when nothing concrete is known.
+    """
+    addresses: list[str] = []
+    network = ""
+
+    def _collect(addr: object) -> None:
+        values = addr.values() if isinstance(addr, dict) else (
+            addr if isinstance(addr, list) else []
+        )
+        for v in values:
+            if isinstance(v, str) and v.startswith("0x") and v not in addresses:
+                addresses.append(v)
+
+    for chain in scope.get("chains") or []:
+        if isinstance(chain, dict):
+            if not network and chain.get("name"):
+                network = str(chain["name"]).strip()
+            _collect(chain.get("addresses"))
+
+    deployment = report.get("deployment") if isinstance(report, dict) else None
+    if isinstance(deployment, dict):
+        _collect(deployment.get("addresses"))
+
+    return addresses, (network or "mainnet")
+
+
 def run_semi_automated_monitoring(
     repo: Path,
     monitoring: dict,
@@ -316,6 +350,8 @@ def run_semi_automated_monitoring(
     continuous = monitoring.get("continuousAudit", {}) if isinstance(monitoring, dict) else {}
     watched = continuous.get("watchedContracts", []) or []
     diff_triggers = continuous.get("diffTriggers", []) or []
+    # Real on-chain addresses + network for Sentinel (watched holds file paths).
+    sentinel_addresses, sentinel_network = _sentinel_targets(scope, report)
 
     scaffolds: list[MonitorScaffold] = []
 
@@ -343,7 +379,9 @@ def run_semi_automated_monitoring(
             ))
         elif mtype == "privileged-action":
             cfg_rel = f"defender/sentinel_{_ident(mid)}.json"
-            cfg = defender_sentinel_config(mon, watched)
+            cfg = defender_sentinel_config(
+                mon, sentinel_addresses, sentinel_network,
+            )
             cfg_path = _write(scaffold_dir, cfg_rel, json.dumps(cfg, indent=2))
             scaffolds.append(MonitorScaffold(
                 id=f"S-{mid}-cfg", type="defender-sentinel", tool="OZ Defender",
