@@ -94,6 +94,33 @@ def test_eth_transfer_pattern():
     assert ETH_TRANSFER_PATTERN.search("payable(to).transfer(amount);")
 
 
+def test_eth_transfer_pattern_ignores_erc20_transfer():
+    # #921: a 2-arg ERC-20 transfer must NOT match the ETH-transfer pattern.
+    assert not ETH_TRANSFER_PATTERN.search("token.transfer(to, amount);")
+    assert not ETH_TRANSFER_PATTERN.search("IERC20(asset).transfer(recipient, 100);")
+    # native 1-arg .transfer (including nested calls) still matches.
+    assert ETH_TRANSFER_PATTERN.search("payable(to).transfer(amount);")
+    assert ETH_TRANSFER_PATTERN.search("recipient.transfer(address(this).balance);")
+
+
+def test_scan_file_erc20_only_not_native_eth(tmp_path):
+    # #921: a pure-ERC20 protocol must not be flagged tokenSurface.nativeEth.
+    sol = tmp_path / "Vault.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract Vault {
+    function withdraw(address to, uint256 amt) external {
+        token.transferFrom(msg.sender, address(this), amt);
+        token.transfer(to, amt);
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "Vault.sol")
+    assert not result.native_eth
+
+
 def test_self_balance_pattern():
     assert SELF_BALANCE_PATTERN.search("token.balanceOf(address(this))")
     assert SELF_BALANCE_PATTERN.search("IERC20(asset).balanceOf( address(this) )")
@@ -902,6 +929,76 @@ contract Router {
     )
     result = _scan_file(sol, "Router.sol")
     assert len(result.useless_deadlines) == 0
+
+
+def test_useless_deadline_valid_expiry_not_flagged():
+    # #949: `require(deadline >= block.timestamp)` is valid expiry enforcement,
+    # not a useless deadline — the old `deadline.*block.timestamp` arm flagged it.
+    assert not USELESS_DEADLINE_PATTERN.search(
+        "require(deadline >= block.timestamp)")
+    assert not USELESS_DEADLINE_PATTERN.search(
+        'require(deadline >= block.timestamp, "expired")')
+
+
+def test_scan_file_valid_expiry_deadline_not_flagged(tmp_path):
+    # #949: valid expiry enforcement (no arithmetic slack) must not be flagged.
+    sol = tmp_path / "Router.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract Router {
+    function doSwap(uint256 amount, uint256 deadline) external {
+        require(deadline >= block.timestamp, "expired");
+        router.swap(amount, 0, deadline);
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "Router.sol")
+    assert len(result.useless_deadlines) == 0
+
+
+def test_scan_file_oz_ecdsa_recover_not_flagged_high(tmp_path):
+    # #905: OZ ECDSA.recover enforces the s-range/v malleability guard
+    # internally — it is the recommended-safe API and must be recorded as info,
+    # not as a high malleability risk (only raw ecrecover is high).
+    sol = tmp_path / "Verifier.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+import "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+contract Verifier {
+    function check(bytes32 h, bytes memory sig) external pure returns (address) {
+        return ECDSA.recover(h, sig);
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "Verifier.sol")
+    high = [e for e in result.signature_entries
+            if e.category == "ecrecover" and e.risk == "high"]
+    assert not high
+    lib = [e for e in result.signature_entries if e.category == "ecdsa-library"]
+    assert lib and lib[0].risk == "info"
+
+
+def test_scan_file_raw_ecrecover_still_flagged_high(tmp_path):
+    # #905: raw builtin ecrecover with no s-value guard is still high.
+    sol = tmp_path / "Raw.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract Raw {
+    function check(bytes32 h, uint8 v, bytes32 r, bytes32 s) external pure {
+        address signer = ecrecover(h, v, r, s);
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "Raw.sol")
+    high = [e for e in result.signature_entries
+            if e.category == "ecrecover" and e.risk == "high"]
+    assert high
 
 
 def test_build_mev_useless_deadlines():
