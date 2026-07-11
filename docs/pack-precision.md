@@ -103,9 +103,17 @@ corpus size, total findings) so a regression is easy to localize:
 
 ```
 pack-precision summary (detectors, clean-corpus size, findings):
-  solana     detectors= 26  clean_corpus= 4  findings=0
-  cairo      detectors= 23  clean_corpus= 4  findings=0
-  ...
+  solana     detectors= 26  clean_corpus= 7  findings=0
+  cairo      detectors= 23  clean_corpus= 7  findings=0
+  move_lang  detectors= 23  clean_corpus= 7  findings=0
+  cosmwasm   detectors= 23  clean_corpus= 7  findings=0
+  ink        detectors= 24  clean_corpus= 7  findings=0
+  rust_wasm  detectors= 22  clean_corpus= 7  findings=0
+  soroban    detectors= 24  clean_corpus= 7  findings=0
+  stylus     detectors= 24  clean_corpus= 7  findings=0
+  sway       detectors= 24  clean_corpus= 7  findings=0
+  ton        detectors= 24  clean_corpus= 7  findings=0
+  cardano    detectors= 23  clean_corpus= 7  findings=0
 ```
 
 The whole-suite assertion is simply that the grand total of findings across
