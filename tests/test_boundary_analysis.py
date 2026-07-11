@@ -14,7 +14,36 @@ from audit_core.phases.p2_threat_modeling.boundary_analysis import (
     _match_boundary_to_patterns,
     _match_defihacklabs,
     run_boundary_analysis,
+    score_external_state_dependency_risk,
 )
+
+
+class TestExternalStateDependencyRisk:
+    def test_fileless_lead_does_not_match_every_dep(self):
+        # #969: a confirmed lead with an empty file must not link to every
+        # dependency via `dep_file.endswith("")`.
+        tm = {"externalStateDependencies": [
+            {"file": "src/Vault.sol", "function": "getPrice",
+             "externalCall": "oracle.latestAnswer", "dependencyType": "oracle",
+             "inTxManipulable": True, "validationFound": False},
+        ]}
+        triage = {"confirmedLeads": [
+            {"detector": "reentrancy", "file": "", "line": 0,
+             "reason": "unrelated reentrancy in withdraw"},
+        ]}
+        assert score_external_state_dependency_risk(tm, triage) == []
+
+    def test_real_file_overlap_still_matches(self):
+        tm = {"externalStateDependencies": [
+            {"file": "src/Vault.sol", "function": "getPrice",
+             "externalCall": "oracle.latestAnswer", "dependencyType": "oracle",
+             "inTxManipulable": True, "validationFound": False},
+        ]}
+        triage = {"confirmedLeads": [
+            {"detector": "oracle", "file": "src/Vault.sol", "line": 10,
+             "reason": "stale price"},
+        ]}
+        assert len(score_external_state_dependency_risk(tm, triage)) == 1
 
 # ── _match_boundary_to_patterns ────────────────────────────────────────────
 

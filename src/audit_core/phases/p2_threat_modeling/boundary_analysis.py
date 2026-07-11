@@ -535,8 +535,10 @@ def score_external_state_dependency_risk(
                 lead.get("detector", ""),
             ]).lower()
 
-            # File overlap or function/call keyword overlap
-            file_match = dep_file and (
+            # File overlap or function/call keyword overlap. Both paths must be
+            # truthy — a file-less lead makes `dep_file.endswith("")` always
+            # True, linking every dependency to it.
+            file_match = bool(dep_file) and bool(lead_file) and (
                 lead_file.endswith(dep_file) or dep_file.endswith(lead_file)
             )
             func_tokens = {w for w in dep_func.split() if len(w) > 3}
