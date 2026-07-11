@@ -12,7 +12,9 @@
         "threshold": "",
         "severity": "",
         "owner": "",
-        "runbookLink": ""
+        "runbookLink": "",
+        "findingId": "",
+        "sourceId": ""
       }
     ]
   },

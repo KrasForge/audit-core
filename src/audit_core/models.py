@@ -2594,6 +2594,67 @@ class ForkTesting:
         return asdict(self)
 
 
+# ── Canonical finding identity (spans p4 → p10) ──────────────────────────
+#
+# A single finding is represented by differently-prefixed ids at each phase:
+#   p4 review    F-001
+#   p6/p7        CAND-001  (back-ref sourceId → F-001)
+#   p8 report    H-01      (report-prep.findingIds maps CAND-001 → H-01)
+# Before #1284 the ONLY CAND→H mapping lived in ``report-prep.findingIds`` and
+# every cross-boundary consumer re-derived the join by hand (``findingId or id
+# or candidateId``), several silently emitting empty joins. These give the
+# pipeline ONE stable carrier + ONE derivation so joins stop re-deriving. (#1284)
+
+
+@dataclass
+class FindingIdentity:
+    """Canonical, phase-spanning identity for one finding (#1284).
+
+    Carries every id-space a finding travels through so a cross-phase consumer
+    keys on one structure instead of rebuilding the CAND-→H- map from
+    ``report-prep.findingIds``. All fields trailing-optional / default "".
+    """
+
+    sourcePhase: str = ""     # phase the finding originated in (e.g. p4_manual_review)
+    p4Id: str = ""            # original p4 finding id (F-001), == sourceId
+    candidateId: str = ""     # p6/p7 candidate id (CAND-001)
+    assignedId: str = ""      # p8 report id (H-01)
+
+    @property
+    def canonicalId(self) -> str:
+        """Most-specific assigned id, falling back to earlier id-spaces."""
+        return self.assignedId or self.candidateId or self.p4Id
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def _record_get(record: object, key: str) -> str:
+    """Read ``key`` off a dict or dataclass-like record as a stripped str."""
+    if isinstance(record, dict):
+        val = record.get(key, "")
+    else:
+        val = getattr(record, key, "")
+    return str(val or "").strip()
+
+
+def canonical_finding_id(record: object) -> str:
+    """Return the single stable join id for a finding-shaped record (#1284).
+
+    Encodes — in one place — the id precedence that was previously copy-pasted
+    as ``f.get("findingId") or f.get("id") or f.get("candidateId")`` across
+    every phase boundary: the explicit upstream ``findingId`` wins, then the
+    record's own ``id``, then ``candidateId``, then the ``sourceId`` back-ref.
+    Accepts either a plain dict artifact or a dataclass instance.
+    """
+    return (
+        _record_get(record, "findingId")
+        or _record_get(record, "id")
+        or _record_get(record, "candidateId")
+        or _record_get(record, "sourceId")
+    )
+
+
 # ── Phase 6A — Automated Exploit Prep ────────────────────────────────────
 
 
@@ -4586,6 +4647,14 @@ class Monitor:
     severity: str = ""  # critical | high | medium | low
     owner: str = ""
     runbookLink: str = ""
+    # Canonical finding identity for the finding this monitor guards, back-filled
+    # from the closed ``findingTraceability`` (join monitor.id == TraceLink
+    # .monitorRef). Lets a consumer key a monitor → its finding on a carried
+    # field instead of reverse-scanning findingTraceability by hand. ``findingId``
+    # is the report id (H-01); ``sourceId`` the original source id (F-001). Empty
+    # when the monitor guards no traced finding. (#1284)
+    findingId: str = ""
+    sourceId: str = ""
 
 
 @dataclass

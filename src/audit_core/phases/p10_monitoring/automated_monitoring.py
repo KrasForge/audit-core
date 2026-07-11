@@ -369,6 +369,29 @@ def close_finding_traceability(
     return closed
 
 
+def _backfill_monitor_finding_identity(
+    monitors: list[Monitor],
+    trace_links: list[TraceLink],
+) -> None:
+    """10.5 — stamp the canonical finding identity onto guarded monitors (#1284).
+
+    Each closed ``TraceLink`` carries the report finding id (``findingId`` = H-01)
+    and its source id (``sourceId`` = F-001), with ``monitorRef`` already resolved
+    to the live monitor id. Key that back onto the matching monitor so a consumer
+    reads ``Monitor.findingId`` directly. First writer wins when several findings
+    map to one monitor; monitors that guard no traced finding stay blank.
+    """
+    by_monitor: dict[str, TraceLink] = {}
+    for link in trace_links:
+        if link.monitorRef and link.findingId:
+            by_monitor.setdefault(link.monitorRef, link)
+    for m in monitors:
+        match = by_monitor.get(m.id)
+        if match and not m.findingId:
+            m.findingId = match.findingId
+            m.sourceId = match.sourceId
+
+
 # ── 10.1  incident-response runbook derivation ─────────────────────────
 
 _PAUSE_RE = re.compile(
@@ -677,6 +700,15 @@ def run_monitoring_setup(
     # TraceLink.monitorRef (the previously write-only invariant-description join
     # key) and resolve it through the coverage matrix to a live monitor id. (#1286)
     mon.findingTraceability = close_finding_traceability(report, mon.invariantCoverage)
+
+    # 10.5 — carry the canonical finding identity onto each Monitor it guards, so
+    # the monitor→finding join keys on Monitor.findingId (the report id) directly
+    # instead of every consumer reverse-scanning findingTraceability. The closed
+    # links already resolved monitorRef → the live monitor id; fold each link's
+    # finding identity back onto that monitor. (#1284)
+    _backfill_monitor_finding_identity(
+        mon.monitoringPlan.monitors, mon.findingTraceability,
+    )
 
     # 10.1 — Incident-response skeleton (seed from operational readiness).
     op = remediation.get("operationalReadiness", {}) if isinstance(remediation, dict) else {}
