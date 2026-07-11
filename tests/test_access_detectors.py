@@ -82,6 +82,58 @@ class TestPrivilegedSetter:
         """
         assert _shapes(src) == set()
 
+    def test_local_named_fee_is_not_a_setter(self):
+        # #1023 (FP): a *local* named `fee` in a permissionless swap is not a
+        # privileged state write — only assignments to state vars count.
+        src = """
+        contract C {
+            function swap(uint256 amountIn) external {
+                uint256 fee = amountIn * 3 / 1000;
+                _settle(amountIn - fee);
+            }
+        }
+        """
+        assert "unprotected-setter" not in _shapes(src)
+
+    def test_local_shadow_declaration_is_not_a_setter(self):
+        # #1023 (FP): a local declaration that shadows a state variable name is a
+        # local, not a state write.
+        src = """
+        contract C {
+            address owner;
+            function ping() external {
+                address owner = msg.sender;
+                emit Pinged(owner);
+            }
+        }
+        """
+        assert "unprotected-setter" not in _shapes(src)
+
+    def test_blacklist_require_is_not_auth(self):
+        # #1023 (FN): an unrelated `require(msg.sender != blacklisted)` is not an
+        # authorization check; the privileged setter must still be flagged.
+        src = """
+        contract C {
+            address feeRecipient;
+            address blacklisted;
+            function setFeeRecipient(address r) external {
+                require(msg.sender != blacklisted, "banned");
+                feeRecipient = r;
+            }
+        }
+        """
+        assert "unprotected-setter" in _shapes(src)
+
+    def test_privileged_mapping_write_flagged(self):
+        # A single-subscript privileged mapping write with no caller check.
+        src = """
+        contract C {
+            mapping(address => bool) blacklist;
+            function ban(address u) external { blacklist[u] = true; }
+        }
+        """
+        assert "unprotected-setter" in _shapes(src)
+
 
 def test_to_dict_shape():
     src = "contract C { function initialize(address o) external { owner = o; } }"
