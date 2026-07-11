@@ -268,19 +268,21 @@ def _runbook_function(kind: str) -> str:
 # ── orchestrator ───────────────────────────────────────────────────────
 
 
-def _invariant_expressions(invariants: dict) -> list[str]:
-    out: list[str] = []
-    for bucket in ("accounting", "authorization", "lifecycle", "economic"):
-        for inv in invariants.get(bucket, []) or []:
-            if isinstance(inv, dict):
-                out.append(
-                    inv.get("expression")
-                    or inv.get("description")
-                    or inv.get("property", "")
-                )
-            elif isinstance(inv, str):
-                out.append(inv)
-    return out
+_INV_TRIGGER_PREFIX = "invariant broken on-chain: "
+
+
+def _monitor_expression(mon: dict) -> str:
+    """Invariant text for a watcher comment, taken from the monitor's own
+    trigger — 10A stamps the description into the invariant monitor's trigger.
+
+    Deriving it from the monitor (rather than positionally indexing a separate,
+    uncapped invariant list) avoids pairing the wrong invariant text once 10A
+    emits more invariant-type monitors than the first-5 invariant group.
+    """
+    trigger = mon.get("trigger", "") or ""
+    if trigger.startswith(_INV_TRIGGER_PREFIX):
+        return trigger[len(_INV_TRIGGER_PREFIX):]
+    return trigger
 
 
 def _write(scaffold_dir: Path | None, rel: str, content: str) -> str:
@@ -316,8 +318,6 @@ def run_semi_automated_monitoring(
     diff_triggers = continuous.get("diffTriggers", []) or []
 
     scaffolds: list[MonitorScaffold] = []
-    inv_exprs = _invariant_expressions(invariants)
-    inv_idx = 0
 
     for mon in monitors:
         if not isinstance(mon, dict):
@@ -359,8 +359,7 @@ def run_semi_automated_monitoring(
                 sourceMonitorId=mid,
             ))
         elif mtype == "invariant":
-            expr = inv_exprs[inv_idx] if inv_idx < len(inv_exprs) else ""
-            inv_idx += 1
+            expr = _monitor_expression(mon)
             rel = f"invariants/watch_{_ident(mid)}.js"
             path = _write(scaffold_dir, rel, invariant_watcher(mon, expr))
             scaffolds.append(MonitorScaffold(
