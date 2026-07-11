@@ -30,6 +30,17 @@ def _load_json(
     return {}
 
 
+def _parse_json_arg(raw: str | None, label: str) -> object | None:
+    """Parse an inline-JSON CLI argument; warn and return None on bad JSON."""
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as exc:
+        print(f"warning: failed to parse --{label} JSON: {exc}", file=sys.stderr)
+        return None
+
+
 def _emit(path: Path, data: dict, *, markdown: bool = False) -> None:
     """Write JSON artifact to *path* and optionally a Markdown sibling."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -4731,15 +4742,25 @@ def _cmd_monitor_finalize(args: argparse.Namespace) -> None:
     report = _load_json(
         args.report, p8_dir / "report.json", None, "report.json",
     )
+    # Manual-tier levers: the concrete on-call escalation tree and the re-audit
+    # workflow, entered as inline JSON (#1246).
+    esc = _parse_json_arg(getattr(args, "escalation", None), "escalation")
+    escalation_tree = [str(x) for x in esc] if isinstance(esc, list) else None
+    wf = _parse_json_arg(getattr(args, "re_audit_workflow", None), "re-audit-workflow")
+    re_audit_workflow = wf if isinstance(wf, dict) else None
 
     result = run_manual_monitoring(
         repo, monitoring,
         report=report,
+        re_audit_workflow=re_audit_workflow,
         owner=args.owner or "",
         on_call=args.on_call or "",
         war_room=args.war_room or "",
         pause_drill_date=args.pause_drill_date or "",
+        escalation_tree=escalation_tree,
         runbook_base=args.runbook_base or "",
+        re_audit_scope=getattr(args, "re_audit_scope", None) or "",
+        last_diff_reviewed=getattr(args, "last_diff_reviewed", None) or "",
         output_dir=p10_dir,
     )
 
@@ -7456,6 +7477,22 @@ def main() -> None:
     p_mfi.add_argument("--war-room", type=str, default=None, dest="war_room")
     p_mfi.add_argument("--pause-drill-date", type=str, default=None, dest="pause_drill_date")
     p_mfi.add_argument("--runbook-base", type=str, default=None, dest="runbook_base")
+    p_mfi.add_argument(
+        "--escalation", type=str, default=None,
+        help="Concrete escalation tree as an inline JSON array of names/handles",
+    )
+    p_mfi.add_argument(
+        "--re-audit-workflow", type=str, default=None, dest="re_audit_workflow",
+        help="Re-audit workflow as an inline JSON object",
+    )
+    p_mfi.add_argument(
+        "--re-audit-scope", type=str, default=None, dest="re_audit_scope",
+        help="Diff/scope to re-audit; setting it flips status to re-audit-triggered",
+    )
+    p_mfi.add_argument(
+        "--last-diff-reviewed", type=str, default=None, dest="last_diff_reviewed",
+        help="Commit/diff ref confirming the last reviewed change",
+    )
     p_mfi.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",

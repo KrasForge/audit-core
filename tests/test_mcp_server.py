@@ -247,6 +247,24 @@ def test_scope_recon_tool(tmp_path: Path) -> None:
     assert out_path.exists()
 
 
+def test_monitor_finalize_threads_manual_levers(tmp_path: Path) -> None:
+    # #1246/#1245: MCP monitor_finalize accepts escalation / re_audit_workflow /
+    # re_audit_scope + last_diff_reviewed and threads them into monitoring.json
+    # (CLI↔MCP parity — previously these manual levers had no MCP field).
+    data = _call_tool("monitor_finalize", {
+        "repo": str(tmp_path),
+        "escalation": ["alice@oncall", "0xMultisig"],
+        "re_audit_workflow": {"name": "re-audit", "action": "diff-aware-audit"},
+        "re_audit_scope": "diff v1..v2",
+        "last_diff_reviewed": "abc123",
+    })
+    assert data["incidentResponse"]["escalationTree"] == ["alice@oncall", "0xMultisig"]
+    assert data["continuousAudit"]["reAuditScope"] == "diff v1..v2"
+    assert data["continuousAudit"]["lastDiffReviewed"] == "abc123"
+    assert data["continuousAudit"]["reAuditWorkflow"]["name"] == "re-audit"
+    assert data["status"] == "re-audit-triggered"
+
+
 def test_triage_workflow_accepts_skip_tools_and_custom_rules(tmp_path: Path) -> None:
     # #1280: MCP triage_workflow must accept skip_tools + custom_rules_path
     # (cross-referencing parity with the CLI --custom-rules / --skip-tools).
