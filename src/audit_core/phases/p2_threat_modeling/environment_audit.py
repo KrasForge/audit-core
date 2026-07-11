@@ -412,8 +412,12 @@ _RS_VALIDATION_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"\bpanic!\b"),
     re.compile(r"\bassert!"),
     re.compile(r"\bif\b.*\bis_none\(\)"),
-    re.compile(r"\.unwrap_or"),
-    re.compile(r"\?\s*;"),  # ? operator for Result/Option
+    # NOTE: the `?` operator and `.unwrap_or` are deliberately NOT here. Both are
+    # ubiquitous Rust idioms (`foo()?;` sits within ±10 lines of almost every
+    # call; `.unwrap_or` supplies a default and swallows the error rather than
+    # checking it) — treating them as "validation" collapsed nearly every
+    # Soroban call site to `low` risk. Validation must be an actual trust/return
+    # check, not error propagation. See #965.
 ]
 
 

@@ -794,14 +794,27 @@ class TestHasRsValidation:
         ]
         assert _has_rs_validation(lines, 2) is True
 
-    def test_question_mark_operator(self):
+    def test_question_mark_operator_is_not_validation(self):
+        # #965: the `?` operator is error propagation, not a trust check — it
+        # must NOT mark the call site validated (it sits near almost every call).
         lines = [
             "pub fn get_data(env: Env) -> Option<i128> {",
             "    let val = env.storage().persistent().get(&key)?;",
             "    Some(val)",
             "}",
         ]
-        assert _has_rs_validation(lines, 1) is True
+        assert _has_rs_validation(lines, 1) is False
+
+    def test_unwrap_or_is_not_validation(self):
+        # #965: `.unwrap_or` supplies a default and swallows the error case — it
+        # is the opposite of a trust check, so it must not count as validation.
+        lines = [
+            "pub fn read_bal(env: Env, user: Address) -> i128 {",
+            "    let bal = env.storage().persistent().get(&user).unwrap_or(0);",
+            "    token::Client::new(&env, &addr).transfer(&user, &to, &bal);",
+            "}",
+        ]
+        assert _has_rs_validation(lines, 2) is False
 
     def test_no_validation(self):
         lines = [
