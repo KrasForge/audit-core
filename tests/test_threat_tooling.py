@@ -650,7 +650,10 @@ class TestAnnotateDefenses:
         root = AttackTreeNode(goal="root", type="OR", children=[
             AttackTreeNode(goal="Initialize implementation directly", type="LEAF"),
         ])
-        boundaries = [{"name": "implementation proxy", "validation": "initialize check"}]
+        # The defense must be described in the VALIDATION (name overlap alone is
+        # not a defense — #966), and cover the mechanism words.
+        boundaries = [{"name": "implementation proxy",
+                       "validation": "require initialize disabled on implementation"}]
         _annotate_defenses(root, boundaries, [])
         assert root.children[0].mitigated
 
@@ -660,6 +663,18 @@ class TestAnnotateDefenses:
             AttackTreeNode(goal="Flash loan voting power", type="LEAF"),
         ])
         boundaries = [{"name": "unrelated boundary", "validation": "check"}]
+        _annotate_defenses(root, boundaries, [])
+        assert not root.children[0].mitigated
+
+    def test_name_overlap_alone_not_mitigated(self):
+        # #966: a boundary whose NAME shares words with the leaf but whose
+        # validation does NOT cover the attack mechanism must not mitigate it.
+        from audit_core.models import AttackTreeNode
+        root = AttackTreeNode(goal="root", type="OR", children=[
+            AttackTreeNode(goal="Oracle manipulation bad liquidation price",
+                           type="LEAF"),
+        ])
+        boundaries = [{"name": "Oracle Price Feed", "validation": "staleness check"}]
         _annotate_defenses(root, boundaries, [])
         assert not root.children[0].mitigated
 

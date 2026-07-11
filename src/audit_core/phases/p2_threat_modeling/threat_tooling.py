@@ -991,6 +991,19 @@ def _detect_protocol_types(
     return sorted(types)
 
 
+# A boundary's validation only counts as a defense when it reads as an actual
+# check/control, not a bare description of what crosses the boundary.
+_DEFENSE_INDICATORS = (
+    "check", "require", "verify", "validate", "assert", "guard", "onlyowner",
+    "onlyrole", "nonreentrant", "reentrancyguard", "timelock", "delay",
+    "staleness", "deviation", "bound", "cap", "limit", "whitelist", "allowlist",
+    "pausable", "whennotpaused", "slippage", "deadline", "signature", "nonce",
+    "access control", "modifier", "revert",
+    # declarative defenses (validation names the control/attack it stops)
+    "protect", "prevent", "mitigat", "enforce", "sanitiz", "restrict",
+)
+
+
 def _annotate_defenses(
     tree: AttackTreeNode,
     trust_boundaries: list[dict],
@@ -1003,11 +1016,12 @@ def _annotate_defenses(
     Recurses into AND/OR sub-goals so leaves nested under a decomposed goal are
     annotated too.
     """
-    # Per-boundary text so the specific mitigating defense can be named — a leaf
-    # is mitigated by a single boundary, not by words scattered across many.
-    boundary_texts = [
-        (b.get("name", ""),
-         (b.get("validation", "") + " " + b.get("name", "")).lower())
+    # Match against the boundary's VALIDATION text only (not its name) — a
+    # boundary named "Oracle Price Feed" shares words like oracle/price with an
+    # oracle-manipulation leaf without defending it. The validation must also
+    # read as an actual defense, not a bare description.
+    boundary_defenses = [
+        (b.get("name", ""), (b.get("validation", "") or "").lower())
         for b in trust_boundaries
     ]
 
@@ -1015,8 +1029,12 @@ def _annotate_defenses(
         if child.type == "LEAF":
             goal_words = {w for w in child.goal.lower().split() if len(w) > 3}
             best_name, best_hits = "", 0
-            for name, text in boundary_texts:
-                hits = sum(1 for w in goal_words if w in text)
+            for name, validation in boundary_defenses:
+                if not validation.strip() or not any(
+                    ind in validation for ind in _DEFENSE_INDICATORS
+                ):
+                    continue
+                hits = sum(1 for w in goal_words if w in validation)
                 if hits > best_hits:
                     best_name, best_hits = name, hits
             if best_hits >= 2:
