@@ -87,20 +87,45 @@ _RS_TRANSFER_PATTERNS: list[tuple[str, str]] = [
 ]
 
 
+def _resolve_is_soroban(
+    fingerprint: dict | None,
+    environment: dict | None = None,
+    scope: dict | None = None,
+) -> bool:
+    """Whether the target is a Soroban/Rust repo.
+
+    ``framework`` is produced by P1 ``detect_framework`` and lives on
+    ``environment.json`` (and ``scope.target``), *not* the ``Fingerprint``.
+    Reading it off the fingerprint always came back empty, so ``is_soroban``
+    was always False and every Soroban 4A path silently ran the EVM logic on a
+    Rust repo.  Resolve environment first, then fingerprint, then
+    ``scope.target.framework`` — consistent with the P1/P3 dispatchers. (#1077)
+    """
+    framework = (
+        (environment or {}).get("framework")
+        or (fingerprint or {}).get("framework")
+        or (scope or {}).get("target", {}).get("framework")
+        or ""
+    ).lower()
+    return "soroban" in framework
+
+
 def scan_transfer_sites(
     repo: Path,
     *,
     skip_tools: bool = False,
     fingerprint: dict | None = None,
+    environment: dict | None = None,
+    scope: dict | None = None,
 ) -> list[TransferSite]:
     """4A.1 — Scan sources for token transfer call-sites.
 
-    For Soroban repos (``fingerprint["framework"] == "soroban"``) scans
-    ``.rs`` files for ``token::Client`` and ``invoke_contract`` patterns.
-    For EVM repos scans ``.sol`` files.
+    For Soroban repos scans ``.rs`` files for ``token::Client`` and
+    ``invoke_contract`` patterns; for EVM repos scans ``.sol`` files.  The
+    Soroban/EVM choice is resolved from ``environment``/``scope`` (where the
+    framework actually lives), falling back to ``fingerprint``.
     """
-    fp = fingerprint or {}
-    is_soroban = (fp.get("framework") or "").lower() == "soroban"
+    is_soroban = _resolve_is_soroban(fingerprint, environment, scope)
 
     if is_soroban:
         sites = _scan_transfer_rs(repo)
@@ -281,6 +306,8 @@ def extract_auth_surface(
     *,
     skip_tools: bool = False,
     fingerprint: dict | None = None,
+    environment: dict | None = None,
+    scope: dict | None = None,
 ) -> list[AuthEntry]:
     """4A.2 — Extract functions with access-control modifiers.
 
@@ -288,8 +315,7 @@ def extract_auth_surface(
     whether each calls ``require_auth``.  For Solidity repos uses Slither
     or a regex fallback.
     """
-    fp = fingerprint or {}
-    is_soroban = (fp.get("framework") or "").lower() == "soroban"
+    is_soroban = _resolve_is_soroban(fingerprint, environment, scope)
 
     if is_soroban:
         entries = _auth_rs(repo)
@@ -543,6 +569,8 @@ def check_upgradeability(
     skip_tools: bool = False,
     fingerprint: dict | None = None,
     graph_analysis: dict | None = None,
+    environment: dict | None = None,
+    scope: dict | None = None,
 ) -> list[UpgradeCheck]:
     """4A.4 — Check upgradeability safety.
 
@@ -554,9 +582,8 @@ def check_upgradeability(
     if skip_tools:
         return []
 
-    fp = fingerprint or {}
     ga = graph_analysis or {}
-    is_soroban = (fp.get("framework") or "").lower() == "soroban"
+    is_soroban = _resolve_is_soroban(fingerprint, environment, scope)
 
     checks: list[UpgradeCheck] = []
 
@@ -708,14 +735,15 @@ def scan_gas_patterns(
     *,
     skip_tools: bool = False,
     fingerprint: dict | None = None,
+    environment: dict | None = None,
+    scope: dict | None = None,
 ) -> list[GasPattern]:
     """4A.5 — Scan for gas / DoS anti-patterns.
 
     For Soroban repos scans ``.rs`` files for panic/unwrap/overflow/TTL
     patterns.  For EVM repos uses ripgrep or Python regex on ``.sol``.
     """
-    fp = fingerprint or {}
-    is_soroban = (fp.get("framework") or "").lower() == "soroban"
+    is_soroban = _resolve_is_soroban(fingerprint, environment, scope)
 
     if is_soroban:
         patterns = _gas_rs(repo)
@@ -857,6 +885,8 @@ def run_automated_review_prep(
     fingerprint: dict | None = None,
     graph_analysis: dict | None = None,
     phase3_synthesis: dict | None = None,
+    environment: dict | None = None,
+    scope: dict | None = None,
 ) -> ReviewPrep:
     """Phase 4A — Automated Review Prep → ReviewPrep.
 
@@ -880,6 +910,7 @@ def run_automated_review_prep(
     # 4A.1
     prep.transferSites = scan_transfer_sites(
         repo, skip_tools=skip_tools, fingerprint=fingerprint,
+        environment=environment, scope=scope,
     )
     if prep.transferSites and output_dir:
         save_raw(output_dir, "transfer-sites", json.dumps(
@@ -889,6 +920,7 @@ def run_automated_review_prep(
     # 4A.2
     prep.authSurface = extract_auth_surface(
         repo, skip_tools=skip_tools, fingerprint=fingerprint,
+        environment=environment, scope=scope,
     )
     if prep.authSurface and output_dir:
         save_raw(output_dir, "auth-surface", json.dumps(
@@ -900,12 +932,14 @@ def run_automated_review_prep(
 
     # 4A.4
     prep.upgradeChecks = check_upgradeability(
-        repo, skip_tools=skip_tools, fingerprint=fingerprint, graph_analysis=graph_analysis
+        repo, skip_tools=skip_tools, fingerprint=fingerprint,
+        graph_analysis=graph_analysis, environment=environment, scope=scope,
     )
 
     # 4A.5
     prep.gasPatterns = scan_gas_patterns(
         repo, skip_tools=skip_tools, fingerprint=fingerprint,
+        environment=environment, scope=scope,
     )
 
     # 4A.6 — Phase 3 synthesis bridge

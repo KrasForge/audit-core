@@ -4164,17 +4164,29 @@ def _cmd_review_prep(args: argparse.Namespace) -> None:
 
     fp_path = output_dir / "p1_fingerprinting" / "fingerprint.json"
     ga_path = output_dir / "p1_fingerprinting" / "graph-analysis.json"
+    # framework lives on environment.json / scope.json, not the fingerprint (#1077)
+    env_path = output_dir / "p1_fingerprinting" / "environment.json"
+    scope_path = output_dir / "p0_scoping" / "scope.json"
     fp = None
     ga = None
+    env = None
+    scope = None
     if fp_path.exists():
         with open(fp_path) as f:
             fp = json.load(f)
     if ga_path.exists():
         with open(ga_path) as f:
             ga = json.load(f)
+    if env_path.exists():
+        with open(env_path) as f:
+            env = json.load(f)
+    if scope_path.exists():
+        with open(scope_path) as f:
+            scope = json.load(f)
 
     result = run_automated_review_prep(
-        repo, output_dir=p4_dir, skip_tools=args.skip_tools, fingerprint=fp, graph_analysis=ga
+        repo, output_dir=p4_dir, skip_tools=args.skip_tools, fingerprint=fp,
+        graph_analysis=ga, environment=env, scope=scope,
     )
 
     out_path = p4_dir / "review-prep.json"

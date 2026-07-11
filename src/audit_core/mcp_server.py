@@ -2580,7 +2580,13 @@ async def review_prep(
     p4 = o / "p4_manual_review"
     fp = fingerprint or _upstream(o, "p1_fingerprinting", "fingerprint.json")
     ga = _upstream(o, "p1_fingerprinting", "graph-analysis.json")
-    result = run_automated_review_prep(r, output_dir=p4, skip_tools=skip_tools, fingerprint=fp, graph_analysis=ga)
+    # framework lives on environment.json / scope.json, not the fingerprint (#1077)
+    env = _upstream(o, "p1_fingerprinting", "environment.json")
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    result = run_automated_review_prep(
+        r, output_dir=p4, skip_tools=skip_tools, fingerprint=fp,
+        graph_analysis=ga, environment=env, scope=scope,
+    )
     return await _write_and_return(p4 / "review-prep.json", result.to_dict(), ctx)
 
 
