@@ -930,6 +930,32 @@ def _infer_relevant_objectives(
     return relevant
 
 
+def _priority_objective_nums(target_profile: dict | None) -> set[int]:
+    """Objective numbers the target-profile marks as priorities (4B.6, #1274).
+
+    ``target-profile.json`` stores ``priorityObjectives`` as stringified
+    objective numbers (p0 ``map_priority_objectives`` → ``[str(n), …]``). Parse
+    them back to ints, and also accept objective *labels* defensively. An
+    absent/empty profile yields an empty set (clean no-op)."""
+    tp = target_profile or {}
+    if not isinstance(tp, dict):
+        return set()
+    nums: set[int] = set()
+    for raw in tp.get("priorityObjectives") or []:
+        s = str(raw).strip().lower()
+        if not s:
+            continue
+        if s.isdigit():
+            n = int(s)
+            if 1 <= n <= len(_OBJECTIVES):
+                nums.add(n)
+            continue
+        for num, label in _OBJECTIVES:
+            if s == label or s in label or label in s:
+                nums.add(num)
+    return nums
+
+
 def generate_attack_checklist(
     attack_surface: dict | None = None,
     threat_model: dict | None = None,
@@ -942,9 +968,15 @@ def generate_attack_checklist(
     When *phase3_synthesis* is provided ``_infer_relevant_objectives`` reads
     synthesis signals (custodyLeadCrossRef, reviewPriorityQueue,
     unvalidatedHypotheses) instead of raw triage leads.
+
+    The *target_profile*'s ``priorityObjectives`` shape the checklist (#1274):
+    an objective the profile prioritises is always marked relevant and annotated,
+    even when threat-model/triage signals would leave it out — this is the
+    protocol-type focus the target-profile exists to provide.
     """
     _atk = attack_surface or {}
     top_contracts = _atk.get("topRiskContracts") or _atk.get("attackSurface") or []
+    priority_objs = _priority_objective_nums(target_profile)
     checklist: list[AttackChecklistItem] = []
 
     for contract in top_contracts:
@@ -957,11 +989,14 @@ def generate_attack_checklist(
             name, threat_model, triage, phase3_synthesis=phase3_synthesis,
         )
         for obj_num, obj_label in _OBJECTIVES:
+            is_priority = obj_num in priority_objs
+            base_relevant = obj_num in relevant_objs if relevant_objs else True
             checklist.append(AttackChecklistItem(
                 contract=name,
                 objective=obj_num,
                 objectiveLabel=obj_label,
-                relevant=obj_num in relevant_objs if relevant_objs else True,
+                relevant=base_relevant or is_priority,
+                notes="target-profile priority objective" if is_priority else "",
             ))
 
     _log(f"generated attack checklist: {len(checklist)} items")
@@ -1014,6 +1049,87 @@ _DEFAULT_TRUST: dict[str, str] = {
     "watcher": "untrusted observer; any on-chain reaction must be self-contained",
 }
 
+# Map a control-plane actor *name* onto an off-chain role (4B.7, #1274). The p1
+# ``actors.json`` scan already names actors after their role
+# (keeper/operator/relayer/oracle/admin/…), so a substring match on the name is
+# both precise and enough to route each declared actor to the same role bucket
+# the source scan emits. More-specific keywords come first.
+_ACTOR_ROLE_KEYWORDS: list[tuple[str, str]] = [
+    ("sequencer", "sequencer"),
+    ("keeper", "keeper"),
+    ("automation", "keeper"),
+    ("bot", "keeper"),
+    ("relayer", "relayer"),
+    ("relay", "relayer"),
+    ("oracle", "oracle-updater"),
+    ("operator", "operator"),
+    ("executor", "operator"),
+    ("resolver", "operator"),
+    ("signer", "signer"),
+    ("backend", "backend"),
+    ("offchain", "backend"),
+    ("off-chain", "backend"),
+    ("watcher", "watcher"),
+    ("guardian", "watcher"),
+    ("admin", "admin"),
+    ("owner", "admin"),
+    ("authority", "admin"),
+    ("governor", "admin"),
+    ("governance", "admin"),
+]
+
+
+def _actor_offchain_role(name: str) -> str:
+    """Off-chain role for a control-plane actor *name*, or "" if none fits."""
+    n = name.lower()
+    for keyword, role in _ACTOR_ROLE_KEYWORDS:
+        if keyword in n:
+            return role
+    return ""
+
+
+def _actors_to_offchain_entries(actors: dict | None) -> list[OffChainActorEntry]:
+    """Fold explicitly-declared control-plane actors (``actors.json``) into the
+    off-chain-actor map (4B.7, #1274).
+
+    The p1 control-plane scan enumerates trust-boundary actors (keeper, relayer,
+    oracle-updater, operator, admin, …). A pure source scan misses those that
+    are declared in scope/docs but not named literally in code, so their trust
+    dependency never reaches the review workspace. Each actor whose name denotes
+    an off-chain role becomes an entry carrying the artifact provenance and the
+    actor's declared trust level. Degrades to ``[]`` when actors.json is absent.
+    """
+    if not isinstance(actors, dict):
+        return []
+    entries: list[OffChainActorEntry] = []
+    seen: set[tuple[str, str]] = set()
+    for actor in actors.get("actors") or []:
+        if not isinstance(actor, dict):
+            continue
+        name = str(actor.get("name", "")).strip()
+        if not name:
+            continue
+        role = _actor_offchain_role(name)
+        if not role:
+            continue
+        key = (role, name.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        trust_level = str(actor.get("trustLevel", "")).strip()
+        powers = actor.get("powers")
+        detail = f"trustLevel={trust_level or 'unspecified'}"
+        if isinstance(powers, list) and powers:
+            detail += f", powers={len(powers)}"
+        entries.append(OffChainActorEntry(
+            role=role,
+            file="actors.json",
+            line=0,
+            pattern=f"{name} ({detail})",
+            trustAssumption=_DEFAULT_TRUST.get(role, ""),
+        ))
+    return entries
+
 
 def map_offchain_actors(
     repo: Path,
@@ -1025,11 +1141,14 @@ def map_offchain_actors(
     """4B.7 — Extract keeper/signer/relayer/oracle patterns from source.
 
     For Soroban repos scans ``.rs`` files using Soroban-specific role
-    patterns.  For EVM repos scans ``.sol`` files.
+    patterns.  For EVM repos scans ``.sol`` files. Explicitly-declared actors
+    from ``actors.json`` are folded in first so control-plane trust
+    dependencies reach the workspace even when the source scan misses them
+    (#1274).
     """
     is_soroban = _resolve_is_soroban(fingerprint, environment, scope)
 
-    entries: list[OffChainActorEntry] = []
+    entries: list[OffChainActorEntry] = _actors_to_offchain_entries(actors)
 
     if is_soroban:
         compiled = [(re.compile(p, re.IGNORECASE), role) for p, role in _RS_OFFCHAIN_PATTERNS]
@@ -1515,6 +1634,38 @@ def _pass6_cross_chain_message_accounting(
     return risks
 
 
+def _value_flow_custody_contracts(value_flow: dict | None) -> set[str]:
+    """Contract-name tokens that p1 value-flow flags as value-custody or
+    fee-extraction points (4B.8, #1274).
+
+    ``valueCustody.{direct,external,accountingOnly}`` and
+    ``feeExtractionPoints`` are path-keyed strings (e.g. ``"src/Vault.sol:
+    feeRate"`` or ``"src/Bridge.sol (bridge custody: lock)"``); reduce each to
+    its file stem so it can be matched against the contract names carried on a
+    cross-contract flow. Absent/empty value-flow → empty set."""
+    vf = value_flow or {}
+    if not isinstance(vf, dict):
+        return set()
+    tokens: set[str] = set()
+
+    def _stem(entry: object) -> None:
+        if not isinstance(entry, str):
+            return
+        head = entry.split(":", 1)[0].split("(", 1)[0].split("→", 1)[0].strip()
+        stem = Path(head).stem if head else ""
+        if stem:
+            tokens.add(stem)
+
+    custody = vf.get("valueCustody")
+    if isinstance(custody, dict):
+        for key in ("direct", "external", "accountingOnly"):
+            for entry in custody.get(key) or []:
+                _stem(entry)
+    for entry in vf.get("feeExtractionPoints") or []:
+        _stem(entry)
+    return tokens
+
+
 def analyze_cross_contract_accounting(
     repo: Path,
     *,
@@ -1536,6 +1687,11 @@ def analyze_cross_contract_accounting(
       4. Cross-contract invariant linking
       5. Callback accounting hazards
       6. Cross-chain message endpoint accounting (when *code_scan* provided)
+
+    When *value_flow* is threaded through, its declared value-custody /
+    fee-extraction contracts are cross-referenced onto the analyzed flows so a
+    flow crossing a p1-flagged custody point is surfaced as a fee-propagation
+    risk and escalated (#1274). Degrades to a no-op without value_flow.
     """
     is_soroban = _resolve_is_soroban(fingerprint, environment, scope)
 
@@ -1556,6 +1712,22 @@ def analyze_cross_contract_accounting(
 
     # Pass 2: Fee propagation
     fee_risks = _pass2_fee_propagation(flows, equations)
+
+    # Cross-reference p1 value-flow custody / fee-extraction points onto the
+    # analyzed flows so the reviewer sees where declared value custody sits on a
+    # cross-contract chain (#1274). Degrades to a no-op without value_flow.
+    vf_custody = _value_flow_custody_contracts(value_flow)
+    if vf_custody:
+        for flow in flows:
+            overlap = [c for c in flow.contracts if c in vf_custody]
+            if overlap:
+                fee_risks.append(
+                    "value-flow custody/fee point on cross-contract chain "
+                    f"{' → '.join(flow.contracts)}: {overlap} "
+                    "(flagged by p1 value-flow)"
+                )
+                if flow.risk in ("", "low"):
+                    flow.risk = "medium"
 
     # Pass 3: Rounding propagation
     rounding_risks = _pass3_rounding_propagation(flows, equations)
