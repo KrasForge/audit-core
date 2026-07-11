@@ -1112,12 +1112,14 @@ class Visualizations:
 
 @dataclass
 class StorageSlotDiff:
-    slot: str = ""
+    slot: str = ""  # primary slot (head slot if present, else base slot)
     contract: str = ""
     oldLabel: str = ""
     newLabel: str = ""
     oldType: str = ""
     newType: str = ""
+    oldSlot: str = ""  # slot in the base layout ("" if added)
+    newSlot: str = ""  # slot in the head layout ("" if removed)
     oldOffset: int = 0
     newOffset: int = 0
     change: str = ""  # added | removed | type-changed | shifted | renamed

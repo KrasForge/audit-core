@@ -134,6 +134,111 @@ class TestStorageLayoutDiff:
         assert "diffs" in d
         assert isinstance(d["diffs"], list)
 
+    def test_pure_rename_not_a_collision(self):
+        # #951: a same-slot/offset/type rename is layout-preserving — it must
+        # not be reported as a newSlotCollision, and the diff stays low-risk.
+        from audit_core.phases.p1_fingerprinting.storage_layout_viz import (
+            diff_storage_layouts,
+        )
+
+        base = {"storage": [
+            {"slot": "0", "label": "owner", "type": "t_address", "offset": 0},
+        ]}
+        head = {"storage": [
+            {"slot": "0", "label": "_owner", "type": "t_address", "offset": 0},
+        ]}
+        report = diff_storage_layouts(base, head)
+        assert [d.change for d in report.diffs] == ["renamed"]
+        assert report.diffs[0].risk == "low"
+        assert report.newSlotCollisions == []
+        assert report.safe is True
+
+    def test_collision_key_includes_contract(self):
+        # #951: slot0 of two *different* contracts must not collide.
+        from audit_core.phases.p1_fingerprinting.storage_layout_viz import (
+            diff_storage_layouts,
+        )
+
+        base = {"storage": [
+            {"slot": "0", "label": "a", "type": "t_address", "offset": 0,
+             "contract": "A.sol:A"},
+            {"slot": "0", "label": "b", "type": "t_uint256", "offset": 0,
+             "contract": "B.sol:B"},
+        ]}
+        report = diff_storage_layouts(base, base)
+        assert report.newSlotCollisions == []
+        assert report.safe is True
+
+    def test_type_change_is_a_collision(self):
+        # #951: a genuine type/meaning change at a reused slot IS a collision.
+        from audit_core.phases.p1_fingerprinting.storage_layout_viz import (
+            diff_storage_layouts,
+        )
+
+        base = {"storage": [
+            {"slot": "0", "label": "v", "type": "t_uint256", "offset": 0},
+        ]}
+        head = {"storage": [
+            {"slot": "0", "label": "v", "type": "t_address", "offset": 0},
+        ]}
+        report = diff_storage_layouts(base, head)
+        assert len(report.newSlotCollisions) == 1
+        assert report.safe is False
+
+    def test_insertion_shifts_following_variables(self):
+        # #952: inserting a variable pushes every following variable to a new
+        # slot — the core upgrade hazard. Displaced vars must be "shifted",
+        # not surfaced as unrelated removed+added pairs.
+        from audit_core.phases.p1_fingerprinting.storage_layout_viz import (
+            diff_storage_layouts,
+        )
+
+        base = {"storage": [
+            {"slot": "0", "label": "owner", "type": "t_address", "offset": 0},
+            {"slot": "1", "label": "balance", "type": "t_uint256", "offset": 0},
+        ]}
+        head = {"storage": [
+            {"slot": "0", "label": "owner", "type": "t_address", "offset": 0},
+            {"slot": "1", "label": "inserted", "type": "t_uint256", "offset": 0},
+            {"slot": "2", "label": "balance", "type": "t_uint256", "offset": 0},
+        ]}
+        report = diff_storage_layouts(base, head)
+        by_change = {d.change: d for d in report.diffs}
+        assert "shifted" in by_change
+        shifted = by_change["shifted"]
+        assert shifted.newLabel == "balance" and shifted.oldLabel == "balance"
+        assert shifted.oldSlot == "1" and shifted.newSlot == "2"
+        assert shifted.risk == "high"
+        assert by_change["added"].newLabel == "inserted"
+        # A slot move corrupts proxied storage → not safe.
+        assert report.safe is False
+        # 'balance' must never appear as removed or added.
+        assert not any(
+            d.oldLabel == "balance" and d.change == "removed"
+            for d in report.diffs
+        )
+        assert not any(
+            d.newLabel == "balance" and d.change == "added"
+            for d in report.diffs
+        )
+
+    def test_append_at_end_is_safe(self):
+        # Appending a fresh variable after the last slot preserves layout.
+        from audit_core.phases.p1_fingerprinting.storage_layout_viz import (
+            diff_storage_layouts,
+        )
+
+        base = {"storage": [
+            {"slot": "0", "label": "owner", "type": "t_address", "offset": 0},
+        ]}
+        head = {"storage": [
+            {"slot": "0", "label": "owner", "type": "t_address", "offset": 0},
+            {"slot": "1", "label": "added", "type": "t_uint256", "offset": 0},
+        ]}
+        report = diff_storage_layouts(base, head)
+        assert [d.change for d in report.diffs] == ["added"]
+        assert report.safe is True
+
 
 # ── Feature 5: ERC Compliance Matrix ───────────────────────────────────
 
