@@ -15,6 +15,7 @@ from audit_core.phases.p7_severity_triage.automated_severity_prep import (
     _infer_access_level,
     _infer_scope,
     _map_platform_severity,
+    apply_platform_rubric,
     categorise_impact,
     lookup_platform_rubric,
     prefill_triage,
@@ -593,7 +594,8 @@ class TestLookupPlatformRubric:
         )
         lookup_platform_rubric([spf], {"platform": "code4rena"})
         assert spf.platformRubric.platform == "code4rena"
-        assert spf.platformRubric.suggestedSeverity == "Critical"
+        # Code4rena has no Critical tier — the top bucket is High (#1188).
+        assert spf.platformRubric.suggestedSeverity == "High"
         assert "Code4rena" in spf.platformRubric.rubricNotes
 
     def test_sherlock_platform(self):
@@ -682,17 +684,99 @@ class TestMapPlatformSeverity:
     def test_single_user_downgrades_critical(self):
         assert _map_platform_severity("Critical", "permissionless", "single-user", "high", "code4rena") == "High"
 
-    def test_sherlock_low_confidence_medium_goes_low(self):
-        assert _map_platform_severity("Medium", "permissionless", "multi-user", "low", "sherlock") == "Low"
+    def test_sherlock_low_confidence_medium_goes_invalid(self):
+        # Sherlock has no Low bucket — a sub-threshold Medium is "invalid" (#1188).
+        assert _map_platform_severity("Medium", "permissionless", "multi-user", "low", "sherlock") == "invalid"
 
     def test_no_downgrade_high_confidence(self):
-        assert _map_platform_severity("Critical", "permissionless", "protocol-wide", "high", "code4rena") == "Critical"
+        # Cantina retains a Critical tier; a high-confidence finding is not capped.
+        assert _map_platform_severity("Critical", "permissionless", "protocol-wide", "high", "cantina") == "Critical"
 
     def test_medium_stays_medium(self):
         assert _map_platform_severity("Medium", "permissionless", "multi-user", "high", "code4rena") == "Medium"
 
-    def test_low_stays_low(self):
-        assert _map_platform_severity("Low", "permissionless", "multi-user", "high", "code4rena") == "Low"
+    def test_code4rena_low_becomes_qa(self):
+        # Code4rena has no Low tier — sub-Medium collapses to QA (#1188).
+        assert _map_platform_severity("Low", "permissionless", "multi-user", "high", "code4rena") == "QA"
+
+
+# ── #1188  Per-platform label validity ──────────────────────────────────
+
+class TestPlatformLabelValidity:
+    """The rubric must only emit labels that exist on the target platform:
+    Code4rena/CodeHawks have no Critical (top tier is High) and no Low
+    (sub-Medium is QA); Sherlock has no Low (sub-Medium is invalid). (#1188)"""
+
+    _INPUTS = ["Critical", "High", "Medium", "Low"]
+    _ACCESS = ["permissionless", "privileged", "conditional"]
+    _SCOPE = ["protocol-wide", "multi-user", "single-user"]
+    _CONF = ["high", "medium", "low"]
+    _IMPACTS = ["User fund theft (permissionless)", "Oracle abuse",
+                "Misconfiguration risk", ""]
+
+    def _emitted(self, platform: str) -> set[str]:
+        out: set[str] = set()
+        for sev in self._INPUTS:
+            for access in self._ACCESS:
+                for scope in self._SCOPE:
+                    for conf in self._CONF:
+                        for imp in self._IMPACTS:
+                            for poc in (True, False):
+                                label, _ = apply_platform_rubric(
+                                    sev, access, scope, conf, poc, imp, platform,
+                                )
+                                out.add(label)
+        return out
+
+    def test_code4rena_never_critical_or_low(self):
+        emitted = self._emitted("code4rena")
+        assert "Critical" not in emitted
+        assert "Low" not in emitted
+        assert emitted <= {"High", "Medium", "QA"}
+
+    def test_codehawks_never_critical_or_low(self):
+        emitted = self._emitted("codehawks")
+        assert "Critical" not in emitted
+        assert "Low" not in emitted
+        assert emitted <= {"High", "Medium", "QA"}
+
+    def test_sherlock_never_low(self):
+        emitted = self._emitted("sherlock")
+        assert "Low" not in emitted
+        assert emitted <= {"Critical", "High", "Medium", "invalid"}
+
+    def test_code4rena_sub_medium_maps_to_qa(self):
+        # A sub-Medium finding on Code4rena is QA, not Low.
+        spf = SeverityPrepFinding(
+            findingId="F-1", typicalSeverity="Low",
+            impactCategory="Misconfiguration risk",
+            accessLevel="permissionless", scope="multi-user",
+            confidenceScore=ConfidenceScore(autoConfidence="low"),
+        )
+        lookup_platform_rubric([spf], {"platform": "code4rena"})
+        assert spf.platformRubric.suggestedSeverity == "QA"
+
+    def test_code4rena_top_tier_capped_at_high(self):
+        # A protocol-wide, high-confidence Critical is emitted as High, not Critical.
+        spf = SeverityPrepFinding(
+            findingId="F-1", typicalSeverity="Critical",
+            impactCategory="User fund theft (permissionless)",
+            accessLevel="permissionless", scope="protocol-wide",
+            confidenceScore=ConfidenceScore(autoConfidence="high"),
+        )
+        lookup_platform_rubric([spf], {"platform": "code4rena"})
+        assert spf.platformRubric.suggestedSeverity == "High"
+
+    def test_sherlock_sub_medium_maps_to_invalid(self):
+        # A sub-threshold finding on Sherlock is "invalid", not Low.
+        spf = SeverityPrepFinding(
+            findingId="F-1", typicalSeverity="Low",
+            impactCategory="Misconfiguration risk",
+            accessLevel="permissionless", scope="multi-user",
+            confidenceScore=ConfidenceScore(autoConfidence="low"),
+        )
+        lookup_platform_rubric([spf], {"platform": "sherlock"})
+        assert spf.platformRubric.suggestedSeverity == "invalid"
 
 
 # ── Orchestrator ─────────────────────────────────────────────────────────
@@ -721,7 +805,8 @@ class TestRunAutomatedSeverityPrep:
         assert h01.triagePreFill.realistic is True
         assert h01.confidenceScore.autoConfidence == "high"
         assert h01.platformRubric.platform == "code4rena"
-        assert h01.platformRubric.suggestedSeverity == "Critical"
+        # Code4rena caps its top tier at High — no Critical label (#1188).
+        assert h01.platformRubric.suggestedSeverity == "High"
 
         # Check H-02 (permanent-freeze, privileged)
         h02 = result.findings[1]
