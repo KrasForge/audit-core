@@ -90,16 +90,29 @@ def _needs_zeroinit_local(t: str) -> bool:
 
 
 def _handler_function(ep: EntryPoint) -> list[str]:
-    fuzz = [(i, t) for i, t in enumerate(ep.param_types) if _is_fuzzable_uint(t)]
-    sig = ["uint256 actorSeed"] + [f"{t} p{i}" for i, t in fuzz]
-    body = ["address actor = actors[actorSeed % actors.length];"]
-    for i, _t in fuzz:
-        body.append(f"p{i} = bound(p{i}, 0, {_MAX_UINT_BOUND});")
     ref = set(ep.ref_params)
+    sig = ["uint256 actorSeed"]
+    body = ["address actor = actors[actorSeed % actors.length];"]
     args: list[str] = []
     for i, t in enumerate(ep.param_types):
         if _is_fuzzable_uint(t):
+            sig.append(f"{t} p{i}")
+            body.append(f"p{i} = bound(p{i}, 0, {_MAX_UINT_BOUND});")
             args.append(f"p{i}")
+        elif t == "bool":
+            # Fuzz the bool as a handler input instead of pinning it to `true`,
+            # so both branches of a bool-gated path are reachable. (#1144)
+            sig.append(f"bool p{i}")
+            args.append(f"p{i}")
+        elif t == "address":
+            # Draw the address from the shared actor set via its own fuzzed seed
+            # (the same mechanism that selects the pranked caller) rather than
+            # pinning it to the caller, so cross-actor states — A approves/
+            # transfers to B, A liquidates B — are reachable (doc 5.3 §3.2). The
+            # actor set keeps the address meaningful: an arbitrary fuzzed address
+            # would essentially never coincide with a funded counterparty. (#1144)
+            sig.append(f"uint256 p{i}Seed")
+            args.append(f"actors[p{i}Seed % actors.length]")
         elif i in ref and _needs_zeroinit_local(t):
             # Struct / fixed-array param: emitting `0` produced e.g. an
             # uncompilable `rebalance(0)`. Bind a zero-initialised memory local
