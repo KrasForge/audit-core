@@ -33,6 +33,89 @@ def _log(msg: str) -> None:
     log(PHASE, msg)
 
 
+# ── canonical severity normalization (#1030) ───────────────────────────────
+#
+# Each tool speaks its own dialect (semgrep ERROR/WARNING/INFO, slither
+# High/…, solhint error/warning, wake Warning/Error/Info, pyrometer High/Med/
+# Low, …). Storing those raw strings in ``severity`` meant downstream triage
+# could not compare or sort a finding from one tool against another. Every
+# runner now routes its native label through the single ``_normalize_severity``
+# function below, which maps it onto one canonical Title-case ladder —
+# ``Critical`` > ``High`` > ``Medium`` > ``Low`` > ``Informational`` — while the
+# original label is preserved on ``rawSeverity``.
+#
+# Title-case is deliberate: it is the form the p3 correlation code
+# (``bytecode_evm_analysis._SEV_ORDER``) and the p8 report prep already speak,
+# and the p3 ``triage_workflow`` lowercases before ranking, so one canonical
+# form satisfies every consumer.
+
+_CANONICAL_SEVERITIES = ("Critical", "High", "Medium", "Low", "Informational")
+
+# Tool-specific label → canonical. Linter-style tools (semgrep/wake) use a
+# three-tier error/warning/info ladder; solhint is a pure style linter and is
+# down-weighted a tier. Keys are lowercased before lookup.
+_SEVERITY_BY_TOOL: dict[str, dict[str, str]] = {
+    "semgrep": {"error": "High", "warning": "Medium", "info": "Low"},
+    "wake": {"error": "High", "warning": "Medium", "info": "Low"},
+    "solhint": {"error": "Medium", "warning": "Low", "info": "Informational"},
+    "slither": {
+        "high": "High", "medium": "Medium", "low": "Low",
+        "informational": "Informational", "optimization": "Informational",
+    },
+    "aderyn": {
+        "high": "High", "medium": "Medium", "low": "Low",
+        "informational": "Informational",
+    },
+    "mythril": {
+        "high": "High", "medium": "Medium", "low": "Low",
+        "informational": "Informational",
+    },
+    "pyrometer": {"high": "High", "medium": "Medium", "low": "Low"},
+    "olympix": {
+        "critical": "Critical", "high": "High", "medium": "Medium",
+        "low": "Low", "informational": "Informational",
+    },
+    "4naly3er": {
+        "medium": "Medium", "low": "Low", "informational": "Informational",
+    },
+    "c4udit": {"low": "Low", "informational": "Informational"},
+    "cargo-clippy": {"high": "High", "medium": "Medium", "low": "Low"},
+    "cargo-audit": {
+        "critical": "Critical", "high": "High", "medium": "Medium",
+        "low": "Low", "informational": "Informational", "none": "Informational",
+    },
+}
+
+# Fallback for any label not covered by a tool map (or an unknown tool). Covers
+# the common spellings/synonyms seen across the ecosystem.
+_SEVERITY_FALLBACK: dict[str, str] = {
+    "critical": "Critical", "crit": "Critical",
+    "high": "High",
+    "medium": "Medium", "med": "Medium",
+    "low": "Low",
+    "informational": "Informational", "info": "Informational",
+    "note": "Informational", "nc": "Informational",
+    "optimization": "Informational", "gas": "Informational", "none": "Informational",
+    "error": "High", "warning": "Medium", "warn": "Medium",
+}
+
+
+def _normalize_severity(tool: str, raw: str) -> str:
+    """Map a tool's native severity label onto the canonical ladder.
+
+    Returns one of :data:`_CANONICAL_SEVERITIES`, ``""`` when *raw* is empty
+    (the tool emitted no severity), or ``"Medium"`` as a conservative default
+    for an unrecognised non-empty label.
+    """
+    key = (raw or "").strip().lower()
+    if not key:
+        return ""
+    tool_map = _SEVERITY_BY_TOOL.get(tool)
+    if tool_map and key in tool_map:
+        return tool_map[key]
+    return _SEVERITY_FALLBACK.get(key, "Medium")
+
+
 # ── path-filter helpers ────────────────────────────────────────────────────
 
 def _build_filter_paths(scope: dict) -> list[str]:
@@ -117,9 +200,11 @@ def _parse_slither_json(raw: str) -> list[StaticAnalysisFinding]:
             lines = src_map.get("lines", [])
             if lines:
                 src_line = lines[0]
+        raw_sev = det.get("impact", "")
         findings.append(StaticAnalysisFinding(
             detector=det.get("check", ""),
-            severity=det.get("impact", ""),
+            severity=_normalize_severity("slither", raw_sev),
+            rawSeverity=raw_sev,
             file=src_file,
             line=src_line,
             description=desc[:500],
@@ -239,7 +324,8 @@ def _parse_aderyn_json(raw: str) -> list[StaticAnalysisFinding]:
                     line_no = 0
                 findings.append(StaticAnalysisFinding(
                     detector=detector,
-                    severity=sev,
+                    severity=_normalize_severity("aderyn", sev),
+                    rawSeverity=sev,
                     file=file_path,
                     line=line_no,
                     description=title[:500],
@@ -295,9 +381,11 @@ def _parse_wake_text(raw: str) -> list[StaticAnalysisFinding]:
     for line in raw.splitlines():
         m = _WAKE_LINE_RE.match(line)
         if m:
+            raw_sev = m.group("severity")
             findings.append(StaticAnalysisFinding(
                 detector=m.group("detector"),
-                severity=m.group("severity"),
+                severity=_normalize_severity("wake", raw_sev),
+                rawSeverity=raw_sev,
                 file=m.group("file"),
                 line=int(m.group("line")),
                 description=line.strip()[:500],
@@ -346,9 +434,11 @@ def _parse_solhint_text(raw: str) -> list[StaticAnalysisFinding]:
     for line in raw.splitlines():
         m = _SOLHINT_LINE_RE.match(line)
         if m:
+            raw_sev = m.group("severity")
             findings.append(StaticAnalysisFinding(
                 detector=m.group("detector"),
-                severity=m.group("severity"),
+                severity=_normalize_severity("solhint", raw_sev),
+                rawSeverity=raw_sev,
                 file=m.group("file"),
                 line=int(m.group("line")),
                 description=m.group("desc").strip()[:500],
@@ -379,9 +469,11 @@ def _parse_solhint_json(raw: str) -> list[StaticAnalysisFinding]:
         filepath = file_entry.get("filePath", "")
         for msg in file_entry.get("messages", []):
             sev_num = msg.get("severity", 0)
+            raw_sev = _SOLHINT_SEV_MAP.get(sev_num, "warning")
             findings.append(StaticAnalysisFinding(
                 detector=msg.get("ruleId", ""),
-                severity=_SOLHINT_SEV_MAP.get(sev_num, "warning"),
+                severity=_normalize_severity("solhint", raw_sev),
+                rawSeverity=raw_sev,
                 file=filepath,
                 line=msg.get("line", 0),
                 description=msg.get("message", "")[:500],
@@ -434,9 +526,11 @@ def _parse_mythril_json(raw: str) -> list[StaticAnalysisFinding]:
 
     issues = data if isinstance(data, list) else data.get("issues", [])
     for issue in issues:
+        raw_sev = issue.get("severity", "")
         findings.append(StaticAnalysisFinding(
             detector=issue.get("title", ""),
-            severity=issue.get("severity", ""),
+            severity=_normalize_severity("mythril", raw_sev),
+            rawSeverity=raw_sev,
             file=issue.get("filename", ""),
             line=issue.get("lineno", 0),
             description=issue.get("description", "")[:500],
@@ -521,9 +615,11 @@ def _parse_semgrep_json(raw: str) -> list[StaticAnalysisFinding]:
         return findings
 
     for r in data.get("results", []):
+        raw_sev = r.get("extra", {}).get("severity", "")
         findings.append(StaticAnalysisFinding(
             detector=r.get("check_id", ""),
-            severity=r.get("extra", {}).get("severity", ""),
+            severity=_normalize_severity("semgrep", raw_sev),
+            rawSeverity=raw_sev,
             file=r.get("path", ""),
             line=r.get("start", {}).get("line", 0),
             description=r.get("extra", {}).get("message", "")[:500],
@@ -587,12 +683,14 @@ def _parse_4naly3er_md(raw: str) -> list[StaticAnalysisFinding]:
         tag = sections[i]
         title = sections[i + 2]
         body = sections[i + 3] if i + 3 < len(sections) else ""
-        severity = _ANALYSER_SEV_MAP.get(tag, "Informational")
+        raw_sev = _ANALYSER_SEV_MAP.get(tag, "Informational")
+        canon_sev = _normalize_severity("4naly3er", raw_sev)
         detector = f"4naly3er-{tag}-{sections[i + 1]}"
         for m in _ANALYSER_LOC_RE.finditer(body):
             findings.append(StaticAnalysisFinding(
                 detector=detector,
-                severity=severity,
+                severity=canon_sev,
+                rawSeverity=raw_sev,
                 file=m.group("file"),
                 line=int(m.group("line")) if m.group("line") else 0,
                 description=title.strip()[:500],
@@ -601,7 +699,8 @@ def _parse_4naly3er_md(raw: str) -> list[StaticAnalysisFinding]:
         if not _ANALYSER_LOC_RE.search(body):
             findings.append(StaticAnalysisFinding(
                 detector=detector,
-                severity=severity,
+                severity=canon_sev,
+                rawSeverity=raw_sev,
                 file="",
                 line=0,
                 description=title.strip()[:500],
@@ -655,9 +754,11 @@ def _parse_c4udit_text(raw: str) -> list[StaticAnalysisFinding]:
     """Parse c4udit text output into findings."""
     findings: list[StaticAnalysisFinding] = []
     for m in _C4UDIT_LINE_RE.finditer(raw):
+        raw_sev = _C4UDIT_SEV_MAP.get(m.group("sev"), "Informational")
         findings.append(StaticAnalysisFinding(
             detector=f"c4udit-{m.group('sev').lower()}",
-            severity=_C4UDIT_SEV_MAP.get(m.group("sev"), "Informational"),
+            severity=_normalize_severity("c4udit", raw_sev),
+            rawSeverity=raw_sev,
             file=m.group("file"),
             line=int(m.group("line")),
             description=m.group("desc").strip()[:500],
@@ -714,9 +815,11 @@ def _parse_pyrometer_text(raw: str) -> list[StaticAnalysisFinding]:
         start = m.end()
         end = raw.find("\n", start)
         desc = raw[start:end].strip(" :-") if end > start else ""
+        raw_sev = _PYRO_SEV_MAP.get(m.group("severity").lower(), "Low")
         findings.append(StaticAnalysisFinding(
             detector="pyrometer",
-            severity=_PYRO_SEV_MAP.get(m.group("severity").lower(), "Low"),
+            severity=_normalize_severity("pyrometer", raw_sev),
+            rawSeverity=raw_sev,
             file=m.group("file"),
             line=int(m.group("line")),
             description=desc[:500] if desc else "range analysis finding",
@@ -813,9 +916,11 @@ def _parse_olympix_json(raw: str) -> list[StaticAnalysisFinding]:
         return findings
 
     for item in data.get("findings", []):
+        raw_sev = item.get("severity", "")
         findings.append(StaticAnalysisFinding(
             detector=item.get("detector", ""),
-            severity=item.get("severity", ""),
+            severity=_normalize_severity("olympix", raw_sev),
+            rawSeverity=raw_sev,
             file=item.get("file", ""),
             line=item.get("line", 0),
             description=item.get("description", "")[:500],
@@ -888,7 +993,8 @@ def _parse_cargo_clippy_json(raw: str) -> list[StaticAnalysisFinding]:
         sev = "High" if level == "error" else "Medium"
         findings.append(StaticAnalysisFinding(
             detector=detector or f"clippy-{level}",
-            severity=sev,
+            severity=_normalize_severity("cargo-clippy", sev),
+            rawSeverity=sev,
             file=src_file,
             line=src_line,
             description=msg.get("message", "")[:500],
@@ -938,10 +1044,12 @@ def _parse_cargo_audit_json(raw: str) -> list[StaticAnalysisFinding]:
     for v in vulns.get("list", []):
         advisory = v.get("advisory", {})
         pkg = v.get("package", {})
-        sev = (advisory.get("severity", "") or "").capitalize() or "Medium"
+        raw_sev = advisory.get("severity", "") or ""
+        sev = raw_sev.capitalize() or "Medium"
         findings.append(StaticAnalysisFinding(
             detector=advisory.get("id", ""),
-            severity=sev,
+            severity=_normalize_severity("cargo-audit", sev),
+            rawSeverity=raw_sev,
             file=f"Cargo.lock ({pkg.get('name', '')} {pkg.get('version', '')})",
             line=0,
             description=advisory.get("title", "")[:500],

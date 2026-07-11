@@ -8,6 +8,7 @@
         {
           "detector": "",
           "severity": "",
+          "rawSeverity": "",
           "file": "",
           "line": 0,
           "description": "",

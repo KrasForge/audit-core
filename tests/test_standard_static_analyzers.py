@@ -34,6 +34,7 @@ from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
     _find_shared_state_conflicts,
     _in_scope_rs_files,
     _in_scope_sol_files,
+    _normalize_severity,
     _parse_aderyn_json,
     _parse_cargo_audit_json,
     _parse_cargo_clippy_json,
@@ -414,7 +415,10 @@ class TestParseWakeText:
         findings = _parse_wake_text(line)
         assert len(findings) == 1
         assert findings[0].detector == "reentrancy"
-        assert findings[0].severity == "Warning"
+        # wake "Warning" is normalized to the canonical ladder (#1030); the
+        # original label is retained on rawSeverity.
+        assert findings[0].severity == "Medium"
+        assert findings[0].rawSeverity == "Warning"
         assert findings[0].file == "src/Vault.sol"
         assert findings[0].line == 42
 
@@ -422,13 +426,15 @@ class TestParseWakeText:
         line = "Info: unused-return src/Token.sol:10 unused return value"
         findings = _parse_wake_text(line)
         assert len(findings) == 1
-        assert findings[0].severity == "Info"
+        assert findings[0].severity == "Low"
+        assert findings[0].rawSeverity == "Info"
 
     def test_error_line(self):
         line = "Error: critical-bug src/Pool.sol:5 critical issue"
         findings = _parse_wake_text(line)
         assert len(findings) == 1
-        assert findings[0].severity == "Error"
+        assert findings[0].severity == "High"
+        assert findings[0].rawSeverity == "Error"
 
     def test_non_matching_lines(self):
         text = "some random output\ncompiling contracts..."
@@ -456,14 +462,16 @@ class TestParseSolhintText:
         findings = _parse_solhint_text(line)
         assert len(findings) == 1
         assert findings[0].detector == "no-unsafe-math"
-        assert findings[0].severity == "warning"
+        assert findings[0].severity == "Low"
+        assert findings[0].rawSeverity == "warning"
         assert findings[0].file == "src/Token.sol"
         assert findings[0].line == 10
 
     def test_error_severity(self):
         line = "  src/V.sol:1:1: error  Missing pragma  compiler-version"
         findings = _parse_solhint_text(line)
-        assert findings[0].severity == "error"
+        assert findings[0].severity == "Medium"
+        assert findings[0].rawSeverity == "error"
 
     def test_non_matching_lines(self):
         assert _parse_solhint_text("Compiling...") == []
@@ -513,7 +521,8 @@ class TestParseSolhintJson:
         findings = _parse_solhint_json(json.dumps(data))
         assert len(findings) == 1
         assert findings[0].detector == "compiler-version"
-        assert findings[0].severity == "error"
+        assert findings[0].severity == "Medium"
+        assert findings[0].rawSeverity == "error"
         assert findings[0].file == "contracts/Vault.sol"
         assert findings[0].line == 10
         assert findings[0].description == "Missing pragma"
@@ -528,7 +537,8 @@ class TestParseSolhintJson:
             }
         ]
         findings = _parse_solhint_json(json.dumps(data))
-        assert findings[0].severity == "warning"
+        assert findings[0].severity == "Low"
+        assert findings[0].rawSeverity == "warning"
 
     def test_multiple_files_and_messages(self):
         data = [
@@ -576,10 +586,12 @@ class TestParseSolhintJson:
 
     def test_severity_3_maps_to_warning_not_bare_digit(self):
         # #1032: an unmapped numeric severity must never serialize as a digit.
+        # solhint level 3 → "warning" → canonical "Low" (#1030).
         data = [{"filePath": "a.sol", "messages": [
             {"line": 1, "severity": 3, "message": "m", "ruleId": "r"}]}]
         findings = _parse_solhint_json(json.dumps(data))
-        assert findings[0].severity == "warning"
+        assert findings[0].severity == "Low"
+        assert findings[0].rawSeverity == "warning"
 
 
 # ── mythril parser ─────────────────────────────────────────────────────────
@@ -654,7 +666,8 @@ class TestParseSemgrepJson:
         findings = _parse_semgrep_json(json.dumps(data))
         assert len(findings) == 1
         assert findings[0].detector == "solidity.reentrancy"
-        assert findings[0].severity == "WARNING"
+        assert findings[0].severity == "Medium"
+        assert findings[0].rawSeverity == "WARNING"
         assert findings[0].file == "src/Vault.sol"
         assert findings[0].line == 42
 
@@ -672,6 +685,63 @@ class TestParseSemgrepJson:
         }
         findings = _parse_semgrep_json(json.dumps(data))
         assert len(findings) == 2
+
+
+# ── canonical severity normalization (#1030) ───────────────────────────────
+
+
+class TestNormalizeSeverity:
+    """Lock-in for #1030: every tool's native severity is mapped onto ONE
+    canonical ladder so triage can compare findings across tools."""
+
+    _CANONICAL = {"Critical", "High", "Medium", "Low", "Informational"}
+
+    def test_error_and_high_share_top_bucket(self):
+        # A semgrep ERROR and a slither High name the same real severity, so
+        # after normalization they land in the identical canonical bucket.
+        semgrep_high = _normalize_severity("semgrep", "ERROR")
+        slither_high = _normalize_severity("slither", "High")
+        assert semgrep_high == slither_high == "High"
+
+    def test_info_and_low_land_at_the_bottom(self):
+        # The low-end labels (semgrep INFO, slither Low) map to the bottom of
+        # the ladder — never above a Medium.
+        assert _normalize_severity("semgrep", "INFO") == "Low"
+        assert _normalize_severity("slither", "Low") == "Low"
+
+    def test_cross_tool_agreement_end_to_end(self):
+        # Drive the real parsers: a semgrep ERROR finding and a slither High
+        # finding must emit the same canonical `severity`.
+        semgrep = _parse_semgrep_json(json.dumps({"results": [
+            {"check_id": "c", "path": "a.sol", "start": {"line": 1},
+             "extra": {"severity": "ERROR", "message": "m"}},
+        ]}))
+        slither = _parse_slither_json(json.dumps({"results": {"detectors": [
+            {"check": "d", "impact": "High", "confidence": "High",
+             "description": "x", "elements": []},
+        ]}}))
+        assert semgrep[0].severity == slither[0].severity == "High"
+        # …and each keeps its own raw label for traceability.
+        assert semgrep[0].rawSeverity == "ERROR"
+        assert slither[0].rawSeverity == "High"
+
+    def test_output_is_always_canonical(self):
+        for tool in ("semgrep", "slither", "solhint", "wake", "pyrometer"):
+            for raw in ("High", "error", "WARNING", "Info", "low", "Med"):
+                out = _normalize_severity(tool, raw)
+                assert out in self._CANONICAL
+
+    def test_empty_severity_stays_empty(self):
+        assert _normalize_severity("semgrep", "") == ""
+        assert _normalize_severity("slither", "   ") == ""
+
+    def test_ranking_orders_across_tools(self):
+        # The canonical output plugs into the shared severity ranking so a
+        # wake Error outranks a solhint warning across tool boundaries.
+        from audit_core.exploit_chaining import severity_rank
+        wake_error = _normalize_severity("wake", "Error")       # High
+        solhint_warn = _normalize_severity("solhint", "warning")  # Low
+        assert severity_rank(wake_error) > severity_rank(solhint_warn)
 
 
 # ── tool runner integration (mocked subprocess) ───────────────────────────
