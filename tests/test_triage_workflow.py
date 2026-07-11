@@ -295,6 +295,27 @@ class TestDeduplicateFindings:
         ]
         assert len(deduplicate_findings(findings)) == 2
 
+    def test_cross_tool_same_category_deduped(self):
+        # #1053: reentrancy-eth (slither) + reentrancy (aderyn) at the same line
+        # are one root cause → collapse to the highest-severity finding.
+        findings = [
+            _finding(detector="reentrancy-eth", file="V.sol", line=10,
+                     severity="Medium"),
+            _finding(detector="reentrancy", file="V.sol", line=10,
+                     severity="High"),
+        ]
+        result = deduplicate_findings(findings)
+        assert len(result) == 1
+        assert result[0]["severity"] == "High"
+
+    def test_unknown_category_keeps_detector(self):
+        # #1053: two unrelated no-category findings at one line stay distinct.
+        findings = [
+            _finding(detector="naming-convention", file="V.sol", line=10),
+            _finding(detector="dead-code", file="V.sol", line=10),
+        ]
+        assert len(deduplicate_findings(findings)) == 2
+
 
 # ── false positive patterns ────────────────────────────────────────────────
 
@@ -419,6 +440,14 @@ class TestRiskClusterMatching:
         clusters = [{"name": "reentrancy", "risks": ["reentrant"]}]
         result = _matches_risk_cluster(
             {"detector": "integer-overflow", "description": "overflow"}, clusters
+        )
+        assert result == ""
+
+    def test_blank_named_cluster_matches_nothing(self):
+        # #1054: a cluster with an empty name must not match every finding.
+        clusters = [{"name": "", "risks": ["reentrant"]}]
+        result = _matches_risk_cluster(
+            {"detector": "reentrancy-eth", "description": "reentrant call"}, clusters
         )
         assert result == ""
 

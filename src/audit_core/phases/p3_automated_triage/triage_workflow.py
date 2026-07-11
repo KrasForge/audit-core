@@ -201,14 +201,19 @@ def sort_findings(findings: list[dict]) -> list[dict]:
 # ── deduplication ──────────────────────────────────────────────────────────
 
 def deduplicate_findings(findings: list[dict]) -> list[dict]:
-    """Deduplicate findings by (detector, file, line).
+    """Deduplicate findings by (file, line, DASP-10 category).
 
-    When multiple tools report the same root cause, keep the one
-    with the highest severity.
+    One root cause reported by several tools/detectors — Slither ``reentrancy-eth``
+    and Aderyn ``reentrancy`` at the same line — collapses to a single finding
+    (the highest-severity one) rather than surviving as cross-tool duplicates that
+    inflate counts. Findings with no DASP-10 category keep their detector in the
+    key so unrelated informational findings at the same line are not merged. (#1053)
     """
-    seen: dict[tuple[str, str, int], dict] = {}
+    seen: dict[tuple[str, int, str], dict] = {}
     for f in findings:
-        key = (f.get("detector", ""), f.get("file", ""), f.get("line", 0))
+        dasp = classify_dasp10(f.get("detector", ""))
+        category = dasp if dasp != "DASP-10: Unknown" else f.get("detector", "")
+        key = (f.get("file", ""), f.get("line", 0), category)
         if key in seen:
             existing = seen[key]
             if _severity_rank(f.get("severity", "")) < _severity_rank(
@@ -288,10 +293,14 @@ def _matches_risk_cluster(finding: dict, risk_clusters: list[dict]) -> str:
 
     for rc in risk_clusters:
         name = rc.get("name", "")
+        # A blank-named cluster must not match anything — otherwise a substring
+        # or term match would promote every finding to confirmedLeads. (#1054)
+        if not name:
+            continue
         # RiskCluster has no ``keywords`` field; match against the real
         # fields (name, description text, and the risks / relatedBoundaries
         # lists).
-        if name and name.lower() in combined:
+        if name.lower() in combined:
             return name
         terms: list[str] = []
         if rc.get("description"):
