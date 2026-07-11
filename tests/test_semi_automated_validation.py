@@ -340,6 +340,35 @@ class TestPrescreenIncentives:
         screens = prescreen_incentives(candidates, {})
         assert screens[0].candidateId == "CAND-001"
 
+    def test_tvl_gas_sourced_from_economics_template(self):
+        # #1159 lock-in: 6B.3 must source TVL/gas from the candidate's 6A
+        # economicsTemplate (tvlContext/chainGasPrice), NOT scope.target.tvl /
+        # chains[].gasPrice (fields that don't exist on TargetRepo/ChainEntry).
+        candidates = [_cand(classification="theft", tvl="$500M", gas="99 gwei")]
+        # Scope carries the old nonexistent-field values — they must be ignored.
+        misleading_scope = {
+            "target": {"tvl": "$1", "chains": [{"gasPrice": "1 gwei"}]},
+        }
+        screens = prescreen_incentives(candidates, misleading_scope)
+        # Values come from the economicsTemplate, not the scope.
+        assert "$500M" in screens[0].notes
+        assert "99 gwei" in screens[0].notes
+        assert "$1" not in screens[0].notes
+        assert "1 gwei" not in screens[0].notes
+        assert screens[0].scalesWithTvl == "likely"
+
+    def test_no_tvl_gas_when_template_empty(self):
+        # #1159 lock-in: when the economicsTemplate has no TVL/gas, 6B.3 must
+        # degrade to "unknown"/no gas note and must NOT fall back to the
+        # nonexistent scope fields to fill them.
+        candidates = [_cand(classification="theft", tvl="", gas="")]
+        scope_with_bogus_fields = {
+            "target": {"tvl": "$1", "chains": [{"gasPrice": "1 gwei"}]},
+        }
+        screens = prescreen_incentives(candidates, scope_with_bogus_fields)
+        assert screens[0].scalesWithTvl == "unknown"
+        assert "gas" not in screens[0].notes.lower()
+
     def test_empty_candidates(self):
         assert prescreen_incentives([], SAMPLE_SCOPE) == []
 
