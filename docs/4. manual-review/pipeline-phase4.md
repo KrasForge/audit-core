@@ -15,6 +15,7 @@ graph TD
         prov["provenance.json"]
         tp["target-profile.json"]
         ca["coverage-analysis.json"]
+        syn["phase3-synthesis.json"]
     end
 
     %% ───────────────────────────────────────
@@ -26,6 +27,7 @@ graph TD
         A3["4A.3 Dependency CVE Scan"]
         A4["4A.4 Upgradeability Safety Check"]
         A5["4A.5 Gas/DoS Pattern Scan"]
+        A6["4A.6 Phase 3 Synthesis Bridge"]
     end
 
     fp --> A1
@@ -37,12 +39,14 @@ graph TD
     fp --> A4
     scope --> A4
     fp --> A5
+    syn --> A6
 
     A1 --> rp["review-prep.json"]
     A2 --> rp
     A3 --> rp
     A4 --> rp
     A5 --> rp
+    A6 --> rp
 
     %% ───────────────────────────────────────
     %% 4B — Semi-Automated Analysis (auditor + tools)

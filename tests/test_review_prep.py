@@ -564,6 +564,43 @@ contract Full {
     assert len(result.gasPatterns) >= 1
 
 
+def test_run_review_prep_emits_synthesis_leads(tmp_path: Path) -> None:
+    """4A.6 — top reviewPriorityQueue entries are attached as synthesisLeads."""
+    phase3_synthesis = {
+        "reviewPriorityQueue": [
+            {
+                "entryPoint": "withdraw",
+                "accessControl": "onlyOwner",
+                "callChain": ["withdraw", "_transfer"],
+                "finalPriority": 9.5,
+                "boostReasons": ["value-custody"],
+            },
+            # duplicate entryPoint is deduplicated
+            {"entryPoint": "withdraw", "finalPriority": 1.0},
+            {"entryPoint": "deposit", "finalPriority": 5.0},
+        ],
+    }
+    result = run_automated_review_prep(
+        tmp_path, skip_tools=True, phase3_synthesis=phase3_synthesis,
+    )
+    # deduplicated by entryPoint, order preserved from the queue
+    assert [lead["entryPoint"] for lead in result.synthesisLeads] == [
+        "withdraw",
+        "deposit",
+    ]
+    top = result.synthesisLeads[0]
+    assert top["accessControl"] == "onlyOwner"
+    assert top["callChain"] == ["withdraw", "_transfer"]
+    assert top["finalPriority"] == 9.5
+    assert top["boostReasons"] == ["value-custody"]
+
+
+def test_run_review_prep_no_synthesis_leaves_leads_empty(tmp_path: Path) -> None:
+    """4A.6 is a no-op when no phase3_synthesis is supplied."""
+    result = run_automated_review_prep(tmp_path, skip_tools=True)
+    assert result.synthesisLeads == []
+
+
 # ── Soroban / Rust tests ───────────────────────────────────────────────────
 
 from audit_core.phases.p4_manual_review.automated_review_prep import (  # noqa: E402
