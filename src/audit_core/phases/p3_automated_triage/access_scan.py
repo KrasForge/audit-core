@@ -26,10 +26,21 @@ _PRIVILEGED = (
     "fee", "paused", "controller", "minter", "pauser", "oracle", "pricefeed",
     "whitelist", "blacklist", "operator", "guardian",
 )
+# A real caller check: an `onlyX` auth modifier / role-check helper, an equality
+# against msg.sender (require the caller to BE a principal), or a `!=` against a
+# *privileged* principal. A bare msg.sender mention in a require — a balance check
+# (`deposits[msg.sender] >= x`) or a blacklist (`msg.sender != banned`) — is NOT
+# authorization, and neither is the mere word `authorized`. (#1023)
+_PRIV_PRINCIPAL = (
+    r"owner|admin|governance|governor|guardian|operator|controller"
+    r"|manager|authoriz|role")
 _AUTH_GUARD_RE = re.compile(
     r"onlyOwner|onlyRole|onlyAdmin|onlyGovernance|onlyGovernor|onlyOperator|"
-    r"onlyGuardian|_checkOwner|hasRole|_checkRole|require\s*\([^;]*msg\.sender|"
-    r"_authorizeUpgrade|authorized|onlyAuthorized|initializer",
+    r"onlyGuardian|onlyManager|onlyEntryPoint|onlyPoolManager|onlyAuthorized|"
+    r"onlySelf|_checkOwner|_checkRole|hasRole|_authorizeUpgrade|"
+    r"msg\.sender\s*==|==\s*msg\.sender|"
+    rf"msg\.sender\s*!=\s*[\w.]*(?:{_PRIV_PRINCIPAL})|"
+    rf"(?:{_PRIV_PRINCIPAL})[\w.]*\s*!=\s*msg\.sender",
     re.IGNORECASE)
 
 
@@ -59,6 +70,8 @@ class _Func:
     mods: str
     body: str
     line: int
+    body_start: int = 0   # offset of the body's opening brace in the file text
+    body_end: int = 0     # offset just past the body's closing brace
 
 
 def _functions(text: str) -> list[_Func]:
@@ -89,7 +102,7 @@ def _functions(text: str) -> list[_Func]:
                     break
             k += 1
         funcs.append(_Func(m.group(1), mods, text[brace:k + 1],
-                           text.count("\n", 0, m.start()) + 1))
+                           text.count("\n", 0, m.start()) + 1, brace, k + 1))
     return funcs
 
 
@@ -97,11 +110,64 @@ def _reachable(f: _Func) -> bool:
     return "external" in f.mods or "public" in f.mods
 
 
-def _writes_privileged(body: str) -> str:
-    for var in _PRIVILEGED:
-        if re.search(rf"\b\w*{var}\w*\s*(?:\[[^\]]*\])?\s*(?:=(?!=)|[-+]=)", body,
-                     re.IGNORECASE):
-            return var
+# A contract-scope (state) variable declaration: `<type> [vis/mut]* NAME [= …];`.
+_STATE_DECL_RE = re.compile(
+    r"(?:^|[;{}])\s*"
+    r"(?:mapping\s*\([^;{}]*?\)|address|bool|string|bytes\d*|u?int\d*|[A-Z]\w*)"
+    r"(?:\s*\[[^\]]*\])*"
+    r"\s+(?:(?:public|private|internal|external|constant|immutable"
+    r"|override(?:\s*\([^)]*\))?)\s+)*"
+    r"([A-Za-z_]\w*)\s*(?:=[^;{}]*)?;",
+    re.MULTILINE)
+# An assignment to a bare (non-member) identifier: `NAME [subscript] = / += / -=`.
+_ASSIGN_RE = re.compile(
+    r"(?<![.\w])([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s*(?:=(?!=)|[-+]=)")
+# A type token right before an identifier — marks a LOCAL declaration, not a
+# state write, even when it shadows a state variable name.
+_DECL_PREFIX_RE = re.compile(
+    r"(?:mapping\s*\([^)]*\)|address|bool|string|bytes\d*|u?int\d*|[A-Z]\w*)"
+    r"(?:\s*\[[^\]]*\])*\s+(?:memory\s+|storage\s+|calldata\s+)?$")
+
+
+def _strip_bodies(text: str, funcs: list[_Func]) -> str:
+    """``text`` with every function body removed, so only contract-scope
+    declarations remain and state variables can be told apart from locals."""
+    out: list[str] = []
+    prev = 0
+    for f in sorted(funcs, key=lambda x: x.body_start):
+        if f.body_start < prev:      # nested / overlapping — already stripped
+            continue
+        out.append(text[prev:f.body_start])
+        prev = f.body_end
+    out.append(text[prev:])
+    return "".join(out)
+
+
+def _state_vars(text: str, funcs: list[_Func]) -> set[str]:
+    return {m.group(1)
+            for m in _STATE_DECL_RE.finditer(_strip_bodies(text, funcs))}
+
+
+def _is_privileged(name: str) -> bool:
+    low = name.lower()
+    return any(kw in low for kw in _PRIVILEGED)
+
+
+def _writes_privileged(body: str, state_vars: set[str]) -> str:
+    """Return the privileged STATE variable this body assigns to, or ''.
+
+    Only assignments to a known state variable count: a local named ``fee`` in a
+    permissionless ``swap`` (``uint fee = amountIn * 3 / 1000``) is not a
+    privileged write. Local declarations are skipped even when they shadow a
+    state name. (#1023)
+    """
+    for m in _ASSIGN_RE.finditer(body):
+        name = m.group(1)
+        if name not in state_vars or not _is_privileged(name):
+            continue
+        if _DECL_PREFIX_RE.search(body[max(0, m.start(1) - 60):m.start(1)]):
+            continue  # a local declaration, not a state write
+        return name
     return ""
 
 
@@ -109,7 +175,9 @@ def find_access_issues(sources: list[tuple[str, str]]) -> list[AccessIssue]:
     """Flag unprotected initializers, tx.origin auth, and unguarded setters."""
     issues: list[AccessIssue] = []
     for path, text in sources:
-        for f in _functions(text):
+        funcs = _functions(text)
+        state_vars = _state_vars(text, funcs)
+        for f in funcs:
             # 1. unprotected initializer
             if (_INIT_NAME_RE.match(f.name) and _reachable(f)
                     and not _INITIALIZER_GUARD_RE.search(f.mods + f.body)
@@ -130,7 +198,7 @@ def find_access_issues(sources: list[tuple[str, str]]) -> list[AccessIssue]:
             if (_reachable(f) and "view" not in f.mods and "pure" not in f.mods
                     and not _INIT_NAME_RE.match(f.name)
                     and not _AUTH_GUARD_RE.search(f.mods + f.body)):
-                var = _writes_privileged(f.body)
+                var = _writes_privileged(f.body, state_vars)
                 if var:
                     issues.append(AccessIssue(
                         "unprotected-setter", path, f.line, f"function {f.name}",
