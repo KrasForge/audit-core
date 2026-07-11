@@ -107,6 +107,66 @@ contract Vault is Ownable {
     assert "pause" in result.emergency_functions
     assert ("setFeeRate", "onlyOwner") in result.guarded_functions
     assert ("pause", "onlyOwner") in result.guarded_functions
+    # setFeeRate is guarded → not an unprotected setter
+    assert "setFeeRate" not in result.unprotected_setters
+
+
+def test_unprotected_setter_not_attributed_to_owner(tmp_path):
+    # #899: a permissionless setter in a file that also has onlyOwner functions
+    # must NOT be attributed to owner, and must surface as an unprotected setter.
+    sol = tmp_path / "Vault.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract Vault {
+    function setAdmin(address a) external onlyOwner { admin = a; }
+    function setFee(uint256 f) external { fee = f; }
+}
+"""
+    )
+    result = _scan_file(sol, "Vault.sol")
+    assert "setFee" in result.unprotected_setters
+    assert "setAdmin" not in result.unprotected_setters
+    actors = _build_actors([result], [])
+    owner = next((a for a in actors if a.name == "owner"), None)
+    assert owner is not None
+    assert not any("setFee" in p for p in owner.powers)   # not an owner power
+    assert any("setAdmin" in p for p in owner.powers)     # guarded → owner power
+
+
+def test_unprotected_setter_boundary_emitted(tmp_path):
+    # #899: unprotected setters surface as a trust boundary for Phase 2/4.
+    sol = tmp_path / "Vault.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract Vault {
+    function setFee(uint256 f) external { fee = f; }
+    function adminThing() external onlyOwner {}
+}
+"""
+    )
+    result = _scan_file(sol, "Vault.sol")
+    boundaries = _detect_trust_boundaries([result], _build_actors([result], []))
+    assert any("unprotected setter" in b and "setFee" in b for b in boundaries)
+
+
+def test_setter_with_inline_auth_not_flagged(tmp_path):
+    # #899: an inline require(msg.sender == owner) guard counts — not unprotected.
+    sol = tmp_path / "Vault.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract Vault {
+    function setFee(uint256 f) external {
+        require(msg.sender == owner, "not owner");
+        fee = f;
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "Vault.sol")
+    assert "setFee" not in result.unprotected_setters
 
 
 def test_scan_file_access_control(tmp_path):

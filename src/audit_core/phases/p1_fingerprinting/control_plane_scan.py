@@ -53,6 +53,16 @@ SETTER_PATTERN = re.compile(
     re.MULTILINE,
 )
 
+# Inline access control inside a function body (used when a setter carries no
+# recognised modifier but still guards itself with an explicit sender/role check).
+_INLINE_AUTH_PATTERN = re.compile(
+    r"require\s*\(\s*msg\.sender\s*==|"
+    r"if\s*\(\s*msg\.sender\s*!=|"
+    r"msg\.sender\s*==\s*(?:owner|admin|_owner)\b|"
+    r"\b_checkRole\b|\b_checkOwner\b|\bhasRole\s*\(|\b_authorizeUpgrade\b|"
+    r"\bonlyRole\b|\b_onlyRole\b",
+)
+
 # Initializers
 INIT_PATTERN = re.compile(
     r"function\s+(initialize|__\w+_init(?:_unchained)?)\s*\(", re.MULTILINE
@@ -164,6 +174,7 @@ class _FileScanResult:
     ecrecover_used: bool = False
     ecrecover_zero_checked: bool = False
     ecrecover_unchecked: bool = False
+    unprotected_setters: list[str] = field(default_factory=list)
 
 
 def _enclosing_function_body(text: str, pos: int) -> str:
@@ -179,6 +190,26 @@ def _enclosing_function_body(text: str, pos: int) -> str:
     brace = text.find("{", start)
     if brace == -1 or brace > pos:
         return text[start:pos + 400]
+    depth, i = 0, brace
+    while i < len(text):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[brace:i + 1]
+        i += 1
+    return text[brace:]
+
+
+def _function_body_from(text: str, func_start: int) -> str:
+    """Return the ``{ ... }`` body of the function that *starts* at ``func_start``
+    (the offset of its ``function`` keyword). Empty string for a bodyless
+    declaration (interface / abstract)."""
+    semi = text.find(";", func_start)
+    brace = text.find("{", func_start)
+    if brace == -1 or (semi != -1 and semi < brace):
+        return ""  # declaration, no body
     depth, i = 0, brace
     while i < len(text):
         if text[i] == "{":
@@ -262,6 +293,20 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
     # Guarded functions (function name → modifier)
     for m in FUNC_WITH_MOD_PATTERN.finditer(text):
         result.guarded_functions.append((m.group(1), m.group(2)))
+
+    # Unprotected setters: a set*/update*/change* function with a body but no
+    # recognised access-control modifier and no inline sender/role check. These
+    # are the missing-access-control class and must be surfaced, not attributed
+    # to whatever privileged actor happens to share the file. (#899)
+    guarded_names = {f for f, _ in result.guarded_functions}
+    for m in SETTER_PATTERN.finditer(text):
+        name = m.group(1)
+        if name in guarded_names or name in result.unprotected_setters:
+            continue
+        body = _function_body_from(text, m.start())
+        if not body or _INLINE_AUTH_PATTERN.search(body):
+            continue
+        result.unprotected_setters.append(name)
 
     # Reentrancy guards
     for m in REENTRANCY_GUARD_PATTERN.finditer(text):
@@ -385,17 +430,11 @@ def _build_actors(
                 if power not in actor_map[actor_name].powers:
                     actor_map[actor_name].powers.append(power)
 
-        # Assign setter powers to actors with modifiers in same file
-        if res.setters and res.modifiers_found:
-            # Attribute setters to the first non-pauser modifier actor
-            for mod in res.modifiers_found:
-                actor_name = MODIFIER_ACTORS.get(mod, "")
-                if actor_name and actor_name != "_pauser" and actor_name in actor_map:
-                    for s in res.setters:
-                        power = f"{s} ({res.path})"
-                        if power not in actor_map[actor_name].powers:
-                            actor_map[actor_name].powers.append(power)
-                    break
+        # NOTE: setters are NOT bulk-attributed to a file's first modifier actor
+        # (#899) — a guarded setter is already credited via guarded_functions
+        # above, and a modifier-less setter is surfaced as an unprotected-setter
+        # boundary in _detect_trust_boundaries, not silently owned by a
+        # privileged actor that merely shares the file.
 
     # Mark timelock presence
     has_timelock = any(r.timelock_present for r in scan_results)
@@ -467,6 +506,14 @@ def _detect_trust_boundaries(
         boundaries.append("keeper/operator → protocol (automated operations)")
     if any("onlyRole" in r.modifiers_found for r in scan_results):
         boundaries.append("role-gated → protocol (role-based access)")
+
+    # Unprotected setters — the missing-access-control class (#899).
+    for res in scan_results:
+        for s in res.unprotected_setters:
+            boundaries.append(
+                f"anyone → {s} ({res.path}) — unprotected setter, "
+                f"no access-control modifier"
+            )
 
     has_pause = any("pause" in r.emergency_functions for r in scan_results)
     if has_pause:
