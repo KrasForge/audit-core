@@ -300,6 +300,50 @@ def test_profitability_reachable_exploitability_still_critical():
     assert reachable.extractableValueUsd != "unknown"
 
 
+# ── #1166: total attack cost includes mevCost (doc §3.1) ──────────────────────
+
+def test_profitability_total_cost_includes_mev_cost():
+    # #1166: doc §3.1 — profit = extracted − gasCost − flashLoanFee − mevCost −
+    # capitalCost. For a candidate exposed to public-mempool MEV, mevCostUsd is
+    # nonzero and the reported components reconcile to totalCostUsd.
+    report = calculate_attack_profitability(
+        EXPLOIT_PREP_CANDIDATES, VALUE_FLOW_MEV, SCOPE_WITH_TVL)
+    theft = next(r for r in report.results if r.classification == "theft")
+    c = theft.costs
+    assert _parse_usd(c.mevCostUsd) > 0  # MEV-exposed surface → nonzero MEV cost
+    component_sum = (
+        _parse_usd(c.gasCostUsd)
+        + _parse_usd(c.flashLoanFeeUsd)
+        + _parse_usd(c.capitalCostUsd)
+        + _parse_usd(c.mevCostUsd)
+    )
+    total = _parse_usd(c.totalCostUsd)
+    # totalCostUsd now sums all four components (MEV was previously omitted).
+    assert abs(component_sum - total) <= max(total * 0.02, 1.0)
+
+
+def test_profitability_mev_cost_reduces_net_profit():
+    # #1166: a nonzero mevCost lowers net profit by ~its amount. Same candidate
+    # and TVL; the only difference is public-mempool MEV exposure in the
+    # value-flow, so the exposed run must report strictly lower net profit.
+    with_mev = calculate_attack_profitability(
+        EXPLOIT_PREP_CANDIDATES, VALUE_FLOW_MEV, SCOPE_WITH_TVL)
+    without_mev = calculate_attack_profitability(
+        EXPLOIT_PREP_CANDIDATES, VALUE_FLOW_EMPTY, SCOPE_WITH_TVL)
+    theft_mev = next(r for r in with_mev.results if r.classification == "theft")
+    theft_clean = next(r for r in without_mev.results if r.classification == "theft")
+
+    net_mev = _parse_usd(theft_mev.netProfitUsd)
+    net_clean = _parse_usd(theft_clean.netProfitUsd)
+    mev_cost = _parse_usd(theft_mev.costs.mevCostUsd)
+
+    assert mev_cost > 0
+    assert _parse_usd(theft_clean.costs.mevCostUsd) == 0  # no exposure → no MEV cost
+    assert net_mev < net_clean  # MEV cost is subtracted from net profit
+    # the drop tracks the MEV cost (tolerance covers _fmt_usd rounding at $M scale)
+    assert abs((net_clean - net_mev) - mev_cost) <= max(net_clean * 0.05, 1.0)
+
+
 # ── model_liquidation_cascade ─────────────────────────────────────────────────
 
 def test_cascade_type():

@@ -4173,6 +4173,7 @@ class AttackCostBreakdown:
     gasCostUsd: str = ""
     flashLoanFeeUsd: str = ""
     capitalCostUsd: str = ""
+    mevCostUsd: str = ""
     totalCostUsd: str = ""
     notes: str = ""
 
