@@ -245,10 +245,22 @@ class TestExtractCodeTokens:
         assert "balanceof" in tokens
         assert "returns" in tokens
         assert "wrong" in tokens
-        assert "value" in tokens
+        # "value" is a shared STOPWORD — stripped so it can't cause a spurious
+        # chain (delegates to exploit_chaining.rich_tokens).
+        assert "value" not in tokens
 
     def test_empty_finding(self):
         assert _extract_code_tokens({}) == set()
+
+    def test_stopwords_stripped(self):
+        # #1182: shared STOPWORDS must not survive as chain tokens (delegates to
+        # the p6.7 rich_tokens filter), or 7B chains what p6 treats as unrelated.
+        tokens = _extract_code_tokens(
+            {"rootCause": "transfer balance owner deposit"})
+        assert "transfer" not in tokens
+        assert "balance" not in tokens
+        assert "owner" not in tokens
+        assert "deposit" in tokens
 
 
 class TestDetectChains:
@@ -323,6 +335,24 @@ class TestDetectChains:
         findings = [{"id": "F-1", "affectedCode": "src/Vault.sol:deposit()"}]
         detect_chains(cfs, findings, [])
         assert cfs[0].chainDetection.isChained is False
+
+    def test_privileged_theft_chain_not_permissionless_critical(self):
+        # #1183: access is joined from prep — two privileged theft findings must
+        # NOT escalate to Critical via the permissionless-loss rule.
+        cfs = [
+            SeverityCalibrationFinding(findingId="F-1", severitySuggestion="Medium"),
+            SeverityCalibrationFinding(findingId="F-2", severitySuggestion="Medium"),
+        ]
+        findings = [
+            {"id": "F-1", "classification": "theft", "affectedCode": "src/Vault.sol"},
+            {"id": "F-2", "classification": "theft", "affectedCode": "src/Vault.sol"},
+        ]
+        prep = [
+            {"findingId": "F-1", "accessLevel": "privileged"},
+            {"findingId": "F-2", "accessLevel": "privileged"},
+        ]
+        detect_chains(cfs, findings, prep)
+        assert cfs[0].chainDetection.chainedSeverity != "Critical"
 
     def test_empty_findings(self):
         detect_chains([], [], [])  # should not crash
