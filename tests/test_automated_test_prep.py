@@ -64,16 +64,18 @@ class TestDetectFramework:
 
 # ── forge test parser ────────────────────────────────────────────────────
 
+# Real `forge test --json` shape: single-nested "path:Contract" → suite dict,
+# with test_results a dict keyed by the test signature and gas under `kind`.
 FORGE_TEST_SAMPLE = json.dumps({
-    "src/Vault.sol": {
-        "VaultTest": {
-            "test_results": [
-                {"test": "test_deposit", "status": "Success"},
-                {"test": "test_withdraw", "status": "Success"},
-                {"test": "test_overflow", "status": "Failure"},
-                {"test": "test_skip", "status": "Skipped"},
-            ]
-        }
+    "src/Vault.sol:VaultTest": {
+        "duration": {"secs": 0, "nanos": 1},
+        "test_results": {
+            "test_deposit()": {"status": "Success"},
+            "test_withdraw()": {"status": "Success"},
+            "test_overflow()": {"status": "Failure"},
+            "test_skip()": {"status": "Skipped"},
+        },
+        "warnings": [],
     }
 })
 
@@ -89,7 +91,7 @@ class TestParseForgeTest:
 
     def test_failed_names(self):
         r = parse_forge_test_json(FORGE_TEST_SAMPLE)
-        assert "test_overflow" in r.failedTests
+        assert "test_overflow()" in r.failedTests
 
     def test_empty(self):
         r = parse_forge_test_json("")
@@ -102,20 +104,8 @@ class TestParseForgeTest:
 
     def test_multiple_suites(self):
         data = {
-            "src/A.sol": {
-                "ATest": {
-                    "test_results": [
-                        {"test": "t1", "status": "Success"},
-                    ]
-                }
-            },
-            "src/B.sol": {
-                "BTest": {
-                    "test_results": [
-                        {"test": "t2", "status": "Failure"},
-                    ]
-                }
-            },
+            "src/A.sol:ATest": {"test_results": {"t1()": {"status": "Success"}}},
+            "src/B.sol:BTest": {"test_results": {"t2()": {"status": "Failure"}}},
         }
         r = parse_forge_test_json(json.dumps(data))
         assert r.totalTests == 2
@@ -123,37 +113,27 @@ class TestParseForgeTest:
         assert r.failed == 1
 
     def test_gas_report_populated(self):
-        data = {
-            "src/Vault.sol": {
-                "VaultTest": {
-                    "test_results": [
-                        {"test": "test_deposit", "status": "Success", "gas": 45000},
-                        {"test": "test_withdraw", "status": "Success", "gas": 120000},
-                        {"test": "test_skip", "status": "Skipped"},
-                    ]
-                }
-            }
-        }
+        # gas is read from the tagged `kind` enum: Unit nests {gas}, Standard
+        # carries a bare int. (#1109)
+        data = {"src/Vault.sol:VaultTest": {"test_results": {
+            "test_deposit()": {"status": "Success", "kind": {"Unit": {"gas": 45000}}},
+            "test_withdraw()": {"status": "Success", "kind": {"Standard": 120000}},
+            "test_skip()": {"status": "Skipped"},
+        }}}
         r = parse_forge_test_json(json.dumps(data))
-        assert r.gasReport == {"test_deposit": 45000, "test_withdraw": 120000}
+        assert r.gasReport == {"test_deposit()": 45000, "test_withdraw()": 120000}
 
     def test_gas_report_empty_when_no_gas(self):
         r = parse_forge_test_json(FORGE_TEST_SAMPLE)
         assert r.gasReport == {}
 
     def test_gas_report_skips_zero(self):
-        data = {
-            "src/A.sol": {
-                "ATest": {
-                    "test_results": [
-                        {"test": "t1", "status": "Success", "gas": 0},
-                        {"test": "t2", "status": "Success", "gas": 50000},
-                    ]
-                }
-            }
-        }
+        data = {"src/A.sol:ATest": {"test_results": {
+            "t1()": {"status": "Success", "kind": {"Unit": {"gas": 0}}},
+            "t2()": {"status": "Success", "kind": {"Unit": {"gas": 50000}}},
+        }}}
         r = parse_forge_test_json(json.dumps(data))
-        assert r.gasReport == {"t2": 50000}
+        assert r.gasReport == {"t2()": 50000}
 
 
 # ── hardhat test parser ──────────────────────────────────────────────────
@@ -572,13 +552,18 @@ class TestRunInvariantDiscoverySoroban:
             {"property": "kani::invariant::transfer_preserves_supply", "status": "satisfied"},
             {"property": "kani::invariant::no_reentrancy", "status": "violated"},
         ])
-        fp = {"framework": "soroban"}
+        # framework comes from the Cargo.toml marker (scope empty) — not fp. (#1111)
         mock_which.return_value = "/usr/bin/kani"
         mock_run.return_value = self._completed(stdout=kani_json)
-        invs = run_invariant_discovery(tmp_path, fp, {})
+        invs = run_invariant_discovery(tmp_path, {}, {})
         assert len(invs) == 2
         sources = {i.source for i in invs}
         assert "kani" in sources
+        # #1124: Kani emits lowercase "satisfied" → the proven property is high
+        # confidence (the old `== "SATISFIED"` never matched).
+        by_prop = {i.property: i for i in invs}
+        assert by_prop["kani::invariant::transfer_preserves_supply"].confidence == "high"
+        assert by_prop["kani::invariant::no_reentrancy"].confidence == "medium"
 
     def test_kani_not_available(self, tmp_path):
         (tmp_path / "Cargo.toml").write_text("[dependencies]\nsoroban-sdk = \"20\"\n")
@@ -623,23 +608,30 @@ class TestSep41Helpers:
 # ── Soroban: differential scaffold generation ────────────────────────────
 
 class TestDifferentialScaffoldSoroban:
+    # #1111: framework is resolved from scope.target (or the filesystem), not the
+    # fingerprint — so these pass framework via `scope`, not `fp`.
+    _SCOPE_SOROBAN = {"target": {"framework": "soroban"}}
+
     def test_sep41_scaffold_generated(self, tmp_path):
-        fp = {"framework": "soroban", "ercsDetected": ["SEP-41"]}
-        scaffolds = run_differential_scaffold_generation(tmp_path, fp, {}, output_dir=tmp_path)
+        fp = {"ercsDetected": ["SEP-41"]}
+        scaffolds = run_differential_scaffold_generation(
+            tmp_path, fp, {}, output_dir=tmp_path, scope=self._SCOPE_SOROBAN)
         assert len(scaffolds) == 1
         assert scaffolds[0].scaffoldPath.endswith(".rs")
 
     def test_sep41_scaffold_file_written(self, tmp_path):
-        fp = {"framework": "soroban", "ercsDetected": ["SEP-41"]}
-        run_differential_scaffold_generation(tmp_path, fp, {}, output_dir=tmp_path)
+        fp = {"ercsDetected": ["SEP-41"]}
+        run_differential_scaffold_generation(
+            tmp_path, fp, {}, output_dir=tmp_path, scope=self._SCOPE_SOROBAN)
         rs_files = list(tmp_path.rglob("*.rs"))
         assert len(rs_files) == 1
         content = rs_files[0].read_text()
         assert "transfer" in content or "total_supply" in content
 
     def test_soroban_no_sep41_no_scaffold(self, tmp_path):
-        fp = {"framework": "soroban", "ercsDetected": ["SEP-20"]}
-        scaffolds = run_differential_scaffold_generation(tmp_path, fp, {}, output_dir=tmp_path)
+        fp = {"ercsDetected": ["SEP-20"]}
+        scaffolds = run_differential_scaffold_generation(
+            tmp_path, fp, {}, output_dir=tmp_path, scope=self._SCOPE_SOROBAN)
         assert scaffolds == []
 
     def test_evm_path_unchanged(self, tmp_path):
@@ -650,8 +642,8 @@ class TestDifferentialScaffoldSoroban:
         assert path.endswith(".sol") or path.endswith(".t.sol") or path.endswith(".json")
 
     def test_orchestrator_sep41(self, tmp_path):
-        fp = {"framework": "soroban", "ercsDetected": ["SEP-41"]}
+        fp = {"ercsDetected": ["SEP-41"]}
         result = run_automated_test_prep(
-            tmp_path, {}, fp, {}, output_dir=tmp_path, skip_tools=True,
+            tmp_path, self._SCOPE_SOROBAN, fp, {}, output_dir=tmp_path, skip_tools=True,
         )
         assert len(result.differentialScaffolds) == 1

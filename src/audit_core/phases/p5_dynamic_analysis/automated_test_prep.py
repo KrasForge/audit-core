@@ -66,6 +66,27 @@ def _detect_framework(repo: Path, scope: dict) -> str:
     return ""
 
 
+def _forge_gas(t: dict) -> int:
+    """Gas for a forge test result, read from the tagged ``kind`` enum.
+
+    forge nests gas under ``kind`` — ``{"Unit": {"gas": N}}``,
+    ``{"Standard": N}``, ``{"Fuzz": {"mean_gas": N, …}}`` — not a top-level
+    ``gas`` field. Falls back to a top-level ``gas`` for older shapes. (#1109)
+    """
+    kind = t.get("kind")
+    if isinstance(kind, dict):
+        for v in kind.values():
+            if isinstance(v, dict):
+                for key in ("gas", "mean_gas", "median_gas"):
+                    g = v.get(key)
+                    if isinstance(g, (int, float)) and g > 0:
+                        return int(g)
+            elif isinstance(v, (int, float)) and v > 0:
+                return int(v)
+    g = t.get("gas", 0)
+    return int(g) if isinstance(g, (int, float)) and g > 0 else 0
+
+
 def parse_forge_test_json(raw: str) -> ExistingSuiteResults:
     """Parse ``forge test --json`` output into *ExistingSuiteResults*."""
     results = ExistingSuiteResults(framework="foundry")
@@ -79,34 +100,41 @@ def parse_forge_test_json(raw: str) -> ExistingSuiteResults:
 
     gas_entries: dict[str, int] = {}
 
-    for _file, suites in data.items():
-        if not isinstance(suites, dict):
+    # forge --json is single-nested: {"path:Contract": {"test_results": {...},
+    # "duration": …, "warnings": […]}}. The previous double loop consumed the
+    # suite id in the outer loop and then iterated the suite's OWN fields
+    # (test_results/duration/warnings) — so test_results was never found and
+    # totalTests stayed 0. (#1109)
+    for _suite_id, suite in data.items():
+        if not isinstance(suite, dict):
             continue
-        for _suite_name, suite in suites.items():
-            if not isinstance(suite, dict):
-                continue
-            test_results = suite.get("test_results") or {}
-            if isinstance(test_results, dict):
-                test_results = list(test_results.values())
-            if isinstance(test_results, list):
-                for t in test_results:
-                    if not isinstance(t, dict):
-                        continue
-                    results.totalTests += 1
-                    status = t.get("status", "")
-                    name = t.get("test", "") or t.get("name", "")
-                    if status == "Success":
-                        results.passed += 1
-                    elif status == "Failure":
-                        results.failed += 1
-                        if name:
-                            results.failedTests.append(name)
-                    elif status == "Skipped":
-                        results.skipped += 1
+        test_results = suite.get("test_results") or {}
+        if isinstance(test_results, dict):
+            # forge maps "testName()" → result; a list is also tolerated.
+            items = [
+                {**v, "test": v.get("test") or v.get("name") or k}
+                for k, v in test_results.items() if isinstance(v, dict)
+            ]
+        elif isinstance(test_results, list):
+            items = [t for t in test_results if isinstance(t, dict)]
+        else:
+            items = []
+        for t in items:
+            results.totalTests += 1
+            status = t.get("status", "")
+            name = t.get("test", "") or t.get("name", "")
+            if status == "Success":
+                results.passed += 1
+            elif status == "Failure":
+                results.failed += 1
+                if name:
+                    results.failedTests.append(name)
+            elif status == "Skipped":
+                results.skipped += 1
 
-                    gas = t.get("gas", 0)
-                    if name and isinstance(gas, (int, float)) and gas > 0:
-                        gas_entries[name] = int(gas)
+            gas = _forge_gas(t)
+            if name and gas > 0:
+                gas_entries[name] = gas
 
     if gas_entries:
         results.gasReport = gas_entries
@@ -386,9 +414,10 @@ def run_invariant_discovery(
             all_invariants.extend(invs)
             _log(f"invsol: {len(invs)} invariants")
 
-    # Soroban: Kani model checker (source-level formal verification)
-    fp = fingerprint or {}
-    is_soroban = (fp.get("framework") or "").lower() == "soroban"
+    # Soroban: Kani model checker (source-level formal verification).
+    # framework lives on scope.target / the filesystem, not the fingerprint —
+    # reading it off the fingerprint kept is_soroban False so Kani never ran. (#1111)
+    is_soroban = _detect_framework(repo, scope) == "soroban"
     if is_soroban and which("kani"):
         cmd = ["kani", "--output-format", "json"]
         _log("running: kani on Rust source")
@@ -403,7 +432,8 @@ def run_invariant_discovery(
                 all_invariants.append(DiscoveredInvariant(
                     source="kani",
                     property=item.get("property", "") or item.get("description", ""),
-                    confidence="high" if item.get("status") == "SATISFIED" else "medium",
+                    confidence=("high" if str(item.get("status") or "").upper()
+                                == "SATISFIED" else "medium"),
                     category=item.get("category", "formal"),
                 ))
         except (json.JSONDecodeError, TypeError):
@@ -676,7 +706,8 @@ def run_differential_scaffold_generation(
     """
     scaffolds: list[DifferentialScaffold] = []
     fp = fingerprint or {}
-    is_soroban = (fp.get("framework") or "").lower() == "soroban"
+    # framework lives on scope.target / the filesystem, not the fingerprint (#1111)
+    is_soroban = _detect_framework(repo, scope or {}) == "soroban"
 
     # ── Titanoboa fork scaffold for address-only (EVM) engagements ──────
     if not is_soroban and scope:
