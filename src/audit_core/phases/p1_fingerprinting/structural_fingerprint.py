@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from audit_core.keccak import function_selector
 from audit_core.models import (
     CfgSummary,
     ExternalCall,
@@ -316,7 +317,7 @@ def analyze_opcodes(
         elif op == _OPCODE_CALL:
             external_calls.append(ExternalCall(
                 opcode="CALL", target="", functionSelector="",
-                withValue=True,
+                withValue=_call_value_nonzero(instructions, i),
             ))
         elif op == _OPCODE_STATICCALL:
             external_calls.append(ExternalCall(
@@ -368,6 +369,27 @@ def _preceding_push_hex(
     return ""
 
 
+def _call_value_nonzero(
+    instructions: list[tuple[int, int, bytes]], idx: int
+) -> bool:
+    """Best-effort: is the CALL at ``idx`` value-bearing?
+
+    The CALL stack is ``(gas, addr, value, argsOff, argsLen, retOff, retLen)`` —
+    value is the 3rd operand. Walk back over the gas and addr operands (one
+    instruction each in the common ``PUSH value; DUP/PUSH addr; GAS/PUSH gas;
+    CALL`` shape) to the value push. Returns True only when that push is a
+    provably non-zero literal; a zero push or a non-trivially-derived value reads
+    as False, so plain ``.call(...)`` no longer over-reports withValue. (#960)
+    """
+    j = idx - 3  # skip the gas and addr operands to reach the value push
+    if j < 0:
+        return False
+    _off, op, imm = instructions[j]
+    if _OPCODE_PUSH1 <= op <= _OPCODE_PUSH32 and imm:
+        return any(b != 0 for b in imm)
+    return False
+
+
 # ── function boundary detection ───────────────────────────────────────────
 
 
@@ -383,10 +405,13 @@ def detect_function_boundaries(
     abi_names: dict[str, str] = {}
     if recovered_abi:
         for entry in recovered_abi:
-            sel = entry.get("selector", "")
+            sel = entry.get("selector", "").lower()
             name = entry.get("name", "")
             if sel and name:
-                abi_names[sel.lower().lstrip("0x")] = name
+                # Strip only a leading "0x" prefix, not any leading 0/x nibbles —
+                # lstrip("0x") mangled selectors like 06fdde03 (name()). (#910)
+                key = sel[2:] if sel.startswith("0x") else sel
+                abi_names[key] = name
 
     boundaries: list[FunctionBoundary] = []
     seen_selectors: set[str] = set()
@@ -780,7 +805,13 @@ def run_structural_fingerprint(
                                 for inp in item.get("inputs", [])
                             )
                             sig = f"{item.get('name', '')}({pnames})"
-                            art_abi.append({"selector": sig, "name": item.get("name", "")})
+                            # Store the real 4-byte selector, not the signature
+                            # text — otherwise detect_function_boundaries never
+                            # matches the PUSH4 dispatch selectors. (#912)
+                            art_abi.append({
+                                "selector": function_selector(sig),
+                                "name": item.get("name", ""),
+                            })
             except (json.JSONDecodeError, OSError):
                 pass
 

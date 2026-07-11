@@ -212,6 +212,20 @@ class TestAnalyzeOpcodes:
         assert len(result["externalCalls"]) == 1
         assert result["externalCalls"][0].opcode == "CALL"
 
+    def test_call_value_zero_not_withvalue(self):
+        # #960: a plain .call (value operand = PUSH 0) is not value-bearing.
+        instrs = disassemble("600060425af1")  # PUSH1 0; PUSH1 0x42; GAS; CALL
+        result = analyze_opcodes(instrs)
+        call = result["externalCalls"][0]
+        assert call.opcode == "CALL"
+        assert call.withValue is False
+
+    def test_call_value_nonzero_withvalue(self):
+        # #960: a non-zero literal value operand is value-bearing.
+        instrs = disassemble("601060425af1")  # PUSH1 0x10; PUSH1 0x42; GAS; CALL
+        result = analyze_opcodes(instrs)
+        assert result["externalCalls"][0].withValue is True
+
     def test_staticcall(self):
         instrs = disassemble("fa")
         result = analyze_opcodes(instrs)
@@ -294,6 +308,16 @@ class TestFunctionBoundaries:
         assert transfer.name == "transfer"
         balance = next(fb for fb in boundaries if fb.selector == "70a08231")
         assert balance.name == "balanceOf"
+
+    def test_label_selector_with_leading_zero(self):
+        # #910: a selector starting with 0 (name() = 06fdde03) must still be
+        # labeled — lstrip("0x") previously mangled the key to 6fdde03.
+        code = "6306fdde0381146100205700"  # PUSH4 06fdde03; DUP2; EQ; PUSH2 0020; JUMPI; STOP
+        instrs = disassemble(code)
+        boundaries = detect_function_boundaries(
+            instrs, [{"selector": "06fdde03", "name": "name"}])
+        nm = next(fb for fb in boundaries if fb.selector == "06fdde03")
+        assert nm.name == "name"
 
     def test_no_dispatch(self):
         instrs = disassemble(LINEAR_BYTECODE)
