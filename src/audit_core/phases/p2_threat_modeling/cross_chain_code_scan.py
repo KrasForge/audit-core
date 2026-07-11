@@ -1185,6 +1185,46 @@ def build_message_input_from_scan(
     )
 
 
+# Setter names (case/underscore-insensitive) whose config *overrides* the
+# endpoint/protocol default — an OApp or owner can supersede the baseline
+# config through these. Their presence in a scan means the resolved config can
+# diverge between the default era and the override era, which is exactly the
+# precondition the 2.7 config-era-replay core needs (verify-old/commit-new,
+# suspicious-transition, send-default/receive-override).
+_OVERRIDE_TIER_SETTERS: frozenset[str] = frozenset({
+    "setsendlibrary",
+    "setreceivelibrary",
+    "setconfig",
+    "setsendconfig",
+    "setreceiveconfig",
+    "setulnconfig",
+})
+
+
+def _config_surface_from_hit(hit: ConfigSurfaceHit) -> tuple[ConfigSurface, bool]:
+    """Map a scan hit to a ``ConfigSurface``, deriving default-vs-override evidence.
+
+    A setter that overrides the endpoint default (``setSendLibrary``,
+    ``setReceiveLibrary``, ``setConfig``/``setUlnConfig`` …) populates
+    ``overrideValue``; every other config surface keeps a baseline
+    ``defaultValue``. The markers are placeholders — a static scan proves the
+    surface exists and which tier it belongs to, not its literal on-chain value.
+
+    Returns the surface and whether it carries override evidence.
+    """
+    is_override = hit.name.lower().replace("_", "") in _OVERRIDE_TIER_SETTERS
+    surface = ConfigSurface(
+        name=hit.name,
+        module="auto-detected",
+        setter=hit.setter,
+        setterRole=hit.setterRole,
+        defaultValue="" if is_override else "<detected>",
+        overrideValue=f"<override:{hit.name}>" if is_override else "",
+        gracePeriod="detected" if hit.hasGracePeriod else "",
+    )
+    return surface, is_override
+
+
 def build_config_input_from_scan(
     scan: CrossChainCodeScanReport,
     *,
@@ -1193,29 +1233,42 @@ def build_config_input_from_scan(
     dest_chain: str = "",
     eras: list[str] | None = None,
 ) -> ConfigInteractionInput:
-    """Build a ``ConfigInteractionInput`` from code-scan results."""
+    """Build a ``ConfigInteractionInput`` from code-scan results.
+
+    Default-vs-override evidence and the era list are *derived from the scan*
+    so the 2.7 config-era-replay core is no longer dormant on the scan-driven
+    path. When the scan finds an override-capable config setter, the resolved
+    config can straddle the endpoint-default era and the OApp-override era, so
+    two eras are emitted and verify-old/commit-new + suspicious-transition go
+    live; with no override evidence the analysis degrades cleanly to a
+    single-era no-op. A caller may still pass *eras* explicitly to supply the
+    era list manually (e.g. real config versions), which takes precedence.
+    """
     surfaces: list[ConfigSurface] = []
     seen: set[str] = set()
+    has_override = False
 
     for hit in scan.configSurfaces:
         if hit.name in seen:
             continue
         seen.add(hit.name)
-        surfaces.append(ConfigSurface(
-            name=hit.name,
-            module="auto-detected",
-            setter=hit.setter,
-            setterRole=hit.setterRole,
-            defaultValue="<detected>",
-            gracePeriod="detected" if hit.hasGracePeriod else "",
-        ))
+        surface, is_override = _config_surface_from_hit(hit)
+        has_override = has_override or is_override
+        surfaces.append(surface)
+
+    if not eras:
+        # Derived from scan evidence: an override that can supersede the
+        # endpoint default lets an in-flight message be sent under the default
+        # era and received under the override era → ≥2 eras. No override
+        # evidence → a single immutable era (clean no-op for era scenarios).
+        eras = ["default", "override"] if has_override else ["current"]
 
     return ConfigInteractionInput(
         surfaces=surfaces,
         protocol=protocol,
         sourceChain=source_chain,
         destChain=dest_chain,
-        eras=eras or ["current"],
+        eras=eras,
     )
 
 

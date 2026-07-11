@@ -13,6 +13,9 @@ from audit_core.models import (
     MessagePatternHit,
     OAppFeatureHit,
 )
+from audit_core.phases.p2_threat_modeling.config_interaction_analysis import (
+    analyze_config_interactions,
+)
 from audit_core.phases.p2_threat_modeling.cross_chain_code_scan import (
     _detect_compose_revert_risk,
     _detect_config_no_grace,
@@ -736,6 +739,53 @@ class TestBuildConfigInput:
         report = CrossChainCodeScanReport()
         inp = build_config_input_from_scan(report, eras=["v1", "v2"])
         assert inp.eras == ["v1", "v2"]
+
+    def test_override_evidence_yields_multi_era_and_fires_2_7(self) -> None:
+        """Override-capable setters → overrideValue + ≥2 eras → the 2.7
+        config-era-replay core (verify-old/commit-new + suspicious-transition)
+        is no longer dormant on the scan-driven path (#1003)."""
+        report = CrossChainCodeScanReport(
+            configSurfaces=[
+                ConfigSurfaceHit(
+                    file="src/OApp.sol", line=10, name="setSendLibrary",
+                    setter="setSendLibrary", setterRole="owner",
+                ),
+                ConfigSurfaceHit(
+                    file="src/OApp.sol", line=20, name="setReceiveLibrary",
+                    setter="setReceiveLibrary", setterRole="owner",
+                ),
+            ],
+        )
+        inp = build_config_input_from_scan(report, protocol="layerzero")
+        # Derived from the scan: >1 era and override evidence on the surfaces.
+        assert len(inp.eras) >= 2
+        assert any(s.overrideValue for s in inp.surfaces)
+        # The 2.7 era-replay analysis now fires instead of being a no-op.
+        result = analyze_config_interactions(inp)
+        assert "verify-old-commit-new" in {s.id for s in result.scenarios}
+        assert result.suspiciousTransitions  # era-transition detector fired
+
+    def test_no_override_evidence_is_clean_single_era_noop(self) -> None:
+        """Config surfaces with no override capability (setPeer/setDVN) stay a
+        single era, so the era-transition scenarios remain silent (#1003)."""
+        report = CrossChainCodeScanReport(
+            configSurfaces=[
+                ConfigSurfaceHit(
+                    file="src/OApp.sol", line=10, name="setPeer",
+                    setter="setPeer", setterRole="owner",
+                ),
+                ConfigSurfaceHit(
+                    file="src/OApp.sol", line=20, name="setDVN",
+                    setter="setDVN", setterRole="owner",
+                ),
+            ],
+        )
+        inp = build_config_input_from_scan(report)
+        assert inp.eras == ["current"]
+        assert not any(s.overrideValue for s in inp.surfaces)
+        result = analyze_config_interactions(inp)
+        assert "verify-old-commit-new" not in {s.id for s in result.scenarios}
+        assert result.suspiciousTransitions == []
 
 
 class TestBuildOAppInput:
