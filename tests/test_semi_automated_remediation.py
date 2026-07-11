@@ -101,6 +101,27 @@ def test_detect_suspicious_deleted_test() -> None:
     assert reasons
 
 
+def test_detect_suspicious_added_test_file_not_flagged() -> None:
+    # A fix that deletes a line in src/ but only ADDS a new test file must not
+    # trip the deleted-tests guard (#1225).
+    diff = (
+        "diff --git a/src/Vault.sol b/src/Vault.sol\n"
+        "--- a/src/Vault.sol\n"
+        "+++ b/src/Vault.sol\n"
+        "@@ -1,2 +1,1 @@\n"
+        "-    uint256 dead;\n"
+        "diff --git a/test/Fix.t.sol b/test/Fix.t.sol\n"
+        "--- /dev/null\n"
+        "+++ b/test/Fix.t.sol\n"
+        "@@ -0,0 +1,1 @@\n"
+        "+    function testFix() public {}\n"
+    )
+    _suspicious, reasons = detect_suspicious(
+        diff, ["src/Vault.sol", "test/Fix.t.sol"], {"file": "src/Vault.sol"},
+    )
+    assert not any("deletes lines in test file" in r for r in reasons)
+
+
 def test_detect_incomplete_fix_cross_ref() -> None:
     finding = {"classification": "reentrancy", "file": "src/A.sol"}
     triage = {"findings": [
@@ -108,6 +129,33 @@ def test_detect_incomplete_fix_cross_ref() -> None:
     ]}
     locs = detect_incomplete_fix(finding, triage, ["src/A.sol"])
     assert "src/B.sol" in locs
+
+
+def test_detect_incomplete_fix_p4_finding_recovers_category() -> None:
+    # #1218: the p4 Finding has no category; recover it from the matching
+    # triaged finding (by id), then cross-ref the same impactCategory.
+    finding = {"id": "F-001", "file": "src/A.sol"}  # p4 shape, no category
+    triage = {"findings": [
+        {"id": "F-001", "impactCategory": "reentrancy",
+         "poc": {"file": "src/A.sol"}},
+        {"id": "F-002", "impactCategory": "reentrancy",
+         "poc": {"file": "src/B.sol"}},
+    ]}
+    locs = detect_incomplete_fix(finding, triage, ["src/A.sol"])
+    assert "src/B.sol" in locs
+    assert "src/A.sol" not in locs  # the fixed file is excluded
+
+
+def test_detect_incomplete_fix_p3_triage_buckets() -> None:
+    # #1218: p3 triage.json uses confirmedLeads/suspicious with category+file.
+    finding = {"impactCategory": "reentrancy", "file": "src/A.sol"}
+    triage = {
+        "confirmedLeads": [{"category": "reentrancy", "file": "src/C.sol"}],
+        "suspicious": [{"category": "reentrancy", "file": "src/D.sol"}],
+    }
+    locs = detect_incomplete_fix(finding, triage, ["src/A.sol"])
+    assert "src/C.sol" in locs
+    assert "src/D.sol" in locs
 
 
 def test_scan_fix_induced_delegatecall() -> None:
