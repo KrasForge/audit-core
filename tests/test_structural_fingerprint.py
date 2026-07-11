@@ -185,6 +185,151 @@ class TestBuildCfg:
         assert cfg.unreachableBlocks >= 1
 
 
+# ── #933: O(n) build_cfg refactor — output must be byte-for-byte identical ──
+
+
+def _reference_build_cfg_output(instructions):
+    """Reference re-implementation of the pre-#933 O(n²) build_cfg.
+
+    Mirrors the original per-block reverse walk and per-jump linear scan so we
+    can assert the O(n) rewrite produces an identical CFG. Returns the summary
+    tuple and the blocks list.
+    """
+    from audit_core.phases.p1_fingerprinting.structural_fingerprint import (
+        _OPCODE_INVALID,
+        _OPCODE_JUMP,
+        _OPCODE_JUMPDEST,
+        _OPCODE_JUMPI,
+        _OPCODE_PUSH1,
+        _OPCODE_PUSH32,
+        _OPCODE_RETURN,
+        _OPCODE_REVERT,
+        _OPCODE_SELFDESTRUCT,
+        _OPCODE_STOP,
+    )
+
+    if not instructions:
+        return (0, 0, 0, 0), []
+
+    jumpdests = {off for off, op, _ in instructions if op == _OPCODE_JUMPDEST}
+    leaders = {instructions[0][0]} | jumpdests
+    for idx, (_off, op, _imm) in enumerate(instructions):
+        if op in (_OPCODE_JUMP, _OPCODE_JUMPI, _OPCODE_STOP, _OPCODE_REVERT,
+                  _OPCODE_RETURN, _OPCODE_INVALID, _OPCODE_SELFDESTRUCT):
+            if idx + 1 < len(instructions):
+                leaders.add(instructions[idx + 1][0])
+
+    sorted_leaders = sorted(leaders)
+    leader_to_idx = {ldr: i for i, ldr in enumerate(sorted_leaders)}
+
+    blocks = []
+    for bi, leader in enumerate(sorted_leaders):
+        end = (sorted_leaders[bi + 1] if bi + 1 < len(sorted_leaders)
+               else instructions[-1][0] + 1)
+        blocks.append({"start": leader, "end": end, "succs": []})
+
+    def resolve(jump_off):
+        for i, (off, _op, _imm) in enumerate(instructions):
+            if off == jump_off:
+                if i > 0:
+                    _po, pop, pim = instructions[i - 1]
+                    if _OPCODE_PUSH1 <= pop <= _OPCODE_PUSH32 and pim:
+                        return int.from_bytes(pim, "big")
+                return None
+        return None
+
+    total_edges = 0
+    back_edges = 0
+    for bi, block in enumerate(blocks):
+        last_instr = None
+        for off, op, imm in reversed(instructions):
+            if block["start"] <= off < block["end"]:
+                last_instr = (off, op, imm)
+                break
+        if last_instr is None:
+            continue
+        off, op, imm = last_instr
+        if op == _OPCODE_JUMP:
+            target = resolve(off)
+            if target is not None and target in leader_to_idx:
+                block["succs"].append(target)
+                total_edges += 1
+                if leader_to_idx[target] <= bi:
+                    back_edges += 1
+        elif op == _OPCODE_JUMPI:
+            target = resolve(off)
+            if target is not None and target in leader_to_idx:
+                block["succs"].append(target)
+                total_edges += 1
+                if leader_to_idx[target] <= bi:
+                    back_edges += 1
+            if bi + 1 < len(blocks):
+                block["succs"].append(blocks[bi + 1]["start"])
+                total_edges += 1
+        elif op in (_OPCODE_STOP, _OPCODE_REVERT, _OPCODE_RETURN,
+                    _OPCODE_INVALID, _OPCODE_SELFDESTRUCT):
+            pass
+        else:
+            if bi + 1 < len(blocks):
+                block["succs"].append(blocks[bi + 1]["start"])
+                total_edges += 1
+
+    reachable = set()
+    stack = [0]
+    while stack:
+        b = stack.pop()
+        if b in reachable:
+            continue
+        reachable.add(b)
+        for succ_off in blocks[b]["succs"]:
+            if succ_off in leader_to_idx:
+                stack.append(leader_to_idx[succ_off])
+    unreachable = len(blocks) - len(reachable)
+    return (len(blocks), total_edges, unreachable, back_edges), blocks
+
+
+class TestBuildCfgLockIn:
+    """#933: the O(n) rewrite must produce a CFG identical to the old one."""
+
+    SAMPLES = [
+        LINEAR_BYTECODE,
+        DANGEROUS_BYTECODE,
+        MINIMAL_BYTECODE,
+        "5b6100005600",              # loop / back-edge
+        "005b00",                    # unreachable block
+        _make_dispatch_bytecode(),   # two-selector dispatcher
+        # JUMPI fall-through + resolved target + trailing terminal
+        "60ff6100085760015b00",
+        # bare JUMP with unresolved target (no preceding PUSH)
+        "565b00",
+    ]
+
+    def test_identical_to_reference(self):
+        for code in self.SAMPLES:
+            instrs = disassemble(code)
+            cfg, blocks = build_cfg(instrs)
+            ref_summary, ref_blocks = _reference_build_cfg_output(instrs)
+            got = (cfg.totalBlocks, cfg.totalEdges,
+                   cfg.unreachableBlocks, cfg.backEdges)
+            assert got == ref_summary, f"summary mismatch for {code}"
+            assert blocks == ref_blocks, f"blocks mismatch for {code}"
+
+    def test_large_input_completes_quickly(self):
+        import time
+
+        # ~24k-instruction contract (max EVM code size) must not stall.
+        # A JUMPDEST + PUSH2 <self> + JUMP loop body, repeated.
+        unit = "5b6100005600"  # JUMPDEST PUSH2 0000 JUMP STOP-ish
+        code = unit * 4000  # ~24k bytes
+        instrs = disassemble(code)
+        start = time.perf_counter()
+        cfg, _blocks = build_cfg(instrs)
+        elapsed = time.perf_counter() - start
+        assert cfg.totalBlocks > 0
+        # O(n) should finish well under a second; O(n²) would take far longer.
+        assert elapsed < 2.0, f"build_cfg too slow: {elapsed:.2f}s"
+
+
 # ── opcode analysis tests ─────────────────────────────────────────────────
 
 
