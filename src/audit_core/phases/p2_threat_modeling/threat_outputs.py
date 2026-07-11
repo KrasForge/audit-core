@@ -4,7 +4,7 @@ Phase 2.4 — Threat Modeling Outputs
 Aggregates all Phase 2 subphase outputs into the final threat-model.json
 and generates the privilege matrix and hypotheses.
 
-→ writes final ``threat-model.json`` and ``invariants.json``
+→ writes final ``threat-model.json``
 """
 
 from __future__ import annotations

@@ -295,6 +295,44 @@ class TestRunThreatOutputs:
         assert any("settle" in h.hypothesis for h in sm_hypos)
 
 
+# ── module docstring / output contract ─────────────────────────────────────
+
+
+class TestOutputContract:
+    def test_docstring_does_not_claim_invariants_json(self):
+        # #1008: the module docstring falsely claimed it writes invariants.json
+        # (that is Phase 2.3's output); this module emits only threat-model.json.
+        from audit_core.phases.p2_threat_modeling import threat_outputs
+
+        doc = threat_outputs.__doc__ or ""
+        assert "invariants.json" not in doc
+        assert "threat-model.json" in doc
+
+    def test_cli_writes_threat_model_not_invariants(self, tmp_path):
+        # #1008: behavioral lock-in — the writer emits threat-model.json and
+        # never invariants.json.
+        import argparse
+
+        from audit_core.cli import _cmd_threat_outputs
+
+        tm_dir = tmp_path / ".audit" / "p2_threat_modeling"
+        tm_dir.mkdir(parents=True)
+
+        args = argparse.Namespace(
+            repo=tmp_path,
+            output_dir=tmp_path / ".audit",
+            actors=None,
+            value_flow=None,
+            threat_model=None,
+            state_machine=None,
+            markdown=False,
+        )
+        _cmd_threat_outputs(args)
+
+        assert (tm_dir / "threat-model.json").exists()
+        assert not (tm_dir / "invariants.json").exists()
+
+
 # ── CLI ────────────────────────────────────────────────────────────────────
 
 
