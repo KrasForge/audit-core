@@ -547,6 +547,35 @@ class TestResolveChains:
     def test_empty_list(self):
         resolve_chains([], {"findings": []})  # should not crash
 
+    def test_two_medium_chain_merges_to_single_high(self):
+        # #1185: 7B stamps BOTH constituents of a chain with isChained +
+        # chainedSeverity, so escalating each independently double-counts — a
+        # two-Medium chain would surface as TWO Highs. The chain must merge
+        # into ONE escalated High (7.4/4.1), the other constituent staying
+        # Medium, while non-chained findings are untouched.
+        triaged = [
+            TriagedFinding(id="A", severity="medium"),
+            TriagedFinding(id="B", severity="medium"),
+            TriagedFinding(id="C", severity="low"),  # non-chained
+        ]
+        cal = {"findings": [
+            {"findingId": "A", "chainDetection": {
+                "isChained": True, "chainedWith": ["B"], "chainedSeverity": "High"}},
+            {"findingId": "B", "chainDetection": {
+                "isChained": True, "chainedWith": ["A"], "chainedSeverity": "High"}},
+            {"findingId": "C", "chainDetection": {"isChained": False}},
+        ]}
+        resolve_chains(triaged, cal)
+        severities = [t.severity for t in triaged]
+        assert severities.count("high") == 1     # ONE escalated High, not two
+        assert severities.count("medium") == 1   # the other constituent stays Medium
+        # Both constituents still note the chain dependency.
+        assert triaged[0].chainedWith == ["B"]
+        assert triaged[1].chainedWith == ["A"]
+        # Non-chained finding is untouched.
+        assert triaged[2].severity == "low"
+        assert triaged[2].chainedWith == []
+
 
 # ── 7C.4  apply_platform_overrides ──────────────────────────────────────
 
