@@ -2435,11 +2435,15 @@ async def triage_workflow(
     repo: str,
     output_dir: str | None = None,
     llm: bool = False,
+    skip_tools: bool = False,
+    custom_rules_path: str | None = None,
     ctx: Context | None = None,
 ) -> dict:
     """Phase 3.2 — Full triage pipeline: workflow → cross-ref → FP classification → output.
 
     Set llm=True to generate per-finding reasoning via LLM (requires LLM_BACKEND env).
+    Set skip_tools=True to suppress cross-ref tooling; pass custom_rules_path to a
+    JSON rule pack to apply custom cross-referencing rules (CLI --custom-rules parity).
     """
     from audit_core.phases.p3_automated_triage.cross_referencing import (
         run_cross_referencing,
@@ -2464,13 +2468,22 @@ async def triage_workflow(
     recon = _upstream(o, "p1_fingerprinting", "recon.json")
     inv = _upstream(o, "p2_threat_modeling", "invariants.json")
 
+    # Custom cross-referencing rule pack (CLI --custom-rules parity).
+    custom_rules: list[dict] | None = None
+    if custom_rules_path:
+        try:
+            custom_rules = json.loads(Path(custom_rules_path).read_text())
+        except (OSError, json.JSONDecodeError):
+            custom_rules = None
+
     # 3.2.1 — Triage workflow (sort, dedup, classify)
     triage_result = run_triage_workflow(sa, tm, fp, atk, repo=r, output_dir=p3, llm=llm)
     triage_dict = triage_result.to_dict()
 
     # 3.2.2 — Cross-referencing (enrich with Slither printers, hypotheses)
     triage_result = run_cross_referencing(
-        triage_dict, tm, atk, fp, repo=r, recon=recon, invariants=inv, output_dir=p3,
+        triage_dict, tm, atk, fp, repo=r, recon=recon, invariants=inv,
+        custom_rules=custom_rules, skip_tools=skip_tools, output_dir=p3,
     )
     triage_dict = triage_result.to_dict()
 
@@ -3474,8 +3487,22 @@ async def severity_prep(
     test_results = _upstream(o, "p5_dynamic_analysis", "test-results.json")
     scope = _upstream(o, "p0_scoping", "scope.json")
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
+
+    # Historical findings corpus for 7A.5 duplicate-likelihood scoring — parity
+    # with the CLI, which otherwise leaves MCP runs scoring against an empty set.
+    corpus: list[dict] = []
+    try:
+        from audit_core.phases.p2_threat_modeling.findings_corpus import load_corpus
+        corpus = [
+            {"id": p.id, "title": p.title, "classification": p.category,
+             "affectedCode": p.pattern}
+            for p in load_corpus()
+        ]
+    except Exception:  # corpus is optional — degrade gracefully
+        corpus = []
+
     result = run_automated_severity_prep(
-        r, vf, test_results, scope, tm, output_dir=p7,
+        r, vf, test_results, scope, tm, output_dir=p7, corpus=corpus,
     )
     return await _write_and_return(p7 / "severity-prep.json", result.to_dict(), ctx)
 
