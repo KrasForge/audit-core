@@ -120,17 +120,35 @@ def classify_zero_coverage(records: list[dict]) -> list[str]:
     return [r["file"] for r in records if r["line"] == 0.0 and r["function"] == 0.0]
 
 
+def _has_branches(r: dict) -> bool:
+    """Whether a record actually has branches to cover.
+
+    A branch percentage of ``0.0`` is a "no branch data" sentinel — tarpaulin
+    never reports branches and hardhat yields 0.0 for branchless files (libraries,
+    getters, constants) — so it must not be read as 0% covered. Records may signal
+    this via an explicit ``hasBranch`` flag or an LCOV ``brf`` (branches-found)
+    count; absent both, branches are assumed present. (#1057)
+    """
+    if "hasBranch" in r:
+        return bool(r["hasBranch"])
+    if "brf" in r:
+        return r["brf"] > 0
+    return True
+
+
 def classify_low_branch(
     records: list[dict],
     threshold: float = 50.0,
 ) -> list[dict]:
     """Return files with branch coverage below *threshold* (non-zero).
 
+    Files with no branch data / no branches are skipped, not treated as 0%. (#1057)
     Returns list of ``{"contract", "statement", "branch"}`` dicts.
     """
     entries: list[dict] = []
     for r in records:
-        if r["branch"] < threshold and not (r["line"] == 0.0 and r["function"] == 0.0):
+        if _has_branches(r) and r["branch"] < threshold \
+                and not (r["line"] == 0.0 and r["function"] == 0.0):
             entries.append({
                 "contract": r["file"],
                 "statement": r["statement"],
@@ -277,7 +295,8 @@ def identify_happy_path_only(
     """
     results: list[dict] = []
     for r in records:
-        if r["statement"] > statement_threshold and r["branch"] < branch_threshold:
+        if _has_branches(r) and r["statement"] > statement_threshold \
+                and r["branch"] < branch_threshold:
             results.append({
                 "file": r["file"],
                 "statement": r["statement"],
@@ -486,9 +505,11 @@ def run_forge_snapshot(
     *,
     output_dir: Path | None = None,
 ) -> dict:
-    """Run ``forge snapshot`` and identify gas outliers."""
-    cmd = ["forge", "snapshot"]
-    _log("forge snapshot")
+    """Run ``forge snapshot --json`` and identify gas outliers."""
+    # ``--json`` (doc 3.3.D / 3.3.2) emits ``{"test": gas}`` for clean parsing;
+    # the text table folds the ``[PASS]`` prefix into the test name. (#1059)
+    cmd = ["forge", "snapshot", "--json"]
+    _log("forge snapshot --json")
     result = run(cmd, cwd=repo, timeout=600)
 
     combined = (result.stdout or "") + "\n" + (result.stderr or "")
@@ -556,6 +577,7 @@ def parse_tarpaulin_json(raw: str) -> list[dict]:
             "statement": pct,
             "branch": 0.0,  # tarpaulin does not report branch separately
             "function": pct,
+            "hasBranch": False,  # no branch data — do not read 0.0 as 0% (#1057)
         })
 
     return records
@@ -624,8 +646,19 @@ def _parse_cargo_mutants_json(raw: str) -> list[dict]:
 
     outcomes = data if isinstance(data, list) else data.get("outcomes", [])
     for o in outcomes:
-        mutant = o if "function" in o else o.get("scenario", {}).get("mutant", o)
-        killed = o.get("summary", o.get("status", "")) in ("CaughtMutant", "Timeout")
+        if not isinstance(o, dict):
+            continue
+        scen = o.get("scenario")
+        summary = o.get("summary", o.get("status", ""))
+        # The baseline (unmutated) run has a bare-string scenario, and Unviable
+        # mutants never compile — neither is a testable mutant, so exclude both
+        # from the denominator. Guarding the scenario type also avoids the
+        # AttributeError from `"Baseline".get(...)`. (#1058)
+        if isinstance(scen, str) or summary in ("Unviable", "Baseline"):
+            continue
+        mutant = o if "function" in o else (
+            scen.get("mutant", o) if isinstance(scen, dict) else o)
+        killed = summary in ("CaughtMutant", "Timeout")
         records.append({
             "file": mutant.get("source_file", mutant.get("file", "")),
             "line": mutant.get("line", 0),
@@ -749,6 +782,7 @@ def _try_hardhat_coverage(
                     "statement": s_pct,
                     "branch": b_pct,
                     "function": f_pct,
+                    "hasBranch": b_total > 0,  # branchless files: 0.0 ≠ 0% (#1057)
                 })
             if records:
                 _log(f"parsed {len(records)} coverage records from JSON")
