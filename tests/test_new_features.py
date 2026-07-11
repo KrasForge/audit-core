@@ -491,6 +491,18 @@ class TestKnownExploitMatcher:
             assert euler_matches[0].confidence == "high"
             assert report.highConfidenceCount >= 1
 
+    def test_single_pattern_hit_is_low_confidence(self):
+        # #1052: one pattern hit must score "low", not "medium" — and must not
+        # inflate highConfidenceCount.
+        from audit_core.phases.p3_automated_triage.known_exploit_matcher import (
+            match_known_exploits,
+        )
+
+        report = match_known_exploits({"fn": "donateToReserves"}, {})
+        euler = [m for m in report.matches if "Euler" in m.exploitName]
+        assert euler and euler[0].confidence == "low"
+        assert report.highConfidenceCount == 0
+
     def test_orchestrator_saves_raw(self, tmp_path):
         from audit_core.phases.p3_automated_triage.known_exploit_matcher import (
             run_known_exploit_matching,
