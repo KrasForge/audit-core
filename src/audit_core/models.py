@@ -2219,6 +2219,7 @@ class BusinessLogicReview:
     items: list[SpecConformanceItem] = field(default_factory=list)
     invariantCount: int = 0
     driftCount: int = 0
+    flowCount: int = 0
     notes: str = ""
 
     def to_dict(self) -> dict:
