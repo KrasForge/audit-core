@@ -369,6 +369,25 @@ class TestDetectMissingPeerCheck:
         bugs = _detect_missing_peer_check(lz_repo, hits, files)
         assert len(bugs) == 0
 
+    def test_setpeer_does_not_suppress_receive(self, tmp_path: Path) -> None:
+        # #963: a setPeer admin function's `peers[e]=p` must not (file-globally)
+        # suppress the missing-peer finding for an unguarded receive handler.
+        _write_sol(tmp_path, "Bridge.sol", (
+            "contract Bridge {\n"
+            "    mapping(uint32 => bytes32) public peers;\n"
+            "    function setPeer(uint32 eid, bytes32 peer) external onlyOwner {\n"
+            "        peers[eid] = peer;\n"
+            "    }\n"
+            "    function _lzReceive(uint32 srcEid, bytes calldata message) external {\n"
+            "        (uint256 amount) = abi.decode(message, (uint256));\n"
+            "    }\n"
+            "}\n"
+        ))
+        hits = scan_message_patterns(tmp_path)
+        files = list(tmp_path.rglob("*.sol"))
+        bugs = _detect_missing_peer_check(tmp_path, hits, files)
+        assert any(b.category == "missing-peer-check" for b in bugs)
+
 
 class TestDetectMissingEidCheck:
     def test_flags_contract_without_eid(self, vuln_repo: Path) -> None:
@@ -377,6 +396,22 @@ class TestDetectMissingEidCheck:
         bugs = _detect_missing_eid_check(vuln_repo, hits, files)
         assert len(bugs) > 0
         assert bugs[0].category == "missing-eid-check"
+
+    def test_eid_param_alone_does_not_suppress(self, tmp_path: Path) -> None:
+        # #963: a bare `_eid` parameter (no comparison) must not suppress the
+        # missing-eid finding.
+        _write_sol(tmp_path, "Bridge.sol", (
+            "contract Bridge {\n"
+            "    function setPeer(uint32 _eid, bytes32 peer) external onlyOwner {}\n"
+            "    function _lzReceive(uint32 srcEid, bytes calldata message) external {\n"
+            "        (uint256 amount) = abi.decode(message, (uint256));\n"
+            "    }\n"
+            "}\n"
+        ))
+        hits = scan_message_patterns(tmp_path)
+        files = list(tmp_path.rglob("*.sol"))
+        bugs = _detect_missing_eid_check(tmp_path, hits, files)
+        assert any(b.category == "missing-eid-check" for b in bugs)
 
 
 class TestDetectUnsafeDecode:
