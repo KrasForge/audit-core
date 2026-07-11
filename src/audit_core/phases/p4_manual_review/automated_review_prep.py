@@ -319,6 +319,38 @@ _STATE_WRITE_RE = re.compile(
     r"^\s*(\w+)\s*(?:\[[^\]]*\])?\s*=\s*",
 )
 
+# 4A.2 unguarded-writer detection (#1089). The documented output of 4A.2 is the
+# set of *unguarded* state-writing functions, but ``_MODIFIER_RE`` only matches
+# functions that already carry a known modifier, so on its own it can never
+# surface one. These patterns drive a complementary scan: for every function we
+# read its signature tail (visibility / mutability / modifiers) and, when it is
+# external/public, non-view/pure and modifier-free, check its body for a state
+# write. Downstream 4B.4 turns such empty-``modifiers`` entries into
+# ``unguardedStateWriters``.
+_FUNC_SIG_RE = re.compile(
+    r"function\s+(?P<name>\w+)\s*\([^)]*\)(?P<tail>[^{;]*)(?P<delim>[{;])",
+)
+
+# Tokens that may sit between the parameter list and the body without being an
+# access-control modifier; any *other* identifier there is treated as one (so a
+# custom modifier the hardcoded list omits still marks a function as guarded).
+_FUNC_TAIL_KEYWORDS = frozenset({
+    "public", "external", "internal", "private",
+    "view", "pure", "payable", "virtual", "override", "returns",
+})
+
+# A state-mutating statement: assignment / compound-assignment / ++ / -- /
+# delete / .push(/.pop( on a leading identifier (optionally indexed or a
+# member). A local *declaration* (``uint x = …``) leads with a type word and a
+# second identifier, so it never matches this leading-identifier form.
+_SOL_STATE_WRITE_RE = re.compile(
+    r"^\s*(?:"
+    r"delete\s+(?P<del>\w+)"
+    r"|(?P<push>\w+)(?:\[[^\]]*\]|\.\w+)*\.(?:push|pop)\s*\("
+    r"|(?P<name>\w+)(?:\[[^\]]*\]|\.\w+)*\s*(?:[-+*/%|&^]?=(?!=)|\+\+|--)"
+    r")",
+)
+
 # Rust: pub fn that calls require_auth
 _RS_REQUIRE_AUTH_RE = re.compile(r"\brequire_auth\s*\(")
 _RS_PUB_FN_RE = re.compile(r"pub(?:\s+\w+)?\s+fn\s+(\w+)\s*\(")
@@ -440,8 +472,89 @@ def _auth_slither(repo: Path, dirs: list[Path]) -> list[AuthEntry]:
     return entries
 
 
+def _function_body(text: str, brace_idx: int) -> str:
+    """Return the brace-matched body beginning at ``text[brace_idx] == '{'``."""
+    depth = 0
+    for i in range(brace_idx, len(text)):
+        c = text[i]
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return text[brace_idx + 1:i]
+    return text[brace_idx + 1:]
+
+
+def _parse_signature_tail(tail: str) -> tuple[bool, bool, list[str]]:
+    """Parse the text between a function's parameter list and its body.
+
+    Returns ``(is_external_or_public, is_view_or_pure, modifiers)``. ``modifiers``
+    lists every non-keyword token — custom modifiers included — so a function
+    guarded by a modifier the hardcoded ``_MODIFIER_RE`` list omits is still
+    counted as guarded rather than mis-flagged as unguarded.
+    """
+    # Drop returns(...)/override(...) argument lists so their inner type tokens
+    # aren't mistaken for modifiers.
+    cleaned = re.sub(r"\b(returns|override)\s*\([^)]*\)", r" \1 ", tail)
+    is_ext_pub = bool(re.search(r"\b(external|public)\b", cleaned))
+    is_view_pure = bool(re.search(r"\b(view|pure)\b", cleaned))
+    modifiers = [
+        tok.group(1)
+        for tok in re.finditer(r"([A-Za-z_]\w*)\s*(?:\([^)]*\))?", cleaned)
+        if tok.group(1) not in _FUNC_TAIL_KEYWORDS
+    ]
+    return is_ext_pub, is_view_pure, modifiers
+
+
+def _state_vars_written(body: str) -> list[str]:
+    """Best-effort list of distinct state variables assigned in a function body."""
+    written: list[str] = []
+    for line in body.splitlines():
+        m = _SOL_STATE_WRITE_RE.match(line)
+        if not m:
+            continue
+        base = m.group("del") or m.group("push") or m.group("name")
+        if base and base not in written:
+            written.append(base)
+    return written
+
+
+def _scan_unguarded_writers(text: str, rel: str) -> list[AuthEntry]:
+    """External/public state-writing functions with no modifier (#1089).
+
+    These are the unguarded writers 4A.2 exists to surface; view/pure and
+    already-guarded functions are skipped.
+    """
+    out: list[AuthEntry] = []
+    for m in _FUNC_SIG_RE.finditer(text):
+        if m.group("delim") != "{":
+            continue  # interface / abstract declaration — no body to inspect
+        is_ext_pub, is_view_pure, modifiers = _parse_signature_tail(m.group("tail"))
+        if not is_ext_pub or is_view_pure or modifiers:
+            continue
+        written = _state_vars_written(_function_body(text, m.end() - 1))
+        if written:
+            out.append(AuthEntry(
+                file=rel,
+                function=m.group("name"),
+                modifiers=[],
+                stateVarsWritten=written[:5],
+            ))
+    return out
+
+
 def _auth_py(repo: Path, dirs: list[Path]) -> list[AuthEntry]:
-    """Pure-Python fallback: regex scan for modifier-decorated functions."""
+    """Pure-Python fallback for 4A.2 auth-surface extraction.
+
+    Emits both halves of the auth surface so 4B can tell them apart:
+      * functions carrying a known access-control modifier (``modifiers`` set);
+      * external/public functions that write state with **no** modifier — the
+        *unguarded* writers 4A.2 exists to surface (#1089), as entries with an
+        empty ``modifiers`` list. Before #1089 only the first half was produced,
+        so 4B.4's ``unguardedStateWriters`` was always empty. Guarded, view and
+        pure functions are never flagged unguarded.
+    """
     entries: list[AuthEntry] = []
     for d in dirs:
         for sol in sorted(d.rglob("*.sol")):
@@ -454,13 +567,12 @@ def _auth_py(repo: Path, dirs: list[Path]) -> list[AuthEntry]:
             except ValueError:
                 rel = sol.name
             for m in _MODIFIER_RE.finditer(text):
-                func_name = m.group(1)
-                modifier = m.group(2)
                 entries.append(AuthEntry(
                     file=rel,
-                    function=func_name,
-                    modifiers=[modifier],
+                    function=m.group(1),
+                    modifiers=[m.group(2)],
                 ))
+            entries.extend(_scan_unguarded_writers(text, rel))
     return entries
 
 
