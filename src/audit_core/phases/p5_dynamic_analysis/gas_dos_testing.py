@@ -33,6 +33,7 @@ from pathlib import Path
 
 from audit_core import runner
 from audit_core.models import (
+    DynamicAnalysisResults,
     GasCurvePoint,
     GasDosResults,
     GasHotspot,
@@ -547,3 +548,60 @@ def run_gas_dos_testing(
         notes=notes,
     )
     return result.to_dict()
+
+
+_MAX_FOLDED_HOTSPOTS = 5
+
+
+def summarize_for_test_results(result: dict | None) -> dict | None:
+    """Compact gas/DoS summary for folding into ``test-results.json``.
+
+    Ranked hotspots plus any measured scaling curves (input size at which gas
+    crosses the block-gas gate). Returns None when there is no gas evidence
+    (absent/empty result) so the fold is a clean no-op. (#1277)
+    """
+    if not result or not isinstance(result, dict):
+        return None
+    hotspots = [h for h in (result.get("hotspots") or []) if isinstance(h, dict)]
+    scaling = [s for s in (result.get("scalingResults") or []) if isinstance(s, dict)]
+    if not hotspots and not scaling:
+        return None
+    return {
+        "status": result.get("status") or "planned",
+        "blockGasLimit": int(result.get("blockGasLimit") or 0),
+        "hotspotCount": len(hotspots),
+        "topHotspots": [
+            {
+                "id": h.get("id") or "",
+                "file": h.get("file") or "",
+                "line": int(h.get("line") or 0),
+                "kind": h.get("kind") or "",
+                "growthClass": h.get("growthClass") or "",
+                "function": h.get("function") or "",
+                "severity": h.get("severity") or "",
+            }
+            for h in hotspots[:_MAX_FOLDED_HOTSPOTS]
+        ],
+        "scalingResults": [
+            {
+                "hotspotId": s.get("hotspotId") or "",
+                "function": s.get("function") or "",
+                "crossesLimitAt": int(s.get("crossesLimitAt") or 0),
+                "blockGasLimit": int(s.get("blockGasLimit") or 0),
+            }
+            for s in scaling
+        ],
+    }
+
+
+def fold_into_test_results(existing: dict | None, result: dict) -> dict:
+    """Fold a compact gas/DoS summary onto a ``test-results.json`` dict.
+
+    Sets ``gasDosSummary`` (top hotspots + scaling results) so a gas-griefing
+    finding's severity can be corroborated from the artefact p7/p8 already read.
+    No-op on absent/empty gas results. (#1277)"""
+    data = dict(existing) if existing else DynamicAnalysisResults().to_dict()
+    summary = summarize_for_test_results(result)
+    if summary is not None:
+        data["gasDosSummary"] = summary
+    return data

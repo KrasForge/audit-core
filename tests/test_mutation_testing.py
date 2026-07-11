@@ -314,3 +314,45 @@ def test_artefact_passes_validate(tmp_path, monkeypatch):
         if i["artefact"].endswith("mutation-results.json") and i["severity"] == "error"
     ]
     assert bad == []
+
+
+# ── fold into test-results (#1277) ───────────────────────────────────────
+
+
+def test_fold_into_test_results_sets_mutation_summary(tmp_path, monkeypatch):
+    _no_tools(monkeypatch)
+    res = run_mutation_testing(_repo(tmp_path), skip_tools=True)
+    folded = mt.fold_into_test_results(None, res)
+    summary = folded["mutationSummary"]
+    assert summary is not None
+    assert summary["totalMutants"] == res["totalMutants"] == 9
+    assert summary["status"] == res["status"]
+    assert "topSurvivors" in summary
+
+
+def test_fold_into_test_results_absent_is_noop():
+    # Absent/empty mutation results must not inject a summary or crash.
+    assert mt.fold_into_test_results(None, {}) == {
+        "testRuns": [], "violations": [], "provenProperties": [],
+        "notes": "", "mutationSummary": None, "gasDosSummary": None,
+        "forkSummary": None,
+    }
+    existing = {"testRuns": [{"tool": "x"}], "mutationSummary": None}
+    assert mt.fold_into_test_results(existing, {}) == existing
+
+
+def test_cli_mutation_test_folds_into_test_results(tmp_path, monkeypatch):
+    from audit_core.cli import main
+
+    repo = _repo(tmp_path)
+    out = tmp_path / "out"
+    monkeypatch.setattr(mt.runner, "which", lambda name: False)
+    monkeypatch.setattr(
+        sys, "argv",
+        ["audit-core", "mutation-test", str(repo), "--output-dir", str(out),
+         "--skip-tools"],
+    )
+    main()
+    tr = json.loads(
+        (out / "p5_dynamic_analysis" / "test-results.json").read_text())
+    assert tr["mutationSummary"]["totalMutants"] == 9

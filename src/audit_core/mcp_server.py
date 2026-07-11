@@ -3190,6 +3190,7 @@ async def mutation_test(
     no engine (status "planned"). Writes p5_dynamic_analysis/mutation-results.json.
     """
     from audit_core.phases.p5_dynamic_analysis.mutation_testing import (
+        fold_into_test_results,
         run_mutation_testing,
     )
 
@@ -3203,7 +3204,10 @@ async def mutation_test(
         skip_tools=skip_tools,
         max_per_file=max_per_file,
     )
-    return await _write_and_return(p5 / "mutation-results.json", result, ctx)
+    await _write_and_return(p5 / "mutation-results.json", result, ctx)
+    existing_tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
+    tr = fold_into_test_results(existing_tr or None, result)
+    return await _write_and_return(p5 / "test-results.json", tr, ctx)
 
 
 @mcp.tool()
@@ -3226,6 +3230,7 @@ async def gas_dos_test(
     Writes p5_dynamic_analysis/gas-dos.json.
     """
     from audit_core.phases.p5_dynamic_analysis.gas_dos_testing import (
+        fold_into_test_results,
         run_gas_dos_testing,
     )
 
@@ -3239,7 +3244,10 @@ async def gas_dos_test(
         skip_tools=skip_tools,
         block_gas_limit=block_gas_limit,
     )
-    return await _write_and_return(p5 / "gas-dos.json", result, ctx)
+    await _write_and_return(p5 / "gas-dos.json", result, ctx)
+    existing_tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
+    tr = fold_into_test_results(existing_tr or None, result)
+    return await _write_and_return(p5 / "test-results.json", tr, ctx)
 
 
 @mcp.tool()
@@ -3299,7 +3307,10 @@ async def fork_test(
     proxy-upgrade, integration-drift). Deterministic — RPC URL and block are
     inputs; no live calls. Writes p5_dynamic_analysis/fork-testing.json.
     """
-    from audit_core.phases.p5_dynamic_analysis.fork_testing import run_fork_testing
+    from audit_core.phases.p5_dynamic_analysis.fork_testing import (
+        fold_into_test_results,
+        run_fork_testing,
+    )
 
     r, o = _resolve(repo, output_dir)
     p5 = o / "p5_dynamic_analysis"
@@ -3311,7 +3322,10 @@ async def fork_test(
         output_dir=o, repo=r, skip_tools=skip_tools,
         rpc_url=rpc_url, block_number=fork_block,
     )
-    return await _write_and_return(p5 / "fork-testing.json", result, ctx)
+    await _write_and_return(p5 / "fork-testing.json", result, ctx)
+    existing_tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
+    tr = fold_into_test_results(existing_tr or None, result)
+    return await _write_and_return(p5 / "test-results.json", tr, ctx)
 
 
 @mcp.tool()

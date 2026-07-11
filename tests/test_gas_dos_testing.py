@@ -271,3 +271,39 @@ def test_artefact_passes_validate(tmp_path, monkeypatch):
         if i["artefact"].endswith("gas-dos.json") and i["severity"] == "error"
     ]
     assert bad == []
+
+
+# ── fold into test-results (#1277) ───────────────────────────────────────
+
+
+def test_fold_into_test_results_sets_gas_dos_summary(tmp_path, monkeypatch):
+    _no_tools(monkeypatch)
+    res = run_gas_dos_testing(_repo(tmp_path), skip_tools=True)
+    folded = gdt.fold_into_test_results(None, res)
+    summary = folded["gasDosSummary"]
+    assert summary is not None
+    assert summary["hotspotCount"] == len(res["hotspots"])
+    assert any(
+        h["kind"] == "external-call-in-loop" for h in summary["topHotspots"])
+
+
+def test_fold_into_test_results_absent_is_noop():
+    existing = {"testRuns": [], "gasDosSummary": None}
+    assert gdt.fold_into_test_results(existing, {}) == existing
+
+
+def test_cli_gas_dos_test_folds_into_test_results(tmp_path, monkeypatch):
+    from audit_core.cli import main
+
+    repo = _repo(tmp_path)
+    out = tmp_path / "out"
+    monkeypatch.setattr(gdt.runner, "which", lambda name: False)
+    monkeypatch.setattr(
+        sys, "argv",
+        ["audit-core", "gas-dos-test", str(repo), "--output-dir", str(out),
+         "--skip-tools"],
+    )
+    main()
+    tr = json.loads(
+        (out / "p5_dynamic_analysis" / "test-results.json").read_text())
+    assert tr["gasDosSummary"]["hotspotCount"] >= 1
