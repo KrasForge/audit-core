@@ -212,3 +212,169 @@ def cross_contract_calls(sources: list[SourceFile]) -> int:
             if m.group("client").endswith("Client"):
                 total += 1
     return total
+
+
+# ── Phase 1 → Phase 2 signal extraction (#1268) ─────────────────────────────
+#
+# These helpers recover the five Soroban-specific signals that the Phase 2 trust
+# boundaries (``trust_boundaries._boundaries_from_soroban_patterns``) and the
+# environment-audit assumptions (``environment_audit._assumptions_from_soroban_
+# fingerprint``) read but which no Phase 1 producer emitted, so the storage-TTL-
+# exhaustion, panic/unwrap-DoS and missing-``require_auth`` boundaries could
+# never fire. Every helper operates on the already-collected + scope-filtered
+# ``SourceFile`` list a producer hands it, so it inherits scope filtering for
+# free and stays gated on the caller's Soroban detection.
+
+# Inline test module: strip so test-only unwrap()/panic! do not inflate counts.
+_CFG_TEST_RE = re.compile(r"#\[cfg\(test\)\]\s*mod\s+\w+\s*\{")
+
+# Panic-family macros (each aborts the transaction on the failing path).
+_PANIC_MACRO_RE = re.compile(r"\b(?:panic!|unreachable!|unimplemented!|todo!)\s*\(")
+# unwrap-family: methods that panic on the None/Err case (unwrap_or* are safe —
+# they supply a default — and are deliberately excluded).
+_UNWRAP_RE = re.compile(r"\.\s*(?:unwrap|expect|unwrap_err|unwrap_unchecked)\s*\(")
+
+# State-mutation / value-movement inside a #[contractimpl] fn body: storage
+# writes, entry removal, and token movement. Used to decide whether an
+# un-authorized public function is dangerous (missing require_auth).
+_MUTATION_RE = re.compile(
+    r"\.\s*set\s*\("
+    r"|\.\s*remove\s*\("
+    r"|\.\s*update\s*\("
+    r"|\.\s*transfer(?:_from)?\s*\("
+    r"|\.\s*(?:mint|burn|burn_from|clawback)\s*\("
+)
+
+# Value-movement mechanisms for attack_surface.valueFlows. Order matters: the
+# most specific token op wins for a given line.
+_VALUE_FLOW_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"invoke_contract\s*(?:::\s*<[^>]*>)?\s*\("), "cross-contract-invoke"),
+    # A generated ``<Something>Client::new(...)`` instantiation is a call across
+    # the trust boundary into an external contract (token clients included).
+    (re.compile(r"\b\w*Client\s*::\s*new\s*\("), "cross-contract-invoke"),
+    (re.compile(r"\.\s*transfer_from\s*\("), "token-transfer-from"),
+    (re.compile(r"\.\s*transfer\s*\("), "token-transfer"),
+    (re.compile(r"\.\s*mint\s*\("), "token-mint"),
+    (re.compile(r"\.\s*burn_from\s*\("), "token-burn-from"),
+    (re.compile(r"\.\s*burn\s*\("), "token-burn"),
+    (re.compile(r"\.\s*clawback\s*\("), "token-clawback"),
+]
+
+
+def strip_test_modules(text: str) -> str:
+    """Remove inline ``#[cfg(test)] mod <name> { ... }`` blocks, brace-matched so
+    non-test code after an inline test module is preserved (mirrors the P1
+    control-plane scanner's stripper)."""
+    out: list[str] = []
+    pos = 0
+    for m in _CFG_TEST_RE.finditer(text):
+        if m.start() < pos:
+            continue
+        out.append(text[pos:m.start()])
+        depth, i = 0, m.end() - 1  # i at the opening '{'
+        while i < len(text):
+            if text[i] == "{":
+                depth += 1
+            elif text[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    i += 1
+                    break
+            i += 1
+        pos = i
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def storage_tier_counts(sources: list[SourceFile]) -> dict[str, int]:
+    """Occurrence count of each ledger storage tier via ``env.storage().<tier>()``.
+
+    Returns a dict with only the tiers actually used (``persistent`` /
+    ``temporary`` / ``instance``), each mapped to its call-site count. Feeds the
+    storage-TTL-exhaustion boundary and the Soroban storage assumptions.
+    """
+    counts: dict[str, int] = {}
+    for sf in sources:
+        for m in _STORAGE_TIER_RE.finditer(sf.text):
+            tier = m.group("tier")
+            counts[tier] = counts.get(tier, 0) + 1
+    return {t: counts[t] for t in STORAGE_TIERS if t in counts}
+
+
+def panic_unwrap_counts(sources: list[SourceFile]) -> tuple[int, int]:
+    """Return ``(panic_count, unwrap_count)`` across non-test Soroban sources.
+
+    ``panic_count`` counts panic-family macros (``panic!`` / ``unreachable!`` /
+    ``unimplemented!`` / ``todo!``); ``unwrap_count`` counts panicking
+    ``.unwrap()`` / ``.expect()`` / ``.unwrap_err()`` / ``.unwrap_unchecked()``
+    calls. Any of these reachable from untrusted input is a DoS surface.
+    """
+    panics = 0
+    unwraps = 0
+    for sf in sources:
+        text = strip_test_modules(sf.text)
+        panics += len(_PANIC_MACRO_RE.findall(text))
+        unwraps += len(_UNWRAP_RE.findall(text))
+    return panics, unwraps
+
+
+def missing_auth_functions(sources: list[SourceFile]) -> list[str]:
+    """Names of exported ``#[contractimpl]`` functions that mutate state / move
+    value but never call ``require_auth`` / ``require_auth_for_args``.
+
+    Order-preserving and de-duplicated. Feeds the missing-``require_auth`` trust
+    boundary. Conservative by construction: a function whose authorization is
+    delegated to a helper it calls will show up here (false positive) rather than
+    a dangerous function being missed — matching the detector-pack posture.
+    """
+    out: list[str] = []
+    seen: set[str] = set()
+    for impl in parse_contract_impls(sources):
+        for fn in impl.fns:
+            if not fn.is_pub or fn.requires_auth:
+                continue
+            if not _MUTATION_RE.search(fn.body):
+                continue
+            if fn.name in seen:
+                continue
+            seen.add(fn.name)
+            out.append(fn.name)
+    return out
+
+
+def value_flow_sites(sources: list[SourceFile]) -> list[dict]:
+    """Value-movement sites across the Soroban sources.
+
+    Each entry is ``{"mechanism", "function", "file", "line"}``; ``mechanism`` is
+    one of ``cross-contract-invoke`` / ``token-transfer`` / ``token-transfer-from``
+    / ``token-mint`` / ``token-burn`` / ``token-burn-from`` / ``token-clawback``.
+    The ``cross-contract-invoke`` mechanism is what unblocks the Phase 2
+    cross-contract-invoke trust boundary.
+    """
+    flows: list[dict] = []
+    for sf in sources:
+        text = strip_test_modules(sf.text)
+        lines = text.splitlines()
+        for idx, line in enumerate(lines):
+            stripped = line.lstrip()
+            if stripped.startswith("//"):
+                continue
+            for pattern, mechanism in _VALUE_FLOW_PATTERNS:
+                if pattern.search(line):
+                    flows.append({
+                        "mechanism": mechanism,
+                        "function": _enclosing_fn_name(lines, idx),
+                        "file": sf.path,
+                        "line": idx + 1,
+                    })
+                    break  # one (most-specific) mechanism per line
+    return flows
+
+
+def _enclosing_fn_name(lines: list[str], line_idx: int) -> str:
+    """Walk backwards to the nearest ``fn <name>`` declaration."""
+    for i in range(line_idx, -1, -1):
+        m = re.search(r"\bfn\s+(\w+)", lines[i])
+        if m:
+            return m.group(1)
+    return "<unknown>"

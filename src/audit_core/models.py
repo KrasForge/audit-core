@@ -765,6 +765,14 @@ class Fingerprint:
     # has data to consume. Empty dict when the tool is absent or produced no
     # parseable output (degraded run).
     complexityMetrics: dict = field(default_factory=dict)
+    # Soroban/Stellar p1 signals (empty on EVM targets). Populated by the
+    # Soroban branch of Pass 1 Surface Scan so the Soroban trust boundaries and
+    # environment-audit assumptions in Phase 2 can fire (storage-TTL exhaustion,
+    # panic/unwrap DoS). storagePatterns maps ledger storage tier
+    # ("persistent"/"temporary"/"instance") → occurrence count. (#1268)
+    storagePatterns: dict = field(default_factory=dict)
+    panicCount: int = 0
+    unwrapCount: int = 0
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -788,6 +796,11 @@ class Actors:
     actors: list[Actor] = field(default_factory=list)
     trustBoundaries: list[str] = field(default_factory=list)
     authModel: str = ""
+    # Soroban/Stellar p1 signal (empty on EVM targets). Populated by the Soroban
+    # branch of Pass 2 Control-Plane Scan with the names of #[contractimpl]
+    # functions that mutate state / move value but lack a require_auth call, so
+    # the "missing require_auth" trust boundary in Phase 2 can fire. (#1268)
+    missingAuthFunctions: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -1048,6 +1061,11 @@ class AttackSurface:
     testCoverage: CoverageAnalysis = field(default_factory=CoverageAnalysis)
     questionsAnswered: int = 0
     gaps: list[str] = field(default_factory=list)
+    # Soroban/Stellar p1 signal (empty on EVM targets). Populated by the Soroban
+    # branch of Phase 1.4 with value-movement sites (cross-contract invokes and
+    # token transfer/mint/burn calls). Each entry carries a "mechanism" string so
+    # the Soroban cross-contract-invoke trust boundary in Phase 2 can fire. (#1268)
+    valueFlows: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)

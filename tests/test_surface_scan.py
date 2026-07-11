@@ -321,3 +321,38 @@ def test_run_surface_scan_soroban(tmp_path: Path) -> None:
     assert fp.scope.testContracts == 1
     assert fp.scope.nsloc > 0
     assert fp.ercsDetected == []  # no ERCs on Stellar
+
+
+def test_run_surface_scan_soroban_signals(tmp_path: Path) -> None:
+    """#1268: Soroban surface scan emits storagePatterns / panic / unwrap counts."""
+    _write(
+        tmp_path / "contracts" / "vault" / "src" / "lib.rs",
+        "use soroban_sdk::{contract, contractimpl, Address, Env};\n"
+        "#[contractimpl]\n"
+        "impl Vault {\n"
+        "    pub fn deposit(env: Env, from: Address, amount: i128) {\n"
+        "        let bal: i128 = env.storage().persistent().get(&from).unwrap();\n"
+        "        env.storage().persistent().set(&from, &(bal + amount));\n"
+        "        env.storage().temporary().set(&from, &amount);\n"
+        "        if amount < 0 { panic!(\"neg\"); }\n"
+        "    }\n"
+        "}\n"
+    )
+    env = {"framework": "soroban"}
+    fp = run_surface_scan(tmp_path, {}, env, skip_tools=True)
+    assert fp.storagePatterns == {"persistent": 2, "temporary": 1}
+    assert fp.panicCount == 1
+    assert fp.unwrapCount == 1
+
+
+def test_run_surface_scan_evm_no_soroban_signals(tmp_path: Path) -> None:
+    """EVM targets get empty Soroban signal defaults (no false positives)."""
+    _write(
+        tmp_path / "src" / "Token.sol",
+        "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.0;\n"
+        "contract Token { function f() external {} }\n"
+    )
+    fp = run_surface_scan(tmp_path, {}, {"framework": "foundry"}, skip_tools=True)
+    assert fp.storagePatterns == {}
+    assert fp.panicCount == 0
+    assert fp.unwrapCount == 0

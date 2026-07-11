@@ -49,5 +49,8 @@
   "unusualPatterns": [],
   "specialistModule": "",
   "notes": "",
-  "complexityMetrics": {}
+  "complexityMetrics": {},
+  "storagePatterns": {},
+  "panicCount": 0,
+  "unwrapCount": 0
 }
