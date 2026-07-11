@@ -277,19 +277,80 @@ def verify_deployment(
     return dv
 
 
+def _expected_bytecode_map(repo: Path, deployment_info: dict) -> dict[str, str]:
+    """Build ``label → expected deployed-bytecode hex`` for the deployment.
+
+    Prefers an explicit ``deployment_info['expectedBytecode']`` mapping
+    (label → hex); fills any gaps from local Foundry / Hardhat build
+    artefacts under ``out/``, keyed by contract name (the artefact filename
+    stem). Returns an empty map when no baseline is available.
+    """
+    from audit_core.phases.p1_fingerprinting.similarity_fingerprint import (
+        _extract_bytecode_from_artifact,
+        _find_foundry_artifacts,
+    )
+
+    out: dict[str, str] = {}
+    explicit = deployment_info.get("expectedBytecode")
+    if isinstance(explicit, dict):
+        for k, v in explicit.items():
+            if isinstance(v, str) and v:
+                out[str(k)] = v
+
+    # Fill gaps from local build artefacts (out/<Name>.sol/<Name>.json).
+    seen: dict[str, Path] = {}
+    for art in _find_foundry_artifacts(repo):
+        seen.setdefault(art.stem, art)
+    for name, art in seen.items():
+        if name in out:
+            continue
+        bc = _extract_bytecode_from_artifact(art)
+        if bc:
+            out[name] = bc
+    return out
+
+
 def _check_bytecode_match(
     repo: Path,
     addresses: dict,
     deployment_info: dict,
 ) -> bool:
-    """Compare on-chain bytecode with local compilation artifacts."""
+    """Compare on-chain runtime bytecode with local compilation artefacts.
+
+    For each address the deployed runtime bytecode is fetched via
+    ``cast code`` and its metadata-normalised hash compared against the
+    expected bytecode for that label (see :func:`_expected_bytecode_map`).
+
+    Returns ``True`` only when at least one address was actually compared and
+    every compared address matched. Returns ``False`` on any mismatch, on a
+    ``cast``/RPC error, or when no expected bytecode is available to compare
+    against — a missing baseline degrades to *unverified* (``False``) rather
+    than being reported as a (false) match. Previously this returned ``True``
+    whenever every address merely had non-empty on-chain code, never comparing
+    anything. (#1217)
+    """
+    from audit_core.phases.p1_fingerprinting.similarity_fingerprint import (
+        normalised_bytecode_hash,
+    )
+
     rpc = deployment_info.get("rpcUrl", "")
     if not rpc:
         return False
 
-    for _label, addr in addresses.items():
+    expected_map = _expected_bytecode_map(repo, deployment_info)
+
+    compared = 0
+    for label, addr in addresses.items():
         if not isinstance(addr, str) or not addr.startswith("0x"):
             continue
+
+        expected = expected_map.get(str(label), "")
+        expected_hash = normalised_bytecode_hash(expected) if expected else ""
+        if not expected_hash:
+            # No local baseline for this contract → the deployment cannot be
+            # verified. Degrade to "unverified" instead of assuming a match.
+            return False
+
         result = run(
             ["cast", "code", addr, "--rpc-url", rpc],
             cwd=repo,
@@ -300,7 +361,11 @@ def _check_bytecode_match(
         on_chain = result.stdout.strip()
         if not on_chain or on_chain == "0x":
             return False
-    return True
+        if normalised_bytecode_hash(on_chain) != expected_hash:
+            return False
+        compared += 1
+
+    return compared > 0
 
 
 # ── 9A.3  Operational Readiness ─────────────────────────────────────────
