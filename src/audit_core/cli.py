@@ -4297,6 +4297,11 @@ def _cmd_review_workspace(args: argparse.Namespace) -> None:
     ga = _load_json(getattr(args, "graph_analysis", None), p1 / "graph-analysis.json", None, "graph-analysis.json")
     fp = _load_json(getattr(args, "fingerprint", None), p1 / "fingerprint.json", None, "fingerprint.json")
     cs = _load_json(getattr(args, "code_scan", None), p2 / "cross-chain-code-scan.json", None, "cross-chain-code-scan.json")
+    # framework lives on environment.json / scope.json, not the fingerprint (#1080);
+    # phase3-synthesis feeds 4B.4/4B.6 (else they take the degraded raw-triage path) (#1081)
+    env = _load_json(None, p1 / "environment.json", None, "environment.json")
+    scope = _load_json(None, p0 / "scope.json", None, "scope.json")
+    syn = _load_json(None, p3 / "phase3-synthesis.json", None, "phase3-synthesis.json")
 
     result = run_semi_automated_review(
         repo,
@@ -4313,6 +4318,9 @@ def _cmd_review_workspace(args: argparse.Namespace) -> None:
         graph_analysis=ga,
         fingerprint=fp,
         code_scan=cs,
+        phase3_synthesis=syn,
+        environment=env,
+        scope=scope,
         output_dir=p4,
         skip_tools=args.skip_tools,
     )

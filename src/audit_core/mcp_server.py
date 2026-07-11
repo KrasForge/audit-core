@@ -2618,6 +2618,11 @@ async def review_workspace(
     ga = _upstream(o, "p1_fingerprinting", "graph-analysis.json")
     cs = _upstream(o, "p2_threat_modeling", "cross-chain-code-scan.json")
     fp = fingerprint or _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    # framework lives on environment.json / scope.json, not the fingerprint (#1080);
+    # phase3-synthesis feeds 4B.4/4B.6 (else they take the raw-triage fallback) (#1081)
+    env = _upstream(o, "p1_fingerprinting", "environment.json")
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    syn = _upstream(o, "p3_automated_triage", "phase3-synthesis.json")
     result = run_semi_automated_review(
         r,
         review_prep=rp,
@@ -2635,6 +2640,9 @@ async def review_workspace(
         skip_tools=skip_tools,
         fingerprint=fp,
         code_scan=cs,
+        phase3_synthesis=syn,
+        environment=env,
+        scope=scope,
     )
     return await _write_and_return(p4 / "review-workspace.json", result.to_dict(), ctx)
 

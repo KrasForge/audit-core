@@ -40,6 +40,9 @@ from audit_core.models import (
     ReviewWorkspace,
     TokenFlowEdge,
 )
+from audit_core.phases.p4_manual_review.automated_review_prep import (
+    _resolve_is_soroban,
+)
 from audit_core.runner import log, save_raw, which
 
 PHASE = "4B"
@@ -134,6 +137,8 @@ def extract_accounting_equations(
     value_flow: dict | None = None,
     invariants: dict | None = None,
     fingerprint: dict | None = None,
+    environment: dict | None = None,
+    scope: dict | None = None,
 ) -> list[AccountingEquation]:
     """4B.1 — Find accounting-related variables and flag rounding.
 
@@ -141,8 +146,7 @@ def extract_accounting_equations(
     variables, ``token::Client`` interactions, and arithmetic operations.
     For EVM repos scans ``.sol`` files.
     """
-    fp = fingerprint or {}
-    is_soroban = (fp.get("framework") or "").lower() == "soroban"
+    is_soroban = _resolve_is_soroban(fingerprint, environment, scope)
 
     if is_soroban:
         equations = _extract_rs_accounting(repo, value_flow, invariants)
@@ -374,6 +378,8 @@ def detect_mev_surfaces(
     repo: Path,
     review_prep: dict | None = None,
     fingerprint: dict | None = None,
+    environment: dict | None = None,
+    scope: dict | None = None,
 ) -> list[MevSurface]:
     """4B.3 — Find value-changing functions missing slippage/deadline.
 
@@ -381,8 +387,7 @@ def detect_mev_surfaces(
     For Soroban repos this function always returns an empty list — there
     is no mempool or front-running surface on Stellar.
     """
-    fp = fingerprint or {}
-    if (fp.get("framework") or "").lower() == "soroban":
+    if _resolve_is_soroban(fingerprint, environment, scope):
         _log("MEV surface detection skipped (Soroban — no mempool)")
         return []
 
@@ -533,6 +538,8 @@ def generate_fuzz_scaffolds(
     *,
     skip_tools: bool = False,
     fingerprint: dict | None = None,
+    environment: dict | None = None,
+    scope: dict | None = None,
 ) -> list[FuzzScaffold]:
     """4B.5 — Generate fuzz harness scaffolds from invariants.
 
@@ -540,8 +547,7 @@ def generate_fuzz_scaffolds(
     targeting public ``pub fn`` entry points.  For EVM repos uses
     ``slither-prop`` if available.
     """
-    fp = fingerprint or {}
-    is_soroban = (fp.get("framework") or "").lower() == "soroban"
+    is_soroban = _resolve_is_soroban(fingerprint, environment, scope)
     scaffolds: list[FuzzScaffold] = []
 
     if is_soroban:
@@ -831,14 +837,15 @@ def map_offchain_actors(
     repo: Path,
     actors: dict | None = None,
     fingerprint: dict | None = None,
+    environment: dict | None = None,
+    scope: dict | None = None,
 ) -> list[OffChainActorEntry]:
     """4B.7 — Extract keeper/signer/relayer/oracle patterns from source.
 
     For Soroban repos scans ``.rs`` files using Soroban-specific role
     patterns.  For EVM repos scans ``.sol`` files.
     """
-    fp = fingerprint or {}
-    is_soroban = (fp.get("framework") or "").lower() == "soroban"
+    is_soroban = _resolve_is_soroban(fingerprint, environment, scope)
 
     entries: list[OffChainActorEntry] = []
 
@@ -1335,6 +1342,8 @@ def analyze_cross_contract_accounting(
     invariants: dict | None = None,
     fingerprint: dict | None = None,
     code_scan: dict | None = None,
+    environment: dict | None = None,
+    scope: dict | None = None,
 ) -> CrossContractAccountingReport:
     """4B.8 — Correlate cross-contract chains with accounting equations.
 
@@ -1346,8 +1355,7 @@ def analyze_cross_contract_accounting(
       5. Callback accounting hazards
       6. Cross-chain message endpoint accounting (when *code_scan* provided)
     """
-    fp = fingerprint or {}
-    is_soroban = (fp.get("framework") or "").lower() == "soroban"
+    is_soroban = _resolve_is_soroban(fingerprint, environment, scope)
 
     ga = graph_analysis or {}
     # graph-analysis.json nests chains under callGraph; accept flat dict too
@@ -1424,6 +1432,8 @@ def run_semi_automated_review(
     fingerprint: dict | None = None,
     code_scan: dict | None = None,
     phase3_synthesis: dict | None = None,
+    environment: dict | None = None,
+    scope: dict | None = None,
 ) -> ReviewWorkspace:
     """Phase 4B — Semi-Automated Review → ReviewWorkspace.
 
@@ -1447,6 +1457,7 @@ def run_semi_automated_review(
     # 4B.1
     ws.accountingEquations = extract_accounting_equations(
         repo, value_flow=value_flow, invariants=invariants, fingerprint=fingerprint,
+        environment=environment, scope=scope,
     )
 
     # 4B.2
@@ -1455,7 +1466,10 @@ def run_semi_automated_review(
     )
 
     # 4B.3
-    ws.mevSurfaces = detect_mev_surfaces(repo, review_prep=review_prep, fingerprint=fingerprint)
+    ws.mevSurfaces = detect_mev_surfaces(
+        repo, review_prep=review_prep, fingerprint=fingerprint,
+        environment=environment, scope=scope,
+    )
 
     # 4B.4
     ws.coverageGaps = aggregate_coverage_gaps(
@@ -1470,6 +1484,7 @@ def run_semi_automated_review(
     # 4B.5
     ws.fuzzScaffolds = generate_fuzz_scaffolds(
         repo, invariants=invariants, skip_tools=skip_tools, fingerprint=fingerprint,
+        environment=environment, scope=scope,
     )
 
     # 4B.6
@@ -1482,7 +1497,10 @@ def run_semi_automated_review(
     )
 
     # 4B.7
-    ws.offChainActors = map_offchain_actors(repo, actors=actors, fingerprint=fingerprint)
+    ws.offChainActors = map_offchain_actors(
+        repo, actors=actors, fingerprint=fingerprint,
+        environment=environment, scope=scope,
+    )
 
     # 4B.8
     ws.crossContractAccounting = analyze_cross_contract_accounting(
@@ -1493,6 +1511,8 @@ def run_semi_automated_review(
         invariants=invariants,
         fingerprint=fingerprint,
         code_scan=code_scan,
+        environment=environment,
+        scope=scope,
     )
 
     if output_dir:
