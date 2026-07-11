@@ -537,10 +537,11 @@ def prepare_dispute_material(
 ) -> list[DisputePrep]:
     """8B.5 — Pre-generate counterarguments and rebuttal templates.
 
-    *id_map* resolves a report ``assignedId`` (e.g. ``H-01``) back to the
-    triaged finding ``id`` (e.g. ``VF-001``) so the triaged cross-reference
-    actually resolves — ``PreFilledFinding`` drops the original id, so without
-    the map the two id spaces never meet.
+    Each pre-filled finding now carries its upstream ``findingId`` (e.g.
+    ``VF-001``), so the triaged cross-reference joins on it directly (#1281).
+    *id_map* — resolving a report ``assignedId`` (e.g. ``H-01``) back to the
+    triaged finding ``id`` — remains a backward-compatible fallback for legacy
+    pre-filled records that predate the carried id (root cause of #1201).
     """
     # Build lookup from triaged findings keyed by their real id.
     triaged_map: dict[str, dict] = {}
@@ -565,9 +566,11 @@ def prepare_dispute_material(
             (f.get("impact") or ""),
         ]).lower()
 
-        # Also check triaged finding fields. Resolve assignedId → triaged id
-        # via the mapping (fall back to aid when the two id spaces coincide).
-        triaged = triaged_map.get(id_map.get(aid, aid), {})
+        # Also check triaged finding fields. Prefer the upstream findingId
+        # carried on the pre-filled record (#1281); fall back to re-deriving via
+        # id_map (then aid) for legacy records that lack it.
+        resolved = f.get("findingId") or id_map.get(aid, aid)
+        triaged = triaged_map.get(resolved, {})
         combined += " " + (triaged.get("designVsImpl") or "").lower()
         # TriagedFinding.conditions is a str (tolerate a list defensively).
         cond = triaged.get("conditions")

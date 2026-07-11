@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import json
+from dataclasses import asdict
 from pathlib import Path
 
 from audit_core.models import (
     CompletenessCheck,
     DisputePrep,
+    FindingIdMapping,
     HardeningFlag,
     PackagingWarning,
     PlatformComplianceCheck,
     ReportValidation,
+)
+from audit_core.phases.p8_reporting.automated_report_prep import (
+    prefill_finding_templates,
 )
 from audit_core.phases.p8_reporting.semi_automated_report_validation import (
     check_hardening,
@@ -542,6 +547,27 @@ class TestPrepareDisputeMaterial:
             [f], triaged, id_map={"H-07": "VF-001"})[0]
         assert any("design" in c.lower() or "intended" in c.lower()
                    for c in mapped.likelyCounterarguments)
+
+    def test_triaged_cross_ref_resolved_via_carried_finding_id(self):
+        # #1281: PreFilledFinding now carries `findingId` end-to-end (8A →
+        # preFilled → 8B), so the triaged cross-reference joins WITHOUT any
+        # id_map re-derivation — the structural fix for the dead join that is
+        # the root cause of #1201. assignedId (H-07) ≠ triaged id (VF-001).
+        triaged = {"findings": [{"id": "VF-001", "sourceId": "F-001",
+                                 "designVsImpl": "design", "conditions": ""}]}
+        pf = prefill_finding_templates(
+            [{"id": "VF-001", "sourceId": "F-001", "title": "Fee rounding",
+              "rootCause": "truncation"}],
+            [FindingIdMapping(findingId="VF-001", assignedId="H-07")],
+        )[0]
+        assert pf.findingId == "VF-001"
+        assert pf.sourceId == "F-001"
+        # 8B consumes the serialized pre-filled record with NO id_map; the join
+        # still resolves via the carried findingId and the design pattern fires.
+        res = prepare_dispute_material([asdict(pf)], triaged)[0]
+        assert res.assignedId == "H-07"
+        assert any("design" in c.lower() or "intended" in c.lower()
+                   for c in res.likelyCounterarguments)
 
     def test_conditions_str_not_char_split(self):
         # #1202: conditions is a str; it must not be char-split into "r e q …".
