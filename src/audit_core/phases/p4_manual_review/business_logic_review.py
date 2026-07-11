@@ -10,23 +10,25 @@ enforcement.
 
 from __future__ import annotations
 
+from audit_core.exploit_chaining import SEVERITY_RANK, severity_rank
 from audit_core.models import BusinessLogicReview, SpecConformanceItem
 
 PHASE = "business-logic-review"
 
-# Full 5-tier ladder — omitting critical/informational silently downgraded a
-# critical business-logic finding to the default and mis-sorted it. "info" is
-# kept as an alias for the canonical "informational".
-_SEVERITY_RANK = {
-    "critical": 0, "high": 1, "medium": 2, "low": 3,
-    "info": 4, "informational": 4,
-}
-_VALID_SEV = set(_SEVERITY_RANK)
+# Severity ordering is owned by ``audit_core.exploit_chaining`` (the canonical
+# ladder shared across phases). The valid-severity set is derived from it so a
+# critical/informational finding can never silently miss the ladder, and "info"
+# stays a tolerated alias of the canonical "informational".
+_VALID_SEV = set(SEVERITY_RANK)
 
 
 def _norm_sev(sev: str, default: str = "medium") -> str:
     s = (sev or "").strip().lower()
-    return s if s in _VALID_SEV else default
+    if s not in _VALID_SEV:
+        return default
+    # Standardise the info-spelling at this write boundary: "info" is a tolerated
+    # input alias but findings are emitted as the canonical "informational".
+    return "informational" if s == "info" else s
 
 
 def _invariant_items(invariants: dict) -> list[SpecConformanceItem]:
@@ -148,7 +150,7 @@ def run_business_logic_review(
     items = drift_items + inv_items  # drift (real gaps) first
 
     items.sort(key=lambda x: (
-        _SEVERITY_RANK.get(x.severity, 3),
+        -severity_rank(x.severity),
         0 if x.status == "drift" else 1,
         x.spec,
     ))

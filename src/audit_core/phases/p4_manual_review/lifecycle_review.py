@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import re
 
+from audit_core.exploit_chaining import severity_rank
 from audit_core.models import LifecycleReview, LifecycleReviewItem
 
 PHASE = "lifecycle-review"
@@ -34,8 +35,6 @@ _DEFAULT_INVARIANT = {
         "and no assets remain locked once it is reached"
     ),
 }
-
-_SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2, "info": 3}
 
 # Names that denote a legitimate end state, where having no exit transition is
 # by design rather than a stuck-state bug. Word-start prefixes so "Closed" /
@@ -63,7 +62,7 @@ def _classify(
         # A terminal end state (closed/settled/…) legitimately has no exit, so
         # don't force it to no-exit/high and inflate the stuck-state count. (#1106)
         if terminal:
-            return "terminal-state", "info"
+            return "terminal-state", "informational"
         return "no-exit", "high"          # can enter, never leave → stuck
     if exit_ and not entry:
         return "unreachable-state", "medium"
@@ -116,7 +115,7 @@ def run_lifecycle_review(attack_surface: dict | None) -> dict:
             severity=severity,
         ))
 
-    items.sort(key=lambda x: (_SEVERITY_RANK.get(x.severity, 3), x.state))
+    items.sort(key=lambda x: (-severity_rank(x.severity), x.state))
     for i, item in enumerate(items, start=1):
         item.id = f"LC{i:03d}"
 

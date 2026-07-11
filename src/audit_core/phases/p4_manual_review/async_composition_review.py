@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import re
 
+from audit_core.exploit_chaining import severity_rank
 from audit_core.models import AsyncCompositionReview, AsyncReviewItem
 
 PHASE = "async-composition"
@@ -56,9 +57,6 @@ _DEFAULT_INVARIANT = {
         "in-flight state"
     ),
 }
-
-_SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2, "info": 3}
-
 
 def _word_starts(pattern: str) -> set[int]:
     """Offsets where a camelCase / snake_case word begins.
@@ -159,7 +157,7 @@ def run_async_composition_review(
             severity=severity,
         ))
 
-    items.sort(key=lambda x: (_SEVERITY_RANK.get(x.severity, 3), x.site))
+    items.sort(key=lambda x: (-severity_rank(x.severity), x.site))
     for i, item in enumerate(items, start=1):
         item.id = f"AC{i:03d}"
 

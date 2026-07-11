@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from audit_core.exploit_chaining import severity_rank
 from audit_core.models import (
     Report,
     ReportFinding,
@@ -321,14 +322,6 @@ def apply_platform_format(
 
 # ── 8C.4  Submission Ordering ────────────────────────────────────────────
 
-_SEVERITY_RANK: dict[str, int] = {
-    "critical": 0,
-    "high": 1,
-    "medium": 2,
-    "low": 3,
-    "informational": 4,
-}
-
 
 def build_submission_order(
     findings: list[ReportFinding],
@@ -356,7 +349,9 @@ def build_submission_order(
 
     # Fallback: sort by severity rank then confidence
     def _sort_key(f: ReportFinding) -> tuple[int, int, str]:
-        sev_rank = _SEVERITY_RANK.get(f.severity.lower(), 5)
+        # Canonical ladder (tolerant of "info"/"informational"); negated so the
+        # most severe finding sorts first.
+        sev_rank = -severity_rank(f.severity)
         conf_rank = {"high": 0, "medium": 1, "low": 2}.get(
             (f.confidence or "").lower(), 3
         )

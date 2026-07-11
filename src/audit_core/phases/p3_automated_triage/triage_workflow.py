@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from audit_core.exploit_chaining import SEVERITY_RANK as _CANONICAL_RANK
 from audit_core.models import (
     ConfirmedLead,
     DismissedItem,
@@ -100,16 +101,21 @@ def classify_dasp10(detector: str) -> str:
 
 # ── severity ordering ─────────────────────────────────────────────────────
 
+# This phase sorts *ascending* (lower rank = more severe, high first) and also
+# ranks raw static-tool severities (Slither/SARIF ``optimization`` /
+# ``warning`` / ``error``) that the canonical finding ladder doesn't model.
+# The finding levels are DERIVED from the canonical descending ladder in
+# ``audit_core.exploit_chaining`` (so this table can never drift from it), then
+# inverted into this phase's ascending order; the tool-only severities extend
+# the tail. ``critical`` is intentionally left off — p3 static tools never emit
+# it and it historically fell through to the unknown default. (#1285)
+_FINDING_CEIL = max(_CANONICAL_RANK.values()) - 1  # high sits at rank 0
 _SEVERITY_ORDER: dict[str, int] = {
-    "high": 0,
-    "medium": 1,
-    "low": 2,
-    "informational": 3,
-    "info": 3,
-    "optimization": 4,
-    "warning": 2,
-    "error": 0,
+    label: _FINDING_CEIL - rank
+    for label, rank in _CANONICAL_RANK.items()
+    if label != "critical"
 }
+_SEVERITY_ORDER.update({"optimization": 4, "warning": 2, "error": 0})
 
 
 def _severity_rank(severity: str) -> int:
