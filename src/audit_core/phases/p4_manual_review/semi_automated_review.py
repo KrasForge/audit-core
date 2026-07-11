@@ -322,6 +322,37 @@ def _classify_rs_accounting_role(name: str) -> str:
 # ── 4B.2  Differential Review Prep ──────────────────────────────────────
 
 
+def _parse_diff_summary(summary: str, dep_path: str) -> tuple[list[str], int, int]:
+    """Extract (modified files, added lines, removed lines) from a VendoredDep
+    ``diffSummary`` — either ``git status --porcelain`` or ``git diff --stat``
+    output (see provenance_check). Falls back to the dep path with 0 counts."""
+    files: list[str] = []
+    added = removed = 0
+    for raw in summary.splitlines():
+        line = raw.rstrip()
+        if not line:
+            continue
+        mi = re.search(r"(\d+)\s+insertion", line)
+        if mi:
+            added = int(mi.group(1))
+        md = re.search(r"(\d+)\s+deletion", line)
+        if md:
+            removed = int(md.group(1))
+        if "files changed" in line or "file changed" in line:
+            continue
+        # git diff --stat: "path/to/file | 5 +++--"
+        if "|" in line and re.search(r"\|\s*\d", line):
+            files.append(line.split("|", 1)[0].strip())
+            continue
+        # git status --porcelain: "XY path" (two status chars, space, path)
+        mp = re.match(r"^[ MADRCU?!]{1,2}\s+(.+)$", line)
+        if mp:
+            files.append(mp.group(1).strip())
+    if not files:
+        files = [dep_path]
+    return files, added, removed
+
+
 def prepare_diff_targets(
     repo: Path,
     provenance: dict | None = None,
@@ -334,20 +365,19 @@ def prepare_diff_targets(
     for dep in vendored:
         if not isinstance(dep, dict):
             continue
-        ref = dep.get("reference") or dep.get("repo") or ""
-        modified = dep.get("modified", dep.get("modifiedFiles", []))
-        if isinstance(modified, list):
-            mod_files = modified
-        else:
-            mod_files = []
-        added = dep.get("addedLines", 0)
-        removed = dep.get("removedLines", 0)
-        # If counts not in provenance, estimate from file count
-        if not added and not removed and mod_files:
-            added = len(mod_files)
-            removed = len(mod_files)
+        # VendoredDep is {path, locallyModified, diffSummary}. The old code read
+        # reference/modified/addedLines fields that don't exist, so every target
+        # came out blank and unmodified deps were never filtered. Key off the
+        # real fields and skip deps with no local modification. (#1091)
+        if not dep.get("locallyModified"):
+            continue
+        path = str(dep.get("path", ""))
+        if not path:
+            continue
+        mod_files, added, removed = _parse_diff_summary(
+            str(dep.get("diffSummary") or ""), path)
         targets.append(DiffTarget(
-            reference=ref,
+            reference=path,
             modifiedFiles=mod_files,
             addedLines=added,
             removedLines=removed,
