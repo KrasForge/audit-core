@@ -661,10 +661,10 @@ class TestMarkdownRendering:
         md = _render_markdown(report)
         assert "Validation Errors" in md
 
-    def test_no_edge_cases_says_so(self):
-        """Report with custom states that lack verified/committed/cleared and
-        no nonce/guid still gets unconditional generators (config, encoding)
-        but does NOT say 'No edge cases detected' because those fire."""
+    def test_no_evidence_no_encoding_or_config_findings(self):
+        """Custom states with no verified/committed/cleared, no nonce/guid, and
+        no encoding/config evidence: state-gated generators stay silent AND the
+        encoding/config generators no longer fire unconditionally (issue #991)."""
         inp = MessageLifecycleInput(
             states=[MsgLifecycleState(name="alpha")],
             transitions=[MsgTransition(fromState="alpha", toState="alpha", action="loop")],
@@ -675,8 +675,11 @@ class TestMarkdownRendering:
         assert "Verify twice" not in titles
         assert "Commit twice" not in titles
         assert "Clear twice" not in titles
-        # But unconditional generators (config, encoding) still fire
-        assert "Config change mid-flight" in titles
+        # Encoding/config generators must NOT fire without evidence.
+        assert "Config change mid-flight" not in titles
+        assert "Malformed or ambiguous encoding" not in titles
+        assert "Truncated payload acceptance" not in titles
+        assert "Dual-valid encodings for same logical message" not in titles
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -745,3 +748,76 @@ class TestCustomStates:
         report = analyze_message_lifecycle(inp)
         assert len(report.transitions) == 1
         assert report.transitions[0].action == "go"
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  Encoding / config evidence gating (issue #991)
+# ═══════════════════════════════════════════════════════════════════════
+
+_ENCODING_TITLES = {
+    "Malformed or ambiguous encoding",
+    "Truncated payload acceptance",
+    "Dual-valid encodings for same logical message",
+}
+_CONFIG_TITLE = "Config change mid-flight"
+
+
+class TestEncodingConfigEvidenceGating:
+    """The encoding/config hypotheses must be gated on real evidence rather
+    than emitted unconditionally at High severity for every run (#991)."""
+
+    def test_empty_channel_no_unconditional_high(self):
+        """An empty message channel must not report >=HIGH risk from these
+        four generators."""
+        report = analyze_message_lifecycle(MessageLifecycleInput())
+        titles = {ec.title for ec in report.edgeCases}
+        assert _ENCODING_TITLES.isdisjoint(titles)
+        assert _CONFIG_TITLE not in titles
+        # No leftover High/Critical from the gated generators on an empty input.
+        assert not any(
+            ec.title in _ENCODING_TITLES | {_CONFIG_TITLE}
+            for ec in report.edgeCases
+        )
+
+    def test_packet_fields_are_encoding_evidence(self):
+        """Declared packet fields imply a wire encoding: encoding generators fire."""
+        inp = MessageLifecycleInput(
+            packetFields=[PacketField(name="payload", type="bytes")],
+        )
+        titles = {ec.title for ec in analyze_message_lifecycle(inp).edgeCases}
+        assert _ENCODING_TITLES.issubset(titles)
+        # ...but with no config evidence the config generator stays silent.
+        assert _CONFIG_TITLE not in titles
+
+    def test_payload_hash_semantics_are_encoding_evidence(self):
+        inp = MessageLifecycleInput(payloadHashSemantics="keccak256(payload)")
+        titles = {ec.title for ec in analyze_message_lifecycle(inp).edgeCases}
+        assert _ENCODING_TITLES.issubset(titles)
+
+    def test_notes_encoding_hint_is_evidence(self):
+        inp = MessageLifecycleInput(notes="packets are ABI-encoded on the wire")
+        titles = {ec.title for ec in analyze_message_lifecycle(inp).edgeCases}
+        assert _ENCODING_TITLES.issubset(titles)
+
+    def test_channel_version_is_config_evidence(self):
+        inp = MessageLifecycleInput(channel=ChannelDescriptor(version="v2"))
+        titles = {ec.title for ec in analyze_message_lifecycle(inp).edgeCases}
+        assert _CONFIG_TITLE in titles
+        # No encoding evidence → encoding generators stay silent.
+        assert _ENCODING_TITLES.isdisjoint(titles)
+
+    def test_config_notes_hint_is_config_evidence(self):
+        inp = MessageLifecycleInput(notes="delivery validated against config era")
+        titles = {ec.title for ec in analyze_message_lifecycle(inp).edgeCases}
+        assert _CONFIG_TITLE in titles
+
+    def test_full_evidence_emits_all_four(self):
+        """With both encoding and config evidence, all four generators emit."""
+        inp = MessageLifecycleInput(
+            channel=ChannelDescriptor(version="v2"),
+            payloadHashSemantics="keccak256(payload)",
+            packetFields=[PacketField(name="payload", type="bytes")],
+        )
+        titles = {ec.title for ec in analyze_message_lifecycle(inp).edgeCases}
+        assert _ENCODING_TITLES.issubset(titles)
+        assert _CONFIG_TITLE in titles
