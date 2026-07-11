@@ -398,6 +398,20 @@ class TestDetectChainable:
         _detect_chainable([spf1], findings)
         assert spf1.triagePreFill.chainable is False
 
+    def test_chainable_from_shared_call_sequence(self):
+        # chainability draws on rich_tokens (callSequence/rootCause/…), not the
+        # nonexistent affectedCode field, so findings sharing only a call site
+        # still chain. (#1181)
+        spf1 = SeverityPrepFinding(findingId="F-1")
+        spf2 = SeverityPrepFinding(findingId="F-2")
+        findings = [
+            {"id": "F-1", "title": "reentrancy", "callSequence": ["VaultManager.withdraw"]},
+            {"id": "F-2", "title": "overflow", "callSequence": ["VaultManager.withdraw"]},
+        ]
+        _detect_chainable([spf1, spf2], findings)
+        assert spf1.triagePreFill.chainable is True
+        assert spf2.triagePreFill.chainable is True
+
     def test_single_finding_not_chainable(self):
         spf1 = SeverityPrepFinding(findingId="F-1")
         findings = [{"id": "F-1", "affectedCode": "src/Vault.sol:deposit()"}]
@@ -461,6 +475,21 @@ class TestScoreConfidence:
         findings = [{"id": "F-1", "poc": "", "rootCause": "", "impact": "50% of funds"}]
         score_confidence([spf], findings)
         assert spf.confidenceScore.impactQuantified is True
+
+    def test_structural_numbers_are_not_quantified(self):
+        # bare digits in ERC/EIP names, line refs, step counts are not loss
+        # magnitudes and must not set impactQuantified. (#1190)
+        for txt in ("reentrancy in ERC4626 vault at L42", "2-step init flaw",
+                    "missing check per EIP-1967"):
+            spf = SeverityPrepFinding(findingId="F-1")
+            score_confidence([spf], [{"id": "F-1", "impact": txt}])
+            assert spf.confidenceScore.impactQuantified is False, txt
+
+    def test_currency_and_unit_magnitudes_are_quantified(self):
+        for txt in ("attacker drains $5,000,000", "loses 1000 USDC", "up to 30% of TVL"):
+            spf = SeverityPrepFinding(findingId="F-1")
+            score_confidence([spf], [{"id": "F-1", "impact": txt}])
+            assert spf.confidenceScore.impactQuantified is True, txt
 
     def test_impact_with_number(self):
         spf = SeverityPrepFinding(findingId="F-1")
