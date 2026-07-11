@@ -3970,10 +3970,16 @@ def _cmd_severity_calibration(args: argparse.Namespace) -> None:
         args.threat_model, p2_dir / "threat-model.json", None, "threat-model.json",
     )
 
+    params = (
+        _load_json(args.params, args.params, None, "params.json")
+        if getattr(args, "params", None) else None
+    )
+
     result = run_semi_automated_calibration(
         repo, severity_prep, validated_findings, threat_model, scope,
         output_dir=p7_dir,
         llm=getattr(args, "llm", False),
+        params=params or None,
     )
 
     sc_path = p7_dir / "severity-calibration.json"
@@ -4015,10 +4021,16 @@ def _cmd_severity_triage(args: argparse.Namespace) -> None:
         args.scope, p0_dir / "scope.json", repo / "scope.json", "scope.json",
     )
 
+    params = (
+        _load_json(args.params, args.params, None, "params.json")
+        if getattr(args, "params", None) else None
+    )
+
     result = run_manual_severity_judgment(
         repo, severity_prep, severity_calibration, validated_findings,
         threat_model, scope,
         output_dir=p7_dir,
+        params=params or None,
     )
 
     tf_path = p7_dir / "triaged-findings.json"
@@ -7170,6 +7182,10 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_sc.add_argument("--llm", action="store_true", default=False, help="Enable LLM severity calibration")
+    p_sc.add_argument(
+        "--params", type=Path, default=None,
+        help="Optional params.json overriding p7 thresholds (e.g. immunefi payout bands)",
+    )
     p_sc.set_defaults(func=_cmd_severity_calibration)
 
     # ── 7C severity-triage ───────────────────────────────────────────
@@ -7187,6 +7203,10 @@ def main() -> None:
     p_st.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_st.add_argument(
+        "--params", type=Path, default=None,
+        help="Optional params.json overriding p7 thresholds (e.g. sherlock loss floor)",
     )
     p_st.set_defaults(func=_cmd_severity_triage)
 

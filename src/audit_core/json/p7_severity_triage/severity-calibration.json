@@ -19,7 +19,17 @@
         "documentedBehavior": false,
         "usersWarned": false
       },
-      "calibrationWarnings": []
+      "calibrationWarnings": [],
+      "immunefiPayout": {
+        "known": false,
+        "severity": "",
+        "fundsAtRiskUsd": "",
+        "tvlTier": "",
+        "estimateUsd": "",
+        "payoutFloorUsd": "",
+        "payoutCapUsd": "",
+        "basis": ""
+      }
     }
   ]
 }

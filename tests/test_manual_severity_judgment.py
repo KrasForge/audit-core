@@ -15,6 +15,7 @@ from audit_core.models import (
 from audit_core.phases.p7_severity_triage.manual_severity_judgment import (
     apply_edge_case_adjustments,
     apply_platform_overrides,
+    apply_sherlock_loss_floor,
     assign_severity,
     merge_triaged,
     resolve_chains,
@@ -1002,3 +1003,107 @@ class TestMergeTriaged:
         once = merge_triaged(None, rebuilt)
         twice = merge_triaged(once, rebuilt)
         assert twice == once
+
+
+# ── 7C.4  Sherlock strict-Medium loss floor (#1189) ──────────────────────
+
+def _sherlock_prep(fid: str) -> dict:
+    return {"findings": [{"findingId": fid, "platformRubric": {
+        "platform": "sherlock", "suggestedSeverity": "medium",
+        "rubricNotes": "Sherlock"}}]}
+
+
+SHERLOCK_SCOPE = {"platform": "sherlock", "target": {"tvl": "$1M"}}
+
+
+class TestSherlockLossFloorUnit:
+    def test_sub_medium_absolute_becomes_invalid(self):
+        # $5 loss < $10 absolute floor → invalid.
+        sev, note = apply_sherlock_loss_floor("medium", 5.0, 1_000_000)
+        assert sev == "invalid"
+        assert "invalid" in note
+
+    def test_sub_medium_relative_becomes_invalid(self):
+        # $50 on a $1B TVL = 5e-8 < 0.01% relative floor → invalid.
+        sev, _ = apply_sherlock_loss_floor("medium", 50.0, 1_000_000_000)
+        assert sev == "invalid"
+
+    def test_high_below_high_floor_capped_at_medium(self):
+        # 0.5% of TVL clears Medium (>=0.01%) but is below the 1% High floor.
+        sev, note = apply_sherlock_loss_floor("high", 5_000.0, 1_000_000)
+        assert sev == "medium"
+        assert "Medium" in note
+
+    def test_high_above_high_floor_stays_high(self):
+        # 5% of TVL clears the 1% High floor → stays High.
+        sev, note = apply_sherlock_loss_floor("high", 50_000.0, 1_000_000)
+        assert sev == "high"
+        assert note == ""
+
+    def test_unknown_loss_no_downgrade(self):
+        # Loss magnitude unknown (0) → degrade gracefully, unchanged.
+        assert apply_sherlock_loss_floor("high", 0.0, 1_000_000) == ("high", "")
+        assert apply_sherlock_loss_floor("medium", 0.0, 1_000_000) == ("medium", "")
+
+    def test_unknown_tvl_still_applies_absolute_floor(self):
+        # No TVL → relative floor not evaluated, but a known sub-$10 loss still
+        # fails the absolute floor.
+        sev, _ = apply_sherlock_loss_floor("medium", 5.0, 0.0)
+        assert sev == "invalid"
+        # A known loss above the absolute floor with no TVL is left as-is.
+        assert apply_sherlock_loss_floor("medium", 5_000.0, 0.0) == ("medium", "")
+
+    def test_params_override_threshold(self):
+        # Raise the Medium absolute floor to $1000 → a $500 loss now invalid.
+        sev, _ = apply_sherlock_loss_floor(
+            "medium", 500.0, 1_000_000, params={"sherlock": {"medAbs": 1000}},
+        )
+        assert sev == "invalid"
+        # Same loss with default threshold clears Medium.
+        assert apply_sherlock_loss_floor("medium", 500.0, 1_000_000)[0] == "medium"
+
+
+class TestSherlockLossFloorApplied:
+    def test_medium_dust_loss_downgraded_to_invalid(self):
+        tf = TriagedFinding(id="M-01", severity="medium", impact="user loses $5")
+        apply_platform_overrides([tf], _sherlock_prep("M-01"), SHERLOCK_SCOPE)
+        assert tf.severity == "invalid"
+        assert "strict-Medium" in tf.platformNotes
+
+    def test_high_below_floor_capped_at_medium(self):
+        # $5,000 on $1M TVL = 0.5% → below High floor, above Medium → medium.
+        tf = TriagedFinding(id="H-01", severity="high", impact="loss of $5,000")
+        prep = {"findings": [{"findingId": "H-01", "platformRubric": {
+            "platform": "sherlock", "suggestedSeverity": "high"}}]}
+        apply_platform_overrides([tf], prep, SHERLOCK_SCOPE)
+        assert tf.severity == "medium"
+
+    def test_high_above_floor_stays_high(self):
+        tf = TriagedFinding(id="H-02", severity="high", impact="loss of $500,000")
+        prep = {"findings": [{"findingId": "H-02", "platformRubric": {
+            "platform": "sherlock", "suggestedSeverity": "high"}}]}
+        apply_platform_overrides([tf], prep, SHERLOCK_SCOPE)
+        assert tf.severity == "high"
+
+    def test_unknown_loss_not_downgraded(self):
+        # No dollar figure anywhere → floor does not fire, grade preserved.
+        tf = TriagedFinding(id="M-02", severity="medium", impact="funds at risk")
+        apply_platform_overrides([tf], _sherlock_prep("M-02"), SHERLOCK_SCOPE)
+        assert tf.severity == "medium"
+
+    def test_params_override_changes_outcome(self):
+        # With a $1000 Medium absolute floor, a $500 loss is invalidated.
+        tf = TriagedFinding(id="M-03", severity="medium", impact="loss of $500")
+        apply_platform_overrides(
+            [tf], _sherlock_prep("M-03"), SHERLOCK_SCOPE,
+            params={"sherlock": {"medAbs": 1000}},
+        )
+        assert tf.severity == "invalid"
+
+    def test_non_sherlock_platform_unaffected(self):
+        # A tiny loss on code4rena is NOT subject to the Sherlock floor.
+        tf = TriagedFinding(id="X-01", severity="medium", impact="loss of $5")
+        prep = {"findings": [{"findingId": "X-01", "platformRubric": {
+            "platform": "code4rena", "suggestedSeverity": "medium"}}]}
+        apply_platform_overrides([tf], prep, {"platform": "code4rena"})
+        assert tf.severity == "medium"

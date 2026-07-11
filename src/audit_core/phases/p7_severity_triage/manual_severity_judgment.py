@@ -35,6 +35,162 @@ _SEVERITY_RANK: dict[str, int] = {
     "critical": 4, "high": 3, "medium": 2, "low": 1, "informational": 0,
 }
 
+# ── Sherlock strict-Medium loss floor (doc 7.3.3) ────────────────────────
+#
+# Sherlock enforces explicit loss thresholds below which a finding is invalid
+# regardless of correctness: a RELATIVE floor (min % of affected funds / TVL)
+# AND an ABSOLUTE floor (min dollar amount). A finding must clear BOTH to grade
+# Medium; High requires clearing the (higher) High floors. These are DOCUMENTED
+# DEFAULTS — Sherlock's own figures are version-specific — so they live in named
+# constants and are OVERRIDABLE via the phase ``params`` dict
+# (``params["sherlock"]``), letting an operator retune to a contest's current
+# rules. The floor is only APPLIED when a loss magnitude is KNOWN; an unknown
+# magnitude degrades gracefully (no downgrade). (#1189)
+_SHERLOCK_MED_REL = 0.0001   # Medium: ≥ 0.01% of affected funds / TVL
+_SHERLOCK_MED_ABS = 10.0     # Medium: ≥ $10 absolute
+_SHERLOCK_HIGH_REL = 0.01    # High:   ≥ 1% of affected funds / TVL
+_SHERLOCK_HIGH_ABS = 10.0    # High:   ≥ $10 absolute
+
+
+def _parse_usd(value: str | float | int) -> float:
+    """Convert a human-readable USD string ('$1.2M', '500000') to float.
+
+    Returns 0.0 for anything unparseable — callers treat 0.0 as "unknown".
+    """
+    if isinstance(value, (int, float)):
+        return float(value)
+    if not value:
+        return 0.0
+    m = re.search(r"\$?\s*([\d,]+(?:\.\d+)?)\s*([kmb])?", str(value), re.IGNORECASE)
+    if not m:
+        return 0.0
+    try:
+        num = float(m.group(1).replace(",", ""))
+    except ValueError:
+        return 0.0
+    suffix = (m.group(2) or "").lower()
+    return num * {"k": 1_000, "m": 1_000_000, "b": 1_000_000_000}.get(suffix, 1.0)
+
+
+# A dollar amount embedded in prose ("$5M", "up to $250,000").
+_LOSS_USD_RE = re.compile(r"\$\s*[\d,]+(?:\.\d+)?\s*[kmb]?", re.IGNORECASE)
+
+
+def _scope_tvl_usd(scope: dict) -> float:
+    """Best-effort scope TVL / value-at-risk in USD, or 0.0 when unknown."""
+    scope = scope or {}
+    target = scope.get("target") or {}
+    tvl = _parse_usd(target.get("tvl", "") or scope.get("tvl", ""))
+    if tvl:
+        return tvl
+    chains = target.get("chains") or scope.get("chains") or []
+    chain_total = 0.0
+    for ch in chains:
+        if isinstance(ch, dict):
+            chain_total += _parse_usd(ch.get("tvl", "") or ch.get("valueLocked", ""))
+    if chain_total:
+        return chain_total
+    return _parse_usd(scope.get("valueAtRisk", ""))
+
+
+def _finding_loss_usd(tf: TriagedFinding) -> float:
+    """Largest explicit loss / funds-at-risk figure reachable on a finding.
+
+    Reads a dollar amount from the impact prose and the economics notes — the
+    figures earlier phases (p6/p10) surfaced. Returns 0.0 when the finding states
+    no magnitude, so the loss floor degrades gracefully instead of downgrading a
+    correct finding whose loss simply was not quantified. (#1189)
+    """
+    best = 0.0
+    econ = getattr(tf, "economics", None)
+    econ_notes = getattr(econ, "notes", "") if econ is not None else ""
+    for text in (getattr(tf, "impact", "") or "", str(econ_notes or "")):
+        for m in _LOSS_USD_RE.findall(text):
+            best = max(best, _parse_usd(m))
+    return best
+
+
+def _sherlock_thresholds(params: dict | None) -> dict:
+    """Resolve Sherlock loss-floor thresholds, applying ``params`` overrides.
+
+    ``params["sherlock"]`` may override any of ``medRel``, ``medAbs``,
+    ``highRel``, ``highAbs``. Defaults are the documented Sherlock figures.
+    """
+    cfg = ((params or {}).get("sherlock") or {}) if isinstance(params, dict) else {}
+
+    def _num(key: str, default: float) -> float:
+        try:
+            return float(cfg[key])
+        except (KeyError, TypeError, ValueError):
+            return default
+
+    return {
+        "medRel": _num("medRel", _SHERLOCK_MED_REL),
+        "medAbs": _num("medAbs", _SHERLOCK_MED_ABS),
+        "highRel": _num("highRel", _SHERLOCK_HIGH_REL),
+        "highAbs": _num("highAbs", _SHERLOCK_HIGH_ABS),
+    }
+
+
+def apply_sherlock_loss_floor(
+    severity: str,
+    loss_usd: float,
+    tvl_usd: float,
+    *,
+    params: dict | None = None,
+) -> tuple[str, str]:
+    """Enforce Sherlock's strict-Medium loss floor (doc 7.3.3).
+
+    ``severity`` is the current (post-label-map) grade. Only ``high``/``medium``
+    are subject to the floors. Returns ``(new_severity, note)`` where ``note`` is
+    empty when nothing changed:
+
+    * A Medium/High that fails the Medium floor → ``invalid`` (Sherlock has no
+      Low bucket, so sub-Medium is non-payable).
+    * A High that clears Medium but fails the High floor → ``medium``.
+
+    A floor is only *applied* when the relevant magnitude is KNOWN: the absolute
+    floor needs the loss figure; the relative floor additionally needs the TVL.
+    When the loss magnitude is unknown (``loss_usd <= 0``) nothing is downgraded
+    — degrade gracefully rather than spuriously invalidate. (#1189)
+    """
+    sev = _norm_sev(severity)
+    if sev not in ("high", "medium"):
+        return sev, ""
+    if loss_usd <= 0:
+        # Magnitude unknown — cannot positively fail a floor, so no downgrade.
+        return sev, ""
+
+    th = _sherlock_thresholds(params)
+    rel = (loss_usd / tvl_usd) if tvl_usd and tvl_usd > 0 else None
+
+    def _fails(abs_floor: float, rel_floor: float) -> bool:
+        # Fail if a KNOWN magnitude is below a floor. The relative floor is only
+        # evaluated when TVL is known (rel is not None).
+        if loss_usd < abs_floor:
+            return True
+        return rel is not None and rel < rel_floor
+
+    # Below the strict-Medium floor → invalid (non-payable), regardless of grade.
+    if _fails(th["medAbs"], th["medRel"]):
+        return "invalid", (
+            f"Sherlock 7.3.3 strict-Medium floor: loss ${loss_usd:,.0f}"
+            + (f" ({rel:.4%} of TVL)" if rel is not None else "")
+            + f" below Medium floor (≥${th['medAbs']:,.0f} and ≥{th['medRel']:.4%})"
+            f" — invalid"
+        )
+
+    # Clears Medium; a High that fails the High floor drops to Medium.
+    if sev == "high" and _fails(th["highAbs"], th["highRel"]):
+        return "medium", (
+            f"Sherlock 7.3.3 High floor: loss ${loss_usd:,.0f}"
+            + (f" ({rel:.4%} of TVL)" if rel is not None else "")
+            + f" clears Medium but is below High floor (≥{th['highRel']:.2%})"
+            f" — capped at Medium"
+        )
+
+    return sev, ""
+
 # Whole-word so "trusted" does not match inside "untrusted".
 _TRUSTED_RE = re.compile(r"\btrusted\b", re.IGNORECASE)
 _UNTRUSTED_RE = re.compile(r"\buntrusted\b", re.IGNORECASE)
@@ -348,6 +504,8 @@ def apply_platform_overrides(
     triaged: list[TriagedFinding],
     severity_prep: dict,
     scope: dict,
+    *,
+    params: dict | None = None,
 ) -> None:
     """7C.4 — Translate each finding's internal grade into the destination
     platform's rubric and **apply** it. Mutates ``severity`` in-place.
@@ -361,6 +519,14 @@ def apply_platform_overrides(
     so it never clobbers an upstream refinement — it only clamps the grade to a
     label the target platform actually issues. On an unresolved scope-vs-rubric
     platform conflict the difference is recorded but no override is applied.
+
+    For a Sherlock scope, after the label translation the documented strict-Medium
+    **loss floor** (doc 7.3.3) is additionally enforced: a Medium/High whose known
+    loss magnitude does not clear the relative-% + absolute-$ floor is downgraded
+    (sub-Medium → ``invalid``; a High that clears Medium but not the High floor →
+    ``medium``). The floor is only applied when the loss magnitude is known;
+    otherwise it degrades gracefully and leaves the grade untouched. The
+    thresholds are documented defaults, tunable via ``params["sherlock"]``. (#1189)
     """
     # 7A stored the rubric platform in canonical (aliased) form, so resolve the
     # scope platform through the same map before comparing — otherwise "c4" /
@@ -380,7 +546,11 @@ def apply_platform_overrides(
         if isinstance(pf, dict):
             prep_map[pf.get("findingId", "")] = pf
 
+    # Scope TVL for the Sherlock relative loss floor (shared across findings).
+    tvl_usd = _scope_tvl_usd(scope)
+
     overridden = 0
+    floored = 0
     for tf in triaged:
         prep = prep_map.get(tf.id, {})
         rubric = prep.get("platformRubric") or {}
@@ -417,9 +587,24 @@ def apply_platform_overrides(
                 tf.severity = mapped
                 overridden += 1
 
+        # Sherlock strict-Medium loss floor (doc 7.3.3), applied AFTER the label
+        # translation so it clamps the platform grade (high/medium). Only fires
+        # when the loss magnitude is known — an unknown loss is left untouched.
+        if not mismatch and eff_platform == "sherlock":
+            new_sev, floor_note = apply_sherlock_loss_floor(
+                tf.severity, _finding_loss_usd(tf), tvl_usd, params=params,
+            )
+            if new_sev != _norm_sev(tf.severity):
+                tf.severity = new_sev
+                notes.append(floor_note)
+                floored += 1
+
         tf.platformNotes = "; ".join(n for n in notes if n)
 
-    _log(f"platform overrides: {overridden} findings re-graded to platform label")
+    _log(
+        f"platform overrides: {overridden} findings re-graded to platform label; "
+        f"{floored} Sherlock findings adjusted by loss floor"
+    )
 
 
 # ── 7C.5  Edge-Case Re-Grading ──────────────────────────────────────────
@@ -547,8 +732,14 @@ def run_manual_severity_judgment(
     scope: dict,
     *,
     output_dir: Path | None = None,
+    params: dict | None = None,
 ) -> TriagedFindings:
-    """Phase 7C orchestrator — assemble triaged-findings.json from 7A/7B outputs."""
+    """Phase 7C orchestrator — assemble triaged-findings.json from 7A/7B outputs.
+
+    ``params`` carries operator-tunable knobs (e.g. ``params["sherlock"]`` for the
+    strict-Medium loss-floor thresholds); the documented defaults apply when it
+    is absent.
+    """
     _log("starting manual severity judgment prep")
 
     # 7C.1
@@ -569,7 +760,7 @@ def run_manual_severity_judgment(
 
     # 7C.4
     _log("── 7C.4 Platform Overrides ──")
-    apply_platform_overrides(triaged, severity_prep, scope)
+    apply_platform_overrides(triaged, severity_prep, scope, params=params)
 
     # 7C.5
     _log("── 7C.5 Edge-Case Re-Grading ──")

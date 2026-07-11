@@ -3009,6 +3009,26 @@ class DesignVsImpl:
 
 
 @dataclass
+class ImmunefiPayoutBand:
+    """Immunefi TVL-scaled payout estimate for a finding (doc 7.3.1).
+
+    Immunefi is impact-first for *severity*; the *payout* scales with the funds
+    placed at risk, floored/capped by the program's TVL tier. Empty (all-zero /
+    ``known=False``) when the funds-at-risk magnitude could not be determined —
+    the band is only asserted when a real magnitude is known.
+    """
+
+    known: bool = False
+    severity: str = ""                # impact-first severity the band grades off
+    fundsAtRiskUsd: str = ""          # magnitude the payout scaled against
+    tvlTier: str = ""                 # which TVL tier selected the floor/cap
+    estimateUsd: str = ""             # point payout estimate
+    payoutFloorUsd: str = ""          # tier/severity floor
+    payoutCapUsd: str = ""            # tier/severity cap
+    basis: str = ""                   # human-readable rule string
+
+
+@dataclass
 class SeverityCalibrationFinding:
     findingId: str = ""
     title: str = ""
@@ -3019,6 +3039,9 @@ class SeverityCalibrationFinding:
     calibrationWarnings: list[str] = field(default_factory=list)
     llmSeverity: str = ""
     severityReasoning: str = ""
+    # Immunefi TVL→payout band (doc 7.3.1), populated only for immunefi scopes
+    # when a funds-at-risk magnitude is known; empty otherwise. (#1189)
+    immunefiPayout: ImmunefiPayoutBand = field(default_factory=ImmunefiPayoutBand)
 
 
 @dataclass
