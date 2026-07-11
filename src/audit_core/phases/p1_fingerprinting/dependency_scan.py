@@ -8,6 +8,7 @@ to its known bug families → populates fingerprint.dependencies[]
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -498,25 +499,205 @@ def _collect_oz_imports(scan_results: list[_FileScanResult]) -> list[str]:
     return sorted(imports)
 
 
+# ── vendored lib/ advisory cross-reference ──────────────────────────────────
+# Foundry projects vendor dependencies as git submodules under ``lib/`` and
+# frequently ship no ``package.json`` — so ``npm audit`` / ``yarn audit`` give
+# them zero dependency-CVE coverage. Doc 1.2.4 requires checking those pinned
+# submodule versions against known advisories. This is a small, built-in,
+# offline advisory set (no network dependency): each entry matches a vendored
+# package by its ``package.json`` name or ``lib/`` directory name and flags it
+# when the detected version is below the patched release. ``fixed_in=None``
+# marks a version-independent design caveat (flagged on presence alone).
+
+@dataclass
+class _LibAdvisory:
+    package: str  # canonical package name (for display)
+    aliases: tuple[str, ...]  # package.json "name" / lib dir names that match
+    fixed_in: tuple[int, ...] | None  # first patched version; None => always
+    advisory: str
+    bugFamilies: list[str] = field(default_factory=list)
+
+
+@dataclass
+class _LibAdvisoryHit:
+    package: str  # matched name (package.json name or dir name)
+    path: str  # repo-relative path to the vendored lib dir
+    version: str  # detected version string ("" if undetermined)
+    advisory: str
+    bugFamilies: list[str] = field(default_factory=list)
+
+
+_LIB_ADVISORIES: list[_LibAdvisory] = [
+    _LibAdvisory(
+        package="@openzeppelin/contracts",
+        aliases=(
+            "@openzeppelin/contracts",
+            "openzeppelin-contracts",
+            "openzeppelin",
+        ),
+        fixed_in=(4, 9, 3),
+        advisory=(
+            "OpenZeppelin Contracts < 4.9.3 — known security advisories "
+            "(e.g. Base64 dirty-memory read GHSA-9vx6-7xxf-x967; earlier "
+            "MerkleProof multiproof / ECDSA / proxy issues). Upgrade to >= 4.9.3."
+        ),
+        bugFamilies=[
+            "Vendored OpenZeppelin below patched release (< 4.9.3)",
+            "Known upstream advisory in pinned submodule",
+        ],
+    ),
+    _LibAdvisory(
+        package="@openzeppelin/contracts-upgradeable",
+        aliases=(
+            "@openzeppelin/contracts-upgradeable",
+            "openzeppelin-contracts-upgradeable",
+        ),
+        fixed_in=(4, 9, 3),
+        advisory=(
+            "OpenZeppelin Contracts (Upgradeable) < 4.9.3 — known security "
+            "advisories. Upgrade to >= 4.9.3."
+        ),
+        bugFamilies=[
+            "Vendored OpenZeppelin (upgradeable) below patched release (< 4.9.3)",
+            "Known upstream advisory in pinned submodule",
+        ],
+    ),
+    _LibAdvisory(
+        package="solmate",
+        aliases=("solmate",),
+        fixed_in=None,  # version-independent design caveat
+        advisory=(
+            "Solmate SafeTransferLib does not verify that the token address "
+            "contains contract code — transfers/approvals to a non-contract "
+            "address silently succeed. Guard with an explicit code-existence "
+            "check (or use a verified-safe wrapper such as OZ SafeERC20)."
+        ),
+        bugFamilies=[
+            "SafeTransferLib missing contract-existence check",
+            "Silent success on transfer to non-contract address",
+        ],
+    ),
+]
+
+_SEMVER_RE = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?")
+
+
+def _parse_semver(v: str | None) -> tuple[int, ...] | None:
+    """Extract a comparable version tuple from a version string, or None."""
+    if not v:
+        return None
+    m = _SEMVER_RE.search(v)
+    if not m:
+        return None
+    return tuple(int(g) for g in m.groups() if g is not None)
+
+
+def _advisory_matches(adv: _LibAdvisory, pkg_name: str | None, dir_name: str) -> bool:
+    """Match a vendored dep against an advisory by package.json name or dir."""
+    candidates = {a.lower() for a in adv.aliases}
+    candidates.add(adv.package.lower())
+    if pkg_name and pkg_name.lower() in candidates:
+        return True
+    return dir_name.lower() in candidates
+
+
+def _read_lib_package(sub: Path) -> tuple[str | None, str]:
+    """Return (name, version) from ``<sub>/package.json``; ("", "") tolerant."""
+    pkg = sub / "package.json"
+    if not pkg.is_file():
+        return None, ""
+    try:
+        data = json.loads(pkg.read_text(errors="replace"))
+    except (OSError, ValueError):
+        return None, ""
+    if not isinstance(data, dict):
+        return None, ""
+    name = data.get("name")
+    version = data.get("version")
+    return (
+        name if isinstance(name, str) else None,
+        version if isinstance(version, str) else "",
+    )
+
+
+def _scan_lib_advisories(repo: Path) -> list[_LibAdvisoryHit]:
+    """Cross-reference vendored ``lib/`` submodules against the advisory set.
+
+    Degrades gracefully: returns ``[]`` when ``lib/`` is absent, and skips
+    version-gated advisories when no version can be determined (avoids
+    false positives on submodule pins that expose only a commit SHA).
+    """
+    lib = repo / "lib"
+    if not lib.is_dir():
+        return []
+
+    hits: list[_LibAdvisoryHit] = []
+    for sub in sorted(lib.iterdir()):
+        if not sub.is_dir():
+            continue
+        pkg_name, version = _read_lib_package(sub)
+        parsed = _parse_semver(version)
+        rel = str(sub.relative_to(repo))
+        for adv in _LIB_ADVISORIES:
+            if not _advisory_matches(adv, pkg_name, sub.name):
+                continue
+            if adv.fixed_in is None:
+                vulnerable = True
+            elif parsed is not None:
+                vulnerable = parsed < adv.fixed_in
+            else:
+                vulnerable = False  # unknown version → degrade gracefully
+            if vulnerable:
+                hits.append(
+                    _LibAdvisoryHit(
+                        package=pkg_name or sub.name,
+                        path=rel,
+                        version=version,
+                        advisory=adv.advisory,
+                        bugFamilies=list(adv.bugFamilies),
+                    )
+                )
+    return hits
+
+
 # ── dependency CVE audit ────────────────────────────────────────────────────
 
 def _run_dep_audit(repo: Path, output_dir: Path | None) -> None:
-    """Run npm/yarn audit for known CVEs in JS dependencies."""
+    """Run npm/yarn audit for JS CVEs, then cross-reference vendored ``lib/``
+    submodule versions against a built-in advisory set.
+
+    The lib/ check runs unconditionally (offline, no network): Foundry repos
+    frequently have no ``package.json``, so npm/yarn audit alone leaves their
+    vendored dependencies with zero dependency-CVE coverage.
+    """
     pkg = repo / "package.json"
-    if not pkg.exists():
-        return
-    if which("npm"):
-        _log("npm audit")
-        r = run(["npm", "audit", "--json"], cwd=repo, timeout=120)
-        raw = (r.stdout or "") + (r.stderr or "")
-        if raw.strip():
-            save_raw(output_dir, "npm-audit", raw)
-    elif which("yarn"):
-        _log("yarn audit")
-        r = run(["yarn", "audit", "--json"], cwd=repo, timeout=120)
-        raw = (r.stdout or "") + (r.stderr or "")
-        if raw.strip():
-            save_raw(output_dir, "yarn-audit", raw)
+    if pkg.exists():
+        if which("npm"):
+            _log("npm audit")
+            r = run(["npm", "audit", "--json"], cwd=repo, timeout=120)
+            raw = (r.stdout or "") + (r.stderr or "")
+            if raw.strip():
+                save_raw(output_dir, "npm-audit", raw)
+        elif which("yarn"):
+            _log("yarn audit")
+            r = run(["yarn", "audit", "--json"], cwd=repo, timeout=120)
+            raw = (r.stdout or "") + (r.stderr or "")
+            if raw.strip():
+                save_raw(output_dir, "yarn-audit", raw)
+
+    # Vendored lib/ submodule advisories (Foundry) — offline cross-reference
+    lib_hits = _scan_lib_advisories(repo)
+    if lib_hits:
+        _log(f"lib/ dependency advisories: {len(lib_hits)}")
+        save_raw(
+            output_dir,
+            "lib-advisories",
+            "\n".join(
+                f"{h.package} {h.version or '(version unknown)'} "
+                f"[{h.path}] — {h.advisory}"
+                for h in lib_hits
+            ),
+        )
 
 
 # ── orchestration ───────────────────────────────────────────────────────────
