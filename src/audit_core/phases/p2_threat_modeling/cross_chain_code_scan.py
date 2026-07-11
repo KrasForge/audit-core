@@ -272,6 +272,26 @@ _COMPOSE_REVERT_RE = re.compile(
     r"\b(lzCompose|_lzCompose)\b[^}]*\brevert\b",
     re.DOTALL,
 )
+# A real nonce CONSUME in a receive path — an increment/advance, a mark-used
+# mapping write/read, a guard comparison, or a known consume call — NOT a bare
+# storage declaration like `uint64 inboundNonce;`. (#989)
+_NONCE_CONSUME_RE = re.compile(
+    r"(?:\+\+|--)\s*\w*[Nn]once"                             # ++nonce / --nonce
+    r"|\w*[Nn]once\w*\s*(?:\+\+|--|\+=|-=|>=?|<=?|==|!=)"   # nonce++ / nonce >= / nonce ==
+    r"|\w*[Nn]once\w*\s*\["                                  # usedNonces[..] = / inboundNonce[..]
+    r"|\[\s*\w*[Nn]once\w*\s*\]"                             # someMapping[nonce]
+    r"|\b(?:_acceptNonce|_consumeNonce|nextNonce|_clearPayload|_assertNonceOrdering)\s*\("
+    r"|require\s*\([^;{}]*[Nn]once",                         # require(.. nonce ..)
+)
+# OApps that delegate replay dedup to the LayerZero Endpoint: EndpointV2 clears
+# the nonce (ordered/lazy) before invoking `_lzReceive(Origin …)`, so the OApp
+# holds no local nonce store and must NOT be flagged replay-vulnerable. (#989)
+_ENDPOINT_DEDUP_RE = re.compile(
+    r"\bOrigin\s+(?:calldata|memory)\b"                     # _lzReceive(Origin calldata _origin, …)
+    r"|\bILayerZeroEndpointV2\b"
+    r"|\bOAppReceiver\b"
+    r"|@layerzerolabs/oapp-evm",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -484,21 +504,41 @@ def _detect_missing_nonce_check(
     msg_hits: list[MessagePatternHit],
     files: list[Path],
 ) -> list[CrossChainBugCandidate]:
-    """Detect receive handlers without nonce verification."""
+    """Detect receive handlers without nonce/replay protection.
+
+    Scoped to the receive handler's OWN body and requires an actual nonce
+    *consume* (increment, mark-used mapping write, guard comparison, or a
+    known consume call) — a bare ``uint64 inboundNonce;`` storage declaration
+    no longer satisfies it (was a contract-global false negative). OApps that
+    delegate replay dedup to the LayerZero Endpoint (the v2
+    ``_lzReceive(Origin …)`` pattern) are exempt, since EndpointV2 clears the
+    nonce before delivery (was a high-severity false positive). (#989)
+    """
     bugs: list[CrossChainBugCandidate] = []
 
-    # Find contracts with receive but no nonce check
-    contracts_with_receive: dict[str, MessagePatternHit] = {}
-    contracts_with_nonce: set[str] = set()
-
+    receive_contracts: dict[str, MessagePatternHit] = {}
     for h in msg_hits:
         if h.pattern == "receive":
-            contracts_with_receive.setdefault(h.contract, h)
-        elif h.pattern == "nonce-check":
-            contracts_with_nonce.add(h.contract)
+            receive_contracts.setdefault(h.contract, h)
 
-    for contract, hit in contracts_with_receive.items():
-        if contract not in contracts_with_nonce:
+    for contract, hit in receive_contracts.items():
+        for fpath in files:
+            if fpath.stem != contract:
+                continue
+            try:
+                text = fpath.read_text(errors="replace")
+            except OSError:
+                continue
+            # Endpoint-dedup OApps (LZ-v2 `_lzReceive(Origin …)`) delegate
+            # replay protection to the Endpoint — never flag them.
+            if _ENDPOINT_DEDUP_RE.search(text):
+                break
+            # Otherwise require a real nonce consume in the receive body (not a
+            # bare declaration elsewhere in the file).
+            body = _function_extent(text.splitlines(), hit.line - 1)
+            if _NONCE_CONSUME_RE.search(body):
+                break
+        else:
             bugs.append(CrossChainBugCandidate(
                 id=f"missing-nonce-{contract}",
                 category="missing-nonce-check",
@@ -510,10 +550,10 @@ def _detect_missing_nonce_check(
                 snippet=hit.snippet,
                 description=(
                     f"Contract {contract} has a receive handler "
-                    f"but no nonce/sequence verification found"
+                    f"but no nonce/sequence consume found in the receive path"
                 ),
                 hypothesis=(
-                    "Without nonce checking, messages may be replayed "
+                    "Without consuming a nonce, messages may be replayed "
                     "or delivered out of order"
                 ),
             ))

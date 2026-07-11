@@ -382,6 +382,86 @@ class TestDetectMissingNonceCheck:
         bugs = _detect_missing_nonce_check(lz_repo, hits, files)
         assert len(bugs) == 0
 
+    def test_declared_but_unused_nonce_is_flagged(self, tmp_path: Path) -> None:
+        # #989 (FN): a bare `uint64 inboundNonce;` storage declaration used to
+        # satisfy the (contract-global) check. It no longer does — the receive
+        # path must actually CONSUME a nonce, so this replay-vulnerable inbox is
+        # now flagged despite the declaration.
+        _write_sol(tmp_path, "CustomInbox.sol", (
+            "// SPDX-License-Identifier: MIT\n"
+            "pragma solidity ^0.8.0;\n"
+            "contract CustomInbox {\n"
+            "    uint64 public inboundNonce;  // declared but never consumed\n"
+            "    mapping(uint32 => bytes32) public peers;\n"
+            "    function onMessageReceived(uint32 srcEid, bytes calldata message) external {\n"
+            "        require(peers[srcEid] != bytes32(0), \"peer\");\n"
+            "        (address to, uint256 amount) = abi.decode(message, (address, uint256));\n"
+            "        _credit(to, amount);\n"
+            "    }\n"
+            "    function _credit(address to, uint256 amount) internal {}\n"
+            "}\n"
+        ))
+        hits = scan_message_patterns(tmp_path)
+        # The bare declaration still produces a nonce-check pattern hit …
+        assert any(h.pattern == "nonce-check" for h in hits)
+        files = list(tmp_path.rglob("*.sol"))
+        bugs = _detect_missing_nonce_check(tmp_path, hits, files)
+        # … yet the contract is flagged, because the nonce is never consumed.
+        assert any(b.category == "missing-nonce-check" for b in bugs)
+
+    def test_real_nonce_consume_not_flagged(self, tmp_path: Path) -> None:
+        # #989: a contract that actually consumes the nonce in its receive path
+        # (replay guard + mark-used mapping write) must NOT be flagged. This is
+        # the consume-detection path, not the endpoint-dedup exemption.
+        _write_sol(tmp_path, "CustomInbox.sol", (
+            "// SPDX-License-Identifier: MIT\n"
+            "pragma solidity ^0.8.0;\n"
+            "contract CustomInbox {\n"
+            "    mapping(uint64 => bool) public usedNonces;\n"
+            "    function onMessageReceived(uint64 nonce, bytes calldata message) external {\n"
+            "        require(!usedNonces[nonce], \"replay\");\n"
+            "        usedNonces[nonce] = true;\n"
+            "        (uint256 amount) = abi.decode(message, (uint256));\n"
+            "        _process(amount);\n"
+            "    }\n"
+            "    function _process(uint256 amount) internal {}\n"
+            "}\n"
+        ))
+        hits = scan_message_patterns(tmp_path)
+        files = list(tmp_path.rglob("*.sol"))
+        bugs = _detect_missing_nonce_check(tmp_path, hits, files)
+        assert not any(b.category == "missing-nonce-check" for b in bugs)
+
+    def test_lz_v2_endpoint_dedup_not_flagged(self, tmp_path: Path) -> None:
+        # #989 (FP): a standard LayerZero-v2 OApp delegates replay dedup to the
+        # Endpoint (the `_lzReceive(Origin …)` pattern) and holds no local nonce
+        # store. Its receive body consumes no nonce, but it must NOT be flagged
+        # replay-vulnerable.
+        _write_sol(tmp_path, "EndpointOApp.sol", (
+            "// SPDX-License-Identifier: MIT\n"
+            "pragma solidity ^0.8.0;\n"
+            "import \"@layerzerolabs/oapp-evm/contracts/oapp/OApp.sol\";\n"
+            "contract EndpointOApp is OApp {\n"
+            "    mapping(uint32 => bytes32) public peers;\n"
+            "    function _lzReceive(\n"
+            "        Origin calldata _origin,\n"
+            "        bytes32 _guid,\n"
+            "        bytes calldata _message,\n"
+            "        address _executor,\n"
+            "        bytes calldata _extraData\n"
+            "    ) internal override {\n"
+            "        require(peers[_origin.srcEid] == _origin.sender, \"peer\");\n"
+            "        (address to, uint256 amount) = abi.decode(_message, (address, uint256));\n"
+            "        _credit(to, amount);\n"
+            "    }\n"
+            "    function _credit(address to, uint256 amount) internal {}\n"
+            "}\n"
+        ))
+        hits = scan_message_patterns(tmp_path)
+        files = list(tmp_path.rglob("*.sol"))
+        bugs = _detect_missing_nonce_check(tmp_path, hits, files)
+        assert not any(b.category == "missing-nonce-check" for b in bugs)
+
 
 class TestDetectMissingPeerCheck:
     def test_flags_contract_without_peer(self, vuln_repo: Path) -> None:
