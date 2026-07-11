@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from typing import NamedTuple
 
 from audit_core.models import (
     AdvisoryMatch,
@@ -30,14 +31,70 @@ PHASE = "0.7"
 # A small offline slice of the official solc known-bugs list, keyed by the
 # exact compiler version. Cross-referenced when the pragma/foundry pin resolves.
 # (Distilled from soljson bugs.json — high-impact entries only.)
+#
+# NOTE: PUSH0 is deliberately NOT an entry here. It is not a single-version bug
+# but a *range* default (solc >= 0.8.20 emits PUSH0), so it is handled with
+# target-chain awareness in run_sbom — see _emits_push0_by_default().
 _SOLC_KNOWN_BUGS: dict[str, list[str]] = {
     "0.8.13": ["Head-overflow bug in calldata tuple ABI-reencoding "
                "(fixed in 0.8.16)"],
     "0.8.14": ["ABI-reencoding of calldata head-overflow (fixed in 0.8.16)"],
     "0.8.15": ["ABI-reencoding calldata head-overflow; "
                "inline-assembly memory side-effect stripping (fixed 0.8.16)"],
-    "0.8.20": ["PUSH0 emitted by default — breaks chains without the Shanghai "
-               "opcode (set evmVersion=paris)"],
+}
+
+
+# ── PUSH0 / evmVersion range logic ──────────────────────────────────────────
+#
+# solc >= 0.8.20 changed the default evmVersion to shanghai (later cancun),
+# which emits the PUSH0 opcode. PUSH0 reverts on chains that have not shipped
+# the Shanghai upgrade, so a >= 0.8.20 build is unsafe unless it pins
+# evmVersion=paris (or earlier) or every target chain supports PUSH0.
+_PUSH0_MIN_SOLC: tuple[int, int, int] = (0, 8, 20)
+
+# evmVersions at/after "shanghai" emit PUSH0; these earlier ones do not, so an
+# explicit pin to any of them mitigates the hazard.
+_PRE_PUSH0_EVM_VERSIONS: frozenset[str] = frozenset({
+    "homestead", "tangerinewhistle", "spuriousdragon", "byzantium",
+    "constantinople", "petersburg", "istanbul", "berlin", "london", "paris",
+})
+
+
+class _Advisory(NamedTuple):
+    """One offline dependency advisory; ``ranges`` are half-open [lo, fixed)."""
+
+    id: str
+    summary: str
+    severity: str
+    ranges: tuple[tuple[str, str], ...]
+
+
+# Real, well-known OpenZeppelin Contracts advisories (they also cover the
+# ``*-upgradeable`` package). A pin to e.g. 4.9.3 surfaces GHSA-9vx6.
+_OZ_ADVISORIES: list[_Advisory] = [
+    _Advisory(
+        id="GHSA-9vx6-7xxf-x967",
+        summary=("Multicall + ERC2771Context: duplicated subcall execution "
+                 "lets a relayed call spoof _msgSender()"),
+        severity="high",
+        ranges=(("3.4.0", "4.9.4"), ("5.0.0", "5.0.1")),
+    ),
+    _Advisory(
+        id="GHSA-wprv-93r4-jj2p",
+        summary=("GovernorVotesQuorumFraction: a quorum-numerator update can "
+                 "retroactively flip the outcome of past proposals"),
+        severity="medium",
+        ranges=(("4.3.0", "4.7.2"),),
+    ),
+]
+
+# A small offline slice of dependency advisories, matched by semver-range
+# containment against *resolved* pins — the same shape osv-scanner / npm-audit
+# report. Deliberately tiny and high-signal (mirrors _SOLC_KNOWN_BUGS); wiring
+# a live osv-scanner remains optional and degrades gracefully to this slice.
+_DEPENDENCY_ADVISORIES: dict[str, list[_Advisory]] = {
+    "@openzeppelin/contracts": _OZ_ADVISORIES,
+    "@openzeppelin/contracts-upgradeable": _OZ_ADVISORIES,
 }
 
 
@@ -241,6 +298,109 @@ def detect_compiler(repo: Path) -> tuple[str, bool]:
     return "", False
 
 
+# ── advisory cross-reference ─────────────────────────────────────────────────
+
+def _parse_semver(spec: str) -> tuple[int, int, int] | None:
+    """Extract the first ``major.minor.patch`` from a (possibly ranged) spec."""
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", spec)
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2)), int(m.group(3))
+
+
+def _emits_push0_by_default(version: str) -> bool:
+    """True when a pinned solc version (>= 0.8.20) emits PUSH0 by default."""
+    parsed = _parse_semver(version)
+    return parsed is not None and parsed >= _PUSH0_MIN_SOLC
+
+
+def _detect_evm_version(repo: Path) -> str:
+    """Return the evm_version pinned in foundry.toml (lowercased), else ''."""
+    ft = repo / "foundry.toml"
+    if not ft.is_file():
+        return ""
+    m = re.search(r'evm_version\s*=\s*["\']([^"\']+)["\']',
+                  ft.read_text(errors="replace"))
+    return m.group(1).strip().lower() if m else ""
+
+
+def _classify_targets(scope: dict | None) -> tuple[list[str], bool]:
+    """Split scope target chains by PUSH0 (Shanghai) support.
+
+    Returns ``(pre_shanghai_names, all_known_support_push0)``. The second value
+    is True only when scope names at least one chain and *every* resolvable
+    chain already ships the Shanghai PUSH0 opcode — in which case a >= 0.8.20
+    build is safe and PUSH0 need not be flagged.
+    """
+    if not scope:
+        return [], False
+    from audit_core import chains
+
+    pre: list[str] = []
+    resolved_any = False
+    all_support = True
+    for entry in scope.get("chains", []) or []:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name") or "").strip()
+        key = name or entry.get("chainId") or None
+        if not key:
+            continue
+        profile = chains.resolve(key)
+        if profile is None:
+            all_support = False  # unknown chain — cannot confirm PUSH0 support
+            continue
+        resolved_any = True
+        if "push0" in profile.eips:
+            continue
+        all_support = False
+        if profile.name not in pre:
+            pre.append(profile.name)
+    return pre, (resolved_any and all_support)
+
+
+def _version_in_range(
+    version: tuple[int, int, int], introduced: str, fixed: str,
+) -> bool:
+    """True when ``introduced <= version < fixed`` (half-open range)."""
+    lo = _parse_semver(introduced)
+    hi = _parse_semver(fixed)
+    return lo is not None and hi is not None and lo <= version < hi
+
+
+def _match_dependency_advisories(
+    deps: list[DependencyPin],
+) -> list[AdvisoryMatch]:
+    """Range-match resolved dependency pins against the offline advisory slice.
+
+    Non-semver pins (e.g. commit-SHA submodules) never match and are skipped,
+    so the cross-reference degrades gracefully when versions aren't resolvable.
+    """
+    matches: list[AdvisoryMatch] = []
+    seen: set[tuple[str, str, str]] = set()
+    for pin in deps:
+        advisories = _DEPENDENCY_ADVISORIES.get(pin.name)
+        if not advisories:
+            continue
+        version = _parse_semver(pin.version)
+        if version is None:
+            continue
+        for adv in advisories:
+            if not any(_version_in_range(version, lo, hi)
+                       for lo, hi in adv.ranges):
+                continue
+            dedup = (pin.name, pin.version, adv.id)
+            if dedup in seen:
+                continue
+            seen.add(dedup)
+            matches.append(AdvisoryMatch(
+                dependency=pin.name, version=pin.version,
+                advisory=f"{adv.id}: {adv.summary}",
+                severity=adv.severity,
+                note="offline dependency-advisory slice"))
+    return matches
+
+
 # ── orchestrator ────────────────────────────────────────────────────────────
 
 def run_sbom(
@@ -287,6 +447,37 @@ def run_sbom(
                     dependency="solc", version=version,
                     advisory=bug, severity="medium",
                     note="solc known-bugs list"))
+
+    # PUSH0 is a *range* hazard, not a single version: solc >= 0.8.20 emits the
+    # PUSH0 opcode by default (evmVersion shanghai/cancun), which reverts on
+    # chains lacking the Shanghai upgrade. Flag unless the build pins a
+    # pre-Shanghai evmVersion or every scoped target chain supports PUSH0.
+    if sbom.compilerPinned and _emits_push0_by_default(sbom.compiler):
+        mitigated = _detect_evm_version(repo) in _PRE_PUSH0_EVM_VERSIONS
+        pre_shanghai, all_targets_safe = _classify_targets(scope)
+        if not mitigated and not all_targets_safe:
+            if pre_shanghai:
+                severity = "medium"
+                note = ("scoped target chain(s) without the Shanghai PUSH0 "
+                        "opcode: " + ", ".join(pre_shanghai))
+            else:
+                severity = "low"
+                note = ("target chain unconfirmed — verify PUSH0 support or "
+                        "pin evmVersion=paris")
+            advisory = (
+                f"PUSH0 emitted by default (solc {sbom.compiler} >= 0.8.20) — "
+                "breaks chains without the Shanghai opcode (set evmVersion=paris)"
+            )
+            sbom.compilerKnownBugs.append(advisory)
+            sbom.advisoriesMatched.append(AdvisoryMatch(
+                dependency="solc", version=sbom.compiler,
+                advisory=advisory, severity=severity, note=note))
+
+    # Cross-reference resolved dependency pins (npm + submodules) against the
+    # offline advisory slice — osv-scanner / npm-audit style range matching.
+    sbom.advisoriesMatched.extend(_match_dependency_advisories(
+        [*sbom.directDependencies, *sbom.transitiveDependencies,
+         *sbom.submodules]))
 
     _log(
         f"lockfiles={len(sbom.lockfiles)}, remappings={len(sbom.remappings)}, "
