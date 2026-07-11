@@ -223,6 +223,42 @@ class TestClampSeverity:
         assert _clamp_severity("Unknown") == "Medium"
 
 
+class TestSeverityLadderIsCanonical:
+    """#1174: 7B must not keep a private severity ladder that can drift from the
+    canonical one phase 6.7 uses. Its title-case rank maps are now derived from
+    ``exploit_chaining.severity_rank``; these lock that delegation in, so a
+    re-hardcoded, divergent copy would fail here."""
+
+    def test_ranks_delegate_to_canonical_severity_rank(self):
+        # Every 7B severity resolves to the exact rank the canonical function
+        # assigns (case-insensitively) — the ladder is not a private copy.
+        from audit_core.exploit_chaining import severity_rank
+        from audit_core.phases.p7_severity_triage.semi_automated_calibration import (
+            _SEVERITY_RANK,
+        )
+        assert _SEVERITY_RANK  # non-empty
+        for label, rank in _SEVERITY_RANK.items():
+            assert rank == severity_rank(label)
+
+    def test_ranks_match_canonical_table(self):
+        # 7B's title-case keys map to the same ranks the canonical lowercase
+        # ladder assigns: one source of truth, two casings.
+        from audit_core.exploit_chaining import SEVERITY_RANK as CANON
+        from audit_core.phases.p7_severity_triage.semi_automated_calibration import (
+            _SEVERITY_RANK,
+        )
+        for label, rank in _SEVERITY_RANK.items():
+            assert CANON[label.lower()] == rank
+
+    def test_rank_to_severity_round_trips(self):
+        from audit_core.phases.p7_severity_triage.semi_automated_calibration import (
+            _RANK_TO_SEVERITY,
+            _SEVERITY_RANK,
+        )
+        for label, rank in _SEVERITY_RANK.items():
+            assert _RANK_TO_SEVERITY[rank] == label
+
+
 # ── 7B.2  Chain Detection ───────────────────────────────────────────────
 
 class TestExtractCodeTokens:
