@@ -42,6 +42,11 @@ _NONCE_CONSUME_RE = re.compile(
 # The validity window being enforced (a check always uses block.timestamp).
 _VALIDITY_RE = re.compile(r"block\.timestamp")
 
+# A real try/catch around the relay. A substring test for "try" also matched
+# entryPoint / registry / retry / country, suppressing the detector in AA-adjacent
+# files, so require the `try` keyword as a whole word. (#1071)
+_TRY_RE = re.compile(r"\btry\b")
+
 _IMPL_FN = ("transferWithAuthorization", "receiveWithAuthorization")
 
 
@@ -99,7 +104,7 @@ def find_erc3009_issues(sources: list[tuple[str, str]]) -> list[Erc3009Issue]:
             # 1. Integrator submits transferWithAuthorization with no try/catch —
             #    front-runnable griefing. (A method call, not the definition.)
             if name not in _IMPL_FN and _CALL_TWA_RE.search(body) \
-                    and "try" not in body:
+                    and not _TRY_RE.search(body):
                 mc = _CALL_TWA_RE.search(body)
                 assert mc is not None  # guarded by the search() in the if above
                 issues.append(Erc3009Issue(
