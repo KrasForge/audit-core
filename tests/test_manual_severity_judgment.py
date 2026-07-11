@@ -16,6 +16,7 @@ from audit_core.phases.p7_severity_triage.manual_severity_judgment import (
     apply_edge_case_adjustments,
     apply_platform_overrides,
     assign_severity,
+    merge_triaged,
     resolve_chains,
     run_manual_severity_judgment,
     validate_assumptions,
@@ -869,3 +870,47 @@ class TestMCPIntegration:
         data = json.loads(result[0].text)
         assert isinstance(data, dict)
         assert "findings" in data
+
+
+# ── merge_triaged: idempotent re-run preserves auditor edits (#1187) ───────
+
+
+class TestMergeTriaged:
+    def test_no_existing_returns_rebuilt(self):
+        rebuilt = {"findings": [{"id": "F-1", "severity": "High"}]}
+        assert merge_triaged(None, rebuilt) == rebuilt
+
+    def test_preserves_auditor_edits_and_extra_keys(self):
+        existing = {"findings": [{
+            "id": "F-1", "severity": "High",
+            "finalSeverity": "Critical", "justification": "manual override",
+        }]}
+        rebuilt = {"findings": [{"id": "F-1", "severity": "Medium"}]}
+        f = merge_triaged(existing, rebuilt)["findings"][0]
+        assert f["severity"] == "High"            # existing non-blank wins
+        assert f["finalSeverity"] == "Critical"   # auditor-added key preserved
+        assert f["justification"] == "manual override"
+
+    def test_rebuild_fills_blank_fields_and_adds_new_findings(self):
+        existing = {"findings": [{"id": "F-1", "severity": "", "platformNotes": "keep"}]}
+        rebuilt = {"findings": [
+            {"id": "F-1", "severity": "High", "platformNotes": ""},
+            {"id": "F-2", "severity": "Low"},
+        ]}
+        merged = merge_triaged(existing, rebuilt)
+        by_id = {f["id"]: f for f in merged["findings"]}
+        assert by_id["F-1"]["severity"] == "High"        # rebuild filled the blank
+        assert by_id["F-1"]["platformNotes"] == "keep"   # existing non-blank kept
+        assert "F-2" in by_id                            # new finding added
+
+    def test_keeps_existing_only_finding(self):
+        existing = {"findings": [{"id": "F-9", "severity": "Medium", "justification": "kept"}]}
+        rebuilt = {"findings": [{"id": "F-1", "severity": "High"}]}
+        ids = {f["id"] for f in merge_triaged(existing, rebuilt)["findings"]}
+        assert ids == {"F-1", "F-9"}
+
+    def test_idempotent_without_upstream_change(self):
+        rebuilt = {"findings": [{"id": "F-1", "severity": "High", "justification": "x"}]}
+        once = merge_triaged(None, rebuilt)
+        twice = merge_triaged(once, rebuilt)
+        assert twice == once

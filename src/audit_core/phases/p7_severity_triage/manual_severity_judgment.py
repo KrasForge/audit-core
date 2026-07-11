@@ -390,6 +390,65 @@ def apply_edge_case_adjustments(
     _log(f"edge-case adjustments: {adjusted} findings with warnings applied")
 
 
+# ── Idempotent re-run: merge over the auditor's on-disk edits ─────────────
+
+
+def _is_blank(v: object) -> bool:
+    return v is None or v == "" or v == [] or v == {}
+
+
+def _merge_finding(existing: dict, rebuilt: dict) -> dict:
+    """Overlay a rebuilt finding onto the auditor's on-disk record.
+
+    7C is a *manual* tier: a non-blank value on the existing record is the
+    auditor's judgment and wins; the rebuild only fills fields the existing
+    record left blank, and any extra key the rebuild doesn't produce
+    (finalSeverity, justification, overrides, …) is preserved.
+    """
+    merged = dict(rebuilt)
+    for k, v in existing.items():
+        if not _is_blank(v) or k not in merged:
+            merged[k] = v
+    return merged
+
+
+def merge_triaged(existing: dict | None, rebuilt: dict) -> dict:
+    """Merge a freshly-rebuilt 7C result over an existing triaged-findings.json.
+
+    Blindly overwriting the file discarded any final-severity edits,
+    justifications, or extra keys an auditor added. This upserts by finding id
+    (existing edits preserved, rebuild fills gaps), keeps findings present only
+    in the existing file, and preserves auditor-added top-level keys. Re-running
+    with no upstream change reproduces the file. (#1187)
+    """
+    if not existing:
+        return rebuilt
+    ex_by_id: dict = {}
+    for f in existing.get("findings") or []:
+        if isinstance(f, dict) and f.get("id"):
+            ex_by_id[f["id"]] = f
+
+    seen: set = set()
+    merged_findings: list = []
+    for rb in rebuilt.get("findings") or []:
+        fid = rb.get("id") if isinstance(rb, dict) else None
+        if fid and fid in ex_by_id:
+            merged_findings.append(_merge_finding(ex_by_id[fid], rb))
+            seen.add(fid)
+        else:
+            merged_findings.append(rb)
+    for fid, ex in ex_by_id.items():
+        if fid not in seen:
+            merged_findings.append(ex)
+
+    out = dict(rebuilt)
+    out["findings"] = merged_findings
+    for k, v in existing.items():
+        if k not in out:
+            out[k] = v
+    return out
+
+
 # ── Orchestrator ─────────────────────────────────────────────────────────
 
 
