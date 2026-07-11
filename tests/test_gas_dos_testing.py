@@ -84,6 +84,41 @@ def test_bounded_loop_not_flagged(tmp_path, monkeypatch):
     assert res["status"] == "planned"
 
 
+def test_caller_supplied_array_is_batch_array_dos(tmp_path, monkeypatch):
+    # A loop bounded by a caller-supplied array's .length is the classic
+    # batch-array griefing DoS even with no external call / storage write.
+    _no_tools(monkeypatch)
+    body = (
+        "pragma solidity ^0.8.0;\n"
+        "contract Batch {\n"
+        "    function process(uint256[] calldata users) external pure returns (uint256 t) {\n"
+        "        for (uint256 i = 0; i < users.length; i++) { t += users[i]; }\n"
+        "    }\n}\n"
+    )
+    res = run_gas_dos_testing(_repo(tmp_path, body=body), skip_tools=True)
+    hot = next(
+        (h for h in res["hotspots"] if h["function"] == "process"), None
+    )
+    assert hot is not None, "caller-supplied array loop must be flagged"
+    assert hot["kind"] == "unbounded-loop"
+    assert hot["growthClass"] == "O(n)-user"
+
+
+def test_fixed_size_array_param_not_over_flagged(tmp_path, monkeypatch):
+    # A fixed-size array param (`uint256[8]`) has a constant .length — not a
+    # caller-controlled bound, so it must not be flagged.
+    _no_tools(monkeypatch)
+    body = (
+        "pragma solidity ^0.8.0;\n"
+        "contract Fixed {\n"
+        "    function sum(uint256[8] calldata xs) external pure returns (uint256 t) {\n"
+        "        for (uint256 i = 0; i < xs.length; i++) { t += xs[i]; }\n"
+        "    }\n}\n"
+    )
+    res = run_gas_dos_testing(_repo(tmp_path, body=body), skip_tools=True)
+    assert res["hotspots"] == []
+
+
 def test_harness_scaffold_written(tmp_path, monkeypatch):
     _no_tools(monkeypatch)
     out = tmp_path / "out"
