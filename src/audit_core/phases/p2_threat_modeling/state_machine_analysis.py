@@ -125,11 +125,29 @@ _RE_MODIFIER_DEF = re.compile(
     re.MULTILINE,
 )
 
-# Access control patterns
+# Access control patterns.
+# NOTE: pause guards (whenNotPaused / whenPaused) are deliberately excluded — a
+# pause guard restricts *when* a function runs, not *who* may call it, so a
+# permissionless-but-pausable setter must still surface its A4 no-access-control
+# finding rather than being silently treated as "restricted". See #970.
 _RE_ACCESS_MODIFIER = re.compile(
-    r"\b(onlyOwner|onlyAdmin|onlyRole|onlyGovernance|onlyKeeper|onlyOperator|onlyGuardian|onlyMinter|whenNotPaused|auth)\b",
+    r"\b(onlyOwner|onlyAdmin|onlyRole|onlyGovernance|onlyKeeper|onlyOperator|onlyGuardian|onlyMinter|auth)\b",
     re.MULTILINE,
 )
+
+# Deploy-time functions (constructor + initializers) run once at construction and
+# are not externally-callable state transitions afterward (initializers are
+# guarded by the `initializer` modifier), so A4 (no-access-control) does not
+# apply to them. See #970.
+_RE_INITIALIZER_FN = re.compile(
+    r"^(?:initialize(?:V?\d+)?|__\w+_init(?:_unchained)?)$",
+    re.IGNORECASE,
+)
+
+
+def _is_deploy_time_function(name: str) -> bool:
+    """True for constructors and initializer functions (which A4 must skip)."""
+    return name == "constructor" or bool(_RE_INITIALIZER_FN.match(name))
 
 # External call in a function body
 _RE_EXTERNAL_CALL = re.compile(
@@ -575,6 +593,9 @@ def _analyze_access_control(machines: list[StateMachine]) -> list[StateMachineRi
     risks: list[StateMachineRisk] = []
     for sm in machines:
         for t in sm.transitions:
+            # Constructors/initializers run once at deploy — not an A4 target.
+            if _is_deploy_time_function(t.function):
+                continue
             if not t.accessRole:
                 risks.append(StateMachineRisk(
                     category="no-access-control",

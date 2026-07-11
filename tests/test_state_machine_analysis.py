@@ -527,6 +527,45 @@ class TestAnalyzeAccessControl:
         risks = _analyze_access_control([sm])
         assert len(risks) == 0
 
+    def test_constructor_and_initializer_not_flagged(self):
+        # #970: constructors/initializers run once at deploy and are not
+        # externally-callable transitions afterward — A4 must skip them.
+        sm = StateMachine(
+            enumName="S",
+            enumMembers=["A", "B", "C"],
+            stateVariable="s",
+            contract="X",
+            transitions=[
+                StateMachineTransition(
+                    fromState="", toState="A", function="constructor", accessRole=""),
+                StateMachineTransition(
+                    fromState="", toState="B", function="initialize", accessRole=""),
+                StateMachineTransition(
+                    fromState="", toState="C", function="__Vault_init", accessRole=""),
+            ],
+        )
+        assert _analyze_access_control([sm]) == []
+
+    def test_pausable_only_setter_still_flagged(self, tmp_path: Path):
+        # #970: whenNotPaused gates *when* not *who* — a permissionless-but-
+        # pausable setter must still surface its A4 no-access-control finding.
+        contracts = tmp_path / "contracts"
+        contracts.mkdir()
+        (contracts / "Vault.sol").write_text("""\
+pragma solidity ^0.8.0;
+contract Vault {
+    enum Status { Active, Frozen }
+    Status public status;
+    function freeze() external whenNotPaused {
+        status = Status.Frozen;
+    }
+}
+""")
+        report = run_state_machine_analysis(tmp_path)
+        a4 = [r for r in report.risks
+              if r.category == "no-access-control" and r.function == "freeze"]
+        assert a4, "pausable-but-permissionless setter must surface an A4 finding"
+
 
 # ── Analysis A5: Temporal ordering ─────────────────────────────────────────
 
