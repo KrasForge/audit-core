@@ -90,6 +90,50 @@ class TestScanIntegrationHazards:
         assert "aave-v3" in result["summary"]["protocols"]
         assert result["summary"]["critical"] >= 1
 
+    def test_callback_guard_scoped_to_function(self, tmp_path):
+        # #898: an unrelated onlyOwner/require in an admin setter must NOT
+        # downgrade the unguarded swap callback critical→low.
+        src = """\
+pragma solidity ^0.8.0;
+import "@uniswap/v3-core/contracts/interfaces/IUniswapV3Pool.sol";
+contract Router {
+    address owner;
+    function setFee(uint256 f) external onlyOwner {
+        require(msg.sender == owner, "not owner");
+        fee = f;
+    }
+    function uniswapV3SwapCallback(int256 a, int256 b, bytes calldata data) external {
+        // no caller check on the callback itself
+    }
+}
+"""
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "R.sol").write_text(src)
+        hz = scan_integration_hazards(tmp_path, {})
+        callback = next(h for h in hz if "Callback" in h.hazard)
+        assert callback.guardFound is False
+        assert callback.risk == "critical"
+
+    def test_hazard_line_accurate_after_block_comment(self, tmp_path):
+        # #950: a multi-line block comment must not shift the reported line.
+        src = (
+            "pragma solidity ^0.8.0;\n"                                          # 1
+            'import "@uniswap/v3-core/contracts/interfaces/IUniswapV3Pool.sol";\n'  # 2
+            "/*\n"                                                               # 3
+            " * a long\n"                                                        # 4
+            " * block comment\n"                                                 # 5
+            " */\n"                                                              # 6
+            "contract Pricer {\n"                                               # 7
+            "    IUniswapV3Pool pool;\n"                                         # 8
+            "    function uniswapV3SwapCallback(int256 a, int256 b, bytes calldata d) external {}\n"  # 9
+            "}\n"                                                               # 10
+        )
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "P.sol").write_text(src)
+        hz = scan_integration_hazards(tmp_path, {})
+        callback = next(h for h in hz if "Callback" in h.hazard)
+        assert callback.line == 9
+
 
 class TestTemporalClassification:
     def test_in_tx(self):

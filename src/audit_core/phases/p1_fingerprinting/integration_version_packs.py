@@ -173,11 +173,42 @@ def detect_integrations(text: str) -> list[tuple[str, str]]:
     return found
 
 
+def _enclosing_function_body(text: str, pos: int) -> str:
+    """Body of the function that *pos* belongs to (brace-matched).
+
+    Handles both a trigger inside a function body (e.g. ``pool.slot0()``) and a
+    trigger AT the ``function`` keyword itself (e.g. a ``function
+    uniswapV3SwapCallback`` declaration) — the ``+ 8`` upper bound lets rfind
+    pick up a ``function`` token that starts exactly at *pos*. Falls back to a
+    ±window slice when no function boundary is found, so a guard search is scoped
+    to a single function rather than the whole file.
+    """
+    start = text.rfind("function", 0, pos + 8)
+    if start == -1:
+        return text[max(0, pos - 300):pos + 300]
+    brace = text.find("{", start)
+    if brace == -1:
+        return text[start:pos + 300]
+    depth, i = 0, brace
+    while i < len(text):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[brace:i + 1]
+        i += 1
+    return text[brace:]
+
+
 def scan_integration_hazards(
     repo: Path,
     scope: dict,
 ) -> list[IntegrationHazard]:
     """Scan sources for version-specific integration hazards."""
+    from audit_core.phases.p1_fingerprinting.fork_delta import (
+        _blank_block_comments,
+    )
     from audit_core.phases.p1_fingerprinting.value_flow_scan import (
         _collect_source_files,
     )
@@ -201,23 +232,28 @@ def scan_integration_hazards(
         except OSError:
             continue
 
-        cleaned = re.sub(r"/\*.*?\*/", "", raw, flags=re.DOTALL)
+        # Blank block comments in place (preserve newlines) so hazard.line stays
+        # accurate — deleting them shifted every subsequent line number. (#950)
+        cleaned = _blank_block_comments(raw)
         cleaned = re.sub(r"//[^\n]*", "", cleaned)
 
         for pack in _PACKS:
             if not any(re.search(p, cleaned) for p in pack["detect"]):
                 continue
-            lines = cleaned.splitlines()
             for hz in pack["hazards"]:
-                guard_found = bool(re.search(hz["guard"], cleaned))
-                trigger = re.compile(hz["trigger"])
-                for i, line in enumerate(lines):
-                    if not trigger.search(line):
-                        continue
-                    key = (rel, pack["version"], i + 1, hz["hazard"])
+                trigger = re.compile(hz["trigger"], re.MULTILINE)
+                guard_re = re.compile(hz["guard"])
+                for tm in trigger.finditer(cleaned):
+                    line_no = cleaned.count("\n", 0, tm.start()) + 1
+                    key = (rel, pack["version"], line_no, hz["hazard"])
                     if key in seen:
                         continue
                     seen.add(key)
+                    # Scope the guard search to the trigger's own function body,
+                    # so an unrelated require/onlyOwner elsewhere in the file does
+                    # not downgrade an unguarded callback critical→low. (#898)
+                    body = _enclosing_function_body(cleaned, tm.start())
+                    guard_found = bool(guard_re.search(body))
                     risk = "low" if guard_found else hz["risk"]
                     note = hz["note"]
                     if guard_found:
@@ -226,7 +262,7 @@ def scan_integration_hazards(
                         protocol=pack["protocol"],
                         version=pack["version"],
                         file=rel,
-                        line=i + 1,
+                        line=line_no,
                         hazard=hz["hazard"],
                         requiredGuard=hz["requiredGuard"],
                         guardFound=guard_found,
