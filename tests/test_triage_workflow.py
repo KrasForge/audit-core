@@ -25,6 +25,7 @@ from audit_core.phases.p3_automated_triage.triage_workflow import (
     _match_fp_rule,
     _matches_risk_cluster,
     _severity_rank,
+    _static_analysis_degraded,
     deduplicate_findings,
     generate_triage_reasoning,
     run_triage_workflow,
@@ -1107,3 +1108,59 @@ class TestRunTriageWorkflowLLM:
         assert ConfirmedLead().llmReasoning == ""
         assert SuspiciousItem().llmReasoning == ""
         assert DismissedItem().llmReasoning == ""
+
+
+# ── #1279 degradation provenance (p3 → p4) ─────────────────────────────────
+
+
+class TestDegradationProvenance:
+    def _run(self, sa, tmp_path):
+        return run_triage_workflow(sa, {}, {}, {}, repo=None, output_dir=tmp_path)
+
+    def test_helper_missing_artifact_is_degraded(self):
+        # A missing/`{}` static-analysis.json has no runs → degraded (unknown).
+        assert _static_analysis_degraded({}) is True
+        assert _static_analysis_degraded({"runs": []}) is True
+
+    def test_helper_all_runs_errored_is_degraded(self):
+        sa = {"runs": [{"tool": "slither", "findings": [], "status": "error"}]}
+        assert _static_analysis_degraded(sa) is True
+
+    def test_helper_clean_run_is_not_degraded(self):
+        # A scanner ran (status ok) and simply found nothing → clean, NOT degraded.
+        sa = _static_analysis(_run("slither", []))
+        assert _static_analysis_degraded(sa) is False
+
+    def test_helper_explicit_flag(self):
+        assert _static_analysis_degraded({"runs": [], "degraded": True}) is True
+
+    def test_degraded_empty_marks_triage_unknown(self, tmp_path):
+        # No scanner ran and no findings → triage flags the empty result unknown.
+        result = self._run({}, tmp_path)
+        assert result.confirmedLeads == []
+        assert result.suspicious == []
+        assert result.degraded is True
+
+    def test_tool_ran_empty_reads_clean(self, tmp_path):
+        # A scanner ran and found nothing → an empty triage is clean, not unknown.
+        sa = _static_analysis(_run("slither", []))
+        result = self._run(sa, tmp_path)
+        assert result.confirmedLeads == []
+        assert result.degraded is False
+
+    def test_degraded_but_nonempty_is_not_unknown(self, tmp_path):
+        # Even a degraded-flagged input that still produced findings is not
+        # "unknown" — there is a real lead to review.
+        sa = {
+            "runs": [_run("slither", [_finding(
+                detector="reentrancy-eth", severity="High", file="src/V.sol",
+            )])],
+            "degraded": True,
+        }
+        result = self._run(sa, tmp_path)
+        assert (result.confirmedLeads or result.suspicious)
+        assert result.degraded is False
+
+    def test_degraded_propagates_through_to_dict(self, tmp_path):
+        result = self._run({}, tmp_path)
+        assert result.to_dict()["degraded"] is True

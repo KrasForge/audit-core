@@ -171,6 +171,27 @@ def assign_correlation_groups(
 
 # ── flatten & sort ─────────────────────────────────────────────────────────
 
+def _static_analysis_degraded(static_analysis: dict) -> bool:
+    """True when the static-analysis input is degraded, not genuinely clean.
+
+    Degraded means no scanner produced a usable result: the producer flagged it
+    (``degraded``), or a missing/``{}`` artefact left no ``runs`` at all, or every
+    recorded run errored (#1027 ``status``). A clean run — a scanner executed and
+    simply found nothing — has an ``ok`` run and is *not* degraded, so it still
+    reads exactly as before. (#1279)
+    """
+    if static_analysis.get("degraded"):
+        return True
+    runs = static_analysis.get("runs") or []
+    if not runs:
+        return True
+    return all(
+        (r or {}).get("status", "ok") == "error"
+        for r in runs
+        if isinstance(r, dict)
+    )
+
+
 def _flatten_findings(static_analysis: dict) -> list[dict]:
     """Flatten all runs[].findings[] into a single list with tool tag."""
     findings: list[dict] = []
@@ -782,7 +803,14 @@ def run_triage_workflow(
         suspicious=suspicious,
         dismissed=dismissed,
         extraReviewTargets=extra_review,
+        # Carry the degradation forward only when it actually produced an empty
+        # result: a degraded input that still yielded findings is not "unknown".
+        # p4 reads this to treat an empty lead set as "not analysed", not "clean".
+        # (#1279)
+        degraded=_static_analysis_degraded(static_analysis) and not deduped,
     )
+    if result.degraded:
+        _log("static-analysis input was degraded and empty — triage marked unknown")
 
     # ── save summary ────────────────────────────────────────────────────
     summary_lines = [

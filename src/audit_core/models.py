@@ -1964,6 +1964,12 @@ class StaticAnalysis:
         default_factory=SorobanAuthScope
     )
     notes: str = ""
+    # True when no scanner actually executed (every run absent/skipped or errored,
+    # e.g. `--skip-tools` or no analyzer binary present). Lets downstream triage
+    # distinguish an empty result caused by a degraded run from a genuinely clean
+    # target, instead of reading "no runs" as "no leads". Default False =
+    # backward-compatible. (#1279)
+    degraded: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -2082,6 +2088,10 @@ class Triage:
     dismissed: list[DismissedItem] = field(default_factory=list)
     extraReviewTargets: list[ExtraReviewTarget] = field(default_factory=list)
     notes: str = ""
+    # Carried from a degraded static-analysis input: True when the scanners did
+    # not run and produced zero findings, so p4 reads the empty lead set as
+    # "unknown / not analysed" rather than "no leads". Default False. (#1279)
+    degraded: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -2347,6 +2357,11 @@ class DynamicAnalysisResults:
     mutationSummary: dict | None = None
     gasDosSummary: dict | None = None
     forkSummary: dict | None = None
+    # True when no test runner actually executed (forge/medusa/echidna/etc. absent
+    # or `--skip-tools`) and nothing was collected. Distinguishes an empty
+    # violations/provenProperties set caused by a skipped runner from a genuinely
+    # clean run, so p6/p8 do not read absence as a positive result. (#1279)
+    degraded: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -2622,6 +2637,11 @@ class PrivilegePreScreen:
 class ExploitPrep:
     candidates: list[ExploitCandidate] = field(default_factory=list)
     privilegePreScreen: PrivilegePreScreen = field(default_factory=PrivilegePreScreen)
+    # Notes carried forward when the consumed test-results.json was degraded (test
+    # runners skipped/absent with no violations), so the absence of Phase-5
+    # violation candidates is recorded as "unknown", not "nothing to exploit".
+    # Empty by default. (#1279)
+    coverageLimitations: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -2971,6 +2991,11 @@ class ReportMeta:
     date: str = ""
     toolsUsed: list[str] = field(default_factory=list)
     methodology: str = ""
+    # Coverage & limitations notes surfaced into the report when a consumed
+    # upstream artefact was degraded (a tool was skipped/absent, so an empty
+    # result is "unknown", not "clean"). Each entry names the runner(s) that did
+    # not execute. Empty by default = no degradation to report. (#1279)
+    coverageLimitations: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -3546,6 +3571,10 @@ class RemediationReview:
     regressionRiskNotes: list[str] = field(default_factory=list)
     incompleteFixes: list[str] = field(default_factory=list)
     notes: str = ""
+    # True when there was nothing to review because remediation.json was
+    # missing/empty (no fixes), so an empty review reads as "nothing reviewed /
+    # unknown" rather than a "clean review". Default False. (#1279)
+    degraded: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)

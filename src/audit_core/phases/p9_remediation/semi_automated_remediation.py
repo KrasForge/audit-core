@@ -512,6 +512,14 @@ def run_semi_automated_remediation(
     fixes = remediation.get("fixes") or []
 
     result = RemediationReview()
+    # Degradation provenance (#1279): a missing/empty remediation.json yields no
+    # fixes, so 9B has nothing to review. Flag that as "nothing reviewed /
+    # unknown" so an empty RemediationReview is not misread as a "clean review".
+    # A remediation with fixes produces populated reviews and stays not-degraded,
+    # reading exactly as before.
+    result.degraded = not fixes
+    if result.degraded:
+        _log("no fixes to review — remediation input missing/empty (degraded)")
     for fix in fixes:
         if not isinstance(fix, dict):
             continue

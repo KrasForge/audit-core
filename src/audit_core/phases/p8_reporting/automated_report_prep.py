@@ -98,6 +98,21 @@ def generate_report_skeleton(
     elif isinstance(fp_method, list):
         methodology = "; ".join(str(m) for m in fp_method if m)
 
+    # Coverage & Limitations (#1279) — when the dynamic-analysis artefact was
+    # degraded (test runners skipped/absent) *and* produced nothing, the absence
+    # of violations/proven properties is "unknown", not a clean pass. Surface
+    # that in the report rather than letting emptiness read as a positive result.
+    coverage_limitations: list[str] = []
+    dyn_empty = not (
+        test_results.get("violations") or test_results.get("provenProperties")
+    )
+    if test_results.get("degraded") and dyn_empty:
+        coverage_limitations.append(
+            "Dynamic analysis did not run (test runners skipped or absent): the "
+            "absence of property violations and proven properties is unverified, "
+            "not a clean result."
+        )
+
     meta = ReportMeta(
         commitHash=commit_hash,
         platform=platform,
@@ -106,6 +121,7 @@ def generate_report_skeleton(
         date=date.today().isoformat(),
         toolsUsed=tools,
         methodology=methodology,
+        coverageLimitations=coverage_limitations,
     )
 
     _log("generated report skeleton")

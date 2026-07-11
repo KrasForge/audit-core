@@ -19,5 +19,6 @@
   ],
   "regressionRiskNotes": [],
   "incompleteFixes": [],
-  "notes": ""
+  "notes": "",
+  "degraded": false
 }
