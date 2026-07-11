@@ -43,6 +43,15 @@ class TestBuildPrivilegeMatrix:
         assert result[0].canSteal is False
         assert result[0].timelocked is True
 
+    def test_unpause_is_not_freeze(self):
+        # #967: unpause⊃pause / unfreeze⊃freeze are remediation powers, not
+        # dangerous freeze powers.
+        actors = {"actors": [
+            {"name": "Guardian", "powers": ["unpause", "unfreeze"]}
+        ]}
+        result = _build_privilege_matrix(actors)
+        assert all(e.canFreeze is False for e in result)
+
     def test_upgrade_power(self):
         actors = {"actors": [
             {"name": "ProxyAdmin", "instant": False, "timelocked": False,

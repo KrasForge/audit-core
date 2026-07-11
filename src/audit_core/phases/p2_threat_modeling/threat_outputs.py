@@ -9,6 +9,7 @@ and generates the privilege matrix and hypotheses.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from audit_core.models import (
@@ -62,7 +63,9 @@ def _build_privilege_matrix(actors: dict) -> list[PrivilegeMatrixEntry]:
 
             power_lower = power.lower().replace(" ", "").replace("_", "")
             for kw, (steal, freeze, brick) in _DANGEROUS_POWER_KEYWORDS.items():
-                if kw in power_lower:
+                # `kw in power` mis-fires on negations (unpause⊃pause,
+                # unfreeze⊃freeze) — a remediation power isn't a dangerous one.
+                if re.search(rf"(?<!un){re.escape(kw)}", power_lower):
                     can_steal = can_steal or steal
                     can_freeze = can_freeze or freeze
                     can_brick = can_brick or brick

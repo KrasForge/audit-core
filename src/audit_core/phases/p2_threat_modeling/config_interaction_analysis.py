@@ -147,9 +147,9 @@ def _setter_trusted(role: str, annotations: dict[str, str]) -> bool:
         return True
     if "admin" in role_lower:
         return True
-    if "delegate" in role_lower:
-        return False
-    return True
+    # Default to UNTRUSTED — an unrecognised role ("anyone", "", "relayer") is
+    # a permissionless setter and must be flagged, not silently trusted.
+    return False
 
 
 # ── Resolution tracer ─────────────────────────────────────────────────
