@@ -550,6 +550,37 @@ class TestTriageCandidates:
         result = self._run_triage(candidates)
         assert result[0].confidenceSignals > 0
 
+    def test_theft_without_economic_evidence_not_prove_worthy(self):
+        # #1163 lock-in: `profitable` must come from economic evidence, not the
+        # theft-like class label. A theft+untrusted+scaffold candidate that
+        # carries NO value-at-risk evidence (empty economicsTemplate) must not
+        # auto-reach prove-worthy — otherwise the label alone counts twice
+        # (valid-classification + profitable) and manufactures confidence with
+        # zero real validation.
+        cand = _cand(
+            classification="theft", privilege="untrusted",
+            scaffold="Exploit_CAND_001.t.sol",
+            tvl="", flash_loan=False, gas="",
+        )
+        screens = prescreen_incentives([cand], {})
+        assert screens[0].profitable == "unknown"
+        result = self._run_triage([cand], incentives=screens)
+        assert result[0].verdict != "prove-worthy"
+
+    def test_theft_with_economic_evidence_prove_worthy(self):
+        # #1163 counterpart: with real value-at-risk evidence (tvlContext from
+        # 6A economic modeling), the profitable signal is earned and the same
+        # theft candidate legitimately reaches prove-worthy.
+        cand = _cand(
+            classification="theft", privilege="untrusted",
+            scaffold="Exploit_CAND_001.t.sol",
+            tvl="$100M",
+        )
+        screens = prescreen_incentives([cand], {})
+        assert screens[0].profitable == "likely"
+        result = self._run_triage([cand], incentives=screens)
+        assert result[0].verdict == "prove-worthy"
+
 
 # ── Orchestrator ─────────────────────────────────────────────────────────
 
