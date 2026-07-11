@@ -4158,6 +4158,12 @@ def _cmd_report_write(args: argparse.Namespace) -> None:
         args.validated_findings, p6_dir / "validated-findings.json",
         None, "validated-findings.json",
     )
+    # p6.7 chained-exploit construction; folded into report.json's
+    # chainedExploits section. Absent → clean no-op. (#1278)
+    exploit_chains = _load_json(
+        getattr(args, "exploit_chains", None), p6_dir / "exploit-chains.json",
+        None, "exploit-chains.json",
+    )
     scope = _load_json(
         args.scope, p0_dir / "scope.json", repo / "scope.json", "scope.json",
     )
@@ -4172,6 +4178,7 @@ def _cmd_report_write(args: argparse.Namespace) -> None:
     result = run_manual_report_writing(
         repo, report_prep, report_validation, triaged_findings,
         validated_findings, scope, fingerprint, threat_model,
+        exploit_chains=exploit_chains,
         output_dir=p8_dir,
     )
 

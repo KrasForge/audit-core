@@ -3680,8 +3680,11 @@ async def report_write(
     scope = _upstream(o, "p0_scoping", "scope.json")
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
+    # p6.7 chained exploits — folded into report.json; absent → clean no-op (#1278)
+    ec = _upstream(o, "p6_exploit_development", "exploit-chains.json")
     result = run_manual_report_writing(
-        r, rp, rv, triaged, vf, scope, fp, tm, output_dir=p8,
+        r, rp, rv, triaged, vf, scope, fp, tm,
+        exploit_chains=ec, output_dir=p8,
     )
     # merge over any existing report.json so a re-run preserves auditor prose (#1195)
     existing_rw = _upstream(o, "p8_reporting", "report.json")
