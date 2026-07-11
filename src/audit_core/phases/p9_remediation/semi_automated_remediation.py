@@ -31,9 +31,9 @@ def _log(msg: str) -> None:
 # ── diff collection ────────────────────────────────────────────────────
 
 
-def _fix_diff(repo: Path, commit_hash: str) -> str:
+def _fix_diff(repo: Path, commit_hash: str, *, skip_tools: bool = False) -> str:
     """Return the unified diff introduced by *commit_hash* (empty on failure)."""
-    if not commit_hash or not (repo / ".git").is_dir():
+    if skip_tools or not commit_hash or not (repo / ".git").is_dir():
         return ""
     result = run(
         ["git", "show", "--unified=3", "--no-color", commit_hash],
@@ -329,7 +329,9 @@ def scan_fix_induced(diff_text: str) -> list[str]:
     return hits
 
 
-def diff_scoped_rescan(repo: Path, diff_text: str) -> tuple[list[str], str]:
+def diff_scoped_rescan(
+    repo: Path, diff_text: str, *, skip_tools: bool = False,
+) -> tuple[list[str], str]:
     """9B.6 (#709) — run the real detectors, scoped to the fix diff's added lines.
 
     Only Solidity files touched by *diff_text* are scanned (using their current
@@ -339,6 +341,8 @@ def diff_scoped_rescan(repo: Path, diff_text: str) -> tuple[list[str], str]:
     distinguishable from a genuinely clean scan (a silent ``[]`` would read as
     "nothing new introduced").
     """
+    if skip_tools:  # offline-first: no detector subprocesses.
+        return [], ""
     touched = [f for f in _touched_files(diff_text) if f.endswith(".sol")]
     if not touched:
         return [], ""
@@ -409,13 +413,14 @@ def review_single_fix(
     triage: dict,
     *,
     upgradeable: bool = False,
+    skip_tools: bool = False,
 ) -> FixDiffReview:
     """Assemble a :class:`FixDiffReview` for one verified fix."""
     fid = fix.get("findingId", "")
     review = FixDiffReview(findingId=fid)
 
     commit = fix.get("commitHash", "")
-    diff_text = _fix_diff(repo, commit) if commit else ""
+    diff_text = _fix_diff(repo, commit, skip_tools=skip_tools) if commit else ""
     files = _touched_files(diff_text)
     review.filesTouched = files
 
@@ -439,7 +444,9 @@ def review_single_fix(
     review.incompleteFix = bool(review.incompleteFixLocations)
 
     review.fixInducedHits = scan_fix_induced(diff_text)
-    review.diffScopedFindings, rescan_note = diff_scoped_rescan(repo, diff_text)
+    review.diffScopedFindings, rescan_note = diff_scoped_rescan(
+        repo, diff_text, skip_tools=skip_tools,
+    )
     if rescan_note:
         review.notes = (
             f"{review.notes}; {rescan_note}" if review.notes else rescan_note
@@ -496,7 +503,8 @@ def run_semi_automated_remediation(
         fid = fix.get("findingId", "")
         finding = fmap.get(fid, {})
         review = review_single_fix(
-            repo, fix, finding, triage, upgradeable=upgradeable,
+            repo, fix, finding, triage,
+            upgradeable=upgradeable, skip_tools=skip_tools,
         )
         result.reviews.append(review)
 

@@ -190,11 +190,29 @@ def test_run_storage_layout_flag_for_proxy(tmp_path, monkeypatch) -> None:
     scope = {"upgradeModel": "UUPS"}
     monkeypatch.setattr(
         "audit_core.phases.p9_remediation.semi_automated_remediation._fix_diff",
-        lambda repo, commit: "+++ b/src/V.sol\n+    uint256 public added;\n",
+        lambda repo, commit, *, skip_tools=False:
+            "+++ b/src/V.sol\n+    uint256 public added;\n",
     )
     rv = run_semi_automated_remediation(tmp_path, remediation, scope=scope)
     assert rv.reviews[0].storageLayoutSafe is False
     assert any("storage" in n for n in rv.regressionRiskNotes)
+
+
+def test_skip_tools_suppresses_git_show(tmp_path, monkeypatch) -> None:
+    # #1275: --skip-tools must suppress git show + detector subprocesses in 9B.
+    (tmp_path / ".git").mkdir()
+    calls: list = []
+
+    def fake_run(cmd, *a, **k):
+        calls.append(cmd)
+        return type("R", (), {"returncode": 0, "stdout": ""})()
+
+    monkeypatch.setattr(
+        "audit_core.phases.p9_remediation.semi_automated_remediation.run", fake_run)
+    remediation = {"fixes": [{"findingId": "H-01", "commitHash": "abc123"}]}
+    rv = run_semi_automated_remediation(tmp_path, remediation, skip_tools=True)
+    assert rv.reviews[0].filesTouched == []
+    assert not any("git" in str(c) for c in calls)
 
 
 def test_run_serialisable(tmp_path: Path) -> None:

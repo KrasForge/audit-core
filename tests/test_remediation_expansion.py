@@ -319,7 +319,7 @@ contract Vault {
     remediation = {"fixes": [{"findingId": "H-01", "commitHash": "abc"}]}
     monkeypatch.setattr(
         "audit_core.phases.p9_remediation.semi_automated_remediation._fix_diff",
-        lambda repo, commit: _VAULT_DIFF,
+        lambda repo, commit, *, skip_tools=False: _VAULT_DIFF,
     )
     finding = StaticAnalysisFinding(
         detector="lowlevel-call",
