@@ -1232,6 +1232,22 @@ _DISPATCHER_MIN_SIZE = 20
 _DISPATCHER_SCAN_LIMIT = 512
 
 
+def _has_callvalue_guard(bc: bytes, target: int, window: int = 48) -> bool:
+    """Whether a non-payable ``CALLVALUE; ISZERO; …; REVERT`` guard sits at a
+    dispatched function's JUMPDEST target.
+
+    Solidity's non-payable check lives in the function body *after* the dispatch
+    JUMPI (at the branch target), not in the dispatcher, so payability must be
+    read there rather than from a stale in-dispatcher CALLVALUE. (#1037)
+    """
+    if target < 0 or target >= len(bc):
+        return False
+    seg = bc[target:target + window]
+    cv = seg.find(0x34)  # CALLVALUE
+    # An ISZERO shortly after CALLVALUE is the `msg.value == 0` check.
+    return cv != -1 and 0x15 in seg[cv:cv + 6]
+
+
 def _extract_dispatcher_selectors(opcodes: list[int], raw_bc: bytes) -> list[dict]:
     """Walk the ABI dispatcher and extract selectors with their JUMPDEST targets.
 
@@ -1243,9 +1259,10 @@ def _extract_dispatcher_selectors(opcodes: list[int], raw_bc: bytes) -> list[dic
     entries: list[dict] = []
     seen_selectors: set[str] = set()
 
-    # State for tracking callvalue presence in current branch
-    last_callvalue_pc = -1
     last_selector: str | None = None
+    # A PUSH4 is only a dispatcher selector once an EQ compares it — otherwise
+    # ERC-165 interface IDs / magic constants are mis-read as selectors. (#1040)
+    selector_has_eq = False
 
     # Build an approx PC → opcode index map for PUSH-skipped bytes
     # We need the *actual* byte positions to correlate PUSH4 immediates
@@ -1259,22 +1276,17 @@ def _extract_dispatcher_selectors(opcodes: list[int], raw_bc: bytes) -> list[dic
     while byte_pos < len(bc) and byte_pos < _DISPATCHER_SCAN_LIMIT * 4:
         op = bc[byte_pos]
 
-        if op == 0x34:  # CALLVALUE
-            last_callvalue_pc = byte_pos
-
-        if op == 0x80 and byte_pos + 5 < len(bc):
-            # Check for PUSH4 (0x63) which typically carries the selector
-            pass  # handled below
-
         if op == 0x63 and byte_pos + 4 < len(bc):  # PUSH4
             sel_bytes = bc[byte_pos + 1: byte_pos + 5]
             sel_hex = sel_bytes.hex()
             last_selector = sel_hex
+            selector_has_eq = False
 
-        if op in (0x14, 0x10, 0x11) and last_selector:  # EQ / LT / GT after selector
-            pass  # sel is still being matched
+        if op == 0x14 and last_selector:  # EQ — confirms a selector comparison
+            selector_has_eq = True
 
-        if op == 0x57 and last_selector and last_selector not in seen_selectors:
+        if op == 0x57 and last_selector and selector_has_eq \
+                and last_selector not in seen_selectors:
             # JUMPI — branch target
             # The PUSH immediately before JUMPI holds the target JUMPDEST
             # Try to read it from the two bytes before this opcode
@@ -1297,8 +1309,10 @@ def _extract_dispatcher_selectors(opcodes: list[int], raw_bc: bytes) -> list[dic
                             pass
                     break
 
-            # Check payability: no CALLVALUE check in the last 50 bytes
-            payable = last_callvalue_pc < (byte_pos - 50)
+            # Payability: follow the branch target and look for the non-payable
+            # CALLVALUE/ISZERO/REVERT guard there. When the target can't be
+            # resolved, default to non-payable rather than over-reporting. (#1037)
+            payable = target >= 0 and not _has_callvalue_guard(bc, target)
 
             seen_selectors.add(last_selector)
             entries.append({
@@ -1307,6 +1321,7 @@ def _extract_dispatcher_selectors(opcodes: list[int], raw_bc: bytes) -> list[dic
                 "payable": payable,
             })
             last_selector = None
+            selector_has_eq = False
 
         # Advance ptr, skipping PUSH immediates
         if 0x60 <= op <= 0x7f:
@@ -2149,8 +2164,15 @@ def _worst_case_gas_path(
     best_gas: dict[int, int] = {}  # pc → max gas seen
     result = [0]
 
-    def _dfs(pc: int, depth: int, accumulated: int) -> None:
+    def _dfs(pc: int, depth: int, accumulated: int, path: frozenset[int]) -> None:
         if depth > _MAX_PATH_DEPTH or pc >= len(bc) or pc < 0:
+            result[0] = max(result[0], accumulated)
+            return
+        if pc in path:
+            # Back-edge: this PC is already on the current path, i.e. a loop.
+            # Re-traversing re-enters with ever-rising `accumulated` and blows up
+            # exponentially, turning worst-case gas into a depth artifact. Count
+            # the loop body once and stop. (#1041)
             result[0] = max(result[0], accumulated)
             return
         if accumulated <= best_gas.get(pc, -1):
@@ -2170,26 +2192,27 @@ def _worst_case_gas_path(
             push_size = op - 0x5f
 
         next_pc = pc + 1 + push_size
+        new_path = path | {pc}
 
         if op == 0x56:  # JUMP — target from preceding PUSH
             target = prev_push_map.get(pc)
             if target is not None and target in jumpdest_pcs:
-                _dfs(target, depth + 1, new_acc)
+                _dfs(target, depth + 1, new_acc, new_path)
             else:
                 result[0] = max(result[0], new_acc)
             return
 
         if op == 0x57:  # JUMPI — take both branches, keep max
             fall_through = next_pc
-            _dfs(fall_through, depth + 1, new_acc)
+            _dfs(fall_through, depth + 1, new_acc, new_path)
             target = prev_push_map.get(pc)
             if target is not None and target in jumpdest_pcs:
-                _dfs(target, depth + 1, new_acc)
+                _dfs(target, depth + 1, new_acc, new_path)
             return
 
-        _dfs(next_pc, depth + 1, new_acc)
+        _dfs(next_pc, depth + 1, new_acc, new_path)
 
-    _dfs(start_pc, 0, 0)
+    _dfs(start_pc, 0, 0, frozenset())
     return result[0]
 
 
