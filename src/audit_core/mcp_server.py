@@ -2583,9 +2583,15 @@ async def review_prep(
     # framework lives on environment.json / scope.json, not the fingerprint (#1077)
     env = _upstream(o, "p1_fingerprinting", "environment.json")
     scope = _upstream(o, "p0_scoping", "scope.json")
+    # phase3-synthesis feeds the 4A.6 bridge (else synthesisLeads stay empty);
+    # fork-delta reviewOrder + threat-model reviewQueue sequence that plan (#1287)
+    syn = _upstream(o, "p3_automated_triage", "phase3-synthesis.json")
+    fd = _upstream(o, "p1_fingerprinting", "fork-delta.json")
+    tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
     result = run_automated_review_prep(
         r, output_dir=p4, skip_tools=skip_tools, fingerprint=fp,
-        graph_analysis=ga, environment=env, scope=scope,
+        graph_analysis=ga, phase3_synthesis=syn, fork_delta=fd, threat_model=tm,
+        environment=env, scope=scope,
     )
     return await _write_and_return(p4 / "review-prep.json", result.to_dict(), ctx)
 

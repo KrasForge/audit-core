@@ -712,6 +712,85 @@ def test_run_review_prep_no_synthesis_leaves_leads_empty(tmp_path: Path) -> None
     assert result.synthesisLeads == []
 
 
+# ── 4A.6 review-plan sequencing: fork-delta reviewOrder + reviewQueue (#1287) ──
+
+# Priority queue is pre-sorted descending by finalPriority (as Phase 3 emits it),
+# so the stable default order is deposit, swap, route.
+_SYNTHESIS_SEQ = {
+    "reviewPriorityQueue": [
+        {"entryPoint": "Vault.deposit", "finalPriority": 9.0},
+        {"entryPoint": "Pair.swap", "finalPriority": 8.0},
+        {"entryPoint": "Router.route", "finalPriority": 7.0},
+    ],
+}
+
+
+def _lead_order(result) -> list[str]:
+    return [lead["entryPoint"] for lead in result.synthesisLeads]
+
+
+def test_synthesis_leads_default_order_when_no_sequencing_signals(
+    tmp_path: Path,
+) -> None:
+    """Absent fork-delta / reviewQueue, leads keep the Phase-3 finalPriority order."""
+    result = run_automated_review_prep(
+        tmp_path, skip_tools=True, phase3_synthesis=_SYNTHESIS_SEQ,
+    )
+    assert _lead_order(result) == ["Vault.deposit", "Pair.swap", "Router.route"]
+    assert all(lead["forkChanged"] is False for lead in result.synthesisLeads)
+
+
+def test_synthesis_leads_fork_changed_first_by_review_order(tmp_path: Path) -> None:
+    """A lead touching a fork-changed file is pulled to the front per reviewOrder."""
+    fork_delta = {"reviewOrder": ["src/Pair.sol:10-24", "src/Vault.sol:5-9"]}
+    result = run_automated_review_prep(
+        tmp_path, skip_tools=True, phase3_synthesis=_SYNTHESIS_SEQ,
+        fork_delta=fork_delta,
+    )
+    # Pair (reviewOrder rank 0) then Vault (rank 1) lead; the un-forked Router
+    # keeps its trailing default position.
+    assert _lead_order(result) == ["Pair.swap", "Vault.deposit", "Router.route"]
+    by_ep = {lead["entryPoint"]: lead for lead in result.synthesisLeads}
+    assert by_ep["Pair.swap"]["forkChanged"] is True
+    assert by_ep["Vault.deposit"]["forkChanged"] is True
+    assert by_ep["Router.route"]["forkChanged"] is False
+
+
+def test_synthesis_leads_honor_review_queue_order(tmp_path: Path) -> None:
+    """With no fork signal, the threat-model reviewQueue order sequences the plan."""
+    threat_model = {
+        "reviewQueue": [
+            {"entryPoint": "Router.route", "priority": 1},
+            {"entryPoint": "Vault.deposit", "priority": 2},
+            {"entryPoint": "Pair.swap", "priority": 3},
+        ],
+    }
+    result = run_automated_review_prep(
+        tmp_path, skip_tools=True, phase3_synthesis=_SYNTHESIS_SEQ,
+        threat_model=threat_model,
+    )
+    assert _lead_order(result) == ["Router.route", "Vault.deposit", "Pair.swap"]
+
+
+def test_synthesis_leads_fork_beats_review_queue(tmp_path: Path) -> None:
+    """Fork-changed items lead even when the reviewQueue ranks them last."""
+    fork_delta = {"reviewOrder": ["src/Pair.sol:10-24"]}
+    threat_model = {
+        "reviewQueue": [
+            {"entryPoint": "Router.route", "priority": 1},
+            {"entryPoint": "Vault.deposit", "priority": 2},
+            {"entryPoint": "Pair.swap", "priority": 3},
+        ],
+    }
+    result = run_automated_review_prep(
+        tmp_path, skip_tools=True, phase3_synthesis=_SYNTHESIS_SEQ,
+        fork_delta=fork_delta, threat_model=threat_model,
+    )
+    # Pair.swap is fork-changed → front, despite being last in the reviewQueue;
+    # the rest follow reviewQueue order (route before deposit).
+    assert _lead_order(result) == ["Pair.swap", "Router.route", "Vault.deposit"]
+
+
 # ── Soroban / Rust tests ───────────────────────────────────────────────────
 
 from audit_core.phases.p4_manual_review.automated_review_prep import (  # noqa: E402
