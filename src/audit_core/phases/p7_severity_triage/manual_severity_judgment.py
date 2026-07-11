@@ -327,13 +327,41 @@ def resolve_chains(
 
 # ── 7C.4  Platform Overrides ────────────────────────────────────────────
 
+# Deterministic destination-platform label translations (7.3 §3.2 side-by-side
+# rubric map). Only platforms whose tier set differs from the internal
+# Critical/High/Medium/Low/Informational scale remap a label; Cantina, Immunefi
+# and private carry the full scale and translate 1:1, so they are absent here.
+_PLATFORM_LABEL_MAP: dict[str, dict[str, str]] = {
+    # Code4rena / CodeHawks collapse Critical into the single High (3) tier and
+    # have no Low tier — sub-Medium bundles into a QA report.
+    "code4rena": {"critical": "high", "low": "qa", "informational": "qa"},
+    "codehawks": {"critical": "high", "low": "qa", "informational": "qa"},
+    # Sherlock rewards only High/Medium: Critical folds into High and anything
+    # below strict Medium is invalid (non-payable).
+    "sherlock": {
+        "critical": "high", "low": "invalid", "informational": "invalid",
+    },
+}
+
 
 def apply_platform_overrides(
     triaged: list[TriagedFinding],
     severity_prep: dict,
     scope: dict,
 ) -> None:
-    """Apply platform-specific severity adjustments. Mutates in-place."""
+    """7C.4 — Translate each finding's internal grade into the destination
+    platform's rubric and **apply** it. Mutates ``severity`` in-place.
+
+    Per doc 7.3 the reported ``severity`` is the *platform's* label; the
+    auditor's internal grade is preserved in ``platformNotes`` for traceability.
+    Platforms whose tier set differs from the internal scale remap the label
+    (Code4rena/CodeHawks have no Critical — top tier is High (3) — and no Low
+    tier; Sherlock rewards only High/Medium, so sub-Medium is invalid). The
+    translation is applied to the *current* (post-calibration, post-chain) grade,
+    so it never clobbers an upstream refinement — it only clamps the grade to a
+    label the target platform actually issues. On an unresolved scope-vs-rubric
+    platform conflict the difference is recorded but no override is applied.
+    """
     # 7A stored the rubric platform in canonical (aliased) form, so resolve the
     # scope platform through the same map before comparing — otherwise "c4" /
     # "cantina" always look like they "differ" from their own rubric.
@@ -356,28 +384,42 @@ def apply_platform_overrides(
     for tf in triaged:
         prep = prep_map.get(tf.id, {})
         rubric = prep.get("platformRubric") or {}
-        platform = rubric.get("platform", "")
+        platform_raw = rubric.get("platform", "")
+        platform = _PLATFORM_ALIASES.get(
+            platform_raw.lower(), platform_raw.lower(),
+        )
         rubric_notes = rubric.get("rubricNotes", "")
 
-        # Cross-check rubric platform against scope platform
-        if scope_platform and platform and platform.lower() != scope_platform:
-            tf.platformNotes = (
+        notes: list[str] = []
+        mismatch = bool(
+            scope_platform and platform and platform != scope_platform
+        )
+        if mismatch:
+            # Conflicting platform signals — record for the auditor, don't apply.
+            notes.append(
                 f"scope platform ({scope_platform}) differs from "
-                f"rubric platform ({platform})"
+                f"rubric platform ({platform_raw})"
             )
-        elif platform:
-            tf.platformNotes = rubric_notes or f"Platform: {platform}"
+        elif platform_raw:
+            notes.append(rubric_notes or f"Platform: {platform_raw}")
 
-        rubric_sev = _norm_sev(rubric.get("suggestedSeverity", ""))
-        if rubric_sev and rubric_sev != _norm_sev(tf.severity):
-            # Record but don't auto-override — auditor should review
-            tf.platformNotes = (
-                (tf.platformNotes + "; " if tf.platformNotes else "")
-                + f"rubric suggests {rubric_sev} (current: {_norm_sev(tf.severity)})"
-            )
-            overridden += 1
+        # Apply the destination-platform label translation to the current grade.
+        # Prefer the rubric's own platform, falling back to the scope platform
+        # when 7A did not resolve one. Skip on an unresolved platform mismatch.
+        eff_platform = platform or scope_platform
+        cur = _norm_sev(tf.severity)
+        if not mismatch and cur:
+            mapped = _PLATFORM_LABEL_MAP.get(eff_platform, {}).get(cur)
+            if mapped and mapped != cur:
+                notes.append(
+                    f"{eff_platform} rubric: internal grade {cur} → {mapped}"
+                )
+                tf.severity = mapped
+                overridden += 1
 
-    _log(f"platform overrides: {overridden} findings with rubric differences")
+        tf.platformNotes = "; ".join(n for n in notes if n)
+
+    _log(f"platform overrides: {overridden} findings re-graded to platform label")
 
 
 # ── 7C.5  Edge-Case Re-Grading ──────────────────────────────────────────

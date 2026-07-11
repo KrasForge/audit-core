@@ -585,14 +585,43 @@ class TestApplyPlatformOverrides:
         apply_platform_overrides(triaged, SAMPLE_SEVERITY_PREP, SAMPLE_SCOPE)
         assert "code4rena" in triaged[0].platformNotes.lower() or "Permissionless" in triaged[0].platformNotes
 
-    def test_rubric_difference_noted(self):
-        """H-02: severity=Medium (from calibration), rubric suggests Medium → no difference."""
-        triaged = [
-            TriagedFinding(id="H-01", severity="Critical"),
-            TriagedFinding(id="H-02", severity="High"),  # different from rubric Medium
-        ]
+    def test_override_applies_and_changes_severity(self):
+        """#1189 — a platform override APPLIES: a Critical finding on Code4rena
+        (which has no Critical tier) is re-graded to High, and the internal
+        grade is preserved in platformNotes for traceability (doc 7.3)."""
+        triaged = [TriagedFinding(id="H-01", severity="Critical")]
         apply_platform_overrides(triaged, SAMPLE_SEVERITY_PREP, SAMPLE_SCOPE)
-        assert "rubric suggests medium" in triaged[1].platformNotes
+        # Effective severity changed (not merely annotated).
+        assert triaged[0].severity == "high"
+        # Internal grade recorded in the note.
+        assert "critical" in triaged[0].platformNotes.lower()
+
+    def test_override_does_not_touch_valid_label(self):
+        """A grade the platform *does* issue is left unchanged: High is a valid
+        Code4rena label, so severity stays High (7C.1 already lowercased it)."""
+        triaged = [TriagedFinding(id="H-02", severity="high")]
+        apply_platform_overrides(triaged, SAMPLE_SEVERITY_PREP, SAMPLE_SCOPE)
+        assert triaged[0].severity == "high"
+
+    def test_sherlock_sub_medium_becomes_invalid(self):
+        """Sherlock rewards only High/Medium — a Low finding is re-graded to
+        'invalid' (non-payable), applied to the effective severity."""
+        triaged = [TriagedFinding(id="H-01", severity="Low")]
+        prep = {"findings": [{"findingId": "H-01", "platformRubric": {
+            "platform": "sherlock", "suggestedSeverity": "invalid",
+            "rubricNotes": "Sherlock strict Medium"}}]}
+        apply_platform_overrides(triaged, prep, {"platform": "sherlock"})
+        assert triaged[0].severity == "invalid"
+
+    def test_mismatch_records_but_does_not_apply(self):
+        """On a scope-vs-rubric platform conflict the difference is recorded and
+        no override is applied (auditor resolves)."""
+        triaged = [TriagedFinding(id="H-01", severity="Critical")]
+        apply_platform_overrides(
+            triaged, SAMPLE_SEVERITY_PREP, {"platform": "sherlock"},
+        )
+        assert "differs" in triaged[0].platformNotes
+        assert triaged[0].severity == "Critical"  # untouched on conflict
 
     def test_no_difference_no_rubric_note(self):
         triaged = [TriagedFinding(id="H-01", severity="Critical")]
@@ -625,6 +654,32 @@ class TestApplyPlatformOverrides:
 
     def test_empty_list(self):
         apply_platform_overrides([], SAMPLE_SEVERITY_PREP, SAMPLE_SCOPE)  # should not crash
+
+
+class TestCantinaPlatformMath:
+    """#1189 — the Cantina Likelihood × Impact grid (7.3.4) produces the
+    doc-specified bucket for a representative input (implemented in 7A, consumed
+    by the platform rubric that 7C applies)."""
+
+    def test_representative_grid_cells(self):
+        from audit_core.phases.p7_severity_triage.automated_severity_prep import (
+            apply_platform_rubric,
+        )
+
+        def grade(sev, access, scope, conf, impact="theft"):
+            label, _ = apply_platform_rubric(
+                sev, access, scope, conf, True, impact, "cantina",
+            )
+            return label
+
+        # High impact × High likelihood → Critical (permissionless drain).
+        assert grade("Critical", "permissionless", "protocol-wide", "high") == "Critical"
+        # High impact × Low likelihood (trusted actor) → Medium.
+        assert grade("High", "privileged", "protocol-wide", "high",
+                     impact="permanent-freeze") == "Medium"
+        # Low impact × Low likelihood → Informational.
+        assert grade("Low", "privileged", "single-user", "high",
+                     impact="misconfiguration") == "Informational"
 
 
 # ── 7C.5  apply_edge_case_adjustments ───────────────────────────────────
@@ -748,7 +803,10 @@ class TestRunManualSeverityJudgment:
         assert isinstance(result, TriagedFindings)
         assert len(result.findings) == 3
 
-    def test_h01_severity_critical(self, tmp_path: Path):
+    def test_h01_code4rena_caps_critical_at_high(self, tmp_path: Path):
+        """#1189 — the engagement platform is Code4rena, which has no Critical
+        tier, so 7C.4 applies the platform rubric and H-01's internal Critical
+        grade is reported as High (the internal grade is kept in platformNotes)."""
         result = run_manual_severity_judgment(
             tmp_path,
             SAMPLE_SEVERITY_PREP,
@@ -759,7 +817,8 @@ class TestRunManualSeverityJudgment:
         )
         h01 = result.findings[0]
         assert h01.id == "H-01"
-        assert h01.severity == "critical"
+        assert h01.severity == "high"
+        assert "critical" in h01.platformNotes.lower()
 
     def test_h02_design_issue(self, tmp_path: Path):
         result = run_manual_severity_judgment(
