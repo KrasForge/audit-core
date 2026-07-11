@@ -271,7 +271,10 @@ def _extract_transitions(
             var_name = m.group(1)
             type_name = m.group(2)
             member = m.group(3)
-            if var_name not in var_names and type_name not in enum_names:
+            # Only an actual state variable's assignment is a transition. A
+            # local like `Status s = Status.Active;` matches the enum type but
+            # is not a state var, and must not become a phantom transition. (#986)
+            if var_name not in var_names:
                 continue
 
             # Find enclosing function
@@ -334,6 +337,10 @@ def _extract_guards(
             (_RE_STATE_GUARD_NEG, "require-neg"),
             (_RE_IF_STATE_CHECK, "if-check"),
         ]:
+            # A negative guard (require(state != X)) excludes X — it does not
+            # assert the current state IS X, so its member must not be used as
+            # a from-state. (#984)
+            negated = guard_type == "require-neg"
             for m in pattern.finditer(text):
                 var_name = m.group(1)
                 if var_name not in var_names:
@@ -348,6 +355,7 @@ def _extract_guards(
                 guards.append({
                     "varName": var_name,
                     "fromState": member,
+                    "negated": negated,
                     "function": func_name,
                     "type": guard_type,
                     "file": rel,
@@ -416,7 +424,7 @@ def _assemble_machines(
         enum_transitions.setdefault(t["enumName"], []).append(t)
 
     machines: list[StateMachine] = []
-    seen: set[str] = set()
+    seen: set[tuple[str, str]] = set()
 
     # Build modifier usage index: scan raw transitions for modifier names in headers
     # We need raw file data for this, so we'll do a lightweight cross-ref here.
@@ -424,16 +432,28 @@ def _assemble_machines(
 
     for sv in state_vars:
         enum_name = sv["enumName"]
-        if enum_name in seen:
+        contract = sv.get("contract", "")
+        # Key machines on (contract, enum): a shared enum (e.g. `enum Phase`)
+        # used by two contracts must not collapse into a single machine. (#985)
+        key = (contract, enum_name)
+        if key in seen:
             continue
-        seen.add(enum_name)
+        seen.add(key)
 
         e_info = enum_index.get(enum_name)
         if not e_info:
             continue
 
         members = e_info["members"]
-        raw_trans = enum_transitions.get(enum_name, [])
+        # Scope transitions to THIS contract's state variable (the assigned var
+        # and its file), so two contracts sharing an enum don't merge their
+        # transitions into one machine. (#985)
+        sv_file = sv.get("file", "")
+        raw_trans = [
+            t for t in enum_transitions.get(enum_name, [])
+            if t.get("varName") == sv["varName"]
+            and (not sv_file or t.get("file") == sv_file)
+        ]
 
         built_transitions: list[StateMachineTransition] = []
         for t in raw_trans:
@@ -442,8 +462,13 @@ def _assemble_machines(
             from_state = ""
             guard_str = ""
             for g in func_g:
-                from_state = g["fromState"]
-                guard_str = f'{g["type"]}({g["varName"]} == {from_state})'
+                if g.get("negated"):
+                    # Negative guard: record the != sense and leave fromState
+                    # unset (it excludes a state, not asserts one). (#984)
+                    guard_str = f'{g["type"]}({g["varName"]} != {g["fromState"]})'
+                else:
+                    from_state = g["fromState"]
+                    guard_str = f'{g["type"]}({g["varName"]} == {from_state})'
                 break
 
             # Check modifier guard — look for any known modifier name in the
