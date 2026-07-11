@@ -4136,6 +4136,9 @@ def _cmd_disclosure(args: argparse.Namespace) -> None:
     from audit_core.phases.p8_reporting.disclosure_embargo import (
         run_disclosure_embargo,
     )
+    from audit_core.phases.p8_reporting.disclosure_policy import (
+        load_disclosure_policy,
+    )
 
     repo: Path = args.repo.resolve()
     output_dir = (
@@ -4153,6 +4156,11 @@ def _cmd_disclosure(args: argparse.Namespace) -> None:
         args.engagement_terms, p0_dir / "engagement-terms.json",
         None, "engagement-terms.json",
     )
+    # Configurable disclosure policy (#1294): discover disclosure-policy.{json,
+    # toml} at the repo root (or an explicit --disclosure-policy path); --platform
+    # is a CLI override. Falls back to built-in defaults when absent.
+    overrides = {"platform": args.platform} if args.platform else None
+    policy = load_disclosure_policy(repo, args.disclosure_policy, overrides)
     result = run_disclosure_embargo(
         triaged or None,
         terms or None,
@@ -4160,6 +4168,7 @@ def _cmd_disclosure(args: argparse.Namespace) -> None:
         today=args.today or "",
         vendor_ack_days=args.vendor_ack_days,
         fix_days=args.fix_days,
+        policy=policy,
     )
 
     out_path = p8_dir / "disclosure.json"
@@ -7287,6 +7296,14 @@ def main() -> None:
     p_disc.add_argument("repo", type=Path, help="Path to the target repository")
     p_disc.add_argument("--triaged-findings", type=Path, default=None, dest="triaged_findings")
     p_disc.add_argument("--engagement-terms", type=Path, default=None, dest="engagement_terms")
+    p_disc.add_argument(
+        "--disclosure-policy", type=Path, default=None, dest="disclosure_policy",
+        help="Path to a disclosure-policy.{json,toml} (default: <repo>/disclosure-policy.*)",
+    )
+    p_disc.add_argument(
+        "--platform", type=str, default=None,
+        help="Platform preset: immunefi | sherlock | code4rena | cantina",
+    )
     p_disc.add_argument(
         "--report-date", type=str, default=None, dest="report_date",
         help="ISO date the report is delivered (day 0); enables absolute dates",

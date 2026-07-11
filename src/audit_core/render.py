@@ -2175,8 +2175,17 @@ def _render_disclosure(d: dict) -> str:
     )
     if d.get("gateRationale"):
         parts.append(f"_{d['gateRationale']}_")
+    mode = d.get("disclosureMode")
+    plat = d.get("platform")
+    if mode or plat:
+        label = f"**Disclosure mode:** {mode or '—'}"
+        if plat:
+            label += f" | **Platform:** {plat}"
+        parts.append(label)
     if d.get("parties"):
         parts.append(f"**Parties:** {', '.join(d['parties'])}")
+    if d.get("escalation"):
+        parts.append(f"**Escalation:** {' → '.join(d['escalation'])}")
     sh = d.get("safeHarbor") or {}
     if sh.get("exists") or sh.get("reference"):
         scope = "scope matches" if sh.get("scopeMatchesEngagement") else "scope unconfirmed"
