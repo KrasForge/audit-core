@@ -7,9 +7,22 @@ from audit_core.phases.p10_monitoring.automated_monitoring import (
     run_automated_monitoring,
 )
 from audit_core.phases.p10_monitoring.semi_automated_monitoring import (
+    _monitor_expression,
     reaudit_workflow_yaml,
     run_semi_automated_monitoring,
 )
+
+
+def test_monitor_expression_from_trigger():
+    # #1249: the watcher comment comes from the monitor's own trigger, not a
+    # positionally-paired invariant list (which mis-aligns past the first 5).
+    assert _monitor_expression(
+        {"trigger": "invariant broken on-chain: totalAssets == sum(bal)"}
+    ) == "totalAssets == sum(bal)"
+    # A remediation-rec invariant monitor keeps its trigger text verbatim.
+    assert _monitor_expression(
+        {"trigger": "reserve ratio stays >= 100%"}
+    ) == "reserve ratio stays >= 100%"
 
 
 def _plan(tmp_path):

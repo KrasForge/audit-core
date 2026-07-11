@@ -103,12 +103,15 @@ def _derive_monitors(
             severity="high",
         )
 
-    # Invariant monitors from the extracted invariants (cap to keep it actionable).
-    inv_entries: list = []
-    for bucket in ("accounting", "authorization", "lifecycle", "economic"):
-        inv_entries.extend(invariants.get(bucket, []) or [])
-    for inv in inv_entries[:5]:
-        desc = inv.get("description", "") if isinstance(inv, dict) else str(inv)
+    # Invariant monitors — only for invariants that are monitorable on-chain
+    # (skip off-chain/documentary ones), capped to keep it actionable. Mirrors
+    # build_invariant_coverage so the two never disagree.
+    monitorable_invs = [
+        inv for (_bucket, inv) in _iter_invariant_entries(invariants)
+        if not _is_unmonitorable_offchain(_invariant_text(inv))
+    ]
+    for inv in monitorable_invs[:5]:
+        desc = _invariant_text(inv)
         _add(
             type="invariant",
             tool="custom-watcher",
@@ -135,9 +138,13 @@ def _derive_monitors(
 
 # ── 10.5  invariant → monitor coverage matrix ──────────────────────────
 
+# Off-chain concerns that genuinely can't be watched on-chain. The over-broad
+# tokens "process" / "audit" / "docs" were dropped — they occur inside on-chain
+# invariant text ("deposits processed in order", "audited reserve must cover
+# liabilities"), misclassifying real on-chain invariants as unmonitorable.
 _OFFCHAIN_KEYWORDS = (
-    "documentation", "docs", "social", "governance vote", "legal", "audit",
-    "off-chain", "offchain", "process", "communication", "disclosed",
+    "documentation", "social", "governance vote", "legal",
+    "off-chain", "offchain", "communication", "disclosed",
 )
 _ONCHAIN_TOKENS = (
     "==", "!=", "<=", ">=", "<", ">", "balance", "total", "supply", "sum",
@@ -149,10 +156,23 @@ _ONCHAIN_TOKENS = (
 _FUNC_TOKEN_RE = re.compile(r"\w+\s*\(")
 
 
+def _kw_boundary_re(kw: str) -> re.Pattern[str]:
+    """Word-boundary matcher so a keyword doesn't match inside another word."""
+    body = re.escape(kw)
+    prefix = r"(?<![\w-])" if kw[:1].isalnum() else ""
+    suffix = r"(?![\w-])" if kw[-1:].isalnum() else ""
+    return re.compile(prefix + body + suffix, re.IGNORECASE)
+
+
+_OFFCHAIN_RES: tuple[re.Pattern[str], ...] = tuple(
+    _kw_boundary_re(k) for k in _OFFCHAIN_KEYWORDS
+)
+
+
 def _is_unmonitorable_offchain(text: str) -> bool:
     """Conservative heuristic: default to monitorable, flag only clear off-chain."""
     low = text.lower()
-    if any(k in low for k in _OFFCHAIN_KEYWORDS):
+    if any(rx.search(low) for rx in _OFFCHAIN_RES):
         return True
     if any(tok in low for tok in _ONCHAIN_TOKENS):
         return False
@@ -162,35 +182,51 @@ def _is_unmonitorable_offchain(text: str) -> bool:
     return False
 
 
-def build_invariant_coverage(invariants: dict, monitors: list) -> InvariantCoverageMatrix:
-    """10.5 — map each extracted invariant to its live monitor (or lack thereof)."""
-    inv_entries: list[tuple[str, object]] = []
+def _iter_invariant_entries(invariants: dict) -> list[tuple[str, object]]:
+    """(bucket, invariant) across the four buckets, in order."""
+    entries: list[tuple[str, object]] = []
     for bucket in ("accounting", "authorization", "lifecycle", "economic"):
         for inv in (invariants.get(bucket, []) or []):
-            inv_entries.append((bucket, inv))
+            entries.append((bucket, inv))
+    return entries
 
+
+def _invariant_text(inv: object) -> str:
+    """Invariant description. InvariantEntry has no expression/property field."""
+    if isinstance(inv, dict):
+        return inv.get("description", "") or ""
+    return str(inv)
+
+
+def build_invariant_coverage(invariants: dict, monitors: list) -> InvariantCoverageMatrix:
+    """10.5 — map each extracted invariant to its live monitor (or lack thereof)."""
+    inv_entries = _iter_invariant_entries(invariants)
     inv_monitors = [m for m in (monitors or []) if _attr(m, "type") == "invariant"]
-    n_from_inv = min(5, len(inv_entries), len(inv_monitors))
+
+    # Positions of the invariants that receive an on-chain monitor, mirroring
+    # _derive_monitors (monitorable-only, capped at 5). Pairing by these
+    # positions keeps monitorId assignment correct even when some invariants
+    # are unmonitorable-offchain (which _derive_monitors skips).
+    monitorable_positions = [
+        idx for idx, (_b, inv) in enumerate(inv_entries)
+        if not _is_unmonitorable_offchain(_invariant_text(inv))
+    ][:5]
+    pos_to_monitor = dict(zip(monitorable_positions, inv_monitors, strict=False))
 
     entries: list[InvariantCoverage] = []
     for idx, (bucket, inv) in enumerate(inv_entries):
-        if isinstance(inv, dict):
-            desc = inv.get("description") or inv.get("expression") or inv.get("property", "")
-            expr = inv.get("expression", "")
-            inv_id = inv.get("id") or f"INV-{idx + 1}"
-        else:
-            desc = str(inv)
-            expr = ""
-            inv_id = f"INV-{idx + 1}"
-        text = f"{desc} {expr}".strip()
+        desc = _invariant_text(inv)
+        inv_id = f"INV-{idx + 1}"
+        if isinstance(inv, dict) and inv.get("id"):
+            inv_id = str(inv["id"])
 
         cov = InvariantCoverage(invariantId=inv_id, description=desc, bucket=bucket)
-        if _is_unmonitorable_offchain(text):
+        if _is_unmonitorable_offchain(desc):
             cov.status = "unmonitorable-offchain"
             cov.reason = "no on-chain-evaluable signal (off-chain / documentary concern)"
-        elif idx < n_from_inv:
+        elif idx in pos_to_monitor:
             cov.status = "monitored"
-            cov.monitorId = _attr(inv_monitors[idx], "id")
+            cov.monitorId = _attr(pos_to_monitor[idx], "id")
         else:
             cov.status = "unmonitored"
             cov.reason = "no monitor derived (coverage cap reached)"
@@ -411,11 +447,14 @@ def _derive_watched_contracts(scope: dict, fingerprint: dict) -> list[str]:
 
 
 def _default_diff_triggers() -> list[DiffTrigger]:
+    # Actions follow doc 10.3.2's change-class → action table: an upgrade-model
+    # change and a dependency bump both re-scope (they re-enter Phase 1), not a
+    # lighter diff-aware audit.
     return [
-        DiffTrigger(trigger="upgrade", action="diff-aware-audit", reAuditPhase="1"),
+        DiffTrigger(trigger="upgrade", action="re-scope", reAuditPhase="1"),
         DiffTrigger(trigger="new-deployment", action="re-scope", reAuditPhase="0"),
         DiffTrigger(trigger="param-change", action="re-scope", reAuditPhase="2"),
-        DiffTrigger(trigger="dependency-bump", action="diff-aware-audit", reAuditPhase="1"),
+        DiffTrigger(trigger="dependency-bump", action="re-scope", reAuditPhase="1"),
     ]
 
 

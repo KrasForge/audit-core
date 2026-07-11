@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from audit_core.models import Monitor, PayoutTiers
 from audit_core.phases.p10_monitoring.automated_monitoring import (
+    _default_diff_triggers,
+    _derive_monitors,
+    _is_unmonitorable_offchain,
     build_escalation_tree,
     build_invariant_coverage,
     derive_payout_tiers,
@@ -45,6 +48,46 @@ def test_coverage_buckets_and_counts():
     # Monitored count matches derived invariant monitors covering on-chain entries.
     assert cov.monitored == 2
     assert cov.monitored + cov.unmonitored + cov.unmonitorableOffchain == cov.total
+
+
+def test_onchain_invariant_with_process_or_audit_word_is_monitorable():
+    # #1240: "process"/"audit"/"docs" occur in real on-chain invariant text and
+    # must not misclassify it as unmonitorable-offchain.
+    assert _is_unmonitorable_offchain("deposits processed in order") is False
+    assert _is_unmonitorable_offchain(
+        "audited reserve must cover liabilities") is False
+    # A genuine off-chain concern still classifies as unmonitorable.
+    assert _is_unmonitorable_offchain(
+        "governance vote must be disclosed in documentation") is True
+
+
+def test_derive_monitors_skips_unmonitorable_invariants():
+    # #1247: no on-chain watcher is emitted for an unmonitorable-offchain
+    # invariant, and coverage stays consistent with the emitted monitors.
+    invariants = {
+        "accounting": [{"id": "INV-1", "description": "totalAssets == sum(bal)"}],
+        "authorization": [
+            {"id": "INV-2",
+             "description": "governance vote disclosed in documentation"},
+        ],
+    }
+    monitors = _derive_monitors({}, {}, invariants, {})
+    inv_mons = [m for m in monitors if m.type == "invariant"]
+    assert len(inv_mons) == 1  # only the monitorable one
+    assert "totalAssets" in inv_mons[0].trigger
+
+    cov = build_invariant_coverage(invariants, monitors)
+    by_id = {e.invariantId: e for e in cov.entries}
+    assert by_id["INV-1"].status == "monitored"
+    assert by_id["INV-1"].monitorId == inv_mons[0].id
+    assert by_id["INV-2"].status == "unmonitorable-offchain"
+
+
+def test_default_diff_triggers_rescope_on_upgrade_and_dependency():
+    # #1248: doc 10.3.2 maps upgrade-model change and dependency bump to re-scope.
+    by_trigger = {t.trigger: t for t in _default_diff_triggers()}
+    assert by_trigger["upgrade"].action == "re-scope"
+    assert by_trigger["dependency-bump"].action == "re-scope"
 
 
 def test_coverage_unmonitored_when_cap_exceeds_monitors():
