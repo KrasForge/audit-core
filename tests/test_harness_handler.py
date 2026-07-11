@@ -45,7 +45,12 @@ def test_handler_fuzzes_address_param_over_actor_set():
     # precondition revert isn't a spurious invariant violation under
     # fail_on_revert=true. (#1144, #1143)
     assert "uint256 p1Seed" in h
-    assert "try target.deposit(p0, actors[p1Seed % actors.length]) {} catch {}" in h
+    # the deposit is a value-flow entry point, so it also bumps its ghost
+    # accumulator inside the success block. (#1142)
+    assert (
+        "try target.deposit(p0, actors[p1Seed % actors.length]) "
+        "{ ghost_sumDeposits += p0; } catch {}" in h
+    )
     # no longer pinned to the pranked caller
     assert "target.deposit(p0, actor)" not in h
 

@@ -28,6 +28,18 @@ _MAX_UINT_BOUND = "1e24"
 # setUp (who gets funded), so the two stay in sync.
 _ACTORS = ("0xA11CE", "0xB0B", "0xCAFE")
 
+# Ghost accumulators — protocol-untracked running totals the handler maintains so
+# conservation invariants have something to compare against (doc 5.3 §3.2),
+# mirroring the sibling scaffold's ghost_sumDeposits / ghost_sumWithdrawals.
+# A value-flow handler is classified by a case-insensitive substring of its
+# entry-point name: the ERC4626 quartet (deposit / mint in, withdraw / redeem
+# out), a lending supply, and the staking pair. The outflow pattern is matched
+# first because "unstake" contains "stake" (an inflow keyword). (#1142)
+_GHOST_DEPOSITS = "ghost_sumDeposits"
+_GHOST_WITHDRAWALS = "ghost_sumWithdrawals"
+_INFLOW_RE = re.compile(r"deposit|mint|stake|supply", re.IGNORECASE)
+_OUTFLOW_RE = re.compile(r"withdraw|redeem|unstake|burn", re.IGNORECASE)
+
 
 @dataclass(frozen=True)
 class EntryPoint:
@@ -89,6 +101,36 @@ def _needs_zeroinit_local(t: str) -> bool:
     return not (t in ("string", "bytes") or t.endswith("[]"))
 
 
+def _amount_arg(ep: EntryPoint) -> str | None:
+    """The handler's first bounded-uint input — the amount to accumulate.
+
+    A value-flow entry point with no fuzzed uint (e.g. a payable ``deposit()``
+    that reads only ``msg.value``) has no quantity to track, so it is skipped.
+    Indices align with :func:`_handler_function`, which names the same fuzzable
+    uint ``p{i}`` and bounds it.
+    """
+    for i, t in enumerate(ep.param_types):
+        if _is_fuzzable_uint(t):
+            return f"p{i}"
+    return None
+
+
+def _ghost_update(ep: EntryPoint) -> str:
+    """A ghost-accumulator update for a value-flow handler, else ``""``.
+
+    Outflow is tested before inflow: ``unstake`` contains ``stake`` (an inflow
+    keyword), so an inflow-first check would misclassify a withdrawal.
+    """
+    amount = _amount_arg(ep)
+    if amount is None:
+        return ""
+    if _OUTFLOW_RE.search(ep.name):
+        return f"{_GHOST_WITHDRAWALS} += {amount};"
+    if _INFLOW_RE.search(ep.name):
+        return f"{_GHOST_DEPOSITS} += {amount};"
+    return ""
+
+
 def _handler_function(ep: EntryPoint) -> list[str]:
     ref = set(ep.ref_params)
     sig = ["uint256 actorSeed"]
@@ -126,7 +168,13 @@ def _handler_function(ep: EntryPoint) -> list[str]:
     # config a precondition revert (onlyOwner hit by a pranked actor,
     # withdraw > balance, …) would otherwise be ingested as a spurious
     # high-severity invariant violation. Mirrors the Halmos harness. (#1143)
-    body.append(f"try target.{ep.name}({', '.join(args)}) {{}} catch {{}}")
+    # A value-flow handler bumps its ghost accumulator inside the success block,
+    # so only committed deposits/withdrawals count toward the running total the
+    # conservation invariants compare against. doc 5.3 §3.2 (#1142)
+    ghost = _ghost_update(ep)
+    success = f" {ghost} " if ghost else ""
+    body.append(
+        f"try target.{ep.name}({', '.join(args)}) {{{success}}} catch {{}}")
 
     lines = [f"    function h_{ep.name}({', '.join(sig)}) public {{"]
     lines += [f"        {b}" for b in body]
@@ -141,7 +189,9 @@ def generate_handler(
 
     Each handler function selects a pranked actor, bounds its uint inputs, and
     calls the target. View and pure entry points are skipped (they cannot break
-    an invariant).
+    an invariant). Value-flow handlers (the deposit / withdraw families) bump a
+    public ghost accumulator on success, so conservation invariants have a
+    protocol-untracked running total to reference (doc 5.3 §3.2).
     """
     state_changing = [
         ep for ep in entry_points if ep.mutability not in ("view", "pure")
@@ -156,6 +206,13 @@ def generate_handler(
         "contract Handler is Test {",
         f"    {target_contract} internal target;",
         "    address[] internal actors;",
+        "",
+        "    // Ghost accumulators: protocol-untracked running totals for the",
+        "    // conservation invariants to compare against (doc 5.3 §3.2). Public",
+        "    // so the suite can read them; each is bumped inside the success",
+        "    // block of the matching value-flow handler.",
+        f"    uint256 public {_GHOST_DEPOSITS};",
+        f"    uint256 public {_GHOST_WITHDRAWALS};",
         "",
         f"    constructor({target_contract} _target) {{",
         "        target = _target;",
