@@ -20,6 +20,13 @@ _STATE_ARRAY_RE = re.compile(
     r"\b(?:address|uint\d*|int\d*|bool|bytes\d*|string|[A-Z]\w*)"
     r"\s*\[\s*\]\s*(?:public|private|internal)?\s*(\w+)\s*;")
 _LENGTH_REF_RE = re.compile(r"(\w+)\s*\.\s*length\b")
+# A local caching a state array's length: `len = arr.length`. The common
+# `uint len = arr.length; for(; i < len;)` style hides the array from the loop
+# header, so track these locals and treat a loop bounded by one as unbounded.
+# (#1065)
+_LEN_CACHE_RE = re.compile(r"\b(\w+)\s*=\s*(\w+)\s*\.\s*length\b")
+_FUNC_RE = re.compile(r"\bfunction\s+\w+\s*\(")
+_WORD_RE = re.compile(r"\b\w+\b")
 # External value movement / low-level call inside a loop body.
 _CALL_RE = re.compile(
     r"\.\s*(?:transfer|transferFrom|send|call|safeTransfer|safeTransferFrom)\s*"
@@ -83,22 +90,60 @@ def _loops(text: str) -> list[tuple[str, str, int, int, int]]:
     return out
 
 
+def _func_bodies(text: str) -> list[tuple[int, int]]:
+    """(brace_start, brace_end) char offsets of every function body."""
+    spans: list[tuple[int, int]] = []
+    for m in _FUNC_RE.finditer(text):
+        brace = text.find("{", m.end())
+        semi = text.find(";", m.end())
+        if brace == -1 or (semi != -1 and semi < brace):
+            continue
+        spans.append((brace, _match_block(text, brace, "{", "}")))
+    return spans
+
+
+def _enclosing(spans: list[tuple[int, int]], pos: int) -> tuple[int, int] | None:
+    """The innermost function span containing *pos*, or None."""
+    best: tuple[int, int] | None = None
+    for a, b in spans:
+        if a <= pos <= b and (best is None or a > best[0]):
+            best = (a, b)
+    return best
+
+
 def find_dos_issues(sources: list[tuple[str, str]]) -> list[DosIssue]:
     """Flag unbounded state-array loops and external calls inside loops."""
     issues: list[DosIssue] = []
     for path, text in sources:
         state_arrays = set(_STATE_ARRAY_RE.findall(text))
         loops = _loops(text)
+        fspans = _func_bodies(text)
+        # locals that cache a *state* array's length: (position, local, array).
+        len_caches = [(m.start(), m.group(1), m.group(2))
+                      for m in _LEN_CACHE_RE.finditer(text)
+                      if m.group(2) in state_arrays]
 
-        for _kw, header, _bs, _be, line in loops:
+        for _kw, header, bs, _be, line in loops:
+            snippet, arr = "", ""
             for name in _LENGTH_REF_RE.findall(header):
                 if name in state_arrays:
-                    issues.append(DosIssue(
-                        "unbounded-loop", path, line, f"{name}.length",
-                        f"loop bound by state array {name}.length; any caller that "
-                        "grows the array raises iteration cost until the flow runs "
-                        "out of gas"))
+                    snippet, arr = f"{name}.length", name
                     break
+            if not arr:
+                # The loop is bounded by a local that cached a state array's
+                # length earlier in the same function. (#1065)
+                span = _enclosing(fspans, bs)
+                words = {w.group(0) for w in _WORD_RE.finditer(header)}
+                for pos, local, array in len_caches:
+                    if local in words and span and span[0] <= pos < bs:
+                        snippet, arr = f"{local} (cached {array}.length)", array
+                        break
+            if arr:
+                issues.append(DosIssue(
+                    "unbounded-loop", path, line, snippet,
+                    f"loop bound by state array {arr}.length; any caller that "
+                    "grows the array raises iteration cost until the flow runs "
+                    "out of gas"))
 
         # A call is reported once per call-site even when several loops nest
         # around it: check each call position against every loop body span.
