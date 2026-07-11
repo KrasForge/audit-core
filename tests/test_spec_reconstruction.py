@@ -219,6 +219,33 @@ class TestExtractInvariants:
         result = _extract_invariants({}, {}, {}, tm)
         assert len(result.lifecycle) >= 1
 
+    def test_state_machine_invariants_from_attack_surface_lifecycle(self):
+        # #975: lifecycle states come from the attack_surface param, NOT the
+        # threat_model. Passing them ONLY via attack_surface must still emit the
+        # lc-sm-* invariants (guards against reading the wrong param again).
+        attack_surface = {"lifecycle": [
+            {"state": "Active",
+             "entryFunctions": ["deposit"],
+             "exitFunctions": ["withdraw"]},
+        ]}
+        result = _extract_invariants(
+            {}, {}, {}, {}, attack_surface=attack_surface
+        )
+        sm_inv = [i for i in result.lifecycle if i.id == "lc-sm-active"]
+        assert sm_inv, "state-machine invariant not derived from attack_surface"
+        assert "deposit" in sm_inv[0].description
+        assert "withdraw" in sm_inv[0].description
+
+    def test_terminal_state_invariant_from_attack_surface(self):
+        # #975: a state with no exitFunctions is terminal → lc-terminal-*.
+        attack_surface = {"lifecycle": [
+            {"state": "Closed", "entryFunctions": ["close"], "exitFunctions": []},
+        ]}
+        result = _extract_invariants(
+            {}, {}, {}, {}, attack_surface=attack_surface
+        )
+        assert any(i.id == "lc-terminal-closed" for i in result.lifecycle)
+
 
 # ── orchestrator ────────────────────────────────────────────────────────────
 
