@@ -14,6 +14,9 @@ from audit_core.phases.p1_fingerprinting.storage_layout_viz import (
     _find_source_root,
     _is_upgradeable,
     _scope_contracts,
+    detect_erc7201_collisions,
+    diff_storage_layouts,
+    erc7201_slot,
     run_hardhat_storage_layout,
     run_oz_upgrades_validate,
     run_slither_storage_order,
@@ -447,3 +450,119 @@ class TestModelSerialization:
         assert d["callGraphs"][0]["tool"] == "surya"
         assert d["storageMaps"][0]["tool"] == "slither"
         assert d["notes"] == "combined"
+
+
+# ── gap size-adequacy (issue #918) ────────────────────────────────────────
+
+
+def _layout(entries):
+    return {"storage": [dict(contract="Vault", offset=0, **e) for e in entries]}
+
+
+_GAP = "t_array(t_uint256){}_storage"
+
+
+class TestGapSizeAdequacy:
+    def test_undersized_gap_flagged(self):
+        # v1: owner + gap[50]; v2 appends two vars but leaves gap[50] unchanged,
+        # so the layout grows by two slots — an unsafe upgrade the removal-only
+        # check would have passed as safe.
+        base = _layout([
+            {"slot": "0", "label": "owner", "type": "t_address"},
+            {"slot": "1", "label": "__gap", "type": _GAP.format(50)},
+        ])
+        head = _layout([
+            {"slot": "0", "label": "owner", "type": "t_address"},
+            {"slot": "1", "label": "a", "type": "t_uint256"},
+            {"slot": "2", "label": "b", "type": "t_uint256"},
+            {"slot": "3", "label": "__gap", "type": _GAP.format(50)},
+        ])
+        report = diff_storage_layouts(base, head)
+        assert report.gapUndersized, "undersized gap should be reported"
+        assert "2 slot(s) added" in report.gapUndersized[0]
+        assert report.safe is False
+
+    def test_adequate_gap_not_flagged(self):
+        # Correct upgrade: two vars appended, gap shrinks 50 -> 48 to compensate.
+        base = _layout([
+            {"slot": "0", "label": "owner", "type": "t_address"},
+            {"slot": "1", "label": "__gap", "type": _GAP.format(50)},
+        ])
+        head = _layout([
+            {"slot": "0", "label": "owner", "type": "t_address"},
+            {"slot": "1", "label": "a", "type": "t_uint256"},
+            {"slot": "2", "label": "b", "type": "t_uint256"},
+            {"slot": "3", "label": "__gap", "type": _GAP.format(48)},
+        ])
+        report = diff_storage_layouts(base, head)
+        assert report.gapUndersized == []
+
+    def test_no_gap_no_false_positive(self):
+        # A contract without any gap must not be judged for gap adequacy.
+        base = _layout([{"slot": "0", "label": "owner", "type": "t_address"}])
+        head = _layout([
+            {"slot": "0", "label": "owner", "type": "t_address"},
+            {"slot": "1", "label": "a", "type": "t_uint256"},
+        ])
+        report = diff_storage_layouts(base, head)
+        assert report.gapUndersized == []
+
+
+# ── ERC-7201 namespaced-storage collisions (issue #918) ────────────────────
+
+
+class TestErc7201:
+    def test_known_slot_vector(self):
+        # OpenZeppelin's documented reference vector.
+        got = f"0x{erc7201_slot('openzeppelin.storage.Ownable'):064x}"
+        assert got == (
+            "0x9016d09d72d40fdae2fd8ceac6b6234c7706214fd39c1cd1e609a0528c199300"
+        )
+
+    def test_layout_overlap_flagged(self):
+        # Two distinct namespaced structs land on the same computed slot.
+        slot = str(erc7201_slot("proto.storage.A"))
+        layout = {"storage": [
+            {"slot": slot, "label": "x", "type": "t_uint256", "contract": "A", "offset": 0},
+            {"slot": slot, "label": "y", "type": "t_uint256", "contract": "B", "offset": 0},
+        ]}
+        collisions = detect_erc7201_collisions(layout)
+        assert collisions
+        assert "overlaps" in collisions[0]
+
+    def test_distinct_namespaces_clean(self):
+        layout = {"storage": [
+            {"slot": str(erc7201_slot("proto.storage.A")), "label": "x",
+             "type": "t_uint256", "contract": "A", "offset": 0},
+            {"slot": str(erc7201_slot("proto.storage.B")), "label": "y",
+             "type": "t_uint256", "contract": "B", "offset": 0},
+            {"slot": "0", "label": "owner", "type": "t_address",
+             "contract": "C", "offset": 0},
+        ]}
+        assert detect_erc7201_collisions(layout) == []
+
+    def test_duplicate_namespace_id_flagged(self):
+        collisions = detect_erc7201_collisions(
+            {}, namespaces=["proto.storage.Vault", "proto.storage.Vault"],
+        )
+        assert collisions
+        assert "more than once" in collisions[0]
+
+    def test_namespace_ids_distinct_clean(self):
+        assert detect_erc7201_collisions(
+            {}, namespaces=["proto.storage.A", "proto.storage.B"],
+        ) == []
+
+    def test_missing_input_degrades(self):
+        assert detect_erc7201_collisions({}) == []
+        assert detect_erc7201_collisions([]) == []
+
+    def test_diff_report_surfaces_collision(self):
+        slot = str(erc7201_slot("proto.storage.A"))
+        head = {"storage": [
+            {"slot": slot, "label": "x", "type": "t_uint256", "contract": "A", "offset": 0},
+            {"slot": slot, "label": "y", "type": "t_uint256", "contract": "B", "offset": 0},
+        ]}
+        report = diff_storage_layouts({"storage": []}, head)
+        assert report.namespaceCollisions
+        assert report.safe is False

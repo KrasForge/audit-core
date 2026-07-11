@@ -13,6 +13,7 @@ import json
 import re
 from pathlib import Path
 
+from audit_core.keccak import keccak256
 from audit_core.models import (
     StorageLayoutDiffReport,
     StorageMapEntry,
@@ -491,6 +492,129 @@ def _slot_sort_key(slot: str) -> tuple[int, str]:
         return (10**9, str(slot))
 
 
+# ── gap / ERC-7201 upgrade-safety helpers ─────────────────────────────────
+
+# solc encodes a `uint256[N]` gap as ``t_array(t_uint256)N_storage``; some tools
+# emit the plain ``uint256[N]`` form. Either way the array length is the number
+# of 32-byte slots the gap reserves (OZ gaps are always ``uint256[N]``).
+_GAP_ARRAY_RE = re.compile(r"\)(\d+)_(?:dyn_)?storage")
+_BRACKET_ARRAY_RE = re.compile(r"\[(\d+)\]")
+
+# Declared storage variables live on small sequential slots; the compiler places
+# ERC-7201 namespaced structs at their computed keccak slot (a ~256-bit value).
+# Anything at/above this threshold is a namespaced slot rather than a plain one.
+_NAMESPACE_SLOT_THRESHOLD = 1 << 64
+_UINT256_MASK = (1 << 256) - 1
+
+
+def _gap_capacity(entry: dict) -> int:
+    """Number of 32-byte slots a ``__gap`` array reserves (0 if not a gap)."""
+    if "__gap" not in entry.get("label", ""):
+        return 0
+    typ = str(entry.get("type", ""))
+    m = _GAP_ARRAY_RE.search(typ) or _BRACKET_ARRAY_RE.search(typ)
+    return int(m.group(1)) if m else 0
+
+
+def _slot_int(slot: object) -> int | None:
+    """Parse a storage slot (decimal or 0x-hex string) to int, or None."""
+    s = str(slot).strip()
+    if not s:
+        return None
+    try:
+        return int(s, 16) if s.lower().startswith("0x") else int(s)
+    except ValueError:
+        return None
+
+
+def erc7201_slot(namespace_id: str) -> int:
+    """Compute the ERC-7201 base storage slot for a namespace id.
+
+    Implements the standard preimage
+    ``keccak256(abi.encode(uint256(keccak256(id)) - 1)) & ~bytes32(uint256(0xff))``.
+    """
+    inner = int.from_bytes(keccak256(namespace_id.encode("utf-8")), "big")
+    encoded = ((inner - 1) & _UINT256_MASK).to_bytes(32, "big")
+    root = int.from_bytes(keccak256(encoded), "big")
+    return root & ~0xFF & _UINT256_MASK
+
+
+def detect_erc7201_collisions(
+    layout: dict | list,
+    namespaces: list[str] | None = None,
+) -> list[str]:
+    """Detect ERC-7201 namespaced-storage slot collisions.
+
+    Two independent signals:
+
+    1. **Declared-layout overlap** — two storage entries occupying the *same*
+       namespaced slot. Each struct's own members sit on distinct consecutive
+       slots, so a shared namespaced slot means two different namespaces
+       collided.
+    2. **Namespace-id overlap** — when ``namespaces`` (erc7201 id strings, e.g.
+       from ``@custom:storage-location erc7201:<id>``) are supplied: two ids that
+       hash to the same base slot (or a duplicate id), and any id whose base slot
+       lands on a declared sequential-storage slot.
+
+    Degrades to an empty list when inputs are missing or malformed.
+    """
+    try:
+        raw = layout if isinstance(layout, dict) else {"storage": layout}
+        entries = _parse_storage_json(raw)
+    except (AttributeError, TypeError):
+        entries = []
+
+    collisions: list[str] = []
+    ns_by_slot: dict[int, dict] = {}
+    seq_slots: dict[int, dict] = {}
+    for e in entries:
+        si = _slot_int(e.get("slot", ""))
+        if si is None:
+            continue
+        if si >= _NAMESPACE_SLOT_THRESHOLD:
+            prev = ns_by_slot.get(si)
+            if prev is not None and (
+                (prev.get("label"), prev.get("contract"))
+                != (e.get("label"), e.get("contract"))
+            ):
+                collisions.append(
+                    f"namespaced slot 0x{si:064x}: "
+                    f"{prev.get('contract', '')}.{prev.get('label', '')} overlaps "
+                    f"{e.get('contract', '')}.{e.get('label', '')}"
+                )
+            else:
+                ns_by_slot[si] = e
+        else:
+            seq_slots.setdefault(si, e)
+
+    if namespaces:
+        by_root: dict[int, str] = {}
+        for nid in namespaces:
+            if not nid:
+                continue
+            root = erc7201_slot(nid)
+            other = by_root.get(root)
+            if other == nid:
+                collisions.append(
+                    f"erc7201 namespace '{nid}' declared more than once "
+                    f"(slot 0x{root:064x})"
+                )
+            elif other is not None:
+                collisions.append(
+                    f"erc7201 namespaces '{other}' and '{nid}' collide at "
+                    f"slot 0x{root:064x}"
+                )
+            else:
+                by_root[root] = nid
+            hit = seq_slots.get(root)
+            if hit is not None:
+                collisions.append(
+                    f"erc7201 namespace '{nid}' slot collides with sequential "
+                    f"storage {hit.get('contract', '')}.{hit.get('label', '')}"
+                )
+    return collisions
+
+
 def diff_storage_layouts(
     base_layout: dict,
     head_layout: dict,
@@ -629,11 +753,53 @@ def diff_storage_layouts(
         d.newLabel or d.oldLabel,
     ))
 
+    # ── Gap size-adequacy ──
+    # Appending variables to an upgradeable contract must be absorbed by shrinking
+    # its ``__gap`` so the contract's total reserved slot count is preserved. A
+    # gap that does not shrink by at least the number of added slots grows the
+    # layout and shifts every downstream (inherited/proxied) slot — the hazard
+    # the removal-only check missed.
+    gap_undersized: list[str] = []
+    base_gap: dict[str, int] = {}
+    head_gap: dict[str, int] = {}
+    for s in base_slots:
+        cap = _gap_capacity(s)
+        if cap:
+            key = s.get("contract", "")
+            base_gap[key] = base_gap.get(key, 0) + cap
+    for s in head_slots:
+        cap = _gap_capacity(s)
+        if cap:
+            key = s.get("contract", "")
+            head_gap[key] = head_gap.get(key, 0) + cap
+    added_by_contract: dict[str, int] = {}
+    for d in diffs:
+        if d.change == "added" and "__gap" not in d.newLabel:
+            added_by_contract[d.contract] = added_by_contract.get(d.contract, 0) + 1
+    for contract, added in sorted(added_by_contract.items()):
+        # Only judge adequacy for contracts that actually reserve a gap.
+        if contract not in base_gap and contract not in head_gap:
+            continue
+        shrink = base_gap.get(contract, 0) - head_gap.get(contract, 0)
+        if shrink < added:
+            gap_undersized.append(
+                f"{contract or '(contract)'}: {added} slot(s) added but __gap "
+                f"reduced by only {shrink} (need {added}) — layout grows and "
+                f"downstream slots shift"
+            )
+
+    # ── ERC-7201 namespaced-storage collisions (evaluated on the head layout) ──
+    namespace_collisions = detect_erc7201_collisions(head_layout)
+
     contracts_compared = sorted(c for c in contracts_seen if c)
-    # An upgrade is unsafe if a slot's meaning collides or any variable moves /
-    # is removed (high/critical). Pure renames and appends preserve layout.
-    safe = not collisions and not any(
-        d.risk in ("high", "critical") for d in diffs
+    # An upgrade is unsafe if a slot's meaning collides, any variable moves /
+    # is removed (high/critical), the gap fails to absorb appended variables, or
+    # a namespaced slot overlaps. Pure renames and appends preserve layout.
+    safe = (
+        not collisions
+        and not gap_undersized
+        and not namespace_collisions
+        and not any(d.risk in ("high", "critical") for d in diffs)
     )
 
     notes_parts: list[str] = []
@@ -645,6 +811,10 @@ def diff_storage_layouts(
         notes_parts.append(f"{len(collisions)} slot collisions")
     if gap_exhausted:
         notes_parts.append(f"{len(gap_exhausted)} gap slots consumed")
+    if gap_undersized:
+        notes_parts.append(f"{len(gap_undersized)} undersized gaps")
+    if namespace_collisions:
+        notes_parts.append(f"{len(namespace_collisions)} namespace collisions")
 
     return StorageLayoutDiffReport(
         baseCommit=base_commit,
@@ -652,7 +822,9 @@ def diff_storage_layouts(
         contractsCompared=contracts_compared,
         diffs=diffs,
         gapExhausted=gap_exhausted,
+        gapUndersized=gap_undersized,
         newSlotCollisions=collisions,
+        namespaceCollisions=namespace_collisions,
         safe=safe,
         notes="; ".join(notes_parts) if notes_parts else "no changes detected",
     )
