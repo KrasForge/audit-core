@@ -38,6 +38,22 @@ contract C {
 }
 """
 
+PACKED_FIXED_BYTES32 = """
+contract C {
+    function id(uint256 x, uint256 y) external pure returns (bytes32) {
+        return keccak256(abi.encodePacked(bytes32(x), bytes32(y)));
+    }
+}
+"""
+
+PACKED_DYNAMIC_BYTES_CAST = """
+contract C {
+    function id(uint256 x, uint256 y) external pure returns (bytes32) {
+        return keccak256(abi.encodePacked(bytes(lib.enc(x)), bytes(lib.enc(y))));
+    }
+}
+"""
+
 CODESIZE_GATE = """
 contract C {
     function only_eoa(address a) external view {
@@ -57,6 +73,17 @@ def test_two_dynamic_args_flagged():
 
 def test_fixed_args_quiet():
     assert "encodepacked-collision" not in _shapes(PACKED_SAFE_FIXED)
+
+
+def test_fixed_bytes32_casts_quiet():
+    # #1063: bytes32 is fixed-width, not dynamic — packing two bytes32 casts is
+    # unambiguous and must not be flagged as a collision.
+    assert "encodepacked-collision" not in _shapes(PACKED_FIXED_BYTES32)
+
+
+def test_dynamic_bytes_casts_flagged():
+    # A dynamic `bytes(...)` cast (no trailing width) is still collision-prone.
+    assert "encodepacked-collision" in _shapes(PACKED_DYNAMIC_BYTES_CAST)
 
 
 def test_single_dynamic_arg_quiet():
