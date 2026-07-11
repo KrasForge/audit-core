@@ -676,6 +676,7 @@ from audit_core.models import (
     TimingDependency,
 )
 from audit_core.phases.p1_fingerprinting.fingerprinting_questions import (
+    _FileScan,
     _scan_file,
     build_async_boundaries,
     build_attack_surface_summary,
@@ -813,6 +814,18 @@ class TestLifecycle:
         assert "Active" in scan.state_enums
         assert "Paused" in scan.state_enums
         assert "Deprecated" in scan.state_enums
+
+    def test_state_enum_non_status_name(self, tmp_path):
+        # #947: lifecycle enums named Phase/Round/Epoch/Mode (no "stat") must
+        # be captured so the 14.3 state-guard check can run.
+        f = _write_sol(tmp_path, "Auction.sol", """
+            enum Phase { Open, Accepting, Settled }
+        """)
+        scan = _scan_file(f, "src/Auction.sol")
+        assert "Open" in scan.state_enums
+        assert "Accepting" in scan.state_enums
+        assert "Settled" in scan.state_enums
+        assert scan.logic_has_state_enum
 
     def test_build_lifecycle(self, tmp_path):
         _write_sol(tmp_path, "A.sol", """
@@ -1002,6 +1015,22 @@ class TestErrorHandling:
         assert any("unchecked" in p for p in patterns)
         assert any("fallback" in p for p in patterns)
 
+    def test_error_handling_soroban_labels(self):
+        # #958: Soroban/Rust artifacts get framework-aware labels, not
+        # Solidity-worded ".call"/".transfer" strings.
+        scans = [_FileScan(path="src/lib.rs", low_level_calls=1, unchecked_returns=1)]
+        patterns = {i.pattern for i in build_error_handling(scans, is_soroban=True)}
+        assert any("invoke_contract" in p for p in patterns)
+        assert any("unwrap" in p for p in patterns)
+        assert not any(".delegatecall" in p for p in patterns)
+        assert not any(".transfer/.send" in p for p in patterns)
+
+    def test_error_handling_solidity_labels_default(self):
+        scans = [_FileScan(path="src/A.sol", low_level_calls=1, unchecked_returns=1)]
+        patterns = {i.pattern for i in build_error_handling(scans)}
+        assert any("low-level calls" in p for p in patterns)
+        assert any(".transfer/.send" in p for p in patterns)
+
 
 # ── Q18: Encoding risks ─────────────────────────────────────────────────
 
@@ -1067,7 +1096,10 @@ class TestEncodingRisks:
         assert any("multicall" in p for p in patterns)
 
     def test_encode_packed_dynamic_collision(self, tmp_path):
+        # Types are resolved from declarations, not argument-name prefixes. (#946)
         f = _write_sol(tmp_path, "Hash.sol", """
+            string s1; string s2;
+            bytes[] arr1; bytes[] arr2;
             bytes32 h = keccak256(abi.encodePacked(a, b));
             bytes32 h2 = keccak256(abi.encodePacked(s1, s2)); // string, string
             bytes32 h3 = keccak256(abi.encodePacked(arr1, arr2)); // bytes[], bytes[]
@@ -1080,6 +1112,26 @@ class TestEncodingRisks:
         risks = build_encoding_risks(scans)
         patterns = {r.pattern for r in risks}
         assert any("SWC-133" in p for p in patterns)
+
+    def test_encode_packed_static_addresses_no_collision(self, tmp_path):
+        # #946: two address args named sender/spender must NOT trip SWC-133
+        # just because their names start with "s".
+        f = _write_sol(tmp_path, "NoCol.sol", """
+            address sender; address spender;
+            bytes32 h = keccak256(abi.encodePacked(sender, spender));
+        """)
+        scan = _scan_file(f, "src/NoCol.sol")
+        assert scan.encode_packed >= 1
+        assert not scan.encode_packed_dynamic_collision
+
+    def test_encode_packed_string_literal_and_bytes_collision(self, tmp_path):
+        # A string literal plus a declared bytes value is a real collision.
+        f = _write_sol(tmp_path, "Lit.sol", """
+            bytes data;
+            bytes32 h = keccak256(abi.encodePacked("domain", data));
+        """)
+        scan = _scan_file(f, "src/Lit.sol")
+        assert scan.encode_packed_dynamic_collision
 
 
 # ── Gap detection ────────────────────────────────────────────────────────
@@ -1708,3 +1760,16 @@ class TestEdgeCaseHardening:
         assert isinstance(result, AttackSurface)
         assert result.questionsAnswered == 0
         assert len(result.gaps) > 0
+
+
+# ── Module structure ─────────────────────────────────────────────────────
+
+def test_future_annotations_is_a_live_import():
+    # #959: `from __future__ import annotations` must be a real statement, not
+    # dead text inside the module docstring. A live future-import binds the
+    # `annotations` name in the module namespace.
+    from audit_core.phases.p1_fingerprinting import fingerprinting_questions as fq
+
+    assert hasattr(fq, "annotations")
+    assert fq.__doc__ is not None
+    assert "from __future__" not in fq.__doc__
