@@ -512,6 +512,30 @@ class TestRunTriageWorkflow:
         assert len(result.dismissed) == 1
         assert result.dismissed[0].dismissalReason == "Finding in test/mock file"
 
+    def test_sarif_dead_path_retired(self, tmp_path):
+        """#1055: the removed ``ingest_sarif_runs`` path read a ``sarifFiles``
+        key never produced by any upstream. It must no longer exist, and a
+        ``sarifFiles`` blob supplied on the static-analysis dict must be inert
+        (SARIF is already ingested upstream into ``runs[].findings``)."""
+        import audit_core.phases.p3_automated_triage.triage_workflow as tw
+
+        # The dead helper and its dead read are gone.
+        assert not hasattr(tw, "ingest_sarif_runs")
+
+        # A stray ``sarifFiles`` key does not resurrect any phantom findings:
+        # only the real ``runs[].findings[]`` are triaged.
+        sa = {
+            "sarifFiles": ["{\"runs\": [{\"results\": [{\"ruleId\": \"x\"}]}]}"],
+            "runs": [_run("slither", [
+                {"detector": "reentrancy-eth", "severity": "High",
+                 "file": "src/Vault.sol", "line": 42, "description": "reentrancy"},
+            ])],
+        }
+        result = run_triage_workflow(sa, {}, {}, {}, output_dir=tmp_path)
+        total = (len(result.confirmedLeads) + len(result.suspicious)
+                 + len(result.dismissed))
+        assert total == 1  # only the real run's finding, nothing from sarifFiles
+
     def test_fp_informational_dismissed(self, tmp_path):
         sa = _static_analysis(
             _run("slither", [

@@ -489,7 +489,6 @@ TW = "audit_core.phases.p3_automated_triage.triage_workflow"
 from audit_core.phases.p3_automated_triage.triage_workflow import (
     _DASP_10,
     classify_dasp10,
-    ingest_sarif_runs,
 )
 
 
@@ -532,25 +531,6 @@ class TestClassifyDasp10:
 
     def test_all_categories_covered(self):
         assert len(_DASP_10) == 13  # DASP 1-9 + DeFi 1-4
-
-
-class TestIngestSarifRuns:
-    def test_empty(self):
-        assert ingest_sarif_runs({}) == []
-
-    def test_no_sarif_files(self):
-        assert ingest_sarif_runs({"runs": []}) == []
-
-    def test_with_sarif(self):
-        sa = {"sarifFiles": [SARIF_SAMPLE]}
-        results = ingest_sarif_runs(sa)
-        assert len(results) == 2
-        assert results[0]["tool"] == "sarif-import"
-
-    def test_multiple_sarif(self):
-        sa = {"sarifFiles": [SARIF_SAMPLE, SARIF_SAMPLE]}
-        results = ingest_sarif_runs(sa)
-        assert len(results) == 4
 
 
 # ============================================================================
