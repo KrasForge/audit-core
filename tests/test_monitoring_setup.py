@@ -72,3 +72,16 @@ def test_to_dict_matches_schema_keys(tmp_path):
         "platform", "scope", "payoutTiers", "triageSLA", "dedupSource",
         "submissionsTriaged",
     }
+
+
+def test_no_active_bounty_program_leaves_platform_blank(tmp_path):
+    # #1237: without an active bounty program no platform is fabricated.
+    mon = run_monitoring_setup(tmp_path, recon={})
+    assert mon.bugBounty.platform == ""
+
+
+def test_triage_sla_populated_by_10a(tmp_path):
+    # #1250: 10A emits the documented triage windows, not a blank shell.
+    mon = run_monitoring_setup(tmp_path, recon={"activeBountyProgram": True})
+    assert mon.bugBounty.triageSLA.acknowledge == "24h"
+    assert mon.bugBounty.triageSLA.validate == "72h"

@@ -512,19 +512,19 @@ def run_monitoring_setup(
     )
 
     # 10.4 — Bug-bounty operation.
+    # `recon.disclosureHistory` is not a Recon field (the only bounty signal is the
+    # boolean activeBountyProgram), so the platform is a boolean-driven guess — not
+    # a fabricated program name read off a nonexistent object. (#1237)
     active = bool(recon.get("activeBountyProgram")) if isinstance(recon, dict) else False
-    disclosure = recon.get("disclosureHistory", {}) if isinstance(recon, dict) else {}
-    platform = ""
-    if isinstance(disclosure, dict):
-        platform = disclosure.get("platform", "")
-    if not platform and active:
-        platform = "Immunefi"
+    platform = "Immunefi" if active else ""
     bounty_scope = _derive_watched_contracts(scope, fingerprint)
     mon.bugBounty = BugBounty(
         platform=platform,
         scope=bounty_scope,
         payoutTiers=derive_payout_tiers(scope, report),
-        triageSLA=TriageSLA(),
+        # emit the documented triage windows so the 10A artifact isn't a blank
+        # shell that reads as "configured"; 10C's ==TriageSLA() guard then no-ops. (#1250)
+        triageSLA=TriageSLA(acknowledge="24h", validate="72h", payout="30d"),
     )
 
     _log(
