@@ -3627,6 +3627,9 @@ def _cmd_test_results(args: argparse.Namespace) -> None:
         getattr(args, "fingerprint", None), p1_dir / "fingerprint.json",
         None, "fingerprint.json",
     )
+    # framework lives on environment.json / scope.json, not the fingerprint (#1113)
+    env = _load_json(None, p1_dir / "environment.json", None, "environment.json")
+    scope = _load_json(None, output_dir / "p0_scoping" / "scope.json", None, "scope.json")
 
     scan_dirs: list[Path] = []
     if args.scan_dir:
@@ -3639,6 +3642,8 @@ def _cmd_test_results(args: argparse.Namespace) -> None:
         fingerprint=fingerprint or None,
         output_dir=p5_dir,
         scan_dirs=scan_dirs or None,
+        environment=env or None,
+        scope=scope or None,
     )
 
     tr_path = p5_dir / "test-results.json"

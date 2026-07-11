@@ -27,28 +27,27 @@ from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (
 
 # ── fixtures ─────────────────────────────────────────────────────────────
 
+# Real `forge test --json` shape: single-nested "path:Contract" → suite dict,
+# with test_results a dict keyed by the test signature and gas under `kind`.
 FORGE_JSON = json.dumps({
-    "test/Vault.t.sol": {
-        "VaultTest": {
-            "test_results": [
-                {
-                    "test": "test_deposit",
-                    "status": "Success",
-                    "gas": 45000,
-                },
-                {
-                    "test": "test_withdraw_invariant",
-                    "status": "Failure",
-                    "gas": 120000,
-                    "counterexample": {"args": [999]},
-                },
-                {
-                    "test": "test_fork_integration",
-                    "status": "Success",
-                    "gas": 80000,
-                },
-            ]
-        }
+    "test/Vault.t.sol:VaultTest": {
+        "duration": {"secs": 0, "nanos": 1},
+        "test_results": {
+            "test_deposit()": {
+                "status": "Success",
+                "kind": {"Unit": {"gas": 45000}},
+            },
+            "test_withdraw_invariant()": {
+                "status": "Failure",
+                "kind": {"Standard": 120000},
+                "counterexample": {"args": [999]},
+            },
+            "test_fork_integration()": {
+                "status": "Success",
+                "kind": {"Unit": {"gas": 80000}},
+            },
+        },
+        "warnings": [],
     }
 })
 
@@ -146,16 +145,16 @@ class TestParseForgeTestResults:
     def test_statuses(self):
         runs = parse_forge_test_results(FORGE_JSON)
         results = {r.property: r.result for r in runs}
-        assert results["test_deposit"] == "pass"
-        assert results["test_withdraw_invariant"] == "fail"
-        assert results["test_fork_integration"] == "pass"
+        assert results["test_deposit()"] == "pass"
+        assert results["test_withdraw_invariant()"] == "fail"
+        assert results["test_fork_integration()"] == "pass"
 
     def test_methods_inferred(self):
         runs = parse_forge_test_results(FORGE_JSON)
         methods = {r.property: r.method for r in runs}
-        assert methods["test_deposit"] == "unit"
-        assert methods["test_withdraw_invariant"] == "invariant-fuzz"
-        assert methods["test_fork_integration"] == "fork"
+        assert methods["test_deposit()"] == "unit"
+        assert methods["test_withdraw_invariant()"] == "invariant-fuzz"
+        assert methods["test_fork_integration()"] == "fork"
 
     def test_counterexample(self):
         runs = parse_forge_test_results(FORGE_JSON)
@@ -164,7 +163,7 @@ class TestParseForgeTestResults:
 
     def test_gas_in_notes(self):
         runs = parse_forge_test_results(FORGE_JSON)
-        dep = [r for r in runs if r.property == "test_deposit"][0]
+        dep = [r for r in runs if r.property == "test_deposit()"][0]
         assert "gas=45000" in dep.notes
 
     def test_empty_input(self):
@@ -176,7 +175,7 @@ class TestParseForgeTestResults:
 
     def test_target_is_suite_name(self):
         runs = parse_forge_test_results(FORGE_JSON)
-        assert all(r.target == "VaultTest" for r in runs)
+        assert all(r.target == "test/Vault.t.sol:VaultTest" for r in runs)
 
 
 # ── Echidna parser ───────────────────────────────────────────────────────
@@ -757,3 +756,40 @@ class TestRunManualDynamicAnalysisSoroban:
         )
         # tests/ is auto-scanned for soroban
         assert len(result.testRuns) == 2  # one pass + one fail (ignored excluded)
+
+    def test_soroban_resolved_from_environment(self, tmp_path):
+        # #1113: framework lives on environment.json, not the fingerprint.
+        # Passing it via `environment` (no fingerprint) must still enable the
+        # Soroban-only tests/ auto-scan.
+        tests_dir = tmp_path / "tests"
+        tests_dir.mkdir()
+        (tests_dir / "output.txt").write_text(_CARGO_OUTPUT_MIXED)
+        result = run_manual_dynamic_analysis(
+            tmp_path, {},
+            environment={"framework": "soroban"},
+        )
+        assert len(result.testRuns) == 2
+
+    def test_soroban_resolved_from_scope_target(self, tmp_path):
+        # #1113: scope.target.framework is the last-resort source; resolving it
+        # from there (no fingerprint, no environment) must enable the scan.
+        tests_dir = tmp_path / "tests"
+        tests_dir.mkdir()
+        (tests_dir / "output.txt").write_text(_CARGO_OUTPUT_MIXED)
+        result = run_manual_dynamic_analysis(
+            tmp_path, {},
+            scope={"target": {"framework": "soroban"}},
+        )
+        assert len(result.testRuns) == 2
+
+    def test_non_soroban_environment_skips_tests_dir(self, tmp_path):
+        # Guard the other direction: a non-Soroban framework must NOT trigger
+        # the tests/ auto-scan, so cargo output there stays uncollected.
+        tests_dir = tmp_path / "tests"
+        tests_dir.mkdir()
+        (tests_dir / "output.txt").write_text(_CARGO_OUTPUT_MIXED)
+        result = run_manual_dynamic_analysis(
+            tmp_path, {},
+            environment={"framework": "foundry"},
+        )
+        assert result.testRuns == []
