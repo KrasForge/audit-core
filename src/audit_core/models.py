@@ -2304,7 +2304,7 @@ class Mutant:
     id: str = ""
     file: str = ""
     line: int = 0
-    operator: str = ""       # AOR | ROR | LOR | guard-removal | literal-flip
+    operator: str = ""       # AOR | ROR | BOR | LOR | guard-removal | literal-flip
     original: str = ""
     mutated: str = ""
     snippet: str = ""
