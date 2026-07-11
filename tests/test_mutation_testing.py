@@ -53,22 +53,32 @@ def test_plan_generates_each_operator(tmp_path, monkeypatch):
     assert res["engineAvailable"] is False
     assert res["mutationScore"] is None
     ops = {m["operator"] for m in res["mutants"]}
-    assert ops == {"AOR", "ROR", "LOR", "guard-removal", "literal-flip"}
-    assert res["totalMutants"] == 6
+    assert ops == {"AOR", "ROR", "BOR", "LOR", "guard-removal", "literal-flip"}
+    # 9 = guard-removal + ROR + BOR on `require(a > 0)`, AOR on `a + b`,
+    # ROR on `a == b`, LOR + literal on `ok && true`, ROR + BOR on `a >= b`.
+    assert res["totalMutants"] == 9
     assert res["filesAnalyzed"] == 1
 
 
-def test_guard_line_yields_only_guard_removal(tmp_path, monkeypatch):
+def test_guard_line_mutates_relational_and_boundary(tmp_path, monkeypatch):
+    """Regression for #1134: a `require(a >= b)` guard must yield its
+    relational (ROR) and boundary (BOR) mutants alongside guard-removal — the
+    condition inside the guard is the highest-signal place to mutate, and was
+    previously skipped by an early return."""
     _no_tools(monkeypatch)
     repo = _repo(tmp_path, body=(
         "contract C {\n"
-        "    function f(uint a) public pure {\n"
-        "        require(a > 0);\n"
+        "    function f(uint a, uint b) public pure {\n"
+        "        require(a >= b);\n"
         "    }\n}\n"
     ))
     res = run_mutation_testing(repo, skip_tools=True)
-    # The `a > 0` inside the guard must not also produce a ROR mutant.
-    assert [m["operator"] for m in res["mutants"]] == ["guard-removal"]
+    muts = res["mutants"]
+    assert [m["operator"] for m in muts] == ["guard-removal", "ROR", "BOR"]
+    ror = next(m for m in muts if m["operator"] == "ROR")
+    bor = next(m for m in muts if m["operator"] == "BOR")
+    assert ror["original"] == ">=" and ror["mutated"] == "<="  # relational flip
+    assert bor["original"] == ">=" and bor["mutated"] == ">"   # boundary shift
 
 
 def test_aor_swaps_operator(tmp_path, monkeypatch):
@@ -227,7 +237,7 @@ def test_cli_mutation_test(tmp_path, monkeypatch, capsys):
     artefact = out / "p5_dynamic_analysis" / "mutation-results.json"
     assert artefact.is_file()
     data = json.loads(artefact.read_text())
-    assert data["totalMutants"] == 6
+    assert data["totalMutants"] == 9
     assert (out / "p5_dynamic_analysis" / "mutation-results.md").is_file()
 
 

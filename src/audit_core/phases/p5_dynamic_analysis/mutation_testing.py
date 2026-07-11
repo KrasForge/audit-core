@@ -20,6 +20,7 @@ Mutation operators applied by the static planner:
 
 - ``AOR``          arithmetic-operator replacement (``+``↔``-``, ``*``↔``/``)
 - ``ROR``          relational-operator replacement (``>``↔``<``, ``==``↔``!=``…)
+- ``BOR``          boundary shift on a relation (``>=``↔``>``, ``<``↔``<=``)
 - ``LOR``          logical-operator replacement (``&&``↔``||``)
 - ``guard-removal``  deletion of a ``require(...)`` / ``assert(...)`` guard
 - ``literal-flip``   boolean-literal flip (``true``↔``false``)
@@ -50,7 +51,7 @@ _ENGINES: tuple[tuple[str, str], ...] = (
     ("mutate", "universalmutator"),
 )
 
-_OPERATORS = ["AOR", "ROR", "LOR", "guard-removal", "literal-flip"]
+_OPERATORS = ["AOR", "ROR", "BOR", "LOR", "guard-removal", "literal-flip"]
 
 # Per-file mutant cap so a large file cannot swamp the plan; the drop count is
 # always reported (never a silent truncation).
@@ -72,6 +73,11 @@ _ROR = [
     ("<", ">"),
 ]
 
+# Boundary shifts: move the comparison edge by one (off-by-one) while keeping
+# the direction. `>= → >` / `< → <=` etc. are the highest-signal mutants inside
+# require/assert guards, since they expose missing or weak boundary checks.
+_BOR = {">": ">=", ">=": ">", "<": "<=", "<=": "<"}
+
 _LOR = {"&&": "||", "||": "&&"}
 
 _GUARD_RE = re.compile(r"^\s*(require|assert)\s*\(")
@@ -92,15 +98,17 @@ def _mutants_for_line(rel: str, lineno: int, line: str) -> list[Mutant]:
         return out
     stripped_snip = _snippet(line)
 
-    # guard-removal: drop a whole require/assert guard.
+    # guard-removal: drop a whole require/assert guard. We do NOT return early:
+    # the condition *inside* the guard must also be mutated. Relational and
+    # boundary flips there (e.g. `>=` → `>`) are the highest-signal mutants —
+    # they reveal missing or weak checks — so guard lines fall through to the
+    # ROR/BOR/LOR/literal operators below.
     if _GUARD_RE.match(line):
         out.append(Mutant(
             file=rel, line=lineno, operator="guard-removal",
             original=stripped_snip, mutated="// <removed>",
             snippet=stripped_snip,
         ))
-        # A guard line is not also arithmetic-mutated; return early.
-        return out
 
     # AOR: first spaced arithmetic operator on the line.
     m = _AOR_RE.search(line)
@@ -111,16 +119,24 @@ def _mutants_for_line(rel: str, lineno: int, line: str) -> list[Mutant]:
             original=op, mutated=_AOR[op], snippet=stripped_snip,
         ))
 
-    # ROR: first relational operator on the line.
+    # ROR + BOR: first relational operator on the line (longest first, so `>=`
+    # is matched before `>`). Multi-char operators are handled first, so a `=`
+    # inside `==`/`>=` is never mistaken for assignment. Both the relational
+    # flip (ROR) and, where defined, the boundary shift (BOR) are emitted — this
+    # runs inside require/assert guards too.
     for op, rep in _ROR:
         idx = line.find(op)
         if idx != -1:
-            # Skip '=' inside '==' being seen as part of assignment etc. is
-            # avoided because ROR list already handles multi-char first.
             out.append(Mutant(
                 file=rel, line=lineno, operator="ROR",
                 original=op, mutated=rep, snippet=stripped_snip,
             ))
+            bnd = _BOR.get(op)
+            if bnd is not None:
+                out.append(Mutant(
+                    file=rel, line=lineno, operator="BOR",
+                    original=op, mutated=bnd, snippet=stripped_snip,
+                ))
             break
 
     # LOR: first logical operator.
