@@ -1,5 +1,5 @@
 """
-Phase 9B — Semi-Automated Remediation Review
+Semi-Automated Remediation Review — automation tier 9B (tool-assisted + auditor judgment)
 
 Tool-assisted review of the fixes verified in 9A, before an auditor signs
 off in 9C:
@@ -8,6 +8,15 @@ off in 9C:
   9B.3 — Incomplete-Fix Detection     (same pattern still present elsewhere)
   9B.4 — Fix-Induced Regression Scan  (re-run lightweight scanners on fixed files)
   9B.5 — Fix-vs-Mitigation Classify   (root-cause fix vs compensating control)
+
+Tier/scope reconciliation with the phase index
+(``docs/9. remediation/9. remediation.md``): here ``9B`` is the *automation*
+tier (tool-assisted + judgment) of the **9.1 Remediation Review**
+sub-section, which the index files under tiers 9A·9C. This module does NOT
+cover the index's 9B tier-table *functional* scope — deployment-config
+review, monitoring setup, operational triage
+(``deployment``/``operationalReadiness``); that work runs in Phase 9A
+(``automated_remediation.py``, steps 9A.2/9A.3) and Phase 10.
 
 → writes ``remediation-review.json``
 """
