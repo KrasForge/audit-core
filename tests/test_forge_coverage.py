@@ -234,26 +234,38 @@ class TestUntestedCritical:
 
 class TestUntestedPrivileged:
     def test_with_zero_coverage(self):
+        # #926: a power is flagged only when ITS defining file is at risk, not
+        # every power whenever any file is at risk.
         zero = ["src/Admin.sol"]
         actors = {
             "actors": [
-                {"name": "owner", "powers": ["setFee", "pause/unpause"]},
-                {"name": "admin", "powers": ["upgrade"]},
+                {"name": "owner", "powers": ["setFee (src/Admin.sol)",
+                                             "pause/unpause (src/Safe.sol)"]},
+                {"name": "admin", "powers": ["upgrade (src/Admin.sol)"]},
             ],
         }
         untested = find_untested_privileged_functions(zero, [], actors)
-        assert "setFee" in untested
-        assert "pause/unpause" in untested
-        assert "upgrade" in untested
+        assert "setFee (src/Admin.sol)" in untested
+        assert "upgrade (src/Admin.sol)" in untested
+        # pause/unpause lives in a fully-covered file → not flagged
+        assert not any("pause" in u for u in untested)
 
     def test_with_low_branch(self):
         low = [CoverageBranchEntry(contract="src/Gov.sol", statement=60.0, branch=20.0)]
         actors = {
-            "actors": [{"name": "gov", "powers": ["propose", "execute"]}],
+            "actors": [{"name": "gov", "powers": ["propose (src/Gov.sol)",
+                                                  "execute (src/Other.sol)"]}],
         }
         untested = find_untested_privileged_functions([], low, actors)
-        assert "propose" in untested
-        assert "execute" in untested
+        assert any("propose" in u for u in untested)      # Gov.sol is low-branch
+        assert not any("execute" in u for u in untested)  # Other.sol not at risk
+
+    def test_unannotated_powers_not_flagged(self):
+        # #926: powers without a file annotation cannot be mapped → not flagged
+        # (rather than flagging every one).
+        zero = ["src/Admin.sol"]
+        actors = {"actors": [{"name": "owner", "powers": ["setFee", "upgrade"]}]}
+        assert find_untested_privileged_functions(zero, [], actors) == []
 
     def test_no_actors(self):
         zero = ["src/V.sol"]
@@ -262,7 +274,7 @@ class TestUntestedPrivileged:
 
     def test_no_coverage_issues(self):
         actors = {
-            "actors": [{"name": "owner", "powers": ["setFee"]}],
+            "actors": [{"name": "owner", "powers": ["setFee (src/V.sol)"]}],
         }
         untested = find_untested_privileged_functions([], [], actors)
         assert untested == []
@@ -271,12 +283,13 @@ class TestUntestedPrivileged:
         zero = ["src/V.sol"]
         actors = {
             "actors": [
-                {"name": "owner", "powers": ["setFee", "upgrade"]},
-                {"name": "admin", "powers": ["setFee"]},  # dup
+                {"name": "owner", "powers": ["setFee (src/V.sol)",
+                                             "upgrade (src/V.sol)"]},
+                {"name": "admin", "powers": ["setFee (src/V.sol)"]},  # dup
             ],
         }
         untested = find_untested_privileged_functions(zero, [], actors)
-        assert untested.count("setFee") == 1
+        assert untested.count("setFee (src/V.sol)") == 1
 
 
 # ── check_adversarial_tests ────────────────────────────────────────────────
@@ -510,7 +523,7 @@ class TestParseLcovToRecords:
         lcov = "TN:\nSF:src/A.sol\nLF:10\nLH:10\nFNF:1\nFNH:1\nend_of_record\n"
         records = parse_lcov_to_records(lcov)
         assert len(records) == 1
-        assert records[0]["branch"] == 0.0  # no BRF/BRH → 0%
+        assert records[0]["branch"] == -1.0  # no BRF/BRH → branchless / N/A (#925)
         assert records[0]["line"] == 100.0
 
     def test_zero_lf(self):
@@ -520,6 +533,19 @@ class TestParseLcovToRecords:
         assert len(records) == 1
         assert records[0]["line"] == 0.0
         assert records[0]["function"] == 0.0
+
+    def test_branchless_file_excluded_and_weighted(self):
+        # #925: a branchless file (BRF:0) is N/A — excluded from branchPercent
+        # (which is weighted by counts, matching forge's Total), and not flagged
+        # low-branch.
+        lcov = (
+            "TN:\nSF:src/Big.sol\nLF:100\nLH:100\nFNF:10\nFNH:10\nBRF:10\nBRH:8\nend_of_record\n"
+            "TN:\nSF:src/Iface.sol\nLF:2\nLH:2\nFNF:1\nFNH:1\nend_of_record\n"
+        )
+        records = parse_lcov_to_records(lcov)
+        cov, _zero, low_branch = records_to_test_coverage(records)
+        assert cov.branchPercent == 80.0  # 8/10 weighted; Iface (branchless) N/A
+        assert "src/Iface.sol" not in low_branch
 
     def test_classifiers_work_on_lcov_records(self):
         """LCOV records work with existing classify_* functions."""
