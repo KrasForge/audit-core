@@ -21,6 +21,7 @@ from audit_core.phases.p9_remediation.automated_remediation import (
     capture_knowledge,
     compute_scanner_health,
     merge_remediation,
+    resolve_fix_set,
     run_automated_remediation,
     verify_deployment,
     verify_fixes,
@@ -524,3 +525,73 @@ class TestMergeRemediation:
         rebuilt = {"fixes": [{"findingId": "H-01"}], "signoff": {"signed": False}}
         once = merge_remediation(None, rebuilt)
         assert merge_remediation(once, rebuilt) == once
+
+
+# ── #1231: verify over the delivered report.json set; set storageLayoutSafe ──
+
+
+class TestResolveFixSet:
+    def test_uses_report_set_and_backfills_locus(self):
+        """Delivered report drives the set; triaged-out findings are excluded and
+        report findings inherit their upstream file/line locus."""
+        report = {"findings": [{"id": "H-01", "title": "reentrancy", "severity": "High"}]}
+        findings = {
+            "findings": [
+                {"id": "H-01", "file": "src/Vault.sol", "line": 42},
+                {"id": "L-09", "file": "src/Other.sol", "line": 7},  # dropped in triage
+            ],
+        }
+        fix_set = resolve_fix_set(report, findings, {})
+        assert [f["id"] for f in fix_set["findings"]] == ["H-01"]
+        assert fix_set["findings"][0]["file"] == "src/Vault.sol"
+        assert fix_set["findings"][0]["line"] == 42
+
+    def test_bridges_reassigned_ids_via_traceability(self):
+        report = {
+            "findings": [{"id": "H-01", "title": "x"}],
+            "traceability": [{"findingId": "H-01", "sourceId": "F-042"}],
+        }
+        findings = {"findings": [{"id": "F-042", "file": "src/A.sol", "line": 10}]}
+        fix_set = resolve_fix_set(report, findings, {})
+        assert fix_set["findings"][0]["file"] == "src/A.sol"
+        assert fix_set["findings"][0]["line"] == 10
+
+    def test_falls_back_to_upstream_without_report(self):
+        findings = {"findings": [{"id": "H-01", "file": "a.sol", "line": 1}]}
+        assert resolve_fix_set({}, findings, {}) == findings
+        assert resolve_fix_set(None, findings, {}) == findings
+
+
+def test_run_remediation_verifies_delivered_report_set(tmp_path: Path) -> None:
+    """9A verifies exactly the delivered report findings, not the p4 pre-triage
+    set — a finding dropped during triage is no longer 'verified'. (#1231)"""
+    report = {"findings": [{"id": "H-01", "title": "reentrancy", "severity": "High"}]}
+    findings = {
+        "findings": [
+            {"id": "H-01", "file": "src/Vault.sol", "line": 42},
+            {"id": "L-09", "file": "src/Other.sol", "line": 7},
+        ],
+    }
+    with patch(
+        "audit_core.phases.p9_remediation.automated_remediation._collect_fix_commits",
+        return_value=[],
+    ):
+        result = run_automated_remediation(
+            tmp_path, findings, report=report, skip_tools=True,
+        )
+    assert [f.findingId for f in result.fixes] == ["H-01"]
+
+
+def test_run_remediation_sets_storage_layout_safe_from_review(tmp_path: Path) -> None:
+    """storageLayoutSafe is populated from the 9B review rather than left at the
+    permanent default True. (#1231)"""
+    report = {"findings": [{"id": "H-01", "title": "t", "severity": "High"}]}
+    prior_review = {"reviews": [{"findingId": "H-01", "storageLayoutSafe": False}]}
+    with patch(
+        "audit_core.phases.p9_remediation.automated_remediation._collect_fix_commits",
+        return_value=[],
+    ):
+        result = run_automated_remediation(
+            tmp_path, {}, report=report, prior_review=prior_review, skip_tools=True,
+        )
+    assert result.fixes[0].storageLayoutSafe is False

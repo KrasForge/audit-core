@@ -4478,8 +4478,15 @@ def _cmd_remediation_check(args: argparse.Namespace) -> None:
     p5_dir = output_dir / "p5_dynamic_analysis"
     p6_dir = output_dir / "p6_exploit_development"
     p7_dir = output_dir / "p7_severity_triage"
+    p8_dir = output_dir / "p8_reporting"
     p9_dir = output_dir / "p9_remediation"
 
+    # doc 9.1: the fix set is the delivered report.json findings[]; the p4/p7
+    # findings then only supply the source locus for that set (#1231).
+    report = _load_json(
+        getattr(args, "report", None), p8_dir / "report.json",
+        None, "report.json",
+    )
     findings = _load_json(
         args.findings, p4_dir / "findings.json",
         p7_dir / "triaged-findings.json", "findings.json",
@@ -4503,23 +4510,28 @@ def _cmd_remediation_check(args: argparse.Namespace) -> None:
         except (json.JSONDecodeError, OSError):
             pass
 
+    out_path = p9_dir / "remediation.json"
+    # Load any existing remediation up-front: its 9B review supplies the
+    # storageLayoutSafe evidence, and it is merged back to preserve 9B/9C
+    # fields on re-run. (#1231/#1219)
+    existing_rem = _load_json(None, out_path, None, "remediation.json")
+
     result = run_automated_remediation(
         repo,
         findings,
+        report=report,
         deployment_info=deployment_info,
         test_results=test_results,
         triage_results=triage,
         validated_findings=validated_findings,
+        prior_review=(existing_rem or {}).get("review"),
         fix_branch=args.fix_branch or "",
         base_branch=args.base_branch or "",
         output_dir=p9_dir,
         skip_tools=args.skip_tools,
     )
 
-    out_path = p9_dir / "remediation.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    # merge over any existing file so re-running 9A preserves 9B/9C fields (#1219)
-    existing_rem = _load_json(None, out_path, None, "remediation.json")
     merged_rem = merge_remediation(existing_rem or None, result.to_dict())
     _emit(out_path, merged_rem, markdown=getattr(args, "markdown", False))
 
@@ -7402,6 +7414,10 @@ def main() -> None:
         help="Phase 9A — automated remediation verification → remediation.json",
     )
     p_rc.add_argument("repo", type=Path, help="Path to the target repository")
+    p_rc.add_argument(
+        "--report", type=Path, default=None,
+        help="Delivered report.json (doc 9.1 fix set; default: p8_reporting/report.json)",
+    )
     p_rc.add_argument("--findings", type=Path, default=None)
     p_rc.add_argument("--test-results", type=Path, default=None, dest="test_results")
     p_rc.add_argument("--triage", type=Path, default=None)
