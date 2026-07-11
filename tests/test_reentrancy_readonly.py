@@ -45,6 +45,39 @@ contract Pool {
 }
 """
 
+# #1026: the external call is an interface-cast method call (IVault(v).withdraw());
+# the offline (no call-graph) path must still detect it.
+IFACE_CAST = """
+contract Pool {
+    uint256 private _reserve;
+    address vault;
+    function get_virtual_price() external view returns (uint256) {
+        return _reserve;
+    }
+    function remove_liquidity(uint256 amount) external {
+        IVault(vault).withdraw(amount);
+        _reserve -= amount;
+    }
+}
+"""
+
+# #1062: the writer's signature contains "view" as a substring (a return named
+# `preview`) but it mutates state — it must not be treated as a view function.
+SUBSTRING_VIEW = """
+contract Pool {
+    uint256 private _reserve;
+    function get_virtual_price() external view returns (uint256) {
+        return _reserve;
+    }
+    function remove_liquidity(uint256 amount) external returns (uint256 preview) {
+        (bool ok,) = msg.sender.call{value: amount}("");
+        require(ok);
+        _reserve -= amount;
+        preview = _reserve;
+    }
+}
+"""
+
 
 def _kinds(src: str):
     return find_read_only_reentrancy([("Pool.sol", src)])
@@ -66,6 +99,19 @@ def test_good_getter_quiet():
 
 def test_no_external_call_quiet():
     assert _kinds(NO_EXTERNAL_CALL) == []
+
+
+def test_interface_cast_external_call_flags():
+    # #1026: IVault(v).withdraw() is an external call on the offline path too.
+    findings = _kinds(IFACE_CAST)
+    assert findings and findings[0].state_var == "_reserve"
+    assert findings[0].sibling == "remove_liquidity"
+
+
+def test_returns_preview_not_treated_as_view():
+    # #1062: a mutating function returning `preview` is not a view function.
+    findings = _kinds(SUBSTRING_VIEW)
+    assert findings and findings[0].sibling == "remove_liquidity"
 
 
 def test_finding_to_dict_shape():
