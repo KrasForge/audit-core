@@ -33,6 +33,10 @@ class EntryPoint:
     name: str
     param_types: tuple[str, ...] = field(default_factory=tuple)
     mutability: str = ""  # view | pure | payable | nonpayable
+    # ABI return types parsed from the ``returns (...)`` clause, e.g.
+    # ``("address",)`` or ``("uint256", "uint256")``. Empty when the function
+    # declares no return (or the source lacked an explicit returns clause).
+    return_types: tuple[str, ...] = field(default_factory=tuple)
 
 
 def _is_fuzzable_uint(t: str) -> bool:
@@ -353,9 +357,19 @@ def fold_into_test_workspace(existing: dict | None, manifest: dict) -> dict:
 # -- artefact extraction + orchestration -------------------------------------
 
 _SRC_FUNC_RE = re.compile(r"function\s+(\w+)\s*\(([^)]*)\)([^{;]*)", re.DOTALL)
+_RETURNS_RE = re.compile(r"\breturns\s*\(([^)]*)\)", re.DOTALL)
 _DECL_RE = re.compile(
     r"\b(?:abstract\s+contract|contract|library|interface)\s+(\w+)")
 _INV_CATEGORIES = ("accounting", "authorization", "lifecycle", "economic")
+
+
+def _parse_types(decl: str) -> tuple[str, ...]:
+    """Extract the leading type token from each comma-separated declaration.
+
+    Handles both parameter and return lists: ``uint256 assets, address to`` →
+    ``("uint256", "address")``; ``bool`` → ``("bool",)``.
+    """
+    return tuple(p.strip().split()[0] for p in decl.split(",") if p.strip())
 
 
 def extract_entry_points(source_text: str) -> list[EntryPoint]:
@@ -373,10 +387,10 @@ def extract_entry_points(source_text: str) -> list[EntryPoint]:
             mut = "payable"
         else:
             mut = "nonpayable"
-        types = tuple(
-            p.strip().split()[0] for p in params.split(",") if p.strip()
-        )
-        eps.append(EntryPoint(name, types, mut))
+        types = _parse_types(params)
+        rm = _RETURNS_RE.search(mods)
+        returns = _parse_types(rm.group(1)) if rm else ()
+        eps.append(EntryPoint(name, types, mut, returns))
     return eps
 
 
