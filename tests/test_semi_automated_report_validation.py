@@ -281,6 +281,20 @@ class TestValidateCompleteness:
         assert results[0].complete is False
         assert len(results[0].missingFields) == 8
 
+    def test_empty_dict_poc_flagged_missing(self):
+        # A PoCInfo dict with empty file/command is an empty inline PoC and must
+        # be flagged; str(dict) is always truthy so the old check never did. (#1199)
+        f = {**COMPLETE_FINDING,
+             "poc": {"file": "", "command": "", "expectedOutput": ""}}
+        results = validate_completeness([f])
+        assert "PoC (inline)" in results[0].missingFields
+        assert results[0].complete is False
+
+    def test_dict_poc_with_file_is_present(self):
+        f = {**COMPLETE_FINDING, "poc": {"file": "test/Exploit.t.sol", "command": ""}}
+        results = validate_completeness([f])
+        assert "PoC (inline)" not in results[0].missingFields
+
     def test_empty_list(self):
         assert validate_completeness([]) == []
 

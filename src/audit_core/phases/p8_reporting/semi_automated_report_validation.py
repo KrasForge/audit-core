@@ -172,9 +172,13 @@ def validate_completeness(pre_filled: list[dict]) -> list[CompletenessCheck]:
         missing: list[str] = []
 
         for field_key, label in _REQUIRED_FIELDS:
-            raw = f.get(field_key) or ""
-            val = raw if isinstance(raw, str) else str(raw) if raw else ""
-            if not val.strip():
+            raw = f.get(field_key)
+            # A dict poc (PoCInfo) is "present" only if it carries a file/command;
+            # str(dict) is always truthy, so the old check could never flag an
+            # empty inline PoC as missing. Mirrors the 8B.4 normalization. (#1199)
+            if isinstance(raw, dict):
+                raw = raw.get("file") or raw.get("command") or ""
+            if not str(raw or "").strip():
                 missing.append(label)
 
         results.append(CompletenessCheck(
