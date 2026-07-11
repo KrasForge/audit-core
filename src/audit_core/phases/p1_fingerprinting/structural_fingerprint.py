@@ -167,6 +167,11 @@ def build_cfg(
     if not instructions:
         return CfgSummary(), []
 
+    # Map each instruction offset to its position in the flat list. This turns
+    # the per-block last-instruction lookup and the per-jump PUSH-target lookup
+    # from O(n) scans into O(1) dict hits, making build_cfg O(n) overall. (#933)
+    offset_to_index = {off: i for i, (off, _op, _imm) in enumerate(instructions)}
+
     # Find JUMPDEST targets
     jumpdests: set[int] = set()
     for off, op, _imm in instructions:
@@ -200,20 +205,21 @@ def build_cfg(
     back_edges = 0
 
     for bi, block in enumerate(blocks):
-        # Find the actual last instruction in this block by walking back
-        last_instr = None
-        for off, op, imm in reversed(instructions):
-            if block["start"] <= off < block["end"]:
-                last_instr = (off, op, imm)
-                break
-        if last_instr is None:
+        # The last instruction of a block is the one immediately before the
+        # next block's leader (leaders are instruction offsets), or the final
+        # instruction for the last block. O(1) via offset_to_index. (#933)
+        if bi + 1 < len(sorted_leaders):
+            last_idx = offset_to_index[sorted_leaders[bi + 1]] - 1
+        else:
+            last_idx = len(instructions) - 1
+        if last_idx < 0:
             continue
 
-        off, op, imm = last_instr
+        off, op, imm = instructions[last_idx]
 
         if op == _OPCODE_JUMP:
             # Unconditional jump — try to resolve target from preceding PUSH
-            target = _resolve_push_target(instructions, off)
+            target = _resolve_push_target(instructions, off, offset_to_index)
             if target is not None and target in leader_to_idx:
                 target_bi = leader_to_idx[target]
                 block["succs"].append(target)
@@ -223,7 +229,7 @@ def build_cfg(
 
         elif op == _OPCODE_JUMPI:
             # Conditional jump — fall-through + target
-            target = _resolve_push_target(instructions, off)
+            target = _resolve_push_target(instructions, off, offset_to_index)
             if target is not None and target in leader_to_idx:
                 target_bi = leader_to_idx[target]
                 block["succs"].append(target)
@@ -270,17 +276,21 @@ def build_cfg(
 
 
 def _resolve_push_target(
-    instructions: list[tuple[int, int, bytes]], jump_off: int
+    instructions: list[tuple[int, int, bytes]],
+    jump_off: int,
+    offset_to_index: dict[int, int],
 ) -> int | None:
-    """Find the PUSH value immediately before a JUMP/JUMPI."""
-    for i, (off, _op, _imm) in enumerate(instructions):
-        if off == jump_off:
-            # Look at previous instruction
-            if i > 0:
-                prev_off, prev_op, prev_imm = instructions[i - 1]
-                if _OPCODE_PUSH1 <= prev_op <= _OPCODE_PUSH32 and prev_imm:
-                    return int.from_bytes(prev_imm, "big")
-            return None
+    """Find the PUSH value immediately before a JUMP/JUMPI.
+
+    ``offset_to_index`` maps instruction offsets to their list index, so the
+    JUMP is located in O(1) instead of a linear scan per jump. (#933)
+    """
+    i = offset_to_index.get(jump_off)
+    if i is None or i == 0:
+        return None
+    _prev_off, prev_op, prev_imm = instructions[i - 1]
+    if _OPCODE_PUSH1 <= prev_op <= _OPCODE_PUSH32 and prev_imm:
+        return int.from_bytes(prev_imm, "big")
     return None
 
 
