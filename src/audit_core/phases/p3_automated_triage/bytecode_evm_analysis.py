@@ -13,6 +13,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shutil
+import tempfile
 from collections import Counter
 from math import log2
 from pathlib import Path
@@ -531,39 +533,119 @@ def _parse_whatsabi_output(raw: str, label: str) -> list[StaticAnalysisFinding]:
     return findings
 
 
+_WHATSABI_PACKAGE = "@shazow/whatsabi"
+
+# WhatsABI ships no CLI bin, so it must be driven as a library. ``abiFromBytecode``
+# recovers an ABI from *runtime bytecode alone* — no RPC / provider needed
+# (doc 3.1.3.1). The shim emits ``{"abi":[...]}`` on stdout; any failure to load
+# or execute WhatsABI throws, so Node exits non-zero and ``run_whatsabi`` records
+# a tool error distinct from a clean, empty result. Node resolves ``require`` from
+# the script's own directory, so installing the package beside the shim is enough
+# to make it importable. (#1036)
+_WHATSABI_SHIM = """\
+'use strict';
+const whatsabi = require('@shazow/whatsabi');
+const bytecode = process.argv[2] || '0x';
+const abi = whatsabi.abiFromBytecode(bytecode);
+process.stdout.write(JSON.stringify({ abi: abi }));
+"""
+
+
 def run_whatsabi(
     bytecodes: list[dict],
     repo: Path,
     *,
     output_dir: Path | None = None,
 ) -> StaticAnalysisRun:
-    """Run ``whatsabi`` via npx to extract ABIs from unverified bytecode."""
+    """Run ``whatsabi`` via a Node shim to extract ABIs from unverified bytecode.
+
+    WhatsABI is a JS *library* with no CLI bin, so the old
+    ``npx @shazow/whatsabi <bytecode>`` invocation always exited non-zero with
+    empty stdout — silently recorded as a clean, 0-finding run and thus
+    indistinguishable from "analysed, nothing found". Instead we install the
+    package into a temp dir and drive its ``abiFromBytecode`` (bytecode-only, no
+    RPC) from a Node shim. When the toolchain cannot run — npm install fails, or
+    Node cannot load/execute WhatsABI — the run is marked ``status="error"`` so
+    Phase 3.2 does not mistake a degraded run for a clean one. (#1036)
+    """
     all_findings: list[StaticAnalysisFinding] = []
+    command = f"npm install {_WHATSABI_PACKAGE} && node <shim> <bytecode>"
+    status = "ok"
+    error = ""
+    return_code: int | None = 0
 
-    for target in bytecodes:
-        label = target["label"]
-        bc = _clean_hex(target["bytecode"])
-        if not bc:
-            continue
+    def _mark_error(detail: str, rc: int | None) -> None:
+        nonlocal status, error, return_code
+        if status != "error":  # first failure wins
+            status, error, return_code = "error", detail[:200], rc
 
-        hex_bc = bc if bc.startswith("0x") else f"0x{bc}"
-        cmd = ["npx", "--yes", "@shazow/whatsabi", hex_bc]
-        _log(f"whatsabi {label}")
-        result = run(cmd, cwd=repo, timeout=60)
+    targets = [t for t in bytecodes if _clean_hex(t["bytecode"])]
+    if not targets:
+        # Nothing to analyse — a genuine no-op, neither an error nor a clean scan.
+        return StaticAnalysisRun(
+            tool="whatsabi", command=command, pathFilters=[], findings=[],
+        )
 
-        combined = (result.stdout or "") + "\n" + (result.stderr or "")
-        safe_label = re.sub(r"[^a-zA-Z0-9_-]", "_", label)
-        save_raw(output_dir, f"whatsabi-{safe_label}", combined)
+    workdir = Path(tempfile.mkdtemp(prefix="whatsabi-"))
+    try:
+        install = run(
+            ["npm", "install", "--prefix", str(workdir), _WHATSABI_PACKAGE,
+             "--no-audit", "--no-fund", "--loglevel=error"],
+            cwd=repo, timeout=180,
+        )
+        save_raw(
+            output_dir, "whatsabi-npm-install",
+            (install.stdout or "") + "\n" + (install.stderr or ""),
+        )
+        if install.returncode not in (0, None):
+            _mark_error(
+                f"npm install {_WHATSABI_PACKAGE} failed "
+                f"(exit {install.returncode}): {(install.stderr or '').strip()}",
+                install.returncode,
+            )
+        else:
+            shim = workdir / "whatsabi_shim.js"
+            shim.write_text(_WHATSABI_SHIM)
+            for target in targets:
+                label = target["label"]
+                bc = _clean_hex(target["bytecode"])
+                hex_bc = bc if bc.startswith("0x") else f"0x{bc}"
+                _log(f"whatsabi {label}")
+                result = run(["node", str(shim), hex_bc], cwd=repo, timeout=60)
 
-        all_findings.extend(_parse_whatsabi_output(result.stdout or "", label))
+                combined = (result.stdout or "") + "\n" + (result.stderr or "")
+                safe_label = re.sub(r"[^a-zA-Z0-9_-]", "_", label)
+                save_raw(output_dir, f"whatsabi-{safe_label}", combined)
 
-    _log(f"whatsabi: {len(all_findings)} findings across {len(bytecodes)} targets")
+                if result.returncode not in (0, None):
+                    # Shim could not load/run WhatsABI for this target — a tool
+                    # error, NOT a clean empty result.
+                    _mark_error(
+                        (result.stderr or "").strip()
+                        or f"whatsabi shim exited {result.returncode}",
+                        result.returncode,
+                    )
+                    continue
+
+                all_findings.extend(
+                    _parse_whatsabi_output(result.stdout or "", label)
+                )
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+    _log(
+        f"whatsabi: {len(all_findings)} findings across {len(targets)} targets "
+        f"(status={status})"
+    )
 
     return StaticAnalysisRun(
         tool="whatsabi",
-        command="npx @shazow/whatsabi <bytecode>",
+        command=command,
         pathFilters=[],
         findings=all_findings,
+        returnCode=return_code,
+        status=status,
+        error=error,
     )
 
 
