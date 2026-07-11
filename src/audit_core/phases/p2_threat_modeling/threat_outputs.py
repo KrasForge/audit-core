@@ -164,6 +164,42 @@ def _generate_escalation_paths(
                 ))
                 break  # one per actor pair
 
+    # Multi-actor combo: a compromised instant actor plus a *distinct* timelocked
+    # actor combine to effective admin — the timelock is the only guard, so an
+    # already-compromised instant key gives full control the moment it lapses
+    # (doc 2.4 §4.5 "compromised keeper + expired timelock → admin access").
+    dangerous = stealers + freezers + brickers
+    instant_actors = sorted({pm.actor for pm in dangerous if not pm.timelocked})
+    seen_combo: set[frozenset[str]] = set()
+    for tl in dangerous:
+        if not tl.timelocked:
+            continue
+        for other in instant_actors:
+            if other == tl.actor:
+                continue  # multi-actor combo requires *distinct* actors
+            pair = frozenset({tl.actor, other})
+            if pair in seen_combo:
+                continue
+            seen_combo.add(pair)
+            hypotheses.append(Hypothesis(
+                hypothesis=f"Compromised {other} plus {tl.actor}'s timelocked {tl.function}() (once the delay lapses) combine — multi-actor combo yields effective admin access",
+                riskCluster="privilege-escalation",
+                testStrategy="verify timelock delay + actor separation cannot be jointly defeated by a compromised instant actor front-running an expiring timelocked power",
+            ))
+
+    # Parameter cascading: a price/oracle parameter setter feeds a downstream
+    # valuation cascade (setOracle → mispriced collateral → liquidation cascade
+    # → insolvency), distinct from direct single-call extraction (doc 2.4 §4.5).
+    _cascade_params = ("oracle", "price")
+    for pm in privilege_matrix:
+        fn_norm = pm.function.lower().replace(" ", "").replace("_", "")
+        if any(kw in fn_norm for kw in _cascade_params):
+            hypotheses.append(Hypothesis(
+                hypothesis=f"{pm.actor} calls {pm.function}() to manipulate the price/oracle feed → mispriced positions → liquidation cascade → protocol insolvency — parameter cascading",
+                riskCluster="privilege-escalation",
+                testStrategy="fork-simulate an adversarial oracle/price update; measure liquidation cascade depth and solvency impact",
+            ))
+
     return hypotheses
 
 
