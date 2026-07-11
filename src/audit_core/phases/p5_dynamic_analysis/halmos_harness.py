@@ -83,6 +83,25 @@ def _drive_calls(entry_points: list[EntryPoint]) -> list[str]:
     return lines
 
 
+def _bind_symbolic_holder(expression: str, ident: str) -> tuple[str, list[str]]:
+    """Rebind ``address(this)`` holder references to a symbolic actor.
+
+    In the generated harness ``address(this)`` is the ``HalmosChecks`` test
+    contract, which is never funded, so a seeded invariant such as
+    ``target.balanceOf(address(this)) <= target.totalSupply()`` collapses to
+    ``0 <= supply`` — a vacuous, unconditional PASS that surfaces as a false
+    ``provenProperty`` (#1135). Substituting a fresh Halmos symbolic address
+    makes Halmos quantify the property over *every* holder, so a passing run
+    proves the real bound instead of a tautology. Returns the rewritten
+    expression and any ``svm.createAddress`` declarations it introduces.
+    """
+    if "address(this)" not in expression:
+        return expression, []
+    holder = f"_holder_{ident}"
+    decls = [f'        address {holder} = svm.createAddress("{holder}");']
+    return expression.replace("address(this)", holder), decls
+
+
 def _check_function(inv: Invariant, seen: set[str], drives: bool) -> list[str]:
     ident = _ident(inv.id)
     base = ident
@@ -94,12 +113,14 @@ def _check_function(inv: Invariant, seen: set[str], drives: bool) -> list[str]:
 
     desc = inv.description.replace("\n", " ").strip()
     if inv.expression.strip():
+        expr, holder_decls = _bind_symbolic_holder(inv.expression, ident)
         lines = [f"    function check_{ident}() public {{"]
         if desc:
             lines.append(f"        // {desc}")
         if drives:
             lines.append("        _symbolicActions();")
-        lines.append(f'        assertTrue({inv.expression}, "{inv.id}");')
+        lines += holder_decls
+        lines.append(f'        assertTrue({expr}, "{inv.id}");')
         lines.append("    }")
     else:
         # No machine-checkable expression yet: emit a stub so the reviewer fills

@@ -94,6 +94,34 @@ class TestGenerate:
         assert 'bytes8(svm.createBytes32("f_p0"))' in src
         assert 'bytes16(svm.createBytes32("f_p1"))' in src
 
+    def test_seeded_address_this_holder_is_non_vacuous(self):
+        # A seeded ERC20 supply bound written against address(this) is vacuous
+        # in the symbolic harness: address(this) is the never-funded HalmosChecks
+        # contract, so target.balanceOf(address(this)) <= totalSupply() is just
+        # 0 <= supply, an unconditional PASS → false provenProperty (#1135). The
+        # holder must be rebound to a Halmos symbolic address so the assertion
+        # quantifies over every holder rather than a constant-true placeholder.
+        invs = [Invariant(
+            "erc20_balance_within_supply",
+            "target.balanceOf(address(this)) <= target.totalSupply()",
+            "no single balance exceeds total supply")]
+        src = hh.generate_halmos_tests(invs, [], "Token", "src/Token.sol")
+        check = src.split("check_erc20_balance_within_supply")[1]
+        # the vacuous never-funded holder is gone from the assertion
+        assert "balanceOf(address(this))" not in check
+        # a symbolic holder is declared and used in the (still real) bound
+        assert 'address _holder_erc20_balance_within_supply = ' \
+               'svm.createAddress("_holder_erc20_balance_within_supply");' in src
+        assert (
+            'assertTrue(target.balanceOf(_holder_erc20_balance_within_supply) '
+            '<= target.totalSupply(), "erc20_balance_within_supply");') in src
+
+    def test_expression_without_address_this_is_unchanged(self):
+        invs = [Invariant("solvency", "target.totalAssets() >= 0", "solvent")]
+        src = hh.generate_halmos_tests(invs, [], "Vault", "src/Vault.sol")
+        assert 'assertTrue(target.totalAssets() >= 0, "solvency");' in src
+        assert "createAddress" not in src
+
     def test_expressionless_invariant_becomes_todo_stub(self):
         invs = [Invariant("mystery", "", "hard to encode")]
         src = hh.generate_halmos_tests(invs, [], "Vault", "src/Vault.sol")
