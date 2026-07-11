@@ -240,6 +240,9 @@ _ZERO_SUPPLY_RE = re.compile(
 _INFLATION_GUARD_RE = re.compile(
     r"MINIMUM_LIQUIDITY|_?decimalsOffset|virtualShares|virtual_shares|"
     r"deadShares|DEAD_SHARES|_decimalsOffset")
+# Contract / library boundary, so the first-depositor check scopes per contract:
+# a sibling vault's mitigation must not mask an unguarded one. (#1064)
+_CONTRACT_RE = re.compile(r"\b(?:contract|library|interface)\s+\w+")
 
 
 @dataclass(frozen=True)
@@ -280,6 +283,21 @@ def _match_brace(text: str, open_brace: int) -> int:
     return len(text)
 
 
+def _contract_spans(text: str) -> list[tuple[int, int]]:
+    """(start, end) char offsets of each contract/library body via brace matching.
+
+    Falls back to the whole text when no contract wrapper is present, so a bare
+    snippet is still analysed as a single unit.
+    """
+    spans: list[tuple[int, int]] = []
+    for m in _CONTRACT_RE.finditer(text):
+        brace = text.find("{", m.end())
+        if brace == -1:
+            continue
+        spans.append((brace, _match_brace(text, brace) + 1))
+    return spans or [(0, len(text))]
+
+
 def find_precision_shapes(source_text: str, file: str = "") -> list[PrecisionIssue]:
     """Detect the well-known precision-loss shapes Slither does not report."""
     issues: list[PrecisionIssue] = []
@@ -308,13 +326,19 @@ def find_precision_shapes(source_text: str, file: str = "") -> list[PrecisionIss
                 "quotient can underflow or skew the subtraction",
             ))
 
-    # 3. First-depositor inflation: a zero-supply branch with no mitigation.
-    if not _INFLATION_GUARD_RE.search(source_text):
-        zm = _ZERO_SUPPLY_RE.search(source_text)
+    # 3. First-depositor inflation: a zero-supply branch with no mitigation,
+    #    scoped per contract so a sibling vault's mitigation cannot mask an
+    #    unguarded vault in the same file. (#1064)
+    for c_start, c_end in _contract_spans(source_text):
+        scope = source_text[c_start:c_end]
+        if _INFLATION_GUARD_RE.search(scope):
+            continue
+        zm = _ZERO_SUPPLY_RE.search(scope)
         if zm:
+            pos = c_start + zm.start()
             issues.append(PrecisionIssue(
-                "first-depositor-inflation", file, _line_of(source_text, zm.start()),
-                source_text[zm.start():zm.start() + 80].replace("\n", " ").strip(),
+                "first-depositor-inflation", file, _line_of(source_text, pos),
+                source_text[pos:pos + 80].replace("\n", " ").strip(),
                 "zero-supply first-deposit branch without a minimum-shares or "
                 "offset mitigation invites share-price inflation",
             ))
