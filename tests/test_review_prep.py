@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from subprocess import CompletedProcess
 from unittest.mock import patch
 
 from audit_core.models import (
@@ -395,6 +396,80 @@ def test_graph_delegatecall_boundary_flagged(tmp_path: Path) -> None:
     assert graph_check.passed is False
     assert any("delegatecall boundary" in f.lower()
                and "Proxy.fallback" in f for f in graph_check.findings)
+
+
+# ── 4A.4 slither-check-upgradeability (#1087) ────────────────────────────
+
+_MOD = "audit_core.phases.p4_manual_review.automated_review_prep"
+
+
+def _only_slither(name: str) -> bool:
+    # slither available, forge not — isolates the slither-check path.
+    return name == "slither"
+
+
+def test_slither_upgradeability_errored_run_not_passed(tmp_path: Path) -> None:
+    # #1087: slither-check-upgradeability needs a ContractName. An argparse/tool
+    # error must carry the contract name yet NOT be scored as passed (a run that
+    # never executed says nothing about upgrade safety).
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, cwd, timeout=0, env=None):
+        calls.append(cmd)
+        if cmd[0] == "slither-check-upgradeability":
+            return CompletedProcess(
+                cmd, returncode=2, stdout="",
+                stderr="usage: slither-check-upgradeability ...\n"
+                       "error: the following arguments are required: contract_name",
+            )
+        return CompletedProcess(cmd, returncode=0, stdout="INFO:Slither:done", stderr="")
+
+    with patch(f"{_MOD}.which", side_effect=_only_slither), \
+         patch(f"{_MOD}.run", side_effect=fake_run):
+        checks = check_upgradeability(
+            tmp_path, skip_tools=False,
+            fingerprint={"scope": {"contracts": ["src/Vault.sol:Vault"]}},
+        )
+
+    upg = next(c for c in checks if c.tool == "slither-upgrade-patterns")
+    scu = next(c for c in calls if c and c[0] == "slither-check-upgradeability")
+    assert "Vault" in scu  # command carries a bare contract name
+    assert upg.passed is False  # errored run is not passed
+    assert any("inconclusive" in f for f in upg.findings)
+
+
+def test_slither_upgradeability_clean_run_passed(tmp_path: Path) -> None:
+    # #1087: a genuine clean execution (both tools rc 0, no error markers) is
+    # reported as passed.
+    def fake_run(cmd, cwd, timeout=0, env=None):
+        return CompletedProcess(cmd, returncode=0, stdout="INFO:Slither:0 results", stderr="")
+
+    with patch(f"{_MOD}.which", side_effect=_only_slither), \
+         patch(f"{_MOD}.run", side_effect=fake_run):
+        checks = check_upgradeability(
+            tmp_path, skip_tools=False,
+            fingerprint={"scope": {"contracts": ["Vault"]}},
+        )
+    upg = next(c for c in checks if c.tool == "slither-upgrade-patterns")
+    assert upg.passed is True
+
+
+def test_slither_upgradeability_no_contract_skipped_not_passed(tmp_path: Path) -> None:
+    # #1087: with no resolvable proxy/impl contract, skip (do not pass) and do
+    # not invoke slither-check-upgradeability with a bare '.'.
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, cwd, timeout=0, env=None):
+        calls.append(cmd)
+        return CompletedProcess(cmd, returncode=0, stdout="INFO:Slither:done", stderr="")
+
+    with patch(f"{_MOD}.which", side_effect=_only_slither), \
+         patch(f"{_MOD}.run", side_effect=fake_run):
+        checks = check_upgradeability(tmp_path, skip_tools=False, fingerprint={})
+    upg = next(c for c in checks if c.tool == "slither-upgrade-patterns")
+    assert upg.passed is False
+    assert any("skipped" in f for f in upg.findings)
+    assert not any(c and c[0] == "slither-check-upgradeability" for c in calls)
 
 
 # ── 4A.5 gas patterns ───────────────────────────────────────────────────

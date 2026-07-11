@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 from pathlib import Path
 
 from audit_core.models import (
@@ -732,7 +733,8 @@ def check_upgradeability(
     if is_soroban:
         checks.append(_wasm_upgrade_check(repo))
     elif which("slither"):
-        checks.append(_slither_upgrade_check(repo))
+        contract = _resolve_upgrade_contract(fingerprint, scope)
+        checks.append(_slither_upgrade_check(repo, contract))
 
         # Forge storage layout check
         if which("forge"):
@@ -806,32 +808,145 @@ def _wasm_upgrade_check(repo: Path) -> UpgradeCheck:
     )
 
 
-def _slither_upgrade_check(repo: Path) -> UpgradeCheck:
+def _bare_contract_name(raw: str) -> str:
+    """Reduce a scope/fingerprint contract entry to a bare contract name.
+
+    Accepts ``Foo``, ``Foo.sol``, ``src/Foo.sol`` or crytic's ``src/Foo.sol:Foo``
+    form and returns ``Foo`` — the identifier ``slither-check-upgradeability``
+    expects as its ``ContractName`` positional. (#1087)
+    """
+    name = raw.strip()
+    if ":" in name:                  # crytic "path:Name"
+        name = name.rsplit(":", 1)[-1]
+    name = name.rsplit("/", 1)[-1]   # drop any directory prefix
+    if name.endswith(".sol"):
+        name = name[:-len(".sol")]
+    return name.strip()
+
+
+def _resolve_upgrade_contract(
+    fingerprint: dict | None, scope: dict | None = None,
+) -> str | None:
+    """Resolve a contract name for ``slither-check-upgradeability`` (doc §4A.4).
+
+    Prefers an explicit proxy/implementation pair, then the in-scope contract
+    list carried on the fingerprint/scope.  Returns ``None`` when nothing is
+    resolvable, so the caller skips — rather than falsely passes — the upgrade
+    validator that cannot run without a ``ContractName``. (#1087)
+    """
+    fp = fingerprint or {}
+
+    # Explicit proxy/implementation pairs, if surfaced onto the fingerprint.
+    for pair in fp.get("proxyImplementationPairs") or []:
+        if isinstance(pair, dict):
+            name = pair.get("implementation") or pair.get("proxy")
+            if isinstance(name, str) and name.strip():
+                return _bare_contract_name(name)
+
+    # In-scope contract lists: Fingerprint.scope.contracts, the separate scope
+    # dict, then a top-level contracts list (non-EVM fingerprints).
+    for lst in (
+        (fp.get("scope") or {}).get("contracts"),
+        (scope or {}).get("contracts"),
+        fp.get("contracts"),
+    ):
+        if isinstance(lst, list):
+            for name in lst:
+                if isinstance(name, str) and name.strip():
+                    return _bare_contract_name(name)
+
+    # scope.target single-contract descriptor.
+    target = (scope or {}).get("target")
+    if isinstance(target, dict):
+        name = target.get("contract") or target.get("name")
+        if isinstance(name, str) and name.strip():
+            return _bare_contract_name(name)
+
+    return None
+
+
+# argparse/usage/crash signatures that mean a slither invocation never actually
+# ran its analysis (as opposed to running and reporting findings). (#1087)
+_SLITHER_EXEC_ERROR_MARKERS = (
+    "the following arguments are required",  # missing positional (e.g. ContractName)
+    "unrecognized arguments",
+    "invalid choice",
+    "error: argument",
+    "traceback (most recent call last)",     # tool crash
+)
+
+
+def _slither_run_errored(result: subprocess.CompletedProcess) -> bool:
+    """Whether a slither invocation failed to *execute* its analysis.
+
+    An argparse/usage error, a crash, or the runner's timeout sentinel tells us
+    nothing about upgrade safety, so such a run must never be scored as
+    ``passed``.  Legitimate detector output (which reports findings) contains
+    none of these markers. (#1087)
+    """
+    if result.returncode == 124:  # runner timeout sentinel
+        return True
+    blob = f"{result.stdout or ''}\n{result.stderr or ''}".lower()
+    return any(marker in blob for marker in _SLITHER_EXEC_ERROR_MARKERS)
+
+
+def _collect_slither_lines(stdout: str | None, findings: list[str]) -> None:
+    for line in (stdout or "").strip().splitlines():
+        line = line.strip()
+        if line and not line.startswith("INFO:") and not line.startswith("Compilation"):
+            findings.append(line)
+
+
+def _slither_upgrade_check(
+    repo: Path, contract: str | None = None,
+) -> UpgradeCheck:
+    """4A.4 — Slither upgrade-pattern detectors + ``slither-check-upgradeability``.
+
+    ``slither-check-upgradeability`` requires a ``ContractName`` positional
+    (doc §4A.4); without it the tool argparse-errors and the real upgrade
+    validation never runs.  We pass the resolved proxy/implementation contract,
+    gate ``passed`` on a run that actually *executed* (not the exit code alone),
+    and skip — rather than pass — when no contract name is resolvable. (#1087)
+    """
+    findings: list[str] = []
+
+    # Slither upgrade-pattern detectors.
     result = run(
         ["slither", ".", "--detect", "uninitialized-state,incorrect-modifier,suicidal,unimplemented-functions"],
         cwd=repo,
         timeout=120,
     )
+    slither_errored = _slither_run_errored(result)
+    if slither_errored:
+        findings.append("slither detector run did not execute — result inconclusive")
+    else:
+        _collect_slither_lines(result.stdout, findings)
 
-    result2 = run(
-        ["slither-check-upgradeability", "."],
-        cwd=repo,
-        timeout=120,
-    )
+    # slither-check-upgradeability needs a ContractName; skip cleanly if none.
+    if contract:
+        result2 = run(
+            ["slither-check-upgradeability", ".", contract],
+            cwd=repo,
+            timeout=120,
+        )
+        if _slither_run_errored(result2):
+            findings.append(
+                f"slither-check-upgradeability did not execute for '{contract}' "
+                "(argparse/tool error) — upgrade validation inconclusive"
+            )
+            upgrade_passed = False
+        else:
+            _collect_slither_lines(result2.stdout, findings)
+            upgrade_passed = result2.returncode == 0
+    else:
+        findings.append(
+            "slither-check-upgradeability skipped — no proxy/implementation "
+            "contract resolvable from fingerprint/scope"
+        )
+        upgrade_passed = False  # skipped is not passed
 
-    findings: list[str] = []
-    passed = result.returncode == 0 and result2.returncode == 0
-    if result.stdout:
-        for line in result.stdout.strip().splitlines():
-            line = line.strip()
-            if line and not line.startswith("INFO:") and not line.startswith("Compilation"):
-                findings.append(line)
-
-    if result2.stdout:
-        for line in result2.stdout.strip().splitlines():
-            line = line.strip()
-            if line and not line.startswith("INFO:") and not line.startswith("Compilation"):
-                findings.append(line)
+    # passed only when both analyses genuinely executed and were clean.
+    passed = (not slither_errored) and result.returncode == 0 and upgrade_passed
 
     return UpgradeCheck(
         tool="slither-upgrade-patterns",
