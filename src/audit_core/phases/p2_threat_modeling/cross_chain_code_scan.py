@@ -293,6 +293,35 @@ _ENDPOINT_DEDUP_RE = re.compile(
     r"|@layerzerolabs/oapp-evm",
 )
 
+# LayerZero-v2 ULN security stack (bug class 11.13): a message is only as
+# trustworthy as its *required-DVN* set. A safe verification stack requires ≥2
+# independent required DVNs; a single required DVN (requiredDVNCount 0/1, or a
+# one-element requiredDVNs array) means one faulty or compromised DVN can
+# unilaterally verify — i.e. forge or censor — a cross-chain message.
+_DVN_CONFIG_RE = re.compile(
+    r"\b(UlnConfig|requiredDVN|optionalDVN|setUlnConfig|setDVN|DVNConfig)\b",
+)
+_WEAK_DVN_THRESHOLD_RE = re.compile(
+    # requiredDVNCount = 0 / 1  (struct-literal `requiredDVNCount: 1` or assign)
+    r"\brequiredDVNCount\s*[:=]\s*(?:uint8\s*\(\s*)?[01]\b"
+    # requiredDVNs = new address[](0|1)  — single/empty required-DVN allocation
+    r"|\brequiredDVNs\s*[:=]\s*new\s+address\[\]\s*\(\s*[01]\s*\)"
+    # requiredDVNs = [singleAddr]  — one-element inline array (no comma)
+    r"|\brequiredDVNs\s*[:=]\s*\[\s*[^,\[\]]+\s*\]",
+)
+
+# lzCompose ordering/reentrancy (bug class 11.14): LayerZero-v2 delivers compose
+# as a SEPARATE message (endpoint.sendCompose → a later lzCompose call), so the
+# revert-blocking axis is NOT the relevant risk — lzCompose runs in its own
+# transaction against already-mutated state and needs reentrancy protection and
+# effects-before-interactions ordering. Full proof is a manual review; here we
+# surface the compose handler and whether it carries a reentrancy guard.
+_COMPOSE_FN_RE = re.compile(r"function\s+(lzCompose|_lzCompose)\s*\(")
+_REENTRANCY_GUARD_RE = re.compile(
+    r"\b(nonReentrant|ReentrancyGuard|_reentrancyGuard|_nonReentrantBefore|"
+    r"_status\s*==|_locked\b|locked\s*==|noReentrant)\b",
+)
+
 
 # ---------------------------------------------------------------------------
 #  Scanner: Message Lifecycle Patterns
@@ -918,6 +947,135 @@ def _detect_unbounded_retry(
     return bugs
 
 
+def _detect_weak_dvn_threshold(
+    repo: Path,
+    files: list[Path],
+) -> list[CrossChainBugCandidate]:
+    """Detect LayerZero-v2 ULN configs with a below-threshold DVN security stack.
+
+    A safe verification stack requires ≥2 independent required DVNs. A single
+    required DVN (``requiredDVNCount`` of 0/1, a one-element ``requiredDVNs``
+    array, or a ``new address[](0|1)`` allocation) collapses the stack to a
+    single point of trust: one faulty or compromised DVN can forge or censor
+    cross-chain messages. Scoped to files that actually configure a ULN/DVN
+    stack so generic ``setConfig`` surfaces don't false-positive. (bug class
+    11.13)
+    """
+    bugs: list[CrossChainBugCandidate] = []
+
+    for fpath in files:
+        try:
+            text = fpath.read_text(errors="replace")
+        except OSError:
+            continue
+        # Only consider files that actually configure a ULN/DVN stack.
+        if not _DVN_CONFIG_RE.search(text):
+            continue
+        m = _WEAK_DVN_THRESHOLD_RE.search(text)
+        if not m:
+            continue
+        line_num = text[:m.start()].count("\n") + 1
+        lines = text.splitlines()
+        line_text = lines[line_num - 1] if line_num <= len(lines) else ""
+        bugs.append(CrossChainBugCandidate(
+            id=f"weak-dvn-threshold-{fpath.stem}-L{line_num}",
+            category="weak-dvn-threshold",
+            severity="high",
+            file=_rel(fpath, repo),
+            line=line_num,
+            contract=fpath.stem,
+            snippet=line_text.strip()[:200],
+            description=(
+                "LayerZero ULN security stack configured below a safe DVN "
+                "threshold (single/zero required DVN); one faulty or "
+                "compromised DVN can unilaterally verify — forge or censor — "
+                "a cross-chain message"
+            ),
+            hypothesis=(
+                "Require at least two independent required DVNs so no single "
+                "DVN can unilaterally verify a cross-chain message; validate "
+                "the required-DVN threshold of the ULN send/receive config"
+            ),
+        ))
+
+    return bugs
+
+
+def _detect_compose_ordering_review(
+    repo: Path,
+    oapp_hits: list[OAppFeatureHit],
+    files: list[Path],
+) -> list[CrossChainBugCandidate]:
+    """Surface lzCompose ordering/reentrancy for review (bug class 11.14).
+
+    LayerZero-v2 delivers compose as a *separate* message (``sendCompose`` →
+    a later ``lzCompose`` call), so the compose-revert axis is not the relevant
+    risk: ``lzCompose`` executes in its own transaction against already-mutated
+    state and must guard against reentrancy and apply state effects before
+    external interactions. Full ordering/reentrancy proof is a manual-review
+    item; this pass marks each compose *handler* and reports whether it carries
+    a reentrancy guard (unguarded → medium, guarded → residual low review).
+    """
+    bugs: list[CrossChainBugCandidate] = []
+
+    has_compose = any(h.feature == "hasComposeHook" for h in oapp_hits)
+    if not has_compose:
+        return bugs
+
+    for fpath in files:
+        try:
+            text = fpath.read_text(errors="replace")
+        except OSError:
+            continue
+        m = _COMPOSE_FN_RE.search(text)
+        if not m:
+            # `hasComposeHook` may be set by a compose *sender* (sendCompose /
+            # composeMsg) with no lzCompose handler to review — skip those.
+            continue
+        line_num = text[:m.start()].count("\n") + 1
+        lines = text.splitlines()
+        body = _function_extent(lines, line_num - 1)
+        guarded = bool(_REENTRANCY_GUARD_RE.search(body))
+        line_text = lines[line_num - 1] if line_num <= len(lines) else ""
+        if guarded:
+            severity = "low"
+            guard_note = (
+                "has a reentrancy guard, but state-update ordering "
+                "(effects-before-interactions) across the separate compose "
+                "delivery still needs manual review"
+            )
+        else:
+            severity = "medium"
+            guard_note = (
+                "has no reentrancy guard on the compose path; because "
+                "lzCompose is delivered as a separate message against "
+                "already-mutated state, verify reentrancy safety and "
+                "effects-before-interactions ordering"
+            )
+        bugs.append(CrossChainBugCandidate(
+            id=f"compose-ordering-{fpath.stem}-L{line_num}",
+            category="compose-ordering-review",
+            severity=severity,
+            file=_rel(fpath, repo),
+            line=line_num,
+            contract=fpath.stem,
+            function=m.group(1),
+            snippet=line_text.strip()[:200],
+            description=(
+                f"lzCompose handler {guard_note}. LayerZero-v2 separate-compose "
+                f"delivery makes ordering/reentrancy — not revert-blocking — "
+                f"the relevant risk axis (manual-review item, bug class 11.14)"
+            ),
+            hypothesis=(
+                "lzCompose runs in its own transaction after lzReceive; guard "
+                "it against reentrancy and apply state effects before external "
+                "calls or token transfers"
+            ),
+        ))
+
+    return bugs
+
+
 # ---------------------------------------------------------------------------
 #  Graph-analysis correlation passes
 # ---------------------------------------------------------------------------
@@ -1133,7 +1291,9 @@ def scan_cross_chain_code(
     bugs.extend(_detect_config_no_grace(config_hits))
     bugs.extend(_detect_unguarded_config_setter(config_hits))
     bugs.extend(_detect_compose_revert_risk(repo, oapp_hits, files))
+    bugs.extend(_detect_compose_ordering_review(repo, oapp_hits, files))
     bugs.extend(_detect_unbounded_retry(repo, oapp_hits, files))
+    bugs.extend(_detect_weak_dvn_threshold(repo, files))
 
     # Phase 3: Graph-analysis correlation (when available)
     ga = graph_analysis or {}
