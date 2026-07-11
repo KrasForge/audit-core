@@ -1444,6 +1444,33 @@ def _compute_coverage_delta(
     return delta
 
 
+# Harness/test prefixes stripped from an invariant name before keying, so a
+# fuzz-run function name (``invariant_total_supply``) reduces to the same token
+# as the invariant prose it verifies (``total supply``). Longest first.
+_INV_KEY_PREFIXES = (
+    "invariant", "property", "testfuzz", "echidna", "medusa",
+    "assert", "check", "test", "fuzz", "prop",
+)
+_INV_KEY_PREFIX_RE = re.compile(
+    r"^(?:" + "|".join(_INV_KEY_PREFIXES) + r")[_\s-]+",
+    re.IGNORECASE,
+)
+
+
+def _invariant_match_key(text: str) -> str:
+    """Reduce an invariant name or prose to a stable match key.
+
+    Matching tested-vs-untested invariants by exact prose never linked a fuzz
+    harness's function name (``invariant_TotalSupply``) to the invariant
+    description it verifies (``Total supply``), so every invariant looked
+    untested (#1128). This lowercases, drops a single leading harness/test
+    prefix, and removes all non-alphanumeric characters so both sides reduce
+    to the same comparable token. Returns ``""`` for empty/blank input.
+    """
+    stripped = _INV_KEY_PREFIX_RE.sub("", (text or "").strip(), count=1)
+    return re.sub(r"[^a-z0-9]", "", stripped.lower())
+
+
 def aggregate_results(
     output_dir: Path | None,
     test_prep: dict,
@@ -1475,7 +1502,7 @@ def aggregate_results(
 
     # Scan for test result files using the 5C scanner
     detected = scan_result_files(output_dir)
-    tested_props: set[str] = set()
+    tested_keys: set[str] = set()
     run_coverages: list[float] = []
 
     for path, fmt in detected:
@@ -1489,21 +1516,26 @@ def aggregate_results(
             agg["totalViolations"] += len(viols)
             agg["totalProven"] += len(proven)
             for r in runs:
-                if r.property:
-                    tested_props.add(r.property.strip().lower())
+                key = _invariant_match_key(r.property)
+                if key:
+                    tested_keys.add(key)
                 pct = _parse_coverage_pct(getattr(r, "coverage", "") or "")
                 if pct is not None:
                     run_coverages.append(pct)
 
-    agg["testedInvariants"] = len(tested_props)
+    agg["testedInvariants"] = len(tested_keys)
 
-    # Count untested from test_prep discovered invariants
+    # Count untested from test_prep discovered invariants. Match by a stable
+    # normalized key (not exact prose) so an invariant verified by a harness
+    # whose function name differs from the prose is not miscounted as untested
+    # (#1128). ``discoveredInvariants`` already carries every seeded source
+    # (template + LLM), so all are considered here.
     discovered = test_prep.get("discoveredInvariants") or []
     untested_count = 0
     for inv in discovered:
         if isinstance(inv, dict):
-            prop = (inv.get("property", "") or "").strip().lower()
-            if prop and prop not in tested_props:
+            key = _invariant_match_key(inv.get("property", "") or "")
+            if key and key not in tested_keys:
                 untested_count += 1
     agg["untestedInvariants"] = untested_count
 
