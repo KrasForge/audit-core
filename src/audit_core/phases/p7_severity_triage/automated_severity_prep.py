@@ -74,6 +74,46 @@ def _has_real_poc(finding: dict) -> bool:
     return bool(poc)
 
 
+# Failing p5 test-run verdicts that mean "the exploit fired" (used when a
+# producer records the reproduction on a testRun rather than a violation entry).
+_REPRODUCED_RUN_RESULTS = frozenset({
+    "fail", "failed", "violated", "violation", "broken", "counterexample",
+})
+
+
+def _reproduced_finding_ids(test_results: dict | None) -> set[str]:
+    """Finding ids that p5 dynamic analysis objectively reproduced.
+
+    ``test-results.json`` records a p5 *violation* — a safety invariant that was
+    broken, i.e. the exploit fires — tagged with the originating ``findingId``
+    (:class:`~audit_core.models.Violation`). A finding whose id appears here has
+    an exploit p5 *actually* reproduced: objective corroboration for
+    ``hasPoc`` / ``realistic`` independent of the finding's own PoC prose.
+
+    Returns an empty set when ``test-results.json`` is empty/absent (p5 did not
+    run) so callers degrade gracefully to the intrinsic PoC signal instead of
+    downgrading findings merely because no dynamic run happened. (#1263)
+    """
+    if not isinstance(test_results, dict):
+        return set()
+    ids: set[str] = set()
+    for v in test_results.get("violations") or []:
+        if isinstance(v, dict):
+            fid = str(v.get("findingId") or "").strip()
+            if fid:
+                ids.add(fid)
+    # Some producers attach the reproduction to a failing test run rather than a
+    # dedicated violation entry; honour a finding-tagged failing run too.
+    for run in test_results.get("testRuns") or []:
+        if not isinstance(run, dict):
+            continue
+        fid = str(run.get("findingId") or "").strip()
+        result = str(run.get("result") or "").strip().lower()
+        if fid and result in _REPRODUCED_RUN_RESULTS:
+            ids.add(fid)
+    return ids
+
+
 def _infer_access_level(finding: dict) -> str:
     """Infer access level from finding metadata."""
     actor = (finding.get("requiredActor") or finding.get("actor") or "").lower()
@@ -167,14 +207,23 @@ _TRUST_VIOLATION_CLASSIFICATIONS = frozenset({"trust-violation"})
 def prefill_triage(
     prep_findings: list[SeverityPrepFinding],
     findings: list[dict],
+    test_results: dict | None = None,
 ) -> None:
-    """7A.2 — Pre-populate triage question answers from finding metadata."""
+    """7A.2 — Pre-populate triage question answers from finding metadata.
+
+    ``realistic`` is corroborated against p5 dynamic analysis: a finding whose
+    exploit p5 actually reproduced (``test_results`` violation tagged with its
+    id) is realistic on objective evidence. When p5 did not run, we fall back to
+    the intrinsic PoC signal rather than downgrading. (#1263)
+    """
     # Build lookup for original finding data
     finding_map: dict[str, dict] = {}
     for f in findings:
         fid = f.get("id") or f.get("candidateId") or ""
         if fid:
             finding_map[fid] = f
+
+    reproduced_ids = _reproduced_finding_ids(test_results)
 
     for spf in prep_findings:
         orig = finding_map.get(spf.findingId, {})
@@ -184,8 +233,13 @@ def prefill_triage(
         # Permissionless
         spf.triagePreFill.permissionless = (spf.accessLevel == "permissionless")
 
-        # Realistic — has PoC
-        spf.triagePreFill.realistic = _has_real_poc(orig)
+        # Realistic — an intrinsic PoC OR a p5 reproduction of this finding.
+        # Corroborating against test-results keeps a finding p5 could not (or did
+        # not) reproduce from being asserted realistic on prose alone, while a
+        # reproduced exploit with no intrinsic PoC prose is still realistic.
+        spf.triagePreFill.realistic = (
+            _has_real_poc(orig) or spf.findingId in reproduced_ids
+        )
 
         # Protocol-wide
         spf.triagePreFill.protocolWide = (
@@ -264,18 +318,27 @@ _NUMERIC_PATTERN = re.compile(
 def score_confidence(
     prep_findings: list[SeverityPrepFinding],
     findings: list[dict],
+    test_results: dict | None = None,
 ) -> None:
-    """7A.3 — Score finding confidence based on evidence signals."""
+    """7A.3 — Score finding confidence based on evidence signals.
+
+    ``hasPoc`` is corroborated against p5: a finding p5 reproduced (a
+    ``test_results`` violation tagged with its id) counts as PoC-backed even if
+    its own PoC prose is empty, and a finding is not fabricated as PoC-backed on
+    prose alone. Degrades to the intrinsic signal when p5 did not run. (#1263)
+    """
     finding_map: dict[str, dict] = {}
     for f in findings:
         fid = f.get("id") or f.get("candidateId") or ""
         if fid:
             finding_map[fid] = f
 
+    reproduced_ids = _reproduced_finding_ids(test_results)
+
     for spf in prep_findings:
         orig = finding_map.get(spf.findingId, {})
 
-        has_poc = _has_real_poc(orig)
+        has_poc = _has_real_poc(orig) or spf.findingId in reproduced_ids
         root_cause_verified = bool(orig.get("rootCause") or "")
         impact_text = orig.get("impact") or ""
         impact_quantified = bool(_NUMERIC_PATTERN.search(impact_text))
@@ -695,13 +758,13 @@ def run_automated_severity_prep(
     _log("── 7A.1 Impact Categorisation ──")
     prep_findings = categorise_impact(findings)
 
-    # 7A.2
+    # 7A.2 — corroborate `realistic` against p5 reproductions (test-results.json)
     _log("── 7A.2 Triage Pre-Fill ──")
-    prefill_triage(prep_findings, findings)
+    prefill_triage(prep_findings, findings, test_results)
 
-    # 7A.3
+    # 7A.3 — corroborate `hasPoc` against p5 reproductions (test-results.json)
     _log("── 7A.3 Confidence Auto-Score ──")
-    score_confidence(prep_findings, findings)
+    score_confidence(prep_findings, findings, test_results)
 
     # 7A.5
     _log("── 7A.5 Duplicate-Likelihood Scoring ──")

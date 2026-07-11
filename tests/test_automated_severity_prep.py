@@ -506,6 +506,82 @@ class TestScoreConfidence:
         score_confidence([], [])  # should not crash
 
 
+# ── #1263  p5 reproduction corroborates hasPoc / realistic ───────────────
+
+class TestP5Corroboration:
+    """severity-prep must read test-results.json, not just load it. A p5
+    reproduction (violation tagged with the finding id) corroborates
+    hasPoc/realistic; absent one, they are not fabricated; and when p5 did not
+    run at all the phase degrades to the intrinsic PoC signal."""
+
+    def test_reproduced_sets_realistic_without_intrinsic_poc(self):
+        # No intrinsic PoC prose, but p5 reproduced the exploit → realistic.
+        spf = SeverityPrepFinding(findingId="F-1", accessLevel="permissionless")
+        findings = [{"id": "F-1", "classification": "theft", "poc": ""}]
+        test_results = {"violations": [{"property": "inv_no_drain", "findingId": "F-1"}]}
+        prefill_triage([spf], findings, test_results)
+        assert spf.triagePreFill.realistic is True
+
+    def test_reproduced_sets_haspoc_in_confidence(self):
+        # hasPoc is set from the p5 reproduction even with empty PoC prose.
+        spf = SeverityPrepFinding(findingId="F-1")
+        findings = [{"id": "F-1", "poc": "", "rootCause": "", "impact": ""}]
+        test_results = {"violations": [{"findingId": "F-1"}]}
+        score_confidence([spf], findings, test_results)
+        assert spf.confidenceScore.hasPoc is True
+
+    def test_haspoc_not_fabricated_without_corroboration(self):
+        # p5 ran, but its violation belongs to a different finding → this
+        # finding, with no intrinsic PoC, is not asserted PoC-backed/realistic.
+        findings = [{"id": "F-1", "poc": "", "rootCause": "", "impact": ""}]
+        test_results = {"violations": [{"findingId": "OTHER"}]}
+
+        spf = SeverityPrepFinding(findingId="F-1")
+        score_confidence([spf], findings, test_results)
+        assert spf.confidenceScore.hasPoc is False
+
+        spf2 = SeverityPrepFinding(findingId="F-1", accessLevel="permissionless")
+        prefill_triage([spf2], findings, test_results)
+        assert spf2.triagePreFill.realistic is False
+
+    def test_empty_test_results_degrades_to_intrinsic_poc(self):
+        # p5 did not run: a finding with a real PoC stays realistic, not
+        # downgraded. Both {} and None must degrade gracefully.
+        findings = [{
+            "id": "F-1", "classification": "theft",
+            "poc": {"file": "test/Exploit.t.sol", "command": "forge test"},
+        }]
+        for tr in ({}, None):
+            spf = SeverityPrepFinding(findingId="F-1", accessLevel="permissionless")
+            prefill_triage([spf], findings, tr)
+            assert spf.triagePreFill.realistic is True, tr
+
+    def test_failing_testrun_corroborates(self):
+        # Producers that record the reproduction on a failing testRun (rather
+        # than a violation entry) also corroborate.
+        spf = SeverityPrepFinding(findingId="F-7")
+        findings = [{"id": "F-7", "poc": "", "rootCause": "", "impact": ""}]
+        test_results = {"testRuns": [{"findingId": "F-7", "result": "fail"}]}
+        score_confidence([spf], findings, test_results)
+        assert spf.confidenceScore.hasPoc is True
+
+    def test_orchestrator_threads_test_results(self, tmp_path: Path):
+        # End-to-end: a finding with no intrinsic PoC gets hasPoc/realistic from
+        # a p5 reproduction routed through the orchestrator (the loaded-but-
+        # unused test_results is now actually read).
+        data = {"findings": [{
+            "id": "F-9", "title": "Drain", "classification": "theft",
+            "impact": "steals $5,000,000", "rootCause": "bad accounting", "poc": "",
+        }]}
+        test_results = {"violations": [{"property": "inv", "findingId": "F-9"}]}
+        result = run_automated_severity_prep(
+            tmp_path, data, test_results, {"platform": "code4rena"}, {},
+        )
+        f9 = result.findings[0]
+        assert f9.confidenceScore.hasPoc is True
+        assert f9.triagePreFill.realistic is True
+
+
 # ── 7A.4  Platform Rubric Lookup ────────────────────────────────────────
 
 class TestLookupPlatformRubric:
