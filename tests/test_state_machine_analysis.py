@@ -1115,3 +1115,96 @@ class TestHarnessIntegration:
 
         assert _gen_from_state_machine([], ScenarioHarnessInput()) == []
         assert _gen_from_state_machine([{}], ScenarioHarnessInput()) == []
+
+
+# ── Extraction-correctness regressions (#984, #985, #986) ──────────────────
+
+
+def _machines_for(repo: Path):
+    files = _collect_sol_files(repo)
+    enums = _discover_enums(files, repo)
+    enum_names = {e["name"] for e in enums}
+    svars = _discover_state_vars(files, repo, enum_names)
+    var_names = {sv["varName"] for sv in svars}
+    trans = _extract_transitions(files, repo, var_names, enum_names)
+    guards = _extract_guards(files, repo, var_names)
+    mod_guards = _extract_modifier_guards(files, repo, var_names)
+    return _assemble_machines(enums, svars, trans, guards, mod_guards)
+
+
+class TestStateMachineExtractionRegressions:
+    def test_local_enum_var_not_a_transition(self, tmp_path):
+        # #986: a local `Status s = Status.Active;` is not a state transition.
+        c = tmp_path / "contracts"
+        c.mkdir()
+        (c / "C.sol").write_text(
+            "pragma solidity ^0.8.0;\n"
+            "contract C {\n"
+            "    enum Status { Created, Active, Closed }\n"
+            "    Status public status;\n"
+            "    function go() external {\n"
+            "        Status s = Status.Active;\n"
+            "        status = Status.Closed;\n"
+            "    }\n"
+            "}\n"
+        )
+        files = _collect_sol_files(tmp_path)
+        enums = _discover_enums(files, tmp_path)
+        enum_names = {e["name"] for e in enums}
+        svars = _discover_state_vars(files, tmp_path, enum_names)
+        var_names = {sv["varName"] for sv in svars}
+        trans = _extract_transitions(files, tmp_path, var_names, enum_names)
+        assert all(t["varName"] == "status" for t in trans)
+        assert any(t["toState"] == "Closed" for t in trans)
+        assert not any(t["toState"] == "Active" for t in trans)
+
+    def test_negative_guard_not_recorded_as_from_state(self, tmp_path):
+        # #984: require(state != Paused) must not become fromState=Paused.
+        c = tmp_path / "contracts"
+        c.mkdir()
+        (c / "C.sol").write_text(
+            "pragma solidity ^0.8.0;\n"
+            "contract C {\n"
+            "    enum St { Open, Paused, Closed }\n"
+            "    St public state;\n"
+            "    function shut() external {\n"
+            "        require(state != St.Paused, \"paused\");\n"
+            "        state = St.Closed;\n"
+            "    }\n"
+            "}\n"
+        )
+        machines = _machines_for(tmp_path)
+        assert len(machines) == 1
+        closed = [t for t in machines[0].transitions if t.toState == "Closed"]
+        assert closed
+        t = closed[0]
+        assert t.fromState != "Paused"
+        assert "!=" in t.guard and "Paused" in t.guard
+
+    def test_shared_enum_across_contracts_not_merged(self, tmp_path):
+        # #985: two contracts sharing `enum Phase` yield two distinct machines.
+        c = tmp_path / "contracts"
+        c.mkdir()
+        (c / "A.sol").write_text(
+            "pragma solidity ^0.8.0;\n"
+            "contract A {\n"
+            "    enum Phase { Open, Settled }\n"
+            "    Phase public phase;\n"
+            "    function settleA() external { phase = Phase.Settled; }\n"
+            "}\n"
+        )
+        (c / "B.sol").write_text(
+            "pragma solidity ^0.8.0;\n"
+            "contract B {\n"
+            "    enum Phase { Open, Settled }\n"
+            "    Phase public phase;\n"
+            "    function settleB() external { phase = Phase.Settled; }\n"
+            "}\n"
+        )
+        machines = _machines_for(tmp_path)
+        assert {m.contract for m in machines} == {"A", "B"}
+        by_contract = {m.contract: m for m in machines}
+        a_funcs = {t.function for t in by_contract["A"].transitions}
+        b_funcs = {t.function for t in by_contract["B"].transitions}
+        assert "settleA" in a_funcs and "settleB" not in a_funcs
+        assert "settleB" in b_funcs and "settleA" not in b_funcs
