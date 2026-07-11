@@ -483,6 +483,14 @@ def _parse_storage_json(raw: dict) -> list[dict]:
     return entries
 
 
+def _slot_sort_key(slot: str) -> tuple[int, str]:
+    """Order numeric slots numerically and non-numeric slots lexically."""
+    try:
+        return (int(slot), "")
+    except (TypeError, ValueError):
+        return (10**9, str(slot))
+
+
 def diff_storage_layouts(
     base_layout: dict,
     head_layout: dict,
@@ -493,108 +501,140 @@ def diff_storage_layouts(
 
     Each layout argument should be the decoded JSON from
     ``forge inspect <Contract> storageLayout`` or equivalent solc output.
+
+    Variables are matched primarily by ``(contract, label)`` so a variable
+    displaced to a new slot by an earlier insertion is reported as a
+    ``shifted`` upgrade hazard rather than an unrelated remove+add — the core
+    hazard when a field is inserted into a proxied contract's layout. Leftover
+    base/head variables that land on the same ``(contract, slot, offset)`` are
+    reconciled as ``renamed`` (identical type — a cosmetic, layout-preserving
+    change) or ``type-changed`` (a genuine slot collision). A pure rename is
+    never reported as a ``newSlotCollision``.
     """
     base_slots = _parse_storage_json(base_layout)
     head_slots = _parse_storage_json(head_layout)
 
-    # Index by (slot, offset) for structured comparison
-    base_by_key: dict[tuple[str, int], dict] = {}
-    for s in base_slots:
-        key = (s["slot"], s["offset"])
-        base_by_key[key] = s
+    def _lkey(s: dict) -> tuple[str, str]:
+        return (s.get("contract", ""), s["label"])
 
-    head_by_key: dict[tuple[str, int], dict] = {}
-    for s in head_slots:
-        key = (s["slot"], s["offset"])
-        head_by_key[key] = s
+    def _skey(s: dict) -> tuple[str, str, int]:
+        return (s.get("contract", ""), s["slot"], s["offset"])
+
+    def _collision(b: dict, h: dict) -> str:
+        contract = h.get("contract", "") or b.get("contract", "")
+        prefix = f"{contract}: " if contract else ""
+        return (
+            f"{prefix}slot {h['slot']} offset {h['offset']}: "
+            f"{b['label']}:{b['type']} -> {h['label']}:{h['type']}"
+        )
 
     diffs: list[StorageSlotDiff] = []
     gap_exhausted: list[str] = []
     collisions: list[str] = []
     contracts_seen: set[str] = set()
 
-    all_keys = sorted(set(base_by_key) | set(head_by_key))
+    base_by_label: dict[tuple[str, str], dict] = {_lkey(s): s for s in base_slots}
+    head_by_label: dict[tuple[str, str], dict] = {_lkey(s): s for s in head_slots}
+    matched_labels: set[tuple[str, str]] = set()
 
-    for key in all_keys:
-        slot_str, offset = key
-        b = base_by_key.get(key)
-        h = head_by_key.get(key)
+    # ── Pass 1: same variable name in both revisions = same logical slot ──
+    # Compare slot/offset/type to detect an in-place type change (collision)
+    # or a move to a different slot (the insertion-shift upgrade hazard).
+    for lkey in sorted(set(base_by_label) & set(head_by_label)):
+        b, h = base_by_label[lkey], head_by_label[lkey]
+        matched_labels.add(lkey)
+        contracts_seen.add(b.get("contract", ""))
+        contracts_seen.add(h.get("contract", ""))
 
-        if b:
-            contracts_seen.add(b.get("contract", ""))
-        if h:
-            contracts_seen.add(h.get("contract", ""))
+        if b["type"] != h["type"]:
+            change, risk = "type-changed", "critical"
+        elif b["slot"] != h["slot"] or b["offset"] != h["offset"]:
+            change, risk = "shifted", "high"
+        else:
+            continue  # identical — no change
 
-        if b and not h:
+        diffs.append(StorageSlotDiff(
+            slot=h["slot"], oldSlot=b["slot"], newSlot=h["slot"],
+            contract=h.get("contract", b.get("contract", "")),
+            oldLabel=b["label"], newLabel=h["label"],
+            oldType=b["type"], newType=h["type"],
+            oldOffset=b["offset"], newOffset=h["offset"],
+            change=change, risk=risk,
+        ))
+        if change == "type-changed":
+            collisions.append(_collision(b, h))
+
+    base_left = [s for s in base_slots if _lkey(s) not in matched_labels]
+    head_left = [s for s in head_slots if _lkey(s) not in matched_labels]
+
+    # ── Pass 2: reconcile leftover base/head vars sharing a slot ──
+    # Same (contract, slot, offset) but a different name: a rename if the type
+    # is unchanged (layout-preserving), a type-changed collision otherwise.
+    head_left_by_slot: dict[tuple[str, str, int], dict] = {}
+    for s in head_left:
+        head_left_by_slot.setdefault(_skey(s), s)
+    consumed_head: set[int] = set()
+
+    for b in base_left:
+        contracts_seen.add(b.get("contract", ""))
+        hm = head_left_by_slot.get(_skey(b))
+        if hm is not None and id(hm) not in consumed_head:
+            consumed_head.add(id(hm))
+            contracts_seen.add(hm.get("contract", ""))
+            if b["type"] != hm["type"]:
+                change, risk = "type-changed", "critical"
+            else:
+                change, risk = "renamed", "low"
             diffs.append(StorageSlotDiff(
-                slot=slot_str,
+                slot=hm["slot"], oldSlot=b["slot"], newSlot=hm["slot"],
+                contract=hm.get("contract", b.get("contract", "")),
+                oldLabel=b["label"], newLabel=hm["label"],
+                oldType=b["type"], newType=hm["type"],
+                oldOffset=b["offset"], newOffset=hm["offset"],
+                change=change, risk=risk,
+            ))
+            if change == "type-changed":
+                collisions.append(_collision(b, hm))
+        else:
+            diffs.append(StorageSlotDiff(
+                slot=b["slot"], oldSlot=b["slot"], newSlot="",
                 contract=b.get("contract", ""),
-                oldLabel=b["label"],
-                newLabel="",
-                oldType=b["type"],
-                newType="",
-                oldOffset=offset,
-                newOffset=0,
+                oldLabel=b["label"], newLabel="",
+                oldType=b["type"], newType="",
+                oldOffset=b["offset"], newOffset=0,
                 change="removed",
-                risk="high" if "__gap" not in b["label"] else "medium",
+                risk="medium" if "__gap" in b["label"] else "high",
             ))
             if "__gap" in b["label"]:
-                gap_exhausted.append(f"slot {slot_str}: gap variable removed")
+                gap_exhausted.append(f"slot {b['slot']}: gap variable removed")
 
-        elif h and not b:
-            diffs.append(StorageSlotDiff(
-                slot=slot_str,
-                contract=h.get("contract", ""),
-                oldLabel="",
-                newLabel=h["label"],
-                oldType="",
-                newType=h["type"],
-                oldOffset=0,
-                newOffset=offset,
-                change="added",
-                risk="low",
-            ))
+    for h in head_left:
+        if id(h) in consumed_head:
+            continue
+        contracts_seen.add(h.get("contract", ""))
+        diffs.append(StorageSlotDiff(
+            slot=h["slot"], oldSlot="", newSlot=h["slot"],
+            contract=h.get("contract", ""),
+            oldLabel="", newLabel=h["label"],
+            oldType="", newType=h["type"],
+            oldOffset=0, newOffset=h["offset"],
+            change="added",
+            risk="low",
+        ))
 
-        elif b and h:
-            if b["label"] != h["label"] or b["type"] != h["type"]:
-                # Determine change kind
-                if b["type"] != h["type"]:
-                    change = "type-changed"
-                    risk = "critical"
-                elif b["label"] != h["label"]:
-                    change = "renamed"
-                    risk = "low"
-                else:
-                    change = "shifted"
-                    risk = "high"
-
-                diffs.append(StorageSlotDiff(
-                    slot=slot_str,
-                    contract=h.get("contract", b.get("contract", "")),
-                    oldLabel=b["label"],
-                    newLabel=h["label"],
-                    oldType=b["type"],
-                    newType=h["type"],
-                    oldOffset=b.get("offset", offset),
-                    newOffset=h.get("offset", offset),
-                    change=change,
-                    risk=risk,
-                ))
-
-    # Detect new slot collisions — head uses a slot+offset already used by
-    # a different label in base
-    base_label_by_key = {(s["slot"], s["offset"]): s["label"] for s in base_slots}
-    for s in head_slots:
-        key = (s["slot"], s["offset"])
-        old_label = base_label_by_key.get(key, "")
-        if old_label and old_label != s["label"] and old_label != "":
-            collisions.append(
-                f"slot {s['slot']} offset {s['offset']}: "
-                f"{old_label} -> {s['label']}"
-            )
+    diffs.sort(key=lambda d: (
+        d.contract,
+        _slot_sort_key(d.newSlot or d.oldSlot),
+        d.newOffset if d.change == "added" else d.oldOffset,
+        d.newLabel or d.oldLabel,
+    ))
 
     contracts_compared = sorted(c for c in contracts_seen if c)
-    safe = len(diffs) == 0 and len(collisions) == 0
+    # An upgrade is unsafe if a slot's meaning collides or any variable moves /
+    # is removed (high/critical). Pure renames and appends preserve layout.
+    safe = not collisions and not any(
+        d.risk in ("high", "critical") for d in diffs
+    )
 
     notes_parts: list[str] = []
     if diffs:
