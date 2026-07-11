@@ -2291,6 +2291,53 @@ def _token_compat_sections(
     return sections
 
 
+def _coverage_limitation_lines(d: dict) -> list[str]:
+    """Auto "Coverage & Limitations" content for the report (#1290).
+
+    Combines the prose limitation notes on ``meta.coverageLimitations`` (#1279)
+    with lines derived from the report's degradation ``provenance`` block, so a
+    degraded/partial run reads as "unknown", not "clean". Deduplicated, stable.
+    """
+    lines: list[str] = []
+    meta = d.get("meta", {}) or {}
+    for note in meta.get("coverageLimitations", []) or []:
+        if isinstance(note, str) and note.strip():
+            lines.append(note.strip())
+
+    prov = d.get("provenance", {}) or {}
+    if prov.get("degraded"):
+        skipped = [str(s) for s in (prov.get("toolsSkipped") or []) if s]
+        failed = [
+            str((t or {}).get("name", ""))
+            for t in (prov.get("toolsRun") or [])
+            if isinstance(t, dict) and not t.get("ok")
+        ]
+        failed = [f for f in failed if f]
+        reasons: list[str] = []
+        if skipped:
+            reasons.append(f"tools skipped or absent: {', '.join(skipped)}")
+        if failed:
+            reasons.append(f"tools failed: {', '.join(failed)}")
+        detail = "; ".join(reasons) if reasons else "coverage was degraded"
+        completeness = prov.get("completeness")
+        pct = ""
+        if isinstance(completeness, (int, float)):
+            pct = f" (completeness {round(float(completeness) * 100)}%)"
+        lines.append(
+            f"This run was degraded{pct} — {detail}. Empty results in the "
+            f"affected areas are unverified, not a clean pass."
+        )
+
+    # Deduplicate while preserving order.
+    seen: set[str] = set()
+    out: list[str] = []
+    for line in lines:
+        if line not in seen:
+            seen.add(line)
+            out.append(line)
+    return out
+
+
 def _render_report(d: dict) -> str:
     parts: list[str] = [_h1("Audit Report")]
 
@@ -2304,6 +2351,11 @@ def _render_report(d: dict) -> str:
         tools = meta.get("toolsUsed", [])
         if tools:
             parts.append(f"**Tools:** {', '.join(tools)}")
+
+    cov_lines = _coverage_limitation_lines(d)
+    if cov_lines:
+        parts.append(_h2("Coverage & Limitations"))
+        parts.append(_list_items(cov_lines))
 
     if d.get("executiveSummary"):
         parts.append(_h2("Executive Summary"))
@@ -3142,6 +3194,14 @@ def _render_report_html(d: dict) -> str:
                     f"{counts[sev]} {sev}</span>"
                 )
         parts.append(f"<div class='summary'>{''.join(pills)}</div>")
+
+    cov_lines = _coverage_limitation_lines(d)
+    if cov_lines:
+        parts.append("<h2>Coverage &amp; Limitations</h2>")
+        parts.append("<ul>")
+        for line in cov_lines:
+            parts.append(f"<li>{_esc(line)}</li>")
+        parts.append("</ul>")
 
     if d.get("executiveSummary"):
         parts.append("<h2>Executive Summary</h2>")

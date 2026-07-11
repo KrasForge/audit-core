@@ -48,5 +48,18 @@
     }
   ],
   "chainedExploits": [],
-  "tokenCompatibility": {}
+  "tokenCompatibility": {},
+  "provenance": {
+    "toolsRun": [
+      {
+        "name": "",
+        "version": "",
+        "ok": false
+      }
+    ],
+    "toolsSkipped": [],
+    "degraded": false,
+    "completeness": 1.0,
+    "generatedAt": ""
+  }
 }
