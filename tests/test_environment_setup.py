@@ -90,6 +90,84 @@ soroban-sdk = "21.0.0"
     assert detect_framework(tmp_path, "") == "foundry"
 
 
+def test_foundry_coverage_parses_percent_cell(tmp_path: Path) -> None:
+    # #920: forge coverage cells shaped `85.71% (6/7)` must parse, not crash the
+    # float() and continue every row (leaving coverage empty).
+    import subprocess
+    from unittest.mock import patch
+
+    from audit_core.phases.p1_fingerprinting.environment_setup import (
+        _foundry_coverage,
+    )
+
+    out = (
+        "| File          | % Lines      | % Statements | % Branches   | % Funcs |\n"
+        "|---------------|--------------|--------------|--------------|---------|\n"
+        "| src/Vault.sol | 0.00% (0/10) | 0.00% (0/12) | 0.00% (0/4)  | 0.00% (0/3) |\n"
+        "| src/Fee.sol   | 85.71% (6/7) | 80.00% (8/10)| 10.00% (1/10)| 100.00% (2/2) |\n"
+    )
+    env = Environment(framework="foundry")
+    with patch(
+        "audit_core.phases.p1_fingerprinting.environment_setup.run",
+        return_value=subprocess.CompletedProcess([], 0, stdout=out, stderr=""),
+    ):
+        _foundry_coverage(env, tmp_path)
+    assert "src/Vault.sol" in env.coverage.zeroCoverage
+    assert "src/Fee.sol" in env.coverage.lowBranchCoverage
+
+
+def test_foundry_test_suite_totals_and_env_var(tmp_path: Path) -> None:
+    # #923: only per-suite "Suite result:" lines are summed — the grand-total
+    # line must not double-count failed/skipped. #922: env-var message matched.
+    import subprocess
+    from unittest.mock import patch
+
+    from audit_core.phases.p1_fingerprinting.environment_setup import _foundry_test
+
+    out = (
+        "Suite result: FAILED. 3 passed; 1 failed; 0 skipped; finished in 1s\n"
+        "Suite result: ok. 5 passed; 0 failed; 2 skipped; finished in 1s\n"
+        'Error: environment variable "PRIVATE_KEY" not found\n'
+        "Ran 2 test suites: 8 tests passed, 1 failed, 2 skipped (11 total tests)\n"
+    )
+    env = Environment(framework="foundry")
+    with patch(
+        "audit_core.phases.p1_fingerprinting.environment_setup.run",
+        return_value=subprocess.CompletedProcess([], 0, stdout=out, stderr=""),
+    ):
+        _foundry_test(env, tmp_path)
+    assert env.testResults.passed == 8
+    assert env.testResults.failed == 1   # not 2 (grand total not double-counted)
+    assert env.testResults.skipped == 2  # not 4
+    assert "PRIVATE_KEY" in env.testResults.missingEnvVars
+
+
+def test_soroban_test_accumulates_multiple_binaries(tmp_path: Path) -> None:
+    # #924: a cargo workspace reports one "test result:" per binary — accumulate
+    # across all of them, not just the first.
+    import subprocess
+    from unittest.mock import patch
+
+    from audit_core.phases.p1_fingerprinting.environment_setup import _soroban_test
+
+    out = (
+        "test result: ok. 10 passed; 0 failed; 0 ignored\n"
+        "test result: FAILED. 5 passed; 1 failed; 2 ignored\n"
+    )
+    env = Environment(framework="soroban")
+    with patch(
+        "audit_core.phases.p1_fingerprinting.environment_setup.run",
+        return_value=subprocess.CompletedProcess([], 0, stdout=out, stderr=""),
+    ), patch(
+        "audit_core.phases.p1_fingerprinting.environment_setup._find_soroban_workspace",
+        return_value=tmp_path,
+    ):
+        _soroban_test(env, tmp_path)
+    assert env.testResults.passed == 15
+    assert env.testResults.failed == 1
+    assert env.testResults.skipped == 2
+
+
 def test_soroban_env_setup_no_cargo(tmp_path: Path) -> None:
     """When cargo is missing, notes should indicate it."""
     _write(tmp_path / "contracts" / "Cargo.toml", """\

@@ -145,24 +145,33 @@ def _foundry_test(env: Environment, repo: Path) -> str:
     stderr = r.stderr or ""
     combined = stdout + "\n" + stderr
 
-    # Forge prints one "N passed; M failed; K skipped" line PER suite (there
-    # is no single grand-total line in this wording), so sum across suites. A
-    # single re.search captures only the first suite and undercounts.
-    env.testResults.passed = sum(
-        int(x) for x in re.findall(r"(\d+)\s+passed", combined, re.IGNORECASE)
-    )
-    env.testResults.failed = sum(
-        int(x) for x in re.findall(r"(\d+)\s+failed", combined, re.IGNORECASE)
-    )
-    env.testResults.skipped = sum(
-        int(x) for x in re.findall(r"(\d+)\s+skipped", combined, re.IGNORECASE)
-    )
+    # Forge prints one "N passed; M failed; K skipped" line PER suite. Sum ONLY
+    # those per-suite "Suite result:" lines — the final grand-total line
+    # ("N tests passed, M failed, K skipped") would otherwise double-count the
+    # failed/skipped tallies on top of the per-suite lines. (#923)
+    passed = failed = skipped = 0
+    for line in combined.splitlines():
+        if "Suite result:" not in line:
+            continue
+        mp = re.search(r"(\d+)\s+passed", line, re.IGNORECASE)
+        mf = re.search(r"(\d+)\s+failed", line, re.IGNORECASE)
+        ms = re.search(r"(\d+)\s+skipped", line, re.IGNORECASE)
+        passed += int(mp.group(1)) if mp else 0
+        failed += int(mf.group(1)) if mf else 0
+        skipped += int(ms.group(1)) if ms else 0
+    env.testResults.passed = passed
+    env.testResults.failed = failed
+    env.testResults.skipped = skipped
 
     for m_fail in re.finditer(r"\[FAIL[^\]]*\]\s+(\S+)", combined):
         env.testResults.brokenTests.append(m_fail.group(1))
 
+    # forge's real message is `environment variable "X" not found`; accept the
+    # shorter `env var "X"` form too. The old `env var` only regex never matched
+    # forge, so missingEnvVars was always empty for Foundry. (#922)
     for m_env in re.finditer(
-        r"env\s+var\s+[`'\"](\w+)[`'\"]", combined, re.IGNORECASE
+        r"(?:environment variable|env\s+var)\s+[`'\"](\w+)[`'\"]",
+        combined, re.IGNORECASE,
     ):
         var = m_env.group(1)
         if var not in env.testResults.missingEnvVars:
@@ -182,21 +191,18 @@ def _foundry_coverage(env: Environment, repo: Path) -> str:
     _log("forge coverage")
     r = run(["forge", "coverage"], cwd=repo, timeout=600)
 
-    for line in (r.stdout or "").splitlines():
-        if not line.startswith("|"):
-            continue
-        parts = [p.strip() for p in line.split("|")]
-        if len(parts) < 6:
-            continue
-        fname = parts[1]
-        if fname.startswith("-") or fname == "File" or not fname:
-            continue
+    # Reuse forge_coverage._COV_LINE, which parses the `NN.NN% (x/y)` cell shape.
+    # The old `float(parts[2].replace("%",""))` choked on `85.71% (6/7)` and
+    # `continue`d every row, leaving coverage.zero / lowBranch always empty. (#920)
+    from audit_core.phases.p1_fingerprinting.forge_coverage import _COV_LINE
 
-        try:
-            pct_lines = float(parts[2].replace("%", ""))
-            pct_branches = float(parts[4].replace("%", ""))
-        except (ValueError, IndexError):
+    for line in (r.stdout or "").splitlines():
+        m = _COV_LINE.search(line)
+        if not m:
             continue
+        fname = m.group(1)
+        pct_lines = float(m.group(2))     # % Lines
+        pct_branches = float(m.group(4))  # % Branches
 
         if pct_lines == 0.0:
             env.coverage.zeroCoverage.append(fname)
@@ -411,24 +417,17 @@ def _soroban_test(env: Environment, repo: Path) -> str:
     stderr = r.stderr or ""
     combined = stdout + "\n" + stderr
 
-    # Parse Rust test output: "test result: ok. 42 passed; 0 failed; 0 ignored"
-    m = re.search(
+    # Parse Rust test output: "test result: ok. 42 passed; 0 failed; 0 ignored".
+    # A cargo workspace reports one such line PER test binary, so always
+    # accumulate across all of them — a single re.search counted only the first
+    # binary and dropped the rest. (#924)
+    for m_sub in re.finditer(
         r"test result:.*?(\d+)\s+passed;\s*(\d+)\s+failed;\s*(\d+)\s+ignored",
         combined,
-    )
-    if m:
-        env.testResults.passed = int(m.group(1))
-        env.testResults.failed = int(m.group(2))
-        env.testResults.skipped = int(m.group(3))
-    else:
-        # Accumulate from multiple test binaries
-        for m_sub in re.finditer(
-            r"test result:.*?(\d+)\s+passed;\s*(\d+)\s+failed;\s*(\d+)\s+ignored",
-            combined,
-        ):
-            env.testResults.passed += int(m_sub.group(1))
-            env.testResults.failed += int(m_sub.group(2))
-            env.testResults.skipped += int(m_sub.group(3))
+    ):
+        env.testResults.passed += int(m_sub.group(1))
+        env.testResults.failed += int(m_sub.group(2))
+        env.testResults.skipped += int(m_sub.group(3))
 
     # Collect individual failures: "test <name> ... FAILED"
     for m_fail in re.finditer(r"test\s+(\S+)\s+\.\.\.\s+FAILED", combined):
