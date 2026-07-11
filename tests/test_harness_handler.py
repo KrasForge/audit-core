@@ -39,8 +39,18 @@ def test_handler_pranks_an_actor():
 
 def test_handler_fills_address_param_with_actor():
     h = _handler()
-    # deposit(uint256, address): the address arg is the pranked actor
-    assert "target.deposit(p0, actor);" in h
+    # deposit(uint256, address): the address arg is the pranked actor. The call
+    # is wrapped in try/catch so a precondition revert isn't a spurious
+    # invariant violation under fail_on_revert=true. (#1143)
+    assert "try target.deposit(p0, actor) {} catch {}" in h
+
+
+def test_handler_wraps_calls_in_try_catch():
+    # No bare `target.<fn>(...)` statement should be emitted — every call is
+    # guarded so precondition reverts don't fail the invariant run. (#1143)
+    h = _handler()
+    assert "try target.deposit(" in h
+    assert "target.deposit(p0, actor);" not in h  # not the bare form
 
 
 def test_handler_imports_target_and_extends_test():
@@ -61,4 +71,4 @@ def test_non_fuzzable_types_get_defaults():
         "C", "src/C.sol",
         [EntryPoint("f", ("bool", "bytes32", "string", "address[]"), "nonpayable")],
     )
-    assert "target.f(true, bytes32(0), \"\", new address[](0));" in h
+    assert 'try target.f(true, bytes32(0), "", new address[](0)) {} catch {}' in h
