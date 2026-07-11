@@ -129,6 +129,19 @@ def _parse_slither_json(raw: str) -> list[StaticAnalysisFinding]:
     return findings
 
 
+def _run_meta(result: object) -> dict:
+    """returnCode / status / error for a :class:`StaticAnalysisRun`, derived from a
+    process result. A non-zero exit means the tool errored (e.g. a project that
+    will not compile) — Phase 3.2 must not read that as a clean run. (#1027)"""
+    rc = getattr(result, "returncode", None)
+    failed = rc is not None and rc != 0
+    return {
+        "returnCode": rc,
+        "status": "error" if failed else "ok",
+        "error": (getattr(result, "stderr", "") or "").strip()[:200] if failed else "",
+    }
+
+
 def run_slither(
     repo: Path,
     path_filters: list[str],
@@ -164,6 +177,7 @@ def run_slither(
             commands.append(" ".join(cmd[:3] + ["..."]))
         _log(f"slither (etherscan): {len(all_findings)} findings")
         return StaticAnalysisRun(
+            **_run_meta(result),
             tool="slither",
             command="; ".join(commands) or "slither <address>",
             pathFilters=path_filters,
@@ -184,6 +198,7 @@ def run_slither(
     _log(f"slither: {len(findings)} findings")
 
     return StaticAnalysisRun(
+        **_run_meta(result),
         tool="slither",
         command=" ".join(cmd),
         pathFilters=path_filters,
@@ -258,6 +273,7 @@ def run_aderyn(
     _log(f"aderyn: {len(findings)} findings")
 
     return StaticAnalysisRun(
+        **_run_meta(result),
         tool="aderyn",
         command=" ".join(cmd),
         pathFilters=[],
@@ -308,6 +324,7 @@ def run_wake(
     _log(f"wake: {len(findings)} findings")
 
     return StaticAnalysisRun(
+        **_run_meta(result),
         tool="wake",
         command=" ".join(cmd),
         pathFilters=[],
@@ -343,6 +360,7 @@ def _parse_solhint_text(raw: str) -> list[StaticAnalysisFinding]:
 _SOLHINT_SEV_MAP: dict[int, str] = {
     1: "warning",
     2: "error",
+    3: "warning",
 }
 
 
@@ -363,7 +381,7 @@ def _parse_solhint_json(raw: str) -> list[StaticAnalysisFinding]:
             sev_num = msg.get("severity", 0)
             findings.append(StaticAnalysisFinding(
                 detector=msg.get("ruleId", ""),
-                severity=_SOLHINT_SEV_MAP.get(sev_num, str(sev_num)),
+                severity=_SOLHINT_SEV_MAP.get(sev_num, "warning"),
                 file=filepath,
                 line=msg.get("line", 0),
                 description=msg.get("message", "")[:500],
@@ -396,6 +414,7 @@ def run_solhint(
     _log(f"solhint: {len(findings)} findings")
 
     return StaticAnalysisRun(
+        **_run_meta(result),
         tool="solhint",
         command=" ".join(cmd),
         pathFilters=[],
@@ -441,6 +460,7 @@ def run_mythril(
     address on-chain via ``myth analyze -a <address>``.
     """
     all_findings: list[StaticAnalysisFinding] = []
+    result = None  # no run recorded when there are no targets to analyse
 
     # ── address-only / on-chain mode ────────────────────────────────────
     if not sol_files and addresses:
@@ -455,6 +475,7 @@ def run_mythril(
             all_findings.extend(_parse_mythril_json(result.stdout))
         _log(f"mythril (on-chain): {len(all_findings)} findings")
         return StaticAnalysisRun(
+            **_run_meta(result),
             tool="mythril",
             command="myth analyze -a <address>",
             pathFilters=[],
@@ -481,6 +502,7 @@ def run_mythril(
     _log(f"mythril: {len(all_findings)} findings across {len(targets)} files")
 
     return StaticAnalysisRun(
+        **_run_meta(result),
         tool="mythril",
         command="myth analyze <contracts>",
         pathFilters=[],
@@ -528,6 +550,7 @@ def run_semgrep(
     _log(f"semgrep: {len(findings)} findings")
 
     return StaticAnalysisRun(
+        **_run_meta(result),
         tool="semgrep",
         command=" ".join(cmd),
         pathFilters=[],
@@ -606,6 +629,7 @@ def run_4naly3er(
     _log(f"4naly3er: {len(findings)} findings")
 
     return StaticAnalysisRun(
+        **_run_meta(result),
         tool="4naly3er",
         command=" ".join(cmd),
         pathFilters=[],
@@ -660,6 +684,7 @@ def run_c4udit(
     _log(f"c4udit: {len(findings)} findings")
 
     return StaticAnalysisRun(
+        **_run_meta(result),
         tool="c4udit",
         command=" ".join(cmd),
         pathFilters=[],
@@ -708,6 +733,7 @@ def run_pyrometer(
 ) -> StaticAnalysisRun:
     """Run ``pyrometer analyze`` on contracts and parse findings."""
     all_findings: list[StaticAnalysisFinding] = []
+    result = None  # no run recorded when there are no targets to analyse
     targets = sol_files[:20]
 
     for sol in targets:
@@ -724,6 +750,7 @@ def run_pyrometer(
     _log(f"pyrometer: {len(all_findings)} findings across {len(targets)} files")
 
     return StaticAnalysisRun(
+        **_run_meta(result),
         tool="pyrometer",
         command="pyrometer analyze <contracts>",
         pathFilters=[],
@@ -766,6 +793,7 @@ def run_slitherin(
     _log(f"slitherin: {len(findings)} findings")
 
     return StaticAnalysisRun(
+        **_run_meta(result),
         tool="slitherin",
         command=" ".join(cmd),
         pathFilters=path_filters,
@@ -820,6 +848,7 @@ def run_olympix(
     _log(f"olympix: {len(findings)} findings")
 
     return StaticAnalysisRun(
+        **_run_meta(result),
         tool="olympix",
         command=" ".join(cmd),
         pathFilters=[],
@@ -889,6 +918,7 @@ def run_cargo_clippy(
     _log(f"cargo clippy: {len(findings)} findings")
 
     return StaticAnalysisRun(
+        **_run_meta(result),
         tool="cargo-clippy",
         command=" ".join(cmd),
         pathFilters=[],
@@ -939,6 +969,7 @@ def run_cargo_audit(
     _log(f"cargo audit: {len(findings)} findings")
 
     return StaticAnalysisRun(
+        **_run_meta(result),
         tool="cargo-audit",
         command=" ".join(cmd),
         pathFilters=[],
@@ -995,6 +1026,7 @@ def run_semgrep_rust(
     _log(f"semgrep rust: {len(findings)} findings")
 
     return StaticAnalysisRun(
+        **_run_meta(result),
         tool="semgrep-rust",
         command=" ".join(cmd),
         pathFilters=[],
@@ -1356,6 +1388,7 @@ def run_semgrep_custom(
     _log(f"semgrep custom: {len(findings)} findings")
 
     return StaticAnalysisRun(
+        **_run_meta(result),
         tool="semgrep-custom",
         command=" ".join(cmd),
         pathFilters=[],
@@ -1537,21 +1570,27 @@ def _find_shared_state_conflicts(
     all_functions: list[dict],
 ) -> list[SharedStateConflict]:
     """Cross-reference guarded vs unguarded functions writing the same slots."""
-    # Build slot → {guarded_writers, unguarded_writers}
-    slot_map: dict[str, dict[str, list[str]]] = {}
+    # Key slots by (contract, var): a bare var name would merge same-named but
+    # distinct storage (`balances`, `owner`) across unrelated contracts into a
+    # false cross-function-reentrancy conflict. Only same-contract writers of the
+    # same slot are a real shared-state conflict. (#1031)
+    slot_map: dict[tuple[str, str], dict[str, list[str]]] = {}
     for fn in all_functions:
         for var in fn["state_writes"]:
-            entry = slot_map.setdefault(var, {"guarded": [], "unguarded": []})
+            entry = slot_map.setdefault((fn["contract"], var),
+                                        {"guarded": [], "unguarded": []})
             key = "guarded" if fn["guarded"] else "unguarded"
             sig = f"{fn['contract']}.{fn['name']}()"
             if sig not in entry[key]:
                 entry[key].append(sig)
 
     conflicts: list[SharedStateConflict] = []
-    for slot, writers in sorted(slot_map.items()):
+    for (_contract, slot), writers in sorted(slot_map.items()):
         if writers["guarded"] and writers["unguarded"]:
             ug = writers["unguarded"]
-            risk = "high" if len(ug) > 0 else "medium"
+            # A slot written both guarded and unguarded in the same contract is a
+            # genuine cross-function reentrancy exposure — always high.
+            risk = "high"
             note_parts = [
                 f"{fn} modifies {slot} without reentrancy guard"
                 for fn in ug
