@@ -280,6 +280,20 @@ class TestRunThreatOutputs:
         # Preserved fields
         assert result.protocol == "VaultProtocol"
 
+    def test_state_machine_hypotheses_generated(self, tmp_path):
+        # #976/#1261: a state_machine dict must contribute state-machine
+        # hypotheses to the final threat model.
+        sm = {"risks": [
+            {"category": "unguarded-transition", "function": "settle",
+             "description": "no guard on phase transition"},
+        ]}
+        result = run_threat_outputs(
+            tmp_path, {}, {}, output_dir=tmp_path, state_machine=sm,
+        )
+        sm_hypos = [h for h in result.hypotheses if h.riskCluster == "state-machine"]
+        assert sm_hypos
+        assert any("settle" in h.hypothesis for h in sm_hypos)
+
 
 # ── CLI ────────────────────────────────────────────────────────────────────
 
@@ -306,3 +320,38 @@ class TestCLI:
             with pytest.raises(SystemExit) as exc:
                 main()
             assert exc.value.code == 0
+
+    def test_cli_feeds_state_machine_analysis(self, tmp_path):
+        # #976/#1261: the CLI entrypoint must read state-machine-analysis.json
+        # and thread it so FSM hypotheses reach threat-model.json.
+        import argparse
+
+        from audit_core.cli import _cmd_threat_outputs
+
+        tm_dir = tmp_path / ".audit" / "p2_threat_modeling"
+        tm_dir.mkdir(parents=True)
+        (tm_dir / "state-machine-analysis.json").write_text(json.dumps({
+            "risks": [
+                {"category": "backward-transition", "function": "reopen",
+                 "description": "state can move backward"},
+            ],
+        }))
+
+        args = argparse.Namespace(
+            repo=tmp_path,
+            output_dir=tmp_path / ".audit",
+            actors=None,
+            value_flow=None,
+            threat_model=None,
+            state_machine=None,
+            markdown=False,
+        )
+        _cmd_threat_outputs(args)
+
+        out = json.loads((tm_dir / "threat-model.json").read_text())
+        sm_hypos = [
+            h for h in out.get("hypotheses", [])
+            if h.get("riskCluster") == "state-machine"
+        ]
+        assert sm_hypos
+        assert any("reopen" in h.get("hypothesis", "") for h in sm_hypos)

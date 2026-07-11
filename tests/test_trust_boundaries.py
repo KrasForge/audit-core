@@ -50,8 +50,9 @@ def _soroban_fingerprint(
     panic=0,
     unwrap=0,
 ):
+    # NB: no "framework" key — framework lives on Environment, not Fingerprint;
+    # the Soroban path is driven by environment={"framework": "soroban"}. (#962)
     return {
-        "framework": "soroban",
         "upgradeModel": upgrade,
         "compositionModel": composition,
         "ercsDetected": ercs or [],
@@ -60,6 +61,9 @@ def _soroban_fingerprint(
         "panicCount": panic,
         "unwrapCount": unwrap,
     }
+
+
+_SOROBAN_ENV = {"framework": "soroban"}
 
 
 # ── _boundaries_from_actors ────────────────────────────────────────────────
@@ -369,7 +373,10 @@ class TestSorobanOrchestrator:
             panic=2,
         )
         actors = _actors(auth_model="require_auth")
-        result = run_trust_boundaries(tmp_path, actors, fp, {}, {}, output_dir=tmp_path)
+        result = run_trust_boundaries(
+            tmp_path, actors, fp, {}, {},
+            environment=_SOROBAN_ENV, output_dir=tmp_path,
+        )
         names = [b.name for b in result.trustBoundaries]
         # Should NOT contain EVM-specific boundaries
         assert not any("push0" in n.lower() for n in names)
@@ -381,7 +388,10 @@ class TestSorobanOrchestrator:
 
     def test_soroban_wasm_upgrade_boundary(self, tmp_path):
         fp = _soroban_fingerprint(upgrade="wasm update_current_contract_wasm")
-        result = run_trust_boundaries(tmp_path, {}, fp, {}, {}, output_dir=tmp_path)
+        result = run_trust_boundaries(
+            tmp_path, {}, fp, {}, {},
+            environment=_SOROBAN_ENV, output_dir=tmp_path,
+        )
         assert any("wasm" in b.name.lower() for b in result.trustBoundaries)
 
     def test_solidity_still_uses_chain_checks(self, tmp_path):
@@ -411,7 +421,10 @@ class TestSorobanOrchestrator:
         attack_surface = _attack_surface(
             deps=[{"name": "soroban-sdk", "type": "framework", "bugFamilies": []}],
         )
-        result = run_trust_boundaries(tmp_path, actors, fp, attack_surface, {}, output_dir=tmp_path)
+        result = run_trust_boundaries(
+            tmp_path, actors, fp, attack_surface, {},
+            environment=_SOROBAN_ENV, output_dir=tmp_path,
+        )
         assert len(result.trustBoundaries) >= 5
         names = [b.name for b in result.trustBoundaries]
         assert any("wasm" in n.lower() for n in names)
@@ -419,6 +432,48 @@ class TestSorobanOrchestrator:
         assert any("sep-41" in n.lower() for n in names)
         assert any("invoke" in n.lower() or "cross-contract" in n.lower() for n in names)
         assert any("panic" in n.lower() or "dos" in n.lower() for n in names)
+
+    def test_framework_read_from_environment(self, tmp_path):
+        # #962: framework lives on Environment, not Fingerprint. A Soroban
+        # fingerprint with NO framework key must still take the Soroban path
+        # when environment supplies the framework.
+        fp = _soroban_fingerprint(unusual=["invoke_contract in 2 files"], panic=2)
+        result = run_trust_boundaries(
+            tmp_path, {}, fp, {}, {},
+            environment={"framework": "soroban"}, output_dir=tmp_path,
+        )
+        names = [b.name.lower() for b in result.trustBoundaries]
+        assert any("invoke" in n or "cross-contract" in n for n in names)
+        assert not any("push0" in n for n in names)
+
+    def test_no_environment_no_framework_uses_chain_checks(self, tmp_path):
+        # The production failure #962 fixes: without environment (and with no
+        # framework on the fingerprint), a Rust fingerprint fell through to the
+        # EVM chain-check path. Confirm that path is what runs when framework
+        # is genuinely absent.
+        fp = {"chainChecks": {"push0Risk": True}}
+        result = run_trust_boundaries(tmp_path, {}, fp, {}, {}, output_dir=tmp_path)
+        names = [b.name.lower() for b in result.trustBoundaries]
+        assert any("push0" in n or "evm" in n for n in names)
+
+    def test_environment_framework_case_insensitive(self, tmp_path):
+        # Substring/lowercase match, consistent with the P1 tool dispatchers.
+        fp = _soroban_fingerprint(unusual=["invoke_contract in 1 file"])
+        result = run_trust_boundaries(
+            tmp_path, {}, fp, {}, {},
+            environment={"framework": "Soroban-SDK"}, output_dir=tmp_path,
+        )
+        names = [b.name.lower() for b in result.trustBoundaries]
+        assert any("invoke" in n or "cross-contract" in n for n in names)
+
+    def test_fingerprint_framework_fallback(self, tmp_path):
+        # Back-compat: if environment is absent but a caller still put framework
+        # on the fingerprint, it is honoured as a fallback.
+        fp = {**_soroban_fingerprint(unusual=["invoke_contract"]),
+              "framework": "soroban"}
+        result = run_trust_boundaries(tmp_path, {}, fp, {}, {}, output_dir=tmp_path)
+        names = [b.name.lower() for b in result.trustBoundaries]
+        assert any("invoke" in n or "cross-contract" in n for n in names)
 
 
 # ── CLI ────────────────────────────────────────────────────────────────────

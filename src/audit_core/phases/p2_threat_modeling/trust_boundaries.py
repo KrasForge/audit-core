@@ -386,6 +386,7 @@ def run_trust_boundaries(
     attack_surface: dict,
     existing_tm: dict,
     *,
+    environment: dict | None = None,
     output_dir: Path | None = None,
 ) -> ThreatModel:
     """Phase 2.1.1 — identify trust boundaries.
@@ -399,8 +400,17 @@ def run_trust_boundaries(
     boundaries.extend(_boundaries_from_actors(actors))
     boundaries.extend(_boundaries_from_fingerprint(fingerprint))
 
-    framework = (fingerprint.get("framework") or "").lower()
-    is_soroban = framework == "soroban"
+    # Framework lives in environment.json (detect_framework → env.framework),
+    # not the Fingerprint — reading it off the fingerprint always came back
+    # empty, so the Soroban branch never ran and Rust targets got EVM
+    # chain-check boundaries. Read environment first (substring match,
+    # consistent with the P1 tool dispatchers), fall back to fingerprint. (#962)
+    framework = (
+        (environment or {}).get("framework")
+        or fingerprint.get("framework")
+        or ""
+    ).lower()
+    is_soroban = "soroban" in framework
 
     if is_soroban:
         _log("Soroban target detected — using Soroban boundary heuristics")
