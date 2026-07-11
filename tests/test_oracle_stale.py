@@ -68,3 +68,30 @@ def test_positive_check_without_staleness_still_flags():
 def test_to_dict_shape():
     d = find_stale_oracle([("C.sol", BAD)])[0].to_dict()
     assert set(d) == {"shape", "file", "line", "snippet", "rationale"}
+
+
+def test_names_fields_without_comparison_flags():
+    # #1020: naming the tuple fields (updatedAt / answeredInRound) but never
+    # comparing them is the common Chainlink-staleness bug — must be flagged.
+    src = """contract C {
+        function price() external view returns (int256) {
+            (, int256 answer, , uint256 updatedAt, uint80 answeredInRound) =
+                feed.latestRoundData();
+            require(answer > 0);
+            return answer;
+        }
+    }"""
+    assert "stale-oracle" in {i.shape for i in find_stale_oracle([("C.sol", src)])}
+
+
+def test_real_staleness_comparison_is_quiet():
+    # #1020: an actual block.timestamp - updatedAt age check is a real guard.
+    src = """contract C {
+        function price() external view returns (int256) {
+            (, int256 answer, , uint256 updatedAt, ) = feed.latestRoundData();
+            require(block.timestamp - updatedAt <= HEARTBEAT, "stale");
+            require(answer > 0);
+            return answer;
+        }
+    }"""
+    assert find_stale_oracle([("C.sol", src)]) == []
