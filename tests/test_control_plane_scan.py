@@ -729,3 +729,54 @@ def test_strip_cfg_test_modules_preserves_trailing_code():
     assert "after_admin" in out
     assert "require_auth" in out
     assert "fn t()" not in out
+
+
+def test_run_control_plane_scan_soroban_missing_auth(tmp_path):
+    """#1268: Soroban control-plane scan reports #[contractimpl] functions that
+    mutate state without require_auth, so the Phase 2 missing-require_auth trust
+    boundary can fire."""
+    src = tmp_path / "contracts" / "vault" / "src"
+    src.mkdir(parents=True)
+    (src / "lib.rs").write_text(
+        "use soroban_sdk::{contract, contractimpl, token, Address, Env};\n"
+        "#[contract]\n"
+        "pub struct Vault;\n"
+        "#[contractimpl]\n"
+        "impl Vault {\n"
+        "    pub fn deposit(env: Env, from: Address, amount: i128) {\n"
+        "        env.storage().persistent().set(&from, &amount);\n"
+        "    }\n"
+        "    pub fn withdraw(env: Env, from: Address, to: Address, amount: i128) {\n"
+        "        from.require_auth();\n"
+        "        let c = token::Client::new(&env, &to);\n"
+        "        c.transfer(&from, &to, &amount);\n"
+        "    }\n"
+        "    pub fn balance(env: Env, id: Address) -> i128 {\n"
+        "        env.storage().persistent().get(&id).unwrap_or(0)\n"
+        "    }\n"
+        "}\n"
+    )
+    result = run_control_plane_scan(
+        tmp_path, scope={}, fingerprint={},
+        environment={"framework": "soroban"}, skip_tools=True,
+    )
+    assert isinstance(result, Actors)
+    assert "require_auth" in result.authModel.lower()
+    assert "deposit" in result.missingAuthFunctions
+    # gated + read-only functions must not be flagged
+    assert "withdraw" not in result.missingAuthFunctions
+    assert "balance" not in result.missingAuthFunctions
+
+
+def test_run_control_plane_scan_evm_no_missing_auth(tmp_path):
+    """EVM targets leave missingAuthFunctions empty (Soroban-only signal)."""
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "Vault.sol").write_text(
+        "pragma solidity ^0.8.0;\n"
+        "contract Vault { function setFee(uint256 f) external onlyOwner {} }\n"
+    )
+    result = run_control_plane_scan(
+        tmp_path, scope={}, fingerprint={}, environment={}, skip_tools=True,
+    )
+    assert result.missingAuthFunctions == []

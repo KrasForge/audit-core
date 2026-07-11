@@ -1092,6 +1092,22 @@ def _run_soroban_control_plane_scan(
     auth_model = _detect_soroban_auth_model(scan_results)
     trust_boundaries = _detect_soroban_trust_boundaries(scan_results, actors)
 
+    # #[contractimpl] functions that mutate state / move value without a
+    # require_auth call — feeds the Phase 2 missing-require_auth trust boundary
+    # (which additionally gates on authModel mentioning require_auth). (#1268)
+    from audit_core.soroban import source as _sb
+    from audit_core.soroban.detectors import SourceFile
+    sb_sources: list[SourceFile] = []
+    for f in source_files:
+        try:
+            sb_sources.append(
+                SourceFile(str(f.relative_to(repo)), f.read_text(errors="replace"))
+            )
+        except OSError:
+            continue
+    missing_auth = _sb.missing_auth_functions(sb_sources)
+    _log(f"missing require_auth functions: {missing_auth}")
+
     _log(f"actors discovered: {[a.name for a in actors]}")
     _log(f"auth model: {auth_model}")
     _log(f"trust boundaries: {len(trust_boundaries)}")
@@ -1114,4 +1130,5 @@ def _run_soroban_control_plane_scan(
         actors=actors,
         trustBoundaries=trust_boundaries,
         authModel=auth_model,
+        missingAuthFunctions=missing_auth,
     )

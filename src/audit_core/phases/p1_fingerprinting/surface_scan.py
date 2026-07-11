@@ -413,6 +413,24 @@ SOROBAN_UNSAFE_PATTERNS = re.compile(
 )
 
 
+def _build_soroban_sources(source_files: list[Path], repo: Path) -> list:
+    """Read *source_files* into ``soroban.detectors.SourceFile`` records so the
+    shared Soroban Rust scanner can operate over the scope-filtered file set."""
+    from audit_core.soroban.detectors import SourceFile
+    out = []
+    for f in source_files:
+        try:
+            text = f.read_text(errors="replace")
+        except OSError:
+            continue
+        try:
+            rel = str(f.relative_to(repo))
+        except ValueError:
+            rel = str(f)
+        out.append(SourceFile(rel, text))
+    return out
+
+
 def _scan_soroban_content(source_files: list[Path]) -> tuple[
     list[str],   # categories
     bool,        # has unsafe / unwrap
@@ -538,6 +556,17 @@ def run_surface_scan(
         fp.ercsDetected = []  # no ERCs on Stellar
         if upgrades:
             fp.upgradeModel = ", ".join(upgrades)
+        # Soroban p1 signals for the Phase 2 storage-TTL / panic-unwrap-DoS
+        # trust boundaries and environment-audit assumptions (#1268). Reuse the
+        # shared Soroban Rust scanner over the already scope-filtered files.
+        from audit_core.soroban import source as _sb
+        sb_sources = _build_soroban_sources(source_files, repo)
+        fp.storagePatterns = _sb.storage_tier_counts(sb_sources)
+        fp.panicCount, fp.unwrapCount = _sb.panic_unwrap_counts(sb_sources)
+        _log(
+            f"soroban signals: storagePatterns={fp.storagePatterns} "
+            f"panicCount={fp.panicCount} unwrapCount={fp.unwrapCount}"
+        )
     else:
         categories, ercs, assembly, upgrades = _scan_source_content(source_files)
         fp.category = ", ".join(categories) if categories else ""

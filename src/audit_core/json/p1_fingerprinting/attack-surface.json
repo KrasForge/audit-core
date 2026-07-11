@@ -27,5 +27,6 @@
     "adversarialTestsExist": false
   },
   "questionsAnswered": 0,
-  "gaps": []
+  "gaps": [],
+  "valueFlows": []
 }

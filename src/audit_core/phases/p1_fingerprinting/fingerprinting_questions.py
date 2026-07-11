@@ -1927,6 +1927,22 @@ def run_fingerprinting_questions(
         attackSurface=attack_entries,
     )
 
+    # Soroban value-movement sites (cross-contract invokes + token ops) so the
+    # Phase 2 cross-contract-invoke trust boundary can fire. Empty on EVM. (#1268)
+    if is_soroban:
+        from audit_core.soroban import source as _sb
+        from audit_core.soroban.detectors import SourceFile
+        sb_sources: list[SourceFile] = []
+        for f in source_files:
+            try:
+                sb_sources.append(
+                    SourceFile(str(f.relative_to(repo)), f.read_text(errors="replace"))
+                )
+            except OSError:
+                continue
+        result.valueFlows = _sb.value_flow_sites(sb_sources)
+        _log(f"Soroban value flows: {len(result.valueFlows)}")
+
     # Gap detection
     gaps = detect_gaps(fingerprint, actors, value_flow)
     result.gaps = gaps

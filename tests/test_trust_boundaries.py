@@ -537,3 +537,102 @@ class TestCLI:
             with pytest.raises(SystemExit) as exc:
                 main()
             assert exc.value.code == 0
+
+
+# ── #1268: p1 producers → p2 boundaries (previously-dead Soroban path) ────────
+
+class TestSorobanP1ToP2Integration:
+    """The five p1 Soroban signals (storagePatterns / panicCount / unwrapCount /
+    missingAuthFunctions / valueFlows) were never produced, so the Soroban trust
+    boundaries could never fire. Drive the real p1 producers on a Soroban fixture
+    and assert the corresponding boundaries now fire; an EVM target stays quiet.
+    """
+
+    _SOROBAN_LIB = (
+        "use soroban_sdk::{contract, contractimpl, token, Address, Env};\n"
+        "#[contract]\n"
+        "pub struct Vault;\n"
+        "#[contractimpl]\n"
+        "impl Vault {\n"
+        "    pub fn init(env: Env, admin: Address) {\n"
+        "        env.storage().instance().set(&admin, &0i128);\n"
+        "    }\n"
+        "    pub fn deposit(env: Env, from: Address, amount: i128) {\n"
+        "        let bal: i128 = env.storage().persistent().get(&from).unwrap();\n"
+        "        env.storage().persistent().set(&from, &(bal + amount));\n"
+        "        env.storage().temporary().set(&from, &amount);\n"
+        "    }\n"
+        "    pub fn withdraw(env: Env, from: Address, to: Address, amount: i128) {\n"
+        "        from.require_auth();\n"
+        "        let client = token::Client::new(&env, &to);\n"
+        "        client.transfer(&from, &to, &amount);\n"
+        "        if amount < 0 { panic!(\"neg\"); }\n"
+        "    }\n"
+        "}\n"
+    )
+
+    def _run_p1(self, tmp_path):
+        from audit_core.phases.p1_fingerprinting.control_plane_scan import (
+            run_control_plane_scan,
+        )
+        from audit_core.phases.p1_fingerprinting.fingerprinting_questions import (
+            run_fingerprinting_questions,
+        )
+        from audit_core.phases.p1_fingerprinting.surface_scan import run_surface_scan
+
+        src = tmp_path / "contracts" / "vault" / "src"
+        src.mkdir(parents=True)
+        (src / "lib.rs").write_text(self._SOROBAN_LIB)
+
+        env = {"framework": "soroban"}
+        fp = run_surface_scan(tmp_path, {}, env, skip_tools=True).to_dict()
+        fp["framework"] = "soroban"  # framework lives on environment.json
+        actors = run_control_plane_scan(
+            tmp_path, {}, fp, env, skip_tools=True,
+        ).to_dict()
+        attack = run_fingerprinting_questions(
+            tmp_path, scope={}, fingerprint=fp, actors=actors, value_flow={},
+        ).to_dict()
+        return fp, actors, attack, env
+
+    def test_soroban_boundaries_fire_from_real_p1(self, tmp_path):
+        fp, actors, attack, env = self._run_p1(tmp_path)
+
+        # p1 populated the previously-phantom fields
+        assert fp["storagePatterns"].get("persistent", 0) > 0
+        assert fp["panicCount"] + fp["unwrapCount"] > 0
+        assert actors["missingAuthFunctions"]
+        assert any(
+            "invoke" in vf["mechanism"] for vf in attack["valueFlows"]
+        )
+
+        tm = run_trust_boundaries(tmp_path, actors, fp, attack, {}, environment=env)
+        names = {b.name for b in tm.trustBoundaries}
+        assert "Ledger storage ↔ TTL expiry" in names
+        assert "User input ↔ panic/unwrap DoS" in names
+        assert "Public function ↔ missing require_auth" in names
+        assert "Cross-contract invoke boundary" in names
+
+    def test_evm_target_stays_quiet(self, tmp_path):
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "Vault.sol").write_text(
+            "pragma solidity ^0.8.0;\ncontract Vault { function f() external {} }\n"
+        )
+        from audit_core.phases.p1_fingerprinting.surface_scan import run_surface_scan
+        fp = run_surface_scan(tmp_path, {}, {"framework": "foundry"}, skip_tools=True).to_dict()
+        assert fp["storagePatterns"] == {}
+        assert fp["panicCount"] == 0 and fp["unwrapCount"] == 0
+
+        tm = run_trust_boundaries(
+            tmp_path, {"authModel": "onlyOwner"}, fp, {}, {},
+            environment={"framework": "foundry"},
+        )
+        names = {b.name for b in tm.trustBoundaries}
+        assert not any(
+            n in names for n in (
+                "Ledger storage ↔ TTL expiry",
+                "User input ↔ panic/unwrap DoS",
+                "Public function ↔ missing require_auth",
+                "Cross-contract invoke boundary",
+            )
+        )
