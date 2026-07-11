@@ -363,6 +363,33 @@ def parse_invsol_output(raw: str) -> list[DiscoveredInvariant]:
     return result
 
 
+def _scope_deployment_target(scope: dict) -> tuple[str, str]:
+    """Return ``(address, rpc_url)`` for post-deploy inference from scope.json.
+
+    Deployed contract addresses live under ``scope.chains[].addresses`` and the
+    RPC endpoint under ``scope.chains[].rpcUrl`` — the same source the boa
+    scaffold (``_scope_boa_addresses``) and ``provenance_check`` read. They are
+    NOT on ``TargetRepo`` (which has no address/rpcUrl fields). Returns the first
+    chain entry carrying at least one address; ``rpc_url`` is empty when that
+    chain declares no ``rpcUrl``. Returns ``("", "")`` for source-only scopes.
+    """
+    for chain in scope.get("chains", []) or []:
+        if not isinstance(chain, dict):
+            continue
+        rpc_url = chain.get("rpcUrl", "") or ""
+        addrs = chain.get("addresses", {})
+        if isinstance(addrs, dict):
+            candidates = list(addrs.values())
+        elif isinstance(addrs, list):
+            candidates = addrs
+        else:
+            candidates = []
+        for addr in candidates:
+            if isinstance(addr, str) and addr:
+                return addr, rpc_url
+    return "", ""
+
+
 def run_invariant_discovery(
     repo: Path,
     fingerprint: dict,
@@ -377,15 +404,19 @@ def run_invariant_discovery(
     if skip_tools:
         return all_invariants
 
-    # Determine if post-deployment (address available) or pre-deployment
+    # Determine if post-deployment (address available) or pre-deployment.
+    # The deployed address + RPC live on scope.chains[] (same source as the boa
+    # scaffold and provenance_check), NOT on TargetRepo — which carries no
+    # address/rpcUrl, so the old `target.address`/`target.rpcUrl` gate was always
+    # False and trace2inv/invcon-plus never ran. (#1114)
     target = scope.get("target") or {}
-    address = target.get("address", "")
-    rpc_url = target.get("rpcUrl", "")
     src_dir = target.get("srcDir", "") or "src"
+    address, rpc_url = _scope_deployment_target(scope)
 
-    # Post-deployment tools (need address + RPC)
-    if address and rpc_url:
-        if which("trace2inv"):
+    # Post-deployment tools: trace2inv needs a live RPC; invcon-plus needs only
+    # the deployed address. Both stay skipped for source-only (no-address) scopes.
+    if address:
+        if rpc_url and which("trace2inv"):
             cmd = ["trace2inv", "--contract", address, "--rpc", rpc_url, "--json"]
             _log(f"running: trace2inv for {address}")
             result = run(cmd, cwd=repo, timeout=300)

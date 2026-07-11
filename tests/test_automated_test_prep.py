@@ -401,6 +401,74 @@ class TestRunInvariantDiscovery:
         assert len(r) == 1
         assert r[0].source == "invsol"
 
+    @patch("audit_core.phases.p5_dynamic_analysis.automated_test_prep.which")
+    @patch("audit_core.phases.p5_dynamic_analysis.automated_test_prep.run")
+    def test_postdeploy_engines_run_from_scope_chains(
+        self, mock_run, mock_which, tmp_path
+    ):
+        # #1114: the deployed address + RPC live on scope.chains[] (addresses /
+        # rpcUrl), NOT on TargetRepo. With a deployment present, trace2inv and
+        # invcon-plus must both fire — the old target.address/rpcUrl gate never did.
+        mock_which.side_effect = lambda n: n in {"trace2inv", "invcon-plus"}
+
+        def _dispatch(cmd, **kwargs):
+            if cmd[0] == "trace2inv":
+                return _completed(stdout=TRACE2INV_SAMPLE)
+            if cmd[0] == "invcon-plus":
+                return _completed(stdout=INVCON_SAMPLE)
+            return _completed(stdout="")
+
+        mock_run.side_effect = _dispatch
+        addr = "0xabc0000000000000000000000000000000000001"
+        scope = {
+            "chains": [
+                {
+                    "name": "mainnet",
+                    "chainId": 1,
+                    "addresses": {"Vault": addr},
+                    "rpcUrl": "https://rpc.example",
+                }
+            ]
+        }
+        r = run_invariant_discovery(tmp_path, {}, scope, output_dir=tmp_path)
+        assert {"trace2inv", "invcon-plus"} <= {i.source for i in r}
+        cmds = [call.args[0] for call in mock_run.call_args_list]
+        # trace2inv invoked with the scope.chains[] address + rpcUrl
+        assert any(
+            c[0] == "trace2inv" and addr in c and "https://rpc.example" in c
+            for c in cmds
+        )
+
+    @patch("audit_core.phases.p5_dynamic_analysis.automated_test_prep.which")
+    @patch("audit_core.phases.p5_dynamic_analysis.automated_test_prep.run")
+    def test_postdeploy_skipped_when_source_only(
+        self, mock_run, mock_which, tmp_path
+    ):
+        # Source-only scope (no chains → no deployment): post-deploy engines are
+        # skipped cleanly — no crash on the old nonexistent-field access. (#1114)
+        mock_which.side_effect = lambda n: n in {"trace2inv", "invcon-plus"}
+        mock_run.return_value = _completed(stdout="")
+        scope = {"target": {"srcDir": "src"}}
+        r = run_invariant_discovery(tmp_path, {}, scope, output_dir=tmp_path)
+        assert r == []
+        called_tools = [call.args[0][0] for call in mock_run.call_args_list]
+        assert "trace2inv" not in called_tools
+        assert "invcon-plus" not in called_tools
+
+    @patch("audit_core.phases.p5_dynamic_analysis.automated_test_prep.which")
+    @patch("audit_core.phases.p5_dynamic_analysis.automated_test_prep.run")
+    def test_invcon_runs_without_rpc(self, mock_run, mock_which, tmp_path):
+        # invcon-plus needs only the deployed address; trace2inv needs a live RPC.
+        # A chain with addresses but no rpcUrl runs invcon-plus, skips trace2inv.
+        mock_which.side_effect = lambda n: n in {"trace2inv", "invcon-plus"}
+        mock_run.return_value = _completed(stdout=INVCON_SAMPLE)
+        scope = {"chains": [{"addresses": {"T": "0xdef"}}]}  # no rpcUrl
+        r = run_invariant_discovery(tmp_path, {}, scope, output_dir=tmp_path)
+        called_tools = [call.args[0][0] for call in mock_run.call_args_list]
+        assert "invcon-plus" in called_tools
+        assert "trace2inv" not in called_tools
+        assert all(i.source == "invcon-plus" for i in r)
+
 
 # ── orchestrator ─────────────────────────────────────────────────────────
 
