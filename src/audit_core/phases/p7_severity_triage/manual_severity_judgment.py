@@ -14,6 +14,7 @@ Assembles triaged findings from 7A/7B outputs:
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from audit_core.models import (
@@ -33,6 +34,10 @@ _VALID_SEVERITIES = frozenset({
 _SEVERITY_RANK: dict[str, int] = {
     "critical": 4, "high": 3, "medium": 2, "low": 1, "informational": 0,
 }
+
+# Whole-word so "trusted" does not match inside "untrusted".
+_TRUSTED_RE = re.compile(r"\btrusted\b", re.IGNORECASE)
+_UNTRUSTED_RE = re.compile(r"\buntrusted\b", re.IGNORECASE)
 
 
 def _log(msg: str) -> None:
@@ -61,12 +66,24 @@ def assign_severity(
         if isinstance(cf, dict):
             cal_map[cf.get("findingId", "")] = cf
 
-    # Iterate validated findings
+    # Iterate validated findings AND candidate-only records. 7A/7B keep both
+    # alive, so a candidate promoted for investigation but not merged into
+    # findings[] must still reach triaged-findings.json (deduped by id).
+    records: list[dict] = []
+    seen_ids: set[str] = set()
     for vf in validated_findings.get("findings") or []:
-        if not isinstance(vf, dict):
-            continue
+        if isinstance(vf, dict):
+            records.append(vf)
+            seen_ids.add(vf.get("id", ""))
+    for cand in validated_findings.get("candidates") or []:
+        if isinstance(cand, dict):
+            cid = cand.get("id", "") or cand.get("candidateId", "")
+            if cid and cid not in seen_ids:
+                records.append(cand)
+                seen_ids.add(cid)
 
-        fid = vf.get("id", "")
+    for vf in records:
+        fid = vf.get("id", "") or vf.get("candidateId", "")
         title = vf.get("title", "")
         prep = prep_map.get(fid, {})
         cal = cal_map.get(fid, {})
@@ -174,9 +191,15 @@ def validate_assumptions(
     for tf in triaged:
         for assumption in tf.assumptions:
             alower = assumption.lower()
-            # If assumption contradicts a documented threat model assumption
+            # A genuine contradiction: one side asserts a trusted actor and the
+            # other an untrusted one. Whole-word matching so "trusted" ⊄
+            # "untrusted" (an untrusted-tm + untrusted-finding pair agrees).
+            a_trusted = bool(_TRUSTED_RE.search(alower))
+            a_untrusted = bool(_UNTRUSTED_RE.search(alower))
             for tm_a in tm_assumptions:
-                if "trusted" in tm_a and "untrusted" in alower:
+                tm_trusted = bool(_TRUSTED_RE.search(tm_a))
+                tm_untrusted = bool(_UNTRUSTED_RE.search(tm_a))
+                if (tm_trusted and a_untrusted) or (tm_untrusted and a_trusted):
                     tf.conditions = (
                         tf.conditions + "; " if tf.conditions else ""
                     ) + f"contradicts assumption: {tm_a}"
