@@ -15,6 +15,7 @@ from audit_core.models import (
     IncentiveScreen,
 )
 from audit_core.phases.p6_exploit_development.semi_automated_validation import (
+    _VALID_CLASSIFICATIONS,
     _count_signals,
     check_poc_compilation,
     generate_red_team_checklists,
@@ -407,11 +408,32 @@ class TestValidateClassifications:
             "theft", "insolvency", "permanent-freeze", "temporary-freeze",
             "dilution", "unfair-redemption", "governance-capture", "replay",
             "oracle-abuse", "dos", "misconfiguration", "trust-violation",
-            "information-leak",
         ]
         candidates = [_cand(classification=c, id=f"C-{i}") for i, c in enumerate(valid)]
         count = validate_classifications(candidates, {})
         assert count == len(valid)
+
+    def test_taxonomy_matches_canonical_twelve(self):
+        # Lock-in for #1160: the classification set must equal the canonical
+        # 12-category Phase 6.5 taxonomy (docs/6. exploit-development/6C/6.5
+        # classification.md) — exactly 12 entries, no stray `information-leak`
+        # (that is a Phase 7 impact category, not a 6.5 classification).
+        canonical = {
+            "theft", "insolvency", "permanent-freeze", "temporary-freeze",
+            "dilution", "unfair-redemption", "governance-capture", "replay",
+            "oracle-abuse", "dos", "misconfiguration", "trust-violation",
+        }
+        assert len(_VALID_CLASSIFICATIONS) == 12
+        assert "information-leak" not in _VALID_CLASSIFICATIONS
+        assert set(_VALID_CLASSIFICATIONS) == canonical
+
+    def test_information_leak_classification_cleared(self):
+        # A candidate mislabeled `information-leak` must no longer pass 6B.4
+        # validation and must be cleared (#1160).
+        candidates = [_cand(classification="information-leak")]
+        count = validate_classifications(candidates, {})
+        assert count == 0
+        assert candidates[0].suggestedClassification == ""
 
     def test_empty_candidates(self):
         assert validate_classifications([], {}) == 0
