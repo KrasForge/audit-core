@@ -2566,6 +2566,7 @@ def _render_business_logic_review(d: dict) -> str:
     parts.append(
         f"**Invariants:** {d.get('invariantCount', 0)} | "
         f"**Spec-drift gaps:** {d.get('driftCount', 0)} | "
+        f"**Flows checked:** {d.get('flowCount', 0)} | "
         f"**Review items:** {len(items)}"
     )
     if items:

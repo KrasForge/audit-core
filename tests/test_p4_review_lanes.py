@@ -164,6 +164,78 @@ def test_business_logic_empty_is_quiet():
     assert "no invariants" in res["notes"]
 
 
+# ── 4.15 flowSpecs[] per-flow conformance (#1083) ─────────────────────────
+
+def _write_repo(tmp_path, sol: str):
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "Vault.sol").write_text(sol)
+    return tmp_path
+
+
+def test_business_logic_flowspec_enforced(tmp_path):
+    # A flow whose preconditions/transitions/postconditions/events are all
+    # present in the code emits an `enforced` conformance item.
+    repo = _write_repo(tmp_path, """
+        contract Vault {
+            uint256 totalShares;
+            function deposit(uint256 amount) external {
+                require(msg.sender == owner, "not owner");
+                totalShares += amount;
+                emit Deposited(msg.sender, amount);
+            }
+        }
+    """)
+    tm = {"flowSpecs": [{
+        "flow": "deposit",
+        "preconditions": ["caller is owner"],
+        "stateTransitions": ["totalShares increases"],
+        "postconditions": ["totalShares reflects the deposit"],
+        "events": ["Deposited"],
+    }]}
+    res = run_business_logic_review({}, threat_model=tm, repo=repo)
+    flows = [i for i in res["items"] if i["category"] == "flow-conformance"]
+    assert len(flows) == 1
+    assert flows[0]["status"] == "enforced"
+    assert res["flowCount"] == 1
+
+
+def test_business_logic_flowspec_unenforced(tmp_path):
+    # A flow whose spec-required event/guard is absent from the code emits an
+    # `unenforced` item naming the missing layer.
+    repo = _write_repo(tmp_path, """
+        contract Vault {
+            uint256 totalShares;
+            function deposit(uint256 amount) external {
+                totalShares += amount;
+            }
+        }
+    """)
+    tm = {"flowSpecs": [{
+        "flow": "deposit",
+        "preconditions": ["caller is owner"],
+        "stateTransitions": ["totalShares increases"],
+        "events": ["Deposited"],
+    }]}
+    res = run_business_logic_review({}, threat_model=tm, repo=repo)
+    flow = next(i for i in res["items"] if i["category"] == "flow-conformance")
+    assert flow["status"] == "unenforced"
+    assert flow["severity"] == "high"
+    assert "events" in flow["reviewerPrompt"]
+    assert "preconditions" in flow["reviewerPrompt"]
+
+
+def test_business_logic_flowspecs_absent_no_crash(tmp_path):
+    # Absent flowSpecs / no repo → prior invariants-as-prompts behaviour, no crash.
+    res = run_business_logic_review(_INVARIANTS, recon=_RECON)
+    assert res["flowCount"] == 0
+    assert not any(i["category"] == "flow-conformance" for i in res["items"])
+    # flowSpecs present but no repo to diff against also degrades cleanly.
+    tm = {"flowSpecs": [{"flow": "deposit", "events": ["Deposited"]}]}
+    res2 = run_business_logic_review({}, threat_model=tm)
+    assert res2["flowCount"] == 0
+
+
 def test_business_logic_render():
     md = render("business-logic-review.json", run_business_logic_review(_INVARIANTS, recon=_RECON))
     assert "# Business-Logic / Spec-Conformance Review" in md
