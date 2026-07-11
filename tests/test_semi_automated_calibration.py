@@ -16,8 +16,12 @@ from audit_core.phases.p7_severity_triage.semi_automated_calibration import (
     _clamp_severity,
     _collect_sources,
     _extract_code_tokens,
+    _finding_funds_at_risk_usd,
+    _scope_tvl_usd,
     annotate_conditions,
+    annotate_immunefi_payout,
     check_calibration_mistakes,
+    compute_immunefi_payout_band,
     detect_chains,
     flag_design_vs_impl,
     generate_severity_calibration_llm,
@@ -1141,3 +1145,89 @@ class TestRunCalibrationLLM:
             SAMPLE_SCOPE,
         )
         assert result.findings[0].llmSeverity == ""
+
+
+# ── 7B.7  Immunefi TVL → payout bands (#1189) ────────────────────────────
+
+IMMUNEFI_SCOPE_SMALL = {"platform": "immunefi", "target": {"tvl": "$500K"}}
+IMMUNEFI_SCOPE_MID = {"platform": "immunefi", "target": {"tvl": "$50M"}}
+IMMUNEFI_SCOPE_BIG = {"platform": "immunefi", "target": {"tvl": "$500M"}}
+
+
+class TestImmunefiPayoutBands:
+    def test_band_scales_across_tvl_tiers(self):
+        """A Critical band's cap/estimate differs across the documented TVL
+        tiers — the payout scales with funds-at-risk / TVL. (#1189)"""
+        small = compute_immunefi_payout_band("critical", 0.0, 500_000)
+        mid = compute_immunefi_payout_band("critical", 0.0, 50_000_000)
+        big = compute_immunefi_payout_band("critical", 0.0, 500_000_000)
+        assert small.known and mid.known and big.known
+        assert small.tvlTier != mid.tvlTier != big.tvlTier
+        # Estimates strictly grow with the TVL tier.
+        est = [
+            _scope_tvl_usd({"target": {"tvl": b.estimateUsd}})
+            for b in (small, mid, big)
+        ]
+        assert est[0] < est[1] < est[2]
+
+    def test_explicit_funds_at_risk_drives_estimate(self):
+        """When the finding states funds-at-risk, the estimate scales off it
+        (Critical ≈ 10%), independent of the impact-first TVL fallback."""
+        band = compute_immunefi_payout_band("critical", 2_000_000, 50_000_000)
+        assert band.fundsAtRiskUsd == "$2M"
+        assert band.estimateUsd == "$200K"  # 10% of $2M, under the tier cap
+
+    def test_unknown_magnitude_degrades_gracefully(self):
+        """No funds-at-risk and no TVL (and sub-High severity) → no band."""
+        band = compute_immunefi_payout_band("medium", 0.0, 0.0)
+        assert band.known is False
+        assert band.estimateUsd == ""
+
+    def test_params_override_payout_pct(self):
+        """The documented default % is tunable via params."""
+        default = compute_immunefi_payout_band("critical", 1_000_000, 50_000_000)
+        tuned = compute_immunefi_payout_band(
+            "critical", 1_000_000, 50_000_000,
+            params={"immunefi": {"payoutPct": {"critical": 0.05}}},
+        )
+        assert default.estimateUsd != tuned.estimateUsd
+
+    def test_annotate_only_for_immunefi_platform(self):
+        """The 7B.7 step attaches bands for an Immunefi scope; findings carry a
+        known band when a magnitude is reachable (TVL for Critical)."""
+        cals = suggest_severity(SAMPLE_PREP_FINDINGS)
+        annotate_immunefi_payout(
+            cals,
+            SAMPLE_VALIDATED_FINDINGS["findings"],
+            IMMUNEFI_SCOPE_MID,
+        )
+        h01 = next(c for c in cals if c.findingId == "H-01")
+        # H-01 is Critical and its impact prose states "$5M" → banded.
+        assert h01.immunefiPayout.known is True
+        assert h01.immunefiPayout.severity == "critical"
+
+    def test_finding_funds_at_risk_parsed_from_impact(self):
+        f = {"impact": "Attacker profits up to 100% of TVL ($5M)"}
+        assert _finding_funds_at_risk_usd(f) == 5_000_000
+
+    def test_orchestrator_bands_immunefi_scope(self, tmp_path: Path):
+        result = run_semi_automated_calibration(
+            tmp_path,
+            {"findings": SAMPLE_PREP_FINDINGS},
+            SAMPLE_VALIDATED_FINDINGS,
+            SAMPLE_THREAT_MODEL,
+            IMMUNEFI_SCOPE_MID,
+        )
+        h01 = next(c for c in result.findings if c.findingId == "H-01")
+        assert h01.immunefiPayout.known is True
+
+    def test_orchestrator_no_bands_for_non_immunefi(self, tmp_path: Path):
+        result = run_semi_automated_calibration(
+            tmp_path,
+            {"findings": SAMPLE_PREP_FINDINGS},
+            SAMPLE_VALIDATED_FINDINGS,
+            SAMPLE_THREAT_MODEL,
+            SAMPLE_SCOPE,  # code4rena
+        )
+        h01 = next(c for c in result.findings if c.findingId == "H-01")
+        assert h01.immunefiPayout.known is False

@@ -22,6 +22,7 @@ from audit_core.models import (
     ChainDetection,
     ConditionAnnotation,
     DesignVsImpl,
+    ImmunefiPayoutBand,
     SeverityCalibration,
     SeverityCalibrationFinding,
 )
@@ -770,6 +771,264 @@ def generate_severity_calibration_llm(
     return enriched
 
 
+# ── 7B.7  Immunefi TVL → payout band (doc 7.3.1) ─────────────────────────
+#
+# Immunefi is *impact-first* for severity, but the *payout* scales with the
+# funds placed at risk, floored/capped by the program's TVL tier (doc 7.3.1
+# payout table). This computes a TVL-scaled payout estimate/band per finding for
+# an Immunefi scope — it never changes the severity VALUE, it only annotates the
+# calibration finding with the expected bounty band.
+#
+# All thresholds below are DOCUMENTED DEFAULTS (Immunefi's published
+# severity-classification payout ranges), exposed as named constants and made
+# OVERRIDABLE via the phase ``params`` dict so an operator can retune them to a
+# specific program's current rules (the "numbers are version-specific" concern).
+# When the funds-at-risk magnitude is UNKNOWN, we degrade gracefully and emit no
+# band rather than fabricating one.
+
+# Fraction of funds-at-risk Immunefi pays out, per (impact-first) severity.
+# Critical ≈ 10% of funds-at-risk is Immunefi's canonical primacy-of-impact rate.
+_IMMUNEFI_PAYOUT_PCT: dict[str, float] = {
+    "critical": 0.10,
+    "high": 0.05,
+    "medium": 0.02,
+    "low": 0.0,
+    "informational": 0.0,
+}
+
+# Published Immunefi payout ranges (floor, cap) in USD, per severity (7.3.1
+# table: Critical $50K–$10M+, High $10K–$50K, Medium $1K–$10K, Low up to $1K).
+# The cap is further scaled down by the TVL tier below, so a small program is
+# not quoted a whale-sized cap.
+_IMMUNEFI_SEVERITY_BANDS: dict[str, tuple[float, float]] = {
+    "critical": (50_000.0, 10_000_000.0),
+    "high": (10_000.0, 50_000.0),
+    "medium": (1_000.0, 10_000.0),
+    "low": (0.0, 1_000.0),
+    "informational": (0.0, 0.0),
+}
+
+# TVL tiers scale the published severity cap. Each entry is
+# ``(tvl_upper_exclusive_usd, cap_multiplier, tier_label)``; the first tier whose
+# upper bound the TVL falls under wins. A low-TVL program cannot fund the top of
+# the published range, so its cap is scaled down.
+_IMMUNEFI_TVL_TIERS: list[tuple[float, float, str]] = [
+    (1_000_000.0, 0.02, "TVL<$1M"),
+    (100_000_000.0, 0.20, "$1M–$100M"),
+    (float("inf"), 1.0, ">$100M"),
+]
+
+
+def _parse_usd(value: str | float | int) -> float:
+    """Convert a human-readable USD string ('$1.2M', '500000', '5 M') to float.
+
+    Mirrors the p6 economic-modeling parser so 7B reads the same TVL/loss
+    figures p6 produced. Returns 0.0 for anything unparseable.
+    """
+    if isinstance(value, (int, float)):
+        return float(value)
+    if not value:
+        return 0.0
+    m = re.search(r"\$?\s*([\d,]+(?:\.\d+)?)\s*([kmb])?", str(value), re.IGNORECASE)
+    if not m:
+        return 0.0
+    try:
+        num = float(m.group(1).replace(",", ""))
+    except ValueError:
+        return 0.0
+    suffix = (m.group(2) or "").lower()
+    return num * {"k": 1_000, "m": 1_000_000, "b": 1_000_000_000}.get(suffix, 1.0)
+
+
+def _scope_tvl_usd(scope: dict) -> float:
+    """Best-effort scope TVL/value-at-risk in USD, or 0.0 when unknown.
+
+    Reads the same reachable figures earlier phases used: ``scope.target.tvl``,
+    ``scope.chains[].tvl`` (summed), and ``scope.valueAtRisk``. (#1189)
+    """
+    scope = scope or {}
+    target = scope.get("target") or {}
+    tvl = _parse_usd(target.get("tvl", "") or scope.get("tvl", ""))
+    if tvl:
+        return tvl
+    # Sum per-chain TVL when the scope declares deployments per chain.
+    chains = target.get("chains") or scope.get("chains") or []
+    chain_total = 0.0
+    for ch in chains:
+        if isinstance(ch, dict):
+            chain_total += _parse_usd(ch.get("tvl", "") or ch.get("valueLocked", ""))
+    if chain_total:
+        return chain_total
+    return _parse_usd(scope.get("valueAtRisk", ""))
+
+
+# A loss/value figure embedded in finding prose ("$5M", "up to $250,000").
+_LOSS_USD_RE = re.compile(r"\$\s*[\d,]+(?:\.\d+)?\s*[kmb]?", re.IGNORECASE)
+
+
+def _finding_funds_at_risk_usd(finding: dict) -> float:
+    """Largest explicit funds-at-risk / loss figure reachable on a finding.
+
+    Sources what p6/p10 code used: an ``extractableValueUsd`` /
+    ``valueAtRisk`` field, the finding economics notes, and any dollar amount in
+    the impact prose. Returns 0.0 when no magnitude is stated (caller degrades
+    gracefully). (#1189)
+    """
+    if not isinstance(finding, dict):
+        return 0.0
+    explicit = _parse_usd(
+        finding.get("extractableValueUsd", "")
+        or finding.get("valueAtRisk", "")
+    )
+    econ = finding.get("economics")
+    if isinstance(econ, dict):
+        explicit = max(
+            explicit,
+            _parse_usd(econ.get("extractableValueUsd", "")),
+        )
+        # Dollar figures sometimes only live in the economics notes prose.
+        for m in _LOSS_USD_RE.findall(str(econ.get("notes", "") or "")):
+            explicit = max(explicit, _parse_usd(m))
+    for field_name in ("impact", "description"):
+        for m in _LOSS_USD_RE.findall(str(finding.get(field_name, "") or "")):
+            explicit = max(explicit, _parse_usd(m))
+    return explicit
+
+
+def _immunefi_thresholds(params: dict | None) -> dict:
+    """Resolve Immunefi payout thresholds, applying any ``params`` overrides.
+
+    Defaults are the documented Immunefi values; ``params["immunefi"]`` may
+    override ``payoutPct`` (per-severity %), ``severityBands`` (per-severity
+    floor/cap), and ``tvlTiers`` (list of ``[upper, multiplier, label]``).
+    """
+    cfg = ((params or {}).get("immunefi") or {}) if isinstance(params, dict) else {}
+    pct = dict(_IMMUNEFI_PAYOUT_PCT)
+    pct.update({k.lower(): float(v) for k, v in (cfg.get("payoutPct") or {}).items()})
+    bands = dict(_IMMUNEFI_SEVERITY_BANDS)
+    for k, v in (cfg.get("severityBands") or {}).items():
+        try:
+            bands[k.lower()] = (float(v[0]), float(v[1]))
+        except (TypeError, ValueError, IndexError):
+            continue
+    tiers: list[tuple[float, float, str]] = _IMMUNEFI_TVL_TIERS
+    raw_tiers = cfg.get("tvlTiers")
+    if isinstance(raw_tiers, list) and raw_tiers:
+        parsed: list[tuple[float, float, str]] = []
+        for t in raw_tiers:
+            try:
+                upper = float("inf") if t[0] in (None, "inf") else float(t[0])
+                parsed.append((upper, float(t[1]), str(t[2]) if len(t) > 2 else ""))
+            except (TypeError, ValueError, IndexError):
+                continue
+        if parsed:
+            tiers = parsed
+    return {"pct": pct, "bands": bands, "tiers": tiers}
+
+
+def compute_immunefi_payout_band(
+    severity: str,
+    funds_at_risk_usd: float,
+    tvl_usd: float,
+    *,
+    params: dict | None = None,
+) -> ImmunefiPayoutBand:
+    """Immunefi TVL-scaled payout band for one finding (doc 7.3.1).
+
+    ``severity`` is impact-first (unchanged by this function). The payout
+    estimate is ``pct[severity] × funds-at-risk``, clamped into the severity's
+    published ``[floor, cap]`` where the cap is scaled by the program's TVL tier.
+    When both the finding funds-at-risk and the scope TVL are unknown, returns an
+    empty (``known=False``) band — no magnitude, no band. (#1189)
+    """
+    sev = (severity or "").strip().lower()
+    th = _immunefi_thresholds(params)
+    pct = th["pct"].get(sev, 0.0)
+    floor, cap = th["bands"].get(sev, (0.0, 0.0))
+
+    # Funds-at-risk: prefer an explicit finding magnitude; otherwise, impact-first
+    # for Critical/High the whole protocol value is nominally at risk, so fall
+    # back to scope TVL. Below High, do not assume TVL is the loss.
+    far = funds_at_risk_usd
+    if far <= 0 and sev in ("critical", "high"):
+        far = tvl_usd
+    if far <= 0:
+        # No magnitude anywhere — degrade gracefully, no band.
+        return ImmunefiPayoutBand(known=False, severity=sev)
+
+    # Select the TVL tier (scope TVL, else the funds-at-risk figure as a proxy).
+    tier_basis = tvl_usd if tvl_usd > 0 else far
+    multiplier, tier_label = 1.0, ">$100M"
+    for upper, mult, label in th["tiers"]:
+        if tier_basis < upper:
+            multiplier, tier_label = mult, label
+            break
+
+    scaled_cap = cap * multiplier
+    estimate = pct * far
+    if scaled_cap > 0:
+        estimate = min(estimate, scaled_cap)
+    estimate = max(estimate, floor if sev != "informational" else 0.0)
+
+    return ImmunefiPayoutBand(
+        known=True,
+        severity=sev,
+        fundsAtRiskUsd=_fmt_usd(far),
+        tvlTier=tier_label,
+        estimateUsd=_fmt_usd(estimate),
+        payoutFloorUsd=_fmt_usd(floor),
+        payoutCapUsd=_fmt_usd(scaled_cap),
+        basis=(
+            f"Immunefi 7.3.1: {sev} pays {pct:.0%} of funds-at-risk "
+            f"({_fmt_usd(far)}); TVL tier {tier_label} caps at {_fmt_usd(scaled_cap)}"
+        ),
+    )
+
+
+def _fmt_usd(value: float) -> str:
+    """Format a USD float compactly ('$1.2B', '$1.2M', '$50K', '$500')."""
+    v = float(value)
+    if v >= 1_000_000_000:
+        return f"${v / 1_000_000_000:.2f}B".replace(".00B", "B")
+    if v >= 1_000_000:
+        return f"${v / 1_000_000:.2f}M".replace(".00M", "M")
+    if v >= 1_000:
+        return f"${v / 1_000:.1f}K".replace(".0K", "K")
+    return f"${v:.0f}"
+
+
+def annotate_immunefi_payout(
+    calibration_findings: list[SeverityCalibrationFinding],
+    findings: list[dict],
+    scope: dict,
+    *,
+    params: dict | None = None,
+) -> None:
+    """7B.7 — Attach an Immunefi TVL→payout band to each finding. Mutates in-place.
+
+    Only runs for an Immunefi scope; otherwise a no-op. Never changes severity.
+    """
+    finding_map: dict[str, dict] = {}
+    for f in findings:
+        fid = f.get("id") or f.get("candidateId") or ""
+        if fid:
+            finding_map[fid] = f
+
+    tvl_usd = _scope_tvl_usd(scope)
+    banded = 0
+    for cf in calibration_findings:
+        orig = finding_map.get(cf.findingId, {})
+        far = _finding_funds_at_risk_usd(orig)
+        band = compute_immunefi_payout_band(
+            cf.severitySuggestion, far, tvl_usd, params=params,
+        )
+        cf.immunefiPayout = band
+        if band.known:
+            banded += 1
+
+    _log(f"immunefi payout bands: {banded}/{len(calibration_findings)} findings banded")
+
+
 # ── Orchestrator ─────────────────────────────────────────────────────────
 
 
@@ -782,8 +1041,14 @@ def run_semi_automated_calibration(
     *,
     output_dir: Path | None = None,
     llm: bool = False,
+    params: dict | None = None,
 ) -> SeverityCalibration:
-    """Phase 7B orchestrator — run all semi-automated calibration modules."""
+    """Phase 7B orchestrator — run all semi-automated calibration modules.
+
+    ``params`` carries operator-tunable knobs (e.g. ``params["immunefi"]`` for
+    the TVL→payout bands), so the documented defaults can be retuned per program
+    without code changes.
+    """
     _log("starting semi-automated calibration")
 
     # Extract prep findings from severity-prep.json
@@ -834,6 +1099,19 @@ def run_semi_automated_calibration(
         _log("── 7B.6 LLM Severity Calibration ──")
         generate_severity_calibration_llm(
             repo, calibration_findings, scope, output_dir=output_dir,
+        )
+
+    # 7B.7 — Immunefi TVL→payout bands (doc 7.3.1). No-op unless the scope's
+    # platform is Immunefi; never changes severity, only annotates the expected
+    # bounty band. Degrades gracefully when a funds-at-risk magnitude is unknown.
+    platform = (
+        (scope.get("engagement") or {}).get("platform")
+        or scope.get("platform") or ""
+    ).lower().strip()
+    if platform == "immunefi":
+        _log("── 7B.7 Immunefi TVL→Payout Bands ──")
+        annotate_immunefi_payout(
+            calibration_findings, findings, scope, params=params,
         )
 
     result = SeverityCalibration(findings=calibration_findings)
