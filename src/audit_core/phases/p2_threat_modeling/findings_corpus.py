@@ -174,8 +174,13 @@ def _is_relevant(pattern: CorpusPattern, axes: tuple[set[str], set[str], set[str
     cat = pattern.category.lower()
     if any(cat in c or c in cat for c in cats):
         return True
-    if pattern.erc and pattern.erc.lower() in ercs:
-        return True
+    # Normalise the hyphen so the corpus form (ERC4626) matches Phase-1's
+    # hyphenated ercsDetected (ERC-4626) — the ERC axis otherwise never
+    # matched. (#979)
+    if pattern.erc:
+        erc_norm = pattern.erc.lower().replace("-", "")
+        if erc_norm in {e.replace("-", "") for e in ercs}:
+            return True
     if pattern.pattern.lower() in unusual or pattern.id.lower() in unusual:
         return True
     return False
