@@ -3265,6 +3265,17 @@ def _cmd_vyper_scan(args: argparse.Namespace) -> None:
     _fold_scan_into_static_analysis(args, scan_repo(repo), "vyper-scan")
 
 
+def _cmd_precompile_crypto_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.precompile_crypto_scan import (
+        scan_repo,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(args, scan_repo(repo), "precompile-crypto-scan")
+
+
 def _cmd_process_defect_scan(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.process_defect_scan import scan_repo
 
@@ -7290,6 +7301,21 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_vy.set_defaults(func=_cmd_vyper_scan)
+
+    # ── 3.1.49 precompile-crypto-scan ────────────────────────────────
+    p_pc = sub.add_parser(
+        "precompile-crypto-scan",
+        help="Phase 3.1.49 — crypto-precompile / on-chain-verifier missing guards "
+             "(BN254 success flag / pairing == 1 / point on-curve, BLS12-381 "
+             "subgroup, P-256 low-s, WebAuthn challenge binding, ZK nullifier / "
+             "context binding) → static-analysis.json",
+    )
+    p_pc.add_argument("repo", type=Path, help="Path to the target repository")
+    p_pc.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_pc.set_defaults(func=_cmd_precompile_crypto_scan)
 
     # ── 3.1.48 process-defect-scan ───────────────────────────────────
     p_pd = sub.add_parser(
