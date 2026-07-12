@@ -13,6 +13,12 @@ dependencies = ["mcp>=1.0.0"]
 
 [project.optional-dependencies]
 dev = ["pytest>=7.0", "ruff>=0.5", "mypy>=1.8", "pyyaml>=6.0"]
+# Economic-simulation enrichment. Optional and import-guarded in code: without
+# these the equilibrium solver falls back to its pure-Python path and the radCAD
+# runner stays scaffold-only. Installing them (pip install audit-core[sim], or
+# via scripts/install-audit-toolchains.sh) upgrades those gated paths to a real
+# run. nashpy pulls numpy/scipy, so it is kept out of the lean base deps.
+sim = ["nashpy>=0.0.35", "radcad>=0.8.0"]
 
 [project.scripts]
 audit-core = "audit_core.cli:main"

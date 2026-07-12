@@ -64,3 +64,33 @@ jobs:
 
       - name: Run test suite
         run: pytest -q
+
+  sim-enrichment:
+    name: sim enrichment (nashpy/radcad)
+    runs-on: ubuntu-latest
+    # The default matrix above runs with the lean base deps, exercising the
+    # pure-Python equilibrium verdict and the scaffold-only radCAD path. This
+    # job additionally installs the optional [sim] extra so the import-guarded
+    # nashpy enrichment and the radCAD sweep RUNNER branches are covered too.
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install with the sim extra
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,sim]"
+      - name: Run sim-relevant tests (enrichment branches live)
+        run: >
+          pytest -q
+          tests/test_incentive_simulation.py
+          tests/test_economic_modeling.py
+          tests/test_init.py
+
+  # NOTE: the heavy external binaries (foundry/anvil, echidna, circom) that
+  # un-degrade posture-B fork-validation and zk-provenance are NOT installed in
+  # CI — they only execute against a real target, not in unit tests, and their
+  # download hosts are often network-restricted. Install them for real audit
+  # runs via scripts/install-audit-toolchains.sh (see docs/toolchains.md).
