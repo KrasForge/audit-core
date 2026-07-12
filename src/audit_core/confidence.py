@@ -177,6 +177,11 @@ def _economic_score(finding: dict) -> tuple[float, bool]:
             verdict = _truthy(econ.get("profitable"))
         # An economics block with content means p6 actually assessed it, so a
         # False verdict is a real "not profitable" — not just an empty default.
+        # A bare ``{"profitable": False}`` is NOT treated as assessed: the
+        # ``FindingEconomics`` dataclass defaults ``profitable`` to False, so
+        # every finding whose economics phase never ran still serialises that
+        # key — a real "not profitable" verdict always carries capitalRequired /
+        # notes / repeatable alongside it (see test_empty_economics_is_unobserved).
         assessed = bool(
             econ.get("profitable")
             or econ.get("capitalRequired")

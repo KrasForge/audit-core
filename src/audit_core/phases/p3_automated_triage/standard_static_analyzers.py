@@ -33,6 +33,24 @@ def _log(msg: str) -> None:
     log(PHASE, msg)
 
 
+def _as_dict(value: object) -> dict:
+    """Coerce a value to a dict, treating ``null``/non-dict as empty.
+
+    Tools sometimes emit an explicit ``null`` for a nested object (e.g. slither
+    writes ``"results": null`` when the target will not compile). ``dict.get``
+    only substitutes its default when the *key is absent*, so a present-but-null
+    field would otherwise reach ``None.get(...)`` and raise. This keeps the
+    parsers on their graceful-degradation path instead.
+    """
+    return value if isinstance(value, dict) else {}
+
+
+def _as_str(value: object) -> str:
+    """Coerce a value to a str, treating ``null`` as empty (not the text
+    ``"None"``). Used before slicing tool-supplied text that may be null."""
+    return value if isinstance(value, str) else ""
+
+
 # ── canonical severity normalization (#1030) ───────────────────────────────
 #
 # Each tool speaks its own dialect (semgrep ERROR/WARNING/INFO, slither
@@ -183,21 +201,23 @@ def _parse_slither_json(raw: str) -> list[StaticAnalysisFinding]:
         return findings
 
     if isinstance(data, dict):
-        detectors = data.get("results", {}).get("detectors", [])
+        detectors = _as_dict(data.get("results")).get("detectors") or []
     elif isinstance(data, list):
         detectors = data
     else:
         return findings
 
     for det in detectors:
-        desc = det.get("description", "").strip()
-        elements = det.get("elements", [])
+        if not isinstance(det, dict):
+            continue
+        desc = _as_str(det.get("description")).strip()
+        elements = det.get("elements") or []
         src_file = ""
         src_line = 0
         if elements:
-            src_map = elements[0].get("source_mapping", {})
+            src_map = _as_dict(elements[0].get("source_mapping") if isinstance(elements[0], dict) else None)
             src_file = src_map.get("filename_relative", "")
-            lines = src_map.get("lines", [])
+            lines = src_map.get("lines") or []
             if lines:
                 src_line = lines[0]
         raw_sev = det.get("impact", "")
@@ -321,15 +341,18 @@ def _parse_aderyn_json(raw: str) -> list[StaticAnalysisFinding]:
     for severity_key in ("high_issues", "low_issues"):
         issues = data.get(severity_key, {})
         if isinstance(issues, dict):
-            issues = issues.get("issues", [])
+            issues = issues.get("issues") or []
         elif not isinstance(issues, list):
             continue
         sev = "High" if "high" in severity_key else "Low"
         for issue in issues:
-            instances = issue.get("instances", [{}])
-            title = issue.get("title", "")
+            if not isinstance(issue, dict):
+                continue
+            instances = issue.get("instances") or [{}]
+            title = _as_str(issue.get("title"))
             detector = issue.get("detector_name", title)
             for inst in instances:
+                inst = _as_dict(inst)
                 # aderyn emits contract_path + line_no; `src` is a byte-offset
                 # source-map ("1234:20:0"), not "file:line", so splitting it
                 # produced garbage file/line locations. (#1011)
@@ -483,8 +506,12 @@ def _parse_solhint_json(raw: str) -> list[StaticAnalysisFinding]:
         return findings
 
     for file_entry in data:
+        if not isinstance(file_entry, dict):
+            continue
         filepath = file_entry.get("filePath", "")
-        for msg in file_entry.get("messages", []):
+        for msg in file_entry.get("messages") or []:
+            if not isinstance(msg, dict):
+                continue
             sev_num = msg.get("severity", 0)
             raw_sev = _SOLHINT_SEV_MAP.get(sev_num, "warning")
             findings.append(StaticAnalysisFinding(
@@ -493,7 +520,7 @@ def _parse_solhint_json(raw: str) -> list[StaticAnalysisFinding]:
                 rawSeverity=raw_sev,
                 file=filepath,
                 line=msg.get("line", 0),
-                description=msg.get("message", "")[:500],
+                description=_as_str(msg.get("message"))[:500],
                 confidence="",
             ))
 
@@ -541,8 +568,10 @@ def _parse_mythril_json(raw: str) -> list[StaticAnalysisFinding]:
     except (json.JSONDecodeError, TypeError):
         return findings
 
-    issues = data if isinstance(data, list) else data.get("issues", [])
+    issues = data if isinstance(data, list) else (_as_dict(data).get("issues") or [])
     for issue in issues:
+        if not isinstance(issue, dict):
+            continue
         raw_sev = issue.get("severity", "")
         findings.append(StaticAnalysisFinding(
             detector=issue.get("title", ""),
@@ -550,7 +579,7 @@ def _parse_mythril_json(raw: str) -> list[StaticAnalysisFinding]:
             rawSeverity=raw_sev,
             file=issue.get("filename", ""),
             line=issue.get("lineno", 0),
-            description=issue.get("description", "")[:500],
+            description=_as_str(issue.get("description"))[:500],
             confidence="",
         ))
     return findings
@@ -635,15 +664,18 @@ def _parse_semgrep_json(raw: str) -> list[StaticAnalysisFinding]:
     if not isinstance(data, dict):
         return findings
 
-    for r in data.get("results", []):
-        raw_sev = r.get("extra", {}).get("severity", "")
+    for r in data.get("results") or []:
+        if not isinstance(r, dict):
+            continue
+        extra = _as_dict(r.get("extra"))
+        raw_sev = extra.get("severity", "")
         findings.append(StaticAnalysisFinding(
             detector=r.get("check_id", ""),
             severity=_normalize_severity("semgrep", raw_sev),
             rawSeverity=raw_sev,
             file=r.get("path", ""),
-            line=r.get("start", {}).get("line", 0),
-            description=r.get("extra", {}).get("message", "")[:500],
+            line=_as_dict(r.get("start")).get("line", 0),
+            description=_as_str(extra.get("message"))[:500],
             confidence="",
         ))
     return findings
@@ -939,7 +971,9 @@ def _parse_olympix_json(raw: str) -> list[StaticAnalysisFinding]:
     if not isinstance(data, dict):
         return findings
 
-    for item in data.get("findings", []):
+    for item in data.get("findings") or []:
+        if not isinstance(item, dict):
+            continue
         raw_sev = item.get("severity", "")
         findings.append(StaticAnalysisFinding(
             detector=item.get("detector", ""),
@@ -947,7 +981,7 @@ def _parse_olympix_json(raw: str) -> list[StaticAnalysisFinding]:
             rawSeverity=raw_sev,
             file=item.get("file", ""),
             line=item.get("line", 0),
-            description=item.get("description", "")[:500],
+            description=_as_str(item.get("description"))[:500],
             confidence=item.get("confidence", ""),
         ))
     return findings
@@ -999,15 +1033,15 @@ def _parse_cargo_clippy_json(raw: str) -> list[StaticAnalysisFinding]:
             obj = json.loads(line)
         except (json.JSONDecodeError, TypeError):
             continue
-        if obj.get("reason") != "compiler-message":
+        if not isinstance(obj, dict) or obj.get("reason") != "compiler-message":
             continue
-        msg = obj.get("message", {})
+        msg = _as_dict(obj.get("message"))
         level = msg.get("level", "")
         if level not in ("warning", "error"):
             continue
         code = msg.get("code")
         detector = code.get("code", "") if isinstance(code, dict) else ""
-        spans = msg.get("spans", [])
+        spans = [s for s in (msg.get("spans") or []) if isinstance(s, dict)]
         src_file = ""
         src_line = 0
         if spans:
@@ -1021,7 +1055,7 @@ def _parse_cargo_clippy_json(raw: str) -> list[StaticAnalysisFinding]:
             rawSeverity=sev,
             file=src_file,
             line=src_line,
-            description=msg.get("message", "")[:500],
+            description=_as_str(msg.get("message"))[:500],
             confidence="",
         ))
     return findings
@@ -1066,11 +1100,13 @@ def _parse_cargo_audit_json(raw: str) -> list[StaticAnalysisFinding]:
     if not isinstance(data, dict):
         return findings
 
-    vulns = data.get("vulnerabilities", {})
-    for v in vulns.get("list", []):
-        advisory = v.get("advisory", {})
-        pkg = v.get("package", {})
-        raw_sev = advisory.get("severity", "") or ""
+    vulns = _as_dict(data.get("vulnerabilities"))
+    for v in vulns.get("list") or []:
+        if not isinstance(v, dict):
+            continue
+        advisory = _as_dict(v.get("advisory"))
+        pkg = _as_dict(v.get("package"))
+        raw_sev = _as_str(advisory.get("severity"))
         sev = raw_sev.capitalize() or "Medium"
         findings.append(StaticAnalysisFinding(
             detector=advisory.get("id", ""),
@@ -1078,7 +1114,7 @@ def _parse_cargo_audit_json(raw: str) -> list[StaticAnalysisFinding]:
             rawSeverity=raw_sev,
             file=f"Cargo.lock ({pkg.get('name', '')} {pkg.get('version', '')})",
             line=0,
-            description=advisory.get("title", "")[:500],
+            description=_as_str(advisory.get("title"))[:500],
             confidence="",
         ))
 
@@ -2084,10 +2120,14 @@ def run_standard_static_analyzers(
         else:
             _log("cargo not found — skipping clippy")
 
-        if which("cargo") or which("cargo-audit"):
+        # run_cargo_audit invokes `cargo audit`, which needs `cargo` itself on
+        # PATH — the standalone `cargo-audit` binary alone can't satisfy the
+        # `cargo <subcommand>` dispatch — so the guard must match the invoked
+        # binary, not just the plugin. (runner.run degrades if this is wrong.)
+        if which("cargo"):
             runs.append(run_cargo_audit(cargo_root, output_dir=output_dir))
         else:
-            _log("cargo / cargo-audit not found — skipping audit")
+            _log("cargo not found — skipping audit")
 
         if which("semgrep"):
             runs.append(run_semgrep_rust(cargo_root, output_dir=output_dir))

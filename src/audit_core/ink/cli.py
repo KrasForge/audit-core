@@ -78,6 +78,24 @@ def _cmd_ink_cargo_audit(args: argparse.Namespace) -> None:
     print(json.dumps(result, indent=2))
 
 
+def _cmd_ink_scout(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.ink.artefacts import INK_DIR
+    from audit_core.ink.integrations.scout import run_scout_audit
+
+    contract = args.contract.resolve()
+    if not contract.is_dir():
+        sys.exit(f"error: {contract} is not a directory")
+    result = run_scout_audit(contract, skip_tools=args.skip_tools)
+
+    output_dir = args.output_dir or (contract / _DEFAULT_OUTPUT_DIR)
+    out_path = (output_dir / INK_DIR / "scout.json").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(result, indent=2))
+    print(json.dumps(result, indent=2))
+
+
 def _cmd_ink_detect(args: argparse.Namespace) -> None:
     import sys
 
@@ -423,6 +441,18 @@ def register(sub: argparse._SubParsersAction) -> None:
         help=f"Audit output directory (default: <contract>/{_DEFAULT_OUTPUT_DIR})",
     )
     p_ca.set_defaults(func=_cmd_ink_cargo_audit)
+
+    p_scout = sub.add_parser(
+        "ink-scout",
+        help="Run CoinFabrik Scout static analysis (cargo scout-audit) into scout.json",
+    )
+    p_scout.add_argument("contract", type=Path, help="Path to the ink! contract crate")
+    p_scout.add_argument("--skip-tools", action="store_true", help="Do not invoke scout")
+    p_scout.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <contract>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_scout.set_defaults(func=_cmd_ink_scout)
 
     p_det = sub.add_parser(
         "ink-detect",

@@ -698,6 +698,97 @@ class TestParseSemgrepJson:
         assert len(findings) == 2
 
 
+class TestParsersDegradeOnNullFields:
+    """A present-but-null nested field must degrade to no/partial findings
+    rather than raise. Slither emits ``{"success": false, "results": null}``
+    when the target will not compile, and ``dict.get(k, default)`` returns the
+    *null*, not the default, when the key exists — so unguarded ``.get`` chains
+    used to raise ``AttributeError`` outside the ``json.loads`` guard and abort
+    the whole phase (and, with keep_going=False, the whole pipeline)."""
+
+    def test_slither_results_null(self):
+        # The exact "won't compile" payload.
+        raw = json.dumps({"success": False, "error": "boom", "results": None})
+        assert _parse_slither_json(raw) == []
+
+    def test_slither_null_detectors_and_fields(self):
+        raw = json.dumps({"results": {"detectors": None}})
+        assert _parse_slither_json(raw) == []
+        # A detector with null description / elements / source_mapping.
+        raw = json.dumps({"results": {"detectors": [
+            {"check": "x", "impact": "High", "description": None,
+             "elements": [{"source_mapping": None}]},
+            None,  # a null list entry must be skipped, not crash
+        ]}})
+        findings = _parse_slither_json(raw)
+        assert len(findings) == 1
+        assert findings[0].description == ""
+
+    def test_semgrep_null_results_and_extra(self):
+        assert _parse_semgrep_json(json.dumps({"results": None})) == []
+        raw = json.dumps({"results": [
+            {"check_id": "x", "path": "a.sol", "start": None, "extra": None},
+        ]})
+        findings = _parse_semgrep_json(raw)
+        assert len(findings) == 1
+        assert findings[0].line == 0
+        assert findings[0].description == ""
+
+    def test_mythril_null_issues_and_description(self):
+        assert _parse_mythril_json(json.dumps({"issues": None})) == []
+        raw = json.dumps({"issues": [
+            {"title": "t", "severity": "High", "description": None},
+        ]})
+        findings = _parse_mythril_json(raw)
+        assert len(findings) == 1
+        assert findings[0].description == ""
+
+    def test_aderyn_null_nested(self):
+        raw = json.dumps({"high_issues": {"issues": None}})
+        assert _parse_aderyn_json(raw) == []
+        raw = json.dumps({"high_issues": {"issues": [
+            {"title": None, "instances": None},
+        ]}})
+        # null title / instances → one finding with a synthesized [{}] instance
+        findings = _parse_aderyn_json(raw)
+        assert len(findings) == 1
+
+    def test_solhint_null_messages(self):
+        raw = json.dumps([{"filePath": "a.sol", "messages": None}])
+        assert _parse_solhint_json(raw) == []
+        raw = json.dumps([{"filePath": "a.sol", "messages": [
+            {"ruleId": "r", "severity": 2, "message": None},
+        ]}])
+        findings = _parse_solhint_json(raw)
+        assert len(findings) == 1
+        assert findings[0].description == ""
+
+    def test_olympix_null_findings_and_description(self):
+        assert _parse_olympix_json(json.dumps({"findings": None})) == []
+        raw = json.dumps({"findings": [
+            {"detector": "d", "severity": "High", "description": None},
+        ]})
+        findings = _parse_olympix_json(raw)
+        assert len(findings) == 1
+        assert findings[0].description == ""
+
+    def test_clippy_null_message_block(self):
+        # A compiler-message line whose "message" object is null.
+        raw = json.dumps({"reason": "compiler-message", "message": None})
+        assert _parse_cargo_clippy_json(raw) == []
+        # Non-dict ndjson lines are skipped.
+        assert _parse_cargo_clippy_json("null\n42\n") == []
+
+    def test_cargo_audit_null_vulns(self):
+        assert _parse_cargo_audit_json(json.dumps({"vulnerabilities": None})) == []
+        raw = json.dumps({"vulnerabilities": {"list": [
+            {"advisory": None, "package": None},
+        ]}})
+        findings = _parse_cargo_audit_json(raw)
+        assert len(findings) == 1
+        assert findings[0].description == ""
+
+
 # ── canonical severity normalization (#1030) ───────────────────────────────
 
 

@@ -180,6 +180,23 @@ def _cmd_stylus_kani(args: argparse.Namespace) -> None:
     print(json.dumps(payload, indent=2))
 
 
+def _cmd_stylus_dynamic(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.stylus.dynamic.run import run_dynamic
+
+    program = args.program.resolve()
+    if not program.is_dir():
+        sys.exit(f"error: {program} is not a directory")
+    result = run_dynamic(program, skip_tools=args.skip_tools)
+
+    output_dir = args.output_dir or (program / _DEFAULT_OUTPUT_DIR)
+    out_path = (output_dir / STYLUS_DIR / "dynamic.json").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(result, indent=2))
+    print(json.dumps(result, indent=2))
+
+
 def _cmd_stylus_run(args: argparse.Namespace) -> None:
     """One-command pipeline: init -> fingerprint -> threat-model -> detect ->
     build -> cargo-audit -> exploit-gen -> kani -> bridge.
@@ -482,6 +499,20 @@ def register(sub: argparse._SubParsersAction) -> None:
         help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
     )
     p_kani.set_defaults(func=_cmd_stylus_kani)
+
+    p_dyn = sub.add_parser(
+        "stylus-dynamic",
+        help="Run cargo test and ingest panics / assertion / test failures into dynamic.json",
+    )
+    p_dyn.add_argument(
+        "program", type=Path, help="Path to the Stylus contract or workspace"
+    )
+    p_dyn.add_argument("--skip-tools", action="store_true", help="Do not invoke cargo test")
+    p_dyn.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_dyn.set_defaults(func=_cmd_stylus_dynamic)
 
     p_run = sub.add_parser(
         "stylus-run",

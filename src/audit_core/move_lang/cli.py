@@ -154,6 +154,29 @@ def _cmd_move_fuzz(args: argparse.Namespace) -> None:
     print(json.dumps(result, indent=2))
 
 
+def _cmd_move_fuzz_gen(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.move_lang.dynamic.harness import write_harness
+    from audit_core.move_lang.fingerprint import run_fingerprint
+
+    package = args.package.resolve()
+    if not package.is_dir():
+        sys.exit(f"error: {package} is not a directory")
+
+    fp = run_fingerprint(package)
+    entries = [
+        f["name"]
+        for f in fp.get("functions", [])
+        if isinstance(f, dict) and f.get("entry") and f.get("name")
+    ]
+    module = package.name or "target"
+
+    out_dir = (args.output_dir or (package / "tests")).resolve()
+    for p in write_harness(entries, out_dir, module_name=module):
+        print(p)
+
+
 def _cmd_move_threat_model(args: argparse.Namespace) -> None:
     import sys
 
@@ -481,6 +504,20 @@ def register(sub: argparse._SubParsersAction) -> None:
         help=f"Audit output directory (default: <package>/{_DEFAULT_OUTPUT_DIR})",
     )
     p_fuzz.set_defaults(func=_cmd_move_fuzz)
+
+    p_fg = sub.add_parser(
+        "move-fuzz-gen",
+        help=(
+            "Generate a Move #[test] property/fuzz harness scaffold from the entry "
+            "functions (the generator half that pairs with move-fuzz)"
+        ),
+    )
+    p_fg.add_argument("package", type=Path, help="Path to the Move package")
+    p_fg.add_argument(
+        "--output-dir", type=Path, default=None,
+        help="Directory to write the harness scaffold to (default: <package>/tests)",
+    )
+    p_fg.set_defaults(func=_cmd_move_fuzz_gen)
 
     p_tm = sub.add_parser(
         "move-threat-model",
