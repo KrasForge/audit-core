@@ -89,6 +89,23 @@ def _cmd_stylus_cargo_audit(args: argparse.Namespace) -> None:
     print(json.dumps(result, indent=2))
 
 
+def _cmd_stylus_clippy(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.stylus.integrations.clippy import run_clippy_audit
+
+    program = args.program.resolve()
+    if not program.is_dir():
+        sys.exit(f"error: {program} is not a directory")
+    result = run_clippy_audit(program, skip_tools=args.skip_tools)
+
+    output_dir = args.output_dir or (program / _DEFAULT_OUTPUT_DIR)
+    out_path = (output_dir / STYLUS_DIR / "clippy.json").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(result, indent=2))
+    print(json.dumps(result, indent=2))
+
+
 def _cmd_stylus_detect(args: argparse.Namespace) -> None:
     import sys
 
@@ -459,6 +476,20 @@ def register(sub: argparse._SubParsersAction) -> None:
         "--skip-tools", action="store_true", help="Do not invoke cargo-audit"
     )
     p_ca.set_defaults(func=_cmd_stylus_cargo_audit)
+
+    p_clip = sub.add_parser(
+        "stylus-clippy",
+        help="Run cargo clippy semantic-lint static analysis into clippy.json",
+    )
+    p_clip.add_argument(
+        "program", type=Path, help="Path to the Stylus contract or workspace"
+    )
+    p_clip.add_argument("--skip-tools", action="store_true", help="Do not invoke cargo clippy")
+    p_clip.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_clip.set_defaults(func=_cmd_stylus_clippy)
 
     p_det = sub.add_parser(
         "stylus-detect",
