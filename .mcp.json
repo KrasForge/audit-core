@@ -1,0 +1,43 @@
+{
+  "mcpServers": {
+    "audit-core": {
+      "command": "python3",
+      "args": ["-m", "audit_core.mcp_server", "--output-dir", "audit-output"],
+      "env": { "PYTHONPATH": "src" }
+    },
+    "fetch": {
+      "command": "uvx",
+      "args": ["mcp-server-fetch"]
+    },
+    "selectors": {
+      "command": "npx",
+      "args": ["-y", "sourcify-4byte-mcp@1.0.1"]
+    },
+    "evm": {
+      "command": "npx",
+      "args": ["-y", "@mcpdotdirect/evm-mcp-server@2.0.4"]
+    },
+    "context7": {
+      "command": "npx",
+      "args": ["-y", "@upstash/context7-mcp@3.2.3"]
+    },
+    "duckduckgo": {
+      "command": "npx",
+      "args": ["-y", "duckduckgo-mcp-server@0.1.2"]
+    },
+    "blockscout": {
+      "type": "http",
+      "url": "https://mcp.blockscout.com/mcp"
+    },
+    "etherscan": {
+      "command": "npx",
+      "args": ["-y", "mcp-etherscan-server@1.1.2"],
+      "env": { "ETHERSCAN_API_KEY": "${ETHERSCAN_API_KEY}" }
+    },
+    "github": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github@2025.4.8"],
+      "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_TOKEN}" }
+    }
+  }
+}
