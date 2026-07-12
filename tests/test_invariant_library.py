@@ -119,3 +119,72 @@ def test_yield_and_router_expressions_reference_target():
         for inv in invs:
             assert inv.expression.strip(), inv.id
             assert "target" in inv.expression
+
+
+# -- PSM (taxonomy 14.14) & vault-strategy (14.15) ---------------------------
+
+PSM = """
+contract PSM {
+    function sellGem(address usr, uint256 gemAmt) external {}
+    function buyGem(address usr, uint256 gemAmt) external {}
+    function tin() external view returns (uint256) { return _tin; }
+    function tout() external view returns (uint256) { return _tout; }
+    function debt() external view returns (uint256) { return _debt; }
+    function line() external view returns (uint256) { return _line; }
+}
+"""
+
+VAULT_STRATEGY = """
+contract Vault {
+    function totalAssets() public view returns (uint256) { return _idle + _debt; }
+    function totalIdle() public view returns (uint256) { return _idle; }
+    function totalDebt() public view returns (uint256) { return _debt; }
+    function pricePerShare() external view returns (uint256) { return _pps; }
+    function withdrawalQueue(uint256 i) external view returns (address) {}
+    function report(uint256 gain, uint256 loss) external returns (uint256) {}
+}
+"""
+
+
+def test_psm_emits_fee_and_debt_ceiling():
+    ids = _ids(PSM)
+    assert "psm_swap_fee_within_bounds" in ids
+    assert "psm_debt_within_ceiling" in ids
+
+
+def test_psm_fee_check_bounds_both_directions():
+    inv = next(i for i in library_invariants(PSM)
+               if i.id == "psm_swap_fee_within_bounds")
+    assert "target.tin() <= 1e18" in inv.expression
+    assert "target.tout() <= 1e18" in inv.expression
+    debt = next(i for i in library_invariants(PSM)
+                if i.id == "psm_debt_within_ceiling")
+    assert debt.expression == "target.debt() <= target.line()"
+
+
+def test_vault_strategy_emits_conservation_debt_and_pps():
+    ids = _ids(VAULT_STRATEGY)
+    assert "vaultstrategy_assets_conservation" in ids
+    assert "vaultstrategy_debt_within_assets" in ids
+    assert "vaultstrategy_price_per_share_positive" in ids
+
+
+def test_vault_strategy_conservation_expression():
+    inv = next(i for i in library_invariants(VAULT_STRATEGY)
+               if i.id == "vaultstrategy_assets_conservation")
+    assert inv.expression == (
+        "target.totalAssets() == target.totalIdle() + target.totalDebt()")
+
+
+def test_psm_and_vault_strategy_expressions_reference_target():
+    for src in (PSM, VAULT_STRATEGY):
+        invs = library_invariants(src)
+        assert invs
+        for inv in invs:
+            assert inv.expression.strip(), inv.id
+            assert "target" in inv.expression
+
+
+def test_plain_contract_yields_no_psm_or_strategy():
+    ids = _ids(PLAIN)
+    assert not any(i.startswith(("psm_", "vaultstrategy_")) for i in ids)
