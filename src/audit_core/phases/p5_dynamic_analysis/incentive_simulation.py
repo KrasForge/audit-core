@@ -20,6 +20,16 @@ category. Two templates model genuine dynamics: ``first-mover-exit`` is an N-act
 bank run whose reserves deplete in exit order, and ``reflexive-collateral`` is a
 two-step ``short -> trigger`` strategy the bounded search has to discover.
 
+The four dynamic rows (22.4 / 22.5 / 22.10 / 22.11) additionally carry a
+**deeper-fidelity model** (#1649): when one surfaces, a concrete parameterized
+scenario is attached in ``fidelityModel`` — a withdrawal-queue solvency walk
+(first-mover overpayment, last-out shortfall, insolvency position), a reflexive
+price path under a shock (converges vs spirals, terminal price), a reward
+extraction-vs-real-value ratio, and a tokenomics sink/source steady-state and
+exit-liquidity runway. This raises the *candidate strategy* handed to the 4.5
+lane from an abstract payoff toward an explicit run; it is additive metadata and
+never changes whether a strategy surfaces (still ``profitDelta > 0``).
+
 5D *surfaces candidate strategies; it does not prove severity* — every hit is
 handed to the 4.5 economic / game-theoretic review lane (and, where it needs
 on-chain economics, the 6.3 incentive-to-exploit check) for confirmation. The
@@ -69,10 +79,20 @@ _DEFAULTS: dict[str, float] = {
     # 22.9 collusive-auction (ring / last-look coordination) gain over honest
     # bidding. 0 => collusion buys nothing (e.g. second-price / sealed batch).
     "collusionGain": 0.15,
+    # 22.5 death-spiral: the initial downward price shock (fraction) the reflexive
+    # feedback iterates from. Only used by the deeper-fidelity model (#1649).
+    "priceShock": 0.10,
+    # 22.11 tokenomics runway: geometric per-period decay of new-cohort inflow that
+    # funds the reward shortfall. < 1 => inflows dry up. Fidelity model only (#1649).
+    "inflowDecay": 0.70,
 }
 
 # A simulate function returns (honestPayoff, adversarialPayoff, best_action_seq).
 _Simulate = Callable[[dict[str, float], int], "tuple[float, float, tuple[str, ...]]"]
+
+# A detail function returns the deeper-fidelity model dict (#1649) for a surfaced
+# strategy — a concrete parameterized scenario, not just the scalar payoffs.
+_Detail = Callable[[dict[str, float]], "dict[str, object]"]
 
 
 @dataclass(frozen=True)
@@ -88,6 +108,7 @@ class _Template:
     assumption: str               # what would flip it to honest-dominant
     rationale: str
     multi_actor: bool = False     # report the N-actor count, not a single actor
+    detail: _Detail | None = None  # deeper-fidelity model builder (#1649), if any
 
 
 def _search(
@@ -266,6 +287,160 @@ def _sim_auction_gaming(
     return honest, adv, (label,)
 
 
+# -- deeper-fidelity models (#1649) ------------------------------------------
+# Each raises a surfaced candidate from an abstract best-response payoff to a
+# concrete parameterized scenario for the 4.5 lane. Deterministic, offline, no
+# new dependency; bounded iteration. They are additive metadata and never change
+# whether a strategy surfaces (that stays driven by profitDelta > 0).
+
+_PATH_CAP = 12  # max price/queue steps retained in a fidelity path
+
+
+def _detail_withdrawal_queue(s: dict[str, float]) -> dict[str, object]:
+    """22.4 — explicit withdrawal-queue solvency under a backing ratio < 1.
+
+    Model N unit claims against reserves ``backing * N`` and process the queue in
+    exit order: each position redeems the full claim while reserves last, so the
+    first out is overpaid relative to the pro-rata fair share and the last out
+    eats the shortfall. Emits ``(backing_ratio, exit_order, last_out_shortfall)``
+    and the position at which the queue turns insolvent."""
+    n = max(1, int(s["nActors"]))
+    backing = s["backingRatio"]
+    reserves = backing * n
+    fair = reserves / n                       # pro-rata share == backing ratio
+    redemptions: list[float] = []
+    remaining = reserves
+    insolvent_from: int | None = None
+    for i in range(n):
+        pay = min(1.0, max(0.0, remaining))
+        redemptions.append(round(pay, 4))
+        if pay < 1.0 and insolvent_from is None:
+            insolvent_from = i + 1            # 1-indexed queue position
+        remaining = max(0.0, remaining - pay)
+    first_out = redemptions[0]
+    last_out = redemptions[-1]
+    truncated = len(redemptions) > _PATH_CAP
+    return {
+        "backingRatio": round(backing, 4),
+        "nClaims": n,
+        "reserves": round(reserves, 4),
+        "fairSharePerClaim": round(fair, 4),
+        "firstOutRedemption": first_out,
+        "firstMoverOverpayment": round(first_out - fair, 4),
+        "lastOutRedemption": last_out,
+        "lastOutShortfall": round(1.0 - last_out, 4),
+        "insolventFromPosition": insolvent_from,
+        "exitOrderRedemptions": redemptions[:_PATH_CAP],
+        "exitOrderTruncated": truncated,
+    }
+
+
+def _detail_death_spiral(s: dict[str, float]) -> dict[str, object]:
+    """22.5 — iterate the reflexive liquidation/mint feedback under a price shock.
+
+    The collateral is self-referential (``reflexivity`` r), so an initial shock
+    provokes liquidations that drop the price further, each round a factor r of
+    the previous drop — a geometric feedback that converges iff r < 1 and spirals
+    to the floor otherwise. Emits ``(self_collateral_ref, shock, converges|spirals,
+    terminal_price)`` plus the bounded price path the auditor can eyeball."""
+    r = max(0.0, s["reflexivity"])
+    shock = max(0.0, s["priceShock"])
+    cumulative = shock
+    price = 1.0 - cumulative
+    path: list[float] = [round(max(0.0, price), 4)]
+    step = shock
+    rounds = 0
+    while step > 1e-4 and price > 0.0 and rounds < 64:
+        step = r * step                       # this round's incremental drop
+        cumulative += step
+        price = 1.0 - cumulative
+        path.append(round(max(0.0, price), 4))
+        rounds += 1
+        if price <= 0.0:
+            break
+    # closed form for the damped case; the undamped case hits the 0 floor
+    if r < 1.0:
+        terminal = max(0.0, 1.0 - shock / (1.0 - r))
+        outcome = "converges" if terminal > 0.0 else "spirals"
+    else:
+        terminal = 0.0
+        outcome = "spirals"
+    truncated = len(path) > _PATH_CAP
+    return {
+        "selfCollateralRef": r > 0.0,
+        "reflexivity": round(r, 4),
+        "priceShock": round(shock, 4),
+        "outcome": outcome,
+        "terminalPrice": round(terminal, 4),
+        "rounds": rounds,
+        "pricePath": path[:_PATH_CAP],
+        "pricePathTruncated": truncated,
+    }
+
+
+def _detail_reward_gaming(s: dict[str, float]) -> dict[str, object]:
+    """22.10 — instantiate the reward mechanism and run a gaming agent.
+
+    Emissions accrue per unit of *activity*, not real depth, so a wash-trade / JIT
+    / reward-splitting agent farms ``rewardIntensity`` while adding almost no real
+    value; the honest fee yield is the small real contribution, eroded further as
+    gaming intensity climbs. Emits ``(mechanism, gaming_strategy, extracted_value,
+    real_value_added)`` and flags ``extracted_value ≫ real_value_added``."""
+    intensity = max(0.0, s["rewardIntensity"])
+    honest_yield = 0.05                       # real fee yield of an honest LP
+    extracted = intensity                     # emissions farmed by the gaming agent
+    # wash volume / JIT adds real depth only incidentally; it decays as the agent
+    # leans harder on pure extraction.
+    real_added = round(max(0.0, honest_yield - 0.5 * intensity), 4)
+    ratio: float | None = round(extracted / real_added, 2) if real_added > 0 else None
+    dominates = extracted > max(3.0 * real_added, honest_yield)
+    return {
+        "mechanism": "emissions-per-activity",
+        "gamingStrategy": "wash-trade / JIT-liquidity / reward-splitting",
+        "rewardIntensity": round(intensity, 4),
+        "extractedValue": round(extracted, 4),
+        "realValueAdded": real_added,
+        "extractionRatio": ratio,
+        "extractionDominatesValue": dominates,
+    }
+
+
+def _detail_tokenomics_runway(s: dict[str, float]) -> dict[str, object]:
+    """22.11 — a token sink/source steady-state and exit-liquidity runway.
+
+    Real revenue covers ``yieldCoverage`` of the promised yield; the rest is an
+    inflow-funded shortfall paid out of new-cohort deposits whose inflow decays
+    geometrically (``inflowDecay``). The steady-state sustainable yield is the real
+    revenue; the runway is how many periods the decaying inflow can still cover the
+    constant shortfall before it dries up, and the last cohort is left holding it.
+    Emits ``(steady_state_yield, real_revenue, runway, last_cohort_loss)``."""
+    coverage = max(0.0, s["yieldCoverage"])
+    decay = min(0.999, max(0.0, s["inflowDecay"]))
+    promised = 1.0
+    real = min(promised, coverage)
+    shortfall = max(0.0, promised - coverage)
+    if shortfall <= 0.0:
+        runway: int = -1                      # sustainable — no inflow dependence
+        last_cohort_loss = 0.0
+    else:
+        inflow = 1.0                          # first cohort's inflow, normalized
+        runway = 0
+        while inflow >= shortfall and runway < 256:
+            inflow *= decay
+            runway += 1
+        last_cohort_loss = round(shortfall, 4)
+    return {
+        "promisedYield": round(promised, 4),
+        "realRevenue": round(real, 4),
+        "steadyStateYield": round(real, 4),
+        "inflowFundedShortfall": round(shortfall, 4),
+        "inflowDecay": round(decay, 4),
+        "runwayPeriods": runway,
+        "sustainable": shortfall <= 0.0,
+        "lastCohortLoss": last_cohort_loss,
+    }
+
+
 _TEMPLATES: tuple[_Template, ...] = (
     _Template(
         "first-mover-exit", "22.4", "First-mover exit under partial backing",
@@ -277,7 +452,7 @@ _TEMPLATES: tuple[_Template, ...] = (
         "claimant",
         "under partial backing / illiquidity the rational move is to exit first, "
         "leaving the withdrawal queue / last-out insolvent (22.4)",
-        multi_actor=True),
+        multi_actor=True, detail=_detail_withdrawal_queue),
     _Template(
         "reflexive-collateral", "22.5", "Reflexivity / death-spiral trigger",
         "attacker",
@@ -287,7 +462,8 @@ _TEMPLATES: tuple[_Template, ...] = (
         "honest is dominant when the collateral is not self-referential "
         "(reflexivity -> 0)",
         "the protocol's own token backs it, so a price drop triggers "
-        "liquidations / mints that drive the price further down (22.5)"),
+        "liquidations / mints that drive the price further down (22.5)",
+        detail=_detail_death_spiral),
     _Template(
         "corruption-budget", "22.7", "Cost-of-corruption < profit-from-corruption",
         "briber",
@@ -307,7 +483,8 @@ _TEMPLATES: tuple[_Template, ...] = (
         "honest is dominant when farmable reward <= the honest fee yield "
         "(rewardIntensity <= 0.05)",
         "wash-trading / JIT liquidity / self-dealing farms rewards without real "
-        "depth (22.10, cf. class 23)"),
+        "depth (22.10, cf. class 23)",
+        detail=_detail_reward_gaming),
     _Template(
         "tokenomics-solvency", "22.11", "Unsustainable tokenomics / last-cohort insolvency",
         "participant",
@@ -317,7 +494,8 @@ _TEMPLATES: tuple[_Template, ...] = (
         "honest is dominant at yieldCoverage >= 1.0 (rewards funded by real yield, "
         "not inflows)",
         "rewards funded by inflows rather than yield; the last cohort cannot exit "
-        "(22.11)"),
+        "(22.11)",
+        detail=_detail_tokenomics_runway),
     _Template(
         "rational-deviation", "22.1", "Honest is not the dominant strategy",
         "participant",
@@ -460,6 +638,7 @@ def run_incentive_simulation(
         if delta <= 0:
             continue  # honest is dominant under these parameters — not a finding
         n = int(signals["nActors"]) if tmpl.multi_actor else 1
+        fidelity = tmpl.detail(signals) if tmpl.detail is not None else {}
         strategies.append(IncentiveStrategy(
             id=tmpl.id, bugClass=tmpl.bug_class, title=tmpl.title, actor=tmpl.actor,
             trace=[ActionStep(tmpl.actor, a, "") for a in seq],
@@ -468,6 +647,7 @@ def run_incentive_simulation(
             profitDelta=round(delta, 4), honestIsDominant=False,
             actors=n,
             parameters={k: round(signals[k], 4) for k in tmpl.param_keys},
+            fidelityModel=fidelity,
             assumption=tmpl.assumption,
             rationale=tmpl.rationale, confidence="candidate"))
 
@@ -478,6 +658,9 @@ def run_incentive_simulation(
         "protocol assumed non-positive), it does not prove severity. Each carries "
         "the payoff parameters and the break-even assumption under which honest "
         "becomes dominant — tune them via --params or the upstream artefacts. "
+        "The dynamic rows (22.4/22.5/22.10/22.11) also carry a fidelityModel — a "
+        "concrete parameterized scenario (withdrawal-queue solvency, reflexive "
+        "price path, reward extraction ratio, tokenomics runway) for the 4.5 lane. "
         "Confirm each on a fork and price it in the 6.3 incentive-to-exploit check."
     )
     result = IncentiveSimResults(

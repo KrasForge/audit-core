@@ -551,3 +551,141 @@ def test_auction_gaming_folds_and_scaffolds(tmp_path, monkeypatch):
     assert any(
         run["property"] == "22.9" for run in folded["testRuns"]
         if run["tool"] == "incentive-simulation")
+
+
+# -- #1649 deeper-fidelity models for the dynamic rows -----------------------
+
+
+def _model(result: dict, sid: str) -> dict:
+    return next(s["fidelityModel"] for s in result["strategies"] if s["id"] == sid)
+
+
+def test_dynamic_rows_carry_a_fidelity_model_static_rows_do_not(tmp_path):
+    # A restaking protocol surfaces several rows; the four dynamic rows carry a
+    # concrete fidelityModel, the corruption-budget (22.7) static row does not.
+    r = run_incentive_simulation(
+        tmp_path, fingerprint={"category": "restaking"},
+        params={"yieldCoverage": 0.30})
+    by_id = {s["id"]: s for s in r["strategies"]}
+    for sid in ("first-mover-exit", "reflexive-collateral", "reward-gaming",
+                "tokenomics-solvency"):
+        assert by_id[sid]["fidelityModel"], f"{sid} should carry a fidelity model"
+    assert by_id["corruption-budget"]["fidelityModel"] == {}
+
+
+def test_withdrawal_queue_model_tracks_exit_order(tmp_path):
+    # 4 unit claims, backing 0.85 => reserves 3.4: the first three redeem in full,
+    # the last out eats the shortfall and the queue turns insolvent at position 4.
+    r = run_incentive_simulation(
+        tmp_path, fingerprint={"category": "lending"},
+        actors={"actors": [{}, {}, {}, {}]})
+    m = _model(r, "first-mover-exit")
+    assert m["nClaims"] == 4
+    assert m["reserves"] == 3.4
+    assert m["firstOutRedemption"] == 1.0
+    assert m["firstMoverOverpayment"] == round(1.0 - 0.85, 4)
+    assert m["lastOutRedemption"] == 0.4
+    assert m["lastOutShortfall"] == 0.6
+    assert m["insolventFromPosition"] == 4
+    assert m["exitOrderRedemptions"] == [1.0, 1.0, 1.0, 0.4]
+
+
+def test_death_spiral_model_spirals_when_reflexive_and_converges_when_damped(tmp_path):
+    spiral = _model(
+        run_incentive_simulation(tmp_path, fingerprint={"category": "algorithmic"}),
+        "reflexive-collateral")
+    assert spiral["outcome"] == "spirals"
+    assert spiral["terminalPrice"] == 0.0
+    assert spiral["pricePath"][0] == 0.9  # first round drops by the 0.10 shock
+
+    damped = _model(
+        run_incentive_simulation(
+            tmp_path, fingerprint={"category": "algorithmic"},
+            params={"reflexivity": 0.5}),
+        "reflexive-collateral")
+    assert damped["outcome"] == "converges"
+    # closed form: 1 - shock/(1-r) = 1 - 0.1/0.5 = 0.8
+    assert damped["terminalPrice"] == 0.8
+
+
+def test_death_spiral_terminal_price_tracks_shock(tmp_path):
+    # A larger initial shock drives a lower terminal price under the same damping.
+    small = _model(
+        run_incentive_simulation(
+            tmp_path, fingerprint={"category": "algorithmic"},
+            params={"reflexivity": 0.5, "priceShock": 0.05}),
+        "reflexive-collateral")
+    big = _model(
+        run_incentive_simulation(
+            tmp_path, fingerprint={"category": "algorithmic"},
+            params={"reflexivity": 0.5, "priceShock": 0.20}),
+        "reflexive-collateral")
+    assert small["terminalPrice"] > big["terminalPrice"]
+
+
+def test_reward_gaming_model_flags_extraction_over_real_value(tmp_path):
+    m = _model(
+        run_incentive_simulation(tmp_path, fingerprint={"category": "staking"}),
+        "reward-gaming")
+    assert m["extractedValue"] == 0.4
+    assert m["realValueAdded"] == 0.0
+    assert m["extractionDominatesValue"] is True
+    # divide-by-zero on realValueAdded is reported as null, not an exception
+    assert m["extractionRatio"] is None
+
+
+def test_reward_gaming_ratio_is_finite_when_some_real_value(tmp_path):
+    # A low reward intensity leaves some real value added, so the ratio is finite.
+    m = _model(
+        run_incentive_simulation(
+            tmp_path, fingerprint={"category": "staking"},
+            params={"rewardIntensity": 0.06}),
+        "reward-gaming")
+    assert m["realValueAdded"] > 0
+    assert isinstance(m["extractionRatio"], float)
+
+
+def test_tokenomics_runway_shrinks_as_coverage_falls(tmp_path):
+    lean = _model(
+        run_incentive_simulation(
+            tmp_path, fingerprint={"category": "staking"},
+            params={"yieldCoverage": 0.30}),
+        "tokenomics-solvency")
+    assert lean["sustainable"] is False
+    assert lean["steadyStateYield"] == 0.6 or lean["realRevenue"] == 0.3
+    assert lean["inflowFundedShortfall"] == round(1.0 - 0.30, 4)
+    assert lean["lastCohortLoss"] == round(1.0 - 0.30, 4)
+    assert lean["runwayPeriods"] >= 1
+
+    # a deeper shortfall (lower coverage) => a shorter runway before inflow dries up
+    deeper = _model(
+        run_incentive_simulation(
+            tmp_path, fingerprint={"category": "staking"},
+            params={"yieldCoverage": 0.10}),
+        "tokenomics-solvency")
+    assert deeper["runwayPeriods"] <= lean["runwayPeriods"]
+
+
+def test_fidelity_model_is_rendered(tmp_path):
+    from audit_core.render import render
+    r = run_incentive_simulation(tmp_path, fingerprint={"category": "lending"})
+    md = render("incentive-simulation.json", r)
+    assert "Deeper-fidelity models" in md
+    assert "lastOutShortfall" in md
+
+
+def test_fidelity_model_survives_validate(tmp_path):
+    # the additive field must not break artefact validation
+    from audit_core.validate import validate_audit_output
+    out = tmp_path / "out"
+    p5 = out / "p5_dynamic_analysis"
+    p5.mkdir(parents=True)
+    r = run_incentive_simulation(tmp_path, fingerprint={"category": "lending"})
+    (p5 / "incentive-simulation.json").write_text(json.dumps(r, indent=2))
+    report = validate_audit_output(out)
+    bad = [
+        i for i in report["issues"]
+        if i["artefact"].endswith("incentive-simulation.json")
+        and i["severity"] == "error"
+    ]
+    assert bad == []
