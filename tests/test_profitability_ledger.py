@@ -7,6 +7,7 @@ import json
 from audit_core.models import LedgerEntry
 from audit_core.phases.p6_exploit_development.profitability_ledger import (
     DEFAULT_ESTIMATORS,
+    BriberyVoteBuyingEstimator,
     CostOfCorruptionEstimator,
     DirectCustodyDrainEstimator,
     EstimatorContext,
@@ -61,6 +62,9 @@ def test_no_custody_yields_empty_but_records_estimator():
     res = run_profitability_ledger({"valueCustody": {"direct": []}}, skip_tools=True)
     # No custody and no trusted sets → no rows, but every estimator is recorded.
     assert res["entries"] == []
+    # Additive registry: the demo estimator is still present; other estimators
+    # (e.g. bribery/vote-buying) are inapplicable without their params and add
+    # no rows here.
     assert "direct-custody-drain" in res["estimatorsRun"]
     assert res["flaggedCount"] == 0
 
@@ -138,6 +142,35 @@ _OVER_COLLATERALIZED = {
                 "valueAtRiskUsd": 1_000_000.0,
             },
         ],
+    },
+}
+
+
+# ── Bribery / vote-buying estimator (taxonomy 22.2, #1626) ───────────────────
+
+# A liquid governance token whose quorum is cheap to buy, guarding a large
+# treasury the passed proposal can drain → the vote-buying attack pays for itself.
+_GOV_CHEAP = {
+    "economics": {
+        "governance": {
+            "votesToQuorum": 100_000,
+            "tokenPriceUsd": 1.0,
+            "extractableValueUsd": 50_000_000.0,
+        },
+    },
+}
+# A vote-escrow-locked, time-locked governance: the attacker must buy-and-lock
+# weight and sustain the bribe past the timelock → cost is pushed above profit.
+_GOV_DEFENDED = {
+    "economics": {
+        "governance": {
+            "votesToQuorum": 100_000,
+            "tokenPriceUsd": 5.0,
+            "extractableValueUsd": 3_000_000.0,
+            "veLocked": True,
+            "veLockDays": 1_460,   # 4-year Curve-style max lock
+            "timelockDays": 14,
+        },
     },
 }
 
@@ -253,3 +286,65 @@ def test_cost_of_corruption_registered_and_conforms():
     assert isinstance(est, LedgerEstimator)  # runtime-checkable Protocol
     # Additive registration: the demo estimator remains first for merge safety.
     assert isinstance(DEFAULT_ESTIMATORS[0], DirectCustodyDrainEstimator)
+def _bribery_row(res: dict) -> dict:
+    return next(e for e in res["entries"] if e["inputs"].get("taxonomy") == "22.2")
+
+
+def test_bribery_cheap_quorum_large_treasury_flags():
+    res = run_profitability_ledger(None, None, _GOV_CHEAP, skip_tools=True)
+    row = _bribery_row(res)
+    # 100k tokens × $1 = $100k to reach quorum; guards a $50M treasury → flags.
+    assert row["attackCost"] == 100_000.0
+    assert row["attackProfit"] == 50_000_000.0
+    assert row["margin"] == round(row["attackProfit"] - row["attackCost"], 2)
+    assert row["flagged"] is True
+    assert row["confidence"] == "medium"  # config-sourced, no defenses
+    assert row["inputs"]["voteAcquisitionRoute"] == "token-purchase"
+    assert row["inputs"]["defensesRaiseCost"] is False
+    assert "bribery-vote-buying" in res["estimatorsRun"]
+
+
+def test_bribery_velocked_timelocked_does_not_flag():
+    res = run_profitability_ledger(None, None, _GOV_DEFENDED, skip_tools=True)
+    row = _bribery_row(res)
+    # ve-lock carry (×5) + timelock sustain (×2) push $500k acquisition to $5M,
+    # above the $3M the proposal could extract → not profitable.
+    assert row["inputs"]["voteAcquisitionCostUsd"] == 500_000.0
+    assert row["attackCost"] > row["attackProfit"]
+    assert row["flagged"] is False
+    assert row["inputs"]["defensesRaiseCost"] is True
+    assert row["inputs"]["defenses"]  # non-empty: ve-lock + timelock recorded
+    assert res["flaggedCount"] == 0
+
+
+def test_bribery_prefers_cheaper_gauge_bribe_market():
+    config = {
+        "economics": {
+            "governance": {
+                "votesToQuorum": 1_000_000,
+                "tokenPriceUsd": 10.0,       # buying outright = $10M
+                "bribeMarketInScope": True,
+                "bribeMarketRateUsd": 200_000.0,  # renting via Votium = $200k
+                "extractableValueUsd": 5_000_000.0,
+            },
+        },
+    }
+    res = run_profitability_ledger(None, None, config, skip_tools=True)
+    row = _bribery_row(res)
+    # Rational briber rents the weight through the in-scope bribe marketplace.
+    assert row["inputs"]["voteAcquisitionRoute"] == "bribe-market"
+    assert row["attackCost"] == 200_000.0
+    assert row["flagged"] is True
+
+
+def test_bribery_not_applicable_without_governance():
+    res = run_profitability_ledger(_VALUE_FLOW, None, _CONFIG, skip_tools=True)
+    assert all(e["inputs"].get("taxonomy") != "22.2" for e in res["entries"])
+    # Estimator still ran (and simply produced no row) — records as inapplicable.
+    assert "bribery-vote-buying" in res["estimatorsRun"]
+
+
+def test_bribery_estimator_registered_and_conforms():
+    est = next(e for e in DEFAULT_ESTIMATORS if isinstance(e, BriberyVoteBuyingEstimator))
+    assert isinstance(est, LedgerEstimator)  # runtime-checkable Protocol
+    assert est.name == "bribery-vote-buying"
