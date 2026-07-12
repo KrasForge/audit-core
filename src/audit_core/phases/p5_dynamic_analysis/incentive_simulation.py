@@ -41,6 +41,7 @@ from audit_core.models import (
     IncentiveStrategy,
     SuiteRun,
 )
+from audit_core.phases.p5_dynamic_analysis.equilibrium import solve_game
 
 PHASE = "incentive-sim"
 _HORIZON = 2  # bounded look-ahead depth for the best-response search
@@ -55,6 +56,19 @@ _DEFAULTS: dict[str, float] = {
     "reflexivity": 1.0,           # self-collateral amplification (0 => not reflexive)
     "yieldCoverage": 0.60,        # real yield / promised rewards; < 1 => inflow-funded
     "nActors": 3.0,               # actors in the multi-agent games
+    # 22.1 general rational-deviation: excess payoff a participant captures by
+    # unilaterally deviating from the protocol-prescribed (honest) action while
+    # the field stays honest. Defaults to 0 — a *general* dominant-strategy check
+    # must not flag every economic protocol; it fires only when a deviation-gain
+    # signal (artefact / --params / a 22.1 threat-model flag) says honest is not
+    # incentive-compatible. > 0 => a unilateral deviation strictly beats honest.
+    "deviationGain": 0.0,
+    # 22.9 auction / mechanism gaming: last-look / bid-sniping timing edge over an
+    # honest sealed bid. 0 => no timing advantage (sealed-bid / commit-reveal).
+    "snipeAdvantage": 0.20,
+    # 22.9 collusive-auction (ring / last-look coordination) gain over honest
+    # bidding. 0 => collusion buys nothing (e.g. second-price / sealed batch).
+    "collusionGain": 0.15,
 }
 
 # A simulate function returns (honestPayoff, adversarialPayoff, best_action_seq).
@@ -177,6 +191,81 @@ def _sim_tokenomics(s: dict[str, float], horizon: int) -> tuple[float, float, tu
     return honest, adv, seq
 
 
+def _sim_rational_deviation(
+    s: dict[str, float], horizon: int,
+) -> tuple[float, float, tuple[str, ...]]:
+    """General dominant-strategy check (22.1). Build the small normal-form game
+    the mechanism *assumed* — every participant chooses ``honest`` vs the best
+    deviation the protocol assumed away — and solve it with the equilibrium
+    helper. ``deviationGain`` (g) is the excess a unilateral deviator captures
+    while the field stays honest; the mechanism is incentive-compatible exactly
+    when g <= 0, and then honest is (weakly) dominant and nothing surfaces.
+
+    Payoff bimatrix (symmetric, base = 1.0):
+
+        ================  field honest   field deviates
+        play honest       1.0            1.0 - g
+        play deviate      1.0 + g        1.0 - g/2
+
+    For g > 0 ``deviate`` strictly dominates (a prisoner's-dilemma-shaped
+    mechanism), so honest is neither dominant nor Nash-stable and the equilibrium
+    solver returns a profitable ``best_deviation``."""
+    g = max(0.0, s["deviationGain"])
+    base = 1.0
+    payoffs = [
+        [base,         base - g],       # honest vs {field honest, field deviates}
+        [base + g,     base - 0.5 * g],  # deviate vs {field honest, field deviates}
+    ]
+    res = solve_game(payoffs, honest_index=0, labels=("honest", "deviate"))
+    honest = payoffs[0][0]
+    if res.honest_dominant or res.best_deviation is None:
+        return honest, honest, ("participate-honestly",)
+    adv = payoffs[res.best_deviation][0]  # deviator's payoff vs an honest field
+    return honest, adv, ("deviate-from-protocol",)
+
+
+def _sim_auction_gaming(
+    s: dict[str, float], horizon: int,
+) -> tuple[float, float, tuple[str, ...]]:
+    """Auction / mechanism gaming (22.9). Model a bidder choosing between an
+    honest sealed bid, last-look **bid-sniping**, and **collusive** (ring)
+    bidding, and solve the small game. ``snipeAdvantage`` is the timing edge a
+    sniper/last-looker extracts over an honest bid; ``collusionGain`` is the ring
+    surplus. A well-designed mechanism (sealed-bid / commit-reveal / second-price
+    batch) drives both to 0, so honest bidding is dominant and nothing surfaces —
+    cf. the MEV class (5) for the on-chain ordering variant of the same edge.
+
+    Symmetric 3-strategy bimatrix (base = 0.10 competitive honest surplus); rows
+    and columns are both a bidder choosing ``{honest-bid, snipe, collude}``:
+
+        ==========  col honest        col snipe              col collude
+        honest      0.10              0.10 - snipe/2         0.10 - collude/2
+        snipe       0.10 + snipe      0.10 + snipe/2         0.10 + snipe/2 - collude/2
+        collude     0.10 + collude    0.10 + collude/2 - snipe/2   0.10 + collude/2
+
+    Against an honest field (column 0) either games strictly beats honest whenever
+    its edge is positive, so the equilibrium solver returns a profitable
+    ``best_deviation``; with a sealed-bid / commit-reveal mechanism both edges are
+    0, every payoff is ``base`` and honest bidding is (weakly) dominant.
+    """
+    snipe = max(0.0, s["snipeAdvantage"])
+    collude = max(0.0, s["collusionGain"])
+    base = 0.10
+    payoffs = [
+        [base,            base - 0.5 * snipe,             base - 0.5 * collude],
+        [base + snipe,    base + 0.5 * snipe,             base + 0.5 * snipe - 0.5 * collude],
+        [base + collude,  base + 0.5 * collude - 0.5 * snipe, base + 0.5 * collude],
+    ]
+    res = solve_game(
+        payoffs, honest_index=0, labels=("honest-bid", "snipe", "collude"))
+    honest = payoffs[0][0]
+    if res.honest_dominant or res.best_deviation is None:
+        return honest, honest, ("bid-honestly",)
+    adv = payoffs[res.best_deviation][0]
+    label = "bid-snipe" if res.best_deviation == 1 else "collude-ring"
+    return honest, adv, (label,)
+
+
 _TEMPLATES: tuple[_Template, ...] = (
     _Template(
         "first-mover-exit", "22.4", "First-mover exit under partial backing",
@@ -229,6 +318,35 @@ _TEMPLATES: tuple[_Template, ...] = (
         "not inflows)",
         "rewards funded by inflows rather than yield; the last cohort cannot exit "
         "(22.11)"),
+    _Template(
+        "rational-deviation", "22.1", "Honest is not the dominant strategy",
+        "participant",
+        # Broad economic categories — a general dominant-strategy check. It only
+        # *surfaces* when a deviation-gain signal makes honest non-dominant, so a
+        # well-designed (incentive-compatible) mechanism evaluates it and stays
+        # quiet. NB: "market" is deliberately excluded (it is a substring of
+        # "nft-marketplace") to avoid activating on unrelated categories.
+        ("lend", "amm", "dex", "perp", "vault", "stable", "auction", "governance",
+         "staking", "stake", "restak", "yield", "swap", "clob", "orderbook",
+         "mechanism", "settlement"),
+        ("deviat", "unilateral", "griefing", "incentive"),
+        _sim_rational_deviation, ("deviationGain",),
+        "honest is dominant at deviationGain <= 0 (the mechanism is "
+        "incentive-compatible: no unilateral deviation strictly beats honest)",
+        "the protocol assumed honest participation is the dominant strategy, but a "
+        "unilateral deviation strictly beats it under the modelled payoffs — honest "
+        "is neither dominant nor Nash-stable (22.1, general rational deviation)"),
+    _Template(
+        "auction-gaming", "22.9", "Auction / mechanism gaming (sniping / collusion)",
+        "bidder",
+        ("auction", "dutch", "batch", "mechanism", "settlement"),
+        ("bid", "auction", "settle", "batch"),
+        _sim_auction_gaming, ("snipeAdvantage", "collusionGain"),
+        "honest is dominant at snipeAdvantage <= 0 and collusionGain <= 0 (a "
+        "sealed-bid / commit-reveal / sealed-batch mechanism with no last-look edge)",
+        "bid-sniping / last-look or collusive (ring) bidding strictly beats an "
+        "honest sealed bid under the auction/settlement mechanism (22.9; cf. the "
+        "MEV class 5 for the on-chain transaction-ordering variant of the same edge)"),
 )
 
 

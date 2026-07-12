@@ -115,6 +115,32 @@ _RACE_BODIES: dict[str, str] = {
         assertLe(earlyExit, lateJoin,
             "22.11 tokenomics-solvency reproduces: inflow-funded last-cohort insolvency");
     }}""",
+    "rational-deviation": """\
+    // 22.1 — general rational deviation: the mechanism assumed honest is the
+    // dominant strategy, but a unilateral deviation strictly beats it. Payoffs
+    // come from the small normal-form game the equilibrium solver analysed.
+    function test_rationalDeviation_unilateralDeviation() public {{
+        // TODO: measure both payoffs on a fork — the honest protocol-prescribed
+        // action vs the best unilateral deviation the mechanism assumed away.
+        uint256 honest = {honest};               // protocol-prescribed action
+        uint256 deviate = {adversarial};         // best unilateral deviation
+        // Honest is dominant iff no unilateral deviation strictly beats it.
+        assertLe(deviate, honest,
+            "22.1 rational-deviation reproduces: unilateral deviation dominates honest");
+    }}""",
+    "auction-gaming": """\
+    // 22.9 — auction / mechanism gaming: bid-sniping / last-look or collusive
+    // (ring) bidding vs an honest sealed bid. cf. MEV class 5 for the on-chain
+    // transaction-ordering variant of the same timing edge.
+    function test_auctionGaming_snipeOrCollude() public {{
+        // TODO: drive the target auction/settlement — place an honest sealed bid,
+        // then a last-look snipe / collusive ring — and read realised surplus.
+        uint256 honest = {honest};               // honest sealed bid
+        uint256 gamed = {adversarial};           // snipe / last-look / collude
+        // Honest is dominant iff gaming the mechanism does not beat honest bidding.
+        assertLe(gamed, honest,
+            "22.9 auction-gaming reproduces: sniping/collusion beats honest bidding");
+    }}""",
 }
 
 _GENERIC_BODY = """\
