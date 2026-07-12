@@ -2150,6 +2150,49 @@ def _cmd_spec_reconstruction(args: argparse.Namespace) -> None:
     _emit(inv_path, inv_result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
+def _cmd_adversary_hypotheses(args: argparse.Namespace) -> None:
+    from audit_core.phases.p2_threat_modeling.adversary_hypotheses import (
+        run_adversary_hypotheses,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    fp_dir = output_dir / "p1_fingerprinting"
+    tm_dir = output_dir / "p2_threat_modeling"
+
+    fingerprint = _load_json(
+        args.fingerprint, fp_dir / "fingerprint.json", None, "fingerprint.json",
+    )
+    actors = _load_json(
+        args.actors, fp_dir / "actors.json", None, "actors.json",
+    )
+    value_flow = _load_json(
+        args.value_flow, fp_dir / "value-flow.json", None, "value-flow.json",
+    )
+    threat_model = _load_json(
+        args.threat_model, tm_dir / "threat-model.json", None, "threat-model.json",
+    )
+
+    result = run_adversary_hypotheses(
+        repo,
+        fingerprint=fingerprint or None,
+        actors=actors or None,
+        value_flow=value_flow or None,
+        threat_model=threat_model or None,
+        top_k=getattr(args, "top_k", 12),
+        llm=getattr(args, "llm", False),
+        output_dir=tm_dir,
+    )
+
+    tm_dir.mkdir(parents=True, exist_ok=True)
+    _emit(
+        tm_dir / "adversary-hypotheses.json", result,
+        markdown=getattr(args, "markdown", False),
+    )
+
+
 def _cmd_threat_outputs(args: argparse.Namespace) -> None:
     from audit_core.phases.p2_threat_modeling.threat_outputs import (
         run_threat_outputs,
@@ -6429,6 +6472,33 @@ def main() -> None:
         help="Enable LLM-assisted invariant extraction (requires LLM_BACKEND env var)",
     )
     p_sr.set_defaults(func=_cmd_spec_reconstruction)
+
+    # ── 2.1.7 adversary-hypotheses ────────────────────────────────────
+    p_ah = sub.add_parser(
+        "adversary-hypotheses",
+        aliases=["adv-hyp"],
+        help="Phase 2.1.7 — adversary-hypothesis elicitation "
+             "(collusion 22.3, sybil 22.6, principal-agent 22.8) "
+             "→ adversary-hypotheses.json",
+    )
+    p_ah.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ah.add_argument("--fingerprint", type=Path, default=None)
+    p_ah.add_argument("--actors", type=Path, default=None)
+    p_ah.add_argument("--value-flow", type=Path, default=None, dest="value_flow")
+    p_ah.add_argument("--threat-model", type=Path, default=None, dest="threat_model")
+    p_ah.add_argument(
+        "--top-k", type=int, default=12, dest="top_k",
+        help="Emit the top-k hypotheses ranked by plausibility x estProfit (default: 12)",
+    )
+    p_ah.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ah.add_argument(
+        "--llm", action="store_true",
+        help="Enable LLM-assisted hypothesis enrichment (requires LLM_BACKEND env var)",
+    )
+    p_ah.set_defaults(func=_cmd_adversary_hypotheses)
 
     # ── 2.4 threat-outputs ────────────────────────────────────────────
     p_to = sub.add_parser(

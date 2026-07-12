@@ -1974,6 +1974,49 @@ class ExternalStateDependency:
     note: str = ""
 
 
+# ── adversary-hypotheses.json (Phase 2.1.7) ─────────────────────────────────
+#
+# Decision-support / hypothesis-generation for the class-22 rows that resist a
+# closed-form inequality: collusion/cartel (22.3), sybil (22.6), principal-agent
+# (22.8). Auction/mechanism gaming (22.9) is owned by the equilibrium solver and
+# is deliberately absent here. Each entry is a "check this" — a ranked candidate
+# deviation strategy with a review pointer — never a green proof.
+
+
+@dataclass
+class AdversaryHypothesis:
+    id: str = ""
+    lens: str = ""                       # collusion | sybil | principal-agent
+    bugClass: str = ""                   # 22.3 | 22.6 | 22.8
+    actors: list[str] = field(default_factory=list)
+    strategy: str = ""
+    preconditions: list[str] = field(default_factory=list)
+    # Estimated extractable profit as a fraction of at-risk value [0,1], and the
+    # likelihood the preconditions hold [0,1]. ``score = estProfit x plausibility``
+    # is the ranking key; the top-k are emitted. Quantifiable (high-estProfit)
+    # entries additionally hand off to the profitability ledger / incentive-sim
+    # harness via ``reviewRef``.
+    estProfit: float = 0.0
+    plausibility: float = 0.0
+    score: float = 0.0
+    reviewRef: str = ""                  # routing pointer into the 4.5 review lane
+    rationale: str = ""
+    confidence: str = "candidate"
+    source: str = ""                     # "" deterministic | "llm"
+
+
+@dataclass
+class AdversaryHypotheses:
+    status: str = "planned"              # planned | run
+    lensesEvaluated: int = 0
+    topK: int = 0
+    hypotheses: list[AdversaryHypothesis] = field(default_factory=list)
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
 @dataclass
 class ThreatModel:
     protocol: str = ""

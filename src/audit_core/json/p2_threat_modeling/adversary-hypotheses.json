@@ -1,0 +1,23 @@
+{
+  "status": "planned | run",
+  "lensesEvaluated": 0,
+  "topK": 0,
+  "hypotheses": [
+    {
+      "id": "",
+      "lens": "collusion | sybil | principal-agent",
+      "bugClass": "22.3 | 22.6 | 22.8",
+      "actors": [],
+      "strategy": "",
+      "preconditions": [],
+      "estProfit": 0.0,
+      "plausibility": 0.0,
+      "score": 0.0,
+      "reviewRef": "",
+      "rationale": "",
+      "confidence": "candidate",
+      "source": ""
+    }
+  ],
+  "notes": ""
+}

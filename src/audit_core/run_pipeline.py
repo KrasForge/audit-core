@@ -58,6 +58,7 @@ PIPELINE: list[tuple[int, str]] = [
     (2, "spec-reconstruction"),
     (2, "threat-outputs"),
     # Phase 2 — extended analyses (offline, run after the threat model exists)
+    (2, "adversary-hypotheses"),
     (2, "cross-chain-code-scan"),
     (2, "config-interaction"),
     (2, "assumption-liveness"),

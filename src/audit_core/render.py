@@ -1065,6 +1065,35 @@ def _render_invariants(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_adversary_hypotheses(d: dict) -> str:
+    hyps = d.get("hypotheses", [])
+    parts: list[str] = [_h1("Adversary-Hypothesis Elicitation (2.1.7)")]
+    parts.append(
+        f"**Status:** {d.get('status', 'planned')} | "
+        f"**Lenses evaluated:** {d.get('lensesEvaluated', 0)} | "
+        f"**Hypotheses (top-{d.get('topK', 0)}):** {len(hyps)}"
+    )
+    parts.append(
+        "\n_Decision-support / hypothesis-generation, not a verdict — each row is "
+        "a ranked 'check this' with a review pointer. Covers collusion (22.3), "
+        "sybil (22.6), principal-agent (22.8); auction/mechanism gaming (22.9) is "
+        "handled by the equilibrium solver._"
+    )
+    if hyps:
+        parts.append(_h2(f"Candidate hypotheses ({len(hyps)})"))
+        parts.append(_table(
+            ["Bug class", "Lens", "Actors", "Strategy", "est", "plaus", "score",
+             "Review ref"],
+            [[h.get("bugClass", ""), h.get("lens", ""),
+              ", ".join(h.get("actors", [])), h.get("strategy", ""),
+              str(h.get("estProfit", "")), str(h.get("plausibility", "")),
+              str(h.get("score", "")), _code(h.get("reviewRef", ""))]
+             for h in hyps],
+        ))
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
 # ── Phase 2 extended ──────────────────────────────────────────────────
 
 
@@ -3311,6 +3340,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "threat-model.json": _render_threat_model,
     "checklist.json": _render_checklist,
     "invariants.json": _render_invariants,
+    "adversary-hypotheses.json": _render_adversary_hypotheses,
     "vm-semantic-diff.json": _render_vm_semantic_diff,
     "message-lifecycle.json": _render_message_lifecycle,
     "config-interactions.json": _render_config_interactions,

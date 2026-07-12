@@ -1113,6 +1113,46 @@ async def spec_reconstruction(
 
 
 @mcp.tool()
+async def adversary_hypotheses(
+    repo: str,
+    output_dir: str | None = None,
+    top_k: int = 12,
+    llm: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 2.1.7 — Adversary-hypothesis elicitation (class 22.3 / 22.6 / 22.8).
+
+    Decision-support / hypothesis-generation, not a verdict. Off the Phase-2.1.7
+    adversary taxonomy: given the extracted actors, roles and payoffs, enumerate
+    candidate deviation strategies for the collusion/cartel (22.3), sybil (22.6)
+    and principal-agent (22.8) lenses, rank by plausibility x estimated profit,
+    and emit the top-k as structured hypotheses that route into manual review
+    (and, where quantifiable, hand off to the profitability ledger / incentive
+    simulation). Auction / mechanism gaming (22.9) is owned by the equilibrium
+    solver and is not covered here. Set llm=True to enrich via LLM (requires
+    LLM_BACKEND env); without it the pass degrades to a deterministic taxonomy
+    skeleton. Writes p2_threat_modeling/adversary-hypotheses.json.
+    """
+    from audit_core.phases.p2_threat_modeling.adversary_hypotheses import (
+        run_adversary_hypotheses,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p2 = o / "p2_threat_modeling"
+    result = run_adversary_hypotheses(
+        r,
+        fingerprint=_upstream(o, "p1_fingerprinting", "fingerprint.json") or None,
+        actors=_upstream(o, "p1_fingerprinting", "actors.json") or None,
+        value_flow=_upstream(o, "p1_fingerprinting", "value-flow.json") or None,
+        threat_model=_upstream(o, "p2_threat_modeling", "threat-model.json") or None,
+        top_k=top_k,
+        llm=llm,
+        output_dir=p2,
+    )
+    return await _write_and_return(p2 / "adversary-hypotheses.json", result, ctx)
+
+
+@mcp.tool()
 async def review_planning(
     repo: str,
     output_dir: str | None = None,
@@ -4318,6 +4358,7 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "recon.json": ("p1_fingerprinting", "Recon: past audits, exploits, spec-drift, git history"),
     "threat-model.json": ("p2_threat_modeling", "Threat model: trust boundaries, risk clusters, hypotheses"),
     "invariants.json": ("p2_threat_modeling", "Invariants: accounting, auth, lifecycle, economic"),
+    "adversary-hypotheses.json": ("p2_threat_modeling", "Adversary hypotheses (class 22.3/22.6/22.8): collusion, sybil, principal-agent candidate strategies"),
     "vm-semantic-diff.json": ("p2_threat_modeling", "VM semantic diff: cross-chain mismatch analysis"),
     "message-lifecycle.json": ("p2_threat_modeling", "Message lifecycle: state machine, replay classes, edge cases"),
     "config-interactions.json": ("p2_threat_modeling", "Config interactions: surfaces, scenarios, suspicious transitions"),
