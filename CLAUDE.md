@@ -57,6 +57,14 @@ only the load-bearing tools.
   `AUDIT_CORE_MCP_TERSE=1`) and tools instead return a compact digest (counts +
   the `audit://<name>` resource URI). Read the full artifact via that resource
   only when you need finding-level detail. Big win over a multi-phase run.
+- **Read the skeleton before the source (save code-reading tokens).** The p1
+  **`skeleton`** tool (CLI `skeleton`, or `mcp__audit-core__skeleton`) emits
+  `p1_fingerprinting/skeleton.md` — every contract/module, its declarations, and
+  every function/modifier **signature with the body elided** to `{ /* N lines */ }`,
+  i.e. the whole control surface at ~10-20% of the raw-source tokens. Read it to
+  orient (what exists, what calls what, which functions to review) and open a
+  function's *full* body from the real source only when you actually need it.
+  Covers Solidity plus the brace-based packs (Rust, Cairo, Move, Sway, Aiken).
 - **Ecosystem packs** (non-EVM) are self-contained under `src/audit_core/<pack>/`
   and expose `<pack>-*` subcommands (Solana, Cairo, Move, CosmWasm, ink!,
   Soroban, Stylus, Sway, TON, Cardano, rust_wasm) — fingerprint, detect,
