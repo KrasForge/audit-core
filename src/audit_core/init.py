@@ -6,23 +6,15 @@ import shutil
 from importlib import resources
 from pathlib import Path
 
+from audit_core.phase_inputs import PHASE_DIRS
 from audit_core.runner import log
 
 PHASE = "init"
 
-PHASE_DIRS = [
-    "p0_scoping",
-    "p1_fingerprinting",
-    "p2_threat_modeling",
-    "p3_automated_triage",
-    "p4_manual_review",
-    "p5_dynamic_analysis",
-    "p6_exploit_development",
-    "p7_severity_triage",
-    "p8_reporting",
-    "p9_remediation",
-    "p10_monitoring",
-]
+# ``PHASE_DIRS`` is defined once in ``phase_inputs`` (the single source of truth
+# for the phase pipeline) and re-exported here for the historical import path
+# ``from audit_core.init import PHASE_DIRS`` used by validate.py / manifest.py.
+__all__ = ["PHASE_DIRS", "init_output"]
 
 
 def _templates_root() -> Path:
