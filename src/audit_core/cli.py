@@ -3188,6 +3188,15 @@ def _cmd_erc2771_scan(args: argparse.Namespace) -> None:
     _fold_scan_into_static_analysis(args, scan_repo(repo), "erc2771-scan")
 
 
+def _cmd_permit_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.permit_scan import scan_repo
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(args, scan_repo(repo), "permit-scan")
+
+
 def _cmd_vyper_scan(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.vyper_scan import scan_repo
 
@@ -7098,6 +7107,18 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_e27.set_defaults(func=_cmd_erc2771_scan)
+
+    # ── 3.1.48 permit-scan ───────────────────────────────────────────
+    p_pm = sub.add_parser(
+        "permit-scan",
+        help="Phase 3.1.48 — Permit2 + EIP-2612 permit safety → static-analysis.json",
+    )
+    p_pm.add_argument("repo", type=Path, help="Path to the target repository")
+    p_pm.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_pm.set_defaults(func=_cmd_permit_scan)
 
     # ── 3.1.47 vyper-scan ────────────────────────────────────────────
     p_vy = sub.add_parser(
