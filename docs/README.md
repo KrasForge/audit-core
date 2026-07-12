@@ -94,6 +94,7 @@ them all at once with [`scan-all`](scan-all.md).
 | [Token-assumption & signature-replay](token-signature-passes.md) | `token-scan` | Fee-on-transfer / rebasing assumptions, signature replay |
 | [ERC-3009 transferWithAuthorization](erc3009-safety.md) | `erc3009-scan` | Front-runnable integrator submit, authorization nonce not consumed, validity window not enforced |
 | [Permit2 + EIP-2612 permit](permit-safety.md) | `permit-scan` | SignatureTransfer nonce not consumed, witness unbound, AllowanceTransfer expiration ignored, EIP-2612 permit-then-act front-run DoS |
+| [Precompile / on-chain-verifier crypto guards](precompile-crypto-safety.md) | `precompile-crypto-scan` | BN254 (0x06/07/08) unchecked success flag / pairing not `== 1` / point not on-curve, BLS12-381 subgroup, P-256 low-s, WebAuthn challenge binding, ZK nullifier / context binding |
 | [Smart-contract-account compatibility](account-compatibility.md) | `account-compat-scan` | EOA-only assumptions that break smart accounts |
 
 ### Upgradeability & storage
