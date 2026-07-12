@@ -4188,6 +4188,45 @@ def _cmd_exploit_chains(args: argparse.Namespace) -> None:
     _emit(out_path, result, markdown=getattr(args, "markdown", False))
 
 
+def _cmd_profitability_ledger(args: argparse.Namespace) -> None:
+    from audit_core.phases.p6_exploit_development.profitability_ledger import (
+        run_profitability_ledger,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p6_dir = output_dir / "p6_exploit_development"
+
+    value_flow = _load_json(
+        args.value_flow, output_dir / "p1_fingerprinting" / "value-flow.json",
+        None, "value-flow.json",
+    )
+    fingerprint = _load_json(
+        args.fingerprint, output_dir / "p1_fingerprinting" / "fingerprint.json",
+        None, "fingerprint.json",
+    )
+    # Economics/params config: an explicit file, else the p0 scope.json.
+    config = _load_json(
+        args.economics, output_dir / "p0_scoping" / "scope.json",
+        None, "economics/scope config",
+    )
+
+    result = run_profitability_ledger(
+        value_flow or None,
+        fingerprint or None,
+        config or None,
+        repo=repo,
+        safety_factor=args.safety_factor,
+        rpc=args.rpc,
+        skip_tools=args.skip_tools,
+    )
+
+    out_path = p6_dir / "profitability-ledger.json"
+    _emit(out_path, result, markdown=getattr(args, "markdown", False))
+
+
 def _cmd_pack_bridge(args: argparse.Namespace) -> None:
     """Findings bridge — normalise a pack's findings.json into validated-findings.json."""
     from audit_core.pack_bridge import bridge_findings
@@ -7826,6 +7865,41 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_xc.set_defaults(func=_cmd_exploit_chains)
+
+    # ── 6.3 profitability-ledger ─────────────────────────────────────────
+    p_pl = sub.add_parser(
+        "profitability-ledger",
+        aliases=["pl"],
+        help="Phase 6.3 — attack-cost vs attack-profit ledger → profitability-ledger.json",
+    )
+    p_pl.add_argument("repo", type=Path, help="Path to the target repository")
+    p_pl.add_argument("--value-flow", type=Path, default=None, dest="value_flow")
+    p_pl.add_argument("--fingerprint", type=Path, default=None)
+    p_pl.add_argument(
+        "--economics", type=Path, default=None,
+        help="JSON file supplying an {\"economics\": {...}} params block "
+             "(defaults to p0 scope.json)",
+    )
+    p_pl.add_argument(
+        "--safety-factor", type=float, default=1.0, dest="safety_factor",
+        help="Flag rows where attackProfit >= attackCost * factor (default 1.0)",
+    )
+    p_pl.add_argument(
+        "--rpc", type=str, default=None,
+        help="RPC URL for optional on-chain custody reads via cast",
+    )
+    p_pl.add_argument(
+        "--skip-tools", action="store_true",
+        help="Skip external tools (cast) — force offline parametric estimates",
+    )
+    p_pl.add_argument(
+        "--markdown", action="store_true", help="Also write a Markdown sibling",
+    )
+    p_pl.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_pl.set_defaults(func=_cmd_profitability_ledger)
 
     # ── pack-bridge (findings bridge) ────────────────────────────────
     p_pb = sub.add_parser(

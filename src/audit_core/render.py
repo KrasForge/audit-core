@@ -3089,6 +3089,44 @@ def _render_exploit_chains(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_profitability_ledger(d: dict) -> str:
+    entries = d.get("entries", []) or []
+    unit = d.get("unit", "USD")
+    parts: list[str] = [_h1("Profitability Ledger — attack cost vs attack profit")]
+    parts.append(
+        f"**Rows:** {len(entries)}  |  **Flagged:** {d.get('flaggedCount', 0)}  "
+        f"|  **Safety factor:** {d.get('safetyFactor', 1.0)}  |  **Unit:** {unit}"
+    )
+
+    rows: list[list[str]] = []
+    for e in entries:
+        flag = "⚠️ yes" if e.get("flagged") else "no"
+        rows.append([
+            e.get("assumption", ""),
+            f"{e.get('attackCost', 0):,.2f}",
+            f"{e.get('attackProfit', 0):,.2f}",
+            f"{e.get('margin', 0):,.2f}",
+            e.get("confidence", ""),
+            flag,
+        ])
+    parts.append(_table(
+        ["Assumption", f"Cost ({unit})", f"Profit ({unit})", "Margin", "Conf.", "Flagged"],
+        rows,
+    ))
+
+    ran = d.get("estimatorsRun", []) or []
+    if ran:
+        parts.append(f"**Estimators run:** {', '.join(ran)}")
+
+    lims = d.get("coverageLimitations", []) or []
+    if lims:
+        parts.append(_h2("Coverage limitations"))
+        parts.append(_list_items(lims))
+
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
 # ---------------------------------------------------------------------------
 # Renderer registry
 # ---------------------------------------------------------------------------
@@ -3296,6 +3334,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "validated-findings.json": _render_validated_findings,
     "economic-modeling.json": _render_economic_modeling,
     "exploit-chains.json": _render_exploit_chains,
+    "profitability-ledger.json": _render_profitability_ledger,
     # Phase 7
     "severity-prep.json": _render_severity_prep,
     "severity-calibration.json": _render_severity_calibration,
