@@ -4097,6 +4097,7 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "report-prep.json": ("p8_reporting", "Report prep: finding IDs, write-ups, template"),
     "report-validation.json": ("p8_reporting", "Report validation: hardening, completeness, compliance, disputes"),
     "report.json": ("p8_reporting", "Report: final audit report with executive summary and findings"),
+    "coverage.json": ("p8_reporting", "Coverage dashboard: per-contract matrix over static/manual/fuzz/invariant/mutation/monitor tiers with gaps"),
     "disclosure.json": ("p8_reporting", "Disclosure & embargo: timeline, per-finding embargo, public-release gate"),
     "remediation.json": ("p9_remediation", "Remediation: fixes, deployment, readiness, knowledge, statuses, sign-off"),
     "remediation-review.json": ("p9_remediation", "Remediation review: fix-diff classification, regression risk, incomplete fixes"),
