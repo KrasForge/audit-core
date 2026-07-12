@@ -113,7 +113,8 @@ them all at once with [`scan-all`](scan-all.md).
 ### Low-level, encoding & compiler
 | Doc | Command | Flags |
 |---|---|---|
-| [Low-level call safety](lowlevel-call-safety.md) | `lowlevel-scan` | Unchecked low-level calls, delegatecall hazards |
+| [Low-level call safety](lowlevel-call-safety.md) | `lowlevel-scan` | Unchecked low-level calls, delegatecall hazards, payable-multicall `msg.value` reuse |
+| [Transient-storage (EIP-1153) failure modes](transient-storage-safety.md) | `transient-scan` | `TSTORE` lock not cleared on exit, transient approval surviving intra-tx |
 | [Encoding & assembly safety](encoding-safety.md) | `encoding-scan` | `abi.encodePacked` collisions, unsafe assembly |
 | [Compiler & pragma](compiler-safety.md) | `pragma-scan` | Floating/vulnerable pragmas, compiler bugs |
 | [Input validation](input-validation.md) | `validation-scan` | Missing zero-address / bounds validation |

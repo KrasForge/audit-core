@@ -30,6 +30,17 @@ into the triage flow.
   guard (bug class 31.3). Anyone can drain funds another user left on the router (a
   fee-on-transfer remainder, an over-pull, a failed refund). An `onlyOwner` /
   role / `msg.sender == owner` gate suppresses it.
+- `payable-multicall-value-reuse`: the payable-multicall `msg.value` double-count
+  (bug class 13.7). A `payable` function that `delegatecall`s `address(this)`
+  inside a loop — the `multicall(bytes[])` / `batch` shape. `msg.value` is a
+  transaction-level constant that does not decrease between iterations, so every
+  sub-call observes the *full* deposit; any per-call `msg.value` accounting credits
+  a single deposit N times (and a signed `permit` / action bundled in the batch can
+  be replayed). The receiver must resolve to self (`address(this)` / `this`) and
+  the delegatecall must sit inside a `for` / `while` loop — a non-payable multicall,
+  a single (unlooped) self-delegatecall, and a loop over an *external* target all
+  stay quiet. Fix: make `multicall` non-payable, or track a running consumed-value
+  total against `msg.value`.
 
 ## Why it matters
 
@@ -62,8 +73,9 @@ trusts this contract, including its own token allowances.
 values` (medium severity, high confidence) and `arbitrary-call` tagged
 `low-level-call` (high severity, medium confidence); the two router shapes
 (`router-approval-arbitrary-call`, high; `router-permissionless-sweep`, medium)
-are tagged `router-safety`. All are appended as a `lowlevel-scan` run so they flow
-through the triage and severity pipeline.
+are tagged `router-safety`; `payable-multicall-value-reuse` (high severity, medium
+confidence) is tagged `payable-multicall`. All are appended as a `lowlevel-scan`
+run so they flow through the triage and severity pipeline.
 
 ## Testing
 

@@ -10,8 +10,14 @@ shapes of the aggregator / swap-router class (bug class 31): a router that makes
 an **arbitrary external call while holding standing approvals** — crafted
 calldata then moves a *third party's* approved balance (the recurring
 approval-drainer incident) — and a **permissionless balance sweep** that lets
-anyone drain funds another user left on the router. Source-level pass, folds into
-triage.
+anyone drain funds another user left on the router.
+
+It also carries the **payable-multicall `msg.value` reuse** shape (taxonomy
+13.7): a `payable` `multicall` / `batch` that `delegatecall`s `address(this)`
+in a loop. `msg.value` is a transaction-level constant — it does not decrease
+between iterations — so every sub-call observes the *full* deposit and any
+per-call `msg.value` accounting credits a single deposit N times. Source-level
+pass, folds into triage.
 """
 
 from __future__ import annotations
@@ -65,6 +71,14 @@ _ACCESS_CTRL_BODY_RE = re.compile(
     r"|hasRole\s*\(|owner\s*\(\s*\)\s*==\s*msg\.sender"
     r"|msg\.sender\s*==\s*owner")
 
+# -- payable-multicall value reuse (class 13.7) ------------------------------
+# The function accepts native value.
+_PAYABLE_RE = re.compile(r"\bpayable\b")
+# A loop — the multicall / batch iterates over the caller-supplied call array.
+_LOOP_RE = re.compile(r"\b(?:for|while)\b")
+# A delegatecall (optionally value-bearing) whose receiver we then resolve.
+_DELEGATECALL_RE = re.compile(r"\.delegatecall\s*[({]")
+
 
 @dataclass(frozen=True)
 class LowLevelIssue:
@@ -72,6 +86,7 @@ class LowLevelIssue:
 
     shape: str      # unchecked-call | arbitrary-call
     #                 | router-approval-arbitrary-call | router-permissionless-sweep
+    #                 | payable-multicall-value-reuse
     file: str
     line: int
     snippet: str
@@ -281,6 +296,30 @@ def find_lowlevel_issues(sources: list[tuple[str, str]]) -> list[LowLevelIssue]:
                             "and selector, and never hold an approval you don't "
                             "consume in the same call"))
 
+            # 2c. Payable multicall value reuse (13.7): a payable function that
+            #     delegatecalls address(this) inside a loop. msg.value is a
+            #     tx-level constant, so every iteration sees the full deposit and
+            #     any per-call value accounting double-counts one deposit N times.
+            if _PAYABLE_RE.search(f.sig):
+                for dm in _DELEGATECALL_RE.finditer(f.body):
+                    if _receiver(f.body, dm.start()) != "this":
+                        continue  # must delegatecall *self* (the multicall shape)
+                    if not _LOOP_RE.search(f.body[:dm.start()]):
+                        continue  # the delegatecall must sit inside a loop
+                    ln = _line_of(text, f.start) + f.body.count("\n", 0, dm.start())
+                    issues.append(LowLevelIssue(
+                        "payable-multicall-value-reuse", path, ln,
+                        "address(this).delegatecall(...)",
+                        f"payable {f.name} delegatecalls address(this) inside a loop "
+                        "(multicall/batch shape); msg.value is a transaction-level "
+                        "constant that does not decrease across iterations, so every "
+                        "sub-call observes the full deposit and any per-call "
+                        "msg.value accounting credits one deposit N times (and a "
+                        "signed permit/action can be replayed within the batch). "
+                        "Make multicall non-payable, or track a running "
+                        "consumed-value total against msg.value"))
+                    break  # one finding per function is enough
+
             # 3. Permissionless balance sweep: a sweep/rescue-named external
             #    function that moves the contract's own balance out with no access
             #    control → anyone drains funds left on the router (31.3).
@@ -315,6 +354,7 @@ _META = {
     "arbitrary-call": ("high", "medium", "low-level-call"),
     "router-approval-arbitrary-call": ("high", "medium", "router-safety"),
     "router-permissionless-sweep": ("medium", "medium", "router-safety"),
+    "payable-multicall-value-reuse": ("high", "medium", "payable-multicall"),
 }
 
 
