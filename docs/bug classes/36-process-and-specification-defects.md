@@ -1,16 +1,18 @@
 # 36. Process / Specification Defects
 
-> **Status: UNIMPLEMENTED.** No first-class audit-core bug class backs these defects
-> yet. Every row below is a gap (`❌`) in [`bug-class-taxonomy.md`](bug-class-taxonomy.md).
-> They are not code bugs, so they are unimplemented as *detectors* by nature; each is
-> touched by an existing pipeline *phase* (Phase 0 intake, Phase 2.3 spec
-> reconstruction, the 4.15 spec-conformance review), but none is emitted as an explicit
-> audit-core finding. This file is a catalog-completeness entry added for parity with
-> EEA EthTrust v3, the only one of the three standards that makes the
-> machine-unauditable documentation layer explicit.
+> **Status: WIRED (`process-defect`).** These are not code bugs, so there is no
+> heavy *detector*; each row is *observed* by an existing pipeline phase (Phase 0
+> intake, Phase 2.3 spec reconstruction, the 4.15 spec-conformance review). The
+> `process-defect-scan` pass (Phase 3.1.48) turns those observations into explicit,
+> first-class `process-defect` findings so a missing spec / threat model / NatSpec
+> surfaces in the report instead of staying implicit in a phase gate. This file is a
+> catalog-completeness entry added for parity with EEA EthTrust v3, the only one of
+> the three standards that makes the machine-unauditable documentation layer explicit.
 
 Certification-relevant defect types with no SCWE / OWASP code-bug equivalent.
-Canonical bug class ID (reserved): `process-defect`.
+Canonical bug class ID: `process-defect`. Findings are emitted at
+**low / informational** (certification-style) severity — e.g. "no threat-model
+documentation provided" — so they never pollute critical/high triage.
 
 | # | Defect Type | EthTrust v3 | Touched by (phase, not a finding) |
 |---|---|---|---|
@@ -38,14 +40,19 @@ Canonical bug class ID (reserved): `process-defect`.
 - **36.6 — Missing NatSpec on public interfaces.** Public / external functions and events
   carry no NatSpec, so intent can't be compared to behaviour.
 
-## Detection approach (planned)
+## Detection approach
 
-Wire these as first-class `process-defect` entries so the pipeline emits an explicit
-certification-style finding ("no threat-model documentation provided") rather than
-leaving the fact implicit in a phase gate. Lightweight near-term steps:
+Emitted as first-class `process-defect` findings by `process-defect-scan`
+(`src/audit_core/phases/p3_automated_triage/process_defect_scan.py`, CLI
+`audit-core process-defect-scan`), folded into `static-analysis.json` with
+`detector = process-defect-<row>` (e.g. `process-defect-36.1`):
 
-- Surface the Phase 0 intake documentation-readiness gate's missing-artifact flags
-  (spec / architecture / threat model absent) as findings → 36.1–36.3.
-- Flag public / external functions and events missing NatSpec → 36.6.
-- Cross-link the 4.15 spec-conformance review output as the evidence source for
-  36.4–36.5.
+- **36.1–36.3** — the Phase 0 intake documentation-readiness gate's missing-artifact
+  flags (spec / architecture / threat-model absent) become explicit findings. A
+  `threat model` readiness item was added to the intake gate so 36.3 has a source.
+- **36.4** — each `spec-drift` conformance item from the 4.15 business-logic /
+  spec-conformance review lane (implementation-diverges-from-docs).
+- **36.5** — a dangerous construct (inline assembly / `delegatecall` / block-data
+  randomness / oracle read) used in a function with no `@dev` / `@custom` NatSpec
+  documenting the special code use.
+- **36.6** — public / external functions and events carrying no NatSpec.

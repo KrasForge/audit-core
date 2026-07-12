@@ -3206,6 +3206,41 @@ def _cmd_vyper_scan(args: argparse.Namespace) -> None:
     _fold_scan_into_static_analysis(args, scan_repo(repo), "vyper-scan")
 
 
+def _cmd_process_defect_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.process_defect_scan import scan_repo
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir
+        else repo / DEFAULT_OUTPUT_DIR
+    )
+    # Pull the Phase 0 intake gate (36.1–36.3) and the 4.15 spec-conformance lane
+    # (36.4) from the audit output when they have already run; the source-derived
+    # rows (36.5 / 36.6) are always available from the repo.
+    readiness = None
+    intake_path = output_dir / "p0_scoping" / "intake.json"
+    if intake_path.is_file():
+        try:
+            readiness = json.loads(intake_path.read_text()).get(
+                "documentationReadiness")
+        except (json.JSONDecodeError, OSError):
+            readiness = None
+    blr = None
+    blr_path = output_dir / "p4_manual_review" / "business-logic-review.json"
+    if blr_path.is_file():
+        try:
+            blr = json.loads(blr_path.read_text())
+        except (json.JSONDecodeError, OSError):
+            blr = None
+    _fold_scan_into_static_analysis(
+        args,
+        scan_repo(repo, readiness=readiness, business_logic_review=blr),
+        "process-defect-scan",
+    )
+
+
 def _cmd_scan_all(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.scan_all import (
         fold_into_static_analysis,
@@ -7131,6 +7166,20 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_vy.set_defaults(func=_cmd_vyper_scan)
+
+    # ── 3.1.48 process-defect-scan ───────────────────────────────────
+    p_pd = sub.add_parser(
+        "process-defect-scan",
+        help="Phase 3.1.48 — process/specification defects (class 36: missing "
+             "spec/architecture/threat-model, spec drift, undocumented dangerous "
+             "constructs, missing NatSpec) → static-analysis.json",
+    )
+    p_pd.add_argument("repo", type=Path, help="Path to the target repository")
+    p_pd.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_pd.set_defaults(func=_cmd_process_defect_scan)
 
     # ── 3.4 detector-benchmark ───────────────────────────────────────
     p_db = sub.add_parser(

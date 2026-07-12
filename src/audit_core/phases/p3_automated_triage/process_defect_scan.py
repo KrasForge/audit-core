@@ -1,0 +1,356 @@
+"""Phase 3.1.48 — Process / Specification defects → ``process-defect`` findings.
+
+Taxonomy **class 36 (Process / Specification Defects)** — the certification-relevant
+(EEA EthTrust v3 [Q]/[M]) documentation-layer defects that have no SCWE / OWASP
+code-bug equivalent. The pipeline already *observes* every one of these:
+
+* the **Phase 0** intake documentation-readiness gate records whether a spec /
+  architecture / threat-model artifact exists,
+* **Phase 2.3** spec reconstruction and the **4.15** spec-conformance lane surface
+  implementation-vs-documentation drift,
+* the source-level construct scans surface dangerous constructs.
+
+They were never *emitted* as first-class findings, so a missing spec / threat model
+stayed implicit in a phase gate. This module is the thin wiring that turns those
+observations into explicit ``process-defect`` findings (canonical bug-class ID
+reserved in ``docs/bug classes/bug-class-taxonomy.md``). Everything here is
+deliberately **certification / informational** severity — "no threat-model
+documentation provided" — so it never pollutes critical/high triage.
+
+Rows: 36.1 no business-logic spec, 36.2 no architecture doc, 36.3 no threat model
+(Phase 0 intake gate); 36.4 implementation-diverges-from-docs (4.15 lane); 36.5
+undocumented dangerous-construct use (construct scans); 36.6 missing NatSpec on
+public interfaces (this module).
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+from audit_core.models import (
+    StaticAnalysis,
+    StaticAnalysisFinding,
+    StaticAnalysisRun,
+)
+
+# Canonical taxonomy bug-class ID (reserved in bug-class-taxonomy.md).
+BUG_CLASS = "process-defect"
+
+
+def _finding(
+    row: str,
+    detail: str,
+    *,
+    severity: str = "informational",
+    file: str = "",
+    line: int = 0,
+) -> StaticAnalysisFinding:
+    """Build a ``process-defect`` finding for taxonomy *row* (e.g. ``36.1``).
+
+    The ``detector`` carries the canonical bug-class ID plus the row it evidences
+    (``process-defect-36.1``); the ``[process-defect]`` description tag mirrors the
+    other source-level scans so downstream triage groups the class.
+    """
+    return StaticAnalysisFinding(
+        detector=f"{BUG_CLASS}-{row}",
+        severity=severity,
+        file=file,
+        line=line,
+        description=f"[{BUG_CLASS}] {detail}",
+        confidence="high",
+    )
+
+
+# ── 36.1 / 36.2 / 36.3 — Phase 0 intake documentation-readiness gate ────────
+
+# Map the intake gate's readiness-item names to the class-36 row they evidence
+# and the certification-style message emitted when the item is absent.
+_READINESS_ROWS: dict[str, tuple[str, str]] = {
+    "spec/whitepaper": (
+        "36.1",
+        "no business-logic specification provided — invariants can only be "
+        "validated against the code's own (possibly wrong) logic, not intended "
+        "behaviour",
+    ),
+    "architecture diagram": (
+        "36.2",
+        "no system-architecture documentation provided — roles, trust "
+        "assumptions and component interactions are undocumented",
+    ),
+    "threat model": (
+        "36.3",
+        "no threat-model documentation provided — there is no documented "
+        "adversary model to audit the design against",
+    ),
+}
+
+
+def readiness_findings(readiness: object) -> list[StaticAnalysisFinding]:
+    """Surface the Phase 0 intake gate's missing-artifact flags → 36.1–36.3.
+
+    Accepts a ``DocumentationReadiness`` dataclass or its ``to_dict()`` form; any
+    readiness item that did not pass and maps to a class-36 row is emitted.
+    """
+    items = _readiness_items(readiness)
+    out: list[StaticAnalysisFinding] = []
+    for item in items:
+        name = str(item.get("item", "")).strip()
+        row = _READINESS_ROWS.get(name)
+        if row is None or item.get("passed"):
+            continue
+        out.append(_finding(row[0], row[1]))
+    return out
+
+
+def _readiness_items(readiness: object) -> list[dict]:
+    if readiness is None:
+        return []
+    if isinstance(readiness, dict):
+        raw = readiness.get("items") or []
+    else:
+        raw = getattr(readiness, "items", []) or []
+    items: list[dict] = []
+    for it in raw:
+        if isinstance(it, dict):
+            items.append(it)
+        else:
+            items.append({
+                "item": getattr(it, "item", ""),
+                "passed": getattr(it, "passed", False),
+            })
+    return items
+
+
+# ── 36.4 — implementation diverges from documentation (4.15 lane) ───────────
+
+def conformance_findings(
+    business_logic_review: dict | None,
+) -> list[StaticAnalysisFinding]:
+    """Map the 4.15 spec-conformance lane's drift items → 36.4.
+
+    Each ``spec-drift`` conformance item (``status == "drift"``) is a documented
+    claim the code appears to contradict — an implementation-diverges-from-docs
+    defect, emitted low-severity for the reviewer to resolve.
+    """
+    out: list[StaticAnalysisFinding] = []
+    for item in (business_logic_review or {}).get("items", []) or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("category") != "spec-drift" or item.get("status") != "drift":
+            continue
+        spec = str(item.get("spec", "")).strip()
+        detail = (
+            f'documentation claims "{spec}" but the code appears to diverge — '
+            "resolve the spec-vs-code gap"
+            if spec else
+            "documentation and implementation diverge — resolve the spec-vs-code gap"
+        )
+        out.append(_finding("36.4", detail, severity="low"))
+    return out
+
+
+# ── source parsing (36.5 / 36.6) ────────────────────────────────────────────
+
+_FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
+_EVENT_RE = re.compile(r"\bevent\s+(\w+)\s*\(")
+_VISIBILITY_RE = re.compile(r"\b(public|external)\b")
+
+# NatSpec markers — a ``///`` line or a ``/** … */`` doc block / tag.
+_NATSPEC_TAG_RE = re.compile(r"@notice|@dev|@param|@return|@inheritdoc|@custom")
+
+
+def _line_of(text: str, pos: int) -> int:
+    return text.count("\n", 0, pos) + 1
+
+
+def _header(text: str, start: int) -> str:
+    """The declaration header — from *start* up to the first ``{`` or ``;``."""
+    brace = text.find("{", start)
+    semi = text.find(";", start)
+    ends = [e for e in (brace, semi) if e != -1]
+    end = min(ends) if ends else len(text)
+    return text[start:end]
+
+
+def _natspec_block_above(text: str, decl_start: int) -> str:
+    """The ``///`` / ``/** … */`` NatSpec block directly above *decl_start*, or ``""``.
+
+    Only a NatSpec comment counts: a run of ``///`` lines, or a ``/** … */`` doc
+    block (a plain ``/* … */`` block only when it carries a NatSpec tag). Any
+    non-comment or blank line directly above the declaration breaks the block.
+    """
+    lines = text[:decl_start].rstrip().splitlines()
+    j = len(lines) - 1
+    if j < 0 or lines[j].strip() == "":
+        return ""
+    s = lines[j].strip()
+    if s.startswith("///"):
+        block: list[str] = []
+        while j >= 0 and lines[j].strip().startswith("///"):
+            block.append(lines[j].strip())
+            j -= 1
+        return " ".join(reversed(block))
+    if s.endswith("*/"):
+        block = [s]
+        k = j - 1
+        while k >= 0:
+            bs = lines[k].strip()
+            block.append(bs)
+            if bs.startswith("/**") or bs.startswith("/*"):
+                break
+            k -= 1
+        joined = " ".join(reversed(block))
+        if "/**" in joined or _NATSPEC_TAG_RE.search(joined):
+            return joined
+    return ""
+
+
+def _has_natspec_above(text: str, decl_start: int) -> bool:
+    """True when a NatSpec block sits directly above *decl_start* (36.6)."""
+    return bool(_natspec_block_above(text, decl_start))
+
+
+# ── 36.6 — missing NatSpec on public interfaces ─────────────────────────────
+
+def natspec_findings(
+    sources: list[tuple[str, str]],
+) -> list[StaticAnalysisFinding]:
+    """Flag public / external functions and events carrying no NatSpec → 36.6."""
+    out: list[StaticAnalysisFinding] = []
+    for path, text in sources:
+        for m in _FUNC_RE.finditer(text):
+            header = _header(text, m.start())
+            if not _VISIBILITY_RE.search(header):
+                continue
+            if _has_natspec_above(text, m.start()):
+                continue
+            out.append(_finding(
+                "36.6",
+                f"public/external function `{m.group(1)}` has no NatSpec — intent "
+                "cannot be compared to behaviour; annotate with @notice/@dev",
+                file=path, line=_line_of(text, m.start()),
+            ))
+        for m in _EVENT_RE.finditer(text):
+            if _has_natspec_above(text, m.start()):
+                continue
+            out.append(_finding(
+                "36.6",
+                f"event `{m.group(1)}` has no NatSpec — annotate with @notice/@dev",
+                file=path, line=_line_of(text, m.start()),
+            ))
+    return out
+
+
+# ── 36.5 — undocumented dangerous-construct use ─────────────────────────────
+
+# Dangerous constructs whose use warrants explicit documentation (EthTrust [M]
+# "Document Special Code Use"): assembly, delegatecall, block-data randomness,
+# and oracle price reads.
+_DANGEROUS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("inline assembly", re.compile(r"\bassembly\s*\{")),
+    ("delegatecall", re.compile(r"\.\s*delegatecall\s*\(")),
+    ("block-data randomness",
+     re.compile(r"\bblockhash\s*\(|\bblock\.prevrandao\b|\bblock\.difficulty\b")),
+    ("oracle price read",
+     re.compile(r"\blatestRoundData\b|\blatestAnswer\b")),
+)
+
+
+def _function_spans(text: str) -> list[tuple[int, str, str]]:
+    """Return ``(decl_start, name, body)`` for every function with a body."""
+    spans: list[tuple[int, str, str]] = []
+    for m in _FUNC_RE.finditer(text):
+        brace = text.find("{", m.end())
+        semi = text.find(";", m.end())
+        if brace == -1 or (semi != -1 and semi < brace):
+            continue  # declaration only (interface / abstract) — no body
+        depth, j = 0, brace
+        while j < len(text):
+            if text[j] == "{":
+                depth += 1
+            elif text[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        spans.append((m.start(), m.group(1), text[brace:j + 1]))
+    return spans
+
+
+# The special-code-use documentation a dangerous construct warrants is an
+# implementation note (@dev / @custom), not merely a user-facing @notice.
+_SPECIAL_USE_RE = re.compile(r"@dev|@custom")
+
+
+def _construct_documented(text: str, decl_start: int, body: str) -> bool:
+    """A construct is documented if a @dev/@custom note explains its special use."""
+    doc = _natspec_block_above(text, decl_start) + " " + body
+    return bool(_SPECIAL_USE_RE.search(doc))
+
+
+def construct_findings(
+    sources: list[tuple[str, str]],
+) -> list[StaticAnalysisFinding]:
+    """Flag dangerous constructs used without the documentation they warrant → 36.5."""
+    out: list[StaticAnalysisFinding] = []
+    for path, text in sources:
+        for decl_start, name, body in _function_spans(text):
+            if _construct_documented(text, decl_start, body):
+                continue
+            hit = next(
+                (label for label, rx in _DANGEROUS if rx.search(body)), None
+            )
+            if hit is None:
+                continue
+            out.append(_finding(
+                "36.5",
+                f"function `{name}` uses {hit} with no NatSpec documenting the "
+                "special code use — document why the construct is used and its "
+                "safety argument",
+                severity="low",
+                file=path, line=_line_of(text, decl_start),
+            ))
+    return out
+
+
+# ── aggregation / static-analysis output ────────────────────────────────────
+
+def scan_findings(
+    sources: list[tuple[str, str]],
+) -> list[StaticAnalysisFinding]:
+    """Source-derivable process-defect findings (36.5 + 36.6)."""
+    return natspec_findings(sources) + construct_findings(sources)
+
+
+def scan_repo(
+    repo: Path,
+    *,
+    readiness: object = None,
+    business_logic_review: dict | None = None,
+) -> list[StaticAnalysisFinding]:
+    """All available process-defect findings for *repo*.
+
+    36.5 / 36.6 come from the repo sources; 36.1–36.3 from the Phase 0
+    ``readiness`` gate and 36.4 from the 4.15 ``business_logic_review`` when those
+    artifacts are supplied.
+    """
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+
+    findings = scan_findings(gather_sources(Path(repo)))
+    findings = readiness_findings(readiness) + findings
+    findings += conformance_findings(business_logic_review)
+    return findings
+
+
+def fold_into_static_analysis(
+    existing: dict | None, findings: list[StaticAnalysisFinding],
+) -> dict:
+    data = dict(existing) if existing else StaticAnalysis().to_dict()
+    runs = list(data.get("runs") or [])
+    from dataclasses import asdict
+    runs.append(asdict(StaticAnalysisRun(
+        tool="process-defect-scan", command="audit-core process-defect-scan",
+        pathFilters=[], findings=findings)))
+    data["runs"] = runs
+    return data
