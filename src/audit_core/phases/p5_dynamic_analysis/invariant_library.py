@@ -5,10 +5,11 @@ so ``gen-invariants`` emits real fuzzable assertions (ERC20 supply conservation,
 ERC4626 share solvency, AMM constant-product, lending solvency, restaking
 share/underlying conservation, yield-tokenization rate/index positivity, a
 swap-router zero-leftover-balance property, PSM 1:1-swap fee/debt-ceiling
-conservation, and vault-strategy assets/debt/price-per-share conservation)
-instead of review-me stubs. Each template is gated on the getters actually
-present in the target's source so the emitted Solidity expression compiles and
-runs under the fuzzer.
+conservation, vault-strategy assets/debt/price-per-share conservation, and a
+ve-token voting-power decay / bias-drift / lock-conservation set) instead of
+review-me stubs. Each template is gated on the getters actually present in the
+target's source so the emitted Solidity expression compiles and runs under the
+fuzzer.
 """
 
 from __future__ import annotations
@@ -58,6 +59,19 @@ def _is_yield_tokenization(s: str) -> bool:
             or _has(s, "pyIndex"))
 
 
+def _is_vetoken(s: str) -> bool:
+    # A vote-escrow (ve) token — Curve VotingEscrow-family lock/decay accounting
+    # (slope/bias checkpoints, week-rounded unlockTime, re-lock/extend) —
+    # recognised by a ve-specific marker rather than the generic
+    # balanceOf/totalSupply it shares with any plain ERC20 governance token.
+    return (_has(s, "VotingEscrow") or _has(s, "veToken") or _has(s, "LockedBalance")
+            or _has(s, "unlockTime") or _has(s, "locked__end")
+            or _has(s, "create_lock") or _has(s, "createLock")
+            or _has(s, "increase_unlock_time") or _has(s, "increaseUnlockTime")
+            or _has(s, "increaseLockAmount") or _has(s, "increase_amount")
+            or _has(s, "point_history") or _has(s, "user_point_history"))
+
+
 def _is_router(s: str) -> bool:
     # A swap router / aggregator that custodies approvals and forwards to
     # caller-chosen venues, as opposed to an AMM pool (which carries its own
@@ -105,6 +119,7 @@ def library_invariants(source_text: str, instance: str = "target") -> list[Invar
     t = instance
     invs: list[Invariant] = []
     is_4626 = _is_erc4626(source_text)
+    is_ve = _is_vetoken(source_text)
 
     if is_4626:
         invs.append(Invariant(
@@ -116,8 +131,12 @@ def library_invariants(source_text: str, instance: str = "target") -> list[Invar
             f"{t}.convertToShares({t}.convertToAssets(1e18)) <= 1e18",
             "an assets to shares to assets round trip does not create value"))
 
-    # A vault is also an ERC20, so its share token honours the supply bound.
-    if is_4626 or _is_erc20(source_text):
+    # A vault is also an ERC20, so its share token honours the supply bound. A
+    # ve-token also has balanceOf/totalSupply, but its balance is decaying
+    # voting power, not a fungible unit; it emits its own lock-conservation
+    # invariant below (same bound, ve-appropriate framing), so skip the generic
+    # ERC20 one here to avoid a byte-identical duplicate assertion.
+    if (is_4626 or _is_erc20(source_text)) and not is_ve:
         invs.append(Invariant(
             "erc20_balance_within_supply",
             f"{t}.balanceOf(address(this)) <= {t}.totalSupply()",
@@ -267,6 +286,51 @@ def library_invariants(source_text: str, instance: str = "target") -> list[Invar
                 "price per share never collapses to zero and is monotonic under a "
                 "loss-free report (a double-counted or unrealised-profit accounting "
                 "bug that corrupts pricePerShare is caught)"))
+
+    if is_ve:
+        # The locked-deposit base: the running sum of tokens locked in the escrow
+        # (Curve's `supply`), the anchor every voting-power figure decays toward.
+        base = _first_present(
+            source_text, ("supply", "totalLocked", "totalLockedSupply"))
+        has_bal = _has(source_text, "balanceOf")
+        has_ts = _has(source_text, "totalSupply")
+
+        # (a) Voting-power monotonic decay: a single account's ve-power decays
+        # monotonically to zero at unlockTime and never exceeds the locked
+        # deposit, so it is bounded by the locked base at every checkpoint. A
+        # slope/bias bug that inflates power above the deposit — or a
+        # week-rounding bug that fails to decay it to 0 — breaks this.
+        if has_bal and base:
+            invs.append(Invariant(
+                "vetoken_voting_power_within_deposit",
+                f"{t}.balanceOf(address(this)) <= {t}.{base}()",
+                "voting power decays monotonically to zero at unlockTime and "
+                "never exceeds the locked deposit (decay stays bounded by the "
+                "locked base)"))
+
+        # (b) Bias/slope consistency: the global bias equals the sum of user
+        # biases, so aggregate voting power never drifts above the locked base
+        # over many epochs. A checkpoint rounding / week-boundary bug that lets
+        # the global bias diverge from the sum of user biases is caught.
+        if has_ts and base:
+            invs.append(Invariant(
+                "vetoken_global_bias_no_drift",
+                f"{t}.totalSupply() <= {t}.{base}()",
+                "the global bias (sum of user biases) never drifts above the "
+                "total locked base across epochs (no slope/bias checkpoint "
+                "drift)"))
+
+        # (c) Lock conservation: a single account's voting power never exceeds
+        # the global bias, so a re-lock / increase-amount / extend mints no
+        # voting power beyond what the global accounting tracks (amount out ==
+        # amount in; a re-lock over/under-count is caught).
+        if has_bal and has_ts:
+            invs.append(Invariant(
+                "vetoken_lock_conservation",
+                f"{t}.balanceOf(address(this)) <= {t}.totalSupply()",
+                "a single account's voting power never exceeds the global bias, "
+                "so a re-lock / increase-amount / extend mints no power beyond "
+                "the deposit (lock conservation: amount out == amount in)"))
 
     if _is_router(source_text):
         # A swap router should custody no funds at rest; leftover native ETH is

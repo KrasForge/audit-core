@@ -145,6 +145,25 @@ contract Vault {
 }
 """
 
+# -- ve-token decay / lock math (class 10.7) ---------------------------------
+
+# A Curve VotingEscrow-family lock: a decaying voting-power balance (bias/slope
+# checkpoints), a global totalSupply bias, and the running locked-token `supply`
+# the power decays toward. Recognised by ve-specific markers, not the generic
+# balanceOf/totalSupply it shares with any ERC20 governance token.
+VETOKEN = """
+contract VotingEscrow {
+    struct LockedBalance { int128 amount; uint256 end; }
+    uint256 public supply;
+    mapping(address => LockedBalance) public locked;
+    function balanceOf(address a) public view returns (uint256) { return _bias(a); }
+    function totalSupply() public view returns (uint256) { return _supplyBias(); }
+    function create_lock(uint256 v, uint256 unlockTime) external {}
+    function increase_amount(uint256 v) external {}
+    function increase_unlock_time(uint256 unlockTime) external {}
+}
+"""
+
 
 def test_psm_emits_fee_and_debt_ceiling():
     ids = _ids(PSM)
@@ -188,3 +207,50 @@ def test_psm_and_vault_strategy_expressions_reference_target():
 def test_plain_contract_yields_no_psm_or_strategy():
     ids = _ids(PLAIN)
     assert not any(i.startswith(("psm_", "vaultstrategy_")) for i in ids)
+
+
+def test_vetoken_emits_decay_bias_and_conservation():
+    ids = _ids(VETOKEN)
+    assert "vetoken_voting_power_within_deposit" in ids
+    assert "vetoken_global_bias_no_drift" in ids
+    assert "vetoken_lock_conservation" in ids
+
+
+def test_vetoken_expressions_compile_over_target():
+    by_id = {i.id: i for i in library_invariants(VETOKEN)}
+    # (a) decay: user voting power is bounded by the locked deposit base.
+    assert (by_id["vetoken_voting_power_within_deposit"].expression
+            == "target.balanceOf(address(this)) <= target.supply()")
+    # (b) bias/slope: global bias never drifts above the locked base.
+    assert (by_id["vetoken_global_bias_no_drift"].expression
+            == "target.totalSupply() <= target.supply()")
+    # (c) conservation: a single account's power never exceeds the global bias.
+    assert (by_id["vetoken_lock_conservation"].expression
+            == "target.balanceOf(address(this)) <= target.totalSupply()")
+    for inv in by_id.values():
+        assert "target" in inv.expression
+
+
+def test_vetoken_suppresses_generic_erc20_balance_bound():
+    # A ve-token has balanceOf/totalSupply, but its lock-conservation invariant
+    # already carries that exact bound with ve-appropriate framing, so the
+    # generic ERC20 template must not also emit a byte-identical duplicate.
+    ids = _ids(VETOKEN)
+    assert "erc20_balance_within_supply" not in ids
+    exprs = [i.expression for i in library_invariants(VETOKEN)]
+    assert len(exprs) == len(set(exprs))  # no duplicate assertions
+
+
+def test_vetoken_instance_name_is_configurable():
+    invs = library_invariants(VETOKEN, instance="ve")
+    assert invs
+    for inv in invs:
+        assert inv.expression.startswith("ve.")
+        assert "target" not in inv.expression
+
+
+def test_plain_governance_token_is_not_treated_as_vetoken():
+    # A plain ERC20 governance token (balanceOf/totalSupply, no lock markers)
+    # keeps the generic ERC20 bound and emits no ve template.
+    ids = _ids(ERC20)
+    assert ids == {"erc20_balance_within_supply"}
