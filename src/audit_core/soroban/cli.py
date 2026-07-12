@@ -173,6 +173,24 @@ def _cmd_soroban_kani(args: argparse.Namespace) -> None:
     print(json.dumps(payload, indent=2))
 
 
+def _cmd_soroban_scout(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.soroban.artefacts import SOROBAN_DIR
+    from audit_core.soroban.integrations.scout import run_scout_audit
+
+    program = args.program.resolve()
+    if not program.is_dir():
+        sys.exit(f"error: {program} is not a directory")
+    result = run_scout_audit(program, skip_tools=args.skip_tools)
+
+    output_dir = args.output_dir or (program / _DEFAULT_OUTPUT_DIR)
+    out_path = (output_dir / SOROBAN_DIR / "scout.json").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(result, indent=2))
+    print(json.dumps(result, indent=2))
+
+
 def _cmd_soroban_dynamic(args: argparse.Namespace) -> None:
     import sys
 
@@ -445,6 +463,18 @@ def register(sub: argparse._SubParsersAction) -> None:
         help="Do not invoke cargo-audit",
     )
     p_ca.set_defaults(func=_cmd_soroban_cargo_audit)
+
+    p_scout = sub.add_parser(
+        "soroban-scout",
+        help="Run CoinFabrik Scout static analysis (cargo scout-audit) into scout.json",
+    )
+    p_scout.add_argument("program", type=Path, help="Path to the Soroban contract / workspace")
+    p_scout.add_argument("--skip-tools", action="store_true", help="Do not invoke scout")
+    p_scout.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_scout.set_defaults(func=_cmd_soroban_scout)
 
     p_tm = sub.add_parser(
         "soroban-threat-model",
