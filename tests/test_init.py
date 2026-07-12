@@ -47,6 +47,7 @@ from audit_core.models import (
     SuitePrep,
     SuiteWorkspace,
     TargetProfile,
+    TargetsArtefact,
     ThreatModel,
     Triage,
     TriagedFindings,
@@ -101,6 +102,7 @@ _TEMPLATE_MODEL_MAP: dict[tuple[str, str], type] = {
     ("p10_monitoring", "monitoring.json"): Monitoring,
     ("p0_scoping", "scope-conflicts.json"): ScopeConflicts,
     ("p0_scoping", "scope-signoff.json"): ScopeSignoff,
+    ("p0_scoping", "targets.json"): TargetsArtefact,
 }
 
 # Templates without a backing model (human-populated P4C, schemaless P3 cov)

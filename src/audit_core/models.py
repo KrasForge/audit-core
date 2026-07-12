@@ -85,6 +85,84 @@ class ScopeArtefact:
         return asdict(self)
 
 
+# ── Phase 0M — targets.json (multi-target / monorepo engagement) ───────────
+#
+# A single engagement that spans several contract sets (a monorepo of protocols)
+# or the same protocol deployed across several chains. Each ``EngagementTarget``
+# carries its own scope/commit/chain; ``crossTarget`` folds them into an explicit
+# cross-target / cross-chain view (divergent deployments, shared-dependency
+# drift, bridge assumptions) and ``rollup`` is the engagement-wide summary. (#1303)
+
+
+@dataclass
+class EngagementTarget:
+    """One audit target (contract set / deployment) within an engagement."""
+
+    id: str = ""            # stable slug, unique within the engagement
+    name: str = ""          # human label
+    repository: str = ""
+    commit: str = ""
+    branch: str = ""
+    framework: str = ""
+    inScope: list[str] = field(default_factory=list)
+    chains: list[ChainEntry] = field(default_factory=list)
+    dependencies: list[ScopeDependency] = field(default_factory=list)
+
+
+@dataclass
+class SharedDependencyDrift:
+    """A dependency used by >1 target whose pinned version diverges across them."""
+
+    name: str = ""
+    type: str = ""                                       # npm | cargo | submodule …
+    versions: list[str] = field(default_factory=list)    # distinct versions seen
+    targets: list[str] = field(default_factory=list)     # target ids that use it
+    drift: bool = False                                  # True when >1 distinct version
+
+
+@dataclass
+class DivergentDeployment:
+    """The same chain deployed by >1 target — a cross-chain divergence surface."""
+
+    chain: str = ""
+    chainId: int = 0
+    targets: list[str] = field(default_factory=list)     # target ids on this chain
+    divergentAddresses: bool = False                     # differing addresses across targets
+    note: str = ""
+
+
+@dataclass
+class CrossTargetAnalysis:
+    """Explicit cross-target / cross-chain view over all targets."""
+
+    sharedChains: list[str] = field(default_factory=list)
+    divergentDeployments: list[DivergentDeployment] = field(default_factory=list)
+    sharedDependencyDrift: list[SharedDependencyDrift] = field(default_factory=list)
+    bridgeAssumptions: list[str] = field(default_factory=list)
+    notes: str = ""
+
+
+@dataclass
+class TargetsRollup:
+    """Engagement-wide summary across every target."""
+
+    targetCount: int = 0
+    chainCount: int = 0
+    chains: list[str] = field(default_factory=list)
+    frameworks: list[str] = field(default_factory=list)
+
+
+@dataclass
+class TargetsArtefact:
+    engagement: EngagementMeta = field(default_factory=EngagementMeta)
+    targets: list[EngagementTarget] = field(default_factory=list)
+    crossTarget: CrossTargetAnalysis = field(default_factory=CrossTargetAnalysis)
+    rollup: TargetsRollup = field(default_factory=TargetsRollup)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
 # ── Phase 0B — scope-conflicts.json (semi-automated) ───────────────────────
 
 

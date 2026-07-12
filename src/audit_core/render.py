@@ -300,6 +300,62 @@ def _render_deployment_set(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_targets(d: dict) -> str:
+    parts: list[str] = [_h1("Multi-Target Engagement")]
+    roll = d.get("rollup", {}) or {}
+    parts.append(_kv("Targets", str(roll.get("targetCount", 0))) or "")
+    parts.append(_kv("Chains", str(roll.get("chainCount", 0))) or "")
+    frameworks = roll.get("frameworks", [])
+    if frameworks:
+        parts.append(_kv("Frameworks", ", ".join(frameworks)) or "")
+
+    targets = d.get("targets", [])
+    if targets:
+        parts.append(_h2(f"Targets ({len(targets)})"))
+        parts.append(_table(
+            ["ID", "Name", "Repository", "Commit", "Framework", "Chains"],
+            [[t.get("id", ""), t.get("name", ""),
+              _code(t.get("repository", "")), _code((t.get("commit", "") or "")[:12]),
+              t.get("framework", ""),
+              ", ".join(c.get("name", "") or str(c.get("chainId", 0))
+                        for c in t.get("chains", []))]
+             for t in targets]))
+
+    cross = d.get("crossTarget", {}) or {}
+    shared = cross.get("sharedChains", [])
+    if shared:
+        parts.append(_h2("Shared chains"))
+        parts.append(_list_items(shared))
+
+    divergent = cross.get("divergentDeployments", [])
+    if divergent:
+        parts.append(_h2(f"Divergent deployments ({len(divergent)})"))
+        parts.append(_table(
+            ["Chain", "Chain id", "Targets", "Divergent addresses", "Note"],
+            [[v.get("chain", ""), v.get("chainId", 0),
+              ", ".join(v.get("targets", [])),
+              "Yes" if v.get("divergentAddresses") else "No",
+              v.get("note", "")] for v in divergent]))
+
+    drift = cross.get("sharedDependencyDrift", [])
+    if drift:
+        parts.append(_h2(f"Shared-dependency drift ({len(drift)})"))
+        parts.append(_table(
+            ["Dependency", "Type", "Versions", "Targets", "Drift"],
+            [[x.get("name", ""), x.get("type", ""),
+              ", ".join(x.get("versions", [])),
+              ", ".join(x.get("targets", [])),
+              "Yes" if x.get("drift") else "No"] for x in drift]))
+
+    bridge = cross.get("bridgeAssumptions", [])
+    if bridge:
+        parts.append(_h2("Bridge / cross-chain assumptions"))
+        parts.append(_list_items(bridge))
+
+    parts.append(_notes(cross))
+    return "\n".join(parts)
+
+
 def _render_sbom(d: dict) -> str:
     parts: list[str] = [_h1("SBOM — Dependency Manifest")]
     lockfiles = d.get("lockfiles", [])
@@ -2983,6 +3039,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "target-profile.json": _render_target_profile,
     "effort-estimate.json": _render_effort_estimate,
     "deployment-set.json": _render_deployment_set,
+    "targets.json": _render_targets,
     "sbom.json": _render_sbom,
     "engagement-terms.json": _render_engagement_terms,
     "intake.json": _render_intake,
