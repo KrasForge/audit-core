@@ -184,9 +184,11 @@ the full keyring, loads it via `envFile`.
 | audit-core | `python -m audit_core.mcp_server` | own pipeline; `envFile: .env` |
 | github | `@modelcontextprotocol/server-github@2025.4.8` | scoped `GITHUB_TOKEN` |
 | etherscan | `mcp-etherscan-server@1.1.2` | scoped `ETHERSCAN_API_KEY` — see V2 note below |
+| **selectors** | `sourcify-4byte-mcp@1.0.1` | **added** — decode function/error/event selectors (keyless); the openchain/4byte gap |
 | fetch | `mcp-server-fetch` (uvx) | REST router for the "via mcp-fetch" servers |
 | evm | `@mcpdotdirect/evm-mcp-server@2.0.4` | canonical mcpdotdirect package |
 | **starknet** | `@mcpdotdirect/starknet-mcp-server@1.0.3` | **added** — Cairo/Starknet targets (same vendor as `evm`) |
+| **solana** | `soliris-mcp@0.6.1` | **added** — Solana security (rug/scam signals, holder concentration, bundle analysis); optional `SOLANA_RPC_URL` |
 | duckduckgo | `duckduckgo-mcp-server@0.1.2` | sole web search (keyless) — see search note |
 | sqlite-kb | `mcp-server-sqlite@0.0.2` | `audit-output/knowledge-base.db` |
 | alchemy | `@alchemy/mcp-server@0.3.0` | scoped `ALCHEMY_API_KEY` |
@@ -194,6 +196,7 @@ the full keyring, loads it via `envFile`.
 | defillama | `mcp-defillama@1.0.0` | TVL / yields |
 | gitlab | `mcp-gitlab@1.0.1` | scoped `GITLAB_TOKEN` |
 | safe | `mcp-safe@1.0.0` | multisig/ops |
+| **goplus** | `goplus-mcp@1.0.1` | **added** — GoPlus Security API (token/address/approval risk); free tier, optional `GOPLUS_APP_KEY`/`_SECRET` |
 | coingecko | `@coingecko/coingecko-mcp@6.0.1` | price data |
 | solodit | `@marchev/claudit@0.1.19` | 50k+ audit findings — see Solodit note |
 | stellar | `stellar-mcp@0.0.11` | Soroban targets |
@@ -223,24 +226,27 @@ Machine-specific wiring stays out of the shared repo: Flatpak launchers,
 Copy the committed config and adapt it; the file is gitignored. VS Code reads
 `.vscode/mcp.json`; point it at your override, or merge the entries you need.
 
-### Recommended next — verify before wiring
+### Still not wired — and exactly why (2026-07)
 
-These fill real gaps but had **no maintained npm package** at reconcile time
-(2026-07), so they are recommendations, not wired entries. Confirm a maintained
-server exists, then add it (pinned, scoped) — or reach the API via `fetch`.
+A deeper sweep (npm search API + web + GitHub `package.json`) resolved most of the
+earlier "verify" list. The three that resolved to real, pinnable, data-oriented
+npm packages — `sourcify-4byte-mcp` (selectors), `soliris-mcp` (Solana), and
+`goplus-mcp` — are now **wired** above. The rest remain out, each for a concrete
+reason:
 
-| Capability | Phase | Sourcing note |
+| Capability | Phase | Why it's still not wired |
 |---|---|---|
-| **Etherscan V2 (72+ chains, one key)** | 1.3.1 | The wired `mcp-etherscan-server@1.1.2` (crazyrabbitLTC) is single-key/mainnet-oriented. `dennisonbertram/mcp-etherscan-server` covers 72+ chains on the V2 API but is **GitHub-sourced** (clone/build), not npm. Wire via the local override once built. |
-| **Sourcify** (keyless source verification) | 1.3.1 | No npm MCP found. Reach via `fetch`, or wire if a maintained server appears. Cross-checks Etherscan; fallback target in the chains above. |
-| **Decompiler** (unverified bytecode) | 1.3.4 | `mcp-dedaub` / heimdall-based — no npm package found. Real hole for unverified contracts; verify then wire. |
-| **Known-exploit DB** (`rekt` / `immunefi`) | 1.6 | No npm MCP found. Prime grounding source for recon and RAG (#1647); reach via `fetch` meanwhile. |
-| **Solana** (read-only explorer/RPC) | 1.3 / 4.1 | Solana backend wired zero data. The npm `solana-mcp` is a solo-maintainer **Agent-Kit** wrapper (transaction-capable — over-privileged for a read-only audit source); prefer Solana Foundation's `solana-dev-mcp` (GitHub) or a Chainstack/Helius RPC MCP via the override. |
-| **Official Cyfrin Solodit** | 1.6.1 | Cyfrin opened the Solodit API to agents in 2026, but no official npm MCP exists yet — the wired `@marchev/claudit` remains the pragmatic wrapper. Swap when an official server ships. |
+| **Sourcify** (source verification) | 1.3.1 | Real MCP servers exist (`soyrubio/mcp-sourcify`, `stetsing/sourcify-mcp`) but are **GitHub-only** — declared npm names aren't published, so they can't be version-pinned via `npx`. Reach Sourcify via `fetch` (clean REST API v2), or build one into the local override. (The wired `selectors` server covers 4byte decoding — a *different* capability.) |
+| **Dedaub decompiler** (unverified bytecode) | 1.3.4 | **No MCP exists** — Dedaub ships a Decompiler *API* (subscription for programmatic use) and a free web UI, but no server. Reach the API via `fetch`, or run the open-source `heimdall` decompiler in-tree as a subprocess (per "What NOT to Wrap"). |
+| **Known-exploit DB** (`rekt` / `immunefi`) | 1.6 | **No dedicated MCP** — de.fi's REKT DB (3000+ incidents) is a web database with no server. The wired `goplus` covers live token/address risk; reach REKT-style history via `fetch`. Prime future RAG source (#1647). |
+| **DeFi risk aggregator** (`@alike001/defi-risk-mcp`) | 4.x | Exists on npm but is **0.1.1** and **hard-requires** keys you don't have (`BRAVE_SEARCH_API_KEY`, `INDEX_NETWORK_KEY`) while re-wrapping alchemy/etherscan/tenderly already wired — it would error on startup. Revisit when it matures. |
+| **Etherscan V2 (72+ chains)** | 1.3.1 | `dennisonbertram/mcp-etherscan-server` covers 72+ chains on the V2 API but is **GitHub-sourced**, not npm. The wired `mcp-etherscan-server@1.1.2` works with a V2 key for mainnet; wire the 72-chain one via the local override once built. |
+| **Official Cyfrin Solodit** | 1.6.1 | Cyfrin opened the Solodit API to agents in 2026, but no *official* npm MCP exists — the wired `@marchev/claudit` (community) remains the pragmatic wrapper. Swap when an official server ships. |
 
-> **Not wired on purpose:** MCPs that wrap Slither / Aderyn / Foundry (e.g. the
-> "Solidity Audit" servers). audit-core runs those deterministically in-tree —
-> see [What NOT to Wrap as MCP](#what-not-to-wrap-as-mcp).
+> **Not wired on purpose:** MCPs that wrap Slither / Aderyn / Foundry — e.g. the
+> "Solidity Audit" servers `athena-mcp`, `smartguard-mcp`. They exist on npm, but
+> audit-core runs those analyzers deterministically in-tree — see
+> [What NOT to Wrap as MCP](#what-not-to-wrap-as-mcp).
 
 ---
 
