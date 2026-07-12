@@ -363,6 +363,36 @@ def _check_soroban(output_dir: Path) -> tuple[list[ValidationIssue], int, int]:
     return _check_pack(output_dir, SOROBAN_DIR, ARTEFACTS, templates_root())
 
 
+def _check_cardano(output_dir: Path) -> tuple[list[ValidationIssue], int, int]:
+    from audit_core.cardano.artefacts import ARTEFACTS, CARDANO_DIR, templates_root
+
+    return _check_pack(output_dir, CARDANO_DIR, ARTEFACTS, templates_root())
+
+
+def _check_rust_wasm(output_dir: Path) -> tuple[list[ValidationIssue], int, int]:
+    from audit_core.rust_wasm.artefacts import ARTEFACTS, RUST_WASM_DIR, templates_root
+
+    return _check_pack(output_dir, RUST_WASM_DIR, ARTEFACTS, templates_root())
+
+
+def _check_stylus(output_dir: Path) -> tuple[list[ValidationIssue], int, int]:
+    from audit_core.stylus.artefacts import ARTEFACTS, STYLUS_DIR, templates_root
+
+    return _check_pack(output_dir, STYLUS_DIR, ARTEFACTS, templates_root())
+
+
+def _check_sway(output_dir: Path) -> tuple[list[ValidationIssue], int, int]:
+    from audit_core.sway.artefacts import ARTEFACTS, SWAY_DIR, templates_root
+
+    return _check_pack(output_dir, SWAY_DIR, ARTEFACTS, templates_root())
+
+
+def _check_ton(output_dir: Path) -> tuple[list[ValidationIssue], int, int]:
+    from audit_core.ton.artefacts import ARTEFACTS, TON_DIR, templates_root
+
+    return _check_pack(output_dir, TON_DIR, ARTEFACTS, templates_root())
+
+
 def validate_audit_output(output_dir: Path) -> dict:
     """Validate an audit-output directory.
 
@@ -373,7 +403,8 @@ def validate_audit_output(output_dir: Path) -> dict:
     issues = shape_issues + _check_invariants(output_dir)
     for pack_check in (
         _check_solana, _check_move, _check_cairo, _check_ink, _check_cosmwasm,
-        _check_soroban,
+        _check_soroban, _check_cardano, _check_rust_wasm, _check_stylus,
+        _check_sway, _check_ton,
     ):
         pack_issues, p_present, p_expected = pack_check(output_dir)
         issues += pack_issues

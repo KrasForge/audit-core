@@ -5,8 +5,10 @@ Auto-populates provenance.json by verifying:
  - Commit hash exists and matches HEAD
  - Git submodules are pinned and verified
  - Vendored dependencies have local modifications
- - Build reproducibility (forge build / hardhat compile)
- - Deployed bytecode match (if addresses + Etherscan available)
+ - Build compiles (forge build / hardhat compile) — note: a clean compile is
+   *not* byte-for-byte reproducibility, which we cannot prove here (#1670)
+ - Deployed bytecode retrieval (a true match needs a local reference artifact
+   to diff against, which this build does not have) (#1670)
 """
 
 from __future__ import annotations
@@ -162,36 +164,49 @@ def detect_generated_files(repo: Path) -> list[str]:
 
 def check_build_reproducible(
     repo: Path, framework: str, *, skip_tools: bool = False,
-) -> bool:
-    """Attempt a clean build and report success."""
+) -> tuple[bool, str]:
+    """Attempt a clean build and report whether it *compiles*.
+
+    Returns (reproducible, notes). A successful compile only proves the sources
+    build — it does **not** prove byte-for-byte reproducibility, which requires
+    a pinned toolchain and a reference artifact we do not have here. So
+    ``reproducible`` is never reported True on compile-success alone; absent
+    that evidence we degrade to False with an explanatory note, mirroring the
+    framework's "never claim clean without evidence" pattern. (#1670)
+    """
     if skip_tools:
-        return False
+        return False, "build reproducibility check skipped (skip_tools)"
 
+    compiled = False
     if framework == "foundry" and which("forge"):
-        _log("verifying build with forge build")
+        _log("verifying build compiles with forge build")
         result = run(["forge", "build"], cwd=repo, timeout=120)
-        return result.returncode == 0
-
-    if framework == "hardhat" and which("npx"):
-        _log("verifying build with hardhat compile")
+        compiled = result.returncode == 0
+    elif framework == "hardhat" and which("npx"):
+        _log("verifying build compiles with hardhat compile")
         result = run(["npx", "hardhat", "compile"], cwd=repo, timeout=120)
-        return result.returncode == 0
-
-    if framework == "soroban":
+        compiled = result.returncode == 0
+    elif framework == "soroban":
         ws = _find_soroban_workspace(repo)
         if which("stellar"):
-            _log("verifying build with stellar contract build")
+            _log("verifying build compiles with stellar contract build")
             result = run(["stellar", "contract", "build"], cwd=ws, timeout=300)
-            return result.returncode == 0
-        if which("cargo"):
-            _log("verifying build with cargo build --target wasm32-unknown-unknown")
+            compiled = result.returncode == 0
+        elif which("cargo"):
+            _log("verifying build compiles with cargo build --target wasm32-unknown-unknown")
             result = run(
                 ["cargo", "build", "--target", "wasm32-unknown-unknown", "--release"],
                 cwd=ws, timeout=300,
             )
-            return result.returncode == 0
+            compiled = result.returncode == 0
+        else:
+            return False, "build not verified — no soroban build toolchain found"
+    else:
+        return False, "build not verified — no supported build toolchain found"
 
-    return False
+    if compiled:
+        return False, "build compiles; reproducibility not verified"
+    return False, "build failed to compile"
 
 
 def _find_soroban_workspace(repo: Path) -> Path:
@@ -229,11 +244,15 @@ def verify_deployed_bytecode(
     *,
     skip_tools: bool = False,
 ) -> tuple[bool, str]:
-    """Verify on-chain bytecode matches build artifacts.
+    """Fetch on-chain bytecode and report whether it matches build artifacts.
 
-    Returns (matched, notes).
-    If no addresses are provided this is a source-only audit and
-    we return (False, explanation) so callers can surface it properly.
+    Returns (matched, notes). We can *retrieve* on-chain bytecode, but this
+    build has no local reference artifact to diff it against, so a genuine
+    match cannot be confirmed here. ``matched`` is therefore only ever True
+    when a real comparison was performed; when bytecode is merely retrieved we
+    return (False, note) so callers do not mistake "retrieved" for "matched".
+    If no addresses are provided this is a source-only audit and we likewise
+    return (False, explanation) so callers can surface it properly. (#1670)
     """
     if skip_tools:
         return False, "bytecode verification skipped (skip_tools)"
@@ -262,7 +281,10 @@ def verify_deployed_bytecode(
                 )
                 if result.returncode != 0 or not result.stdout.strip():
                     return False, f"Could not fetch contract info for {label} ({addr})"
-            return True, "Soroban contract(s) verified on-chain"
+            return False, (
+                "on-chain contract info retrieved; no local artifact to compare "
+                "(match not verified)"
+            )
 
         # EVM: use `cast code` if available
         if not which("cast"):
@@ -280,7 +302,10 @@ def verify_deployed_bytecode(
             on_chain = (result.stdout or "").strip()
             if not on_chain or on_chain == "0x":
                 return False, f"No deployed bytecode at {addr} on {chain.get('name', '')}"
-        return True, "On-chain bytecode retrieved for all addresses"
+        return False, (
+            "on-chain bytecode retrieved; no local artifact to compare "
+            "(match not verified)"
+        )
 
     return False, "No chains with addresses found"
 
@@ -351,10 +376,13 @@ def run_provenance_check(
         from audit_core.phases.p0_scoping.scope_recon import detect_framework
         framework = detect_framework(repo)
 
-    prov.buildReproducible = check_build_reproducible(
+    reproducible, build_notes = check_build_reproducible(
         repo, framework, skip_tools=skip_tools,
     )
-    _log(f"build reproducible: {prov.buildReproducible}")
+    prov.buildReproducible = reproducible
+    if build_notes:
+        prov.notes = (prov.notes + "\n" + build_notes).strip()
+    _log(f"build reproducible: {reproducible} ({build_notes})")
 
     # ── deployed bytecode verification ──────────────────────────────────
     matched, bytecode_notes = verify_deployed_bytecode(

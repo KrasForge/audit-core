@@ -14,7 +14,6 @@ from audit_core.models import (
 )
 from audit_core.phases.p7_severity_triage.semi_automated_calibration import (
     _clamp_severity,
-    _collect_sources,
     _extract_code_tokens,
     _finding_funds_at_risk_usd,
     _scope_tvl_usd,
@@ -911,29 +910,6 @@ class TestCLIIntegration:
 MOD = "audit_core.phases.p7_severity_triage.semi_automated_calibration"
 
 
-class TestCollectSourcesSeverity:
-    def test_collects_sol_files(self, tmp_path: Path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "Vault.sol").write_text("// SPDX\ncontract Vault {}")
-        result = _collect_sources(tmp_path)
-        assert "Vault.sol" in result
-        assert "contract Vault" in result
-
-    def test_skips_dependencies(self, tmp_path: Path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "Vault.sol").write_text("contract Vault {}")
-        lib = src / "node_modules"
-        lib.mkdir()
-        (lib / "Dep.sol").write_text("contract Dep {}")
-        result = _collect_sources(tmp_path)
-        assert "Vault" in result
-        assert "Dep" not in result
-
-    def test_returns_empty_when_no_sol(self, tmp_path: Path):
-        result = _collect_sources(tmp_path)
-        assert result == ""
 
 
 class TestGenerateSeverityCalibrationLLM:

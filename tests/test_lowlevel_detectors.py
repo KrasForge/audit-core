@@ -293,3 +293,37 @@ def test_payable_single_delegatecall_quiet():
 
 def test_payable_loop_external_target_quiet():
     assert "payable-multicall-value-reuse" not in _shapes(PAYABLE_LOOP_EXTERNAL)
+
+
+# -- comment / string stripping (#1680) --------------------------------------
+
+# An unchecked low-level call that appears only inside a block comment.
+COMMENT_ONLY = """
+contract C {
+    function pay(address to) external {
+        /* to.call{value: 1 ether}(""); */
+    }
+}
+"""
+
+# The call appears only inside a string literal.
+STRING_ONLY = """
+contract C {
+    function note() external pure returns (string memory) {
+        return "to.call{value: 1 ether}()";
+    }
+}
+"""
+
+
+def test_block_comment_only_quiet():
+    assert _shapes(COMMENT_ONLY) == set()
+
+
+def test_string_literal_only_quiet():
+    assert _shapes(STRING_ONLY) == set()
+
+
+def test_live_unchecked_call_still_flagged():
+    # over-stripping guard: real code is still detected.
+    assert "unchecked-call" in _shapes(UNCHECKED)

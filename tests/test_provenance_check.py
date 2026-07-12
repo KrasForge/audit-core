@@ -294,14 +294,17 @@ def test_detect_generated_no_source(tmp_path: Path) -> None:
 # ── build reproducibility (mocked) ────────────────────────────────────────
 
 
-def test_build_reproducible_foundry(tmp_path: Path) -> None:
+def test_build_reproducible_foundry_compiles_not_reproducible(tmp_path: Path) -> None:
+    # #1670: a clean compile is not proof of reproducibility — degrade to
+    # False with an explanatory note rather than over-claiming True.
     import subprocess
     with patch("audit_core.phases.p0_scoping.provenance_check.which") as w:
         w.return_value = True
         with patch("audit_core.phases.p0_scoping.provenance_check.run") as m:
             m.return_value = subprocess.CompletedProcess([], 0, stdout="ok", stderr="")
-            result = check_build_reproducible(tmp_path, "foundry")
-    assert result is True
+            reproducible, note = check_build_reproducible(tmp_path, "foundry")
+    assert reproducible is False
+    assert "reproducibility not verified" in note
 
 
 def test_build_reproducible_foundry_fail(tmp_path: Path) -> None:
@@ -310,35 +313,40 @@ def test_build_reproducible_foundry_fail(tmp_path: Path) -> None:
         w.return_value = True
         with patch("audit_core.phases.p0_scoping.provenance_check.run") as m:
             m.return_value = subprocess.CompletedProcess([], 1, stdout="", stderr="err")
-            result = check_build_reproducible(tmp_path, "foundry")
-    assert result is False
+            reproducible, note = check_build_reproducible(tmp_path, "foundry")
+    assert reproducible is False
+    assert "failed to compile" in note
 
 
-def test_build_reproducible_hardhat(tmp_path: Path) -> None:
+def test_build_reproducible_hardhat_compiles_not_reproducible(tmp_path: Path) -> None:
     import subprocess
     with patch("audit_core.phases.p0_scoping.provenance_check.which") as w:
         w.return_value = True
         with patch("audit_core.phases.p0_scoping.provenance_check.run") as m:
             m.return_value = subprocess.CompletedProcess([], 0, stdout="ok", stderr="")
-            result = check_build_reproducible(tmp_path, "hardhat")
-    assert result is True
+            reproducible, note = check_build_reproducible(tmp_path, "hardhat")
+    assert reproducible is False
+    assert "reproducibility not verified" in note
 
 
 def test_build_reproducible_skip_tools(tmp_path: Path) -> None:
-    result = check_build_reproducible(tmp_path, "foundry", skip_tools=True)
-    assert result is False
+    reproducible, note = check_build_reproducible(tmp_path, "foundry", skip_tools=True)
+    assert reproducible is False
+    assert "skipped" in note
 
 
 def test_build_reproducible_no_tools(tmp_path: Path) -> None:
     with patch("audit_core.phases.p0_scoping.provenance_check.which") as w:
         w.return_value = False
-        result = check_build_reproducible(tmp_path, "foundry")
-    assert result is False
+        reproducible, note = check_build_reproducible(tmp_path, "foundry")
+    assert reproducible is False
+    assert "not verified" in note
 
 
 def test_build_reproducible_unknown_framework(tmp_path: Path) -> None:
-    result = check_build_reproducible(tmp_path, "unknown")
-    assert result is False
+    reproducible, note = check_build_reproducible(tmp_path, "unknown")
+    assert reproducible is False
+    assert "not verified" in note
 
 
 # ── orchestrator ────────────────────────────────────────────────────────────
@@ -503,7 +511,9 @@ def test_verify_evm_no_rpc(tmp_path: Path) -> None:
     assert "rpcUrl" in notes
 
 
-def test_verify_evm_bytecode_found(tmp_path: Path) -> None:
+def test_verify_evm_bytecode_retrieved_not_matched(tmp_path: Path) -> None:
+    # #1670: retrieving on-chain bytecode is not a *match* — with no local
+    # reference artifact to diff against, matched must stay False with a note.
     import subprocess
     scope = {
         "chains": [{
@@ -518,7 +528,9 @@ def test_verify_evm_bytecode_found(tmp_path: Path) -> None:
                 [], 0, stdout="0x6080604052...\n", stderr="",
             )
             matched, notes = verify_deployed_bytecode(tmp_path, scope, "foundry")
-    assert matched is True
+    assert matched is False
+    assert "retrieved" in notes
+    assert "match not verified" in notes
 
 
 def test_verify_evm_empty_bytecode(tmp_path: Path) -> None:
@@ -561,8 +573,11 @@ def test_verify_soroban_contract_found(tmp_path: Path) -> None:
                 [], 0, stdout="contract info...\n", stderr="",
             )
             matched, notes = verify_deployed_bytecode(tmp_path, scope, "soroban")
-    assert matched is True
-    assert "verified" in notes.lower()
+    # #1670: contract info retrieved, but with no local artifact to compare a
+    # match cannot be confirmed — matched stays False with an explanatory note.
+    assert matched is False
+    assert "retrieved" in notes
+    assert "match not verified" in notes
 
 
 # ── build reproducibility: Soroban ─────────────────────────────────────────
@@ -577,8 +592,9 @@ def test_build_reproducible_soroban_stellar(tmp_path: Path) -> None:
     with patch("audit_core.phases.p0_scoping.provenance_check.which", side_effect=mock_which):
         with patch("audit_core.phases.p0_scoping.provenance_check.run") as m:
             m.return_value = subprocess.CompletedProcess([], 0, stdout="ok", stderr="")
-            result = check_build_reproducible(tmp_path, "soroban")
-    assert result is True
+            reproducible, note = check_build_reproducible(tmp_path, "soroban")
+    assert reproducible is False
+    assert "reproducibility not verified" in note
 
 
 def test_build_reproducible_soroban_cargo_fallback(tmp_path: Path) -> None:
@@ -590,14 +606,16 @@ def test_build_reproducible_soroban_cargo_fallback(tmp_path: Path) -> None:
     with patch("audit_core.phases.p0_scoping.provenance_check.which", side_effect=mock_which):
         with patch("audit_core.phases.p0_scoping.provenance_check.run") as m:
             m.return_value = subprocess.CompletedProcess([], 0, stdout="ok", stderr="")
-            result = check_build_reproducible(tmp_path, "soroban")
-    assert result is True
+            reproducible, note = check_build_reproducible(tmp_path, "soroban")
+    assert reproducible is False
+    assert "reproducibility not verified" in note
 
 
 def test_build_reproducible_soroban_no_tools(tmp_path: Path) -> None:
     with patch("audit_core.phases.p0_scoping.provenance_check.which", return_value=False):
-        result = check_build_reproducible(tmp_path, "soroban")
-    assert result is False
+        reproducible, note = check_build_reproducible(tmp_path, "soroban")
+    assert reproducible is False
+    assert "not verified" in note
 
 
 # ── orchestrator with bytecode verification ────────────────────────────────

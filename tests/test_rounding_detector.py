@@ -59,6 +59,17 @@ def test_comment_division_ignored():
     assert find_rounding_sites("// shares = a / b rounds down\nuint x = 1;") == []
 
 
+def test_block_comment_division_ignored():
+    # #1680: a division inside a multi-line /* */ block is not a live site.
+    src = "/* example:\nuint x = a / b;\n*/\nuint y = 1;"
+    assert find_rounding_sites(src) == []
+
+
+def test_string_division_ignored():
+    # #1680: a "/" inside a string literal is not a division site.
+    assert find_rounding_sites('string s = "a / b";') == []
+
+
 def test_line_numbers_reported():
     src = "contract V {\n    function f() public {\n        uint x = a / b;\n    }\n}"
     site = _one(src)

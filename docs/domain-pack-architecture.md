@@ -25,7 +25,6 @@ The methodology is the reusable part; the detectors and tool knowledge are not.
 | `render` | ✅ registry/dispatch | per-artefact renderers |
 | CLI / MCP surface | ✅ dispatch, `run`, `validate`, `tools` | command/tool registration |
 | `runner` (subprocess, `which`, log) | ✅ fully generic | — |
-| LLM adapter (`llm.py`) | ✅ transport/provider adapter | prompts |
 | Tool registry (`tools`/`doctor`) | ✅ probe + report | the tool list |
 | EVM bytecode / selectors / Keccak / DASP-10 / MEV / rounding / proxies | — | ✅ all of it |
 
@@ -111,7 +110,6 @@ src/
     validate.py                # template-shape engine + pack invariant hook
     render.py                  # renderer registry/dispatch
     runner.py                  # subprocess, which, log, save_raw
-    llm.py                     # provider adapter (prompts live in packs)
     cli.py                     # generic dispatch; builds parser from packs
     mcp_server.py              # generic; registers tools from packs
 

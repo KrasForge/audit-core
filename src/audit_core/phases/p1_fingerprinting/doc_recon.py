@@ -145,69 +145,9 @@ def _detect_spec_drift_sources(repo: Path) -> SpecDriftSources:
     return sds
 
 
-# ── LLM-assisted spec-drift detection ─────────────────────────────────────
-
-_SOURCE_DIRS = ("src", "contracts", "solidity", "protocol")
-
-_SPEC_DRIFT_LLM_SYSTEM = """\
-You are a smart-contract security auditor performing spec-drift analysis.
-
-Given a project's documentation (README, whitepaper, NatSpec comments) and \
-Solidity source code, identify discrepancies where the documentation claims \
-one behavior but the code implements something different.
-
-Return a JSON object:
-{
-  "specDrift": [
-    {
-      "docSource": "README.md | whitepaper.md | NatSpec | ...",
-      "claim": "What the documentation states (quote or paraphrase)",
-      "actual": "What the code actually implements",
-      "severity": "high | medium | low",
-      "location": "filename:functionName or filename:lineNumber"
-    }
-  ]
-}
-
-Severity criteria:
-- **high**: Security-relevant drift — documentation promises a safety \
-property (e.g., "linear vesting", "capped supply", "timelocked admin") \
-but code does not enforce it.  Could mislead auditors or users into \
-trusting non-existent protections.
-- **medium**: Functional drift — documentation describes a feature \
-differently from the implementation (e.g., "fee is 0.3%" vs actual 0.5%), \
-but not a direct security risk.
-- **low**: Cosmetic / stale docs — outdated function names, renamed \
-events, or parameter descriptions that no longer match.
-
-Focus on:
-1. NatSpec @notice/@dev vs actual function behavior
-2. README feature claims vs code reality
-3. Whitepaper mechanism descriptions vs implementation
-4. Documented access controls vs actual modifiers
-5. Stated invariants vs code that can break them
-"""
-
-
-def _find_source_root(repo: Path) -> Path:
-    for d in _SOURCE_DIRS:
-        candidate = repo / d
-        if candidate.is_dir() and any(candidate.rglob("*.sol")):
-            return candidate
-    return repo
-
-
 # ── Soroban / Rust source helpers ──────────────────────────────────────────
 
 _RS_SOURCE_DIRS = ("src", "contracts", "crates", "programs")
-
-
-def _find_rs_source_root(repo: Path) -> Path:
-    for d in _RS_SOURCE_DIRS:
-        candidate = repo / d
-        if candidate.is_dir() and any(candidate.rglob("*.rs")):
-            return candidate
-    return repo
 
 
 def _scan_todo_fixme_hack_rs(repo: Path) -> list[str]:
@@ -236,46 +176,6 @@ def _scan_todo_fixme_hack_rs(repo: Path) -> list[str]:
                     hits.append(f"{rel}:{i}: {line.strip()}")
         break  # only process first found source dir
     return hits
-
-
-def _collect_rs_sources(repo: Path, *, max_chars: int = 120_000) -> str:
-    """Concatenate in-scope Rust source for the LLM prompt."""
-    source_root = _find_rs_source_root(repo)
-    parts: list[str] = []
-    total = 0
-    for rs in sorted(source_root.rglob("*.rs")):
-        if any(p in rs.parts for p in ("target", "test", "tests")):
-            continue
-        try:
-            text = rs.read_text(errors="replace")
-        except OSError:
-            continue
-        header = f"// ── {rs.relative_to(repo)} ──\n"
-        if total + len(header) + len(text) > max_chars:
-            break
-        parts.append(header + text)
-        total += len(header) + len(text)
-    return "\n\n".join(parts)
-
-
-def _collect_sources(repo: Path, *, max_chars: int = 120_000) -> str:
-    """Concatenate in-scope Solidity source for the LLM prompt."""
-    source_root = _find_source_root(repo)
-    parts: list[str] = []
-    total = 0
-    for sol in sorted(source_root.rglob("*.sol")):
-        if any(p in sol.parts for p in ("node_modules", "lib", "forge-std", "openzeppelin")):
-            continue
-        try:
-            text = sol.read_text(errors="replace")
-        except OSError:
-            continue
-        header = f"// ── {sol.relative_to(repo)} ──\n"
-        if total + len(header) + len(text) > max_chars:
-            break
-        parts.append(header + text)
-        total += len(header) + len(text)
-    return "\n\n".join(parts)
 
 
 def _collect_docs(repo: Path, sds: SpecDriftSources, *, max_chars: int = 60_000) -> str:

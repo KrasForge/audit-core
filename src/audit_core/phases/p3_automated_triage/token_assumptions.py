@@ -12,6 +12,7 @@ import re
 from dataclasses import dataclass
 
 from ._solparse import line_of as _line_of
+from ._solparse import strip_noncode
 
 # transferFrom (3 args) or transfer with two args (an ERC20 transfer, not the
 # 1-arg address.transfer ether send).
@@ -20,7 +21,6 @@ _SAFE_RE = re.compile(r"safeTransfer")
 # The return value is consumed (checked or stored) rather than discarded.
 _CONSUMED_RE = re.compile(
     r"\brequire\s*\(|\bassert\s*\(|\breturn\b|\bif\s*\(|\bbool\b|=(?![=])")
-_LINE_COMMENT_RE = re.compile(r"//.*$")
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 _CREDIT_RE = re.compile(r"\+=\s*\w")
 # Raw ERC20 approve (not the SafeERC20 wrappers, which contain no ".approve").
@@ -58,10 +58,6 @@ class TokenIssue:
         }
 
 
-def _strip_comment(line: str) -> str:
-    return _LINE_COMMENT_RE.sub("", line)
-
-
 def _func_bodies(text: str) -> list[tuple[str, str, int]]:
     """(name, body, start_line) for each function via brace matching."""
     out: list[tuple[str, str, int]] = []
@@ -87,9 +83,9 @@ def find_token_issues(sources: list[tuple[str, str]]) -> list[TokenIssue]:
     """Flag unchecked token transfers and fee-on-transfer accounting."""
     issues: list[TokenIssue] = []
     for path, text in sources:
+        text = strip_noncode(text)
         # 1. Unchecked / missing-return transfer (per line).
-        for i, raw in enumerate(text.splitlines(), 1):
-            line = _strip_comment(raw)
+        for i, line in enumerate(text.splitlines(), 1):
             if _SAFE_RE.search(line) or not _TRANSFER_RE.search(line):
                 continue
             if _CONSUMED_RE.search(line):
@@ -102,8 +98,7 @@ def find_token_issues(sources: list[tuple[str, str]]) -> list[TokenIssue]:
 
         # 2. Raw approve (per line): missing-return silent failure, USDT's
         #    non-zero-to-non-zero revert, and the approval front-running race.
-        for i, raw in enumerate(text.splitlines(), 1):
-            line = _strip_comment(raw)
+        for i, line in enumerate(text.splitlines(), 1):
             if (not _APPROVE_RE.search(line) or _SAFE_APPROVE_RE.search(line)
                     or _ZERO_APPROVE_RE.search(line)):
                 continue

@@ -14,8 +14,6 @@ from audit_core.models import (
     Triage,
 )
 from audit_core.phases.p3_automated_triage.triage_workflow import (
-    _collect_sources,
-    _findings_to_prompt,
     _flatten_findings,
     _is_critical_function,
     _is_informational,
@@ -909,64 +907,6 @@ class TestCorrelationGrouping:
         assert [c for c in result.confirmedLeads if c.correlationGroup] == []
 
 
-# ── _collect_sources (triage) ──────────────────────────────────────────────
-
-MOD = "audit_core.phases.p3_automated_triage.triage_workflow"
-
-
-class TestCollectSourcesTriage:
-    def test_collects_sol_files(self, tmp_path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "Token.sol").write_text("contract Token {}")
-        result = _collect_sources(tmp_path)
-        assert "contract Token" in result
-
-    def test_skips_node_modules(self, tmp_path):
-        nm = tmp_path / "node_modules" / "dep"
-        nm.mkdir(parents=True)
-        (nm / "Lib.sol").write_text("library Lib {}")
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "Main.sol").write_text("contract Main {}")
-        result = _collect_sources(tmp_path)
-        assert "Lib" not in result
-        assert "Main" in result
-
-    def test_empty_repo(self, tmp_path):
-        result = _collect_sources(tmp_path)
-        assert result == ""
-
-
-# ── _findings_to_prompt ────────────────────────────────────────────────────
-
-
-class TestFindingsToPrompt:
-    def test_empty(self):
-        entries, text = _findings_to_prompt([], [], [])
-        assert entries == []
-        assert text == ""
-
-    def test_confirmed_indexed(self):
-        c = ConfirmedLead(detector="reentrancy-eth", file="src/V.sol", line=10,
-                          reason="matches risk cluster", category="DASP-1")
-        entries, text = _findings_to_prompt([c], [], [])
-        assert len(entries) == 1
-        assert entries[0]["kind"] == "confirmed"
-        assert entries[0]["idx"] == 0
-        assert "[0]" in text
-        assert "reentrancy-eth" in text
-
-    def test_mixed_indexing(self):
-        c = ConfirmedLead(detector="a", file="x.sol", line=1)
-        s = SuspiciousItem(detector="b", file="y.sol", line=2)
-        d = DismissedItem(detector="c", file="z.sol", line=3, dismissalReason="FP")
-        entries, text = _findings_to_prompt([c], [s], [d])
-        assert len(entries) == 3
-        assert entries[0]["idx"] == 0
-        assert entries[1]["idx"] == 1
-        assert entries[2]["idx"] == 2
-        assert "[0]" in text and "[1]" in text and "[2]" in text
 
 
 
@@ -997,7 +937,7 @@ class TestLlmReasoningField:
 
 class TestDegradationProvenance:
     def _run(self, sa, tmp_path):
-        return run_triage_workflow(sa, {}, {}, {}, repo=None, output_dir=tmp_path)
+        return run_triage_workflow(sa, {}, {}, {}, output_dir=tmp_path)
 
     def test_helper_missing_artifact_is_degraded(self):
         # A missing/`{}` static-analysis.json has no runs → degraded (unknown).

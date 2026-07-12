@@ -22,7 +22,6 @@ and elements that recur across boundaries are promoted to ``topBugClasses``
 from __future__ import annotations
 
 import json
-import re
 from pathlib import Path
 
 from audit_core.models import (
@@ -1598,94 +1597,6 @@ def derive_threat_hypotheses(trees: list[AttackTree]) -> list[Hypothesis]:
     return hypotheses
 
 
-# ── LLM-assisted hypothesis generation ──────────────────────────────────────
-
-_HYPOTHESIS_SYSTEM = """\
-You are a smart-contract security researcher.  Given Solidity source code, a \
-protocol fingerprint, and an actor model, generate structured threat \
-hypotheses.  Each hypothesis describes a concrete attack scenario that an \
-auditor should investigate.
-
-Return a JSON array.  Each element has exactly three string fields:
-  "hypothesis" — a one-sentence description of the attack scenario
-  "riskCluster" — the risk area it belongs to (e.g. "access-control", \
-"oracle-manipulation", "reentrancy", "share-price-integrity", …)
-  "testStrategy" — how to verify: "fuzz", "invariant-test", "symbolic", \
-"manual-review", or "unit-test"
-
-Return between 5 and 30 hypotheses depending on the complexity of the code.  \
-Prioritise high-impact scenarios.  Do NOT include markdown fences.\
-"""
-
-_SOROBAN_HYPOTHESIS_SYSTEM = """\
-You are a Soroban smart-contract security researcher.  Given Rust/Soroban \
-source code, a protocol fingerprint, and an actor model, generate structured \
-threat hypotheses.  Each hypothesis describes a concrete attack scenario that \
-an auditor should investigate on the Stellar/Soroban platform.
-
-Focus on Soroban-specific risks:
-  - Authorization: require_auth, admin checks, Address impersonation
-  - Storage lifecycle: TTL expiry, temporary vs persistent vs instance storage
-  - Cross-contract: invoke, auth context propagation, reentrancy
-  - Resource limits: CPU instructions, memory, ledger I/O, events
-  - WASM upgrades: unauthorized upgrade, storage layout compatibility
-  - Token: balance tracking, supply conservation, decimal handling
-
-Return a JSON array.  Each element has exactly three string fields:
-  "hypothesis" — a one-sentence description of the attack scenario
-  "riskCluster" — the risk area (e.g. "authorization", "storage-lifecycle", \
-"cross-contract", "resource-exhaustion", "token-integrity", …)
-  "testStrategy" — how to verify: "fuzz", "property-test", "symbolic", \
-"manual-review", or "unit-test"
-
-Return between 5 and 30 hypotheses depending on the complexity of the code.  \
-Prioritise high-impact scenarios.  Do NOT include markdown fences.\
-"""
-
-
-def _collect_sources(repo: Path, *, max_chars: int = 120_000) -> str:
-    """Concatenate in-scope Solidity source for the LLM prompt."""
-    source_root = _find_source_root(repo)
-    parts: list[str] = []
-    total = 0
-    for sol in sorted(source_root.rglob("*.sol")):
-        # Skip libraries / dependencies
-        if any(p in sol.parts for p in ("node_modules", "lib", "forge-std", "openzeppelin")):
-            continue
-        try:
-            text = sol.read_text(errors="replace")
-        except OSError:
-            continue
-        header = f"// ── {sol.relative_to(repo)} ──\n"
-        if total + len(header) + len(text) > max_chars:
-            break
-        parts.append(header + text)
-        total += len(header) + len(text)
-    return "\n\n".join(parts)
-
-
-def _collect_soroban_sources(repo: Path, *, max_chars: int = 120_000) -> str:
-    """Concatenate in-scope Rust/Soroban source for the LLM prompt."""
-    rs_root = _find_rs_source_root(repo)
-    parts: list[str] = []
-    total = 0
-    for rs in _collect_rs_source_files(rs_root):
-        try:
-            text = rs.read_text(errors="replace")
-        except OSError:
-            continue
-        # Strip test modules
-        text = re.sub(
-            r"#\[cfg\(test\)\]\s*mod\s+\w+\s*\{.*", "", text, flags=re.DOTALL,
-        )
-        header = f"// ── {rs.relative_to(repo)} ──\n"
-        if total + len(header) + len(text) > max_chars:
-            break
-        parts.append(header + text)
-        total += len(header) + len(text)
-    return "\n\n".join(parts)
-
-
 # ── orchestrator ────────────────────────────────────────────────────────────
 
 def run_threat_tooling(
@@ -1820,8 +1731,6 @@ def run_threat_tooling(
         derived_count = len(fresh)
         _log(f"derived {derived_count} hypotheses from attack trees")
 
-    llm_hypotheses: list[Hypothesis] = []
-
     # Summary
     active_tools = [k for k, v in tool_outputs.items() if v]
     lines = [
@@ -1832,7 +1741,6 @@ def run_threat_tooling(
         f"STRIDE-promoted top bug classes: {len(stride_top_bug_classes)}",
         f"Attack trees generated: {len(attack_trees)}",
         f"Hypotheses derived from attack trees: {derived_count}",
-        f"LLM hypotheses generated: {len(llm_hypotheses)}",
         f"Active tools: {', '.join(active_tools) or '(none)'}",
         "",
     ]

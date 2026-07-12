@@ -42,6 +42,34 @@ def test_apply_sets_final_severity_and_justification():
     assert res["apply"]["appliedCount"] == 1
 
 
+def test_apply_preserves_auditor_justification_but_fills_empty_final_severity():
+    # Auditor hand-wrote a justification but left finalSeverity empty; a proposal
+    # supplies a different justification and a finalSeverity.
+    tf = {"findings": [{"id": "F1", "severity": "high",
+                        "justification": "auditor's own reasoning"}]}
+    res = apply_severity_decisions(tf, [{"findingId": "F1",
+                                         "finalSeverity": "Critical",
+                                         "justification": "agent reasoning"}])
+    f = res["triagedFindings"]["findings"][0]
+    # The auditor's justification is preserved (not overwritten)...
+    assert f["justification"] == "auditor's own reasoning"
+    # ...while the empty finalSeverity gets filled.
+    assert f["finalSeverity"] == "Critical"
+    assert res["apply"]["applied"][0]["setKeys"] == ["finalSeverity"]
+    assert any(s.get("field") == "justification" and "already set" in s["reason"]
+               for s in res["apply"]["skipped"])
+
+
+def test_apply_fills_empty_justification():
+    tf = {"findings": [{"id": "F1", "severity": "high"}]}
+    res = apply_severity_decisions(tf, [{"findingId": "F1",
+                                         "finalSeverity": "Critical",
+                                         "justification": "drains all funds"}])
+    f = res["triagedFindings"]["findings"][0]
+    assert f["justification"] == "drains all funds"
+    assert f["finalSeverity"] == "Critical"
+
+
 def test_apply_never_clobbers_auditor_grade():
     tf = {"findings": [{"id": "F1", "severity": "high", "finalSeverity": "Medium"}]}
     res = apply_severity_decisions(tf, [{"findingId": "F1", "finalSeverity": "Critical"}])

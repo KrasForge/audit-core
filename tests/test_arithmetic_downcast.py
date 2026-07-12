@@ -40,6 +40,16 @@ def test_comment_ignored():
     assert _shapes("// uint128(amount) note\nuint256 x = 1;") == set()
 
 
+def test_block_comment_ignored():
+    # #1680: a multi-line /* */ example must not be flagged.
+    assert _shapes("/* example:\nuint128 x = uint128(amount);\n*/\nuint z = 1;") == set()
+
+
+def test_string_literal_ignored():
+    # #1680: code-like text inside a string is not live code.
+    assert _shapes('string s = "uint128(amount)";') == set()
+
+
 def test_reports_width_in_rationale():
     issue = find_unsafe_downcast([("A.sol", "uint96 x = uint96(v);")])[0]
     assert "uint96" in issue.rationale

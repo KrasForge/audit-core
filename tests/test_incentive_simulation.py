@@ -83,7 +83,9 @@ def test_every_strategy_names_a_class22_row_and_trace(tmp_path):
     for s in r["strategies"]:
         assert s["bugClass"].startswith("22.")
         assert s["trace"] and s["trace"][0]["actor"]
-        assert s["confidence"] == "candidate"
+        # No economic signal was supplied (bare fingerprint), so every surfaced
+        # row rests on the adversarial _DEFAULTS and is marked as such (#1679).
+        assert s["confidence"] == "default-assumption"
 
 
 def test_fold_into_test_results_appends_adversarial_runs(tmp_path):
@@ -154,6 +156,88 @@ def test_artefact_passes_validate(tmp_path):
         and i["severity"] == "error"
     ]
     assert bad == []
+
+
+# -- #1679 honest gating: default-assumption vs evidence-backed candidate ----
+
+
+def test_bare_fingerprint_marks_default_assumption_not_candidate(tmp_path):
+    # No economic signal is supplied and no upstream phase emits one, so the
+    # first-mover-exit row fires only on the adversarial _DEFAULTS. It must NOT be
+    # presented as an evidence-driven finding — it is marked "default-assumption".
+    r = run_incentive_simulation(tmp_path, fingerprint=LENDING_FP)
+    s = next(x for x in r["strategies"] if x["id"] == "first-mover-exit")
+    assert s["confidence"] == "default-assumption"
+    assert s["profitDelta"] > 0            # it still surfaces (delta > 0)...
+    assert s["honestIsDominant"] is False  # ...as a hypothesis to verify
+    # the engine notes flag that some rows rest on default assumptions
+    assert "default-assumption" in r["notes"]
+    assert "rest on default assumptions" in r["notes"]
+
+
+def test_supplied_param_promotes_to_candidate(tmp_path):
+    # The SAME row, once an explicit --params supplies its payoff signal, becomes
+    # a firm evidence-backed candidate rather than a default assumption.
+    r = run_incentive_simulation(
+        tmp_path, fingerprint=LENDING_FP, params={"backingRatio": 0.5})
+    s = next(x for x in r["strategies"] if x["id"] == "first-mover-exit")
+    assert s["confidence"] == "candidate"
+    assert s["parameters"]["backingRatio"] == 0.5
+    assert s["profitDelta"] > 0
+
+
+def test_signal_from_artefact_also_promotes_to_candidate(tmp_path):
+    # Evidence need not come from --params: a numeric signal carried by any
+    # upstream artefact (here invariants.json) is equally evidence-backing.
+    r = run_incentive_simulation(
+        tmp_path, fingerprint=LENDING_FP, invariants={"backingRatio": 0.6})
+    s = next(x for x in r["strategies"] if x["id"] == "first-mover-exit")
+    assert s["confidence"] == "candidate"
+
+
+def test_default_assumption_row_still_folds_and_carries_fidelity(tmp_path):
+    # A default-assumption row is still surfaced (not dropped): it keeps its trace,
+    # fidelity model, and folds into test-results — it is only *marked*, so the
+    # 4.5 lane sees the hypothesis but knows it rests on defaults.
+    r = run_incentive_simulation(tmp_path, fingerprint=LENDING_FP)
+    s = next(x for x in r["strategies"] if x["id"] == "first-mover-exit")
+    assert s["confidence"] == "default-assumption"
+    assert s["fidelityModel"]              # fidelity model still attached
+    folded = fold_into_test_results(None, r)
+    assert any(
+        run["property"] == "22.4" for run in folded["testRuns"]
+        if run["tool"] == "incentive-simulation")
+
+
+def test_actors_json_signal_promotes_first_mover(tmp_path):
+    # actors.json supplies nActors, which is a payoff signal of first-mover-exit,
+    # so the row is evidence-backed even without --params.
+    actors = {"actors": [{"name": n} for n in ("a", "b", "c", "d")]}
+    r = run_incentive_simulation(tmp_path, fingerprint=LENDING_FP, actors=actors)
+    s = next(x for x in r["strategies"] if x["id"] == "first-mover-exit")
+    assert s["confidence"] == "candidate"
+
+
+def test_partial_signal_only_promotes_its_own_row(tmp_path):
+    # Supplying one signal promotes only the row(s) it drives; other activated
+    # rows resting on defaults stay marked default-assumption.
+    r = run_incentive_simulation(
+        tmp_path, fingerprint={"category": "restaking"},
+        params={"yieldCoverage": 0.30})
+    by_id = {s["id"]: s for s in r["strategies"]}
+    assert by_id["tokenomics-solvency"]["confidence"] == "candidate"
+    assert by_id["first-mover-exit"]["confidence"] == "default-assumption"
+    assert by_id["corruption-budget"]["confidence"] == "default-assumption"
+
+
+def test_rational_deviation_is_always_evidence_backed_when_it_fires(tmp_path):
+    # deviationGain defaults to 0 (genuinely gated), so rational-deviation can only
+    # surface once a real signal makes it fire — it is therefore never a
+    # default-assumption row.
+    r = run_incentive_simulation(
+        tmp_path, fingerprint={"category": "amm"}, params={"deviationGain": 0.3})
+    s = next(x for x in r["strategies"] if x["id"] == "rational-deviation")
+    assert s["confidence"] == "candidate"
 
 
 # -- deepened engine: input-sensitivity, multi-agent, multi-step -------------

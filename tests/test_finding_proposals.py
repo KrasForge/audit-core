@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 from audit_core.phases.p4_manual_review.finding_proposals import (
+    _as_int,
     _normalise_proposals,
     apply_finding_proposals,
     prepare_finding_proposal_tasks,
@@ -114,6 +115,36 @@ def test_apply_writes_audit_trail(tmp_path):
     trail = json.loads((tmp_path / "finding-proposals-applied.json").read_text())
     assert trail["addedCount"] == 1
     assert "proposals" in trail  # provenance retained
+
+
+def test_apply_tolerates_non_numeric_line_without_aborting_batch(tmp_path):
+    # A non-numeric agent "line" (e.g. "L42") must not raise and abort the whole
+    # apply — valid proposals still get written; the bad one degrades to line 0.
+    proposals = [
+        {"title": "good-a", "file": "A.sol", "line": 10, "description": "ok"},
+        {"title": "bad-line", "file": "B.sol", "line": "L42",
+         "attackObjective": "unknown", "description": "agent botched the line"},
+        {"title": "good-b", "file": "C.sol", "line": 20, "description": "ok"},
+    ]
+    res = apply_finding_proposals(proposals, output_dir=tmp_path)
+    # No raise, and all three proposals apply.
+    assert res["addedCount"] == 3
+    findings = json.loads((tmp_path / "findings.json").read_text())["findings"]
+    by_title = {f["title"]: f for f in findings}
+    assert by_title["good-a"]["line"] == 10
+    assert by_title["good-b"]["line"] == 20
+    # The bad one degrades gracefully rather than aborting the batch.
+    assert by_title["bad-line"]["line"] == 0
+    assert by_title["bad-line"]["attackObjective"] == 0
+
+
+def test_as_int_coerces_tolerantly():
+    assert _as_int("42") == 42
+    assert _as_int(7) == 7
+    assert _as_int("  9 ") == 9
+    assert _as_int("L42") == 0
+    assert _as_int("unknown") == 0
+    assert _as_int(None) == 0
 
 
 # ── normalisation ─────────────────────────────────────────────────────────

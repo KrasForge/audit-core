@@ -159,12 +159,33 @@ def apply_rootcause_verdicts(
     existing: dict[str, dict] = {}
     if overlay_path.exists():
         try:
-            prior = json.loads(overlay_path.read_text())
+            raw_overlay = overlay_path.read_text()
+        except OSError:
+            # Missing / unreadable file — a normal first run starts fresh.
+            existing = {}
+        else:
+            try:
+                prior = json.loads(raw_overlay)
+            except json.JSONDecodeError:
+                # A corrupt durable overlay must NOT be silently emptied and
+                # overwritten — that would discard every previously recorded
+                # verdict. Preserve it (backed up aside) and degrade without
+                # clobbering the original.
+                backup_path = output_dir / "rootcause-verdicts.corrupt.json"
+                backup_path.write_text(raw_overlay)
+                notes = (
+                    "existing rootcause-verdicts.json is corrupt (not valid "
+                    f"JSON); backed up to {backup_path.name} and refused to "
+                    "overwrite it — recorded no new verdicts. Repair or remove "
+                    "the overlay, then re-run."
+                )
+                _log(notes)
+                return RootCauseVerdictApplyResult(
+                    verdicts=[], skipped=[], appliedCount=0, notes=notes,
+                ).to_dict()
             for v in (prior.get("verdicts") or []):
                 if isinstance(v, dict) and v.get("findingId"):
                     existing[str(v["findingId"])] = v
-        except (OSError, json.JSONDecodeError):
-            existing = {}
 
     verdicts: list[dict] = []
     skipped: list[dict] = []
@@ -196,4 +217,10 @@ def apply_rootcause_verdicts(
     ).to_dict()
     output_dir.mkdir(parents=True, exist_ok=True)
     overlay_path.write_text(json.dumps(overlay, indent=2) + "\n")
+    # Audit trail: persist this run's raw input proposals alongside the applied
+    # result, matching the sibling apply passes (author/findings/severity/report)
+    # so a rejected/invalid verdict's original content stays recoverable.
+    (output_dir / "rootcause-verdicts-applied.json").write_text(
+        json.dumps({**overlay, "proposals": props}, indent=2) + "\n"
+    )
     return overlay

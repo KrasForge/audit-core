@@ -4,6 +4,13 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 
+
+class _Artefact:
+    """Mixin: dataclasses inherit a standard asdict-based to_dict()."""
+
+    def to_dict(self) -> dict:
+        return asdict(self)  # type: ignore[call-overload]
+
 # ── Degradation provenance (cross-phase) ───────────────────────────────────
 # "empty ≠ clean" made a first-class guarantee (#1290). Distinct from the
 # Phase 0.2 *code* Provenance model (commit/submodules/vendored deps): this
@@ -21,7 +28,7 @@ class ToolRun:
 
 
 @dataclass
-class RunProvenance:
+class RunProvenance(_Artefact):
     """Degradation provenance stamped on an artefact.
 
     ``completeness`` is the fraction of attempted+skipped tools that ran and
@@ -34,9 +41,6 @@ class RunProvenance:
     degraded: bool = False
     completeness: float = 1.0
     generatedAt: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 0 — scope.json ───────────────────────────────────────────────────
@@ -99,7 +103,7 @@ class KnownIssueEntry:
 
 
 @dataclass
-class ScopeArtefact:
+class ScopeArtefact(_Artefact):
     engagement: EngagementMeta = field(default_factory=EngagementMeta)
     target: TargetRepo = field(default_factory=TargetRepo)
     inScope: list[str] = field(default_factory=list)
@@ -115,9 +119,6 @@ class ScopeArtefact:
     # Populated by a diff-aware run (--since/--until): records the base/head refs
     # and the changed files that inScope was narrowed to. Empty for a full audit.
     diffScope: dict = field(default_factory=dict)
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 0M — targets.json (multi-target / monorepo engagement) ───────────
@@ -188,14 +189,11 @@ class TargetsRollup:
 
 
 @dataclass
-class TargetsArtefact:
+class TargetsArtefact(_Artefact):
     engagement: EngagementMeta = field(default_factory=EngagementMeta)
     targets: list[EngagementTarget] = field(default_factory=list)
     crossTarget: CrossTargetAnalysis = field(default_factory=CrossTargetAnalysis)
     rollup: TargetsRollup = field(default_factory=TargetsRollup)
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 0B — scope-conflicts.json (semi-automated) ───────────────────────
@@ -222,16 +220,13 @@ class DependencyScopeReconciliation:
 
 
 @dataclass
-class ScopeConflicts:
+class ScopeConflicts(_Artefact):
     outOfScopeReferenced: list[ScopeConflict] = field(default_factory=list)
     dependencyReconciliation: list[DependencyScopeReconciliation] = field(
         default_factory=list,
     )
     boundarySuggestions: list[ScopeConflict] = field(default_factory=list)
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 0C — scope-signoff.json (manual) ─────────────────────────────────
@@ -245,7 +240,7 @@ class OutOfScopeAck:
 
 
 @dataclass
-class ScopeSignoff:
+class ScopeSignoff(_Artefact):
     client: str = ""
     auditor: str = ""
     date: str = ""
@@ -254,9 +249,6 @@ class ScopeSignoff:
     outOfScopeAcknowledgements: list[OutOfScopeAck] = field(default_factory=list)
     assumptions: list[str] = field(default_factory=list)
     signed: bool = False
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 0 — provenance.json ──────────────────────────────────────────────
@@ -277,7 +269,7 @@ class VendoredDep:
 
 
 @dataclass
-class Provenance:
+class Provenance(_Artefact):
     commit: str = ""
     commitVerified: bool = False
     submodules: list[SubmoduleEntry] = field(default_factory=list)
@@ -286,9 +278,6 @@ class Provenance:
     buildReproducible: bool = False
     deployedBytecodeMatch: bool = False
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 0 — target-profile.json ──────────────────────────────────────────
@@ -305,15 +294,12 @@ class SelectionCriteria:
 
 
 @dataclass
-class TargetProfile:
+class TargetProfile(_Artefact):
     protocolType: str = ""
     priorityObjectives: list[str] = field(default_factory=list)
     selection: SelectionCriteria = field(default_factory=SelectionCriteria)
     competitiveEdge: list[str] = field(default_factory=list)
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 0.5 — effort-estimate.json ───────────────────────────────────────
@@ -332,7 +318,7 @@ class EffortSegment:
 
 
 @dataclass
-class EffortEstimate:
+class EffortEstimate(_Artefact):
     nslocTotal: int = 0
     nslocSource: str = ""  # pre-scan | fingerprint
     segments: list[EffortSegment] = field(default_factory=list)
@@ -350,9 +336,6 @@ class EffortEstimate:
     coverageGate: str = "unknown"  # pass | fail | unknown
     levers: list[str] = field(default_factory=list)
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 0.6 — deployment-set.json ────────────────────────────────────────
@@ -411,7 +394,7 @@ class DiscoveredChain:
 
 
 @dataclass
-class DeploymentSet:
+class DeploymentSet(_Artefact):
     chains: list[DeploymentChain] = field(default_factory=list)
     proxyImplementationPairs: list[ProxyImplPair] = field(default_factory=list)
     factories: list[FactoryEntry] = field(default_factory=list)
@@ -427,9 +410,6 @@ class DeploymentSet:
     # (doc 0.6 steps 4–5): beacon implementations, factory-spawned instances,
     # diamond facets. Default empty; populated only by an on-chain probe. (#891)
     enumeratedChildren: list[ContractInstance] = field(default_factory=list)
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 0.7 — sbom.json ──────────────────────────────────────────────────
@@ -470,7 +450,7 @@ class AdvisoryMatch:
 
 
 @dataclass
-class Sbom:
+class Sbom(_Artefact):
     lockfiles: list[str] = field(default_factory=list)
     remappings: list[Remapping] = field(default_factory=list)
     directDependencies: list[DependencyPin] = field(default_factory=list)
@@ -482,9 +462,6 @@ class Sbom:
     unpinned: list[UnpinnedDep] = field(default_factory=list)
     advisoriesMatched: list[AdvisoryMatch] = field(default_factory=list)
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 0.8 — engagement-terms.json ──────────────────────────────────────
@@ -533,7 +510,7 @@ class InfraAccess:
 
 
 @dataclass
-class EngagementTerms:
+class EngagementTerms(_Artefact):
     nda: NdaTerms = field(default_factory=NdaTerms)
     disclosure: DisclosureTerms = field(default_factory=DisclosureTerms)
     safeHarbor: SafeHarborTerms = field(default_factory=SafeHarborTerms)
@@ -545,9 +522,6 @@ class EngagementTerms:
     roeGate: str = "fail"  # pass | fail
     blockingGaps: list[str] = field(default_factory=list)
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 0.9 — intake.json ────────────────────────────────────────────────
@@ -569,15 +543,12 @@ class DocumentationReadiness:
 
 
 @dataclass
-class Intake:
+class Intake(_Artefact):
     questionnaire: dict = field(default_factory=dict)
     documentationReadiness: DocumentationReadiness = field(
         default_factory=DocumentationReadiness,
     )
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── environment.json ────────────────────────────────────────────────────────
@@ -618,7 +589,7 @@ class ChainChecks:
 
 
 @dataclass
-class Environment:
+class Environment(_Artefact):
     framework: str = ""
     compilerVersions: list[str] = field(default_factory=list)
     optimizer: Optimizer = field(default_factory=Optimizer)
@@ -629,9 +600,6 @@ class Environment:
     coverage: Coverage = field(default_factory=Coverage)
     chainChecks: ChainChecks = field(default_factory=ChainChecks)
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── fingerprint.json ────────────────────────────────────────────────────────
@@ -863,7 +831,7 @@ class IntegrationHazard:
 
 
 @dataclass
-class Fingerprint:
+class Fingerprint(_Artefact):
     protocol: str = ""
     category: str = ""
     chains: list[str] = field(default_factory=list)
@@ -910,9 +878,6 @@ class Fingerprint:
     panicCount: int = 0
     unwrapCount: int = 0
 
-    def to_dict(self) -> dict:
-        return asdict(self)
-
 
 # ── actors.json ─────────────────────────────────────────────────────────────
 
@@ -928,7 +893,7 @@ class Actor:
 
 
 @dataclass
-class Actors:
+class Actors(_Artefact):
     actors: list[Actor] = field(default_factory=list)
     trustBoundaries: list[str] = field(default_factory=list)
     authModel: str = ""
@@ -937,9 +902,6 @@ class Actors:
     # functions that mutate state / move value but lack a require_auth call, so
     # the "missing require_auth" trust boundary in Phase 2 can fire. (#1268)
     missingAuthFunctions: list[str] = field(default_factory=list)
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── value-flow.json ─────────────────────────────────────────────────────────
@@ -1107,7 +1069,7 @@ class SignatureSemantics:
 
 
 @dataclass
-class ValueFlow:
+class ValueFlow(_Artefact):
     valueCustody: ValueCustody = field(default_factory=ValueCustody)
     feeExtractionPoints: list[str] = field(default_factory=list)
     accountingModel: str = ""
@@ -1123,9 +1085,6 @@ class ValueFlow:
     approvalExposure: list[ApprovalExposureEntry] = field(default_factory=list)
     permit2Usage: list[Permit2Entry] = field(default_factory=list)
     signatureSemantics: SignatureSemantics = field(default_factory=SignatureSemantics)
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── attack-surface.json ────────────────────────────────────────────────────
@@ -1185,7 +1144,7 @@ class CoverageAnalysis:
 
 
 @dataclass
-class AttackSurface:
+class AttackSurface(_Artefact):
     dependencies: list[Dependency] = field(default_factory=list)
     asyncBoundaries: list[AsyncBoundary] = field(default_factory=list)
     lifecycle: list[LifecycleState] = field(default_factory=list)
@@ -1202,9 +1161,6 @@ class AttackSurface:
     # token transfer/mint/burn calls). Each entry carries a "mechanism" string so
     # the Soroban cross-contract-invoke trust boundary in Phase 2 can fire. (#1268)
     valueFlows: list[dict] = field(default_factory=list)
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── visualizations.json ────────────────────────────────────────────────────
@@ -1251,7 +1207,7 @@ class DecompilationEntry:
 
 
 @dataclass
-class Visualizations:
+class Visualizations(_Artefact):
     callGraphs: list[VisualizationEntry] = field(default_factory=list)
     inheritanceGraphs: list[VisualizationEntry] = field(default_factory=list)
     sequenceDiagrams: list[VisualizationEntry] = field(default_factory=list)
@@ -1261,9 +1217,6 @@ class Visualizations:
     dfgs: list[DfgEntry] = field(default_factory=list)
     decompilations: list[DecompilationEntry] = field(default_factory=list)
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Storage layout diff (Phase 1.7.2 extension) ───────────────────────────
@@ -1286,7 +1239,7 @@ class StorageSlotDiff:
 
 
 @dataclass
-class StorageLayoutDiffReport:
+class StorageLayoutDiffReport(_Artefact):
     baseCommit: str = ""
     headCommit: str = ""
     contractsCompared: list[str] = field(default_factory=list)
@@ -1297,9 +1250,6 @@ class StorageLayoutDiffReport:
     namespaceCollisions: list[str] = field(default_factory=list)
     safe: bool = True
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── ERC compliance matrix (Phase 1 extension) ─────────────────────────────
@@ -1335,7 +1285,7 @@ class ErcConformance:
 
 
 @dataclass
-class ErcComplianceMatrix:
+class ErcComplianceMatrix(_Artefact):
     detectedStandards: list[str] = field(default_factory=list)
     checks: list[ErcComplianceCheck] = field(default_factory=list)
     ercConformance: list[ErcConformance] = field(default_factory=list)
@@ -1343,9 +1293,6 @@ class ErcComplianceMatrix:
     failCount: int = 0
     warningCount: int = 0
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── graph-analysis.json ────────────────────────────────────────────────────
@@ -1807,7 +1754,7 @@ class TraitAnalysis:
 
 
 @dataclass
-class GraphAnalysis:
+class GraphAnalysis(_Artefact):
     callGraph: CallGraphFacts = field(default_factory=CallGraphFacts)
     inheritanceGraph: InheritanceGraphFacts = field(
         default_factory=InheritanceGraphFacts
@@ -1829,9 +1776,6 @@ class GraphAnalysis:
     externalCallCycles: list[ExternalCallCycle] = field(default_factory=list)
     deadCodeHotspots: list[DeadCodeHotspot] = field(default_factory=list)
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── threat-model.json ──────────────────────────────────────────────────────
@@ -2006,19 +1950,16 @@ class AdversaryHypothesis:
 
 
 @dataclass
-class AdversaryHypotheses:
+class AdversaryHypotheses(_Artefact):
     status: str = "planned"              # planned | run
     lensesEvaluated: int = 0
     topK: int = 0
     hypotheses: list[AdversaryHypothesis] = field(default_factory=list)
     notes: str = ""
 
-    def to_dict(self) -> dict:
-        return asdict(self)
-
 
 @dataclass
-class ThreatModel:
+class ThreatModel(_Artefact):
     protocol: str = ""
     date: str = ""
     auditor: str = ""
@@ -2035,9 +1976,6 @@ class ThreatModel:
     attackTrees: list[AttackTree] = field(default_factory=list)
     externalStateDependencies: list[ExternalStateDependency] = field(default_factory=list)
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── invariants.json ────────────────────────────────────────────────────────
@@ -2065,14 +2003,11 @@ class InvariantEntry:
 
 
 @dataclass
-class Invariants:
+class Invariants(_Artefact):
     accounting: list[InvariantEntry] = field(default_factory=list)
     authorization: list[InvariantEntry] = field(default_factory=list)
     lifecycle: list[InvariantEntry] = field(default_factory=list)
     economic: list[InvariantEntry] = field(default_factory=list)
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── static-analysis.json ──────────────────────────────────────────────────
@@ -2163,7 +2098,7 @@ class SorobanAuthScope:
 
 
 @dataclass
-class StaticAnalysis:
+class StaticAnalysis(_Artefact):
     runs: list[StaticAnalysisRun] = field(default_factory=list)
     customRuleSets: list[str] = field(default_factory=list)
     reentrancyLockScope: ReentrancyLockScope = field(
@@ -2179,9 +2114,6 @@ class StaticAnalysis:
     # target, instead of reading "no runs" as "no leads". Default False =
     # backward-compatible. (#1279)
     degraded: bool = False
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── recon.json ─────────────────────────────────────────────────────────────
@@ -2232,7 +2164,7 @@ class GitHistory:
 
 
 @dataclass
-class Recon:
+class Recon(_Artefact):
     previousAudits: list[PreviousAudit] = field(default_factory=list)
     relatedExploits: list[RelatedExploit] = field(default_factory=list)
     specDriftSources: SpecDriftSources = field(default_factory=SpecDriftSources)
@@ -2240,9 +2172,6 @@ class Recon:
     gitHistory: GitHistory = field(default_factory=GitHistory)
     activeBountyProgram: bool = False
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 1.9 — zk-provenance.json (ZK verifier-key / ceremony provenance) ──
@@ -2256,7 +2185,7 @@ class Recon:
 
 
 @dataclass
-class ZkProvenance:
+class ZkProvenance(_Artefact):
     circuitHash: str = "unknown"
     regeneratedVkHash: str = "unknown"
     deployedVkHash: str = "unknown"
@@ -2264,9 +2193,6 @@ class ZkProvenance:
     ceremonyVerified: bool | str = "unknown"
     degraded: bool = True
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── triage.json ───────────────────────────────────────────────────────────
@@ -2315,7 +2241,7 @@ class ExtraReviewTarget:
 
 
 @dataclass
-class Triage:
+class Triage(_Artefact):
     confirmedLeads: list[ConfirmedLead] = field(default_factory=list)
     suspicious: list[SuspiciousItem] = field(default_factory=list)
     dismissed: list[DismissedItem] = field(default_factory=list)
@@ -2325,9 +2251,6 @@ class Triage:
     # not run and produced zero findings, so p4 reads the empty lead set as
     # "unknown / not analysed" rather than "no leads". Default False. (#1279)
     degraded: bool = False
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Known-exploit pattern matcher (Phase 3.2 extension) ──────────────────
@@ -2350,14 +2273,11 @@ class KnownExploitMatch:
 
 
 @dataclass
-class KnownExploitReport:
+class KnownExploitReport(_Artefact):
     matches: list[KnownExploitMatch] = field(default_factory=list)
     patternsChecked: int = 0
     highConfidenceCount: int = 0
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 4.8 — Async-Composition Review Lane ────────────────────────────
@@ -2380,13 +2300,10 @@ class AsyncReviewItem:
 
 
 @dataclass
-class AsyncCompositionReview:
+class AsyncCompositionReview(_Artefact):
     items: list[AsyncReviewItem] = field(default_factory=list)
     boundaryCount: int = 0
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 4.6 — Lifecycle-State Review ───────────────────────────────────
@@ -2406,13 +2323,10 @@ class LifecycleReviewItem:
 
 
 @dataclass
-class LifecycleReview:
+class LifecycleReview(_Artefact):
     items: list[LifecycleReviewItem] = field(default_factory=list)
     stateCount: int = 0
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 4.15 — Business-Logic / Spec-Conformance Review ────────────────
@@ -2430,15 +2344,12 @@ class SpecConformanceItem:
 
 
 @dataclass
-class BusinessLogicReview:
+class BusinessLogicReview(_Artefact):
     items: list[SpecConformanceItem] = field(default_factory=list)
     invariantCount: int = 0
     driftCount: int = 0
     flowCount: int = 0
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 5A — Automated Test Prep ───────────────────────────────────────
@@ -2478,15 +2389,12 @@ class DifferentialScaffold:
 
 
 @dataclass
-class SuitePrep:
+class SuitePrep(_Artefact):
     existingSuiteResults: ExistingSuiteResults = field(
         default_factory=ExistingSuiteResults
     )
     discoveredInvariants: list[DiscoveredInvariant] = field(default_factory=list)
     differentialScaffolds: list[DifferentialScaffold] = field(default_factory=list)
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 5B — Semi-Automated Testing ────────────────────────────────────
@@ -2527,16 +2435,13 @@ class TriagedInvariant:
 
 
 @dataclass
-class SuiteWorkspace:
+class SuiteWorkspace(_Artefact):
     handlerScaffolds: list[HandlerScaffold] = field(default_factory=list)
     fuzzCampaigns: list[FuzzCampaign] = field(default_factory=list)
     adversarialMocks: list[AdversarialMock] = field(default_factory=list)
     triagedInvariants: list[TriagedInvariant] = field(default_factory=list)
     invariantHarnesses: list[str] = field(default_factory=list)
     aggregatedResults: dict = field(default_factory=dict)
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 5 — Dynamic Analysis Results (test-results.json) ──────────────
@@ -2578,7 +2483,7 @@ class ProvenProperty:
 
 
 @dataclass
-class DynamicAnalysisResults:
+class DynamicAnalysisResults(_Artefact):
     testRuns: list[SuiteRun] = field(default_factory=list)
     violations: list[Violation] = field(default_factory=list)
     provenProperties: list[ProvenProperty] = field(default_factory=list)
@@ -2596,9 +2501,6 @@ class DynamicAnalysisResults:
     # violations/provenProperties set caused by a skipped runner from a genuinely
     # clean run, so p6/p8 do not read absence as a positive result. (#1279)
     degraded: bool = False
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 5.10 — Mutation Testing ────────────────────────────────────────
@@ -2648,7 +2550,7 @@ class TruncatedFile:
 
 
 @dataclass
-class MutationResults:
+class MutationResults(_Artefact):
     engine: str = ""
     engineAvailable: bool = False
     toolInvoked: bool = False
@@ -2666,9 +2568,6 @@ class MutationResults:
     byFile: list[FileMutationSummary] = field(default_factory=list)
     truncatedFiles: list[TruncatedFile] = field(default_factory=list)
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 5.11 — Dynamic Gas & DoS Testing ───────────────────────────────
@@ -2738,7 +2637,7 @@ class GasRegressionReport:
 
 
 @dataclass
-class GasDosResults:
+class GasDosResults(_Artefact):
     status: str = "planned"          # planned | run
     toolInvoked: bool = False
     filesAnalyzed: int = 0
@@ -2748,9 +2647,6 @@ class GasDosResults:
     gasRegression: GasRegressionReport = field(default_factory=GasRegressionReport)
     harnessScaffoldPath: str = ""
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 5D — Incentive / Agent-Strategy Simulation ─────────────────────
@@ -2798,15 +2694,12 @@ class IncentiveStrategy:
 
 
 @dataclass
-class IncentiveSimResults:
+class IncentiveSimResults(_Artefact):
     status: str = "planned"          # planned | run
     protocolType: str = ""
     templatesEvaluated: int = 0
     strategies: list[IncentiveStrategy] = field(default_factory=list)
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 5.2 — Fork Testing ─────────────────────────────────────────────
@@ -2830,7 +2723,7 @@ class ForkScenario:
 
 
 @dataclass
-class ForkTesting:
+class ForkTesting(_Artefact):
     status: str = "planned"          # planned | run
     rpcRequired: bool = True
     toolInvoked: bool = False
@@ -2839,9 +2732,6 @@ class ForkTesting:
     scenarios: list[ForkScenario] = field(default_factory=list)
     harnessScaffoldPath: str = ""
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Canonical finding identity (spans p4 → p10) ──────────────────────────
@@ -2857,7 +2747,7 @@ class ForkTesting:
 
 
 @dataclass
-class FindingIdentity:
+class FindingIdentity(_Artefact):
     """Canonical, phase-spanning identity for one finding (#1284).
 
     Carries every id-space a finding travels through so a cross-phase consumer
@@ -2874,9 +2764,6 @@ class FindingIdentity:
     def canonicalId(self) -> str:
         """Most-specific assigned id, falling back to earlier id-spaces."""
         return self.assignedId or self.candidateId or self.p4Id
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 def _record_get(record: object, key: str) -> str:
@@ -2991,7 +2878,7 @@ class PrivilegePreScreen:
 
 
 @dataclass
-class ExploitPrep:
+class ExploitPrep(_Artefact):
     candidates: list[ExploitCandidate] = field(default_factory=list)
     privilegePreScreen: PrivilegePreScreen = field(default_factory=PrivilegePreScreen)
     # Notes carried forward when the consumed test-results.json was degraded (test
@@ -2999,9 +2886,6 @@ class ExploitPrep:
     # violation candidates is recorded as "unknown", not "nothing to exploit".
     # Empty by default. (#1279)
     coverageLimitations: list[str] = field(default_factory=list)
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 6B — Semi-Automated Validation ─────────────────────────────────
@@ -3061,7 +2945,7 @@ class TenderlySimulationResult:
 
 
 @dataclass
-class ExploitValidation:
+class ExploitValidation(_Artefact):
     redTeamChecklists: list[RedTeamChecklist] = field(default_factory=list)
     compilationResults: list[CompilationResult] = field(default_factory=list)
     incentiveScreens: list[IncentiveScreen] = field(default_factory=list)
@@ -3069,9 +2953,6 @@ class ExploitValidation:
     tenderlySimulations: list[TenderlySimulationResult] = field(
         default_factory=list
     )
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 6C — Manual Exploit Development ────────────────────────────────
@@ -3126,12 +3007,9 @@ class DiscardedCandidate:
 
 
 @dataclass
-class ValidatedFindings:
+class ValidatedFindings(_Artefact):
     findings: list[ValidatedFinding] = field(default_factory=list)
     discarded: list[DiscardedCandidate] = field(default_factory=list)
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 6.7 — Chained / Multi-step Exploit Construction ────────────────
@@ -3167,12 +3045,9 @@ class ExploitChain:
 
 
 @dataclass
-class ExploitChains:
+class ExploitChains(_Artefact):
     chains: list[ExploitChain] = field(default_factory=list)
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 6.3 — Profitability Ledger (incentive-to-exploit) ──────────────
@@ -3208,7 +3083,7 @@ class LedgerEntry:
 
 
 @dataclass
-class ProfitabilityLedger:
+class ProfitabilityLedger(_Artefact):
     """Container artefact folding every estimator's :class:`LedgerEntry` rows.
 
     ``safetyFactor`` is the (configurable) multiple of attack cost that profit
@@ -3226,9 +3101,6 @@ class ProfitabilityLedger:
     estimatorsRun: list[str] = field(default_factory=list)
     coverageLimitations: list[str] = field(default_factory=list)
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 6.8 — Economic attack-path search ──────────────────────────────
@@ -3253,7 +3125,7 @@ class EconomicAttackStep:
 
 
 @dataclass
-class EconomicAttackPath:
+class EconomicAttackPath(_Artefact):
     """One ranked multi-step economic attack path with its profit ledger.
 
     ``netProfitUsd`` is ``grossProfitUsd`` minus every entry of ``costs``
@@ -3279,12 +3151,9 @@ class EconomicAttackPath:
     limitations: list[str] = field(default_factory=list)
     poc: str = ""
 
-    def to_dict(self) -> dict:
-        return asdict(self)
-
 
 @dataclass
-class EconomicAttackPaths:
+class EconomicAttackPaths(_Artefact):
     """Container artefact ranking every profitable economic attack path found.
 
     ``patternsConsidered`` lists the attack templates the search evaluated (so an
@@ -3302,15 +3171,12 @@ class EconomicAttackPaths:
     coverageLimitations: list[str] = field(default_factory=list)
     notes: str = ""
 
-    def to_dict(self) -> dict:
-        return asdict(self)
-
 
 # ── Phase 6C — Author-field proposals (MCP prepare/apply, posture B) ──────
 
 
 @dataclass
-class AuthorFieldTask:
+class AuthorFieldTask(_Artefact):
     """One 6C author-field drafting task handed to an MCP client's model.
 
     ``targetFields`` are the empty ``ValidatedFinding`` author fields the agent
@@ -3327,12 +3193,9 @@ class AuthorFieldTask:
     context: dict = field(default_factory=dict)
     instructions: str = ""
 
-    def to_dict(self) -> dict:
-        return asdict(self)
-
 
 @dataclass
-class AuthorFieldTasks:
+class AuthorFieldTasks(_Artefact):
     """Container of 6C author-field tasks — the *prepare* half of the posture-B
     MCP handshake. The framework emits this deterministically (no LLM call); the
     connected agent reasons over each task and returns proposals that the *apply*
@@ -3344,12 +3207,9 @@ class AuthorFieldTasks:
     schemaHint: dict = field(default_factory=dict)
     notes: str = ""
 
-    def to_dict(self) -> dict:
-        return asdict(self)
-
 
 @dataclass
-class AuthorFieldApplyResult:
+class AuthorFieldApplyResult(_Artefact):
     """Audit record of the *apply* half: which agent-proposed author fields were
     merged into ``validated-findings.json`` (fill-empty-only, never clobbering a
     confirmed value). ``applied`` lists ``{findingId, filledFields}``; ``skipped``
@@ -3362,15 +3222,12 @@ class AuthorFieldApplyResult:
     appliedCount: int = 0
     notes: str = ""
 
-    def to_dict(self) -> dict:
-        return asdict(self)
-
 
 # ── Phase 7C — Severity-decision proposals (MCP prepare/apply, posture B) ──
 
 
 @dataclass
-class SeverityDecisionTask:
+class SeverityDecisionTask(_Artefact):
     """One severity-decision task: the 7A/7B signals for a finding an agent uses
     to propose a ``finalSeverity`` + written ``justification``."""
 
@@ -3380,37 +3237,28 @@ class SeverityDecisionTask:
     context: dict = field(default_factory=dict)
     instructions: str = ""
 
-    def to_dict(self) -> dict:
-        return asdict(self)
-
 
 @dataclass
-class SeverityDecisionTasks:
+class SeverityDecisionTasks(_Artefact):
     tasks: list[SeverityDecisionTask] = field(default_factory=list)
     taskCount: int = 0
     schemaHint: dict = field(default_factory=dict)
     notes: str = ""
 
-    def to_dict(self) -> dict:
-        return asdict(self)
-
 
 @dataclass
-class SeverityDecisionApplyResult:
+class SeverityDecisionApplyResult(_Artefact):
     applied: list = field(default_factory=list)
     skipped: list = field(default_factory=list)
     appliedCount: int = 0
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 8C — Report-writeup proposals (MCP prepare/apply, posture B) ─────
 
 
 @dataclass
-class ReportWriteupTask:
+class ReportWriteupTask(_Artefact):
     """One report-writeup task: the structured finding data an agent drafts the
     report prose (title/impact/description/attackScenario/recommendation) from.
     ``kind`` is ``finding`` or ``summary`` (the executive summary / overview)."""
@@ -3421,37 +3269,28 @@ class ReportWriteupTask:
     context: dict = field(default_factory=dict)
     instructions: str = ""
 
-    def to_dict(self) -> dict:
-        return asdict(self)
-
 
 @dataclass
-class ReportWriteupTasks:
+class ReportWriteupTasks(_Artefact):
     tasks: list[ReportWriteupTask] = field(default_factory=list)
     taskCount: int = 0
     schemaHint: dict = field(default_factory=dict)
     notes: str = ""
 
-    def to_dict(self) -> dict:
-        return asdict(self)
-
 
 @dataclass
-class ReportWriteupApplyResult:
+class ReportWriteupApplyResult(_Artefact):
     applied: list = field(default_factory=list)
     skipped: list = field(default_factory=list)
     appliedCount: int = 0
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 9 — Root-cause fix-verdict proposals (MCP prepare/apply, posture B) ─
 
 
 @dataclass
-class RootCauseVerdictTask:
+class RootCauseVerdictTask(_Artefact):
     """One fix-review task: the fix diff + the finding's root cause + the PoC
     re-run result, for an agent to judge whether the fix addresses the root
     cause or only the symptom."""
@@ -3462,30 +3301,21 @@ class RootCauseVerdictTask:
     context: dict = field(default_factory=dict)
     instructions: str = ""
 
-    def to_dict(self) -> dict:
-        return asdict(self)
-
 
 @dataclass
-class RootCauseVerdictTasks:
+class RootCauseVerdictTasks(_Artefact):
     tasks: list[RootCauseVerdictTask] = field(default_factory=list)
     taskCount: int = 0
     schemaHint: dict = field(default_factory=dict)
     notes: str = ""
 
-    def to_dict(self) -> dict:
-        return asdict(self)
-
 
 @dataclass
-class RootCauseVerdictApplyResult:
+class RootCauseVerdictApplyResult(_Artefact):
     verdicts: list = field(default_factory=list)
     skipped: list = field(default_factory=list)
     appliedCount: int = 0
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 7A — Automated Severity Prep ───────────────────────────────────
@@ -3578,11 +3408,8 @@ class SeverityPrepFinding:
 
 
 @dataclass
-class SeverityPrep:
+class SeverityPrep(_Artefact):
     findings: list[SeverityPrepFinding] = field(default_factory=list)
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 7B — Semi-Automated Calibration ────────────────────────────────
@@ -3647,11 +3474,8 @@ class SeverityCalibrationFinding:
 
 
 @dataclass
-class SeverityCalibration:
+class SeverityCalibration(_Artefact):
     findings: list[SeverityCalibrationFinding] = field(default_factory=list)
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 7C — Manual Severity Judgment ──────────────────────────────────
@@ -3700,11 +3524,8 @@ class TriagedFinding:
 
 
 @dataclass
-class TriagedFindings:
+class TriagedFindings(_Artefact):
     findings: list[TriagedFinding] = field(default_factory=list)
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 8A — Automated Report Prep ─────────────────────────────────────
@@ -3766,15 +3587,12 @@ class PreFilledFinding:
 
 
 @dataclass
-class ReportPrep:
+class ReportPrep(_Artefact):
     meta: ReportMeta = field(default_factory=ReportMeta)
     findingIds: list[FindingIdMapping] = field(default_factory=list)
     preFilled: list[PreFilledFinding] = field(default_factory=list)
     platformTemplate: str = ""
     submissionPreSort: list[str] = field(default_factory=list)
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 8B — Semi-Automated Report Validation ─────────────────────────
@@ -3817,15 +3635,12 @@ class DisputePrep:
 
 
 @dataclass
-class ReportValidation:
+class ReportValidation(_Artefact):
     hardeningFlags: list[HardeningFlag] = field(default_factory=list)
     completenessChecks: list[CompletenessCheck] = field(default_factory=list)
     packagingWarnings: list[PackagingWarning] = field(default_factory=list)
     platformCompliance: list[PlatformComplianceCheck] = field(default_factory=list)
     disputePrep: list[DisputePrep] = field(default_factory=list)
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 8C — Manual Report Writing ────────────────────────────────────
@@ -3879,7 +3694,7 @@ class TraceLink:
 
 
 @dataclass
-class Report:
+class Report(_Artefact):
     meta: ReportMeta = field(default_factory=ReportMeta)
     executiveSummary: str = ""
     systemOverview: str = ""
@@ -3900,9 +3715,6 @@ class Report:
     # across the pipeline. Feeds the auto "Coverage & Limitations" section so an
     # empty/partial run reads as "unknown", not "clean". Default = full run. (#1290)
     provenance: RunProvenance = field(default_factory=RunProvenance)
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 4A — Automated Review Prep ─────────────────────────────────────
@@ -3951,7 +3763,7 @@ class GasPattern:
 
 
 @dataclass
-class ReviewPrep:
+class ReviewPrep(_Artefact):
     transferSites: list[TransferSite] = field(default_factory=list)
     authSurface: list[AuthEntry] = field(default_factory=list)
     cveScan: list[CveFinding] = field(default_factory=list)
@@ -3959,9 +3771,6 @@ class ReviewPrep:
     gasPatterns: list[GasPattern] = field(default_factory=list)
     synthesisLeads: list[dict] = field(default_factory=list)
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 4B — Semi-Automated Review ─────────────────────────────────────
@@ -4082,7 +3891,7 @@ class CallbackAccountingHazard:
 
 
 @dataclass
-class CrossContractAccountingReport:
+class CrossContractAccountingReport(_Artefact):
     flows: list[CrossContractAccountingFlow] = field(default_factory=list)
     invariantLinks: list[CrossContractInvariantLink] = field(default_factory=list)
     callbackHazards: list[CallbackAccountingHazard] = field(default_factory=list)
@@ -4093,12 +3902,9 @@ class CrossContractAccountingReport:
     suspiciousFlows: int = 0
     notes: str = ""
 
-    def to_dict(self) -> dict:
-        return asdict(self)
-
 
 @dataclass
-class ReviewWorkspace:
+class ReviewWorkspace(_Artefact):
     accountingEquations: list[AccountingEquation] = field(default_factory=list)
     diffTargets: list[DiffTarget] = field(default_factory=list)
     mevSurfaces: list[MevSurface] = field(default_factory=list)
@@ -4111,15 +3917,12 @@ class ReviewWorkspace:
     )
     notes: str = ""
 
-    def to_dict(self) -> dict:
-        return asdict(self)
-
 
 # ── Phase 4C — Finding proposals (MCP prepare/apply, posture B) ───────────
 
 
 @dataclass
-class FindingProposalTask:
+class FindingProposalTask(_Artefact):
     """One review lead handed to a connected agent to investigate and either
     propose a finding for or clear.
 
@@ -4137,12 +3940,9 @@ class FindingProposalTask:
     context: dict = field(default_factory=dict)
     instructions: str = ""
 
-    def to_dict(self) -> dict:
-        return asdict(self)
-
 
 @dataclass
-class FindingProposalTasks:
+class FindingProposalTasks(_Artefact):
     """Container of finding-proposal tasks — the *prepare* half of the posture-B
     handshake for Phase 4. The framework emits this deterministically (no LLM
     call); the connected agent reads the source for each task and returns
@@ -4155,12 +3955,9 @@ class FindingProposalTasks:
     schemaHint: dict = field(default_factory=dict)
     notes: str = ""
 
-    def to_dict(self) -> dict:
-        return asdict(self)
-
 
 @dataclass
-class FindingProposalApplyResult:
+class FindingProposalApplyResult(_Artefact):
     """Audit record of the *apply* half: which agent-proposed findings / sites
     were written (as ``status="proposed"``) and which were skipped because a
     human had already confirmed a finding at that site — so proposed ≠ confirmed
@@ -4172,9 +3969,6 @@ class FindingProposalApplyResult:
     skipped: list = field(default_factory=list)
     addedCount: int = 0
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 4C — Manual Findings Collection ────────────────────────────────
@@ -4199,12 +3993,9 @@ class Finding:
 
 
 @dataclass
-class ManualFindings:
+class ManualFindings(_Artefact):
     findings: list[Finding] = field(default_factory=list)
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 @dataclass
@@ -4219,11 +4010,8 @@ class SuspiciousSite:
 
 
 @dataclass
-class SuspiciousSites:
+class SuspiciousSites(_Artefact):
     sites: list[SuspiciousSite] = field(default_factory=list)
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 @dataclass
@@ -4237,11 +4025,8 @@ class ReviewExploitCandidate:
 
 
 @dataclass
-class ReviewExploitCandidates:
+class ReviewExploitCandidates(_Artefact):
     candidates: list[ReviewExploitCandidate] = field(default_factory=list)
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 @dataclass
@@ -4253,11 +4038,8 @@ class UntestedInvariant:
 
 
 @dataclass
-class UntestedInvariants:
+class UntestedInvariants(_Artefact):
     invariants: list[UntestedInvariant] = field(default_factory=list)
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 8.6 — Disclosure & Embargo ─────────────────────────────────────
@@ -4283,7 +4065,7 @@ class FindingEmbargo:
 
 
 @dataclass
-class DisclosurePlan:
+class DisclosurePlan(_Artefact):
     policy: str = "coordinated"      # coordinated | immediate | embargoed
     reportDate: str = ""
     parties: list[str] = field(default_factory=list)
@@ -4301,9 +4083,6 @@ class DisclosurePlan:
     disclosureMode: str = ""         # private-first | contest
     safeHarborTemplate: str = ""     # boilerplate cited on private-live findings
     escalation: list[str] = field(default_factory=list)  # ordered escalation chain (#1246)
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 9A — Automated Remediation Prep ────────────────────────────────
@@ -4388,7 +4167,7 @@ class FixDiffReview:
 
 
 @dataclass
-class RemediationReview:
+class RemediationReview(_Artefact):
     reviews: list[FixDiffReview] = field(default_factory=list)
     regressionRiskNotes: list[str] = field(default_factory=list)
     incompleteFixes: list[str] = field(default_factory=list)
@@ -4397,9 +4176,6 @@ class RemediationReview:
     # missing/empty (no fixes), so an empty review reads as "nothing reviewed /
     # unknown" rather than a "clean review". Default False. (#1279)
     degraded: bool = False
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 9C — Manual Remediation finalisation ───────────────────────────
@@ -4433,7 +4209,7 @@ class RemediationSignoff:
 
 
 @dataclass
-class Remediation:
+class Remediation(_Artefact):
     fixes: list[FixVerification] = field(default_factory=list)
     deployment: DeploymentVerification = field(
         default_factory=DeploymentVerification,
@@ -4451,9 +4227,6 @@ class Remediation:
     statuses: list[RemediationStatus] = field(default_factory=list)
     residualRisks: list[ResidualRisk] = field(default_factory=list)
     signoff: RemediationSignoff = field(default_factory=RemediationSignoff)
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── vm-semantic-diff.json ──────────────────────────────────────────────────
@@ -4515,7 +4288,7 @@ class VmSemanticDiffInput:
 
 
 @dataclass
-class VmSemanticDiffReport:
+class VmSemanticDiffReport(_Artefact):
     source: ChainSemanticProfile = field(default_factory=ChainSemanticProfile)
     dest: ChainSemanticProfile = field(default_factory=ChainSemanticProfile)
     mismatches: list[SemanticMismatch] = field(default_factory=list)
@@ -4523,9 +4296,6 @@ class VmSemanticDiffReport:
     suggestedHarnesses: list[SuggestedHarness] = field(default_factory=list)
     riskSummary: str = ""
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── message-lifecycle.json ─────────────────────────────────────────────────
@@ -4602,7 +4372,7 @@ class MessageLifecycleInput:
 
 
 @dataclass
-class MessageLifecycleReport:
+class MessageLifecycleReport(_Artefact):
     channel: ChannelDescriptor = field(default_factory=ChannelDescriptor)
     packetFields: list[PacketField] = field(default_factory=list)
     states: list[MsgLifecycleState] = field(default_factory=list)
@@ -4612,9 +4382,6 @@ class MessageLifecycleReport:
     validationErrors: list[str] = field(default_factory=list)
     riskSummary: str = ""
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 2.7: Config Interaction Analysis ─────────────────────────────
@@ -4717,7 +4484,7 @@ class ConfigInteractionInput:
 
 
 @dataclass
-class ConfigInteractionReport:
+class ConfigInteractionReport(_Artefact):
     """Output of config interaction analysis."""
 
     surfaces: list[ConfigSurface] = field(default_factory=list)
@@ -4729,9 +4496,6 @@ class ConfigInteractionReport:
     validationErrors: list[str] = field(default_factory=list)
     riskSummary: str = ""
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 2.8: OApp Integration Misuse Analysis ───────────────────────
@@ -4815,7 +4579,7 @@ class OAppIntegrationInput:
 
 
 @dataclass
-class OAppIntegrationReport:
+class OAppIntegrationReport(_Artefact):
     """Output of OApp integration misuse analysis."""
 
     surfaces: list[IntegrationSurface] = field(default_factory=list)
@@ -4825,9 +4589,6 @@ class OAppIntegrationReport:
     validationErrors: list[str] = field(default_factory=list)
     riskSummary: str = ""
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Cross-Chain Code Scan Results ────────────────────────────────────
@@ -4888,7 +4649,7 @@ class CrossChainBugCandidate:
 
 
 @dataclass
-class CrossChainCodeScanReport:
+class CrossChainCodeScanReport(_Artefact):
     """Combined results from cross-chain code scanning."""
 
     messagePatterns: list[MessagePatternHit] = field(default_factory=list)
@@ -4897,9 +4658,6 @@ class CrossChainCodeScanReport:
     bugCandidates: list[CrossChainBugCandidate] = field(default_factory=list)
     totalFilesScanned: int = 0
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 2.9: Assumption Liveness Analysis ──────────────────────────
@@ -4982,7 +4740,7 @@ class AssumptionLivenessInput:
 
 
 @dataclass
-class AssumptionLivenessReport:
+class AssumptionLivenessReport(_Artefact):
     """Output of assumption liveness analysis."""
 
     ledger: list[AssumptionLedgerRow] = field(default_factory=list)
@@ -4990,9 +4748,6 @@ class AssumptionLivenessReport:
     validationErrors: list[str] = field(default_factory=list)
     riskSummary: str = ""
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 2.10: Scenario Harness Generator ──────────────────────────────
@@ -5028,16 +4783,13 @@ class ScenarioHarnessInput:
 
 
 @dataclass
-class ScenarioHarnessReport:
+class ScenarioHarnessReport(_Artefact):
     """Output of scenario harness generator."""
 
     scenarios: list[HarnessScenario] = field(default_factory=list)
     validationErrors: list[str] = field(default_factory=list)
     summary: str = ""
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Phase 2.11: State Machine Analysis ──────────────────────────────────
@@ -5086,7 +4838,7 @@ class StateMachine:
 
 
 @dataclass
-class StateMachineReport:
+class StateMachineReport(_Artefact):
     """Output of state machine analysis."""
 
     machines: list[StateMachine] = field(default_factory=list)
@@ -5095,9 +4847,6 @@ class StateMachineReport:
     totalEnumsFound: int = 0
     totalTransitionsExtracted: int = 0
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Economic Modeling — Attack Profitability ──────────────────────────
@@ -5132,14 +4881,11 @@ class AttackProfitabilityResult:
 
 
 @dataclass
-class AttackProfitabilityReport:
+class AttackProfitabilityReport(_Artefact):
     results: list[AttackProfitabilityResult] = field(default_factory=list)
     tvlContext: str = ""
     chainGasPrice: str = ""
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Economic Modeling — Liquidation Cascade ───────────────────────────
@@ -5168,7 +4914,7 @@ class CascadeStep:
 
 
 @dataclass
-class LiquidationCascadeReport:
+class LiquidationCascadeReport(_Artefact):
     protocol: str = ""
     exposedPositions: list[LiquidationPosition] = field(default_factory=list)
     cascadeScenarios: list[CascadeStep] = field(default_factory=list)
@@ -5177,9 +4923,6 @@ class LiquidationCascadeReport:
     oracleDependencies: list[str] = field(default_factory=list)
     mitigations: list[str] = field(default_factory=list)
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Economic Modeling — Governance Attack Cost ────────────────────────
@@ -5200,7 +4943,7 @@ class GovernanceAttackVector:
 
 
 @dataclass
-class GovernanceAttackCostReport:
+class GovernanceAttackCostReport(_Artefact):
     protocol: str = ""
     governanceToken: str = ""
     totalSupply: str = ""
@@ -5210,9 +4953,6 @@ class GovernanceAttackCostReport:
     cheapestAttackCostUsd: str = ""
     defenses: list[str] = field(default_factory=list)
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Economic Modeling — MEV Extraction Profitability ─────────────────
@@ -5235,7 +4975,7 @@ class MevOpportunity:
 
 
 @dataclass
-class MevExtractionReport:
+class MevExtractionReport(_Artefact):
     sandwichOpportunities: list[MevOpportunity] = field(default_factory=list)
     frontrunOpportunities: list[MevOpportunity] = field(default_factory=list)
     backrunOpportunities: list[MevOpportunity] = field(default_factory=list)
@@ -5245,9 +4985,6 @@ class MevExtractionReport:
     sequencerRisk: bool = False
     mitigations: list[str] = field(default_factory=list)
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Economic Modeling — Token Emission / Inflation Impact ────────────
@@ -5274,7 +5011,7 @@ class TokenInflationRisk:
 
 
 @dataclass
-class TokenEmissionReport:
+class TokenEmissionReport(_Artefact):
     token: str = ""
     currentSupply: str = ""
     maxSupply: str = ""
@@ -5284,9 +5021,6 @@ class TokenEmissionReport:
     rewardSustainability: str = ""  # sustainable | at-risk | unsustainable
     ponziFlags: list[str] = field(default_factory=list)
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Economic Modeling — crytic/properties ERC Integration ────────────
@@ -5314,7 +5048,7 @@ class ErcPropertyHarness:
 
 
 @dataclass
-class ErcPropertiesReport:
+class ErcPropertiesReport(_Artefact):
     """Results from crytic/properties invariant fuzzing."""
 
     detectedStandards: list[str] = field(default_factory=list)
@@ -5324,9 +5058,6 @@ class ErcPropertiesReport:
     failedCount: int = 0
     notApplicableCount: int = 0
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── Economic Modeling — radCAD Simulation ────────────────────────────
@@ -5351,7 +5082,7 @@ class RadCadSimulationRun:
 
 
 @dataclass
-class RadCadSimulationReport:
+class RadCadSimulationReport(_Artefact):
     """Output of radCAD-based economic parameter sweep simulation."""
 
     protocol: str = ""
@@ -5364,15 +5095,12 @@ class RadCadSimulationReport:
     sensitivityNotes: str = ""
     notes: str = ""
 
-    def to_dict(self) -> dict:
-        return asdict(self)
-
 
 # ── Economic Modeling — Consolidated Report ───────────────────────────
 
 
 @dataclass
-class EconomicModelingReport:
+class EconomicModelingReport(_Artefact):
     """Top-level artifact for Phase 6D economic modeling (economic-modeling.json)."""
 
     attackProfitability: AttackProfitabilityReport = field(
@@ -5391,9 +5119,6 @@ class EconomicModelingReport:
         default_factory=RadCadSimulationReport
     )
     notes: str = ""
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ── monitoring.json (Phase 10) ──────────────────────────────────────────────
@@ -5584,7 +5309,7 @@ class CoverageGap:
 
 
 @dataclass
-class CoverageDashboard:
+class CoverageDashboard(_Artefact):
     contracts: list[ContractCoverage] = field(default_factory=list)
     totalContracts: int = 0
     tiers: list[str] = field(default_factory=list)
@@ -5600,12 +5325,9 @@ class CoverageDashboard:
     zeroCoverageFunctions: list[str] = field(default_factory=list)
     notes: str = ""
 
-    def to_dict(self) -> dict:
-        return asdict(self)
-
 
 @dataclass
-class Monitoring:
+class Monitoring(_Artefact):
     monitoringPlan: MonitoringPlan = field(default_factory=MonitoringPlan)
     incidentResponse: IncidentResponse = field(default_factory=IncidentResponse)
     continuousAudit: ContinuousAudit = field(default_factory=ContinuousAudit)
@@ -5623,6 +5345,3 @@ class Monitoring:
     # traced finding resolves to a live monitor. (#1286)
     findingTraceability: list[TraceLink] = field(default_factory=list)
     status: str = "monitoring-active"  # monitoring-active | incident-open | re-audit-triggered | decommissioned
-
-    def to_dict(self) -> dict:
-        return asdict(self)

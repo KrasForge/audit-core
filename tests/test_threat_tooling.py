@@ -14,8 +14,6 @@ from audit_core.phases.p2_threat_modeling.threat_tooling import (
     _annotate_defenses,
     _build_boundary_tree,
     _collect_rs_source_files,
-    _collect_soroban_sources,
-    _collect_sources,
     _detect_protocol_types,
     _find_rs_source_root,
     _find_source_root,
@@ -1247,57 +1245,6 @@ class TestOrchestratorAttackTrees:
         assert isinstance(result.attackTrees, list)
 
 
-# ── _collect_sources ───────────────────────────────────────────────────────
-
-
-class TestCollectSources:
-    def test_collects_sol_files(self, tmp_path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "Vault.sol").write_text("contract Vault {}")
-        result = _collect_sources(tmp_path)
-        assert "contract Vault" in result
-
-    def test_skips_node_modules(self, tmp_path):
-        nm = tmp_path / "node_modules" / "dep"
-        nm.mkdir(parents=True)
-        (nm / "Lib.sol").write_text("library Lib {}")
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "Main.sol").write_text("contract Main {}")
-        result = _collect_sources(tmp_path)
-        assert "Lib" not in result
-        assert "Main" in result
-
-    def test_skips_lib_dir(self, tmp_path):
-        lib = tmp_path / "lib" / "forge-std"
-        lib.mkdir(parents=True)
-        (lib / "Test.sol").write_text("contract Test {}")
-        result = _collect_sources(tmp_path)
-        assert "Test" not in result
-
-    def test_empty_repo(self, tmp_path):
-        result = _collect_sources(tmp_path)
-        assert result == ""
-
-    def test_respects_max_chars(self, tmp_path):
-        src = tmp_path / "src"
-        src.mkdir()
-        # Create a large file that exceeds limit
-        (src / "Big.sol").write_text("x" * 200)
-        result = _collect_sources(tmp_path, max_chars=100)
-        # Should be truncated — only include files up to limit
-        assert len(result) <= 300  # header + some content
-
-
-
-LLM_MOD = "audit_core.phases.p2_threat_modeling.threat_tooling"
-
-
-
-
-
-
 # ═══════════════════════════════════════════════════════════════════════════
 # Soroban support tests
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1693,51 +1640,6 @@ class TestDetectProtocolTypesSoroban:
         fp = {"framework": "soroban"}
         result = _detect_protocol_types(fp, [], [])
         assert result == sorted(result)
-
-
-# ── _collect_soroban_sources ───────────────────────────────────────────────
-
-
-class TestCollectSorobanSources:
-    def test_collects_rs_files(self, tmp_path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "lib.rs").write_text("pub fn transfer() {}")
-        result = _collect_soroban_sources(tmp_path)
-        assert "pub fn transfer" in result
-
-    def test_skips_target_dir(self, tmp_path):
-        target = tmp_path / "target" / "debug"
-        target.mkdir(parents=True)
-        (target / "build.rs").write_text("build stuff")
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "lib.rs").write_text("pub fn transfer() {}")
-        result = _collect_soroban_sources(tmp_path)
-        assert "build stuff" not in result
-        assert "pub fn transfer" in result
-
-    def test_strips_test_modules(self, tmp_path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "lib.rs").write_text(
-            "pub fn transfer() {}\n\n"
-            "#[cfg(test)]\nmod tests {\n  fn test_it() {}\n}\n"
-        )
-        result = _collect_soroban_sources(tmp_path)
-        assert "pub fn transfer" in result
-        assert "test_it" not in result
-
-    def test_empty_repo(self, tmp_path):
-        result = _collect_soroban_sources(tmp_path)
-        assert result == ""
-
-    def test_respects_max_chars(self, tmp_path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "Big.rs").write_text("x" * 200)
-        result = _collect_soroban_sources(tmp_path, max_chars=100)
-        assert len(result) <= 300  # header + some truncation logic
 
 
 # ── orchestrator Soroban dispatch ──────────────────────────────────────────

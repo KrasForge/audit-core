@@ -388,74 +388,6 @@ def _is_critical_function(finding: dict, review_queue: list[dict]) -> bool:
     return _matches_review_queue(file_path, _review_queue_tokens(review_queue))
 
 
-# ── LLM-assisted triage reasoning ───────────────────────────────────────
-
-_SOURCE_DIRS = ("src", "contracts", "solidity", "protocol")
-
-
-def _collect_sources(repo: Path, *, max_chars: int = 120_000) -> str:
-    """Concatenate in-scope Solidity source for the LLM prompt."""
-    source_root = repo
-    for d in _SOURCE_DIRS:
-        candidate = repo / d
-        if candidate.is_dir() and any(candidate.rglob("*.sol")):
-            source_root = candidate
-            break
-
-    parts: list[str] = []
-    total = 0
-    for sol in sorted(source_root.rglob("*.sol")):
-        if any(p in sol.parts for p in ("node_modules", "lib", "forge-std", "openzeppelin")):
-            continue
-        try:
-            text = sol.read_text(errors="replace")
-        except OSError:
-            continue
-        header = f"// ── {sol.relative_to(repo)} ──\n"
-        if total + len(header) + len(text) > max_chars:
-            break
-        parts.append(header + text)
-        total += len(header) + len(text)
-    return "\n\n".join(parts)
-
-
-def _findings_to_prompt(
-    confirmed: list[ConfirmedLead],
-    suspicious: list[SuspiciousItem],
-    dismissed: list[DismissedItem],
-) -> tuple[list[dict], str]:
-    """Build a numbered finding list for the LLM prompt.
-
-    Returns ``(entries, text)`` where *entries* is the list of dicts
-    (for mapping back) and *text* is the formatted prompt section.
-    """
-    entries: list[dict] = []
-    lines: list[str] = []
-    idx = 0
-    for c in confirmed:
-        entries.append({"kind": "confirmed", "idx": idx, "obj": c})
-        lines.append(
-            f"[{idx}] detector={c.detector}  file={c.file}  line={c.line}  "
-            f"classification=confirmed  reason={c.reason}  category={c.category}"
-        )
-        idx += 1
-    for s in suspicious:
-        entries.append({"kind": "suspicious", "idx": idx, "obj": s})
-        lines.append(
-            f"[{idx}] detector={s.detector}  file={s.file}  line={s.line}  "
-            f"classification=suspicious  reason={s.reason}  category={s.category}"
-        )
-        idx += 1
-    for d in dismissed:
-        entries.append({"kind": "dismissed", "idx": idx, "obj": d})
-        lines.append(
-            f"[{idx}] detector={d.detector}  file={d.file}  line={d.line}  "
-            f"classification=dismissed  reason={d.dismissalReason}"
-        )
-        idx += 1
-    return entries, "\n".join(lines)
-
-
 # ── orchestrator ───────────────────────────────────────────────────────────
 
 def run_triage_workflow(
@@ -464,7 +396,6 @@ def run_triage_workflow(
     fingerprint: dict,
     attack_surface: dict,
     *,
-    repo: Path | None = None,
     output_dir: Path | None = None,
 ) -> Triage:
     """Phase 3.2.1 — triage workflow.

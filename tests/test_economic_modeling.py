@@ -593,6 +593,19 @@ def test_mev_to_dict():
     assert "sandwichOpportunities" in d
 
 
+def test_mev_list_valued_slippage_protection_does_not_crash():
+    # slippageProtection may arrive as a list/dict, not a string; the analyzer
+    # must coerce before .upper() rather than raising AttributeError. (#1676)
+    value_flow = {
+        "mevExposure": {
+            "sandwichTargets": ["swap (contracts/Pool.sol)"],
+            "slippageProtection": ["NOT DETECTED — review needed"],
+        },
+    }
+    report = analyze_mev_extraction(value_flow, FINGERPRINT_MINIMAL, SCOPE_WITH_TVL)
+    assert isinstance(report, MevExtractionReport)
+
+
 # ── analyze_token_emission ────────────────────────────────────────────────────
 
 def test_emission_type():
