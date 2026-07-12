@@ -42,6 +42,15 @@ contract Caller {
 """
 
 
+# #1680: a stipend send that appears only inside a block comment is not live.
+COMMENT_ONLY = """
+contract Payout {
+    /* legacy: to.transfer(amount); */
+    function pay() external pure {}
+}
+"""
+
+
 def _shapes(src: str) -> set[str]:
     return {i.shape for i in find_gas_issues([("C.sol", src)])}
 
@@ -67,3 +76,7 @@ def test_returndata_copy_flagged():
 def test_checked_call_no_returndata_quiet():
     # CHECKED_CALL captures no bytes memory, so no returndata copy
     assert "unbounded-returndata-copy" not in _shapes(CHECKED_CALL)
+
+
+def test_block_comment_stipend_quiet():
+    assert _shapes(COMMENT_ONLY) == set()

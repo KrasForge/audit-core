@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 from pathlib import Path
 from unittest.mock import patch
@@ -11,6 +12,7 @@ from audit_core.runner import (
     run,
     tool_envelope,
     tool_skip_reason,
+    which,
 )
 
 
@@ -46,6 +48,21 @@ def test_timeout_handles_bytes_and_none_output(tmp_path: Path):
     assert result.returncode == 124
     assert result.stdout == "bytes"
     assert "timed out" in result.stderr
+
+
+# ── which() PATH lookup (#1672) ──────────────────────────────────────────────
+
+def test_which_finds_present_binary():
+    # #1672: which() must use the stdlib (shutil.which) rather than shelling out
+    # to an external `which` binary, which is absent on minimal containers.
+    name = shutil.which("sh") or shutil.which("ls")
+    assert name is not None, "expected a common binary (sh/ls) on PATH"
+    # Pass the bare name; which() resolves it via PATH.
+    assert which(Path(name).name) is True
+
+
+def test_which_missing_binary_is_false():
+    assert which("definitely-not-a-real-binary-xyz123") is False
 
 
 # ── shared tool-skip envelope (#1655) ────────────────────────────────────────

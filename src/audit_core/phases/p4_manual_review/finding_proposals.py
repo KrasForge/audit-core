@@ -86,6 +86,15 @@ def _log(msg: str) -> None:
     log(PHASE, msg)
 
 
+def _as_int(v: object) -> int:
+    """Tolerant int coercion — a non-numeric agent value degrades to 0 rather
+    than raising and aborting the whole apply batch."""
+    try:
+        return int(str(v).strip())
+    except (TypeError, ValueError):
+        return 0
+
+
 def prepare_finding_proposal_tasks(
     review_prep: dict,
     review_workspace: dict,
@@ -217,7 +226,7 @@ def apply_finding_proposals(
 
         title = str(p.get("title", ""))
         file = str(p.get("file", ""))
-        line = int(p.get("line", 0) or 0)
+        line = _as_int(p.get("line", 0))
 
         # Never overwrite a finding the auditor has already confirmed at this
         # site (any status other than "proposed").
@@ -242,7 +251,7 @@ def apply_finding_proposals(
             line=line,
             description=str(p.get("description", "")),
             riskCluster=str(p.get("riskCluster", "")),
-            attackObjective=int(p.get("attackObjective", 0) or 0),
+            attackObjective=_as_int(p.get("attackObjective", 0)),
             hypothesis=str(p.get("hypothesis", "")),
             needsPoc=bool(p.get("needsPoc", False)),
             needsFuzz=bool(p.get("needsFuzz", False)),

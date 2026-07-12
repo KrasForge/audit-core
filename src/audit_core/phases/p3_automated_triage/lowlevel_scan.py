@@ -26,6 +26,7 @@ import re
 from dataclasses import dataclass
 
 from ._solparse import line_of as _line_of
+from ._solparse import strip_noncode
 
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 _LOWLEVEL_RE = re.compile(r"\.(?:call|delegatecall|staticcall|send)\s*[({]")
@@ -37,7 +38,6 @@ _DIRECT_CHECK_RE = re.compile(
 # A plain assignment `=` (not ==, !=, <=, >=, +=, ...). The call's success bool is
 # captured into a variable that must then actually be read downstream. (#1066)
 _ASSIGN_EQ_RE = re.compile(r"(?<![=!<>+\-*/%&|^])=(?![=])")
-_LINE_COMMENT_RE = re.compile(r"//.*$")
 _IDENT_TAIL_RE = re.compile(r"(\w+)\s*$")
 
 # -- router / approval-exposure (class 31) -----------------------------------
@@ -111,10 +111,6 @@ class _Func:
     sig: str        # the signature text, `function name(...) external ...` up to `{`
     body: str
     start: int      # char offset of the function keyword
-
-
-def _strip_comment(line: str) -> str:
-    return _LINE_COMMENT_RE.sub("", line)
 
 
 def _match(text: str, open_pos: int, opener: str, closer: str) -> int:
@@ -222,8 +218,7 @@ def _enclosing_block_end(text: str, pos: int) -> int:
 def _checked_downstream(text: str, call_pos: int, var: str) -> bool:
     """Whether *var* (the captured success bool) is read in a branch / boolean /
     return anywhere in its declaring block after the call."""
-    after = _LINE_COMMENT_RE.sub(
-        "", text[call_pos:_enclosing_block_end(text, call_pos) + 1])
+    after = text[call_pos:_enclosing_block_end(text, call_pos) + 1]
     v = re.escape(var)
     return re.search(
         rf"\b(?:require|assert|revert|return|if|while)\b[^;{{}}]*\b{v}\b"
@@ -237,6 +232,7 @@ def find_lowlevel_issues(sources: list[tuple[str, str]]) -> list[LowLevelIssue]:
     two statically-detectable router / approval-exposure shapes (class 31)."""
     issues: list[LowLevelIssue] = []
     for path, text in sources:
+        text = strip_noncode(text)
         # A contract that pulls approved funds custodies third-party allowances;
         # combined with an arbitrary call, crafted calldata drains them (31.1/31.2).
         holds_approvals = bool(_APPROVAL_CUSTODY_RE.search(text))
@@ -247,11 +243,8 @@ def find_lowlevel_issues(sources: list[tuple[str, str]]) -> list[LowLevelIssue]:
         for lm in _LOWLEVEL_RE.finditer(text):
             call_off = lm.start()
             ls = text.rfind("\n", 0, call_off) + 1
-            comment = text.find("//", ls)
-            if comment != -1 and comment < call_off:
-                continue  # the call sits inside a line comment
             le = text.find("\n", call_off)
-            line = _strip_comment(text[ls:(le if le != -1 else len(text))])
+            line = text[ls:(le if le != -1 else len(text))]
             var = _captured_success_var(line, call_off - ls)
             if var is None:
                 consumed = bool(_DIRECT_CHECK_RE.search(line))

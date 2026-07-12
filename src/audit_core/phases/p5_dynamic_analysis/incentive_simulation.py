@@ -13,12 +13,20 @@ the honest baseline.
 The payoffs are **parameterized**: each template reads scalar signals (backing
 ratio, security-budget ratio, reward intensity, actor count) from the fingerprint
 / value-flow / invariants, overridable with an explicit ``params`` knob, and
-defaults that are adversarial-plausible for the target protocol type. The result
-is therefore *input-sensitive* — an over-collateralized or well-secured protocol
-correctly surfaces nothing (honest is the dominant strategy) rather than firing by
-category. Two templates model genuine dynamics: ``first-mover-exit`` is an N-actor
-bank run whose reserves deplete in exit order, and ``reflexive-collateral`` is a
-two-step ``short -> trigger`` strategy the bounded search has to discover.
+defaults that are adversarial-plausible for the target protocol type. When a real
+signal *is* supplied the search is genuinely input-sensitive — an
+over-collateralized or well-secured protocol correctly surfaces nothing (honest is
+the dominant strategy) rather than firing by category. No upstream phase currently
+emits these scalar signals, so on the *default* path a template runs on the
+adversarial ``_DEFAULTS``; to avoid claiming an input-sensitivity it does not have
+there, a strategy whose payoff-driving signals all fell back to the defaults is
+surfaced with ``confidence="default-assumption"`` (a category-level hypothesis to
+verify) rather than the evidence-backed ``"candidate"`` marking reserved for rows
+where at least one signal came from a real source (artefact / actors.json /
+``--params``) (#1679). Two templates model genuine dynamics: ``first-mover-exit``
+is an N-actor bank run whose reserves deplete in exit order, and
+``reflexive-collateral`` is a two-step ``short -> trigger`` strategy the bounded
+search has to discover.
 
 The four dynamic rows (22.4 / 22.5 / 22.10 / 22.11) additionally carry a
 **deeper-fidelity model** (#1649): when one surfaces, a concrete parameterized
@@ -571,24 +579,36 @@ def _signals(
     threat_model: dict | None,
     params: dict | None,
     actors: dict | None = None,
-) -> dict[str, float]:
+) -> tuple[dict[str, float], set[str]]:
     """Adversarial-plausible defaults, overlaid with any numeric signal an
-    upstream artefact carries, then the explicit ``params`` override."""
+    upstream artefact carries, then the explicit ``params`` override.
+
+    Also returns the set of signal keys that were actually *supplied* by a real
+    source (fingerprint / value-flow / invariants / threat-model / actors.json /
+    ``params``) rather than falling back to ``_DEFAULTS``. The engine uses this to
+    tell an evidence-backed candidate apart from one resting purely on the
+    hardcoded adversarial defaults, so the module does not claim an
+    input-sensitivity it does not have on the default path (#1679).
+    """
     s = dict(_DEFAULTS)
+    evidenced: set[str] = set()
     for src in (fingerprint, value_flow, invariants, threat_model):
         for k in _DEFAULTS:
             v = (src or {}).get(k)
             if isinstance(v, (int, float)) and not isinstance(v, bool):
                 s[k] = float(v)
+                evidenced.add(k)
     # actors.json (a documented 5D input) sets the N-actor count for the
     # multi-agent games; without it every bank-run modelled the default N. (#1140)
     actor_list = (actors or {}).get("actors") or []
     if actor_list:
         s["nActors"] = float(len(actor_list))
+        evidenced.add("nActors")
     for k, v in (params or {}).items():
         if k in _DEFAULTS and isinstance(v, (int, float)) and not isinstance(v, bool):
             s[k] = float(v)
-    return s
+            evidenced.add(k)
+    return s, evidenced
 
 
 def _activates(
@@ -623,12 +643,13 @@ def run_incentive_simulation(
     protocol_type = str((fingerprint or {}).get("category", "")).lower()
     flagged = _class22_rows(threat_model)
     vf_text = _value_flow_markers(value_flow)
-    signals = _signals(
+    signals, evidenced = _signals(
         fingerprint, value_flow, invariants, threat_model, params, actors,
     )
 
     strategies: list[IncentiveStrategy] = []
     evaluated = 0
+    default_assumption_rows = 0
     for tmpl in _TEMPLATES:
         if not _activates(tmpl, protocol_type, flagged, vf_text):
             continue
@@ -639,6 +660,17 @@ def run_incentive_simulation(
             continue  # honest is dominant under these parameters — not a finding
         n = int(signals["nActors"]) if tmpl.multi_actor else 1
         fidelity = tmpl.detail(signals) if tmpl.detail is not None else {}
+        # Honest gating (#1679): a strategy is only a firm "candidate" when at
+        # least one of its payoff-driving signals came from a real source
+        # (upstream artefact / actors.json / --params). When every param_key fell
+        # back to the adversarial _DEFAULTS, the positive delta is an artefact of
+        # the hardcoded default, not a measured input — surface it, but mark it a
+        # "default-assumption" so the module does not present a category-driven
+        # guess as an evidence-driven finding.
+        evidence_backed = any(k in evidenced for k in tmpl.param_keys)
+        confidence = "candidate" if evidence_backed else "default-assumption"
+        if not evidence_backed:
+            default_assumption_rows += 1
         strategies.append(IncentiveStrategy(
             id=tmpl.id, bugClass=tmpl.bug_class, title=tmpl.title, actor=tmpl.actor,
             trace=[ActionStep(tmpl.actor, a, "") for a in seq],
@@ -649,7 +681,7 @@ def run_incentive_simulation(
             parameters={k: round(signals[k], 4) for k in tmpl.param_keys},
             fidelityModel=fidelity,
             assumption=tmpl.assumption,
-            rationale=tmpl.rationale, confidence="candidate"))
+            rationale=tmpl.rationale, confidence=confidence))
 
     status = "run" if fingerprint is not None else "planned"
     notes = (
@@ -658,11 +690,25 @@ def run_incentive_simulation(
         "protocol assumed non-positive), it does not prove severity. Each carries "
         "the payoff parameters and the break-even assumption under which honest "
         "becomes dominant — tune them via --params or the upstream artefacts. "
+        "Provenance is carried in each strategy's confidence: 'candidate' means at "
+        "least one of its payoff signals was supplied by a real source (upstream "
+        "artefact / actors.json / --params), whereas 'default-assumption' means "
+        "the row rests purely on the adversarial-plausible _DEFAULTS because no "
+        "economic signal was provided for it — a category-level hypothesis to "
+        "verify, not a measured finding; supply the signal to promote it to a "
+        "candidate (#1679). "
         "The dynamic rows (22.4/22.5/22.10/22.11) also carry a fidelityModel — a "
         "concrete parameterized scenario (withdrawal-queue solvency, reflexive "
-        "price path, reward extraction ratio, tokenomics runway) for the 4.5 lane. "
+        "price path, reward extraction ratio, tokenomics runway) for the 4.5 lane; "
+        "on a default-assumption row that scenario likewise rests on the defaults. "
         "Confirm each on a fork and price it in the 6.3 incentive-to-exploit check."
     )
+    if default_assumption_rows:
+        notes += (
+            f" ({default_assumption_rows} of {len(strategies)} surfaced "
+            "strategies rest on default assumptions — no economic signal was "
+            "supplied for those rows.)"
+        )
     result = IncentiveSimResults(
         status=status, protocolType=protocol_type or "unknown",
         templatesEvaluated=evaluated, strategies=strategies, notes=notes).to_dict()

@@ -56,6 +56,39 @@ def _upstream(output_dir: Path, phase_dir: str, name: str) -> dict:
     return _load_json_file(output_dir / phase_dir / name)
 
 
+def _load_findings(path: Path) -> list[dict]:
+    """Load a findings list from a findings/report JSON file or a directory.
+
+    Accepts either a file whose JSON has a top-level ``findings`` list (the
+    ``findings.json`` / ``report.json`` shape) or a bare list, or a directory in
+    which the first of ``findings.json`` / ``report.json`` present is read.
+    Returns ``[]`` on any error so a missing/garbled baseline degrades to an
+    all-new delta rather than crashing (mirrors the CLI helper).
+    """
+    candidate = path
+    if path.is_dir():
+        for name in ("findings.json", "report.json"):
+            for sub in (path, path / "p4_manual_review", path / "p8_reporting"):
+                p = sub / name
+                if p.is_file():
+                    candidate = p
+                    break
+            else:
+                continue
+            break
+    try:
+        data = json.loads(candidate.read_text())
+    except (OSError, ValueError):
+        return []
+    if isinstance(data, list):
+        return [f for f in data if isinstance(f, dict)]
+    if isinstance(data, dict):
+        found = data.get("findings")
+        if isinstance(found, list):
+            return [f for f in found if isinstance(f, dict)]
+    return []
+
+
 async def _write_and_return(path: Path, data: dict, ctx: Context | None = None) -> dict:
     from audit_core.render import render as _render_md
 
@@ -2696,6 +2729,36 @@ async def signature_scan(
 
 
 @mcp.tool()
+async def process_defect_scan(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 3.1 — Process-defect class 36 folded into static-analysis.json.
+
+    Pulls the Phase 0 intake gate (``documentationReadiness``, rows 36.1–36.3)
+    and the 4.15 business-logic review (36.4) from the output dir when present;
+    the source-derived rows (36.5 / 36.6) always come from the repo.
+    """
+    from audit_core.phases.p3_automated_triage.process_defect_scan import (
+        fold_into_static_analysis,
+        scan_repo,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    readiness = _upstream(o, "p0_scoping", "intake.json").get(
+        "documentationReadiness")
+    blr = _upstream(o, "p4_manual_review", "business-logic-review.json") or None
+    sa_path = o / "p3_automated_triage" / "static-analysis.json"
+    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
+    data = fold_into_static_analysis(
+        existing,
+        scan_repo(r, readiness=readiness, business_logic_review=blr),
+    )
+    return await _write_and_return(sa_path, data, ctx)
+
+
+@mcp.tool()
 async def triage_workflow(
     repo: str,
     output_dir: str | None = None,
@@ -2740,7 +2803,7 @@ async def triage_workflow(
             custom_rules = None
 
     # 3.2.1 — Triage workflow (sort, dedup, classify)
-    triage_result = run_triage_workflow(sa, tm, fp, atk, repo=r, output_dir=p3)
+    triage_result = run_triage_workflow(sa, tm, fp, atk, output_dir=p3)
     triage_dict = triage_result.to_dict()
 
     # 3.2.2 — Cross-referencing (enrich with Slither printers, hypotheses)
@@ -4592,6 +4655,80 @@ async def monitor_finalize(
         output_dir=p10,
     )
     return await _write_and_return(p10 / "monitoring.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
+async def coverage_dashboard(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 8 — Coverage dashboard (#1296): merge the siloed static / coverage / manual / fuzz / mutation / monitor / invariant signals into one per-contract matrix → coverage.json.
+
+    Reads the 7 upstream artefacts from the output dir; each absent artefact
+    degrades to ``{}`` and simply leaves its tier unpopulated.
+    """
+    from audit_core.phases.p8_reporting.coverage_dashboard import (
+        build_coverage_dashboard,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    dashboard = build_coverage_dashboard(
+        static_analysis=_upstream(o, "p3_automated_triage", "static-analysis.json"),
+        coverage_analysis=_upstream(
+            o, "p3_automated_triage", "coverage-analysis.json"),
+        review_workspace=_upstream(o, "p4_manual_review", "review-workspace.json"),
+        test_results=_upstream(o, "p5_dynamic_analysis", "test-results.json"),
+        mutation_results=_upstream(o, "p5_dynamic_analysis", "mutation-results.json"),
+        monitoring=_upstream(o, "p10_monitoring", "monitoring.json"),
+        invariant_manifest=_upstream(o, "p5_dynamic_analysis", "test-prep.json"),
+    )
+    cov_path = o / "p8_reporting" / "coverage.json"
+    return await _write_and_return(cov_path, dashboard.to_dict(), ctx)
+
+
+@mcp.tool()
+async def reaudit_delta(
+    repo: str,
+    baseline: str,
+    output_dir: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    current: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 10 — Incremental re-audit delta: diff a *baseline* findings set against the current findings, scoped to the git diff (``since``..``until``) and its reverse-dependency closure → reaudit-delta.json.
+
+    ``baseline`` is a findings/report JSON file or a directory; ``current``
+    defaults to the output dir. When ``since`` is given, the changed ``.sol``
+    files (and their caller closure) record what the incremental run covered.
+    """
+    from audit_core.gitdiff import changed_files
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.reaudit_delta import run_reaudit_delta
+
+    r, o = _resolve(repo, output_dir)
+    baseline_findings = _load_findings(Path(baseline).resolve())
+    current_src = Path(current).resolve() if current else o
+    current_findings = _load_findings(current_src)
+
+    changed: list[str] = []
+    sources: dict[str, str] | None = None
+    if since:
+        changed = [
+            p for p in changed_files(r, since, until) if p.endswith(".sol")
+        ]
+        sources = dict(gather_sources(r))
+
+    artefact = run_reaudit_delta(
+        baseline_findings,
+        current_findings,
+        baseline_ref=since or str(baseline or ""),
+        changed_files=changed,
+        sources=sources,
+    )
+    out_path = o / "p10_monitoring" / "reaudit-delta.json"
+    return await _write_and_return(out_path, artefact, ctx)
 
 
 @mcp.tool()

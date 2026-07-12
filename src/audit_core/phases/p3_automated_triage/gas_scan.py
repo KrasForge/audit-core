@@ -13,11 +13,11 @@ import re
 from dataclasses import dataclass
 
 from ._solparse import line_of as _line_of
+from ._solparse import strip_noncode
 
 _STIPEND_RE = re.compile(r"\.\s*(transfer|send)\s*\(")
 # A low-level call whose returndata is captured into a bytes memory variable.
 _RETURNDATA_RE = re.compile(r"bytes\s+memory\s+\w+\s*\)?\s*=[^;]*\.\s*call")
-_LINE_COMMENT_RE = re.compile(r"//.*$")
 
 
 @dataclass(frozen=True)
@@ -38,10 +38,6 @@ class GasIssue:
             "snippet": self.snippet,
             "rationale": self.rationale,
         }
-
-
-def _strip_comment(line: str) -> str:
-    return _LINE_COMMENT_RE.sub("", line)
 
 
 def _match_paren(text: str, open_pos: int) -> int:
@@ -76,6 +72,7 @@ def find_gas_issues(sources: list[tuple[str, str]]) -> list[GasIssue]:
     """Flag fixed-gas-stipend sends and unbounded returndata copies."""
     issues: list[GasIssue] = []
     for path, text in sources:
+        text = strip_noncode(text)
         # 1. Fixed 2300-gas stipend ETH send: single-argument transfer/send.
         for m in _STIPEND_RE.finditer(text):
             paren = text.find("(", m.end() - 1)
@@ -89,8 +86,7 @@ def find_gas_issues(sources: list[tuple[str, str]]) -> list[GasIssue]:
                 "the gas repricings, use a checked call{value} with the pull pattern"))
 
         # 2. Unbounded returndata copy from a low-level call (per line).
-        for i, raw in enumerate(text.splitlines(), 1):
-            line = _strip_comment(raw)
+        for i, line in enumerate(text.splitlines(), 1):
             if _RETURNDATA_RE.search(line):
                 issues.append(GasIssue(
                     "unbounded-returndata-copy", path, i, line.strip()[:120],

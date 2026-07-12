@@ -675,49 +675,6 @@ def _extract_soroban_invariants(
     )
 
 
-# ── Soroban source helpers ─────────────────────────────────────────────────
-
-_RS_SOURCE_DIRS = ("contracts", "crates", "src", "programs")
-
-
-def _find_rs_source_root(repo: Path) -> Path:
-    """Return the first directory containing .rs files."""
-    for d in _RS_SOURCE_DIRS:
-        candidate = repo / d
-        if candidate.is_dir() and any(candidate.rglob("*.rs")):
-            return candidate
-    return repo
-
-
-def _collect_rs_source_files(root: Path) -> list[Path]:
-    """Collect .rs files excluding target/ directories."""
-    return [
-        p for p in sorted(root.rglob("*.rs"))
-        if "target" not in p.parts
-    ]
-
-
-def _collect_rs_sources(repo: Path, *, max_chars: int = 120_000) -> str:
-    """Concatenate in-scope Rust source for the LLM prompt."""
-    source_root = _find_rs_source_root(repo)
-
-    parts: list[str] = []
-    total = 0
-    for rs in _collect_rs_source_files(source_root):
-        try:
-            text = rs.read_text(errors="replace")
-        except OSError:
-            continue
-        # Strip test modules
-        text = re.sub(r"#\[cfg\(test\)\]\s*mod\s+\w+\s*\{.*", "", text, flags=re.DOTALL)
-        header = f"// ── {rs.relative_to(repo)} ──\n"
-        if total + len(header) + len(text) > max_chars:
-            break
-        parts.append(header + text)
-        total += len(header) + len(text)
-    return "\n\n".join(parts)
-
-
 # ── spec-drift detection ───────────────────────────────────────────────────
 
 def _detect_spec_drift(
@@ -1050,88 +1007,6 @@ def _extract_invariants(
         lifecycle=lifecycle,
         economic=economic,
     )
-
-
-# ── LLM-assisted invariant extraction ───────────────────────────────────────
-
-_SOURCE_DIRS = ("src", "contracts", "solidity", "protocol")
-
-_INVARIANT_SYSTEM = """\
-You are a smart-contract security researcher.  Given Solidity source code, a \
-protocol fingerprint, and existing invariants, extract **implicit invariants** \
-from the code.  Focus on properties that are assumed but never tested:
-  - balance-sheet identities (sum of parts equals total)
-  - monotonicity (share price only goes up)
-  - access control (only X can call Y)
-  - state machine ordering (state A always before state B)
-  - economic bounds (fees <= max, slippage <= limit)
-
-Return a JSON object with four arrays — "accounting", "authorization", \
-"lifecycle", "economic".  Each element has:
-  "id" — short kebab-case identifier (e.g. "acc-total-supply")
-  "description" — one-sentence property in Solidity-like pseudo-code or \
-natural language
-  "category" — one of "accounting", "authorization", "lifecycle", "economic"
-  "related" — list of 1-4 function/variable names this invariant relates to
-
-Return between 5 and 40 invariants depending on code complexity.  Prioritise \
-high-value invariants that, if violated, would cause fund loss.  Do NOT \
-duplicate invariants already provided.  Do NOT include markdown fences.\
-"""
-
-_SOROBAN_INVARIANT_SYSTEM = """\
-You are a smart-contract security researcher.  Given Soroban (Rust) source \
-code, a protocol fingerprint, and existing invariants, extract **implicit \
-invariants** from the code.  Focus on properties that are assumed but never \
-tested:
-  - balance-sheet identities (sum of parts equals total)
-  - require_auth enforcement (only X can call Y)
-  - storage TTL lifecycle (entries not silently expired)
-  - state machine ordering (state A always before state B)
-  - resource bounds (CPU, memory, ledger I/O within limits)
-  - cross-contract call trust (return values validated)
-  - panic/unwrap safety (no DoS via unexpected panic)
-
-Return a JSON object with four arrays — "accounting", "authorization", \
-"lifecycle", "economic".  Each element has:
-  "id" — short kebab-case identifier (e.g. "acc-total-supply")
-  "description" — one-sentence property in Rust pseudo-code or natural \
-language
-  "category" — one of "accounting", "authorization", "lifecycle", "economic"
-  "related" — list of 1-4 function/variable names this invariant relates to
-
-Return between 5 and 40 invariants depending on code complexity.  Prioritise \
-high-value invariants that, if violated, would cause fund loss or DoS.  \
-Do NOT duplicate invariants already provided.  Do NOT include markdown fences.\
-"""
-
-
-def _collect_sources(repo: Path, *, max_chars: int = 120_000) -> str:
-    """Concatenate in-scope Solidity source for the LLM prompt."""
-    source_root = repo
-    for d in _SOURCE_DIRS:
-        candidate = repo / d
-        if candidate.is_dir() and any(candidate.rglob("*.sol")):
-            source_root = candidate
-            break
-
-    parts: list[str] = []
-    total = 0
-    for sol in sorted(source_root.rglob("*.sol")):
-        if any(p in sol.parts for p in ("node_modules", "lib", "forge-std", "openzeppelin")):
-            continue
-        try:
-            text = sol.read_text(errors="replace")
-        except OSError:
-            continue
-        header = f"// ── {sol.relative_to(repo)} ──\n"
-        if total + len(header) + len(text) > max_chars:
-            break
-        parts.append(header + text)
-        total += len(header) + len(text)
-    return "\n\n".join(parts)
-
-
 # ── orchestrator ────────────────────────────────────────────────────────────
 
 def run_spec_reconstruction(

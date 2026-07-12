@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -59,9 +60,7 @@ def save_raw(output_dir: Path | None, name: str, content: str | None) -> None:
 
 def which(name: str) -> bool:
     """Check whether a binary is on PATH."""
-    return (
-        subprocess.run(["which", name], capture_output=True, text=True).returncode == 0
-    )
+    return shutil.which(name) is not None
 
 
 #: The standard ``skippedReason`` when a run is suppressed via ``--skip-tools``.

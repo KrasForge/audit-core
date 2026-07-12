@@ -6,8 +6,6 @@ import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-import pytest
-
 from audit_core.models import (
     CompilationResult,
     EconomicsTemplate,
@@ -515,15 +513,25 @@ class TestTriageCandidates:
         assert "trusted" in result[0].notes.lower()
 
     def test_dos_downgraded(self):
-        # DoS with unlikely incentive gets downgraded
+        # #1682: a DoS candidate whose economic incentive is *unlikely* must be
+        # downgraded off prove-worthy, no matter how many confidence signals it
+        # otherwise carries. The fixture is pinned so the base verdict is
+        # unambiguously prove-worthy (5 signals) — valid classification, scaffold,
+        # compiled PoC, untrusted actor, and TVL context — with the ONLY missing
+        # signal being profitability ("unlikely"). That places the base decision
+        # squarely on the prove-worthy side, so the assertion below fails loudly
+        # if the low-incentive DoS override is ever removed or weakened.
         candidates = [_cand(classification="dos", privilege="untrusted")]
         inc = [IncentiveScreen(candidateId="CAND-001", profitable="unlikely")]
         comp = [CompilationResult(candidateId="CAND-001", compiled=True)]
         result = self._run_triage(candidates, compilations=comp, incentives=inc)
-        # Even with signals, DoS + unlikely profit should be "investigate"
-        if result[0].verdict == "prove-worthy":
-            pytest.skip("signal thresholds differ — acceptable")
-        assert result[0].verdict in ("investigate", "discard")
+        # Pre-condition: without the override this candidate clears the
+        # prove-worthy threshold (>= 4 signals), so the downgrade is doing real
+        # work rather than trivially passing.
+        assert result[0].confidenceSignals >= 4
+        # The override must fire: unlikely-profit DoS is downgraded to investigate.
+        assert result[0].verdict == "investigate"
+        assert "downgraded" in result[0].notes.lower()
 
     def test_multiple_candidates_sorted(self):
         candidates = [

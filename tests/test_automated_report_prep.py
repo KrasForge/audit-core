@@ -12,7 +12,6 @@ from audit_core.models import (
     ReportPrep,
 )
 from audit_core.phases.p8_reporting.automated_report_prep import (
-    _collect_sources,
     _title_similarity,
     assign_finding_ids,
     generate_report_skeleton,
@@ -598,32 +597,6 @@ class TestRunAutomatedReportPrep:
 MOD = "audit_core.phases.p8_reporting.automated_report_prep"
 
 
-# ── _collect_sources ─────────────────────────────────────────────────────
-
-
-class TestCollectSourcesReport:
-    def test_collects_sol_files(self, tmp_path: Path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "A.sol").write_text("contract A {}")
-        (src / "B.sol").write_text("contract B {}")
-        result = _collect_sources(tmp_path)
-        assert "contract A" in result
-        assert "contract B" in result
-
-    def test_skips_node_modules(self, tmp_path: Path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "A.sol").write_text("contract A {}")
-        nm = tmp_path / "node_modules"
-        nm.mkdir()
-        (nm / "Dep.sol").write_text("contract Dep {}")
-        result = _collect_sources(tmp_path)
-        assert "contract A" in result
-        assert "Dep" not in result
-
-    def test_empty_repo(self, tmp_path: Path):
-        assert _collect_sources(tmp_path) == ""
 
 
 

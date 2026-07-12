@@ -17,8 +17,6 @@ from audit_core.models import (
 from audit_core.phases.p2_threat_modeling.spec_reconstruction import (
     _check_bulloak_spec_coverage,
     _check_scribble_spec_coverage,
-    _collect_rs_sources,
-    _collect_sources,
     _detect_soroban_spec_drift,
     _detect_spec_drift,
     _extract_invariants,
@@ -576,47 +574,6 @@ class TestCLI:
             assert exc.value.code == 0
 
 
-# ── _collect_sources (spec_reconstruction) ─────────────────────────────────
-
-MOD = "audit_core.phases.p2_threat_modeling.spec_reconstruction"
-
-
-class TestCollectSourcesSpec:
-    def test_collects_sol_files(self, tmp_path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "Token.sol").write_text("contract Token {}")
-        result = _collect_sources(tmp_path)
-        assert "contract Token" in result
-
-    def test_skips_node_modules(self, tmp_path):
-        nm = tmp_path / "node_modules" / "dep"
-        nm.mkdir(parents=True)
-        (nm / "Lib.sol").write_text("library Lib {}")
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "Main.sol").write_text("contract Main {}")
-        result = _collect_sources(tmp_path)
-        assert "Lib" not in result
-        assert "Main" in result
-
-    def test_skips_lib_dir(self, tmp_path):
-        lib = tmp_path / "lib" / "forge-std"
-        lib.mkdir(parents=True)
-        (lib / "Test.sol").write_text("contract Test {}")
-        result = _collect_sources(tmp_path)
-        assert "Test" not in result
-
-    def test_empty_repo(self, tmp_path):
-        result = _collect_sources(tmp_path)
-        assert result == ""
-
-    def test_respects_max_chars(self, tmp_path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "Big.sol").write_text("x" * 200)
-        result = _collect_sources(tmp_path, max_chars=100)
-        assert len(result) <= 300
 
 
 
@@ -807,62 +764,6 @@ class TestExtractSorobanInvariants:
         assert any("epoch" in i.description.lower() for i in result.lifecycle)
 
 
-# ── Soroban: _collect_rs_sources ───────────────────────────────────────────
-
-
-class TestCollectRsSources:
-    def test_collects_rs_files(self, tmp_path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "lib.rs").write_text("pub fn hello() {}")
-        result = _collect_rs_sources(tmp_path)
-        assert "pub fn hello" in result
-
-    def test_skips_target_dir(self, tmp_path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "lib.rs").write_text("pub fn main_code() {}")
-        target = tmp_path / "target" / "debug"
-        target.mkdir(parents=True)
-        (target / "out.rs").write_text("generated code")
-        result = _collect_rs_sources(tmp_path)
-        assert "main_code" in result
-        assert "generated code" not in result
-
-    def test_strips_test_modules(self, tmp_path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "lib.rs").write_text(
-            "pub fn real() {}\n"
-            "#[cfg(test)]\n"
-            "mod tests {\n"
-            "    fn test_something() {}\n"
-            "}"
-        )
-        result = _collect_rs_sources(tmp_path)
-        assert "real" in result
-        assert "test_something" not in result
-
-    def test_empty_repo(self, tmp_path):
-        result = _collect_rs_sources(tmp_path)
-        assert result == ""
-
-    def test_respects_max_chars(self, tmp_path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "big.rs").write_text("x" * 200)
-        result = _collect_rs_sources(tmp_path, max_chars=100)
-        assert len(result) <= 300
-
-    def test_contracts_dir_preferred(self, tmp_path):
-        contracts = tmp_path / "contracts" / "token"
-        contracts.mkdir(parents=True)
-        (contracts / "lib.rs").write_text("pub fn token_fn() {}")
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "other.rs").write_text("pub fn other_fn() {}")
-        result = _collect_rs_sources(tmp_path)
-        assert "token_fn" in result
 
 
 # ── Soroban: orchestrator ──────────────────────────────────────────────────

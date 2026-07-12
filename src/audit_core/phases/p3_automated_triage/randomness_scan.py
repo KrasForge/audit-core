@@ -13,6 +13,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import strip_noncode
+
 # Sources of on-chain "entropy".
 _BLOCK_SRC = (
     r"block\.timestamp|block\.number|blockhash\s*\(|block\.prevrandao|"
@@ -26,7 +28,6 @@ _MODULO_ENTROPY_RE = re.compile(
 # time assumption (e.g. `(block.number - start) * 12`).
 _NUM_MULDIV_RE = re.compile(r"[*/]\s*\d|\d\s*[*/]")
 _TIME_UNIT_RE = re.compile(r"\b\d+\s*(?:seconds|minutes|hours|days|weeks)\b")
-_LINE_COMMENT_RE = re.compile(r"//.*$")
 
 
 @dataclass(frozen=True)
@@ -49,17 +50,11 @@ class RandomnessIssue:
         }
 
 
-def _strip_comment(line: str) -> str:
-    return _LINE_COMMENT_RE.sub("", line)
-
-
 def find_randomness_issues(sources: list[tuple[str, str]]) -> list[RandomnessIssue]:
     """Flag block-derived randomness and block.number used as a clock."""
     issues: list[RandomnessIssue] = []
     for path, text in sources:
-        for i, raw in enumerate(text.splitlines(), 1):
-            line = _strip_comment(raw)
-
+        for i, line in enumerate(strip_noncode(text).splitlines(), 1):
             if (_ENTROPY_RE.search(line) or _KECCAK_ENTROPY_RE.search(line)
                     or _MODULO_ENTROPY_RE.search(line)):
                 issues.append(RandomnessIssue(

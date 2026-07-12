@@ -24,6 +24,7 @@ from audit_core.models import (
 )
 
 from ._solparse import line_of as _line_of
+from ._solparse import strip_noncode
 
 # A division operator: a "/" that is not part of "//", "/*", "*/", or "/=".
 _DIV_RE = re.compile(r"(?<![/*])/(?![/*=])")
@@ -69,11 +70,6 @@ class RoundingSite:
         }
 
 
-def _strip_comment(line: str) -> str:
-    """Drop a trailing line comment; ignore block-comment bodies conservatively."""
-    return re.sub(r"//.*$", "", line)
-
-
 def _infer_direction(line: str, op: str) -> str:
     """Infer the rounding direction of a site from its line context."""
     if _CEIL_HINT.search(line) or _CEIL_IDIOM.search(line):
@@ -107,8 +103,7 @@ def _sites_in_line(line: str) -> list[tuple[str, str]]:
 def find_rounding_sites(source_text: str, file: str = "") -> list[RoundingSite]:
     """Locate every rounding site in a Solidity source and infer its direction."""
     sites: list[RoundingSite] = []
-    for i, raw in enumerate(source_text.splitlines(), 1):
-        line = _strip_comment(raw)
+    for i, line in enumerate(strip_noncode(source_text).splitlines(), 1):
         if not line.strip() or line.lstrip().startswith(("import", "pragma")):
             continue
         for op, expr in _sites_in_line(line):
@@ -216,6 +211,7 @@ def classify_rounding(source_text: str, file: str = "") -> list[RoundingIssue]:
     decides whether its value credits the caller or the protocol, and that plus
     the rounding direction decides whether the caller unfairly gains.
     """
+    source_text = strip_noncode(source_text)
     spans = _function_spans(source_text)
     issues: list[RoundingIssue] = []
     for site in find_rounding_sites(source_text, file):
@@ -298,11 +294,11 @@ def _contract_spans(text: str) -> list[tuple[int, int]]:
 
 def find_precision_shapes(source_text: str, file: str = "") -> list[PrecisionIssue]:
     """Detect the well-known precision-loss shapes Slither does not report."""
+    source_text = strip_noncode(source_text)
     issues: list[PrecisionIssue] = []
 
     # 1. Division before multiplication (per line, comments stripped).
-    for i, raw in enumerate(source_text.splitlines(), 1):
-        line = _strip_comment(raw)
+    for i, line in enumerate(source_text.splitlines(), 1):
         if line.lstrip().startswith(("import", "pragma")):
             continue
         m = _DIVMUL_RE.search(line)

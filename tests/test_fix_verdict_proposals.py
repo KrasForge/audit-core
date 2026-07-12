@@ -65,3 +65,43 @@ def test_apply_writes_durable_overlay(tmp_path):
                              output_dir=tmp_path)
     overlay = json.loads((tmp_path / "rootcause-verdicts.json").read_text())
     assert overlay["verdicts"][0]["findingId"] == "F1"
+
+
+def test_apply_corrupt_overlay_not_silently_emptied(tmp_path):
+    # A corrupt durable overlay must NOT be reset to an empty base and
+    # overwritten — that would discard every previously recorded verdict.
+    overlay_path = tmp_path / "rootcause-verdicts.json"
+    corrupt = '{"verdicts": [ this is not valid json'
+    overlay_path.write_text(corrupt)
+
+    res = apply_rootcause_verdicts([{"findingId": "F1",
+                                     "rootCauseVerdict": "fixed-root-cause"}],
+                                   output_dir=tmp_path)
+
+    # Degraded result: nothing applied, and the original file is preserved
+    # byte-for-byte (NOT clobbered with an empty base).
+    assert res["appliedCount"] == 0
+    assert overlay_path.read_text() == corrupt
+    assert "corrupt" in res["notes"]
+    # The corrupt content is backed up aside for recovery.
+    assert (tmp_path / "rootcause-verdicts.corrupt.json").read_text() == corrupt
+
+
+def test_apply_missing_overlay_starts_fresh(tmp_path):
+    # A missing file (normal first run) still starts fresh with an empty base.
+    res = apply_rootcause_verdicts([{"findingId": "F1",
+                                     "rootCauseVerdict": "symptom-only"}],
+                                   output_dir=tmp_path)
+    assert res["appliedCount"] == 1
+    assert (tmp_path / "rootcause-verdicts.json").is_file()
+
+
+def test_apply_audit_trail_includes_raw_proposals(tmp_path):
+    apply_rootcause_verdicts([{"findingId": "F1",
+                               "rootCauseVerdict": "symptom-only",
+                               "rootCauseRationale": "only masks it"}],
+                             output_dir=tmp_path)
+    trail = json.loads(
+        (tmp_path / "rootcause-verdicts-applied.json").read_text())
+    assert "proposals" in trail  # raw input retained for recoverability
+    assert trail["proposals"]["F1"]["rootCauseVerdict"] == "symptom-only"

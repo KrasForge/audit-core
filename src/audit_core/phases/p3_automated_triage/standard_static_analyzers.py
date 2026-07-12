@@ -1240,60 +1240,6 @@ def _build_notes(threat_model: dict, attack_surface: dict) -> str:
     return "; ".join(parts)
 
 
-# ── LLM-assisted custom Semgrep rule generation ───────────────────────────
-
-_SOURCE_DIRS = ("src", "contracts", "solidity", "protocol")
-
-
-def _find_source_root(repo: Path) -> Path:
-    for d in _SOURCE_DIRS:
-        candidate = repo / d
-        if candidate.is_dir() and any(candidate.rglob("*.sol")):
-            return candidate
-    return repo
-
-
-def _collect_sources(repo: Path, *, max_chars: int = 120_000) -> str:
-    """Concatenate in-scope Solidity source for the LLM prompt."""
-    source_root = _find_source_root(repo)
-    parts: list[str] = []
-    total = 0
-    for sol in sorted(source_root.rglob("*.sol")):
-        if any(p in sol.parts for p in ("node_modules", "lib", "forge-std", "openzeppelin")):
-            continue
-        try:
-            text = sol.read_text(errors="replace")
-        except OSError:
-            continue
-        header = f"// ── {sol.relative_to(repo)} ──\n"
-        if total + len(header) + len(text) > max_chars:
-            break
-        parts.append(header + text)
-        total += len(header) + len(text)
-    return "\n\n".join(parts)
-
-
-def _collect_soroban_sources(repo: Path, *, max_chars: int = 120_000) -> str:
-    """Concatenate in-scope Rust/Soroban source for the LLM prompt."""
-    rs_root = _find_rs_source_root(repo)
-    parts: list[str] = []
-    total = 0
-    for rs in _collect_rs_source_files(rs_root):
-        try:
-            text = rs.read_text(errors="replace")
-        except OSError:
-            continue
-        text = re.sub(
-            r"#\[cfg\(test\)\]\s*mod\s+\w+\s*\{.*", "", text, flags=re.DOTALL,
-        )
-        header = f"// ── {rs.relative_to(repo)} ──\n"
-        if total + len(header) + len(text) > max_chars:
-            break
-        parts.append(header + text)
-        total += len(header) + len(text)
-    return "\n\n".join(parts)
-
-
 def run_semgrep_custom(
     repo: Path,
     rules_path: Path,

@@ -172,9 +172,14 @@ def apply_severity_decisions(
             continue
         set_keys: list[str] = []
         for key in ("finalSeverity", "justification", "overrides"):
-            if fields.get(key):
-                f[key] = fields[key]
-                set_keys.append(key)
+            if not fields.get(key):
+                continue
+            if f.get(key):  # never clobber a value the auditor already wrote
+                skipped.append({"findingId": fid, "field": key,
+                                "reason": "already set by auditor"})
+                continue
+            f[key] = fields[key]
+            set_keys.append(key)
         if set_keys:
             applied.append({"findingId": fid, "setKeys": set_keys,
                             "finalSeverity": f.get("finalSeverity", "")})

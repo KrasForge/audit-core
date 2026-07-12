@@ -301,8 +301,25 @@ class TestRunErc20Verifier:
         assert result == []
 
     def test_installed_with_token_files(self, tmp_path):
-        # Tested via orchestrator integration — tool binary not available in CI
-        pass
+        # #1682: exercise the installed + token-files path by mocking the tool
+        # binary presence (which) and the subprocess (run), so the non-conformant
+        # branch is asserted without the real erc20-verifier binary.
+        from unittest.mock import MagicMock, patch
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Token.sol").write_text("contract Token {}")
+        fake_result = MagicMock(stdout="Token.sol is non-conformant", stderr="")
+        with patch(
+            "audit_core.phases.p2_threat_modeling.environment_audit.which",
+            return_value="/usr/bin/erc20-verifier",
+        ), patch("audit_core.runner.run", return_value=fake_result) as mock_run:
+            result = _run_erc20_verifier(tmp_path, tmp_path, {"ercsDetected": ["ERC-20"]})
+        assert mock_run.called
+        assert len(result) == 1
+        assert "Token.sol" in result[0].assumption
+        assert "conform" in result[0].assumption.lower()
+        assert result[0].enforcedInCode is False
+        assert result[0].breakageConsequence
 
 
 # ── orchestrator with new features ─────────────────────────────────────────

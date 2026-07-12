@@ -19,6 +19,7 @@ import re
 from dataclasses import dataclass
 
 from ._solparse import line_of as _line_of
+from ._solparse import strip_noncode
 
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 _KECCAK_PACKED_RE = re.compile(r"keccak256\s*\(\s*abi\.encodePacked\s*\(")
@@ -27,7 +28,6 @@ _STR_BYTES_PARAM_RE = re.compile(
     r"\b(?:string|bytes)\b(?!\d)\s*(?:memory|calldata|storage)?\s+(\w+)")
 _ARRAY_PARAM_RE = re.compile(r"\b\w+\s*\[\s*\]\s*(?:memory|calldata|storage)?\s+(\w+)")
 _CODESIZE_RE = re.compile(r"\bextcodesize\s*\(|\.\s*code\s*\.\s*length|\bisContract\s*\(")
-_LINE_COMMENT_RE = re.compile(r"//.*$")
 # A dynamic-typed argument expression: a string literal, a `string` / dynamic
 # `bytes` value or cast. A fixed-width bytesNN (bytes32, ...) is NOT dynamic and
 # must not count toward a packed-encoding collision. (#1063)
@@ -91,10 +91,6 @@ class _Func:
     dynamic: frozenset[str]
     body: str
     start: int
-
-
-def _strip_comment(line: str) -> str:
-    return _LINE_COMMENT_RE.sub("", line)
 
 
 def _match(text: str, open_pos: int, opener: str, closer: str) -> int:
@@ -177,7 +173,7 @@ def _struct_fields(body: str) -> list[tuple[str, str]]:
     """Parse a Solidity struct body into ordered (type, name) fields."""
     fields: list[tuple[str, str]] = []
     for decl in body.split(";"):
-        toks = _strip_comment(decl).split()
+        toks = decl.split()
         if len(toks) >= 2 and toks[0] != "mapping":
             fields.append((toks[0], toks[-1]))
     return fields
@@ -300,6 +296,10 @@ def find_encoding_issues(sources: list[tuple[str, str]]) -> list[EncodingIssue]:
     """Flag encodePacked hash collisions and code-size EOA gates."""
     issues: list[EncodingIssue] = []
     for path, text in sources:
+        # Comments are blanked, but string literals are preserved: the EIP-712
+        # detections read type strings (a `TYPEHASH` literal, `EIP712Domain`),
+        # so stripping strings here would blind them.
+        text = strip_noncode(text, strings=False)
         for f in _functions(text):
             for km in _KECCAK_PACKED_RE.finditer(f.body):
                 packed = f.body.find("(", km.end() - 1)
@@ -314,8 +314,7 @@ def find_encoding_issues(sources: list[tuple[str, str]]) -> list[EncodingIssue]:
                         "the packed encoding is ambiguous so different inputs can "
                         "collide, use abi.encode for hashing"))
 
-        for i, raw in enumerate(text.splitlines(), 1):
-            line = _strip_comment(raw)
+        for i, line in enumerate(text.splitlines(), 1):
             m = _CODESIZE_RE.search(line)
             if m:
                 issues.append(EncodingIssue(

@@ -10,11 +10,12 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import strip_noncode
+
 # A narrowing cast uintN(<ident...>) / intN(<ident...>) of a non-literal value.
 # The operand must start with a letter/underscore so uint8(1) and constants are
 # not flagged. The SafeCast form .toUintN( has a capital U and does not match.
 _DOWNCAST_RE = re.compile(r"\b(u?int)(\d{1,3})\s*\(\s*([A-Za-z_])")
-_LINE_COMMENT_RE = re.compile(r"//.*$")
 
 
 @dataclass(frozen=True)
@@ -41,8 +42,7 @@ def find_unsafe_downcast(sources: list[tuple[str, str]]) -> list[ArithmeticIssue
     """Flag narrowing integer casts that silently truncate."""
     issues: list[ArithmeticIssue] = []
     for path, text in sources:
-        for i, raw in enumerate(text.splitlines(), 1):
-            line = _LINE_COMMENT_RE.sub("", raw)
+        for i, line in enumerate(strip_noncode(text).splitlines(), 1):
             if line.lstrip().startswith(("import", "pragma")):
                 continue
             for m in _DOWNCAST_RE.finditer(line):

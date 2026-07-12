@@ -88,3 +88,28 @@ def test_blocknum_time_unit_flagged():
 
 def test_safe_is_quiet():
     assert _shapes(SAFE) == set()
+
+
+# #1680: the entropy source appears only inside a block comment / string.
+COMMENT_ONLY = """
+contract C {
+    /* return uint256(block.prevrandao) % players.length; */
+    function ok() external pure {}
+}
+"""
+
+STRING_ONLY = """
+contract C {
+    function note() external pure returns (string memory) {
+        return "uint256(block.prevrandao) % n";
+    }
+}
+"""
+
+
+def test_block_comment_only_quiet():
+    assert _shapes(COMMENT_ONLY) == set()
+
+
+def test_string_literal_only_quiet():
+    assert _shapes(STRING_ONLY) == set()

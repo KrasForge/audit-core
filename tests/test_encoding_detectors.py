@@ -194,6 +194,22 @@ contract Plain {
 """
 
 
+# #1680: a commented-out encodePacked / codesize example is not live code. The
+# stripper blanks block comments but keeps string literals, so the EIP-712
+# TYPEHASH detections above (which read type strings) still fire.
+COMMENT_ONLY = """
+contract C {
+    /*
+    function id(string calldata a, string calldata b) external pure returns (bytes32) {
+        return keccak256(abi.encodePacked(a, b));
+    }
+    require(a.code.length == 0, "no contracts");
+    */
+    function ok() external pure {}
+}
+"""
+
+
 def _shapes(src: str) -> set[str]:
     return {i.shape for i in find_encoding_issues([("E.sol", src)])}
 
@@ -227,6 +243,10 @@ def test_abi_encode_quiet():
 
 def test_codesize_gate_flagged():
     assert "extcodesize-eoa-check" in _shapes(CODESIZE_GATE)
+
+
+def test_block_comment_only_quiet():
+    assert _shapes(COMMENT_ONLY) == set()
 
 
 # --- 9.13 typehash / struct-hash mismatch ----------------------------------

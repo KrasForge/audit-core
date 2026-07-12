@@ -47,6 +47,17 @@ def test_no_sink_when_nothing_drainable():
     assert "extract" not in caps
 
 
+def test_config_only_sink_without_custody_is_not_theft():
+    # A configured sink capacity but no drainable custody and no theft/drain/
+    # insolvency impact class must NOT be classified as a critical theft sink.
+    ctx = PathContext(config={"economics": {"sinkCapacityUsd": 250_000}},
+                      value_flow={}, findings=[])
+    caps = extract_capabilities(ctx)
+    assert "extract" in caps
+    assert caps["extract"].impact == "value-leak"
+    assert caps["extract"].impact != "theft"
+
+
 def test_reentrancy_capability_from_finding():
     ctx = PathContext(
         value_flow={"valueCustody": {"direct": [{"contract": "V"}]}},
@@ -105,6 +116,28 @@ def test_reentrancy_drain_path():
     drain = next(p for p in res["paths"] if p["pattern"] == "reentrancy-drain")
     assert drain["optimalSizeUsd"] == 0.0  # nothing to size
     assert drain["netProfitUsd"] > 0
+
+
+def test_config_only_sink_path_is_not_critical_theft():
+    # flash-loan + price lever + a configured sink, but no drainable custody and
+    # no theft/drain/insolvency finding: the path must be sized/emitted yet stay
+    # below Critical (a value-leak sink, not fund theft).
+    res = run_economic_paths(
+        {}, {},
+        {"economics": {
+            "flashLoanCapacityUsd": 50_000_000,
+            "poolDepthUsd": 2_000_000,
+            "sinkCapacityUsd": 5_000_000,
+            "priceSensitivity": 1.0,
+        }},
+        [],
+    )
+    path = next(p for p in res["paths"]
+                if p["pattern"] == "flashloan-oracle-manipulation")
+    assert path["profitable"] is True
+    assert path["severity"] != "critical"
+    assert path["severity"] == "medium"
+    assert res["maxSeverity"] != "critical"
 
 
 def test_paths_ranked_by_net_profit_descending():

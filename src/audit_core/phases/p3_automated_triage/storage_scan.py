@@ -12,6 +12,7 @@ import re
 from dataclasses import dataclass
 
 from ._solparse import line_of as _line_of
+from ._solparse import strip_noncode
 
 # mapping state variables (name captured); nested mappings are tolerated.
 _MAPPING_DECL_RE = re.compile(
@@ -46,6 +47,7 @@ def find_storage_issues(sources: list[tuple[str, str]]) -> list[StorageIssue]:
     """Flag whole-mapping deletes and uninitialized storage pointers."""
     issues: list[StorageIssue] = []
     for path, text in sources:
+        text = strip_noncode(text)
         mappings = set(_MAPPING_DECL_RE.findall(text))
 
         for m in _DELETE_RE.finditer(text):

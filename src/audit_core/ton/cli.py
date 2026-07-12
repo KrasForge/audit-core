@@ -132,9 +132,27 @@ def _cmd_ton_exploit_gen(args: argparse.Namespace) -> None:
     print(json.dumps(payload, indent=2))
 
 
+def _cmd_ton_dynamic(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.ton.dynamic.sandbox import run_dynamic
+
+    program = args.program.resolve()
+    if not program.is_dir():
+        sys.exit(f"error: {program} is not a directory")
+
+    output_dir = args.output_dir or (program / _DEFAULT_OUTPUT_DIR)
+    payload = run_dynamic(program, output_dir=output_dir, skip_tools=args.skip_tools)
+
+    out_path = (output_dir / TON_DIR / "dynamic.json").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(payload, indent=2))
+    print(json.dumps(payload, indent=2))
+
+
 def _cmd_ton_run(args: argparse.Namespace) -> None:
     """One-command pipeline: init -> fingerprint -> threat-model -> detect ->
-    build -> cargo-audit -> exploit-gen -> bridge.
+    build -> cargo-audit -> exploit-gen -> dynamic -> bridge.
 
     Each step is isolated in its own try/except so a failure is logged and the
     pipeline continues. All artefacts land under ``<output_dir>/ton/``. The
@@ -233,6 +251,15 @@ def _cmd_ton_run(args: argparse.Namespace) -> None:
     except Exception as exc:  # noqa: BLE001 — log and continue
         errors.append(f"exploit-gen: {exc}")
         print(f"[ton-run] exploit-gen failed: {exc}", file=sys.stderr)
+
+    try:
+        _step("dynamic")
+        from audit_core.ton.dynamic.sandbox import run_dynamic
+
+        _write("dynamic.json", run_dynamic(program, output_dir=output_dir, skip_tools=skip_tools))
+    except Exception as exc:  # noqa: BLE001 — log and continue
+        errors.append(f"dynamic: {exc}")
+        print(f"[ton-run] dynamic failed: {exc}", file=sys.stderr)
 
     try:
         _step("bridge")
@@ -349,12 +376,31 @@ def register(sub: argparse._SubParsersAction) -> None:
     )
     p_exp.set_defaults(func=_cmd_ton_exploit_gen)
 
+    p_dyn = sub.add_parser(
+        "ton-dynamic",
+        help=(
+            "Generate @ton/sandbox invariant harnesses (p5) from the p2 threat "
+            "model and run `blueprint test` into ton/dynamic.json (+ harnesses "
+            "under ton/dynamic/)"
+        ),
+    )
+    p_dyn.add_argument("program", type=Path, help="Path to the TON program or workspace")
+    p_dyn.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_dyn.add_argument(
+        "--skip-tools", action="store_true",
+        help="Do not invoke `blueprint test`; only emit the harness scaffolds",
+    )
+    p_dyn.set_defaults(func=_cmd_ton_dynamic)
+
     p_run = sub.add_parser(
         "ton-run",
         help=(
             "One-command pipeline: init -> fingerprint -> threat-model -> "
-            "detect -> build -> cargo-audit -> exploit-gen -> bridge, writing "
-            "all artefacts under ton/"
+            "detect -> build -> cargo-audit -> exploit-gen -> dynamic -> "
+            "bridge, writing all artefacts under ton/"
         ),
     )
     p_run.add_argument("program", type=Path, help="Path to the TON program or workspace")

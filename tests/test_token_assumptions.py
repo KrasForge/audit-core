@@ -110,6 +110,28 @@ class TestHardcodedDecimals:
         assert "hardcoded-decimals" not in _shapes(src)
 
 
+class TestCommentAndStringStripping:
+    # #1680: a raw transfer that appears only inside a block comment / string.
+    def test_block_comment_only_quiet(self):
+        src = """
+        contract C {
+            /* IERC20(t).transfer(to, amount); */
+            function ok() external pure {}
+        }
+        """
+        assert _shapes(src) == set()
+
+    def test_string_literal_only_quiet(self):
+        src = 'function note() external pure returns (string memory) {'\
+              ' return "IERC20(t).transfer(to, amount)"; }'
+        assert _shapes(src) == set()
+
+    def test_live_transfer_still_flagged(self):
+        # over-stripping guard: real code is still detected.
+        assert "unchecked-transfer" in _shapes(
+            "function f() external { IERC20(t).transfer(to, amount); }")
+
+
 def test_issue_to_dict_shape():
     issue = find_token_issues([("T.sol", "function f() external { IERC20(t).transfer(a, b); }")])[0]
     assert set(issue.to_dict()) == {"shape", "file", "line", "snippet", "rationale"}

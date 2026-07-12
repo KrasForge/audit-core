@@ -105,6 +105,7 @@ def test_all_tools_registered() -> None:
         "scan_all",
         "detector_benchmark",
         "token_scan", "signature_scan",
+        "process_defect_scan",
         "triage_workflow",
         "known_exploit_matching", "coverage_analysis",
         "review_prep", "review_workspace",
@@ -143,6 +144,7 @@ def test_all_tools_registered() -> None:
         "disclosure",
         "remediation_check", "remediation_review", "remediation_finalize",
         "monitoring_setup", "monitor_scaffold", "monitor_finalize",
+        "coverage_dashboard", "reaudit_delta",
         "scope_conflicts", "scope_signoff",
         "list_artifacts",
         "list_external_servers", "check_external_server_env",
@@ -465,6 +467,51 @@ def test_triage_workflow_tool(tmp_path: Path) -> None:
     # Verify full pipeline ran (3.2.1 → 3.2.2 → 3.2.3 → 3.2.4)
     assert "confirmedLeads" in data
     assert "dismissed" in data
+
+
+def test_process_defect_scan_tool_writes(tmp_path: Path) -> None:
+    # #1681 — CLI↔MCP parity: process-defect-scan folds class-36 findings into
+    # static-analysis.json, reading the Phase 0 readiness gate and 4.15 review.
+    _write(tmp_path / "src" / "Token.sol", "contract Token {}")
+    _write(
+        tmp_path / "audit-output" / "p0_scoping" / "intake.json",
+        json.dumps({"documentationReadiness": {"score": 1}}),
+    )
+    data = _call_tool("process_defect_scan", {"repo": str(tmp_path)})
+    assert isinstance(data, dict)
+    assert "runs" in data
+    out_path = (
+        tmp_path / "audit-output" / "p3_automated_triage" / "static-analysis.json"
+    )
+    assert out_path.exists()
+    assert any(
+        run.get("tool") == "process-defect-scan" for run in data["runs"]
+    )
+
+
+def test_coverage_dashboard_tool_writes(tmp_path: Path) -> None:
+    # #1681 — CLI↔MCP parity: coverage_dashboard degrades cleanly with no
+    # upstream artefacts and writes coverage.json.
+    data = _call_tool("coverage_dashboard", {"repo": str(tmp_path)})
+    assert isinstance(data, dict)
+    out_path = tmp_path / "audit-output" / "p8_reporting" / "coverage.json"
+    assert out_path.exists()
+
+
+def test_reaudit_delta_tool_writes(tmp_path: Path) -> None:
+    # #1681 — CLI↔MCP parity: reaudit_delta diffs a baseline findings file
+    # against current findings and writes reaudit-delta.json.
+    baseline = tmp_path / "baseline.json"
+    _write(baseline, json.dumps({"findings": [{"id": "F-1", "title": "old"}]}))
+    data = _call_tool(
+        "reaudit_delta", {"repo": str(tmp_path), "baseline": str(baseline)},
+    )
+    assert isinstance(data, dict)
+    assert "scope" in data
+    out_path = (
+        tmp_path / "audit-output" / "p10_monitoring" / "reaudit-delta.json"
+    )
+    assert out_path.exists()
 
 
 def test_test_prep_tool(tmp_path: Path) -> None:

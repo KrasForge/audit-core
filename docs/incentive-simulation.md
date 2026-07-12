@@ -13,8 +13,40 @@ now wraps two further postures around each one.
   (22.7), `auction-gaming` (22.9), `reward-gaming` (22.10),
   `tokenomics-solvency` (22.11) — and a bounded best-response search surfaces any
   strategy where honest participation is *not* dominant. Purely abstract: it
-  never runs against the real contracts. Input-sensitive — a well-backed /
-  well-secured target correctly surfaces nothing.
+  never runs against the real contracts. Input-sensitive **when a signal is
+  supplied** — a well-backed / well-secured target correctly surfaces nothing.
+
+### Honest gating: default-assumption vs candidate (#1679)
+
+No upstream phase currently emits the scalar payoff signals (`backingRatio`,
+`securityBudgetRatio`, `rewardIntensity`, `yieldCoverage`, `reflexivity`,
+`snipeAdvantage`, `collusionGain`, `priceShock`, `inflowDecay`), so on the
+**default path** a template runs on the adversarial-plausible `_DEFAULTS`, all
+tuned so the adversarial strategy dominates. To avoid advertising an
+input-sensitivity the default path does not have, `_signals` now also returns the
+set of keys that were *actually supplied* by a real source (fingerprint /
+value-flow / invariants / threat-model / `actors.json` / `--params`) rather than
+defaulted, and the engine marks each surfaced strategy accordingly via its
+`confidence` field:
+
+- **`candidate`** — at least one of the row's payoff-driving signals (its
+  `param_keys`) came from a real source. This is a genuine, evidence-backed
+  candidate for the 4.5 lane.
+- **`default-assumption`** — every payoff-driving signal fell back to `_DEFAULTS`
+  (no economic signal was provided for that row). The positive profit delta is an
+  artefact of the hardcoded default, so the row is surfaced as a *category-level
+  hypothesis to verify*, **not** a measured finding. Supplying the signal
+  (upstream artefact or `--params`) promotes the same row to `candidate`.
+
+The row is still surfaced, folded into `test-results.json`, and carries its
+`fidelityModel` — it is only *marked*, so the 4.5 lane sees the hypothesis and
+knows whether it rests on measured inputs or on defaults. `deviationGain` (22.1)
+stays genuinely gated: it defaults to 0 (honest dominant), so `rational-deviation`
+only surfaces once a real signal makes it fire and is therefore never a
+default-assumption row. The engine `notes` summarize how many surfaced rows rest
+on defaults. This is the honest-gating fix — the by-default input-sensitivity
+claim now holds because default-only rows are explicitly downgraded, not presented
+as evidence-driven.
 
 ## Deeper-fidelity models (#1649)
 

@@ -2719,7 +2719,6 @@ def _cmd_triage_workflow(args: argparse.Namespace) -> None:
 
     result = run_triage_workflow(
         static_analysis, threat_model, fingerprint, attack_surface,
-        repo=repo,
         output_dir=triage_dir,
     )
 

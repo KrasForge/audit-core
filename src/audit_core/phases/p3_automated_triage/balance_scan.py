@@ -17,6 +17,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import strip_noncode
+
 # ``address(this).balance`` and a ``.balanceOf(...)`` reading.
 _SELF_BAL = r"address\s*\(\s*this\s*\)\s*\.\s*balance"
 # ``.balanceOf(...)`` tolerating one level of nested parens, so the common
@@ -62,7 +64,7 @@ def find_balance_issues(sources: list[tuple[str, str]]) -> list[BalanceIssue]:
     """Flag balances trusted in equality checks or accounting arithmetic."""
     issues: list[BalanceIssue] = []
     for path, text in sources:
-        for lineno, line in enumerate(text.splitlines(), start=1):
+        for lineno, line in enumerate(strip_noncode(text).splitlines(), start=1):
             if _STRICT_RE.search(line):
                 issues.append(BalanceIssue(
                     "strict-balance-equality", path, lineno, line.strip(),

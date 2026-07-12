@@ -65,6 +65,23 @@ contract C {
 """
 
 
+# The trigger appears only inside a block comment / string — not live code.
+COMMENT_ONLY = """
+contract C {
+    /* require(address(this).balance == expected); */
+    function ok() external pure {}
+}
+"""
+
+STRING_ONLY = """
+contract C {
+    function note() external pure returns (string memory) {
+        return "address(this).balance == expected";
+    }
+}
+"""
+
+
 def _shapes(src: str) -> set[str]:
     return {i.shape for i in find_balance_issues([("C.sol", src)])}
 
@@ -95,6 +112,14 @@ def test_bare_read_quiet():
 
 def test_assignment_quiet():
     assert _shapes(ASSIGN) == set()
+
+
+def test_block_comment_only_quiet():
+    assert _shapes(COMMENT_ONLY) == set()
+
+
+def test_string_literal_only_quiet():
+    assert _shapes(STRING_ONLY) == set()
 
 
 def test_equality_beats_accounting_per_line():

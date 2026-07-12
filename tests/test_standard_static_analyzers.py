@@ -19,8 +19,6 @@ from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
     TOOL_NAMES,
     _build_filter_paths,
     _collect_rs_source_files,
-    _collect_soroban_sources,
-    _collect_sources,
     _detect_dangling_transient,
     _detect_lock_scope,
     _detect_lock_type,
@@ -1196,33 +1194,6 @@ class TestToolNames:
 MOD = "audit_core.phases.p3_automated_triage.standard_static_analyzers"
 
 
-# ── _collect_sources ───────────────────────────────────────────────────────
-
-
-class TestCollectSourcesSSA:
-    def test_collects_sol_files(self, tmp_path: Path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "A.sol").write_text("contract A {}")
-        (src / "B.sol").write_text("contract B {}")
-        result = _collect_sources(tmp_path)
-        assert "contract A" in result
-        assert "contract B" in result
-
-    def test_skips_node_modules(self, tmp_path: Path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "A.sol").write_text("contract A {}")
-        nm = tmp_path / "node_modules"
-        nm.mkdir()
-        (nm / "Dep.sol").write_text("contract Dep {}")
-        result = _collect_sources(tmp_path)
-        assert "contract A" in result
-        assert "Dep" not in result
-
-    def test_empty_repo(self, tmp_path: Path):
-        result = _collect_sources(tmp_path)
-        assert result == ""
 
 
 
@@ -2562,37 +2533,6 @@ class TestScanSorobanAuthScope:
         assert "authFindings" in d
 
 
-# ── _collect_soroban_sources ──────────────────────────────────────────────
-
-
-class TestCollectSorobanSources:
-    def test_collects_rs(self, tmp_path: Path):
-        _write(tmp_path / "src" / "lib.rs", "pub fn transfer() {}")
-        result = _collect_soroban_sources(tmp_path)
-        assert "pub fn transfer" in result
-
-    def test_strips_tests(self, tmp_path: Path):
-        _write(
-            tmp_path / "src" / "lib.rs",
-            "pub fn transfer() {}\n\n#[cfg(test)]\nmod tests {\n  fn test_it() {}\n}\n",
-        )
-        result = _collect_soroban_sources(tmp_path)
-        assert "transfer" in result
-        assert "test_it" not in result
-
-    def test_skips_target(self, tmp_path: Path):
-        _write(tmp_path / "target" / "debug" / "build.rs", "build junk")
-        _write(tmp_path / "src" / "lib.rs", "pub fn ok() {}")
-        result = _collect_soroban_sources(tmp_path)
-        assert "build junk" not in result
-
-    def test_empty(self, tmp_path: Path):
-        assert _collect_soroban_sources(tmp_path) == ""
-
-    def test_max_chars(self, tmp_path: Path):
-        _write(tmp_path / "src" / "big.rs", "x" * 200)
-        result = _collect_soroban_sources(tmp_path, max_chars=100)
-        assert len(result) <= 300
 
 
 # ── orchestrator Soroban dispatch ─────────────────────────────────────────
