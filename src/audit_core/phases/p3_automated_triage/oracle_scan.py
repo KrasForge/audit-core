@@ -7,6 +7,13 @@ High-frequency, high-severity oracle bug classes Slither does not flag:
   manipulable (`spot-price`);
 * a **pull-based** oracle (Pyth) read through `getPriceUnsafe` or without checking
   the confidence band / bounding the age (`pull-oracle-*`, bug class 4.11-4.12);
+* a **pull-based** oracle `updatePriceFeeds` whose fee is not quoted via
+  `getUpdateFee` or whose excess is not refunded, so the update griefs / reverts
+  (`pull-oracle-update-fee-griefing`, bug class 4.13);
+* a **pull-based** oracle whose signed `expo` scaling drops the sign, or whose
+  per-publisher trust set (RedStone signers / API3 dAPI mapping) is assigned
+  without access control (`pull-oracle-expo-mishandled`,
+  `pull-oracle-publisher-trust-unbounded`, bug class 4.14);
 * an **optimistic** (assert-and-dispute / UMA) oracle whose assertion result is
   read before it settles (`optimistic-oracle-unsettled-read`, bug class 4.15).
 
@@ -43,6 +50,8 @@ class OracleIssue:
 
     shape: str      # stale-oracle | spot-price | pull-oracle-unsafe-read
     #                 | pull-oracle-confidence-ignored | pull-oracle-nonatomic-update
+    #                 | pull-oracle-update-fee-griefing | pull-oracle-expo-mishandled
+    #                 | pull-oracle-publisher-trust-unbounded
     #                 | optimistic-oracle-unsettled-read
     file: str
     line: int
@@ -76,6 +85,30 @@ def _func_bodies(text: str) -> list[tuple[str, str, int]]:
                     break
             j += 1
         out.append((m.group(1), text[brace:j + 1], text.count("\n", 0, m.start()) + 1))
+    return out
+
+
+def _func_sig_bodies(text: str) -> list[tuple[str, str, int]]:
+    """Like ``_func_bodies`` but the returned text includes the function
+    signature, so a modifier such as ``onlyOwner`` (which sits before the ``{``)
+    is visible to a detector that reasons about access control."""
+    out: list[tuple[str, str, int]] = []
+    for m in _FUNC_RE.finditer(text):
+        brace = text.find("{", m.end())
+        semi = text.find(";", m.end())
+        if brace == -1 or (semi != -1 and semi < brace):
+            continue
+        depth, j = 0, brace
+        while j < len(text):
+            if text[j] == "{":
+                depth += 1
+            elif text[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        out.append((m.group(1), text[m.start():j + 1],
+                    text.count("\n", 0, m.start()) + 1))
     return out
 
 
@@ -190,6 +223,149 @@ def find_pull_oracle(sources: list[tuple[str, str]]) -> list[OracleIssue]:
     return issues
 
 
+# -- pull-oracle update-fee griefing (Pyth) — bug class 4.13 -----------------
+
+# A payable updatePriceFeeds call (the fee-carrying entry point);
+# updatePriceFeedsIfNecessary is the same surface.
+_PYTH_UPDATE_FEE_CALL_RE = re.compile(r"updatePriceFeeds(?:IfNecessary)?\s*[{(]")
+# The exact fee being quoted from the update payload — the only correct source.
+_GET_UPDATE_FEE_RE = re.compile(r"getUpdateFee\s*\(")
+# The full msg.value forwarded to Pyth rather than the quoted fee.
+_FORWARD_MSGVALUE_RE = re.compile(
+    r"updatePriceFeeds(?:IfNecessary)?\s*\{\s*value\s*:\s*msg\.value\s*\}")
+# The excess (msg.value - fee) being refunded to the caller.
+_FEE_REFUND_RE = re.compile(
+    r"\brefund"
+    r"|msg\.sender\.call\s*\{\s*value\s*:"
+    r"|payable\s*\([^)]*\)\s*\.\s*transfer\s*\("
+    r"|\.transfer\s*\(\s*msg\.value\s*-"
+    r"|sendValue\s*\("
+    r"|msg\.value\s*-\s*fee",
+    re.IGNORECASE)
+
+
+def find_pull_oracle_fee(sources: list[tuple[str, str]]) -> list[OracleIssue]:
+    """Flag Pyth updatePriceFeeds fee / refund griefing (bug class 4.13)."""
+    issues: list[OracleIssue] = []
+    for path, text in sources:
+        if not _PULL_SCOPE_RE.search(text):
+            continue
+        for name, body, line in _func_bodies(text):
+            if not _PYTH_UPDATE_FEE_CALL_RE.search(body):
+                continue
+            # A — the fee is never quoted from the payload; a hardcoded or full
+            # msg.value is forwarded, so an under-fee reverts (forcing a stale
+            # read) and an over-fee is stranded. getUpdateFee is the exact fee.
+            if not _GET_UPDATE_FEE_RE.search(body):
+                issues.append(OracleIssue(
+                    "pull-oracle-update-fee-griefing", path, line,
+                    f"function {name}",
+                    "Pyth updatePriceFeeds is called without quoting the required "
+                    "fee via getUpdateFee; a wrong msg.value makes the update revert "
+                    "(forcing a stale read) and any excess is stranded — quote the "
+                    "fee with getUpdateFee and forward exactly that",
+                ))
+            # B — the fee is quoted but the full msg.value is forwarded with no
+            # refund of the excess, so over-payment (or a sponsored/relayed value)
+            # is lost and the sponsored update path can revert with no fallback.
+            elif _FORWARD_MSGVALUE_RE.search(body) and not _FEE_REFUND_RE.search(body):
+                issues.append(OracleIssue(
+                    "pull-oracle-update-fee-griefing", path, line,
+                    f"function {name}",
+                    "Pyth updatePriceFeeds forwards the full msg.value and never "
+                    "refunds the excess over getUpdateFee; over-payment is stranded "
+                    "and the sponsored update path can revert with no fallback — "
+                    "forward exactly the quoted fee and refund msg.value - fee",
+                ))
+    return issues
+
+
+# -- pull-oracle exponent / publisher trust — bug class 4.14 -----------------
+
+# Pyth's price.expo is a *signed* int32 (almost always negative); scaling that
+# treats it as unsigned silently drops the sign and mis-scales the price.
+_EXPO_UNSIGNED_CAST_RE = re.compile(r"uint\d*\s*\(\s*[^)]*\bexpo\b")
+_POW10_RE = re.compile(r"10\s*\*\*")
+# A sign-correct branch on the exponent (multiply vs divide by 10 ** |expo|).
+_EXPO_SIGN_GUARD_RE = re.compile(
+    r"\bexpo\s*<\s*(?:0|int)|\bexpo\s*>=?\s*(?:0|int)|\bexpo\s*>\s*(?:0|int)"
+    r"|\bexpo\s*==\s*0|0\s*[<>]=?\s*\w*expo")
+
+
+def find_pull_oracle_expo(sources: list[tuple[str, str]]) -> list[OracleIssue]:
+    """Flag Pyth signed-exponent scaling applied without sign handling (4.14)."""
+    issues: list[OracleIssue] = []
+    for path, text in sources:
+        if not _PULL_SCOPE_RE.search(text):
+            continue
+        for name, body, line in _func_bodies(text):
+            # An unsigned cast of expo feeding a 10 ** scale is the concrete bug.
+            if not (_EXPO_UNSIGNED_CAST_RE.search(body) and _POW10_RE.search(body)):
+                continue
+            # Safe iff the sign of expo is branched on before scaling.
+            if _EXPO_SIGN_GUARD_RE.search(body):
+                continue
+            issues.append(OracleIssue(
+                "pull-oracle-expo-mishandled", path, line, f"function {name}",
+                "Pyth price.expo (a signed int32, normally negative) is cast to an "
+                "unsigned type and applied in a 10** scaling with no sign-correct "
+                "branch (expo < 0); the exponent sign is dropped, so the price is "
+                "mis-scaled by orders of magnitude — branch on expo's sign and "
+                "multiply or divide by 10 ** abs(expo) accordingly",
+            ))
+    return issues
+
+
+# RedStone authorised-signer sets and API3 dAPI / proxy mappings — the
+# publisher-trust surface distinct from Pyth.
+_PUBLISHER_SCOPE_RE = re.compile(
+    r"authorisedSigners|uniqueSignersThreshold|getUniqueSignersThreshold"
+    r"|getAuthorisedSignerIndex|\bRedStone|\bredstone|dapiName|\bdAPI\b"
+    r"|readDataFeedWithDapiNameHash|readDataFeedWithId|\bApi3|\bapi3",
+    re.IGNORECASE)
+# The trust set being assigned: signer allow-list / unique-signer threshold, or
+# the API3 dAPI-name / data-feed-id / proxy mapping.
+_TRUST_ASSIGN_RE = re.compile(
+    r"authorisedSigners\s*\[[^\]]*\]\s*=(?!=)"
+    r"|uniqueSignersThreshold\s*=(?!=)"
+    r"|dapiNameToDataFeedId\s*\[[^\]]*\]\s*=(?!=)"
+    r"|dapiName\s*=(?!=)"
+    r"|dataFeedId\s*=(?!=)"
+    r"|\bproxy\s*=(?!=)"
+    r"|setProxy\s*\(",
+    re.IGNORECASE)
+# An access-control / verification guard on the setter (modifier or inline).
+_TRUST_GUARD_RE = re.compile(
+    r"onlyOwner|onlyRole|onlyGovernance|onlyAdmin|onlyManager|_checkOwner"
+    r"|hasRole|require\s*\(\s*msg\.sender\s*==|msg\.sender\s*==\s*owner",
+    re.IGNORECASE)
+
+
+def find_pull_oracle_publisher_trust(
+    sources: list[tuple[str, str]],
+) -> list[OracleIssue]:
+    """Flag RedStone/API3 publisher trust sets assigned without a guard (4.14)."""
+    issues: list[OracleIssue] = []
+    for path, text in sources:
+        if not _PUBLISHER_SCOPE_RE.search(text):
+            continue
+        for name, body, line in _func_sig_bodies(text):
+            if not _TRUST_ASSIGN_RE.search(body):
+                continue
+            if _TRUST_GUARD_RE.search(body):
+                continue
+            issues.append(OracleIssue(
+                "pull-oracle-publisher-trust-unbounded", path, line,
+                f"function {name}",
+                "the pull-oracle publisher trust set (RedStone authorised signers / "
+                "unique-signer threshold, or the API3 dAPI-name / proxy mapping) is "
+                "assigned with no access-control or bound check; anyone can point "
+                "the feed at an attacker-controlled signer set or dAPI — restrict "
+                "the setter and require a minimum verified publisher threshold",
+            ))
+    return issues
+
+
 # -- optimistic (assert-and-dispute) oracles (UMA) — bug class 4.15 ----------
 
 _OO_SCOPE_RE = re.compile(
@@ -229,7 +405,10 @@ def find_optimistic_oracle(sources: list[tuple[str, str]]) -> list[OracleIssue]:
 def find_oracle_issues(sources: list[tuple[str, str]]) -> list[OracleIssue]:
     """All oracle detectors combined."""
     return (find_stale_oracle(sources) + find_spot_price(sources)
-            + find_pull_oracle(sources) + find_optimistic_oracle(sources))
+            + find_pull_oracle(sources) + find_pull_oracle_fee(sources)
+            + find_pull_oracle_expo(sources)
+            + find_pull_oracle_publisher_trust(sources)
+            + find_optimistic_oracle(sources))
 
 
 # -- static-analysis output --------------------------------------------------
@@ -244,6 +423,13 @@ from audit_core.models import (  # noqa: E402
 )
 
 _DASP = "oracle-manipulation"
+# The pull-oracle fee / exponent / publisher-trust shapes (4.13-4.14) map to the
+# price-manipulation category; the rest stay under oracle-manipulation.
+_CATEGORY = {
+    "pull-oracle-update-fee-griefing": "price-manipulation",
+    "pull-oracle-expo-mishandled": "price-manipulation",
+    "pull-oracle-publisher-trust-unbounded": "price-manipulation",
+}
 # Per-shape (severity, confidence). Chainlink / spot keep their original
 # high / medium; the pull and optimistic shapes are calibrated to their signal.
 _META = {
@@ -252,6 +438,9 @@ _META = {
     "pull-oracle-unsafe-read": ("high", "medium"),
     "pull-oracle-confidence-ignored": ("medium", "medium"),
     "pull-oracle-nonatomic-update": ("medium", "low"),
+    "pull-oracle-update-fee-griefing": ("medium", "medium"),
+    "pull-oracle-expo-mishandled": ("high", "medium"),
+    "pull-oracle-publisher-trust-unbounded": ("medium", "low"),
     "optimistic-oracle-unsettled-read": ("medium", "low"),
 }
 
@@ -260,9 +449,10 @@ def scan_findings(sources: list[tuple[str, str]]) -> list[StaticAnalysisFinding]
     out: list[StaticAnalysisFinding] = []
     for issue in find_oracle_issues(sources):
         sev, conf = _META.get(issue.shape, ("high", "medium"))
+        tag = _CATEGORY.get(issue.shape, _DASP)
         out.append(StaticAnalysisFinding(
             detector=issue.shape, severity=sev, file=issue.file, line=issue.line,
-            description=f"[{_DASP}] {issue.rationale}", confidence=conf))
+            description=f"[{tag}] {issue.rationale}", confidence=conf))
     return out
 
 
