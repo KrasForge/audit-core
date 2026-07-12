@@ -130,13 +130,20 @@ def mixed_equilibria(row_payoffs: Matrix, col_payoffs: Matrix) -> int | None:
     Import-guarded enrichment only: never affects the pure-Python verdict, so the
     engine behaves identically with or without nashpy installed."""
     try:
+        import warnings
+
         import nashpy  # type: ignore[import-untyped, import-not-found]
         import numpy as np  # type: ignore[import-untyped, import-not-found]
     except Exception:
         return None
     try:
         game = nashpy.Game(np.array(row_payoffs), np.array(col_payoffs))
-        return sum(1 for _ in game.support_enumeration())
+        # Small templated games are frequently degenerate; nashpy emits a
+        # RuntimeWarning about that. The count is enrichment only (the
+        # pure-Python verdict is authoritative), so silence the noise.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            return sum(1 for _ in game.support_enumeration())
     except Exception:
         return None
 
