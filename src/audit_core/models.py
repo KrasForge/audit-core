@@ -3299,6 +3299,66 @@ class EconomicAttackPaths:
         return asdict(self)
 
 
+# ── Phase 6C — Author-field proposals (MCP prepare/apply, posture B) ──────
+
+
+@dataclass
+class AuthorFieldTask:
+    """One 6C author-field drafting task handed to an MCP client's model.
+
+    ``targetFields`` are the empty ``ValidatedFinding`` author fields the agent
+    should draft; ``context`` bundles everything the agent needs to reason
+    (the finding metadata, its PoC scaffold, economics, access signals, the
+    matched p5 violation, and source pointers it can read from the repo).
+    """
+
+    findingId: str = ""
+    title: str = ""
+    classification: str = ""
+    status: str = ""
+    targetFields: list[str] = field(default_factory=list)
+    context: dict = field(default_factory=dict)
+    instructions: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class AuthorFieldTasks:
+    """Container of 6C author-field tasks — the *prepare* half of the posture-B
+    MCP handshake. The framework emits this deterministically (no LLM call); the
+    connected agent reasons over each task and returns proposals that the *apply*
+    tool merges back. ``schemaHint`` documents the shape of each target field.
+    """
+
+    tasks: list[AuthorFieldTask] = field(default_factory=list)
+    taskCount: int = 0
+    schemaHint: dict = field(default_factory=dict)
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class AuthorFieldApplyResult:
+    """Audit record of the *apply* half: which agent-proposed author fields were
+    merged into ``validated-findings.json`` (fill-empty-only, never clobbering a
+    confirmed value). ``applied`` lists ``{findingId, filledFields}``; ``skipped``
+    records proposals that were dropped (unknown finding, or a field already
+    authored) so proposed ≠ confirmed stays auditable.
+    """
+
+    applied: list = field(default_factory=list)
+    skipped: list = field(default_factory=list)
+    appliedCount: int = 0
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
 # ── Phase 7A — Automated Severity Prep ───────────────────────────────────
 
 

@@ -18,7 +18,7 @@ DEFAULT_OUTPUT_DIR = "audit-output"
 
 def _load_json(
     explicit: Path | None,
-    primary: Path,
+    primary: Path | None,
     fallback: Path | None,
     label: str,
 ) -> dict:
@@ -4333,6 +4333,57 @@ def _findings_list(loaded: object) -> list:
     return []
 
 
+def _cmd_author_fields_prepare(args: argparse.Namespace) -> None:
+    from audit_core.phases.p6_exploit_development.author_proposals import (
+        prepare_author_field_tasks,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p6_dir = output_dir / "p6_exploit_development"
+
+    validated = _load_json(
+        args.validated_findings, p6_dir / "validated-findings.json",
+        None, "validated-findings.json",
+    )
+    test_results = _load_json(
+        args.test_results, output_dir / "p5_dynamic_analysis" / "test-results.json",
+        None, "test-results.json",
+    )
+    result = prepare_author_field_tasks(
+        validated or {}, test_results or None, output_dir=p6_dir,
+    )
+    _emit(p6_dir / "author-field-tasks.json", result,
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_author_fields_apply(args: argparse.Namespace) -> None:
+    from audit_core.phases.p6_exploit_development.author_proposals import (
+        apply_author_field_proposals,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p6_dir = output_dir / "p6_exploit_development"
+
+    validated = _load_json(
+        args.validated_findings, p6_dir / "validated-findings.json",
+        None, "validated-findings.json",
+    )
+    proposals = _load_json(
+        args.proposals, None, None, "author-field proposals",
+    )
+    result = apply_author_field_proposals(
+        validated or {}, proposals or [], output_dir=p6_dir,
+    )
+    _emit(p6_dir / "author-field-proposals.json", result["apply"],
+          markdown=getattr(args, "markdown", False))
+
+
 def _cmd_pack_bridge(args: argparse.Namespace) -> None:
     """Findings bridge — normalise a pack's findings.json into validated-findings.json."""
     from audit_core.pack_bridge import bridge_findings
@@ -8086,6 +8137,48 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_ep.set_defaults(func=_cmd_economic_paths)
+
+    # ── 6C author-field proposals (MCP prepare/apply handshake) ────────────
+    p_afp = sub.add_parser(
+        "author-fields-prepare",
+        aliases=["afp"],
+        help="Phase 6C — prepare author-field drafting tasks for an agent "
+             "→ author-field-tasks.json (no LLM call)",
+    )
+    p_afp.add_argument("repo", type=Path, help="Path to the target repository")
+    p_afp.add_argument(
+        "--validated-findings", type=Path, default=None, dest="validated_findings",
+    )
+    p_afp.add_argument(
+        "--test-results", type=Path, default=None, dest="test_results",
+    )
+    p_afp.add_argument("--markdown", action="store_true")
+    p_afp.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_afp.set_defaults(func=_cmd_author_fields_prepare)
+
+    p_afa = sub.add_parser(
+        "author-fields-apply",
+        aliases=["afa"],
+        help="Phase 6C — apply agent-drafted author fields into "
+             "validated-findings.json (fill-empty-only)",
+    )
+    p_afa.add_argument("repo", type=Path, help="Path to the target repository")
+    p_afa.add_argument(
+        "--proposals", type=Path, required=True,
+        help="JSON file of author-field proposals (list of {findingId, <fields>})",
+    )
+    p_afa.add_argument(
+        "--validated-findings", type=Path, default=None, dest="validated_findings",
+    )
+    p_afa.add_argument("--markdown", action="store_true")
+    p_afa.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_afa.set_defaults(func=_cmd_author_fields_apply)
 
     # ── pack-bridge (findings bridge) ────────────────────────────────
     p_pb = sub.add_parser(
