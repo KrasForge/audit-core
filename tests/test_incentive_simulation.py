@@ -375,3 +375,179 @@ def test_render_surfaces_fork_validation(tmp_path, monkeypatch):
     md = render("incentive-simulation.json", r)
     assert "Posture-C sim-harnesses" in md
     assert "unknown" in md
+
+
+# -- equilibrium solver unit tests -------------------------------------------
+
+
+def test_equilibrium_prisoners_dilemma_honest_not_dominant():
+    # Classic prisoner's dilemma: "deviate" strictly dominates "cooperate/honest".
+    from audit_core.phases.p5_dynamic_analysis.equilibrium import solve_game
+
+    # rows/cols = (honest, deviate); honest is index 0.
+    payoffs = [
+        [3.0, 0.0],   # honest vs {honest, deviate}
+        [5.0, 1.0],   # deviate vs {honest, deviate}
+    ]
+    res = solve_game(payoffs, honest_index=0, labels=("honest", "deviate"))
+    assert res.honest_dominant is False
+    assert res.honest_nash_stable is False
+    assert res.honest_strictly_dominated is True     # iterated strict dominance
+    assert res.best_deviation == 1                   # deviate beats honest
+    # the only pure Nash is mutual deviation (1, 1)
+    assert (1, 1) in res.pure_nash
+    assert (0, 0) not in res.pure_nash
+    # pure-Python path is exercised whenever nashpy is absent
+    assert res.method in ("pure-python", "nashpy")
+
+
+def test_equilibrium_stable_game_returns_honest_dominant():
+    # A game where honest weakly dominates: honest is a best response in every
+    # column and (honest, honest) is a pure Nash.
+    from audit_core.phases.p5_dynamic_analysis.equilibrium import solve_game
+
+    payoffs = [
+        [2.0, 2.0],   # honest is the best response everywhere
+        [1.0, 0.0],   # deviate is strictly worse
+    ]
+    res = solve_game(payoffs, honest_index=0)
+    assert res.honest_dominant is True
+    assert res.honest_nash_stable is True
+    assert res.honest_strictly_dominated is False
+    assert res.best_deviation is None
+    assert (0, 0) in res.pure_nash
+
+
+def test_equilibrium_iterated_strict_dominance_elimination():
+    # Honest survives iterated elimination of strictly dominated strategies while
+    # a dominated deviation is removed; honest is the unique surviving best move.
+    from audit_core.phases.p5_dynamic_analysis import equilibrium
+
+    payoffs = [
+        [4.0, 4.0],   # honest
+        [3.0, 1.0],   # a strictly dominated deviation (removed by IESDS)
+    ]
+    rows, _cols = equilibrium._iesds(payoffs, equilibrium._transpose(payoffs))
+    assert rows == [0]                               # only honest survives
+    res = equilibrium.solve_game(payoffs, honest_index=0)
+    assert res.honest_dominant is True
+
+
+def test_equilibrium_is_deterministic():
+    from audit_core.phases.p5_dynamic_analysis.equilibrium import solve_game
+
+    payoffs = [[1.0, 0.0], [1.25, 0.5]]
+    a = solve_game(payoffs, honest_index=0)
+    b = solve_game(payoffs, honest_index=0)
+    assert a.best_deviation == b.best_deviation
+    assert a.detail == b.detail
+    assert a.pure_nash == b.pure_nash
+
+
+# -- 22.1 rational-deviation template ----------------------------------------
+
+
+def test_rational_deviation_surfaces_when_deviation_dominates(tmp_path):
+    # A broad economic protocol whose payoffs make a unilateral deviation
+    # strictly beat honest participation: honest is not the dominant strategy.
+    r = run_incentive_simulation(
+        tmp_path, fingerprint={"category": "amm"},
+        params={"deviationGain": 0.3})
+    s = next(x for x in r["strategies"] if x["id"] == "rational-deviation")
+    assert s["bugClass"] == "22.1"
+    assert s["actor"] == "participant"
+    assert s["honestIsDominant"] is False
+    assert s["profitDelta"] > 0
+    assert s["adversarialPayoff"] > s["honestPayoff"]
+    assert "deviationGain" in s["parameters"]
+    assert s["assumption"]
+    assert s["trace"] and s["trace"][0]["action"] == "deviate-from-protocol"
+
+
+def test_rational_deviation_quiet_on_incentive_compatible_mechanism(tmp_path):
+    # An incentive-compatible mechanism (no unilateral deviation pays) evaluates
+    # the template but surfaces nothing — honest is (weakly) dominant.
+    r = run_incentive_simulation(
+        tmp_path, fingerprint={"category": "amm"},
+        params={"deviationGain": 0.0})
+    assert r["templatesEvaluated"] >= 1              # the template was evaluated...
+    assert "rational-deviation" not in _ids(r)       # ...but honest was dominant
+
+
+def test_rational_deviation_quiet_by_default(tmp_path):
+    # Default deviationGain is 0 — the general check does not flag every economic
+    # protocol; it fires only when a deviation-gain signal says honest is not IC.
+    r = run_incentive_simulation(tmp_path, fingerprint={"category": "governance"})
+    assert "rational-deviation" not in _ids(r)
+
+
+def test_rational_deviation_profit_tracks_signal(tmp_path):
+    big = run_incentive_simulation(
+        tmp_path, fingerprint={"category": "amm"}, params={"deviationGain": 0.4})
+    small = run_incentive_simulation(
+        tmp_path, fingerprint={"category": "amm"}, params={"deviationGain": 0.1})
+    s_big = next(x for x in big["strategies"] if x["id"] == "rational-deviation")
+    s_small = next(x for x in small["strategies"] if x["id"] == "rational-deviation")
+    assert s_big["profitDelta"] > s_small["profitDelta"]
+
+
+# -- 22.9 auction-gaming template --------------------------------------------
+
+
+def test_auction_gaming_surfaces_on_snipeable_auction(tmp_path):
+    # A snipeable auction (last-look timing edge) — sniping strictly beats an
+    # honest sealed bid.
+    r = run_incentive_simulation(tmp_path, fingerprint={"category": "auction"})
+    s = next(x for x in r["strategies"] if x["id"] == "auction-gaming")
+    assert s["bugClass"] == "22.9"
+    assert s["actor"] == "bidder"
+    assert s["honestIsDominant"] is False
+    assert s["profitDelta"] > 0
+    assert s["adversarialPayoff"] > s["honestPayoff"]
+    assert s["trace"][0]["action"] in ("bid-snipe", "collude-ring")
+
+
+def test_auction_gaming_activates_on_marker(tmp_path):
+    r = run_incentive_simulation(
+        tmp_path, value_flow={"flows": ["batch settle window"]})
+    assert "auction-gaming" in _ids(r)
+
+
+def test_auction_gaming_quiet_on_sealed_bid_commit_reveal(tmp_path):
+    # A sealed-bid / commit-reveal / sealed-batch mechanism removes the last-look
+    # edge and any collusion surplus: honest bidding is dominant, nothing surfaces.
+    r = run_incentive_simulation(
+        tmp_path, fingerprint={"category": "auction"},
+        params={"snipeAdvantage": 0.0, "collusionGain": 0.0})
+    assert r["templatesEvaluated"] >= 1
+    assert "auction-gaming" not in _ids(r)
+
+
+def test_auction_gaming_collusion_dominates_when_no_snipe_edge(tmp_path):
+    # With no timing edge but a collusion surplus, the ring strategy is the best
+    # deviation.
+    r = run_incentive_simulation(
+        tmp_path, fingerprint={"category": "auction"},
+        params={"snipeAdvantage": 0.0, "collusionGain": 0.2})
+    s = next(x for x in r["strategies"] if x["id"] == "auction-gaming")
+    assert s["trace"][0]["action"] == "collude-ring"
+
+
+def test_auction_gaming_folds_and_scaffolds(tmp_path, monkeypatch):
+    from audit_core.phases.p5_dynamic_analysis import sim_harness
+
+    monkeypatch.setattr(sim_harness, "which", lambda _name: False)
+    outdir = tmp_path / "out"
+    r = run_incentive_simulation(
+        tmp_path, fingerprint={"category": "auction", "protocol": "AcmeAuction"},
+        output_dir=outdir)
+    s = next(x for x in r["strategies"] if x["id"] == "auction-gaming")
+    content = (tmp_path / s["harnessPath"]).read_text()
+    assert "AcmeAuction" in content
+    assert "22.9" in content
+    assert "forge test" in content
+    # folded as an adversarial suite run tagged with the class-22 row
+    folded = fold_into_test_results(None, r)
+    assert any(
+        run["property"] == "22.9" for run in folded["testRuns"]
+        if run["tool"] == "incentive-simulation")
