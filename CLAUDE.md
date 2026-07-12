@@ -64,7 +64,8 @@ only the load-bearing tools.
   i.e. the whole control surface at ~10-20% of the raw-source tokens. Read it to
   orient (what exists, what calls what, which functions to review) and open a
   function's *full* body from the real source only when you actually need it.
-  Covers Solidity plus the brace-based packs (Rust, Cairo, Move, Sway, Aiken).
+  Covers Solidity plus the brace-based packs (Rust, Cairo, Move, Sway, Aiken,
+  TON FunC + Tact).
 - **Ecosystem packs** (non-EVM) are self-contained under `src/audit_core/<pack>/`
   and expose `<pack>-*` subcommands (Solana, Cairo, Move, CosmWasm, ink!,
   Soroban, Stylus, Sway, TON, Cardano, rust_wasm) — fingerprint, detect,
