@@ -5,6 +5,12 @@ form is ambiguous, so different inputs can collide and defeat signature or Merkl
 checks) and gating on code size to block contracts (bypassable from a caller's
 constructor, where code size is still zero). Source-level pass, folds into
 triage.
+
+Also carries the EIP-712 struct-hashing sub-detections (taxonomy 9.13–9.15), which
+map to the ``signature-replay`` bug class: a ``TYPEHASH`` string whose fields don't
+match the struct / the ``abi.encode`` data (9.13), a dynamic / array / nested-struct
+member encoded raw instead of ``keccak256``-hashed (9.14), and a cached
+``DOMAIN_SEPARATOR`` that is never rebuilt when ``block.chainid`` changes (9.15).
 """
 
 from __future__ import annotations
@@ -25,12 +31,44 @@ _LINE_COMMENT_RE = re.compile(r"//.*$")
 # must not count toward a packed-encoding collision. (#1063)
 _DYNAMIC_EXPR_RE = re.compile(r'"|\bstring\b|\bbytes\b(?!\d)')
 
+# -- EIP-712 struct hashing (taxonomy 9.13–9.15) ----------------------------
+# An EIP-712 type string literal: a type name immediately followed by a
+# parenthesised member list, e.g. `Mail(address from,address to,string body)`.
+# A leading `\w+(` distinguishes it from a role hash such as `"MINTER_ROLE"`.
+_TYPEHASH_LITERAL_RE = re.compile(r'keccak256\s*\(\s*"(\w+\([^"]*\))"\s*\)')
+# `bytes32 constant FOO_TYPEHASH = keccak256("Foo(...)")` — const name + string.
+_TYPEHASH_ASSIGN_RE = re.compile(
+    r'(\w+)\s*=\s*keccak256\s*\(\s*"(\w+\([^"]*\))"\s*\)')
+_ABI_ENCODE_RE = re.compile(r"\babi\.encode\s*\(")
+_STRUCT_RE = re.compile(r"\bstruct\s+(\w+)\s*\{([^}]*)\}")
+# An elementary EIP-712 value type — hashed inline, never keccak-wrapped.
+_ELEMENTARY_RE = re.compile(r"(?:address|bool|u?int\d*|bytes\d+)$")
+# A cached domain separator declared `immutable` (name follows the keyword).
+_IMMUTABLE_DOMAIN_RE = re.compile(
+    r"\bimmutable\b[^;=]{0,48}(?:DOMAIN_SEPARATOR|omainSeparator)")
+# A domain separator assigned inside a constructor (cached once).
+_DOMAIN_ASSIGN_RE = re.compile(
+    r"(?:DOMAIN_SEPARATOR|_domainSeparator|omainSeparator\w*)\s*=\s*keccak256")
+# Files that deal with an EIP-712 domain separator at all.
+_DOMAIN_SCOPE_RE = re.compile(
+    r"DOMAIN_SEPARATOR|domainSeparator|EIP712Domain|hashTypedData", re.IGNORECASE)
+# A fork-aware rebuild path: a `block.chainid` comparison, a cached-chain-id
+# field, or the OZ `_buildDomainSeparator` / `_domainSeparatorV4` helpers.
+_CHAINID_GUARD_RE = re.compile(
+    r"block\.chainid\s*(?:==|!=|<|>)|(?:==|!=)\s*block\.chainid"
+    r"|_CACHED_CHAIN_ID|_cachedChainId|INITIAL_CHAIN_ID|_initialChainId"
+    r"|_buildDomainSeparator|_domainSeparatorV4")
+_CONSTRUCTOR_RE = re.compile(r"\bconstructor\s*\(")
+
 
 @dataclass(frozen=True)
 class EncodingIssue:
     """An encoding / assembly exposure."""
 
     shape: str      # encodepacked-collision | extcodesize-eoa-check
+    #                 | eip712-typehash-struct-mismatch (9.13)
+    #                 | eip712-dynamic-member-unhashed (9.14)
+    #                 | eip712-cached-domain-not-rebuilt (9.15)
     file: str
     line: int
     snippet: str
@@ -113,6 +151,153 @@ def _dynamic_arg(arg: str, dynamic: frozenset[str]) -> bool:
             or arg in dynamic)
 
 
+def _typehash_members(typestring: str) -> tuple[str, list[tuple[str, str]]]:
+    """Parse `Name(t1 f1,t2 f2)...` into the primary name and (type, name) members.
+
+    Only the first parenthesised group is the primary type; any trailing groups are
+    referenced nested-struct definitions (EIP-712 `encodeType`) and are ignored.
+    """
+    open_i = typestring.find("(")
+    if open_i == -1:
+        return typestring, []
+    name = typestring[:open_i]
+    close_i = _match(typestring, open_i, "(", ")")
+    inner = typestring[open_i + 1:close_i].strip()
+    if not inner:
+        return name, []
+    members: list[tuple[str, str]] = []
+    for part in _split_top_level(inner):
+        toks = part.split()
+        if len(toks) >= 2:
+            members.append((toks[0], toks[1]))
+        elif toks:
+            members.append((toks[0], ""))
+    return name, members
+
+
+def _struct_fields(body: str) -> list[tuple[str, str]]:
+    """Parse a Solidity struct body into ordered (type, name) fields."""
+    fields: list[tuple[str, str]] = []
+    for decl in body.split(";"):
+        toks = _strip_comment(decl).split()
+        if len(toks) >= 2 and toks[0] != "mapping":
+            fields.append((toks[0], toks[-1]))
+    return fields
+
+
+def _needs_hashing(typ: str) -> bool:
+    """True if an EIP-712 member type must be keccak256-hashed before encoding.
+
+    Dynamic (`string` / `bytes`), array (`T[]`) and nested-struct members are
+    encoded as the hash of their contents; elementary value types are encoded
+    inline.
+    """
+    if typ.endswith("[]"):
+        return True
+    if typ in ("string", "bytes"):
+        return True
+    return _ELEMENTARY_RE.fullmatch(typ) is None
+
+
+def _eip712_issues(path: str, text: str) -> list[EncodingIssue]:
+    """Flag EIP-712 typehash/struct-hash mismatches and unhashed members."""
+    issues: list[EncodingIssue] = []
+    const_map: dict[str, tuple[str, list[tuple[str, str]]]] = {}
+    const_pos: dict[str, int] = {}
+    for m in _TYPEHASH_ASSIGN_RE.finditer(text):
+        const_map[m.group(1)] = _typehash_members(m.group(2))
+        const_pos[m.group(1)] = m.start()
+
+    struct_map: dict[str, list[tuple[str, str]]] = {}
+    for m in _STRUCT_RE.finditer(text):
+        struct_map[m.group(1)] = _struct_fields(m.group(2))
+
+    # 9.13a — a TYPEHASH whose field names/order diverge from the struct it names.
+    for cname, (tname, tmembers) in const_map.items():
+        sfields = struct_map.get(tname)
+        if sfields is None:
+            continue
+        if [n for _t, n in tmembers] != [n for _t, n in sfields]:
+            issues.append(EncodingIssue(
+                "eip712-typehash-struct-mismatch", path,
+                _line_of(text, const_pos[cname]),
+                f"{tname} TYPEHASH", (
+                    f"EIP-712 TYPEHASH for `{tname}` lists fields "
+                    f"{[n for _t, n in tmembers]} but the struct declares "
+                    f"{[n for _t, n in sfields]}; a mismatched or omitted field "
+                    "makes a signature approved for one message accept another "
+                    "(signature-replay)")))
+
+    # 9.13b / 9.14 — cross-check each abi.encode(TYPEHASH, ...) struct-hash.
+    for em in _ABI_ENCODE_RE.finditer(text):
+        open_p = text.find("(", em.end() - 1)
+        close_p = _match(text, open_p, "(", ")")
+        args = _split_top_level(text[open_p + 1:close_p])
+        if not args:
+            continue
+        first = args[0].strip()
+        members: list[tuple[str, str]] | None = None
+        tname = ""
+        if first in const_map:
+            tname, members = const_map[first]
+        else:
+            lit = _TYPEHASH_LITERAL_RE.match(first)
+            if lit:
+                tname, members = _typehash_members(lit.group(1))
+        if members is None:
+            continue
+        data = args[1:]
+        line = _line_of(text, em.start())
+        if len(members) != len(data):
+            issues.append(EncodingIssue(
+                "eip712-typehash-struct-mismatch", path, line,
+                "abi.encode(TYPEHASH, ...)", (
+                    f"EIP-712 struct-hash for `{tname}` encodes {len(data)} value(s) "
+                    f"against a TYPEHASH declaring {len(members)} field(s); a "
+                    "field-count divergence makes a signature approved for one "
+                    "message accept another (signature-replay)")))
+        for i, (typ, fname) in enumerate(members):
+            if i < len(data) and _needs_hashing(typ) \
+                    and "keccak256" not in data[i]:
+                issues.append(EncodingIssue(
+                    "eip712-dynamic-member-unhashed", path, line,
+                    "abi.encode(TYPEHASH, ...)", (
+                        f"EIP-712 member `{typ} {fname}` of `{tname}` is a dynamic / "
+                        "array / nested-struct type encoded raw; it must be "
+                        "`keccak256`-hashed (nested structs recursively) before "
+                        "`abi.encode`, or two inputs share a struct-hash and the "
+                        "digest is forgeable (signature-replay)")))
+    return issues
+
+
+def _cached_domain_issue(path: str, text: str) -> EncodingIssue | None:
+    """Flag a cached DOMAIN_SEPARATOR with no block.chainid rebuild path (9.15)."""
+    if not _DOMAIN_SCOPE_RE.search(text):
+        return None
+    cached = _IMMUTABLE_DOMAIN_RE.search(text)
+    if cached is None:
+        cm = _CONSTRUCTOR_RE.search(text)
+        if cm is not None:
+            brace = text.find("{", cm.end())
+            if brace != -1:
+                end = _match(text, brace, "{", "}")
+                am = _DOMAIN_ASSIGN_RE.search(text[brace:end + 1])
+                if am is not None:
+                    cached = am
+    if cached is None:
+        return None
+    if _CHAINID_GUARD_RE.search(text):
+        return None
+    return EncodingIssue(
+        "eip712-cached-domain-not-rebuilt", path, _line_of(text, cached.start()),
+        "cached DOMAIN_SEPARATOR", (
+            "DOMAIN_SEPARATOR is computed once and cached (immutable / in the "
+            "constructor) with no `block.chainid`-change rebuild path; after a "
+            "chain fork the contract verifies against the wrong domain and a "
+            "pre-fork signature replays — rebuild the separator when "
+            "`block.chainid` differs from the cached chain id (signature-replay)"))
+
+
 def find_encoding_issues(sources: list[tuple[str, str]]) -> list[EncodingIssue]:
     """Flag encodePacked hash collisions and code-size EOA gates."""
     issues: list[EncodingIssue] = []
@@ -140,6 +325,11 @@ def find_encoding_issues(sources: list[tuple[str, str]]) -> list[EncodingIssue]:
                     "code size / isContract used to block contracts; a caller "
                     "bypasses it from within its constructor, where code size is "
                     "still zero, do not rely on code size for access control"))
+
+        issues.extend(_eip712_issues(path, text))
+        domain = _cached_domain_issue(path, text)
+        if domain is not None:
+            issues.append(domain)
     return issues
 
 
@@ -158,6 +348,9 @@ _TAG = "encoding-safety"
 _META = {
     "encodepacked-collision": ("medium", "medium"),
     "extcodesize-eoa-check": ("medium", "medium"),
+    "eip712-typehash-struct-mismatch": ("high", "medium"),
+    "eip712-dynamic-member-unhashed": ("high", "medium"),
+    "eip712-cached-domain-not-rebuilt": ("medium", "medium"),
 }
 
 
