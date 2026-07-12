@@ -3983,6 +3983,68 @@ class ReviewWorkspace:
         return asdict(self)
 
 
+# ── Phase 4C — Finding proposals (MCP prepare/apply, posture B) ───────────
+
+
+@dataclass
+class FindingProposalTask:
+    """One review lead handed to a connected agent to investigate and either
+    propose a finding for or clear.
+
+    ``kind`` is ``lead`` (a 4A synthesis work-queue entry) or ``checklist`` (a
+    relevant 4B attack-checklist cell); ``target`` is the entry point / contract
+    to read; ``context`` bundles the 4A/4B signals; ``priority`` carries the
+    work-queue ordering so the agent works the highest-risk leads first.
+    """
+
+    taskId: str = ""
+    kind: str = ""
+    target: str = ""
+    objective: str = ""
+    priority: int = 0
+    context: dict = field(default_factory=dict)
+    instructions: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class FindingProposalTasks:
+    """Container of finding-proposal tasks — the *prepare* half of the posture-B
+    handshake for Phase 4. The framework emits this deterministically (no LLM
+    call); the connected agent reads the source for each task and returns
+    proposed findings that the *apply* tool writes back as ``status="proposed"``.
+    ``schemaHint`` documents the Finding / suspicious-site shape to return.
+    """
+
+    tasks: list[FindingProposalTask] = field(default_factory=list)
+    taskCount: int = 0
+    schemaHint: dict = field(default_factory=dict)
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class FindingProposalApplyResult:
+    """Audit record of the *apply* half: which agent-proposed findings / sites
+    were written (as ``status="proposed"``) and which were skipped because a
+    human had already confirmed a finding at that site — so proposed ≠ confirmed
+    stays auditable.
+    """
+
+    findingsAdded: list = field(default_factory=list)
+    sitesAdded: list = field(default_factory=list)
+    skipped: list = field(default_factory=list)
+    addedCount: int = 0
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
 # ── Phase 4C — Manual Findings Collection ────────────────────────────────
 
 

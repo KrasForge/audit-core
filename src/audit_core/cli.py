@@ -4384,6 +4384,49 @@ def _cmd_author_fields_apply(args: argparse.Namespace) -> None:
           markdown=getattr(args, "markdown", False))
 
 
+def _cmd_finding_proposals_prepare(args: argparse.Namespace) -> None:
+    from audit_core.phases.p4_manual_review.finding_proposals import (
+        prepare_finding_proposal_tasks,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p4_dir = output_dir / "p4_manual_review"
+
+    review_prep = _load_json(
+        args.review_prep, p4_dir / "review-prep.json", None, "review-prep.json",
+    )
+    review_workspace = _load_json(
+        args.review_workspace, p4_dir / "review-workspace.json", None,
+        "review-workspace.json",
+    )
+    result = prepare_finding_proposal_tasks(
+        review_prep or {}, review_workspace or {},
+        max_tasks=args.max_tasks, output_dir=p4_dir,
+    )
+    _emit(p4_dir / "finding-proposal-tasks.json", result,
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_finding_proposals_apply(args: argparse.Namespace) -> None:
+    from audit_core.phases.p4_manual_review.finding_proposals import (
+        apply_finding_proposals,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p4_dir = output_dir / "p4_manual_review"
+
+    proposals = _load_json(args.proposals, None, None, "finding proposals")
+    result = apply_finding_proposals(proposals or [], output_dir=p4_dir)
+    _emit(p4_dir / "finding-proposals-applied.json", result,
+          markdown=getattr(args, "markdown", False))
+
+
 def _cmd_pack_bridge(args: argparse.Namespace) -> None:
     """Findings bridge — normalise a pack's findings.json into validated-findings.json."""
     from audit_core.pack_bridge import bridge_findings
@@ -8179,6 +8222,49 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_afa.set_defaults(func=_cmd_author_fields_apply)
+
+    # ── 4C finding proposals (MCP prepare/apply handshake) ─────────────────
+    p_fpp = sub.add_parser(
+        "finding-proposals-prepare",
+        aliases=["fpp"],
+        help="Phase 4C — prepare finding-proposal tasks from the review "
+             "work-queue → finding-proposal-tasks.json (no LLM call)",
+    )
+    p_fpp.add_argument("repo", type=Path, help="Path to the target repository")
+    p_fpp.add_argument(
+        "--review-prep", type=Path, default=None, dest="review_prep",
+    )
+    p_fpp.add_argument(
+        "--review-workspace", type=Path, default=None, dest="review_workspace",
+    )
+    p_fpp.add_argument(
+        "--max-tasks", type=int, default=40, dest="max_tasks",
+        help="Cap the number of prepared tasks (default 40)",
+    )
+    p_fpp.add_argument("--markdown", action="store_true")
+    p_fpp.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_fpp.set_defaults(func=_cmd_finding_proposals_prepare)
+
+    p_fpa = sub.add_parser(
+        "finding-proposals-apply",
+        aliases=["fpa"],
+        help="Phase 4C — apply agent-proposed findings into findings.json "
+             "as status=proposed (never clobbers confirmed findings)",
+    )
+    p_fpa.add_argument("repo", type=Path, help="Path to the target repository")
+    p_fpa.add_argument(
+        "--proposals", type=Path, required=True,
+        help="JSON file of finding proposals (list of {title, file, line, ...})",
+    )
+    p_fpa.add_argument("--markdown", action="store_true")
+    p_fpa.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_fpa.set_defaults(func=_cmd_finding_proposals_apply)
 
     # ── pack-bridge (findings bridge) ────────────────────────────────
     p_pb = sub.add_parser(

@@ -55,6 +55,8 @@ class TestRegistry:
             "economic-attack-paths.json",
             "author-field-tasks.json",
             "author-field-proposals.json",
+            "finding-proposal-tasks.json",
+            "finding-proposals-applied.json",
             "severity-prep.json", "severity-calibration.json", "triaged-findings.json",
             "report-prep.json", "report-validation.json", "report.json",
             "coverage.json",
