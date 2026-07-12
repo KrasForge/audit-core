@@ -56,8 +56,6 @@ For each cluster, construct an attack tree:
 - Children: sub-goals (e.g., "call privileged function without ownership", "fill storage to block TTL extension")
 - Leaves: concrete preconditions and on-chain steps
 
-Use llm=True if LLM_BACKEND is configured — this produces richer hypotheses from .rs sources.
-
 ### Step 4: Invariant Extraction
 Run spec_reconstruction.
 Read audit://invariants.json. Catalog Soroban-specific invariants:
@@ -67,8 +65,6 @@ Read audit://invariants.json. Catalog Soroban-specific invariants:
 - **SEP invariants**: SEP-41 token interface must handle zero amounts, self-transfers, and allowance edge cases correctly
 - **Upgrade invariants**: post-WASM-update storage layout must be compatible with pre-update keys
 - **Lifecycle invariants**: initialization must be idempotent or gated so it cannot be called twice
-
-Use llm=True if LLM_BACKEND is configured — this improves extraction from Rustdoc and README specs.
 
 Mark each invariant as: tested / untested / broken (code contradicts the rule).
 

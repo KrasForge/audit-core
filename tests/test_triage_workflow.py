@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from unittest.mock import patch as mock_patch
 
 import pytest
 
@@ -27,7 +26,6 @@ from audit_core.phases.p3_automated_triage.triage_workflow import (
     _severity_rank,
     _static_analysis_degraded,
     deduplicate_findings,
-    generate_triage_reasoning,
     run_triage_workflow,
     sort_findings,
 )
@@ -971,130 +969,14 @@ class TestFindingsToPrompt:
         assert "[0]" in text and "[1]" in text and "[2]" in text
 
 
-# ── generate_triage_reasoning ──────────────────────────────────────────────
 
 
-class TestGenerateTriageReasoning:
-    @mock_patch("audit_core.llm.available", return_value=False)
-    def test_not_available(self, mock_avail, tmp_path):
-        c = ConfirmedLead(detector="a", file="x.sol", line=1)
-        generate_triage_reasoning(tmp_path, [c], [], [], {})
-        assert c.llmReasoning == ""
-
-    @mock_patch("audit_core.llm.available", return_value=True)
-    def test_no_findings(self, mock_avail, tmp_path):
-        # Should return early without calling LLM
-        generate_triage_reasoning(tmp_path, [], [], [], {})
-
-    @mock_patch("audit_core.llm.complete_json", return_value=[
-        {"index": 0, "reasoning": "This reentrancy is a true positive because withdraw sends ETH before updating balance.", "verdict": "likely-tp"},
-        {"index": 1, "reasoning": "This naming convention issue is a false positive — style only.", "verdict": "likely-fp"},
-    ])
-    @mock_patch("audit_core.llm.available", return_value=True)
-    def test_applies_reasoning(self, mock_avail, mock_complete, tmp_path):
-        c = ConfirmedLead(detector="reentrancy-eth", file="src/V.sol", line=42)
-        d = DismissedItem(detector="naming-convention", file="src/V.sol", line=1,
-                          dismissalReason="style")
-        generate_triage_reasoning(tmp_path, [c], [], [d], {}, output_dir=tmp_path)
-        assert "true positive" in c.llmReasoning.lower()
-        assert "false positive" in d.llmReasoning.lower()
-
-    @mock_patch("audit_core.llm.complete_json", return_value=[
-        {"index": 0, "reasoning": "Reasoning for confirmed.", "verdict": "likely-tp"},
-    ])
-    @mock_patch("audit_core.llm.available", return_value=True)
-    def test_partial_response(self, mock_avail, mock_complete, tmp_path):
-        c = ConfirmedLead(detector="a", file="x.sol", line=1)
-        s = SuspiciousItem(detector="b", file="y.sol", line=2)
-        generate_triage_reasoning(tmp_path, [c], [s], [], {}, output_dir=tmp_path)
-        assert c.llmReasoning == "Reasoning for confirmed."
-        # Suspicious not in response → unchanged
-        assert s.llmReasoning == ""
-
-    @mock_patch("audit_core.llm.complete_json", side_effect=RuntimeError("LLM down"))
-    @mock_patch("audit_core.llm.available", return_value=True)
-    def test_graceful_failure(self, mock_avail, mock_complete, tmp_path):
-        c = ConfirmedLead(detector="a", file="x.sol", line=1)
-        generate_triage_reasoning(tmp_path, [c], [], [], {}, output_dir=tmp_path)
-        assert c.llmReasoning == ""
-
-    @mock_patch("audit_core.llm.complete_json", return_value={
-        "items": [{"index": 0, "reasoning": "Wrapped response.", "verdict": "likely-tp"}],
-    })
-    @mock_patch("audit_core.llm.available", return_value=True)
-    def test_handles_wrapped_response(self, mock_avail, mock_complete, tmp_path):
-        c = ConfirmedLead(detector="a", file="x.sol", line=1)
-        generate_triage_reasoning(tmp_path, [c], [], [], {}, output_dir=tmp_path)
-        assert c.llmReasoning == "Wrapped response."
-
-    @mock_patch("audit_core.llm.complete_json", return_value=[
-        {"index": 0, "reasoning": "Valid.", "verdict": "likely-tp"},
-        "not a dict",
-        {"no_index": True, "reasoning": "missing index"},
-    ])
-    @mock_patch("audit_core.llm.available", return_value=True)
-    def test_skips_invalid_items(self, mock_avail, mock_complete, tmp_path):
-        c = ConfirmedLead(detector="a", file="x.sol", line=1)
-        s = SuspiciousItem(detector="b", file="y.sol", line=2)
-        generate_triage_reasoning(tmp_path, [c], [s], [], {}, output_dir=tmp_path)
-        assert c.llmReasoning == "Valid."
-        assert s.llmReasoning == ""
-
-    @mock_patch("audit_core.llm.complete_json", return_value=[
-        {"index": 0, "reasoning": "Test reasoning.", "verdict": "likely-tp"},
-    ])
-    @mock_patch("audit_core.llm.available", return_value=True)
-    def test_saves_raw_output(self, mock_avail, mock_complete, tmp_path):
-        c = ConfirmedLead(detector="a", file="x.sol", line=1)
-        generate_triage_reasoning(tmp_path, [c], [], [], {}, output_dir=tmp_path)
-        raw_file = tmp_path / "raw" / "llm-triage-reasoning.txt"
-        assert raw_file.exists()
 
 
-# ── orchestrator with --llm ────────────────────────────────────────────────
+# ── llmReasoning provenance field ──────────────────────────────────────────
 
 
-class TestRunTriageWorkflowLLM:
-    @mock_patch(f"{MOD}.generate_triage_reasoning")
-    def test_llm_flag_calls_reasoning(self, mock_gen, tmp_path):
-        sa = _static_analysis(_run("slither", [
-            _finding(detector="x", severity="High", file="src/A.sol"),
-        ]))
-        run_triage_workflow(sa, {}, {}, {}, repo=tmp_path, output_dir=tmp_path, llm=True)
-        mock_gen.assert_called_once()
-
-    def test_llm_false_skips_reasoning(self, tmp_path):
-        with mock_patch(f"{MOD}.generate_triage_reasoning") as mock_gen:
-            sa = _static_analysis(_run("slither", [
-                _finding(detector="x", severity="High", file="src/A.sol"),
-            ]))
-            run_triage_workflow(sa, {}, {}, {}, output_dir=tmp_path, llm=False)
-            mock_gen.assert_not_called()
-
-    def test_llm_without_repo_skips(self, tmp_path):
-        """llm=True but repo=None should not call reasoning."""
-        with mock_patch(f"{MOD}.generate_triage_reasoning") as mock_gen:
-            sa = _static_analysis(_run("slither", [
-                _finding(detector="x", severity="High", file="src/A.sol"),
-            ]))
-            run_triage_workflow(sa, {}, {}, {}, output_dir=tmp_path, llm=True)
-            mock_gen.assert_not_called()
-
-    @mock_patch(f"{MOD}.generate_triage_reasoning")
-    def test_llm_reasoning_on_confirmed(self, mock_gen, tmp_path):
-        def _apply_reasoning(repo, confirmed, suspicious, dismissed, fp, **kw):
-            for c in confirmed:
-                c.llmReasoning = "LLM: true positive due to state change before transfer"
-        mock_gen.side_effect = _apply_reasoning
-
-        sa = _static_analysis(_run("slither", [
-            _finding(detector="reentrancy-eth", severity="High", file="src/V.sol"),
-        ]))
-        tm = {"riskClusters": [{"name": "reentrancy", "keywords": []}]}
-        result = run_triage_workflow(
-            sa, tm, {}, {}, repo=tmp_path, output_dir=tmp_path, llm=True,
-        )
-        assert result.confirmedLeads[0].llmReasoning.startswith("LLM:")
+class TestLlmReasoningField:
 
     def test_llmReasoning_in_to_dict(self):
         """Verify llmReasoning field appears in serialized output."""

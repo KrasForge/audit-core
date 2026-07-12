@@ -23,8 +23,6 @@ Read audit://report-prep.json. This generates:
 - Pre-filled write-ups: description, impact, PoC reference, recommendation per finding
 - Platform-appropriate template: Cantina/Spearbit, Code4rena, Sherlock, or Immunefi format
 
-Use llm=True if LLM_BACKEND is configured — produces polished write-up drafts.
-
 Review:
 - Are finding IDs sequential with no gaps?
 - Is the template appropriate for the target platform?

@@ -34,8 +34,6 @@ Read audit://severity-calibration.json. Review:
   (Flash loan = always realistic; 51% validator control = unlikely)
 - Design vs. implementation classification: is this a code bug or a design flaw?
 
-Use llm=True if LLM_BACKEND is configured — improves chain detection and condition analysis.
-
 ### Step 3: Severity Triage
 Run severity_triage.
 Read audit://triaged-findings.json. This is the final severity assignment.

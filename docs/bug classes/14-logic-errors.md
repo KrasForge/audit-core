@@ -27,7 +27,7 @@ These are harder to detect statically because they depend on protocol-specific i
 
 **14.3–14.6** are logic-level bugs that require understanding protocol intent:
 
-- **14.3**: LLM-assisted invariant extraction (Phase 2.3 `--llm`) can identify expected state transitions from NatSpec and documentation. Compare against actual code paths.
+- **14.3**: Deterministic invariant extraction (Phase 2.3 `spec-reconstruction`) can identify expected state transitions from NatSpec and documentation. Compare against actual code paths.
 - **14.4**: Detect staking/validator contracts without `slash()` or penalty functions. Flag as informational for auditor review.
 - **14.5**: Detect interest rate functions (`getRate`, `getBorrowRate`, `getSupplyRate`). Test boundary conditions: 0% utilization, 100% utilization, kink point ± 1 wei. Strong fuzzing candidate (Phase 5B).
 - **14.6**: Detect FIFO queue implementations. Check if large requests can block small ones (missing partial fill) or if queue length is bounded.

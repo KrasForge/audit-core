@@ -9,7 +9,6 @@ into confirmed leads, suspicious items, and dismissed false positives.
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 from audit_core.exploit_chaining import SEVERITY_RANK as _CANONICAL_RANK
@@ -393,25 +392,6 @@ def _is_critical_function(finding: dict, review_queue: list[dict]) -> bool:
 
 _SOURCE_DIRS = ("src", "contracts", "solidity", "protocol")
 
-_TRIAGE_SYSTEM = """\
-You are a smart-contract security researcher performing triage on static \
-analysis findings.  For each finding you are given (detector, file, line, \
-severity, current classification, reason), produce a one-paragraph reasoning \
-chain that explains why the finding is likely a **true positive** or a \
-**false positive**.
-
-Reference the specific code context (function name, state variable, \
-control-flow path) when possible.  Be concise — aim for 2-4 sentences.
-
-Return a JSON array of objects, one per finding, in the same order as the \
-input.  Each object has:
-  "index"     — 0-based position matching the input order
-  "reasoning" — your one-paragraph explanation
-  "verdict"   — "likely-tp" | "likely-fp" | "uncertain"
-
-Do NOT include markdown fences.  Do NOT skip findings.\
-"""
-
 
 def _collect_sources(repo: Path, *, max_chars: int = 120_000) -> str:
     """Concatenate in-scope Solidity source for the LLM prompt."""
@@ -476,99 +456,6 @@ def _findings_to_prompt(
     return entries, "\n".join(lines)
 
 
-def generate_triage_reasoning(
-    repo: Path,
-    confirmed: list[ConfirmedLead],
-    suspicious: list[SuspiciousItem],
-    dismissed: list[DismissedItem],
-    fingerprint: dict,
-    *,
-    output_dir: Path | None = None,
-) -> None:
-    """Enrich triage items with LLM reasoning (mutates in-place).
-
-    On failure, items are left unchanged (graceful degradation).
-    """
-    from audit_core.llm import available, complete_json, model_for_task
-
-    if not available():
-        _log("LLM backend not available, skipping triage reasoning")
-        return
-
-    total = len(confirmed) + len(suspicious) + len(dismissed)
-    if total == 0:
-        return
-
-    source_text = _collect_sources(repo)
-    entries, findings_text = _findings_to_prompt(confirmed, suspicious, dismissed)
-
-    user_parts = []
-    if source_text:
-        user_parts.append(f"## Solidity Source\n\n{source_text}")
-    if fingerprint:
-        user_parts.append(
-            "## Fingerprint\n\n```json\n"
-            + json.dumps(fingerprint, indent=2)[:8000]
-            + "\n```"
-        )
-    user_parts.append(f"## Findings ({total} items)\n\n{findings_text}")
-    user_prompt = "\n\n".join(user_parts)
-
-    _log(f"generating LLM reasoning for {total} findings …")
-
-    try:
-        raw = complete_json(
-            _TRIAGE_SYSTEM,
-            user_prompt,
-            schema={
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "index": {"type": "integer"},
-                        "reasoning": {"type": "string"},
-                        "verdict": {"type": "string"},
-                    },
-                },
-            },
-            model=model_for_task("triage_reasoning"),
-        )
-    except RuntimeError as exc:
-        _log(f"LLM triage reasoning failed: {exc}")
-        return
-
-    # Accept both a raw list and a wrapped {"items": [...]} response
-    if isinstance(raw, dict):
-        for key in ("items", "findings", "results"):
-            if isinstance(raw.get(key), list):
-                raw = raw[key]
-                break
-    if not isinstance(raw, list):
-        _log("LLM returned unexpected type for triage reasoning")
-        return
-
-    save_raw(output_dir, "llm-triage-reasoning", json.dumps(raw, indent=2))
-
-    # Map reasoning back to items
-    reasoning_map: dict[int, str] = {}
-    for item in raw:
-        if not isinstance(item, dict):
-            continue
-        idx = item.get("index")
-        reasoning = item.get("reasoning", "").strip()
-        if isinstance(idx, int) and reasoning:
-            reasoning_map[idx] = reasoning
-
-    applied = 0
-    for entry in entries:
-        reasoning = reasoning_map.get(entry["idx"])
-        if reasoning:
-            entry["obj"].llmReasoning = reasoning
-            applied += 1
-
-    _log(f"LLM reasoning applied to {applied}/{total} findings")
-
-
 # ── orchestrator ───────────────────────────────────────────────────────────
 
 def run_triage_workflow(
@@ -579,7 +466,6 @@ def run_triage_workflow(
     *,
     repo: Path | None = None,
     output_dir: Path | None = None,
-    llm: bool = False,
 ) -> Triage:
     """Phase 3.2.1 — triage workflow.
 
@@ -784,13 +670,6 @@ def run_triage_workflow(
             conf += 0.15
 
         s.confidence = min(conf, 1.0)
-
-    # ── LLM-assisted reasoning ──────────────────────────────────────────
-    if llm and repo is not None:
-        generate_triage_reasoning(
-            repo, confirmed, suspicious, dismissed, fingerprint,
-            output_dir=output_dir,
-        )
 
     _log(
         f"classified: {len(confirmed)} confirmed, "

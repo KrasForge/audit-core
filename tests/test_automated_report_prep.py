@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 from datetime import date
 from pathlib import Path
-from unittest.mock import patch as mock_patch
 
 from audit_core.models import (
     FindingIdMapping,
@@ -16,7 +15,6 @@ from audit_core.phases.p8_reporting.automated_report_prep import (
     _collect_sources,
     _title_similarity,
     assign_finding_ids,
-    generate_report_drafts_llm,
     generate_report_skeleton,
     prefill_finding_templates,
     presort_submissions,
@@ -597,7 +595,6 @@ class TestRunAutomatedReportPrep:
         assert any("low-value-pattern" in s for s in result.submissionPreSort)
 
 
-LLM = "audit_core.llm"
 MOD = "audit_core.phases.p8_reporting.automated_report_prep"
 
 
@@ -629,7 +626,6 @@ class TestCollectSourcesReport:
         assert _collect_sources(tmp_path) == ""
 
 
-# ── generate_report_drafts_llm ───────────────────────────────────────────
 
 
 class TestGenerateReportDraftsLLM:
@@ -643,169 +639,21 @@ class TestGenerateReportDraftsLLM:
         defaults.update(kw)
         return PreFilledFinding(**defaults)
 
-    def test_not_available(self, tmp_path: Path):
-        pf = self._make_pf()
-        with mock_patch(f"{LLM}.available", return_value=False):
-            count = generate_report_drafts_llm(tmp_path, [pf], {})
-        assert count == 0
-
-    def test_no_findings(self, tmp_path: Path):
-        with mock_patch(f"{LLM}.available", return_value=True):
-            count = generate_report_drafts_llm(tmp_path, [], {})
-        assert count == 0
-
-    def test_no_sources(self, tmp_path: Path):
-        pf = self._make_pf()
-        with mock_patch(f"{LLM}.available", return_value=True):
-            count = generate_report_drafts_llm(tmp_path, [pf], {})
-        assert count == 0
-
-    def test_enriches_findings(self, tmp_path: Path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "Vault.sol").write_text("contract Vault { function withdraw() external {} }")
-        pf = self._make_pf(impact="", attackScenario="", recommendation="")
-        llm_response = {
-            "findings": [{
-                "index": 0,
-                "description": "The withdraw function lacks access control.",
-                "impact": "Attacker can drain all vault funds.",
-                "attackScenario": "1. Call withdraw() 2. Profit",
-                "recommendation": "Add onlyOwner modifier.",
-            }],
-        }
-        with mock_patch(f"{LLM}.available", return_value=True), \
-             mock_patch(f"{LLM}.complete_json", return_value=llm_response):
-            count = generate_report_drafts_llm(tmp_path, [pf], {}, output_dir=tmp_path)
-        assert count == 1
-        assert pf.description == "The withdraw function lacks access control."
-        assert pf.impact == "Attacker can drain all vault funds."
-        assert pf.attackScenario == "1. Call withdraw() 2. Profit"
-        assert pf.recommendation == "Add onlyOwner modifier."
-
-    def test_does_not_overwrite_long_existing(self, tmp_path: Path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "A.sol").write_text("contract A {}")
-        existing_impact = "This is a very detailed existing impact description already written by the auditor."
-        pf = self._make_pf(impact=existing_impact, attackScenario="", recommendation="")
-        llm_response = {
-            "findings": [{
-                "index": 0,
-                "description": "desc",
-                "impact": "LLM-generated impact",
-                "attackScenario": "LLM scenario",
-                "recommendation": "LLM fix",
-            }],
-        }
-        with mock_patch(f"{LLM}.available", return_value=True), \
-             mock_patch(f"{LLM}.complete_json", return_value=llm_response):
-            generate_report_drafts_llm(tmp_path, [pf], {})
-        # Long existing impact should NOT be overwritten
-        assert pf.impact == existing_impact
-        # Short/empty fields should be enriched
-        assert pf.attackScenario == "LLM scenario"
-        assert pf.recommendation == "LLM fix"
-
-    def test_graceful_failure(self, tmp_path: Path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "A.sol").write_text("contract A {}")
-        pf = self._make_pf()
-        with mock_patch(f"{LLM}.available", return_value=True), \
-             mock_patch(f"{LLM}.complete_json", side_effect=RuntimeError("fail")):
-            count = generate_report_drafts_llm(tmp_path, [pf], {})
-        assert count == 0
-
-    def test_invalid_index_skipped(self, tmp_path: Path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "A.sol").write_text("contract A {}")
-        pf = self._make_pf(impact="", recommendation="")
-        llm_response = {
-            "findings": [
-                {"index": 99, "description": "bad", "impact": "bad", "attackScenario": "bad", "recommendation": "bad"},
-                {"index": 0, "description": "good desc", "impact": "good impact", "attackScenario": "s", "recommendation": "r"},
-            ],
-        }
-        with mock_patch(f"{LLM}.available", return_value=True), \
-             mock_patch(f"{LLM}.complete_json", return_value=llm_response):
-            count = generate_report_drafts_llm(tmp_path, [pf], {})
-        assert count == 1
-        assert pf.description == "good desc"
-
-    def test_saves_raw_artifact(self, tmp_path: Path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "A.sol").write_text("contract A {}")
-        pf = self._make_pf(impact="", recommendation="")
-        llm_response = {
-            "findings": [{
-                "index": 0, "description": "d", "impact": "i",
-                "attackScenario": "a", "recommendation": "r",
-            }],
-        }
-        with mock_patch(f"{LLM}.available", return_value=True), \
-             mock_patch(f"{LLM}.complete_json", return_value=llm_response):
-            generate_report_drafts_llm(tmp_path, [pf], {}, output_dir=tmp_path)
-        raws = list(tmp_path.glob("raw/llm-report-drafts*"))
-        assert len(raws) >= 1
-
-    def test_empty_llm_response(self, tmp_path: Path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "A.sol").write_text("contract A {}")
-        pf = self._make_pf()
-        with mock_patch(f"{LLM}.available", return_value=True), \
-             mock_patch(f"{LLM}.complete_json", return_value={"findings": []}):
-            count = generate_report_drafts_llm(tmp_path, [pf], {})
-        assert count == 0
-
-    def test_fingerprint_passed_to_prompt(self, tmp_path: Path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "A.sol").write_text("contract A {}")
-        pf = self._make_pf(impact="")
-        calls = []
-
-        def fake_json(system, user, **kw):
-            calls.append(user)
-            return {"findings": [{"index": 0, "description": "d", "impact": "i",
-                                   "attackScenario": "a", "recommendation": "r"}]}
-
-        with mock_patch(f"{LLM}.available", return_value=True), \
-             mock_patch(f"{LLM}.complete_json", side_effect=fake_json):
-            # Real Fingerprint keys: protocol/category/ercsDetected/…
-            generate_report_drafts_llm(
-                tmp_path, [pf], {"protocol": "DeFi", "ercsDetected": ["ERC-20"]},
-            )
-        assert len(calls) == 1
-        assert "DeFi" in calls[0]
 
 
-# ── orchestrator LLM integration ─────────────────────────────────────────
+
+
+
+
+
+
+
+
+
 
 
 class TestRunReportPrepLLM:
-    def test_llm_flag_calls_generator(self, tmp_path: Path):
-        with mock_patch(f"{MOD}.generate_report_drafts_llm", return_value=2) as gen:
-            run_automated_report_prep(
-                tmp_path, SAMPLE_TRIAGED_FINDINGS, SAMPLE_SCOPE,
-                SAMPLE_FINGERPRINT, SAMPLE_THREAT_MODEL,
-                SAMPLE_TEST_RESULTS, SAMPLE_VALIDATED_FINDINGS,
-                output_dir=tmp_path, llm=True,
-            )
-        gen.assert_called_once()
 
-    def test_llm_false_skips_generator(self, tmp_path: Path):
-        with mock_patch(f"{MOD}.generate_report_drafts_llm") as gen:
-            run_automated_report_prep(
-                tmp_path, SAMPLE_TRIAGED_FINDINGS, SAMPLE_SCOPE,
-                SAMPLE_FINGERPRINT, SAMPLE_THREAT_MODEL,
-                SAMPLE_TEST_RESULTS, SAMPLE_VALIDATED_FINDINGS,
-                output_dir=tmp_path, llm=False,
-            )
-        gen.assert_not_called()
 
     def test_description_field_in_output(self, tmp_path: Path):
         result = run_automated_report_prep(

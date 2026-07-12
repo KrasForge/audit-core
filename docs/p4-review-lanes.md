@@ -34,7 +34,7 @@ lifecycle / economic) and every spec-vs-code drift signal (`recon.json`
 
 Output: `p4_manual_review/business-logic-review.json` (`BusinessLogicReview`)
 with `invariantCount` and `driftCount`. Spec-drift is best populated by running
-`doc-recon --llm` / `spec-reconstruction` upstream.
+`doc-recon` / `spec-reconstruction` upstream.
 
 ## CLI / MCP
 
