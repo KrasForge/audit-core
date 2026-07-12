@@ -3213,6 +3213,68 @@ def _render_economic_attack_paths(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_author_field_tasks(d: dict) -> str:
+    tasks = d.get("tasks", []) or []
+    parts: list[str] = [_h1("Author-Field Drafting Tasks (6C — MCP prepare)")]
+    parts.append(f"**Tasks:** {d.get('taskCount', 0)} finding(s) with empty author fields")
+    rows = [[t.get("findingId", ""), t.get("title", ""), t.get("classification", ""),
+             ", ".join(t.get("targetFields", []))] for t in tasks]
+    parts.append(_table(["Finding", "Title", "Class", "Fields to draft"], rows))
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
+def _render_author_field_proposals(d: dict) -> str:
+    applied = d.get("applied", []) or []
+    skipped = d.get("skipped", []) or []
+    parts: list[str] = [_h1("Author-Field Proposals Applied (6C — MCP apply)")]
+    parts.append(f"**Applied:** {d.get('appliedCount', 0)}  |  **Skipped:** {len(skipped)}")
+    rows = [[a.get("findingId", ""), ", ".join(a.get("filledFields", []))] for a in applied]
+    parts.append(_table(["Finding", "Fields filled"], rows))
+    if skipped:
+        parts.append(_h2("Skipped (already authored / unknown)"))
+        parts.append(_list_items([
+            f"{s.get('findingId', '')}{('.' + s['field']) if s.get('field') else ''}: {s.get('reason', '')}"
+            for s in skipped
+        ]))
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
+def _render_finding_proposal_tasks(d: dict) -> str:
+    tasks = d.get("tasks", []) or []
+    parts: list[str] = [_h1("Finding-Proposal Tasks (4C — MCP prepare)")]
+    parts.append(f"**Tasks:** {d.get('taskCount', 0)} review lead(s) for the agent")
+    rows = [[t.get("kind", ""), t.get("target", ""), t.get("objective", ""),
+             str(t.get("priority", 0))] for t in tasks]
+    parts.append(_table(["Kind", "Target", "Objective", "Priority"], rows))
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
+def _render_finding_proposals_applied(d: dict) -> str:
+    added = d.get("findingsAdded", []) or []
+    sites = d.get("sitesAdded", []) or []
+    skipped = d.get("skipped", []) or []
+    parts: list[str] = [_h1("Finding Proposals Applied (4C — MCP apply)")]
+    parts.append(
+        f"**Added:** {d.get('addedCount', 0)} "
+        f"({len(added)} finding(s), {len(sites)} site(s))  |  "
+        f"**Skipped:** {len(skipped)}"
+    )
+    rows = [[a.get("id", ""), a.get("title", ""),
+             f"{a.get('file', '')}:{a.get('line', '')}"] for a in added]
+    parts.append(_table(["ID", "Title", "Location"], rows))
+    if skipped:
+        parts.append(_h2("Skipped (already confirmed)"))
+        parts.append(_list_items([
+            f"{s.get('title', '')} ({s.get('file', '')}:{s.get('line', '')}): {s.get('reason', '')}"
+            for s in skipped
+        ]))
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
 # ---------------------------------------------------------------------------
 # Renderer registry
 # ---------------------------------------------------------------------------
@@ -3423,6 +3485,10 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "exploit-chains.json": _render_exploit_chains,
     "profitability-ledger.json": _render_profitability_ledger,
     "economic-attack-paths.json": _render_economic_attack_paths,
+    "author-field-tasks.json": _render_author_field_tasks,
+    "author-field-proposals.json": _render_author_field_proposals,
+    "finding-proposal-tasks.json": _render_finding_proposal_tasks,
+    "finding-proposals-applied.json": _render_finding_proposals_applied,
     # Phase 7
     "severity-prep.json": _render_severity_prep,
     "severity-calibration.json": _render_severity_calibration,

@@ -3810,6 +3810,138 @@ async def economic_attack_paths(
 
 
 @mcp.tool()
+async def prepare_author_fields(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 6C — prepare the author-field drafting tasks (MCP prepare step).
+
+    The six ValidatedFinding author fields (rootCause, impact, preconditions,
+    callSequence, invariantViolated, redTeamReason) are the ones the auditor
+    hand-fills. This tool assembles one drafting *task* per finding that still
+    has an empty author field — its metadata, PoC scaffold, economics, access
+    signals, the matched p5 violation, and source pointers — plus the target
+    schema and instructions. The framework does NOT call an LLM: **you (the
+    connected agent) reason over each task**, read the referenced source in the
+    repo, and then call ``apply_author_field_proposals`` with your drafts.
+
+    Deterministic and offline-safe. Writes author-field-tasks.json. Reads
+    validated-findings.json and test-results.json.
+    """
+    from audit_core.phases.p6_exploit_development.author_proposals import (
+        prepare_author_field_tasks,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p6 = o / "p6_exploit_development"
+    validated = _upstream(o, "p6_exploit_development", "validated-findings.json")
+    test_results = _upstream(o, "p5_dynamic_analysis", "test-results.json")
+    result = prepare_author_field_tasks(validated, test_results, output_dir=p6)
+    return await _write_and_return(p6 / "author-field-tasks.json", result, ctx)
+
+
+@mcp.tool()
+async def apply_author_field_proposals(
+    repo: str,
+    proposals: list,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 6C — apply your drafted author fields (MCP apply step).
+
+    Merges the author-field proposals you produced (from prepare_author_fields)
+    into validated-findings.json — filling only empty fields and never clobbering
+    a value the auditor already authored — and records what was applied/skipped
+    for the audit trail. *proposals* is a list of objects, each
+    ``{"findingId": "...", "rootCause": "...", "impact": "...", "preconditions":
+    [...], "callSequence": [...], "invariantViolated": "...", "redTeamReason":
+    "..."}`` (include only the fields you drafted).
+
+    Writes the merged validated-findings.json and author-field-proposals.json.
+    """
+    from audit_core.phases.p6_exploit_development.author_proposals import (
+        apply_author_field_proposals as _apply,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p6 = o / "p6_exploit_development"
+    validated = _upstream(o, "p6_exploit_development", "validated-findings.json")
+    result = _apply(validated, proposals, output_dir=p6)
+    return await _write_and_return(
+        p6 / "author-field-proposals.json", result["apply"], ctx
+    )
+
+
+@mcp.tool()
+async def prepare_finding_proposals(
+    repo: str,
+    output_dir: str | None = None,
+    max_tasks: int = 40,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 4C — prepare finding-proposal tasks from the review work-queue (MCP
+    prepare step).
+
+    Manual review is 40-60% of an audit; 4A/4B build a risk-ordered work-queue
+    (review-prep.synthesisLeads) and a 12-objective attack checklist
+    (review-workspace.attackChecklist) but leave every finding cell empty. This
+    tool turns the highest-priority leads and the relevant checklist cells into
+    ordered *tasks* (a code target + objective + the 4A/4B context) plus the
+    Finding schema and instructions. The framework does NOT call an LLM: **you
+    (the connected agent) read the source for each task**, then call
+    ``apply_finding_proposals`` with your proposed findings.
+
+    Deterministic and offline-safe. Writes finding-proposal-tasks.json. Reads
+    review-prep.json and review-workspace.json.
+    """
+    from audit_core.phases.p4_manual_review.finding_proposals import (
+        prepare_finding_proposal_tasks,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p4 = o / "p4_manual_review"
+    prep = _upstream(o, "p4_manual_review", "review-prep.json")
+    workspace = _upstream(o, "p4_manual_review", "review-workspace.json")
+    result = prepare_finding_proposal_tasks(
+        prep, workspace, max_tasks=max_tasks, output_dir=p4,
+    )
+    return await _write_and_return(p4 / "finding-proposal-tasks.json", result, ctx)
+
+
+@mcp.tool()
+async def apply_finding_proposals(
+    repo: str,
+    proposals: list,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 4C — apply your proposed findings into findings.json (MCP apply step).
+
+    Writes each proposal (from prepare_finding_proposals) into findings.json with
+    ``status="proposed"`` — idempotently, and **never overwriting a finding the
+    auditor has already confirmed** at the same (file, line, title). A proposal
+    with ``kind="suspicious-site"`` routes to suspicious-sites.json instead.
+    *proposals* is a list of objects, each ``{"title": "...", "file": "...",
+    "line": N, "description": "...", "hypothesis": "...", "severity": "...",
+    "riskCluster": "...", "needsPoc": bool, ...}``.
+
+    Writes the merged findings.json (+ suspicious-sites.json) and
+    finding-proposals-applied.json (audit trail).
+    """
+    from audit_core.phases.p4_manual_review.finding_proposals import (
+        apply_finding_proposals as _apply_fp,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p4 = o / "p4_manual_review"
+    result = _apply_fp(proposals, output_dir=p4)
+    return await _write_and_return(
+        p4 / "finding-proposals-applied.json", result, ctx
+    )
+
+
+@mcp.tool()
 async def exploit_chains(
     repo: str,
     output_dir: str | None = None,
@@ -4441,6 +4573,10 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "economic-modeling.json": ("p6_exploit_development", "Economic modeling: profitability, cascade, governance cost, MEV, emission, ERC properties, radCAD"),
     "profitability-ledger.json": ("p6_exploit_development", "Profitability ledger: attack-cost vs attack-profit margin per trust assumption"),
     "economic-attack-paths.json": ("p6_exploit_development", "Economic attack-path search: ranked sized multi-step flash-loan/oracle/reentrancy paths with net-profit"),
+    "author-field-tasks.json": ("p6_exploit_development", "6C author-field drafting tasks for a connected agent (MCP prepare step)"),
+    "author-field-proposals.json": ("p6_exploit_development", "6C author-field proposals applied to validated-findings (MCP apply step, audit trail)"),
+    "finding-proposal-tasks.json": ("p4_manual_review", "4C finding-proposal tasks from the review work-queue for a connected agent (MCP prepare step)"),
+    "finding-proposals-applied.json": ("p4_manual_review", "4C finding proposals applied to findings.json as status=proposed (MCP apply step, audit trail)"),
     "severity-prep.json": ("p7_severity_triage", "Severity prep: impact, confidence, rubrics"),
     "severity-calibration.json": ("p7_severity_triage", "Severity calibration: chains, conditions"),
     "triaged-findings.json": ("p7_severity_triage", "Triaged findings: final severity, impact, economics"),
