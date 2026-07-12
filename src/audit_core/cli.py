@@ -3208,6 +3208,15 @@ def _cmd_token_standard_scan(args: argparse.Namespace) -> None:
     _fold_scan_into_static_analysis(args, scan_repo(repo), "token-standard-scan")
 
 
+def _cmd_checkpoint_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.checkpoint_scan import scan_repo
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(args, scan_repo(repo), "checkpoint-scan")
+
+
 def _cmd_vyper_scan(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.vyper_scan import scan_repo
 
@@ -7165,6 +7174,19 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_pm.set_defaults(func=_cmd_permit_scan)
+
+    # ── 3.1.46a checkpoint-scan ──────────────────────────────────────
+    p_cp = sub.add_parser(
+        "checkpoint-scan",
+        help="Phase 3.1.46a — governance checkpoint binary-search off-by-one + "
+             "delegation-not-moved-on-transfer → static-analysis.json",
+    )
+    p_cp.add_argument("repo", type=Path, help="Path to the target repository")
+    p_cp.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_cp.set_defaults(func=_cmd_checkpoint_scan)
 
     # ── 3.1.47 vyper-scan ────────────────────────────────────────────
     p_vy = sub.add_parser(
