@@ -1,0 +1,314 @@
+"""Phase 5D — posture B + C adapters around the abstract incentive engine.
+
+The engine in :mod:`incentive_simulation` is *purely abstract* (posture A): it
+searches the templated class-22 strategies and surfaces candidates as
+:class:`IncentiveStrategy` objects, but never touches the real contracts. This
+module wraps two further postures around that output *without* rewriting the
+search:
+
+* **Posture C — scaffold.** For every surfaced strategy, emit a self-contained,
+  runnable Foundry harness (``<output>/p5_dynamic_analysis/sim-harnesses/<id>.t.sol``)
+  encoding *that* strategy's economic race — a bank-run redemption race for
+  ``first-mover-exit`` (22.4), a ``short -> trigger-liquidation`` race for
+  ``reflexive-collateral`` (22.5), a wash-farm race for ``reward-gaming``
+  (22.10), and so on. The invariant HOLDS when honest participation is dominant
+  and is VIOLATED exactly when the adversarial race reproduces a profit. The
+  scaffolds are minimal but compilable-shaped and TODO-marked where
+  target-specific wiring is needed (mirrors ``_write_erc_harness``). The emitted
+  path is recorded on the strategy as ``harnessPath``.
+
+* **Posture B — gated run + ingest.** *Only* when the toolchain is present
+  (``forge`` + ``anvil``, or ``echidna``) the emitted harness is executed against
+  the repo and its output parsed: a failed invariant / test means the adversarial
+  race reproduces. The result is recorded as
+  ``forkValidation ∈ {reproduced, not-reproduced, unknown}``. When the toolchain
+  is absent, or the run errors / times out / cannot be parsed, the strategy is
+  marked ``forkValidation="unknown"`` with ``degraded=True`` — **never**
+  ``reproduced``/``clean`` without evidence. B only *upgrades* the abstract
+  candidate with fork evidence; the candidate still stands on its own.
+
+Everything is gated so the full suite runs green in a sandbox that has neither
+``forge``/``anvil`` nor ``echidna``.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+from audit_core.runner import log, run, which
+
+PHASE = "incentive-sim"
+
+# ── Posture C — per-strategy economic-race harness bodies ────────────────────
+#
+# Each body is the Solidity function that encodes the surfaced strategy's race.
+# It models the race with the abstract signals the engine already reported
+# (TODO-marked for replacement with live target reads) and asserts honest
+# dominance, so the harness compiles and, when the surfaced parameters make the
+# adversarial move dominant, the assertion fails — i.e. the race reproduces.
+
+_RACE_BODIES: dict[str, str] = {
+    "first-mover-exit": """\
+    // 22.4 — N-actor bank run: reserves deplete in exit order. The first out
+    // redeems a full claim while reserves last; everyone waiting shares the
+    // shortfall pro-rata. Exiting first beats waiting under partial backing.
+    function test_firstMoverExit_bankRun() public {{
+        // TODO: read these from the live target instead of the surfaced signals.
+        uint256 nActors = {actors};              // TODO: target actor/queue count
+        uint256 backingBps = {backing_bps};      // TODO: reserves / total claims
+        uint256 reserves = backingBps * nActors; // total redeemable (bps-scaled)
+        uint256 proRata = reserves / nActors;                       // honest: wait & share
+        uint256 firstOut = reserves < 10000 ? reserves : 10000;     // adversarial: exit first
+        // Honest is dominant iff no depositor profits by exiting first.
+        assertLe(firstOut, proRata,
+            "22.4 first-mover-exit reproduces: under-backed redemption race");
+    }}""",
+    "reflexive-collateral": """\
+    // 22.5 — reflexivity / death spiral: a two-step short -> trigger-liquidation
+    // strategy on self-referential collateral. Profit requires BOTH steps in
+    // order, so a single-step attacker gains nothing.
+    function test_reflexiveCollateral_shortThenTrigger() public {{
+        // TODO: fork the target, open the short, then trigger the liquidation
+        // cascade and read realised PnL instead of the surfaced payoffs.
+        uint256 honest = {honest};               // hold / do nothing
+        uint256 shortOnly = {honest};            // unrealised — no cascade
+        uint256 shortThenTrigger = {adversarial}; // short -> trigger-liquidation
+        assertGe(shortOnly, 0);
+        // Honest is dominant iff the ordered two-step race yields no excess profit.
+        assertLe(shortThenTrigger, honest,
+            "22.5 reflexive-collateral reproduces: short -> trigger-liquidation");
+    }}""",
+    "corruption-budget": """\
+    // 22.7 — cost-of-corruption < profit-from-corruption: bribe / rent the
+    // trusted set iff the cost to do so is below the value it guards.
+    function test_corruptionBudget_bribeVsGuarded() public {{
+        // TODO: measure the real cost to corrupt the trusted set (bribe
+        // operators / DVNs / voters) and the value it guards on the target.
+        uint256 honest = {honest};               // abstain
+        uint256 corrupt = {adversarial};         // corrupt then extract
+        // Honest is dominant iff corrupting the trusted set is not profitable.
+        assertLe(corrupt, honest,
+            "22.7 corruption-budget reproduces: cost-to-corrupt < value guarded");
+    }}""",
+    "reward-gaming": """\
+    // 22.10 — reward / fee gaming without real depth: wash-farm emissions vs
+    // earn the honest fee yield.
+    function test_rewardGaming_washFarm() public {{
+        // TODO: execute a wash-trading / JIT-liquidity farm on the target and
+        // read the farmed rewards instead of the surfaced signals.
+        uint256 honest = {honest};               // provide real depth
+        uint256 washFarm = {adversarial};        // wash-farm emissions
+        // Honest is dominant iff wash-farming does not beat real provision.
+        assertLe(washFarm, honest,
+            "22.10 reward-gaming reproduces: emissions farmable without real depth");
+    }}""",
+    "tokenomics-solvency": """\
+    // 22.11 — unsustainable tokenomics / last-cohort insolvency: inflow-funded
+    // rewards let the early cohort extract while the last cohort cannot exit.
+    function test_tokenomicsSolvency_earlyCohortExtracts() public {{
+        // TODO: replace with a radCAD sweep (see radcad_simulation) or an
+        // on-fork cohort walk measuring who can actually exit.
+        uint256 lateJoin = {honest};             // honest: join late, hold
+        uint256 earlyExit = {adversarial};       // early cohort exits first
+        // Honest is dominant iff the early cohort cannot extract from the last.
+        assertLe(earlyExit, lateJoin,
+            "22.11 tokenomics-solvency reproduces: inflow-funded last-cohort insolvency");
+    }}""",
+}
+
+_GENERIC_BODY = """\
+    // {bug_class} — {title}. Generic economic-race invariant: the adversarial
+    // best response must not beat the honest baseline.
+    function test_economicRace() public {{
+        // TODO: measure both payoffs on a fork of the target instead of using
+        // the surfaced (abstract) 5D signals below.
+        uint256 honest = {honest};
+        uint256 adversarial = {adversarial};
+        assertLe(adversarial, honest,
+            "{bug_class} {sid} reproduces: adversarial best response beats honest");
+    }}"""
+
+_HARNESS_TEMPLATE = """\
+// SPDX-License-Identifier: MIT
+// audit-core Phase 5D — posture-C economic-race harness for strategy `{sid}` ({bug_class})
+// Target: {target}
+// Surfaced by the abstract incentive engine (honest {honest_raw} vs adversarial
+// {adversarial_raw}, profit delta {delta_raw}). This harness encodes that race
+// as a runnable Foundry PoC/invariant: the assertion HOLDS when honest
+// participation is dominant and is VIOLATED exactly when the adversarial race
+// reproduces a profit on the wired target.
+//
+// Run:  forge test --match-path {rel_path} -vvv
+//   (or drive with echidna once the target wiring below is completed)
+pragma solidity ^0.8.0;
+
+import {{Test}} from "forge-std/Test.sol";
+// TODO: import and deploy the real target ({target}).
+// import {{Target}} from "../../../src/{target}.sol";
+
+contract {contract} is Test {{
+    // TODO: replace with the deployed / forked target instance.
+    address internal target; // {target}
+
+    function setUp() public {{
+        // TODO: deploy or fork the target and fund the modelled actors.
+    }}
+
+{body}
+}}
+"""
+
+
+def _scaled(value: object) -> int:
+    """Scale an abstract payoff to a uint (×1e4), floored at 0 for Solidity."""
+    if not isinstance(value, (int, float, str)):
+        return 0
+    try:
+        return max(0, int(round(float(value) * 10000)))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _contract_name(sid: str) -> str:
+    parts = re.split(r"[^0-9A-Za-z]+", sid)
+    camel = "".join(p[:1].upper() + p[1:] for p in parts if p)
+    return f"{camel or 'Strategy'}Race"
+
+
+def _write_sim_harness(
+    strategy: dict, repo: Path, output_dir: Path, target: str,
+) -> str:
+    """Posture C — write a runnable Foundry economic-race harness for one
+    strategy and return its path (relative to ``repo`` when nested under it)."""
+    sid = str(strategy.get("id") or "strategy")
+    bug_class = str(strategy.get("bugClass") or "22")
+    target_ref = target or "Target"
+
+    harness_dir = output_dir / "p5_dynamic_analysis" / "sim-harnesses"
+    harness_dir.mkdir(parents=True, exist_ok=True)
+    harness_file = harness_dir / f"{sid}.t.sol"
+    rel_path = (
+        str(harness_file.relative_to(repo))
+        if repo in harness_file.parents else str(harness_file)
+    )
+
+    honest = _scaled(strategy.get("honestPayoff"))
+    adversarial = _scaled(strategy.get("adversarialPayoff"))
+    body_tmpl = _RACE_BODIES.get(sid, _GENERIC_BODY)
+    body = body_tmpl.format(
+        actors=int(strategy.get("actors") or 1),
+        backing_bps=_scaled(
+            (strategy.get("parameters") or {}).get("backingRatio", 0.85)),
+        honest=honest, adversarial=adversarial,
+        bug_class=bug_class, title=str(strategy.get("title") or ""), sid=sid,
+    )
+
+    content = _HARNESS_TEMPLATE.format(
+        sid=sid, bug_class=bug_class, target=target_ref, rel_path=rel_path,
+        contract=_contract_name(sid), body=body,
+        honest_raw=strategy.get("honestPayoff"),
+        adversarial_raw=strategy.get("adversarialPayoff"),
+        delta_raw=strategy.get("profitDelta"),
+    )
+    harness_file.write_text(content)
+    log(PHASE, f"wrote sim-harness scaffold: {harness_file}")
+    return rel_path
+
+
+# ── Posture B — ingest a captured forge/echidna run into a verdict ───────────
+
+
+def parse_validation_output(text: str) -> str:
+    """Map a captured ``forge test`` / ``echidna`` output string to a verdict.
+
+    ``reproduced``      — a harness invariant/test FAILED (the adversarial race
+                          fired a profit / invariant violation).
+    ``not-reproduced``  — the harness ran clean (honest stayed dominant).
+    ``unknown``         — nothing conclusive (empty output, compile failure, no
+                          parseable test result) — the caller marks it degraded.
+
+    Pure string ingestion: never invokes a tool, so a captured fixture is
+    covered directly without the toolchain present.
+    """
+    if not text or not text.strip():
+        return "unknown"
+    low = text.lower()
+
+    repro = (
+        "[fail" in low                 # forge: [FAIL. Reason: ...]
+        or "falsified" in low          # echidna
+        or "failed!" in low            # echidna text mode
+        or ": failed" in low           # echidna "prop_x: failed"
+        or "invariant violation" in low
+    )
+    if repro:
+        return "reproduced"
+
+    # No failure signal — only conclude "clean" on an explicit pass signal,
+    # otherwise a compile error / empty run stays "unknown".
+    clean = (
+        "[pass]" in low                # forge
+        or "passed!" in low            # echidna
+        or ": passing" in low
+        or "no violations" in low
+        or bool(re.search(r"\b\d+\s+passed\b", low))
+        or bool(re.search(r"\btest result:\s*ok\b", low))
+    )
+    if clean:
+        return "not-reproduced"
+    return "unknown"
+
+
+def _run_and_validate(
+    harness_rel: str, repo: Path, *, skip_tools: bool, timeout: int,
+) -> tuple[str, bool]:
+    """Posture B gate. Returns ``(forkValidation, degraded)``.
+
+    Runs only when the toolchain is present; every absent/errored/timed-out/
+    inconclusive path yields ``("unknown", True)`` — never a false reproduction
+    or a false clean.
+    """
+    if skip_tools or not harness_rel:
+        return "unknown", True
+
+    proc = None
+    if which("forge") and which("anvil"):
+        proc = run(
+            ["forge", "test", "--match-path", harness_rel, "-vv"],
+            cwd=repo, timeout=timeout,
+        )
+    elif which("echidna"):
+        proc = run(["echidna", harness_rel], cwd=repo, timeout=timeout)
+    else:
+        return "unknown", True  # toolchain absent — candidate stands, no evidence
+
+    if proc.returncode == 124:  # timed out in runner.run
+        return "unknown", True
+    verdict = parse_validation_output((proc.stdout or "") + "\n" + (proc.stderr or ""))
+    return verdict, verdict == "unknown"
+
+
+def scaffold_and_validate_strategies(
+    result: dict,
+    repo: Path,
+    *,
+    output_dir: Path | None,
+    target: str = "",
+    skip_tools: bool = False,
+    timeout: int = 900,
+) -> dict:
+    """Wrap posture C (scaffold) + posture B (gated run) around an
+    ``IncentiveSimResults`` dict, mutating each strategy in place with
+    ``harnessPath`` / ``forkValidation`` / ``degraded``. Returns ``result``.
+    """
+    for strategy in result.get("strategies") or []:
+        if output_dir is not None:
+            strategy["harnessPath"] = _write_sim_harness(
+                strategy, Path(repo), output_dir, target)
+        verdict, degraded = _run_and_validate(
+            strategy.get("harnessPath", ""), Path(repo),
+            skip_tools=skip_tools, timeout=timeout)
+        strategy["forkValidation"] = verdict
+        strategy["degraded"] = degraded
+    return result

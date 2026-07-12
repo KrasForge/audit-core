@@ -23,7 +23,10 @@
       "parameters": {},
       "assumption": "",
       "rationale": "",
-      "confidence": "candidate"
+      "confidence": "candidate",
+      "harnessPath": "",
+      "forkValidation": "reproduced | not-reproduced | unknown",
+      "degraded": false
     }
   ],
   "notes": ""

@@ -24,6 +24,7 @@ from audit_core.phases.p6_exploit_development.economic_modeling import (
     calculate_attack_profitability,
     detect_erc_properties,
     model_liquidation_cascade,
+    parse_radcad_summary,
     run_economic_modeling,
     scaffold_radcad_simulation,
 )
@@ -724,6 +725,37 @@ def test_radcad_tvl_in_script(tmp_path):
     script = (tmp_path / "radcad_simulation" / "radcad_simulation.py").read_text()
     # $10M should appear as 10000000 in the script
     assert "10000000" in script
+
+
+def test_radcad_absent_stays_scaffold_only(tmp_path):
+    # Posture B gate: with radCAD NOT importable, the sweep is written but never
+    # executed — the report stays scaffold-only (no runs, no violations).
+    import importlib.util
+
+    if importlib.util.find_spec("radcad") is not None:
+        import pytest
+
+        pytest.skip("radcad is installed in this environment")
+    report = scaffold_radcad_simulation(
+        FINGERPRINT_MINIMAL, VALUE_FLOW_MEV, SCOPE_WITH_TVL, output_dir=tmp_path
+    )
+    assert report.simulationScript  # scaffold emitted
+    assert report.runs == []
+    assert report.invariantViolationCount == 0
+
+
+def test_parse_radcad_summary_ingests_captured_output():
+    # Fixture-driven ingestion: feed a CAPTURED radCAD stdout to the parser
+    # (the real sweep is never executed).
+    captured = (
+        "Simulation complete: 9125 rows, 2 invariant violations\n"
+        "  [!] VIOLATION: TVL dropped below zero — insolvency scenario\n"
+        "  [!] VIOLATION: governance attack profitable in at least one simulation run\n"
+    )
+    summary = parse_radcad_summary(captured)
+    assert summary == {"rows": 9125, "violations": 2, "ran": True}
+    # No summary line → not ran.
+    assert parse_radcad_summary("")["ran"] is False
 
 
 # ── run_economic_modeling (orchestrator) ─────────────────────────────────────
