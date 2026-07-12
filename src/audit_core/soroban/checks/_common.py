@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 
+from audit_core.pack_check_common import strip_literals as strip_literals
 from audit_core.soroban import source
 from audit_core.soroban.detectors import DetectorContext
 
@@ -40,26 +41,6 @@ def functions(ctx: DetectorContext) -> list[source.ContractFn]:
     if "functions" not in cache:
         cache["functions"] = [fn for impl in impls(ctx) for fn in impl.fns]
     return cache["functions"]
-
-
-_STRING_LITERAL = re.compile(r'"(?:\\.|[^"\\])*"')
-
-
-def strip_literals(line: str) -> str:
-    """Blank string-literal contents and drop any trailing ``//`` comment.
-
-    A line-scanning detector that looks for an amount-like word plus an
-    arithmetic operator / ``/`` / narrow cast / hardcoded-decimal must not treat
-    the prose inside a string literal or a trailing comment as code: a panic
-    message ("insufficient balance") or an oracle pair id ("ETH/USD") is not
-    arithmetic. Real code never lives inside a string, so blanking the contents
-    is safe; callers still report the original line/context.
-    """
-    line = _STRING_LITERAL.sub('""', line)
-    idx = line.find("//")
-    if idx != -1:
-        line = line[:idx]
-    return line
 
 
 def clear_cache(ctx: DetectorContext) -> None:

@@ -14,6 +14,7 @@ import re
 
 from audit_core.cardano import source
 from audit_core.cardano.detectors import DetectorContext
+from audit_core.pack_check_common import strip_literals as strip_literals
 
 # A signer / authorization check: extra_signatories membership, either via a
 # project-level `must_be_signed_by` helper or the stdlib `list.has` pattern
@@ -61,25 +62,6 @@ DEADLINE_HINT = re.compile(
 # One `name: Type` binding in an Aiken parameter list. Type capture stops at
 # the first generic/path segment, which is all the detectors need.
 _PARAM_RE = re.compile(r"(?P<name>\w+)\s*:\s*(?P<ty>[\w.]+(?:<[^>]*>)?)")
-
-_STRING_LITERAL = re.compile(r'"(?:\\.|[^"\\])*"')
-
-
-def strip_literals(line: str) -> str:
-    """Blank string-literal contents and drop any trailing ``//`` comment.
-
-    A line-scanning detector that looks for an amount-like word plus an
-    arithmetic operator / ``/`` / narrow width must not treat the prose inside a
-    string literal or a trailing comment as code: a trace message or an oracle
-    pair id like "ETH/USD" is not arithmetic. Real code never lives inside a
-    string, so blanking the contents is safe; callers still report the original
-    line/context.
-    """
-    line = _STRING_LITERAL.sub('""', line)
-    idx = line.find("//")
-    if idx != -1:
-        line = line[:idx]
-    return line
 
 
 def params(fn: source.AikenFn) -> list[tuple[str, str]]:
