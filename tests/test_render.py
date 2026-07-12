@@ -52,6 +52,7 @@ class TestRegistry:
             "exploit-prep.json", "exploit-validation.json", "validated-findings.json",
             "economic-modeling.json", "exploit-chains.json",
             "profitability-ledger.json",
+            "economic-attack-paths.json",
             "severity-prep.json", "severity-calibration.json", "triaged-findings.json",
             "report-prep.json", "report-validation.json", "report.json",
             "coverage.json",

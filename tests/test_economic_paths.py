@@ -1,0 +1,164 @@
+"""Tests for the Phase 6.8 economic attack-path search."""
+
+from __future__ import annotations
+
+import json
+
+from audit_core.phases.p6_exploit_development.economic_paths import (
+    _PATTERNS,
+    PathContext,
+    extract_capabilities,
+    maximise_net,
+    run_economic_paths,
+)
+
+# A target with a flash-loan surface, a manipulable oracle/pool, and a fat sink.
+_VALUE_FLOW = {
+    "valueCustody": {"direct": [{"contract": "Vault", "address": "0xabc"}]},
+    "oracleRisks": {"spot": ["getAmountsOut used as a price"]},
+}
+_ECON = {
+    "economics": {
+        "flashLoanCapacityUsd": 50_000_000,
+        "poolDepthUsd": 2_000_000,
+        "sinkCapacityUsd": 5_000_000,
+        "priceSensitivity": 1.0,
+    }
+}
+_ORACLE_FINDING = [{"id": "F1", "classification": "oracle-abuse",
+                    "title": "spot price manipulable"}]
+
+
+# ── capability extraction ────────────────────────────────────────────────────
+
+def test_extracts_flashloan_price_and_sink():
+    ctx = PathContext(config=_ECON, value_flow=_VALUE_FLOW, findings=_ORACLE_FINDING)
+    caps = extract_capabilities(ctx)
+    assert "flash-loan" in caps
+    assert "price-move" in caps
+    assert "extract" in caps
+    assert caps["extract"].impact == "theft"
+    assert caps["price-move"].confidence == "medium"  # poolDepth from config
+
+
+def test_no_sink_when_nothing_drainable():
+    ctx = PathContext(config={}, value_flow={}, findings=[])
+    caps = extract_capabilities(ctx)
+    assert "extract" not in caps
+
+
+def test_reentrancy_capability_from_finding():
+    ctx = PathContext(
+        value_flow={"valueCustody": {"direct": [{"contract": "V"}]}},
+        findings=[{"id": "R1", "classification": "reentrancy"}],
+    )
+    caps = extract_capabilities(ctx)
+    assert "reenter" in caps
+    assert "extract" in caps
+
+
+# ── sizing optimiser ─────────────────────────────────────────────────────────
+
+def test_maximise_net_finds_interior_optimum():
+    # A concave-down parabola peaking at x = 3.
+    x, val = maximise_net(lambda x: -(x - 3.0) ** 2 + 10.0, 0.0, 10.0)
+    assert abs(x - 3.0) < 1e-3
+    assert abs(val - 10.0) < 1e-3
+
+
+def test_maximise_net_monotone_picks_endpoint():
+    # Strictly increasing on the interval → optimum is the right endpoint.
+    x, _ = maximise_net(lambda x: x, 0.0, 5.0)
+    assert abs(x - 5.0) < 1e-6
+
+
+# ── end-to-end search ────────────────────────────────────────────────────────
+
+def test_oracle_manipulation_path_is_profitable_and_sized():
+    res = run_economic_paths(_VALUE_FLOW, {}, _ECON, _ORACLE_FINDING)
+    assert res["profitableCount"] >= 1
+    path = next(p for p in res["paths"]
+                if p["pattern"] == "flashloan-oracle-manipulation")
+    assert path["profitable"] is True
+    assert path["netProfitUsd"] > 0
+    # The optimiser must NOT max out the flash-loan: beyond the optimum,
+    # self-slippage outweighs the marginal gross gain.
+    assert 0 < path["optimalSizeUsd"] < _ECON["economics"]["flashLoanCapacityUsd"]
+    # net = gross - fee - gas - slippage.
+    c = path["costs"]
+    assert abs(
+        path["netProfitUsd"]
+        - (path["grossProfitUsd"] - c["flashLoanFeeUsd"] - c["gasUsd"] - c["slippageUsd"])
+    ) < 1.0
+    assert path["severity"] == "critical"  # theft sink
+    assert path["confidence"] == "medium"  # config-sourced params
+
+
+def test_reentrancy_drain_path():
+    res = run_economic_paths(
+        {"valueCustody": {"direct": [{"contract": "V"}]}}, {},
+        {"economics": {"sinkCapacityUsd": 400_000}},
+        [{"id": "R1", "classification": "reentrancy"}],
+    )
+    patterns = {p["pattern"] for p in res["paths"]}
+    assert "reentrancy-drain" in patterns
+    drain = next(p for p in res["paths"] if p["pattern"] == "reentrancy-drain")
+    assert drain["optimalSizeUsd"] == 0.0  # nothing to size
+    assert drain["netProfitUsd"] > 0
+
+
+def test_paths_ranked_by_net_profit_descending():
+    res = run_economic_paths(_VALUE_FLOW, {}, _ECON, _ORACLE_FINDING)
+    nets = [p["netProfitUsd"] for p in res["paths"]]
+    assert nets == sorted(nets, reverse=True)
+
+
+def test_safe_target_yields_no_paths_but_records_why():
+    res = run_economic_paths({}, {}, {}, [])
+    assert res["profitableCount"] == 0
+    assert res["paths"] == []
+    assert res["patternsConsidered"] == _PATTERNS
+    assert any("no value sink" in lim for lim in res["coverageLimitations"])
+
+
+def test_unprofitable_when_sink_smaller_than_gas():
+    # Tiny sink, no flash-loan/price lever → reentrancy net would be negative.
+    res = run_economic_paths(
+        {"valueCustody": {"direct": [{"contract": "V"}]}}, {},
+        {"economics": {"sinkCapacityUsd": 0.01,
+                       "gasPriceGwei": 500, "ethPriceUsd": 4000}},
+        [{"id": "R1", "classification": "reentrancy"}],
+    )
+    assert res["profitableCount"] == 0
+    assert any("not profitable" in lim for lim in res["coverageLimitations"])
+
+
+def test_offline_defaults_are_low_confidence():
+    # No economics params, but a manipulable-oracle finding + custody sink.
+    res = run_economic_paths(
+        {"valueCustody": {"direct": [{"contract": "V"}]}}, {},
+        {}, _ORACLE_FINDING,
+    )
+    if res["paths"]:
+        assert all(p["confidence"] == "low" for p in res["paths"])
+        assert any("default economic params" in " ".join(p["limitations"])
+                   for p in res["paths"])
+
+
+def test_writes_artifact_and_poc_scaffolds(tmp_path):
+    out = tmp_path / "p6"
+    res = run_economic_paths(_VALUE_FLOW, {}, _ECON, _ORACLE_FINDING, output_dir=out)
+    artifact = out / "economic-attack-paths.json"
+    assert artifact.is_file()
+    assert json.loads(artifact.read_text())["profitableCount"] == res["profitableCount"]
+    # a fail-by-default PoC per profitable path
+    poc_files = list((out / "economic-paths").glob("*.t.sol"))
+    assert len(poc_files) == res["profitableCount"]
+    poc = poc_files[0].read_text()
+    assert "assertGt" in poc and "TODO" in poc
+
+
+def test_cross_refs_source_findings():
+    res = run_economic_paths(_VALUE_FLOW, {}, _ECON, _ORACLE_FINDING)
+    path = res["paths"][0]
+    assert "F1" in path["crossRefs"]

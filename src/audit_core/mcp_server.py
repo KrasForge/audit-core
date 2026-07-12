@@ -3767,6 +3767,49 @@ async def profitability_ledger(
 
 
 @mcp.tool()
+async def economic_attack_paths(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 6.8 — Economic attack-path search (sized multi-step paths).
+
+    Extracts economic capabilities (flash-loan surface, manipulable price,
+    reentrancy re-entry, mint lever, drainable value sink) from the upstream
+    artefacts, then evaluates attack-pattern templates (e.g. flash-loan → move a
+    price → extract) — sizing the manipulation to *maximise net profit*:
+    ``net(x) = gross(x) − flash_fee(x) − gas − slippage(x)``, solved by a
+    deterministic golden-section search. Emits ranked profitable paths with a
+    profit breakdown, a severity (Critical for theft/drain/insolvency), a
+    confidence, cross-refs to source findings, and a fail-by-default PoC scaffold
+    per path.
+
+    Offline-first: with no economics params it degrades to documented default
+    pool depths / capacities at low confidence. Writes
+    p6_exploit_development/economic-attack-paths.json (+ economic-paths/ PoC
+    scaffolds). Reads value-flow.json, fingerprint.json, validated-findings.json,
+    and scope.json (for an optional ``economics`` params block).
+    """
+    from audit_core.phases.p6_exploit_development.economic_paths import (
+        run_economic_paths,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p6 = o / "p6_exploit_development"
+    vf = _upstream(o, "p1_fingerprinting", "value-flow.json")
+    fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    config = _upstream(o, "p0_scoping", "scope.json")
+    validated = _upstream(o, "p6_exploit_development", "validated-findings.json")
+    findings = validated.get("findings") if isinstance(validated, dict) else None
+    result = run_economic_paths(
+        vf or None, fp or None, config or None,
+        findings if isinstance(findings, list) else None,
+        output_dir=p6,
+    )
+    return await _write_and_return(p6 / "economic-attack-paths.json", result, ctx)
+
+
+@mcp.tool()
 async def exploit_chains(
     repo: str,
     output_dir: str | None = None,
@@ -3859,8 +3902,10 @@ async def severity_prep(
     except Exception:  # corpus is optional — degrade gracefully
         corpus = []
 
+    econ_paths = _upstream(o, "p6_exploit_development", "economic-attack-paths.json")
     result = run_automated_severity_prep(
         r, vf, test_results, scope, tm, output_dir=p7, corpus=corpus,
+        economic_paths=econ_paths or None,
     )
     return await _write_and_return(p7 / "severity-prep.json", result.to_dict(), ctx)
 
@@ -4395,6 +4440,7 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "validated-findings.json": ("p6_exploit_development", "Validated findings: proven/discarded with PoCs and economics"),
     "economic-modeling.json": ("p6_exploit_development", "Economic modeling: profitability, cascade, governance cost, MEV, emission, ERC properties, radCAD"),
     "profitability-ledger.json": ("p6_exploit_development", "Profitability ledger: attack-cost vs attack-profit margin per trust assumption"),
+    "economic-attack-paths.json": ("p6_exploit_development", "Economic attack-path search: ranked sized multi-step flash-loan/oracle/reentrancy paths with net-profit"),
     "severity-prep.json": ("p7_severity_triage", "Severity prep: impact, confidence, rubrics"),
     "severity-calibration.json": ("p7_severity_triage", "Severity calibration: chains, conditions"),
     "triaged-findings.json": ("p7_severity_triage", "Triaged findings: final severity, impact, economics"),

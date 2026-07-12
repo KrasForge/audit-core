@@ -3169,6 +3169,50 @@ def _render_profitability_ledger(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_economic_attack_paths(d: dict) -> str:
+    paths = d.get("paths", []) or []
+    unit = d.get("unit", "USD")
+    parts: list[str] = [_h1("Economic Attack-Path Search")]
+    parts.append(
+        f"**Profitable paths:** {d.get('profitableCount', 0)}  "
+        f"|  **Max severity:** {d.get('maxSeverity', 'info')}  |  **Unit:** {unit}"
+    )
+
+    rows: list[list[str]] = []
+    for p in paths:
+        c = p.get("costs", {}) or {}
+        costs = (
+            f"fee {c.get('flashLoanFeeUsd', 0):,.0f} / gas {c.get('gasUsd', 0):,.0f} "
+            f"/ slip {c.get('slippageUsd', 0):,.0f}"
+        )
+        rows.append([
+            p.get("pattern", ""),
+            p.get("severity", ""),
+            f"{p.get('grossProfitUsd', 0):,.0f}",
+            costs,
+            f"{p.get('netProfitUsd', 0):,.0f}",
+            f"{p.get('optimalSizeUsd', 0):,.0f}",
+            p.get("confidence", ""),
+        ])
+    parts.append(_table(
+        ["Pattern", "Severity", f"Gross ({unit})", "Costs", f"Net ({unit})",
+         f"Size ({unit})", "Conf."],
+        rows,
+    ))
+
+    considered = d.get("patternsConsidered", []) or []
+    if considered:
+        parts.append(f"**Patterns considered:** {', '.join(considered)}")
+
+    lims = d.get("coverageLimitations", []) or []
+    if lims:
+        parts.append(_h2("Coverage limitations"))
+        parts.append(_list_items(lims))
+
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
 # ---------------------------------------------------------------------------
 # Renderer registry
 # ---------------------------------------------------------------------------
@@ -3378,6 +3422,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "economic-modeling.json": _render_economic_modeling,
     "exploit-chains.json": _render_exploit_chains,
     "profitability-ledger.json": _render_profitability_ledger,
+    "economic-attack-paths.json": _render_economic_attack_paths,
     # Phase 7
     "severity-prep.json": _render_severity_prep,
     "severity-calibration.json": _render_severity_calibration,
