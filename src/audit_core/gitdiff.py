@@ -34,24 +34,59 @@ def _is_solidity(path: str) -> bool:
 
 
 def apply_diff_scope(
-    scope: ScopeArtefact, repo: Path, since: str, until: str | None = None
+    scope: ScopeArtefact,
+    repo: Path,
+    since: str,
+    until: str | None = None,
+    *,
+    include_dependents: bool = False,
 ) -> None:
     """Narrow *scope* in place to the Solidity files changed since *since*.
 
     Sets ``scope.inScope`` to the intersection of the original scope and the
     changed Solidity files, and records a ``diffScope`` note with the base/head
     refs and the changed set. Mutates and returns nothing.
+
+    When *include_dependents* is set the changed set is widened to its
+    reverse-dependency closure — every in-scope file that (transitively) imports
+    a changed file — because a change can break its callers, not just the file
+    that moved. The closure is intersected with the original scope so it never
+    grows beyond what was in scope to begin with.
     """
     changed = changed_files(repo, since, until)
     changed_sol = [p for p in changed if _is_solidity(p)]
-    changed_set = set(changed_sol)
 
     original = list(scope.inScope)
-    scope.inScope = [p for p in original if p in changed_set]
+    effective = list(changed_sol)
+    dependents: list[str] = []
+    if include_dependents and changed_sol:
+        from audit_core.reaudit_delta import reverse_dependency_closure
+
+        sources = _read_sources(repo, original)
+        closure = reverse_dependency_closure(changed_sol, sources)
+        dependents = sorted(set(closure) - set(changed_sol))
+        effective = closure
+
+    effective_set = set(effective)
+    scope.inScope = [p for p in original if p in effective_set]
     scope.diffScope = {
         "since": since,
         "until": until or "",
         "changedFiles": changed_sol,
+        "dependents": [d for d in dependents if d in set(original)],
         "narrowedFrom": len(original),
         "narrowedTo": len(scope.inScope),
     }
+
+
+def _read_sources(repo: Path, paths: list[str]) -> dict[str, str]:
+    """Read repo-relative Solidity *paths* as ``{path: text}`` for graphing."""
+    out: dict[str, str] = {}
+    for rel in paths:
+        if not _is_solidity(rel):
+            continue
+        try:
+            out[rel] = (repo / rel).read_text(errors="replace")
+        except OSError:
+            continue
+    return out

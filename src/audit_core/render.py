@@ -3011,6 +3011,61 @@ def _render_fork_delta(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_reaudit_delta(d: dict) -> str:
+    parts: list[str] = [_h1("Incremental Re-Audit Delta")]
+    scope = d.get("scope", {}) or {}
+    counts = d.get("counts", {}) or {}
+
+    ref = scope.get("baselineRef", "")
+    if ref:
+        parts.append(f"**Baseline:** `{ref}`")
+    changed = scope.get("changedFiles", []) or []
+    dependents = scope.get("dependents", []) or []
+    parts.append(
+        f"**Re-audit scope:** {len(changed)} changed file(s)"
+        f" + {len(dependents)} dependent(s)"
+    )
+
+    parts.append(_h2("Summary"))
+    parts.append(_table(
+        ["New", "Changed", "Still-Open", "Newly-Fixed", "Carried Forward"],
+        [[
+            str(counts.get("new", 0)),
+            str(counts.get("changed", 0)),
+            str(counts.get("stillOpen", 0)),
+            str(counts.get("newlyFixed", 0)),
+            str(counts.get("carriedForward", 0)),
+        ]],
+    ))
+
+    new = d.get("new", []) or []
+    if new:
+        parts.append(_h2(f"New ({len(new)})"))
+        parts.extend(_bullet(fid) for fid in new)
+
+    changed_f = d.get("changed", []) or []
+    if changed_f:
+        parts.append(_h2(f"Changed ({len(changed_f)})"))
+        rows = [[
+            c.get("id", ""),
+            f"{c.get('from', {}).get('status', '')} → {c.get('to', {}).get('status', '')}",
+            f"{c.get('from', {}).get('severity', '')} → {c.get('to', {}).get('severity', '')}",
+        ] for c in changed_f]
+        parts.append(_table(["Finding", "Status", "Severity"], rows))
+
+    newly_fixed = d.get("newlyFixed", []) or []
+    if newly_fixed:
+        parts.append(_h2(f"Newly-Fixed ({len(newly_fixed)})"))
+        parts.extend(_bullet(fid) for fid in newly_fixed)
+
+    still_open = d.get("stillOpen", []) or []
+    if still_open:
+        parts.append(_h2(f"Still-Open ({len(still_open)})"))
+        parts.extend(_bullet(fid) for fid in still_open)
+
+    return "\n".join(parts)
+
+
 def _render_checklist(d: dict) -> str:
     parts: list[str] = [_h1("Protocol-Specific Review Checklist")]
     items = d.get("items", []) or []
@@ -3064,6 +3119,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "visualizations.json": _render_visualizations,
     "graph-analysis.json": _render_graph_analysis,
     "fork-delta.json": _render_fork_delta,
+    "reaudit-delta.json": _render_reaudit_delta,
     # Phase 1 — composability detectors
     "composability-assumptions.json": _render_composability_assumptions,
     "token-compatibility.json": _render_token_compatibility,

@@ -427,7 +427,10 @@ def _cmd_scope_recon(args: argparse.Namespace) -> None:
     if since:
         from audit_core.gitdiff import apply_diff_scope
 
-        apply_diff_scope(scope, repo, since, getattr(args, "until", None))
+        apply_diff_scope(
+            scope, repo, since, getattr(args, "until", None),
+            include_dependents=getattr(args, "with_dependents", False),
+        )
 
     out_path = output_dir / "p0_scoping" / "scope.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -801,6 +804,81 @@ def _cmd_fork_delta(args: argparse.Namespace) -> None:
     artefact = run_fork_delta(sources, boost)
 
     out_path = output_dir / "p1_fingerprinting" / "fork-delta.json"
+    _emit(out_path, artefact, markdown=getattr(args, "markdown", False))
+
+
+def _load_findings(path: Path) -> list[dict]:
+    """Load a findings list from a findings/report JSON file or a directory.
+
+    Accepts either a file whose JSON has a top-level ``findings`` list (the
+    ``findings.json`` / ``report.json`` shape) or a bare list, or a directory in
+    which the first of ``findings.json`` / ``report.json`` present is read.
+    Returns ``[]`` on any error so a missing/garbled baseline degrades to an
+    all-new delta rather than crashing.
+    """
+    candidate = path
+    if path.is_dir():
+        for name in ("findings.json", "report.json"):
+            for sub in (path, path / "p4_manual_review", path / "p8_reporting"):
+                p = sub / name
+                if p.is_file():
+                    candidate = p
+                    break
+            else:
+                continue
+            break
+    try:
+        data = json.loads(candidate.read_text())
+    except (OSError, ValueError):
+        return []
+    if isinstance(data, list):
+        return [f for f in data if isinstance(f, dict)]
+    if isinstance(data, dict):
+        found = data.get("findings")
+        if isinstance(found, list):
+            return [f for f in found if isinstance(f, dict)]
+    return []
+
+
+def _cmd_reaudit_delta(args: argparse.Namespace) -> None:
+    from audit_core.gitdiff import changed_files
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.reaudit_delta import run_reaudit_delta
+
+    repo = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+
+    output_dir = args.output_dir
+    if output_dir is None:
+        output_dir = repo / DEFAULT_OUTPUT_DIR
+    output_dir = output_dir.resolve()
+
+    baseline_findings = _load_findings(Path(args.baseline).resolve())
+    current_src = (
+        Path(args.current).resolve() if getattr(args, "current", None) else output_dir
+    )
+    current_findings = _load_findings(current_src)
+
+    changed: list[str] = []
+    sources: dict[str, str] | None = None
+    since = getattr(args, "since", None)
+    if since:
+        changed = [
+            p for p in changed_files(repo, since, getattr(args, "until", None))
+            if p.endswith(".sol")
+        ]
+        sources = dict(gather_sources(repo))
+
+    artefact = run_reaudit_delta(
+        baseline_findings,
+        current_findings,
+        baseline_ref=since or str(getattr(args, "baseline", "") or ""),
+        changed_files=changed,
+        sources=sources,
+    )
+
+    out_path = output_dir / "p10_monitoring" / "reaudit-delta.json"
     _emit(out_path, artefact, markdown=getattr(args, "markdown", False))
 
 
@@ -5216,6 +5294,11 @@ def main() -> None:
         "--until", default=None,
         help="Optional end ref for the diff range (default: working tree)",
     )
+    p_sr0.add_argument(
+        "--with-dependents", action="store_true", dest="with_dependents",
+        help="Widen the diff scope to the reverse-dependency closure of the "
+             "changed files (their in-scope callers), not just the literal diff",
+    )
     p_sr0.set_defaults(func=_cmd_scope_recon)
 
     # ── 0.2 provenance-check ────────────────────────────────────────────
@@ -5437,6 +5520,42 @@ def main() -> None:
         help="Also write a Markdown review queue alongside the JSON",
     )
     p_fd.set_defaults(func=_cmd_fork_delta)
+
+    # ── 10.3.3 reaudit-delta ────────────────────────────────────────────
+    p_rd = sub.add_parser(
+        "reaudit-delta",
+        aliases=["rd"],
+        help="Phase 10 — diff-aware re-audit: bucket findings vs a baseline "
+             "(new/changed/still-open/newly-fixed) → reaudit-delta.json",
+    )
+    p_rd.add_argument("repo", type=Path, help="Path to the target repository")
+    p_rd.add_argument(
+        "--baseline", required=True,
+        help="Baseline findings: a findings.json/report.json file or an audit "
+             "output directory to compare the current run against",
+    )
+    p_rd.add_argument(
+        "--current", default=None,
+        help="Current findings source (default: the audit output directory)",
+    )
+    p_rd.add_argument(
+        "--since", default=None,
+        help="Base git ref; when set, records the changed Solidity surface and "
+             "its reverse-dependency closure as the re-audit scope",
+    )
+    p_rd.add_argument(
+        "--until", default=None,
+        help="Optional end ref for the diff range (default: working tree)",
+    )
+    p_rd.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_rd.add_argument(
+        "--markdown", action="store_true",
+        help="Also write a Markdown delta summary alongside the JSON",
+    )
+    p_rd.set_defaults(func=_cmd_reaudit_delta)
 
     # ── 1.2.4 dependency-scan ──────────────────────────────────────────
     p_ds = sub.add_parser(
