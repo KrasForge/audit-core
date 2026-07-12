@@ -1,0 +1,121 @@
+"""Tests for the signature-level source skeleton (p1)."""
+
+from __future__ import annotations
+
+from audit_core.phases.p1_fingerprinting.skeleton import (
+    run_skeleton,
+    skeletonize_solidity,
+)
+from audit_core.render import render
+
+_SRC = '''// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import "./IThing.sol";
+
+/// @title Vault
+/// @notice holds tokens
+contract Vault is IThing {
+    address public owner;
+    mapping(address => uint256) public balances;
+
+    event Deposit(address indexed who, uint256 amount);
+    error NotOwner();
+    struct Position { uint256 shares; }
+
+    modifier onlyOwner() {
+        if (msg.sender != owner) revert NotOwner();
+        _;
+    }
+
+    /// @notice deposit
+    /// @dev a "}" in a string and a // fake comment with { brace
+    function deposit(uint256 amount) external returns (bool) {
+        balances[msg.sender] += amount;  // real { comment } here
+        return true;
+    }
+
+    function view1() external view returns (uint256) { return 1; }
+}
+
+interface IThing {
+    function doIt(uint256 x) external returns (bool);
+}
+'''
+
+
+class TestSkeletonize:
+    def test_bodies_elided_signatures_kept(self):
+        out = skeletonize_solidity(_SRC)
+        assert "function deposit(uint256 amount) external returns (bool) {" in out
+        assert "balances[msg.sender] +=" not in out          # body gone
+        assert "/* 2 lines */" in out                        # deposit body was 2 lines
+        assert "modifier onlyOwner() {" in out and "revert NotOwner();" not in out
+
+    def test_declarations_and_natspec_preserved(self):
+        out = skeletonize_solidity(_SRC)
+        assert "/// @title Vault" in out and "/// @notice deposit" in out
+        assert "address public owner;" in out
+        assert "event Deposit(address indexed who, uint256 amount);" in out
+        assert "struct Position { uint256 shares; }" in out
+        assert 'import "./IThing.sol";' in out
+
+    def test_braces_in_strings_and_comments_dont_break_matching(self):
+        # The `"}"` in the NatSpec and `{ comment }` in the body must not
+        # mis-terminate the deposit body — view1 must still be present after it.
+        out = skeletonize_solidity(_SRC)
+        assert "function view1() external view returns (uint256)" in out
+        assert "return 1;" not in out                         # its 1-line body elided
+
+    def test_interface_function_kept_whole(self):
+        out = skeletonize_solidity(_SRC)
+        assert "function doIt(uint256 x) external returns (bool);" in out
+
+    def test_no_members_passthrough(self):
+        plain = "pragma solidity ^0.8.0;\nlibrary L { uint256 constant X = 1; }\n"
+        assert skeletonize_solidity(plain) == plain
+
+
+class TestRunSkeleton:
+    def _repo(self, tmp_path):
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "Vault.sol").write_text(_SRC)
+        # noise that must be excluded
+        (tmp_path / "lib").mkdir()
+        (tmp_path / "lib" / "OZ.sol").write_text("contract OZ { function f() public {} }")
+        (tmp_path / "test").mkdir()
+        (tmp_path / "test" / "Vault.t.sol").write_text("contract T { function tf() public {} }")
+        return tmp_path
+
+    def test_scope_and_stats(self, tmp_path):
+        data = run_skeleton(self._repo(tmp_path))
+        paths = {f["path"] for f in data["files"]}
+        assert paths == {"src/Vault.sol"}                    # lib/ and test/ excluded
+        assert data["totals"]["files"] == 1
+        assert data["totals"]["reductionPct"] >= 0
+        assert "contract Vault" in data["skeleton"]
+        f = data["files"][0]
+        assert "Vault" in f["contracts"] and "IThing" in f["contracts"]
+        assert f["skeletonLines"] <= f["originalLines"]
+
+    def test_render_produces_solidity_view(self, tmp_path):
+        data = run_skeleton(self._repo(tmp_path))
+        md = render("skeleton.json", data)
+        assert "# Source skeleton" in md
+        assert "```solidity" in md
+        assert "function deposit(" in md
+
+
+def test_cli_writes_skeleton(tmp_path, monkeypatch):
+    import sys
+
+    from audit_core.cli import main
+
+    (tmp_path / "A.sol").write_text(_SRC)
+    out = tmp_path / "out"
+    monkeypatch.setattr(
+        sys, "argv", ["audit-core", "skeleton", str(tmp_path), "--output-dir", str(out)])
+    main()
+    assert (out / "p1_fingerprinting" / "skeleton.json").is_file()
+    assert (out / "p1_fingerprinting" / "skeleton.md").is_file()
+    assert "function deposit(" in (out / "p1_fingerprinting" / "skeleton.md").read_text()

@@ -3520,6 +3520,22 @@ def _render_checklist(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_skeleton(d: dict) -> str:
+    """The skeleton artifact renders to the signature-level source view itself —
+    a header with the reduction stats, then the elided source. This is the
+    token-cheap thing an agent reads *instead of* the raw contracts."""
+    t = d.get("totals", {}) if isinstance(d.get("totals"), dict) else {}
+    header = (
+        f"# Source skeleton — {t.get('files', 0)} file(s), "
+        f"{t.get('skeletonLines', 0)}/{t.get('originalLines', 0)} lines "
+        f"({t.get('reductionPct', 0)}% smaller)\n\n"
+        "Signatures + NatSpec + declarations only; function/modifier bodies are\n"
+        "elided as `{ /* N lines */ }`. Read the full body of a specific function\n"
+        "from the real source only when you need it.\n\n```solidity\n"
+    )
+    return header + str(d.get("skeleton", "")) + "\n```\n"
+
+
 _RENDERERS: dict[str, Callable[[dict], str]] = {
     # Phase 0
     "scope.json": _render_scope,
@@ -3534,6 +3550,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     # Phase 1
     "environment.json": _render_environment,
     "fingerprint.json": _render_fingerprint,
+    "skeleton.json": _render_skeleton,
     "actors.json": _render_actors,
     "value-flow.json": _render_value_flow,
     "attack-surface.json": _render_attack_surface,
