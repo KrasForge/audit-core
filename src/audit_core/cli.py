@@ -3304,6 +3304,15 @@ def _cmd_precompile_crypto_scan(args: argparse.Namespace) -> None:
     _fold_scan_into_static_analysis(args, scan_repo(repo), "precompile-crypto-scan")
 
 
+def _cmd_fiat_shamir_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.fiat_shamir_scan import scan_repo
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(args, scan_repo(repo), "fiat-shamir-scan")
+
+
 def _cmd_process_defect_scan(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.process_defect_scan import scan_repo
 
@@ -7416,6 +7425,23 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_pc.set_defaults(func=_cmd_precompile_crypto_scan)
+
+    # ── 3.1.50 fiat-shamir-scan ──────────────────────────────────────
+    p_fs = sub.add_parser(
+        "fiat-shamir-scan",
+        help="Phase 3.1.50 — Fiat-Shamir transcript-completeness (taxonomy 16.7, "
+             "the \"Frozen Heart\" class): for a PLONK / Halo2 / Nova / "
+             "Bulletproofs verifier, flag a public input or prover commitment not "
+             "absorbed into the challenge transcript before it is drawn; a "
+             "transcript that can't be reconstructed emits a review checklist. "
+             "Groth16 has no Fiat-Shamir → no finding → static-analysis.json",
+    )
+    p_fs.add_argument("repo", type=Path, help="Path to the target repository")
+    p_fs.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_fs.set_defaults(func=_cmd_fiat_shamir_scan)
 
     # ── 3.1.48 process-defect-scan ───────────────────────────────────
     p_pd = sub.add_parser(

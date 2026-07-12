@@ -1,0 +1,307 @@
+"""Phase 3 - Fiat-Shamir transcript-completeness pass (taxonomy 16.7).
+
+Row 16.7 is the weak Fiat-Shamir / "Frozen Heart" class: an on-chain verifier
+for a non-interactive proof derives its challenges by hashing a *transcript*, and
+the classic soundness break is that a **public input** or a **prover
+commitment / round message** is omitted from that transcript. A challenge the
+prover can influence (because a value it controls was not absorbed before the
+challenge was squeezed) lets the prover grind or choose challenges and forge a
+proof. Groth16 has **no** Fiat-Shamir transform (its challenges live in the
+trusted setup), so it is out of scope; PLONK / Halo2 / Nova / Bulletproofs all
+use a Fiat-Shamir transcript and are in scope.
+
+This is the semi-automatable half of 16.7, in the same file-scoped style as
+``precompile-crypto-scan``; it maps to the ``zk-proof-forgery`` bug class and
+complements the 5.12 ZK circuit-analysis lane and the ``4.19`` expert review.
+
+Behaviour (fires only on a Fiat-Shamir verifier surface; a complete transcript —
+every public input and every commitment absorbed before its challenge — stays
+quiet):
+
+- **Proving-system detection.** Fire only when a Fiat-Shamir proving system
+  (PLONK / Halo2 / Nova / Bulletproofs) *and* a challenge / transcript concept
+  are present. A Groth16-only verifier has neither and produces **no** finding.
+- **Reconstructable transcript** — a challenge-derivation function with a
+  concrete ``keccak`` / Poseidon transcript hash is present. Enumerate the values
+  the transcript *should* absorb (all public inputs + every prover commitment /
+  round message declared on the proof) and check each is referenced in the
+  challenge-derivation region. A public input or round message not absorbed
+  before challenge generation is flagged ``fiat-shamir-incomplete-transcript``.
+- **Unreconstructable transcript** — the Fiat-Shamir surface is present but the
+  transcript can't be statically reconstructed (challenges squeezed by an opaque
+  external transcript object / library, or otherwise not tied to a concrete hash
+  in this file). Emit a ``fiat-shamir-review-checklist`` finding (absorbed-vs-
+  expected list) at lower confidence for expert review — never a silent pass.
+
+Source-level heuristic pass, folds into triage.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+# -- Proving-system surface --------------------------------------------------
+# Fiat-Shamir systems (PLONK / Halo2 / Nova / Bulletproofs). Groth16 is
+# deliberately absent: it has no Fiat-Shamir transform.
+# Substring markers (not \b-bounded) so identifiers such as ``PlonkVerifier`` /
+# ``Halo2Verifier`` still match; ``nova`` keeps a boundary (common substring).
+_FS_SYSTEM_RE = re.compile(
+    r"plonk|halo\s?2|bulletproof|inner[_\s]?product|relaxedr1cs|folding"
+    r"|\bnova\b",
+    re.IGNORECASE)
+# Groth16 markers — used only to make the "no Fiat-Shamir" skip explicit.
+_GROTH16_RE = re.compile(r"Groth\s?16|groth16", re.IGNORECASE)
+# A challenge / transcript concept anywhere in the verifier.
+_CHALLENGE_RE = re.compile(
+    r"challenge|transcript|squeeze|fiat[-_\s]?shamir", re.IGNORECASE)
+# A concrete transcript hash — the thing that makes a transcript statically
+# reconstructable. A challenge squeezed by an external ``transcript`` object
+# with no visible hash is *not* reconstructable.
+_TRANSCRIPT_HASH_RE = re.compile(
+    r"keccak256|keccak\b|Poseidon|poseidon|blake2|sha256|mimc|MiMC",
+    re.IGNORECASE)
+# Names a derived challenge tends to take (PLONK beta/gamma/alpha/zeta/nu/u,
+# Halo2 theta/beta/gamma/y/x). Used to recognise a challenge-derivation body.
+_CHALLENGE_VAR_RE = re.compile(
+    r"\b(?:beta|gamma|alpha|zeta|theta|xi|nu|challenge\w*)\b", re.IGNORECASE)
+
+_FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
+
+# A commitment / round-message field on a proof struct: a curve point.
+_COMMITMENT_FIELD_RE = re.compile(
+    r"(?:uint256\[2\]|uint256\[2\]\s+memory|G1Point|G2Point|G1Affine|G2Affine)"
+    r"\s+(\w+)\s*;")
+_STRUCT_RE = re.compile(r"\bstruct\s+(\w+)\s*\{")
+
+# The public-input surface (the token this verifier uses for its public inputs).
+_PUBINPUT_RE = re.compile(
+    r"\b(_pubSignals|pubSignals|publicSignals|publicInputs|publicInput"
+    r"|publicSignal|instances)\b")
+
+
+@dataclass(frozen=True)
+class FiatShamirIssue:
+    """A Fiat-Shamir transcript-completeness exposure."""
+
+    shape: str  # fiat-shamir-incomplete-transcript | fiat-shamir-review-checklist
+    file: str
+    line: int
+    snippet: str
+    rationale: str
+
+    def to_dict(self) -> dict:
+        return {
+            "shape": self.shape,
+            "file": self.file,
+            "line": self.line,
+            "snippet": self.snippet,
+            "rationale": self.rationale,
+        }
+
+
+def _line_of(text: str, pos: int) -> int:
+    return text.count("\n", 0, pos) + 1
+
+
+def _snippet(text: str, pos: int) -> str:
+    start = text.rfind("\n", 0, pos) + 1
+    end = text.find("\n", pos)
+    if end == -1:
+        end = len(text)
+    return text[start:end].strip()[:120]
+
+
+def _match_brace(text: str, open_pos: int) -> int:
+    """Index of the ``}`` matching the ``{`` at *open_pos* (or ``len(text)``)."""
+    depth, j = 0, open_pos
+    while j < len(text):
+        if text[j] == "{":
+            depth += 1
+        elif text[j] == "}":
+            depth -= 1
+            if depth == 0:
+                return j
+        j += 1
+    return len(text)
+
+
+@dataclass(frozen=True)
+class _Func:
+    name: str
+    line: int
+    body: str  # inner body, brace-exclusive (the signature is NOT included)
+
+
+def _functions(text: str) -> list[_Func]:
+    """Every function with its inner body (signature excluded), so that a
+    parameter name only counts as *used* when it appears in a statement."""
+    out: list[_Func] = []
+    for m in _FUNC_RE.finditer(text):
+        brace = text.find("{", m.end())
+        semi = text.find(";", m.end())
+        if brace == -1 or (semi != -1 and semi < brace):
+            continue  # interface / abstract declaration, no body
+        end = _match_brace(text, brace)
+        out.append(_Func(
+            m.group(1), _line_of(text, m.start()), text[brace + 1:end]))
+    return out
+
+
+def _commitment_names(text: str) -> list[str]:
+    """The prover commitment / round-message names declared on a proof struct
+    (its curve-point fields), in declaration order, de-duplicated."""
+    names: list[str] = []
+    for sm in _STRUCT_RE.finditer(text):
+        brace = text.find("{", sm.end() - 1)
+        if brace == -1:
+            continue
+        end = _match_brace(text, brace)
+        body = text[brace + 1:end]
+        for fm in _COMMITMENT_FIELD_RE.finditer(body):
+            name = fm.group(1)
+            if name not in names:
+                names.append(name)
+    return names
+
+
+def _challenge_deriver(funcs: list[_Func]) -> _Func | None:
+    """The challenge-derivation function: one whose name speaks of a challenge /
+    transcript, or whose body squeezes a challenge variable from a concrete
+    transcript hash. Returns ``None`` when no reconstructable deriver exists."""
+    for f in funcs:
+        named = _CHALLENGE_RE.search(f.name) is not None
+        has_hash = _TRANSCRIPT_HASH_RE.search(f.body) is not None
+        if named and has_hash:
+            return f
+    for f in funcs:
+        if _TRANSCRIPT_HASH_RE.search(f.body) and _CHALLENGE_VAR_RE.search(f.body):
+            return f
+    return None
+
+
+def find_fiat_shamir_issues(
+    sources: list[tuple[str, str]],
+) -> list[FiatShamirIssue]:
+    """Flag Fiat-Shamir transcript-completeness hazards on verifier surfaces."""
+    issues: list[FiatShamirIssue] = []
+    for path, text in sources:
+        # -- proving-system gate: a Fiat-Shamir system + a challenge concept.
+        #    A Groth16-only verifier has neither → no finding. ---------------
+        if not (_FS_SYSTEM_RE.search(text) and _CHALLENGE_RE.search(text)):
+            continue
+
+        funcs = _functions(text)
+        deriver = _challenge_deriver(funcs)
+        commitments = _commitment_names(text)
+        pub = _PUBINPUT_RE.search(text)
+        pub_token = pub.group(1) if pub else None
+
+        if deriver is None:
+            # Fiat-Shamir surface present but the transcript can't be statically
+            # reconstructed (challenges squeezed by an opaque external transcript
+            # / library). Emit a checklist for expert review — never a silent
+            # pass.
+            expected: list[str] = []
+            if pub_token:
+                expected.append(f"public inputs ({pub_token})")
+            expected.extend(commitments)
+            expected_str = ", ".join(expected) or "all public inputs + commitments"
+            ch = _CHALLENGE_RE.search(text)
+            issues.append(FiatShamirIssue(
+                "fiat-shamir-review-checklist", path,
+                _line_of(text, ch.start() if ch else 0),
+                _snippet(text, ch.start() if ch else 0),
+                "a Fiat-Shamir verifier (PLONK / Halo2 / Nova / Bulletproofs) "
+                "derives challenges from a transcript that cannot be statically "
+                "reconstructed (the challenge is squeezed by an opaque external "
+                "transcript object / library, with no concrete keccak / Poseidon "
+                "absorb visible here). This is a weak-Fiat-Shamir (\"Frozen "
+                "Heart\") review checklist, not a pass: confirm by hand that the "
+                f"transcript absorbs every EXPECTED value [{expected_str}] — all "
+                "public inputs and every prover commitment / round message — "
+                "BEFORE the corresponding challenge is drawn. A value the prover "
+                "controls that is absorbed after (or never) lets it grind the "
+                "challenge and forge a proof (4.19 / 5.12 lane)"))
+            continue
+
+        # -- reconstructable: enumerate expected absorbs vs the deriver body ---
+        region = deriver.body
+        missing_commitments = [
+            c for c in commitments if not re.search(rf"\b{re.escape(c)}\b", region)
+        ]
+        pub_absorbed = (
+            pub_token is not None
+            and re.search(rf"\b{re.escape(pub_token)}\b", region) is not None
+        )
+
+        if pub_token and not pub_absorbed:
+            issues.append(FiatShamirIssue(
+                "fiat-shamir-incomplete-transcript", path, deriver.line,
+                f"function {deriver.name}",
+                f"the Fiat-Shamir transcript in {deriver.name} does not absorb "
+                f"the public inputs ({pub_token}) before squeezing its "
+                "challenge; a public input omitted from the challenge hash lets "
+                "the prover choose it after the fact (weak Fiat-Shamir / \"Frozen "
+                "Heart\"), forging a proof for arbitrary public inputs. Absorb "
+                "every public input into the transcript before the first "
+                "challenge is drawn"))
+
+        for c in missing_commitments:
+            issues.append(FiatShamirIssue(
+                "fiat-shamir-incomplete-transcript", path, deriver.line,
+                f"function {deriver.name}",
+                f"the Fiat-Shamir transcript in {deriver.name} does not absorb "
+                f"the prover commitment / round message `{c}` before the "
+                "challenge that should depend on it; a round message omitted from "
+                "the transcript lets the prover grind or choose that challenge "
+                "(weak Fiat-Shamir / \"Frozen Heart\"), breaking soundness. "
+                "Absorb every commitment into the transcript before the "
+                "challenge it must bind"))
+    return issues
+
+
+# -- static-analysis output --------------------------------------------------
+
+from dataclasses import asdict  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+from audit_core.models import (  # noqa: E402
+    StaticAnalysis,
+    StaticAnalysisFinding,
+    StaticAnalysisRun,
+)
+
+_TAG = "fiat-shamir"
+_META = {
+    "fiat-shamir-incomplete-transcript": ("high", "medium"),
+    "fiat-shamir-review-checklist": ("medium", "low"),
+}
+
+
+def scan_findings(sources: list[tuple[str, str]]) -> list[StaticAnalysisFinding]:
+    out: list[StaticAnalysisFinding] = []
+    for issue in find_fiat_shamir_issues(sources):
+        sev, conf = _META.get(issue.shape, ("medium", "medium"))
+        out.append(StaticAnalysisFinding(
+            detector=issue.shape, severity=sev, file=issue.file, line=issue.line,
+            description=f"[{_TAG}] {issue.rationale}", confidence=conf))
+    return out
+
+
+def scan_repo(repo: Path) -> list[StaticAnalysisFinding]:
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+
+    return scan_findings(gather_sources(Path(repo)))
+
+
+def fold_into_static_analysis(
+    existing: dict | None, findings: list[StaticAnalysisFinding],
+) -> dict:
+    data = dict(existing) if existing else StaticAnalysis().to_dict()
+    runs = list(data.get("runs") or [])
+    runs.append(asdict(StaticAnalysisRun(
+        tool="fiat-shamir-scan", command="audit-core fiat-shamir-scan",
+        pathFilters=[], findings=findings)))
+    data["runs"] = runs
+    return data

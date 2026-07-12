@@ -1,0 +1,279 @@
+"""Golden fixtures and wiring tests for the fiat-shamir-scan pass (#1623).
+
+Taxonomy row 16.7 — weak Fiat-Shamir / "Frozen Heart": a public input or a
+prover commitment / round message omitted from the challenge transcript lets the
+prover grind or choose challenges. Groth16 has no Fiat-Shamir transform → out of
+scope; PLONK / Halo2 / Nova / Bulletproofs use one.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+from audit_core.cli import main
+from audit_core.phases.p3_automated_triage.fiat_shamir_scan import (
+    find_fiat_shamir_issues,
+)
+
+# ── Reconstructable PLONK verifier, complete transcript (quiet) ─────────────
+# The challenge-derivation function absorbs all public inputs and every wire /
+# permutation / quotient commitment (A, B, C, Z, T1, T2, T3) before squeezing
+# the corresponding challenges.
+GOOD_PLONK = """
+contract PlonkVerifier {
+    uint256 constant Q =
+        21888242871839275222246405745257275088548364400416034343698204186575808495617;
+    struct Proof {
+        uint256[2] A;
+        uint256[2] B;
+        uint256[2] C;
+        uint256[2] Z;
+        uint256[2] T1;
+        uint256[2] T2;
+        uint256[2] T3;
+    }
+    function verifyProof(Proof calldata proof, uint256[] calldata publicInputs)
+        external view returns (bool)
+    {
+        (uint256 beta, uint256 gamma, uint256 alpha, uint256 zeta) =
+            deriveChallenges(proof, publicInputs);
+        return _checkPairing(proof, beta, gamma, alpha, zeta);
+    }
+    // Fiat-Shamir transcript
+    function deriveChallenges(Proof calldata proof, uint256[] calldata publicInputs)
+        internal pure
+        returns (uint256 beta, uint256 gamma, uint256 alpha, uint256 zeta)
+    {
+        // Round 1: absorb every public input and the wire commitments A, B, C
+        bytes memory t = abi.encodePacked(publicInputs, proof.A, proof.B, proof.C);
+        beta = uint256(keccak256(t)) % Q;
+        gamma = uint256(keccak256(abi.encodePacked(beta))) % Q;
+        // Round 2: absorb the permutation commitment Z, squeeze alpha
+        alpha = uint256(keccak256(abi.encodePacked(gamma, proof.Z))) % Q;
+        // Round 3: absorb the quotient commitments T1, T2, T3, squeeze zeta
+        zeta = uint256(
+            keccak256(abi.encodePacked(alpha, proof.T1, proof.T2, proof.T3))) % Q;
+    }
+    function _checkPairing(
+        Proof calldata p, uint256 b, uint256 g, uint256 a, uint256 z
+    ) internal pure returns (bool) { return true; }
+}
+"""
+
+# ── Bad: an omitted public input ────────────────────────────────────────────
+# Same PLONK verifier, but the transcript never absorbs `publicInputs` — the
+# prover can choose the public inputs after the challenge is fixed.
+BAD_PLONK_OMITTED_PUBLIC = """
+contract PlonkVerifier {
+    uint256 constant Q =
+        21888242871839275222246405745257275088548364400416034343698204186575808495617;
+    struct Proof {
+        uint256[2] A;
+        uint256[2] B;
+        uint256[2] C;
+        uint256[2] Z;
+        uint256[2] T1;
+        uint256[2] T2;
+        uint256[2] T3;
+    }
+    function verifyProof(Proof calldata proof, uint256[] calldata publicInputs)
+        external view returns (bool)
+    {
+        (uint256 beta, uint256 gamma, uint256 alpha, uint256 zeta) =
+            deriveChallenges(proof, publicInputs);
+        return _checkPairing(proof, beta, gamma, alpha, zeta);
+    }
+    // Fiat-Shamir transcript — BUG: public inputs are never absorbed.
+    function deriveChallenges(Proof calldata proof, uint256[] calldata publicInputs)
+        internal pure
+        returns (uint256 beta, uint256 gamma, uint256 alpha, uint256 zeta)
+    {
+        bytes memory t = abi.encodePacked(proof.A, proof.B, proof.C);
+        beta = uint256(keccak256(t)) % Q;
+        gamma = uint256(keccak256(abi.encodePacked(beta))) % Q;
+        alpha = uint256(keccak256(abi.encodePacked(gamma, proof.Z))) % Q;
+        zeta = uint256(
+            keccak256(abi.encodePacked(alpha, proof.T1, proof.T2, proof.T3))) % Q;
+    }
+    function _checkPairing(
+        Proof calldata p, uint256 b, uint256 g, uint256 a, uint256 z
+    ) internal pure returns (bool) { return true; }
+}
+"""
+
+# ── Bad: an omitted commitment / round message ──────────────────────────────
+# The permutation commitment Z is never absorbed before alpha is squeezed.
+BAD_PLONK_OMITTED_COMMITMENT = """
+contract PlonkVerifier {
+    uint256 constant Q =
+        21888242871839275222246405745257275088548364400416034343698204186575808495617;
+    struct Proof {
+        uint256[2] A;
+        uint256[2] B;
+        uint256[2] C;
+        uint256[2] Z;
+        uint256[2] T1;
+        uint256[2] T2;
+        uint256[2] T3;
+    }
+    function verifyProof(Proof calldata proof, uint256[] calldata publicInputs)
+        external view returns (bool)
+    {
+        (uint256 beta, uint256 gamma, uint256 alpha, uint256 zeta) =
+            deriveChallenges(proof, publicInputs);
+        return _checkPairing(proof, beta, gamma, alpha, zeta);
+    }
+    // Fiat-Shamir transcript — BUG: commitment Z is never absorbed.
+    function deriveChallenges(Proof calldata proof, uint256[] calldata publicInputs)
+        internal pure
+        returns (uint256 beta, uint256 gamma, uint256 alpha, uint256 zeta)
+    {
+        bytes memory t = abi.encodePacked(publicInputs, proof.A, proof.B, proof.C);
+        beta = uint256(keccak256(t)) % Q;
+        gamma = uint256(keccak256(abi.encodePacked(beta))) % Q;
+        alpha = uint256(keccak256(abi.encodePacked(gamma))) % Q;
+        zeta = uint256(
+            keccak256(abi.encodePacked(alpha, proof.T1, proof.T2, proof.T3))) % Q;
+    }
+    function _checkPairing(
+        Proof calldata p, uint256 b, uint256 g, uint256 a, uint256 z
+    ) internal pure returns (bool) { return true; }
+}
+"""
+
+# ── Groth16 verifier → no Fiat-Shamir → no finding ──────────────────────────
+GROTH16 = """
+contract Groth16Verifier {
+    // Groth16 pairing check — challenges live in the trusted setup, no
+    // Fiat-Shamir transcript.
+    function verifyProof(
+        uint256[2] calldata a, uint256[2][2] calldata b, uint256[2] calldata c,
+        uint256[] calldata input
+    ) public view returns (bool) {
+        return _pairing(a, b, c, input);
+    }
+    function _pairing(
+        uint256[2] calldata a, uint256[2][2] calldata b, uint256[2] calldata c,
+        uint256[] calldata input
+    ) internal view returns (bool) { return true; }
+}
+"""
+
+# ── Unreconstructable transcript → review checklist ─────────────────────────
+# A Halo2 verifier whose challenges are squeezed by an opaque external transcript
+# object; there is no concrete keccak / Poseidon absorb to reconstruct here.
+UNRECONSTRUCTABLE = """
+interface ITranscript {
+    function squeezeChallenge() external returns (uint256);
+}
+contract Halo2Verifier {
+    ITranscript transcript;
+    // Halo2 Fiat-Shamir transcript handled by an external transcript object.
+    function verifyProof(bytes calldata proof, uint256[] calldata instances)
+        external returns (bool)
+    {
+        uint256 theta = transcript.squeezeChallenge();
+        uint256 beta = transcript.squeezeChallenge();
+        uint256 gamma = transcript.squeezeChallenge();
+        return _verify(proof, instances, theta, beta, gamma);
+    }
+    function _verify(
+        bytes calldata p, uint256[] calldata i, uint256 t, uint256 b, uint256 g
+    ) internal returns (bool) { return true; }
+}
+"""
+
+# ── Not a Fiat-Shamir verifier at all ───────────────────────────────────────
+NOT_FS = """
+contract Token {
+    mapping(address => uint256) bal;
+    function transfer(address to, uint256 a) external { bal[to] += a; }
+}
+"""
+
+
+def _shapes(src: str) -> set[str]:
+    return {i.shape for i in find_fiat_shamir_issues([("C.sol", src)])}
+
+
+def test_good_plonk_quiet():
+    # A complete transcript — all public inputs and commitments absorbed —
+    # stays quiet.
+    assert _shapes(GOOD_PLONK) == set()
+
+
+def test_omitted_public_input_flagged():
+    assert "fiat-shamir-incomplete-transcript" in _shapes(BAD_PLONK_OMITTED_PUBLIC)
+
+
+def test_omitted_public_input_names_it():
+    issues = find_fiat_shamir_issues([("C.sol", BAD_PLONK_OMITTED_PUBLIC)])
+    incomplete = [
+        i for i in issues if i.shape == "fiat-shamir-incomplete-transcript"]
+    assert any("public inputs" in i.rationale for i in incomplete)
+
+
+def test_omitted_commitment_flagged():
+    issues = find_fiat_shamir_issues([("C.sol", BAD_PLONK_OMITTED_COMMITMENT)])
+    incomplete = [
+        i for i in issues if i.shape == "fiat-shamir-incomplete-transcript"]
+    assert incomplete
+    assert any("`Z`" in i.rationale for i in incomplete)
+
+
+def test_groth16_no_finding():
+    # Groth16 has no Fiat-Shamir transform → the pass must stay silent.
+    assert _shapes(GROTH16) == set()
+
+
+def test_unreconstructable_emits_checklist():
+    assert "fiat-shamir-review-checklist" in _shapes(UNRECONSTRUCTABLE)
+
+
+def test_unreconstructable_is_not_incomplete():
+    # An unreconstructable transcript is a checklist, never a hard incomplete
+    # finding (no false positive) and never a silent pass.
+    shapes = _shapes(UNRECONSTRUCTABLE)
+    assert "fiat-shamir-incomplete-transcript" not in shapes
+    assert shapes == {"fiat-shamir-review-checklist"}
+
+
+def test_non_fs_ignored():
+    assert _shapes(NOT_FS) == set()
+
+
+# ── CLI + MCP wiring ────────────────────────────────────────────────────────
+
+
+def _repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "Verifier.sol").write_text(BAD_PLONK_OMITTED_PUBLIC)
+    return repo
+
+
+def test_cli_writes_static_analysis(tmp_path, monkeypatch):
+    repo = _repo(tmp_path)
+    out = tmp_path / "out"
+    monkeypatch.setattr(
+        sys, "argv",
+        ["audit-core", "fiat-shamir-scan", str(repo), "--output-dir", str(out)])
+    main()
+    sa = json.loads(
+        (out / "p3_automated_triage" / "static-analysis.json").read_text())
+    run = next(r for r in sa["runs"] if r["tool"] == "fiat-shamir-scan")
+    assert any(
+        f["detector"] == "fiat-shamir-incomplete-transcript"
+        for f in run["findings"])
+
+
+def test_mcp_tool_folds(tmp_path):
+    from audit_core.mcp_server import fiat_shamir_scan
+
+    repo = _repo(tmp_path)
+    out = tmp_path / "out"
+    payload = asyncio.run(fiat_shamir_scan(str(repo), str(out)))
+    assert any(r["tool"] == "fiat-shamir-scan" for r in payload["runs"])
