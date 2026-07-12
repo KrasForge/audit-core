@@ -167,6 +167,30 @@ def _cmd_cardano_prove(args: argparse.Namespace) -> None:
         print(p)
 
 
+def _cmd_cardano_blueprint(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.cardano.blueprint import load_blueprint
+
+    program = args.program.resolve()
+    if not program.is_dir():
+        sys.exit(f"error: {program} is not a directory")
+    bp = load_blueprint(program, args.path)
+    if bp is not None:
+        payload = bp.to_dict()
+    else:
+        payload = {
+            "title": "", "validators": [], "definitions": [],
+            "note": "no CIP-57 plutus.json found — run `aiken build` first",
+        }
+
+    output_dir = args.output_dir or (program / _DEFAULT_OUTPUT_DIR)
+    out_path = (output_dir / CARDANO_DIR / "blueprint.json").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(payload, indent=2))
+    print(json.dumps(payload, indent=2))
+
+
 def _cmd_cardano_run(args: argparse.Namespace) -> None:
     """One-command pipeline: init -> fingerprint -> threat-model -> detect ->
     build -> check -> exploit-gen -> bridge.
@@ -435,6 +459,21 @@ def register(sub: argparse._SubParsersAction) -> None:
         help="Directory to write the harness scaffold to (default: <program>/tests)",
     )
     p_prove.set_defaults(func=_cmd_cardano_prove)
+
+    p_bp = sub.add_parser(
+        "cardano-blueprint",
+        help="Parse the CIP-57 plutus.json blueprint (validators + schemas) into blueprint.json",
+    )
+    p_bp.add_argument("program", type=Path, help="Path to the Aiken program or workspace")
+    p_bp.add_argument(
+        "--path", type=Path, default=None,
+        help="Path to plutus.json (default: auto-discover)",
+    )
+    p_bp.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_bp.set_defaults(func=_cmd_cardano_blueprint)
 
     p_run = sub.add_parser(
         "cardano-run",

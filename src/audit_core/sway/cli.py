@@ -167,6 +167,30 @@ def _cmd_sway_prove(args: argparse.Namespace) -> None:
         print(p)
 
 
+def _cmd_sway_abi(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.sway.abi import load_abi
+
+    program = args.program.resolve()
+    if not program.is_dir():
+        sys.exit(f"error: {program} is not a directory")
+    abi = load_abi(program, args.path)
+    if abi is not None:
+        payload = abi.to_dict()
+    else:
+        payload = {
+            "program_type": "", "functions": [], "configurables": [],
+            "note": "no forc ABI (out/*/<name>-abi.json) found — run `forc build` first",
+        }
+
+    output_dir = args.output_dir or (program / _DEFAULT_OUTPUT_DIR)
+    out_path = (output_dir / SWAY_DIR / "abi.json").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(payload, indent=2))
+    print(json.dumps(payload, indent=2))
+
+
 def _cmd_sway_run(args: argparse.Namespace) -> None:
     """One-command pipeline: init -> fingerprint -> threat-model -> detect ->
     build -> cargo-audit -> exploit-gen -> bridge.
@@ -435,6 +459,21 @@ def register(sub: argparse._SubParsersAction) -> None:
         help="Directory to write the harness scaffold to (default: <program>/tests)",
     )
     p_prove.set_defaults(func=_cmd_sway_prove)
+
+    p_abi = sub.add_parser(
+        "sway-abi",
+        help="Parse the forc ABI JSON (exported functions + types) into abi.json",
+    )
+    p_abi.add_argument("program", type=Path, help="Path to the Sway program or workspace")
+    p_abi.add_argument(
+        "--path", type=Path, default=None,
+        help="Path to the *-abi.json (default: auto-discover under out/)",
+    )
+    p_abi.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_abi.set_defaults(func=_cmd_sway_abi)
 
     p_run = sub.add_parser(
         "sway-run",

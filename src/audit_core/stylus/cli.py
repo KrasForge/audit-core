@@ -197,6 +197,31 @@ def _cmd_stylus_dynamic(args: argparse.Namespace) -> None:
     print(json.dumps(result, indent=2))
 
 
+def _cmd_stylus_abi(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.stylus.abi import load_abi
+
+    program = args.program.resolve()
+    if not program.is_dir():
+        sys.exit(f"error: {program} is not a directory")
+    abi = load_abi(program, args.path)
+    if abi is not None:
+        payload = abi.to_dict()
+    else:
+        payload = {
+            "functions": [], "events": [], "errors": [],
+            "note": "no Ethereum ABI JSON found — run "
+                    "`cargo stylus export-abi --json > abi.json` first",
+        }
+
+    output_dir = args.output_dir or (program / _DEFAULT_OUTPUT_DIR)
+    out_path = (output_dir / STYLUS_DIR / "abi.json").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(payload, indent=2))
+    print(json.dumps(payload, indent=2))
+
+
 def _cmd_stylus_run(args: argparse.Namespace) -> None:
     """One-command pipeline: init -> fingerprint -> threat-model -> detect ->
     build -> cargo-audit -> exploit-gen -> kani -> bridge.
@@ -513,6 +538,23 @@ def register(sub: argparse._SubParsersAction) -> None:
         help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
     )
     p_dyn.set_defaults(func=_cmd_stylus_dynamic)
+
+    p_abi = sub.add_parser(
+        "stylus-abi",
+        help="Parse the exported Ethereum ABI (cargo stylus export-abi --json) into abi.json",
+    )
+    p_abi.add_argument(
+        "program", type=Path, help="Path to the Stylus contract or workspace"
+    )
+    p_abi.add_argument(
+        "--path", type=Path, default=None,
+        help="Path to the ABI JSON (default: auto-discover)",
+    )
+    p_abi.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_abi.set_defaults(func=_cmd_stylus_abi)
 
     p_run = sub.add_parser(
         "stylus-run",
