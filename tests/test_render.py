@@ -30,7 +30,7 @@ class TestRegistry:
             "environment.json", "fingerprint.json", "actors.json",
             "value-flow.json", "attack-surface.json", "recon.json",
             "visualizations.json", "graph-analysis.json",
-            "fork-delta.json",
+            "fork-delta.json", "reaudit-delta.json",
             "composability-assumptions.json", "token-compatibility.json",
             "read-only-reentrancy.json",
             "threat-model.json", "checklist.json", "invariants.json",
