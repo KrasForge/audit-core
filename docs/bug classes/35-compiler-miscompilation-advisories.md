@@ -1,12 +1,14 @@
 # 35. Compiler Miscompilation Advisories (SOL-ID)
 
-> **Status: UNIMPLEMENTED.** No dedicated audit-core detector backs this class yet.
-> Every row below is a gap (`❌`) in [`bug-class-taxonomy.md`](bug-class-taxonomy.md).
-> `pragma-scan` today flags only the *family* (class 19.2, "known-buggy compiler
-> version"), not the per-SOL-ID source pattern intersected with its forbidden compiler
-> range. This file is a catalog-completeness entry added for parity with EEA EthTrust
-> v3, which is the only one of SCWE / EthTrust / OWASP that systematically enumerates
-> compiler-introduced bugs.
+> **Status: IMPLEMENTED (#1591).** `pragma-scan` now backs this class with a
+> data-driven advisory matrix (`_ADVISORIES` in
+> [`pragma_scan.py`](../../src/audit_core/phases/p3_automated_triage/pragma_scan.py)).
+> Each SOL-ID encodes a triggering source pattern plus a forbidden `solc` range;
+> a finding fires only when **both** hold (label family `compiler-miscompilation`,
+> keyed by SOL-ID). This extends the family-level advisory (class 19.2,
+> "known-buggy compiler version") into per-SOL-ID coverage. Added for parity with
+> EEA EthTrust v3, the only one of SCWE / EthTrust / OWASP that systematically
+> enumerates compiler-introduced bugs.
 
 Version-specific `solc` codegen bugs: source that is **correct** at the language level
 but is miscompiled under a named compiler-version range. Canonical bug class ID
@@ -29,10 +31,10 @@ post-mortems.
 | SOL-2016 … SOL-2020 series | Long tail of historical codegen / encoder bugs, storage-declaration defaults, zero-ether send, constructor-payment checks, `ecrecover` input validation (via EthTrust v1/v2 overriding requirements) | see individual advisories |
 | Compiler floors | (blanket) no `solc` < 0.8.0 without meeting legacy overriding requirements; no `solc` < 0.3 ever | < 0.8.0 / < 0.3 |
 
-## Detection approach (planned)
+## Detection approach
 
-Extend `pragma-scan` from a family-level advisory into a data-driven matrix. For each
-SOL-ID, encode two predicates and emit a finding only when **both** hold:
+`pragma-scan` extends the family-level advisory into a data-driven matrix. For each
+SOL-ID, two predicates are encoded and a finding is emitted only when **both** hold:
 
 1. **Source pattern** — e.g. `verbatim` usage, `.selector` inside a side-effecting
    expression, a non-32-multiple `bytes` `.push()`, inline-assembly `return`/`stop`
