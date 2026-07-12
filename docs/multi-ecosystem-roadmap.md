@@ -6,6 +6,29 @@ ink!** — as the growth vector that *deepens* the web3 identity rather than
 diluting it (see `domain-pack-architecture.md` for the engine/pack split this
 feeds).
 
+## Status: ✅ delivered
+
+The pack rollout is complete. All five planned ecosystems ship as self-contained
+packs under `src/audit_core/`, plus a shared `rust_wasm` support module and
+additional packs (Soroban, Stylus, Sway, TON, Cardano) landed on the same
+interface:
+
+| Ecosystem | Pack | Capabilities |
+|---|---|---|
+| Solana / Anchor | `solana/` | fingerprint · detect · threat · exploit · dynamic |
+| Cairo / Starknet | `cairo/` | + Move-Prover-style `prove` |
+| Move (Aptos/Sui) | `move_lang/` | + `prove` + `fuzz` |
+| CosmWasm | `cosmwasm/` | fingerprint · detect · threat · exploit · dynamic |
+| ink! | `ink/` | fingerprint · detect · threat · exploit · dynamic |
+| (shared) | `rust_wasm/` | cargo/`cargo-audit` orchestration + clippy SAST |
+
+Every pack flows through the same scope→triage→severity→report engine and the p1
+`skeleton` tool, exposing `<pack>-*` CLI subcommands and MCP tools. The prose
+below is kept as design rationale. **Remaining constraint (not a code gap):** as
+the "Tooling gaps" note calls out, ink! and CosmWasm have thin *upstream* security
+tooling, so those packs lean on custom detectors + methodology rather than
+wrapping third-party analyzers — an external ecosystem reality, not unfinished work.
+
 ## Sequencing: pilot-first, then extract packs, then the rest
 
 Ecosystems come first — but not all at once, and not onto the current EVM

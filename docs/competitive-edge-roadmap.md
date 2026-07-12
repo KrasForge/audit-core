@@ -18,6 +18,29 @@ replace it. Each feature slots into a phase and reuses existing artefacts.
 This roadmap has two parts: the **contest-edge features** below, and a
 **Supporting Roadmap** (UX, integration, robustness) at the end.
 
+## Status: ✅ delivered
+
+Everything in this roadmap has shipped. The sections below are kept as design
+rationale; the "effort / testing / sequence" notes are historical. Where each
+feature landed:
+
+| # | Feature | Shipped as |
+|---|---------|-----------|
+| 1 | Fork-delta analysis | `fork-delta` CLI / `fork_delta` MCP, rendered review queue (`render.py`) |
+| 2 | Rounding / precision-direction | `rounding-scan` → `p3_automated_triage/rounding_scan.py` |
+| 3 | Historical-findings corpus → checklist | `checklist` CLI/MCP + `json/findings-corpus/*.json` |
+| 4 | Runnable invariant fuzz harness | `gen-invariants` + `p5_dynamic_analysis/invariant_library.py` |
+| 5 | Read-only / cross-function reentrancy | `p3_automated_triage/reentrancy_pass.py` |
+| 6 | Token-assumption & signature-replay | `token_signature_scan.py` / `permit_scan.py` |
+| — | `run` one-command pipeline | `run` CLI / `run_pipeline` MCP (`manifest.py`) |
+| — | `tools` / `doctor` report | `doctor` CLI |
+| — | SARIF export | `custom_pattern_matching.py` SARIF emitter |
+| — | HTML report | `render.py` HTML renderer |
+| — | Diff-aware / incremental audit | `--since` / `--until` on `scope` / `run` (`cli.py`) |
+| — | Richer Keccak fingerprinting | event topics + error selectors in `abi_fingerprint` |
+| — | Config file | `.audit-core.toml` via `config.py` |
+| — | Robustness fixes (medusa/echidna, Sourcify shapes) | `manual_dynamic_analysis.py`, `metadata_fingerprint.py` |
+
 ## Priority ranking
 
 | # | Feature | Edge | Effort | Builds on |

@@ -1,6 +1,14 @@
 # Composability Bug Detection Roadmap
 
-Features to detect composability-specific vulnerability classes that arise when a protocol interacts with external contracts, tokens, oracles, and DeFi primitives. Each feature is independent and can be implemented in any order.
+Features to detect composability-specific vulnerability classes that arise when a protocol interacts with external contracts, tokens, oracles, and DeFi primitives.
+
+## Status: ✅ delivered
+
+All features below (1–12, across both waves) have shipped — each is marked ✅ at
+its heading with an "Implementation Notes" block naming the module it landed in.
+The aggregate `composability-scan` command (Feature 10) runs them all in one shot.
+The "Implementation Priority" and per-phase integration sections are retained as
+design rationale.
 
 ---
 
@@ -16,7 +24,8 @@ The pipeline already touches composability in several places:
 | 2.1.2 Boundary Analysis | Maps boundaries to DeFiHackLabs exploit categories — covers `composability`, `read-only-reentrancy`, `token-behaviour`, `flash-loan-manipulation` |
 | 5B.3 Adversarial Mocks | Generates fee-on-transfer, rebasing, callback, and weird-decimal token mocks |
 
-The gaps below are composability-specific detections that no existing phase covers.
+The features below add composability-specific detections on top of that base; all
+are now implemented (see the per-feature ✅ / Implementation Notes).
 
 ---
 
