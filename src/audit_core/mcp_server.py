@@ -445,6 +445,27 @@ async def environment_setup(
 
 
 @mcp.tool()
+async def skeleton(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 1 — Signature-level source skeleton: every contract/interface with its
+    state vars, events, structs and function/modifier **signatures + NatSpec**, but
+    with the bodies elided to ``{ /* N lines */ }``.
+
+    Reads this — via the ``audit://skeleton.json`` resource or the rendered
+    ``skeleton.md`` — **instead of** the raw contracts to grasp the whole
+    codebase's interface and control surface at a fraction of the tokens; pull the
+    full body of a specific function from source only when you review it."""
+    from audit_core.phases.p1_fingerprinting.skeleton import run_skeleton
+
+    r, o = _resolve(repo, output_dir)
+    data = run_skeleton(r)
+    return await _write_and_return(o / "p1_fingerprinting" / "skeleton.json", data, ctx)
+
+
+@mcp.tool()
 async def surface_scan(
     repo: str,
     output_dir: str | None = None,
@@ -4027,6 +4048,7 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "provenance.json": ("p0_scoping", "Provenance: commit verification, submodules, build"),
     "environment.json": ("p1_fingerprinting", "Environment: compiler, framework, build, tests"),
     "fingerprint.json": ("p1_fingerprinting", "Fingerprint: protocol category, ERCs, nSLOC, scope"),
+    "skeleton.json": ("p1_fingerprinting", "Signature-level source skeleton (function bodies elided)"),
     "actors.json": ("p1_fingerprinting", "Actors: privileged roles, auth model"),
     "value-flow.json": ("p1_fingerprinting", "Value flow: token surface, custody, fees, MEV"),
     "attack-surface.json": ("p1_fingerprinting", "Attack surface: dependencies, lifecycle, coverage"),

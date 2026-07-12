@@ -715,6 +715,29 @@ def _cmd_environment_setup(args: argparse.Namespace) -> None:
     _emit(out_path, env.to_dict(), markdown=getattr(args, "markdown", False))
 
 
+def _cmd_skeleton(args: argparse.Namespace) -> None:
+    from audit_core.phases.p1_fingerprinting.skeleton import run_skeleton
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    data = run_skeleton(repo)
+    sk_path = output_dir / "p1_fingerprinting" / "skeleton.json"
+    sk_path.parent.mkdir(parents=True, exist_ok=True)
+    sk_path.write_text(json.dumps(data, indent=2))
+    md = _render_md("skeleton.json", data)
+    if md:
+        sk_path.with_suffix(".md").write_text(md + "\n")
+    # Print a compact summary (not the full skeleton) + where to read it.
+    print(json.dumps(
+        {"totals": data["totals"], "skeleton": str(sk_path.with_suffix(".md"))},
+        indent=2,
+    ))
+
+
 def _cmd_surface_scan(args: argparse.Namespace) -> None:
     from audit_core.phases.p1_fingerprinting.surface_scan import run_surface_scan
 
@@ -5745,6 +5768,18 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_env.add_argument("--skip-tests", action="store_true")
     p_env.add_argument("--skip-coverage", action="store_true")
     p_env.set_defaults(func=_cmd_environment_setup)
+
+    # ── 1.2.0 skeleton ──────────────────────────────────────────────────
+    p_skel = sub.add_parser(
+        "skeleton",
+        help="Phase 1 — signature-level source skeleton (function bodies elided) → skeleton.md",
+    )
+    p_skel.add_argument("repo", type=Path, help="Path to the target repository")
+    p_skel.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_skel.set_defaults(func=_cmd_skeleton)
 
     # ── 1.2.1 surface-scan ──────────────────────────────────────────────
     p_ss = sub.add_parser(

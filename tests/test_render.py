@@ -28,7 +28,7 @@ class TestRegistry:
             "effort-estimate.json", "deployment-set.json", "targets.json",
             "sbom.json",
             "engagement-terms.json", "intake.json",
-            "environment.json", "fingerprint.json", "actors.json",
+            "environment.json", "fingerprint.json", "skeleton.json", "actors.json",
             "value-flow.json", "attack-surface.json", "recon.json",
             "visualizations.json", "graph-analysis.json",
             "fork-delta.json", "reaudit-delta.json",
