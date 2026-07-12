@@ -149,6 +149,26 @@ def _cmd_cardano_dynamic(args: argparse.Namespace) -> None:
     print(json.dumps(result, indent=2))
 
 
+def _cmd_cardano_fuzz_gen(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.cardano.dynamic.fuzz_gen import write_fuzz_tests
+    from audit_core.cardano.fingerprint import run_fingerprint
+
+    program = args.program.resolve()
+    if not program.is_dir():
+        sys.exit(f"error: {program} is not a directory")
+
+    validators = [
+        v["name"]
+        for v in run_fingerprint(program).get("validators", [])
+        if isinstance(v, dict) and v.get("name")
+    ]
+    out_dir = (args.output_dir or (program / "tests")).resolve()
+    for p in write_fuzz_tests(validators, out_dir):
+        print(p)
+
+
 def _cmd_cardano_prove(args: argparse.Namespace) -> None:
     import sys
 
@@ -459,6 +479,17 @@ def register(sub: argparse._SubParsersAction) -> None:
         help="Directory to write the harness scaffold to (default: <program>/tests)",
     )
     p_prove.set_defaults(func=_cmd_cardano_prove)
+
+    p_fg = sub.add_parser(
+        "cardano-fuzz-gen",
+        help="Generate an Aiken property-fuzz test scaffold from the validators",
+    )
+    p_fg.add_argument("program", type=Path, help="Path to the Aiken program or workspace")
+    p_fg.add_argument(
+        "--output-dir", type=Path, default=None,
+        help="Directory to write the fuzz tests to (default: <program>/tests)",
+    )
+    p_fg.set_defaults(func=_cmd_cardano_fuzz_gen)
 
     p_bp = sub.add_parser(
         "cardano-blueprint",

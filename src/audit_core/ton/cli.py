@@ -179,6 +179,30 @@ def _cmd_ton_sandbox_gen(args: argparse.Namespace) -> None:
         print("no invariants found in the threat model — nothing to generate")
 
 
+def _cmd_ton_abi(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.ton.abi import load_abi
+
+    program = args.program.resolve()
+    if not program.is_dir():
+        sys.exit(f"error: {program} is not a directory")
+    abi = load_abi(program, args.path)
+    if abi is not None:
+        payload = abi.to_dict()
+    else:
+        payload = {
+            "name": "", "receivers": [], "getters": [],
+            "note": "no Tact .abi found — compile the contract with the Tact compiler first",
+        }
+
+    output_dir = args.output_dir or (program / _DEFAULT_OUTPUT_DIR)
+    out_path = (output_dir / TON_DIR / "abi.json").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(payload, indent=2))
+    print(json.dumps(payload, indent=2))
+
+
 def _cmd_ton_run(args: argparse.Namespace) -> None:
     """One-command pipeline: init -> fingerprint -> threat-model -> detect ->
     build -> cargo-audit -> exploit-gen -> dynamic -> bridge.
@@ -438,6 +462,21 @@ def register(sub: argparse._SubParsersAction) -> None:
         help="Directory to write the .spec.ts scaffolds to (default: <program>/tests)",
     )
     p_sg.set_defaults(func=_cmd_ton_sandbox_gen)
+
+    p_abi = sub.add_parser(
+        "ton-abi",
+        help="Parse the Tact ABI (receivers + getters + message types) into abi.json",
+    )
+    p_abi.add_argument("program", type=Path, help="Path to the TON program or workspace")
+    p_abi.add_argument(
+        "--path", type=Path, default=None,
+        help="Path to the .abi file (default: auto-discover)",
+    )
+    p_abi.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_abi.set_defaults(func=_cmd_ton_abi)
 
     p_run = sub.add_parser(
         "ton-run",

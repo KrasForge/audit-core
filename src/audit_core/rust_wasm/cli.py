@@ -89,6 +89,23 @@ def _cmd_rust_wasm_cargo_audit(args: argparse.Namespace) -> None:
     print(json.dumps(result, indent=2))
 
 
+def _cmd_rust_wasm_clippy(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.rust_wasm.integrations.clippy import run_clippy_audit
+
+    program = args.program.resolve()
+    if not program.is_dir():
+        sys.exit(f"error: {program} is not a directory")
+    result = run_clippy_audit(program, skip_tools=args.skip_tools)
+
+    output_dir = args.output_dir or (program / _DEFAULT_OUTPUT_DIR)
+    out_path = (output_dir / RUST_WASM_DIR / "clippy.json").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(result, indent=2))
+    print(json.dumps(result, indent=2))
+
+
 def _cmd_rust_wasm_detect(args: argparse.Namespace) -> None:
     import sys
 
@@ -195,6 +212,26 @@ def _cmd_rust_wasm_dynamic(args: argparse.Namespace) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(result, indent=2))
     print(json.dumps(result, indent=2))
+
+
+def _cmd_rust_wasm_fuzz_gen(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.fuzz_gen_common import write_fuzz_targets
+    from audit_core.rust_wasm.fingerprint import run_fingerprint
+
+    program = args.program.resolve()
+    if not program.is_dir():
+        sys.exit(f"error: {program} is not a directory")
+
+    fns = [
+        f["name"]
+        for f in run_fingerprint(program).get("functions", [])
+        if isinstance(f, dict) and f.get("name")
+    ]
+    out_dir = (args.output_dir or (program / "fuzz" / "fuzz_targets")).resolve()
+    for p in write_fuzz_targets(fns, out_dir, contract=program.name or "contract"):
+        print(p)
 
 
 def _cmd_rust_wasm_run(args: argparse.Namespace) -> None:
@@ -435,6 +472,20 @@ def register(sub: argparse._SubParsersAction) -> None:
     )
     p_ca.set_defaults(func=_cmd_rust_wasm_cargo_audit)
 
+    p_clip = sub.add_parser(
+        "rust-wasm-clippy",
+        help="Run cargo clippy semantic-lint static analysis into clippy.json",
+    )
+    p_clip.add_argument(
+        "program", type=Path, help="Path to the Rust/Wasm contract or workspace"
+    )
+    p_clip.add_argument("--skip-tools", action="store_true", help="Do not invoke cargo clippy")
+    p_clip.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_clip.set_defaults(func=_cmd_rust_wasm_clippy)
+
     p_det = sub.add_parser(
         "rust-wasm-detect",
         help="Run the rust_wasm static detectors over a program into findings.json",
@@ -513,6 +564,20 @@ def register(sub: argparse._SubParsersAction) -> None:
         help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
     )
     p_dyn.set_defaults(func=_cmd_rust_wasm_dynamic)
+
+    p_fg = sub.add_parser(
+        "rust-wasm-fuzz-gen",
+        help=(
+            "Generate cargo-fuzz (libFuzzer) target scaffolds from the exported "
+            "functions (one per fn under fuzz/fuzz_targets/)"
+        ),
+    )
+    p_fg.add_argument("program", type=Path, help="Path to the Rust/Wasm contract or workspace")
+    p_fg.add_argument(
+        "--output-dir", type=Path, default=None,
+        help="Directory to write fuzz targets to (default: <program>/fuzz/fuzz_targets)",
+    )
+    p_fg.set_defaults(func=_cmd_rust_wasm_fuzz_gen)
 
     p_run = sub.add_parser(
         "rust-wasm-run",
