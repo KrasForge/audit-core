@@ -4086,6 +4086,11 @@ def _cmd_severity_prep(args: argparse.Namespace) -> None:
                 "title": p.title,
                 "classification": p.category,
                 "affectedCode": p.pattern,
+                # Carry the pattern's severity prior + canonical fix reference so
+                # the known-issue annotation can seed remediation (#1295).
+                "severityPrior": p.severity_prior,
+                "example": p.example,
+                "preconditions": list(p.preconditions),
             }
             for p in load_corpus()
         ]
