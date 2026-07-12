@@ -220,3 +220,76 @@ def test_permissionless_sweep_flagged():
 
 def test_owner_gated_sweep_quiet():
     assert "router-permissionless-sweep" not in _shapes(SWEEP_GUARDED)
+
+
+# -- payable-multicall msg.value reuse (13.7) --------------------------------
+
+# Bad: a payable multicall that delegatecalls address(this) in a loop. msg.value
+# is constant across iterations, so every sub-call sees the full deposit and any
+# per-call value accounting credits one deposit N times.
+PAYABLE_MULTICALL_BAD = """
+contract Router {
+    function multicall(bytes[] calldata data) external payable returns (bytes[] memory results) {
+        results = new bytes[](data.length);
+        for (uint256 i = 0; i < data.length; i++) {
+            (bool ok, bytes memory ret) = address(this).delegatecall(data[i]);
+            require(ok);
+            results[i] = ret;
+        }
+    }
+}
+"""
+
+# Good: the same multicall, but non-payable — no native value to reuse.
+MULTICALL_NONPAYABLE = """
+contract Router {
+    function multicall(bytes[] calldata data) external returns (bytes[] memory results) {
+        results = new bytes[](data.length);
+        for (uint256 i = 0; i < data.length; i++) {
+            (bool ok, bytes memory ret) = address(this).delegatecall(data[i]);
+            require(ok);
+            results[i] = ret;
+        }
+    }
+}
+"""
+
+# Good: a payable function with a single self-delegatecall and no loop — not the
+# reuse shape (nothing iterates over msg.value).
+PAYABLE_SINGLE_DELEGATECALL = """
+contract Proxy {
+    function forward(bytes calldata data) external payable {
+        (bool ok, ) = address(this).delegatecall(data);
+        require(ok);
+    }
+}
+"""
+
+# Good: a payable loop that delegatecalls an *external* target, not self — this
+# is not the self-multicall value-reuse shape.
+PAYABLE_LOOP_EXTERNAL = """
+contract Batcher {
+    function run(address target, bytes[] calldata data) external payable {
+        for (uint256 i = 0; i < data.length; i++) {
+            (bool ok, ) = target.delegatecall(data[i]);
+            require(ok);
+        }
+    }
+}
+"""
+
+
+def test_payable_multicall_value_reuse_flagged():
+    assert "payable-multicall-value-reuse" in _shapes(PAYABLE_MULTICALL_BAD)
+
+
+def test_nonpayable_multicall_quiet():
+    assert "payable-multicall-value-reuse" not in _shapes(MULTICALL_NONPAYABLE)
+
+
+def test_payable_single_delegatecall_quiet():
+    assert "payable-multicall-value-reuse" not in _shapes(PAYABLE_SINGLE_DELEGATECALL)
+
+
+def test_payable_loop_external_target_quiet():
+    assert "payable-multicall-value-reuse" not in _shapes(PAYABLE_LOOP_EXTERNAL)

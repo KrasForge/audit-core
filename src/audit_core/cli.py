@@ -3217,6 +3217,15 @@ def _cmd_checkpoint_scan(args: argparse.Namespace) -> None:
     _fold_scan_into_static_analysis(args, scan_repo(repo), "checkpoint-scan")
 
 
+def _cmd_transient_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.transient_scan import scan_repo
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(args, scan_repo(repo), "transient-scan")
+
+
 def _cmd_vyper_scan(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.vyper_scan import scan_repo
 
@@ -7187,6 +7196,18 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_cp.set_defaults(func=_cmd_checkpoint_scan)
+
+    # ── 3.1.48 transient-scan ────────────────────────────────────────
+    p_tr = sub.add_parser(
+        "transient-scan",
+        help="Phase 3.1.48 — Transient-storage (EIP-1153) failure modes (lock not cleared on exit, transient approval surviving intra-tx) → static-analysis.json",
+    )
+    p_tr.add_argument("repo", type=Path, help="Path to the target repository")
+    p_tr.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_tr.set_defaults(func=_cmd_transient_scan)
 
     # ── 3.1.47 vyper-scan ────────────────────────────────────────────
     p_vy = sub.add_parser(
