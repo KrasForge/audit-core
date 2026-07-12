@@ -3197,6 +3197,17 @@ def _cmd_permit_scan(args: argparse.Namespace) -> None:
     _fold_scan_into_static_analysis(args, scan_repo(repo), "permit-scan")
 
 
+def _cmd_token_standard_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.token_standard_scan import (
+        scan_repo,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(args, scan_repo(repo), "token-standard-scan")
+
+
 def _cmd_vyper_scan(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.vyper_scan import scan_repo
 
@@ -7180,6 +7191,18 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_pd.set_defaults(func=_cmd_process_defect_scan)
+
+    # ── 3.1.48 token-standard-scan ───────────────────────────────────
+    p_ts = sub.add_parser(
+        "token-standard-scan",
+        help="Phase 3.1.48 — emerging token-standard safety (ERC-6909 / ERC-2981 / ERC-4907) → static-analysis.json",
+    )
+    p_ts.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ts.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ts.set_defaults(func=_cmd_token_standard_scan)
 
     # ── 3.4 detector-benchmark ───────────────────────────────────────
     p_db = sub.add_parser(
