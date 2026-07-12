@@ -4427,6 +4427,118 @@ def _cmd_finding_proposals_apply(args: argparse.Namespace) -> None:
           markdown=getattr(args, "markdown", False))
 
 
+def _cmd_severity_decisions_prepare(args: argparse.Namespace) -> None:
+    from audit_core.phases.p7_severity_triage.severity_proposals import (
+        prepare_severity_decision_tasks,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p7_dir = output_dir / "p7_severity_triage"
+    sp = _load_json(args.severity_prep, p7_dir / "severity-prep.json", None,
+                    "severity-prep.json")
+    sc = _load_json(args.severity_calibration, p7_dir / "severity-calibration.json",
+                    None, "severity-calibration.json")
+    result = prepare_severity_decision_tasks(sp or {}, sc or {}, output_dir=p7_dir)
+    _emit(p7_dir / "severity-decision-tasks.json", result,
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_severity_decisions_apply(args: argparse.Namespace) -> None:
+    from audit_core.phases.p7_severity_triage.severity_proposals import (
+        apply_severity_decisions,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p7_dir = output_dir / "p7_severity_triage"
+    triaged = _load_json(args.triaged_findings, p7_dir / "triaged-findings.json",
+                         None, "triaged-findings.json")
+    proposals = _load_json(args.proposals, None, None, "severity proposals")
+    result = apply_severity_decisions(triaged or {}, proposals or [], output_dir=p7_dir)
+    _emit(p7_dir / "severity-decisions-applied.json", result["apply"],
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_report_writeups_prepare(args: argparse.Namespace) -> None:
+    from audit_core.phases.p8_reporting.report_proposals import (
+        prepare_report_writeup_tasks,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p8_dir = output_dir / "p8_reporting"
+    report_prep = _load_json(args.report_prep, p8_dir / "report-prep.json", None,
+                             "report-prep.json")
+    result = prepare_report_writeup_tasks(report_prep or {}, output_dir=p8_dir)
+    _emit(p8_dir / "report-writeup-tasks.json", result,
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_report_writeups_apply(args: argparse.Namespace) -> None:
+    from audit_core.phases.p8_reporting.report_proposals import (
+        apply_report_writeups,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p8_dir = output_dir / "p8_reporting"
+    report = _load_json(args.report, p8_dir / "report.json", None, "report.json")
+    proposals = _load_json(args.proposals, None, None, "report writeups")
+    result = apply_report_writeups(report or {}, proposals or [], output_dir=p8_dir)
+    _emit(p8_dir / "report-writeups-applied.json", result["apply"],
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_rootcause_verdicts_prepare(args: argparse.Namespace) -> None:
+    from audit_core.phases.p9_remediation.fix_verdict_proposals import (
+        prepare_rootcause_verdict_tasks,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p9_dir = output_dir / "p9_remediation"
+    remediation = _load_json(args.remediation, p9_dir / "remediation.json", None,
+                             "remediation.json")
+    triaged = _load_json(
+        args.triaged_findings,
+        output_dir / "p7_severity_triage" / "triaged-findings.json", None,
+        "triaged-findings.json",
+    )
+    result = prepare_rootcause_verdict_tasks(
+        remediation or {}, triaged or {}, repo=repo,
+        skip_tools=args.skip_tools, output_dir=p9_dir,
+    )
+    _emit(p9_dir / "rootcause-verdict-tasks.json", result,
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_rootcause_verdicts_apply(args: argparse.Namespace) -> None:
+    from audit_core.phases.p9_remediation.fix_verdict_proposals import (
+        apply_rootcause_verdicts,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p9_dir = output_dir / "p9_remediation"
+    proposals = _load_json(args.proposals, None, None, "rootcause verdicts")
+    result = apply_rootcause_verdicts(proposals or [], output_dir=p9_dir)
+    _emit(p9_dir / "rootcause-verdicts.json", result,
+          markdown=getattr(args, "markdown", False))
+
+
 def _cmd_pack_bridge(args: argparse.Namespace) -> None:
     """Findings bridge — normalise a pack's findings.json into validated-findings.json."""
     from audit_core.pack_bridge import bridge_findings
@@ -8265,6 +8377,93 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_fpa.set_defaults(func=_cmd_finding_proposals_apply)
+
+    # ── 7C severity-decision proposals (MCP prepare/apply handshake) ───────
+    p_sdp = sub.add_parser(
+        "severity-decisions-prepare", aliases=["sdp"],
+        help="Phase 7C — prepare severity-decision tasks (7A/7B signals) "
+             "→ severity-decision-tasks.json (no LLM call)",
+    )
+    p_sdp.add_argument("repo", type=Path, help="Path to the target repository")
+    p_sdp.add_argument("--severity-prep", type=Path, default=None, dest="severity_prep")
+    p_sdp.add_argument("--severity-calibration", type=Path, default=None,
+                       dest="severity_calibration")
+    p_sdp.add_argument("--markdown", action="store_true")
+    p_sdp.add_argument("--output-dir", type=Path, default=None,
+                       help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})")
+    p_sdp.set_defaults(func=_cmd_severity_decisions_prepare)
+
+    p_sda = sub.add_parser(
+        "severity-decisions-apply", aliases=["sda"],
+        help="Phase 7C — apply proposed finalSeverity/justification into "
+             "triaged-findings.json (never clobbers an auditor grade)",
+    )
+    p_sda.add_argument("repo", type=Path, help="Path to the target repository")
+    p_sda.add_argument("--proposals", type=Path, required=True,
+                       help="JSON file of severity proposals (list of {findingId, finalSeverity, ...})")
+    p_sda.add_argument("--triaged-findings", type=Path, default=None,
+                       dest="triaged_findings")
+    p_sda.add_argument("--markdown", action="store_true")
+    p_sda.add_argument("--output-dir", type=Path, default=None,
+                       help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})")
+    p_sda.set_defaults(func=_cmd_severity_decisions_apply)
+
+    # ── 8C report-writeup proposals (MCP prepare/apply handshake) ──────────
+    p_rwp = sub.add_parser(
+        "report-writeups-prepare", aliases=["rwup"],
+        help="Phase 8C — prepare report-writeup tasks (per-finding prose + "
+             "summary) → report-writeup-tasks.json (no LLM call)",
+    )
+    p_rwp.add_argument("repo", type=Path, help="Path to the target repository")
+    p_rwp.add_argument("--report-prep", type=Path, default=None, dest="report_prep")
+    p_rwp.add_argument("--markdown", action="store_true")
+    p_rwp.add_argument("--output-dir", type=Path, default=None,
+                       help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})")
+    p_rwp.set_defaults(func=_cmd_report_writeups_prepare)
+
+    p_rwa = sub.add_parser(
+        "report-writeups-apply", aliases=["rwa"],
+        help="Phase 8C — apply drafted report prose into report.json "
+             "(fill-blank-only; run report-write first)",
+    )
+    p_rwa.add_argument("repo", type=Path, help="Path to the target repository")
+    p_rwa.add_argument("--proposals", type=Path, required=True,
+                       help="JSON file of report writeups (list keyed by finding id / 'summary')")
+    p_rwa.add_argument("--report", type=Path, default=None)
+    p_rwa.add_argument("--markdown", action="store_true")
+    p_rwa.add_argument("--output-dir", type=Path, default=None,
+                       help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})")
+    p_rwa.set_defaults(func=_cmd_report_writeups_apply)
+
+    # ── 9 root-cause fix-verdict proposals (MCP prepare/apply handshake) ───
+    p_rvp = sub.add_parser(
+        "rootcause-verdicts-prepare", aliases=["rvp"],
+        help="Phase 9 — prepare fix-review tasks (diff + rootCause + PoC "
+             "result) → rootcause-verdict-tasks.json (no LLM call)",
+    )
+    p_rvp.add_argument("repo", type=Path, help="Path to the target repository")
+    p_rvp.add_argument("--remediation", type=Path, default=None)
+    p_rvp.add_argument("--triaged-findings", type=Path, default=None,
+                       dest="triaged_findings")
+    p_rvp.add_argument("--skip-tools", action="store_true",
+                       help="Skip git (offline) — omit fix diffs")
+    p_rvp.add_argument("--markdown", action="store_true")
+    p_rvp.add_argument("--output-dir", type=Path, default=None,
+                       help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})")
+    p_rvp.set_defaults(func=_cmd_rootcause_verdicts_prepare)
+
+    p_rva = sub.add_parser(
+        "rootcause-verdicts-apply", aliases=["rcva"],
+        help="Phase 9 — apply fix-review verdicts into the durable "
+             "rootcause-verdicts.json overlay (never clobbers a verdict)",
+    )
+    p_rva.add_argument("repo", type=Path, help="Path to the target repository")
+    p_rva.add_argument("--proposals", type=Path, required=True,
+                       help="JSON file of fix verdicts (list of {findingId, rootCauseVerdict, ...})")
+    p_rva.add_argument("--markdown", action="store_true")
+    p_rva.add_argument("--output-dir", type=Path, default=None,
+                       help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})")
+    p_rva.set_defaults(func=_cmd_rootcause_verdicts_apply)
 
     # ── pack-bridge (findings bridge) ────────────────────────────────
     p_pb = sub.add_parser(

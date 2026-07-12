@@ -3275,6 +3275,74 @@ def _render_finding_proposals_applied(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_proposal_tasks(d: dict, title: str, cols: list[str], keys: list[str]) -> str:
+    tasks = d.get("tasks", []) or []
+    parts: list[str] = [_h1(title)]
+    parts.append(f"**Tasks:** {d.get('taskCount', 0)} for the connected agent")
+    rows = [[str(t.get(k, "")) for k in keys] for t in tasks]
+    parts.append(_table(cols, rows))
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
+def _render_applied(d: dict, title: str) -> str:
+    applied = d.get("applied", []) or d.get("verdicts", []) or []
+    skipped = d.get("skipped", []) or []
+    parts: list[str] = [_h1(title)]
+    parts.append(f"**Applied:** {d.get('appliedCount', len(applied))}  |  "
+                 f"**Skipped:** {len(skipped)}")
+    rows = [[str(a.get("findingId", a.get("id", ""))),
+             ", ".join(a.get("setKeys", a.get("filledFields", [])))
+             or a.get("rootCauseVerdict", "")] for a in applied]
+    parts.append(_table(["Item", "Result"], rows))
+    if skipped:
+        parts.append(_h2("Skipped"))
+        parts.append(_list_items([
+            f"{s.get('findingId', s.get('id', ''))}: {s.get('reason', '')}"
+            for s in skipped
+        ]))
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
+def _render_severity_decision_tasks(d: dict) -> str:
+    return _render_proposal_tasks(
+        d, "Severity-Decision Tasks (7C — MCP prepare)",
+        ["Finding", "Title", "Fields"], ["findingId", "title", "targetFields"])
+
+
+def _render_severity_decisions_applied(d: dict) -> str:
+    return _render_applied(d, "Severity Decisions Applied (7C — MCP apply)")
+
+
+def _render_report_writeup_tasks(d: dict) -> str:
+    return _render_proposal_tasks(
+        d, "Report-Writeup Tasks (8C — MCP prepare)",
+        ["Item", "Kind", "Fields"], ["id", "kind", "targetFields"])
+
+
+def _render_report_writeups_applied(d: dict) -> str:
+    return _render_applied(d, "Report Writeups Applied (8C — MCP apply)")
+
+
+def _render_rootcause_verdict_tasks(d: dict) -> str:
+    return _render_proposal_tasks(
+        d, "Fix-Review Tasks (9 — MCP prepare)",
+        ["Finding", "Commit", "Fields"], ["findingId", "commitHash", "targetFields"])
+
+
+def _render_rootcause_verdicts(d: dict) -> str:
+    verdicts = d.get("verdicts", []) or []
+    parts: list[str] = [_h1("Root-Cause Fix Verdicts (9 — MCP apply)")]
+    parts.append(f"**Verdicts recorded:** {len(verdicts)}  |  "
+                 f"**New this run:** {d.get('appliedCount', 0)}")
+    rows = [[v.get("findingId", ""), v.get("rootCauseVerdict", ""),
+             v.get("rootCauseRationale", "")] for v in verdicts]
+    parts.append(_table(["Finding", "Verdict", "Rationale"], rows))
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
 # ---------------------------------------------------------------------------
 # Renderer registry
 # ---------------------------------------------------------------------------
@@ -3489,6 +3557,12 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "author-field-proposals.json": _render_author_field_proposals,
     "finding-proposal-tasks.json": _render_finding_proposal_tasks,
     "finding-proposals-applied.json": _render_finding_proposals_applied,
+    "severity-decision-tasks.json": _render_severity_decision_tasks,
+    "severity-decisions-applied.json": _render_severity_decisions_applied,
+    "report-writeup-tasks.json": _render_report_writeup_tasks,
+    "report-writeups-applied.json": _render_report_writeups_applied,
+    "rootcause-verdict-tasks.json": _render_rootcause_verdict_tasks,
+    "rootcause-verdicts.json": _render_rootcause_verdicts,
     # Phase 7
     "severity-prep.json": _render_severity_prep,
     "severity-calibration.json": _render_severity_calibration,

@@ -1,0 +1,66 @@
+"""Tests for the Phase 7C severity-decision prepare/apply handshake (posture B)."""
+
+from __future__ import annotations
+
+import json
+
+from audit_core.phases.p7_severity_triage.severity_proposals import (
+    apply_severity_decisions,
+    prepare_severity_decision_tasks,
+)
+
+_PREP = {"findings": [{"findingId": "F1", "title": "reentrancy",
+                       "typicalSeverity": "high",
+                       "platformRubric": {"suggestedSeverity": "high"}}]}
+_CAL = {"findings": [{"findingId": "F1", "severitySuggestion": "high",
+                      "llmSeverity": "critical", "severityReasoning": "drains funds"}]}
+
+
+def test_prepare_builds_one_task_per_finding_with_signals():
+    res = prepare_severity_decision_tasks(_PREP, _CAL)
+    assert res["taskCount"] == 1
+    t = res["tasks"][0]
+    assert t["findingId"] == "F1"
+    assert t["targetFields"] == ["finalSeverity", "justification"]
+    assert t["context"]["calibration"]["llmSeverity"] == "critical"
+    assert t["context"]["prep"]["typicalSeverity"] == "high"
+
+
+def test_prepare_empty_without_inputs():
+    res = prepare_severity_decision_tasks({}, {})
+    assert res["taskCount"] == 0
+
+
+def test_apply_sets_final_severity_and_justification():
+    tf = {"findings": [{"id": "F1", "severity": "high"}]}
+    res = apply_severity_decisions(tf, [{"findingId": "F1",
+                                         "finalSeverity": "Critical",
+                                         "justification": "drains all funds"}])
+    f = res["triagedFindings"]["findings"][0]
+    assert f["finalSeverity"] == "Critical"
+    assert f["justification"] == "drains all funds"
+    assert res["apply"]["appliedCount"] == 1
+
+
+def test_apply_never_clobbers_auditor_grade():
+    tf = {"findings": [{"id": "F1", "severity": "high", "finalSeverity": "Medium"}]}
+    res = apply_severity_decisions(tf, [{"findingId": "F1", "finalSeverity": "Critical"}])
+    assert res["triagedFindings"]["findings"][0]["finalSeverity"] == "Medium"
+    assert "already set" in res["apply"]["skipped"][0]["reason"]
+
+
+def test_apply_skips_unknown_finding():
+    res = apply_severity_decisions({"findings": []},
+                                   [{"findingId": "X", "finalSeverity": "Low"}])
+    assert res["apply"]["appliedCount"] == 0
+    assert res["apply"]["skipped"][0]["reason"] == "unknown finding id"
+
+
+def test_apply_writes_artifacts(tmp_path):
+    tf = {"findings": [{"id": "F1"}]}
+    apply_severity_decisions(tf, [{"findingId": "F1", "finalSeverity": "High"}],
+                             output_dir=tmp_path)
+    assert (tmp_path / "triaged-findings.json").is_file()
+    applied = json.loads((tmp_path / "severity-decisions-applied.json").read_text())
+    assert applied["appliedCount"] == 1
+    assert "proposals" in applied

@@ -3359,6 +3359,128 @@ class AuthorFieldApplyResult:
         return asdict(self)
 
 
+# ── Phase 7C — Severity-decision proposals (MCP prepare/apply, posture B) ──
+
+
+@dataclass
+class SeverityDecisionTask:
+    """One severity-decision task: the 7A/7B signals for a finding an agent uses
+    to propose a ``finalSeverity`` + written ``justification``."""
+
+    findingId: str = ""
+    title: str = ""
+    targetFields: list[str] = field(default_factory=list)
+    context: dict = field(default_factory=dict)
+    instructions: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class SeverityDecisionTasks:
+    tasks: list[SeverityDecisionTask] = field(default_factory=list)
+    taskCount: int = 0
+    schemaHint: dict = field(default_factory=dict)
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class SeverityDecisionApplyResult:
+    applied: list = field(default_factory=list)
+    skipped: list = field(default_factory=list)
+    appliedCount: int = 0
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Phase 8C — Report-writeup proposals (MCP prepare/apply, posture B) ─────
+
+
+@dataclass
+class ReportWriteupTask:
+    """One report-writeup task: the structured finding data an agent drafts the
+    report prose (title/impact/description/attackScenario/recommendation) from.
+    ``kind`` is ``finding`` or ``summary`` (the executive summary / overview)."""
+
+    id: str = ""
+    kind: str = "finding"
+    targetFields: list[str] = field(default_factory=list)
+    context: dict = field(default_factory=dict)
+    instructions: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class ReportWriteupTasks:
+    tasks: list[ReportWriteupTask] = field(default_factory=list)
+    taskCount: int = 0
+    schemaHint: dict = field(default_factory=dict)
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class ReportWriteupApplyResult:
+    applied: list = field(default_factory=list)
+    skipped: list = field(default_factory=list)
+    appliedCount: int = 0
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Phase 9 — Root-cause fix-verdict proposals (MCP prepare/apply, posture B) ─
+
+
+@dataclass
+class RootCauseVerdictTask:
+    """One fix-review task: the fix diff + the finding's root cause + the PoC
+    re-run result, for an agent to judge whether the fix addresses the root
+    cause or only the symptom."""
+
+    findingId: str = ""
+    commitHash: str = ""
+    targetFields: list[str] = field(default_factory=list)
+    context: dict = field(default_factory=dict)
+    instructions: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class RootCauseVerdictTasks:
+    tasks: list[RootCauseVerdictTask] = field(default_factory=list)
+    taskCount: int = 0
+    schemaHint: dict = field(default_factory=dict)
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class RootCauseVerdictApplyResult:
+    verdicts: list = field(default_factory=list)
+    skipped: list = field(default_factory=list)
+    appliedCount: int = 0
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
 # ── Phase 7A — Automated Severity Prep ───────────────────────────────────
 
 
@@ -3712,6 +3834,9 @@ class ReportFinding:
     rootCause: str = ""
     attackScenario: str = ""
     impact: str = ""
+    # 1-2 paragraph narrative of the vulnerability. Produced by 8A prep and by
+    # the 8C posture-B writeup assist; carried through by polish_findings. (#1664)
+    description: str = ""
     poc: str = ""
     recommendation: str = ""
     platformNotes: str = ""

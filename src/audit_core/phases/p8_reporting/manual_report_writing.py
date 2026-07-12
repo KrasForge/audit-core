@@ -256,6 +256,8 @@ def polish_findings(
             rootCause=f.get("rootCause", ""),
             attackScenario=f.get("attackScenario", ""),
             impact=f.get("impact", ""),
+            # Carry the 8A-drafted narrative forward (previously dropped). (#1664)
+            description=f.get("description", ""),
             poc=f.get("poc", ""),
             recommendation=f.get("recommendation", ""),
             platformNotes="; ".join(notes_parts) if notes_parts else "",
