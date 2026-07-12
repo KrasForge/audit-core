@@ -149,6 +149,24 @@ def _cmd_cardano_dynamic(args: argparse.Namespace) -> None:
     print(json.dumps(result, indent=2))
 
 
+def _cmd_cardano_prove(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.cardano.prove import write_harness
+    from audit_core.cardano.threat_model import run_threat_model
+
+    program = args.program.resolve()
+    if not program.is_dir():
+        sys.exit(f"error: {program} is not a directory")
+
+    invariants = [
+        i for i in run_threat_model(program).get("invariants", []) if isinstance(i, dict)
+    ]
+    out_dir = (args.output_dir or (program / "tests")).resolve()
+    for p in write_harness(invariants, out_dir):
+        print(p)
+
+
 def _cmd_cardano_run(args: argparse.Namespace) -> None:
     """One-command pipeline: init -> fingerprint -> threat-model -> detect ->
     build -> check -> exploit-gen -> bridge.
@@ -401,6 +419,22 @@ def register(sub: argparse._SubParsersAction) -> None:
         help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
     )
     p_dyn.set_defaults(func=_cmd_cardano_dynamic)
+
+    p_prove = sub.add_parser(
+        "cardano-prove",
+        help=(
+            "Generate Aiken `test` invariant property-harnesses from the p2 threat "
+            "model (the pragmatic prover substitute — no turnkey Plutus prover)"
+        ),
+    )
+    p_prove.add_argument(
+        "program", type=Path, help="Path to the Aiken program or workspace"
+    )
+    p_prove.add_argument(
+        "--output-dir", type=Path, default=None,
+        help="Directory to write the harness scaffold to (default: <program>/tests)",
+    )
+    p_prove.set_defaults(func=_cmd_cardano_prove)
 
     p_run = sub.add_parser(
         "cardano-run",
