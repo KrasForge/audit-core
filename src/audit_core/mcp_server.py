@@ -3555,7 +3555,10 @@ async def severity_prep(
         from audit_core.phases.p2_threat_modeling.findings_corpus import load_corpus
         corpus = [
             {"id": p.id, "title": p.title, "classification": p.category,
-             "affectedCode": p.pattern}
+             "affectedCode": p.pattern,
+             # Seed the known-issue annotation's remediation reference (#1295).
+             "severityPrior": p.severity_prior, "example": p.example,
+             "preconditions": list(p.preconditions)}
             for p in load_corpus()
         ]
     except Exception:  # corpus is optional — degrade gracefully

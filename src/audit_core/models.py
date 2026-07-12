@@ -2992,7 +2992,14 @@ class DuplicateLikelihood:
     score: float = 0.0
     band: str = ""  # high | medium | low | none
     closestMatch: str = ""
-    matchSource: str = ""  # findings-corpus | in-scope-finding
+    matchSource: str = ""  # findings-corpus | in-scope-finding | prior-engagement
+    # Cross-engagement known-issue annotation (#1295). Populated when the finding
+    # resembles a shipped corpus pattern (``knownPattern``) or recurs from a
+    # prior engagement (``priorEngagementRef``); ``suggestedRemediation`` carries
+    # the fix reference the match already knows.
+    knownPattern: str = ""
+    priorEngagementRef: str = ""
+    suggestedRemediation: str = ""
 
 
 @dataclass

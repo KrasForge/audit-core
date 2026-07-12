@@ -18,6 +18,7 @@ from pathlib import Path
 
 from audit_core.confidence import compute_confidence
 from audit_core.exploit_chaining import rich_tokens
+from audit_core.known_issues import build_known_issue_store
 from audit_core.models import (
     ConfidenceScore,
     DuplicateLikelihood,
@@ -796,11 +797,18 @@ def score_duplicate_likelihood(
     prep_findings: list[SeverityPrepFinding],
     findings: list[dict],
     corpus: list[dict],
+    prior_findings: list[dict] | None = None,
+    *,
+    engagement: str = "",
 ) -> None:
     """7A.5 — Score each finding's likelihood of being a known duplicate.
 
-    Compares every finding against the historical *corpus* and against the
-    other in-scope findings, keeping the strongest match. Mutates in-place.
+    Compares every finding against the historical *corpus*, against the other
+    in-scope findings, and — via the cross-engagement known-issue store (#1295)
+    — against any ``prior_findings`` reported on past engagements. The strongest
+    match sets the band; a known corpus pattern or a prior-engagement recurrence
+    additionally annotates ``knownPattern`` / ``priorEngagementRef`` /
+    ``suggestedRemediation``. Mutates in-place.
     """
     corpus = corpus or []
     finding_map: dict[str, dict] = {}
@@ -808,6 +816,15 @@ def score_duplicate_likelihood(
         fid = f.get("id") or f.get("candidateId") or ""
         if fid:
             finding_map[fid] = f
+
+    # Cross-engagement known-issue store: the shipped corpus (for pattern
+    # annotation + remediation seeding) plus any prior engagements' findings
+    # (keyed by code-locus, so an exact recurrence is caught even if reworded).
+    store = build_known_issue_store(
+        corpus=corpus,
+        prior_findings=prior_findings,
+        engagement=engagement,
+    )
 
     for spf in prep_findings:
         orig = finding_map.get(spf.findingId, {})
@@ -854,6 +871,26 @@ def score_duplicate_likelihood(
                 best_match = other.get("title") or oid
                 best_source = "in-scope-finding"
 
+        # (c) cross-engagement known-issue store — annotate the pattern / prior
+        # engagement and seed remediation; promote a prior-engagement recurrence
+        # to the primary match when it is the strongest signal (#1295).
+        known_pattern = ""
+        prior_ref = ""
+        remediation = ""
+        match_dict = dict(orig) if orig else {"title": spf.title}
+        match = store.match(match_dict)
+        if match is not None:
+            known_pattern = match.knownPattern
+            prior_ref = match.priorEngagementRef
+            remediation = match.suggestedRemediation
+            if (
+                match.matchSource == "prior-engagement"
+                and match.score > best_score
+            ):
+                best_score = match.score
+                best_match = match.closestMatch
+                best_source = match.matchSource
+
         if best_score >= 0.6:
             band = "high"
         elif best_score >= 0.35:
@@ -868,6 +905,9 @@ def score_duplicate_likelihood(
             band=band,
             closestMatch=best_match,
             matchSource=best_source,
+            knownPattern=known_pattern,
+            priorEngagementRef=prior_ref,
+            suggestedRemediation=remediation,
         )
 
     _log(f"scored duplicate likelihood for {len(prep_findings)} findings")
@@ -885,6 +925,8 @@ def run_automated_severity_prep(
     *,
     output_dir: Path | None = None,
     corpus: list[dict] | None = None,
+    prior_findings: list[dict] | None = None,
+    engagement: str = "",
 ) -> SeverityPrep:
     """Phase 7A orchestrator — run all automated severity prep modules."""
     _log("starting automated severity prep")
@@ -925,7 +967,9 @@ def run_automated_severity_prep(
 
     # 7A.5
     _log("── 7A.5 Duplicate-Likelihood Scoring ──")
-    score_duplicate_likelihood(prep_findings, findings, corpus)
+    score_duplicate_likelihood(
+        prep_findings, findings, corpus, prior_findings, engagement=engagement,
+    )
 
     # 7A.4
     _log("── 7A.4 Platform Rubric Lookup ──")
