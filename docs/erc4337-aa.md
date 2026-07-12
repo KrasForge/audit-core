@@ -26,6 +26,19 @@ into triage. It is the deeper companion to the lightweight `erc_compliance`
   initCode front-run.
 - `aggregator-unchecked`: a `validateUserOp` that returns / uses a signature
   aggregator without validating the signature.
+- `aggregator-not-pinned` (taxonomy 17.5, `aa-validation`): a `validateUserOp`
+  that returns / trusts an aggregator (the `authorizer` field of `validationData`)
+  never checked against an expected aggregator or allowlist. The EntryPoint then
+  accepts signatures from any aggregator the caller names, so an attacker points
+  validation at a malicious aggregator and bypasses signature verification.
+- `aggregate-batch-unverified` (17.5): an aggregator `validateSignatures` that
+  does not iterate over and verify every UserOp in the batch (no loop and/or no
+  per-op `ecrecover` / `isValidSignature`), so a forged op rides along in the
+  bundle behind a valid aggregate.
+- `aggregate-verify-missing` (17.5): a contract that declares itself an
+  `IAggregator` but omits `validateSignatures` — the EntryPoint has no per-UserOp
+  verification hook to call, so the aggregated signature is trusted with no
+  on-chain check of the individual ops.
 
 ## Why it matters
 
@@ -52,8 +65,11 @@ bundlers even when the logic is otherwise correct.
 ## Output
 
 `StaticAnalysisFinding`s tagged `erc4337-aa`, appended as an `aa-scan` run.
-`missing-entrypoint-check` and `paymaster-drain` are high severity; the rest
-medium.
+`missing-entrypoint-check`, `paymaster-drain`, `aggregator-not-pinned`, and
+`aggregate-verify-missing` are high severity; the rest medium. The three
+aggregator-validation detectors cover the mechanical half of taxonomy 17.5
+(`aa-validation`); the aggregator *trust model* stays the `4.19` crypto-primitives
+review lane.
 
 ## Limitations
 
