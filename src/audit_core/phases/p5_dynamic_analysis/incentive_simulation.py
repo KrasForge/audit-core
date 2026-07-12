@@ -362,9 +362,29 @@ def run_incentive_simulation(
         "becomes dominant — tune them via --params or the upstream artefacts. "
         "Confirm each on a fork and price it in the 6.3 incentive-to-exploit check."
     )
-    return IncentiveSimResults(
+    result = IncentiveSimResults(
         status=status, protocolType=protocol_type or "unknown",
         templatesEvaluated=evaluated, strategies=strategies, notes=notes).to_dict()
+
+    # Postures B + C: when an output_dir is threaded through, scaffold a runnable
+    # Foundry economic-race harness for each surfaced strategy (posture C) and,
+    # only when the toolchain is present, run it and upgrade the abstract
+    # candidate with fork evidence (posture B). Absent/errored → unknown +
+    # degraded, never a false reproduction. Kept out of the abstract search.
+    if output_dir is not None:
+        from audit_core.phases.p5_dynamic_analysis.sim_harness import (
+            scaffold_and_validate_strategies,
+        )
+        target = str(
+            (fingerprint or {}).get("protocol")
+            or (fingerprint or {}).get("target")
+            or protocol_type
+            or "Target"
+        )
+        scaffold_and_validate_strategies(
+            result, repo, output_dir=output_dir, target=target,
+        )
+    return result
 
 
 def fold_into_test_results(existing: dict | None, result: dict) -> dict:

@@ -273,3 +273,105 @@ def test_params_override_flows_through_cli(tmp_path, monkeypatch):
         (outdir / "p5_dynamic_analysis" / "incentive-simulation.json").read_text())
     # over-collateralized: the run is not profitable, so nothing surfaces
     assert data["strategies"] == []
+
+
+# -- posture B + C: scaffold harnesses + gated fork validation ---------------
+
+
+def test_degraded_path_writes_scaffold_and_marks_unknown(tmp_path, monkeypatch):
+    # No forge/anvil/echidna on PATH → a harness scaffold IS still written
+    # (posture C), and posture B must degrade to "unknown", never "reproduced".
+    from audit_core.phases.p5_dynamic_analysis import sim_harness
+
+    monkeypatch.setattr(sim_harness, "which", lambda _name: False)
+    outdir = tmp_path / "out"
+    r = run_incentive_simulation(
+        tmp_path, fingerprint=LENDING_FP, output_dir=outdir)
+    s = next(x for x in r["strategies"] if x["id"] == "first-mover-exit")
+    # posture C: a scaffold was written and recorded on the strategy
+    assert s["harnessPath"]
+    harness = tmp_path / s["harnessPath"]
+    assert harness.exists()
+    # posture B: no toolchain → unknown + degraded, and NEVER a false repro/clean
+    assert s["forkValidation"] == "unknown"
+    assert s["degraded"] is True
+    assert s["forkValidation"] not in ("reproduced", "not-reproduced")
+
+
+def test_scaffold_content_references_target_and_is_todo_marked(tmp_path, monkeypatch):
+    from audit_core.phases.p5_dynamic_analysis import sim_harness
+
+    monkeypatch.setattr(sim_harness, "which", lambda _name: False)
+    outdir = tmp_path / "out"
+    r = run_incentive_simulation(
+        tmp_path, fingerprint={"category": "algorithmic", "protocol": "AcmeStable"},
+        output_dir=outdir)
+    for s in r["strategies"]:
+        content = (tmp_path / s["harnessPath"]).read_text()
+        assert content.strip()                       # non-empty
+        assert "AcmeStable" in content               # references the target
+        assert "TODO" in content                     # clearly TODO-marked
+        assert s["bugClass"] in content              # encodes the class-22 row
+        assert "forge test" in content               # runnable-shaped
+
+
+def test_reflexive_harness_encodes_two_step_race(tmp_path, monkeypatch):
+    from audit_core.phases.p5_dynamic_analysis import sim_harness
+
+    monkeypatch.setattr(sim_harness, "which", lambda _name: False)
+    outdir = tmp_path / "out"
+    r = run_incentive_simulation(
+        tmp_path, fingerprint={"category": "algorithmic"}, output_dir=outdir)
+    s = next(x for x in r["strategies"] if x["id"] == "reflexive-collateral")
+    content = (tmp_path / s["harnessPath"]).read_text()
+    assert "short -> trigger-liquidation" in content
+
+
+def test_parse_validation_output_maps_captured_forge_and_echidna():
+    # Fixture-driven ingestion: feed CAPTURED tool output to the parser and
+    # assert the verdict mapping — the real tool is never invoked.
+    from audit_core.phases.p5_dynamic_analysis.sim_harness import (
+        parse_validation_output,
+    )
+
+    forge_fail = (
+        "Running 1 test for test/audit-core/sim-harnesses/first-mover-exit.t.sol\n"
+        "[FAIL. Reason: 22.4 first-mover-exit reproduces: under-backed redemption "
+        "race] test_firstMoverExit_bankRun() (gas: 12345)\n"
+        "Test result: FAILED. 0 passed; 1 failed; finished in 3.20ms"
+    )
+    assert parse_validation_output(forge_fail) == "reproduced"
+
+    forge_pass = (
+        "Running 1 test for test/audit-core/sim-harnesses/first-mover-exit.t.sol\n"
+        "[PASS] test_firstMoverExit_bankRun() (gas: 12000)\n"
+        "Test result: ok. 1 passed; 0 failed; finished in 2.10ms"
+    )
+    assert parse_validation_output(forge_pass) == "not-reproduced"
+
+    echidna_falsified = (
+        "test_rewardGaming_washFarm: falsified!\n"
+        "Call sequence: wash-farm(); \n"
+    )
+    assert parse_validation_output(echidna_falsified) == "reproduced"
+
+    echidna_passed = "test_rewardGaming_washFarm: passed! 🎉\n"
+    assert parse_validation_output(echidna_passed) == "not-reproduced"
+
+    # Empty output and a bare compile error are inconclusive → unknown.
+    assert parse_validation_output("") == "unknown"
+    assert parse_validation_output(
+        "Compiler run failed:\nError (2314): Expected ';'") == "unknown"
+
+
+def test_render_surfaces_fork_validation(tmp_path, monkeypatch):
+    from audit_core.phases.p5_dynamic_analysis import sim_harness
+    from audit_core.render import render
+
+    monkeypatch.setattr(sim_harness, "which", lambda _name: False)
+    outdir = tmp_path / "out"
+    r = run_incentive_simulation(
+        tmp_path, fingerprint=LENDING_FP, output_dir=outdir)
+    md = render("incentive-simulation.json", r)
+    assert "Posture-C sim-harnesses" in md
+    assert "unknown" in md

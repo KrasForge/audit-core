@@ -2736,6 +2736,15 @@ class IncentiveStrategy:
     assumption: str = ""             # break-even under which honest becomes dominant
     rationale: str = ""
     confidence: str = "candidate"    # surfaced for 4.5 confirmation, not proven
+    # Posture C — path to the emitted Foundry harness encoding this strategy's
+    # economic race (scaffold; runnable-shaped, target-specific wiring TODO-marked).
+    harnessPath: str = ""
+    # Posture B — fork-evidence upgrade of the abstract candidate:
+    # "reproduced" | "not-reproduced" | "unknown". "unknown" (with degraded=True)
+    # whenever the toolchain is absent or the run errors/times out — never
+    # "reproduced"/"clean" without evidence. The abstract candidate still stands.
+    forkValidation: str = ""
+    degraded: bool = False           # True when B could not obtain fork evidence
 
 
 @dataclass
