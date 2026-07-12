@@ -450,14 +450,15 @@ async def skeleton(
     output_dir: str | None = None,
     ctx: Context | None = None,
 ) -> dict:
-    """Phase 1 — Signature-level source skeleton: every contract/interface with its
-    state vars, events, structs and function/modifier **signatures + NatSpec**, but
-    with the bodies elided to ``{ /* N lines */ }``.
+    """Phase 1 — Signature-level source skeleton: every contract/interface/module with
+    its declarations and function/modifier **signatures + doc comments**, but with the
+    bodies elided to ``{ /* N lines */ }``.
 
     Reads this — via the ``audit://skeleton.json`` resource or the rendered
     ``skeleton.md`` — **instead of** the raw contracts to grasp the whole
     codebase's interface and control surface at a fraction of the tokens; pull the
-    full body of a specific function from source only when you review it."""
+    full body of a specific function from source only when you review it. Covers
+    Solidity plus the brace-based packs (Rust, Cairo, Move, Sway, Aiken)."""
     from audit_core.phases.p1_fingerprinting.skeleton import run_skeleton
 
     r, o = _resolve(repo, output_dir)

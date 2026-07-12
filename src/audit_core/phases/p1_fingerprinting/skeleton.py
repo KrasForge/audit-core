@@ -1,18 +1,23 @@
 """Phase 1 — signature-level source skeleton.
 
 Produces a compact, source-shaped view of the contracts: every contract /
-interface / library, its state variables, events, errors, structs, enums and
-modifier + function **signatures** (with their NatSpec), but with function and
-modifier **bodies elided** to ``{ /* N lines */ }``. This captures the whole
-codebase's interface and control surface at ~10-20% of the tokens of the raw
-source, so an LLM reviewer can read the shape of everything and pull full bodies
-only for the functions it is actually reviewing.
+interface / library / module, its declarations (state, events, errors, structs,
+enums, traits) and its function / modifier **signatures** (with their doc
+comments), but with function and modifier **bodies elided** to
+``{ /* N lines */ }``. This captures the whole codebase's interface and control
+surface at ~10-20% of the tokens of the raw source, so an LLM reviewer can read
+the shape of everything and pull full bodies only for the functions it is
+actually reviewing.
 
-The skeletonizer is a light brace-matcher (no solc): it blanks string/comment
-content to locate the real braces, then elides each member body in the original
-text so NatSpec and declarations are preserved verbatim. Targets Solidity;
-other sources are passed through unchanged (the ecosystem packs expose their own
-function parsers).
+The skeletonizer is a light brace-matcher (no compiler): it blanks
+string/comment content to locate the real braces, then elides each member body
+in the original text so doc comments and declarations are preserved verbatim.
+It is language-aware only in the small ways that matter for brace-matching —
+which keyword introduces a body-bearing member, and whether ``'`` opens a string
+(Solidity, Cairo short strings) or a lifetime/char (Rust-family), where getting
+it wrong would corrupt the scan. Solidity plus the brace-based ecosystem packs
+(Rust: Solana/CosmWasm/ink!/Soroban/Stylus, Cairo, Move, Sway, Aiken) are
+handled; other sources are passed through unchanged.
 """
 
 from __future__ import annotations
@@ -23,16 +28,50 @@ from pathlib import Path
 # Directories that are almost always out-of-scope noise for a review.
 _SKIP_DIRS = {
     "node_modules", "lib", "out", "artifacts", "cache", ".git", "coverage",
-    "typechain", "typechain-types", "broadcast",
+    "typechain", "typechain-types", "broadcast", "target",
 }
 _SKIP_HINTS = ("/test/", "/tests/", "/script/", "/scripts/", "/mock/", "/mocks/")
 
-_MEMBER = re.compile(r"\b(function|constructor|modifier|fallback|receive)\b")
+# Member keywords that introduce a brace-delimited body we want to elide.
+_MEMBER_SOL = re.compile(r"\b(function|constructor|modifier|fallback|receive)\b")
+_MEMBER_RS = re.compile(r"\bfn\b")
+_MEMBER_MOVE = re.compile(r"\bfun\b")
+
+# Top-level declaration names we surface in the per-file summary.
+_DECL_SOL = re.compile(r"\b(?:abstract\s+contract|contract|interface|library)\s+(\w+)")
+_DECL_RS = re.compile(r"\b(?:struct|enum|trait|mod)\s+(\w+)")
+_DECL_MOVE = re.compile(r"\bmodule\s+(?:\w+::)?(\w+)")
 
 
-def _blank_noncode(src: str) -> str:
+class _Lang:
+    __slots__ = ("member", "decl", "squote_string")
+
+    def __init__(self, member: re.Pattern[str], decl: re.Pattern[str],
+                 squote_string: bool) -> None:
+        self.member = member          # what introduces an elidable body
+        self.decl = decl              # what names a top-level declaration
+        self.squote_string = squote_string  # is ``'`` a string delimiter here?
+
+
+# ``'`` is a string delimiter in Solidity and Cairo (short strings); in the
+# Rust family it opens a lifetime (``'info``) or char literal, so treating it as
+# a string would swallow real code — leave single quotes alone there.
+_LANGS: dict[str, _Lang] = {
+    ".sol": _Lang(_MEMBER_SOL, _DECL_SOL, True),
+    ".rs": _Lang(_MEMBER_RS, _DECL_RS, False),
+    ".cairo": _Lang(_MEMBER_RS, _DECL_RS, True),
+    ".move": _Lang(_MEMBER_MOVE, _DECL_MOVE, False),
+    ".sw": _Lang(_MEMBER_RS, _DECL_RS, False),
+    ".ak": _Lang(_MEMBER_RS, _DECL_RS, False),
+}
+
+
+def _blank_noncode(src: str, squote_string: bool = True) -> str:
     """Return *src* with string-literal and comment content replaced by spaces
-    (same length, newlines preserved), so brace/keyword scanning sees only code."""
+    (same length, newlines preserved), so brace/keyword scanning sees only code.
+
+    When *squote_string* is false, ``'`` is left untouched (Rust lifetimes /
+    char literals are not strings)."""
     out = list(src)
     i, n = 0, len(src)
     while i < n:
@@ -54,7 +93,7 @@ def _blank_noncode(src: str) -> str:
             i = j
             continue
         c = src[i]
-        if c in ('"', "'"):
+        if c == '"' or (c == "'" and squote_string):
             out[i] = " "
             i += 1
             while i < n:
@@ -91,16 +130,16 @@ def _match_brace(code: str, open_idx: int) -> int:
     return len(code)
 
 
-def skeletonize_solidity(src: str) -> str:
-    """Return *src* with every function/modifier body elided to ``{ /* N lines */ }``."""
-    code = _blank_noncode(src)
+def _skeletonize(src: str, lang: _Lang) -> str:
+    """Return *src* with every member body elided to ``{ /* N lines */ }``."""
+    code = _blank_noncode(src, lang.squote_string)
     spans: list[tuple[int, int]] = []  # (body_open, body_close) in original coords
     pos = 0
-    for m in _MEMBER.finditer(code):
+    for m in lang.member.finditer(code):
         if m.start() < pos:
-            continue  # inside an already-elided body (e.g. a `function` type)
+            continue  # inside an already-elided body (e.g. a nested/`fn`-type)
         # From the keyword, the next top-level '{' opens the body; ';' means a
-        # bodyless declaration (interface / abstract / modifier stub) — keep it.
+        # bodyless declaration (interface / abstract / trait stub) — keep it.
         brace = code.find("{", m.end())
         semi = code.find(";", m.end())
         if brace == -1 or (semi != -1 and semi < brace):
@@ -125,6 +164,21 @@ def skeletonize_solidity(src: str) -> str:
     return re.sub(r"\n[ \t]*\n[ \t]*\n+", "\n\n", text)
 
 
+def skeletonize_solidity(src: str) -> str:
+    """Return *src* (Solidity) with every function/modifier body elided.
+
+    Kept as a named entry point; :func:`skeletonize` dispatches by language."""
+    return _skeletonize(src, _LANGS[".sol"])
+
+
+def skeletonize(src: str, suffix: str = ".sol") -> str:
+    """Skeletonize *src* for the language implied by file *suffix*.
+
+    Unknown suffixes pass through unchanged."""
+    lang = _LANGS.get(suffix.lower())
+    return src if lang is None else _skeletonize(src, lang)
+
+
 def _in_scope(path: Path, scope: dict | None) -> bool:
     parts = set(path.parts)
     if parts & _SKIP_DIRS:
@@ -133,37 +187,44 @@ def _in_scope(path: Path, scope: dict | None) -> bool:
     return not any(h in posix for h in _SKIP_HINTS)
 
 
-def _count_contracts(src: str) -> list[str]:
-    return re.findall(r"\b(?:abstract\s+contract|contract|interface|library)\s+(\w+)", src)
+def _declarations(src: str, lang: _Lang) -> list[str]:
+    return lang.decl.findall(src)
 
 
 def run_skeleton(repo: Path, scope: dict | None = None) -> dict:
-    """Build the signature-level skeleton for every in-scope ``.sol`` file."""
+    """Build the signature-level skeleton for every in-scope brace-language file."""
     repo = Path(repo).resolve()
     files: list[dict] = []
     blocks: list[str] = []
     orig_lines = skel_lines = 0
-    for sol in sorted(repo.rglob("*.sol")):
-        rel = sol.relative_to(repo)
+    candidates = sorted(
+        p for suffix in _LANGS for p in repo.rglob(f"*{suffix}")
+    )
+    for path in candidates:
+        rel = path.relative_to(repo)
         if not _in_scope(rel, scope):
             continue
+        lang = _LANGS.get(path.suffix.lower())
+        if lang is None:
+            continue
         try:
-            src = sol.read_text(encoding="utf-8", errors="replace")
+            src = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        skel = skeletonize_solidity(src)
+        skel = _skeletonize(src, lang)
         o_lines = src.count("\n") + 1
         s_lines = skel.count("\n") + 1
         orig_lines += o_lines
         skel_lines += s_lines
         files.append({
             "path": rel.as_posix(),
-            "contracts": _count_contracts(src),
-            "functions": len(_MEMBER.findall(_blank_noncode(src))),
+            "contracts": _declarations(src, lang),
+            "functions": len(lang.member.findall(_blank_noncode(src, lang.squote_string))),
             "originalLines": o_lines,
             "skeletonLines": s_lines,
         })
-        blocks.append(f"// ── {rel.as_posix()} " + "─" * max(0, 60 - len(rel.as_posix())) + "\n" + skel.strip() + "\n")
+        header = f"// ── {rel.as_posix()} "
+        blocks.append(header + "─" * max(0, 60 - len(rel.as_posix())) + "\n" + skel.strip() + "\n")
 
     reduction = round(100 * (1 - skel_lines / orig_lines), 1) if orig_lines else 0.0
     return {

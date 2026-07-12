@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from audit_core.phases.p1_fingerprinting.skeleton import (
     run_skeleton,
+    skeletonize,
     skeletonize_solidity,
 )
 from audit_core.render import render
@@ -76,6 +77,66 @@ class TestSkeletonize:
         assert skeletonize_solidity(plain) == plain
 
 
+_RUST = '''use anchor_lang::prelude::*;
+
+declare_id!("Fg6PaFpoGXkYsidMpWTK6W2BeZ7FEfcYkg476zPFsLnS");
+
+/// The vault program.
+#[program]
+pub mod vault {
+    /// Deposit into the vault.
+    pub fn deposit(ctx: Context<Deposit>, amount: u64) -> Result<()> {
+        let v = &mut ctx.accounts.vault;
+        require!(amount > 0, ErrorCode::Zero);
+        v.total += amount;
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct Deposit<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    pub signer: Signer<'info>,
+}
+'''
+
+_MOVE = '''module 0x1::coin {
+    struct Coin has key { value: u64 }
+    public fun value(c: &Coin): u64 { c.value }
+    public entry fun mint(account: &signer, amount: u64) {
+        let c = Coin { value: amount };
+        move_to(account, c);
+    }
+}
+'''
+
+
+class TestSkeletonizeOtherLangs:
+    def test_rust_elides_fn_bodies_keeps_lifetimes(self):
+        out = skeletonize(_RUST, ".rs")
+        # body gone, signature + doc comment kept
+        assert "pub fn deposit(ctx: Context<Deposit>, amount: u64) -> Result<()> {" in out
+        assert "/// Deposit into the vault." in out
+        assert "v.total += amount;" not in out
+        assert "/* 4 lines */" in out
+        # lifetimes must NOT be swallowed as strings, struct fields preserved
+        assert "pub struct Deposit<'info> {" in out
+        assert "pub vault: Account<'info, Vault>," in out
+        # the `mod` block brace is kept (not a member), fields inside survive
+        assert "pub mod vault {" in out
+
+    def test_move_elides_fun_keeps_struct(self):
+        out = skeletonize(_MOVE, ".move")
+        assert "struct Coin has key { value: u64 }" in out    # struct body kept
+        assert "public fun value(c: &Coin): u64 { /* … */ }" in out
+        assert "public entry fun mint(account: &signer, amount: u64) {" in out
+        assert "move_to(account, c);" not in out              # body elided
+
+    def test_unknown_suffix_passthrough(self):
+        assert skeletonize("anything { with } braces", ".txt") == "anything { with } braces"
+
+
 class TestRunSkeleton:
     def _repo(self, tmp_path):
         (tmp_path / "src").mkdir()
@@ -97,6 +158,19 @@ class TestRunSkeleton:
         f = data["files"][0]
         assert "Vault" in f["contracts"] and "IThing" in f["contracts"]
         assert f["skeletonLines"] <= f["originalLines"]
+
+    def test_picks_up_pack_languages(self, tmp_path):
+        (tmp_path / "programs").mkdir()
+        (tmp_path / "programs" / "lib.rs").write_text(_RUST)
+        (tmp_path / "V.sol").write_text(_SRC)
+        # `target/` is build output and must be excluded like lib/out.
+        (tmp_path / "target").mkdir()
+        (tmp_path / "target" / "gen.rs").write_text("fn g() { let x = 1; }")
+        data = run_skeleton(tmp_path)
+        paths = {f["path"] for f in data["files"]}
+        assert paths == {"programs/lib.rs", "V.sol"}
+        assert "pub fn deposit(" in data["skeleton"]
+        assert "/* 4 lines */" in data["skeleton"]
 
     def test_render_produces_solidity_view(self, tmp_path):
         data = run_skeleton(self._repo(tmp_path))
