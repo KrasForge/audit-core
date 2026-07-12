@@ -70,6 +70,7 @@ _PASSES: tuple[tuple[str, str, str], ...] = (
     ("token-standard-scan", "token_standard_scan", "scan_findings"),
     ("checkpoint-scan", "checkpoint_scan", "scan_findings"),
     ("transient-scan", "transient_scan", "scan_findings"),
+    ("safe-module-scan", "safe_module_scan", "scan_findings"),
 )
 
 
