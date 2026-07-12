@@ -13,6 +13,7 @@ from audit_core.models import (
     MevExtractionReport,
     RadCadSimulationReport,
     TokenEmissionReport,
+    TokenSinkSourceReport,
 )
 from audit_core.phases.p6_exploit_development.economic_modeling import (
     _economic_severity,
@@ -801,6 +802,7 @@ def test_orchestrator_all_submodules():
     assert isinstance(report.tokenEmission, TokenEmissionReport)
     assert isinstance(report.ercProperties, ErcPropertiesReport)
     assert isinstance(report.radCadSimulation, RadCadSimulationReport)
+    assert isinstance(report.tokenSinkSource, TokenSinkSourceReport)
 
 
 def test_orchestrator_to_dict():
@@ -821,6 +823,7 @@ def test_orchestrator_to_dict():
         "tokenEmission",
         "ercProperties",
         "radCadSimulation",
+        "tokenSinkSource",
     ):
         assert key in d
 
@@ -839,6 +842,9 @@ def test_orchestrator_with_output_dir(tmp_path):
     assert (tmp_path / "radcad_simulation" / "radcad_simulation.py").exists()
     # ERC harnesses should be written
     assert (tmp_path / "erc_property_harnesses").exists()
+    # 6D.8 token sink/source sweep scripts should be written
+    assert (tmp_path / "token_sink_source" / "cadcad_sink_source.py").exists()
+    assert (tmp_path / "token_sink_source" / "tokenspice_sink_source.py").exists()
 
 
 def test_orchestrator_empty_inputs():

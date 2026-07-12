@@ -80,9 +80,16 @@ adversarial-plausible values and are tunable via `--params` / upstream artefacts
 like every other payoff signal. The rows stay ✅ in the taxonomy — this raises the
 fidelity of the candidate handed to the 4.5 lane, it does not change coverage.
 
-*Optional future enrichment (not implemented):* gated cadCAD / TokenSPICE backend
-adapters would slot behind the same availability-gated interface as the 6D.7
-radCAD sweep for higher-resolution token sink/source sweeps.
+**Higher-resolution sweep (6D.8, implemented):** the deterministic 22.11 runway
+is a single-point estimate; the **6D.8 token sink/source sweep**
+(`p6_exploit_development/token_sink_source.py`) is its higher-resolution
+complement. It scaffolds a runnable sink/source model for two agent-based
+token-economics engines — **cadCAD** and **TokenSPICE** — and sweeps the
+emission / reward / fee / inflow-decay grid to find the insolvency cliff
+(minimum reward-pool runway across scenarios). It follows the exact 6D.7 radCAD
+posture: a script per backend is always scaffolded; a backend is only *executed*
+(and its summary ingested) when it is importable; absent → scaffold-only, never a
+fabricated result. Output rides in `economic-modeling.json` as `tokenSinkSource`.
 
 ## Equilibrium solver (22.1 / 22.9)
 

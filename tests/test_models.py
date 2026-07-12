@@ -26,8 +26,8 @@ def test_mixin_is_not_a_dataclass() -> None:
 
 def test_every_artefact_to_dict_matches_asdict() -> None:
     subclasses = _artefact_dataclasses()
-    # Locks the count collapsed in #1684.
-    assert len(subclasses) == 96
+    # Locks the count collapsed in #1684 (+1: TokenSinkSourceReport, #6D.8).
+    assert len(subclasses) == 97
     for cls in subclasses:
         inst = cls()
         assert inst.to_dict() == dataclasses.asdict(inst)

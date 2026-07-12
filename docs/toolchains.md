@@ -14,6 +14,8 @@ run.
 |---|---|---|---|
 | **nashpy** | `pip` (`[sim]` extra) | Phase-5D equilibrium solver — mixed-strategy enrichment (22.1/22.9) | pure-Python IESDS + pure-strategy Nash verdict (authoritative either way) |
 | **radcad** | `pip` (`[sim]` extra) | Phase-6D.7 economic parameter-sweep **runner** | sweep is scaffolded but not executed |
+| **cadCAD** | `pip` (`[sim]` extra) | Phase-6D.8 token sink/source sweep **runner** | sweep is scaffolded but not executed |
+| **tokenspice** | `pip` / git clone | Phase-6D.8 token sink/source sweep **runner** (agent-based) | sweep is scaffolded but not executed |
 | **snarkjs** | `npm -g` | Phase-1 `zk-provenance` ceremony verification | ceremony step skipped |
 | **circom** | `cargo` (build from source) | Phase-1 `zk-provenance` VK **reproduction** (needs **circom + snarkjs** together) | `vkMatch = "unknown"`, `degraded = true` |
 | **foundry** (`forge`/`anvil`) | `foundryup` | Phase-5D posture-B **fork-validation** of surfaced incentive strategies | `forkValidation = "unknown"`, `degraded = true` |
