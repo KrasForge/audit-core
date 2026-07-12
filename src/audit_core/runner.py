@@ -24,6 +24,12 @@ def run(
     than propagating ``TimeoutExpired`` — so one hanging tool degrades gracefully
     (callers see a non-zero run and can fall back) instead of aborting the whole
     phase. (#1060)
+
+    A missing or non-executable binary is treated the same way: ``FileNotFoundError``
+    (binary not on PATH) and other ``OSError`` (e.g. present but not executable)
+    are caught and returned as a return-code-127 ``CompletedProcess`` — the
+    conventional "command not found" code — so a stale/incorrect ``which`` guard
+    can never abort the phase. (#1060)
     """
     merged_env = {**os.environ, **(env or {})}
     try:
@@ -46,6 +52,11 @@ def run(
         return subprocess.CompletedProcess(
             cmd, returncode=124, stdout=_text(exc.stdout),
             stderr=(stderr + "\n" + note) if stderr else note,
+        )
+    except OSError as exc:
+        note = f"[runner] `{cmd[0] if cmd else ''}` could not be executed: {exc}"
+        return subprocess.CompletedProcess(
+            cmd, returncode=127, stdout="", stderr=note,
         )
 
 

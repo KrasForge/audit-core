@@ -50,6 +50,29 @@ def test_timeout_handles_bytes_and_none_output(tmp_path: Path):
     assert "timed out" in result.stderr
 
 
+def test_missing_binary_returns_127_not_raises(tmp_path: Path):
+    # #1060: a binary that is not on PATH (or a stale/incorrect `which` guard)
+    # must degrade like a timeout — run() catches FileNotFoundError and returns
+    # a return-code-127 CompletedProcess instead of aborting the phase.
+    result = run(["definitely-not-a-real-binary-xyz", "--version"], cwd=tmp_path)
+    assert isinstance(result, subprocess.CompletedProcess)
+    assert result.returncode == 127
+    assert result.stdout == ""
+    assert "could not be executed" in result.stderr
+
+
+def test_oserror_returns_127(tmp_path: Path):
+    # A non-executable file (PermissionError is an OSError) degrades the same way.
+    def _raise(*args, **kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    with patch("audit_core.runner.subprocess.run", side_effect=_raise):
+        result = run(["tool"], cwd=tmp_path)
+
+    assert result.returncode == 127
+    assert "could not be executed" in result.stderr
+
+
 # ── which() PATH lookup (#1672) ──────────────────────────────────────────────
 
 def test_which_finds_present_binary():
