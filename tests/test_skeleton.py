@@ -137,6 +137,90 @@ class TestSkeletonizeOtherLangs:
         assert skeletonize("anything { with } braces", ".txt") == "anything { with } braces"
 
 
+_FUNC = '''#pragma version >=0.4.0;
+
+;; storage layout: seqno
+global int ctx_seqno;
+
+int muldiv(int a, int b, int c) inline {
+    return a * b / c;
+}
+
+{- a block comment with a stray } brace and { another -}
+() recv_internal(int balance, int msg_value, cell in_msg, slice in_body) impure {
+    int op = in_body~load_uint(32);
+    if (op == 1) {
+        ctx_seqno += 1;
+    }
+    return ();
+}
+
+int get_seqno() method_id {
+    return ctx_seqno;
+}
+
+int builtin() asm "ADD";
+'''
+
+_TACT = '''import "@stdlib/deploy";
+
+message Deposit { amount: Int as coins; }
+
+contract Vault with Deployable {
+    owner: Address;
+    total: Int as coins = 0;
+
+    init(owner: Address) {
+        self.owner = owner;
+    }
+
+    receive(msg: Deposit) {
+        self.total = self.total + msg.amount;
+    }
+
+    get fun balance(): Int {
+        return self.total;
+    }
+}
+'''
+
+
+class TestSkeletonizeTon:
+    def test_func_elides_top_level_bodies(self):
+        out = skeletonize(_FUNC, ".fc")
+        # every top-level {…} body elided, signatures + pragma + globals kept
+        assert "int muldiv(int a, int b, int c) inline { /* 1 lines */ }" in out
+        assert "#pragma version >=0.4.0;" in out
+        assert "global int ctx_seqno;" in out
+        assert "return a * b / c;" not in out
+        # nested `if {}` inside recv_internal collapses into the one body block
+        assert "recv_internal" in out and "ctx_seqno += 1;" not in out
+        assert "/* 5 lines */" in out
+        # bodyless `asm` function (ends in `;`) kept whole
+        assert 'int builtin() asm "ADD";' in out
+
+    def test_func_block_comment_braces_dont_break_matching(self):
+        # The `{- ... } ... { ... -}` comment sits *between* two functions; if its
+        # stray braces leaked into matching, get_seqno below it would be mangled.
+        out = skeletonize(_FUNC, ".fc")
+        assert "{- a block comment with a stray } brace and { another -}" in out
+        assert "int get_seqno() method_id { /* 1 lines */ }" in out
+        assert ".func file" not in out  # sanity: no accidental corruption
+
+    def test_func_and_fc_share_language(self):
+        assert skeletonize(_FUNC, ".func") == skeletonize(_FUNC, ".fc")
+
+    def test_tact_elides_members_keeps_contract_and_message(self):
+        out = skeletonize(_TACT, ".tact")
+        assert "message Deposit { amount: Int as coins; }" in out   # kept whole
+        assert "contract Vault with Deployable {" in out
+        assert "owner: Address;" in out                             # field kept
+        assert "init(owner: Address) { /* 1 lines */ }" in out
+        assert "receive(msg: Deposit) { /* 1 lines */ }" in out
+        assert "get fun balance(): Int { /* 1 lines */ }" in out
+        assert "self.total = self.total + msg.amount;" not in out
+
+
 class TestRunSkeleton:
     def _repo(self, tmp_path):
         (tmp_path / "src").mkdir()
@@ -163,14 +247,19 @@ class TestRunSkeleton:
         (tmp_path / "programs").mkdir()
         (tmp_path / "programs" / "lib.rs").write_text(_RUST)
         (tmp_path / "V.sol").write_text(_SRC)
+        (tmp_path / "wallet.fc").write_text(_FUNC)
+        (tmp_path / "Vault.tact").write_text(_TACT)
         # `target/` is build output and must be excluded like lib/out.
         (tmp_path / "target").mkdir()
         (tmp_path / "target" / "gen.rs").write_text("fn g() { let x = 1; }")
         data = run_skeleton(tmp_path)
         paths = {f["path"] for f in data["files"]}
-        assert paths == {"programs/lib.rs", "V.sol"}
+        assert paths == {"programs/lib.rs", "V.sol", "wallet.fc", "Vault.tact"}
         assert "pub fn deposit(" in data["skeleton"]
         assert "/* 4 lines */" in data["skeleton"]
+        # FunC file contributes elided bodies and a non-zero function count
+        fc = next(f for f in data["files"] if f["path"] == "wallet.fc")
+        assert fc["functions"] >= 3
 
     def test_render_produces_solidity_view(self, tmp_path):
         data = run_skeleton(self._repo(tmp_path))

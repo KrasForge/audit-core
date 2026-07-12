@@ -12,12 +12,20 @@ actually reviewing.
 The skeletonizer is a light brace-matcher (no compiler): it blanks
 string/comment content to locate the real braces, then elides each member body
 in the original text so doc comments and declarations are preserved verbatim.
-It is language-aware only in the small ways that matter for brace-matching —
-which keyword introduces a body-bearing member, and whether ``'`` opens a string
-(Solidity, Cairo short strings) or a lifetime/char (Rust-family), where getting
-it wrong would corrupt the scan. Solidity plus the brace-based ecosystem packs
-(Rust: Solana/CosmWasm/ink!/Soroban/Stylus, Cairo, Move, Sway, Aiken) are
-handled; other sources are passed through unchanged.
+It is language-aware only in the small ways that matter for brace-matching:
+
+* which keyword introduces a body-bearing member (``function`` / ``fn`` /
+  ``fun`` / Tact's ``fun``/``init``/``receive``/``bounced``) — or, for **FunC**,
+  which has no member keyword and no module wrapper, every top-level ``{…}``
+  block *is* a function body;
+* whether ``'`` opens a string (Solidity, Cairo short strings) or a
+  lifetime/char (Rust-family), where getting it wrong would corrupt the scan;
+* the comment style — C-style ``//`` / ``/* */`` for most, or FunC's ``;;`` /
+  nested ``{- -}`` (whose braces would otherwise wreck brace matching).
+
+Solidity plus the brace-based ecosystem packs — Rust
+(Solana/CosmWasm/ink!/Soroban/Stylus), Cairo, Move, Sway, Aiken, and TON
+(FunC + Tact) — are handled; other sources are passed through unchanged.
 """
 
 from __future__ import annotations
@@ -33,24 +41,29 @@ _SKIP_DIRS = {
 _SKIP_HINTS = ("/test/", "/tests/", "/script/", "/scripts/", "/mock/", "/mocks/")
 
 # Member keywords that introduce a brace-delimited body we want to elide.
+# ``member=None`` (FunC) means "no keyword — every top-level brace block is one".
 _MEMBER_SOL = re.compile(r"\b(function|constructor|modifier|fallback|receive)\b")
 _MEMBER_RS = re.compile(r"\bfn\b")
 _MEMBER_MOVE = re.compile(r"\bfun\b")
+_MEMBER_TACT = re.compile(r"\b(fun|init|receive|bounced)\b")
 
 # Top-level declaration names we surface in the per-file summary.
 _DECL_SOL = re.compile(r"\b(?:abstract\s+contract|contract|interface|library)\s+(\w+)")
 _DECL_RS = re.compile(r"\b(?:struct|enum|trait|mod)\s+(\w+)")
 _DECL_MOVE = re.compile(r"\bmodule\s+(?:\w+::)?(\w+)")
+_DECL_TACT = re.compile(r"\b(?:contract|trait|struct|message)\s+(\w+)")
+_DECL_NONE = re.compile(r"(?!x)x")  # matches nothing (FunC has no type decls)
 
 
 class _Lang:
-    __slots__ = ("member", "decl", "squote_string")
+    __slots__ = ("member", "decl", "squote_string", "comment_style")
 
-    def __init__(self, member: re.Pattern[str], decl: re.Pattern[str],
-                 squote_string: bool) -> None:
-        self.member = member          # what introduces an elidable body
+    def __init__(self, member: re.Pattern[str] | None, decl: re.Pattern[str],
+                 squote_string: bool, comment_style: str = "c") -> None:
+        self.member = member          # what introduces an elidable body (None → all top-level)
         self.decl = decl              # what names a top-level declaration
         self.squote_string = squote_string  # is ``'`` a string delimiter here?
+        self.comment_style = comment_style   # "c" (// /* */) or "func" (;; {- -})
 
 
 # ``'`` is a string delimiter in Solidity and Cairo (short strings); in the
@@ -63,35 +76,71 @@ _LANGS: dict[str, _Lang] = {
     ".move": _Lang(_MEMBER_MOVE, _DECL_MOVE, False),
     ".sw": _Lang(_MEMBER_RS, _DECL_RS, False),
     ".ak": _Lang(_MEMBER_RS, _DECL_RS, False),
+    ".tact": _Lang(_MEMBER_TACT, _DECL_TACT, False),
+    # FunC: no member keyword, no module wrapper — every top-level {…} is a
+    # function body; comments are ``;;`` / nested ``{- -}``.
+    ".fc": _Lang(None, _DECL_NONE, False, "func"),
+    ".func": _Lang(None, _DECL_NONE, False, "func"),
 }
 
 
-def _blank_noncode(src: str, squote_string: bool = True) -> str:
+def _blank_run(out: list[str], lo: int, hi: int) -> None:
+    """Blank ``out[lo:hi]`` to spaces, preserving newlines."""
+    for k in range(lo, hi):
+        if out[k] != "\n":
+            out[k] = " "
+
+
+def _blank_noncode(src: str, squote_string: bool = True,
+                   comment_style: str = "c") -> str:
     """Return *src* with string-literal and comment content replaced by spaces
     (same length, newlines preserved), so brace/keyword scanning sees only code.
 
     When *squote_string* is false, ``'`` is left untouched (Rust lifetimes /
-    char literals are not strings)."""
+    char literals are not strings). *comment_style* is ``"c"`` (``//`` and
+    ``/* */``) or ``"func"`` (FunC's ``;;`` and nested ``{- -}``)."""
     out = list(src)
     i, n = 0, len(src)
     while i < n:
         two = src[i:i + 2]
-        if two == "//":
-            j = src.find("\n", i)
-            j = n if j < 0 else j
-            for k in range(i, j):
-                if out[k] != "\n":
-                    out[k] = " "
-            i = j
-            continue
-        if two == "/*":
-            j = src.find("*/", i + 2)
-            j = n if j < 0 else j + 2
-            for k in range(i, j):
-                if out[k] != "\n":
-                    out[k] = " "
-            i = j
-            continue
+        if comment_style == "func":
+            if two == ";;":
+                j = src.find("\n", i)
+                j = n if j < 0 else j
+                _blank_run(out, i, j)
+                i = j
+                continue
+            if two == "{-":
+                # FunC block comments nest; blank the whole run incl. the braces.
+                depth, j = 0, i
+                while j < n:
+                    t = src[j:j + 2]
+                    if t == "{-":
+                        depth += 1
+                        j += 2
+                    elif t == "-}":
+                        depth -= 1
+                        j += 2
+                        if depth == 0:
+                            break
+                    else:
+                        j += 1
+                _blank_run(out, i, min(j, n))
+                i = j
+                continue
+        else:
+            if two == "//":
+                j = src.find("\n", i)
+                j = n if j < 0 else j
+                _blank_run(out, i, j)
+                i = j
+                continue
+            if two == "/*":
+                j = src.find("*/", i + 2)
+                j = n if j < 0 else j + 2
+                _blank_run(out, i, j)
+                i = j
+                continue
         c = src[i]
         if c == '"' or (c == "'" and squote_string):
             out[i] = " "
@@ -132,21 +181,33 @@ def _match_brace(code: str, open_idx: int) -> int:
 
 def _skeletonize(src: str, lang: _Lang) -> str:
     """Return *src* with every member body elided to ``{ /* N lines */ }``."""
-    code = _blank_noncode(src, lang.squote_string)
+    code = _blank_noncode(src, lang.squote_string, lang.comment_style)
     spans: list[tuple[int, int]] = []  # (body_open, body_close) in original coords
-    pos = 0
-    for m in lang.member.finditer(code):
-        if m.start() < pos:
-            continue  # inside an already-elided body (e.g. a nested/`fn`-type)
-        # From the keyword, the next top-level '{' opens the body; ';' means a
-        # bodyless declaration (interface / abstract / trait stub) — keep it.
-        brace = code.find("{", m.end())
-        semi = code.find(";", m.end())
-        if brace == -1 or (semi != -1 and semi < brace):
-            continue
-        close = _match_brace(code, brace)
-        spans.append((brace, close))
-        pos = close
+    if lang.member is None:
+        # FunC: no member keyword and no wrapper — every top-level (depth-0)
+        # brace block is a function body. Match each and skip past it.
+        i, n = 0, len(code)
+        while i < n:
+            if code[i] == "{":
+                close = _match_brace(code, i)
+                spans.append((i, close))
+                i = close
+                continue
+            i += 1
+    else:
+        pos = 0
+        for m in lang.member.finditer(code):
+            if m.start() < pos:
+                continue  # inside an already-elided body (e.g. a nested/`fn`-type)
+            # From the keyword, the next top-level '{' opens the body; ';' means a
+            # bodyless declaration (interface / abstract / trait stub) — keep it.
+            brace = code.find("{", m.end())
+            semi = code.find(";", m.end())
+            if brace == -1 or (semi != -1 and semi < brace):
+                continue
+            close = _match_brace(code, brace)
+            spans.append((brace, close))
+            pos = close
 
     if not spans:
         return src
@@ -216,10 +277,15 @@ def run_skeleton(repo: Path, scope: dict | None = None) -> dict:
         s_lines = skel.count("\n") + 1
         orig_lines += o_lines
         skel_lines += s_lines
+        if lang.member is None:
+            n_funcs = skel.count("{ /*")  # FunC: count of elided top-level bodies
+        else:
+            blanked = _blank_noncode(src, lang.squote_string, lang.comment_style)
+            n_funcs = len(lang.member.findall(blanked))
         files.append({
             "path": rel.as_posix(),
             "contracts": _declarations(src, lang),
-            "functions": len(lang.member.findall(_blank_noncode(src, lang.squote_string))),
+            "functions": n_funcs,
             "originalLines": o_lines,
             "skeletonLines": s_lines,
         })

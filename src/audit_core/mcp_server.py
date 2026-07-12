@@ -458,7 +458,8 @@ async def skeleton(
     ``skeleton.md`` — **instead of** the raw contracts to grasp the whole
     codebase's interface and control surface at a fraction of the tokens; pull the
     full body of a specific function from source only when you review it. Covers
-    Solidity plus the brace-based packs (Rust, Cairo, Move, Sway, Aiken)."""
+    Solidity plus the brace-based packs (Rust, Cairo, Move, Sway, Aiken, TON
+    FunC + Tact)."""
     from audit_core.phases.p1_fingerprinting.skeleton import run_skeleton
 
     r, o = _resolve(repo, output_dir)
