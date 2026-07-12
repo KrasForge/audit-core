@@ -3670,6 +3670,44 @@ async def economic_modeling(
 
 
 @mcp.tool()
+async def profitability_ledger(
+    repo: str,
+    output_dir: str | None = None,
+    safety_factor: float = 1.0,
+    rpc: str | None = None,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 6.3 — Profitability ledger: attack-cost vs attack-profit per trust assumption.
+
+    Converts economic gaps that are undecidable *as prose* into checkable
+    inequalities. For each declared trust assumption / attack a pluggable
+    estimator computes ``(attack_cost, attack_profit, margin)`` from upstream
+    artefacts (value-flow, fingerprint, scope config) and, when available,
+    on-chain values via ``cast`` (offline → parametric defaults at lower
+    confidence). A row is flagged when ``attack_profit >= attack_cost *
+    safety_factor``.
+
+    Writes profitability-ledger.json. Reads value-flow.json, fingerprint.json,
+    and scope.json (for an optional ``economics`` params block).
+    """
+    from audit_core.phases.p6_exploit_development.profitability_ledger import (
+        run_profitability_ledger,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p6 = o / "p6_exploit_development"
+    vf = _upstream(o, "p1_fingerprinting", "value-flow.json")
+    fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    config = _upstream(o, "p0_scoping", "scope.json")
+    result = run_profitability_ledger(
+        vf or None, fp or None, config or None,
+        repo=r, safety_factor=safety_factor, rpc=rpc, skip_tools=skip_tools,
+    )
+    return await _write_and_return(p6 / "profitability-ledger.json", result, ctx)
+
+
+@mcp.tool()
 async def exploit_chains(
     repo: str,
     output_dir: str | None = None,
@@ -4296,6 +4334,7 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "exploit-validation.json": ("p6_exploit_development", "Exploit validation: checklists, incentives"),
     "validated-findings.json": ("p6_exploit_development", "Validated findings: proven/discarded with PoCs and economics"),
     "economic-modeling.json": ("p6_exploit_development", "Economic modeling: profitability, cascade, governance cost, MEV, emission, ERC properties, radCAD"),
+    "profitability-ledger.json": ("p6_exploit_development", "Profitability ledger: attack-cost vs attack-profit margin per trust assumption"),
     "severity-prep.json": ("p7_severity_triage", "Severity prep: impact, confidence, rubrics"),
     "severity-calibration.json": ("p7_severity_triage", "Severity calibration: chains, conditions"),
     "triaged-findings.json": ("p7_severity_triage", "Triaged findings: final severity, impact, economics"),

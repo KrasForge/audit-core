@@ -3116,6 +3116,62 @@ class ExploitChains:
         return asdict(self)
 
 
+# ── Phase 6.3 — Profitability Ledger (incentive-to-exploit) ──────────────
+#
+# A large fraction of class-22 (and 4.16) economic gaps are undecidable only
+# *as prose*: once the relevant parameters are extracted each reduces to the
+# inequality ``attack_profit > attack_cost``. A LedgerEntry records one such
+# row for a declared trust assumption / attack, turning "not statically
+# decidable" into a checkable margin. This is quantitative evidence (a margin),
+# not a boolean detector. (#1618)
+
+
+@dataclass
+class LedgerEntry:
+    """One profitability-ledger row: attack cost vs attack profit for a
+    declared trust assumption / attack.
+
+    ``margin`` is ``attackProfit - attackCost`` (positive means the attack pays
+    for itself). ``flagged`` is set by the engine when
+    ``attackProfit >= attackCost * safetyFactor``. ``inputs`` records the raw
+    parameters (and their source: artefact / on-chain / default) that fed the
+    estimate, so a row is auditable and reproducible. ``confidence`` is a
+    coarse ``low | medium | high`` reflecting how grounded those inputs are.
+    """
+
+    assumption: str = ""
+    attackCost: float = 0.0
+    attackProfit: float = 0.0
+    margin: float = 0.0
+    inputs: dict = field(default_factory=dict)
+    confidence: str = "low"  # low | medium | high
+    flagged: bool = False
+
+
+@dataclass
+class ProfitabilityLedger:
+    """Container artefact folding every estimator's :class:`LedgerEntry` rows.
+
+    ``safetyFactor`` is the (configurable) multiple of attack cost that profit
+    must clear to be flagged. ``unit`` names the value unit every cost/profit is
+    denominated in (default USD). ``estimatorsRun`` lists the estimator names
+    that contributed, and ``coverageLimitations`` records why an estimator
+    produced nothing / degraded (e.g. ``cast`` absent offline) so an empty row
+    set reads as "unknown", not "safe".
+    """
+
+    entries: list[LedgerEntry] = field(default_factory=list)
+    safetyFactor: float = 1.0
+    unit: str = "USD"
+    flaggedCount: int = 0
+    estimatorsRun: list[str] = field(default_factory=list)
+    coverageLimitations: list[str] = field(default_factory=list)
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
 # ── Phase 7A — Automated Severity Prep ───────────────────────────────────
 
 

@@ -50,6 +50,7 @@ class TestRegistry:
             "incentive-simulation.json",
             "exploit-prep.json", "exploit-validation.json", "validated-findings.json",
             "economic-modeling.json", "exploit-chains.json",
+            "profitability-ledger.json",
             "severity-prep.json", "severity-calibration.json", "triaged-findings.json",
             "report-prep.json", "report-validation.json", "report.json",
             "coverage.json",
