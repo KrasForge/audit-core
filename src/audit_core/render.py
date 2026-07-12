@@ -3325,6 +3325,29 @@ def _render_report_writeups_applied(d: dict) -> str:
     return _render_applied(d, "Report Writeups Applied (8C — MCP apply)")
 
 
+def _render_monitoring_finalization_tasks(d: dict) -> str:
+    return _render_proposal_tasks(
+        d, "Monitoring-Finalisation Tasks (10C — MCP prepare)",
+        ["Task", "Section", "Fields"], ["id", "section", "targetFields"])
+
+
+def _render_monitoring_finalization_applied(d: dict) -> str:
+    applied = d.get("applied", []) or []
+    skipped = d.get("skipped", []) or []
+    parts: list[str] = [_h1("Monitoring Finalisation Applied (10C — MCP apply)")]
+    parts.append(f"**Applied:** {d.get('appliedCount', len(applied))}  |  "
+                 f"**Skipped:** {len(skipped)}")
+    rows = [[str(a.get("id", "")), ", ".join(a.get("setKeys", []))] for a in applied]
+    parts.append(_table(["Task", "Set Fields"], rows))
+    if skipped:
+        parts.append(_h2("Skipped"))
+        parts.append(_list_items([
+            f"{s.get('id', '')}: {s.get('reason', '')}" for s in skipped
+        ]))
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
 def _render_rootcause_verdict_tasks(d: dict) -> str:
     return _render_proposal_tasks(
         d, "Fix-Review Tasks (9 — MCP prepare)",
@@ -3563,6 +3586,8 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "report-writeups-applied.json": _render_report_writeups_applied,
     "rootcause-verdict-tasks.json": _render_rootcause_verdict_tasks,
     "rootcause-verdicts.json": _render_rootcause_verdicts,
+    "monitoring-finalization-tasks.json": _render_monitoring_finalization_tasks,
+    "monitoring-finalization-applied.json": _render_monitoring_finalization_applied,
     # Phase 7
     "severity-prep.json": _render_severity_prep,
     "severity-calibration.json": _render_severity_calibration,

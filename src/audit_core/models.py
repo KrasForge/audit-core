@@ -3481,6 +3481,49 @@ class RootCauseVerdictApplyResult:
         return asdict(self)
 
 
+# ── Phase 10C — Monitoring-finalisation proposals (MCP prepare/apply, posture B) ─
+
+
+@dataclass
+class MonitoringFinalizationTask:
+    """One monitoring-finalisation task: an empty human-owned section of
+    ``monitoring.json`` an agent proposes values for. ``section`` is one of
+    ``ownership`` | ``incident-response`` | ``bug-bounty`` | ``threshold``;
+    ``id`` is the section name, or ``threshold:<monitorId>`` for per-monitor
+    threshold calibration."""
+
+    id: str = ""
+    section: str = ""
+    targetFields: list[str] = field(default_factory=list)
+    context: dict = field(default_factory=dict)
+    instructions: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class MonitoringFinalizationTasks:
+    tasks: list[MonitoringFinalizationTask] = field(default_factory=list)
+    taskCount: int = 0
+    schemaHint: dict = field(default_factory=dict)
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class MonitoringFinalizationApplyResult:
+    applied: list = field(default_factory=list)
+    skipped: list = field(default_factory=list)
+    appliedCount: int = 0
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
 # ── Phase 7A — Automated Severity Prep ───────────────────────────────────
 
 

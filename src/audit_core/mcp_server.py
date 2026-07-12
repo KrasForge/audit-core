@@ -4620,6 +4620,66 @@ async def monitor_finalize(
 
 
 @mcp.tool()
+async def prepare_monitor_finalization(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 10C — prepare monitoring-finalisation tasks (MCP prepare step).
+
+    Emits one task per still-empty human-owned section of monitoring.json —
+    ownership, incident-response, bug-bounty — plus one ``threshold:<monitorId>``
+    task per monitor left on a placeholder threshold, each carrying the current
+    values and the signals an operator would weigh (report finding files to
+    exclude from bounty scope, available runbook scaffolds, the calibrated
+    default threshold). The framework does NOT call an LLM: **you (the connected
+    agent) propose the values** and call ``apply_monitor_finalization``. Writes
+    monitoring-finalization-tasks.json. Reads monitoring.json, report.json.
+    """
+    from audit_core.phases.p10_monitoring.monitoring_proposals import (
+        prepare_monitoring_finalization_tasks,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p10 = o / "p10_monitoring"
+    monitoring = _upstream(o, "p10_monitoring", "monitoring.json")
+    report = _upstream(o, "p8_reporting", "report.json")
+    result = prepare_monitoring_finalization_tasks(
+        monitoring, report=report, output_dir=p10,
+    )
+    return await _write_and_return(
+        p10 / "monitoring-finalization-tasks.json", result, ctx
+    )
+
+
+@mcp.tool()
+async def apply_monitor_finalization(
+    repo: str,
+    proposals: list,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 10C — apply your proposed monitoring-finalisation values (MCP apply step).
+
+    Writes proposed ownership / incident-response / bug-bounty / threshold values
+    onto monitoring.json, never overwriting a value the operator already set.
+    *proposals* is a list of ``{"id": "ownership"|"incident-response"|"bug-bounty"
+    |"threshold:<monitorId>", <field>: <value>, ...}``.
+    """
+    from audit_core.phases.p10_monitoring.monitoring_proposals import (
+        apply_monitoring_finalization,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p10 = o / "p10_monitoring"
+    monitoring = _upstream(o, "p10_monitoring", "monitoring.json")
+    result = apply_monitoring_finalization(monitoring, proposals, output_dir=p10)
+    return await _write_and_return(
+        p10 / "monitoring-finalization-applied.json", result["apply"], ctx
+    )
+
+
+@mcp.tool()
 async def scope_conflicts(
     repo: str,
     output_dir: str | None = None,
@@ -4761,6 +4821,8 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "remediation.json": ("p9_remediation", "Remediation: fixes, deployment, readiness, knowledge, statuses, sign-off"),
     "remediation-review.json": ("p9_remediation", "Remediation review: fix-diff classification, regression risk, incomplete fixes"),
     "monitoring.json": ("p10_monitoring", "Monitoring: alert monitors, incident response, continuous re-audit, bug bounty, scaffolds"),
+    "monitoring-finalization-tasks.json": ("p10_monitoring", "10C empty ownership/IR/bounty/threshold fields as tasks for a connected agent (MCP prepare step)"),
+    "monitoring-finalization-applied.json": ("p10_monitoring", "10C ownership/IR/bounty/threshold proposals applied to monitoring.json (MCP apply step, audit trail)"),
     "target-profile.json": ("p0_scoping", "Target profile: protocol type, objectives, competitive edge"),
     "scope-conflicts.json": ("p0_scoping", "Scope conflicts: out-of-scope references, dependency reconciliation, boundary suggestions"),
     "scope-signoff.json": ("p0_scoping", "Scope sign-off: agreed in-scope set, out-of-scope acknowledgements, assumptions"),

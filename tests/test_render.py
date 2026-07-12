@@ -63,6 +63,8 @@ class TestRegistry:
             "report-writeups-applied.json",
             "rootcause-verdict-tasks.json",
             "rootcause-verdicts.json",
+            "monitoring-finalization-tasks.json",
+            "monitoring-finalization-applied.json",
             "severity-prep.json", "severity-calibration.json", "triaged-findings.json",
             "report-prep.json", "report-validation.json", "report.json",
             "coverage.json",

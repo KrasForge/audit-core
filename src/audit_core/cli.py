@@ -5642,6 +5642,49 @@ def _cmd_monitor_finalize(args: argparse.Namespace) -> None:
     _emit(out_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
+def _cmd_monitor_finalize_prepare(args: argparse.Namespace) -> None:
+    from audit_core.phases.p10_monitoring.monitoring_proposals import (
+        prepare_monitoring_finalization_tasks,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p8_dir = output_dir / "p8_reporting"
+    p10_dir = output_dir / "p10_monitoring"
+    monitoring = _load_json(
+        args.monitoring, p10_dir / "monitoring.json", None, "monitoring.json",
+    )
+    report = _load_json(args.report, p8_dir / "report.json", None, "report.json")
+    result = prepare_monitoring_finalization_tasks(
+        monitoring or {}, report=report or {}, output_dir=p10_dir,
+    )
+    _emit(p10_dir / "monitoring-finalization-tasks.json", result,
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_monitor_finalize_apply(args: argparse.Namespace) -> None:
+    from audit_core.phases.p10_monitoring.monitoring_proposals import (
+        apply_monitoring_finalization,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p10_dir = output_dir / "p10_monitoring"
+    monitoring = _load_json(
+        args.monitoring, p10_dir / "monitoring.json", None, "monitoring.json",
+    )
+    proposals = _load_json(args.proposals, None, None, "monitoring proposals")
+    result = apply_monitoring_finalization(
+        monitoring or {}, proposals or [], output_dir=p10_dir,
+    )
+    _emit(p10_dir / "monitoring-finalization-applied.json", result["apply"],
+          markdown=getattr(args, "markdown", False))
+
+
 def _cmd_scope_conflicts(args: argparse.Namespace) -> None:
     from audit_core.phases.p0_scoping.semi_automated_scoping import (
         run_semi_automated_scoping,
@@ -8978,6 +9021,40 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_mfi.set_defaults(func=_cmd_monitor_finalize)
+
+    # ── 10C.D monitor-finalize proposals (MCP prepare/apply handshake) ─────
+    p_mfp = sub.add_parser(
+        "monitor-finalize-prepare", aliases=["mfp"],
+        help="Phase 10C — prepare monitoring-finalisation tasks (empty ownership/"
+             "IR/bounty/threshold fields) → monitoring-finalization-tasks.json (no LLM call)",
+    )
+    p_mfp.add_argument("repo", type=Path, help="Path to the target repository")
+    p_mfp.add_argument("--monitoring", type=Path, default=None)
+    p_mfp.add_argument("--report", type=Path, default=None)
+    p_mfp.add_argument("--markdown", action="store_true")
+    p_mfp.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_mfp.set_defaults(func=_cmd_monitor_finalize_prepare)
+
+    p_mfa = sub.add_parser(
+        "monitor-finalize-apply", aliases=["mfa"],
+        help="Phase 10C — apply proposed ownership/IR/bounty/threshold values into "
+             "monitoring.json (never clobbers an operator value)",
+    )
+    p_mfa.add_argument("repo", type=Path, help="Path to the target repository")
+    p_mfa.add_argument(
+        "--proposals", type=Path, required=True,
+        help="JSON file of monitoring proposals (list of {id, <field>, ...})",
+    )
+    p_mfa.add_argument("--monitoring", type=Path, default=None)
+    p_mfa.add_argument("--markdown", action="store_true")
+    p_mfa.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_mfa.set_defaults(func=_cmd_monitor_finalize_apply)
 
     # ── 9B remediation-review ────────────────────────────────────────────
     p_rr = sub.add_parser(
