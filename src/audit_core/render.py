@@ -2018,6 +2018,17 @@ def _render_incentive_sim(d: dict) -> str:
               str(s.get("profitDelta", "")),
               s.get("forkValidation", "") or "—"] for s in strategies],
         ))
+        modelled = [s for s in strategies if s.get("fidelityModel")]
+        if modelled:
+            parts.append(_h2("Deeper-fidelity models"))
+            for s in modelled:
+                fm = s.get("fidelityModel", {})
+                parts.append(_h3(
+                    f"{s.get('bugClass', '')} — {s.get('title', '')}"))
+                parts.append(_table(
+                    ["Field", "Value"],
+                    [[k, str(v)] for k, v in fm.items()],
+                ))
         harnessed = [s for s in strategies if s.get("harnessPath")]
         if harnessed:
             parts.append(_h2("Posture-C sim-harnesses"))

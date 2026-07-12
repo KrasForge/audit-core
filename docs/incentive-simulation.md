@@ -16,6 +16,42 @@ now wraps two further postures around each one.
   never runs against the real contracts. Input-sensitive — a well-backed /
   well-secured target correctly surfaces nothing.
 
+## Deeper-fidelity models (#1649)
+
+The four **dynamic** rows raise a surfaced candidate from an abstract
+best-response payoff to a concrete parameterized scenario, attached to the
+strategy as `fidelityModel`. Deterministic, offline, bounded-iteration, no new
+dependency; additive metadata that never changes whether a strategy surfaces
+(still driven by `profitDelta > 0`). Each answers the question the abstract
+payoff cannot — *how bad, and does it actually run away?*
+
+- **22.4 — withdrawal-queue solvency** (`first-mover-exit`). Processes N unit
+  claims against reserves `backingRatio × N` in exit order and reports the
+  first-mover overpayment, the last-out shortfall, the queue position at which it
+  turns insolvent, and the exit-order redemption vector.
+- **22.5 — reflexivity / death-spiral** (`reflexive-collateral`). Iterates the
+  liquidation/mint feedback from an initial `priceShock`, each round a factor
+  `reflexivity` of the previous drop. Reports `converges` vs `spirals`, the
+  terminal price (closed form `1 − shock/(1 − r)` when damped, the 0 floor when
+  not), and the bounded price path.
+- **22.10 — reward / fee gaming** (`reward-gaming`). Runs a wash-trade / JIT /
+  reward-splitting agent against an emissions-per-activity mechanism and reports
+  `extractedValue`, `realValueAdded`, their ratio, and the
+  `extractionDominatesValue` flag when extraction ≫ real value.
+- **22.11 — unsustainable tokenomics** (`tokenomics-solvency`). Solves the token
+  sink/source steady state (real revenue vs promised yield), then walks the
+  decaying new-cohort inflow (`inflowDecay`) that funds the shortfall to a
+  `runwayPeriods` count and the `lastCohortLoss` left holding it.
+
+The two new signals `priceShock` (22.5) and `inflowDecay` (22.11) default to
+adversarial-plausible values and are tunable via `--params` / upstream artefacts
+like every other payoff signal. The rows stay ✅ in the taxonomy — this raises the
+fidelity of the candidate handed to the 4.5 lane, it does not change coverage.
+
+*Optional future enrichment (not implemented):* gated cadCAD / TokenSPICE backend
+adapters would slot behind the same availability-gated interface as the 6D.7
+radCAD sweep for higher-resolution token sink/source sweeps.
+
 ## Equilibrium solver (22.1 / 22.9)
 
 `equilibrium.py` is a self-contained, deterministic, dependency-free normal-form

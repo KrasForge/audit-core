@@ -2779,6 +2779,13 @@ class IncentiveStrategy:
     assumption: str = ""             # break-even under which honest becomes dominant
     rationale: str = ""
     confidence: str = "candidate"    # surfaced for 4.5 confirmation, not proven
+    # Deeper-fidelity model (#1649): a concrete parameterized scenario for the
+    # dynamic class-22 rows (22.4 / 22.5 / 22.10 / 22.11), raising the candidate
+    # from an abstract best-response payoff to an explicit run — withdrawal-queue
+    # solvency, reflexivity price-path, reward-extraction ratio, tokenomics
+    # runway. Empty for rows without a fidelity model. Additive metadata; it does
+    # not change whether the strategy surfaces (still driven by profitDelta > 0).
+    fidelityModel: dict = field(default_factory=dict)
     # Posture C — path to the emitted Foundry harness encoding this strategy's
     # economic race (scaffold; runnable-shaped, target-specific wiring TODO-marked).
     harnessPath: str = ""
