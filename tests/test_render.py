@@ -35,6 +35,7 @@ class TestRegistry:
             "composability-assumptions.json", "token-compatibility.json",
             "read-only-reentrancy.json",
             "threat-model.json", "checklist.json", "invariants.json",
+            "adversary-hypotheses.json",
             "vm-semantic-diff.json", "message-lifecycle.json",
             "config-interactions.json", "oapp-integration-misuse.json",
             "cross-chain-code-scan.json", "assumption-liveness.json",

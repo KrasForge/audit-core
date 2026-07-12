@@ -41,6 +41,7 @@ _DEFAULT_MODELS: dict[str, str] = {
 # LLM_MODEL_<TASK_UPPER>, e.g. LLM_MODEL_POC_SCAFFOLDING=anthropic/claude-sonnet-4.5
 TASK_MODELS: dict[str, str] = {
     "threat_hypotheses": "deepseek/deepseek-r1-0528",
+    "adversary_hypotheses": "deepseek/deepseek-r1-0528",
     "invariant_extraction": "deepseek/deepseek-r1-0528",
     "triage_reasoning": "deepseek/deepseek-r1-0528",
     "poc_scaffolding": "anthropic/claude-sonnet-4",

@@ -12,6 +12,7 @@ import pytest
 from audit_core.init import PHASE_DIRS, _templates_root, init_output
 from audit_core.models import (
     Actors,
+    AdversaryHypotheses,
     AsyncCompositionReview,
     AttackSurface,
     BusinessLogicReview,
@@ -75,6 +76,7 @@ _TEMPLATE_MODEL_MAP: dict[tuple[str, str], type] = {
     ("p1_fingerprinting", "zk-provenance.json"): ZkProvenance,
     ("p2_threat_modeling", "threat-model.json"): ThreatModel,
     ("p2_threat_modeling", "invariants.json"): Invariants,
+    ("p2_threat_modeling", "adversary-hypotheses.json"): AdversaryHypotheses,
     ("p3_automated_triage", "static-analysis.json"): StaticAnalysis,
     ("p3_automated_triage", "triage.json"): Triage,
     ("p3_automated_triage", "visualizations.json"): Visualizations,
