@@ -22,6 +22,35 @@ flow.
   reverts on a bad message halts the ordered channel, so every later message is
   stuck and any in-flight funds are stranded.
 
+### Per-provider message authentication
+
+On top of the generic shapes, the pass carries a message-authentication check
+for each of the four dominant messaging stacks. Each fires only when the
+provider surface is present and the corresponding check is absent, so a
+correctly-gated integration stays quiet.
+
+- `layerzero-unverified-peer` (LayerZero v2): an `_lzReceive` / `lzReceive` that
+  receives the v2 `Origin` struct but never binds the peer — no
+  `_getPeerOrRevert`, `_assertPeer`, `peers[`, `onlyPeer`, or `origin.sender`
+  comparison. A v2 peer is the `(srcEid, sender)` tuple, so checking
+  `origin.srcEid` alone (which satisfies the generic remote check) still lets a
+  look-alike sender on the expected chain forge messages.
+- `ccip-unverified-source` (Chainlink CCIP): a `_ccipReceive` / `ccipReceive`
+  that acts on the message without an allowlist — no `allowlistedSourceChains` /
+  `allowlistedSenders`, no `sourceChainSelector` gate, and no `require` over the
+  selector or sender. Any chain or sender can then deliver a message.
+- `wormhole-unverified-emitter` (Wormhole): a VAA consumer (`parseAndVerifyVM` /
+  `parseVM`) that does not allowlist both `emitterChainId` and `emitterAddress`,
+  so a signature-valid VAA from a wrong or attacker-controlled emitter is
+  accepted.
+- `wormhole-vaa-replay` (Wormhole): the same VAA consumer never consumes the VAA
+  hash (no `consumedVAAs` / `processedVAAs` / `vm.hash` bookkeeping), so a
+  delivered message can be replayed.
+- `hyperlane-unverified-origin` (Hyperlane): a `handle(uint32 origin, bytes32
+  sender, bytes body)` recipient that neither gates to the local mailbox
+  (`onlyMailbox` / `msg.sender == mailbox`) nor allowlists the `(origin, sender)`
+  remote router, so an unauthenticated cross-chain call is trusted.
+
 ## Why it matters
 
 The source check is the entire trust boundary of a bridge: LayerZero, CCIP, and
@@ -53,15 +82,19 @@ bridged assets indefinitely.
 
 `StaticAnalysisFinding`s tagged `cross-chain`: `untrusted-remote` high severity
 with medium confidence, `blocking-receive` medium severity with low confidence,
-appended as a `bridge-scan` run so they flow through the triage and severity
-pipeline.
+and the per-provider shapes (`layerzero-unverified-peer`,
+`ccip-unverified-source`, `wormhole-unverified-emitter`, `wormhole-vaa-replay`,
+`hyperlane-unverified-origin`) high severity with medium confidence, appended as
+a `bridge-scan` run so they flow through the triage and severity pipeline.
 
 ## Testing
 
 Golden fixtures cover an unverified `_lzReceive`, a peer-checked and
 try/catch-isolated receive (quiet), a remote-checked but non-isolated blocking
-receive, and a non-cross-chain contract that is ignored. The CLI and MCP paths
-are covered end to end.
+receive, and a non-cross-chain contract that is ignored. A bad/good pair per
+provider (LayerZero v2, CCIP, Wormhole, Hyperlane) exercises the
+message-authentication shapes and confirms a correctly-gated integration stays
+quiet. The CLI and MCP paths are covered end to end.
 
 ## Limitations
 
