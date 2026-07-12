@@ -150,6 +150,35 @@ def _cmd_ton_dynamic(args: argparse.Namespace) -> None:
     print(json.dumps(payload, indent=2))
 
 
+def _cmd_ton_sandbox_gen(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.ton.dynamic.sandbox import write_harness
+    from audit_core.ton.fingerprint import run_fingerprint
+    from audit_core.ton.threat_model import run_threat_model
+
+    program = args.program.resolve()
+    if not program.is_dir():
+        sys.exit(f"error: {program} is not a directory")
+
+    invariants = [
+        i for i in run_threat_model(program).get("invariants", []) if isinstance(i, dict)
+    ]
+    fp = run_fingerprint(program)
+    entrypoints = [
+        str(e.get("name", ""))
+        for e in fp.get("entryPoints", [])
+        if isinstance(e, dict) and e.get("name")
+    ]
+
+    out_dir = (args.output_dir or (program / "tests")).resolve()
+    written = write_harness(invariants, out_dir, entrypoints)
+    for p in written:
+        print(p)
+    if not written:
+        print("no invariants found in the threat model — nothing to generate")
+
+
 def _cmd_ton_run(args: argparse.Namespace) -> None:
     """One-command pipeline: init -> fingerprint -> threat-model -> detect ->
     build -> cargo-audit -> exploit-gen -> dynamic -> bridge.
@@ -394,6 +423,21 @@ def register(sub: argparse._SubParsersAction) -> None:
         help="Do not invoke `blueprint test`; only emit the harness scaffolds",
     )
     p_dyn.set_defaults(func=_cmd_ton_dynamic)
+
+    p_sg = sub.add_parser(
+        "ton-sandbox-gen",
+        help=(
+            "Generate @ton/sandbox invariant test scaffolds (.spec.ts) from the "
+            "p2 threat model + fingerprint, without invoking `blueprint test` "
+            "(the standalone generator half of ton-dynamic)"
+        ),
+    )
+    p_sg.add_argument("program", type=Path, help="Path to the TON program or workspace")
+    p_sg.add_argument(
+        "--output-dir", type=Path, default=None,
+        help="Directory to write the .spec.ts scaffolds to (default: <program>/tests)",
+    )
+    p_sg.set_defaults(func=_cmd_ton_sandbox_gen)
 
     p_run = sub.add_parser(
         "ton-run",
