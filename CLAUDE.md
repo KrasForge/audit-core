@@ -1,0 +1,84 @@
+# CLAUDE.md
+
+Guidance for Claude Code working in — and driving audits with — this repo.
+For build-system / code-style / testing details see **`AGENTS.md`**; this file
+focuses on how to *use* audit-core from Claude Code.
+
+## What this is
+
+`audit-core` is an 11-phase smart-contract security pipeline (scoping →
+fingerprinting → threat-modeling → triage → manual review → dynamic analysis →
+exploit dev → severity → reporting → remediation → monitoring). It wraps 30+
+external tools and exposes the whole pipeline two ways: a CLI (`audit-core`) and
+an **MCP server** (`audit-core-mcp`, ~180 tools) designed to be driven by an
+LLM agent — i.e. Claude Code. The framework itself makes no LLM API calls; *you*
+are the reasoning layer that sequences the tools and interprets the artifacts.
+
+## Driving an audit from Claude Code
+
+The `audit-core` MCP server is wired in **`.mcp.json`** (approve it on first run;
+run `pip install -e .` or rely on the `PYTHONPATH=src` it sets). Once connected,
+its tools appear as `mcp__audit-core__*`. Then use the slash commands:
+
+| Command | Phase | What it does |
+|---|---|---|
+| `/audit <repo>` | 0–9 | Full adaptive pipeline (delegates to the subagents below) |
+| `/scope <repo>` | 0 | Framework, contracts, upgrade model, provenance |
+| `/triage <repo>` | 3 | Run static analyzers + `*-scan` producers, then triage |
+| `/review <repo>` | 4 | Build + perform the manual-review plan |
+| `/report <repo>` | 8 | Assemble the client-ready report |
+
+Specialized **subagents** (in `.claude/agents/`) handle the judgement-heavy
+phases — `triage-analyst` (true-positive filtering), `severity-analyst`
+(impact × likelihood calibration), `report-writer` (write-up + redaction). The
+`/audit` orchestrator delegates to them; you can also invoke them directly.
+
+The exhaustive per-phase tool lists and playbooks are in
+**`docs/agent-prompts/`** (one file per phase + orchestrator). Consult them when
+you need the full tool set for a phase; the slash commands intentionally name
+only the load-bearing tools.
+
+## Working with the tool surface
+
+- **~180 MCP tools + 455 CLI subcommands.** Don't enumerate them — pick by phase.
+  Every source-level detector is a `*_scan` MCP tool / `*-scan` CLI subcommand
+  that folds into `p3_automated_triage/static-analysis.json`; `scan_all` runs
+  them all at once.
+- **Phase gating (keep the surface small).** The MCP server tags every tool by
+  phase; call **`set_phase("p3")`** (or `p0`..`p10`, `core`, `all`) to narrow the
+  visible set to the phase you're in — p3 drops from ~61 tools to ~16, and the
+  ~54 individual scanners split into `p3-scan:{core,erc,aa,crypto}` sub-groups you
+  opt into only for targeted re-runs (`scan_all` stays visible). `list_tool_groups`
+  shows the groups; nothing is removed, it's one `set_phase` away. You can also
+  start the server pre-gated with `--phase p3` / `AUDIT_CORE_MCP_PHASES=p3`.
+- **Ecosystem packs** (non-EVM) are self-contained under `src/audit_core/<pack>/`
+  and expose `<pack>-*` subcommands (Solana, Cairo, Move, CosmWasm, ink!,
+  Soroban, Stylus, Sway, TON, Cardano, rust_wasm) — fingerprint, detect,
+  threat-model, exploit-gen, dynamic, and (where tooling exists) SAST / interface
+  parsing / fuzz-gen. Route to a pack when the target isn't Solidity.
+- **Graceful degradation is the contract**: every tool no-ops with a
+  `skippedReason` when its binary is absent. A skipped tool is normal, not a
+  failure — surface it, keep going.
+
+## Artifacts
+
+All output lands under `audit-output/p{N}_{phase}/` as `.json` (+ rendered
+`.md`). Later phases consume earlier artifacts, so **read the artifact after each
+tool call** before deciding the next step. Default output dir is `audit-output/`
+in the target repo, not the cwd.
+
+## Before sharing anything outward
+
+Reports and disclosure packages can carry private RPC URLs, API keys, or seed
+mnemonics pulled from artifacts. Run outward-facing output through the redaction
+guard (`audit_core.redact`) first. Never paste secrets into chat or a report.
+
+## Gotchas
+
+1. The MCP server needs `src/` on `PYTHONPATH` (set in `.mcp.json`) or an
+   editable install (`pip install -e .`).
+2. External data-source MCP servers (Etherscan, GitHub, …) in `.mcp.json` need
+   API keys in the environment; without them they simply don't connect. The full
+   20-server config used in VS Code is in `.vscode/mcp.json`.
+3. Tests mock external tools heavily; real tool runs need the binaries installed
+   (`audit-core doctor` / `<pack>-doctor` reports what's available).
