@@ -89,6 +89,28 @@ def _has_diagram(repo: Path) -> bool:
     return False
 
 
+# A documented adversary / threat model — a file named for one, or a markdown
+# doc whose prose names the concepts a threat model is made of. Backs class-36
+# row 36.3 (no threat-model documentation) via the process-defect emitter.
+_THREAT_MODEL_NAME_RE = re.compile(r"threat[\s_-]*model", re.IGNORECASE)
+_THREAT_MODEL_PROSE_RE = re.compile(
+    r"threat model|attacker model|adversary model|trust assumption|\bSTRIDE\b",
+    re.IGNORECASE,
+)
+
+
+def _has_threat_model(repo: Path) -> bool:
+    for md in repo.rglob("*.md"):
+        if _THREAT_MODEL_NAME_RE.search(md.name):
+            return True
+        try:
+            if _THREAT_MODEL_PROSE_RE.search(md.read_text(errors="replace")):
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def _natspec_coverage(repo: Path, scope: dict) -> str:
     """none | partial | full — fraction of in-scope files carrying NatSpec."""
     in_scope = scope.get("inScope", [])
@@ -185,6 +207,8 @@ def compute_readiness(
          "spec-drift review needs a spec to drift from"),
         ("architecture diagram", _has_diagram(repo), False,
          "or small enough to map in 0.6"),
+        ("threat model", _has_threat_model(repo), False,
+         "a documented adversary/threat model to audit the design against"),
         ("NatSpec on core contracts",
          natspec in ("partial", "full"), False,
          f"coverage: {natspec or 'unknown'}"),
