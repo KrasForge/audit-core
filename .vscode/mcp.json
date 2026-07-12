@@ -1,94 +1,129 @@
 {
+  "//": "Portable, team-shareable MCP wiring for audit-core. Secrets come from the workspace .env via per-server env scoping (least privilege) or, for the audit-core server itself, envFile. Package versions are pinned so a supply-chain change doesn't land silently on `npx -y`. Machine-specific overrides (Flatpak launchers, local-clone servers like tenderly/dune, extra keys) belong in .vscode/mcp.local.json (gitignored) — copy this file and adapt. See docs/mcp-servers.md.",
   "servers": {
     "audit-core": {
       "type": "stdio",
-      "command": "bash",
-      "args": ["-c", "set -a && source /home/ik/Desktop/Auditing/audit-core/.env && set +a && exec /usr/bin/python3 -m audit_core.mcp_server --output-dir ${workspaceFolder}/audit-output"]
+      "command": "python3",
+      "args": ["-m", "audit_core.mcp_server", "--output-dir", "${workspaceFolder}/audit-output"],
+      "envFile": "${workspaceFolder}/.env",
+      "env": { "PYTHONPATH": "${workspaceFolder}/src" }
     },
 
     "github": {
-      "command": "flatpak-spawn",
-      "args": ["--host", "bash", "-c", "set -a && source /home/ik/Desktop/Auditing/audit-core/.env && set +a && source ~/.nvm/nvm.sh && GITHUB_PERSONAL_ACCESS_TOKEN=$GITHUB_TOKEN npx -y @modelcontextprotocol/server-github"]
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github@2025.4.8"],
+      "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "${env:GITHUB_TOKEN}" }
     },
 
     "etherscan": {
-      "command": "flatpak-spawn",
-      "args": ["--host", "bash", "-c", "set -a && source /home/ik/Desktop/Auditing/audit-core/.env && set +a && source ~/.nvm/nvm.sh && npx -y mcp-etherscan-server"]
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "mcp-etherscan-server@1.1.2"],
+      "env": { "ETHERSCAN_API_KEY": "${env:ETHERSCAN_API_KEY}" }
+    },
+
+    "selectors": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "sourcify-4byte-mcp@1.0.1"]
     },
 
     "fetch": {
-      "command": "flatpak-spawn",
-      "args": ["--host", "/home/ik/.local/bin/uvx", "mcp-server-fetch"]
+      "type": "stdio",
+      "command": "uvx",
+      "args": ["mcp-server-fetch"]
     },
 
     "evm": {
-      "command": "flatpak-spawn",
-      "args": ["--host", "bash", "-c", "set -a && source /home/ik/Desktop/Auditing/audit-core/.env && set +a && source ~/.nvm/nvm.sh && RPC_PROVIDER_URL=https://eth-sepolia.g.alchemy.com/v2/$ALCHEMY_API_KEY npx -y evm-mcp"]
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "@mcpdotdirect/evm-mcp-server@2.0.4"]
+    },
+
+    "starknet": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "@mcpdotdirect/starknet-mcp-server@1.0.3"]
+    },
+
+    "solana": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "soliris-mcp@0.6.1"],
+      "env": { "SOLANA_RPC_URL": "${env:SOLANA_RPC_URL}" }
     },
 
     "duckduckgo": {
-      "command": "flatpak-spawn",
-      "args": ["--host", "bash", "-c", "source ~/.nvm/nvm.sh && npx -y duckduckgo-mcp-server"]
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "duckduckgo-mcp-server@0.1.2"]
     },
 
     "sqlite-kb": {
-      "command": "flatpak-spawn",
-      "args": ["--host", "bash", "-c", "source ~/.nvm/nvm.sh && npx -y mcp-server-sqlite /home/ik/Desktop/Auditing/audit-core/audit-output/knowledge-base.db"]
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "mcp-server-sqlite@0.0.2", "${workspaceFolder}/audit-output/knowledge-base.db"]
     },
 
     "alchemy": {
-      "command": "flatpak-spawn",
-      "args": ["--host", "bash", "-c", "set -a && source /home/ik/Desktop/Auditing/audit-core/.env && set +a && source ~/.nvm/nvm.sh && npx -y @alchemy/mcp-server"]
-    },
-
-    "tenderly": {
-      "command": "flatpak-spawn",
-      "args": ["--host", "bash", "-c", "set -a && source /home/ik/Desktop/Auditing/audit-core/.env && set +a && source ~/.nvm/nvm.sh && node /home/ik/Desktop/Auditing/mcp-tenderly/dist/index.js"]
-    },
-
-    "dune": {
-      "command": "flatpak-spawn",
-      "args": ["--host", "bash", "-c", "set -a && source /home/ik/Desktop/Auditing/audit-core/.env && set +a && cd /home/ik/Desktop/Auditing/dune-analytics-mcp && /home/ik/.local/bin/uv run python main.py"]
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "@alchemy/mcp-server@0.3.0"],
+      "env": { "ALCHEMY_API_KEY": "${env:ALCHEMY_API_KEY}" }
     },
 
     "context7": {
-      "command": "flatpak-spawn",
-      "args": ["--host", "bash", "-c", "source ~/.nvm/nvm.sh && npx -y @upstash/context7-mcp"]
-    },
-
-    "brave-search": {
-      "command": "flatpak-spawn",
-      "args": ["--host", "bash", "-c", "set -a && source /home/ik/Desktop/Auditing/audit-core/.env && set +a && source ~/.nvm/nvm.sh && npx -y @modelcontextprotocol/server-brave-search"]
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "@upstash/context7-mcp@3.2.3"]
     },
 
     "defillama": {
-      "command": "flatpak-spawn",
-      "args": ["--host", "bash", "-c", "source ~/.nvm/nvm.sh && npx -y mcp-defillama"]
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "mcp-defillama@1.0.0"]
     },
 
     "gitlab": {
-      "command": "flatpak-spawn",
-      "args": ["--host", "bash", "-c", "set -a && source /home/ik/Desktop/Auditing/audit-core/.env && set +a && source ~/.nvm/nvm.sh && GITLAB_PERSONAL_ACCESS_TOKEN=$GITLAB_TOKEN npx -y mcp-gitlab"]
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "mcp-gitlab@1.0.1"],
+      "env": { "GITLAB_PERSONAL_ACCESS_TOKEN": "${env:GITLAB_TOKEN}" }
     },
 
     "safe": {
-      "command": "flatpak-spawn",
-      "args": ["--host", "bash", "-c", "source ~/.nvm/nvm.sh && npx -y mcp-safe"]
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "mcp-safe@1.0.0"]
+    },
+
+    "goplus": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "goplus-mcp@1.0.1"],
+      "env": {
+        "GOPLUS_APP_KEY": "${env:GOPLUS_APP_KEY}",
+        "GOPLUS_APP_SECRET": "${env:GOPLUS_APP_SECRET}"
+      }
     },
 
     "coingecko": {
-      "command": "flatpak-spawn",
-      "args": ["--host", "bash", "-c", "set -a && source /home/ik/Desktop/Auditing/audit-core/.env && set +a && source ~/.nvm/nvm.sh && npx -y @coingecko/coingecko-mcp"]
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "@coingecko/coingecko-mcp@6.0.1"]
     },
 
     "solodit": {
-      "command": "flatpak-spawn",
-      "args": ["--host", "bash", "-c", "source ~/.nvm/nvm.sh && npx -y @marchev/claudit"]
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "@marchev/claudit@0.1.19"]
     },
 
     "stellar": {
-      "command": "flatpak-spawn",
-      "args": ["--host", "bash", "-c", "source ~/.nvm/nvm.sh && npx -y stellar-mcp"]
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "stellar-mcp@0.0.11"]
     },
 
     "blockscout": {

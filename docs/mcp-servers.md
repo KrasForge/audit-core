@@ -169,9 +169,96 @@ For the plan to expose audit-core itself as an MCP server, see [mcp-pipeline.md]
 
 ---
 
+## Wired lineup (reconciled 2026-07)
+
+The tier tables above are the **planned universe**. The list below is what is
+**actually wired today** in [`.vscode/mcp.json`](../.vscode/mcp.json) — a
+portable, team-shareable config: package versions are **pinned** (so a
+supply-chain change can't land silently on `npx -y`), and secrets are passed per
+server via **scoped `env`** (least privilege) rather than sourcing the whole
+`.env` into every process. The audit-core server itself, which legitimately uses
+the full keyring, loads it via `envFile`.
+
+| Wired server | Package (pinned) | Notes |
+|---|---|---|
+| audit-core | `python -m audit_core.mcp_server` | own pipeline; `envFile: .env` |
+| github | `@modelcontextprotocol/server-github@2025.4.8` | scoped `GITHUB_TOKEN` |
+| etherscan | `mcp-etherscan-server@1.1.2` | scoped `ETHERSCAN_API_KEY` — see V2 note below |
+| **selectors** | `sourcify-4byte-mcp@1.0.1` | **added** — decode function/error/event selectors (keyless); the openchain/4byte gap |
+| fetch | `mcp-server-fetch` (uvx) | REST router for the "via mcp-fetch" servers |
+| evm | `@mcpdotdirect/evm-mcp-server@2.0.4` | canonical mcpdotdirect package |
+| **starknet** | `@mcpdotdirect/starknet-mcp-server@1.0.3` | **added** — Cairo/Starknet targets (same vendor as `evm`) |
+| **solana** | `soliris-mcp@0.6.1` | **added** — Solana security (rug/scam signals, holder concentration, bundle analysis); optional `SOLANA_RPC_URL` |
+| duckduckgo | `duckduckgo-mcp-server@0.1.2` | sole web search (keyless) — see search note |
+| sqlite-kb | `mcp-server-sqlite@0.0.2` | `audit-output/knowledge-base.db` |
+| alchemy | `@alchemy/mcp-server@0.3.0` | scoped `ALCHEMY_API_KEY` |
+| context7 | `@upstash/context7-mcp@3.2.3` | library/docs lookup |
+| defillama | `mcp-defillama@1.0.0` | TVL / yields |
+| gitlab | `mcp-gitlab@1.0.1` | scoped `GITLAB_TOKEN` |
+| safe | `mcp-safe@1.0.0` | multisig/ops |
+| **goplus** | `goplus-mcp@1.0.1` | **added** — GoPlus Security API (token/address/approval risk); free tier, optional `GOPLUS_APP_KEY`/`_SECRET` |
+| coingecko | `@coingecko/coingecko-mcp@6.0.1` | price data |
+| solodit | `@marchev/claudit@0.1.19` | 50k+ audit findings — see Solodit note |
+| stellar | `stellar-mcp@0.0.11` | Soroban targets |
+| blockscout | `https://mcp.blockscout.com/mcp` (http) | third-party hosted; read-only enrichment |
+
+### Reconciliation decisions
+
+- **Added `starknet`** (`@mcpdotdirect/starknet-mcp-server`) — audit-core has a
+  full Cairo backend but wired zero Starknet data. Same vendor as the `evm`
+  server, verified on npm.
+- **Consolidated web search to one.** `brave-search` was dropped (no
+  `BRAVE_API_KEY` in `.env.example`, so it couldn't authenticate) in favour of
+  keyless `duckduckgo`. To prefer Brave for quality, add `BRAVE_API_KEY` and
+  swap it back in your local override.
+- **`tenderly` and `dune` moved to the local override.** Neither is published to
+  npm — the previous config pointed at local clones under a developer's home
+  directory. They can't live in a portable committed file, so they now belong in
+  `.vscode/mcp.local.json` (see below). Tenderly's fallback is `phalcon` per the
+  chains above.
+- **Pinned every package** and **scoped every secret** — see the two bullets at
+  the top of this section.
+
+### Local overrides — `.vscode/mcp.local.json` (gitignored)
+
+Machine-specific wiring stays out of the shared repo: Flatpak launchers,
+`~/.nvm` sourcing, local-clone servers (`tenderly`, `dune`), or extra keys.
+Copy the committed config and adapt it; the file is gitignored. VS Code reads
+`.vscode/mcp.json`; point it at your override, or merge the entries you need.
+
+### Still not wired — and exactly why (2026-07)
+
+A deeper sweep (npm search API + web + GitHub `package.json`) resolved most of the
+earlier "verify" list. The three that resolved to real, pinnable, data-oriented
+npm packages — `sourcify-4byte-mcp` (selectors), `soliris-mcp` (Solana), and
+`goplus-mcp` — are now **wired** above. The rest remain out, each for a concrete
+reason:
+
+| Capability | Phase | Why it's still not wired |
+|---|---|---|
+| **Sourcify** (source verification) | 1.3.1 | Real MCP servers exist (`soyrubio/mcp-sourcify`, `stetsing/sourcify-mcp`) but are **GitHub-only** — declared npm names aren't published, so they can't be version-pinned via `npx`. Reach Sourcify via `fetch` (clean REST API v2), or build one into the local override. (The wired `selectors` server covers 4byte decoding — a *different* capability.) |
+| **Dedaub decompiler** (unverified bytecode) | 1.3.4 | **No MCP exists** — Dedaub ships a Decompiler *API* (subscription for programmatic use) and a free web UI, but no server. Reach the API via `fetch`, or run the open-source `heimdall` decompiler in-tree as a subprocess (per "What NOT to Wrap"). |
+| **Known-exploit DB** (`rekt` / `immunefi`) | 1.6 | **No dedicated MCP** — de.fi's REKT DB (3000+ incidents) is a web database with no server. The wired `goplus` covers live token/address risk; reach REKT-style history via `fetch`. Prime future RAG source (#1647). |
+| **DeFi risk aggregator** (`@alike001/defi-risk-mcp`) | 4.x | Exists on npm but is **0.1.1** and **hard-requires** keys you don't have (`BRAVE_SEARCH_API_KEY`, `INDEX_NETWORK_KEY`) while re-wrapping alchemy/etherscan/tenderly already wired — it would error on startup. Revisit when it matures. |
+| **Etherscan V2 (72+ chains)** | 1.3.1 | `dennisonbertram/mcp-etherscan-server` covers 72+ chains on the V2 API but is **GitHub-sourced**, not npm. The wired `mcp-etherscan-server@1.1.2` works with a V2 key for mainnet; wire the 72-chain one via the local override once built. |
+| **Official Cyfrin Solodit** | 1.6.1 | Cyfrin opened the Solodit API to agents in 2026, but no *official* npm MCP exists — the wired `@marchev/claudit` (community) remains the pragmatic wrapper. Swap when an official server ships. |
+
+> **Not wired on purpose:** MCPs that wrap Slither / Aderyn / Foundry — e.g. the
+> "Solidity Audit" servers `athena-mcp`, `smartguard-mcp`. They exist on npm, but
+> audit-core runs those analyzers deterministically in-tree — see
+> [What NOT to Wrap as MCP](#what-not-to-wrap-as-mcp).
+
+---
+
 ## Configuration Examples for Tier 1-5 MCP Servers
 
-Below are configuration examples for all MCP servers listed in Tiers 1-5. These configurations can be used with Roo Code, Claude Desktop, or any MCP-compatible host.
+The authoritative, working configuration is [`.vscode/mcp.json`](../.vscode/mcp.json)
+(summarised in the wired-lineup table above). The block below shows the same
+**portable, pinned, scoped** shape for a few representative servers — usable with
+Roo Code, Claude Desktop, or any MCP-compatible host. Note the packages are the
+**real** published ones; earlier drafts of this doc referenced
+`@modelcontextprotocol/server-etherscan|-evm|-alchemy|-tenderly`, which do **not
+exist**.
 
 ### Roo Code Configuration
 
@@ -181,55 +268,43 @@ Create or update `.roo/mcp-servers.json` in your workspace:
 {
   "mcpServers": {
     "audit-core": {
-      "command": "python",
-      "args": ["-m", "audit_core.mcp_server"],
+      "command": "python3",
+      "args": ["-m", "audit_core.mcp_server", "--output-dir", "${workspaceFolder}/audit-output"],
       "env": {
         "PYTHONPATH": "${workspaceFolder}/src"
       }
     },
-    "mcp-github": {
+    "github": {
       "command": "npx",
-      "args": ["@modelcontextprotocol/server-github"],
+      "args": ["-y", "@modelcontextprotocol/server-github@2025.4.8"],
       "env": {
         "GITHUB_PERSONAL_ACCESS_TOKEN": "${env:GITHUB_TOKEN}"
       }
     },
-    "mcp-etherscan": {
+    "etherscan": {
       "command": "npx",
-      "args": ["@modelcontextprotocol/server-etherscan"],
+      "args": ["-y", "mcp-etherscan-server@1.1.2"],
       "env": {
         "ETHERSCAN_API_KEY": "${env:ETHERSCAN_API_KEY}"
       }
     },
-    "mcp-fetch": {
-      "command": "npx",
-      "args": ["@modelcontextprotocol/server-fetch"]
+    "fetch": {
+      "command": "uvx",
+      "args": ["mcp-server-fetch"]
     },
-    "mcp-evm": {
+    "evm": {
       "command": "npx",
-      "args": ["@modelcontextprotocol/server-evm"]
+      "args": ["-y", "@mcpdotdirect/evm-mcp-server@2.0.4"]
     },
-    "mcp-brave-search": {
+    "starknet": {
       "command": "npx",
-      "args": ["@modelcontextprotocol/server-brave-search"],
-      "env": {
-        "BRAVE_API_KEY": "${env:BRAVE_API_KEY}"
-      }
+      "args": ["-y", "@mcpdotdirect/starknet-mcp-server@1.0.3"]
     },
-    "mcp-alchemy": {
+    "alchemy": {
       "command": "npx",
-      "args": ["@modelcontextprotocol/server-alchemy"],
+      "args": ["-y", "@alchemy/mcp-server@0.3.0"],
       "env": {
         "ALCHEMY_API_KEY": "${env:ALCHEMY_API_KEY}"
-      }
-    },
-    "mcp-tenderly": {
-      "command": "npx",
-      "args": ["@modelcontextprotocol/server-tenderly"],
-      "env": {
-        "TENDERLY_ACCESS_TOKEN": "${env:TENDERLY_ACCESS_TOKEN}",
-        "TENDERLY_ACCOUNT": "${env:TENDERLY_ACCOUNT}",
-        "TENDERLY_PROJECT": "${env:TENDERLY_PROJECT}"
       }
     }
   }
@@ -251,13 +326,11 @@ A complete configuration file with all Tier 1-5 MCP servers is available at `.ro
 Most MCP servers require Node.js and can be installed via npm:
 
 ```bash
-# Install individual servers
-npm install -g @modelcontextprotocol/server-github
-npm install -g @modelcontextprotocol/server-etherscan
-# ... etc
-
-# Or run via npx (recommended for configuration)
-npx @modelcontextprotocol/server-github
+# Run via npx, pinned (recommended — this is how .vscode/mcp.json wires them)
+npx -y @modelcontextprotocol/server-github@2025.4.8
+npx -y mcp-etherscan-server@1.1.2
+npx -y @mcpdotdirect/starknet-mcp-server@1.0.3
+# ... etc; Python servers run via uvx (e.g. uvx mcp-server-fetch)
 ```
 
 ### Environment Variables
