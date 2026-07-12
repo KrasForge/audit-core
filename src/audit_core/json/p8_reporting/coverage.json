@@ -1,0 +1,48 @@
+{
+  "contracts": [
+    {
+      "contract": "",
+      "staticAnalyzed": false,
+      "detectors": [],
+      "manuallyReviewed": false,
+      "reviewLanes": [],
+      "fuzzed": false,
+      "invariantTested": false,
+      "mutationTested": false,
+      "monitored": false,
+      "tiersCovered": 0,
+      "missingTiers": [],
+      "priority": ""
+    }
+  ],
+  "totalContracts": 0,
+  "tiers": [],
+  "tierTotals": {
+    "staticAnalyzed": 0,
+    "manuallyReviewed": 0,
+    "fuzzed": 0,
+    "invariantTested": 0,
+    "mutationTested": 0,
+    "monitored": 0
+  },
+  "detectorsRun": [],
+  "mutationScore": null,
+  "invariants": {
+    "total": 0,
+    "machineCheckedCount": 0,
+    "descriptiveOnlyCount": 0,
+    "monitored": 0
+  },
+  "fullyCovered": [],
+  "uncovered": [],
+  "gaps": [
+    {
+      "contract": "",
+      "missingTiers": [],
+      "priority": "",
+      "note": ""
+    }
+  ],
+  "zeroCoverageFunctions": [],
+  "notes": ""
+}

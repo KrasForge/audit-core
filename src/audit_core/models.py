@@ -4885,6 +4885,87 @@ class MonitorScaffold:
     sourceMonitorId: str = ""
 
 
+# ── Unified coverage dashboard (#1296) ──────────────────────────────────
+# Merges the siloed coverage signals the pipeline already produces —
+# static-analysis (p3), manual-review lanes (p4), fuzz/invariant + mutation
+# (p5) and post-deployment monitoring (p10) — into one per-contract
+# "what did we actually check, and with what depth" matrix.
+
+# Analysis tiers, in matrix column order.
+COVERAGE_TIERS: tuple[str, ...] = (
+    "staticAnalyzed",
+    "manuallyReviewed",
+    "fuzzed",
+    "invariantTested",
+    "mutationTested",
+    "monitored",
+)
+
+
+@dataclass
+class ContractCoverage:
+    contract: str = ""
+    staticAnalyzed: bool = False
+    detectors: list[str] = field(default_factory=list)
+    manuallyReviewed: bool = False
+    reviewLanes: list[str] = field(default_factory=list)
+    fuzzed: bool = False
+    invariantTested: bool = False
+    mutationTested: bool = False
+    monitored: bool = False
+    tiersCovered: int = 0
+    missingTiers: list[str] = field(default_factory=list)
+    # gap priority when not fully covered: "" | low | medium | high
+    priority: str = ""
+
+
+@dataclass
+class CoverageTierTotals:
+    staticAnalyzed: int = 0
+    manuallyReviewed: int = 0
+    fuzzed: int = 0
+    invariantTested: int = 0
+    mutationTested: int = 0
+    monitored: int = 0
+
+
+@dataclass
+class CoverageInvariantSummary:
+    total: int = 0
+    machineCheckedCount: int = 0
+    descriptiveOnlyCount: int = 0
+    monitored: int = 0
+
+
+@dataclass
+class CoverageGap:
+    contract: str = ""
+    missingTiers: list[str] = field(default_factory=list)
+    priority: str = ""  # low | medium | high
+    note: str = ""
+
+
+@dataclass
+class CoverageDashboard:
+    contracts: list[ContractCoverage] = field(default_factory=list)
+    totalContracts: int = 0
+    tiers: list[str] = field(default_factory=list)
+    tierTotals: CoverageTierTotals = field(default_factory=CoverageTierTotals)
+    detectorsRun: list[str] = field(default_factory=list)
+    mutationScore: float | None = None
+    invariants: CoverageInvariantSummary = field(
+        default_factory=CoverageInvariantSummary,
+    )
+    fullyCovered: list[str] = field(default_factory=list)
+    uncovered: list[str] = field(default_factory=list)
+    gaps: list[CoverageGap] = field(default_factory=list)
+    zeroCoverageFunctions: list[str] = field(default_factory=list)
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
 @dataclass
 class Monitoring:
     monitoringPlan: MonitoringPlan = field(default_factory=MonitoringPlan)

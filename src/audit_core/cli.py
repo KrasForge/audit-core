@@ -4091,6 +4091,66 @@ def _cmd_report_prep(args: argparse.Namespace) -> None:
     _emit(rp_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
+def _cmd_coverage(args: argparse.Namespace) -> None:
+    from audit_core.phases.p8_reporting.coverage_dashboard import (
+        build_coverage_dashboard,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p3_dir = output_dir / "p3_automated_triage"
+    p4_dir = output_dir / "p4_manual_review"
+    p5_dir = output_dir / "p5_dynamic_analysis"
+    p8_dir = output_dir / "p8_reporting"
+    p10_dir = output_dir / "p10_monitoring"
+
+    # Degrades cleanly: ``_load_json`` returns {} for a missing artefact, so
+    # each absent upstream simply leaves its tier unpopulated.
+    static_analysis = _load_json(
+        args.static_analysis, p3_dir / "static-analysis.json", None,
+        "static-analysis.json",
+    )
+    coverage_analysis = _load_json(
+        args.coverage_analysis, p3_dir / "coverage-analysis.json", None,
+        "coverage-analysis.json",
+    )
+    review_workspace = _load_json(
+        args.review_workspace, p4_dir / "review-workspace.json", None,
+        "review-workspace.json",
+    )
+    test_results = _load_json(
+        args.test_results, p5_dir / "test-results.json", None, "test-results.json",
+    )
+    mutation_results = _load_json(
+        args.mutation_results, p5_dir / "mutation-results.json", None,
+        "mutation-results.json",
+    )
+    monitoring = _load_json(
+        args.monitoring, p10_dir / "monitoring.json", None, "monitoring.json",
+    )
+    # The #1308 machine-checked/descriptive invariant split rides in the p5
+    # test-prep artefact.
+    invariant_manifest = _load_json(
+        args.invariants, p5_dir / "test-prep.json", None, "test-prep.json",
+    )
+
+    dashboard = build_coverage_dashboard(
+        static_analysis=static_analysis,
+        coverage_analysis=coverage_analysis,
+        review_workspace=review_workspace,
+        test_results=test_results,
+        mutation_results=mutation_results,
+        monitoring=monitoring,
+        invariant_manifest=invariant_manifest,
+    )
+
+    cov_path = p8_dir / "coverage.json"
+    cov_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(cov_path, dashboard.to_dict(), markdown=getattr(args, "markdown", False))
+
+
 def _cmd_report_validation(args: argparse.Namespace) -> None:
     from audit_core.phases.p8_reporting.semi_automated_report_validation import (
         run_semi_automated_report_validation,
@@ -7232,6 +7292,30 @@ def main() -> None:
         help="Generate report draft sections via LLM (requires LLM_BACKEND env)",
     )
     p_rep.set_defaults(func=_cmd_report_prep)
+
+    # ── 8 coverage dashboard (#1296) ─────────────────────────────────
+    p_covd = sub.add_parser(
+        "coverage-dashboard",
+        aliases=["covdash"],
+        help="Phase 8 — unified coverage dashboard (contract × tier) → coverage.json",
+    )
+    p_covd.add_argument("repo", type=Path, help="Path to the target repository")
+    p_covd.add_argument("--static-analysis", type=Path, default=None, dest="static_analysis")
+    p_covd.add_argument("--coverage-analysis", type=Path, default=None, dest="coverage_analysis")
+    p_covd.add_argument("--review-workspace", type=Path, default=None, dest="review_workspace")
+    p_covd.add_argument("--test-results", type=Path, default=None, dest="test_results")
+    p_covd.add_argument("--mutation-results", type=Path, default=None, dest="mutation_results")
+    p_covd.add_argument("--monitoring", type=Path, default=None)
+    p_covd.add_argument("--invariants", type=Path, default=None)
+    p_covd.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_covd.add_argument(
+        "--markdown", action="store_true",
+        help="Also write a coverage.md sibling rendering the matrix",
+    )
+    p_covd.set_defaults(func=_cmd_coverage)
 
     # ── 8B report-validation ─────────────────────────────────────────
     p_rv = sub.add_parser(

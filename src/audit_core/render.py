@@ -1507,6 +1507,81 @@ def _render_coverage_analysis(d: dict) -> str:
     return "\n".join(parts)
 
 
+_COVERAGE_TIER_LABELS = {
+    "staticAnalyzed": "Static",
+    "manuallyReviewed": "Manual",
+    "fuzzed": "Fuzz",
+    "invariantTested": "Invariant",
+    "mutationTested": "Mutation",
+    "monitored": "Monitored",
+}
+
+
+def _render_coverage_dashboard(d: dict) -> str:
+    """Unified coverage matrix (contract × analysis-tier) with gaps. (#1296)"""
+    parts: list[str] = [_h1("Coverage")]
+
+    parts.append(f"**Contracts:** {d.get('totalContracts', 0)}")
+    parts.append(f"**Fully Covered:** {len(d.get('fullyCovered', []))}")
+    parts.append(f"**Uncovered:** {len(d.get('uncovered', []))}")
+    ms = d.get("mutationScore")
+    if ms is not None:
+        parts.append(f"**Mutation Score:** {ms}")
+
+    detectors = d.get("detectorsRun", [])
+    if detectors:
+        parts.append(f"**Detectors Run:** {', '.join(str(x) for x in detectors)}")
+
+    tiers = d.get("tiers") or list(_COVERAGE_TIER_LABELS)
+    totals = d.get("tierTotals", {})
+
+    contracts = d.get("contracts", [])
+    if contracts:
+        parts.append(_h2("Coverage Matrix"))
+        headers = ["Contract", *[_COVERAGE_TIER_LABELS.get(t, t) for t in tiers], "Priority"]
+        rows: list[list[str]] = []
+        for c in contracts:
+            cells = [c.get("contract", "")]
+            cells += ["✓" if c.get(t) else "·" for t in tiers]
+            cells.append(c.get("priority", "") or "")
+            rows.append(cells)
+        # Totals footer row
+        total_row = ["**Total**"]
+        total_row += [str(totals.get(t, 0)) for t in tiers]
+        total_row.append("")
+        rows.append(total_row)
+        parts.append(_table(headers, rows))
+
+    inv = d.get("invariants", {})
+    if inv and inv.get("total"):
+        parts.append(_h2("Invariants"))
+        parts.append(f"- **Total:** {inv.get('total', 0)}")
+        parts.append(f"- **Machine-Checked:** {inv.get('machineCheckedCount', 0)}")
+        parts.append(f"- **Descriptive-Only:** {inv.get('descriptiveOnlyCount', 0)}")
+        parts.append(f"- **Monitored:** {inv.get('monitored', 0)}")
+
+    gaps = d.get("gaps", [])
+    if gaps:
+        parts.append(_h2(f"Gaps ({len(gaps)})"))
+        parts.append(_table(
+            ["Contract", "Priority", "Missing Tiers", "Note"],
+            [[
+                g.get("contract", ""),
+                g.get("priority", ""),
+                ", ".join(_COVERAGE_TIER_LABELS.get(t, t) for t in g.get("missingTiers", [])),
+                g.get("note", ""),
+            ] for g in gaps],
+        ))
+
+    zcf = d.get("zeroCoverageFunctions", [])
+    if zcf:
+        parts.append(_h2(f"Zero-Coverage Functions ({len(zcf)})"))
+        parts.append(_list_items([_code(str(f)) for f in zcf]))
+
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
 # ---------------------------------------------------------------------------
 # Phase 4
 # ---------------------------------------------------------------------------
@@ -3048,6 +3123,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "report-prep.json": _render_report_prep,
     "report-validation.json": _render_report_validation,
     "report.json": _render_report,
+    "coverage.json": _render_coverage_dashboard,
     "disclosure.json": _render_disclosure,
     # Phase 9
     "remediation.json": _render_remediation,
