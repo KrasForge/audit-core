@@ -10,27 +10,20 @@ instead of shipping a silent gap.
 
 from __future__ import annotations
 
-import re
-from pathlib import Path
-
 from audit_core.mcp_server import mcp
-
-_ROOT = Path(__file__).resolve().parent.parent
-_CLI = _ROOT / "src" / "audit_core" / "cli.py"
 
 
 def _cli_scan_subcommands() -> set[str]:
     """CLI subcommand names ending in ``-scan`` (the static-analysis producers).
 
-    Mirrors ``test_readme_counts`` — the ``sub.add_parser("name", ...)`` calls
-    are the canonical subcommand registry.
+    Introspects the built parser (like ``test_readme_counts``) rather than
+    scanning source, so table-driven scans registered from ``_SCAN_SPECS``
+    (#1683) are counted alongside the explicitly-registered ones.
     """
-    src = _CLI.read_text()
-    return {
-        m.group(1)
-        for m in re.finditer(r'sub\.add_parser\(\s*"([^"]+)"', src)
-        if m.group(1).endswith("-scan")
-    }
+    from audit_core.cli import _subparser_action, build_parser
+
+    sub = _subparser_action(build_parser(include_packs=False))
+    return {name for name in sub.choices if name.endswith("-scan")}
 
 
 def _mcp_scan_tools() -> set[str]:
