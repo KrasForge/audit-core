@@ -2202,6 +2202,30 @@ class Recon:
         return asdict(self)
 
 
+# ── Phase 1.9 — zk-provenance.json (ZK verifier-key / ceremony provenance) ──
+# Mechanical build-and-diff for taxonomy row 16.6 (verifier-key / trusted-setup
+# mismatch): recompile the circuit, regenerate the verifying key, and diff it
+# against the VK constants embedded in the deployed verifier contract. Gated on
+# the circom/snarkjs toolchain; when the toolchain or circuit sources are absent
+# the harness degrades to "unknown" (never "clean"), mirroring the degradation-
+# provenance guarantee. ``vkMatch`` / ``ceremonyVerified`` carry a bool once
+# proven, else the string ``"unknown"``. (#1621)
+
+
+@dataclass
+class ZkProvenance:
+    circuitHash: str = "unknown"
+    regeneratedVkHash: str = "unknown"
+    deployedVkHash: str = "unknown"
+    vkMatch: bool | str = "unknown"
+    ceremonyVerified: bool | str = "unknown"
+    degraded: bool = True
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
 # ── triage.json ───────────────────────────────────────────────────────────
 
 @dataclass

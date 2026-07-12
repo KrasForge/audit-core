@@ -441,6 +441,40 @@ async def fork_delta(
 
 
 @mcp.tool()
+async def zk_provenance(
+    repo: str,
+    output_dir: str | None = None,
+    circuit: str | None = None,
+    verifier: str | None = None,
+    zkey: str | None = None,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 1.9 — ZK verifier-key / ceremony provenance (taxonomy 16.6).
+
+    Recompiles the circuit and regenerates the verifying key, then diffs it
+    against the VK constants embedded in the deployed verifier contract, and
+    verifies the setup ceremony. Gated on the circom/snarkjs toolchain: degrades
+    to "unknown" (never "clean") when the toolchain or circuit sources are absent.
+    """
+    from audit_core.phases.p1_fingerprinting.zk_provenance import (
+        run_zk_provenance,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p1 = o / "p1_fingerprinting"
+    result = run_zk_provenance(
+        r,
+        circuit=Path(circuit) if circuit else None,
+        verifier=Path(verifier) if verifier else None,
+        zkey=Path(zkey) if zkey else None,
+        output_dir=p1,
+        skip_tools=skip_tools,
+    )
+    return await _write_and_return(p1 / "zk-provenance.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
 async def dependency_scan(
     repo: str,
     output_dir: str | None = None,

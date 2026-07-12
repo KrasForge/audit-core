@@ -55,6 +55,7 @@ from audit_core.models import (
     ValidatedFindings,
     ValueFlow,
     Visualizations,
+    ZkProvenance,
 )
 
 # ── mapping: (phase_dir, template_name) → model class ─────────────────
@@ -70,6 +71,7 @@ _TEMPLATE_MODEL_MAP: dict[tuple[str, str], type] = {
     ("p1_fingerprinting", "attack-surface.json"): AttackSurface,
     ("p1_fingerprinting", "visualizations.json"): Visualizations,
     ("p1_fingerprinting", "recon.json"): Recon,
+    ("p1_fingerprinting", "zk-provenance.json"): ZkProvenance,
     ("p2_threat_modeling", "threat-model.json"): ThreatModel,
     ("p2_threat_modeling", "invariants.json"): Invariants,
     ("p3_automated_triage", "static-analysis.json"): StaticAnalysis,
