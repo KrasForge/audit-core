@@ -1,0 +1,201 @@
+"""Phase 8C — report-writeup proposals via an MCP prepare/apply handshake.
+
+Report writing is the phase with the most authoring work: per-finding prose
+(title / impact / description / attack scenario / recommendation) and the
+executive summary / system overview. ``recommendation`` has no upstream source
+and ``description`` was dropped before it reached the report. This pass lets a
+connected **MCP client's model** draft that prose — without the framework ever
+calling an LLM API (posture B).
+
+1. :func:`prepare_report_writeup_tasks` — one task per report finding carrying
+   its structured data (severity, classification, affected code, root cause,
+   PoC) plus a ``summary`` task carrying the report meta + severity mix, each
+   with the target prose fields and instructions. No LLM call.
+2. The agent drafts the prose.
+3. :func:`apply_report_writeups` — fills only *blank* prose fields on the
+   matching ``report.json`` findings (and the exec summary / overview), never
+   overwriting prose the auditor already wrote. ``merge_report`` then preserves
+   these on any later rebuild.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from audit_core.models import (
+    ReportWriteupApplyResult,
+    ReportWriteupTask,
+    ReportWriteupTasks,
+)
+from audit_core.runner import log
+
+PHASE = "8C-proposals"
+
+_FINDING_FIELDS = ("title", "impact", "description", "attackScenario",
+                   "recommendation")
+_SUMMARY_FIELDS = ("executiveSummary", "systemOverview")
+
+_SCHEMA_HINT: dict[str, str] = {
+    "title": "string — concise finding title",
+    "impact": "string — concrete, quantified where possible",
+    "description": "string — 1-2 paragraph narrative of the vulnerability",
+    "attackScenario": "string — the step-by-step exploit path",
+    "recommendation": "string — the concrete fix",
+    "executiveSummary": "string — (summary task) narrative of the engagement",
+    "systemOverview": "string — (summary task) what the system does + trust model",
+}
+
+_INSTRUCTIONS = (
+    "Draft the report prose for this item from its structured data, grounded in "
+    "the affected source. Return a JSON object keyed by finding id (and "
+    "\"summary\" for the executive-summary task). Leave a field empty rather "
+    "than fabricate. These are drafts the auditor edits and signs off."
+)
+
+
+def _log(msg: str) -> None:
+    log(PHASE, msg)
+
+
+def prepare_report_writeup_tasks(
+    report_prep: dict,
+    *,
+    output_dir: Path | None = None,
+) -> dict:
+    """Prepare report-writeup tasks (posture-B *prepare* step). Deterministic,
+    no LLM call. Writes ``report-writeup-tasks.json`` when *output_dir* is
+    given."""
+    prefilled = report_prep.get("preFilled") or []
+    tasks: list[ReportWriteupTask] = []
+
+    for f in prefilled:
+        if not isinstance(f, dict):
+            continue
+        rid = str(f.get("assignedId") or f.get("findingId") or "")
+        tasks.append(ReportWriteupTask(
+            id=rid,
+            kind="finding",
+            targetFields=list(_FINDING_FIELDS),
+            context={
+                "severity": f.get("severity"),
+                "classification": f.get("classification"),
+                "affectedCode": f.get("affectedCode"),
+                "rootCause": f.get("rootCause"),
+                "poc": f.get("poc"),
+                "sourceId": f.get("sourceId"),
+                "existing": {k: f.get(k) for k in _FINDING_FIELDS if f.get(k)},
+            },
+            instructions=_INSTRUCTIONS,
+        ))
+
+    # One executive-summary / system-overview task from the report meta.
+    meta = report_prep.get("meta") or {}
+    if meta or prefilled:
+        sev_mix: dict[str, int] = {}
+        for f in prefilled:
+            if isinstance(f, dict):
+                sev = str(f.get("severity", "")).lower()
+                if sev:
+                    sev_mix[sev] = sev_mix.get(sev, 0) + 1
+        tasks.append(ReportWriteupTask(
+            id="summary",
+            kind="summary",
+            targetFields=list(_SUMMARY_FIELDS),
+            context={"meta": meta, "severityMix": sev_mix,
+                     "findingCount": len(prefilled)},
+            instructions=_INSTRUCTIONS,
+        ))
+
+    note = (
+        f"{len(tasks)} report-writeup task(s) prepared for the connected agent"
+        if tasks else "no report-prep findings — run 8A report-prep first"
+    )
+    _log(note)
+    result = ReportWriteupTasks(
+        tasks=tasks, taskCount=len(tasks), schemaHint=dict(_SCHEMA_HINT), notes=note,
+    )
+    if output_dir is not None:
+        out = output_dir / "report-writeup-tasks.json"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
+    return result.to_dict()
+
+
+def _normalise(proposals: object) -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    if isinstance(proposals, dict) and "proposals" in proposals:
+        proposals = proposals["proposals"]
+    if isinstance(proposals, list):
+        for r in proposals:
+            if isinstance(r, dict):
+                rid = str(r.get("id") or r.get("findingId") or "")
+                if rid:
+                    out[rid] = {k: v for k, v in r.items()
+                                if k not in ("id", "findingId")}
+    elif isinstance(proposals, dict):
+        for rid, v in proposals.items():
+            if isinstance(v, dict):
+                out[str(rid)] = v
+    return out
+
+
+def apply_report_writeups(
+    report: dict,
+    proposals: object,
+    *,
+    output_dir: Path | None = None,
+) -> dict:
+    """Apply drafted report prose (posture-B *apply* step).
+
+    Fills only *blank* prose fields on the matching ``report.json`` findings and
+    the executive summary / overview — never overwriting prose the auditor
+    already wrote. Requires an existing ``report.json`` (run 8C ``report-write``
+    first); a finding proposal for an unknown id is skipped.
+    """
+    findings = report.get("findings") or []
+    by_id = {str(f.get("id", "")): f for f in findings if isinstance(f, dict)}
+    props = _normalise(proposals)
+
+    applied: list[dict] = []
+    skipped: list[dict] = []
+    for rid, fields in props.items():
+        if rid == "summary":
+            set_keys = []
+            for key in _SUMMARY_FIELDS:
+                if fields.get(key) and not report.get(key):
+                    report[key] = fields[key]
+                    set_keys.append(key)
+            if set_keys:
+                applied.append({"id": "summary", "filledFields": set_keys})
+            else:
+                skipped.append({"id": "summary", "reason": "already written"})
+            continue
+        f = by_id.get(rid)
+        if f is None:
+            skipped.append({"id": rid, "reason": "unknown report finding id"})
+            continue
+        filled = []
+        for key in _FINDING_FIELDS:
+            if fields.get(key) and not f.get(key):
+                f[key] = fields[key]
+                filled.append(key)
+        if filled:
+            applied.append({"id": rid, "filledFields": filled})
+        else:
+            skipped.append({"id": rid, "reason": "no blank fields to fill"})
+
+    notes = (f"applied prose to {len(applied)} item(s); {len(skipped)} skipped")
+    _log(notes)
+    result = ReportWriteupApplyResult(
+        applied=applied, skipped=skipped, appliedCount=len(applied), notes=notes,
+    )
+    if output_dir is not None:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        (output_dir / "report.json").write_text(
+            json.dumps(report, indent=2) + "\n"
+        )
+        (output_dir / "report-writeups-applied.json").write_text(
+            json.dumps({**result.to_dict(), "proposals": props}, indent=2) + "\n"
+        )
+    return {"report": report, "apply": result.to_dict()}
