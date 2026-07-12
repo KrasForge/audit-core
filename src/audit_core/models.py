@@ -4,6 +4,41 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 
+# ── Degradation provenance (cross-phase) ───────────────────────────────────
+# "empty ≠ clean" made a first-class guarantee (#1290). Distinct from the
+# Phase 0.2 *code* Provenance model (commit/submodules/vendored deps): this
+# records what actually *ran* to produce an artefact, so a downstream consumer
+# can tell "the scanner found nothing" apart from "the scanner never ran".
+
+
+@dataclass
+class ToolRun:
+    """One tool the runner attempted for an artefact."""
+
+    name: str = ""
+    version: str = ""
+    ok: bool = False
+
+
+@dataclass
+class RunProvenance:
+    """Degradation provenance stamped on an artefact.
+
+    ``completeness`` is the fraction of attempted+skipped tools that ran and
+    succeeded (0..1); ``degraded`` is True whenever any tool was skipped or a
+    run tool failed. Populated centrally from ``which()``/``skip_tools``.
+    """
+
+    toolsRun: list[ToolRun] = field(default_factory=list)
+    toolsSkipped: list[str] = field(default_factory=list)
+    degraded: bool = False
+    completeness: float = 1.0
+    generatedAt: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
 # ── Phase 0 — scope.json ───────────────────────────────────────────────────
 
 
@@ -3377,6 +3412,10 @@ class Report:
     # value-flow.json (compatibility matrix, approval/Permit2 exposure, signature
     # semantics, return-value sites); empty when p1 found no such risks. (#1297)
     tokenCompatibility: dict = field(default_factory=dict)
+    # 8C.9 — degradation provenance for the report artefact: what actually ran
+    # across the pipeline. Feeds the auto "Coverage & Limitations" section so an
+    # empty/partial run reads as "unknown", not "clean". Default = full run. (#1290)
+    provenance: RunProvenance = field(default_factory=RunProvenance)
 
     def to_dict(self) -> dict:
         return asdict(self)
