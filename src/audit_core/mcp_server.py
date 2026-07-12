@@ -1651,27 +1651,153 @@ async def standard_static_analyzers(
     return await _write_and_return(p3 / "static-analysis.json", result.to_dict(), ctx)
 
 
-@mcp.tool()
-async def rounding_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.3 — Rounding / precision-direction findings.
+# ── uniform Phase-3.1 scan producers (table-driven) ─────────────────────────
+#
+# Every producer below shares one body: import the pass's ``scan_repo`` /
+# ``fold_into_static_analysis``, fold the new findings into
+# ``static-analysis.json`` and return the merged artefact. Rather than repeat
+# that ~10-line ``@mcp.tool()`` block 50+ times, they are generated from a table
+# so a new uniform scan is a single row. This mirrors the CLI's ``_SCAN_SPECS``
+# factory (the CLI↔MCP scan-parity test guards that both stay in lockstep).
+# Non-uniform producers (e.g. ``reentrancy``'s graph-facts wiring) keep their
+# own explicit ``@mcp.tool()`` definitions.
+_SCAN_TOOL_SPECS: tuple[tuple[str, str, str], ...] = (
+    ('rounding_scan', 'audit_core.phases.p3_automated_triage.rounding_scan',
+     'Phase 3.1.3 — Rounding / precision-direction findings.\n\n    Flags caller-favourable rounding and known-bad precision shapes, folding them\n    into static-analysis.json so they run through the triage and severity flow.\n    '),
+    ('oracle_scan', 'audit_core.phases.p3_automated_triage.oracle_scan',
+     'Phase 3.1.7 — Oracle safety (stale Chainlink answer, spot-price manipulation).'),
+    ('proxy_scan', 'audit_core.phases.p3_automated_triage.proxy_scan',
+     'Phase 3.1.10 — Proxy safety (disable-initializers, arbitrary delegatecall, storage gap).'),
+    ('dos_scan', 'audit_core.phases.p3_automated_triage.dos_scan',
+     'Phase 3.1.11 — Denial of service (unbounded state-array loops, calls in loops).'),
+    ('mev_scan', 'audit_core.phases.p3_automated_triage.mev_scan',
+     'Phase 3.1.12 — MEV / ordering (zero minimum-out swaps, block.timestamp deadlines).'),
+    ('lowlevel_scan', 'audit_core.phases.p3_automated_triage.lowlevel_scan',
+     'Phase 3.1.13 — Low-level call safety (unchecked returns, caller-controlled targets).'),
+    ('randomness_scan', 'audit_core.phases.p3_automated_triage.randomness_scan',
+     'Phase 3.1.14 — Randomness / time dependence (block-derived entropy, block.number clock).'),
+    ('vault_scan', 'audit_core.phases.p3_automated_triage.vault_scan',
+     'Phase 3.1.15 — ERC4626 vault safety (inflation attack, preview rounding).'),
+    ('governance_scan', 'audit_core.phases.p3_automated_triage.governance_scan',
+     'Phase 3.1.16 — Governance / flash-loan (live-balance voting, double execution).'),
+    ('bridge_scan', 'audit_core.phases.p3_automated_triage.bridge_scan',
+     'Phase 3.1.17 — Cross-chain / bridge safety (untrusted remote, blocking receive).'),
+    ('gas_scan', 'audit_core.phases.p3_automated_triage.gas_scan',
+     'Phase 3.1.18 — Gas / griefing depth (fixed-gas stipend sends, unbounded returndata).'),
+    ('validation_scan', 'audit_core.phases.p3_automated_triage.validation_scan',
+     'Phase 3.1.19 — Input validation (missing zero-address checks, unbounded approvals).'),
+    ('nft_scan', 'audit_core.phases.p3_automated_triage.nft_scan',
+     'Phase 3.1.20 — NFT safety (safe-mint reentrancy, ERC1155 batch length mismatch).'),
+    ('emergency_scan', 'audit_core.phases.p3_automated_triage.emergency_scan',
+     'Phase 3.1.21 — Emergency stop / pausability (pause without unpause, unprotected pause).'),
+    ('pragma_scan', 'audit_core.phases.p3_automated_triage.pragma_scan',
+     'Phase 3.1.22 — Compiler / pragma safety (floating pragma, pre-0.8 pragma).'),
+    ('ethvalue_scan', 'audit_core.phases.p3_automated_triage.ethvalue_scan',
+     'Phase 3.1.23 — ETH value accounting (msg.value in loop, locked ether).'),
+    ('storage_scan', 'audit_core.phases.p3_automated_triage.storage_scan',
+     'Phase 3.1.24 — Storage / memory safety (delete-mapping no-op, uninitialized pointer).'),
+    ('encoding_scan', 'audit_core.phases.p3_automated_triage.encoding_scan',
+     'Phase 3.1.25 — Encoding / assembly safety (encodePacked collision, code-size EOA gate).'),
+    ('context_hazard_scan', 'audit_core.phases.p3_automated_triage.context_hazard_scan',
+     'Phase 3.1.34 — Latent context hazards (immutable in upgradeable, tx.gasprice-dependent logic).'),
+    ('hook_scan', 'audit_core.phases.p3_automated_triage.hook_scan',
+     'Phase 3.1.35 — Uniswap V4 / singleton-AMM hook safety (callback auth, unsettled deltas, permission mismatch).'),
+    ('eip7702_scan', 'audit_core.phases.p3_automated_triage.eip7702_scan',
+     'Phase 3.1.36 — EIP-7702 delegated-EOA safety (broken is-EOA checks, storage collisions, unprotected init).'),
+    ('aa_scan', 'audit_core.phases.p3_automated_triage.aa_scan',
+     'Phase 3.1.37 — ERC-4337 account-abstraction depth (paymaster drain, EntryPoint checks, validation rules).'),
+    ('async_vault_scan', 'audit_core.phases.p3_automated_triage.async_vault_scan',
+     'Phase 3.1.38 — ERC-7540 async-vault safety (double-claim, controller auth, request-vs-claim pricing).'),
+    ('restaking_scan', 'audit_core.phases.p3_automated_triage.restaking_scan',
+     'Phase 3.1.39 — restaking / LST-LRT safety (withdrawal-queue accounting, exchange-rate donation, slashing rounding, delegation share math, collateral depeg).'),
+    ('intent_scan', 'audit_core.phases.p3_automated_triage.intent_scan',
+     'Phase 3.1.40 — ERC-7683 cross-chain intent settlement safety (unvalidated filler data, unbound settlement oracle, missing deadline enforcement, filler-controlled repayment).'),
+    ('modular_account_scan', 'audit_core.phases.p3_automated_triage.modular_account_scan',
+     'Phase 3.1.41 — ERC-6900 / ERC-7579 modular smart-account safety (unguarded module install, missing module-type check, validator selector bypass, unnamespaced module storage).'),
+    ('tba_scan', 'audit_core.phases.p3_automated_triage.tba_scan',
+     'Phase 3.1.42 — ERC-6551 token-bound-account safety (unauthorized execute, cached owner not following the NFT, signer validation without an owner check).'),
+    ('account_sig_scan', 'audit_core.phases.p3_automated_triage.account_sig_scan',
+     'Phase 3.1.43 — ERC-6492 / ERC-7739 smart-account signature validation (cross-account replay from missing account-domain binding, no ERC-6492 support for counterfactual signers).'),
+    ('xerc20_scan', 'audit_core.phases.p3_automated_triage.xerc20_scan',
+     'Phase 3.1.44 — ERC-7281 (xERC20) / ERC-7802 crosschain-token safety (mint/burn with no per-bridge rate limit, crosschainMint/Burn with no caller authorisation).'),
+    ('aa_ext_scan', 'audit_core.phases.p3_automated_triage.aa_ext_scan',
+     'Phase 3.1.45 — ERC-7710/7715 / ERC-7484 / ERC-7674 smart-account & approval extensions (delegation with no caveat enforcement, module install with no registry attestation, transient approval live across an external call).'),
+    ('erc3009_scan', 'audit_core.phases.p3_automated_triage.erc3009_scan',
+     'Phase 3.1.46 — ERC-3009 transferWithAuthorization safety (front-runnable integrator submit, authorization nonce not consumed, validity window not enforced).'),
+    ('erc2771_scan', 'audit_core.phases.p3_automated_triage.erc2771_scan',
+     'Phase 3.1.46b — ERC-2771 trusted-forwarder context spoofing (inconsistent _msgSender()/raw msg.sender identity, settable/over-trusted forwarder, _msgSender()/_msgData() override with no minimum-calldata-length guard).'),
+    ('safe_module_scan', 'audit_core.phases.p3_automated_triage.safe_module_scan',
+     'Phase 3.1.46c — Safe module / transaction-guard reachability (unguarded value-moving execTransactionFromModule, enableModule reachable from a non-owner/non-self path, checkTransaction guard that ignores the delegatecall operation, or a guard that can revert unconditionally and brick the Safe).'),
+    ('permit_scan', 'audit_core.phases.p3_automated_triage.permit_scan',
+     'Phase 3.1.48 — Permit2 + EIP-2612 permit safety (SignatureTransfer nonce not consumed, witness unbound, AllowanceTransfer expiration ignored, EIP-2612 permit-then-act front-run DoS).'),
+    ('token_standard_scan', 'audit_core.phases.p3_automated_triage.token_standard_scan',
+     'Phase 3.1.48 — emerging token-standard safety (ERC-6909 operator/allowance model, ERC-2981 royalty not enforced/unbounded, ERC-4907 rental expiry & setUser gate).'),
+    ('checkpoint_scan', 'audit_core.phases.p3_automated_triage.checkpoint_scan',
+     'Phase 3.1.46a — governance checkpoint accounting (hand-rolled checkpoint binary-search off-by-one vs OZ Checkpoints; ERC20Votes transfer hook that never moves delegated voting power).'),
+    ('transient_scan', 'audit_core.phases.p3_automated_triage.transient_scan',
+     'Phase 3.1.48 — Transient-storage (EIP-1153) failure modes (TSTORE lock/flag not cleared on every exit path so it persists within the tx, transient approval/auth surviving intra-tx).'),
+    ('attested_settlement_scan', 'audit_core.phases.p3_automated_triage.attested_settlement_scan',
+     'Phase 3.1.49 — off-chain-attested reward settlement / Merkle-distributor safety (live root swappable with no timelock/delay → retroactive dilution/redirect, claim payout to msg.sender/arbitrary `to` instead of the proof-committed earner, index-only nullifier replayable across root updates, deadline-less unclaimed-funds sweep seizing valid claims).'),
+    ('code_hygiene_scan', 'audit_core.phases.p3_automated_triage.code_hygiene_scan',
+     'Phase 3.1 — code-hygiene class 34 dedicated pattern-matches: evaluation-order-dependent statements (34.3) and hardcoded constants / magic numbers (34.6). Low severity. The wrapped-tool rows (34.1/34.2/34.4/34.5/34.7/34.8) are normalized inside standard_static_analyzers.'),
+    ('vyper_scan', 'audit_core.phases.p3_automated_triage.vyper_scan',
+     'Phase 3.1.47 — Vyper compiler version-advisory (known-bad @nonreentrant range 0.2.15-0.3.0, floating version pragma).'),
+    ('precompile_crypto_scan', 'audit_core.phases.p3_automated_triage.precompile_crypto_scan',
+     'Phase 3.1.49 — crypto-precompile / on-chain-verifier missing guards (BN254 0x06/0x07/0x08 unchecked success flag / pairing not required == 1 / point not on-curve, BLS12-381 EIP-2537 subgroup check missing, P-256 RIP-7212 low-s / pubkey not validated, WebAuthn challenge not bound, ZK proof with no nullifier / public input not context-bound). The soundness half (correct pairing equation / Fiat-Shamir / trusted setup) stays 4.19 review.'),
+    ('fiat_shamir_scan', 'audit_core.phases.p3_automated_triage.fiat_shamir_scan',
+     'Phase 3.1.50 — Fiat-Shamir transcript-completeness (taxonomy 16.7, the "Frozen Heart" class). For a PLONK / Halo2 / Nova / Bulletproofs verifier, enumerate the values the challenge transcript should absorb (all public inputs + every prover commitment / round message) and flag any not absorbed before its challenge is drawn (fiat-shamir-incomplete-transcript). When the transcript can\'t be statically reconstructed, emit a fiat-shamir-review-checklist (absorbed-vs-expected) for 4.19 / 5.12 expert review rather than a false pass. Groth16 has no Fiat-Shamir transform → no finding. Maps to zk-proof-forgery.'),
+    ('identifier_scan', 'audit_core.phases.p3_automated_triage.identifier_scan',
+     'Phase 3.1.33 — Identifier / name safety (state-variable shadowing, confusable homoglyphs).'),
+    ('account_compat_scan', 'audit_core.phases.p3_automated_triage.account_compat_scan',
+     'Phase 3.1.32 — Smart-account assumptions (unsafe ERC721 transferFrom, ecrecover-only auth).'),
+    ('oracle_guard_scan', 'audit_core.phases.p3_automated_triage.oracle_guard_scan',
+     'Phase 3.1.31 — Oracle answer validation (chainlink min/max bounds, L2 sequencer uptime).'),
+    ('unicode_scan', 'audit_core.phases.p3_automated_triage.unicode_scan',
+     'Phase 3.1.30 — Unicode source safety (Trojan Source bidi controls, invisible characters).'),
+    ('gasparam_scan', 'audit_core.phases.p3_automated_triage.gasparam_scan',
+     'Phase 3.1.29 — Gas parameter / gas dependence (hardcoded call gas, gasleft branch).'),
+    ('balance_scan', 'audit_core.phases.p3_automated_triage.balance_scan',
+     'Phase 3.1.28 — Balance assumption / forced ether (self-balance accounting, strict balance equality).'),
+    ('erc20_scan', 'audit_core.phases.p3_automated_triage.erc20_scan',
+     'Phase 3.1.27 — ERC20 return-value safety (unchecked transfer / transferFrom / approve).'),
+    ('scan_all', 'audit_core.phases.p3_automated_triage.scan_all',
+     'Phase 3.1.26 — Run every source-level detector pass and merge into static-analysis.json.'),
+    ('access_scan', 'audit_core.phases.p3_automated_triage.access_scan',
+     'Phase 3.1.9 — Access control (unprotected init, tx.origin auth, unguarded setters).'),
+    ('arithmetic_scan', 'audit_core.phases.p3_automated_triage.arithmetic_scan',
+     'Phase 3.1.8 — Arithmetic safety (unsafe downcast / truncation).'),
+)
 
-    Flags caller-favourable rounding and known-bad precision shapes, folding them
-    into static-analysis.json so they run through the triage and severity flow.
+
+def _register_scan_tool(name: str, module: str, doc: str) -> None:
+    """Build and register one uniform Phase-3.1 scan producer (see _SCAN_TOOL_SPECS).
+
+    The generated coroutine keeps the exact name / docstring / signature the
+    hand-written tools had, so the registered MCP surface — and the historical
+    ``from audit_core.mcp_server import <name>`` import path used by the tests —
+    is unchanged.
     """
-    from audit_core.phases.p3_automated_triage.rounding_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
+    async def _scan_tool(
+        repo: str,
+        output_dir: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict:
+        import importlib
+        mod = importlib.import_module(module)
+        r, o = _resolve(repo, output_dir)
+        sa_path = o / "p3_automated_triage" / "static-analysis.json"
+        existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
+        data = mod.fold_into_static_analysis(existing, mod.scan_repo(r))
+        return await _write_and_return(sa_path, data, ctx)
 
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
+    _scan_tool.__name__ = name
+    _scan_tool.__qualname__ = name
+    _scan_tool.__doc__ = doc
+    globals()[name] = mcp.tool()(_scan_tool)
+
+
+for _scan_name, _scan_module, _scan_doc in _SCAN_TOOL_SPECS:
+    _register_scan_tool(_scan_name, _scan_module, _scan_doc)
 
 
 @mcp.tool()
@@ -1704,937 +1830,6 @@ async def reentrancy(
 
 
 @mcp.tool()
-async def oracle_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.7 — Oracle safety (stale Chainlink answer, spot-price manipulation)."""
-    from audit_core.phases.p3_automated_triage.oracle_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def proxy_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.10 — Proxy safety (disable-initializers, arbitrary delegatecall, storage gap)."""
-    from audit_core.phases.p3_automated_triage.proxy_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def dos_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.11 — Denial of service (unbounded state-array loops, calls in loops)."""
-    from audit_core.phases.p3_automated_triage.dos_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def mev_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.12 — MEV / ordering (zero minimum-out swaps, block.timestamp deadlines)."""
-    from audit_core.phases.p3_automated_triage.mev_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def lowlevel_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.13 — Low-level call safety (unchecked returns, caller-controlled targets)."""
-    from audit_core.phases.p3_automated_triage.lowlevel_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def randomness_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.14 — Randomness / time dependence (block-derived entropy, block.number clock)."""
-    from audit_core.phases.p3_automated_triage.randomness_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def vault_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.15 — ERC4626 vault safety (inflation attack, preview rounding)."""
-    from audit_core.phases.p3_automated_triage.vault_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def governance_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.16 — Governance / flash-loan (live-balance voting, double execution)."""
-    from audit_core.phases.p3_automated_triage.governance_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def bridge_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.17 — Cross-chain / bridge safety (untrusted remote, blocking receive)."""
-    from audit_core.phases.p3_automated_triage.bridge_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def gas_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.18 — Gas / griefing depth (fixed-gas stipend sends, unbounded returndata)."""
-    from audit_core.phases.p3_automated_triage.gas_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def validation_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.19 — Input validation (missing zero-address checks, unbounded approvals)."""
-    from audit_core.phases.p3_automated_triage.validation_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def nft_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.20 — NFT safety (safe-mint reentrancy, ERC1155 batch length mismatch)."""
-    from audit_core.phases.p3_automated_triage.nft_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def emergency_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.21 — Emergency stop / pausability (pause without unpause, unprotected pause)."""
-    from audit_core.phases.p3_automated_triage.emergency_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def pragma_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.22 — Compiler / pragma safety (floating pragma, pre-0.8 pragma)."""
-    from audit_core.phases.p3_automated_triage.pragma_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def ethvalue_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.23 — ETH value accounting (msg.value in loop, locked ether)."""
-    from audit_core.phases.p3_automated_triage.ethvalue_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def storage_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.24 — Storage / memory safety (delete-mapping no-op, uninitialized pointer)."""
-    from audit_core.phases.p3_automated_triage.storage_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def encoding_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.25 — Encoding / assembly safety (encodePacked collision, code-size EOA gate)."""
-    from audit_core.phases.p3_automated_triage.encoding_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def context_hazard_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.34 — Latent context hazards (immutable in upgradeable, tx.gasprice-dependent logic)."""
-    from audit_core.phases.p3_automated_triage.context_hazard_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def hook_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.35 — Uniswap V4 / singleton-AMM hook safety (callback auth, unsettled deltas, permission mismatch)."""
-    from audit_core.phases.p3_automated_triage.hook_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def eip7702_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.36 — EIP-7702 delegated-EOA safety (broken is-EOA checks, storage collisions, unprotected init)."""
-    from audit_core.phases.p3_automated_triage.eip7702_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def aa_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.37 — ERC-4337 account-abstraction depth (paymaster drain, EntryPoint checks, validation rules)."""
-    from audit_core.phases.p3_automated_triage.aa_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def async_vault_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.38 — ERC-7540 async-vault safety (double-claim, controller auth, request-vs-claim pricing)."""
-    from audit_core.phases.p3_automated_triage.async_vault_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def restaking_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.39 — restaking / LST-LRT safety (withdrawal-queue accounting, exchange-rate donation, slashing rounding, delegation share math, collateral depeg)."""
-    from audit_core.phases.p3_automated_triage.restaking_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def intent_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.40 — ERC-7683 cross-chain intent settlement safety (unvalidated filler data, unbound settlement oracle, missing deadline enforcement, filler-controlled repayment)."""
-    from audit_core.phases.p3_automated_triage.intent_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def modular_account_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.41 — ERC-6900 / ERC-7579 modular smart-account safety (unguarded module install, missing module-type check, validator selector bypass, unnamespaced module storage)."""
-    from audit_core.phases.p3_automated_triage.modular_account_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def tba_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.42 — ERC-6551 token-bound-account safety (unauthorized execute, cached owner not following the NFT, signer validation without an owner check)."""
-    from audit_core.phases.p3_automated_triage.tba_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def account_sig_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.43 — ERC-6492 / ERC-7739 smart-account signature validation (cross-account replay from missing account-domain binding, no ERC-6492 support for counterfactual signers)."""
-    from audit_core.phases.p3_automated_triage.account_sig_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def xerc20_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.44 — ERC-7281 (xERC20) / ERC-7802 crosschain-token safety (mint/burn with no per-bridge rate limit, crosschainMint/Burn with no caller authorisation)."""
-    from audit_core.phases.p3_automated_triage.xerc20_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def aa_ext_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.45 — ERC-7710/7715 / ERC-7484 / ERC-7674 smart-account & approval extensions (delegation with no caveat enforcement, module install with no registry attestation, transient approval live across an external call)."""
-    from audit_core.phases.p3_automated_triage.aa_ext_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def erc3009_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.46 — ERC-3009 transferWithAuthorization safety (front-runnable integrator submit, authorization nonce not consumed, validity window not enforced)."""
-    from audit_core.phases.p3_automated_triage.erc3009_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def erc2771_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.46b — ERC-2771 trusted-forwarder context spoofing (inconsistent _msgSender()/raw msg.sender identity, settable/over-trusted forwarder, _msgSender()/_msgData() override with no minimum-calldata-length guard)."""
-    from audit_core.phases.p3_automated_triage.erc2771_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def safe_module_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.46c — Safe module / transaction-guard reachability (unguarded value-moving execTransactionFromModule, enableModule reachable from a non-owner/non-self path, checkTransaction guard that ignores the delegatecall operation, or a guard that can revert unconditionally and brick the Safe)."""
-    from audit_core.phases.p3_automated_triage.safe_module_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def permit_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.48 — Permit2 + EIP-2612 permit safety (SignatureTransfer nonce not consumed, witness unbound, AllowanceTransfer expiration ignored, EIP-2612 permit-then-act front-run DoS)."""
-    from audit_core.phases.p3_automated_triage.permit_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def token_standard_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.48 — emerging token-standard safety (ERC-6909 operator/allowance model, ERC-2981 royalty not enforced/unbounded, ERC-4907 rental expiry & setUser gate)."""
-    from audit_core.phases.p3_automated_triage.token_standard_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def checkpoint_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.46a — governance checkpoint accounting (hand-rolled checkpoint binary-search off-by-one vs OZ Checkpoints; ERC20Votes transfer hook that never moves delegated voting power)."""
-    from audit_core.phases.p3_automated_triage.checkpoint_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def transient_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.48 — Transient-storage (EIP-1153) failure modes (TSTORE lock/flag not cleared on every exit path so it persists within the tx, transient approval/auth surviving intra-tx)."""
-    from audit_core.phases.p3_automated_triage.transient_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def attested_settlement_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.49 — off-chain-attested reward settlement / Merkle-distributor safety (live root swappable with no timelock/delay → retroactive dilution/redirect, claim payout to msg.sender/arbitrary `to` instead of the proof-committed earner, index-only nullifier replayable across root updates, deadline-less unclaimed-funds sweep seizing valid claims)."""
-    from audit_core.phases.p3_automated_triage.attested_settlement_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def code_hygiene_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1 — code-hygiene class 34 dedicated pattern-matches: evaluation-order-dependent statements (34.3) and hardcoded constants / magic numbers (34.6). Low severity. The wrapped-tool rows (34.1/34.2/34.4/34.5/34.7/34.8) are normalized inside standard_static_analyzers."""
-    from audit_core.phases.p3_automated_triage.code_hygiene_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def vyper_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.47 — Vyper compiler version-advisory (known-bad @nonreentrant range 0.2.15-0.3.0, floating version pragma)."""
-    from audit_core.phases.p3_automated_triage.vyper_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def precompile_crypto_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.49 — crypto-precompile / on-chain-verifier missing guards (BN254 0x06/0x07/0x08 unchecked success flag / pairing not required == 1 / point not on-curve, BLS12-381 EIP-2537 subgroup check missing, P-256 RIP-7212 low-s / pubkey not validated, WebAuthn challenge not bound, ZK proof with no nullifier / public input not context-bound). The soundness half (correct pairing equation / Fiat-Shamir / trusted setup) stays 4.19 review."""
-    from audit_core.phases.p3_automated_triage.precompile_crypto_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def fiat_shamir_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.50 — Fiat-Shamir transcript-completeness (taxonomy 16.7, the "Frozen Heart" class). For a PLONK / Halo2 / Nova / Bulletproofs verifier, enumerate the values the challenge transcript should absorb (all public inputs + every prover commitment / round message) and flag any not absorbed before its challenge is drawn (fiat-shamir-incomplete-transcript). When the transcript can't be statically reconstructed, emit a fiat-shamir-review-checklist (absorbed-vs-expected) for 4.19 / 5.12 expert review rather than a false pass. Groth16 has no Fiat-Shamir transform → no finding. Maps to zk-proof-forgery."""
-    from audit_core.phases.p3_automated_triage.fiat_shamir_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def identifier_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.33 — Identifier / name safety (state-variable shadowing, confusable homoglyphs)."""
-    from audit_core.phases.p3_automated_triage.identifier_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def account_compat_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.32 — Smart-account assumptions (unsafe ERC721 transferFrom, ecrecover-only auth)."""
-    from audit_core.phases.p3_automated_triage.account_compat_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def oracle_guard_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.31 — Oracle answer validation (chainlink min/max bounds, L2 sequencer uptime)."""
-    from audit_core.phases.p3_automated_triage.oracle_guard_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def unicode_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.30 — Unicode source safety (Trojan Source bidi controls, invisible characters)."""
-    from audit_core.phases.p3_automated_triage.unicode_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def gasparam_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.29 — Gas parameter / gas dependence (hardcoded call gas, gasleft branch)."""
-    from audit_core.phases.p3_automated_triage.gasparam_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def balance_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.28 — Balance assumption / forced ether (self-balance accounting, strict balance equality)."""
-    from audit_core.phases.p3_automated_triage.balance_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def erc20_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.27 — ERC20 return-value safety (unchecked transfer / transferFrom / approve)."""
-    from audit_core.phases.p3_automated_triage.erc20_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def scan_all(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.26 — Run every source-level detector pass and merge into static-analysis.json."""
-    from audit_core.phases.p3_automated_triage.scan_all import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
 async def detector_benchmark(
     output_dir: str | None = None,
     ctx: Context | None = None,
@@ -2650,44 +1845,6 @@ async def detector_benchmark(
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(result, indent=2))
     return result
-
-
-@mcp.tool()
-async def access_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.9 — Access control (unprotected init, tx.origin auth, unguarded setters)."""
-    from audit_core.phases.p3_automated_triage.access_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
-
-
-@mcp.tool()
-async def arithmetic_scan(
-    repo: str,
-    output_dir: str | None = None,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.8 — Arithmetic safety (unsafe downcast / truncation)."""
-    from audit_core.phases.p3_automated_triage.arithmetic_scan import (
-        fold_into_static_analysis,
-        scan_repo,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    sa_path = o / "p3_automated_triage" / "static-analysis.json"
-    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
-    data = fold_into_static_analysis(existing, scan_repo(r))
-    return await _write_and_return(sa_path, data, ctx)
 
 
 async def _token_signature_scan(
