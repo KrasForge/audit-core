@@ -3942,6 +3942,173 @@ async def apply_finding_proposals(
 
 
 @mcp.tool()
+async def prepare_severity_decisions(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 7C — prepare severity-decision tasks (MCP prepare step).
+
+    Assembles one task per finding carrying the 7A prep signals (rubric, typical
+    severity, calibrated confidence, triage pre-fills) and the 7B calibration
+    signals (severity suggestion, the prior llmSeverity + severityReasoning,
+    chain rationale, warnings). The framework does NOT call an LLM: **you (the
+    connected agent) weigh the signals** and call ``apply_severity_decisions``
+    with a proposed finalSeverity + justification per findingId. Writes
+    severity-decision-tasks.json. Reads severity-prep.json, severity-calibration.json.
+    """
+    from audit_core.phases.p7_severity_triage.severity_proposals import (
+        prepare_severity_decision_tasks,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p7 = o / "p7_severity_triage"
+    sp = _upstream(o, "p7_severity_triage", "severity-prep.json")
+    sc = _upstream(o, "p7_severity_triage", "severity-calibration.json")
+    result = prepare_severity_decision_tasks(sp, sc, output_dir=p7)
+    return await _write_and_return(p7 / "severity-decision-tasks.json", result, ctx)
+
+
+@mcp.tool()
+async def apply_severity_decisions(
+    repo: str,
+    proposals: list,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 7C — apply your proposed final severities (MCP apply step).
+
+    Writes finalSeverity / justification / overrides onto the matching
+    triaged-findings.json records (free-form keys the 7C merge preserves), never
+    overwriting a finalSeverity the auditor already set. *proposals* is a list of
+    ``{"findingId": "...", "finalSeverity": "...", "justification": "...",
+    "overrides": [...]}``.
+    """
+    from audit_core.phases.p7_severity_triage.severity_proposals import (
+        apply_severity_decisions as _apply_sd,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p7 = o / "p7_severity_triage"
+    triaged = _upstream(o, "p7_severity_triage", "triaged-findings.json")
+    result = _apply_sd(triaged, proposals, output_dir=p7)
+    return await _write_and_return(
+        p7 / "severity-decisions-applied.json", result["apply"], ctx
+    )
+
+
+@mcp.tool()
+async def prepare_report_writeups(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 8C — prepare report-writeup tasks (MCP prepare step).
+
+    Assembles one task per report finding (its severity, classification,
+    affected code, root cause, PoC) plus a ``summary`` task (report meta +
+    severity mix) with the target prose fields (title/impact/description/
+    attackScenario/recommendation, executiveSummary/systemOverview). The
+    framework does NOT call an LLM: **you (the connected agent) draft the prose**
+    and call ``apply_report_writeups``. Writes report-writeup-tasks.json. Reads
+    report-prep.json.
+    """
+    from audit_core.phases.p8_reporting.report_proposals import (
+        prepare_report_writeup_tasks,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p8 = o / "p8_reporting"
+    report_prep = _upstream(o, "p8_reporting", "report-prep.json")
+    result = prepare_report_writeup_tasks(report_prep, output_dir=p8)
+    return await _write_and_return(p8 / "report-writeup-tasks.json", result, ctx)
+
+
+@mcp.tool()
+async def apply_report_writeups(
+    repo: str,
+    proposals: list,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 8C — apply your drafted report prose (MCP apply step).
+
+    Fills only *blank* prose fields on the matching report.json findings (and the
+    executive summary / overview), never overwriting prose the auditor wrote.
+    Requires an existing report.json (run report_write first). *proposals* is a
+    list keyed by report finding id (and ``{"id": "summary", ...}`` for the
+    executive summary).
+    """
+    from audit_core.phases.p8_reporting.report_proposals import (
+        apply_report_writeups as _apply_rw,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p8 = o / "p8_reporting"
+    report = _upstream(o, "p8_reporting", "report.json")
+    result = _apply_rw(report, proposals, output_dir=p8)
+    return await _write_and_return(
+        p8 / "report-writeups-applied.json", result["apply"], ctx
+    )
+
+
+@mcp.tool()
+async def prepare_rootcause_verdicts(
+    repo: str,
+    output_dir: str | None = None,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 9 — prepare fix-review tasks (MCP prepare step).
+
+    Assembles one task per fixed finding carrying the fix diff (git show of the
+    fix commit), the finding's rootCause (from triaged-findings), and the PoC
+    re-run result. The framework does NOT call an LLM: **you (the connected
+    agent) judge whether each fix addresses the root cause or only the symptom**
+    and call ``apply_rootcause_verdicts``. Writes rootcause-verdict-tasks.json.
+    Reads remediation.json and triaged-findings.json.
+    """
+    from audit_core.phases.p9_remediation.fix_verdict_proposals import (
+        prepare_rootcause_verdict_tasks,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p9 = o / "p9_remediation"
+    remediation = _upstream(o, "p9_remediation", "remediation.json")
+    triaged = _upstream(o, "p7_severity_triage", "triaged-findings.json")
+    result = prepare_rootcause_verdict_tasks(
+        remediation, triaged, repo=r, skip_tools=skip_tools, output_dir=p9,
+    )
+    return await _write_and_return(p9 / "rootcause-verdict-tasks.json", result, ctx)
+
+
+@mcp.tool()
+async def apply_rootcause_verdicts(
+    repo: str,
+    proposals: list,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 9 — apply your fix-review verdicts (MCP apply step).
+
+    Records ``{rootCauseVerdict, rootCauseRationale}`` per finding in a durable
+    rootcause-verdicts.json overlay, never overwriting an existing verdict. This
+    is corroborating evidence for the auditor's remediation statuses; it does not
+    change the derived accept/reject. *proposals* is a list of
+    ``{"findingId": "...", "rootCauseVerdict": "fixed-root-cause|symptom-only|
+    new-issue", "rootCauseRationale": "..."}``.
+    """
+    from audit_core.phases.p9_remediation.fix_verdict_proposals import (
+        apply_rootcause_verdicts as _apply_rcv,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p9 = o / "p9_remediation"
+    result = _apply_rcv(proposals, output_dir=p9)
+    return await _write_and_return(p9 / "rootcause-verdicts.json", result, ctx)
+
+
+@mcp.tool()
 async def exploit_chains(
     repo: str,
     output_dir: str | None = None,
@@ -4577,6 +4744,12 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "author-field-proposals.json": ("p6_exploit_development", "6C author-field proposals applied to validated-findings (MCP apply step, audit trail)"),
     "finding-proposal-tasks.json": ("p4_manual_review", "4C finding-proposal tasks from the review work-queue for a connected agent (MCP prepare step)"),
     "finding-proposals-applied.json": ("p4_manual_review", "4C finding proposals applied to findings.json as status=proposed (MCP apply step, audit trail)"),
+    "severity-decision-tasks.json": ("p7_severity_triage", "7C severity-decision tasks (7A/7B signals) for a connected agent (MCP prepare step)"),
+    "severity-decisions-applied.json": ("p7_severity_triage", "7C finalSeverity/justification proposals applied to triaged-findings (MCP apply step, audit trail)"),
+    "report-writeup-tasks.json": ("p8_reporting", "8C report-writeup tasks (per-finding prose + summary) for a connected agent (MCP prepare step)"),
+    "report-writeups-applied.json": ("p8_reporting", "8C report prose applied to report.json, fill-blank-only (MCP apply step, audit trail)"),
+    "rootcause-verdict-tasks.json": ("p9_remediation", "9 fix-review tasks (diff + rootCause + PoC result) for a connected agent (MCP prepare step)"),
+    "rootcause-verdicts.json": ("p9_remediation", "9 root-cause fix verdicts overlay (fixed-root-cause/symptom-only/new-issue) from the connected agent (MCP apply step)"),
     "severity-prep.json": ("p7_severity_triage", "Severity prep: impact, confidence, rubrics"),
     "severity-calibration.json": ("p7_severity_triage", "Severity calibration: chains, conditions"),
     "triaged-findings.json": ("p7_severity_triage", "Triaged findings: final severity, impact, economics"),
