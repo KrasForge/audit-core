@@ -109,3 +109,46 @@ class TestServerGating:
         assert "p3" in out["groups"] and "p3-scan:erc" in out["groups"]
         assert out["groups"]["p3-scan:core"]["count"] > 0
         assert "core" in out["alwaysOn"]
+
+
+# ── response verbosity / terse mode (token efficiency) ───────────────────────
+@pytest.fixture
+def terse_reset():
+    import audit_core.mcp_server as m
+    yield m
+    m._terse = False
+
+
+class TestTerseMode:
+    _DATA = {
+        "runs": [
+            {"tool": "oracle-scan", "findings": [{"x": 1}, {"x": 2}]},
+            {"tool": "dos-scan", "findings": [{"x": 3}]},
+        ],
+        "notes": "n", "degraded": False,
+    }
+
+    def test_digest_rolls_up_findings(self):
+        import audit_core.mcp_server as m
+        dig = m._digest(self._DATA)
+        assert dig["runs"] == 2               # list → count
+        assert dig["_findingsTotal"] == 3     # summed across runs
+        assert dig["degraded"] is False
+
+    def test_full_vs_terse_write_and_return(self, tmp_path, terse_reset):
+        m = terse_reset
+        p = tmp_path / "static-analysis.json"
+        m._terse = False
+        full = asyncio.run(m._write_and_return(p, self._DATA, None))
+        assert full == self._DATA                       # full artifact returned
+        m._terse = True
+        terse = asyncio.run(m._write_and_return(p, self._DATA, None))
+        assert "summary" in terse and "runs" not in terse   # digest, not full data
+        assert terse["resource"] == "audit://static-analysis.json"
+        assert terse["summary"]["_findingsTotal"] == 3
+        assert p.is_file()                              # artifact still on disk both ways
+
+    def test_set_verbosity_tool(self, terse_reset):
+        m = terse_reset
+        assert m.set_verbosity("terse") == {"mode": "terse"} and m._terse is True
+        assert m.set_verbosity("full") == {"mode": "full"} and m._terse is False

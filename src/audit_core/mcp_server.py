@@ -90,6 +90,55 @@ def _load_findings(path: Path) -> list[dict]:
     return []
 
 
+# ── Response verbosity (token efficiency) ───────────────────────────────────
+#
+# Every tool writes its artifact to disk AND (by default) returns the full JSON,
+# so an agent driving many phases accumulates the whole of each artifact —
+# static-analysis.json is re-returned in full by every scan. In *terse* mode a
+# tool returns a compact digest + the ``audit://`` resource URI instead; the
+# agent reads the full artifact via that resource only when it needs detail.
+# Opt-in (default full, unchanged behaviour); toggle with ``set_verbosity`` or
+# ``--terse`` / AUDIT_CORE_MCP_TERSE at startup.
+_terse: bool = False
+
+
+def _digest(data: object) -> object:
+    """A compact summary of an artifact: scalars kept, lists → counts, nested
+    dicts → key count. Adds a ``_findingsTotal`` roll-up for the
+    static-analysis.json shape (findings live under ``runs[].findings``)."""
+    if isinstance(data, list):
+        return {"count": len(data)}
+    if not isinstance(data, dict):
+        return data
+    out: dict = {}
+    for k, v in data.items():
+        if isinstance(v, list):
+            out[k] = len(v)
+        elif isinstance(v, dict):
+            out[k] = {"keys": len(v)}
+        elif isinstance(v, str):
+            out[k] = v if len(v) <= 200 else v[:197] + "..."
+        else:
+            out[k] = v
+    runs = data.get("runs")
+    if isinstance(runs, list):
+        out["_findingsTotal"] = sum(
+            len(r.get("findings", [])) for r in runs if isinstance(r, dict)
+        )
+    return out
+
+
+def _terse_result(data: object, *, resource: str | None = None,
+                  artifact: str | None = None) -> dict:
+    """Wrap *data* as ``{summary, resource, artifact}`` for terse mode."""
+    env: dict = {"summary": _digest(data)}
+    if resource:
+        env["resource"] = resource
+    if artifact:
+        env["artifact"] = artifact
+    return env
+
+
 async def _write_and_return(path: Path, data: dict, ctx: Context | None = None) -> dict:
     from audit_core.render import render as _render_md
 
@@ -106,6 +155,11 @@ async def _write_and_return(path: Path, data: dict, ctx: Context | None = None) 
             )
         except Exception:
             pass  # no active subscription — safe to ignore
+    if _terse:
+        return _terse_result(
+            data, resource=f"audit://{path.name}",
+            artifact=f"{path.parent.name}/{path.name}",
+        )
     return data
 
 
@@ -139,7 +193,10 @@ def export_sarif(output_dir: str) -> dict:
 
     out = Path(output_dir).resolve()
     write_sarif(out)
-    return build_sarif(out)
+    doc = build_sarif(out)
+    if _terse:
+        return _terse_result(doc, artifact=str(out / "findings.sarif"))
+    return doc
 
 
 @mcp.tool()
@@ -1841,10 +1898,14 @@ async def detector_benchmark(
     )
 
     result = run_benchmark().to_dict()
+    artifact = None
     if output_dir is not None:
         out = Path(output_dir).expanduser().resolve() / "detector-benchmark.json"
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(result, indent=2))
+        artifact = str(out)
+    if _terse:
+        return _terse_result(result, artifact=artifact)
     return result
 
 
@@ -4854,8 +4915,23 @@ async def set_phase(phase: str, ctx: Context | None = None) -> dict:
     }
 
 
+@mcp.tool()
+def set_verbosity(mode: str) -> dict:
+    """Set how much each tool returns — ``full`` or ``terse``.
+
+    In ``terse`` mode a tool returns a compact digest (counts + the ``audit://``
+    resource URI) instead of the full artifact JSON, which it still writes to
+    disk. Read the full artifact via its ``audit://<name>`` resource only when
+    you need finding-level detail. ``full`` (default) returns the whole artifact
+    inline. Saves large amounts of context over a multi-phase audit — the same
+    ``static-analysis.json`` is otherwise re-returned in full by every scan."""
+    global _terse
+    _terse = str(mode).strip().lower() in ("terse", "digest", "summary", "1", "true", "on")
+    return {"mode": "terse" if _terse else "full"}
+
+
 # Snapshot the full registry once, at import time, after every tool (including
-# the two above) is registered. All gating filters from this immutable snapshot.
+# the control tools above) is registered. All gating filters from this snapshot.
 _ALL_TOOLS: dict = dict(mcp._tool_manager._tools)
 _GROUP_MAP: dict[str, str] = mcp_phases.build_group_map(_ALL_TOOLS)
 _active_groups: set[str] | None = None
@@ -4879,14 +4955,18 @@ def main() -> None:
     import sys
 
     # Allow --output-dir to set the resource root
-    global _resource_root, _active_groups
+    global _resource_root, _active_groups, _terse
     args = sys.argv[1:]
     phase_selector = os.environ.get("AUDIT_CORE_MCP_PHASES")
+    if os.environ.get("AUDIT_CORE_MCP_TERSE", "").strip().lower() in ("1", "true", "on", "terse"):
+        _terse = True
     for i, arg in enumerate(args):
         if arg == "--output-dir" and i + 1 < len(args):
             _resource_root = Path(args[i + 1]).resolve()
         elif arg == "--phase" and i + 1 < len(args):
             phase_selector = args[i + 1]
+        elif arg == "--terse":
+            _terse = True
 
     # Opt-in phase gating: narrow the exposed tools to the selected phase(s).
     # Unset / "all" leaves the full surface exposed (unchanged behaviour).
