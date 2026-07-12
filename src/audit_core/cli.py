@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import Callable
 from datetime import UTC
 from pathlib import Path
 
@@ -2893,24 +2894,6 @@ def _fold_scan_into_static_analysis(args: argparse.Namespace, findings, tool: st
     _emit(sa_path, fold_into_static_analysis(existing, findings, tool))
 
 
-def _cmd_oracle_scan(args: argparse.Namespace) -> None:
-    from audit_core.phases.p3_automated_triage.oracle_scan import scan_repo
-
-    repo: Path = args.repo.resolve()
-    if not repo.is_dir():
-        sys.exit(f"error: {repo} is not a directory")
-    _fold_scan_into_static_analysis(args, scan_repo(repo), "oracle-scan")
-
-
-def _cmd_arithmetic_scan(args: argparse.Namespace) -> None:
-    from audit_core.phases.p3_automated_triage.arithmetic_scan import scan_repo
-
-    repo: Path = args.repo.resolve()
-    if not repo.is_dir():
-        sys.exit(f"error: {repo} is not a directory")
-    _fold_scan_into_static_analysis(args, scan_repo(repo), "arithmetic-scan")
-
-
 def _cmd_access_scan(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.access_scan import scan_repo
 
@@ -2920,15 +2903,6 @@ def _cmd_access_scan(args: argparse.Namespace) -> None:
     _fold_scan_into_static_analysis(args, scan_repo(repo), "access-scan")
 
 
-def _cmd_proxy_scan(args: argparse.Namespace) -> None:
-    from audit_core.phases.p3_automated_triage.proxy_scan import scan_repo
-
-    repo: Path = args.repo.resolve()
-    if not repo.is_dir():
-        sys.exit(f"error: {repo} is not a directory")
-    _fold_scan_into_static_analysis(args, scan_repo(repo), "proxy-scan")
-
-
 def _cmd_dos_scan(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.dos_scan import scan_repo
 
@@ -2936,105 +2910,6 @@ def _cmd_dos_scan(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     _fold_scan_into_static_analysis(args, scan_repo(repo), "dos-scan")
-
-
-def _cmd_mev_scan(args: argparse.Namespace) -> None:
-    from audit_core.phases.p3_automated_triage.mev_scan import scan_repo
-
-    repo: Path = args.repo.resolve()
-    if not repo.is_dir():
-        sys.exit(f"error: {repo} is not a directory")
-    _fold_scan_into_static_analysis(args, scan_repo(repo), "mev-scan")
-
-
-def _cmd_lowlevel_scan(args: argparse.Namespace) -> None:
-    from audit_core.phases.p3_automated_triage.lowlevel_scan import scan_repo
-
-    repo: Path = args.repo.resolve()
-    if not repo.is_dir():
-        sys.exit(f"error: {repo} is not a directory")
-    _fold_scan_into_static_analysis(args, scan_repo(repo), "lowlevel-scan")
-
-
-def _cmd_randomness_scan(args: argparse.Namespace) -> None:
-    from audit_core.phases.p3_automated_triage.randomness_scan import scan_repo
-
-    repo: Path = args.repo.resolve()
-    if not repo.is_dir():
-        sys.exit(f"error: {repo} is not a directory")
-    _fold_scan_into_static_analysis(args, scan_repo(repo), "randomness-scan")
-
-
-def _cmd_vault_scan(args: argparse.Namespace) -> None:
-    from audit_core.phases.p3_automated_triage.vault_scan import scan_repo
-
-    repo: Path = args.repo.resolve()
-    if not repo.is_dir():
-        sys.exit(f"error: {repo} is not a directory")
-    _fold_scan_into_static_analysis(args, scan_repo(repo), "vault-scan")
-
-
-def _cmd_governance_scan(args: argparse.Namespace) -> None:
-    from audit_core.phases.p3_automated_triage.governance_scan import scan_repo
-
-    repo: Path = args.repo.resolve()
-    if not repo.is_dir():
-        sys.exit(f"error: {repo} is not a directory")
-    _fold_scan_into_static_analysis(args, scan_repo(repo), "governance-scan")
-
-
-def _cmd_bridge_scan(args: argparse.Namespace) -> None:
-    from audit_core.phases.p3_automated_triage.bridge_scan import scan_repo
-
-    repo: Path = args.repo.resolve()
-    if not repo.is_dir():
-        sys.exit(f"error: {repo} is not a directory")
-    _fold_scan_into_static_analysis(args, scan_repo(repo), "bridge-scan")
-
-
-def _cmd_gas_scan(args: argparse.Namespace) -> None:
-    from audit_core.phases.p3_automated_triage.gas_scan import scan_repo
-
-    repo: Path = args.repo.resolve()
-    if not repo.is_dir():
-        sys.exit(f"error: {repo} is not a directory")
-    _fold_scan_into_static_analysis(args, scan_repo(repo), "gas-scan")
-
-
-def _cmd_validation_scan(args: argparse.Namespace) -> None:
-    from audit_core.phases.p3_automated_triage.validation_scan import scan_repo
-
-    repo: Path = args.repo.resolve()
-    if not repo.is_dir():
-        sys.exit(f"error: {repo} is not a directory")
-    _fold_scan_into_static_analysis(args, scan_repo(repo), "validation-scan")
-
-
-def _cmd_nft_scan(args: argparse.Namespace) -> None:
-    from audit_core.phases.p3_automated_triage.nft_scan import scan_repo
-
-    repo: Path = args.repo.resolve()
-    if not repo.is_dir():
-        sys.exit(f"error: {repo} is not a directory")
-    _fold_scan_into_static_analysis(args, scan_repo(repo), "nft-scan")
-
-
-def _cmd_emergency_scan(args: argparse.Namespace) -> None:
-    from audit_core.phases.p3_automated_triage.emergency_scan import scan_repo
-
-    repo: Path = args.repo.resolve()
-    if not repo.is_dir():
-        sys.exit(f"error: {repo} is not a directory")
-    _fold_scan_into_static_analysis(args, scan_repo(repo), "emergency-scan")
-
-
-def _cmd_pragma_scan(args: argparse.Namespace) -> None:
-    from audit_core.phases.p3_automated_triage.pragma_scan import scan_repo
-
-    repo: Path = args.repo.resolve()
-    if not repo.is_dir():
-        sys.exit(f"error: {repo} is not a directory")
-    _fold_scan_into_static_analysis(args, scan_repo(repo), "pragma-scan")
 
 
 def _cmd_ethvalue_scan(args: argparse.Namespace) -> None:
@@ -3055,60 +2930,6 @@ def _cmd_storage_scan(args: argparse.Namespace) -> None:
     _fold_scan_into_static_analysis(args, scan_repo(repo), "storage-scan")
 
 
-def _cmd_encoding_scan(args: argparse.Namespace) -> None:
-    from audit_core.phases.p3_automated_triage.encoding_scan import scan_repo
-
-    repo: Path = args.repo.resolve()
-    if not repo.is_dir():
-        sys.exit(f"error: {repo} is not a directory")
-    _fold_scan_into_static_analysis(args, scan_repo(repo), "encoding-scan")
-
-
-def _cmd_erc20_scan(args: argparse.Namespace) -> None:
-    from audit_core.phases.p3_automated_triage.erc20_scan import scan_repo
-
-    repo: Path = args.repo.resolve()
-    if not repo.is_dir():
-        sys.exit(f"error: {repo} is not a directory")
-    _fold_scan_into_static_analysis(args, scan_repo(repo), "erc20-scan")
-
-
-def _cmd_balance_scan(args: argparse.Namespace) -> None:
-    from audit_core.phases.p3_automated_triage.balance_scan import scan_repo
-
-    repo: Path = args.repo.resolve()
-    if not repo.is_dir():
-        sys.exit(f"error: {repo} is not a directory")
-    _fold_scan_into_static_analysis(args, scan_repo(repo), "balance-scan")
-
-
-def _cmd_gasparam_scan(args: argparse.Namespace) -> None:
-    from audit_core.phases.p3_automated_triage.gasparam_scan import scan_repo
-
-    repo: Path = args.repo.resolve()
-    if not repo.is_dir():
-        sys.exit(f"error: {repo} is not a directory")
-    _fold_scan_into_static_analysis(args, scan_repo(repo), "gasparam-scan")
-
-
-def _cmd_unicode_scan(args: argparse.Namespace) -> None:
-    from audit_core.phases.p3_automated_triage.unicode_scan import scan_repo
-
-    repo: Path = args.repo.resolve()
-    if not repo.is_dir():
-        sys.exit(f"error: {repo} is not a directory")
-    _fold_scan_into_static_analysis(args, scan_repo(repo), "unicode-scan")
-
-
-def _cmd_oracle_guard_scan(args: argparse.Namespace) -> None:
-    from audit_core.phases.p3_automated_triage.oracle_guard_scan import scan_repo
-
-    repo: Path = args.repo.resolve()
-    if not repo.is_dir():
-        sys.exit(f"error: {repo} is not a directory")
-    _fold_scan_into_static_analysis(args, scan_repo(repo), "oracle-guard-scan")
-
-
 def _cmd_account_compat_scan(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.account_compat_scan import scan_repo
 
@@ -3116,15 +2937,6 @@ def _cmd_account_compat_scan(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     _fold_scan_into_static_analysis(args, scan_repo(repo), "account-compat-scan")
-
-
-def _cmd_identifier_scan(args: argparse.Namespace) -> None:
-    from audit_core.phases.p3_automated_triage.identifier_scan import scan_repo
-
-    repo: Path = args.repo.resolve()
-    if not repo.is_dir():
-        sys.exit(f"error: {repo} is not a directory")
-    _fold_scan_into_static_analysis(args, scan_repo(repo), "identifier-scan")
 
 
 def _cmd_context_hazard_scan(args: argparse.Namespace) -> None:
@@ -3136,51 +2948,6 @@ def _cmd_context_hazard_scan(args: argparse.Namespace) -> None:
     _fold_scan_into_static_analysis(args, scan_repo(repo), "context-hazard-scan")
 
 
-def _cmd_hook_scan(args: argparse.Namespace) -> None:
-    from audit_core.phases.p3_automated_triage.hook_scan import scan_repo
-
-    repo: Path = args.repo.resolve()
-    if not repo.is_dir():
-        sys.exit(f"error: {repo} is not a directory")
-    _fold_scan_into_static_analysis(args, scan_repo(repo), "hook-scan")
-
-
-def _cmd_eip7702_scan(args: argparse.Namespace) -> None:
-    from audit_core.phases.p3_automated_triage.eip7702_scan import scan_repo
-
-    repo: Path = args.repo.resolve()
-    if not repo.is_dir():
-        sys.exit(f"error: {repo} is not a directory")
-    _fold_scan_into_static_analysis(args, scan_repo(repo), "eip7702-scan")
-
-
-def _cmd_aa_scan(args: argparse.Namespace) -> None:
-    from audit_core.phases.p3_automated_triage.aa_scan import scan_repo
-
-    repo: Path = args.repo.resolve()
-    if not repo.is_dir():
-        sys.exit(f"error: {repo} is not a directory")
-    _fold_scan_into_static_analysis(args, scan_repo(repo), "aa-scan")
-
-
-def _cmd_async_vault_scan(args: argparse.Namespace) -> None:
-    from audit_core.phases.p3_automated_triage.async_vault_scan import scan_repo
-
-    repo: Path = args.repo.resolve()
-    if not repo.is_dir():
-        sys.exit(f"error: {repo} is not a directory")
-    _fold_scan_into_static_analysis(args, scan_repo(repo), "async-vault-scan")
-
-
-def _cmd_restaking_scan(args: argparse.Namespace) -> None:
-    from audit_core.phases.p3_automated_triage.restaking_scan import scan_repo
-
-    repo: Path = args.repo.resolve()
-    if not repo.is_dir():
-        sys.exit(f"error: {repo} is not a directory")
-    _fold_scan_into_static_analysis(args, scan_repo(repo), "restaking-scan")
-
-
 def _cmd_intent_scan(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.intent_scan import scan_repo
 
@@ -3190,24 +2957,6 @@ def _cmd_intent_scan(args: argparse.Namespace) -> None:
     _fold_scan_into_static_analysis(args, scan_repo(repo), "intent-scan")
 
 
-def _cmd_modular_account_scan(args: argparse.Namespace) -> None:
-    from audit_core.phases.p3_automated_triage.modular_account_scan import scan_repo
-
-    repo: Path = args.repo.resolve()
-    if not repo.is_dir():
-        sys.exit(f"error: {repo} is not a directory")
-    _fold_scan_into_static_analysis(args, scan_repo(repo), "modular-account-scan")
-
-
-def _cmd_tba_scan(args: argparse.Namespace) -> None:
-    from audit_core.phases.p3_automated_triage.tba_scan import scan_repo
-
-    repo: Path = args.repo.resolve()
-    if not repo.is_dir():
-        sys.exit(f"error: {repo} is not a directory")
-    _fold_scan_into_static_analysis(args, scan_repo(repo), "tba-scan")
-
-
 def _cmd_account_sig_scan(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.account_sig_scan import scan_repo
 
@@ -3215,60 +2964,6 @@ def _cmd_account_sig_scan(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     _fold_scan_into_static_analysis(args, scan_repo(repo), "account-sig-scan")
-
-
-def _cmd_xerc20_scan(args: argparse.Namespace) -> None:
-    from audit_core.phases.p3_automated_triage.xerc20_scan import scan_repo
-
-    repo: Path = args.repo.resolve()
-    if not repo.is_dir():
-        sys.exit(f"error: {repo} is not a directory")
-    _fold_scan_into_static_analysis(args, scan_repo(repo), "xerc20-scan")
-
-
-def _cmd_aa_ext_scan(args: argparse.Namespace) -> None:
-    from audit_core.phases.p3_automated_triage.aa_ext_scan import scan_repo
-
-    repo: Path = args.repo.resolve()
-    if not repo.is_dir():
-        sys.exit(f"error: {repo} is not a directory")
-    _fold_scan_into_static_analysis(args, scan_repo(repo), "aa-ext-scan")
-
-
-def _cmd_erc3009_scan(args: argparse.Namespace) -> None:
-    from audit_core.phases.p3_automated_triage.erc3009_scan import scan_repo
-
-    repo: Path = args.repo.resolve()
-    if not repo.is_dir():
-        sys.exit(f"error: {repo} is not a directory")
-    _fold_scan_into_static_analysis(args, scan_repo(repo), "erc3009-scan")
-
-
-def _cmd_erc2771_scan(args: argparse.Namespace) -> None:
-    from audit_core.phases.p3_automated_triage.erc2771_scan import scan_repo
-
-    repo: Path = args.repo.resolve()
-    if not repo.is_dir():
-        sys.exit(f"error: {repo} is not a directory")
-    _fold_scan_into_static_analysis(args, scan_repo(repo), "erc2771-scan")
-
-
-def _cmd_safe_module_scan(args: argparse.Namespace) -> None:
-    from audit_core.phases.p3_automated_triage.safe_module_scan import scan_repo
-
-    repo: Path = args.repo.resolve()
-    if not repo.is_dir():
-        sys.exit(f"error: {repo} is not a directory")
-    _fold_scan_into_static_analysis(args, scan_repo(repo), "safe-module-scan")
-
-
-def _cmd_permit_scan(args: argparse.Namespace) -> None:
-    from audit_core.phases.p3_automated_triage.permit_scan import scan_repo
-
-    repo: Path = args.repo.resolve()
-    if not repo.is_dir():
-        sys.exit(f"error: {repo} is not a directory")
-    _fold_scan_into_static_analysis(args, scan_repo(repo), "permit-scan")
 
 
 def _cmd_token_standard_scan(args: argparse.Namespace) -> None:
@@ -3300,36 +2995,6 @@ def _cmd_transient_scan(args: argparse.Namespace) -> None:
     _fold_scan_into_static_analysis(args, scan_repo(repo), "transient-scan")
 
 
-def _cmd_attested_settlement_scan(args: argparse.Namespace) -> None:
-    from audit_core.phases.p3_automated_triage.attested_settlement_scan import (
-        scan_repo,
-    )
-
-    repo: Path = args.repo.resolve()
-    if not repo.is_dir():
-        sys.exit(f"error: {repo} is not a directory")
-    _fold_scan_into_static_analysis(
-        args, scan_repo(repo), "attested-settlement-scan")
-
-
-def _cmd_code_hygiene_scan(args: argparse.Namespace) -> None:
-    from audit_core.phases.p3_automated_triage.code_hygiene_scan import scan_repo
-
-    repo: Path = args.repo.resolve()
-    if not repo.is_dir():
-        sys.exit(f"error: {repo} is not a directory")
-    _fold_scan_into_static_analysis(args, scan_repo(repo), "code-hygiene-scan")
-
-
-def _cmd_vyper_scan(args: argparse.Namespace) -> None:
-    from audit_core.phases.p3_automated_triage.vyper_scan import scan_repo
-
-    repo: Path = args.repo.resolve()
-    if not repo.is_dir():
-        sys.exit(f"error: {repo} is not a directory")
-    _fold_scan_into_static_analysis(args, scan_repo(repo), "vyper-scan")
-
-
 def _cmd_precompile_crypto_scan(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.precompile_crypto_scan import (
         scan_repo,
@@ -3339,15 +3004,6 @@ def _cmd_precompile_crypto_scan(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     _fold_scan_into_static_analysis(args, scan_repo(repo), "precompile-crypto-scan")
-
-
-def _cmd_fiat_shamir_scan(args: argparse.Namespace) -> None:
-    from audit_core.phases.p3_automated_triage.fiat_shamir_scan import scan_repo
-
-    repo: Path = args.repo.resolve()
-    if not repo.is_dir():
-        sys.exit(f"error: {repo} is not a directory")
-    _fold_scan_into_static_analysis(args, scan_repo(repo), "fiat-shamir-scan")
 
 
 def _cmd_process_defect_scan(args: argparse.Namespace) -> None:
@@ -5691,7 +5347,130 @@ def _cmd_scope_signoff(args: argparse.Namespace) -> None:
     _emit(out_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
-def main() -> None:
+# ── Uniform Phase-3.1 source scanners (table-driven, #1683) ──────────────
+# Each resolves the repo, runs the module's ``scan_repo``, and folds the
+# result into static-analysis.json — differing only by module and fold
+# label. Registered from this table instead of 38 copy-paste handler +
+# subparser pairs. Non-uniform scanners (extra CLI args, extra inputs, or
+# prior-phase reads) stay explicit as their own _cmd_* functions.
+# spec = (subcommand, aliases, help, scan_module, fold_label)
+_SCAN_SPECS: tuple[tuple[str, tuple[str, ...], str, str, str], ...] = (
+    ('aa-ext-scan', (), 'Phase 3.1.45 — ERC-7710/7715 / ERC-7484 / ERC-7674 smart-account & approval extensions → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.aa_ext_scan', 'aa-ext-scan'),
+    ('aa-scan', (), 'Phase 3.1.37 — ERC-4337 account-abstraction depth → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.aa_scan', 'aa-scan'),
+    ('arithmetic-scan', (), 'Phase 3.1.8 — unsafe downcast / precision → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.arithmetic_scan', 'arithmetic-scan'),
+    ('async-vault-scan', (), 'Phase 3.1.38 — ERC-7540 async-vault safety → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.async_vault_scan', 'async-vault-scan'),
+    ('attested-settlement-scan', (), 'Phase 3.1.49 — off-chain-attested reward settlement / Merkle distributor (root swappable with no timelock, claim payout not bound to the earner, index-only nullifier replayable across root updates, deadline-less unclaimed sweep) → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.attested_settlement_scan', 'attested-settlement-scan'),
+    ('balance-scan', (), 'Phase 3.1.28 — balance assumption / forced ether → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.balance_scan', 'balance-scan'),
+    ('bridge-scan', (), 'Phase 3.1.17 — cross-chain / bridge safety → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.bridge_scan', 'bridge-scan'),
+    ('code-hygiene-scan', (), 'Phase 3.1 — code-hygiene class 34: evaluation-order (34.3) + magic-number (34.6) patterns → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.code_hygiene_scan', 'code-hygiene-scan'),
+    ('eip7702-scan', (), 'Phase 3.1.36 — EIP-7702 delegated-EOA safety → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.eip7702_scan', 'eip7702-scan'),
+    ('emergency-scan', (), 'Phase 3.1.21 — emergency stop / pausability → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.emergency_scan', 'emergency-scan'),
+    ('encoding-scan', (), 'Phase 3.1.25 — encoding / assembly safety → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.encoding_scan', 'encoding-scan'),
+    ('erc20-scan', (), 'Phase 3.1.27 — ERC20 return-value safety (unchecked transfer/approve) → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.erc20_scan', 'erc20-scan'),
+    ('erc2771-scan', (), 'Phase 3.1.46b — ERC-2771 trusted-forwarder context spoofing (mixed _msgSender()/msg.sender identity, settable forwarder, unguarded override) → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.erc2771_scan', 'erc2771-scan'),
+    ('erc3009-scan', (), 'Phase 3.1.46 — ERC-3009 transferWithAuthorization safety → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.erc3009_scan', 'erc3009-scan'),
+    ('fiat-shamir-scan', (), 'Phase 3.1.50 — Fiat-Shamir transcript-completeness (taxonomy 16.7, the "Frozen Heart" class): for a PLONK / Halo2 / Nova / Bulletproofs verifier, flag a public input or prover commitment not absorbed into the challenge transcript before it is drawn; a transcript that can\'t be reconstructed emits a review checklist. Groth16 has no Fiat-Shamir → no finding → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.fiat_shamir_scan', 'fiat-shamir-scan'),
+    ('gas-scan', (), 'Phase 3.1.18 — gas / griefing depth → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.gas_scan', 'gas-scan'),
+    ('gasparam-scan', (), 'Phase 3.1.29 — gas parameter / gas dependence (hardcoded call gas, gasleft branch) → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.gasparam_scan', 'gasparam-scan'),
+    ('governance-scan', (), 'Phase 3.1.16 — governance / flash-loan safety → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.governance_scan', 'governance-scan'),
+    ('hook-scan', (), 'Phase 3.1.35 — Uniswap V4 / singleton-AMM hook safety → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.hook_scan', 'hook-scan'),
+    ('identifier-scan', (), 'Phase 3.1.33 — identifier / name safety (state-var shadowing, homoglyphs) → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.identifier_scan', 'identifier-scan'),
+    ('lowlevel-scan', (), 'Phase 3.1.13 — low-level call safety (unchecked, arbitrary) → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.lowlevel_scan', 'lowlevel-scan'),
+    ('mev-scan', (), 'Phase 3.1.12 — MEV / ordering (slippage, deadline) → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.mev_scan', 'mev-scan'),
+    ('modular-account-scan', (), 'Phase 3.1.41 — ERC-6900 / ERC-7579 modular smart-account safety → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.modular_account_scan', 'modular-account-scan'),
+    ('nft-scan', (), 'Phase 3.1.20 — NFT safety (safe-mint reentrancy, batch length) → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.nft_scan', 'nft-scan'),
+    ('oracle-guard-scan', (), 'Phase 3.1.31 — oracle answer validation (chainlink bounds, sequencer uptime) → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.oracle_guard_scan', 'oracle-guard-scan'),
+    ('oracle-scan', (), 'Phase 3.1.7 — stale oracle / spot-price manipulation → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.oracle_scan', 'oracle-scan'),
+    ('permit-scan', (), 'Phase 3.1.48 — Permit2 + EIP-2612 permit safety → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.permit_scan', 'permit-scan'),
+    ('pragma-scan', (), 'Phase 3.1.22 — compiler / pragma safety → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.pragma_scan', 'pragma-scan'),
+    ('proxy-scan', (), 'Phase 3.1.10 — upgradeability / proxy safety → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.proxy_scan', 'proxy-scan'),
+    ('randomness-scan', (), 'Phase 3.1.14 — randomness / time dependence → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.randomness_scan', 'randomness-scan'),
+    ('restaking-scan', (), 'Phase 3.1.39 — restaking / LST-LRT safety → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.restaking_scan', 'restaking-scan'),
+    ('safe-module-scan', (), 'Phase 3.1.46c — Safe module / transaction-guard reachability (unguarded execTransactionFromModule / enableModule, guard delegatecall bypass or unconditional-revert brick) → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.safe_module_scan', 'safe-module-scan'),
+    ('tba-scan', (), 'Phase 3.1.42 — ERC-6551 token-bound-account safety → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.tba_scan', 'tba-scan'),
+    ('unicode-scan', (), 'Phase 3.1.30 — unicode source safety (Trojan Source, invisible chars) → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.unicode_scan', 'unicode-scan'),
+    ('validation-scan', (), 'Phase 3.1.19 — input validation (zero-address, approvals) → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.validation_scan', 'validation-scan'),
+    ('vault-scan', (), 'Phase 3.1.15 — ERC4626 vault safety (inflation, rounding) → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.vault_scan', 'vault-scan'),
+    ('vyper-scan', (), 'Phase 3.1.47 — Vyper compiler version-advisory (@nonreentrant miscompilation) → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.vyper_scan', 'vyper-scan'),
+    ('xerc20-scan', (), 'Phase 3.1.44 — ERC-7281 (xERC20) / ERC-7802 crosschain-token safety → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.xerc20_scan', 'xerc20-scan'),
+)
+
+
+def _make_scan_handler(
+    module: str, label: str,
+) -> Callable[[argparse.Namespace], None]:
+    """Build the handler for a uniform Phase-3.1 scanner (see _SCAN_SPECS)."""
+    def _handler(args: argparse.Namespace) -> None:
+        import importlib
+        scan_repo = importlib.import_module(module).scan_repo
+        repo: Path = args.repo.resolve()
+        if not repo.is_dir():
+            sys.exit(f"error: {repo} is not a directory")
+        _fold_scan_into_static_analysis(args, scan_repo(repo), label)
+    return _handler
+
+
+def _register_scan_subcommands(sub: argparse._SubParsersAction) -> None:
+    """Register the uniform Phase-3.1 scanners from :data:`_SCAN_SPECS`."""
+    for name, aliases, helptext, module, label in _SCAN_SPECS:
+        p = sub.add_parser(name, aliases=list(aliases), help=helptext)
+        p.add_argument("repo", type=Path, help="Path to the target repository")
+        p.add_argument(
+            "--output-dir", type=Path, default=None,
+            help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        )
+        p.set_defaults(func=_make_scan_handler(module, label))
+
+def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
+    """Construct the full ``audit-core`` argument parser (all subcommands).
+
+    Extracted from ``main()`` so the parser can be introspected — e.g. the
+    README/AGENTS capability-count guard counts the registered subcommands
+    directly rather than counting ``add_parser`` source literals, which lets
+    subcommands be registered from a table without the docs understating the
+    real command surface (#1683).
+
+    ``include_packs=False`` registers only the core EVM subcommands (skips the
+    seamed language packs), so the guard can count the core surface in
+    isolation."""
     parser = argparse.ArgumentParser(
         prog="audit-core",
         description="Web3 security automation framework",
@@ -7139,29 +6918,6 @@ def main() -> None:
     )
     p_re.set_defaults(func=_cmd_reentrancy)
 
-    # ── 3.1.7 oracle-scan ────────────────────────────────────────────
-    p_or = sub.add_parser(
-        "oracle-scan",
-        help="Phase 3.1.7 — stale oracle / spot-price manipulation → static-analysis.json",
-    )
-    p_or.add_argument("repo", type=Path, help="Path to the target repository")
-    p_or.add_argument(
-        "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_or.set_defaults(func=_cmd_oracle_scan)
-
-    # ── 3.1.8 arithmetic-scan ────────────────────────────────────────
-    p_ar = sub.add_parser(
-        "arithmetic-scan",
-        help="Phase 3.1.8 — unsafe downcast / precision → static-analysis.json",
-    )
-    p_ar.add_argument("repo", type=Path, help="Path to the target repository")
-    p_ar.add_argument(
-        "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_ar.set_defaults(func=_cmd_arithmetic_scan)
 
     # ── 3.1.9 access-scan ────────────────────────────────────────────
     p_ac = sub.add_parser(
@@ -7175,17 +6931,6 @@ def main() -> None:
     )
     p_ac.set_defaults(func=_cmd_access_scan)
 
-    # ── 3.1.10 proxy-scan ────────────────────────────────────────────
-    p_px = sub.add_parser(
-        "proxy-scan",
-        help="Phase 3.1.10 — upgradeability / proxy safety → static-analysis.json",
-    )
-    p_px.add_argument("repo", type=Path, help="Path to the target repository")
-    p_px.add_argument(
-        "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_px.set_defaults(func=_cmd_proxy_scan)
 
     # ── 3.1.11 dos-scan ──────────────────────────────────────────────
     p_ds = sub.add_parser(
@@ -7199,137 +6944,6 @@ def main() -> None:
     )
     p_ds.set_defaults(func=_cmd_dos_scan)
 
-    # ── 3.1.12 mev-scan ──────────────────────────────────────────────
-    p_mv = sub.add_parser(
-        "mev-scan",
-        help="Phase 3.1.12 — MEV / ordering (slippage, deadline) → static-analysis.json",
-    )
-    p_mv.add_argument("repo", type=Path, help="Path to the target repository")
-    p_mv.add_argument(
-        "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_mv.set_defaults(func=_cmd_mev_scan)
-
-    # ── 3.1.13 lowlevel-scan ─────────────────────────────────────────
-    p_ll = sub.add_parser(
-        "lowlevel-scan",
-        help="Phase 3.1.13 — low-level call safety (unchecked, arbitrary) → static-analysis.json",
-    )
-    p_ll.add_argument("repo", type=Path, help="Path to the target repository")
-    p_ll.add_argument(
-        "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_ll.set_defaults(func=_cmd_lowlevel_scan)
-
-    # ── 3.1.14 randomness-scan ───────────────────────────────────────
-    p_rng = sub.add_parser(
-        "randomness-scan",
-        help="Phase 3.1.14 — randomness / time dependence → static-analysis.json",
-    )
-    p_rng.add_argument("repo", type=Path, help="Path to the target repository")
-    p_rng.add_argument(
-        "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_rng.set_defaults(func=_cmd_randomness_scan)
-
-    # ── 3.1.15 vault-scan ────────────────────────────────────────────
-    p_vt = sub.add_parser(
-        "vault-scan",
-        help="Phase 3.1.15 — ERC4626 vault safety (inflation, rounding) → static-analysis.json",
-    )
-    p_vt.add_argument("repo", type=Path, help="Path to the target repository")
-    p_vt.add_argument(
-        "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_vt.set_defaults(func=_cmd_vault_scan)
-
-    # ── 3.1.16 governance-scan ───────────────────────────────────────
-    p_gv = sub.add_parser(
-        "governance-scan",
-        help="Phase 3.1.16 — governance / flash-loan safety → static-analysis.json",
-    )
-    p_gv.add_argument("repo", type=Path, help="Path to the target repository")
-    p_gv.add_argument(
-        "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_gv.set_defaults(func=_cmd_governance_scan)
-
-    # ── 3.1.17 bridge-scan ───────────────────────────────────────────
-    p_br = sub.add_parser(
-        "bridge-scan",
-        help="Phase 3.1.17 — cross-chain / bridge safety → static-analysis.json",
-    )
-    p_br.add_argument("repo", type=Path, help="Path to the target repository")
-    p_br.add_argument(
-        "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_br.set_defaults(func=_cmd_bridge_scan)
-
-    # ── 3.1.18 gas-scan ──────────────────────────────────────────────
-    p_gs = sub.add_parser(
-        "gas-scan",
-        help="Phase 3.1.18 — gas / griefing depth → static-analysis.json",
-    )
-    p_gs.add_argument("repo", type=Path, help="Path to the target repository")
-    p_gs.add_argument(
-        "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_gs.set_defaults(func=_cmd_gas_scan)
-
-    # ── 3.1.19 validation-scan ───────────────────────────────────────
-    p_vs = sub.add_parser(
-        "validation-scan",
-        help="Phase 3.1.19 — input validation (zero-address, approvals) → static-analysis.json",
-    )
-    p_vs.add_argument("repo", type=Path, help="Path to the target repository")
-    p_vs.add_argument(
-        "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_vs.set_defaults(func=_cmd_validation_scan)
-
-    # ── 3.1.20 nft-scan ──────────────────────────────────────────────
-    p_nf = sub.add_parser(
-        "nft-scan",
-        help="Phase 3.1.20 — NFT safety (safe-mint reentrancy, batch length) → static-analysis.json",
-    )
-    p_nf.add_argument("repo", type=Path, help="Path to the target repository")
-    p_nf.add_argument(
-        "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_nf.set_defaults(func=_cmd_nft_scan)
-
-    # ── 3.1.21 emergency-scan ────────────────────────────────────────
-    p_em = sub.add_parser(
-        "emergency-scan",
-        help="Phase 3.1.21 — emergency stop / pausability → static-analysis.json",
-    )
-    p_em.add_argument("repo", type=Path, help="Path to the target repository")
-    p_em.add_argument(
-        "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_em.set_defaults(func=_cmd_emergency_scan)
-
-    # ── 3.1.22 pragma-scan ───────────────────────────────────────────
-    p_pr = sub.add_parser(
-        "pragma-scan",
-        help="Phase 3.1.22 — compiler / pragma safety → static-analysis.json",
-    )
-    p_pr.add_argument("repo", type=Path, help="Path to the target repository")
-    p_pr.add_argument(
-        "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_pr.set_defaults(func=_cmd_pragma_scan)
 
     # ── 3.1.23 ethvalue-scan ─────────────────────────────────────────
     p_ev = sub.add_parser(
@@ -7355,17 +6969,6 @@ def main() -> None:
     )
     p_st.set_defaults(func=_cmd_storage_scan)
 
-    # ── 3.1.25 encoding-scan ─────────────────────────────────────────
-    p_en = sub.add_parser(
-        "encoding-scan",
-        help="Phase 3.1.25 — encoding / assembly safety → static-analysis.json",
-    )
-    p_en.add_argument("repo", type=Path, help="Path to the target repository")
-    p_en.add_argument(
-        "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_en.set_defaults(func=_cmd_encoding_scan)
 
     # ── 3.1.26 scan-all ──────────────────────────────────────────────
     p_all = sub.add_parser(
@@ -7379,65 +6982,6 @@ def main() -> None:
     )
     p_all.set_defaults(func=_cmd_scan_all)
 
-    # ── 3.1.27 erc20-scan ────────────────────────────────────────────
-    p_erc = sub.add_parser(
-        "erc20-scan",
-        help="Phase 3.1.27 — ERC20 return-value safety (unchecked transfer/approve) → static-analysis.json",
-    )
-    p_erc.add_argument("repo", type=Path, help="Path to the target repository")
-    p_erc.add_argument(
-        "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_erc.set_defaults(func=_cmd_erc20_scan)
-
-    # ── 3.1.28 balance-scan ──────────────────────────────────────────
-    p_bal = sub.add_parser(
-        "balance-scan",
-        help="Phase 3.1.28 — balance assumption / forced ether → static-analysis.json",
-    )
-    p_bal.add_argument("repo", type=Path, help="Path to the target repository")
-    p_bal.add_argument(
-        "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_bal.set_defaults(func=_cmd_balance_scan)
-
-    # ── 3.1.29 gasparam-scan ─────────────────────────────────────────
-    p_gp = sub.add_parser(
-        "gasparam-scan",
-        help="Phase 3.1.29 — gas parameter / gas dependence (hardcoded call gas, gasleft branch) → static-analysis.json",
-    )
-    p_gp.add_argument("repo", type=Path, help="Path to the target repository")
-    p_gp.add_argument(
-        "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_gp.set_defaults(func=_cmd_gasparam_scan)
-
-    # ── 3.1.30 unicode-scan ──────────────────────────────────────────
-    p_uni = sub.add_parser(
-        "unicode-scan",
-        help="Phase 3.1.30 — unicode source safety (Trojan Source, invisible chars) → static-analysis.json",
-    )
-    p_uni.add_argument("repo", type=Path, help="Path to the target repository")
-    p_uni.add_argument(
-        "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_uni.set_defaults(func=_cmd_unicode_scan)
-
-    # ── 3.1.31 oracle-guard-scan ─────────────────────────────────────
-    p_og = sub.add_parser(
-        "oracle-guard-scan",
-        help="Phase 3.1.31 — oracle answer validation (chainlink bounds, sequencer uptime) → static-analysis.json",
-    )
-    p_og.add_argument("repo", type=Path, help="Path to the target repository")
-    p_og.add_argument(
-        "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_og.set_defaults(func=_cmd_oracle_guard_scan)
 
     # ── 3.1.32 account-compat-scan ───────────────────────────────────
     p_ac = sub.add_parser(
@@ -7451,17 +6995,6 @@ def main() -> None:
     )
     p_ac.set_defaults(func=_cmd_account_compat_scan)
 
-    # ── 3.1.33 identifier-scan ───────────────────────────────────────
-    p_id = sub.add_parser(
-        "identifier-scan",
-        help="Phase 3.1.33 — identifier / name safety (state-var shadowing, homoglyphs) → static-analysis.json",
-    )
-    p_id.add_argument("repo", type=Path, help="Path to the target repository")
-    p_id.add_argument(
-        "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_id.set_defaults(func=_cmd_identifier_scan)
 
     # ── 3.1.34 context-hazard-scan ───────────────────────────────────
     p_ch = sub.add_parser(
@@ -7475,65 +7008,6 @@ def main() -> None:
     )
     p_ch.set_defaults(func=_cmd_context_hazard_scan)
 
-    # ── 3.1.35 hook-scan ─────────────────────────────────────────────
-    p_hk = sub.add_parser(
-        "hook-scan",
-        help="Phase 3.1.35 — Uniswap V4 / singleton-AMM hook safety → static-analysis.json",
-    )
-    p_hk.add_argument("repo", type=Path, help="Path to the target repository")
-    p_hk.add_argument(
-        "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_hk.set_defaults(func=_cmd_hook_scan)
-
-    # ── 3.1.36 eip7702-scan ──────────────────────────────────────────
-    p_72 = sub.add_parser(
-        "eip7702-scan",
-        help="Phase 3.1.36 — EIP-7702 delegated-EOA safety → static-analysis.json",
-    )
-    p_72.add_argument("repo", type=Path, help="Path to the target repository")
-    p_72.add_argument(
-        "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_72.set_defaults(func=_cmd_eip7702_scan)
-
-    # ── 3.1.37 aa-scan ───────────────────────────────────────────────
-    p_aa = sub.add_parser(
-        "aa-scan",
-        help="Phase 3.1.37 — ERC-4337 account-abstraction depth → static-analysis.json",
-    )
-    p_aa.add_argument("repo", type=Path, help="Path to the target repository")
-    p_aa.add_argument(
-        "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_aa.set_defaults(func=_cmd_aa_scan)
-
-    # ── 3.1.38 async-vault-scan ──────────────────────────────────────
-    p_av = sub.add_parser(
-        "async-vault-scan",
-        help="Phase 3.1.38 — ERC-7540 async-vault safety → static-analysis.json",
-    )
-    p_av.add_argument("repo", type=Path, help="Path to the target repository")
-    p_av.add_argument(
-        "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_av.set_defaults(func=_cmd_async_vault_scan)
-
-    # ── 3.1.39 restaking-scan ────────────────────────────────────────
-    p_rs = sub.add_parser(
-        "restaking-scan",
-        help="Phase 3.1.39 — restaking / LST-LRT safety → static-analysis.json",
-    )
-    p_rs.add_argument("repo", type=Path, help="Path to the target repository")
-    p_rs.add_argument(
-        "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_rs.set_defaults(func=_cmd_restaking_scan)
 
     # ── 3.1.40 intent-scan ───────────────────────────────────────────
     p_in = sub.add_parser(
@@ -7547,29 +7021,6 @@ def main() -> None:
     )
     p_in.set_defaults(func=_cmd_intent_scan)
 
-    # ── 3.1.41 modular-account-scan ──────────────────────────────────
-    p_ma = sub.add_parser(
-        "modular-account-scan",
-        help="Phase 3.1.41 — ERC-6900 / ERC-7579 modular smart-account safety → static-analysis.json",
-    )
-    p_ma.add_argument("repo", type=Path, help="Path to the target repository")
-    p_ma.add_argument(
-        "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_ma.set_defaults(func=_cmd_modular_account_scan)
-
-    # ── 3.1.42 tba-scan ──────────────────────────────────────────────
-    p_tba = sub.add_parser(
-        "tba-scan",
-        help="Phase 3.1.42 — ERC-6551 token-bound-account safety → static-analysis.json",
-    )
-    p_tba.add_argument("repo", type=Path, help="Path to the target repository")
-    p_tba.add_argument(
-        "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_tba.set_defaults(func=_cmd_tba_scan)
 
     # ── 3.1.43 account-sig-scan ──────────────────────────────────────
     p_as = sub.add_parser(
@@ -7583,77 +7034,6 @@ def main() -> None:
     )
     p_as.set_defaults(func=_cmd_account_sig_scan)
 
-    # ── 3.1.44 xerc20-scan ───────────────────────────────────────────
-    p_xe = sub.add_parser(
-        "xerc20-scan",
-        help="Phase 3.1.44 — ERC-7281 (xERC20) / ERC-7802 crosschain-token safety → static-analysis.json",
-    )
-    p_xe.add_argument("repo", type=Path, help="Path to the target repository")
-    p_xe.add_argument(
-        "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_xe.set_defaults(func=_cmd_xerc20_scan)
-
-    # ── 3.1.45 aa-ext-scan ───────────────────────────────────────────
-    p_ae = sub.add_parser(
-        "aa-ext-scan",
-        help="Phase 3.1.45 — ERC-7710/7715 / ERC-7484 / ERC-7674 smart-account & approval extensions → static-analysis.json",
-    )
-    p_ae.add_argument("repo", type=Path, help="Path to the target repository")
-    p_ae.add_argument(
-        "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_ae.set_defaults(func=_cmd_aa_ext_scan)
-
-    # ── 3.1.46 erc3009-scan ──────────────────────────────────────────
-    p_e3 = sub.add_parser(
-        "erc3009-scan",
-        help="Phase 3.1.46 — ERC-3009 transferWithAuthorization safety → static-analysis.json",
-    )
-    p_e3.add_argument("repo", type=Path, help="Path to the target repository")
-    p_e3.add_argument(
-        "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_e3.set_defaults(func=_cmd_erc3009_scan)
-
-    # ── 3.1.46b erc2771-scan ─────────────────────────────────────────
-    p_e27 = sub.add_parser(
-        "erc2771-scan",
-        help="Phase 3.1.46b — ERC-2771 trusted-forwarder context spoofing (mixed _msgSender()/msg.sender identity, settable forwarder, unguarded override) → static-analysis.json",
-    )
-    p_e27.add_argument("repo", type=Path, help="Path to the target repository")
-    p_e27.add_argument(
-        "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_e27.set_defaults(func=_cmd_erc2771_scan)
-
-    # ── 3.1.46c safe-module-scan ─────────────────────────────────────
-    p_sm = sub.add_parser(
-        "safe-module-scan",
-        help="Phase 3.1.46c — Safe module / transaction-guard reachability (unguarded execTransactionFromModule / enableModule, guard delegatecall bypass or unconditional-revert brick) → static-analysis.json",
-    )
-    p_sm.add_argument("repo", type=Path, help="Path to the target repository")
-    p_sm.add_argument(
-        "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_sm.set_defaults(func=_cmd_safe_module_scan)
-
-    # ── 3.1.48 permit-scan ───────────────────────────────────────────
-    p_pm = sub.add_parser(
-        "permit-scan",
-        help="Phase 3.1.48 — Permit2 + EIP-2612 permit safety → static-analysis.json",
-    )
-    p_pm.add_argument("repo", type=Path, help="Path to the target repository")
-    p_pm.add_argument(
-        "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_pm.set_defaults(func=_cmd_permit_scan)
 
     # ── 3.1.46a checkpoint-scan ──────────────────────────────────────
     p_cp = sub.add_parser(
@@ -7680,45 +7060,6 @@ def main() -> None:
     )
     p_tr.set_defaults(func=_cmd_transient_scan)
 
-    # ── 3.1.49 attested-settlement-scan ──────────────────────────────
-    p_as = sub.add_parser(
-        "attested-settlement-scan",
-        help="Phase 3.1.49 — off-chain-attested reward settlement / Merkle "
-             "distributor (root swappable with no timelock, claim payout not "
-             "bound to the earner, index-only nullifier replayable across root "
-             "updates, deadline-less unclaimed sweep) → static-analysis.json",
-    )
-    p_as.add_argument("repo", type=Path, help="Path to the target repository")
-    p_as.add_argument(
-        "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_as.set_defaults(func=_cmd_attested_settlement_scan)
-
-    # ── 3.1.46b code-hygiene-scan ────────────────────────────────────
-    p_ch = sub.add_parser(
-        "code-hygiene-scan",
-        help="Phase 3.1 — code-hygiene class 34: evaluation-order (34.3) + "
-             "magic-number (34.6) patterns → static-analysis.json",
-    )
-    p_ch.add_argument("repo", type=Path, help="Path to the target repository")
-    p_ch.add_argument(
-        "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_ch.set_defaults(func=_cmd_code_hygiene_scan)
-
-    # ── 3.1.47 vyper-scan ────────────────────────────────────────────
-    p_vy = sub.add_parser(
-        "vyper-scan",
-        help="Phase 3.1.47 — Vyper compiler version-advisory (@nonreentrant miscompilation) → static-analysis.json",
-    )
-    p_vy.add_argument("repo", type=Path, help="Path to the target repository")
-    p_vy.add_argument(
-        "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_vy.set_defaults(func=_cmd_vyper_scan)
 
     # ── 3.1.49 precompile-crypto-scan ────────────────────────────────
     p_pc = sub.add_parser(
@@ -7735,22 +7076,6 @@ def main() -> None:
     )
     p_pc.set_defaults(func=_cmd_precompile_crypto_scan)
 
-    # ── 3.1.50 fiat-shamir-scan ──────────────────────────────────────
-    p_fs = sub.add_parser(
-        "fiat-shamir-scan",
-        help="Phase 3.1.50 — Fiat-Shamir transcript-completeness (taxonomy 16.7, "
-             "the \"Frozen Heart\" class): for a PLONK / Halo2 / Nova / "
-             "Bulletproofs verifier, flag a public input or prover commitment not "
-             "absorbed into the challenge transcript before it is drawn; a "
-             "transcript that can't be reconstructed emits a review checklist. "
-             "Groth16 has no Fiat-Shamir → no finding → static-analysis.json",
-    )
-    p_fs.add_argument("repo", type=Path, help="Path to the target repository")
-    p_fs.add_argument(
-        "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_fs.set_defaults(func=_cmd_fiat_shamir_scan)
 
     # ── 3.1.48 process-defect-scan ───────────────────────────────────
     p_pd = sub.add_parser(
@@ -9015,60 +8340,65 @@ def main() -> None:
     )
     p_sso.set_defaults(func=_cmd_scope_signoff)
 
-    # ── Solana pack (seamed; no EVM phase handler is touched) ────────────
-    from audit_core.solana.cli import register as _register_solana
+    _register_scan_subcommands(sub)
 
+    if include_packs:
+        _register_language_packs(sub)
+
+    return parser
+
+
+def _register_language_packs(sub: argparse._SubParsersAction) -> None:
+    """Register the seamed non-EVM language packs' subcommands.
+
+    Split out of :func:`build_parser` so the core-subcommand count can be
+    introspected on its own (``build_parser(include_packs=False)``); no EVM
+    phase handler is touched."""
+    from audit_core.solana.cli import register as _register_solana
     _register_solana(sub)
 
-    # ── Soroban / Stellar pack (seamed) ──────────────────────────────────
     from audit_core.soroban.cli import register as _register_soroban
-
     _register_soroban(sub)
 
-    # ── Move pack (seamed) ───────────────────────────────────────────────
     from audit_core.move_lang.cli import register as _register_move
-
     _register_move(sub)
 
-    # ── Cairo pack (seamed) ──────────────────────────────────────────────
     from audit_core.cairo.cli import register as _register_cairo
-
     _register_cairo(sub)
 
-    # ── ink! pack (seamed) ───────────────────────────────────────────────
     from audit_core.ink.cli import register as _register_ink
-
     _register_ink(sub)
 
-    # ── CosmWasm pack (seamed) ───────────────────────────────────────────
     from audit_core.cosmwasm.cli import register as _register_cosmwasm
-
     _register_cosmwasm(sub)
 
-    # ── rust_wasm pack (seamed) ──────────────────────────────────────────
     from audit_core.rust_wasm.cli import register as _register_rust_wasm
-
     _register_rust_wasm(sub)
 
-    # ── Arbitrum Stylus pack (seamed) ────────────────────────────────────
     from audit_core.stylus.cli import register as _register_stylus
-
     _register_stylus(sub)
 
-    # ── Fuel / Sway pack (seamed) ────────────────────────────────────────
     from audit_core.sway.cli import register as _register_sway
-
     _register_sway(sub)
 
-    # ── TON pack (seamed) ────────────────────────────────────────────────
     from audit_core.ton.cli import register as _register_ton
-
     _register_ton(sub)
 
-    # ── Cardano / Aiken pack (seamed) ────────────────────────────────────
     from audit_core.cardano.cli import register as _register_cardano
-
     _register_cardano(sub)
+
+
+def _subparser_action(parser: argparse.ArgumentParser) -> argparse._SubParsersAction:
+    """The single subparsers group registered in :func:`build_parser`."""
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            return action
+    raise RuntimeError("no subparsers configured on the audit-core parser")
+
+
+def main() -> None:
+    parser = build_parser()
+    sub = _subparser_action(parser)
 
     # Apply .audit-core.toml defaults across subcommands. Precedence is
     # CLI flag > config file > built-in default: argparse only falls back to a
