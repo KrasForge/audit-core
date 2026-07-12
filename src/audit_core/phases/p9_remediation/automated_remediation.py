@@ -198,6 +198,7 @@ _POC_SETUP_ERROR_SIGNATURES = (
     "cannot find", "modulenotfounderror", "importerror",
     "traceback (most recent call last)", "failed to resolve",
     "error: failed to", "setup failed", "panic:",
+    "timed out after",
 )
 
 
@@ -232,6 +233,11 @@ def reexecute_poc(
         return "not-runnable"
     if result.returncode == 0:
         return "exploit-still-works"
+    # A timeout (runner.run returns rc 124) means the PoC never finished, not
+    # that the exploit was neutralised — reading it as a fix would be a false
+    # positive. Treat it as inconclusive/not-runnable.
+    if result.returncode == 124:
+        return "not-runnable"
     output = f"{getattr(result, 'stdout', '') or ''}\n{getattr(result, 'stderr', '') or ''}".lower()
     if any(sig in output for sig in _POC_SETUP_ERROR_SIGNATURES):
         return "not-runnable"

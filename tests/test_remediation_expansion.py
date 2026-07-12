@@ -79,6 +79,22 @@ def test_reexecute_poc_missing_test_is_not_runnable() -> None:
         assert reexecute_poc(Path("/tmp"), poc) == "not-runnable"
 
 
+def test_reexecute_poc_timeout_is_not_runnable() -> None:
+    # #1654: runner.run returns rc 124 on timeout — a PoC that hangs against the
+    # patched code never finished, so it must NOT be read as a neutralised
+    # exploit (that would be a false "fixed" verdict). Both the rc and the
+    # timeout note in stderr should route it to not-runnable.
+    poc = {"command": "forge test --match-test testExploit"}
+    with patch(
+        "audit_core.phases.p9_remediation.automated_remediation.which",
+        return_value=True,
+    ), patch(
+        "audit_core.phases.p9_remediation.automated_remediation.run",
+        return_value=_result(124, stderr="[runner] `forge` timed out after 180s"),
+    ):
+        assert reexecute_poc(Path("/tmp"), poc) == "not-runnable"
+
+
 def test_reexecute_poc_genuine_revert_still_neutralised() -> None:
     # A real assertion/revert (test ran, failed) is still neutralised.
     poc = {"command": "forge test --match-test testExploit"}

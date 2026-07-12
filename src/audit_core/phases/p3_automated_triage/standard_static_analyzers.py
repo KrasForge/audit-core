@@ -227,6 +227,19 @@ def _run_meta(result: object) -> dict:
     }
 
 
+def _worst_result(current: object, candidate: object) -> object:
+    """Reduce a multi-target loop to the result that should drive run status.
+
+    A failure (non-zero exit) on any target must not be masked by a later
+    clean target, so the first errored result wins; otherwise the latest
+    result is kept. Call as ``worst = _worst_result(worst, result)`` per
+    iteration starting from ``None``. (#1654)"""
+    cur_rc = getattr(current, "returncode", None)
+    if cur_rc is not None and cur_rc != 0:
+        return current
+    return candidate
+
+
 def run_slither(
     repo: Path,
     path_filters: list[str],
@@ -250,19 +263,21 @@ def run_slither(
         api_key = os.environ.get("ETHERSCAN_API_KEY", "")
         all_findings: list[StaticAnalysisFinding] = []
         commands: list[str] = []
+        worst = None
         for address in addresses:
             cmd = ["slither", address, "--json", "-", "--no-fail"]
             if api_key:
                 cmd += ["--etherscan-apikey", api_key]
             _log(f"slither (etherscan) {address}")
             result = run(cmd, cwd=repo)
+            worst = _worst_result(worst, result)
             combined = (result.stdout or "") + "\n" + (result.stderr or "")
             save_raw(output_dir, f"slither-{address[:10]}", combined)
             all_findings.extend(_parse_slither_json(result.stdout))
             commands.append(" ".join(cmd[:3] + ["..."]))
         _log(f"slither (etherscan): {len(all_findings)} findings")
         return StaticAnalysisRun(
-            **_run_meta(result),
+            **_run_meta(worst),
             tool="slither",
             command="; ".join(commands) or "slither <address>",
             pathFilters=path_filters,
@@ -299,6 +314,8 @@ def _parse_aderyn_json(raw: str) -> list[StaticAnalysisFinding]:
     try:
         data = json.loads(raw)
     except (json.JSONDecodeError, TypeError):
+        return findings
+    if not isinstance(data, dict):
         return findings
 
     for severity_key in ("high_issues", "low_issues"):
@@ -554,7 +571,7 @@ def run_mythril(
     address on-chain via ``myth analyze -a <address>``.
     """
     all_findings: list[StaticAnalysisFinding] = []
-    result = None  # no run recorded when there are no targets to analyse
+    worst = None  # no run recorded when there are no targets to analyse
 
     # ── address-only / on-chain mode ────────────────────────────────────
     if not sol_files and addresses:
@@ -564,12 +581,13 @@ def run_mythril(
                    "--solver-timeout", "60", "-o", "json"]
             _log(f"myth analyze -a {address}")
             result = run(cmd, cwd=repo, timeout=timeout_per_target)
+            worst = _worst_result(worst, result)
             combined = (result.stdout or "") + "\n" + (result.stderr or "")
             save_raw(output_dir, f"mythril-{address[:10]}", combined)
             all_findings.extend(_parse_mythril_json(result.stdout))
         _log(f"mythril (on-chain): {len(all_findings)} findings")
         return StaticAnalysisRun(
-            **_run_meta(result),
+            **_run_meta(worst),
             tool="mythril",
             command="myth analyze -a <address>",
             pathFilters=[],
@@ -586,6 +604,7 @@ def run_mythril(
                "--solver-timeout", "60", "-o", "json"]
         _log(f"myth analyze {sol}")
         result = run(cmd, cwd=repo, timeout=timeout_per_target)
+        worst = _worst_result(worst, result)
 
         combined = (result.stdout or "") + "\n" + (result.stderr or "")
         safe_name = Path(sol).stem
@@ -596,7 +615,7 @@ def run_mythril(
     _log(f"mythril: {len(all_findings)} findings across {len(targets)} files")
 
     return StaticAnalysisRun(
-        **_run_meta(result),
+        **_run_meta(worst),
         tool="mythril",
         command="myth analyze <contracts>",
         pathFilters=[],
@@ -612,6 +631,8 @@ def _parse_semgrep_json(raw: str) -> list[StaticAnalysisFinding]:
     try:
         data = json.loads(raw)
     except (json.JSONDecodeError, TypeError):
+        return findings
+    if not isinstance(data, dict):
         return findings
 
     for r in data.get("results", []):
@@ -836,13 +857,14 @@ def run_pyrometer(
 ) -> StaticAnalysisRun:
     """Run ``pyrometer analyze`` on contracts and parse findings."""
     all_findings: list[StaticAnalysisFinding] = []
-    result = None  # no run recorded when there are no targets to analyse
+    worst = None  # no run recorded when there are no targets to analyse
     targets = sol_files[:20]
 
     for sol in targets:
         cmd = ["pyrometer", "analyze", sol]
         _log(f"pyrometer analyze {sol}")
         result = run(cmd, cwd=repo, timeout=120)
+        worst = _worst_result(worst, result)
 
         combined = (result.stdout or "") + "\n" + (result.stderr or "")
         safe_name = Path(sol).stem
@@ -853,7 +875,7 @@ def run_pyrometer(
     _log(f"pyrometer: {len(all_findings)} findings across {len(targets)} files")
 
     return StaticAnalysisRun(
-        **_run_meta(result),
+        **_run_meta(worst),
         tool="pyrometer",
         command="pyrometer analyze <contracts>",
         pathFilters=[],
@@ -913,6 +935,8 @@ def _parse_olympix_json(raw: str) -> list[StaticAnalysisFinding]:
     try:
         data = json.loads(raw)
     except (json.JSONDecodeError, TypeError):
+        return findings
+    if not isinstance(data, dict):
         return findings
 
     for item in data.get("findings", []):
@@ -1038,6 +1062,8 @@ def _parse_cargo_audit_json(raw: str) -> list[StaticAnalysisFinding]:
     try:
         data = json.loads(raw)
     except (json.JSONDecodeError, TypeError):
+        return findings
+    if not isinstance(data, dict):
         return findings
 
     vulns = data.get("vulnerabilities", {})
