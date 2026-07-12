@@ -51,6 +51,12 @@ only the load-bearing tools.
   opt into only for targeted re-runs (`scan_all` stays visible). `list_tool_groups`
   shows the groups; nothing is removed, it's one `set_phase` away. You can also
   start the server pre-gated with `--phase p3` / `AUDIT_CORE_MCP_PHASES=p3`.
+- **Terse returns (save context).** Every tool writes its artifact to disk *and*
+  by default returns the full JSON — so `static-analysis.json` is re-returned in
+  full by every scan. Call **`set_verbosity("terse")`** (or `--terse` /
+  `AUDIT_CORE_MCP_TERSE=1`) and tools instead return a compact digest (counts +
+  the `audit://<name>` resource URI). Read the full artifact via that resource
+  only when you need finding-level detail. Big win over a multi-phase run.
 - **Ecosystem packs** (non-EVM) are self-contained under `src/audit_core/<pack>/`
   and expose `<pack>-*` subcommands (Solana, Cairo, Move, CosmWasm, ink!,
   Soroban, Stylus, Sway, TON, Cardano, rust_wasm) — fingerprint, detect,
