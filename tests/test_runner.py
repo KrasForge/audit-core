@@ -6,7 +6,12 @@ import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
-from audit_core.runner import run
+from audit_core.runner import (
+    SKIP_TOOLS_REASON,
+    run,
+    tool_envelope,
+    tool_skip_reason,
+)
 
 
 def test_nonzero_exit_does_not_raise(tmp_path: Path):
@@ -41,3 +46,46 @@ def test_timeout_handles_bytes_and_none_output(tmp_path: Path):
     assert result.returncode == 124
     assert result.stdout == "bytes"
     assert "timed out" in result.stderr
+
+
+# ── shared tool-skip envelope (#1655) ────────────────────────────────────────
+
+def test_tool_skip_reason_skip_tools_wins():
+    assert tool_skip_reason("slither", skip_tools=True) == SKIP_TOOLS_REASON
+
+
+def test_tool_skip_reason_missing_binary():
+    with patch("audit_core.runner.which", return_value=False):
+        assert tool_skip_reason("slither") == "slither not found on PATH"
+
+
+def test_tool_skip_reason_missing_binary_with_hint():
+    with patch("audit_core.runner.which", return_value=False):
+        assert tool_skip_reason("tact", install_hint="npm i -g @tact-lang/compiler") == (
+            "tact not found on PATH (npm i -g @tact-lang/compiler)"
+        )
+
+
+def test_tool_skip_reason_available_is_empty():
+    with patch("audit_core.runner.which", return_value=True):
+        assert tool_skip_reason("slither") == ""
+
+
+def test_tool_envelope_available_should_run():
+    with patch("audit_core.runner.which", return_value=True):
+        env, should_run = tool_envelope("slither", "slither")
+    assert should_run is True
+    assert env == {"tool": "slither", "ran": False, "ok": False, "skippedReason": ""}
+
+
+def test_tool_envelope_missing_does_not_run():
+    with patch("audit_core.runner.which", return_value=False):
+        env, should_run = tool_envelope("slither", "slither")
+    assert should_run is False
+    assert env["skippedReason"] == "slither not found on PATH"
+
+
+def test_tool_envelope_skip_tools_does_not_run():
+    env, should_run = tool_envelope("slither", "slither", skip_tools=True)
+    assert should_run is False
+    assert env["skippedReason"] == SKIP_TOOLS_REASON

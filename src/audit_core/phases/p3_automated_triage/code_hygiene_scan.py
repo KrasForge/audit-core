@@ -30,6 +30,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import line_of as _line_of
+
 # ── shared lexical helpers ──────────────────────────────────────────────────
 
 _LINE_COMMENT_RE = re.compile(r"//[^\n]*")
@@ -44,10 +46,6 @@ def _strip_comments(text: str) -> str:
     text = _BLOCK_COMMENT_RE.sub(_blank, text)
     text = _LINE_COMMENT_RE.sub(_blank, text)
     return text
-
-
-def _line_of(text: str, pos: int) -> int:
-    return text.count("\n", 0, pos) + 1
 
 
 # ════════════════════════════════════════════════════════════════════════════

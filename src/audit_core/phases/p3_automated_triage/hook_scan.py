@@ -78,10 +78,6 @@ class HookIssue:
         }
 
 
-def _line_of(text: str, pos: int) -> int:
-    return text.count("\n", 0, pos) + 1
-
-
 def _is_hook(text: str) -> bool:
     return bool(_HOOK_RE.search(text))
 

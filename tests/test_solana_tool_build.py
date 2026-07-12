@@ -43,7 +43,7 @@ class TestBuild:
 
     def test_missing_binary_graceful(self, tmp_path, monkeypatch):
         prog = _write_program(tmp_path, anchor=False)
-        monkeypatch.setattr(build, "which", lambda name: False)
+        monkeypatch.setattr("audit_core.runner.which", lambda name: False)
         res = build.run_build(prog)
         assert res["ran"] is False
         assert "not found" in res["skippedReason"]
@@ -55,7 +55,7 @@ class TestBuild:
         (prog / "target" / "idl" / "p.json").write_text("{}")
         (prog / "target" / "deploy").mkdir(parents=True)
         (prog / "target" / "deploy" / "p.so").write_bytes(b"\x00")
-        monkeypatch.setattr(build, "which", lambda name: False)
+        monkeypatch.setattr("audit_core.runner.which", lambda name: False)
         res = build.run_build(prog)
         assert res["idl"] == ["target/idl/p.json"]
         assert res["so"] == ["target/deploy/p.so"]

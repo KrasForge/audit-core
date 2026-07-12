@@ -11,7 +11,7 @@ import json
 from pathlib import Path
 
 from audit_core.cairo.findings import Finding
-from audit_core.runner import run, which
+from audit_core.runner import run, tool_envelope
 
 _KEYWORD_CATEGORY: tuple[tuple[str, str], ...] = (
     ("overflow", "felt-overflow"),
@@ -88,12 +88,9 @@ def run_analyzer(
     argv: list[str], skip_tools: bool = False, timeout: int = 600,
 ) -> dict:
     contract_dir = contract_dir.resolve()
-    base = {"tool": tool, "ran": False, "ok": False, "skippedReason": "", "findings": []}
-    if skip_tools:
-        base["skippedReason"] = "skipped (--skip-tools)"
-        return base
-    if not which(binary):
-        base["skippedReason"] = f"{binary} not found on PATH"
+    base, should_run = tool_envelope(tool, binary, skip_tools=skip_tools)
+    base["findings"] = []
+    if not should_run:
         return base
 
     proc = run([binary, *argv], cwd=contract_dir, timeout=timeout)

@@ -12,6 +12,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import line_of as _line_of
+
 _LOOP_RE = re.compile(r"\b(for|while)\b\s*\(")
 # `Type[] name;` at statement end: state-array declarations. A local with a
 # `memory` / `calldata` / `storage` location keyword sits between `]` and the
@@ -51,10 +53,6 @@ class DosIssue:
             "snippet": self.snippet,
             "rationale": self.rationale,
         }
-
-
-def _line_of(text: str, pos: int) -> int:
-    return text.count("\n", 0, pos) + 1
 
 
 def _match_block(text: str, open_pos: int, opener: str, closer: str) -> int:

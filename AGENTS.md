@@ -3,13 +3,13 @@
 This file provides guidance to agents when working with code in this repository.
 
 ## Project Overview
-- **audit-core**: Web3 security automation framework with 10-phase pipeline (scoping → fingerprinting → threat modeling → triage → review → dynamic analysis → exploit development → severity → reporting → remediation)
+- **audit-core**: Web3 security automation framework with 11-phase pipeline (scoping → fingerprinting → threat modeling → triage → review → dynamic analysis → exploit development → severity → reporting → remediation → monitoring)
 - **Language**: Python 3.11+
 - **Build system**: Hatchling (pyproject.toml)
 - **Key dependencies**: MCP (Model Context Protocol) for LLM agent integration
 
 ## Non-Obvious Commands
-- Main CLI: `audit-core` or `python -m audit_core.cli` (119 subcommands)
+- Main CLI: `audit-core` or `python -m audit_core.cli` (174 subcommands)
 - MCP server: `audit-core-mcp` or `python -m audit_core.mcp_server` (exposes tools to LLM agents)
 - Install in dev mode: `pip install -e .` (required for MCP server to find local modules)
 - Test single test: `python -m pytest tests/test_scope_recon.py::test_scope_defaults -v`
@@ -19,18 +19,18 @@ This file provides guidance to agents when working with code in this repository.
 - **JSON artifacts**: All phase outputs go to `audit-output/{phase_name}/` with `.json` and `.md` versions
 - **Phase structure**: Each phase lives in `src/audit_core/phases/p{phase_number}_{name}/`
 - **MCP integration**: Tools are defined in `src/audit_core/mcp_server.py` and map to CLI subcommands
-- **Roo Code skills**: Pre-built agent workflows in `.roo/skills/` (created from `docs/agent-prompts/`)
+- **Agent skills**: Pre-built agent workflows in `.github/skills/` (created from `docs/agent-prompts/`)
 - **External tool wrapping**: Many CLI tools (Slither, Aderyn, etc.) are optional; code gracefully degrades when binaries missing
 
 ## Critical Gotchas
-1. **PYTHONPATH**: MCP server requires `PYTHONPATH` to include `src/` directory (see `.roo/mcp-servers.json`)
+1. **PYTHONPATH**: MCP server requires `PYTHONPATH` to include `src/` directory, or an editable install (see the example `.vscode/mcp.json` and `docs/mcp-servers.md`)
 2. **Output directory**: Default is `audit-output/` in target repo, not current directory
 3. **Phase dependencies**: Later phases depend on JSON artifacts from earlier phases (check `audit-output/`)
 4. **MCP server auth**: External MCP servers (GitHub, Etherscan, etc.) need API keys in environment
 5. **Testing**: Tests use extensive mocking of external tools; real tool execution requires binaries installed
 
 ## Code Style
-- **Type hints**: Extensive use of Python type hints (Pydantic models in `src/audit_core/models.py`)
+- **Type hints**: Extensive use of Python type hints (dataclass models in `src/audit_core/models.py`)
 - **Imports**: Follow standard Python conventions; no unusual import patterns
 - **Formatting**: No specific formatter config; follow PEP 8
 - **Naming**: CLI commands use snake_case; MCP tools match CLI command names
@@ -44,5 +44,5 @@ This file provides guidance to agents when working with code in this repository.
 ## Architecture Notes
 - **Core flow**: CLI → phase modules → external tool execution → JSON artifact generation
 - **MCP layer**: Parallel to CLI, exposes same functionality via MCP protocol
-- **Data models**: Centralized in `src/audit_core/models.py`; used across phases
+- **Data models**: Centralized dataclasses in `src/audit_core/models.py`; used across phases
 - **Renderer**: `src/audit_core/render.py` converts JSON artifacts to Markdown reports

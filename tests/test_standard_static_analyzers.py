@@ -40,6 +40,7 @@ from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
     _parse_cargo_clippy_json,
     _parse_functions,
     _parse_mythril_json,
+    _parse_olympix_json,
     _parse_semgrep_json,
     _parse_slither_json,
     _parse_solhint_json,
@@ -673,6 +674,19 @@ class TestParseSemgrepJson:
 
     def test_no_results(self):
         assert _parse_semgrep_json(json.dumps({"results": []})) == []
+
+    def test_non_dict_json_is_ignored(self):
+        # #1653: valid-but-non-object JSON (null / array / scalar) must not
+        # raise AttributeError — it should degrade to no findings, mirroring
+        # the slither/solhint parsers.
+        for raw in ("null", "[]", '[{"check_id": "x"}]', '"a string"', "42"):
+            assert _parse_semgrep_json(raw) == []
+        assert _parse_olympix_json("null") == []
+        assert _parse_olympix_json('["findings"]') == []
+        assert _parse_cargo_audit_json("null") == []
+        assert _parse_cargo_audit_json("[]") == []
+        assert _parse_aderyn_json("null") == []
+        assert _parse_aderyn_json('[{"title": "x"}]') == []
 
     def test_multiple_results(self):
         data = {
@@ -1544,6 +1558,31 @@ class TestRunMythrilTimeout:
 
         _, kwargs = mock_run.call_args
         assert kwargs["timeout"] == 120
+
+
+class TestMultiTargetRunStatus:
+    """#1654: a failure on any target must not be masked by a later clean one."""
+
+    def test_mythril_first_target_failure_marks_run_error(self, tmp_path: Path):
+        sol_files = ["src/A.sol", "src/B.sol", "src/C.sol"]
+        # A crashes (rc 1), B and C exit clean. Before the fix the run recorded
+        # only C's status ("ok"); it must now be "error".
+        results = iter([
+            type("R", (), {"stdout": "", "stderr": "boom", "returncode": 1})(),
+            type("R", (), {"stdout": '{"issues": []}', "stderr": "", "returncode": 0})(),
+            type("R", (), {"stdout": '{"issues": []}', "stderr": "", "returncode": 0})(),
+        ])
+        with mock_patch(f"{MOD}.run", side_effect=lambda *a, **k: next(results)):
+            run = run_mythril(tmp_path, sol_files, output_dir=tmp_path)
+        assert run.status == "error"
+        assert run.returnCode == 1
+
+    def test_mythril_all_clean_stays_ok(self, tmp_path: Path):
+        sol_files = ["src/A.sol", "src/B.sol"]
+        fake = type("R", (), {"stdout": '{"issues": []}', "stderr": "", "returncode": 0})()
+        with mock_patch(f"{MOD}.run", return_value=fake):
+            run = run_mythril(tmp_path, sol_files, output_dir=tmp_path)
+        assert run.status == "ok"
 
 
 # ── Reentrancy Lock Scope Analysis (F8) ──────────────────────────────────

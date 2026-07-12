@@ -12,6 +12,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import line_of as _line_of
+
 _FUNC_RE = re.compile(r"\b(?:function\s+(\w+)|(constructor))\s*\(")
 _SETTER_NAME_RE = re.compile(
     r"^(?:set|update|change|initialize|initialise|__?init|configure|register|add)",
@@ -50,10 +52,6 @@ class _Func:
     mods: str
     body: str
     line: int
-
-
-def _line_of(text: str, pos: int) -> int:
-    return text.count("\n", 0, pos) + 1
 
 
 def _functions(text: str) -> list[_Func]:

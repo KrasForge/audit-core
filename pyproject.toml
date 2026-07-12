@@ -10,9 +10,39 @@ readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
 dependencies = ["mcp>=1.0.0"]
+keywords = [
+  "security",
+  "smart-contracts",
+  "audit",
+  "ethereum",
+  "solidity",
+  "web3",
+  "static-analysis",
+  "mcp",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Security",
+  "Topic :: Software Development :: Quality Assurance",
+]
+
+[project.urls]
+Homepage = "https://github.com/KrasForge/audit-core"
+Repository = "https://github.com/KrasForge/audit-core"
+Issues = "https://github.com/KrasForge/audit-core/issues"
 
 [project.optional-dependencies]
-dev = ["pytest>=7.0", "ruff>=0.5", "mypy>=1.8", "pyyaml>=6.0"]
+# Upper bounds on the lint/type tools guard CI against a breaking major release
+# (ruff in particular changes lint defaults across releases) without pinning so
+# tightly that routine updates churn.
+dev = ["pytest>=7.0,<10", "pytest-cov>=4.0", "ruff>=0.5,<1.0", "mypy>=1.8,<2.0", "pyyaml>=6.0"]
 # Economic-simulation enrichment. Optional and import-guarded in code: without
 # these the equilibrium solver falls back to its pure-Python path and the radCAD
 # runner stays scaffold-only. Installing them (pip install audit-core[sim], or
@@ -41,6 +71,18 @@ artifacts = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.coverage.run]
+source = ["audit_core"]
+branch = false
+
+[tool.coverage.report]
+# Source-only coverage (tests excluded) sits around 87%; keep a floor a little
+# below that so an accidental drop fails CI without being brittle to small
+# legitimate churn.
+fail_under = 85
+show_missing = true
+skip_covered = true
 
 [tool.ruff]
 line-length = 100

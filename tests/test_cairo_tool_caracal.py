@@ -38,7 +38,7 @@ class TestCaracal:
         assert res["ran"] is False and res["findings"] == []
 
     def test_graceful_without_binary(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(_external, "which", lambda name: False)
+        monkeypatch.setattr("audit_core.runner.which", lambda name: False)
         res = caracal.run_caracal(tmp_path)
         assert res["ran"] is False
         assert "not found" in res["skippedReason"]
@@ -49,7 +49,7 @@ class TestCaracal:
             stdout = '{"results": [{"message": "reentrancy", "impact": "high"}]}'
             stderr = ""
 
-        monkeypatch.setattr(_external, "which", lambda name: True)
+        monkeypatch.setattr("audit_core.runner.which", lambda name: True)
         monkeypatch.setattr(_external, "run", lambda *a, **k: _Proc())
         res = caracal.run_caracal(tmp_path)
         assert res["ran"] is True

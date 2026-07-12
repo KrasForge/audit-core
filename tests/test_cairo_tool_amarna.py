@@ -18,7 +18,7 @@ def test_skip_tools(tmp_path):
 
 
 def test_graceful_without_binary(tmp_path, monkeypatch):
-    monkeypatch.setattr(_external, "which", lambda name: False)
+    monkeypatch.setattr("audit_core.runner.which", lambda name: False)
     res = amarna.run_amarna(tmp_path)
     assert res["ran"] is False
     assert "not found" in res["skippedReason"]
@@ -30,7 +30,7 @@ def test_parses_output(tmp_path, monkeypatch):
         stdout = '[{"title": "unused arguments felt", "severity": "info"}]'
         stderr = ""
 
-    monkeypatch.setattr(_external, "which", lambda name: True)
+    monkeypatch.setattr("audit_core.runner.which", lambda name: True)
     monkeypatch.setattr(_external, "run", lambda *a, **k: _Proc())
     res = amarna.run_amarna(tmp_path)
     assert res["ran"] is True

@@ -32,6 +32,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import line_of as _line_of
+
 # Recognise restaking / LST-LRT files: EigenLayer-style managers, delegation,
 # withdrawal queue, operator/AVS registration, or an LST rate source.
 _SCOPE_RE = re.compile(
@@ -116,10 +118,6 @@ class RestakingIssue:
             "snippet": self.snippet,
             "rationale": self.rationale,
         }
-
-
-def _line_of(text: str, pos: int) -> int:
-    return text.count("\n", 0, pos) + 1
 
 
 def _is_restaking(text: str) -> bool:

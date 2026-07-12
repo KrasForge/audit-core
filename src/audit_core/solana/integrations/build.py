@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from audit_core.runner import run, which
+from audit_core.runner import run, tool_envelope
 from audit_core.solana.toolspec import ToolSpec, register_tool
 
 register_tool(ToolSpec(
@@ -41,13 +41,9 @@ def run_build(program_dir: Path, *, skip_tools: bool = False, timeout: int = 600
     tool = "anchor build" if is_anchor else "cargo build-sbf"
     binary = "anchor" if is_anchor else "cargo-build-sbf"
 
-    result: dict = {"tool": tool, "ran": False, "ok": False, "skippedReason": ""}
+    result, should_run = tool_envelope(tool, binary, skip_tools=skip_tools)
 
-    if skip_tools:
-        result["skippedReason"] = "skipped (--skip-tools)"
-    elif not which(binary):
-        result["skippedReason"] = f"{binary} not found on PATH"
-    else:
+    if should_run:
         cmd = ["anchor", "build"] if is_anchor else ["cargo", "build-sbf"]
         proc = run(cmd, cwd=program_dir, timeout=timeout)
         result["ran"] = True

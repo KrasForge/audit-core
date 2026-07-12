@@ -37,11 +37,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Cover the declared minimum (requires-python >= 3.11) and one newer
-        # interpreter. 3.11 is load-bearing: f-string and other syntax rules
-        # are strictest there, so it catches regressions 3.12+ would silently
-        # accept.
-        python-version: ["3.11", "3.12"]
+        # Cover the declared minimum (requires-python >= 3.11) through the
+        # latest released interpreter. 3.11 is load-bearing: f-string and other
+        # syntax rules are strictest there, so it catches regressions 3.12+
+        # would silently accept. 3.13 guards against stdlib/deprecation breakage
+        # for users on the newest runtime (requires-python has no upper bound).
+        python-version: ["3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
 
@@ -63,7 +64,16 @@ jobs:
         run: python -m compileall -q src tests
 
       - name: Run test suite
-        run: pytest -q
+        # Measure coverage (and enforce the fail_under floor from pyproject) on
+        # the primary interpreter; run the plain suite on the others to avoid
+        # coverage overhead and version-specific line-count noise tripping the
+        # gate.
+        run: |
+          if [ "${{ matrix.python-version }}" = "3.11" ]; then
+            pytest -q --cov
+          else
+            pytest -q
+          fi
 
   sim-enrichment:
     name: sim enrichment (nashpy/radcad)

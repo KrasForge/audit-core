@@ -20,6 +20,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import line_of as _line_of
+
 # A Chainlink price read.
 _CHAINLINK_READ = re.compile(
     r"\b(?:latestRoundData|latestAnswer|getRoundData|latestRound)\s*\(")
@@ -48,10 +50,6 @@ class OracleGuardIssue:
             "snippet": self.snippet,
             "rationale": self.rationale,
         }
-
-
-def _line_of(text: str, pos: int) -> int:
-    return text.count("\n", 0, pos) + 1
 
 
 def _snippet(text: str, pos: int) -> str:

@@ -12,6 +12,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import line_of as _line_of
+
 _STIPEND_RE = re.compile(r"\.\s*(transfer|send)\s*\(")
 # A low-level call whose returndata is captured into a bytes memory variable.
 _RETURNDATA_RE = re.compile(r"bytes\s+memory\s+\w+\s*\)?\s*=[^;]*\.\s*call")
@@ -40,10 +42,6 @@ class GasIssue:
 
 def _strip_comment(line: str) -> str:
     return _LINE_COMMENT_RE.sub("", line)
-
-
-def _line_of(text: str, pos: int) -> int:
-    return text.count("\n", 0, pos) + 1
 
 
 def _match_paren(text: str, open_pos: int) -> int:

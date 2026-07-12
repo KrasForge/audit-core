@@ -17,6 +17,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import line_of as _line_of
+
 # A bare statement whose first token is the call itself: preceded by a statement
 # boundary (start of line, ``;``, ``{`` or ``}``), so a ``require(...)`` wrapper,
 # an assignment (``bool ok = ``), a ``return`` or an ``if (!...)`` guard - all of
@@ -53,10 +55,6 @@ class ERC20Issue:
             "snippet": self.snippet,
             "rationale": self.rationale,
         }
-
-
-def _line_of(text: str, pos: int) -> int:
-    return text.count("\n", 0, pos) + 1
 
 
 def _top_level_args(args: str) -> int:

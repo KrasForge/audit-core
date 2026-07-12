@@ -8,5 +8,9 @@ build/
 .venv/
 .env
 outputs/
-# Personal/machine-specific MCP overrides (flatpak paths, local clones, extra keys)
-.vscode/mcp.local.json
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+.mypy_cache/
+.ruff_cache/

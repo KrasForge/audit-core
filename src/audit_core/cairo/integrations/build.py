@@ -10,7 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from audit_core.cairo.toolspec import ToolSpec, register_tool
-from audit_core.runner import run, which
+from audit_core.runner import run, tool_envelope
 
 register_tool(ToolSpec(
     name="scarb",
@@ -31,13 +31,9 @@ def _collect_artifacts(contract_dir: Path) -> dict:
 def run_build(contract_dir: Path, *, skip_tools: bool = False, timeout: int = 600) -> dict:
     """Run scarb build and report artefacts."""
     contract_dir = contract_dir.resolve()
-    result: dict = {"tool": "scarb build", "ran": False, "ok": False, "skippedReason": ""}
+    result, should_run = tool_envelope("scarb build", "scarb", skip_tools=skip_tools)
 
-    if skip_tools:
-        result["skippedReason"] = "skipped (--skip-tools)"
-    elif not which("scarb"):
-        result["skippedReason"] = "scarb not found on PATH"
-    else:
+    if should_run:
         proc = run(["scarb", "build"], cwd=contract_dir, timeout=timeout)
         result["ran"] = True
         result["ok"] = proc.returncode == 0

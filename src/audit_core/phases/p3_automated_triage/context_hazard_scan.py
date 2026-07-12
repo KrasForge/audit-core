@@ -19,6 +19,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import line_of as _line_of
+
 # An immutable state variable declaration; the name after the keyword is captured.
 _IMMUTABLE_RE = re.compile(r"\bimmutable\s+(\w+)")
 # Signals that the contract is meant to be used behind a proxy.
@@ -50,10 +52,6 @@ class ContextHazardIssue:
             "snippet": self.snippet,
             "rationale": self.rationale,
         }
-
-
-def _line_of(text: str, pos: int) -> int:
-    return text.count("\n", 0, pos) + 1
 
 
 def _snippet(text: str, pos: int) -> str:

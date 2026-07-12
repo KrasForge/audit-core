@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from audit_core.runner import run, which
+from audit_core.runner import run, tool_envelope
 from audit_core.solana.findings import Finding
 
 # Map a free-text finding title/category onto a Solana taxonomy id.
@@ -101,12 +101,9 @@ def run_analyzer(
 ) -> dict:
     """Run an external analyzer and return a tool result plus findings."""
     program_dir = program_dir.resolve()
-    base = {"tool": tool, "ran": False, "ok": False, "skippedReason": "", "findings": []}
-    if skip_tools:
-        base["skippedReason"] = "skipped (--skip-tools)"
-        return base
-    if not which(binary):
-        base["skippedReason"] = f"{binary} not found on PATH"
+    base, should_run = tool_envelope(tool, binary, skip_tools=skip_tools)
+    base["findings"] = []
+    if not should_run:
         return base
 
     proc = run([binary, *argv], cwd=program_dir, timeout=timeout)

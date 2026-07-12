@@ -11,6 +11,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import line_of as _line_of
+
 _UPGRADEABLE_RE = re.compile(r"\bInitializable\b|\binitializer\b|\breinitializer\b")
 _DISABLE_RE = re.compile(r"_disableInitializers\s*\(")
 _GAP_RE = re.compile(r"\b__gap\b")
@@ -58,10 +60,6 @@ class ProxyIssue:
             "snippet": self.snippet,
             "rationale": self.rationale,
         }
-
-
-def _line_of(text: str, pos: int) -> int:
-    return text.count("\n", 0, pos) + 1
 
 
 def _delegatecall_sites(text: str) -> list[tuple[int, str, str]]:

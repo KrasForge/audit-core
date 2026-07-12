@@ -24,6 +24,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import line_of as _line_of
+
 # Classic "is this an EOA" idioms — all broken by 7702.
 _TXORIGIN_RE = re.compile(r"tx\.origin\s*==\s*msg\.sender")
 _EXTCODESIZE_RE = re.compile(r"\bextcodesize\s*\(")
@@ -89,10 +91,6 @@ class Eip7702Issue:
             "snippet": self.snippet,
             "rationale": self.rationale,
         }
-
-
-def _line_of(text: str, pos: int) -> int:
-    return text.count("\n", 0, pos) + 1
 
 
 def _func_bodies(text: str) -> list[tuple[str, str, int]]:

@@ -26,7 +26,7 @@ class TestBuild:
         assert "skip" in res["skippedReason"].lower()
 
     def test_missing_binary_graceful(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(build, "which", lambda name: False)
+        monkeypatch.setattr("audit_core.runner.which", lambda name: False)
         res = build.run_build(tmp_path)
         assert res["ran"] is False
         assert "not found" in res["skippedReason"]
@@ -35,7 +35,7 @@ class TestBuild:
         rel = tmp_path / "target" / "wasm32-unknown-unknown" / "release"
         rel.mkdir(parents=True)
         (rel / "contract.wasm").write_bytes(b"\x00")
-        monkeypatch.setattr(build, "which", lambda name: False)
+        monkeypatch.setattr("audit_core.runner.which", lambda name: False)
         res = build.run_build(tmp_path)
         assert res["wasm"] == ["target/wasm32-unknown-unknown/release/contract.wasm"]
 

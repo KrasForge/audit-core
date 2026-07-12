@@ -23,6 +23,8 @@ from audit_core.models import (
     StaticAnalysisRun,
 )
 
+from ._solparse import line_of as _line_of
+
 # A division operator: a "/" that is not part of "//", "/*", "*/", or "/=".
 _DIV_RE = re.compile(r"(?<![/*])/(?![/*=])")
 _DIV_EXPR_RE = re.compile(r"([\w.\[\]()]+)\s*/\s*([\w.\[\]()]+)")
@@ -264,10 +266,6 @@ class PrecisionIssue:
             "snippet": self.snippet,
             "rationale": self.rationale,
         }
-
-
-def _line_of(text: str, pos: int) -> int:
-    return text.count("\n", 0, pos) + 1
 
 
 def _match_brace(text: str, open_brace: int) -> int:

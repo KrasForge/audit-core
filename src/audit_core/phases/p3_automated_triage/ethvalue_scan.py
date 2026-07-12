@@ -11,6 +11,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import line_of as _line_of
+
 _LOOP_RE = re.compile(r"\b(for|while)\b\s*\(")
 _MSG_VALUE_RE = re.compile(r"\bmsg\.value\b")
 # Accepts ETH: a payable function/receive/fallback.
@@ -40,10 +42,6 @@ class EthValueIssue:
             "snippet": self.snippet,
             "rationale": self.rationale,
         }
-
-
-def _line_of(text: str, pos: int) -> int:
-    return text.count("\n", 0, pos) + 1
 
 
 def _match_block(text: str, open_pos: int, opener: str, closer: str) -> int:

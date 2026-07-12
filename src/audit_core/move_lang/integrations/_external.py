@@ -12,7 +12,7 @@ import json
 from pathlib import Path
 
 from audit_core.move_lang.findings import Finding
-from audit_core.runner import run, which
+from audit_core.runner import run, tool_envelope
 
 _KEYWORD_CATEGORY: tuple[tuple[str, str], ...] = (
     ("capability", "capability-leak"),
@@ -89,12 +89,9 @@ def run_analyzer(
     argv: list[str], skip_tools: bool = False, timeout: int = 600,
 ) -> dict:
     package_dir = package_dir.resolve()
-    base = {"tool": tool, "ran": False, "ok": False, "skippedReason": "", "findings": []}
-    if skip_tools:
-        base["skippedReason"] = "skipped (--skip-tools)"
-        return base
-    if not which(binary):
-        base["skippedReason"] = f"{binary} not found on PATH"
+    base, should_run = tool_envelope(tool, binary, skip_tools=skip_tools)
+    base["findings"] = []
+    if not should_run:
         return base
 
     proc = run([binary, *argv], cwd=package_dir, timeout=timeout)
