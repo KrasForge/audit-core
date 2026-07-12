@@ -6,6 +6,11 @@ import json
 import sys
 
 from audit_core.phases.p8_reporting.disclosure_embargo import run_disclosure_embargo
+from audit_core.phases.p8_reporting.disclosure_policy import (
+    default_policy,
+    load_disclosure_policy,
+    load_disclosure_policy_data,
+)
 from audit_core.render import render
 
 _TRIAGED = {
@@ -214,3 +219,110 @@ def test_publication_rights_enum_mapped_to_party():
     assert "mutual" not in res["parties"]
     pr = next(t for t in res["timeline"] if t["milestone"] == "public-release")
     assert pr["party"] == "auditor & vendor"
+
+
+# ── #1294: configurable disclosure policy ────────────────────────────────
+
+
+def test_default_policy_reproduces_hardcoded_schedule():
+    # With no policy file the built-in default must match the old constants.
+    p = default_policy()
+    assert p["embargoDays"] == {
+        "critical": 3, "high": 30, "medium": 75, "low": 90, "informational": 0,
+    }
+    assert p["mode"] == "private-first"
+    assert p["platform"] == ""
+
+
+def test_policy_overrides_embargo_windows():
+    # A per-engagement policy replaces the hardcoded per-severity windows.
+    policy = load_disclosure_policy_data({"embargoDays": {"critical": 1, "low": 45}})
+    res = run_disclosure_embargo(
+        {"findings": [{"id": "C-01", "severity": "Critical"},
+                      {"id": "L-01", "severity": "Low"}]},
+        policy=policy,
+    )
+    by_id = {e["findingId"]: e for e in res["embargoes"]}
+    assert by_id["C-01"]["embargoDays"] == 1
+    assert by_id["L-01"]["embargoDays"] == 45
+
+
+def test_policy_custom_severity_alias():
+    policy = load_disclosure_policy_data(
+        {"severityAliases": {"note": "informational"}}
+    )
+    res = run_disclosure_embargo(
+        {"findings": [{"id": "N-01", "severity": "note"}]}, policy=policy,
+    )
+    e = res["embargoes"][0]
+    assert e["severity"] == "informational"
+    assert e["embargoDays"] == 0
+
+
+def test_platform_preset_sets_contest_mode():
+    # A contest platform (Sherlock/C4/Cantina) resolves to contest posture.
+    policy = load_disclosure_policy_data({"platform": "sherlock"})
+    res = run_disclosure_embargo(_TRIAGED, policy=policy)
+    assert res["platform"] == "sherlock"
+    assert res["disclosureMode"] == "contest"
+
+
+def test_platform_alias_and_immunefi_private_first():
+    assert load_disclosure_policy_data({"platform": "c4"})["platform"] == "code4rena"
+    imm = load_disclosure_policy_data({"platform": "immunefi"})
+    assert imm["platform"] == "immunefi"
+    assert imm["mode"] == "private-first"
+
+
+def test_top_level_policy_overrides_platform_preset():
+    # Explicit top-level keys win over the selected platform preset.
+    policy = load_disclosure_policy_data(
+        {"platform": "sherlock", "mode": "private-first"}
+    )
+    assert policy["mode"] == "private-first"
+
+
+def test_safe_harbor_template_and_escalation_surfaced():
+    policy = load_disclosure_policy_data({
+        "safeHarbor": {
+            "template": "Standard SEAL safe-harbor boilerplate.",
+            "contact": "security@vendor.io",
+            "escalation": ["ciso@vendor.io", "SEAL 911"],
+        },
+    })
+    res = run_disclosure_embargo(_TRIAGED, policy=policy)
+    assert res["safeHarborTemplate"] == "Standard SEAL safe-harbor boilerplate."
+    assert res["escalation"] == ["security@vendor.io", "ciso@vendor.io", "SEAL 911"]
+    # Escalation contacts are folded into notified parties.
+    assert "security@vendor.io" in res["parties"]
+
+
+def test_policy_file_discovered_from_repo_root(tmp_path):
+    (tmp_path / "disclosure-policy.json").write_text(
+        json.dumps({"platform": "cantina", "embargoDays": {"high": 7}})
+    )
+    policy = load_disclosure_policy(tmp_path)
+    assert policy["platform"] == "cantina"
+    assert policy["mode"] == "contest"
+    res = run_disclosure_embargo(_TRIAGED, policy=policy)
+    h = next(e for e in res["embargoes"] if e["findingId"] == "H-01")
+    assert h["embargoDays"] == 7
+
+
+def test_missing_policy_file_uses_defaults(tmp_path):
+    policy = load_disclosure_policy(tmp_path)
+    assert policy["embargoDays"]["critical"] == 3
+    assert policy["platform"] == ""
+
+
+def test_malformed_policy_file_falls_back(tmp_path):
+    (tmp_path / "disclosure-policy.json").write_text("{ not valid json ]")
+    policy = load_disclosure_policy(tmp_path)
+    assert policy["embargoDays"]["critical"] == 3
+
+
+def test_run_without_policy_uses_default():
+    # Backward compatibility: omitting `policy` still works (default policy).
+    res = run_disclosure_embargo(_TRIAGED)
+    assert res["disclosureMode"] == "private-first"
+    assert res["platform"] == ""

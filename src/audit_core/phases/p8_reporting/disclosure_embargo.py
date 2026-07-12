@@ -26,28 +26,18 @@ from audit_core.models import (
     FindingEmbargo,
     SafeHarborTerms,
 )
+from audit_core.phases.p8_reporting.disclosure_policy import (
+    ceiling_window,
+    default_policy,
+    disclosure_mode,
+    embargo_window,
+    escalation_chain,
+    normalize_severity,
+    platform,
+    safe_harbor_template,
+)
 
 PHASE = "disclosure"
-
-# Default embargo window (days) per severity, used when the engagement terms
-# don't specify one. Per doc 8.6 §6.3 the window SHORTENS with severity: a
-# live-funds Critical discloses in hours-to-days (every hour public risk
-# grows), High ~30d, Medium the standard ~60–90d industry window, Low rides
-# the next release. Informational is non-sensitive → no embargo.
-_DEFAULT_EMBARGO = {
-    "critical": 3, "high": 30, "medium": 75, "low": 90, "informational": 0,
-}
-
-# "info" is a common spelling of the canonical "informational" severity
-# (p7 `_VALID_SEVERITIES`); normalise so it reaches the 0-day / rank-0 tier
-# instead of falling through to the "medium" default.
-_SEV_ALIASES = {"info": "informational"}
-
-
-def _norm_sev(sev: str) -> str:
-    s = (sev or "").strip().lower()
-    s = _SEV_ALIASES.get(s, s)
-    return s if s in _DEFAULT_EMBARGO else "medium"
 
 
 def _parse_date(value: str) -> date | None:
@@ -97,18 +87,18 @@ def _finding_track(f: dict, policy: str, terms_embargo: int) -> str:
     return _TRACK_COORDINATED
 
 
-def _embargo_days(sev: str, terms_embargo: int) -> int:
-    """Embargo window (days) for *sev*.
+def _embargo_days(policy: dict, sev: str, terms_embargo: int) -> int:
+    """Embargo window (days) for *sev*, read from the disclosure *policy*.
 
     Per doc 8.6 §6.3 the embargo shortens with severity. When the engagement
-    terms set a base window, treat it as the ceiling (the longest / Low tier)
-    and scale the per-severity schedule proportionally, so Critical stays
-    expedited and no finding is held longer than the agreed window; otherwise
-    use the built-in defaults.
+    terms set a base window, treat it as the ceiling (the longest tier) and
+    scale the per-severity schedule proportionally, so Critical stays expedited
+    and no finding is held longer than the agreed window; otherwise use the
+    policy's per-severity windows directly.
     """
-    base = _DEFAULT_EMBARGO[sev]
+    base = embargo_window(policy, sev)
     if terms_embargo > 0:
-        ceil = _DEFAULT_EMBARGO["low"] or 1  # Low = longest default tier.
+        ceil = ceiling_window(policy) or 1  # longest configured tier.
         return int(round(base * terms_embargo / ceil))
     return base
 
@@ -121,15 +111,21 @@ def run_disclosure_embargo(
     today: str = "",
     vendor_ack_days: int = 3,
     fix_days: int = 30,
+    policy: dict | None = None,
 ) -> dict:
     """Build a disclosure / embargo plan with a public-release gate.
 
     Returns a ``DisclosurePlan`` payload. All dates are inputs; with no
     *report_date* the timeline is relative-day only and the gate stays closed.
+
+    *policy* is a resolved disclosure policy (see
+    :mod:`audit_core.phases.p8_reporting.disclosure_policy`); when omitted the
+    built-in default policy is used, reproducing the pre-config behaviour.
     """
+    policy = policy if policy is not None else default_policy()
     findings = (triaged or {}).get("findings") or []
     terms = (engagement_terms or {}).get("disclosure") or {}
-    policy = (terms.get("policy") or "coordinated").strip() or "coordinated"
+    terms_policy = (terms.get("policy") or "coordinated").strip() or "coordinated"
     terms_embargo = int(terms.get("embargoDays") or 0)
     security_contact = (terms.get("securityContact") or "").strip()
     pub_rights = (terms.get("publicationRights") or "").strip()
@@ -152,11 +148,14 @@ def run_disclosure_embargo(
     for f in findings:
         if not isinstance(f, dict):
             continue
-        sev = _norm_sev(f.get("severity", ""))
-        days = 0 if policy == "immediate" else _embargo_days(sev, terms_embargo)
+        sev = normalize_severity(policy, f.get("severity", ""))
+        days = (
+            0 if terms_policy == "immediate"
+            else _embargo_days(policy, sev, terms_embargo)
+        )
         max_embargo = max(max_embargo, days)
         public_on = (rd + timedelta(days=days)).isoformat() if rd else ""
-        track = _finding_track(f, policy, terms_embargo)
+        track = _finding_track(f, terms_policy, terms_embargo)
         # Cite the safe-harbor reference only where it bites: private-live
         # (deployed / live-funds) findings under §6.4.
         finding_sh = sh_reference if track == _TRACK_PRIVATE_LIVE else ""
@@ -170,7 +169,7 @@ def run_disclosure_embargo(
     # Public release cannot precede the fix being deployed (except under an
     # immediate-disclosure policy). (#1212)
     public_release_day = (
-        max_embargo if policy == "immediate" else max(max_embargo, fix_days)
+        max_embargo if terms_policy == "immediate" else max(max_embargo, fix_days)
     )
     # publicationRights is an enum (auditor|client|mutual); map it to a real
     # party instead of dropping the raw token into the timeline / parties. (#1212)
@@ -204,7 +203,7 @@ def run_disclosure_embargo(
 
     # Public-release gate.
     td = _parse_date(today)
-    if policy == "immediate":
+    if terms_policy == "immediate":
         ready, rationale = True, "policy is immediate disclosure — no embargo"
     elif rd is None or td is None:
         ready, rationale = False, (
@@ -218,13 +217,22 @@ def run_disclosure_embargo(
             f"{public_release.isoformat()} (release day {public_release_day}d)"
         )
 
+    plat = platform(policy)
+    mode = disclosure_mode(policy)
+    escalation = escalation_chain(policy)
+    # Fold the escalation chain into the notified parties (contact first).
+    for party in escalation:
+        if party not in parties:
+            parties.append(party)
+
     notes = (
-        f"{len(embargoes)} finding(s), policy '{policy}', max embargo "
+        f"{len(embargoes)} finding(s), policy '{terms_policy}', max embargo "
         f"{max_embargo}d; public release {'OPEN' if ready else 'CLOSED'}"
+        + (f"; platform '{plat}' ({mode})" if plat else f"; {mode}")
     )
 
     plan = DisclosurePlan(
-        policy=policy,
+        policy=terms_policy,
         reportDate=report_date,
         parties=parties,
         timeline=timeline,
@@ -234,6 +242,10 @@ def run_disclosure_embargo(
         gateRationale=rationale,
         notes=notes,
         safeHarbor=safe_harbor,
+        platform=plat,
+        disclosureMode=mode,
+        safeHarborTemplate=safe_harbor_template(policy),
+        escalation=escalation,
     )
     # NOTE (#1207): each FindingEmbargo above now carries the per-finding
     # disclosure primitives doc 8.6 mandates — chosen track, embargo window,

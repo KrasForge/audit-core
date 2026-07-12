@@ -29,5 +29,9 @@
     "exists": false,
     "reference": "",
     "scopeMatchesEngagement": false
-  }
+  },
+  "platform": "immunefi | sherlock | code4rena | cantina",
+  "disclosureMode": "private-first | contest",
+  "safeHarborTemplate": "",
+  "escalation": []
 }

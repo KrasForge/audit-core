@@ -3748,6 +3748,13 @@ class DisclosurePlan:
     gateRationale: str = ""
     notes: str = ""
     safeHarbor: SafeHarborTerms = field(default_factory=SafeHarborTerms)  # engagement safe-harbor terms surfaced per doc 8.6 §6.4
+    # Resolved disclosure-policy inputs (#1294): the engine reads a configurable
+    # disclosure-policy.{json,toml} instead of hardcoded tables. These surface
+    # which policy was applied so the plan is auditable.
+    platform: str = ""               # immunefi | sherlock | code4rena | cantina | ""
+    disclosureMode: str = ""         # private-first | contest
+    safeHarborTemplate: str = ""     # boilerplate cited on private-live findings
+    escalation: list[str] = field(default_factory=list)  # ordered escalation chain (#1246)
 
     def to_dict(self) -> dict:
         return asdict(self)
