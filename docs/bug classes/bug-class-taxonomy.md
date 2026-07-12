@@ -30,18 +30,18 @@ A single bug class can produce different impact categories depending on context.
 | Category | Total | Tracked | Gaps |
 |---|---|---|---|
 | 1. Reentrancy | 7 | 7 | 0 |
-| 2. Access Control | 13 | 10 | 3 |
+| 2. Access Control | 13 | 11 | 2 |
 | 3. Arithmetic & Precision | 10 | 10 | 0 |
-| 4. Oracle & Price Manipulation | 16 | 13 | 3 |
+| 4. Oracle & Price Manipulation | 16 | 15 | 1 |
 | 5. MEV & Transaction Ordering | 6 | 6 | 0 |
-| 6. Token Standard Issues | 20 | 17 | 3 |
+| 6. Token Standard Issues | 20 | 20 | 0 |
 | 7. Upgrade & Proxy | 12 | 12 | 0 |
 | 8. Denial of Service / Griefing | 12 | 12 | 0 |
-| 9. Signature & Cryptography | 30 | 17 | 13 |
-| 10. Governance & Voting | 8 | 5 | 3 |
+| 9. Signature & Cryptography | 30 | 24 | 6 |
+| 10. Governance & Voting | 8 | 7 | 1 |
 | 11. Cross-Chain / Bridge | 23 | 18 | 5 |
 | 12. Flash Loan & Composability | 10 | 10 | 0 |
-| 13. EVM-Level / Low-Level | 14 | 11 | 3 |
+| 13. EVM-Level / Low-Level | 14 | 14 | 0 |
 | 14. Logic Errors (Protocol-Specific) | 15 | 13 | 2 |
 | 15. Information Disclosure | 3 | 3 | 0 |
 | 16. ZK / Circuit Verifier | 8 | 3 | 5 |
@@ -62,12 +62,12 @@ A single bug class can produce different impact categories depending on context.
 | 31. Aggregator / Swap-Router Safety | 5 | 5 | 0 |
 | 32. Lending / Money-Market Accounting | 8 | 8 | 0 |
 | 33. Prediction Market / Conditional-Token Settlement | 6 | 6 | 0 |
-| 34. Code Hygiene & Linting | 8 | 0 | 8 |
-| 35. Compiler Miscompilation Advisories (SOL-ID) | 10 | 0 | 10 |
-| 36. Process / Specification Defects | 6 | 0 | 6 |
-| **Total** | **352** | **275** | **77** |
+| 34. Code Hygiene & Linting | 8 | 8 | 0 |
+| 35. Compiler Miscompilation Advisories (SOL-ID) | 10 | 10 | 0 |
+| 36. Process / Specification Defects | 6 | 6 | 0 |
+| **Total** | **352** | **317** | **35** |
 
-> Counts are the real bug-class rows in each class file; class 14 additionally carries one reserved placeholder (14.8) that is not counted. The 53 open gaps have no dedicated static detector and rely on the manual review / modeling lanes: ERC-2771 + Safe modules (2.11–2.13), pull-oracle fee / exponent (4.13–4.14), optimistic-oracle bond economics (4.16), emerging standards (6.17–6.19), Permit2 (9.10–9.12), EIP-712 encoding (9.13–9.15), P-256 / passkey (9.19–9.20), BLS12-381 (9.26–9.27), BN254 verifier (9.28–9.29), EIP-2612 permit front-run (9.30), ve-checkpoint (10.6–10.8), LayerZero-v2 / CCIP / Wormhole / Hyperlane (11.13–11.15, 11.22–11.23), payable-multicall (13.7), transient-storage failure modes (13.13–13.14), PSM + vault-strategy (14.14–14.15), ZK/circuit (16.4–16.8), account-abstraction aggregator (17.5), off-chain-attested reward settlement (23.8), and the whole economic / game-theoretic class (22.1–22.11 — incentive bugs are not statically decidable). The liquidation (24), perpetuals (25), RWA (26), NFT-marketplace (27), auction (28), bonding-curve (29), yield-tokenization (30), aggregator/router (31), lending/money-market (32), and prediction-market/conditional-token (33) classes are tracked-via-lane (4.23 / 4.24 / 4.25 / 4.27 / 4.28 / 4.29 / 4.30 / 4.31 / 4.32 / 4.33), not detector-backed. Classes **34–36** are catalog-completeness entries added for parity with OWASP SCWE and EEA EthTrust v3; all 24 rows are **unimplemented** (❌) — no dedicated audit-core detector, classification, or structured review lane yet. Some overlap wrapped-tool output (Slither / Solhint / Aderyn for the code-hygiene tail) or existing pipeline phases (Phase 0 intake and Phase 2.3 spec reconstruction for the process/spec defects), but they carry no first-class audit-core coverage and are counted as gaps until a detector or lane is wired. Lanes: [4.5](../4.%20manual-review/4C/4.5%20economic%20game-theoretic%20review.md), [4.17](../4.%20manual-review/4C/4.17%20oracle%20manipulation%20review.md), [4.18](../4.%20manual-review/4C/4.18%20signature%20and%20replay%20review.md), [4.19](../4.%20manual-review/4C/4.19%20cryptographic%20primitives%20review.md), [4.20](../4.%20manual-review/4C/4.20%20account%20abstraction%20and%20delegation%20review.md), [4.21](../4.%20manual-review/4C/4.21%20reward%20and%20emissions%20accounting%20review.md), [4.22](../4.%20manual-review/4C/4.22%20randomness%20and%20vrf%20review.md), [4.23](../4.%20manual-review/4C/4.23%20liquidation%20and%20bad-debt%20review.md), [4.24](../4.%20manual-review/4C/4.24%20perpetuals%20and%20derivatives%20review.md), [4.25](../4.%20manual-review/4C/4.25%20rwa%20and%20compliance%20review.md), [4.26](../4.%20manual-review/4C/4.26%20amm%20invariant%20and%20pool-math%20review.md), [4.27](../4.%20manual-review/4C/4.27%20nft%20marketplace%20and%20order-settlement%20review.md), [4.28](../4.%20manual-review/4C/4.28%20auction%20and%20mechanism-settlement%20review.md), [4.29](../4.%20manual-review/4C/4.29%20bonding%20curve%20and%20launchpad%20review.md), [4.30](../4.%20manual-review/4C/4.30%20yield%20tokenization%20and%20rate-derivative%20review.md), [4.31](../4.%20manual-review/4C/4.31%20aggregator%20router%20and%20approval-exposure%20review.md), [4.32](../4.%20manual-review/4C/4.32%20lending%20and%20money-market%20review.md), [4.33](../4.%20manual-review/4C/4.33%20prediction%20market%20and%20conditional-token%20settlement%20review.md), [5.12](../5.%20dynamic-analysis/5C/5.12%20zk%20circuit%20analysis.md), [6.3](../6.%20exploit-development/6C/6.3%20incentive-to-exploit%20check.md).
+> Counts are the real bug-class rows in each class file; class 14 additionally carries one reserved placeholder (14.8) that is not counted. The 35 open gaps have no dedicated static detector and rely on the manual review / modeling lanes: Safe modules / transaction guards (2.12–2.13), optimistic-oracle bond economics (4.16), P-256 / passkey (9.19–9.20), BLS12-381 (9.26–9.27), BN254 verifier (9.28–9.29), ve-token decay / lock math (10.7), LayerZero-v2 / CCIP / Wormhole / Hyperlane (11.13–11.15, 11.22–11.23), PSM + vault-strategy (14.14–14.15), ZK/circuit (16.4–16.8), account-abstraction aggregator (17.5), off-chain-attested reward settlement (23.8), and the whole economic / game-theoretic class (22.1–22.11 — incentive bugs are not statically decidable). The liquidation (24), perpetuals (25), RWA (26), NFT-marketplace (27), auction (28), bonding-curve (29), yield-tokenization (30), aggregator/router (31), lending/money-market (32), and prediction-market/conditional-token (33) classes are tracked-via-lane (4.23 / 4.24 / 4.25 / 4.27 / 4.28 / 4.29 / 4.30 / 4.31 / 4.32 / 4.33), not detector-backed. Classes **34–36** are catalog-completeness entries added for parity with OWASP SCWE and EEA EthTrust v3; all 24 rows are now **tracked** (✅) — code hygiene via the `code-hygiene` category (wrapped Slither / Solhint / SMTChecker passes normalized inside `standard_static_analyzers`, plus `code-hygiene-scan` for 34.3/34.6), the SOL-ID compiler-miscompilation matrix via `pragma-scan` (`compiler-miscompilation` label family), and the process / specification defects via `process-defect-scan` (Phase 0 intake gate, the 4.15 lane, and NatSpec coverage). Lanes: [4.5](../4.%20manual-review/4C/4.5%20economic%20game-theoretic%20review.md), [4.17](../4.%20manual-review/4C/4.17%20oracle%20manipulation%20review.md), [4.18](../4.%20manual-review/4C/4.18%20signature%20and%20replay%20review.md), [4.19](../4.%20manual-review/4C/4.19%20cryptographic%20primitives%20review.md), [4.20](../4.%20manual-review/4C/4.20%20account%20abstraction%20and%20delegation%20review.md), [4.21](../4.%20manual-review/4C/4.21%20reward%20and%20emissions%20accounting%20review.md), [4.22](../4.%20manual-review/4C/4.22%20randomness%20and%20vrf%20review.md), [4.23](../4.%20manual-review/4C/4.23%20liquidation%20and%20bad-debt%20review.md), [4.24](../4.%20manual-review/4C/4.24%20perpetuals%20and%20derivatives%20review.md), [4.25](../4.%20manual-review/4C/4.25%20rwa%20and%20compliance%20review.md), [4.26](../4.%20manual-review/4C/4.26%20amm%20invariant%20and%20pool-math%20review.md), [4.27](../4.%20manual-review/4C/4.27%20nft%20marketplace%20and%20order-settlement%20review.md), [4.28](../4.%20manual-review/4C/4.28%20auction%20and%20mechanism-settlement%20review.md), [4.29](../4.%20manual-review/4C/4.29%20bonding%20curve%20and%20launchpad%20review.md), [4.30](../4.%20manual-review/4C/4.30%20yield%20tokenization%20and%20rate-derivative%20review.md), [4.31](../4.%20manual-review/4C/4.31%20aggregator%20router%20and%20approval-exposure%20review.md), [4.32](../4.%20manual-review/4C/4.32%20lending%20and%20money-market%20review.md), [4.33](../4.%20manual-review/4C/4.33%20prediction%20market%20and%20conditional-token%20settlement%20review.md), [5.12](../5.%20dynamic-analysis/5C/5.12%20zk%20circuit%20analysis.md), [6.3](../6.%20exploit-development/6C/6.3%20incentive-to-exploit%20check.md).
 
 Legend:
 - ✅ Tracked — the pipeline has an explicit detector, classification, pattern-match, **or a structured review / assumption lane** for this bug class
@@ -111,13 +111,13 @@ Canonical bug class IDs: `access-control-bypass`, `upgrade-safety`
 | 2.8 | Signature-gated function with weak validation | `ecrecover` returns `address(0)` on invalid signature, returned address not checked against zero | ✅ | Control-plane scan (1.2.2) detects raw `ecrecover` without zero-address check; safe ECDSA library usage excluded; boundary analysis maps to `signature-replay` |
 | 2.9 | Two-step ownership / renounce-to-zero | Single-step `transferOwnership` hands control to a wrong/zero address with no accept step; `renounceOwnership` sets the owner to `address(0)`, permanently bricking every `onlyOwner` path | ✅ | Control-plane scan (1.2.2) flags single-step transfer and `renounceOwnership` exposure; review `4.3 authorization review` |
 | 2.10 | Missing input validation (zero-address / bounds) | A privileged setter or user-facing input accepts a zero address or an out-of-range value with no check → a critical address set to zero, bricking, or an unbounded parameter | ✅ | `validation-scan` (`input-validation.md`) |
-| 2.11 | Trusted-forwarder / ERC-2771 context spoofing | `_msgSender()` reads the last 20 bytes of calldata that a trusted forwarder appends; if the forwarder is over-trusted, attacker-controllable, or the is-trusted-forwarder gate is wrong, a caller spoofs an arbitrary `from`. Mixing the ERC-2771 sender with a raw `msg.sender` check, or mishandling `_msgData()` length, opens the same hole | ❌ | Manual — review `4.3 authorization review` |
+| 2.11 | Trusted-forwarder / ERC-2771 context spoofing | `_msgSender()` reads the last 20 bytes of calldata that a trusted forwarder appends; if the forwarder is over-trusted, attacker-controllable, or the is-trusted-forwarder gate is wrong, a caller spoofs an arbitrary `from`. Mixing the ERC-2771 sender with a raw `msg.sender` check, or mishandling `_msgData()` length, opens the same hole | ✅ | `erc2771-scan` — mixed `_msgSender()`/`msg.sender` identity, settable forwarder, unguarded override; review `4.3` |
 | 2.12 | Safe module over-privilege / unguarded install | A Safe module with `execTransactionFromModule` moves funds bypassing the owner threshold; `enableModule` reachable by a low-privilege path, an over-scoped module (e.g. Zodiac Roles mis-configured), or a module left enabled after its purpose ends → a standing bypass of the multisig | ❌ | Manual — review `4.3 authorization review` |
 | 2.13 | Transaction-guard bypass / brick | A Safe `guard` that checks the outer `execTransaction` but not inner calls of a delegatecall batch (guard bypass), or a malicious/buggy guard that reverts every transaction and permanently bricks the Safe (no removal path) | ❌ | Manual — review `4.3 authorization review` |
 
 ### Detection Approach for Gaps
 
-**2.11 — ERC-2771 context spoofing:** Confirm the un-forwarded call path stays safe when called directly (the appended-sender bytes are then attacker calldata), and that `isTrustedForwarder` gates exactly one audited forwarder that itself verifies the meta-tx signature. Review-driven in `4.3`.
+**2.11 — ERC-2771 context spoofing:** Implemented in `erc2771-scan` — flags mixed `_msgSender()`/`msg.sender` identity, a settable / over-trusted forwarder, and an unguarded `_msgSender()` override. Confirm the un-forwarded call path stays safe when called directly (the appended-sender bytes are then attacker calldata), and that `isTrustedForwarder` gates exactly one audited forwarder that itself verifies the meta-tx signature; review follow-up in `4.3`. (2.12–2.13 Safe-module / guard remain review-driven gaps.)
 
 ---
 
@@ -168,8 +168,8 @@ Rule categories: `oracle`
 | 4.10 | Deprecated `latestAnswer()` / `latestRound()` | Reading price through the deprecated `latestAnswer()` / `latestRound()` API returns no round metadata (`updatedAt`, `answeredInRound`), so the staleness (4.2) and round-completeness (4.7) guards cannot be applied at all | ✅ | `oracle_guard_scan.py` (`oracle-scan`); review `4.17` |
 | 4.11 | Pull-oracle confidence interval ignored | A pull oracle's price (Pyth) is consumed without checking its confidence band `conf`, or via `getPriceUnsafe`, so a wide / uncertain price is treated as exact | ✅ | `oracle-scan` `pull-oracle-unsafe-read` / `pull-oracle-confidence-ignored`; review `4.17` |
 | 4.12 | Non-atomic pull update-then-read | `updatePriceFeeds` and the price read are separate steps, so a stale or attacker-chosen update is consumed (or the update is skipped) | ✅ | `oracle-scan` `pull-oracle-nonatomic-update`; review `4.17` |
-| 4.13 | Pull-oracle update-fee griefing | `updatePriceFeeds` fee / refund handling lets an attacker grief updates or force a stale read by making the update revert | ❌ | Manual — review `4.17` pull-oracle sub-section |
-| 4.14 | Pull-oracle exponent / publisher trust | Signed `expo` scaling mis-applied, or the per-publisher trust set (RedStone signers, API3 dAPI mapping) is unbounded / unverified | ❌ | Manual — review `4.17` pull-oracle sub-section |
+| 4.13 | Pull-oracle update-fee griefing | `updatePriceFeeds` fee / refund handling lets an attacker grief updates or force a stale read by making the update revert | ✅ | `oracle-scan` `pull-oracle-update-fee-griefing`; review `4.17` |
+| 4.14 | Pull-oracle exponent / publisher trust | Signed `expo` scaling mis-applied, or the per-publisher trust set (RedStone signers, API3 dAPI mapping) is unbounded / unverified | ✅ | `oracle-scan` `pull-oracle-expo-mishandled` / `pull-oracle-publisher-trust-unbounded`; review `4.17` |
 | 4.15 | Optimistic-oracle liveness / dispute handling | An assert-and-dispute oracle integration (UMA Optimistic Oracle / OOv3 — Polymarket, Across, Cozy) reads or settles before the liveness window closes, treats a *disputed* assertion as resolved, or mishandles the DVM-escalated outcome → a wrong or premature value settles | ✅ | `oracle-scan` `optimistic-oracle-unsettled-read`; review `4.17` (optimistic-oracle sub-section) |
 | 4.16 | Optimistic-oracle bond / dispute economics | The dispute bond is smaller than the profit from a false assertion (cost-to-dispute < profit), the bond/reward accounting is wrong, or the liveness window is griefable → an incorrect assertion goes unchallenged or resolution is delayed | ❌ | Manual — review `4.17` + economic `4.5` (cross-ref 22.7) |
 
@@ -187,7 +187,7 @@ Rule categories: `oracle`
 
 **4.10 — Deprecated `latestAnswer()`:** Flag `latestAnswer()` / `latestRound()` calls; they carry no `updatedAt` / `answeredInRound`, so neither staleness (4.2) nor round-completeness (4.7) can be checked. Recommend `latestRoundData()`.
 
-**4.11–4.14 — Pull-based oracles (Pyth / RedStone / API3):** No dedicated detector yet — reviewed in the `4.17` pull-oracle sub-section. Check the confidence band, update-and-read atomicity with a bounded age, update-fee griefing, and signed `expo` / publisher-trust handling.
+**4.11–4.14 — Pull-based oracles (Pyth / RedStone / API3):** Implemented in `oracle-scan` — confidence-band / unsafe-read (4.11), non-atomic update-then-read (4.12), update-fee griefing (`pull-oracle-update-fee-griefing`, 4.13), and signed-`expo` / publisher-trust (`pull-oracle-expo-mishandled` / `pull-oracle-publisher-trust-unbounded`, 4.14); reviewed in the `4.17` pull-oracle sub-section. (Optimistic-oracle bond economics 4.16 remains a review/economic gap.)
 
 **4.15–4.16 — Optimistic (assert-and-dispute) oracles (UMA-style):** A distinct oracle type — the value is asserted and only final once the liveness window passes undisputed (or the DVM resolves a dispute). Reviewed in the `4.17` optimistic-oracle sub-section: settle only after liveness with no open dispute, never treat a disputed assertion as resolved, size the bond so cost-to-dispute exceeds the profit from a false assertion (price it in 4.5, cross-ref 22.7), and confirm the liveness window can't be griefed into settling a wrong value.
 
@@ -238,9 +238,9 @@ Rule categories: `token`
 | 6.14 | Async-vault controller authorization | A `requestDeposit` / `requestRedeem` / claim acts on a `controller` / `owner` operand without checking the caller is that controller or an approved operator | ✅ | `async-vault-scan` `unauthorized-controller` |
 | 6.15 | Async pending/claimable double-count | A fulfil/claim moves value into `claimable` without decrementing the matching `pending` → pending and claimable double-count the same request | ✅ | `async-vault-scan` `pending-claimable-accounting` |
 | 6.16 | Async price-at-claim manipulation | A claim converts the request at the *live* rate (`convertToShares`/`totalAssets`) instead of a rate fixed at request time → a manipulation window between request and claim | ✅ | `async-vault-scan` `price-at-claim` |
-| 6.17 | ERC-6909 operator / allowance model | The minimal multi-token standard (used by Uniswap v4 for claim tokens): an over-broad `setOperator(true)` grants transfer rights over *all* ids, or `transferFrom` confuses per-id `allowance` with operator approval → an unauthorized transfer of another holder's balance | ❌ | Manual — token / authorization review `4.3` |
-| 6.18 | ERC-2981 royalty assumed enforced | `royaltyInfo` is advisory metadata, not an on-chain transfer hook; code that assumes marketplaces enforce it, or that doesn't bound `royaltyAmount <= salePrice`, mis-handles or over-charges royalties | ❌ | Manual — token review |
-| 6.19 | ERC-4907 rental expiry | `userOf` / `setUser` expiry not honored (an expired renter keeps access to a gated function), or `setUser` lacks an owner/approved check → rental rights leak | ❌ | Manual — authorization review `4.3` |
+| 6.17 | ERC-6909 operator / allowance model | The minimal multi-token standard (used by Uniswap v4 for claim tokens): an over-broad `setOperator(true)` grants transfer rights over *all* ids, or `transferFrom` confuses per-id `allowance` with operator approval → an unauthorized transfer of another holder's balance | ✅ | `token-standard-scan`; review `4.3` |
+| 6.18 | ERC-2981 royalty assumed enforced | `royaltyInfo` is advisory metadata, not an on-chain transfer hook; code that assumes marketplaces enforce it, or that doesn't bound `royaltyAmount <= salePrice`, mis-handles or over-charges royalties | ✅ | `token-standard-scan` |
+| 6.19 | ERC-4907 rental expiry | `userOf` / `setUser` expiry not honored (an expired renter keeps access to a gated function), or `setUser` lacks an owner/approved check → rental rights leak | ✅ | `token-standard-scan`; review `4.3` |
 | 6.20 | ERC-7674 transient approval lifetime | An EIP-1153 transient (tx-scoped) approval set via `temporaryApprove` stays live until the end of the transaction; an approve-then-external-call in one function leaves the allowance spendable by a reentrant callee before it clears | ✅ | `aa-ext-scan` (`aa-extensions.md`) — transient-approval-live-callout |
 
 ### Detection Approach for Gaps
@@ -346,12 +346,12 @@ Rule categories: `signature`
 | 9.7 | Weak randomness | `block.timestamp`, `block.prevrandao`, `blockhash` used as randomness source | ✅ | `temporal-manipulation` (SWC-116) |
 | 9.8 | Merkle proof / tree verification | Second-preimage (leaf vs internal-node) confusion from unprefixed hashing, sorted-pair vs positional assumptions, missing per-leaf nullifier → proof replay, `processMultiProof` flag/leaf forgery, and stale / not-yet-active / expired-root acceptance | ✅ | Pattern scan (`custom_pattern_matching.py` "Merkle leaf collision"), `encoding_scan.py`; deeper checks in the `4.19` cryptographic-primitives review lane |
 | 9.9 | EIP-1271 contract-signature validation | `isValidSignature` must return the magic value `0x1626ba7e` only for valid signatures; bugs include no replay/nonce binding, trusting a signer the wallet can mutate mid-flight, mishandling ERC-2098 compact sigs, and mixing EOA `ecrecover` with the ERC-1271 path so a contract signs as another account | ✅ | Review `4.18 signature and replay review`; `account-compat-scan` (`account-compatibility.md`); crypto-primitives lane `4.19` |
-| 9.10 | Permit2 signature-transfer replay / nonce | `permitTransferFrom` (SignatureTransfer) fails to consume its unordered nonce, or the signed spender / amount / deadline isn't enforced → a Permit2 signature is replayed or applied to a different transfer | ❌ | Manual — review `4.18` / `4.20` |
-| 9.11 | Permit2 allowance expiration | AllowanceTransfer `permit` allowance consumed without honoring `expiration` / `nonce`, or an unlimited allowance left standing → a stale or over-broad approval is reused | ❌ | Manual — review `4.18` |
-| 9.12 | Permit2 witness binding | A protocol using `permitWitnessTransferFrom` doesn't bind the `witness` type/data to the intended action → the permit authorizes an unintended transfer | ❌ | Manual — review `4.18` / `4.20` |
-| 9.13 | EIP-712 typehash / struct-hash mismatch | The `TYPEHASH` string doesn't match the struct it hashes (field order, name, or type differs), or a struct field is omitted from `encodeData` → a signature the user approved for one message is accepted for a different one | ❌ | Manual — review `4.18` / `4.19`; `encoding-scan` partial |
-| 9.14 | EIP-712 nested / dynamic / array member encoding | `string` / `bytes` members not `keccak256`-hashed before encoding, nested structs not recursively hashed, or array members not element-hashed → malleable or forgeable digests (two inputs share a `structHash`) | ❌ | Manual — review `4.18` / `4.19`; `encoding-scan` partial |
-| 9.15 | Cached domain separator not rebuilt on fork | `DOMAIN_SEPARATOR` computed once at construction and cached, never rebuilt when `block.chainid` changes → after a fork the contract verifies against the wrong domain (or a pre-fork signature replays) | ❌ | Manual — review `4.18`; complements 9.2 |
+| 9.10 | Permit2 signature-transfer replay / nonce | `permitTransferFrom` (SignatureTransfer) fails to consume its unordered nonce, or the signed spender / amount / deadline isn't enforced → a Permit2 signature is replayed or applied to a different transfer | ✅ | `permit-scan`; review `4.18` / `4.20` |
+| 9.11 | Permit2 allowance expiration | AllowanceTransfer `permit` allowance consumed without honoring `expiration` / `nonce`, or an unlimited allowance left standing → a stale or over-broad approval is reused | ✅ | `permit-scan`; review `4.18` |
+| 9.12 | Permit2 witness binding | A protocol using `permitWitnessTransferFrom` doesn't bind the `witness` type/data to the intended action → the permit authorizes an unintended transfer | ✅ | `permit-scan`; review `4.18` / `4.20` |
+| 9.13 | EIP-712 typehash / struct-hash mismatch | The `TYPEHASH` string doesn't match the struct it hashes (field order, name, or type differs), or a struct field is omitted from `encodeData` → a signature the user approved for one message is accepted for a different one | ✅ | `encoding-scan` `eip712-typehash-struct-mismatch`; review `4.18` / `4.19` |
+| 9.14 | EIP-712 nested / dynamic / array member encoding | `string` / `bytes` members not `keccak256`-hashed before encoding, nested structs not recursively hashed, or array members not element-hashed → malleable or forgeable digests (two inputs share a `structHash`) | ✅ | `encoding-scan` `eip712-dynamic-member-unhashed`; review `4.18` / `4.19` |
+| 9.15 | Cached domain separator not rebuilt on fork | `DOMAIN_SEPARATOR` computed once at construction and cached, never rebuilt when `block.chainid` changes → after a fork the contract verifies against the wrong domain (or a pre-fork signature replays) | ✅ | `encoding-scan` `eip712-cached-domain-not-rebuilt`; review `4.18`; complements 9.2 |
 | 9.16 | VRF fulfiller not gated | `rawFulfillRandomWords` / `fulfillRandomWords` isn't restricted to the VRF coordinator, or the returned `requestId` isn't matched to a live request → an attacker forges the randomness callback | ✅ | Review `4.22 randomness and vrf review`; `access-scan` (caller gate) |
 | 9.17 | VRF request→fulfill async-gap | State the outcome depends on (entrants, stake, price, balances) can change between the request and the callback, or the winning value is derivable at request time → the "random" result is influenced or predicted | ✅ | Review `4.22 randomness and vrf review` |
 | 9.18 | VRF re-request / re-roll & funding grief | An unfavourable fulfilment can be discarded and re-requested (no one-request-per-round commitment), or subscription/LINK funding can be starved to stall fulfilment and freeze the dependent flow | ✅ | Review `4.22 randomness and vrf review` |
@@ -366,7 +366,7 @@ Rule categories: `signature`
 | 9.27 | BLS12-381 point & subgroup validation (EIP-2537) | A `G1`/`G2` public key or signature point is consumed with no subgroup check (`is_in_correct_subgroup`) or on-curve check, hash-to-curve is mis-applied (wrong DST, non-RFC-9380 map), or the EIP-2537 precompile inputs (field-element padding / encoding) are malformed → an invalid or small-subgroup point passes verification. The add/mul precompiles do *not* subgroup-check their inputs for you | ❌ | Manual — review `4.19 cryptographic primitives` |
 | 9.28 | BN254 / alt_bn128 SNARK-verifier soundness (EIP-197) | A Groth16 / PLONK on-chain verifier over the alt_bn128 (BN254) curve — the pairing curve of the EIP-196/197 precompiles (`ecAdd` 0x06, `ecMul` 0x07, `ecPairing` 0x08) and the curve of the overwhelming majority of *deployed* SNARK verifiers — checks the wrong pairing product, treats the `ecPairing` empty-input `true` (or a mis-sized input) as a valid proof, ignores the precompile success flag, or doesn't bind every public input into the verification (an omitted / unconstrained public signal) → a forged proof verifies. A distinct curve and precompile stack from BLS12-381 (9.26–9.27) and from `ecrecover` (secp256k1) | ❌ | Manual — review `4.19 cryptographic primitives`; cross-ref 16.8 (verifier integration) |
 | 9.29 | BN254 / alt_bn128 point & subgroup validation (EIP-196/197) | A `G1` / `G2` point (public input, proof element, or deserialized key) fed to the `ecAdd` / `ecMul` / `ecPairing` precompiles with no on-curve check, no prime-order-subgroup check where the point isn't already known prime-order (BN254 `G1` is prime-order, but `G2` and any externally supplied / deserialized point still need validating), a field element ≥ the base or scalar modulus, or malformed 32-byte-word input padding → an invalid or small-subgroup point is accepted. The precompiles do *not* subgroup-check their inputs for you | ❌ | Manual — review `4.19 cryptographic primitives`; cross-ref 9.27 (the EIP-2537 analog) |
-| 9.30 | EIP-2612 `permit` front-run griefing (DoS) | A signed EIP-2612 `permit` is a bearer authorization anyone can relay; a flow that calls `permit(...)` then acts on the resulting allowance in the same tx (a `permit`+`deposit` router, `permitAndCall`, a bundled `multicall`) is front-run by an attacker who submits the same `permit` first, consuming the owner's nonce, so the protocol's own `permit` reverts and the whole tx fails → repeatable griefing DoS. The mitigation is a `try/catch` around `permit` (or an allowance pre-check). Distinct from missing-deadline (9.4) and the ERC-3009 (9.23) / router (31.4) forms | ❌ | Manual — review `4.18 signature and replay review`; cross-ref 9.4, 9.23, 31.4 |
+| 9.30 | EIP-2612 `permit` front-run griefing (DoS) | A signed EIP-2612 `permit` is a bearer authorization anyone can relay; a flow that calls `permit(...)` then acts on the resulting allowance in the same tx (a `permit`+`deposit` router, `permitAndCall`, a bundled `multicall`) is front-run by an attacker who submits the same `permit` first, consuming the owner's nonce, so the protocol's own `permit` reverts and the whole tx fails → repeatable griefing DoS. The mitigation is a `try/catch` around `permit` (or an allowance pre-check). Distinct from missing-deadline (9.4) and the ERC-3009 (9.23) / router (31.4) forms | ✅ | `permit-scan` `permit-frontrun-dos`; review `4.18`; cross-ref 9.4, 9.23, 31.4 |
 
 ### Detection Approach for Gaps
 
@@ -376,13 +376,15 @@ Rule categories: `signature`
 
 **9.9 — EIP-1271 contract-signature validation:** Review-driven (`4.18` + the `4.19` crypto-primitives lane); `account-compat-scan` catches EOA-only assumptions that break smart-contract signers. Verify `isValidSignature` returns `0x1626ba7e` strictly, consumes a nonce / binds a domain, and does not trust a rotatable signer.
 
-**9.10–9.12 — Permit2 (Uniswap):** No dedicated detector — reviewed in `4.18` / `4.20`. Confirm SignatureTransfer consumes its unordered nonce and binds spender/amount/deadline, AllowanceTransfer honors `expiration`/`nonce` and avoids standing unlimited allowances, and any `witness` is bound to the intended action. Distinct from EIP-2612 permit (9.4).
+**9.10–9.12 — Permit2 (Uniswap):** Implemented in `permit-scan` — confirms SignatureTransfer consumes its unordered nonce and binds spender/amount/deadline, AllowanceTransfer honors `expiration`/`nonce` and avoids standing unlimited allowances, and any `witness` is bound to the intended action; reviewed in `4.18` / `4.20`. Distinct from EIP-2612 permit (9.4).
+
+**9.13–9.15 — EIP-712 encoding:** Implemented in `encoding-scan` — typehash / struct-hash mismatch (`eip712-typehash-struct-mismatch`, 9.13), nested / dynamic / array member not hashed before encoding (`eip712-dynamic-member-unhashed`, 9.14), and a cached `DOMAIN_SEPARATOR` not rebuilt on a chainid change (`eip712-cached-domain-not-rebuilt`, 9.15, complements 9.2); reviewed in `4.18` / `4.19`.
 
 **9.26–9.27 — BLS12-381 (EIP-2537 / EigenLayer AVS):** A distinct curve and pairing stack from both `ecrecover` (secp256k1) and P-256 (9.19–9.20) — review-driven in `4.19`. Confirm the verifier checks the *correct* pairing equation and that every aggregated public key carries a proof-of-possession (or the scheme is otherwise rogue-key-safe), so an attacker can't register a key that cancels honest signers. Subgroup-check every `G1`/`G2` point (the EIP-2537 add/mul precompiles don't), reject not-on-curve and identity points, and confirm hash-to-curve uses the RFC-9380 map with the intended domain-separation tag. Bind the signed message to `chainId` / a domain tag so an aggregate can't be replayed across chains.
 
 **9.28–9.29 — BN254 / alt_bn128 (EIP-196/197):** The pairing curve of the *deployed* SNARK-verifier stack — a different curve from BLS12-381 (9.26–9.27, EIP-2537) and from `ecrecover` (secp256k1), review-driven in `4.19`. Confirm the verifier evaluates the *correct* pairing product and reverts on `ecPairing == 0`, never treats an empty or mis-sized precompile input (which returns `true`) as a valid proof, checks the precompile success flag, and binds every public input into the verification — an omitted or unconstrained public signal forges a proof (cross-ref the circuit-side soundness in class 16 and verifier integration 16.8). Validate that every `G1` / `G2` input is on-curve, subgroup-check `G2` and any deserialized point (the EIP-196/197 add / mul / pairing precompiles don't), and reject field elements ≥ the base / scalar modulus and malformed 32-byte-word padding.
 
-**9.30 — EIP-2612 permit front-run griefing:** A signed `permit` is relayable by anyone, so a `permit`-then-act flow is grief-revertible: an attacker relays the `permit` first, consumes the owner's nonce, and the protocol's own `permit` call reverts, failing the whole transaction. Review-driven in `4.18` — confirm any bundled `permit` is wrapped in `try/catch` (or gated on an allowance pre-check) so a front-run consumes the signature harmlessly instead of bricking the tx. Distinct from missing-deadline (9.4); the ERC-3009 analog (9.23) is detector-backed and the router-scoped form is 31.4.
+**9.30 — EIP-2612 permit front-run griefing:** Implemented in `permit-scan` (`permit-frontrun-dos`) — a signed `permit` is relayable by anyone, so a `permit`-then-act flow is grief-revertible: an attacker relays the `permit` first, consumes the owner's nonce, and the protocol's own `permit` call reverts, failing the whole transaction. Confirm any bundled `permit` is wrapped in `try/catch` (or gated on an allowance pre-check) so a front-run consumes the signature harmlessly instead of bricking the tx; review follow-up in `4.18`. Distinct from missing-deadline (9.4); the ERC-3009 analog (9.23) is detector-backed and the router-scoped form is 31.4.
 
 ---
 
@@ -397,9 +399,9 @@ Canonical bug class IDs: `governance-attack`
 | 10.3 | Quorum manipulation | Delegating / undelegating to artificially reach or block quorum threshold | ✅ | `build_governance_risks` — quorum totalSupply vs snapshot detection |
 | 10.4 | Execution delay bypass | Emergency function or propose-execute in same block without timelock | ✅ | `build_governance_risks` — execute-without-timelock detection |
 | 10.5 | Vote double-counting | Delegation + direct vote counted twice, or cross-chain governance double-vote | ✅ | `build_governance_risks` — delegate+vote co-occurrence, cross-chain vote detection |
-| 10.6 | Checkpoint binary-search off-by-one | `getPastVotes` / `balanceOfAt` returns the wrong checkpoint at a block boundary (`>=` vs `>`, `lower`/`upper` bound, empty-history default) → voting power is read from the wrong block | ❌ | Manual — accounting review `4.2` + business-logic `4.15`; LLM (2.1.4) |
+| 10.6 | Checkpoint binary-search off-by-one | `getPastVotes` / `balanceOfAt` returns the wrong checkpoint at a block boundary (`>=` vs `>`, `lower`/`upper` bound, empty-history default) → voting power is read from the wrong block | ✅ | `checkpoint-scan`; review `4.2` + `4.15` |
 | 10.7 | ve-token decay / lock math | Voting power fails to decay as designed — slope/bias checkpoint drift, `unlockTime` rounded to the week the wrong way, or a re-lock/extend path that under- or over-counts escrow power | ❌ | Manual — accounting review `4.2`; boundary-fuzz (5B) |
-| 10.8 | Delegation checkpoint not moved on transfer | Transferring the underlying token doesn't move the delegatee's checkpoint (missing `_moveVotingPower` on `_afterTokenTransfer`) → stale or double-counted delegated power | ❌ | Manual — accounting review `4.2` + business-logic `4.15`; LLM (2.1.4) |
+| 10.8 | Delegation checkpoint not moved on transfer | Transferring the underlying token doesn't move the delegatee's checkpoint (missing `_moveVotingPower` on `_afterTokenTransfer`) → stale or double-counted delegated power | ✅ | `checkpoint-scan`; review `4.2` + `4.15` |
 
 ### Detection Approach for Gaps
 
@@ -410,6 +412,10 @@ Canonical bug class IDs: `governance-attack`
 - **10.5**: Check if vote counting deduplicates delegated votes; detect cross-chain vote aggregation without dedup
 
 These are strong candidates for LLM-assisted threat hypothesis generation (Phase 2.1.4 `--llm`).
+
+**10.6, 10.8 — Checkpoint math:** Implemented in `checkpoint-scan` — the binary-search off-by-one at a block boundary (`getPastVotes` / `balanceOfAt`, 10.6) and a delegation checkpoint not moved on transfer (missing `_moveVotingPower` on `_afterTokenTransfer`, 10.8); review follow-up in `4.2` + `4.15`.
+
+**10.7 — ve-token decay / lock math:** Remains a gap — slope/bias checkpoint drift and lock-rounding are auditor-driven in accounting review `4.2` and boundary-fuzzed (5B).
 
 ---
 
@@ -510,14 +516,14 @@ Rule categories: `evm-edge`
 | 13.4 | `SELFDESTRUCT` deprecation (EIP-6780) | Post-Dencun: `SELFDESTRUCT` only sends ETH but doesn't destroy code (unless same-tx deployment). Code relying on destruction semantics breaks | ✅ | `build_evm_risks` — selfdestruct usage detection |
 | 13.5 | Empty contract check bypass | `extcodesize == 0` in constructor → deploying attacker contract bypasses EOA-only check | ✅ | `build_evm_risks` — extcodesize/code.length/isContract check detection |
 | 13.6 | `msg.value` reuse in loops | `msg.value` checked per-iteration in a loop → same ETH counted multiple times | ✅ | `build_evm_risks` — msg.value inside for/while loop detection |
-| 13.7 | Payable multicall / delegatecall `msg.value` reuse | A `payable multicall(bytes[])` that `delegatecall`s each entry: every sub-call observes the full `msg.value`, so a single ETH deposit is credited N times — no loop over `msg.value`, so 13.6's loop heuristic misses it. Self-multicall also lets one signed `permit` / action be replayed within the batch | ❌ | Manual — extend `ethvalue-scan` to flag `payable` + `multicall`/`delegatecall`; review `4.16` |
+| 13.7 | Payable multicall / delegatecall `msg.value` reuse | A `payable multicall(bytes[])` that `delegatecall`s each entry: every sub-call observes the full `msg.value`, so a single ETH deposit is credited N times — no loop over `msg.value`, so 13.6's loop heuristic misses it. Self-multicall also lets one signed `permit` / action be replayed within the batch | ✅ | `lowlevel-scan` `payable-multicall-value-reuse`; review `4.16` |
 | 13.8 | Uninitialized storage pointer | A struct-typed `storage` local declared with no initializer aliases slot 0, so writes through it corrupt whatever lives at the start of storage | ✅ | `storage-scan` (`storage-safety.md`) |
 | 13.9 | `delete` on a mapping is a no-op | `delete someMapping` (or `delete struct` containing a mapping) silently leaves every entry in place — the "reset" never happens | ✅ | `storage-scan` (`storage-safety.md`) |
 | 13.10 | `gasleft()`-gated control flow | A branch or require gated on a `gasleft()` reading is caller-controlled — the caller sets the supplied gas precisely, so the guarded path is attacker-selectable (interacts with the 63/64 forwarding rule) | ✅ | `gasparam-scan` (`gas-parameter-safety.md`) |
 | 13.11 | Assembly memory-safety violation | An inline `assembly` block writes past the free memory pointer, overlaps already-allocated memory, or is wrongly annotated `assembly ("memory-safe")` — so the `viaIR` optimizer's memory assumptions break and produce silent corruption that only appears under optimization | ✅ | `storage-scan` (`storage-safety.md`); `encoding-scan` |
 | 13.12 | Unbounded returndata / calldata copy in assembly | `returndatacopy` / `calldatacopy` with an attacker-controlled size copied into memory → out-of-gas or memory corruption (the low-level form of the return-bomb 8.3) | ✅ | `storage-scan`; `encoding-scan`; cross-ref 8.3 |
-| 13.13 | Transient reentrancy-guard not cleared (revert / cross-call) | A `TSTORE`-based reentrancy / flash-accounting lock not reset on an inner-call revert path, or checked/set across a nested frame the design assumed flat, leaves the guard stuck (bricks later calls) or bypassable within the tx — the transient-storage form of 1.x, distinct from generic persistence (13.3) | ❌ | Manual — review `4.16`; extends `transient-storage-misuse` (13.3) |
-| 13.14 | Transient approval / auth surviving intra-tx | A transient (`TSTORE`) allowance / callback-auth / "unlocked" flag set for one call and read by a *later* call in the same tx (or a bundled `multicall`) that the design assumed isolated → same-tx cross-contract authorization leakage; must be cleared at the end of the operation that set it (cross-ref 13.7, 9.1) | ❌ | Manual — review `4.16`; extends `transient-storage-misuse` (13.3) |
+| 13.13 | Transient reentrancy-guard not cleared (revert / cross-call) | A `TSTORE`-based reentrancy / flash-accounting lock not reset on an inner-call revert path, or checked/set across a nested frame the design assumed flat, leaves the guard stuck (bricks later calls) or bypassable within the tx — the transient-storage form of 1.x, distinct from generic persistence (13.3) | ✅ | `transient-scan`; review `4.16` (extends 13.3) |
+| 13.14 | Transient approval / auth surviving intra-tx | A transient (`TSTORE`) allowance / callback-auth / "unlocked" flag set for one call and read by a *later* call in the same tx (or a bundled `multicall`) that the design assumed isolated → same-tx cross-contract authorization leakage; must be cleared at the end of the operation that set it (cross-ref 13.7, 9.1) | ✅ | `transient-scan`; review `4.16` (extends 13.3) |
 
 ### Detection Approach for Gaps
 
@@ -527,7 +533,9 @@ Rule categories: `evm-edge`
 
 **13.6 — `msg.value` reuse:** Detect loops (for/while) containing `msg.value` reads or comparisons. If `msg.value` is used per-iteration without pro-rata division, same ETH is counted multiple times. Strong Semgrep candidate.
 
-**13.13–13.14 — Transient-storage (EIP-1153) failure modes:** The generic persistence hazard is 13.3; these are the specific recurring shapes. 13.13: confirm every `TSTORE` lock is cleared on *all* exit paths (including an inner call's revert) and can't be re-entered across a nested frame (review 4.16 alongside the 1.x surface). 13.14: treat any transient allowance / auth / "unlocked" flag as live for the whole tx unless explicitly zeroed at the end of its operation — flag one set in one call and readable by a later call or a bundled `multicall` (cross-ref 13.7, 9.1).
+**13.7 — Payable multicall `msg.value` reuse:** Implemented in `lowlevel-scan` (`payable-multicall-value-reuse`) — flags a `payable multicall(bytes[])` that `delegatecall`s each entry so every sub-call observes the full `msg.value` (13.6's loop heuristic misses it); review follow-up in `4.16`.
+
+**13.13–13.14 — Transient-storage (EIP-1153) failure modes:** Implemented in `transient-scan` (extends the generic persistence hazard 13.3). 13.13: confirm every `TSTORE` lock is cleared on *all* exit paths (including an inner call's revert) and can't be re-entered across a nested frame (review 4.16 alongside the 1.x surface). 13.14: treat any transient allowance / auth / "unlocked" flag as live for the whole tx unless explicitly zeroed at the end of its operation — flag one set in one call and readable by a later call or a bundled `multicall` (cross-ref 13.7, 9.1).
 
 ---
 
@@ -1257,67 +1265,71 @@ buy→sell round-trip can't net a gain and that funding add / remove is proporti
 
 ## 34. Code Hygiene & Linting
 
-Canonical bug class IDs: `code-hygiene` *(reserved — no detector wired)*
+Canonical bug class IDs: `code-hygiene`
 
 Low-severity individually, but audit-relevant and heavily represented in real audit
-reports. These are **unimplemented as dedicated audit-core detectors** — the `Status`
-column is `❌` for every row. Several are partially surfaced by the wrapped Slither /
-Solhint / Aderyn passes normalized in Phase 3.1 (noted per row), but none has a
-first-class audit-core class, pattern-match, or review lane. Detailed writeup:
+reports. These are now **implemented as `code-hygiene` coverage** — the `Status`
+column is `✅` for every row. Most (34.1/34.2/34.4/34.5/34.7/34.8) are normalized from
+the wrapped Slither / Solhint / SMTChecker passes inside `standard_static_analyzers`;
+the two with no wrapped-tool backing — evaluation-order dependence (34.3) and
+magic-number / hardcoded-address inlining (34.6) — have dedicated `code-hygiene-scan`
+patterns. Detailed writeup:
 [`34-code-hygiene-and-linting.md`](34-code-hygiene-and-linting.md).
 
 | # | Bug Class | Description | Status | Pipeline Reference |
 |---|---|---|---|---|
-| 34.1 | Misused custom errors (SCWE-152) | A custom error carries misleading data, leaks information, or is used where a `require` string / different revert behaviour was intended → wrong or uninformative revert semantics | ❌ | Unimplemented — no detector; partial via Solhint style lints |
-| 34.2 | Insecure / missing event emission (SCWE-063) | A state-changing or privileged action (owner change, param update, upgrade, mint) emits no event, or emits wrong / spoofable values → off-chain monitoring and incident response are blinded | ❌ | Unimplemented — no dedicated detector; partial via Slither `events-access` / `events-maths` |
-| 34.3 | Evaluation-order-dependent statements | Behaviour relies on the unspecified evaluation order of side-effecting sub-expressions in one statement (function-argument evaluation, `a() + b()`, multiple assignment) → result differs across compiler versions / settings (EthTrust [M] Explicitly Disambiguate Evaluation Order) | ❌ | Unimplemented — no detector or lane |
-| 34.4 | Dead / unreachable code / unused variables (SCWE-062, 007) | Unreachable branches, unused state/local variables, or unused return values → hidden intent, misleading review surface, wasted gas | ❌ | Unimplemented — no dedicated class; partial via Slither `dead-code` / `unused-state` / `unused-return` |
-| 34.5 | Unnamed function parameters (SCWE-093) | Parameters left unnamed in signatures / interfaces reduce legibility and can mask intent | ❌ | Unimplemented — no detector; partial via Solhint |
-| 34.6 | Hardcoded constants / magic numbers (SCWE-008) | Addresses, thresholds, or magic numbers hardcoded inline with no named constant → brittle, un-auditable, chain-specific values baked into logic | ❌ | Unimplemented — no dedicated detector |
-| 34.7 | Deprecated constructs (SCWE-009, 072) | Use of deprecated / removed language features (`suicide`, `throw`, `sha3`, `block.blockhash`, `callcode`, `var`, `years`) → compile failure on modern solc or surprising semantics | ❌ | Unimplemented — no dedicated class; partial via Slither `deprecated-standards` |
-| 34.8 | Assert on a reachable condition (SCWE-067) | `assert()` guards a condition an ordinary caller can trigger (input / state), so a Panic burns gas and signals a "should-never-happen" that can happen — `require` / custom error was intended | ❌ | Unimplemented — no dedicated class; partial via Slither and SMTChecker (`assert` targets) |
+| 34.1 | Misused custom errors (SCWE-152) | A custom error carries misleading data, leaks information, or is used where a `require` string / different revert behaviour was intended → wrong or uninformative revert semantics | ✅ | `code-hygiene` — normalized Solhint style lints (`standard_static_analyzers`) |
+| 34.2 | Insecure / missing event emission (SCWE-063) | A state-changing or privileged action (owner change, param update, upgrade, mint) emits no event, or emits wrong / spoofable values → off-chain monitoring and incident response are blinded | ✅ | `code-hygiene` — normalized Slither `events-access` / `events-maths` (`standard_static_analyzers`) |
+| 34.3 | Evaluation-order-dependent statements | Behaviour relies on the unspecified evaluation order of side-effecting sub-expressions in one statement (function-argument evaluation, `a() + b()`, multiple assignment) → result differs across compiler versions / settings (EthTrust [M] Explicitly Disambiguate Evaluation Order) | ✅ | `code-hygiene-scan` — dedicated evaluation-order pattern |
+| 34.4 | Dead / unreachable code / unused variables (SCWE-062, 007) | Unreachable branches, unused state/local variables, or unused return values → hidden intent, misleading review surface, wasted gas | ✅ | `code-hygiene` — normalized Slither `dead-code` / `unused-state` / `unused-return` (`standard_static_analyzers`) |
+| 34.5 | Unnamed function parameters (SCWE-093) | Parameters left unnamed in signatures / interfaces reduce legibility and can mask intent | ✅ | `code-hygiene` — normalized Solhint (`standard_static_analyzers`) |
+| 34.6 | Hardcoded constants / magic numbers (SCWE-008) | Addresses, thresholds, or magic numbers hardcoded inline with no named constant → brittle, un-auditable, chain-specific values baked into logic | ✅ | `code-hygiene-scan` — dedicated magic-number / hardcoded-address pattern |
+| 34.7 | Deprecated constructs (SCWE-009, 072) | Use of deprecated / removed language features (`suicide`, `throw`, `sha3`, `block.blockhash`, `callcode`, `var`, `years`) → compile failure on modern solc or surprising semantics | ✅ | `code-hygiene` — normalized Slither `deprecated-standards` (`standard_static_analyzers`) |
+| 34.8 | Assert on a reachable condition (SCWE-067) | `assert()` guards a condition an ordinary caller can trigger (input / state), so a Panic burns gas and signals a "should-never-happen" that can happen — `require` / custom error was intended | ✅ | `code-hygiene` — normalized Slither / SMTChecker `assert` targets (`standard_static_analyzers`) |
 
 ### Detection Approach for Gaps
 
-All eight rows are unimplemented as first-class audit-core coverage. The near-term
-plan is to normalize the relevant wrapped-tool detectors (Slither `dead-code`,
-`unused-state`, `unused-return`, `events-access`, `events-maths`, `deprecated-standards`;
-Solhint style / naming rules; SMTChecker `assert` targets) into a `code-hygiene`
-rule category so these surface as audit-core findings, and to add dedicated
-pattern-matches for the two with no wrapped-tool backing — evaluation-order
-dependence (34.3) and magic-number / hardcoded-address inlining (34.6).
+No open detection gaps — all eight rows are implemented as `code-hygiene` coverage.
+The relevant wrapped-tool detectors (Slither `dead-code`, `unused-state`,
+`unused-return`, `events-access`, `events-maths`, `deprecated-standards`; Solhint
+style / naming rules; SMTChecker `assert` targets) are normalized inside
+`standard_static_analyzers` into the `code-hygiene` category (34.1/34.2/34.4/34.5/34.7/34.8),
+and the two with no wrapped-tool backing — evaluation-order dependence (34.3) and
+magic-number / hardcoded-address inlining (34.6) — have dedicated `code-hygiene-scan`
+patterns.
 
 ---
 
 ## 35. Compiler Miscompilation Advisories (SOL-ID)
 
-Canonical bug class IDs: `compiler-miscompilation` *(reserved — no detector wired)*
+Canonical bug class IDs: `compiler-miscompilation`
 
 Version-specific `solc` codegen bugs: source that is **correct** but is miscompiled
 under a named compiler-version range. Expands class 19.2 ("Known-buggy compiler
 version") from a family-level advisory into the specific EthTrust v3 SOL-ID matrix.
-Every row is **unimplemented** (❌) — `pragma-scan` today flags only the family, not
-the per-SOL-ID pattern + forbidden version range. Detailed writeup and the full
+Every row is now **implemented** (✅) — `pragma-scan` runs a data-driven SOL-ID matrix
+(label family `compiler-miscompilation`) that matches each advisory's triggering
+source pattern against its forbidden version range. Detailed writeup and the full
 version-range table: [`35-compiler-miscompilation-advisories.md`](35-compiler-miscompilation-advisories.md).
 
 | # | Advisory | Pattern → forbidden `solc` range | Status | Pipeline Reference |
 |---|---|---|---|---|
-| 35.1 | SOL-2023-3 | Yul `verbatim` + block deduplicator miscompilation — 0.8.5–0.8.22 | ❌ | Unimplemented — expands 19.2 (`pragma-scan` family-level only) |
-| 35.2 | SOL-2023-1 | `.selector` in a compound expression with side effects requires viaIR — 0.6.2–0.8.20 | ❌ | Unimplemented — expands 19.2 |
-| 35.3 | SOL-2022-7 | Storage writes lost before inline-assembly `return()` / `stop()` — 0.8.13–0.8.16 | ❌ | Unimplemented — expands 19.2 |
-| 35.4 | SOL-2022-6 | ABIEncoderV2 calldata tuple-tail corruption — 0.5.8–0.8.15 | ❌ | Unimplemented — expands 19.2 |
-| 35.5 | SOL-2022-5 | Non-32-byte-multiple `bytes` copy corrupted via `.push()` / assembly read — < 0.8.15 | ❌ | Unimplemented — expands 19.2 |
-| 35.6 | SOL-2022-4 | Yul optimizer discarding memory writes across assembly blocks — 0.8.13–0.8.14 | ❌ | Unimplemented — expands 19.2 |
-| 35.7 | SOL-2022-3 / -2 / -1 | Memory/calldata pointer-inheritance, nested-array encoding, literal `abi.encodeCall()` bugs | ❌ | Unimplemented — expands 19.2 |
-| 35.8 | SOL-2021-1 … -4 | keccak optimizer bug, ABI-decode memory bug, immutable signed-int assembly reads, short custom value types | ❌ | Unimplemented — expands 19.2 |
-| 35.9 | SOL-2016 … SOL-2020 series | Long tail of historical codegen / encoder bugs, storage-declaration defaults, zero-ether send, constructor-payment checks, `ecrecover` input validation (via EthTrust v1/v2 overriding requirements) | ❌ | Unimplemented — expands 19.2 |
-| 35.10 | Compiler floors | No `solc` < 0.8.0 without meeting legacy overriding requirements; no `solc` < 0.3 ever | ❌ | Unimplemented — expands 19.2 |
+| 35.1 | SOL-2023-3 | Yul `verbatim` + block deduplicator miscompilation — 0.8.5–0.8.22 | ✅ | `pragma-scan` SOL-ID matrix (`compiler-miscompilation`) |
+| 35.2 | SOL-2023-1 | `.selector` in a compound expression with side effects requires viaIR — 0.6.2–0.8.20 | ✅ | `pragma-scan` SOL-ID matrix (`compiler-miscompilation`) |
+| 35.3 | SOL-2022-7 | Storage writes lost before inline-assembly `return()` / `stop()` — 0.8.13–0.8.16 | ✅ | `pragma-scan` SOL-ID matrix (`compiler-miscompilation`) |
+| 35.4 | SOL-2022-6 | ABIEncoderV2 calldata tuple-tail corruption — 0.5.8–0.8.15 | ✅ | `pragma-scan` SOL-ID matrix (`compiler-miscompilation`) |
+| 35.5 | SOL-2022-5 | Non-32-byte-multiple `bytes` copy corrupted via `.push()` / assembly read — < 0.8.15 | ✅ | `pragma-scan` SOL-ID matrix (`compiler-miscompilation`) |
+| 35.6 | SOL-2022-4 | Yul optimizer discarding memory writes across assembly blocks — 0.8.13–0.8.14 | ✅ | `pragma-scan` SOL-ID matrix (`compiler-miscompilation`) |
+| 35.7 | SOL-2022-3 / -2 / -1 | Memory/calldata pointer-inheritance, nested-array encoding, literal `abi.encodeCall()` bugs | ✅ | `pragma-scan` SOL-ID matrix (`compiler-miscompilation`) |
+| 35.8 | SOL-2021-1 … -4 | keccak optimizer bug, ABI-decode memory bug, immutable signed-int assembly reads, short custom value types | ✅ | `pragma-scan` SOL-ID matrix (`compiler-miscompilation`) |
+| 35.9 | SOL-2016 … SOL-2020 series | Long tail of historical codegen / encoder bugs, storage-declaration defaults, zero-ether send, constructor-payment checks, `ecrecover` input validation (via EthTrust v1/v2 overriding requirements) | ✅ | `pragma-scan` SOL-ID matrix (`compiler-miscompilation`) |
+| 35.10 | Compiler floors | No `solc` < 0.8.0 without meeting legacy overriding requirements; no `solc` < 0.3 ever | ✅ | `pragma-scan` SOL-ID matrix (`compiler-miscompilation`) |
 
 ### Detection Approach for Gaps
 
-All ten rows are unimplemented. The plan is to extend `pragma-scan` from a
+No open detection gaps — all ten rows are implemented. `pragma-scan` extends its
 family-level "known-bad-version" advisory into a data-driven matrix: for each SOL-ID,
-match the triggering source pattern (e.g. `verbatim` usage, `.selector` in a
+it matches the triggering source pattern (e.g. `verbatim` usage, `.selector` in a
 side-effecting expression, non-32-multiple `bytes` `.push()`, inline-assembly
 `return`/`stop` after storage writes, ABIEncoderV2 calldata tuples) **and** intersect
 the pinned / resolved compiler version against that advisory's forbidden range,
@@ -1329,36 +1341,35 @@ contest data but appear in incident post-mortems.
 
 ## 36. Process / Specification Defects
 
-Canonical bug class IDs: `process-defect` *(reserved — no detector wired)*
+Canonical bug class IDs: `process-defect`
 
 Certification-relevant defect types with no SCWE / OWASP code-bug equivalent — the
 machine-unauditable layer made explicit (EEA EthTrust v3 [Q]/[M] documentation
-requirements). Not code bugs, so **unimplemented** (❌) as detectors by nature; each is
-touched by an existing pipeline *phase* (Phase 0 intake documentation-readiness gate,
-Phase 2.3 spec reconstruction, the 4.15 spec-conformance review), but none is tracked
-as a first-class audit-core bug class. Detailed writeup:
+requirements). Now **implemented** (✅) via `process-defect-scan`: 36.1–36.3 from the
+Phase 0 intake documentation-readiness gate, 36.4 from the 4.15 spec-conformance lane,
+36.5 from undocumented dangerous-construct use, and 36.6 from NatSpec coverage — each
+now tracked as a first-class audit-core bug class. Detailed writeup:
 [`36-process-and-specification-defects.md`](36-process-and-specification-defects.md).
 
 | # | Defect Type | Description | Status | Pipeline Reference |
 |---|---|---|---|---|
-| 36.1 | No business-logic specification | No documented statement of what the contracts are intended to do — invariants can't be checked against intent (EthTrust [Q] Document Contract Logic) | ❌ | Unimplemented as a class; touched by Phase 0 intake gate + Phase 2.3 spec reconstruction |
-| 36.2 | No system-architecture documentation | Roles, trust assumptions, component interactions, and intended usage undocumented (EthTrust [Q] Document System Architecture) | ❌ | Unimplemented as a class; touched by Phase 1 actors / Phase 2 threat-model |
-| 36.3 | No threat-model documentation | No documented adversary model / threat assumptions (EthTrust [Q] Document Threat Models) | ❌ | Unimplemented as a class; touched by Phase 2.1 threat modeling |
-| 36.4 | Implementation diverges from documentation | Code behaviour contradicts the spec / NatSpec / docs that do exist (EthTrust [Q] Implement as Documented) | ❌ | Unimplemented as a class; touched by 4.15 spec-conformance review |
-| 36.5 | Undocumented dangerous-construct use | Assembly, `delegatecall`, oracles, randomness, overflow-capable math, or block-data use present without the documentation the construct warrants (EthTrust [M] Document Special Code Use) | ❌ | Unimplemented as a class; touched by 4.15 + the relevant construct scans |
-| 36.6 | Missing NatSpec on public interfaces | Public / external functions and events carry no NatSpec, so intent can't be compared to behaviour (EthTrust [Q] Annotate Code with NatSpec) | ❌ | Unimplemented as a class; touched by Phase 2.3 spec reconstruction |
+| 36.1 | No business-logic specification | No documented statement of what the contracts are intended to do — invariants can't be checked against intent (EthTrust [Q] Document Contract Logic) | ✅ | `process-defect-scan` — Phase 0 intake gate |
+| 36.2 | No system-architecture documentation | Roles, trust assumptions, component interactions, and intended usage undocumented (EthTrust [Q] Document System Architecture) | ✅ | `process-defect-scan` — Phase 0 intake gate |
+| 36.3 | No threat-model documentation | No documented adversary model / threat assumptions (EthTrust [Q] Document Threat Models) | ✅ | `process-defect-scan` — Phase 0 intake gate |
+| 36.4 | Implementation diverges from documentation | Code behaviour contradicts the spec / NatSpec / docs that do exist (EthTrust [Q] Implement as Documented) | ✅ | `process-defect-scan` — 4.15 lane |
+| 36.5 | Undocumented dangerous-construct use | Assembly, `delegatecall`, oracles, randomness, overflow-capable math, or block-data use present without the documentation the construct warrants (EthTrust [M] Document Special Code Use) | ✅ | `process-defect-scan` — undocumented dangerous constructs |
+| 36.6 | Missing NatSpec on public interfaces | Public / external functions and events carry no NatSpec, so intent can't be compared to behaviour (EthTrust [Q] Annotate Code with NatSpec) | ✅ | `process-defect-scan` — NatSpec coverage |
 
 ### Detection Approach for Gaps
 
-All six rows are unimplemented as bug classes. They are partly observable through
-existing phases — the Phase 0 intake documentation-readiness gate records whether a
-spec / architecture / threat model exists, Phase 2.3 reconstructs a spec when one is
-absent, and the 4.15 lane checks implementation-vs-documentation conformance. Wiring
-them as first-class `process-defect` entries would let the pipeline emit an explicit
-certification-style finding (e.g. "no threat-model documentation provided") rather
-than leaving it implicit in a phase gate. A lightweight near-term detector: flag
-public / external functions and events missing NatSpec (36.6), and surface the intake
-gate's missing-artifact flags (36.1–36.3) as findings.
+No open detection gaps — all six rows are implemented as first-class `process-defect`
+entries via `process-defect-scan`. The Phase 0 intake documentation-readiness gate's
+missing-artifact flags surface as findings (36.1–36.3), the 4.15 lane checks
+implementation-vs-documentation conformance (36.4), undocumented dangerous-construct
+use is flagged against the relevant construct scans (36.5), and public / external
+functions and events missing NatSpec are flagged (36.6) — so the pipeline emits an
+explicit certification-style finding (e.g. "no threat-model documentation provided")
+rather than leaving it implicit in a phase gate.
 
 ---
 
