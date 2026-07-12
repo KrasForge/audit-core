@@ -32,7 +32,7 @@ A single bug class can produce different impact categories depending on context.
 | 1. Reentrancy | 7 | 7 | 0 |
 | 2. Access Control | 13 | 13 | 0 |
 | 3. Arithmetic & Precision | 10 | 10 | 0 |
-| 4. Oracle & Price Manipulation | 16 | 15 | 1 |
+| 4. Oracle & Price Manipulation | 16 | 16 | 0 |
 | 5. MEV & Transaction Ordering | 6 | 6 | 0 |
 | 6. Token Standard Issues | 20 | 20 | 0 |
 | 7. Upgrade & Proxy | 12 | 12 | 0 |
@@ -44,13 +44,13 @@ A single bug class can produce different impact categories depending on context.
 | 13. EVM-Level / Low-Level | 14 | 14 | 0 |
 | 14. Logic Errors (Protocol-Specific) | 15 | 15 | 0 |
 | 15. Information Disclosure | 3 | 3 | 0 |
-| 16. ZK / Circuit Verifier | 8 | 6 | 2 |
-| 17. Account Abstraction (ERC-4337) | 14 | 13 | 1 |
+| 16. ZK / Circuit Verifier | 8 | 7 | 1 |
+| 17. Account Abstraction (ERC-4337) | 14 | 14 | 0 |
 | 18. EIP-7702 Delegated EOA | 6 | 6 | 0 |
 | 19. Compiler & Pragma Safety | 5 | 5 | 0 |
 | 20. Source Integrity | 5 | 5 | 0 |
 | 21. Restaking / LST-LRT | 7 | 7 | 0 |
-| 22. Economic / Game-Theoretic | 11 | 0 | 11 |
+| 22. Economic / Game-Theoretic | 11 | 2 | 9 |
 | 23. Reward / Emissions Accounting | 8 | 8 | 0 |
 | 24. Liquidation & Bad Debt | 10 | 10 | 0 |
 | 25. Perpetuals & Derivatives | 9 | 9 | 0 |
@@ -65,9 +65,9 @@ A single bug class can produce different impact categories depending on context.
 | 34. Code Hygiene & Linting | 8 | 8 | 0 |
 | 35. Compiler Miscompilation Advisories (SOL-ID) | 10 | 10 | 0 |
 | 36. Process / Specification Defects | 6 | 6 | 0 |
-| **Total** | **352** | **337** | **15** |
+| **Total** | **352** | **342** | **10** |
 
-> Counts are the real bug-class rows in each class file; class 14 additionally carries one reserved placeholder (14.8) that is not counted. The 15 open gaps have no dedicated static detector and rely on the manual review / modeling lanes: optimistic-oracle bond economics (4.16), the verifier-key / trusted-setup mismatch (16.6) and Fiat–Shamir weakness (16.7) in ZK/circuit, the account-abstraction aggregator trust (17.5), and the whole economic / game-theoretic class (22.1–22.11 — incentive bugs are not statically decidable). The liquidation (24), perpetuals (25), RWA (26), NFT-marketplace (27), auction (28), bonding-curve (29), yield-tokenization (30), aggregator/router (31), lending/money-market (32), and prediction-market/conditional-token (33) classes are tracked-via-lane (4.23 / 4.24 / 4.25 / 4.27 / 4.28 / 4.29 / 4.30 / 4.31 / 4.32 / 4.33), not detector-backed. Classes **34–36** are catalog-completeness entries added for parity with OWASP SCWE and EEA EthTrust v3; all 24 rows are now **tracked** (✅) — code hygiene via the `code-hygiene` category (wrapped Slither / Solhint / SMTChecker passes normalized inside `standard_static_analyzers`, plus `code-hygiene-scan` for 34.3/34.6), the SOL-ID compiler-miscompilation matrix via `pragma-scan` (`compiler-miscompilation` label family), and the process / specification defects via `process-defect-scan` (Phase 0 intake gate, the 4.15 lane, and NatSpec coverage). Lanes: [4.5](../4.%20manual-review/4C/4.5%20economic%20game-theoretic%20review.md), [4.17](../4.%20manual-review/4C/4.17%20oracle%20manipulation%20review.md), [4.18](../4.%20manual-review/4C/4.18%20signature%20and%20replay%20review.md), [4.19](../4.%20manual-review/4C/4.19%20cryptographic%20primitives%20review.md), [4.20](../4.%20manual-review/4C/4.20%20account%20abstraction%20and%20delegation%20review.md), [4.21](../4.%20manual-review/4C/4.21%20reward%20and%20emissions%20accounting%20review.md), [4.22](../4.%20manual-review/4C/4.22%20randomness%20and%20vrf%20review.md), [4.23](../4.%20manual-review/4C/4.23%20liquidation%20and%20bad-debt%20review.md), [4.24](../4.%20manual-review/4C/4.24%20perpetuals%20and%20derivatives%20review.md), [4.25](../4.%20manual-review/4C/4.25%20rwa%20and%20compliance%20review.md), [4.26](../4.%20manual-review/4C/4.26%20amm%20invariant%20and%20pool-math%20review.md), [4.27](../4.%20manual-review/4C/4.27%20nft%20marketplace%20and%20order-settlement%20review.md), [4.28](../4.%20manual-review/4C/4.28%20auction%20and%20mechanism-settlement%20review.md), [4.29](../4.%20manual-review/4C/4.29%20bonding%20curve%20and%20launchpad%20review.md), [4.30](../4.%20manual-review/4C/4.30%20yield%20tokenization%20and%20rate-derivative%20review.md), [4.31](../4.%20manual-review/4C/4.31%20aggregator%20router%20and%20approval-exposure%20review.md), [4.32](../4.%20manual-review/4C/4.32%20lending%20and%20money-market%20review.md), [4.33](../4.%20manual-review/4C/4.33%20prediction%20market%20and%20conditional-token%20settlement%20review.md), [5.12](../5.%20dynamic-analysis/5C/5.12%20zk%20circuit%20analysis.md), [6.3](../6.%20exploit-development/6C/6.3%20incentive-to-exploit%20check.md).
+> Counts are the real bug-class rows in each class file; class 14 additionally carries one reserved placeholder (14.8) that is not counted. The 10 open gaps have no dedicated static detector and rely on the manual review / modeling lanes: the Fiat–Shamir weakness (16.7) in ZK/circuit, and the economic / game-theoretic rows 22.1, 22.3, 22.4, 22.5, 22.6, 22.8, 22.9, 22.10, 22.11 (not statically decidable — modelling / simulation gaps). Within class 22, the cost-vs-profit inequalities are now covered: bribery / vote-buying (22.2) and cost-of-corruption (22.7) are priced by the Phase-6.3 `profitability-ledger` quantitative estimators. The liquidation (24), perpetuals (25), RWA (26), NFT-marketplace (27), auction (28), bonding-curve (29), yield-tokenization (30), aggregator/router (31), lending/money-market (32), and prediction-market/conditional-token (33) classes are tracked-via-lane (4.23 / 4.24 / 4.25 / 4.27 / 4.28 / 4.29 / 4.30 / 4.31 / 4.32 / 4.33), not detector-backed. Classes **34–36** are catalog-completeness entries added for parity with OWASP SCWE and EEA EthTrust v3; all 24 rows are now **tracked** (✅) — code hygiene via the `code-hygiene` category (wrapped Slither / Solhint / SMTChecker passes normalized inside `standard_static_analyzers`, plus `code-hygiene-scan` for 34.3/34.6), the SOL-ID compiler-miscompilation matrix via `pragma-scan` (`compiler-miscompilation` label family), and the process / specification defects via `process-defect-scan` (Phase 0 intake gate, the 4.15 lane, and NatSpec coverage). Lanes: [4.5](../4.%20manual-review/4C/4.5%20economic%20game-theoretic%20review.md), [4.17](../4.%20manual-review/4C/4.17%20oracle%20manipulation%20review.md), [4.18](../4.%20manual-review/4C/4.18%20signature%20and%20replay%20review.md), [4.19](../4.%20manual-review/4C/4.19%20cryptographic%20primitives%20review.md), [4.20](../4.%20manual-review/4C/4.20%20account%20abstraction%20and%20delegation%20review.md), [4.21](../4.%20manual-review/4C/4.21%20reward%20and%20emissions%20accounting%20review.md), [4.22](../4.%20manual-review/4C/4.22%20randomness%20and%20vrf%20review.md), [4.23](../4.%20manual-review/4C/4.23%20liquidation%20and%20bad-debt%20review.md), [4.24](../4.%20manual-review/4C/4.24%20perpetuals%20and%20derivatives%20review.md), [4.25](../4.%20manual-review/4C/4.25%20rwa%20and%20compliance%20review.md), [4.26](../4.%20manual-review/4C/4.26%20amm%20invariant%20and%20pool-math%20review.md), [4.27](../4.%20manual-review/4C/4.27%20nft%20marketplace%20and%20order-settlement%20review.md), [4.28](../4.%20manual-review/4C/4.28%20auction%20and%20mechanism-settlement%20review.md), [4.29](../4.%20manual-review/4C/4.29%20bonding%20curve%20and%20launchpad%20review.md), [4.30](../4.%20manual-review/4C/4.30%20yield%20tokenization%20and%20rate-derivative%20review.md), [4.31](../4.%20manual-review/4C/4.31%20aggregator%20router%20and%20approval-exposure%20review.md), [4.32](../4.%20manual-review/4C/4.32%20lending%20and%20money-market%20review.md), [4.33](../4.%20manual-review/4C/4.33%20prediction%20market%20and%20conditional-token%20settlement%20review.md), [5.12](../5.%20dynamic-analysis/5C/5.12%20zk%20circuit%20analysis.md), [6.3](../6.%20exploit-development/6C/6.3%20incentive-to-exploit%20check.md).
 
 Legend:
 - ✅ Tracked — the pipeline has an explicit detector, classification, pattern-match, **or a structured review / assumption lane** for this bug class
@@ -173,7 +173,7 @@ Rule categories: `oracle`
 | 4.13 | Pull-oracle update-fee griefing | `updatePriceFeeds` fee / refund handling lets an attacker grief updates or force a stale read by making the update revert | ✅ | `oracle-scan` `pull-oracle-update-fee-griefing`; review `4.17` |
 | 4.14 | Pull-oracle exponent / publisher trust | Signed `expo` scaling mis-applied, or the per-publisher trust set (RedStone signers, API3 dAPI mapping) is unbounded / unverified | ✅ | `oracle-scan` `pull-oracle-expo-mishandled` / `pull-oracle-publisher-trust-unbounded`; review `4.17` |
 | 4.15 | Optimistic-oracle liveness / dispute handling | An assert-and-dispute oracle integration (UMA Optimistic Oracle / OOv3 — Polymarket, Across, Cozy) reads or settles before the liveness window closes, treats a *disputed* assertion as resolved, or mishandles the DVM-escalated outcome → a wrong or premature value settles | ✅ | `oracle-scan` `optimistic-oracle-unsettled-read`; review `4.17` (optimistic-oracle sub-section) |
-| 4.16 | Optimistic-oracle bond / dispute economics | The dispute bond is smaller than the profit from a false assertion (cost-to-dispute < profit), the bond/reward accounting is wrong, or the liveness window is griefable → an incorrect assertion goes unchallenged or resolution is delayed | ❌ | Manual — review `4.17` + economic `4.5` (cross-ref 22.7) |
+| 4.16 | Optimistic-oracle bond / dispute economics | The dispute bond is smaller than the profit from a false assertion (cost-to-dispute < profit), the bond/reward accounting is wrong, or the liveness window is griefable → an incorrect assertion goes unchallenged or resolution is delayed | ✅ | Phase-6.3 `profitability-ledger` (`OptimisticOracleBondEstimator`: bond + opportunity cost vs value settled); review `4.17`/`4.5` (cross-ref 22.7) |
 
 ### Detection Approach for Gaps
 
@@ -615,7 +615,7 @@ on-chain verifier half is reviewed in the Phase-4 crypto-primitives lane (4.19).
 | 16.3 | Missing range / bit-decomposition check | A value used as N-bit is never range-constrained, so an out-of-range field element wraps modulo the prime and bypasses a bound | ✅ | circomspect lint / Ecne (5.12) |
 | 16.4 | Unbound public input | A public input is not committed in the constraint system, or not bound to on-chain context (chainId, contract, nullifier) — the proof is reusable or forgeable | ✅ | `precompile-crypto-scan` (public input not context-bound); review `4.19` |
 | 16.5 | Proof malleability / replay | No nullifier consumed and no domain binding, so a valid proof is replayed across txs or chains | ✅ | `precompile-crypto-scan` (proof has no nullifier / domain binding); review `4.19` |
-| 16.6 | Verifier-key / trusted-setup mismatch | The deployed verifying key is wrong, tampered, or not the one the circuit was compiled against; ceremony parameters unverified | ❌ | Manual — deployment verification (9.2) |
+| 16.6 | Verifier-key / trusted-setup mismatch | The deployed verifying key is wrong, tampered, or not the one the circuit was compiled against; ceremony parameters unverified | ✅ | Phase-1 `zk-provenance` harness (regenerated-VK vs deployed-VK diff + snarkjs ceremony verify; degrades to "unknown" without the circom/snarkjs toolchain) |
 | 16.7 | Fiat–Shamir weakness | The transcript omits a public value, letting a prover grind or choose challenges (weak Fiat–Shamir) | ❌ | Manual / LLM |
 | 16.8 | On-chain verifier integration | `verifyProof` return value ignored, wrong public-input array length/ordering, or precompile gas assumptions — a false proof is treated as valid | ✅ | `precompile-crypto-scan` (verifyProof return ignored / ecPairing integration); review `4.19` |
 
@@ -623,9 +623,11 @@ on-chain verifier half is reviewed in the Phase-4 crypto-primitives lane (4.19).
 
 **16.1–16.3 — Circuit soundness (tool-assisted):** Picus / Ecne prove each output signal is uniquely determined (under-constrained / nondeterministic signals); circomspect lints range checks and signal assignments. A free signal is a soundness hole. See 5.12.
 
-**16.4–16.5, 16.8 — Public-input binding & integration:** Implemented in `precompile-crypto-scan` — flags a public input not committed / not context-bound (16.4), a proof with no consumed nullifier or domain binding (16.5), and on-chain integration where `verifyProof`'s return is ignored or the `ecPairing` public-input array length/ordering is wrong (16.8). Confirm every value the statement depends on is a committed public input, each proof consumes a nullifier and binds a domain, and the contract reverts on `verifyProof == false` with the exact public-input ordering; soundness follow-up in the 4.19 lane. (Key / trusted-setup 16.6 and Fiat–Shamir 16.7 remain review gaps.)
+**16.4–16.5, 16.8 — Public-input binding & integration:** Implemented in `precompile-crypto-scan` — flags a public input not committed / not context-bound (16.4), a proof with no consumed nullifier or domain binding (16.5), and on-chain integration where `verifyProof`'s return is ignored or the `ecPairing` public-input array length/ordering is wrong (16.8). Confirm every value the statement depends on is a committed public input, each proof consumes a nullifier and binds a domain, and the contract reverts on `verifyProof == false` with the exact public-input ordering; soundness follow-up in the 4.19 lane. (Fiat–Shamir 16.7 remains a review gap.)
 
-**16.6–16.7 — Key / transcript:** Cross-check the on-chain verifying key against the circuit build and ceremony transcript (9.2); verify the Fiat–Shamir challenge includes all public inputs.
+**16.6 — Verifier-key / trusted-setup mismatch:** Implemented in the Phase-1 `zk-provenance` harness — regenerates the verifying key from the circuit build and diffs it against the deployed VK, and runs the snarkjs ceremony (`zkey verify`) transcript check. Degrades to an "unknown" verdict when the circom/snarkjs toolchain isn't available (cross-ref 9.2).
+
+**16.7 — Fiat–Shamir weakness:** Still a gap — verify the Fiat–Shamir challenge is derived over the full transcript (all public inputs and prior-round commitments) so a prover can't grind or choose challenges. Auditor/LLM-driven.
 
 ---
 
@@ -644,7 +646,7 @@ EIP-7702 delegated-EOA hazards are separate (`eip7702-scan`).
 | 17.2 | Missing EntryPoint / sender checks | `validateUserOp` / `validatePaymasterUserOp` / `postOp` / `execute` are not gated to the canonical EntryPoint, so anyone can call them directly | ✅ | `aa-scan` — missing EntryPoint checks |
 | 17.3 | Validation storage-access violation | `validateUserOp` touches storage/opcodes the bundler forbids (ERC-7562 rules), making the UserOp unbundleable or the account grief-DoS-able | ✅ | `aa-scan` — validation storage-access rules |
 | 17.4 | initCode / factory front-running | The counterfactual account address is squatted, or initCode deploys an attacker-controlled account before the user's first UserOp | ✅ | `aa-scan` — initCode front-running |
-| 17.5 | Aggregator trust | The account trusts a signature aggregator that is never validated, or aggregated-signature verification is missing/incorrect | ❌ | Manual / LLM — crypto-primitives lane (4.19) |
+| 17.5 | Aggregator trust | The account trusts a signature aggregator that is never validated, or aggregated-signature verification is missing/incorrect | ✅ | `aa-scan` aggregator-validation shapes (aggregator-not-pinned / aggregate-batch-unverified / aggregate-verify-missing); trust-model review `4.19` |
 | 17.6 | Modular install authorization | `installModule` / `installValidation` reachable without an account-owner / `onlyEntryPointOrSelf` gate → an attacker installs a module | ✅ | `modular-account-scan` (`modular-account.md`) |
 | 17.7 | Module type-confusion | `moduleTypeId` / interface not checked on install, so an execution module is installed as a validator (or vice-versa) | ✅ | `modular-account-scan` — module-type check |
 | 17.8 | Validation bypass via selector routing | Execution-module selector routing lets a call reach execution without passing the validation module | ✅ | `modular-account-scan` — validation/execution routing |
@@ -659,7 +661,7 @@ EIP-7702 delegated-EOA hazards are separate (`eip7702-scan`).
 
 **17.1–17.4 — `aa-scan`:** Flags a paymaster that sponsors without a spend/allowlist bound, account/paymaster entrypoints not gated to the EntryPoint, `validateUserOp` that violates bundler storage-access rules, and front-runnable factory/initCode paths.
 
-**17.5 — Aggregator trust:** Confirm the account only accepts an aggregator it validates and that aggregated-signature verification checks every UserOp in the batch. Auditor/LLM-driven in the 4.19 lane.
+**17.5 — Aggregator trust:** Implemented in `aa-scan` — flags an aggregator that is never pinned/validated (`aggregator-not-pinned`), an aggregated batch consumed without verification (`aggregate-batch-unverified`), and a missing aggregate-signature verification path (`aggregate-verify-missing`). Confirm the account only accepts an aggregator it validates and that aggregated-signature verification checks every UserOp in the batch; trust-model follow-up in the 4.19 lane.
 
 **17.6–17.9 — Modular accounts (`modular-account-scan`):** Flags module install paths not gated to the account owner / EntryPoint, missing `moduleTypeId` / interface checks, selector routing that reaches execution without passing validation, and unnamespaced ERC-7579 module storage.
 
@@ -771,17 +773,20 @@ profits by deviating from the behaviour the protocol assumes. Not statically
 detectable — found by reasoning about incentives and by the Phase-4.5 economic /
 game-theoretic review (Gauntlet, Chaos Labs, cadCAD, TokenSPICE, Machinations),
 the Phase-6.3 incentive-to-exploit check, and the Phase-2.1.7 adversary taxonomy.
-The whole class is `❌` by nature — an incentive bug is not statically decidable.
+Two rows now have a quantitative check: bribery / vote-buying (22.2) and
+cost-of-corruption (22.7) reduce to a checkable cost-vs-profit inequality priced
+by the Phase-6.3 `profitability-ledger`. The rest of the class stays `❌` — those
+incentive bugs are not statically decidable and remain modelling / simulation gaps.
 
 | # | Bug Class | Description | Status | Pipeline Reference |
 |---|---|---|---|---|
 | 22.1 | Incentive misalignment / rational deviation | The protocol assumes an actor does X (liquidate, report, participate, refill), but a rational actor profits by not doing it — honest behaviour is not the dominant strategy | ❌ | Model — review `4.5`; incentive check `6.3` |
-| 22.2 | Bribery / vote-buying | A briber pays less than the value extracted to buy votes, gauge weight, or an operator action — cross-ref governance (10) | ❌ | Model — review `4.5`; adversary taxonomy `2.1.7` |
+| 22.2 | Bribery / vote-buying | A briber pays less than the value extracted to buy votes, gauge weight, or an operator action — cross-ref governance (10) | ✅ | Phase-6.3 `profitability-ledger` (`BriberyVoteBuyingEstimator`: vote-acquisition cost vs extractable value, ve/timelock defensive premiums); review `4.5` |
 | 22.3 | Collusion / cartel | Parties the mechanism assumes are independent (validators, operators, LPs, oracle reporters, sequencers) collude to extract value, censor, or force an outcome | ❌ | Model — review `4.5`; adversary taxonomy `2.1.7` |
 | 22.4 | Bank run / first-mover exit | Under illiquidity or partial backing, the rational move is to exit first; the withdrawal queue / last-out is left insolvent | ❌ | Model — review `4.5`; Certora liveness/liquidity properties |
 | 22.5 | Reflexivity / death spiral | The protocol's own token backs or collateralizes it, so a price drop triggers liquidations / mints that drive the price further down — cross-ref oracle (4), restaking (21.5) | ❌ | Model — review `4.5` (depeg / cascade simulation) |
 | 22.6 | Sybil incentive gaming | Per-address rewards, airdrops, quadratic funding, or vote weight split across many identities to capture more than one actor should | ❌ | Model — review `4.5`; adversary taxonomy `2.1.7` |
-| 22.7 | Cost-of-corruption < profit-from-corruption | The cost to corrupt the trusted set (bribe validators / DVNs, acquire quorum, rent hash power) is less than the profit — the security budget is smaller than the value it guards | ❌ | Model — review `4.5`; adversary taxonomy `2.1.7` |
+| 22.7 | Cost-of-corruption < profit-from-corruption | The cost to corrupt the trusted set (bribe validators / DVNs, acquire quorum, rent hash power) is less than the profit — the security budget is smaller than the value it guards | ✅ | Phase-6.3 `profitability-ledger` (`CostOfCorruptionEstimator`: cost-to-corrupt-threshold vs value-at-risk); review `4.5` |
 | 22.8 | Principal-agent extraction | An operator / strategist / manager can act against the delegators or LPs whose funds they steward — cross-ref restaking (21) | ❌ | Model — review `4.5`; incentive check `6.3` |
 | 22.9 | Auction / mechanism gaming | Bid sniping, last-look, cornered or collusive auctions, Dutch-auction manipulation, MEV-auction gaming — cross-ref MEV (5) | ❌ | Model — review `4.5`; MEV review `4.12` |
 | 22.10 | Reward / fee gaming | Wash-trading for emissions, self-dealing to farm rewards, JIT liquidity capturing fees without real depth, gauge-weight / points farming | ❌ | Model — review `4.5` (emissions / rewards simulation) |
@@ -789,7 +794,9 @@ The whole class is `❌` by nature — an incentive bug is not statically decida
 
 ### Detection Approach for Gaps
 
-**22.1–22.11 — Economic / game-theoretic:** None are statically detectable — they require reasoning about what a rational, self-interested actor does, not what the code permits. Enumerate each actor's payoff (2.1.7), model the divergence with the 4.5 tooling (Gauntlet/Chaos Labs for solvency cascades, cadCAD/TokenSPICE for custom mechanisms, Machinations for sink/source sustainability, Certora for liveness/liquidity), price the attack (6.3: profit-from-corruption vs cost-of-corruption), and reproduce on a fork. Prefer designs where honest behaviour is the dominant strategy (skin-in-the-game, slashing, commit-reveal, bonding, time-locks that outlast a bribe).
+**22.2, 22.7 — Cost-vs-profit inequalities (implemented):** Implemented in the Phase-6.3 `profitability-ledger` — bribery / vote-buying (22.2) via `BriberyVoteBuyingEstimator` (vote-acquisition cost vs extractable value, netting ve/timelock defensive premiums) and cost-of-corruption (22.7) via `CostOfCorruptionEstimator` (cost-to-corrupt-threshold vs value-at-risk). Both reduce the incentive question to a checkable inequality: flag when the attack cost is below the value it unlocks. Review follow-up in `4.5`.
+
+**22.1, 22.3–22.6, 22.8–22.11 — Economic / game-theoretic (remaining gaps):** Not statically detectable — they require reasoning about what a rational, self-interested actor does, not what the code permits, and stay modelling / simulation gaps. Enumerate each actor's payoff (2.1.7), model the divergence with the 4.5 tooling (Gauntlet/Chaos Labs for solvency cascades, cadCAD/TokenSPICE for custom mechanisms, Machinations for sink/source sustainability, Certora for liveness/liquidity), and reproduce on a fork. The sibling economic-simulation and elicitation harnesses for these rows are filed but not yet implemented. Prefer designs where honest behaviour is the dominant strategy (skin-in-the-game, slashing, commit-reveal, bonding, time-locks that outlast a bribe).
 
 ---
 
