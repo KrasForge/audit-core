@@ -75,21 +75,39 @@ else
 fi
 
 # 4. Foundry (forge / anvil / cast) -------------------------------------------
-echo "[foundryup] forge/anvil (posture-B fork-validation)"
+# Two acquisition paths, tried in order:
+#   (a) foundryup — the official installer (needs foundry.paradigm.xyz).
+#   (b) cargo build from source (needs github.com + index.crates.io) — the
+#       fallback validated behind a proxy that refuses foundry.paradigm.xyz but
+#       permits `git clone`. Recent Foundry has an MSRV of rustc >= 1.95; run
+#       `rustup update stable` (needs static.rust-lang.org) if the build rejects
+#       an older toolchain.
+# NOTE: either path still needs solc from binaries.soliditylang.org at BUILD
+# time (svm-rs-builds) AND at RUN time (forge compiles the harness). If that
+# host is blocked, forge cannot build or run and posture-B fork-validation
+# stays degraded regardless of which acquisition path succeeds. See
+# docs/toolchains.md ("Required network hosts").
+echo "[foundry] forge/anvil (posture-B fork-validation)"
 if have forge; then
   ok "forge already on PATH"
-else
-  if curl -fsSL https://foundry.paradigm.xyz | bash >/dev/null 2>&1; then
-    # foundryup lands in ~/.foundry/bin
-    export PATH="$HOME/.foundry/bin:$PATH"
-    if have foundryup && foundryup >/dev/null 2>&1 && have forge; then
-      ok "installed foundry (add \$HOME/.foundry/bin to PATH)"
-    else
-      warn "foundryup ran but forge not on PATH"
-    fi
+elif curl -fsSL https://foundry.paradigm.xyz | bash >/dev/null 2>&1 \
+     && { export PATH="$HOME/.foundry/bin:$PATH"; have foundryup; } \
+     && foundryup >/dev/null 2>&1 && have forge; then
+  ok "installed foundry via foundryup (add \$HOME/.foundry/bin to PATH)"
+elif have cargo; then
+  skip "foundryup unreachable — trying source build (git clone + cargo)"
+  tmp="$(mktemp -d)"
+  if git clone --depth 1 https://github.com/foundry-rs/foundry.git "$tmp/foundry" >/dev/null 2>&1 \
+     && cargo install --path "$tmp/foundry/crates/forge" --locked >/dev/null 2>&1 \
+     && cargo install --path "$tmp/foundry/crates/anvil" --locked >/dev/null 2>&1 \
+     && cargo install --path "$tmp/foundry/crates/cast" --locked >/dev/null 2>&1; then
+    ok "built + installed forge/anvil/cast from source"
   else
-    warn "foundry installer unreachable (network policy blocks foundry.paradigm.xyz?)"
+    warn "foundry source build failed (rustc >= 1.95? solc host binaries.soliditylang.org reachable?)"
   fi
+  rm -rf "$tmp"
+else
+  warn "foundry unreachable: foundryup blocked and cargo absent (install Rust to build from source)"
 fi
 
 # 5. Echidna (release binary) --------------------------------------------------
