@@ -8,3 +8,5 @@ build/
 .venv/
 .env
 outputs/
+# Personal/machine-specific MCP overrides (flatpak paths, local clones, extra keys)
+.vscode/mcp.local.json
