@@ -63,6 +63,7 @@ def test_all_tools_registered() -> None:
         "metadata_fingerprint", "selector_fingerprint", "abi_fingerprint",
         "structural_fingerprint", "similarity_fingerprint",
         "fork_delta",
+        "zk_provenance",
         "fingerprinting_questions",
         "forge_coverage", "hardhat_coverage",
         "source_level_arch_viz", "storage_layout_viz", "storage_layout_diff",

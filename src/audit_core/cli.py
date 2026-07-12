@@ -474,6 +474,34 @@ def _cmd_provenance_check(args: argparse.Namespace) -> None:
     _emit(out_path, prov.to_dict(), markdown=getattr(args, "markdown", False))
 
 
+def _cmd_zk_provenance(args: argparse.Namespace) -> None:
+    from audit_core.phases.p1_fingerprinting.zk_provenance import (
+        run_zk_provenance,
+    )
+
+    repo = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+
+    output_dir = args.output_dir
+    if output_dir is None:
+        output_dir = repo / DEFAULT_OUTPUT_DIR
+    output_dir = output_dir.resolve()
+
+    prov = run_zk_provenance(
+        repo,
+        circuit=args.circuit,
+        verifier=args.verifier,
+        zkey=args.zkey,
+        output_dir=output_dir / "p1_fingerprinting",
+        skip_tools=args.skip_tools,
+    )
+
+    out_path = output_dir / "p1_fingerprinting" / "zk-provenance.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(out_path, prov.to_dict(), markdown=getattr(args, "markdown", False))
+
+
 def _cmd_target_profile(args: argparse.Namespace) -> None:
     from audit_core.phases.p0_scoping.target_profile import run_target_profile
 
@@ -5755,6 +5783,39 @@ def main() -> None:
         help="Also write a Markdown review queue alongside the JSON",
     )
     p_fd.set_defaults(func=_cmd_fork_delta)
+
+    # ── 1.9 zk-provenance ───────────────────────────────────────────────
+    p_zk = sub.add_parser(
+        "zk-provenance",
+        aliases=["zkp"],
+        help="Phase 1.9 — diff regenerated VK vs deployed verifier → zk-provenance.json",
+    )
+    p_zk.add_argument("repo", type=Path, help="Path to the target repository")
+    p_zk.add_argument(
+        "--circuit", type=Path, default=None,
+        help="Path to the circuit source (*.circom); auto-detected if omitted",
+    )
+    p_zk.add_argument(
+        "--verifier", type=Path, default=None,
+        help="Path to the deployed verifier contract (*.sol); auto-detected if omitted",
+    )
+    p_zk.add_argument(
+        "--zkey", type=Path, default=None,
+        help="Path to the final *.zkey for ceremony verification; auto-detected if omitted",
+    )
+    p_zk.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_zk.add_argument(
+        "--skip-tools", action="store_true",
+        help="Skip the circom/snarkjs toolchain (forces the degraded path)",
+    )
+    p_zk.add_argument(
+        "--markdown", action="store_true",
+        help="Also write a Markdown summary alongside the JSON",
+    )
+    p_zk.set_defaults(func=_cmd_zk_provenance)
 
     # ── 10.3.3 reaudit-delta ────────────────────────────────────────────
     p_rd = sub.add_parser(
