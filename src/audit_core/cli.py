@@ -10,6 +10,7 @@ from pathlib import Path
 
 from audit_core.config import CONFIG_NAME, load_config
 from audit_core.config import output_dir as _config_output_dir
+from audit_core.phase_inputs import load_phase_artifacts
 from audit_core.render import render as _render_md
 
 DEFAULT_OUTPUT_DIR = "audit-output"
@@ -4478,52 +4479,55 @@ def _cmd_review_workspace(args: argparse.Namespace) -> None:
     output_dir = (
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
-    p0 = output_dir / "p0_scoping"
-    p1 = output_dir / "p1_fingerprinting"
-    p2 = output_dir / "p2_threat_modeling"
-    p3 = output_dir / "p3_automated_triage"
     p4 = output_dir / "p4_manual_review"
 
-    rp = _load_json(args.review_prep, p4 / "review-prep.json", None, "review-prep.json")
-    vf = _load_json(args.value_flow, p1 / "value-flow.json", None, "value-flow.json")
-    inv = _load_json(args.invariants, p2 / "invariants.json", None, "invariants.json")
-    prov = _load_json(args.provenance, p0 / "provenance.json", None, "provenance.json")
-    tp = _load_json(args.target_profile, p0 / "target-profile.json", None, "target-profile.json")
-    tm = _load_json(args.threat_model, p2 / "threat-model.json", None, "threat-model.json")
-    atk = _load_json(args.attack_surface, p1 / "attack-surface.json", None, "attack-surface.json")
-    tri = _load_json(args.triage, p3 / "triage.json", None, "triage.json")
-    act = _load_json(args.actors, p1 / "actors.json", None, "actors.json")
-    cov = _load_json(args.coverage_analysis, p3 / "coverage-analysis.json", None, "coverage-analysis.json")
-    # Parity with the MCP: graph-analysis (cross-contract accounting),
-    # fingerprint (drives the Soroban review path) and the cross-chain code
-    # scan are consumed by run_semi_automated_review.
-    ga = _load_json(getattr(args, "graph_analysis", None), p1 / "graph-analysis.json", None, "graph-analysis.json")
-    fp = _load_json(getattr(args, "fingerprint", None), p1 / "fingerprint.json", None, "fingerprint.json")
-    cs = _load_json(getattr(args, "code_scan", None), p2 / "cross-chain-code-scan.json", None, "cross-chain-code-scan.json")
-    # framework lives on environment.json / scope.json, not the fingerprint (#1080);
-    # phase3-synthesis feeds 4B.4/4B.6 (else they take the degraded raw-triage path) (#1081)
-    env = _load_json(None, p1 / "environment.json", None, "environment.json")
-    scope = _load_json(None, p0 / "scope.json", None, "scope.json")
-    syn = _load_json(None, p3 / "phase3-synthesis.json", None, "phase3-synthesis.json")
+    # Assemble every upstream input from the shared PHASE_INPUTS spec so the CLI
+    # and MCP paths cannot drift (root fix for #1259/#1260/#1261/#1280). The
+    # graph-analysis (cross-contract accounting), fingerprint (drives the Soroban
+    # review path) and cross-chain code scan are all declared once there; framework
+    # lives on environment.json / scope.json, not the fingerprint (#1080), and
+    # phase3-synthesis feeds 4B.4/4B.6 else they take the degraded raw-triage
+    # path (#1081). Explicit `--<input>` flags still override the default path.
+    overrides = {
+        "review_prep": args.review_prep,
+        "value_flow": args.value_flow,
+        "invariants": args.invariants,
+        "provenance": args.provenance,
+        "target_profile": args.target_profile,
+        "threat_model": args.threat_model,
+        "attack_surface": args.attack_surface,
+        "triage": args.triage,
+        "actors": args.actors,
+        "coverage_analysis": args.coverage_analysis,
+        "graph_analysis": getattr(args, "graph_analysis", None),
+        "fingerprint": getattr(args, "fingerprint", None),
+        "code_scan": getattr(args, "code_scan", None),
+    }
+    arts = load_phase_artifacts(
+        "review_workspace",
+        output_dir,
+        reader=lambda p: _load_json(None, p, None, p.name),
+        overrides=overrides,
+    )
 
     result = run_semi_automated_review(
         repo,
-        review_prep=rp,
-        value_flow=vf,
-        invariants=inv,
-        provenance=prov,
-        target_profile=tp,
-        threat_model=tm,
-        attack_surface=atk,
-        triage=tri,
-        actors=act,
-        coverage_analysis=cov,
-        graph_analysis=ga,
-        fingerprint=fp,
-        code_scan=cs,
-        phase3_synthesis=syn,
-        environment=env,
-        scope=scope,
+        review_prep=arts["review_prep"],
+        value_flow=arts["value_flow"],
+        invariants=arts["invariants"],
+        provenance=arts["provenance"],
+        target_profile=arts["target_profile"],
+        threat_model=arts["threat_model"],
+        attack_surface=arts["attack_surface"],
+        triage=arts["triage"],
+        actors=arts["actors"],
+        coverage_analysis=arts["coverage_analysis"],
+        graph_analysis=arts["graph_analysis"],
+        fingerprint=arts["fingerprint"],
+        code_scan=arts["code_scan"],
+        phase3_synthesis=arts["phase3_synthesis"],
+        environment=arts["environment"],
+        scope=arts["scope"],
         output_dir=p4,
         skip_tools=args.skip_tools,
     )

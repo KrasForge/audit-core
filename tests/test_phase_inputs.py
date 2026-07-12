@@ -1,0 +1,217 @@
+"""Parity test for the shared PHASE_INPUTS spec (issue #1291).
+
+The spec in ``audit_core.phase_inputs`` is the single source of truth for the
+upstream artifacts every phase consumes. These tests hold both entrypoints —
+``cli.py`` and ``mcp_server.py`` — to that spec so the same audit can never
+again produce different results depending on the entrypoint (#1259 / #1260 /
+#1261 / #1280).
+"""
+
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+
+import pytest
+
+import audit_core.cli as cli_mod
+import audit_core.mcp_server as mcp_mod
+from audit_core.phase_inputs import (
+    PHASE_DIRS,
+    PHASE_INPUTS,
+    Artifact,
+    PhaseInputSpec,
+    get_spec,
+    input_params,
+    load_phase_artifacts,
+    resolve_paths,
+)
+
+ALL_KEYS = sorted(PHASE_INPUTS)
+
+
+def _function_source(module, name: str) -> str:
+    """Return the source text of the top-level function *name* in *module*."""
+    src = Path(module.__file__).read_text()
+    tree = ast.parse(src)
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name == name:
+            seg = ast.get_source_segment(src, node)
+            assert seg is not None
+            return seg
+    raise AssertionError(f"{name} not found in {module.__name__}")
+
+
+def _covers(source: str, spec: PhaseInputSpec) -> list[str]:
+    """Filenames the *source* fails to reference (empty == full coverage).
+
+    An entrypoint may reference each artifact filename literally, or delegate the
+    whole set to the shared loader via ``load_phase_artifacts("<key>", ...)`` —
+    either satisfies the parity contract.
+    """
+    if "load_phase_artifacts" in source and f'"{spec.key}"' in source:
+        return []
+    return [fn for fn in spec.filenames() if fn not in source]
+
+
+# ── structural integrity ─────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("key", ALL_KEYS)
+def test_spec_keys_are_self_consistent(key: str) -> None:
+    spec = PHASE_INPUTS[key]
+    assert spec.key == key
+
+
+@pytest.mark.parametrize("key", ALL_KEYS)
+def test_output_phase_is_known(key: str) -> None:
+    assert PHASE_INPUTS[key].output_phase in PHASE_DIRS
+
+
+@pytest.mark.parametrize("key", ALL_KEYS)
+def test_artifact_phase_dirs_are_known(key: str) -> None:
+    for art in PHASE_INPUTS[key].artifacts:
+        assert art.phase_dir in PHASE_DIRS, f"{key}:{art.param} -> {art.phase_dir}"
+
+
+@pytest.mark.parametrize("key", ALL_KEYS)
+def test_params_are_unique(key: str) -> None:
+    params = PHASE_INPUTS[key].params()
+    assert len(params) == len(set(params)), f"duplicate param in {key}"
+
+
+@pytest.mark.parametrize("key", ALL_KEYS)
+def test_filenames_are_json(key: str) -> None:
+    for art in PHASE_INPUTS[key].artifacts:
+        assert art.filename.endswith(".json")
+
+
+def test_phase_dirs_match_repo_layout() -> None:
+    phases_root = Path(cli_mod.__file__).parent / "phases"
+    on_disk = {p.name for p in phases_root.iterdir() if p.is_dir() and p.name.startswith("p")}
+    assert set(PHASE_DIRS) == on_disk
+
+
+# ── the parity contract ──────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("key", ALL_KEYS)
+def test_cli_covers_declared_inputs(key: str) -> None:
+    spec = PHASE_INPUTS[key]
+    src = _function_source(cli_mod, spec.cli_handler)
+    missing = _covers(src, spec)
+    assert not missing, f"CLI {spec.cli_handler} omits {missing}"
+
+
+@pytest.mark.parametrize("key", ALL_KEYS)
+def test_mcp_covers_declared_inputs(key: str) -> None:
+    spec = PHASE_INPUTS[key]
+    src = _function_source(mcp_mod, spec.mcp_tool)
+    missing = _covers(src, spec)
+    assert not missing, f"MCP {spec.mcp_tool} omits {missing}"
+
+
+@pytest.mark.parametrize("key", ALL_KEYS)
+def test_cli_and_mcp_agree_on_input_set(key: str) -> None:
+    """Neither entrypoint may reference an upstream filename the other omits.
+
+    This is the core anti-divergence assertion: for each declared phase the CLI
+    handler and MCP tool must reference exactly the same set of the spec's
+    artifact filenames (or both delegate to the shared loader).
+    """
+    spec = PHASE_INPUTS[key]
+    cli_src = _function_source(cli_mod, spec.cli_handler)
+    mcp_src = _function_source(mcp_mod, spec.mcp_tool)
+    declared = set(spec.filenames())
+    cli_seen = declared if (not _covers(cli_src, spec)) else {
+        fn for fn in declared if fn in cli_src
+    }
+    mcp_seen = declared if (not _covers(mcp_src, spec)) else {
+        fn for fn in declared if fn in mcp_src
+    }
+    assert cli_seen == mcp_seen, (
+        f"{key}: CLI-only {cli_seen - mcp_seen}, MCP-only {mcp_seen - cli_seen}"
+    )
+
+
+# ── helper behaviour ─────────────────────────────────────────────────────────
+
+
+def test_get_spec_unknown_key_lists_known() -> None:
+    with pytest.raises(KeyError, match="review_workspace"):
+        get_spec("does-not-exist")
+
+
+def test_input_params_matches_artifacts() -> None:
+    spec = PHASE_INPUTS["review_workspace"]
+    assert input_params("review_workspace") == frozenset(a.param for a in spec.artifacts)
+
+
+def test_resolve_paths_places_files_under_phase_dirs() -> None:
+    out = Path("/audit-output")
+    paths = resolve_paths("review_workspace", out)
+    assert paths["fingerprint"] == out / "p1_fingerprinting" / "fingerprint.json"
+    assert paths["scope"] == out / "p0_scoping" / "scope.json"
+    assert paths["review_prep"] == out / "p4_manual_review" / "review-prep.json"
+
+
+def test_load_phase_artifacts_reads_every_declared_input(tmp_path: Path) -> None:
+    import json
+
+    # Seed two upstream artifacts; the rest are absent and must default to {}.
+    (tmp_path / "p1_fingerprinting").mkdir(parents=True)
+    (tmp_path / "p1_fingerprinting" / "fingerprint.json").write_text(
+        json.dumps({"framework": "soroban"})
+    )
+    (tmp_path / "p0_scoping").mkdir(parents=True)
+    (tmp_path / "p0_scoping" / "scope.json").write_text(json.dumps({"in": ["a"]}))
+
+    def reader(p: Path) -> dict:
+        return json.loads(p.read_text()) if p.exists() else {}
+
+    arts = load_phase_artifacts("review_workspace", tmp_path, reader=reader)
+    # Exactly the declared params, no more, no fewer.
+    assert set(arts) == input_params("review_workspace")
+    assert arts["fingerprint"] == {"framework": "soroban"}
+    assert arts["scope"] == {"in": ["a"]}
+    assert arts["invariants"] == {}  # absent upstream -> empty
+
+
+def test_load_phase_artifacts_honours_overrides(tmp_path: Path) -> None:
+    import json
+
+    custom = tmp_path / "custom-fp.json"
+    custom.write_text(json.dumps({"framework": "evm"}))
+
+    def reader(p: Path) -> dict:
+        return json.loads(p.read_text()) if p.exists() else {}
+
+    arts = load_phase_artifacts(
+        "review_workspace",
+        tmp_path,
+        reader=reader,
+        overrides={"fingerprint": custom},
+    )
+    assert arts["fingerprint"] == {"framework": "evm"}
+
+
+def test_review_workspace_declares_soroban_fingerprint() -> None:
+    # Regression guard for #1259: fingerprint.json drives the Soroban review
+    # path and must be part of the shared spec both entrypoints consume.
+    fps = {a.filename for a in PHASE_INPUTS["review_workspace"].artifacts}
+    assert "fingerprint.json" in fps
+
+
+def test_remediation_declares_validated_findings() -> None:
+    # Regression guard for #1260: validated-findings.json carries the PoCs
+    # re-executed by verify_fixes; it must be declared for both entrypoints.
+    fps = {a.filename for a in PHASE_INPUTS["remediation_check"].artifacts}
+    assert "validated-findings.json" in fps
+
+
+def test_artifact_is_frozen() -> None:
+    import dataclasses
+
+    art = Artifact("x", "p0_scoping", "x.json")
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        art.param = "y"  # type: ignore[misc]
