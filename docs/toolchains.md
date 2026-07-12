@@ -55,11 +55,30 @@ curl -L https://foundry.paradigm.xyz | bash && foundryup   # forge/anvil/cast
   against a real target, not in unit tests, and their download hosts are often
   network-restricted. Install them on the audit machine for real runs.
 
-## Network note
+## Required network hosts (for the environment operator)
 
-The pip (PyPI), npm (registry.npmjs.org) and cargo (crates.io) registries are
-commonly reachable even under a restrictive egress policy, so **nashpy, radcad
-and snarkjs usually install anywhere**. The Foundry installer host
-(`foundry.paradigm.xyz`) and GitHub release/clone endpoints (for `circom` and
-`echidna`) are more often blocked; if so, those three paths stay gracefully
-degraded until the binaries are provided by the environment's base image.
+Under a restrictive egress policy, allow-list exactly these hosts to install
+each toolchain. Observations below are from a real run behind a policy-enforcing
+proxy — pip/npm/cargo registries and `git clone` were permitted; the Foundry
+installer host and, critically, the **solc** distribution host were not.
+
+| Toolchain | Hosts it needs | Typically allowed? |
+|---|---|---|
+| nashpy, radcad | `pypi.org`, `files.pythonhosted.org` | ✅ yes |
+| snarkjs | `registry.npmjs.org` | ✅ yes |
+| circom (from source) | `github.com` (git clone) + `index.crates.io` (cargo deps) | ✅ `git clone` works through the proxy even when `curl github.com` is refused |
+| rustup toolchain (≥ 1.95, needed by recent Foundry) | `static.rust-lang.org` | ✅ usually |
+| **foundry** (`forge`/`anvil`/`cast`) | `foundry.paradigm.xyz` (foundryup) **or** `github.com` (source build), **plus `binaries.soliditylang.org`** for solc — required at **both build time** (`svm-rs-builds`) **and run time** (`forge` compiles the harness) | ⚠️ **often blocked** — `binaries.soliditylang.org` is the usual hard stop, so `forge` cannot build *or* run without it |
+| echidna | `github.com` releases (binary), or GHC/stack to build | ⚠️ often blocked |
+
+**Verified live in a proxy-restricted run:** `circom` (built from source via
+`git clone` + `cargo`) and `snarkjs` — so the Phase-1 zk-provenance path
+un-degrades. `nashpy`/`radcad` install from PyPI. `foundry` did **not** — the
+build reached solc's `binaries.soliditylang.org` and was refused by policy, so
+posture-B fork-validation stays `"unknown"` there. That is an egress-policy
+decision, not a code limitation: allow `binaries.soliditylang.org` (and either
+`foundry.paradigm.xyz` or `github.com`) and it works.
+
+> Rust note: recent Foundry has an MSRV of **rustc ≥ 1.95**. `rustup update
+> stable` (needs `static.rust-lang.org`) or pin an older Foundry tag if the
+> environment's Rust is older.
