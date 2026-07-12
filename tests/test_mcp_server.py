@@ -96,7 +96,7 @@ def test_all_tools_registered() -> None:
         "restaking_scan", "intent_scan", "modular_account_scan",
         "tba_scan", "account_sig_scan", "xerc20_scan", "aa_ext_scan",
         "erc3009_scan", "erc2771_scan", "permit_scan", "token_standard_scan",
-        "checkpoint_scan", "transient_scan", "vyper_scan",
+        "checkpoint_scan", "transient_scan", "code_hygiene_scan", "vyper_scan",
         "scan_all",
         "detector_benchmark",
         "token_scan", "signature_scan",

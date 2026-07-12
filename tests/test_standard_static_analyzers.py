@@ -1007,6 +1007,34 @@ class TestRunStandardStaticAnalyzers:
         assert result.runs[1].tool == "slitherin"
         assert len(result.runs[0].findings) == 1
 
+    def test_code_hygiene_normalized_run_appended(self, tmp_path: Path):
+        # #1592: a wrapped hygiene lint (slither dead-code) is normalized into a
+        # LOW-severity `code-hygiene` run appended after the raw tool runs.
+        slither_out = json.dumps({
+            "results": {"detectors": [
+                {"check": "dead-code", "impact": "Informational",
+                 "confidence": "High", "description": "unreachable",
+                 "elements": [{"source_mapping": {
+                     "filename_relative": "src/A.sol", "lines": [5]}}]}
+            ]}
+        })
+
+        def fake_which(name):
+            return name == "slither"
+
+        with patch("audit_core.phases.p3_automated_triage.standard_static_analyzers.which",
+                    side_effect=fake_which), \
+             patch("audit_core.phases.p3_automated_triage.standard_static_analyzers.run") as m:
+            m.return_value = _FakeResult(stdout=slither_out)
+            result = run_standard_static_analyzers(
+                tmp_path, {}, {}, {}, {}, output_dir=tmp_path,
+            )
+
+        hygiene = [r for r in result.runs if r.tool == "code-hygiene"]
+        assert len(hygiene) == 1
+        assert [f.detector for f in hygiene[0].findings] == ["code-hygiene-dead-code"]
+        assert all(f.severity == "low" for f in hygiene[0].findings)
+
     def test_all_tools_available(self, tmp_path: Path):
         _write(tmp_path / "src" / "V.sol", "contract V {}")
 
