@@ -55,6 +55,22 @@ def _emit(path: Path, data: dict, *, markdown: bool = False) -> None:
             path.with_suffix(".md").write_text(md + "\n")
 
 
+def _read_json_or_none(path: Path) -> dict | None:
+    """Load an existing JSON artifact, or ``None`` when absent/unreadable.
+
+    The Phase-3.1 scan folders pass the result straight to
+    ``fold_into_static_analysis`` as the ``existing`` baseline, where ``None``
+    means "no prior static-analysis.json to merge into". A missing file or
+    malformed JSON degrades to ``None`` rather than raising.
+    """
+    if path.is_file():
+        try:
+            return json.loads(path.read_text())
+        except (json.JSONDecodeError, OSError):
+            return None
+    return None
+
+
 def _add_common_flags(parser: argparse.ArgumentParser) -> None:
     """Add standardised flags shared across Phase 2 threat-modelling commands."""
     parser.add_argument(
@@ -2864,12 +2880,7 @@ def _cmd_rounding_scan(args: argparse.Namespace) -> None:
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
     sa_path = output_dir / "p3_automated_triage" / "static-analysis.json"
-    existing: dict | None = None
-    if sa_path.is_file():
-        try:
-            existing = json.loads(sa_path.read_text())
-        except (json.JSONDecodeError, OSError):
-            existing = None
+    existing = _read_json_or_none(sa_path)
 
     data = fold_into_static_analysis(existing, scan_repo(repo))
     _emit(sa_path, data, markdown=getattr(args, "markdown", False))
@@ -2885,12 +2896,7 @@ def _fold_scan_into_static_analysis(args: argparse.Namespace, findings, tool: st
         / DEFAULT_OUTPUT_DIR
     )
     sa_path = output_dir / "p3_automated_triage" / "static-analysis.json"
-    existing: dict | None = None
-    if sa_path.is_file():
-        try:
-            existing = json.loads(sa_path.read_text())
-        except (json.JSONDecodeError, OSError):
-            existing = None
+    existing = _read_json_or_none(sa_path)
     _emit(sa_path, fold_into_static_analysis(existing, findings, tool))
 
 
@@ -2942,12 +2948,7 @@ def _cmd_scan_all(args: argparse.Namespace) -> None:
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
     sa_path = output_dir / "p3_automated_triage" / "static-analysis.json"
-    existing: dict | None = None
-    if sa_path.is_file():
-        try:
-            existing = json.loads(sa_path.read_text())
-        except (json.JSONDecodeError, OSError):
-            existing = None
+    existing = _read_json_or_none(sa_path)
     _emit(sa_path, fold_into_static_analysis(existing, scan_repo(repo)))
 
 
@@ -3014,12 +3015,7 @@ def _cmd_reentrancy(args: argparse.Namespace) -> None:
         facts = None
 
     sa_path = output_dir / "p3_automated_triage" / "static-analysis.json"
-    existing: dict | None = None
-    if sa_path.is_file():
-        try:
-            existing = json.loads(sa_path.read_text())
-        except (json.JSONDecodeError, OSError):
-            existing = None
+    existing = _read_json_or_none(sa_path)
 
     data = fold_into_static_analysis(existing, scan_repo(repo, facts))
     _emit(sa_path, data, markdown=getattr(args, "markdown", False))
