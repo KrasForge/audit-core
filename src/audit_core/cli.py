@@ -3235,6 +3235,18 @@ def _cmd_transient_scan(args: argparse.Namespace) -> None:
     _fold_scan_into_static_analysis(args, scan_repo(repo), "transient-scan")
 
 
+def _cmd_attested_settlement_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.attested_settlement_scan import (
+        scan_repo,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    _fold_scan_into_static_analysis(
+        args, scan_repo(repo), "attested-settlement-scan")
+
+
 def _cmd_code_hygiene_scan(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.code_hygiene_scan import scan_repo
 
@@ -7238,6 +7250,21 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_tr.set_defaults(func=_cmd_transient_scan)
+
+    # ── 3.1.49 attested-settlement-scan ──────────────────────────────
+    p_as = sub.add_parser(
+        "attested-settlement-scan",
+        help="Phase 3.1.49 — off-chain-attested reward settlement / Merkle "
+             "distributor (root swappable with no timelock, claim payout not "
+             "bound to the earner, index-only nullifier replayable across root "
+             "updates, deadline-less unclaimed sweep) → static-analysis.json",
+    )
+    p_as.add_argument("repo", type=Path, help="Path to the target repository")
+    p_as.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_as.set_defaults(func=_cmd_attested_settlement_scan)
 
     # ── 3.1.46b code-hygiene-scan ────────────────────────────────────
     p_ch = sub.add_parser(
