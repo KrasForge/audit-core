@@ -52,7 +52,7 @@ class TestRunDynamic:
         assert res["ran"] is False and res["findings"] == []
 
     def test_graceful_without_binary(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(dyn, "which", lambda name: False)
+        monkeypatch.setattr("audit_core.runner.which", lambda name: False)
         res = dyn.run_dynamic(tmp_path, tool="trident")
         assert res["ran"] is False
         assert "not found" in res["skippedReason"]
@@ -63,7 +63,7 @@ class TestRunDynamic:
             stdout = TRIDENT_OUTPUT
             stderr = ""
 
-        monkeypatch.setattr(dyn, "which", lambda name: True)
+        monkeypatch.setattr("audit_core.runner.which", lambda name: True)
         monkeypatch.setattr(dyn, "run", lambda *a, **k: _Proc())
         res = dyn.run_dynamic(tmp_path, tool="trident")
         assert res["ran"] is True

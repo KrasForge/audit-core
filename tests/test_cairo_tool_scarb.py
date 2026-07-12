@@ -26,7 +26,7 @@ class TestBuild:
         assert "skip" in res["skippedReason"].lower()
 
     def test_missing_binary_graceful(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(build, "which", lambda name: False)
+        monkeypatch.setattr("audit_core.runner.which", lambda name: False)
         res = build.run_build(tmp_path)
         assert res["ran"] is False
         assert "not found" in res["skippedReason"]
@@ -35,7 +35,7 @@ class TestBuild:
         tgt = tmp_path / "target" / "dev"
         tgt.mkdir(parents=True)
         (tgt / "vault.contract_class.json").write_text("{}")
-        monkeypatch.setattr(build, "which", lambda name: False)
+        monkeypatch.setattr("audit_core.runner.which", lambda name: False)
         res = build.run_build(tmp_path)
         assert res["sierra"] == ["target/dev/vault.contract_class.json"]
 

@@ -46,7 +46,7 @@ class TestSec3:
         assert res["findings"] == []
 
     def test_graceful_without_binary(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(_external, "which", lambda name: False)
+        monkeypatch.setattr("audit_core.runner.which", lambda name: False)
         res = sec3.run_sec3(tmp_path)
         assert res["ran"] is False
         assert "not found" in res["skippedReason"]
@@ -57,7 +57,7 @@ class TestSec3:
             stdout = '{"issues": [{"title": "Owner check missing", "severity": "high"}]}'
             stderr = ""
 
-        monkeypatch.setattr(_external, "which", lambda name: True)
+        monkeypatch.setattr("audit_core.runner.which", lambda name: True)
         monkeypatch.setattr(_external, "run", lambda *a, **k: _Proc())
         res = sec3.run_sec3(tmp_path)
         assert res["ran"] is True

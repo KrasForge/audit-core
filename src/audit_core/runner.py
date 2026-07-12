@@ -64,6 +64,49 @@ def which(name: str) -> bool:
     )
 
 
+#: The standard ``skippedReason`` when a run is suppressed via ``--skip-tools``.
+SKIP_TOOLS_REASON = "skipped (--skip-tools)"
+
+
+def tool_skip_reason(
+    binary: str, *, skip_tools: bool = False, install_hint: str = ""
+) -> str:
+    """The ``skippedReason`` for a tool that cannot run, or ``""`` if it can.
+
+    Centralises the two standard reasons the ~40 ``run_*`` integrations each
+    reproduced by hand — ``--skip-tools`` and "not found on PATH" — so the
+    wording is uniform and lives in one place. *install_hint*, when given, is
+    appended in parentheses (e.g. ``"tact not found on PATH (npm install …)"``).
+    """
+    if skip_tools:
+        return SKIP_TOOLS_REASON
+    if not which(binary):
+        return f"{binary} not found on PATH" + (f" ({install_hint})" if install_hint else "")
+    return ""
+
+
+def tool_envelope(
+    tool: str, binary: str, *, skip_tools: bool = False, install_hint: str = ""
+) -> tuple[dict, bool]:
+    """Build the base ``{tool, ran, ok, skippedReason}`` result envelope.
+
+    Returns ``(envelope, should_run)`` where *should_run* is ``True`` only when
+    the tool is available and not skipped. Callers run the tool when
+    *should_run*, set ``ran``/``ok`` from the process result, and add any
+    tool-specific keys. This is the shared home for the copy-pasted skip guard
+    (#1655)::
+
+        env, should_run = tool_envelope("slither", "slither", skip_tools=skip_tools)
+        if should_run:
+            proc = run(cmd, cwd=repo, timeout=timeout)
+            env["ran"] = True
+            env["ok"] = proc.returncode == 0
+    """
+    reason = tool_skip_reason(binary, skip_tools=skip_tools, install_hint=install_hint)
+    env = {"tool": tool, "ran": False, "ok": False, "skippedReason": reason}
+    return env, not reason
+
+
 def log(phase: str, msg: str) -> None:
     """Emit a timestamped log line to stderr."""
     print(f"[{phase}] {msg}", file=sys.stderr)

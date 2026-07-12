@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from audit_core.runner import run, which
+from audit_core.runner import run, tool_envelope
 from audit_core.solana.findings import Finding
 from audit_core.solana.integrations._external import map_category
 from audit_core.solana.toolspec import ToolSpec, register_tool
@@ -102,12 +102,9 @@ def run_dynamic(program_dir: Path, *, tool: str = "anchor", skip_tools: bool = F
         "trident": ("trident", ["fuzz"], "trident fuzz"),
     }.get(tool, ("anchor", ["test"], "anchor test"))
 
-    result = {"tool": label, "ran": False, "ok": False, "skippedReason": "", "findings": []}
-    if skip_tools:
-        result["skippedReason"] = "skipped (--skip-tools)"
-        return result
-    if not which(binary):
-        result["skippedReason"] = f"{binary} not found on PATH"
+    result, should_run = tool_envelope(label, binary, skip_tools=skip_tools)
+    result["findings"] = []
+    if not should_run:
         return result
 
     proc = run([binary, *argv], cwd=program_dir, timeout=timeout)
