@@ -4279,6 +4279,60 @@ def _cmd_profitability_ledger(args: argparse.Namespace) -> None:
     _emit(out_path, result, markdown=getattr(args, "markdown", False))
 
 
+def _cmd_economic_paths(args: argparse.Namespace) -> None:
+    from audit_core.phases.p6_exploit_development.economic_paths import (
+        run_economic_paths,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p6_dir = output_dir / "p6_exploit_development"
+
+    value_flow = _load_json(
+        args.value_flow, output_dir / "p1_fingerprinting" / "value-flow.json",
+        None, "value-flow.json",
+    )
+    fingerprint = _load_json(
+        args.fingerprint, output_dir / "p1_fingerprinting" / "fingerprint.json",
+        None, "fingerprint.json",
+    )
+    config = _load_json(
+        args.economics, output_dir / "p0_scoping" / "scope.json",
+        None, "economics/scope config",
+    )
+    validated = _load_json(
+        args.validated_findings, p6_dir / "validated-findings.json",
+        None, "validated-findings.json",
+    )
+    findings = _findings_list(validated)
+
+    result = run_economic_paths(
+        value_flow or None,
+        fingerprint or None,
+        config or None,
+        findings or None,
+        output_dir=p6_dir,
+    )
+
+    out_path = p6_dir / "economic-attack-paths.json"
+    _emit(out_path, result, markdown=getattr(args, "markdown", False))
+
+
+def _findings_list(loaded: object) -> list:
+    """Normalise a loaded validated-findings artefact to a plain findings list.
+
+    Accepts the ``{"findings": [...]}`` container shape or a bare list.
+    """
+    if isinstance(loaded, dict):
+        found = loaded.get("findings")
+        return found if isinstance(found, list) else []
+    if isinstance(loaded, list):
+        return loaded
+    return []
+
+
 def _cmd_pack_bridge(args: argparse.Namespace) -> None:
     """Findings bridge — normalise a pack's findings.json into validated-findings.json."""
     from audit_core.pack_bridge import bridge_findings
@@ -4363,9 +4417,16 @@ def _cmd_severity_prep(args: argparse.Namespace) -> None:
     except Exception:  # corpus is optional — degrade gracefully
         corpus = []
 
+    # Phase-6.8 economic attack paths (optional): a finding a profitable path
+    # rests on is chain-corroborated for the 7B escalation.
+    economic_paths = _load_json(
+        None, p6_dir / "economic-attack-paths.json", None,
+        "economic-attack-paths.json",
+    )
+
     result = run_automated_severity_prep(
         repo, validated_findings, test_results, scope, threat_model,
-        output_dir=p7_dir, corpus=corpus,
+        output_dir=p7_dir, corpus=corpus, economic_paths=economic_paths or None,
     )
 
     sp_path = p7_dir / "severity-prep.json"
@@ -7996,6 +8057,35 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_pl.set_defaults(func=_cmd_profitability_ledger)
+
+    # ── 6.8 economic-paths ────────────────────────────────────────────────
+    p_ep = sub.add_parser(
+        "economic-paths",
+        aliases=["eap"],
+        help="Phase 6.8 — search profitable multi-step economic attack paths "
+             "(sized) → economic-attack-paths.json",
+    )
+    p_ep.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ep.add_argument("--value-flow", type=Path, default=None, dest="value_flow")
+    p_ep.add_argument("--fingerprint", type=Path, default=None)
+    p_ep.add_argument(
+        "--validated-findings", type=Path, default=None, dest="validated_findings",
+        help="validated-findings.json supplying finding classifications "
+             "(defaults to the p6 output)",
+    )
+    p_ep.add_argument(
+        "--economics", type=Path, default=None,
+        help="JSON file supplying an {\"economics\": {...}} params block "
+             "(pool depth, sink capacity, flash-loan fee; defaults to p0 scope.json)",
+    )
+    p_ep.add_argument(
+        "--markdown", action="store_true", help="Also write a Markdown sibling",
+    )
+    p_ep.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ep.set_defaults(func=_cmd_economic_paths)
 
     # ── pack-bridge (findings bridge) ────────────────────────────────
     p_pb = sub.add_parser(

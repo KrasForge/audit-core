@@ -3224,6 +3224,81 @@ class ProfitabilityLedger:
         return asdict(self)
 
 
+# ── Phase 6.8 — Economic attack-path search ──────────────────────────────
+
+
+@dataclass
+class EconomicAttackStep:
+    """One step of an economic attack path.
+
+    ``kind`` is the economic capability invoked (``flash-loan`` / ``price-move``
+    / ``mint`` / ``reenter`` / ``liquidate`` / ``extract``); ``action`` is a
+    human-readable description; ``source`` records where the capability came
+    from (a finding id, an upstream artefact, or ``default``); ``sizedParamUsd``
+    carries the optimiser-chosen size for the step when it has one (e.g. the
+    flash-loan principal).
+    """
+
+    kind: str = ""
+    action: str = ""
+    source: str = ""
+    sizedParamUsd: float | None = None
+
+
+@dataclass
+class EconomicAttackPath:
+    """One ranked multi-step economic attack path with its profit ledger.
+
+    ``netProfitUsd`` is ``grossProfitUsd`` minus every entry of ``costs``
+    (flash-loan fee, gas, self-inflicted slippage, corruption). ``optimalSizeUsd``
+    is the manipulation size that maximises net profit (from the sizing search);
+    ``profitable`` is ``netProfitUsd > 0``. ``severity`` escalates with the sink
+    impact (Critical for theft/drain/insolvency). ``confidence`` is a coarse
+    ``low | medium | high`` reflecting how grounded the sizing inputs are, and
+    ``poc`` is a fail-by-default PoC scaffold for the path.
+    """
+
+    id: str = ""
+    pattern: str = ""
+    steps: list[EconomicAttackStep] = field(default_factory=list)
+    grossProfitUsd: float = 0.0
+    costs: dict = field(default_factory=dict)
+    netProfitUsd: float = 0.0
+    optimalSizeUsd: float = 0.0
+    profitable: bool = False
+    severity: str = "info"
+    confidence: str = "low"
+    crossRefs: list[str] = field(default_factory=list)
+    limitations: list[str] = field(default_factory=list)
+    poc: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class EconomicAttackPaths:
+    """Container artefact ranking every profitable economic attack path found.
+
+    ``patternsConsidered`` lists the attack templates the search evaluated (so an
+    empty ``paths`` reads as "considered but not profitable / not applicable",
+    not "not looked at"); ``coverageLimitations`` records why the search
+    degraded (e.g. no flash-loan surface, offline default sizing params).
+    ``maxSeverity`` is the highest per-path severity, for the p7 severity pass.
+    """
+
+    paths: list[EconomicAttackPath] = field(default_factory=list)
+    profitableCount: int = 0
+    maxSeverity: str = "info"
+    unit: str = "USD"
+    patternsConsidered: list[str] = field(default_factory=list)
+    coverageLimitations: list[str] = field(default_factory=list)
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
 # ── Phase 7A — Automated Severity Prep ───────────────────────────────────
 
 

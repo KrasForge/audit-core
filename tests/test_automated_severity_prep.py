@@ -11,6 +11,7 @@ from audit_core.models import (
     SeverityPrepFinding,
 )
 from audit_core.phases.p7_severity_triage.automated_severity_prep import (
+    _corroborate_economic_paths,
     _detect_chainable,
     _infer_access_level,
     _infer_scope,
@@ -412,6 +413,26 @@ class TestDetectChainable:
         _detect_chainable([spf1, spf2], findings)
         assert spf1.triagePreFill.chainable is True
         assert spf2.triagePreFill.chainable is True
+
+    def test_economic_path_corroborates_chainable(self):
+        # A finding a *profitable* economic path (6.8) rests on is marked
+        # chainable so the p7B escalation treats it as chain-corroborated.
+        spf1 = SeverityPrepFinding(findingId="F-1")
+        spf2 = SeverityPrepFinding(findingId="F-2")
+        economic_paths = {"paths": [
+            {"profitable": True, "crossRefs": ["F-1"]},
+            {"profitable": False, "crossRefs": ["F-2"]},
+        ]}
+        _corroborate_economic_paths([spf1, spf2], economic_paths)
+        assert spf1.triagePreFill.chainable is True
+        # F-2 is only referenced by a non-profitable path → not corroborated.
+        assert spf2.triagePreFill.chainable is False
+
+    def test_economic_path_corroboration_is_additive_only(self):
+        # No profitable path referencing this finding → chainable untouched.
+        spf1 = SeverityPrepFinding(findingId="F-1")
+        _corroborate_economic_paths([spf1], {"paths": []})
+        assert spf1.triagePreFill.chainable is False
 
     def test_single_finding_not_chainable(self):
         spf1 = SeverityPrepFinding(findingId="F-1")

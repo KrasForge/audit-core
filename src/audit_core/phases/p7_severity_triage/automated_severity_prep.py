@@ -320,6 +320,27 @@ def _detect_chainable(
                 break
 
 
+def _corroborate_economic_paths(
+    prep_findings: list[SeverityPrepFinding],
+    economic_paths: dict,
+) -> None:
+    """Mark findings referenced by a *profitable* economic attack path (Phase
+    6.8) as chainable, so the p7B escalation policy already tuned for chains
+    treats them as chain-corroborated. Purely additive — it only ever *sets*
+    ``chainable`` True, never clears an existing escalation signal. (#1176)
+    """
+    referenced: set[str] = set()
+    for path in economic_paths.get("paths") or []:
+        if isinstance(path, dict) and path.get("profitable"):
+            for ref in path.get("crossRefs") or []:
+                referenced.add(str(ref))
+    if not referenced:
+        return
+    for spf in prep_findings:
+        if spf.findingId in referenced:
+            spf.triagePreFill.chainable = True
+
+
 # ── 7A.3  Confidence Auto-Score ─────────────────────────────────────────
 
 # A loss magnitude — a currency/percentage/unit-qualified number — not any bare
@@ -926,9 +947,15 @@ def run_automated_severity_prep(
     output_dir: Path | None = None,
     corpus: list[dict] | None = None,
     prior_findings: list[dict] | None = None,
+    economic_paths: dict | None = None,
     engagement: str = "",
 ) -> SeverityPrep:
-    """Phase 7A orchestrator — run all automated severity prep modules."""
+    """Phase 7A orchestrator — run all automated severity prep modules.
+
+    When *economic_paths* (the Phase-6.8 ``economic-attack-paths.json``) is
+    supplied, findings referenced by a profitable path are marked chainable so
+    the p7B escalation treats them as chain-corroborated.
+    """
     _log("starting automated severity prep")
 
     corpus = corpus or []
@@ -952,6 +979,11 @@ def run_automated_severity_prep(
     # 7A.1
     _log("── 7A.1 Impact Categorisation ──")
     prep_findings = categorise_impact(findings)
+
+    # 7A.1b — corroborate `chainable` against Phase-6.8 economic attack paths:
+    # a finding a profitable path rests on is chain-corroborated. (#1176)
+    if economic_paths:
+        _corroborate_economic_paths(prep_findings, economic_paths)
 
     # 7A.2 — corroborate `realistic` against p5 reproductions (test-results.json);
     # `violatesAssumptions` against the p2 threat model (trust boundaries /
