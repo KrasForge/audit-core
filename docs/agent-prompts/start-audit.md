@@ -119,7 +119,6 @@ At any point, run list_artifacts to see all pipeline artifacts with their phase,
 - Flag blockers immediately — don't bury them in summaries
 - At human-in-the-loop phases (4B, 5C, 6C, 7C, 8C), present your analysis and wait for my input
 - If a phase reveals something that changes earlier assumptions, explain what changed and whether to revisit
-- Use llm=True on tools that support it (threat_tooling, spec_reconstruction, standard_static_analyzers, triage_workflow, exploit_prep, severity_calibration, report_prep) if LLM_BACKEND is configured
 - Never skip a phase without explaining why
 - Quantify everything — "3 critical findings" not "several issues"
 

@@ -350,7 +350,7 @@ def run_business_logic_review(
     else:
         notes = (
             "no invariants or spec-drift signals available; run "
-            "spec-reconstruction / doc-recon --llm upstream to populate this lane"
+            "spec-reconstruction / doc-recon upstream to populate this lane"
         )
 
     result = BusinessLogicReview(

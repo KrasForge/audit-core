@@ -48,7 +48,6 @@ from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
     _parse_soroban_functions,
     _parse_wake_text,
     _strip_comments,
-    generate_semgrep_rules_llm,
     run_aderyn,
     run_mythril,
     run_semgrep,
@@ -1194,7 +1193,6 @@ class TestToolNames:
         assert isinstance(TOOL_NAMES, tuple)
 
 
-LLM = "audit_core.llm"
 MOD = "audit_core.phases.p3_automated_triage.standard_static_analyzers"
 
 
@@ -1227,174 +1225,8 @@ class TestCollectSourcesSSA:
         assert result == ""
 
 
-# ── generate_semgrep_rules_llm ─────────────────────────────────────────────
 
 
-class TestGenerateSemgrepRulesLLM:
-    def test_not_available(self, tmp_path: Path):
-        with mock_patch(f"{LLM}.available", return_value=False):
-            result = generate_semgrep_rules_llm(tmp_path, {}, {}, {}, output_dir=tmp_path)
-        assert result is None
-
-    def test_no_sources(self, tmp_path: Path):
-        with mock_patch(f"{LLM}.available", return_value=True):
-            result = generate_semgrep_rules_llm(tmp_path, {}, {}, {}, output_dir=tmp_path)
-        assert result is None
-
-    def test_generates_rules(self, tmp_path: Path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "Vault.sol").write_text("contract Vault { function withdraw() external {} }")
-        llm_response = {
-            "rules": [
-                {
-                    "id": "unchecked-withdraw",
-                    "pattern": "$X.withdraw()",
-                    "message": "Unchecked withdrawal",
-                    "severity": "ERROR",
-                    "metadata": {"category": "security", "confidence": "HIGH"},
-                },
-                {
-                    "id": "missing-auth",
-                    "pattern": "function $F() external { ... }",
-                    "message": "Missing access control",
-                    "severity": "WARNING",
-                },
-            ],
-        }
-        with mock_patch(f"{LLM}.available", return_value=True), \
-             mock_patch(f"{LLM}.complete_json", return_value=llm_response):
-            result = generate_semgrep_rules_llm(
-                tmp_path, {"hypotheses": [{"id": "h1"}]}, {"type": "DeFi"}, {},
-                output_dir=tmp_path,
-            )
-        assert result is not None
-        assert result.name == "custom-rules.json"
-        data = json.loads(result.read_text())
-        assert len(data["rules"]) == 2
-        assert data["rules"][0]["id"] == "unchecked-withdraw"
-        assert data["rules"][0]["languages"] == ["solidity"]
-
-    def test_no_output_dir(self, tmp_path: Path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "A.sol").write_text("contract A {}")
-        llm_resp = {"rules": [{"id": "r1", "pattern": "$X", "message": "m", "severity": "WARNING"}]}
-        with mock_patch(f"{LLM}.available", return_value=True), \
-             mock_patch(f"{LLM}.complete_json", return_value=llm_resp):
-            result = generate_semgrep_rules_llm(tmp_path, {}, {}, {}, output_dir=None)
-        assert result is None
-
-    def test_llm_failure_returns_none(self, tmp_path: Path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "A.sol").write_text("contract A {}")
-        with mock_patch(f"{LLM}.available", return_value=True), \
-             mock_patch(f"{LLM}.complete_json", side_effect=RuntimeError("fail")):
-            result = generate_semgrep_rules_llm(tmp_path, {}, {}, {}, output_dir=tmp_path)
-        assert result is None
-
-    def test_empty_rules_returns_none(self, tmp_path: Path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "A.sol").write_text("contract A {}")
-        with mock_patch(f"{LLM}.available", return_value=True), \
-             mock_patch(f"{LLM}.complete_json", return_value={"rules": []}):
-            result = generate_semgrep_rules_llm(tmp_path, {}, {}, {}, output_dir=tmp_path)
-        assert result is None
-
-    def test_skips_rules_without_id(self, tmp_path: Path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "A.sol").write_text("contract A {}")
-        llm_resp = {"rules": [
-            {"id": "", "pattern": "$X", "message": "m", "severity": "WARNING"},
-            {"id": "valid", "pattern": "$Y", "message": "m2", "severity": "INFO"},
-        ]}
-        with mock_patch(f"{LLM}.available", return_value=True), \
-             mock_patch(f"{LLM}.complete_json", return_value=llm_resp):
-            result = generate_semgrep_rules_llm(tmp_path, {}, {}, {}, output_dir=tmp_path)
-        assert result is not None
-        data = json.loads(result.read_text())
-        assert len(data["rules"]) == 1
-        assert data["rules"][0]["id"] == "valid"
-
-    def test_skips_rules_without_pattern(self, tmp_path: Path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "A.sol").write_text("contract A {}")
-        llm_resp = {"rules": [
-            {"id": "r1", "message": "no pattern", "severity": "WARNING"},
-        ]}
-        with mock_patch(f"{LLM}.available", return_value=True), \
-             mock_patch(f"{LLM}.complete_json", return_value=llm_resp):
-            result = generate_semgrep_rules_llm(tmp_path, {}, {}, {}, output_dir=tmp_path)
-        assert result is None
-
-    def test_saves_raw_artifact(self, tmp_path: Path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "A.sol").write_text("contract A {}")
-        llm_resp = {"rules": [{"id": "r1", "pattern": "$X", "message": "m", "severity": "WARNING"}]}
-        with mock_patch(f"{LLM}.available", return_value=True), \
-             mock_patch(f"{LLM}.complete_json", return_value=llm_resp):
-            generate_semgrep_rules_llm(tmp_path, {}, {}, {}, output_dir=tmp_path)
-        raws = list(tmp_path.glob("raw/llm-semgrep-rules*"))
-        assert len(raws) >= 1
-
-    def test_pattern_either_supported(self, tmp_path: Path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "A.sol").write_text("contract A {}")
-        llm_resp = {"rules": [{
-            "id": "r1",
-            "pattern-either": ["$A.call{...}(...)", "$A.delegatecall(...)"],
-            "message": "external call",
-            "severity": "WARNING",
-        }]}
-        with mock_patch(f"{LLM}.available", return_value=True), \
-             mock_patch(f"{LLM}.complete_json", return_value=llm_resp):
-            result = generate_semgrep_rules_llm(tmp_path, {}, {}, {}, output_dir=tmp_path)
-        data = json.loads(result.read_text())
-        assert "pattern-either" in data["rules"][0]
-
-    def test_patterns_list_supported(self, tmp_path: Path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "A.sol").write_text("contract A {}")
-        llm_resp = {"rules": [{
-            "id": "r1",
-            "patterns": [{"pattern": "$X"}, {"pattern-not": "$Y"}],
-            "message": "combo",
-            "severity": "ERROR",
-        }]}
-        with mock_patch(f"{LLM}.available", return_value=True), \
-             mock_patch(f"{LLM}.complete_json", return_value=llm_resp):
-            result = generate_semgrep_rules_llm(tmp_path, {}, {}, {}, output_dir=tmp_path)
-        data = json.loads(result.read_text())
-        assert "patterns" in data["rules"][0]
-
-    def test_threat_model_context_used(self, tmp_path: Path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "A.sol").write_text("contract A {}")
-        calls = []
-        def fake_json(system, user, **kw):
-            calls.append(user)
-            return {"rules": [{"id": "r1", "pattern": "$X", "message": "m", "severity": "WARNING"}]}
-        with mock_patch(f"{LLM}.available", return_value=True), \
-             mock_patch(f"{LLM}.complete_json", side_effect=fake_json):
-            generate_semgrep_rules_llm(
-                tmp_path,
-                {"hypotheses": [{"id": "h1", "title": "reentrancy"}], "topBugClasses": ["reentrancy"]},
-                {"type": "DeFi", "standards": ["ERC-20"]},
-                {"entryPoints": [{"name": "deposit"}]},
-                output_dir=tmp_path,
-            )
-        assert len(calls) == 1
-        assert "reentrancy" in calls[0]
-        assert "DeFi" in calls[0]
-        assert "deposit" in calls[0]
 
 
 # ── run_semgrep_custom ─────────────────────────────────────────────────────
@@ -1438,52 +1270,8 @@ class TestRunSemgrepCustom:
         assert len(raws) >= 1
 
 
-# ── orchestrator LLM integration ──────────────────────────────────────────
 
 
-class TestRunSSAWithLLM:
-    def test_llm_flag_generates_rules(self, tmp_path: Path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "A.sol").write_text("contract A {}")
-        rules_path = tmp_path / ".semgrep" / "custom-rules.json"
-        with mock_patch(f"{MOD}.generate_semgrep_rules_llm", return_value=rules_path) as gen, \
-             mock_patch(f"{MOD}.which", return_value=None):
-            run_standard_static_analyzers(
-                tmp_path, {}, {}, {}, {},
-                output_dir=tmp_path, skip_tools=False, llm=True,
-            )
-        gen.assert_called_once()
-
-    def test_llm_false_skips_generation(self, tmp_path: Path):
-        with mock_patch(f"{MOD}.generate_semgrep_rules_llm") as gen, \
-             mock_patch(f"{MOD}.which", return_value=None):
-            run_standard_static_analyzers(
-                tmp_path, {}, {}, {}, {},
-                output_dir=tmp_path, skip_tools=False, llm=False,
-            )
-        gen.assert_not_called()
-
-    def test_custom_rules_added_to_rule_sets(self, tmp_path: Path):
-        rules_path = tmp_path / ".semgrep" / "custom-rules.json"
-        rules_path.parent.mkdir(parents=True)
-        rules_path.write_text('{"rules": []}')
-
-        def fake_which(name):
-            return "/usr/bin/semgrep" if name == "semgrep" else None
-
-        fake_run_result = type("R", (), {
-            "stdout": '{"results": []}', "stderr": "", "returncode": 0,
-        })()
-
-        with mock_patch(f"{MOD}.generate_semgrep_rules_llm", return_value=rules_path), \
-             mock_patch(f"{MOD}.which", side_effect=fake_which), \
-             mock_patch(f"{MOD}.run", return_value=fake_run_result):
-            result = run_standard_static_analyzers(
-                tmp_path, {}, {}, {}, {},
-                output_dir=tmp_path, skip_tools=False, llm=True,
-            )
-        assert "llm-custom" in result.customRuleSets
 
 
 class TestRunMythrilMaxTargets:
@@ -2897,105 +2685,7 @@ class TestOrchestratorSorobanDispatch:
         assert "storage-write-no-auth" in patterns
 
 
-# ── LLM semgrep rules Soroban dispatch ────────────────────────────────────
 
 LLM_MOD = MOD
 
 
-class TestGenerateSemgrepRulesLLMSoroban:
-    @patch("audit_core.llm.available", return_value=True)
-    def test_no_rs_sources(self, mock_avail, tmp_path: Path):
-        result = generate_semgrep_rules_llm(
-            tmp_path, {}, {}, {},
-            output_dir=tmp_path, framework="soroban",
-        )
-        assert result is None
-
-    @patch("audit_core.llm.complete_json", return_value={
-        "rules": [
-            {
-                "id": "soroban-missing-auth",
-                "pattern": "pub fn $FUNC(env: Env, ...) { ... }",
-                "message": "Missing require_auth",
-                "severity": "ERROR",
-            }
-        ]
-    })
-    @patch("audit_core.llm.available", return_value=True)
-    def test_generates_rust_rules(self, mock_avail, mock_complete, tmp_path: Path):
-        _write(tmp_path / "src" / "lib.rs", "pub fn transfer(env: Env) {}")
-        result = generate_semgrep_rules_llm(
-            tmp_path, {}, {"framework": "soroban"}, {},
-            output_dir=tmp_path, framework="soroban",
-        )
-        assert result is not None
-        rules_data = json.loads(result.read_text())
-        assert rules_data["rules"][0]["languages"] == ["rust"]
-
-    @patch("audit_core.llm.complete_json", return_value={
-        "rules": [
-            {
-                "id": "sol-rule",
-                "pattern": "$X.call{value: $V}($D)",
-                "message": "Unchecked call",
-                "severity": "ERROR",
-            }
-        ]
-    })
-    @patch("audit_core.llm.available", return_value=True)
-    def test_solidity_default_language(self, mock_avail, mock_complete, tmp_path: Path):
-        _write(tmp_path / "src" / "Vault.sol", "contract Vault {}")
-        result = generate_semgrep_rules_llm(
-            tmp_path, {}, {}, {},
-            output_dir=tmp_path, framework="",
-        )
-        assert result is not None
-        rules_data = json.loads(result.read_text())
-        assert rules_data["rules"][0]["languages"] == ["solidity"]
-
-    @patch("audit_core.llm.complete_json", return_value={
-        "rules": [
-            {
-                "id": "soroban-rule",
-                "pattern": "env.storage()...",
-                "message": "Storage issue",
-                "severity": "WARNING",
-            }
-        ]
-    })
-    @patch("audit_core.llm.available", return_value=True)
-    def test_uses_soroban_system_prompt(self, mock_avail, mock_complete, tmp_path: Path):
-        _write(tmp_path / "src" / "lib.rs", "pub fn transfer(env: Env) {}")
-        generate_semgrep_rules_llm(
-            tmp_path, {}, {}, {},
-            output_dir=tmp_path, framework="soroban",
-        )
-        call_args = mock_complete.call_args
-        system = call_args[0][0]
-        assert "Soroban" in system
-        assert "Rust" in system
-
-    @patch(f"{LLM_MOD}.which", return_value=None)
-    @patch(f"{LLM_MOD}.generate_semgrep_rules_llm")
-    def test_orchestrator_passes_framework(self, mock_gen, mock_which, tmp_path: Path):
-        mock_gen.return_value = None
-        fp = {"framework": "soroban"}
-        run_standard_static_analyzers(
-            tmp_path, {}, fp, {}, {},
-            output_dir=tmp_path, skip_tools=False, llm=True,
-        )
-        mock_gen.assert_called_once()
-        call_kwargs = mock_gen.call_args[1]
-        assert call_kwargs.get("framework") == "soroban"
-
-    @patch(f"{LLM_MOD}.which", return_value=None)
-    @patch(f"{LLM_MOD}.generate_semgrep_rules_llm")
-    def test_orchestrator_passes_empty_framework(self, mock_gen, mock_which, tmp_path: Path):
-        mock_gen.return_value = None
-        run_standard_static_analyzers(
-            tmp_path, {}, {}, {}, {},
-            output_dir=tmp_path, skip_tools=False, llm=True,
-        )
-        mock_gen.assert_called_once()
-        call_kwargs = mock_gen.call_args[1]
-        assert call_kwargs.get("framework") == ""

@@ -38,21 +38,18 @@ estProfit, plausibility, score, reviewRef, rationale, confidence, source}`.
   identity; principal-agent needs a privileged agent plus principals. A protocol
   with a single trusted actor correctly surfaces nothing for collusion and sybil.
 
-## `--llm` gating
+## Deterministic-only
 
-The LLM enrichment step (2.1.4 style) is gated behind the `--llm` flag. With no
-LLM configured the pass degrades to a **deterministic taxonomy-driven checklist
+The pass is purely deterministic. It emits a **taxonomy-driven hypothesis
 skeleton** — one hypothesis stub per applicable lens/actor, never empty — so the
-full suite runs green with no API. With `--llm`, the deterministic skeleton is
-handed to the model, which adds concrete, protocol-specific hypotheses (tagged
-`source="llm"`) that are merged and re-ranked; on any failure the skeleton
-stands alone.
+full suite runs green with no LLM API. The framework never calls an LLM for this
+step.
 
 ## Wiring
 
-- CLI: `audit-core adversary-hypotheses <repo> [--top-k N] [--llm]`
+- CLI: `audit-core adversary-hypotheses <repo> [--top-k N]`
   (alias `adv-hyp`), in the Phase-2 extended-analysis sweep of `run`.
-- MCP: `adversary_hypotheses(repo, output_dir, top_k, llm)`.
+- MCP: `adversary_hypotheses(repo, output_dir, top_k)`.
 - Model: `AdversaryHypotheses` / `AdversaryHypothesis` (`models.py`) with a
   golden template under `json/p2_threat_modeling/adversary-hypotheses.json` and
   a Markdown renderer.

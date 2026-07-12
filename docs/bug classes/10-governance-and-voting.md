@@ -21,6 +21,6 @@ Canonical bug class IDs: `governance-attack`
 - **10.4**: Check if privileged functions bypass the timelock queue; detect `executeTransaction` without delay check
 - **10.5**: Check if vote counting deduplicates delegated votes; detect cross-chain vote aggregation without dedup
 
-These are strong candidates for LLM-assisted threat hypothesis generation (Phase 2.1.4 `--llm`).
+These are strong candidates for the deterministic threat-hypothesis generation pass (Phase-2.1.7 `adversary-hypotheses`).
 
 **10.6–10.8 — Checkpoint / ve accounting:** The `ERC20Votes` / `ERC20Snapshot` / vote-escrow checkpoint machinery (Curve/Compound-style `checkpoints[]`, `getPastVotes`, `balanceOfAt`, slope/bias) is a recurring source of findings and has no dedicated detector — reviewed in `4.2 accounting` and `4.15 business-logic`. Confirm the binary search returns the checkpoint *at or before* the queried block with the intended boundary, that every mint/burn/transfer moves the delegatee's checkpoint, and that escrow power decays on the intended schedule. The Phase-5 vote-checkpoint invariant template (`gen-invariants`) asserts `getPastVotes(a, b) <= getPastTotalSupply(b)` and monotonic checkpoint blocks under the fuzzer.

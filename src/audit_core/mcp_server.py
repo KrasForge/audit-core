@@ -525,7 +525,6 @@ async def doc_recon(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
-    llm: bool = False,
     ctx: Context | None = None,
 ) -> dict:
     """Phase 1.6 — Previous audits, related exploits, spec-drift, git history."""
@@ -535,7 +534,7 @@ async def doc_recon(
     p1 = o / "p1_fingerprinting"
     scope = _upstream(o, "p0_scoping", "scope.json")
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
-    result = run_doc_recon(r, scope, fp, output_dir=p1, skip_tools=skip_tools, llm=llm)
+    result = run_doc_recon(r, scope, fp, output_dir=p1, skip_tools=skip_tools)
     return await _write_and_return(p1 / "recon.json", result.to_dict(), ctx)
 
 
@@ -1056,12 +1055,10 @@ async def threat_tooling(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
-    llm: bool = False,
     ctx: Context | None = None,
 ) -> dict:
     """Phase 2.1.4 — Threat tooling: risk clusters, hypotheses, attack trees.
 
-    Set llm=True to generate threat hypotheses via LLM (requires LLM_BACKEND env).
     """
     from audit_core.phases.p2_threat_modeling.threat_tooling import (
         run_threat_tooling,
@@ -1072,7 +1069,7 @@ async def threat_tooling(
     scope = _upstream(o, "p0_scoping", "scope.json")
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
-    result = run_threat_tooling(r, scope, tm, output_dir=p2, skip_tools=skip_tools, fingerprint=fp, llm=llm)
+    result = run_threat_tooling(r, scope, tm, output_dir=p2, skip_tools=skip_tools, fingerprint=fp)
     out = tm.copy()
     out.update(result.to_dict())
     return await _write_and_return(p2 / "threat-model.json", out, ctx)
@@ -1083,12 +1080,10 @@ async def spec_reconstruction(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
-    llm: bool = False,
     ctx: Context | None = None,
 ) -> dict:
     """Phase 2.3 — Spec reconstruction: invariants, flow specs from code + docs.
 
-    Set llm=True to extract invariants via LLM (requires LLM_BACKEND env).
     """
     from audit_core.phases.p2_threat_modeling.spec_reconstruction import (
         run_spec_reconstruction,
@@ -1102,7 +1097,7 @@ async def spec_reconstruction(
     atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
     tm_result, inv_result = run_spec_reconstruction(
-        r, fp, vf, actors, atk, tm, output_dir=p2, skip_tools=skip_tools, llm=llm,
+        r, fp, vf, actors, atk, tm, output_dir=p2, skip_tools=skip_tools,
     )
     # Write threat-model.json
     out = tm.copy()
@@ -1117,7 +1112,6 @@ async def adversary_hypotheses(
     repo: str,
     output_dir: str | None = None,
     top_k: int = 12,
-    llm: bool = False,
     ctx: Context | None = None,
 ) -> dict:
     """Phase 2.1.7 — Adversary-hypothesis elicitation (class 22.3 / 22.6 / 22.8).
@@ -1129,9 +1123,8 @@ async def adversary_hypotheses(
     and emit the top-k as structured hypotheses that route into manual review
     (and, where quantifiable, hand off to the profitability ledger / incentive
     simulation). Auction / mechanism gaming (22.9) is owned by the equilibrium
-    solver and is not covered here. Set llm=True to enrich via LLM (requires
-    LLM_BACKEND env); without it the pass degrades to a deterministic taxonomy
-    skeleton. Writes p2_threat_modeling/adversary-hypotheses.json.
+    solver and is not covered here. Emits a deterministic taxonomy skeleton.
+    Writes p2_threat_modeling/adversary-hypotheses.json.
     """
     from audit_core.phases.p2_threat_modeling.adversary_hypotheses import (
         run_adversary_hypotheses,
@@ -1146,7 +1139,6 @@ async def adversary_hypotheses(
         value_flow=_upstream(o, "p1_fingerprinting", "value-flow.json") or None,
         threat_model=_upstream(o, "p2_threat_modeling", "threat-model.json") or None,
         top_k=top_k,
-        llm=llm,
         output_dir=p2,
     )
     return await _write_and_return(p2 / "adversary-hypotheses.json", result, ctx)
@@ -1567,12 +1559,10 @@ async def standard_static_analyzers(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
-    llm: bool = False,
     ctx: Context | None = None,
 ) -> dict:
     """Phase 3.1 — Static analysis: standard analyzers + custom patterns + bytecode + visualization.
 
-    Set llm=True to generate custom Semgrep rules via LLM (requires LLM_BACKEND env).
     """
     from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
         run_bytecode_evm_analysis,
@@ -1598,7 +1588,7 @@ async def standard_static_analyzers(
     # 3.1.1 — Standard analyzers (Slither, Aderyn, Wake, …)
     result = run_standard_static_analyzers(
         r, scope, fp, atk, tm, environment=env,
-        output_dir=p3, skip_tools=skip_tools, llm=llm,
+        output_dir=p3, skip_tools=skip_tools,
     )
 
     # 3.1.2 — Custom pattern matching (Semgrep categories, CodeQL, custom Slither)
@@ -2709,14 +2699,12 @@ async def signature_scan(
 async def triage_workflow(
     repo: str,
     output_dir: str | None = None,
-    llm: bool = False,
     skip_tools: bool = False,
     custom_rules_path: str | None = None,
     ctx: Context | None = None,
 ) -> dict:
     """Phase 3.2 — Full triage pipeline: workflow → cross-ref → FP classification → output.
 
-    Set llm=True to generate per-finding reasoning via LLM (requires LLM_BACKEND env).
     Set skip_tools=True to suppress cross-ref tooling; pass custom_rules_path to a
     JSON rule pack to apply custom cross-referencing rules (CLI --custom-rules parity).
     """
@@ -2752,7 +2740,7 @@ async def triage_workflow(
             custom_rules = None
 
     # 3.2.1 — Triage workflow (sort, dedup, classify)
-    triage_result = run_triage_workflow(sa, tm, fp, atk, repo=r, output_dir=p3, llm=llm)
+    triage_result = run_triage_workflow(sa, tm, fp, atk, repo=r, output_dir=p3)
     triage_dict = triage_result.to_dict()
 
     # 3.2.2 — Cross-referencing (enrich with Slither printers, hypotheses)
@@ -3156,14 +3144,9 @@ async def test_prep(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
-    llm: bool = False,
     ctx: Context | None = None,
 ) -> dict:
-    """Phase 5A — Test prep: existing suite analysis, invariant discovery, differential scaffolds.
-
-    With llm=true and an LLM backend configured, the 5A.4 fuzz-utils-llm step
-    synthesizes richer fuzz handler / invariant candidates (tagged source=llm).
-    """
+    """Phase 5A — Test prep: existing suite analysis, invariant discovery, differential scaffolds."""
     from audit_core.phases.p5_dynamic_analysis.automated_test_prep import (
         run_automated_test_prep,
     )
@@ -3174,7 +3157,7 @@ async def test_prep(
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     prov = _upstream(o, "p0_scoping", "provenance.json")
     result = run_automated_test_prep(
-        r, scope, fp, prov, output_dir=p5, skip_tools=skip_tools, llm=llm,
+        r, scope, fp, prov, output_dir=p5, skip_tools=skip_tools,
     )
     return await _write_and_return(p5 / "test-prep.json", result.to_dict(), ctx)
 
@@ -3624,12 +3607,10 @@ async def test_results(
 async def exploit_prep(
     repo: str,
     output_dir: str | None = None,
-    llm: bool = False,
     ctx: Context | None = None,
 ) -> dict:
     """Phase 6A — Exploit prep: candidates with economics templates.
 
-    Set llm=True to generate LLM-enhanced PoC scaffolds (requires LLM_BACKEND env).
     """
     from audit_core.phases.p6_exploit_development.automated_exploit_prep import (
         run_automated_exploit_prep,
@@ -3646,7 +3627,7 @@ async def exploit_prep(
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     result = run_automated_exploit_prep(
         r, findings, test_results, actors, tm, scope, atk,
-        output_dir=p6, fingerprint=fp, llm=llm,
+        output_dir=p6, fingerprint=fp,
     )
     return await _write_and_return(p6 / "exploit-prep.json", result.to_dict(), ctx)
 
@@ -4213,7 +4194,6 @@ async def severity_prep(
 async def severity_calibration(
     repo: str,
     output_dir: str | None = None,
-    llm: bool = False,
     ctx: Context | None = None,
 ) -> dict:
     """Phase 7B — Severity calibration: chain detection, condition annotation, design vs impl."""
@@ -4228,7 +4208,7 @@ async def severity_calibration(
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
     scope = _upstream(o, "p0_scoping", "scope.json")
     result = run_semi_automated_calibration(
-        r, sp, vf, tm, scope, output_dir=p7, llm=llm,
+        r, sp, vf, tm, scope, output_dir=p7,
     )
     return await _write_and_return(p7 / "severity-calibration.json", result.to_dict(), ctx)
 
@@ -4268,12 +4248,10 @@ async def severity_triage(
 async def report_prep(
     repo: str,
     output_dir: str | None = None,
-    llm: bool = False,
     ctx: Context | None = None,
 ) -> dict:
     """Phase 8A — Report prep: finding IDs, pre-filled write-ups, platform template.
 
-    Set llm=True to generate report draft sections via LLM (requires LLM_BACKEND env).
     """
     from audit_core.phases.p8_reporting.automated_report_prep import (
         run_automated_report_prep,
@@ -4288,7 +4266,7 @@ async def report_prep(
     tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
     vf = _upstream(o, "p6_exploit_development", "validated-findings.json")
     result = run_automated_report_prep(
-        r, triaged, scope, fp, tm, tr, vf, output_dir=p8, llm=llm,
+        r, triaged, scope, fp, tm, tr, vf, output_dir=p8,
     )
     return await _write_and_return(p8 / "report-prep.json", result.to_dict(), ctx)
 
@@ -4297,14 +4275,9 @@ async def report_prep(
 async def report_validation(
     repo: str,
     output_dir: str | None = None,
-    llm: bool = False,
     ctx: Context | None = None,
 ) -> dict:
-    """Phase 8B — Report validation: hardening checks, completeness, packaging, compliance, disputes.
-
-    With llm=true and an LLM backend configured, the 8B.6 llm-dispute-defense
-    step drafts a finding-specific rebuttal for each dispute.
-    """
+    """Phase 8B — Report validation: hardening checks, completeness, packaging, compliance, disputes."""
     from audit_core.phases.p8_reporting.semi_automated_report_validation import (
         run_semi_automated_report_validation,
     )
@@ -4316,7 +4289,7 @@ async def report_validation(
     scope = _upstream(o, "p0_scoping", "scope.json")
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
     result = run_semi_automated_report_validation(
-        r, rp, triaged, scope, tm, output_dir=p8, llm=llm,
+        r, rp, triaged, scope, tm, output_dir=p8,
     )
     return await _write_and_return(p8 / "report-validation.json", result.to_dict(), ctx)
 
@@ -4543,11 +4516,13 @@ async def remediation_finalize(
     if not findings.get("findings"):
         findings = _upstream(o, "p7_severity_triage", "triaged-findings.json")
     scope = _upstream(o, "p0_scoping", "scope.json")
+    rootcause_verdicts = _upstream(o, "p9_remediation", "rootcause-verdicts.json")
     result = run_manual_remediation(
         r, remediation, review,
         findings=findings, scope=scope,
         auditor=auditor, date=date, verified_commit_range=commit_range,
         status_overrides=status_overrides or None,
+        rootcause_verdicts=rootcause_verdicts or None,
         output_dir=p9,
     )
     return await _write_and_return(p9 / "remediation.json", result.to_dict(), ctx)

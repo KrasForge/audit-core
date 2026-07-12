@@ -2035,7 +2035,6 @@ def _cmd_threat_tooling(args: argparse.Namespace) -> None:
         output_dir=tm_dir,
         skip_tools=args.skip_tools,
         fingerprint=fingerprint,
-        llm=getattr(args, "llm", False),
     )
 
     tm_path = tm_dir / "threat-model.json"
@@ -2136,7 +2135,6 @@ def _cmd_spec_reconstruction(args: argparse.Namespace) -> None:
         repo, fingerprint, value_flow, actors, attack_surface, existing_tm,
         output_dir=tm_dir,
         skip_tools=args.skip_tools,
-        llm=getattr(args, "llm", False),
     )
 
     # Write threat-model.json
@@ -2182,7 +2180,6 @@ def _cmd_adversary_hypotheses(args: argparse.Namespace) -> None:
         value_flow=value_flow or None,
         threat_model=threat_model or None,
         top_k=getattr(args, "top_k", 12),
-        llm=getattr(args, "llm", False),
         output_dir=tm_dir,
     )
 
@@ -2724,7 +2721,6 @@ def _cmd_triage_workflow(args: argparse.Namespace) -> None:
         static_analysis, threat_model, fingerprint, attack_surface,
         repo=repo,
         output_dir=triage_dir,
-        llm=getattr(args, "llm", False),
     )
 
     triage_path = triage_dir / "triage.json"
@@ -2793,7 +2789,6 @@ def _cmd_standard_static_analyzers(args: argparse.Namespace) -> None:
         environment=environment,
         output_dir=triage_dir,
         skip_tools=args.skip_tools,
-        llm=getattr(args, "llm", False),
     )
 
     sa_path = triage_dir / "static-analysis.json"
@@ -3537,7 +3532,6 @@ def _cmd_doc_recon(args: argparse.Namespace) -> None:
         repo, scope, fingerprint,
         output_dir=fp_dir,
         skip_tools=args.skip_tools,
-        llm=getattr(args, "llm", False),
     )
 
     recon_path = fp_dir / "recon.json"
@@ -3572,7 +3566,6 @@ def _cmd_test_prep(args: argparse.Namespace) -> None:
         repo, scope, fingerprint, provenance,
         output_dir=p5_dir,
         skip_tools=args.skip_tools,
-        llm=getattr(args, "llm", False),
     )
 
     tp_path = p5_dir / "test-prep.json"
@@ -4138,7 +4131,6 @@ def _cmd_exploit_prep(args: argparse.Namespace) -> None:
             fp_dir / "fingerprint.json", None, "fingerprint.json",
         ),
         review_candidates=review_candidates or None,
-        llm=getattr(args, "llm", False),
     )
 
     ep_path = p6_dir / "exploit-prep.json"
@@ -4677,7 +4669,6 @@ def _cmd_severity_calibration(args: argparse.Namespace) -> None:
     result = run_semi_automated_calibration(
         repo, severity_prep, validated_findings, threat_model, scope,
         output_dir=p7_dir,
-        llm=getattr(args, "llm", False),
         params=params or None,
     )
 
@@ -4782,7 +4773,6 @@ def _cmd_report_prep(args: argparse.Namespace) -> None:
     result = run_automated_report_prep(
         repo, triaged_findings, scope, fingerprint, threat_model,
         test_results, validated_findings, output_dir=p8_dir,
-        llm=getattr(args, "llm", False),
     )
 
     rp_path = p8_dir / "report-prep.json"
@@ -4883,7 +4873,6 @@ def _cmd_report_validation(args: argparse.Namespace) -> None:
     result = run_semi_automated_report_validation(
         repo, report_prep, triaged_findings, scope, threat_model,
         output_dir=p8_dir,
-        llm=getattr(args, "llm", False),
     )
 
     rv_path = p8_dir / "report-validation.json"
@@ -5535,6 +5524,10 @@ def _cmd_remediation_finalize(args: argparse.Namespace) -> None:
         getattr(args, "status_overrides", None), p9_dir / "status-overrides.json",
         None, "status-overrides.json",
     )
+    # optional posture-B fix-review verdicts overlay — a note hint only.
+    rootcause_verdicts = _load_json(
+        None, p9_dir / "rootcause-verdicts.json", None, "rootcause-verdicts.json",
+    )
 
     result = run_manual_remediation(
         repo, remediation, review,
@@ -5543,6 +5536,7 @@ def _cmd_remediation_finalize(args: argparse.Namespace) -> None:
         date=args.date or "",
         verified_commit_range=args.commit_range or "",
         status_overrides=overrides or None,
+        rootcause_verdicts=rootcause_verdicts or None,
         output_dir=p9_dir,
     )
 
@@ -6426,7 +6420,6 @@ def main() -> None:
         "--skip-tools", action="store_true",
         help="Skip external tools (git-cliff)",
     )
-    p_recon.add_argument("--llm", action="store_true", default=False, help="Enable LLM spec-drift detection")
     p_recon.set_defaults(func=_cmd_doc_recon)
 
     # ── 1.7.1 source-level-arch-viz ────────────────────────────────────
@@ -6669,10 +6662,6 @@ def main() -> None:
         "--skip-tools", action="store_true",
         help="Skip external tools (threagile, pytm, threatspec, scribble, echidna, certoraRun, forge)",
     )
-    p_tt.add_argument(
-        "--llm", action="store_true",
-        help="Enable LLM-assisted threat hypothesis generation (requires LLM_BACKEND env var)",
-    )
     p_tt.set_defaults(func=_cmd_threat_tooling)
 
     # ── 2.2.1 checklist ───────────────────────────────────────────────
@@ -6734,10 +6723,6 @@ def main() -> None:
         "--skip-tools", action="store_true",
         help="Skip external tools (scribble, bulloak)",
     )
-    p_sr.add_argument(
-        "--llm", action="store_true",
-        help="Enable LLM-assisted invariant extraction (requires LLM_BACKEND env var)",
-    )
     p_sr.set_defaults(func=_cmd_spec_reconstruction)
 
     # ── 2.1.7 adversary-hypotheses ────────────────────────────────────
@@ -6760,10 +6745,6 @@ def main() -> None:
     p_ah.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_ah.add_argument(
-        "--llm", action="store_true",
-        help="Enable LLM-assisted hypothesis enrichment (requires LLM_BACKEND env var)",
     )
     p_ah.set_defaults(func=_cmd_adversary_hypotheses)
 
@@ -6991,10 +6972,6 @@ def main() -> None:
         "--skip-tools", action="store_true",
         help="Skip external tools (slither, aderyn, wake, solhint, mythril, semgrep)",
     )
-    p_ssa.add_argument(
-        "--llm", action="store_true",
-        help="Generate custom Semgrep rules via LLM (requires LLM_BACKEND env)",
-    )
     p_ssa.set_defaults(func=_cmd_standard_static_analyzers)
 
     # ── 3.1.3 bytecode-evm-analysis ────────────────────────────────────
@@ -7052,10 +7029,6 @@ def main() -> None:
     p_tw.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_tw.add_argument(
-        "--llm", action="store_true",
-        help="Enable LLM-assisted triage reasoning (requires LLM_BACKEND env var)",
     )
     p_tw.set_defaults(func=_cmd_triage_workflow)
 
@@ -7878,10 +7851,6 @@ def main() -> None:
         "--skip-tools", action="store_true",
         help="Skip external tools (forge, hardhat, ape, trace2inv, …)",
     )
-    p_tp.add_argument(
-        "--llm", action="store_true",
-        help="Enable LLM fuzz-handler synthesis (5A.4; requires LLM_BACKEND env var)",
-    )
     p_tp.set_defaults(func=_cmd_test_prep)
 
     # ── 5B gen-invariants ────────────────────────────────────────────
@@ -8163,10 +8132,6 @@ def main() -> None:
     p_ep.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_ep.add_argument(
-        "--llm", action="store_true",
-        help="Enable LLM-assisted PoC scaffold generation (requires LLM_BACKEND env var)",
     )
     p_ep.set_defaults(func=_cmd_exploit_prep)
 
@@ -8514,7 +8479,6 @@ def main() -> None:
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
-    p_sc.add_argument("--llm", action="store_true", default=False, help="Enable LLM severity calibration")
     p_sc.add_argument(
         "--params", type=Path, default=None,
         help="Optional params.json overriding p7 thresholds (e.g. immunefi payout bands)",
@@ -8560,10 +8524,6 @@ def main() -> None:
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
-    p_rep.add_argument(
-        "--llm", action="store_true",
-        help="Generate report draft sections via LLM (requires LLM_BACKEND env)",
-    )
     p_rep.set_defaults(func=_cmd_report_prep)
 
     # ── 8 coverage dashboard (#1296) ─────────────────────────────────
@@ -8604,10 +8564,6 @@ def main() -> None:
     p_rv.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
-    )
-    p_rv.add_argument(
-        "--llm", action="store_true",
-        help="Enable LLM dispute defense (8B.6; requires LLM_BACKEND env var)",
     )
     p_rv.set_defaults(func=_cmd_report_validation)
 

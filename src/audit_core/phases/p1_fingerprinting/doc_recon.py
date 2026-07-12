@@ -7,11 +7,10 @@ spec-drift sources, git history → recon.json
 
 from __future__ import annotations
 
-import json
 import re
 from pathlib import Path
 
-from audit_core.models import GitHistory, Recon, SpecDriftItem, SpecDriftSources
+from audit_core.models import GitHistory, Recon, SpecDriftSources
 from audit_core.runner import log, run, save_raw, which
 
 PHASE = "1.6"
@@ -313,93 +312,6 @@ def _collect_docs(repo: Path, sds: SpecDriftSources, *, max_chars: int = 60_000)
     return "\n\n".join(parts)
 
 
-def generate_spec_drift_llm(
-    repo: Path,
-    sds: SpecDriftSources,
-    fingerprint: dict,
-    *,
-    output_dir: Path | None = None,
-    is_soroban: bool = False,
-) -> list[SpecDriftItem]:
-    """Detect spec-drift via LLM by comparing docs against source code.
-
-    Returns a list of ``SpecDriftItem`` instances.
-    """
-    from audit_core.llm import available, complete_json, model_for_task
-
-    if not available():
-        _log("LLM backend not available, skipping spec-drift detection")
-        return []
-
-    source_text = (
-        _collect_rs_sources(repo) if is_soroban else _collect_sources(repo)
-    )
-    lang = "Rust/Soroban" if is_soroban else "Solidity"
-    if not source_text:
-        _log(f"no {lang} sources found for LLM spec-drift detection")
-        return []
-
-    doc_text = _collect_docs(repo, sds)
-    if not doc_text:
-        _log("no documentation found for LLM spec-drift detection")
-        return []
-
-    # ── build user prompt ───────────────────────────────────────────────
-    user_parts = [
-        f"## Documentation\n\n{doc_text}",
-        f"## {lang} Source\n\n{source_text}",
-    ]
-
-    # Include fingerprint summary if available
-    contract_names = fingerprint.get("contractNames") or []
-    if contract_names:
-        user_parts.append(
-            "## Fingerprint Summary\n\nContracts: "
-            + ", ".join(contract_names[:30])
-        )
-
-    user_prompt = "\n\n".join(user_parts)
-
-    try:
-        result = complete_json(
-            _SPEC_DRIFT_LLM_SYSTEM, user_prompt,
-            model=model_for_task("spec_drift"),
-        )
-    except Exception:
-        _log("LLM spec-drift detection failed")
-        return []
-
-    drafts = result.get("specDrift", [])
-    if not drafts:
-        _log("LLM returned no spec-drift items")
-        return []
-
-    # ── validate and convert ────────────────────────────────────────────
-    valid_severities = {"high", "medium", "low"}
-    items: list[SpecDriftItem] = []
-    for draft in drafts:
-        claim = draft.get("claim", "").strip()
-        actual = draft.get("actual", "").strip()
-        if not claim or not actual:
-            continue
-        sev = draft.get("severity", "").strip().lower()
-        if sev not in valid_severities:
-            sev = "low"
-        items.append(SpecDriftItem(
-            docSource=draft.get("docSource", "").strip(),
-            claim=claim,
-            actual=actual,
-            severity=sev,
-            location=draft.get("location", "").strip(),
-        ))
-
-    if output_dir:
-        save_raw(output_dir, "llm-spec-drift", json.dumps(result, indent=2))
-
-    _log(f"LLM detected {len(items)} spec-drift items")
-    return items
-
-
 # ── orchestrator ────────────────────────────────────────────────────────────
 
 
@@ -410,7 +322,6 @@ def run_doc_recon(
     *,
     output_dir: Path | None = None,
     skip_tools: bool = False,
-    llm: bool = False,
 ) -> Recon:
     """Phase 1.6 — Documentation & Ecosystem Recon → Recon."""
     _log("starting documentation & ecosystem recon")
@@ -470,14 +381,6 @@ def run_doc_recon(
         f"spec-drift: readme={recon.specDriftSources.readme or '(none)'}, "
         f"whitepaper={recon.specDriftSources.whitepaper or '(none)'}"
     )
-
-    # ── LLM spec-drift detection (optional) ─────────────────────────────
-    if llm:
-        _log("── 1.6 LLM Spec-Drift Detection ──")
-        recon.specDrift = generate_spec_drift_llm(
-            repo, recon.specDriftSources, fingerprint,
-            output_dir=output_dir, is_soroban=is_soroban,
-        )
 
     # ── bounty program heuristic ────────────────────────────────────────
     bounty_indicators = [

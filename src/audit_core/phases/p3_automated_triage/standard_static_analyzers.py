@@ -1244,76 +1244,6 @@ def _build_notes(threat_model: dict, attack_surface: dict) -> str:
 
 _SOURCE_DIRS = ("src", "contracts", "solidity", "protocol")
 
-_SEMGREP_RULES_LLM_SYSTEM = """\
-You are a smart-contract security expert generating custom Semgrep rules \
-for Solidity audits.
-
-Given the contract source code, threat model, and attack surface, produce \
-project-specific Semgrep rules that target the identified threat hypotheses \
-and bug classes.  Each rule must be precise enough to avoid excessive false \
-positives while catching specific vulnerability patterns in this codebase.
-
-Return a JSON object:
-{
-  "rules": [
-    {
-      "id": "rule-id-kebab-case",
-      "pattern": "semgrep pattern string",
-      "message": "description of what this catches",
-      "severity": "ERROR|WARNING|INFO",
-      "metadata": {"category": "security", "confidence": "HIGH|MEDIUM|LOW"}
-    }
-  ]
-}
-
-Guidelines:
-- Use Semgrep pattern syntax for Solidity (language: solidity).
-- Focus on project-specific patterns, not generic ones already covered by \
-p/smart-contracts.
-- Reference specific function names, state variables, or patterns from the \
-source.
-- Include metavariables like $X, $FUNC, $ADDR for flexible matching.
-- You may use "patterns" (list) or "pattern-either" (list) instead of a \
-single "pattern" string when the rule needs multiple clauses.
-- Severity: ERROR for high-impact issues, WARNING for medium, INFO for low.
-- Generate 5-15 rules targeting the most critical threat hypotheses.
-"""
-
-_SOROBAN_SEMGREP_RULES_LLM_SYSTEM = """\
-You are a Soroban/Rust smart-contract security expert generating custom \
-Semgrep rules for Soroban audits.
-
-Given the Rust/Soroban source code, threat model, and attack surface, \
-produce project-specific Semgrep rules that target the identified threat \
-hypotheses and bug classes.  Each rule must be precise enough to avoid \
-excessive false positives while catching specific vulnerability patterns \
-in this codebase.
-
-Return a JSON object:
-{
-  "rules": [
-    {
-      "id": "rule-id-kebab-case",
-      "pattern": "semgrep pattern string",
-      "message": "description of what this catches",
-      "severity": "ERROR|WARNING|INFO",
-      "metadata": {"category": "security", "confidence": "HIGH|MEDIUM|LOW"}
-    }
-  ]
-}
-
-Guidelines:
-- Use Semgrep pattern syntax for Rust (language: rust).
-- Focus on Soroban-specific patterns: missing require_auth, unsafe storage \
-access, cross-contract invocation risks, TTL management, panic paths.
-- Reference specific function names, types, or patterns from the source.
-- Include metavariables like $X, $FUNC, $ADDR for flexible matching.
-- You may use "patterns" (list) or "pattern-either" (list) instead of a \
-single "pattern" string when the rule needs multiple clauses.
-- Severity: ERROR for high-impact issues, WARNING for medium, INFO for low.
-- Generate 5-15 rules targeting the most critical threat hypotheses.
-"""
-
 
 def _find_source_root(repo: Path) -> Path:
     for d in _SOURCE_DIRS:
@@ -1362,145 +1292,6 @@ def _collect_soroban_sources(repo: Path, *, max_chars: int = 120_000) -> str:
         parts.append(header + text)
         total += len(header) + len(text)
     return "\n\n".join(parts)
-
-
-def generate_semgrep_rules_llm(
-    repo: Path,
-    threat_model: dict,
-    fingerprint: dict,
-    attack_surface: dict,
-    *,
-    output_dir: Path | None = None,
-    framework: str = "",
-) -> Path | None:
-    """Generate custom Semgrep rules via LLM.
-
-    Returns the path to the saved rules JSON file, or ``None`` on failure.
-    """
-    from audit_core.llm import available, complete_json, model_for_task
-
-    if not available():
-        _log("LLM backend not available, skipping custom rule generation")
-        return None
-
-    is_soroban = "soroban" in framework.lower()
-
-    if is_soroban:
-        source_text = _collect_soroban_sources(repo)
-        if not source_text:
-            _log("no Rust/Soroban sources found for LLM rule generation")
-            return None
-        system_prompt = _SOROBAN_SEMGREP_RULES_LLM_SYSTEM
-        source_label = "Rust / Soroban Source"
-        rule_language = "rust"
-    else:
-        source_text = _collect_sources(repo)
-        if not source_text:
-            _log("no Solidity sources found for LLM rule generation")
-            return None
-        system_prompt = _SEMGREP_RULES_LLM_SYSTEM
-        source_label = "Solidity Source"
-        rule_language = "solidity"
-
-    # ── build user prompt ───────────────────────────────────────────────
-    user_parts = [f"## {source_label}\n\n{source_text}"]
-
-    if threat_model:
-        hypotheses = threat_model.get("hypotheses", [])
-        if hypotheses:
-            user_parts.append(
-                "## Threat Hypotheses\n\n```json\n"
-                + json.dumps(hypotheses[:20], indent=2)[:8000]
-                + "\n```"
-            )
-        bug_classes = threat_model.get("topBugClasses", [])
-        if bug_classes:
-            user_parts.append(f"## Top Bug Classes\n\n{json.dumps(bug_classes)}")
-
-    if fingerprint:
-        fp_summary = {
-            k: fingerprint[k]
-            for k in ("type", "standards", "patterns", "name")
-            if k in fingerprint
-        }
-        if fp_summary:
-            user_parts.append(
-                "## Fingerprint\n\n```json\n"
-                + json.dumps(fp_summary, indent=2)
-                + "\n```"
-            )
-
-    if attack_surface:
-        # AttackSurface has no `entryPoints`; the entry-point-bearing entries
-        # live in `attackSurface` ({target, priority, rationale}). Keep
-        # entryPoints as a defensive fallback for reviewQueue-shaped inputs.
-        entry_points = (
-            attack_surface.get("attackSurface")
-            or attack_surface.get("entryPoints")
-            or []
-        )
-        if entry_points:
-            user_parts.append(
-                "## Entry Points\n\n```json\n"
-                + json.dumps(entry_points[:20], indent=2)[:4000]
-                + "\n```"
-            )
-
-    user_prompt = "\n\n".join(user_parts)
-
-    try:
-        result = complete_json(
-            system_prompt, user_prompt,
-            model=model_for_task("semgrep_rules"),
-        )
-    except Exception:
-        _log("LLM rule generation failed")
-        return None
-
-    raw_rules = result.get("rules", [])
-    if not raw_rules:
-        _log("LLM returned no rules")
-        return None
-
-    # ── normalise into valid semgrep rule objects ───────────────────────
-    semgrep_rules: list[dict] = []
-    for r in raw_rules:
-        rule_id = r.get("id", "")
-        if not rule_id:
-            continue
-        rule: dict = {
-            "id": rule_id,
-            "languages": [rule_language],
-            "severity": r.get("severity", "WARNING"),
-            "message": r.get("message", ""),
-            "metadata": r.get("metadata", {"category": "security"}),
-        }
-        if "patterns" in r:
-            rule["patterns"] = r["patterns"]
-        elif "pattern-either" in r:
-            rule["pattern-either"] = r["pattern-either"]
-        elif "pattern" in r:
-            rule["pattern"] = r["pattern"]
-        else:
-            continue
-        semgrep_rules.append(rule)
-
-    if not semgrep_rules:
-        _log("no valid rules after filtering")
-        return None
-
-    rules_data = {"rules": semgrep_rules}
-
-    if not output_dir:
-        return None
-
-    rules_dir = output_dir / ".semgrep"
-    rules_dir.mkdir(parents=True, exist_ok=True)
-    rules_path = rules_dir / "custom-rules.json"
-    rules_path.write_text(json.dumps(rules_data, indent=2))
-    save_raw(output_dir, "llm-semgrep-rules", json.dumps(rules_data, indent=2))
-    _log(f"wrote {len(semgrep_rules)} custom Semgrep rules to {rules_path}")
-    return rules_path
 
 
 def run_semgrep_custom(
@@ -2284,7 +2075,6 @@ def run_standard_static_analyzers(
     environment: dict | None = None,
     output_dir: Path | None = None,
     skip_tools: bool = False,
-    llm: bool = False,
 ) -> StaticAnalysis:
     """Phase 3.1.1 — run standard static analyzers.
 
@@ -2421,19 +2211,6 @@ def run_standard_static_analyzers(
             custom_rule_sets.append("p/smart-contracts")
         else:
             _log("semgrep not found — skipping")
-
-    # ── LLM-generated custom Semgrep rules ──────────────────────────────
-    if llm:
-        rules_path = generate_semgrep_rules_llm(
-            repo, threat_model, fingerprint, attack_surface,
-            output_dir=output_dir,
-            framework=framework,
-        )
-        if rules_path and which("semgrep"):
-            runs.append(run_semgrep_custom(repo, rules_path, output_dir=output_dir))
-            custom_rule_sets.append("llm-custom")
-        elif rules_path:
-            _log("semgrep not found — custom rules saved but not executed")
 
     # ── normalize wrapped-tool lints into the code-hygiene class (#1592) ──
     # Route the already-produced Slither / Solhint / SMTChecker hygiene lints

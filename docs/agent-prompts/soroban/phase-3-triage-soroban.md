@@ -25,8 +25,6 @@ Read audit://static-analysis.json. For Soroban this dispatches:
 
 Do NOT run: Slither, Aderyn, sol2uml, forge, hardhat, solhint — these are EVM-only tools.
 
-Use llm=True if LLM_BACKEND is configured — enhances pattern classification for Rust semantics.
-
 Summarize raw findings count by severity and source (clippy / cargo-audit / semgrep / custom).
 
 ### Step 2: Triage Workflow
@@ -37,8 +35,6 @@ Read audit://triage.json. The pipeline:
 3. Cross-references against threat-model risk clusters from Phase 2
 4. Runs FP classification to filter likely false positives (Rust-aware rules)
 5. Produces a triaged finding set: confirmed / suspicious / dismissed
-
-Use llm=True if LLM_BACKEND is configured — improves FP classification for Soroban idioms.
 
 For each finding, verify:
 - Is the risk cluster assignment correct? (auth-bypass, upgrade-capture, panic-DoS, storage-expiry, cross-contract-trust, invariant-violation, SEP-drift)

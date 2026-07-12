@@ -42,8 +42,6 @@ Read audit://threat-model.json. Extract:
 - Attack hypotheses: specific attack scenarios with prerequisites and impact
 - Attack trees: hierarchical decomposition of objectives → sub-goals → leaf actions
 
-Use llm=True if LLM_BACKEND is configured — this produces richer hypotheses and attack trees.
-
 ### Step 4: Invariant Extraction
 Run spec_reconstruction.
 Read audit://invariants.json. Catalog:
@@ -51,8 +49,6 @@ Read audit://invariants.json. Catalog:
 - Implicit invariants inferred from code patterns
 - Broken invariants: where code contradicts stated rules
 - Untested invariants: rules with no corresponding test
-
-Use llm=True if LLM_BACKEND is configured — this improves invariant discovery from natural language docs.
 
 ### Step 5: Review Planning
 Run review_planning.

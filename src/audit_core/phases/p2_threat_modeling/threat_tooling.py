@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import asdict, is_dataclass
 from pathlib import Path
 
 from audit_core.models import (
@@ -1687,134 +1686,6 @@ def _collect_soroban_sources(repo: Path, *, max_chars: int = 120_000) -> str:
     return "\n\n".join(parts)
 
 
-def generate_hypotheses_llm(
-    repo: Path,
-    fingerprint: dict,
-    actors: dict | list,
-    existing_hypotheses: list[dict],
-    *,
-    output_dir: Path | None = None,
-    framework: str = "",
-) -> list[Hypothesis]:
-    """Generate threat hypotheses via LLM.
-
-    Returns a list of ``Hypothesis`` dataclasses.  On failure, returns an
-    empty list (graceful degradation).
-    """
-    from audit_core.llm import available, complete_json, model_for_task
-
-    if not available():
-        _log("LLM backend not available, skipping hypothesis generation")
-        return []
-
-    is_soroban = framework.lower() == "soroban"
-
-    if is_soroban:
-        source_text = _collect_soroban_sources(repo)
-        if not source_text:
-            _log("no Rust/Soroban sources found for LLM hypothesis generation")
-            return []
-        system_prompt = _SOROBAN_HYPOTHESIS_SYSTEM
-        source_label = "Rust / Soroban Source"
-    else:
-        source_text = _collect_sources(repo)
-        if not source_text:
-            _log("no Solidity sources found for LLM hypothesis generation")
-            return []
-        system_prompt = _HYPOTHESIS_SYSTEM
-        source_label = "Solidity Source"
-
-    # Build the user prompt with all available context
-    user_parts = [f"## {source_label}\n\n{source_text}"]
-
-    if fingerprint:
-        user_parts.append(
-            "## Fingerprint\n\n```json\n"
-            + json.dumps(fingerprint, indent=2)[:8000]
-            + "\n```"
-        )
-
-    if actors:
-        user_parts.append(
-            "## Actors\n\n```json\n"
-            + json.dumps(actors, indent=2)[:4000]
-            + "\n```"
-        )
-
-    if existing_hypotheses:
-        existing_text = "\n".join(
-            f"- {h.get('hypothesis', h) if isinstance(h, dict) else h}"
-            for h in existing_hypotheses[:20]
-        )
-        user_parts.append(
-            f"## Existing Hypotheses (do NOT duplicate these)\n\n{existing_text}"
-        )
-
-    user_prompt = "\n\n".join(user_parts)
-
-    _log("generating threat hypotheses with LLM …")
-
-    try:
-        raw = complete_json(
-            system_prompt,
-            user_prompt,
-            schema={
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "hypothesis": {"type": "string"},
-                        "riskCluster": {"type": "string"},
-                        "testStrategy": {"type": "string"},
-                    },
-                    "required": ["hypothesis", "riskCluster", "testStrategy"],
-                },
-            },
-            model=model_for_task("threat_hypotheses"),
-        )
-    except RuntimeError as exc:
-        _log(f"LLM hypothesis generation failed: {exc}")
-        return []
-
-    # Normalise — the model may return {"hypotheses": [...]} or [...]
-    items: list[dict] = []
-    if isinstance(raw, list):
-        items = raw
-    elif isinstance(raw, dict):
-        for key in ("hypotheses", "items", "results"):
-            if isinstance(raw.get(key), list):
-                items = raw[key]
-                break
-        if not items:
-            items = [raw]
-
-    # Deduplicate against existing hypotheses
-    existing_set = {
-        (h.get("hypothesis", "") if isinstance(h, dict) else "").lower()
-        for h in existing_hypotheses
-    }
-
-    hypotheses: list[Hypothesis] = []
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        h_text = item.get("hypothesis", "").strip()
-        if not h_text or h_text.lower() in existing_set:
-            continue
-        hypotheses.append(Hypothesis(
-            hypothesis=h_text,
-            riskCluster=item.get("riskCluster", ""),
-            testStrategy=item.get("testStrategy", ""),
-        ))
-        existing_set.add(h_text.lower())
-
-    # Persist raw LLM output
-    save_raw(output_dir, "llm-hypotheses", json.dumps(raw, indent=2))
-
-    _log(f"LLM generated {len(hypotheses)} new hypotheses")
-    return hypotheses
-
-
 # ── orchestrator ────────────────────────────────────────────────────────────
 
 def run_threat_tooling(
@@ -1825,7 +1696,6 @@ def run_threat_tooling(
     output_dir: Path | None = None,
     skip_tools: bool = False,
     fingerprint: dict | None = None,
-    llm: bool = False,
 ) -> ThreatModel:
     """Phase 2.1.4 — threat modeling tooling.
 
@@ -1950,28 +1820,7 @@ def run_threat_tooling(
         derived_count = len(fresh)
         _log(f"derived {derived_count} hypotheses from attack trees")
 
-    # LLM-assisted hypothesis generation
     llm_hypotheses: list[Hypothesis] = []
-    if llm:
-        actors = existing_tm.get("actors", scope.get("actors", []))
-        existing_h = result.hypotheses if isinstance(result.hypotheses, list) else []
-        # Give the LLM the *merged* hypotheses (existing + tree-derived), not
-        # just existing_tm's, so it does not regenerate the tree-derived ones;
-        # normalise dataclasses to dicts so the prompt and the helper's own
-        # dedup both see the hypothesis text. (#994)
-        merged_h = [asdict(h) if is_dataclass(h) else h for h in existing_h]
-        llm_hypotheses = generate_hypotheses_llm(
-            repo, fp, actors, merged_h,
-            output_dir=tool_dir,
-            framework=framework,
-        )
-        if llm_hypotheses:
-            seen_h = {_hypothesis_text(h) for h in existing_h}
-            fresh_llm = [
-                h for h in llm_hypotheses if _hypothesis_text(h) not in seen_h
-            ]
-            result.hypotheses = existing_h + fresh_llm
-            llm_hypotheses = fresh_llm
 
     # Summary
     active_tools = [k for k, v in tool_outputs.items() if v]

@@ -28,7 +28,6 @@ from audit_core.phases.p2_threat_modeling.spec_reconstruction import (
     _populate_invariant_expressions,
     _run_bulloak_check,
     _run_scribble_docgen,
-    extract_invariants_llm,
     run_spec_reconstruction,
 )
 
@@ -620,200 +619,10 @@ class TestCollectSourcesSpec:
         assert len(result) <= 300
 
 
-# ── extract_invariants_llm ─────────────────────────────────────────────────
 
 
-class TestExtractInvariantsLLM:
-    @mock_patch("audit_core.llm.available", return_value=False)
-    def test_not_available(self, mock_avail, tmp_path):
-        result = extract_invariants_llm(tmp_path, {}, Invariants())
-        assert result == Invariants()
-
-    @mock_patch("audit_core.llm.available", return_value=True)
-    def test_no_sources(self, mock_avail, tmp_path):
-        result = extract_invariants_llm(tmp_path, {}, Invariants())
-        assert result == Invariants()
-
-    @mock_patch("audit_core.llm.complete_json", return_value={
-        "accounting": [
-            {"id": "acc-total", "description": "Total supply == sum of balances",
-             "category": "accounting", "related": ["totalSupply", "balanceOf"]},
-        ],
-        "authorization": [
-            {"id": "auth-owner", "description": "Only owner can pause",
-             "category": "authorization", "related": ["pause"]},
-        ],
-        "lifecycle": [],
-        "economic": [],
-    })
-    @mock_patch("audit_core.llm.available", return_value=True)
-    def test_generates_invariants(self, mock_avail, mock_complete, tmp_path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "Token.sol").write_text("contract Token { function mint() external {} }")
-        result = extract_invariants_llm(
-            tmp_path, {"category": "ERC20"}, Invariants(), output_dir=tmp_path,
-        )
-        assert len(result.accounting) == 1
-        assert result.accounting[0].id == "acc-total"
-        assert result.accounting[0].description == "Total supply == sum of balances"
-        assert len(result.authorization) == 1
-        assert result.lifecycle == []
-        assert result.economic == []
-
-    @mock_patch("audit_core.llm.complete_json", return_value={
-        "accounting": [
-            {"id": "acc-dup", "description": "Duplicate invariant",
-             "category": "accounting", "related": []},
-            {"id": "acc-new", "description": "New invariant",
-             "category": "accounting", "related": []},
-        ],
-        "authorization": [],
-        "lifecycle": [],
-        "economic": [],
-    })
-    @mock_patch("audit_core.llm.available", return_value=True)
-    def test_deduplicates_against_existing(self, mock_avail, mock_complete, tmp_path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "Token.sol").write_text("contract Token {}")
-        existing = Invariants(
-            accounting=[InvariantEntry(
-                id="acc-dup", description="Duplicate invariant",
-                category="accounting", related=[],
-            )],
-        )
-        result = extract_invariants_llm(
-            tmp_path, {}, existing, output_dir=tmp_path,
-        )
-        assert len(result.accounting) == 1
-        assert result.accounting[0].id == "acc-new"
-
-    @mock_patch("audit_core.llm.complete_json", return_value={
-        "accounting": [
-            {"description": "totalAssets >= totalDebt"},
-            {"description": "sum(balanceOf) == totalSupply"},
-        ],
-        "authorization": [], "lifecycle": [], "economic": [],
-    })
-    @mock_patch("audit_core.llm.available", return_value=True)
-    def test_idless_entries_kept_and_tagged(self, mock_avail, mock_complete, tmp_path):
-        # #995: distinct id-less entries must all be kept (an empty id must not
-        # poison the dedup set). #1000: LLM entries carry source/confidence.
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "V.sol").write_text("contract V {}")
-        result = extract_invariants_llm(tmp_path, {}, Invariants(), output_dir=tmp_path)
-        assert len(result.accounting) == 2  # both id-less entries kept (#995)
-        assert len({i.id for i in result.accounting}) == 2  # distinct generated ids
-        assert all(i.source == "llm" for i in result.accounting)  # (#1000)
-        assert all(i.confidence for i in result.accounting)  # (#1000)
-
-    @mock_patch("audit_core.llm.complete_json", return_value=[
-        {"id": "a1", "description": "Flat accounting", "category": "accounting", "related": []},
-        {"id": "e1", "description": "Flat economic", "category": "economic", "related": []},
-    ])
-    @mock_patch("audit_core.llm.available", return_value=True)
-    def test_handles_flat_list_response(self, mock_avail, mock_complete, tmp_path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "X.sol").write_text("contract X {}")
-        result = extract_invariants_llm(tmp_path, {}, Invariants(), output_dir=tmp_path)
-        assert len(result.accounting) == 1
-        assert len(result.economic) == 1
-
-    @mock_patch("audit_core.llm.complete_json", side_effect=RuntimeError("LLM down"))
-    @mock_patch("audit_core.llm.available", return_value=True)
-    def test_graceful_failure(self, mock_avail, mock_complete, tmp_path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "X.sol").write_text("contract X {}")
-        result = extract_invariants_llm(tmp_path, {}, Invariants(), output_dir=tmp_path)
-        assert result == Invariants()
-
-    @mock_patch("audit_core.llm.complete_json", return_value={
-        "accounting": [
-            {"id": "a1", "description": "Test inv", "category": "accounting", "related": []},
-        ],
-        "authorization": [], "lifecycle": [], "economic": [],
-    })
-    @mock_patch("audit_core.llm.available", return_value=True)
-    def test_saves_raw_output(self, mock_avail, mock_complete, tmp_path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "X.sol").write_text("contract X {}")
-        extract_invariants_llm(tmp_path, {}, Invariants(), output_dir=tmp_path)
-        raw_file = tmp_path / "raw" / "llm-invariants.txt"
-        assert raw_file.exists()
-
-    @mock_patch("audit_core.llm.complete_json", return_value={
-        "accounting": [
-            "not a dict",
-            {"id": "a1", "description": "Valid", "category": "accounting", "related": []},
-            {"no_description": True},
-        ],
-        "authorization": [], "lifecycle": [], "economic": [],
-    })
-    @mock_patch("audit_core.llm.available", return_value=True)
-    def test_skips_invalid_items(self, mock_avail, mock_complete, tmp_path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "X.sol").write_text("contract X {}")
-        result = extract_invariants_llm(tmp_path, {}, Invariants(), output_dir=tmp_path)
-        assert len(result.accounting) == 1
-        assert result.accounting[0].description == "Valid"
 
 
-# ── orchestrator with --llm ────────────────────────────────────────────────
-
-
-class TestRunSpecReconstructionLLM:
-    @mock_patch(f"{MOD}.extract_invariants_llm", return_value=Invariants())
-    def test_llm_flag_calls_extractor(self, mock_ext, tmp_path):
-        run_spec_reconstruction(
-            tmp_path, {}, {}, {}, {}, {},
-            output_dir=tmp_path, skip_tools=True, llm=True,
-        )
-        mock_ext.assert_called_once()
-
-    def test_llm_false_skips_extractor(self, tmp_path):
-        with mock_patch(f"{MOD}.extract_invariants_llm") as mock_ext:
-            run_spec_reconstruction(
-                tmp_path, {}, {}, {}, {}, {},
-                output_dir=tmp_path, skip_tools=True, llm=False,
-            )
-            mock_ext.assert_not_called()
-
-    @mock_patch(f"{MOD}.extract_invariants_llm")
-    def test_llm_invariants_merged(self, mock_ext, tmp_path):
-        mock_ext.return_value = Invariants(
-            accounting=[InvariantEntry(
-                id="llm-acc-1", description="LLM invariant",
-                category="accounting", related=[],
-            )],
-        )
-        _, inv = run_spec_reconstruction(
-            tmp_path, {}, {}, {}, {}, {},
-            output_dir=tmp_path, skip_tools=True, llm=True,
-        )
-        assert any(e.id == "llm-acc-1" for e in inv.accounting)
-
-    @mock_patch(f"{MOD}.extract_invariants_llm")
-    def test_llm_preserves_deterministic_invariants(self, mock_ext, tmp_path):
-        mock_ext.return_value = Invariants(
-            economic=[InvariantEntry(
-                id="llm-eco-1", description="LLM economic",
-                category="economic", related=[],
-            )],
-        )
-        _, inv = run_spec_reconstruction(
-            tmp_path, {}, {}, {}, {}, {},
-            output_dir=tmp_path, skip_tools=True, llm=True,
-        )
-        # LLM invariants should be present
-        assert any(e.id == "llm-eco-1" for e in inv.economic)
-        # The deterministic extractor also ran (no crash, result is combined)
-        mock_ext.assert_called_once()
 
 
 # ── Soroban: _match_soroban_flow_specs ─────────────────────────────────────
@@ -1129,16 +938,6 @@ class TestRunSpecReconstructionSoroban:
         files = list(raw_dir.glob("*spec-reconstruction*"))
         assert len(files) == 1
 
-    @mock_patch(f"{MOD}.extract_invariants_llm", return_value=Invariants())
-    def test_soroban_llm_passes_framework(self, mock_ext, tmp_path):
-        fp = {"framework": "soroban"}
-        run_spec_reconstruction(
-            tmp_path, fp, {}, {}, {}, {},
-            output_dir=tmp_path, skip_tools=True, llm=True,
-        )
-        mock_ext.assert_called_once()
-        _, kwargs = mock_ext.call_args
-        assert kwargs.get("framework") == "soroban"
 
     def test_solidity_still_works(self, tmp_path):
         """Ensure non-Soroban path is untouched."""
@@ -1151,54 +950,5 @@ class TestRunSpecReconstructionSoroban:
         assert len(inv.accounting) >= 3
 
 
-# ── Soroban: extract_invariants_llm with framework ────────────────────────
 
 
-class TestExtractInvariantsLLMSoroban:
-    @mock_patch("audit_core.llm.available", return_value=True)
-    def test_no_rs_sources(self, mock_avail, tmp_path):
-        result = extract_invariants_llm(
-            tmp_path, {}, Invariants(), framework="soroban",
-        )
-        assert result == Invariants()
-
-    @mock_patch("audit_core.llm.complete_json", return_value={
-        "accounting": [
-            {"id": "acc-soroban-1", "description": "supply == sum(balances)",
-             "category": "accounting", "related": ["transfer"]},
-        ],
-        "authorization": [], "lifecycle": [], "economic": [],
-    })
-    @mock_patch("audit_core.llm.available", return_value=True)
-    def test_soroban_generates_invariants(self, mock_avail, mock_complete, tmp_path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "lib.rs").write_text("pub fn transfer(env: Env) {}")
-        result = extract_invariants_llm(
-            tmp_path, {"category": "token"}, Invariants(),
-            output_dir=tmp_path, framework="soroban",
-        )
-        assert len(result.accounting) == 1
-        assert result.accounting[0].id == "acc-soroban-1"
-        # Verify Soroban system prompt was used
-        call_args = mock_complete.call_args
-        assert "Soroban" in call_args[0][0]  # system prompt
-
-    @mock_patch("audit_core.llm.complete_json", return_value={
-        "accounting": [
-            {"id": "acc-1", "description": "Sol inv",
-             "category": "accounting", "related": []},
-        ],
-        "authorization": [], "lifecycle": [], "economic": [],
-    })
-    @mock_patch("audit_core.llm.available", return_value=True)
-    def test_solidity_uses_solidity_prompt(self, mock_avail, mock_complete, tmp_path):
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "Token.sol").write_text("contract Token {}")
-        result = extract_invariants_llm(
-            tmp_path, {}, Invariants(), output_dir=tmp_path, framework="",
-        )
-        assert len(result.accounting) == 1
-        call_args = mock_complete.call_args
-        assert "Solidity" in call_args[0][0]  # system prompt

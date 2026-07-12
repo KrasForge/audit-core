@@ -25,8 +25,6 @@ Read audit://static-analysis.json. This runs:
 - Bytecode analysis (if compiled artifacts exist)
 - Visualization-based structural analysis
 
-Use llm=True if LLM_BACKEND is configured — this enhances pattern classification.
-
 Summarize raw findings count by severity and detector source.
 
 ### Step 2: Triage Workflow
@@ -37,8 +35,6 @@ Read audit://triage.json. This pipeline:
 3. Cross-references against threat-model risk clusters
 4. Runs FP classification to filter likely false positives
 5. Produces a triaged finding set: confirmed / suspicious / dismissed
-
-Use llm=True if LLM_BACKEND is configured — improves FP classification accuracy.
 
 For each finding, verify:
 - Is the risk cluster assignment correct?

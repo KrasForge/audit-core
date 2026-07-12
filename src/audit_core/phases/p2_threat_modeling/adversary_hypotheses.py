@@ -14,12 +14,11 @@ hypotheses** that route into manual review (the 4.5 economic / game-theoretic
 lane) and, where they carry a quantifiable profit estimate, hand off to the
 profitability ledger / incentive-simulation harness.
 
-The LLM enrichment step is gated behind the ``--llm`` flag (2.1.4 style). With
-no LLM configured the pass degrades to a deterministic, taxonomy-driven
-checklist skeleton — one hypothesis stub per applicable lens/actor, never empty
-— so the suite runs green with no API. A protocol with a single trusted actor
-and no multi-party / permissionless surface correctly surfaces nothing for the
-collusion and sybil lenses (there is no coalition or identity to game).
+The pass is deterministic and taxonomy-driven — one hypothesis stub per
+applicable lens/actor, never empty — so the suite runs green with no API. A
+protocol with a single trusted actor and no multi-party / permissionless
+surface correctly surfaces nothing for the collusion and sybil lenses (there
+is no coalition or identity to game).
 
 Coverage here = a surfaced hypothesis plus a review pointer, never a green
 proof. Offline and deterministic in the skeleton path: no paid API, no RNG.
@@ -29,7 +28,6 @@ proof. Offline and deterministic in the skeleton path: no paid API, no RNG.
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 from audit_core.models import AdversaryHypotheses, AdversaryHypothesis
@@ -321,121 +319,6 @@ def _review_ref(lens: str, hid: str, est_profit: float) -> str:
     return ref
 
 
-# ── LLM enrichment (gated behind --llm) ──────────────────────────────────────
-
-_ENRICH_SYSTEM = """\
-You are a smart-contract mechanism-design adversary. Given a protocol's actors, \
-roles, payoffs, and a deterministic skeleton of candidate deviation strategies, \
-enrich and expand the adversary hypotheses for exactly three lenses:
-  - collusion / cartel (bug class 22.3)
-  - sybil / identity multiplication (bug class 22.6)
-  - principal-agent extraction (bug class 22.8)
-Do NOT produce hypotheses for auction / mechanism gaming (22.9) — it is handled \
-elsewhere. For each hypothesis make the strategy concrete to THIS protocol, list \
-the preconditions that must all hold, and give calibrated estimates in [0,1] for \
-estProfit (fraction of at-risk value extractable) and plausibility (how likely \
-the preconditions hold). Return a JSON object with one array, "hypotheses"; each \
-element has: "lens" (collusion|sybil|principal-agent), "bugClass", "actors" \
-(array of names), "strategy", "preconditions" (array), "estProfit" (number), \
-"plausibility" (number), "rationale". No markdown fences.\
-"""
-
-
-def _enrich_with_llm(
-    skeleton: list[AdversaryHypothesis],
-    actors: dict,
-    threat_model: dict,
-    fingerprint: dict,
-    *,
-    output_dir: Path | None = None,
-) -> list[AdversaryHypothesis]:
-    """Ask the LLM to add concrete, protocol-specific hypotheses.
-
-    Returns **only the new** entries (source="llm"); on any failure returns an
-    empty list so the deterministic skeleton stands alone (graceful degradation).
-    """
-    from audit_core.llm import available, complete_json, model_for_task
-
-    if not available():
-        _log("LLM backend not available, keeping deterministic skeleton only")
-        return []
-
-    context = {
-        "actors": actors.get("actors", []),
-        "authModel": actors.get("authModel", ""),
-        "category": fingerprint.get("category", ""),
-        "topBugClasses": threat_model.get("topBugClasses", []),
-        "skeleton": [
-            {"lens": h.lens, "actors": h.actors, "strategy": h.strategy}
-            for h in skeleton
-        ],
-    }
-    user_prompt = (
-        "## Protocol context\n\n```json\n"
-        + json.dumps(context, indent=2)[:12000]
-        + "\n```\n\nEnrich and expand the adversary hypotheses. Do not duplicate "
-        "the skeleton verbatim; make each concrete to this protocol."
-    )
-
-    try:
-        raw = complete_json(
-            _ENRICH_SYSTEM,
-            user_prompt,
-            schema={
-                "type": "object",
-                "properties": {"hypotheses": {"type": "array", "items": {"type": "object"}}},
-            },
-            model=model_for_task("adversary_hypotheses"),
-        )
-    except RuntimeError as exc:
-        _log(f"LLM adversary enrichment failed: {exc}")
-        return []
-
-    items = raw.get("hypotheses", []) if isinstance(raw, dict) else (
-        raw if isinstance(raw, list) else []
-    )
-    out: list[AdversaryHypothesis] = []
-    for i, item in enumerate(items):
-        if not isinstance(item, dict):
-            continue
-        lens = str(item.get("lens", "")).strip().lower()
-        if lens not in _LENS_BUGCLASS:
-            continue  # drop 22.9 or anything off-scope
-        strategy = str(item.get("strategy", "")).strip()
-        if not strategy:
-            continue
-        est = _coerce_unit(item.get("estProfit"))
-        plaus = _coerce_unit(item.get("plausibility"))
-        actor_names = [str(x) for x in (item.get("actors") or []) if str(x).strip()]
-        hid = f"adv-{_LENS_BUGCLASS[lens]}-llm-{i + 1}"
-        out.append(AdversaryHypothesis(
-            id=hid,
-            lens=lens,
-            bugClass=_LENS_BUGCLASS[lens],
-            actors=actor_names,
-            strategy=strategy,
-            preconditions=[str(p) for p in (item.get("preconditions") or []) if str(p).strip()],
-            estProfit=est,
-            plausibility=plaus,
-            score=_clamp(est * plaus),
-            reviewRef=_review_ref(lens, hid, est),
-            rationale=str(item.get("rationale", "")).strip(),
-            confidence="candidate",
-            source="llm",
-        ))
-    save_raw(output_dir, "llm-adversary-hypotheses", json.dumps(raw, indent=2))
-    _log(f"LLM enrichment added {len(out)} adversary hypotheses")
-    return out
-
-
-def _coerce_unit(value: object) -> float:
-    if isinstance(value, bool):
-        return 0.0
-    if isinstance(value, (int, float)):
-        return _clamp(float(value))
-    return 0.0
-
-
 # ── orchestrator ─────────────────────────────────────────────────────────────
 
 def _rank_topk(
@@ -467,7 +350,6 @@ def run_adversary_hypotheses(
     value_flow: dict | None = None,
     threat_model: dict | None = None,
     top_k: int = 12,
-    llm: bool = False,
     output_dir: Path | None = None,
 ) -> dict:
     """Elicit adversary hypotheses for the collusion (22.3), sybil (22.6) and
@@ -479,7 +361,6 @@ def run_adversary_hypotheses(
     """
     _log("starting adversary-hypothesis elicitation")
     fp = fingerprint or {}
-    tm = threat_model or {}
     actor_list = [a for a in (actors or {}).get("actors", []) if isinstance(a, dict)]
 
     marker_text = " ".join((
@@ -499,11 +380,6 @@ def run_adversary_hypotheses(
     hypotheses += _principal_agent_hypotheses(actor_list, signals)
     applicable = {h.lens for h in hypotheses}
 
-    if llm:
-        hypotheses += _enrich_with_llm(
-            hypotheses, actors or {}, tm, fp, output_dir=output_dir,
-        )
-
     hypotheses = _rank_topk(hypotheses, top_k, applicable)
 
     status = "run" if actors is not None else "planned"
@@ -515,7 +391,7 @@ def run_adversary_hypotheses(
         "into manual review. Quantifiable entries (estProfit high) additionally "
         "hand off to the profitability ledger / incentive-simulation harness. "
         "Auction / mechanism gaming (22.9) is handled by the equilibrium solver, "
-        "not here. Without --llm this is the deterministic taxonomy skeleton."
+        "not here. This is the deterministic taxonomy skeleton."
     )
     result = AdversaryHypotheses(
         status=status,

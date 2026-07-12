@@ -475,114 +475,6 @@ def _collect_sources(repo: Path, *, max_chars: int = 120_000) -> str:
     return "\n\n".join(parts)
 
 
-def generate_report_drafts_llm(
-    repo: Path,
-    pre_filled: list[PreFilledFinding],
-    fingerprint: dict,
-    *,
-    output_dir: Path | None = None,
-) -> int:
-    """Generate report draft sections for pre-filled findings via LLM.
-
-    Mutates ``pre_filled`` in place, enriching empty description/impact/
-    attackScenario/recommendation fields.  Returns the number of findings
-    successfully enriched.
-    """
-    from audit_core.llm import available, complete_json, model_for_task
-
-    if not available():
-        _log("LLM backend not available, skipping report draft generation")
-        return 0
-
-    if not pre_filled:
-        return 0
-
-    source_text = _collect_sources(repo)
-    if not source_text:
-        _log("no Solidity sources found for LLM report drafts")
-        return 0
-
-    # ── build user prompt ───────────────────────────────────────────────
-    findings_block: list[dict] = []
-    for idx, pf in enumerate(pre_filled):
-        findings_block.append({
-            "index": idx,
-            "assignedId": pf.assignedId,
-            "title": pf.title,
-            "severity": pf.severity,
-            "affectedCode": pf.affectedCode,
-            "rootCause": pf.rootCause,
-            "impact": pf.impact,
-            "attackScenario": pf.attackScenario,
-            "recommendation": pf.recommendation,
-        })
-
-    user_parts = [f"## Solidity Source\n\n{source_text}"]
-
-    if fingerprint:
-        fp_summary = {
-            k: fingerprint[k]
-            for k in (
-                "protocol", "category", "ercsDetected",
-                "compositionModel", "unusualPatterns",
-            )
-            if k in fingerprint
-        }
-        if fp_summary:
-            user_parts.append(
-                "## Fingerprint\n\n```json\n"
-                + json.dumps(fp_summary, indent=2)
-                + "\n```"
-            )
-
-    user_parts.append(
-        "## Findings to Draft\n\n```json\n"
-        + json.dumps(findings_block, indent=2)[:12000]
-        + "\n```"
-    )
-
-    user_prompt = "\n\n".join(user_parts)
-
-    try:
-        result = complete_json(
-            _REPORT_DRAFT_LLM_SYSTEM, user_prompt,
-            model=model_for_task("report_drafts"),
-        )
-    except Exception:
-        _log("LLM report draft generation failed")
-        return 0
-
-    drafts = result.get("findings", [])
-    if not drafts:
-        _log("LLM returned no drafts")
-        return 0
-
-    # ── map results back ────────────────────────────────────────────────
-    enriched = 0
-    for draft in drafts:
-        idx = draft.get("index")
-        if idx is None or not isinstance(idx, int) or idx < 0 or idx >= len(pre_filled):
-            continue
-        pf = pre_filled[idx]
-        changed = False
-        for field in ("description", "impact", "attackScenario", "recommendation"):
-            val = draft.get(field, "")
-            if val and isinstance(val, str):
-                # Only overwrite if current value is empty or very short
-                current = getattr(pf, field, "")
-                if not current or len(current) < 20:
-                    setattr(pf, field, val)
-                    changed = True
-        if changed:
-            enriched += 1
-
-    if output_dir:
-        save_raw(output_dir, "llm-report-drafts", json.dumps(result, indent=2))
-
-    _log(f"enriched {enriched}/{len(pre_filled)} findings with LLM drafts")
-    return enriched
-
-
 # ── Orchestrator ─────────────────────────────────────────────────────────
 
 
@@ -596,7 +488,6 @@ def run_automated_report_prep(
     validated_findings: dict,
     *,
     output_dir: Path | None = None,
-    llm: bool = False,
 ) -> ReportPrep:
     """Phase 8A orchestrator — run all automated report prep modules.
 
@@ -655,13 +546,6 @@ def run_automated_report_prep(
     # 8A.3
     _log("── 8A.3 Finding Template Pre-Fill ──")
     pre_filled = prefill_finding_templates(findings, id_mappings)
-
-    # 8A.6 — LLM Report Draft Generation (optional)
-    if llm:
-        _log("── 8A.6 LLM Report Draft Generation ──")
-        generate_report_drafts_llm(
-            repo, pre_filled, fingerprint, output_dir=output_dir,
-        )
 
     # 8A.4
     _log("── 8A.4 Platform Template Selection ──")

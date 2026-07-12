@@ -6,19 +6,21 @@
 
 ## Why
 
-audit-core has ~9 LLM-assisted steps — threat hypotheses, adversary hypotheses,
-invariant extraction, triage reasoning, PoC scaffolding, semgrep-rule synthesis,
-report drafts, severity calibration, and spec-drift analysis (see
-`llm.TASK_MODELS`). Today each one generates from the model's parametric memory
-alone. That is the classic **RAG gap**: the outputs are not grounded in a
+audit-core has ~9 generative-assist steps — threat hypotheses, adversary
+hypotheses, invariant extraction, triage reasoning, PoC scaffolding, semgrep-rule
+synthesis, report drafts, severity calibration, and spec-drift analysis. The
+framework never calls an LLM API for these: each is delivered under **posture B**
+— a `*_prepare` tool assembles a reasoning task deterministically and the
+connected MCP agent reasons over it. Today the agent reasons from its parametric
+memory alone. That is the classic **RAG gap**: the reasoning is not grounded in a
 curated, queryable knowledge base of historical vulnerabilities, exploit
-post-mortems, and prior audit findings — so they can drift, repeat stale
+post-mortems, and prior audit findings — so it can drift, repeat stale
 intuitions, and cannot cite where a claim came from.
 
-Retrieval-Augmented Generation closes that gap: **before** an LLM-assisted step
-builds its prompt, it *retrieves* the most relevant grounding from a knowledge
-base and injects it into the prompt with provenance. The model then reasons over
-real, cited evidence instead of memory.
+Retrieval-Augmented Generation closes that gap: **before** a prepare tool emits
+its task bundle, it *retrieves* the most relevant grounding from a knowledge base
+and injects it into the task with provenance. The agent then reasons over real,
+cited evidence instead of memory.
 
 ## What Noesis provides
 
@@ -57,8 +59,8 @@ capabilities) is opaque to audit-core.
 
 ## Configuration
 
-Same posture as `llm.py` and the other optional toolchains — **availability
-gated**, configured by environment variables, off by default:
+Same posture as the other optional toolchains — **availability gated**,
+configured by environment variables, off by default:
 
 | Variable          | Purpose                                       | Default      |
 |-------------------|-----------------------------------------------|--------------|
@@ -72,16 +74,16 @@ stack is never required for audit-core to run.
 
 ## How a step uses it
 
-The retrieval layer sits *in front of* the existing LLM call. Concretely, for a
-consumer like `adversary_hypotheses._enrich_with_llm`:
+The retrieval layer sits *in front of* the prepare step that builds the task
+bundle. Concretely, for a consumer like the adversary-hypotheses prepare tool:
 
 ```
-# before building the user prompt:
+# before assembling the task bundle:
 passages = rag.retrieve(query_for_this_step, k=rag.top_k())
 grounding = rag.context_block(passages)   # "" when nothing retrieved
 
-user_prompt = grounding + existing_prompt_body
-# ... existing llm.complete_json(...) call, unchanged ...
+task_context = grounding + existing_task_body
+# ... existing prepare-tool task assembly, unchanged ...
 ```
 
 `context_block` renders the passages as a citable preamble, e.g.:
@@ -107,8 +109,8 @@ returns nothing:
   it does now.
 
 `retrieve()` never raises to a caller — any network/parse error degrades to an
-empty result and is logged, mirroring how `llm.py` fails safe. RAG can only
-*add* grounding; it can never break or block a step.
+empty result and is logged, mirroring how the optional toolchains fail safe. RAG
+can only *add* grounding; it can never break or block a step.
 
 ## Rollout
 
@@ -116,7 +118,7 @@ empty result and is logged, mirroring how `llm.py` fails safe. RAG can only
 2. **First adapter PR (#1647):** `src/audit_core/rag.py` + wire one consumer
    (`adversary_hypotheses`) end-to-end, with gated tests (mocked HTTP) and the
    env config above.
-3. **Follow-up PRs:** wire the remaining LLM-assisted tasks — threat hypotheses,
+3. **Follow-up PRs:** wire the remaining generative-assist tasks — threat hypotheses,
    invariant extraction, triage reasoning, report drafts, severity calibration,
    spec drift — one focused PR each.
 

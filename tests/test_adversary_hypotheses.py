@@ -41,7 +41,6 @@ def _rows(result: dict) -> set[str]:
     return {h["bugClass"] for h in result["hypotheses"]}
 
 
-# ── deterministic skeleton (no LLM) ──────────────────────────────────────────
 
 def test_multi_actor_surfaces_every_applicable_lens(tmp_path):
     r = run_adversary_hypotheses(tmp_path, actors=ACTORS_MULTI)

@@ -24,7 +24,6 @@ from audit_core.phases.p7_severity_triage.semi_automated_calibration import (
     compute_immunefi_payout_band,
     detect_chains,
     flag_design_vs_impl,
-    generate_severity_calibration_llm,
     run_semi_automated_calibration,
     suggest_severity,
 )
@@ -908,9 +907,7 @@ class TestCLIIntegration:
         assert "chainDetection" in data["findings"][0]
 
 
-# ── LLM helpers ──────────────────────────────────────────────────────────
 
-LLM = "audit_core.llm"
 MOD = "audit_core.phases.p7_severity_triage.semi_automated_calibration"
 
 
@@ -962,179 +959,18 @@ class TestGenerateSeverityCalibrationLLM:
             ),
         ]
 
-    def test_enriches_findings(self, tmp_path: Path):
-        from unittest.mock import patch
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "Vault.sol").write_text("contract Vault { function deposit() {} }")
-        findings = self._make_findings()
-        llm_response = {
-            "findings": [
-                {"index": 0, "llmSeverity": "Critical", "severityReasoning": "Direct fund drain, no preconditions needed."},
-                {"index": 1, "llmSeverity": "High", "severityReasoning": "Stale oracle enables liquidation attacks."},
-            ]
-        }
-        with patch(f"{LLM}.available", return_value=True), \
-             patch(f"{LLM}.complete_json", return_value=llm_response):
-            count = generate_severity_calibration_llm(tmp_path, findings, SAMPLE_SCOPE)
-        assert count == 2
-        assert findings[0].llmSeverity == "Critical"
-        assert findings[0].severityReasoning == "Direct fund drain, no preconditions needed."
-        assert findings[1].llmSeverity == "High"
 
-    def test_skips_when_llm_unavailable(self, tmp_path: Path):
-        from unittest.mock import patch
-        findings = self._make_findings()
-        with patch(f"{LLM}.available", return_value=False):
-            count = generate_severity_calibration_llm(tmp_path, findings, SAMPLE_SCOPE)
-        assert count == 0
-        assert findings[0].llmSeverity == ""
 
-    def test_skips_empty_findings(self, tmp_path: Path):
-        from unittest.mock import patch
-        with patch(f"{LLM}.available", return_value=True):
-            count = generate_severity_calibration_llm(tmp_path, [], SAMPLE_SCOPE)
-        assert count == 0
 
-    def test_skips_when_no_sources(self, tmp_path: Path):
-        from unittest.mock import patch
-        findings = self._make_findings()
-        with patch(f"{LLM}.available", return_value=True):
-            count = generate_severity_calibration_llm(tmp_path, findings, SAMPLE_SCOPE)
-        assert count == 0
 
-    def test_ignores_invalid_index(self, tmp_path: Path):
-        from unittest.mock import patch
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "V.sol").write_text("contract V {}")
-        findings = self._make_findings()
-        llm_response = {
-            "findings": [
-                {"index": 99, "llmSeverity": "High", "severityReasoning": "Bad idx."},
-                {"index": 0, "llmSeverity": "High", "severityReasoning": "Valid."},
-            ]
-        }
-        with patch(f"{LLM}.available", return_value=True), \
-             patch(f"{LLM}.complete_json", return_value=llm_response):
-            count = generate_severity_calibration_llm(tmp_path, findings, SAMPLE_SCOPE)
-        assert count == 1
-        assert findings[0].llmSeverity == "High"
-        assert findings[1].llmSeverity == ""
 
-    def test_ignores_invalid_severity(self, tmp_path: Path):
-        from unittest.mock import patch
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "V.sol").write_text("contract V {}")
-        findings = self._make_findings()
-        llm_response = {
-            "findings": [
-                {"index": 0, "llmSeverity": "MEGA", "severityReasoning": "Bad sev."},
-            ]
-        }
-        with patch(f"{LLM}.available", return_value=True), \
-             patch(f"{LLM}.complete_json", return_value=llm_response):
-            count = generate_severity_calibration_llm(tmp_path, findings, SAMPLE_SCOPE)
-        assert count == 0
-        assert findings[0].llmSeverity == ""
 
-    def test_ignores_empty_reasoning(self, tmp_path: Path):
-        from unittest.mock import patch
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "V.sol").write_text("contract V {}")
-        findings = self._make_findings()
-        llm_response = {
-            "findings": [
-                {"index": 0, "llmSeverity": "High", "severityReasoning": ""},
-            ]
-        }
-        with patch(f"{LLM}.available", return_value=True), \
-             patch(f"{LLM}.complete_json", return_value=llm_response):
-            count = generate_severity_calibration_llm(tmp_path, findings, SAMPLE_SCOPE)
-        assert count == 0
 
-    def test_handles_llm_exception(self, tmp_path: Path):
-        from unittest.mock import patch
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "V.sol").write_text("contract V {}")
-        findings = self._make_findings()
-        with patch(f"{LLM}.available", return_value=True), \
-             patch(f"{LLM}.complete_json", side_effect=RuntimeError("boom")):
-            count = generate_severity_calibration_llm(tmp_path, findings, SAMPLE_SCOPE)
-        assert count == 0
-        assert findings[0].llmSeverity == ""
 
-    def test_saves_raw_output(self, tmp_path: Path):
-        from unittest.mock import patch
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "V.sol").write_text("contract V {}")
-        out = tmp_path / "out"
-        out.mkdir()
-        findings = self._make_findings()
-        llm_response = {
-            "findings": [
-                {"index": 0, "llmSeverity": "Critical", "severityReasoning": "Direct fund drain."},
-            ]
-        }
-        with patch(f"{LLM}.available", return_value=True), \
-             patch(f"{LLM}.complete_json", return_value=llm_response):
-            generate_severity_calibration_llm(tmp_path, findings, SAMPLE_SCOPE, output_dir=out)
-        saved = list(out.rglob("*llm-severity-calibration*"))
-        assert len(saved) == 1
 
-    def test_handles_empty_llm_response(self, tmp_path: Path):
-        from unittest.mock import patch
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "V.sol").write_text("contract V {}")
-        findings = self._make_findings()
-        with patch(f"{LLM}.available", return_value=True), \
-             patch(f"{LLM}.complete_json", return_value={}):
-            count = generate_severity_calibration_llm(tmp_path, findings, SAMPLE_SCOPE)
-        assert count == 0
 
 
 class TestRunCalibrationLLM:
-    def test_orchestrator_calls_llm_when_enabled(self, tmp_path: Path):
-        from unittest.mock import patch
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "V.sol").write_text("contract V {}")
-        llm_response = {
-            "findings": [
-                {"index": 0, "llmSeverity": "Critical", "severityReasoning": "Fund drain."},
-                {"index": 1, "llmSeverity": "High", "severityReasoning": "Oracle abuse."},
-                {"index": 2, "llmSeverity": "Medium", "severityReasoning": "Stale data."},
-                {"index": 3, "llmSeverity": "Low", "severityReasoning": "Minor."},
-            ]
-        }
-        with patch(f"{LLM}.available", return_value=True), \
-             patch(f"{LLM}.complete_json", return_value=llm_response):
-            result = run_semi_automated_calibration(
-                tmp_path,
-                {"findings": SAMPLE_PREP_FINDINGS},
-                SAMPLE_VALIDATED_FINDINGS,
-                SAMPLE_THREAT_MODEL,
-                SAMPLE_SCOPE,
-                llm=True,
-            )
-        assert result.findings[0].llmSeverity == "Critical"
-        assert result.findings[0].severityReasoning == "Fund drain."
-
-    def test_orchestrator_skips_llm_when_disabled(self, tmp_path: Path):
-        result = run_semi_automated_calibration(
-            tmp_path,
-            {"findings": SAMPLE_PREP_FINDINGS},
-            SAMPLE_VALIDATED_FINDINGS,
-            SAMPLE_THREAT_MODEL,
-            SAMPLE_SCOPE,
-            llm=False,
-        )
-        assert result.findings[0].llmSeverity == ""
 
     def test_orchestrator_default_no_llm(self, tmp_path: Path):
         result = run_semi_automated_calibration(
