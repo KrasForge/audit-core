@@ -3104,6 +3104,31 @@ def _render_economic_modeling(d: dict) -> str:
     if violations:
         parts.append(f"**Invariant Violations (simulation):** {violations}")
 
+    # 6D.8 token sink/source sweep (cadCAD / TokenSPICE)
+    tss = d.get("tokenSinkSource", {})
+    if tss:
+        parts.append(_h2("6D.8 Token Sink/Source Sweep (cadCAD / TokenSPICE)"))
+        if tss.get("cadcadScript"):
+            parts.append(f"**cadCAD script:** {_code(tss['cadcadScript'])}")
+        if tss.get("tokenspiceScript"):
+            parts.append(f"**TokenSPICE script:** {_code(tss['tokenspiceScript'])}")
+        sp = tss.get("sweepParameters", [])
+        if sp:
+            parts.append(
+                f"**Sweep Parameters:** {', '.join(p.get('name', '') for p in sp)}")
+        ran = [b for b, k in (("cadCAD", "cadcadRan"),
+                              ("TokenSPICE", "tokenspiceRan")) if tss.get(k)]
+        parts.append(f"**Backends run:** {', '.join(ran) or '— (scaffold-only)'}")
+        if ran:
+            runway = tss.get("minRunwayPeriods", -1)
+            parts.append(
+                f"**Scenarios:** {tss.get('scenarios', 0)} | "
+                f"**Insolvent:** {tss.get('insolventScenarios', 0)} | "
+                f"**Min runway:** "
+                f"{'sustainable' if runway == -1 else f'{runway} periods'}")
+        if tss.get("notes"):
+            parts.append(f"**Notes:** {tss['notes']}")
+
     notes = d.get("notes", "")
     if notes:
         parts.append(f"\n---\n**Notes:** {notes}")

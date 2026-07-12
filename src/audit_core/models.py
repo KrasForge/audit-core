@@ -5096,6 +5096,36 @@ class RadCadSimulationReport(_Artefact):
     notes: str = ""
 
 
+@dataclass
+class SinkSourceParameter:
+    name: str = ""
+    values: list[str] = field(default_factory=list)
+    description: str = ""
+
+
+@dataclass
+class TokenSinkSourceReport(_Artefact):
+    """6D.8 — higher-resolution token sink/source sweep via the gated cadCAD /
+    TokenSPICE backends, complementing the deterministic 5D 22.11 runway model.
+
+    Follows the 6D.7 radCAD posture: a runnable script per backend is always
+    scaffolded; a backend is only *executed* (and a compact summary ingested)
+    when it is importable, else the report stays scaffold-only — so a sandbox
+    without cadCAD / TokenSPICE keeps the suite green."""
+
+    protocol: str = ""
+    sweepParameters: list[SinkSourceParameter] = field(default_factory=list)
+    cadcadScript: str = ""
+    tokenspiceScript: str = ""
+    cadcadRan: bool = False
+    tokenspiceRan: bool = False
+    # ingested from a backend run (scaffold defaults when neither ran):
+    scenarios: int = 0                # swept parameter scenarios
+    insolventScenarios: int = 0       # scenarios where the reward pool is drained
+    minRunwayPeriods: int = -1        # min pool-exhaustion horizon (-1 => sustainable)
+    notes: str = ""
+
+
 # ── Economic Modeling — Consolidated Report ───────────────────────────
 
 
@@ -5117,6 +5147,9 @@ class EconomicModelingReport(_Artefact):
     ercProperties: ErcPropertiesReport = field(default_factory=ErcPropertiesReport)
     radCadSimulation: RadCadSimulationReport = field(
         default_factory=RadCadSimulationReport
+    )
+    tokenSinkSource: TokenSinkSourceReport = field(
+        default_factory=TokenSinkSourceReport
     )
     notes: str = ""
 
