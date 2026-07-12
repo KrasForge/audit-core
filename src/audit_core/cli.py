@@ -5535,6 +5535,10 @@ def _cmd_remediation_finalize(args: argparse.Namespace) -> None:
         getattr(args, "status_overrides", None), p9_dir / "status-overrides.json",
         None, "status-overrides.json",
     )
+    # optional posture-B fix-review verdicts overlay — a note hint only.
+    rootcause_verdicts = _load_json(
+        None, p9_dir / "rootcause-verdicts.json", None, "rootcause-verdicts.json",
+    )
 
     result = run_manual_remediation(
         repo, remediation, review,
@@ -5543,6 +5547,7 @@ def _cmd_remediation_finalize(args: argparse.Namespace) -> None:
         date=args.date or "",
         verified_commit_range=args.commit_range or "",
         status_overrides=overrides or None,
+        rootcause_verdicts=rootcause_verdicts or None,
         output_dir=p9_dir,
     )
 

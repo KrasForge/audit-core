@@ -138,14 +138,39 @@ _LEGACY_POC_RESULT: dict[str, str] = {
 }
 
 
+def _verdicts_by_id(overlay: dict | None) -> dict[str, dict]:
+    """Index the fix-review overlay (``{"verdicts": [...]}`` or a bare list/map)
+    by findingId, so ``derive_statuses`` can look up a verdict per finding."""
+    if not overlay:
+        return {}
+    rows = overlay.get("verdicts") if isinstance(overlay, dict) else overlay
+    if isinstance(overlay, dict) and rows is None:
+        # already keyed by findingId
+        return {str(k): v for k, v in overlay.items() if isinstance(v, dict)}
+    out: dict[str, dict] = {}
+    for r in rows or []:
+        if isinstance(r, dict) and r.get("findingId"):
+            out[str(r["findingId"])] = r
+    return out
+
+
 def derive_statuses(
     remediation: dict,
     review: RemediationReview,
     findings: dict,
     overrides: dict | None = None,
+    rootcause_verdicts: dict | None = None,
 ) -> list[RemediationStatus]:
-    """9C.1/9C.2 — per-finding status + accept/reject verdict."""
+    """9C.1/9C.2 — per-finding status + accept/reject verdict.
+
+    *rootcause_verdicts* (from the Phase-9 posture-B fix-review overlay, keyed by
+    findingId) is a *hint only*: a ``symptom-only`` / ``new-issue`` agent verdict
+    is appended to the derived status note so the auditor sees it, but it never
+    changes the derived status or accept/reject — the accountable decision stays
+    with the auditor (and their ``status_overrides``).
+    """
     overrides = overrides or {}
+    verdicts = _verdicts_by_id(rootcause_verdicts)
     fixes = _fix_status_map(remediation)
     review_map = {r.findingId: r for r in review.reviews}
 
@@ -225,6 +250,18 @@ def derive_statuses(
                 note = "regression suite fails after the fix"
         else:  # acknowledged / unreviewed
             verdict = ""
+
+        # Surface a concerning agent fix-review verdict as a note hint, without
+        # changing the derived status/verdict. (posture-B fix-review overlay)
+        rc = verdicts.get(fid)
+        if isinstance(rc, dict) and rc.get("rootCauseVerdict") in (
+            "symptom-only", "new-issue"
+        ):
+            hint = f"root-cause review: {rc['rootCauseVerdict']}"
+            rationale = str(rc.get("rootCauseRationale", "")).strip()
+            if rationale:
+                hint += f" — {rationale}"
+            note = f"{note}; {hint}" if note else hint
 
         statuses.append(RemediationStatus(
             findingId=fid, status=status, verdict=verdict, note=note,
@@ -314,6 +351,7 @@ def run_manual_remediation(
     date: str = "",
     verified_commit_range: str = "",
     status_overrides: dict | None = None,
+    rootcause_verdicts: dict | None = None,
     output_dir: Path | None = None,
 ) -> Remediation:
     """Phase 9C — finalise remediation.json from 9A + 9B artefacts."""
@@ -330,6 +368,7 @@ def run_manual_remediation(
 
     rem.statuses = derive_statuses(
         remediation, review, findings, overrides=status_overrides,
+        rootcause_verdicts=rootcause_verdicts,
     )
     rem.residualRisks = derive_residual_risks(
         rem.statuses, findings, owner=residual_owner,

@@ -27,6 +27,34 @@ def test_derive_statuses_fixed() -> None:
     assert statuses[0].verdict == "accept"
 
 
+def test_rootcause_verdict_hint_appends_note_without_changing_status() -> None:
+    # A "symptom-only" agent verdict surfaces as a note hint but must NOT change
+    # the derived status/verdict — the accountable decision stays with the auditor.
+    remediation = {"fixes": [
+        {"findingId": "H-01", "status": "fix-identified", "rootCauseAddressed": True},
+    ]}
+    from audit_core.models import RemediationReview
+    overlay = {"verdicts": [{"findingId": "H-01", "rootCauseVerdict": "symptom-only",
+                             "rootCauseRationale": "guards entry, not invariant"}]}
+    statuses = derive_statuses(remediation, RemediationReview(), {},
+                               rootcause_verdicts=overlay)
+    assert statuses[0].status == "fixed"       # unchanged
+    assert statuses[0].verdict == "accept"     # unchanged
+    assert "root-cause review: symptom-only" in statuses[0].note
+    assert "guards entry" in statuses[0].note
+
+
+def test_rootcause_verdict_fixed_adds_no_note() -> None:
+    remediation = {"fixes": [
+        {"findingId": "H-01", "status": "fix-identified", "rootCauseAddressed": True},
+    ]}
+    from audit_core.models import RemediationReview
+    overlay = {"verdicts": [{"findingId": "H-01", "rootCauseVerdict": "fixed-root-cause"}]}
+    statuses = derive_statuses(remediation, RemediationReview(), {},
+                               rootcause_verdicts=overlay)
+    assert statuses[0].note == ""  # a clean verdict adds no hint
+
+
 def test_derive_statuses_acknowledged() -> None:
     remediation = {"fixes": [{"findingId": "H-01", "status": "no-fix-found"}]}
     from audit_core.models import RemediationReview

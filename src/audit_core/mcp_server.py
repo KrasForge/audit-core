@@ -4543,11 +4543,13 @@ async def remediation_finalize(
     if not findings.get("findings"):
         findings = _upstream(o, "p7_severity_triage", "triaged-findings.json")
     scope = _upstream(o, "p0_scoping", "scope.json")
+    rootcause_verdicts = _upstream(o, "p9_remediation", "rootcause-verdicts.json")
     result = run_manual_remediation(
         r, remediation, review,
         findings=findings, scope=scope,
         auditor=auditor, date=date, verified_commit_range=commit_range,
         status_overrides=status_overrides or None,
+        rootcause_verdicts=rootcause_verdicts or None,
         output_dir=p9,
     )
     return await _write_and_return(p9 / "remediation.json", result.to_dict(), ctx)
