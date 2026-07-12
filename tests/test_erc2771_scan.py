@@ -1,0 +1,182 @@
+"""Golden fixtures and wiring tests for the ERC-2771 erc2771-scan pass (2.11)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+from audit_core.phases.p3_automated_triage.erc2771_scan import find_erc2771_issues
+
+# Bad: the same authorization path reads the meta-tx sender with _msgSender()
+# but gates on a raw msg.sender equality — inconsistent identity.
+BAD_MIXED_IDENTITY = """
+contract Vault is ERC2771Context {
+    address public owner;
+    mapping(address => uint256) public balance;
+
+    function withdraw(uint256 amount) external {
+        require(msg.sender == owner, "not owner");
+        balance[_msgSender()] -= amount;
+        payable(_msgSender()).transfer(amount);
+    }
+}
+"""
+
+# Bad: the trusted forwarder is settable post-deploy.
+BAD_MUTABLE_FORWARDER = """
+contract Relayed is ERC2771Context {
+    address public trustedForwarder;
+
+    function setTrustedForwarder(address f) external {
+        trustedForwarder = f;
+    }
+
+    function isTrustedForwarder(address f) public view returns (bool) {
+        return f == trustedForwarder;
+    }
+}
+"""
+
+# Bad: a _msgSender() override slices the appended sender off calldata with no
+# minimum-length guard.
+BAD_NO_LENGTH_GUARD = """
+contract MetaTx {
+    function _msgSender() internal view returns (address sender) {
+        assembly {
+            sender := shr(96, calldataload(sub(calldatasize(), 20)))
+        }
+    }
+}
+"""
+
+# Good: correct single-forwarder OpenZeppelin ERC2771Context usage — the
+# forwarder is immutable (set only in the constructor), the override guards on
+# msg.data.length >= 20, and authorization is consistently on _msgSender().
+GOOD_OZ_CONTEXT = """
+contract ERC2771Context {
+    address private immutable _trustedForwarder;
+
+    constructor(address trustedForwarder_) {
+        _trustedForwarder = trustedForwarder_;
+    }
+
+    function isTrustedForwarder(address forwarder) public view returns (bool) {
+        return forwarder == _trustedForwarder;
+    }
+
+    function _msgSender() internal view returns (address sender) {
+        if (isTrustedForwarder(msg.sender) && msg.data.length >= 20) {
+            assembly {
+                sender := shr(96, calldataload(sub(calldatasize(), 20)))
+            }
+        } else {
+            return msg.sender;
+        }
+    }
+
+    function _msgData() internal view returns (bytes calldata) {
+        if (isTrustedForwarder(msg.sender) && msg.data.length >= 20) {
+            return msg.data[:msg.data.length - 20];
+        } else {
+            return msg.data;
+        }
+    }
+}
+
+contract Vault is ERC2771Context {
+    address public owner;
+    mapping(address => uint256) public balance;
+
+    function withdraw(uint256 amount) external {
+        require(_msgSender() == owner, "not owner");
+        balance[_msgSender()] -= amount;
+        payable(_msgSender()).transfer(amount);
+    }
+}
+"""
+
+# Not an ERC-2771 contract at all — must be ignored even though it uses
+# msg.sender in an auth check.
+NOT_2771 = """
+contract Token {
+    address public owner;
+    function rescue() external {
+        require(msg.sender == owner, "not owner");
+    }
+}
+"""
+
+
+def _shapes(src: str) -> set[str]:
+    return {i.shape for i in find_erc2771_issues([("C.sol", src)])}
+
+
+def test_mixed_identity_flagged():
+    assert "erc2771-mixed-identity" in _shapes(BAD_MIXED_IDENTITY)
+
+
+def test_mutable_forwarder_flagged():
+    assert "erc2771-mutable-forwarder" in _shapes(BAD_MUTABLE_FORWARDER)
+
+
+def test_no_length_guard_flagged():
+    assert "erc2771-msgsender-no-length-guard" in _shapes(BAD_NO_LENGTH_GUARD)
+
+
+def test_immutable_forwarder_not_flagged():
+    # The forwarder is set only in the constructor (immutable) — a constructor
+    # is not a `function`, so no settable-forwarder finding.
+    assert "erc2771-mutable-forwarder" not in _shapes(GOOD_OZ_CONTEXT)
+
+
+def test_guarded_override_not_flagged():
+    # The override guards the slice on msg.data.length >= 20.
+    assert "erc2771-msgsender-no-length-guard" not in _shapes(GOOD_OZ_CONTEXT)
+
+
+def test_good_oz_context_quiet():
+    # Correct single-forwarder OZ usage raises nothing.
+    assert _shapes(GOOD_OZ_CONTEXT) == set()
+
+
+def test_istrustedforwarder_arg_not_mixed_identity():
+    # `isTrustedForwarder(msg.sender)` passes msg.sender as an argument — that is
+    # a legitimate gate, not a raw msg.sender authorization equality.
+    assert "erc2771-mixed-identity" not in _shapes(GOOD_OZ_CONTEXT)
+
+
+def test_non_2771_ignored():
+    assert _shapes(NOT_2771) == set()
+
+
+def _repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "Vault.sol").write_text(BAD_MIXED_IDENTITY)
+    return repo
+
+
+def test_cli_writes_static_analysis(tmp_path, monkeypatch):
+    from audit_core.cli import main
+
+    repo = _repo(tmp_path)
+    out = tmp_path / "out"
+    monkeypatch.setattr(
+        sys, "argv",
+        ["audit-core", "erc2771-scan", str(repo), "--output-dir", str(out)])
+    main()
+    sa = json.loads(
+        (out / "p3_automated_triage" / "static-analysis.json").read_text())
+    run = next(r for r in sa["runs"] if r["tool"] == "erc2771-scan")
+    assert any(f["detector"] == "erc2771-mixed-identity" for f in run["findings"])
+
+
+def test_mcp_tool_folds(tmp_path):
+    from audit_core.mcp_server import erc2771_scan
+
+    repo = _repo(tmp_path)
+    out = tmp_path / "out"
+    payload = asyncio.run(erc2771_scan(str(repo), str(out)))
+    assert any(r["tool"] == "erc2771-scan" for r in payload["runs"])

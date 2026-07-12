@@ -65,6 +65,7 @@ _PASSES: tuple[tuple[str, str, str], ...] = (
     ("xerc20-scan", "xerc20_scan", "scan_findings"),
     ("aa-ext-scan", "aa_ext_scan", "scan_findings"),
     ("erc3009-scan", "erc3009_scan", "scan_findings"),
+    ("erc2771-scan", "erc2771_scan", "scan_findings"),
 )
 
 
