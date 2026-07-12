@@ -21,6 +21,7 @@ from pathlib import Path
 from mcp.server.fastmcp import Context, FastMCP
 from pydantic import AnyUrl
 
+from audit_core import mcp_phases
 from audit_core.phase_inputs import load_phase_artifacts
 
 mcp = FastMCP(
@@ -4803,20 +4804,94 @@ def tools_report() -> dict:
     return report_dict()
 
 
+# ── Phase-based tool gating (see audit_core.mcp_phases) ─────────────────────
+#
+# Registered LAST so the snapshot below captures every tool (including the two
+# control tools). Gating is opt-in: _active_groups is None → the full set is
+# exposed (unchanged behaviour). ``set_phase`` narrows the live set to a phase
+# and notifies the client; ``--phase`` / AUDIT_CORE_MCP_PHASES do it at startup.
+
+
+@mcp.tool()
+def list_tool_groups() -> dict:
+    """List the MCP tool groups (audit phases + p3 scanner sub-groups) and which
+    are active.
+
+    Tools are grouped by audit phase (``p0``..``p10``), plus ``core`` utilities;
+    phase 3's ~54 source-level scanners are split into ``p3-scan:*`` sub-groups.
+    Use ``set_phase`` to narrow the visible tool set to the phase you are working
+    in (``scan_all`` in ``p3`` still runs every scanner). Returns each group with
+    its tool count and the currently active groups (``all`` = ungated)."""
+    summ = mcp_phases.groups_summary(_GROUP_MAP)
+    return {
+        "activeGroups": sorted(_active_groups) if _active_groups else "all",
+        "alwaysOn": sorted(mcp_phases.ALWAYS_ON_GROUPS),
+        "groups": {g: {"count": len(names), "tools": names} for g, names in sorted(summ.items())},
+    }
+
+
+@mcp.tool()
+async def set_phase(phase: str, ctx: Context | None = None) -> dict:
+    """Narrow the visible MCP tools to an audit phase (or restore the full set).
+
+    *phase* is a comma/space-separated selector: a phase (``p0``..``p10``), a
+    phase-3 scanner sub-group (``p3-scan:erc`` / ``:aa`` / ``:crypto`` / ``:core``,
+    or ``p3-scan`` for all of them), ``core``, or ``all`` to ungate. The always-on
+    ``core`` utilities and these control tools stay visible in every phase. No
+    capability is removed — switching phases re-exposes the others. The client is
+    notified of the change (tools/list_changed)."""
+    global _active_groups
+    _active_groups = mcp_phases.parse_phase_selector(phase)
+    _apply_gating()
+    if ctx is not None:
+        try:
+            await ctx.session.send_tool_list_changed()
+        except Exception:  # noqa: BLE001 — best-effort; static gating still applied
+            pass
+    return {
+        "activeGroups": sorted(_active_groups) if _active_groups else "all",
+        "visibleToolCount": len(mcp._tool_manager._tools),
+    }
+
+
+# Snapshot the full registry once, at import time, after every tool (including
+# the two above) is registered. All gating filters from this immutable snapshot.
+_ALL_TOOLS: dict = dict(mcp._tool_manager._tools)
+_GROUP_MAP: dict[str, str] = mcp_phases.build_group_map(_ALL_TOOLS)
+_active_groups: set[str] | None = None
+
+
+def _apply_gating() -> None:
+    """Set the live tool registry to the active groups' tools (or all)."""
+    if _active_groups is None:
+        mcp._tool_manager._tools = dict(_ALL_TOOLS)
+        return
+    keep = mcp_phases.active_tool_names(_GROUP_MAP, _active_groups)
+    mcp._tool_manager._tools = {n: t for n, t in _ALL_TOOLS.items() if n in keep}
+
+
 # ── Entrypoint ─────────────────────────────────────────────────────────
 
 
 def main() -> None:
     """Run the MCP server (stdio transport)."""
+    import os
     import sys
 
     # Allow --output-dir to set the resource root
-    global _resource_root
+    global _resource_root, _active_groups
     args = sys.argv[1:]
+    phase_selector = os.environ.get("AUDIT_CORE_MCP_PHASES")
     for i, arg in enumerate(args):
         if arg == "--output-dir" and i + 1 < len(args):
             _resource_root = Path(args[i + 1]).resolve()
-            break
+        elif arg == "--phase" and i + 1 < len(args):
+            phase_selector = args[i + 1]
+
+    # Opt-in phase gating: narrow the exposed tools to the selected phase(s).
+    # Unset / "all" leaves the full surface exposed (unchanged behaviour).
+    _active_groups = mcp_phases.parse_phase_selector(phase_selector)
+    _apply_gating()
 
     mcp.run()
 

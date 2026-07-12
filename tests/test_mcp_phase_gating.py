@@ -1,0 +1,111 @@
+"""Tests for phase-based MCP tool gating (audit_core.mcp_phases + server wiring)."""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+from audit_core import mcp_phases as mp
+
+
+# ── pure classifier / selector logic ────────────────────────────────────────
+class TestGroupFor:
+    def test_phase_from_description(self):
+        assert mp.group_for("surface_scan", "Phase 1 — classify protocol") == "p1"
+        assert mp.group_for("severity_triage", "Phase 7 severity") == "p7"
+
+    def test_p3_scanner_subgrouped(self):
+        assert mp.group_for("oracle_scan", "Phase 3.1.7 — oracle") == "p3-scan:core"
+        assert mp.group_for("erc20_scan", "Phase 3.1.27 — ERC20") == "p3-scan:erc"
+        assert mp.group_for("aa_scan", "Phase 3.1.37 — ERC-4337") == "p3-scan:aa"
+        assert mp.group_for("fiat_shamir_scan", "Phase 3.1.50 — Frozen Heart") == "p3-scan:crypto"
+
+    def test_p3_non_scanner_stays_p3(self):
+        assert mp.group_for("scan_all", "Phase 3.1.26 — run every detector") == "p3"
+        assert mp.group_for("triage_workflow", "Phase 3.2 triage") == "p3"
+
+    def test_unlabeled_is_core(self):
+        assert mp.group_for("list_artifacts", "List the artifacts") == "core"
+        assert mp.group_for("set_phase", "Narrow the visible tools") == "core"
+
+
+class TestParseSelector:
+    def test_none_and_all(self):
+        assert mp.parse_phase_selector(None) is None
+        assert mp.parse_phase_selector("") is None
+        assert mp.parse_phase_selector("all") is None
+
+    def test_single_and_multi(self):
+        assert mp.parse_phase_selector("p3") == {"p3"}
+        assert mp.parse_phase_selector("p1, p2 p3") == {"p1", "p2", "p3"}
+        assert mp.parse_phase_selector("p3-scan:erc") == {"p3-scan:erc"}
+
+
+class TestActiveToolNames:
+    _GM = {
+        "surface_scan": "p1", "scan_all": "p3", "oracle_scan": "p3-scan:core",
+        "erc20_scan": "p3-scan:erc", "list_artifacts": "core",
+    }
+
+    def test_phase_includes_core_excludes_scanners(self):
+        keep = mp.active_tool_names(self._GM, {"p3"})
+        assert "scan_all" in keep and "list_artifacts" in keep       # p3 + always-on core
+        assert "oracle_scan" not in keep and "surface_scan" not in keep
+
+    def test_p3_scan_umbrella_matches_all_subgroups(self):
+        keep = mp.active_tool_names(self._GM, {"p3-scan"})
+        assert {"oracle_scan", "erc20_scan"} <= keep
+        assert "scan_all" not in keep  # umbrella is scanners only, not p3 orchestration
+
+    def test_specific_subgroup(self):
+        keep = mp.active_tool_names(self._GM, {"p3-scan:erc"})
+        assert "erc20_scan" in keep and "oracle_scan" not in keep
+
+    def test_classification_is_total(self):
+        from audit_core.mcp_server import _ALL_TOOLS, _GROUP_MAP
+        assert set(_GROUP_MAP) == set(_ALL_TOOLS)
+        assert all(g for g in _GROUP_MAP.values())
+
+
+# ── live-server gating (mutates module state — restored in a fixture) ────────
+@pytest.fixture
+def server_gating():
+    import audit_core.mcp_server as m
+    yield m
+    m._active_groups = None
+    m._apply_gating()  # always restore the full surface
+
+
+class TestServerGating:
+    def test_default_is_full_surface(self, server_gating):
+        m = server_gating
+        m._active_groups = None
+        m._apply_gating()
+        assert len(m.mcp._tool_manager._tools) == len(m._ALL_TOOLS)
+
+    def test_gate_to_p3_hides_scanners_keeps_controls(self, server_gating):
+        m = server_gating
+        m._active_groups = mp.parse_phase_selector("p3")
+        m._apply_gating()
+        vis = m.mcp._tool_manager._tools
+        assert "scan_all" in vis and "set_phase" in vis and "list_tool_groups" in vis
+        assert "oracle_scan" not in vis and "surface_scan" not in vis
+        assert len(vis) < len(m._ALL_TOOLS)
+
+    def test_set_phase_tool_roundtrip(self, server_gating):
+        m = server_gating
+        res = asyncio.run(m.set_phase("p7", ctx=None))
+        assert res["activeGroups"] == ["p7"]
+        assert res["visibleToolCount"] == len(m.mcp._tool_manager._tools)
+        # restore via the tool itself
+        res2 = asyncio.run(m.set_phase("all", ctx=None))
+        assert res2["activeGroups"] == "all"
+        assert res2["visibleToolCount"] == len(m._ALL_TOOLS)
+
+    def test_list_tool_groups(self, server_gating):
+        m = server_gating
+        out = m.list_tool_groups()
+        assert "p3" in out["groups"] and "p3-scan:erc" in out["groups"]
+        assert out["groups"]["p3-scan:core"]["count"] > 0
+        assert "core" in out["alwaysOn"]

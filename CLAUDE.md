@@ -44,6 +44,13 @@ only the load-bearing tools.
   Every source-level detector is a `*_scan` MCP tool / `*-scan` CLI subcommand
   that folds into `p3_automated_triage/static-analysis.json`; `scan_all` runs
   them all at once.
+- **Phase gating (keep the surface small).** The MCP server tags every tool by
+  phase; call **`set_phase("p3")`** (or `p0`..`p10`, `core`, `all`) to narrow the
+  visible set to the phase you're in — p3 drops from ~61 tools to ~16, and the
+  ~54 individual scanners split into `p3-scan:{core,erc,aa,crypto}` sub-groups you
+  opt into only for targeted re-runs (`scan_all` stays visible). `list_tool_groups`
+  shows the groups; nothing is removed, it's one `set_phase` away. You can also
+  start the server pre-gated with `--phase p3` / `AUDIT_CORE_MCP_PHASES=p3`.
 - **Ecosystem packs** (non-EVM) are self-contained under `src/audit_core/<pack>/`
   and expose `<pack>-*` subcommands (Solana, Cairo, Move, CosmWasm, ink!,
   Soroban, Stylus, Sway, TON, Cardano, rust_wasm) — fingerprint, detect,

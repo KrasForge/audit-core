@@ -149,6 +149,8 @@ def test_all_tools_registered() -> None:
         "list_artifacts",
         "list_external_servers", "check_external_server_env",
         "tools_report",
+        # phase-gating control tools (audit_core.mcp_phases)
+        "list_tool_groups", "set_phase",
     ]
     for name in expected:
         assert name in tools, f"missing tool: {name}"

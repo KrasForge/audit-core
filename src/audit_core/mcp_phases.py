@@ -1,0 +1,106 @@
+"""Phase-based tool gating for the audit-core MCP server.
+
+The server exposes ~180 tools. Driven end-to-end that is a lot of surface for an
+MCP client to hold at once, so tools are tagged into **groups** — one per audit
+phase (``p0``..``p10``), plus the ``core`` utilities — and the client can narrow
+the visible set to the phase it is working in via the ``set_phase`` tool (or the
+``--phase`` / ``AUDIT_CORE_MCP_PHASES`` startup selector).
+
+Phase 3 (automated triage) is the one fat phase — ~54 of its tools are the
+individual source-level ``*_scan`` producers. Since ``scan_all`` runs them all
+anyway, those are split off into ``p3-scan:*`` sub-groups (by vulnerability
+domain), leaving ``p3`` itself as the small orchestration set. Every other phase
+is already small enough to gate as-is.
+
+Gating is **opt-in**: with no phase selected the full set is exposed (unchanged
+behaviour). Nothing is ever deleted — a hidden tool is one ``set_phase`` away.
+"""
+
+from __future__ import annotations
+
+import re
+
+# Groups always visible regardless of the active phase, so the control tools and
+# cross-phase utilities are never stranded.
+ALWAYS_ON_GROUPS = frozenset({"core"})
+
+# p3 ``*_scan`` producers are bucketed by vulnerability domain. Ordered: the
+# first matching domain wins, so more specific keys (account-abstraction) are
+# listed before the broad ERC/token ones. Anything unmatched falls to "core".
+_P3_SCAN_DOMAINS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("aa", ("aa_scan", "aa_ext", "modular_account", "account_compat",
+            "account_sig", "safe_module", "eip7702")),
+    ("erc", ("erc20", "erc2771", "erc3009", "permit", "vault", "token",
+             "xerc20", "tba", "signature", "nft")),
+    ("crypto", ("precompile_crypto", "fiat_shamir", "checkpoint", "transient",
+                "zk", "cross_chain", "hook", "restaking", "intent",
+                "attested", "vyper", "code_hygiene", "process_defect",
+                "composability", "integration_packs")),
+)
+
+
+def _p3_scan_domain(name: str) -> str:
+    for domain, keys in _P3_SCAN_DOMAINS:
+        if any(k in name for k in keys):
+            return domain
+    return "core"
+
+
+def group_for(name: str, description: str | None) -> str:
+    """Return the gating group id for a tool, e.g. ``p1`` / ``p3-scan:erc`` / ``core``."""
+    m = re.search(r"Phase\s+(\d+)", description or "")
+    phase = f"p{m.group(1)}" if m else None
+    if phase == "p3" and name.endswith("_scan"):
+        return f"p3-scan:{_p3_scan_domain(name)}"
+    if phase:
+        return phase
+    return "core"
+
+
+def build_group_map(tools: dict) -> dict[str, str]:
+    """Map every registered tool name → its group id."""
+    return {name: group_for(name, getattr(t, "description", "")) for name, t in tools.items()}
+
+
+def groups_summary(group_map: dict[str, str]) -> dict[str, list[str]]:
+    """Group id → sorted list of tool names in it."""
+    out: dict[str, list[str]] = {}
+    for name, grp in sorted(group_map.items()):
+        out.setdefault(grp, []).append(name)
+    return out
+
+
+def _normalise(active: set[str]) -> set[str]:
+    """Expand shorthands: ``p3`` implies only ``p3`` (not its scan sub-groups);
+    ``p3-scan`` (no domain) implies every ``p3-scan:*`` sub-group."""
+    expanded: set[str] = set()
+    for g in active:
+        expanded.add(g)
+    return expanded
+
+
+def active_tool_names(group_map: dict[str, str], active_groups: set[str]) -> set[str]:
+    """Names of tools visible for *active_groups* (∪ the always-on groups).
+
+    ``p3-scan`` with no domain suffix matches every ``p3-scan:*`` sub-group.
+    """
+    wanted = _normalise(active_groups) | set(ALWAYS_ON_GROUPS)
+    keep: set[str] = set()
+    for name, grp in group_map.items():
+        if grp in wanted or (grp.startswith("p3-scan:") and "p3-scan" in wanted):
+            keep.add(name)
+    return keep
+
+
+def parse_phase_selector(raw: str | None) -> set[str] | None:
+    """Parse a ``--phase`` / env selector into a set of groups, or ``None`` for all.
+
+    Accepts a comma/space-separated list: ``"p3"``, ``"p1,p2,p3"``,
+    ``"p3-scan:erc"``, ``"core"``. ``None``/empty/``"all"`` → ``None`` (full set).
+    """
+    if not raw:
+        return None
+    tokens = {t.strip() for t in re.split(r"[,\s]+", raw) if t.strip()}
+    if not tokens or "all" in tokens:
+        return None
+    return tokens
