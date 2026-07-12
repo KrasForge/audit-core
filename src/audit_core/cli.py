@@ -576,6 +576,30 @@ def _cmd_deployment_set(args: argparse.Namespace) -> None:
     _emit(out_path, dset.to_dict(), markdown=getattr(args, "markdown", False))
 
 
+def _cmd_targets(args: argparse.Namespace) -> None:
+    from audit_core.phases.p0_scoping.multi_target import build_targets
+
+    repo, p0 = _p0_dir(args)
+    scope_paths: list[Path] = list(args.scopes or [])
+    if not scope_paths:
+        # Default: the single scope.json in the p0 dir (a one-target engagement).
+        default = p0 / "scope.json"
+        if default.exists():
+            scope_paths = [default]
+    scopes: list[dict] = []
+    for sp in scope_paths:
+        data = _load_json(sp, sp, None, f"scope ({sp})")
+        if data:
+            scopes.append(data)
+    engagement = None
+    if args.engagement:
+        engagement = _load_json(args.engagement, args.engagement, None, "engagement")
+    artefact = build_targets(scopes, engagement=engagement)
+    out_path = p0 / "targets.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(out_path, artefact.to_dict(), markdown=getattr(args, "markdown", False))
+
+
 def _cmd_engagement_terms(args: argparse.Namespace) -> None:
     from audit_core.phases.p0_scoping.rules_of_engagement import (
         run_engagement_terms,
@@ -5381,6 +5405,29 @@ def main() -> None:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_ds.set_defaults(func=_cmd_deployment_set)
+
+    # ── 0M targets (multi-target / monorepo engagement) ─────────────────
+    p_tg = sub.add_parser(
+        "targets",
+        aliases=["multi-target"],
+        help="Phase 0M — fold per-target scopes into a multi-target roll-up → targets.json",
+    )
+    p_tg.add_argument("repo", type=Path, help="Path to the target repository")
+    p_tg.add_argument(
+        "--scope", dest="scopes", action="append", type=Path, default=None,
+        metavar="SCOPE_JSON",
+        help="Per-target scope.json (repeat for each target; "
+             "defaults to the p0 scope.json)",
+    )
+    p_tg.add_argument(
+        "--engagement", type=Path, default=None,
+        help="Optional JSON overriding engagement metadata",
+    )
+    p_tg.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_tg.set_defaults(func=_cmd_targets)
 
     # ── 0.7 sbom ────────────────────────────────────────────────────────
     p_sb = sub.add_parser(

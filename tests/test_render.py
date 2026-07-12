@@ -25,7 +25,8 @@ class TestRegistry:
     def test_all_artifacts_have_renderers(self):
         expected = {
             "scope.json", "provenance.json", "target-profile.json",
-            "effort-estimate.json", "deployment-set.json", "sbom.json",
+            "effort-estimate.json", "deployment-set.json", "targets.json",
+            "sbom.json",
             "engagement-terms.json", "intake.json",
             "environment.json", "fingerprint.json", "actors.json",
             "value-flow.json", "attack-surface.json", "recon.json",
