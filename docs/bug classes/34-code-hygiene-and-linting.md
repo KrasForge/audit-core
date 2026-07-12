@@ -1,11 +1,15 @@
 # 34. Code Hygiene & Linting
 
-> **Status: UNIMPLEMENTED.** No dedicated audit-core detector, classification, or
-> review lane backs this class yet. Every row below is a gap (`❌`) in
-> [`bug-class-taxonomy.md`](bug-class-taxonomy.md). Some rows are partially surfaced
-> by the wrapped Slither / Solhint / Aderyn passes normalized in Phase 3.1, but none
-> has first-class audit-core coverage. This file is a catalog-completeness entry added
-> for parity with OWASP SCWE and EEA EthTrust v3.
+> **Status: IMPLEMENTED (`code-hygiene` rule category).** All 8 rows are now backed
+> by audit-core. Six rows (34.1, 34.2, 34.4, 34.5, 34.7, 34.8) are **normalized**
+> from the wrapped Slither / Solhint / SMTChecker lints already produced in Phase
+> 3.1 — routed and deduplicated into a single LOW-severity `code-hygiene` view
+> inside `standard_static_analyzers.run_standard_static_analyzers` rather than
+> re-implemented. The two rows with no wrapped-tool backing — 34.3
+> (evaluation-order) and 34.6 (magic numbers / hardcoded addresses) — are backed by
+> a dedicated pattern pass (`code_hygiene_scan.py`, CLI `code-hygiene-scan`, MCP
+> `code_hygiene_scan`). Everything here is deliberately LOW severity so it stays out
+> of the critical / high triage lanes. (#1592)
 
 Low-severity individually, but audit-relevant and heavily represented in real audit
 reports. Canonical bug class ID (reserved): `code-hygiene`.
@@ -43,11 +47,27 @@ reports. Canonical bug class ID (reserved): `code-hygiene`.
 - **34.8 — Assert on a reachable condition.** `assert()` guarding a caller-triggerable
   condition burns gas on a Panic and mis-signals a "should-never-happen" invariant.
 
-## Detection approach (planned)
+## Detection approach (implemented)
 
-Normalize the relevant wrapped-tool detectors (Slither `dead-code`, `unused-state`,
-`unused-return`, `events-access`, `events-maths`, `deprecated-standards`; Solhint
-style / naming; SMTChecker `assert` targets) into a `code-hygiene` rule category so
-these surface as audit-core findings, and add dedicated pattern-matches for the two
-rows with no wrapped-tool backing — evaluation-order dependence (34.3) and
-magic-number / hardcoded-address inlining (34.6).
+`code_hygiene_scan.py` provides both halves of the `code-hygiene` rule category:
+
+* **Normalization (34.1, 34.2, 34.4, 34.5, 34.7, 34.8).** `normalize_findings()`
+  routes the wrapped-tool findings already produced in Phase 3.1 — Slither
+  `dead-code` / `unused-state` / `unused-return` / `events-access` / `events-maths`
+  / `deprecated-standards` / `assert-state-change`, Solhint style / naming
+  (`custom-errors`, `no-unused-vars`, `func-param-name-mixedcase`, …), and
+  SMTChecker `assert` targets (matched by description) — onto the class-34 rows,
+  emitting one LOW-severity finding per `(row, file, line)` so the same site
+  reported by two tools is not double-counted. `run_standard_static_analyzers`
+  appends this as a single `code-hygiene` run alongside the raw tool runs. No
+  wrapped detector is re-run or re-implemented.
+* **Dedicated pattern-matches (34.3, 34.6).** `find_eval_order_issues()` flags a
+  statement that mutates a variable via `++` / `--` and either mutates it again or
+  reads it again in the same statement (`a[i++] = a[i++]`, `f(i, i++)`,
+  `x = i++ + i++`); an ordinary `for (...; ...; i++)` counter is out of scope
+  because each loop clause is its own statement. `find_magic_number_issues()` flags
+  inline 20-byte addresses and magic decimal / scientific literals that sit outside
+  a named `constant` / `immutable`. Both are LOW severity and surface through the
+  `code-hygiene-scan` CLI / MCP entry point (they are intentionally **not** part of
+  the `scan-all` cross-pass precision corpus, which requires idiomatic contracts to
+  trip nothing).

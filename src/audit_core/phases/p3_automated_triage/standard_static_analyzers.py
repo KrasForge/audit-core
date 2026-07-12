@@ -2409,6 +2409,18 @@ def run_standard_static_analyzers(
         elif rules_path:
             _log("semgrep not found — custom rules saved but not executed")
 
+    # ── normalize wrapped-tool lints into the code-hygiene class (#1592) ──
+    # Route the already-produced Slither / Solhint / SMTChecker hygiene lints
+    # (dead-code, unused-*, events-*, deprecated-standards, assert targets, style
+    # / naming) into one LOW-severity code-hygiene view (taxonomy class 34),
+    # deduped against the raw tool output. Never re-runs a detector.
+    from audit_core.phases.p3_automated_triage.code_hygiene_scan import (
+        normalize_run as normalize_code_hygiene_run,
+    )
+    hygiene_run = normalize_code_hygiene_run(runs)
+    if hygiene_run.findings:
+        runs.append(hygiene_run)
+
     total = sum(len(r.findings) for r in runs)
     _log(f"total: {len(runs)} tools, {total} findings")
 
