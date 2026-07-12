@@ -2196,6 +2196,25 @@ async def erc2771_scan(
 
 
 @mcp.tool()
+async def safe_module_scan(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 3.1.46c — Safe module / transaction-guard reachability (unguarded value-moving execTransactionFromModule, enableModule reachable from a non-owner/non-self path, checkTransaction guard that ignores the delegatecall operation, or a guard that can revert unconditionally and brick the Safe)."""
+    from audit_core.phases.p3_automated_triage.safe_module_scan import (
+        fold_into_static_analysis,
+        scan_repo,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    sa_path = o / "p3_automated_triage" / "static-analysis.json"
+    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
+    data = fold_into_static_analysis(existing, scan_repo(r))
+    return await _write_and_return(sa_path, data, ctx)
+
+
+@mcp.tool()
 async def permit_scan(
     repo: str,
     output_dir: str | None = None,
