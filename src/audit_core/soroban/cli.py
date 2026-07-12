@@ -191,6 +191,33 @@ def _cmd_soroban_scout(args: argparse.Namespace) -> None:
     print(json.dumps(result, indent=2))
 
 
+def _cmd_soroban_spec(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.soroban.artefacts import SOROBAN_DIR
+    from audit_core.soroban.spec import load_spec
+
+    program = args.program.resolve()
+    if not program.is_dir():
+        sys.exit(f"error: {program} is not a directory")
+    spec = load_spec(program, args.wasm)
+    if spec is not None:
+        payload = spec.to_dict()
+    else:
+        payload = {
+            "functions": [],
+            "udts": [],
+            "note": "no contractspecv0 section found — build the contract "
+                    "(cargo build --target wasm32-unknown-unknown --release) first",
+        }
+
+    output_dir = args.output_dir or (program / _DEFAULT_OUTPUT_DIR)
+    out_path = (output_dir / SOROBAN_DIR / "spec.json").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(payload, indent=2))
+    print(json.dumps(payload, indent=2))
+
+
 def _cmd_soroban_dynamic(args: argparse.Namespace) -> None:
     import sys
 
@@ -475,6 +502,22 @@ def register(sub: argparse._SubParsersAction) -> None:
         help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
     )
     p_scout.set_defaults(func=_cmd_soroban_scout)
+
+    p_spec = sub.add_parser(
+        "soroban-spec",
+        help="Parse the Soroban contract spec (wasm contractspecv0 section: "
+             "exported functions + user-defined types) into spec.json",
+    )
+    p_spec.add_argument("program", type=Path, help="Path to the Soroban contract / workspace")
+    p_spec.add_argument(
+        "--wasm", type=Path, default=None,
+        help="Path to the built .wasm (default: auto-discover under target/)",
+    )
+    p_spec.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_spec.set_defaults(func=_cmd_soroban_spec)
 
     p_tm = sub.add_parser(
         "soroban-threat-model",
