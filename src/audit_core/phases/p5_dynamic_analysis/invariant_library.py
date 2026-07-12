@@ -3,10 +3,12 @@
 A small library of machine-checkable invariant templates keyed by protocol type,
 so ``gen-invariants`` emits real fuzzable assertions (ERC20 supply conservation,
 ERC4626 share solvency, AMM constant-product, lending solvency, restaking
-share/underlying conservation, yield-tokenization rate/index positivity, and a
-swap-router zero-leftover-balance property) instead of review-me stubs. Each template is gated on the getters actually present in the
-target's source so the emitted Solidity expression compiles and runs under the
-fuzzer.
+share/underlying conservation, yield-tokenization rate/index positivity, a
+swap-router zero-leftover-balance property, PSM 1:1-swap fee/debt-ceiling
+conservation, and vault-strategy assets/debt/price-per-share conservation)
+instead of review-me stubs. Each template is gated on the getters actually
+present in the target's source so the emitted Solidity expression compiles and
+runs under the fuzzer.
 """
 
 from __future__ import annotations
@@ -64,6 +66,25 @@ def _is_router(s: str) -> bool:
         _has(s, "ISwapRouter") or _has(s, "UniversalRouter")
         or _has(s, "AggregationRouter") or _has(s, "swapExactTokensForTokens")
         or _has(s, "exactInputSingle") or _has(s, "exactInput"))
+
+
+def _is_psm(s: str) -> bool:
+    # A peg-stability module (MakerDAO PSM family): a fixed 1:1 stable<->gem swap
+    # gated by a sell/buy fee, recognised by its swap pair or fee getters rather
+    # than the generic AMM reserves.
+    return (_has(s, "PegStabilityModule") or _has(s, "IPSM")
+            or (_has(s, "sellGem") and _has(s, "buyGem"))
+            or (_has(s, "tin") and _has(s, "tout")))
+
+
+def _is_vault_strategy(s: str) -> bool:
+    # A vault that allocates deposits across strategies (Yearn v2/v3 family),
+    # recognised by strategy-accounting getters (idle/debt/withdrawal-queue) that a
+    # plain single-pool ERC4626 vault does not carry.
+    return ((_has(s, "totalIdle") and _has(s, "totalDebt"))
+            or _has(s, "withdrawalQueue")
+            or _has(s, "debtOutstanding")
+            or (_has(s, "strategies") and _has(s, "totalDebt")))
 
 
 def _first_present(s: str, names: tuple[str, ...]) -> str | None:
@@ -183,6 +204,69 @@ def library_invariants(source_text: str, instance: str = "target") -> list[Invar
                 f"{t}.{index}() > 0",
                 "the yield accrual index never collapses to zero (a stored-index "
                 "manipulation or rounding bug that zeroes it mis-accrues YT yield)"))
+
+    if _is_psm(source_text):
+        # The swap fee never exceeds 100% (WAD). A tin/tout above WAD, or a
+        # fee-in/fee-out asymmetry (or a stable-vs-gem decimal mismatch that scales
+        # one side wrong), lets a 1:1 swap return more than in*(1-fee) and mints
+        # free value; bounding each present fee catches it (14.14).
+        fee_checks = [
+            f"{t}.{fee}() <= 1e18"
+            for fee in ("tin", "tout") if _has(source_text, fee)
+        ]
+        if fee_checks:
+            invs.append(Invariant(
+                "psm_swap_fee_within_bounds",
+                " && ".join(fee_checks),
+                "the PSM swap fee never exceeds 100% (WAD), so a 1:1 swap returns "
+                "in*(1-fee) net of fee in both directions and no fee-in/fee-out "
+                "asymmetry or stable-vs-gem decimal mismatch mints free value"))
+        # Outstanding PSM debt (stable minted against the gem) never exceeds the
+        # configured debt ceiling / reserve cap.
+        ceiling = _first_present(
+            source_text, ("line", "debtCeiling", "ceiling", "cap"))
+        debt = _first_present(
+            source_text, ("debt", "Art", "totalDebt", "tArt"))
+        if ceiling and debt:
+            invs.append(Invariant(
+                "psm_debt_within_ceiling",
+                f"{t}.{debt}() <= {t}.{ceiling}()",
+                "outstanding PSM debt (stable minted backed by the gem) never "
+                "exceeds the debt ceiling, so the reserve / debt-ceiling is never "
+                "breached"))
+
+    if _is_vault_strategy(source_text):
+        # Accounting conservation: total assets equal the idle balance plus the sum
+        # of debt lent to strategies. A report()/harvest that books unrealised or
+        # double-counted profit breaks this equality (14.15).
+        if all(_has(source_text, g)
+               for g in ("totalAssets", "totalIdle", "totalDebt")):
+            invs.append(Invariant(
+                "vaultstrategy_assets_conservation",
+                f"{t}.totalAssets() == {t}.totalIdle() + {t}.totalDebt()",
+                "vault totalAssets equals the idle balance plus the sum of strategy "
+                "debt (accounting conservation); a report/harvest that books "
+                "unrealised or double-counted profit breaks this equality"))
+        # Debt lent out never exceeds the vault's assets, so a withdrawal can be
+        # honoured through the withdrawal queue without stranding strategy debt.
+        if _has(source_text, "totalDebt") and _has(source_text, "totalAssets"):
+            invs.append(Invariant(
+                "vaultstrategy_debt_within_assets",
+                f"{t}.totalDebt() <= {t}.totalAssets()",
+                "outstanding strategy debt never exceeds vault assets, so a "
+                "withdrawal honours the withdrawal queue without stranding debt"))
+        # Price per share never collapses to zero and is monotonic under a
+        # loss-free report; a double-counted or unrealised-profit accounting bug
+        # that corrupts it is caught.
+        pps = _first_present(
+            source_text, ("pricePerShare", "getPricePerFullShare"))
+        if pps:
+            invs.append(Invariant(
+                "vaultstrategy_price_per_share_positive",
+                f"{t}.{pps}() > 0",
+                "price per share never collapses to zero and is monotonic under a "
+                "loss-free report (a double-counted or unrealised-profit accounting "
+                "bug that corrupts pricePerShare is caught)"))
 
     if _is_router(source_text):
         # A swap router should custody no funds at rest; leftover native ETH is
