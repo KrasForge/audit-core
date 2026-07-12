@@ -23,6 +23,12 @@
       "env": { "ETHERSCAN_API_KEY": "${env:ETHERSCAN_API_KEY}" }
     },
 
+    "selectors": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "sourcify-4byte-mcp@1.0.1"]
+    },
+
     "fetch": {
       "type": "stdio",
       "command": "uvx",
@@ -39,6 +45,13 @@
       "type": "stdio",
       "command": "npx",
       "args": ["-y", "@mcpdotdirect/starknet-mcp-server@1.0.3"]
+    },
+
+    "solana": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "soliris-mcp@0.6.1"],
+      "env": { "SOLANA_RPC_URL": "${env:SOLANA_RPC_URL}" }
     },
 
     "duckduckgo": {
@@ -83,6 +96,16 @@
       "type": "stdio",
       "command": "npx",
       "args": ["-y", "mcp-safe@1.0.0"]
+    },
+
+    "goplus": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "goplus-mcp@1.0.1"],
+      "env": {
+        "GOPLUS_APP_KEY": "${env:GOPLUS_APP_KEY}",
+        "GOPLUS_APP_SECRET": "${env:GOPLUS_APP_SECRET}"
+      }
     },
 
     "coingecko": {
