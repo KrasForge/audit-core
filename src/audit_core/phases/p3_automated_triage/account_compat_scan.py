@@ -18,6 +18,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import line_of as _line_of
+
 # A plain (unsafe) transferFrom call. ``safeTransferFrom`` does not match because
 # the method name after the dot is not ``transferFrom``.
 _TRANSFERFROM = re.compile(r"\.\s*transferFrom\s*\(")
@@ -53,10 +55,6 @@ class AccountCompatIssue:
             "snippet": self.snippet,
             "rationale": self.rationale,
         }
-
-
-def _line_of(text: str, pos: int) -> int:
-    return text.count("\n", 0, pos) + 1
 
 
 def find_account_compat_issues(

@@ -34,6 +34,8 @@ from audit_core.models import (
     StaticAnalysisRun,
 )
 
+from ._solparse import line_of as _line_of
+
 # Canonical taxonomy bug-class ID (reserved in bug-class-taxonomy.md).
 BUG_CLASS = "process-defect"
 
@@ -158,10 +160,6 @@ _VISIBILITY_RE = re.compile(r"\b(public|external)\b")
 
 # NatSpec markers — a ``///`` line or a ``/** … */`` doc block / tag.
 _NATSPEC_TAG_RE = re.compile(r"@notice|@dev|@param|@return|@inheritdoc|@custom")
-
-
-def _line_of(text: str, pos: int) -> int:
-    return text.count("\n", 0, pos) + 1
 
 
 def _header(text: str, start: int) -> str:

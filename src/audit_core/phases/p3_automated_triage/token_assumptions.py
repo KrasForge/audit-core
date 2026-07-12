@@ -11,6 +11,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import line_of as _line_of
+
 # transferFrom (3 args) or transfer with two args (an ERC20 transfer, not the
 # 1-arg address.transfer ether send).
 _TRANSFER_RE = re.compile(r"\.transferFrom\s*\(|\.transfer\s*\([^;)]*,")
@@ -144,5 +146,3 @@ def find_token_issues(sources: list[tuple[str, str]]) -> list[TokenIssue]:
     return issues
 
 
-def _line_of(text: str, pos: int) -> int:
-    return text.count("\n", 0, pos) + 1

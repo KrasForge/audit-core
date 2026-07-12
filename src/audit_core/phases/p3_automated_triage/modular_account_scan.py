@@ -29,6 +29,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import line_of as _line_of
+
 # ERC-6900 / ERC-7579 modular-account scope markers.
 _MODULE_RE = re.compile(
     r"ERC-?6900|ERC-?7579|installModule|uninstallModule|installValidation"
@@ -97,10 +99,6 @@ class ModularAccountIssue:
             "snippet": self.snippet,
             "rationale": self.rationale,
         }
-
-
-def _line_of(text: str, pos: int) -> int:
-    return text.count("\n", 0, pos) + 1
 
 
 def _func_bodies(text: str) -> list[tuple[str, str, int]]:

@@ -11,6 +11,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import line_of as _line_of
+
 # mapping state variables (name captured); nested mappings are tolerated.
 _MAPPING_DECL_RE = re.compile(
     r"\bmapping\s*\([^;{}]*\)\s*(?:public|private|internal)?\s*(\w+)\s*;")
@@ -38,10 +40,6 @@ class StorageIssue:
             "snippet": self.snippet,
             "rationale": self.rationale,
         }
-
-
-def _line_of(text: str, pos: int) -> int:
-    return text.count("\n", 0, pos) + 1
 
 
 def find_storage_issues(sources: list[tuple[str, str]]) -> list[StorageIssue]:

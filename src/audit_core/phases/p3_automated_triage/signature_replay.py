@@ -15,6 +15,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import line_of as _line_of
+
 _ECRECOVER_RE = re.compile(r"\becrecover\s*\(")
 _CHAINID_RE = re.compile(
     r"block\.chainid|chainid\s*\(\s*\)|CHAIN_?ID|getChainId|_chainId", re.IGNORECASE)
@@ -54,10 +56,6 @@ class SignatureIssue:
 
 
 _ECRECOVER_ASSIGN_RE = re.compile(r"(\w+)\s*=\s*ecrecover\s*\(")
-
-
-def _line_of(text: str, pos: int) -> int:
-    return text.count("\n", 0, pos) + 1
 
 
 def _ecrecover_validated(body: str) -> bool:

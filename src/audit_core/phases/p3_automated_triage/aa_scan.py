@@ -32,6 +32,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import line_of as _line_of
+
 _AA_RE = re.compile(
     r"ERC-?4337|\bEntryPoint\b|UserOperation|PackedUserOperation|validateUserOp"
     r"|validatePaymasterUserOp|IPaymaster|IAccount\b|BaseAccount"
@@ -109,10 +111,6 @@ class AaIssue:
             "snippet": self.snippet,
             "rationale": self.rationale,
         }
-
-
-def _line_of(text: str, pos: int) -> int:
-    return text.count("\n", 0, pos) + 1
 
 
 def _func_bodies(text: str) -> list[tuple[str, str, int]]:

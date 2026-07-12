@@ -78,10 +78,6 @@ class AsyncVaultIssue:
         }
 
 
-def _line_of(text: str, pos: int) -> int:
-    return text.count("\n", 0, pos) + 1
-
-
 def _func_bodies(text: str) -> list[tuple[str, str, int]]:
     out: list[tuple[str, str, int]] = []
     for m in _FUNC_RE.finditer(text):

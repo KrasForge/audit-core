@@ -41,6 +41,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import line_of as _line_of
+
 # -- Proving-system surface --------------------------------------------------
 # Fiat-Shamir systems (PLONK / Halo2 / Nova / Bulletproofs). Groth16 is
 # deliberately absent: it has no Fiat-Shamir transform.
@@ -98,10 +100,6 @@ class FiatShamirIssue:
             "snippet": self.snippet,
             "rationale": self.rationale,
         }
-
-
-def _line_of(text: str, pos: int) -> int:
-    return text.count("\n", 0, pos) + 1
 
 
 def _snippet(text: str, pos: int) -> str:

@@ -18,6 +18,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import line_of as _line_of
+
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 _KECCAK_PACKED_RE = re.compile(r"keccak256\s*\(\s*abi\.encodePacked\s*\(")
 # Dynamic-typed parameters: string / bytes (not bytesNN) / arrays.
@@ -93,10 +95,6 @@ class _Func:
 
 def _strip_comment(line: str) -> str:
     return _LINE_COMMENT_RE.sub("", line)
-
-
-def _line_of(text: str, pos: int) -> int:
-    return text.count("\n", 0, pos) + 1
 
 
 def _match(text: str, open_pos: int, opener: str, closer: str) -> int:
