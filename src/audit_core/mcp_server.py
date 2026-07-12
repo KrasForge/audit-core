@@ -2401,6 +2401,25 @@ async def precompile_crypto_scan(
 
 
 @mcp.tool()
+async def fiat_shamir_scan(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 3.1.50 — Fiat-Shamir transcript-completeness (taxonomy 16.7, the "Frozen Heart" class). For a PLONK / Halo2 / Nova / Bulletproofs verifier, enumerate the values the challenge transcript should absorb (all public inputs + every prover commitment / round message) and flag any not absorbed before its challenge is drawn (fiat-shamir-incomplete-transcript). When the transcript can't be statically reconstructed, emit a fiat-shamir-review-checklist (absorbed-vs-expected) for 4.19 / 5.12 expert review rather than a false pass. Groth16 has no Fiat-Shamir transform → no finding. Maps to zk-proof-forgery."""
+    from audit_core.phases.p3_automated_triage.fiat_shamir_scan import (
+        fold_into_static_analysis,
+        scan_repo,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    sa_path = o / "p3_automated_triage" / "static-analysis.json"
+    existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
+    data = fold_into_static_analysis(existing, scan_repo(r))
+    return await _write_and_return(sa_path, data, ctx)
+
+
+@mcp.tool()
 async def identifier_scan(
     repo: str,
     output_dir: str | None = None,
