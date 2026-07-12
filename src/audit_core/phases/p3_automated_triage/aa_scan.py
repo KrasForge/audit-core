@@ -15,7 +15,12 @@ what validation may touch. Several mistakes are cheap to flag from source:
   violation that gets the paymaster/account throttled or the op dropped;
 * an account factory whose CREATE2 salt is not bound to a signature, so the
   counterfactual address can be squatted / front-run;
-* an unchecked signature aggregator returned from validation.
+* an unchecked signature aggregator returned from validation;
+* a signature-aggregator validation gap (taxonomy 17.5, ``aa-validation``): a
+  ``validateUserOp`` that trusts an aggregator/authorizer never pinned to an
+  expected/allowlisted value, or an aggregator whose ``validateSignatures`` is
+  missing or fails to verify every UserOp in the batch — an aggregated signature
+  accepted with no per-UserOp check.
 
 Scoped to 4337 files (those referencing EntryPoint / UserOperation /
 validateUserOp / IPaymaster / IAccount). Heuristic, folds into triage. This is
@@ -60,6 +65,27 @@ _SIG_BIND_RE = re.compile(
     r"require\s*\(|ecrecover|isValidSignature|SignatureChecker|_validateSignature")
 # Aggregator handling.
 _AGGREGATOR_RE = re.compile(r"\bIAggregator\b|\baggregator\b|aggregateSignatures")
+# Signature-aggregator *validation* (taxonomy 17.5, bug class aa-validation). An
+# account trusts an aggregator only if it pins the aggregator to an expected /
+# allowlisted value, and the aggregator itself must verify every UserOp in the
+# batch. Reference to the aggregator surfaced by validation (the authorizer field
+# of validationData, or an IAggregator address).
+_AGG_REF_RE = re.compile(r"\bIAggregator\b|\baggregator\b|\bauthorizer\b",
+                         re.IGNORECASE)
+# The aggregator is pinned to an expected / allowlisted value before it is trusted.
+_AGG_PIN_RE = re.compile(
+    r"expectedAggregator|trustedAggregator|allowedAggregator|aggregatorAllowlist"
+    r"|isTrustedAggregator|_checkAggregator|aggregator\s*==|==\s*aggregator"
+    r"|allowlist\s*\[\s*aggregator|whitelist\s*\[\s*aggregator", re.IGNORECASE)
+# This file is itself a signature aggregator (implements IAggregator).
+_IS_AGGREGATOR_RE = re.compile(
+    r"is\s+IAggregator\b|contract\s+\w*Aggregator\b|aggregateSignatures")
+# A per-UserOp signature check performed inside the aggregator.
+_SIG_VERIFY_RE = re.compile(
+    r"ecrecover|isValidSignature|SignatureChecker|_validateSignature|\.recover\s*\(")
+# Iteration over the UserOp batch.
+_BATCH_LOOP_RE = re.compile(r"\bfor\s*\(")
+_VALIDATE_SIGS_RE = re.compile(r"\bfunction\s+validateSignatures\s*\(")
 
 
 @dataclass(frozen=True)
@@ -68,7 +94,8 @@ class AaIssue:
 
     shape: str  # missing-entrypoint-check | paymaster-drain
     #             | validation-storage-access | initcode-frontrun
-    #             | aggregator-unchecked
+    #             | aggregator-unchecked | aggregator-not-pinned
+    #             | aggregate-batch-unverified | aggregate-verify-missing
     file: str
     line: int
     snippet: str
@@ -164,6 +191,50 @@ def find_aa_issues(sources: list[tuple[str, str]]) -> list[AaIssue]:
                     "pinned and its signatures verified or an attacker can "
                     "supply a malicious aggregator"))
 
+            # 6. validateUserOp surfaces an aggregator/authorizer that is never
+            #    checked against an expected / allowlisted aggregator (17.5).
+            if name == "validateUserOp" and _AGG_REF_RE.search(body) \
+                    and not _AGG_PIN_RE.search(body):
+                mp = _AGG_REF_RE.search(body)
+                assert mp is not None  # guarded by the search() in the if above
+                issues.append(AaIssue(
+                    "aggregator-not-pinned", path,
+                    line + body.count("\n", 0, mp.start()),
+                    mp.group(0).strip(),
+                    f"{name} returns / trusts a signature aggregator "
+                    "(authorizer) that is never checked against an expected "
+                    "aggregator or allowlist; the EntryPoint will accept "
+                    "signatures verified by any aggregator the caller names, so "
+                    "an attacker points validation at a malicious aggregator and "
+                    "bypasses signature verification"))
+
+            # 7. The aggregator's per-UserOp verification (validateSignatures)
+            #    exists but does not iterate over / verify every op in the batch.
+            if name == "validateSignatures" and (
+                    not _BATCH_LOOP_RE.search(body)
+                    or not _SIG_VERIFY_RE.search(body)):
+                issues.append(AaIssue(
+                    "aggregate-batch-unverified", path, line,
+                    f"function {name}",
+                    f"{name} does not verify every UserOp in the batch — it lacks "
+                    "a loop over the ops and/or a per-op signature check "
+                    "(ecrecover / isValidSignature); an aggregated signature is "
+                    "accepted while individual UserOps go unverified, letting a "
+                    "forged op ride along in the bundle"))
+
+        # 8. A signature aggregator that omits validateSignatures entirely — the
+        #    EntryPoint-facing per-UserOp verification hook is missing (17.5).
+        if _IS_AGGREGATOR_RE.search(text) and not _VALIDATE_SIGS_RE.search(text):
+            mi = _IS_AGGREGATOR_RE.search(text)
+            assert mi is not None  # guarded by the search() in the if above
+            issues.append(AaIssue(
+                "aggregate-verify-missing", path, _line_of(text, mi.start()),
+                mi.group(0).strip(),
+                "signature aggregator does not implement validateSignatures; the "
+                "EntryPoint has no per-UserOp verification hook to call, so an "
+                "aggregated signature is trusted with no on-chain check of the "
+                "individual UserOps in the batch"))
+
         # 4. Account factory CREATE2 salt not bound to a signature.
         if _CREATE2_RE.search(text) and re.search(r"\bcreateAccount\b", text):
             for name, body, line in _func_bodies(text):
@@ -200,6 +271,9 @@ _META = {
     "validation-storage-access": ("medium", "medium"),
     "initcode-frontrun": ("medium", "low"),
     "aggregator-unchecked": ("medium", "low"),
+    "aggregator-not-pinned": ("high", "low"),
+    "aggregate-batch-unverified": ("medium", "low"),
+    "aggregate-verify-missing": ("high", "low"),
 }
 
 

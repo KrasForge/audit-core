@@ -67,6 +67,61 @@ contract Token {
 }
 """
 
+# Bad aggregator surface (taxonomy 17.5, aa-validation):
+#  * validateUserOp trusts an aggregator it never pins to an expected value, and
+#  * validateSignatures accepts the aggregate without looping over / verifying
+#    every UserOp in the batch.
+AGG_BAD = """
+import {IAggregator} from "account-abstraction/interfaces/IAggregator.sol";
+contract BadAggregatedAccount is IAggregator {
+    function validateUserOp(PackedUserOperation calldata userOp, bytes32 h, uint256 m)
+        external returns (uint256 validationData) {
+        _requireFromEntryPoint();
+        require(userOp.nonce > 0, "nonce");
+        address aggregator = address(bytes20(userOp.signature[0:20]));
+        return uint256(uint160(aggregator));
+    }
+    function validateSignatures(PackedUserOperation[] calldata ops, bytes calldata signature)
+        external view {
+        require(signature.length == 65, "len");
+    }
+}
+"""
+
+# Bad: a contract that declares itself an aggregator but never implements the
+# EntryPoint-facing per-UserOp verification hook (validateSignatures).
+AGG_MISSING = """
+import {IAggregator} from "account-abstraction/interfaces/IAggregator.sol";
+contract MissingAggregator is IAggregator {
+    function aggregateSignatures(PackedUserOperation[] calldata ops)
+        external view returns (bytes memory) {
+        return "";
+    }
+}
+"""
+
+# Good: validateUserOp pins the aggregator to a trusted value, and
+# validateSignatures loops over every UserOp and verifies each signature.
+AGG_GOOD = """
+import {IAggregator} from "account-abstraction/interfaces/IAggregator.sol";
+contract GoodAggregatedAccount is IAggregator {
+    address public trustedAggregator;
+    function validateUserOp(PackedUserOperation calldata userOp, bytes32 h, uint256 m)
+        external returns (uint256 validationData) {
+        _requireFromEntryPoint();
+        address aggregator = address(bytes20(userOp.signature[0:20]));
+        require(aggregator == trustedAggregator, "bad aggregator");
+        return uint256(uint160(aggregator));
+    }
+    function validateSignatures(PackedUserOperation[] calldata ops, bytes calldata signature)
+        external view {
+        for (uint256 i = 0; i < ops.length; i++) {
+            require(_validateSignature(ops[i], signature), "bad sig");
+        }
+    }
+}
+"""
+
 
 def _shapes(src: str) -> set[str]:
     return {i.shape for i in find_aa_issues([("A.sol", src)])}
@@ -94,6 +149,28 @@ def test_good_paymaster_quiet():
 
 def test_non_aa_ignored():
     assert _shapes(NOT_AA) == set()
+
+
+def test_aggregator_not_pinned_flagged():
+    # 17.5: an aggregator trusted by validateUserOp but never pinned to an
+    # expected / allowlisted value.
+    assert "aggregator-not-pinned" in _shapes(AGG_BAD)
+
+
+def test_aggregate_batch_unverified_flagged():
+    # 17.5: validateSignatures accepts the aggregate without looping over and
+    # verifying every UserOp in the batch.
+    assert "aggregate-batch-unverified" in _shapes(AGG_BAD)
+
+
+def test_aggregate_verify_missing_flagged():
+    # 17.5: an IAggregator with no validateSignatures hook at all.
+    assert "aggregate-verify-missing" in _shapes(AGG_MISSING)
+
+
+def test_good_aggregator_quiet():
+    # A correctly-validated aggregator (pinned + per-op verified) stays silent.
+    assert _shapes(AGG_GOOD) == set()
 
 
 def _repo(tmp_path: Path) -> Path:
