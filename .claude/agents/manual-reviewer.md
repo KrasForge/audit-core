@@ -38,4 +38,4 @@ Fan out to the lane reviewers **in parallel** — each owns a distinct bug class
 - `mev-ordering-reviewer` — front-running, sandwich, slippage/deadline
 - `business-logic-reviewer` — protocol-specific spec-vs-impl and edge cases
 
-The full Phase 4 playbook is in `docs/agent-prompts/phase-4-manual-review.md`.
+The full Phase 4 playbook is in `docs/phases.md`.

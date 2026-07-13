@@ -30,4 +30,4 @@ Per-finding remediation status with the commit/diff evidence, any new issues the
 Pair your root-cause verdict with:
 - `regression-upgrade-safety-reviewer` — read the fix diff adversarially for new bugs and storage-layout / upgrade-safety breaks.
 
-The full Phase 9 playbook is in `docs/agent-prompts/phase-9-remediation.md`.
+The full Phase 9 playbook is in `docs/phases.md`.

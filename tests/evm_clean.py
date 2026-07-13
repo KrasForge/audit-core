@@ -50,7 +50,7 @@ ethvalue / balance / storage / emergency), an inflation-safe ERC4626 vault
 ``tests/test_evm_precision.py`` runs the full ``scan_all`` pass set over each
 entry here and asserts zero findings; ``tests/test_evm_corpus_recall.py`` mutates
 each guard away and asserts the matching pass fires again. See
-``docs/pack-precision.md``.
+``docs/ecosystem-packs.md``.
 """
 
 from __future__ import annotations

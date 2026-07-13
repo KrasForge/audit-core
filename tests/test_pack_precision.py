@@ -14,7 +14,7 @@ corpus of fully-clean, all-axes-defensive contracts (``tests/<pack>_clean.py``,
 is a genuine cross-detector false positive: either the clean contract is
 missing a defensive measure (fix the contract) or the detector's heuristic is
 too aggressive (tighten it, without breaking its golden bad-fixture
-detection). See docs/pack-precision.md for the full write-up.
+detection). See docs/ecosystem-packs.md for the full write-up.
 
 Scope: all 11 shipped ecosystem packs (solana, cairo, move_lang, cosmwasm, ink,
 rust_wasm, soroban, stylus, sway, ton, cardano).

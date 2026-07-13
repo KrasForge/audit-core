@@ -14,7 +14,7 @@ source-level pass over a small corpus of fully-defensive Solidity contracts
 Any detector that fires here is a genuine cross-pass false positive -- either the
 clean contract is missing a defensive measure (fix the contract) or the pass's
 heuristic is too aggressive (tighten it, without regressing its
-``detector-benchmark`` recall). See docs/pack-precision.md for the write-up.
+``detector-benchmark`` recall). See docs/ecosystem-packs.md for the write-up.
 """
 
 from __future__ import annotations

@@ -28,4 +28,4 @@ The effective scope (in/out, with reasons), the upgrade/trust model, any provena
 You coordinate the Phase 0 specialists — delegate and synthesize:
 - `provenance-analyst` — commit integrity, dependency pinning, build reproducibility, supply-chain.
 
-The full Phase 0 playbook is in `docs/agent-prompts/phase-0-scoping.md`.
+The full Phase 0 playbook is in `docs/phases.md`.

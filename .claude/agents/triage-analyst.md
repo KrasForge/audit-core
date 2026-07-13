@@ -25,4 +25,4 @@ Return a ranked review queue: for each item — locus (`file:line`), one-line is
 After you separate true positives from noise, hand off to:
 - `threat-xref-prioritizer` — cross-reference the survivors against the threat model and produce the risk-ordered review queue.
 
-The exhaustive triage playbook (detector-by-detector guidance) is in `docs/agent-prompts/triage-agent.md`.
+The exhaustive triage playbook (detector-by-detector guidance) is in `docs/phases.md`.
