@@ -5318,6 +5318,8 @@ _SCAN_SPECS: tuple[tuple[str, tuple[str, ...], str, str, str], ...] = (
      'audit_core.phases.p3_automated_triage.identifier_scan', 'identifier-scan'),
     ('intent-scan', (), 'Phase 3.1.40 — ERC-7683 cross-chain intent settlement safety → static-analysis.json',
      'audit_core.phases.p3_automated_triage.intent_scan', 'intent-scan'),
+    ('l2-scan', (), 'Phase 3.1.52 — L2 / rollup execution semantics (Arbitrum L1→L2 address-alias auth, OP-Stack xDomainMessageSender without a messenger caller guard, unsafe retryable ticket, block.number-as-time on L2) → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.l2_scan', 'l2-scan'),
     ('lowlevel-scan', (), 'Phase 3.1.13 — low-level call safety (unchecked, arbitrary) → static-analysis.json',
      'audit_core.phases.p3_automated_triage.lowlevel_scan', 'lowlevel-scan'),
     ('mev-scan', (), 'Phase 3.1.12 — MEV / ordering (slippage, deadline) → static-analysis.json',

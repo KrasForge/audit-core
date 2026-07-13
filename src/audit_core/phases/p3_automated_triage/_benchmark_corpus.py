@@ -68,6 +68,13 @@ contract C {
 }
 """, "selfdestruct-removal-reliance"),
 
+    _c("l2_alias_missing", """
+contract C {
+    address l1Owner;
+    function f() external view { require(msg.sender == l1Owner); }
+}
+""", "l2-alias-check-missing"),
+
     _c("unicode_bidi", "contract C {\n    // " + _RLO + "yleno nimda\n"
         "    function admin() external {}\n}\n", "bidi-control-character"),
 
