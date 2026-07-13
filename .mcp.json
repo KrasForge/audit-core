@@ -1,9 +1,12 @@
 {
   "mcpServers": {
     "audit-core": {
-      "command": "python3",
-      "args": ["-m", "audit_core.mcp_server", "--output-dir", "audit-output"],
-      "env": { "PYTHONPATH": "src" }
+      "command": "bash",
+      "args": [
+        "-c",
+        "python3 -c 'import mcp' 2>/dev/null || python3 -m pip install -e . -q 2>/dev/null || python3 -m pip install -q --ignore-installed 'mcp>=1.0.0'; exec python3 -m audit_core.mcp_server --output-dir audit-output"
+      ],
+      "env": { "PYTHONPATH": "src", "AUDIT_CORE_MCP_TERSE": "1" }
     },
     "fetch": {
       "command": "uvx",

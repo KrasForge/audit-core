@@ -14,3 +14,4 @@ htmlcov/
 coverage.xml
 .mypy_cache/
 .ruff_cache/
+audit-output/

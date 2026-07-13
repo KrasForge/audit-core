@@ -16,9 +16,14 @@ are the reasoning layer that sequences the tools and interprets the artifacts.
 
 ## Driving an audit from Claude Code
 
-The `audit-core` MCP server is wired in **`.mcp.json`** (approve it on first run;
-run `pip install -e .` or rely on the `PYTHONPATH=src` it sets). Once connected,
-its tools appear as `mcp__audit-core__*`. Then use the slash commands:
+The `audit-core` MCP server is wired in **`.mcp.json`** (approve it on first run).
+Setup is automatic: a **SessionStart hook** in `.claude/settings.json` ensures the
+`mcp` dependency is installed, and the server command self-bootstraps if not — so
+it connects on a fresh container without a manual `pip install`. `.claude/settings.json`
+also **pre-approves the audit tool surface** (`mcp__audit-core__*`, the external
+data-source MCP servers, and the audit Bash toolchain) so a run isn't interrupted
+by permission prompts. Once connected, its tools appear as `mcp__audit-core__*`.
+Then use the slash commands:
 
 | Command | Phase | What it does |
 |---|---|---|
@@ -51,12 +56,13 @@ only the load-bearing tools.
   opt into only for targeted re-runs (`scan_all` stays visible). `list_tool_groups`
   shows the groups; nothing is removed, it's one `set_phase` away. You can also
   start the server pre-gated with `--phase p3` / `AUDIT_CORE_MCP_PHASES=p3`.
-- **Terse returns (save context).** Every tool writes its artifact to disk *and*
-  by default returns the full JSON — so `static-analysis.json` is re-returned in
-  full by every scan. Call **`set_verbosity("terse")`** (or `--terse` /
-  `AUDIT_CORE_MCP_TERSE=1`) and tools instead return a compact digest (counts +
-  the `audit://<name>` resource URI). Read the full artifact via that resource
-  only when you need finding-level detail. Big win over a multi-phase run.
+- **Terse returns (save context) — ON by default in this repo.** Every tool
+  writes its artifact to disk *and* returns a result. `.mcp.json` sets
+  `AUDIT_CORE_MCP_TERSE=1`, so tools return a compact digest (counts + the
+  `audit://<name>` resource URI) instead of echoing the full JSON — read the full
+  artifact via that resource only when you need finding-level detail. This is a
+  big win over a multi-phase run. To get full JSON inline instead, call
+  **`set_verbosity("full")`** (per session) or drop the env var from `.mcp.json`.
 - **Read the skeleton before the source (save code-reading tokens).** The p1
   **`skeleton`** tool (CLI `skeleton`, or `mcp__audit-core__skeleton`) emits
   `p1_fingerprinting/skeleton.md` — every contract/module, its declarations, and

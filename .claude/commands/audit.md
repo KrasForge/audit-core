@@ -14,10 +14,10 @@ Execute phases 0→9 in order. **Before each phase, call `set_phase("pN")`** (e.
 
 - **Phase 0 — Scoping:** `scope_recon`, `provenance_check`, `target_profile` → read `p0_scoping/*.json`. If provenance shows integrity issues, **stop and alert the user** before continuing.
 - **Phase 1 — Fingerprinting:** `environment_setup`, `surface_scan`, `skeleton` (read `p1_fingerprinting/skeleton.md` — the token-cheap signature-level view of the whole codebase to orient on before opening full contracts), then route by `protocolCategory`/`upgradeModel` — `control_plane_scan`, `value_flow_scan`, `dependency_scan`, `token_compatibility_matrix`, `read_only_reentrancy`, `erc_compliance`, `graph_analysis` → read `p1_fingerprinting/*.json`.
-- **Phase 2 — Threat modeling:** `threat_tooling`, `gen_invariants`, `economic_attack_paths`, `threat_outputs` → read `p2_threat_modeling/*.json`.
+- **Phase 2 — Threat modeling:** `trust_boundaries`, `threat_tooling`, `spec_reconstruction` (invariants), `scenario_harness_generator`, `threat_outputs` → read `p2_threat_modeling/*.json`.
 - **Phase 3 — Automated triage:** run the static analyzers + the source-level `*-scan` producers (e.g. `oracle_scan`, `reentrancy`, `access_scan`, `arithmetic_scan`, or `scan_all`) and fold into `p3_automated_triage/static-analysis.json`. **Delegate deep triage to the `triage-analyst` subagent.**
-- **Phase 4 — Manual review prep:** `review_planning`, `review_prep`, `business_logic_review`, `lifecycle_review` → `p4_manual_review/*.json`.
-- **Phase 5 — Dynamic analysis:** `scenario_harness_generator`, `forge_coverage` (+ echidna/medusa when available) → `p5_dynamic_analysis/*.json`.
+- **Phase 4 — Manual review prep:** `review_prep`, `review_workspace`, `business_logic_review`, `lifecycle_review`, `async_composition` → `p4_manual_review/*.json`. (The review *plan* comes from Phase 2's `review_planning`.)
+- **Phase 5 — Dynamic analysis:** `test_prep`, `gen_invariants` (emits a runnable Foundry invariant suite), `test_workspace`, `test_results` (+ echidna/medusa/halmos when available) → `p5_dynamic_analysis/*.json`.
 - **Phase 6 — Exploit development:** `exploit_prep`, `exploit_chains`, `exploit_validation` → `p6_exploit_development/*.json`.
 - **Phase 7 — Severity:** calibrate every finding. **Delegate to the `severity-analyst` subagent.**
 - **Phase 8 — Reporting:** assemble the report. **Delegate to the `report-writer` subagent.**
