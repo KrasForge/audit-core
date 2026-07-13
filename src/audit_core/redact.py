@@ -115,7 +115,8 @@ _RULES: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
         re.compile(
             r"(?i)(https?://[^\s/]*?(?:quiknode\.pro|ankr\.com|chainstack\.com|"
             r"p2pify\.com|blastapi\.io|nodereal\.io|getblock\.io|"
-            r"blockpi\.network|rpcpool\.com)(?:/[a-z0-9]{2,10})?/)"
+            r"blockpi\.network|rpcpool\.com|gateway\.tenderly\.co)"
+            r"(?:/[a-z0-9]{2,10})?/)"
             r"([A-Za-z0-9]{20,})",
         ),
         _mask_group("", 2),
@@ -127,7 +128,7 @@ _RULES: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
     # ``token=DAI``.
     (
         re.compile(
-            r"(?i)(api[_-]?key|apikey|access[_-]?token|auth[_-]?token|"
+            r"(?i)(api[_-]?key|apikey|app[_-]?key|access[_-]?token|auth[_-]?token|"
             r"secret[_-]?key|client[_-]?secret|private[_-]?key|"
             r"mnemonic|seed[_-]?phrase|password|passwd|pwd|token|secret)"
             r"(['\"]?\s*[=:]\s*)"
