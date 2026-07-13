@@ -109,7 +109,7 @@ Utility: list_artifacts, list_external_servers, check_external_server_env
 | `audit://threat-model.json` | Phase 2 | Risk clusters for cross-referencing |
 | `audit://invariants.json` | Phase 2 | Invariant violations boost finding confidence |
 | `audit://erc-compliance.json` | Phase 1 | ERC compliance issues feed pattern matching |
-| `audit://token-compat.json` | Phase 1 | Weird-token compatibility gaps for triage context |
+| `audit://token-compatibility.json` | Phase 1 | Weird-token compatibility gaps for triage context |
 | `audit://read-only-reentrancy.json` | Phase 1 | Read-only reentrancy surface for cross-referencing |
 
 ---

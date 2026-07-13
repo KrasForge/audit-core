@@ -155,7 +155,7 @@ Utility: list_artifacts, list_external_servers, check_external_server_env
 | `audit://value-flow.json` | Phase 1 | Token flows define what's at stake |
 | `audit://attack-surface.json` | Phase 1 | Lifecycle events feed attack hypothesis generation |
 | `audit://recon.json` | Phase 1 | Historical exploits seed attack trees || `audit://erc-compliance.json` | Phase 1 | ERC compliance issues inform standard-specific risks |
-| `audit://token-compat.json` | Phase 1 | Weird-token compatibility gaps seed risk clusters |
+| `audit://token-compatibility.json` | Phase 1 | Weird-token compatibility gaps seed risk clusters |
 | `audit://read-only-reentrancy.json` | Phase 1 | Read-only reentrancy surface for callback risks |
 ---
 

@@ -30,7 +30,7 @@ You take triaged findings (with severity ratings, PoCs, and economic analysis) a
 | `audit://economic-modeling.json` | Flash-loan profitability, MEV simulations, oracle sensitivity |
 | `audit://known-exploit-matches.json` | Historical exploit pattern matches (cite in relevant findings) |
 | `audit://erc-compliance.json` | ERC standard violations (generate findings for non-compliance) |
-| `audit://token-compat.json` | Weird-token compatibility issues per function |
+| `audit://token-compatibility.json` | Weird-token compatibility issues per function |
 
 ---
 

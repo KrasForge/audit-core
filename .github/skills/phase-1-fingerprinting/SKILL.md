@@ -82,13 +82,13 @@ Read each artifact. Flag:
 
 ### 8. Security surface analysis
 Run `return_value_assumptions`.
-Read `audit://return-value-assumptions.json`. Flag:
+Read `audit://composability-assumptions.json`. Flag:
 - Discarded ERC-20 return values (silent transfer failures)
 - Oracle values used in arithmetic without validation
 - Control-flow decisions based on external state
 
 Run `token_compatibility_matrix`.
-Read `audit://token-compat.json`. For each value-moving function, check compatibility with:
+Read `audit://token-compatibility.json`. For each value-moving function, check compatibility with:
 - Fee-on-transfer tokens, rebasing tokens, ERC-777 callbacks
 - Zero-decimal tokens, no-return transfers, pausable/blocklisted tokens
 

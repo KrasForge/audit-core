@@ -23,8 +23,8 @@ The audit proceeds through 10 phases. Each phase produces JSON artifacts that fe
 
 ```
 Phase 0  Scoping           → scope.json, provenance.json, target-profile.json
-Phase 1  Fingerprinting    → environment.json, fingerprint.json, actors.json, value-flow.json, attack-surface.json, recon.json, visualizations.json, graph-analysis.json, erc-compliance.json, token-compat.json
-Phase 2  Threat Modeling    → threat-model.json, invariants.json, vm-semantic-diff.json, state-machine.json, message-lifecycle.json
+Phase 1  Fingerprinting    → environment.json, fingerprint.json, actors.json, value-flow.json, attack-surface.json, recon.json, visualizations.json, graph-analysis.json, erc-compliance.json, token-compatibility.json
+Phase 2  Threat Modeling    → threat-model.json, invariants.json, vm-semantic-diff.json, state-machine-analysis.json, message-lifecycle.json
 Phase 3  Automated Triage   → static-analysis.json, triage.json, coverage-analysis.json, known-exploit-matches.json
 Phase 4  Manual Review      → review-prep.json, review-workspace.json, findings.json
 Phase 5  Dynamic Analysis   → test-prep.json, test-workspace.json, test-results.json
@@ -235,8 +235,8 @@ Run advanced fingerprinting:
 ```
 metadata_fingerprint, selector_fingerprint, abi_fingerprint
 structural_fingerprint, similarity_fingerprint
-return_value_assumptions → read audit://return-value-assumptions.json
-token_compatibility_matrix → read audit://token-compat.json
+return_value_assumptions → read audit://composability-assumptions.json
+token_compatibility_matrix → read audit://token-compatibility.json
 read_only_reentrancy → read audit://read-only-reentrancy.json
 erc_compliance → read audit://erc-compliance.json
 doc_recon → read audit://recon.json
@@ -259,17 +259,17 @@ threat_outputs → read audit://threat-model.json (final)
 
 **If bridge/messaging/cross-chain detected**, also run:
 ```
-cross_chain_code_scan → read audit://cross-chain-scan.json
+cross_chain_code_scan → read audit://cross-chain-code-scan.json
 message_lifecycle_analysis → read audit://message-lifecycle.json
-config_interaction_analysis → read audit://config-interaction.json
-oapp_integration_misuse_analysis → read audit://oapp-misuse.json
+config_interaction_analysis → read audit://config-interactions.json
+oapp_integration_misuse_analysis → read audit://oapp-integration-misuse.json
 assumption_liveness_analysis → read audit://assumption-liveness.json
 vm_semantic_diff → read audit://vm-semantic-diff.json
 ```
 
 **For any protocol with complex state machines:**
 ```
-state_machine_analysis → read audit://state-machine.json
+state_machine_analysis → read audit://state-machine-analysis.json
 ```
 
 **Generate test harnesses from threat artifacts:**
