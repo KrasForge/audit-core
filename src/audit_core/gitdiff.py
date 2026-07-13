@@ -62,7 +62,15 @@ def apply_diff_scope(
     if include_dependents and changed_sol:
         from audit_core.reaudit_delta import reverse_dependency_closure
 
-        sources = _read_sources(repo, original)
+        # Build the import graph over the WHOLE repo, not just the in-scope set.
+        # A changed file can sit outside scope (a vendored lib, a shared base
+        # contract) yet be imported by an in-scope file; the reverse-dependency
+        # closure can only link that in-scope caller to the change if the changed
+        # file is a graph node. Reading only the in-scope files drops the edge
+        # and silently scopes the re-audit to nothing. The closure is intersected
+        # back to the original scope below, so it never widens beyond it.
+        # (review_diff.py graphs the same way.)
+        sources = _read_all_sources(repo)
         closure = reverse_dependency_closure(changed_sol, sources)
         dependents = sorted(set(closure) - set(changed_sol))
         effective = closure
@@ -79,14 +87,19 @@ def apply_diff_scope(
     }
 
 
-def _read_sources(repo: Path, paths: list[str]) -> dict[str, str]:
-    """Read repo-relative Solidity *paths* as ``{path: text}`` for graphing."""
+def _read_all_sources(repo: Path) -> dict[str, str]:
+    """Every ``.sol`` file under *repo* as ``{repo-relative path: text}``.
+
+    The import graph must span the whole repo, not just the in-scope set: a
+    reverse-dependency closure can only link an in-scope caller to a changed
+    file when that changed file is a node, even if it is itself out of scope.
+    Keys are repo-relative POSIX paths so they share one path space with the
+    ``git diff`` output and the closure. Mirrors ``review_diff._gather_sources``.
+    """
     out: dict[str, str] = {}
-    for rel in paths:
-        if not _is_solidity(rel):
-            continue
+    for p in sorted(repo.rglob("*.sol")):
         try:
-            out[rel] = (repo / rel).read_text(errors="replace")
+            out[p.relative_to(repo).as_posix()] = p.read_text(errors="replace")
         except OSError:
             continue
     return out
