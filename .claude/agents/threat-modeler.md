@@ -30,4 +30,4 @@ Fan out to the Phase 2 specialists (in parallel), then synthesize into the threa
 - `invariant-deriver` — the concrete, checkable properties
 - `attack-tree-builder` — objectives → paths → leaf preconditions
 
-The full Phase 2 playbook is in `docs/agent-prompts/phase-2-threat-modeling.md`.
+The full Phase 2 playbook is in `docs/phases.md`.

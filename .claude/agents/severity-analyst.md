@@ -28,4 +28,4 @@ For each finding: severity, confidence, the impact/likelihood reasoning in one o
 Before calibrating, have this specialist clean and defend the set:
 - `dedup-dispute-analyst` — deduplicate, score duplicate-likelihood, and prepare dispute material for trusted-admin / out-of-scope claims.
 
-The full severity rubric is in `docs/agent-prompts/severity-agent.md`.
+The full severity rubric is in `docs/severity-model.md`.

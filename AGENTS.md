@@ -19,11 +19,11 @@ This file provides guidance to agents when working with code in this repository.
 - **JSON artifacts**: All phase outputs go to `audit-output/{phase_name}/` with `.json` and `.md` versions
 - **Phase structure**: Each phase lives in `src/audit_core/phases/p{phase_number}_{name}/`
 - **MCP integration**: Tools are defined in `src/audit_core/mcp_server.py` and map to CLI subcommands
-- **Claude Code commands**: One slash command per phase in `.claude/commands/` (`/audit` orchestrates all; `/scope`, `/fingerprint`, `/threat-model`, `/triage`, `/review`, `/dynamic`, `/exploit`, `/severity`, `/report`, `/remediate`, `/monitor` run a single phase). The exhaustive per-phase playbooks live in `docs/agent-prompts/`.
+- **Claude Code commands**: One slash command per phase in `.claude/commands/` (`/audit` orchestrates all; `/scope`, `/fingerprint`, `/threat-model`, `/triage`, `/review`, `/dynamic`, `/exploit`, `/severity`, `/report`, `/remediate`, `/monitor` run a single phase). The exhaustive per-phase playbooks live in `docs/phases.md`.
 - **External tool wrapping**: Many CLI tools (Slither, Aderyn, etc.) are optional; code gracefully degrades when binaries missing
 
 ## Critical Gotchas
-1. **PYTHONPATH**: MCP server requires `PYTHONPATH` to include `src/` directory, or an editable install (see the example `.vscode/mcp.json` and `docs/mcp-servers.md`)
+1. **PYTHONPATH**: MCP server requires `PYTHONPATH` to include `src/` directory, or an editable install (see `docs/getting-started.md`)
 2. **Output directory**: Default is `audit-output/` in target repo, not current directory
 3. **Phase dependencies**: Later phases depend on JSON artifacts from earlier phases (check `audit-output/`)
 4. **MCP server auth**: External MCP servers (GitHub, Etherscan, etc.) need API keys in environment

@@ -29,4 +29,4 @@ Execute phases 0→9 in order. **Before each phase, call `set_phase("pN")`** (e.
 
 After the run, give the user: a one-paragraph executive summary, the finding counts by calibrated severity, the highest-severity confirmed findings with their PoC status, and the paths to the generated artifacts (`audit-output/`). Flag any phase that degraded due to a missing tool.
 
-The per-phase playbooks with the full tool lists live in `docs/agent-prompts/`; consult them when you need the exhaustive tool set for a phase.
+The per-phase playbooks with the full tool lists live in `docs/phases.md`; consult them when you need the exhaustive tool set for a phase.

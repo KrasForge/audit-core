@@ -28,4 +28,4 @@ Write `audit-output/p8_reporting/report.json` and its rendered Markdown (via the
 Before anything leaves the machine, gate it through:
 - `disclosure-redaction-reviewer` — scrub secrets and plan responsible disclosure / embargo.
 
-The full report template and tone guidance are in `docs/agent-prompts/report-agent.md`.
+The full report template and tone guidance are in `docs/reporting.md`.

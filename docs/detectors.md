@@ -1,0 +1,51 @@
+# Detectors
+
+Phase 3 ships **53 source-level detectors** (`*_scan`). Each is a standalone CLI
+subcommand (`*-scan`) and MCP tool that folds its findings into
+`p3_automated_triage/static-analysis.json` with a DASP tag and a confidence score.
+`scan_all` runs them all at once; under MCP phase gating they're bucketed into
+`p3-scan:{core,erc,aa,crypto}` sub-groups for targeted re-runs.
+
+They're offline-first (no paid APIs, no new hard deps) and ship with golden good/bad
+fixtures. Grouped by family:
+
+| Family | Detectors |
+|---|---|
+| Oracle & pricing | `oracle_scan`, `oracle_guard_scan` (sequencer-uptime, min/max bounds, staleness) |
+| Arithmetic & precision | `arithmetic_scan`, `rounding_scan` |
+| Access control & privilege | `access_scan`, `emergency_scan` |
+| Upgradeability & proxy | `proxy_scan`, `context_hazard_scan` |
+| Reentrancy & hooks | `hook_scan` (+ the p3 `reentrancy` pass and p1 read-only-reentrancy map) |
+| Denial of service & gas | `dos_scan`, `gas_scan`, `gasparam_scan` |
+| MEV & ordering | `mev_scan` |
+| Tokens (ERC-20 family) | `erc20_scan`, `token_standard_scan`, `xerc20_scan`, `erc3009_scan` |
+| Vaults | `vault_scan`, `async_vault_scan` (ERC-4626 / ERC-7540) |
+| Signatures & permits | `permit_scan`, `token_signature_scan`, `checkpoint_scan` |
+| Account abstraction | `aa_scan`, `aa_ext_scan`, `modular_account_scan`, `account_compat_scan`, `account_sig_scan`, `safe_module_scan`, `eip7702_scan` |
+| Meta-transactions & context | `erc2771_scan` |
+| NFTs & token-bound accounts | `nft_scan`, `tba_scan` |
+| Cross-chain & bridges | `bridge_scan` (+ p2 `cross_chain_code_scan`) |
+| Restaking & intents | `restaking_scan`, `intent_scan`, `attested_settlement_scan` |
+| Cryptography | `precompile_crypto_scan`, `fiat_shamir_scan` |
+| Governance | `governance_scan` |
+| Low-level & encoding | `lowlevel_scan`, `encoding_scan`, `transient_scan` |
+| ETH value & balance | `ethvalue_scan`, `balance_scan` |
+| Storage & memory | `storage_scan` |
+| Compiler & pragma | `pragma_scan`, `vyper_scan` |
+| Randomness | `randomness_scan` |
+| Source integrity | `unicode_scan` (bidi / Trojan-source, invisible chars), `identifier_scan` (shadowing, homoglyphs) |
+| Input & code hygiene | `validation_scan`, `code_hygiene_scan`, `process_defect_scan` |
+
+## Composability suite (Phase 1)
+
+Beyond the p3 detectors, Phase 1 runs a composability suite that reasons about how the
+protocol interacts with external contracts: return-value assumptions, token-compatibility
+matrix, read-only-reentrancy map, Permit2 usage, integration-version hazards, ERC
+behavioral-compliance diffs, and reentrancy-lock-scope analysis (cross-function /
+cross-contract lock gaps, TSTORE-bypass). `composability_scan` runs the suite together.
+
+## Historical-findings corpus & invariant library
+
+A distilled corpus of known bug patterns (`json/findings-corpus/`) powers the
+protocol-specific `checklist`, and an invariant library backs `gen_invariants` so the
+Phase 5 harness emits real, compiling assertions rather than stubs.

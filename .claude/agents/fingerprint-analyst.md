@@ -32,4 +32,4 @@ Fan out to the Phase 1 specialists (in parallel), then synthesize their outputs 
 - `dependency-analyst` — external deps + integration hazards
 - `fork-lineage-analyst` — fork base detection + diff review queue
 
-The full Phase 1 playbook is in `docs/agent-prompts/phase-1-fingerprinting.md`.
+The full Phase 1 playbook is in `docs/phases.md`.

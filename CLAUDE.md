@@ -67,10 +67,9 @@ Phase 6 `exploit-dev` → poc-author / chain-composer / economic-viability. The
 `/audit` orchestrator and per-phase commands delegate to the leads; you can also
 invoke any specialist directly. Each lead's `## Specialists` section names its team.
 
-The exhaustive per-phase tool lists and playbooks are in
-**`docs/agent-prompts/`** (one file per phase + orchestrator). Consult them when
-you need the full tool set for a phase; the slash commands intentionally name
-only the load-bearing tools.
+The exhaustive per-phase tool lists and playbooks are consolidated in
+**`docs/phases.md`**. Consult it when you need the full tool set for a phase; the
+slash commands intentionally name only the load-bearing tools.
 
 ## Working with the tool surface
 

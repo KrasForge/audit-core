@@ -86,7 +86,7 @@ fi
 # time (svm-rs-builds) AND at RUN time (forge compiles the harness). If that
 # host is blocked, forge cannot build or run and posture-B fork-validation
 # stays degraded regardless of which acquisition path succeeds. See
-# docs/toolchains.md ("Required network hosts").
+# docs/external-tools.md ("Required network hosts").
 echo "[foundry] forge/anvil (posture-B fork-validation)"
 if have forge; then
   ok "forge already on PATH"

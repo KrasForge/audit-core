@@ -32,4 +32,4 @@ Coordinate the Phase 5 specialists — the harness engineer runs first, then fan
 - `formal-verifier` — Halmos/SMTChecker/Certora/Scribble on critical properties
 - `mutation-coverage-analyst` — surviving mutants, coverage gaps, gas-DoS, fork tests
 
-The full Phase 5 playbook is in `docs/agent-prompts/phase-5-dynamic-analysis.md`.
+The full Phase 5 playbook is in `docs/phases.md`.

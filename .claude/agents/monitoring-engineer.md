@@ -29,4 +29,4 @@ Fan out to the Phase 10 specialists, then consolidate into `monitoring.json`:
 - `ir-runbook-engineer` — pause drill, escalation tree, war-room, on-chain response playbook
 - `reaudit-trigger-analyst` — diff-detection against baseline + change→re-scope classification
 
-The full Phase 10 playbook is in `docs/agent-prompts/phase-10-monitoring.md`.
+The full Phase 10 playbook is in `docs/phases.md`.

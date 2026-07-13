@@ -1,0 +1,77 @@
+# Driving audit-core with Claude Code
+
+The repo ships a complete Claude Code configuration.
+
+## Setup
+
+- **`.mcp.json`** wires the `audit-core` MCP server (terse by default via
+  `AUDIT_CORE_MCP_TERSE=1`, and self-bootstrapping the `mcp` dependency so it connects on
+  a fresh container) plus the external data-source servers.
+- **`.claude/settings.json`** pre-approves the audit tool surface (`mcp__audit-core__*`,
+  the external MCP servers, and the audit Bash toolchain) so a run isn't interrupted by
+  permission prompts, and a SessionStart hook ensures the dependency is installed.
+- **`CLAUDE.md`** is the working guide for an agent driving an audit here.
+
+## Slash commands (17)
+
+**Per-phase (12)** — each opens with `set_phase("pN")` and delegates to that phase's lead
+subagent:
+
+| Command | Phase |
+|---|---|
+| `/audit` | 0–10 — full adaptive pipeline (orchestrates all phases) |
+| `/scope` | 0 |
+| `/fingerprint` | 1 |
+| `/threat-model` | 2 |
+| `/triage` | 3 |
+| `/review` | 4 |
+| `/dynamic` | 5 |
+| `/exploit` | 6 |
+| `/severity` | 7 |
+| `/report` | 8 |
+| `/remediate` | 9 |
+| `/monitor` | 10 |
+
+**Cross-cutting (5):**
+
+| Command | What it does |
+|---|---|
+| `/pack-audit <ecosystem> <repo>` | Full audit for a non-EVM target (see [ecosystem-packs.md](ecosystem-packs.md)) |
+| `/doctor` | ✓/✗ table of installed external tools, grouped by phase |
+| `/fork-delta` | Detect the fork base and rank the modified code |
+| `/sarif` | Export findings as SARIF 2.1.0 for GitHub code scanning / CI |
+| `/validate` | Check artifact schemas + cross-phase integrity |
+
+## Subagents (40) — a specialist team per phase
+
+Each phase has a **lead** subagent that fans out (in parallel where independent) to
+**domain specialists** and synthesizes their results. All 40 are scoped to
+least-privilege `tools:` — an analysis/review agent has no external-server, on-chain, or
+file-write access; only the code-authoring agents get `Edit`/`Write`, and only the leads
+get the fan-out (`Task`) tool.
+
+| Phase | Lead → specialists |
+|---|---|
+| 0 | `scope-analyst` → provenance-analyst |
+| 1 | `fingerprint-analyst` → value-flow / access-model / dependency / fork-lineage |
+| 2 | `threat-modeler` → trust-boundary-mapper / invariant-deriver / attack-tree-builder |
+| 3 | `triage-analyst` → threat-xref-prioritizer |
+| 4 | `manual-reviewer` → **8 review lanes**: access-control, accounting, oracle-pricing, reentrancy-composition, upgradeability, cross-chain, mev-ordering, business-logic |
+| 5 | `dynamic-analyst` → invariant-harness-engineer / fuzzing-engineer / formal-verifier / mutation-coverage-analyst |
+| 6 | `exploit-dev` → poc-author / exploit-chain-composer / economic-viability-modeler |
+| 7 | `severity-analyst` → dedup-dispute-analyst |
+| 8 | `report-writer` → disclosure-redaction-reviewer |
+| 9 | `remediation-verifier` → regression-upgrade-safety-reviewer |
+| 10 | `monitoring-engineer` → ir-runbook-engineer / reaudit-trigger-analyst |
+
+The per-phase commands and subagents follow the consolidated playbook in
+[phases.md](phases.md). Procedural specialists run at `effort: medium`; the bug-hunting
+review lanes keep full reasoning.
+
+## Token discipline
+
+Fan out to subagents to keep the main thread lean — the specialist teams do the
+reading-heavy work in isolated contexts and return a concise synthesis. Read only the
+specific `audit://<name>` resource you need, not a whole phase's output. Terse returns and
+the skeleton are on by default. Note: restricting a subagent's `tools:` is
+capability-scoping, not a token saving — MCP schemas load on demand.
