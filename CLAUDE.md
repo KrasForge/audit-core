@@ -92,6 +92,15 @@ only the load-bearing tools.
   artifact via that resource only when you need finding-level detail. This is a
   big win over a multi-phase run. To get full JSON inline instead, call
   **`set_verbosity("full")`** (per session) or drop the env var from `.mcp.json`.
+- **Fan out to subagents to keep the main thread lean (biggest token lever).**
+  The per-phase specialist teams in `.claude/agents/` do the reading-heavy work
+  in their own isolated contexts and return only a concise synthesis — delegate a
+  reading-heavy phase to its lead rather than pulling every artifact into the main
+  thread. Read only the specific `audit://<name>` resource you actually need, not
+  a whole phase's output. (Procedural specialists run at `effort: medium`; the
+  bug-hunting review lanes keep full reasoning — don't downgrade those.) Note:
+  restricting a subagent's `tools:` is capability-scoping, **not** a token saving —
+  MCP tool schemas are loaded on demand, so they aren't in the prompt prefix.
 - **Read the skeleton before the source (save code-reading tokens).** The p1
   **`skeleton`** tool (CLI `skeleton`, or `mcp__audit-core__skeleton`) emits
   `p1_fingerprinting/skeleton.md` — every contract/module, its declarations, and
