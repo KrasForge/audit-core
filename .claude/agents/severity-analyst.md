@@ -23,4 +23,8 @@ For each finding, calibrate **impact × likelihood**:
 ## Output
 For each finding: severity, confidence, the impact/likelihood reasoning in one or two sentences, and the single biggest factor that would move it up or down.
 
+## Specialists
+Before calibrating, have this specialist clean and defend the set:
+- `dedup-dispute-analyst` — deduplicate, score duplicate-likelihood, and prepare dispute material for trusted-admin / out-of-scope claims.
+
 The full severity rubric is in `docs/agent-prompts/severity-agent.md`.

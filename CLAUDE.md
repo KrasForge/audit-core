@@ -53,11 +53,19 @@ are visible; `/audit` orchestrates the whole sequence.
 | `/sarif <repo>` | Export findings as SARIF 2.1.0 for GitHub code scanning / CI (`export_sarif`) |
 | `/validate <repo>` | Check artifact schemas + cross-phase integrity (`validate`) |
 
-Specialized **subagents** (in `.claude/agents/`) handle the judgement-heavy
-phases — `triage-analyst` (true-positive filtering), `exploit-dev` (PoC
-construction + economic viability), `severity-analyst` (impact × likelihood
-calibration), `report-writer` (write-up + redaction). The `/audit` orchestrator
-delegates to them; you can also invoke them directly.
+Specialized **subagents** (in `.claude/agents/`) give every phase a specialist
+team: a per-phase **lead** that coordinates several **domain specialists** it
+fans out to (in parallel where independent) and synthesizes. For example the
+Phase 4 lead `manual-reviewer` fans out to eight review-lane specialists
+(`access-control-reviewer`, `accounting-reviewer`, `oracle-pricing-reviewer`,
+`reentrancy-composition-reviewer`, `upgradeability-reviewer`,
+`cross-chain-reviewer`, `mev-ordering-reviewer`, `business-logic-reviewer`);
+Phase 1 `fingerprint-analyst` → value-flow / access-model / dependency /
+fork-lineage; Phase 2 `threat-modeler` → trust-boundary / invariant / attack-tree;
+Phase 5 `dynamic-analyst` → harness / fuzzing / formal / mutation-coverage;
+Phase 6 `exploit-dev` → poc-author / chain-composer / economic-viability. The
+`/audit` orchestrator and per-phase commands delegate to the leads; you can also
+invoke any specialist directly. Each lead's `## Specialists` section names its team.
 
 The exhaustive per-phase tool lists and playbooks are in
 **`docs/agent-prompts/`** (one file per phase + orchestrator). Consult them when
