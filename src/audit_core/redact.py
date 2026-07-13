@@ -128,6 +128,17 @@ _RULES: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
         ),
         _mask_group("", 2),
     ),
+    # Outbound alerting webhooks (Slack / Discord). The monitoring phase routes
+    # incident alerts to these, and the trailing path is a bearer-equivalent
+    # secret — anyone holding the full URL can post to the channel. Host kept.
+    (
+        re.compile(
+            r"(?i)(https://hooks\.slack\.com/services/|"
+            r"https://discord(?:app)?\.com/api/webhooks/)"
+            r"([A-Za-z0-9/_-]{20,})"
+        ),
+        _mask_group("", 2),
+    ),
     # Sensitive query-string parameter or key=value / key: value assignment,
     # including the JSON ``"key": "value"`` shape (the key's own closing quote
     # sits between the name and the separator, so it must be allowed). The value
@@ -159,6 +170,27 @@ _RULES: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
     # GitHub-style personal access tokens.
     (
         re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
+        _MASK,
+    ),
+    # Slack tokens (bot xoxb-, user xoxp-, app-level xapp-, and the other
+    # xox?- variants). Distinctive fixed prefix; the monitoring phase posts
+    # incident alerts to Slack, so these ride in monitoring config.
+    (
+        re.compile(r"\b(?:xox[a-z]|xapp)-[A-Za-z0-9-]{8,}"),
+        _MASK,
+    ),
+    # Google / GCP API keys: the fixed ``AIza`` prefix + 35 url-safe chars
+    # (39 total). No trailing boundary — the fixed length already delimits it.
+    (
+        re.compile(r"\bAIza[0-9A-Za-z_-]{35}"),
+        _MASK,
+    ),
+    # JSON Web Token: three base64url segments; header and payload are JSON
+    # objects, so both begin ``eyJ`` (base64 of ``{"``). A signed JWT is a
+    # bearer credential, replayable until it expires (e.g. OZ Defender uses
+    # JWT auth). The distinctive double ``eyJ`` keeps false positives near zero.
+    (
+        re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
         _MASK,
     ),
     # Standalone private key: exactly 64 hex chars (optionally 0x-prefixed).

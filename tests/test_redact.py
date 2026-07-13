@@ -148,6 +148,49 @@ class TestMasksSecrets:
         assert "quiknode.pro" in out  # host kept
         assert MASK in out
 
+    def test_slack_bot_token(self):
+        out = redact("SLACK_BOT_TOKEN=xoxb-2401581234567-2402043215399-AbCdEfGhIjKlMnOpQr")
+        assert "xoxb-2401581234567-2402043215399-AbCdEfGhIjKlMnOpQr" not in out
+        assert MASK in out
+
+    def test_slack_app_token(self):
+        out = redact("token xapp-1-A01B2C3D4E5-1234567890123-abcdef0123456789 configured")
+        assert "xapp-1-A01B2C3D4E5-1234567890123-abcdef0123456789" not in out
+        assert MASK in out
+
+    def test_slack_incoming_webhook_url(self):
+        url = "https://hooks.slack.com/services/T00000000/B11111111/AbCdEf0123456789XyZabcd"
+        out = redact(f'"alert_webhook": "{url}"')
+        assert "T00000000/B11111111/AbCdEf0123456789XyZabcd" not in out
+        assert "hooks.slack.com/services/" in out  # host/path kept
+        assert MASK in out
+
+    def test_discord_webhook_url(self):
+        url = (
+            "https://discord.com/api/webhooks/123456789012345678/"
+            "AbCdEf-gh_ijKLmnOpQrStUvWxYz0123456789ABCDEF"
+        )
+        out = redact(f"POST {url}")
+        assert "AbCdEf-gh_ijKLmnOpQrStUvWxYz0123456789ABCDEF" not in out
+        assert "discord.com/api/webhooks/" in out  # host kept
+        assert MASK in out
+
+    def test_google_api_key(self):
+        key = "AIza" + "0aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uVwX"  # AIza + 35 = 39 total
+        assert len(key) == 39
+        out = redact(f"GOOGLE_MAPS_KEY={key}")
+        assert key not in out
+        assert MASK in out
+
+    def test_jwt_masked(self):
+        jwt = (
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0."
+            "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJVadQssw5c"
+        )
+        out = redact(f"Authorization={jwt}")
+        assert jwt not in out
+        assert MASK in out
+
     def test_app_key_env_assignment(self):
         # *_APP_KEY (e.g. GOPLUS_APP_KEY) must mask; the 16-hex value is too
         # short for the bare-private-key rule, so only the key=value rule covers
@@ -204,6 +247,24 @@ class TestLeavesNormalContentIntact:
             "caller after checking updating ledger withdraw function caller "
             "after checking updating ledger withdraw function"
         )
+        assert redact(text) == text
+
+    def test_short_xox_word_untouched(self):
+        # `xoxo` and other short words with an xox prefix are not Slack tokens
+        # (no `xox?-` + long token shape); ordinary prose must survive.
+        text = "the xoxo variable and box-office totals stay intact"
+        assert redact(text) == text
+
+    def test_eyj_identifier_untouched(self):
+        # A single base64-ish identifier is not a JWT — the rule needs three
+        # dot-separated segments with a double `eyJ` header/payload.
+        text = "const eyJson = parseConfig(); // decode helper"
+        assert redact(text) == text
+
+    def test_non_provider_webhook_url_untouched(self):
+        # A `/api/webhooks/` path on an ordinary host (not Slack/Discord) is not
+        # a credential; the alerting-webhook rule is host-scoped.
+        text = "POST https://api.example.com/api/webhooks/notify/user"
         assert redact(text) == text
 
     def test_non_provider_websocket_url_untouched(self):
