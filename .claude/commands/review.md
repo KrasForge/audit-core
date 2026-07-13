@@ -1,14 +1,16 @@
 ---
-description: Phase 4 — build the manual-review plan (lanes, invariants, focus areas) via audit-core
+description: Phase 4 — perform the manual review (lanes, invariants, focus areas) via audit-core
 argument-hint: <path-to-target-repo>
 ---
 
-Prepare the Phase 4 manual review for the target using the **audit-core** MCP tools.
+Perform the Phase 4 manual review for the target using the **audit-core** MCP tools.
 
 **Target repo:** $ARGUMENTS (ask if empty). Output: `audit-output/p4_manual_review/`.
 
-0. `skeleton` — build the signature-level source skeleton and **read `audit-output/p1_fingerprinting/skeleton.md` first**. It shows every contract/module, its declarations, and every function/modifier signature with bodies elided to `{ /* N lines */ }` — the whole control surface at a fraction of the tokens. Orient on it, then open the *full* body of a specific function from the real source only when a lane sends you there. (Solidity + the Rust/Cairo/Move/Sway/Aiken/TON-FunC/Tact packs are supported.)
-1. `review_planning` — build review lanes from the fingerprint + threat model + triage output (control-plane, value-flow, oracle, upgradeability, composability, …).
-2. `review_prep`, then the lane reviews (`business_logic_review`, `lifecycle_review`) — per-lane checklists, the invariants to verify by hand, and the specific functions/loci to inspect.
+0. `set_phase("p4")` — narrow the tool surface to this phase.
+1. **Orient before reading source.** Read `audit-output/p1_fingerprinting/skeleton.md` (produced in Phase 1 — run `/fingerprint` first if absent): every contract/module and every function/modifier signature with bodies elided to `{ /* N lines */ }`, the whole control surface at a fraction of the tokens. Open a function's *full* body from the real source only when a lane sends you there. Also read the **review lanes** from Phase 2's `p2_threat_modeling/threat-model.json` (built by `review_planning`; run `/threat-model` first if absent).
+2. `review_prep` — transfer sites, auth surface, dependency CVEs, upgrade-safety and gas checks.
+3. `review_workspace` — accounting equations, cross-contract accounting, MEV surface, fuzz scaffolds.
+4. Lane reviews as the plan dictates: `business_logic_review`, `lifecycle_review`, `async_composition` — per-lane checklists, the invariants to verify by hand, and the specific loci to inspect.
 
-Read the artifacts. Then **actually perform the review**: for each high-priority lane, open the cited contracts/functions, check the listed invariants, and record confirmed issues. Use the `severity-analyst` subagent to calibrate anything you confirm. Report confirmed findings with file:line references and which invariant each one breaks.
+Read the artifacts, then **actually perform the review**: for each high-priority lane, open the cited contracts/functions, check the listed invariants, and record what you find with `add_finding` / `add_suspicious_site` / `promote_to_exploit_candidate` / `add_untested_invariant`. Use the `severity-analyst` subagent to calibrate anything you confirm. Report confirmed findings with `file:line` references and which invariant each one breaks. Recommend `/dynamic` (fuzz the invariants) or `/exploit` (build PoCs).

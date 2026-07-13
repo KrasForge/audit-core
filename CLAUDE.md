@@ -27,11 +27,31 @@ Then use the slash commands:
 
 | Command | Phase | What it does |
 |---|---|---|
-| `/audit <repo>` | 0–9 | Full adaptive pipeline (delegates to the subagents below) |
+| `/audit <repo>` | 0–10 | Full adaptive pipeline (delegates to the subagents below) |
 | `/scope <repo>` | 0 | Framework, contracts, upgrade model, provenance |
+| `/fingerprint <repo>` | 1 | Framework/ERCs/actors/value-flow + the source `skeleton` |
+| `/threat-model <repo>` | 2 | Trust boundaries, invariants, attack trees, review lanes |
 | `/triage <repo>` | 3 | Run static analyzers + `*-scan` producers, then triage |
-| `/review <repo>` | 4 | Build + perform the manual-review plan |
+| `/review <repo>` | 4 | Perform the manual-review lanes; record findings |
+| `/dynamic <repo>` | 5 | Invariant fuzzing, formal/symbolic, mutation & fork testing |
+| `/exploit <repo>` | 6 | PoC scaffolds, red-team validation, economic modeling |
+| `/severity <repo>` | 7 | Calibrate impact × likelihood (delegates to `severity-analyst`) |
 | `/report <repo>` | 8 | Assemble the client-ready report |
+| `/remediate <repo>` | 9 | Verify fixes on a fix-branch resolve the findings |
+| `/monitor <repo>` | 10 | Post-deployment monitoring, IR runbook, re-audit triggers |
+
+Each per-phase command starts with `set_phase("pN")` so only that phase's tools
+are visible; `/audit` orchestrates the whole sequence.
+
+**Cross-cutting commands** (not tied to one phase):
+
+| Command | What it does |
+|---|---|
+| `/pack-audit <ecosystem> <repo>` | Full audit for a **non-EVM** target (Solana, Cairo, Move, CosmWasm, ink!, Soroban, Stylus, Sway, TON, Cardano) via the pack `<pack>-*` CLI → `pack_bridge` → reused p7–p10 pipeline |
+| `/doctor` | ✓/✗ table of installed external tools, grouped by phase (`tools_report`) — run first |
+| `/fork-delta <repo>` | "The bug lives in the diff" — detect the fork base and rank the modified code (`fork_delta`) |
+| `/sarif <repo>` | Export findings as SARIF 2.1.0 for GitHub code scanning / CI (`export_sarif`) |
+| `/validate <repo>` | Check artifact schemas + cross-phase integrity (`validate`) |
 
 Specialized **subagents** (in `.claude/agents/`) handle the judgement-heavy
 phases — `triage-analyst` (true-positive filtering), `severity-analyst`
