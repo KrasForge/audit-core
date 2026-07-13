@@ -107,6 +107,47 @@ class TestFindingsToSarif:
         assert doc["runs"][0]["tool"]["driver"]["rules"] == []
 
 
+def _mixed_severity_analysis(first: str, second: str) -> dict:
+    # One detector ("X") emits two findings at different severities, in the
+    # given order, so the rule-level security-severity must reflect the higher.
+    return {"runs": [{"tool": "x-scan", "findings": [
+        {"detector": "X", "severity": first, "file": "src/A.sol", "line": 1,
+         "description": "first"},
+        {"detector": "X", "severity": second, "file": "src/B.sol", "line": 2,
+         "description": "second"},
+    ]}]}
+
+
+class TestSecuritySeverityMax:
+    """Regression for #1719: a rule's security-severity is the max seen, not the
+    first sighting — else GitHub ranks a later critical at an earlier low score."""
+
+    def _sec(self, doc: dict) -> str:
+        rules = {r["id"]: r for r in doc["runs"][0]["tool"]["driver"]["rules"]}
+        return rules["X"]["properties"]["security-severity"]
+
+    def test_low_then_critical_ranks_critical(self):
+        assert self._sec(findings_to_sarif(_mixed_severity_analysis(
+            "low", "critical"))) == "9.5"
+
+    def test_critical_then_low_stays_critical(self):
+        assert self._sec(findings_to_sarif(_mixed_severity_analysis(
+            "critical", "low"))) == "9.5"
+
+    def test_unranked_first_then_ranked_gains_property(self):
+        # "informational" has no numeric mapping; the property must still appear
+        # once a ranked severity is seen under the same rule.
+        assert self._sec(findings_to_sarif(_mixed_severity_analysis(
+            "informational", "high"))) == "8.0"
+
+    def test_result_levels_still_per_finding(self):
+        # The per-result level stays faithful to each finding's own severity;
+        # only the rule-level ranking property is aggregated.
+        results = findings_to_sarif(
+            _mixed_severity_analysis("low", "critical"))["runs"][0]["results"]
+        assert {r["level"] for r in results} == {"note", "error"}
+
+
 class TestTriagedFallback:
     def test_used_when_no_static_findings(self):
         triaged = {"findings": [

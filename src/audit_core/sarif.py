@@ -75,6 +75,7 @@ def findings_to_sarif(static_analysis: dict | None,
     results: list[dict] = []
 
     def _rule(rule_id: str, severity: str) -> int:
+        sec = _SECURITY_SEVERITY.get((severity or "").strip().lower())
         if rule_id not in rule_index:
             rule_index[rule_id] = len(rules)
             rule: dict = {
@@ -82,10 +83,20 @@ def findings_to_sarif(static_analysis: dict | None,
                 "name": rule_id,
                 "shortDescription": {"text": rule_id},
             }
-            sec = _SECURITY_SEVERITY.get((severity or "").lower())
             if sec:
                 rule["properties"] = {"security-severity": sec}
             rules.append(rule)
+        elif sec:
+            # A detector can emit findings at several severities. GitHub code
+            # scanning ranks a rule by a single, rule-level security-severity, so
+            # keep the MAX seen rather than freezing the first sighting —
+            # otherwise a critical finding under a rule first seen as low is
+            # surfaced at the low score. (A rule first seen at a severity with no
+            # numeric mapping gains the property here on its first ranked hit.)
+            props = rules[rule_index[rule_id]].setdefault("properties", {})
+            prev = props.get("security-severity")
+            if prev is None or float(sec) > float(prev):
+                props["security-severity"] = sec
         return rule_index[rule_id]
 
     sa = static_analysis or {}
