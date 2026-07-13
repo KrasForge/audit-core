@@ -359,7 +359,7 @@ Combine signals from multiple artifacts to determine final priority:
 
 ## Output Location
 
-Triage artifacts are written to `{output_dir}/p3_triage/`. The `output_dir` parameter is passed from the phase-3 prompt or defaults to `{repo}/audit-output/`.
+Triage artifacts are written to `{output_dir}/p3_automated_triage/`. The `output_dir` parameter is passed from the phase-3 prompt or defaults to `{repo}/audit-output/`.
 
 ---
 

@@ -16,21 +16,21 @@ Phase 2 artifacts are written to: {output_dir}/p2_threat_modeling/
 
 ### Step 1: Trust Boundary Mapping
 Run trust_boundaries.
-Read audit://trust-boundaries.json. Identify:
+Read audit://threat-model.json. Identify:
 - All external call sites (contract-to-contract, oracle reads, callback hooks)
 - Privilege escalation paths (who can reach admin functions?)
 - Oracle dependencies (which oracles, freshness checks, fallback logic)
 - Inline assembly blocks (unchecked low-level operations)
 
 Run boundary_analysis.
-Read audit://boundary-analysis.json. Map cross-boundary trust paths:
+Read audit://threat-model.json. Map cross-boundary trust paths:
 - Where does trusted data cross into untrusted context?
 - Where does user input flow into privileged operations?
 - Which boundaries lack validation?
 
 ### Step 2: Environment & Infrastructure
 Run environment_audit.
-Read audit://environment-audit.json. Check:
+Read audit://threat-model.json. Check:
 - Deployment configuration risks (constructor args, initializer params)
 - Compiler version and optimizer settings
 - Infrastructure assumptions (chain-specific behavior, block time, gas limits)
@@ -52,7 +52,7 @@ Read audit://invariants.json. Catalog:
 
 ### Step 5: Review Planning
 Run review_planning.
-Read audit://review-plan.json. Review the proposed:
+Read audit://threat-model.json. Review the proposed:
 - Review lanes (grouped by risk cluster or contract area)
 - Lane ordering (highest risk first)
 - Tool suggestions per lane
@@ -69,27 +69,27 @@ Read audit://threat-model.json (updated). Verify the consolidated threat model i
 If protocolCategory is bridge, messaging, or cross-chain, run these additional tools:
 
 Run cross_chain_code_scan.
-Read audit://cross-chain-scan.json. Identify cross-chain patterns, config surfaces, OApp features, and bug candidates.
+Read audit://cross-chain-code-scan.json. Identify cross-chain patterns, config surfaces, OApp features, and bug candidates.
 
 Run message_lifecycle_analysis.
 Read audit://message-lifecycle.json. Analyze message replay, ordering, and duplication edge cases.
 
 Run config_interaction_analysis.
-Read audit://config-interaction.json. Map config surfaces, precedence rules, era transitions, and in-flight safety.
+Read audit://config-interactions.json. Map config surfaces, precedence rules, era transitions, and in-flight safety.
 
 Run vm_semantic_diff(source_chain=<source>, dest_chain=<dest>).
 Read audit://vm-semantic-diff.json. Detect boundary-condition mismatches between chains (gas, overflow, precompile differences).
 
 If LayerZero OApp detected, also run:
 Run oapp_integration_misuse_analysis.
-Read audit://oapp-misuse.json. Check hostile OApp scenarios and integration assumption violations.
+Read audit://oapp-integration-misuse.json. Check hostile OApp scenarios and integration assumption violations.
 
 Run assumption_liveness_analysis.
 Read audit://assumption-liveness.json. Map weird-condition scenarios, operational failures, and recovery friction.
 
 ### Step 8: State Machine Analysis (if complex state machines detected)
 Run state_machine_analysis.
-Read audit://state-machine.json. Extract state enums, transitions, guards, and detect lifecycle risks (unreachable states, missing guards, stuck transitions).
+Read audit://state-machine-analysis.json. Extract state enums, transitions, guards, and detect lifecycle risks (unreachable states, missing guards, stuck transitions).
 
 ### Step 9: Test Harness Generation
 Run scenario_harness_generator.
@@ -127,21 +127,21 @@ Utility: list_artifacts, list_external_servers, check_external_server_env
 
 | Tool | Sub-Phase | Purpose | Output |
 |------|-----------|---------|--------|
-| `trust_boundaries` | 2.1.1 | External calls, privilege paths, oracles, assembly | `trust-boundaries.json` |
-| `boundary_analysis` | 2.1.2 | Cross-boundary trust paths and risk surfaces | `boundary-analysis.json` |
-| `environment_audit` | 2.1.3 | Deployment config, compiler, infrastructure risks | `environment-audit.json` |
+| `trust_boundaries` | 2.1.1 | External calls, privilege paths, oracles, assembly | `threat-model.json` |
+| `boundary_analysis` | 2.1.2 | Cross-boundary trust paths and risk surfaces | `threat-model.json` |
+| `environment_audit` | 2.1.3 | Deployment config, compiler, infrastructure risks | `threat-model.json` |
 | `threat_tooling` | 2.1.4 | Risk clusters, hypotheses, attack trees | `threat-model.json` |
 | `spec_reconstruction` | 2.3 | Invariants, flow specs from code + docs | `invariants.json` |
-| `review_planning` | 2.2 | Lane assignments, sub-phase ordering | `review-plan.json` |
+| `review_planning` | 2.2 | Lane assignments, sub-phase ordering | `threat-model.json` |
 | `threat_outputs` | 2.4 | Final threat-model consolidation | `threat-model.json` |
 | `vm_semantic_diff` | 2.5 | VM semantic diff: boundary-condition mismatches between chains | `vm-semantic-diff.json` |
 | `message_lifecycle_analysis` | 2.6 | Message lifecycle: replay, ordering, duplication edge cases | `message-lifecycle.json` |
-| `config_interaction_analysis` | 2.7 | Config surfaces, precedence, era transitions, in-flight safety | `config-interaction.json` |
-| `oapp_integration_misuse_analysis` | 2.8 | OApp integration misuse: hostile OApp scenarios, assumption checks | `oapp-misuse.json` |
+| `config_interaction_analysis` | 2.7 | Config surfaces, precedence, era transitions, in-flight safety | `config-interactions.json` |
+| `oapp_integration_misuse_analysis` | 2.8 | OApp integration misuse: hostile OApp scenarios, assumption checks | `oapp-integration-misuse.json` |
 | `assumption_liveness_analysis` | 2.9 | Assumption liveness: weird-condition scenarios, operational failures | `assumption-liveness.json` |
 | `scenario_harness_generator` | 2.10 | Generate test harnesses from threat-modeling artifacts | `scenario-harnesses.json` |
-| `state_machine_analysis` | 2.11 | State machine extraction: state enums, transitions, guards, lifecycle risks | `state-machine.json` |
-| `cross_chain_code_scan` | 2.x | Cross-chain code patterns, config surfaces, OApp features, bug candidates | `cross-chain-scan.json` |
+| `state_machine_analysis` | 2.11 | State machine extraction: state enums, transitions, guards, lifecycle risks | `state-machine-analysis.json` |
+| `cross_chain_code_scan` | 2.x | Cross-chain code patterns, config surfaces, OApp features, bug candidates | `cross-chain-code-scan.json` |
 
 ---
 
@@ -163,19 +163,15 @@ Utility: list_artifacts, list_external_servers, check_external_server_env
 
 | Artifact | Description |
 |----------|-------------|
-| `audit://trust-boundaries.json` | External calls, privilege paths, oracle deps, assembly |
-| `audit://boundary-analysis.json` | Cross-boundary trust paths and validation gaps |
-| `audit://environment-audit.json` | Deployment and infrastructure risk assessment |
-| `audit://threat-model.json` | Risk clusters, attack hypotheses, attack trees |
+| `audit://threat-model.json` | Consolidated threat model — trust boundaries (external calls, privilege paths, oracle deps, assembly), cross-boundary trust paths, deployment/infra risks, risk clusters + attack hypotheses + trees, and the review-lane plan. `trust_boundaries`, `boundary_analysis`, `environment_audit`, `threat_outputs`, and `review_planning` all consolidate here. |
 | `audit://invariants.json` | Protocol invariants: stated, inferred, broken, untested |
-| `audit://review-plan.json` | Review lanes with ordering and tool suggestions |
 | `audit://vm-semantic-diff.json` | VM boundary-condition mismatches between chains |
 | `audit://message-lifecycle.json` | Message replay, ordering, duplication edge cases |
-| `audit://config-interaction.json` | Config surfaces, precedence, era transitions |
-| `audit://oapp-misuse.json` | OApp integration misuse analysis |
+| `audit://config-interactions.json` | Config surfaces, precedence, era transitions |
+| `audit://oapp-integration-misuse.json` | OApp integration misuse analysis |
 | `audit://assumption-liveness.json` | Assumption liveness: weird conditions, recovery friction |
-| `audit://state-machine.json` | State enums, transitions, guards, lifecycle risks |
-| `audit://cross-chain-scan.json` | Cross-chain patterns, config surfaces, bug candidates |
+| `audit://state-machine-analysis.json` | State enums, transitions, guards, lifecycle risks |
+| `audit://cross-chain-code-scan.json` | Cross-chain patterns, config surfaces, bug candidates |
 | `audit://scenario-harnesses.json` | Generated test harnesses from threat artifacts |
 
 ---

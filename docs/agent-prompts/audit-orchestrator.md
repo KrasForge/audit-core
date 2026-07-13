@@ -40,7 +40,7 @@ Phase 9  Remediation        → remediation.json
 
 All tools write artifacts to `{output_dir}/{phase_subdir}/`. The `output_dir` parameter is optional on every tool call — if omitted, it defaults to `{repo}/audit-output/`.
 
-Phase subdirectories: `p0_scoping/`, `p1_fingerprinting/`, `p2_threat_modeling/`, `p3_triage/`, `p4_manual_review/`, `p5_dynamic_analysis/`, `p6_exploit_dev/`, `p7_severity/`, `p8_reporting/`, `p9_remediation/`.
+Phase subdirectories: `p0_scoping/`, `p1_fingerprinting/`, `p2_threat_modeling/`, `p3_automated_triage/`, `p4_manual_review/`, `p5_dynamic_analysis/`, `p6_exploit_development/`, `p7_severity_triage/`, `p8_reporting/`, `p9_remediation/`, `p10_monitoring/`.
 
 To use a custom output directory, pass `output_dir` to each tool call:
 ```
