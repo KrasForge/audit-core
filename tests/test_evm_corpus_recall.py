@@ -284,6 +284,22 @@ CASES: list[RecallCase] = [
         "pragma solidity 0.8.24;",
         "pragma solidity ^0.8.24;",
         "pragma-scan", "floating-pragma"),
+    # slippage-scan: the reward-swap bounds its minimum-out with a caller
+    # parameter (minAmountOut_); swap that for an in-tx spot quote and the bound
+    # becomes sandwich-manipulable, arming the spoofable-slippage detector.
+    RecallCase(
+        "slippage-scan",
+        "amountIn_, minAmountOut_, path_",
+        "amountIn_, router_.getAmountsOut(amountIn_, path_)[1], path_",
+        "slippage-scan", "spoofable-slippage"),
+    # vrf-scan: the VRF callback checks the coordinator caller; remove that check
+    # and the fulfillment is forgeable, arming the unauthenticated-callback
+    # detector.
+    RecallCase(
+        "vrf-scan",
+        'require(msg.sender == vrfCoordinator, "only VRF coordinator");',
+        "",
+        "vrf-scan", "unauthenticated-vrf-callback"),
 ]
 
 _CASE_IDS = [f"{c.shape}:{c.detector}" for c in CASES]

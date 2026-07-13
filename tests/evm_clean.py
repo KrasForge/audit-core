@@ -1958,4 +1958,45 @@ contract MiniGovernor {
     }
 }
 """,
+    # A Chainlink VRF v2 consumer with a correctly authenticated callback: the
+    # coordinator caller is checked and the fulfillment is bound to the tracked
+    # request, so verifiable randomness is used the way it is meant to be. This
+    # traverses vrf-scan's guarded safe path (its recall case removes the
+    # coordinator check to re-arm the unauthenticated-callback detector).
+    """
+contract VrfLottery {
+    address private immutable vrfCoordinator;
+    mapping(uint256 => address) private requestToPlayer;
+    address public lastWinner;
+
+    constructor(address coordinator_) {
+        require(coordinator_ != address(0), "zero coordinator");
+        vrfCoordinator = coordinator_;
+    }
+
+    function enter(uint256 requestId, address player) external {
+        require(player != address(0), "zero player");
+        require(requestToPlayer[requestId] == address(0), "request in use");
+        requestToPlayer[requestId] = player;
+    }
+
+    function fulfillRandomWords(uint256 requestId, uint256[] memory randomWords) external {
+        require(msg.sender == vrfCoordinator, "only VRF coordinator");
+        address player = requestToPlayer[requestId];
+        require(player != address(0), "unknown request");
+        delete requestToPlayer[requestId];
+        if (randomWords[0] % 2 == 0) {
+            lastWinner = player;
+        }
+    }
+
+    function coordinator() external view returns (address) {
+        return vrfCoordinator;
+    }
+
+    function winner() external view returns (address) {
+        return lastWinner;
+    }
+}
+""",
 ]

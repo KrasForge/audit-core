@@ -41,6 +41,7 @@ REQUIRED: frozenset[str] = frozenset({
     "validation-scan", "storage-scan", "emergency-scan", "governance-scan",
     "nft-scan", "ethvalue-scan", "balance-scan", "restaking-scan",
     "async-vault-scan", "rounding-scan", "account-compat-scan",
+    "slippage-scan", "vrf-scan",
 })
 
 # Passes intentionally left UNEXERCISED: their only trigger is a contrived
