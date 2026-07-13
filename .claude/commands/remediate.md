@@ -3,7 +3,7 @@ description: Phase 9 — verify that fixes on a fix-branch resolve the audited f
 argument-hint: <path-to-target-repo> [fix-branch]
 ---
 
-Run Phase 9 remediation verification for the target using the **audit-core** MCP tools.
+Run Phase 9 remediation verification for the target using the **audit-core** MCP tools, delegating the fix verification to the `remediation-verifier` subagent.
 
 **Target repo:** $ARGUMENTS (ask if empty). Output: `audit-output/p9_remediation/`. Consumes the report/findings from Phase 8 (`report.json`) and the triaged findings from Phase 7.
 

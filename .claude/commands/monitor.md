@@ -3,7 +3,7 @@ description: Phase 10 — stand up post-deployment monitoring, IR runbook, and r
 argument-hint: <path-to-target-repo>
 ---
 
-Stand up Phase 10 monitoring for a **deployed** target using the **audit-core** MCP tools.
+Stand up Phase 10 monitoring for a **deployed** target using the **audit-core** MCP tools, delegating the monitor/IR/re-audit design to the `monitoring-engineer` subagent.
 
 **Target repo:** $ARGUMENTS (ask if empty). Also ask for the **deployed addresses** and **chains** to monitor. Output: `audit-output/p10_monitoring/`. Consumes `remediation.json` (Phase 9) as the deployed baseline and coverage source.
 

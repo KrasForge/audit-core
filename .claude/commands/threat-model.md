@@ -3,7 +3,7 @@ description: Phase 2 — build the threat model (trust boundaries, invariants, a
 argument-hint: <path-to-target-repo>
 ---
 
-Build the Phase 2 threat model for the target using the **audit-core** MCP tools.
+Build the Phase 2 threat model for the target using the **audit-core** MCP tools, delegating the modeling to the `threat-modeler` subagent.
 
 **Target repo:** $ARGUMENTS (ask if empty). Output: `audit-output/p2_threat_modeling/`. Consumes the Phase 1 fingerprint — run `/fingerprint` first if `p1_fingerprinting/` is empty.
 

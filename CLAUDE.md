@@ -53,10 +53,19 @@ are visible; `/audit` orchestrates the whole sequence.
 | `/sarif <repo>` | Export findings as SARIF 2.1.0 for GitHub code scanning / CI (`export_sarif`) |
 | `/validate <repo>` | Check artifact schemas + cross-phase integrity (`validate`) |
 
-Specialized **subagents** (in `.claude/agents/`) handle the judgement-heavy
-phases — `triage-analyst` (true-positive filtering), `severity-analyst`
-(impact × likelihood calibration), `report-writer` (write-up + redaction). The
-`/audit` orchestrator delegates to them; you can also invoke them directly.
+Specialized **subagents** (in `.claude/agents/`) give every phase a specialist
+team: a per-phase **lead** that coordinates several **domain specialists** it
+fans out to (in parallel where independent) and synthesizes. For example the
+Phase 4 lead `manual-reviewer` fans out to eight review-lane specialists
+(`access-control-reviewer`, `accounting-reviewer`, `oracle-pricing-reviewer`,
+`reentrancy-composition-reviewer`, `upgradeability-reviewer`,
+`cross-chain-reviewer`, `mev-ordering-reviewer`, `business-logic-reviewer`);
+Phase 1 `fingerprint-analyst` → value-flow / access-model / dependency /
+fork-lineage; Phase 2 `threat-modeler` → trust-boundary / invariant / attack-tree;
+Phase 5 `dynamic-analyst` → harness / fuzzing / formal / mutation-coverage;
+Phase 6 `exploit-dev` → poc-author / chain-composer / economic-viability. The
+`/audit` orchestrator and per-phase commands delegate to the leads; you can also
+invoke any specialist directly. Each lead's `## Specialists` section names its team.
 
 The exhaustive per-phase tool lists and playbooks are in
 **`docs/agent-prompts/`** (one file per phase + orchestrator). Consult them when
@@ -83,6 +92,18 @@ only the load-bearing tools.
   artifact via that resource only when you need finding-level detail. This is a
   big win over a multi-phase run. To get full JSON inline instead, call
   **`set_verbosity("full")`** (per session) or drop the env var from `.mcp.json`.
+- **Fan out to subagents to keep the main thread lean (biggest token lever).**
+  The per-phase specialist teams in `.claude/agents/` do the reading-heavy work
+  in their own isolated contexts and return only a concise synthesis — delegate a
+  reading-heavy phase to its lead rather than pulling every artifact into the main
+  thread. Read only the specific `audit://<name>` resource you actually need, not
+  a whole phase's output. (Procedural specialists run at `effort: medium`; the
+  bug-hunting review lanes keep full reasoning — don't downgrade those.) Each
+  subagent is **scoped to least-privilege `tools:`** — its phase's audit-core
+  tools plus read/search, and nothing else: no external MCP servers, no `Edit`/
+  `Write` unless it authors code, no on-chain/GitHub write, `Task` only on the
+  leads that fan out. That's for safety and focus, **not** tokens — MCP schemas
+  load on demand, so unused ones were never in the prompt prefix anyway.
 - **Read the skeleton before the source (save code-reading tokens).** The p1
   **`skeleton`** tool (CLI `skeleton`, or `mcp__audit-core__skeleton`) emits
   `p1_fingerprinting/skeleton.md` — every contract/module, its declarations, and

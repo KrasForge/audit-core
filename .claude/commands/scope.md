@@ -3,7 +3,7 @@ description: Phase 0 — scope a target repo (framework, contracts, upgrade mode
 argument-hint: <path-to-target-repo>
 ---
 
-Scope the target repo for a smart-contract audit using the **audit-core** MCP tools.
+Scope the target repo for a smart-contract audit using the **audit-core** MCP tools, delegating the scope/provenance judgement to the `scope-analyst` subagent.
 
 **Target repo:** $ARGUMENTS (ask if empty). Output: `audit-output/p0_scoping/`.
 

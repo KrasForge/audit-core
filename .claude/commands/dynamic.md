@@ -3,7 +3,7 @@ description: Phase 5 — dynamic analysis: invariant fuzzing, formal/symbolic ch
 argument-hint: <path-to-target-repo>
 ---
 
-Run Phase 5 dynamic analysis on the target using the **audit-core** MCP tools.
+Run Phase 5 dynamic analysis on the target using the **audit-core** MCP tools, delegating harness authoring and counterexample triage to the `dynamic-analyst` subagent.
 
 **Target repo:** $ARGUMENTS (ask if empty). Output: `audit-output/p5_dynamic_analysis/`. Uses the invariants/actors from Phase 2 and the review findings from Phase 4 — run those first for a seeded run.
 

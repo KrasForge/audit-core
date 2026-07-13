@@ -3,7 +3,7 @@ description: Phase 4 — perform the manual review (lanes, invariants, focus are
 argument-hint: <path-to-target-repo>
 ---
 
-Perform the Phase 4 manual review for the target using the **audit-core** MCP tools.
+Perform the Phase 4 manual review for the target using the **audit-core** MCP tools, delegating the review itself to the `manual-reviewer` subagent (and severity calibration to `severity-analyst`).
 
 **Target repo:** $ARGUMENTS (ask if empty). Output: `audit-output/p4_manual_review/`.
 

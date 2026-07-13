@@ -3,7 +3,7 @@ description: Phase 1 — fingerprint a target (framework, ERCs, actors, value fl
 argument-hint: <path-to-target-repo>
 ---
 
-Fingerprint the target for a smart-contract audit using the **audit-core** MCP tools.
+Fingerprint the target for a smart-contract audit using the **audit-core** MCP tools, delegating the synthesis to the `fingerprint-analyst` subagent.
 
 **Target repo:** $ARGUMENTS (ask if empty). Output: `audit-output/p1_fingerprinting/`.
 

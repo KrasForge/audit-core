@@ -20,7 +20,7 @@ Execute phases 0→9 in order. **Before each phase, call `set_phase("pN")`** (e.
 - **Phase 3 — Automated triage:** run the static analyzers + the source-level `*-scan` producers (e.g. `oracle_scan`, `reentrancy`, `access_scan`, `arithmetic_scan`, or `scan_all`) and fold into `p3_automated_triage/static-analysis.json`. **Delegate deep triage to the `triage-analyst` subagent.**
 - **Phase 4 — Manual review prep:** `review_prep`, `review_workspace`, `business_logic_review`, `lifecycle_review`, `async_composition` → `p4_manual_review/*.json`. (The review *plan* comes from Phase 2's `review_planning`.)
 - **Phase 5 — Dynamic analysis:** `test_prep`, `gen_invariants` (emits a runnable Foundry invariant suite), `test_workspace`, `test_results` (+ echidna/medusa/halmos when available) → `p5_dynamic_analysis/*.json`.
-- **Phase 6 — Exploit development:** `exploit_prep`, `exploit_chains`, `exploit_validation` → `p6_exploit_development/*.json`.
+- **Phase 6 — Exploit development:** `exploit_prep`, `exploit_chains`, `exploit_validation` → `p6_exploit_development/*.json`. **Delegate to the `exploit-dev` subagent** to build the PoCs and judge profitability.
 - **Phase 7 — Severity:** calibrate every finding. **Delegate to the `severity-analyst` subagent.**
 - **Phase 8 — Reporting:** assemble the report. **Delegate to the `report-writer` subagent.**
 - **Phase 9 — Remediation:** `remediation_check`, `remediation_review`, `remediation_finalize` → `p9_remediation/*.json`.
