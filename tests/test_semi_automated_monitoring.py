@@ -94,6 +94,26 @@ def test_writes_real_files(tmp_path):
         assert (tmp_path / s.path).is_file()
 
 
+def test_scaffolds_are_redacted(tmp_path):
+    # #1720: monitor text is finding-derived and can quote a secret from source
+    # (a hardcoded key, an RPC URL with an embedded key). The generated scaffold
+    # is an outward-facing deliverable the operator commits/ships, so the guard
+    # that scrubs the report and SARIF must also scrub every scaffold on disk.
+    secret = "0x" + "ab12cd34" * 8  # 64-hex private-key shape
+    monitoring = {"monitoringPlan": {"monitors": [
+        {"id": "M1", "type": "known-finding", "severity": "high",
+         "trigger": f"live variant of H-01: signer key {secret} hardcoded"},
+    ]}}
+    scaffolds, _ = run_semi_automated_monitoring(
+        tmp_path, monitoring, output_dir=tmp_path,
+    )
+    kf = next(s for s in scaffolds if s.sourceMonitorId == "M1")
+    written = (tmp_path / kf.path).read_text()
+    assert secret not in written          # secret scrubbed
+    assert "[REDACTED]" in written        # ... and masked in place
+    assert "H-01" in written              # non-secret context survives
+
+
 def test_reaudit_workflow_wires_diff_triggers():
     yaml = reaudit_workflow_yaml(
         ["src/V.sol"],

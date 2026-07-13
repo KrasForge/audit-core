@@ -26,6 +26,7 @@ from pathlib import Path
 
 from audit_core.models import MonitorScaffold, ReAuditWorkflow
 from audit_core.phases.p10_monitoring.automated_monitoring import bounty_scope_markdown
+from audit_core.redact import redact
 from audit_core.runner import log
 
 PHASE = "10B"
@@ -383,11 +384,20 @@ def _monitor_expression(mon: dict) -> str:
 
 
 def _write(scaffold_dir: Path | None, rel: str, content: str) -> str:
-    """Write *content* to ``scaffold_dir/rel`` (if given). Return recorded path."""
+    """Write *content* to ``scaffold_dir/rel`` (if given). Return recorded path.
+
+    Content passes through the secrets-redaction guard first. A scaffold embeds
+    finding-derived monitor text (triggers, descriptions) that can quote
+    offending source — a hardcoded key, an RPC URL with an embedded API key —
+    and the generated bundle is an outward-facing deliverable the operator
+    commits/ships. This is the single write choke point for every 10B scaffold
+    (Forta/Defender/Tenderly/invariant/runbook/CI), so redacting here applies
+    the same guard the report and SARIF paths already do.
+    """
     if scaffold_dir is not None:
         path = scaffold_dir / rel
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content)
+        path.write_text(redact(content))
     return f"scaffolds/{rel}"
 
 
