@@ -43,6 +43,16 @@ Then use the slash commands:
 Each per-phase command starts with `set_phase("pN")` so only that phase's tools
 are visible; `/audit` orchestrates the whole sequence.
 
+**Cross-cutting commands** (not tied to one phase):
+
+| Command | What it does |
+|---|---|
+| `/pack-audit <ecosystem> <repo>` | Full audit for a **non-EVM** target (Solana, Cairo, Move, CosmWasm, ink!, Soroban, Stylus, Sway, TON, Cardano) via the pack `<pack>-*` CLI → `pack_bridge` → reused p7–p10 pipeline |
+| `/doctor` | ✓/✗ table of installed external tools, grouped by phase (`tools_report`) — run first |
+| `/fork-delta <repo>` | "The bug lives in the diff" — detect the fork base and rank the modified code (`fork_delta`) |
+| `/sarif <repo>` | Export findings as SARIF 2.1.0 for GitHub code scanning / CI (`export_sarif`) |
+| `/validate <repo>` | Check artifact schemas + cross-phase integrity (`validate`) |
+
 Specialized **subagents** (in `.claude/agents/`) handle the judgement-heavy
 phases — `triage-analyst` (true-positive filtering), `severity-analyst`
 (impact × likelihood calibration), `report-writer` (write-up + redaction). The
