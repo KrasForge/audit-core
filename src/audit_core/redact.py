@@ -24,28 +24,52 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 
+from audit_core._bip39 import BIP39_WORDS
+
 __all__ = ["redact", "redact_obj", "contains_secret"]
 
 # Placeholder written in place of a detected secret. Kept stable and greppable
 # so downstream consumers (and tests) can assert on it.
 _MASK = "[REDACTED]"
 
-# Word counts that a BIP-39 style seed phrase may legitimately have.
-_MNEMONIC_WORD_COUNTS = frozenset({12, 15, 18, 21, 24})
+# Shortest BIP-39 mnemonic. Phrases are 12/15/18/21/24 words, but any run of
+# >=12 *consecutive wordlist words* is treated as a seed phrase — the length
+# gate is a floor, not an exact set, so a phrase stays masked even when ordinary
+# words abut it.
+_MNEMONIC_MIN_WORDS = 12
+_WORD_RE = re.compile(r"[a-z]{3,8}")
 
 
 def _mask_mnemonic(match: re.Match[str]) -> str:
-    """Mask a run of lowercase words only if it is a plausible seed phrase.
+    """Mask every run of >=12 consecutive BIP-39 wordlist words in the match.
 
-    The pattern greedily captures the *maximal* run of 12+ lowercase words, so
-    an ordinary long sentence (13, 30, ... words) is captured whole and — being
-    an implausible mnemonic length — left untouched. Only runs of exactly
-    12/15/18/21/24 words (BIP-39 lengths) are redacted.
+    The outer pattern cheaply brackets any run of 12+ short lowercase words;
+    this replacer keeps only the sub-runs whose words are *all* real BIP-39
+    entries. That masks a genuine seed phrase even when it abuts ordinary prose
+    (``"recovery <12 words> here"`` — the previous exact-length gate leaked it),
+    while an ordinary long run of short words — whose words are essentially never
+    all drawn from the 2048-word set — is left untouched (no over-redaction).
     """
-    phrase = match.group(0)
-    if len(phrase.split()) in _MNEMONIC_WORD_COUNTS:
-        return _MASK
-    return phrase
+    run = match.group(0)
+    words = list(_WORD_RE.finditer(run))
+    spans: list[tuple[int, int]] = []
+    i, n = 0, len(words)
+    while i < n:
+        if words[i].group(0) in BIP39_WORDS:
+            j = i
+            while j + 1 < n and words[j + 1].group(0) in BIP39_WORDS:
+                j += 1
+            if j - i + 1 >= _MNEMONIC_MIN_WORDS:
+                spans.append((words[i].start(), words[j].end()))
+            i = j + 1
+        else:
+            i += 1
+    if not spans:
+        return run
+    out = run
+    for start, end in reversed(spans):  # right-to-left keeps offsets valid
+        out = out[:start] + _MASK + out[end:]
+    return out
 
 
 def _mask_group(template: str, group: int) -> Callable[[re.Match[str]], str]:
@@ -83,15 +107,30 @@ _RULES: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
         re.compile(r"(https?://\S*?/v\d+/)([A-Za-z0-9_-]{16,})"),
         _mask_group("", 2),
     ),
-    # Sensitive query-string parameter or key=value / key: value assignment.
-    # The value must be reasonably long to avoid masking ordinary short tokens
-    # such as ``token=DAI``.
+    # API key in a known RPC provider URL that does NOT use a /vN/ segment
+    # (QuickNode, Ankr, Chainstack, ...). Scoped to specific provider hosts so
+    # ordinary URLs with long path tokens are not masked; the key is the long
+    # opaque segment after the host (Ankr prefixes a short chain name).
+    (
+        re.compile(
+            r"(?i)(https?://[^\s/]*?(?:quiknode\.pro|ankr\.com|chainstack\.com|"
+            r"p2pify\.com|blastapi\.io|nodereal\.io|getblock\.io|"
+            r"blockpi\.network|rpcpool\.com)(?:/[a-z0-9]{2,10})?/)"
+            r"([A-Za-z0-9]{20,})",
+        ),
+        _mask_group("", 2),
+    ),
+    # Sensitive query-string parameter or key=value / key: value assignment,
+    # including the JSON ``"key": "value"`` shape (the key's own closing quote
+    # sits between the name and the separator, so it must be allowed). The value
+    # must be reasonably long to avoid masking ordinary short tokens such as
+    # ``token=DAI``.
     (
         re.compile(
             r"(?i)(api[_-]?key|apikey|access[_-]?token|auth[_-]?token|"
             r"secret[_-]?key|client[_-]?secret|private[_-]?key|"
             r"mnemonic|seed[_-]?phrase|password|passwd|pwd|token|secret)"
-            r"(\s*[=:]\s*)"
+            r"(['\"]?\s*[=:]\s*)"
             r"(['\"]?)([^\s&'\"]{8,})",
         ),
         _mask_group("", 4),

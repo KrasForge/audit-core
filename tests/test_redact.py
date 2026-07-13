@@ -79,6 +79,41 @@ class TestMasksSecrets:
         assert "MHcCAQEEIABCDEF012345" not in out
         assert MASK in out
 
+    def test_secret_in_json_key_value_form(self):
+        # The JSON `"key": "value"` shape — the key's closing quote sits before
+        # the separator. Every audit-output artifact is JSON, so this is the
+        # framework's primary exposure shape.
+        for blob, secret in [
+            ('{"api_key": "sk_live_abcdefgh12345678"}', "sk_live_abcdefgh12345678"),
+            ('{"password": "hunter2superlong"}', "hunter2superlong"),
+            ('{"access_token": "ghs_aaaaaaaaaaaaaaaaaaaa"}', "ghs_aaaaaaaaaaaaaaaaaaaa"),
+        ]:
+            out = redact(blob)
+            assert secret not in out, blob
+            assert MASK in out, blob
+
+    def test_mnemonic_masked_when_adjacent_to_prose(self):
+        # A valid BIP-39 phrase abutting ordinary short words used to slip
+        # through the exact-word-count gate; it must now be masked.
+        out = redact(f"recovery {MNEMONIC} here")
+        assert "sausage" not in out
+        assert MASK in out
+        assert out.startswith("recovery ") and out.endswith(" here")
+
+    def test_apikey_in_rpc_url_quiknode(self):
+        url = "https://green-cold-water.quiknode.pro/9f8e7d6c5b4a39281706abcd/"
+        out = redact(f"rpc = {url}")
+        assert "9f8e7d6c5b4a39281706abcd" not in out
+        assert "quiknode.pro" in out  # host kept
+        assert MASK in out
+
+    def test_apikey_in_rpc_url_ankr(self):
+        url = "https://rpc.ankr.com/eth/0f8e1c2d3b4a5968770a1b2c3d4e5f60718293a4"
+        out = redact(url)
+        assert "0f8e1c2d3b4a5968770a1b2c3d4e5f60718293a4" not in out
+        assert "rpc.ankr.com/eth/" in out  # host + chain kept
+        assert MASK in out
+
 
 # ---------------------------------------------------------------------------
 # Things that MUST NOT be masked (guard against over-redaction)
@@ -112,6 +147,24 @@ class TestLeavesNormalContentIntact:
         assert redact("") == ""
         assert redact(None) is None  # type: ignore[arg-type]
 
+    def test_long_run_of_non_wordlist_words_untouched(self):
+        # 12+ ordinary short words that are NOT BIP-39 entries: the old exact
+        # word-count gate masked any such run; the wordlist check must not.
+        text = (
+            "caller after checking updating ledger withdraw function caller "
+            "after checking updating ledger withdraw function"
+        )
+        assert redact(text) == text
+
+    def test_commit_sha_in_non_provider_url_untouched(self):
+        # A 40-hex commit SHA in a GitHub URL is not a secret and the RPC-host
+        # rule is scoped to provider hosts, so it must be left intact.
+        text = (
+            "see https://github.com/acme/repo/commit/"
+            "0123456789abcdef0123456789abcdef01234567"
+        )
+        assert redact(text) == text
+
 
 # ---------------------------------------------------------------------------
 # redact_obj recursion
@@ -143,6 +196,19 @@ class TestRedactObj:
     def test_contains_secret_gate(self):
         assert contains_secret(f"key {PRIVKEY}")
         assert not contains_secret(f"address {EVM_ADDRESS}")
+
+
+class TestBip39Wordlist:
+    def test_vendored_list_is_canonical(self):
+        from audit_core._bip39 import BIP39_WORDS
+
+        assert len(BIP39_WORDS) == 2048
+        # Anchors of the canonical ordering + a mid-list word.
+        for w in ("abandon", "zoo", "language", "sausage"):
+            assert w in BIP39_WORDS
+        # Common prose words that are deliberately NOT in the wordlist.
+        for w in ("the", "caller", "checking"):
+            assert w not in BIP39_WORDS
 
 
 # ---------------------------------------------------------------------------
