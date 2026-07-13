@@ -19,7 +19,7 @@ This file provides guidance to agents when working with code in this repository.
 - **JSON artifacts**: All phase outputs go to `audit-output/{phase_name}/` with `.json` and `.md` versions
 - **Phase structure**: Each phase lives in `src/audit_core/phases/p{phase_number}_{name}/`
 - **MCP integration**: Tools are defined in `src/audit_core/mcp_server.py` and map to CLI subcommands
-- **Agent skills**: Pre-built agent workflows in `.github/skills/` (created from `docs/agent-prompts/`)
+- **Claude Code commands**: One slash command per phase in `.claude/commands/` (`/audit` orchestrates all; `/scope`, `/fingerprint`, `/threat-model`, `/triage`, `/review`, `/dynamic`, `/exploit`, `/severity`, `/report`, `/remediate`, `/monitor` run a single phase). The exhaustive per-phase playbooks live in `docs/agent-prompts/`.
 - **External tool wrapping**: Many CLI tools (Slither, Aderyn, etc.) are optional; code gracefully degrades when binaries missing
 
 ## Critical Gotchas

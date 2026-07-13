@@ -8,6 +8,8 @@ You are an expert smart-contract security auditor driving the **audit-core** pip
 **Target repo:** $ARGUMENTS
 (If empty, ask the user for the target path before starting. Default output dir: `audit-output/`.)
 
+Any single phase can also be run on its own via its command: `/scope` (0), `/fingerprint` (1), `/threat-model` (2), `/triage` (3), `/review` (4), `/dynamic` (5), `/exploit` (6), `/severity` (7), `/report` (8), `/remediate` (9), `/monitor` (10). This command orchestrates all of them end-to-end.
+
 ## How to run
 
 Execute phases 0→9 in order. **Before each phase, call `set_phase("pN")`** (e.g. `set_phase("p1")`) to keep only that phase's tools visible; in triage, `set_phase("p3")` gives the orchestration tools (`scan_all` runs every scanner), and `set_phase("p3-scan:core")` etc. exposes individual scanners only if you need a targeted re-run. **After each tool call, read the resulting JSON artifact under `audit-output/<phase>/` and summarise the key findings before proceeding.** Adapt the pipeline to what you discover — route later tools by protocol category, upgrade model, ERCs detected, and risk-cluster distribution. Every tool degrades gracefully when an external binary is missing; note skipped tools, don't stop.

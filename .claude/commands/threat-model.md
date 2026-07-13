@@ -1,0 +1,21 @@
+---
+description: Phase 2 — build the threat model (trust boundaries, invariants, attack trees, review lanes) via audit-core
+argument-hint: <path-to-target-repo>
+---
+
+Build the Phase 2 threat model for the target using the **audit-core** MCP tools.
+
+**Target repo:** $ARGUMENTS (ask if empty). Output: `audit-output/p2_threat_modeling/`. Consumes the Phase 1 fingerprint — run `/fingerprint` first if `p1_fingerprinting/` is empty.
+
+0. `set_phase("p2")` — narrow the tool surface to this phase.
+1. `trust_boundaries` — external call sites, privilege-escalation paths, oracle dependencies, inline assembly.
+2. `boundary_analysis` — cross-boundary trust paths and where validation is missing.
+3. `environment_audit` — deployment config, compiler/optimizer settings, infrastructure assumptions.
+4. `threat_tooling` — risk clusters, attack hypotheses, attack trees → folds into `threat-model.json`.
+5. `spec_reconstruction` — invariants (stated / inferred / broken / untested) → `invariants.json`.
+6. `review_planning` — review lanes + risk-ordered sequencing (this is the plan `/review` executes) → `threat-model.json`.
+7. `checklist` — protocol-specific historical-findings checklist (`checklist.json`).
+8. **Conditional lanes** — if the fingerprint shows bridge / messaging / cross-chain: `cross_chain_code_scan`, `message_lifecycle_analysis`, `vm_semantic_diff`, `config_interaction_analysis`, `oapp_integration_misuse_analysis`, `assumption_liveness_analysis`. If complex state machines: `state_machine_analysis`. Then `scenario_harness_generator` to emit test scenarios.
+9. `threat_outputs` — consolidate everything into the final `threat-model.json`.
+
+Read `threat-model.json`, `invariants.json`, `checklist.json`. Report the top risk clusters, the core invariants (flag which are **untested**), and the ranked attack hypotheses. Recommend `/triage`.
