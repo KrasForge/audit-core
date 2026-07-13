@@ -46,6 +46,58 @@ def test_registry_covers_expected_tools():
     assert len(tools) == len(set(tools))
 
 
+# Detector modules that expose scan_findings() but are DELIBERATELY not in
+# _PASSES. scan_all is a curated zero-false-positive vulnerability sweep
+# (tests/test_evm_precision.py asserts zero findings on clean contracts), so:
+#   * vyper_scan          — targets .vy, which the Solidity gatherer never yields
+#   * code_hygiene_scan   — informational hygiene (magic numbers, evaluation
+#   * process_defect_scan   order, missing NatSpec) that fires on clean idiomatic
+#                           Solidity; opt-in standalone passes, not aggregated.
+_INTENTIONALLY_UNREGISTERED = {"vyper_scan", "code_hygiene_scan", "process_defect_scan"}
+
+
+def test_scan_findings_modules_registration_is_accounted_for():
+    """Guard: every ``*_scan.py`` with a ``scan_findings()`` is either wired into
+    ``_PASSES`` or explicitly listed as an intentional exclusion.
+
+    This makes the curated boundary of ``scan_all`` explicit and regression-safe:
+    a brand-new vulnerability detector that is forgotten from ``_PASSES`` fails
+    here (it is neither registered nor allowlisted), while the deliberate
+    hygiene/vyper exclusions stay pinned with their rationale above — so nobody
+    "fixes" the aggregate by wiring the noisy hygiene passes back in and
+    breaking the zero-FP precision floor.
+    """
+    import pathlib
+
+    import audit_core.phases.p3_automated_triage as p3pkg
+    from audit_core.phases.p3_automated_triage.scan_all import _PASSES
+
+    pkg_dir = pathlib.Path(p3pkg.__file__).resolve().parent
+    with_scan_findings = {
+        f.stem
+        for f in pkg_dir.glob("*_scan.py")
+        if any(ln.startswith("def scan_findings")
+               for ln in f.read_text().splitlines())
+    }
+    registered = {mod for _tool, mod, fn in _PASSES if fn == "scan_findings"}
+
+    unaccounted = with_scan_findings - registered - _INTENTIONALLY_UNREGISTERED
+    assert not unaccounted, (
+        "detector modules with scan_findings() neither registered in "
+        f"scan_all._PASSES nor allowlisted as intentional: {sorted(unaccounted)}"
+    )
+    # Keep the allowlist honest: every pinned exclusion must still exist and be
+    # genuinely absent from _PASSES (else drop it from the allowlist).
+    assert _INTENTIONALLY_UNREGISTERED <= with_scan_findings, (
+        "stale allowlist entries (no such scan_findings module): "
+        f"{sorted(_INTENTIONALLY_UNREGISTERED - with_scan_findings)}"
+    )
+    assert not (_INTENTIONALLY_UNREGISTERED & registered), (
+        "allowlisted module is actually registered — remove it from the "
+        f"exclusion list: {sorted(_INTENTIONALLY_UNREGISTERED & registered)}"
+    )
+
+
 def test_run_findings_returns_one_entry_per_pass():
     results = run_findings([("Bad.sol", MULTI)])
     assert len(results) == len(registered_tools())

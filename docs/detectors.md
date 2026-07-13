@@ -3,7 +3,11 @@
 Phase 3 ships **54 source-level detectors** (`*_scan`). Each is a standalone CLI
 subcommand (`*-scan`) and MCP tool that folds its findings into
 `p3_automated_triage/static-analysis.json` with a DASP tag and a confidence score.
-`scan_all` runs them all at once; under MCP phase gating they're bucketed into
+`scan_all` runs the curated **vulnerability** passes together as a
+zero-false-positive sweep (see `tests/test_evm_precision.py`); the informational
+**hygiene** passes (`code-hygiene-scan`, `process-defect-scan`) and `vyper-scan`
+(`.vy` only) stay standalone and opt-in, so the aggregate stays high-signal.
+Under MCP phase gating the aggregated passes are bucketed into
 `p3-scan:{core,erc,aa,crypto}` sub-groups for targeted re-runs.
 
 They're offline-first (no paid APIs, no new hard deps) and ship with golden good/bad
