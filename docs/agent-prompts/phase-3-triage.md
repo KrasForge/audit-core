@@ -14,7 +14,7 @@ Output dir: ./audit-output
 
 Run audit-core Phase 3 (Automated Triage) on the repo above.
 All tools accept an optional output_dir parameter. Default: {repo}/audit-output/
-Phase 3 artifacts are written to: {output_dir}/p3_triage/
+Phase 3 artifacts are written to: {output_dir}/p3_automated_triage/
 
 ### Step 1: Static Analysis
 Run standard_static_analyzers.
@@ -109,7 +109,7 @@ Utility: list_artifacts, list_external_servers, check_external_server_env
 | `audit://threat-model.json` | Phase 2 | Risk clusters for cross-referencing |
 | `audit://invariants.json` | Phase 2 | Invariant violations boost finding confidence |
 | `audit://erc-compliance.json` | Phase 1 | ERC compliance issues feed pattern matching |
-| `audit://token-compat.json` | Phase 1 | Weird-token compatibility gaps for triage context |
+| `audit://token-compatibility.json` | Phase 1 | Weird-token compatibility gaps for triage context |
 | `audit://read-only-reentrancy.json` | Phase 1 | Read-only reentrancy surface for cross-referencing |
 
 ---

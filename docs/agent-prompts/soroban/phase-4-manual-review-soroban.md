@@ -177,7 +177,7 @@ These are the sites `review_prep` maps for Soroban. Prioritize manual review for
 
 ## Review Lane Strategy
 
-Work through review lanes in the order specified by `review-plan.json` (Phase 2). For each lane:
+Work through review lanes in the order specified by `threat-model.json` (Phase 2). For each lane:
 
 1. **Read the review-prep findings** for that lane's contracts
 2. **Check triage results** — are there confirmed/suspicious findings from Phase 3 here?

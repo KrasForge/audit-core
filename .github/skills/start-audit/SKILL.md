@@ -217,11 +217,11 @@ All tools write artifacts to a phase-scoped subdirectory under the output direct
 | Phase 0 — Scoping | `{output_dir}/p0_scoping/` |
 | Phase 1 — Fingerprinting | `{output_dir}/p1_fingerprinting/` |
 | Phase 2 — Threat Modeling | `{output_dir}/p2_threat_modeling/` |
-| Phase 3 — Automated Triage | `{output_dir}/p3_triage/` |
+| Phase 3 — Automated Triage | `{output_dir}/p3_automated_triage/` |
 | Phase 4 — Manual Review | `{output_dir}/p4_manual_review/` |
 | Phase 5 — Dynamic Analysis | `{output_dir}/p5_dynamic_analysis/` |
-| Phase 6 — Exploit Development | `{output_dir}/p6_exploit_dev/` |
-| Phase 7 — Severity Triage | `{output_dir}/p7_severity/` |
+| Phase 6 — Exploit Development | `{output_dir}/p6_exploit_development/` |
+| Phase 7 — Severity Triage | `{output_dir}/p7_severity_triage/` |
 | Phase 8 — Reporting | `{output_dir}/p8_reporting/` |
 | Phase 9 — Remediation | `{output_dir}/p9_remediation/` |
 

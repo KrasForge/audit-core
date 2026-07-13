@@ -69,13 +69,13 @@ Read each artifact. Flag:
 
 ### Step 6b: Security Surface Analysis
 Run return_value_assumptions.
-Read audit://return-value-assumptions.json. Flag:
+Read audit://composability-assumptions.json. Flag:
 - Discarded ERC-20 return values (silent transfer failures)
 - Oracle values used in arithmetic without validation
 - Control-flow decisions based on external state
 
 Run token_compatibility_matrix.
-Read audit://token-compat.json. For each value-moving function, check compatibility with:
+Read audit://token-compatibility.json. For each value-moving function, check compatibility with:
 - Fee-on-transfer tokens, rebasing tokens, ERC-777 callbacks
 - Zero-decimal tokens, no-return transfers, pausable/blocklisted tokens
 
@@ -167,14 +167,14 @@ Utility: list_artifacts, list_external_servers, check_external_server_env
 | `forge_coverage` | 1.5.1 | Forge test coverage analysis | `forge-coverage.json` |
 | `hardhat_coverage` | 1.5.2 | Hardhat test coverage analysis | `hardhat-coverage.json` |
 | `doc_recon` | 1.6 | Previous audits, exploits, spec-drift, git history | `recon.json` |
-| `source_level_arch_viz` | 1.7.1 | Call graphs, inheritance graphs, sequence diagrams | `source-viz.json` |
-| `storage_layout_viz` | 1.7.2 | Storage layout extraction and upgrade baseline | `storage-layout.json` |
-| `bytecode_arch_viz` | 1.7.3 | Bytecode-level CFGs and decompilation | `bytecode-viz.json` |
+| `source_level_arch_viz` | 1.7.1 | Call graphs, inheritance graphs, sequence diagrams | `visualizations.json` |
+| `storage_layout_viz` | 1.7.2 | Storage layout extraction and upgrade baseline | `visualizations.json` |
+| `bytecode_arch_viz` | 1.7.3 | Bytecode-level CFGs and decompilation | `visualizations.json` |
 | `graph_analysis` | 1.7.5 | Parse visualization graphs, extract structural facts | `graph-analysis.json` |
 | `storage_layout_diff` | 1.7.2b | Diff two storage layouts for upgrade safety (slot changes, collisions) | `storage-layout-diff.json` |
 | `erc_compliance` | 1.8 | ERC compliance matrix: rounding, replay, validation, batch safety | `erc-compliance.json` |
-| `return_value_assumptions` | 1.2.6 | Unchecked external-call return values and manipulation-sensitive reads | `return-value-assumptions.json` |
-| `token_compatibility_matrix` | 1.2.6b | Per-function weird-token compatibility (fee-on-transfer, rebasing, etc.) | `token-compat.json` |
+| `return_value_assumptions` | 1.2.6 | Unchecked external-call return values and manipulation-sensitive reads | `composability-assumptions.json` |
+| `token_compatibility_matrix` | 1.2.6b | Per-function weird-token compatibility (fee-on-transfer, rebasing, etc.) | `token-compatibility.json` |
 | `read_only_reentrancy` | 1.7.6 | Read-only reentrancy surface: view functions returning stale state | `read-only-reentrancy.json` |
 
 ---
@@ -203,8 +203,8 @@ Utility: list_artifacts, list_external_servers, check_external_server_env
 | `audit://recon.json` | Previous audits, exploits, spec-drift, git hotspots |
 | `audit://graph-analysis.json` | Structural facts from architecture visualizations |
 | `audit://erc-compliance.json` | ERC compliance issues per detected standard |
-| `audit://return-value-assumptions.json` | Unchecked return values and manipulation-sensitive reads |
-| `audit://token-compat.json` | Per-function weird-token compatibility matrix |
+| `audit://composability-assumptions.json` | Unchecked return values and manipulation-sensitive reads |
+| `audit://token-compatibility.json` | Per-function weird-token compatibility matrix |
 | `audit://read-only-reentrancy.json` | Read-only reentrancy surface map |
 | `audit://storage-layout-diff.json` | Storage layout diff between revisions (if upgradeable) |
 | Various fingerprint artifacts | Selector collisions, ABI patterns, similarity scores |

@@ -110,8 +110,8 @@ Utility: list_artifacts, list_external_servers, check_external_server_env
 | `test_scan` | 1.2.5 | `#[test]` analysis, proptest detection, cargo-tarpaulin coverage | `test-scan.json` |
 | `fingerprinting_questions` | 1.4 | Attack surface questions: lifecycle, timing, cross-contract, invariants | `attack-surface.json` |
 | `doc_recon` | 1.6 | Previous audits, exploits, spec-drift (.rs sources), git history | `recon.json` |
-| `source_level_arch_viz` | 1.7.1 | Mermaid call graphs, trait/impl diagrams, cargo-call-stack | `source-viz.json` |
-| `storage_layout_viz` | 1.7.2 | Ledger storage scan, DataKey enum extraction | `storage-layout.json` |
+| `source_level_arch_viz` | 1.7.1 | Mermaid call graphs, trait/impl diagrams, cargo-call-stack | `visualizations.json` |
+| `storage_layout_viz` | 1.7.2 | Ledger storage scan, DataKey enum extraction | `visualizations.json` |
 | `graph_analysis` | 1.7.5 | Parse visualization graphs, extract structural facts | `graph-analysis.json` |
 
 **Not used for Soroban:** `metadata_fingerprint`, `selector_fingerprint`, `abi_fingerprint`, `structural_fingerprint`, `similarity_fingerprint`, `forge_coverage`, `hardhat_coverage`, `bytecode_arch_viz` — these are EVM-specific.

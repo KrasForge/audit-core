@@ -25,7 +25,7 @@ Before running any tools, read the upstream artifacts to understand the target:
 | `audit://threat-model.json` | Trust boundaries, risk clusters, hypotheses |
 | `audit://invariants.json` | Accounting, auth, lifecycle, economic invariants |
 | `audit://erc-compliance.json` | ERC compliance issues per detected standard |
-| `audit://token-compat.json` | Weird-token compatibility gaps per function |
+| `audit://token-compatibility.json` | Weird-token compatibility gaps per function |
 | `audit://read-only-reentrancy.json` | Read-only reentrancy surface map |
 
 **Key extraction tasks:**
@@ -35,7 +35,7 @@ Before running any tools, read the upstream artifacts to understand the target:
 3. **Previous audit findings** from recon.json — known-vulnerable areas need extra scrutiny
 4. **Invariants** — findings that could violate stated invariants are high priority
 5. **ERC compliance issues** from erc-compliance.json — standard-specific vulnerabilities
-6. **Token compatibility gaps** from token-compat.json — weird-token attack surfaces
+6. **Token compatibility gaps** from token-compatibility.json — weird-token attack surfaces
 7. **Read-only reentrancy surface** — callback-window stale-state risks
 
 ---
@@ -359,7 +359,7 @@ Combine signals from multiple artifacts to determine final priority:
 
 ## Output Location
 
-Triage artifacts are written to `{output_dir}/p3_triage/`. The `output_dir` parameter is passed from the phase-3 prompt or defaults to `{repo}/audit-output/`.
+Triage artifacts are written to `{output_dir}/p3_automated_triage/`. The `output_dir` parameter is passed from the phase-3 prompt or defaults to `{repo}/audit-output/`.
 
 ---
 

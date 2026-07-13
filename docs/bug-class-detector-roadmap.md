@@ -11,6 +11,39 @@ harness.
 The goal is bug diversity: cover the high-frequency contest and audit bug classes
 that no dedicated offline detector reaches today.
 
+## Status: ✅ delivered
+
+Every family below (waves 1–7, A–AG) has shipped as a real Phase 3 `*_scan.py`
+pass folding findings into `static-analysis.json` with a DASP tag and confidence,
+each with a standalone CLI command and MCP tool. There are **53 source-level
+detectors** under `src/audit_core/phases/p3_automated_triage/`; `scan_all` runs
+them together. The prose below is kept as design rationale. Representative
+family → scanner mapping:
+
+| Family | Shipped scanner |
+|---|---|
+| A Oracle / price · AD Oracle validation | `oracle_scan.py`, `oracle_guard_scan.py` |
+| B Arithmetic · K ERC4626 vault | `arithmetic_scan.py`, `rounding_scan.py`, `vault_scan.py` |
+| C Access control · U Emergency/pausability | `access_scan.py`, `emergency_scan.py` |
+| D Upgradeability / proxy · AG Context hazards | `proxy_scan.py`, `context_hazard_scan.py` |
+| E DoS · P Gas & griefing depth | `dos_scan.py`, `gas_scan.py` |
+| F MEV / ordering | `mev_scan.py` |
+| G Weird-ERC20 · Z ERC20 return-value | `erc20_scan.py`, `token_standard_scan.py` |
+| H Signature safety · AE SC-account | `token_signature_scan.py`, `account_sig_scan.py`, `account_compat_scan.py` |
+| I Low-level call · AB Gas parameter | `lowlevel_scan.py`, `gasparam_scan.py` |
+| J Randomness / time | `randomness_scan.py` |
+| L Governance / flash-loan | `governance_scan.py` |
+| M Cross-chain / bridge | `bridge_scan.py`, `p2_threat_modeling/cross_chain_code_scan.py` |
+| S Input validation · T NFT | `validation_scan.py`, `nft_scan.py` |
+| V Compiler / pragma | `pragma_scan.py` |
+| W ETH value · AA Balance assumption | `ethvalue_scan.py`, `balance_scan.py` |
+| X Storage / memory · Y Encoding / assembly | `storage_scan.py`, `encoding_scan.py` |
+| AC Unicode source safety | `unicode_scan.py` |
+| AF Identifier / name safety | `identifier_scan.py` |
+
+Families N (corpus) and O (invariant library) also shipped — `json/findings-corpus/`
+and `p5_dynamic_analysis/invariant_library.py` respectively.
+
 ## A. Oracle and price manipulation
 
 Stale Chainlink answers (no `updatedAt` / `answeredInRound` / min-answer / L2

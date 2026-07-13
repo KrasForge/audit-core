@@ -14,7 +14,7 @@ Output dir: ./audit-output
 
 Run audit-core Phase 7 (Severity Triage) on the repo above.
 All tools accept an optional output_dir parameter. Default: {repo}/audit-output/
-Phase 7 artifacts are written to: {output_dir}/p7_severity/
+Phase 7 artifacts are written to: {output_dir}/p7_severity_triage/
 
 ### Step 1: Severity Prep
 Run severity_prep.

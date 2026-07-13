@@ -12,7 +12,7 @@ Output dir: ./audit-output
 
 Run audit-core Phase 3 (Automated Triage) on the Soroban repo above.
 All tools accept an optional output_dir parameter. Default: {repo}/audit-output/
-Phase 3 artifacts are written to: {output_dir}/p3_triage/
+Phase 3 artifacts are written to: {output_dir}/p3_automated_triage/
 
 ### Step 1: Static Analysis
 Run standard_static_analyzers.

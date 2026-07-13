@@ -431,7 +431,7 @@ If the `max()` result is **higher** than the standard rubric assessment by 2+ le
 
 ## Output Location
 
-Severity artifacts are written to `{output_dir}/p7_severity/`. The `output_dir` parameter is passed from the phase-7 prompt or defaults to `{repo}/audit-output/`.
+Severity artifacts are written to `{output_dir}/p7_severity_triage/`. The `output_dir` parameter is passed from the phase-7 prompt or defaults to `{repo}/audit-output/`.
 
 ---
 

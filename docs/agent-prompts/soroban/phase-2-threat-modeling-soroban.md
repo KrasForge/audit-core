@@ -16,7 +16,7 @@ Phase 2 artifacts are written to: {output_dir}/p2_threat_modeling/
 
 ### Step 1: Trust Boundary Mapping
 Run trust_boundaries.
-Read audit://trust-boundaries.json. Identify:
+Read audit://threat-model.json. Identify:
 - Every `require_auth` call-site — which `Address` is being authorized and in which function
 - Missing `require_auth` on any `pub fn` that mutates state or transfers value
 - `invoke_contract` / `env.invoke_contract` call-sites — can the callee be attacker-controlled?
@@ -25,7 +25,7 @@ Read audit://trust-boundaries.json. Identify:
 - Cross-contract callback hooks where the contract accepts an address argument and calls back into it
 
 Run boundary_analysis.
-Read audit://boundary-analysis.json. Map cross-boundary trust paths:
+Read audit://threat-model.json. Map cross-boundary trust paths:
 - Where does caller input flow into a `require_auth`-less state change?
 - Where does a cross-contract return value flow into accounting without validation?
 - Which `pub fn` entry points lack an auth check on ANY parameter?
@@ -33,7 +33,7 @@ Read audit://boundary-analysis.json. Map cross-boundary trust paths:
 
 ### Step 2: Environment & Infrastructure
 Run environment_audit.
-Read audit://environment-audit.json. Check:
+Read audit://threat-model.json. Check:
 - Soroban SDK version and known CVEs or breaking changes in the version range
 - `soroban-sdk` feature flags (e.g., `testutils`) present in non-test builds
 - Ledger storage TTL assumptions — does the contract assume data lives forever without `extend_ttl`?
@@ -70,7 +70,7 @@ Mark each invariant as: tested / untested / broken (code contradicts the rule).
 
 ### Step 5: Review Planning
 Run review_planning.
-Read audit://review-plan.json. Review the proposed lanes:
+Read audit://threat-model.json. Review the proposed lanes:
 - Auth lanes should cover every `pub fn` in scope (not just obviously privileged ones)
 - Storage TTL lane should cover all `.persistent().set()` call-sites
 - Cross-contract lane should cover every `invoke_contract` and callback pattern
@@ -116,12 +116,12 @@ Utility: list_artifacts, list_external_servers, check_external_server_env
 
 | Tool | Sub-Phase | Purpose | Output |
 |------|-----------|---------|--------|
-| `trust_boundaries` | 2.1.1 | `require_auth` map, `invoke_contract` sites, WASM upgrade gates | `trust-boundaries.json` |
-| `boundary_analysis` | 2.1.2 | Cross-boundary data flows, missing validation paths | `boundary-analysis.json` |
-| `environment_audit` | 2.1.3 | SDK version risks, TTL assumptions, XLM fee model | `environment-audit.json` |
+| `trust_boundaries` | 2.1.1 | `require_auth` map, `invoke_contract` sites, WASM upgrade gates | `threat-model.json` |
+| `boundary_analysis` | 2.1.2 | Cross-boundary data flows, missing validation paths | `threat-model.json` |
+| `environment_audit` | 2.1.3 | SDK version risks, TTL assumptions, XLM fee model | `threat-model.json` |
 | `threat_tooling` | 2.1.4 | Risk clusters, attack trees, attack hypotheses | `threat-model.json` |
 | `spec_reconstruction` | 2.3 | Auth/storage/SEP invariants, spec-drift from Rustdoc | `invariants.json` |
-| `review_planning` | 2.2 | Review lanes, `pub fn` assignments, risk-ordered queue | `review-plan.json` |
+| `review_planning` | 2.2 | Review lanes, `pub fn` assignments, risk-ordered queue | `threat-model.json` |
 | `threat_outputs` | 2.4 | Consolidated threat model + invariants | `threat-model.json` (updated) |
 
 **Not applicable for Soroban:** EVM-specific threat categories (flash loans, constructor hijacking, `tx.origin`, `delegatecall`, weird-ERC20, EIP-1153 transient storage, L2 sequencer trust).
@@ -145,12 +145,12 @@ Utility: list_artifacts, list_external_servers, check_external_server_env
 
 | Artifact | Description |
 |----------|-------------|
-| `audit://trust-boundaries.json` | `require_auth` map, upgrade gates, cross-contract trust edges |
-| `audit://boundary-analysis.json` | Cross-boundary data flows and missing validation |
-| `audit://environment-audit.json` | SDK risks, TTL assumptions, infrastructure |
+| `audit://threat-model.json` | `require_auth` map, upgrade gates, cross-contract trust edges |
+| `audit://threat-model.json` | Cross-boundary data flows and missing validation |
+| `audit://threat-model.json` | SDK risks, TTL assumptions, infrastructure |
 | `audit://threat-model.json` | Risk clusters, attack trees, attack hypotheses |
 | `audit://invariants.json` | Auth, storage, SEP, and lifecycle invariants |
-| `audit://review-plan.json` | Review lanes and `pub fn` assignments |
+| `audit://threat-model.json` | Review lanes and `pub fn` assignments |
 
 ---
 

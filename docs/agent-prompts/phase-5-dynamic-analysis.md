@@ -108,7 +108,7 @@ Utility: list_artifacts, list_external_servers, check_external_server_env
 | `audit://scenario-harnesses.json` | Phase 2 | Generated test harnesses from threat modeling |
 | `audit://known-exploit-matches.json` | Phase 3 | Historical exploit patterns to reproduce |
 | `audit://erc-compliance.json` | Phase 1 | ERC compliance issues to test |
-| `audit://token-compat.json` | Phase 1 | Weird-token scenarios to simulate |
+| `audit://token-compatibility.json` | Phase 1 | Weird-token scenarios to simulate |
 
 ---
 
