@@ -193,6 +193,29 @@ _RULES: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
         re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
         _MASK,
     ),
+    # Telegram bot token: ``<bot_id>:<auth_token>`` — 8-10 digit id, colon, then
+    # a 35-char url-safe secret. A monitoring alert bot leaks the whole channel.
+    (
+        re.compile(r"\b\d{8,10}:[A-Za-z0-9_-]{35}\b"),
+        _MASK,
+    ),
+    # Stripe secret / restricted keys: sk_live_ / sk_test_ / rk_live_ / rk_test_
+    # then the opaque key body. Publishable pk_ keys are not secret and skipped.
+    (
+        re.compile(r"\b(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{10,}"),
+        _MASK,
+    ),
+    # OpenAI API keys: the modern prefixed forms (sk-proj- / sk-svcacct- /
+    # sk-admin-) and the legacy sk- + long alphanumeric secret. The framework
+    # makes no LLM calls itself, but a target's .env pulled into an artifact can.
+    (
+        re.compile(r"\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}"),
+        _MASK,
+    ),
+    (
+        re.compile(r"\bsk-[A-Za-z0-9]{40,}"),
+        _MASK,
+    ),
     # Standalone private key: exactly 64 hex chars (optionally 0x-prefixed).
     # A 40-hex address or 8-hex selector cannot match the {64} length.
     (

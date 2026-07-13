@@ -191,6 +191,26 @@ class TestMasksSecrets:
         assert jwt not in out
         assert MASK in out
 
+    def test_telegram_bot_token(self):
+        out = redact("TELEGRAM_TOKEN=123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw0")
+        assert "AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw0" not in out
+        assert MASK in out
+
+    def test_stripe_secret_keys(self):
+        for secret in ("sk_live_51H8xk2eZvKYlo2CabcdEFGH1234", "rk_test_abcdEFGH1234567890xyz"):
+            out = redact(f"key={secret}")
+            assert secret not in out
+            assert MASK in out
+
+    def test_openai_keys(self):
+        for secret in (
+            "sk-proj-abcDEF123456_ghiJKL-789mnoPQR20chars",
+            "sk-abcDEF1234567890ghiJKL1234567890mnoPQR12345678",
+        ):
+            out = redact(f"OPENAI_API_KEY={secret}")
+            assert secret not in out
+            assert MASK in out
+
     def test_app_key_env_assignment(self):
         # *_APP_KEY (e.g. GOPLUS_APP_KEY) must mask; the 16-hex value is too
         # short for the bare-private-key rule, so only the key=value rule covers
@@ -273,6 +293,23 @@ class TestLeavesNormalContentIntact:
         # broaden what counts as a secret URL.
         text = "relay wss://relay.example.com/ws/subscribe/room1234channel"
         assert redact(text) == text
+
+    def test_sk_prefixed_prose_and_names_untouched(self):
+        # `sk-`/`sk_` prefixes on ordinary words (risk-free, desk-side, a k8s
+        # service name, a publishable Stripe pk_) are not secrets: the OpenAI
+        # rule needs 40+ alnum or a proj-/svcacct-/admin- infix, Stripe needs
+        # sk_/rk_ + live/test.
+        for text in (
+            "the risk-free rate and desk-side notes",
+            "deploy sk-frontend-service to prod",
+            "publishable pk_live_51H8xk2eZvKYlo2Cabcd is safe to expose",
+        ):
+            assert redact(text) == text, text
+
+    def test_short_id_colon_number_untouched(self):
+        # A short `<digits>:<n>` (block:index, ts:offset) is not a Telegram
+        # token — that needs a 35-char url-safe secret after the colon.
+        assert redact("block 12345678:42 offset") == "block 12345678:42 offset"
 
     def test_commit_sha_in_non_provider_url_untouched(self):
         # A 40-hex commit SHA in a GitHub URL is not a secret and the RPC-host
