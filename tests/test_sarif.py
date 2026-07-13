@@ -277,3 +277,82 @@ class TestSarifCliBaseline:
         assert len(doc["runs"][0]["results"]) == 4
         # Default path adds no baselineState annotation.
         assert all("baselineState" not in r for r in doc["runs"][0]["results"])
+
+
+# A finding whose description quotes secret-shaped source: a 64-hex private key
+# and an RPC URL carrying an embedded API key. SARIF is uploaded to GitHub code
+# scanning, so neither may survive into the emitted document.
+_PRIVATE_KEY = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
+_RPC_KEY = "abcdef0123456789abcdef0123456789"
+SECRETS_ANALYSIS = {
+    "runs": [
+        {
+            "tool": "code-hygiene-scan",
+            "findings": [
+                {
+                    "detector": "hardcoded-key",
+                    "severity": "critical",
+                    "file": "src/Signer.sol",
+                    "line": 7,
+                    "description": f"signer key {_PRIVATE_KEY} committed to source",
+                },
+                {
+                    "detector": "leaked-rpc",
+                    "severity": "high",
+                    "file": "script/Fork.s.sol",
+                    "line": 3,
+                    "description": f"fork RPC https://mainnet.infura.io/v3/{_RPC_KEY}",
+                },
+            ],
+        }
+    ]
+}
+
+
+class TestRedaction:
+    """SARIF must be scrubbed before it leaves the module (outward-facing)."""
+
+    def test_secret_masked_in_message(self):
+        doc = findings_to_sarif(SECRETS_ANALYSIS)
+        by_rule = {r["ruleId"]: r for r in doc["runs"][0]["results"]}
+        key_msg = by_rule["hardcoded-key"]["message"]["text"]
+        assert "[REDACTED]" in key_msg
+        assert _PRIVATE_KEY not in key_msg
+        rpc_msg = by_rule["leaked-rpc"]["message"]["text"]
+        assert "[REDACTED]" in rpc_msg
+        assert _RPC_KEY not in rpc_msg
+
+    def test_no_secret_anywhere_in_serialized_doc(self):
+        blob = json.dumps(findings_to_sarif(SECRETS_ANALYSIS))
+        assert _PRIVATE_KEY not in blob
+        assert _RPC_KEY not in blob
+
+    def test_written_file_is_redacted(self, tmp_path):
+        sa_dir = tmp_path / "p3_automated_triage"
+        sa_dir.mkdir(parents=True)
+        (sa_dir / "static-analysis.json").write_text(json.dumps(SECRETS_ANALYSIS))
+        path = write_sarif(tmp_path)
+        blob = path.read_text()
+        assert _PRIVATE_KEY not in blob
+        assert _RPC_KEY not in blob
+        assert "[REDACTED]" in blob
+
+    def test_triaged_fallback_is_redacted(self):
+        triaged = {"findings": [
+            {"id": "F-1", "severity": "critical",
+             "title": f"deployer key {_PRIVATE_KEY} reused across chains"},
+        ]}
+        doc = findings_to_sarif({"runs": []}, triaged)
+        msg = doc["runs"][0]["results"][0]["message"]["text"]
+        assert "[REDACTED]" in msg and _PRIVATE_KEY not in msg
+
+    def test_ordinary_content_not_over_masked(self):
+        # Regression guard: conservative redaction must leave normal audit prose
+        # (and file paths, detector names) untouched.
+        doc = findings_to_sarif(STATIC_ANALYSIS)
+        blob = json.dumps(doc)
+        assert "[REDACTED]" not in blob
+        by_rule = {r["ruleId"]: r for r in doc["runs"][0]["results"]}
+        assert by_rule["gas-griefing"]["message"]["text"] == "unbounded loop"
+        loc = by_rule["stale-oracle"]["locations"][0]["physicalLocation"]
+        assert loc["artifactLocation"]["uri"] == "src/Oracle.sol"

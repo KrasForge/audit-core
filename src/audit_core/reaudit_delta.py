@@ -23,6 +23,8 @@ import re
 from collections import defaultdict, deque
 from pathlib import PurePosixPath
 
+from audit_core.models import canonical_finding_id
+
 # ── reverse-dependency closure ──────────────────────────────────────────────
 
 # ``import "./X.sol";``  /  ``import {A} from "../lib/X.sol";``  /
@@ -119,8 +121,17 @@ _CLOSED_STATUSES = frozenset({
 
 
 def _fid(finding: dict) -> str:
-    """Stable identity of a finding, tolerant of both id conventions."""
-    return str(finding.get("id") or finding.get("findingId") or "").strip()
+    """Stable identity of a finding — the canonical id precedence (#1284).
+
+    Delegates to :func:`canonical_finding_id` (findingId -> id -> candidateId ->
+    sourceId). The old ``id or findingId`` form ignored ``candidateId`` /
+    ``sourceId``, so a candidate-only finding (no ``id``/``findingId`` yet — an
+    explicitly-tracked category) resolved to ``""`` and was dropped from every
+    delta bucket, silently under-counting a re-audit (regression of #1186).
+    Using the shared id also makes the delta join on the *same* identity the
+    rest of the pipeline uses.
+    """
+    return canonical_finding_id(finding)
 
 
 def _status(finding: dict) -> str:

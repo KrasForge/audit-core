@@ -76,6 +76,15 @@ _PASSES: tuple[tuple[str, str, str], ...] = (
     ("fiat-shamir-scan", "fiat_shamir_scan", "scan_findings"),
     ("selfdestruct-scan", "selfdestruct_scan", "scan_findings"),
 )
+# NOTE: three source-level detectors expose scan_findings() but are deliberately
+# NOT in _PASSES, so the aggregate stays a zero-false-positive vulnerability
+# sweep (see tests/test_evm_precision.py, #746):
+#   * vyper_scan          — scans .vy sources the Solidity gatherer never collects
+#   * code_hygiene_scan   — informational hygiene (magic numbers, evaluation
+#   * process_defect_scan   order, missing NatSpec); fires on clean idiomatic
+#                           code, so it is an opt-in standalone pass, not part of
+#                           the curated aggregate.
+# test_every_scan_findings_module_is_registered pins this exclusion set.
 
 
 def registered_tools() -> list[str]:
