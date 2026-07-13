@@ -124,6 +124,30 @@ class TestMasksSecrets:
         assert "gateway.tenderly.co" in out  # host kept
         assert MASK in out
 
+    def test_apikey_in_wss_rpc_url_infura(self):
+        # WebSocket RPC endpoints carry the same embedded key as their https
+        # twin; the monitoring/dynamic phases subscribe over wss, so the wss
+        # scheme (and its extra /ws path segment) must be masked too.
+        url = "wss://mainnet.infura.io/ws/v3/9aa3d95b3bc440fa88ea12eaa4456161"
+        out = redact(f"ws = {url}")
+        assert "9aa3d95b3bc440fa88ea12eaa4456161" not in out
+        assert "wss://mainnet.infura.io/ws/v3/" in out  # host/path kept
+        assert MASK in out
+
+    def test_apikey_in_wss_rpc_url_alchemy(self):
+        url = "wss://eth-mainnet.g.alchemy.com/v2/AbCdEf0123456789KEYKEYKEY"
+        out = redact(f"ws = {url}")
+        assert "AbCdEf0123456789KEYKEYKEY" not in out
+        assert MASK in out
+
+    def test_apikey_in_ws_rpc_url_quiknode_provider_host(self):
+        # Provider-host rule (no /vN/ segment) must also fire on ws/wss.
+        url = "wss://green-cold-water.quiknode.pro/9f8e7d6c5b4a39281706abcd/"
+        out = redact(f"ws = {url}")
+        assert "9f8e7d6c5b4a39281706abcd" not in out
+        assert "quiknode.pro" in out  # host kept
+        assert MASK in out
+
     def test_app_key_env_assignment(self):
         # *_APP_KEY (e.g. GOPLUS_APP_KEY) must mask; the 16-hex value is too
         # short for the bare-private-key rule, so only the key=value rule covers
@@ -180,6 +204,13 @@ class TestLeavesNormalContentIntact:
             "caller after checking updating ledger withdraw function caller "
             "after checking updating ledger withdraw function"
         )
+        assert redact(text) == text
+
+    def test_non_provider_websocket_url_untouched(self):
+        # A wss:// URL to an ordinary host with no /vN/ segment and no known
+        # provider host is not a credential; broadening the scheme must not
+        # broaden what counts as a secret URL.
+        text = "relay wss://relay.example.com/ws/subscribe/room1234channel"
         assert redact(text) == text
 
     def test_commit_sha_in_non_provider_url_untouched(self):

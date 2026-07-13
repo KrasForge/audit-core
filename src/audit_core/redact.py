@@ -87,6 +87,12 @@ def _mask_group(template: str, group: int) -> Callable[[re.Match[str]], str]:
     return _repl
 
 
+# RPC endpoints reach providers over HTTP(S) *and* WebSocket (ws/wss) — the same
+# API key rides in the URL either way, and the monitoring/dynamic phases use wss
+# subscription endpoints — so every RPC-URL rule matches all four schemes. Kept
+# non-capturing so the rules' own capture-group numbering is unaffected.
+_RPC_SCHEME = r"(?:https?|wss?)://"
+
 # Ordered list of (compiled pattern, replacement). Order matters: structured
 # secrets (URLs, assignments, bearer headers) are handled before the standalone
 # high-entropy shapes so their key material is masked without clobbering the
@@ -102,9 +108,10 @@ _RULES: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
         _MASK,
     ),
     # API key embedded in an RPC provider URL path, e.g.
-    # https://mainnet.infura.io/v3/<KEY> or .../v2/<KEY>.
+    # https://mainnet.infura.io/v3/<KEY>, .../v2/<KEY>, or the wss twin
+    # wss://mainnet.infura.io/ws/v3/<KEY>.
     (
-        re.compile(r"(https?://\S*?/v\d+/)([A-Za-z0-9_-]{16,})"),
+        re.compile(_RPC_SCHEME + r"(\S*?/v\d+/)([A-Za-z0-9_-]{16,})"),
         _mask_group("", 2),
     ),
     # API key in a known RPC provider URL that does NOT use a /vN/ segment
@@ -113,7 +120,7 @@ _RULES: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
     # opaque segment after the host (Ankr prefixes a short chain name).
     (
         re.compile(
-            r"(?i)(https?://[^\s/]*?(?:quiknode\.pro|ankr\.com|chainstack\.com|"
+            r"(?i)" + _RPC_SCHEME + r"([^\s/]*?(?:quiknode\.pro|ankr\.com|chainstack\.com|"
             r"p2pify\.com|blastapi\.io|nodereal\.io|getblock\.io|"
             r"blockpi\.network|rpcpool\.com|gateway\.tenderly\.co)"
             r"(?:/[a-z0-9]{2,10})?/)"
