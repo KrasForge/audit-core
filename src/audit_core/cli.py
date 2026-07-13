@@ -5344,6 +5344,8 @@ _SCAN_SPECS: tuple[tuple[str, tuple[str, ...], str, str, str], ...] = (
      'audit_core.phases.p3_automated_triage.restaking_scan', 'restaking-scan'),
     ('safe-module-scan', (), 'Phase 3.1.46c — Safe module / transaction-guard reachability (unguarded execTransactionFromModule / enableModule, guard delegatecall bypass or unconditional-revert brick) → static-analysis.json',
      'audit_core.phases.p3_automated_triage.safe_module_scan', 'safe-module-scan'),
+    ('selfdestruct-scan', (), 'Phase 3.1.51 — EIP-6780 SELFDESTRUCT-semantics reliance (post-Dencun SELFDESTRUCT no longer deletes code/storage outside the creation tx): kill-switch / state-reset reliance, CREATE2 destroy-then-redeploy reliance, and deprecated selfdestruct → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.selfdestruct_scan', 'selfdestruct-scan'),
     ('storage-scan', (), 'Phase 3.1.24 — storage / memory safety → static-analysis.json',
      'audit_core.phases.p3_automated_triage.storage_scan', 'storage-scan'),
     ('tba-scan', (), 'Phase 3.1.42 — ERC-6551 token-bound-account safety → static-analysis.json',

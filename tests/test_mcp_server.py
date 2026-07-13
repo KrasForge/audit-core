@@ -100,7 +100,7 @@ def test_all_tools_registered() -> None:
         "erc3009_scan", "erc2771_scan", "safe_module_scan", "permit_scan",
         "token_standard_scan",
         "checkpoint_scan", "transient_scan", "attested_settlement_scan",
-        "precompile_crypto_scan", "fiat_shamir_scan",
+        "precompile_crypto_scan", "fiat_shamir_scan", "selfdestruct_scan",
         "code_hygiene_scan", "vyper_scan",
         "scan_all",
         "detector_benchmark",

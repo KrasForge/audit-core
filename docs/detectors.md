@@ -1,6 +1,6 @@
 # Detectors
 
-Phase 3 ships **53 source-level detectors** (`*_scan`). Each is a standalone CLI
+Phase 3 ships **54 source-level detectors** (`*_scan`). Each is a standalone CLI
 subcommand (`*-scan`) and MCP tool that folds its findings into
 `p3_automated_triage/static-analysis.json` with a DASP tag and a confidence score.
 `scan_all` runs them all at once; under MCP phase gating they're bucketed into
@@ -14,7 +14,7 @@ fixtures. Grouped by family:
 | Oracle & pricing | `oracle_scan`, `oracle_guard_scan` (sequencer-uptime, min/max bounds, staleness) |
 | Arithmetic & precision | `arithmetic_scan`, `rounding_scan` |
 | Access control & privilege | `access_scan`, `emergency_scan` |
-| Upgradeability & proxy | `proxy_scan`, `context_hazard_scan` |
+| Upgradeability & proxy | `proxy_scan`, `context_hazard_scan`, `selfdestruct_scan` (EIP-6780 SELFDESTRUCT semantics: kill-switch / state-reset / CREATE2-redeploy reliance) |
 | Reentrancy & hooks | `hook_scan` (+ the p3 `reentrancy` pass and p1 read-only-reentrancy map) |
 | Denial of service & gas | `dos_scan`, `gas_scan`, `gasparam_scan` |
 | MEV & ordering | `mev_scan` |
