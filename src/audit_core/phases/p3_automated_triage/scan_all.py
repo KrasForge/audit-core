@@ -74,6 +74,7 @@ _PASSES: tuple[tuple[str, str, str], ...] = (
     ("attested-settlement-scan", "attested_settlement_scan", "scan_findings"),
     ("precompile-crypto-scan", "precompile_crypto_scan", "scan_findings"),
     ("fiat-shamir-scan", "fiat_shamir_scan", "scan_findings"),
+    ("selfdestruct-scan", "selfdestruct_scan", "scan_findings"),
 )
 
 

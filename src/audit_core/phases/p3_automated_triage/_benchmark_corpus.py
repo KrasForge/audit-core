@@ -61,6 +61,13 @@ contract C {
 }
 """, "gasleft-branch"),
 
+    _c("selfdestruct_killswitch", """
+contract C {
+    address owner;
+    function kill() external { require(msg.sender == owner); selfdestruct(payable(owner)); }
+}
+""", "selfdestruct-removal-reliance"),
+
     _c("unicode_bidi", "contract C {\n    // " + _RLO + "yleno nimda\n"
         "    function admin() external {}\n}\n", "bidi-control-character"),
 
