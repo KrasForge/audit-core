@@ -54,9 +54,10 @@ are visible; `/audit` orchestrates the whole sequence.
 | `/validate <repo>` | Check artifact schemas + cross-phase integrity (`validate`) |
 
 Specialized **subagents** (in `.claude/agents/`) handle the judgement-heavy
-phases — `triage-analyst` (true-positive filtering), `severity-analyst`
-(impact × likelihood calibration), `report-writer` (write-up + redaction). The
-`/audit` orchestrator delegates to them; you can also invoke them directly.
+phases — `triage-analyst` (true-positive filtering), `exploit-dev` (PoC
+construction + economic viability), `severity-analyst` (impact × likelihood
+calibration), `report-writer` (write-up + redaction). The `/audit` orchestrator
+delegates to them; you can also invoke them directly.
 
 The exhaustive per-phase tool lists and playbooks are in
 **`docs/agent-prompts/`** (one file per phase + orchestrator). Consult them when
