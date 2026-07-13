@@ -1793,10 +1793,18 @@ _SCAN_TOOL_SPECS: tuple[tuple[str, str, str], ...] = (
      'Phase 3.1.11 — Denial of service (unbounded state-array loops, calls in loops).'),
     ('mev_scan', 'audit_core.phases.p3_automated_triage.mev_scan',
      'Phase 3.1.12 — MEV / ordering (zero minimum-out swaps, block.timestamp deadlines).'),
+    ('slippage_scan', 'audit_core.phases.p3_automated_triage.slippage_scan',
+     'Phase 3.1.12a — spoofable slippage bound (non-zero minimum-out computed in-tx '
+     'from a manipulable spot/preview read — getAmountsOut / slot0 / previewRedeem / '
+     'convertToAssets — instead of a caller parameter or oracle/TWAP).'),
     ('lowlevel_scan', 'audit_core.phases.p3_automated_triage.lowlevel_scan',
      'Phase 3.1.13 — Low-level call safety (unchecked returns, caller-controlled targets).'),
     ('randomness_scan', 'audit_core.phases.p3_automated_triage.randomness_scan',
      'Phase 3.1.14 — Randomness / time dependence (block-derived entropy, block.number clock).'),
+    ('vrf_scan', 'audit_core.phases.p3_automated_triage.vrf_scan',
+     'Phase 3.1.14a — Chainlink VRF integration misuse (unauthenticated '
+     'fulfillRandomWords callback not gated to the coordinator / not inheriting '
+     'VRFConsumerBaseV2; requestId not bound to a tracked request).'),
     ('vault_scan', 'audit_core.phases.p3_automated_triage.vault_scan',
      'Phase 3.1.15 — ERC4626 vault safety (inflation attack, preview rounding).'),
     ('governance_scan', 'audit_core.phases.p3_automated_triage.governance_scan',

@@ -21,7 +21,7 @@ fixtures. Grouped by family:
 | Upgradeability & proxy | `proxy_scan`, `context_hazard_scan`, `selfdestruct_scan` (EIP-6780 SELFDESTRUCT semantics: kill-switch / state-reset / CREATE2-redeploy reliance) |
 | Reentrancy & hooks | `hook_scan` (+ the p3 `reentrancy` pass and p1 read-only-reentrancy map) |
 | Denial of service & gas | `dos_scan`, `gas_scan`, `gasparam_scan` |
-| MEV & ordering | `mev_scan` |
+| MEV & ordering | `mev_scan` (literal-zero / `block.timestamp` deadline), `slippage_scan` (spoofable slippage: a non-zero minimum-out computed in-tx from a manipulable spot/preview read — `getAmountsOut` / `slot0` / `previewRedeem` / `convertToAssets` — rather than a caller parameter or oracle/TWAP) |
 | Tokens (ERC-20 family) | `erc20_scan`, `token_standard_scan`, `xerc20_scan`, `erc3009_scan` |
 | Vaults | `vault_scan`, `async_vault_scan` (ERC-4626 / ERC-7540) |
 | Signatures & permits | `permit_scan`, `token_signature_scan`, `checkpoint_scan` |
@@ -37,7 +37,7 @@ fixtures. Grouped by family:
 | ETH value & balance | `ethvalue_scan`, `balance_scan` |
 | Storage & memory | `storage_scan` |
 | Compiler & pragma | `pragma_scan`, `vyper_scan` |
-| Randomness | `randomness_scan` |
+| Randomness | `randomness_scan` (block-derived entropy / `block.number` as clock), `vrf_scan` (Chainlink VRF integration misuse: unauthenticated `fulfillRandomWords` callback not gated to the coordinator / not inheriting `VRFConsumerBaseV2`; `requestId` not bound to a tracked request) |
 | Source integrity | `unicode_scan` (bidi / Trojan-source, invisible chars), `identifier_scan` (shadowing, homoglyphs) |
 | Input & code hygiene | `validation_scan`, `code_hygiene_scan`, `process_defect_scan` |
 

@@ -1,0 +1,192 @@
+"""Golden fixtures for the spoofable-slippage detector (slippage_scan).
+
+``mev_scan`` owns the literal-``0`` minimum-out; this pass owns the *non-zero*
+bound that is computed in-tx from a manipulable spot/preview read. The positives
+below traverse each way a spot bound reaches a swap sink (inline, resolved local
+variable, V3 struct field); the negatives pin the idioms that must stay quiet
+(caller parameter, oracle/TWAP-anchored bound, literal 0, a vault that merely
+*defines* the preview functions).
+"""
+
+from __future__ import annotations
+
+from audit_core.phases.p3_automated_triage.slippage_scan import (
+    find_slippage_issues,
+    fold_into_static_analysis,
+    scan_findings,
+)
+
+# ── positives: a spot-derived bound reaching a swap sink ────────────────────
+
+INLINE_GETAMOUNTSOUT = """
+contract Trader {
+    IRouter router;
+    function go(uint256 amountIn, address[] calldata path) external {
+        router.swapExactTokensForTokens(
+            amountIn, router.getAmountsOut(amountIn, path)[1], path, msg.sender, deadline
+        );
+    }
+}
+"""
+
+RESOLVED_PREVIEW_REDEEM = """
+contract Trader {
+    IRouter router;
+    IVault vault;
+    function go(uint256 shares) external {
+        uint256 minOut = vault.previewRedeem(shares);
+        router.swapExactTokensForTokens(shares, minOut, path, msg.sender, deadline);
+    }
+}
+"""
+
+INLINE_HAIRCUT_ON_SPOT = """
+contract Trader {
+    function go(uint256 amountIn) external {
+        router.swapExactTokensForTokens(
+            amountIn, router.getAmountsOut(amountIn, path)[1] * 99 / 100, path, to, dl
+        );
+    }
+}
+"""
+
+V3_STRUCT_CONVERT_TO_ASSETS = """
+contract Trader3 {
+    IVault vault;
+    function go(uint256 shares) external {
+        ISwapRouter.ExactInputSingleParams memory p = ISwapRouter.ExactInputSingleParams({
+            tokenIn: a, tokenOut: b, fee: 3000, recipient: msg.sender, deadline: block.timestamp,
+            amountIn: shares, amountOutMinimum: vault.convertToAssets(shares), sqrtPriceLimitX96: 0
+        });
+        swapRouter.exactInputSingle(p);
+    }
+}
+"""
+
+RESOLVED_SLOT0 = """
+contract Trader {
+    function go(uint256 amountIn) external {
+        uint256 quoteOut = pool.slot0();
+        router.swapExactTokensForTokens(amountIn, quoteOut, path, to, dl);
+    }
+}
+"""
+
+POSITIVES = {
+    "inline-getAmountsOut": INLINE_GETAMOUNTSOUT,
+    "resolved-previewRedeem": RESOLVED_PREVIEW_REDEEM,
+    "inline-haircut-on-spot": INLINE_HAIRCUT_ON_SPOT,
+    "v3-struct-convertToAssets": V3_STRUCT_CONVERT_TO_ASSETS,
+    "resolved-slot0": RESOLVED_SLOT0,
+}
+
+# ── negatives: idioms that must NOT fire ────────────────────────────────────
+
+PARAM_MINOUT = """
+contract SafeTrader {
+    IRouter router;
+    function go(uint256 amountIn, uint256 minAmountOut_, address[] calldata path_, uint256 dl)
+        external
+    {
+        require(minAmountOut_ > 0, "no slippage bound");
+        router.swapExactTokensForTokens(amountIn, minAmountOut_, path_, address(this), dl);
+    }
+}
+"""
+
+ORACLE_ANCHORED = """
+contract SafeTrader {
+    AggregatorV3Interface feed;
+    function go(uint256 amountIn) external {
+        (, int256 px,,,) = feed.latestRoundData();
+        uint256 minOut = amountIn * uint256(px) / 1e8;
+        router.swapExactTokensForTokens(amountIn, minOut, path, to, dl);
+    }
+}
+"""
+
+LITERAL_ZERO = """
+contract Trader {
+    function go(uint256 amountIn) external {
+        router.swapExactTokensForTokens(amountIn, 0, path, to, dl);
+    }
+}
+"""
+
+VAULT_DEFINES_PREVIEW_ONLY = """
+contract Vault {
+    function previewRedeem(uint256 s) external view returns (uint256) { return s * rate; }
+    function convertToAssets(uint256 s) external view returns (uint256) { return s * rate; }
+    function convertToShares(uint256 a) external view returns (uint256) { return a / rate; }
+}
+"""
+
+CONSTANT_MINOUT = """
+contract Trader {
+    function go(uint256 amountIn) external {
+        uint256 minOut = 1000;
+        router.swapExactTokensForTokens(amountIn, minOut, path, to, dl);
+    }
+}
+"""
+
+NEGATIVES = {
+    "param-minout": PARAM_MINOUT,
+    "oracle-anchored": ORACLE_ANCHORED,
+    "literal-zero": LITERAL_ZERO,
+    "vault-defines-preview-only": VAULT_DEFINES_PREVIEW_ONLY,
+    "constant-minout": CONSTANT_MINOUT,
+}
+
+
+class TestPositives:
+    def test_each_positive_fires_once(self):
+        for label, src in POSITIVES.items():
+            issues = find_slippage_issues([(f"{label}.sol", src)])
+            assert len(issues) == 1, f"{label}: expected 1, got {issues}"
+            assert issues[0].shape == "spoofable-slippage", label
+
+    def test_finding_metadata(self):
+        findings = scan_findings([("t.sol", INLINE_GETAMOUNTSOUT)])
+        assert len(findings) == 1
+        f = findings[0]
+        assert f.detector == "spoofable-slippage"
+        assert f.severity == "high"
+        assert f.confidence == "medium"
+        assert f.description.startswith("[mev-ordering]")
+        assert f.line > 0
+
+
+class TestNegatives:
+    def test_none_fire(self):
+        for label, src in NEGATIVES.items():
+            issues = find_slippage_issues([(f"{label}.sol", src)])
+            assert issues == [], f"{label}: false positive {issues}"
+
+    def test_spot_read_in_a_comment_or_string_is_ignored(self):
+        # strip_noncode blanks comments/strings, so a spot call named only in a
+        # comment beside a parameter-bounded swap must not trip the pass.
+        src = """
+contract Trader {
+    function go(uint256 amountIn, uint256 minOut) external {
+        // could use router.getAmountsOut(amountIn, path) here but we take a param
+        router.swapExactTokensForTokens(amountIn, minOut, path, to, dl);
+    }
+}
+"""
+        assert find_slippage_issues([("c.sol", src)]) == []
+
+
+class TestFold:
+    def test_fold_appends_a_run(self):
+        findings = scan_findings([("t.sol", RESOLVED_PREVIEW_REDEEM)])
+        data = fold_into_static_analysis(None, findings)
+        runs = data["runs"]
+        assert any(r["tool"] == "slippage-scan" for r in runs)
+        run = next(r for r in runs if r["tool"] == "slippage-scan")
+        assert run["findings"] and run["findings"][0]["detector"] == "spoofable-slippage"
+
+    def test_fold_preserves_existing_runs(self):
+        base = fold_into_static_analysis(None, scan_findings([("t.sol", INLINE_GETAMOUNTSOUT)]))
+        merged = fold_into_static_analysis(base, scan_findings([("u.sol", RESOLVED_SLOT0)]))
+        assert sum(1 for r in merged["runs"] if r["tool"] == "slippage-scan") == 2

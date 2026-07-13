@@ -16,8 +16,8 @@ The framework makes **no LLM calls itself** — it is the tooling and data layer
 agent (Claude Code, Copilot, a custom agent) is the reasoning layer that sequences the
 tools and interprets the artifacts. audit-core exposes the whole pipeline three ways:
 
-- a **CLI** (`audit-core`) — 189 CLI subcommands, plus per-ecosystem pack subcommands;
-- an **MCP server** (`audit-core-mcp`) — 187 MCP tools, designed to be driven by an agent;
+- a **CLI** (`audit-core`) — 191 CLI subcommands, plus per-ecosystem pack subcommands;
+- an **MCP server** (`audit-core-mcp`) — 189 MCP tools, designed to be driven by an agent;
 - a **Claude Code integration** — 17 slash commands + 40 specialist subagents (see below).
 
 Every external tool is **optional**: a subcommand no-ops with a `skippedReason` when its
@@ -27,7 +27,7 @@ tools. Run `audit-core doctor` to see what's available.
 ## Highlights
 
 - **11-phase methodology** (p0–p10), each writing typed JSON artifacts that later phases consume.
-- **55 source-level detectors** (`*_scan`) folding into `static-analysis.json`, spanning oracle/pricing, arithmetic, access control, reentrancy, MEV, upgradeability, cross-chain, L2/rollup semantics, account-abstraction, ERC-compliance, EIP-6780 SELFDESTRUCT semantics, unicode/Trojan-source, and more. `scan_all` runs the vulnerability passes together as a zero-false-positive sweep (the informational hygiene passes and `vyper-scan` stay standalone).
+- **57 source-level detectors** (`*_scan`) folding into `static-analysis.json`, spanning oracle/pricing, arithmetic, access control, reentrancy, MEV (incl. spoofable on-chain-computed slippage bounds), randomness (block-entropy and Chainlink VRF integration misuse), upgradeability, cross-chain, L2/rollup semantics, account-abstraction, ERC-compliance, EIP-6780 SELFDESTRUCT semantics, unicode/Trojan-source, and more. `scan_all` runs the vulnerability passes together as a zero-false-positive sweep (the informational hygiene passes and `vyper-scan` stay standalone).
 - **Composability detection** — read-only reentrancy maps, hook/callback inventory, token-compatibility matrix, approval-exposure graph, ERC-compliance behavioral diffs, and reentrancy-lock-scope analysis (cross-function/cross-contract gaps, TSTORE-bypass).
 - **10 non-EVM ecosystem packs** — Solana, Cairo, Move, CosmWasm, ink!, Soroban, Stylus, Sway, TON, Cardano — each with fingerprint / threat-model / detect / exploit-gen (and dynamic/prove/fuzz where tooling exists), bridged into the reused p7–p10 pipeline.
 - **Agent-native** — phase-based tool gating (`set_phase`) to keep the surface small, terse returns (a compact digest + an `audit://` resource URI instead of full JSON), and a signature-level source **`skeleton`** so an agent reads the whole control surface at ~10–20% of the raw-source tokens.
@@ -94,7 +94,7 @@ Start at the **[documentation index](docs/README.md)**. Highlights:
 - [Tool surface](docs/tool-surface.md) — CLI, MCP, phase gating, terse mode, the skeleton
 - [Claude Code](docs/claude-code.md) — the 17 commands + 40-subagent roster
 - [Ecosystem packs](docs/ecosystem-packs.md) — the non-EVM targets
-- [Detectors](docs/detectors.md) — the 55 source-level passes
+- [Detectors](docs/detectors.md) — the 57 source-level passes
 - [Severity model](docs/severity-model.md) · [Reporting](docs/reporting.md) · [External tools](docs/external-tools.md)
 
 ## Testing
