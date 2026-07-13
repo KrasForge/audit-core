@@ -205,6 +205,31 @@ def _cmd_sarif(args: argparse.Namespace) -> None:
     print(path)
 
 
+def _cmd_review_diff(args: argparse.Namespace) -> None:
+    from audit_core.review_diff import inline_comments, review_diff, write_review
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    out: Path = (args.output_dir or (repo / DEFAULT_OUTPUT_DIR)).resolve()
+    review = review_diff(
+        repo, args.base, args.head,
+        include_dependents=not args.no_dependents,
+        severity_min=args.severity_min,
+    )
+    path = write_review(out, review)
+    if getattr(args, "comments", False):
+        print(json.dumps(inline_comments(review), indent=2))
+    elif getattr(args, "json", False):
+        print(json.dumps(review, indent=2))
+    else:
+        c = review["counts"]
+        print(str(path), file=sys.stderr)
+        print(f"diff-review: {c['total']} finding(s) over {c['changedFiles']} "
+              f"changed file(s) — {c['onChangedLine']} on changed lines, "
+              f"{c['dependent']} in dependents")
+
+
 def _cmd_run(args: argparse.Namespace) -> None:
     from datetime import datetime
 
@@ -5490,6 +5515,35 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
              "summary. Default (omitted): emit the full document.",
     )
     p_sarif.set_defaults(func=_cmd_sarif)
+
+    p_review_diff = sub.add_parser(
+        "review-diff",
+        help="PR-native diff review: run the curated detectors over a diff's "
+             "changed Solidity (+ its reverse-import closure) and hunk-anchor "
+             "the findings to changed lines",
+    )
+    p_review_diff.add_argument("repo", type=Path, help="Path to the target repository")
+    p_review_diff.add_argument("base", help="Base git ref (the diff is base..head)")
+    p_review_diff.add_argument(
+        "head", nargs="?", default=None,
+        help="Head git ref (default: the working tree)")
+    p_review_diff.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})")
+    p_review_diff.add_argument(
+        "--no-dependents", action="store_true",
+        help="Do not widen the changed set to its reverse-import closure")
+    p_review_diff.add_argument(
+        "--severity-min", default="low",
+        choices=["informational", "low", "medium", "high", "critical"],
+        help="Drop findings below this severity (default: low)")
+    p_review_diff.add_argument(
+        "--comments", action="store_true",
+        help="Print GitHub inline-review-comment payloads (changed-line "
+             "findings only) as JSON, for a CI bot to post")
+    p_review_diff.add_argument(
+        "--json", action="store_true", help="Print the full review artefact as JSON")
+    p_review_diff.set_defaults(func=_cmd_review_diff)
 
     p_cfg = sub.add_parser(
         "config",

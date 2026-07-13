@@ -200,6 +200,46 @@ def export_sarif(output_dir: str) -> dict:
 
 
 @mcp.tool()
+def review_diff(
+    repo: str,
+    base: str,
+    head: str | None = None,
+    output_dir: str | None = None,
+    include_dependents: bool = True,
+    severity_min: str = "low",
+) -> dict:
+    """PR-native diff review: run the curated detectors over a diff and anchor
+    the findings to changed lines.
+
+    Scans only the ``.sol`` files changed between *base* and *head* (default:
+    the working tree), optionally widened to their reverse-import closure (a
+    change can break its callers). Each finding is tagged ``onChangedLine``
+    (inside an added hunk — the ones a CI bot can post as inline review
+    comments) and ``dependent`` (in a caller, not an edited file), filtered to
+    *severity_min* and above, and redacted. Writes ``<output_dir>/
+    review-diff.json`` and returns the artefact (with a projected
+    ``inlineComments`` list of ``{path, line, body}`` payloads).
+    """
+    from audit_core.review_diff import (
+        inline_comments,
+        write_review,
+    )
+    from audit_core.review_diff import (
+        review_diff as _review,
+    )
+
+    r, out = _resolve(repo, output_dir)
+    review = _review(
+        r, base, head,
+        include_dependents=include_dependents, severity_min=severity_min)
+    path = write_review(out, review)
+    review["inlineComments"] = inline_comments(review)
+    if _terse:
+        return _terse_result(review, artifact=str(path))
+    return review
+
+
+@mcp.tool()
 def load_config(repo: str, config_path: str | None = None) -> dict:
     """Load the ``.audit-core.toml`` project config for *repo*.
 

@@ -16,8 +16,8 @@ The framework makes **no LLM calls itself** — it is the tooling and data layer
 agent (Claude Code, Copilot, a custom agent) is the reasoning layer that sequences the
 tools and interprets the artifacts. audit-core exposes the whole pipeline three ways:
 
-- a **CLI** (`audit-core`) — 188 CLI subcommands, plus per-ecosystem pack subcommands;
-- an **MCP server** (`audit-core-mcp`) — 186 MCP tools, designed to be driven by an agent;
+- a **CLI** (`audit-core`) — 189 CLI subcommands, plus per-ecosystem pack subcommands;
+- an **MCP server** (`audit-core-mcp`) — 187 MCP tools, designed to be driven by an agent;
 - a **Claude Code integration** — 17 slash commands + 40 specialist subagents (see below).
 
 Every external tool is **optional**: a subcommand no-ops with a `skippedReason` when its
@@ -32,7 +32,7 @@ tools. Run `audit-core doctor` to see what's available.
 - **10 non-EVM ecosystem packs** — Solana, Cairo, Move, CosmWasm, ink!, Soroban, Stylus, Sway, TON, Cardano — each with fingerprint / threat-model / detect / exploit-gen (and dynamic/prove/fuzz where tooling exists), bridged into the reused p7–p10 pipeline.
 - **Agent-native** — phase-based tool gating (`set_phase`) to keep the surface small, terse returns (a compact digest + an `audit://` resource URI instead of full JSON), and a signature-level source **`skeleton`** so an agent reads the whole control surface at ~10–20% of the raw-source tokens.
 - **Fork-delta** — "the bug lives in the diff": detect a fork's canonical upstream and rank the modified code first.
-- **Integrations** — SARIF 2.1.0 export for GitHub code scanning / CI, a themed HTML report, diff-aware (`--since`) audits, and a redaction guard for outward-facing output.
+- **Integrations** — SARIF 2.1.0 export for GitHub code scanning / CI, a `pr-review` GitHub Action that posts diff-scoped findings as inline PR comments (`review-diff`), a themed HTML report, diff-aware (`--since`) audits, and a redaction guard for outward-facing output.
 
 ## Install
 
