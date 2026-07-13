@@ -1,0 +1,232 @@
+"""Phase 3 - spoofable (on-chain-computed) slippage-bound pass.
+
+``mev_scan`` flags a swap whose slippage / minimum-out bound is a literal ``0``
+(the trade accepts any output). The far more common — and more insidious — shape
+is a *non-zero* bound that is **computed in the same transaction from a
+manipulable on-chain source**::
+
+    uint256 minOut = router.getAmountsOut(amtIn, path)[1];   // spot quote
+    router.swapExactTokensForTokens(amtIn, minOut, path, to, deadline);
+
+The protection is illusory: an attacker's sandwich moves the pool and the
+in-transaction quote *together*, so ``minOut`` tracks the manipulated price and
+the trade still clears at the attacker's price. The same holds for a bound taken
+from ``pool.slot0()``, a Uniswap V3 quoter, or an ERC-4626
+``previewRedeem`` / ``convertToAssets`` read (donation-inflatable). A bound
+derived from a **user parameter** (the caller sets the floor off-chain) or from
+an **oracle / TWAP** read (Chainlink ``latestRoundData``, Uniswap ``observe``)
+is the correct pattern and is deliberately NOT flagged.
+
+Source-level pass, folds into triage. It is strictly *sink-anchored*: only the
+minimum-out argument of a known swap sink (or a named ``amountOutMinimum:``
+struct field) is inspected, resolved through at most one local assignment in the
+enclosing function — so an ERC-4626 vault that merely *defines* ``previewRedeem``
+does not trip it, only a swap that *uses* such a read as its bound. Tuple
+destructuring of a spot read (``(uint160 p,,,,,,) = pool.slot0()``) is a known
+blind spot: v1 resolves single-identifier assignments only.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+from audit_core.models import (
+    StaticAnalysis,
+    StaticAnalysisFinding,
+    StaticAnalysisRun,
+)
+
+from ._solparse import line_of as _line_of
+from ._solparse import strip_noncode
+
+# Built on mev_scan's swap-site model: the swap-name matcher, the paren/arg
+# splitters, and the router-name -> minimum-out arg-index map are shared so the
+# two passes agree on what a "swap sink" is and where its bound sits.
+from .mev_scan import (
+    _MIN_OUT_ARG_INDEX,
+    _SWAP_RE,
+    _match_paren,
+    _split_top_level,
+)
+
+# Named minimum-out struct fields (Uniswap V3 ExactInput/OutputParams, 1inch,
+# custom routers). Unlike mev_scan's ``: 0`` matcher this captures the field
+# VALUE so it can be classified.
+_MIN_OUT_FIELD_RE = re.compile(
+    r"\b(amountOutMinimum|amountOutMin|minAmountOut|minReturn|"
+    r"minReturnAmount|minOut|minTokensOut)\s*:\s*([^,)}\n]+)")
+
+# In-transaction spot / preview reads: current-state prices that a sandwich
+# moves within the same block. Matched as calls (``name(``) so a same-named
+# variable is not mistaken for the read.
+_SPOT_RE = re.compile(
+    r"\b(?:getAmountsOut|getAmountOut|getAmountsIn|getReserves|slot0|"
+    r"previewRedeem|previewMint|previewWithdraw|previewDeposit|"
+    r"convertToAssets|convertToShares|quoteExactInputSingle|quoteExactInput|"
+    r"quoteExactOutputSingle|quoteExactOutput|getSpotPrice|spotPrice)\s*\(")
+
+# Oracle / TWAP reads: a bound anchored to one of these is the *correct* pattern
+# (an off-pool reference price), so an expression that reads one is never
+# flagged even if it also touches a spot source.
+_ORACLE_RE = re.compile(
+    r"\b(?:latestRoundData|latestAnswer|getRoundData|consult|observe|"
+    r"getTwap|getTWAP|latestPrice)\s*\(")
+
+# Leading identifier of a bound expression, e.g. ``minOut`` from ``minOut`` or
+# ``amounts`` from ``amounts[1]`` — the handle we try to resolve to a local
+# assignment.
+_IDENT_RE = re.compile(r"^([A-Za-z_$][A-Za-z0-9_$]*)")
+
+
+@dataclass(frozen=True)
+class SlippageIssue:
+    """A swap whose minimum-out bound is derived from a manipulable spot read."""
+
+    shape: str      # spoofable-slippage
+    file: str
+    line: int
+    snippet: str
+    rationale: str
+
+    def to_dict(self) -> dict:
+        return {
+            "shape": self.shape,
+            "file": self.file,
+            "line": self.line,
+            "snippet": self.snippet,
+            "rationale": self.rationale,
+        }
+
+
+def _spot_derived(expr: str) -> bool:
+    """True when *expr* reads an in-tx spot/preview source and no oracle/TWAP."""
+    return bool(_SPOT_RE.search(expr)) and not _ORACLE_RE.search(expr)
+
+
+def _resolve_local(ident: str, text: str, lo: int, hi: int) -> str | None:
+    """RHS of the last ``ident = RHS;`` assignment in ``text[lo:hi]``.
+
+    ``=(?!=)`` with a preceding-operator-free identifier keeps this to real
+    bindings — ``==`` / ``>=`` / ``+=`` and a ``require(ident > 0)`` are not
+    assignments and must not be treated as the variable's definition.
+    """
+    pat = re.compile(r"\b" + re.escape(ident) + r"\s*=(?!=)\s*([^;]+);")
+    rhs: str | None = None
+    for m in pat.finditer(text, lo, hi):
+        rhs = m.group(1)
+    return rhs
+
+
+def _bound_is_spoofable(expr: str, text: str, lo: int, hi: int) -> bool:
+    """Is the minimum-out *expr* (at a swap sink) a manipulable spot bound?
+
+    A literal ``0`` (mev_scan's ``missing-slippage``) and a bound with no spot
+    read — a user parameter, a stored config, an oracle-anchored value — return
+    ``False``. An inline spot read, or a single local variable that resolves to
+    a spot-derived assignment in ``[lo, hi)``, returns ``True``.
+    """
+    expr = expr.strip()
+    if not expr or expr == "0":
+        return False
+    if "(" in expr and _spot_derived(expr):
+        return True  # inline spot read in the bound itself
+    m = _IDENT_RE.match(expr)
+    if m and m.group(0) == expr.split("[")[0].split(".")[0]:
+        rhs = _resolve_local(m.group(1), text, lo, hi)
+        if rhs is not None and _spot_derived(rhs):
+            return True
+    return False
+
+
+_POS_RATIONALE = (
+    "{name} derives its minimum-out bound from an in-transaction spot/preview "
+    "read; a sandwich moves that quote with the pool, so the bound tracks the "
+    "manipulated price and provides no real slippage protection (use a caller "
+    "parameter or an oracle/TWAP reference)")
+_FIELD_RATIONALE = (
+    "{field} is set from an in-transaction spot/preview read; a sandwich moves "
+    "that quote with the pool, so the bound provides no real slippage "
+    "protection (use a caller parameter or an oracle/TWAP reference)")
+
+
+def find_slippage_issues(sources: list[tuple[str, str]]) -> list[SlippageIssue]:
+    """Flag swap sinks whose minimum-out bound is a manipulable spot read."""
+    issues: list[SlippageIssue] = []
+    for path, raw in sources:
+        text = strip_noncode(raw)  # blank comments + strings; offsets preserved
+        seen: set[tuple[int, str]] = set()
+
+        # Positional swap sinks (Uniswap V2-style routers with a mapped index).
+        for m in _SWAP_RE.finditer(text):
+            pre = text[max(0, m.start() - 12):m.start()]
+            if "function" in pre:
+                continue  # a swap-like function *definition*, not a call
+            name = m.group(1)
+            idxs = _MIN_OUT_ARG_INDEX.get(name, ())
+            if not idxs:
+                continue
+            paren = text.find("(", m.end() - 1)
+            close = _match_paren(text, paren)
+            args = _split_top_level(text[paren + 1:close])
+            func_start = max(text.rfind("function", 0, m.start()), 0)
+            line = _line_of(text, m.start())
+            for i in idxs:
+                if i < len(args) and _bound_is_spoofable(
+                    args[i], text, func_start, m.start()
+                ):
+                    if (line, "pos") not in seen:
+                        seen.add((line, "pos"))
+                        issues.append(SlippageIssue(
+                            "spoofable-slippage", path, line, f"{name}(...)",
+                            _POS_RATIONALE.format(name=name)))
+                    break
+
+        # Named minimum-out struct fields (Uniswap V3-style params).
+        for m in _MIN_OUT_FIELD_RE.finditer(text):
+            field, value = m.group(1), m.group(2)
+            func_start = max(text.rfind("function", 0, m.start()), 0)
+            line = _line_of(text, m.start())
+            if (line, "field") in seen:
+                continue
+            if _bound_is_spoofable(value, text, func_start, m.start()):
+                seen.add((line, "field"))
+                issues.append(SlippageIssue(
+                    "spoofable-slippage", path, line, f"{field}: ...",
+                    _FIELD_RATIONALE.format(field=field)))
+    return issues
+
+
+# -- static-analysis output --------------------------------------------------
+
+_TAG = "mev-ordering"
+_META = {"spoofable-slippage": ("high", "medium")}
+
+
+def scan_findings(sources: list[tuple[str, str]]) -> list[StaticAnalysisFinding]:
+    out: list[StaticAnalysisFinding] = []
+    for issue in find_slippage_issues(sources):
+        sev, conf = _META.get(issue.shape, ("medium", "medium"))
+        out.append(StaticAnalysisFinding(
+            detector=issue.shape, severity=sev, file=issue.file, line=issue.line,
+            description=f"[{_TAG}] {issue.rationale}", confidence=conf))
+    return out
+
+
+def scan_repo(repo: Path) -> list[StaticAnalysisFinding]:
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+
+    return scan_findings(gather_sources(Path(repo)))
+
+
+def fold_into_static_analysis(
+    existing: dict | None, findings: list[StaticAnalysisFinding],
+) -> dict:
+    data = dict(existing) if existing else StaticAnalysis().to_dict()
+    runs = list(data.get("runs") or [])
+    runs.append(asdict(StaticAnalysisRun(
+        tool="slippage-scan", command="audit-core slippage-scan",
+        pathFilters=[], findings=findings)))
+    data["runs"] = runs
+    return data

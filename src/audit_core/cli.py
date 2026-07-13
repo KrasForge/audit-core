@@ -5373,6 +5373,8 @@ _SCAN_SPECS: tuple[tuple[str, tuple[str, ...], str, str, str], ...] = (
      'audit_core.phases.p3_automated_triage.safe_module_scan', 'safe-module-scan'),
     ('selfdestruct-scan', (), 'Phase 3.1.51 — EIP-6780 SELFDESTRUCT-semantics reliance (post-Dencun SELFDESTRUCT no longer deletes code/storage outside the creation tx): kill-switch / state-reset reliance, CREATE2 destroy-then-redeploy reliance, and deprecated selfdestruct → static-analysis.json',
      'audit_core.phases.p3_automated_triage.selfdestruct_scan', 'selfdestruct-scan'),
+    ('slippage-scan', (), 'Phase 3.1.12a — spoofable slippage bound: a swap whose non-zero minimum-out is computed in-tx from a manipulable spot/preview read (getAmountsOut / slot0 / previewRedeem / convertToAssets) rather than a caller parameter or oracle/TWAP, so a sandwich moves the bound with the pool → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.slippage_scan', 'slippage-scan'),
     ('storage-scan', (), 'Phase 3.1.24 — storage / memory safety → static-analysis.json',
      'audit_core.phases.p3_automated_triage.storage_scan', 'storage-scan'),
     ('tba-scan', (), 'Phase 3.1.42 — ERC-6551 token-bound-account safety → static-analysis.json',

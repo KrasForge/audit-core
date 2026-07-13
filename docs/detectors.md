@@ -21,7 +21,7 @@ fixtures. Grouped by family:
 | Upgradeability & proxy | `proxy_scan`, `context_hazard_scan`, `selfdestruct_scan` (EIP-6780 SELFDESTRUCT semantics: kill-switch / state-reset / CREATE2-redeploy reliance) |
 | Reentrancy & hooks | `hook_scan` (+ the p3 `reentrancy` pass and p1 read-only-reentrancy map) |
 | Denial of service & gas | `dos_scan`, `gas_scan`, `gasparam_scan` |
-| MEV & ordering | `mev_scan` |
+| MEV & ordering | `mev_scan` (literal-zero / `block.timestamp` deadline), `slippage_scan` (spoofable slippage: a non-zero minimum-out computed in-tx from a manipulable spot/preview read — `getAmountsOut` / `slot0` / `previewRedeem` / `convertToAssets` — rather than a caller parameter or oracle/TWAP) |
 | Tokens (ERC-20 family) | `erc20_scan`, `token_standard_scan`, `xerc20_scan`, `erc3009_scan` |
 | Vaults | `vault_scan`, `async_vault_scan` (ERC-4626 / ERC-7540) |
 | Signatures & permits | `permit_scan`, `token_signature_scan`, `checkpoint_scan` |
