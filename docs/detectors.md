@@ -1,6 +1,6 @@
 # Detectors
 
-Phase 3 ships **55 source-level detectors** (`*_scan`). Each is a standalone CLI
+Phase 3 ships **56 source-level detectors** (`*_scan`). Each is a standalone CLI
 subcommand (`*-scan`) and MCP tool that folds its findings into
 `p3_automated_triage/static-analysis.json` with a DASP tag and a confidence score.
 `scan_all` runs the curated **vulnerability** passes together as a
@@ -24,6 +24,7 @@ fixtures. Grouped by family:
 | MEV & ordering | `mev_scan` (literal-zero / `block.timestamp` deadline), `slippage_scan` (spoofable slippage: a non-zero minimum-out computed in-tx from a manipulable spot/preview read — `getAmountsOut` / `slot0` / `previewRedeem` / `convertToAssets` — rather than a caller parameter or oracle/TWAP) |
 | Tokens (ERC-20 family) | `erc20_scan`, `token_standard_scan`, `xerc20_scan`, `erc3009_scan` |
 | Vaults | `vault_scan`, `async_vault_scan` (ERC-4626 / ERC-7540) |
+| Reward & interest accounting | `accrual_scan` (stale "sync before mutate" accumulators: a MasterChef/Synthetix `stake`/`deposit`/`withdraw` that mutates the staked balance without `updatePool`/`updateReward`, or a Compound-fork `borrow`/`repay`/`redeem` that mutates lending balances without `accrueInterest` — so rewards/debt price against a stale `accRewardPerShare`/`rewardPerToken`/`borrowIndex`; fingerprint-gated, `emergencyWithdraw` and sync-first paths excluded) |
 | Signatures & permits | `permit_scan`, `token_signature_scan`, `checkpoint_scan` |
 | Account abstraction | `aa_scan`, `aa_ext_scan`, `modular_account_scan`, `account_compat_scan`, `account_sig_scan`, `safe_module_scan`, `eip7702_scan` |
 | Meta-transactions & context | `erc2771_scan` |

@@ -1879,6 +1879,15 @@ _SCAN_TOOL_SPECS: tuple[tuple[str, str, str], ...] = (
      'Phase 3.1.51 — EIP-6780 SELFDESTRUCT semantics. After Dencun, SELFDESTRUCT only deletes code/storage when it runs in the same transaction as contract creation; otherwise it just forwards the ETH balance. Flags a source-level selfdestruct/suicide reachable outside a constructor and tiers it: selfdestruct-removal-reliance (kill-switch / state-reset that no longer disables the contract or wipes storage), selfdestruct-redeploy-reliance (CREATE2 destroy-then-redeploy-different-code, now broken), and deprecated-selfdestruct (still forwards balance but no longer removes the contract). Constructor-time self-destruction is EIP-6780-safe and not flagged. Source-level companion to the bytecode metamorphic detector.'),
     ('l2_scan', 'audit_core.phases.p3_automated_triage.l2_scan',
      'Phase 3.1.52 — L2 / rollup execution semantics that generic bridge/oracle passes miss. Each detector is gated on an L2-specific token so ordinary L1 code is untouched: l2-alias-check-missing (Arbitrum L1→L2 message arrives with msg.sender = L1 address + alias offset; authenticating an l1*/counterpart address against raw msg.sender without applyL1ToL2Alias/AddressAliasHelper is broken or spoofable), l2-xdomain-sender-unvalidated (OP-Stack contract reads xDomainMessageSender() but never requires msg.sender == the L2 CrossDomainMessenger, so the cross-domain sender is spoofable by a direct caller), l2-retryable-unsafe (unsafeCreateRetryableTicket does not check the value covers submission+redemption cost, so a ticket can be silently lost), and l2-block-number-timing (block.number as a duration/deadline is rollup-specific — on Arbitrum it is the L1 block number — flagged only inside an L2-aware file).'),
+    ('accrual_scan', 'audit_core.phases.p3_automated_triage.accrual_scan',
+     'Phase 3.1.53 — Stale reward/interest accumulator ("sync before mutate"). '
+     'Fingerprint-gated to files that define both an accumulator and a sync '
+     'routine: flags a stake/deposit/withdraw/unstake (MasterChef accRewardPerShare '
+     '/ Synthetix rewardPerTokenStored) or borrow/repay/redeem/liquidate '
+     '(Compound-fork borrowIndex / exchangeRateStored) path that mutates balances '
+     'without an updatePool/updateReward/accrueInterest modifier or a sync call '
+     'before the mutation, so rewards/debt price against a stale accumulator. '
+     'emergencyWithdraw and sync-first paths are silent.'),
     ('identifier_scan', 'audit_core.phases.p3_automated_triage.identifier_scan',
      'Phase 3.1.33 — Identifier / name safety (state-variable shadowing, confusable homoglyphs).'),
     ('account_compat_scan', 'audit_core.phases.p3_automated_triage.account_compat_scan',

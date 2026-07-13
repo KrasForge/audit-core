@@ -1,0 +1,256 @@
+"""Golden fixtures for the stale-accumulator "sync before mutate" detector.
+
+Positives cover the two dominant instances — a MasterChef ``withdraw`` that
+mutates the staked balance without ``updatePool``, a Synthetix ``stake`` missing
+its ``updateReward`` modifier, and a Compound-fork ``redeem`` that skips
+``accrueInterest`` — plus a clean-good-path negative for each idiom (inline sync
+call, sync modifier, delegating wrapper, ``emergencyWithdraw``, and a plain ERC-20
+that never trips the fingerprint gate).
+"""
+
+from __future__ import annotations
+
+from audit_core.phases.p3_automated_triage.accrual_scan import (
+    find_accrual_issues,
+    fold_into_static_analysis,
+    scan_findings,
+)
+
+# ── positives ─────────────────────────────────────────────────────────────
+
+# MasterChef: withdraw mutates user.amount with no updatePool() first, while the
+# file clearly knows the sync routine (deposit calls it).
+MASTERCHEF_BAD_WITHDRAW = """
+contract MasterChef {
+    struct UserInfo { uint256 amount; uint256 rewardDebt; }
+    mapping(uint256 => mapping(address => UserInfo)) public userInfo;
+    uint256 public accRewardPerShare;
+    function updatePool(uint256 pid) public { accRewardPerShare += 1; }
+    function deposit(uint256 pid, uint256 amt) public {
+        updatePool(pid);
+        UserInfo storage user = userInfo[pid][msg.sender];
+        user.amount = user.amount + amt;
+        user.rewardDebt = user.amount * accRewardPerShare;
+    }
+    function withdraw(uint256 pid, uint256 amt) public {
+        UserInfo storage user = userInfo[pid][msg.sender];
+        require(user.amount >= amt, "bad");
+        user.amount = user.amount - amt;
+        user.rewardDebt = user.amount * accRewardPerShare;
+    }
+}
+"""
+
+# Synthetix StakingRewards: stake mutates balances but forgot updateReward.
+SYNTHETIX_BAD_STAKE = """
+contract StakingRewards {
+    uint256 public rewardPerTokenStored;
+    mapping(address => uint256) public userRewardPerTokenPaid;
+    mapping(address => uint256) private _balances;
+    uint256 private _totalSupply;
+    function updateReward(address account) internal {
+        rewardPerTokenStored = rewardPerToken();
+    }
+    function rewardPerToken() public view returns (uint256) {
+        return rewardPerTokenStored;
+    }
+    function stake(uint256 amount) external {
+        _totalSupply = _totalSupply + amount;
+        _balances[msg.sender] = _balances[msg.sender] + amount;
+    }
+}
+"""
+
+# Compound cToken fork: redeem mutates accountTokens without accrueInterest.
+COMPOUND_BAD_REDEEM = """
+contract CErc20 {
+    uint256 public exchangeRateStored;
+    uint256 public borrowIndex;
+    mapping(address => uint256) public accountTokens;
+    uint256 public totalSupply;
+    function accrueInterest() public returns (uint256) { borrowIndex += 1; }
+    function mint(uint256 amt) external {
+        accrueInterest();
+        accountTokens[msg.sender] += amt;
+        totalSupply += amt;
+    }
+    function redeem(uint256 tokens) external {
+        accountTokens[msg.sender] -= tokens;
+        totalSupply -= tokens;
+    }
+}
+"""
+
+# ── negatives ─────────────────────────────────────────────────────────────
+
+# Synthetix done right: the updateReward modifier syncs before the mutation.
+SYNTHETIX_GOOD = """
+contract StakingRewards {
+    uint256 public rewardPerTokenStored;
+    mapping(address => uint256) public userRewardPerTokenPaid;
+    mapping(address => uint256) private _balances;
+    uint256 private _totalSupply;
+    modifier updateReward(address account) { rewardPerTokenStored = 1; _; }
+    function stake(uint256 amount) external updateReward(msg.sender) {
+        _totalSupply = _totalSupply + amount;
+        _balances[msg.sender] = _balances[msg.sender] + amount;
+    }
+    function withdraw(uint256 amount) public updateReward(msg.sender) {
+        _totalSupply = _totalSupply - amount;
+        _balances[msg.sender] = _balances[msg.sender] - amount;
+    }
+}
+"""
+
+# MasterChef done right: updatePool() is the first call in withdraw.
+MASTERCHEF_GOOD = """
+contract MasterChef {
+    struct UserInfo { uint256 amount; uint256 rewardDebt; }
+    mapping(uint256 => mapping(address => UserInfo)) public userInfo;
+    uint256 public accRewardPerShare;
+    function updatePool(uint256 pid) public { accRewardPerShare += 1; }
+    function withdraw(uint256 pid, uint256 amt) public {
+        updatePool(pid);
+        UserInfo storage user = userInfo[pid][msg.sender];
+        user.amount = user.amount - amt;
+    }
+}
+"""
+
+# emergencyWithdraw deliberately forfeits rewards — must never be flagged.
+EMERGENCY_WITHDRAW = """
+contract MasterChef {
+    struct UserInfo { uint256 amount; uint256 rewardDebt; }
+    mapping(uint256 => mapping(address => UserInfo)) public userInfo;
+    uint256 public accRewardPerShare;
+    function updatePool(uint256 pid) public { accRewardPerShare += 1; }
+    function emergencyWithdraw(uint256 pid) public {
+        UserInfo storage user = userInfo[pid][msg.sender];
+        user.amount = 0;
+        user.rewardDebt = 0;
+    }
+}
+"""
+
+# Delegating wrapper: the public entry point carries the modifier; the mutation
+# lives in an internal helper (documented cross-function blind spot → silent).
+DELEGATING_WRAPPER = """
+contract Farm {
+    struct UserInfo { uint256 amount; }
+    mapping(address => UserInfo) public userInfo;
+    uint256 public accRewardPerShare;
+    modifier updateReward() { accRewardPerShare += 1; _; }
+    function deposit(uint256 amt) external updateReward() { _deposit(amt); }
+    function _deposit(uint256 amt) internal {
+        userInfo[msg.sender].amount += amt;
+    }
+}
+"""
+
+# Compound done right: accrueInterest() precedes the mutation.
+COMPOUND_GOOD = """
+contract CErc20 {
+    uint256 public exchangeRateStored;
+    uint256 public borrowIndex;
+    mapping(address => uint256) public accountTokens;
+    uint256 public totalSupply;
+    function accrueInterest() public returns (uint256) { borrowIndex += 1; }
+    function redeem(uint256 tokens) external {
+        accrueInterest();
+        accountTokens[msg.sender] -= tokens;
+        totalSupply -= tokens;
+    }
+}
+"""
+
+# A plain ERC-20: no accumulator and no sync routine, so the fingerprint gate
+# keeps it silent even though transfer mutates _balances.
+PLAIN_ERC20 = """
+contract Token {
+    mapping(address => uint256) private _balances;
+    uint256 private _totalSupply;
+    function transfer(address to, uint256 amt) external {
+        _balances[msg.sender] -= amt;
+        _balances[to] += amt;
+    }
+    function deposit(uint256 amt) external {
+        _balances[msg.sender] += amt;
+        _totalSupply += amt;
+    }
+}
+"""
+
+
+class TestPositives:
+    def test_masterchef_unsynced_withdraw(self):
+        dets = {f.detector for f in scan_findings([("m.sol", MASTERCHEF_BAD_WITHDRAW)])}
+        assert dets == {"unsynced-reward-accrual"}  # deposit syncs; only withdraw
+
+    def test_masterchef_flags_withdraw_not_deposit(self):
+        issues = find_accrual_issues([("m.sol", MASTERCHEF_BAD_WITHDRAW)])
+        assert len(issues) == 1
+        assert issues[0].snippet == "withdraw(...)"
+
+    def test_synthetix_missing_modifier(self):
+        dets = {f.detector for f in scan_findings([("s.sol", SYNTHETIX_BAD_STAKE)])}
+        assert "unsynced-reward-accrual" in dets
+
+    def test_compound_unsynced_redeem(self):
+        dets = {f.detector for f in scan_findings([("c.sol", COMPOUND_BAD_REDEEM)])}
+        assert dets == {"unsynced-interest-accrual"}  # mint accrues; only redeem
+
+    def test_finding_metadata(self):
+        f = next(
+            f for f in scan_findings([("m.sol", MASTERCHEF_BAD_WITHDRAW)])
+            if f.detector == "unsynced-reward-accrual"
+        )
+        assert f.severity == "high"
+        assert f.confidence == "medium"
+        assert f.description.startswith("[reward-accounting]")
+        assert f.line > 0
+
+
+class TestNegatives:
+    def test_safe_idioms_are_silent(self):
+        for label, src in [
+            ("synthetix-modifier", SYNTHETIX_GOOD),
+            ("masterchef-inline-sync", MASTERCHEF_GOOD),
+            ("emergency-withdraw", EMERGENCY_WITHDRAW),
+            ("delegating-wrapper", DELEGATING_WRAPPER),
+            ("compound-accrues", COMPOUND_GOOD),
+            ("plain-erc20", PLAIN_ERC20),
+        ]:
+            assert find_accrual_issues([(f"{label}.sol", src)]) == [], label
+
+    def test_sync_call_only_in_comment_still_flags(self):
+        # strip_noncode blanks comments, so an updatePool mention that lives only
+        # in a comment does not count as a real sync call.
+        src = """
+contract MasterChef {
+    struct UserInfo { uint256 amount; }
+    mapping(address => UserInfo) public userInfo;
+    uint256 public accRewardPerShare;
+    function updatePool() public { accRewardPerShare += 1; }
+    function withdraw(uint256 amt) external {
+        // remember to updatePool() before touching the balance
+        userInfo[msg.sender].amount -= amt;
+    }
+}
+"""
+        dets = {f.detector for f in scan_findings([("s.sol", src)])}
+        assert dets == {"unsynced-reward-accrual"}
+
+
+class TestFold:
+    def test_fold_appends_a_run(self):
+        data = fold_into_static_analysis(
+            None, scan_findings([("m.sol", MASTERCHEF_BAD_WITHDRAW)]))
+        run = next(r for r in data["runs"] if r["tool"] == "accrual-scan")
+        assert run["findings"]
+
+    def test_fold_preserves_existing_runs(self):
+        base = fold_into_static_analysis(
+            None, scan_findings([("m.sol", MASTERCHEF_BAD_WITHDRAW)]))
+        merged = fold_into_static_analysis(
+            base, scan_findings([("c.sol", COMPOUND_BAD_REDEEM)]))
+        assert sum(1 for r in merged["runs"] if r["tool"] == "accrual-scan") == 2
