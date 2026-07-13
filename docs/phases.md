@@ -30,9 +30,9 @@ attack trees, and risk-prioritised review lanes.
 - **Artifacts:** `threat-model.json` (the consolidation target for trust boundaries, boundary analysis, environment audit, threat tooling, review planning, and threat outputs), `invariants.json`, `checklist.json`, `adversary-hypotheses.json`, plus the conditional cross-chain / state-machine outputs.
 
 ## p3 — Automated triage · `p3_automated_triage/`
-Run the static analyzers + **54 source-level `*_scan` detectors**, fold everything into
+Run the static analyzers + **55 source-level `*_scan` detectors**, fold everything into
 `static-analysis.json`, then dedup / cross-reference / FP-classify into a prioritised queue.
-- **Tools:** `standard_static_analyzers`, `scan_all` (runs the curated zero-FP vulnerability passes; the hygiene passes `code-hygiene-scan`/`process-defect-scan` and `vyper-scan` stay standalone), `reentrancy` (pass), `known_exploit_matching`, `coverage_analysis`, `triage_workflow`, plus the 54 individual `*_scan` producers (see [detectors.md](detectors.md)).
+- **Tools:** `standard_static_analyzers`, `scan_all` (runs the curated zero-FP vulnerability passes; the hygiene passes `code-hygiene-scan`/`process-defect-scan` and `vyper-scan` stay standalone), `reentrancy` (pass), `known_exploit_matching`, `coverage_analysis`, `triage_workflow`, plus the 55 individual `*_scan` producers (see [detectors.md](detectors.md)).
 - **Artifacts:** `static-analysis.json`, `triage.json` (+ `triage-summary.md`), `coverage-analysis.json`, `known-exploit-matches.json`.
 - Under MCP phase gating, `set_phase("p3")` keeps the orchestration tools + `scan_all` visible; the individual scanners live in `p3-scan:{core,erc,aa,crypto}` sub-groups you opt into for a targeted re-run.
 

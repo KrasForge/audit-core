@@ -16,7 +16,7 @@ layer that sequences the tools and interprets the artifacts.
 |---|---|
 | [The 11 phases](phases.md) | Every phase (p0–p10): purpose, key tools, and the artifacts it writes |
 | [Tool surface](tool-surface.md) | The CLI and MCP surfaces; phase gating, terse returns, and the source skeleton |
-| [Detectors](detectors.md) | The 54 source-level `*_scan` passes, grouped by bug family |
+| [Detectors](detectors.md) | The 55 source-level `*_scan` passes, grouped by bug family |
 | [External tools](external-tools.md) | The optional binaries the pipeline orchestrates, by phase |
 | [Severity model](severity-model.md) | The impact × likelihood calibration rubric |
 | [Reporting](reporting.md) | Report assembly, redaction, and disclosure |

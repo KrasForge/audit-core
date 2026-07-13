@@ -1,6 +1,6 @@
 # Detectors
 
-Phase 3 ships **54 source-level detectors** (`*_scan`). Each is a standalone CLI
+Phase 3 ships **55 source-level detectors** (`*_scan`). Each is a standalone CLI
 subcommand (`*-scan`) and MCP tool that folds its findings into
 `p3_automated_triage/static-analysis.json` with a DASP tag and a confidence score.
 `scan_all` runs the curated **vulnerability** passes together as a
@@ -29,6 +29,7 @@ fixtures. Grouped by family:
 | Meta-transactions & context | `erc2771_scan` |
 | NFTs & token-bound accounts | `nft_scan`, `tba_scan` |
 | Cross-chain & bridges | `bridge_scan` (+ p2 `cross_chain_code_scan`) |
+| L2 & rollups | `l2_scan` (Arbitrum L1→L2 address aliasing, OP-Stack cross-domain messenger trust, unsafe retryable tickets, `block.number`-as-time on L2) |
 | Restaking & intents | `restaking_scan`, `intent_scan`, `attested_settlement_scan` |
 | Cryptography | `precompile_crypto_scan`, `fiat_shamir_scan` |
 | Governance | `governance_scan` |

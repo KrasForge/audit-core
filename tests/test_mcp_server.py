@@ -54,7 +54,7 @@ def test_write_and_return(tmp_path: Path) -> None:
 def test_all_tools_registered() -> None:
     tools = list(mcp._tool_manager._tools.keys())
     expected = [
-        "validate", "export_sarif", "load_config", "run_pipeline",
+        "validate", "export_sarif", "review_diff", "load_config", "run_pipeline",
         "scope_recon", "provenance_check", "target_profile",
         "effort_estimate", "deployment_set", "sbom",
         "engagement_terms", "intake",
@@ -101,6 +101,7 @@ def test_all_tools_registered() -> None:
         "token_standard_scan",
         "checkpoint_scan", "transient_scan", "attested_settlement_scan",
         "precompile_crypto_scan", "fiat_shamir_scan", "selfdestruct_scan",
+        "l2_scan",
         "code_hygiene_scan", "vyper_scan",
         "scan_all",
         "detector_benchmark",

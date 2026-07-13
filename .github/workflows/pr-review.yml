@@ -1,0 +1,50 @@
+# Run audit-core's diff-scoped detectors on a pull request and post the findings
+# as inline review comments on the changed lines.
+#
+# Only the PR's changed Solidity (plus its reverse-import closure) is scanned,
+# and only findings that land on an added/changed line are posted — so the
+# comments sit exactly where GitHub can render them. Re-pushes are deduped, so a
+# finding is commented once, not on every push.
+name: audit-core PR review
+
+on:
+  pull_request:
+
+# Least privilege: read the code, write PR review comments. Nothing else.
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  review:
+    name: diff review
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Full history so the base..head diff can be computed.
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install audit-core
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+
+      # Run the diff review over base..head and emit inline-comment payloads.
+      # Adjust --severity-min to tune how noisy the bot is on a PR.
+      - name: Run diff review
+        run: |
+          python -m audit_core.cli review-diff . \
+            "${{ github.event.pull_request.base.sha }}" \
+            "${{ github.event.pull_request.head.sha }}" \
+            --severity-min medium --comments > comments.json
+
+      - name: Post inline review comments
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python scripts/pr_review_comment.py comments.json

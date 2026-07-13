@@ -200,6 +200,46 @@ def export_sarif(output_dir: str) -> dict:
 
 
 @mcp.tool()
+def review_diff(
+    repo: str,
+    base: str,
+    head: str | None = None,
+    output_dir: str | None = None,
+    include_dependents: bool = True,
+    severity_min: str = "low",
+) -> dict:
+    """PR-native diff review: run the curated detectors over a diff and anchor
+    the findings to changed lines.
+
+    Scans only the ``.sol`` files changed between *base* and *head* (default:
+    the working tree), optionally widened to their reverse-import closure (a
+    change can break its callers). Each finding is tagged ``onChangedLine``
+    (inside an added hunk — the ones a CI bot can post as inline review
+    comments) and ``dependent`` (in a caller, not an edited file), filtered to
+    *severity_min* and above, and redacted. Writes ``<output_dir>/
+    review-diff.json`` and returns the artefact (with a projected
+    ``inlineComments`` list of ``{path, line, body}`` payloads).
+    """
+    from audit_core.review_diff import (
+        inline_comments,
+        write_review,
+    )
+    from audit_core.review_diff import (
+        review_diff as _review,
+    )
+
+    r, out = _resolve(repo, output_dir)
+    review = _review(
+        r, base, head,
+        include_dependents=include_dependents, severity_min=severity_min)
+    path = write_review(out, review)
+    review["inlineComments"] = inline_comments(review)
+    if _terse:
+        return _terse_result(review, artifact=str(path))
+    return review
+
+
+@mcp.tool()
 def load_config(repo: str, config_path: str | None = None) -> dict:
     """Load the ``.audit-core.toml`` project config for *repo*.
 
@@ -1829,6 +1869,8 @@ _SCAN_TOOL_SPECS: tuple[tuple[str, str, str], ...] = (
      'Phase 3.1.50 — Fiat-Shamir transcript-completeness (taxonomy 16.7, the "Frozen Heart" class). For a PLONK / Halo2 / Nova / Bulletproofs verifier, enumerate the values the challenge transcript should absorb (all public inputs + every prover commitment / round message) and flag any not absorbed before its challenge is drawn (fiat-shamir-incomplete-transcript). When the transcript can\'t be statically reconstructed, emit a fiat-shamir-review-checklist (absorbed-vs-expected) for 4.19 / 5.12 expert review rather than a false pass. Groth16 has no Fiat-Shamir transform → no finding. Maps to zk-proof-forgery.'),
     ('selfdestruct_scan', 'audit_core.phases.p3_automated_triage.selfdestruct_scan',
      'Phase 3.1.51 — EIP-6780 SELFDESTRUCT semantics. After Dencun, SELFDESTRUCT only deletes code/storage when it runs in the same transaction as contract creation; otherwise it just forwards the ETH balance. Flags a source-level selfdestruct/suicide reachable outside a constructor and tiers it: selfdestruct-removal-reliance (kill-switch / state-reset that no longer disables the contract or wipes storage), selfdestruct-redeploy-reliance (CREATE2 destroy-then-redeploy-different-code, now broken), and deprecated-selfdestruct (still forwards balance but no longer removes the contract). Constructor-time self-destruction is EIP-6780-safe and not flagged. Source-level companion to the bytecode metamorphic detector.'),
+    ('l2_scan', 'audit_core.phases.p3_automated_triage.l2_scan',
+     'Phase 3.1.52 — L2 / rollup execution semantics that generic bridge/oracle passes miss. Each detector is gated on an L2-specific token so ordinary L1 code is untouched: l2-alias-check-missing (Arbitrum L1→L2 message arrives with msg.sender = L1 address + alias offset; authenticating an l1*/counterpart address against raw msg.sender without applyL1ToL2Alias/AddressAliasHelper is broken or spoofable), l2-xdomain-sender-unvalidated (OP-Stack contract reads xDomainMessageSender() but never requires msg.sender == the L2 CrossDomainMessenger, so the cross-domain sender is spoofable by a direct caller), l2-retryable-unsafe (unsafeCreateRetryableTicket does not check the value covers submission+redemption cost, so a ticket can be silently lost), and l2-block-number-timing (block.number as a duration/deadline is rollup-specific — on Arbitrum it is the L1 block number — flagged only inside an L2-aware file).'),
     ('identifier_scan', 'audit_core.phases.p3_automated_triage.identifier_scan',
      'Phase 3.1.33 — Identifier / name safety (state-variable shadowing, confusable homoglyphs).'),
     ('account_compat_scan', 'audit_core.phases.p3_automated_triage.account_compat_scan',

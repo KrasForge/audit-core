@@ -32,13 +32,14 @@ subagent:
 | `/remediate` | 9 |
 | `/monitor` | 10 |
 
-**Cross-cutting (5):**
+**Cross-cutting (6):**
 
 | Command | What it does |
 |---|---|
 | `/pack-audit <ecosystem> <repo>` | Full audit for a non-EVM target (see [ecosystem-packs.md](ecosystem-packs.md)) |
 | `/doctor` | ✓/✗ table of installed external tools, grouped by phase |
 | `/fork-delta` | Detect the fork base and rank the modified code |
+| `/review-diff <repo> <base> [head]` | PR-native diff review: curated detectors over a diff's changed Solidity (+ reverse-import closure), findings hunk-anchored to changed lines; ships a `pr-review` GitHub Action that posts them as inline PR comments |
 | `/sarif` | Export findings as SARIF 2.1.0 for GitHub code scanning / CI |
 | `/validate` | Check artifact schemas + cross-phase integrity |
 
