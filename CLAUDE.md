@@ -100,8 +100,8 @@ slash commands intentionally name only the load-bearing tools.
   bug-hunting review lanes keep full reasoning — don't downgrade those.) Each
   subagent is **scoped to least-privilege `tools:`** — its phase's audit-core
   tools plus read/search, and nothing else: no external MCP servers, no `Edit`/
-  `Write` unless it authors code, no on-chain/GitHub write, `Task` only on the
-  leads that fan out. That's for safety and focus, **not** tokens — MCP schemas
+  `Write` unless it authors code, no on-chain/GitHub write, the subagent-spawn
+  tool (`Agent`) only on the leads that fan out. That's for safety and focus, **not** tokens — MCP schemas
   load on demand, so unused ones were never in the prompt prefix anyway.
 - **Read the skeleton before the source (save code-reading tokens).** The p1
   **`skeleton`** tool (CLI `skeleton`, or `mcp__audit-core__skeleton`) emits
