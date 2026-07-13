@@ -42,6 +42,7 @@ def _cmd_ton_fingerprint(args: argparse.Namespace) -> None:
 def _cmd_ton_doctor(args: argparse.Namespace) -> None:
     import audit_core.ton.integrations.build  # noqa: F401  (registers ToolSpecs)
     import audit_core.ton.integrations.cargo_audit  # noqa: F401
+    import audit_core.ton.integrations.misti  # noqa: F401
     from audit_core.ton.toolspec import doctor
 
     report = doctor()
@@ -94,6 +95,23 @@ def _cmd_ton_detect(args: argparse.Namespace) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(payload, indent=2))
     print(json.dumps(payload, indent=2))
+
+
+def _cmd_ton_misti(args: argparse.Namespace) -> None:
+    import sys
+
+    from audit_core.ton.integrations.misti import run_misti
+
+    program = args.program.resolve()
+    if not program.is_dir():
+        sys.exit(f"error: {program} is not a directory")
+    result = run_misti(program, skip_tools=args.skip_tools)
+
+    output_dir = args.output_dir or (program / _DEFAULT_OUTPUT_DIR)
+    out_path = (output_dir / TON_DIR / "misti.json").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(result, indent=2))
+    print(json.dumps(result, indent=2))
 
 
 def _cmd_ton_threat_model(args: argparse.Namespace) -> None:
@@ -205,7 +223,7 @@ def _cmd_ton_abi(args: argparse.Namespace) -> None:
 
 def _cmd_ton_run(args: argparse.Namespace) -> None:
     """One-command pipeline: init -> fingerprint -> threat-model -> detect ->
-    build -> cargo-audit -> exploit-gen -> dynamic -> bridge.
+    build -> cargo-audit -> misti -> exploit-gen -> dynamic -> bridge.
 
     Each step is isolated in its own try/except so a failure is logged and the
     pipeline continues. All artefacts land under ``<output_dir>/ton/``. The
@@ -295,6 +313,15 @@ def _cmd_ton_run(args: argparse.Namespace) -> None:
     except Exception as exc:  # noqa: BLE001 — log and continue
         errors.append(f"cargo-audit: {exc}")
         print(f"[ton-run] cargo-audit failed: {exc}", file=sys.stderr)
+
+    try:
+        _step("misti")
+        from audit_core.ton.integrations.misti import run_misti
+
+        _write("misti.json", run_misti(program, skip_tools=skip_tools))
+    except Exception as exc:  # noqa: BLE001 — log and continue
+        errors.append(f"misti: {exc}")
+        print(f"[ton-run] misti failed: {exc}", file=sys.stderr)
 
     try:
         _step("exploit-gen")
@@ -404,6 +431,21 @@ def register(sub: argparse._SubParsersAction) -> None:
     )
     p_det.set_defaults(func=_cmd_ton_detect)
 
+    p_misti = sub.add_parser(
+        "ton-misti",
+        help="Run Misti source-level static analysis (Tact) into misti.json",
+    )
+    p_misti.add_argument("program", type=Path, help="Path to the TON program or workspace")
+    p_misti.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <program>/{_DEFAULT_OUTPUT_DIR})",
+    )
+    p_misti.add_argument(
+        "--skip-tools", action="store_true",
+        help="Do not invoke misti; emit a skipped placeholder",
+    )
+    p_misti.set_defaults(func=_cmd_ton_misti)
+
     p_tm = sub.add_parser(
         "ton-threat-model",
         help="Build the ton p2 threat model over a program into threat-model.json",
@@ -482,8 +524,8 @@ def register(sub: argparse._SubParsersAction) -> None:
         "ton-run",
         help=(
             "One-command pipeline: init -> fingerprint -> threat-model -> "
-            "detect -> build -> cargo-audit -> exploit-gen -> dynamic -> "
-            "bridge, writing all artefacts under ton/"
+            "detect -> build -> cargo-audit -> misti -> exploit-gen -> "
+            "dynamic -> bridge, writing all artefacts under ton/"
         ),
     )
     p_run.add_argument("program", type=Path, help="Path to the TON program or workspace")
