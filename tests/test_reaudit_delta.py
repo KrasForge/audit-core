@@ -130,6 +130,30 @@ class TestDiffFindings:
         cur = [{"id": "H-01", "status": "confirmed", "severity": "high"}]
         assert diff_findings(base, cur)["stillOpen"] == ["H-01"]
 
+    def test_candidate_only_finding_is_counted(self):
+        # A candidate-only finding (candidateId, no id/findingId) must still get
+        # an identity — previously it resolved to "" and was dropped from every
+        # bucket, silently under-counting the re-audit.
+        cur = [{"candidateId": "C-7", "status": "open", "severity": "critical"}]
+        d = diff_findings([], cur)
+        assert d["new"] == ["C-7"]
+        assert d["counts"]["new"] == 1
+
+    def test_candidate_only_matches_across_runs(self):
+        # Same candidate id in both runs joins, rather than looking like a
+        # newly-fixed baseline finding plus an unrelated new one.
+        f = [{"candidateId": "C-7", "status": "open", "severity": "high"}]
+        d = diff_findings(f, f)
+        assert d["stillOpen"] == ["C-7"]
+        assert d["new"] == [] and d["newlyFixed"] == []
+
+    def test_id_precedence_matches_pipeline(self):
+        # findingId wins over id (canonical_finding_id precedence), so the delta
+        # joins on the same identity the rest of the pipeline uses.
+        base = [{"findingId": "F-1", "id": "X", "status": "open"}]
+        cur = [{"findingId": "F-1", "id": "Y", "status": "fixed"}]
+        assert diff_findings(base, cur)["newlyFixed"] == ["F-1"]
+
 
 # ── orchestrator ────────────────────────────────────────────────────────────
 
