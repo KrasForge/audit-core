@@ -98,9 +98,12 @@ only the load-bearing tools.
   reading-heavy phase to its lead rather than pulling every artifact into the main
   thread. Read only the specific `audit://<name>` resource you actually need, not
   a whole phase's output. (Procedural specialists run at `effort: medium`; the
-  bug-hunting review lanes keep full reasoning — don't downgrade those.) Note:
-  restricting a subagent's `tools:` is capability-scoping, **not** a token saving —
-  MCP tool schemas are loaded on demand, so they aren't in the prompt prefix.
+  bug-hunting review lanes keep full reasoning — don't downgrade those.) Each
+  subagent is **scoped to least-privilege `tools:`** — its phase's audit-core
+  tools plus read/search, and nothing else: no external MCP servers, no `Edit`/
+  `Write` unless it authors code, no on-chain/GitHub write, `Task` only on the
+  leads that fan out. That's for safety and focus, **not** tokens — MCP schemas
+  load on demand, so unused ones were never in the prompt prefix anyway.
 - **Read the skeleton before the source (save code-reading tokens).** The p1
   **`skeleton`** tool (CLI `skeleton`, or `mcp__audit-core__skeleton`) emits
   `p1_fingerprinting/skeleton.md` — every contract/module, its declarations, and
