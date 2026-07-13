@@ -48,7 +48,8 @@ Each phase has a **lead** subagent that fans out (in parallel where independent)
 **domain specialists** and synthesizes their results. All 40 are scoped to
 least-privilege `tools:` — an analysis/review agent has no external-server, on-chain, or
 file-write access; only the code-authoring agents get `Edit`/`Write`, and only the leads
-get the fan-out (`Task`) tool.
+get the subagent-spawn (`Agent`) tool to fan out to their specialists (nested subagents
+require Claude Code v2.1.172+).
 
 | Phase | Lead → specialists |
 |---|---|
