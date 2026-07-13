@@ -12,6 +12,9 @@ import hashlib
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import cast
+
+from audit_core.redact import redact_obj
 
 SARIF_VERSION = "2.1.0"
 SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
@@ -106,7 +109,7 @@ def findings_to_sarif(static_analysis: dict | None,
             msg = f.get("title") or f.get("impact") or rule_id
             results.append(_result(rule_id, idx, _level_for(severity), msg, "", 0))
 
-    return {
+    doc = {
         "version": SARIF_VERSION,
         "$schema": SARIF_SCHEMA,
         "runs": [
@@ -122,6 +125,15 @@ def findings_to_sarif(static_analysis: dict | None,
             }
         ],
     }
+    # SARIF is the most outward-facing artefact we emit: CI uploads it straight
+    # to GitHub code scanning (.github/workflows/code-scanning.yml) and the MCP
+    # export tool returns the document to the agent. A finding's description can
+    # quote the offending source, which may itself be sensitive — a hardcoded
+    # private key, a seed phrase, or an RPC URL with an embedded API key. Scrub
+    # every string leaf before the document leaves this module, mirroring the
+    # redaction guard the render layer already applies to the Markdown/HTML
+    # deliverables (see audit_core.render / audit_core.redact).
+    return cast(dict, redact_obj(doc))
 
 
 def _load(path: Path) -> dict | None:
