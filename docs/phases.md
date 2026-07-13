@@ -1,78 +1,483 @@
-# The 11 phases
+# The 11-phase playbook
 
-audit-core runs an 11-phase pipeline (p0–p10). Each phase writes typed JSON artifacts
-under `audit-output/p{N}_{phase}/` that later phases consume. The automated phases (0–3)
-run unattended via `audit-core run`; the later phases prepare structured artifacts for an
-agent/auditor to complete. This is the consolidated playbook the Claude Code commands and
-subagents follow.
+`audit-core` runs an **11-phase smart-contract security pipeline** (p0 → p10). Every
+phase writes typed JSON artifacts under `audit-output/p{N}_{phase}/`; later phases
+consume the earlier ones, so the pipeline is a data chain, not a set of independent
+tools. This is the consolidated playbook the Claude Code slash commands and subagents
+follow — consult it when you need the exhaustive tool set for a phase (the commands
+name only the load-bearing tools).
 
-Tool names below are the MCP tool names (`mcp__audit-core__<name>`); each has a matching
-CLI subcommand. Every tool no-ops with a `skippedReason` when a required binary is absent.
+| Phase | Name | Command | Lead subagent | Headline artifact |
+|---|---|---|---|---|
+| p0 | Scoping | `/scope` | `scope-analyst` | `scope.json`, `provenance.json` |
+| p1 | Fingerprinting | `/fingerprint` | `fingerprint-analyst` | `fingerprint.json`, `skeleton.md` |
+| p2 | Threat modeling | `/threat-model` | `threat-modeler` | `threat-model.json`, `invariants.json` |
+| p3 | Automated triage | `/triage` | `triage-analyst` | `static-analysis.json`, `triage.json` |
+| p4 | Manual review | `/review` | `manual-reviewer` | `findings.json` |
+| p5 | Dynamic analysis | `/dynamic` | `dynamic-analyst` | `test-results.json` |
+| p6 | Exploit development | `/exploit` | `exploit-dev` | `validated-findings.json` |
+| p7 | Severity triage | `/severity` | `severity-analyst` | `triaged-findings.json` |
+| p8 | Reporting | `/report` | `report-writer` | `report.json` (+ `.md`/`.html`) |
+| p9 | Remediation | `/remediate` | `remediation-verifier` | `remediation.json` |
+| p10 | Monitoring | `/monitor` | `monitoring-engineer` | `monitoring.json`, `reaudit-delta.json` |
+
+The framework makes **no LLM API calls** — the agent (you) is the reasoning layer that
+sequences the tools and interprets the artifacts. The surface is large: **190 MCP tools**
+and **192 core CLI subcommands** (345 with the 11 non-EVM packs), including **58
+source-level `*_scan` detectors**. Don't enumerate it — pick by phase.
+
+## Reading conventions
+
+- **MCP vs CLI names.** Tool names below are the MCP names (`mcp__audit-core__<name>`,
+  underscored). Each has a matching CLI subcommand with hyphens: `scan_all` ⇄
+  `audit-core scan-all`, `scope_recon` ⇄ `audit-core scope-recon`.
+- **Phase gating (keep the surface small).** The server tags every tool by phase. Call
+  **`set_phase("pN")`** (`p0`..`p10`, `core`, or `all`) to narrow the visible set to the
+  phase you're in. The `core` group (control + cross-phase utilities) is always on;
+  nothing is ever removed, a hidden tool is one `set_phase` away. `list_tool_groups`
+  shows the groups; you can also start pre-gated with `--phase p3` /
+  `AUDIT_CORE_MCP_PHASES=p3`. **p3 is the one fat phase** — its 58 `*_scan` producers are
+  split into `p3-scan:{core,erc,aa,crypto}` sub-groups you opt into only for a targeted
+  single-scanner re-run; `scan_all` stays visible in plain `p3`.
+- **Terse returns (ON by default here).** `.mcp.json` sets `AUDIT_CORE_MCP_TERSE=1`:
+  every tool writes its artifact to disk **and** returns a compact digest (counts + an
+  `audit://<name>` resource URI) instead of echoing the full JSON. Read the full artifact
+  via that resource only when you need finding-level detail. `set_verbosity("full")`
+  switches to inline JSON for the session; `list_artifacts` enumerates what's on disk.
+- **Graceful degradation is the contract.** Every tool no-ops with a `skippedReason` when
+  its external binary is absent. A skipped tool is normal — surface it and keep going;
+  run `/doctor` (`tools_report`) first to set expectations.
+- **Subagents keep the main thread lean.** Each phase has a **lead** that fans out to
+  **domain specialists** (in parallel where independent) and synthesizes their output in
+  its own isolated context, returning a concise result. The slash commands delegate to
+  the leads; you can also invoke any specialist directly.
+- **Read the skeleton before the source.** p1's `skeleton` emits `skeleton.md` — every
+  contract/module and every function/modifier **signature with the body elided** to
+  `{ /* N lines */ }`, i.e. the whole control surface at ~10–20% of the raw-source
+  tokens. Orient there; open a full body only where it points you.
+
+---
 
 ## p0 — Scoping · `p0_scoping/`
-Establish the engagement's ground truth before any analysis: the effective in/out-of-scope
-surface, the upgrade/trust model, provenance integrity, and where effort should go.
-- **Tools:** `scope_recon`, `provenance_check`, `target_profile`, `effort_estimate`, `deployment_set`, `sbom`, `engagement_terms`, `intake`, `scope_conflicts`, `scope_signoff`.
-- **Artifacts:** `scope.json`, `provenance.json`, `target-profile.json`, `effort-estimate.json`, `deployment-set.json`, `sbom.json`, `engagement-terms.json`, `intake.json`, `scope-conflicts.json`, `scope-signoff.json`.
-- Provenance red flags (unpinned deps, unreproducible build, deployed-bytecode mismatch) cap how much the rest of the audit can trust the source — surface them loudly.
+
+**Purpose.** Establish the engagement's ground truth before any analysis: the effective
+in/out-of-scope surface, the upgrade/trust model, provenance integrity, and where effort
+should concentrate. A provenance red flag caps how far the rest of the audit can trust
+the source.
+
+**Command:** `/scope` (starts `set_phase("p0")`) · **Lead:** `scope-analyst`
+
+| Tool | What it does |
+|---|---|
+| `scope_recon` | Framework, contracts, dependencies, upgrade model → `scope.json` |
+| `provenance_check` | Commit integrity, submodule pinning, build reproducibility, deployed-bytecode match → `provenance.json` |
+| `target_profile` | Protocol type, attacker objectives, in/out-of-scope selection → `target-profile.json` |
+| `effort_estimate` · `sbom` · `deployment_set` | (formal engagement) hour budget, SBOM, deployed address set |
+| `engagement_terms` · `intake` · `scope_conflicts` · `scope_signoff` | Rules of engagement, intake readiness, conflict/sign-off gate |
+
+**Consumes:** the repo itself (build files, deploy scripts, submodules, vendored `lib/`).
+**Produces:** `scope.json`, `provenance.json`, `target-profile.json`, and (optional)
+`effort-estimate.json`, `sbom.json`, `deployment-set.json`, `engagement-terms.json`,
+`intake.json`, `scope-conflicts.json`, `scope-signoff.json`.
+
+**Subagents.** `scope-analyst` → `provenance-analyst` (commit integrity, dependency
+pinning, build reproducibility, supply-chain).
+
+**Gotchas.** Provenance issues (unpinned deps, unreproducible build, bytecode mismatch)
+are findings in their own right — surface them loudly and, in `/audit`, **stop and alert
+the user**. Out-of-scope ≠ irrelevant: note where in-scope code *trusts* an out-of-scope
+component. Flag any in-scope file that is really a modified fork → route it to
+`/fork-delta`.
+
+---
 
 ## p1 — Fingerprinting · `p1_fingerprinting/`
-Build a risk-oriented map of the system: framework, ERCs, actors, value flow, dependencies,
-architecture, and the signature-level source `skeleton`.
-- **Tools:** `environment_setup`, `skeleton`, `surface_scan`, `control_plane_scan`, `value_flow_scan`, `dependency_scan`, `test_scan`, `doc_recon`, `metadata_fingerprint`, `selector_fingerprint`, `abi_fingerprint`, `structural_fingerprint`, `similarity_fingerprint`, `fingerprinting_questions`, `forge_coverage`, `hardhat_coverage`, `source_level_arch_viz`, `storage_layout_viz`, `storage_layout_diff`, `erc_compliance`, `bytecode_arch_viz`, `graph_analysis`, and the composability suite (`return_value_assumptions`, `token_compatibility_matrix`, `read_only_reentrancy`, `permit2_scan`, `integration_packs_scan`, `composability_scan`), plus `fork_delta` and `zk_provenance`.
-- **Artifacts:** `fingerprint.json`, `actors.json`, `value-flow.json`, `attack-surface.json`, `graph-analysis.json`, `visualizations.json`, `erc-compliance.json`, `fork-delta.json`, `skeleton.json` (+ `skeleton.md`), and the composability outputs.
-- **Read the skeleton first** — it lists every contract/module and every function/modifier signature with bodies elided, the whole control surface at ~10–20% of the tokens. Open full source only where it points you.
+
+**Purpose.** Build a risk-oriented map of the system — framework, ERCs, actors, value
+flow, dependencies, architecture, lineage — plus the signature-level source `skeleton`.
+Orient the audit here before anyone reads a contract top-to-bottom.
+
+**Command:** `/fingerprint` (starts `set_phase("p1")`) · **Lead:** `fingerprint-analyst`
+
+| Group | Tools |
+|---|---|
+| Environment / skeleton | `environment_setup`, `skeleton` |
+| Surface & routing | `surface_scan`, `control_plane_scan`, `value_flow_scan`, `dependency_scan`, `test_scan`, `doc_recon` |
+| Fingerprints | `metadata_fingerprint`, `selector_fingerprint`, `abi_fingerprint`, `structural_fingerprint`, `similarity_fingerprint`, `fingerprinting_questions` |
+| Coverage / viz | `forge_coverage`, `hardhat_coverage`, `source_level_arch_viz`, `storage_layout_viz`, `storage_layout_diff`, `bytecode_arch_viz`, `graph_analysis` |
+| Compliance / composability | `erc_compliance`, and the composability suite — `return_value_assumptions`, `token_compatibility_matrix`, `read_only_reentrancy`, `permit2_scan`, `integration_packs_scan`, `composability_scan` |
+| Lineage | `fork_delta`, `zk_provenance` |
+
+**Route detectors by what `surface_scan` finds** — access/privilege → `control_plane_scan`;
+value-moving → `value_flow_scan` / `token_compatibility_matrix` / `read_only_reentrancy` /
+`composability_scan`; upgradeable → `storage_layout_viz` (+ `storage_layout_diff`) /
+`erc_compliance`; structure/lineage → `graph_analysis` / `similarity_fingerprint` /
+`fork_delta`.
+
+**Consumes:** `p0_scoping/*.json`.
+**Produces:** `fingerprint.json`, `actors.json`, `value-flow.json`, `attack-surface.json`,
+`graph-analysis.json`, `visualizations.json`, `erc-compliance.json`, `fork-delta.json`,
+`skeleton.json` (+ `skeleton.md`), and the composability outputs.
+
+**Subagents.** `fingerprint-analyst` fans out (parallel) to `value-flow-analyst`
+(custody, tokens, fees, MEV), `access-model-analyst` (roles, privileges, trusted
+computing base), `dependency-analyst` (external deps + integration hazards),
+`fork-lineage-analyst` (fork base + diff review queue).
+
+**Gotchas.** **Read `skeleton.md` first** — it lists every function/modifier signature
+with bodies elided; open full source only where it points you. Route detectors by
+protocol category, don't run everything blindly. Covers Solidity plus the brace-based
+packs (Rust, Cairo, Move, Sway, Aiken, TON FunC + Tact).
+
+---
 
 ## p2 — Threat modeling · `p2_threat_modeling/`
-Reason from the fingerprint to *how the system breaks*: trust boundaries, invariants,
-attack trees, and risk-prioritised review lanes.
-- **Tools:** `trust_boundaries`, `boundary_analysis`, `environment_audit`, `threat_tooling`, `spec_reconstruction`, `review_planning`, `threat_outputs`, `adversary_hypotheses`, `checklist`, `vm_semantic_diff`, `state_machine_analysis`, `message_lifecycle_analysis`, `config_interaction_analysis`, `oapp_integration_misuse_analysis`, `cross_chain_code_scan`, `assumption_liveness_analysis`, `scenario_harness_generator`.
-- **Artifacts:** `threat-model.json` (the consolidation target for trust boundaries, boundary analysis, environment audit, threat tooling, review planning, and threat outputs), `invariants.json`, `checklist.json`, `adversary-hypotheses.json`, plus the conditional cross-chain / state-machine outputs.
+
+**Purpose.** Reason from the fingerprint to *how the system breaks*: trust boundaries,
+protocol invariants, attack trees, and the risk-prioritised review lanes that drive p4.
+
+**Command:** `/threat-model` (starts `set_phase("p2")`) · **Lead:** `threat-modeler`
+
+| Tool | What it does |
+|---|---|
+| `trust_boundaries` | External call sites, privilege-escalation paths, oracle deps, inline assembly |
+| `boundary_analysis` | Cross-boundary trust paths and where validation is missing |
+| `environment_audit` | Deployment config, compiler/optimizer settings, infra assumptions |
+| `threat_tooling` | Risk clusters, attack hypotheses, attack trees → folds into `threat-model.json` |
+| `spec_reconstruction` | Invariants (stated / inferred / broken / untested) → `invariants.json` |
+| `review_planning` | Review lanes + risk-ordered sequencing (**the plan `/review` executes**) |
+| `checklist` | Protocol-specific historical-findings checklist → `checklist.json` |
+| `adversary_hypotheses` | Ranked adversary hypotheses → `adversary-hypotheses.json` |
+| `threat_outputs` | Consolidate everything into the final `threat-model.json` |
+| **Conditional lanes** | Cross-chain/bridge → `cross_chain_code_scan`, `message_lifecycle_analysis`, `vm_semantic_diff`, `config_interaction_analysis`, `oapp_integration_misuse_analysis`, `assumption_liveness_analysis`. State machines → `state_machine_analysis`. Then `scenario_harness_generator` for test scenarios. |
+
+**Consumes:** `p1_fingerprinting/*.json`.
+**Produces:** `threat-model.json` (the consolidation target for trust boundaries,
+boundary analysis, environment audit, threat tooling, review planning, threat outputs),
+`invariants.json`, `checklist.json`, `adversary-hypotheses.json`, plus the conditional
+cross-chain / state-machine outputs (`config-interactions.json`,
+`oapp-integration-misuse.json`, `assumption-liveness.json`, `scenario-harnesses.json`).
+
+**Subagents.** `threat-modeler` fans out (parallel) to `trust-boundary-mapper` (seams +
+assumptions), `invariant-deriver` (concrete, checkable properties), `attack-tree-builder`
+(objectives → paths → leaf preconditions).
+
+**Gotchas.** Invariants must be concrete and checkable (something a fuzzer or human can
+test), not aspirational prose — flag which are **untested**. Distinguish "trusted by
+design" (admin) from "trust bug" (unintended), and record trusted-admin assumptions so
+p7 can dispute bounty claims later.
+
+---
 
 ## p3 — Automated triage · `p3_automated_triage/`
-Run the static analyzers + **55 source-level `*_scan` detectors**, fold everything into
-`static-analysis.json`, then dedup / cross-reference / FP-classify into a prioritised queue.
-- **Tools:** `standard_static_analyzers`, `scan_all` (runs the curated zero-FP vulnerability passes; the hygiene passes `code-hygiene-scan`/`process-defect-scan` and `vyper-scan` stay standalone), `reentrancy` (pass), `known_exploit_matching`, `coverage_analysis`, `triage_workflow`, plus the 55 individual `*_scan` producers (see [detectors.md](detectors.md)).
-- **Artifacts:** `static-analysis.json`, `triage.json` (+ `triage-summary.md`), `coverage-analysis.json`, `known-exploit-matches.json`.
-- Under MCP phase gating, `set_phase("p3")` keeps the orchestration tools + `scan_all` visible; the individual scanners live in `p3-scan:{core,erc,aa,crypto}` sub-groups you opt into for a targeted re-run.
+
+**Purpose.** Run the wrapped static analyzers + the **58 source-level `*_scan`
+detectors**, fold everything into `static-analysis.json`, then dedup / cross-reference /
+FP-classify into a risk-ordered manual-review queue.
+
+**Command:** `/triage` (starts `set_phase("p3")`) · **Lead:** `triage-analyst`
+
+| Tool | What it does |
+|---|---|
+| `standard_static_analyzers` | Wrapped Slither / Aderyn / Mythril / semgrep / … → folds into `static-analysis.json` |
+| `scan_all` | Runs every curated zero-false-positive `*_scan` producer in one shot |
+| `reentrancy` | Dedicated reentrancy pass (classic / read-only / cross-function) |
+| `known_exploit_matching` | Match loci against a known-exploit corpus → `known-exploit-matches.json` |
+| `coverage_analysis` | Test-coverage gaps over the in-scope surface → `coverage-analysis.json` |
+| `triage_workflow` | Dedup, cluster, FP-classify → `triage.json` (+ `triage-summary.md`) |
+| Individual scanners | `oracle_scan`, `access_scan`, `arithmetic_scan`, `proxy_scan`, `mev_scan`, `bridge_scan`, `governance_scan`, … — opt in via `set_phase("p3-scan:<domain>")` for a targeted re-run |
+| Standalone (not in `scan_all`) | `code_hygiene_scan`, `process_defect_scan`, `vyper_scan` — opt-in passes kept out of the curated aggregate so it stays zero-FP |
+
+**Consumes:** `p1_fingerprinting/*.json`, `p2_threat_modeling/*.json`.
+**Produces:** `static-analysis.json`, `triage.json` (+ `triage-summary.md`),
+`coverage-analysis.json`, `known-exploit-matches.json`.
+
+**Subagents.** `triage-analyst` (dedup, TP/FP split, read the cited `file:line`) →
+`threat-xref-prioritizer` (cross-reference survivors against the threat model → the
+risk-ordered review queue).
+
+**Gotchas.** Under gating, `set_phase("p3")` keeps the orchestration tools + `scan_all`;
+the individual scanners live in `p3-scan:{core,erc,aa,crypto}` sub-groups — opt into one
+only for a targeted single-scanner re-run. Justify each classification against the actual
+code; don't trust the detector label alone. Filter category-benign noise (e.g. a
+"reentrancy" flag on a function already under a lock).
+
+---
 
 ## p4 — Manual review · `p4_manual_review/`
-The core auditing work: read the prioritised loci, verify each invariant by hand, hunt
-business-logic and composition bugs, and record findings.
-- **Tools:** `review_prep`, `review_workspace`, `async_composition`, `lifecycle_review`, `business_logic_review`, and the finding recorders `add_finding` / `add_suspicious_site` / `promote_to_exploit_candidate` / `add_untested_invariant` (+ the `prepare_/apply_finding_proposals` bridge).
-- **Artifacts:** `review-prep.json`, `review-workspace.json`, `findings.json`, `suspicious-sites.json`, `exploit-candidates.json`, `untested-invariants.json`, and the lane outputs.
-- The review plan comes from p2's `review_planning`.
+
+**Purpose.** The core auditing work: read the prioritised loci, verify each invariant by
+hand, hunt business-logic and composition bugs, and record findings with evidence.
+
+**Command:** `/review` (starts `set_phase("p4")`) · **Lead:** `manual-reviewer`
+
+| Tool | What it does |
+|---|---|
+| `review_prep` | Transfer sites, auth surface, dependency CVEs, upgrade-safety & gas checks → `review-prep.json` |
+| `review_workspace` | Accounting equations, cross-contract accounting, MEV surface, fuzz scaffolds → `review-workspace.json` |
+| `business_logic_review` · `lifecycle_review` · `async_composition` | Per-lane checklists, invariants to verify, and the specific loci to inspect |
+| `add_finding` · `add_suspicious_site` · `promote_to_exploit_candidate` · `add_untested_invariant` | The finding recorders — nothing lives only in your head |
+| `prepare_finding_proposals` / `apply_finding_proposals` | The propose→apply bridge for finding write-ups |
+
+**Consumes:** the review lanes from `p2_threat_modeling/threat-model.json` (built by
+`review_planning`), the triaged queue from `p3_automated_triage/triage.json`,
+`p1_fingerprinting/skeleton.md`, and the actual source at the cited loci.
+**Produces:** `review-prep.json`, `review-workspace.json`, `findings.json`,
+`suspicious-sites.json`, `exploit-candidates.json`, `untested-invariants.json`.
+
+**Subagents (review lanes).** `manual-reviewer` fans out **in parallel** to eight lane
+specialists, then dedups and consolidates: `access-control-reviewer`,
+`accounting-reviewer`, `oracle-pricing-reviewer`, `reentrancy-composition-reviewer`,
+`upgradeability-reviewer`, `cross-chain-reviewer`, `mev-ordering-reviewer`,
+`business-logic-reviewer`.
+
+**Gotchas.** A finding needs a **concrete failure story** (inputs/state → wrong outcome),
+not a vibe — if you can't construct one, record a *suspicious-site* to revisit, not a
+confirmed finding. Orient on the skeleton; open full bodies only where a lane sends you;
+always cite `file:line`. Prefer depth on high-value lanes over shallow coverage of
+everything — and say what you did **not** get to.
+
+---
 
 ## p5 — Dynamic analysis · `p5_dynamic_analysis/`
-Turn the discovered invariants into runnable harnesses, drive the fuzzers/provers, and
-triage counterexamples.
-- **Tools:** `test_prep`, `test_workspace`, `test_results`, `gen_invariants` (emits a runnable Foundry invariant suite), `halmos_check`, `certora_prep`, `scribble_arm`, `smtcheck`, `formal_verify`, `mutation_test`, `gas_dos_test`, `incentive_sim`, `fork_test`.
-- **Artifacts:** `test-prep.json`, `test-workspace.json`, `test-results.json`, plus formal/mutation/gas/fork/incentive outputs.
+
+**Purpose.** Make the invariants *executable* — author harnesses that compile and run,
+drive the fuzzers/provers, and triage counterexamples into confirmed findings.
+
+**Command:** `/dynamic` (starts `set_phase("p5")`) · **Lead:** `dynamic-analyst`
+
+| Group | Tools |
+|---|---|
+| Prep / workspace | `test_prep`, `test_workspace`, `test_results` |
+| Invariant suite | `gen_invariants` (emits a **runnable** Foundry invariant suite under `<repo>/test/audit-core/`, seeded from the protocol's real actors/functions/invariants) |
+| Symbolic / formal | `halmos_check`, `smtcheck`, `certora_prep`, `scribble_arm`, `formal_verify` |
+| Robustness | `mutation_test`, `gas_dos_test`, `fork_test`, `incentive_sim` |
+| Fuzzing | echidna / medusa via `test_workspace` |
+
+**Consumes:** invariants/untested properties from `p2_threat_modeling/invariants.json` and
+`p4_manual_review/`, actors/value-flow from `p1_fingerprinting/`.
+**Produces:** `test-prep.json`, `test-workspace.json`, `test-results.json`, plus
+formal/mutation/gas/fork/incentive outputs (`formal-verification.json`,
+`mutation-verdicts.json`, `gas-curves.json`, `fork-results.json`, `coverage.json`).
+
+**Subagents.** `dynamic-analyst` runs the harness engineer first, then fans out the
+drivers in parallel: `invariant-harness-engineer` (the compiling suite), `fuzzing-engineer`
+(Echidna/Medusa/Foundry campaigns), `formal-verifier` (Halmos/SMTChecker/Certora/Scribble),
+`mutation-coverage-analyst` (surviving mutants, coverage gaps, gas-DoS, fork tests).
+
+**Gotchas.** A harness that doesn't compile or trivially passes is **worthless** — verify
+`forge build` succeeds and that a deliberately-seeded violation IS caught before trusting
+a green run. Distinguish a real invariant break from a bad assertion or unrealistic setup.
+Report coverage honestly: which invariants got exercised, which tools were absent.
+
+---
 
 ## p6 — Exploit development · `p6_exploit_development/`
-Turn confirmed/dynamic findings into compiling, running PoCs and judge economic viability.
-- **Tools:** `exploit_prep` (Foundry PoC scaffolds), `exploit_validation`, `exploit_chains`, `validated_findings`, `economic_modeling`, `economic_attack_paths`, `profitability_ledger` (+ the `prepare_/apply_author_fields` bridge).
-- **Artifacts:** `exploit-prep.json`, `exploit-validation.json`, `exploit-chains.json`, `validated-findings.json`, `economic-modeling.json`, `profitability-ledger.json`, `economic-attack-paths.json`.
+
+**Purpose.** Turn confirmed/dynamically-confirmed findings into compiling, running PoCs
+and judge economic viability — separate "theoretically possible" from "actually worth
+doing."
+
+**Command:** `/exploit` (starts `set_phase("p6")`) · **Lead:** `exploit-dev`
+
+| Tool | What it does |
+|---|---|
+| `exploit_prep` | Foundry-style PoC scaffolds with `// TODO` fill-ins (setup, attack call, assertion) + economics templates → `exploit-prep.json` |
+| `exploit_chains` | Compose multi-step chains where findings combine into a larger impact → `exploit-chains.json` |
+| `exploit_validation` | Red-team checklists, compilation, incentive screens against each PoC → `exploit-validation.json` |
+| `economic_modeling` · `economic_attack_paths` · `profitability_ledger` | Attacker capital, flash-loan availability, gas/MEV cost, net profit; liquidation cascades; governance-attack cost |
+| `validated_findings` | Promote the candidates that survive validation → `validated-findings.json` |
+| `prepare_author_fields` / `apply_author_fields` | The propose→apply bridge for author-supplied fields |
+
+**Consumes:** candidate findings from `p4_manual_review/` and the dynamically-confirmed
+ones from `p5_dynamic_analysis/test-results.json`; the value-flow/custody map from p1.
+**Produces:** `exploit-prep.json`, `exploit-validation.json`, `exploit-chains.json`,
+`validated-findings.json`, `economic-modeling.json`, `economic-attack-paths.json`,
+`profitability-ledger.json`.
+
+**Subagents.** `exploit-dev` → `poc-author` (complete the scaffolds into running PoCs),
+`exploit-chain-composer` (combine findings into chains), `economic-viability-modeler`
+(is each attack net-profitable?).
+
+**Gotchas.** A finding is **not validated** until its PoC compiles and the exploit
+assertion actually holds — a scaffold you couldn't complete is "unproven," not
+"confirmed." Be adversarial toward your **own** PoC (does an overlooked guard block it?
+does the assertion pass for the wrong reason?). Distinguish **possible** from
+**profitable** — an explicit "not net-profitable" verdict is a real result; an *absent*
+economics block is not evidence either way. Never claim on-chain execution.
+
+---
 
 ## p7 — Severity triage · `p7_severity_triage/`
-Calibrate each confirmed finding to a defensible, consistent severity. See [severity-model.md](severity-model.md).
-- **Tools:** `severity_prep`, `severity_calibration`, `severity_triage` (+ the `prepare_/apply_severity_decisions` bridge).
-- **Artifacts:** `severity-prep.json`, `severity-calibration.json`, `triaged-findings.json`.
+
+**Purpose.** Calibrate each confirmed finding to a defensible, consistent severity —
+impact × likelihood, using the earlier phases' economic/PoC evidence. See
+[severity-model.md](severity-model.md).
+
+**Command:** `/severity` (starts `set_phase("p7")`) · **Lead:** `severity-analyst`
+
+| Tool | What it does |
+|---|---|
+| `severity_prep` | Impact categorisation, confidence scoring, platform-rubric prefill, duplicate-likelihood → `severity-prep.json` |
+| `severity_calibration` | Impact × likelihood, chain-severity, condition annotation, design-vs-implementation flag, payout bands → `severity-calibration.json` |
+| `severity_triage` | Merge the calibrated severities → `triaged-findings.json` |
+| `prepare_severity_decisions` / `apply_severity_decisions` | The propose→apply bridge for severity decisions |
+
+**Consumes:** validated findings + economics from `p4_manual_review/` and
+`p6_exploit_development/`; the pipeline's calibrated-confidence model
+(`audit_core.confidence`).
+**Produces:** `severity-prep.json`, `severity-calibration.json`, `triaged-findings.json`.
+
+**Subagents.** `severity-analyst` → `dedup-dispute-analyst` (deduplicate, score
+duplicate-likelihood, prepare dispute material for trusted-admin / out-of-scope claims).
+
+**Gotchas.** Be consistent — same impact + likelihood ⇒ same severity; state the rubric.
+A finding with **no reproducing PoC** and only a lone detector hit is not High. An
+explicit "not profitable" verdict genuinely lowers severity; an *absent* economics block
+does not. Prefer the pipeline's confidence score as a prior; override only with a written
+reason.
+
+---
 
 ## p8 — Reporting · `p8_reporting/`
-Assemble the client-ready report. See [reporting.md](reporting.md).
-- **Tools:** `report_prep`, `report_validation`, `report_write` (`--html`/`--view`/`--theme` for a themed HTML report), `coverage_dashboard`, `disclosure` (+ the `prepare_/apply_report_writeups` bridge).
-- **Artifacts:** `report-prep.json`, `report-validation.json`, `report.json` (+ rendered `report.md`/`report.html`), `coverage.json`, `disclosure.json`. Outward-facing output is scrubbed by the redaction guard.
+
+**Purpose.** Assemble the client-ready report from confirmed, severity-calibrated
+findings — present, don't invent. See [reporting.md](reporting.md).
+
+**Command:** `/report` (starts `set_phase("p8")`) · **Lead:** `report-writer`
+
+| Tool | What it does |
+|---|---|
+| `report_prep` | Marshal findings + scope into the report skeleton → `report-prep.json` |
+| `report_validation` | Check every finding has the required fields/evidence → `report-validation.json` |
+| `report_write` | Render `report.json` + Markdown; `--html`/`--view`/`--theme` render themed `report.html` / `report.exec.html` / `report.submission.html` |
+| `coverage_dashboard` | Coverage summary (tools run, phases skipped) → `coverage.json` |
+| `disclosure` | Responsible-disclosure / embargo plan → `disclosure.json` |
+| `prepare_report_writeups` / `apply_report_writeups` | The propose→apply bridge for per-finding write-ups |
+
+**Consumes:** confirmed + severity-calibrated findings from `p4_manual_review/`,
+`p6_exploit_development/`, `p7_severity_triage/`; scope/target profile from `p0_scoping/`.
+**Produces:** `report-prep.json`, `report-validation.json`, `report.json` (+ rendered
+`report.md` / `report.html`), `coverage.json`, `disclosure.json`.
+
+**Subagents.** `report-writer` → `disclosure-redaction-reviewer` (scrub secrets, plan
+disclosure/embargo before anything leaves the machine).
+
+**Gotchas.** Every claim traces to an artifact or cited code — if a finding lacks a PoC,
+say so plainly. Write remediations as specific, actionable changes, not "consider
+reviewing." **Redaction:** reports can carry private RPC URLs, API keys, or seed
+mnemonics pulled from artifacts — the renderer applies the redaction guard
+(`audit_core.redact`) on both the Markdown and HTML paths, but never paste secrets into
+chat.
+
+---
 
 ## p9 — Remediation · `p9_remediation/`
-Verify that fixes on a fix-branch resolve each finding's root cause, introduce no
-regressions, and are upgrade-safe.
-- **Tools:** `remediation_check` (diffs the fix-branch vs the audited baseline), `remediation_review`, `remediation_finalize` (+ the `prepare_/apply_rootcause_verdicts` bridge).
-- **Artifacts:** `remediation.json`, `remediation-review.json`.
+
+**Purpose.** Verify that fixes on a fix-branch resolve each finding's **root cause** (not
+just the symptom), introduce no regressions, and are upgrade-safe — treat the fix diff as
+fresh, unaudited code.
+
+**Command:** `/remediate` (starts `set_phase("p9")`) · **Lead:** `remediation-verifier`
+
+| Tool | What it does |
+|---|---|
+| `remediation_check` | Diff the fix-branch vs the audited baseline (pass `fix_branch` / `base_branch`), verify each root cause is fixed, check upgrade safety, detect regressions |
+| `remediation_review` | Per-finding review of whether the fix is adequate and complete → `remediation-review.json` |
+| `remediation_finalize` | Per-finding sign-off → terminal `remediation.json` |
+| `prepare_rootcause_verdicts` / `apply_rootcause_verdicts` | The propose→apply bridge for root-cause verdicts |
+
+**Consumes:** the audited findings from `p7_severity_triage/triaged-findings.json` and
+`p8_reporting/report.json`; the fix-branch vs the audited baseline.
+**Produces:** `remediation.json`, `remediation-review.json` (+ `rootcause-verdicts.json`).
+
+**Subagents.** `remediation-verifier` → `regression-upgrade-safety-reviewer` (read the fix
+diff adversarially for new bugs and storage-layout / upgrade-safety breaks).
+
+**Gotchas.** "The PoC no longer works" is **necessary, not sufficient** — verify the root
+cause or mark the fix incomplete. A fix can introduce a worse bug than it closed (new
+external call, altered access, storage-layout shift on an upgradeable contract). Be
+explicit per finding: **fixed / incomplete-fix / regressed / not-addressed**, with the
+diff evidence.
+
+---
 
 ## p10 — Monitoring · `p10_monitoring/`
-Stand up post-deployment monitoring, the incident-response runbook, and continuous
-re-audit triggers.
-- **Tools:** `monitoring_setup`, `monitor_scaffold` (emits runnable Forta/Defender/Tenderly/CI scaffolds + the IR runbook), `monitor_finalize`, `reaudit_delta`.
-- **Artifacts:** `monitoring.json`, `reaudit-delta.json`, plus a `scaffolds/` directory.
-- Phase 10 is a loop: every upgrade and incident re-enters it; a value-flow or upgrade-model change re-enters Phase 0.
+
+**Purpose.** Turn the audit's knowledge into live defenses for a **deployed** target:
+post-deployment monitors, the incident-response runbook, and continuous re-audit triggers.
+
+**Command:** `/monitor` (starts `set_phase("p10")`) · **Lead:** `monitoring-engineer`
+
+| Tool | What it does |
+|---|---|
+| `monitoring_setup` | Derive the operated monitor set (coverage, named owners, on-call, thresholds) from `remediation.json` → `monitoring.json` |
+| `monitor_scaffold` | Emit runnable Forta / OZ Defender / Tenderly / CI scaffolds + the IR runbook under `scaffolds/` |
+| `reaudit_delta` | Wire diff-detection against the audited baseline; classify each change → no-op / targeted diff-audit / full re-scope → `reaudit-delta.json` |
+| `monitor_finalize` | IR-readiness sign-off + bug-bounty triage/SLA → finalizes `monitoring.json` |
+
+**Consumes:** `p9_remediation/remediation.json` (deployed baseline + coverage source),
+`p2_threat_modeling/` (boundaries, invariants), `p1_fingerprinting/` (value-flow), and the
+deployed addresses/chains (ask the user for these).
+**Produces:** `monitoring.json`, `reaudit-delta.json`, plus a `scaffolds/` directory.
+
+**Subagents.** `monitoring-engineer` fans out to `ir-runbook-engineer` (pause drill,
+escalation tree, war-room, on-chain response playbook) and `reaudit-trigger-analyst`
+(diff-detection + change→re-scope classification).
+
+**Gotchas.** A monitor with **no owner is not a monitor** — assign one before calling it
+active. Turn the p2 invariants into live on-chain assertions; don't invent generic alerts.
+Watch the governance/timelock **queue**, not just executed upgrades. **Phase 10 is a loop,
+not a terminus** — every upgrade and incident re-enters it; a value-flow or upgrade-model
+change re-enters Phase 0.
+
+---
+
+## Cross-cutting commands
+
+These aren't tied to a single phase.
+
+| Command | Tool | What it does |
+|---|---|---|
+| `/doctor` | `tools_report` | ✓/✗ table of the ~40 optional external tools (Slither, Aderyn, Mythril, Foundry, Echidna, Medusa, Halmos, Heimdall, sol2uml, semgrep, …), grouped by phase. **Run first** — it tells you how much of each phase will execute vs. degrade. |
+| `/fork-delta` | `fork_delta` | "The bug lives in the diff." Detect the canonical upstream (Uniswap/Compound/Aave/Solmate/OZ/…), diff comment/whitespace-insensitively, classify each changed hunk, rank by risk → `p1_fingerprinting/fork-delta.json` with a `reviewOrder` queue (`file:startLine-endLine`, highest-risk first). |
+| `/review-diff <repo> <base> [head]` | `review_diff` | PR-native diff review: scan only the `.sol` files the diff touched, widened to their **reverse-import closure**, with the curated `scan_all` set. Tags each finding `onChangedLine` (a CI bot can post it inline) or `dependent` (in a caller pulled in by the closure). Filtered to `severity_min`, redacted → `audit-output/review-diff.json`. Ships as a GitHub Action (`.github/workflows/pr-review.yml` + `scripts/pr_review_comment.py`). |
+| `/sarif` | `export_sarif` | Map `triaged-findings.json` / `static-analysis.json` → SARIF 2.1.0 (`ruleId` = detector/DASP category, `level` = severity, `locations` = file+region) → `audit-output/findings.sarif`. Run **after** `/triage` or `/severity`. |
+| `/validate` | `validate` | Check every phase artifact against its schema + verify cross-phase integrity (later phases reference earlier IDs consistently). Run **between phase groups** so a malformed artifact can't poison downstream phases. |
+| `/pack-audit <ecosystem> <repo>` | pack CLI + `pack_bridge` | Full audit for a **non-EVM** target. |
+
+### `/pack-audit` — non-EVM ecosystems
+
+There are **11 non-EVM packs**: `solana`, `cairo`, `move`, `cosmwasm`, `ink`, `soroban`,
+`stylus`, `sway`, `ton`, `cardano`, plus `rust_wasm`. The pack steps are **CLI
+subcommands** (`<pack>-<verb>`, run via Bash — `audit-core <pack>-<verb> <repo>`, or
+`PYTHONPATH=src python3 -m audit_core.cli <pack>-<verb> <repo>`), not MCP tools; the
+bridge and everything downstream are MCP:
+
+1. `<pack>-doctor` — which pack tools are installed.
+2. `<pack>-fingerprint` — parse the pack's interface/IDL/modules, program identifiers, entry points.
+3. `<pack>-threat-model` — the pack's vuln taxonomy + threat model.
+4. `<pack>-detect` — run the pack's detectors → `audit-output/<pack>/findings.json`.
+5. `<pack>-exploit-gen` (+ `<pack>-dynamic` / `<pack>-prove` / `<pack>-fuzz-gen` where supported) — PoC scaffolds.
+6. **`pack_bridge(pack="<pack>", repo=…)`** (MCP) — normalise `<pack>/findings.json` into `p6_exploit_development/validated-findings.json`.
+7. Continue on the shared pipeline: `/severity` (p7) → `/report` (p8); `/remediate` and `/monitor` also apply.
+
+---
+
+## Orchestration — `/audit`
+
+`/audit <repo>` runs the whole adaptive pipeline (phases 0–9) end-to-end, delegating each
+phase to its lead subagent and making adaptive decisions between phases based on what each
+reveals. The loop is: **`set_phase("pN")` → run the phase's tools → read the resulting
+`audit-output/p{N}_*/` artifact → summarise → route the next phase** by protocol category,
+upgrade model, ERCs detected, and risk-cluster distribution.
+
+- If **p0 provenance shows integrity issues, stop and alert the user** before continuing.
+- Note every tool that degraded due to a missing binary; never stop on a skip.
+- The fully-automated phases (0–3) can also run unattended via the CLI `audit-core run`
+  (`run_pipeline`).
+
+**Final output** to the user: a one-paragraph executive summary, finding counts by
+calibrated severity, the highest-severity confirmed findings with their PoC status, and
+the paths to the generated artifacts under `audit-output/` — flagging any phase that
+degraded due to a missing tool.
