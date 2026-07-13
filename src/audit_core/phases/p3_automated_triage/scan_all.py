@@ -32,6 +32,7 @@ _PASSES: tuple[tuple[str, str, str], ...] = (
     ("slippage-scan", "slippage_scan", "scan_findings"),
     ("lowlevel-scan", "lowlevel_scan", "scan_findings"),
     ("randomness-scan", "randomness_scan", "scan_findings"),
+    ("vrf-scan", "vrf_scan", "scan_findings"),
     ("vault-scan", "vault_scan", "scan_findings"),
     ("governance-scan", "governance_scan", "scan_findings"),
     ("bridge-scan", "bridge_scan", "scan_findings"),

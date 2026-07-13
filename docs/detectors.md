@@ -37,7 +37,7 @@ fixtures. Grouped by family:
 | ETH value & balance | `ethvalue_scan`, `balance_scan` |
 | Storage & memory | `storage_scan` |
 | Compiler & pragma | `pragma_scan`, `vyper_scan` |
-| Randomness | `randomness_scan` |
+| Randomness | `randomness_scan` (block-derived entropy / `block.number` as clock), `vrf_scan` (Chainlink VRF integration misuse: unauthenticated `fulfillRandomWords` callback not gated to the coordinator / not inheriting `VRFConsumerBaseV2`; `requestId` not bound to a tracked request) |
 | Source integrity | `unicode_scan` (bidi / Trojan-source, invisible chars), `identifier_scan` (shadowing, homoglyphs) |
 | Input & code hygiene | `validation_scan`, `code_hygiene_scan`, `process_defect_scan` |
 

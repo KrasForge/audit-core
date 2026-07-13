@@ -5389,6 +5389,8 @@ _SCAN_SPECS: tuple[tuple[str, tuple[str, ...], str, str, str], ...] = (
      'audit_core.phases.p3_automated_triage.validation_scan', 'validation-scan'),
     ('vault-scan', (), 'Phase 3.1.15 — ERC4626 vault safety (inflation, rounding) → static-analysis.json',
      'audit_core.phases.p3_automated_triage.vault_scan', 'vault-scan'),
+    ('vrf-scan', (), 'Phase 3.1.14a — Chainlink VRF integration misuse: a hand-rolled fulfillRandomWords / rawFulfillRandomWords callback that is externally callable, does not inherit VRFConsumerBaseV2/V2Plus, and never checks msg.sender against the coordinator (forgeable randomness), or one that drops its requestId (fulfillment not bound to a tracked request) → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.vrf_scan', 'vrf-scan'),
     ('vyper-scan', (), 'Phase 3.1.47 — Vyper compiler version-advisory (@nonreentrant miscompilation) → static-analysis.json',
      'audit_core.phases.p3_automated_triage.vyper_scan', 'vyper-scan'),
     ('xerc20-scan', (), 'Phase 3.1.44 — ERC-7281 (xERC20) / ERC-7802 crosschain-token safety → static-analysis.json',
