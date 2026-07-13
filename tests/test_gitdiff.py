@@ -83,3 +83,47 @@ class TestApplyDiffScope:
         apply_diff_scope(scope, repo, base)
         assert scope.inScope == []
         assert scope.diffScope["narrowedTo"] == 0
+
+
+class TestApplyDiffScopeDependents:
+    """`include_dependents` widens the changed set to its in-scope callers."""
+
+    def _make_caller_repo(self, tmp_path):
+        # src/A.sol (in scope) imports src/lib/B.sol (out of scope). Only B
+        # changes between base and head.
+        repo = tmp_path
+        _git(repo, "init", "-q")
+        (repo / "src" / "lib").mkdir(parents=True)
+        (repo / "src" / "A.sol").write_text(
+            'import "./lib/B.sol";\ncontract A is B {}'
+        )
+        (repo / "src" / "lib" / "B.sol").write_text("contract B { uint x; }")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-qm", "base")
+        base = _rev(repo)
+        (repo / "src" / "lib" / "B.sol").write_text(
+            "contract B { uint x; uint y; }"
+        )
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-qm", "head")
+        return repo, base
+
+    def test_keeps_in_scope_caller_of_out_of_scope_change(self, tmp_path):
+        # Regression for #1718: the import graph must span the whole repo. When
+        # a changed file (B) is out of scope, an in-scope caller (A) can only be
+        # linked to it through a complete graph; a graph built from the in-scope
+        # files alone drops the A->B edge and scopes the re-audit to nothing.
+        repo, base = self._make_caller_repo(tmp_path)
+        scope = ScopeArtefact(inScope=["src/A.sol"])  # B is out of scope
+        apply_diff_scope(scope, repo, base, include_dependents=True)
+        assert scope.inScope == ["src/A.sol"]
+        assert "src/A.sol" in scope.diffScope["dependents"]
+        assert scope.diffScope["changedFiles"] == ["src/lib/B.sol"]
+
+    def test_without_dependents_drops_the_caller(self, tmp_path):
+        # The default (literal-diff) behaviour is unchanged: A is not re-audited
+        # because A itself did not move.
+        repo, base = self._make_caller_repo(tmp_path)
+        scope = ScopeArtefact(inScope=["src/A.sol"])
+        apply_diff_scope(scope, repo, base)  # include_dependents=False
+        assert scope.inScope == []

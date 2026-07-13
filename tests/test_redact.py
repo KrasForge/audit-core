@@ -114,6 +114,32 @@ class TestMasksSecrets:
         assert "rpc.ankr.com/eth/" in out  # host + chain kept
         assert MASK in out
 
+    def test_apikey_in_rpc_url_tenderly_gateway(self):
+        # Tenderly Web3 Gateway carries the access key as the path segment after
+        # <network>.gateway.tenderly.co/ — no /vN/ segment, so it needs the
+        # provider-host allowlist to be masked.
+        url = "https://mainnet.gateway.tenderly.co/a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6"
+        out = redact(f"rpc = {url}")
+        assert "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6" not in out
+        assert "gateway.tenderly.co" in out  # host kept
+        assert MASK in out
+
+    def test_app_key_env_assignment(self):
+        # *_APP_KEY (e.g. GOPLUS_APP_KEY) must mask; the 16-hex value is too
+        # short for the bare-private-key rule, so only the key=value rule covers
+        # it. Its APP_SECRET sibling is already covered by the `secret` term.
+        out = redact("GOPLUS_APP_KEY=abcdef1234567890")
+        assert "abcdef1234567890" not in out
+        assert MASK in out
+        out2 = redact("GOPLUS_APP_SECRET=supersecretvalue")
+        assert "supersecretvalue" not in out2
+        assert MASK in out2
+
+    def test_app_key_json_form(self):
+        out = redact('{"app_key": "s3cr3tappvalue123"}')
+        assert "s3cr3tappvalue123" not in out
+        assert MASK in out
+
 
 # ---------------------------------------------------------------------------
 # Things that MUST NOT be masked (guard against over-redaction)
