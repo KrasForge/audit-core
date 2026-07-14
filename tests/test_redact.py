@@ -227,6 +227,89 @@ class TestMasksSecrets:
         assert "s3cr3tappvalue123" not in out
         assert MASK in out
 
+    # -- regression tests: confirmed leaks the guard previously missed --------
+
+    def test_mnemonic_capitalized_is_masked(self):
+        # A capitalised first word (sentence start / labeled value) must not let a
+        # seed phrase slip past the (previously lowercase-only) word gate.
+        phrase = (
+            "Legal winner thank year wave sausage worth useful "
+            "legal winner thank yellow"
+        )
+        out = redact(f"recovery: {phrase}")
+        assert "sausage" not in out
+        assert MASK in out
+        assert contains_secret(phrase)  # fail-closed gate must agree
+
+    def test_mnemonic_comma_separated_is_masked(self):
+        phrase = (
+            "legal, winner, thank, year, wave, sausage, worth, useful, "
+            "legal, winner, thank, yellow"
+        )
+        out = redact(phrase)
+        assert "sausage" not in out
+        assert MASK in out
+        assert contains_secret(phrase)
+
+    def test_mnemonic_labeled_value_masks_whole_phrase(self):
+        # A labeled `mnemonic="..."` value spans spaces; the whole phrase must be
+        # masked, not truncated to its first word by the generic key=value rule.
+        blob = (
+            'mnemonic="Legal winner thank year wave sausage worth useful '
+            'legal winner thank yellow"'
+        )
+        out = redact(blob)
+        assert "winner" not in out and "yellow" not in out
+        assert out == 'mnemonic="[REDACTED]"'
+        assert contains_secret(blob)
+
+    def test_seed_phrase_unquoted_label_masked(self):
+        blob = (
+            "seed phrase: legal winner thank year wave sausage worth useful "
+            "legal winner thank yellow"
+        )
+        out = redact(blob)
+        assert "sausage" not in out
+        assert MASK in out
+
+    def test_rpc_key_multi_segment_blockpi(self):
+        # BlockPI is allow-listed yet serves the key two segments deep
+        # (/v1/rpc/<key>); the single-segment host rule leaked it.
+        url = "https://ethereum.blockpi.network/v1/rpc/a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6"
+        out = redact(f"rpc = {url}")
+        assert "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6" not in out
+        assert "blockpi.network/v1/rpc/" in out  # host/path kept
+        assert MASK in out
+
+    def test_rpc_key_pokt_lb_segment(self):
+        url = "https://eth-mainnet.gateway.pokt.network/v1/lb/deadbeefdeadbeefdeadbeef"
+        out = redact(url)
+        assert "deadbeefdeadbeefdeadbeef" not in out
+        assert "pokt.network" in out
+        assert MASK in out
+
+    def test_rpc_key_drpc_dkey_query(self):
+        url = (
+            "https://lb.drpc.org/ogrpc?network=ethereum&"
+            "dkey=abcdef123456abcdef123456abcdef12"
+        )
+        out = redact(url)
+        assert "abcdef123456abcdef123456abcdef12" not in out
+        assert MASK in out
+
+    def test_aws_secret_access_key_env(self):
+        # SECRET_ACCESS_KEY puts the separator several words past `secret`; the
+        # old `secret[_-]?key` term only spanned one `_`, so the value leaked.
+        out = redact("AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
+        assert "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY" not in out
+        assert MASK in out
+
+    def test_hex_private_key_uppercase_0x_prefix(self):
+        key = "0X" + "ab12cd34" * 8  # uppercase 0X + 64 hex chars
+        out = redact(f"pk={key}")
+        assert key not in out
+        assert MASK in out
+
 
 # ---------------------------------------------------------------------------
 # Things that MUST NOT be masked (guard against over-redaction)
@@ -318,6 +401,22 @@ class TestLeavesNormalContentIntact:
             "see https://github.com/acme/repo/commit/"
             "0123456789abcdef0123456789abcdef01234567"
         )
+        assert redact(text) == text
+
+    def test_token_identifier_assignments_untouched(self):
+        # `token` carries no suffix in the key=value rule, so tokenId / tokenURI /
+        # tokenAddress (ubiquitous in Solidity/audit content) are not credentials.
+        for text in (
+            "uint256 tokenId = 12345678;",
+            'string tokenURI = "ipfs://Qmabcdef123456";',
+            "tokenAddress = registry.lookup(collectionId);",
+        ):
+            assert redact(text) == text, text
+
+    def test_titlecase_prose_not_masked_as_mnemonic(self):
+        # Broadening the mnemonic word gate to accept capitals must not mask an
+        # ordinary Title-cased sentence whose words are not all BIP-39 entries.
+        text = "The Vault Contract Transfers The Requested Amount To The Caller Today"
         assert redact(text) == text
 
 

@@ -37,7 +37,11 @@ _MASK = "[REDACTED]"
 # gate is a floor, not an exact set, so a phrase stays masked even when ordinary
 # words abut it.
 _MNEMONIC_MIN_WORDS = 12
-_WORD_RE = re.compile(r"[a-z]{3,8}")
+# Case-insensitive: the wordlist is lower-case, but a *leaked* phrase is often
+# capitalised ("Legal winner …") or Title-cased. Match either case here and
+# normalise with ``.lower()`` before the BIP-39 membership test, so a phrase does
+# not slip through just because its first word starts a sentence.
+_WORD_RE = re.compile(r"[A-Za-z]{3,8}")
 
 
 def _mask_mnemonic(match: re.Match[str]) -> str:
@@ -55,9 +59,9 @@ def _mask_mnemonic(match: re.Match[str]) -> str:
     spans: list[tuple[int, int]] = []
     i, n = 0, len(words)
     while i < n:
-        if words[i].group(0) in BIP39_WORDS:
+        if words[i].group(0).lower() in BIP39_WORDS:
             j = i
-            while j + 1 < n and words[j + 1].group(0) in BIP39_WORDS:
+            while j + 1 < n and words[j + 1].group(0).lower() in BIP39_WORDS:
                 j += 1
             if j - i + 1 >= _MNEMONIC_MIN_WORDS:
                 spans.append((words[i].start(), words[j].end()))
@@ -117,14 +121,19 @@ _RULES: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
     # API key in a known RPC provider URL that does NOT use a /vN/ segment
     # (QuickNode, Ankr, Chainstack, ...). Scoped to specific provider hosts so
     # ordinary URLs with long path tokens are not masked; the key is the long
-    # opaque segment after the host (Ankr prefixes a short chain name).
+    # opaque segment after the host. The path between host and key may hold
+    # *several* segments — BlockPI serves ``/v1/rpc/<key>``, POKT ``/v1/lb/<key>``,
+    # Ankr a short chain name — so allow any run of leading segments before the
+    # key rather than a single optional one (which leaked those layouts, BlockPI
+    # included despite being allow-listed).
     (
         re.compile(
             r"(?i)" + _RPC_SCHEME + r"([^\s/]*?(?:quiknode\.pro|ankr\.com|chainstack\.com|"
             r"p2pify\.com|blastapi\.io|nodereal\.io|getblock\.io|"
-            r"blockpi\.network|rpcpool\.com|gateway\.tenderly\.co)"
-            r"(?:/[a-z0-9]{2,10})?/)"
-            r"([A-Za-z0-9]{20,})",
+            r"blockpi\.network|rpcpool\.com|gateway\.tenderly\.co|"
+            r"pokt\.network|grove\.city)"
+            r"(?:/[A-Za-z0-9._-]{1,20})*?/)"
+            r"([A-Za-z0-9_-]{20,})",
         ),
         _mask_group("", 2),
     ),
@@ -139,6 +148,21 @@ _RULES: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
         ),
         _mask_group("", 2),
     ),
+    # Seed mnemonic / seed phrase supplied as a *labeled* value. Its value spans
+    # spaces, so the generic key=value rule below (whose value stops at the first
+    # whitespace) would mask only the first word and leak the rest — even though
+    # ``mnemonic``/``seed_phrase`` are in its term list. These two rules mask the
+    # whole phrase, quoted or unquoted-to-line-end; the explicit label makes the
+    # entire value a secret, so masking past whitespace is intended.
+    (
+        re.compile(
+            r"(?i)(mnemonic|seed[\s_-]?phrase)(\s*[=:]\s*)(['\"])([^'\"\n]{8,})(['\"])"),
+        _mask_group("", 4),
+    ),
+    (
+        re.compile(r"(?i)(mnemonic|seed[\s_-]?phrase)(\s*[=:]\s*)([^'\"\n]{8,})"),
+        _mask_group("", 3),
+    ),
     # Sensitive query-string parameter or key=value / key: value assignment,
     # including the JSON ``"key": "value"`` shape (the key's own closing quote
     # sits between the name and the separator, so it must be allowed). The value
@@ -146,9 +170,19 @@ _RULES: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
     # ``token=DAI``.
     (
         re.compile(
-            r"(?i)(api[_-]?key|apikey|app[_-]?key|access[_-]?token|auth[_-]?token|"
-            r"secret[_-]?key|client[_-]?secret|private[_-]?key|"
-            r"mnemonic|seed[_-]?phrase|password|passwd|pwd|token|secret)"
+            r"(?i)("
+            # Unambiguous secret stems, allowing a trailing ``_word`` suffix so the
+            # separator may sit several words past the stem: SECRET_ACCESS_KEY,
+            # secret_key_base, password_hash, api_key_v2 all match. (A bare
+            # ``secret[_-]?key`` matched only ``secret_key``, so AWS's
+            # ``SECRET_ACCESS_KEY`` leaked.)
+            r"(?:api[_-]?key|apikey|app[_-]?key|access[_-]?token|auth[_-]?token|"
+            r"secret|client[_-]?secret|private[_-]?key|passphrase|"
+            r"mnemonic|seed[_-]?phrase|password|passwd|pwd|dkey)[a-z0-9_]*"
+            # Bare ``token`` WITHOUT a suffix: ``token=`` is a credential, but
+            # tokenId / tokenURI / tokenAddress must not be treated as one.
+            r"|token"
+            r")"
             r"(['\"]?\s*[=:]\s*)"
             r"(['\"]?)([^\s&'\"]{8,})",
         ),
@@ -216,16 +250,21 @@ _RULES: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
         re.compile(r"\bsk-[A-Za-z0-9]{40,}"),
         _MASK,
     ),
-    # Standalone private key: exactly 64 hex chars (optionally 0x-prefixed).
-    # A 40-hex address or 8-hex selector cannot match the {64} length.
+    # Standalone private key: exactly 64 hex chars (optionally 0x/0X-prefixed).
+    # A 40-hex address or 8-hex selector cannot match the {64} length. The prefix
+    # accepts an uppercase ``0X`` too: with a lowercase-only ``(?:0x)?`` an
+    # uppercase ``0X`` matched neither branch (the ``X`` also killed the leading
+    # word boundary), leaking the key.
     (
-        re.compile(r"\b(?:0x)?[0-9a-fA-F]{64}\b"),
+        re.compile(r"\b(?:0[xX])?[0-9a-fA-F]{64}\b"),
         _MASK,
     ),
-    # Seed mnemonic: a maximal run of 12+ short lowercase words (validated in
-    # the replacer to a plausible BIP-39 length).
+    # Seed mnemonic: a maximal run of 12+ short words (validated in the replacer
+    # to a plausible BIP-39 length). Case-insensitive and comma-tolerant so a
+    # capitalised ("Legal winner …") or comma-separated phrase is still caught —
+    # the previous lowercase/whitespace-only gate leaked both verbatim.
     (
-        re.compile(r"(?<![\w'-])[a-z]{3,8}(?:\s+[a-z]{3,8}){11,}(?![\w'-])"),
+        re.compile(r"(?<![\w'-])[A-Za-z]{3,8}(?:[,\s]+[A-Za-z]{3,8}){11,}(?![\w'-])"),
         _mask_mnemonic,
     ),
 ]

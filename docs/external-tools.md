@@ -1,39 +1,321 @@
 # External tools
 
-audit-core orchestrates 30+ industry tools but bundles none of them. Every one is
-optional — a subcommand no-ops with a `skippedReason` when its binary is absent, so the
-pipeline runs on a bare machine and gets richer as you install tools.
+`audit-core` orchestrates 60+ industry analysis tools but **bundles none of
+them**. Every wrapped binary is optional: the framework is offline-first and
+its own phases never require an external tool to be present. When a tool is
+missing the wrapping subcommand no-ops with a `skippedReason` and the run keeps
+going — so audit-core works on a bare machine and gets richer as you install
+tools.
 
-Check availability at any time:
+This page is the authoritative inventory (the source of truth is
+`src/audit_core/tools_report.py`), the graceful-degradation contract, how to
+check what's installed, the installer script, and the external **MCP data
+sources** the driving agent can call alongside the pipeline.
+
+---
+
+## Checking availability
+
+Three equivalent front-ends read the same registry and report a ✓/✗ table:
+
+| How | Command | Backed by |
+|---|---|---|
+| CLI | `audit-core tools` (add `--json` for machine output) | `audit_core.tools_report.format_report` / `report_dict` |
+| MCP | `tools_report` | same |
+| Claude Code | `/doctor` (runs the `tools_report` MCP tool) | same |
 
 ```bash
-audit-core doctor          # ✓/✗ table grouped by phase   (MCP: tools_report)
+audit-core tools          # ✓/✗ table grouped by category, + per-phase summary
+audit-core tools --json   # structured: {tools[], phaseSummary[], available, total}
 ```
 
-`scripts/install-audit-toolchains.sh` installs the common ones (Foundry, Slither, …).
+The report groups every tool by category, shows the binary probed on `PATH`,
+the phases that invoke it, and closes with a per-phase `available/total` summary
+and a grand total (`Total: X/66 external tools installed`).
 
-## By category
+> **Naming gotcha — `tools` vs `doctor`.** The external-tool availability report
+> is `audit-core **tools**` (CLI) / `tools_report` (MCP) / `/doctor` (slash
+> command). `audit-core **doctor**` is a *different* command: a cross-artefact
+> **consistency linter** (`audit_core.doctor`) that checks a completed run for
+> producer→consumer contract breaks, broken id-joins, dead output, and
+> degraded-vs-clean ambiguity, exiting non-zero on a 🔴. Don't confuse the two.
+> For a non-EVM target also run the pack's `<pack>-doctor` (see
+> [ecosystem-packs.md](ecosystem-packs.md)).
 
-| Category | Tools |
-|---|---|
-| Static analysis | Slither, Aderyn, Wake, Solhint, Mythril, Semgrep |
-| AI-assisted static | Olympix |
-| Bytecode | Heimdall, Panoramix, Ethpector, EVMole, evm-cfg-builder, Ethersolve |
-| Visualization | sol2uml, Surya, Solgraph, Ethersplay |
-| Dynamic | Foundry (forge/cast/anvil), Echidna, Medusa, fuzz-utils |
-| Formal / symbolic | Halmos, Certora, Scribble, SMTChecker, Kani |
-| Metrics | tokei, cloc, solidity-code-metrics |
-| Mutation / coverage | Gambit, forge coverage, cargo-tarpaulin |
-| Threat modeling | Threagile, Threatspec, STRIDE-GPT |
-| Rust / Wasm packs | cargo, cargo-audit, cargo-contract, clippy, cargo-fuzz, proptest |
-| Ecosystem toolchains | anchor, scarb + snforge (Cairo), aptos/sui move, cosmwasm-check, soroban/stellar, aiken |
+---
+
+## The graceful-degradation contract
+
+Every external-tool path is import- and `PATH`-guarded in code (via
+`audit_core.runner.which`). The contract:
+
+1. **A missing binary is normal, not a failure.** The tool no-ops and returns a
+   `skippedReason` naming what was absent. Surface it, keep going.
+2. **"Skipped" must never read as "clean."** Artefacts that can be empty for
+   either reason carry a `degraded` flag. An empty payload with `degraded=false`
+   is a genuine clean pass; a skipped tool sets `degraded=true`. `audit-core
+   doctor` flags any artefact that is empty *and* `degraded=false` as ambiguous
+   (🟡) so "unknown" is never silently reported as "clean". The degraded-tracked
+   artefacts are `p3_automated_triage/static-analysis.json`,
+   `p3_automated_triage/triage.json`, `p5_dynamic_analysis/test-results.json`,
+   and `p9_remediation/remediation-review.json`.
+3. **Installing a tool upgrades a gated path in place** — no reconfiguration.
+   A degraded ("unknown" / scaffold-only) result becomes a real run the next
+   time the phase runs.
+
+Phases **7 (severity)**, **8 (reporting)** and **10 (monitoring)** invoke no
+external binaries — they are pure reasoning/reporting phases and never degrade.
+
+---
+
+## The registry, by category
+
+The categories and phase wiring below are exactly those in
+`tools_report.py::TOOLS`. Phase numbers map to the pipeline (`0`=scoping …
+`9`=remediation); a tool listed for several phases is reused across them.
+
+### Static analysis (11)
+
+| Tool | Binary | Phases | Role |
+|---|---|---|---|
+| Slither | `slither` | 1, 3, 4 | The workhorse Solidity static-analysis detector suite + printers |
+| Aderyn | `aderyn` | 3 | Rust-based Solidity AST static analyzer |
+| Wake | `wake` | 3 | Python framework static detectors and printers |
+| Solhint | `solhint` | 3 | Solidity linter (style + security rules) |
+| Mythril | `myth` | 3 | Symbolic-execution bug finder over EVM bytecode |
+| Semgrep | `semgrep` | 3 | Pattern-based static analysis (custom Solidity rules) |
+| 4naly3er | `4naly3er` | 3 | Gas + QA/security report generator |
+| c4udit | `c4udit` | 3 | Fast gas/QA detector (Code4rena-style) |
+| Pyrometer | `pyrometer` | 1, 3 | Data-flow / value-range analysis for Solidity |
+| Olympix | `olympix` | 3 | AI-assisted vulnerability detection |
+| CodeQL | `codeql` | 3 | Semantic code-query engine (data-flow queries) |
+
+### Bytecode (7)
+
+| Tool | Binary | Phases | Role |
+|---|---|---|---|
+| Heimdall | `heimdall` | 1, 3 | EVM bytecode decompiler / analysis toolkit |
+| Panoramix | `panoramix` | 3 | Bytecode decompiler to readable pseudocode |
+| Ethpector | `ethpector` | 1, 3 | Bytecode inspection: selector/account/storage recovery |
+| EVMole | `evmole` | 1, 3 | Function-selector and ABI extraction from bytecode |
+| evm-cfg-builder | `evm-cfg-builder` | 1, 3 | Control-flow-graph recovery from bytecode |
+| Ethersolve | `ethersolve` | 1, 3 | CFG + opcode-level bytecode analysis |
+| Erever | `erever` | 1 | Bytecode disassembler / tracer |
+
+### Visualization (5)
+
+| Tool | Binary | Phases | Role |
+|---|---|---|---|
+| sol2uml | `sol2uml` | 1 | UML class diagrams from Solidity source |
+| Surya | `surya` | 1, 3 | Call graphs, inheritance graphs, function summaries |
+| Solgraph | `solgraph` | 1 | Control-flow DOT graph of a contract |
+| Ethersplay | `ethersplay` | 1 | EVM disassembly visualization |
+| sol2seq | `sol2seq` | 1 | Sequence diagrams from Solidity call flows |
+
+### Dynamic / fuzzing (10)
+
+| Tool | Binary | Phases | Role |
+|---|---|---|---|
+| Foundry (forge) | `forge` | 1, 3, 5, 6 | Compile / test / invariant-fuzz / fork harness — the runtime backbone |
+| Echidna | `echidna` | 2, 5 | Property-based fuzzer |
+| Medusa | `medusa` | 2, 5 | Parallelized, coverage-guided fuzzer |
+| fuzz-utils | `fuzz-utils` | 5 | Generate Foundry unit tests from fuzzer corpora |
+| ityfuzz | `ityfuzz` | 2 | Snapshot-based hybrid (concolic) fuzzer |
+| slither-prop | `slither-prop` | 5 | Auto-generate ERC property tests for Echidna |
+| Ape | `ape` | 5 | Python smart-contract testing / dev framework |
+| InvCon+ | `invcon-plus` | 5 | Dynamic invariant inference |
+| InvSol | `invsol` | 5 | Invariant synthesis |
+| Trace2Inv | `trace2inv` | 5 | Mine invariants from historical execution traces |
+
+### Formal verification (6)
+
+| Tool | Binary | Phases | Role |
+|---|---|---|---|
+| Halmos | `halmos` | 2, 5 | Symbolic-execution bounded prover over Foundry tests |
+| Certora | `certoraRun` | 5 | Commercial formal verification (CVL specs) |
+| Kontrol | `kontrol` | 2 | K/KEVM symbolic testing of Foundry tests |
+| Kani | `kani` | 5 | Rust model checker (CBMC-backed) for Rust/Wasm packs |
+| Scribble | `scribble` | 2 | Spec-annotation → runtime-assertion instrumentation |
+| solc SMTChecker | `solc` | 3, 5 | solc's built-in SMT-based model checker |
+
+### Metrics (4)
+
+| Tool | Binary | Phases | Role |
+|---|---|---|---|
+| tokei | `tokei` | 1 | Fast lines-of-code counter |
+| cloc | `cloc` | 1 | Lines-of-code counter (per-language breakdown) |
+| solidity-metrics | `solidity-metrics` | 1 | Solidity complexity / nSLOC report |
+| solidity-code-metrics | `solidity-code-metrics` | 2 | Solidity complexity metrics |
+
+### Threat modeling (5)
+
+| Tool | Binary | Phases | Role |
+|---|---|---|---|
+| Threagile | `threagile` | 2 | Agile threat modeling (YAML model → risk set) |
+| Threatspec | `threatspec` | 2 | Code-annotation-driven threat modeling |
+| STRIDE-GPT | `stride-gpt` | 2 | STRIDE threat-model generation |
+| Horus | `horus` | 2 | Attack / threat analysis |
+| erc20-verifier | `erc20-verifier` | 2 | Formal ERC-20 compliance verifier (Slither-based) |
+
+### Coverage / mutation (2)
+
+| Tool | Binary | Phases | Role |
+|---|---|---|---|
+| Gambit | `gambit` | 3 | Solidity mutation generator (Certora) |
+| cargo-tarpaulin | `cargo-tarpaulin` | 1 | Rust code-coverage (pack targets) |
+
+### Dependencies (3)
+
+| Tool | Binary | Phases | Role |
+|---|---|---|---|
+| cargo-audit | `cargo-audit` | 3, 4 | RustSec advisory scan of Cargo dependencies |
+| osv-scanner | `osv-scanner` | 4 | OSV vulnerability scan of dependencies |
+| Diffyscan | `diffyscan` | 1 | Compare deployed bytecode against source / verified code |
+
+### Toolchain — EVM + non-EVM packs (13)
+
+| Tool | Binary | Phases | Role |
+|---|---|---|---|
+| cast | `cast` | 0, 1, 9 | Foundry's EVM RPC / ABI / encoding swiss-army CLI |
+| Bulloak | `bulloak` | 1, 2 | Branching-Tree-Technique test scaffolder |
+| git-cliff | `git-cliff` | 1 | Changelog / commit-history generation |
+| cargo | `cargo` | 0, 1, 3, 5 | Rust build / test driver (pack targets) |
+| cargo-call-stack | `cargo-call-stack` | 1, 3 | Static stack-usage / call-graph analysis (Rust) |
+| cargo-fuzz | `cargo-fuzz` | 5 | libFuzzer-based Rust fuzzing |
+| Scarb (Cairo) | `scarb` | 1 | Cairo package manager / build |
+| snforge (Starknet) | `snforge` | 5 | Starknet Foundry test runner |
+| Soroban CLI | `soroban` | 1, 2 | Soroban contract build / inspect |
+| Stellar CLI | `stellar` | 0, 1 | Stellar / Soroban CLI |
+| Aptos CLI (Move) | `aptos` | 1 | Move build / test (Aptos) |
+| cargo-contract (ink!) | `cargo-contract` | 1 | ink! contract build tooling |
+| cosmwasm-check | `cosmwasm-check` | 1 | Validate CosmWasm Wasm artifacts |
+
+**Source-level detectors are not in this table.** The 58 `*_scan` passes that
+fold into `p3_automated_triage/static-analysis.json` are pure-Python and always
+run — they are documented in [detectors.md](detectors.md), not here.
+
+---
+
+## Installing the toolchains
+
+The pipeline runs without any of these, but the bundled installer un-degrades
+the most load-bearing gated paths:
+
+```bash
+bash scripts/install-audit-toolchains.sh            # all of the below
+bash scripts/install-audit-toolchains.sh --pip-only # just the Python enrichment
+```
+
+It is **idempotent** (skips anything already on `PATH`) and **best-effort** (a
+blocked download is reported, not fatal). What each toolchain un-degrades:
+
+| Toolchain | Acquired via | Un-degrades |
+|---|---|---|
+| `nashpy`, `radcad` | pip (`audit-core[sim]`) | Phase 5D equilibrium mixed-strategy enrichment + Phase 6D.7 radCAD economic sweeps (else pure-Python verdict / scaffold-only) |
+| Foundry (`forge`/`anvil`/`cast`) | `foundryup`, else cargo source build | Phase 5D posture-B fork-validation of incentive strategies |
+| `echidna` | GitHub release binary | Property / economic harness fuzzing |
+| `circom` + `snarkjs` | cargo (source) + npm | Phase 1 zk-provenance VK reproduction + ceremony verification (needs **both**) |
+
+The Python enrichment is also installable directly as the optional extra:
+
+```bash
+pip install -e ".[sim]"   # nashpy + radcad (pulls numpy/scipy)
+```
+
+**Required network hosts.** Either Foundry acquisition path still needs `solc`
+from `binaries.soliditylang.org` at build *and* run time (svm-rs-builds /
+harness compilation); if that host is blocked, `forge` can't build or run and
+posture-B validation stays degraded regardless. Recent Foundry has an MSRV of
+`rustc >= 1.95` — run `rustup update stable` if a source build rejects an older
+toolchain.
+
+---
 
 ## External MCP data sources
 
-When run as an MCP server alongside others, audit-core's pipeline can be complemented by
-data-source servers the agent calls directly. This repo's `.mcp.json` wires: **etherscan,
-github, evm, blockscout, selectors (4byte), fetch, context7, duckduckgo**. They need API
-keys in the environment where applicable; without them they simply don't connect.
+When audit-core runs as an MCP server, the **driving agent** (e.g. Claude Code)
+can call other MCP servers directly for on-chain data, web search, verified
+source, and knowledge lookup. These complement the pipeline — audit-core's own
+phases stay fully offline-first and never depend on them.
 
-These are used by the driving agent (e.g. to fetch verified source or on-chain state),
-not by audit-core's own phases — the phases are fully offline-first.
+### Wired in this repo's `.mcp.json` (the default Claude Code config)
+
+| Server | Package | Env vars | Role |
+|---|---|---|---|
+| `audit-core` | (this repo) | `PYTHONPATH=src`, `AUDIT_CORE_MCP_TERSE=1` | The pipeline itself (190 tools) |
+| `etherscan` | `mcp-etherscan-server` | `ETHERSCAN_API_KEY` | Verified source, ABI, deployment tx, compiler settings |
+| `github` | `@modelcontextprotocol/server-github` | `GITHUB_TOKEN` → `GITHUB_PERSONAL_ACCESS_TOKEN` | PR diffs, commit history, CI status, file contents |
+| `evm` | `@mcpdotdirect/evm-mcp-server` | — (RPC URL) | Direct EVM RPC: `eth_getCode`, storage reads, traces |
+| `blockscout` | hosted HTTP (`mcp.blockscout.com/mcp`) | OAuth authorize in client | Explorer verification, bytecode-DB similarity, L2/alt-L1 coverage |
+| `selectors` | `sourcify-4byte-mcp` | — | 4-byte / selector + event-topic decode |
+| `fetch` | `mcp-server-fetch` (uvx) | — | Web-page fetch: audit reports, whitepapers, docs |
+| `context7` | `@upstash/context7-mcp` | — | Up-to-date library/framework/SDK docs (OZ, Solmate, LayerZero, …) |
+| `duckduckgo` | `duckduckgo-mcp-server` | — | Web search: exploit history, CVE lookup, protocol intel |
+
+Servers without an env var connect keyless; those with one simply don't connect
+until the key is in the environment. `blockscout` is a remote HTTP server and
+must be authorized in the MCP client (it can't complete OAuth non-interactively).
+
+### The fuller VS Code set (`.vscode/mcp.json`)
+
+The team-shareable VS Code config pins ~20 servers — the nine above plus
+`starknet`, `solana` (`SOLANA_RPC_URL`), `alchemy` (`ALCHEMY_API_KEY`),
+`gitlab` (`GITLAB_TOKEN`), `goplus` (`GOPLUS_APP_KEY`/`GOPLUS_APP_SECRET`),
+`safe`, `coingecko`, `defillama`, `solodit`, `stellar`, and a local
+`sqlite-kb` knowledge base. Package versions are pinned so a supply-chain change
+doesn't land silently on `npx -y`; machine-specific overrides belong in a
+gitignored `.vscode/mcp.local.json`.
+
+### The in-code catalogue (`list_external_servers` / `check_external_server_env`)
+
+audit-core also ships a curated 6-tier catalogue of ~30 complementary servers
+(essential → niche/conditional), introspectable from the agent without leaving
+the session:
+
+```text
+list_external_servers            # the full tiered catalogue (filter by tier / engagement_type)
+check_external_server_env        # which servers have their required env vars set
+```
+
+Tier 1 (essential) is `github`, `etherscan`, `fetch`; higher tiers add on-chain
+providers (`alchemy`, `tenderly`, `dune`, `thegraph`), verification/decompilers
+(`sourcify`, `blockscout`, `dedaub`), knowledge/incident sources (`solodit`,
+`rekt`, `immunefi`, `forta`), pricing/liquidity (`coingecko`, `defillama`,
+`dexscreener`), and ecosystem-specific RPC (`stellar`, `safe`, `chainlink`).
+Servers flagged `"routing": "fetch"` (e.g. `openchain`, `defillama`,
+`coingecko`, `chainlink`) need no install — the agent hits their endpoints
+through `fetch`.
+
+### Env / API keys
+
+Copy `.env.example` → `.env` and fill what you need
+(`cp .env.example .env`, then `set -a && source .env && set +a`). The keys the
+wired servers read:
+
+| Var | Used by | Needed? |
+|---|---|---|
+| `ETHERSCAN_API_KEY` | etherscan | For verified-source / ABI lookups |
+| `GITHUB_TOKEN` | github | For provenance / PR / remediation |
+| `ALCHEMY_API_KEY` | alchemy, RPC URLs | For enhanced RPC (else public RPC) |
+| `ETH_RPC_URL` / `ARB_/BASE_/OPT_/POLYGON_RPC_URL` | evm | Chain RPC endpoints |
+| `TENDERLY_API_KEY` / `TENDERLY_ACCOUNT_SLUG` / `TENDERLY_PROJECT_SLUG` | tenderly | Simulation / debugger |
+| `DUNE_API_KEY` | dune | Exploit-economics analytics |
+| `SOLANA_RPC_URL` | solana | Optional (falls back to public RPC) |
+| `GOPLUS_APP_KEY` / `GOPLUS_APP_SECRET` | goplus | Optional (keyless free tier works) |
+| `GITLAB_TOKEN` | gitlab | GitLab-hosted targets |
+| `WALLET_PRIVATE_KEY` | evm | Only for write operations |
+
+> **Before sharing anything outward:** reports and disclosure packages can carry
+> private RPC URLs, API keys, or seed mnemonics pulled from artifacts. Run
+> outward-facing output through the redaction guard (`audit_core.redact`) first —
+> see [reporting.md](reporting.md).
+
+---
+
+## See also
+
+- [getting-started.md](getting-started.md) — install and run the three ways
+- [detectors.md](detectors.md) — the 58 always-on source-level `*_scan` passes
+- [tool-surface.md](tool-surface.md) — the CLI + MCP surfaces and phase gating
+- [ecosystem-packs.md](ecosystem-packs.md) — non-EVM packs and their `<pack>-doctor`
+- [phases.md](phases.md) — per-phase tool playbooks

@@ -5297,6 +5297,8 @@ _SCAN_SPECS: tuple[tuple[str, tuple[str, ...], str, str, str], ...] = (
      'audit_core.phases.p3_automated_triage.account_compat_scan', 'account-compat-scan'),
     ('account-sig-scan', (), 'Phase 3.1.43 — ERC-6492 / ERC-7739 smart-account signature validation → static-analysis.json',
      'audit_core.phases.p3_automated_triage.account_sig_scan', 'account-sig-scan'),
+    ('accrual-scan', (), 'Phase 3.1.53 — stale reward/interest accumulator: a stake/deposit/withdraw (MasterChef/Synthetix) or borrow/repay/redeem (Compound-fork) path that mutates balances without first syncing the accumulator (no updatePool/updateReward/accrueInterest modifier and no sync call before the mutation), so rewards/debt price against a stale accRewardPerShare/rewardPerToken/borrowIndex → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.accrual_scan', 'accrual-scan'),
     ('arithmetic-scan', (), 'Phase 3.1.8 — unsafe downcast / precision → static-analysis.json',
      'audit_core.phases.p3_automated_triage.arithmetic_scan', 'arithmetic-scan'),
     ('async-vault-scan', (), 'Phase 3.1.38 — ERC-7540 async-vault safety → static-analysis.json',

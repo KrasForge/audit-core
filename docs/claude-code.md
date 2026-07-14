@@ -12,7 +12,7 @@ The repo ships a complete Claude Code configuration.
   permission prompts, and a SessionStart hook ensures the dependency is installed.
 - **`CLAUDE.md`** is the working guide for an agent driving an audit here.
 
-## Slash commands (17)
+## Slash commands (18)
 
 **Per-phase (12)** — each opens with `set_phase("pN")` and delegates to that phase's lead
 subagent:

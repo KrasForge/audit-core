@@ -6,7 +6,7 @@ borrows their seam almost verbatim: its own fingerprinting, taxonomy, detector
 registry, tool doctor, and artefact templates, kept seamed from the EVM phases
 so it can later move behind the domain-pack interface without a rewrite.
 
-This is the scaffold only: the detector registry starts empty (the concrete
-Soroban detectors are a follow-up), but the pack imports, fingerprints, runs an
-empty detect pass, and validates.
+The pack imports, fingerprints, runs its detector pass, and validates end to
+end; the detector registry ships a Soroban-specific detector set (see
+:mod:`audit_core.soroban.checks`) rather than the empty scaffold it began as.
 """
