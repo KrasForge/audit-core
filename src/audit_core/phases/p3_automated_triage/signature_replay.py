@@ -7,7 +7,11 @@ across forks and chains), a signature verified without consuming a nonce
 beyond replay: an ecrecover result used without checking it against an expected
 signer or address(0) (a malformed signature recovers address(0) and can bypass
 authorisation), and a DOMAIN_SEPARATOR cached as immutable with no rebuild when
-block.chainid changes (stale after a fork). This source-level pass flags each.
+block.chainid changes (stale after a fork). A sixth is signature malleability
+(SWC-117): ecrecover accepts a second valid ``(s, v)`` for the same message, so
+when the signature itself (or its keccak hash) is the anti-replay key and no
+low-``s`` bound is enforced, a reshaped-but-valid signature has a different key
+and replays. This source-level pass flags each.
 """
 
 from __future__ import annotations
@@ -33,6 +37,34 @@ _CACHED_DS_RE = re.compile(
     r"\b(?:immutable|constant)\b[^;=\n]{0,60}\b_?DOMAIN_SEPARATOR\b")
 _DS_REBUILD_RE = re.compile(r"_domainSeparatorV4|block\.chainid\s*(?:==|!=)")
 
+# -- signature malleability (SWC-117) ----------------------------------------
+# A low-s / canonical-signature guard: the secp256k1 n/2 (or n) constant that
+# OpenZeppelin's ECDSA bounds s against, a named half-order constant, an explicit
+# s-range compare, or use of OZ ECDSA (whose recover/tryRecover enforce the bound
+# internally). Any of these means malleability is already handled.
+_LOW_S_GUARD_RE = re.compile(
+    r"(?i)"
+    r"5d576e7357a4501ddfe92f46681b20a0"       # secp256k1 n/2 low 128 bits
+    r"|baaedce6af48a03bbfd25e8cd0364141"       # secp256k1 n low 128 bits
+    r"|secp256k1n|half[_]?curve[_]?order|\bMAX_S\b"
+    r"|ECDSA\w*\s*\.\s*(?:recover|tryRecover)|using\s+ECDSA\w*"
+    r"|uint256\s*\(\s*s\s*\)\s*(?:>|>=|<|<=)"
+    r"|\bs\s*(?:>|>=)\s*0x")
+# A signature token used as (part of) a mapping key: the signature bytes, or its
+# keccak hash. Excludes ``signer`` (a recovered *address* key is deterministic,
+# not malleable) via whole-word ``sig``/``sigs`` and the explicit ``signature`` /
+# ``sigHash`` forms.
+_SIG_KEY_TOKEN = r"(?:signature|sig[Hh]ashe?s?|(?<![a-z0-9])sigs?(?![a-z0-9]))"
+# The signature (or its hash) is used as an anti-replay / uniqueness key: a
+# replay-tracking mapping indexed by a signature-derived value, or any mapping
+# indexed by ``keccak256(...signature...)``. A message-hash- or nonce-keyed guard
+# (no signature token in the key) is not malleable and is left silent.
+_SIG_AS_KEY_RE = re.compile(
+    r"(?i)"
+    r"\b\w*(?:used|seen|executed|processed|consumed|invalidated|"
+    r"cancell?ed|revoked|spent|replay)\w*\s*\[[^\]]*" + _SIG_KEY_TOKEN + r"[^\]]*\]"
+    r"|\b\w+\s*\[\s*keccak256\s*\([^\]]*" + _SIG_KEY_TOKEN + r"[^\]]*\]")
+
 
 @dataclass(frozen=True)
 class SignatureIssue:
@@ -40,6 +72,7 @@ class SignatureIssue:
 
     shape: str      # missing-chainid | missing-nonce | missing-deadline
     #                 | unchecked-ecrecover | cached-domain-separator
+    #                 | malleable-signature-replay-key
     file: str
     line: int
     snippet: str
@@ -134,4 +167,23 @@ def find_signature_issues(sources: list[tuple[str, str]]) -> list[SignatureIssue
                 "block.chainid changes; after a fork the cached separator is stale, "
                 "so signatures break or replay, recompute it like OZ EIP712",
             ))
+
+        # File-level: signature malleability (SWC-117). ecrecover accepts a
+        # second valid (s, v) for the same message, so when the signature (or its
+        # keccak hash) is the anti-replay key and no low-s bound is enforced, a
+        # reshaped signature keys differently and replays. Gated on all three so a
+        # nonce- or message-hash-keyed guard, or one with an explicit s-bound / OZ
+        # ECDSA, stays silent.
+        if _ECRECOVER_RE.search(text) and not _LOW_S_GUARD_RE.search(text):
+            key = _SIG_AS_KEY_RE.search(text)
+            if key:
+                issues.append(SignatureIssue(
+                    "malleable-signature-replay-key", path,
+                    _line_of(text, key.start()), key.group(0).strip()[:80],
+                    "a signature (or its keccak hash) is used as the anti-replay "
+                    "key with no low-s malleability bound; ecrecover accepts a "
+                    "second valid (s, v) for the same message, so a reshaped "
+                    "signature has a different key and replays — bound s to the "
+                    "lower half-order or verify via OpenZeppelin ECDSA",
+                ))
     return issues
