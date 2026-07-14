@@ -73,18 +73,50 @@ def changed_line_ranges(
     return ranges
 
 
-def _gather_sources(repo: Path) -> dict[str, str]:
-    """Every ``.sol`` file under *repo* as ``{repo-relative-path: text}``.
-
-    Repo-relative paths match what ``git diff`` reports, so the changed set, the
-    import-graph closure, and the finding locations all share one path space.
-    """
+def _gather_worktree_sources(repo: Path) -> dict[str, str]:
+    """Every ``.sol`` file in the *working tree* as ``{repo-relative-path: text}``."""
     out: dict[str, str] = {}
     for p in sorted(repo.rglob("*.sol")):
         try:
             out[p.relative_to(repo).as_posix()] = p.read_text(errors="replace")
         except OSError:
             continue
+    return out
+
+
+def _gather_sources(repo: Path, ref: str | None = None) -> dict[str, str]:
+    """Every ``.sol`` file as ``{repo-relative-path: text}``.
+
+    With ``ref is None`` the *working tree* is read — the version ``git diff
+    <base>`` (and hence :func:`changed_line_ranges` with ``head=None``) compares
+    against, so a finding's line number lines up with the diff.
+
+    With an explicit *ref* the contents are read **at that commit** (``git
+    ls-tree`` + ``git show``), because :func:`changed_line_ranges` then diffs
+    ``base..ref`` and its hunk line numbers are *ref*-versioned. Reading the
+    working tree for an arbitrary *ref* would anchor every finding against a
+    different version of the file, so ``onChangedLine`` — and the inline comments
+    derived from it — would be computed against mismatched line numbers (a
+    finding on a genuinely changed line reads as off-diff and is dropped). Falls
+    back to the working tree if *ref* cannot be listed, matching the module's
+    degrade-gracefully contract.
+
+    Repo-relative posix paths match what ``git diff`` reports, so the changed
+    set, the import-graph closure, and the finding locations share one path space.
+    """
+    if ref is None:
+        return _gather_worktree_sources(repo)
+    listing = run(["git", "ls-tree", "-r", "--name-only", ref], cwd=repo)
+    if listing.returncode != 0:
+        return _gather_worktree_sources(repo)
+    out: dict[str, str] = {}
+    for rel in listing.stdout.splitlines():
+        rel = rel.strip()
+        if not rel.endswith(_SOL):
+            continue
+        blob = run(["git", "show", f"{ref}:{rel}"], cwd=repo)
+        if blob.returncode == 0:
+            out[rel] = blob.stdout
     return out
 
 
@@ -120,7 +152,7 @@ def review_diff(
     """
     from audit_core.phases.p3_automated_triage.scan_all import run_findings
 
-    all_sources = _gather_sources(repo)
+    all_sources = _gather_sources(repo, head)
     changed = [p for p in changed_files(repo, base, head) if p.endswith(_SOL)]
     changed_set = set(changed)
 

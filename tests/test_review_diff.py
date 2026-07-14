@@ -106,6 +106,56 @@ class TestReviewDiff:
         assert review["findings"] == []
 
 
+class TestExplicitHeadRef:
+    """With an explicit head ref that differs from the checkout, findings must be
+    anchored against the head-commit's line numbers (which the diff hunk ranges
+    use), not the working tree's — otherwise a finding on a genuinely changed
+    line reads as off-diff and its inline comment is dropped (regression)."""
+
+    def test_finding_anchored_to_head_not_worktree(self, tmp_path):
+        repo = _init_repo(tmp_path, {"src/Vault.sol": BASE_VAULT})
+        base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo,
+                              capture_output=True, text=True).stdout.strip()
+        # Commit the head version (adds the L1-counterpart auth -> l2 finding).
+        (repo / "src" / "Vault.sol").write_text(HEAD_VAULT)
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-qm", "head")
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo,
+                              capture_output=True, text=True).stdout.strip()
+        # Now shift the WORKING TREE so it differs from head: prepend padding,
+        # left uncommitted. A worktree read would report the finding ~6 lines
+        # lower than the diff's hunk range and mark it off-diff.
+        (repo / "src" / "Vault.sol").write_text("// pad\n" * 6 + HEAD_VAULT)
+
+        review = review_diff(repo, base, head)
+        alias = [f for f in review["findings"]
+                 if f["detector"] == "l2-alias-check-missing"]
+        assert alias, "the L1-counterpart auth added at head must be flagged"
+        # The reported line must be the head-commit line, which lies in the diff.
+        ranges = changed_line_ranges(repo, base, head)
+        assert alias[0]["line"] in ranges["src/Vault.sol"]
+        assert alias[0]["onChangedLine"] is True
+        # ...and it must survive into the inline-comment projection.
+        assert any(c["path"] == "src/Vault.sol"
+                   for c in inline_comments(review))
+
+    def test_head_equal_to_checkout_still_works(self, tmp_path):
+        # When head *is* the checkout, head-commit content == working tree, so the
+        # behaviour is unchanged.
+        repo = _init_repo(tmp_path, {"src/Vault.sol": BASE_VAULT})
+        base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo,
+                              capture_output=True, text=True).stdout.strip()
+        (repo / "src" / "Vault.sol").write_text(HEAD_VAULT)
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-qm", "head")
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo,
+                              capture_output=True, text=True).stdout.strip()
+        review = review_diff(repo, base, head)
+        alias = [f for f in review["findings"]
+                 if f["detector"] == "l2-alias-check-missing"]
+        assert alias and alias[0]["onChangedLine"] is True
+
+
 class TestInlineComments:
     def test_only_changed_line_findings_projected(self):
         review = {"findings": [
