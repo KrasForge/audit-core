@@ -1888,6 +1888,19 @@ _SCAN_TOOL_SPECS: tuple[tuple[str, str, str], ...] = (
      'without an updatePool/updateReward/accrueInterest modifier or a sync call '
      'before the mutation, so rewards/debt price against a stale accumulator. '
      'emergencyWithdraw and sync-first paths are silent.'),
+    ('callback_auth_scan', 'audit_core.phases.p3_automated_triage.callback_auth_scan',
+     'Phase 3.1.54 — Receiver-side flash-loan / DEX pool callback authentication. '
+     'Fingerprint-gated to files that define one of the distinctive callback '
+     'functions by name (ERC-3156 onFlashLoan, Aave executeOperation, '
+     'Balancer/Morpho receiveFlashLoan/onMorphoFlashLoan, Uniswap V2/V3 '
+     'swap/mint/flash callbacks): flags a callback that never verifies msg.sender '
+     'is the lender/pool (no msg.sender comparison, caller-authority modifier or '
+     'CallbackValidation.verifyCallback), so anyone can call it directly with '
+     'forged arguments (unauthenticated-callback); and an onFlashLoan/'
+     'executeOperation that authenticates the caller but never binds initiator == '
+     'address(this), so the loan is attacker-initiatable '
+     '(unverified-flashloan-initiator). Receiver-side twin of hook_scan\'s V4 '
+     'unlockCallback check.'),
     ('identifier_scan', 'audit_core.phases.p3_automated_triage.identifier_scan',
      'Phase 3.1.33 — Identifier / name safety (state-variable shadowing, confusable homoglyphs).'),
     ('account_compat_scan', 'audit_core.phases.p3_automated_triage.account_compat_scan',
