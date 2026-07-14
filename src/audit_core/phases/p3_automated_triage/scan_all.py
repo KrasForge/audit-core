@@ -79,6 +79,7 @@ _PASSES: tuple[tuple[str, str, str], ...] = (
     ("selfdestruct-scan", "selfdestruct_scan", "scan_findings"),
     ("l2-scan", "l2_scan", "scan_findings"),
     ("accrual-scan", "accrual_scan", "scan_findings"),
+    ("callback-auth-scan", "callback_auth_scan", "scan_findings"),
 )
 # NOTE: three source-level detectors expose scan_findings() but are deliberately
 # NOT in _PASSES, so the aggregate stays a zero-false-positive vulnerability

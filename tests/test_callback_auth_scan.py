@@ -1,0 +1,295 @@
+"""Tests for the flash-loan / DEX pool callback-authentication detector (#3.1.54).
+
+Positives cover the dominant instances — an unauthenticated ERC-3156
+``onFlashLoan``, an unauthenticated Aave ``executeOperation``, an unauthenticated
+Uniswap-V3 swap callback and V2 flash-swap callback, and the subtler
+caller-verified-but-initiator-unbound flash-loan callbacks. Negatives cover every
+safe idiom the pass must stay quiet on: a fully-guarded ERC-3156 / Aave receiver,
+a Uniswap-V3 callback guarded by the ``CallbackValidation.verifyCallback`` helper
+(the guard lives in a library, not inline), an inline ``msg.sender == pool``
+check, a caller-authority modifier, a Balancer ``receiveFlashLoan`` guarded on the
+vault, an interface-only declaration, and a contract with no callback at all.
+"""
+
+from __future__ import annotations
+
+from audit_core.phases.p3_automated_triage.callback_auth_scan import (
+    find_callback_auth_issues,
+    fold_into_static_analysis,
+    scan_findings,
+)
+
+# ── positives ─────────────────────────────────────────────────────────────
+
+# ERC-3156 onFlashLoan with no caller check. It even *uses* msg.sender (as an
+# approve target), proving the pass anchors on a comparison, not a bare mention.
+ERC3156_UNAUTH = """
+contract Borrower {
+    IERC20 public token;
+    function onFlashLoan(address initiator, address t, uint256 amount, uint256 fee, bytes calldata data) external returns (bytes32) {
+        token.approve(msg.sender, amount + fee);
+        (bool ok, ) = address(this).call(data);
+        require(ok);
+        return keccak256("ERC3156FlashBorrower.onFlashLoan");
+    }
+}
+"""
+
+# Aave executeOperation with no caller check.
+AAVE_UNAUTH = """
+contract Strategy {
+    function executeOperation(address[] calldata assets, uint256[] calldata amounts, uint256[] calldata premiums, address initiator, bytes calldata params) external returns (bool) {
+        _doArbitrage(params);
+        return true;
+    }
+    function _doArbitrage(bytes calldata) internal {}
+}
+"""
+
+# Uniswap V3 swap callback with no pool verification.
+UNIV3_UNAUTH = """
+contract Router {
+    function uniswapV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) external {
+        (address payer, address tokenIn) = abi.decode(data, (address, address));
+        IERC20(tokenIn).transferFrom(payer, msg.sender, uint256(amount0Delta));
+    }
+}
+"""
+
+# Uniswap V2 flash-swap callback with no pair verification.
+UNIV2_UNAUTH = """
+contract FlashSwap {
+    function uniswapV2Call(address sender, uint256 amount0, uint256 amount1, bytes calldata data) external {
+        _execute(data);
+    }
+    function _execute(bytes calldata) internal {}
+}
+"""
+
+# onFlashLoan that authenticates the caller but never binds the initiator.
+ERC3156_NO_INITIATOR = """
+contract Borrower {
+    address public lender;
+    function onFlashLoan(address initiator, address token, uint256 amount, uint256 fee, bytes calldata data) external returns (bytes32) {
+        require(msg.sender == lender, "untrusted lender");
+        _execute(data);
+        return keccak256("ERC3156FlashBorrower.onFlashLoan");
+    }
+    function _execute(bytes calldata) internal {}
+}
+"""
+
+# executeOperation that authenticates the caller but never binds the initiator.
+AAVE_NO_INITIATOR = """
+contract Strategy {
+    address public immutable POOL;
+    function executeOperation(address[] calldata assets, uint256[] calldata amounts, uint256[] calldata premiums, address initiator, bytes calldata params) external returns (bool) {
+        require(msg.sender == POOL, "not pool");
+        _arb(params);
+        return true;
+    }
+    function _arb(bytes calldata) internal {}
+}
+"""
+
+# ── negatives ─────────────────────────────────────────────────────────────
+
+# ERC-3156 done right: caller AND initiator bound.
+ERC3156_GOOD = """
+contract Borrower {
+    address public lender;
+    function onFlashLoan(address initiator, address token, uint256 amount, uint256 fee, bytes calldata data) external returns (bytes32) {
+        require(msg.sender == lender, "untrusted lender");
+        require(initiator == address(this), "untrusted initiator");
+        _execute(data);
+        return keccak256("ERC3156FlashBorrower.onFlashLoan");
+    }
+    function _execute(bytes calldata) internal {}
+}
+"""
+
+# Aave done right.
+AAVE_GOOD = """
+contract Strategy {
+    address public immutable POOL;
+    function executeOperation(address[] calldata assets, uint256[] calldata amounts, uint256[] calldata premiums, address initiator, bytes calldata params) external returns (bool) {
+        require(msg.sender == POOL, "not pool");
+        require(initiator == address(this), "not initiator");
+        _arb(params);
+        return true;
+    }
+    function _arb(bytes calldata) internal {}
+}
+"""
+
+# Uniswap V3 periphery pattern: the msg.sender == pool check lives inside the
+# CallbackValidation.verifyCallback library helper, not inline. Must stay silent.
+UNIV3_VERIFYCALLBACK = """
+contract Router {
+    address public immutable factory;
+    function uniswapV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) external {
+        SwapCallbackData memory decoded = abi.decode(data, (SwapCallbackData));
+        CallbackValidation.verifyCallback(factory, decoded.poolKey);
+        pay(decoded.tokenIn, decoded.payer, msg.sender, uint256(amount0Delta));
+    }
+}
+"""
+
+# Uniswap V3 mint callback with an inline pool check.
+UNIV3_INLINE = """
+contract Position {
+    address public pool;
+    function uniswapV3MintCallback(uint256 amount0Owed, uint256 amount1Owed, bytes calldata data) external {
+        require(msg.sender == pool, "not pool");
+        _payOwed(amount0Owed, amount1Owed);
+    }
+    function _payOwed(uint256, uint256) internal {}
+}
+"""
+
+# Caller authority delegated to a modifier; initiator bound in the body.
+MODIFIER_GUARD = """
+contract Borrower {
+    address lenderAddr;
+    modifier onlyLender() { require(msg.sender == lenderAddr); _; }
+    function onFlashLoan(address initiator, address token, uint256 amount, uint256 fee, bytes calldata data) external onlyLender returns (bytes32) {
+        require(initiator == address(this));
+        return keccak256("ERC3156FlashBorrower.onFlashLoan");
+    }
+}
+"""
+
+# Balancer receiveFlashLoan (no initiator arg) guarded on the vault.
+BALANCER_GOOD = """
+contract Receiver {
+    address public vault;
+    function receiveFlashLoan(IERC20[] memory tokens, uint256[] memory amounts, uint256[] memory feeAmounts, bytes memory userData) external {
+        require(msg.sender == vault, "not vault");
+        _run(userData);
+    }
+    function _run(bytes memory) internal {}
+}
+"""
+
+# Interface declaration only: no body, so nothing to inspect.
+INTERFACE_ONLY = """
+interface IERC3156FlashBorrower {
+    function onFlashLoan(address initiator, address token, uint256 amount, uint256 fee, bytes calldata data) external returns (bytes32);
+}
+"""
+
+# No callback function anywhere: the fingerprint gate keeps the whole file silent.
+NO_CALLBACK = """
+contract Vault {
+    mapping(address => uint256) public balance;
+    function deposit(uint256 amt) external { balance[msg.sender] += amt; }
+    function withdraw(uint256 amt) external { balance[msg.sender] -= amt; }
+}
+"""
+
+
+def _shapes(src: str) -> set[str]:
+    return {i.shape for i in find_callback_auth_issues([("T.sol", src)])}
+
+
+class TestPositives:
+    def test_erc3156_unauthenticated(self):
+        assert _shapes(ERC3156_UNAUTH) == {"unauthenticated-callback"}
+
+    def test_erc3156_unauth_is_single_finding_not_also_initiator(self):
+        # No caller guard => only the caller finding; the initiator finding is
+        # meaningless (the attacker calls directly and forges initiator too).
+        issues = find_callback_auth_issues([("T.sol", ERC3156_UNAUTH)])
+        assert len(issues) == 1
+        assert issues[0].shape == "unauthenticated-callback"
+
+    def test_aave_unauthenticated(self):
+        assert _shapes(AAVE_UNAUTH) == {"unauthenticated-callback"}
+
+    def test_univ3_unauthenticated(self):
+        assert _shapes(UNIV3_UNAUTH) == {"unauthenticated-callback"}
+
+    def test_univ2_unauthenticated(self):
+        assert _shapes(UNIV2_UNAUTH) == {"unauthenticated-callback"}
+
+    def test_erc3156_caller_ok_initiator_missing(self):
+        assert _shapes(ERC3156_NO_INITIATOR) == {"unverified-flashloan-initiator"}
+
+    def test_aave_caller_ok_initiator_missing(self):
+        assert _shapes(AAVE_NO_INITIATOR) == {"unverified-flashloan-initiator"}
+
+    def test_dex_rationale_names_the_pool(self):
+        issue = next(
+            i for i in find_callback_auth_issues([("T.sol", UNIV3_UNAUTH)]))
+        assert "canonical pool" in issue.rationale
+
+    def test_comment_only_guard_still_flags(self):
+        # strip_noncode blanks comments, so a msg.sender check that lives only in
+        # a comment does not count as a real guard.
+        src = """
+contract Borrower {
+    function onFlashLoan(address initiator, address token, uint256 amount, uint256 fee, bytes calldata data) external returns (bytes32) {
+        // require(msg.sender == lender);  -- TODO: actually add this
+        // require(initiator == address(this));
+        _execute(data);
+        return keccak256("x");
+    }
+    function _execute(bytes calldata) internal {}
+}
+"""
+        assert _shapes(src) == {"unauthenticated-callback"}
+
+
+class TestNegatives:
+    def test_safe_idioms_are_silent(self):
+        for label, src in [
+            ("erc3156-good", ERC3156_GOOD),
+            ("aave-good", AAVE_GOOD),
+            ("univ3-verifyCallback", UNIV3_VERIFYCALLBACK),
+            ("univ3-inline-pool", UNIV3_INLINE),
+            ("modifier-guard", MODIFIER_GUARD),
+            ("balancer-good", BALANCER_GOOD),
+            ("interface-only", INTERFACE_ONLY),
+            ("no-callback", NO_CALLBACK),
+        ]:
+            assert find_callback_auth_issues([(f"{label}.sol", src)]) == [], label
+
+
+class TestFindingMetadata:
+    def test_severity_confidence_tag_line(self):
+        f = next(
+            f for f in scan_findings([("m.sol", ERC3156_UNAUTH)])
+            if f.detector == "unauthenticated-callback")
+        assert f.severity == "high"
+        assert f.confidence == "medium"
+        assert f.description.startswith("[callback-auth]")
+        assert f.line > 0
+
+    def test_initiator_finding_is_medium_low(self):
+        f = next(
+            f for f in scan_findings([("s.sol", AAVE_NO_INITIATOR)])
+            if f.detector == "unverified-flashloan-initiator")
+        assert f.severity == "medium"
+        assert f.confidence == "low"
+
+    def test_issue_to_dict_shape(self):
+        issue = find_callback_auth_issues([("T.sol", AAVE_UNAUTH)])[0]
+        assert set(issue.to_dict()) == {
+            "shape", "file", "line", "snippet", "rationale"}
+        assert issue.snippet == "function executeOperation"
+
+
+class TestFold:
+    def test_fold_appends_a_run(self):
+        data = fold_into_static_analysis(
+            None, scan_findings([("m.sol", ERC3156_UNAUTH)]))
+        run = next(r for r in data["runs"] if r["tool"] == "callback-auth-scan")
+        assert run["findings"]
+
+    def test_fold_preserves_existing_runs(self):
+        base = fold_into_static_analysis(
+            None, scan_findings([("m.sol", ERC3156_UNAUTH)]))
+        merged = fold_into_static_analysis(
+            base, scan_findings([("a.sol", AAVE_UNAUTH)]))
+        assert sum(
+            1 for r in merged["runs"] if r["tool"] == "callback-auth-scan") == 2

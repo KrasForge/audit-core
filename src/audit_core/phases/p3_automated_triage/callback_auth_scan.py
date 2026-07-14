@@ -1,0 +1,228 @@
+"""Phase 3 - flash-loan & DEX pool callback authentication ("receiver-side").
+
+A flash-loan lender or an AMM pool calls back into the *borrower / receiver*
+contract mid-operation, handing it control with attacker-influenced arguments.
+The receiver's callback is therefore a privileged entry point: the lender / pool
+trusts whatever it does, and the receiver in turn must prove the caller really is
+that lender / pool before acting on the callback data. Two receiver-side checks
+are load-bearing and cheap to flag from source:
+
+* **Caller authentication.** The callback must verify ``msg.sender`` is the
+  expected lender / pool. A callback with no caller check at all is directly
+  callable by anyone, who can forge every argument — draining the receiver's
+  token approvals, minting against it, or paying out its balance. This is the
+  receiver-side twin of the Uniswap-V4 ``unlockCallback`` check (``hook_scan``),
+  for the far more common ERC-3156 / Aave / Balancer / Morpho flash-loan
+  callbacks and the Uniswap-V2 / V3 swap / mint / flash callbacks.
+* **Initiator binding (flash loans).** ERC-3156 ``onFlashLoan`` and Aave
+  ``executeOperation`` carry an ``initiator`` argument. Even when the caller is
+  the real lender, a third party can start a flash loan naming the victim as the
+  receiver; the victim's callback then runs with attacker-chosen ``data``. The
+  callback must require ``initiator == address(this)`` (or an allow-listed
+  initiator), or the loan is attacker-initiatable.
+
+The class is behind real losses — unprotected flash-loan callbacks and pool
+callbacks that let a direct caller move the receiver's funds.
+
+Source-level, folds into triage. **Fingerprint-gated**: a file is inspected only
+when it *defines* one of the distinctive callback functions by name, so ordinary
+contracts never trip it. A callback is flagged only when it (1) is one of the
+known callback entry points and (2) its body carries no caller guard — a
+``msg.sender`` comparison, a caller-authority modifier, or the Uniswap-V3
+periphery ``CallbackValidation.verifyCallback`` helper (which does the
+``msg.sender == pool`` check internally). Flash-loan callbacks that pass (2) but
+never bind the ``initiator`` get the lower-severity initiator finding instead.
+
+Known v1 blind spots (documented, not bugs): a caller check delegated to an
+opaque internal helper the pass cannot see (e.g. ``_checkCaller();`` with no
+``msg.sender`` token in the callback body) may read as unguarded; and the
+*semantic* correctness of a guard — that it checks against the **right** pool /
+lender address, not merely *some* address — stays manual review.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+from audit_core.models import (
+    StaticAnalysis,
+    StaticAnalysisFinding,
+    StaticAnalysisRun,
+)
+
+from ._solparse import line_of as _line_of
+from ._solparse import strip_noncode
+
+_FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
+
+# Flash-loan receiver callbacks that carry an ``initiator`` the receiver must
+# bind to itself (ERC-3156 onFlashLoan, Aave executeOperation).
+_FLASHLOAN_INITIATOR_CBS = frozenset({"onFlashLoan", "executeOperation"})
+# Flash-loan receiver callbacks with no initiator argument (Balancer / Morpho
+# and the Uniswap-V3 flash callback); caller authentication is the whole defence.
+_FLASHLOAN_PLAIN_CBS = frozenset({
+    "receiveFlashLoan", "onMorphoFlashLoan", "uniswapV3FlashCallback",
+    "pancakeV3FlashCallback", "algebraFlashCallback",
+})
+# AMM swap / mint callbacks the pool invokes; the receiver must verify the caller
+# is the canonical pool (usually a factory-derived address / verifyCallback).
+_DEX_CBS = frozenset({
+    "uniswapV3SwapCallback", "uniswapV3MintCallback",
+    "pancakeV3SwapCallback", "pancakeV3MintCallback",
+    "algebraSwapCallback", "algebraMintCallback",
+    "uniswapV2Call", "pancakeCall",
+})
+_ALL_CBS = _FLASHLOAN_INITIATOR_CBS | _FLASHLOAN_PLAIN_CBS | _DEX_CBS
+# Fingerprint gate: the file must *define* one of the callbacks by name.
+_CALLBACK_RE = re.compile(
+    r"\bfunction\s+(?:" + "|".join(sorted(_ALL_CBS)) + r")\s*\(")
+
+# A caller guard inside a callback body / signature: a ``msg.sender`` comparison,
+# a require/if on ``msg.sender``, the Uniswap-V3 periphery CallbackValidation
+# helper (its verifyCallback does ``msg.sender == pool`` internally), or a
+# caller-authority modifier (onlyPool / onlyVault / onlyBalancerVault / ...).
+_CALLER_GUARD_RE = re.compile(
+    r"msg\.sender\s*(?:==|!=)"
+    r"|(?:==|!=)\s*msg\.sender"
+    r"|require\s*\(\s*msg\.sender"
+    r"|if\s*\(\s*msg\.sender"
+    r"|verifyCallback|CallbackValidation"
+    r"|only[A-Za-z]*(?:Pool|Vault|Lender|Pair|Manager|Factory|Morpho|Aave|"
+    r"Balancer|Trusted)\w*")
+# The initiator is bound to this contract (or an allow-listed initiator): a
+# comparison involving ``initiator``, a require/if referencing it, or its use as
+# an allow-list mapping key.
+_INITIATOR_GUARD_RE = re.compile(
+    r"\binitiator\b[^;{}]*(?:==|!=)"
+    r"|(?:==|!=)[^;{}]*\binitiator\b"
+    r"|require\s*\([^;]*\binitiator\b"
+    r"|if\s*\([^;{}]*\binitiator\b"
+    r"|\[\s*initiator\s*\]")
+
+
+@dataclass(frozen=True)
+class CallbackAuthIssue:
+    """A pool / lender callback that does not authenticate its caller."""
+
+    shape: str      # unauthenticated-callback | unverified-flashloan-initiator
+    file: str
+    line: int
+    snippet: str
+    rationale: str
+
+    def to_dict(self) -> dict:
+        return {
+            "shape": self.shape,
+            "file": self.file,
+            "line": self.line,
+            "snippet": self.snippet,
+            "rationale": self.rationale,
+        }
+
+
+def _func_bodies(text: str) -> list[tuple[str, str, int]]:
+    """Yield ``(name, signature+body, line)`` for every function with a body.
+
+    The returned text spans ``function`` .. the closing ``}`` so it carries both
+    the modifier list (in the signature) and the body — a caller guard may live
+    in either. Interface / abstract declarations (a ``;`` before any ``{``) are
+    skipped. Mirrors ``hook_scan._func_bodies``.
+    """
+    out: list[tuple[str, str, int]] = []
+    for m in _FUNC_RE.finditer(text):
+        brace = text.find("{", m.end())
+        semi = text.find(";", m.end())
+        if brace == -1 or (semi != -1 and semi < brace):
+            continue
+        depth, j = 0, brace
+        while j < len(text):
+            if text[j] == "{":
+                depth += 1
+            elif text[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        out.append((m.group(1), text[m.start():j + 1], _line_of(text, m.start())))
+    return out
+
+
+_FLASHLOAN_RATIONALE = (
+    "{name} is a flash-loan callback that never verifies msg.sender is the "
+    "lender/pool (no msg.sender comparison, caller-authority modifier or "
+    "verifyCallback); anyone can call it directly with forged arguments and "
+    "drive the contract's approvals/balances")
+_DEX_RATIONALE = (
+    "{name} is an AMM pool callback that never verifies msg.sender is the "
+    "canonical pool (no msg.sender comparison, factory check or verifyCallback); "
+    "a direct caller can forge the callback and move the contract's funds")
+_INITIATOR_RATIONALE = (
+    "{name} verifies the caller but never binds initiator to address(this); a "
+    "third party can start a flash loan naming this contract as receiver, so the "
+    "callback runs on attacker-chosen data — require initiator == address(this)")
+
+
+def find_callback_auth_issues(
+    sources: list[tuple[str, str]],
+) -> list[CallbackAuthIssue]:
+    """Flag pool / lender callbacks that skip caller (or initiator) authentication."""
+    issues: list[CallbackAuthIssue] = []
+    for path, raw in sources:
+        text = strip_noncode(raw)  # blank comments/strings; offsets preserved
+        if not _CALLBACK_RE.search(text):
+            continue
+        for name, body, line in _func_bodies(text):
+            if name not in _ALL_CBS:
+                continue
+            if not _CALLER_GUARD_RE.search(body):
+                rationale = (
+                    _DEX_RATIONALE if name in _DEX_CBS else _FLASHLOAN_RATIONALE
+                ).format(name=name)
+                issues.append(CallbackAuthIssue(
+                    "unauthenticated-callback", path, line,
+                    f"function {name}", rationale))
+            elif name in _FLASHLOAN_INITIATOR_CBS \
+                    and not _INITIATOR_GUARD_RE.search(body):
+                issues.append(CallbackAuthIssue(
+                    "unverified-flashloan-initiator", path, line,
+                    f"function {name}", _INITIATOR_RATIONALE.format(name=name)))
+    return issues
+
+
+# -- static-analysis output --------------------------------------------------
+
+_TAG = "callback-auth"
+_META = {
+    "unauthenticated-callback": ("high", "medium"),
+    "unverified-flashloan-initiator": ("medium", "low"),
+}
+
+
+def scan_findings(sources: list[tuple[str, str]]) -> list[StaticAnalysisFinding]:
+    out: list[StaticAnalysisFinding] = []
+    for issue in find_callback_auth_issues(sources):
+        sev, conf = _META.get(issue.shape, ("medium", "medium"))
+        out.append(StaticAnalysisFinding(
+            detector=issue.shape, severity=sev, file=issue.file, line=issue.line,
+            description=f"[{_TAG}] {issue.rationale}", confidence=conf))
+    return out
+
+
+def scan_repo(repo: Path) -> list[StaticAnalysisFinding]:
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+
+    return scan_findings(gather_sources(Path(repo)))
+
+
+def fold_into_static_analysis(
+    existing: dict | None, findings: list[StaticAnalysisFinding],
+) -> dict:
+    data = dict(existing) if existing else StaticAnalysis().to_dict()
+    runs = list(data.get("runs") or [])
+    runs.append(asdict(StaticAnalysisRun(
+        tool="callback-auth-scan", command="audit-core callback-auth-scan",
+        pathFilters=[], findings=findings)))
+    data["runs"] = runs
+    return data

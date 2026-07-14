@@ -5309,6 +5309,8 @@ _SCAN_SPECS: tuple[tuple[str, tuple[str, ...], str, str, str], ...] = (
      'audit_core.phases.p3_automated_triage.balance_scan', 'balance-scan'),
     ('bridge-scan', (), 'Phase 3.1.17 — cross-chain / bridge safety → static-analysis.json',
      'audit_core.phases.p3_automated_triage.bridge_scan', 'bridge-scan'),
+    ('callback-auth-scan', (), 'Phase 3.1.54 — receiver-side flash-loan / DEX pool callback authentication: a callback the lender/pool invokes (ERC-3156 onFlashLoan, Aave executeOperation, Balancer/Morpho receiveFlashLoan, Uniswap V2/V3 swap/mint/flash callbacks) that never verifies msg.sender is the lender/pool (no msg.sender check, caller-authority modifier or verifyCallback), so anyone can call it directly with forged arguments; plus onFlashLoan/executeOperation that check the caller but never bind initiator == address(this) → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.callback_auth_scan', 'callback-auth-scan'),
     ('checkpoint-scan', (), 'Phase 3.1.46a — governance checkpoint binary-search off-by-one + delegation-not-moved-on-transfer → static-analysis.json',
      'audit_core.phases.p3_automated_triage.checkpoint_scan', 'checkpoint-scan'),
     ('code-hygiene-scan', (), 'Phase 3.1 — code-hygiene class 34: evaluation-order (34.3) + magic-number (34.6) patterns → static-analysis.json',
