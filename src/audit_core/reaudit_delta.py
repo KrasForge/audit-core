@@ -28,9 +28,13 @@ from audit_core.models import canonical_finding_id
 # ── reverse-dependency closure ──────────────────────────────────────────────
 
 # ``import "./X.sol";``  /  ``import {A} from "../lib/X.sol";``  /
-# ``import * as Y from "X.sol";`` — capture the quoted path only.
+# ``import * as Y from "X.sol";``  /  the legacy ``import "./X.sol" as Y;`` (alias
+# *after* the path) — capture the quoted path only. Anything between the closing
+# quote and the terminating ``;`` (e.g. `` as Y``) is tolerated so the legacy
+# aliased form is not dropped, which would silently omit a real importer from the
+# reverse-dependency closure (and thus from a PR diff re-scan).
 _IMPORT_RE = re.compile(
-    r'import\s+(?:[^"\';]*?\bfrom\s+)?["\']([^"\']+)["\']\s*;',
+    r'import\s+(?:[^"\';]*?\bfrom\s+)?["\']([^"\']+)["\'][^;]*;',
 )
 
 

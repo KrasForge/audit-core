@@ -68,8 +68,13 @@ def verify_submodules(repo: Path) -> list[SubmoduleEntry]:
         line = line.strip()
         if not line:
             continue
-        # Format: " <hash> <path> (<desc>)" or "+<hash> <path> (<desc>)"
-        modified = line.startswith("+")
+        # git submodule status prefixes the SHA with the working state: a clean
+        # entry (checked out at the pinned SHA) starts with the hex SHA itself
+        # (the leading space was stripped above), while '+' (checked out at a
+        # different SHA), '-' (not initialized) and 'U' (merge conflict) all mean
+        # the checkout does not match the pin. Only the clean state is verified —
+        # the old ``startswith("+")`` test marked '-'/'U' entries verified=True.
+        unverified = line[:1] in "+-U"
         parts = line.lstrip("+-U ").split(None, 2)
         if len(parts) >= 2:
             sha = parts[0]
@@ -77,7 +82,7 @@ def verify_submodules(repo: Path) -> list[SubmoduleEntry]:
             entries.append(SubmoduleEntry(
                 path=path,
                 pinnedTo=sha,
-                verified=not modified,
+                verified=not unverified,
             ))
     return entries
 

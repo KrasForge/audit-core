@@ -46,14 +46,27 @@ def _kv(key: str, value: object) -> str:
     return f"**{key}:** {value}"
 
 
+def _cell(value: object) -> str:
+    """Render one table cell safely for a GitHub-Flavored-Markdown table.
+
+    Neutralises the two characters that break a table row: an unescaped ``|``
+    (ends the cell — even inside backticks) and a newline (splits the row into a
+    broken second line). Ordinary machine-generated detector text — a description
+    like ``reorder a | b`` or ``dict | None``, a multi-line snippet — then renders
+    as one intact cell instead of spilling extra columns or shattering the table.
+    """
+    text = str(value).replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+    return text.replace("|", "\\|")
+
+
 def _table(headers: list[str], rows: list[list[str]]) -> str:
     if not rows:
         return "_None._\n"
     lines: list[str] = []
-    lines.append("| " + " | ".join(headers) + " |")
+    lines.append("| " + " | ".join(_cell(h) for h in headers) + " |")
     lines.append("| " + " | ".join("---" for _ in headers) + " |")
     for row in rows:
-        lines.append("| " + " | ".join(str(c) for c in row) + " |")
+        lines.append("| " + " | ".join(_cell(c) for c in row) + " |")
     return "\n".join(lines) + "\n"
 
 

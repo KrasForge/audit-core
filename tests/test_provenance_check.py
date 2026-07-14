@@ -131,16 +131,20 @@ def test_verify_submodules_parsed(tmp_path: Path) -> None:
             stdout=(
                 " abc123 lib/openzeppelin-contracts (v5.0.0)\n"
                 "+def456 lib/solmate (v7)\n"
+                "-aaa111 lib/uninitialized\n"
+                "Ubbb222 lib/conflicted\n"
             ),
             stderr="",
         )
         entries = verify_submodules(tmp_path)
-    assert len(entries) == 2
-    assert entries[0].path == "lib/openzeppelin-contracts"
-    assert entries[0].pinnedTo == "abc123"
-    assert entries[0].verified is True
-    assert entries[1].path == "lib/solmate"
-    assert entries[1].verified is False  # '+' prefix = modified
+    by_path = {e.path: e for e in entries}
+    assert len(entries) == 4
+    assert by_path["lib/openzeppelin-contracts"].pinnedTo == "abc123"
+    assert by_path["lib/openzeppelin-contracts"].verified is True  # clean, at pin
+    assert by_path["lib/solmate"].verified is False  # '+' = other SHA
+    # '-' (not initialized) and 'U' (merge conflict) cannot be verified as pinned
+    assert by_path["lib/uninitialized"].verified is False
+    assert by_path["lib/conflicted"].verified is False
 
 
 def test_verify_submodules_no_submodules(tmp_path: Path) -> None:

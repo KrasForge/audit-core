@@ -69,10 +69,15 @@ def _category(value: object) -> str:
 def _compatible(template_value: object, actual: object) -> bool:
     """True if *actual* keeps the template value's JSON category.
 
-    ``null`` is always allowed (an unfilled field). A template default of ``0``
-    permits any number; empty string permits any string; etc.
+    ``null`` on *either* side is an unfilled placeholder and is always allowed: a
+    ``null`` *actual* is a field left unset, and a ``null`` *template* default is
+    a typeless placeholder the producer fills with the field's real value (many
+    optional summary fields are ``X | None`` defaulting to ``null`` — e.g.
+    ``mutationSummary``/``forkSummary`` objects, ``mutationScore`` a float). A
+    template default of ``0`` permits any number; empty string permits any
+    string; etc.
     """
-    if actual is None:
+    if actual is None or template_value is None:
         return True
     tcat = _category(template_value)
     acat = _category(actual)
