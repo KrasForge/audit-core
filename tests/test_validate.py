@@ -74,6 +74,18 @@ class TestTemplateShapeChecks:
         result = validate_audit_output(out)
         assert result["errorCount"] == 0
 
+    def test_null_default_field_filled_is_ok(self, tmp_path):
+        # A template default of null is a typeless placeholder; a real run fills
+        # it with the field's actual value (mutationSummary/forkSummary objects,
+        # mutationScore a float). Filling a null default must NOT read as drift.
+        out = _init(tmp_path)
+        _write(out / "p5_dynamic_analysis" / "test-results.json",
+               lambda d: d.__setitem__("mutationSummary", {"killed": 3, "total": 5}))
+        _write(out / "p8_reporting" / "coverage.json",
+               lambda d: d.__setitem__("mutationScore", 0.82))
+        result = validate_audit_output(out)
+        assert result["errorCount"] == 0, result["issues"]
+
 
 class TestInvariantChecks:
     def test_topbugclasses_must_be_objects(self, tmp_path):
