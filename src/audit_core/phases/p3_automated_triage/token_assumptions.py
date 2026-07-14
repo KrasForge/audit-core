@@ -13,7 +13,7 @@ from dataclasses import dataclass
 
 from ._solparse import line_of as _line_of
 from ._solparse import strip_noncode
-from .account_compat_scan import is_erc721_transfer_line
+from .account_compat_scan import is_erc721_approve_line, is_erc721_transfer_line
 
 # transferFrom (3 args) or transfer with two args (an ERC20 transfer, not the
 # 1-arg address.transfer ether send).
@@ -105,6 +105,8 @@ def find_token_issues(sources: list[tuple[str, str]]) -> list[TokenIssue]:
             if (not _APPROVE_RE.search(line) or _SAFE_APPROVE_RE.search(line)
                     or _ZERO_APPROVE_RE.search(line)):
                 continue
+            if is_erc721_approve_line(line):
+                continue  # ERC721 approve(to, tokenId) returns void, not an allowance
             issues.append(TokenIssue(
                 "unsafe-approve", path, i, line.strip()[:120],
                 "raw approve to a non-zero amount; missing-return tokens fail "

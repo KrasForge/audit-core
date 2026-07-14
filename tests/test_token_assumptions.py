@@ -98,6 +98,16 @@ class TestUnsafeApprove:
         assert "unsafe-approve" not in _shapes(
             "function f() external { IERC20(t).approve(spender, 0); }")
 
+    def test_erc721_approve_not_flagged(self):
+        # ERC721 approve(to, tokenId) returns void: no allowance, no return value,
+        # so the ERC20 unsafe-approve concerns do not apply.
+        assert "unsafe-approve" not in _shapes(
+            "function f() external { IERC721(nft).approve(operator, tokenId); }")
+
+    def test_erc721_approve_tokenid_arg_not_flagged(self):
+        assert "unsafe-approve" not in _shapes(
+            "function f() external { nft.approve(spender, tokenId); }")
+
 
 class TestErc777:
     def test_tokens_received_hook_flags(self):
