@@ -169,6 +169,34 @@ contract Trader {
 }
 """
 
+# Transitive resolution: a helper that only forwards to another helper which
+# reads the spot, and a spot local carried through a chain of assignments.
+FORWARDING_HELPER = """
+contract Trader {
+    function _inner(uint256 a) internal view returns (uint256) {
+        (uint160 sqrtPriceX96,,,,,,) = pool.slot0();
+        return uint256(sqrtPriceX96);
+    }
+    function _quote(uint256 a) internal view returns (uint256) { return _inner(a); }
+    function go(uint256 amtIn) external {
+        uint256 minOut = _quote(amtIn);
+        router.swapExactTokensForTokens(amtIn, minOut, path, to, dl);
+    }
+}
+"""
+
+DEEP_LOCAL_CHAIN = """
+contract Trader {
+    function go(uint256 amtIn) external {
+        (uint112 r0, uint112 r1,) = pair.getReserves();
+        uint256 a = r1;
+        uint256 b = a;
+        uint256 minOut = b;
+        router.swapExactTokensForTokens(amtIn, minOut, path, to, dl);
+    }
+}
+"""
+
 POSITIVES = {
     "inline-getAmountsOut": INLINE_GETAMOUNTSOUT,
     "resolved-previewRedeem": RESOLVED_PREVIEW_REDEEM,
@@ -183,6 +211,8 @@ POSITIVES = {
     "tuple-quoter-arith": TUPLE_QUOTER_ARITH,
     "local-helper-slot0": LOCAL_HELPER_SLOT0,
     "local-helper-inline": LOCAL_HELPER_INLINE,
+    "forwarding-helper": FORWARDING_HELPER,
+    "deep-local-chain": DEEP_LOCAL_CHAIN,
 }
 
 # ── negatives: idioms that must NOT fire ────────────────────────────────────
@@ -290,6 +320,35 @@ contract SafeTrader {
 }
 """
 
+# Transitive resolution must not lose the oracle exclusion: a forwarding helper
+# chain that terminates in an oracle read stays quiet.
+FORWARDING_HELPER_ORACLE = """
+contract SafeTrader {
+    function _inner(uint256 a) internal view returns (uint256) {
+        (, int256 px,,,) = feed.latestRoundData();
+        return uint256(px);
+    }
+    function _quote(uint256 a) internal view returns (uint256) { return _inner(a); }
+    function go(uint256 amtIn) external {
+        uint256 minOut = _quote(amtIn);
+        router.swapExactTokensForTokens(amtIn, minOut, path, to, dl);
+    }
+}
+"""
+
+# Mutually-recursive helpers with no spot read must terminate and stay quiet
+# (the hop bound / seen-set guards against runaway recursion).
+CYCLIC_HELPERS = """
+contract SafeTrader {
+    function _a(uint256 x) internal returns (uint256) { return _b(x); }
+    function _b(uint256 x) internal returns (uint256) { return _a(x); }
+    function go(uint256 amtIn) external {
+        uint256 minOut = _a(amtIn);
+        router.swapExactTokensForTokens(amtIn, minOut, path, to, dl);
+    }
+}
+"""
+
 NEGATIVES = {
     "param-minout": PARAM_MINOUT,
     "oracle-anchored": ORACLE_ANCHORED,
@@ -300,6 +359,8 @@ NEGATIVES = {
     "unrelated-tuple-param-bound": UNRELATED_TUPLE_PARAM_BOUND,
     "local-helper-oracle": LOCAL_HELPER_ORACLE,
     "local-helper-param": LOCAL_HELPER_PARAM,
+    "forwarding-helper-oracle": FORWARDING_HELPER_ORACLE,
+    "cyclic-helpers": CYCLIC_HELPERS,
 }
 
 

@@ -142,6 +142,20 @@ contract StakingRewards {
 }
 """
 
+# The mutation is delegated to a same-file function invoked via this.doDeposit()
+# (an external self-call). The call token still resolves to the local body, so
+# the unsynced mutation is caught — this pins that this.foo() is not a blind spot.
+THISCALL_DELEGATE_UNSYNCED = """
+contract Farm {
+    struct UserInfo { uint256 amount; }
+    mapping(address => UserInfo) public userInfo;
+    uint256 public accRewardPerShare;
+    function updatePool() public { accRewardPerShare += 1; }
+    function deposit(uint256 amt) external { this.doDeposit(amt); }
+    function doDeposit(uint256 amt) public { userInfo[msg.sender].amount += amt; }
+}
+"""
+
 # ── negatives ─────────────────────────────────────────────────────────────
 
 # Synthetix done right: the updateReward modifier syncs before the mutation.
@@ -342,6 +356,13 @@ class TestPositives:
         assert len(issues) == 1
         assert issues[0].shape == "unsynced-reward-claim"
         assert issues[0].snippet == "getReward(...)"
+
+    def test_thiscall_delegated_mutation_unsynced(self):
+        # A same-file mutation reached via this.doDeposit() is still resolved.
+        issues = find_accrual_issues([("f.sol", THISCALL_DELEGATE_UNSYNCED)])
+        assert len(issues) == 1
+        assert issues[0].shape == "unsynced-reward-accrual"
+        assert issues[0].snippet == "deposit(...)"
 
     def test_finding_metadata(self):
         f = next(

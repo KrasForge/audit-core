@@ -34,9 +34,12 @@ reserves shape is caught while an oracle-anchored ``minOut = amountIn *
 uint256(px) / 1e8`` stays quiet. A bound produced by a **local** helper
 (``minOut = _quote(...)``) is resolved by classifying that helper's body, so a
 helper that reads a spot source is caught and one that reads an oracle stays
-quiet. A helper in an **imported** file whose source is unavailable, a helper
-that only forwards to another helper, and resolution past two local hops, remain
-documented blind spots.
+quiet. Resolution is transitive up to a small hop bound — through chained local
+assignments (``a = reserve; b = a; minOut = f(b)``) and forwarding helpers
+(``_quote`` -> ``_inner`` -> ``slot0()``). The remaining blind spot is a spot
+read in an **imported** file whose source is not in the analysed set (a helper
+or library defined in the same file *is* resolved) — an inherent limit of
+single-file analysis, not a resolution-depth gap.
 """
 
 from __future__ import annotations
@@ -196,20 +199,60 @@ def _local_func_bodies(text: str) -> dict[str, str]:
     return out
 
 
-def _calls_spot_helper(expr: str, funcs: dict[str, str]) -> bool:
-    """True when *expr* calls a local function whose body reads a spot source.
+# Bound on transitive resolution — through forwarding helpers and chained local
+# assignments. Realistic min-out code is a short chain; the bound also stops
+# runaway recursion on cyclic helpers / self-referential assignments.
+_MAX_HOPS = 4
+
+
+def _calls_spot_helper(expr: str, funcs: dict[str, str], depth: int = 0) -> bool:
+    """True when *expr* calls a local function that (transitively) reads a spot.
 
     Only bare local calls (``_quote(...)``) are resolved; a member call
-    (``vault.previewRedeem(...)``) is skipped because the spot-name classifier
-    already handles it. The helper body is classified with the same
-    spot-vs-oracle rule, so a helper that reads an oracle/TWAP stays quiet. One
-    level deep — a helper that only forwards to another helper is not followed.
+    (``vault.previewRedeem(...)``) is left to the spot-name classifier, and a
+    ``this.foo()`` self-call is a member call too. A helper that merely forwards
+    to another local helper (``_quote`` -> ``_inner`` -> ``slot0()``) is followed
+    up to ``_MAX_HOPS`` deep; a helper that reads an oracle/TWAP stays quiet
+    (same spot-vs-oracle rule).
     """
+    if depth >= _MAX_HOPS:
+        return False
     for m in re.finditer(r"\b(\w+)\s*\(", expr):
         if m.start() > 0 and expr[m.start() - 1] == ".":
-            continue  # member call, not a local helper
+            continue  # member / this. call, not a local helper
         body = funcs.get(m.group(1))
-        if body is not None and _spot_derived(body):
+        if body is None:
+            continue
+        if _spot_derived(body) or _calls_spot_helper(body, funcs, depth + 1):
+            return True
+    return False
+
+
+def _rhs_is_spot(
+    rhs: str, text: str, lo: int, hi: int, funcs: dict[str, str],
+    depth: int, seen: set[str],
+) -> bool:
+    """Is *rhs* (transitively, bounded) derived from an in-tx spot read?
+
+    Resolves a spot read reached through chained local assignments
+    (``a = reserve; b = a; minOut = amountIn * b``) and forwarding helpers, up
+    to ``_MAX_HOPS`` hops. Each step reuses the spot-vs-oracle rule, so an
+    oracle-anchored chain resolves to a non-spot source and stays quiet. ``seen``
+    visits each local once — enough because a local's binding is the same on
+    every path — which also bounds cyclic assignments.
+    """
+    if _spot_derived(rhs) or ("(" in rhs and _calls_spot_helper(rhs, funcs)):
+        return True
+    if depth >= _MAX_HOPS:
+        return False
+    for ident in set(_ANY_IDENT_RE.findall(rhs)):
+        if ident in seen:
+            continue
+        seen.add(ident)
+        inner = _resolve_local(ident, text, lo, hi)
+        if inner is not None and _rhs_is_spot(
+            inner, text, lo, hi, funcs, depth + 1, seen
+        ):
             return True
     return False
 
@@ -235,18 +278,11 @@ def _bound_is_spoofable(
         rhs = _resolve_local(m.group(1), text, lo, hi)
         if rhs is None:
             return False
-        if _spot_derived(rhs) or _calls_spot_helper(rhs, funcs):
-            return True
-        # Second hop: the bound is arithmetic over locals rather than a spot
-        # read itself (``(uint112 r0, uint112 r1,) = pair.getReserves(); minOut =
-        # amountIn * r1 / r0``). If any local the RHS reads resolves to a
-        # (non-oracle) spot read, the bound still tracks the manipulated pool. An
-        # oracle-anchored local resolves to a non-spot RHS, so the correct
-        # ``minOut = amountIn * uint256(px) / 1e8`` pattern stays quiet.
-        for ident in set(_ANY_IDENT_RE.findall(rhs)):
-            inner = _resolve_local(ident, text, lo, hi)
-            if inner is not None and _spot_derived(inner):
-                return True
+        # Resolve the bound transitively: a spot read reached through chained
+        # locals (``(uint112 r0, uint112 r1,) = pair.getReserves(); a = r1;
+        # minOut = amountIn * a / r0``) or a forwarding helper. Oracle-anchored
+        # chains resolve to a non-spot source and stay quiet.
+        return _rhs_is_spot(rhs, text, lo, hi, funcs, 1, {m.group(1)})
     return False
 
 

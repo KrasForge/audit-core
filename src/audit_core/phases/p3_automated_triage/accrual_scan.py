@@ -44,9 +44,11 @@ accumulator. Cross-function inlining and the sync-before check apply the same
 way, so a claim that syncs (modifier or call) before reading the owed amount
 stays silent.
 
-Known v1 blind spots (documented, not bugs): a mutation or owed-amount read
-reached only through an external ``this.foo()`` call or an imported library whose
-source the pass cannot inline (same-file helpers *are* inlined).
+Known v1 blind spot (documented, not a bug): a mutation or owed-amount read
+reached only through an imported library or base contract whose source is not in
+the analysed set — an inherent limit of single-file analysis. A helper defined in
+the *same* file is inlined, including one invoked via ``this.foo()`` (the call
+token resolves to the local body regardless of the ``this.`` receiver).
 """
 
 from __future__ import annotations
