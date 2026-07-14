@@ -13,6 +13,7 @@ from dataclasses import dataclass
 
 from ._solparse import line_of as _line_of
 from ._solparse import strip_noncode
+from .account_compat_scan import is_erc721_transfer_line
 
 # transferFrom (3 args) or transfer with two args (an ERC20 transfer, not the
 # 1-arg address.transfer ether send).
@@ -88,6 +89,8 @@ def find_token_issues(sources: list[tuple[str, str]]) -> list[TokenIssue]:
         for i, line in enumerate(text.splitlines(), 1):
             if _SAFE_RE.search(line) or not _TRANSFER_RE.search(line):
                 continue
+            if is_erc721_transfer_line(line):
+                continue  # ERC721 transferFrom returns void: no boolean to check
             if _CONSUMED_RE.search(line):
                 continue
             issues.append(TokenIssue(

@@ -31,6 +31,16 @@ _ERC721_HINT = re.compile(r"\bI?ERC721[A-Za-z0-9]*\s*\(")
 _TOKENID_ARG = re.compile(
     r",\s*(?:tokenId|_tokenId|tokenID|nftId|_nftId|id|_id)\s*\)")
 
+
+def is_erc721_transfer_line(line: str) -> bool:
+    """True if this line is an NFT move via ``transferFrom`` (ERC721), not an
+    ERC20 transfer. ERC721's ``transferFrom`` returns nothing, so callers that
+    reuse this must not treat the line as an unchecked-return ERC20 call. Shared
+    with the ERC20 unchecked-transfer pass to keep the two classifications of the
+    same line mutually exclusive."""
+    return bool(_TRANSFERFROM.search(line) and (
+        _ERC721_HINT.search(line) or _TOKENID_ARG.search(line)))
+
 # Signature recovery, and the tokens that show an EIP-1271 path is present.
 _ECRECOVER = re.compile(r"\becrecover\s*\(")
 _ERC1271 = re.compile(
@@ -64,8 +74,7 @@ def find_account_compat_issues(
     issues: list[AccountCompatIssue] = []
     for path, text in sources:
         for lineno, line in enumerate(text.splitlines(), start=1):
-            if _TRANSFERFROM.search(line) and (
-                    _ERC721_HINT.search(line) or _TOKENID_ARG.search(line)):
+            if is_erc721_transfer_line(line):
                 issues.append(AccountCompatIssue(
                     "unsafe-erc721-transfer", path, lineno, line.strip()[:120],
                     "NFT moved with transferFrom, not safeTransferFrom; it skips "

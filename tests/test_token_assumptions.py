@@ -36,6 +36,29 @@ class TestUncheckedTransfer:
             "function f() external { bool ok = IERC20(t).transfer(to, amount); }")
 
 
+class TestErc721NotUncheckedTransfer:
+    # An ERC721 transferFrom returns void, so it has no boolean to check; the
+    # unsafe-erc721-transfer detector owns that line. Flagging it as an ERC20
+    # unchecked-transfer is a false positive (surfaced by the detector benchmark).
+    def test_ierc721_cast_not_flagged(self):
+        assert "unchecked-transfer" not in _shapes(
+            "function f() external { IERC721(nft).transferFrom(msg.sender, to, tokenId); }")
+
+    def test_erc721_cast_not_flagged(self):
+        assert "unchecked-transfer" not in _shapes(
+            "function f() external { ERC721(nft).transferFrom(a, b, tokenId); }")
+
+    def test_tokenid_named_arg_not_flagged(self):
+        # No explicit cast, but the id-named final argument marks it as an NFT move.
+        assert "unchecked-transfer" not in _shapes(
+            "function f() external { nft.transferFrom(from_, to, tokenId); }")
+
+    def test_erc20_transfer_from_still_flagged(self):
+        # Guard against over-exclusion: a plain ERC20 transferFrom still fires.
+        assert "unchecked-transfer" in _shapes(
+            "function f() external { IERC20(t).transferFrom(a, b, amount); }")
+
+
 class TestFeeOnTransfer:
     def test_credit_without_measure_flags(self):
         src = """
