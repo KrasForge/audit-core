@@ -36,11 +36,57 @@ class TestUncheckedTransfer:
             "function f() external { bool ok = IERC20(t).transfer(to, amount); }")
 
 
+class TestErc721NotUncheckedTransfer:
+    # An ERC721 transferFrom returns void, so it has no boolean to check; the
+    # unsafe-erc721-transfer detector owns that line. Flagging it as an ERC20
+    # unchecked-transfer is a false positive (surfaced by the detector benchmark).
+    def test_ierc721_cast_not_flagged(self):
+        assert "unchecked-transfer" not in _shapes(
+            "function f() external { IERC721(nft).transferFrom(msg.sender, to, tokenId); }")
+
+    def test_erc721_cast_not_flagged(self):
+        assert "unchecked-transfer" not in _shapes(
+            "function f() external { ERC721(nft).transferFrom(a, b, tokenId); }")
+
+    def test_tokenid_named_arg_not_flagged(self):
+        # No explicit cast, but the id-named final argument marks it as an NFT move.
+        assert "unchecked-transfer" not in _shapes(
+            "function f() external { nft.transferFrom(from_, to, tokenId); }")
+
+    def test_erc20_transfer_from_still_flagged(self):
+        # Guard against over-exclusion: a plain ERC20 transferFrom still fires.
+        assert "unchecked-transfer" in _shapes(
+            "function f() external { IERC20(t).transferFrom(a, b, amount); }")
+
+
 class TestFeeOnTransfer:
     def test_credit_without_measure_flags(self):
         src = """
         function deposit(uint256 amount) external {
             require(IERC20(t).transferFrom(msg.sender, address(this), amount), "f");
+            balances[msg.sender] += amount;
+        }
+        """
+        assert "fee-on-transfer" in _shapes(src)
+
+    def test_nft_stake_not_flagged(self):
+        # An ERC721 stake credits a token count (+= 1); NFTs have no
+        # fee-on-transfer / rebasing semantics, so this must stay quiet.
+        src = """
+        function stake(uint256 tokenId) external {
+            IERC721(nft).transferFrom(msg.sender, address(this), tokenId);
+            stakedCount[msg.sender] += 1;
+        }
+        """
+        assert "fee-on-transfer" not in _shapes(src)
+
+    def test_mixed_nft_and_erc20_still_flags(self):
+        # A body with both an NFT move and a real ERC20 transferFrom is still a
+        # fee-on-transfer risk on the fungible leg.
+        src = """
+        function f(uint256 tokenId, uint256 amount) external {
+            IERC721(nft).transferFrom(msg.sender, address(this), tokenId);
+            IERC20(t).transferFrom(msg.sender, address(this), amount);
             balances[msg.sender] += amount;
         }
         """
@@ -74,6 +120,16 @@ class TestUnsafeApprove:
     def test_zero_reset_is_quiet(self):
         assert "unsafe-approve" not in _shapes(
             "function f() external { IERC20(t).approve(spender, 0); }")
+
+    def test_erc721_approve_not_flagged(self):
+        # ERC721 approve(to, tokenId) returns void: no allowance, no return value,
+        # so the ERC20 unsafe-approve concerns do not apply.
+        assert "unsafe-approve" not in _shapes(
+            "function f() external { IERC721(nft).approve(operator, tokenId); }")
+
+    def test_erc721_approve_tokenid_arg_not_flagged(self):
+        assert "unsafe-approve" not in _shapes(
+            "function f() external { nft.approve(spender, tokenId); }")
 
 
 class TestErc777:

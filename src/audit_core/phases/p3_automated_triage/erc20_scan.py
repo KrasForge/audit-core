@@ -18,6 +18,7 @@ import re
 from dataclasses import dataclass
 
 from ._solparse import line_of as _line_of
+from .account_compat_scan import is_erc721_approve_line, is_erc721_transfer_line
 
 # A bare statement whose first token is the call itself: preceded by a statement
 # boundary (start of line, ``;``, ``{`` or ``}``), so a ``require(...)`` wrapper,
@@ -82,6 +83,10 @@ def find_erc20_issues(sources: list[tuple[str, str]]) -> list[ERC20Issue]:
             method = m.group("method")
             if _top_level_args(m.group("args")) != _ERC20_ARITY[method]:
                 continue  # wrong arity: an ETH send, not this ERC20 call
+            # ERC721 shares transferFrom(from,to,tokenId) and approve(to,tokenId);
+            # both return void, so they carry no unchecked-return concern.
+            if is_erc721_transfer_line(m.group(0)) or is_erc721_approve_line(m.group(0)):
+                continue
             # The match may begin at the boundary char; anchor the line at the
             # receiver so the reported line is the statement itself.
             recv_pos = m.start("recv")

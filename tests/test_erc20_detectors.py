@@ -103,6 +103,33 @@ def test_eth_send_quiet():
     assert _shapes(ETH_SEND) == set()
 
 
+NFT_TRANSFERFROM = """
+contract C {
+    function move(address to, uint256 tokenId) external {
+        nft.transferFrom(msg.sender, to, tokenId);
+    }
+}
+"""
+
+NFT_APPROVE = """
+contract C {
+    function grant(address operator, uint256 tokenId) external {
+        nft.approve(operator, tokenId);
+    }
+}
+"""
+
+
+def test_nft_transferfrom_quiet():
+    # ERC721 transferFrom(from, to, tokenId) returns void: no boolean to check.
+    assert _shapes(NFT_TRANSFERFROM) == set()
+
+
+def test_nft_approve_quiet():
+    # ERC721 approve(to, tokenId) returns void: not an ERC20 allowance.
+    assert _shapes(NFT_APPROVE) == set()
+
+
 def test_line_and_snippet_reported():
     issues = find_erc20_issues([("C.sol", UNCHECKED_TRANSFER)])
     assert len(issues) == 1

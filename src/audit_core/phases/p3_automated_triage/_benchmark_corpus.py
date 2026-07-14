@@ -96,6 +96,7 @@ contract C {
     _c("account_erc721", """
 contract C {
     function move(address nft, address to, uint256 tokenId) external {
+        IERC721(nft).approve(to, tokenId);
         IERC721(nft).transferFrom(msg.sender, to, tokenId);
     }
 }
