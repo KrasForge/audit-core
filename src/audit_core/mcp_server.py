@@ -1921,6 +1921,30 @@ _SCAN_TOOL_SPECS: tuple[tuple[str, str, str], ...] = (
      'Phase 3.1.9 — Access control (unprotected init, tx.origin auth, unguarded setters).'),
     ('arithmetic_scan', 'audit_core.phases.p3_automated_triage.arithmetic_scan',
      'Phase 3.1.8 — Arithmetic safety (unsafe downcast / truncation).'),
+    ('array_length_scan', 'audit_core.phases.p3_automated_triage.array_length_scan',
+     'Phase 3.1.55 — Parallel-array length mismatch. Flags a function that '
+     'iterates two or more co-indexed dynamic-array arguments (a[i], b[i]) in a '
+     'loop with no length-equality check, so a caller passing arrays of '
+     'different lengths reverts the batch partway (griefing) or, under unchecked '
+     'indexing, pairs mismatched elements. Generalises nft_scan\'s '
+     'ERC-1155-specific check to airdrop / batch-transfer / governance-execute '
+     'entry points; the ERC-1155 *batch* ids/amounts case is left to nft_scan.'),
+    ('pause_coverage_scan', 'audit_core.phases.p3_automated_triage.pause_coverage_scan',
+     'Phase 3.1.56 — Pause coverage. In a contract that pause-gates at least one '
+     'function, flags a permissionless, value-moving external/public function '
+     'that omits the pause guard (no whenNotPaused / require(!paused())), so the '
+     'emergency stop does not halt this drain path during an incident. '
+     'Access-controlled admin paths and unpause/rescue/recover/emergency names '
+     'are excluded. Per-function complement to emergency_scan.'),
+    ('codeless_call_scan', 'audit_core.phases.p3_automated_triage.codeless_call_scan',
+     'Phase 3.1.57 — Call to a codeless address ("phantom function"). Flags a '
+     'low-level call/staticcall that encodes a function invocation and checks '
+     'its success bool but never verifies the target has code; a call to an EOA '
+     '/ not-yet-deployed / post-selfdestruct address returns success=true with '
+     'empty returndata, so the require passes against a silent no-op. Distinct '
+     'from lowlevel_scan (which flags unchecked returns); targets that are '
+     'address(this) / immutable / newly-constructed, or guarded by a '
+     'code.length / isContract / Address helper check, are excluded.'),
 )
 
 

@@ -97,6 +97,17 @@ state with no caller check.
 Flags a contract that can be paused but never unpaused (funds freeze forever) and
 a pause entry point with no authorization (anyone griefs the protocol to a halt).
 
+**`pause_coverage_scan`** — tag `pause-coverage`. Advisory; opt-in (not in `scan-all`).
+`unpausable-value-path` (M/L).
+In a contract that pause-gates at least one function, flags a permissionless,
+value-moving external/public function that omits the guard (no `whenNotPaused` /
+`require(!paused())`), so the emergency stop misses that drain path during an incident.
+Access-controlled admin paths and `unpause`/`rescue`/`recover`/`emergency` names are
+excluded. Advisory because leaving a value path live while paused (e.g. letting users
+withdraw their *own* funds) is often intentional and lexically indistinguishable from a
+forgotten guard — so it is a standalone pass, not folded into the zero-false-positive
+`scan-all` aggregate. Per-function complement to `emergency_scan`.
+
 ## Upgradeability & proxy
 
 **`proxy_scan`** — tag `proxy-safety`. The proxy bug class.
@@ -146,6 +157,15 @@ suite below).*
 Flags a loop bound by a user-growable state array (iteration cost climbs to a gas
 brick) and an external transfer/call inside a loop (one reverting recipient bricks
 the batch).
+
+**`array_length_scan`** — tag `array-length`. Parallel-array length mismatch (55).
+`mismatched-array-length` (M/M).
+Flags a function that iterates two or more co-indexed dynamic-array arguments
+(`a[i]`, `b[i]`) in a loop with no `require(a.length == b.length)`, so a caller passing
+arrays of different lengths reverts the batch partway (griefing / batch DoS) or, under
+`unchecked`/assembly indexing, pairs mismatched elements — airdrop / batch-transfer /
+governance-`execute` entry points. Generalises `nft_scan`'s ERC-1155-specific
+`erc1155-length-mismatch`; the ERC-1155 `*batch*` ids/amounts case is left to `nft_scan`.
 
 **`gas_scan`** — tag `gas-griefing`. Two gas-shaped bugs.
 `fixed-gas-stipend` (M/M) · `unbounded-returndata-copy` (L/L).
@@ -487,6 +507,16 @@ external call while holding standing approvals (crafted calldata moves a third p
 approved balance — the recurring approval-drainer); a permissionless balance sweep; and
 a `payable` `multicall`/`batch` that `delegatecall`s `address(this)` in a loop, so every
 sub-call observes the full `msg.value` (one deposit credited N times).
+
+**`codeless_call_scan`** — tag `codeless-call`. Call to a codeless address (57).
+`unchecked-call-target-existence` (M/L).
+Flags a low-level `call`/`staticcall` that encodes a function invocation and checks its
+success bool but never verifies the target has code; a call to an EOA / not-yet-deployed
+/ post-`selfdestruct` address returns `success == true` with empty returndata, so the
+`require(ok)` passes against a silent no-op (the caller credits a transfer that never
+ran). Distinct from `lowlevel_scan`'s unchecked-return shape (here the bool *is*
+checked); `address(this)` / `immutable` / `new`-constructed targets and
+`code.length`/`isContract`/OpenZeppelin-`Address` guards are excluded.
 
 **`encoding_scan`** — tag `encoding-safety`. Assembly/encoding + EIP-712 struct-hashing
 (9.13–9.15).

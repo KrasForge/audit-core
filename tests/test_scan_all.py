@@ -53,7 +53,13 @@ def test_registry_covers_expected_tools():
 #   * code_hygiene_scan   — informational hygiene (magic numbers, evaluation
 #   * process_defect_scan   order, missing NatSpec) that fires on clean idiomatic
 #                           Solidity; opt-in standalone passes, not aggregated.
-_INTENTIONALLY_UNREGISTERED = {"vyper_scan", "code_hygiene_scan", "process_defect_scan"}
+#   * pause_coverage_scan — advisory: a permissionless value path left unpaused is
+#                           often intentional (users withdrawing their own funds
+#                           while paused), indistinguishable at the source level
+#                           from a forgotten guard; opt-in standalone.
+_INTENTIONALLY_UNREGISTERED = {
+    "vyper_scan", "code_hygiene_scan", "process_defect_scan", "pause_coverage_scan",
+}
 
 
 def test_scan_findings_modules_registration_is_accounted_for():
