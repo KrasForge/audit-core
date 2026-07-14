@@ -53,8 +53,12 @@ _ALIAS_HELPER = re.compile(
 
 # OP-Stack cross-domain sender read, and the caller guard that must precede it.
 _XDOMAIN_READ = re.compile(r"\bxDomainMessageSender\s*\(")
+# ``msg.sender == <a messenger>``. The messenger operand is matched
+# case-insensitively (``MESSENGER`` is the common all-caps immutable/constant
+# convention) and through a dotted qualifier (``Predeploys.L2_CROSS_DOMAIN_
+# MESSENGER``), so a correctly-guarded OP-Stack contract is not false-flagged.
 _MESSENGER_GUARD = re.compile(
-    r"msg\.sender\s*==\s*(?:address\s*\(\s*)?\w*[Mm]essenger")
+    r"msg\.sender\s*==\s*(?:address\s*\(\s*)?[\w.]*(?i:messenger)")
 
 # The explicitly-unsafe Arbitrum retryable-ticket creator.
 _UNSAFE_RETRYABLE = re.compile(r"\bunsafeCreateRetryableTicket\s*\(")
