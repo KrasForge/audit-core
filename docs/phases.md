@@ -22,8 +22,8 @@ name only the load-bearing tools).
 | p10 | Monitoring | `/monitor` | `monitoring-engineer` | `monitoring.json`, `reaudit-delta.json` |
 
 The framework makes **no LLM API calls** — the agent (you) is the reasoning layer that
-sequences the tools and interprets the artifacts. The surface is large: **190 MCP tools**
-and **192 core CLI subcommands** (345 with the 11 non-EVM packs), including **58
+sequences the tools and interprets the artifacts. The surface is large: **194 MCP tools**
+and **196 core CLI subcommands** (349 with the 11 non-EVM packs), including **58
 source-level `*_scan` detectors**. Don't enumerate it — pick by phase.
 
 ## Reading conventions

@@ -1,7 +1,7 @@
 # audit-core documentation
 
 `audit-core` is an 11-phase smart-contract security pipeline that wraps 30+ external
-tools and exposes them via a CLI (192 core subcommands), an MCP server (190 tools),
+tools and exposes them via a CLI (196 core subcommands), an MCP server (194 tools),
 and a Claude Code integration. The framework is the tooling/data layer; an LLM agent
 is the reasoning layer that sequences the tools and interprets the artifacts — the
 framework itself makes **no** LLM API calls.
@@ -16,7 +16,7 @@ framework itself makes **no** LLM API calls.
 | Doc | What it covers |
 |---|---|
 | [The 11 phases](phases.md) | Every phase (p0–p10): purpose, key tools, the artifacts it consumes/writes, and its subagent team |
-| [Tool surface](tool-surface.md) | The CLI (192 core subcommands) and MCP (190 tools) surfaces; phase gating, terse returns, and the source skeleton |
+| [Tool surface](tool-surface.md) | The CLI (196 core subcommands) and MCP (194 tools) surfaces; phase gating, terse returns, and the source skeleton |
 | [Detectors](detectors.md) | The 58 source-level `*_scan` passes, grouped by bug family, with their emitted shapes and severities |
 | [External tools](external-tools.md) | The 30+ optional binaries the pipeline orchestrates, by phase, and the graceful-degradation contract |
 | [Severity model](severity-model.md) | The impact × likelihood calibration ladder, confidence model, and platform rubrics |
