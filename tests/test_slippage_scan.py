@@ -72,12 +72,88 @@ contract Trader {
 }
 """
 
+# Tuple-destructured spot reads — the idiomatic V3/V2 shape. Uniswap V3
+# QuoterV2.quoteExactInputSingle returns (amountOut, sqrtPriceX96After, ticks,
+# gas); the destructured amountOut used as the bound is spoofable.
+TUPLE_QUOTER = """
+contract Trader {
+    function go(uint256 amountIn) external {
+        (uint256 amountOut,,,) = quoter.quoteExactInputSingle(qp);
+        router.swapExactTokensForTokens(amountIn, amountOut, path, to, dl);
+    }
+}
+"""
+
+# slot0() returns a 7-tuple; the canonical price read destructures it.
+TUPLE_SLOT0 = """
+contract Trader {
+    function go(uint256 amountIn) external {
+        (uint160 sqrtPriceX96,,,,,,) = pool.slot0();
+        router.swapExactTokensForTokens(amountIn, sqrtPriceX96, path, to, dl);
+    }
+}
+"""
+
+# getReserves() returns (reserve0, reserve1, blockTimestampLast); a reserve used
+# directly as the bound tracks the manipulated pool.
+TUPLE_RESERVES = """
+contract Trader {
+    function go(uint256 amountIn) external {
+        (uint112 r0, uint112 r1,) = pair.getReserves();
+        router.swapExactTokensForTokens(amountIn, r1, path, to, dl);
+    }
+}
+"""
+
+# A tuple-destructured spot read reaching a V3-style named struct field.
+TUPLE_FIELD = """
+contract Trader3 {
+    function go(uint256 amtIn) external {
+        (uint256 amountOut,,,) = quoter.quoteExactInputSingle(qp);
+        swapRouter.exactInputSingle(ISwapRouter.ExactInputSingleParams({
+            tokenIn: a, tokenOut: b, fee: 3000, recipient: msg.sender, deadline: block.timestamp,
+            amountIn: amtIn, amountOutMinimum: amountOut, sqrtPriceLimitX96: 0
+        }));
+    }
+}
+"""
+
+# Second hop: the bound is arithmetic over a destructured spot local rather than
+# the spot read itself. minOut = amountIn * r1 / r0 with (r0, r1) from
+# getReserves() still tracks the manipulated pool.
+TUPLE_RESERVES_ARITH = """
+contract Trader {
+    function go(uint256 amountIn) external {
+        (uint112 r0, uint112 r1,) = pair.getReserves();
+        uint256 minOut = amountIn * r1 / r0;
+        router.swapExactTokensForTokens(amountIn, minOut, path, to, dl);
+    }
+}
+"""
+
+# Second hop off a QuoterV2 destructuring with a haircut applied.
+TUPLE_QUOTER_ARITH = """
+contract Trader {
+    function go(uint256 amountIn) external {
+        (uint256 amountOut,,,) = quoter.quoteExactInputSingle(qp);
+        uint256 minOut = amountOut * 99 / 100;
+        router.swapExactTokensForTokens(amountIn, minOut, path, to, dl);
+    }
+}
+"""
+
 POSITIVES = {
     "inline-getAmountsOut": INLINE_GETAMOUNTSOUT,
     "resolved-previewRedeem": RESOLVED_PREVIEW_REDEEM,
     "inline-haircut-on-spot": INLINE_HAIRCUT_ON_SPOT,
     "v3-struct-convertToAssets": V3_STRUCT_CONVERT_TO_ASSETS,
     "resolved-slot0": RESOLVED_SLOT0,
+    "tuple-quoter-amountOut": TUPLE_QUOTER,
+    "tuple-slot0-sqrtPrice": TUPLE_SLOT0,
+    "tuple-reserves-direct": TUPLE_RESERVES,
+    "tuple-field-quoter": TUPLE_FIELD,
+    "tuple-reserves-arith": TUPLE_RESERVES_ARITH,
+    "tuple-quoter-arith": TUPLE_QUOTER_ARITH,
 }
 
 # ── negatives: idioms that must NOT fire ────────────────────────────────────
@@ -130,12 +206,39 @@ contract Trader {
 }
 """
 
+# A bound destructured from an ORACLE tuple (Chainlink latestRoundData returns
+# (roundId, answer, startedAt, updatedAt, answeredInRound)) is the *correct*
+# off-pool reference and must stay quiet even though it is tuple-destructured.
+TUPLE_ORACLE_ANCHORED = """
+contract SafeTrader {
+    AggregatorV3Interface feed;
+    function go(uint256 amountIn) external {
+        (, int256 answer,,,) = feed.latestRoundData();
+        router.swapExactTokensForTokens(amountIn, uint256(answer), path, to, dl);
+    }
+}
+"""
+
+# A caller-parameter bound must stay quiet even when the function *also* contains
+# an unrelated spot-read tuple destructuring (only the bound's own name resolves).
+UNRELATED_TUPLE_PARAM_BOUND = """
+contract SafeTrader {
+    function go(uint256 amtIn, uint256 minOut) external {
+        (uint256 amountOut,,,) = quoter.quoteExactInputSingle(qp);
+        emit Quoted(amountOut);
+        router.swapExactTokensForTokens(amtIn, minOut, path, to, dl);
+    }
+}
+"""
+
 NEGATIVES = {
     "param-minout": PARAM_MINOUT,
     "oracle-anchored": ORACLE_ANCHORED,
     "literal-zero": LITERAL_ZERO,
     "vault-defines-preview-only": VAULT_DEFINES_PREVIEW_ONLY,
     "constant-minout": CONSTANT_MINOUT,
+    "tuple-oracle-anchored": TUPLE_ORACLE_ANCHORED,
+    "unrelated-tuple-param-bound": UNRELATED_TUPLE_PARAM_BOUND,
 }
 
 

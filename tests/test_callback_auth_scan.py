@@ -92,6 +92,22 @@ contract Strategy {
 }
 """
 
+# Caller authenticated by an internal helper (not inline); initiator still
+# unbound -> only the lower-severity initiator finding, proving the delegated
+# caller guard is recognised.
+ERC3156_HELPER_CALLER_NO_INITIATOR = """
+contract Borrower {
+    address lender;
+    function _checkCaller() internal view { require(msg.sender == lender, "bad lender"); }
+    function onFlashLoan(address initiator, address token, uint256 amount, uint256 fee, bytes calldata data) external returns (bytes32) {
+        _checkCaller();
+        _execute(data);
+        return keccak256("ERC3156FlashBorrower.onFlashLoan");
+    }
+    function _execute(bytes calldata) internal {}
+}
+"""
+
 # ── negatives ─────────────────────────────────────────────────────────────
 
 # ERC-3156 done right: caller AND initiator bound.
@@ -171,6 +187,35 @@ contract Receiver {
 }
 """
 
+# Caller guard delegated to an internal helper (_checkCaller), initiator bound
+# inline. Both run in the callback's msg.sender context — must stay silent.
+ERC3156_HELPER_GUARD = """
+contract Borrower {
+    address lender;
+    function _checkCaller() internal view { require(msg.sender == lender, "bad lender"); }
+    function onFlashLoan(address initiator, address token, uint256 amount, uint256 fee, bytes calldata data) external returns (bytes32) {
+        _checkCaller();
+        require(initiator == address(this), "bad initiator");
+        _execute(data);
+        return keccak256("ERC3156FlashBorrower.onFlashLoan");
+    }
+    function _execute(bytes calldata) internal {}
+}
+"""
+
+# DEX callback guarded by a custom-named modifier (not in the only*Pool list)
+# whose body compares msg.sender to the canonical pool. Must stay silent.
+UNIV3_CUSTOM_MODIFIER = """
+contract Router {
+    address canonicalPool;
+    modifier authenticatedCaller() { require(msg.sender == canonicalPool); _; }
+    function uniswapV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) external authenticatedCaller {
+        _pay(data);
+    }
+    function _pay(bytes calldata) internal {}
+}
+"""
+
 # Interface declaration only: no body, so nothing to inspect.
 INTERFACE_ONLY = """
 interface IERC3156FlashBorrower {
@@ -218,6 +263,12 @@ class TestPositives:
     def test_aave_caller_ok_initiator_missing(self):
         assert _shapes(AAVE_NO_INITIATOR) == {"unverified-flashloan-initiator"}
 
+    def test_delegated_caller_guard_still_flags_missing_initiator(self):
+        # Caller authenticated via an internal helper; initiator unbound => the
+        # caller finding is suppressed but the initiator finding remains.
+        assert _shapes(ERC3156_HELPER_CALLER_NO_INITIATOR) == {
+            "unverified-flashloan-initiator"}
+
     def test_dex_rationale_names_the_pool(self):
         issue = next(
             i for i in find_callback_auth_issues([("T.sol", UNIV3_UNAUTH)]))
@@ -248,6 +299,8 @@ class TestNegatives:
             ("univ3-verifyCallback", UNIV3_VERIFYCALLBACK),
             ("univ3-inline-pool", UNIV3_INLINE),
             ("modifier-guard", MODIFIER_GUARD),
+            ("erc3156-helper-guard", ERC3156_HELPER_GUARD),
+            ("univ3-custom-modifier", UNIV3_CUSTOM_MODIFIER),
             ("balancer-good", BALANCER_GOOD),
             ("interface-only", INTERFACE_ONLY),
             ("no-callback", NO_CALLBACK),

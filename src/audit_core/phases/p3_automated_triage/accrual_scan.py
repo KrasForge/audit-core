@@ -29,12 +29,17 @@ neither carries the sync modifier nor calls the sync routine before that first
 mutation. ``emergencyWithdraw`` (which deliberately forfeits rewards) and any path
 that syncs first are silent by design.
 
-Known v1 blind spots (documented, not bugs): **cross-function sync** — a public
-entry point that carries the modifier while an internal ``_deposit`` does the
-mutation (the entry point has no direct mutation, so it is not flagged, and the
-internal helper is not a recognised entry point); and the reward-*claim* half
+**Cross-function sync is resolved**: an entry point that delegates the mutation
+to an internal ``_deposit`` / ``_redeem`` is handled by splicing the called
+non-sync helpers' bodies in at their call site, so the mutation is seen in the
+entry's flow and the sync-before-mutate check applies with ordering preserved —
+a wrapper that syncs (modifier or call) before delegating stays silent, one that
+delegates *without* syncing is flagged.
+
+Known v1 blind spots (documented, not bugs): the reward-*claim* half
 (``getReward`` paying out without settling ``rewards[account]`` first), which
-needs payout-flow tracking beyond a sink-anchored pass.
+needs payout-flow tracking beyond this sink-anchored pass; and a mutation reached
+only through an external ``this.foo()`` call or a library the pass cannot inline.
 """
 
 from __future__ import annotations
@@ -54,6 +59,8 @@ from ._solparse import strip_noncode
 
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 _VIEW_RE = re.compile(r"\b(?:view|pure)\b")
+# A call to a named function: the handle for cross-function inlining.
+_CALL_RE = re.compile(r"\b(\w+)\s*\(")
 
 
 def _match_brace(text: str, open_pos: int) -> int:
@@ -68,6 +75,54 @@ def _match_brace(text: str, open_pos: int) -> int:
             if depth == 0:
                 return j
     return len(text) - 1
+
+
+def _match_paren(text: str, open_pos: int) -> int:
+    """Index of the ``)`` matching the ``(`` at *open_pos* (or end of text)."""
+    depth = 0
+    for j in range(open_pos, len(text)):
+        c = text[j]
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return j
+    return len(text) - 1
+
+
+def _inline_calls(
+    body: str, bodies: dict[str, str], sync_re: re.Pattern[str],
+) -> str:
+    """Splice called local helpers' bodies in at their call site.
+
+    A balance mutation is often delegated from the public entry point to an
+    internal ``_deposit`` / ``_redeem``; the entry itself has no direct mutation,
+    so a sink-anchored pass misses it (the documented cross-function blind spot).
+    Splicing the helper body in *at the call position* exposes the mutation in
+    the entry's own flow with ordering preserved, so the existing
+    sync-before-mutate check applies unchanged.
+
+    Calls to the **sync routine** are left as tokens (not inlined), so a sync
+    that happens via a call — directly or inside another helper — is still seen
+    by ``_is_synced``. Recursion / cycles are bounded by inlining each helper
+    name at most once; a helper called again keeps its (harmless) call token.
+    """
+    visited: set[str] = set()
+    while True:
+        target: re.Match[str] | None = None
+        for cand in _CALL_RE.finditer(body):
+            name = cand.group(1)
+            if name in bodies and name not in visited and not sync_re.search(name):
+                target = cand
+                break
+        if target is None:
+            return body
+        name = target.group(1)
+        visited.add(name)
+        paren = body.index("(", target.end() - 1)
+        close = _match_paren(body, paren)
+        body = body[:target.start()] + " " + bodies[name] + " " + body[close + 1:]
 
 
 def _functions(text: str) -> list[tuple[str, str, str, int]]:
@@ -179,18 +234,23 @@ def find_accrual_issues(sources: list[tuple[str, str]]) -> list[AccrualIssue]:
             _LEND_ACC_RE.search(text) and _LEND_SYNC_RE.search(text))
         if not (reward_file or lend_file):
             continue
-        for name, sig, body, line in _functions(text):
+        funcs = _functions(text)
+        # name -> body without the outer braces, for cross-function inlining.
+        bodies = {name: body[1:-1] for name, _sig, body, _line in funcs}
+        for name, sig, body, line in funcs:
             if _VIEW_RE.search(sig):
                 continue
             if reward_file and name in _REWARD_ENTRY:
-                mut = _REWARD_MUT_RE.search(body)
-                if mut and not _is_synced(sig, body, _REWARD_SYNC_RE, mut):
+                flat = _inline_calls(body, bodies, _REWARD_SYNC_RE)
+                mut = _REWARD_MUT_RE.search(flat)
+                if mut and not _is_synced(sig, flat, _REWARD_SYNC_RE, mut):
                     issues.append(AccrualIssue(
                         "unsynced-reward-accrual", path, line, f"{name}(...)",
                         _REWARD_RATIONALE.format(name=name)))
             if lend_file and name in _LEND_ENTRY:
-                mut = _LEND_MUT_RE.search(body)
-                if mut and not _is_synced(sig, body, _LEND_SYNC_RE, mut):
+                flat = _inline_calls(body, bodies, _LEND_SYNC_RE)
+                mut = _LEND_MUT_RE.search(flat)
+                if mut and not _is_synced(sig, flat, _LEND_SYNC_RE, mut):
                     issues.append(AccrualIssue(
                         "unsynced-interest-accrual", path, line, f"{name}(...)",
                         _LEND_RATIONALE.format(name=name)))

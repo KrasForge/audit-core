@@ -33,11 +33,17 @@ periphery ``CallbackValidation.verifyCallback`` helper (which does the
 ``msg.sender == pool`` check internally). Flash-loan callbacks that pass (2) but
 never bind the ``initiator`` get the lower-severity initiator finding instead.
 
-Known v1 blind spots (documented, not bugs): a caller check delegated to an
-opaque internal helper the pass cannot see (e.g. ``_checkCaller();`` with no
-``msg.sender`` token in the callback body) may read as unguarded; and the
-*semantic* correctness of a guard — that it checks against the **right** pool /
-lender address, not merely *some* address — stays manual review.
+A caller check delegated to a **local** helper or custom modifier is resolved:
+the callback's applied-modifier and called-helper bodies are inlined (they run
+in the same ``msg.sender`` context) before the guard regexes run, so
+``_checkCaller();`` or an ``onlyTrustedSource`` modifier whose body compares
+``msg.sender`` no longer reads as unguarded.
+
+Known v1 blind spots (documented, not bugs): a guard delegated to an *external*
+library call the pass cannot inline (only the named ``CallbackValidation``
+periphery helper is special-cased); and the *semantic* correctness of a guard —
+that it checks against the **right** pool / lender address, not merely *some*
+address, and with the right comparator — stays manual review.
 """
 
 from __future__ import annotations
@@ -56,6 +62,11 @@ from ._solparse import line_of as _line_of
 from ._solparse import strip_noncode
 
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
+# Every function/modifier definition — for resolving a guard that is delegated
+# to a referenced modifier or internal helper rather than written inline.
+_DEF_RE = re.compile(r"\b(?:function|modifier)\s+(\w+)\b")
+_WORD_RE = re.compile(r"\b(\w+)\b")
+_CALL_TOK_RE = re.compile(r"\b(\w+)\s*\(")
 
 # Flash-loan receiver callbacks that carry an ``initiator`` the receiver must
 # bind to itself (ERC-3156 onFlashLoan, Aave executeOperation).
@@ -149,6 +160,62 @@ def _func_bodies(text: str) -> list[tuple[str, str, int]]:
     return out
 
 
+def _all_defs(text: str) -> dict[str, str]:
+    """``name -> body`` (outer braces stripped) for every function / modifier.
+
+    A caller guard is frequently delegated to a referenced construct — a custom
+    modifier (``onlyTrustedSource``) or an internal helper (``_checkCaller()``)
+    — rather than written inline in the callback. Both run in the callback's
+    ``msg.sender`` context, so a ``msg.sender`` check in their body genuinely
+    authenticates the callback. Duplicate names (overloads) concatenate so no
+    body is lost.
+    """
+    defs: dict[str, str] = {}
+    for m in _DEF_RE.finditer(text):
+        brace = text.find("{", m.end())
+        semi = text.find(";", m.end())
+        if brace == -1 or (semi != -1 and semi < brace):
+            continue
+        depth, j = 0, brace
+        while j < len(text):
+            if text[j] == "{":
+                depth += 1
+            elif text[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        defs[m.group(1)] = defs.get(m.group(1), "") + " " + text[brace + 1:j]
+    return defs
+
+
+def _guard_text(combined: str, defs: dict[str, str]) -> str:
+    """The callback text plus the bodies of the modifiers it applies and the
+    local helpers it calls (resolved transitively), so a delegated caller /
+    initiator guard is visible to the same regexes as an inline one.
+
+    Modifiers are collected from the signature (applied by name), helper calls
+    from the body and from each expanded body. Each referenced name is inlined
+    at most once, which bounds recursion / cycles.
+    """
+    brace = combined.find("{")
+    sig = combined[:brace] if brace != -1 else combined
+    body = combined[brace + 1:] if brace != -1 else ""
+    frontier = [t for t in _WORD_RE.findall(sig) if t in defs]
+    frontier += [t for t in _CALL_TOK_RE.findall(body) if t in defs]
+    seen: set[str] = set()
+    parts = [combined]
+    while frontier:
+        name = frontier.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        b = defs[name]
+        parts.append(b)
+        frontier += [t for t in _CALL_TOK_RE.findall(b) if t in defs and t not in seen]
+    return "\n".join(parts)
+
+
 _FLASHLOAN_RATIONALE = (
     "{name} is a flash-loan callback that never verifies msg.sender is the "
     "lender/pool (no msg.sender comparison, caller-authority modifier or "
@@ -173,10 +240,14 @@ def find_callback_auth_issues(
         text = strip_noncode(raw)  # blank comments/strings; offsets preserved
         if not _CALLBACK_RE.search(text):
             continue
+        defs = _all_defs(text)
         for name, body, line in _func_bodies(text):
             if name not in _ALL_CBS:
                 continue
-            if not _CALLER_GUARD_RE.search(body):
+            # Inline the applied modifiers' and called helpers' bodies so a
+            # delegated guard reads the same as an inline one.
+            guarded = _guard_text(body, defs)
+            if not _CALLER_GUARD_RE.search(guarded):
                 rationale = (
                     _DEX_RATIONALE if name in _DEX_CBS else _FLASHLOAN_RATIONALE
                 ).format(name=name)
@@ -184,7 +255,7 @@ def find_callback_auth_issues(
                     "unauthenticated-callback", path, line,
                     f"function {name}", rationale))
             elif name in _FLASHLOAN_INITIATOR_CBS \
-                    and not _INITIATOR_GUARD_RE.search(body):
+                    and not _INITIATOR_GUARD_RE.search(guarded):
                 issues.append(CallbackAuthIssue(
                     "unverified-flashloan-initiator", path, line,
                     f"function {name}", _INITIATOR_RATIONALE.format(name=name)))

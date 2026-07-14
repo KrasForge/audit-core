@@ -59,6 +59,31 @@ contract L2Bridge {
     function _credit(address a, address b, uint256 c) internal {}
 }
 """
+# Safe: guarded against an all-caps immutable MESSENGER (the common convention);
+# the guard operand is matched case-insensitively so this is not false-flagged.
+XDOMAIN_GUARDED_ALLCAPS = """
+contract L2Bridge {
+    ICrossDomainMessenger public immutable MESSENGER;
+    function finalizeDeposit(address to, uint256 amt) external {
+        require(msg.sender == address(MESSENGER), "not messenger");
+        address from = MESSENGER.xDomainMessageSender();
+        _credit(from, to, amt);
+    }
+    function _credit(address a, address b, uint256 c) internal {}
+}
+"""
+# Safe: guarded against the OP-Stack predeploy constant (dotted, all-caps).
+XDOMAIN_GUARDED_PREDEPLOY = """
+contract L2Bridge {
+    function finalizeDeposit(address to, uint256 amt) external {
+        require(msg.sender == Predeploys.L2_CROSS_DOMAIN_MESSENGER, "not messenger");
+        address from =
+            ICrossDomainMessenger(Predeploys.L2_CROSS_DOMAIN_MESSENGER).xDomainMessageSender();
+        _credit(from, to, amt);
+    }
+    function _credit(address a, address b, uint256 c) internal {}
+}
+"""
 
 # 3. Arbitrum unsafe retryable ticket.
 RETRYABLE_UNSAFE = """
@@ -127,6 +152,14 @@ class TestQuiet:
 
     def test_xdomain_guarded(self):
         assert "l2-xdomain-sender-unvalidated" not in _shapes(XDOMAIN_GUARDED)
+
+    def test_xdomain_guarded_allcaps_immutable(self):
+        # msg.sender == address(MESSENGER) is a real guard (all-caps convention).
+        assert "l2-xdomain-sender-unvalidated" not in _shapes(XDOMAIN_GUARDED_ALLCAPS)
+
+    def test_xdomain_guarded_predeploy_constant(self):
+        # msg.sender == Predeploys.L2_CROSS_DOMAIN_MESSENGER is a real guard.
+        assert "l2-xdomain-sender-unvalidated" not in _shapes(XDOMAIN_GUARDED_PREDEPLOY)
 
     def test_retryable_safe(self):
         assert "l2-retryable-unsafe" not in _shapes(RETRYABLE_SAFE)
