@@ -108,6 +108,22 @@ contract Borrower {
 }
 """
 
+# A caller check reached only through a this.foo() self-call does NOT
+# authenticate the callback — the self-call runs with msg.sender == address(this)
+# — so the callback is effectively unguarded and must be flagged.
+ERC3156_THIS_SELFCALL_GUARD = """
+contract Borrower {
+    address lender;
+    function checkCaller() public view { require(msg.sender == lender); }
+    function onFlashLoan(address initiator, address token, uint256 amount, uint256 fee, bytes calldata data) external returns (bytes32) {
+        this.checkCaller();
+        _execute(data);
+        return keccak256("ERC3156FlashBorrower.onFlashLoan");
+    }
+    function _execute(bytes calldata) internal {}
+}
+"""
+
 # ── negatives ─────────────────────────────────────────────────────────────
 
 # ERC-3156 done right: caller AND initiator bound.
@@ -268,6 +284,11 @@ class TestPositives:
         # caller finding is suppressed but the initiator finding remains.
         assert _shapes(ERC3156_HELPER_CALLER_NO_INITIATOR) == {
             "unverified-flashloan-initiator"}
+
+    def test_this_selfcall_guard_is_not_credited(self):
+        # this.checkCaller() runs with msg.sender == address(this), so the guard
+        # is broken and the callback reads as unauthenticated.
+        assert _shapes(ERC3156_THIS_SELFCALL_GUARD) == {"unauthenticated-callback"}
 
     def test_dex_rationale_names_the_pool(self):
         issue = next(

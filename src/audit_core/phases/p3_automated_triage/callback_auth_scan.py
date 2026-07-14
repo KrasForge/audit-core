@@ -39,11 +39,17 @@ in the same ``msg.sender`` context) before the guard regexes run, so
 ``_checkCaller();`` or an ``onlyTrustedSource`` modifier whose body compares
 ``msg.sender`` no longer reads as unguarded.
 
-Known v1 blind spots (documented, not bugs): a guard delegated to an *external*
-library call the pass cannot inline (only the named ``CallbackValidation``
-periphery helper is special-cased); and the *semantic* correctness of a guard —
-that it checks against the **right** pool / lender address, not merely *some*
-address, and with the right comparator — stays manual review.
+A guard reached only through a ``this.foo()`` self-call is **not** credited: the
+self-call runs with ``msg.sender == address(this)``, so such a check does not
+authenticate the original caller — the callback reads as unguarded (correctly).
+
+Known v1 blind spots (documented, not bugs): a guard delegated to a helper or
+library defined in an **imported** file whose source is not in the analysed set
+(a helper/modifier/library in the *same* file is inlined; the named
+``CallbackValidation`` periphery helper is special-cased); and the *semantic*
+correctness of a guard — that it checks against the **right** pool / lender
+address, not merely *some* address, and with the right comparator — stays manual
+review.
 """
 
 from __future__ import annotations
@@ -67,6 +73,11 @@ _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 _DEF_RE = re.compile(r"\b(?:function|modifier)\s+(\w+)\b")
 _WORD_RE = re.compile(r"\b(\w+)\b")
 _CALL_TOK_RE = re.compile(r"\b(\w+)\s*\(")
+# A ``this.`` immediately before a call — an external self-call. It runs in a
+# fresh message context where ``msg.sender`` becomes ``address(this)``, so a
+# caller check reached only through it does not authenticate the callback's
+# original caller and must not be inlined as a guard.
+_THIS_PREFIX_RE = re.compile(r"\bthis\s*\.\s*$")
 
 # Flash-loan receiver callbacks that carry an ``initiator`` the receiver must
 # bind to itself (ERC-3156 onFlashLoan, Aave executeOperation).
@@ -189,20 +200,36 @@ def _all_defs(text: str) -> dict[str, str]:
     return defs
 
 
+def _local_calls(text: str, defs: dict[str, str]) -> list[str]:
+    """Names of local functions called in *text*, excluding ``this.foo()``.
+
+    A bare internal call (``_checkCaller()``) and a library/modifier call
+    preserve the callback's ``msg.sender``, so a guard in them is real; a
+    ``this.``-prefixed self-call does not (see ``_THIS_PREFIX_RE``) and is left
+    out so its guard is not credited to the callback.
+    """
+    out: list[str] = []
+    for m in _CALL_TOK_RE.finditer(text):
+        if m.group(1) in defs and not _THIS_PREFIX_RE.search(text[:m.start()]):
+            out.append(m.group(1))
+    return out
+
+
 def _guard_text(combined: str, defs: dict[str, str]) -> str:
     """The callback text plus the bodies of the modifiers it applies and the
     local helpers it calls (resolved transitively), so a delegated caller /
     initiator guard is visible to the same regexes as an inline one.
 
     Modifiers are collected from the signature (applied by name), helper calls
-    from the body and from each expanded body. Each referenced name is inlined
-    at most once, which bounds recursion / cycles.
+    from the body and from each expanded body — but a ``this.foo()`` self-call
+    is excluded, since it does not preserve ``msg.sender``. Each referenced name
+    is inlined at most once, which bounds recursion / cycles.
     """
     brace = combined.find("{")
     sig = combined[:brace] if brace != -1 else combined
     body = combined[brace + 1:] if brace != -1 else ""
     frontier = [t for t in _WORD_RE.findall(sig) if t in defs]
-    frontier += [t for t in _CALL_TOK_RE.findall(body) if t in defs]
+    frontier += _local_calls(body, defs)
     seen: set[str] = set()
     parts = [combined]
     while frontier:
@@ -212,7 +239,7 @@ def _guard_text(combined: str, defs: dict[str, str]) -> str:
         seen.add(name)
         b = defs[name]
         parts.append(b)
-        frontier += [t for t in _CALL_TOK_RE.findall(b) if t in defs and t not in seen]
+        frontier += [t for t in _local_calls(b, defs) if t not in seen]
     return "\n".join(parts)
 
 
