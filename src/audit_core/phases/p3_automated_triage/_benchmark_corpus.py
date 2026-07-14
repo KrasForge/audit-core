@@ -232,6 +232,117 @@ contract HookModule is IHook {
 }
 """, "unnamespaced-module-storage"),
 
+    _c("lowlevel_tx_origin", """
+contract C {
+    address owner;
+    bool locked;
+    function unlock() external { require(tx.origin == owner); locked = false; }
+}
+""", "tx-origin-auth"),
+
+    _c("lowlevel_unchecked_call", """
+contract C {
+    function poke(address target) external { target.call(""); }
+}
+""", "unchecked-call", "arbitrary-call"),
+
+    _c("lowlevel_arbitrary_delegatecall", """
+contract C {
+    function exec(address target, bytes calldata data) external { target.delegatecall(data); }
+}
+""", "arbitrary-delegatecall", "unchecked-call"),
+
+    _c("dos_unbounded_loop", """
+contract C {
+    address[] users;
+    function payAll() external {
+        for (uint256 i = 0; i < users.length; i++) { payable(users[i]).transfer(1); }
+    }
+}
+""", "unbounded-loop", "call-in-loop", "fixed-gas-stipend"),
+
+    _c("rounding_first_depositor", """
+contract V {
+    uint256 totalSupply;
+    function deposit(uint256 assets) external returns (uint256 shares) {
+        shares = totalSupply == 0 ? assets : assets * totalSupply / totalAssets();
+        _mint(msg.sender, shares);
+    }
+    function totalAssets() public view returns (uint256) {}
+    function _mint(address a, uint256 s) internal {}
+}
+""", "first-depositor-inflation"),
+
+    _c("nft_safemint_reentrancy", """
+contract N {
+    mapping(uint256 => address) owners;
+    mapping(address => uint256) totalMinted;
+    uint256 next;
+    function mint() external {
+        _safeMint(msg.sender, next);
+        next += 1;
+    }
+    function _safeMint(address to, uint256 id) internal {
+        owners[id] = to;
+        IERC721Receiver(to).onERC721Received(msg.sender, address(0), id, "");
+        totalMinted[to] += 1;
+    }
+}
+""", "erc721-safemint-reentrancy"),
+
+    _c("nft_batch_length_mismatch", """
+contract M {
+    function batchTransfer(address to, uint256[] calldata ids, uint256[] calldata amounts) external {
+        for (uint256 i = 0; i < ids.length; i++) { _move(to, ids[i], amounts[i]); }
+    }
+    function _move(address to, uint256 id, uint256 amt) internal {}
+}
+""", "erc1155-length-mismatch"),
+
+    _c("ethvalue_locked_ether", """
+contract C {
+    function fund() external payable {}
+}
+""", "locked-ether"),
+
+    _c("oracle_spot_price", """
+contract C {
+    function price(address pair) external view returns (uint256 p) {
+        (uint112 r0, uint112 r1,) = IPair(pair).getReserves();
+        p = uint256(r1) * 1e18 / uint256(r0);
+    }
+}
+""", "spot-price"),
+
+    _c("mev_missing_slippage", """
+contract C {
+    function swap(address router) external {
+        ISwapRouter(router).exactInput(ExactInputParams({
+            path: p, recipient: msg.sender, deadline: block.timestamp,
+            amountIn: 100, amountOutMinimum: 0
+        }));
+    }
+}
+""", "missing-slippage", "unprotected-deadline"),
+
+    _c("rounding_preview_direction", """
+contract V {
+    uint256 totalAssets; uint256 totalSupply;
+    function previewMint(uint256 shares) public view returns (uint256) {
+        return shares * totalAssets / totalSupply;
+    }
+}
+""", "rounding-direction"),
+
+    _c("permit_frontrun_dos", """
+contract C {
+    function deposit(uint256 amount, uint8 v, bytes32 r, bytes32 s, uint256 deadline) external {
+        IERC20Permit(token).permit(msg.sender, address(this), amount, deadline, v, r, s);
+        IERC20(token).transferFrom(msg.sender, address(this), amount);
+    }
+}
+""", "permit-frontrun-dos", "unchecked-transfer"),
+
     # -- negatives: cases labeled so a detector must NOT over-fire on the
     #    shape they target (some carry unrelated real issues, labeled too) ---
     _c("clean_checked_transfer", """
