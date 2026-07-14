@@ -91,13 +91,11 @@ def _split_affected(finding: dict) -> tuple[str, str]:
     return combined, ""
 
 
-def _norm_file(finding: dict) -> str:
-    """Normalized file component of the locus (basename, lowercased).
+def _raw_file(finding: dict) -> str:
+    """The finding's best available file path, unnormalized.
 
-    Different tiers disagree on how much path they report (absolute vs
-    repo-relative vs bare filename); the basename is the stable common
-    denominator. Falls back to parsing ``affectedCode`` / ``location`` and the
-    PoC file when there is no explicit ``file`` field.
+    Falls back to parsing ``affectedCode`` / ``location`` and then the PoC file
+    when there is no explicit ``file`` field.
     """
     raw = _get(finding, "file")
     if not raw:
@@ -106,10 +104,73 @@ def _norm_file(finding: dict) -> str:
         poc = finding.get("poc")
         if isinstance(poc, dict):
             raw = str(poc.get("file") or "").strip()
+    return raw or ""
+
+
+def _norm_file(finding: dict) -> str:
+    """Normalized file component of the locus (basename, lowercased).
+
+    Different tiers disagree on how much path they report (absolute vs
+    repo-relative vs bare filename); the basename is the stable common
+    denominator for grouping. Two same-named files in different directories are
+    kept apart later by :func:`_split_by_file`, so the basename key stays broad
+    on purpose.
+    """
+    raw = _raw_file(finding)
     if not raw:
         return ""
     base = re.split(r"[\\/]", raw.strip())[-1]
     return base.lower()
+
+
+def _file_segments(finding: dict) -> list[str]:
+    """Lowercased path segments of a finding's file (``''`` / ``.`` dropped).
+
+    Used to decide whether two findings that share a basename-keyed locus name
+    the *same* file: one path is a path-suffix of the other. A tool reporting
+    ``contracts/src/Vault.sol`` and one reporting the bare ``Vault.sol`` match;
+    ``staking/Token.sol`` and ``bridge/Token.sol`` do not.
+    """
+    raw = _raw_file(finding)
+    return [p.lower() for p in re.split(r"[\\/]", raw.strip()) if p not in ("", ".")]
+
+
+def _same_file(a: list[str], b: list[str]) -> bool:
+    """Whether two segment paths (from :func:`_file_segments`) name one file.
+
+    True when one is a path-suffix of the other, so a bare basename matches any
+    fuller path ending in it while two diverging directories with the same
+    basename do not. An empty side (function-only locus, no path) is treated as
+    compatible — the basename fingerprint already matched.
+    """
+    if not a or not b:
+        return True
+    n = min(len(a), len(b))
+    return a[-n:] == b[-n:]
+
+
+def _split_by_file(members: list[dict]) -> list[list[dict]]:
+    """Partition a basename-keyed locus group into per-file buckets.
+
+    Findings whose paths are path-suffix compatible share a bucket; a same
+    basename under a divergent directory starts a new one. First-appearance
+    order is preserved, and a fuller path refines a bucket's known segments so a
+    later bare basename still lands with it.
+    """
+    buckets: list[list[dict]] = []
+    bucket_segs: list[list[str]] = []
+    for f in members:
+        segs = _file_segments(f)
+        for i, bsegs in enumerate(bucket_segs):
+            if _same_file(segs, bsegs):
+                buckets[i].append(f)
+                if len(segs) > len(bsegs):
+                    bucket_segs[i] = segs
+                break
+        else:
+            buckets.append([f])
+            bucket_segs.append(segs)
+    return buckets
 
 
 def _norm_function(finding: dict) -> str:
@@ -225,25 +286,29 @@ def merge_findings_by_locus(findings: list[dict]) -> list[dict]:
 
     result: list[dict] = []
     for key in order:
-        members = groups[key]
-        if len(members) == 1:
-            result.append(members[0])
-            continue
+        # A basename-keyed locus can hold several genuinely different files that
+        # merely share a filename (Token.sol, Vault.sol, IERC20.sol recur across
+        # directories); split it per-file so a real second finding is not merged
+        # away, while a bare basename still groups with a fuller path.
+        for members in _split_by_file(groups[key]):
+            if len(members) == 1:
+                result.append(members[0])
+                continue
 
-        # Deterministic survivor: strongest evidence, then first-seen order
-        # (``max`` keeps the first element on ties).
-        survivor_src = max(members, key=_merge_rank)
-        survivor = dict(survivor_src)
-        merged_ids: list[str] = []
-        for m in members:
-            cid = canonical_finding_id(m)
-            if cid and cid not in merged_ids:
-                merged_ids.append(cid)
-            if m is not survivor_src:
-                _union_into(survivor, m)
+            # Deterministic survivor: strongest evidence, then first-seen order
+            # (``max`` keeps the first element on ties).
+            survivor_src = max(members, key=_merge_rank)
+            survivor = dict(survivor_src)
+            merged_ids: list[str] = []
+            for m in members:
+                cid = canonical_finding_id(m)
+                if cid and cid not in merged_ids:
+                    merged_ids.append(cid)
+                if m is not survivor_src:
+                    _union_into(survivor, m)
 
-        survivor["mergedFrom"] = merged_ids
-        result.append(survivor)
+            survivor["mergedFrom"] = merged_ids
+            result.append(survivor)
 
     return result
 

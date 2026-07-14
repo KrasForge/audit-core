@@ -183,3 +183,24 @@ def test_report_prep_collapses_cross_tier_duplicates(tmp_path):
     # The distinct oracle finding is untouched (no merge provenance).
     oracle = [pf for pf in prep.preFilled if pf.mergedFrom == []]
     assert len(oracle) == 1
+
+
+def test_same_basename_different_directory_not_merged():
+    # Two different contracts that merely share a filename (Token.sol, Vault.sol,
+    # IERC20.sol recur across directories) are distinct loci — merging them would
+    # silently drop a real second finding.
+    a = {"id": "F-1", "file": "contracts/staking/Token.sol",
+         "function": "withdraw", "classification": "reentrancy", "severity": "high"}
+    b = {"id": "F-2", "file": "contracts/bridge/Token.sol",
+         "function": "withdraw", "classification": "reentrancy", "severity": "high"}
+    assert len(merge_findings_by_locus([a, b])) == 2
+
+
+def test_bare_basename_still_merges_with_full_path():
+    # A tool that reports the bare basename and one that reports the full path
+    # for the SAME file are path-suffix compatible and must still merge.
+    a = {"file": "contracts/src/Vault.sol", "function": "deposit",
+         "classification": "theft", "severity": "high"}
+    b = {"affectedCode": "Vault.sol:deposit()", "classification": "theft",
+         "severity": "medium"}
+    assert len(merge_findings_by_locus([a, b])) == 1
