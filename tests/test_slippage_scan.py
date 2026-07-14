@@ -142,6 +142,33 @@ contract Trader {
 }
 """
 
+# A bound produced by a LOCAL helper whose body reads a spot source — the call
+# site names neither a spot function nor a spot local, so the helper body must be
+# classified. Resolved via a variable, and used inline at the sink.
+LOCAL_HELPER_SLOT0 = """
+contract Trader {
+    function _quote(uint256 a) internal view returns (uint256) {
+        (uint160 sqrtPriceX96,,,,,,) = pool.slot0();
+        return uint256(sqrtPriceX96);
+    }
+    function go(uint256 amtIn) external {
+        uint256 minOut = _quote(amtIn);
+        router.swapExactTokensForTokens(amtIn, minOut, path, to, dl);
+    }
+}
+"""
+
+LOCAL_HELPER_INLINE = """
+contract Trader {
+    function _quote(uint256 a) internal view returns (uint256) {
+        return router.getAmountsOut(a, path)[1];
+    }
+    function go(uint256 amtIn) external {
+        router.swapExactTokensForTokens(amtIn, _quote(amtIn), path, to, dl);
+    }
+}
+"""
+
 POSITIVES = {
     "inline-getAmountsOut": INLINE_GETAMOUNTSOUT,
     "resolved-previewRedeem": RESOLVED_PREVIEW_REDEEM,
@@ -154,6 +181,8 @@ POSITIVES = {
     "tuple-field-quoter": TUPLE_FIELD,
     "tuple-reserves-arith": TUPLE_RESERVES_ARITH,
     "tuple-quoter-arith": TUPLE_QUOTER_ARITH,
+    "local-helper-slot0": LOCAL_HELPER_SLOT0,
+    "local-helper-inline": LOCAL_HELPER_INLINE,
 }
 
 # ── negatives: idioms that must NOT fire ────────────────────────────────────
@@ -231,6 +260,36 @@ contract SafeTrader {
 }
 """
 
+# A local helper whose body reads an ORACLE (the correct off-pool reference)
+# must stay quiet even though the bound is produced by a helper call.
+LOCAL_HELPER_ORACLE = """
+contract SafeTrader {
+    function _floor(uint256 a) internal view returns (uint256) {
+        (, int256 px,,,) = oracle.latestRoundData();
+        return a * uint256(px) / 1e8;
+    }
+    function go(uint256 amtIn) external {
+        uint256 minOut = _floor(amtIn);
+        router.swapExactTokensForTokens(amtIn, minOut, path, to, dl);
+    }
+}
+"""
+
+# A local helper that returns a stored/param-derived floor (no spot read) is the
+# correct pattern and must stay quiet.
+LOCAL_HELPER_PARAM = """
+contract SafeTrader {
+    uint256 minBps;
+    function _floor(uint256 a) internal view returns (uint256) {
+        return a * minBps / 10000;
+    }
+    function go(uint256 amtIn) external {
+        uint256 minOut = _floor(amtIn);
+        router.swapExactTokensForTokens(amtIn, minOut, path, to, dl);
+    }
+}
+"""
+
 NEGATIVES = {
     "param-minout": PARAM_MINOUT,
     "oracle-anchored": ORACLE_ANCHORED,
@@ -239,6 +298,8 @@ NEGATIVES = {
     "constant-minout": CONSTANT_MINOUT,
     "tuple-oracle-anchored": TUPLE_ORACLE_ANCHORED,
     "unrelated-tuple-param-bound": UNRELATED_TUPLE_PARAM_BOUND,
+    "local-helper-oracle": LOCAL_HELPER_ORACLE,
+    "local-helper-param": LOCAL_HELPER_PARAM,
 }
 
 
