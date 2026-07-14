@@ -17,6 +17,28 @@ def _non_empty_md(name: str, data: dict) -> str:
     return md
 
 
+class TestTableCellEscaping:
+    """A `|` or newline in ordinary detector text must not corrupt a GFM table."""
+
+    def test_pipe_and_newline_escaped_in_cell(self):
+        from audit_core.render import _table
+
+        md = _table(["A", "B"], [["x | y", "l1\nl2"]])
+        rows = [ln for ln in md.splitlines() if ln.startswith("|")]
+        # header, separator, then the single data row — the literal pipe is
+        # escaped (one cell, not two) and the newline is flattened to a space.
+        assert rows[2] == r"| x \| y | l1 l2 |"
+
+    def test_pipe_in_finding_description_keeps_table_shape(self):
+        art = {"runs": [{"tool": "slither", "command": "c", "pathFilters": [],
+            "findings": [{"detector": "reentrancy", "severity": "high",
+                          "file": "V.sol", "line": 1,
+                          "description": "reorder a | b", "confidence": "low"}]}]}
+        md = render("static-analysis.json", art)
+        row = next(ln for ln in md.splitlines() if ln.startswith("| high"))
+        assert r"a \| b" in row  # escaped → GFM sees one description cell
+
+
 # ---------------------------------------------------------------------------
 # Registry
 # ---------------------------------------------------------------------------
