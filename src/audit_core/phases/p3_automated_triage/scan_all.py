@@ -80,8 +80,10 @@ _PASSES: tuple[tuple[str, str, str], ...] = (
     ("l2-scan", "l2_scan", "scan_findings"),
     ("accrual-scan", "accrual_scan", "scan_findings"),
     ("callback-auth-scan", "callback_auth_scan", "scan_findings"),
+    ("array-length-scan", "array_length_scan", "scan_findings"),
+    ("codeless-call-scan", "codeless_call_scan", "scan_findings"),
 )
-# NOTE: three source-level detectors expose scan_findings() but are deliberately
+# NOTE: a few source-level detectors expose scan_findings() but are deliberately
 # NOT in _PASSES, so the aggregate stays a zero-false-positive vulnerability
 # sweep (see tests/test_evm_precision.py, #746):
 #   * vyper_scan          — scans .vy sources the Solidity gatherer never collects
@@ -89,6 +91,11 @@ _PASSES: tuple[tuple[str, str, str], ...] = (
 #   * process_defect_scan   order, missing NatSpec); fires on clean idiomatic
 #                           code, so it is an opt-in standalone pass, not part of
 #                           the curated aggregate.
+#   * pause_coverage_scan — advisory: a permissionless value path a Pausable
+#                           contract does not pause is often intentional (letting
+#                           users withdraw their own funds while paused is a
+#                           deliberate design), which is indistinguishable at the
+#                           source level from a forgotten guard; opt-in standalone.
 # test_every_scan_findings_module_is_registered pins this exclusion set.
 
 

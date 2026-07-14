@@ -343,6 +343,25 @@ contract C {
 }
 """, "permit-frontrun-dos", "unchecked-transfer"),
 
+    _c("array_length_mismatch", """
+contract C {
+    mapping(address => uint256) bal;
+    function airdrop(address[] calldata to, uint256[] calldata amt) external {
+        for (uint256 i; i < to.length; ++i) { bal[to[i]] = amt[i]; }
+    }
+}
+""", "mismatched-array-length"),
+
+    _c("codeless_call_target", """
+contract C {
+    address settler;
+    function settle(bytes calldata data) external {
+        (bool ok, ) = settler.call(data);
+        require(ok, "call failed");
+    }
+}
+""", "unchecked-call-target-existence"),
+
     # -- negatives: cases labeled so a detector must NOT over-fire on the
     #    shape they target (some carry unrelated real issues, labeled too) ---
     _c("clean_checked_transfer", """
@@ -410,6 +429,16 @@ contract SafeAccount {
         require(moduleTypeId == 1, "type");
         require(IERC165(module).supportsInterface(0x01ffc9a7), "iface");
         _validators[bytes4(initData)] = module;
+    }
+}
+"""),
+
+    _c("clean_checked_array_length", """
+contract C {
+    mapping(address => uint256) bal;
+    function airdrop(address[] calldata to, uint256[] calldata amt) external {
+        require(to.length == amt.length, "length");
+        for (uint256 i; i < to.length; ++i) { bal[to[i]] = amt[i]; }
     }
 }
 """),

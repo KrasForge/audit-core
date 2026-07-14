@@ -103,6 +103,7 @@ def test_all_tools_registered() -> None:
         "checkpoint_scan", "transient_scan", "attested_settlement_scan",
         "precompile_crypto_scan", "fiat_shamir_scan", "selfdestruct_scan",
         "l2_scan", "accrual_scan", "callback_auth_scan",
+        "array_length_scan", "pause_coverage_scan", "codeless_call_scan",
         "code_hygiene_scan", "vyper_scan",
         "scan_all",
         "detector_benchmark",
