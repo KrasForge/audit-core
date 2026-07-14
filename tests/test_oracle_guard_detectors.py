@@ -72,6 +72,33 @@ contract C {
 """
 
 
+# A guard token that appears only in a COMMENT must not credit the guard: the
+# read is genuinely unguarded, so both shapes fire (regression: the pass used to
+# scan raw text, so `minAnswer` / `sequencer` in a comment silenced it).
+COMMENT_TOKENS_ONLY = """
+contract C {
+    // NOTE: we deliberately skip the minAnswer / maxAnswer bound check here,
+    // and a sequencerUptimeFeed / gracePeriod guard is a TODO for later.
+    AggregatorV3Interface feed;
+    function price() external view returns (int256) {
+        (, int256 answer,,,) = feed.latestRoundData();
+        return answer;
+    }
+}
+"""
+
+# A latestRoundData() mentioned only inside a STRING literal is not a real read
+# and must mint no finding (regression: raw-text scanning saw it as a read).
+STRING_MENTION_ONLY = """
+contract C {
+    event Log(string s);
+    function ping() external {
+        emit Log("call latestRoundData() to refresh the feed");
+    }
+}
+"""
+
+
 def _shapes(src: str) -> set[str]:
     return {i.shape for i in find_oracle_guard_issues([("C.sol", src)])}
 
@@ -100,3 +127,14 @@ def test_no_oracle_quiet():
 def test_read_site_line_reported():
     issues = find_oracle_guard_issues([("C.sol", NEITHER)])
     assert {i.line for i in issues} == {5}  # the latestRoundData line
+
+
+def test_comment_tokens_do_not_credit_guard():
+    # minAnswer / sequencer appearing only in comments must not suppress a real,
+    # genuinely unguarded read.
+    assert _shapes(COMMENT_TOKENS_ONLY) == {
+        "unchecked-chainlink-bounds", "missing-sequencer-uptime"}
+
+
+def test_string_literal_read_is_not_flagged():
+    assert _shapes(STRING_MENTION_ONLY) == set()
