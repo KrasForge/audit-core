@@ -110,6 +110,38 @@ contract CErc20 {
 }
 """
 
+# Reward-claim half: getReward reads what is owed (rewards[msg.sender]) with no
+# updateReward sync first, so the payout is priced against a stale accumulator.
+SYNTHETIX_CLAIM_UNSYNCED = """
+contract StakingRewards {
+    uint256 public rewardPerTokenStored;
+    mapping(address => uint256) public userRewardPerTokenPaid;
+    mapping(address => uint256) public rewards;
+    IERC20 public rewardsToken;
+    function updateReward(address account) internal { rewardPerTokenStored = 1; }
+    function getReward() public {
+        uint256 reward = rewards[msg.sender];
+        rewards[msg.sender] = 0;
+        rewardsToken.safeTransfer(msg.sender, reward);
+    }
+}
+"""
+
+# Claim delegated to an internal helper that reads the owed amount unsynced —
+# caught cross-function.
+CLAIM_DELEGATE_UNSYNCED = """
+contract StakingRewards {
+    uint256 public rewardPerTokenStored;
+    mapping(address => uint256) public rewards;
+    function updateReward(address account) internal { rewardPerTokenStored = 1; }
+    function getReward() public { _payReward(); }
+    function _payReward() internal {
+        uint256 reward = rewards[msg.sender];
+        rewards[msg.sender] = 0;
+    }
+}
+"""
+
 # ── negatives ─────────────────────────────────────────────────────────────
 
 # Synthetix done right: the updateReward modifier syncs before the mutation.
@@ -208,6 +240,35 @@ contract Farm {
 }
 """
 
+# Claim done right (modifier): updateReward syncs before the owed amount is read.
+CLAIM_MODIFIER_GOOD = """
+contract StakingRewards {
+    uint256 public rewardPerTokenStored;
+    mapping(address => uint256) public rewards;
+    IERC20 public rewardsToken;
+    modifier updateReward(address account) { rewardPerTokenStored = 1; _; }
+    function getReward() public updateReward(msg.sender) {
+        uint256 reward = rewards[msg.sender];
+        rewards[msg.sender] = 0;
+        rewardsToken.safeTransfer(msg.sender, reward);
+    }
+}
+"""
+
+# Claim done right (inline sync call): updateReward() runs before the read.
+CLAIM_SYNC_CALL_GOOD = """
+contract StakingRewards {
+    uint256 public rewardPerTokenStored;
+    mapping(address => uint256) public rewards;
+    function updateReward(address account) internal { rewardPerTokenStored = 1; }
+    function getReward() public {
+        updateReward(msg.sender);
+        uint256 reward = rewards[msg.sender];
+        rewards[msg.sender] = 0;
+    }
+}
+"""
+
 # Compound done right: accrueInterest() precedes the mutation.
 COMPOUND_GOOD = """
 contract CErc20 {
@@ -271,6 +332,17 @@ class TestPositives:
         dets = {f.detector for f in scan_findings([("c.sol", LEND_DELEGATE_UNSYNCED)])}
         assert dets == {"unsynced-interest-accrual"}
 
+    def test_reward_claim_unsynced(self):
+        # getReward reads rewards[msg.sender] with no updateReward sync first.
+        dets = {f.detector for f in scan_findings([("s.sol", SYNTHETIX_CLAIM_UNSYNCED)])}
+        assert dets == {"unsynced-reward-claim"}
+
+    def test_reward_claim_delegated_unsynced(self):
+        issues = find_accrual_issues([("s.sol", CLAIM_DELEGATE_UNSYNCED)])
+        assert len(issues) == 1
+        assert issues[0].shape == "unsynced-reward-claim"
+        assert issues[0].snippet == "getReward(...)"
+
     def test_finding_metadata(self):
         f = next(
             f for f in scan_findings([("m.sol", MASTERCHEF_BAD_WITHDRAW)])
@@ -291,6 +363,8 @@ class TestNegatives:
             ("delegating-wrapper", DELEGATING_WRAPPER),
             ("delegate-sync-first", DELEGATE_SYNC_FIRST),
             ("delegate-helper-syncs", DELEGATE_HELPER_SYNCS),
+            ("claim-modifier", CLAIM_MODIFIER_GOOD),
+            ("claim-sync-call", CLAIM_SYNC_CALL_GOOD),
             ("compound-accrues", COMPOUND_GOOD),
             ("plain-erc20", PLAIN_ERC20),
         ]:

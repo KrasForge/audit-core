@@ -36,10 +36,17 @@ entry's flow and the sync-before-mutate check applies with ordering preserved �
 a wrapper that syncs (modifier or call) before delegating stays silent, one that
 delegates *without* syncing is flagged.
 
-Known v1 blind spots (documented, not bugs): the reward-*claim* half
-(``getReward`` paying out without settling ``rewards[account]`` first), which
-needs payout-flow tracking beyond this sink-anchored pass; and a mutation reached
-only through an external ``this.foo()`` call or a library the pass cannot inline.
+**The reward-claim half is covered**: a ``getReward`` / ``claim`` / ``harvest``
+entry that reads what a user is owed (a ``rewards[..]`` mapping access or an
+``earned()`` / ``pendingReward()`` computation) without syncing first is flagged
+under ``unsynced-reward-claim`` — the payout is priced against a stale
+accumulator. Cross-function inlining and the sync-before check apply the same
+way, so a claim that syncs (modifier or call) before reading the owed amount
+stays silent.
+
+Known v1 blind spots (documented, not bugs): a mutation or owed-amount read
+reached only through an external ``this.foo()`` call or an imported library whose
+source the pass cannot inline (same-file helpers *are* inlined).
 """
 
 from __future__ import annotations
@@ -151,7 +158,8 @@ def _functions(text: str) -> list[tuple[str, str, str, int]]:
 class AccrualIssue:
     """A balance-mutating path that does not sync its accumulator first."""
 
-    shape: str      # unsynced-reward-accrual | unsynced-interest-accrual
+    shape: str      # unsynced-reward-accrual | unsynced-interest-accrual |
+    #                 unsynced-reward-claim
     file: str
     line: int
     snippet: str
@@ -188,6 +196,23 @@ _REWARD_MUT_RE = re.compile(
     + r"|\b_?staked(?:Balance|Amount)\w*\s*" + _ASSIGN
     + r"|\b_mint\s*\(|\b_burn\s*\(")                            # share mint/burn
 
+# Reward-claim entry points (the payout half). These pay out accrued rewards, so
+# they must sync the accumulator *before* reading what is owed, exactly like the
+# stake-mutating paths — a claim priced against a stale accumulator over- or
+# under-pays. ``harvest`` is included; MasterChef forks that harvest via
+# ``deposit(pid, 0)`` are already covered by the stake shape.
+_REWARD_CLAIM_ENTRY = frozenset({
+    "getReward", "getRewards", "claim", "claimReward", "claimRewards",
+    "claimRewardsFor", "harvest"})
+# The point where a claim reads/settles what a user is owed — the amount that is
+# mispriced when the accumulator is stale. A per-user ``rewards[..]`` mapping
+# access, or an ``earned`` / ``pendingReward`` / ``claimable`` computation.
+_REWARD_CLAIM_TOUCH_RE = re.compile(
+    r"\brewards?\s*\[[^\]]*\]"                                  # rewards[x] / reward[x]
+    + r"|\b_?earned\s*\("                                      # earned(account)
+    + r"|\b_?pendingRewards?\s*\("                             # pendingReward(...)
+    + r"|\b_?claimable\w*\s*\(")                               # claimable(...)
+
 # Lending interest-index.
 _LEND_ACC_RE = re.compile(
     r"\b(?:borrowIndex|exchangeRateStored|accrualBlockNumber|"
@@ -221,6 +246,11 @@ _LEND_RATIONALE = (
     "{name} mutates lending balances without first calling accrueInterest (no "
     "accrue modifier and no accrueInterest() before the mutation); debt and "
     "collateral are then priced against a stale interest index")
+_CLAIM_RATIONALE = (
+    "{name} pays out accrued rewards but reads what is owed without first syncing "
+    "the reward accumulator (no updatePool/updateReward modifier and no sync call "
+    "before the rewards[..]/earned() read); the payout is then computed against a "
+    "stale accRewardPerShare/rewardPerToken, over- or under-paying the claimer")
 
 
 def find_accrual_issues(sources: list[tuple[str, str]]) -> list[AccrualIssue]:
@@ -247,6 +277,13 @@ def find_accrual_issues(sources: list[tuple[str, str]]) -> list[AccrualIssue]:
                     issues.append(AccrualIssue(
                         "unsynced-reward-accrual", path, line, f"{name}(...)",
                         _REWARD_RATIONALE.format(name=name)))
+            if reward_file and name in _REWARD_CLAIM_ENTRY:
+                flat = _inline_calls(body, bodies, _REWARD_SYNC_RE)
+                touch = _REWARD_CLAIM_TOUCH_RE.search(flat)
+                if touch and not _is_synced(sig, flat, _REWARD_SYNC_RE, touch):
+                    issues.append(AccrualIssue(
+                        "unsynced-reward-claim", path, line, f"{name}(...)",
+                        _CLAIM_RATIONALE.format(name=name)))
             if lend_file and name in _LEND_ENTRY:
                 flat = _inline_calls(body, bodies, _LEND_SYNC_RE)
                 mut = _LEND_MUT_RE.search(flat)
@@ -263,6 +300,7 @@ _TAG = "reward-accounting"
 _META = {
     "unsynced-reward-accrual": ("high", "medium"),
     "unsynced-interest-accrual": ("high", "low"),
+    "unsynced-reward-claim": ("high", "low"),
 }
 
 
