@@ -21,9 +21,15 @@ Source-level pass, folds into triage. It is strictly *sink-anchored*: only the
 minimum-out argument of a known swap sink (or a named ``amountOutMinimum:``
 struct field) is inspected, resolved through at most one local assignment in the
 enclosing function — so an ERC-4626 vault that merely *defines* ``previewRedeem``
-does not trip it, only a swap that *uses* such a read as its bound. Tuple
-destructuring of a spot read (``(uint160 p,,,,,,) = pool.slot0()``) is a known
-blind spot: v1 resolves single-identifier assignments only.
+does not trip it, only a swap that *uses* such a read as its bound. The one-hop
+resolver recognises both a scalar ``minOut = spotRead();`` and a tuple
+destructuring ``(uint256 amountOut,,,) = quoter.quoteExactInputSingle(p)`` /
+``(uint160 sqrtPriceX96,,,,,,) = pool.slot0()`` / ``(uint112 r0, uint112 r1,) =
+pair.getReserves()`` — the idiomatic V3/V2 spot reads return tuples, so the
+destructured name inherits the same spot classification when used directly as
+the bound. A bound *computed by arithmetic* from a destructured spot local
+(``minOut = amountIn * r1 / r0``) still needs a second hop and remains a
+documented blind spot, as does a spot read behind a helper the pass cannot see.
 """
 
 from __future__ import annotations
@@ -79,6 +85,24 @@ _ORACLE_RE = re.compile(
 # assignment.
 _IDENT_RE = re.compile(r"^([A-Za-z_$][A-Za-z0-9_$]*)")
 
+# Tuple-destructuring binding: ``( <lhs> ) = <rhs>;`` where <lhs> holds no
+# parens / ``=`` / ``;`` (so ``require(x == y)`` and a plain grouped call can't
+# match, and the outer group never swallows the RHS call's own parens). The
+# idiomatic V3/V2 spot reads return tuples, so this is how ``amountOut`` /
+# ``sqrtPriceX96`` / a reserve actually gets bound at the call site. Nested
+# tuples (``(a, (b, c)) = ...``) are a rarer, still-uncovered shape.
+_TUPLE_ASSIGN_RE = re.compile(r"\(([^()=;]*)\)\s*=(?!=)\s*([^;]+);")
+
+
+def _tuple_elem_name(elem: str) -> str:
+    """Trailing declared identifier of one tuple-destructuring element.
+
+    ``uint256 amountOut`` -> ``amountOut``; ``uint256[] memory a`` -> ``a``;
+    a bare ``amountOut`` -> ``amountOut``; an empty ``,,`` gap -> ``""``.
+    """
+    toks = elem.split()
+    return toks[-1] if toks else ""
+
 
 @dataclass(frozen=True)
 class SlippageIssue:
@@ -106,16 +130,29 @@ def _spot_derived(expr: str) -> bool:
 
 
 def _resolve_local(ident: str, text: str, lo: int, hi: int) -> str | None:
-    """RHS of the last ``ident = RHS;`` assignment in ``text[lo:hi]``.
+    """RHS of the last binding of ``ident`` in ``text[lo:hi]``.
 
-    ``=(?!=)`` with a preceding-operator-free identifier keeps this to real
-    bindings — ``==`` / ``>=`` / ``+=`` and a ``require(ident > 0)`` are not
-    assignments and must not be treated as the variable's definition.
+    Recognises a scalar ``ident = RHS;`` assignment and a tuple destructuring
+    ``(..., ident, ...) = RHS;`` (the common shape for the tuple-returning spot
+    reads: ``(uint256 amountOut,,,) = quoter.quoteExactInputSingle(p)``,
+    ``(uint160 sqrtPriceX96,,,,,,) = pool.slot0()``); the destructured name
+    binds to the call's return, so the same spot-read classification applies to
+    the RHS. ``=(?!=)`` with a preceding-operator-free identifier keeps this to
+    real bindings — ``==`` / ``>=`` / ``+=`` and a ``require(ident > 0)`` are not
+    assignments and must not be treated as the variable's definition. When both
+    forms bind the name, the last one by position wins.
     """
-    pat = re.compile(r"\b" + re.escape(ident) + r"\s*=(?!=)\s*([^;]+);")
     rhs: str | None = None
-    for m in pat.finditer(text, lo, hi):
-        rhs = m.group(1)
+    best = -1
+    scalar = re.compile(r"\b" + re.escape(ident) + r"\s*=(?!=)\s*([^;]+);")
+    for m in scalar.finditer(text, lo, hi):
+        if m.start() > best:
+            best, rhs = m.start(), m.group(1)
+    for m in _TUPLE_ASSIGN_RE.finditer(text, lo, hi):
+        if m.start() > best and ident in (
+            _tuple_elem_name(e) for e in m.group(1).split(",")
+        ):
+            best, rhs = m.start(), m.group(2)
     return rhs
 
 
