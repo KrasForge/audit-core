@@ -35,6 +35,18 @@ class TestImportEdges:
         sources = {"src/A.sol": 'import "@openzeppelin/token/ERC20.sol";'}
         assert import_edges(sources)["src/A.sol"] == set()
 
+    def test_legacy_aliased_import(self):
+        # `import "./B.sol" as ERC20;` puts the alias AFTER the path; it must
+        # still register A as an importer of B, or a PR touching B silently skips
+        # re-scanning its caller A.
+        sources = {
+            "src/A.sol": 'import "./B.sol" as ERC20;',
+            "src/B.sol": "contract B {}",
+        }
+        assert import_edges(sources)["src/A.sol"] == {"src/B.sol"}
+        assert set(reverse_dependency_closure(["src/B.sol"], sources)) == {
+            "src/A.sol", "src/B.sol"}
+
 
 class TestReverseDependencyClosure:
     def test_widens_to_transitive_callers(self):
