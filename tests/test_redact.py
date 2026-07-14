@@ -69,6 +69,32 @@ class TestMasksSecrets:
         assert "AKIAIOSFODNN7EXAMPLE" not in out
         assert MASK in out
 
+    def test_basic_auth_userinfo_in_url_masked(self):
+        # A private RPC endpoint routinely carries the key as basic-auth userinfo;
+        # the whole credential is masked and the scheme/host kept. Before the fix
+        # nothing matched, so contains_secret() also reported the leak clean.
+        out = redact("rpc https://admin:SuperSecretPass123@rpc.example.com/mainnet")
+        assert "SuperSecretPass123" not in out
+        assert "admin" not in out
+        assert "rpc.example.com/mainnet" in out
+        assert MASK in out
+        assert not contains_secret(out)
+
+    def test_key_as_username_userinfo_masked(self):
+        out = redact("wss://KEYASUSERabc123456@node.example.com/rpc")
+        assert "KEYASUSERabc123456" not in out
+        assert "node.example.com/rpc" in out
+        assert MASK in out
+
+    def test_access_key_assignment_masked(self):
+        # `access_key` / `access-key` carries no `secret` stem and is neither
+        # `app_key` nor `access_token`, so it slipped through before.
+        for text in ("?access_key=ABCD1234EFGH5678IJKL",
+                     "access-key: ABCD1234EFGH5678IJKL"):
+            out = redact(text)
+            assert "ABCD1234EFGH5678IJKL" not in out, text
+            assert MASK in out, text
+
     def test_pem_private_key_block(self):
         pem = (
             "-----BEGIN EC PRIVATE KEY-----\n"
@@ -376,6 +402,16 @@ class TestLeavesNormalContentIntact:
         # broaden what counts as a secret URL.
         text = "relay wss://relay.example.com/ws/subscribe/room1234channel"
         assert redact(text) == text
+
+    def test_url_without_userinfo_untouched(self):
+        # The userinfo rule needs `user:...@` in the authority (before the path);
+        # an ordinary URL, or an `@` that sits later in the path, is not a
+        # credential and must be left intact.
+        for text in (
+            "https://api.example.com/api/webhooks/notify/user",
+            "see https://github.com/acme/repo/blob/main/A@B.sol here",
+        ):
+            assert redact(text) == text, text
 
     def test_sk_prefixed_prose_and_names_untouched(self):
         # `sk-`/`sk_` prefixes on ordinary words (risk-free, desk-side, a k8s

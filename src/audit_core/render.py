@@ -56,7 +56,12 @@ def _cell(value: object) -> str:
     as one intact cell instead of spilling extra columns or shattering the table.
     """
     text = str(value).replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
-    return text.replace("|", "\\|")
+    # Escape backslashes *before* pipes: a value ending in a backslash right
+    # before a pipe (``a\|b``) would otherwise become ``a\\|b`` — an escaped
+    # backslash followed by a still-live ``|`` that ends the cell and shatters
+    # the row. Escaping ``\`` first turns it into ``a\\\|b`` (escaped backslash +
+    # escaped pipe), one intact cell.
+    return text.replace("\\", "\\\\").replace("|", "\\|")
 
 
 def _table(headers: list[str], rows: list[list[str]]) -> str:

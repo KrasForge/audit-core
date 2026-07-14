@@ -72,6 +72,20 @@ contract L2Bridge {
     function _credit(address a, address b, uint256 c) internal {}
 }
 """
+# Safe: the `if (msg.sender != messenger) revert` custom-error idiom — as valid
+# a caller guard as the require(==) form, so it must not be false-flagged.
+XDOMAIN_GUARDED_NEQ = """
+contract L2Bridge {
+    address messenger;
+    error NotMessenger();
+    function finalizeDeposit(address to, uint256 amt) external {
+        if (msg.sender != address(messenger)) revert NotMessenger();
+        address from = ICrossDomainMessenger(messenger).xDomainMessageSender();
+        _credit(from, to, amt);
+    }
+    function _credit(address a, address b, uint256 c) internal {}
+}
+"""
 # Safe: guarded against the OP-Stack predeploy constant (dotted, all-caps).
 XDOMAIN_GUARDED_PREDEPLOY = """
 contract L2Bridge {
@@ -160,6 +174,10 @@ class TestQuiet:
     def test_xdomain_guarded_predeploy_constant(self):
         # msg.sender == Predeploys.L2_CROSS_DOMAIN_MESSENGER is a real guard.
         assert "l2-xdomain-sender-unvalidated" not in _shapes(XDOMAIN_GUARDED_PREDEPLOY)
+
+    def test_xdomain_guarded_neq_revert(self):
+        # `if (msg.sender != messenger) revert` is a real guard, same as `==`.
+        assert "l2-xdomain-sender-unvalidated" not in _shapes(XDOMAIN_GUARDED_NEQ)
 
     def test_retryable_safe(self):
         assert "l2-retryable-unsafe" not in _shapes(RETRYABLE_SAFE)

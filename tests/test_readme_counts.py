@@ -20,6 +20,11 @@ from pathlib import Path
 _ROOT = Path(__file__).resolve().parent.parent
 _README = _ROOT / "README.md"
 _AGENTS = _ROOT / "AGENTS.md"
+# The canonical tool-surface reference under docs/. It restates the same two
+# headline counts and — because only README/AGENTS were pinned — silently
+# drifted out of date while they stayed correct. Pin it too so the whole docs/
+# tree can't repeat #1658.
+_TOOL_SURFACE = _ROOT / "docs" / "tool-surface.md"
 
 
 def _cli_subcommand_count() -> int:
@@ -63,4 +68,19 @@ def test_agents_md_cli_subcommand_count_matches_source() -> None:
     assert f"{n} subcommands" in _AGENTS.read_text(), (
         f"AGENTS.md must state '{n} subcommands' (found {n} core subcommands "
         f"registered in build_parser); keep it in sync with the README."
+    )
+
+
+def test_tool_surface_doc_counts_match_source() -> None:
+    text = _TOOL_SURFACE.read_text()
+    n_cli = _cli_subcommand_count()
+    n_mcp = _mcp_tool_count()
+    assert f"{n_cli} core subcommands" in text, (
+        f"docs/tool-surface.md must state '{n_cli} core subcommands'; the docs/ "
+        f"tree drifted from the live surface once because only README/AGENTS "
+        f"were pinned — update it when adding/removing a subcommand."
+    )
+    assert f"{n_mcp} tools" in text, (
+        f"docs/tool-surface.md must state '{n_mcp} tools'; update it when "
+        f"adding/removing an MCP tool."
     )

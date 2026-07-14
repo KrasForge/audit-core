@@ -38,6 +38,16 @@ class TestTableCellEscaping:
         row = next(ln for ln in md.splitlines() if ln.startswith("| high"))
         assert r"a \| b" in row  # escaped → GFM sees one description cell
 
+    def test_backslash_before_pipe_stays_one_cell(self):
+        from audit_core.render import _table
+
+        # A literal backslash right before a pipe must not combine with the
+        # escaper into `\\|` (an escaped backslash + a still-live pipe that ends
+        # the cell). Escaping backslashes first yields `\\\|` — one intact cell.
+        md = _table(["A", "B"], [[r"a\|b", "ok"]])
+        rows = [ln for ln in md.splitlines() if ln.startswith("|")]
+        assert rows[2] == r"| a\\\|b | ok |"
+
 
 # ---------------------------------------------------------------------------
 # Registry

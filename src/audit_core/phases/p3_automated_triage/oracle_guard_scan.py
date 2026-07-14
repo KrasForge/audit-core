@@ -21,6 +21,7 @@ import re
 from dataclasses import dataclass
 
 from ._solparse import line_of as _line_of
+from ._solparse import strip_noncode
 
 # A Chainlink price read.
 _CHAINLINK_READ = re.compile(
@@ -66,6 +67,13 @@ def find_oracle_guard_issues(
     """Flag Chainlink reads missing a bound check or a sequencer-uptime feed."""
     issues: list[OracleGuardIssue] = []
     for path, text in sources:
+        # Strip comments and string literals before matching (every sibling
+        # scanner does this via _solparse). Without it a guard token in a comment
+        # ("// TODO: add a minAnswer/sequencer check") suppresses a real finding,
+        # and a latestRoundData() mentioned in a string literal mints a phantom
+        # one. strip_noncode blanks noncode while preserving offsets, so the
+        # line/snippet lookups below stay correct.
+        text = strip_noncode(text)
         reads = list(_CHAINLINK_READ.finditer(text))
         if not reads:
             continue
