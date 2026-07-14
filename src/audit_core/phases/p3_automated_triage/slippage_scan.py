@@ -31,8 +31,12 @@ the bound. A bound *computed by arithmetic* from a destructured spot local
 (``minOut = amountIn * r1 / r0``) is resolved through a second hop — each local
 the bound reads is itself checked for a spot read — so the arithmetic-over-
 reserves shape is caught while an oracle-anchored ``minOut = amountIn *
-uint256(px) / 1e8`` stays quiet. A spot read behind a helper the pass cannot see
-(``minOut = _quote(...)``), and resolution past two hops, remain blind spots.
+uint256(px) / 1e8`` stays quiet. A bound produced by a **local** helper
+(``minOut = _quote(...)``) is resolved by classifying that helper's body, so a
+helper that reads a spot source is caught and one that reads an oracle stays
+quiet. A helper in an **imported** file whose source is unavailable, a helper
+that only forwards to another helper, and resolution past two local hops, remain
+documented blind spots.
 """
 
 from __future__ import annotations
@@ -164,25 +168,74 @@ def _resolve_local(ident: str, text: str, lo: int, hi: int) -> str | None:
     return rhs
 
 
-def _bound_is_spoofable(expr: str, text: str, lo: int, hi: int) -> bool:
+def _local_func_bodies(text: str) -> dict[str, str]:
+    """``name -> body`` (outer braces stripped) for every function in *text*.
+
+    Used to resolve a bound produced by a **local** helper
+    (``minOut = _quote(...)``): if the helper reads an in-tx spot source, the
+    value it returns is spot-derived even though the call site names neither a
+    spot function nor a spot local. Interface/abstract declarations (``;`` before
+    any ``{``) are skipped.
+    """
+    out: dict[str, str] = {}
+    for m in re.finditer(r"\bfunction\s+(\w+)\s*\(", text):
+        brace = text.find("{", m.end())
+        semi = text.find(";", m.end())
+        if brace == -1 or (semi != -1 and semi < brace):
+            continue
+        depth, j = 0, brace
+        while j < len(text):
+            if text[j] == "{":
+                depth += 1
+            elif text[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        out.setdefault(m.group(1), text[brace + 1:j])
+    return out
+
+
+def _calls_spot_helper(expr: str, funcs: dict[str, str]) -> bool:
+    """True when *expr* calls a local function whose body reads a spot source.
+
+    Only bare local calls (``_quote(...)``) are resolved; a member call
+    (``vault.previewRedeem(...)``) is skipped because the spot-name classifier
+    already handles it. The helper body is classified with the same
+    spot-vs-oracle rule, so a helper that reads an oracle/TWAP stays quiet. One
+    level deep — a helper that only forwards to another helper is not followed.
+    """
+    for m in re.finditer(r"\b(\w+)\s*\(", expr):
+        if m.start() > 0 and expr[m.start() - 1] == ".":
+            continue  # member call, not a local helper
+        body = funcs.get(m.group(1))
+        if body is not None and _spot_derived(body):
+            return True
+    return False
+
+
+def _bound_is_spoofable(
+    expr: str, text: str, lo: int, hi: int, funcs: dict[str, str],
+) -> bool:
     """Is the minimum-out *expr* (at a swap sink) a manipulable spot bound?
 
     A literal ``0`` (mev_scan's ``missing-slippage``) and a bound with no spot
     read — a user parameter, a stored config, an oracle-anchored value — return
-    ``False``. An inline spot read, or a single local variable that resolves to
-    a spot-derived assignment in ``[lo, hi)``, returns ``True``.
+    ``False``. An inline spot read, a local variable that resolves to a
+    spot-derived assignment in ``[lo, hi)``, or a call to a local helper that
+    reads a spot source, returns ``True``.
     """
     expr = expr.strip()
     if not expr or expr == "0":
         return False
-    if "(" in expr and _spot_derived(expr):
-        return True  # inline spot read in the bound itself
+    if "(" in expr and (_spot_derived(expr) or _calls_spot_helper(expr, funcs)):
+        return True  # inline spot read, or a local spot-reading helper, in the bound
     m = _IDENT_RE.match(expr)
     if m and m.group(0) == expr.split("[")[0].split(".")[0]:
         rhs = _resolve_local(m.group(1), text, lo, hi)
         if rhs is None:
             return False
-        if _spot_derived(rhs):
+        if _spot_derived(rhs) or _calls_spot_helper(rhs, funcs):
             return True
         # Second hop: the bound is arithmetic over locals rather than a spot
         # read itself (``(uint112 r0, uint112 r1,) = pair.getReserves(); minOut =
@@ -214,6 +267,7 @@ def find_slippage_issues(sources: list[tuple[str, str]]) -> list[SlippageIssue]:
     for path, raw in sources:
         text = strip_noncode(raw)  # blank comments + strings; offsets preserved
         seen: set[tuple[int, str]] = set()
+        funcs = _local_func_bodies(text)  # for local spot-reading-helper bounds
 
         # Positional swap sinks (Uniswap V2-style routers with a mapped index).
         for m in _SWAP_RE.finditer(text):
@@ -231,7 +285,7 @@ def find_slippage_issues(sources: list[tuple[str, str]]) -> list[SlippageIssue]:
             line = _line_of(text, m.start())
             for i in idxs:
                 if i < len(args) and _bound_is_spoofable(
-                    args[i], text, func_start, m.start()
+                    args[i], text, func_start, m.start(), funcs
                 ):
                     if (line, "pos") not in seen:
                         seen.add((line, "pos"))
@@ -247,7 +301,7 @@ def find_slippage_issues(sources: list[tuple[str, str]]) -> list[SlippageIssue]:
             line = _line_of(text, m.start())
             if (line, "field") in seen:
                 continue
-            if _bound_is_spoofable(value, text, func_start, m.start()):
+            if _bound_is_spoofable(value, text, func_start, m.start(), funcs):
                 seen.add((line, "field"))
                 issues.append(SlippageIssue(
                     "spoofable-slippage", path, line, f"{field}: ...",
