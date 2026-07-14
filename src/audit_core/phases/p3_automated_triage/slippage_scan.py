@@ -28,8 +28,11 @@ destructuring ``(uint256 amountOut,,,) = quoter.quoteExactInputSingle(p)`` /
 pair.getReserves()`` — the idiomatic V3/V2 spot reads return tuples, so the
 destructured name inherits the same spot classification when used directly as
 the bound. A bound *computed by arithmetic* from a destructured spot local
-(``minOut = amountIn * r1 / r0``) still needs a second hop and remains a
-documented blind spot, as does a spot read behind a helper the pass cannot see.
+(``minOut = amountIn * r1 / r0``) is resolved through a second hop — each local
+the bound reads is itself checked for a spot read — so the arithmetic-over-
+reserves shape is caught while an oracle-anchored ``minOut = amountIn *
+uint256(px) / 1e8`` stays quiet. A spot read behind a helper the pass cannot see
+(``minOut = _quote(...)``), and resolution past two hops, remain blind spots.
 """
 
 from __future__ import annotations
@@ -84,6 +87,11 @@ _ORACLE_RE = re.compile(
 # ``amounts`` from ``amounts[1]`` — the handle we try to resolve to a local
 # assignment.
 _IDENT_RE = re.compile(r"^([A-Za-z_$][A-Za-z0-9_$]*)")
+
+# Every identifier occurring in an expression — used for the second resolution
+# hop (a bound computed by arithmetic over locals, each of which may itself be a
+# spot read). Type-cast / keyword tokens (``uint256``) simply resolve to nothing.
+_ANY_IDENT_RE = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*")
 
 # Tuple-destructuring binding: ``( <lhs> ) = <rhs>;`` where <lhs> holds no
 # parens / ``=`` / ``;`` (so ``require(x == y)`` and a plain grouped call can't
@@ -172,8 +180,20 @@ def _bound_is_spoofable(expr: str, text: str, lo: int, hi: int) -> bool:
     m = _IDENT_RE.match(expr)
     if m and m.group(0) == expr.split("[")[0].split(".")[0]:
         rhs = _resolve_local(m.group(1), text, lo, hi)
-        if rhs is not None and _spot_derived(rhs):
+        if rhs is None:
+            return False
+        if _spot_derived(rhs):
             return True
+        # Second hop: the bound is arithmetic over locals rather than a spot
+        # read itself (``(uint112 r0, uint112 r1,) = pair.getReserves(); minOut =
+        # amountIn * r1 / r0``). If any local the RHS reads resolves to a
+        # (non-oracle) spot read, the bound still tracks the manipulated pool. An
+        # oracle-anchored local resolves to a non-spot RHS, so the correct
+        # ``minOut = amountIn * uint256(px) / 1e8`` pattern stays quiet.
+        for ident in set(_ANY_IDENT_RE.findall(rhs)):
+            inner = _resolve_local(ident, text, lo, hi)
+            if inner is not None and _spot_derived(inner):
+                return True
     return False
 
 

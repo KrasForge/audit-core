@@ -118,6 +118,30 @@ contract Trader3 {
 }
 """
 
+# Second hop: the bound is arithmetic over a destructured spot local rather than
+# the spot read itself. minOut = amountIn * r1 / r0 with (r0, r1) from
+# getReserves() still tracks the manipulated pool.
+TUPLE_RESERVES_ARITH = """
+contract Trader {
+    function go(uint256 amountIn) external {
+        (uint112 r0, uint112 r1,) = pair.getReserves();
+        uint256 minOut = amountIn * r1 / r0;
+        router.swapExactTokensForTokens(amountIn, minOut, path, to, dl);
+    }
+}
+"""
+
+# Second hop off a QuoterV2 destructuring with a haircut applied.
+TUPLE_QUOTER_ARITH = """
+contract Trader {
+    function go(uint256 amountIn) external {
+        (uint256 amountOut,,,) = quoter.quoteExactInputSingle(qp);
+        uint256 minOut = amountOut * 99 / 100;
+        router.swapExactTokensForTokens(amountIn, minOut, path, to, dl);
+    }
+}
+"""
+
 POSITIVES = {
     "inline-getAmountsOut": INLINE_GETAMOUNTSOUT,
     "resolved-previewRedeem": RESOLVED_PREVIEW_REDEEM,
@@ -128,6 +152,8 @@ POSITIVES = {
     "tuple-slot0-sqrtPrice": TUPLE_SLOT0,
     "tuple-reserves-direct": TUPLE_RESERVES,
     "tuple-field-quoter": TUPLE_FIELD,
+    "tuple-reserves-arith": TUPLE_RESERVES_ARITH,
+    "tuple-quoter-arith": TUPLE_QUOTER_ARITH,
 }
 
 # ── negatives: idioms that must NOT fire ────────────────────────────────────
