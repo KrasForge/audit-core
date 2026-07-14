@@ -13,11 +13,6 @@ from audit_core.phases.p3_automated_triage.detector_benchmark import (
     run_benchmark,
 )
 
-# The one documented false positive on the seed corpus: the token pass flags an
-# ERC721 transferFrom (which returns void) as an unchecked transfer. Any NEW
-# unexpected detection is a regression.
-KNOWN_FALSE_POSITIVES = {("account_erc721", "unchecked-transfer")}
-
 
 def test_metric_math_on_synthetic_corpus():
     # A detector that fires only on a bare transfer.
@@ -77,9 +72,14 @@ def test_seed_corpus_full_recall():
     assert r.micro_recall == 1.0
 
 
-def test_seed_corpus_no_new_false_positives():
+def test_seed_corpus_no_false_positives():
+    # The seed corpus is false-positive-clean: any unexpected detection (a
+    # detector firing on a shape it is not labeled for) is a precision
+    # regression. (Previously this allowed a documented ERC721 unchecked-transfer
+    # FP; that was fixed, leaving the allowlist empty and the assertion vacuous —
+    # so a returning FP would have passed silently.)
     r = run_benchmark()
-    assert set(r.unexpected) <= KNOWN_FALSE_POSITIVES
+    assert r.unexpected == []
 
 
 def test_report_renders():
