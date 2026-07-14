@@ -81,6 +81,35 @@ contract CErc20 {
 }
 """
 
+# Cross-function: the public entry delegates the mutation to an internal helper
+# and syncs *nowhere* — the mutation is only visible after inlining _deposit.
+REWARD_DELEGATE_UNSYNCED = """
+contract Farm {
+    struct UserInfo { uint256 amount; }
+    mapping(address => UserInfo) public userInfo;
+    uint256 public accRewardPerShare;
+    function updatePool() public { accRewardPerShare += 1; }
+    function deposit(uint256 amt) external { _deposit(amt); }
+    function _deposit(uint256 amt) internal {
+        userInfo[msg.sender].amount += amt;
+    }
+}
+"""
+
+# Lending twin: redeem delegates the balance mutation to _redeem with no
+# accrueInterest anywhere in the flow.
+LEND_DELEGATE_UNSYNCED = """
+contract CErc20 {
+    uint256 public borrowIndex;
+    mapping(address => uint256) public accountTokens;
+    function accrueInterest() public returns (uint256) { borrowIndex += 1; }
+    function redeem(uint256 tokens) external { _redeem(tokens); }
+    function _redeem(uint256 tokens) internal {
+        accountTokens[msg.sender] -= tokens;
+    }
+}
+"""
+
 # ── negatives ─────────────────────────────────────────────────────────────
 
 # Synthetix done right: the updateReward modifier syncs before the mutation.
@@ -132,8 +161,9 @@ contract MasterChef {
 }
 """
 
-# Delegating wrapper: the public entry point carries the modifier; the mutation
-# lives in an internal helper (documented cross-function blind spot → silent).
+# Delegating wrapper: the public entry point carries the sync modifier; the
+# mutation lives in an internal helper. Cross-function inlining now exposes the
+# mutation, and the modifier on the entry sig keeps it correctly silent.
 DELEGATING_WRAPPER = """
 contract Farm {
     struct UserInfo { uint256 amount; }
@@ -142,6 +172,37 @@ contract Farm {
     modifier updateReward() { accRewardPerShare += 1; _; }
     function deposit(uint256 amt) external updateReward() { _deposit(amt); }
     function _deposit(uint256 amt) internal {
+        userInfo[msg.sender].amount += amt;
+    }
+}
+"""
+
+# Safe delegation via an inline sync call before the delegate: updatePool() runs
+# first, then the mutation happens inside the inlined _deposit.
+DELEGATE_SYNC_FIRST = """
+contract Farm {
+    struct UserInfo { uint256 amount; }
+    mapping(address => UserInfo) public userInfo;
+    uint256 public accRewardPerShare;
+    function updatePool() public { accRewardPerShare += 1; }
+    function deposit(uint256 amt) external { updatePool(); _deposit(amt); }
+    function _deposit(uint256 amt) internal {
+        userInfo[msg.sender].amount += amt;
+    }
+}
+"""
+
+# Safe delegation where the helper itself syncs before mutating: the inlined
+# body carries updatePool() ahead of the balance write.
+DELEGATE_HELPER_SYNCS = """
+contract Farm {
+    struct UserInfo { uint256 amount; }
+    mapping(address => UserInfo) public userInfo;
+    uint256 public accRewardPerShare;
+    function updatePool() public { accRewardPerShare += 1; }
+    function deposit(uint256 amt) external { _deposit(amt); }
+    function _deposit(uint256 amt) internal {
+        updatePool();
         userInfo[msg.sender].amount += amt;
     }
 }
@@ -199,6 +260,17 @@ class TestPositives:
         dets = {f.detector for f in scan_findings([("c.sol", COMPOUND_BAD_REDEEM)])}
         assert dets == {"unsynced-interest-accrual"}  # mint accrues; only redeem
 
+    def test_reward_delegated_mutation_unsynced(self):
+        # deposit delegates to _deposit and syncs nowhere; caught cross-function.
+        issues = find_accrual_issues([("f.sol", REWARD_DELEGATE_UNSYNCED)])
+        assert len(issues) == 1
+        assert issues[0].shape == "unsynced-reward-accrual"
+        assert issues[0].snippet == "deposit(...)"
+
+    def test_lend_delegated_mutation_unsynced(self):
+        dets = {f.detector for f in scan_findings([("c.sol", LEND_DELEGATE_UNSYNCED)])}
+        assert dets == {"unsynced-interest-accrual"}
+
     def test_finding_metadata(self):
         f = next(
             f for f in scan_findings([("m.sol", MASTERCHEF_BAD_WITHDRAW)])
@@ -217,6 +289,8 @@ class TestNegatives:
             ("masterchef-inline-sync", MASTERCHEF_GOOD),
             ("emergency-withdraw", EMERGENCY_WITHDRAW),
             ("delegating-wrapper", DELEGATING_WRAPPER),
+            ("delegate-sync-first", DELEGATE_SYNC_FIRST),
+            ("delegate-helper-syncs", DELEGATE_HELPER_SYNCS),
             ("compound-accrues", COMPOUND_GOOD),
             ("plain-erc20", PLAIN_ERC20),
         ]:
