@@ -40,6 +40,7 @@ _SIG_TAG = "signature-replay"
 _SIG_META = {
     "unchecked-ecrecover": ("signature-safety", "high", "high"),
     "cached-domain-separator": ("signature-safety", "medium", "medium"),
+    "malleable-signature-replay-key": ("signature-safety", "high", "medium"),
 }
 
 

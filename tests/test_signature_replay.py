@@ -77,3 +77,122 @@ def test_partial_flags_only_missing():
 def test_issue_to_dict_shape():
     issue = find_signature_issues([("T.sol", BAD)])[0]
     assert set(issue.to_dict()) == {"shape", "file", "line", "snippet", "rationale"}
+
+
+# ── signature malleability (SWC-117) ────────────────────────────────────────
+
+# The signature's keccak hash is the anti-replay key, and there is no low-s
+# bound: a reshaped (s -> n-s, v flipped) signature keys differently and replays.
+MALLEABLE_SIG_KEY = """
+contract Relayer {
+    address owner;
+    mapping(bytes32 => bool) public usedSignatures;
+    function execute(address to, uint256 value, bytes calldata signature) external {
+        bytes32 h = keccak256(abi.encode(to, value, block.chainid));
+        bytes32 sigHash = keccak256(signature);
+        require(!usedSignatures[sigHash], "replay");
+        usedSignatures[sigHash] = true;
+        (uint8 v, bytes32 r, bytes32 s) = _split(signature);
+        require(ecrecover(h, v, r, s) == owner, "bad sig");
+    }
+    function _split(bytes calldata) internal pure returns (uint8, bytes32, bytes32) {}
+}
+"""
+
+# Same, but the canonical low-s bound (secp256k1 n/2) + v in {27,28} is enforced.
+LOWS_GUARDED = """
+contract Relayer {
+    address owner;
+    mapping(bytes32 => bool) public usedSignatures;
+    function execute(address to, uint256 value, bytes calldata signature) external {
+        bytes32 h = keccak256(abi.encode(to, value, block.chainid));
+        bytes32 sigHash = keccak256(signature);
+        require(!usedSignatures[sigHash], "replay");
+        usedSignatures[sigHash] = true;
+        (uint8 v, bytes32 r, bytes32 s) = _split(signature);
+        require(uint256(s) <= 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0, "high s");
+        require(v == 27 || v == 28, "bad v");
+        require(ecrecover(h, v, r, s) == owner, "bad sig");
+    }
+    function _split(bytes calldata) internal pure returns (uint8, bytes32, bytes32) {}
+}
+"""
+
+# Signature-keyed replay, but recovery goes through OpenZeppelin ECDSA (which
+# rejects high-s internally) and there is no raw ecrecover.
+OZ_ECDSA_RECOVER = """
+import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+contract Relayer {
+    using ECDSA for bytes32;
+    address owner;
+    mapping(bytes32 => bool) public usedSignatures;
+    function execute(address to, uint256 value, bytes calldata signature) external {
+        bytes32 h = keccak256(abi.encode(to, value, block.chainid));
+        bytes32 sigHash = keccak256(signature);
+        require(!usedSignatures[sigHash], "replay");
+        usedSignatures[sigHash] = true;
+        require(ECDSA.recover(h, signature) == owner, "bad sig");
+    }
+}
+"""
+
+# Replay keyed by the message digest (message fields, not the signature): a
+# reshaped signature recovers the same signer over the same digest, so the digest
+# key is unchanged and the replay is already blocked. Must stay silent.
+MESSAGE_KEYED_REPLAY = """
+contract Relayer {
+    address owner;
+    mapping(bytes32 => bool) public usedDigests;
+    function execute(address to, uint256 value, uint256 nonce, uint8 v, bytes32 r, bytes32 s) external {
+        bytes32 digest = keccak256(abi.encode(to, value, nonce, block.chainid));
+        require(!usedDigests[digest], "replay");
+        usedDigests[digest] = true;
+        require(ecrecover(digest, v, r, s) == owner, "bad sig");
+    }
+}
+"""
+
+
+class TestMalleabilityReplayKey:
+    def test_sig_hash_key_without_low_s_flags(self):
+        assert "malleable-signature-replay-key" in _shapes(MALLEABLE_SIG_KEY)
+
+    def test_low_s_bound_silences_it(self):
+        assert "malleable-signature-replay-key" not in _shapes(LOWS_GUARDED)
+
+    def test_oz_ecdsa_recover_silences_it(self):
+        assert "malleable-signature-replay-key" not in _shapes(OZ_ECDSA_RECOVER)
+
+    def test_message_keyed_replay_is_silent(self):
+        assert "malleable-signature-replay-key" not in _shapes(MESSAGE_KEYED_REPLAY)
+
+    def test_nonce_keyed_permit_is_silent(self):
+        # The canonical permit (nonce replay key, message digest) must not newly
+        # trip the malleability shape.
+        assert "malleable-signature-replay-key" not in _shapes(GOOD)
+
+    def test_signer_address_key_is_not_flagged(self):
+        # A mapping keyed by the recovered *signer* address is deterministic, not
+        # malleable — "signer" must not be mistaken for a signature token.
+        src = """
+        contract C {
+            address owner;
+            mapping(address => bool) public usedSigners;
+            function f(bytes32 h, uint8 v, bytes32 r, bytes32 s) external {
+                address signer = ecrecover(h, v, r, s);
+                require(!usedSigners[signer]);
+                usedSigners[signer] = true;
+            }
+        }
+        """
+        assert "malleable-signature-replay-key" not in _shapes(src)
+
+    def test_finding_metadata_via_signature_findings(self):
+        from audit_core.phases.p3_automated_triage.token_signature_scan import (
+            signature_findings,
+        )
+        f = next(f for f in signature_findings([("R.sol", MALLEABLE_SIG_KEY)])
+                 if f.detector == "malleable-signature-replay-key")
+        assert f.severity == "high"
+        assert f.confidence == "medium"
+        assert f.description.startswith("[signature-safety]")
