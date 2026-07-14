@@ -138,6 +138,13 @@ def find_token_issues(sources: list[tuple[str, str]]) -> list[TokenIssue]:
         for name, body, line_no in _func_bodies(text):
             if ("transferFrom(" in body and "balanceOf(" not in body
                     and _CREDIT_RE.search(body)):
+                # Fee-on-transfer / rebasing is a fungible-token concern; an
+                # ERC721 move (transferFrom of a tokenId) has no such semantics,
+                # and its `+= 1` credit is a token count, not an amount. Skip when
+                # every transferFrom in the body is unambiguously an NFT move.
+                tf_lines = [ln for ln in body.splitlines() if "transferFrom(" in ln]
+                if tf_lines and all(is_erc721_transfer_line(ln) for ln in tf_lines):
+                    continue
                 issues.append(TokenIssue(
                     "fee-on-transfer", path, line_no, f"function {name}",
                     "credits the stated amount after transferFrom without measuring "

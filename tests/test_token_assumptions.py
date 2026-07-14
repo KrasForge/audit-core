@@ -69,6 +69,29 @@ class TestFeeOnTransfer:
         """
         assert "fee-on-transfer" in _shapes(src)
 
+    def test_nft_stake_not_flagged(self):
+        # An ERC721 stake credits a token count (+= 1); NFTs have no
+        # fee-on-transfer / rebasing semantics, so this must stay quiet.
+        src = """
+        function stake(uint256 tokenId) external {
+            IERC721(nft).transferFrom(msg.sender, address(this), tokenId);
+            stakedCount[msg.sender] += 1;
+        }
+        """
+        assert "fee-on-transfer" not in _shapes(src)
+
+    def test_mixed_nft_and_erc20_still_flags(self):
+        # A body with both an NFT move and a real ERC20 transferFrom is still a
+        # fee-on-transfer risk on the fungible leg.
+        src = """
+        function f(uint256 tokenId, uint256 amount) external {
+            IERC721(nft).transferFrom(msg.sender, address(this), tokenId);
+            IERC20(t).transferFrom(msg.sender, address(this), amount);
+            balances[msg.sender] += amount;
+        }
+        """
+        assert "fee-on-transfer" in _shapes(src)
+
     def test_balance_measured_is_quiet(self):
         src = """
         function deposit(uint256 amount) external {
