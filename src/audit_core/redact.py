@@ -111,6 +111,19 @@ _RULES: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
         ),
         _MASK,
     ),
+    # Basic-auth credentials in the URL authority: https://user:PASSWORD@host,
+    # or the key-as-username form https://<APIKEY>@host. Private RPC endpoints
+    # routinely carry the key in the userinfo component and nothing else masked
+    # it, so it leaked verbatim — and because no rule fired, contains_secret()
+    # then reported the output clean and the fail-closed publish gate passed it
+    # through. Mask the whole userinfo, keep the scheme and host. The credential
+    # is matched only up to the first '/', so it must sit in the authority
+    # (before the path); ordinary URLs and bare "user@host" prose (no scheme)
+    # are untouched.
+    (
+        re.compile(_RPC_SCHEME + r"([^\s/@]+)@"),
+        _mask_group("", 1),
+    ),
     # API key embedded in an RPC provider URL path, e.g.
     # https://mainnet.infura.io/v3/<KEY>, .../v2/<KEY>, or the wss twin
     # wss://mainnet.infura.io/ws/v3/<KEY>.
@@ -175,8 +188,11 @@ _RULES: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
             # separator may sit several words past the stem: SECRET_ACCESS_KEY,
             # secret_key_base, password_hash, api_key_v2 all match. (A bare
             # ``secret[_-]?key`` matched only ``secret_key``, so AWS's
-            # ``SECRET_ACCESS_KEY`` leaked.)
-            r"(?:api[_-]?key|apikey|app[_-]?key|access[_-]?token|auth[_-]?token|"
+            # ``SECRET_ACCESS_KEY`` leaked.) ``access[_-]?key`` is listed
+            # explicitly: a bare ``access_key`` / ``access-key`` carries no
+            # ``secret`` stem and is neither ``app_key`` nor ``access_token``,
+            # so it slipped through until now.
+            r"(?:api[_-]?key|apikey|app[_-]?key|access[_-]?key|access[_-]?token|auth[_-]?token|"
             r"secret|client[_-]?secret|private[_-]?key|passphrase|"
             r"mnemonic|seed[_-]?phrase|password|passwd|pwd|dkey)[a-z0-9_]*"
             # Bare ``token`` WITHOUT a suffix: ``token=`` is a credential, but
