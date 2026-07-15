@@ -307,6 +307,8 @@ def _run_solidity_metrics(
                             complexity[contract_name] = int(score)
             elif isinstance(data, list):
                 for item in data:
+                    if not isinstance(item, dict):
+                        continue
                     name = item.get("name", item.get("contract", ""))
                     score = item.get("complexity", item.get("cyclomaticComplexity", 0))
                     if name and isinstance(score, (int, float)):
@@ -495,7 +497,8 @@ def run_review_planning(
 
     if existing_tm:
         for key in ("protocol", "date", "auditor", "trustBoundaries",
-                     "environmentAssumptions", "riskClusters", "topBugClasses",
+                     "environmentAssumptions", "externalStateDependencies",
+                     "riskClusters", "topBugClasses",
                      "flowSpecs", "specDriftFindings", "privilegeMatrix",
                      "hypotheses", "attackTrees", "notes"):
             val = existing_tm.get(key)

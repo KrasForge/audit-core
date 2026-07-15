@@ -151,11 +151,22 @@ class CorpusMatch:
 
 
 def _as_set(value: object) -> set[str]:
-    """Normalise a str or list fingerprint field to a lowercased string set."""
+    """Normalise a str or list fingerprint field to a lowercased string set.
+
+    Both branches drop empty/whitespace-only members: an empty string in a list
+    axis (``["lending", ""]``) would otherwise survive and, via ``_is_relevant``'s
+    two-way substring test, make every corpus pattern "relevant" (``"" in cat`` is
+    always true) — a total false-positive blow-up. The str branch already filters
+    the scalar form; the list branch is kept consistent here.
+    """
     if isinstance(value, str):
-        return {value.lower()} if value else set()
+        return {value.lower()} if value.strip() else set()
     if isinstance(value, list):
-        return {str(v).lower() for v in value if isinstance(v, (str, int))}
+        return {
+            str(v).lower()
+            for v in value
+            if isinstance(v, (str, int)) and str(v).strip()
+        }
     return set()
 
 
@@ -174,7 +185,11 @@ def _fingerprint_axes(fingerprint: dict) -> tuple[set[str], set[str], set[str]]:
 def _is_relevant(pattern: CorpusPattern, axes: tuple[set[str], set[str], set[str]]) -> bool:
     cats, ercs, unusual = axes
     cat = pattern.category.lower()
-    if any(cat in c or c in cat for c in cats):
+    # Skip empty axis members defensively: a bare "" would make the two-way
+    # substring test ("" in cat) match every pattern. _as_set already filters
+    # these out, so this only bites if an empty member reaches here by another
+    # path.
+    if any(c and (cat in c or c in cat) for c in cats):
         return True
     # Normalise the hyphen so the corpus form (ERC4626) matches Phase-1's
     # hyphenated ercsDetected (ERC-4626) — the ERC axis otherwise never
@@ -197,7 +212,11 @@ def _grep_smell(
         return ()
     sites: list[CorpusSite] = []
     for path, text in sources:
-        for i, line in enumerate(text.splitlines(), 1):
+        # Number lines on "\n" only (cf. cross_chain_code_scan._lines):
+        # str.splitlines() additionally breaks on \r, \f, \v and the Unicode
+        # line separators (U+2028/U+2029/NEL), which drifts the reported line
+        # vs. the real file's newline-based numbering.
+        for i, line in enumerate(text.split("\n"), 1):
             if rx.search(line):
                 sites.append(CorpusSite(path, i, line.strip()[:120]))
                 if len(sites) >= cap:

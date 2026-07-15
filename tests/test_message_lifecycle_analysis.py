@@ -25,6 +25,8 @@ from audit_core.phases.p2_threat_modeling.message_lifecycle_analysis import (
     _build_transition_map,
     _compute_risk_summary,
     _detect_duplicate_transitions,
+    _has_config_evidence,
+    _has_encoding_evidence,
     _render_markdown,
     analyze_message_lifecycle,
     generate_fuzz_seeds,
@@ -821,3 +823,193 @@ class TestEncodingConfigEvidenceGating:
         titles = {ec.title for ec in analyze_message_lifecycle(inp).edgeCases}
         assert _ENCODING_TITLES.issubset(titles)
         assert _CONFIG_TITLE in titles
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  Short-substring hint gating — "era"/"version"/"abi" must not fire on prose
+#  (issue #1838; re-defence of the #991 evidence gating)
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class TestShortSubstringHintGating:
+    """Short tokens that are substrings of common English words must be matched
+    on word boundaries, not as bare substrings, so benign prose does not
+    re-inflate heuristic risk to HIGH."""
+
+    # --- config false positives (previously via "era" / "version" substrings) --
+
+    def test_operator_generate_prose_not_config_evidence(self):
+        """"operator"/"generate" contain "era" but are not config evidence."""
+        inp = MessageLifecycleInput(
+            notes="The operator will generate a settlement report",
+        )
+        assert _has_config_evidence(inp) is False
+
+    def test_conversion_prose_not_config_evidence(self):
+        """"conversion" contains "version" but is not config evidence."""
+        inp = MessageLifecycleInput(notes="token conversion happens off-chain")
+        assert _has_config_evidence(inp) is False
+
+    def test_operator_generate_prose_no_config_scenario(self):
+        inp = MessageLifecycleInput(
+            notes="The operator will generate a settlement report",
+        )
+        titles = {ec.title for ec in analyze_message_lifecycle(inp).edgeCases}
+        assert _CONFIG_TITLE not in titles
+
+    def test_config_prose_risk_not_high(self):
+        """A benign note must not float overall heuristic risk to HIGH.
+
+        Uses custom non-triggering states so the *only* possible High/Critical
+        would come from the config/era generator — which must stay gated off.
+        """
+        inp = MessageLifecycleInput(
+            states=[MsgLifecycleState(name="alpha")],
+            transitions=[MsgTransition(fromState="alpha", toState="alpha", action="loop")],
+            notes="Several operators iterate over the conversion queue",
+        )
+        report = analyze_message_lifecycle(inp)
+        assert "HIGH" not in report.riskSummary
+        assert "CRITICAL" not in report.riskSummary
+
+    # --- encoding false positives (previously via "abi" substring) ----------
+
+    def test_capabilities_prose_not_encoding_evidence(self):
+        """"capabilities"/"abilities" contain "abi" but are not encoding evidence."""
+        inp = MessageLifecycleInput(notes="relayer capabilities are limited")
+        assert _has_encoding_evidence(inp) is False
+
+    def test_capabilities_prose_no_encoding_scenarios(self):
+        inp = MessageLifecycleInput(notes="relayer capabilities are limited")
+        titles = {ec.title for ec in analyze_message_lifecycle(inp).edgeCases}
+        assert _ENCODING_TITLES.isdisjoint(titles)
+
+    def test_config_evidence_via_transition_prose_not_falsely_triggered(self):
+        """Caller transitions whose text merely contains "era"/"version" inside
+        larger words are not config evidence."""
+        inp = MessageLifecycleInput(
+            states=[MsgLifecycleState(name="alpha"), MsgLifecycleState(name="beta")],
+            transitions=[
+                MsgTransition(
+                    fromState="alpha", toState="beta",
+                    action="operate", guard="several conversions complete",
+                ),
+            ],
+        )
+        assert _has_config_evidence(inp) is False
+
+    # --- true positives preserved (whole-word matches still fire) -----------
+
+    def test_era_whole_word_is_config_evidence(self):
+        """"era" as a standalone word is still real config evidence."""
+        inp = MessageLifecycleInput(notes="message bound to era 5 validation set")
+        assert _has_config_evidence(inp) is True
+
+    def test_version_whole_word_is_config_evidence(self):
+        inp = MessageLifecycleInput(notes="protocol version bump before delivery")
+        assert _has_config_evidence(inp) is True
+
+    def test_abi_whole_word_is_encoding_evidence(self):
+        """"abi" as a standalone token (no other encoding hint) still fires."""
+        inp = MessageLifecycleInput(notes="payload is abi tagged")
+        assert _has_encoding_evidence(inp) is True
+
+    def test_era_whole_word_via_transition_is_config_evidence(self):
+        inp = MessageLifecycleInput(
+            states=[MsgLifecycleState(name="alpha"), MsgLifecycleState(name="beta")],
+            transitions=[
+                MsgTransition(
+                    fromState="alpha", toState="beta",
+                    action="rotate", guard="new era begins",
+                ),
+            ],
+        )
+        assert _has_config_evidence(inp) is True
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  Risk-summary level must track the actual max severity (issue #1838 low)
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class TestRiskSummaryMaxSeverity:
+    def test_low_only_not_floored_to_medium(self):
+        s = _compute_risk_summary([EdgeCaseScenario(severityHypothesis="Low")])
+        assert "LOW" in s
+        assert "MEDIUM" not in s
+
+    def test_info_only_not_floored_to_medium(self):
+        s = _compute_risk_summary([EdgeCaseScenario(severityHypothesis="Info")])
+        assert "INFO" in s
+        assert "MEDIUM" not in s
+
+    def test_low_and_info_reports_low(self):
+        s = _compute_risk_summary([
+            EdgeCaseScenario(severityHypothesis="Low"),
+            EdgeCaseScenario(severityHypothesis="Info"),
+        ])
+        assert "Heuristic risk: LOW" in s
+
+    def test_medium_still_reported_medium(self):
+        """Existing Medium behaviour is unchanged."""
+        s = _compute_risk_summary([
+            EdgeCaseScenario(severityHypothesis="Medium"),
+            EdgeCaseScenario(severityHypothesis="Low"),
+        ])
+        assert "Heuristic risk: MEDIUM" in s
+
+    def test_high_still_wins_over_low(self):
+        s = _compute_risk_summary([
+            EdgeCaseScenario(severityHypothesis="High"),
+            EdgeCaseScenario(severityHypothesis="Low"),
+        ])
+        assert "Heuristic risk: HIGH" in s
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  Channel render guard — chains-only descriptor must render (issue #1838 low)
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class TestChannelRenderGuard:
+    def test_chains_only_channel_renders_block(self):
+        """A descriptor with only source/dest chains must render, not be dropped
+        as "No channel descriptor provided."."""
+        r = MessageLifecycleReport(
+            channel=ChannelDescriptor(sourceChain="EVM", destChain="Soroban"),
+        )
+        md = _render_markdown(r)
+        assert "No channel descriptor provided" not in md
+        assert "EVM" in md
+        assert "Soroban" in md
+
+    def test_version_only_channel_renders_block(self):
+        r = MessageLifecycleReport(channel=ChannelDescriptor(version="v2"))
+        md = _render_markdown(r)
+        assert "No channel descriptor provided" not in md
+        assert "v2" in md
+
+    def test_identity_fields_only_channel_renders_block(self):
+        r = MessageLifecycleReport(
+            channel=ChannelDescriptor(identityFields=["srcEid", "dstEid"]),
+        )
+        md = _render_markdown(r)
+        assert "No channel descriptor provided" not in md
+        assert "srcEid" in md
+
+    def test_truly_empty_channel_still_reports_absent(self):
+        r = MessageLifecycleReport()
+        md = _render_markdown(r)
+        assert "No channel descriptor provided" in md
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  Dead-code removal guard (issue #1838 nit)
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class TestDeadCodeRemoved:
+    def test_has_transition_helper_removed(self):
+        import audit_core.phases.p2_threat_modeling.message_lifecycle_analysis as mla
+
+        assert not hasattr(mla, "_has_transition")

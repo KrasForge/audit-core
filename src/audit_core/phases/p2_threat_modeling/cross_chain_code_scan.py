@@ -92,6 +92,23 @@ def _rel(path: Path, repo: Path) -> str:
         return path.name
 
 
+def _lines(text: str) -> list[str]:
+    """Split *text* into lines on ``\\n`` only.
+
+    Every line/offset in this module numbers on ``\\n`` (see :func:`_line_of`).
+    ``str.splitlines()`` additionally breaks on ``\\r``, ``\\f`` and the Unicode
+    line separators, which made splitlines-based scanner hits and
+    ``count("\\n")``-based bug lines diverge on files carrying those bytes;
+    using ``split("\\n")`` everywhere keeps the two numbering schemes in sync.
+    """
+    return text.split("\n")
+
+
+def _line_of(text: str, offset: int) -> int:
+    """1-based line number of *offset* within *text* (``\\n``-based)."""
+    return text.count("\n", 0, offset) + 1
+
+
 # ---------------------------------------------------------------------------
 #  Regex patterns — Message Lifecycle
 # ---------------------------------------------------------------------------
@@ -240,12 +257,20 @@ _RETRY_FEATURE_SOL = re.compile(
 #  Regex patterns — Bug detection
 # ---------------------------------------------------------------------------
 
-_RECEIVE_NO_AUTH_RE = re.compile(
+# Signature of an externally/publicly reachable receive handler. The auth
+# check is intentionally NOT an inline negative-lookahead here: under re.DOTALL
+# a `(?!.*\bonly…)` lookahead reaches EOF, so an auth token in any *later*
+# unrelated function would suppress the finding. Instead the handler's OWN body
+# is checked against _RECEIVE_AUTH_RE in _detect_unguarded_receive. (#1812)
+_RECEIVE_SIG_RE = re.compile(
     r"function\s+(lzReceive|_lzReceive|onReceive|ccipReceive|"
     r"receiveTokens|bridgeFrom|unlockTokens|onMessageReceived)\s*\([^)]*\)\s*"
-    r"(external|public)\b(?!.*\b(onlyEndpoint|onlyRouter|onlyBridge|onlyRelayer|"
-    r"onlyValidator|require\s*\(\s*msg\.sender))",
+    r"(external|public)\b",
     re.DOTALL,
+)
+_RECEIVE_AUTH_RE = re.compile(
+    r"\b(onlyEndpoint|onlyRouter|onlyBridge|onlyRelayer|onlyValidator)\b"
+    r"|require\s*\(\s*msg\.sender",
 )
 _EID_CHECK_RE = re.compile(
     r"\b(_srcEid|srcEid|_eid|sourceChainId|srcChainId)\b",
@@ -268,10 +293,14 @@ _PEER_CHECK_IN_RECEIVE_RE = re.compile(
 _UNSAFE_DECODE_RE = re.compile(
     r"abi\.decode\s*\((?:[^()]|\([^()]*\))*\)",
 )
-_COMPOSE_REVERT_RE = re.compile(
-    r"\b(lzCompose|_lzCompose)\b[^}]*\brevert\b",
-    re.DOTALL,
-)
+# A delivery-blocking revert reachable from the compose handler. A single
+# `[^}]*revert` (even under DOTALL) stops at the first nested `}`, so a revert
+# after any earlier `{…}` guard block is missed; _detect_compose_revert_risk
+# scopes the search to the lzCompose function body via _function_extent instead
+# of relying on this shape. (#1812)
+_REVERT_RE = re.compile(r"\brevert\b")
+# A require/assert/revert that validates decoded values *after* an abi.decode.
+_DECODE_VALIDATION_RE = re.compile(r"\b(?:require|assert|revert)\b")
 # A real nonce CONSUME in a receive path — an increment/advance, a mark-used
 # mapping write/read, a guard comparison, or a known consume call — NOT a bare
 # storage declaration like `uint64 inboundNonce;`. (#989)
@@ -366,7 +395,7 @@ def scan_message_patterns(
         contract = fpath.stem
         current_fn = ""
 
-        for i, line in enumerate(text.splitlines(), 1):
+        for i, line in enumerate(_lines(text), 1):
             # Track current function
             fn_m = re.match(r"\s*function\s+(\w+)", line)
             if fn_m:
@@ -397,13 +426,52 @@ def scan_message_patterns(
 
 def _function_has_body(lines: list[str], idx0: int) -> bool:
     """Whether the `function …` at 0-based line *idx0* opens a body ({) rather
-    than being an interface/abstract declaration (ends in ;)."""
-    window = " ".join(lines[idx0:idx0 + 4])
-    brace = window.find("{")
-    semi = window.find(";")
-    if brace == -1:
-        return False
-    return semi == -1 or brace < semi
+    than being an interface/abstract declaration (ends in ;).
+
+    Scans forward to the first `{` or `;` rather than a fixed 4-line window, so
+    a setter with a long multi-line signature (opening brace on line 5+) is not
+    mistaken for a bodyless declaration and silently dropped. (#1812)
+    """
+    for j in range(idx0, min(len(lines), idx0 + 40)):
+        brace = lines[j].find("{")
+        semi = lines[j].find(";")
+        if brace == -1 and semi == -1:
+            continue
+        if brace == -1:
+            return False          # `;` reached first → declaration
+        if semi == -1:
+            return True           # `{` reached first → body
+        return brace < semi       # both on this line → whichever comes first
+    return False
+
+
+def _enclosing_function_start(lines: list[str], idx0: int) -> int:
+    """0-based line of the `function …` header enclosing (or at) line *idx0*.
+
+    Walks backward to the nearest `function <name>` so a receive keyword that
+    appears as a *call* inside a handler still resolves to that handler's own
+    body. Falls back to *idx0* when no header precedes it.
+    """
+    for j in range(min(idx0, len(lines) - 1), -1, -1):
+        if re.match(r"\s*function\s+\w+", lines[j]):
+            return j
+    return idx0
+
+
+def _setter_visibility(extent: str) -> str:
+    """Visibility of a setter from its signature (text before the body `{`).
+
+    Returns ``external``/``public``/``internal``/``private`` or ``""`` when none
+    is stated. ``external``/``public`` win when several keywords appear (e.g. a
+    stray keyword in a comment), so only a *positively* internal/private setter
+    is treated as non-external — never downgrading a real attack surface.
+    """
+    sig = extent.split("{", 1)[0]
+    found = set(re.findall(r"\b(external|public|internal|private)\b", sig))
+    for vis in ("external", "public", "internal", "private"):
+        if vis in found:
+            return vis
+    return ""
 
 
 def _function_extent(lines: list[str], idx0: int) -> str:
@@ -440,7 +508,7 @@ def scan_config_surfaces(
         except OSError:
             continue
         rel = _rel(fpath, repo)
-        lines = text.splitlines()
+        lines = _lines(text)
 
         for i, line in enumerate(lines, 1):
             m = _CONFIG_SURFACE_SOL.search(line) or _CONFIG_SETTER_SOL.search(line)
@@ -450,11 +518,18 @@ def scan_config_surfaces(
             if not _function_has_body(lines, i - 1):
                 continue
 
-            name = m.group(1)
             # Access control + grace/timelock scoped to the setter's OWN
             # signature+body — per-setter, not per-file (a timelock on one
             # setter must not silence the config-no-grace finding for others).
             extent = _function_extent(lines, i - 1)
+            # A positively internal/private setter is not externally reachable,
+            # so it is NOT an attack surface — emitting it as one produced
+            # false-positive `critical`s (e.g. `setFeeInternal(...) internal`).
+            # Undetermined visibility stays a surface to avoid false negatives.
+            if _setter_visibility(extent) in ("internal", "private"):
+                continue
+
+            name = m.group(1)
             role = "owner" if _OWNER_CHECK_SOL.search(extent) else "anyone"
 
             hits.append(ConfigSurfaceHit(
@@ -505,13 +580,13 @@ def scan_oapp_features(
             continue
         rel = _rel(fpath, repo)
 
+        lines = _lines(text)
         for regex, feature in _FEATURE_PATTERNS:
             m = regex.search(text)
             if m:
                 # Find the line
-                offset = m.start()
-                line_num = text[:offset].count("\n") + 1
-                line_text = text.splitlines()[line_num - 1] if line_num <= len(text.splitlines()) else ""
+                line_num = _line_of(text, m.start())
+                line_text = lines[line_num - 1] if line_num <= len(lines) else ""
                 hits.append(OAppFeatureHit(
                     feature=feature,
                     file=rel,
@@ -528,6 +603,72 @@ def scan_oapp_features(
 #  Bug Detection Passes
 # ---------------------------------------------------------------------------
 
+def _receive_hits_by_contract(
+    msg_hits: list[MessagePatternHit],
+) -> dict[str, list[MessagePatternHit]]:
+    """Group *every* ``receive`` hit by contract (first-seen order preserved).
+
+    The missing-peer/eid/nonce detectors must consider all receive handlers of
+    a contract, not just the first ``_MSG_RECV_SOL`` alternative — anchoring to
+    the first hit flags a guarded contract whenever an unguarded *helper*
+    happens to be declared earlier (false-positive `critical`) and misses a
+    second unguarded handler when the first is guarded. (#1812)
+    """
+    grouped: dict[str, list[MessagePatternHit]] = {}
+    for h in msg_hits:
+        if h.pattern == "receive":
+            grouped.setdefault(h.contract, []).append(h)
+    return grouped
+
+
+def _receive_handler_bodies(
+    repo: Path,
+    hits: list[MessagePatternHit],
+    files: list[Path],
+    by_rel: dict[str, Path],
+) -> tuple[list[str], list[str]]:
+    """Resolve, for one contract's receive hits, the enclosing-function body of
+    each distinct receive handler plus the full text of each source file.
+
+    Returns ``(bodies, file_texts)``:
+      * *bodies* — the ``_function_extent`` of every receive handler, deduped by
+        ``(file, header-line)`` and re-located to the enclosing ``function …``
+        header (a receive keyword may appear as a call inside a handler);
+      * *file_texts* — full source of each file holding a receive hit, for
+        whole-file heuristics such as the endpoint-dedup exemption.
+    """
+    bodies: list[str] = []
+    file_texts: list[str] = []
+    line_cache: dict[str, list[str] | None] = {}
+    seen_starts: set[tuple[str, int]] = set()
+    for h in hits:
+        rel = h.file
+        fpath = by_rel.get(rel)
+        if fpath is None:
+            fpath = next((f for f in files if f.stem == h.contract), None)
+            if fpath is None:
+                continue
+            rel = _rel(fpath, repo)
+        if rel not in line_cache:
+            try:
+                lns: list[str] | None = _lines(fpath.read_text(errors="replace"))
+            except OSError:
+                lns = None
+            line_cache[rel] = lns
+            if lns is not None:
+                file_texts.append("\n".join(lns))
+        lns = line_cache[rel]
+        if not lns:
+            continue
+        start = _enclosing_function_start(lns, h.line - 1)
+        key = (rel, start)
+        if key in seen_starts:
+            continue
+        seen_starts.add(key)
+        bodies.append(_function_extent(lns, start))
+    return bodies, file_texts
+
+
 def _detect_missing_nonce_check(
     repo: Path,
     msg_hits: list[MessagePatternHit],
@@ -535,57 +676,47 @@ def _detect_missing_nonce_check(
 ) -> list[CrossChainBugCandidate]:
     """Detect receive handlers without nonce/replay protection.
 
-    Scoped to the receive handler's OWN body and requires an actual nonce
+    Scoped to the receive handlers' OWN bodies and requires an actual nonce
     *consume* (increment, mark-used mapping write, guard comparison, or a
-    known consume call) — a bare ``uint64 inboundNonce;`` storage declaration
-    no longer satisfies it (was a contract-global false negative). OApps that
-    delegate replay dedup to the LayerZero Endpoint (the v2
-    ``_lzReceive(Origin …)`` pattern) are exempt, since EndpointV2 clears the
-    nonce before delivery (was a high-severity false positive). (#989)
+    known consume call) in *some* receive handler — a bare ``uint64
+    inboundNonce;`` storage declaration no longer satisfies it (was a
+    contract-global false negative). OApps that delegate replay dedup to the
+    LayerZero Endpoint (the v2 ``_lzReceive(Origin …)`` pattern) are exempt,
+    since EndpointV2 clears the nonce before delivery (was a high-severity
+    false positive). (#989, #1812)
     """
     bugs: list[CrossChainBugCandidate] = []
+    by_rel = {_rel(f, repo): f for f in files}
 
-    receive_contracts: dict[str, MessagePatternHit] = {}
-    for h in msg_hits:
-        if h.pattern == "receive":
-            receive_contracts.setdefault(h.contract, h)
-
-    for contract, hit in receive_contracts.items():
-        for fpath in files:
-            if fpath.stem != contract:
-                continue
-            try:
-                text = fpath.read_text(errors="replace")
-            except OSError:
-                continue
-            # Endpoint-dedup OApps (LZ-v2 `_lzReceive(Origin …)`) delegate
-            # replay protection to the Endpoint — never flag them.
-            if _ENDPOINT_DEDUP_RE.search(text):
-                break
-            # Otherwise require a real nonce consume in the receive body (not a
-            # bare declaration elsewhere in the file).
-            body = _function_extent(text.splitlines(), hit.line - 1)
-            if _NONCE_CONSUME_RE.search(body):
-                break
-        else:
-            bugs.append(CrossChainBugCandidate(
-                id=f"missing-nonce-{contract}",
-                category="missing-nonce-check",
-                severity="high",
-                file=hit.file,
-                line=hit.line,
-                contract=contract,
-                function=hit.function,
-                snippet=hit.snippet,
-                description=(
-                    f"Contract {contract} has a receive handler "
-                    f"but no nonce/sequence consume found in the receive path"
-                ),
-                hypothesis=(
-                    "Without consuming a nonce, messages may be replayed "
-                    "or delivered out of order"
-                ),
-            ))
+    for contract, hits in _receive_hits_by_contract(msg_hits).items():
+        bodies, file_texts = _receive_handler_bodies(repo, hits, files, by_rel)
+        # Endpoint-dedup OApps (LZ-v2 `_lzReceive(Origin …)`) delegate replay
+        # protection to the Endpoint — never flag them.
+        if any(_ENDPOINT_DEDUP_RE.search(t) for t in file_texts):
+            continue
+        # Otherwise require a real nonce consume in *some* receive handler body
+        # (not a bare declaration elsewhere in the file).
+        if any(_NONCE_CONSUME_RE.search(b) for b in bodies):
+            continue
+        hit = hits[0]
+        bugs.append(CrossChainBugCandidate(
+            id=f"missing-nonce-{contract}",
+            category="missing-nonce-check",
+            severity="high",
+            file=hit.file,
+            line=hit.line,
+            contract=contract,
+            function=hit.function,
+            snippet=hit.snippet,
+            description=(
+                f"Contract {contract} has a receive handler "
+                f"but no nonce/sequence consume found in the receive path"
+            ),
+            hypothesis=(
+                "Without consuming a nonce, messages may be replayed "
+                "or delivered out of order"
+            ),
+        ))
 
     return bugs
 
@@ -595,46 +726,40 @@ def _detect_missing_peer_check(
     msg_hits: list[MessagePatternHit],
     files: list[Path],
 ) -> list[CrossChainBugCandidate]:
-    """Detect receive handlers without peer/trusted-remote verification."""
+    """Detect receive handlers without peer/trusted-remote verification.
+
+    Searches every receive handler's OWN body (not the whole file — the setPeer
+    admin function's ``peers[e]=p`` would otherwise suppress this) and flags the
+    contract only when *none* of its handlers carries a peer check, so a guarded
+    handler declared after an unguarded helper no longer yields a false-positive
+    `critical`. (#963, #1812)
+    """
     bugs: list[CrossChainBugCandidate] = []
+    by_rel = {_rel(f, repo): f for f in files}
 
-    receive_contracts: dict[str, MessagePatternHit] = {}
-    for h in msg_hits:
-        if h.pattern == "receive":
-            receive_contracts.setdefault(h.contract, h)
-
-    for contract, hit in receive_contracts.items():
-        # Search the RECEIVE handler's own body (not the whole file — the
-        # setPeer admin function's `peers[e]=p` would otherwise suppress this).
-        for fpath in files:
-            if fpath.stem != contract:
-                continue
-            try:
-                text = fpath.read_text(errors="replace")
-            except OSError:
-                continue
-            body = _function_extent(text.splitlines(), hit.line - 1)
-            if _PEER_CHECK_IN_RECEIVE_RE.search(body):
-                break
-        else:
-            bugs.append(CrossChainBugCandidate(
-                id=f"missing-peer-{contract}",
-                category="missing-peer-check",
-                severity="critical",
-                file=hit.file,
-                line=hit.line,
-                contract=contract,
-                function=hit.function,
-                snippet=hit.snippet,
-                description=(
-                    f"Contract {contract} has a receive handler "
-                    f"but no peer/trusted-remote check found"
-                ),
-                hypothesis=(
-                    "Without peer validation, any source chain or "
-                    "sender can deliver messages to this contract"
-                ),
-            ))
+    for contract, hits in _receive_hits_by_contract(msg_hits).items():
+        bodies, _ = _receive_handler_bodies(repo, hits, files, by_rel)
+        if any(_PEER_CHECK_IN_RECEIVE_RE.search(b) for b in bodies):
+            continue
+        hit = hits[0]
+        bugs.append(CrossChainBugCandidate(
+            id=f"missing-peer-{contract}",
+            category="missing-peer-check",
+            severity="critical",
+            file=hit.file,
+            line=hit.line,
+            contract=contract,
+            function=hit.function,
+            snippet=hit.snippet,
+            description=(
+                f"Contract {contract} has a receive handler "
+                f"but no peer/trusted-remote check found"
+            ),
+            hypothesis=(
+                "Without peer validation, any source chain or "
+                "sender can deliver messages to this contract"
+            ),
+        ))
 
     return bugs
 
@@ -660,29 +785,38 @@ def _detect_unguarded_receive(
                 text = fpath.read_text(errors="replace")
             except OSError:
                 continue
-            m = _RECEIVE_NO_AUTH_RE.search(text)
-            if not m:
-                continue
-            line_num = text[:m.start()].count("\n") + 1
-            bugs.append(CrossChainBugCandidate(
-                id=f"unguarded-receive-{contract}-L{line_num}",
-                category="unguarded-receive",
-                severity="critical",
-                file=_rel(fpath, repo),
-                line=line_num,
-                contract=contract,
-                function=hit.function,
-                snippet=m.group(0).splitlines()[0].strip()[:200],
-                description=(
-                    f"Contract {contract} has a message-receive handler with "
-                    f"no endpoint/router authorization (callable by anyone)"
-                ),
-                hypothesis=(
-                    "Without onlyEndpoint/onlyRouter, any address can deliver "
-                    "forged cross-chain messages to this handler"
-                ),
-            ))
-            break  # one finding per contract
+            lines = _lines(text)
+            flagged = False
+            # Check each external/public receive handler's OWN body for auth —
+            # an inline EOF-reaching negative-lookahead let an auth token in an
+            # unrelated later function mask a genuinely-unguarded handler. (#1812)
+            for m in _RECEIVE_SIG_RE.finditer(text):
+                start0 = _line_of(text, m.start()) - 1
+                if _RECEIVE_AUTH_RE.search(_function_extent(lines, start0)):
+                    continue  # this handler is guarded
+                line_num = start0 + 1
+                bugs.append(CrossChainBugCandidate(
+                    id=f"unguarded-receive-{contract}-L{line_num}",
+                    category="unguarded-receive",
+                    severity="critical",
+                    file=_rel(fpath, repo),
+                    line=line_num,
+                    contract=contract,
+                    function=hit.function,
+                    snippet=m.group(0).split("\n")[0].strip()[:200],
+                    description=(
+                        f"Contract {contract} has a message-receive handler with "
+                        f"no endpoint/router authorization (callable by anyone)"
+                    ),
+                    hypothesis=(
+                        "Without onlyEndpoint/onlyRouter, any address can deliver "
+                        "forged cross-chain messages to this handler"
+                    ),
+                ))
+                flagged = True
+                break  # one finding per contract
+            if flagged:
+                break
 
     return bugs
 
@@ -692,46 +826,38 @@ def _detect_missing_eid_check(
     msg_hits: list[MessagePatternHit],
     files: list[Path],
 ) -> list[CrossChainBugCandidate]:
-    """Detect receive handlers without source chain (eid) validation."""
+    """Detect receive handlers without source chain (eid) validation.
+
+    Scoped to the receive handlers' OWN bodies (an actual comparison, not a bare
+    ``_eid`` parameter occurrence) and flags the contract only when *none* of its
+    handlers checks the source eid. (#963, #1812)
+    """
     bugs: list[CrossChainBugCandidate] = []
+    by_rel = {_rel(f, repo): f for f in files}
 
-    receive_contracts: dict[str, MessagePatternHit] = {}
-    for h in msg_hits:
-        if h.pattern == "receive":
-            receive_contracts.setdefault(h.contract, h)
-
-    for contract, hit in receive_contracts.items():
-        for fpath in files:
-            if fpath.stem != contract:
-                continue
-            try:
-                text = fpath.read_text(errors="replace")
-            except OSError:
-                continue
-            # Scope to the receive body and require an actual comparison, not a
-            # bare `_eid` parameter occurrence anywhere in the file.
-            body = _function_extent(text.splitlines(), hit.line - 1)
-            if _EID_COMPARE_RE.search(body):
-                break
-        else:
-            bugs.append(CrossChainBugCandidate(
-                id=f"missing-eid-{contract}",
-                category="missing-eid-check",
-                severity="high",
-                file=hit.file,
-                line=hit.line,
-                contract=contract,
-                function=hit.function,
-                snippet=hit.snippet,
-                description=(
-                    f"Contract {contract} has a receive handler "
-                    f"but no source endpoint ID / chain ID check found"
-                ),
-                hypothesis=(
-                    "Without endpoint-ID validation, messages from "
-                    "unintended source chains may be accepted"
-                ),
-            ))
+    for contract, hits in _receive_hits_by_contract(msg_hits).items():
+        bodies, _ = _receive_handler_bodies(repo, hits, files, by_rel)
+        if any(_EID_COMPARE_RE.search(b) for b in bodies):
+            continue
+        hit = hits[0]
+        bugs.append(CrossChainBugCandidate(
+            id=f"missing-eid-{contract}",
+            category="missing-eid-check",
+            severity="high",
+            file=hit.file,
+            line=hit.line,
+            contract=contract,
+            function=hit.function,
+            snippet=hit.snippet,
+            description=(
+                f"Contract {contract} has a receive handler "
+                f"but no source endpoint ID / chain ID check found"
+            ),
+            hypothesis=(
+                "Without endpoint-ID validation, messages from "
+                "unintended source chains may be accepted"
+            ),
+        ))
 
     return bugs
 
@@ -741,7 +867,13 @@ def _detect_unsafe_decode(
     msg_hits: list[MessagePatternHit],
     files: list[Path],
 ) -> list[CrossChainBugCandidate]:
-    """Detect abi.decode without validation on cross-chain payloads."""
+    """Detect abi.decode without validation on cross-chain payloads.
+
+    Only flags a decode whose enclosing function performs no
+    require/assert/revert *after* it — a clean ``abi.decode(...)`` immediately
+    followed by a ``require`` is no longer reported, so the finding no longer
+    contradicts its own "without immediate validation" wording. (#1812)
+    """
     bugs: list[CrossChainBugCandidate] = []
 
     decode_contracts: set[str] = set()
@@ -757,11 +889,17 @@ def _detect_unsafe_decode(
         except OSError:
             continue
         rel = _rel(fpath, repo)
+        lines = _lines(text)
 
         for m in _UNSAFE_DECODE_RE.finditer(text):
-            offset = m.start()
-            line_num = text[:offset].count("\n") + 1
-            line_text = text.splitlines()[line_num - 1] if line_num <= len(text.splitlines()) else ""
+            line_num = _line_of(text, m.start())
+            # Validation of the decoded values must come after the decode within
+            # the same function; skip the decode when it does.
+            body = _function_extent(lines, _enclosing_function_start(lines, line_num - 1))
+            after = body[body.find(m.group(0)):] if m.group(0) in body else body
+            if _DECODE_VALIDATION_RE.search(after):
+                continue
+            line_text = lines[line_num - 1] if line_num <= len(lines) else ""
             bugs.append(CrossChainBugCandidate(
                 id=f"unsafe-decode-{fpath.stem}-L{line_num}",
                 category="unsafe-decode",
@@ -855,7 +993,13 @@ def _detect_compose_revert_risk(
     oapp_hits: list[OAppFeatureHit],
     files: list[Path],
 ) -> list[CrossChainBugCandidate]:
-    """Detect compose hooks that may revert and block delivery."""
+    """Detect compose hooks whose ``lzCompose`` body contains a revert path.
+
+    The revert is located inside the ``lzCompose`` function body (via
+    ``_function_extent``) rather than with a ``[^}]*revert`` shape that stops at
+    the first nested ``}`` and misses a revert after an earlier guard block.
+    (#1812)
+    """
     bugs: list[CrossChainBugCandidate] = []
 
     has_compose = any(h.feature == "hasComposeHook" for h in oapp_hits)
@@ -870,21 +1014,28 @@ def _detect_compose_revert_risk(
         if not _COMPOSE_HOOK_SOL.search(text):
             continue
         rel = _rel(fpath, repo)
+        lines = _lines(text)
 
-        m = _COMPOSE_REVERT_RE.search(text)
-        if m:
-            offset = m.start()
-            line_num = text[:offset].count("\n") + 1
+        m = _COMPOSE_FN_RE.search(text)
+        if not m:
+            continue  # compose sender only (no lzCompose handler to inspect)
+        start0 = _line_of(text, m.start()) - 1
+        body = _function_extent(lines, start0)
+        if _REVERT_RE.search(body):
             bugs.append(CrossChainBugCandidate(
                 id=f"compose-revert-{fpath.stem}",
                 category="compose-revert-risk",
                 severity="high",
                 file=rel,
-                line=line_num,
+                line=start0 + 1,
                 contract=fpath.stem,
                 description=(
-                    "Compose hook contains revert paths; "
-                    "if lzCompose reverts, the message delivery may be permanently blocked"
+                    "lzCompose hook contains a revert path. On handler-side "
+                    "(inline) compose execution a revert can block delivery; "
+                    "note LayerZero-v2 delivers compose as a separate message "
+                    "(see the compose-ordering-review finding), so also verify "
+                    "state-effect ordering rather than treating revert-blocking "
+                    "as the sole risk"
                 ),
                 hypothesis=(
                     "Compose hooks should use try/catch or store-and-retry "
@@ -925,8 +1076,7 @@ def _detect_unbounded_retry(
             # Find the retry site
             m = _RETRY_FEATURE_SOL.search(text)
             if m:
-                offset = m.start()
-                line_num = text[:offset].count("\n") + 1
+                line_num = _line_of(text, m.start())
                 bugs.append(CrossChainBugCandidate(
                     id=f"unbounded-retry-{fpath.stem}",
                     category="unbounded-retry",
@@ -974,8 +1124,8 @@ def _detect_weak_dvn_threshold(
         m = _WEAK_DVN_THRESHOLD_RE.search(text)
         if not m:
             continue
-        line_num = text[:m.start()].count("\n") + 1
-        lines = text.splitlines()
+        line_num = _line_of(text, m.start())
+        lines = _lines(text)
         line_text = lines[line_num - 1] if line_num <= len(lines) else ""
         bugs.append(CrossChainBugCandidate(
             id=f"weak-dvn-threshold-{fpath.stem}-L{line_num}",
@@ -1032,8 +1182,8 @@ def _detect_compose_ordering_review(
             # `hasComposeHook` may be set by a compose *sender* (sendCompose /
             # composeMsg) with no lzCompose handler to review — skip those.
             continue
-        line_num = text[:m.start()].count("\n") + 1
-        lines = text.splitlines()
+        line_num = _line_of(text, m.start())
+        lines = _lines(text)
         body = _function_extent(lines, line_num - 1)
         guarded = bool(_REENTRANCY_GUARD_RE.search(body))
         line_text = lines[line_num - 1] if line_num <= len(lines) else ""
@@ -1081,18 +1231,31 @@ def _detect_compose_ordering_review(
 # ---------------------------------------------------------------------------
 
 def _extract_ga_chains(ga: dict) -> list[dict]:
-    """Extract cross-contract chains from graph-analysis dict (nested or flat)."""
-    cg = ga.get("callGraph", {})
-    chains = cg.get("crossContractChains", [])
-    if not chains:
-        chains = ga.get("crossContractChains", [])
-    return chains
+    """Extract cross-contract chains from graph-analysis dict (nested or flat).
+
+    Tolerates a present-but-``null`` ``callGraph``/``crossContractChains`` (a
+    JSON ``null`` makes ``dict.get(k, {})`` return ``None``, not the default,
+    which then raised ``AttributeError``) and non-dict/non-list shapes. (#1812)
+    """
+    cg = ga.get("callGraph") if isinstance(ga, dict) else None
+    if not isinstance(cg, dict):
+        cg = {}
+    chains = cg.get("crossContractChains")
+    if not chains and isinstance(ga, dict):
+        chains = ga.get("crossContractChains")
+    return chains if isinstance(chains, list) else []
 
 
 def _extract_ga_value_cycles(ga: dict) -> list[dict]:
-    """Extract value-cycles from graph-analysis cross-references."""
-    xr = ga.get("crossReferences", {})
-    return xr.get("valueCycles", [])
+    """Extract value-cycles from graph-analysis cross-references.
+
+    Tolerates a present-but-``null`` ``crossReferences``/``valueCycles``. (#1812)
+    """
+    xr = ga.get("crossReferences") if isinstance(ga, dict) else None
+    if not isinstance(xr, dict):
+        xr = {}
+    cycles = xr.get("valueCycles")
+    return cycles if isinstance(cycles, list) else []
 
 
 def _detect_unprotected_value_path(

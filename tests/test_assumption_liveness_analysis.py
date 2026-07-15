@@ -834,6 +834,91 @@ class TestFullFeatured:
             assert ob.operatorActions or ob.userActions
 
 
+# ── #1834: greedy-substring mislabelling ─────────────────────────────
+
+
+class TestGreedySubstringFix:
+    # -- Medium: "dead" ⊂ "deadline", "locked" ⊂ "unlocked" --
+    def test_deadline_not_liveness(self):
+        # #1834: bare "dead" must not match "deadline".
+        assert (_classify_impact("Admin can extend the claim deadline")
+                != "liveness-failure")
+
+    def test_unlocked_not_liveness(self):
+        # #1834: bare "locked" must not match "unlocked".
+        assert (_classify_impact("Funds are unlocked at maturity")
+                != "liveness-failure")
+
+    def test_dead_word_still_liveness(self):
+        # A genuine standalone "dead" is still liveness-failure.
+        assert (_classify_impact("The keeper is dead and never returns")
+                == "liveness-failure")
+
+    def test_locked_word_still_liveness(self):
+        assert (_classify_impact("User funds are locked indefinitely")
+                == "liveness-failure")
+
+    def test_benign_deadline_no_expensive_recovery(self):
+        # #1834 headline: an admin/deadline assumption must not spuriously emit
+        # the High `expensive-recovery-path` scenario. Pre-fix, "dead" ⊂
+        # "deadline" made it liveness-failure which (with "admin" →
+        # privileged-recovery) satisfied _gen_expensive_recovery's trigger.
+        inp = AssumptionLivenessInput(
+            timingAssumptions=["Admin can extend the claim deadline"],
+        )
+        report = analyze_assumption_liveness(inp)
+        ids = {s.id for s in report.scenarios}
+        assert "expensive-recovery-path" not in ids
+
+    # -- Low: detectability "log" ⊂ logic/backlog, "event" ⊂ prevent --
+    def test_backlog_not_observable(self):
+        assert (_classify_detectability("Protocol maintains a backlog of jobs")
+                != "observable")
+
+    def test_logic_not_observable(self):
+        assert (_classify_detectability("A logic error goes unnoticed")
+                != "observable")
+
+    def test_prevent_not_observable(self):
+        assert (_classify_detectability("Guards prevent duplicate submissions")
+                != "observable")
+
+    def test_genuine_log_event_observable(self):
+        # Standalone "log" and "event" (no "emit"/"monitor") still register.
+        assert (_classify_detectability("The system writes a log for each event")
+                == "observable")
+
+    # -- Low: dependency "chain" ⊂ chainlink, "ttl" ⊂ settlement --
+    def test_chainlink_is_external_actor(self):
+        # "chain" must not route a Chainlink oracle to "environment".
+        assert (_classify_dependency("Chainlink oracle provides price data")
+                == "external-actor")
+
+    def test_chain_word_still_environment(self):
+        assert (_classify_dependency("A chain reorg reverts recent state")
+                == "environment")
+
+    def test_settlement_not_timing_via_ttl(self):
+        # "ttl" must not match inside "settlement".
+        assert (_classify_dependency("Settlement batch is finalized")
+                != "timing")
+
+    def test_ttl_word_still_timing(self):
+        assert _classify_dependency("Message TTL is 60 seconds") == "timing"
+
+    # -- Low: unreachable receiver fallback removed (behavior preserved) --
+    def test_external_actor_without_receiver_no_scenario(self):
+        # receiver-never-clears must not fire for an external-actor row that
+        # never mentions receiver/clear/inbound/pending/queue/backlog — the
+        # removed fallback (which also required "receiver") added nothing.
+        inp = AssumptionLivenessInput(
+            externalActorAssumptions=["Sequencer orders transactions fairly"],
+        )
+        report = analyze_assumption_liveness(inp)
+        ids = {s.id for s in report.scenarios}
+        assert "receiver-never-clears" not in ids
+
+
 # ── Expensive recovery scenario ──────────────────────────────────────
 
 

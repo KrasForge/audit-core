@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
@@ -47,6 +48,8 @@ _IMPACT_KEYWORDS: dict[str, list[str]] = {
     # "blocked"/"blocks" (protocol is blocked) — NOT bare "block", which
     # greedily matched "block.timestamp", "block production", and weird-erc20
     # "blocklisting", mislabelling timestamp/MEV assumptions as liveness. (#982)
+    # "dead"/"locked" are matched word-anchored (see _WORD_ANCHORED) so they no
+    # longer greedily match "deadline"/"unlocked" the same way. (#1834)
     "liveness-failure": ["stuck", "halt", "blocked", "blocks", "freeze",
                           "pause", "stop", "unavailable", "dead", "locked"],
     "operational-friction": ["manual", "operator", "admin", "governance",
@@ -57,10 +60,39 @@ _IMPACT_KEYWORDS: dict[str, list[str]] = {
 }
 
 
+# Keywords that must match as whole words, not bare substrings — otherwise they
+# greedily mislabel larger words (the class of bug #982 fixed for "block"):
+# "dead" ⊂ "deadline", "locked" ⊂ "unlocked", "log" ⊂ "logic"/"backlog",
+# "event" ⊂ "prevent", "chain" ⊂ "chainlink", "ttl" ⊂ "settlement". Anchored
+# with \b…\b so only the standalone word (and its common inflections) matches.
+# Stem keywords (e.g. "expir", "manipulat", "archiv") stay plain substrings. (#1834)
+_WORD_ANCHORED: dict[str, re.Pattern[str]] = {
+    "dead": re.compile(r"\bdead\b"),
+    "locked": re.compile(r"\block(ed|s)?\b"),
+    "log": re.compile(r"\blog(s|ged|ging|ger)?\b"),
+    "event": re.compile(r"\bevent(s)?\b"),
+    "chain": re.compile(r"\bchain(s)?\b"),
+    "ttl": re.compile(r"\bttl\b"),
+}
+
+
+def _kw_hit(low: str, kw: str) -> bool:
+    """Keyword membership test — word-anchored for keywords in _WORD_ANCHORED.
+
+    ``low`` must already be lower-cased. Keeps the cheap ``in`` test for stem
+    keywords while anchoring whole-word keywords that would otherwise greedily
+    match a larger enclosing word.
+    """
+    pat = _WORD_ANCHORED.get(kw)
+    if pat is not None:
+        return pat.search(low) is not None
+    return kw in low
+
+
 def _classify_dependency(stmt: str) -> str:
     low = stmt.lower()
     for dep_type, kws in _DEP_KEYWORDS.items():
-        if any(k in low for k in kws):
+        if any(_kw_hit(low, k) for k in kws):
             return dep_type
     return "unknown"
 
@@ -68,16 +100,16 @@ def _classify_dependency(stmt: str) -> str:
 def _classify_impact(stmt: str) -> str:
     low = stmt.lower()
     for cls, kws in _IMPACT_KEYWORDS.items():
-        if any(k in low for k in kws):
+        if any(_kw_hit(low, k) for k in kws):
             return cls
     return "operational-friction"
 
 
 def _classify_detectability(stmt: str) -> str:
     low = stmt.lower()
-    if any(k in low for k in ("monitor", "alert", "log", "event", "emit")):
+    if any(_kw_hit(low, k) for k in ("monitor", "alert", "log", "event", "emit")):
         return "observable"
-    if any(k in low for k in ("silent", "gradual", "slow", "accumulat")):
+    if any(_kw_hit(low, k) for k in ("silent", "gradual", "slow", "accumulat")):
         return "hard-to-detect"
     return "moderate"
 
@@ -630,15 +662,13 @@ def _gen_receiver_never_clears(
     inp: AssumptionLivenessInput,
 ) -> list[LivenessScenario]:
     """Receiver never clears pending inbound — messages accumulate."""
+    # NB: "receiver" is already in the primary keyword list, so a fallback that
+    # re-scanned external-actor rows for "receiver" could never add a match — it
+    # was dead code and has been removed. (#1834)
     triggered = [r.id for r in ledger if any(
         k in r.statement.lower()
         for k in ("receiver", "clear", "inbound", "pending", "queue", "backlog")
     )]
-    if not triggered:
-        # Check for generic external-actor assumptions
-        triggered = [r.id for r in ledger
-                     if r.dependencyType == "external-actor"
-                     and "receiver" in r.statement.lower()]
     if not triggered:
         return []
     return [LivenessScenario(

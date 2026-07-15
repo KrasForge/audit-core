@@ -9,9 +9,12 @@ import pytest
 from audit_core.models import PrivilegeMatrixEntry, ThreatModel
 from audit_core.phases.p2_threat_modeling.threat_outputs import (
     _build_privilege_matrix,
+    _generate_accumulation_hypotheses,
     _generate_escalation_paths,
     _generate_hypotheses,
+    find_violated_environment_assumptions,
     run_threat_outputs,
+    score_privilege_matrix_risk,
 )
 
 # ── _build_privilege_matrix ────────────────────────────────────────────────
@@ -145,6 +148,28 @@ class TestBuildPrivilegeMatrix:
         result = _build_privilege_matrix(actors)
         assert result[0].canSteal is True
 
+    def test_transfer_ownership_is_not_steal(self):
+        # #1837: `transfer`⊃`transferOwnership` — an ownership handover is a
+        # governance action, not a value transfer, so it must NOT flag canSteal
+        # (which would seed a bogus instant-steal escalation path).
+        actors = {"actors": [
+            {"name": "Owner", "powers": ["transferOwnership"]}
+        ]}
+        result = _build_privilege_matrix(actors)
+        assert result[0].canSteal is False
+        assert result[0].canFreeze is False
+        assert result[0].canBrick is False
+
+    def test_plain_transfer_still_steals(self):
+        # The suffix-exclusion must not disarm genuine value transfers.
+        actors = {"actors": [
+            {"name": "Admin", "powers": ["transfer"]},
+            {"name": "Admin", "powers": ["transferFrom"]},
+            {"name": "Admin", "powers": ["emergencyTransfer"]},
+        ]}
+        result = _build_privilege_matrix(actors)
+        assert all(e.canSteal is True for e in result)
+
 
 # ── _generate_hypotheses ──────────────────────────────────────────────────
 
@@ -187,6 +212,19 @@ class TestGenerateHypotheses:
         clusters = [{"name": "X", "risks": ["a", "b", "c", "d"]}]
         result = _generate_hypotheses(clusters, [], [])
         assert len(result) == 2  # Only first 2 risks per cluster
+
+    def test_non_list_risks_dict_does_not_crash(self):
+        # #1837: a cluster with a dict `risks` must not raise
+        # `TypeError: unhashable type: 'slice'` when sliced.
+        clusters = [{"name": "X", "risks": {"a": 1, "b": 2}}]
+        result = _generate_hypotheses(clusters, [], [])
+        assert result == []
+
+    def test_non_list_risks_str_ignored(self):
+        # A string `risks` must not be char-sliced into bogus hypotheses.
+        clusters = [{"name": "X", "risks": "reentrancy"}]
+        result = _generate_hypotheses(clusters, [], [])
+        assert result == []
 
 
 # ── _generate_escalation_paths ─────────────────────────────────────────────
@@ -355,6 +393,22 @@ class TestRunThreatOutputs:
         assert sm_hypos
         assert any("settle" in h.hypothesis for h in sm_hypos)
 
+    def test_null_nested_value_flow_does_not_crash(self, tmp_path):
+        # #1837: a value-flow artifact serialized with `null` nested objects
+        # (roundingStrategy/valueCustody/feeExtractionPoints) must degrade to no
+        # accumulation hypotheses rather than crashing the whole aggregation.
+        vf = {
+            "roundingStrategy": None,
+            "valueCustody": None,
+            "feeExtractionPoints": None,
+        }
+        result = run_threat_outputs(
+            tmp_path, {}, {}, output_dir=tmp_path, value_flow=vf,
+        )
+        assert isinstance(result, ThreatModel)
+        assert not [h for h in result.hypotheses
+                    if h.riskCluster == "accumulation-attack"]
+
 
 # ── module docstring / output contract ─────────────────────────────────────
 
@@ -419,6 +473,96 @@ class TestCLI:
             with pytest.raises(SystemExit) as exc:
                 main()
             assert exc.value.code == 0
+
+
+# ── _generate_accumulation_hypotheses ──────────────────────────────────────
+
+
+class TestGenerateAccumulationHypotheses:
+    # #1837: `.get(k, {})` returns the stored value when the key is
+    # present-but-null, so a JSON `null` nested object must be coerced to `{}`
+    # rather than crashing on `None.get(...)`.
+
+    def test_null_rounding_strategy_does_not_crash(self):
+        result = _generate_accumulation_hypotheses({"roundingStrategy": None}, {})
+        assert result == []
+
+    def test_null_value_custody_does_not_crash(self):
+        result = _generate_accumulation_hypotheses({"valueCustody": None}, {})
+        assert result == []
+
+    def test_rounding_strategy_positive_path_preserved(self):
+        # Well-formed input must still produce the accumulation hypothesis.
+        vf = {"roundingStrategy": {"sensitivePaths": ["deposit"]}}
+        result = _generate_accumulation_hypotheses(vf, {})
+        assert any(h.riskCluster == "accumulation-attack" for h in result)
+
+    def test_value_custody_positive_path_preserved(self):
+        vf = {"valueCustody": {"direct": True}}
+        result = _generate_accumulation_hypotheses(vf, {})
+        assert any(h.riskCluster == "accumulation-attack" for h in result)
+
+
+# ── find_violated_environment_assumptions ──────────────────────────────────
+
+
+class TestFindViolatedEnvironmentAssumptions:
+    def test_three_char_acronym_matches(self):
+        # #1837: 3-char protocol acronyms (DVN, ULN, AMM, NFT) must survive the
+        # token filter — the old `len(w) > 3` threshold dropped them so the
+        # assumption never matched.
+        threat_model = {"environmentAssumptions": [
+            {"assumption": "DVN set is honest", "enforcedInCode": False,
+             "enforcementLocation": "DVN config",
+             "breakageConsequence": "message forgery"},
+        ]}
+        triage = {"confirmedLeads": [
+            {"file": "Endpoint.sol", "reason": "missing DVN verification",
+             "detector": "manual", "line": 7},
+        ]}
+        result = find_violated_environment_assumptions(threat_model, triage)
+        assert len(result) == 1
+        assert result[0]["assumption"] == "DVN set is honest"
+
+    def test_sol_extension_not_a_false_match(self):
+        # Lowering the threshold must not let the `.sol` extension token match
+        # essentially every confirmed lead.
+        threat_model = {"environmentAssumptions": [
+            {"assumption": "checked in Vault", "enforcedInCode": False,
+             "enforcementLocation": "Vault.sol",
+             "breakageConsequence": "loss"},
+        ]}
+        triage = {"confirmedLeads": [
+            {"file": "Unrelated.sol", "reason": "an unrelated bug",
+             "detector": "d", "line": 1},
+        ]}
+        result = find_violated_environment_assumptions(threat_model, triage)
+        assert result == []
+
+
+# ── score_privilege_matrix_risk ────────────────────────────────────────────
+
+
+class TestScorePrivilegeMatrixRisk:
+    def test_docstring_does_not_claim_file_match(self):
+        # #1837: the docstring claimed matching on "same function name or file"
+        # but the implementation only matches the function name.
+        doc = score_privilege_matrix_risk.__doc__ or ""
+        assert "same function name or file" not in doc
+        assert "same function name" in doc
+
+    def test_matches_on_function_name(self):
+        threat_model = {"privilegeMatrix": [
+            {"actor": "Owner", "function": "sweep", "canSteal": True,
+             "instant": True, "canBrick": False},
+        ]}
+        triage = {"confirmedLeads": [
+            {"file": "Vault.sol", "reason": "sweep drains funds",
+             "detector": "reentrancy", "line": 42},
+        ]}
+        result = score_privilege_matrix_risk(threat_model, triage)
+        assert len(result) == 1
+        assert result[0]["function"] == "sweep"
 
     def test_cli_feeds_state_machine_analysis(self, tmp_path):
         # #976/#1261: the CLI entrypoint must read state-machine-analysis.json

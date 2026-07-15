@@ -46,6 +46,15 @@ _DANGEROUS_POWER_KEYWORDS: dict[str, tuple[bool, bool, bool]] = {
     "blacklist": (False, True, False),
 }
 
+# Some dangerous keywords are substrings of *non*-dangerous powers; a negative
+# lookahead on the trailing text suppresses the mis-fire the same way `(?<!un)`
+# handles unpause/unfreeze. `transfer` must not flag `transferOwnership` — an
+# ownership handover is a governance action, not a value transfer, so flagging
+# it canSteal would seed a bogus instant-steal escalation path.
+_KEYWORD_SUFFIX_EXCLUSIONS: dict[str, tuple[str, ...]] = {
+    "transfer": ("ownership",),
+}
+
 
 def _build_privilege_matrix(actors: dict) -> list[PrivilegeMatrixEntry]:
     """Build a privilege matrix from actors.json data."""
@@ -64,8 +73,13 @@ def _build_privilege_matrix(actors: dict) -> list[PrivilegeMatrixEntry]:
             power_lower = power.lower().replace(" ", "").replace("_", "")
             for kw, (steal, freeze, brick) in _DANGEROUS_POWER_KEYWORDS.items():
                 # `kw in power` mis-fires on negations (unpause⊃pause,
-                # unfreeze⊃freeze) — a remediation power isn't a dangerous one.
-                if re.search(rf"(?<!un){re.escape(kw)}", power_lower):
+                # unfreeze⊃freeze) — a remediation power isn't a dangerous one —
+                # and on longer non-dangerous words (transfer⊃transferOwnership).
+                lookahead = "".join(
+                    rf"(?!{re.escape(suffix)})"
+                    for suffix in _KEYWORD_SUFFIX_EXCLUSIONS.get(kw, ())
+                )
+                if re.search(rf"(?<!un){re.escape(kw)}{lookahead}", power_lower):
                     can_steal = can_steal or steal
                     can_freeze = can_freeze or freeze
                     can_brick = can_brick or brick
@@ -97,6 +111,10 @@ def _generate_hypotheses(
     for rc in risk_clusters:
         name = rc.get("name", "") if isinstance(rc, dict) else str(rc)
         risks = rc.get("risks", []) if isinstance(rc, dict) else []
+        # A cluster may serialize ``risks`` as a non-list (dict / str); slicing
+        # a dict raises ``TypeError`` — guard like the sibling at :255.
+        if not isinstance(risks, list):
+            risks = []
         for risk in risks[:2]:
             hypotheses.append(Hypothesis(
                 hypothesis=f"Can {risk} via {name}?",
@@ -218,7 +236,10 @@ def _generate_accumulation_hypotheses(
             testStrategy="run N iterations of fee accrual, check invariant drift",
         ))
 
-    rounding = value_flow.get("roundingStrategy", {})
+    # `.get(k, {})` returns the stored value when the key is present-but-null,
+    # so `None.get(...)` would crash — use `or {}` (the `vf = value_flow or {}`
+    # idiom) to coerce a JSON `null` nested object to an empty dict.
+    rounding = value_flow.get("roundingStrategy") or {}
     if rounding.get("sensitivePaths"):
         hypotheses.append(Hypothesis(
             hypothesis="Do accumulated rounding errors across many deposit/withdraw cycles exceed materiality threshold?",
@@ -226,7 +247,7 @@ def _generate_accumulation_hypotheses(
             testStrategy="fuzz N sequential deposit+withdraw with varying amounts, check cumulative error",
         ))
 
-    custody = value_flow.get("valueCustody", {})
+    custody = value_flow.get("valueCustody") or {}
     if custody.get("direct"):
         hypotheses.append(Hypothesis(
             hypothesis="Can repeated small donations shift share price to extract from other depositors?",
@@ -383,7 +404,7 @@ def score_privilege_matrix_risk(
 
     An entry is flagged when:
     - ``canSteal=True`` or ``canBrick=True``
-    - AND at least one confirmed lead references the same function name or file
+    - AND at least one confirmed lead references the same function name
 
     Entries with ``instant=True`` and ``canSteal=True`` with a confirmed lead
     are the highest-priority manual review targets (admin key compromise
@@ -474,13 +495,25 @@ def find_violated_environment_assumptions(
         "drain", "steal", "loss", "theft", "arbitrary", "unauthorized",
     })
 
+    # Keep 3-char protocol acronyms (DVN, ULN, AMM, NFT) — they are meaningful
+    # enforcement locations — but drop file-extension / stop-word noise that a
+    # >2 threshold would otherwise let match almost every confirmed lead (`.sol`).
+    _LOC_STOPWORDS = frozenset({
+        "sol", "abi", "bin", "txt", "cfg", "yml", "xml", "the", "and",
+        "for", "are", "not", "via", "all", "any", "has", "was", "its",
+    })
+
     results: list[dict] = []
     for assumption in env_assumptions:
         if assumption.get("enforcedInCode", True):
             continue  # has code enforcement — skip
 
         loc = assumption.get("enforcementLocation", "")
-        loc_tokens = {w.lower() for w in loc.replace("/", " ").replace(".", " ").split() if len(w) > 3}
+        loc_tokens = {
+            w.lower()
+            for w in loc.replace("/", " ").replace(".", " ").split()
+            if len(w) > 2 and w.lower() not in _LOC_STOPWORDS
+        }
 
         matching: list[dict] = []
         for lead in confirmed:

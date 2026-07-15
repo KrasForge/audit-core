@@ -15,6 +15,8 @@ from audit_core.models import (
     ThreatModel,
 )
 from audit_core.phases.p2_threat_modeling.spec_reconstruction import (
+    _FLOW_SPECS,
+    _SOROBAN_FLOW_SPECS,
     _check_bulloak_spec_coverage,
     _check_scribble_spec_coverage,
     _detect_soroban_spec_drift,
@@ -849,6 +851,163 @@ class TestRunSpecReconstructionSoroban:
         )
         assert any(fs.flow == "deposit" for fs in tm.flowSpecs)
         assert len(inv.accounting) >= 3
+
+
+# ── MED: per-power authorization invariant ids must be unique ───────────────
+
+
+class TestAuthInvariantIdsUnique:
+    def test_solidity_auth_ids_unique_per_power(self):
+        # Each power of an actor must yield a distinct, id-keyable invariant.
+        # A name-only id (auth-admin) collapses N powers into one and gets
+        # deduped by downstream consumers (invariant_harness seen_ids).
+        actors = {"actors": [
+            {"name": "Admin", "powers": ["setFee", "pause", "upgrade"]},
+        ]}
+        result = _extract_invariants({}, {}, actors, {})
+        admin_auth = [i for i in result.authorization
+                      if i.description.startswith("Only Admin can")]
+        assert len(admin_auth) == 3
+        ids = [i.id for i in admin_auth]
+        assert len(set(ids)) == 3, f"duplicate auth ids: {ids}"
+
+    def test_soroban_auth_ids_unique_per_power(self):
+        actors = {"actors": [
+            {"name": "Admin", "powers": ["set_fee", "pause", "upgrade"]},
+        ]}
+        result = _extract_soroban_invariants({}, actors, {})
+        actor_auth = [i for i in result.authorization
+                      if i.id.startswith("auth-soroban-admin-")]
+        assert len(actor_auth) == 3
+        ids = [i.id for i in actor_auth]
+        assert len(set(ids)) == 3, f"duplicate soroban auth ids: {ids}"
+
+    def test_non_string_power_does_not_crash_id(self):
+        # A malformed (non-str) power must degrade, not raise on .lower().
+        actors = {"actors": [{"name": "Admin", "powers": [123, "pause"]}]}
+        result = _extract_invariants({}, {}, actors, {})
+        assert len(result.authorization) == 2
+
+
+# ── MED: category-default specs must not alias the shared module template ───
+
+
+class TestNoTemplateAliasing:
+    def test_solidity_default_path_copies_template(self):
+        result = _match_flow_specs([], "vault")
+        deposit = next(r for r in result if r.flow == "deposit")
+        assert deposit is not _FLOW_SPECS["deposit"]
+        # Mutating a returned spec must not corrupt the shared template.
+        before = list(_FLOW_SPECS["deposit"].preconditions)
+        deposit.preconditions.append("MUTATED")
+        assert _FLOW_SPECS["deposit"].preconditions == before
+
+    def test_solidity_bridge_default_copies_template(self):
+        result = _match_flow_specs([], "bridge protocol")
+        spec = next(r for r in result if r.flow == "bridge receive")
+        assert spec is not _FLOW_SPECS["bridge_receive"]
+
+    def test_solidity_entry_point_path_copies_template(self):
+        result = _match_flow_specs(["deposit"], "")
+        assert result[0] is not _FLOW_SPECS["deposit"]
+
+    def test_soroban_default_path_copies_template(self):
+        result = _match_soroban_flow_specs([], "SEP-41 token")
+        transfer = next(r for r in result if r.flow == "transfer")
+        assert transfer is not _SOROBAN_FLOW_SPECS["transfer"]
+        before = list(_SOROBAN_FLOW_SPECS["transfer"].edgeCases)
+        transfer.edgeCases.append("MUTATED")
+        assert _SOROBAN_FLOW_SPECS["transfer"].edgeCases == before
+
+    def test_soroban_bridge_default_copies_template(self):
+        result = _match_soroban_flow_specs([], "bridge protocol")
+        spec = next(r for r in result if "bridge" in r.flow.lower())
+        assert spec is not _SOROBAN_FLOW_SPECS["bridge_receive"]
+
+
+# ── MED: category == null must not crash on .lower() ────────────────────────
+
+
+class TestNullCategory:
+    def test_extract_invariants_null_category(self):
+        # `.get("category", "")` only defaults on absent keys; explicit null
+        # returns None → `.lower()` would raise. Must degrade instead.
+        result = _extract_invariants({"category": None}, {}, {}, {})
+        assert isinstance(result, Invariants)
+
+    def test_extract_soroban_invariants_null_category(self):
+        result = _extract_soroban_invariants({"category": None}, {}, {})
+        assert isinstance(result, Invariants)
+
+    def test_match_flow_specs_null_category(self):
+        assert _match_flow_specs([], None) == []
+
+    def test_match_soroban_flow_specs_null_category(self):
+        assert _match_soroban_flow_specs([], None) == []
+
+    def test_orchestrator_null_category(self, tmp_path):
+        fp = {"category": None, "ercsDetected": ["ERC-4626"]}
+        tm, inv = run_spec_reconstruction(
+            tmp_path, fp, {}, {}, {}, {}, output_dir=tmp_path, skip_tools=True,
+        )
+        assert isinstance(tm, ThreatModel)
+        assert isinstance(inv, Invariants)
+
+    def test_orchestrator_soroban_null_category(self, tmp_path):
+        fp = {"framework": "soroban", "category": None}
+        tm, inv = run_spec_reconstruction(
+            tmp_path, fp, {}, {}, {}, {}, output_dir=tmp_path, skip_tools=True,
+        )
+        assert isinstance(tm, ThreatModel)
+        assert isinstance(inv, Invariants)
+
+
+# ── LOW: orchestrator must tolerate non-dict attack-surface / ABI items ─────
+
+
+class TestOrchestratorMalformedInputs:
+    def test_list_of_strings_attack_surface_does_not_crash(self, tmp_path):
+        # A list-of-strings attack-surface.json must be skipped, not crash the
+        # phase (the Soroban drift-detector already guards this shape).
+        surface = {"attackSurface": ["deposit", "withdraw"]}
+        fp = {"category": "vault", "ercsDetected": ["ERC-4626"]}
+        tm, inv = run_spec_reconstruction(
+            tmp_path, fp, {}, {}, surface, {}, output_dir=tmp_path, skip_tools=True,
+        )
+        assert isinstance(tm, ThreatModel)
+
+    def test_malformed_abi_fingerprints_do_not_crash(self, tmp_path):
+        fp = {
+            "category": "vault",
+            "abiFingerprints": [
+                "not-a-dict",
+                {"recoveredABI": ["also-not-a-dict", {"name": "deposit"}]},
+            ],
+        }
+        surface = {"attackSurface": [{"target": "withdraw"}]}
+        tm, inv = run_spec_reconstruction(
+            tmp_path, fp, {}, {}, surface, {}, output_dir=tmp_path, skip_tools=True,
+        )
+        # The one valid ABI entry still contributes its flow.
+        assert any(fs.flow == "deposit" for fs in tm.flowSpecs)
+
+
+# ── LOW: Soroban matcher needs the #980 verb-fragment fallback ──────────────
+
+
+class TestSorobanVerbFragmentFallback:
+    def test_wasm_upgrade_key_matches_plain_upgrade(self):
+        # Descriptive key `wasm_upgrade` must match a real fn named `upgrade`.
+        result = _match_soroban_flow_specs(["upgrade"], "")
+        assert any("upgrade" in f.flow.lower() for f in result)
+
+    def test_storage_extend_ttl_key_matches_extend_ttl(self):
+        # Descriptive key `storage_extend_ttl` must match a real fn `extend_ttl`.
+        result = _match_soroban_flow_specs(["extend_ttl"], "")
+        assert any("ttl" in f.flow.lower() for f in result)
+
+    def test_no_spurious_match_for_unrelated_verb(self):
+        assert _match_soroban_flow_specs(["frobnicate"], "") == []
 
 
 

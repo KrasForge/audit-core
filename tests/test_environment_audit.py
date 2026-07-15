@@ -11,6 +11,7 @@ from audit_core.models import EnvironmentAssumption, ThreatModel
 from audit_core.phases.p2_threat_modeling.environment_audit import (
     _assumptions_from_actors,
     _assumptions_from_attack_surface,
+    _assumptions_from_chain_checks,
     _assumptions_from_fingerprint,
     _assumptions_from_scope,
     _assumptions_from_soroban_fingerprint,
@@ -22,8 +23,10 @@ from audit_core.phases.p2_threat_modeling.environment_audit import (
     _detect_enforcement,
     _extract_function_name,
     _extract_rs_function_name,
+    _has_multiblock_protection,
     _has_rs_validation,
     _has_validation,
+    _mentions_erc20,
     _run_erc20_verifier,
     _scan_external_state_dependencies,
     _scan_soroban_external_state_dependencies,
@@ -73,6 +76,14 @@ class TestAssumptionsFromFingerprint:
     def test_erc1363_callback(self):
         result = _assumptions_from_fingerprint({"ercsDetected": ["ERC-1363"]})
         assert any("callback" in a.assumption.lower() for a in result)
+
+    def test_erc1820_not_treated_as_erc20(self):
+        # #1825 nit: ERC-1820 / ERC-820 contain the substring "20" but are not
+        # ERC-20; they must not trigger the ERC-20 token-behaviour assumption.
+        result = _assumptions_from_fingerprint({"ercsDetected": ["ERC-1820"]})
+        assert not any("fee-on-transfer" in a.assumption.lower() for a in result)
+        result = _assumptions_from_fingerprint({"ercsDetected": ["ERC-820"]})
+        assert not any("fee-on-transfer" in a.assumption.lower() for a in result)
 
 
 # ── _assumptions_from_attack_surface ───────────────────────────────────────
@@ -187,6 +198,36 @@ class TestAssumptionsFromScope:
         assert any("Ethereum" in a.assumption for a in result)
 
 
+# ── _assumptions_from_chain_checks ─────────────────────────────────────────
+
+
+class TestAssumptionsFromChainChecks:
+    def test_empty(self):
+        assert _assumptions_from_chain_checks({}, None) == []
+
+    def test_null_gas_model_and_target_chains_from_environment(self):
+        # #1825: an explicit ``null`` (not a missing key) for gasModelRisks /
+        # targetChains returns None from ``.get(k, [])`` and used to crash the
+        # iteration / len(). It must degrade gracefully.
+        env = {"chainChecks": {"push0Risk": True,
+                               "gasModelRisks": None, "targetChains": None}}
+        result = _assumptions_from_chain_checks({}, env)
+        assert any("push0" in a.assumption.lower() for a in result)
+
+    def test_null_fields_from_fingerprint(self):
+        # Same, driven off the fingerprint fallback and no environment dict.
+        fp = {"chainChecks": {"gasModelRisks": None, "targetChains": None}}
+        result = _assumptions_from_chain_checks(fp, None)
+        assert isinstance(result, list)
+
+    def test_populated_gas_model_and_target_chains(self):
+        env = {"chainChecks": {"gasModelRisks": ["op-stack gas"],
+                               "targetChains": ["ethereum", "zksync"]}}
+        result = _assumptions_from_chain_checks({}, env)
+        assert any("gas model assumption" in a.assumption.lower() for a in result)
+        assert any("identical evm opcode" in a.assumption.lower() for a in result)
+
+
 # ── _dedup_assumptions ─────────────────────────────────────────────────────
 
 
@@ -274,6 +315,31 @@ class TestAssumptionsFromWeirdErc20:
         for a in result:
             assert a.breakageConsequence
             assert not a.enforcedInCode
+
+    def test_erc1820_not_treated_as_erc20(self):
+        # #1825 nit: the checklist must not fire for ERC-1820 / ERC-820.
+        assert _assumptions_from_weird_erc20({"ercsDetected": ["ERC-1820"]}) == []
+        assert _assumptions_from_weird_erc20({"ercsDetected": ["ERC-820"]}) == []
+
+    def test_ierc20_still_detected(self):
+        assert len(_assumptions_from_weird_erc20({"ercsDetected": ["IERC20"]})) >= 10
+
+
+class TestMentionsErc20:
+    def test_erc20_forms_match(self):
+        assert _mentions_erc20(["erc-20"])
+        assert _mentions_erc20(["erc20"])
+        assert _mentions_erc20(["ierc20"])
+        assert _mentions_erc20(["erc-20 (weth)"])
+        assert _mentions_erc20(["erc-721", "erc-20"])
+
+    def test_similar_standards_do_not_match(self):
+        # #1825 nit: "20" substring formerly matched ERC-1820 / ERC-820.
+        assert not _mentions_erc20(["erc-1820"])
+        assert not _mentions_erc20(["erc-820"])
+        assert not _mentions_erc20(["erc-721"])
+        assert not _mentions_erc20(["erc-4626"])
+        assert not _mentions_erc20([])
 
 
 # ── _run_erc20_verifier ───────────────────────────────────────────────────
@@ -505,6 +571,19 @@ class TestExtractFunctionName:
         lines = ["uint256 x = oracle.latestAnswer();"]
         assert _extract_function_name(lines, 0) == "<unknown>"
 
+    def test_multiline_signature_extracts_name(self):
+        # #1825: the old regex required the `(...)` param list on the same line
+        # as `function`, so a multi-line signature never matched and the walk
+        # fell back to `<unknown>`. Capture the name alone.
+        lines = [
+            "    function complexSwap(",
+            "        address tokenIn,",
+            "        address tokenOut",
+            "    ) external returns (uint256) {",
+            "        uint256 p = oracle.latestAnswer();",
+        ]
+        assert _extract_function_name(lines, 4) == "complexSwap"
+
 
 class TestHasValidation:
     def test_staleness_check(self):
@@ -548,6 +627,58 @@ class TestClassifyRisk:
     def test_non_high_risk_unvalidated_is_high(self):
         assert _classify_risk("balanceOf", validated=False) == "high"
         assert _classify_risk("getAddress", validated=False) == "high"
+
+
+class TestMultiblockProtection:
+    def test_block_number_alone_is_not_protection(self):
+        # #1825: a bare block.number read near a spot oracle read is NOT a
+        # multi-block guard and must not flag the read as protected.
+        lines = [
+            "function price() external view returns (uint256) {",
+            "    lastSeenBlock = block.number;",
+            "    return uint256(feed.latestAnswer());",
+            "}",
+        ]
+        assert _has_multiblock_protection(lines, 2) is False
+
+    def test_twap_is_still_protection(self):
+        lines = [
+            "function price() external view returns (uint256) {",
+            "    int56[] memory t = pool.observe(secondsAgos);",
+            "    return twap(t);",
+            "}",
+        ]
+        assert _has_multiblock_protection(lines, 1) is True
+
+    def test_staleness_bound_is_still_protection(self):
+        lines = [
+            "function price() external view returns (uint256) {",
+            "    (, int256 a, , uint256 updatedAt, ) = feed.latestRoundData();",
+            "    require(block.timestamp - updatedAt < heartbeat);",
+            "}",
+        ]
+        assert _has_multiblock_protection(lines, 1) is True
+
+    def test_block_number_read_stays_manipulable_in_scan(self, tmp_path):
+        # #1825: block.number bookkeeping next to a spot feed read must not be
+        # reported as validated / multi-block-protected while risk is critical.
+        src = tmp_path / "src"
+        src.mkdir(exist_ok=True)
+        (src / "Oracle.sol").write_text("""
+contract Oracle {
+    uint256 public lastSeenBlock;
+    function price() external returns (uint256) {
+        lastSeenBlock = block.number;
+        return uint256(feed.latestAnswer());
+    }
+}
+""")
+        deps = _scan_external_state_dependencies(tmp_path, {})
+        assert len(deps) == 1
+        dep = deps[0]
+        assert dep.multiBlockProtected is False
+        assert dep.temporalWindow == "in-tx"
+        assert dep.risk == "critical"
 
 
 # ── _scan_external_state_dependencies ──────────────────────────────────────
@@ -676,11 +807,15 @@ contract Router {
         assert deps[0].inTxManipulable is False
 
     def test_skips_comments(self, tmp_path):
+        # A // line comment and a /* */ block comment (javadoc-style, with
+        # leading `*` continuation lines) must both be skipped.
         self._write_sol(tmp_path, "Commented.sol", """
 contract Commented {
     function foo() external {
         // oracle.latestAnswer();
-        * oracle.latestAnswer();
+        /**
+         * oracle.latestAnswer();
+         */
     }
 }
 """)
@@ -750,6 +885,74 @@ contract B {
         deps = _scan_external_state_dependencies(tmp_path, {"files": ["A.sol"]})
         assert len(deps) == 1
         assert deps[0].file.endswith("A.sol")
+
+    def test_multiline_signatures_no_collision(self, tmp_path):
+        # #1825: two multi-line functions doing the same external read used to
+        # both resolve to `<unknown>`, colliding on the dedup key so the second
+        # dependency vanished. They must now be attributed to distinct names.
+        self._write_sol(tmp_path, "Multi.sol", """
+contract Multi {
+    function priceA(
+        address a
+    ) external view returns (uint256) {
+        return oracle.latestAnswer();
+    }
+    function priceB(
+        address b
+    ) external view returns (uint256) {
+        return oracle.latestAnswer();
+    }
+}
+""")
+        deps = _scan_external_state_dependencies(tmp_path, {})
+        assert len(deps) == 2
+        funcs = {d.function for d in deps}
+        assert "priceA" in funcs and "priceB" in funcs
+
+    def test_skips_single_line_block_comment_call(self, tmp_path):
+        # #1825: the old skip (`//` / `*`-led) never stripped a real /* … */
+        # block, so a commented-out call on a `/*`-led line was a false positive.
+        self._write_sol(tmp_path, "Block.sol", """
+contract Block {
+    function foo() external {
+        /* uint256 p = oracle.latestAnswer(); */
+    }
+}
+""")
+        deps = _scan_external_state_dependencies(tmp_path, {})
+        assert deps == []
+
+    def test_skips_multiline_block_comment_call(self, tmp_path):
+        # #1825: a call inside a multi-line /* … */ block (not on a `*`-led
+        # line) must be stripped rather than detected.
+        self._write_sol(tmp_path, "MultiBlock.sol", """
+contract MultiBlock {
+    function foo() external {
+        /* disabled for now:
+           uint256 p = oracle.latestAnswer();
+        */
+    }
+}
+""")
+        deps = _scan_external_state_dependencies(tmp_path, {})
+        assert deps == []
+
+    def test_star_led_code_line_not_dropped(self, tmp_path):
+        # #1825: a real call on a `*`-led continuation line (a multiplication
+        # split across lines) used to be dropped by the `startswith("*")` skip.
+        self._write_sol(tmp_path, "Mult.sol", """
+contract Mult {
+    function value(uint256 base) external view returns (uint256) {
+        uint256 x = base
+            * oracle.latestAnswer();
+        return x;
+    }
+}
+""")
+        deps = _scan_external_state_dependencies(tmp_path, {})
+        assert len(deps) == 1
+        assert deps[0].dependencyType == "price-feed"
+        assert "oracle.latestAnswer()" in deps[0].externalCall
 
 
 # ── orchestrator with external state dependencies ──────────────────────────

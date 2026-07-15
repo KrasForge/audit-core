@@ -658,3 +658,48 @@ class TestFaultClassDistinction:
         check_types = {a.checkType for a in report.assumptions}
         assert "protocol-assumption-check" in check_types
         assert "application-assumption-check" in check_types
+
+
+# ── Likely-Outcomes summary coverage ─────────────────────────────────
+
+
+class TestLikelyOutcomesSummary:
+    """The 'Likely Outcomes' summary must not silently drop the highest-severity
+    categories (identity-trust / partial-mutation are `critical`)."""
+
+    @staticmethod
+    def _outcomes_section(md: str) -> str:
+        """Slice out the '## Likely Outcomes' section from rendered markdown."""
+        marker = "## Likely Outcomes"
+        start = md.index(marker) + len(marker)
+        rest = md[start:]
+        nxt = rest.find("\n## ")
+        return rest if nxt == -1 else rest[:nxt]
+
+    def test_critical_category_buckets_present(self, full_featured_input):
+        report = analyze_oapp_integration_misuse(full_featured_input)
+        section = self._outcomes_section(_render_markdown(report))
+        # Buckets for the two critical categories + delegate-misuse.
+        assert "Unauthorized-Action" in section
+        assert "State-Corruption" in section
+
+    def test_critical_scenarios_summarised(self, full_featured_input):
+        report = analyze_oapp_integration_misuse(full_featured_input)
+        section = self._outcomes_section(_render_markdown(report))
+        # identity-trust (critical) and partial-mutation (critical) titles.
+        assert "trusts cross-chain identity" in section
+        assert "partially mutates state" in section
+
+    def test_delegate_misuse_summarised(self, full_featured_input):
+        report = analyze_oapp_integration_misuse(full_featured_input)
+        section = self._outcomes_section(_render_markdown(report))
+        assert "Delegate can modify critical OApp config" in section
+
+    def test_every_generated_category_is_bucketed(self, full_featured_input):
+        """No scenario category should be absent from the outcomes summary."""
+        report = analyze_oapp_integration_misuse(full_featured_input)
+        section = self._outcomes_section(_render_markdown(report))
+        # Each scenario title present in the full report should surface in the
+        # at-a-glance outcomes summary (every category maps to a bucket).
+        for sc in report.scenarios:
+            assert sc.title in section, f"{sc.category} dropped from Likely Outcomes"

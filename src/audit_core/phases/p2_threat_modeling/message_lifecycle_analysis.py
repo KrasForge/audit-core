@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from pathlib import Path
 
@@ -213,10 +214,6 @@ def _has_state(name: str, idx: dict[str, MsgLifecycleState]) -> bool:
     return name in idx
 
 
-def _has_transition(from_s: str, action: str, transitions: list[MsgTransition]) -> bool:
-    return any(t.fromState == from_s and t.action == action for t in transitions)
-
-
 # ---------------------------------------------------------------------------
 #  Encoding / config evidence detection
 #
@@ -230,14 +227,44 @@ def _has_transition(from_s: str, action: str, transitions: list[MsgTransition]) 
 # ---------------------------------------------------------------------------
 
 _ENCODING_HINTS = (
-    "encode", "decode", "abi", "borsh", "xdr", "rlp",
+    "encode", "decode", "borsh", "xdr", "rlp",
     "scale", "serial", "codec", "marshal", "payload hash", "payloadhash",
 )
 
 _CONFIG_HINTS = (
-    "config", "era", "version", "library", "sendlib", "receivelib",
+    "config", "library", "sendlib", "receivelib",
     "dvn", "setconfig", "governance", "upgrade",
 )
+
+# Short tokens that are also substrings of common English words — "abi" ⊂
+# capabilities/abilities, "era" ⊂ operate/generate/iterate, "version" ⊂
+# conversion. Matched as *whole words* only, so ordinary prose ("the operator
+# will generate a report", "relayer capabilities are limited") does not
+# re-defeat the #991 evidence gating documented above.
+_ENCODING_WORD_HINTS = ("abi",)
+_CONFIG_WORD_HINTS = ("era", "version")
+
+_ENCODING_WORD_RE = re.compile(
+    r"\b(?:" + "|".join(re.escape(h) for h in _ENCODING_WORD_HINTS) + r")\b"
+)
+_CONFIG_WORD_RE = re.compile(
+    r"\b(?:" + "|".join(re.escape(h) for h in _CONFIG_WORD_HINTS) + r")\b"
+)
+
+
+def _has_encoding_hint(text: str) -> bool:
+    """Encoding evidence in already-lowercased ``text``.
+
+    Long, unambiguous hints match as substrings (so inflections like
+    ``encoded``/``serialised`` are caught); the short ambiguous tokens match on
+    word boundaries only.
+    """
+    return any(h in text for h in _ENCODING_HINTS) or bool(_ENCODING_WORD_RE.search(text))
+
+
+def _has_config_hint(text: str) -> bool:
+    """Config evidence in already-lowercased ``text`` (see ``_has_encoding_hint``)."""
+    return any(h in text for h in _CONFIG_HINTS) or bool(_CONFIG_WORD_RE.search(text))
 
 
 def _has_encoding_evidence(inp: MessageLifecycleInput) -> bool:
@@ -249,7 +276,7 @@ def _has_encoding_evidence(inp: MessageLifecycleInput) -> bool:
     if inp.payloadHashSemantics.strip():
         return True
     blob = f"{inp.notes} {inp.channel.notes}".lower()
-    return any(h in blob for h in _ENCODING_HINTS)
+    return _has_encoding_hint(blob)
 
 
 def _has_config_evidence(inp: MessageLifecycleInput) -> bool:
@@ -257,14 +284,14 @@ def _has_config_evidence(inp: MessageLifecycleInput) -> bool:
     if inp.channel.version.strip():
         return True
     blob = f"{inp.notes} {inp.channel.notes}".lower()
-    if any(h in blob for h in _CONFIG_HINTS):
+    if _has_config_hint(blob):
         return True
     # Config-era transitions / states explicitly declared by the caller.
     for t in inp.transitions:
-        if any(h in f"{t.action} {t.guard}".lower() for h in _CONFIG_HINTS):
+        if _has_config_hint(f"{t.action} {t.guard}".lower()):
             return True
     for s in inp.states:
-        if any(h in f"{s.name} {s.description}".lower() for h in _CONFIG_HINTS):
+        if _has_config_hint(f"{s.name} {s.description}".lower()):
             return True
     return False
 
@@ -567,9 +594,10 @@ def _compute_risk_summary(edge_cases: list[EdgeCaseScenario]) -> str:
     for e in edge_cases:
         sev = e.severityHypothesis or "Unknown"
         counts[sev] = counts.get(sev, 0) + 1
-    crits = counts.get("Critical", 0)
-    highs = counts.get("High", 0)
-    level = "CRITICAL" if crits > 0 else ("HIGH" if highs > 0 else "MEDIUM")
+    # Headline level reflects the actual maximum severity present, not a floor:
+    # a list of only Low/Info/Unknown hypotheses must not be inflated to MEDIUM.
+    top_sev = max(counts, key=severity_rank)
+    level = top_sev.upper()
     parts = [f"{v} {k}" for k, v in sorted(counts.items(), key=lambda kv: -severity_rank(kv[0]))]
     return (
         f"Heuristic risk: {level} — "
@@ -625,7 +653,14 @@ def _render_markdown(report: MessageLifecycleReport) -> str:
     # Channel identity
     lines.append("## Channel Identity")
     lines.append("")
-    if ch.channelId or ch.protocol:
+    if (
+        ch.channelId
+        or ch.protocol
+        or ch.version
+        or ch.sourceChain
+        or ch.destChain
+        or ch.identityFields
+    ):
         lines.append(f"- **Channel ID:** {ch.channelId or '—'}")
         lines.append(f"- **Protocol:** {ch.protocol or '—'}")
         lines.append(f"- **Version:** {ch.version or '—'}")

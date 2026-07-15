@@ -45,6 +45,24 @@ class TestExternalStateDependencyRisk:
         ]}
         assert len(score_external_state_dependency_risk(tm, triage)) == 1
 
+    def test_risk_sort_normalizes_case(self):
+        # #1828: a capitalised "High" label must sort ahead of "medium" rather
+        # than falling into the default (9) bucket via a case-sensitive lookup.
+        tm = {"externalStateDependencies": [
+            {"file": "src/A.sol", "function": "f", "externalCall": "x.call",
+             "dependencyType": "oracle", "risk": "medium",
+             "inTxManipulable": True, "validationFound": False},
+            {"file": "src/B.sol", "function": "g", "externalCall": "y.call",
+             "dependencyType": "oracle", "risk": "High",
+             "inTxManipulable": True, "validationFound": False},
+        ]}
+        triage = {"confirmedLeads": [
+            {"detector": "d", "file": "src/A.sol", "line": 1, "reason": "r"},
+            {"detector": "d", "file": "src/B.sol", "line": 2, "reason": "r"},
+        ]}
+        out = score_external_state_dependency_risk(tm, triage)
+        assert [e["file"] for e in out] == ["src/B.sol", "src/A.sol"]
+
 # ── _match_boundary_to_patterns ────────────────────────────────────────────
 
 
@@ -125,6 +143,37 @@ class TestMatchBoundaryToPatterns:
     def test_lending_boundary(self):
         matches = _match_boundary_to_patterns("Protocol ↔ external lending market")
         assert any("external-dependency" in m[2] for m in matches)
+
+    def test_camelcase_round_keywords_match(self):
+        # #1828: answeredInRound / roundId are camelCase but _boundary_text
+        # lower-cases everything — the keyword comparison must lower-case too or
+        # the "Oracle round completeness" cluster can never fire.
+        boundary = {
+            "name": "Protocol ↔ price feed",  # no bare keyword in the name
+            "crossingData": ["missing answeredInRound >= roundId check"],
+        }
+        names = [m[0] for m in _match_boundary_to_patterns(boundary)]
+        assert "Oracle round completeness" in names
+
+    def test_whennotpaused_keyword_matches(self):
+        # #1828: whenNotPaused (camelCase) must match lower-cased boundary text.
+        boundary = {"name": "Token transfer boundary",
+                    "crossingData": ["transfer guarded by whenNotPaused modifier"]}
+        names = [m[0] for m in _match_boundary_to_patterns(boundary)]
+        assert "Pausable token risk" in names
+
+    def test_flashmint_keywords_match(self):
+        # #1828: flashMint / ERC3156 / maxFlashLoan (mixed case) must match.
+        boundary = {"name": "Asset boundary",
+                    "crossingData": ["implements ERC3156 maxFlashLoan flashMint"]}
+        names = [m[0] for m in _match_boundary_to_patterns(boundary)]
+        assert "Flash-mintable token risk" in names
+
+    def test_bare_user_does_not_tag_accounting(self):
+        # #1828: a bare "user" keyword used to tag unrelated boundaries (e.g.
+        # "User input ↔ panic/unwrap DoS") with an accounting cluster.
+        matches = _match_boundary_to_patterns("User input ↔ panic/unwrap DoS")
+        assert not any(m[2] == "accounting" for m in matches)
 
 
 # ── _clusters_from_value_flow ──────────────────────────────────────────────
@@ -227,6 +276,42 @@ class TestRunBoundaryAnalysis:
                     if isinstance(bc, BugClass) and "boundary" in bc.rationale.lower() and "2" in bc.rationale]
         # At least one should be promoted (appears across ≥2)
         assert len(promoted) >= 1 or len(result.topBugClasses) >= 1
+
+    def test_single_boundary_many_patterns_not_promoted(self, tmp_path):
+        # #1828: one boundary tripping several patterns of the same bug class
+        # (oracle + twap + multi-oracle deviation → price-manipulation x3) must
+        # count as ONE boundary, so it is NOT promoted to topBugClasses.
+        tm = {"trustBoundaries": [
+            {"name": "Protocol ↔ oracle",
+             "crossingData": ["twap observe window", "multi-oracle deviation"]},
+        ]}
+        result = run_boundary_analysis(tmp_path, tm, {}, {}, {}, {}, output_dir=tmp_path)
+        assert result.topBugClasses == []
+
+    def test_bug_class_promoted_across_two_distinct_boundaries(self, tmp_path):
+        # #1828: two distinct boundaries each matching price-manipulation → the
+        # class is promoted with a rationale citing 2 boundaries.
+        tm = {"trustBoundaries": [
+            {"name": "Protocol ↔ oracle A"},
+            {"name": "Protocol ↔ oracle B"},
+        ]}
+        result = run_boundary_analysis(tmp_path, tm, {}, {}, {}, {}, output_dir=tmp_path)
+        pm = [bc for bc in result.topBugClasses
+              if bc.bugClass.startswith("price-manipulation")]
+        assert len(pm) == 1
+        assert "2 trust boundaries" in pm[0].rationale
+
+    def test_defihacklabs_matches_crossing_data(self, tmp_path):
+        # #1828: DeFiHackLabs matching must see the full boundary text, not just
+        # the name — a generic name whose crossingData mentions oracle/price
+        # should still yield the known-exploit cluster.
+        tm = {"trustBoundaries": [
+            {"name": "Protocol ↔ external",
+             "crossingData": ["price sourced via oracle feed"]},
+        ]}
+        result = run_boundary_analysis(tmp_path, tm, {}, {}, {}, {}, output_dir=tmp_path)
+        names = [c.name for c in result.riskClusters]
+        assert any("known exploit pattern: price-manipulation" in n for n in names)
 
     def test_value_flow_clusters_merged(self, tmp_path):
         vf = {"valueCustody": {"external": ["Aave"]}}

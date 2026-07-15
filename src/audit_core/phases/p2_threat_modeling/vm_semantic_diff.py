@@ -312,6 +312,15 @@ def _generate_harnesses(
 #  Markdown rendering
 # ---------------------------------------------------------------------------
 
+def _escape_cell(value: str) -> str:
+    """Escape a value for safe interpolation into a Markdown table cell.
+
+    A literal ``|`` in a cell is otherwise parsed as a column separator and
+    breaks the rendered table's column structure, so it is backslash-escaped.
+    """
+    return str(value).replace("|", "\\|")
+
+
 def _render_markdown(report: VmSemanticDiffReport) -> str:
     """Render the diff report as a Markdown document."""
     lines: list[str] = []
@@ -329,7 +338,7 @@ def _render_markdown(report: VmSemanticDiffReport) -> str:
         fn = _CATEGORY_FIELD[cat]
         sv = getattr(src, fn, "") or "—"
         dv = getattr(dst, fn, "") or "—"
-        lines.append(f"| {cat} | {sv} | {dv} |")
+        lines.append(f"| {cat} | {_escape_cell(sv)} | {_escape_cell(dv)} |")
     lines.append("")
 
     # Mismatch table
@@ -342,8 +351,9 @@ def _render_markdown(report: VmSemanticDiffReport) -> str:
         lines.append("|----|----------|------|------------|------------|")
         for m in report.mismatches:
             lines.append(
-                f"| {m.id} | {m.category} | {m.riskScore:.1f} "
-                f"| {m.confidence} | {m.difference} |"
+                f"| {_escape_cell(m.id)} | {_escape_cell(m.category)} "
+                f"| {m.riskScore:.1f} | {_escape_cell(m.confidence)} "
+                f"| {_escape_cell(m.difference)} |"
             )
     lines.append("")
 

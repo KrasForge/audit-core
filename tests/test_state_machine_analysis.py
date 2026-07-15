@@ -28,6 +28,8 @@ from audit_core.phases.p2_threat_modeling.state_machine_analysis import (
     _extract_modifier_guards,
     _extract_transitions,
     _generate_mermaid,
+    _has_external_call,
+    correlate_state_machine_risks_with_triage,
     run_state_machine_analysis,
 )
 
@@ -1208,3 +1210,345 @@ class TestStateMachineExtractionRegressions:
         b_funcs = {t.function for t in by_contract["B"].transitions}
         assert "settleA" in a_funcs and "settleB" not in a_funcs
         assert "settleB" in b_funcs and "settleA" not in b_funcs
+
+
+# ── Issue #1815 regressions ────────────────────────────────────────────────
+
+
+def _write(repo: Path, name: str, body: str) -> None:
+    c = repo / "contracts"
+    c.mkdir(exist_ok=True)
+    (c / name).write_text(body)
+
+
+class TestModifierWindowOverrun:
+    """HIGH: modifier-guard window must be brace-bounded to the modifier body,
+    not bleed into the following function and invent a phantom state guard."""
+
+    _SRC = """\
+pragma solidity ^0.8.0;
+contract Sale {
+    enum Status { Created, Active, Closed }
+    Status public status;
+    address owner;
+
+    modifier onlyOwner() {
+        require(msg.sender == owner, "not owner");
+        _;
+    }
+
+    function activate() external onlyOwner {
+        require(status == Status.Created, "bad");
+        status = Status.Active;
+    }
+
+    function forceClose() external onlyOwner {
+        status = Status.Closed;
+    }
+}
+"""
+
+    def test_access_modifier_gets_no_phantom_state(self, tmp_path: Path):
+        # Before the fix the 500-char window ran past onlyOwner's `}` into
+        # activate()'s `require(status == Status.Created)`, attributing
+        # "Created" to onlyOwner.
+        _write(tmp_path, "Sale.sol", self._SRC)
+        files = _collect_sol_files(tmp_path)
+        enums = _discover_enums(files, tmp_path)
+        svars = _discover_state_vars(files, tmp_path, {e["name"] for e in enums})
+        var_names = {sv["varName"] for sv in svars}
+        mod_guards = _extract_modifier_guards(files, tmp_path, var_names)
+        assert "onlyOwner" not in mod_guards
+
+    def test_unguarded_transition_not_masked_by_phantom_modifier(self, tmp_path: Path):
+        # forceClose() is genuinely unguarded; the phantom onlyOwner→Created
+        # guard used to mask it as a false negative.
+        _write(tmp_path, "Sale.sol", self._SRC)
+        report = run_state_machine_analysis(tmp_path)
+        unguarded = {r.function for r in report.risks
+                     if r.category == "unguarded-transition"}
+        assert "forceClose" in unguarded
+
+
+class TestIfCheckNegation:
+    """MEDIUM: `if (state != X)` must be recorded as a negated guard, not an
+    inverted positive `== X` guard."""
+
+    _SRC = """\
+pragma solidity ^0.8.0;
+contract Gate {
+    enum St { Open, Active, Closed }
+    St public state;
+
+    function activate() external {
+        if (state != St.Closed) {
+            state = St.Active;
+        }
+    }
+}
+"""
+
+    def test_neg_if_check_marked_negated(self, tmp_path: Path):
+        _write(tmp_path, "Gate.sol", self._SRC)
+        files = _collect_sol_files(tmp_path)
+        enums = _discover_enums(files, tmp_path)
+        svars = _discover_state_vars(files, tmp_path, {e["name"] for e in enums})
+        var_names = {sv["varName"] for sv in svars}
+        guards = _extract_guards(files, tmp_path, var_names)
+        if_guards = [g for g in guards if g["type"] == "if-check"]
+        assert len(if_guards) == 1
+        assert if_guards[0]["negated"] is True
+
+    def test_neg_if_check_no_positive_from_state_or_backward(self, tmp_path: Path):
+        _write(tmp_path, "Gate.sol", self._SRC)
+        machines = _machines_for(tmp_path)
+        assert len(machines) == 1
+        t = [t for t in machines[0].transitions if t.toState == "Active"][0]
+        # Must not claim fromState == Closed (the opposite of `!= Closed`).
+        assert t.fromState != "Closed"
+        assert "!=" in t.guard and "Closed" in t.guard
+        report = run_state_machine_analysis(tmp_path)
+        # No fabricated Closed→Active backward transition.
+        assert not [r for r in report.risks
+                    if r.category == "backward-transition"]
+
+    def test_positive_if_check_still_sets_from_state(self, if_guard_repo: Path):
+        # Regression guard: `if (state == Open)` must still be a positive guard.
+        files = _collect_sol_files(if_guard_repo)
+        enums = _discover_enums(files, if_guard_repo)
+        svars = _discover_state_vars(files, if_guard_repo, {e["name"] for e in enums})
+        var_names = {sv["varName"] for sv in svars}
+        guards = _extract_guards(files, if_guard_repo, var_names)
+        pos = [g for g in guards if g["type"] == "if-check"]
+        assert pos and pos[0]["negated"] is False
+        assert pos[0]["fromState"] == "Open"
+
+
+class TestInitializedStateVar:
+    """MEDIUM: a state variable with an inline initializer must still be
+    discovered (whole machine was dropped before), while an *initialized*
+    enum-typed local must not be mistaken for a state variable."""
+
+    _SRC = """\
+pragma solidity ^0.8.0;
+contract Sale {
+    enum Status { Created, Active, Closed }
+    Status public status = Status.Created;
+
+    function go() external {
+        Status tmp = Status.Active;
+        require(status == Status.Created, "bad");
+        status = Status.Closed;
+    }
+}
+"""
+
+    def test_initialized_state_var_discovered(self, tmp_path: Path):
+        _write(tmp_path, "Sale.sol", self._SRC)
+        files = _collect_sol_files(tmp_path)
+        enums = _discover_enums(files, tmp_path)
+        svars = _discover_state_vars(files, tmp_path, {e["name"] for e in enums})
+        var_names = {sv["varName"] for sv in svars}
+        # The contract-level `status` is discovered; the function-local `tmp`
+        # (also initialized) is not.
+        assert var_names == {"status"}
+
+    def test_machine_not_dropped(self, tmp_path: Path):
+        _write(tmp_path, "Sale.sol", self._SRC)
+        report = run_state_machine_analysis(tmp_path)
+        assert report.totalEnumsFound == 1
+        assert len(report.machines) == 1
+        sm = report.machines[0]
+        assert sm.stateVariable == "status"
+        to_states = {t.toState for t in sm.transitions}
+        assert "Closed" in to_states
+        # `tmp = Status.Active` is a local, not a transition.
+        assert "Active" not in to_states
+
+
+class TestExternalCallClassification:
+    """MEDIUM: builtin/library member calls (abi.*, SafeMath.*) are not external
+    cross-contract calls and must not raise A6; a real instance call still does."""
+
+    _SRC = """\
+pragma solidity ^0.8.0;
+contract Mix {
+    enum St { A, B, C }
+    St public state;
+
+    function libStuff() external {
+        bytes memory d = abi.encode(state);
+        uint256 z = SafeMath.add(1, 2);
+        bytes memory e = string.concat("x", "y");
+        state = St.B;
+    }
+
+    function realCall() external {
+        oracle.ping();
+        state = St.C;
+    }
+}
+"""
+
+    def test_helper_excludes_builtin_and_library(self):
+        assert _has_external_call("bytes memory d = abi.encode(x, y);") is False
+        assert _has_external_call("uint z = SafeMath.add(1, 2);") is False
+        assert _has_external_call('string.concat("a", "b");') is False
+        assert _has_external_call("Library.func(a);") is False
+
+    def test_helper_flags_instance_and_cast_calls(self):
+        assert _has_external_call("oracle.requestData();") is True
+        assert _has_external_call("IERC20(addr).transfer(to, amt);") is True
+
+    def test_transitions_external_flag(self, tmp_path: Path):
+        _write(tmp_path, "Mix.sol", self._SRC)
+        files = _collect_sol_files(tmp_path)
+        enums = _discover_enums(files, tmp_path)
+        svars = _discover_state_vars(files, tmp_path, {e["name"] for e in enums})
+        var_names = {sv["varName"] for sv in svars}
+        trans = _extract_transitions(files, tmp_path, var_names, {e["name"] for e in enums})
+        by_func = {t["function"]: t for t in trans}
+        assert by_func["libStuff"]["hasExternalCall"] is False
+        assert by_func["realCall"]["hasExternalCall"] is True
+
+    def test_a6_only_for_real_call(self, tmp_path: Path):
+        _write(tmp_path, "Mix.sol", self._SRC)
+        report = run_state_machine_analysis(tmp_path)
+        coupling = {r.function for r in report.risks
+                    if r.category == "cross-contract-coupling"}
+        assert "realCall" in coupling
+        assert "libStuff" not in coupling
+
+
+class TestCrossContractSameNameScoping:
+    """LOW: A5/A6 must key on (file, function) so a same-named function in a
+    different contract doesn't inherit another's external-call/timestamp flag."""
+
+    def test_a6_not_cross_attributed(self, tmp_path: Path):
+        _write(tmp_path, "A.sol", """\
+pragma solidity ^0.8.0;
+contract A {
+    enum St { Open, Settled }
+    St public state;
+    function settle() external {
+        oracle.ping();
+        state = St.Settled;
+    }
+}
+""")
+        _write(tmp_path, "B.sol", """\
+pragma solidity ^0.8.0;
+contract B {
+    enum St { Open, Settled }
+    St public state;
+    function settle() external {
+        state = St.Settled;
+    }
+}
+""")
+        report = run_state_machine_analysis(tmp_path)
+        coupling_contracts = {r.contract for r in report.risks
+                              if r.category == "cross-contract-coupling"}
+        # Only A.settle() makes an external call; B.settle() must not inherit it.
+        assert coupling_contracts == {"A"}
+
+    def test_a5_not_cross_attributed(self, tmp_path: Path):
+        _write(tmp_path, "A.sol", """\
+pragma solidity ^0.8.0;
+contract A {
+    enum St { Open, Settled }
+    St public state;
+    function settle() external {
+        if (block.timestamp > 0) { state = St.Settled; }
+    }
+}
+""")
+        _write(tmp_path, "B.sol", """\
+pragma solidity ^0.8.0;
+contract B {
+    enum St { Open, Settled }
+    St public state;
+    function settle() external {
+        state = St.Settled;
+    }
+}
+""")
+        report = run_state_machine_analysis(tmp_path)
+        temporal_contracts = {r.contract for r in report.risks
+                              if r.category == "temporal-ordering"}
+        assert temporal_contracts == {"A"}
+
+
+class TestEnrichFromGraphScoping:
+    """LOW: graph enrichment must scope by (contract, function) when the
+    transition carries a contract, not mark same-named functions everywhere."""
+
+    def test_same_name_other_contract_not_marked(self):
+        raw = [
+            {"function": "update", "contract": "A", "hasExternalCall": False},
+            {"function": "update", "contract": "B", "hasExternalCall": False},
+        ]
+        ga = {
+            "callGraph": {
+                "crossContractChains": [
+                    [{"function": "update", "contract": "A"}],
+                ],
+            },
+        }
+        _enrich_from_graph(raw, ga)
+        assert raw[0]["hasExternalCall"] is True
+        assert raw[1]["hasExternalCall"] is False
+
+    def test_contactless_step_still_matches_by_name(self):
+        # A chain step without a contract still marks a same-named transition.
+        raw = [{"function": "foo", "contract": "A", "hasExternalCall": False}]
+        ga = {"callGraph": {"crossContractChains": [[{"function": "foo"}]]}}
+        _enrich_from_graph(raw, ga)
+        assert raw[0]["hasExternalCall"] is True
+
+
+class TestCorrelateFilter:
+    """LOW: correlate_state_machine_risks_with_triage must drop both `low`
+    AND `info` — previously `info` slipped through."""
+
+    def test_info_dropped_low_dropped_medium_kept(self):
+        sm = {
+            "risks": [
+                {"category": "unused-state", "severity": "info",
+                 "contract": "Foo", "function": ""},
+                {"category": "missing-outgoing-transition", "severity": "low",
+                 "contract": "Foo", "function": ""},
+                {"category": "unguarded-transition", "severity": "medium",
+                 "contract": "Foo", "function": "go"},
+            ],
+        }
+        triage = {"confirmedLeads": [
+            {"file": "src/Foo.sol", "detector": "slither", "line": 10, "reason": ""},
+        ]}
+        results = correlate_state_machine_risks_with_triage(sm, triage)
+        sevs = {r["severity"] for r in results}
+        assert sevs == {"medium"}
+        assert len(results) == 1
+
+
+class TestEnumMemberComments:
+    """LOW: commas inside `//` / `/* */` comments must not create phantom
+    enum members."""
+
+    def test_commas_in_comments_ignored(self, tmp_path: Path):
+        _write(tmp_path, "C.sol", """\
+pragma solidity ^0.8.0;
+contract C {
+    enum Status {
+        Created,   // first, the initial state
+        Active,    /* live, running now */
+        Closed
+    }
+    Status public status;
+    function act() external { status = Status.Active; }
+}
+""")
+        files = _collect_sol_files(tmp_path)
+        enums = _discover_enums(files, tmp_path)
+        assert len(enums) == 1
+        assert enums[0]["members"] == ["Created", "Active", "Closed"]

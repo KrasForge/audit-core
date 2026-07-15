@@ -864,3 +864,147 @@ class TestAnnotations:
         report = analyze_config_interactions(inp)
         ids = {s.id for s in report.scenarios}
         assert any(i.startswith("untrusted-setter-") for i in ids)
+
+
+# ── Override-only surfaces: no dangling precedence edge (#1839 MEDIUM) ──
+
+
+class TestOverrideOnlyPrecedenceEdge:
+    def test_no_precedence_edge_when_default_node_absent(self):
+        """#1839: override-only surface (no defaultValue) must not emit a
+        precedence edge whose source (`::default`) was never created."""
+        inp = ConfigInteractionInput(
+            surfaces=[ConfigSurface(name="oappSendLib", overrideValue="V3")],
+        )
+        nodes, edges = build_config_graph(inp)
+        node_ids = {n.id for n in nodes}
+        # The ::default node was never created (defaultValue is empty).
+        assert "oappSendLib::default" not in node_ids
+        # ...so there must be no precedence edge dangling to it.
+        prec = [e for e in edges if e.edgeType == "precedence"]
+        assert prec == []
+
+    def test_all_synthetic_edge_endpoints_resolve_override_only(self):
+        """Every edge produced from surfaces must have both endpoints present
+        among the nodes — the exact shape of `test_delegate_annotated_trusted`."""
+        inp = ConfigInteractionInput(
+            surfaces=[
+                ConfigSurface(
+                    name="oappSendLib", setter="delegateAddr",
+                    setterRole="delegate", overrideValue="V3",
+                ),
+            ],
+            annotations={"delegate": "trusted"},
+        )
+        nodes, edges = build_config_graph(inp)
+        node_ids = {n.id for n in nodes}
+        for e in edges:
+            assert e.source in node_ids, f"dangling edge source: {e.source}"
+            assert e.target in node_ids, f"dangling edge target: {e.target}"
+
+    def test_export_graph_has_no_dangling_edges_override_only(self):
+        """End-to-end: exported graph edges must all resolve to real nodes."""
+        inp = ConfigInteractionInput(
+            surfaces=[
+                ConfigSurface(
+                    name="oappSendLib", setter="delegateAddr",
+                    setterRole="delegate", overrideValue="V3",
+                ),
+            ],
+            annotations={"delegate": "trusted"},
+        )
+        report = analyze_config_interactions(inp)
+        g = export_config_graph(report.nodes, report.edges)
+        node_ids = {n["id"] for n in g["nodes"]}
+        for e in g["edges"]:
+            assert e["source"] in node_ids, f"dangling source {e['source']}"
+            assert e["target"] in node_ids, f"dangling target {e['target']}"
+
+    def test_precedence_edge_still_emitted_when_default_exists(self):
+        """Regression guard: the normal both-default-and-override case must
+        still produce a valid precedence edge."""
+        inp = ConfigInteractionInput(
+            surfaces=[ConfigSurface(name="lib", defaultValue="V2", overrideValue="V3")],
+        )
+        nodes, edges = build_config_graph(inp)
+        node_ids = {n.id for n in nodes}
+        prec = [e for e in edges if e.edgeType == "precedence"]
+        assert len(prec) == 1
+        assert prec[0].source == "lib::default"
+        assert prec[0].target == "lib::override"
+        assert prec[0].source in node_ids
+
+    def test_precedence_edge_emitted_when_default_is_user_node(self):
+        """If the `::default` node is user-supplied, the precedence edge is
+        valid and must be emitted even without a surface defaultValue."""
+        inp = ConfigInteractionInput(
+            surfaces=[ConfigSurface(name="lib", overrideValue="V3")],
+            nodes=[ConfigNode(id="lib::default", label="lib (default)")],
+        )
+        nodes, edges = build_config_graph(inp)
+        node_ids = {n.id for n in nodes}
+        prec = [e for e in edges if e.edgeType == "precedence"]
+        assert len(prec) == 1
+        assert prec[0].source == "lib::default"
+        assert prec[0].source in node_ids
+        assert prec[0].target in node_ids
+
+
+# ── Risky Setters table excludes value nodes (#1839 LOW) ──────────────
+
+
+class TestRiskySettersFilter:
+    def _risky_section(self, md: str) -> str:
+        after = md.split("## Risky Setters", 1)[1]
+        return after.split("\n## ", 1)[0]
+
+    def test_override_value_node_not_listed_as_setter(self, override_input):
+        """#1839: the untrusted override *value* node ('oappSendLib (override)')
+        must not appear in the Risky Setters table."""
+        report = analyze_config_interactions(override_input)
+        md = _render_markdown(report)
+        section = self._risky_section(md)
+        # The real untrusted setter is still listed.
+        assert "oappAdmin" in section
+        # The synthetic override value node must NOT be listed as a setter.
+        assert "oappSendLib (override)" not in section
+
+    def test_untrusted_value_node_excluded_setter_included(self):
+        """A surface whose override value node is itself untrusted: the value
+        node must be excluded from the table while the setter node stays."""
+        inp = ConfigInteractionInput(
+            surfaces=[
+                ConfigSurface(
+                    name="dvnSet", module="DVN", setter="relayerAddr",
+                    setterRole="relayer", overrideValue="dvn-B",
+                ),
+            ],
+        )
+        nodes, _ = build_config_graph(inp)
+        # Sanity: both the value node and the setter node are untrusted here.
+        by_id = {n.id: n for n in nodes}
+        assert by_id["dvnSet::override"].trusted is False
+        assert by_id["setter::relayerAddr"].trusted is False
+
+        report = analyze_config_interactions(inp)
+        md = _render_markdown(report)
+        section = self._risky_section(md)
+        # Setter node is a real risky setter → listed.
+        assert "relayerAddr" in section
+        # The override value node is NOT a setter → excluded.
+        assert "dvnSet (override)" not in section
+
+
+# ── Library deregistration comment/behaviour (#1839 NIT) ──────────────
+
+
+class TestLibraryDeregistrationBehaviour:
+    def test_fires_for_lib_surface_with_override(self):
+        """The corrected comment states the scenario fires for any lib-named
+        surface regardless of override — lock that behaviour in."""
+        inp = ConfigInteractionInput(
+            surfaces=[ConfigSurface(name="sendLib", defaultValue="V2", overrideValue="V3")],
+        )
+        report = analyze_config_interactions(inp)
+        ids = {s.id for s in report.scenarios}
+        assert "library-deregistration" in ids

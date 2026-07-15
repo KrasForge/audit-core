@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 import pytest
 
@@ -19,6 +20,7 @@ from audit_core.phases.p2_threat_modeling.vm_semantic_diff import (
     _CATEGORY_FIELD,
     _compute_risk_summary,
     _default_comparator,
+    _escape_cell,
     _fields_match,
     _generate_harnesses,
     _generate_invariants,
@@ -502,6 +504,71 @@ class TestMarkdownRendering:
         )
         md = _render_markdown(r)
         assert "Suggested Test Harnesses" in md
+
+
+# ── Markdown pipe-escaping tests ─────────────────────────────────────
+
+
+def _split_md_row(row: str) -> list[str]:
+    """Split a Markdown table row into cells on *unescaped* pipes."""
+    parts = re.split(r"(?<!\\)\|", row)
+    # Drop the empty leading/trailing segments produced by the outer pipes.
+    return [p.strip() for p in parts[1:-1]]
+
+
+class TestMarkdownPipeEscaping:
+    def test_escape_cell_escapes_pipe(self):
+        assert _escape_cell("u128 | i128") == "u128 \\| i128"
+
+    def test_escape_cell_no_pipe_unchanged(self):
+        assert _escape_cell("plain value") == "plain value"
+
+    def test_escape_cell_multiple_pipes(self):
+        assert _escape_cell("a|b|c") == "a\\|b\\|c"
+
+    def test_env_table_cell_pipe_escaped(self):
+        r = VmSemanticDiffReport(
+            source=ChainSemanticProfile(chain="A", integerModel="u128 | i128"),
+            dest=ChainSemanticProfile(chain="B", integerModel="uint256"),
+        )
+        md = _render_markdown(r)
+        assert "u128 \\| i128" in md
+        # The raw, unescaped form must not leak into the table.
+        assert "u128 | i128" not in md
+
+    def test_env_table_row_column_count_preserved(self):
+        r = VmSemanticDiffReport(
+            source=ChainSemanticProfile(chain="A", integerModel="u128 | i128"),
+            dest=ChainSemanticProfile(chain="B", integerModel="uint256"),
+        )
+        md = _render_markdown(r)
+        row = next(
+            ln for ln in md.splitlines() if ln.startswith("| integers ")
+        )
+        cells = _split_md_row(row)
+        # Category + source + destination — exactly three columns, even though
+        # the source value contains a literal pipe.
+        assert len(cells) == 3
+        assert cells[0] == "integers"
+
+    def test_mismatch_table_difference_pipe_escaped(self):
+        r = VmSemanticDiffReport(
+            source=ChainSemanticProfile(chain="EVM"),
+            dest=ChainSemanticProfile(chain="Soroban"),
+            mismatches=[SemanticMismatch(
+                id="VM-DIFF-001", category="auth",
+                riskScore=0.9, confidence="observed",
+                difference="a | b differs",
+            )],
+        )
+        md = _render_markdown(r)
+        assert "a \\| b differs" in md
+        row = next(
+            ln for ln in md.splitlines() if ln.startswith("| VM-DIFF-001 ")
+        )
+        cells = _split_md_row(row)
+        # ID + Category + Risk + Confidence + Difference — exactly five columns.
+        assert len(cells) == 5
 
 
 # ── Output artefact tests ────────────────────────────────────────────

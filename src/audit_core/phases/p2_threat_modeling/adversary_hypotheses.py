@@ -94,6 +94,20 @@ def _slug(text: str) -> str:
     return "".join(keep).strip("-") or "actor"
 
 
+def _uniquify(slug: str, seen: set[str]) -> str:
+    """Disambiguate ``slug`` against ones already emitted for this lens so two
+    actors sharing a name don't collide to identical hypothesis ids: the first
+    keeps the bare slug, later repeats get an ``-2`` / ``-3`` / … index suffix.
+    ``seen`` is per-lens mutable state, updated in place."""
+    candidate = slug
+    n = 1
+    while candidate in seen:
+        n += 1
+        candidate = f"{slug}-{n}"
+    seen.add(candidate)
+    return candidate
+
+
 # ── actor classification ─────────────────────────────────────────────────────
 
 def _name(a: dict) -> str:
@@ -176,13 +190,15 @@ def _collusion_hypotheses(
     custody = bool(signals["custody"])
     est = _clamp(0.5 + (0.25 if custody else 0.0) + (0.1 if trusted_set else 0.0))
     out: list[AdversaryHypothesis] = []
+    seen_ids: set[str] = set()
     for a in parties:
         who = _name(a)
         others = [n for n in names if n != who]
         plaus = _clamp(0.55 + (0.12 if trusted_set else 0.0)
                        - 0.04 * max(0, len(parties) - 2))
+        hid = f"adv-22.3-{_uniquify(_slug(who), seen_ids)}"
         out.append(AdversaryHypothesis(
-            id=f"adv-22.3-{_slug(who)}",
+            id=hid,
             lens="collusion",
             bugClass="22.3",
             actors=[who, *others],
@@ -200,7 +216,7 @@ def _collusion_hypotheses(
             estProfit=est,
             plausibility=plaus,
             score=_clamp(est * plaus),
-            reviewRef=_review_ref("collusion", f"adv-22.3-{_slug(who)}", est),
+            reviewRef=_review_ref("collusion", hid, est),
             rationale=(
                 "class-22.3 cartel/collusion: a coalition's coordinated best "
                 "response can dominate honest play where the mechanism assumes "
@@ -221,11 +237,13 @@ def _sybil_hypotheses(
     custody = bool(signals["custody"])
     est = _clamp(0.4 + (0.25 if gain else 0.0) + (0.1 if custody else 0.0))
     out: list[AdversaryHypothesis] = []
+    seen_ids: set[str] = set()
     for a in vectors:
         who = _name(a)
         plaus = _clamp(0.6 + (0.15 if gain else 0.0))
+        hid = f"adv-22.6-{_uniquify(_slug(who), seen_ids)}"
         out.append(AdversaryHypothesis(
-            id=f"adv-22.6-{_slug(who)}",
+            id=hid,
             lens="sybil",
             bugClass="22.6",
             actors=[who],
@@ -242,7 +260,7 @@ def _sybil_hypotheses(
             estProfit=est,
             plausibility=plaus,
             score=_clamp(est * plaus),
-            reviewRef=_review_ref("sybil", f"adv-22.6-{_slug(who)}", est),
+            reviewRef=_review_ref("sybil", hid, est),
             rationale=(
                 "class-22.6 sybil: a one-identity-one-share assumption breaks "
                 "when identities are cheap and the payout is per-identity"
@@ -264,14 +282,16 @@ def _principal_agent_hypotheses(
     custody = bool(signals["custody"])
     est = _clamp(0.45 + (0.3 if custody else 0.0))
     out: list[AdversaryHypothesis] = []
+    seen_ids: set[str] = set()
     for a in agents:
         who = _name(a)
         powers = _powers(a)
         power_note = f" (via {', '.join(powers[:3])})" if powers else ""
         plaus = _clamp(0.55 + (0.15 if custody else 0.0)
                        + (0.1 if powers else 0.0))
+        hid = f"adv-22.8-{_uniquify(_slug(who), seen_ids)}"
         out.append(AdversaryHypothesis(
-            id=f"adv-22.8-{_slug(who)}",
+            id=hid,
             lens="principal-agent",
             bugClass="22.8",
             actors=[who, principal_label],
@@ -289,7 +309,7 @@ def _principal_agent_hypotheses(
             estProfit=est,
             plausibility=plaus,
             score=_clamp(est * plaus),
-            reviewRef=_review_ref("principal-agent", f"adv-22.8-{_slug(who)}", est),
+            reviewRef=_review_ref("principal-agent", hid, est),
             rationale=(
                 "class-22.8 principal-agent: a discretionary role can extract "
                 "rent from the principals it is meant to serve"

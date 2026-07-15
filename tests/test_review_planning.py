@@ -278,6 +278,20 @@ class TestRunReviewPlanning:
         result = run_review_planning(tmp_path, {}, {}, {}, existing, output_dir=tmp_path)
         assert result.protocol == "MyProto"
 
+    def test_preserves_external_state_dependencies(self, tmp_path):
+        # phase 2.1.3 (environment_audit) writes externalStateDependencies before
+        # 2.2 runs; the merge must NOT drop it. Without this field in the preserve
+        # tuple the fresh ThreatModel re-emits the default [] and to_dict() clobbers
+        # 2.1.3's output at the call sites (out = tm.copy(); out.update(to_dict())).
+        ext_deps = [
+            {"contract": "PriceOracle", "dependency": "Chainlink feed", "risk": "manipulation"},
+        ]
+        existing = {"protocol": "MyProto", "externalStateDependencies": ext_deps}
+        result = run_review_planning(tmp_path, {}, {}, {}, existing, output_dir=tmp_path)
+        assert result.externalStateDependencies == ext_deps
+        # And it must survive the to_dict() serialization the call sites merge with.
+        assert result.to_dict()["externalStateDependencies"] == ext_deps
+
     def test_saves_raw(self, tmp_path):
         run_review_planning(tmp_path, {}, {}, {}, {}, output_dir=tmp_path)
         raw_dir = tmp_path / "raw"
@@ -357,6 +371,38 @@ class TestRunSolidityMetrics:
         mock_run.return_value = subprocess.CompletedProcess([], 0, stdout="not json", stderr="")
         result = _run_solidity_metrics(tmp_path, tmp_path)
         assert result == {}
+
+    @patch(f"{MOD}.run")
+    @patch(f"{MOD}.which", return_value="/usr/bin/solidity-code-metrics")
+    def test_list_of_scalars_no_crash(self, mock_which, mock_run, tmp_path):
+        # A top-level JSON array of scalars (e.g. a bare file list) must not raise
+        # AttributeError (item.get on a str) and abort run_review_planning — the
+        # list branch skips non-dict elements and degrades to {}.
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Vault.sol").write_text("contract Vault {}")
+        mock_run.return_value = subprocess.CompletedProcess(
+            [], 0,
+            stdout=json.dumps(["Vault.sol", "Token.sol"]),
+            stderr="",
+        )
+        result = _run_solidity_metrics(tmp_path, tmp_path)
+        assert result == {}
+
+    @patch(f"{MOD}.run")
+    @patch(f"{MOD}.which", return_value="/usr/bin/solidity-code-metrics")
+    def test_mixed_list_scalars_and_dicts(self, mock_which, mock_run, tmp_path):
+        # Non-dict entries are skipped; valid dict entries are still extracted.
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Vault.sol").write_text("contract Vault {}")
+        mock_run.return_value = subprocess.CompletedProcess(
+            [], 0,
+            stdout=json.dumps(["noise", {"name": "Vault", "complexity": 12}, 42]),
+            stderr="",
+        )
+        result = _run_solidity_metrics(tmp_path, tmp_path)
+        assert result == {"Vault": 12}
 
 
 # ── _boost_by_complexity ──────────────────────────────────────────────────

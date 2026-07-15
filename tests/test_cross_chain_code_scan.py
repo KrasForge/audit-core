@@ -232,6 +232,41 @@ contract SecureDvnOApp {
 """
 
 
+# A bridge whose UNGUARDED helper `unlockTokens` is declared BEFORE the real
+# handler `onMessageReceived`, which validates peer + eid + consumes the nonce.
+# Anchoring the missing-peer/eid/nonce detectors to the *first* receive hit
+# (`unlockTokens`) yields false-positive criticals; scanning every handler body
+# clears the contract. (#1812 HIGH)
+HELPER_BEFORE_HANDLER = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract Bridge {
+    mapping(uint32 => bytes32) public peers;
+    mapping(uint64 => bool) public usedNonces;
+
+    function unlockTokens(address to, uint256 amount) internal {
+        _transfer(to, amount);
+    }
+
+    function onMessageReceived(
+        uint32 srcEid,
+        uint64 nonce,
+        bytes calldata message
+    ) external {
+        require(peers[srcEid] != bytes32(0), "peer");
+        require(srcEid == 1, "eid");
+        require(!usedNonces[nonce], "replay");
+        usedNonces[nonce] = true;
+        (address to, uint256 amount) = abi.decode(message, (address, uint256));
+        unlockTokens(to, amount);
+    }
+
+    function _transfer(address to, uint256 amount) internal {}
+}
+"""
+
+
 @pytest.fixture()
 def lz_repo(tmp_path: Path) -> Path:
     """Repo with a well-formed LZ OApp."""
@@ -333,6 +368,28 @@ contract OApp {
         recv_hits = [h for h in scan_message_patterns(lz_repo) if h.pattern == "receive"]
         assert any(h.function == "_lzReceive" for h in recv_hits)
 
+    def test_line_numbers_consistent_with_newline_split(self, tmp_path: Path) -> None:
+        # #1812 nit: a form-feed (\f) is a line boundary for str.splitlines()
+        # but NOT for str.split("\n"); mixing the two made scanner hit lines and
+        # bug-candidate lines diverge. All numbering is now \n-based, so a hit's
+        # reported line always indexes back to the matched source line.
+        code = (
+            "contract C {\n"
+            "    // banner \f continues\n"
+            "    function onReceive(bytes calldata m) external {\n"
+            "        (uint256 a) = abi.decode(m, (uint256));\n"
+            "        use(a);\n"
+            "    }\n"
+            "    function use(uint256 a) internal {}\n"
+            "}\n"
+        )
+        repo = _write_sol(tmp_path, "C.sol", code)
+        lines = code.split("\n")
+        recv = [h for h in scan_message_patterns(repo) if h.pattern == "receive"]
+        assert recv
+        for h in recv:
+            assert "onReceive" in lines[h.line - 1]
+
     def test_vulnerable_has_receive_no_nonce(self, vuln_repo: Path) -> None:
         hits = scan_message_patterns(vuln_repo)
         patterns_by_contract: dict[str, set[str]] = {}
@@ -395,6 +452,42 @@ class TestScanConfigSurfaces:
         hits = {h.name: h for h in scan_config_surfaces(tmp_path)}
         assert hits["setPeer"].hasGracePeriod is True
         assert hits["setSendLibrary"].hasGracePeriod is False
+
+    def test_internal_setter_not_an_attack_surface(self, tmp_path: Path) -> None:
+        # #1812 MED: an `internal`/`private` setter is not externally reachable,
+        # so it must NOT be emitted as an "anyone" config surface (which drove a
+        # critical false positive); a `public` sibling still is.
+        _write_sol(tmp_path, "Cfg.sol", (
+            "contract Cfg {\n"
+            "    uint256 fee;\n"
+            "    function setFeeInternal(address x) internal { fee = 1; }\n"
+            "    function setFeePrivate(address x) private { fee = 2; }\n"
+            "    function setFeePublic(address x) public { fee = 3; }\n"
+            "}\n"
+        ))
+        hits = {h.name: h for h in scan_config_surfaces(tmp_path)}
+        assert "setFeeInternal" not in hits
+        assert "setFeePrivate" not in hits
+        assert hits["setFeePublic"].setterRole == "anyone"
+
+    def test_multiline_signature_setter_detected(self, tmp_path: Path) -> None:
+        # #1812 LOW: a setter whose opening brace lands on line 5+ of a
+        # multi-line signature was dropped by the fixed 4-line body window.
+        _write_sol(tmp_path, "Cfg.sol", (
+            "contract Cfg {\n"
+            "    uint32 config;\n"
+            "    function setConfig(\n"
+            "        uint32 a,\n"
+            "        uint32 b,\n"
+            "        uint32 c,\n"
+            "        uint32 d\n"
+            "    ) external onlyOwner {\n"
+            "        config = a;\n"
+            "    }\n"
+            "}\n"
+        ))
+        names = {h.name for h in scan_config_surfaces(tmp_path)}
+        assert "setConfig" in names
 
     def test_hit_has_snippet(self, lz_repo: Path) -> None:
         hits = scan_config_surfaces(lz_repo)
@@ -502,6 +595,19 @@ class TestDetectMissingNonceCheck:
         bugs = _detect_missing_nonce_check(tmp_path, hits, files)
         assert not any(b.category == "missing-nonce-check" for b in bugs)
 
+    def test_guarded_handler_after_unguarded_helper_not_flagged(
+        self, tmp_path: Path,
+    ) -> None:
+        # #1812 HIGH: `unlockTokens` (a receive keyword, no nonce consume) is
+        # declared before `onMessageReceived`, which DOES consume the nonce.
+        # Anchoring to the first receive hit false-flagged the contract; every
+        # handler body is now scanned, so the nonce consume is seen.
+        repo = _write_sol(tmp_path, "Bridge.sol", HELPER_BEFORE_HANDLER)
+        hits = scan_message_patterns(repo)
+        files = list(repo.rglob("*.sol"))
+        bugs = _detect_missing_nonce_check(repo, hits, files)
+        assert not any(b.category == "missing-nonce-check" for b in bugs)
+
     def test_lz_v2_endpoint_dedup_not_flagged(self, tmp_path: Path) -> None:
         # #989 (FP): a standard LayerZero-v2 OApp delegates replay dedup to the
         # Endpoint (the `_lzReceive(Origin …)` pattern) and holds no local nonce
@@ -548,6 +654,18 @@ class TestDetectMissingPeerCheck:
         bugs = _detect_missing_peer_check(lz_repo, hits, files)
         assert len(bugs) == 0
 
+    def test_guarded_handler_after_unguarded_helper_not_flagged(
+        self, tmp_path: Path,
+    ) -> None:
+        # #1812 HIGH: first receive hit is the unguarded `unlockTokens` helper,
+        # but `onMessageReceived` (declared later) validates `peers[srcEid]`.
+        # Scanning every handler body clears the false-positive critical.
+        repo = _write_sol(tmp_path, "Bridge.sol", HELPER_BEFORE_HANDLER)
+        hits = scan_message_patterns(repo)
+        files = list(repo.rglob("*.sol"))
+        bugs = _detect_missing_peer_check(repo, hits, files)
+        assert not any(b.category == "missing-peer-check" for b in bugs)
+
     def test_setpeer_does_not_suppress_receive(self, tmp_path: Path) -> None:
         # #963: a setPeer admin function's `peers[e]=p` must not (file-globally)
         # suppress the missing-peer finding for an unguarded receive handler.
@@ -576,6 +694,18 @@ class TestDetectMissingEidCheck:
         assert len(bugs) > 0
         assert bugs[0].category == "missing-eid-check"
 
+    def test_guarded_handler_after_unguarded_helper_not_flagged(
+        self, tmp_path: Path,
+    ) -> None:
+        # #1812 HIGH: `onMessageReceived` (declared after the `unlockTokens`
+        # helper) checks `srcEid == 1`; scanning every handler body avoids the
+        # false-positive missing-eid critical anchored to the first hit.
+        repo = _write_sol(tmp_path, "Bridge.sol", HELPER_BEFORE_HANDLER)
+        hits = scan_message_patterns(repo)
+        files = list(repo.rglob("*.sol"))
+        bugs = _detect_missing_eid_check(repo, hits, files)
+        assert not any(b.category == "missing-eid-check" for b in bugs)
+
     def test_eid_param_alone_does_not_suppress(self, tmp_path: Path) -> None:
         # #963: a bare `_eid` parameter (no comparison) must not suppress the
         # missing-eid finding.
@@ -602,6 +732,45 @@ class TestDetectUnsafeDecode:
         # (e.g. `abi.decode(message, (uint256))`).
         assert any(b.category == "unsafe-decode" for b in bugs)
 
+    def test_validated_decode_not_flagged(self, tmp_path: Path) -> None:
+        # #1812 LOW: a decode immediately followed by a `require` on the decoded
+        # values is validated — flagging it contradicted the finding's own
+        # "without immediate validation" wording.
+        _write_sol(tmp_path, "Dec.sol", (
+            "// SPDX-License-Identifier: MIT\n"
+            "pragma solidity ^0.8.0;\n"
+            "contract Dec {\n"
+            "    function onReceive(bytes calldata m) external {\n"
+            "        (address to, uint256 amount) = abi.decode(m, (address, uint256));\n"
+            "        require(to != address(0), \"bad\");\n"
+            "        use(to, amount);\n"
+            "    }\n"
+            "    function use(address to, uint256 amount) internal {}\n"
+            "}\n"
+        ))
+        hits = scan_message_patterns(tmp_path)
+        files = list(tmp_path.rglob("*.sol"))
+        bugs = _detect_unsafe_decode(tmp_path, hits, files)
+        assert not any(b.category == "unsafe-decode" for b in bugs)
+
+    def test_unvalidated_decode_still_flagged(self, tmp_path: Path) -> None:
+        # Counterpart: no validation after the decode → still flagged.
+        _write_sol(tmp_path, "Dec.sol", (
+            "// SPDX-License-Identifier: MIT\n"
+            "pragma solidity ^0.8.0;\n"
+            "contract Dec {\n"
+            "    function onReceive(bytes calldata m) external {\n"
+            "        (address to, uint256 amount) = abi.decode(m, (address, uint256));\n"
+            "        use(to, amount);\n"
+            "    }\n"
+            "    function use(address to, uint256 amount) internal {}\n"
+            "}\n"
+        ))
+        hits = scan_message_patterns(tmp_path)
+        files = list(tmp_path.rglob("*.sol"))
+        bugs = _detect_unsafe_decode(tmp_path, hits, files)
+        assert any(b.category == "unsafe-decode" for b in bugs)
+
 
 class TestDetectUnguardedReceive:
     def test_flags_unguarded_receive(self, vuln_repo: Path) -> None:
@@ -615,6 +784,37 @@ class TestDetectUnguardedReceive:
         bugs = _detect_unguarded_receive(vuln_repo, hits, files)
         assert any(b.category == "unguarded-receive" for b in bugs)
         assert all(b.severity == "critical" for b in bugs)
+
+    def test_later_auth_does_not_mask_unguarded_receive(
+        self, tmp_path: Path,
+    ) -> None:
+        # #1812 MED: the auth check must be scoped to the receive handler's own
+        # body. An unrelated `setOwner` containing `require(msg.sender == owner)`
+        # after an unguarded `onReceive` used to suppress the finding because the
+        # DOTALL negative-lookahead reached EOF.
+        from audit_core.phases.p2_threat_modeling.cross_chain_code_scan import (
+            _detect_unguarded_receive,
+        )
+        _write_sol(tmp_path, "Bridge.sol", (
+            "// SPDX-License-Identifier: MIT\n"
+            "pragma solidity ^0.8.0;\n"
+            "contract Bridge {\n"
+            "    address owner;\n"
+            "    function onReceive(bytes calldata message) external {\n"
+            "        (uint256 amount) = abi.decode(message, (uint256));\n"
+            "        process(amount);\n"
+            "    }\n"
+            "    function setOwner(address newOwner) external {\n"
+            "        require(msg.sender == owner, \"not owner\");\n"
+            "        owner = newOwner;\n"
+            "    }\n"
+            "    function process(uint256 a) internal {}\n"
+            "}\n"
+        ))
+        hits = scan_message_patterns(tmp_path)
+        files = list(tmp_path.rglob("*.sol"))
+        bugs = _detect_unguarded_receive(tmp_path, hits, files)
+        assert any(b.category == "unguarded-receive" for b in bugs)
 
 
 class TestDetectConfigNoGrace:
@@ -672,6 +872,22 @@ class TestDetectUnguardedConfigSetter:
         bugs = _detect_unguarded_config_setter(hits)
         assert len(bugs) == 0
 
+    def test_internal_setter_not_flagged_end_to_end(self, tmp_path: Path) -> None:
+        # #1812 MED: `setFeeInternal(...) internal` must not yield a critical
+        # unguarded-config-setter; the public sibling still does.
+        _write_sol(tmp_path, "Cfg.sol", (
+            "contract Cfg {\n"
+            "    uint256 fee;\n"
+            "    function setFeeInternal(address x) internal { fee = 1; }\n"
+            "    function setFeePublic(address x) public { fee = 3; }\n"
+            "}\n"
+        ))
+        hits = scan_config_surfaces(tmp_path)
+        bugs = _detect_unguarded_config_setter(hits)
+        flagged = {b.function for b in bugs}
+        assert "setFeeInternal" not in flagged
+        assert "setFeePublic" in flagged
+
 
 class TestDetectComposeRevertRisk:
     def test_flags_compose_with_revert(self, compose_repo: Path) -> None:
@@ -684,6 +900,41 @@ class TestDetectComposeRevertRisk:
     def test_no_compose_no_flag(self, empty_repo: Path) -> None:
         bugs = _detect_compose_revert_risk(empty_repo, [], [])
         assert len(bugs) == 0
+
+    def test_revert_after_guard_block_flagged(self, tmp_path: Path) -> None:
+        # #1812 MED: a revert that follows an earlier `{…}` guard block was
+        # missed by the `[^}]*revert` shape (it stops at the first nested `}`).
+        # Scoping to the lzCompose body finds it.
+        repo = _write_sol(tmp_path, "Comp.sol", (
+            "// SPDX-License-Identifier: MIT\n"
+            "pragma solidity ^0.8.0;\n"
+            "contract Comp {\n"
+            "    bool paused;\n"
+            "    function lzCompose(address a, bytes32 g, bytes calldata m,\n"
+            "        address x, bytes calldata y) external {\n"
+            "        if (paused) { return; }\n"
+            "        revert(\"nope\");\n"
+            "    }\n"
+            "}\n"
+        ))
+        oapp_hits = scan_oapp_features(repo)
+        files = list((repo / "contracts").rglob("*.sol"))
+        bugs = _detect_compose_revert_risk(repo, oapp_hits, files)
+        assert any(b.category == "compose-revert-risk" for b in bugs)
+
+    def test_revert_risk_framing_reconciled_with_ordering(
+        self, compose_repo: Path,
+    ) -> None:
+        # #1812 nit: the two compose detectors both fire on a reverting
+        # lzCompose; the revert-risk write-up now cross-references the
+        # separate-message model instead of contradicting the ordering-review.
+        report = scan_cross_chain_code(compose_repo)
+        cats = {b.category for b in report.bugCandidates}
+        assert {"compose-revert-risk", "compose-ordering-review"} <= cats
+        revert_bug = next(
+            b for b in report.bugCandidates if b.category == "compose-revert-risk"
+        )
+        assert "separate message" in revert_bug.description
 
 
 class TestDetectUnboundedRetry:
@@ -1003,6 +1254,13 @@ class TestExtractGaChains:
     def test_empty(self) -> None:
         assert _extract_ga_chains({}) == []
 
+    def test_null_call_graph(self) -> None:
+        # #1812 LOW: a JSON `null` makes `dict.get(k, {})` return None, which
+        # used to raise AttributeError.
+        assert _extract_ga_chains({"callGraph": None}) == []
+        assert _extract_ga_chains({"callGraph": {"crossContractChains": None}}) == []
+        assert _extract_ga_chains({"crossContractChains": None}) == []
+
 
 class TestExtractGaValueCycles:
     def test_nested(self) -> None:
@@ -1011,6 +1269,11 @@ class TestExtractGaValueCycles:
 
     def test_empty(self) -> None:
         assert _extract_ga_value_cycles({}) == []
+
+    def test_null_cross_references(self) -> None:
+        # #1812 LOW: `crossReferences: null` / `valueCycles: null` no longer crash.
+        assert _extract_ga_value_cycles({"crossReferences": None}) == []
+        assert _extract_ga_value_cycles({"crossReferences": {"valueCycles": None}}) == []
 
 
 # ═══════════════════════════════════════════════════════════════════════

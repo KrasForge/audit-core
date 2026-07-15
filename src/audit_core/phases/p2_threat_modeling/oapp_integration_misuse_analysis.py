@@ -651,6 +651,8 @@ def _render_markdown(report: OAppIntegrationReport) -> str:
     lines.append("## Likely Outcomes")
     lines.append("")
     outcome_cats = {
+        "unauthorized-action": ["identity-trust", "delegate-misuse"],
+        "state-corruption": ["partial-mutation"],
         "loss": ["decimal-conversion", "refund-handling"],
         "stuck-message": ["receiver-revert", "compose-failure", "inspector-reject"],
         "censorship": ["inspector-reject", "ordering-misuse"],
