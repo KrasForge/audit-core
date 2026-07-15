@@ -58,6 +58,7 @@ from audit_core.phases.p1_fingerprinting.value_flow_scan import (
     _scan_file,
     _scan_return_value_assumptions,
     _scan_token_compatibility,
+    _scan_value_flows,
     run_value_flow_scan,
 )
 
@@ -2587,3 +2588,81 @@ contract Strategy {
             skip_tools=True,
         )
         assert result.approvalExposure == []
+
+
+# ── value-flow edges (flows) ──────────────────────────────────────────────
+
+_FLOWS_SRC = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract Vault {
+    IERC20 public asset;
+
+    function withdraw(uint256 amt) external {
+        _settle();
+        asset.safeTransfer(msg.sender, amt);
+    }
+    function _settle() internal {
+        payable(msg.sender).transfer(1);
+    }
+    function readOnly() external view returns (uint256) {
+        return asset.balanceOf(address(this));
+    }
+}
+"""
+
+
+class TestValueFlows:
+    def test_function_qualified_edges(self):
+        flows = _scan_value_flows(_FLOWS_SRC, "Vault.sol")
+        froms = {f["from"] for f in flows}
+        # edges are contract-qualified so they overlap call-graph cycle nodes
+        assert "Vault.withdraw" in froms
+        assert "Vault._settle" in froms
+        # the view function moves no value
+        assert "Vault.readOnly" not in froms
+
+    def test_edge_shape_and_kinds(self):
+        flows = _scan_value_flows(_FLOWS_SRC, "Vault.sol")
+        by_from = {f["from"]: f for f in flows}
+        assert by_from["Vault.withdraw"]["kind"] == "erc20-transfer"
+        assert by_from["Vault.withdraw"]["to"] == "asset"
+        assert by_from["Vault._settle"]["kind"] == "eth-transfer"
+        assert set(by_from["Vault.withdraw"]) == {"from", "to", "asset", "kind"}
+
+    def test_no_transfers_no_flows(self):
+        src = "contract C { function f() external { uint256 x = 1; } }"
+        assert _scan_value_flows(src, "C.sol") == []
+
+    def test_flows_surface_in_artifact(self, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Vault.sol").write_text(_FLOWS_SRC)
+        vf = run_value_flow_scan(
+            tmp_path, {"inScope": ["src/Vault.sol"]}, {}, {}, skip_tools=True,
+        )
+        d = vf.to_dict()
+        assert d["flows"]
+        assert any(e["from"] == "Vault.withdraw" for e in d["flows"])
+
+    def test_hub_value_cycle_overlay_now_fires(self, tmp_path):
+        # The graph hub's _xref_value_cycles previously always returned [] because
+        # no producer emitted `flows`; now a cycle through a value-moving function
+        # is flagged.
+        from audit_core.phases.p1_fingerprinting.graph_analysis import (
+            _xref_value_cycles,
+            extract_call_graph_facts,
+        )
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Vault.sol").write_text(_FLOWS_SRC)
+        vf = run_value_flow_scan(
+            tmp_path, {"inScope": ["src/Vault.sol"]}, {}, {}, skip_tools=True,
+        ).to_dict()
+        edges = [("Vault.withdraw", "Vault._settle"),
+                 ("Vault._settle", "Vault.withdraw")]
+        facts = extract_call_graph_facts(edges, {"Vault"})
+        cycles = _xref_value_cycles(facts, vf)
+        assert cycles
+        assert cycles[0].valueFlows

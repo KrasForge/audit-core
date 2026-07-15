@@ -744,6 +744,62 @@ def _extract_brace_block(text: str, start: int) -> str:
     return text[start + 1 :]
 
 
+# Contract/library declaration — for qualifying flow-edge function names.
+_CONTRACT_DECL_PATTERN = re.compile(
+    r"\b(?:abstract\s+contract|contract|library|interface)\s+(\w+)"
+)
+# Value-transfer forms that also capture the recipient/base identifier.
+_FLOW_TOKEN_RECIPIENT = re.compile(
+    r"(\w+)\s*\.\s*(?:transfer|transferFrom|safeTransfer|safeTransferFrom)\s*\("
+)
+_FLOW_ETH_RECIPIENT = re.compile(
+    r"(\w+)\s*\.\s*call\s*\{\s*value|(\w+)\s*\.\s*send\s*\("
+)
+
+
+def _scan_value_flows(text: str, rel_path: str) -> list[dict]:
+    """Function-qualified value-transfer edges for ``ValueFlow.flows``.
+
+    Emits ``{"from": "Contract.fn", "to": <recipient>, "asset": ..., "kind": ...}``
+    for every function that moves value (ERC-20/native transfer, low-level value
+    call). ``from`` is contract-qualified so it overlaps the graph hub's
+    call-graph cycle nodes — the previously-dead ``_xref_value_cycles`` overlay.
+    """
+    cleaned = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+    cleaned = re.sub(r"//[^\n]*", "", cleaned)
+
+    flows: list[dict] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    def _add(frm: str, to: str, asset: str, kind: str) -> None:
+        to = to or "external"
+        key = (frm, to, kind)
+        if key not in seen:
+            seen.add(key)
+            flows.append({"from": frm, "to": to, "asset": asset, "kind": kind})
+
+    for cm in _CONTRACT_DECL_PATTERN.finditer(cleaned):
+        contract = cm.group(1)
+        brace = cleaned.find("{", cm.end())
+        if brace == -1:
+            continue
+        body = _extract_brace_block(cleaned, brace)
+        for fm in _FUNC_DECL_PATTERN.finditer(body):
+            func = fm.group(1)
+            fbrace = body.find("{", fm.end() - 1)
+            if fbrace == -1:
+                continue
+            fbody = _extract_brace_block(body, fbrace)
+            frm = f"{contract}.{func}"
+            for tm in _FLOW_TOKEN_RECIPIENT.finditer(fbody):
+                _add(frm, tm.group(1), "token", "erc20-transfer")
+            if ETH_TRANSFER_PATTERN.search(fbody):
+                em = _FLOW_ETH_RECIPIENT.search(fbody)
+                recipient = (em.group(1) or em.group(2)) if em else ""
+                _add(frm, recipient, "eth", "eth-transfer")
+    return flows
+
+
 def _scan_token_compatibility(
     text: str, rel_path: str,
 ) -> list[TokenCompatibilityEntry]:
@@ -1347,6 +1403,7 @@ class _FileScanResult:
     path: str = ""
     value_functions: list[str] = field(default_factory=list)
     token_transfers: list[str] = field(default_factory=list)
+    flows: list[dict] = field(default_factory=list)
     eth_transfers: int = 0
     low_level_calls: int = 0
     has_self_balance: bool = False
@@ -1439,6 +1496,9 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
         text = path.read_text(errors="replace")
     except OSError:
         return result
+
+    # Function-qualified value-transfer edges (ValueFlow.flows)
+    result.flows = _scan_value_flows(text, rel)
 
     # Value-moving functions
     for m in VALUE_MOVE_PATTERN.finditer(text):
@@ -2480,6 +2540,7 @@ def run_value_flow_scan(
     approval_exposure = _build_approval_exposure(scan_results)
     permit2_usage = _build_permit2_usage(scan_results)
     sig_semantics = _build_signature_semantics(scan_results)
+    flows = [edge for r in scan_results for edge in r.flows]
 
     _log(f"direct custody: {len(value_custody.direct)} contracts")
     _log(f"external custody: {len(value_custody.external)} integrations")
@@ -2511,4 +2572,5 @@ def run_value_flow_scan(
         approvalExposure=approval_exposure,
         permit2Usage=permit2_usage,
         signatureSemantics=sig_semantics,
+        flows=flows,
     )

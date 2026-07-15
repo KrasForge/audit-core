@@ -1085,6 +1085,11 @@ class ValueFlow(_Artefact):
     approvalExposure: list[ApprovalExposureEntry] = field(default_factory=list)
     permit2Usage: list[Permit2Entry] = field(default_factory=list)
     signatureSemantics: SignatureSemantics = field(default_factory=SignatureSemantics)
+    # Function-qualified value-transfer edges: {"from": "Contract.fn", "to": ...,
+    # "asset": ..., "kind": ...}. Consumed by the graph hub's _xref_value_cycles
+    # to overlay value movement onto call-graph cycles (`from` matches cycle
+    # nodes). Kept as plain dicts so the serialised keys are literally from/to.
+    flows: list[dict] = field(default_factory=list)
 
 
 # ── attack-surface.json ────────────────────────────────────────────────────
