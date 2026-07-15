@@ -791,3 +791,10 @@ def test_cargo_audit_output_redacted(tmp_path, monkeypatch):
     body = (out / "raw" / "cargo-audit.txt").read_text()
     assert "deploytoken9876543210" not in body
     assert "[REDACTED]" in body
+
+
+def test_sol_sweep_does_not_prune_target_dir():
+    """Regression (#1779 re-review): a developer `target/` dir may hold in-scope
+    Solidity, so it must not be pruned from the .sol sweep (the .rs sweep keeps it)."""
+    assert "target" not in depmod._SOL_PRUNE_DIRS
+    assert "target" in depmod._ALWAYS_PRUNE_DIRS

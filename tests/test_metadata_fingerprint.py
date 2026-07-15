@@ -612,3 +612,16 @@ def test_run_both_artifacts(tmp_path):
     versions = [f.compilerVersion for f in fps]
     assert "0.8.20" in versions
     assert "0.8.19" in versions
+
+
+def test_parse_foundry_artifact_non_dict_toplevel_no_crash(tmp_path):
+    """Regression (#1820 re-review): a non-dict top-level artifact JSON (or a
+    scalar rawMetadata) must degrade, not raise."""
+    from audit_core.phases.p1_fingerprinting.metadata_fingerprint import (
+        parse_foundry_artifact,
+    )
+    p = tmp_path / "Foo.json"
+    p.write_text(json.dumps([1, 2, 3]))
+    parse_foundry_artifact(p)  # must not raise
+    p.write_text(json.dumps({"rawMetadata": "123"}))
+    parse_foundry_artifact(p)  # scalar rawMetadata must not raise

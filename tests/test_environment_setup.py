@@ -438,3 +438,14 @@ def test_node_version_fallback_numeric_sort() -> None:
     ordered = sorted(dirs, key=_node_version_key, reverse=True)
     assert [d.name for d in ordered[:3]] == ["v20.5.0", "v10.0.0", "v8.17.0"]
     assert ordered[-1].name == "nonversion"
+
+
+def test_env_scrub_keeps_proxy_and_ssh_agent():
+    """Regression (#1800 re-review): the untrusted-build env scrub must retain
+    proxy / ssh-agent connectivity vars, while a real secret stays scrubbed."""
+    from audit_core.phases.p1_fingerprinting.environment_setup import _env_is_safe
+    for keep in ("HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy",
+                 "SSH_AUTH_SOCK"):
+        assert _env_is_safe(keep)
+    assert not _env_is_safe("ETHERSCAN_API_KEY")
+    assert not _env_is_safe("PRIVATE_KEY")

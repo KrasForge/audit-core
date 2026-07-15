@@ -977,3 +977,15 @@ def test_run_foundry_abi_labels_boundaries(tmp_path):
     names = {fb.selector: fb.name for fb in sfs[0].functionBoundaries}
     assert names.get("a9059cbb") == "transfer"
     assert names.get("70a08231") == "balanceOf"
+
+
+def test_bytecode_from_artifact_data_rejects_non_string_object():
+    """Regression (#1777 re-review): a non-string bytecode `object` must be
+    treated as absent, not returned into disassemble()/_is_empty_bytecode."""
+    from audit_core.phases.p1_fingerprinting.structural_fingerprint import (
+        _bytecode_from_artifact_data,
+    )
+    assert _bytecode_from_artifact_data({"deployedBytecode": {"object": 123}}) == ""
+    assert _bytecode_from_artifact_data({"bytecode": {"object": ["x"]}}) == ""
+    assert _bytecode_from_artifact_data(
+        {"deployedBytecode": {"object": "0x6001"}}) == "0x6001"

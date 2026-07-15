@@ -784,3 +784,19 @@ class TestScrubbedEnv:
             pass
         # restored even though the body raised
         assert os.environ.get("SECRET_RPC_URL") == "x"
+
+
+def test_find_untested_critical_paths_reads_lifecycle_files_field():
+    """Regression (#1766 re-review): lifecycle source paths moved from
+    entryFunctions into the new `files` field; the untested-paths cross-reference
+    must read `files` so a zero-coverage lifecycle file is still flagged."""
+    from audit_core.phases.p1_fingerprinting.forge_coverage import (
+        find_untested_critical_paths,
+    )
+    attack_surface = {"lifecycle": [
+        {"state": "Emergency/Migration", "entryFunctions": ["migrate()"],
+         "files": ["src/Vault.sol"]},
+    ]}
+    out = find_untested_critical_paths(["src/Vault.sol"], [], attack_surface)
+    assert any("Emergency/Migration lifecycle" in c and "src/Vault.sol" in c
+               for c in out)

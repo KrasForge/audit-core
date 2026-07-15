@@ -785,3 +785,14 @@ class TestExtractEnumVariants:
         text = "enum K { A(u32, u64), B }"
         start = text.index("{") + 1
         assert _extract_enum_variants(text, start) == ["A", "B"]
+
+
+def test_extract_enum_variants_ignores_tuple_payload_commas():
+    """Regression (#1776 re-review): commas inside a 3+-field tuple variant must
+    not leak the interior fields as spurious variants."""
+    from audit_core.phases.p1_fingerprinting.storage_layout_viz import (
+        _extract_enum_variants,
+    )
+    text = "enum K { A(u32, u64, u128), B }"
+    start = text.index("{") + 1
+    assert _extract_enum_variants(text, start) == ["A", "B"]

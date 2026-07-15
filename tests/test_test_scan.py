@@ -664,3 +664,13 @@ def test_find_rs_test_files_dedup(tmp_path):
     files = _find_rs_test_files(tmp_path)
     assert len(files) == len(set(files))
     assert any(f.name == "it.rs" for f in files)
+
+
+def test_normalize_zero_coverage_no_basename_misattribution():
+    """Regression (#1808 re-review): two scope contracts sharing a basename in
+    different dirs must not be conflated by basename mapping."""
+    from audit_core.phases.p1_fingerprinting.test_scan import (
+        _normalize_zero_coverage,
+    )
+    scope = ["src/v1/Vault.sol", "src/v2/Vault.sol"]
+    assert _normalize_zero_coverage(["src/v2/Vault.sol"], scope) == ["src/v2/Vault.sol"]

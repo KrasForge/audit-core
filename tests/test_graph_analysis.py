@@ -2137,3 +2137,12 @@ def test_strip_comments_preserves_string_literals():
     assert "http://example.com" in result
     assert "real comment" not in result
     assert "/* keep */" in _strip_comments('string s = "a /* keep */ b";')
+
+
+def test_parse_dot_no_phantom_edge_from_quoted_arrow():
+    """Regression (#1775 re-review): a `->` inside a quoted label must not yield a
+    phantom edge, while real chained edges still parse."""
+    from audit_core.phases.p1_fingerprinting.graph_analysis import parse_dot
+    assert parse_dot('"send -> recv"') == []
+    assert parse_dot('n1 [label="foo -> bar"]') == []
+    assert parse_dot("A -> B -> C") == [("A", "B"), ("B", "C")]

@@ -432,3 +432,19 @@ def test_erc1155_length_equality_accepted():
     checks = _check_erc1155_batch(_ERC1155_LENGTH_EQ, "M")
     batch01 = next(c for c in checks if c.checkId == "ERC1155-BATCH-01")
     assert batch01.status == "pass"
+
+
+def test_inheriting_only_a_mixin_does_not_excuse_missing_interface():
+    """Regression (#1814 re-review): `contract T is Ownable` (a non-interface
+    mixin) must NOT suppress missing-selector signal, while a real interface base
+    still does."""
+    from audit_core.phases.p1_fingerprinting.erc_compliance import (
+        build_erc_conformance,
+    )
+    mixin_only = ("contract MyToken is Ownable { function totalSupply() "
+                  "external view returns (uint256) {} }")
+    c = build_erc_conformance("ERC-20", mixin_only, "MyToken")
+    assert c is not None and not c.conformant and c.missingSelectors
+    real_base = "contract MyToken is ERC20 { }"
+    c2 = build_erc_conformance("ERC-20", real_base, "MyToken")
+    assert c2 is not None and c2.conformant and not c2.missingSelectors

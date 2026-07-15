@@ -365,3 +365,18 @@ def test_cli_writes_skeleton(tmp_path, monkeypatch):
     assert (out / "p1_fingerprinting" / "skeleton.json").is_file()
     assert (out / "p1_fingerprinting" / "skeleton.md").is_file()
     assert "function deposit(" in (out / "p1_fingerprinting" / "skeleton.md").read_text()
+
+
+def test_functions_count_excludes_retained_struct_block_comment(tmp_path):
+    """Regression (#1792 re-review): a retained struct whose body opens with a
+    block comment must not inflate the elided-function count."""
+    from audit_core.phases.p1_fingerprinting.skeleton import run_skeleton
+    (tmp_path / "C.sol").write_text(
+        "contract C {\n"
+        "    struct S { /* a note */ uint256 a; uint256 b; }\n"
+        "    function f() public { uint256 x = 1; }\n"
+        "}\n"
+    )
+    data = run_skeleton(tmp_path)
+    c = next(f for f in data["files"] if f["path"] == "C.sol")
+    assert c["functions"] == 1
