@@ -220,6 +220,7 @@ def run_slither_cfg(
         _log("slither not found, skipping CFG extraction")
         return []
 
+    before = set(repo.glob("*.dot"))
     result = run(
         ["slither", ".", "--print", "cfg"],
         cwd=repo,
@@ -228,28 +229,40 @@ def run_slither_cfg(
     combined = result.stdout + result.stderr
     save_raw(output_dir, "slither-cfg", combined)
 
-    # Slither writes .dot files into the cwd.
-    dot_files = list(repo.glob("*.dot"))
-    if not dot_files:
-        _log("slither cfg produced no .dot files")
-        return []
+    # Only the .dot files that appeared during THIS run are CFGs from this
+    # printer. Globbing all *.dot (the old behaviour) mislabeled any pre-existing
+    # dot — a leftover call-graph/inheritance graph — as a CFG and fed it to the
+    # hub's extract_cfg_facts, polluting cfg_facts; it also littered the repo.
+    # Snapshot/diff/cleanup, mirroring source_level_arch_viz #955.
+    new_dots = sorted(set(repo.glob("*.dot")) - before)
+    try:
+        if not new_dots:
+            _log("slither cfg produced no .dot files")
+            return []
 
-    entries: list[CfgEntry] = []
-    cfg_dir = output_dir / "cfg"
-    cfg_dir.mkdir(parents=True, exist_ok=True)
+        entries: list[CfgEntry] = []
+        cfg_dir = output_dir / "cfg"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
 
-    for dot in dot_files:
-        dest = cfg_dir / dot.name
-        dest.write_text(dot.read_text())
-        entries.append(CfgEntry(
-            tool="slither",
-            address=dot.stem,
-            format="dot",
-            path=str(dest.relative_to(output_dir)),
-        ))
+        for dot in new_dots:
+            dest = cfg_dir / dot.name
+            dest.write_text(dot.read_text(errors="replace"))
+            entries.append(CfgEntry(
+                tool="slither",
+                address=dot.stem,
+                format="dot",
+                path=str(dest.relative_to(output_dir)),
+            ))
 
-    _log(f"slither cfg: {len(entries)} dot files extracted")
-    return entries
+        _log(f"slither cfg: {len(entries)} dot files extracted")
+        return entries
+    finally:
+        # Remove this run's dots so they don't linger or get re-collected.
+        for f in new_dots:
+            try:
+                f.unlink()
+            except OSError:
+                pass
 
 
 def run_slither_dfg(

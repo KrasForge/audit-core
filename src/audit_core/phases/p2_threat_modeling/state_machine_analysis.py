@@ -8,16 +8,21 @@ Extracts state machines from Solidity source code by:
   4. Extracting guards (require / if conditions on state vars)
   5. Detecting modifier-based guards
 
-Then assembles a transition graph and runs nine risk analyses:
+Then assembles a transition graph and runs ten risk analyses:
   A1. Unguarded transitions (no require/if on current state)
   A2. Missing transitions (enum members with no outgoing edge)
   A3. Backward transitions (edges that go "up" in enum order)
   A4. Access-control gaps on state-changing functions
   A5. Temporal ordering issues (block.timestamp in guards)
   A6. Cross-contract state coupling (external calls in transition funcs)
-  A7. Unreachable states (outgoing edges but no incoming — dead branch)
+  A7. Unreachable states (not reachable from the entry via the transition graph)
   A8. Unprivileged permanent lock (anyone can reach a terminal state — DoS)
   A9. Self-transitions (from-state == to-state — replayable step)
+  A10. Lifecycle cycles (SCC of states — the lifecycle can loop / replay)
+
+Reachability and cycle detection reuse the Phase-1.7.5 graph-analysis hub
+(``bfs_reachable`` / ``tarjan_scc``) rather than re-deriving them from enum
+ordinals or in-degree heuristics.
 
 Outputs Mermaid stateDiagram-v2 for each machine.
 
@@ -34,6 +39,11 @@ from audit_core.models import (
     StateMachineReport,
     StateMachineRisk,
     StateMachineTransition,
+)
+from audit_core.phases.p1_fingerprinting.graph_analysis import (
+    bfs_reachable,
+    build_adjacency,
+    tarjan_scc,
 )
 from audit_core.runner import log, save_raw
 
@@ -398,6 +408,49 @@ def _extract_modifier_guards(
 # ── Graph assembly ─────────────────────────────────────────────────────────
 
 
+def _transition_adjacency(
+    transitions: list[StateMachineTransition],
+    entry_state: str,
+    *,
+    wildcard_from_entry: bool,
+) -> dict[str, list[str]]:
+    """Directed adjacency over states, built with the graph hub.
+
+    ``wildcard_from_entry`` controls how unguarded transitions (empty
+    ``fromState``, which can fire from any state) are modelled:
+    - True  → edge ``entry → toState`` (a sound reachability lower bound, since
+      the entry is always reachable); used for the reachable-set computation.
+    - False → the edge is dropped (its source is ambiguous); used for cycle
+      detection so a wildcard can't fabricate a spurious loop through the entry.
+    """
+    if wildcard_from_entry:
+        edges = [
+            (t.fromState or entry_state, t.toState)
+            for t in transitions
+            if t.toState and (t.fromState or entry_state)
+        ]
+    else:
+        edges = [
+            (t.fromState, t.toState)
+            for t in transitions
+            if t.fromState and t.toState
+        ]
+    return build_adjacency(edges)
+
+
+def _reachable_states(
+    transitions: list[StateMachineTransition], entry_state: str,
+) -> set[str]:
+    """States reachable from *entry_state* through the transition graph."""
+    if not entry_state:
+        return set()
+    adj = _transition_adjacency(
+        transitions, entry_state, wildcard_from_entry=True,
+    )
+    reached, _ = bfs_reachable(adj, entry_state)
+    return reached | {entry_state}
+
+
 def _assemble_machines(
     enums: list[dict],
     state_vars: list[dict],
@@ -507,9 +560,15 @@ def _assemble_machines(
             if m in to_states and m not in from_states and m != entry_state
         ]
 
-        # Unreachable states: members that never appear as a toState
-        # Entry state is reachable by default
-        unreachable = [m for m in members if m not in to_states and m != entry_state]
+        # Unreachable states: members not reachable from the entry through the
+        # transition graph. True graph reachability (hub BFS) rather than the old
+        # in-degree-0 heuristic — an island of mutually-linked states each has an
+        # incoming edge yet none is reachable from the entry lifecycle, which the
+        # heuristic silently passed as reachable.
+        reachable_set = _reachable_states(built_transitions, entry_state)
+        unreachable = [
+            m for m in members if m != entry_state and m not in reachable_set
+        ]
 
         machines.append(StateMachine(
             enumName=enum_name,
@@ -781,6 +840,40 @@ def _analyze_self_transitions(machines: list[StateMachine]) -> list[StateMachine
     return risks
 
 
+def _analyze_lifecycle_cycles(machines: list[StateMachine]) -> list[StateMachineRisk]:
+    """A10: Strongly-connected sets of states — the lifecycle can loop.
+
+    A cycle in the transition graph (e.g. ``Active ↔ Paused``) means the machine
+    can re-enter an earlier phase indefinitely. Unlike A3, which flags a single
+    "backward" edge by enum ordinal, this reports the whole cycle via the graph
+    hub's SCC pass, so a multi-hop loop (``Active → Paused → Emergency → Active``)
+    surfaces as one finding rather than a lone stray edge. Only explicit-source
+    edges are used, so an unguarded wildcard transition cannot fabricate a loop.
+    """
+    risks: list[StateMachineRisk] = []
+    for sm in machines:
+        adj = _transition_adjacency(
+            sm.transitions, sm.entryState, wildcard_from_entry=False,
+        )
+        for scc in tarjan_scc(adj):
+            if len(scc) < 2:
+                continue  # self-loops are A9's job
+            risks.append(StateMachineRisk(
+                category="lifecycle-cycle",
+                severity="medium",
+                contract=sm.contract,
+                function="",
+                fromState=scc[0],
+                toState=scc[-1],
+                description=(
+                    f"States {' ↔ '.join(scc)} in {sm.enumName} form a transition "
+                    f"cycle — the lifecycle can re-enter these phases repeatedly; "
+                    f"verify no step assumed to run once can be replayed"
+                ),
+            ))
+    return risks
+
+
 # ── Mermaid diagram generation ─────────────────────────────────────────────
 
 
@@ -913,7 +1006,8 @@ def run_state_machine_analysis(
     risks.extend(_analyze_unreachable_states(machines))
     risks.extend(_analyze_permanent_lock(machines))
     risks.extend(_analyze_self_transitions(machines))
-    _log(f"identified {len(risks)} risks across 9 analyses")
+    risks.extend(_analyze_lifecycle_cycles(machines))
+    _log(f"identified {len(risks)} risks across 10 analyses")
 
     # Mermaid diagrams
     diagrams = [_generate_mermaid(sm) for sm in machines]

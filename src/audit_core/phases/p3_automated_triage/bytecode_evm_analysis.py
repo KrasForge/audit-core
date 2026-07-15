@@ -16,7 +16,7 @@ import os
 import re
 import shutil
 import tempfile
-from collections import Counter, defaultdict
+from collections import Counter
 from math import log2
 from pathlib import Path
 
@@ -24,6 +24,10 @@ from audit_core.models import (
     StaticAnalysis,
     StaticAnalysisFinding,
     StaticAnalysisRun,
+)
+from audit_core.phases.p1_fingerprinting.graph_analysis import (
+    bfs_reachable,
+    build_adjacency,
 )
 from audit_core.runner import log, run, save_raw, which
 
@@ -424,17 +428,13 @@ def _unreachable_blocks(
     if not numeric:
         return []
     entry = min(numeric, key=_block_offset)
-    adj: dict[str, list[str]] = defaultdict(list)
-    for src, dst in edges:
-        adj[src].append(dst)
-    reached: set[str] = set()
-    stack = [entry]
-    while stack:
-        cur = stack.pop()
-        if cur in reached:
-            continue
-        reached.add(cur)
-        stack.extend(adj.get(cur, ()))
+    # Reachability via the graph hub. bfs_reachable excludes the start, so the
+    # entry is re-added (mirrors the hub's own extract_cfg_facts). The entry pick
+    # stays domain-specific (PC 0), not the hub's in-degree-0 heuristic — a CFG
+    # entry may carry an in-edge.
+    adj = build_adjacency(edges)
+    reached, _ = bfs_reachable(adj, entry)
+    reached = reached | {entry}
     return sorted((n for n in node_labels if n not in reached), key=_block_offset)
 
 

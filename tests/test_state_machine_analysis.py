@@ -16,6 +16,7 @@ from audit_core.phases.p2_threat_modeling.state_machine_analysis import (
     _analyze_access_control,
     _analyze_backward_transitions,
     _analyze_cross_contract_coupling,
+    _analyze_lifecycle_cycles,
     _analyze_missing_transitions,
     _analyze_permanent_lock,
     _analyze_self_transitions,
@@ -1360,4 +1361,82 @@ class TestNewAnalysesIntegration:
         cats = {r.category for r in report.risks}
         assert "unprivileged-permanent-lock" in cats
         assert "self-transition" in cats
+        assert "unreachable-state" in cats
+
+
+# ── A10: Lifecycle cycles + true reachability (hub integration) ────────────
+
+
+class TestLifecycleCycles:
+    def test_two_state_cycle(self):
+        sm = StateMachine(
+            enumName="S",
+            enumMembers=["Active", "Paused"],
+            stateVariable="s",
+            contract="C",
+            entryState="Active",
+            transitions=[
+                StateMachineTransition(fromState="Active", toState="Paused", function="pause"),
+                StateMachineTransition(fromState="Paused", toState="Active", function="resume"),
+            ],
+        )
+        risks = _analyze_lifecycle_cycles([sm])
+        assert len(risks) == 1
+        assert risks[0].category == "lifecycle-cycle"
+        assert set([risks[0].fromState, risks[0].toState]) == {"Active", "Paused"}
+
+    def test_acyclic_lifecycle_no_cycle(self):
+        sm = StateMachine(
+            enumName="S",
+            enumMembers=["A", "B", "C"],
+            stateVariable="s",
+            contract="C",
+            entryState="A",
+            transitions=[
+                StateMachineTransition(fromState="A", toState="B", function="f"),
+                StateMachineTransition(fromState="B", toState="C", function="g"),
+            ],
+        )
+        assert _analyze_lifecycle_cycles([sm]) == []
+
+    def test_wildcard_transition_does_not_fabricate_cycle(self):
+        # An unguarded (empty from) transition to the entry must not create a
+        # spurious cycle through the entry.
+        sm = StateMachine(
+            enumName="S",
+            enumMembers=["Idle", "Busy"],
+            stateVariable="s",
+            contract="C",
+            entryState="Idle",
+            transitions=[
+                StateMachineTransition(fromState="Idle", toState="Busy", function="start"),
+                StateMachineTransition(fromState="", toState="Idle", function="reset"),
+            ],
+        )
+        assert _analyze_lifecycle_cycles([sm]) == []
+
+
+class TestTrueReachabilityIsland:
+    def test_island_flagged_unreachable(self, tmp_path: Path):
+        # Frozen<->Thawed are mutually linked (each has an incoming edge) but
+        # unreachable from the entry (Setup) — the in-degree heuristic missed
+        # this; true reachability catches it.
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "C.sol").write_text(
+            "pragma solidity ^0.8.0;\n"
+            "contract C {\n"
+            "    enum S { Setup, Active, Frozen, Thawed }\n"
+            "    S public s;\n"
+            "    function go() external { require(s==S.Setup); s = S.Active; }\n"
+            "    function freeze() external { require(s==S.Thawed); s = S.Frozen; }\n"
+            "    function thaw() external { require(s==S.Frozen); s = S.Thawed; }\n"
+            "}\n"
+        )
+        report = run_state_machine_analysis(tmp_path)
+        sm = report.machines[0]
+        assert "Frozen" in sm.unreachableStates
+        assert "Thawed" in sm.unreachableStates
+        cats = {r.category for r in report.risks}
+        assert "lifecycle-cycle" in cats
         assert "unreachable-state" in cats

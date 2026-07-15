@@ -49,6 +49,23 @@ contract Bank {
 }
 """
 
+# withdraw applies its effect BEFORE the external call (checks-effects-
+# interactions), so there is no dirty window — must NOT be flagged.
+CEI_CORRECT = """
+contract Bank {
+    mapping(address => uint256) public balance;
+    function withdraw(uint256 amount) external {
+        balance[msg.sender] -= amount;
+        (bool ok,) = msg.sender.call{value: amount}("");
+        require(ok);
+    }
+    function transfer(address to, uint256 amount) external {
+        balance[msg.sender] -= amount;
+        balance[to] += amount;
+    }
+}
+"""
+
 
 def _find(src: str):
     return find_cross_function_reentrancy([("Bank.sol", src)])
@@ -70,6 +87,11 @@ def test_shared_lock_is_quiet():
 
 def test_no_shared_state_is_quiet():
     assert _find(NO_SHARED_STATE) == []
+
+
+def test_cei_correct_write_before_call_is_quiet():
+    # The shared var is written before the external call → no reentrancy window.
+    assert _find(CEI_CORRECT) == []
 
 
 def test_pair_deduplicated():

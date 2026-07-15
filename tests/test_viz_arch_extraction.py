@@ -101,10 +101,13 @@ class TestRunSlitherCfg:
     def test_success(self, _w, mock_run, tmp_path):
         out_dir = tmp_path / "viz"
         out_dir.mkdir()
-        # Simulate slither writing .dot files
-        (tmp_path / "Token.transfer.dot").write_text("digraph { entry -> body }")
-        (tmp_path / "Token.approve.dot").write_text("digraph { entry -> check }")
-        mock_run.return_value = _fake_run_ok("printed cfg")
+
+        # slither writes the .dot files *during* the run.
+        def _side(*_a, **_k):
+            (tmp_path / "Token.transfer.dot").write_text("digraph { entry -> body }")
+            (tmp_path / "Token.approve.dot").write_text("digraph { entry -> check }")
+            return _fake_run_ok("printed cfg")
+        mock_run.side_effect = _side
 
         entries = run_slither_cfg(tmp_path, out_dir)
         assert len(entries) == 2
@@ -112,6 +115,29 @@ class TestRunSlitherCfg:
         assert all(e.format == "dot" for e in entries)
         # Files copied to cfg/ subdir
         assert (out_dir / "cfg").is_dir()
+        # The run's dots are cleaned up from the repo, not left to linger.
+        assert list(tmp_path.glob("*.dot")) == []
+
+    @patch(f"{_MOD}.run")
+    @patch(f"{_MOD}.which", return_value=True)
+    def test_ignores_preexisting_stray_dot(self, _w, mock_run, tmp_path):
+        out_dir = tmp_path / "viz"
+        out_dir.mkdir()
+        # A leftover call-graph dot present BEFORE the CFG run must not be
+        # mislabeled as a CFG, and must be left untouched.
+        (tmp_path / "surya-call-graph.dot").write_text("digraph { A -> B }")
+
+        def _side(*_a, **_k):
+            (tmp_path / "Token.transfer.dot").write_text("digraph { entry -> body }")
+            return _fake_run_ok("printed cfg")
+        mock_run.side_effect = _side
+
+        entries = run_slither_cfg(tmp_path, out_dir)
+        assert len(entries) == 1
+        assert entries[0].address == "Token.transfer"
+        # Stray pre-existing dot untouched; this run's own dot cleaned up.
+        assert (tmp_path / "surya-call-graph.dot").exists()
+        assert not (tmp_path / "Token.transfer.dot").exists()
 
     @patch(f"{_MOD}.run", return_value=_fake_run_empty())
     @patch(f"{_MOD}.which", return_value=True)

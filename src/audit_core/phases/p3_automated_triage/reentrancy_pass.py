@@ -280,7 +280,11 @@ def find_cross_function_reentrancy(
         for a in reachable:
             if not _makes_external_call(a, facts):
                 continue
-            a_writes = {v for v in state_vars if _writes(a.body, v)}
+            # Only vars `a` writes AFTER its external call leave a dirty window an
+            # attacker can observe by reentering the sibling mid-callback. Writing
+            # before the call is checks-effects-interactions-correct and must not
+            # be flagged (the old `_writes(a.body, var)` ignored ordering → FPs).
+            a_writes = _writes_after_external_call(a, state_vars, facts)
             for var in sorted(a_writes):
                 for b in reachable:
                     if b.name == a.name or not _writes(b.body, var):
