@@ -344,14 +344,19 @@ async def effort_estimate(
     repo: str,
     output_dir: str | None = None,
     auditors: int = 1,
+    overhead: float | None = None,
     ctx: Context | None = None,
 ) -> dict:
     """Phase 0.5 — nSLOC × complexity staffing model → effort-estimate.json.
 
     Segments in-scope code, scores each for complexity, and gates the estimate
     against the engagement window. Uses fingerprint.json nSLOC when available.
+
+    ``overhead`` is the non-review overhead fraction (docs §5.4, default ≈0.35;
+    raise toward 0.5 for heavy PoC/report/comms load).
     """
     from audit_core.phases.p0_scoping.effort_estimation import (
+        _DEFAULT_OVERHEAD,
         run_effort_estimate,
     )
 
@@ -362,6 +367,7 @@ async def effort_estimate(
     target_profile = _upstream(o, "p0_scoping", "target-profile.json") or None
     result = run_effort_estimate(
         r, scope, fingerprint, auditors=max(1, auditors),
+        overhead=_DEFAULT_OVERHEAD if overhead is None else overhead,
         target_profile=target_profile, output_dir=p0,
     )
     return await _write_and_return(p0 / "effort-estimate.json", result.to_dict(), ctx)

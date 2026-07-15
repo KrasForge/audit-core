@@ -597,6 +597,7 @@ def _p0_load(args: argparse.Namespace, explicit: Path | None,
 
 def _cmd_effort_estimate(args: argparse.Namespace) -> None:
     from audit_core.phases.p0_scoping.effort_estimation import (
+        _DEFAULT_OVERHEAD,
         run_effort_estimate,
     )
 
@@ -608,9 +609,11 @@ def _cmd_effort_estimate(args: argparse.Namespace) -> None:
         None, "fingerprint.json") or None
     target_profile = _load_json(
         None, p0 / "target-profile.json", None, "target-profile.json") or None
+    overhead = getattr(args, "overhead", None)
     est = run_effort_estimate(
         repo, scope, fingerprint,
         auditors=max(1, args.auditors),
+        overhead=_DEFAULT_OVERHEAD if overhead is None else overhead,
         target_profile=target_profile,
         output_dir=p0)
     out_path = p0 / "effort-estimate.json"
@@ -5725,6 +5728,11 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ee.add_argument(
         "--auditors", type=int, default=1,
         help="Number of auditors the calendar estimate is divided across",
+    )
+    p_ee.add_argument(
+        "--overhead", type=float, default=None,
+        help="Non-review overhead fraction (docs §5.4, default ≈0.35; raise "
+             "toward 0.5 for heavy PoC/report/comms load)",
     )
     p_ee.add_argument(
         "--output-dir", type=Path, default=None,

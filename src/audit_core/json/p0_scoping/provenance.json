@@ -1,6 +1,7 @@
 {
   "commit": "",
   "commitVerified": false,
+  "commitVerificationStatus": "not-checked",
   "submodules": [
     {
       "path": "",
@@ -18,5 +19,7 @@
   "generatedFiles": [],
   "buildReproducible": false,
   "deployedBytecodeMatch": false,
+  "degraded": false,
+  "completeness": 1.0,
   "notes": ""
 }

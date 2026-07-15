@@ -7,8 +7,10 @@ from unittest.mock import patch
 
 from audit_core.models import Provenance, SubmoduleEntry, VendoredDep
 from audit_core.phases.p0_scoping.provenance_check import (
+    _commit_status,
     _has_deployment_addresses,
     _is_git_worktree,
+    _run,
     check_build_reproducible,
     check_vendored_deps,
     detect_generated_files,
@@ -101,13 +103,16 @@ def test_verify_commit_mismatch(tmp_path: Path) -> None:
 
 
 def test_verify_commit_no_expectation(tmp_path: Path) -> None:
+    # #1750: no client-pinned commit → nothing was verified against anything, so
+    # `verified` must be the *safe* False (was over-claiming True), even though
+    # the resolved HEAD is still reported.
     import subprocess
     with patch("audit_core.phases.p0_scoping.provenance_check.run") as m:
         m.return_value = subprocess.CompletedProcess(
             [], 0, stdout="abc123\n", stderr="",
         )
         verified, actual = verify_commit(tmp_path, "")
-    assert verified is True
+    assert verified is False
     assert actual == "abc123"
 
 
@@ -632,3 +637,292 @@ def test_run_provenance_source_only_notes(tmp_path: Path) -> None:
     )
     assert result.deployedBytecodeMatch is False
     assert "source-only" in result.notes.lower() or "skipped" in result.notes.lower()
+
+
+# ── #1750 Medium 1 — commitVerified must not over-claim ──────────────────────
+
+
+def test_provenance_new_fields_defaults() -> None:
+    p = Provenance()
+    assert p.commitVerificationStatus == "not-checked"
+    assert p.degraded is False
+    assert p.completeness == 1.0
+
+
+def test_commit_status_three_state() -> None:
+    # not-checked: no client-pinned commit to check against
+    assert _commit_status("", "abcdef", False) == "not-checked"
+    assert _commit_status("", "", False) == "not-checked"
+    # verified: pinned commit matched HEAD
+    assert _commit_status("abc", "abcdef123", True) == "verified"
+    # unverified: pinned commit but mismatch, or HEAD unresolved
+    assert _commit_status("zzz", "abcdef123", False) == "unverified"
+    assert _commit_status("abc", "", False) == "unverified"
+
+
+def test_run_provenance_commit_not_over_claimed_without_pinned_commit(
+    tmp_path: Path,
+) -> None:
+    # #1750: with no client-pinned commit, nothing was verified — commitVerified
+    # must be the safe False (previously True) and the status must say so.
+    (tmp_path / ".git").mkdir()
+    import subprocess
+
+    def mock_run(cmd, **kwargs):
+        if "submodule" in cmd:
+            return subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        return subprocess.CompletedProcess([], 0, stdout="deadbeef\n", stderr="")
+
+    with patch("audit_core.phases.p0_scoping.provenance_check.which", return_value=True):
+        with patch(
+            "audit_core.phases.p0_scoping.provenance_check.run", side_effect=mock_run,
+        ):
+            result = run_provenance_check(
+                tmp_path, {}, output_dir=tmp_path / "out", skip_tools=True,
+            )
+
+    assert result.commit == "deadbeef"
+    assert result.commitVerified is False
+    assert result.commitVerificationStatus == "not-checked"
+
+
+def test_run_provenance_commit_verified_status(tmp_path: Path) -> None:
+    (tmp_path / ".git").mkdir()
+    scope = {"target": {"commit": "abc123"}}
+    import subprocess
+
+    def mock_run(cmd, **kwargs):
+        if "submodule" in cmd:
+            return subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        return subprocess.CompletedProcess([], 0, stdout="abc123def\n", stderr="")
+
+    with patch("audit_core.phases.p0_scoping.provenance_check.which", return_value=True):
+        with patch(
+            "audit_core.phases.p0_scoping.provenance_check.run", side_effect=mock_run,
+        ):
+            result = run_provenance_check(
+                tmp_path, scope, output_dir=tmp_path / "out", skip_tools=True,
+            )
+
+    assert result.commitVerified is True
+    assert result.commitVerificationStatus == "verified"
+
+
+# ── #1750 Medium 2 — malformed/untrusted scope.json must not crash ───────────
+
+
+def test_has_deployment_addresses_malformed_no_crash() -> None:
+    # Valid-JSON-but-malformed shapes read from the untrusted target repo.
+    assert _has_deployment_addresses({"chains": None}) is False
+    assert _has_deployment_addresses({"target": None}) is False
+    assert _has_deployment_addresses({"chains": [None]}) is False
+    assert _has_deployment_addresses({"chains": "nope"}) is False
+    assert _has_deployment_addresses({"chains": [{"addresses": None}]}) is False
+    assert _has_deployment_addresses([]) is False  # non-dict top-level
+
+
+def test_verify_deployed_bytecode_malformed_scope_no_crash(tmp_path: Path) -> None:
+    matched, notes = verify_deployed_bytecode(tmp_path, {"chains": None}, "foundry")
+    assert matched is False
+    assert "Source-only" in notes
+    # non-dict chain entries are tolerated (no addresses → source-only)
+    matched, notes = verify_deployed_bytecode(
+        tmp_path, {"chains": [None, "x"]}, "foundry",
+    )
+    assert matched is False
+
+
+def test_run_provenance_malformed_scope_target_null_no_crash(tmp_path: Path) -> None:
+    # {"target": null} → the old `scope.get("target", {}).get(...)` raised
+    # AttributeError (the present key returns None). Must degrade, not crash.
+    result = run_provenance_check(
+        tmp_path, {"target": None}, output_dir=tmp_path / "out", skip_tools=True,
+    )
+    assert isinstance(result, Provenance)
+    assert result.commit == ""
+
+
+def test_run_provenance_non_dict_scope_no_crash(tmp_path: Path) -> None:
+    # A scope.json that was a JSON list / string rather than an object.
+    result = run_provenance_check(
+        tmp_path, [], output_dir=tmp_path / "out", skip_tools=True,  # type: ignore[arg-type]
+    )
+    assert isinstance(result, Provenance)
+
+
+# ── #1750 Medium 3 — degraded / "couldn't-check ≠ clean" signal ──────────────
+
+
+def test_run_provenance_degraded_when_no_git(tmp_path: Path) -> None:
+    result = run_provenance_check(
+        tmp_path, {}, output_dir=tmp_path / "out", skip_tools=True,
+    )
+    assert result.degraded is True
+    assert result.completeness == 0.0
+    assert "not a git worktree" in result.notes
+
+
+def test_run_provenance_degraded_when_git_binary_absent(tmp_path: Path) -> None:
+    # .git present but the git binary is not on PATH → git provenance is UNKNOWN,
+    # not verified-clean.
+    (tmp_path / ".git").mkdir()
+    import subprocess
+
+    with patch("audit_core.phases.p0_scoping.provenance_check.which", return_value=False):
+        with patch("audit_core.phases.p0_scoping.provenance_check.run") as m:
+            m.return_value = subprocess.CompletedProcess(
+                [], 127, stdout="", stderr="git: not found",
+            )
+            result = run_provenance_check(
+                tmp_path,
+                {"target": {"commit": "abc"}},
+                output_dir=tmp_path / "out",
+                skip_tools=True,
+            )
+
+    assert result.degraded is True
+    assert result.completeness == 0.0
+    assert "git binary not found" in result.notes
+
+
+def test_run_provenance_degraded_on_submodule_command_failure(tmp_path: Path) -> None:
+    # git available, but `git submodule status` times out (rc 124) → the empty
+    # submodule list must be flagged degraded rather than read as "clean".
+    (tmp_path / ".git").mkdir()
+    import subprocess
+
+    def mock_run(cmd, **kwargs):
+        if "submodule" in cmd:
+            return subprocess.CompletedProcess([], 124, stdout="", stderr="timed out")
+        return subprocess.CompletedProcess([], 0, stdout="abc123\n", stderr="")
+
+    with patch("audit_core.phases.p0_scoping.provenance_check.which", return_value=True):
+        with patch(
+            "audit_core.phases.p0_scoping.provenance_check.run", side_effect=mock_run,
+        ):
+            result = run_provenance_check(
+                tmp_path, {}, output_dir=tmp_path / "out", skip_tools=True,
+            )
+
+    assert result.degraded is True
+    assert result.completeness < 1.0
+    assert "submodule" in result.notes.lower()
+
+
+def test_run_provenance_not_degraded_on_clean_git(tmp_path: Path) -> None:
+    (tmp_path / ".git").mkdir()
+    scope = {"target": {"commit": "abc123"}}
+    import subprocess
+
+    def mock_run(cmd, **kwargs):
+        if "submodule" in cmd:
+            return subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        return subprocess.CompletedProcess([], 0, stdout="abc123def\n", stderr="")
+
+    with patch("audit_core.phases.p0_scoping.provenance_check.which", return_value=True):
+        with patch(
+            "audit_core.phases.p0_scoping.provenance_check.run", side_effect=mock_run,
+        ):
+            result = run_provenance_check(
+                tmp_path, scope, output_dir=tmp_path / "out", skip_tools=True,
+            )
+
+    assert result.degraded is False
+    assert result.completeness == 1.0
+
+
+def test_verify_submodules_reports_command_failure_to_sink(tmp_path: Path) -> None:
+    import subprocess
+    with patch("audit_core.phases.p0_scoping.provenance_check.run") as m:
+        m.return_value = subprocess.CompletedProcess([], 124, stdout="", stderr="")
+        failed: list[str] = []
+        entries = verify_submodules(tmp_path, degraded=failed)
+    assert entries == []
+    assert failed  # rc 124 (timeout) recorded as a degradation reason
+    # rc 0 with no output is "no submodules", NOT a degradation
+    with patch("audit_core.phases.p0_scoping.provenance_check.run") as m:
+        m.return_value = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        clean: list[str] = []
+        verify_submodules(tmp_path, degraded=clean)
+    assert clean == []
+
+
+# ── #1750 Low 1 — cast argument-injection hardening (`--` separator) ─────────
+
+
+def test_verify_evm_address_passed_after_separator(tmp_path: Path) -> None:
+    import subprocess
+    scope = {
+        "chains": [{
+            "name": "Ethereum",
+            "addresses": {"V": "0xabc"},
+            "rpcUrl": "https://rpc.example",
+        }],
+    }
+    with patch("audit_core.phases.p0_scoping.provenance_check.which", return_value=True):
+        with patch("audit_core.phases.p0_scoping.provenance_check.run") as m:
+            m.return_value = subprocess.CompletedProcess(
+                [], 0, stdout="0x6080\n", stderr="",
+            )
+            verify_deployed_bytecode(tmp_path, scope, "foundry")
+    cmd = m.call_args.args[0]
+    assert "--" in cmd
+    assert cmd.index("--") < cmd.index("0xabc")
+    assert cmd.index("--rpc-url") < cmd.index("--")
+
+
+# ── #1750 Low 2 — non-UTF-8 tool output must degrade, not crash ──────────────
+
+
+def test_run_wrapper_tolerates_non_utf8_output(tmp_path: Path) -> None:
+    with patch("audit_core.phases.p0_scoping.provenance_check.run") as m:
+        m.side_effect = UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+        result = _run(["git", "status", "--porcelain"], cwd=tmp_path, timeout=5)
+    assert result.returncode != 0
+    assert result.stdout == ""
+
+
+def test_check_vendored_deps_non_utf8_degrades(tmp_path: Path) -> None:
+    (tmp_path / "lib" / "oz").mkdir(parents=True)
+    with patch("audit_core.phases.p0_scoping.provenance_check.run") as m:
+        m.side_effect = UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+        failed: list[str] = []
+        deps = check_vendored_deps(tmp_path, degraded=failed)
+    assert len(deps) == 1
+    assert deps[0].locallyModified is False  # not silently "clean"
+    assert failed  # degradation recorded
+
+
+# ── #1750 Low 3 — all chains processed; header-only generated-file scan ──────
+
+
+def test_verify_evm_processes_all_chains(tmp_path: Path) -> None:
+    # Old code returned after the first chain-with-addresses; every chain must be
+    # queried and its outcome aggregated.
+    import subprocess
+    scope = {
+        "chains": [
+            {"name": "Ethereum", "addresses": {"V": "0x1"}, "rpcUrl": "https://eth"},
+            {"name": "Polygon", "addresses": {"V": "0x2"}, "rpcUrl": "https://poly"},
+        ],
+    }
+    with patch("audit_core.phases.p0_scoping.provenance_check.which", return_value=True):
+        with patch("audit_core.phases.p0_scoping.provenance_check.run") as m:
+            m.return_value = subprocess.CompletedProcess(
+                [], 0, stdout="0x6080\n", stderr="",
+            )
+            matched, notes = verify_deployed_bytecode(tmp_path, scope, "foundry")
+    assert matched is False
+    assert "Ethereum" in notes
+    assert "Polygon" in notes
+    assert m.call_count >= 2
+
+
+def test_detect_generated_only_reads_header(tmp_path: Path) -> None:
+    # The marker beyond the first 5 lines is outside the scanned header window,
+    # so it is not flagged (the code now actually reads only the header).
+    _write(
+        tmp_path / "src" / "Deep.sol",
+        "// 1\n// 2\n// 3\n// 4\n// 5\n// DO NOT EDIT\ncontract D {}\n",
+    )
+    assert detect_generated_files(tmp_path) == []

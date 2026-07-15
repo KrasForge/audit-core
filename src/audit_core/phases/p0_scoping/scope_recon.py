@@ -1,12 +1,12 @@
 """
 Phase 0.1 — Scope Recon
 
-Auto-populates scope.json from a repository URL or local repo:
- - GitHub metadata (languages, license, topics, default branch, submodules)
- - Competition / bounty page scraping (prize pool, duration, scope table)
- - In-scope file listing from repo structure
- - Framework detection from config files
- - Dependency listing from package manifests
+Auto-populates scope.json from a local repository checkout:
+ - git metadata (commit, branch, remote URL — credentials redacted)
+ - framework detection from config files (foundry/hardhat/truffle/… + Soroban)
+ - in-scope source-file listing (Solidity, or Rust for Soroban targets)
+ - dependency listing from package manifests (foundry lib/, npm, cargo)
+ - previous-audit report and known-issue / acknowledged-finding detection
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ from audit_core.models import (
     ScopeDependency,
     TargetRepo,
 )
+from audit_core.redact import redact
 from audit_core.runner import log, run, save_raw
 
 PHASE = "0.1"
@@ -29,6 +30,16 @@ PHASE = "0.1"
 
 def _log(msg: str) -> None:
     log(PHASE, msg)
+
+
+def _has_excluded_dir(rel: str, excluded: set[str]) -> bool:
+    """True when any path *component* of ``rel`` is one of ``excluded``.
+
+    Component matching (not substring) so ``target`` does not spuriously match
+    ``mytarget/`` and ``test`` does not match a file named ``test.rs`` — mirrors
+    the path-parts-set intersection ``detect_solidity_files`` already uses.
+    """
+    return bool({p.lower() for p in Path(rel).parts} & excluded)
 
 
 # ── repo metadata via git ──────────────────────────────────────────────────
@@ -57,7 +68,7 @@ def _is_soroban_project(repo: Path) -> bool:
     for cargo in repo.rglob("Cargo.toml"):
         # Skip vendored / dependency directories
         rel = str(cargo.relative_to(repo))
-        if any(part in rel for part in ("target/", ".cargo/", "node_modules/")):
+        if _has_excluded_dir(rel, {"target", ".cargo", "node_modules"}):
             continue
         try:
             text = cargo.read_text(errors="replace")
@@ -113,7 +124,7 @@ def detect_rust_source_files(repo: Path) -> list[str]:
             continue
         for rs in sorted(src.rglob("*.rs")):
             rel = str(rs.relative_to(repo))
-            if any(part in rel for part in ("target/", "/test", "/tests")):
+            if _has_excluded_dir(rel, {"target", "test", "tests"}):
                 continue
             if rel not in seen:
                 files.append(rel)
@@ -122,22 +133,58 @@ def detect_rust_source_files(repo: Path) -> list[str]:
 
 
 def detect_dependencies_cargo(repo: Path) -> list[ScopeDependency]:
-    """Parse Cargo.toml [dependencies] for crate dependencies."""
+    """Parse Cargo.toml [dependencies] for crate dependencies.
+
+    Handles both the inline form (``[dependencies]`` with ``crate = "…"`` /
+    ``crate = { … }`` entries) and the detailed per-crate sub-table form
+    (``[dependencies.<crate>]`` followed by ``version``/``features``/``git`` …
+    fields). For a sub-table the header names the crate; the field lines inside
+    it are *not* dependencies, so they must not be captured as phantom crates.
+    """
     deps: list[ScopeDependency] = []
     seen: set[str] = set()
     for cargo in repo.rglob("Cargo.toml"):
         rel = str(cargo.relative_to(repo))
-        if any(part in rel for part in ("target/", ".cargo/")):
+        if _has_excluded_dir(rel, {"target", ".cargo"}):
             continue
         try:
             text = cargo.read_text(errors="replace")
         except OSError:
             continue
-        in_deps = False
+        in_deps = False              # inside an inline [dependencies]-style table
+        subtable_dep: ScopeDependency | None = None  # cur [dependencies.<crate>]
         for line in text.splitlines():
             stripped = line.strip()
             if stripped.startswith("["):
-                in_deps = "dependencies" in stripped.lower() and "dev" not in stripped.lower()
+                subtable_dep = None
+                lower = stripped.lower()
+                # A (non-dev) dependency table: [dependencies], [build-dependencies],
+                # [target.'cfg(…)'.dependencies], [workspace.dependencies], and the
+                # per-crate [*.dependencies.<crate>] sub-tables — but not dev-deps.
+                if "dependencies" not in lower or "dev" in lower:
+                    in_deps = False
+                    continue
+                # Per-crate sub-table: the crate name is the segment after
+                # "…dependencies." — capture it, and do NOT treat the following
+                # field lines as dependencies.
+                sub = re.search(r"dependencies\.(.+?)\s*\]", stripped)
+                if sub:
+                    in_deps = False
+                    crate = sub.group(1).strip().strip('"').strip("'")
+                    if crate and crate not in seen:
+                        subtable_dep = ScopeDependency(
+                            name=crate, version="", type="cargo",
+                        )
+                        deps.append(subtable_dep)
+                        seen.add(crate)
+                    continue
+                in_deps = True
+                continue
+            # Inside [dependencies.<crate>]: pick up the version field only.
+            if subtable_dep is not None:
+                vm = re.match(r'version\s*=\s*"([^"]+)"', stripped)
+                if vm and not subtable_dep.version:
+                    subtable_dep.version = vm.group(1)
                 continue
             if not in_deps:
                 continue
@@ -167,18 +214,29 @@ def detect_dependencies_foundry(repo: Path) -> list[ScopeDependency]:
 
 
 def detect_dependencies_npm(repo: Path) -> list[ScopeDependency]:
-    """Parse package.json for dependencies."""
+    """Parse package.json for dependencies.
+
+    Degrades to an empty list — never raises — on a malformed manifest: a
+    non-UTF-8 file (``errors="replace"`` avoids ``UnicodeDecodeError``), invalid
+    JSON, a top-level value that is not an object, or a ``dependencies`` /
+    ``devDependencies`` value that is not a mapping (``null`` / string / list).
+    """
     deps: list[ScopeDependency] = []
     pkg_path = repo / "package.json"
     if not pkg_path.exists():
         return deps
     try:
-        pkg = json.loads(pkg_path.read_text())
-    except (json.JSONDecodeError, OSError):
+        pkg = json.loads(pkg_path.read_text(errors="replace"))
+    except (json.JSONDecodeError, OSError, ValueError):
+        return deps
+    if not isinstance(pkg, dict):
         return deps
     for section in ("dependencies", "devDependencies"):
-        for name, ver in pkg.get(section, {}).items():
-            if isinstance(ver, str):
+        block = pkg.get(section)
+        if not isinstance(block, dict):
+            continue
+        for name, ver in block.items():
+            if isinstance(name, str) and isinstance(ver, str):
                 deps.append(ScopeDependency(name=name, version=ver, type="npm"))
     return deps
 
@@ -249,6 +307,27 @@ _DATE_IN_FILENAME = re.compile(
 )
 
 
+def _hint_in_filename(stem: str, hint: str) -> bool:
+    """True if ``hint`` appears in ``stem`` other than embedded in a longer run.
+
+    Plain substring matching gave false positives for short hints — the ``c4``
+    → Code4rena hint fired on ``erc4626`` ("er**c4**626"). Only the *embedded*
+    case (an alphanumeric on both sides) is rejected; a hint flanked by a
+    separator or a string edge on either side still matches, so ``c4-2024`` /
+    ``audit-c4`` / ``spearbit-2024`` are unaffected.
+    """
+    start = 0
+    while True:
+        idx = stem.find(hint, start)
+        if idx == -1:
+            return False
+        before = stem[idx - 1] if idx > 0 else ""
+        after = stem[idx + len(hint)] if idx + len(hint) < len(stem) else ""
+        if not (before.isalnum() and after.isalnum()):
+            return True
+        start = idx + 1
+
+
 def detect_previous_audits(repo: Path) -> list[PreviousAuditEntry]:
     """Scan the repository for previous audit report files."""
     entries: list[PreviousAuditEntry] = []
@@ -289,7 +368,7 @@ def detect_previous_audits(repo: Path) -> list[PreviousAuditEntry]:
         # Try to extract auditor from filename
         auditor = ""
         for hint, name in _AUDITOR_HINTS.items():
-            if hint in stem_lower:
+            if _hint_in_filename(stem_lower, hint):
                 auditor = name
                 break
 
@@ -430,6 +509,10 @@ def run_scope_recon(
      - framework detection
      - in-scope Solidity file listing
      - dependency extraction (foundry lib/ + npm package.json)
+
+    ``skip_tools`` suppresses the external ``git`` subprocess calls (used when
+    the automated sweep runs in an environment without git or without a remote);
+    the static file-based analysis below still runs.
     """
     _log("starting scope recon")
 
@@ -437,10 +520,12 @@ def run_scope_recon(
 
     # ── git metadata ────────────────────────────────────────────────────
     has_git = _is_git_worktree(repo)
-    if has_git:
+    if has_git and not skip_tools:
         commit = get_git_commit(repo)
         branch = get_git_branch(repo)
-        remote_url = get_git_remote_url(repo)
+        # The remote URL can carry embedded credentials (https://user:token@…);
+        # scrub them before they reach scope.json or the raw git-metadata file.
+        remote_url = redact(get_git_remote_url(repo))
 
         scope.target = TargetRepo(
             repository=remote_url,
@@ -454,7 +539,10 @@ def run_scope_recon(
         ))
     else:
         scope.target = TargetRepo(framework=detect_framework(repo))
-        _log("no .git directory — limited metadata")
+        if has_git:
+            _log("skip_tools set — skipping git metadata")
+        else:
+            _log("no .git directory — limited metadata")
 
     # ── in-scope files ──────────────────────────────────────────────────
     framework = scope.target.framework
@@ -515,6 +603,15 @@ def _detect_upgrade_model(repo: Path) -> str:
         if not src.is_dir():
             continue
         for sol in src.rglob("*.sol"):
+            # Skip vendored deps (lib/) and test/mock/script dirs, mirroring
+            # detect_solidity_files — a proxy pattern in an out-of-scope file
+            # must not yield a false upgradeModel.
+            try:
+                rel = str(sol.relative_to(repo))
+            except ValueError:
+                rel = sol.name
+            if {p.lower() for p in Path(rel).parts} & _NON_SOURCE_DIRS:
+                continue
             try:
                 text = sol.read_text(errors="replace")
             except OSError:

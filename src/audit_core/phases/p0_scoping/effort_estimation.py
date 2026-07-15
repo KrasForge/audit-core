@@ -67,16 +67,65 @@ _COMPLEXITY_SIGNALS: list[tuple[re.Pattern[str], float, str]] = [
         re.IGNORECASE), 1.5, "heavy-composition"),
 ]
 
+# Complexity tier by (clamped) multiplier. ×1.0 is the standard-complexity
+# baseline (docs 0.5 §5.3), so anything at/above it is standard→very-complex;
+# only reducing factors (fork / prior-audit discounts push the product below
+# ×1.0) fall through to "trivial" via the terminal return in ``_tier_for``.
 _TIER_BY_MULTIPLIER: list[tuple[float, str]] = [
     (2.5, "very-complex"),
     (1.75, "complex"),
-    (1.2, "standard"),
-    (0.0, "trivial"),
+    (1.0, "standard"),
 ]
+
+# Source-file extensions to glob when scope has no explicit ``inScope`` list,
+# keyed by target framework (#1745). Solidity is the default; recognized
+# non-Solidity ecosystems glob their own source so the pre-scan isn't blind to
+# Vyper/Cairo/Move/Rust/Sway/… targets — which would otherwise resolve zero
+# in-scope files and hand back a false coverage PASS on 0 review-days.
+_EXT_BY_FRAMEWORK: dict[str, tuple[str, ...]] = {
+    "soroban": ("*.rs",),
+    "solana": ("*.rs",),
+    "anchor": ("*.rs",),
+    "stylus": ("*.rs",),
+    "ink": ("*.rs",),
+    "cosmwasm": ("*.rs",),
+    "near": ("*.rs",),
+    "vyper": ("*.vy",),
+    "cairo": ("*.cairo",),
+    "starknet": ("*.cairo",),
+    "move": ("*.move",),
+    "aptos": ("*.move",),
+    "sui": ("*.move",),
+    "sway": ("*.sw",),
+    "fuel": ("*.sw",),
+    "ton": ("*.fc", "*.func", "*.tact"),
+    "cardano": ("*.ak",),
+    "aiken": ("*.ak",),
+}
+_DEFAULT_SOURCE_EXTS: tuple[str, ...] = ("*.sol",)
 
 
 def _log(msg: str) -> None:
     log(PHASE, msg)
+
+
+def _dict(value: object) -> dict:
+    """Return ``value`` if it's a dict, else ``{}``.
+
+    Upstream JSON (scope / fingerprint / target-profile) is untrusted: a key can
+    be present-but-``null`` or hold a scalar, so ``d.get(k, {})`` is not enough —
+    it returns the ``None``/scalar and the next ``.get`` throws. Guarding here
+    keeps the tool degrading gracefully instead of aborting (#1745).
+    """
+    return value if isinstance(value, dict) else {}
+
+
+def _int(value: object, default: int = 0) -> int:
+    """Best-effort int from untrusted JSON; ``default`` on null / non-numeric."""
+    try:
+        return int(float(value))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
 
 
 def count_nsloc(files: list[Path]) -> int:
@@ -93,21 +142,22 @@ def _tier_for(multiplier: float) -> str:
     for threshold, tier in _TIER_BY_MULTIPLIER:
         if multiplier >= threshold:
             return tier
-    return "standard"
+    return "trivial"  # below the ×1.0 baseline → reducing factors only
 
 
 def _in_scope_files(repo: Path, scope: dict) -> list[Path]:
-    """Resolve the in-scope Solidity/Rust files, or fall back to source dirs."""
-    framework = scope.get("target", {}).get("framework", "")
+    """Resolve the in-scope source files, or fall back to source dirs."""
+    framework = str(_dict(scope.get("target")).get("framework", "")).lower()
     in_scope = scope.get("inScope", [])
     if in_scope:
         return [repo / f for f in in_scope]
-    ext = "*.rs" if framework == "soroban" else "*.sol"
+    exts = _EXT_BY_FRAMEWORK.get(framework, _DEFAULT_SOURCE_EXTS)
     files: list[Path] = []
     for d in ("src", "contracts", "solidity", "protocol"):
         src = repo / d
         if src.is_dir():
-            files.extend(sorted(src.rglob(ext)))
+            for ext in exts:
+                files.extend(sorted(src.rglob(ext)))
     return files
 
 
@@ -134,8 +184,7 @@ def _codebase_factors(
     Fork-from-audited and well-documented+prior-audits apply to every segment,
     so they are collected once and multiplied into each segment's product.
     """
-    tp = target_profile or {}
-    sel = tp.get("selection", {}) if isinstance(tp, dict) else {}
+    sel = _dict(_dict(target_profile).get("selection"))
     factors: list[tuple[float, str]] = []
     if sel.get("forkedFromKnown"):
         factors.append((0.6, "forked-from-audited"))
@@ -153,8 +202,7 @@ def build_segments(
     ``[×0.5, ×4.0]``: e.g. inline assembly (×2.0) on an advanced-math library
     (×2.0) → ×4.0, not the old ``max()`` of ×2.0.
     """
-    tp = target_profile or {}
-    sel = tp.get("selection", {}) if isinstance(tp, dict) else {}
+    sel = _dict(_dict(target_profile).get("selection"))
     zk_math = bool(sel.get("zkOrMathHeavy"))
     global_factors = _codebase_factors(target_profile)
 
@@ -209,9 +257,11 @@ def build_segments(
 
 
 def _window_dates(scope: dict) -> tuple[date, date] | None:
-    eng = scope.get("engagement", {})
+    eng = _dict(scope.get("engagement"))
     start, end = eng.get("startDate", ""), eng.get("endDate", "")
-    if not start or not end:
+    # Untrusted dates may be null, numeric, or otherwise non-string — degrade to
+    # "no window" rather than letting ``start[:10]`` raise TypeError (#1745).
+    if not isinstance(start, str) or not isinstance(end, str) or not start or not end:
         return None
     try:
         d0 = date.fromisoformat(start[:10])
@@ -309,7 +359,10 @@ def run_effort_estimate(
         Number of auditors the calendar estimate is divided across.
     overhead:
         Non-review overhead fraction (docs §5.4, ≈0.35; raise toward 0.5 for
-        public-competition reporting / heavy PoC expectations).
+        public-competition reporting / heavy PoC expectations). Currently only
+        settable via this Python API — the CLI (`audit-core effort-estimate`)
+        and MCP (`effort_estimate`) wrappers use the default; add an
+        ``--overhead`` arg / ``overhead`` tool param there to expose it (#1745).
     target_profile:
         Parsed target-profile.json — its ``selection`` signals
         (``forkedFromKnown``, ``previousAuditsAvailable``, ``zkOrMathHeavy``)
@@ -325,7 +378,7 @@ def run_effort_estimate(
 
     fp_nsloc = 0
     if fingerprint:
-        fp_nsloc = int(fingerprint.get("scope", {}).get("nsloc", 0) or 0)
+        fp_nsloc = _int(_dict(_dict(fingerprint).get("scope")).get("nsloc", 0))
     if fp_nsloc > 0:
         est.nslocTotal = fp_nsloc
         est.nslocSource = "fingerprint"
@@ -341,11 +394,27 @@ def run_effort_estimate(
         est.nslocSource = "pre-scan"
 
     est.reviewDaysTotal = round(sum(s.auditorDays for s in est.segments), 2)
-    # If fingerprint nSLOC differs from the segment sum, scale review days so the
-    # total tracks the authoritative count while preserving the complexity mix.
-    if est.nslocSource == "fingerprint" and prescan_nsloc and fp_nsloc:
-        est.reviewDaysTotal = round(
-            est.reviewDaysTotal * fp_nsloc / prescan_nsloc, 2)
+    if est.nslocSource == "fingerprint" and fp_nsloc:
+        if prescan_nsloc:
+            # Fingerprint nSLOC differs from the segment sum: scale review days
+            # so the total tracks the authoritative count while preserving the
+            # complexity mix.
+            est.reviewDaysTotal = round(
+                est.reviewDaysTotal * fp_nsloc / prescan_nsloc, 2)
+        else:
+            # Pre-scan resolved zero in-scope files (a non-Solidity target the
+            # fallback glob can't see, or inScope paths that don't resolve at
+            # ``repo / f``) yet Phase 1 counted real code. Derive a flat ×1.0
+            # estimate off the authoritative count instead of leaving review
+            # days at 0 — otherwise the coverage gate green-lights the
+            # engagement with a self-contradictory false PASS (#1745).
+            est.reviewDaysTotal = round(fp_nsloc / BASELINE_NSLOC_PER_DAY, 2)
+            est.levers.append(
+                f"degraded estimate: pre-scan resolved no in-scope files — "
+                f"review-days derived flat from the Phase 1 nSLOC ({fp_nsloc}) "
+                f"at ×1.0 complexity; resolve the scope paths for a per-segment "
+                f"model"
+            )
 
     est.windowDays = _window_days(scope)
     est.windowBusinessDays = _business_days(scope)
