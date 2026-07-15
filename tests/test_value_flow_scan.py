@@ -2789,3 +2789,48 @@ def test_scan_rs_value_flow_counts_panics(tmp_path):
     )
     result = _scan_rs_value_flow(rs, "lib.rs")
     assert result.panic_count >= 3
+
+
+# ── regression (phase-1 review): the Interface(addr).method() cast idiom ──────
+
+def test_return_value_cast_idiom_transfer_flagged() -> None:
+    # IERC20(token).transfer(...) is the dominant token-egress form; the bare-
+    # identifier receiver regex missed it entirely.
+    src = (
+        "contract C {\n"
+        "  function f(address t, address to, uint256 a) external {\n"
+        "    IERC20(t).transfer(to, a);\n"
+        "  }\n"
+        "}\n"
+    )
+    res = _scan_return_value_assumptions(src, "src/C.sol")
+    assert any(r.returnHandling == "discarded" and "transfer" in r.note
+               for r in res)
+
+
+def test_return_value_payable_transfer_not_flagged() -> None:
+    # payable(x).transfer(amt) is a native-ETH send that reverts on failure —
+    # not an ERC-20 bool-return that could be dropped.
+    src = (
+        "contract C {\n"
+        "  function f(address payable to, uint256 a) external {\n"
+        "    to.transfer(a);\n"
+        "    payable(to).transfer(a);\n"
+        "  }\n"
+        "}\n"
+    )
+    res = _scan_return_value_assumptions(src, "src/C.sol")
+    assert all("payable" not in r.externalCall or r.returnHandling != "discarded"
+               for r in res)
+
+
+def test_approval_exposure_cast_idiom_infinite_flagged() -> None:
+    src = (
+        "contract C {\n"
+        "  function f(address u, address router) external {\n"
+        "    IERC20(u).forceApprove(router, type(uint256).max);\n"
+        "  }\n"
+        "}\n"
+    )
+    entries = _scan_approval_exposure(src, "src/C.sol")
+    assert len(entries) >= 1

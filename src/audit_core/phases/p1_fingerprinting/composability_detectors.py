@@ -217,16 +217,26 @@ def run_read_only_reentrancy_scan(
     if in_scope or out_scope:
         filtered: list[ReadOnlyReentrancyEntry] = []
         for entry in findings:
-            # viewFunction is "Contract.func"; entries carry a contract name,
-            # not a file path, so match the contract against the scope paths.
             func = entry.viewFunction
             contract = func.split(".")[0] if "." in func else func
-            # Inclusion filter (mirrors the sibling detectors): with a narrowed
-            # inScope, drop findings whose contract isn't named by any inScope
-            # path, so non-inScope files no longer leak into the artifact. (#944)
-            if in_scope and not any(contract in s for s in in_scope):
+            src = entry.sourceFile
+
+            def _covers(s: str) -> bool:
+                # Prefer a file-path prefix match on the source file — the same
+                # test the sibling detectors use — so a directory-style scope
+                # ("src/") or a same-file base contract is handled correctly. A
+                # bare contract-name scope entry ("Vault") still matches by name.
+                if src and src.startswith(s):
+                    return True
+                return contract == s or contract in s
+
+            # Inclusion filter: with a narrowed inScope, drop findings not
+            # covered by any inScope entry. Previously matched the contract NAME
+            # as a substring of the scope path, so an ordinary directory scope
+            # ("src/") silently zeroed the whole detector. (#944)
+            if in_scope and not any(_covers(s) for s in in_scope):
                 continue
-            if out_scope and any(contract in s for s in out_scope):
+            if out_scope and any(_covers(s) for s in out_scope):
                 continue
             filtered.append(entry)
         findings = filtered

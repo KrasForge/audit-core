@@ -1819,6 +1819,10 @@ def _scan_read_only_reentrancy(
             text = sol_file.read_text(errors="replace")
         except OSError:
             continue
+        try:
+            source_file = str(sol_file.relative_to(repo))
+        except ValueError:
+            source_file = sol_file.name
 
         text = _strip_comments(text)
 
@@ -1911,6 +1915,7 @@ def _scan_read_only_reentrancy(
                         ),
                         risk=risk,
                         note=note,
+                        sourceFile=source_file,
                     ))
 
     return results

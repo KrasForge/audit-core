@@ -645,3 +645,45 @@ class TestOutputDirIgnored:
             unsafe_repo, {}, output_dir=unsafe_repo / "does-not-exist",
         )
         assert without == with_dir
+
+
+# ── regression (phase-1 review): scope filter must not zero the detector ──────
+
+_ROR_SOL = """
+contract Pool {
+    uint256 private _reserve;
+    function virtualPrice() external view returns (uint256) { return _reserve; }
+    function withdraw(uint256 a) external {
+        (bool ok,) = msg.sender.call{value: a}("");
+        require(ok);
+        _reserve -= a;
+    }
+}
+"""
+
+
+def _ror_repo(tmp_path: Path) -> Path:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "Pool.sol").write_text(_ROR_SOL)
+    return tmp_path
+
+
+def test_read_only_reentrancy_directory_scope_keeps_findings(
+    tmp_path: Path,
+) -> None:
+    # A directory-style inScope ("src/") previously matched the CONTRACT NAME as
+    # a substring of the path — "Pool" not in "src/" — silently dropping every
+    # surface. Path-prefix matching fixes it. (#944)
+    repo = _ror_repo(tmp_path)
+    no_scope = run_read_only_reentrancy_scan(repo, {})["summary"]["total"]
+    dir_scope = run_read_only_reentrancy_scan(
+        repo, {"inScope": ["src/"]})["summary"]["total"]
+    assert no_scope > 0
+    assert dir_scope == no_scope
+
+
+def test_read_only_reentrancy_entries_carry_source_file(tmp_path: Path) -> None:
+    repo = _ror_repo(tmp_path)
+    findings = run_read_only_reentrancy_scan(repo, {})["readOnlyReentrancy"]
+    assert findings
+    assert findings[0]["sourceFile"] == "src/Pool.sol"

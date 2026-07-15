@@ -84,6 +84,13 @@ _ROUNDUP_IDIOMS = (
     r"\bceilDiv\b"
     r"|\bmulDivUp\b"
     r"|\bdivUp\b"
+    # solmate/solady WAD helpers and solady's fullMulDivUp round up too — the
+    # `\bmulDivUp\b` alternative misses them (no word boundary before "Mul" in
+    # "fullMulDivUp"; "mulWadUp"/"divWadUp" contain neither token), so a vault
+    # rounding shares/assets UP via these was reported compliant. (#915)
+    r"|\bmulWadUp\b"
+    r"|\bdivWadUp\b"
+    r"|\bfullMulDivUp\b"
     r"|Rounding\.(?:Ceil|Up)\b"
     r"|mulDiv[^;{}]*Rounding\.(?:Ceil|Up)"
     # manual ceil: (a * b + denom - 1) / denom, where denom is a var or call().

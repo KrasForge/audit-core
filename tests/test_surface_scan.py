@@ -465,3 +465,17 @@ def test_dependency_test_files_not_counted_as_project_tests(tmp_path: Path) -> N
     assert len(src) == 1
     assert len(test) == 0  # neither the lib test nor the node_modules mock
     assert len(dep) == 2
+
+
+def test_classify_testnet_contract_kept_as_source(tmp_path: Path) -> None:
+    # startswith("Test") swept up production contracts (TestnetBridge.sol etc.);
+    # classification is suffix-based now (.t.sol / *Test.sol / *Tests.sol). (#916)
+    (tmp_path / "src").mkdir()
+    for n in ("TestnetBridge.sol", "TestableVault.sol", "Vault.sol",
+              "VaultTest.sol", "Vault.t.sol"):
+        (tmp_path / "src" / n).write_text("contract X {}")
+    src, test, _dep = _classify_sol_files(tmp_path, tmp_path / "src")
+    src_names = {p.name for p in src}
+    test_names = {p.name for p in test}
+    assert {"TestnetBridge.sol", "TestableVault.sol", "Vault.sol"} <= src_names
+    assert {"VaultTest.sol", "Vault.t.sol"} <= test_names

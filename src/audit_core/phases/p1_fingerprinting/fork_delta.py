@@ -662,7 +662,15 @@ def gather_sources(repo: Path) -> list[tuple[str, str]]:
         if not base.is_dir():
             continue
         for p in sorted(base.rglob("*.sol")):
-            if _SKIP_DIRS & set(p.parts):
+            # Only consider path components INSIDE the repo — testing the full
+            # absolute ``p.parts`` let a parent dir named lib/out/test/mocks (e.g.
+            # a checkout under /audits/test/…) match _SKIP_DIRS and silently drop
+            # every in-scope source, yielding an empty fork-delta.
+            try:
+                rel_parts = set(p.relative_to(repo).parts)
+            except ValueError:
+                rel_parts = set(p.parts)
+            if _SKIP_DIRS & rel_parts:
                 continue
             try:
                 out.append((str(p.relative_to(repo)), p.read_text(errors="replace")))

@@ -796,3 +796,23 @@ def test_extract_enum_variants_ignores_tuple_payload_commas():
     text = "enum K { A(u32, u64, u128), B }"
     start = text.index("{") + 1
     assert _extract_enum_variants(text, start) == ["A", "B"]
+
+
+def test_erc7201_packed_members_not_a_collision() -> None:
+    # Two members packed into one namespaced slot (same slot, different offset)
+    # is legal packing, not a collision — the check must compare offset. (#915)
+    base = "0x" + "f0" * 32
+    packed = [
+        {"slot": base, "offset": 0, "label": "a", "contract": "C"},
+        {"slot": base, "offset": 16, "label": "b", "contract": "C"},
+    ]
+    assert detect_erc7201_collisions(packed) == []
+
+
+def test_erc7201_true_overlap_still_flagged() -> None:
+    base = "0x" + "f0" * 32
+    overlap = [
+        {"slot": base, "offset": 0, "label": "x", "contract": "C"},
+        {"slot": base, "offset": 0, "label": "y", "contract": "D"},
+    ]
+    assert len(detect_erc7201_collisions(overlap)) == 1

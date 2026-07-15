@@ -641,26 +641,40 @@ def detect_erc7201_collisions(
     except (AttributeError, TypeError):
         entries = []
 
+    def _off_int(e: dict) -> int:
+        try:
+            return int(e.get("offset", 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+
     collisions: list[str] = []
-    ns_by_slot: dict[int, dict] = {}
+    ns_by_slot: dict[int, list[dict]] = {}
     seq_slots: dict[int, dict] = {}
     for e in entries:
         si = _slot_int(e.get("slot", ""))
         if si is None:
             continue
         if si >= _NAMESPACE_SLOT_THRESHOLD:
-            prev = ns_by_slot.get(si)
-            if prev is not None and (
-                (prev.get("label"), prev.get("contract"))
-                != (e.get("label"), e.get("contract"))
-            ):
-                collisions.append(
-                    f"namespaced slot 0x{si:064x}: "
-                    f"{prev.get('contract', '')}.{prev.get('label', '')} overlaps "
-                    f"{e.get('contract', '')}.{e.get('label', '')}"
-                )
-            else:
-                ns_by_slot[si] = e
+            # A real overlap requires the same slot AND the same byte offset from
+            # a different owner. Two members packed into one slot (same slot,
+            # different offset) are legal — comparing only (label, contract)
+            # flagged ordinary struct packing as a spurious critical collision
+            # and forced report.safe=False. Bucket per slot so a genuine overlap
+            # against ANY prior member is still caught, not just the first. (#915)
+            eoff = _off_int(e)
+            bucket = ns_by_slot.setdefault(si, [])
+            for prev in bucket:
+                if _off_int(prev) == eoff and (
+                    (prev.get("label"), prev.get("contract"))
+                    != (e.get("label"), e.get("contract"))
+                ):
+                    collisions.append(
+                        f"namespaced slot 0x{si:064x}: "
+                        f"{prev.get('contract', '')}.{prev.get('label', '')} "
+                        f"overlaps {e.get('contract', '')}.{e.get('label', '')}"
+                    )
+                    break
+            bucket.append(e)
         else:
             seq_slots.setdefault(si, e)
 
