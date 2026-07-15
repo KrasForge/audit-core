@@ -10,6 +10,7 @@ from audit_core.phases.p1_fingerprinting.test_scan import (
     _REVERT_TEST,
     _TEST_FUNC,
     _determine_untested,
+    _find_rs_test_files,
     _find_test_files,
     _parse_forge_coverage,
     _scan_test_file,
@@ -281,7 +282,7 @@ def test_parse_forge_coverage_basic():
         "|---------------------------|-----------------|------------------"
         "|---------------|----------------|\n"
         "| src/Vault.sol             | 80.00% (4/5)    | 75.00% (3/4)    "
-        "| 40.00% (1/2)  | 100.00% (2/2) |\n"
+        "| 40.00% (2/5)  | 100.00% (2/2) |\n"
     )
     cov, zero_cov, low_branch = _parse_forge_coverage(output)
     assert cov.linePercent == 80.0
@@ -310,7 +311,8 @@ def test_parse_forge_coverage_multiple():
         "| 0.00% (0/1)   | 0.00% (0/2)   |\n"
     )
     cov, zero_cov, low_branch = _parse_forge_coverage(output)
-    assert cov.linePercent == 40.0
+    # Count-weighted: lines = (4+0)/(5+3) = 50%, not the 40% unweighted mean.
+    assert cov.linePercent == 50.0
     assert "src/Strategy.sol" in zero_cov
 
 
@@ -320,6 +322,35 @@ def test_parse_forge_coverage_empty():
     assert cov.branchPercent == 0.0
     assert zero_cov == []
     assert low_branch == []
+
+
+def test_parse_forge_coverage_weighted_by_counts():
+    """A tiny 0%-covered file must not drag a large well-covered file to the
+    unweighted mean — aggregation is count-weighted, matching forge's Total."""
+    output = (
+        # 1000 lines at 90% covered
+        "| src/Big.sol   | 90.00% (900/1000) | 90.00% (900/1000) "
+        "| 90.00% (900/1000) | 90.00% (9/10) |\n"
+        # 2 lines at 0%
+        "| src/Tiny.sol  | 0.00% (0/2)       | 0.00% (0/2)       "
+        "| 0.00% (0/2)       | 0.00% (0/1)   |\n"
+    )
+    cov, zero_cov, _ = _parse_forge_coverage(output)
+    # Weighted: (900+0)/(1000+2) ≈ 89.82%, NOT the 45% unweighted mean.
+    assert cov.linePercent == round(900 / 1002 * 100, 2)
+    assert cov.linePercent > 89.0
+    assert "src/Tiny.sol" in zero_cov
+
+
+def test_parse_forge_coverage_no_counts_falls_back_to_mean():
+    """Rows without parseable ``hit/total`` counts fall back to the per-file
+    unweighted mean."""
+    output = (
+        "| src/A.sol | 90.00% (n/a) | 90.00% (n/a) | 90.00% (n/a) | 90.00% (n/a) |\n"
+        "| src/B.sol | 10.00% (n/a) | 10.00% (n/a) | 10.00% (n/a) | 10.00% (n/a) |\n"
+    )
+    cov, _, _ = _parse_forge_coverage(output)
+    assert cov.linePercent == 50.0  # unweighted mean of 90 and 10
 
 
 # ── untested path detection ───────────────────────────────────────────────
@@ -374,6 +405,42 @@ def test_determine_untested_no_coverage_no_scope():
     ]
     untested = _determine_untested([], [], scans)
     assert untested == []
+
+
+def test_determine_untested_no_substring_false_positive():
+    """A contract whose stem is only a *substring* of another test file's name
+    must still be reported untested (word-token match, not substring)."""
+    scans = [
+        _TestFileScan(
+            path="test/OtherVaultThing.t.sol", test_names=["testOther"]
+        ),
+    ]
+    untested = _determine_untested(["src/Vault.sol"], [], scans)
+    assert "src/Vault.sol" in untested
+
+
+def test_determine_untested_multiword_contract_matches_file():
+    """A multi-token contract name is still matched by its test file
+    (``ERC4626VaultTest`` names ``ERC4626Vault``)."""
+    scans = [
+        _TestFileScan(
+            path="test/ERC4626VaultTest.sol", test_names=["testDeposit"]
+        ),
+    ]
+    untested = _determine_untested(
+        ["src/ERC4626Vault.sol", "src/Oracle.sol"], [], scans
+    )
+    assert "src/ERC4626Vault.sol" not in untested
+    assert "src/Oracle.sol" in untested
+
+
+def test_determine_untested_normalizes_zero_coverage_to_scope():
+    """Zero-coverage identifiers are mapped onto scope-contract paths by
+    basename so the result lines up with ``scope.contracts``."""
+    untested = _determine_untested(
+        ["src/Vault.sol"], ["out/Vault.sol"], []
+    )
+    assert untested == ["src/Vault.sol"]
 
 
 # ── full orchestration tests ────────────────────────────────────────────────
@@ -546,3 +613,64 @@ def test_run_test_scan_multiple_dirs(tmp_path):
 
     ts = run_test_scan(tmp_path, {}, {}, {}, skip_tools=True)
     assert ts.testCount == 2
+
+
+def test_run_test_scan_scope_null(tmp_path):
+    """An explicit ``"scope": null`` in fingerprint.json must not crash."""
+    test_dir = tmp_path / "test"
+    test_dir.mkdir()
+    (test_dir / "VaultTest.sol").write_text(
+        "contract VaultTest { function testDeposit() public {} }"
+    )
+
+    ts = run_test_scan(tmp_path, {}, {"scope": None}, {}, skip_tools=True)
+    assert ts.testCount == 1
+    assert ts.untestedPaths == []
+
+
+# ── Rust / Soroban test discovery ──────────────────────────────────────────
+
+
+def test_find_rs_test_files_prunes_vendored(tmp_path):
+    """Vendored / build directories are pruned; a real inline-test source is
+    still found."""
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "lib.rs").write_text(
+        "#[cfg(test)]\nmod tests { #[test] fn t() { assert!(true); } }\n"
+    )
+    for d in ("target", "node_modules", ".cargo", "vendor"):
+        vd = tmp_path / d
+        vd.mkdir()
+        (vd / "dep.rs").write_text(
+            "#[cfg(test)]\nmod tests { #[test] fn t() {} }\n"
+        )
+
+    files = _find_rs_test_files(tmp_path)
+    rels = {f.relative_to(tmp_path).as_posix() for f in files}
+    assert "src/lib.rs" in rels
+    assert not any(
+        r.startswith(("target/", "node_modules/", ".cargo/", "vendor/"))
+        for r in rels
+    )
+
+
+def test_find_rs_test_files_dedup(tmp_path):
+    """A test-dir file matched again by the source scan is not duplicated."""
+    tdir = tmp_path / "tests"
+    tdir.mkdir()
+    (tdir / "it.rs").write_text("#[test]\nfn it() {}\n")
+
+    files = _find_rs_test_files(tmp_path)
+    assert len(files) == len(set(files))
+    assert any(f.name == "it.rs" for f in files)
+
+
+def test_normalize_zero_coverage_no_basename_misattribution():
+    """Regression (#1808 re-review): two scope contracts sharing a basename in
+    different dirs must not be conflated by basename mapping."""
+    from audit_core.phases.p1_fingerprinting.test_scan import (
+        _normalize_zero_coverage,
+    )
+    scope = ["src/v1/Vault.sol", "src/v2/Vault.sol"]
+    assert _normalize_zero_coverage(["src/v2/Vault.sol"], scope) == ["src/v2/Vault.sol"]

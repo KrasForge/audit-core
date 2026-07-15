@@ -96,6 +96,61 @@ def _contract_names_from_files(source_root: Path, repo: Path) -> list[str]:
     return names
 
 
+# ``inScope`` holds source-file *paths*; the storage tools want contract
+# *names*. Parse each declared contract/library/interface out of a .sol file
+# (anchored, linear-time — no ReDoS), falling back to the filename stem.
+_SOL_DECL_RE = re.compile(
+    r"^\s*(?:abstract\s+)?(?:contract|library|interface)\s+([A-Za-z_$][\w$]*)",
+    re.MULTILINE,
+)
+
+
+def _sol_path_to_names(entry: str, repo: Path) -> list[str]:
+    """Resolve a scope entry that is a .sol path to the contract name(s) it
+    declares, falling back to the filename stem. Reads are contained under
+    *repo* so a traversal path in scope.json can't escape the target tree.
+    """
+    stem = Path(entry).stem
+    fallback = [stem] if stem else []
+    try:
+        candidate = (repo / entry).resolve()
+        candidate.relative_to(repo.resolve())  # contain under repo
+    except (ValueError, OSError):
+        return fallback
+    if not candidate.is_file():
+        return fallback
+    try:
+        text = candidate.read_text(errors="replace")
+    except OSError:
+        return fallback
+    return _SOL_DECL_RE.findall(text) or fallback
+
+
+def _scope_contract_names(scope: dict, repo: Path) -> list[str]:
+    """Map scope entries to contract names for the storage tools.
+
+    ``_scope_contracts`` returns the raw ``inScope`` list, which is source-file
+    paths (``contracts/Vault.sol``); ``sol2uml storage -c <name>`` /
+    ``hardhat storage-layout --contract <name>`` expect contract *names*.
+    Resolve each ``.sol`` path to the contract name(s) it declares (filename
+    stem as fallback) and pass bare names through unchanged, de-duplicated in
+    first-seen order.
+    """
+    names: list[str] = []
+    seen: set[str] = set()
+    for raw_entry in _scope_contracts(scope):
+        entry = str(raw_entry)
+        if entry.endswith(".sol") or "/" in entry or "\\" in entry:
+            resolved = _sol_path_to_names(entry, repo)
+        else:
+            resolved = [entry] if entry else []
+        for name in resolved:
+            if name and name not in seen:
+                seen.add(name)
+                names.append(name)
+    return names
+
+
 # ── tool runners ────────────────────────────────────────────────────────────
 
 def run_sol2uml_storage(
@@ -285,7 +340,9 @@ def _extract_enum_variants(text: str, start: int) -> list[str]:
     """Extract enum variant names starting just after the opening '{' at `start`.
 
     Uses brace counting so nested braces inside tuple variants don't cause
-    premature truncation (fixing the [^}]* bug in the original regex).
+    premature truncation (fixing the [^}]* bug in the original regex), and
+    splits each line on commas so a single-line enum
+    (``enum FooKey { A, B, C }``) yields every variant rather than one blob.
     """
     depth = 1
     i = start
@@ -300,13 +357,30 @@ def _extract_enum_variants(text: str, start: int) -> list[str]:
                 break
         body_chars.append(ch)
         i += 1
-    body = "".join(body_chars)
+    body = "\n".join(line.split("//")[0] for line in "".join(body_chars).splitlines())
+    # Split on *top-level* commas only, so a comma inside a tuple/struct payload
+    # (``A(u32, u64, u128)`` / ``B { a: T, b: U }``) is not mistaken for a variant
+    # separator — otherwise the interior fields leak as spurious variants.
+    segments: list[str] = []
+    buf: list[str] = []
+    nest = 0
+    for ch in body:
+        if ch in "([{":
+            nest += 1
+        elif ch in ")]}":
+            nest = max(0, nest - 1)
+        if ch == "," and nest == 0:
+            segments.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    segments.append("".join(buf))
     variants: list[str] = []
-    for line in body.splitlines():
-        line = line.split("//")[0].strip().rstrip(",")
-        if not line or line.startswith("#"):
+    for segment in segments:
+        segment = segment.strip()
+        if not segment or segment.startswith("#"):
             continue
-        name = line.split("(")[0].split("{")[0].strip()
+        name = segment.split("(")[0].split("{")[0].strip()
         if name and name.isidentifier():
             variants.append(name)
     return variants
@@ -449,38 +523,41 @@ def _run_soroban_storage_viz(
 # ── Storage layout diff ─────────────────────────────────────────────────
 
 
-def _parse_storage_json(raw: dict) -> list[dict]:
+def _parse_storage_json(raw: dict | list) -> list[dict]:
     """Normalise storage layout JSON from forge/solc/hardhat into a list of
     ``{slot, label, type, offset, contract}`` dicts.
 
     Accepts the ``storageLayout.storage`` array from ``forge inspect`` or
-    ``solc --storage-layout`` output directly.
+    ``solc --storage-layout`` output directly, or a bare storage array (some
+    tools emit just the list). Degrades to an empty list on other shapes.
     """
     entries: list[dict] = []
 
-    # forge inspect / solc output: {"storage": [...], "types": {...}}
-    storage = raw.get("storage") or raw.get("storageLayout", {}).get("storage")
-    if isinstance(storage, list):
-        for item in storage:
-            entries.append({
-                "slot": str(item.get("slot", "")),
-                "label": item.get("label", ""),
-                "type": item.get("type", ""),
-                "offset": int(item.get("offset", 0)),
-                "contract": item.get("contract", item.get("astId", "")),
-            })
+    # Some tools emit just the storage array — normalise to the dict shape
+    # *before* any ``.get`` so a bare list can't raise ``AttributeError``.
+    if isinstance(raw, list):
+        raw = {"storage": raw}
+    elif not isinstance(raw, dict):
         return entries
 
-    # If the whole dict is a list already (some tools emit just the array)
-    if isinstance(raw, list):
-        for item in raw:
-            entries.append({
-                "slot": str(item.get("slot", "")),
-                "label": item.get("label", ""),
-                "type": item.get("type", ""),
-                "offset": int(item.get("offset", 0)),
-                "contract": item.get("contract", ""),
-            })
+    # forge inspect / solc output: {"storage": [...], "types": {...}}
+    storage = raw.get("storage")
+    if not isinstance(storage, list):
+        layout = raw.get("storageLayout")
+        storage = layout.get("storage") if isinstance(layout, dict) else None
+    if not isinstance(storage, list):
+        return entries
+
+    for item in storage:
+        if not isinstance(item, dict):
+            continue
+        entries.append({
+            "slot": str(item.get("slot", "")),
+            "label": item.get("label", ""),
+            "type": item.get("type", ""),
+            "offset": int(item.get("offset", 0) or 0),
+            "contract": item.get("contract", item.get("astId", "")),
+        })
     return entries
 
 
@@ -670,6 +747,13 @@ def diff_storage_layouts(
         contracts_seen.add(b.get("contract", ""))
         contracts_seen.add(h.get("contract", ""))
 
+        # A ``__gap`` legitimately changes slot and array length on the canonical
+        # "append a variable + shrink the gap" upgrade; that shift is not a slot
+        # collision. Let the gap size-adequacy check below be the sole gap
+        # adjudicator instead of tripping the type-changed/shifted critical path.
+        if "__gap" in b["label"]:
+            continue
+
         if b["type"] != h["type"]:
             change, risk = "type-changed", "critical"
         elif b["slot"] != h["slot"] or b["offset"] != h["offset"]:
@@ -755,38 +839,74 @@ def diff_storage_layouts(
 
     # ── Gap size-adequacy ──
     # Appending variables to an upgradeable contract must be absorbed by shrinking
-    # its ``__gap`` so the contract's total reserved slot count is preserved. A
-    # gap that does not shrink by at least the number of added slots grows the
-    # layout and shifts every downstream (inherited/proxied) slot — the hazard
-    # the removal-only check missed.
+    # its ``__gap`` so the contract's total reserved slot count (footprint) is
+    # preserved. Any net footprint change — the gap shrinking by fewer *or* more
+    # slots than were actually inserted — shifts every downstream
+    # (inherited/proxied) slot, the hazard the removal-only check missed.
+    #
+    # When the gap is present in both revisions we measure the inserted-slot
+    # count from the compiler-computed shift of the gap's start slot, which is
+    # inherently packing- and struct-size aware (two ``uint128`` share one slot;
+    # a multi-slot struct counts for all its slots); otherwise we fall back to
+    # counting appended non-gap diffs.
     gap_undersized: list[str] = []
     base_gap: dict[str, int] = {}
     head_gap: dict[str, int] = {}
+    base_gap_start: dict[str, int] = {}
+    head_gap_start: dict[str, int] = {}
     for s in base_slots:
         cap = _gap_capacity(s)
         if cap:
             key = s.get("contract", "")
             base_gap[key] = base_gap.get(key, 0) + cap
+            si = _slot_int(s.get("slot", ""))
+            if si is not None:
+                base_gap_start[key] = min(si, base_gap_start.get(key, si))
     for s in head_slots:
         cap = _gap_capacity(s)
         if cap:
             key = s.get("contract", "")
             head_gap[key] = head_gap.get(key, 0) + cap
+            si = _slot_int(s.get("slot", ""))
+            if si is not None:
+                head_gap_start[key] = min(si, head_gap_start.get(key, si))
     added_by_contract: dict[str, int] = {}
     for d in diffs:
         if d.change == "added" and "__gap" not in d.newLabel:
             added_by_contract[d.contract] = added_by_contract.get(d.contract, 0) + 1
-    for contract, added in sorted(added_by_contract.items()):
-        # Only judge adequacy for contracts that actually reserve a gap.
-        if contract not in base_gap and contract not in head_gap:
-            continue
+    # Judge adequacy only for contracts that actually reserve a gap.
+    for contract in sorted(set(base_gap) | set(head_gap)):
         shrink = base_gap.get(contract, 0) - head_gap.get(contract, 0)
-        if shrink < added:
-            gap_undersized.append(
-                f"{contract or '(contract)'}: {added} slot(s) added but __gap "
-                f"reduced by only {shrink} (need {added}) — layout grows and "
-                f"downstream slots shift"
-            )
+        bstart = base_gap_start.get(contract)
+        hstart = head_gap_start.get(contract)
+        if bstart is not None and hstart is not None:
+            # Gap persists across the upgrade: size-aware footprint check.
+            added = hstart - bstart
+            if added < 0 or added == shrink:
+                # Net removal before the gap (already flagged as high-risk
+                # removed diffs) or a footprint-preserving append+shrink.
+                continue
+            if shrink < added:
+                gap_undersized.append(
+                    f"{contract or '(contract)'}: {added} slot(s) added but __gap "
+                    f"reduced by only {shrink} (need {added}) — layout grows and "
+                    f"downstream slots shift"
+                )
+            else:
+                gap_undersized.append(
+                    f"{contract or '(contract)'}: __gap reduced by {shrink} but "
+                    f"only {added} slot(s) added (need {added}) — layout shrinks "
+                    f"and downstream slots shift"
+                )
+        else:
+            # Gap added/removed wholesale: fall back to the append-count check.
+            added = added_by_contract.get(contract, 0)
+            if shrink < added:
+                gap_undersized.append(
+                    f"{contract or '(contract)'}: {added} slot(s) added but __gap "
+                    f"reduced by only {shrink} (need {added}) — layout grows and "
+                    f"downstream slots shift"
+                )
 
     # ── ERC-7201 namespaced-storage collisions (evaluated on the head layout) ──
     namespace_collisions = detect_erc7201_collisions(head_layout)
@@ -859,7 +979,7 @@ def run_storage_layout_viz(
 
     source_root = _find_source_root(repo, environment)
     upgradeable = _is_upgradeable(fingerprint)
-    contract_names = _scope_contracts(scope)
+    contract_names = _scope_contract_names(scope, repo)
     framework = _detect_framework(scope, environment)
 
     _log(f"source root: {source_root}")

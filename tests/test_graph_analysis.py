@@ -1980,3 +1980,169 @@ class TestHookInventoryIntegration:
         result = asyncio.run(graph_analysis(str(repo), str(repo / "audit-output")))
         assert "hookInventory" in result
         assert len(result["hookInventory"]) > 0
+
+
+# ── Issue #1775 regression tests ──────────────────────────────────────────
+
+
+def test_extract_trait_hierarchy_cycle_no_hang():
+    # HIGH: a supertrait cycle reachable from a root (parse_mermaid_class_diagram
+    # does no cycle rejection) must not spin the "longer path wins" BFS forever.
+    from audit_core.models import MermaidClassDiagram
+    from audit_core.phases.p1_fingerprinting.graph_analysis import (
+        extract_trait_hierarchy,
+    )
+    # supertraitEdges are (child, parent): A→Root, A→B, B→A (the A↔B cycle).
+    diagram = MermaidClassDiagram(
+        traits=["Root", "A", "B"],
+        structs=[],
+        implEdges=[],
+        supertraitEdges=[("A", "Root"), ("A", "B"), ("B", "A")],
+    )
+    facts = extract_trait_hierarchy(diagram)  # must terminate
+    assert set(facts.depth) == {"Root", "A", "B"}
+    assert facts.depth["Root"] == 0
+    # every depth stays bounded by the node count (cycle guard)
+    assert all(d <= len(diagram.traits) for d in facts.depth.values())
+
+
+def test_cfg_directory_path_no_crash(tmp_path):
+    # MEDIUM: a CFG entry whose path exists but is a directory (or is
+    # permission-denied) must no-op that file, not crash the whole phase.
+    p1 = tmp_path / "p1_fingerprinting"
+    viz_dir = p1 / "visualizations"
+    viz_dir.mkdir(parents=True)
+    (viz_dir / "weird.dot").mkdir()  # read_text() → IsADirectoryError (OSError)
+    viz = {"cfgs": [{"tool": "x", "format": "dot", "path": "weird.dot"}]}
+    result = run_graph_analysis(viz, {}, {}, {}, {}, {}, output_dir=p1)
+    assert isinstance(result, GraphAnalysis)
+    assert result.cfgFacts == []
+
+
+def test_source_fallback_labels_external_calls(tmp_path):
+    # LOW: the dead ternary labeled every fallback call intra-contract; an
+    # undeclared callee must now be an External.* target so external-call /
+    # cross-contract detection fires, while a declared call stays intra-contract.
+    repo = tmp_path / "repo"
+    src = repo / "src"
+    src.mkdir(parents=True)
+    (src / "Vault.sol").write_text(
+        "pragma solidity ^0.8.0;\n"
+        "contract Vault {\n"
+        "    function deposit() external {\n"
+        "        _mint();\n"
+        "        token.transfer(msg.sender, 1);\n"
+        "        token.transfer(msg.sender, 1);\n"
+        "    }\n"
+        "    function _mint() internal {}\n"
+        "}\n"
+    )
+    p1 = tmp_path / "out" / "p1_fingerprinting"
+    p1.mkdir(parents=True)
+    scope = {"inScope": ["src/Vault.sol"]}
+    result = run_graph_analysis({}, scope, {}, {}, {}, {}, repo=repo, output_dir=p1)
+    ext_targets = {e.toFunction for e in result.callGraph.externalCalls}
+    # undeclared callee → External.transfer (surfaced as an external call)
+    assert "External.transfer" in ext_targets
+    # declared internal call stays intra-contract, not external
+    assert "Vault._mint" not in ext_targets
+
+
+def test_declaration_skip_word_boundary_keeps_state_writes():
+    # LOW: writes to state vars whose names merely START with a type keyword
+    # (intBalance, addressBook, uintTotal) must not be dropped as declarations.
+    body = (
+        "    function poke() external {\n"
+        "        intBalance = 5;\n"
+        "        addressBook = msg.sender;\n"
+        "        uintTotal += 1;\n"
+        "        token.transfer(msg.sender, 1);\n"
+        "    }\n"
+    )
+    state_vars = {"intBalance", "addressBook", "uintTotal"}
+    _, mutating = _parse_contract_functions(body, state_vars)
+    assert len(mutating) == 1
+    _name, before, _after, _ext = mutating[0]
+    assert set(before) == {"intBalance", "addressBook", "uintTotal"}
+
+
+def test_declaration_skip_still_skips_sized_types():
+    # LOW: genuine typed local declarations (incl. sized types) are still
+    # skipped — the \b fix keeps `uint256 x` / `bytes32 y` out of state writes.
+    from audit_core.phases.p1_fingerprinting.graph_analysis import _dirty_state_at
+    func_lines = [
+        "uint256 total = 3;",       # declaration → skipped
+        "intBalance = 4;",          # real write → kept
+        "token.safeTransfer(a, 1);",
+    ]
+    dirty = _dirty_state_at(func_lines, 2, {"total", "intBalance"})
+    assert dirty == ["intBalance"]
+
+
+def test_taint_chain_is_a_real_path():
+    # LOW: taintChain must be the actual sink→source path, not the interleaved
+    # BFS visitation order (which mixed in unrelated decoy branch variables).
+    from audit_core.models import DfgFact
+    from audit_core.phases.p1_fingerprinting.graph_analysis import (
+        _xref_dfg_value_flow,
+    )
+    facts = [
+        DfgFact(contract="V", function="f", variable="amount", dependsOn=["x", "y"]),
+        DfgFact(contract="V", function="f", variable="x", dependsOn=["msg.sender"]),
+        DfgFact(contract="V", function="f", variable="y", dependsOn=["z"]),
+        DfgFact(contract="V", function="f", variable="z", dependsOn=["blockhash"]),
+    ]
+    flows = _xref_dfg_value_flow(facts, {})
+    tv = [t for t in flows if t.taintSource == "msg.sender"]
+    assert len(tv) == 1
+    assert tv[0].taintChain == ["amount", "x", "msg.sender"]
+    # decoy branch (y, z) must not leak into this chain
+    assert "y" not in tv[0].taintChain
+    assert "z" not in tv[0].taintChain
+
+
+def test_label_matches_empty_label_no_match():
+    # LOW: an empty label/candidate previously matched everything via
+    # endswith("") — it must now short-circuit to no-match.
+    from audit_core.phases.p1_fingerprinting.graph_analysis import _label_matches
+    assert _label_matches("", {"Vault", "Pool"}) is False
+    assert _label_matches("Vault", {""}) is False
+    assert _label_matches("Vault", {"Vault"}) is True
+
+
+def test_extract_scope_contracts_strips_sol_suffix():
+    # LOW: slash-less entries kept their ".sol", never matching _contract_of.
+    from audit_core.phases.p1_fingerprinting.graph_analysis import (
+        _extract_scope_contracts,
+    )
+    contracts = _extract_scope_contracts(
+        {"inScope": ["Vault.sol", "src/Token.sol", "Bare"]}
+    )
+    assert contracts == {"Vault", "Token", "Bare"}
+
+
+def test_parse_dot_chained_edges():
+    # LOW: `A -> B -> C` must yield both hops (non-overlapping findall dropped
+    # every edge after the first).
+    assert set(parse_dot("A -> B -> C")) == {("A", "B"), ("B", "C")}
+    assert set(parse_dot('"A" -> "B" -> "C"')) == {("A", "B"), ("B", "C")}
+    edges = parse_dot("digraph { X -> Y -> Z }")
+    assert ("X", "Y") in edges
+    assert ("Y", "Z") in edges
+
+
+def test_strip_comments_preserves_string_literals():
+    # LOW note: `//` and `/* */` inside a string literal must NOT be stripped.
+    result = _strip_comments('string url = "http://example.com"; // real comment')
+    assert "http://example.com" in result
+    assert "real comment" not in result
+    assert "/* keep */" in _strip_comments('string s = "a /* keep */ b";')
+
+
+def test_parse_dot_no_phantom_edge_from_quoted_arrow():
+    """Regression (#1775 re-review): a `->` inside a quoted label must not yield a
+    phantom edge, while real chained edges still parse."""
+    from audit_core.phases.p1_fingerprinting.graph_analysis import parse_dot
+    assert parse_dot('"send -> recv"') == []
+    assert parse_dot('n1 [label="foo -> bar"]') == []
+    assert parse_dot("A -> B -> C") == [("A", "B"), ("B", "C")]

@@ -780,3 +780,278 @@ def test_run_control_plane_scan_evm_no_missing_auth(tmp_path):
         tmp_path, scope={}, fingerprint={}, environment={}, skip_tools=True,
     )
     assert result.missingAuthFunctions == []
+
+
+# ── #1778: whenNotPaused-only / project-specific-modifier setters ───────────
+
+
+def test_whennotpaused_only_setter_is_unprotected(tmp_path):
+    # #1778 HIGH: a setter guarded ONLY by whenNotPaused has NO access control —
+    # whenNotPaused is a pause-state gate, not authorization. It must surface as
+    # an unprotected setter, not be silently dropped.
+    sol = tmp_path / "Fee.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract Fee {
+    uint256 public fee;
+    function setFee(uint256 x) external whenNotPaused { fee = x; }
+}
+"""
+    )
+    result = _scan_file(sol, "Fee.sol")
+    assert "setFee" in result.unprotected_setters
+    actors = _build_actors([result], [])
+    # setFee must not be attributed to any privileged actor.
+    assert not any(any("setFee" in p for p in a.powers) for a in actors)
+    boundaries = _detect_trust_boundaries([result], actors)
+    assert any("unprotected setter" in b and "setFee" in b for b in boundaries)
+
+
+def test_whennotpaused_plus_real_modifier_not_flagged(tmp_path):
+    # #1778: whenNotPaused combined with a real access-control modifier (in either
+    # order) is protected — must NOT be a false positive.
+    sol = tmp_path / "Fee.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract Fee {
+    function setA(uint256 x) external whenNotPaused onlyOwner { a = x; }
+    function setB(uint256 x) external onlyOwner whenNotPaused { b = x; }
+}
+"""
+    )
+    result = _scan_file(sol, "Fee.sol")
+    assert "setA" not in result.unprotected_setters
+    assert "setB" not in result.unprotected_setters
+
+
+def test_project_specific_only_modifier_not_unprotected(tmp_path):
+    # #1778 MEDIUM: a setter guarded by a project-specific onlyX modifier that
+    # isn't in MODIFIER_ACTORS must not be falsely reported "unprotected".
+    sol = tmp_path / "V.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract V {
+    function setOracle(address o) external onlyController { oracle = o; }
+    function setGuard(address g) external onlyManager2 { guard = g; }
+}
+"""
+    )
+    result = _scan_file(sol, "V.sol")
+    assert "setOracle" not in result.unprotected_setters
+    assert "setGuard" not in result.unprotected_setters
+    boundaries = _detect_trust_boundaries([result], _build_actors([result], []))
+    assert not any("setOracle" in b or "setGuard" in b for b in boundaries)
+
+
+def test_only_named_parameter_does_not_suppress_unprotected(tmp_path):
+    # #1778: an onlyX token must be a *modifier* (after the parameter list), not a
+    # parameter merely named onlyX — otherwise a genuine bug is hidden.
+    sol = tmp_path / "V.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract V {
+    function setThing(address onlyOwner) external { thing = onlyOwner; }
+}
+"""
+    )
+    result = _scan_file(sol, "V.sol")
+    assert "setThing" in result.unprotected_setters
+
+
+# ── #1778: null / malformed scope actors ───────────────────────────────────
+
+
+def test_build_actors_null_and_malformed_scope_actor():
+    # #1778: a present-but-null name (and a non-dict entry) must not crash.
+    from audit_core.phases.p1_fingerprinting.control_plane_scan import (
+        _build_soroban_actors,
+    )
+
+    scope_actors = [
+        {"name": None, "trustLevel": "high"},
+        "bogus-not-a-dict",
+        {"name": "owner", "trustLevel": "high"},
+    ]
+    actors = _build_actors([], scope_actors)
+    names = [a.name for a in actors]
+    assert "owner" in names
+    assert None not in names
+    # the Soroban actor builder shares the same seeding code path.
+    s_actors = _build_soroban_actors([], scope_actors)
+    assert "owner" in [a.name for a in s_actors]
+
+
+# ── #1778: ROLE_DEF_PATTERN visibility / ordering ──────────────────────────
+
+
+def test_role_def_pattern_visibility_and_ordering():
+    assert (
+        ROLE_DEF_PATTERN.search(
+            'bytes32 private constant MINTER_ROLE = keccak256("M");'
+        ).group(1)
+        == "MINTER_ROLE"
+    )
+    assert (
+        ROLE_DEF_PATTERN.search("bytes32 internal constant BURNER_ROLE = 0x00;").group(1)
+        == "BURNER_ROLE"
+    )
+    # `constant` before visibility must also match.
+    assert (
+        ROLE_DEF_PATTERN.search(
+            'bytes32 constant public PAUSER_ROLE = keccak256("P");'
+        ).group(1)
+        == "PAUSER_ROLE"
+    )
+
+
+def test_private_constant_role_discovered_as_actor(tmp_path):
+    # #1778: a `private constant *_ROLE` was previously missed, under-attributing
+    # the actor and its powers.
+    sol = tmp_path / "Token.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract Token {
+    bytes32 private constant MINTER_ROLE = keccak256("MINTER_ROLE");
+}
+"""
+    )
+    result = _scan_file(sol, "Token.sol")
+    assert "MINTER_ROLE" in result.roles_defined
+    assert "minter" in [a.name for a in _build_actors([result], [])]
+
+
+# ── #1778: pause detection by prefix/substring ─────────────────────────────
+
+
+def test_pause_detection_prefixed_names(tmp_path):
+    # #1778: pauseAll / pauseVault / setPaused must all register pause presence.
+    for src in (
+        "function pauseAll() external {}",
+        "function pauseVault() external {}",
+        "function setPaused(bool p) external {}",
+    ):
+        sol = tmp_path / "P.sol"
+        sol.write_text(
+            "pragma solidity ^0.8.0;\ncontract P {\n" + src + "\n}\n"
+        )
+        result = _scan_file(sol, "P.sol")
+        assert any("pause" in fn for fn in result.emergency_functions), src
+        boundaries = _detect_trust_boundaries([result], _build_actors([result], []))
+        assert any("emergency" in b for b in boundaries), src
+
+
+# ── #1778: unused signals surfaced as boundaries; dead CREATE2 block ────────
+
+
+def test_unused_scan_signals_surface_as_boundaries(tmp_path):
+    # #1778: selfdestruct / transient-storage / reentrancy-guard / immutable
+    # signals were collected but never reported. selfdestruct detection must also
+    # survive removal of the dead CREATE2 pre-scan block.
+    sol = tmp_path / "V.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract V {
+    address public immutable factory;
+    function kill() external { selfdestruct(payable(msg.sender)); }
+    function guarded() external nonReentrant {}
+    function poke() external { assembly { tstore(0, 1) } }
+}
+"""
+    )
+    result = _scan_file(sol, "V.sol")
+    assert result.selfdestruct_present is True
+    assert result.transient_storage is True
+    assert result.reentrancy_guards
+    assert result.immutables
+    boundaries = _detect_trust_boundaries([result], _build_actors([result], []))
+    assert any("selfdestruct" in b for b in boundaries)
+    assert any("transient storage" in b for b in boundaries)
+    assert any("reentrancy guard" in b for b in boundaries)
+    assert any("immutable" in b for b in boundaries)
+
+
+# ── #1778: collectors prune excluded dirs / don't follow symlink cycles ─────
+
+
+def test_collect_source_files_prunes_and_survives_symlink_cycle(tmp_path):
+    from audit_core.phases.p1_fingerprinting.control_plane_scan import (
+        _collect_source_files,
+        _find_source_root,
+    )
+
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "A.sol").write_text("contract A {}")
+    for dep in ("lib", "node_modules"):
+        (tmp_path / dep).mkdir()
+        (tmp_path / dep / "Dep.sol").write_text("contract Dep {}")
+    (tmp_path / "test").mkdir()
+    (tmp_path / "test" / "T.sol").write_text("contract T {}")
+    # A symlink cycle must not make the walk hang / recurse unboundedly.
+    try:
+        (src / "self").symlink_to(src, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pass
+
+    files = _collect_source_files(tmp_path, _find_source_root(tmp_path))
+    names = {f.name for f in files}
+    assert "A.sol" in names
+    assert "Dep.sol" not in names   # lib / node_modules pruned
+    assert "T.sol" not in names     # test dir pruned
+
+
+def test_collect_rs_source_files_prunes_target(tmp_path):
+    from audit_core.phases.p1_fingerprinting.control_plane_scan import (
+        _collect_rs_source_files,
+    )
+
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "lib.rs").write_text("pub fn f() {}")
+    (tmp_path / "target").mkdir()
+    (tmp_path / "target" / "build.rs").write_text("fn main() {}")
+
+    names = {f.name for f in _collect_rs_source_files(tmp_path)}
+    assert "lib.rs" in names
+    assert "build.rs" not in names  # target pruned
+
+
+# ── #1778: Soroban routing by substring + shared source field ──────────────
+
+
+def test_soroban_routing_substring_and_source_fields(tmp_path):
+    # #1778: framework detection must match dependency_scan — substring test and
+    # scope.target.framework / fingerprint.framework sourcing (environment kept as
+    # a fallback). A "soroban-sdk" framework must not fall through to the EVM path.
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "lib.rs").write_text(
+        "pub fn admin_set(env: Env, admin: Address) { admin.require_auth(); }\n"
+    )
+
+    # substring on environment.framework
+    r1 = run_control_plane_scan(
+        tmp_path, scope={}, fingerprint={},
+        environment={"framework": "soroban-sdk"}, skip_tools=True,
+    )
+    assert "require_auth" in r1.authModel.lower()
+
+    # scope.target.framework (matches dependency_scan's primary source)
+    r2 = run_control_plane_scan(
+        tmp_path, scope={"target": {"framework": "Soroban"}}, fingerprint={},
+        environment={}, skip_tools=True,
+    )
+    assert "require_auth" in r2.authModel.lower()
+
+    # fingerprint.framework fallback
+    r3 = run_control_plane_scan(
+        tmp_path, scope={}, fingerprint={"framework": "soroban"},
+        environment={}, skip_tools=True,
+    )
+    assert "require_auth" in r3.authModel.lower()

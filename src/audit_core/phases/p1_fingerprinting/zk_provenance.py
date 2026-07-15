@@ -181,11 +181,58 @@ def _hash_file(path: Path) -> str:
 # ── toolchain-gated steps (not exercised in a sandbox) ──────────────────────
 
 
-def _regenerate_vk(repo: Path, circuit: Path, output_dir: Path | None) -> str | None:
+def _resolve_final_zkey(
+    repo: Path,
+    r1cs: Path,
+    zkey: Path | None,
+    work: Path,
+    output_dir: Path | None,
+) -> Path | None:
+    """Return a Groth16 ``final.zkey`` to export the verifying key from.
+
+    A Groth16 verifying key is fixed by the ceremony's phase-2 contributions
+    (gamma/delta), not by the circuit alone, so reproducing the exact on-chain
+    VK needs the ceremony's final zkey. We therefore prefer a supplied/discovered
+    ``*.zkey``; only when none exists do we fall back to ``snarkjs groth16 setup``
+    over a discovered ``*.ptau`` to materialise a ``final.zkey`` (a best-effort
+    fresh setup). Returns None when neither a zkey nor a ptau is available, so
+    the caller degrades to "unknown" rather than exporting from a file that was
+    never created.
+    """
+    supplied = zkey if zkey is not None else _find_zkey(repo, None)
+    if supplied is not None and supplied.is_file():
+        return supplied
+    ptau = next(iter(sorted(repo.rglob("*.ptau"))), None)
+    if ptau is None:
+        _log("no final.zkey and no ptau for groth16 setup — degrading")
+        return None
+    _log(f"running groth16 setup from {ptau.name} to materialise final.zkey")
+    final_zkey = work / "final.zkey"
+    r = run(
+        ["snarkjs", "groth16", "setup", str(r1cs), str(ptau), str(final_zkey)],
+        cwd=repo, timeout=600,
+    )
+    save_raw(output_dir, "zk-groth16-setup", (r.stdout or "") + (r.stderr or ""))
+    if r.returncode != 0 or not final_zkey.is_file():
+        _log("groth16 setup failed — degrading")
+        return None
+    return final_zkey
+
+
+def _regenerate_vk(
+    repo: Path,
+    circuit: Path,
+    output_dir: Path | None,
+    zkey: Path | None = None,
+) -> str | None:
     """Recompile *circuit* and regenerate its verifying key → VK hash.
 
-    Requires the circom/snarkjs toolchain; returns None on any failure so the
-    caller degrades to "unknown". This path is gated behind
+    Recompiles the circuit to an r1cs (confirming the r1cs still matches the
+    circuit source), obtains a Groth16 ``final.zkey`` via :func:`_resolve_final_zkey`
+    (a supplied/discovered ceremony zkey, else ``groth16 setup`` from a ptau),
+    and exports its verifying key. Requires the circom/snarkjs toolchain; returns
+    None on any failure — including when no ``final.zkey`` can be produced — so
+    the caller degrades to "unknown". This path is gated behind
     :func:`toolchain_available` and is not run in a sandbox without the tools.
     """
     work = (output_dir or repo) / "raw" / "zk-vk"
@@ -201,13 +248,17 @@ def _regenerate_vk(repo: Path, circuit: Path, output_dir: Path | None) -> str | 
         return None
     r1cs = next(iter(sorted(work.glob("*.r1cs"))), None)
     if r1cs is None:
+        _log("circom produced no r1cs — degrading")
         return None
-    # Groth16 setup + VK export. A real ceremony would supply the ptau/zkey;
-    # here we regenerate the verifying key and hash its constants.
+    # A VK can only be exported from a final.zkey; produce or locate one first
+    # (the previous code exported from a final.zkey that was never created).
+    final_zkey = _resolve_final_zkey(repo, r1cs, zkey, work, output_dir)
+    if final_zkey is None:
+        return None
     vk_path = work / "verification_key.json"
     r2 = run(
         ["snarkjs", "zkey", "export", "verificationkey",
-         str(work / "final.zkey"), str(vk_path)],
+         str(final_zkey), str(vk_path)],
         cwd=repo, timeout=600,
     )
     save_raw(output_dir, "zk-snarkjs-vk", (r2.stdout or "") + (r2.stderr or ""))
@@ -239,7 +290,10 @@ def _verify_ceremony(repo: Path, zkey: Path, output_dir: Path | None) -> bool | 
     save_raw(output_dir, "zk-ceremony-verify", (r.stdout or "") + (r.stderr or ""))
     if r.returncode != 0:
         return False
-    return "ZKey Ok" in (r.stdout or "") or r.returncode == 0
+    # A zero exit is necessary but not sufficient: snarkjs prints "ZKey Ok" only
+    # when the transcript actually verifies, so require the marker (the trailing
+    # ``or r.returncode == 0`` here was dead — it is always True at this point).
+    return "ZKey Ok" in (r.stdout or "")
 
 
 # ── orchestrator ────────────────────────────────────────────────────────────
@@ -302,11 +356,12 @@ def run_zk_provenance(
         return prov
 
     # ── non-degraded path (needs toolchain — not run in a sandbox) ──────────
-    regenerated = _regenerate_vk(repo, circuit_path, output_dir)
-    prov.regeneratedVkHash = regenerated or UNKNOWN
-    prov.vkMatch = compare_vk(prov.regeneratedVkHash, prov.deployedVkHash)
-
+    # Discover the ceremony zkey first: the VK is exported from a final.zkey, so
+    # the same key feeds both reproduction and ceremony verification.
     zkey_path = _find_zkey(repo, zkey)
+    regenerated = _regenerate_vk(repo, circuit_path, output_dir, zkey_path)
+    prov.regeneratedVkHash = regenerated or UNKNOWN
+
     if zkey_path is not None:
         prov.ceremonyVerified = _verify_ceremony(repo, zkey_path, output_dir)
     else:
@@ -320,9 +375,20 @@ def run_zk_provenance(
             "unknown, not clean."
         )
     else:
+        # regeneratedVkHash is a canonical hash of snarkjs verification_key.json;
+        # deployedVkHash hashes the uint256 constants extracted from the deployed
+        # verifier Solidity. These live in two different domains and can never be
+        # byte-equal even for a genuine match, so a direct compare would always
+        # report a spurious MISMATCH. Record both as independent fingerprints and
+        # report vkMatch as unknown — a definitive verdict needs a domain-aligned
+        # VK extraction (both sides reduced to the same affine field-element
+        # multiset), which this offline path does not perform. (#1835 re-review)
+        prov.vkMatch = UNKNOWN
         prov.notes = (
-            "VK reproduced from circuit source and diffed against the deployed "
-            f"verifier (match={prov.vkMatch})."
+            "VK reproduced from circuit source; regeneratedVkHash (VK JSON) and "
+            "deployedVkHash (verifier constants) are recorded as independent "
+            "cross-domain fingerprints, so an automated match is not asserted "
+            "(compare manually)."
         )
     _log(f"done: vkMatch={prov.vkMatch} ceremonyVerified={prov.ceremonyVerified}")
     return prov

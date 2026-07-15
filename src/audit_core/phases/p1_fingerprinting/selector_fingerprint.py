@@ -64,9 +64,11 @@ _ERC1155_SELECTORS = {
 }
 
 _ERC4626_SELECTORS = {
-    "07a2d13a": "convertToShares(uint256)",
-    "b3d7f6b9": "convertToAssets(uint256)",
-    "c63d75b6": "maxDeposit(address)",
+    "c6e6f592": "convertToShares(uint256)",
+    "07a2d13a": "convertToAssets(uint256)",
+    "b3d7f6b9": "previewMint(uint256)",
+    "402d267d": "maxDeposit(address)",
+    "c63d75b6": "maxMint(address)",
     "6e553f65": "deposit(uint256,address)",
     "b460af94": "withdraw(uint256,address,address)",
     "ef8b30f7": "previewDeposit(uint256)",
@@ -170,7 +172,7 @@ def _resolve_selector_4byte_directory(
         data = json.loads(result.stdout)
         results = data.get("results", [])
         return [r["text_signature"] for r in results if "text_signature" in r]
-    except (json.JSONDecodeError, KeyError):
+    except (json.JSONDecodeError, KeyError, TypeError, AttributeError):
         return []
 
 
@@ -295,8 +297,13 @@ def extract_selectors_from_foundry_artifact(
 
     method_ids = data.get("methodIdentifiers", {})
     if isinstance(method_ids, dict):
-        # Foundry stores as {signature: selector}
-        return {v.lower(): k for k, v in method_ids.items()}
+        # Foundry stores as {signature: selector}. Guard against non-string
+        # selector values (malformed artifact) that would crash ``.lower()``.
+        return {
+            v.lower(): k
+            for k, v in method_ids.items()
+            if isinstance(v, str)
+        }
     return {}
 
 
@@ -346,17 +353,28 @@ def _fetch_bytecode_cast(address: str, rpc_url: str, repo: Path) -> str:
 
 # ── ERC compliance diff ────────────────────────────────────────────────────
 
-_RE_COMMENT = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
-
+# ``\)\s*([^{;]*?)\{`` — allow zero whitespace between ``)`` and ``{`` so a
+# no-qualifier declaration (``function _bar(){ … }``) still matches, and keep
+# the qualifier capture non-greedy so it stops at the body's opening brace.
 _RE_FUNC_DECL = re.compile(
-    r"\bfunction\s+(\w+)\s*\(([^)]*)\)\s+"
-    r"([^{;]*)\{",
+    r"\bfunction\s+(\w+)\s*\(([^)]*)\)\s*"
+    r"([^{;]*?)\{",
 )
 
 
 def _strip_comments(src: str) -> str:
-    """Remove Solidity single-line and multi-line comments."""
-    return _RE_COMMENT.sub("", src)
+    """Blank Solidity comments *and* string literals to spaces.
+
+    Delegates to skeleton.py's string-aware ``_blank_noncode`` so that a ``//``
+    or ``/*`` appearing *inside* a string literal (``"https://x.io/a"``) is
+    treated as string content, not a comment delimiter — the old
+    ``//[^\\n]*|/\\*.*?\\*/`` regex truncated the rest of the line and unbalanced
+    braces. Blanking preserves length and newlines, so downstream offsets and
+    line counts stay valid.
+    """
+    from audit_core.phases.p1_fingerprinting.skeleton import _blank_noncode
+
+    return _blank_noncode(src)
 
 
 def _collect_sol_files(repo: Path) -> list[Path]:
@@ -452,16 +470,24 @@ def _detect_ercs_in_source(src: str) -> set[str]:
 
 
 def _extract_function_body(src: str, func_name: str) -> str | None:
-    """Extract the body of a named function (between outermost braces)."""
-    for m in _RE_FUNC_DECL.finditer(src):
+    """Extract the body of a named function (between outermost braces).
+
+    The declaration match and the brace-depth scan both run over
+    string/comment-blanked code, so a ``{`` or ``}`` inside a string literal
+    (``require(a > 0, "bad }")``) can't prematurely close the body. The returned
+    slice is taken from the original ``src`` to preserve real content; offsets
+    line up because blanking keeps length identical.
+    """
+    blanked = _strip_comments(src)
+    for m in _RE_FUNC_DECL.finditer(blanked):
         if m.group(1) != func_name:
             continue
         start = m.end() - 1  # the opening {
         depth = 0
-        for i in range(start, len(src)):
-            if src[i] == "{":
+        for i in range(start, len(blanked)):
+            if blanked[i] == "{":
                 depth += 1
-            elif src[i] == "}":
+            elif blanked[i] == "}":
                 depth -= 1
                 if depth == 0:
                     return src[start : i + 1]
@@ -470,7 +496,9 @@ def _extract_function_body(src: str, func_name: str) -> str | None:
 
 def _has_return_bool(src: str, func_name: str) -> bool:
     """Check whether a function's signature declares ``returns (bool)``."""
-    for m in _RE_FUNC_DECL.finditer(src):
+    # Match over blanked code so a ``function`` keyword inside a string/comment
+    # isn't mistaken for a real declaration.
+    for m in _RE_FUNC_DECL.finditer(_strip_comments(src)):
         if m.group(1) != func_name:
             continue
         qualifiers = m.group(3)
@@ -1380,27 +1408,32 @@ def run_selector_fingerprint(
             # Resolve via offline DB first
             offline = resolve_selectors_offline(raw_selectors)
 
-            # Resolve remaining via cast / 4byte.directory
+            # Resolve remaining via cast / 4byte.directory. Track the source as
+            # whichever resolver actually returned the signatures — not just
+            # "cast" whenever cast happens to be installed.
             for sel in raw_selectors:
                 sigs = list(offline.get(sel, []))
+                source = "offline" if sigs else "unknown"
 
                 if not sigs and has_cast:
-                    sigs = _resolve_selector_cast(sel, repo)
+                    resolved = _resolve_selector_cast(sel, repo)
+                    if resolved:
+                        sigs, source = resolved, "cast"
 
                 if not sigs and has_curl:
-                    sigs = _resolve_selector_4byte_directory(sel, repo)
+                    resolved = _resolve_selector_4byte_directory(sel, repo)
+                    if resolved:
+                        sigs, source = resolved, "4byte-api"
 
                 if not sigs and has_curl:
-                    sigs = _resolve_selector_openchain(sel, repo)
+                    resolved = _resolve_selector_openchain(sel, repo)
+                    if resolved:
+                        sigs, source = resolved, "openchain"
 
                 if not sigs and has_curl:
-                    sigs = _resolve_selector_etherface(sel, repo)
-
-                source = "offline"
-                if sel not in offline:
-                    source = "cast" if has_cast else "4byte-api"
-                if not sigs:
-                    source = "unknown"
+                    resolved = _resolve_selector_etherface(sel, repo)
+                    if resolved:
+                        sigs, source = resolved, "etherface"
 
                 sf.detectedSelectors.append(
                     DetectedSelector(

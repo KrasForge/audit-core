@@ -163,19 +163,18 @@ class TestBridgeRisks:
 
 class TestFlashLoanRisks:
     def test_flash_mint_with_supply_invariant(self, tmp_path):
-        """12.2: Flash mint + totalSupply invariant = inflation risk."""
+        """12.2: Flash mint + totalSupply invariant in the SAME file = inflation
+        risk. #1766: correlation is per-file, so both signals must co-locate."""
         f1 = _write_sol(tmp_path, "FlashLender.sol", """
-            function flashMint(address token, uint256 amount) external {}
+            function flashMint(address token, uint256 amount) external {
+                require(totalSupply() > minQuorum);
+            }
             function maxFlashLoan(address token) external view returns (uint256) {}
         """)
-        f2 = _write_sol(tmp_path, "Vault.sol", """
-            require(totalSupply() > minQuorum);
-        """)
         s1 = _scan_file(f1, "src/FlashLender.sol")
-        s2 = _scan_file(f2, "src/Vault.sol")
         assert s1.flash_has_mint
-        assert s2.flash_has_supply_invariant
-        risks = build_flash_loan_risks([s1, s2])
+        assert s1.flash_has_supply_invariant
+        risks = build_flash_loan_risks([s1])
         assert any("inflation manipulation" in r.pattern for r in risks)
 
     def test_flash_mint_no_invariant(self, tmp_path):
@@ -1844,6 +1843,321 @@ class TestEdgeCaseHardening:
         assert isinstance(result, AttackSurface)
         assert result.questionsAnswered == 0
         assert len(result.gaps) > 0
+
+
+# ── #1766: regex-precedence, correlation & robustness fixes ───────────────
+
+
+class TestGovRegexPrecedence1766:
+    """The two ungrouped-alternation regex bugs that fired on ~every EVM
+    contract (GOV_SNAPSHOT_AT_CREATION, GOV_QUORUM_TOTALSUPPLY). (#1766)"""
+
+    def test_snapshot_timestamp_creation_still_matches(self, tmp_path):
+        f = _write_sol(tmp_path, "Gov.sol", """
+            uint256 public snapshot = block.timestamp;
+        """)
+        scan = _scan_file(f, "src/Gov.sol")
+        assert scan.gov_snapshot_at_creation
+
+    def test_snapshot_block_number_creation_still_matches(self, tmp_path):
+        f = _write_sol(tmp_path, "Gov.sol", """
+            uint256 public snapshot = block.number;
+        """)
+        scan = _scan_file(f, "src/Gov.sol")
+        assert scan.gov_snapshot_at_creation
+
+    def test_plain_erc20_block_timestamp_not_snapshot(self, tmp_path):
+        # A permit deadline reading block.timestamp must NOT set
+        # gov_snapshot_at_creation — the unparenthesised `|` used to match a
+        # bare `block.timestamp` anywhere.
+        f = _write_sol(tmp_path, "ERC20.sol", """
+            function permit(address owner, address spender, uint256 value, uint256 deadline) external {
+                require(block.timestamp <= deadline, "expired");
+            }
+            function totalSupply() public view returns (uint256) { return _total; }
+        """)
+        scan = _scan_file(f, "src/ERC20.sol")
+        assert not scan.gov_snapshot_at_creation
+        assert not scan.gov_quorum_totalsupply
+        risks = build_governance_risks([scan])
+        assert not any("snapshot at creation" in r.pattern for r in risks)
+        assert not any("Quorum based on totalSupply" in r.pattern for r in risks)
+
+    def test_quorum_totalsupply_expression_still_matches(self, tmp_path):
+        f = _write_sol(tmp_path, "Gov.sol", """
+            uint256 public quorum = totalSupply() * 4 / 100;
+        """)
+        scan = _scan_file(f, "src/Gov.sol")
+        assert scan.gov_quorum_totalsupply
+
+    def test_plain_totalsupply_call_not_quorum(self, tmp_path):
+        # A bare totalSupply() call with no quorum context must NOT set
+        # gov_quorum_totalsupply — the second branch used to match any call.
+        f = _write_sol(tmp_path, "ERC20.sol", """
+            function balanceRatio(address who) external view returns (uint256) {
+                return balanceOf(who) * 1e18 / totalSupply();
+            }
+        """)
+        scan = _scan_file(f, "src/ERC20.sol")
+        assert not scan.gov_quorum_totalsupply
+
+    def test_quorumvotes_identifier_not_quorum(self, tmp_path):
+        # `quorumVotes` (identifier starting with "quorum") near a totalSupply()
+        # call must not trip the quorum-context match.
+        f = _write_sol(tmp_path, "Gov.sol", """
+            function quorumVotes() public view returns (uint256) {
+                return totalSupply();
+            }
+        """)
+        scan = _scan_file(f, "src/Gov.sol")
+        assert not scan.gov_quorum_totalsupply
+
+
+class TestTotalSupplyInvariant1766:
+    """TOTAL_SUPPLY_INVARIANT must require a comparison, not a plain
+    assignment, and build_flash_loan_risks must correlate per-file. (#1766)"""
+
+    def test_plain_assignment_not_invariant(self, tmp_path):
+        f = _write_sol(tmp_path, "Token.sol", """
+            function _mint(address to, uint256 amount) internal {
+                totalSupply = totalSupply + amount;
+            }
+        """)
+        scan = _scan_file(f, "src/Token.sol")
+        assert not scan.flash_has_supply_invariant
+
+    def test_comparison_is_invariant(self, tmp_path):
+        f = _write_sol(tmp_path, "Cap.sol", """
+            function _mint(address to, uint256 amount) internal {
+                if (totalSupply >= maxSupply) revert("cap");
+            }
+        """)
+        scan = _scan_file(f, "src/Cap.sol")
+        assert scan.flash_has_supply_invariant
+
+    def test_flash_mint_plus_normal_erc20_no_inflation(self, tmp_path):
+        # Flash mint in one file + a normal ERC20 doing plain totalSupply
+        # assignment in another → the regex fix means the ERC20 isn't a supply
+        # invariant, so no inflation risk (only "capability present").
+        f1 = _write_sol(tmp_path, "FlashLender.sol", """
+            function flashMint(address token, uint256 amount) external {}
+        """)
+        f2 = _write_sol(tmp_path, "Token.sol", """
+            function _mint(address to, uint256 amount) internal {
+                totalSupply = totalSupply + amount;
+            }
+        """)
+        s1 = _scan_file(f1, "src/FlashLender.sol")
+        s2 = _scan_file(f2, "src/Token.sol")
+        assert s1.flash_has_mint
+        assert not s2.flash_has_supply_invariant
+        risks = build_flash_loan_risks([s1, s2])
+        assert not any("inflation" in r.pattern for r in risks)
+        assert any("capability present" in r.pattern for r in risks)
+
+    def test_flash_mint_and_invariant_separate_files_no_inflation(self, tmp_path):
+        # Even with a genuine totalSupply comparison, if it's in a *different*
+        # file from the flash mint the per-file correlation must not fire the
+        # inflation risk (nor drag the unrelated file into the finding).
+        f1 = _write_sol(tmp_path, "FlashLender.sol", """
+            function flashMint(address token, uint256 amount) external {}
+        """)
+        f2 = _write_sol(tmp_path, "Governor.sol", """
+            require(totalSupply() >= quorumThreshold);
+        """)
+        s1 = _scan_file(f1, "src/FlashLender.sol")
+        s2 = _scan_file(f2, "src/Governor.sol")
+        assert s1.flash_has_mint
+        assert s2.flash_has_supply_invariant
+        risks = build_flash_loan_risks([s1, s2])
+        assert not any("inflation" in r.pattern for r in risks)
+        assert any("capability present" in r.pattern for r in risks)
+
+
+class TestGapCountDivergence1766:
+    """detect_gaps and count_answered must check identical key sets for Q2 and
+    Q12 so a target isn't simultaneously 'answered' and flagged a gap. (#1766)"""
+
+    def test_q2_accounting_only_not_gap_and_counted(self):
+        vf = {"valueCustody": {"accountingOnly": ["src/V.sol"]}}
+        assert not any(g.startswith("Q2") for g in detect_gaps({}, {}, vf))
+        # Q2 is the only answered question here.
+        assert count_answered({}, {}, vf, AttackSurface()) == 1
+
+    def test_q12_backrun_only_not_gap_and_counted(self):
+        vf = {"mevExposure": {"backrunTargets": ["swap"]}}
+        assert not any(g.startswith("Q12") for g in detect_gaps({}, {}, vf))
+        # Q12 is the only answered question here.
+        assert count_answered({}, {}, vf, AttackSurface()) == 1
+
+
+class TestSorobanNoReceiveGuard1766:
+    """build_error_handling must not emit the EVM-only 'no receive()' issue for
+    Soroban/Rust targets. (#1766)"""
+
+    def test_soroban_skips_no_receive(self):
+        scan = _FileScan(path="src/lib.rs", external_calls=1)  # has_receive False
+        patterns = {i.pattern for i in build_error_handling([scan], is_soroban=True)}
+        assert not any("no receive()" in p for p in patterns)
+
+    def test_evm_still_emits_no_receive(self):
+        scan = _FileScan(path="src/A.sol", external_calls=1)  # has_receive False
+        patterns = {i.pattern for i in build_error_handling([scan])}
+        assert any("no receive()" in p for p in patterns)
+
+
+class TestLifecycleEntryFunctions1766:
+    """LifecycleState.entryFunctions must hold function names only — never file
+    paths — for enum-derived and Emergency/Migration states. (#1766)"""
+
+    def test_enum_state_has_no_path_entry_functions(self, tmp_path):
+        f = _write_sol(tmp_path, "Pool.sol", """
+            enum Status { Open, Closed, Settled }
+        """)
+        scans = [_scan_file(f, "src/Pool.sol")]
+        states = build_lifecycle(scans)
+        enum_states = [s for s in states if s.state in ("Open", "Closed", "Settled")]
+        assert enum_states
+        for s in states:
+            assert not any(".sol" in fn for fn in s.entryFunctions)
+        for s in enum_states:
+            assert s.entryFunctions == []
+
+    def test_migration_entry_functions_are_functions(self, tmp_path):
+        f = _write_sol(tmp_path, "Vault.sol", """
+            function emergencyWithdraw() external onlyOwner {}
+            function migrate(address newVault) external onlyOwner {}
+        """)
+        scans = [_scan_file(f, "src/Vault.sol")]
+        states = build_lifecycle(scans)
+        mig = [s for s in states if "Migration" in s.state]
+        assert mig
+        fns = mig[0].entryFunctions
+        assert "emergencyWithdraw" in fns
+        assert "migrate" in fns
+        assert not any(".sol" in fn for fn in fns)
+
+
+class TestCollectSourceFilesScope1766:
+    """_collect_source_files routes through the source root and never scans
+    .sol under audit-output/ (later-phase PoCs). (#1766)"""
+
+    def test_excludes_audit_output_via_source_root(self, tmp_path):
+        from audit_core.phases.p1_fingerprinting.fingerprinting_questions import (
+            _collect_source_files,
+        )
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Vault.sol").write_text("contract Vault {}")
+        ao = tmp_path / "audit-output" / "p6_exploit_dev"
+        ao.mkdir(parents=True)
+        (ao / "Poc.sol").write_text("contract Poc {}")
+        names = {f.name for f in _collect_source_files(tmp_path)}
+        assert "Vault.sol" in names
+        assert "Poc.sol" not in names
+
+    def test_excludes_audit_output_at_repo_root(self, tmp_path):
+        # No src/ dir → root falls back to repo; the audit-output parts guard
+        # still drops the PoC.
+        from audit_core.phases.p1_fingerprinting.fingerprinting_questions import (
+            _collect_source_files,
+        )
+        (tmp_path / "Main.sol").write_text("contract Main {}")
+        ao = tmp_path / "audit-output"
+        ao.mkdir()
+        (ao / "Poc.sol").write_text("contract Poc {}")
+        names = {f.name for f in _collect_source_files(tmp_path)}
+        assert "Main.sol" in names
+        assert "Poc.sol" not in names
+
+
+class TestArgSplitterStringLiterals1766:
+    """The encodePacked arg splitter / extractor must ignore commas and parens
+    inside string literals. (#1766)"""
+
+    def test_split_top_level_args_string_literal(self):
+        from audit_core.phases.p1_fingerprinting.fingerprinting_questions import (
+            _split_top_level_args,
+        )
+        assert _split_top_level_args('"a,b", x') == ['"a,b"', ' x']
+        assert _split_top_level_args('"a)b", y') == ['"a)b"', ' y']
+
+    def test_comma_in_string_literal_no_false_collision(self, tmp_path):
+        f = _write_sol(tmp_path, "Hash.sol", """
+            address x;
+            bytes32 h = keccak256(abi.encodePacked("a,b", x));
+        """)
+        scan = _scan_file(f, "src/Hash.sol")
+        assert scan.encode_packed >= 1
+        assert not scan.encode_packed_dynamic_collision
+
+    def test_paren_in_string_literal_not_truncated(self, tmp_path):
+        # ')' inside the literal must not end arg extraction early — the real
+        # string+bytes collision must still be detected.
+        f = _write_sol(tmp_path, "Hash.sol", """
+            bytes data;
+            bytes32 h = keccak256(abi.encodePacked("a)b", data));
+        """)
+        scan = _scan_file(f, "src/Hash.sol")
+        assert scan.encode_packed_dynamic_collision
+
+
+class TestNullNestedValues1766:
+    """Explicit JSON null nested values (hand-edited/external artifacts) must
+    degrade, not crash the synthesis. (#1766)"""
+
+    def test_derive_invariants_null_accounting_model(self):
+        assert derive_invariants([], {}, {"accountingModel": None}) == []
+
+    def test_derive_invariants_null_upgrade_model(self):
+        assert derive_invariants([], {"upgradeModel": None}, {}) == []
+
+    def test_detect_gaps_null_nested_values(self):
+        vf = {
+            "valueCustody": None,
+            "accountingModel": "shares",
+            "roundingStrategy": None,
+            "tokenSurface": None,
+            "mevExposure": None,
+            "economicParams": None,
+        }
+        gaps = detect_gaps({}, {}, vf)
+        assert isinstance(gaps, list)
+
+    def test_count_answered_null_nested_values(self):
+        vf = {
+            "valueCustody": None,
+            "tokenSurface": None,
+            "mevExposure": None,
+            "economicParams": None,
+        }
+        assert count_answered({}, {}, vf, AttackSurface()) == 0
+
+    def test_build_attack_surface_summary_null_nested_values(self):
+        entries = build_attack_surface_summary(
+            [],
+            {"testScan": None, "unusualPatterns": None},
+            {"trustBoundaries": None},
+            {"valueCustody": None},
+        )
+        assert entries == []
+
+    def test_run_fingerprinting_questions_null_artifacts(self, tmp_path):
+        _write_sol(tmp_path, "V.sol", "contract V {}")
+        result = run_fingerprinting_questions(
+            tmp_path,
+            scope={"target": None},
+            fingerprint={"framework": None, "dependencies": None},
+            actors={"trustBoundaries": None},
+            value_flow={
+                "valueCustody": None,
+                "accountingModel": None,
+                "tokenSurface": None,
+                "mevExposure": None,
+                "economicParams": None,
+            },
+        )
+        assert isinstance(result, AttackSurface)
 
 
 # ── Module structure ─────────────────────────────────────────────────────

@@ -30,6 +30,7 @@ Solidity plus the brace-based ecosystem packs — Rust
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
@@ -148,7 +149,9 @@ def _blank_noncode(src: str, squote_string: bool = True,
             while i < n:
                 if src[i] == "\\":
                     out[i] = " "
-                    if i + 1 < n:
+                    # Preserve a real newline after a line-continuation ``\`` —
+                    # blanking must keep newlines (offsets / line counts intact).
+                    if i + 1 < n and src[i + 1] != "\n":
                         out[i + 1] = " "
                     i += 2
                     continue
@@ -244,12 +247,29 @@ def _in_scope(path: Path, scope: dict | None) -> bool:
     parts = set(path.parts)
     if parts & _SKIP_DIRS:
         return False
-    posix = "/" + path.as_posix().lstrip("/") + "/"
-    return not any(h in posix for h in _SKIP_HINTS)
+    rel_posix = path.as_posix()
+    # Case-insensitive hint match, so a ``/Test/`` or ``/Mocks/`` dir is skipped
+    # too — the ``_SKIP_HINTS`` set is lower-cased.
+    posix = "/" + rel_posix.lstrip("/").lower() + "/"
+    if any(h in posix for h in _SKIP_HINTS):
+        return False
+    # Honour an explicit engagement scope when one is supplied, using the same
+    # ``inScope`` / ``outOfScope`` path-prefix shape the other p1 detectors use.
+    if isinstance(scope, dict):
+        in_scope = [s for s in (scope.get("inScope") or []) if isinstance(s, str)]
+        out_scope = [s for s in (scope.get("outOfScope") or []) if isinstance(s, str)]
+        if in_scope and not any(rel_posix.startswith(s) for s in in_scope):
+            return False
+        if any(rel_posix.startswith(s) for s in out_scope):
+            return False
+    return True
 
 
 def _declarations(src: str, lang: _Lang) -> list[str]:
-    return lang.decl.findall(src)
+    # Scan blanked code so a declaration keyword sitting in a comment or string
+    # (``// interface Foo``, ``"library Ghost"``) isn't reported as a real decl.
+    blanked = _blank_noncode(src, lang.squote_string, lang.comment_style)
+    return lang.decl.findall(blanked)
 
 
 def run_skeleton(repo: Path, scope: dict | None = None) -> dict:
@@ -258,9 +278,15 @@ def run_skeleton(repo: Path, scope: dict | None = None) -> dict:
     files: list[dict] = []
     blocks: list[str] = []
     orig_lines = skel_lines = 0
-    candidates = sorted(
-        p for suffix in _LANGS for p in repo.rglob(f"*{suffix}")
-    )
+    # Single tree walk, pruning always-noise dirs in-place so we never descend
+    # into node_modules/lib/target — rather than one rglob pass per language.
+    candidates: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(repo):
+        dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
+        for name in filenames:
+            if Path(name).suffix.lower() in _LANGS:
+                candidates.append(Path(dirpath) / name)
+    candidates.sort()
     for path in candidates:
         rel = path.relative_to(repo)
         if not _in_scope(rel, scope):
@@ -277,11 +303,13 @@ def run_skeleton(repo: Path, scope: dict | None = None) -> dict:
         s_lines = skel.count("\n") + 1
         orig_lines += o_lines
         skel_lines += s_lines
-        if lang.member is None:
-            n_funcs = skel.count("{ /*")  # FunC: count of elided top-level bodies
-        else:
-            blanked = _blank_noncode(src, lang.squote_string, lang.comment_style)
-            n_funcs = len(lang.member.findall(blanked))
+        # ``functions`` = the number of member bodies actually elided (each renders
+        # as ``{ /* N lines */ }`` or ``{ /* … */ }``); bodyless interface/trait
+        # stubs and function-type state variables keep their ``;`` and are never
+        # elided, so they don't count. Match the exact rendered marker rather than
+        # the ``{ /*`` prefix, which a retained struct/enum whose body opens with a
+        # block comment would otherwise inflate.
+        n_funcs = len(re.findall(r"\{ /\* (?:\d+ lines|…) \*/ \}", skel))
         files.append({
             "path": rel.as_posix(),
             "contracts": _declarations(src, lang),

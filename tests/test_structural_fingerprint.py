@@ -9,6 +9,7 @@ from audit_core.phases.p1_fingerprinting.structural_fingerprint import (
     _CLASSIFICATION_SELECTORS,
     _extract_addresses,
     _find_foundry_artifacts,
+    _is_empty_bytecode,
     analyze_opcodes,
     build_cfg,
     classify_contract,
@@ -614,6 +615,41 @@ class TestFoundryBytecodeExtraction:
         result = extract_bytecode_from_foundry_artifact(tmp_path / "x.json")
         assert result == ""
 
+    def test_non_utf8_file_does_not_crash(self, tmp_path):
+        # #1777: a non-UTF-8 artifact raises UnicodeDecodeError (a ValueError)
+        # from strict read_text; it must be caught and degrade to "".
+        art = tmp_path / "bad-utf8.json"
+        art.write_bytes(b'{"deployedBytecode": {"object": "0x60\xff\xfe"}}')
+        assert extract_bytecode_from_foundry_artifact(art) == ""
+
+    def test_top_level_non_dict(self, tmp_path):
+        # #1777: a JSON artifact whose top level is a list must degrade to ""
+        # rather than raise AttributeError on data.get(...).
+        art = tmp_path / "arr.json"
+        art.write_text(json.dumps(["not", "a", "dict"]))
+        assert extract_bytecode_from_foundry_artifact(art) == ""
+
+    def test_interface_object_returned_verbatim(self, tmp_path):
+        # #1777: the extractor still returns the raw "0x" object (siblings rely
+        # on the verbatim return); the *orchestrator* is what skips it.
+        art = _make_foundry_artifact_with_bytecode(tmp_path, "IFace", "0x")
+        assert extract_bytecode_from_foundry_artifact(art) == "0x"
+
+
+class TestIsEmptyBytecode:
+    def test_empty_string(self):
+        assert _is_empty_bytecode("") is True
+
+    def test_bare_prefix(self):
+        # #1777: interfaces/abstracts/libraries compile to a truthy "0x".
+        assert _is_empty_bytecode("0x") is True
+        assert _is_empty_bytecode("0X") is True
+        assert _is_empty_bytecode("  0x  ") is True
+
+    def test_real_bytecode(self):
+        assert _is_empty_bytecode("0x6080") is False
+        assert _is_empty_bytecode("6080") is False
+
 
 # ── address extraction ────────────────────────────────────────────────────
 
@@ -632,6 +668,29 @@ class TestAddressExtraction:
 
     def test_empty(self):
         assert _extract_addresses({}) == []
+
+    def test_non_dict_chain_element(self):
+        # #1777: a malformed scope.json (chains element is a bare string) must
+        # degrade, not raise AttributeError — the valid entry still comes back.
+        scope = {"chains": [
+            "garbage",
+            {"chainId": 1, "addresses": {"vault": "0xABC"}},
+        ]}
+        entries = _extract_addresses(scope)
+        assert len(entries) == 1
+        assert entries[0]["address"] == "0xABC"
+
+    def test_none_chain_element(self):
+        # #1777: a None chain element must be skipped, not crash.
+        scope = {"chains": [None, {"chainId": 5, "addresses": ["0xDEF"]}]}
+        entries = _extract_addresses(scope)
+        assert len(entries) == 1
+        assert entries[0]["address"] == "0xDEF"
+
+    def test_non_list_chains(self):
+        # #1777: a non-list "chains" (e.g. a bare string) must degrade to [].
+        assert _extract_addresses({"chains": "not-a-list"}) == []
+        assert _extract_addresses({"chains": None}) == []
 
 
 # ── file finders ──────────────────────────────────────────────────────────
@@ -828,3 +887,105 @@ def test_run_storage_analysis(tmp_path):
     sstores = [s for s in sf.storageAccesses if s.opcode == "SSTORE"]
     assert len(sloads) >= 1
     assert len(sstores) >= 1
+
+
+def test_run_skips_interface_bytecode(tmp_path):
+    """#1777: an interface artifact (deployedBytecode == "0x") is not emitted
+    as an empty-CFG fingerprint."""
+    _make_foundry_artifact_with_bytecode(tmp_path, "IFace", "0x")
+    sfs = run_structural_fingerprint(
+        tmp_path, scope={}, fingerprint={}, environment={}, skip_tools=True
+    )
+    assert sfs == []
+
+
+def test_run_mixed_interface_and_real(tmp_path):
+    """#1777: only the real contract is fingerprinted; the "0x" interface is
+    filtered out (no result-list noise)."""
+    _make_foundry_artifact_with_bytecode(tmp_path, "IFace", "0x")
+    _make_foundry_artifact_with_bytecode(
+        tmp_path, "Token", _make_dispatch_bytecode()
+    )
+    sfs = run_structural_fingerprint(
+        tmp_path, scope={}, fingerprint={}, environment={}, skip_tools=True
+    )
+    assert len(sfs) == 1
+    assert sfs[0].cfg.totalBlocks >= 3
+
+
+def test_run_non_utf8_artifact_degrades(tmp_path):
+    """#1777: a non-UTF-8 artifact must be skipped, not abort the whole phase
+    with an uncaught UnicodeDecodeError."""
+    out_dir = tmp_path / "out" / "Token.sol"
+    out_dir.mkdir(parents=True)
+    (out_dir / "Bad.json").write_bytes(
+        b'{"deployedBytecode": {"object": "0x60\xff\xfe"}}'
+    )
+    _make_foundry_artifact_with_bytecode(
+        tmp_path, "Good", _make_dispatch_bytecode()
+    )
+    # Must not raise; the well-formed artifact still comes through.
+    sfs = run_structural_fingerprint(
+        tmp_path, scope={}, fingerprint={}, environment={}, skip_tools=True
+    )
+    assert len(sfs) == 1
+
+
+def test_run_malformed_abi_degrades(tmp_path):
+    """#1777: non-dict ABI entries / non-list inputs / non-dict inputs must be
+    tolerated (no AttributeError) while still labelling the valid entries."""
+    out_dir = tmp_path / "out" / "Token.sol"
+    out_dir.mkdir(parents=True)
+    (out_dir / "Token.json").write_text(json.dumps({
+        "deployedBytecode": {"object": _make_dispatch_bytecode()},
+        "abi": [
+            "not-a-dict",                                    # non-dict entry
+            {"type": "function", "name": "transfer",
+             "inputs": "bogus"},                             # non-list inputs
+            {"type": "function", "name": "balanceOf",
+             "inputs": [{"name": "a", "type": "address"}, "bad"]},  # non-dict inp
+        ],
+    }))
+    # Must not raise.
+    sfs = run_structural_fingerprint(
+        tmp_path, scope={}, fingerprint={}, environment={}, skip_tools=True
+    )
+    assert len(sfs) == 1
+    # The "transfer" boundary still matches its PUSH4 selector despite the bad
+    # inputs shape being coerced to no-args (transfer() != transfer(address,...)),
+    # so at minimum the dispatch selectors are recovered without crashing.
+    assert len(sfs[0].functionBoundaries) == 2
+
+
+def test_run_foundry_abi_labels_boundaries(tmp_path):
+    """#1777 (double-read dedupe): function boundaries are still labelled from
+    the same-artifact ABI after consolidating to a single parse."""
+    abi = [
+        {"type": "function", "name": "transfer",
+         "inputs": [{"name": "to", "type": "address"},
+                    {"name": "amt", "type": "uint256"}]},
+        {"type": "function", "name": "balanceOf",
+         "inputs": [{"name": "a", "type": "address"}]},
+    ]
+    _make_foundry_artifact_with_bytecode(
+        tmp_path, "Token", _make_dispatch_bytecode(), abi
+    )
+    sfs = run_structural_fingerprint(
+        tmp_path, scope={}, fingerprint={}, environment={}, skip_tools=True
+    )
+    assert len(sfs) == 1
+    names = {fb.selector: fb.name for fb in sfs[0].functionBoundaries}
+    assert names.get("a9059cbb") == "transfer"
+    assert names.get("70a08231") == "balanceOf"
+
+
+def test_bytecode_from_artifact_data_rejects_non_string_object():
+    """Regression (#1777 re-review): a non-string bytecode `object` must be
+    treated as absent, not returned into disassemble()/_is_empty_bytecode."""
+    from audit_core.phases.p1_fingerprinting.structural_fingerprint import (
+        _bytecode_from_artifact_data,
+    )
+    assert _bytecode_from_artifact_data({"deployedBytecode": {"object": 123}}) == ""
+    assert _bytecode_from_artifact_data({"bytecode": {"object": ["x"]}}) == ""
+    assert _bytecode_from_artifact_data(
+        {"deployedBytecode": {"object": "0x6001"}}) == "0x6001"

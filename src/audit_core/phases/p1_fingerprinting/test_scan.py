@@ -123,13 +123,30 @@ def _find_test_files(repo: Path) -> list[Path]:
 
 # ── coverage parsing ───────────────────────────────────────────────────────
 
+# The parenthetical `(hit/total)` counts are captured so the aggregate can be
+# weighted by them (matching forge's own Total row) rather than an unweighted
+# per-file mean. (#1808)
 _COV_LINE = re.compile(
     r"\|\s*(\S+\.sol)\s*\|"
-    r"\s*([\d.]+)%\s*\([^)]*\)\s*\|"
-    r"\s*([\d.]+)%\s*\([^)]*\)\s*\|"
-    r"\s*([\d.]+)%\s*\([^)]*\)\s*\|"
-    r"\s*([\d.]+)%\s*\([^)]*\)\s*\|"
+    r"\s*([\d.]+)%\s*\(([^)]*)\)\s*\|"
+    r"\s*([\d.]+)%\s*\(([^)]*)\)\s*\|"
+    r"\s*([\d.]+)%\s*\(([^)]*)\)\s*\|"
+    r"\s*([\d.]+)%\s*\(([^)]*)\)\s*\|"
 )
+
+_COV_COUNT = re.compile(r"^\s*(\d+)\s*/\s*(\d+)\s*$")
+
+
+def _parse_count_cell(cell: str) -> tuple[int, int] | None:
+    """Parse a ``hit/total`` coverage cell into ``(hit, total)`` counts.
+
+    Returns ``None`` when the cell isn't a plain ``hit/total`` pair, so the
+    caller can fall back to the displayed percentage.
+    """
+    m = _COV_COUNT.match(cell)
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2))
 
 
 def _parse_forge_coverage(
@@ -145,17 +162,38 @@ def _parse_forge_coverage(
     branch_pcts: list[float] = []
     func_pcts: list[float] = []
 
+    # Raw (hit, total) accumulators for count-weighted aggregation; only used
+    # when every cell of every row exposes parseable counts. (#1808)
+    tot = {"lh": 0, "lf": 0, "sh": 0, "sf": 0, "bh": 0, "bf": 0, "fh": 0, "ff": 0}
+    have_counts = True
+
     for m in _COV_LINE.finditer(output):
         fname = m.group(1)
         l_pct = float(m.group(2))
-        s_pct = float(m.group(3))
-        b_pct = float(m.group(4))
-        f_pct = float(m.group(5))
+        s_pct = float(m.group(4))
+        b_pct = float(m.group(6))
+        f_pct = float(m.group(8))
 
         lines_pcts.append(l_pct)
         stmts_pcts.append(s_pct)
         branch_pcts.append(b_pct)
         func_pcts.append(f_pct)
+
+        l_cnt = _parse_count_cell(m.group(3))
+        s_cnt = _parse_count_cell(m.group(5))
+        b_cnt = _parse_count_cell(m.group(7))
+        f_cnt = _parse_count_cell(m.group(9))
+        if l_cnt and s_cnt and b_cnt and f_cnt:
+            tot["lh"] += l_cnt[0]
+            tot["lf"] += l_cnt[1]
+            tot["sh"] += s_cnt[0]
+            tot["sf"] += s_cnt[1]
+            tot["bh"] += b_cnt[0]
+            tot["bf"] += b_cnt[1]
+            tot["fh"] += f_cnt[0]
+            tot["ff"] += f_cnt[1]
+        else:
+            have_counts = False
 
         if l_pct == 0.0 and f_pct == 0.0:
             zero_cov.append(fname)
@@ -163,18 +201,20 @@ def _parse_forge_coverage(
             low_branch.append(fname)
 
     if lines_pcts:
-        cov.linePercent = round(
-            sum(lines_pcts) / len(lines_pcts), 2
-        )
-        cov.statementPercent = round(
-            sum(stmts_pcts) / len(stmts_pcts), 2
-        )
-        cov.branchPercent = round(
-            sum(branch_pcts) / len(branch_pcts), 2
-        )
-        cov.functionPercent = round(
-            sum(func_pcts) / len(func_pcts), 2
-        )
+        if have_counts:
+            # Count-weighted aggregation — a small file no longer weighs the
+            # same as a large one, matching forge's Total and the LCOV path
+            # (`records_to_test_coverage`). (#1808)
+            cov.linePercent = round(tot["lh"] / tot["lf"] * 100, 2) if tot["lf"] else 0.0
+            cov.statementPercent = round(tot["sh"] / tot["sf"] * 100, 2) if tot["sf"] else 0.0
+            cov.branchPercent = round(tot["bh"] / tot["bf"] * 100, 2) if tot["bf"] else 0.0
+            cov.functionPercent = round(tot["fh"] / tot["ff"] * 100, 2) if tot["ff"] else 0.0
+        else:
+            # Fallback: no parseable counts — unweighted per-file mean.
+            cov.linePercent = round(sum(lines_pcts) / len(lines_pcts), 2)
+            cov.statementPercent = round(sum(stmts_pcts) / len(stmts_pcts), 2)
+            cov.branchPercent = round(sum(branch_pcts) / len(branch_pcts), 2)
+            cov.functionPercent = round(sum(func_pcts) / len(func_pcts), 2)
 
     cov.zeroCoverage = zero_cov
     cov.lowBranchCoverage = low_branch
@@ -222,30 +262,117 @@ def _run_bulloak_check(
 # ── untested path detection ───────────────────────────────────────────────
 
 
+# Common test-file affix tokens that don't identify the contract-under-test;
+# tolerated at the leading/trailing edge when matching a test-file name to a
+# scope contract (e.g. ``VaultInvariant`` → ``Vault``). (#1808)
+_TEST_AFFIX_TOKENS = frozenset({
+    "test", "tests", "spec", "specs", "t", "invariant", "invariants",
+    "fuzz", "handler", "handlers", "harness", "mock", "mocks", "scenario",
+})
+
+_TOKEN_HUMP = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z0-9]+|[A-Z]+")
+
+
+def _camel_tokens(identifier: str) -> list[str]:
+    """Split a camelCase / snake_case / path-ish identifier into ordered,
+    lowercase word tokens (e.g. ``testBridgeDeposit`` → ``[test, bridge,
+    deposit]``)."""
+    tokens: list[str] = []
+    for part in re.split(r"[^0-9A-Za-z]+", identifier):
+        if not part:
+            continue
+        tokens.extend(h.lower() for h in _TOKEN_HUMP.findall(part))
+    return tokens
+
+
+def _seq_contains(needle: list[str], hay: list[str]) -> bool:
+    """True if ``needle`` occurs as a contiguous token subsequence of ``hay``."""
+    n = len(needle)
+    if not n or n > len(hay):
+        return False
+    return any(hay[i:i + n] == needle for i in range(len(hay) - n + 1))
+
+
+def _seq_is_prefix_or_suffix(needle: list[str], hay: list[str]) -> bool:
+    """True if ``needle`` is a token-prefix or token-suffix of ``hay``."""
+    n = len(needle)
+    if not n or n > len(hay):
+        return False
+    return hay[:n] == needle or hay[-n:] == needle
+
+
+def _file_names_contract(contract_tokens: list[str], file_tokens: list[str]) -> bool:
+    """True if a test file's tokens name the contract (prefix/suffix), tolerating
+    a single leading or trailing test-affix token."""
+    if _seq_is_prefix_or_suffix(contract_tokens, file_tokens):
+        return True
+    if file_tokens and file_tokens[0] in _TEST_AFFIX_TOKENS:
+        if _seq_is_prefix_or_suffix(contract_tokens, file_tokens[1:]):
+            return True
+    if file_tokens and file_tokens[-1] in _TEST_AFFIX_TOKENS:
+        if _seq_is_prefix_or_suffix(contract_tokens, file_tokens[:-1]):
+            return True
+    return False
+
+
+def _normalize_zero_coverage(
+    zero_coverage: list[str], scope_contracts: list[str],
+) -> list[str]:
+    """Map forge zero-coverage identifiers onto their scope-contract paths by
+    basename so the returned paths line up with ``scope.contracts``. (#1808)"""
+    if not scope_contracts:
+        return sorted(set(zero_coverage))
+    scope_set = set(scope_contracts)
+    # basename → scope path, but only for basenames that are UNIQUE within scope;
+    # an ambiguous basename (``src/v1/Vault.sol`` vs ``src/v2/Vault.sol``) must not
+    # silently misattribute a zero-coverage report to the wrong directory. (#1808)
+    base_counts: dict[str, int] = {}
+    for c in scope_contracts:
+        base_counts[Path(c).name] = base_counts.get(Path(c).name, 0) + 1
+    by_base = {Path(c).name: c for c in scope_contracts if base_counts[Path(c).name] == 1}
+    normalized: list[str] = []
+    for z in zero_coverage:
+        if z in scope_set:                       # exact path match wins
+            normalized.append(z)
+        else:                                    # else unique-basename map, or keep as-is
+            normalized.append(by_base.get(Path(z).name, z))
+    return sorted(set(normalized))
+
+
 def _determine_untested(
     scope_contracts: list[str],
     zero_coverage: list[str],
     scans: list[_TestFileScan],
 ) -> list[str]:
     """Return scope contracts with zero coverage or no test file referencing them."""
-    # If forge coverage data exists, use it as authoritative source
+    # If forge coverage data exists, use it as authoritative source (normalized
+    # onto scope-contract paths so the result lines up with the scope).
     if zero_coverage:
-        return sorted(set(zero_coverage))
+        return _normalize_zero_coverage(zero_coverage, scope_contracts)
 
-    # Heuristic fallback: check whether any test file/name references each contract
+    # Heuristic fallback: check whether any test file/name references each
+    # contract. Match on whole word tokens rather than a raw substring so that
+    # e.g. ``Vault.sol`` is not deemed tested by ``test/OtherVaultThing.t.sol``
+    # (which merely *contains* "vault"). (#1808)
     if not scope_contracts:
         return []
 
-    test_tokens: set[str] = set()
+    name_token_lists: list[list[str]] = []
+    file_token_lists: list[list[str]] = []
     for scan in scans:
         for tn in scan.test_names:
-            test_tokens.add(tn.lower())
-        test_tokens.add(scan.path.lower())
+            name_token_lists.append(_camel_tokens(tn))
+        file_token_lists.append(_camel_tokens(Path(scan.path).stem))
 
     untested: list[str] = []
     for contract in scope_contracts:
-        stem = Path(contract).stem.lower()
-        if not any(stem in tok for tok in test_tokens):
+        c_tokens = _camel_tokens(Path(contract).stem)
+        referenced = any(
+            _seq_contains(c_tokens, nt) for nt in name_token_lists
+        ) or any(
+            _file_names_contract(c_tokens, ft) for ft in file_token_lists
+        )
+        if not referenced:
             untested.append(contract)
     return sorted(set(untested))
 
@@ -436,7 +563,9 @@ def run_test_scan(
         _log(f"found {len(tree_files)} .tree files (skipping bulloak check)")
 
     # ── untested paths ──────────────────────────────────────────────────
-    scope_contracts = fingerprint.get("scope", {}).get("contracts", [])
+    # `or {}` guards an explicit ``"scope": null`` in fingerprint.json, which
+    # would otherwise raise AttributeError on ``.get("contracts", ...)``.
+    scope_contracts = (fingerprint.get("scope") or {}).get("contracts", [])
     untested = _determine_untested(scope_contracts, zero_cov, scans)
 
     # ── formal spec / invariant artifact detection ──────────────────────
@@ -525,28 +654,44 @@ def _scan_rs_test_file(fpath: Path, rel: str) -> _RsTestFileScan:
     )
 
 
+# Build/vendored/dependency directories to skip when scanning a cargo
+# workspace for inline test modules — avoids many full-file reads on
+# vendored crates. (#1808)
+_RS_PRUNE_DIRS = frozenset({
+    "target", "node_modules", ".cargo", ".git", "vendor",
+})
+
+
 def _find_rs_test_files(repo: Path) -> list[Path]:
     """Collect Rust test files from test directories and inline test modules."""
     files: list[Path] = []
+    seen: set[Path] = set()  # O(1) membership instead of O(n) list scan (#1808)
+
+    def _add(path: Path) -> None:
+        if path not in seen:
+            seen.add(path)
+            files.append(path)
+
     # Test directories
     for name in ("test", "tests", "t"):
         d = repo / name
         if d.is_dir():
-            files.extend(d.rglob("*.rs"))
+            for rs in d.rglob("*.rs"):
+                _add(rs)
     # Files containing #[cfg(test)] in source directories
     for rs_file in repo.rglob("*.rs"):
         parts = rs_file.relative_to(repo).parts
-        if "target" in parts:
+        if any(p in _RS_PRUNE_DIRS for p in parts):
             continue
-        if rs_file in files:
+        if rs_file in seen:
             continue
         try:
             text = rs_file.read_text(errors="replace")
         except OSError:
             continue
         if _RS_CFG_TEST.search(text) or _RS_TEST_FUNC.search(text):
-            files.append(rs_file)
-    return sorted(set(files))
+            _add(rs_file)
+    return sorted(files)
 
 
 def _run_soroban_test_scan(

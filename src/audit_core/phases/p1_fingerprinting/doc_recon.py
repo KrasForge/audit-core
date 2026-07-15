@@ -65,7 +65,9 @@ def _scan_todo_fixme_hack(repo: Path) -> list[str]:
         src = repo / d
         if not src.is_dir():
             continue
+        found_sol = False
         for sol in src.rglob("*.sol"):
+            found_sol = True
             try:
                 text = sol.read_text(errors="replace")
             except OSError:
@@ -78,7 +80,8 @@ def _scan_todo_fixme_hack(repo: Path) -> list[str]:
                     except ValueError:
                         rel = sol.name
                     hits.append(f"{rel}:{i}: {line.strip()}")
-        break  # only process first found source dir
+        if found_sol:
+            break  # stop at the first dir that actually holds .sol files
     return hits
 
 
@@ -158,10 +161,12 @@ def _scan_todo_fixme_hack_rs(repo: Path) -> list[str]:
         src = repo / d
         if not src.is_dir():
             continue
+        found_rs = False
         for rs in src.rglob("*.rs"):
             parts = rs.relative_to(repo).parts
             if "target" in parts:
                 continue
+            found_rs = True
             try:
                 text = rs.read_text(errors="replace")
             except OSError:
@@ -174,7 +179,8 @@ def _scan_todo_fixme_hack_rs(repo: Path) -> list[str]:
                     except ValueError:
                         rel = rs.name
                     hits.append(f"{rel}:{i}: {line.strip()}")
-        break  # only process first found source dir
+        if found_rs:
+            break  # stop at the first dir that actually holds (non-target) .rs files
     return hits
 
 
@@ -247,6 +253,7 @@ def run_doc_recon(
     has_git = (repo / ".git").is_dir()
     recent: list[str] = []
     contrib_count = 0
+    changelog = ""
     if has_git:
         recent = _git_recent_changes(repo)
         contrib_count = _git_contributor_count(repo)
@@ -260,9 +267,10 @@ def run_doc_recon(
             f"{len(todos)} TODO/FIXME/HACK markers"
         )
 
-        # git-cliff
+        # git-cliff (persisted to raw/git-cliff.txt inside; keep the return so
+        # the changelog can be surfaced to recon.json consumers below)
         if not skip_tools:
-            _run_git_cliff(repo, output_dir)
+            changelog = _run_git_cliff(repo, output_dir)
     else:
         _log(
             f"no .git directory — skipping git history "
@@ -281,6 +289,28 @@ def run_doc_recon(
         f"spec-drift: readme={recon.specDriftSources.readme or '(none)'}, "
         f"whitepaper={recon.specDriftSources.whitepaper or '(none)'}"
     )
+
+    # ── collected docs (README/whitepaper) for downstream spec-drift ────
+    # Concatenated documentation context, persisted to raw/collected-docs.txt
+    # so later phases (and the LLM reasoning layer) have the spec text on hand.
+    docs = _collect_docs(repo, recon.specDriftSources)
+    save_raw(output_dir, "collected-docs", docs)
+
+    # ── recon summary → notes ────────────────────────────────────────────
+    # Surface the collected-docs and changelog *availability* into recon.json
+    # for its consumers; the full payloads live under raw/ (kept out of the
+    # artefact to avoid bloating it).
+    summary_parts: list[str] = []
+    if docs:
+        summary_parts.append(
+            f"collected {len(docs)} chars of docs (raw/collected-docs.txt)"
+        )
+    if changelog:
+        summary_parts.append(
+            f"changelog: {len(changelog.splitlines())} lines (raw/git-cliff.txt)"
+        )
+    if summary_parts:
+        recon.notes = "; ".join(summary_parts)
 
     # ── bounty program heuristic ────────────────────────────────────────
     bounty_indicators = [

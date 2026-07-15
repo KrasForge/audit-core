@@ -898,7 +898,11 @@ _APPROVAL_CALL_PATTERN = re.compile(
     r"\s*\(\s*"
     r"([^,)]+)"        # spender (first arg — no commas or parens)
     r"(?:\s*,\s*"
-    r"((?:[^()]+|\([^)]*\))+))?"  # amount (second arg — allows nested parens)
+    # amount (second arg — allows nested parens). Unrolled form (no `(a+)+`
+    # nesting) so an unbalanced/unclosed paren in the amount can't trigger
+    # catastrophic-backtracking ReDoS — this pure-Python regex runs over the
+    # whole file and is not covered by the subprocess timeout guard. (#1763)
+    r"([^()]*(?:\([^)]*\)[^()]*)*))?"
     r"\s*\)",
 )
 
@@ -1317,9 +1321,14 @@ def _build_signature_semantics(
             elif e.category == "replay":
                 replay.append(e)
 
-    # Cross-file malleability analysis: files with ecrecover but no guard
+    # Cross-file malleability analysis: files with raw ecrecover but no guard.
+    # Gate on RAW builtin ecrecover (has_raw_ecrecover), not has_ecrecover —
+    # the latter is also true for OZ's safe ECDSA.recover / SignatureChecker,
+    # so gating on it re-introduced the #905 false positive (a contract using
+    # only ECDSA.recover, with OZ in the excluded lib/, got a spurious HIGH
+    # even though the line-level scan tags OZ usage as info). (#1763)
     for r in results:
-        if r.has_ecrecover and not r.has_malleability_guard:
+        if r.has_raw_ecrecover and not r.has_malleability_guard:
             key = (r.path, 0, "malleability")
             if key not in seen:
                 seen.add(key)
@@ -1327,7 +1336,7 @@ def _build_signature_semantics(
                     file=r.path, line=0, category="malleability",
                     pattern="ecrecover without s-value check",
                     risk="high",
-                    note="ecrecover/ECDSA.recover used without signature malleability guard",
+                    note="raw ecrecover used without signature malleability guard",
                 ))
 
     return SignatureSemantics(
@@ -1419,6 +1428,7 @@ class _FileScanResult:
         default_factory=list,
     )
     has_ecrecover: bool = False
+    has_raw_ecrecover: bool = False
     has_erc1271: bool = False
     has_permit: bool = False
     has_malleability_guard: bool = False
@@ -1575,8 +1585,17 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
             continue
         for m in MAGIC_NUMBER_PATTERN.finditer(stripped):
             num = m.group(1)
-            # Skip common non-magic: years, solidity versions, timestamps in pragmas
-            if int(num) in (2025, 2026, 2027) or "pragma" in stripped:
+            # Skip common non-magic: solidity versions / timestamps in pragmas.
+            if "pragma" in stripped:
+                continue
+            # Skip years, but guard int() — a pathologically long decimal literal
+            # (>= 4300 digits) would otherwise raise ValueError under the int-str
+            # conversion limit and abort the whole scan; skip such a literal
+            # rather than let it propagate. (#1763)
+            try:
+                if int(num) in (2025, 2026, 2027):
+                    continue
+            except ValueError:
                 continue
             if num not in result.magic_numbers:
                 result.magic_numbers.append(num)
@@ -1622,9 +1641,16 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
     result.aggregator_count = len(set(agg_matches)) if agg_matches else (
         len(AGGREGATOR_DECL_PATTERN.findall(text))
     )
-    # Count unique aggregator *variable declarations* (not just type mentions)
+    # Count unique aggregator *variable declarations* (not just type mentions).
+    # Allow visibility plus `immutable`/`constant` qualifiers in any order/count
+    # so `AggregatorV3Interface immutable priceFeed` captures the var name, not
+    # the `immutable` keyword — otherwise multiple immutable feeds all capture
+    # "immutable", collapse to one, and the multi-oracle (>= 2) check never
+    # fires (false negative). (#1763)
     agg_vars = re.findall(
-        r"AggregatorV[23](?:V3)?Interface\s+(?:public\s+|private\s+|internal\s+)?(\w+)",
+        r"AggregatorV[23](?:V3)?Interface\s+"
+        r"(?:public\s+|private\s+|internal\s+|immutable\s+|constant\s+)*"
+        r"(\w+)",
         text,
     )
     result.aggregator_count = len(set(agg_vars)) if agg_vars else (
@@ -1640,7 +1666,13 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
 
     # 4.6 TWAP short window
     for m in TWAP_SHORT_WINDOW_PATTERN.finditer(text):
-        window = int(m.group(2))
+        # Guard int() — a pathologically long literal (>= 4300 digits) would
+        # raise ValueError under the int-str conversion limit and abort the
+        # scan; skip it (it can't be a short window anyway). (#1763)
+        try:
+            window = int(m.group(2))
+        except ValueError:
+            continue
         if window < 1800:
             result.twap_short_windows.append(f"{m.group(1)}({window}s)")
 
@@ -1681,6 +1713,7 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
     # F5: Signature / Permit / Intent semantics
     result.signature_entries = _scan_signature_semantics(text, rel)
     result.has_ecrecover = bool(ECRECOVER_PATTERN.search(text))
+    result.has_raw_ecrecover = bool(RAW_ECRECOVER_PATTERN.search(text))
     result.has_erc1271 = bool(ERC1271_PATTERN.search(text))
     result.has_permit = bool(PERMIT_PATTERN.search(text))
     result.has_malleability_guard = bool(SIG_MALLEABILITY_PATTERN.search(text))
@@ -2223,9 +2256,12 @@ SOROBAN_UNCHECKED_ARITH_PATTERN = re.compile(
     r"(\w+)\s*[+\-*/]\s*(\w+)\s*(?:as\s+(?:u64|u128|i64|i128))?",
 )
 
-# Soroban panic/unwrap in value paths (DoS risk)
+# Soroban panic/unwrap in value paths (DoS risk). No trailing \b: it would sit
+# right after `!`/`)`/`(`, which are non-word chars typically followed by more
+# non-word chars in real code, so the boundary always failed and panic_count was
+# effectively always 0. (#1763)
 SOROBAN_PANIC_VALUE_PATTERN = re.compile(
-    r"\b(panic!|unwrap\(\)|expect\()\b",
+    r"\b(panic!|unwrap\(\)|expect\()",
 )
 
 # Soroban storage access (value custody indicator)
@@ -2249,6 +2285,42 @@ class _RsValueFlowResult:
     storage_accesses: int = 0
 
 
+# `#[cfg(test)] mod … {` — the opening of a Rust test module.
+_RS_TEST_MOD_PATTERN = re.compile(r"#\[cfg\(test\)\]\s*mod\s+\w+\s*\{")
+
+
+def _strip_rs_test_modules(text: str) -> str:
+    """Remove ``#[cfg(test)] mod … { … }`` blocks, balancing braces.
+
+    A greedy ``#\\[cfg\\(test\\)\\]…\\{.*`` DOTALL strip deletes from the first
+    test module to EOF, silently dropping any production code (or a second test
+    module) that follows it — under-reporting value functions / transfers /
+    custody for that file. Balance the braces so only each test module's own
+    body is removed. (#1763)
+    """
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    for m in _RS_TEST_MOD_PATTERN.finditer(text):
+        if m.start() < pos:
+            continue  # match sits inside an already-removed block
+        out.append(text[pos:m.start()])
+        depth = 0
+        i = m.end() - 1  # index of the opening `{`
+        while i < n:
+            c = text[i]
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+        pos = i + 1  # resume just past the closing `}` (or EOF if unbalanced)
+    out.append(text[pos:])
+    return "".join(out)
+
+
 def _scan_rs_value_flow(path: Path, rel: str) -> _RsValueFlowResult:
     """Scan a single Rust/Soroban file for value-flow patterns."""
     result = _RsValueFlowResult(path=rel)
@@ -2257,8 +2329,8 @@ def _scan_rs_value_flow(path: Path, rel: str) -> _RsValueFlowResult:
     except OSError:
         return result
 
-    # Strip test modules
-    text = re.sub(r"#\[cfg\(test\)\]\s*mod\s+\w+\s*\{.*", "", text, flags=re.DOTALL)
+    # Strip test modules (brace-balanced — keeps trailing production code)
+    text = _strip_rs_test_modules(text)
 
     for m in SOROBAN_VALUE_FN_PATTERN.finditer(text):
         fn = m.group(1)

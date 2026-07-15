@@ -7,6 +7,8 @@ from pathlib import Path
 import pytest
 
 from audit_core.phases.p1_fingerprinting.composability_detectors import (
+    find_manipulation_sensitive_arithmetic,
+    find_token_compatibility_gaps,
     run_read_only_reentrancy_scan,
     run_return_value_assumptions,
     run_token_compatibility_matrix,
@@ -527,3 +529,119 @@ class TestTokenCompatibilityGapsSummary:
     def test_fully_safe_protocol_reports_zero_gaps(self, tmp_path, monkeypatch):
         res = self._run_with_tcm(tmp_path, monkeypatch, analysed=5, fully=5)
         assert res["summary"]["tokenCompatibilityGaps"] == 0
+
+
+# ===========================================================================
+# #1818 — same-family dep versions must not double-count to "critical",
+#         and the dead individual-scan helpers must not crash on the
+#         aggregate shape.
+# ===========================================================================
+
+
+class TestSameFamilyDepsNotCritical:
+    """#1818 — two *versions* of one protocol are a single risk family, so a
+    view that matches both must not escalate from "high" to "critical"."""
+
+    def test_two_versions_of_one_protocol_is_high(self):
+        attack = {"dependencies": [
+            {"name": "uniswap-v2", "bugFamilies": []},
+            {"name": "uniswap-v3", "bugFamilies": []},
+        ]}
+        ro = {"readOnlyReentrancy": [
+            {"viewFunction": "Pool.getUniswapPrice",
+             "readsSlots": ["uniswapPair"], "note": ""},
+        ]}
+        out = score_ro_reentrancy_exposure(ro, attack)
+        # Both dep names correlate to the function (both key to "uniswap")...
+        assert set(out[0]["matchedDeps"]) == {"uniswap-v2", "uniswap-v3"}
+        # ...but they are one family, so risk is "high", not "critical".
+        assert out[0]["riskScore"] == "high"
+
+    def test_two_distinct_families_still_critical(self):
+        # Regression guard: genuinely different families still escalate.
+        attack = {"dependencies": [
+            {"name": "curve-fi", "bugFamilies": []},
+            {"name": "uniswap-v3", "bugFamilies": []},
+        ]}
+        ro = {"readOnlyReentrancy": [
+            {"viewFunction": "Router.quote",
+             "readsSlots": ["curvePool", "uniswapPair"], "note": ""},
+        ]}
+        out = score_ro_reentrancy_exposure(ro, attack)
+        assert set(out[0]["matchedDeps"]) == {"curve-fi", "uniswap-v3"}
+        assert out[0]["riskScore"] == "critical"
+
+
+class TestDeadHelperShapeGuards:
+    """#1818 — find_* helpers consume the individual-scan shape; handing them
+    the aggregate shape (nested dict under the same key) must degrade to [] and
+    not crash on `str.get`."""
+
+    def test_manipulation_helper_no_crash_on_aggregate(self):
+        aggregate = {
+            "returnValueAssumptions": {
+                "returnValueAssumptions": [
+                    {"file": "a.sol", "line": 1, "externalCall": "x.y()",
+                     "returnHandling": "arithmetic", "risk": "high", "note": ""},
+                ],
+                "summary": {"total": 1},
+            },
+        }
+        # Before the guard this iterated dict keys and raised AttributeError.
+        assert find_manipulation_sensitive_arithmetic(aggregate, {}) == []
+
+    def test_token_gaps_helper_no_crash_on_aggregate(self):
+        aggregate = {
+            "tokenCompatibilityMatrix": {
+                "tokenCompatibilityMatrix": [
+                    {"function": "deposit", "file": "a.sol",
+                     "feeOnTransfer": {"safe": False}},
+                ],
+                "summary": {"functionsAnalysed": 1},
+            },
+        }
+        assert find_token_compatibility_gaps(aggregate, {}) == []
+
+    def test_manipulation_helper_still_works_on_individual_shape(self):
+        composability = {"returnValueAssumptions": [
+            {"file": "src/Vault.sol", "line": 10,
+             "externalCall": "oracle.latestAnswer()",
+             "returnHandling": "arithmetic", "risk": "high", "note": "n"},
+            {"file": "src/Safe.sol", "line": 5, "externalCall": "x.y()",
+             "returnHandling": "checked", "risk": "low", "note": ""},
+        ]}
+        value_flow = {"valueCustody": {"direct": ["src/Vault.sol"]}}
+        out = find_manipulation_sensitive_arithmetic(composability, value_flow)
+        assert len(out) == 1
+        assert out[0]["returnHandling"] == "arithmetic"
+        assert out[0]["custodyConfirmed"] is True
+
+    def test_token_gaps_helper_still_works_on_individual_shape(self):
+        token_compat = {"tokenCompatibilityMatrix": [
+            {"function": "deposit", "file": "src/Vault.sol",
+             "feeOnTransfer": {"safe": False, "pattern": ""},
+             "rebasing": {"safe": True, "pattern": ""},
+             "erc777Callback": {"safe": True, "pattern": ""}},
+            {"function": "safe", "file": "src/Safe.sol",
+             "feeOnTransfer": {"safe": True, "pattern": ""},
+             "rebasing": {"safe": True, "pattern": ""},
+             "erc777Callback": {"safe": True, "pattern": ""}},
+        ]}
+        value_flow = {"valueCustody": {"direct": ["src/Vault.sol"]}}
+        out = find_token_compatibility_gaps(token_compat, value_flow)
+        assert len(out) == 1
+        assert out[0]["function"] == "deposit"
+        assert out[0]["dangerousProperties"] == ["feeOnTransfer"]
+        assert out[0]["inCustody"] is True
+
+
+class TestOutputDirIgnored:
+    """#1818 (info) — output_dir is accepted for signature parity with the
+    CLI/MCP wrapper and must not change the result or crash."""
+
+    def test_output_dir_accepted_and_ignored(self, unsafe_repo: Path) -> None:
+        without = run_return_value_assumptions(unsafe_repo, {})
+        with_dir = run_return_value_assumptions(
+            unsafe_repo, {}, output_dir=unsafe_repo / "does-not-exist",
+        )
+        assert without == with_dir

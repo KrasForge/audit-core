@@ -7,8 +7,11 @@ from unittest.mock import patch
 
 from audit_core.models import VisualizationEntry, Visualizations
 from audit_core.phases.p1_fingerprinting.source_level_arch_viz import (
+    _generate_soroban_mermaid_call_graph,
+    _run_soroban_arch_viz,
     _scope_contracts,
     find_source_root,
+    run_forge_flatten,
     run_slither_call_graph,
     run_slither_inheritance_graph,
     run_sol2seq,
@@ -445,3 +448,170 @@ class TestModelSerialization:
         assert d["inheritanceGraphs"] == []
         assert d["sequenceDiagrams"] == []
         assert d["notes"] == ""
+
+
+# ── #1768 regressions ───────────────────────────────────────────────────────
+
+_MOD = "audit_core.phases.p1_fingerprinting.source_level_arch_viz"
+
+
+class TestPerFileNameCollision:
+    """#1768 MEDIUM: per-file outputs must not collide on basename."""
+
+    @patch(f"{_MOD}.run")
+    @patch(f"{_MOD}.which", return_value=True)
+    def test_solgraph_no_basename_collision(self, mock_which, mock_run, tmp_path):
+        # Same basename in two directories used to both write solgraph/Vault.dot.
+        _make_sol(tmp_path, "src/v1/Vault.sol")
+        _make_sol(tmp_path, "src/v2/Vault.sol")
+        out_dir = tmp_path / "viz"
+        out_dir.mkdir()
+        mock_run.return_value = _fake_run_ok("digraph { f1 -> f2 }")
+
+        entries = run_solgraph(tmp_path, tmp_path / "src", out_dir)
+
+        assert len(entries) == 2
+        # Distinct output paths, and both files actually survive on disk.
+        assert len({e.path for e in entries}) == 2
+        assert len(list((out_dir / "solgraph").glob("*.dot"))) == 2
+
+    @patch(f"{_MOD}.run")
+    @patch(f"{_MOD}.which", return_value=True)
+    def test_sol2seq_no_basename_collision(self, mock_which, mock_run, tmp_path):
+        _make_sol(tmp_path, "interfaces/IERC20.sol")
+        _make_sol(tmp_path, "mocks/IERC20.sol")
+        out_dir = tmp_path / "viz"
+        out_dir.mkdir()
+        mock_run.return_value = _fake_run_ok("sequenceDiagram\nA->>B: call")
+
+        entries = run_sol2seq(tmp_path, tmp_path, out_dir)
+
+        assert len(entries) == 2
+        assert len({e.path for e in entries}) == 2
+        assert len(list((out_dir / "sol2seq").glob("*.mmd"))) == 2
+
+    @patch(f"{_MOD}.run")
+    @patch(f"{_MOD}.which", return_value=True)
+    def test_forge_flatten_no_basename_collision(self, mock_which, mock_run, tmp_path):
+        _make_sol(tmp_path, "src/v1/Vault.sol")
+        _make_sol(tmp_path, "src/v2/Vault.sol")
+        out_dir = tmp_path / "viz"
+        out_dir.mkdir()
+
+        def _side_effect(cmd, cwd, timeout):
+            out_path = Path(cmd[cmd.index("--output") + 1])
+            out_path.write_text("// flattened")
+            return _fake_run_ok("ok")
+
+        mock_run.side_effect = _side_effect
+
+        entries = run_forge_flatten(tmp_path, tmp_path / "src", out_dir)
+
+        assert len(entries) == 2
+        assert len({e.path for e in entries}) == 2
+        assert len(list((out_dir / "flattened").glob("*.flat.sol"))) == 2
+
+
+class TestSuryaDependencyFilter:
+    """#1768 LOW: surya argv must exclude vendored-dependency dirs."""
+
+    @patch(f"{_MOD}.run")
+    @patch(f"{_MOD}.which", return_value=True)
+    def test_surya_graph_excludes_dependency_dirs(self, mock_which, mock_run, tmp_path):
+        # find_source_root falls back to repo → rglob would otherwise pull in deps.
+        _make_sol(tmp_path, "Core.sol")
+        _make_sol(tmp_path, "lib/forge-std/Std.sol")
+        _make_sol(tmp_path, "node_modules/oz/ERC20.sol")
+        _make_sol(tmp_path, "out/Compiled.sol")
+        out_dir = tmp_path / "viz"
+        out_dir.mkdir()
+        mock_run.return_value = _fake_run_ok("digraph { A -> B }")
+
+        run_surya_graph(tmp_path, tmp_path, out_dir)
+
+        cmd = mock_run.call_args[0][0]
+        joined = " ".join(cmd)
+        assert "Core.sol" in joined
+        assert "forge-std" not in joined
+        assert "node_modules" not in joined
+        assert "/out/" not in joined
+
+    @patch(f"{_MOD}.run")
+    @patch(f"{_MOD}.which", return_value=True)
+    def test_surya_inheritance_excludes_dependency_dirs(self, mock_which, mock_run, tmp_path):
+        _make_sol(tmp_path, "Core.sol")
+        _make_sol(tmp_path, "lib/forge-std/Std.sol")
+        out_dir = tmp_path / "viz"
+        out_dir.mkdir()
+        mock_run.return_value = _fake_run_ok("digraph { A -> B }")
+
+        run_surya_inheritance(tmp_path, tmp_path, out_dir)
+
+        joined = " ".join(mock_run.call_args[0][0])
+        assert "Core.sol" in joined
+        assert "forge-std" not in joined
+
+
+class TestMermaidCallGraphEscaping:
+    """#1768 LOW: call-graph node ids/labels built from raw stems must be
+    sanitized/escaped."""
+
+    def test_node_ids_and_labels_sanitized(self, tmp_path):
+        import re as _re
+
+        # A file whose stem contains a quote is valid on Linux; unescaped it
+        # would inject `a")["a")"]` and break the Mermaid diagram.
+        weird = tmp_path / 'a").rs'
+        weird.write_text("pub fn f() { invoke_contract(); }\n")
+
+        result = _generate_soroban_mermaid_call_graph(tmp_path, [weird])
+
+        assert result  # an edge (caller -> invoke_contract) was produced
+        assert 'a")["a")"]' not in result          # no raw injection
+        assert "#quot;" in result                    # the quote was escaped
+        # Every node-declaration line must use a Mermaid-safe identifier.
+        for line in result.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped == "flowchart TD" or "-->" in stripped:
+                continue
+            m = _re.match(r"([^\[\s]+)\[", stripped)
+            assert m, stripped
+            assert _re.fullmatch(r"[A-Za-z0-9_]+", m.group(1)), m.group(1)
+
+
+class TestSorobanCargoCallStack:
+    """#1768 MEDIUM: cargo-call-stack entry path must be relative to
+    output_dir (like its siblings), not repo."""
+
+    @patch(f"{_MOD}.run")
+    @patch(f"{_MOD}.which")
+    def test_cargo_path_relative_to_output_dir(self, mock_which, mock_run, tmp_path):
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        out = repo / "audit-output"
+        mock_which.side_effect = lambda tool: tool == "cargo-call-stack"
+        mock_run.return_value = _fake_run_ok("digraph { A -> B }")
+
+        result = _run_soroban_arch_viz(repo, {}, {}, {}, output_dir=out)
+
+        cargo = [e for e in result.callGraphs if e.tool == "cargo-call-stack"]
+        assert len(cargo) == 1
+        # Sibling entries use relative_to(output_dir); this must match.
+        assert cargo[0].path == "visualizations/cargo-call-stack.dot"
+
+    @patch(f"{_MOD}.run")
+    @patch(f"{_MOD}.which")
+    def test_cargo_output_dir_outside_repo_no_crash(self, mock_which, mock_run, tmp_path):
+        # With output_dir outside repo, relative_to(repo) used to raise
+        # ValueError and crash the whole Soroban viz.
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        out = tmp_path / "external-output"
+        mock_which.side_effect = lambda tool: tool == "cargo-call-stack"
+        mock_run.return_value = _fake_run_ok("digraph { A -> B }")
+
+        result = _run_soroban_arch_viz(repo, {}, {}, {}, output_dir=out)
+
+        cargo = [e for e in result.callGraphs if e.tool == "cargo-call-stack"]
+        assert len(cargo) == 1
+        assert cargo[0].path == "visualizations/cargo-call-stack.dot"

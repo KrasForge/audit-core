@@ -147,6 +147,23 @@ _TYPE_ALIASES = {"uint": "uint256", "int": "int256", "byte": "bytes1"}
 _FUNC_RE = re.compile(r"function\s+(\w+)\s*\(([^)]*)\)([^{;]*)", re.DOTALL)
 _DECL_RE = re.compile(r"\b(?:abstract\s+contract|contract|library|interface)\s+(\w+)")
 
+# Visibility is decided by the modifier span *before* any ``returns(...)`` clause
+# and matched on word boundaries, so a return parameter named ``externalId`` (or
+# a modifier argument) does not make an ``internal`` function look external.
+_RETURNS_RE = re.compile(r"\breturns\b")
+_VISIBILITY_RE = re.compile(r"\b(?:public|external)\b")
+
+
+def _is_externally_visible(mods: str) -> bool:
+    """True if a function's modifier span declares public/external visibility.
+
+    Only the text before a ``returns(...)`` clause is inspected and the keywords
+    are matched on word boundaries, so a substring inside a return-parameter name
+    (``externalId``) or a modifier argument is not mistaken for the visibility.
+    """
+    head = _RETURNS_RE.split(mods, 1)[0]
+    return bool(_VISIBILITY_RE.search(head))
+
 
 @dataclass(frozen=True)
 class ForkMatch:
@@ -172,23 +189,61 @@ class ForkMatch:
         }
 
 
-def _canonical_type(token: str) -> str:
-    """Normalise a Solidity parameter type token to its ABI form."""
+# User-defined types that ABI-encode as an elementary type: contract/interface/
+# library references encode as ``address`` and enums as ``uint8``.
+_UDT_ADDRESS_RE = re.compile(
+    r"\b(?:abstract\s+contract|contract|library|interface)\s+(\w+)"
+)
+_UDT_ENUM_RE = re.compile(r"\benum\s+(\w+)")
+_UDT_TOKEN_RE = re.compile(r"(\w+)((?:\[[^\]]*\])*)$")
+
+
+def _user_defined_types(source_text: str) -> dict[str, str]:
+    """Map user-defined type names to their ABI-elementary encoding.
+
+    Contracts/interfaces/libraries ABI-encode as ``address`` and enums as
+    ``uint8``, so resolving them lets a signature like ``swap(IERC20,uint256)``
+    derive the ``swap(address,uint256)`` selector the registry stores. Structs
+    (which encode as tuples) are left unresolved -- the fork bases are built from
+    elementary-typed surfaces.
+    """
+    udts: dict[str, str] = {}
+    for m in _UDT_ADDRESS_RE.finditer(source_text):
+        udts[m.group(1)] = "address"
+    for m in _UDT_ENUM_RE.finditer(source_text):
+        udts[m.group(1)] = "uint8"
+    return udts
+
+
+def _canonical_type(token: str, udts: dict[str, str] | None = None) -> str:
+    """Normalise a Solidity parameter type token to its ABI form.
+
+    *udts* optionally maps user-defined type names to their ABI-elementary form
+    (see :func:`_user_defined_types`); when supplied, a declared name -- with any
+    array suffix (``IERC20[]`` -> ``address[]``) -- is resolved so the derived
+    selector matches the on-chain one.
+    """
     token = token.strip()
     for alias, full in _TYPE_ALIASES.items():
         if token == alias:
             return full
         if token.startswith(alias + "["):
             return full + token[len(alias):]
+    if udts:
+        m = _UDT_TOKEN_RE.match(token)
+        if m and m.group(1) in udts:
+            return udts[m.group(1)] + m.group(2)
     return token
 
 
-def _canonical_params(params: str) -> str:
+def _canonical_params(params: str, udts: dict[str, str] | None = None) -> str:
     """Canonicalise a parameter list to its ABI signature form.
 
     Strips names and data locations and normalises type aliases (``uint`` to
-    ``uint256``, etc.) so the derived selector matches the on-chain one. This is
-    a heuristic over elementary types, which is what fork bases are built from.
+    ``uint256``, etc.) so the derived selector matches the on-chain one. When
+    *udts* is supplied, user-defined types (contract/interface -> ``address``,
+    enum -> ``uint8``) are resolved too; otherwise this stays a heuristic over
+    elementary types, which is what fork bases are built from.
     """
     out: list[str] = []
     for raw in params.split(","):
@@ -196,7 +251,7 @@ def _canonical_params(params: str) -> str:
         if not p:
             continue
         token = p.split()[0]
-        out.append(_canonical_type(token))
+        out.append(_canonical_type(token, udts))
     return ",".join(out)
 
 
@@ -211,10 +266,11 @@ _PUBLIC_VAR_RE = re.compile(
 )
 
 
-def _mapping_getter_params(decl: str) -> str:
+def _mapping_getter_params(decl: str, udts: dict[str, str] | None = None) -> str:
     """Canonical parameter list of the getter a public mapping generates.
 
     ``mapping(address => mapping(address => uint))`` yields ``address,address``.
+    *udts* resolves a contract/enum key type to its ABI-elementary form.
     """
     params: list[str] = []
     s = decl.strip()
@@ -222,21 +278,25 @@ def _mapping_getter_params(decl: str) -> str:
         m = re.match(r"mapping\s*\(\s*(?P<k>[^=]+?)\s*=>\s*(?P<v>.+)\)\s*$", s)
         if not m:
             break
-        params.append(_canonical_type(m.group("k")))
+        params.append(_canonical_type(m.group("k"), udts))
         s = m.group("v").strip()
     return ",".join(params)
 
 
-def _public_var_signatures(source_text: str) -> list[str]:
+def _public_var_signatures(
+    source_text: str, udts: dict[str, str] | None = None,
+) -> list[str]:
     """Getter signatures generated by public state variables.
 
     Public state variables generate a getter that is part of the ABI selector
     surface, so they must be counted alongside explicit functions. Mappings take
     their key types as parameters and arrays take a ``uint256`` index.
     """
+    if udts is None:
+        udts = _user_defined_types(source_text)
     sigs: list[str] = []
     for m in _MAPPING_VAR_RE.finditer(source_text):
-        sigs.append(f"{m.group('name')}({_mapping_getter_params(m.group('decl'))})")
+        sigs.append(f"{m.group('name')}({_mapping_getter_params(m.group('decl'), udts)})")
     for m in _PUBLIC_VAR_RE.finditer(source_text):
         if "public" not in m.group("mods"):
             continue
@@ -253,6 +313,7 @@ def extract_selectors(source_text: str) -> tuple[str, ...]:
     surface as public variables) matches the registry.
     """
     out: list[str] = []
+    udts = _user_defined_types(source_text)
 
     def add(sig: str) -> None:
         sel = function_selector(sig)
@@ -261,10 +322,10 @@ def extract_selectors(source_text: str) -> tuple[str, ...]:
 
     for m in _FUNC_RE.finditer(source_text):
         name, params, mods = m.group(1), m.group(2), m.group(3)
-        if "external" not in mods and "public" not in mods:
+        if not _is_externally_visible(mods):
             continue
-        add(f"{name}({_canonical_params(params)})")
-    for sig in _public_var_signatures(source_text):
+        add(f"{name}({_canonical_params(params, udts)})")
+    for sig in _public_var_signatures(source_text, udts):
         add(sig)
     return tuple(out)
 
@@ -410,7 +471,12 @@ def _classify_replace(base_block: list[str], fork_block: list[str]) -> str:
 
 
 def _snippet(lines: list[str]) -> str:
-    text = " ".join(line.strip() for line in lines if line.strip())
+    # Strip each line's trailing ``//`` comment *before* collapsing to one
+    # string: risk_tags later runs a single-line ``//.*$`` over the snippet,
+    # which would otherwise blank everything after the first inline comment and
+    # zero the hunk's risk tags (see #1804).
+    stripped = (_LINE_COMMENT_RE.sub("", line).strip() for line in lines)
+    text = " ".join(s for s in stripped if s)
     return text[:200]
 
 

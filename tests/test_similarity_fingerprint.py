@@ -10,6 +10,7 @@ from audit_core.phases.p1_fingerprinting.similarity_fingerprint import (
     _build_local_registry,
     _compare_to_registry,
     _extract_addresses,
+    _extract_bytecode_from_artifact,
     _find_foundry_artifacts,
     _find_hardhat_artifacts,
     _find_solidity_sources,
@@ -724,3 +725,181 @@ class TestRunSimilarityFingerprint:
         )
         clones = [r for r in result if r.cloneOf]
         assert len(clones) >= 1
+
+
+# ── #1771 regression tests ────────────────────────────────────────────────
+
+
+class TestExtractBytecodeHardhatStringShape:
+    """MEDIUM #1771: Hardhat artefacts store bytecode as hex *strings*."""
+
+    def _write(self, tmp_path: Path, data: dict) -> Path:
+        art = tmp_path / "Token.json"
+        art.write_text(json.dumps(data))
+        return art
+
+    def test_deployed_bytecode_string(self, tmp_path):
+        # hh-sol-artifact-1 shape: deployedBytecode is a plain hex string.
+        art = self._write(
+            tmp_path,
+            {"deployedBytecode": "0x608060405200", "bytecode": "0x60ff"},
+        )
+        assert _extract_bytecode_from_artifact(art) == "0x608060405200"
+
+    def test_bytecode_string_fallback(self, tmp_path):
+        # No deployedBytecode key at all → fall back to the creation-bytecode
+        # string (mirrors the dict-path fallback to the "bytecode" key).
+        art = self._write(tmp_path, {"bytecode": "0x608060405201"})
+        assert _extract_bytecode_from_artifact(art) == "0x608060405201"
+
+    def test_foundry_dict_shape_unchanged(self, tmp_path):
+        art = self._write(
+            tmp_path,
+            {"deployedBytecode": {"object": "0x6080"}},
+        )
+        assert _extract_bytecode_from_artifact(art) == "0x6080"
+
+    def test_hardhat_registry_and_clone_detection(self, tmp_path):
+        # Before the fix, a Hardhat-only project yielded an empty registry and
+        # no clone detection ran. Two identical Hardhat artefacts must now be
+        # picked up and compared.
+        for name in ("Token", "TokenClone"):
+            arts_dir = tmp_path / "artifacts" / "contracts" / f"{name}.sol"
+            arts_dir.mkdir(parents=True)
+            (arts_dir / f"{name}.json").write_text(json.dumps({
+                "_format": "hh-sol-artifact-1",
+                "abi": [],
+                "bytecode": "0x608060405200",
+                "deployedBytecode": "0x608060405200",
+            }))
+        reg = _build_local_registry(tmp_path)
+        assert len(reg) == 2
+        assert all(e["bytecodeHash"] for e in reg)
+
+        result = run_similarity_fingerprint(
+            tmp_path, scope={}, fingerprint={}, environment={},
+            skip_tools=True,
+        )
+        clones = [r for r in result if r.cloneOf]
+        assert len(clones) >= 1
+
+
+class TestNonDictAbiElement:
+    """LOW #1771: a non-dict ABI element must degrade, not raise."""
+
+    def test_null_abi_element(self, tmp_path):
+        art = _make_foundry_artifact(
+            tmp_path, "Token", "608060405200",
+            abi=[None, "foo", {"type": "function", "name": "transfer",
+                               "inputs": [{"type": "address"}]}],
+        )
+        assert art.exists()
+        # Must not raise AttributeError; the one valid function still parses.
+        reg = _build_local_registry(tmp_path)
+        assert len(reg) == 1
+        assert len(reg[0]["selectors"]) == 1
+
+    def test_non_dict_input_element(self, tmp_path):
+        _make_foundry_artifact(
+            tmp_path, "Token", "608060405200",
+            abi=[{"type": "function", "name": "f", "inputs": [None, "x"]}],
+        )
+        # Non-dict input entries are skipped, not fatal.
+        reg = _build_local_registry(tmp_path)
+        assert len(reg) == 1
+        assert len(reg[0]["selectors"]) == 1
+
+
+class TestCborLengthGuard:
+    """LOW #1771: meta_len + 4 > len(raw) must not slice past the start."""
+
+    def test_over_length_returns_raw(self):
+        # 12 hex chars; trailing 2 bytes ("0005") decode to meta_len=10 hex
+        # chars, so meta_len < len(raw) (old guard passes) BUT meta_len + 4 =
+        # 14 > 12, so raw[:-14] slices to "". The old guard returned "" (and
+        # normHash was silently dropped); the fixed guard returns raw.
+        raw = "aabbccdd0005"
+        assert len(raw) == 12
+        assert int(raw[-4:], 16) * 2 == 10  # meta_len < len(raw)
+        assert strip_cbor_metadata(raw) == raw
+        # normalised hash must not be silently dropped to ""
+        assert normalised_bytecode_hash(raw) != ""
+
+    def test_exact_boundary_returns_raw(self):
+        # meta_len + 4 == len(raw) → stripping everything yields "" ; reject.
+        # raw of 8 chars, last 2 bytes "0002" → meta_len = 4, 4 + 4 == 8.
+        raw = "aabb0002"
+        assert strip_cbor_metadata(raw) == raw
+
+    def test_valid_metadata_still_stripped(self):
+        # Regression guard: a well-formed block is still stripped.
+        code = "608060405260" * 5
+        full = code + "a2646970667358" + "00" * 3 + "000a"
+        assert strip_cbor_metadata(full) == code
+
+
+class TestSourceCloneStructuredEntries:
+    """LOW #1771: source-clone groups must surface as structured entries."""
+
+    def test_source_clone_emits_fingerprint_entry(self, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        code = "contract Token { uint256 public x; }"
+        (src / "Token.sol").write_text(code)
+        (src / "TokenCopy.sol").write_text(code)
+
+        result = run_similarity_fingerprint(
+            tmp_path, scope={}, fingerprint={}, environment={},
+            skip_tools=True,
+        )
+        src_clones = [
+            r for r in result
+            if any(m.matchType == "source-clone" for m in r.similarTo)
+        ]
+        assert len(src_clones) == 1
+        entry = src_clones[0]
+        assert entry.cloneOf.endswith("Token.sol")
+        assert entry.confidenceScore == 1.0
+        assert entry.source == "local-source"
+
+    def test_no_source_clone_no_entry(self, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "A.sol").write_text("contract A { uint256 a; }")
+        (src / "B.sol").write_text("contract B { uint256 b; }")
+        result = run_similarity_fingerprint(
+            tmp_path, scope={}, fingerprint={}, environment={},
+            skip_tools=True,
+        )
+        assert result == []
+
+
+class TestSelectorSetCaching:
+    """LOW #1771: cached selector sets must not change comparison results."""
+
+    def test_registry_carries_cached_set(self, tmp_path):
+        abi = [
+            {"type": "function", "name": "transfer",
+             "inputs": [{"type": "address"}, {"type": "uint256"}]},
+        ]
+        _make_foundry_artifact(tmp_path, "Token", "608060405200", abi)
+        reg = _build_local_registry(tmp_path)
+        assert reg[0]["_selectorSet"] == set(reg[0]["selectors"])
+
+    def test_compare_without_cached_set(self):
+        # A manually-assembled registry (no _selectorSet) must still work.
+        registry = [
+            {
+                "label": "Token",
+                "bytecodeHash": "aaa",
+                "normHash": "bbb",
+                "selectors": ["a", "b", "c"],
+                "codeSize": 100,
+                "source": "foundry",
+            }
+        ]
+        clone, similar = _compare_to_registry(
+            "xxx", "yyy", ["a", "b", "c"], registry,
+        )
+        assert len(similar) == 1
+        assert similar[0].matchType == "selector-overlap"

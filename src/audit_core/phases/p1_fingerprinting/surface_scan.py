@@ -145,8 +145,12 @@ def _classify_sol_files(
         rel = f.relative_to(repo)
         parts = rel.parts
 
+        # Dependency files (lib/, node_modules) — checked first so upstream
+        # library test/mock files aren't miscounted as project test contracts.
+        if any(f.is_relative_to(d) for d in dep_dirs):
+            dep_files.append(f)
         # Test files
-        if test_root and f.is_relative_to(test_root):
+        elif test_root and f.is_relative_to(test_root):
             test_files.append(f)
         elif any(p in ("test", "tests", "mock", "mocks") for p in parts):
             test_files.append(f)
@@ -157,9 +161,6 @@ def _classify_sol_files(
             dep_files.append(f)
         # Build artifacts (Hardhat / Typechain / cache)
         elif any(p in ("artifacts", "typechain-types", "typechain", "cache") for p in parts):
-            dep_files.append(f)
-        # Dependency files
-        elif any(f.is_relative_to(d) for d in dep_dirs):
             dep_files.append(f)
         else:
             source_files.append(f)
@@ -484,13 +485,33 @@ def run_surface_scan(
     _log(f"source root: {source_root.relative_to(repo)}")
 
     # ── classify files ──────────────────────────────────────────────────
-    framework = environment.get("framework", scope.get("target", {}).get("framework", ""))
+    framework = environment.get(
+        "framework", (scope.get("target") or {}).get("framework", "")
+    )
     is_soroban = framework == "soroban"
 
     if is_soroban:
         source_files, test_files, dep_files = _classify_rs_files(repo, source_root)
     else:
         source_files, test_files, dep_files = _classify_sol_files(repo, source_root)
+
+    # ── filter to in-scope if specified ─────────────────────────────────
+    # Apply the scope filter *before* building fp.scope so contracts /
+    # sourceContracts share the same (filtered) denominator as the nSLOC,
+    # category, and ERC metrics computed from source_files below.
+    in_scope: list[str] = scope.get("inScope", [])
+    out_scope: list[str] = scope.get("outOfScope", [])
+    scope_filtered = bool(in_scope or out_scope)
+    if in_scope:
+        source_files = [
+            f for f in source_files
+            if any(s in str(f.relative_to(repo)) for s in in_scope)
+        ]
+    if out_scope:
+        source_files = [
+            f for f in source_files
+            if not any(s in str(f.relative_to(repo)) for s in out_scope)
+        ]
 
     fp.scope = Scope(
         contracts=[
@@ -507,24 +528,13 @@ def run_surface_scan(
         f"{fp.scope.dependencyContracts} dep"
     )
 
-    # ── filter to in-scope if specified ─────────────────────────────────
-    in_scope: list[str] = scope.get("inScope", [])
-    out_scope: list[str] = scope.get("outOfScope", [])
-    if in_scope:
-        source_files = [
-            f for f in source_files
-            if any(s in str(f.relative_to(repo)) for s in in_scope)
-        ]
-    if out_scope:
-        source_files = [
-            f for f in source_files
-            if not any(s in str(f.relative_to(repo)) for s in out_scope)
-        ]
-
     # ── line count ──────────────────────────────────────────────────────
+    # tokei/cloc measure the whole source_root; when a scope filter narrows
+    # the contract set, count natively over the filtered files so nSLOC shares
+    # the same denominator as scope.contracts / ERC detection.
     nsloc = 0
 
-    if not skip_tools:
+    if not skip_tools and not scope_filtered:
         tokei_data = _run_tokei(source_root)
         if tokei_data:
             save_raw(output_dir, "tokei", json.dumps(tokei_data, indent=2))
@@ -589,8 +599,8 @@ def run_surface_scan(
         fp.compiler = Compiler(
             versions=environment.get("compilerVersions", []),
             optimizer=Optimizer(
-                enabled=environment.get("optimizer", {}).get("enabled", False),
-                runs=environment.get("optimizer", {}).get("runs", 0),
+                enabled=(environment.get("optimizer") or {}).get("enabled", False),
+                runs=(environment.get("optimizer") or {}).get("runs", 0),
             ),
             viaIR=environment.get("viaIR", False),
         )

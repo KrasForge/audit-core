@@ -5,10 +5,13 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import audit_core.phases.p1_fingerprinting.abi_fingerprint as abi_mod
+from audit_core.keccak import function_selector, keccak256
 from audit_core.models import AbiEntry
 from audit_core.phases.p1_fingerprinting.abi_fingerprint import (
     _DIAMOND_SELECTORS,
     _PROXY_SELECTORS,
+    _canonical_type,
     _extract_addresses,
     _find_foundry_artifacts,
     _find_hardhat_artifacts,
@@ -784,3 +787,286 @@ def test_run_both_foundry_and_hardhat(tmp_path):
     sources = {af.source for af in afs}
     assert "foundry-artifact" in sources
     assert "hardhat-artifact" in sources
+
+
+# ── #1796: tuple/struct params → correct selector / topic0 ─────────────────
+
+# diamondCut with a tuple[] param — the canonical EIP-2535 signature is
+# "diamondCut((address,uint8,bytes4[])[],address,bytes)" → selector 1f931c1c.
+DIAMOND_CUT_ABI = [
+    {
+        "type": "function",
+        "name": "diamondCut",
+        "inputs": [
+            {
+                "name": "_diamondCut",
+                "type": "tuple[]",
+                "components": [
+                    {"name": "facetAddress", "type": "address"},
+                    {"name": "action", "type": "uint8"},
+                    {"name": "functionSelectors", "type": "bytes4[]"},
+                ],
+            },
+            {"name": "_init", "type": "address"},
+            {"name": "_calldata", "type": "bytes"},
+        ],
+        "outputs": [],
+        "stateMutability": "nonpayable",
+    }
+]
+
+
+class TestTupleCanonicalType:
+    def test_plain_tuple_expanded(self):
+        param = {
+            "type": "tuple",
+            "components": [
+                {"type": "address"},
+                {"type": "uint256"},
+            ],
+        }
+        assert _canonical_type(param) == "(address,uint256)"
+
+    def test_tuple_array_suffix_preserved(self):
+        param = {
+            "type": "tuple[]",
+            "components": [{"type": "address"}, {"type": "uint256"}],
+        }
+        assert _canonical_type(param) == "(address,uint256)[]"
+
+    def test_fixed_tuple_array_suffix_preserved(self):
+        param = {
+            "type": "tuple[2]",
+            "components": [{"type": "address"}, {"type": "uint256"}],
+        }
+        assert _canonical_type(param) == "(address,uint256)[2]"
+
+    def test_nested_tuple_expanded(self):
+        param = {
+            "type": "tuple[2]",
+            "components": [
+                {"type": "tuple", "components": [{"type": "address"}, {"type": "uint256"}]},
+                {"type": "bytes32"},
+            ],
+        }
+        assert _canonical_type(param) == "((address,uint256),bytes32)[2]"
+
+    def test_non_tuple_passthrough(self):
+        assert _canonical_type({"type": "uint256"}) == "uint256"
+
+    def test_tuple_missing_components(self):
+        # Malformed tuple with no components must not crash.
+        assert _canonical_type({"type": "tuple"}) == "()"
+
+
+class TestTupleSelectors:
+    def test_diamond_cut_tuple_array_selector(self):
+        # #1796: joining raw types yielded diamondCut(tuple[],address,bytes),
+        # the wrong selector. Expanded components give the real 1f931c1c.
+        entries = abi_to_entries(DIAMOND_CUT_ABI, "foundry-artifact")
+        dc = next(e for e in entries if e.name == "diamondCut")
+        assert dc.selector == "1f931c1c"
+        assert dc.selector == function_selector(
+            "diamondCut((address,uint8,bytes4[])[],address,bytes)"
+        )
+
+    def test_tuple_param_selector(self):
+        abi = [
+            {
+                "type": "function",
+                "name": "swap",
+                "inputs": [
+                    {
+                        "name": "order",
+                        "type": "tuple",
+                        "components": [
+                            {"name": "maker", "type": "address"},
+                            {"name": "amount", "type": "uint256"},
+                        ],
+                    }
+                ],
+                "outputs": [],
+                "stateMutability": "nonpayable",
+            }
+        ]
+        entry = abi_to_entries(abi, "test")[0]
+        assert entry.selector == function_selector("swap((address,uint256))")
+        # And crucially NOT the wrong swap(tuple) selector.
+        assert entry.selector != function_selector("swap(tuple)")
+
+    def test_tuple_param_event_topic0(self):
+        abi = [
+            {
+                "type": "event",
+                "name": "Filled",
+                "inputs": [
+                    {
+                        "name": "o",
+                        "type": "tuple",
+                        "components": [
+                            {"name": "a", "type": "address"},
+                            {"name": "b", "type": "uint256"},
+                        ],
+                    }
+                ],
+            }
+        ]
+        entry = abi_to_entries(abi, "test")[0]
+        assert entry.topic0 == keccak256(b"Filled((address,uint256))").hex()
+        assert entry.topic0 != keccak256(b"Filled(tuple)").hex()
+
+    def test_diamond_proxy_detected_from_tuple_abi(self):
+        # With correct selectors, a Diamond facet ABI now intersects the
+        # hex selector table and detect_proxy_pattern returns "diamond".
+        abi = DIAMOND_CUT_ABI + [
+            {"type": "function", "name": "facets", "inputs": [],
+             "outputs": [], "stateMutability": "view"}
+        ]
+        entries = abi_to_entries(abi, "foundry-artifact")
+        sels = [e.selector for e in entries if e.selector]
+        assert "1f931c1c" in sels  # diamondCut
+        assert "7a0ed627" in sels  # facets()
+        assert detect_proxy_pattern(sels) == "diamond"
+
+
+# ── #1796: malformed / non-UTF8 artifacts degrade, not crash ───────────────
+
+
+class TestArtifactCrashGuards:
+    def test_foundry_toplevel_list_no_crash(self, tmp_path):
+        # A top-level JSON array (valid JSON, wrong shape) must not raise
+        # AttributeError on data.get(); it degrades to [].
+        art = tmp_path / "arr.json"
+        art.write_text("[]")
+        assert extract_abi_from_foundry_artifact(art) == []
+
+    def test_foundry_non_utf8_no_crash(self, tmp_path):
+        # A non-UTF8 payload raises UnicodeDecodeError from read_text().
+        art = tmp_path / "bin.json"
+        art.write_bytes(b"\xff\xfe\x00not utf8")
+        assert extract_abi_from_foundry_artifact(art) == []
+
+    def test_hardhat_toplevel_list_no_crash(self, tmp_path):
+        art = tmp_path / "arr.json"
+        art.write_text("[1, 2, 3]")
+        assert extract_abi_from_hardhat_artifact(art) == []
+
+    def test_hardhat_non_utf8_no_crash(self, tmp_path):
+        art = tmp_path / "bin.json"
+        art.write_bytes(b"\xff\xfe\x00")
+        assert extract_abi_from_hardhat_artifact(art) == []
+
+    def test_run_survives_planted_foundry_artifacts(self, tmp_path):
+        # Planted files under out/ (non-UTF8 + top-level array) must not
+        # escape and crash the whole phase.
+        out = tmp_path / "out" / "Bad.sol"
+        out.mkdir(parents=True)
+        (out / "Bad.json").write_bytes(b"\xff\xfe not utf8 garbage")
+        (out / "Arr.json").write_text("[]")
+        afs = run_abi_fingerprint(
+            tmp_path, scope={}, fingerprint={}, environment={}, skip_tools=True
+        )
+        assert isinstance(afs, list)
+
+
+# ── #1796: abi_to_entries tolerates non-dict / null-shaped members ──────────
+
+
+class TestAbiToEntriesRobustness:
+    def test_null_inputs_and_outputs_no_crash(self):
+        # "inputs": null → old code did `for inp in None` → TypeError.
+        abi = [
+            {
+                "type": "function",
+                "name": "foo",
+                "inputs": None,
+                "outputs": None,
+                "stateMutability": "nonpayable",
+            }
+        ]
+        entries = abi_to_entries(abi, "heimdall")
+        assert len(entries) == 1
+        assert entries[0].name == "foo"
+        assert entries[0].inputs == []
+        assert entries[0].outputs == []
+        assert entries[0].selector == function_selector("foo()")
+
+    def test_bare_string_param_skipped(self):
+        # A bare-string member → old code did `inp.get(...)` → AttributeError.
+        abi = [
+            {
+                "type": "function",
+                "name": "bar",
+                "inputs": ["address", {"name": "x", "type": "uint256"}],
+            }
+        ]
+        entries = abi_to_entries(abi, "heimdall")
+        assert len(entries) == 1
+        # Non-dict member dropped; only the well-formed param survives.
+        assert entries[0].inputs == [{"name": "x", "type": "uint256"}]
+
+    def test_non_dict_abi_member_skipped(self):
+        abi = ["notadict", 42, {"type": "function", "name": "ok", "inputs": []}]
+        entries = abi_to_entries(abi, "heimdall")
+        assert [e.name for e in entries] == ["ok"]
+
+
+# ── #1796: RPC sourced from scope.chains[].rpcUrl (bytecode sub-layer) ──────
+
+
+class TestRpcSourcing:
+    def test_extract_addresses_carries_rpc_url(self):
+        scope = {
+            "chains": [
+                {
+                    "chainId": 1,
+                    "rpcUrl": "https://rpc.example",
+                    "addresses": {"vault": "0xABC"},
+                }
+            ]
+        }
+        entries = _extract_addresses(scope)
+        assert entries[0]["rpcUrl"] == "https://rpc.example"
+
+    def test_bytecode_sublayer_uses_scope_rpc(self, tmp_path, monkeypatch):
+        # #1796: rpcEndpoints never existed on Environment, so default_rpc was
+        # always "" and the bytecode sub-layer never ran. It must now fire off
+        # scope.chains[].rpcUrl. Before the fix _fetch_bytecode_cast is never
+        # called (no captured rpc_url).
+        captured: dict = {}
+
+        def fake_which(tool):
+            return tool == "cast"
+
+        def fake_fetch(address, rpc_url, repo):
+            captured["address"] = address
+            captured["rpc_url"] = rpc_url
+            return ""  # empty bytecode → skip downstream tool sub-layers
+
+        monkeypatch.setattr(abi_mod, "which", fake_which)
+        monkeypatch.setattr(abi_mod, "_fetch_bytecode_cast", fake_fetch)
+
+        scope = {
+            "chains": [
+                {
+                    "chainId": 1,
+                    "rpcUrl": "https://rpc.example",
+                    "addresses": {"vault": "0xABC"},
+                }
+            ]
+        }
+        run_abi_fingerprint(
+            tmp_path, scope=scope, fingerprint={}, environment={}, skip_tools=False
+        )
+        assert captured.get("address") == "0xABC"
+        assert captured.get("rpc_url") == "https://rpc.example"
+
+
+# ── #1796: dead code removed ───────────────────────────────────────────────
+
+
+def test_dead_code_removed():
+    # _selector_from_signature (always "") and _extract_abi_solc (no callers,
+    # unsafe argv) were deleted.
+    assert not hasattr(abi_mod, "_selector_from_signature")
+    assert not hasattr(abi_mod, "_extract_abi_solc")

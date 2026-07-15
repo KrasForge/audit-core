@@ -68,7 +68,11 @@ def strip_cbor_metadata(bytecode_hex: str) -> str:
     except ValueError:
         return raw
 
-    if meta_len >= len(raw) or meta_len < 4:
+    # Reject a length that would strip the whole string (or past its start):
+    # the slice removes ``meta_len + 4`` chars, so it must leave something.
+    # Guarding only ``meta_len >= len(raw)`` still lets ``meta_len + 4 >
+    # len(raw)`` slice past the start and silently return "" (dropping normHash).
+    if meta_len < 4 or len(raw) - meta_len - 4 <= 0:
         return raw
 
     return raw[: -meta_len - 4]  # strip metadata + length suffix
@@ -126,15 +130,23 @@ def normalised_bytecode_hash(bytecode_hex: str) -> str:
 # ── selector overlap similarity ───────────────────────────────────────────
 
 
-def selector_overlap(a_sels: list[str], b_sels: list[str]) -> float:
-    """Jaccard index of two selector sets.  Returns 0.0–1.0."""
-    sa = set(a_sels)
-    sb = set(b_sels)
+def _selector_overlap_sets(sa: set[str], sb: set[str]) -> float:
+    """Jaccard index of two pre-built selector sets.  Returns 0.0–1.0.
+
+    Split out so callers that compare one set against many (the O(n²) registry
+    self-comparison) can build each set once instead of rebuilding it on every
+    pairwise call.
+    """
     if not sa and not sb:
         return 0.0
     intersection = sa & sb
     union = sa | sb
     return len(intersection) / len(union) if union else 0.0
+
+
+def selector_overlap(a_sels: list[str], b_sels: list[str]) -> float:
+    """Jaccard index of two selector sets.  Returns 0.0–1.0."""
+    return _selector_overlap_sets(set(a_sels), set(b_sels))
 
 
 # ── source-code normalisation & hashing ───────────────────────────────────
@@ -199,23 +211,35 @@ def _find_hardhat_artifacts(repo: Path) -> list[Path]:
     return sorted(arts)
 
 
+def _extract_bytecode_from_data(data: dict) -> str:
+    """Extract deployed bytecode from an already-parsed artefact object.
+
+    Handles both artefact shapes, preferring ``deployedBytecode`` over
+    ``bytecode``:
+
+    * Foundry / solc standard-json — a dict ``{"object": "0x…"}``.
+    * Standard Hardhat (``hh-sol-artifact-1``) — a hex **string**.
+    """
+    if not isinstance(data, dict):
+        return ""
+    for key in ("deployedBytecode", "bytecode"):
+        value = data.get(key, {})
+        if isinstance(value, dict):
+            obj = value.get("object", "")
+            if obj:
+                return obj
+        elif isinstance(value, str) and value:
+            return value
+    return ""
+
+
 def _extract_bytecode_from_artifact(artifact_path: Path) -> str:
     """Extract deployed bytecode from a Foundry or Hardhat artefact."""
     try:
         data = json.loads(artifact_path.read_text())
     except (json.JSONDecodeError, OSError):
         return ""
-    deployed = data.get("deployedBytecode", {})
-    if isinstance(deployed, dict):
-        obj = deployed.get("object", "")
-        if obj:
-            return obj
-    bytecode = data.get("bytecode", {})
-    if isinstance(bytecode, dict):
-        obj = bytecode.get("object", "")
-        if obj:
-            return obj
-    return ""
+    return _extract_bytecode_from_data(data)
 
 
 # ── Solidity source file finder ───────────────────────────────────────────
@@ -285,7 +309,13 @@ def _build_local_registry(
         (_find_hardhat_artifacts(repo), "hardhat"),
     ):
         for art in arts:
-            bc = _extract_bytecode_from_artifact(art)
+            # Read + parse the artefact once, then reuse it for both bytecode
+            # and ABI extraction (previously the file was read twice).
+            try:
+                data = json.loads(art.read_text())
+            except (json.JSONDecodeError, OSError):
+                continue
+            bc = _extract_bytecode_from_data(data)
             if not bc:
                 continue
             raw = strip_0x(bc)
@@ -296,31 +326,39 @@ def _build_local_registry(
 
             # Extract selectors from ABI
             sels: list[str] = []
-            try:
-                data = json.loads(art.read_text())
-                abi = data.get("abi", [])
-                if isinstance(abi, list):
-                    for item in abi:
-                        if item.get("type") == "function":
-                            inp_types = ",".join(
-                                inp.get("type", "")
-                                for inp in item.get("inputs", [])
-                            )
-                            name = item.get("name", "")
-                            if not name:
-                                continue
-                            sig = f"{name}({inp_types})"
-                            # 4-byte selector = keccak256(signature)[:4], so it
-                            # compares directly against on-chain selectors.
-                            sels.append(function_selector(sig))
-            except (json.JSONDecodeError, OSError):
-                pass
+            abi = data.get("abi", []) if isinstance(data, dict) else []
+            if isinstance(abi, list):
+                for item in abi:
+                    # An adversarial/malformed artefact may carry a non-dict ABI
+                    # element (e.g. ``"abi": [null]``); guard so ``item.get`` /
+                    # ``inp.get`` cannot raise AttributeError and abort the phase.
+                    if not isinstance(item, dict):
+                        continue
+                    if item.get("type") == "function":
+                        inputs = item.get("inputs", [])
+                        if not isinstance(inputs, list):
+                            inputs = []
+                        inp_types = ",".join(
+                            inp.get("type", "")
+                            for inp in inputs
+                            if isinstance(inp, dict)
+                        )
+                        name = item.get("name", "")
+                        if not name:
+                            continue
+                        sig = f"{name}({inp_types})"
+                        # 4-byte selector = keccak256(signature)[:4], so it
+                        # compares directly against on-chain selectors.
+                        sels.append(function_selector(sig))
 
             registry.append({
                 "label": rel,
                 "bytecodeHash": bytecode_hash(raw),
                 "normHash": normalised_bytecode_hash(raw),
                 "selectors": sels,
+                # Cached set of the selectors above, so the O(n²) registry
+                # self-comparison builds each entry's set once, not per pair.
+                "_selectorSet": set(sels),
                 "codeSize": len(raw) // 2,
                 "source": src,
             })
@@ -341,6 +379,9 @@ def _compare_to_registry(
     """
     clone_of = ""
     similar_to: list[SimilarityMatch] = []
+
+    # Build the target selector set once (not once per registry entry).
+    target_sel_set = set(target_selectors)
 
     for entry in registry:
         if entry["label"] == exclude_label:
@@ -369,9 +410,14 @@ def _compare_to_registry(
                 clone_of = entry["label"]
             continue
 
-        # Selector overlap — only when both have selectors
-        if target_selectors and entry["selectors"]:
-            overlap = selector_overlap(target_selectors, entry["selectors"])
+        # Selector overlap — only when both have selectors. Reuse the entry's
+        # cached selector set when present (``_build_local_registry`` supplies
+        # it); fall back to building it for a manually-assembled registry.
+        entry_sel_set = entry.get("_selectorSet")
+        if entry_sel_set is None:
+            entry_sel_set = set(entry.get("selectors", []))
+        if target_sel_set and entry_sel_set:
+            overlap = _selector_overlap_sets(target_sel_set, entry_sel_set)
             if overlap >= 0.5:
                 similar_to.append(SimilarityMatch(
                     name=entry["label"],
@@ -680,6 +726,28 @@ def run_similarity_fingerprint(
         ]
         save_raw(output_dir, "source-clones", "\n".join(lines))
         _log(f"found {len(source_clone_groups)} source clone groups")
+
+        # Emit each source-clone group as a structured SimilarityFingerprint so
+        # consumers of similarity-fingerprint.json see cloneOf/similarTo, not
+        # just the raw source-clones text file.
+        for grp in source_clone_groups:
+            primary = grp[0]
+            sf = SimilarityFingerprint(
+                notes=f"source clone group: {', '.join(grp)}",
+            )
+            sf.cloneOf = primary
+            sf.similarTo = [
+                SimilarityMatch(
+                    name=other,
+                    matchType="source-clone",
+                    similarity=1.0,
+                    source="local-source",
+                )
+                for other in grp[1:]
+            ]
+            sf.confidenceScore = 1.0
+            sf.source = "local-source"
+            results.append(sf)
 
     # ── on-chain targets ────────────────────────────────────────────────
     addr_entries = _extract_addresses(scope)

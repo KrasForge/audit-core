@@ -9,6 +9,8 @@ The circom/snarkjs toolchain is absent in the sandbox, so these tests exercise:
 
 from __future__ import annotations
 
+import json
+import subprocess
 from pathlib import Path
 
 from audit_core.models import ZkProvenance
@@ -161,28 +163,31 @@ def _setup_fixture(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def test_run_match_with_baked_regeneration(tmp_path: Path, monkeypatch) -> None:
+def test_run_records_both_fingerprints_no_false_match(tmp_path: Path, monkeypatch) -> None:
+    # regeneratedVkHash (VK JSON canonical hash) and deployedVkHash (verifier
+    # constants hash) are different domains and can never be byte-equal even for a
+    # genuine match, so the offline path records both as independent fingerprints
+    # and reports vkMatch as "unknown" rather than a spurious verdict. (#1835 re-review)
     _setup_fixture(tmp_path)
     monkeypatch.setattr(zkp, "toolchain_available", lambda **_: True)
-    # Regeneration yields exactly the deployed verifier's VK hash → match.
-    deployed = deployed_vk_hash(_VERIFIER_SOL)
-    monkeypatch.setattr(zkp, "_regenerate_vk", lambda *a, **k: deployed)
+    monkeypatch.setattr(zkp, "_regenerate_vk", lambda *a, **k: "a" * 64)
     monkeypatch.setattr(zkp, "_verify_ceremony", lambda *a, **k: True)
     monkeypatch.setattr(zkp, "_find_zkey", lambda *a, **k: tmp_path / "final.zkey")
 
     prov = run_zk_provenance(tmp_path)
 
     assert prov.degraded is False
-    assert prov.regeneratedVkHash == deployed
-    assert prov.deployedVkHash == deployed
-    assert prov.vkMatch is True
+    assert prov.regeneratedVkHash == "a" * 64
+    assert prov.deployedVkHash != "unknown"
+    assert prov.vkMatch == "unknown"      # not a false mismatch, not a false match
     assert prov.ceremonyVerified is True
 
 
-def test_run_injected_mismatch(tmp_path: Path, monkeypatch) -> None:
+def test_run_reproduced_vk_does_not_emit_false_mismatch(tmp_path: Path, monkeypatch) -> None:
+    # Even when the regenerated hash differs from the deployed one, the cross-domain
+    # comparison must not be reported as a MISMATCH (the pre-fix false negative).
     _setup_fixture(tmp_path)
     monkeypatch.setattr(zkp, "toolchain_available", lambda **_: True)
-    # Regeneration yields a DIFFERENT key than the deployed verifier → mismatch.
     monkeypatch.setattr(zkp, "_regenerate_vk", lambda *a, **k: "0" * 64)
     monkeypatch.setattr(zkp, "_verify_ceremony", lambda *a, **k: True)
     monkeypatch.setattr(zkp, "_find_zkey", lambda *a, **k: tmp_path / "final.zkey")
@@ -190,7 +195,7 @@ def test_run_injected_mismatch(tmp_path: Path, monkeypatch) -> None:
     prov = run_zk_provenance(tmp_path)
 
     assert prov.degraded is False
-    assert prov.vkMatch is False
+    assert prov.vkMatch == "unknown"      # was a false `False` before the fix
     assert prov.regeneratedVkHash != prov.deployedVkHash
 
 
@@ -207,3 +212,162 @@ def test_run_regeneration_failure_is_unknown_not_clean(
     assert prov.degraded is True
     assert prov.vkMatch == "unknown"
     assert prov.regeneratedVkHash == "unknown"
+
+
+# ── _regenerate_vk: final.zkey must exist before the VK export (MEDIUM #1835) ─
+#
+# The fake ``run`` below stands in for circom/snarkjs: circom writes an r1cs,
+# groth16 setup writes final.zkey, and the VK export only succeeds when its zkey
+# argument is a real file — so the tests fail against the old code, which
+# exported from a ``final.zkey`` that no step ever created.
+
+
+def _fake_toolchain(monkeypatch, on_setup=None):
+    """Install a fake ``run`` emulating the circom/snarkjs toolchain on disk.
+
+    ``on_setup`` (when given) is called with the groth16-setup argv so a test can
+    assert whether the setup fallback ran.
+    """
+
+    def fake_run(cmd, cwd, timeout=600, env=None):
+        if cmd[0] == "circom":
+            out = Path(cmd[cmd.index("-o") + 1])
+            out.mkdir(parents=True, exist_ok=True)
+            (out / "main.r1cs").write_bytes(b"R1CS")
+            return subprocess.CompletedProcess(cmd, 0, "compiled", "")
+        if cmd[:3] == ["snarkjs", "groth16", "setup"]:
+            if on_setup is not None:
+                on_setup(cmd)
+            Path(cmd[5]).write_bytes(b"ZKEY-FROM-SETUP")
+            return subprocess.CompletedProcess(cmd, 0, "setup ok", "")
+        if cmd[:4] == ["snarkjs", "zkey", "export", "verificationkey"]:
+            zkey_arg, vk_arg = Path(cmd[4]), Path(cmd[5])
+            if not zkey_arg.is_file():
+                # This is exactly the old-code failure: export from a zkey that
+                # was never produced.
+                return subprocess.CompletedProcess(cmd, 1, "", "zkey not found")
+            vk_arg.write_text(json.dumps({"protocol": "groth16", "IC": ["1", "2"]}))
+            return subprocess.CompletedProcess(cmd, 0, "exported", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(zkp, "run", fake_run)
+
+
+def test_regenerate_vk_exports_from_supplied_zkey(tmp_path: Path, monkeypatch) -> None:
+    circuit = tmp_path / "circuits" / "main.circom"
+    _write(circuit, "template Main() {}")
+    zkey = tmp_path / "build" / "final.zkey"
+    _write(zkey, "CEREMONY-ZKEY")
+
+    exported_from: dict[str, Path] = {}
+
+    def fake_run(cmd, cwd, timeout=600, env=None):
+        if cmd[0] == "circom":
+            out = Path(cmd[cmd.index("-o") + 1])
+            out.mkdir(parents=True, exist_ok=True)
+            (out / "main.r1cs").write_bytes(b"R1CS")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[:4] == ["snarkjs", "zkey", "export", "verificationkey"]:
+            zkey_arg, vk_arg = Path(cmd[4]), Path(cmd[5])
+            exported_from["zkey"] = zkey_arg
+            if not zkey_arg.is_file():
+                return subprocess.CompletedProcess(cmd, 1, "", "missing")
+            vk_arg.write_text(json.dumps({"protocol": "groth16"}))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        raise AssertionError(f"unexpected command {cmd!r}")
+
+    monkeypatch.setattr(zkp, "run", fake_run)
+
+    h = zkp._regenerate_vk(tmp_path, circuit, None, zkey)
+
+    assert h is not None and len(h) == 64
+    # It exports from the supplied ceremony zkey, not a never-created final.zkey.
+    assert exported_from["zkey"] == zkey
+
+
+def test_regenerate_vk_runs_groth16_setup_from_ptau(tmp_path: Path, monkeypatch) -> None:
+    circuit = tmp_path / "circuits" / "main.circom"
+    _write(circuit, "template Main() {}")
+    _write(tmp_path / "pot12_final.ptau", "PTAU")  # no zkey → must run setup
+
+    setup_calls: list[list[str]] = []
+    _fake_toolchain(monkeypatch, on_setup=setup_calls.append)
+
+    h = zkp._regenerate_vk(tmp_path, circuit, None, None)
+
+    assert h is not None and len(h) == 64
+    assert len(setup_calls) == 1  # groth16 setup materialised final.zkey
+
+
+def test_regenerate_vk_degrades_without_zkey_or_ptau(tmp_path: Path, monkeypatch) -> None:
+    circuit = tmp_path / "circuits" / "main.circom"
+    _write(circuit, "template Main() {}")
+    # Neither a zkey nor a ptau exists → no final.zkey can be produced.
+    _fake_toolchain(monkeypatch)
+
+    assert zkp._regenerate_vk(tmp_path, circuit, None, None) is None
+
+
+def test_run_uses_toolchain_to_reproduce_vk_end_to_end(tmp_path: Path, monkeypatch) -> None:
+    # Full orchestration with the toolchain present (faked): the VK is exported
+    # from a real final.zkey, so regeneration no longer degrades to "unknown".
+    _write(tmp_path / "circuits" / "main.circom", "template Main() {}")
+    _write(tmp_path / "src" / "Verifier.sol", _VERIFIER_SOL)
+    _write(tmp_path / "build" / "final.zkey", "CEREMONY-ZKEY")
+    monkeypatch.setattr(zkp, "toolchain_available", lambda **_: True)
+    _fake_toolchain(monkeypatch)
+
+    prov = run_zk_provenance(tmp_path)
+
+    assert prov.degraded is False
+    assert prov.regeneratedVkHash != "unknown"
+    # both fingerprints are recorded; the cross-domain comparison is reported as
+    # "unknown" (not a spurious mismatch). (#1835 re-review)
+    assert prov.vkMatch == "unknown"
+
+
+# ── _verify_ceremony: "ZKey Ok" marker is load-bearing (LOW-MED #1835) ───────
+
+
+def _ceremony_fixture(tmp_path: Path) -> Path:
+    _write(tmp_path / "circuit.r1cs", "R1CS")
+    _write(tmp_path / "pot.ptau", "PTAU")
+    zkey = tmp_path / "final.zkey"
+    _write(zkey, "ZKEY")
+    return zkey
+
+
+def test_verify_ceremony_false_when_ok_marker_absent(tmp_path: Path, monkeypatch) -> None:
+    zkey = _ceremony_fixture(tmp_path)
+    # snarkjs exits 0 but does NOT print "ZKey Ok" → must be False, not True.
+    monkeypatch.setattr(
+        zkp, "run",
+        lambda *a, **k: subprocess.CompletedProcess(a[0], 0, "[WARN] mismatch", ""),
+    )
+    assert zkp._verify_ceremony(tmp_path, zkey, None) is False
+
+
+def test_verify_ceremony_true_on_ok_marker(tmp_path: Path, monkeypatch) -> None:
+    zkey = _ceremony_fixture(tmp_path)
+    monkeypatch.setattr(
+        zkp, "run",
+        lambda *a, **k: subprocess.CompletedProcess(a[0], 0, "snarkJS: ZKey Ok!", ""),
+    )
+    assert zkp._verify_ceremony(tmp_path, zkey, None) is True
+
+
+def test_verify_ceremony_false_on_nonzero_exit(tmp_path: Path, monkeypatch) -> None:
+    zkey = _ceremony_fixture(tmp_path)
+    # Non-zero exit is False even if stdout happens to contain the marker.
+    monkeypatch.setattr(
+        zkp, "run",
+        lambda *a, **k: subprocess.CompletedProcess(a[0], 1, "ZKey Ok", "boom"),
+    )
+    assert zkp._verify_ceremony(tmp_path, zkey, None) is False
+
+
+def test_verify_ceremony_unknown_when_transcript_incomplete(tmp_path: Path) -> None:
+    # No r1cs/ptau → cannot verify → "unknown" (never False/clean).
+    zkey = tmp_path / "final.zkey"
+    _write(zkey, "ZKEY")
+    assert zkp._verify_ceremony(tmp_path, zkey, None) == "unknown"

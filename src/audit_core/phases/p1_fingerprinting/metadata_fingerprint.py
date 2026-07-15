@@ -118,7 +118,11 @@ def _parse_cbor_map(data: bytes) -> CborMetadata:
                         f"{ver_bytes[0]}.{ver_bytes[1]}.{ver_bytes[2]}"
                     )
                 else:
-                    result.solcVersion = ver_bytes.hex()
+                    # Non-release (nightly/pre-release) solc encodes the
+                    # version as a UTF-8 string rather than 3 bytes.
+                    result.solcVersion = ver_bytes.decode(
+                        "utf-8", errors="replace"
+                    )
             elif key == "ipfs" and v_major == 2:
                 v_len, pos = _read_uint(vb, pos)
                 result.ipfsHash = data[pos : pos + v_len].hex()
@@ -225,7 +229,9 @@ def parse_foundry_artifact(artifact_path: Path) -> ContractMetadataFingerprint:
     fp = ContractMetadataFingerprint()
     try:
         data = json.loads(artifact_path.read_text())
-    except (json.JSONDecodeError, OSError):
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError):
+        return fp
+    if not isinstance(data, dict):
         return fp
 
     # rawMetadata is a JSON string
@@ -235,26 +241,31 @@ def parse_foundry_artifact(artifact_path: Path) -> ContractMetadataFingerprint:
             meta = json.loads(raw_meta)
         except json.JSONDecodeError:
             meta = {}
+        # a scalar rawMetadata (e.g. "123") parses to a non-dict — coerce to {}
+        if not isinstance(meta, dict):
+            meta = {}
     elif isinstance(raw_meta, dict):
         meta = raw_meta
     else:
         meta = {}
 
     if meta:
-        compiler = meta.get("compiler", {})
+        # Each nested object may be present-but-null in a malformed artifact;
+        # ``or {}`` degrades that to an empty map instead of crashing on ``.get``.
+        compiler = meta.get("compiler") or {}
         fp.compilerVersion = compiler.get("version", "")
         fp.language = meta.get("language", "")
 
-        settings = meta.get("settings", {})
+        settings = meta.get("settings") or {}
         fp.evmVersion = settings.get("evmVersion", "")
 
-        opt = settings.get("optimizer", {})
+        opt = settings.get("optimizer") or {}
         fp.optimizer = Optimizer(
             enabled=opt.get("enabled", False),
             runs=opt.get("runs", 0),
         )
 
-        meta_settings = settings.get("metadata", {})
+        meta_settings = settings.get("metadata") or {}
         bch = meta_settings.get("bytecodeHash", "")
         if bch:
             fp.metadataHashType = bch
@@ -267,32 +278,39 @@ def parse_hardhat_build_info(build_info_path: Path) -> list[ContractMetadataFing
     results: list[ContractMetadataFingerprint] = []
     try:
         data = json.loads(build_info_path.read_text())
-    except (json.JSONDecodeError, OSError):
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError):
+        return results
+    if not isinstance(data, dict):
         return results
 
     solc_version = data.get("solcVersion", "")
-    inp = data.get("input", {})
-    settings = inp.get("settings", {})
+    # Nested objects may be present-but-null in a malformed build-info file;
+    # ``or {}`` degrades that to an empty map instead of crashing on ``.get``.
+    inp = data.get("input") or {}
+    settings = inp.get("settings") or {}
     evm_version = settings.get("evmVersion", "")
-    opt = settings.get("optimizer", {})
+    opt = settings.get("optimizer") or {}
     optimizer = Optimizer(
         enabled=opt.get("enabled", False),
         runs=opt.get("runs", 0),
     )
 
     # Create one fingerprint per contract in output
-    output = data.get("output", {})
-    contracts = output.get("contracts", {})
-    for source_file, file_contracts in contracts.items():
-        for contract_name in file_contracts:
-            fp = ContractMetadataFingerprint(
-                compilerVersion=solc_version,
-                evmVersion=evm_version,
-                optimizer=optimizer,
-                language="Solidity",
-                notes=f"{source_file}:{contract_name}",
-            )
-            results.append(fp)
+    output = data.get("output") or {}
+    contracts = output.get("contracts")
+    if isinstance(contracts, dict):
+        for source_file, file_contracts in contracts.items():
+            if not isinstance(file_contracts, dict):
+                continue
+            for contract_name in file_contracts:
+                fp = ContractMetadataFingerprint(
+                    compilerVersion=solc_version,
+                    evmVersion=evm_version,
+                    optimizer=optimizer,
+                    language="Solidity",
+                    notes=f"{source_file}:{contract_name}",
+                )
+                results.append(fp)
 
     # If no output contracts found, return a single entry with input settings
     if not results:

@@ -1113,6 +1113,10 @@ class LifecycleState:
     state: str = ""
     entryFunctions: list[str] = field(default_factory=list)
     exitFunctions: list[str] = field(default_factory=list)
+    # Source files where this state was observed. Kept separate from
+    # entryFunctions (which is strictly function names) so file paths are no
+    # longer mislabelled as entry functions. (#1766)
+    files: list[str] = field(default_factory=list)
 
 
 @dataclass

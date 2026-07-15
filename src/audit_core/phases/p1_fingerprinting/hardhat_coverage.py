@@ -12,7 +12,9 @@ cross-referencing logic as 1.5.1).
 from __future__ import annotations
 
 import json
+import os
 import re
+import subprocess
 from pathlib import Path
 
 from audit_core.models import CoverageAnalysis
@@ -23,7 +25,7 @@ from audit_core.phases.p1_fingerprinting.forge_coverage import (
     find_untested_critical_paths,
     find_untested_privileged_functions,
 )
-from audit_core.runner import log, run, save_raw, which
+from audit_core.runner import log, save_raw, which
 
 PHASE = "1.5.2"
 
@@ -65,25 +67,47 @@ def parse_hardhat_coverage(output: str) -> list[dict]:
     Each record: ``{"file": ..., "line": ..., "statement": ...,
     "branch": ..., "function": ...}``.
     """
-    # Detect directory prefix lines to reconstruct full paths
-    # e.g. " contracts/" on a line by itself means subsequent files are under contracts/
-    dir_positions: list[tuple[int, str]] = []
-    for m in _HH_DIR_PREFIX.finditer(output):
-        dir_positions.append((m.start(), m.group(1).strip()))
-
     records: list[dict] = []
-    for m in _HH_TABLE_LINE.finditer(output):
+
+    # Directory rows set the prefix for the files beneath them. Istanbul either
+    # prints the full relative dir on one row (" contracts/utils/") or nests the
+    # segments by indentation depth (" contracts/" then "  libraries/"). Track a
+    # stack keyed by each row's indentation so a file under contracts/libraries/
+    # keeps *both* parents instead of only the closest one — the single-prefix
+    # scan dropped the grandparent and turned it into libraries/Foo.sol. (#1830)
+    dir_stack: list[tuple[int, str]] = []  # (indent, full_prefix)
+
+    for line in output.splitlines():
+        indent = len(line) - len(line.lstrip())
+
+        dm = _HH_DIR_PREFIX.search(line)
+        if dm:
+            segment = dm.group(1).strip()
+            # Drop sibling / deeper directories that are no longer in scope.
+            while dir_stack and dir_stack[-1][0] >= indent:
+                dir_stack.pop()
+            parent = dir_stack[-1][1] if dir_stack else ""
+            # A row may already carry the full path (contracts/utils/) or just
+            # the child segment (utils/) — only concatenate in the latter case so
+            # the parent is never doubled.
+            full = segment if (parent and segment.startswith(parent)) else parent + segment
+            dir_stack.append((indent, full))
+            continue
+
+        m = _HH_TABLE_LINE.search(line)
+        if not m:
+            continue
         filename = m.group(1).strip()
         stmts = float(m.group(2))
         branch = float(m.group(3))
         funcs = float(m.group(4))
         lines = float(m.group(5))
 
-        # Find the closest preceding directory prefix
+        # Prefix = the deepest directory row shallower than this file row.
         prefix = ""
-        for pos, dir_name in reversed(dir_positions):
-            if pos < m.start():
-                prefix = dir_name
+        for d_indent, d_full in reversed(dir_stack):
+            if d_indent < indent:
+                prefix = d_full
                 break
 
         full_path = prefix + filename if prefix else filename
@@ -101,6 +125,16 @@ def parse_hardhat_coverage(output: str) -> list[dict]:
 
 # ── JSON coverage report parsing ──────────────────────────────────────────
 
+def _as_map(value: object) -> dict:
+    """Return *value* if it is a ``dict``, else an empty dict.
+
+    The Istanbul JSON is read from the (untrusted) target repo, so a per-file
+    ``s`` / ``b`` / ``f`` entry may be missing, ``null``, or the wrong type;
+    coercing to ``{}`` keeps the counting logic from raising. (#1830)
+    """
+    return value if isinstance(value, dict) else {}
+
+
 def parse_hardhat_coverage_json(coverage_path: Path) -> list[dict]:
     """Parse ``coverage/coverage-final.json`` as fallback.
 
@@ -112,17 +146,30 @@ def parse_hardhat_coverage_json(coverage_path: Path) -> list[dict]:
         return []
 
     records: list[dict] = []
+    # A valid-JSON document of the wrong shape (a list, a scalar, …) has no
+    # per-file entries; degrade to zero records instead of raising
+    # AttributeError on ``data.items()``. (#1830)
+    if not isinstance(data, dict):
+        return records
+
     for filepath, info in data.items():
-        s_map = info.get("s", {})
-        b_map = info.get("b", {})
-        f_map = info.get("f", {})
+        # Skip a per-file entry that is not itself an object (untrusted repo
+        # JSON): ``info.get(...)`` would raise on a list/scalar. (#1830)
+        if not isinstance(info, dict):
+            continue
+        s_map = _as_map(info.get("s"))
+        b_map = _as_map(info.get("b"))
+        f_map = _as_map(info.get("f"))
 
         s_total = len(s_map)
-        s_hit = sum(1 for v in s_map.values() if v > 0) if s_total else 0
-        b_total = sum(len(v) for v in b_map.values()) if b_map else 0
-        b_hit = sum(1 for v in b_map.values() for c in v if c > 0) if b_total else 0
+        s_hit = sum(1 for v in s_map.values() if isinstance(v, (int, float)) and v > 0) if s_total else 0
+        b_total = sum(len(v) for v in b_map.values() if isinstance(v, list)) if b_map else 0
+        b_hit = sum(
+            1 for v in b_map.values() if isinstance(v, list)
+            for c in v if isinstance(c, (int, float)) and c > 0
+        ) if b_total else 0
         f_total = len(f_map)
-        f_hit = sum(1 for v in f_map.values() if v > 0) if f_total else 0
+        f_hit = sum(1 for v in f_map.values() if isinstance(v, (int, float)) and v > 0) if f_total else 0
 
         s_pct = round(s_hit / s_total * 100, 2) if s_total else 0.0
         # A branchless file is N/A (sentinel -1), not 0% branch coverage, so it
@@ -141,6 +188,78 @@ def parse_hardhat_coverage_json(coverage_path: Path) -> list[dict]:
         })
 
     return records
+
+
+# ── untrusted-suite execution (scrubbed env) ────────────────────────────────
+
+# Running coverage loads ``hardhat.config.js`` and executes the target's test
+# suite — i.e. arbitrary JS from the (untrusted) repo. To stop a malicious config
+# from exfiltrating the auditor's secrets (RPC URLs, API keys, seed mnemonics,
+# private keys, cloud creds) the child is handed *only* this allowlist of
+# operational, non-secret variables instead of the whole ``os.environ``. (#1830)
+_ENV_ALLOWLIST: tuple[str, ...] = (
+    # POSIX essentials
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "PWD",
+    "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "TERM",
+    "TMPDIR", "TMP", "TEMP",
+    # Node / npm resolution and cache (no secrets live here)
+    "NODE_PATH", "NODE_OPTIONS", "NVM_DIR", "NVM_BIN",
+    "NPM_CONFIG_PREFIX", "NPM_CONFIG_CACHE",
+    # Windows essentials
+    "SystemRoot", "SystemDrive", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
+    "ComSpec", "PATHEXT", "windir",
+)
+
+
+def _scrubbed_env() -> dict[str, str]:
+    """Minimal, secret-free environment for the untrusted hardhat run.
+
+    Only :data:`_ENV_ALLOWLIST` variables are passed through; everything else in
+    the inherited environment is withheld so ``hardhat.config.js`` / the test
+    suite cannot read it. This *replaces* the environment rather than adding to
+    it (``runner.run`` merges over ``os.environ`` and so cannot minimize), which
+    is why the coverage run is spawned locally below. (#1830)
+    """
+    return {k: os.environ[k] for k in _ENV_ALLOWLIST if k in os.environ}
+
+
+def _run_hardhat_coverage(repo: Path, timeout: int) -> subprocess.CompletedProcess:
+    """Spawn ``npx --no-install hardhat coverage`` under a scrubbed environment.
+
+    ``--no-install`` refuses to fetch ``hardhat`` (or anything else) from the
+    network, so only code already vendored in the repo runs; the scrubbed
+    environment keeps the auditor's secrets out of that code's reach. Mirrors
+    ``runner.run``'s graceful-degradation contract — return code 124 on timeout
+    and 127 on a missing / non-executable binary — so a hostile or broken config
+    degrades to zero coverage records rather than aborting the phase. (#1830)
+    """
+    cmd = ["npx", "--no-install", "hardhat", "coverage"]
+    try:
+        return subprocess.run(
+            cmd,
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=_scrubbed_env(),
+        )
+    except subprocess.TimeoutExpired as exc:
+        def _text(v: object) -> str:
+            if v is None:
+                return ""
+            return v.decode("utf-8", "replace") if isinstance(v, bytes) else str(v)
+
+        stderr = _text(exc.stderr)
+        note = f"[{PHASE}] `npx hardhat coverage` timed out after {timeout}s"
+        return subprocess.CompletedProcess(
+            cmd, returncode=124, stdout=_text(exc.stdout),
+            stderr=(stderr + "\n" + note) if stderr else note,
+        )
+    except OSError as exc:
+        note = f"[{PHASE}] `npx` could not be executed: {exc}"
+        return subprocess.CompletedProcess(
+            cmd, returncode=127, stdout="", stderr=note,
+        )
 
 
 # ── orchestrator ────────────────────────────────────────────────────────────
@@ -164,12 +283,8 @@ def run_hardhat_coverage(
     records: list[dict] = []
 
     if not skip_tools and which("npx"):
-        _log("running npx hardhat coverage")
-        result = run(
-            ["npx", "hardhat", "coverage"],
-            cwd=repo,
-            timeout=900,
-        )
+        _log("running npx --no-install hardhat coverage (scrubbed env)")
+        result = _run_hardhat_coverage(repo, timeout=900)
         save_raw(output_dir, "hardhat-coverage-stdout", result.stdout)
         if result.stderr:
             save_raw(output_dir, "hardhat-coverage-stderr", result.stderr)

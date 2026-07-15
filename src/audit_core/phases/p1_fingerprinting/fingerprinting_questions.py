@@ -70,7 +70,12 @@ def _find_source_root(repo: Path) -> Path:
 
 def _collect_source_files(repo: Path) -> list[Path]:
     """Collect source .sol files, excluding tests and deps."""
-    all_sol = list(repo.rglob("*.sol"))
+    # Scan from the detected source root (mirrors _collect_rs_source_files) so a
+    # re-run doesn't pick up .sol under audit-output/ (exploit PoCs written by
+    # later phases) as production source. The audit-output guard below still
+    # applies when the root falls back to the repo itself. (#1766)
+    root = _find_source_root(repo)
+    all_sol = list(root.rglob("*.sol"))
     dep_dirs = [repo / d for d in ("lib", "node_modules") if (repo / d).is_dir()]
     test_dirs = [repo / d for d in ("test", "tests") if (repo / d).is_dir()]
 
@@ -81,7 +86,7 @@ def _collect_source_files(repo: Path) -> list[Path]:
             continue
         if any(f.is_relative_to(d) for d in test_dirs):
             continue
-        if any(p in ("test", "tests", "mock", "mocks") for p in parts):
+        if any(p in ("test", "tests", "mock", "mocks", "audit-output") for p in parts):
             continue
         if f.name.endswith(".t.sol") or f.name.startswith("Test"):
             continue
@@ -148,9 +153,12 @@ FLASH_MINT_FUNC = re.compile(
     r"|maxFlashLoan|_flashMint)\b",
     re.MULTILINE,
 )
-# 12.2: totalSupply used as pricing/governance invariant
+# 12.2: totalSupply used as pricing/governance invariant. The comparison branch
+# is `(?:[<>]=?|==|!=)` — a genuine comparison — not `[><=!]=?`, which also
+# matched a plain assignment `totalSupply =` (every ERC20 mint/burn), turning any
+# ordinary token into a false "supply invariant" for the flash-mint check. (#1766)
 TOTAL_SUPPLY_INVARIANT = re.compile(
-    r"(require\s*\([^)]*totalSupply|totalSupply\s*[><=!]=?"
+    r"(require\s*\([^)]*totalSupply|totalSupply\s*(?:[<>]=?|==|!=)"
     r"|quorum.*totalSupply|price.*totalSupply|totalSupply.*price"
     r"|totalSupply.*quorum)",
     re.MULTILINE,
@@ -461,12 +469,29 @@ def _split_top_level_args(args: str) -> list[str]:
     """Split a comma-separated argument list on top-level commas only.
 
     Commas inside nested calls / index expressions (``f(a, b)``, ``x[a, b]``)
-    are not separators.
+    are not separators.  Commas, brackets and parens inside a string literal
+    (``"a,b"``, ``"a)b"``) are ignored too, so ``encodePacked("a,b", x)`` splits
+    into two args rather than mis-registering the literal halves. (#1766)
     """
     parts: list[str] = []
     depth = 0
     cur: list[str] = []
+    quote = ""          # active string-literal delimiter, "" when outside one
+    escaped = False
     for c in args:
+        if quote:
+            cur.append(c)
+            if escaped:
+                escaped = False
+            elif c == "\\":
+                escaped = True
+            elif c == quote:
+                quote = ""
+            continue
+        if c in ("'", '"'):
+            quote = c
+            cur.append(c)
+            continue
         if c in "([{":
             depth += 1
         elif c in ")]}":
@@ -497,11 +522,18 @@ ENCODING_MULTICALL = re.compile(
 )
 
 # Governance & Voting (Bug Class 10) patterns
-# 10.2: Proposal snapshot timing
-GOV_SNAPSHOT_AT_CREATION = re.compile(r"snapshot\s*=\s*block\.number|block\.timestamp", re.MULTILINE)
+# 10.2: Proposal snapshot timing. The alternation is parenthesised so the `|`
+# binds only the block.number/block.timestamp choice — an ungrouped `|` split
+# this into `snapshot = block.number` OR a bare `block.timestamp`, firing on any
+# contract that reads block.timestamp anywhere (e.g. a permit deadline). (#1766)
+GOV_SNAPSHOT_AT_CREATION = re.compile(
+    r"snapshot\s*=\s*(?:block\.number|block\.timestamp)", re.MULTILINE
+)
 GOV_SNAPSHOT_FUTURE = re.compile(r"snapshotBlock|snapshotTime|futureSnapshot", re.MULTILINE)
-# 10.3: Quorum calculation
-GOV_QUORUM_TOTALSUPPLY = re.compile(r"quorum\s*=\s*totalSupply|totalSupply\s*\(", re.MULTILINE)
+# 10.3: Quorum calculation. Both alternatives must sit in the `quorum = …`
+# context — an ungrouped `|` let the second branch (`totalSupply(`) match any
+# totalSupply() call, so every ERC20 was flagged as quorum-manipulable. (#1766)
+GOV_QUORUM_TOTALSUPPLY = re.compile(r"quorum\s*=\s*[^;\n]*totalSupply", re.MULTILINE)
 GOV_QUORUM_SNAPSHOT = re.compile(r"quorum\s*=\s*snapshot|snapshotTotalSupply|snapshot\s*\(", re.MULTILINE)
 # 10.4: Timelock bypass — detect execute functions, then check timelock presence separately
 GOV_EXECUTE_FUNCTION = re.compile(
@@ -534,6 +566,7 @@ class _FileScan:
     has_pause: bool = False
     has_init: bool = False
     has_migration: bool = False
+    migration_funcs: list[str] = field(default_factory=list)
     state_enums: list[str] = field(default_factory=list)
     # Q14
     has_timestamp: bool = False
@@ -662,7 +695,13 @@ def _scan_file(path: Path, rel: str) -> _FileScan:
     # Q13: Lifecycle
     result.has_pause = bool(LIFECYCLE_PAUSE.search(text))
     result.has_init = bool(LIFECYCLE_INIT.search(text))
-    result.has_migration = bool(LIFECYCLE_MIGRATION.search(text))
+    # Capture the actual migration/emergency function names so build_lifecycle
+    # can populate entryFunctions with functions, not file paths. (#1766)
+    for m in LIFECYCLE_MIGRATION.finditer(text):
+        fn = m.group(1)
+        if fn not in result.migration_funcs:
+            result.migration_funcs.append(fn)
+    result.has_migration = bool(result.migration_funcs)
     for m in LIFECYCLE_STATE_VAR.finditer(text):
         states = [s.strip() for s in m.group(1).split(",") if s.strip()]
         result.state_enums.extend(states)
@@ -729,10 +768,25 @@ def _scan_file(path: Path, rel: str) -> _FileScan:
     result.encode_packed_dynamic_collision = False
     for m in encode_packed_matches:
         # Extract the argument list (balanced-paren scan, not a full parser).
+        # Parens inside a string literal (``")"``) don't change depth, so a
+        # literal like abi.encodePacked("a)b", x) isn't truncated early. (#1766)
         start = m.end()
         depth = 1
         args = ""
+        quote = ""
+        escaped = False
         for i, c in enumerate(text[start:], start):
+            if quote:
+                if escaped:
+                    escaped = False
+                elif c == "\\":
+                    escaped = True
+                elif c == quote:
+                    quote = ""
+                continue
+            if c in ("'", '"'):
+                quote = c
+                continue
             if c == '(':
                 depth += 1
             elif c == ')':
@@ -966,7 +1020,12 @@ def _scan_rs_file(path: Path, rel: str) -> _FileScan:
     # Q13: Lifecycle
     result.has_pause = bool(_SOL_FP_PAUSE.search(text_no_tests))
     result.has_init = bool(_SOL_FP_INIT.search(text_no_tests))
-    result.has_migration = bool(_SOL_FP_MIGRATION.search(text_no_tests))
+    # Capture migration entrypoints as functions (not paths) for entryFunctions.
+    for m in _SOL_FP_MIGRATION.finditer(text_no_tests):
+        fn = m.group(0).strip()
+        if fn not in result.migration_funcs:
+            result.migration_funcs.append(fn)
+    result.has_migration = bool(result.migration_funcs)
 
     # Q14: Timing
     result.has_timestamp = bool(_SOL_FP_TIMESTAMP.search(text_no_tests))
@@ -1125,15 +1184,18 @@ def build_bridge_risks(scans: list[_FileScan]) -> list[EncodingRisk]:
 def build_flash_loan_risks(scans: list[_FileScan]) -> list[EncodingRisk]:
     """12.2 & 12.4: Detect flash loan / composability risk patterns."""
     risks: list[EncodingRisk] = []
-    # 12.2: Flash mint + totalSupply invariant = inflation risk
+    # 12.2: Flash mint + totalSupply invariant = inflation risk. Correlate
+    # per-file — the same contract must expose both — so a flash-mint in one file
+    # plus an unrelated totalSupply comparison in another doesn't fire (and drag
+    # unrelated files into the finding). (#1766)
     files_flash_mint = [s.path for s in scans if s.flash_has_mint]
-    files_supply_invariant = [
-        s.path for s in scans if s.flash_has_supply_invariant
+    files_mint_and_invariant = [
+        s.path for s in scans if s.flash_has_mint and s.flash_has_supply_invariant
     ]
-    if files_flash_mint and files_supply_invariant:
+    if files_mint_and_invariant:
         risks.append(EncodingRisk(
             pattern="Flash mint with totalSupply invariant (inflation manipulation risk)",
-            files=_unique(files_flash_mint + files_supply_invariant),
+            files=_unique(files_mint_and_invariant),
         ))
     elif files_flash_mint:
         risks.append(EncodingRisk(
@@ -1429,15 +1491,17 @@ def build_lifecycle(scans: list[_FileScan]) -> list[LifecycleState]:
     """Q13: Map lifecycle states from scan results."""
     states: list[LifecycleState] = []
 
-    # State enums found
+    # State enums found. entryFunctions is a *function-name* field, so an enum
+    # value (which has no scanned entry function) leaves it empty rather than
+    # mislabelling the file paths where the enum appears as functions. (#1766)
     enum_files: dict[str, list[str]] = {}
     for s in scans:
         for st in s.state_enums:
             enum_files.setdefault(st, []).append(s.path)
-    for st_name, files in enum_files.items():
+    for st_name in enum_files:
         states.append(LifecycleState(
             state=st_name,
-            entryFunctions=_unique(files),
+            files=_unique(enum_files[st_name]),
         ))
 
     # Implicit states
@@ -1447,6 +1511,7 @@ def build_lifecycle(scans: list[_FileScan]) -> list[LifecycleState]:
             state="Paused",
             entryFunctions=["pause()"],
             exitFunctions=["unpause()"],
+            files=_unique(pause_files),
         ))
 
     init_files = [s.path for s in scans if s.has_init]
@@ -1454,13 +1519,22 @@ def build_lifecycle(scans: list[_FileScan]) -> list[LifecycleState]:
         states.append(LifecycleState(
             state="Uninitialized → Initialized",
             entryFunctions=["initialize()"],
+            files=_unique(init_files),
         ))
 
-    migration_files = [s.path for s in scans if s.has_migration]
-    if migration_files:
+    # Emergency/Migration: entryFunctions carries the captured migration
+    # function names; the file paths where they live go in the files field. (#1766)
+    migration_funcs: list[str] = []
+    migration_files: list[str] = []
+    for s in scans:
+        if s.has_migration:
+            migration_funcs.extend(s.migration_funcs)
+            migration_files.append(s.path)
+    if migration_funcs:
         states.append(LifecycleState(
             state="Emergency/Migration",
-            entryFunctions=_unique(migration_files),
+            entryFunctions=_unique(migration_funcs),
+            files=_unique(migration_files),
         ))
 
     return states
@@ -1542,8 +1616,10 @@ def derive_invariants(
             "(round-trip does not create value)"
         )
 
-    # ERC-4626
-    accounting = value_flow.get("accountingModel", "")
+    # ERC-4626. Coerce with `or ""` so an explicit JSON null (accountingModel:
+    # null in a hand-edited/external artifact) doesn't raise on `in` / .lower().
+    # (#1766)
+    accounting = value_flow.get("accountingModel") or ""
     if "4626" in accounting or "vault" in accounting.lower():
         invs.append(
             "totalSupply == 0 ↔ totalAssets == 0 "
@@ -1551,7 +1627,7 @@ def derive_invariants(
         )
 
     # Upgrade
-    upgrade = fingerprint.get("upgradeModel", "")
+    upgrade = fingerprint.get("upgradeModel") or ""
     if upgrade and upgrade != "immutable":
         invs.append("upgrade preserves all user balances")
 
@@ -1619,15 +1695,19 @@ def build_error_handling(
             files=_unique(fallback_files),
         ))
 
-    no_receive_files = [
-        s.path for s in scans
-        if not s.has_receive and s.external_calls > 0
-    ]
-    if no_receive_files:
-        issues.append(ErrorHandlingIssue(
-            pattern="contracts with external calls but no receive()",
-            files=_unique(no_receive_files[:10]),
-        ))
+    # receive() is an EVM concept — Soroban/Rust has no such fallback and the
+    # Rust scanner never sets has_receive, so this would flag every cross-contract
+    # Rust file with a meaningless EVM-only issue. Skip it there. (#1766)
+    if not is_soroban:
+        no_receive_files = [
+            s.path for s in scans
+            if not s.has_receive and s.external_calls > 0
+        ]
+        if no_receive_files:
+            issues.append(ErrorHandlingIssue(
+                pattern="contracts with external calls but no receive()",
+                files=_unique(no_receive_files[:10]),
+            ))
 
     return issues
 
@@ -1746,9 +1826,10 @@ def build_attack_surface_summary(
         if entry.target not in {e.target for e in entries}:
             entries.append(entry)
 
-    # Value-moving files (from value-flow data)
-    custody = value_flow.get("valueCustody", {})
-    direct = custody.get("direct", [])
+    # Value-moving files (from value-flow data). `or {}` / `or []` tolerate an
+    # explicit null nested value, not just an absent key. (#1766)
+    custody = value_flow.get("valueCustody") or {}
+    direct = custody.get("direct") or []
     for path in direct[:3]:
         entry = AttackSurfaceEntry(
             target=path,
@@ -1759,7 +1840,7 @@ def build_attack_surface_summary(
             entries.append(entry)
 
     # Trust boundary crossings (from actors data)
-    boundaries = actors.get("trustBoundaries", [])
+    boundaries = actors.get("trustBoundaries") or []
     if boundaries:
         entries.append(AttackSurfaceEntry(
             target="trust-boundaries",
@@ -1768,7 +1849,7 @@ def build_attack_surface_summary(
         ))
 
     # Unusual patterns (from fingerprint)
-    unusual = fingerprint.get("unusualPatterns", [])
+    unusual = fingerprint.get("unusualPatterns") or []
     if unusual:
         entries.append(AttackSurfaceEntry(
             target="unusual-patterns",
@@ -1777,8 +1858,8 @@ def build_attack_surface_summary(
         ))
 
     # Untested paths (from fingerprint test scan)
-    test_scan = fingerprint.get("testScan", {})
-    untested = test_scan.get("untestedPaths", [])
+    test_scan = fingerprint.get("testScan") or {}
+    untested = test_scan.get("untestedPaths") or []
     if untested:
         for path in untested[:3]:
             entry = AttackSurfaceEntry(
@@ -1806,9 +1887,15 @@ def detect_gaps(
     if not fingerprint.get("category"):
         gaps.append("Q1: protocol category not set")
 
-    # Q2: value custody
-    custody = value_flow.get("valueCustody", {})
-    if not custody.get("direct") and not custody.get("external"):
+    # Q2: value custody. Check the same key set count_answered does
+    # (direct / external / accountingOnly) so an accounting-only target isn't
+    # both counted answered and flagged as a gap. (#1766)
+    custody = value_flow.get("valueCustody") or {}
+    if (
+        not custody.get("direct")
+        and not custody.get("external")
+        and not custody.get("accountingOnly")
+    ):
         gaps.append("Q2: no value custody identified")
 
     # Q3: trust boundaries
@@ -1827,7 +1914,7 @@ def detect_gaps(
     if not value_flow.get("accountingModel"):
         gaps.append("Q8: accounting model not set")
     else:
-        rs = value_flow.get("roundingStrategy", {})
+        rs = value_flow.get("roundingStrategy") or {}
         if not rs.get("direction"):
             gaps.append(
                 "Q8: accounting model set but rounding direction not characterised"
@@ -1842,12 +1929,12 @@ def detect_gaps(
         gaps.append("Q10: no unusual patterns flagged — look harder")
 
     # Q11: token surface
-    ts = value_flow.get("tokenSurface", {})
+    ts = value_flow.get("tokenSurface") or {}
     if not ts.get("erc20s") and not ts.get("nativeEth"):
         gaps.append("Q11: no token interaction surface identified")
 
     # Q12: MEV exposure
-    mev = value_flow.get("mevExposure", {})
+    mev = value_flow.get("mevExposure") or {}
     if (
         not mev.get("sandwichTargets")
         and not mev.get("frontrunTargets")
@@ -1859,7 +1946,7 @@ def detect_gaps(
     # Q16–Q18/Q20 it is answered from source, not gap-checked here.
 
     # Q19: economic params
-    ep = value_flow.get("economicParams", {})
+    ep = value_flow.get("economicParams") or {}
     if not ep.get("feeRates") and not ep.get("hardcodedConstants"):
         gaps.append("Q19: no economic parameters identified")
 
@@ -1881,7 +1968,7 @@ def count_answered(
     if fingerprint.get("category"):
         count += 1
     # Q2
-    custody = value_flow.get("valueCustody", {})
+    custody = value_flow.get("valueCustody") or {}
     if custody.get("direct") or custody.get("external") or custody.get("accountingOnly"):
         count += 1
     # Q3
@@ -1909,12 +1996,18 @@ def count_answered(
     if fingerprint.get("unusualPatterns"):
         count += 1
     # Q11
-    ts = value_flow.get("tokenSurface", {})
+    ts = value_flow.get("tokenSurface") or {}
     if ts.get("erc20s") or ts.get("nativeEth"):
         count += 1
-    # Q12
-    mev = value_flow.get("mevExposure", {})
-    if mev.get("sandwichTargets") or mev.get("frontrunTargets"):
+    # Q12: check the same key set detect_gaps does (incl. backrunTargets) so a
+    # backrun-only target isn't counted not-answered yet flagged as no gap.
+    # (#1766)
+    mev = value_flow.get("mevExposure") or {}
+    if (
+        mev.get("sandwichTargets")
+        or mev.get("frontrunTargets")
+        or mev.get("backrunTargets")
+    ):
         count += 1
     # Q13
     if attack_surface.lifecycle:
@@ -1935,7 +2028,7 @@ def count_answered(
     if attack_surface.encodingRisks:
         count += 1
     # Q19
-    ep = value_flow.get("economicParams", {})
+    ep = value_flow.get("economicParams") or {}
     if ep.get("feeRates") or ep.get("hardcodedConstants"):
         count += 1
     # Q20
@@ -1964,11 +2057,12 @@ def run_fingerprinting_questions(
     """
     _log("starting fingerprinting questions (20-question synthesis)")
 
-    # Soroban: use Rust source scanner
-    framework = fingerprint.get("framework", "")
+    # Soroban: use Rust source scanner. `or ""` / `or {}` tolerate explicit
+    # JSON nulls (framework: null, target: null) in malformed artifacts. (#1766)
+    framework = fingerprint.get("framework") or ""
     if not framework:
-        framework = scope.get("target", {}).get("framework", "")
-    is_soroban = "soroban" in framework.lower() if framework else False
+        framework = (scope.get("target") or {}).get("framework") or ""
+    is_soroban = "soroban" in framework.lower()
 
     if is_soroban:
         source_files = _collect_rs_source_files(repo)
@@ -1979,16 +2073,18 @@ def run_fingerprinting_questions(
         _log(f"scanning {len(source_files)} source files")
         scans = [_scan_file(f, str(f.relative_to(repo))) for f in source_files]
 
-    # Q4: Dependencies (copy from fingerprint)
-    fp_deps = fingerprint.get("dependencies", [])
+    # Q4: Dependencies (copy from fingerprint). `or []` tolerates an explicit
+    # null; the isinstance guard skips malformed non-dict list entries. (#1766)
+    fp_deps = fingerprint.get("dependencies") or []
     dependencies = [
         Dependency(
-            name=d.get("name", ""),
-            type=d.get("type", ""),
-            files=d.get("files", []),
-            bugFamilies=d.get("bugFamilies", []),
+            name=d.get("name") or "",
+            type=d.get("type") or "",
+            files=d.get("files") or [],
+            bugFamilies=d.get("bugFamilies") or [],
         )
         for d in fp_deps
+        if isinstance(d, dict)
     ]
 
     # Q5: Async boundaries

@@ -7,6 +7,7 @@ pause/emergency mechanisms, initializers, and timelocks → actors.json
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -68,9 +69,12 @@ INIT_PATTERN = re.compile(
     r"function\s+(initialize|__\w+_init(?:_unchained)?)\s*\(", re.MULTILINE
 )
 
-# Pause/emergency mechanisms
+# Pause/emergency mechanisms. The pause branch is `\w*pause\w*` (not the bare
+# word `pause`) so `pauseAll`, `pauseVault`, `unpause`, and `setPaused` all yield
+# a token that *contains* "pause"; pause presence is then tested by substring,
+# not exact-token equality.
 EMERGENCY_PATTERN = re.compile(
-    r"\b(pause|unpause|emergency\w*|rescue\w*|sweep\w*|recover\w*)\b", re.IGNORECASE
+    r"\b(\w*pause\w*|emergency\w*|rescue\w*|sweep\w*|recover\w*)\b", re.IGNORECASE
 )
 
 # Timelock indicators
@@ -80,9 +84,13 @@ TIMELOCK_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
-# Role-based access control (OZ AccessControl / custom)
+# Role-based access control (OZ AccessControl / custom). Accept any ordering /
+# combination of visibility (public/private/internal) and `constant` before the
+# role identifier, e.g. `bytes32 private constant X_ROLE =` or
+# `bytes32 constant public X_ROLE =`.
 ROLE_DEF_PATTERN = re.compile(
-    r"bytes32\s+(?:public\s+)?(?:constant\s+)?(\w*ROLE\w*)\s*=", re.MULTILINE
+    r"bytes32\s+(?:(?:public|private|internal)\s+|constant\s+)*(\w*ROLE\w*)\s*=",
+    re.MULTILINE,
 )
 
 # Grant/revoke role calls
@@ -146,6 +154,16 @@ FUNC_WITH_MOD_PATTERN = re.compile(
     r"function\s+(\w+)\s*\([^)]*\)\s*(?:external|public|internal|private)?"
     r"[^{;]*?(\b(?:" + "|".join(re.escape(m) for m in MODIFIER_ACTORS) + r")\b)"
     r"[^{;]*[{;]",
+    re.MULTILINE | re.DOTALL,
+)
+
+# Function guarded by a *project-specific* `onlyX` modifier that isn't in
+# MODIFIER_ACTORS (e.g. `onlyController`, `onlyManager2`). The token must sit
+# after the parameter list and before the body/`;`, so a parameter merely named
+# `onlyFoo` doesn't count. Used so such functions aren't falsely reported as
+# unprotected setters. (#1778)
+FUNC_WITH_ONLY_MOD_PATTERN = re.compile(
+    r"function\s+(\w+)\s*\([^)]*\)[^{;]*?\bonly[A-Z]\w*\b[^{;]*[{;]",
     re.MULTILINE | re.DOTALL,
 )
 
@@ -285,7 +303,10 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
         if mod not in result.modifiers_found:
             result.modifiers_found.append(mod)
 
-    # Setters
+    # Setters (the configuration surface). Each is surfaced downstream: a guarded
+    # setter is credited to its actor via guarded_functions, an unguarded one is
+    # reported as an unprotected-setter boundary (below). The aggregate list is a
+    # recorded scan signal (asserted by tests). (#1778)
     for m in SETTER_PATTERN.finditer(text):
         result.setters.append(m.group(1))
 
@@ -324,13 +345,31 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
         result.upgrade_present = True
 
     # Unprotected setters: a set*/update*/change* function with a body but no
-    # recognised access-control modifier and no inline sender/role check. These
+    # access-control guard — no recognised access-control modifier, no
+    # project-specific onlyX modifier, and no inline sender/role check. These
     # are the missing-access-control class and must be surfaced, not attributed
     # to whatever privileged actor happens to share the file. (#899)
-    guarded_names = {f for f, _ in result.guarded_functions}
+    #
+    # A `whenNotPaused`-only setter is NOT protected: whenNotPaused maps to the
+    # synthetic `_pauser` actor (a pause-state gate, not access control), so it
+    # is excluded from the guarded set here — otherwise an anyone-callable setter
+    # that merely carries `whenNotPaused` would be silently dropped. (#1778)
+    guarded_names = {
+        f for f, mod in result.guarded_functions
+        if MODIFIER_ACTORS.get(mod) != "_pauser"
+    }
+    # Project-specific onlyX modifiers (not in MODIFIER_ACTORS) still guard the
+    # function; don't flag those as unprotected. (#1778)
+    only_guarded = {
+        m.group(1) for m in FUNC_WITH_ONLY_MOD_PATTERN.finditer(text)
+    }
     for m in SETTER_PATTERN.finditer(text):
         name = m.group(1)
-        if name in guarded_names or name in result.unprotected_setters:
+        if (
+            name in guarded_names
+            or name in only_guarded
+            or name in result.unprotected_setters
+        ):
             continue
         body = _function_body_from(text, m.start())
         if not body or _INLINE_AUTH_PATTERN.search(body):
@@ -349,17 +388,8 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
         if var_name not in result.immutables:
             result.immutables.append(var_name)
 
-    # CREATE2 / factory / metamorphic
-    c2_match = CREATE2_PATTERN.search(text)
-    if c2_match:
-        token = (c2_match.group(1) or "").lower()
-        if token in ("create2", ""):
-            result.create2_present = True
-        if token == "selfdestruct":
-            result.selfdestruct_present = True
-        else:
-            result.create2_present = True
-    # Full scan for both
+    # CREATE2 / factory / metamorphic — one pass sets both create2_present and
+    # selfdestruct_present from every match.
     for m2 in CREATE2_PATTERN.finditer(text):
         t = (m2.group(1) or "").lower()
         if t == "selfdestruct":
@@ -421,7 +451,11 @@ def _build_actors(
 
     # Seed from scope.json actors
     for sa in scope_actors:
-        name = sa.get("name", "").lower()
+        if not isinstance(sa, dict):
+            continue
+        # `sa.get("name", "")` still returns None when the key is present-but-null
+        # → `.lower()` would crash; coerce with `or ""`. (#1778)
+        name = (sa.get("name") or "").lower()
         if name:
             actor_map[name] = Actor(
                 name=name,
@@ -518,8 +552,11 @@ def _build_actors(
             type="timelock-discovered",
         )
 
-    # Mark pause capability
-    has_pause = any("pause" in r.emergency_functions for r in scan_results)
+    # Mark pause capability. Emergency tokens contain (not equal) "pause" —
+    # e.g. "pauseall", "setpaused" — so test by substring. (#1778)
+    has_pause = any(
+        "pause" in fn for r in scan_results for fn in r.emergency_functions
+    )
     if has_pause:
         # Find whoever has the pause power from guarded functions
         pause_assigned = False
@@ -587,7 +624,10 @@ def _detect_trust_boundaries(
                 f"no access-control modifier"
             )
 
-    has_pause = any("pause" in r.emergency_functions for r in scan_results)
+    # Emergency tokens contain (not equal) "pause" — test by substring. (#1778)
+    has_pause = any(
+        "pause" in fn for r in scan_results for fn in r.emergency_functions
+    )
     if has_pause:
         boundaries.append("emergency → protocol (pause/unpause)")
 
@@ -606,6 +646,26 @@ def _detect_trust_boundaries(
     has_create2 = any(r.create2_present for r in scan_results)
     if has_create2:
         boundaries.append("factory → child contracts (CREATE2 deterministic deployment)")
+
+    # Additional per-file risk signals — collected by _scan_file but previously
+    # never surfaced downstream. (#1778)
+    if any(r.selfdestruct_present for r in scan_results):
+        boundaries.append(
+            "selfdestruct → contract (self-destruct present — fund-loss / metamorphic risk)"
+        )
+    if any(r.transient_storage for r in scan_results):
+        boundaries.append(
+            "transient storage → contract (EIP-1153 tstore/tload — transient cross-call state)"
+        )
+    if any(r.reentrancy_guards for r in scan_results):
+        boundaries.append(
+            "reentrancy guard → contract (nonReentrant / ReentrancyGuard present)"
+        )
+    if any(r.immutables for r in scan_results):
+        n_immutable = sum(len(r.immutables) for r in scan_results)
+        boundaries.append(
+            f"immutable config → contract ({n_immutable} immutable variable(s) fixed at construction)"
+        )
 
     # Role misconfiguration (2.6): roles managed but DEFAULT_ADMIN_ROLE not assigned
     has_role_mgmt = any(r.role_mgmt_present or r.role_setup_in_init for r in scan_results)
@@ -701,42 +761,73 @@ def _find_source_root_rs(repo: Path) -> Path:
 
 
 def _collect_source_files(repo: Path, source_root: Path) -> list[Path]:
-    """Collect source .sol files, excluding tests and deps."""
-    all_sol = list(repo.rglob("*.sol"))
+    """Collect source .sol files, excluding tests and deps.
+
+    Walks with ``os.walk(followlinks=False)`` and prunes excluded directories
+    *before* descending, so a symlink cycle can't make the walk recurse
+    unboundedly and a large ``lib``/``node_modules`` tree isn't traversed at all.
+    The per-file filters below are unchanged, so the returned set matches the
+    previous ``rglob`` behaviour for well-formed trees. (#1778)
+    """
     dep_dirs = [repo / d for d in ("lib", "node_modules") if (repo / d).is_dir()]
     test_dirs = [repo / d for d in ("test", "tests") if (repo / d).is_dir()]
 
-    source_files = []
-    for f in all_sol:
-        parts = f.relative_to(repo).parts
-        if any(f.is_relative_to(d) for d in dep_dirs):
-            continue
-        if any(f.is_relative_to(d) for d in test_dirs):
-            continue
-        if any(p in ("test", "tests", "mock", "mocks") for p in parts):
-            continue
-        if f.name.endswith(".t.sol") or f.name.startswith("Test"):
-            continue
-        if "script" in parts or "scripts" in parts:
-            continue
-        source_files.append(f)
+    source_files: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(repo, followlinks=False):
+        cur = Path(dirpath)
+        # Prune: top-level dependency dirs (lib/node_modules) and any
+        # test/tests/mock/mocks/script/scripts dir at any depth — all their
+        # contents are excluded by the filters below anyway.
+        dirnames[:] = [
+            d for d in dirnames
+            if (cur / d) not in dep_dirs
+            and d not in ("test", "tests", "mock", "mocks", "script", "scripts")
+        ]
+        for fname in filenames:
+            if not fname.endswith(".sol"):
+                continue
+            f = cur / fname
+            parts = f.relative_to(repo).parts
+            if any(f.is_relative_to(d) for d in dep_dirs):
+                continue
+            if any(f.is_relative_to(d) for d in test_dirs):
+                continue
+            if any(p in ("test", "tests", "mock", "mocks") for p in parts):
+                continue
+            if f.name.endswith(".t.sol") or f.name.startswith("Test"):
+                continue
+            if "script" in parts or "scripts" in parts:
+                continue
+            source_files.append(f)
     return source_files
 
 
 def _collect_rs_source_files(repo: Path) -> list[Path]:
-    """Collect source .rs files, excluding tests, deps, and build artefacts."""
-    all_rs = list(repo.rglob("*.rs"))
+    """Collect source .rs files, excluding tests, deps, and build artefacts.
+
+    Walks with ``os.walk(followlinks=False)`` and prunes ``target`` and
+    test/mock/examples dirs before descending, so a symlink cycle can't make the
+    walk recurse unboundedly and a large ``target`` tree isn't traversed. The
+    per-file filters are unchanged. (#1778)
+    """
+    excluded_dirs = ("target", "test", "tests", "mock", "mocks", "examples")
     source_files: list[Path] = []
-    for f in all_rs:
-        parts = f.relative_to(repo).parts
-        if "target" in parts:
-            continue
-        if any(p in ("test", "tests", "mock", "mocks", "examples") for p in parts):
-            continue
-        if f.name.startswith("test_") or f.name == "tests.rs":
-            continue
-        # Skip test modules inside src/ (inline #[cfg(test)] handled at scan time)
-        source_files.append(f)
+    for dirpath, dirnames, filenames in os.walk(repo, followlinks=False):
+        cur = Path(dirpath)
+        dirnames[:] = [d for d in dirnames if d not in excluded_dirs]
+        for fname in filenames:
+            if not fname.endswith(".rs"):
+                continue
+            f = cur / fname
+            parts = f.relative_to(repo).parts
+            if "target" in parts:
+                continue
+            if any(p in ("test", "tests", "mock", "mocks", "examples") for p in parts):
+                continue
+            if f.name.startswith("test_") or f.name == "tests.rs":
+                continue
+            # Skip test modules inside src/ (inline #[cfg(test)] handled at scan time)
+            source_files.append(f)
     return source_files
 
 
@@ -872,7 +963,10 @@ def _build_soroban_actors(
     actor_map: dict[str, Actor] = {}
 
     for sa in scope_actors:
-        name = sa.get("name", "").lower()
+        if not isinstance(sa, dict):
+            continue
+        # Coerce a present-but-null name to "" so `.lower()` can't crash. (#1778)
+        name = (sa.get("name") or "").lower()
         if name:
             actor_map[name] = Actor(
                 name=name,
@@ -1001,8 +1095,16 @@ def run_control_plane_scan(
     """
     Execute Pass 2 Control-Plane Scan and return populated Actors.
     """
-    framework = (environment.get("framework") or "").lower()
-    is_soroban = framework == "soroban"
+    # Detect Soroban with the same source precedence and substring test as
+    # dependency_scan (scope.target.framework → fingerprint.framework), with
+    # environment.framework kept as a fallback. Substring so a framework of e.g.
+    # "soroban-sdk" still routes down the Soroban path. (#1778)
+    framework = ((scope.get("target") or {}).get("framework") or "").lower()
+    if not framework:
+        framework = (fingerprint.get("framework") or "").lower()
+    if not framework:
+        framework = (environment.get("framework") or "").lower()
+    is_soroban = "soroban" in framework
 
     if is_soroban:
         return _run_soroban_control_plane_scan(repo, scope, output_dir=output_dir)

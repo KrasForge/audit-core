@@ -2,16 +2,28 @@
 
 from __future__ import annotations
 
+from subprocess import CompletedProcess
+
+import pytest
+
+import audit_core.phases.p1_fingerprinting.dependency_scan as depmod
 from audit_core.models import Dependency
 from audit_core.phases.p1_fingerprinting.dependency_scan import (
     _DEP_DEFS,
     _OZ_IMPORT_PATTERN,
     _build_dependencies,
     _collect_oz_imports,
+    _collect_source_files,
     _FileScanResult,
+    _parse_cargo_deps,
     _parse_semver,
+    _rs_crate_references,
+    _run_cargo_audit,
+    _run_dep_audit,
+    _scan_cargo_deps,
     _scan_file,
     _scan_lib_advisories,
+    _scan_rs_source_deps,
     run_dependency_scan,
 )
 
@@ -560,3 +572,229 @@ contract Token { uint256 public total; }
         skip_tools=False,
     )
     assert not (out2 / "raw" / "lib-advisories.txt").exists()
+
+
+# ── Cargo.toml [dependencies.<name>] sub-table parsing (#1779 MEDIUM) ────────
+
+
+def test_parse_cargo_deps_subtable_form():
+    """``[dependencies.<name>]`` must record <name>, not its body keys."""
+    text = (
+        "[dependencies.soroban-sdk]\n"
+        'version = "20.0"\n'
+        'features = ["testutils"]\n'
+    )
+    deps = _parse_cargo_deps(text)
+    assert deps == ["soroban-sdk"]
+    # the sub-table body keys must NOT be harvested as dependency names
+    assert "version" not in deps
+    assert "features" not in deps
+
+
+def test_parse_cargo_deps_table_form_still_harvests_keys():
+    """The bare ``[dependencies]`` table form is unchanged: keys are deps."""
+    text = (
+        "[dependencies]\n"
+        'soroban-sdk = "20.0"\n'
+        'serde = { version = "1.0", features = ["derive"] }\n'
+    )
+    deps = _parse_cargo_deps(text)
+    assert "soroban-sdk" in deps
+    assert "serde" in deps
+    # inline-table inner keys are not dependency names
+    assert "version" not in deps
+    assert "features" not in deps
+
+
+def test_parse_cargo_deps_excludes_dev_and_build():
+    """dev-/build-dependencies (table and sub-table forms) are excluded."""
+    text = (
+        "[dependencies]\n"
+        'soroban-sdk = "20.0"\n'
+        "[dev-dependencies]\n"
+        'proptest = "1.0"\n'
+        "[dev-dependencies.mockall]\n"
+        'version = "0.11"\n'
+        "[build-dependencies]\n"
+        'cc = "1.0"\n'
+    )
+    assert _parse_cargo_deps(text) == ["soroban-sdk"]
+
+
+def test_parse_cargo_deps_target_scoped_subtable():
+    """A ``target.*``-scoped sub-table still records the dep name."""
+    text = (
+        "[target.'cfg(unix)'.dependencies.soroban-sdk]\n"
+        'version = "20.0"\n'
+    )
+    assert _parse_cargo_deps(text) == ["soroban-sdk"]
+
+
+def test_run_dependency_scan_soroban_subtable_dep(tmp_path):
+    """End-to-end: a sub-table-declared Soroban dep is inventoried (not lost)."""
+    (tmp_path / "Cargo.toml").write_text(
+        "[dependencies.soroban-sdk]\n"
+        'version = "20.0"\n'
+        'features = ["testutils"]\n'
+    )
+    deps = run_dependency_scan(
+        tmp_path,
+        scope={"target": {"framework": "soroban"}},
+        fingerprint={},
+        provenance={},
+        skip_tools=True,
+    )
+    names = [d.name for d in deps]
+    assert "soroban-sdk" in names
+    # the sub-table body keys must not surface as phantom dependencies
+    assert "version" not in names
+    assert "features" not in names
+
+
+# ── null-target guard (#1779 LOW) ───────────────────────────────────────────
+
+
+def test_run_dependency_scan_null_target(tmp_path):
+    """A scope with an explicit null ``target`` must not raise AttributeError."""
+    deps = run_dependency_scan(
+        tmp_path,
+        scope={"target": None},
+        fingerprint={},
+        provenance={},
+        skip_tools=True,
+    )
+    assert deps == []
+
+
+# ── .rs crate-reference gating (#1779 LOW) ──────────────────────────────────
+
+
+def test_scan_rs_source_deps_ignores_bare_identifiers(tmp_path):
+    """Bare local identifiers must not invent phantom crate dependencies."""
+    (tmp_path / "lib.rs").write_text(
+        "fn hash_it() {\n"
+        "    let digest = compute();\n"
+        "    let serde = 1;\n"
+        "    let uint = 2;\n"
+        "}\n"
+    )
+    assert _scan_rs_source_deps(tmp_path) == []
+
+
+def test_scan_rs_source_deps_detects_real_use(tmp_path):
+    """Genuine ``use`` / path-qualified crate references are still detected."""
+    (tmp_path / "lib.rs").write_text(
+        "use sha2::Sha256;\n"
+        "use soroban_sdk::{contract, contractimpl};\n"
+    )
+    names = {e.split("|", 1)[0] for e in _scan_rs_source_deps(tmp_path)}
+    assert "sha2 / sha3" in names
+    assert "soroban-sdk" in names
+
+
+def test_rs_crate_references_extracts_only_crate_evidence():
+    text = (
+        "// digest is a comment word\n"
+        "use serde::Deserialize;\n"
+        "fn f() { let uint = 3; ethnum::U256::new(); }\n"
+    )
+    refs = _rs_crate_references(text)
+    assert "serde" in refs
+    assert "ethnum" in refs  # path-qualified ethnum::U256
+    # the bare local ``uint`` is not a crate reference
+    assert "\nuint\n" not in "\n" + refs + "\n"
+
+
+# ── pruned / symlink-safe traversal (#1779 LOW) ─────────────────────────────
+
+
+def test_collect_source_files_symlink_cycle_no_hang(tmp_path):
+    """A directory-symlink cycle must not hang or duplicate the scan."""
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "A.sol").write_text("contract A { AggregatorV3Interface f; }")
+    try:
+        (src / "loop").symlink_to(src, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks not supported on this platform")
+
+    files = _collect_source_files(tmp_path)
+    rels = sorted(str(f.relative_to(tmp_path)) for f in files)
+    assert rels == ["src/A.sol"]
+
+
+def test_collect_source_files_prunes_nested_node_modules(tmp_path):
+    """A nested ``node_modules`` tree is pruned from the .sol sweep."""
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "Main.sol").write_text("contract Main {}")
+    nested = tmp_path / "packages" / "foo" / "node_modules" / "dep"
+    nested.mkdir(parents=True)
+    (nested / "Dep.sol").write_text("contract Dep { IUniswapV2Router r; }")
+
+    rels = {str(f.relative_to(tmp_path)) for f in _collect_source_files(tmp_path)}
+    assert "src/Main.sol" in rels
+    assert not any("node_modules" in r for r in rels)
+
+
+def test_scan_cargo_deps_prunes_target(tmp_path):
+    """A ``target/`` build tree is not swept for Cargo.toml."""
+    (tmp_path / "Cargo.toml").write_text('[dependencies]\nsoroban-sdk = "20.0"\n')
+    tgt = tmp_path / "target" / "debug"
+    tgt.mkdir(parents=True)
+    (tgt / "Cargo.toml").write_text('[dependencies]\nshould-not-appear = "1.0"\n')
+
+    names = _scan_cargo_deps(tmp_path)
+    assert "soroban-sdk" in names
+    assert "should-not-appear" not in names
+
+
+# ── audit-output redaction (#1779 LOW secret-hygiene) ───────────────────────
+
+
+def test_npm_audit_output_redacted(tmp_path, monkeypatch):
+    """A credential-bearing registry URL echoed by ``npm audit`` is redacted
+    before it lands in the persisted artifact."""
+    (tmp_path / "package.json").write_text('{"name": "x", "version": "1.0.0"}')
+    secret_url = "https://myuser:supersecrettoken123@npm.internal.example.com/"
+    fake = CompletedProcess(
+        ["npm", "audit", "--json"], 1,
+        stdout="{}",
+        stderr=f"npm error 401 Unauthorized - {secret_url}",
+    )
+    monkeypatch.setattr(depmod, "which", lambda name: name == "npm")
+    monkeypatch.setattr(depmod, "run", lambda *a, **k: fake)
+
+    out = tmp_path / "out"
+    _run_dep_audit(tmp_path, out)
+
+    body = (out / "raw" / "npm-audit.txt").read_text()
+    assert "supersecrettoken123" not in body
+    assert "[REDACTED]" in body
+    assert "npm.internal.example.com" in body  # host preserved, secret masked
+
+
+def test_cargo_audit_output_redacted(tmp_path, monkeypatch):
+    """The same secret-hygiene guard applies to ``cargo audit`` output."""
+    secret_url = "https://ci:deploytoken9876543210@cargo.internal.example.com/"
+    fake = CompletedProcess(
+        ["cargo", "audit", "--json"], 1,
+        stdout="",
+        stderr=f"error: failed to authenticate to registry {secret_url}",
+    )
+    monkeypatch.setattr(depmod, "which", lambda name: name == "cargo")
+    monkeypatch.setattr(depmod, "run", lambda *a, **k: fake)
+
+    out = tmp_path / "out"
+    _run_cargo_audit(tmp_path, out)
+
+    body = (out / "raw" / "cargo-audit.txt").read_text()
+    assert "deploytoken9876543210" not in body
+    assert "[REDACTED]" in body
+
+
+def test_sol_sweep_does_not_prune_target_dir():
+    """Regression (#1779 re-review): a developer `target/` dir may hold in-scope
+    Solidity, so it must not be pruned from the .sol sweep (the .rs sweep keeps it)."""
+    assert "target" not in depmod._SOL_PRUNE_DIRS
+    assert "target" in depmod._ALWAYS_PRUNE_DIRS

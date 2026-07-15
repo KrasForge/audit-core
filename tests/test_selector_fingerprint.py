@@ -279,6 +279,23 @@ class TestFoundryArtifactSelectors:
         result = extract_selectors_from_foundry_artifact(art)
         assert result == {}
 
+    def test_extract_non_string_selector_value(self, tmp_path):
+        # #1789: a non-string methodIdentifiers value (malformed artifact) must
+        # not crash `.lower()` — the bad entry is skipped, good ones kept.
+        art = tmp_path / "weird.json"
+        art.write_text(
+            json.dumps(
+                {
+                    "methodIdentifiers": {
+                        "transfer(address,uint256)": 12345,
+                        "balanceOf(address)": "70a08231",
+                    }
+                }
+            )
+        )
+        result = extract_selectors_from_foundry_artifact(art)
+        assert result == {"70a08231": "balanceOf(address)"}
+
 
 # ── known interface integrity ─────────────────────────────────────────────
 
@@ -778,12 +795,41 @@ contract BadMulti is IERC1155 {
 
 class TestStripComments:
     def test_single_line(self):
+        # Comments are now blanked to spaces (length + newlines preserved) so
+        # downstream offsets stay valid; the comment content is gone, the code
+        # before it survives.
         src = "uint x = 1; // comment\nuint y = 2;"
-        assert _strip_comments(src) == "uint x = 1; \nuint y = 2;"
+        out = _strip_comments(src)
+        assert len(out) == len(src)
+        assert out.startswith("uint x = 1; ")
+        assert "comment" not in out
+        assert out.endswith("\nuint y = 2;")
 
     def test_multi_line(self):
         src = "uint x = 1; /* multi\nline */ uint y = 2;"
-        assert _strip_comments(src) == "uint x = 1;  uint y = 2;"
+        out = _strip_comments(src)
+        assert len(out) == len(src)
+        assert "multi" not in out
+        assert out.startswith("uint x = 1;")
+        assert out.rstrip().endswith("uint y = 2;")
+        assert out.count("\n") == src.count("\n")  # newline preserved
+
+    def test_double_slash_inside_string_not_a_comment(self):
+        # #1789: `//` inside a string literal must NOT be treated as a comment.
+        # The old `//[^\n]*` regex truncated from the URL's `//` to end of line,
+        # deleting the following function and unbalancing braces.
+        src = (
+            'string constant U = "https://x.io/a"; '
+            "function transfer() public returns (bool) { return true; }"
+        )
+        out = _strip_comments(src)
+        assert len(out) == len(src)
+        # the function after the string survives (only string content is blanked)
+        assert "function transfer() public returns (bool)" in out
+        assert _has_return_bool(src, "transfer") is True
+        body = _extract_function_body(src, "transfer")
+        assert body is not None
+        assert "return true" in body
 
 
 class TestDetectErcsInSource:
@@ -1778,3 +1824,128 @@ class TestScanEmergingComplianceIntegration:
         (src_dir / "BadAsyncVault.sol").write_text(ERC7540_BAD_SOL)
         diffs = scan_erc_compliance_diff(tmp_path, {})
         assert any(d.standard == "ERC-7540" for d in diffs)
+
+
+# ── Issue #1789 regressions ────────────────────────────────────────────────
+# Wrong ERC-4626 selector labels, string-unaware comment/body parsing, the
+# no-whitespace decl match, the non-string methodIdentifiers crash, the 4byte
+# JSON-array crash, and the mislabeled online `source` provenance.
+
+ERC20_BRACE_IN_STRING_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract BraceString {
+    mapping(address => mapping(address => uint256)) allowed;
+
+    function approve(address spender, uint256 amount) external returns (bool) {
+        require(amount > 0, "bad }");
+        allowed[msg.sender][spender] = amount;
+        emit Approval(msg.sender, spender, amount);
+        return true;
+    }
+
+    event Approval(address indexed o, address indexed s, uint256 v);
+}
+"""
+
+
+class TestErc4626SelectorLabels:
+    def test_convert_selectors_corrected(self):
+        # 07a2d13a is convertToAssets (not convertToShares); c6e6f592 is the
+        # real convertToShares — the two whose rounding direction matters.
+        assert _ERC4626_SELECTORS["07a2d13a"] == "convertToAssets(uint256)"
+        assert _ERC4626_SELECTORS["c6e6f592"] == "convertToShares(uint256)"
+
+    def test_preview_and_max_selectors_corrected(self):
+        assert _ERC4626_SELECTORS["b3d7f6b9"] == "previewMint(uint256)"
+        assert _ERC4626_SELECTORS["402d267d"] == "maxDeposit(address)"
+        assert _ERC4626_SELECTORS["c63d75b6"] == "maxMint(address)"
+
+    def test_offline_resolution_reports_correct_signature(self):
+        # A vault's 07a2d13a must resolve to convertToAssets (authoritative),
+        # not the inverted convertToShares.
+        resolved = resolve_selectors_offline(["07a2d13a", "c6e6f592"])
+        assert resolved["07a2d13a"] == ["convertToAssets(uint256)"]
+        assert resolved["c6e6f592"] == ["convertToShares(uint256)"]
+
+
+class TestFunctionBodyStringAwareness:
+    def test_brace_inside_string_not_early_close(self):
+        # A `}` inside a string literal must not prematurely close the body.
+        src = (
+            "function approve(address s, uint256 a) public returns (bool) {\n"
+            '    require(a > 0, "bad }");\n'
+            "    emit Approval(msg.sender, s, a);\n"
+            "    return true;\n"
+            "}"
+        )
+        body = _extract_function_body(src, "approve")
+        assert body is not None
+        assert "emit Approval" in body  # not truncated at the `}` in "bad }"
+        assert "return true" in body
+
+    def test_no_qualifier_no_space_function_matches(self):
+        # `function _bar(){...}` (no whitespace between `)` and `{`) must match.
+        src = "function _bar(){ return 1; }"
+        body = _extract_function_body(src, "_bar")
+        assert body is not None
+        assert "return 1" in body
+
+    def test_check_erc20_sees_emit_past_brace_in_string(self):
+        # `_check_erc20` must see `emit Approval` even though a `}` appears in a
+        # require string earlier in the body — no false "does not emit Approval".
+        diffs = _check_erc20("BraceString.sol", ERC20_BRACE_IN_STRING_SOL)
+        approval_event_diffs = [d for d in diffs if "Approval event" in d.issue]
+        assert approval_event_diffs == []
+
+
+class TestResolve4byteDirectoryRobustness:
+    def test_json_array_response_no_crash(self, monkeypatch):
+        # A JSON *array* response must be caught (AttributeError on `.get`), not
+        # crash the phase.
+        import audit_core.phases.p1_fingerprinting.selector_fingerprint as sfmod
+
+        class _R:
+            returncode = 0
+            stdout = "[1, 2, 3]"
+
+        monkeypatch.setattr(sfmod, "run", lambda *a, **k: _R())
+        out = sfmod._resolve_selector_4byte_directory("a9059cbb", Path("."))
+        assert out == []
+
+
+class TestOnlineSourceProvenance:
+    def test_source_reflects_actual_resolver(self, tmp_path, monkeypatch):
+        # `source` must name whichever resolver returned the signatures, not
+        # "cast" just because cast happens to be installed.
+        import audit_core.phases.p1_fingerprinting.selector_fingerprint as sfmod
+
+        monkeypatch.setattr(sfmod, "which", lambda tool: True)
+        monkeypatch.setattr(
+            sfmod, "_fetch_bytecode_cast",
+            lambda addr, rpc, repo: "63deadbeef1461010057",
+        )
+        monkeypatch.setattr(sfmod, "_resolve_selector_cast", lambda sel, repo: [])
+        monkeypatch.setattr(
+            sfmod, "_resolve_selector_4byte_directory",
+            lambda sel, repo: ["foo()"],
+        )
+        monkeypatch.setattr(
+            sfmod, "_resolve_selector_openchain", lambda sel, repo: [],
+        )
+        monkeypatch.setattr(
+            sfmod, "_resolve_selector_etherface", lambda sel, repo: [],
+        )
+
+        scope = {"chains": [{"chainId": 1, "addresses": {"c": "0xABC"}}]}
+        env = {"rpcEndpoints": ["http://localhost:8545"]}
+        sfs = sfmod.run_selector_fingerprint(
+            tmp_path, scope=scope, fingerprint={}, environment=env,
+            skip_tools=False,
+        )
+        ds = [
+            d for d in sfs[0].detectedSelectors if d.selector == "deadbeef"
+        ][0]
+        assert ds.signatures == ["foo()"]
+        assert ds.source == "4byte-api"  # not "cast"

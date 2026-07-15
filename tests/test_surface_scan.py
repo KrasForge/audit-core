@@ -356,3 +356,112 @@ def test_run_surface_scan_evm_no_soroban_signals(tmp_path: Path) -> None:
     assert fp.storagePatterns == {}
     assert fp.panicCount == 0
     assert fp.unwrapCount == 0
+
+
+# ── scope filter / denominator consistency (#1806) ──────────────────────────
+
+
+def test_scope_in_filter_applied_before_scope_built(tmp_path: Path) -> None:
+    """#1806: with inScope active, scope.contracts / sourceContracts must
+    reflect the *filtered* set — the same denominator as ERC/category/nSLOC —
+    not every source file discovered."""
+    _write(
+        tmp_path / "src" / "vault" / "Vault.sol",
+        "pragma solidity ^0.8.0;\ncontract Vault { function totalSupply() external {} }\n",
+    )
+    _write(
+        tmp_path / "src" / "periphery" / "Router.sol",
+        "pragma solidity ^0.8.0;\ncontract Router {}\n",
+    )
+
+    fp = run_surface_scan(tmp_path, {"inScope": ["src/vault"]}, {}, skip_tools=True)
+
+    assert fp.scope.sourceContracts == 1
+    assert fp.scope.contracts == ["src/vault/Vault.sol"]
+
+
+def test_scope_out_filter_applied_before_scope_built(tmp_path: Path) -> None:
+    """#1806: outOfScope entries are excluded from scope.contracts too."""
+    _write(
+        tmp_path / "src" / "Core.sol",
+        "pragma solidity ^0.8.0;\ncontract Core {}\n",
+    )
+    _write(
+        tmp_path / "src" / "Legacy.sol",
+        "pragma solidity ^0.8.0;\ncontract Legacy {}\n",
+    )
+
+    fp = run_surface_scan(tmp_path, {"outOfScope": ["Legacy"]}, {}, skip_tools=True)
+
+    assert fp.scope.sourceContracts == 1
+    assert fp.scope.contracts == ["src/Core.sol"]
+
+
+def test_scope_filter_uses_native_nsloc_not_whole_tree(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """#1806: when a scope filter is active, nSLOC is counted natively over the
+    filtered files rather than borrowing tokei/cloc's whole-source_root figure,
+    keeping the nSLOC denominator consistent with scope.contracts."""
+    _write(
+        tmp_path / "src" / "vault" / "Vault.sol",
+        "pragma solidity ^0.8.0;\ncontract Vault {}\n",  # 2 native nSLOC
+    )
+    _write(
+        tmp_path / "src" / "periphery" / "Router.sol",
+        "pragma solidity ^0.8.0;\ncontract Router {}\n",
+    )
+
+    import audit_core.phases.p1_fingerprinting.surface_scan as ss
+
+    # tokei/cloc would report the whole-tree count; they must NOT be consulted
+    # (nor even run) once a scope filter narrows the file set.
+    def _boom(*_a, **_k):  # pragma: no cover - must never be called
+        raise AssertionError("tokei/cloc should be skipped when scope-filtered")
+
+    monkeypatch.setattr(ss, "_run_tokei", _boom)
+    monkeypatch.setattr(ss, "_run_cloc", _boom)
+
+    fp = run_surface_scan(
+        tmp_path, {"inScope": ["src/vault"]}, {}, skip_tools=False,
+    )
+
+    assert fp.scope.sourceContracts == 1
+    assert fp.scope.nsloc == 2  # native count of just the in-scope file
+
+
+# ── explicit-null upstream JSON robustness (#1806) ──────────────────────────
+
+
+def test_run_surface_scan_null_target(tmp_path: Path) -> None:
+    """#1806: scope.json with an explicit ``"target": null`` must not crash."""
+    _write(tmp_path / "src" / "Vault.sol", "pragma solidity ^0.8.0;\ncontract Vault {}\n")
+    fp = run_surface_scan(tmp_path, {"target": None}, {}, skip_tools=True)
+    assert fp.scope.sourceContracts == 1
+
+
+def test_run_surface_scan_null_optimizer(tmp_path: Path) -> None:
+    """#1806: environment.json with an explicit ``"optimizer": null`` must not
+    crash when building the Compiler/Optimizer info."""
+    _write(tmp_path / "src" / "Vault.sol", "pragma solidity ^0.8.0;\ncontract Vault {}\n")
+    env = {"compilerVersions": ["0.8.20"], "optimizer": None}
+    fp = run_surface_scan(tmp_path, {}, env, skip_tools=True)
+    assert fp.compiler.optimizer.enabled is False
+    assert fp.compiler.optimizer.runs == 0
+
+
+# ── dependency test files not counted as project tests (#1806) ──────────────
+
+
+def test_dependency_test_files_not_counted_as_project_tests(tmp_path: Path) -> None:
+    """#1806: a test/mock file living under lib/ (upstream library) is a
+    dependency, not a project test contract."""
+    _write(tmp_path / "src" / "Vault.sol", "contract Vault {}")
+    _write(tmp_path / "lib" / "oz" / "test" / "Foo.t.sol", "contract FooTest {}")
+    _write(tmp_path / "node_modules" / "pkg" / "mocks" / "MockToken.sol", "contract MockToken {}")
+
+    src, test, dep = _classify_sol_files(tmp_path, tmp_path / "src")
+
+    assert len(src) == 1
+    assert len(test) == 0  # neither the lib test nor the node_modules mock
+    assert len(dep) == 2

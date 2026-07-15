@@ -11,9 +11,11 @@ import pytest
 
 from audit_core.models import CfgEntry, DecompilationEntry, Visualizations
 from audit_core.phases.p1_fingerprinting.bytecode_arch_viz import (
+    _decompilation_from_stdout,
     _extract_addresses,
     _extract_proxy_pattern,
     _extract_recovered_selectors,
+    _valid_address,
     find_bytecode_file,
     run_bytecode_arch_viz,
     run_ethersolve,
@@ -21,6 +23,10 @@ from audit_core.phases.p1_fingerprinting.bytecode_arch_viz import (
     run_evm_cfg_builder,
     run_ghidra_evm,
 )
+
+# A crafted, non-canonical "address" that would traverse out of the output dir
+# if interpolated into a filename unchecked.
+BAD_ADDR = "../../pwned"
 
 # ── test helpers ────────────────────────────────────────────────────────────
 
@@ -298,6 +304,15 @@ class TestRunEvmCfgBuilder:
         entry = run_evm_cfg_builder(tmp_path, out_dir, ADDR, bc)
         assert entry is not None
 
+    @patch(f"{MOD}.run")
+    @patch(f"{MOD}.which", return_value=True)
+    def test_rejects_traversal_address(self, mock_w, mock_run, tmp_path):
+        # A crafted address must not reach the tool (no path built from it).
+        out_dir = tmp_path / "viz"
+        out_dir.mkdir()
+        assert run_evm_cfg_builder(tmp_path, out_dir, BAD_ADDR) is None
+        mock_run.assert_not_called()
+
 
 # ── run_ethersolve ─────────────────────────────────────────────────────────
 
@@ -348,6 +363,14 @@ class TestRunEthersolve:
         entry = run_ethersolve(tmp_path, out_dir, ADDR, bc)
         assert entry is not None
 
+    @patch(f"{MOD}.run")
+    @patch(f"{MOD}.which", return_value=True)
+    def test_rejects_traversal_address(self, mock_w, mock_run, tmp_path):
+        out_dir = tmp_path / "viz"
+        out_dir.mkdir()
+        assert run_ethersolve(tmp_path, out_dir, BAD_ADDR) is None
+        mock_run.assert_not_called()
+
 
 # ── run_ghidra_evm ─────────────────────────────────────────────────────────
 
@@ -379,7 +402,7 @@ class TestRunGhidraEvm:
         out_dir.mkdir()
         cfg_file = out_dir / f"ghidra-cfg-{ADDR}.dot"
         cfg_file.write_text("digraph G { A -> B; }")
-        mock_run.return_value = _ok("decompiled code")
+        mock_run.return_value = _ok("undefined4 entry(void) {\n  return 0;\n}")
 
         cfg, decomp = run_ghidra_evm(tmp_path, out_dir, ADDR)
         assert cfg is not None
@@ -405,11 +428,58 @@ class TestRunGhidraEvm:
 
         def side_effect(cmd, cwd, timeout):
             assert str(bc) in cmd
-            return _ok("decompiled")
+            return _ok("undefined4 entry(void) {\n  return 0;\n}")
 
         mock_run.side_effect = side_effect
         cfg, decomp = run_ghidra_evm(tmp_path, out_dir, ADDR, bc)
         assert decomp is not None
+
+    @patch(f"{MOD}.run")
+    @patch(f"{MOD}.which", return_value=True)
+    def test_rejects_progress_log_as_decomp(self, mock_w, mock_run, tmp_path):
+        # analyzeHeadless emits its INFO/WARN progress log to stdout even when
+        # EVMDecompile.py recovers nothing; that log must NOT be recorded as
+        # decompiled source, and no .c file should be written. (#1823)
+        out_dir = tmp_path / "viz"
+        out_dir.mkdir()
+        mock_run.return_value = _ok(
+            "INFO  Using log config file: /ghidra/support/log4j.xml (LoggingInitialization)\n"
+            "INFO  HEADLESS Script Path: /ghidra/scripts (HeadlessAnalyzer)\n"
+            "INFO  REPORT: Analysis succeeded for file: /tmp/target (HeadlessAnalyzer)\n"
+            "INFO  REPORT: Save succeeded for processed file: /tmp/target (HeadlessAnalyzer)\n"
+        )
+        cfg, decomp = run_ghidra_evm(tmp_path, out_dir, ADDR)
+        assert decomp is None
+        assert cfg is None
+        assert not (out_dir / f"ghidra-decomp-{ADDR}.c").exists()
+
+    @patch(f"{MOD}.run")
+    @patch(f"{MOD}.which", return_value=True)
+    def test_decomp_prefers_script_output_file(self, mock_w, mock_run, tmp_path):
+        # When EVMDecompile.py writes the real .c file, use it (not stdout).
+        out_dir = tmp_path / "viz"
+        out_dir.mkdir()
+        decomp_file = out_dir / f"ghidra-decomp-{ADDR}.c"
+
+        def side_effect(cmd, cwd, timeout):
+            decomp_file.write_text("undefined4 FUN_00000000(void) {\n  return 1;\n}")
+            return _ok("INFO  REPORT: Analysis succeeded (HeadlessAnalyzer)\n")
+
+        mock_run.side_effect = side_effect
+        cfg, decomp = run_ghidra_evm(tmp_path, out_dir, ADDR)
+        assert decomp is not None
+        assert decomp.format == "c"
+        assert decomp.path == f"ghidra-decomp-{ADDR}.c"
+
+    @patch(f"{MOD}.run")
+    @patch(f"{MOD}.which", return_value=True)
+    def test_rejects_traversal_address(self, mock_w, mock_run, tmp_path):
+        out_dir = tmp_path / "viz"
+        out_dir.mkdir()
+        cfg, decomp = run_ghidra_evm(tmp_path, out_dir, BAD_ADDR)
+        assert cfg is None
+        assert decomp is None
+        mock_run.assert_not_called()
 
 
 # ── run_ethersplay_disasm ──────────────────────────────────────────────────
@@ -454,6 +524,64 @@ class TestRunEthersplayDisasm:
         out_dir = tmp_path / "viz"
         out_dir.mkdir()
         assert run_ethersplay_disasm(tmp_path, out_dir, ADDR) is None
+
+    @patch(f"{MOD}.run")
+    @patch(f"{MOD}.which", return_value=True)
+    def test_rejects_traversal_address(self, mock_w, mock_run, tmp_path):
+        out_dir = tmp_path / "viz"
+        out_dir.mkdir()
+        assert run_ethersplay_disasm(tmp_path, out_dir, BAD_ADDR) is None
+        mock_run.assert_not_called()
+
+
+# ── address / decompilation helpers ─────────────────────────────────────────
+
+
+class TestValidAddress:
+    def test_accepts_canonical(self):
+        assert _valid_address(ADDR)
+        assert _valid_address(ADDR.upper().replace("0X", "0x"))
+
+    def test_rejects_traversal(self):
+        assert not _valid_address(BAD_ADDR)
+
+    def test_rejects_short_and_nonhex(self):
+        assert not _valid_address("0x1234")
+        assert not _valid_address("0x" + "g" * 40)
+        assert not _valid_address("1234567890abcdef1234567890abcdef12345678")
+
+    def test_rejects_non_string(self):
+        assert not _valid_address(None)
+        assert not _valid_address(123)
+
+
+class TestDecompilationFromStdout:
+    def test_pure_ghidra_log_is_rejected(self):
+        log = (
+            "INFO  Using log config file (LoggingInitialization)\n"
+            "WARN  Something (HeadlessAnalyzer)\n"
+            "INFO  REPORT: Analysis succeeded (HeadlessAnalyzer)\n"
+        )
+        assert _decompilation_from_stdout(log) == ""
+
+    def test_real_c_is_kept(self):
+        assert "return 0;" in _decompilation_from_stdout(
+            "undefined4 entry(void) {\n  return 0;\n}"
+        )
+
+    def test_c_amid_log_lines_is_extracted(self):
+        mixed = (
+            "INFO  REPORT: Analysis succeeded (HeadlessAnalyzer)\n"
+            "undefined4 entry(void) {\n"
+            "  return 0;\n"
+            "}\n"
+        )
+        out = _decompilation_from_stdout(mixed)
+        assert "entry(void)" in out
+        assert "REPORT" not in out
+
+    def test_empty(self):
+        assert _decompilation_from_stdout("") == ""
 
 
 # ── orchestrator ───────────────────────────────────────────────────────────
@@ -601,6 +729,84 @@ class TestRunBytecodeArchViz:
         )
         # Tool runners receive bytecode_path
         assert mock_ecb.call_args[0][3] == bc
+
+    @patch(f"{MOD}.find_bytecode_file")
+    @patch(f"{MOD}.run_ethersplay_disasm", return_value=None)
+    @patch(f"{MOD}.run_ghidra_evm", return_value=(None, None))
+    @patch(f"{MOD}.run_ethersolve", return_value=None)
+    @patch(f"{MOD}.run_evm_cfg_builder", return_value=None)
+    def test_skips_malformed_address(self, mock_ecb, mock_es, mock_gh, mock_ep, mock_find, tmp_path):
+        # A crafted address from scope.json must be skipped before any path
+        # (or bytecode lookup) is built from it. (#1823)
+        scope = {"addresses": [BAD_ADDR]}
+        viz = run_bytecode_arch_viz(
+            tmp_path, scope, {}, {},
+            output_dir=tmp_path, skip_tools=False,
+        )
+        assert viz.cfgs == []
+        assert viz.decompilations == []
+        mock_find.assert_not_called()
+        mock_ecb.assert_not_called()
+        # And nothing was written outside the visualization dir.
+        assert not (tmp_path.parent / "pwned.dot").exists()
+
+    @patch(f"{MOD}.find_bytecode_file")
+    @patch(f"{MOD}.run_ethersplay_disasm", return_value=None)
+    @patch(f"{MOD}.run_ghidra_evm", return_value=(None, None))
+    @patch(f"{MOD}.run_ethersolve", return_value=None)
+    @patch(f"{MOD}.run_evm_cfg_builder", return_value=None)
+    def test_valid_and_malformed_mixed(self, mock_ecb, mock_es, mock_gh, mock_ep, mock_find, tmp_path):
+        mock_find.return_value = None
+        scope = {"addresses": [BAD_ADDR, ADDR]}
+        run_bytecode_arch_viz(
+            tmp_path, scope, {}, {},
+            output_dir=tmp_path, skip_tools=False,
+        )
+        # Only the canonical address reaches the tool runners.
+        assert mock_ecb.call_count == 1
+        assert mock_ecb.call_args[0][2] == ADDR
+
+    @patch(f"{MOD}.find_bytecode_file", return_value=None)
+    @patch(f"{MOD}.run_ethersplay_disasm", return_value=None)
+    @patch(f"{MOD}.run_ghidra_evm", return_value=(None, None))
+    @patch(f"{MOD}.run_ethersolve", return_value=None)
+    @patch(f"{MOD}.run_evm_cfg_builder", return_value=None)
+    def test_writes_cfg_labels_from_fingerprint(self, mock_ecb, mock_es, mock_gh, mock_ep, mock_find, tmp_path):
+        # The recovered selector→name mapping + proxy pattern are actually wired
+        # in: a cfg-labels.json sidecar is produced for labeling the CFGs. (#1823)
+        fingerprint = {
+            "proxyPattern": "UUPS",
+            "abiFingerprints": [
+                {
+                    "address": ADDR,
+                    "recoveredABI": [
+                        {"selector": "0xa9059cbb", "name": "transfer"},
+                    ],
+                }
+            ],
+        }
+        run_bytecode_arch_viz(
+            tmp_path, self._scope_one(), fingerprint, {},
+            output_dir=tmp_path, skip_tools=False,
+        )
+        labels_file = tmp_path / "visualizations" / "cfg-labels.json"
+        assert labels_file.exists()
+        data = json.loads(labels_file.read_text())
+        assert data[ADDR]["proxyPattern"] == "UUPS"
+        assert data[ADDR]["selectors"] == {"0xa9059cbb": "transfer"}
+
+    @patch(f"{MOD}.find_bytecode_file", return_value=None)
+    @patch(f"{MOD}.run_ethersplay_disasm", return_value=None)
+    @patch(f"{MOD}.run_ghidra_evm", return_value=(None, None))
+    @patch(f"{MOD}.run_ethersolve", return_value=None)
+    @patch(f"{MOD}.run_evm_cfg_builder", return_value=None)
+    def test_no_labels_without_enrichment(self, mock_ecb, mock_es, mock_gh, mock_ep, mock_find, tmp_path):
+        # No selectors and no proxy pattern → no sidecar written.
+        run_bytecode_arch_viz(
+            tmp_path, self._scope_one(), {}, {},
+            output_dir=tmp_path, skip_tools=False,
+        )
+        assert not (tmp_path / "visualizations" / "cfg-labels.json").exists()
 
 
 # ── model serialization ───────────────────────────────────────────────────
