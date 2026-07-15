@@ -730,6 +730,15 @@ def _render_attack_surface(d: dict) -> str:
               ", ".join(dp.get("bugFamilies", []))] for dp in deps],
         ))
 
+    liveness = d.get("livenessDeps", [])
+    if liveness:
+        parts.append(_h2("Liveness / Off-chain-actor Dependencies"))
+        parts.append(_table(
+            ["Actor", "Files", "Impact if absent"],
+            [[ld.get("actor", ""), ", ".join(ld.get("files", [])),
+              ld.get("impact", "")] for ld in liveness],
+        ))
+
     parts.append(_notes(d))
     return "\n".join(parts)
 

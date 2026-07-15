@@ -7,16 +7,25 @@ and answers 20 structured questions.  Populates or enriches:
   - ``fingerprint.json``    — Q1 category, Q6 compositionModel,
                               Q7 upgradeModel, Q10 unusualPatterns
   - ``actors.json``         — Q3 trustBoundaries, Q9 authModel
-  - ``value-flow.json``     — Q2 valueCustody, Q8 accountingModel,
+  - ``value-flow.json``     — Q2 valueCustody, Q8 accountingModel
+                              (rounding folded in — see roundingStrategy),
                               Q11 tokenSurface, Q12 mevExposure,
-                              Q15 roundingStrategy, Q19 economicParams
+                              Q19 economicParams
   - ``attack-surface.json`` — Q4 dependencies, Q5 asyncBoundaries,
                               Q13 lifecycle, Q14 timingDeps,
-                              Q16 invariants, Q17 errorHandling,
-                              Q18 encodingRisks, Q20 attackSurface
+                              Q15 livenessDeps, Q16 invariants,
+                              Q17 errorHandling, Q18 encodingRisks,
+                              Q20 attackSurface
+
+Q8 (accounting) now subsumes the former standalone rounding question: rounding
+direction / precision is validated as a sub-attribute of the accounting model
+rather than counted separately.  The freed Q15 slot is the **liveness /
+off-chain-actor dependency** question — which off-chain actor the protocol
+depends on being *alive* (keepers, liquidators, relayers, oracle updaters, the
+L2 sequencer, guardians, epoch crankers), scanned from source.
 
 Questions whose data was already captured by prior passes are validated
-(gaps flagged).  New patterns for Q5, Q13, Q14, Q16–Q18, Q20 are scanned
+(gaps flagged).  New patterns for Q5, Q13, Q14, Q15, Q16–Q18, Q20 are scanned
 from source files.
 """
 
@@ -34,6 +43,7 @@ from audit_core.models import (
     EncodingRisk,
     ErrorHandlingIssue,
     LifecycleState,
+    LivenessDependency,
     TimingDependency,
 )
 from audit_core.runner import log, save_raw
@@ -354,6 +364,42 @@ TIMING_ORACLE_STALENESS = re.compile(
     re.MULTILINE,
 )
 
+# Q15: Liveness / off-chain-actor dependencies — which off-chain actor the
+# protocol depends on being *alive* (and acting in time) for correctness or
+# solvency.  Distinct from Q3 (honesty) — this is availability.
+LIVENESS_KEEPER = re.compile(
+    r"\b(performUpkeep|checkUpkeep|AutomationCompatible|KeeperCompatible"
+    r"|onlyKeeper|keeperRegistry|[Gg]elato|automationForwarder)\b",
+    re.MULTILINE,
+)
+LIVENESS_LIQUIDATOR = re.compile(
+    r"(function\s+(?:liquidate|_?liquidate\w*|liquidationCall)\s*\("
+    r"|onlyLiquidator|\bliquidator\b)",
+    re.MULTILINE,
+)
+LIVENESS_RELAYER = re.compile(
+    r"\b(trustedForwarder|executeMetaTransaction|forwardRequest"
+    r"|onlyRelayer|\brelayer\b|MinimalForwarder)\b",
+    re.MULTILINE,
+)
+LIVENESS_ORACLE_UPDATER = re.compile(
+    r"\b(updatePrice|pushPrice|submitPrice|reportPrice|updateAnswer"
+    r"|setPrice|\bpoke\b|fulfillPriceRequest)\b",
+    re.MULTILINE,
+)
+LIVENESS_SEQUENCER = re.compile(
+    r"\b(sequencerUptimeFeed|SequencerUptime|sequencerGracePeriod|\bsequencer\b)\b",
+    re.MULTILINE,
+)
+LIVENESS_GUARDIAN = re.compile(
+    r"\b(onlyGuardian|\bguardian\b|onlyPauser|\bpauser\b)\b",
+    re.MULTILINE,
+)
+LIVENESS_CRANKER = re.compile(
+    r"\b(\bcrank\b|processEpoch|settleEpoch|advanceEpoch|rolloverEpoch)\b",
+    re.MULTILINE,
+)
+
 # Q16: Core invariants (heuristic detection)
 INVARIANT_SOLVENCY = re.compile(
     r"\b(totalAssets|totalSupply|totalDebt|totalBorrowed)\b",
@@ -496,6 +542,14 @@ class _FileScan:
     cooldown_vars: list[str] = field(default_factory=list)
     interest_accrual: list[str] = field(default_factory=list)
     oracle_staleness: list[str] = field(default_factory=list)
+    # Q15: liveness / off-chain-actor dependencies
+    liveness_keeper: bool = False
+    liveness_liquidator: bool = False
+    liveness_relayer: bool = False
+    liveness_oracle_updater: bool = False
+    liveness_sequencer: bool = False
+    liveness_guardian: bool = False
+    liveness_cranker: bool = False
     # Q16
     solvency_vars: list[str] = field(default_factory=list)
     share_roundtrip: bool = False
@@ -632,6 +686,15 @@ def _scan_file(path: Path, rel: str) -> _FileScan:
         v = m.group(1)
         if v not in result.oracle_staleness:
             result.oracle_staleness.append(v)
+
+    # Q15: Liveness / off-chain-actor dependencies
+    result.liveness_keeper = bool(LIVENESS_KEEPER.search(text))
+    result.liveness_liquidator = bool(LIVENESS_LIQUIDATOR.search(text))
+    result.liveness_relayer = bool(LIVENESS_RELAYER.search(text))
+    result.liveness_oracle_updater = bool(LIVENESS_ORACLE_UPDATER.search(text))
+    result.liveness_sequencer = bool(LIVENESS_SEQUENCER.search(text))
+    result.liveness_guardian = bool(LIVENESS_GUARDIAN.search(text))
+    result.liveness_cranker = bool(LIVENESS_CRANKER.search(text))
 
     # Q16: Invariants
     for m in INVARIANT_SOLVENCY.finditer(text):
@@ -848,6 +911,13 @@ _SOL_FP_RATE = re.compile(
 _SOL_FP_UPGRADE = re.compile(
     r"\bupdate_current_contract_wasm\b|\bupgradeable\b|\bset_wasm_hash\b", re.MULTILINE
 )
+# Q15: liveness / off-chain-actor dependencies (Rust/Soroban)
+_SOL_FP_LIVENESS_KEEPER = re.compile(r"\b(keeper|upkeep|automation)\b", re.MULTILINE | re.IGNORECASE)
+_SOL_FP_LIVENESS_LIQUIDATOR = re.compile(r"\b(liquidate|liquidator|liquidation)\b", re.MULTILINE | re.IGNORECASE)
+_SOL_FP_LIVENESS_RELAYER = re.compile(r"\b(relayer|forwarder|meta_tx)\b", re.MULTILINE | re.IGNORECASE)
+_SOL_FP_LIVENESS_ORACLE_UPDATER = re.compile(r"\b(update_price|push_price|submit_price|report_price)\b", re.MULTILINE)
+_SOL_FP_LIVENESS_GUARDIAN = re.compile(r"\b(guardian|pauser)\b", re.MULTILINE | re.IGNORECASE)
+_SOL_FP_LIVENESS_CRANKER = re.compile(r"\b(crank|process_epoch|settle_epoch|advance_epoch)\b", re.MULTILINE)
 
 
 def _strip_cfg_test_modules(text: str) -> str:
@@ -924,6 +994,14 @@ def _scan_rs_file(path: Path, rel: str) -> _FileScan:
     result.bridge_has_receiver = bool(_SOL_FP_LZ_RECEIVE.search(text_no_tests))
     result.bridge_has_src_check = bool(_SOL_FP_SRC_CHAIN_CHECK.search(text_no_tests))
     result.bridge_has_nonce_seq = bool(_SOL_FP_NONCE_SEQ.search(text_no_tests))
+
+    # Q15: Liveness / off-chain-actor dependencies
+    result.liveness_keeper = bool(_SOL_FP_LIVENESS_KEEPER.search(text_no_tests))
+    result.liveness_liquidator = bool(_SOL_FP_LIVENESS_LIQUIDATOR.search(text_no_tests))
+    result.liveness_relayer = bool(_SOL_FP_LIVENESS_RELAYER.search(text_no_tests))
+    result.liveness_oracle_updater = bool(_SOL_FP_LIVENESS_ORACLE_UPDATER.search(text_no_tests))
+    result.liveness_guardian = bool(_SOL_FP_LIVENESS_GUARDIAN.search(text_no_tests))
+    result.liveness_cranker = bool(_SOL_FP_LIVENESS_CRANKER.search(text_no_tests))
 
     # Logic (14.x)
     result.logic_has_staking = bool(_SOL_FP_STAKING.search(text_no_tests))
@@ -1283,6 +1361,66 @@ def build_upgrade_proxy_risks(scans: list[_FileScan]) -> list[EncodingRisk]:
             files=_unique(files_immutable_upgradeable),
         ))
     return risks
+
+
+# ── Q15: build liveness / off-chain-actor dependencies ─────────────────────
+
+# (actor, predicate, impact-if-absent)
+_LIVENESS_SPECS: list[tuple[str, str, str]] = [
+    (
+        "automation-keeper", "liveness_keeper",
+        "off-chain keeper/automation must call the upkeep; if it stops or is "
+        "griefed, scheduled actions (rebalances, settlements, accrual) stall",
+    ),
+    (
+        "liquidator", "liveness_liquidator",
+        "solvency depends on liquidators acting promptly and profitably; "
+        "unprofitable, gas-priced-out, or censored liquidations leave bad debt",
+    ),
+    (
+        "meta-tx-relayer", "liveness_relayer",
+        "user actions route through a relayer/trusted forwarder; relayer "
+        "downtime or censorship blocks users from transacting",
+    ),
+    (
+        "oracle-updater", "liveness_oracle_updater",
+        "prices depend on an off-chain updater pushing fresh data; a stalled "
+        "updater yields stale prices with no on-chain fallback",
+    ),
+    (
+        "l2-sequencer", "liveness_sequencer",
+        "correctness depends on the L2 sequencer being up; sequencer downtime "
+        "can strand liquidations/withdrawals or freeze the price feed",
+    ),
+    (
+        "guardian-pauser", "liveness_guardian",
+        "emergency response depends on a guardian/pauser acting in time; an "
+        "absent or slow guardian cannot stop an in-progress incident",
+    ),
+    (
+        "epoch-cranker", "liveness_cranker",
+        "epoch/checkpoint progression depends on someone calling the crank; a "
+        "stalled crank freezes settlement and downstream accounting",
+    ),
+]
+
+
+def build_liveness_deps(scans: list[_FileScan]) -> list[LivenessDependency]:
+    """Q15: Identify off-chain actors the protocol depends on being *alive*.
+
+    This is the availability axis (who must act), distinct from Q3 trust
+    boundaries (who must be honest).  Each entry names the actor, the files
+    where the dependency surfaces, and what breaks if the actor goes dark."""
+    deps: list[LivenessDependency] = []
+    for actor, attr, impact in _LIVENESS_SPECS:
+        files = [s.path for s in scans if getattr(s, attr)]
+        if files:
+            deps.append(LivenessDependency(
+                actor=actor,
+                files=_unique(files),
+                impact=impact,
+            ))
+    return deps
 
 
 # ── Q13: build lifecycle ───────────────────────────────────────────────────
@@ -1685,9 +1823,15 @@ def detect_gaps(
     if not fingerprint.get("upgradeModel"):
         gaps.append("Q7: upgrade model not set")
 
-    # Q8: accounting model
+    # Q8: accounting model (rounding folded in — no longer a standalone Q15)
     if not value_flow.get("accountingModel"):
         gaps.append("Q8: accounting model not set")
+    else:
+        rs = value_flow.get("roundingStrategy", {})
+        if not rs.get("direction"):
+            gaps.append(
+                "Q8: accounting model set but rounding direction not characterised"
+            )
 
     # Q9: auth model
     if not actors.get("authModel"):
@@ -1711,10 +1855,8 @@ def detect_gaps(
     ):
         gaps.append("Q12: no MEV exposure identified — verify if correct")
 
-    # Q15: rounding
-    rs = value_flow.get("roundingStrategy", {})
-    if not rs.get("direction"):
-        gaps.append("Q15: rounding direction strategy not identified")
+    # Q15 (liveness / off-chain-actor deps) is scan-derived — like Q5/Q13/Q14/
+    # Q16–Q18/Q20 it is answered from source, not gap-checked here.
 
     # Q19: economic params
     ep = value_flow.get("economicParams", {})
@@ -1780,9 +1922,8 @@ def count_answered(
     # Q14
     if attack_surface.timingDeps:
         count += 1
-    # Q15
-    rs = value_flow.get("roundingStrategy", {})
-    if rs.get("direction"):
+    # Q15: liveness / off-chain-actor dependencies (rounding folded into Q8)
+    if attack_surface.livenessDeps:
         count += 1
     # Q16
     if attack_surface.invariants:
@@ -1862,6 +2003,10 @@ def run_fingerprinting_questions(
     timing_deps = build_timing_deps(scans)
     _log(f"Q14: {len(timing_deps)} timing dependency types")
 
+    # Q15: Liveness / off-chain-actor dependencies
+    liveness_deps = build_liveness_deps(scans)
+    _log(f"Q15: {len(liveness_deps)} liveness/off-chain-actor dependencies")
+
     # Q16: Core invariants
     invariants = derive_invariants(scans, fingerprint, value_flow)
     _log(f"Q16: {len(invariants)} derived invariants")
@@ -1924,6 +2069,7 @@ def run_fingerprinting_questions(
         invariants=invariants,
         errorHandling=error_handling,
         encodingRisks=encoding_risks,
+        livenessDeps=liveness_deps,
         attackSurface=attack_entries,
     )
 
@@ -1976,6 +2122,9 @@ def run_fingerprinting_questions(
         "",
         "--- Q14: Timing Dependencies ---",
         *[f"  {td.pattern}: {', '.join(td.files)}" for td in timing_deps],
+        "",
+        "--- Q15: Liveness / Off-chain-actor Dependencies ---",
+        *[f"  {ld.actor}: {', '.join(ld.files)} — {ld.impact}" for ld in liveness_deps],
         "",
         "--- Q16: Invariants ---",
         *[f"  - {inv}" for inv in invariants],

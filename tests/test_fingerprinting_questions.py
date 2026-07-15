@@ -673,6 +673,7 @@ from audit_core.models import (
     EncodingRisk,
     ErrorHandlingIssue,
     LifecycleState,
+    LivenessDependency,
     TimingDependency,
 )
 from audit_core.phases.p1_fingerprinting.fingerprinting_questions import (
@@ -688,6 +689,7 @@ from audit_core.phases.p1_fingerprinting.fingerprinting_questions import (
     build_governance_risks,
     build_info_disclosure_risks,
     build_lifecycle,
+    build_liveness_deps,
     build_logic_risks,
     build_timing_deps,
     build_upgrade_proxy_risks,
@@ -777,6 +779,53 @@ class TestAsyncBoundaries:
         scan = _scan_file(f, "src/Simple.sol")
         scans = [scan]
         assert build_async_boundaries(scans) == []
+
+
+# ── Q15: Liveness / off-chain-actor dependencies ─────────────────────────
+
+class TestLivenessDeps:
+    def test_keeper(self, tmp_path):
+        f = _write_sol(tmp_path, "Vault.sol", """
+            function performUpkeep(bytes calldata data) external {}
+            function checkUpkeep(bytes calldata) external returns (bool, bytes memory) {}
+        """)
+        scan = _scan_file(f, "src/Vault.sol")
+        assert scan.liveness_keeper
+        deps = build_liveness_deps([scan])
+        assert any(d.actor == "automation-keeper" for d in deps)
+
+    def test_liquidator(self, tmp_path):
+        f = _write_sol(tmp_path, "Lending.sol", """
+            function liquidate(address user) external {}
+        """)
+        scan = _scan_file(f, "src/Lending.sol")
+        assert scan.liveness_liquidator
+        deps = build_liveness_deps([scan])
+        assert any(d.actor == "liquidator" for d in deps)
+
+    def test_sequencer(self, tmp_path):
+        f = _write_sol(tmp_path, "Oracle.sol", """
+            AggregatorV2V3Interface public sequencerUptimeFeed;
+        """)
+        scan = _scan_file(f, "src/Oracle.sol")
+        assert scan.liveness_sequencer
+        deps = build_liveness_deps([scan])
+        assert any(d.actor == "l2-sequencer" for d in deps)
+
+    def test_cranker(self, tmp_path):
+        f = _write_sol(tmp_path, "Perp.sol", """
+            function processEpoch() external {}
+        """)
+        scan = _scan_file(f, "src/Perp.sol")
+        assert scan.liveness_cranker
+        deps = build_liveness_deps([scan])
+        assert any(d.actor == "epoch-cranker" for d in deps)
+        assert all(d.impact for d in deps)
+
+    def test_no_liveness(self, tmp_path):
+        f = _write_sol(tmp_path, "Plain.sol", "contract Plain { uint256 x; }")
+        scan = _scan_file(f, "src/Plain.sol")
+        assert build_liveness_deps([scan]) == []
 
 
 # ── Q13: Lifecycle scanning ──────────────────────────────────────────────
@@ -1251,6 +1300,7 @@ class TestCountAnswered:
             invariants=["solvency"],
             errorHandling=[ErrorHandlingIssue(pattern="try/catch")],
             encodingRisks=[EncodingRisk(pattern="decode")],
+            livenessDeps=[LivenessDependency(actor="liquidator", files=["V.sol"])],
             attackSurface=[AttackSurfaceEntry(target="Vault.sol")],
         )
         count = count_answered(fp, actors, vf, as_)
@@ -1776,6 +1826,9 @@ class TestEdgeCaseHardening:
             invariants=["inv1"],
             errorHandling=[ErrorHandlingIssue(pattern="catch", files=["f"])],
             encodingRisks=[EncodingRisk(pattern="enc", files=["f"])],
+            livenessDeps=[
+                LivenessDependency(actor="liquidator", files=["f"], impact="bad debt")
+            ],
             attackSurface=[AttackSurfaceEntry(target="t", priority="high", rationale="r")],
         )
         result = count_answered(fingerprint, actors, value_flow, surface)
