@@ -437,6 +437,59 @@ def test_cascade_to_dict():
     assert "cascadeScenarios" in d
 
 
+# ── model_liquidation_cascade: real thresholds from source ────────────────────
+
+_LENDING_SOL = """
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+contract Lending {
+    uint256 public constant LIQUIDATION_THRESHOLD = 8000;  // 80%
+    uint256 public constant LIQUIDATION_BONUS = 10500;      // 5% penalty
+    uint256 public constant CLOSE_FACTOR = 10000;           // 100% (full liquidation)
+    uint256 public constant HEALTH_FACTOR_LIQUIDATION_THRESHOLD = 1e18;
+}
+"""
+
+
+def _write_repo(tmp_path, relpath, source):
+    f = tmp_path / relpath
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(source)
+    return tmp_path
+
+
+def test_cascade_uses_real_threshold_from_source(tmp_path):
+    # With a repo, the position's threshold/penalty/HF come from the target's
+    # real constants (with a citation), not the illustrative placeholders.
+    repo = _write_repo(tmp_path, "contracts/Lending.sol", _LENDING_SOL)
+    report = model_liquidation_cascade(
+        VALUE_FLOW_MEV, FINGERPRINT_LENDING, THREAT_MODEL_GOV, repo=repo)
+    pos = report.exposedPositions[0]
+    assert "80%" in pos.liquidationThreshold
+    assert "LIQUIDATION_THRESHOLD=8000" in pos.liquidationThreshold
+    assert "5%" in pos.liquidationPenalty
+    assert "LIQUIDATION_BONUS" in pos.liquidationPenalty
+    assert "HF" in pos.healthFactor
+    assert "extracted from source" in report.notes
+
+
+def test_cascade_full_close_factor_adds_mitigation(tmp_path):
+    # A 100% close factor (full liquidation) surfaces a dedicated mitigation.
+    repo = _write_repo(tmp_path, "contracts/Lending.sol", _LENDING_SOL)
+    report = model_liquidation_cascade(
+        VALUE_FLOW_MEV, FINGERPRINT_LENDING, THREAT_MODEL_GOV, repo=repo)
+    assert any("100%" in m and "full liquidation" in m for m in report.mitigations)
+
+
+def test_cascade_illustrative_when_no_source():
+    # No repo → the numbers are clearly labeled illustrative, not fake precision.
+    report = model_liquidation_cascade(
+        VALUE_FLOW_MEV, FINGERPRINT_LENDING, THREAT_MODEL_GOV, repo=None)
+    pos = report.exposedPositions[0]
+    assert "illustrative" in pos.liquidationThreshold
+    assert "illustrative" in report.notes
+
+
 # ── analyze_governance_attack_cost ───────────────────────────────────────────
 
 def test_governance_type():
@@ -470,6 +523,40 @@ def test_governance_to_dict():
     report = analyze_governance_attack_cost(VALUE_FLOW_MEV, FINGERPRINT_LENDING, THREAT_MODEL_GOV, SCOPE_WITH_TVL)
     d = report.to_dict()
     assert "vectors" in d
+
+
+_GOV_SOL = """
+pragma solidity ^0.8.0;
+contract Gov {
+    uint256 public constant QUORUM = 4;
+    uint256 public constant MAX_SUPPLY = 1_000_000e18;
+}
+"""
+
+
+def test_governance_uses_real_quorum_and_supply(tmp_path):
+    # With a repo, quorum and supply are read from source (with citation), not
+    # left as "unknown".
+    f = tmp_path / "contracts" / "Gov.sol"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(_GOV_SOL)
+    report = analyze_governance_attack_cost(
+        VALUE_FLOW_MEV, FINGERPRINT_LENDING, THREAT_MODEL_GOV, SCOPE_WITH_TVL,
+        repo=tmp_path)
+    assert "4%" in report.quorumPercent
+    assert "QUORUM" in report.quorumPercent
+    assert "1,000,000 tokens" in report.totalSupply
+    assert "extracted from source" in report.notes
+    gov001 = next(v for v in report.vectors if v.vectorId == "GOV-001")
+    assert "4%" in gov001.requiredVotingPower
+
+
+def test_governance_unknown_when_no_source():
+    # No repo → quorum/supply remain unknown, honestly labeled.
+    report = analyze_governance_attack_cost(
+        VALUE_FLOW_MEV, FINGERPRINT_LENDING, THREAT_MODEL_GOV, SCOPE_WITH_TVL)
+    assert report.quorumPercent == "unknown"
+    assert report.totalSupply == "unknown"
 
 
 def test_governance_protocol_and_token_from_correct_artifacts():
@@ -594,6 +681,24 @@ def test_mev_to_dict():
     assert "sandwichOpportunities" in d
 
 
+def test_mev_liquidation_penalty_from_source(tmp_path):
+    # The liquidation MEV profit uses the market's real liquidation bonus (5%)
+    # when the source declares it, instead of the hardcoded 8% assumption.
+    f = tmp_path / "contracts" / "Lending.sol"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text("contract L { uint256 constant LIQUIDATION_BONUS = 10500; }")
+    sourced = analyze_mev_extraction(
+        VALUE_FLOW_MEV, FINGERPRINT_MINIMAL, SCOPE_WITH_TVL, repo=tmp_path)
+    default = analyze_mev_extraction(VALUE_FLOW_MEV, FINGERPRINT_MINIMAL, SCOPE_WITH_TVL)
+
+    liq_s = sourced.liquidationOpportunities[0]
+    liq_d = default.liquidationOpportunities[0]
+    assert "LIQUIDATION_BONUS" in liq_s.notes and "5%" in liq_s.notes
+    assert "assumed" in liq_d.notes
+    # A real 5% penalty is below the 8% assumption → strictly lower liquidator take.
+    assert _parse_usd(liq_s.estimatedProfitUsd) < _parse_usd(liq_d.estimatedProfitUsd)
+
+
 def test_mev_list_valued_slippage_protection_does_not_crash():
     # slippageProtection may arrive as a list/dict, not a string; the analyzer
     # must coerce before .upper() rather than raising AttributeError. (#1676)
@@ -629,6 +734,34 @@ def test_emission_to_dict():
     report = analyze_token_emission(VALUE_FLOW_MEV, FINGERPRINT_MINIMAL, THREAT_MODEL_GOV)
     d = report.to_dict()
     assert "dilutionRisks" in d
+
+
+_EMIT_SOL = """
+pragma solidity ^0.8.0;
+contract Farm {
+    uint256 public rewardPerBlock = 1e18;
+    uint256 public constant MAX_SUPPLY = 100_000_000e18;
+}
+"""
+
+
+def test_emission_uses_real_cap_and_rate(tmp_path):
+    # With a repo, maxSupply and the emission schedule come from source constants.
+    f = tmp_path / "src" / "Farm.sol"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(_EMIT_SOL)
+    report = analyze_token_emission(
+        VALUE_FLOW_MEV, FINGERPRINT_MINIMAL, THREAT_MODEL_GOV, repo=tmp_path)
+    assert "100,000,000 tokens" in report.maxSupply
+    assert "MAX_SUPPLY" in report.maxSupply
+    assert any("rewardPerBlock" in e.newTokens for e in report.emissionSchedule)
+    assert "extracted from source" in report.notes
+
+
+def test_emission_check_contract_when_no_source():
+    report = analyze_token_emission(
+        VALUE_FLOW_MEV, FINGERPRINT_MINIMAL, THREAT_MODEL_GOV)
+    assert report.maxSupply == "check contract"
 
 
 # ── detect_erc_properties ─────────────────────────────────────────────────────
@@ -845,6 +978,24 @@ def test_orchestrator_with_output_dir(tmp_path):
     # 6D.8 token sink/source sweep scripts should be written
     assert (tmp_path / "token_sink_source" / "cadcad_sink_source.py").exists()
     assert (tmp_path / "token_sink_source" / "tokenspice_sink_source.py").exists()
+
+
+def test_orchestrator_threads_repo_into_liquidation_model(tmp_path):
+    # The orchestrator passes `repo` down so 6D.2 uses the target's real
+    # liquidation constants end-to-end.
+    f = tmp_path / "contracts" / "Lending.sol"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(_LENDING_SOL)
+    report = run_economic_modeling(
+        repo=tmp_path,
+        exploit_prep=EXPLOIT_PREP_CANDIDATES,
+        value_flow=VALUE_FLOW_MEV,
+        fingerprint=FINGERPRINT_LENDING,
+        threat_model=THREAT_MODEL_GOV,
+        scope=SCOPE_WITH_TVL,
+    )
+    pos = report.liquidationCascade.exposedPositions[0]
+    assert "LIQUIDATION_THRESHOLD=8000" in pos.liquidationThreshold
 
 
 def test_orchestrator_empty_inputs():
