@@ -255,7 +255,7 @@ def _render_effort_estimate(d: dict) -> str:
     if segments:
         parts.append(_h2("Segments"))
         parts.append(_table(
-            ["Segment", "nSLOC", "Tier", "×", "Auditor-days", "Factors"],
+            ["Segment", "nSLOC", "Tier", "×", "Review-days", "Factors"],
             [[s.get("name", ""), s.get("nsloc", 0), s.get("complexityTier", ""),
               s.get("multiplier", 1.0), s.get("auditorDays", 0.0),
               ", ".join(s.get("factors", []))] for s in segments]))

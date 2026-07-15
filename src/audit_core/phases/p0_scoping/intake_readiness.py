@@ -12,6 +12,7 @@ computed by scanning the repo for the artifacts Phase 1 depends on.
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
@@ -29,35 +30,125 @@ def _log(msg: str) -> None:
     log(PHASE, msg)
 
 
+# ── untrusted-input coercers ────────────────────────────────────────────────
+# scope.json / engagement-terms.json are client-supplied and may be malformed:
+# a bare ``[]``/``null`` where an object is expected, a ``null`` value on a key
+# that is present, a list of strings where a list of objects is expected, etc.
+# Every downstream access goes through one of these so a bad shape degrades to
+# an empty default instead of raising (AttributeError / TypeError).
+
+
+def _as_dict(value: object) -> dict:
+    """Coerce an untrusted JSON value to a dict — ``{}`` for null/non-object."""
+    return value if isinstance(value, dict) else {}
+
+
+def _as_list(value: object) -> list:
+    """Coerce an untrusted JSON value to a list — ``[]`` for null/non-array."""
+    return value if isinstance(value, list) else []
+
+
+def _as_str(value: object) -> str:
+    """Coerce an untrusted JSON value to a str — ``""`` for null/non-string."""
+    return value if isinstance(value, str) else ""
+
+
+# ── untrusted-repo-safe filesystem helpers ──────────────────────────────────
+# The doc scans below run over a checked-out, attacker-controlled repo. Guard
+# the two DoS vectors: (1) a symlinked-directory cycle that spins recursive
+# traversal into an infinite loop, and (2) a FIFO / device symlink named like a
+# doc that makes a naive ``read_text`` hang or exhaust memory. These are
+# count-only regex passes, so skipping symlinks/special files and bounding the
+# read is a safe degradation.
+
+_MAX_DOC_BYTES = 4 * 1024 * 1024  # cap untrusted doc reads so none can OOM
+
+
+def _walk_suffix(root: Path, *suffixes: str):
+    """Yield regular (non-symlink) files under ``root`` matching a suffix.
+
+    Uses ``os.walk(followlinks=False)`` so a symlinked-directory cycle cannot
+    loop forever, and skips symlinked / non-regular entries so a FIFO or device
+    node is never handed on to be opened.
+    """
+    if not root.is_dir():
+        return
+    for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
+        for name in filenames:
+            if suffixes and not name.endswith(suffixes):
+                continue
+            p = Path(dirpath) / name
+            if p.is_symlink() or not p.is_file():
+                continue
+            yield p
+
+
+def _read_text_safe(path: Path) -> str:
+    """Read a regular file as text, bounded and symlink-safe. ``""`` on error.
+
+    Skips symlinks and non-regular files (a FIFO / ``/dev/zero`` symlink would
+    otherwise hang or exhaust memory) and caps the read so a giant untrusted
+    doc cannot OOM the scan.
+    """
+    try:
+        if path.is_symlink() or not path.is_file():
+            return ""
+        with path.open("r", errors="replace") as fh:
+            return fh.read(_MAX_DOC_BYTES)
+    except OSError:
+        return ""
+
+
+def _safe_repo_path(repo: Path, rel: object) -> Path | None:
+    """``repo / rel`` only when ``rel`` is a contained repo-relative path.
+
+    Rejects non-strings, absolute paths and any ``..`` component so an in-scope
+    entry cannot point the scan at a file outside the repository.
+    """
+    if not isinstance(rel, str) or not rel:
+        return None
+    candidate = Path(rel)
+    if candidate.is_absolute() or ".." in candidate.parts:
+        return None
+    return repo / candidate
+
+
 # ── kickoff questionnaire scaffold ──────────────────────────────────────────
 
 def build_questionnaire(scope: dict) -> dict:
     """Seed the kickoff questionnaire from scope; blanks are client to fill."""
-    target = scope.get("target", {})
-    eng = scope.get("engagement", {})
+    scope = _as_dict(scope)
+    target = _as_dict(scope.get("target"))
+    eng = _as_dict(scope.get("engagement"))
     return {
         "protocolPurpose": "",
         "protocolTypes": [],
-        "commit": target.get("commit", ""),
-        "inScope": scope.get("inScope", []),
-        "outOfScope": scope.get("outOfScope", []),
-        "deploymentTargets": [c.get("name", "") for c in scope.get("chains", [])
-                              if c.get("name")],
-        "trustedActors": [a.get("name", "") for a in scope.get("actors", [])
-                          if a.get("trustLevel", "").lower() == "trusted"],
+        "commit": _as_str(target.get("commit")),
+        "inScope": _as_list(scope.get("inScope")),
+        "outOfScope": _as_list(scope.get("outOfScope")),
+        "deploymentTargets": [c.get("name", "") for c in
+                              _as_list(scope.get("chains"))
+                              if isinstance(c, dict) and c.get("name")],
+        "trustedActors": [a.get("name", "") for a in
+                          _as_list(scope.get("actors"))
+                          if isinstance(a, dict)
+                          and _as_str(a.get("trustLevel")).lower() == "trusted"],
         "coreInvariants": [],
         "previousAudits": [a.get("url", "") for a in
-                           scope.get("previousAudits", []) if a.get("url")],
+                           _as_list(scope.get("previousAudits"))
+                           if isinstance(a, dict) and a.get("url")],
         "knownIssues": [k.get("title", "") for k in
-                        scope.get("knownIssues", []) if k.get("title")],
+                        _as_list(scope.get("knownIssues"))
+                        if isinstance(k, dict) and k.get("title")],
         "priorIncidents": "",
         "specAvailable": "",  # none | partial | full
         "natspecCoverage": "",  # none | partial | full
         "externalIntegrations": [d.get("name", "") for d in
-                                 scope.get("dependencies", []) if d.get("name")],
+                                 _as_list(scope.get("dependencies"))
+                                 if isinstance(d, dict) and d.get("name")],
         "nonStandardTokens": "",
         "authorizedContacts": [],
-        "client": eng.get("client", ""),
+        "client": _as_str(eng.get("client")),
     }
 
 
@@ -65,6 +156,10 @@ def build_questionnaire(scope: dict) -> dict:
 
 _SPEC_GLOBS = ("whitepaper*", "spec*", "SPEC*", "*.spec.md", "docs/spec*")
 _DIAGRAM_EXT = (".png", ".svg", ".drawio", ".excalidraw")
+# A markdown under docs/ counts as a spec only when its name reads like one — a
+# stray CONTRIBUTING.md / CHANGELOG.md must not satisfy the spec gate.
+_SPEC_DOC_NAME_RE = re.compile(
+    r"whitepaper|spec|design|architecture|protocol|overview", re.IGNORECASE)
 
 
 def _has_spec(repo: Path) -> bool:
@@ -72,20 +167,20 @@ def _has_spec(repo: Path) -> bool:
         if any(repo.glob(pat)) or any(repo.glob(f"**/{pat}")):
             return True
     docs = repo / "docs"
-    return docs.is_dir() and any(docs.rglob("*.md"))
+    if docs.is_dir():
+        for md in _walk_suffix(docs, ".md"):
+            if _SPEC_DOC_NAME_RE.search(md.stem):
+                return True
+    return False
 
 
 def _has_diagram(repo: Path) -> bool:
-    for ext in _DIAGRAM_EXT:
-        if any(repo.rglob(f"*{ext}")):
-            return True
+    if any(_walk_suffix(repo, *_DIAGRAM_EXT)):
+        return True
     # A Mermaid block in any markdown counts as an architecture diagram.
-    for md in repo.rglob("*.md"):
-        try:
-            if "```mermaid" in md.read_text(errors="replace"):
-                return True
-        except OSError:
-            continue
+    for md in _walk_suffix(repo, ".md"):
+        if "```mermaid" in _read_text_safe(md):
+            return True
     return False
 
 
@@ -100,34 +195,31 @@ _THREAT_MODEL_PROSE_RE = re.compile(
 
 
 def _has_threat_model(repo: Path) -> bool:
-    for md in repo.rglob("*.md"):
+    for md in _walk_suffix(repo, ".md"):
         if _THREAT_MODEL_NAME_RE.search(md.name):
             return True
-        try:
-            if _THREAT_MODEL_PROSE_RE.search(md.read_text(errors="replace")):
-                return True
-        except OSError:
-            continue
+        if _THREAT_MODEL_PROSE_RE.search(_read_text_safe(md)):
+            return True
     return False
 
 
 def _natspec_coverage(repo: Path, scope: dict) -> str:
     """none | partial | full — fraction of in-scope files carrying NatSpec."""
-    in_scope = scope.get("inScope", [])
-    files = ([repo / f for f in in_scope] if in_scope else
-             [p for d in ("src", "contracts") if (repo / d).is_dir()
-              for p in (repo / d).rglob("*.sol")])
+    in_scope = _as_list(_as_dict(scope).get("inScope"))
+    if in_scope:
+        files = [p for p in (_safe_repo_path(repo, f) for f in in_scope)
+                 if p is not None]
+    else:
+        files = [p for d in ("src", "contracts") if (repo / d).is_dir()
+                 for p in _walk_suffix(repo / d, ".sol")]
     files = [f for f in files if f.is_file() and f.suffix == ".sol"]
     if not files:
         return ""
     documented = 0
     natspec = re.compile(r"///|/\*\*|@notice|@dev|@param")
     for f in files:
-        try:
-            if natspec.search(f.read_text(errors="replace")):
-                documented += 1
-        except OSError:
-            continue
+        if natspec.search(_read_text_safe(f)):
+            documented += 1
     ratio = documented / len(files)
     if ratio >= 0.8:
         return "full"
@@ -137,14 +229,17 @@ def _natspec_coverage(repo: Path, scope: dict) -> str:
 
 
 def _has_runnable_tests(repo: Path) -> bool:
-    # EVM: a Foundry/Hardhat config plus a discoverable test directory.
+    # EVM: a Foundry/Hardhat config plus a discoverable test directory. Both the
+    # singular ``test/`` (Foundry) and plural ``tests/`` (Hardhat) layouts are
+    # checked for every suite extension — a Hardhat/TS project whose tests live
+    # in ``tests/*.ts`` must not fail the runnable-tests gate.
     evm_config = (repo / "foundry.toml").is_file() or any(
         (repo / n).is_file() for n in
         ("hardhat.config.js", "hardhat.config.ts"))
     evm_tests = any(
         (repo / d).is_dir() and any((repo / d).rglob(g))
-        for d, g in (("test", "*.sol"), ("test", "*.ts"),
-                     ("tests", "*.sol"), ("test", "*.js")))
+        for d in ("test", "tests")
+        for g in ("*.sol", "*.ts", "*.js"))
     if evm_config and evm_tests:
         return True
     # Rust / Soroban: a Cargo manifest plus a `cargo test` suite — either a
@@ -159,18 +254,15 @@ def _has_runnable_tests(repo: Path) -> bool:
 def _has_rust_tests(repo: Path) -> bool:
     """True when the repo has a Rust test suite (integration or inline unit)."""
     tests_dir = repo / "tests"
-    if tests_dir.is_dir() and any(tests_dir.rglob("*.rs")):
+    if any(_walk_suffix(tests_dir, ".rs")):
         return True
     test_marker = re.compile(r"#\[\s*(?:cfg\(\s*test\s*\)|test)\s*\]")
     search_root = repo / "src" if (repo / "src").is_dir() else repo
-    for rs in search_root.rglob("*.rs"):
+    for rs in _walk_suffix(search_root, ".rs"):
         if "target" in rs.parts:
             continue
-        try:
-            if test_marker.search(rs.read_text(errors="replace")):
-                return True
-        except OSError:
-            continue
+        if test_marker.search(_read_text_safe(rs)):
+            return True
     return False
 
 
@@ -183,24 +275,42 @@ def _has_deploy_scripts(repo: Path) -> bool:
     return False
 
 
+# Moving refs that never count as a locked commit.
+_MOVING_REFS = ("latest", "main", "master", "head")
+# A pinned revision id: a hex object hash — sha1 short (>=7) through sha256
+# full (64 hex). The old ``{7,40}`` cap misread a 64-hex sha256 commit as a
+# moving ref.
+_SHA_RE = re.compile(r"[0-9a-f]{7,64}")
+# A version / release tag: an optional name prefix followed by a numeric
+# version, e.g. "v2.0.0", "1.2.3", "release-1.0", "audit/v3". A tag pins an
+# exact revision just as a SHA does, so it must count as locked whether it sits
+# in the commit field or the branch field.
+_TAG_RE = re.compile(r"(?:^|[\-_/])v?\d+(?:[.\-]\w+)*$")
+
+
 def _locked_commit(scope: dict) -> bool:
-    commit = scope.get("target", {}).get("commit", "").strip().lower()
-    if not commit or commit in ("latest", "main", "master", "head"):
+    target = _as_dict(_as_dict(scope).get("target"))
+    commit = _as_str(target.get("commit")).strip().lower()
+    if not commit or commit in _MOVING_REFS:
         return False
-    # A real SHA (>=7 hex) or an explicit tag counts as locked.
-    return bool(re.fullmatch(r"[0-9a-f]{7,40}", commit)) or bool(
-        scope.get("target", {}).get("branch", "").startswith("v"))
+    # A real SHA (7..64 hex) or an explicit tag — in the commit field or the
+    # branch field — counts as locked.
+    if _SHA_RE.fullmatch(commit) or _TAG_RE.search(commit):
+        return True
+    branch = _as_str(target.get("branch")).strip().lower()
+    return bool(_TAG_RE.search(branch))
 
 
 def compute_readiness(
     repo: Path, scope: dict, terms: dict | None,
 ) -> DocumentationReadiness:
     """Score each readiness item and derive the gate + blocking gaps."""
-    fp = scope.get("target", {}).get("framework", "")
-    complex_system = fp != "soroban" and len(scope.get("inScope", [])) > 15
+    scope = _as_dict(scope)
+    fp = _as_str(_as_dict(scope.get("target")).get("framework"))
+    complex_system = fp != "soroban" and len(_as_list(scope.get("inScope"))) > 15
 
     natspec = _natspec_coverage(repo, scope)
-    signed = bool((terms or {}).get("signedBeforeTechnicalWork", False))
+    signed = bool(_as_dict(terms).get("signedBeforeTechnicalWork", False))
 
     checks: list[tuple[str, bool, bool, str]] = [
         ("spec/whitepaper", _has_spec(repo), complex_system,
@@ -242,7 +352,12 @@ def run_intake(
     *,
     output_dir: Path | None = None,
 ) -> Intake:
-    """Build intake.json — questionnaire scaffold + documentation-readiness gate."""
+    """Build the ``Intake`` model — questionnaire scaffold + readiness gate.
+
+    ``output_dir`` is accepted for signature parity with the sibling p0
+    ``run_*`` entrypoints — the caller persists ``intake.json`` into it; this
+    function computes the model in memory and writes nothing.
+    """
     _log("starting client intake / readiness gate")
     intake = Intake()
     intake.questionnaire = build_questionnaire(scope)

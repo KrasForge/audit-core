@@ -83,7 +83,10 @@ _PROTOCOL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     )),
 ]
 
-# Maps protocol type → priority attacker objective IDs (from docs/0.3)
+# Maps protocol type → priority attacker objective IDs (from docs/0.3).
+# ``new-deployment`` has no detection pattern, so it is never emitted by
+# ``detect_protocol_type``; it stays here as a valid target for the explicit
+# ``run_target_profile(protocol_type=...)`` override (#1749).
 _OBJECTIVE_MAP: dict[str, list[int]] = {
     "vault":        [1, 5, 6, 7],
     "yield-tokenization": [1, 3, 5, 7],
@@ -98,39 +101,128 @@ _OBJECTIVE_MAP: dict[str, list[int]] = {
     "new-deployment": [8, 10, 12],
 }
 
+# Source dirs to fall back on when scope declares no explicit ``inScope`` list.
+_SOURCE_DIRS: tuple[str, ...] = ("src", "contracts", "solidity", "protocol")
+
+# Source-file extensions to glob in the fallback, keyed by target framework —
+# mirrors ``effort_estimation._EXT_BY_FRAMEWORK`` so a non-Solidity target
+# (Rust/Vyper/Cairo/Move/Sway/…) isn't scanned blind for ``*.sol`` only, which
+# left every non-``soroban`` Rust ecosystem resolving zero files (#1749).
+# Solidity is the default.
+_EXT_BY_FRAMEWORK: dict[str, tuple[str, ...]] = {
+    "soroban": ("*.rs",),
+    "solana": ("*.rs",),
+    "anchor": ("*.rs",),
+    "stylus": ("*.rs",),
+    "ink": ("*.rs",),
+    "cosmwasm": ("*.rs",),
+    "near": ("*.rs",),
+    "vyper": ("*.vy",),
+    "cairo": ("*.cairo",),
+    "starknet": ("*.cairo",),
+    "move": ("*.move",),
+    "aptos": ("*.move",),
+    "sui": ("*.move",),
+    "sway": ("*.sw",),
+    "fuel": ("*.sw",),
+    "ton": ("*.fc", "*.func", "*.tact"),
+    "cardano": ("*.ak",),
+    "aiken": ("*.ak",),
+}
+_DEFAULT_SOURCE_EXTS: tuple[str, ...] = ("*.sol",)
+
+# Cap per-file reads so a hostile/oversized ``inScope`` entry (a giant blob, or a
+# symlink to something like /dev/zero) can't trigger an unbounded read — contents
+# are only regex-counted, so a bounded prefix is enough to classify (#1749).
+_MAX_READ_BYTES = 5_000_000
+
 
 def _log(msg: str) -> None:
     log(PHASE, msg)
 
 
+def _dict(value: object) -> dict:
+    """Return ``value`` if it's a dict, else ``{}``.
+
+    Upstream scope.json is untrusted: a key can be present-but-``null`` or hold a
+    scalar, so ``d.get(k, {})`` is not enough — it returns the ``None``/scalar and
+    the next ``.get`` throws. Guarding here keeps detection degrading gracefully
+    instead of aborting the whole tool (#1749).
+    """
+    return value if isinstance(value, dict) else {}
+
+
+def _source_exts(scope: dict) -> tuple[str, ...]:
+    """Glob extensions for the scope's target framework (Solidity by default)."""
+    framework = str(_dict(scope.get("target")).get("framework", "")).lower()
+    return _EXT_BY_FRAMEWORK.get(framework, _DEFAULT_SOURCE_EXTS)
+
+
+def _read_capped(path: Path) -> str | None:
+    """Read up to ``_MAX_READ_BYTES`` chars of ``path``; ``None`` on OSError."""
+    try:
+        with path.open("r", errors="replace") as fh:
+            return fh.read(_MAX_READ_BYTES)
+    except OSError:
+        return None
+
+
+def _resolve_source_files(repo: Path, scope: dict) -> list[Path]:
+    """Resolve the source files to scan, respecting ``inScope``.
+
+    With an explicit ``inScope`` list only those entries are scanned — so an
+    out-of-scope math lib/mock can't skew detection (#1749); otherwise the common
+    source dirs are globbed for the framework's extensions. Untrusted entries are
+    filtered: non-string items are dropped, and entries that resolve *outside* the
+    repo — an absolute path (``repo / "/etc/passwd" == "/etc/passwd"``) or a ``..``
+    traversal — are skipped rather than read (#1749). A directory entry is expanded
+    to the source files under it instead of being silently dropped by the later
+    ``is_file()`` gate.
+    """
+    exts = _source_exts(scope)
+    in_scope = scope.get("inScope")
+    if isinstance(in_scope, list) and in_scope:
+        repo_root = repo.resolve()
+        files: list[Path] = []
+        for entry in in_scope:
+            if not isinstance(entry, str):
+                continue
+            candidate = repo / entry
+            try:
+                resolved = candidate.resolve()
+            except OSError:
+                continue
+            if not resolved.is_relative_to(repo_root):
+                continue  # absolute path or ../ traversal escapes the repo
+            if resolved.is_dir():
+                for ext in exts:
+                    files.extend(sorted(resolved.rglob(ext)))
+            else:
+                files.append(candidate)
+        return files
+
+    files = []
+    for d in _SOURCE_DIRS:
+        src = repo / d
+        if not src.is_dir():
+            continue
+        for ext in exts:
+            files.extend(sorted(src.rglob(ext)))
+    return files
+
+
 def detect_protocol_type(repo: Path, scope: dict) -> str:
     """Detect protocol type from Solidity/Rust source code patterns."""
-    framework = scope.get("target", {}).get("framework", "")
-    in_scope = scope.get("inScope", [])
-
-    # If there are in-scope files, only scan those; otherwise scan common dirs
-    if in_scope:
-        files = [repo / f for f in in_scope]
-    else:
-        files = []
-        for d in ("src", "contracts", "solidity", "protocol"):
-            src = repo / d
-            if not src.is_dir():
-                continue
-            if framework == "soroban":
-                files.extend(sorted(src.rglob("*.rs")))
-            else:
-                files.extend(sorted(src.rglob("*.sol")))
+    scope = _dict(scope)
+    files = _resolve_source_files(repo, scope)
 
     # Count matches per protocol type
     hits: dict[str, int] = {}
-    for f in files:
-        p = Path(f) if not isinstance(f, Path) else f
+    for p in files:
         if not p.is_file():
             continue
-        try:
-            text = p.read_text(errors="replace")
-        except OSError:
+        text = _read_capped(p)
+        if text is None:
             continue
         for ptype, pat in _PROTOCOL_PATTERNS:
             matches = pat.findall(text)
@@ -151,30 +243,31 @@ def map_priority_objectives(protocol_type: str) -> list[int]:
 
 def detect_selection_criteria(repo: Path, scope: dict) -> SelectionCriteria:
     """Pre-fill selection criteria from scope.json data."""
+    scope = _dict(scope)
     criteria = SelectionCriteria()
 
-    # Check if previous audits are available
+    # Check if previous audits are available. ``previousAudits`` is untrusted:
+    # guard non-list shapes (null / scalar) so ``len(None)`` can't crash and a
+    # bare scalar isn't mistaken for a non-empty list (#1749).
     prev_audits = scope.get("previousAudits", [])
-    criteria.previousAuditsAvailable = len(prev_audits) > 0
+    criteria.previousAuditsAvailable = (
+        isinstance(prev_audits, list) and len(prev_audits) > 0
+    )
 
-    # Detect ZK/math-heavy from protocol type detection
-    files: list[Path] = []
-    for d in ("src", "contracts", "solidity", "protocol"):
-        src = repo / d
-        if not src.is_dir():
-            continue
-        files.extend(src.rglob("*.sol"))
-        files.extend(src.rglob("*.rs"))
-
+    # Detect ZK/math-heavy over the *same* files protocol detection scans —
+    # respecting ``inScope`` so an out-of-scope math lib/mock can't force a false
+    # ``zkOrMathHeavy`` (which doubles the effort estimate downstream, #1749).
+    files = _resolve_source_files(repo, scope)
     zk_pat = re.compile(
         r"Verifier|snark|plonk|groth16|circom|zk[_-]?proof"
         r"|FixedPoint|WAD|RAY|mulDiv|PRBMath|SignedMath|FullMath",
         re.IGNORECASE,
     )
     for f in files:
-        try:
-            text = f.read_text(errors="replace")
-        except OSError:
+        if not f.is_file():
+            continue
+        text = _read_capped(f)
+        if text is None:
             continue
         if zk_pat.search(text):
             criteria.zkOrMathHeavy = True
@@ -234,6 +327,11 @@ def run_target_profile(
         f"selection: zkOrMathHeavy={profile.selection.zkOrMathHeavy}, "
         f"previousAudits={profile.selection.previousAuditsAvailable}"
     )
+
+    # profile.competitiveEdge and profile.notes are intentionally left at their
+    # empty defaults here: they capture reviewer judgement (team edge, scoping
+    # caveats) that is filled in manually / by the driving agent, not auto-derived
+    # from source. They stay in the artifact schema for that later pass (#1749).
 
     _log("done")
     return profile

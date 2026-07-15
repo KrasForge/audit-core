@@ -22,6 +22,7 @@ from audit_core.phases.p0_scoping.scope_recon import (
     detect_dependencies_foundry,
     detect_dependencies_npm,
     detect_framework,
+    detect_previous_audits,
     detect_rust_source_files,
     detect_solidity_files,
     get_git_branch,
@@ -609,3 +610,225 @@ soroban-sdk = "21.0.0"
     assert len(result.inScope) == 2
     assert any(".rs" in f for f in result.inScope)
     assert any(d.type == "cargo" for d in result.dependencies)
+
+
+# ── #1748 Medium: npm manifest robustness ──────────────────────────────────
+
+
+def test_detect_deps_npm_top_level_array(tmp_path: Path) -> None:
+    # #1748: a valid-JSON array/scalar top level must degrade, not AttributeError.
+    _write(tmp_path / "package.json", "[1, 2, 3]")
+    assert detect_dependencies_npm(tmp_path) == []
+
+
+def test_detect_deps_npm_null_and_string_sections(tmp_path: Path) -> None:
+    # #1748: dependencies=null and devDependencies="x" (wrong shape) must not
+    # crash on .items(); they are skipped.
+    _write(tmp_path / "package.json", json.dumps({
+        "dependencies": None,
+        "devDependencies": "openzeppelin",
+    }))
+    assert detect_dependencies_npm(tmp_path) == []
+
+
+def test_detect_deps_npm_mixed_valid_and_bad_section(tmp_path: Path) -> None:
+    # A well-formed section still parses even when the other section is malformed.
+    _write(tmp_path / "package.json", json.dumps({
+        "dependencies": {"@openzeppelin/contracts": "^5.0.0"},
+        "devDependencies": None,
+    }))
+    deps = detect_dependencies_npm(tmp_path)
+    assert [d.name for d in deps] == ["@openzeppelin/contracts"]
+
+
+def test_detect_deps_npm_non_utf8_does_not_crash(tmp_path: Path) -> None:
+    # #1748: read_text() with no encoding raised UnicodeDecodeError (a ValueError,
+    # not caught) on a non-UTF-8 package.json — crashing all of Phase 0.
+    p = tmp_path / "package.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(b'{"dependencies": {"pkg": "1.0.0"}}\xff\xfe')
+    deps = detect_dependencies_npm(tmp_path)  # must not raise
+    assert isinstance(deps, list)
+
+
+# ── #1748 Medium: cargo detailed [dependencies.<crate>] sub-tables ─────────
+
+
+def test_detect_deps_cargo_detailed_subtable(tmp_path: Path) -> None:
+    # #1748: [dependencies.<crate>] headers must yield the crate name, and the
+    # field lines inside (version/features/git/branch) must NOT become phantom deps.
+    _write(tmp_path / "Cargo.toml", """\
+[package]
+name = "myproject"
+
+[dependencies.soroban-sdk]
+version = "21.0.0"
+features = ["testutils"]
+
+[dependencies.stellar-strkey]
+git = "https://github.com/stellar/rs-stellar-strkey"
+branch = "main"
+
+[dependencies]
+serde = "1.0"
+""")
+    deps = detect_dependencies_cargo(tmp_path)
+    names = [d.name for d in deps]
+    assert "soroban-sdk" in names
+    assert "stellar-strkey" in names
+    assert "serde" in names
+    # phantom field names must never appear
+    for phantom in ("version", "features", "git", "branch"):
+        assert phantom not in names
+    # version is lifted out of the sub-table's version field
+    sdk = next(d for d in deps if d.name == "soroban-sdk")
+    assert sdk.version == "21.0.0"
+
+
+def test_detect_deps_cargo_dev_subtable_excluded(tmp_path: Path) -> None:
+    # A per-crate dev-dependencies sub-table is still excluded.
+    _write(tmp_path / "Cargo.toml", """\
+[dependencies.soroban-sdk]
+version = "21.0.0"
+
+[dev-dependencies.soroban-test]
+version = "21.0.0"
+""")
+    names = [d.name for d in detect_dependencies_cargo(tmp_path)]
+    assert "soroban-sdk" in names
+    assert "soroban-test" not in names
+
+
+# ── #1748 Low: component-precise dir exclusions ─────────────────────────────
+
+
+def test_detect_deps_cargo_ignores_target_component_not_substring(
+    tmp_path: Path,
+) -> None:
+    # #1748: substring "target/" wrongly matched "mytarget/"; a real crate dir
+    # named "mytarget" must be scanned, not skipped.
+    _write(tmp_path / "mytarget" / "Cargo.toml", """\
+[dependencies]
+soroban-sdk = "21.0.0"
+""")
+    names = [d.name for d in detect_dependencies_cargo(tmp_path)]
+    assert "soroban-sdk" in names
+
+
+def test_detect_rust_files_keeps_test_named_file(tmp_path: Path) -> None:
+    # #1748: substring "/test" wrongly excluded a source file named test.rs.
+    _write(tmp_path / "src" / "test.rs", "pub fn f() {}")
+    _write(tmp_path / "src" / "lib.rs", "pub fn g() {}")
+    files = detect_rust_source_files(tmp_path)
+    assert any(f.endswith("test.rs") for f in files)
+    assert any(f.endswith("lib.rs") for f in files)
+
+
+def test_detect_soroban_scans_mytarget_dir(tmp_path: Path) -> None:
+    # #1748: a crate dir named "mytarget" is not the build "target/" dir.
+    _write(tmp_path / "mytarget" / "Cargo.toml", """\
+[dependencies]
+soroban-sdk = "21.0.0"
+""")
+    assert detect_framework(tmp_path) == "soroban"
+
+
+# ── #1748 Low: upgrade-model scan excludes non-source dirs ──────────────────
+
+
+def test_detect_upgrade_excludes_vendored_and_mock(tmp_path: Path) -> None:
+    # #1748: a proxy pattern in a vendored lib/ or a mock dir must not yield a
+    # false upgradeModel.
+    _write(tmp_path / "src" / "lib" / "oz" / "UUPS.sol",
+           "contract X is UUPSUpgradeable {}")
+    _write(tmp_path / "src" / "mocks" / "MockProxy.sol",
+           "contract M is UUPSUpgradeable {}")
+    assert _detect_upgrade_model(tmp_path) == ""
+
+
+def test_detect_upgrade_still_finds_real_source(tmp_path: Path) -> None:
+    # A genuine in-scope proxy is still detected after the filter.
+    _write(tmp_path / "src" / "core" / "Vault.sol",
+           "contract V is UUPSUpgradeable {}")
+    assert _detect_upgrade_model(tmp_path) == "UUPS"
+
+
+# ── #1748 Low: auditor-hint false positive (c4 in erc4626) ──────────────────
+
+
+def test_previous_audit_c4_not_matched_inside_erc4626(tmp_path: Path) -> None:
+    # #1748: the "c4"→Code4rena hint must not fire on "erc4626" ("er<c4>626").
+    _write(tmp_path / "audits" / "erc4626-review-2024.pdf", "x")
+    entries = detect_previous_audits(tmp_path)
+    assert len(entries) == 1
+    assert entries[0].auditor == ""
+
+
+def test_previous_audit_c4_matched_as_token(tmp_path: Path) -> None:
+    # A genuine c4 report (hint flanked by separators/edges) is still detected.
+    _write(tmp_path / "audits" / "c4-2024-report.pdf", "x")
+    entries = detect_previous_audits(tmp_path)
+    assert len(entries) == 1
+    assert entries[0].auditor == "Code4rena"
+
+
+def test_previous_audit_named_auditor_still_matched(tmp_path: Path) -> None:
+    _write(tmp_path / "audits" / "spearbit-2024-report.pdf", "x")
+    entries = detect_previous_audits(tmp_path)
+    assert entries[0].auditor == "Spearbit"
+
+
+# ── #1748 Low: skip_tools now suppresses git subprocess calls ──────────────
+
+
+def test_run_scope_recon_skip_tools_suppresses_git(tmp_path: Path) -> None:
+    # #1748: skip_tools was a dead param — git still ran. It must now suppress
+    # the git subprocess calls while static detection keeps working.
+    _write(tmp_path / "foundry.toml", "[profile.default]")
+    (tmp_path / ".git").mkdir()
+    import subprocess
+    with patch("audit_core.phases.p0_scoping.scope_recon.run") as m:
+        m.return_value = subprocess.CompletedProcess(
+            [], 0, stdout="abc123def456\n", stderr="",
+        )
+        result = run_scope_recon(
+            tmp_path, output_dir=tmp_path / "out", skip_tools=True,
+        )
+    m.assert_not_called()
+    assert result.target.commit == ""
+    assert result.target.repository == ""
+    assert result.target.framework == "foundry"
+
+
+# ── #1748 Low: git remote URL credentials are redacted ──────────────────────
+
+
+def test_run_scope_recon_redacts_remote_credentials(tmp_path: Path) -> None:
+    # #1748: a remote URL with embedded credentials must be scrubbed before it
+    # reaches scope.target.repository and the raw git-metadata file.
+    _write(tmp_path / "foundry.toml", "[profile.default]")
+    (tmp_path / ".git").mkdir()
+    import subprocess
+
+    def fake_run(cmd, **kwargs):
+        if "remote" in cmd:
+            return subprocess.CompletedProcess(
+                [], 0,
+                stdout="https://alice:supersecrettoken@github.com/acme/v2.git\n",
+                stderr="",
+            )
+        return subprocess.CompletedProcess([], 0, stdout="abc123\n", stderr="")
+
+    with patch(
+        "audit_core.phases.p0_scoping.scope_recon.run", side_effect=fake_run,
+    ):
+        result = run_scope_recon(tmp_path, output_dir=tmp_path / "out")
+
+    repo_url = result.target.repository
+    assert "supersecrettoken" not in repo_url
+    assert "alice:" not in repo_url
+    assert "[REDACTED]" in repo_url
+    assert repo_url.endswith("@github.com/acme/v2.git")
+    # The raw git-metadata artifact is redacted too.
+    raw = (tmp_path / "out" / "raw" / "git-metadata.txt").read_text()
+    assert "supersecrettoken" not in raw

@@ -50,8 +50,8 @@ ERC1967_BEACON_SLOT = (
 
 _ADDR_RE = re.compile(r"0x[a-fA-F0-9]{40}")
 
-# An ABI-encoded 32-byte word holding a left-padded address: 24 zero bytes
-# (48 hex zeros) followed by the 20-byte (40 hex) address. Used to pull created
+# An ABI-encoded 32-byte word holding a left-padded address: 12 zero bytes
+# (24 hex zeros) followed by the 20-byte (40 hex) address. Used to pull created
 # addresses out of `cast logs` topics/data and `cast storage` slot words.
 _ADDR_WORD_RE = re.compile(r"0x0{24}([a-fA-F0-9]{40})")
 
@@ -62,6 +62,28 @@ _CHAIN_NAMES: dict[str, str] = {
     "137": "polygon", "8453": "base", "42161": "arbitrum",
     "43114": "avalanche", "534352": "scroll", "324": "zksync",
     "59144": "linea", "11155111": "sepolia",
+}
+
+# Public, keyless RPC endpoints for the registry chains, used ONLY as a
+# candidate-RPC source for same-address cross-chain probing (doc 0.6 step 1)
+# when a :class:`~audit_core.chains.ChainProfile` carries no ``rpc`` of its own.
+# Without these the "missing chain" defense has no undeclared chain to probe
+# (the client only supplies RPCs for the chains they *declared*, which are
+# skipped), so the whole probe is inert through the orchestrator. Keyed by the
+# canonical registry name; keyless on purpose — no secret is ever persisted.
+_PUBLIC_RPC: dict[str, str] = {
+    "ethereum": "https://eth.llamarpc.com",
+    "optimism": "https://mainnet.optimism.io",
+    "arbitrum": "https://arb1.arbitrum.io/rpc",
+    "base": "https://mainnet.base.org",
+    "polygon": "https://polygon-rpc.com",
+    "bsc": "https://bsc-dataseed.binance.org",
+    "avalanche": "https://api.avax.network/ext/bc/C/rpc",
+    "zksync": "https://mainnet.era.zksync.io",
+    "scroll": "https://rpc.scroll.io",
+    "linea": "https://rpc.linea.build",
+    "blast": "https://rpc.blast.io",
+    "polygon-zkevm": "https://zkevm-rpc.com",
 }
 
 
@@ -140,6 +162,8 @@ def enumerate_deployment_artifacts(repo: Path) -> list[ContractInstance]:
     seen: set[str] = set()
 
     def _add(addr: str, source: str, label: str = "") -> None:
+        if not isinstance(addr, str):
+            return
         addr = addr.lower()
         if _valid_addr(addr) and addr not in seen:
             seen.add(addr)
@@ -154,18 +178,29 @@ def enumerate_deployment_artifacts(repo: Path) -> list[ContractInstance]:
                 data = json.loads(run_json.read_text(errors="replace"))
             except (json.JSONDecodeError, OSError):
                 continue
+            # Untrusted repo file — a hand-edited/truncated run-latest.json may
+            # not be the expected {"chain": …, "transactions": [ {…}, … ]}
+            # shape (e.g. a bare list, or a non-dict tx element). Guard each
+            # access so a malformed artifact degrades rather than aborting p0.6.
+            if not isinstance(data, dict):
+                continue
             chain_id = str(data.get("chain", ""))
-            for tx in data.get("transactions", []) or []:
-                addr = tx.get("contractAddress") or ""
-                name = tx.get("contractName") or ""
-                if addr:
-                    inst = ContractInstance(
-                        address=addr.lower(), kind="unknown",
-                        source="broadcast", label=name,
-                        chain=_chain_name(chain_id))
-                    if inst.address not in seen and _valid_addr(inst.address):
-                        seen.add(inst.address)
-                        instances.append(inst)
+            txs = data.get("transactions")
+            for tx in txs if isinstance(txs, list) else []:
+                if not isinstance(tx, dict):
+                    continue
+                addr = tx.get("contractAddress")
+                if not isinstance(addr, str) or not addr:
+                    continue
+                name = tx.get("contractName")
+                inst = ContractInstance(
+                    address=addr.lower(), kind="unknown",
+                    source="broadcast",
+                    label=name if isinstance(name, str) else "",
+                    chain=_chain_name(chain_id))
+                if inst.address not in seen and _valid_addr(inst.address):
+                    seen.add(inst.address)
+                    instances.append(inst)
 
     # hardhat-deploy / custom deployments/<network>/<Name>.json
     deployments = repo / "deployments"
@@ -221,6 +256,26 @@ def _addresses_from_logs(text: str) -> list[str]:
     seen: set[str] = set()
     for m in _ADDR_WORD_RE.finditer(text or ""):
         addr = ("0x" + m.group(1)).lower()
+        if _valid_addr(addr) and addr not in seen:
+            seen.add(addr)
+            out.append(addr)
+    return out
+
+
+def _addresses_from_call(text: str) -> list[str]:
+    """Pull plain (ABI-decoded) addresses out of a ``cast call`` result.
+
+    ``cast`` decodes an ``…(address[])`` / ``…(address)`` return to plain
+    ``0x<40hex>`` addresses (a bracketed array or whitespace-separated list),
+    NOT the left-padded 32-byte words that appear in raw ``cast logs``
+    topics/data — so this matches on :data:`_ADDR_RE` rather than
+    :data:`_ADDR_WORD_RE` (which would find nothing here). Deduped,
+    order-preserving, zero/invalid addresses dropped.
+    """
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in _ADDR_RE.finditer(text or ""):
+        addr = m.group(0).lower()
         if _valid_addr(addr) and addr not in seen:
             seen.add(addr)
             out.append(addr)
@@ -348,7 +403,11 @@ def probe_onchain(
              "--rpc-url", rpc], repo)
         if facets:
             inst.kind = "diamond"
-            for facet in _addresses_from_logs(facets):
+            # ``facetAddresses()`` returns a decoded ``address[]`` of plain
+            # ``0x<40hex>`` addresses, not left-padded 32-byte log words, so
+            # parse it with the plain-address extractor (mirrors the beacon
+            # path's use of ``_decode_addr``).
+            for facet in _addresses_from_call(facets):
                 result.children.append(ContractInstance(
                     address=facet, kind="implementation",
                     source="onchain-diamond", label="facet",
@@ -387,15 +446,21 @@ def probe_onchain(
 def _build_chain_rpcs(scope: dict, default_rpc: str) -> dict[str, str]:
     """Map candidate-chain name → RPC url for cross-chain probing.
 
-    Draws RPCs from (in increasing precedence) the chain registry and any
-    ``scope.chains[].rpcUrl`` the client supplied. Returns an empty map when no
-    per-chain RPC is known, so cross-chain probing degrades to a no-op.
+    Draws RPCs from (in increasing precedence) the chain registry — the
+    ``ChainProfile.rpc`` if set, else the keyless ``_PUBLIC_RPC`` fallback so
+    undeclared registry chains are actually probeable — and any
+    ``scope.chains[].rpcUrl`` the client supplied. Returns an empty map only
+    when no per-chain RPC is known at all, so cross-chain probing degrades to a
+    no-op.
     """
     rpcs: dict[str, str] = {}
     for name, profile in chain_registry.CHAINS.items():
-        if profile.rpc:
-            rpcs[name] = profile.rpc
+        rpc = profile.rpc or _PUBLIC_RPC.get(name, "")
+        if rpc:
+            rpcs[name] = rpc
     for ch in scope.get("chains", []) or []:
+        if not isinstance(ch, dict):
+            continue
         name = (ch.get("name", "") or "").lower()
         url = ch.get("rpcUrl", "") or ""
         if name and isinstance(url, str) and url:
@@ -411,30 +476,65 @@ def run_deployment_set(
     rpc: str = "",
     output_dir: Path | None = None,
 ) -> DeploymentSet:
-    """Build deployment-set.json from artifacts, source, and optional RPC."""
+    """Build deployment-set.json from artifacts, source, and optional RPC.
+
+    ``output_dir`` is accepted for signature parity with the sibling p0
+    ``run_*`` entrypoints — the caller persists ``deployment-set.json`` into it.
+    It is deliberately NOT used to dump raw on-chain probe output: that transcript
+    embeds the ``--rpc-url`` values (which may carry API keys), and this phase's
+    contract is that RPC secrets stay in transient ``cast`` argv and are never
+    written to disk.
+    """
     _log("starting deployment enumeration")
     dset = DeploymentSet()
 
     # Seed chains from scope + intake (client-stated deployment targets).
+    # scope/intake are untrusted inputs — guard member shapes so a malformed
+    # entry (e.g. scope.chains = ["ethereum"]) degrades rather than crashing.
     chain_names: list[str] = []
     for ch in scope.get("chains", []) or []:
+        if not isinstance(ch, dict):
+            continue
         name = ch.get("name", "")
         if name and name not in chain_names:
             chain_names.append(name)
-    if intake:
-        for name in (intake.get("questionnaire", {}) or {}).get(
-                "deploymentTargets", []) or []:
-            if name and name not in chain_names:
-                chain_names.append(name)
+    if isinstance(intake, dict):
+        questionnaire = intake.get("questionnaire")
+        if isinstance(questionnaire, dict):
+            targets = questionnaire.get("deploymentTargets")
+            for name in targets if isinstance(targets, list) else []:
+                if name and name not in chain_names:
+                    chain_names.append(name)
 
-    # Addresses declared directly in scope.chains[].addresses.
+    # Addresses declared directly in scope.chains[].addresses. Dedup against the
+    # artifact-derived instances so an address present in both a broadcast/
+    # deployments artifact and scope yields a single ContractInstance row.
+    # Dedup is keyed on (chain, address), NOT address alone: the same
+    # (CREATE2/deterministic) address legitimately lives on multiple chains, so
+    # collapsing by address would silently drop a genuine cross-chain instance.
     instances = enumerate_deployment_artifacts(repo)
+    seen_pairs: set[tuple[str, str]] = {
+        ((inst.chain or "").lower(), inst.address)
+        for inst in instances if inst.address
+    }
     for ch in scope.get("chains", []) or []:
-        for label, addr in (ch.get("addresses", {}) or {}).items():
-            if isinstance(addr, str) and _valid_addr(addr.lower()):
-                instances.append(ContractInstance(
-                    address=addr.lower(), kind="unknown", source="intake",
-                    label=label, chain=ch.get("name", "")))
+        if not isinstance(ch, dict):
+            continue
+        addresses = ch.get("addresses", {}) or {}
+        if not isinstance(addresses, dict):
+            continue
+        chain_name = ch.get("name", "")
+        for label, addr in addresses.items():
+            if not (isinstance(addr, str) and _valid_addr(addr.lower())):
+                continue
+            low = addr.lower()
+            key = ((chain_name or "").lower(), low)
+            if key in seen_pairs:
+                continue
+            seen_pairs.add(key)
+            instances.append(ContractInstance(
+                address=low, kind="unknown", source="intake",
+                label=label, chain=chain_name))
 
     proxy_types, factories = detect_source_shapes(repo, scope)
     dset.factories = factories
@@ -442,7 +542,17 @@ def run_deployment_set(
         dset.notes = f"source proxy shapes: {', '.join(proxy_types)}"
 
     if rpc:
-        declared_chains = {c.lower() for c in chain_names}
+        # Canonicalize the declared set through the registry so a chain declared
+        # by an alias ("mainnet") still matches the canonical candidate key
+        # ("ethereum") in chain_rpcs — otherwise an explicitly-declared chain is
+        # falsely surfaced as an *undeclared* cross-chain discovery.
+        declared_chains: set[str] = set()
+        for c in chain_names:
+            declared_chains.add(str(c).lower())
+            profile = (chain_registry.resolve(c)
+                       if isinstance(c, (str, int)) else None)
+            if profile:
+                declared_chains.add(profile.name)
         chain_rpcs = _build_chain_rpcs(scope, rpc)
         probe = probe_onchain(
             instances, repo, rpc,
@@ -464,14 +574,21 @@ def run_deployment_set(
                     + (f" ({inst.label})" if inst.label else "")
                     + " — classify (proxy/factory/singleton) via RPC")
 
-    # Group instances by chain for the output.
+    # Group instances by chain for the output. Resolve each chain's numeric id
+    # from the registry so DeploymentChain.chainId is populated (was always 0).
+    def _new_chain(name: str) -> DeploymentChain:
+        profile = (chain_registry.resolve(name)
+                   if isinstance(name, (str, int)) else None)
+        return DeploymentChain(
+            name=name, chainId=profile.chain_id if profile else 0)
+
     by_chain: dict[str, DeploymentChain] = {}
     for name in chain_names:
-        by_chain[name] = DeploymentChain(name=name)
+        by_chain[name] = _new_chain(name)
     for inst in instances:
         key = inst.chain or "unknown"
         if key not in by_chain:
-            by_chain[key] = DeploymentChain(name=key)
+            by_chain[key] = _new_chain(key)
         by_chain[key].instances.append(inst)
     dset.chains = list(by_chain.values())
 

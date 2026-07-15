@@ -272,11 +272,24 @@ class VendoredDep:
 class Provenance(_Artefact):
     commit: str = ""
     commitVerified: bool = False
+    # Three-state provenance of the commit check, distinct from the boolean
+    # commitVerified (True only on a genuine match against a client-pinned
+    # commit): "verified" | "unverified" | "not-checked". Defaults to
+    # "not-checked" — nothing was checked until proven otherwise, mirroring the
+    # safe-default the build/bytecode fields already follow. (#1750)
+    commitVerificationStatus: str = "not-checked"
     submodules: list[SubmoduleEntry] = field(default_factory=list)
     vendoredDeps: list[VendoredDep] = field(default_factory=list)
     generatedFiles: list[str] = field(default_factory=list)
     buildReproducible: bool = False
     deployedBytecodeMatch: bool = False
+    # Degradation provenance for the git-based checks (commit / submodules /
+    # vendored deps): "empty ≠ clean". ``degraded`` is True and
+    # ``completeness`` < 1.0 whenever git was unavailable or a git command could
+    # not complete, so an empty result is read as UNKNOWN, not verified-clean.
+    # Mirrors the sibling RunProvenance degraded/completeness fields. (#1750)
+    degraded: bool = False
+    completeness: float = 1.0
     notes: str = ""
 
 

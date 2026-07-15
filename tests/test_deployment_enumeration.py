@@ -9,6 +9,8 @@ All ``cast`` access is mocked via ``which`` / ``run`` — NO real network.
 
 from __future__ import annotations
 
+import json
+
 import audit_core.phases.p0_scoping.deployment_enumeration as mod
 from audit_core.models import ContractInstance, FactoryEntry
 
@@ -217,3 +219,229 @@ def test_run_deployment_set_wires_probe_and_declared_not_discovered(
     # did NOT name (registry-sourced), so no false-positive discovery here.
     assert all(c.chain not in ("ethereum", "base")
                for c in dset.discoveredChains)
+
+
+# ── 5. broadcast run-latest.json shape validation (Medium) ──────────────────
+
+
+def _write_broadcast(tmp_path, script: str, chain_id: str, payload) -> None:
+    """Drop a broadcast/<script>/<chainId>/run-latest.json with any payload."""
+    d = tmp_path / "broadcast" / script / chain_id
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "run-latest.json").write_text(json.dumps(payload))
+
+
+def test_broadcast_malformed_shapes_do_not_crash(tmp_path):
+    """A malformed run-latest.json (bare list, non-list transactions, non-dict
+    tx element, non-string address) is skipped without an AttributeError; the
+    one well-formed artifact still yields its instance."""
+    _write_broadcast(tmp_path, "A.s.sol", "1", [])                     # bare list
+    _write_broadcast(tmp_path, "B.s.sol", "1", {"transactions": [123]})  # bad tx
+    _write_broadcast(tmp_path, "C.s.sol", "1", {"transactions": "nope"})  # not list
+    _write_broadcast(tmp_path, "D.s.sol", "1",
+                     {"transactions": [{"contractAddress": 42}]})       # non-str addr
+    _write_broadcast(tmp_path, "E.s.sol", "1", {
+        "chain": 1,
+        "transactions": [
+            {"contractAddress": _A_SEED, "contractName": "Vault"},
+            {"contractAddress": _A_IMPL, "contractName": {"bad": "shape"}},
+        ],
+    })
+
+    instances = mod.enumerate_deployment_artifacts(tmp_path)   # must not raise
+    by_addr = {i.address: i for i in instances}
+    assert _A_SEED in by_addr
+    assert by_addr[_A_SEED].label == "Vault"
+    assert by_addr[_A_SEED].chain == "ethereum"
+    # non-string contractName degrades to empty label, not a crash
+    assert _A_IMPL in by_addr
+    assert by_addr[_A_IMPL].label == ""
+
+
+def test_deployments_non_string_address_does_not_crash(tmp_path):
+    """A deployments/*.json with a non-string ``address`` is skipped (no
+    ``.lower()`` crash); a well-formed sibling is still ingested (Low)."""
+    dep = tmp_path / "deployments" / "mainnet"
+    dep.mkdir(parents=True, exist_ok=True)
+    (dep / "Bad.json").write_text(json.dumps({"address": 12345}))
+    (dep / "Good.json").write_text(json.dumps({"address": _A_SEED}))
+
+    instances = mod.enumerate_deployment_artifacts(tmp_path)   # must not raise
+    addrs = {i.address for i in instances}
+    assert _A_SEED in addrs
+    assert len(instances) == 1
+
+
+# ── 6. diamond facet enumeration (Medium) ───────────────────────────────────
+
+
+def test_diamond_facets_enumerated_from_plain_addresses(tmp_path, monkeypatch):
+    """facetAddresses()(address[]) decodes to PLAIN addresses, not left-padded
+    log words — they must be extracted (was zero facets via the log parser)."""
+    insts = [ContractInstance(address=_A_SEED, chain="ethereum")]
+    facets_out = f"[{_A_CHILD1}, {_A_CHILD2}]"
+
+    def _fake_run(cmd, cwd, timeout=600, env=None):
+        if cmd[1] == "call" and "facetAddresses()(address[])" in cmd:
+            return _Proc(stdout=facets_out)
+        return _Proc(stdout="", returncode=1)   # not proxy/beacon
+
+    monkeypatch.setattr(mod, "which", lambda name: True)
+    monkeypatch.setattr(mod, "run", _fake_run)
+
+    result = mod.probe_onchain(insts, tmp_path, rpc="https://eth.example")
+
+    assert insts[0].kind == "diamond"
+    facets = [c for c in result.children if c.source == "onchain-diamond"]
+    assert {c.address for c in facets} == {_A_CHILD1, _A_CHILD2}
+    assert all(c.kind == "implementation" for c in facets)
+
+
+def test_addresses_from_call_vs_logs_parsers():
+    """The plain-address parser reads a decoded array; the log-word parser
+    (32-byte left-padded words) finds nothing in that same plain text."""
+    plain = f"[{_A_CHILD1}, {_A_CHILD2}]"
+    assert mod._addresses_from_call(plain) == [_A_CHILD1, _A_CHILD2]
+    assert mod._addresses_from_logs(plain) == []
+    # and vice-versa: a padded log word is a word, not a plain-array entry
+    word = _word(_A_CHILD1)
+    assert mod._addresses_from_logs(word) == [_A_CHILD1]
+
+
+# ── 7. cross-chain probe is live through the orchestrator (Medium) ──────────
+
+
+def test_build_chain_rpcs_sources_undeclared_registry_chains():
+    """_build_chain_rpcs draws candidate RPCs from the registry (via the public
+    fallback) so undeclared chains are actually probeable — previously empty."""
+    rpcs = mod._build_chain_rpcs({"chains": []}, "https://eth.example")
+    assert rpcs.get("arbitrum") == mod._PUBLIC_RPC["arbitrum"]
+    assert rpcs.get("base") == mod._PUBLIC_RPC["base"]
+    # a client-supplied rpcUrl overrides the registry fallback
+    rpcs2 = mod._build_chain_rpcs(
+        {"chains": [{"name": "base", "rpcUrl": "https://custom.base"}]}, "d")
+    assert rpcs2["base"] == "https://custom.base"
+    # a non-dict scope.chains entry is skipped, not crashed on
+    rpcs3 = mod._build_chain_rpcs(
+        {"chains": ["ethereum", {"name": "base", "rpcUrl": "u"}]}, "d")
+    assert rpcs3["base"] == "u"
+
+
+def test_run_deployment_set_discovers_undeclared_chain_end_to_end(
+        tmp_path, monkeypatch):
+    """Through run_deployment_set (not a hand-built probe_onchain call), a seed
+    address that has live bytecode on an UNDECLARED registry chain is recorded
+    in discoveredChains — the headline 0.6 defense actually fires."""
+    def _fake_run(cmd, cwd, timeout=600, env=None):
+        if cmd[1] == "code":
+            rpc = cmd[cmd.index("--rpc-url") + 1]
+            if rpc == mod._PUBLIC_RPC["arbitrum"]:
+                return _Proc(stdout="0x6001")      # live on undeclared arbitrum
+            return _Proc(stdout="0x")              # empty elsewhere
+        return _Proc(stdout="", returncode=1)      # not proxy/beacon/diamond
+
+    monkeypatch.setattr(mod, "which", lambda name: True)
+    monkeypatch.setattr(mod, "run", _fake_run)
+
+    scope = {"chains": [{"name": "ethereum", "addresses": {"vault": _A_SEED}}]}
+    dset = mod.run_deployment_set(tmp_path, scope, rpc="https://eth.example")
+
+    discovered = {d.chain: d for d in dset.discoveredChains}
+    assert "arbitrum" in discovered
+    assert discovered["arbitrum"].chainId == 42161
+    assert discovered["arbitrum"].address == _A_SEED
+    assert discovered["arbitrum"].source == "onchain-crosschain"
+    assert "ethereum" not in discovered          # declared → never discovered
+
+
+# ── 8. orchestrator robustness + dedup + chainId (Low) ──────────────────────
+
+
+def test_run_deployment_set_tolerates_malformed_scope_and_intake(tmp_path):
+    """Non-dict scope.chains entries, a non-dict questionnaire, and non-list
+    deploymentTargets all degrade rather than crashing; a well-formed chain
+    entry is still ingested (Low)."""
+    scope = {"chains": [
+        "ethereum",                                       # non-dict → skipped
+        {"name": "base", "addresses": {"v": _A_SEED}},    # well-formed
+        {"name": "arbitrum", "addresses": ["not-a-dict"]},  # addresses not dict
+    ]}
+    intake = {"questionnaire": {"deploymentTargets": "eth"}}  # targets not list
+
+    dset = mod.run_deployment_set(tmp_path, scope, intake)    # must not raise
+    all_addrs = {i.address for c in dset.chains for i in c.instances}
+    assert _A_SEED in all_addrs
+
+    # a non-dict intake as a whole is tolerated too
+    dset2 = mod.run_deployment_set(tmp_path, {"chains": []}, ["bad-intake"])
+    assert dset2.onchainProbed is False
+
+
+def test_scope_address_deduped_against_artifact(tmp_path):
+    """An address present in both a broadcast artifact and scope.chains yields a
+    single ContractInstance row, not a duplicate (Low)."""
+    _write_broadcast(tmp_path, "Deploy.s.sol", "1", {
+        "chain": 1,
+        "transactions": [{"contractAddress": _A_SEED, "contractName": "Vault"}],
+    })
+    scope = {"chains": [{"name": "ethereum", "addresses": {"dup": _A_SEED}}]}
+
+    dset = mod.run_deployment_set(tmp_path, scope)          # offline
+    rows = [i for c in dset.chains for i in c.instances
+            if i.address == _A_SEED]
+    assert len(rows) == 1
+
+
+def test_deployment_chain_chainid_populated(tmp_path):
+    """DeploymentChain.chainId is resolved from the registry (was always 0)."""
+    scope = {"chains": [
+        {"name": "ethereum", "addresses": {"v": _A_SEED}},
+        {"name": "arbitrum", "addresses": {"w": _A_IMPL}},
+    ]}
+    dset = mod.run_deployment_set(tmp_path, scope)          # offline
+    ids = {c.name: c.chainId for c in dset.chains}
+    assert ids["ethereum"] == 1
+    assert ids["arbitrum"] == 42161
+
+
+# ── 7. dedup / discovery regressions from the 0.6 fixes (#1746 re-review) ────
+
+
+def test_scope_same_address_dedup_is_per_chain(tmp_path):
+    """Scope-address dedup is keyed on (chain, address): the SAME address on two
+    different chains is a legitimate CREATE2/deterministic cross-chain
+    deployment and must be kept once per chain, while a repeat on the SAME chain
+    still collapses to a single instance. Address-only dedup (the pre-fix
+    behavior) silently dropped the second chain's instance."""
+    scope = {"chains": [
+        {"name": "ethereum", "addresses": {"vault": _A_SEED, "alias": _A_SEED}},
+        {"name": "base", "addresses": {"vault": _A_SEED}},
+    ]}
+    dset = mod.run_deployment_set(tmp_path, scope)          # offline
+    by_name = {c.name: c for c in dset.chains}
+    eth_hits = [i for i in by_name["ethereum"].instances
+                if i.address == _A_SEED]
+    base_hits = [i for i in by_name["base"].instances
+                 if i.address == _A_SEED]
+    assert len(eth_hits) == 1      # same-chain repeat collapsed
+    assert len(base_hits) == 1     # cross-chain instance preserved (regression)
+
+
+def test_declared_alias_chain_not_reported_as_discovered(tmp_path, monkeypatch):
+    """A chain declared by a registry ALIAS ("mainnet" for ethereum) must not be
+    surfaced as an *undeclared* cross-chain discovery. declared_chains is
+    canonicalized through the registry so it matches the canonical candidate key
+    ("ethereum") in chain_rpcs; without it the ethereum public-RPC candidate
+    fires and wrongly reports the client's own declared chain as discovered."""
+    def _fake_run(cmd, cwd, timeout=600, env=None):
+        if cmd[1] == "code":
+            return _Proc(stdout="0x6001")      # live code wherever probed
+        return _Proc(stdout="", returncode=1)
+
+    monkeypatch.setattr(mod, "which", lambda name: True)
+    monkeypatch.setattr(mod, "run", _fake_run)
+
+    scope = {"chains": [{"name": "mainnet", "addresses": {"vault": _A_SEED}}]}
+    dset = mod.run_deployment_set(tmp_path, scope, rpc="https://eth.example")
+    assert dset.onchainProbed is True
+    assert all(c.chain != "ethereum" for c in dset.discoveredChains)

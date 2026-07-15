@@ -61,18 +61,49 @@ def _slug(text: str) -> str:
     return _SLUG_RE.sub("-", base.lower()).strip("-")
 
 
+def _coerce_chain_id(value: object) -> int:
+    """Best-effort integer chainId.
+
+    Accepts ints and decimal/hex strings (``"1"``, ``"0x1"``); anything
+    non-numeric — a named chain (``"mainnet"``), a list/dict, ``None`` — degrades
+    to ``0`` instead of raising, mirroring how ``_load_json`` tolerates corrupt
+    input. A well-formed but stringly-typed ``scope.json`` must not crash harder
+    than a malformed one.
+    """
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, (int, float)):
+        try:
+            return int(value)
+        except (ValueError, OverflowError):  # NaN / inf
+            return 0
+    if isinstance(value, str):
+        s = value.strip()
+        if not s:
+            return 0
+        base = 16 if s.lower().lstrip("+-").startswith("0x") else 10
+        try:
+            return int(s, base)
+        except ValueError:
+            return 0
+    return 0
+
+
 def _chain_entries(scope: dict) -> list[ChainEntry]:
     out: list[ChainEntry] = []
     for c in scope.get("chains", []) or []:
         if not isinstance(c, dict):
             continue
         name = str(c.get("name", "") or "")
-        if not name and not c.get("chainId"):
+        chain_id = _coerce_chain_id(c.get("chainId", 0))
+        if not name and not chain_id:
             continue
+        raw_addresses = c.get("addresses", {})
+        addresses = dict(raw_addresses) if isinstance(raw_addresses, dict) else {}
         out.append(ChainEntry(
             name=name,
-            chainId=int(c.get("chainId", 0) or 0),
-            addresses=dict(c.get("addresses", {}) or {}),
+            chainId=chain_id,
+            addresses=addresses,
         ))
     return out
 
@@ -94,9 +125,13 @@ def _dependencies(scope: dict) -> list[ScopeDependency]:
 
 
 def _to_target(scope: dict, index: int) -> EngagementTarget:
-    target = scope.get("target", {}) or {}
+    target = scope.get("target")
+    if not isinstance(target, dict):
+        target = {}
     repository = str(target.get("repository", "") or "")
-    engagement = scope.get("engagement", {}) or {}
+    engagement = scope.get("engagement")
+    if not isinstance(engagement, dict):
+        engagement = {}
     name = str(scope.get("name") or engagement.get("client") or repository or f"target-{index + 1}")
     tid = _slug(str(scope.get("id") or repository or name)) or f"target-{index + 1}"
     return EngagementTarget(
@@ -113,38 +148,101 @@ def _to_target(scope: dict, index: int) -> EngagementTarget:
 
 
 def _dedupe_ids(targets: list[EngagementTarget]) -> None:
-    """Ensure target ids are unique in-place (suffix collisions with -2, -3…)."""
-    seen: dict[str, int] = {}
+    """Ensure target ids are unique in-place (suffix collisions with -2, -3…).
+
+    The suffixed candidate is re-checked against every id already taken, so a
+    generated ``-2`` that collides with a pre-existing base (ids
+    ``["core", "core", "core-2"]``) is bumped again rather than silently
+    duplicated — preserving the "unique within the engagement" invariant that
+    the cross-target roll-up keys on.
+    """
+    seen: set[str] = set()
     for t in targets:
         base = t.id
-        n = seen.get(base, 0)
-        if n:
-            t.id = f"{base}-{n + 1}"
-        seen[base] = n + 1
+        candidate = base
+        n = 1
+        while candidate in seen:
+            n += 1
+            candidate = f"{base}-{n}"
+        t.id = candidate
+        seen.add(candidate)
 
 
-def _cross_target(targets: list[EngagementTarget], scopes: list[dict]) -> CrossTargetAnalysis:
-    # chain name -> {target_id: frozenset(addresses)}
-    chain_targets: dict[str, dict[str, frozenset[str]]] = {}
-    chain_ids: dict[str, int] = {}
+def _chain_name_to_id(targets: list[EngagementTarget]) -> dict[str, int]:
+    """Map each chain *name* to the first non-zero chainId declared for it, so a
+    chain named-but-unpinned in one target can borrow the id another target gave
+    the same name."""
+    name_to_id: dict[str, int] = {}
     for t in targets:
         for c in t.chains:
-            key = c.name or str(c.chainId)
-            if not key:
+            if c.name and c.chainId and c.name not in name_to_id:
+                name_to_id[c.name] = c.chainId
+    return name_to_id
+
+
+def _chain_key(name: str, chain_id: int, name_to_id: dict[str, int]) -> tuple[str, object] | None:
+    """Canonical identity for a chain occurrence.
+
+    chainId is authoritative, so it is the primary key (a chain named by one
+    target and left unnamed by another — same physical chainId — still merges);
+    a name with no chainId anywhere falls back to a name key.
+    """
+    cid = chain_id or name_to_id.get(name, 0)
+    if cid:
+        return ("id", cid)
+    if name:
+        return ("name", name)
+    return None
+
+
+def _chain_groups(targets: list[EngagementTarget]) -> list[dict]:
+    """Merge chain occurrences across targets by physical identity (chainId
+    first, name fallback). Returns groups in first-appearance order, each with a
+    stable display name, canonical chainId, and per-target address sets."""
+    name_to_id = _chain_name_to_id(targets)
+    order: list[tuple] = []
+    per_target: dict[tuple, dict[str, frozenset[str]]] = {}
+    names: dict[tuple, set[str]] = {}
+    ids: dict[tuple, int] = {}
+    for t in targets:
+        for c in t.chains:
+            key = _chain_key(c.name, c.chainId, name_to_id)
+            if key is None:
                 continue
+            if key not in per_target:
+                per_target[key] = {}
+                order.append(key)
             addrs = frozenset(
                 str(a).lower() for a in _flatten_addresses(c.addresses)
             )
-            chain_targets.setdefault(key, {})[t.id] = addrs
-            if c.chainId and key not in chain_ids:
-                chain_ids[key] = c.chainId
+            prev = per_target[key].get(t.id)
+            per_target[key][t.id] = (prev | addrs) if prev is not None else addrs
+            if c.name:
+                names.setdefault(key, set()).add(c.name)
+            cid = c.chainId or name_to_id.get(c.name, 0)
+            if cid and key not in ids:
+                ids[key] = cid
 
+    groups: list[dict] = []
+    for key in order:
+        group_names = names.get(key)
+        display = sorted(group_names)[0] if group_names else str(key[1])
+        groups.append({
+            "display": display,
+            "chainId": ids.get(key, 0),
+            "perTarget": per_target[key],
+        })
+    return groups
+
+
+def _cross_target(targets: list[EngagementTarget], scopes: list[dict]) -> CrossTargetAnalysis:
     shared_chains: list[str] = []
     divergent: list[DivergentDeployment] = []
-    for chain, per_target in sorted(chain_targets.items()):
+    for group in sorted(_chain_groups(targets), key=lambda g: (g["display"], g["chainId"])):
+        per_target = group["perTarget"]
         if len(per_target) < 2:
             continue
-        shared_chains.append(chain)
+        shared_chains.append(group["display"])
         addr_sets = [a for a in per_target.values() if a]
         divergent_addresses = len({tuple(sorted(a)) for a in addr_sets}) > 1
         note = (
@@ -154,8 +252,8 @@ def _cross_target(targets: list[EngagementTarget], scopes: list[dict]) -> CrossT
             "Same chain reached by multiple targets."
         )
         divergent.append(DivergentDeployment(
-            chain=chain,
-            chainId=chain_ids.get(chain, 0),
+            chain=group["display"],
+            chainId=group["chainId"],
             targets=sorted(per_target),
             divergentAddresses=divergent_addresses,
             note=note,
@@ -225,13 +323,11 @@ def _bridge_assumptions(scopes: list[dict]) -> list[str]:
 
 
 def _rollup(targets: list[EngagementTarget]) -> TargetsRollup:
-    chains: list[str] = []
+    # Merge chains by physical identity (chainId first) so a chain named by one
+    # target and left unnamed by another is not double-counted.
+    chains = [g["display"] for g in _chain_groups(targets)]
     frameworks: list[str] = []
     for t in targets:
-        for c in t.chains:
-            key = c.name or str(c.chainId)
-            if key and key not in chains:
-                chains.append(key)
         if t.framework and t.framework not in frameworks:
             frameworks.append(t.framework)
     return TargetsRollup(
@@ -244,7 +340,8 @@ def _rollup(targets: list[EngagementTarget]) -> TargetsRollup:
 
 def _engagement(scopes: list[dict], override: dict | None) -> EngagementMeta:
     src = override if override is not None else (scopes[0].get("engagement", {}) if scopes else {})
-    src = src or {}
+    if not isinstance(src, dict):
+        src = {}
     return EngagementMeta(
         client=str(src.get("client", "") or ""),
         type=str(src.get("type", "") or ""),

@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from audit_core.models import SelectionCriteria, TargetProfile
+from audit_core.phases.p0_scoping import target_profile as tp_mod
 from audit_core.phases.p0_scoping.target_profile import (
     detect_protocol_type,
     detect_selection_criteria,
@@ -266,6 +267,152 @@ def test_run_target_profile_to_dict(tmp_path: Path) -> None:
     assert d["priorityObjectives"] == ["4", "6", "7", "8"]
     assert "selection" in d
     assert isinstance(d["selection"], dict)
+
+
+# ── #1749: inScope-respecting detection + untrusted-input robustness ────────
+
+
+def test_criteria_respects_in_scope_no_false_zk(tmp_path: Path) -> None:
+    """Medium: an out-of-scope math lib must not force zkOrMathHeavy=True.
+
+    Pre-fix ``detect_selection_criteria`` rglob'd *all* sources and ignored
+    inScope, so ``src/lib/FullMath.sol`` flipped the flag and doubled effort.
+    """
+    _write(tmp_path / "src" / "SimpleToken.sol",
+           "function transfer(address to, uint256 amount) external {}")
+    _write(tmp_path / "src" / "lib" / "FullMath.sol",
+           "library FullMath { function mulDiv(uint256 x) internal {} }")
+    scope = {"target": {"framework": "foundry"},
+             "inScope": ["src/SimpleToken.sol"]}
+    crit = detect_selection_criteria(tmp_path, scope)
+    assert crit.zkOrMathHeavy is False
+
+
+def test_criteria_in_scope_math_true(tmp_path: Path) -> None:
+    """Positive: when the math lib *is* in scope the flag still fires."""
+    _write(tmp_path / "src" / "FullMath.sol",
+           "library FullMath { function mulDiv(uint256 x) internal {} }")
+    scope = {"target": {"framework": "foundry"},
+             "inScope": ["src/FullMath.sol"]}
+    crit = detect_selection_criteria(tmp_path, scope)
+    assert crit.zkOrMathHeavy is True
+
+
+def test_detect_protocol_type_target_null(tmp_path: Path) -> None:
+    """Medium: ``{"target": null}`` must not AttributeError."""
+    _write(tmp_path / "src" / "Vault.sol", """
+        function convertToShares(uint256 x) external view returns (uint256) {}
+        function totalAssets() external view returns (uint256) {}
+    """)
+    scope = {"target": None, "inScope": ["src/Vault.sol"]}
+    assert detect_protocol_type(tmp_path, scope) == "vault"
+
+
+def test_detect_selection_target_null(tmp_path: Path) -> None:
+    """Medium: null ``target`` must not crash selection detection either."""
+    crit = detect_selection_criteria(tmp_path, {"target": None})
+    assert isinstance(crit, SelectionCriteria)
+
+
+def test_detect_scope_none_no_crash(tmp_path: Path) -> None:
+    """A non-dict scope degrades to empty results rather than crashing."""
+    assert detect_protocol_type(tmp_path, None) == ""  # type: ignore[arg-type]
+    crit = detect_selection_criteria(tmp_path, None)  # type: ignore[arg-type]
+    assert crit.zkOrMathHeavy is False
+    assert crit.previousAuditsAvailable is False
+
+
+def test_criteria_previous_audits_null(tmp_path: Path) -> None:
+    """Medium: ``{"previousAudits": null}`` must not TypeError on len(None)."""
+    crit = detect_selection_criteria(tmp_path, {"previousAudits": None})
+    assert crit.previousAuditsAvailable is False
+
+
+def test_criteria_previous_audits_non_list_scalar(tmp_path: Path) -> None:
+    """A scalar ``previousAudits`` is not mistaken for a non-empty list."""
+    crit = detect_selection_criteria(tmp_path, {"previousAudits": "yes"})
+    assert crit.previousAuditsAvailable is False
+
+
+def test_detect_in_scope_absolute_path_skipped(tmp_path: Path) -> None:
+    """Low: an absolute inScope path (repo / '/x' == '/x') is not read."""
+    repo = tmp_path / "repo"
+    _write(repo / "src" / "Simple.sol", "function transfer() external {}")
+    outside = tmp_path / "outside.sol"
+    _write(outside, """
+        function convertToShares(uint256 x) external view returns (uint256) {}
+        function totalAssets() external view returns (uint256) {}
+    """)
+    scope = {"target": {"framework": "foundry"}, "inScope": [str(outside)]}
+    assert detect_protocol_type(repo, scope) == ""
+
+
+def test_detect_in_scope_traversal_skipped(tmp_path: Path) -> None:
+    """Low: a ``..`` traversal out of the repo is skipped, not read."""
+    repo = tmp_path / "repo"
+    _write(repo / "src" / "Simple.sol", "function transfer() external {}")
+    _write(tmp_path / "secret" / "Vault.sol", """
+        function convertToShares(uint256 x) external view returns (uint256) {}
+        function totalAssets() external view returns (uint256) {}
+    """)
+    scope = {"target": {"framework": "foundry"},
+             "inScope": ["../secret/Vault.sol"]}
+    assert detect_protocol_type(repo, scope) == ""
+
+
+def test_detect_in_scope_non_string_item(tmp_path: Path) -> None:
+    """Low: a non-string inScope item is dropped, not ``repo / 123`` crashed."""
+    _write(tmp_path / "src" / "Vault.sol", """
+        function convertToShares(uint256 x) external view returns (uint256) {}
+        function totalAssets() external view returns (uint256) {}
+    """)
+    scope = {"target": {"framework": "foundry"},
+             "inScope": [123, "src/Vault.sol"]}
+    assert detect_protocol_type(tmp_path, scope) == "vault"
+
+
+def test_detect_in_scope_directory_entry(tmp_path: Path) -> None:
+    """Low: a directory inScope entry is expanded, not dropped by is_file()."""
+    _write(tmp_path / "src" / "Vault.sol", """
+        function convertToShares(uint256 x) external view returns (uint256) {}
+        function totalAssets() external view returns (uint256) {}
+    """)
+    scope = {"target": {"framework": "foundry"}, "inScope": ["src"]}
+    assert detect_protocol_type(tmp_path, scope) == "vault"
+
+
+def test_detect_rust_framework_fallback(tmp_path: Path) -> None:
+    """Low: a non-soroban Rust framework globs ``*.rs`` in the fallback."""
+    _write(tmp_path / "src" / "lib.rs", "pub fn verify_proof() -> bool { true }")
+    scope: dict = {"target": {"framework": "anchor"}, "inScope": []}
+    assert detect_protocol_type(tmp_path, scope) == "zk"
+
+
+def test_read_capped_bounds(tmp_path: Path, monkeypatch) -> None:
+    """Low: reads are bounded by ``_MAX_READ_BYTES`` (no unbounded read)."""
+    monkeypatch.setattr(tp_mod, "_MAX_READ_BYTES", 10)
+    f = tmp_path / "big.sol"
+    _write(f, "x" * 5000)
+    text = tp_mod._read_capped(f)
+    assert text is not None
+    assert len(text) == 10
+
+
+def test_read_capped_missing_file(tmp_path: Path) -> None:
+    """A missing / unreadable file degrades to ``None``."""
+    assert tp_mod._read_capped(tmp_path / "does_not_exist.sol") is None
+
+
+def test_map_objectives_new_deployment() -> None:
+    """The override-only ``new-deployment`` mapping is preserved."""
+    assert map_priority_objectives("new-deployment") == [8, 10, 12]
+
+
+def test_run_target_profile_leaves_manual_fields_empty(tmp_path: Path) -> None:
+    """competitiveEdge / notes stay empty (filled manually later, not derived)."""
+    profile = run_target_profile(tmp_path, {}, protocol_type="vault")
+    assert profile.competitiveEdge == []
+    assert profile.notes == ""
 
 
 # ── render ─────────────────────────────────────────────────────────────────

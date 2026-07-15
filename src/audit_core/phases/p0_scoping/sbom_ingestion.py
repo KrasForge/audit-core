@@ -97,6 +97,16 @@ _DEPENDENCY_ADVISORIES: dict[str, list[_Advisory]] = {
     "@openzeppelin/contracts-upgradeable": _OZ_ADVISORIES,
 }
 
+# The advisory slice is keyed on npm package names, but the dominant Foundry
+# install path vendors a dependency as a git submodule under ``lib/`` whose pin
+# name is the *git repo* name, not the npm name (``openzeppelin-contracts`` vs
+# ``@openzeppelin/contracts``). Map the known git-dir names back to the npm key
+# so submodule pins aren't a blind spot for the cross-reference.
+_ADVISORY_NAME_ALIASES: dict[str, str] = {
+    "openzeppelin-contracts": "@openzeppelin/contracts",
+    "openzeppelin-contracts-upgradeable": "@openzeppelin/contracts-upgradeable",
+}
+
 
 def _log(msg: str) -> None:
     log(PHASE, msg)
@@ -157,7 +167,56 @@ def parse_remappings(repo: Path) -> list[Remapping]:
 
 # ── npm/js dependencies ─────────────────────────────────────────────────────
 
-_RANGE_RE = re.compile(r"^[\^~]|[\*x]|\s-\s|\|\||>|<")
+# A version spec floats (is not a single concrete pin) when it carries any
+# range grammar: caret/tilde prefixes, a comparator (>, <), a hyphen or ``||``
+# set, or an ``x``/``*`` wildcard *segment*. The wildcard must be a whole
+# version segment (start or after ``.``, up to the next ``.`` or end) so that a
+# literal ``x`` inside a pre-release tag (``1.0.0-x.7``) is not misread.
+_RANGE_RE = re.compile(
+    r"^[\^~]"                     # caret / tilde range
+    r"|(?:^|\.)[xX*](?=\.|$)"     # x / * wildcard occupying a whole segment
+    r"|\s-\s"                     # hyphen range (1.0.0 - 2.0.0)
+    r"|\|\|"                      # or-range (1 || 2)
+    r"|[<>]"                      # comparator range (>=4.0.0)
+)
+
+# npm dist-tags resolve to whatever the registry currently points them at, so
+# they float across publishes exactly like a range. ``latest``/``*`` keep the
+# historical "wildcard" reason; the rest are labelled "dist-tag".
+_NPM_DIST_TAGS: frozenset[str] = frozenset({
+    "next", "beta", "alpha", "canary", "rc", "nightly", "experimental",
+    "stable", "dev", "edge",
+})
+
+
+def _unpinned_reason(spec: str) -> str | None:
+    """Classify *why* a version spec floats, or ``None`` when it's an exact pin.
+
+    Mirrors npm's range grammar so the ``UnpinnedDep.reason`` label is accurate:
+    a caret spec is "caret-range", a comparator such as ``>=4.0.0`` is
+    "comparator-range", etc. — previously every non-tilde, non-wildcard spec was
+    mislabelled "caret-range".
+    """
+    s = spec.strip()
+    if s in ("*", "latest"):
+        return "wildcard"
+    if s.lower() in _NPM_DIST_TAGS:
+        return "dist-tag"
+    if not _RANGE_RE.search(s):
+        return None
+    if s.startswith("^"):
+        return "caret-range"
+    if s.startswith("~"):
+        return "tilde-range"
+    if s.startswith((">", "<")):
+        return "comparator-range"
+    if "||" in s:
+        return "or-range"
+    if re.search(r"\s-\s", s):
+        return "hyphen-range"
+    if re.search(r"(?:^|\.)[xX*](?=\.|$)", s):
+        return "x-range"
+    return "range"
 
 
 def parse_package_json(repo: Path) -> tuple[list[DependencyPin], list[UnpinnedDep]]:
@@ -169,17 +228,23 @@ def parse_package_json(repo: Path) -> tuple[list[DependencyPin], list[UnpinnedDe
         data = json.loads(pkg.read_text(errors="replace"))
     except (json.JSONDecodeError, OSError):
         return [], []
+    if not isinstance(data, dict):
+        # A non-object top level (null, list, scalar) is not a valid manifest;
+        # degrade to "no direct deps" rather than crashing run_sbom.
+        return [], []
 
     direct: list[DependencyPin] = []
     unpinned: list[UnpinnedDep] = []
     for section in ("dependencies", "devDependencies"):
-        for name, spec in (data.get(section) or {}).items():
+        deps = data.get(section)
+        if not isinstance(deps, dict):
+            continue  # a non-object dependency section is malformed — skip it
+        for name, spec in deps.items():
             spec = str(spec)
             direct.append(DependencyPin(
                 name=name, version=spec, source="npm"))
-            if _RANGE_RE.search(spec) or spec in ("latest", "*"):
-                reason = "wildcard" if spec in ("*", "latest") else (
-                    "tilde-range" if spec.startswith("~") else "caret-range")
+            reason = _unpinned_reason(spec)
+            if reason is not None:
                 unpinned.append(UnpinnedDep(
                     name=name, declared=spec, reason=reason, source="npm"))
     return direct, unpinned
@@ -194,24 +259,38 @@ def _resolve_lock_versions(repo: Path, direct: list[DependencyPin]) -> None:
         data = json.loads(lock.read_text(errors="replace"))
     except (json.JSONDecodeError, OSError):
         return
-    packages = data.get("packages", {}) or {}
-    deps_map = data.get("dependencies", {}) or {}
+    if not isinstance(data, dict):
+        return  # a non-object lockfile is malformed — leave declared pins as-is
+    packages = data.get("packages")
+    if not isinstance(packages, dict):
+        packages = {}
+    deps_map = data.get("dependencies")
+    if not isinstance(deps_map, dict):
+        deps_map = {}
     for pin in direct:
         node = packages.get(f"node_modules/{pin.name}")
-        if node and node.get("version"):
+        dep = deps_map.get(pin.name)
+        if isinstance(node, dict) and node.get("version"):
             pin.version = node["version"]
             pin.integrity = node.get("integrity", "")
             pin.source = "npm-locked"
-        elif pin.name in deps_map and deps_map[pin.name].get("version"):
-            pin.version = deps_map[pin.name]["version"]
-            pin.integrity = deps_map[pin.name].get("integrity", "")
+        elif isinstance(dep, dict) and dep.get("version"):
+            pin.version = dep["version"]
+            pin.integrity = dep.get("integrity", "")
             pin.source = "npm-locked"
 
 
 # ── foundry submodules ──────────────────────────────────────────────────────
 
-def parse_submodules(repo: Path) -> tuple[list[DependencyPin], list[UnpinnedDep]]:
-    """Foundry lib/ pins from .gitmodules + git submodule status."""
+def parse_submodules(
+    repo: Path, *, output_dir: Path | None = None,
+) -> tuple[list[DependencyPin], list[UnpinnedDep]]:
+    """Foundry lib/ pins from .gitmodules + git submodule status.
+
+    When ``output_dir`` is given, the raw ``git submodule status`` output is
+    persisted under ``<output_dir>/raw/`` for provenance (it is otherwise only
+    consumed to extract the pinned SHAs and then discarded).
+    """
     gm = repo / ".gitmodules"
     if not gm.is_file():
         return [], []
@@ -231,10 +310,11 @@ def parse_submodules(repo: Path) -> tuple[list[DependencyPin], list[UnpinnedDep]
 
     # git submodule status gives the pinned commit SHA per path.
     shas: dict[str, str] = {}
-    from audit_core.runner import run, which
+    from audit_core.runner import run, save_raw, which
 
     if which("git"):
         r = run(["git", "submodule", "status"], cwd=repo)
+        save_raw(output_dir, "submodule-status", r.stdout)
         if r.returncode == 0:
             for line in r.stdout.splitlines():
                 parts = line.strip().lstrip("-+U").split()
@@ -346,6 +426,10 @@ def _classify_targets(scope: dict | None) -> tuple[list[str], bool]:
         key = name or entry.get("chainId") or None
         if not key:
             continue
+        # chains.resolve accepts only str | int; a malformed chainId (float,
+        # list, bool) would raise inside it — skip such entries gracefully.
+        if not isinstance(key, (str, int)) or isinstance(key, bool):
+            continue
         profile = chains.resolve(key)
         if profile is None:
             all_support = False  # unknown chain — cannot confirm PUSH0 support
@@ -368,33 +452,97 @@ def _version_in_range(
     return lo is not None and hi is not None and lo <= version < hi
 
 
-def _match_dependency_advisories(
-    deps: list[DependencyPin],
-) -> list[AdvisoryMatch]:
-    """Range-match resolved dependency pins against the offline advisory slice.
+# An exact pin is a single concrete ``major.minor.patch`` (optionally with a
+# pre-release/build suffix) — no range operators. Advisories match only these
+# resolved pins, never a floating range's lower bound.
+_EXACT_PIN_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
 
-    Non-semver pins (e.g. commit-SHA submodules) never match and are skipped,
-    so the cross-reference degrades gracefully when versions aren't resolvable.
+
+def _is_exact_pin(version: str) -> bool:
+    """True when ``version`` is a single concrete semver, not a floating range."""
+    return bool(_EXACT_PIN_RE.match(version.strip()))
+
+
+def _read_vendored_manifest(repo: Path, resolved_path: str) -> tuple[str, str]:
+    """Recover ``(npm-name, version)`` from a vendored dep's own package.json.
+
+    Foundry submodules pin a commit SHA, not a semver, and use the git-repo
+    directory name rather than the npm package name — both of which the offline
+    advisory slice needs. The checked-out ``package.json`` carries the real npm
+    name/version; read them best-effort (missing/malformed → ``("", "")``).
+    """
+    manifest = repo / resolved_path / "package.json"
+    if not manifest.is_file():
+        return "", ""
+    try:
+        data = json.loads(manifest.read_text(errors="replace"))
+    except (json.JSONDecodeError, OSError):
+        return "", ""
+    if not isinstance(data, dict):
+        return "", ""
+    name = data.get("name")
+    version = data.get("version")
+    return (name if isinstance(name, str) else "",
+            version if isinstance(version, str) else "")
+
+
+def _resolve_advisory_target(
+    pin: DependencyPin, repo: Path | None,
+) -> tuple[str | None, str]:
+    """Map a pin to ``(advisory-key or None, version-for-matching)``.
+
+    npm pins carry the package name + semver directly. Vendored/submodule pins
+    carry the git-dir name + a commit SHA, so their advisory key and release
+    version are recovered from the checked-out package.json (with a small
+    dir-name alias map as a fallback) — closing the Foundry-submodule blind spot.
+    """
+    name = _ADVISORY_NAME_ALIASES.get(pin.name, pin.name)
+    version = pin.version
+    if (repo is not None and pin.resolvedPath
+            and (name not in _DEPENDENCY_ADVISORIES
+                 or not _is_exact_pin(version))):
+        v_name, v_version = _read_vendored_manifest(repo, pin.resolvedPath)
+        if v_name:
+            name = _ADVISORY_NAME_ALIASES.get(v_name, v_name)
+        if v_version and not _is_exact_pin(version):
+            version = v_version
+    key = name if name in _DEPENDENCY_ADVISORIES else None
+    return key, version
+
+
+def _match_dependency_advisories(
+    deps: list[DependencyPin], repo: Path | None = None,
+) -> list[AdvisoryMatch]:
+    """Range-match *resolved* dependency pins against the offline advisory slice.
+
+    Only concrete pins are matched — a floating range's lower bound is never
+    treated as the installed version (``^4.7.0`` is not reported as 4.7.0). npm
+    dir names and commit-SHA submodule versions are resolved to their real npm
+    name/semver via each dep's package.json, so vendored deps aren't a blind
+    spot; anything still non-semver (unresolved SHA) is skipped, degrading
+    gracefully.
     """
     matches: list[AdvisoryMatch] = []
     seen: set[tuple[str, str, str]] = set()
     for pin in deps:
-        advisories = _DEPENDENCY_ADVISORIES.get(pin.name)
-        if not advisories:
+        key, version_str = _resolve_advisory_target(pin, repo)
+        if key is None:
             continue
-        version = _parse_semver(pin.version)
+        if not _is_exact_pin(version_str):
+            continue  # advisories match resolved pins, not floating ranges
+        version = _parse_semver(version_str)
         if version is None:
             continue
-        for adv in advisories:
+        for adv in _DEPENDENCY_ADVISORIES[key]:
             if not any(_version_in_range(version, lo, hi)
                        for lo, hi in adv.ranges):
                 continue
-            dedup = (pin.name, pin.version, adv.id)
+            dedup = (pin.name, version_str, adv.id)
             if dedup in seen:
                 continue
             seen.add(dedup)
             matches.append(AdvisoryMatch(
-                dependency=pin.name, version=pin.version,
+                dependency=pin.name, version=version_str,
                 advisory=f"{adv.id}: {adv.summary}",
                 severity=adv.severity,
                 note="offline dependency-advisory slice"))
@@ -429,7 +577,7 @@ def run_sbom(
     sbom.directDependencies = direct
     sbom.unpinned.extend(npm_unpinned)
 
-    sub_pins, sub_unpinned = parse_submodules(repo)
+    sub_pins, sub_unpinned = parse_submodules(repo, output_dir=output_dir)
     sbom.submodules = sub_pins
     sbom.unpinned.extend(sub_unpinned)
 
@@ -477,7 +625,7 @@ def run_sbom(
     # offline advisory slice — osv-scanner / npm-audit style range matching.
     sbom.advisoriesMatched.extend(_match_dependency_advisories(
         [*sbom.directDependencies, *sbom.transitiveDependencies,
-         *sbom.submodules]))
+         *sbom.submodules], repo=repo))
 
     _log(
         f"lockfiles={len(sbom.lockfiles)}, remappings={len(sbom.remappings)}, "
