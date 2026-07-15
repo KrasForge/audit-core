@@ -148,7 +148,9 @@ _BOUNDARY_RISK_PATTERNS: list[tuple[list[str], str, str, str]] = [
         "governance-attack",
     ),
     (
-        ["user", "accounting", "deposit", "withdraw"],
+        # Bare "user" was too broad — it tagged unrelated boundaries like
+        # "User input ↔ panic/unwrap DoS" with an accounting cluster. (#1828)
+        ["accounting", "deposit", "withdraw"],
         "Accounting manipulation",
         "User-facing value boundary susceptible to rounding, donation, or inflation",
         "accounting",
@@ -437,7 +439,12 @@ def _match_boundary_to_patterns(
     matches: list[tuple[str, str, str]] = []
     text = _boundary_text(boundary)
     for keywords, cluster_name, desc, bug_class in _BOUNDARY_RISK_PATTERNS:
-        if any(kw in text for kw in keywords):
+        # ``_boundary_text`` lower-cases the boundary, so keywords must be
+        # compared lower-cased too — otherwise camelCase / upper-case keywords
+        # (answeredInRound, roundId, whenNotPaused, flashMint, ERC3156,
+        # maxFlashLoan, …) could never match the text and their clusters would
+        # silently never fire. (#1828)
+        if any(kw.lower() in text for kw in keywords):
             matches.append((cluster_name, desc, bug_class))
     return matches
 
@@ -466,7 +473,11 @@ def run_boundary_analysis(
         boundaries = existing_tm.get("trustBoundaries", [])
 
     clusters: list[RiskCluster] = []
-    bug_class_counts: dict[str, int] = {}
+    # bug class → set of distinct boundary names it fired on.  A class counts
+    # once per boundary even when several of its patterns match on the same
+    # boundary, so promotion honours the "recurs across >=2 boundaries" rule
+    # (mirrors threat_tooling.run_stride_matrix, which uses a set). (#1828)
+    bug_class_boundaries: dict[str, set[str]] = {}
 
     # Analyse each boundary
     for boundary in boundaries:
@@ -483,10 +494,12 @@ def run_boundary_analysis(
                 risks=[cluster_name],
                 relatedBoundaries=[b_name],
             ))
-            bug_class_counts[bug_class] = bug_class_counts.get(bug_class, 0) + 1
+            bug_class_boundaries.setdefault(bug_class, set()).add(b_name)
 
-        # DeFiHackLabs exploit matching
-        exploit_matches = _match_defihacklabs(b_name)
+        # DeFiHackLabs exploit matching — search the full boundary text (name +
+        # crossingData + validation + assumptions), not just the name, so
+        # keywords that only appear in crossingData still match. (#1828)
+        exploit_matches = _match_defihacklabs(_boundary_text(boundary))
         for exploit_cat, evidence in exploit_matches:
             clusters.append(RiskCluster(
                 name=f"{b_name} — known exploit pattern: {exploit_cat}",
@@ -499,11 +512,16 @@ def run_boundary_analysis(
     clusters.extend(_clusters_from_value_flow(value_flow))
     clusters.extend(_clusters_from_attack_surface(attack_surface))
 
-    # Promote bug classes that appear across ≥ 2 boundaries
+    # Promote bug classes that appear across ≥ 2 distinct boundaries
     top_bug_classes: list[BugClass] = []
-    for bc, count in sorted(bug_class_counts.items(), key=lambda x: -x[1]):
+    for bc, names in sorted(
+        bug_class_boundaries.items(), key=lambda kv: (-len(kv[1]), kv[0])
+    ):
         # doc 2.1.2 promotes only bug classes recurring across >=2 boundaries;
-        # one-off classes dilute the "hunt these first" list. (#987)
+        # one-off classes dilute the "hunt these first" list. (#987) — count is
+        # distinct boundaries, not pattern-matches, so a single boundary tripping
+        # several patterns of one class is not spuriously promoted. (#1828)
+        count = len(names)
         if count < 2:
             continue
         swc = _classify_swc(bc)
@@ -525,6 +543,7 @@ def run_boundary_analysis(
         for key in ("protocol", "date", "auditor", "trustBoundaries",
                      "environmentAssumptions", "reviewQueue", "traceSpecs",
                      "flowSpecs", "specDriftFindings", "privilegeMatrix",
+                     "externalStateDependencies",
                      "hypotheses", "attackTrees", "notes"):
             val = existing_tm.get(key)
             if val is not None:
@@ -627,5 +646,7 @@ def score_external_state_dependency_risk(
                 "confirmedFindings": matching,
             })
 
-    results.sort(key=lambda e: _RISK_ORDER.get(e["risk"], 9))
+    # Normalise case before ordering — a dependency labelled "High"/"HIGH"
+    # must sort ahead of "medium", not fall into the default bucket. (#1828)
+    results.sort(key=lambda e: _RISK_ORDER.get(str(e.get("risk", "")).lower(), 9))
     return results

@@ -22,6 +22,20 @@ def _log(msg: str) -> None:
     log(PHASE, msg)
 
 
+def _mentions_erc20(ercs_lower: list[str]) -> bool:
+    """Whether the detected-ERC list names ERC-20 specifically.
+
+    A plain ``"20" in e`` substring test misclassifies ERC-1820 / ERC-820 (and
+    any other ``*20`` standard) as ERC-20. Match the standard *number* after the
+    ``erc`` prefix instead, so only the literal ``20`` counts. (latent nit)
+    """
+    for e in ercs_lower:
+        for m in re.finditer(r"erc[-\s_]?0*(\d+)", e):
+            if m.group(1) == "20":
+                return True
+    return False
+
+
 # ── weird-erc20 token behaviour checklist ─────────────────────────────────
 
 _WEIRD_ERC20_BEHAVIOURS: list[tuple[str, str, str]] = [
@@ -95,7 +109,7 @@ def _assumptions_from_weird_erc20(fingerprint: dict) -> list[EnvironmentAssumpti
 
     ercs = fingerprint.get("ercsDetected", [])
     erc_lower = [e.lower() for e in ercs]
-    has_erc20 = any("20" in e for e in erc_lower)
+    has_erc20 = _mentions_erc20(erc_lower)
 
     if not has_erc20:
         return results
@@ -120,7 +134,7 @@ def _run_erc20_verifier(
 
     ercs = fingerprint.get("ercsDetected", [])
     erc_lower = [e.lower() for e in ercs]
-    has_erc20 = any("20" in e for e in erc_lower)
+    has_erc20 = _mentions_erc20(erc_lower)
 
     if not has_erc20:
         return results
@@ -338,15 +352,6 @@ def _assumptions_from_soroban_fingerprint(
 
 # ── Soroban external state dependency scanning ─────────────────────────────
 
-_RS_EXT_CALL_RE = re.compile(
-    r"(?:"
-    r"env\.invoke_contract"
-    r"|Client::new"
-    r"|token::Client"
-    r"|token::StellarAssetClient"
-    r")"
-)
-
 _RS_DEPENDENCY_PATTERNS: list[tuple[re.Pattern[str], str, str, bool, str]] = [
     # (pattern, dep_type, description, in_tx_manipulable, risk_note)
     (
@@ -526,7 +531,7 @@ def _assumptions_from_fingerprint(fingerprint: dict) -> list[EnvironmentAssumpti
     erc_lower = [e.lower() for e in ercs]
 
     # Token behaviour assumptions
-    if any("20" in e for e in erc_lower):
+    if _mentions_erc20(erc_lower):
         results.append(EnvironmentAssumption(
             assumption="ERC-20 tokens have standard transfer behaviour (no fee-on-transfer, no rebasing)",
             enforcedInCode=False,
@@ -752,13 +757,16 @@ def _assumptions_from_chain_checks(
                 enforcedInCode=False,
                 breakageConsequence="Deployment fails or runtime revert on chains without PUSH0 support",
             ))
-        for risk in cc.get("gasModelRisks", []):
+        # ``.get(k, [])`` only defaults when the key is *absent*; an explicit
+        # ``gasModelRisks: null`` / ``targetChains: null`` returns None and
+        # would crash the iteration / len(). Coerce to a list. (#1825)
+        for risk in (cc.get("gasModelRisks") or []):
             results.append(EnvironmentAssumption(
                 assumption=f"Gas model assumption: {risk}",
                 enforcedInCode=False,
                 breakageConsequence="Gas-dependent logic misbehaves on chains with different gas pricing",
             ))
-        if len(cc.get("targetChains", [])) > 1:
+        if len(cc.get("targetChains") or []) > 1:
             results.append(EnvironmentAssumption(
                 assumption="All target chains have identical EVM opcode behaviour",
                 enforcedInCode=False,
@@ -877,7 +885,13 @@ _MULTIBLOCK_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"\bheartbeat\b", re.IGNORECASE),
     re.compile(r"\bmaxAge\b|\bmaxDelay\b|\bstalePeriod\b", re.IGNORECASE),
     re.compile(r"\bcommit\w*\b.*\breveal\w*\b", re.IGNORECASE | re.DOTALL),
-    re.compile(r"\bblock\.number\b"),
+    # NOTE: a bare ``block.number`` read is deliberately NOT a protection
+    # pattern. Merely reading the block height near a spot oracle read does not
+    # defend against flash-loan / single-block manipulation, yet its presence
+    # flipped ``_classify_temporal`` to "validated" and suppressed the
+    # multi-block remediation note while ``risk`` stayed "critical" — a
+    # self-contradictory record. Real multi-block guards (TWAP / observe /
+    # staleness bound / commit-reveal) remain above. (#1825)
 ]
 
 
@@ -901,9 +915,18 @@ def _classify_temporal(
 
 
 def _extract_function_name(lines: list[str], line_idx: int) -> str:
-    """Walk backwards from *line_idx* to find the enclosing ``function`` declaration."""
+    """Walk backwards from *line_idx* to find the enclosing ``function`` declaration.
+
+    Capture the *name* only. Requiring the parameter list ``(...)`` on the same
+    line as ``function`` (the old ``\\w+\\s*\\([^)]*\\)`` form) never matched a
+    multi-line signature, so the walk fell back to an earlier single-line
+    function or ``<unknown>`` — and because the name is part of the dedup key,
+    two multi-line functions that both fell back to the same name collided and
+    the second dependency was silently dropped. Matching just ``function\\s+
+    (\\w+)`` mirrors the Rust extractor and ``cross_chain_code_scan``. (#1825)
+    """
     for i in range(line_idx, -1, -1):
-        m = re.match(r"\s*function\s+(\w+\s*\([^)]*\))", lines[i])
+        m = re.match(r"\s*function\s+(\w+)", lines[i])
         if m:
             return m.group(1)
     return "<unknown>"
@@ -923,6 +946,34 @@ def _classify_risk(method: str, validated: bool) -> str:
     if method in _HIGH_RISK_METHODS:
         return "critical"
     return "high"
+
+
+_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+
+
+def _blank_block_comments(content: str) -> str:
+    """Blank out ``/* … */`` block comments while preserving line count.
+
+    Each comment span is replaced by spaces with its newlines kept, so line
+    indices stay aligned for the backward function-name walk and the
+    validation-window lookups, while any code-like text *inside* a block
+    comment (e.g. a commented-out ``oracle.latestAnswer()``) no longer produces
+    a spurious dependency. This also lets the per-line scan drop its old
+    ``startswith("*")`` skip, which was blind to real ``*``-led continuation
+    lines (e.g. a multiplication split across lines) and dropped real calls.
+    (#1825)
+
+    Accepted limitation (matches ``fork_delta``'s regex-based comment handling):
+    the ``/\\* … *\\/`` match is not string-/line-comment-aware, so a literal
+    ``/*`` appearing inside a string literal or after a ``//`` — with a later
+    ``*/`` — can blank a real read that lies between them. This is a rare,
+    pathological source shape; the phase degrades to a missed dependency (a
+    false negative), never a crash.
+    """
+    def _blank(m: re.Match[str]) -> str:
+        return "".join("\n" if ch == "\n" else " " for ch in m.group(0))
+
+    return _BLOCK_COMMENT_RE.sub(_blank, content)
 
 
 def _scan_external_state_dependencies(
@@ -951,13 +1002,19 @@ def _scan_external_state_dependencies(
         except OSError:
             continue
 
+        # Blank /* … */ block comments (multi-line included) before scanning so
+        # commented-out calls inside them don't produce false positives.
+        content = _blank_block_comments(content)
+
         rel = str(sol_file.relative_to(repo))
         lines = content.splitlines()
 
         for line_idx, line in enumerate(lines):
-            # Skip comments
+            # Skip single-line comments. Block comments are already blanked
+            # above, so a line that merely begins with ``*`` is real code (e.g.
+            # a multiplication continuation) and must not be dropped.
             stripped = line.lstrip()
-            if stripped.startswith("//") or stripped.startswith("*"):
+            if stripped.startswith("//"):
                 continue
 
             matches = [

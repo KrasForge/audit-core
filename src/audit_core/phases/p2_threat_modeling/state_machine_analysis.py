@@ -83,9 +83,10 @@ _RE_CONTRACT = re.compile(
     re.MULTILINE,
 )
 
-# SomeEnum public status;  or  SomeEnum private _state;
+# SomeEnum public status;  or  SomeEnum private _state;  or
+# SomeEnum public status = SomeEnum.Created;  (inline initializer — group(3))
 _RE_STATE_VAR = re.compile(
-    r"\b(\w+)\s+(?:public|private|internal)?\s*(\w+)\s*;",
+    r"\b(\w+)\s+(?:public|private|internal)?\s*(\w+)\s*(=\s*[^;]+)?;",
     re.MULTILINE,
 )
 
@@ -149,17 +150,70 @@ def _is_deploy_time_function(name: str) -> bool:
     """True for constructors and initializer functions (which A4 must skip)."""
     return name == "constructor" or bool(_RE_INITIALIZER_FN.match(name))
 
-# External call in a function body
-_RE_EXTERNAL_CALL = re.compile(
-    r"\.\w+\s*\(",
+# Member call `recv.method(` in a function body. The receiver (group 1) is
+# optional so a cast/chained call like `IERC20(addr).transfer(` (preceded by
+# `)`) still matches with an empty receiver.
+_RE_MEMBER_CALL = re.compile(
+    r"(\w+)?\s*\.\s*\w+\s*\(",
     re.MULTILINE,
 )
+
+# Solidity builtin / value-type namespaces whose member calls are NOT external
+# cross-contract calls (`abi.encode`, `string.concat`, `bytes.concat`,
+# `msg.*`, `block.*`, `tx.*`, `type(...)`). A member call on one of these — or
+# on a PascalCase receiver (a library or value-type helper such as
+# `SafeMath.add` / `Library.func` / `Math.max`) — must not raise A6.
+_BUILTIN_CALL_NS = frozenset({
+    "abi", "bytes", "string", "msg", "block", "tx", "type", "this", "super",
+    "address",
+})
+
+
+def _has_external_call(body: str) -> bool:
+    """Heuristic: does a function body contain a genuine cross-contract call?
+
+    A member call ``recv.method(...)`` counts as external unless the receiver is
+    a Solidity builtin namespace (``abi``/``bytes``/``string``/``msg``/``block``/
+    ``tx``/``type``/…) or a PascalCase identifier — libraries and value-type
+    helpers (``SafeMath.add``, ``Library.func``, ``Math.max``) are same-file /
+    internal, not external. A call on a lowercase instance variable
+    (``oracle.requestData()``) or a cast (``IERC20(addr).transfer()``) still
+    counts.
+    """
+    for m in _RE_MEMBER_CALL.finditer(body):
+        recv = m.group(1)
+        if recv is None:
+            # `).method(` — cast/chained call on an expression → external.
+            return True
+        if recv in _BUILTIN_CALL_NS:
+            continue
+        if recv[:1].isupper():
+            # PascalCase receiver → library / value-type static call, not external.
+            continue
+        return True
+    return False
 
 # block.timestamp usage
 _RE_BLOCK_TIMESTAMP = re.compile(
     r"\bblock\.timestamp\b",
     re.MULTILINE,
 )
+
+# Comments (used to clean an enum body before splitting on commas — a comma
+# inside a `//` line comment or a `/* … */` block comment must not be read as a
+# member separator, else it invents phantom members).
+_RE_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
+_RE_LINE_COMMENT = re.compile(r"//[^\n]*")
+
+# A bare Solidity identifier — an enum member is always exactly one of these, so
+# any split fragment that isn't one (comment residue, embedded whitespace) is
+# dropped rather than recorded as a member.
+_RE_IDENTIFIER = re.compile(r"[A-Za-z_$][\w$]*")
+
+
+def _strip_comments(s: str) -> str:
+    """Remove `/* … */` and `// …` comments from a snippet (block first)."""
+    return _RE_LINE_COMMENT.sub("", _RE_BLOCK_COMMENT.sub("", s))
 
 
 # ── Pass 1: Enum discovery ─────────────────────────────────────────────────
@@ -182,9 +236,15 @@ def _discover_enums(
         contracts_pos = [(m.start(), m.group(1)) for m in _RE_CONTRACT.finditer(text)]
         for m in _RE_STATE_ENUM.finditer(text):
             enum_name = m.group(1)
-            body = m.group(2)
-            members = [s.strip().split("//")[0].strip() for s in body.split(",") if s.strip()]
-            members = [m2 for m2 in members if m2]  # remove blanks
+            # Strip comments before splitting on commas so a comma inside a
+            # `//`/`/* */` comment can't be mistaken for a member separator.
+            body = _strip_comments(m.group(2))
+            members = [
+                s.strip() for s in body.split(",") if s.strip()
+            ]
+            # An enum member is a bare identifier; drop anything else (comment
+            # residue, stray tokens) rather than record a phantom member.
+            members = [m2 for m2 in members if _RE_IDENTIFIER.fullmatch(m2)]
 
             # Find enclosing contract
             enclosing = ""
@@ -220,10 +280,32 @@ def _discover_state_vars(
 
         contracts_pos = [(m.start(), m.group(1)) for m in _RE_CONTRACT.finditer(text)]
 
+        # Function spans — an *initialized* enum-typed declaration that sits
+        # inside a function body is a local (e.g. `Status s = Status.Active;`),
+        # not a contract state variable, and must not be discovered as one. The
+        # non-initialized form keeps its historical match-anywhere behavior.
+        # True function BODY spans (brace-enclosed), not [func.start, next_func.start):
+        # the latter also covers code declared *between* a function's closing brace
+        # and the next function, so an initialized state var declared after a
+        # function would be misclassified as a local and dropped. Bodyless
+        # (interface/abstract) declarations contribute no span.
+        func_bodies: list[tuple[int, int]] = []
+        for fm in _RE_FUNCTION.finditer(text):
+            brace = text.find("{", fm.end())
+            semi = text.find(";", fm.end())
+            if brace == -1 or (semi != -1 and semi < brace):
+                continue
+            body_start = brace + 1
+            body_end = body_start + len(_modifier_body(text, body_start))
+            func_bodies.append((body_start, body_end))
+
         for m in _RE_STATE_VAR.finditer(text):
             type_name = m.group(1)
             var_name = m.group(2)
             if type_name in enum_names:
+                has_init = m.group(3) is not None
+                if has_init and any(s <= m.start() < e for s, e in func_bodies):
+                    continue
                 enclosing = ""
                 for cpos, cname in contracts_pos:
                     if cpos < m.start():
@@ -253,6 +335,8 @@ def _extract_transitions(
         except OSError:
             continue
         rel = str(fpath.relative_to(repo))
+
+        contracts_pos = [(m.start(), m.group(1)) for m in _RE_CONTRACT.finditer(text)]
 
         # Build function ranges: [(start, end, name, header_text)]
         func_ranges: list[tuple[int, int, str, str]] = []
@@ -290,8 +374,17 @@ def _extract_transitions(
 
             line_no = text[:m.start()].count("\n") + 1
 
+            # Enclosing contract — used to scope graph-enrichment so a
+            # same-named function in another contract isn't cross-marked.
+            enclosing = ""
+            for cpos, cname in contracts_pos:
+                if cpos < m.start():
+                    enclosing = cname
+                else:
+                    break
+
             has_access = bool(_RE_ACCESS_MODIFIER.search(func_header)) if func_header else False
-            has_ext_call = bool(_RE_EXTERNAL_CALL.search(func_body)) if func_body else False
+            has_ext_call = _has_external_call(func_body) if func_body else False
             has_ts = bool(_RE_BLOCK_TIMESTAMP.search(func_body)) if func_body else False
 
             transitions.append({
@@ -300,6 +393,7 @@ def _extract_transitions(
                 "toState": member,
                 "function": func_name,
                 "funcHeader": func_header,
+                "contract": enclosing,
                 "file": rel,
                 "line": line_no,
                 "hasAccessControl": has_access,
@@ -337,15 +431,22 @@ def _extract_guards(
             (_RE_STATE_GUARD_NEG, "require-neg"),
             (_RE_IF_STATE_CHECK, "if-check"),
         ]:
-            # A negative guard (require(state != X)) excludes X — it does not
-            # assert the current state IS X, so its member must not be used as
-            # a from-state. (#984)
-            negated = guard_type == "require-neg"
             for m in pattern.finditer(text):
                 var_name = m.group(1)
                 if var_name not in var_names:
                     continue
                 member = m.group(3)
+                # A negative check (`state != X`) excludes X — it does not
+                # assert the current state IS X, so its member must not be used
+                # as a from-state. `require-neg` is always negated; an if-check
+                # matches both `==` and `!=`, so read the actual operator from
+                # the match text rather than assuming positive. (#984)
+                if guard_type == "require-neg":
+                    negated = True
+                elif guard_type == "if-check":
+                    negated = "!=" in m.group(0)
+                else:
+                    negated = False
                 func_name = ""
                 for fstart, fend, fname in func_ranges:
                     if fstart <= m.start() < fend:
@@ -367,6 +468,31 @@ def _extract_guards(
 # ── Pass 5: Modifier guard detection ──────────────────────────────────────
 
 
+def _modifier_body(text: str, body_start: int) -> str:
+    """Return a modifier's body — from just after its opening ``{`` (at
+    ``body_start``) to the matching closing ``}`` — by brace-counting.
+
+    Bounding the guard scan to the modifier's own braces stops it from bleeding
+    past ``}``/``_;`` into a following function body, which would attribute that
+    function's `require(state == X)` to the (unrelated) access modifier and
+    invent a phantom state guard. On unbalanced braces (malformed source) it
+    degrades to the remainder of the text rather than raising.
+    """
+    depth = 1
+    i = body_start
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[body_start:i]
+        i += 1
+    return text[body_start:i]
+
+
 def _extract_modifier_guards(
     files: list[Path], repo: Path, var_names: set[str],
 ) -> dict[str, str]:
@@ -378,12 +504,12 @@ def _extract_modifier_guards(
         except OSError:
             continue
 
-        modifier_defs = list(_RE_MODIFIER_DEF.finditer(text))
-        for i, md in enumerate(modifier_defs):
+        # _RE_MODIFIER_DEF ends at the opening `{`, so md.end() is the first
+        # char of the body; brace-match from there rather than scanning a fixed
+        # window that could overrun into the next function.
+        for md in _RE_MODIFIER_DEF.finditer(text):
             mod_name = md.group(1)
-            start = md.start()
-            end = modifier_defs[i + 1].start() if i + 1 < len(modifier_defs) else min(start + 500, len(text))
-            body = text[start:end]
+            body = _modifier_body(text, md.end())
 
             for gm in _RE_STATE_GUARD.finditer(body):
                 if gm.group(1) in var_names:
@@ -642,10 +768,16 @@ def _analyze_temporal_ordering(
 ) -> list[StateMachineRisk]:
     """A5: block.timestamp in transition functions (temporal manipulation risk)."""
     risks: list[StateMachineRisk] = []
-    ts_funcs = {t["function"] for t in transitions_raw if t.get("hasTimestamp")}
+    # Key on (contract, function) so two same-named functions in different
+    # contracts — even within the SAME .sol file — don't cross-attribute a
+    # timestamp flag ((file, function) collides for two contracts in one file).
+    ts_funcs = {
+        (t.get("contract", ""), t["function"])
+        for t in transitions_raw if t.get("hasTimestamp")
+    }
     for sm in machines:
         for t in sm.transitions:
-            if t.function in ts_funcs:
+            if (sm.contract, t.function) in ts_funcs:
                 risks.append(StateMachineRisk(
                     category="temporal-ordering",
                     severity="low",
@@ -666,10 +798,16 @@ def _analyze_cross_contract_coupling(
 ) -> list[StateMachineRisk]:
     """A6: External calls in state-transition functions."""
     risks: list[StateMachineRisk] = []
-    ext_funcs = {t["function"] for t in transitions_raw if t.get("hasExternalCall")}
+    # Key on (contract, function) so two same-named functions in different
+    # contracts — even within the SAME .sol file — don't cross-attribute an
+    # external-call flag.
+    ext_funcs = {
+        (t.get("contract", ""), t["function"])
+        for t in transitions_raw if t.get("hasExternalCall")
+    }
     for sm in machines:
         for t in sm.transitions:
-            if t.function in ext_funcs:
+            if (sm.contract, t.function) in ext_funcs:
                 risks.append(StateMachineRisk(
                     category="cross-contract-coupling",
                     severity="medium",
@@ -728,17 +866,37 @@ def _enrich_from_graph(transitions_raw: list[dict], ga: dict) -> None:
         # Flat fallback for older artifacts
         chains = ga.get("crossContractChains", [])
 
-    # Collect all function names that appear in cross-contract chains
-    chain_funcs: set[str] = set()
+    # Collect chain steps as (contract, function) pairs where the contract is
+    # known, plus a set of function names from steps that carried no contract.
+    chain_pairs: set[tuple[str, str]] = set()
+    chain_funcs_anon: set[str] = set()
+    chain_funcs_all: set[str] = set()
     for chain in chains:
         for step in chain if isinstance(chain, list) else [chain]:
             if isinstance(step, dict):
                 fn = step.get("function", "")
-                if fn:
-                    chain_funcs.add(fn)
+                if not fn:
+                    continue
+                chain_funcs_all.add(fn)
+                ct = step.get("contract", "")
+                if ct:
+                    chain_pairs.add((ct, fn))
+                else:
+                    chain_funcs_anon.add(fn)
 
     for t in transitions_raw:
-        if t["function"] in chain_funcs:
+        fn = t.get("function", "")
+        if not fn:
+            continue
+        ct = t.get("contract", "")
+        if ct:
+            # Scope by (contract, function) so a same-named function in another
+            # contract isn't cross-marked; still honor chain steps that carried
+            # no contract of their own.
+            if (ct, fn) in chain_pairs or fn in chain_funcs_anon:
+                t["hasExternalCall"] = True
+        elif fn in chain_funcs_all:
+            # Transition without a known contract → fall back to function name.
             t["hasExternalCall"] = True
 
 
@@ -860,7 +1018,10 @@ def correlate_state_machine_risks_with_triage(
 ) -> list[dict]:
     """Cross-reference state machine risks with confirmed triage leads.
 
-    For each ``StateMachineRisk`` with severity != "low", check whether any
+    Standalone post-triage synthesis helper (not wired into the extraction
+    pipeline; callable by downstream synthesis over the persisted artifacts).
+
+    For each ``StateMachineRisk`` above the low/info tier, check whether any
     confirmed lead references the same contract (by name or file stem).  A
     risk with an adjacent confirmed lead means an unguarded / badly-guarded
     transition is concretely reachable via an already-flagged code path.
@@ -882,7 +1043,9 @@ def correlate_state_machine_risks_with_triage(
 
     results: list[dict] = []
     for risk in risks:
-        if risk.get("severity", "low") == "low":
+        # Keep only medium and above: drop both "low" AND "info" (the latter is
+        # even weaker than low, so it must not slip through the filter).
+        if risk.get("severity", "low") in ("low", "info"):
             continue
 
         contract = risk.get("contract", "").lower()

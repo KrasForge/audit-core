@@ -292,6 +292,27 @@ _FLOW_SPECS: dict[str, FlowSpec] = {
 }
 
 
+def _copy_flow_spec(spec: FlowSpec) -> FlowSpec:
+    """Return a copy of *spec* with its (mutable) list fields duplicated.
+
+    The templates in ``_FLOW_SPECS`` / ``_SOROBAN_FLOW_SPECS`` are module-global
+    and long-lived — the ``audit-core-mcp`` process reuses them across audits —
+    so every returned spec must be a fresh object. Handing a consumer the shared
+    template (and letting it mutate a list field in place) would corrupt the
+    template for every subsequent audit that hits the same default.
+    """
+    return FlowSpec(
+        flow=spec.flow,
+        preconditions=list(spec.preconditions),
+        stateTransitions=list(spec.stateTransitions),
+        postconditions=list(spec.postconditions),
+        events=list(spec.events),
+        assetMovements=list(spec.assetMovements),
+        actorPermissions=list(spec.actorPermissions),
+        edgeCases=list(spec.edgeCases),
+    )
+
+
 def _match_flow_specs(
     entry_points: list[str],
     category: str,
@@ -313,32 +334,25 @@ def _match_flow_specs(
             action = flow_key.rsplit("_", 1)[-1]
             if key_stripped in ep_lower or (len(action) >= 4 and action in ep_lower):
                 seen.add(flow_key)
-                matched.append(FlowSpec(
-                    flow=spec.flow,
-                    preconditions=list(spec.preconditions),
-                    stateTransitions=list(spec.stateTransitions),
-                    postconditions=list(spec.postconditions),
-                    events=list(spec.events),
-                    assetMovements=list(spec.assetMovements),
-                    actorPermissions=list(spec.actorPermissions),
-                    edgeCases=list(spec.edgeCases),
-                ))
+                matched.append(_copy_flow_spec(spec))
 
-    # Category-driven defaults
-    cat_lower = category.lower()
+    # Category-driven defaults. Copy the template here too — the category path
+    # must never leak the shared module-global spec object to the caller.
+    cat_lower = (category or "").lower()
     if "vault" in cat_lower or "4626" in cat_lower:
         for key in ("deposit", "withdraw", "redeem"):
             if key not in seen:
                 seen.add(key)
-                matched.append(_FLOW_SPECS[key])
+                matched.append(_copy_flow_spec(_FLOW_SPECS[key]))
     if "lending" in cat_lower:
         for key in ("borrow", "repay", "liquidation"):
             if key not in seen:
                 seen.add(key)
-                matched.append(_FLOW_SPECS[key])
+                matched.append(_copy_flow_spec(_FLOW_SPECS[key]))
     if "bridge" in cat_lower:
         if "bridge_receive" not in seen:
-            matched.append(_FLOW_SPECS["bridge_receive"])
+            seen.add("bridge_receive")
+            matched.append(_copy_flow_spec(_FLOW_SPECS["bridge_receive"]))
 
     return matched
 
@@ -462,30 +476,39 @@ def _match_soroban_flow_specs(
     for ep in entry_points:
         ep_lower = ep.lower().replace("_", "")
         for flow_key, spec in _SOROBAN_FLOW_SPECS.items():
-            if flow_key.replace("_", "") in ep_lower and flow_key not in seen:
+            if flow_key in seen:
+                continue
+            key_stripped = flow_key.replace("_", "")
+            # Mirror the #980 verb-fragment fallback: descriptive template keys
+            # carry a domain prefix (wasm_upgrade, storage_extend_ttl) while the
+            # real entry-point name is the part after that prefix (upgrade,
+            # extend_ttl). Match the namespace-stripped suffix — and the terminal
+            # verb — as fragments so those keys match real function names.
+            suffix = (
+                flow_key.split("_", 1)[1].replace("_", "")
+                if "_" in flow_key else ""
+            )
+            action = flow_key.rsplit("_", 1)[-1]
+            if (
+                key_stripped in ep_lower
+                or (len(suffix) >= 4 and suffix in ep_lower)
+                or (len(action) >= 4 and action in ep_lower)
+            ):
                 seen.add(flow_key)
-                matched.append(FlowSpec(
-                    flow=spec.flow,
-                    preconditions=list(spec.preconditions),
-                    stateTransitions=list(spec.stateTransitions),
-                    postconditions=list(spec.postconditions),
-                    events=list(spec.events),
-                    assetMovements=list(spec.assetMovements),
-                    actorPermissions=list(spec.actorPermissions),
-                    edgeCases=list(spec.edgeCases),
-                ))
+                matched.append(_copy_flow_spec(spec))
 
-    # Category-driven defaults
-    cat_lower = category.lower()
+    # Category-driven defaults. Copy the template so the category path never
+    # leaks the shared module-global spec object to the caller.
+    cat_lower = (category or "").lower()
     if "token" in cat_lower or "sep-41" in cat_lower or "sep41" in cat_lower:
         for key in ("transfer", "mint", "burn", "approve"):
             if key not in seen:
                 seen.add(key)
-                matched.append(_SOROBAN_FLOW_SPECS[key])
+                matched.append(_copy_flow_spec(_SOROBAN_FLOW_SPECS[key]))
     if "bridge" in cat_lower:
         if "bridge_receive" not in seen:
             seen.add("bridge_receive")
-            matched.append(_SOROBAN_FLOW_SPECS["bridge_receive"])
+            matched.append(_copy_flow_spec(_SOROBAN_FLOW_SPECS["bridge_receive"]))
 
     return matched
 
@@ -555,7 +578,7 @@ def _extract_soroban_invariants(
     lifecycle: list[InvariantEntry] = []
     economic: list[InvariantEntry] = []
 
-    category = fingerprint.get("category", "").lower()
+    category = (fingerprint.get("category") or "").lower()
 
     # Token accounting invariants
     if "token" in category or "sep-41" in category or "sep41" in category:
@@ -580,13 +603,17 @@ def _extract_soroban_invariants(
             ),
         ])
 
-    # Authorization invariants from actors
+    # Authorization invariants from actors. Fold the power into the id (mirrors
+    # the Solidity twin): N powers must yield N distinct, id-keyable invariants
+    # rather than N entries sharing one actor-name-only id.
     for actor in actors.get("actors", []):
-        name = actor.get("name", "")
+        name = actor.get("name") or ""
         powers = actor.get("powers", [])
+        name_slug = name.lower().replace(" ", "-")
         for power in powers[:3]:
+            power_slug = str(power).lower().replace(" ", "-")
             authorization.append(InvariantEntry(
-                id=f"auth-soroban-{name.lower().replace(' ', '-')}",
+                id=f"auth-soroban-{name_slug}-{power_slug}",
                 description=f"Only {name} can {power} (enforced via require_auth)",
                 category="authorization",
                 related=[name, power],
@@ -810,7 +837,7 @@ def _extract_invariants(
     lifecycle: list[InvariantEntry] = []
     economic: list[InvariantEntry] = []
 
-    category = fingerprint.get("category", "").lower()
+    category = (fingerprint.get("category") or "").lower()
     ercs = [e.lower() for e in fingerprint.get("ercsDetected", [])]
 
     # Accounting invariants
@@ -899,13 +926,18 @@ def _extract_invariants(
             related=["solvency"],
         ))
 
-    # Authorization invariants
+    # Authorization invariants. The id must fold in the power, not just the
+    # actor name — an actor with N powers yields N distinct invariants, and
+    # downstream consumers (invariant_harness id-dedup, Scribble/Certora/Halmos
+    # id lists) key by id, so a name-only id would collapse them into one.
     for actor in actors.get("actors", []):
-        name = actor.get("name", "")
+        name = actor.get("name") or ""
         powers = actor.get("powers", [])
+        name_slug = name.lower().replace(" ", "-")
         for power in powers[:3]:
+            power_slug = str(power).lower().replace(" ", "-")
             authorization.append(InvariantEntry(
-                id=f"auth-{name.lower().replace(' ', '-')}",
+                id=f"auth-{name_slug}-{power_slug}",
                 description=f"Only {name} can {power}",
                 category="authorization",
                 related=[name, power],
@@ -1030,17 +1062,25 @@ def run_spec_reconstruction(
 
     framework = (fingerprint.get("framework") or "").lower()
     is_soroban = framework == "soroban"
-    category = fingerprint.get("category", "")
+    category = fingerprint.get("category") or ""
 
-    # Collect entry point names
+    # Collect entry point names. Guard every item with ``isinstance`` (mirrors
+    # the Soroban drift-detector): a list-of-strings ``attack-surface.json`` or a
+    # malformed ``abiFingerprints`` entry must be skipped, not crash the phase.
     ep_names: list[str] = []
     for item in attack_surface.get("attackSurface", []):
+        if not isinstance(item, dict):
+            continue
         target = item.get("target", "")
         if target:
             ep_names.append(target)
     if not is_soroban:
         for af in fingerprint.get("abiFingerprints", []):
+            if not isinstance(af, dict):
+                continue
             for entry in af.get("recoveredABI", []):
+                if not isinstance(entry, dict):
+                    continue
                 name = entry.get("name", "")
                 if name:
                     ep_names.append(name)
@@ -1069,8 +1109,9 @@ def run_spec_reconstruction(
 
     # Populate the first-class formal ``expression`` field where derivable, so p5
     # compiles real assertions and p6/p8/coverage can report machine-checked vs
-    # descriptive-only invariants. Runs after the LLM merge so LLM-supplied
-    # checkable descriptions are promoted too. (#1308)
+    # descriptive-only invariants. This runs on the deterministic invariant set
+    # assembled above; a later LLM merge, when present, is responsible for
+    # promoting its own checkable descriptions. (#1308)
     _populate_invariant_expressions(invariants)
 
     _log(f"flow specs: {len(flow_specs)}, drift findings: {len(drift_findings)}")

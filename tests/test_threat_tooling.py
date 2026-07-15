@@ -1755,9 +1755,241 @@ class TestRunThreatToolingSoroban:
         )
 
 
+# ═══════════════════════════════════════════════════════════════════════════
+# Robustness fixes — issue #1836
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+# ── run_threagile off-shape / non-UTF-8 JSON (#1836 MEDIUM) ─────────────────
+
+
+class TestRunThreagileOffShapeJson:
+    """A malformed risks.json must degrade (log + continue), not crash the phase.
+
+    Pre-fix the ``except`` only caught ``(json.JSONDecodeError, OSError)``, so a
+    list of scalars (AttributeError), a scalar top-level (AttributeError), a
+    non-iterable ``risks`` (TypeError), or a non-UTF-8 file (UnicodeDecodeError)
+    aborted ``run_threat_tooling``.
+    """
+
+    def _write(self, tmp_path, payload_bytes):
+        (tmp_path / "threagile-model.yaml").write_text("title: test")
+        out_dir = tmp_path / "threagile-output"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "risks.json").write_bytes(payload_bytes)
+
+    @patch(f"{MOD}.run", return_value=_ok())
+    @patch(f"{MOD}.which", return_value="/usr/bin/threagile")
+    def test_list_of_strings_does_not_crash(self, mock_which, mock_run, tmp_path):
+        self._write(tmp_path, json.dumps(["rule-a", "rule-b"]).encode())
+        assert run_threagile(tmp_path, tmp_path) == []
+
+    @patch(f"{MOD}.run", return_value=_ok())
+    @patch(f"{MOD}.which", return_value="/usr/bin/threagile")
+    def test_scalar_top_level_does_not_crash(self, mock_which, mock_run, tmp_path):
+        self._write(tmp_path, b"5")
+        assert run_threagile(tmp_path, tmp_path) == []
+
+    @patch(f"{MOD}.run", return_value=_ok())
+    @patch(f"{MOD}.which", return_value="/usr/bin/threagile")
+    def test_non_iterable_risks_does_not_crash(self, mock_which, mock_run, tmp_path):
+        self._write(tmp_path, json.dumps({"risks": 5}).encode())
+        assert run_threagile(tmp_path, tmp_path) == []
+
+    @patch(f"{MOD}.run", return_value=_ok())
+    @patch(f"{MOD}.which", return_value="/usr/bin/threagile")
+    def test_non_utf8_does_not_crash(self, mock_which, mock_run, tmp_path):
+        self._write(tmp_path, b"\xff\xfe\x00not utf-8")
+        assert run_threagile(tmp_path, tmp_path) == []
+
+    @patch(f"{MOD}.run", return_value=_ok())
+    @patch(f"{MOD}.which", return_value="/usr/bin/threagile")
+    def test_mixed_list_skips_non_dict_entries(self, mock_which, mock_run, tmp_path):
+        # A well-formed dict alongside junk still parses the dict.
+        self._write(tmp_path, json.dumps([
+            "junk",
+            {"title": "Y", "description": "d", "severity": "high",
+             "most_relevant_technical_asset": "api"},
+        ]).encode())
+        result = run_threagile(tmp_path, tmp_path)
+        assert len(result) == 1
+        assert result[0].name == "Y"
+
+    @patch(f"{MOD}.run", return_value=_ok())
+    @patch(f"{MOD}.which", return_value="/usr/bin/threagile")
+    def test_dict_wrapper_still_parses(self, mock_which, mock_run, tmp_path):
+        # The ``{"risks": [...]}`` wrapper path still works after the guard.
+        self._write(tmp_path, json.dumps({"risks": [
+            {"title": "X", "description": "d", "severity": "med",
+             "most_relevant_technical_asset": "db"},
+        ]}).encode())
+        result = run_threagile(tmp_path, tmp_path)
+        assert len(result) == 1
+        assert result[0].name == "X"
+
+
+# ── run_stride_gpt off-shape / non-UTF-8 JSON (#1836 MEDIUM) ─────────────────
+
+
+class TestRunStrideGptOffShapeJson:
+    def _write(self, tmp_path, payload_bytes):
+        (tmp_path / "architecture.md").write_text("# Architecture")
+        (tmp_path / "stride-gpt-threats.json").write_bytes(payload_bytes)
+
+    @patch(f"{MOD}.run", return_value=_ok())
+    @patch(f"{MOD}.which", return_value="/usr/bin/stride-gpt")
+    def test_list_of_strings_does_not_crash(self, mock_which, mock_run, tmp_path):
+        self._write(tmp_path, json.dumps(["a", "b"]).encode())
+        assert run_stride_gpt(tmp_path, tmp_path) == []
+
+    @patch(f"{MOD}.run", return_value=_ok())
+    @patch(f"{MOD}.which", return_value="/usr/bin/stride-gpt")
+    def test_scalar_top_level_does_not_crash(self, mock_which, mock_run, tmp_path):
+        self._write(tmp_path, b"true")
+        assert run_stride_gpt(tmp_path, tmp_path) == []
+
+    @patch(f"{MOD}.run", return_value=_ok())
+    @patch(f"{MOD}.which", return_value="/usr/bin/stride-gpt")
+    def test_non_iterable_threats_does_not_crash(self, mock_which, mock_run, tmp_path):
+        self._write(tmp_path, json.dumps({"threats": 7}).encode())
+        assert run_stride_gpt(tmp_path, tmp_path) == []
+
+    @patch(f"{MOD}.run", return_value=_ok())
+    @patch(f"{MOD}.which", return_value="/usr/bin/stride-gpt")
+    def test_non_utf8_does_not_crash(self, mock_which, mock_run, tmp_path):
+        self._write(tmp_path, b"\xff\xfebad")
+        assert run_stride_gpt(tmp_path, tmp_path) == []
+
+    @patch(f"{MOD}.run", return_value=_ok())
+    @patch(f"{MOD}.which", return_value="/usr/bin/stride-gpt")
+    def test_mixed_list_skips_non_dict_entries(self, mock_which, mock_run, tmp_path):
+        self._write(tmp_path, json.dumps([
+            "junk",
+            {"title": "Spoofing", "description": "d", "category": "Spoofing",
+             "component": "auth"},
+        ]).encode())
+        result = run_stride_gpt(tmp_path, tmp_path)
+        assert len(result) == 1
+        assert result[0].name == "Spoofing"
+
+
+# ── run_echidna_config unreadable / non-UTF-8 config (#1836 low) ─────────────
+
+
+class TestRunEchidnaConfigRobustness:
+    @patch(f"{MOD}.which", return_value="/usr/bin/echidna")
+    def test_non_utf8_config_does_not_crash(self, mock_which, tmp_path):
+        # Pre-fix the config was read unguarded (no try, no errors="replace"),
+        # so a non-UTF-8 config raised UnicodeDecodeError and aborted the phase.
+        (tmp_path / "echidna.yaml").write_bytes(b"testLimit: \xff\xfe")
+        assert run_echidna_config(tmp_path, tmp_path) == "echidna-config"
+
+
+# ── STRIDE "set" keyword no longer over-matches (#1836 nit) ──────────────────
+
+
+class TestStrideSetKeywordOvermatch:
+    def test_reset_does_not_fire_tampering(self):
+        # The bare "set" tampering keyword over-matched "reset"/"settlement"/
+        # "asset". A boundary whose only text is "reset" now matches no locus.
+        clusters, _ = run_stride_matrix([{"name": "reset"}])
+        assert clusters == []
+
+    def test_real_tampering_still_fires(self):
+        # A genuine tampering boundary ("unprotected setter") still fires via the
+        # retained "setter" keyword — the fix removes only the over-broad "set".
+        clusters, _ = run_stride_matrix([{"name": "Unprotected setter for oracle"}])
+        tampering = [c for c in clusters if c.name.endswith("— tampering")]
+        assert tampering
+
+
+# ── non-dict trust boundaries don't crash the attack-tree path (#1836 low) ───
+
+
+class TestNonDictBoundaryRobustness:
+    def test_detect_protocol_types_ignores_non_dict_boundary(self):
+        types = _detect_protocol_types(
+            {}, ["not a dict", {"name": "bridge relay"}], []
+        )
+        assert "bridge" in types
+
+    def test_detect_protocol_types_ignores_non_dict_cluster(self):
+        types = _detect_protocol_types(
+            {}, [], ["str cluster", {"name": "bridge relay risk"}]
+        )
+        assert "bridge" in types
+
+    def test_build_boundary_tree_ignores_non_dict(self):
+        tree = _build_boundary_tree(
+            ["not a dict", {"name": "oracle", "riskLevel": "high"}]
+        )
+        assert tree is not None
+        assert len(tree.root.children) == 1
+        assert tree.root.children[0].feasibility == "high"
+
+    def test_annotate_defenses_ignores_non_dict_boundary(self):
+        root = AttackTreeNode(goal="root", type="OR", children=[
+            AttackTreeNode(goal="Initialize implementation directly", type="LEAF"),
+        ])
+        boundaries = [
+            "junk",
+            {"name": "impl proxy",
+             "validation": "require initialize disabled on implementation"},
+        ]
+        _annotate_defenses(root, boundaries, [])
+        assert root.children[0].mitigated
+
+
+# ── shared-defense promotion dedups goals before the >=2 threshold (#1836) ───
+
+
+class TestSharedDefenseDedup:
+    def test_duplicate_goal_does_not_promote(self):
+        # The same leaf goal, mitigated by the same defense in two trees, is a
+        # single unique path — it must NOT promote to an invariant hypothesis.
+        trees = [
+            AttackTree(id="t1", protocolType="vault", root=AttackTreeNode(
+                goal="r", type="OR", children=[
+                    AttackTreeNode(goal="same goal", type="LEAF", mitigated=True,
+                                   mitigatedBy="guard X")])),
+            AttackTree(id="t2", protocolType="dex", root=AttackTreeNode(
+                goal="r", type="OR", children=[
+                    AttackTreeNode(goal="same goal", type="LEAF", mitigated=True,
+                                   mitigatedBy="guard X")])),
+        ]
+        hyps = derive_threat_hypotheses(trees)
+        assert not [h for h in hyps if h.testStrategy == "invariant-test"]
+
+    def test_two_distinct_goals_still_promote(self):
+        # Two *distinct* goals under the same defense still promote (regression
+        # that the dedup fix doesn't suppress legitimate invariants).
+        trees = [AttackTree(id="t", protocolType="vault", root=AttackTreeNode(
+            goal="r", type="OR", children=[
+                AttackTreeNode(goal="leaf A", type="LEAF", mitigated=True,
+                               mitigatedBy="guard X"),
+                AttackTreeNode(goal="leaf B", type="LEAF", mitigated=True,
+                               mitigatedBy="guard X"),
+            ]))]
+        hyps = derive_threat_hypotheses(trees)
+        inv = [h for h in hyps if h.testStrategy == "invariant-test"]
+        assert len(inv) == 1
+        assert "guard X" in inv[0].hypothesis
 
 
 
 
 
 
+
+
+
+
+def test_run_medusa_check_non_utf8_config_no_crash(tmp_path):
+    """Regression (#1836 re-review): a non-UTF-8 medusa config must degrade, not
+    raise UnicodeDecodeError (same class as the fixed echidna path)."""
+    from unittest.mock import patch
+
+    from audit_core.phases.p2_threat_modeling.threat_tooling import run_medusa_check
+    (tmp_path / "medusa.json").write_bytes(b'{"x": "\xff\xfe"}')
+    with patch(f"{MOD}.which", return_value="/usr/bin/medusa"):
+        run_medusa_check(tmp_path, tmp_path)  # must not raise

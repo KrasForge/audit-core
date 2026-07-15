@@ -97,13 +97,17 @@ def build_config_graph(
             ))
             seen_ids.add(ovr_id)
 
-            # precedence edge: override beats default
-            edges.append(ConfigEdge(
-                source=def_id,
-                target=ovr_id,
-                edgeType="precedence",
-                label="override beats default",
-            ))
+            # precedence edge: override beats default — only when the default
+            # node actually exists (mirrors the setter-edge endpoint guard
+            # below). An override-only surface has no ::default node, so an
+            # unconditional edge would dangle to a non-existent source.
+            if def_id in seen_ids:
+                edges.append(ConfigEdge(
+                    source=def_id,
+                    target=ovr_id,
+                    edgeType="precedence",
+                    label="override beats default",
+                ))
 
         # setter edge
         if s.setter:
@@ -315,7 +319,9 @@ def _gen_library_deregistration(
     annotations: dict[str, str],
 ) -> list[ConfigScenario]:
     """Library deregistration while packets are pending."""
-    # Trigger if any surface references a lib that has no override (could be deregistered)
+    # Trigger if any surface references a message library (by name) — a
+    # registered lib can be deregistered while packets are still in-flight,
+    # regardless of whether an override is present.
     lib_surfaces = [s for s in surfaces if "lib" in s.name.lower()]
     if not lib_surfaces:
         return []
@@ -579,7 +585,12 @@ def _render_markdown(report: ConfigInteractionReport) -> str:
     lines.append("")
 
     # ── Risky setter table
-    risky_setters = [n for n in report.nodes if not n.trusted]
+    # Only actual setter nodes belong here — synthetic override *value* nodes
+    # (id "<surface>::override", e.g. nodeType "oapp-override") are also
+    # untrusted but are config values, not setters, so they must be excluded.
+    risky_setters = [
+        n for n in report.nodes if n.id.startswith("setter::") and not n.trusted
+    ]
     lines.append("## Risky Setters")
     lines.append("")
     if risky_setters:

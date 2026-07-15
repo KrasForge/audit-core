@@ -132,14 +132,17 @@ def run_threagile(
     if risk_json.exists():
         try:
             risks = json.loads(risk_json.read_text())
-            for risk in (risks if isinstance(risks, list) else risks.get("risks", [])):
+            items = risks if isinstance(risks, list) else risks.get("risks", [])
+            for risk in items:
+                if not isinstance(risk, dict):
+                    continue  # off-shape entry (scalar / null) — skip, don't crash
                 clusters.append(RiskCluster(
                     name=risk.get("title", risk.get("id", "")),
                     description=risk.get("description", ""),
                     risks=[risk.get("severity", "")],
                     relatedBoundaries=[risk.get("most_relevant_technical_asset", "")],
                 ))
-        except (json.JSONDecodeError, OSError):
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError, AttributeError, TypeError):
             _log("failed to parse threagile risks.json")
 
     _log(f"threagile produced {len(clusters)} risk clusters")
@@ -304,7 +307,10 @@ def run_echidna_config(
     info_lines = ["=== Echidna Configuration ===", ""]
     if config_file:
         info_lines.append(f"Config: {config_file}")
-        info_lines.append(config_file.read_text())
+        try:
+            info_lines.append(config_file.read_text(errors="replace"))
+        except OSError:
+            pass
     info_lines.append(f"Has property functions: {has_properties}")
 
     combined = "\n".join(info_lines)
@@ -437,14 +443,17 @@ def run_stride_gpt(
     if threats_file.exists():
         try:
             threats = json.loads(threats_file.read_text())
-            for t in (threats if isinstance(threats, list) else threats.get("threats", [])):
+            items = threats if isinstance(threats, list) else threats.get("threats", [])
+            for t in items:
+                if not isinstance(t, dict):
+                    continue  # off-shape entry (scalar / null) — skip, don't crash
                 clusters.append(RiskCluster(
                     name=t.get("title", t.get("threat", "")),
                     description=t.get("description", ""),
                     risks=[t.get("category", t.get("stride_category", ""))],
                     relatedBoundaries=[t.get("component", "")],
                 ))
-        except (json.JSONDecodeError, OSError):
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError, AttributeError, TypeError):
             _log("failed to parse stride-gpt output")
 
     _log(f"stride-gpt produced {len(clusters)} threat clusters")
@@ -485,7 +494,7 @@ _STRIDE_MATRIX: list[tuple[str, str, str, str, tuple[str, ...]]] = [
         "setters, donation/price skew, delegatecall storage collision, or "
         "unvalidated oracle input",
         (
-            "set", "setter", "param", "config", "oracle", "price", "ratio",
+            "setter", "param", "config", "oracle", "price", "ratio",
             "donation", "balance", "delegatecall", "storage", "reserve",
             "totalassets", "totalsupply", "supply", "mint", "accounting",
             "state", "value", "data", "token", "asset", "fee", "rate",
@@ -770,7 +779,7 @@ def run_medusa_check(
     if config_file:
         info_lines.append(f"Config: {config_file}")
         try:
-            info_lines.append(config_file.read_text())
+            info_lines.append(config_file.read_text(errors="replace"))
         except OSError:
             pass
     info_lines.append(f"Has property functions: {has_properties}")
@@ -813,7 +822,7 @@ def run_ityfuzz_check(
     if config_file:
         info_lines.append(f"Config: {config_file}")
         try:
-            info_lines.append(config_file.read_text())
+            info_lines.append(config_file.read_text(errors="replace"))
         except OSError:
             pass
     info_lines.append(f"Solidity source available: {has_sol}")
@@ -951,10 +960,6 @@ def _leaf(goal: str, *, feasibility: str = "", mitigated: bool = False) -> Attac
     return AttackTreeNode(
         goal=goal, type="LEAF", feasibility=feasibility, mitigated=mitigated,
     )
-
-
-def _defense(goal: str) -> AttackTreeNode:
-    return AttackTreeNode(goal=goal, type="DEFENSE", mitigated=True)
 
 
 def _or(goal: str, children: list[AttackTreeNode], **kw: object) -> AttackTreeNode:
@@ -1195,9 +1200,9 @@ def _detect_protocol_types(
 
     # From trust boundaries / risk clusters
     all_text = " ".join(
-        b.get("name", "") for b in trust_boundaries
+        b.get("name", "") for b in trust_boundaries if isinstance(b, dict)
     ) + " " + " ".join(
-        c.get("name", "") for c in risk_clusters
+        c.get("name", "") for c in risk_clusters if isinstance(c, dict)
     )
     lower_text = all_text.lower()
     if "governance" in lower_text and "governance" not in types:
@@ -1254,6 +1259,7 @@ def _annotate_defenses(
     boundary_defenses = [
         (b.get("name", ""), (b.get("validation", "") or "").lower())
         for b in trust_boundaries
+        if isinstance(b, dict)
     ]
 
     for child in tree.children:
@@ -1279,6 +1285,8 @@ def _build_boundary_tree(trust_boundaries: list[dict]) -> AttackTree | None:
     """Build an additional tree from trust boundaries that don't match templates."""
     unmatched: list[AttackTreeNode] = []
     for b in trust_boundaries:
+        if not isinstance(b, dict):
+            continue
         name = b.get("name", "")
         risk = b.get("riskLevel", "")
         if not name:
@@ -1576,13 +1584,16 @@ def derive_threat_hypotheses(trees: list[AttackTree]) -> list[Hypothesis]:
                 feasibility=feasibility,
             ))
 
-    # Shared defense → invariant. Sorted for determinism.
+    # Shared defense → invariant. Sorted for determinism. Dedup goals *before*
+    # the >= 2 threshold so a single unique path mitigated twice (e.g. the same
+    # leaf in two trees) does not spuriously promote to an invariant.
     for defense, leaves in sorted(defense_leaves.items()):
-        if len(leaves) < 2:
+        unique_leaves = list(dict.fromkeys(leaves))
+        if len(unique_leaves) < 2:
             continue
         text = (
             f"Invariant: defense '{defense}' must hold on every path "
-            f"(mitigates: {'; '.join(dict.fromkeys(leaves))})"
+            f"(mitigates: {'; '.join(unique_leaves)})"
         )
         key = text.strip().lower()
         if key in seen:

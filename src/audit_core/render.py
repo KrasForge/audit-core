@@ -1130,17 +1130,17 @@ def _render_vm_semantic_diff(d: dict) -> str:
     src = d.get("source", {})
     dst = d.get("dest", {})
     if src.get("chain") or dst.get("chain"):
-        parts.append(f"**Source:** {src.get('chain', '')} ({src.get('vm', '')})")
-        parts.append(f"**Dest:** {dst.get('chain', '')} ({dst.get('vm', '')})")
+        parts.append(f"**Source:** {src.get('chain', '')}")
+        parts.append(f"**Dest:** {dst.get('chain', '')}")
 
     mismatches = d.get("mismatches", [])
     if mismatches:
         parts.append(_h2(f"Mismatches ({len(mismatches)})"))
         parts.append(_table(
-            ["Category", "Source", "Dest", "Risk", "Note"],
-            [[m.get("category", ""), m.get("sourceValue", ""),
-              m.get("destValue", ""), m.get("risk", ""),
-              m.get("note", "")] for m in mismatches],
+            ["Category", "Source", "Dest", "Risk", "Difference"],
+            [[m.get("category", ""), m.get("sourceEnv", ""),
+              m.get("destEnv", ""), str(m.get("riskScore", "")),
+              m.get("difference", "")] for m in mismatches],
         ))
 
     invs = d.get("suggestedInvariants", [])

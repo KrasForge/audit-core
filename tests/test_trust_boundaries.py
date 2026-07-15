@@ -10,6 +10,7 @@ from audit_core.models import ThreatModel, TrustBoundary
 from audit_core.phases.p2_threat_modeling.trust_boundaries import (
     _boundaries_from_actors,
     _boundaries_from_attack_surface,
+    _boundaries_from_chain_checks,
     _boundaries_from_fingerprint,
     _boundaries_from_soroban_patterns,
     _dedup_boundaries,
@@ -510,6 +511,87 @@ class TestSorobanOrchestrator:
         )
         names = [b.name.lower() for b in result.trustBoundaries]
         assert any("push0" in n or "evm" in n for n in names)
+
+
+# ── #1842: null-handling on foreign / malformed JSON ────────────────────────
+
+
+class TestNullHandling:
+    """``.get(k, default)`` returns the default only when the key is *absent*;
+    an explicit ``"key": null`` returns None. The Soroban / chain-check paths
+    used present-but-null values directly (``.lower()``, ``> 0``, ``len()``),
+    crashing where the actors path guards the same shape. Guard them. (#1842)
+    """
+
+    # authModel (:318) — mirrors the actors-path guard
+    def test_soroban_authmodel_null_does_not_crash(self):
+        result = _boundaries_from_soroban_patterns({}, {"authModel": None}, {})
+        assert isinstance(result, list)
+
+    def test_soroban_authmodel_null_skips_require_auth_branch(self):
+        # A null authModel must be treated like an absent one: the require_auth
+        # boundary does not fire even when missingAuthFunctions is populated.
+        result = _boundaries_from_soroban_patterns(
+            {}, {"authModel": None, "missingAuthFunctions": ["deposit"]}, {},
+        )
+        assert not any("require_auth" in b.name.lower() for b in result)
+
+    # storagePatterns temporary / persistent (:288-289) and null container
+    def test_soroban_storage_values_null_does_not_crash(self):
+        fp = {"storagePatterns": {"temporary": None, "persistent": None}}
+        result = _boundaries_from_soroban_patterns(fp, {}, {})
+        # null counts behave like zero → no TTL boundary, no `None > 0` crash
+        assert not any(
+            "ttl" in b.name.lower() or "storage" in b.name.lower() for b in result
+        )
+
+    def test_soroban_storage_container_null_does_not_crash(self):
+        # The whole storagePatterns object is null.
+        result = _boundaries_from_soroban_patterns({"storagePatterns": None}, {}, {})
+        assert isinstance(result, list)
+
+    def test_soroban_storage_temporary_null_persistent_real(self):
+        # temporary null but persistent a real count → TTL boundary still fires.
+        fp = {
+            "storagePatterns": {"temporary": None, "persistent": 3},
+            "unusualPatterns": [],
+        }
+        result = _boundaries_from_soroban_patterns(fp, {}, {})
+        assert any(
+            "ttl" in b.name.lower() or "storage" in b.name.lower() for b in result
+        )
+
+    # targetChains (:200) — len(None) guard
+    def test_chain_checks_target_chains_null_does_not_crash(self):
+        result = _boundaries_from_chain_checks(
+            {}, {"chainChecks": {"push0Risk": True, "targetChains": None}},
+        )
+        # push0 boundary still fires, no multi-chain boundary, no len(None) crash
+        assert any("push0" in b.crossingData.lower() for b in result)
+        assert not any("multi-chain" in b.name.lower() for b in result)
+
+    def test_chain_checks_target_chains_null_via_orchestrator(self, tmp_path):
+        fp = {"chainChecks": {"push0Risk": True, "targetChains": None}}
+        result = run_trust_boundaries(tmp_path, {}, fp, {}, {}, output_dir=tmp_path)
+        names = [b.name.lower() for b in result.trustBoundaries]
+        assert any("push0" in n or "evm" in n for n in names)
+        assert not any("multi-chain" in n for n in names)
+
+    def test_soroban_orchestrator_all_null_shapes(self, tmp_path):
+        # End-to-end: a foreign Soroban artifact with every named field null must
+        # not crash the orchestrator.
+        fp = {
+            "storagePatterns": None,
+            "unusualPatterns": [],
+            "panicCount": 0,
+            "unwrapCount": 0,
+        }
+        actors = {"authModel": None, "missingAuthFunctions": None}
+        result = run_trust_boundaries(
+            tmp_path, actors, fp, {}, {},
+            environment={"framework": "soroban"}, output_dir=tmp_path,
+        )
+        assert isinstance(result, ThreatModel)
 
 
 # ── CLI ────────────────────────────────────────────────────────────────────

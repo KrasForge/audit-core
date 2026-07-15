@@ -197,7 +197,9 @@ def _boundaries_from_chain_checks(
                 assumptions=["Sequencer is honest and available"],
                 riskLevel="high",
             ))
-        chains = cc.get("targetChains", [])
+        # ``.get(k, [])`` only defaults when the key is *absent*; an explicit
+        # ``targetChains: null`` returns None and would crash ``len()``. Coerce.
+        chains = cc.get("targetChains") or []
         if len(chains) > 1:
             results.append(TrustBoundary(
                 name="Protocol ↔ multi-chain EVM divergence",
@@ -284,9 +286,12 @@ def _boundaries_from_soroban_patterns(
         ))
 
     # Ledger storage TTL expiry
-    storage_patterns = fingerprint.get("storagePatterns", {})
-    has_temporary = storage_patterns.get("temporary", 0) > 0
-    has_persistent = storage_patterns.get("persistent", 0) > 0
+    # ``.get(k, default)`` only defaults when the key is *absent*; an explicit
+    # null (``storagePatterns: null`` or ``temporary: null``) returns None and
+    # would crash the ``> 0`` comparison. Coerce container and values.
+    storage_patterns = fingerprint.get("storagePatterns") or {}
+    has_temporary = (storage_patterns.get("temporary") or 0) > 0
+    has_persistent = (storage_patterns.get("persistent") or 0) > 0
     has_ttl = any("ttl" in p.lower() or "extend_ttl" in p.lower() for p in unusual)
     if has_temporary or has_persistent:
         assumptions = []
@@ -313,8 +318,10 @@ def _boundaries_from_soroban_patterns(
             riskLevel="high" if total_panic > 5 else "medium",
         ))
 
-    # require_auth coverage
-    auth_model = actors.get("authModel", "")
+    # require_auth coverage — mirror the actors-path guard: ``.get(k, "")``
+    # returns None (not the default) for ``authModel: null``, so ``.lower()``
+    # would crash. Coerce to "" first.
+    auth_model = actors.get("authModel") or ""
     if "require_auth" in auth_model.lower():
         missing_auth = actors.get("missingAuthFunctions", [])
         if missing_auth:

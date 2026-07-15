@@ -61,6 +61,24 @@ def _register(fn: _ScenarioGen) -> _ScenarioGen:
     return fn
 
 
+# ── Scenario-shape discriminators ────────────────────────────────────────
+# assumption-liveness, oapp-integration-misuse and config-interaction reports
+# all serialise their scenario lists under the *same* "scenarios" key, so a
+# generator cannot tell them apart by key name. Route each scenario to the
+# generator that owns its shape via fields unique to that report's dataclass
+# (an ``asdict`` artefact always emits every field of its model). (#1809)
+_OAPP_MARKERS = (
+    "targetHook", "faultClass", "violatedAssumption",
+    "protocolConsequence", "oappConsequence", "recommendedHarness",
+)
+_CONFIG_MARKERS = ("failureMode", "affectedModules", "invariantTest", "hypothesis")
+
+
+def _has_any_key(sc: dict, keys: tuple[str, ...]) -> bool:
+    """True if ``sc`` carries any of ``keys`` — used to route by scenario shape."""
+    return any(k in sc for k in keys)
+
+
 @_register
 def _gen_from_liveness_scenarios(
     artifacts: list[dict],
@@ -70,8 +88,17 @@ def _gen_from_liveness_scenarios(
     harnesses: list[HarnessScenario] = []
     for art in artifacts:
         scenarios = art.get("scenarios", [])
+        if not isinstance(scenarios, list):
+            # A malformed prior artifact ({"scenarios": null | 5}) must not
+            # abort every generator — degrade like the five siblings. (#1809)
+            continue
         for sc in scenarios:
             if not isinstance(sc, dict):
+                continue
+            # oapp-integration-misuse and config-interaction reports also
+            # serialise under "scenarios"; route those to their own
+            # generators instead of mislabeling them here. (#1809)
+            if _has_any_key(sc, _OAPP_MARKERS) or _has_any_key(sc, _CONFIG_MARKERS):
                 continue
             sid = sc.get("id", "unknown")
             title = sc.get("title", sid)
@@ -105,33 +132,48 @@ def _gen_from_oapp_misuse(
     """Generate harnesses from OApp integration misuse scenarios."""
     harnesses: list[HarnessScenario] = []
     for art in artifacts:
-        # Read only this generator's own key — no generic "scenarios" fallback,
-        # which made an assumption-liveness artifact (canonical key "scenarios")
-        # emit mislabeled H-oapp-* harnesses too. (#992)
-        scenarios = art.get("hostileScenarios", [])
-        if not isinstance(scenarios, list):
-            continue
-        for sc in scenarios:
-            if not isinstance(sc, dict):
+        # OAppIntegrationReport serialises its MisuseScenario list under the
+        # shared "scenarios" key (models.py), so consume that key but keep only
+        # oapp-shaped entries — an assumption-liveness scenario under the same
+        # key must not become a mislabeled H-oapp-*. "hostileScenarios" is kept
+        # as a back-compat alias (never emitted by producers). (#1809, #992)
+        real = art.get("scenarios", [])
+        legacy = art.get("hostileScenarios", [])
+        for source, require_marker in ((real, True), (legacy, False)):
+            if not isinstance(source, list):
                 continue
-            sid = str(sc.get("id", sc.get("title", "oapp-unknown")))
-            title = sc.get("title", sid)
-            severity = sc.get("severity", "medium")
-            harnesses.append(HarnessScenario(
-                id=f"H-oapp-{sid}",
-                title=f"Harness: {title}",
-                category="oapp-misuse",
-                severity=severity,
-                setupSteps=["Deploy OApp with test configuration",
-                            f"Set up {inp.protocol or 'protocol'} endpoint mock"],
-                actionSteps=[f"Execute hostile scenario: {title}"],
-                assertionSteps=sc.get("recommendedTests",
-                                      [f"Verify protocol rejects or handles: {title}"]),
-                preConditions=sc.get("assumptions", []),
-                sourcePhase="oapp-integration-misuse",
-                sourceArtifact=sid,
-                framework=inp.framework,
-            ))
+            for sc in source:
+                if not isinstance(sc, dict):
+                    continue
+                if require_marker and not _has_any_key(sc, _OAPP_MARKERS):
+                    continue
+                sid = str(sc.get("id", sc.get("title", "oapp-unknown")))
+                title = sc.get("title", sid)
+                severity = sc.get("severity", "medium")
+                pre = sc.get("preconditions")
+                if not isinstance(pre, list):
+                    pre = sc.get("assumptions", [])
+                if not isinstance(pre, list):
+                    pre = []
+                tests = sc.get("recommendedTests")
+                if not isinstance(tests, list) or not tests:
+                    harness = sc.get("recommendedHarness")
+                    tests = ([harness] if isinstance(harness, str) and harness
+                             else [f"Verify protocol rejects or handles: {title}"])
+                harnesses.append(HarnessScenario(
+                    id=f"H-oapp-{sid}",
+                    title=f"Harness: {title}",
+                    category="oapp-misuse",
+                    severity=severity,
+                    setupSteps=["Deploy OApp with test configuration",
+                                f"Set up {inp.protocol or 'protocol'} endpoint mock"],
+                    actionSteps=[f"Execute hostile scenario: {title}"],
+                    assertionSteps=tests,
+                    preConditions=pre,
+                    sourcePhase="oapp-integration-misuse",
+                    sourceArtifact=sid,
+                    framework=inp.framework,
+                ))
     return harnesses
 
 
@@ -142,17 +184,41 @@ def _gen_from_config_interactions(
 ) -> list[HarnessScenario]:
     """Generate harnesses from config interaction conflicts."""
     harnesses: list[HarnessScenario] = []
+    # Run-global counter so ids stay unique across artifacts that share a key
+    # (per-artifact enumerate collided at H-cfg-0, H-cfg-1, ...). (#1809)
+    idx = 0
     for art in artifacts:
+        # ConfigInteractionReport serialises under "scenarios" +
+        # "suspiciousTransitions" (models.py); "conflicts" is kept as a
+        # back-compat alias. Route the shared "scenarios" key by shape. (#1809)
+        rows: list[tuple[str, dict]] = []
+        scenarios = art.get("scenarios", [])
+        if isinstance(scenarios, list):
+            for sc in scenarios:
+                if isinstance(sc, dict) and _has_any_key(sc, _CONFIG_MARKERS):
+                    rows.append(("scenario", sc))
+        transitions = art.get("suspiciousTransitions", [])
+        if isinstance(transitions, list):
+            for tr in transitions:
+                if isinstance(tr, dict):
+                    rows.append(("transition", tr))
         conflicts = art.get("conflicts", [])
-        if not isinstance(conflicts, list):
-            continue
-        for i, conflict in enumerate(conflicts):
-            if not isinstance(conflict, dict):
-                continue
-            desc = str(conflict.get("description", conflict.get("conflict", f"conflict-{i}")))
-            severity = conflict.get("severity", "medium")
+        if isinstance(conflicts, list):
+            for cf in conflicts:
+                if isinstance(cf, dict):
+                    rows.append(("conflict", cf))
+
+        for kind, row in rows:
+            if kind == "transition":
+                desc = str(row.get("risk") or row.get("changedSurface")
+                           or row.get("inFlightImpact") or f"transition-{idx}")
+            else:
+                desc = str(row.get("description") or row.get("conflict")
+                           or row.get("failureMode") or f"conflict-{idx}")
+            severity = row.get("severity", "medium")
+            src_id = str(row.get("id") or f"{kind}-{idx}")
             harnesses.append(HarnessScenario(
-                id=f"H-cfg-{i}",
+                id=f"H-cfg-{idx}",
                 title=f"Harness: config conflict — {desc[:60]}",
                 category="config-conflict",
                 severity=severity,
@@ -161,9 +227,10 @@ def _gen_from_config_interactions(
                 actionSteps=[f"Trigger config conflict: {desc}"],
                 assertionSteps=[f"Verify conflict is detected or handled: {desc}"],
                 sourcePhase="config-interaction",
-                sourceArtifact=f"conflict-{i}",
+                sourceArtifact=src_id,
                 framework=inp.framework,
             ))
+            idx += 1
     return harnesses
 
 
@@ -174,19 +241,21 @@ def _gen_from_message_lifecycle(
 ) -> list[HarnessScenario]:
     """Generate harnesses from message lifecycle edge cases."""
     harnesses: list[HarnessScenario] = []
+    # Run-global counter so ids stay unique across multiple artifacts. (#1809)
+    idx = 0
     for art in artifacts:
         # Only this generator's own key — no generic "scenarios" fallback that
         # would re-emit an assumption-liveness artifact as H-msg-*. (#992)
         edges = art.get("edgeCases", [])
         if not isinstance(edges, list):
             continue
-        for i, edge in enumerate(edges):
+        for edge in edges:
             if not isinstance(edge, dict):
                 continue
-            desc = str(edge.get("description", edge.get("title", f"edge-{i}")))
+            desc = str(edge.get("description", edge.get("title", f"edge-{idx}")))
             severity = edge.get("severity", "medium")
             harnesses.append(HarnessScenario(
-                id=f"H-msg-{i}",
+                id=f"H-msg-{idx}",
                 title=f"Harness: message edge — {desc[:60]}",
                 category="message-lifecycle",
                 severity=severity,
@@ -195,9 +264,10 @@ def _gen_from_message_lifecycle(
                 actionSteps=[f"Trigger edge case: {desc}"],
                 assertionSteps=[f"Verify message lifecycle handles: {desc}"],
                 sourcePhase="message-lifecycle",
-                sourceArtifact=f"edge-{i}",
+                sourceArtifact=f"edge-{idx}",
                 framework=inp.framework,
             ))
+            idx += 1
     return harnesses
 
 
@@ -208,17 +278,19 @@ def _gen_from_vm_diff(
 ) -> list[HarnessScenario]:
     """Generate harnesses from VM semantic diff mismatches."""
     harnesses: list[HarnessScenario] = []
+    # Run-global counter so ids stay unique across multiple artifacts. (#1809)
+    idx = 0
     for art in artifacts:
         diffs = art.get("diffs", art.get("mismatches", []))
         if not isinstance(diffs, list):
             continue
-        for i, diff in enumerate(diffs):
+        for diff in diffs:
             if not isinstance(diff, dict):
                 continue
-            desc = str(diff.get("description", diff.get("mismatch", f"diff-{i}")))
+            desc = str(diff.get("description", diff.get("mismatch", f"diff-{idx}")))
             severity = diff.get("severity", "medium")
             harnesses.append(HarnessScenario(
-                id=f"H-vm-{i}",
+                id=f"H-vm-{idx}",
                 title=f"Harness: VM mismatch — {desc[:60]}",
                 category="vm-semantic-diff",
                 severity=severity,
@@ -226,9 +298,10 @@ def _gen_from_vm_diff(
                 actionSteps=[f"Exercise boundary: {desc}"],
                 assertionSteps=[f"Verify consistent behavior across VMs: {desc}"],
                 sourcePhase="vm-semantic-diff",
-                sourceArtifact=f"diff-{i}",
+                sourceArtifact=f"diff-{idx}",
                 framework=inp.framework,
             ))
+            idx += 1
     return harnesses
 
 
@@ -239,17 +312,19 @@ def _gen_from_state_machine(
 ) -> list[HarnessScenario]:
     """Generate harnesses from state machine analysis risks."""
     harnesses: list[HarnessScenario] = []
+    # Run-global counter so ids stay unique across multiple artifacts. (#1809)
+    idx = 0
     for art in artifacts:
         risks = art.get("risks", [])
         if not isinstance(risks, list):
             continue
-        for i, risk in enumerate(risks):
+        for risk in risks:
             if not isinstance(risk, dict):
                 continue
             cat = risk.get("category", "")
             sev = risk.get("severity", "medium")
             func = risk.get("function", "unknown")
-            desc = risk.get("description", f"state-machine-risk-{i}")
+            desc = risk.get("description", f"state-machine-risk-{idx}")
             from_st = risk.get("fromState", "*")
             to_st = risk.get("toState", "")
             contract = risk.get("contract", "")
@@ -273,7 +348,7 @@ def _gen_from_state_machine(
                 assertion.append("Assert unauthorized caller is reverted")
 
             harnesses.append(HarnessScenario(
-                id=f"H-sm-{i}",
+                id=f"H-sm-{idx}",
                 title=f"Harness: state-machine {cat} — {func}",
                 category="state-machine",
                 severity=sev,
@@ -281,9 +356,10 @@ def _gen_from_state_machine(
                 actionSteps=action,
                 assertionSteps=assertion,
                 sourcePhase="state-machine-analysis",
-                sourceArtifact=f"risk-{i}",
+                sourceArtifact=f"risk-{idx}",
                 framework=inp.framework,
             ))
+            idx += 1
     return harnesses
 
 

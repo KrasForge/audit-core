@@ -30,6 +30,15 @@ ACTORS_SINGLE = {"actors": [
     {"name": "Owner", "trustLevel": "trusted", "powers": ["upgrade"], "type": "admin"},
 ]}
 
+# Two pairs of actors sharing a name — these previously slugged to identical
+# hypothesis ids (e.g. both "Admin" → adv-22.3-admin / adv-22.8-admin).
+ACTORS_DUP = {"actors": [
+    {"name": "Admin", "trustLevel": "trusted", "powers": ["setFee"], "type": "admin"},
+    {"name": "Admin", "trustLevel": "trusted", "powers": ["upgrade"], "type": "admin"},
+    {"name": "User", "trustLevel": "untrusted", "powers": ["deposit"], "type": "user"},
+    {"name": "User", "trustLevel": "untrusted", "powers": ["deposit"], "type": "user"},
+]}
+
 _ALLOWED_ROWS = {"22.3", "22.6", "22.8"}
 
 
@@ -115,6 +124,34 @@ def test_direct_custody_makes_principal_agent_quantifiable(tmp_path):
     assert pa
     assert all(h["estProfit"] >= 0.6 for h in pa)
     assert any("handoff=" in h["reviewRef"] for h in pa)
+
+
+def test_duplicate_actor_names_get_unique_ids(tmp_path):
+    # Two "Admin" and two "User" actors must not collide to identical ids.
+    r = run_adversary_hypotheses(tmp_path, actors=ACTORS_DUP)
+    ids = [h["id"] for h in r["hypotheses"]]
+    assert ids  # non-empty
+    assert len(ids) == len(set(ids))  # every id is unique
+    # the disambiguated id stays embedded in its review pointer
+    for h in r["hypotheses"]:
+        assert h["id"] in h["reviewRef"]
+    # within the collusion lens the two Admins / two Users take an index suffix
+    collusion_ids = {h["id"] for h in r["hypotheses"] if h["lens"] == "collusion"}
+    assert collusion_ids == {
+        "adv-22.3-admin", "adv-22.3-admin-2",
+        "adv-22.3-user", "adv-22.3-user-2",
+    }
+
+
+def test_uniquify_disambiguates_repeats():
+    from audit_core.phases.p2_threat_modeling.adversary_hypotheses import _uniquify
+
+    seen: set[str] = set()
+    assert _uniquify("admin", seen) == "admin"
+    assert _uniquify("admin", seen) == "admin-2"
+    assert _uniquify("admin", seen) == "admin-3"
+    # a name that already slugs to the suffixed form still stays collision-free
+    assert _uniquify("admin-2", seen) == "admin-2-2"
 
 
 # ── schema round-trip ────────────────────────────────────────────────────────
