@@ -495,12 +495,16 @@ def run_phase3_synthesis(
     unprotected_fan_in: list[dict] = []
     taint_flows_corroborated: list[dict] = []
     dead_code_security_context: list[dict] = []
+    access_paths_in_custody: list[dict] = []
+    reentrancy_paths_corroborated: list[dict] = []
 
     if graph_analysis:
         _log("running graph synthesis")
         from audit_core.phases.p1_fingerprinting.graph_analysis import (
+            correlate_reentrancy_paths_with_triage,
             correlate_taint_flows_with_triage,
             cross_ref_cfg_hotspots_with_triage,
+            find_access_paths_in_custody,
             find_dead_code_in_security_context,
             find_hook_custody_risks,
             find_ro_reentrancy_with_triage,
@@ -516,6 +520,10 @@ def run_phase3_synthesis(
         unprotected_fan_in = find_unprotected_fan_in_with_custody(graph_analysis, value_flow)
         taint_flows_corroborated = correlate_taint_flows_with_triage(graph_analysis, triage)
         dead_code_security_context = find_dead_code_in_security_context(graph_analysis, triage)
+        access_paths_in_custody = find_access_paths_in_custody(graph_analysis, value_flow)
+        reentrancy_paths_corroborated = correlate_reentrancy_paths_with_triage(
+            graph_analysis, triage
+        )
 
     # ── triage stats summary ─────────────────────────────────────────
     triage_stats = {
@@ -567,6 +575,8 @@ def run_phase3_synthesis(
         "unprotectedFanInCustody": unprotected_fan_in,
         "taintFlowsCorroborated": taint_flows_corroborated,
         "deadCodeSecurityContext": dead_code_security_context,
+        "accessPathsInCustody": access_paths_in_custody,
+        "reentrancyPathsCorroborated": reentrancy_paths_corroborated,
         "notes": "",
     }
 

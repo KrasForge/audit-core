@@ -11,11 +11,13 @@ against existing pipeline artifacts.
 from __future__ import annotations
 
 import re
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from audit_core.models import (
+    AccessControlPath,
     AuthTraitEntry,
     AuthTraitGraph,
     CallbackPattern,
@@ -42,6 +44,7 @@ from audit_core.models import (
     FanMetric,
     GraphAnalysis,
     GraphExternalCall,
+    GuardDominatorVerdict,
     HookInventoryEntry,
     InheritanceGraphFacts,
     InteractionChain,
@@ -54,9 +57,12 @@ from audit_core.models import (
     ReachabilityEntry,
     ReadOnlyReentrancyDirtyWindow,
     ReadOnlyReentrancyEntry,
+    ReentrancyPath,
+    SensitiveSink,
     SequenceCall,
     SequenceDiagramFacts,
     StaleEntry,
+    SubsystemCluster,
     TaintedValueFlow,
     TraitAnalysis,
     TraitHierarchyFacts,
@@ -395,8 +401,6 @@ def compute_centrality_scores(
         rng = random.Random(len(all_nodes))
         sources = rng.sample(all_nodes, min(200, len(all_nodes)))
 
-    from collections import deque
-
     for s in sources:
         # BFS from s
         stack: list[str] = []
@@ -438,6 +442,9 @@ def compute_centrality_scores(
     for node in betweenness:
         betweenness[node] *= norm
 
+    # ── PageRank (systemic importance; power iteration, damping 0.85) ──
+    pagerank = _compute_pagerank(adj, degrees)
+
     # ── Build CentralityScore list ─────────────────────────────────────
     max_degree = max((fi + fo for fi, fo in degrees.values()), default=1) or 1
     scores: list[CentralityScore] = []
@@ -462,6 +469,7 @@ def compute_centrality_scores(
             outDegree=fo,
             degreeCentrality=round(dc, 4),
             betweenness=round(bw, 6),
+            pageRank=round(pagerank.get(node, 0.0), 6),
             rank=0,
             classification=classification,
         ))
@@ -472,6 +480,47 @@ def compute_centrality_scores(
         sc.rank = i + 1
 
     return scores
+
+
+def _compute_pagerank(
+    adj: dict[str, list[str]],
+    degrees: dict[str, tuple[int, int]],
+    *,
+    damping: float = 0.85,
+    max_iter: int = 100,
+    tol: float = 1.0e-9,
+) -> dict[str, float]:
+    """PageRank via power iteration (deterministic, unweighted directed graph).
+
+    Complements degree/betweenness centrality: a function ranked highly by
+    PageRank is called by many *important* callers, not merely many callers —
+    the systemically load-bearing nodes whose compromise ripples furthest.
+    Dangling nodes (out-degree 0) redistribute their mass uniformly.
+    """
+    nodes = sorted(degrees.keys())
+    n = len(nodes)
+    if n == 0:
+        return {}
+    rank = dict.fromkeys(nodes, 1.0 / n)
+    base = (1.0 - damping) / n
+    for _ in range(max_iter):
+        dangling = damping * sum(
+            rank[nd] for nd in nodes if not adj.get(nd)
+        ) / n
+        nxt = {nd: base + dangling for nd in nodes}
+        for src in nodes:
+            targets = adj.get(src, [])
+            if not targets:
+                continue
+            share = damping * rank[src] / len(targets)
+            for tgt in targets:
+                if tgt in nxt:
+                    nxt[tgt] += share
+        delta = sum(abs(nxt[nd] - rank[nd]) for nd in nodes)
+        rank = nxt
+        if delta < tol:
+            break
+    return rank
 
 
 def tarjan_scc(adj: dict[str, list[str]]) -> list[list[str]]:
@@ -2968,6 +3017,688 @@ def analyze_dead_code_hotspots(
     return results
 
 
+# ── Access-control & reentrancy path analysis ──────────────────────────────
+#
+# Four graph-security analyses that stitch the source-level guard/sink facts
+# onto the call graph:
+#   1. access-control reachability — guard-free path from a public entry to a
+#      privileged/dangerous sink;
+#   2. guard-dominator verdicts    — does a guard dominate *every* path to a
+#      sink (a true choke-point) or is it bypassable;
+#   3. cross-function reentrancy    — a shared-state write after external
+#      execution reachable from an unguarded public entry (CEI violation that
+#      spans function/contract boundaries);
+#   4. subsystem detection          — tightly-coupled function clusters, a
+#      review-lane scoping aid.
+
+# Access-control modifiers (caller restriction). `only<X>` is the dominant
+# convention; a denylist drops look-alikes that restrict *context*, not caller.
+_RE_ONLY_MODIFIER = re.compile(r"\bonly[A-Z]\w*")
+_ACCESS_MODIFIER_DENY = frozenset({"onlyInitializing", "onlyProxy"})
+_ACCESS_EXTRA_MODIFIERS = frozenset({
+    "auth", "restricted", "requiresAuth", "authorized", "requiresRole",
+    "adminOnly", "ownerOnly", "governanceOnly",
+})
+_RE_ACCESS_BODY = re.compile(
+    r"require\s*\(\s*msg\.sender\s*==|"
+    r"\bhasRole\s*\(|\b_checkRole\s*\(|\b_checkOwner\s*\(|"
+    r"if\s*\(\s*msg\.sender\s*!=|"
+    r"_msgSender\(\)\s*==\s*owner",
+)
+
+# Indexed (mapping / array) state write: ``bal[x] = v`` / ``bal[x] += v``.
+# _RE_STATE_WRITE only catches scalar ``x = v``, so mapping writes — the common
+# case in accounting code — were invisible to the reentrancy path analysis.
+_RE_STATE_WRITE_INDEXED = re.compile(
+    r"\b(\w+)\s*\[[^\]]*\]\s*(?:=(?!=)|(?:\+|-|\*|/|%|\||\&|\^)=)",
+)
+
+# Sensitive-sink categories, most-dangerous first (used for risk ordering).
+_SINK_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("delegatecall", re.compile(r"\.delegatecall\s*[({]")),
+    ("selfdestruct", re.compile(r"\bselfdestruct\s*\(|\bsuicide\s*\(")),
+    ("upgrade", re.compile(
+        r"\b_authorizeUpgrade\b|\bupgradeTo(?:AndCall)?\s*\(|"
+        r"\b_upgradeToAndCall\b|\bsetImplementation\s*\(|"
+        r"\b_setImplementation\s*\(",
+    )),
+    ("privilege-grant", re.compile(
+        r"\b_?grantRole\s*\(|\b_setupRole\s*\(|\b_?transferOwnership\s*\(|"
+        r"\bsetOwner\s*\(|\b_setRoleAdmin\s*\(|\brenounceOwnership\s*\(",
+    )),
+    ("mint", re.compile(r"\b_mint\s*\(|(?<![.\w])mint\s*\(")),
+    ("arbitrary-call", re.compile(r"\.call\s*\{")),
+]
+
+_SINK_SEVERITY: dict[str, str] = {
+    "delegatecall": "critical",
+    "selfdestruct": "critical",
+    "upgrade": "critical",
+    "privilege-grant": "high",
+    "mint": "high",
+    "arbitrary-call": "high",
+}
+
+_SEV_RANK: dict[str, int] = {"critical": 3, "high": 2, "medium": 1, "low": 0}
+
+
+@dataclass
+class _FnProfile:
+    """Source-derived facts about one ``Contract.function`` node."""
+    name: str = ""
+    contract: str = ""
+    visibility: str = ""              # external|public|internal|private
+    isView: bool = False
+    accessGuards: list[str] = field(default_factory=list)
+    reentrancyGuards: list[str] = field(default_factory=list)
+    sinkCategories: list[str] = field(default_factory=list)
+    extCallLines: list[int] = field(default_factory=list)
+    stateWrites: list[tuple[str, int]] = field(default_factory=list)
+    internalCalls: list[tuple[str, int]] = field(default_factory=list)
+
+    @property
+    def isEntry(self) -> bool:
+        return self.visibility in ("external", "public") and not self.isView
+
+    @property
+    def isAccessGuarded(self) -> bool:
+        return bool(self.accessGuards)
+
+    @property
+    def isReentrancyGuarded(self) -> bool:
+        return bool(self.reentrancyGuards)
+
+    @property
+    def makesExternalCall(self) -> bool:
+        return bool(self.extCallLines)
+
+
+def _visibility_of(qualifiers: str) -> str:
+    q = qualifiers.lower()
+    for vis in ("external", "public", "internal", "private"):
+        if re.search(rf"\b{vis}\b", q):
+            return vis
+    return ""
+
+
+def _detect_access_control(qualifiers: str, body: str) -> list[str]:
+    """Detect caller-restricting (authorization) guards on a function."""
+    guards: list[str] = []
+    for m in _RE_ONLY_MODIFIER.finditer(qualifiers):
+        mod = m.group(0)
+        if mod not in _ACCESS_MODIFIER_DENY and mod not in guards:
+            guards.append(mod)
+    for mod in _ACCESS_EXTRA_MODIFIERS:
+        if re.search(rf"\b{re.escape(mod)}\b", qualifiers) and mod not in guards:
+            guards.append(mod)
+    if _RE_ACCESS_BODY.search(body) and "msg.sender-check" not in guards:
+        guards.append("msg.sender-check")
+    return guards
+
+
+def _classify_sink(body: str) -> list[str]:
+    """Return the sensitive-operation categories present in *body*."""
+    cats: list[str] = []
+    for cat, pat in _SINK_PATTERNS:
+        if pat.search(body) and cat not in cats:
+            cats.append(cat)
+    return cats
+
+
+def _contract_state_vars(contract_body: str) -> set[str]:
+    """Extract top-level state-variable names from a contract body."""
+    state_vars: set[str] = set()
+    depth = 0
+    for line in contract_body.splitlines():
+        stripped = line.strip()
+        depth += stripped.count("{") - stripped.count("}")
+        if depth <= 0:
+            sv_m = _RE_STATE_VAR_DECL.match(line)
+            if sv_m:
+                state_vars.add(sv_m.group(1))
+    return state_vars
+
+
+def _build_function_profiles(repo: Path) -> dict[str, _FnProfile]:
+    """Parse in-scope Solidity into per-function guard/sink/flow profiles."""
+    profiles: dict[str, _FnProfile] = {}
+    for sol_file in _collect_sol_files(repo):
+        try:
+            text = sol_file.read_text(errors="replace")
+        except OSError:
+            continue
+        clean = _strip_comments(text)
+        for cm in _RE_CONTRACT_DECL.finditer(clean):
+            contract = cm.group(1)
+            try:
+                brace_pos = clean.index("{", cm.end() - 1)
+            except ValueError:
+                continue
+            body = _extract_brace_block(clean, brace_pos)
+            state_vars = _contract_state_vars(body)
+
+            # Declared function names in this contract (for internal-call
+            # resolution).
+            declared: set[str] = {
+                fm.group(1) for fm in _RE_FUNC_DECL_RELAXED.finditer(body)
+            }
+
+            for fm in _RE_FUNC_DECL_RELAXED.finditer(body):
+                fname = fm.group(1)
+                qualifiers = fm.group(3)
+                try:
+                    fbrace = body.index("{", fm.end() - 1)
+                except ValueError:
+                    continue
+                fbody = _extract_brace_block(body, fbrace)
+                key = f"{contract}.{fname}"
+                prof = _FnProfile(
+                    name=key,
+                    contract=contract,
+                    visibility=_visibility_of(qualifiers),
+                    isView=bool(re.search(r"\b(view|pure)\b", qualifiers.lower())),
+                    accessGuards=_detect_access_control(qualifiers, fbody),
+                    reentrancyGuards=_detect_guards(fbody, body, qualifiers),
+                    sinkCategories=_classify_sink(fbody),
+                )
+                for idx, line in enumerate(fbody.splitlines()):
+                    if _RE_EXTERNAL_CALL.search(line):
+                        prof.extCallLines.append(idx)
+                    is_decl = bool(re.match(
+                        r"^\s*(?:uint|int|address|bool|bytes|string|mapping)",
+                        line,
+                    ))
+                    for wm in _RE_STATE_WRITE.finditer(line):
+                        var = wm.group(1)
+                        if var in state_vars and not is_decl:
+                            prof.stateWrites.append((var, idx))
+                    for wm in _RE_STATE_WRITE_INDEXED.finditer(line):
+                        var = wm.group(1)
+                        if var in state_vars and (var, idx) not in prof.stateWrites:
+                            prof.stateWrites.append((var, idx))
+                    for cmatch in re.finditer(r"(?<![.\w])(\w+)\s*\(", line):
+                        callee = cmatch.group(1)
+                        if callee in declared and callee != fname:
+                            prof.internalCalls.append((f"{contract}.{callee}", idx))
+                # Last profile for a duplicated name wins; acceptable.
+                profiles[key] = prof
+    return profiles
+
+
+def _source_call_adjacency(
+    profiles: dict[str, _FnProfile],
+) -> dict[str, list[str]]:
+    """Within-contract call adjacency derived from resolved internal calls."""
+    adj: dict[str, list[str]] = defaultdict(list)
+    names = set(profiles)
+    for name, prof in profiles.items():
+        adj.setdefault(name, adj[name])
+        for callee, _line in prof.internalCalls:
+            if callee in names and callee not in adj[name]:
+                adj[name].append(callee)
+    return dict(adj)
+
+
+def _merge_adjacency(
+    a: dict[str, list[str]], b: dict[str, list[str]]
+) -> dict[str, list[str]]:
+    """Union two adjacency lists (de-duplicating targets, preserving order)."""
+    merged: dict[str, list[str]] = defaultdict(list)
+    for src in set(a) | set(b):
+        seen: set[str] = set()
+        for tgt in a.get(src, []) + b.get(src, []):
+            if tgt not in seen:
+                seen.add(tgt)
+                merged[src].append(tgt)
+        merged.setdefault(src, merged[src])
+    return dict(merged)
+
+
+def _reverse_reachable(adj: dict[str, list[str]], seeds: set[str]) -> set[str]:
+    """All nodes from which any node in *seeds* is reachable (incl. seeds)."""
+    rev: dict[str, list[str]] = defaultdict(list)
+    for src, targets in adj.items():
+        for tgt in targets:
+            rev[tgt].append(src)
+    visited = set(seeds)
+    queue = deque(seeds)
+    while queue:
+        node = queue.popleft()
+        for pred in rev.get(node, []):
+            if pred not in visited:
+                visited.add(pred)
+                queue.append(pred)
+    return visited
+
+
+def _shortest_path_pruned(
+    adj: dict[str, list[str]],
+    start: str,
+    targets: set[str],
+    blocked: set[str],
+    *,
+    max_nodes: int = 20000,
+) -> dict[str, list[str]]:
+    """BFS from *start* (never entering *blocked* nodes past the start).
+
+    Returns ``{target: shortest_path}`` for every reachable node in *targets*.
+    The start itself is always explored even if blocked.
+    """
+    found: dict[str, list[str]] = {}
+    parent: dict[str, str] = {start: start}
+    queue: deque[str] = deque([start])
+    seen = 0
+    while queue and seen < max_nodes:
+        node = queue.popleft()
+        seen += 1
+        for nb in adj.get(node, []):
+            if nb in parent:
+                continue
+            parent[nb] = node
+            if nb in targets:
+                # reconstruct path
+                path = [nb]
+                cur = nb
+                while parent[cur] != cur:
+                    cur = parent[cur]
+                    path.append(cur)
+                found[nb] = list(reversed(path))
+            if nb not in blocked:  # don't traverse through a blocked node
+                queue.append(nb)
+    return found
+
+
+def analyze_access_control_paths(
+    adj: dict[str, list[str]],
+    profiles: dict[str, _FnProfile],
+    *,
+    max_entries: int = 400,
+    max_paths: int = 500,
+) -> tuple[list[SensitiveSink], list[AccessControlPath]]:
+    """Find guard-free call-graph paths from public entries to sensitive sinks.
+
+    A path is reportable when an **unguarded** public/external entry point can
+    reach a **sensitive sink** without passing through any access-controlled
+    node — i.e. the dangerous operation is callable by anyone. Reaching a
+    guarded node gates the path, so guarded nodes are pruned from traversal.
+    """
+    sinks: list[SensitiveSink] = []
+    sink_nodes: set[str] = set()
+    for name in sorted(profiles):
+        prof = profiles[name]
+        if not prof.sinkCategories:
+            continue
+        sink_nodes.add(name)
+        sinks.append(SensitiveSink(
+            function=name,
+            contract=prof.contract,
+            categories=sorted(prof.sinkCategories),
+            guarded=prof.isAccessGuarded,
+            accessGuards=sorted(prof.accessGuards),
+            visibility=prof.visibility,
+        ))
+
+    # Only *unguarded* sinks are targets (a guarded sink is already protected).
+    unguarded_sinks = {
+        n for n in sink_nodes if not profiles[n].isAccessGuarded
+    }
+    guarded_nodes = {n for n, p in profiles.items() if p.isAccessGuarded}
+
+    paths: list[AccessControlPath] = []
+    if not unguarded_sinks:
+        return sinks, paths
+
+    entries = [
+        n for n in sorted(profiles)
+        if profiles[n].isEntry and not profiles[n].isAccessGuarded
+    ][:max_entries]
+
+    seen: set[tuple[str, str]] = set()
+    for entry in entries:
+        if len(paths) >= max_paths:
+            break
+        reached = _shortest_path_pruned(
+            adj, entry, unguarded_sinks, guarded_nodes
+        )
+        # An unguarded public function that *is* the sink is the most direct
+        # access-control gap ("anyone can call it") — record the self-path.
+        if entry in unguarded_sinks:
+            reached.setdefault(entry, [entry])
+        for sink, path in sorted(reached.items()):
+            if (entry, sink) in seen:
+                continue
+            seen.add((entry, sink))
+            cats = sorted(profiles[sink].sinkCategories)
+            risk = max(
+                (_SINK_SEVERITY.get(c, "low") for c in cats),
+                key=lambda s: _SEV_RANK.get(s, 0),
+                default="low",
+            )
+            paths.append(AccessControlPath(
+                entryPoint=entry,
+                entryVisibility=profiles[entry].visibility,
+                sink=sink,
+                sinkCategories=cats,
+                path=path,
+                risk=risk,
+                note=(
+                    f"{entry} ({profiles[entry].visibility or 'unknown'}, no "
+                    f"access control) reaches {sink} [{', '.join(cats)}] via "
+                    f"{len(path) - 1} hop(s) with no guard on the path"
+                ),
+            ))
+            if len(paths) >= max_paths:
+                break
+
+    paths.sort(key=lambda p: (-_SEV_RANK.get(p.risk, 0), len(p.path)))
+    return sinks, paths
+
+
+_DOM_ROOT = "^entry^"
+
+
+def compute_dominators(
+    adj: dict[str, list[str]], root: str
+) -> dict[str, str]:
+    """Immediate-dominator map over nodes reachable from *root* (CHK).
+
+    Cooper–Harvey–Kennedy iterative dominators. ``idom[root] == root``.
+    """
+    # Reverse postorder from root.
+    visited: set[str] = set()
+    stack: list[tuple[str, Iterator[str]]] = [(root, iter(adj.get(root, [])))]
+    visited.add(root)
+    post: list[str] = []
+    while stack:
+        node, it = stack[-1]
+        advanced = False
+        for nb in it:
+            if nb not in visited:
+                visited.add(nb)
+                stack.append((nb, iter(adj.get(nb, []))))
+                advanced = True
+                break
+        if not advanced:
+            post.append(node)
+            stack.pop()
+    order = list(reversed(post))  # reverse postorder
+    rpo_index = {n: i for i, n in enumerate(order)}
+
+    preds: dict[str, list[str]] = defaultdict(list)
+    for src in visited:
+        for tgt in adj.get(src, []):
+            if tgt in visited:
+                preds[tgt].append(src)
+
+    idom: dict[str, str] = {root: root}
+
+    def _intersect(a: str, b: str) -> str:
+        while a != b:
+            while rpo_index[a] > rpo_index[b]:
+                a = idom[a]
+            while rpo_index[b] > rpo_index[a]:
+                b = idom[b]
+        return a
+
+    changed = True
+    while changed:
+        changed = False
+        for node in order:
+            if node == root:
+                continue
+            new_idom: str | None = None
+            for p in preds.get(node, []):
+                if p in idom:
+                    new_idom = p if new_idom is None else _intersect(p, new_idom)
+            if new_idom is not None and idom.get(node) != new_idom:
+                idom[node] = new_idom
+                changed = True
+    return idom
+
+
+def analyze_guard_dominators(
+    adj: dict[str, list[str]],
+    profiles: dict[str, _FnProfile],
+    sinks: list[SensitiveSink],
+) -> list[GuardDominatorVerdict]:
+    """For each sensitive sink, decide whether a guard dominates every path.
+
+    Builds a virtual root joined to all public/external entries, computes the
+    dominator tree, and checks whether any access-controlled node dominates the
+    sink. If one does, the guard is a genuine choke-point; if the sink is
+    reachable but no guard dominates it, an unguarded path exists (bypassable).
+    """
+    if not sinks:
+        return []
+    entries = [n for n, p in profiles.items() if p.isEntry]
+    if not entries:
+        return []
+    rooted = _merge_adjacency(adj, {_DOM_ROOT: sorted(entries)})
+    idom = compute_dominators(rooted, _DOM_ROOT)
+    guarded_nodes = {n for n, p in profiles.items() if p.isAccessGuarded}
+
+    verdicts: list[GuardDominatorVerdict] = []
+    for sink in sinks:
+        node = sink.function
+        reachable = node in idom
+        dominating_guards: list[str] = []
+        if reachable:
+            # Walk the dominator chain from the sink up to the root.
+            cur = node
+            chain: list[str] = [cur]
+            while idom.get(cur, cur) != cur:
+                cur = idom[cur]
+                chain.append(cur)
+            dominating_guards = [
+                n for n in chain if n in guarded_nodes
+            ]
+        bypassable = reachable and not dominating_guards
+        if not reachable and not sink.guarded:
+            # Internal-only sink not reachable from any public entry: low signal.
+            continue
+        cats = sink.categories
+        base = max(
+            (_SINK_SEVERITY.get(c, "low") for c in cats),
+            key=lambda s: _SEV_RANK.get(s, 0),
+            default="low",
+        )
+        if bypassable:
+            risk = base
+            note = (
+                f"{node} [{', '.join(cats)}] reachable from a public entry with "
+                f"no access-control guard dominating all paths — bypassable"
+            )
+        else:
+            risk = "low"
+            gtxt = ", ".join(dominating_guards) if dominating_guards else "self"
+            note = (
+                f"{node} [{', '.join(cats)}] gated on every path by {gtxt}"
+            )
+        verdicts.append(GuardDominatorVerdict(
+            sink=node,
+            sinkCategories=cats,
+            reachable=reachable,
+            dominatingGuards=dominating_guards,
+            bypassable=bypassable,
+            risk=risk,
+            note=note,
+        ))
+    verdicts.sort(key=lambda v: (not v.bypassable, -_SEV_RANK.get(v.risk, 0)))
+    return verdicts
+
+
+def analyze_cross_function_reentrancy(
+    adj: dict[str, list[str]],
+    profiles: dict[str, _FnProfile],
+    *,
+    max_paths: int = 300,
+) -> list[ReentrancyPath]:
+    """Detect shared-state writes after external execution reachable unguarded.
+
+    Beyond the single-function checks-effects-interactions check, this stitches
+    the call graph: a function that writes shared state *after* an external call
+    — whether the call is direct or happens inside a callee it invokes — is a
+    reentrancy surface when an unguarded public entry can reach it without a
+    ``nonReentrant`` guard anywhere on the path.
+    """
+    direct_ext = {n for n, p in profiles.items() if p.makesExternalCall}
+    if not direct_ext:
+        return []
+    ext_reaching = _reverse_reachable(adj, direct_ext)
+
+    # Functions with a post-external-execution shared-state write.
+    write_sites: dict[str, tuple[list[str], bool, str]] = {}
+    for name, prof in profiles.items():
+        if prof.isReentrancyGuarded or not prof.stateWrites:
+            continue
+        # Earliest line at which external execution can begin in this function.
+        ext_lines = list(prof.extCallLines)
+        cross = False
+        ext_origin = name
+        for callee, line in prof.internalCalls:
+            if callee in ext_reaching:
+                ext_lines.append(line)
+                if not prof.extCallLines or line < min(prof.extCallLines):
+                    cross = True
+                    ext_origin = callee
+        if not ext_lines:
+            continue
+        earliest = min(ext_lines)
+        post = sorted({v for v, ln in prof.stateWrites if ln > earliest})
+        if not post:
+            continue
+        # cross-function iff the earliest external execution is via a callee.
+        cross = cross or (bool(prof.internalCalls) and not prof.extCallLines)
+        write_sites[name] = (post, cross, ext_origin)
+
+    if not write_sites:
+        return []
+
+    entries = [
+        n for n, p in profiles.items()
+        if p.isEntry and not p.isReentrancyGuarded
+    ]
+    reentr_guarded = {n for n, p in profiles.items() if p.isReentrancyGuarded}
+    targets = set(write_sites)
+
+    results: list[ReentrancyPath] = []
+    seen: set[tuple[str, str]] = set()
+    for entry in sorted(entries):
+        if len(results) >= max_paths:
+            break
+        reached = _shortest_path_pruned(adj, entry, targets, reentr_guarded)
+        # An entry always reaches itself if it is a write site.
+        if entry in targets and entry not in reached:
+            reached[entry] = [entry]
+        for site, path in sorted(reached.items()):
+            if (entry, site) in seen:
+                continue
+            seen.add((entry, site))
+            post, cross, ext_origin = write_sites[site]
+            value_state = any(_VALUE_SINK_PATTERNS.search(v) for v in post)
+            risk = "critical" if (cross and value_state) else (
+                "high" if (cross or value_state) else "medium"
+            )
+            note = (
+                f"{entry} reaches {site}, which writes {', '.join(post)} after "
+                + ("an external call in " + ext_origin if cross
+                   else "its own external call")
+                + " with no nonReentrant guard on the path"
+            )
+            results.append(ReentrancyPath(
+                entryPoint=entry,
+                externalCallSite=ext_origin,
+                stateWriteSite=site,
+                sharedState=post,
+                path=path,
+                guarded=False,
+                crossFunction=cross,
+                risk=risk,
+                note=note,
+            ))
+            if len(results) >= max_paths:
+                break
+    results.sort(key=lambda r: (-_SEV_RANK.get(r.risk, 0), len(r.path)))
+    return results
+
+
+def detect_subsystems(
+    adj: dict[str, list[str]],
+    *,
+    ext_call_funcs: set[str] | None = None,
+    max_iter: int = 20,
+    min_size: int = 2,
+    max_clusters: int = 40,
+) -> list[SubsystemCluster]:
+    """Group tightly-coupled functions via deterministic label propagation.
+
+    Runs over the undirected projection of the call graph. Each node adopts the
+    most common label among its neighbours (ties broken by the smallest label)
+    until stable — no randomness, so results are reproducible. Clusters are a
+    review-lane scoping aid: a subsystem's functions are best reviewed together.
+    """
+    if not adj:
+        return []
+    undirected: dict[str, set[str]] = defaultdict(set)
+    for src, targets in adj.items():
+        undirected.setdefault(src, set())
+        for tgt in targets:
+            if tgt == src:
+                continue
+            undirected[src].add(tgt)
+            undirected[tgt].add(src)
+
+    nodes = sorted(undirected)
+    label: dict[str, str] = {n: n for n in nodes}
+    for _ in range(max_iter):
+        changed = False
+        for node in nodes:
+            neigh = undirected.get(node, set())
+            if not neigh:
+                continue
+            counts: dict[str, int] = defaultdict(int)
+            for nb in neigh:
+                counts[label[nb]] += 1
+            best = min(
+                counts, key=lambda lb: (-counts[lb], lb)
+            )
+            if label[node] != best:
+                label[node] = best
+                changed = True
+        if not changed:
+            break
+
+    groups: dict[str, list[str]] = defaultdict(list)
+    for node in nodes:
+        groups[label[node]].append(node)
+
+    ext = ext_call_funcs or set()
+    clusters: list[SubsystemCluster] = []
+    for members in groups.values():
+        if len(members) < min_size:
+            continue
+        members = sorted(members)
+        contracts = sorted({_contract_of(m) for m in members if _contract_of(m)})
+        entry_count = sum(
+            1 for m in members
+            if not any(m in adj.get(o, []) for o in adj if o != m)
+        )
+        clusters.append(SubsystemCluster(
+            id=0,
+            label=(contracts[0] if len(contracts) == 1 else min(members)),
+            functions=members,
+            contracts=contracts,
+            size=len(members),
+            externalCallCount=sum(1 for m in members if m in ext),
+            entryPointCount=entry_count,
+        ))
+    clusters.sort(key=lambda c: -c.size)
+    clusters = clusters[:max_clusters]
+    for i, c in enumerate(clusters):
+        c.id = i
+    return clusters
+
+
 def _extract_scope_contracts(scope: dict) -> set[str]:
     """Pull contract names from scope.json.
 
@@ -3337,6 +4068,64 @@ def run_graph_analysis(
             f"(high={sum(1 for d in dead_code_hotspots if d.riskLevel == 'high')})"
         )
 
+    # ── 11. Access-control & reentrancy path analysis ──────────────────
+    #   Stitch the source-level guard/sink profiles onto the call graph.
+    sensitive_sinks: list[SensitiveSink] = []
+    access_paths: list[AccessControlPath] = []
+    guard_dominators: list[GuardDominatorVerdict] = []
+    reentrancy_paths: list[ReentrancyPath] = []
+    subsystems: list[SubsystemCluster] = []
+
+    norm_call_edges = [
+        (normalize_node(s)[0], normalize_node(t)[0]) for s, t in all_call_edges
+    ]
+    call_adj = build_adjacency(norm_call_edges)
+
+    if repo and repo.is_dir():
+        _log("building source-level function profiles")
+        profiles = _build_function_profiles(repo)
+        _log(f"function profiles: {len(profiles)}")
+        if profiles:
+            # Combine the tool-derived call graph with the within-contract
+            # source call graph for maximum reachability precision.
+            path_adj = _merge_adjacency(call_adj, _source_call_adjacency(profiles))
+
+            _log("analyzing access-control reachability")
+            sensitive_sinks, access_paths = analyze_access_control_paths(
+                path_adj, profiles
+            )
+            _log(
+                f"sensitive sinks: {len(sensitive_sinks)}, "
+                f"unguarded access paths: {len(access_paths)} "
+                f"(critical={sum(1 for p in access_paths if p.risk == 'critical')})"
+            )
+
+            _log("computing guard-dominator verdicts")
+            guard_dominators = analyze_guard_dominators(
+                path_adj, profiles, sensitive_sinks
+            )
+            _log(
+                f"guard-dominator verdicts: {len(guard_dominators)} "
+                f"(bypassable={sum(1 for v in guard_dominators if v.bypassable)})"
+            )
+
+            _log("analyzing cross-function reentrancy paths")
+            reentrancy_paths = analyze_cross_function_reentrancy(
+                path_adj, profiles
+            )
+            _log(
+                f"reentrancy paths: {len(reentrancy_paths)} "
+                f"(cross-function={sum(1 for r in reentrancy_paths if r.crossFunction)})"
+            )
+
+            ext_funcs = {n for n, p in profiles.items() if p.makesExternalCall}
+            subsystems = detect_subsystems(path_adj, ext_call_funcs=ext_funcs)
+            _log(f"subsystems: {len(subsystems)}")
+    elif call_adj:
+        # No repo source, but a call graph exists — still cluster it.
+        subsystems = detect_subsystems(call_adj)
+        _log(f"subsystems: {len(subsystems)}")
+
     notes = "; ".join(warnings) if warnings else ""
     result = GraphAnalysis(
         callGraph=call_facts,
@@ -3353,6 +4142,11 @@ def run_graph_analysis(
         cfgHotspots=cfg_hotspots,
         externalCallCycles=ext_call_cycles,
         deadCodeHotspots=dead_code_hotspots,
+        sensitiveSinks=sensitive_sinks,
+        accessControlPaths=access_paths,
+        guardDominators=guard_dominators,
+        reentrancyPaths=reentrancy_paths,
+        subsystems=subsystems,
         notes=notes,
     )
 
@@ -3855,6 +4649,117 @@ def find_dead_code_in_security_context(
 
     results.sort(
         key=lambda x: (_RISK_TIER_ORDER.get(x["riskLevel"], 0), len(x["triageFindings"])),
+        reverse=True,
+    )
+    return results
+
+
+def find_access_paths_in_custody(
+    graph_analysis: dict,
+    value_flow: dict,
+) -> list[dict]:
+    """Prioritise unguarded access-control paths whose sink is in custody.
+
+    A public entry point with no access control that reaches a privileged /
+    dangerous sink (delegatecall, upgrade, mint, …) inside a contract that holds
+    funds is the highest-severity unauthorized-action path static analysis can
+    surface. Custody overlap and sink severity drive the ordering.
+
+    Args:
+        graph_analysis: Serialised :class:`GraphAnalysis` dict.
+        value_flow: Serialised value-flow artifact with ``valueCustody``.
+
+    Returns:
+        List of dicts sorted by custody overlap then risk, with keys:
+            ``entryPoint``, ``sink``, ``sinkCategories``, ``risk``, ``path``,
+            ``inCustody``.
+    """
+    custody = _graph_custody_labels(value_flow)
+    paths: list[dict] = graph_analysis.get("accessControlPaths", [])
+    if not paths:
+        return []
+
+    results: list[dict] = []
+    for p in paths:
+        sink = p.get("sink", "")
+        entry = p.get("entryPoint", "")
+        sink_c = sink.split(".")[0] if "." in sink else ""
+        entry_c = entry.split(".")[0] if "." in entry else ""
+        in_custody = bool(custody) and (
+            (bool(sink_c) and _label_matches(sink_c, custody))
+            or (bool(entry_c) and _label_matches(entry_c, custody))
+        )
+        results.append({
+            "entryPoint": entry,
+            "sink": sink,
+            "sinkCategories": p.get("sinkCategories", []),
+            "risk": p.get("risk", ""),
+            "path": p.get("path", []),
+            "inCustody": in_custody,
+        })
+
+    results.sort(
+        key=lambda x: (x["inCustody"], _GRAPH_SEV_ORDER.get(x["risk"], 0)),
+        reverse=True,
+    )
+    return results
+
+
+def correlate_reentrancy_paths_with_triage(
+    graph_analysis: dict,
+    triage: dict,
+) -> list[dict]:
+    """Cross cross-function reentrancy paths with triage confirmed leads.
+
+    A checks-effects-interactions violation reachable from an unguarded public
+    entry is corroborated when the same contract carries a confirmed
+    static-analysis finding — the strongest evidence a reentrancy write is real.
+
+    Args:
+        graph_analysis: Serialised :class:`GraphAnalysis` dict.
+        triage: Serialised triage artifact with ``confirmedLeads``.
+
+    Returns:
+        List of dicts sorted by risk then corroboration count, with keys:
+            ``entryPoint``, ``stateWriteSite``, ``externalCallSite``,
+            ``sharedState``, ``crossFunction``, ``risk``, ``triageDetectors``,
+            ``triageFindings``, ``corroborationCount``.
+    """
+    paths: list[dict] = graph_analysis.get("reentrancyPaths", [])
+    confirmed: list[dict] = triage.get("confirmedLeads", [])
+    if not paths:
+        return []
+
+    triage_by_contract: dict[str, list[dict]] = {}
+    for lead in confirmed:
+        f = lead.get("file", "")
+        # file is a source path (e.g. "src/Pool.sol"); key by the file stem.
+        stem = Path(f).stem.lower() if f else ""
+        if stem:
+            triage_by_contract.setdefault(stem, []).append(lead)
+
+    results: list[dict] = []
+    for rp in paths:
+        site = rp.get("stateWriteSite", "")
+        c_stem = site.split(".")[0].lower() if "." in site else site.lower()
+        matching: list[dict] = []
+        for t_stem, t_findings in triage_by_contract.items():
+            if t_stem == c_stem or t_stem in c_stem or c_stem in t_stem:
+                matching.extend(t_findings)
+        results.append({
+            "entryPoint": rp.get("entryPoint", ""),
+            "stateWriteSite": site,
+            "externalCallSite": rp.get("externalCallSite", ""),
+            "sharedState": rp.get("sharedState", []),
+            "crossFunction": rp.get("crossFunction", False),
+            "risk": rp.get("risk", ""),
+            "triageDetectors": sorted({d.get("detector", "") for d in matching}),
+            "triageFindings": matching[:10],
+            "corroborationCount": len(matching),
+        })
+
+    results.sort(
+        key=lambda x: (_GRAPH_SEV_ORDER.get(x["risk"], 0), x["corroborationCount"]),
         reverse=True,
     )
     return results

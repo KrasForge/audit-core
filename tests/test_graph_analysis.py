@@ -15,18 +15,28 @@ from audit_core.models import (
     ReadOnlyReentrancyEntry,
 )
 from audit_core.phases.p1_fingerprinting.graph_analysis import (
+    _build_function_profiles,
     _collect_sol_files,
+    _compute_pagerank,
     _extract_brace_block,
     _parse_contract_functions,
     _scan_hook_inventory,
     _scan_read_only_reentrancy,
+    _source_call_adjacency,
     _strip_comments,
+    analyze_access_control_paths,
+    analyze_cross_function_reentrancy,
+    analyze_guard_dominators,
     bfs_reachable,
     build_adjacency,
     compute_degrees,
+    compute_dominators,
+    correlate_reentrancy_paths_with_triage,
     cross_reference,
     cyclomatic_complexity,
+    detect_subsystems,
     extract_call_graph_facts,
+    find_access_paths_in_custody,
     extract_cfg_facts,
     extract_inheritance_facts,
     extract_sequence_facts,
@@ -2051,3 +2061,287 @@ class TestHookInventoryIntegration:
         result = asyncio.run(graph_analysis(str(repo), str(repo / "audit-output")))
         assert "hookInventory" in result
         assert len(result["hookInventory"]) > 0
+
+
+# ── Access-control / reentrancy path analysis ─────────────────────────────
+
+ACCESS_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract Proxy {
+    address public owner;
+    address public impl;
+    mapping(address => uint256) public shares;
+
+    modifier onlyOwner() { require(msg.sender == owner, "no"); _; }
+
+    // unguarded public entry -> internal -> delegatecall (critical, bypassable)
+    function execute(bytes calldata data) external {
+        _forward(data);
+    }
+    function _forward(bytes memory data) internal {
+        impl.delegatecall(data);
+    }
+
+    // guarded upgrade sink (protected on every path)
+    function upgrade(address newImpl) external onlyOwner {
+        _authorizeUpgrade(newImpl);
+    }
+    function _authorizeUpgrade(address a) internal { impl = a; }
+
+    // unguarded public function that IS a mint sink (anyone can call)
+    function airdrop(address to, uint256 amt) external {
+        _mint(to, amt);
+    }
+    function _mint(address to, uint256 amt) internal { shares[to] += amt; }
+}
+"""
+
+REENTRANCY_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract Pool {
+    mapping(address => uint256) public balance;
+    uint256 public totalSupply;
+    bool internal locked;
+
+    modifier nonReentrant() { require(!locked); locked = true; _; locked = false; }
+
+    // single-function CEI violation, unguarded
+    function withdraw(uint256 amt) external {
+        balance[msg.sender] -= amt;
+        (bool ok, ) = msg.sender.call{value: amt}("");
+        require(ok);
+        totalSupply -= amt;
+    }
+
+    // cross-function: claim -> _send (ext call) then writes state after
+    function claim() external {
+        _send(msg.sender);
+        balance[msg.sender] = 0;
+    }
+    function _send(address to) internal {
+        (bool ok, ) = to.call{value: balance[to]}("");
+        require(ok);
+    }
+
+    // guarded: nonReentrant blocks the whole path
+    function safeWithdraw(uint256 amt) external nonReentrant {
+        (bool ok, ) = msg.sender.call{value: amt}("");
+        require(ok);
+        totalSupply -= amt;
+    }
+}
+"""
+
+
+def _write(tmp_path, name, content):
+    src = tmp_path / "src"
+    src.mkdir(exist_ok=True)
+    (src / name).write_text(content)
+    return tmp_path
+
+
+class TestBuildFunctionProfiles:
+    def test_guard_and_sink_classification(self, tmp_path):
+        _write(tmp_path, "Proxy.sol", ACCESS_SOL)
+        profs = _build_function_profiles(tmp_path)
+        assert set(profs) == {
+            "Proxy.execute", "Proxy._forward", "Proxy.upgrade",
+            "Proxy._authorizeUpgrade", "Proxy.airdrop", "Proxy._mint",
+        }
+        # visibility
+        assert profs["Proxy.execute"].visibility == "external"
+        assert profs["Proxy._forward"].visibility == "internal"
+        # access control
+        assert profs["Proxy.upgrade"].accessGuards == ["onlyOwner"]
+        assert not profs["Proxy.execute"].accessGuards
+        # sink categories
+        assert profs["Proxy._forward"].sinkCategories == ["delegatecall"]
+        assert profs["Proxy.upgrade"].sinkCategories == ["upgrade"]
+        assert profs["Proxy.airdrop"].sinkCategories == ["mint"]
+        # internal call resolution
+        callees = {c for c, _ in profs["Proxy.execute"].internalCalls}
+        assert "Proxy._forward" in callees
+
+    def test_indexed_state_write_detected(self, tmp_path):
+        _write(tmp_path, "Pool.sol", REENTRANCY_SOL)
+        profs = _build_function_profiles(tmp_path)
+        # mapping write balance[...] = 0 must be captured
+        written = {v for v, _ in profs["Pool.claim"].stateWrites}
+        assert "balance" in written
+
+
+class TestAccessControlPaths:
+    def test_unguarded_path_to_delegatecall(self, tmp_path):
+        _write(tmp_path, "Proxy.sol", ACCESS_SOL)
+        profs = _build_function_profiles(tmp_path)
+        adj = _source_call_adjacency(profs)
+        sinks, paths = analyze_access_control_paths(adj, profs)
+        by_sink = {p.sink: p for p in paths}
+        assert "Proxy._forward" in by_sink
+        p = by_sink["Proxy._forward"]
+        assert p.entryPoint == "Proxy.execute"
+        assert p.risk == "critical"
+        assert p.path == ["Proxy.execute", "Proxy._forward"]
+
+    def test_direct_sink_entry_self_path(self, tmp_path):
+        _write(tmp_path, "Proxy.sol", ACCESS_SOL)
+        profs = _build_function_profiles(tmp_path)
+        adj = _source_call_adjacency(profs)
+        _, paths = analyze_access_control_paths(adj, profs)
+        airdrop = [p for p in paths if p.sink == "Proxy.airdrop"]
+        assert airdrop and airdrop[0].path == ["Proxy.airdrop"]
+
+    def test_guarded_sink_not_reported(self, tmp_path):
+        _write(tmp_path, "Proxy.sol", ACCESS_SOL)
+        profs = _build_function_profiles(tmp_path)
+        adj = _source_call_adjacency(profs)
+        _, paths = analyze_access_control_paths(adj, profs)
+        # upgrade is guarded by onlyOwner → no unguarded path
+        assert all(p.sink != "Proxy.upgrade" for p in paths)
+
+
+class TestGuardDominators:
+    def test_bypassable_and_chokepoint(self, tmp_path):
+        _write(tmp_path, "Proxy.sol", ACCESS_SOL)
+        profs = _build_function_profiles(tmp_path)
+        adj = _source_call_adjacency(profs)
+        sinks, _ = analyze_access_control_paths(adj, profs)
+        verdicts = {v.sink: v for v in analyze_guard_dominators(adj, profs, sinks)}
+        # delegatecall reachable with no dominating guard → bypassable
+        assert verdicts["Proxy._forward"].bypassable is True
+        assert verdicts["Proxy._forward"].risk == "critical"
+        # guarded upgrade sink → not bypassable
+        assert verdicts["Proxy.upgrade"].bypassable is False
+
+    def test_compute_dominators_simple(self):
+        # root -> a -> c ; root -> b -> c ; c dominated only by root
+        adj = {"r": ["a", "b"], "a": ["c"], "b": ["c"], "c": []}
+        idom = compute_dominators(adj, "r")
+        assert idom["c"] == "r"
+        assert idom["a"] == "r"
+
+    def test_compute_dominators_chokepoint(self):
+        # every path to sink passes through g
+        adj = {"r": ["g"], "g": ["x", "y"], "x": ["sink"], "y": ["sink"], "sink": []}
+        idom = compute_dominators(adj, "r")
+        # walk chain from sink
+        chain = ["sink"]
+        cur = "sink"
+        while idom[cur] != cur:
+            cur = idom[cur]
+            chain.append(cur)
+        assert "g" in chain
+
+
+class TestCrossFunctionReentrancy:
+    def test_single_and_cross_function(self, tmp_path):
+        _write(tmp_path, "Pool.sol", REENTRANCY_SOL)
+        profs = _build_function_profiles(tmp_path)
+        adj = _source_call_adjacency(profs)
+        paths = analyze_cross_function_reentrancy(adj, profs)
+        by_site = {p.stateWriteSite: p for p in paths}
+        # single-function: withdraw writes totalSupply after its own ext call
+        assert "Pool.withdraw" in by_site
+        assert by_site["Pool.withdraw"].crossFunction is False
+        assert "totalSupply" in by_site["Pool.withdraw"].sharedState
+        # cross-function: claim writes balance after _send's ext call
+        assert "Pool.claim" in by_site
+        assert by_site["Pool.claim"].crossFunction is True
+        assert by_site["Pool.claim"].risk == "critical"
+
+    def test_nonreentrant_guard_blocks(self, tmp_path):
+        _write(tmp_path, "Pool.sol", REENTRANCY_SOL)
+        profs = _build_function_profiles(tmp_path)
+        adj = _source_call_adjacency(profs)
+        paths = analyze_cross_function_reentrancy(adj, profs)
+        # safeWithdraw is nonReentrant → excluded
+        assert all(p.stateWriteSite != "Pool.safeWithdraw" for p in paths)
+
+
+class TestPageRank:
+    def test_uniform_on_empty(self):
+        assert _compute_pagerank({}, {}) == {}
+
+    def test_mass_flows_to_authority(self):
+        # a,b,c all call d; d is the authority and should rank highest
+        adj = {"a": ["d"], "b": ["d"], "c": ["d"], "d": []}
+        degrees = compute_degrees(adj)
+        pr = _compute_pagerank(adj, degrees)
+        assert pr["d"] == max(pr.values())
+        assert abs(sum(pr.values()) - 1.0) < 1e-6
+
+    def test_centrality_populates_pagerank(self):
+        edges = [("A.f", "B.g"), ("C.h", "B.g"), ("D.i", "B.g")]
+        facts = extract_call_graph_facts(edges, {"A", "B", "C", "D"})
+        scores = {s.node: s for s in facts.centralityScores}
+        assert scores["B.g"].pageRank > scores["A.f"].pageRank
+
+
+class TestDetectSubsystems:
+    def test_two_clusters(self):
+        # two disconnected triangles
+        adj = {
+            "A.1": ["A.2"], "A.2": ["A.3"], "A.3": ["A.1"],
+            "B.1": ["B.2"], "B.2": ["B.3"], "B.3": ["B.1"],
+        }
+        subs = detect_subsystems(adj)
+        assert len(subs) == 2
+        sizes = sorted(s.size for s in subs)
+        assert sizes == [3, 3]
+        # ids assigned
+        assert {s.id for s in subs} == {0, 1}
+
+    def test_empty(self):
+        assert detect_subsystems({}) == []
+
+
+class TestNewSynthesisHelpers:
+    def test_access_paths_in_custody(self):
+        ga = {"accessControlPaths": [
+            {"entryPoint": "Vault.poke", "sink": "Vault.run",
+             "sinkCategories": ["delegatecall"], "risk": "critical",
+             "path": ["Vault.poke", "Vault.run"]},
+            {"entryPoint": "Lib.x", "sink": "Lib.y",
+             "sinkCategories": ["mint"], "risk": "high", "path": ["Lib.x", "Lib.y"]},
+        ]}
+        vf = {"valueCustody": {"direct": ["Vault"]}}
+        out = find_access_paths_in_custody(ga, vf)
+        assert out[0]["sink"] == "Vault.run"
+        assert out[0]["inCustody"] is True
+        assert out[1]["inCustody"] is False
+
+    def test_reentrancy_corroboration(self):
+        ga = {"reentrancyPaths": [
+            {"entryPoint": "Pool.claim", "stateWriteSite": "Pool.claim",
+             "externalCallSite": "Pool._send", "sharedState": ["balance"],
+             "crossFunction": True, "risk": "critical"},
+        ]}
+        triage = {"confirmedLeads": [
+            {"file": "src/Pool.sol", "detector": "reentrancy-eth"},
+        ]}
+        out = correlate_reentrancy_paths_with_triage(ga, triage)
+        assert out[0]["corroborationCount"] == 1
+        assert out[0]["triageDetectors"] == ["reentrancy-eth"]
+
+
+class TestPathAnalysisIntegration:
+    def test_run_graph_analysis_populates_paths(self, tmp_path):
+        _write(tmp_path, "Proxy.sol", ACCESS_SOL)
+        out = tmp_path / "audit-output" / "p1_fingerprinting"
+        out.mkdir(parents=True)
+        result = run_graph_analysis(
+            {}, {"inScope": ["src/Proxy.sol"]}, {}, {}, {}, {},
+            repo=tmp_path, output_dir=out,
+        )
+        d = result.to_dict()
+        assert d["sensitiveSinks"]
+        assert d["accessControlPaths"]
+        assert any(
+            p["sink"] == "Proxy._forward" and p["risk"] == "critical"
+            for p in d["accessControlPaths"]
+        )
+        assert "guardDominators" in d

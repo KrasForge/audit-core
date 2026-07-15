@@ -1320,6 +1320,7 @@ class CentralityScore:
     outDegree: int = 0
     degreeCentrality: float = 0.0
     betweenness: float = 0.0
+    pageRank: float = 0.0
     rank: int = 0
     classification: str = ""  # hub | authority | bridge | peripheral
 
@@ -1772,6 +1773,69 @@ class TraitAnalysis:
 
 
 @dataclass
+class SensitiveSink:
+    """A function whose body performs a privileged / dangerous operation."""
+    function: str = ""              # Contract.function
+    contract: str = ""
+    categories: list[str] = field(default_factory=list)
+    # delegatecall | selfdestruct | upgrade | mint | privilege-grant |
+    # arbitrary-call
+    guarded: bool = False           # protected by its own access-control guard
+    accessGuards: list[str] = field(default_factory=list)
+    visibility: str = ""
+
+
+@dataclass
+class AccessControlPath:
+    """A guard-free call-graph path from a public entry point to a sink."""
+    entryPoint: str = ""
+    entryVisibility: str = ""
+    sink: str = ""
+    sinkCategories: list[str] = field(default_factory=list)
+    path: list[str] = field(default_factory=list)
+    risk: str = ""
+    note: str = ""
+
+
+@dataclass
+class GuardDominatorVerdict:
+    """Per-sink dominator verdict: does a guard gate every path to it?"""
+    sink: str = ""
+    sinkCategories: list[str] = field(default_factory=list)
+    reachable: bool = False
+    dominatingGuards: list[str] = field(default_factory=list)
+    bypassable: bool = False
+    risk: str = ""
+    note: str = ""
+
+
+@dataclass
+class ReentrancyPath:
+    """A cross-function/cross-contract checks-effects-interactions violation."""
+    entryPoint: str = ""
+    externalCallSite: str = ""      # function where external execution occurs
+    stateWriteSite: str = ""        # function writing shared state post-call
+    sharedState: list[str] = field(default_factory=list)
+    path: list[str] = field(default_factory=list)
+    guarded: bool = False
+    crossFunction: bool = False
+    risk: str = ""
+    note: str = ""
+
+
+@dataclass
+class SubsystemCluster:
+    """A tightly-coupled group of functions (review-lane scoping aid)."""
+    id: int = 0
+    label: str = ""
+    functions: list[str] = field(default_factory=list)
+    contracts: list[str] = field(default_factory=list)
+    size: int = 0
+    externalCallCount: int = 0
+    entryPointCount: int = 0
+
+
+@dataclass
 class GraphAnalysis(_Artefact):
     callGraph: CallGraphFacts = field(default_factory=CallGraphFacts)
     inheritanceGraph: InheritanceGraphFacts = field(
@@ -1793,6 +1857,11 @@ class GraphAnalysis(_Artefact):
     cfgHotspots: list[CfgComplexityHotspot] = field(default_factory=list)
     externalCallCycles: list[ExternalCallCycle] = field(default_factory=list)
     deadCodeHotspots: list[DeadCodeHotspot] = field(default_factory=list)
+    sensitiveSinks: list[SensitiveSink] = field(default_factory=list)
+    accessControlPaths: list[AccessControlPath] = field(default_factory=list)
+    guardDominators: list[GuardDominatorVerdict] = field(default_factory=list)
+    reentrancyPaths: list[ReentrancyPath] = field(default_factory=list)
+    subsystems: list[SubsystemCluster] = field(default_factory=list)
     notes: str = ""
 
 

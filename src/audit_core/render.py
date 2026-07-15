@@ -938,6 +938,56 @@ def _render_graph_analysis(d: dict) -> str:
               h.get("risk", ""), h.get("note", "")] for h in hooks],
         ))
 
+    # Access-control reachability
+    acp = d.get("accessControlPaths", [])
+    if acp:
+        parts.append(_h2(f"Unguarded Access-Control Paths ({len(acp)})"))
+        parts.append(_table(
+            ["Risk", "Entry Point", "Sink", "Categories", "Path"],
+            [[p.get("risk", ""), _code(p.get("entryPoint", "")),
+              _code(p.get("sink", "")),
+              ", ".join(p.get("sinkCategories", [])),
+              " → ".join(p.get("path", []))] for p in acp],
+        ))
+
+    # Guard-dominator verdicts (bypassable sinks first)
+    gd = [v for v in d.get("guardDominators", []) if v.get("bypassable")]
+    if gd:
+        parts.append(_h2(f"Bypassable Sinks (no dominating guard) ({len(gd)})"))
+        parts.append(_table(
+            ["Risk", "Sink", "Categories", "Note"],
+            [[v.get("risk", ""), _code(v.get("sink", "")),
+              ", ".join(v.get("sinkCategories", [])),
+              v.get("note", "")] for v in gd],
+        ))
+
+    # Cross-function reentrancy paths
+    rp = d.get("reentrancyPaths", [])
+    if rp:
+        parts.append(_h2(f"Reentrancy Paths ({len(rp)})"))
+        parts.append(_table(
+            ["Risk", "Entry Point", "State Write", "Ext Call Site",
+             "Shared State", "Cross-Fn", "Path"],
+            [[r.get("risk", ""), _code(r.get("entryPoint", "")),
+              _code(r.get("stateWriteSite", "")),
+              _code(r.get("externalCallSite", "")),
+              ", ".join(r.get("sharedState", [])),
+              "Yes" if r.get("crossFunction") else "No",
+              " → ".join(r.get("path", []))] for r in rp],
+        ))
+
+    # Subsystems (scoping aid) — only when the graph splits into several
+    subs = d.get("subsystems", [])
+    if len(subs) > 1:
+        parts.append(_h2(f"Subsystems ({len(subs)})"))
+        parts.append(_table(
+            ["#", "Label", "Size", "Contracts", "Entries", "Ext Calls"],
+            [[s.get("id", 0), s.get("label", ""), s.get("size", 0),
+              ", ".join(s.get("contracts", [])),
+              s.get("entryPointCount", 0), s.get("externalCallCount", 0)]
+             for s in subs],
+        ))
+
     parts.append(_notes(d))
     return "\n".join(parts)
 
