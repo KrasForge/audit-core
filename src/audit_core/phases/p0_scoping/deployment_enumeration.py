@@ -509,24 +509,32 @@ def run_deployment_set(
     # Addresses declared directly in scope.chains[].addresses. Dedup against the
     # artifact-derived instances so an address present in both a broadcast/
     # deployments artifact and scope yields a single ContractInstance row.
+    # Dedup is keyed on (chain, address), NOT address alone: the same
+    # (CREATE2/deterministic) address legitimately lives on multiple chains, so
+    # collapsing by address would silently drop a genuine cross-chain instance.
     instances = enumerate_deployment_artifacts(repo)
-    seen_addrs: set[str] = {inst.address for inst in instances if inst.address}
+    seen_pairs: set[tuple[str, str]] = {
+        ((inst.chain or "").lower(), inst.address)
+        for inst in instances if inst.address
+    }
     for ch in scope.get("chains", []) or []:
         if not isinstance(ch, dict):
             continue
         addresses = ch.get("addresses", {}) or {}
         if not isinstance(addresses, dict):
             continue
+        chain_name = ch.get("name", "")
         for label, addr in addresses.items():
             if not (isinstance(addr, str) and _valid_addr(addr.lower())):
                 continue
             low = addr.lower()
-            if low in seen_addrs:
+            key = ((chain_name or "").lower(), low)
+            if key in seen_pairs:
                 continue
-            seen_addrs.add(low)
+            seen_pairs.add(key)
             instances.append(ContractInstance(
                 address=low, kind="unknown", source="intake",
-                label=label, chain=ch.get("name", "")))
+                label=label, chain=chain_name))
 
     proxy_types, factories = detect_source_shapes(repo, scope)
     dset.factories = factories
@@ -534,7 +542,17 @@ def run_deployment_set(
         dset.notes = f"source proxy shapes: {', '.join(proxy_types)}"
 
     if rpc:
-        declared_chains = {c.lower() for c in chain_names}
+        # Canonicalize the declared set through the registry so a chain declared
+        # by an alias ("mainnet") still matches the canonical candidate key
+        # ("ethereum") in chain_rpcs — otherwise an explicitly-declared chain is
+        # falsely surfaced as an *undeclared* cross-chain discovery.
+        declared_chains: set[str] = set()
+        for c in chain_names:
+            declared_chains.add(str(c).lower())
+            profile = (chain_registry.resolve(c)
+                       if isinstance(c, (str, int)) else None)
+            if profile:
+                declared_chains.add(profile.name)
         chain_rpcs = _build_chain_rpcs(scope, rpc)
         probe = probe_onchain(
             instances, repo, rpc,

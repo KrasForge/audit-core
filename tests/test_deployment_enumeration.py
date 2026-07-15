@@ -402,3 +402,46 @@ def test_deployment_chain_chainid_populated(tmp_path):
     ids = {c.name: c.chainId for c in dset.chains}
     assert ids["ethereum"] == 1
     assert ids["arbitrum"] == 42161
+
+
+# ── 7. dedup / discovery regressions from the 0.6 fixes (#1746 re-review) ────
+
+
+def test_scope_same_address_dedup_is_per_chain(tmp_path):
+    """Scope-address dedup is keyed on (chain, address): the SAME address on two
+    different chains is a legitimate CREATE2/deterministic cross-chain
+    deployment and must be kept once per chain, while a repeat on the SAME chain
+    still collapses to a single instance. Address-only dedup (the pre-fix
+    behavior) silently dropped the second chain's instance."""
+    scope = {"chains": [
+        {"name": "ethereum", "addresses": {"vault": _A_SEED, "alias": _A_SEED}},
+        {"name": "base", "addresses": {"vault": _A_SEED}},
+    ]}
+    dset = mod.run_deployment_set(tmp_path, scope)          # offline
+    by_name = {c.name: c for c in dset.chains}
+    eth_hits = [i for i in by_name["ethereum"].instances
+                if i.address == _A_SEED]
+    base_hits = [i for i in by_name["base"].instances
+                 if i.address == _A_SEED]
+    assert len(eth_hits) == 1      # same-chain repeat collapsed
+    assert len(base_hits) == 1     # cross-chain instance preserved (regression)
+
+
+def test_declared_alias_chain_not_reported_as_discovered(tmp_path, monkeypatch):
+    """A chain declared by a registry ALIAS ("mainnet" for ethereum) must not be
+    surfaced as an *undeclared* cross-chain discovery. declared_chains is
+    canonicalized through the registry so it matches the canonical candidate key
+    ("ethereum") in chain_rpcs; without it the ethereum public-RPC candidate
+    fires and wrongly reports the client's own declared chain as discovered."""
+    def _fake_run(cmd, cwd, timeout=600, env=None):
+        if cmd[1] == "code":
+            return _Proc(stdout="0x6001")      # live code wherever probed
+        return _Proc(stdout="", returncode=1)
+
+    monkeypatch.setattr(mod, "which", lambda name: True)
+    monkeypatch.setattr(mod, "run", _fake_run)
+
+    scope = {"chains": [{"name": "mainnet", "addresses": {"vault": _A_SEED}}]}
+    dset = mod.run_deployment_set(tmp_path, scope, rpc="https://eth.example")
+    assert dset.onchainProbed is True
+    assert all(c.chain != "ethereum" for c in dset.discoveredChains)

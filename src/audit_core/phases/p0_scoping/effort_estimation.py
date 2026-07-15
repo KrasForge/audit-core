@@ -359,10 +359,10 @@ def run_effort_estimate(
         Number of auditors the calendar estimate is divided across.
     overhead:
         Non-review overhead fraction (docs §5.4, ≈0.35; raise toward 0.5 for
-        public-competition reporting / heavy PoC expectations). Currently only
-        settable via this Python API — the CLI (`audit-core effort-estimate`)
-        and MCP (`effort_estimate`) wrappers use the default; add an
-        ``--overhead`` arg / ``overhead`` tool param there to expose it (#1745).
+        public-competition reporting / heavy PoC expectations). Exposed on both
+        wrappers as the CLI ``audit-core effort-estimate --overhead`` arg and the
+        MCP ``effort_estimate`` ``overhead`` param; both default to
+        ``_DEFAULT_OVERHEAD`` when unset (#1745).
     target_profile:
         Parsed target-profile.json — its ``selection`` signals
         (``forkedFromKnown``, ``previousAuditsAvailable``, ``zkOrMathHeavy``)
