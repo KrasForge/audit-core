@@ -926,3 +926,33 @@ def test_detect_generated_only_reads_header(tmp_path: Path) -> None:
         "// 1\n// 2\n// 3\n// 4\n// 5\n// DO NOT EDIT\ncontract D {}\n",
     )
     assert detect_generated_files(tmp_path) == []
+
+
+# ── regression: pinned-commit whitespace + soroban workspace (phase-0 review) ──
+
+
+def test_verify_commit_tolerates_whitespace_in_expected(tmp_path: Path) -> None:
+    # A pinned commit carrying a trailing newline/space in scope.json must still
+    # verify against a HEAD that genuinely matches — expected is stripped like
+    # the resolved HEAD is.
+    head = "a" * 40
+    proc = type("P", (), {"returncode": 0, "stdout": head + "\n", "stderr": ""})()
+    with patch(
+        "audit_core.phases.p0_scoping.provenance_check._run", return_value=proc,
+    ):
+        verified, actual = verify_commit(tmp_path, "  " + head + "  \n")
+    assert verified is True
+    assert actual == head
+
+
+def test_commit_status_whitespace_pin_is_not_checked() -> None:
+    assert _commit_status("   ", "abc", False) == "not-checked"
+
+
+def test_find_soroban_workspace_keeps_build_target_member(tmp_path: Path) -> None:
+    from audit_core.phases.p0_scoping.provenance_check import _find_soroban_workspace
+    member = tmp_path / "contracts" / "build-target"
+    _write(member / "Cargo.toml",
+           '[package]\nname = "x"\n[dependencies]\nsoroban-sdk = "20"\n')
+    # A member dir merely ENDING in "target" must not be skipped as a build dir.
+    assert _find_soroban_workspace(tmp_path) == member

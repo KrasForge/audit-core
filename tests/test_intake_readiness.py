@@ -225,3 +225,32 @@ def test_run_intake_does_not_write_artifact(tmp_path: Path) -> None:
     out.mkdir()
     run_intake(tmp_path, {"inScope": ["src/A.sol"]}, output_dir=out)
     assert list(out.iterdir()) == []
+
+
+# ── regression: locked-via-branch when commit empty/moving (phase-0 review) ──
+
+
+def test_locked_commit_tag_in_branch_when_commit_empty() -> None:
+    # The commit field is often left empty while the branch pins a release tag.
+    assert _locked_commit({"target": {"commit": "", "branch": "v1.2.3"}}) is True
+
+
+def test_locked_commit_tag_in_branch_when_commit_is_moving_ref() -> None:
+    assert _locked_commit({"target": {"commit": "main", "branch": "v1.2.3"}}) is True
+
+
+def test_locked_commit_moving_branch_still_false() -> None:
+    assert _locked_commit({"target": {"commit": "", "branch": "main"}}) is False
+
+
+def test_has_spec_accepts_top_level_named_doc(tmp_path: Path) -> None:
+    # A root-level Architecture.md reads like a spec — the case-sensitive globs
+    # only caught spec*/SPEC*/whitepaper*, so apply the semantic name match here.
+    _write(tmp_path / "Architecture.md", "# Architecture")
+    assert _has_spec(tmp_path) is True
+
+
+def test_has_spec_ignores_top_level_readme(tmp_path: Path) -> None:
+    _write(tmp_path / "README.md", "# Readme")
+    _write(tmp_path / "CHANGELOG.md", "# Changes")
+    assert _has_spec(tmp_path) is False

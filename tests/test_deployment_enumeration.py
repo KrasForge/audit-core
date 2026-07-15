@@ -445,3 +445,18 @@ def test_declared_alias_chain_not_reported_as_discovered(tmp_path, monkeypatch):
     dset = mod.run_deployment_set(tmp_path, scope, rpc="https://eth.example")
     assert dset.onchainProbed is True
     assert all(c.chain != "ethereum" for c in dset.discoveredChains)
+
+
+def test_chain_56_maps_to_canonical_bsc() -> None:
+    # #phase-0 review: _CHAIN_NAMES must use the registry canonical name so a
+    # chain-56 broadcast artifact groups with a scope.chains entry named "bsc"
+    # (and lines up with the "bsc"-keyed _PUBLIC_RPC candidate). "bnb" is only
+    # a registry alias and split the (chain, address) dedup key.
+    from audit_core import chains as chain_registry
+    assert mod._chain_name("56") == "bsc"
+    assert chain_registry.CHAINS["bsc"].chain_id == 56
+    # every hardcoded id→name must equal the registry's canonical name
+    for cid, name in mod._CHAIN_NAMES.items():
+        prof = chain_registry.resolve(int(cid))
+        if prof is not None:
+            assert prof.name == name, f"{cid} -> {name} != canonical {prof.name}"

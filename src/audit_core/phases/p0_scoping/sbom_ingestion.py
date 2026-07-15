@@ -202,6 +202,14 @@ def _unpinned_reason(spec: str) -> str | None:
         return "wildcard"
     if s.lower() in _NPM_DIST_TAGS:
         return "dist-tag"
+    # npm treats an incomplete numeric version as a range, not an exact pin:
+    # "1" == >=1.0.0 <2.0.0 and "1.2" == >=1.2.0 <1.3.0. These carry none of the
+    # explicit range grammar below, so without this check they'd be silently
+    # recorded as concrete pins and escape the unpinned flag (inconsistent with
+    # "1.2.x", which is flagged). A full major.minor.patch (two dots) is a pin.
+    core = s.lstrip("=vV")
+    if re.fullmatch(r"\d+(?:\.\d+)?", core):
+        return "partial-range"
     if not _RANGE_RE.search(s):
         return None
     if s.startswith("^"):
