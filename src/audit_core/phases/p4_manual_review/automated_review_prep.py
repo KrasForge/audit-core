@@ -62,7 +62,11 @@ def _rs_source_files(repo: Path) -> list[Path]:
 # ── 4A.1  Transfer Site Mapping ─────────────────────────────────────────
 
 _TRANSFER_PATTERNS: list[tuple[str, str]] = [
-    (r"\.transfer\s*\(", "native-transfer"),
+    # Native ``address.transfer(amount)`` takes a *single* argument; the two-arg
+    # form is an ERC20 ``token.transfer(to, amount)`` matched separately below.
+    # Requiring no comma before the close-paren stops a plain ERC20 transfer from
+    # being double-labelled native-transfer (and inflating the native-value count).
+    (r"\.transfer\s*\(\s*[^,)]+\)", "native-transfer"),
     (r"\.send\s*\(", "native-send"),
     (r"\.call\s*\{[^}]*value\s*:", "low-level-call-value"),
     (r"\btransferFrom\s*\(", "ERC20-transferFrom"),
@@ -311,6 +315,20 @@ def _dedup_sites(sites: list[TransferSite]) -> list[TransferSite]:
 
 # ── 4A.2  Auth Surface Extraction ───────────────────────────────────────
 
+
+def _strip_sol_comments(text: str) -> str:
+    """Remove ``/* */`` and ``//`` comments (best-effort; leaves string literals).
+
+    Without this, a comment in a function's signature tail — e.g.
+    ``function setFee(uint256 f) external /* TODO onlyOwner */ {`` — is parsed as a
+    real ``onlyOwner`` modifier, both fabricating a modifier name and masking a
+    genuinely unguarded state-writer as guarded.
+    """
+    text = re.sub(r"/\*.*?\*/", " ", text, flags=re.DOTALL)
+    text = re.sub(r"//[^\n]*", " ", text)
+    return text
+
+
 _MODIFIER_RE = re.compile(
     r"function\s+(\w+)\s*\([^)]*\)[^{]*\b(onlyOwner|onlyRole|onlyAdmin"
     r"|requiresAuth|auth|whenNotPaused|initializer|reinitializer)\b",
@@ -391,6 +409,22 @@ def extract_auth_surface(
     return entries
 
 
+def _rs_fn_end(lines: list[str], start: int, cap: int = 40) -> int:
+    """Exclusive end-line index of the pub-fn body beginning at *start*.
+
+    Stops at the next ``pub … fn`` line (else a *cap*-line window), so the auth /
+    state-write scan cannot leak a *neighbour* function's ``require_auth`` into this
+    one — which would mark a genuinely unguarded ``pub fn`` as auth-gated and hide
+    exactly the missing-``require_auth`` bug 4A.2 exists to surface. The fixed
+    forward window had the same spill #1100 fixed for ``_wasm_upgrade_check``.
+    """
+    hard = min(len(lines), start + cap)
+    for j in range(start + 1, hard):
+        if _RS_PUB_FN_RE.search(lines[j]):
+            return j
+    return hard
+
+
 def _auth_rs(repo: Path) -> list[AuthEntry]:
     """Scan .rs files for pub fn; annotate whether require_auth is present."""
     entries: list[AuthEntry] = []
@@ -413,14 +447,16 @@ def _auth_rs(repo: Path) -> list[AuthEntry]:
             m = fn_body_re.search(line)
             if m:
                 fn_name = m.group(1)
-                # Collect up to 40 lines of the function body
-                body = "\n".join(lines[i: i + 40])
+                # Clamp the body window to the enclosing function so a neighbour's
+                # require_auth / state write can't be miscredited to this fn.
+                fn_end = _rs_fn_end(lines, i)
+                body = "\n".join(lines[i:fn_end])
                 has_auth = bool(_RS_REQUIRE_AUTH_RE.search(body))
                 # Build modifiers: list auth calls found or empty if none
                 modifiers = ["require_auth"] if has_auth else []
-                # State vars written: a simple heuristic
+                # State vars written: a simple heuristic (same clamped window)
                 state_vars: list[str] = []
-                for bl in lines[i: i + 40]:
+                for bl in lines[i:fn_end]:
                     sv = _STATE_WRITE_RE.match(bl)
                     if sv and sv.group(1) not in ("let", "if", "while", "for"):
                         state_vars.append(sv.group(1))
@@ -563,6 +599,9 @@ def _auth_py(repo: Path, dirs: list[Path]) -> list[AuthEntry]:
                 text = sol.read_text(errors="replace")
             except OSError:
                 continue
+            # Strip comments so a commented token in a signature tail can't be read
+            # as an access-control modifier (fabricated guard / hidden writer).
+            text = _strip_sol_comments(text)
             try:
                 rel = str(sol.relative_to(repo))
             except ValueError:
@@ -660,7 +699,10 @@ def _osv_scan(repo: Path) -> list[CveFinding]:
                     package=pkg_info.get("name", ""),
                     version=pkg_info.get("version", ""),
                     cve=v.get("id", ""),
-                    severity=v.get("database_specific", {}).get("severity", ""),
+                    # ``database_specific`` may be present-but-null in an OSV record;
+                    # ``{} .get`` guards the default-arg case but not an explicit null,
+                    # so coerce with ``or {}`` to avoid ``None.get`` aborting the scan.
+                    severity=(v.get("database_specific") or {}).get("severity", ""),
                     description=v.get("summary", ""),
                     source="osv-scanner",
                 ))
@@ -1243,11 +1285,18 @@ def _extract_synthesis_leads(
     ``threat-model.json`` ``reviewQueue`` (recommended review order). Absent
     both, the Phase-3 ``finalPriority`` order is preserved. (#1287)
     """
-    queue: list[dict] = phase3_synthesis.get("reviewPriorityQueue", [])
+    raw_queue = phase3_synthesis.get("reviewPriorityQueue", []) if isinstance(
+        phase3_synthesis, dict) else []
+    queue: list[dict] = raw_queue if isinstance(raw_queue, list) else []
     # Already sorted descending by finalPriority from Phase 3 synthesis
     leads: list[dict] = []
     seen_eps: set[str] = set()
     for entry in queue:
+        # A malformed queue can carry a bare string instead of an entry dict; skip
+        # it rather than letting ``entry.get`` abort all of Phase 4A. The sibling
+        # ``_review_queue_order`` already guards this way. (graceful degradation)
+        if not isinstance(entry, dict):
+            continue
         ep = entry.get("entryPoint", "")
         if ep and ep not in seen_eps:
             seen_eps.add(ep)

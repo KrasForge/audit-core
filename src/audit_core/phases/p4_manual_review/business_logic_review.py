@@ -41,16 +41,25 @@ def _norm_sev(sev: str, default: str = "medium") -> str:
     return "informational" if s == "info" else s
 
 
+def _as_list(value: object) -> list:
+    """Coerce a JSON field to a list. A truthy non-list (int/bool from a malformed
+    upstream artefact) degrades to ``[]`` rather than reaching ``for x in 5`` and
+    aborting the whole lane — the framework's graceful-degradation contract. The
+    ``get(k) or []`` idiom only guards *falsy* values, so it does not cover this.
+    """
+    return value if isinstance(value, list) else []
+
+
 def _invariant_items(invariants: dict) -> list[SpecConformanceItem]:
     items: list[SpecConformanceItem] = []
     for category in ("accounting", "authorization", "lifecycle", "economic"):
-        for inv in invariants.get(category) or []:
+        for inv in _as_list(invariants.get(category)):
             if not isinstance(inv, dict):
                 continue
             desc = str(inv.get("description", "")).strip()
             if not desc:
                 continue
-            related = [r for r in (inv.get("related") or []) if isinstance(r, str)]
+            related = [r for r in _as_list(inv.get("related")) if isinstance(r, str)]
             items.append(SpecConformanceItem(
                 spec=desc,
                 category=category,
@@ -68,7 +77,7 @@ def _invariant_items(invariants: dict) -> list[SpecConformanceItem]:
 
 def _drift_items(spec_drift: list) -> list[SpecConformanceItem]:
     items: list[SpecConformanceItem] = []
-    for d in spec_drift or []:
+    for d in _as_list(spec_drift):
         if not isinstance(d, dict):
             continue
         claim = str(d.get("claim", "")).strip()
@@ -101,7 +110,7 @@ def _threat_drift_items(spec_drift_findings: list) -> list[SpecConformanceItem]:
     ``recon.specDrift``, silently ignoring it. (#1085)
     """
     items: list[SpecConformanceItem] = []
-    for d in spec_drift_findings or []:
+    for d in _as_list(spec_drift_findings):
         if not isinstance(d, dict):
             continue
         expected = str(d.get("expected", "")).strip()
@@ -154,10 +163,14 @@ _GUARD_RE = re.compile(
     re.IGNORECASE,
 )
 
-# A line that emits an event (Solidity ``emit``, Soroban ``events().publish``,
-# an event-declaration / ``#[..event..]`` attribute line).
+# A line that *emits* an event: Solidity ``emit``, Soroban ``events().publish``,
+# a Rust ``#[..event..]`` attribute. A bare ``event`` keyword is deliberately NOT
+# matched — a Solidity ``event Settled(...)`` *declaration* is not an emission, so
+# counting it would let a "declared but never emitted" event satisfy the events
+# layer and hide the missing-emit bug (and a variable named ``event`` would also
+# false-match). Emission sites carry ``emit``/``.emit(``/``publish``/``events()``.
 _EMIT_RE = re.compile(
-    r"\bemit\b|\.emit\(|events\(\)|\bpublish\b|#\[[^\]]*event[^\]]*\]|\bevent\b",
+    r"\bemit\b|\.emit\(|events\(\)|\bpublish\b|#\[[^\]]*event[^\]]*\]",
     re.IGNORECASE,
 )
 
@@ -172,6 +185,26 @@ def _signal_tokens(text: str) -> set[str]:
     return {t for t in _TOKEN_RE.findall(text or "") if t.lower() not in _STOPWORDS}
 
 
+# Directory segments whose contents are not the code under test — test suites,
+# mock contracts, build output. Excluded so a mock's ``transfer``/``require`` or a
+# test's fixture can't satisfy a flow's precondition/event layer and mask a real
+# gap in the production code. Mirrors the ``.rs`` gather's long-standing intent.
+_SKIP_DIR_SEGMENTS = frozenset({"test", "tests", "mock", "mocks", "node_modules", "target"})
+
+
+def _is_test_or_dep_path(path: Path, repo: Path) -> bool:
+    """Whether *path* lives under a test/mock/dependency directory of *repo*.
+
+    Segments are checked *relative to the repo root* so a repo that itself sits
+    under an ancestor named e.g. ``tests`` isn't wholly excluded.
+    """
+    try:
+        parts = path.relative_to(repo).parts
+    except ValueError:
+        parts = path.parts
+    return any(seg.lower() in _SKIP_DIR_SEGMENTS for seg in parts)
+
+
 def _gather_source(repo: Path | None) -> str:
     """Concatenate (comment-stripped) Solidity/Rust source under *repo*."""
     if repo is None:
@@ -180,11 +213,13 @@ def _gather_source(repo: Path | None) -> str:
     for d in ("src", "contracts", "solidity", "protocol", "programs", "lib"):
         base = repo / d
         if base.is_dir():
-            files.extend(sorted(base.rglob("*.sol")))
+            files.extend(
+                p for p in sorted(base.rglob("*.sol"))
+                if not _is_test_or_dep_path(p, repo)
+            )
     files.extend(
         p for p in repo.rglob("*.rs")
-        if "target" not in p.parts
-        and not any(seg in p.parts for seg in ("tests", "test"))
+        if not _is_test_or_dep_path(p, repo)
     )
     seen: set[Path] = set()
     texts: list[str] = []
@@ -207,13 +242,37 @@ def _item_found(spec_item: str, haystack: str) -> bool:
     return any(re.search(rf"\b{re.escape(t)}\b", haystack) for t in toks)
 
 
-def _layer_missing(layer: object, haystack: str) -> bool:
-    """True if the layer is populated but at least one item is absent from code."""
-    if not isinstance(layer, list):
-        return False
-    for raw in layer:
-        item = str(raw).strip()
-        if item and not _item_found(item, haystack):
+def _as_spec_list(value: object) -> list[str]:
+    """Coerce a flowSpec layer to a list of non-empty spec strings.
+
+    A bare string is a single spec item (``"caller is owner"`` → one item, not the
+    per-character list ``for x in value`` would yield and count as four "present"
+    items); a non-list/str value degrades to ``[]``. Without this a scalar layer is
+    silently treated as populated-and-enforced and a truthy non-iterable (int) aborts
+    the whole lane at ``for x in 5``.
+    """
+    if isinstance(value, str):
+        s = value.strip()
+        return [s] if s else []
+    if isinstance(value, list):
+        return [s for s in (str(x).strip() for x in value) if s]
+    return []
+
+
+def _layer_missing(items: list[str], haystack: str) -> bool:
+    """True if any *checkable* spec item in the layer is absent from the code.
+
+    An item whose signal tokens are all stopwords/operators (e.g. ``"amount > 0"``
+    or ``"caller is the user"``, which tokenise to nothing) is *un-checkable*, not
+    missing: there is no code token to search for, so its absence is not evidence
+    the guard is absent. Such items are skipped rather than flagging the whole flow
+    ``unenforced``/``high`` — which would false-positive on extremely common spec
+    prose against code that does enforce the check.
+    """
+    for item in items:
+        if not _signal_tokens(item):
+            continue
+        if not _item_found(item, haystack):
             return True
     return False
 
@@ -245,10 +304,11 @@ def _flow_items(flow_specs: list, source: str) -> list[SpecConformanceItem]:
         populated = 0
         missing: list[str] = []
         for label, layer, haystack in layers:
-            if not [str(x).strip() for x in (layer or []) if str(x).strip()]:
+            spec_items = _as_spec_list(layer)
+            if not spec_items:
                 continue
             populated += 1
-            if _layer_missing(layer, haystack):
+            if _layer_missing(spec_items, haystack):
                 missing.append(label)
         if populated == 0:
             continue
@@ -303,9 +363,9 @@ def run_business_logic_review(
     invariants-as-prompts + spec-drift behaviour. Returns a
     ``BusinessLogicReview`` payload.
     """
-    invariants = invariants or {}
-    recon = recon or {}
-    threat_model = threat_model or {}
+    invariants = invariants if isinstance(invariants, dict) else {}
+    recon = recon if isinstance(recon, dict) else {}
+    threat_model = threat_model if isinstance(threat_model, dict) else {}
 
     inv_items = _invariant_items(invariants)
     drift_items = (

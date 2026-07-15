@@ -44,14 +44,45 @@ _TERMINAL_STATE_RE = re.compile(
     r"liquidat|withdrawn|burned|destroyed|ended|retired|archived)\w*",
 )
 
+# An *in-progress* marker overrides a terminal-looking stem: a terminal prefix
+# like "redeem"/"cancel"/"final" also prefix-matches the request/pending states
+# ``RedeemPending``, ``CancelRequested``, ``Finalizing`` — which are entry-only,
+# exit-less, and therefore exactly the stuck-state hazard the lane must surface,
+# not "informational" end states. Terminal states are past-participles (Closed,
+# Settled, Burned, …) and never carry these markers, so this only demotes the
+# false positives. (#1106)
+_IN_PROGRESS_RE = re.compile(
+    r"pending|requested|queued|initiated|in.?flight|processing|ing\b",
+)
+
 
 def _words(text: str) -> set[str]:
     return {w.lower() for w in re.findall(r"[A-Z]?[a-z]{3,}", text)}
 
 
+def _as_str_list(value: object) -> list[str]:
+    """Coerce a JSON field to a list of strings, tolerating malformed shapes.
+
+    A bare string becomes a single-element list (``"open"`` → ``["open"]``, not
+    the per-character ``['o','p','e','n']``); a truthy non-list/str value (int,
+    bool, dict) degrades to ``[]`` instead of aborting the whole lane on a
+    ``for x in 5`` — the framework's graceful-degradation contract.
+    """
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list):
+        return [f for f in value if isinstance(f, str)]
+    return []
+
+
 def _is_terminal(name: str, explicit: bool) -> bool:
     """Whether a state is an intended end state (no exit is expected)."""
-    return explicit or bool(_TERMINAL_STATE_RE.search(name.lower()))
+    if explicit:
+        return True
+    low = name.lower()
+    if _IN_PROGRESS_RE.search(low):
+        return False
+    return bool(_TERMINAL_STATE_RE.search(low))
 
 
 def _classify(
@@ -83,9 +114,12 @@ def run_lifecycle_review(attack_surface: dict | None) -> dict:
     Returns a ``LifecycleReview`` payload.
     """
     attack_surface = attack_surface or {}
-    states = attack_surface.get("lifecycle") or []
+    states = attack_surface.get("lifecycle")
+    if not isinstance(states, list):
+        states = []
+    upstream_raw = attack_surface.get("invariants")
     upstream_inv = [
-        i for i in (attack_surface.get("invariants") or []) if isinstance(i, str)
+        i for i in (upstream_raw if isinstance(upstream_raw, list) else []) if isinstance(i, str)
     ]
 
     items: list[LifecycleReviewItem] = []
@@ -95,8 +129,8 @@ def run_lifecycle_review(attack_surface: dict | None) -> dict:
         name = str(s.get("state", "")).strip()
         if not name:
             continue
-        entry = [f for f in (s.get("entryFunctions") or []) if isinstance(f, str)]
-        exit_ = [f for f in (s.get("exitFunctions") or []) if isinstance(f, str)]
+        entry = _as_str_list(s.get("entryFunctions"))
+        exit_ = _as_str_list(s.get("exitFunctions"))
         if not entry and not exit_:
             continue
         terminal = _is_terminal(name, bool(s.get("terminal")))

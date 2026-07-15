@@ -121,7 +121,10 @@ def prepare_finding_proposal_tasks(
             kind="lead",
             target=str(lead.get("entryPoint", "")),
             objective="review the highest-risk entry point end to end",
-            priority=int(lead.get("finalPriority", 0) or 0),
+            # Tolerant coercion: a non-numeric finalPriority (e.g. "high" from a
+            # reconstructed review-prep.json) must degrade to 0, not raise and
+            # abort the whole prepare step.
+            priority=_as_int(lead.get("finalPriority", 0)),
             context=lead,
             instructions=_INSTRUCTIONS,
         ))

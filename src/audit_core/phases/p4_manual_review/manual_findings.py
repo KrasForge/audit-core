@@ -16,6 +16,7 @@ and writes back.  IDs are auto-generated when omitted.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 from audit_core.models import (
@@ -48,31 +49,59 @@ def _load(path: Path) -> dict:
         return {}
     text = path.read_text()  # OSError propagates — never silently drop data
     try:
-        return json.loads(text)
+        data = json.loads(text)
     except json.JSONDecodeError as exc:
-        backup = path.with_name(path.name + ".corrupt")
-        try:
-            backup.write_text(text)
-        except OSError:
-            backup = None  # type: ignore[assignment]
-        raise ValueError(
-            f"{path} is not valid JSON ({exc}); "
-            + (f"backed it up to {backup} and " if backup else "")
-            + "refusing to overwrite it. Restore or fix the file, then retry."
-        ) from exc
+        raise _refuse_to_overwrite(path, text, f"is not valid JSON ({exc})") from exc
+    if not isinstance(data, dict):
+        # Valid JSON but the wrong top-level shape (e.g. a bare ``[]``). Returning
+        # it would make the caller's ``raw.get("findings", …)`` raise a raw
+        # ``AttributeError`` and bypass this guard entirely; rebuilding from ``{}``
+        # would let the next ``_save`` overwrite the work product. Treat a non-object
+        # exactly like a decode error. (#1082)
+        raise _refuse_to_overwrite(path, text, f"is not a JSON object (got {type(data).__name__})")
+    return data
+
+
+def _refuse_to_overwrite(path: Path, text: str, why: str) -> ValueError:
+    """Back *text* up to ``<name>.corrupt`` and build the refuse-to-overwrite error."""
+    backup: Path | None = path.with_name(path.name + ".corrupt")
+    try:
+        backup.write_text(text)  # type: ignore[union-attr]
+    except OSError:
+        backup = None
+    return ValueError(
+        f"{path} {why}; "
+        + (f"backed it up to {backup} and " if backup else "")
+        + "refusing to overwrite it. Restore or fix the file, then retry."
+    )
 
 
 def _save(path: Path, data: dict) -> None:
+    """Persist *data* atomically so an interrupted write can't truncate the file.
+
+    findings.json is the auditor's work product (#1082); ``write_text`` truncates
+    in place, so a crash mid-write would leave a truncated file with the prior
+    confirmed findings already gone — and the ``_load`` guard would then back up
+    only the truncated garbage. Write a sibling temp file and ``os.replace`` it
+    into place (atomic on POSIX and Windows) so a failure leaves the old file
+    intact.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n")
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n")
+    os.replace(tmp, path)
 
 
 def _next_id(prefix: str, existing: list[dict]) -> str:
     """Generate the next sequential ID like ``F-001``, ``S-001``."""
     max_n = 0
     for entry in existing:
-        eid = entry.get("id", "")
-        if eid.startswith(prefix):
+        if not isinstance(entry, dict):
+            continue
+        # ``get("id", "")`` returns ``None`` for a present-but-null id, and
+        # ``None.startswith`` would abort the whole add; coerce to "" first.
+        eid = entry.get("id") or ""
+        if isinstance(eid, str) and eid.startswith(prefix):
             try:
                 max_n = max(max_n, int(eid[len(prefix):]))
             except ValueError:
@@ -87,6 +116,8 @@ def _match_index(existing: list[dict], key_fields: tuple[str, ...], target: tupl
     existing record in place instead of appending a duplicate. (#1084)
     """
     for i, entry in enumerate(existing):
+        if not isinstance(entry, dict):
+            continue
         if tuple(entry.get(f) for f in key_fields) == target:
             return i
     return None

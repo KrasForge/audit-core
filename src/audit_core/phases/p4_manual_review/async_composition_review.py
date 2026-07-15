@@ -120,12 +120,19 @@ def run_async_composition_review(
     from the attack surface. Returns an ``AsyncCompositionReview`` payload.
     """
     attack_surface = attack_surface or {}
-    boundaries = attack_surface.get("asyncBoundaries") or []
+    # Coerce each collection to a list up front: ``get(k) or []`` degrades only on
+    # a *falsy* value, so a truthy-non-iterable (int/bool from a malformed upstream
+    # artefact) would reach ``for x in 5`` and abort the whole lane. (graceful
+    # degradation is the contract)
+    boundaries_raw = attack_surface.get("asyncBoundaries")
+    boundaries = boundaries_raw if isinstance(boundaries_raw, list) else []
+    inv_raw = attack_surface.get("invariants")
     upstream_invariants = [
-        inv for inv in (attack_surface.get("invariants") or []) if isinstance(inv, str)
+        inv for inv in (inv_raw if isinstance(inv_raw, list) else []) if isinstance(inv, str)
     ]
+    lifecycle_raw = attack_surface.get("lifecycle")
     lifecycle_states = [
-        s.get("state", "") for s in (attack_surface.get("lifecycle") or [])
+        s.get("state", "") for s in (lifecycle_raw if isinstance(lifecycle_raw, list) else [])
         if isinstance(s, dict)
     ]
 
@@ -136,7 +143,8 @@ def run_async_composition_review(
         pattern = str(b.get("pattern", "")).strip()
         if not pattern:
             continue
-        files = [f for f in (b.get("files") or []) if isinstance(f, str)]
+        files_raw = b.get("files")
+        files = [f for f in (files_raw if isinstance(files_raw, list) else []) if isinstance(f, str)]
         hazard, phase, severity = _classify(pattern)
         # If the pattern gave no phase but the surface has named lifecycle states,
         # fall back to the first state as context.
