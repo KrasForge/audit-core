@@ -8,13 +8,16 @@ Extracts state machines from Solidity source code by:
   4. Extracting guards (require / if conditions on state vars)
   5. Detecting modifier-based guards
 
-Then assembles a transition graph and runs six risk analyses:
+Then assembles a transition graph and runs nine risk analyses:
   A1. Unguarded transitions (no require/if on current state)
   A2. Missing transitions (enum members with no outgoing edge)
   A3. Backward transitions (edges that go "up" in enum order)
   A4. Access-control gaps on state-changing functions
   A5. Temporal ordering issues (block.timestamp in guards)
   A6. Cross-contract state coupling (external calls in transition funcs)
+  A7. Unreachable states (outgoing edges but no incoming — dead branch)
+  A8. Unprivileged permanent lock (anyone can reach a terminal state — DoS)
+  A9. Self-transitions (from-state == to-state — replayable step)
 
 Outputs Mermaid stateDiagram-v2 for each machine.
 
@@ -685,6 +688,99 @@ def _analyze_cross_contract_coupling(
     return risks
 
 
+def _analyze_unreachable_states(machines: list[StateMachine]) -> list[StateMachineRisk]:
+    """A7: States that can never be entered yet have outgoing transitions.
+
+    ``unreachableStates`` (members no transition targets) was computed but never
+    surfaced. A member with outgoing edges but no incoming edge is a dead branch
+    or a forgotten entry transition — you can leave the state but never arrive.
+    Fully-unused states are already reported by A2 as ``unused-state``.
+    """
+    risks: list[StateMachineRisk] = []
+    for sm in machines:
+        from_states = {t.fromState for t in sm.transitions if t.fromState}
+        for member in sm.unreachableStates:
+            if member in from_states:
+                risks.append(StateMachineRisk(
+                    category="unreachable-state",
+                    severity="medium",
+                    contract=sm.contract,
+                    function="",
+                    fromState=member,
+                    toState="",
+                    description=(
+                        f"State {member} in {sm.enumName} has outgoing transitions "
+                        f"but no transition enters it — unreachable (missing entry "
+                        f"path or dead branch)"
+                    ),
+                ))
+    return risks
+
+
+def _analyze_permanent_lock(machines: list[StateMachine]) -> list[StateMachineRisk]:
+    """A8: A terminal (no-exit) state reachable without access control.
+
+    When any caller can drive the machine into a terminal state — one with no
+    outgoing transition — the lifecycle is permanently locked. That is a
+    griefing / denial-of-service primitive (funds frozen, protocol halted), a
+    strictly higher-impact call-out than the generic A4 no-access-control flag
+    because the resulting state is irreversible.
+    """
+    risks: list[StateMachineRisk] = []
+    for sm in machines:
+        terminal = set(sm.terminalStates)
+        if not terminal:
+            continue
+        for t in sm.transitions:
+            if (
+                t.toState in terminal
+                and not t.accessRole
+                and not _is_deploy_time_function(t.function)
+            ):
+                risks.append(StateMachineRisk(
+                    category="unprivileged-permanent-lock",
+                    severity="high",
+                    contract=sm.contract,
+                    function=t.function,
+                    fromState=t.fromState or "*",
+                    toState=t.toState,
+                    description=(
+                        f"Function {t.function} moves {sm.enumName} to terminal "
+                        f"state {t.toState} without access control — any caller can "
+                        f"permanently lock the machine (griefing / DoS)"
+                    ),
+                ))
+    return risks
+
+
+def _analyze_self_transitions(machines: list[StateMachine]) -> list[StateMachineRisk]:
+    """A9: Transitions whose from-state equals their to-state.
+
+    A function that "transitions" a state to itself is either a no-op or a
+    re-executable action guarded only by the (unchanged) state — often a
+    single-use step (initialize, claim, finalize) that can be replayed because
+    it never advances the machine out of its own precondition.
+    """
+    risks: list[StateMachineRisk] = []
+    for sm in machines:
+        for t in sm.transitions:
+            if t.fromState and t.toState and t.fromState == t.toState:
+                risks.append(StateMachineRisk(
+                    category="self-transition",
+                    severity="low",
+                    contract=sm.contract,
+                    function=t.function,
+                    fromState=t.fromState,
+                    toState=t.toState,
+                    description=(
+                        f"Function {t.function} transitions {t.fromState} to itself "
+                        f"— re-executable; verify it is idempotent and not a "
+                        f"single-use action"
+                    ),
+                ))
+    return risks
+
+
 # ── Mermaid diagram generation ─────────────────────────────────────────────
 
 
@@ -814,7 +910,10 @@ def run_state_machine_analysis(
     risks.extend(_analyze_access_control(machines))
     risks.extend(_analyze_temporal_ordering(machines, transitions_raw))
     risks.extend(_analyze_cross_contract_coupling(machines, transitions_raw))
-    _log(f"identified {len(risks)} risks across 6 analyses")
+    risks.extend(_analyze_unreachable_states(machines))
+    risks.extend(_analyze_permanent_lock(machines))
+    risks.extend(_analyze_self_transitions(machines))
+    _log(f"identified {len(risks)} risks across 9 analyses")
 
     # Mermaid diagrams
     diagrams = [_generate_mermaid(sm) for sm in machines]

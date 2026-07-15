@@ -27,6 +27,7 @@ from audit_core.phases.p1_fingerprinting.graph_analysis import (
     analyze_access_control_paths,
     analyze_cross_function_reentrancy,
     analyze_guard_dominators,
+    analyze_state_coupling,
     bfs_reachable,
     build_adjacency,
     compute_degrees,
@@ -2345,3 +2346,83 @@ class TestPathAnalysisIntegration:
             for p in d["accessControlPaths"]
         )
         assert "guardDominators" in d
+
+
+# ── State read/write coupling ─────────────────────────────────────────────
+
+COUPLING_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract Token {
+    mapping(address => uint256) public balanceOf;
+    uint256 public totalSupply;
+    uint256 public lastPokeBlock;   // write-only: set, never read
+
+    function mint(address to, uint256 a) external {
+        balanceOf[to] += a;
+        totalSupply += a;
+    }
+    function burn(address from, uint256 a) external {
+        balanceOf[from] -= a;
+        totalSupply -= a;
+    }
+    function transfer(address to, uint256 a) external {
+        balanceOf[msg.sender] -= a;
+        balanceOf[to] += a;
+    }
+    function poke() external { lastPokeBlock = 7; }
+    function ratio(address u) external view returns (uint256) {
+        return totalSupply == 0 ? 0 : balanceOf[u];
+    }
+}
+"""
+
+
+class TestStateCoupling:
+    def test_var_read_write_classification(self, tmp_path):
+        _write(tmp_path, "Token.sol", COUPLING_SOL)
+        profs = _build_function_profiles(tmp_path)
+        entries, _ = analyze_state_coupling(profs)
+        by_var = {e.variable: e for e in entries}
+        # balanceOf written by 3, read by several → hot
+        assert by_var["balanceOf"].classification == "hot"
+        assert len(by_var["balanceOf"].writers) == 3
+        # totalSupply written by mint+burn, read by ratio → hot
+        assert by_var["totalSupply"].classification == "hot"
+        # lastPokeBlock set but never read → write-only
+        assert by_var["lastPokeBlock"].classification == "write-only"
+        assert by_var["lastPokeBlock"].readers == []
+
+    def test_write_only_excludes_assignment_target_as_read(self, tmp_path):
+        _write(tmp_path, "Token.sol", COUPLING_SOL)
+        profs = _build_function_profiles(tmp_path)
+        # `poke` writes lastPokeBlock but does not read it
+        assert "lastPokeBlock" not in profs["Token.poke"].stateReads
+
+    def test_invariant_candidate_conservation_pair(self, tmp_path):
+        _write(tmp_path, "Token.sol", COUPLING_SOL)
+        profs = _build_function_profiles(tmp_path)
+        _, cands = analyze_state_coupling(profs)
+        pairs = {tuple(c.variables): c for c in cands}
+        # balanceOf & totalSupply co-mutated in mint AND burn → candidate
+        assert ("balanceOf", "totalSupply") in pairs
+        c = pairs[("balanceOf", "totalSupply")]
+        assert c.coWriteCount == 2
+        assert set(c.functions) == {"Token.mint", "Token.burn"}
+
+    def test_no_profiles_empty(self):
+        assert analyze_state_coupling({}) == ([], [])
+
+    def test_run_graph_analysis_populates_coupling(self, tmp_path):
+        _write(tmp_path, "Token.sol", COUPLING_SOL)
+        out = tmp_path / "audit-output" / "p1_fingerprinting"
+        out.mkdir(parents=True)
+        result = run_graph_analysis(
+            {}, {"inScope": ["src/Token.sol"]}, {}, {}, {}, {},
+            repo=tmp_path, output_dir=out,
+        )
+        d = result.to_dict()
+        assert d["stateCoupling"]
+        assert d["invariantCandidates"]
+        assert any(e["classification"] == "hot" for e in d["stateCoupling"])

@@ -17,8 +17,11 @@ from audit_core.phases.p2_threat_modeling.state_machine_analysis import (
     _analyze_backward_transitions,
     _analyze_cross_contract_coupling,
     _analyze_missing_transitions,
+    _analyze_permanent_lock,
+    _analyze_self_transitions,
     _analyze_temporal_ordering,
     _analyze_unguarded_transitions,
+    _analyze_unreachable_states,
     _assemble_machines,
     _collect_sol_files,
     _discover_enums,
@@ -1208,3 +1211,153 @@ class TestStateMachineExtractionRegressions:
         b_funcs = {t.function for t in by_contract["B"].transitions}
         assert "settleA" in a_funcs and "settleB" not in a_funcs
         assert "settleB" in b_funcs and "settleA" not in b_funcs
+
+
+# ── Analysis A7: Unreachable states ───────────────────────────────────────
+
+
+class TestAnalyzeUnreachableStates:
+    def test_unreachable_active_state(self):
+        # Paused has an outgoing edge (resume) but nothing transitions into it.
+        sm = StateMachine(
+            enumName="S",
+            enumMembers=["Setup", "Active", "Paused", "Closed"],
+            stateVariable="s",
+            contract="C",
+            entryState="Setup",
+            unreachableStates=["Paused"],
+            transitions=[
+                StateMachineTransition(fromState="Setup", toState="Active", function="open"),
+                StateMachineTransition(fromState="Paused", toState="Active", function="resume"),
+            ],
+        )
+        risks = _analyze_unreachable_states([sm])
+        assert len(risks) == 1
+        assert risks[0].category == "unreachable-state"
+        assert risks[0].fromState == "Paused"
+
+    def test_fully_unused_state_not_flagged_here(self):
+        # A state with neither incoming nor outgoing is A2's job, not A7.
+        sm = StateMachine(
+            enumName="S",
+            enumMembers=["Setup", "Active", "Ghost"],
+            stateVariable="s",
+            contract="C",
+            entryState="Setup",
+            unreachableStates=["Ghost"],
+            transitions=[
+                StateMachineTransition(fromState="Setup", toState="Active", function="open"),
+            ],
+        )
+        assert _analyze_unreachable_states([sm]) == []
+
+
+# ── Analysis A8: Unprivileged permanent lock ──────────────────────────────
+
+
+class TestAnalyzePermanentLock:
+    def test_unprivileged_terminal_transition_flagged(self):
+        sm = StateMachine(
+            enumName="S",
+            enumMembers=["Active", "Closed"],
+            stateVariable="s",
+            contract="C",
+            entryState="Active",
+            terminalStates=["Closed"],
+            transitions=[
+                StateMachineTransition(
+                    fromState="Active", toState="Closed",
+                    function="emergencyClose", accessRole="",
+                ),
+            ],
+        )
+        risks = _analyze_permanent_lock([sm])
+        assert len(risks) == 1
+        assert risks[0].category == "unprivileged-permanent-lock"
+        assert risks[0].severity == "high"
+
+    def test_access_controlled_terminal_not_flagged(self):
+        sm = StateMachine(
+            enumName="S",
+            enumMembers=["Active", "Closed"],
+            stateVariable="s",
+            contract="C",
+            entryState="Active",
+            terminalStates=["Closed"],
+            transitions=[
+                StateMachineTransition(
+                    fromState="Active", toState="Closed",
+                    function="close", accessRole="restricted",
+                ),
+            ],
+        )
+        assert _analyze_permanent_lock([sm]) == []
+
+    def test_non_terminal_transition_not_flagged(self):
+        sm = StateMachine(
+            enumName="S",
+            enumMembers=["Active", "Paused"],
+            stateVariable="s",
+            contract="C",
+            entryState="Active",
+            terminalStates=[],
+            transitions=[
+                StateMachineTransition(fromState="Active", toState="Paused", function="pause"),
+            ],
+        )
+        assert _analyze_permanent_lock([sm]) == []
+
+
+# ── Analysis A9: Self-transitions ─────────────────────────────────────────
+
+
+class TestAnalyzeSelfTransitions:
+    def test_self_loop_flagged(self):
+        sm = StateMachine(
+            enumName="S",
+            enumMembers=["Active"],
+            stateVariable="s",
+            contract="C",
+            transitions=[
+                StateMachineTransition(fromState="Active", toState="Active", function="ping"),
+            ],
+        )
+        risks = _analyze_self_transitions([sm])
+        assert len(risks) == 1
+        assert risks[0].category == "self-transition"
+
+    def test_distinct_states_not_flagged(self):
+        sm = StateMachine(
+            enumName="S",
+            enumMembers=["A", "B"],
+            stateVariable="s",
+            contract="C",
+            transitions=[
+                StateMachineTransition(fromState="A", toState="B", function="go"),
+            ],
+        )
+        assert _analyze_self_transitions([sm]) == []
+
+
+class TestNewAnalysesIntegration:
+    def test_all_three_categories_from_run(self, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Sale.sol").write_text(
+            "pragma solidity ^0.8.0;\n"
+            "contract Sale {\n"
+            "    enum Phase { Setup, Active, Paused, Closed }\n"
+            "    Phase public phase;\n"
+            "    address owner;\n"
+            "    modifier onlyOwner(){ require(msg.sender==owner); _; }\n"
+            "    function open() external onlyOwner { require(phase == Phase.Setup); phase = Phase.Active; }\n"
+            "    function emergencyClose() external { phase = Phase.Closed; }\n"
+            "    function ping() external { require(phase == Phase.Active); phase = Phase.Active; }\n"
+            "    function resume() external onlyOwner { require(phase == Phase.Paused); phase = Phase.Active; }\n"
+            "}\n"
+        )
+        report = run_state_machine_analysis(tmp_path)
+        cats = {r.category for r in report.risks}
+        assert "unprivileged-permanent-lock" in cats
+        assert "self-transition" in cats
+        assert "unreachable-state" in cats

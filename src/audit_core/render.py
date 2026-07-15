@@ -988,6 +988,33 @@ def _render_graph_analysis(d: dict) -> str:
              for s in subs],
         ))
 
+    # State read/write coupling (hot / write-only vars are the notable ones)
+    coupling = [
+        e for e in d.get("stateCoupling", [])
+        if e.get("classification") in ("hot", "write-only", "coupled")
+    ]
+    if coupling:
+        parts.append(_h2(f"State Coupling ({len(coupling)})"))
+        parts.append(_table(
+            ["Variable", "Contract", "Class", "Writers", "Readers",
+             "Ext-Call Writer", "Risk"],
+            [[e.get("variable", ""), e.get("contract", ""),
+              e.get("classification", ""), len(e.get("writers", [])),
+              len(e.get("readers", [])),
+              "Yes" if e.get("writtenWithExternalCall") else "No",
+              e.get("risk", "")] for e in coupling],
+        ))
+
+    invc = d.get("invariantCandidates", [])
+    if invc:
+        parts.append(_h2(f"Invariant Candidates ({len(invc)})"))
+        parts.append(_table(
+            ["Variables", "Contract", "Co-writes", "Functions"],
+            [[" ↔ ".join(c.get("variables", [])), c.get("contract", ""),
+              c.get("coWriteCount", 0),
+              ", ".join(c.get("functions", [])[:6])] for c in invc],
+        ))
+
     parts.append(_notes(d))
     return "\n".join(parts)
 

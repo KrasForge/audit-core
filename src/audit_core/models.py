@@ -1836,6 +1836,32 @@ class SubsystemCluster:
 
 
 @dataclass
+class StateCouplingEntry:
+    """Read/write coupling for a single state variable across functions."""
+    variable: str = ""
+    contract: str = ""
+    writers: list[str] = field(default_factory=list)
+    readers: list[str] = field(default_factory=list)
+    guardedWriters: list[str] = field(default_factory=list)
+    unguardedWriters: list[str] = field(default_factory=list)
+    writtenWithExternalCall: bool = False
+    classification: str = ""   # hot | coupled | write-only | read-only
+    risk: str = ""
+    note: str = ""
+
+
+@dataclass
+class InvariantCandidate:
+    """State variables co-mutated across functions — likely bound by a rule."""
+    variables: list[str] = field(default_factory=list)
+    contract: str = ""
+    functions: list[str] = field(default_factory=list)
+    kind: str = ""             # co-mutation
+    coWriteCount: int = 0
+    note: str = ""
+
+
+@dataclass
 class GraphAnalysis(_Artefact):
     callGraph: CallGraphFacts = field(default_factory=CallGraphFacts)
     inheritanceGraph: InheritanceGraphFacts = field(
@@ -1862,6 +1888,8 @@ class GraphAnalysis(_Artefact):
     guardDominators: list[GuardDominatorVerdict] = field(default_factory=list)
     reentrancyPaths: list[ReentrancyPath] = field(default_factory=list)
     subsystems: list[SubsystemCluster] = field(default_factory=list)
+    stateCoupling: list[StateCouplingEntry] = field(default_factory=list)
+    invariantCandidates: list[InvariantCandidate] = field(default_factory=list)
     notes: str = ""
 
 

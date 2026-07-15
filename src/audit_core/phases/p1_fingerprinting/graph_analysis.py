@@ -49,6 +49,7 @@ from audit_core.models import (
     InheritanceGraphFacts,
     InteractionChain,
     InterfaceCompletenessEntry,
+    InvariantCandidate,
     MermaidClassDiagram,
     MultiParentEntry,
     OverrideDepthEntry,
@@ -62,6 +63,7 @@ from audit_core.models import (
     SequenceCall,
     SequenceDiagramFacts,
     StaleEntry,
+    StateCouplingEntry,
     SubsystemCluster,
     TaintedValueFlow,
     TraitAnalysis,
@@ -3094,6 +3096,7 @@ class _FnProfile:
     sinkCategories: list[str] = field(default_factory=list)
     extCallLines: list[int] = field(default_factory=list)
     stateWrites: list[tuple[str, int]] = field(default_factory=list)
+    stateReads: list[str] = field(default_factory=list)
     internalCalls: list[tuple[str, int]] = field(default_factory=list)
 
     @property
@@ -3143,6 +3146,22 @@ def _classify_sink(body: str) -> list[str]:
         if pat.search(body) and cat not in cats:
             cats.append(cat)
     return cats
+
+
+def _var_is_read(var: str, body: str) -> bool:
+    """True if *var*'s value is read anywhere in *body*.
+
+    An occurrence that is only a plain-assignment target (``x =`` / ``x[i] =``,
+    but not ``==`` or a compound ``+=``) does not count as a read; ``x += y``,
+    ``if (x ...)``, and ``y = x`` all do. This separates write-only state from
+    genuinely-read state (naive identifier presence counts the LHS as a read).
+    """
+    for m in re.finditer(rf"\b{re.escape(var)}\b", body):
+        rest = body[m.end():]
+        if re.match(r"\s*(?:\[[^\]]*\]\s*)?=(?!=)", rest):
+            continue  # pure write target — not a read of the value
+        return True
+    return False
 
 
 def _contract_state_vars(contract_body: str) -> set[str]:
@@ -3220,6 +3239,12 @@ def _build_function_profiles(repo: Path) -> dict[str, _FnProfile]:
                         callee = cmatch.group(1)
                         if callee in declared and callee != fname:
                             prof.internalCalls.append((f"{contract}.{callee}", idx))
+                # State reads: state vars whose *value* is read (excludes pure
+                # assignment targets so write-only state is distinguishable).
+                referenced = set(re.findall(r"\b(\w+)\b", fbody)) & state_vars
+                prof.stateReads = sorted(
+                    v for v in referenced if _var_is_read(v, fbody)
+                )
                 # Last profile for a duplicated name wins; acceptable.
                 profiles[key] = prof
     return profiles
@@ -3699,6 +3724,118 @@ def detect_subsystems(
     return clusters
 
 
+def analyze_state_coupling(
+    profiles: dict[str, _FnProfile],
+    *,
+    max_candidates: int = 60,
+) -> tuple[list[StateCouplingEntry], list[InvariantCandidate]]:
+    """Build the state-variable read/write coupling graph + invariant candidates.
+
+    Complements the Phase-3 shared-state *write* conflict detector with the
+    read side: for every state variable, which functions write it and which read
+    it. Surfaces (a) coupling the call graph can't see — functions that never
+    call each other yet both touch a variable, (b) write-only "dead" state, and
+    (c) invariant candidates — variables consistently mutated *together* across
+    functions (e.g. ``totalSupply`` and ``balanceOf``), the properties most
+    worth pinning in Phase 2/5.
+    """
+    writers: dict[tuple[str, str], list[str]] = defaultdict(list)
+    readers: dict[tuple[str, str], list[str]] = defaultdict(list)
+    guarded_w: dict[tuple[str, str], list[str]] = defaultdict(list)
+    unguarded_w: dict[tuple[str, str], list[str]] = defaultdict(list)
+    ext_w: dict[tuple[str, str], bool] = defaultdict(bool)
+
+    for name, prof in profiles.items():
+        written = {v for v, _ in prof.stateWrites}
+        for var in written:
+            key = (prof.contract, var)
+            writers[key].append(name)
+            (guarded_w if prof.isAccessGuarded else unguarded_w)[key].append(name)
+            if prof.makesExternalCall:
+                ext_w[key] = True
+        for var in prof.stateReads:
+            readers[(prof.contract, var)].append(name)
+
+    entries: list[StateCouplingEntry] = []
+    for key in sorted(set(writers) | set(readers)):
+        contract, var = key
+        w = sorted(set(writers.get(key, [])))
+        r = sorted(set(readers.get(key, [])))
+        if not r and w:
+            cls = "write-only"
+        elif not w and r:
+            cls = "read-only"
+        elif len(w) >= 3 or (len(w) >= 2 and len(r) >= 3):
+            cls = "hot"
+        elif len(w) >= 2:
+            cls = "coupled"
+        else:
+            cls = "local"
+        if cls == "local":  # single writer + few readers — not noteworthy
+            continue
+        with_ext = ext_w.get(key, False)
+        if cls == "hot" and with_ext:
+            risk = "medium"
+        elif cls in ("hot", "write-only", "coupled"):
+            risk = "low"
+        else:
+            risk = "info"
+        notes = {
+            "hot": f"{var} is written by {len(w)} and read by {len(r)} functions"
+                   + (" with an external call in a writer" if with_ext else "")
+                   + " — high contention; verify a single invariant governs it",
+            "coupled": f"{var} is written by {len(w)} functions that need not call "
+                       "each other — check for inconsistent update order",
+            "write-only": f"{var} is written but never read — dead/event-only state "
+                          "or a missing consumer",
+            "read-only": f"{var} is read but never written in scope — immutable-like "
+                         "or set out of scope",
+        }
+        entries.append(StateCouplingEntry(
+            variable=var,
+            contract=contract,
+            writers=w,
+            readers=r,
+            guardedWriters=sorted(set(guarded_w.get(key, []))),
+            unguardedWriters=sorted(set(unguarded_w.get(key, []))),
+            writtenWithExternalCall=with_ext,
+            classification=cls,
+            risk=risk,
+            note=notes[cls],
+        ))
+
+    _cls_rank = {"hot": 0, "write-only": 1, "coupled": 2, "read-only": 3}
+    entries.sort(key=lambda e: (
+        -_SEV_RANK.get(e.risk, 0), _cls_rank.get(e.classification, 9), e.variable,
+    ))
+
+    # Invariant candidates: pairs of state vars co-written in ≥2 functions.
+    pair_funcs: dict[tuple[str, str, str], list[str]] = defaultdict(list)
+    for name, prof in profiles.items():
+        wv = sorted({v for v, _ in prof.stateWrites})
+        for i in range(len(wv)):
+            for j in range(i + 1, len(wv)):
+                pair_funcs[(prof.contract, wv[i], wv[j])].append(name)
+
+    candidates: list[InvariantCandidate] = []
+    for (contract, a, b), funcs in pair_funcs.items():
+        uniq = sorted(set(funcs))
+        if len(uniq) >= 2:
+            candidates.append(InvariantCandidate(
+                variables=[a, b],
+                contract=contract,
+                functions=uniq,
+                kind="co-mutation",
+                coWriteCount=len(uniq),
+                note=(
+                    f"{a} and {b} are updated together in {len(uniq)} functions — "
+                    "likely bound by an invariant; verify it holds on every path"
+                ),
+            ))
+    candidates.sort(key=lambda c: (-c.coWriteCount, c.variables))
+    return entries, candidates[:max_candidates]
+
+
 def _extract_scope_contracts(scope: dict) -> set[str]:
     """Pull contract names from scope.json.
 
@@ -4075,6 +4212,8 @@ def run_graph_analysis(
     guard_dominators: list[GuardDominatorVerdict] = []
     reentrancy_paths: list[ReentrancyPath] = []
     subsystems: list[SubsystemCluster] = []
+    state_coupling: list[StateCouplingEntry] = []
+    invariant_candidates: list[InvariantCandidate] = []
 
     norm_call_edges = [
         (normalize_node(s)[0], normalize_node(t)[0]) for s, t in all_call_edges
@@ -4121,6 +4260,14 @@ def run_graph_analysis(
             ext_funcs = {n for n, p in profiles.items() if p.makesExternalCall}
             subsystems = detect_subsystems(path_adj, ext_call_funcs=ext_funcs)
             _log(f"subsystems: {len(subsystems)}")
+
+            _log("building state read/write coupling graph")
+            state_coupling, invariant_candidates = analyze_state_coupling(profiles)
+            _log(
+                f"state coupling: {len(state_coupling)} vars "
+                f"(hot={sum(1 for e in state_coupling if e.classification == 'hot')}), "
+                f"invariant candidates: {len(invariant_candidates)}"
+            )
     elif call_adj:
         # No repo source, but a call graph exists — still cluster it.
         subsystems = detect_subsystems(call_adj)
@@ -4147,6 +4294,8 @@ def run_graph_analysis(
         guardDominators=guard_dominators,
         reentrancyPaths=reentrancy_paths,
         subsystems=subsystems,
+        stateCoupling=state_coupling,
+        invariantCandidates=invariant_candidates,
         notes=notes,
     )
 
