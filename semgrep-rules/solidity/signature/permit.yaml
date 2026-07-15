@@ -1,0 +1,336 @@
+rules:
+  # ── permit_scan port: Permit2 + EIP-2612 permit safety ───────────────────
+  #
+  # `permit`-family signatures are relayable bearer instruments: a holder signs
+  # an EIP-712 message and *anyone* may submit it. That property gives the
+  # family a bug surface distinct from a self-submitted call, and distinct from
+  # ERC-3009 (`transferWithAuthorization`, handled by erc3009-authorization.yaml).
+  #
+  # Mirrors src/audit_core/phases/p3_automated_triage/permit_scan.py shapes
+  #   permit2-sigtransfer-nonce-not-consumed (H/M),
+  #   permit2-witness-unbound                (H/M),
+  #   permit2-allowance-expiration-ignored   (M/M),
+  #   permit-frontrun-dos                    (M/M).
+  #
+  # Why this is the clean semgrep port: the AST discriminates EIP-2612 from
+  # Permit2 *by parameter type* (`PermitSingle` / `PermitBatch` struct params vs
+  # the 7-arg `owner,spender,value,deadline,v,r,s` EIP-2612 signature), so the
+  # Python `_matching_paren` argument-slice, the `_EIP2612_ARGS_RE` textual
+  # `v,r,s` / `deadline` sniff, and the whole-word `\btry\b` scan (#1071) all
+  # collapse into structural matches. Additive, category-gated
+  # (semgrep-rules/solidity/signature/), binary-gated complement — the offline
+  # Python pass stays authoritative and no-ops nothing.
+  #
+  # DEDUP: the nonce shape (permit2-sigtransfer-nonce-not-consumed) overlaps the
+  # shipped bridge/replay-no-nonce-tracking.yaml nonce-write family; the
+  # authoritative layer / merge is the central #1935 dedup pass (child of
+  # #1925). The bug-classes (9.10 / 9.11 / 9.12 / 9.30) are the ones documented
+  # in permit_scan.py's per-shape comments.
+
+  # ── 1. SignatureTransfer impl never consumes the unordered nonce ─────────
+  #
+  # A Permit2 `ISignatureTransfer` implementation
+  # (`permitTransferFrom` / `permitWitnessTransferFrom`) that never flips its
+  # unordered nonce bit lets the signed transfer be replayed. `pattern-not`
+  # subtracts every function whose body records / uses the nonce via any of the
+  # known consumption tokens (mirrors permit_scan._NONCE_CONSUME_RE).
+  - id: permit2-sigtransfer-nonce-not-consumed
+    patterns:
+      - pattern: |
+          function $F(...) ... {
+            ...
+          }
+      - metavariable-regex:
+          metavariable: $F
+          regex: ^(permitTransferFrom|permitWitnessTransferFrom)$
+      - pattern-not: |
+          function $F(...) ... {
+            ...
+            _useUnorderedNonce(...);
+            ...
+          }
+      - pattern-not: |
+          function $F(...) ... {
+            ...
+            $X = _useUnorderedNonce(...);
+            ...
+          }
+      - pattern-not: |
+          function $F(...) ... {
+            ...
+            _useNonce(...);
+            ...
+          }
+      - pattern-not: |
+          function $F(...) ... {
+            ...
+            _useCheckedNonce(...);
+            ...
+          }
+      - pattern-not: |
+          function $F(...) ... {
+            ...
+            nonceBitmap[$K] |= $V;
+            ...
+          }
+      - pattern-not: |
+          function $F(...) ... {
+            ...
+            nonceBitmap[$K1][$K2] |= $V;
+            ...
+          }
+      - pattern-not: |
+          function $F(...) ... {
+            ...
+            nonceBitmap[$K] = $V;
+            ...
+          }
+      - pattern-not: |
+          function $F(...) ... {
+            ...
+            bitmap[$K] |= $V;
+            ...
+          }
+      - pattern-not: |
+          function $F(...) ... {
+            ...
+            bitmap[$K] = $V;
+            ...
+          }
+      - pattern-not: |
+          function $F(...) ... {
+            ...
+            usedNonces[$K] = $V;
+            ...
+          }
+      - pattern-not: |
+          function $F(...) ... {
+            ...
+            nonces[$A] = $V;
+            ...
+          }
+    message: >-
+      Permit2 SignatureTransfer `$F` does not consume the unordered nonce (no
+      nonceBitmap / _useUnorderedNonce); the signed transfer can be replayed —
+      flip the nonce bit before transferring and enforce the signed
+      spender / amount / deadline.
+      [bug-class 9.10]
+    languages: [solidity]
+    severity: ERROR
+    metadata:
+      category: security
+      subcategory: signature
+      shape: permit2-sigtransfer-nonce-not-consumed
+      bug-class: "9.10"
+      confidence: MEDIUM
+
+  # ── 2. permitWitnessTransferFrom never binds the witness ─────────────────
+  #
+  # A `permitWitnessTransferFrom` that never hashes the `witness` into the
+  # signed digest lets the signature authorize an action the signer never
+  # agreed to. `pattern-not` subtracts every function whose body binds the
+  # witness (passes it into abi.encode / a hash / any digest helper); mirrors
+  # permit_scan._WITNESS_RE (`\bwitness\b` used anywhere in the body).
+  - id: permit2-witness-unbound
+    patterns:
+      - pattern: |
+          function $F(...) ... {
+            ...
+          }
+      - metavariable-regex:
+          metavariable: $F
+          regex: ^permitWitnessTransferFrom$
+      # witness hashed into the EIP-712 digest → bound (safe)
+      - pattern-not: |
+          function $F(...) ... {
+            ...
+            $T $H = keccak256(abi.encode(..., witness, ...));
+            ...
+          }
+      - pattern-not: |
+          function $F(...) ... {
+            ...
+            $H = keccak256(abi.encode(..., witness, ...));
+            ...
+          }
+      - pattern-not: |
+          function $F(...) ... {
+            ...
+            $T $H = abi.encode(..., witness, ...);
+            ...
+          }
+      - pattern-not: |
+          function $F(...) ... {
+            ...
+            $H = abi.encode(..., witness, ...);
+            ...
+          }
+      - pattern-not: |
+          function $F(...) ... {
+            ...
+            abi.encode(..., witness, ...);
+            ...
+          }
+      # witness threaded into any digest / verify helper → bound (safe)
+      - pattern-not: |
+          function $F(...) ... {
+            ...
+            $HELPER(..., witness, ...);
+            ...
+          }
+      - pattern-not: |
+          function $F(...) ... {
+            ...
+            $X = $HELPER(..., witness, ...);
+            ...
+          }
+    message: >-
+      Permit2 `permitWitnessTransferFrom` never binds the `witness` into the
+      signed digest; the signature authorizes an action the signer never agreed
+      to — hash the witness (with its witnessTypeString) into the EIP-712 struct
+      hash that is verified.
+      [bug-class 9.12]
+    languages: [solidity]
+    severity: ERROR
+    metadata:
+      category: security
+      subcategory: signature
+      shape: permit2-witness-unbound
+      bug-class: "9.12"
+      confidence: MEDIUM
+
+  # ── 3. AllowanceTransfer permit ignores expiration ───────────────────────
+  #
+  # A Permit2 `IAllowanceTransfer` `permit` — discriminated from EIP-2612 *by
+  # parameter type*, a `PermitSingle` / `PermitBatch` / `PermitDetails` struct
+  # param — that consumes the allowance without honouring the signed
+  # `expiration` turns a time-boxed allowance into a standing, effectively
+  # unlimited one. `pattern-not` subtracts every function whose body reads /
+  # stores / checks `.expiration` (mirrors permit_scan._EXPIRATION_RE).
+  - id: permit2-allowance-expiration-ignored
+    patterns:
+      - pattern: |
+          function $F(..., $PT $ARG, ...) ... {
+            ...
+          }
+      - metavariable-regex:
+          metavariable: $F
+          regex: ^permit$
+      - metavariable-regex:
+          metavariable: $PT
+          regex: ^(IAllowanceTransfer\.)?(PermitSingle|PermitBatch|PermitDetails)$
+      # expiration read into a local → honoured (safe)
+      - pattern-not: |
+          function $F(..., $PT $ARG, ...) ... {
+            ...
+            $T $E = $D.expiration;
+            ...
+          }
+      - pattern-not: |
+          function $F(..., $PT $ARG, ...) ... {
+            ...
+            $E = $D.expiration;
+            ...
+          }
+      # expiration stored into allowance state → honoured (safe)
+      - pattern-not: |
+          function $F(..., $PT $ARG, ...) ... {
+            ...
+            $MAP[$K].expiration = $V;
+            ...
+          }
+      - pattern-not: |
+          function $F(..., $PT $ARG, ...) ... {
+            ...
+            $MAP[$K1][$K2].expiration = $V;
+            ...
+          }
+      # expiration window enforced → honoured (safe)
+      - pattern-not: |
+          function $F(..., $PT $ARG, ...) ... {
+            ...
+            require($D.expiration >= block.timestamp, ...);
+            ...
+          }
+      - pattern-not: |
+          function $F(..., $PT $ARG, ...) ... {
+            ...
+            require(block.timestamp <= $D.expiration, ...);
+            ...
+          }
+      - pattern-not: |
+          function $F(..., $PT $ARG, ...) ... {
+            ...
+            if ($D.expiration < block.timestamp) revert $ERR;
+            ...
+          }
+    message: >-
+      Permit2 AllowanceTransfer `permit` sets an allowance without honouring the
+      signed `expiration`; the time-boxed allowance becomes a standing one —
+      store and enforce PermitDetails.expiration (and consume the ordered nonce).
+      [bug-class 9.11]
+    languages: [solidity]
+    severity: WARNING
+    metadata:
+      category: security
+      subcategory: signature
+      shape: permit2-allowance-expiration-ignored
+      bug-class: "9.11"
+      confidence: MEDIUM
+
+  # ── 4. EIP-2612 permit-then-act, no try/catch → front-run griefing DoS ───
+  #
+  # A function that submits a user's 7-arg EIP-2612 `.permit(owner, spender,
+  # value, deadline, v, r, s)` and then *acts* on it in the same call, with no
+  # try/catch, is front-runnable: anyone can relay that signed permit first,
+  # consume the nonce, and this permit reverts, failing the whole tx (a griefing
+  # DoS — distinct from a *missing* deadline, class 9.4). The 7-arg positional
+  # form structurally IS EIP-2612 (Permit2's struct-taking permit is 3-arg), so
+  # the Python `_EIP2612_ARGS_RE` sniff is retired; `... $ACT;` requires a
+  # following "act" statement; `pattern-not-inside: try { … } catch { … }`
+  # retires the whole-word `\btry\b` scan (#1071).
+  - id: permit-frontrun-dos
+    patterns:
+      - pattern: |
+          $X.permit($OWNER, $SPENDER, $VALUE, $DEADLINE, $V, $R, $S);
+          ...
+          $ACT;
+      - pattern-not-inside: |
+          try $E {
+            ...
+          } catch {
+            ...
+          }
+      - pattern-not-inside: |
+          try $E returns (...) {
+            ...
+          } catch {
+            ...
+          }
+      - pattern-not-inside: |
+          try $E {
+            ...
+          } catch (...) {
+            ...
+          }
+      - pattern-not-inside: |
+          try $E returns (...) {
+            ...
+          } catch (...) {
+            ...
+          }
+    message: >-
+      Submits a user's EIP-2612 `permit` and then acts on it in the same call
+      with no try/catch — anyone can relay that signed permit, so an attacker
+      front-runs it, consumes the nonce, and this permit reverts, failing the
+      whole tx (griefing DoS). Wrap the permit in try/catch or gate it on an
+      allowance pre-check.
+      [bug-class 9.30]
+    languages: [solidity]
+    severity: WARNING
+    metadata:
+      category: security
+      subcategory: signature
+      shape: permit-frontrun-dos
+      bug-class: "9.30"
+      confidence: MEDIUM

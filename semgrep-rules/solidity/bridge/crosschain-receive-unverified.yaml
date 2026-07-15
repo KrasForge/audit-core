@@ -1,0 +1,438 @@
+rules:
+  # ═══════════════════════════════════════════════════════════════════════
+  # Cross-chain receive-handler authentication (semgrep complement to the
+  # offline `bridge_scan.py` Python floor — issue #1927, fixes #1910).
+  #
+  # Every rule is the same guard-absent negation the shipped
+  # `conditional-unchecked-transfer.yaml` proves: a receive/relay handler is
+  # PRESENT but its peer/source authentication (or failure isolation) token is
+  # ABSENT.  semgrep parses Solidity, so an auth token parked in a *comment*
+  # ("// TODO: add trustedRemote check") no longer suppresses a real finding —
+  # that is the #1910 false-negative, closed here for free.
+  #
+  # metadata.shape mirrors the exact `bridge_scan.BridgeIssue.shape` name so the
+  # reconciler can dedup semgrep-vs-Python on (file, line-window, shape).
+  # bridge_scan.py stays the authoritative offline baseline; this file is an
+  # additive, category-gated ("bridge"), binary-gated complement.
+  # ═══════════════════════════════════════════════════════════════════════
+
+  # ── shape: untrusted-remote (H/M) — generic cross-chain source auth ──────
+  #
+  # A cross-chain receive handler that never verifies the message came from a
+  # trusted remote / peer.  Any chain can deliver a forged message.
+  # Bug-class: 11.1 — Cross-chain receive without trusted-remote verification
+  - id: crosschain-receive-untrusted-remote
+    patterns:
+      - pattern: |
+          function $FUNC(...) ... {
+              ...
+          }
+      - metavariable-regex:
+          metavariable: $FUNC
+          regex: ^(_lzReceive|lzReceive|_nonblockingLzReceive|_blockingLzReceive|sgReceive|ccipReceive|_ccipReceive|onOFTReceived|_credit)$
+      # peer / trusted-remote guards (LayerZero v1 & v2)
+      - pattern-not: |
+          function $FUNC(...) ... {
+              ...
+              _getPeerOrRevert(...);
+              ...
+          }
+      - pattern-not: |
+          function $FUNC(...) ... {
+              ...
+              require($A == $MAP[$K], ...);
+              ...
+          }
+      - pattern-not: |
+          function $FUNC(...) ... {
+              ...
+              require($MAP[$K] == $A, ...);
+              ...
+          }
+      # boolean allowlist-mapping guard (CCIP / generic)
+      - pattern-not: |
+          function $FUNC(...) ... {
+              ...
+              require($MAP[$K], ...);
+              ...
+          }
+      - pattern-not: |
+          function $FUNC(...) ... {
+              ...
+              if ($A != $MAP[$K]) revert $E(...);
+              ...
+          }
+    message: >-
+      Cross-chain receive handler `$FUNC` acts on the message without
+      verifying a trusted remote / peer.  Any chain can deliver a forged
+      message — verify the source peer (trustedRemote / _getPeerOrRevert /
+      allowlisted sourceChainSelector) before acting on the payload.
+      [bug-class 11.1]
+    languages: [solidity]
+    severity: ERROR
+    metadata:
+      category: security
+      subcategory: bridge
+      bug-class: "11.1"
+      confidence: MEDIUM
+      shape: untrusted-remote
+      tag: cross-chain
+
+  # ── shape: blocking-receive (M/L) — failure isolation ────────────────────
+  #
+  # A blocking LayerZero receive with no failure isolation: one reverting
+  # message bricks the channel and strands every later message + its funds.
+  # NOTE: bridge_scan checks isolation *file-wide*; this rule checks the
+  # handler body, so it may over-fire when isolation is delegated to a helper —
+  # the Python floor remains authoritative for that case.
+  # Bug-class: 11.6 — Blocking cross-chain receive without failure isolation
+  - id: crosschain-blocking-receive-no-isolation
+    patterns:
+      - pattern: |
+          function $FUNC(...) ... {
+              ...
+          }
+      - metavariable-regex:
+          metavariable: $FUNC
+          regex: ^(_lzReceive|lzReceive|_blockingLzReceive)$
+      - pattern-not: |
+          function $FUNC(...) ... {
+              ...
+              try $X { ... } catch { ... }
+              ...
+          }
+      - pattern-not: |
+          function $FUNC(...) ... {
+              ...
+              try $X returns (...) { ... } catch { ... }
+              ...
+          }
+      - pattern-not: |
+          function $FUNC(...) ... {
+              ...
+              $A.excessivelySafeCall(...);
+              ...
+          }
+    message: >-
+      Blocking receive `$FUNC` has no failure isolation (no try/catch,
+      excessivelySafeCall, or nonblocking queue).  One reverting message
+      blocks the channel and strands later messages — use a nonblocking
+      queue or excessivelySafeCall.
+      [bug-class 11.6]
+    languages: [solidity]
+    severity: WARNING
+    metadata:
+      category: security
+      subcategory: bridge
+      bug-class: "11.6"
+      confidence: LOW
+      shape: blocking-receive
+      tag: cross-chain
+
+  # ── shape: layerzero-unverified-peer (H/M) — LayerZero v2 peer binding ────
+  #
+  # A v2 `_lzReceive` receiving the `Origin` struct that never binds the peer
+  # (origin.srcEid AND origin.sender).  Checking only the source eid leaves a
+  # look-alike sender on the expected chain able to forge messages.
+  # Bug-class: 11.13 — LayerZero v2 peer not bound (sender forgeable)
+  - id: layerzero-v2-unverified-peer
+    patterns:
+      - pattern: |
+          function $FUNC(...) ... {
+              ...
+          }
+      - metavariable-regex:
+          metavariable: $FUNC
+          regex: ^(_lzReceive|lzReceive)$
+      # the handler must consume the typed Origin struct (v2 surface)
+      - pattern-either:
+          - pattern: |
+              function $FUNC(Origin $O, ...) ... {
+                  ...
+              }
+          - pattern: |
+              function $FUNC(Origin calldata $O, ...) ... {
+                  ...
+              }
+          - pattern: |
+              function $FUNC(Origin memory $O, ...) ... {
+                  ...
+              }
+      # peer-binding guards
+      - pattern-not: |
+          function $FUNC(...) ... {
+              ...
+              _getPeerOrRevert(...);
+              ...
+          }
+      - pattern-not: |
+          function $FUNC(...) ... {
+              ...
+              _assertPeer(...);
+              ...
+          }
+      - pattern-not: |
+          function $FUNC(...) ... {
+              ...
+              require($A == $B.sender, ...);
+              ...
+          }
+      - pattern-not: |
+          function $FUNC(...) ... {
+              ...
+              require($PEERS[$K] == $B.sender, ...);
+              ...
+          }
+    message: >-
+      LayerZero v2 receive `$FUNC` does not bind the peer (origin.srcEid AND
+      origin.sender); checking only the source eid lets a look-alike sender on
+      the expected chain forge messages — verify the configured peer via
+      _getPeerOrRevert(origin.srcEid) / peers[srcEid] == origin.sender.
+      [bug-class 11.13]
+    languages: [solidity]
+    severity: ERROR
+    metadata:
+      category: security
+      subcategory: bridge
+      bug-class: "11.13"
+      confidence: MEDIUM
+      shape: layerzero-unverified-peer
+      tag: cross-chain
+
+  # ── shape: ccip-unverified-source (H/M) — Chainlink CCIP allowlist ────────
+  #
+  # A `_ccipReceive` consuming an `Any2EVMMessage` that trusts the message
+  # without allowlisting the sourceChainSelector and the decoded sender.
+  # Bug-class: 11.15 — CCIP source chain / sender not allowlisted
+  - id: ccip-unverified-source
+    patterns:
+      - pattern: |
+          function $FUNC(...) ... {
+              ...
+          }
+      - metavariable-regex:
+          metavariable: $FUNC
+          regex: ^(_ccipReceive|ccipReceive)$
+      # the handler must consume the CCIP Any2EVMMessage struct
+      - pattern-either:
+          - pattern: |
+              function $FUNC(Client.Any2EVMMessage memory $M, ...) ... {
+                  ...
+              }
+          - pattern: |
+              function $FUNC(Client.Any2EVMMessage calldata $M, ...) ... {
+                  ...
+              }
+          - pattern: |
+              function $FUNC(Any2EVMMessage memory $M, ...) ... {
+                  ...
+              }
+          - pattern: |
+              function $FUNC(Any2EVMMessage calldata $M, ...) ... {
+                  ...
+              }
+      # source-chain / sender allowlist guards
+      - pattern-not: |
+          function $FUNC(...) ... {
+              ...
+              require($ALLOW[$M.sourceChainSelector], ...);
+              ...
+          }
+      - pattern-not: |
+          function $FUNC(...) ... {
+              ...
+              require($M.sourceChainSelector == $SEL, ...);
+              ...
+          }
+      - pattern-not: |
+          function $FUNC(...) ... {
+              ...
+              require($ALLOW[$SENDER], ...);
+              ...
+          }
+      - pattern-not: |
+          function $FUNC(...) ... {
+              ...
+              if (!$ALLOW[$M.sourceChainSelector]) revert $E(...);
+              ...
+          }
+    message: >-
+      CCIP receiver `$FUNC` acts on the message without an allowlist; it does
+      not gate message.sourceChainSelector and the decoded sender, so any chain
+      or sender can deliver a message — allowlist both the source chain
+      selector and the sender.
+      [bug-class 11.15]
+    languages: [solidity]
+    severity: ERROR
+    metadata:
+      category: security
+      subcategory: bridge
+      bug-class: "11.15"
+      confidence: MEDIUM
+      shape: ccip-unverified-source
+      tag: cross-chain
+
+  # ── shape: wormhole-unverified-emitter (H/M) — VAA emitter allowlist ──────
+  #
+  # A VAA consumer (parseAndVerifyVM / parseVM) that never allowlists the
+  # (emitterChainId, emitterAddress); a valid VAA from a wrong or
+  # attacker-controlled emitter is accepted.
+  # NOTE: bridge_scan fires when EITHER emitter field is unchecked; this rule
+  # fires on the high-confidence subset where the emitterAddress binding is
+  # absent — the Python floor covers the partial-check case.
+  # Bug-class: 11.22 — Wormhole VAA emitter not allowlisted
+  - id: wormhole-unverified-emitter
+    patterns:
+      - pattern-inside: |
+          function $FUNC(...) ... {
+              ...
+          }
+      - pattern-either:
+          - pattern: $CORE.parseAndVerifyVM(...)
+          - pattern: $CORE.parseVM(...)
+      - pattern-not-inside: |
+          function $FUNC(...) ... {
+              ...
+              require($VM.emitterAddress == $A, ...);
+              ...
+          }
+      - pattern-not-inside: |
+          function $FUNC(...) ... {
+              ...
+              require($ALLOW[$VM.emitterChainId] == $VM.emitterAddress, ...);
+              ...
+          }
+      - pattern-not-inside: |
+          function $FUNC(...) ... {
+              ...
+              require($ALLOW[$VM.emitterAddress], ...);
+              ...
+          }
+    message: >-
+      Wormhole VAA consumer does not allowlist the emitter (emitterChainId /
+      emitterAddress); a valid VAA from a wrong or attacker-controlled emitter
+      is accepted — check both against the expected source chain and emitter.
+      [bug-class 11.22]
+    languages: [solidity]
+    severity: ERROR
+    metadata:
+      category: security
+      subcategory: bridge
+      bug-class: "11.22"
+      confidence: MEDIUM
+      shape: wormhole-unverified-emitter
+      tag: cross-chain
+
+  # ── shape: wormhole-vaa-replay (H/M) — VAA hash never consumed ────────────
+  #
+  # A VAA consumer that never records the VAA hash as consumed; a delivered
+  # message can be replayed.
+  # Bug-class: 11.22 — Wormhole VAA replay (hash not consumed)
+  - id: wormhole-vaa-replay
+    patterns:
+      - pattern-inside: |
+          function $FUNC(...) ... {
+              ...
+          }
+      - pattern-either:
+          - pattern: $CORE.parseAndVerifyVM(...)
+          - pattern: $CORE.parseVM(...)
+      - pattern-not-inside: |
+          function $FUNC(...) ... {
+              ...
+              $CONSUMED[$VM.hash] = ...;
+              ...
+          }
+      - pattern-not-inside: |
+          function $FUNC(...) ... {
+              ...
+              require(!$CONSUMED[$VM.hash], ...);
+              ...
+          }
+      - pattern-not-inside: |
+          function $FUNC(...) ... {
+              ...
+              _replayProtect(...);
+              ...
+          }
+      - pattern-not-inside: |
+          function $FUNC(...) ... {
+              ...
+              _completeTransfer(...);
+              ...
+          }
+    message: >-
+      Wormhole VAA consumer never consumes the VAA hash; a delivered message
+      can be replayed — record and reject a used vm.hash before acting on the
+      payload.
+      [bug-class 11.22]
+    languages: [solidity]
+    severity: ERROR
+    metadata:
+      category: security
+      subcategory: bridge
+      bug-class: "11.22"
+      confidence: MEDIUM
+      shape: wormhole-vaa-replay
+      tag: cross-chain
+
+  # ── shape: hyperlane-unverified-origin (H/M) — origin/sender validation ───
+  #
+  # A Hyperlane `handle(uint32 origin, bytes32 sender, bytes body)` recipient
+  # that neither gates to the local mailbox nor allowlists (origin, sender).
+  # Typed-parameter pattern binds the recipient signature precisely.
+  # Bug-class: 11.23 — Hyperlane handle() origin/sender not validated
+  - id: hyperlane-unverified-origin
+    patterns:
+      - pattern-either:
+          - pattern: |
+              function handle(uint32 $O, bytes32 $S, bytes calldata $B) ... {
+                  ...
+              }
+          - pattern: |
+              function handle(uint32 $O, bytes32 $S, bytes memory $B) ... {
+                  ...
+              }
+      # gated-to-mailbox guard (modifier or in-body msg.sender check)
+      - pattern-not: |
+          function handle(uint32 $O, bytes32 $S, bytes calldata $B) onlyMailbox {
+              ...
+          }
+      - pattern-not: |
+          function handle(uint32 $O, bytes32 $S, bytes memory $B) onlyMailbox {
+              ...
+          }
+      - pattern-not: |
+          function handle(uint32 $O, bytes32 $S, bytes $B3) ... {
+              ...
+              require(msg.sender == $MAILBOX, ...);
+              ...
+          }
+      # remote-router / trusted-sender allowlist guards
+      - pattern-not: |
+          function handle(uint32 $O, bytes32 $S, bytes $B3) ... {
+              ...
+              _mustHaveRemoteRouter(...);
+              ...
+          }
+      - pattern-not: |
+          function handle(uint32 $O, bytes32 $S, bytes $B3) ... {
+              ...
+              require($ROUTERS[$O] == $S, ...);
+              ...
+          }
+    message: >-
+      Hyperlane `handle()` does not validate the origin domain / sender and is
+      not gated to the local mailbox; an unauthenticated cross-chain call is
+      trusted — restrict to the mailbox (onlyMailbox) and allowlist the
+      (origin, sender) remote router.
+      [bug-class 11.23]
+    languages: [solidity]
+    severity: ERROR
+    metadata:
+      category: security
+      subcategory: bridge
+      bug-class: "11.23"
+      confidence: MEDIUM
+      shape: hyperlane-unverified-origin
+      tag: cross-chain

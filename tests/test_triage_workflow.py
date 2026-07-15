@@ -23,6 +23,7 @@ from audit_core.phases.p3_automated_triage.triage_workflow import (
     _matches_risk_cluster,
     _severity_rank,
     _static_analysis_degraded,
+    collapse_cross_source_duplicates,
     deduplicate_findings,
     run_triage_workflow,
     sort_findings,
@@ -312,6 +313,81 @@ class TestDeduplicateFindings:
             _finding(detector="dead-code", file="V.sol", line=10),
         ]
         assert len(deduplicate_findings(findings)) == 2
+
+
+# ── cross-source collapse (#1935) ───────────────────────────────────────────
+
+
+class TestCollapseCrossSource:
+    def test_semgrep_and_python_floor_collapse(self):
+        # A semgrep rule-id maps to the same canonical shape as the Python pass;
+        # within the line window they are one bug → collapse, keep the floor.
+        findings = [
+            _finding(detector="call-in-loop", file="A.sol", line=10,
+                     severity="High", tool="dos-scan"),
+            _finding(detector="dos-external-call-in-loop", file="A.sol", line=11,
+                     severity="High", tool="semgrep-custom/dos-griefing"),
+        ]
+        result = collapse_cross_source_duplicates(findings)
+        assert len(result) == 1
+        assert result[0]["tool"] == "dos-scan"  # floor is authoritative
+
+    def test_distinct_sites_same_pass_not_collapsed(self):
+        # Two hits from the SAME pass are distinct loops — never merged.
+        findings = [
+            _finding(detector="call-in-loop", file="A.sol", line=10, tool="dos-scan"),
+            _finding(detector="call-in-loop", file="A.sol", line=50, tool="dos-scan"),
+        ]
+        assert len(collapse_cross_source_duplicates(findings)) == 2
+
+    def test_outside_window_not_collapsed(self):
+        findings = [
+            _finding(detector="call-in-loop", file="A.sol", line=10, tool="dos-scan"),
+            _finding(detector="dos-external-call-in-loop", file="A.sol", line=20,
+                     tool="semgrep-custom/dos-griefing"),
+        ]
+        assert len(collapse_cross_source_duplicates(findings)) == 2
+
+    def test_different_shape_not_collapsed(self):
+        findings = [
+            _finding(detector="missing-slippage", file="A.sol", line=10,
+                     tool="mev-scan"),
+            _finding(detector="unprotected-deadline", file="A.sol", line=11,
+                     tool="mev-scan"),
+        ]
+        assert len(collapse_cross_source_duplicates(findings)) == 2
+
+    def test_slither_complement_wins_for_dataflow_shape(self):
+        # read-only-reentrancy is a compile-gated slither shape: the plugin's
+        # CFG verdict is authoritative over the offline Python approximation.
+        findings = [
+            _finding(detector="read-only-reentrancy", file="A.sol", line=10,
+                     severity="High", tool="reentrancy-pass"),
+            _finding(detector="audit-core-read-only-reentrancy", file="A.sol",
+                     line=12, severity="High",
+                     tool="slither-custom/audit-core-read-only-reentrancy"),
+        ]
+        result = collapse_cross_source_duplicates(findings)
+        assert len(result) == 1
+        assert result[0]["tool"].startswith("slither-custom/")
+
+    def test_shipped_nonce_rule_maps_to_python_shape(self):
+        # replay-no-nonce-tracking.yaml rule-id → signature_replay missing-nonce.
+        findings = [
+            _finding(detector="missing-nonce", file="A.sol", line=30,
+                     tool="signature-replay"),
+            _finding(detector="bridge-receive-no-nonce-write", file="A.sol",
+                     line=31, tool="semgrep-custom/bridge"),
+        ]
+        assert len(collapse_cross_source_duplicates(findings)) == 1
+
+    def test_no_false_collapse_across_files(self):
+        findings = [
+            _finding(detector="call-in-loop", file="A.sol", line=10, tool="dos-scan"),
+            _finding(detector="dos-external-call-in-loop", file="B.sol", line=10,
+                     tool="semgrep-custom/dos-griefing"),
+        ]
+        assert len(collapse_cross_source_duplicates(findings)) == 2
 
 
 # ── false positive patterns ────────────────────────────────────────────────

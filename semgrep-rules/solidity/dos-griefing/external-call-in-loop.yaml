@@ -1,0 +1,71 @@
+rules:
+  # ── dos_scan port: call-in-loop ──────────────────────────────────────
+  #
+  # An external transfer / low-level call performed inside a `for` or
+  # `while` loop body. This is the classic push-payment DoS: iterating a
+  # list of recipients and paying each one in-line means a single reverting
+  # or gas-heavy recipient bricks the whole batch for everyone (and can be
+  # weaponised as a griefing vector by an attacker who deliberately reverts
+  # or burns gas). The fix is the pull-payment pattern — credit an amount
+  # to each recipient and let them withdraw individually.
+  #
+  # Real-world shape:
+  #   for (uint i; i < recipients.length; i++) {
+  #       recipients[i].transfer(amounts[i]);   // one revert bricks all
+  #   }
+  #
+  # Mirrors src/audit_core/phases/p3_automated_triage/dos_scan.py shape
+  # "call-in-loop" (_CALL_RE = transfer | transferFrom | send | call |
+  # safeTransfer | safeTransferFrom, inside a for/while body). The
+  # `pattern-inside` for/while filter reproduces the Python loop-body span
+  # check; the `pattern-either` sink alternatives reproduce `_CALL_RE`.
+  #
+  # This is an ADDITIVE, category-gated (dos-griefing), binary-gated
+  # complement — dos_scan.py stays the authoritative offline baseline when
+  # the semgrep binary is absent. It also STRUCTURALLY fixes a confirmed
+  # dos_scan false positive: dos_scan imports only `line_of` (never
+  # `strip_noncode` in the shipped baseline history), so a call inside a
+  # `// commented-out for-loop` could fire; semgrep matches the parsed AST,
+  # so commented-out code and string literals can never produce a hit.
+  #
+  # Classification: DASP-6 Denial of Service (dos_scan._DASP). No numbered
+  # N.N bug-class is defined in the repo taxonomy for this shape.
+
+  - id: dos-external-call-in-loop
+    patterns:
+      # loop context: the sink must sit inside a for- or while-loop body.
+      - pattern-either:
+          - pattern-inside: |
+              for (...) { ... }
+          - pattern-inside: |
+              while (...) { ... }
+      # sink: an external value-moving / low-level call. Mirrors _CALL_RE.
+      - pattern-either:
+          - pattern: $T.transfer(...)
+          - pattern: $T.transferFrom(...)
+          - pattern: $T.send(...)
+          - pattern: $T.safeTransfer(...)
+          - pattern: $T.safeTransferFrom(...)
+          - pattern: $T.call{...}(...)
+          - pattern: $T.call(...)
+    message: >-
+      External transfer or low-level call performed inside a loop
+      (`$T.<call>(...)`). This is a push-payment denial-of-service: one
+      reverting or gas-heavy recipient bricks the whole batch for every
+      other recipient, and an attacker can deliberately revert to grief the
+      flow. Use the pull-payment pattern — credit each recipient and let
+      them withdraw individually — instead of paying in-line inside the
+      loop. [DASP-6 Denial of Service]
+    languages: [solidity]
+    severity: ERROR
+    metadata:
+      category: security
+      subcategory: dos-griefing
+      # preserve the Python detector shape name for reconciler dedup on
+      # (file, line-window, shape) — dos_scan emits detector="call-in-loop".
+      shape: call-in-loop
+      bug-class: "DASP-6"
+      confidence: MEDIUM
+      references:
+        - "https://dasp.co/#item-6"
+        - "https://consensys.github.io/smart-contract-best-practices/attacks/denial-of-service/"

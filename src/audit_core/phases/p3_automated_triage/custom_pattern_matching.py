@@ -171,6 +171,15 @@ CATEGORY_TRIGGERS: dict[str, set[str]] = {
         "amm", "dex", "lending", "yield", "staking",
         "rounding", "precision-loss", "first-depositor",
     },
+    "mev-ordering": {
+        # fingerprint.category / tags
+        "mev", "mev-ordering", "amm", "dex", "router", "swap",
+        # dependency types
+        "uniswap", "uniswap-v2", "uniswap-v3", "sushiswap", "1inch",
+        # bug classes / families
+        "front-running", "frontrunning", "sandwich", "slippage",
+        "missing-slippage", "unprotected-deadline", "deadline", "ordering",
+    },
     "evm-edge": {
         "proxy", "upgradeable", "diamond", "transient-storage",
         "storage-collision", "encodepacked",
@@ -232,7 +241,88 @@ CATEGORY_TRIGGERS: dict[str, set[str]] = {
 CATEGORY_SLITHER_DETECTORS: dict[str, list[str]] = {
     "emergency": ["audit-core-dual-path-conflict"],
     "bridge": ["audit-core-sliding-window-rate-limit"],
+    "read-only-reentrancy": ["audit-core-read-only-reentrancy"],
+    "accumulation": ["audit-core-unsynced-accumulator"],
+    "flash-loan": ["audit-core-callback-auth"],
 }
+
+
+# ── cross-source finding identity (#1935 dedup) ────────────────────────────
+#
+# A semgrep rule / custom-slither detector and its offline Python ``*_scan``
+# pass frequently flag the *same* bug at the *same* site. Once both fold into
+# ``static-analysis.json`` they double-emit, and triage/severity then count one
+# root cause several times. The cross-source dedup in ``triage_workflow`` keys on
+# ``(file, line-window, canonical-shape)``; this map resolves a detector's raw
+# name — a semgrep ``check_id`` or a slither ``ARGUMENT`` — onto the canonical
+# *shape* string the Python floor already uses, so the two collapse. A detector
+# whose raw name is already the shape (the Python floor, and the semgrep rules
+# whose ``id`` equals their ``metadata.shape``) needs no entry: it maps to
+# itself. Bug-class is deliberately NOT the key — class ``11.1`` alone covers
+# three unrelated bugs, so only the finer shape is safe to merge on.
+CROSS_SOURCE_SHAPE: dict[str, str] = {
+    # ── mev-ordering semgrep rule-ids → mev_scan shapes ──
+    "mev-missing-slippage-literal-zero": "missing-slippage",
+    "mev-unprotected-deadline": "unprotected-deadline",
+    # ── dos-griefing semgrep → dos_scan ──
+    "dos-external-call-in-loop": "call-in-loop",
+    # ── access-control input-validation semgrep → validation_scan ──
+    # The constructor variant carries a distinct id but the same floor shape.
+    "missing-zero-address-check-constructor": "missing-zero-address-check",
+    # ── bridge crosschain semgrep rule-ids → bridge_scan shapes ──
+    "crosschain-receive-untrusted-remote": "untrusted-remote",
+    "crosschain-blocking-receive-no-isolation": "blocking-receive",
+    "layerzero-v2-unverified-peer": "layerzero-unverified-peer",
+    "ccip-unverified-source": "ccip-unverified-source",
+    "wormhole-unverified-emitter": "wormhole-unverified-emitter",
+    "wormhole-vaa-replay": "wormhole-vaa-replay",
+    "hyperlane-unverified-origin": "hyperlane-unverified-origin",
+    # ── shipped signature-chain-binding rule-ids → signature_replay ──
+    "ecdsa-missing-chainid-in-hash": "missing-chainid",
+    "ecrecover-missing-chainid-in-hash": "missing-chainid",
+    "ecdsa-encodepacked-missing-chainid": "missing-chainid",
+    # ── shipped replay-no-nonce-tracking rule-ids → signature_replay ──
+    "bridge-receive-no-nonce-write": "missing-nonce",
+    "bridge-receive-no-bytes32-nonce-write": "missing-nonce",
+    # ── custom-slither ARGUMENTs → Python-floor shape family ──
+    # A slither detector tags every finding with its ARGUMENT, so a multi-shape
+    # detector maps to one family; the sibling Python shapes map to the same
+    # family so the compile-gated slither finding collapses onto the floor.
+    "audit-core-read-only-reentrancy": "read-only-reentrancy",
+    "audit-core-callback-auth": "callback-auth",
+    "unauthenticated-callback": "callback-auth",
+    "unverified-flashloan-initiator": "callback-auth",
+    "audit-core-unsynced-accumulator": "unsynced-accumulator",
+    "unsynced-reward-accrual": "unsynced-accumulator",
+    "unsynced-interest-accrual": "unsynced-accumulator",
+    "unsynced-reward-claim": "unsynced-accumulator",
+}
+
+#: Which source layer wins when a cross-source pair collapses, keyed by
+#: canonical shape. Default is the offline Python floor (always present, richest
+#: metadata). The compile-gated dataflow shapes prefer the slither complement —
+#: it reasons over a real CFG / call graph, so when the target *does* compile its
+#: verdict is the sounder one. Shapes absent here fall back to ``"floor"``.
+CROSS_SOURCE_AUTHORITY: dict[str, str] = {
+    "read-only-reentrancy": "complement",
+    "callback-auth": "complement",
+    "unsynced-accumulator": "complement",
+}
+
+
+def canonical_shape(detector: str) -> str:
+    """Resolve a detector / semgrep rule-id / slither ARGUMENT to its shape.
+
+    Returns the canonical Python-floor shape when the raw name is a known
+    cross-source complement, else the raw name unchanged (Python-floor detectors
+    and semgrep rules whose id already equals their shape are their own shape).
+    """
+    return CROSS_SOURCE_SHAPE.get(detector, detector)
+
+
+def cross_source_authority(shape: str) -> str:
+    """Return ``"floor"`` or ``"complement"`` — the winning layer for *shape*."""
+    return CROSS_SOURCE_AUTHORITY.get(shape, "floor")
 
 #: Default semgrep rules base directory.
 DEFAULT_SEMGREP_RULES_DIR = os.path.expanduser("~/semgrep-rules")

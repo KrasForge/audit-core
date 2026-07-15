@@ -1,0 +1,82 @@
+rules:
+  # ── mev_scan port: missing-slippage ──────────────────────────────────
+  #
+  # A swap (or add/remove-liquidity) call that passes a literal 0 as its
+  # minimum-out / slippage bound — either POSITIONALLY in a known router
+  # signature, or as a NAMED struct field (`amountOutMinimum: 0`). With no
+  # lower bound the trade accepts any output and is trivially sandwiched.
+  #
+  # Real-world shape (Uniswap V2 router):
+  #   router.swapExactTokensForTokens(amountIn, 0, path, to, deadline);
+  #                                              ^ amountOutMin = 0
+  # Uniswap V3 struct shape:
+  #   ISwapRouter.ExactInputSingleParams({ ..., amountOutMinimum: 0, ... })
+  #
+  # WHY PER-SIGNATURE POSITIONAL (not "a 0 anywhere in a swap call"):
+  # the per-router argument position is what STRUCTURALLY eliminates the
+  # `sqrtPriceLimitX96` false positive (#1067) — Uniswap V3-core
+  # `pool.swap(recipient, zeroForOne, amountSpecified, 0, data)` carries a
+  # legitimate literal 0 in the 4th position (sqrtPriceLimitX96 = "no limit"),
+  # and the method name `swap` is deliberately NOT in the signature list
+  # below, so it can never match. Do not replace these per-signature
+  # alternatives with a generic "0 argument" pattern.
+  #
+  # Mirrors src/audit_core/phases/p3_automated_triage/mev_scan.py shape
+  # "missing-slippage" (_MIN_OUT_ARG_INDEX + _MIN_OUT_FIELD_RE). Kept as an
+  # additive, category-gated complement; the Python pass stays authoritative
+  # offline. Bug-class: 9.1 — MEV / ordering: unbounded (0) slippage.
+
+  - id: mev-missing-slippage-literal-zero
+    patterns:
+      - pattern-either:
+          # ── positional literal-0 minimum-out, per known router signature ──
+          # exact-input swaps: minimum-out is arg index 1
+          - pattern: $R.swapExactTokensForTokens($IN, 0, ...)
+          - pattern: $R.swapExactTokensForETH($IN, 0, ...)
+          - pattern: $R.swapExactTokensForTokensSupportingFeeOnTransferTokens($IN, 0, ...)
+          - pattern: $R.swapExactTokensForETHSupportingFeeOnTransferTokens($IN, 0, ...)
+          # exact-input ETH swaps: minimum-out is arg index 0
+          - pattern: $R.swapExactETHForTokens(0, ...)
+          - pattern: $R.swapExactETHForTokensSupportingFeeOnTransferTokens(0, ...)
+          # exact-output swaps: amountInMax is arg index 1
+          - pattern: $R.swapTokensForExactTokens($OUT, 0, ...)
+          - pattern: $R.swapTokensForExactETH($OUT, 0, ...)
+          # addLiquidity: amountAMin (idx 4) / amountBMin (idx 5)
+          - pattern: $R.addLiquidity($A, $B, $CD, $DD, 0, $BM, ...)
+          - pattern: $R.addLiquidity($A, $B, $CD, $DD, $AM, 0, ...)
+          # addLiquidityETH: amountTokenMin (idx 2) / amountETHMin (idx 3)
+          - pattern: $R.addLiquidityETH($T, $TD, 0, $EM, ...)
+          - pattern: $R.addLiquidityETH($T, $TD, $TM, 0, ...)
+          # removeLiquidity: amountAMin (idx 3) / amountBMin (idx 4)
+          - pattern: $R.removeLiquidity($A, $B, $L, 0, $BM, ...)
+          - pattern: $R.removeLiquidity($A, $B, $L, $AM, 0, ...)
+          # removeLiquidityETH: amountTokenMin (idx 2) / amountETHMin (idx 3)
+          - pattern: $R.removeLiquidityETH($T, $L, 0, $EM, ...)
+          - pattern: $R.removeLiquidityETH($T, $L, $TM, 0, ...)
+          - pattern: $R.removeLiquidityETHSupportingFeeOnTransferTokens($T, $L, 0, $EM, ...)
+          - pattern: $R.removeLiquidityETHSupportingFeeOnTransferTokens($T, $L, $TM, 0, ...)
+          # ── named-field minimum-out set to 0 (V3 struct / 1inch / custom) ──
+          - pattern: "amountOutMinimum: 0"
+          - pattern: "amountOutMin: 0"
+          - pattern: "minAmountOut: 0"
+          - pattern: "minReturn: 0"
+          - pattern: "minReturnAmount: 0"
+          - pattern: "minOut: 0"
+          - pattern: "minTokensOut: 0"
+    message: >-
+      Swap / liquidity call passes `0` as its minimum-out (slippage) bound.
+      With no lower bound the trade accepts any output and is trivially
+      sandwiched: a searcher front-runs to move the pool, the victim fills at
+      the manipulated price, and the searcher back-runs for profit. Pass a
+      real minimum-out derived from a trusted quote/oracle with tolerance.
+      [bug-class 9.1]
+    languages: [solidity]
+    severity: ERROR
+    metadata:
+      category: security
+      subcategory: mev-ordering
+      shape: missing-slippage
+      bug-class: "9.1"
+      confidence: MEDIUM
+      references:
+        - "https://docs.uniswap.org/contracts/v2/guides/smart-contract-integration/trading-from-a-smart-contract"

@@ -1,0 +1,48 @@
+rules:
+  # ── mev_scan port: unprotected-deadline ──────────────────────────────
+  #
+  # A swap / liquidity call whose deadline is `block.timestamp` — either
+  # passed POSITIONALLY as the last argument of a known router family, or as
+  # a NAMED struct field (`deadline: block.timestamp`). A deadline equal to
+  # `block.timestamp` gives no protection: the block proposer chooses
+  # `block.timestamp`, so a transaction held out of the mempool still passes
+  # the "not expired" check and can be executed later at a worse price.
+  #
+  # Real-world shape (Uniswap V2 router):
+  #   router.swapExactTokensForTokens(amountIn, min, path, to, block.timestamp);
+  #                                                            ^ deadline = now
+  #
+  # Mirrors src/audit_core/phases/p3_automated_triage/mev_scan.py shape
+  # "unprotected-deadline" (_SWAP_RE + _DEADLINE_FIELD_RE). The `$SWAP`
+  # metavariable-regex reproduces the Python `_SWAP_RE` router-family match.
+  # Additive, category-gated complement; the Python pass stays authoritative
+  # offline. Bug-class: 9.4 — MEV / ordering: missing / no-op deadline.
+
+  - id: mev-unprotected-deadline
+    patterns:
+      - pattern-either:
+          # positional: block.timestamp anywhere in a swap-family router call
+          - patterns:
+              - pattern: $R.$SWAP(..., block.timestamp)
+              - metavariable-regex:
+                  metavariable: $SWAP
+                  regex: ^(swap\w*|exactInput\w*|exactOutput\w*|addLiquidity\w*|removeLiquidity\w*)$
+          # named struct field: deadline: block.timestamp
+          - pattern: "deadline: block.timestamp"
+    message: >-
+      Swap / liquidity call uses `block.timestamp` as its deadline. The block
+      proposer sets `block.timestamp`, so an equal-to-now deadline provides no
+      protection — a withheld transaction still passes the expiry check and can
+      be executed later at a stale, worse price. Require a caller-supplied
+      deadline in the future (e.g. `block.timestamp + N`).
+      [bug-class 9.4]
+    languages: [solidity]
+    severity: WARNING
+    metadata:
+      category: security
+      subcategory: mev-ordering
+      shape: unprotected-deadline
+      bug-class: "9.4"
+      confidence: MEDIUM
+      references:
+        - "https://docs.uniswap.org/contracts/v2/reference/smart-contracts/router-02"

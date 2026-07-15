@@ -1,0 +1,137 @@
+rules:
+  # ── context_hazard_scan port: deployment-context hazards ─────────────
+  #
+  # Additive, category-gated (evm-edge), binary-gated complement to the
+  # offline Python detector
+  #   src/audit_core/phases/p3_automated_triage/context_hazard_scan.py
+  # (tag "deployment-context"; shapes `immutable-in-upgradeable` and
+  # `tx-gasprice-dependence`). The Python pass stays authoritative offline;
+  # this rule is only consulted when the semgrep binary is present.
+  #
+  # WHY semgrep wins here (issue #1928): the Python `_UPGRADEABLE_RE` is
+  # *file*-scoped — it flags EVERY `immutable` in any file that merely shares
+  # space with an Upgradeable contract, a real false positive. semgrep's
+  # `pattern-inside: contract` scopes the check to the actual enclosing
+  # contract, and native AST matching removes the `\s*\.\s*` whitespace
+  # fragility of the Python `tx.gasprice` regex.
+  #
+  # No numeric bug-class exists for this detector (the Python floor tags it
+  # `deployment-context`, docs §"Upgradeability & proxy"), so the message
+  # carries no `[bug-class N.N]` marker and metadata.bug-class mirrors the tag.
+
+  # ── shape: immutable-in-upgradeable (Python _META medium/low) ─────────
+  #
+  # An `immutable` is baked into the implementation's bytecode by its
+  # constructor. A proxy delegatecalls into that implementation and never runs
+  # the constructor in the proxy's own storage context, so every proxy reads
+  # the implementation's value (usually zero) instead of its own. Setting the
+  # value in an initializer into a normal storage variable is the fix.
+  #
+  # FP FIX (#1928): the `pattern-inside: contract …` operators below scope the
+  # immutable match to the enclosing contract that is ITSELF upgradeable —
+  # either by inheriting an `*Upgradeable` / `Initializable` base, or by
+  # declaring an initializer (`__…_init(...)` call). This is what the
+  # file-scoped Python regex cannot do. Do not remove the `pattern-inside`
+  # scoping or the false positive returns.
+  - id: immutable-in-upgradeable
+    patterns:
+      - pattern-either:
+          - pattern: $T immutable $N;
+          - pattern: $T public immutable $N;
+          - pattern: $T private immutable $N;
+          - pattern: $T internal immutable $N;
+          - pattern: $T immutable $N = $INIT;
+          - pattern: $T public immutable $N = $INIT;
+          - pattern: $T private immutable $N = $INIT;
+          - pattern: $T internal immutable $N = $INIT;
+      - pattern-either:
+          # context 1 — the enclosing contract inherits an upgradeable base
+          # (OwnableUpgradeable, UUPSUpgradeable, Initializable, …). The
+          # metavariable-regex mirrors the Python `_UPGRADEABLE_RE` base tokens.
+          - patterns:
+              - pattern-inside: |
+                  contract $C is $BASE {
+                    ...
+                  }
+              - metavariable-regex:
+                  metavariable: $BASE
+                  regex: (Upgradeable|Initializable)
+          # context 2 — the enclosing contract declares a proxy initializer,
+          # i.e. it calls a parent `__…_init(...)` initializer (the multi-base
+          # case the single-base `is $BASE` match above cannot bind). Mirrors
+          # the Python `__\w+_init` marker.
+          - patterns:
+              - pattern-inside: |
+                  contract $C {
+                    ...
+                    $INIT_CALL(...);
+                    ...
+                  }
+              - metavariable-regex:
+                  metavariable: $INIT_CALL
+                  regex: ^__\w+_init$
+    message: >-
+      `immutable $N` is declared inside an upgradeable contract (inherits an
+      `*Upgradeable`/`Initializable` base or runs a proxy initializer). An
+      immutable is baked into the implementation's bytecode by the constructor,
+      which never runs in the proxy's storage context — so every proxy reads
+      the implementation's value (usually zero), not its own. Store the value in
+      a normal storage variable set inside the initializer instead.
+    languages: [solidity]
+    severity: WARNING
+    metadata:
+      category: security
+      subcategory: deployment-context
+      shape: immutable-in-upgradeable
+      bug-class: deployment-context
+      confidence: LOW
+
+  # ── shape: tx-gasprice-dependence (Python _META low/low) ──────────────
+  #
+  # Logic keyed on `tx.gasprice`. The sender chooses the gas price and
+  # EIP-1559 decouples the effective value from what the miner receives, so any
+  # branch, refund, or threshold keyed on it is gameable. A plain read into a
+  # variable (`uint g = tx.gasprice;`) is intentionally NOT flagged — only a
+  # comparison or arithmetic USE is. Native AST alternatives below replace the
+  # Python `_GASPRICE_USE_RE` (`tx\s*\.\s*gasprice\s*(?:<=?|>=?|==|!=|[-+*/])`),
+  # removing its whitespace fragility. There is deliberately no bare-assignment
+  # (`= tx.gasprice`) alternative, preserving the Python floor's read-is-safe FP
+  # guard.
+  - id: tx-gasprice-dependence
+    patterns:
+      - pattern-either:
+          # comparison context — tx.gasprice on either side of a comparator
+          - pattern: tx.gasprice < $X
+          - pattern: tx.gasprice <= $X
+          - pattern: tx.gasprice > $X
+          - pattern: tx.gasprice >= $X
+          - pattern: tx.gasprice == $X
+          - pattern: tx.gasprice != $X
+          - pattern: $X < tx.gasprice
+          - pattern: $X <= tx.gasprice
+          - pattern: $X > tx.gasprice
+          - pattern: $X >= tx.gasprice
+          - pattern: $X == tx.gasprice
+          - pattern: $X != tx.gasprice
+          # arithmetic context — tx.gasprice in an arithmetic expression
+          - pattern: tx.gasprice + $X
+          - pattern: tx.gasprice - $X
+          - pattern: tx.gasprice * $X
+          - pattern: tx.gasprice / $X
+          - pattern: $X + tx.gasprice
+          - pattern: $X - tx.gasprice
+          - pattern: $X * tx.gasprice
+          - pattern: $X / tx.gasprice
+    message: >-
+      Logic depends on `tx.gasprice` in a comparison or arithmetic expression.
+      The sender sets the gas price and EIP-1559 decouples the effective value,
+      so a branch, refund, or threshold keyed on it is gameable. Do not gate
+      control flow or value transfers on `tx.gasprice`.
+    languages: [solidity]
+    severity: INFO
+    metadata:
+      category: security
+      subcategory: deployment-context
+      shape: tx-gasprice-dependence
+      bug-class: deployment-context
+      confidence: LOW

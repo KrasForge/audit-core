@@ -19,6 +19,10 @@ from audit_core.models import (
     SuspiciousItem,
     Triage,
 )
+from audit_core.phases.p3_automated_triage.custom_pattern_matching import (
+    canonical_shape,
+    cross_source_authority,
+)
 from audit_core.runner import log, save_raw
 
 PHASE = "3.2.1"
@@ -239,6 +243,80 @@ def deduplicate_findings(findings: list[dict]) -> list[dict]:
     return list(seen.values())
 
 
+#: How many lines apart two cross-source findings for the same shape may sit and
+#: still be judged the same bug. A semgrep rule anchors to the call/decl line and
+#: the Python pass to a nearby statement, so an exact-line match under-collapses.
+_CROSS_SOURCE_LINE_WINDOW = 3
+
+
+def _source_layer(tool: str) -> str:
+    """Classify a finding's producing tool as the offline ``floor`` or a
+    compile/binary-gated ``complement`` (custom semgrep rule or slither plugin)."""
+    return "complement" if tool.startswith(
+        ("semgrep-custom/", "slither-custom/")) else "floor"
+
+
+def collapse_cross_source_duplicates(findings: list[dict]) -> list[dict]:
+    """Collapse a semgrep/slither complement and its Python-floor twin. (#1935)
+
+    A single root cause is often reported once by a category-gated semgrep rule
+    (or a compile-gated slither plugin) and again by the offline ``*_scan`` pass
+    that owns the same shape. Keyed on ``(file, canonical-shape)`` within a small
+    line window, such a pair is merged into one finding — keeping the
+    authoritative layer for that shape — so triage does not count it twice.
+
+    Only findings from **different tools** are ever merged: two hits from the
+    *same* pass are distinct sites the pass already deduplicated, and are left
+    untouched. Findings whose shape has no cross-source twin pass through.
+    """
+    # Group by (file, canonical shape); each group is a candidate merge cluster.
+    groups: dict[tuple[str, str], list[dict]] = {}
+    order: list[dict] = []
+    for f in findings:
+        shape = canonical_shape(f.get("detector", ""))
+        groups.setdefault((f.get("file", ""), shape), []).append(f)
+        order.append(f)
+
+    dropped: set[int] = set()
+    for (_file, shape), group in groups.items():
+        if len(group) < 2:
+            continue
+        authority = cross_source_authority(shape)
+        # Compare every pair once; drop the loser of a cross-tool, in-window pair.
+        for i in range(len(group)):
+            fi = group[i]
+            if id(fi) in dropped:
+                continue
+            for j in range(i + 1, len(group)):
+                fj = group[j]
+                if id(fj) in dropped:
+                    continue
+                if fi.get("tool", "") == fj.get("tool", ""):
+                    continue  # same pass — distinct sites, never merge
+                if abs(int(fi.get("line", 0)) - int(fj.get("line", 0))) > \
+                        _CROSS_SOURCE_LINE_WINDOW:
+                    continue
+                loser = _cross_source_loser(fi, fj, authority)
+                dropped.add(id(loser))
+                if loser is fi:
+                    break  # fi is gone; move to the next i
+    return [f for f in order if id(f) not in dropped]
+
+
+def _cross_source_loser(a: dict, b: dict, authority: str) -> dict:
+    """Pick which of a cross-source pair to drop: the non-authoritative layer,
+    then (as a tiebreaker) the lower-severity finding, then ``b``."""
+    la, lb = _source_layer(a.get("tool", "")), _source_layer(b.get("tool", ""))
+    if la != lb:
+        # Keep the layer that owns this shape; drop the other.
+        return a if la != authority else b
+    # Same layer (two different complements, or two different floor passes):
+    # keep the higher-severity finding.
+    if _severity_rank(a.get("severity", "")) <= _severity_rank(b.get("severity", "")):
+        return b
+    return a
+
+
 # ── false positive classification ──────────────────────────────────────────
 
 #: Patterns that are likely false positives — (detector_substring, file/context pattern)
@@ -443,6 +521,9 @@ def run_triage_workflow(
 
     sorted_findings = sort_findings(raw)
     deduped = deduplicate_findings(sorted_findings)
+    # Cross-source collapse: a semgrep/slither complement and its Python-floor
+    # twin describe one root cause — merge them so triage counts it once. (#1935)
+    deduped = collapse_cross_source_duplicates(deduped)
     _log(f"after dedup: {len(deduped)} (removed {len(raw) - len(deduped)} duplicates)")
 
     # ── DASP-10 tag each finding ────────────────────────────────────────

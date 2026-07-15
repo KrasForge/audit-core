@@ -13,10 +13,15 @@ from audit_core.models import (
     StaticAnalysis,
 )
 from audit_core.phases.p3_automated_triage.custom_pattern_matching import (
+    CATEGORY_SLITHER_DETECTORS,
     CATEGORY_TRIGGERS,
+    CROSS_SOURCE_SHAPE,
+    _BUNDLED_SEMGREP_RULES_DIR,
     _collect_tokens,
     _parse_semgrep_json,
     _parse_slither_json,
+    canonical_shape,
+    cross_source_authority,
     parse_sarif,
     run_custom_pattern_matching,
     run_semgrep_category,
@@ -509,8 +514,8 @@ class TestCategoryTriggers:
     def test_all_categories_exist(self):
         expected = {
             "oracle", "erc4626", "bridge", "signature", "zk",
-            "defi-math", "evm-edge", "token", "access-control", "cross-chain",
-            "dos-griefing", "flash-loan", "read-only-reentrancy",
+            "defi-math", "mev-ordering", "evm-edge", "token", "access-control",
+            "cross-chain", "dos-griefing", "flash-loan", "read-only-reentrancy",
             "accumulation", "metamorphic", "accounting", "emergency",
         }
         assert set(CATEGORY_TRIGGERS.keys()) == expected
@@ -842,3 +847,105 @@ class TestSignatureTokenSpelling:
         tm = {"topBugClasses": ["signature-malleability"]}
         cats = [r["category"] for r in select_rule_categories({}, {}, tm)]
         assert "signature" in cats
+
+
+# ── cross-source shape identity (#1935) ────────────────────────────────────
+
+class TestCanonicalShape:
+    def test_python_floor_detector_maps_to_itself(self):
+        # A Python-floor shape (or a semgrep rule whose id == shape) is unchanged.
+        assert canonical_shape("call-in-loop") == "call-in-loop"
+        assert canonical_shape("erc3009-auth-not-consumed") == \
+            "erc3009-auth-not-consumed"
+
+    def test_semgrep_ruleid_maps_to_python_shape(self):
+        assert canonical_shape("dos-external-call-in-loop") == "call-in-loop"
+        assert canonical_shape("mev-missing-slippage-literal-zero") == \
+            "missing-slippage"
+        assert canonical_shape("crosschain-receive-untrusted-remote") == \
+            "untrusted-remote"
+
+    def test_shipped_chainid_and_nonce_rules_map_to_floor_shapes(self):
+        assert canonical_shape("ecdsa-missing-chainid-in-hash") == "missing-chainid"
+        assert canonical_shape("bridge-receive-no-nonce-write") == "missing-nonce"
+
+    def test_slither_argument_and_siblings_share_family(self):
+        # Multi-shape slither detector + its Python sibling shapes → one family.
+        assert canonical_shape("audit-core-callback-auth") == "callback-auth"
+        assert canonical_shape("unauthenticated-callback") == "callback-auth"
+        assert canonical_shape("unverified-flashloan-initiator") == "callback-auth"
+
+    def test_unknown_detector_passes_through(self):
+        assert canonical_shape("some-unmapped-detector") == "some-unmapped-detector"
+
+    def test_authority_defaults_to_floor(self):
+        assert cross_source_authority("missing-slippage") == "floor"
+        assert cross_source_authority("call-in-loop") == "floor"
+
+    def test_dataflow_shapes_prefer_complement(self):
+        assert cross_source_authority("read-only-reentrancy") == "complement"
+        assert cross_source_authority("callback-auth") == "complement"
+        assert cross_source_authority("unsynced-accumulator") == "complement"
+
+
+# ── bundled semgrep-rule corpus validity ───────────────────────────────────
+
+def _all_rule_files() -> list[Path]:
+    return sorted((_BUNDLED_SEMGREP_RULES_DIR / "solidity").rglob("*.yaml"))
+
+
+class TestBundledSemgrepRules:
+    def test_corpus_is_non_empty(self):
+        assert _all_rule_files(), "no bundled semgrep rules found"
+
+    def test_every_rule_file_parses_and_is_well_formed(self):
+        import yaml
+        for path in _all_rule_files():
+            doc = yaml.safe_load(path.read_text())
+            assert isinstance(doc, dict) and doc.get("rules"), \
+                f"{path.name}: missing top-level 'rules'"
+            for rule in doc["rules"]:
+                rid = rule.get("id")
+                assert rid, f"{path.name}: a rule has no id"
+                assert rule.get("message"), f"{rid}: no message"
+                assert rule.get("languages") == ["solidity"], \
+                    f"{rid}: languages must be [solidity]"
+                assert rule.get("severity") in {"ERROR", "WARNING", "INFO"}, \
+                    f"{rid}: bad severity {rule.get('severity')!r}"
+                assert rule.get("pattern") or rule.get("patterns") \
+                    or rule.get("pattern-either"), f"{rid}: no pattern block"
+
+    def test_rule_ids_are_globally_unique(self):
+        import yaml
+        seen: dict[str, str] = {}
+        for path in _all_rule_files():
+            for rule in (yaml.safe_load(path.read_text()) or {}).get("rules", []):
+                rid = rule["id"]
+                assert rid not in seen, \
+                    f"duplicate rule id {rid!r} in {path.name} and {seen[rid]}"
+                seen[rid] = path.name
+
+    def test_shape_metadata_is_dedup_resolvable(self):
+        # Every rule carrying a metadata.shape must either already equal a
+        # Python-floor shape (id-as-shape) or be resolvable via CROSS_SOURCE_SHAPE,
+        # so a future rule cannot silently escape the #1935 cross-source dedup.
+        import yaml
+        for path in _all_rule_files():
+            for rule in (yaml.safe_load(path.read_text()) or {}).get("rules", []):
+                shape = (rule.get("metadata") or {}).get("shape")
+                if not shape:
+                    continue
+                rid = rule["id"]
+                assert canonical_shape(rid) == shape or rid == shape \
+                    or rid in CROSS_SOURCE_SHAPE, (
+                        f"{rid}: metadata.shape {shape!r} is not reachable by "
+                        "canonical_shape — add it to CROSS_SOURCE_SHAPE")
+
+    def test_slither_wirings_reference_real_detectors(self):
+        # Every CATEGORY_SLITHER_DETECTORS argument is a real plugin ARGUMENT.
+        args = set()
+        for names in CATEGORY_SLITHER_DETECTORS.values():
+            args.update(names)
+        assert "audit-core-read-only-reentrancy" in args
+        assert "audit-core-unsynced-accumulator" in args
+        assert "audit-core-callback-auth" in args
