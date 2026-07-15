@@ -32,6 +32,7 @@ from audit_core.phases.p1_fingerprinting.graph_analysis import (
     extract_sequence_facts,
     find_diamonds,
     find_entry_points,
+    find_reachability_seeds,
     find_sinks,
     longest_path_dag,
     normalize_node,
@@ -406,6 +407,45 @@ class TestFindEntryPoints:
         assert find_entry_points(adj) == []
 
 
+# ── TestFindReachabilitySeeds ─────────────────────────────────────────────
+
+
+class TestFindReachabilitySeeds:
+    def test_dag_matches_entry_points(self):
+        # On a pure DAG the seeds are exactly the in-degree-0 roots, no cyclic.
+        adj = {"A": ["B", "C"], "B": ["D"], "C": ["D"], "D": []}
+        seeds = find_reachability_seeds(adj)
+        assert seeds == [("A", False)]
+        assert [n for n, _ in seeds] == find_entry_points(adj)
+
+    def test_disconnected_dag(self):
+        adj = {"A": ["B"], "B": [], "C": ["D"], "D": []}
+        assert find_reachability_seeds(adj) == [("A", False), ("C", False)]
+
+    def test_empty(self):
+        assert find_reachability_seeds({}) == []
+
+    def test_pure_cycle_seeds_representative(self):
+        # No in-degree-0 member — seed the lexicographically smallest node.
+        adj = {"B": ["A"], "A": ["B"]}
+        assert find_reachability_seeds(adj) == [("A", True)]
+
+    def test_self_loop_only(self):
+        adj = {"A": ["A"]}
+        assert find_reachability_seeds(adj) == [("A", True)]
+
+    def test_dag_root_reaching_cycle_not_double_seeded(self):
+        # Entry A reaches the B<->C cycle, so the cycle is not a source.
+        adj = {"A": ["B"], "B": ["C"], "C": ["B"]}
+        assert find_reachability_seeds(adj) == [("A", False)]
+
+    def test_dag_plus_disconnected_cyclic_island(self):
+        # A clean root plus a cyclic island with no in-degree-0 member: both
+        # get seeded so the island is not silently skipped.
+        adj = {"A": ["B"], "B": [], "C": ["D"], "D": ["C"]}
+        assert find_reachability_seeds(adj) == [("A", False), ("C", True)]
+
+
 # ── TestComputeDegrees ────────────────────────────────────────────────────
 
 
@@ -684,6 +724,37 @@ class TestExtractCallGraphFacts:
         facts = extract_call_graph_facts(edges, {"A", "B", "C"})
         assert len(facts.cycles) == 1
         assert set(facts.cycles[0].nodes) == {"A.x", "B.y", "C.z"}
+
+    def test_cyclic_graph_still_has_reachability(self):
+        # A mutually-recursive protocol has no in-degree-0 node, but reachability
+        # and cross-contract chains must still be produced (not silently empty).
+        edges = [
+            ("Router.swap", "Vault.deposit"),
+            ("Vault.deposit", "Router.callback"),
+            ("Router.callback", "Router.swap"),
+            ("Vault.deposit", "Token.transferFrom"),
+        ]
+        facts = extract_call_graph_facts(edges, {"Router", "Vault"})
+        assert facts.reachability, "cyclic graph should still yield reachability"
+        assert facts.crossContractChains, "cross-contract chains should be found"
+        # The sole seed is flagged as a cyclic root, not a genuine entry point.
+        assert facts.entryPoints
+        assert all(ep.isCyclicRoot for ep in facts.entryPoints)
+        # Token.transferFrom is reachable from the seed.
+        reached = {n for r in facts.reachability for n in r.reachable}
+        assert "Token.transferFrom" in reached
+
+    def test_cyclic_roots_excluded_from_attack_surface_gaps(self):
+        # Cyclic-root seeds must not be reported as attack-surface entry-point
+        # gaps (they aren't callable entry points).
+        edges = [("A.x", "B.y"), ("B.y", "A.x")]
+        facts = extract_call_graph_facts(edges, {"A", "B"})
+        xref = cross_reference(
+            facts, extract_inheritance_facts([]),
+            {"attackSurface": []}, {"actors": []}, {}, {}, {"A", "B"},
+            call_edges=edges,
+        )
+        assert xref.entryPointCoverage.gaps == []
 
 
 # ── TestExtractInheritanceFacts ───────────────────────────────────────────

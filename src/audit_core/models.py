@@ -1330,6 +1330,10 @@ class CallGraphEntryPoint:
     contract: str = ""
     reachableCount: int = 0
     maxDepth: int = 0
+    # True when this seed is the representative of a cyclic cluster / island
+    # rather than a genuine in-degree-0 root (mutually-recursive contracts have
+    # no clean entry point). Excluded from attack-surface gap detection.
+    isCyclicRoot: bool = False
 
 
 @dataclass

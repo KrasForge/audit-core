@@ -816,9 +816,10 @@ def _render_graph_analysis(d: dict) -> str:
     if cg.get("entryPoints"):
         parts.append(_h2("Entry Points"))
         parts.append(_table(
-            ["Function", "Contract", "Reachable", "Depth"],
+            ["Function", "Contract", "Reachable", "Depth", "Kind"],
             [[e.get("function", ""), e.get("contract", ""),
-              e.get("reachableCount", 0), e.get("maxDepth", 0)]
+              e.get("reachableCount", 0), e.get("maxDepth", 0),
+              "cyclic-root" if e.get("isCyclicRoot") else "root"]
              for e in cg["entryPoints"]],
         ))
 

@@ -290,6 +290,58 @@ def find_sinks(adj: dict[str, list[str]]) -> list[str]:
     return sorted(n for n in adj if not adj[n])
 
 
+def find_reachability_seeds(
+    adj: dict[str, list[str]],
+) -> list[tuple[str, bool]]:
+    """Return ``(node, is_cyclic_root)`` seeds that together reach every node.
+
+    True entry points are in-degree-0 nodes, but a call graph can hold cyclic
+    clusters with no in-degree-0 member (mutually-recursive contracts) or whole
+    cyclic islands disconnected from any clean root. BFS seeded only from
+    in-degree-0 nodes then silently skips those clusters, so reachability,
+    cross-contract chains, and everything downstream produce nothing for them
+    (the same class of blind spot ``longest_path_dag`` handled for cycles).
+    Seed additionally from the *source* components of the SCC condensation — the
+    components no cross-component edge enters — so every node is covered. On a
+    pure DAG this is exactly ``find_entry_points`` (all cyclic flags False). (#941)
+    """
+    if not adj:
+        return []
+
+    # Map each node to a component id (non-trivial SCCs first, then singletons).
+    sccs = tarjan_scc(adj)
+    comp: dict[str, int] = {}
+    comp_nodes: dict[int, list[str]] = {}
+    for i, scc in enumerate(sccs):
+        for node in scc:
+            comp[node] = i
+        comp_nodes[i] = list(scc)
+    next_id = len(sccs)
+    for node in adj:
+        if node not in comp:
+            comp[node] = next_id
+            comp_nodes[next_id] = [node]
+            next_id += 1
+
+    # A component is a source iff no edge enters it from a different component.
+    has_incoming: set[int] = set()
+    for src, targets in adj.items():
+        cs = comp[src]
+        for tgt in targets:
+            ct = comp[tgt]
+            if cs != ct:
+                has_incoming.add(ct)
+
+    seeds: list[tuple[str, bool]] = []
+    for cid, nodes in comp_nodes.items():
+        if cid in has_incoming:
+            continue
+        rep = min(nodes)
+        is_cyclic = len(nodes) > 1 or rep in adj.get(rep, [])
+        seeds.append((rep, is_cyclic))
+    return sorted(seeds)
+
+
 def compute_degrees(
     adj: dict[str, list[str]],
 ) -> dict[str, tuple[int, int]]:
@@ -670,20 +722,23 @@ def extract_call_graph_facts(
 
     adj = build_adjacency(norm_edges)
 
-    # Entry points & sinks
-    entry_names = find_entry_points(adj)
+    # Entry points & sinks. Seed reachability from condensation source
+    # components so cyclic clusters / islands with no in-degree-0 member are
+    # still covered (not just clean roots). (#941)
+    seeds = find_reachability_seeds(adj)
     sink_names = find_sinks(adj)
 
-    # Reachability from each entry point
+    # Reachability from each seed
     reachability: list[ReachabilityEntry] = []
     entry_points: list[CallGraphEntryPoint] = []
-    for ep in entry_names:
+    for ep, is_cyclic in seeds:
         reachable, depth = bfs_reachable(adj, ep)
         entry_points.append(CallGraphEntryPoint(
             function=ep,
             contract=_contract_of(ep),
             reachableCount=len(reachable),
             maxDepth=depth,
+            isCyclicRoot=is_cyclic,
         ))
         reachability.append(ReachabilityEntry(
             entryPoint=ep,
@@ -735,7 +790,7 @@ def extract_call_graph_facts(
 
     # Cross-contract chains
     cross_chains: list[CrossContractChain] = []
-    for ep in entry_names:
+    for ep, _is_cyclic in seeds:
         _find_cross_contract_paths(adj, ep, scope_contracts, cross_chains)
 
     # Critical path depth
@@ -1315,7 +1370,12 @@ def _xref_entry_points(
     call_facts: CallGraphFacts, attack_surface: dict
 ) -> EntryPointCoverage:
     """Match graph entry points against attack-surface.json."""
-    graph_entries = {ep.function for ep in call_facts.entryPoints}
+    # Only genuine in-degree-0 roots are real attack-surface entry points;
+    # cyclic-cluster representatives are seeds for reachability, not callable
+    # entry points, so excluding them keeps gap/stale detection precise. (#941)
+    graph_entries = {
+        ep.function for ep in call_facts.entryPoints if not ep.isCyclicRoot
+    }
 
     # Collect functions from attack surface
     surface_funcs: set[str] = set()
