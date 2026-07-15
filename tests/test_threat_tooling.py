@@ -1982,3 +1982,14 @@ class TestSharedDefenseDedup:
 
 
 
+
+
+def test_run_medusa_check_non_utf8_config_no_crash(tmp_path):
+    """Regression (#1836 re-review): a non-UTF-8 medusa config must degrade, not
+    raise UnicodeDecodeError (same class as the fixed echidna path)."""
+    from unittest.mock import patch
+
+    from audit_core.phases.p2_threat_modeling.threat_tooling import run_medusa_check
+    (tmp_path / "medusa.json").write_bytes(b'{"x": "\xff\xfe"}')
+    with patch(f"{MOD}.which", return_value="/usr/bin/medusa"):
+        run_medusa_check(tmp_path, tmp_path)  # must not raise

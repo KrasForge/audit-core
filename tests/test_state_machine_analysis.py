@@ -1569,3 +1569,21 @@ contract C {
         enums = _discover_enums(files, tmp_path)
         assert len(enums) == 1
         assert enums[0]["members"] == ["Created", "Active", "Closed"]
+
+
+def test_initialized_state_var_after_function_is_discovered(tmp_path):
+    """Regression (#1815 re-review): an initialized enum state var declared AFTER
+    a function must not be misclassified as a local (func-span overrun) and dropped."""
+    from audit_core.phases.p2_threat_modeling.state_machine_analysis import (
+        _discover_state_vars,
+    )
+    sol = tmp_path / "C.sol"
+    sol.write_text(
+        "enum St { A, B }\n"
+        "contract C {\n"
+        "    function f() public { uint256 x = 1; }\n"
+        "    St public s = St.A;\n"
+        "}\n"
+    )
+    svs = _discover_state_vars([sol], tmp_path, {"St"})
+    assert any(sv.get("varName") == "s" for sv in svs)
